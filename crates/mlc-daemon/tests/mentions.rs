@@ -43,12 +43,30 @@ struct Recorder {
     provider: ProviderId,
     scripts: Mutex<VecDeque<Vec<ChatEvent>>>,
     requests: Mutex<Vec<ChatRequest>>,
+    /// The request with this number (1-based) waits for the gate first.
+    hold: Mutex<Option<(usize, Arc<tokio::sync::Notify>)>>,
+    /// The next this many requests fail (HTTP 400).
+    fail: Mutex<u32>,
 }
 
 impl Recorder {
     fn new(name: &str) -> Arc<Self> {
-        Arc::new(Self { provider: ProviderId::Custom(name.into()), scripts: Mutex::new(VecDeque::new()), requests: Mutex::new(Vec::new()) })
+        Arc::new(Self {
+            provider: ProviderId::Custom(name.into()),
+            scripts: Mutex::new(VecDeque::new()),
+            requests: Mutex::new(Vec::new()),
+            hold: Mutex::new(None),
+            fail: Mutex::new(0),
+        })
     }
+    /// Request number `n` (1-based) waits until the returned gate is opened
+    /// (a slow model: the agent stays busy meanwhile).
+    fn hold_request(&self, n: usize) -> Arc<tokio::sync::Notify> {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *self.hold.lock().unwrap() = Some((n, gate.clone()));
+        gate
+    }
+    fn fail_next(&self, n: u32) { *self.fail.lock().unwrap() = n; }
     fn backend(self: &Arc<Self>) -> Backend { Backend::Chat(self.clone()) }
     fn script(&self, s: Vec<ChatEvent>) { self.scripts.lock().unwrap().push_back(s); }
     fn requests(&self) -> Vec<ChatRequest> { self.requests.lock().unwrap().clone() }
@@ -82,10 +100,34 @@ impl ChatBackend for Recorder {
         Ok(vec![ModelInfo { provider: self.provider.clone(), id: "mock".into(), display_name: "Mock".into(), context_window: 128_000, supports_reasoning: false }])
     }
     async fn stream(&self, req: ChatRequest) -> LlmResult<BoxStream<'static, LlmResult<ChatEvent>>> {
+        let n = {
+            let mut r = self.requests.lock().unwrap();
+            r.push(req.clone());
+            r.len()
+        };
+        {
+            let mut fail = self.fail.lock().unwrap();
+            if *fail > 0 {
+                *fail -= 1;
+                return Err(LlmError::Http { status: 400, body: "bad request".into() });
+            }
+        }
+        let gate = {
+            let mut hold = self.hold.lock().unwrap();
+            match hold.take() {
+                Some((at, gate)) if at == n => Some(gate),
+                other => {
+                    *hold = other;
+                    None
+                }
+            }
+        };
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
         let events = self.scripts.lock().unwrap().pop_front().unwrap_or_else(|| {
             vec![ChatEvent::TextDelta { text: format!("echo: {}", last_user_text(&req)) }, ChatEvent::Done { stop: StopReason::EndTurn }]
         });
-        self.requests.lock().unwrap().push(req);
         Ok(Box::pin(futures::stream::iter(events.into_iter().map(Ok))))
     }
 }
@@ -112,8 +154,11 @@ impl TestEnv {
 
     fn data_dir(&self) -> PathBuf { self.dir.join("h") }
 
-    async fn start(&self, extra: Vec<Backend>) -> (DaemonHandle, Client) {
+    async fn start(&self, extra: Vec<Backend>) -> (DaemonHandle, Client) { self.start_with(extra, true).await }
+
+    async fn start_with(&self, extra: Vec<Backend>, chordinator: bool) -> (DaemonHandle, Client) {
         let mut cfg = DaemonConfig::with_data_dir(self.data_dir());
+        cfg.chordinator = chordinator;
         cfg.extra_backends = extra;
         cfg.token_store = Some(Arc::new(mlc_auth::MemoryTokenStore::new()));
         cfg.index_watch = false;
@@ -163,6 +208,15 @@ fn turn_end(room: Room) -> impl FnMut(&Event) -> bool { move |e| matches!(e, Eve
 
 /// Wait until nothing more happens for a moment (no late extra deliveries).
 async fn settle() { tokio::time::sleep(Duration::from_millis(300)).await; }
+
+/// Poll until `f` holds.
+async fn until(what: &str, f: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !f() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
 
 async fn create_category(c: &Client, env: &TestEnv) -> Category {
     match c.call(Request::CreateCategory { name: "demo".into(), root: env.project.clone() }).await.unwrap() {
@@ -265,6 +319,10 @@ async fn every_project_has_a_chordinator_that_cannot_be_turned_off() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("built in"), "{err}");
+    // Its channel can't be deleted (that would remove it until the next start).
+    let err = c.call(Request::DeleteChannel { id: ch.room.channel }).await.unwrap_err();
+    assert!(err.to_string().contains("can't be deleted"), "{err}");
+    assert_eq!(chordinator(&agents(&c, cat.id).await).id, ch.id);
     // Mention autocomplete lists it whatever is typed.
     let st = status(&c, cat.id).await;
     let hits = mention::suggest(&st, "zz");
@@ -495,5 +553,207 @@ async fn the_chordinator_hands_over_only_after_searching_memory() {
     let hist = history(&c, alice.room).await;
     let handoff = hist.iter().find(|m| m.author == Author::Agent(ch.id)).expect("hand-off message");
     assert!(handoff.text().contains(&format!("Memory: {mem}")), "{}", handoff.text());
+    daemon.shutdown().await;
+}
+
+// ───────────────────────────── review fixes ─────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_at_word_that_names_no_agent_still_reaches_the_room_agent() {
+    let env = TestEnv::new();
+    let alice_b = Recorder::new("alice");
+    let (daemon, c) = env.start(vec![alice_b.backend()]).await;
+    let mut events = c.events();
+    let cat = create_category(&c, &env).await;
+    let ch = chordinator(&agents(&c, cat.id).await);
+    let alice = spawn(&c, cat.id, spec("alice", "custom:alice")).await;
+    let g = general(&c, cat.id).await;
+
+    // In alice's own room: `@types` is no agent, so the message is not
+    // addressed; alice gets it, as written.
+    let text = "bump @types/node to v22 and rerun the build";
+    let p = post(&c, alice.room, text).await;
+    let [MentionOutcome::Unknown { name, .. }] = p.mentions.as_slice() else { panic!("{:?}", p.mentions) };
+    assert_eq!(name, "types");
+    assert_eq!(p.route, RouteOutcome::DefaultAgent { agent: alice.id, name: "alice".into() });
+    wait_for(&mut events, "alice answers", turn_end(alice.room)).await;
+    assert_eq!(alice_b.inputs(), [text.to_string()]);
+
+    // Elsewhere the rule applies as for any message: a request → @chordinator.
+    let p = post(&c, g, "@here fix the login bug").await;
+    assert!(matches!(p.mentions.as_slice(), [MentionOutcome::Unknown { .. }]), "{:?}", p.mentions);
+    assert_eq!(p.route, RouteOutcome::Chordinator { agent: ch.id });
+    // A mention of a real agent still addresses only that agent.
+    let p = post(&c, alice.room, "@chordinator who is busy?").await;
+    assert_eq!(p.route, RouteOutcome::Addressed);
+    settle().await;
+    assert_eq!(alice_b.requests().len(), 1);
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_message_dropped_by_off_is_delivered_by_bring_online() {
+    let env = TestEnv::new();
+    let alice_b = Recorder::new("alice");
+    let (daemon, c) = env.start(vec![alice_b.backend()]).await;
+    let cat = create_category(&c, &env).await;
+    let alice = spawn(&c, cat.id, spec("alice", "custom:alice")).await;
+    let g = general(&c, cat.id).await;
+
+    // alice is busy with a slow turn; the second message waits in her queue.
+    let _gate = alice_b.hold_request(1);
+    post(&c, g, "@alice task one").await;
+    until("alice starts task one", || alice_b.requests().len() == 1).await;
+    let two = post(&c, g, "@alice task two").await;
+    assert_eq!(two.mentions, [MentionOutcome::Routed { agent: alice.id, name: "alice".into() }]);
+    // Turned off (confirmed): the running turn is cancelled, task two never ran.
+    let sw = off(&c, AgentRef::Id { id: alice.id }).await;
+    assert!(matches!(sw.outcome, lifecycle::SwitchOutcome::Done { .. }), "{sw:?}");
+    settle().await;
+    assert_eq!(alice_b.requests().len(), 1);
+
+    // "Bring online" with task two delivers it.
+    on(&c, alice.id, Some(two.message.id)).await;
+    until("alice does task two", || alice_b.requests().len() == 2).await;
+    let inputs = alice_b.inputs();
+    assert_eq!(inputs.len(), 2, "{inputs:#?}");
+    assert!(inputs[1].ends_with("task two"), "{}", inputs[1]);
+    // Once a turn took it, it is not delivered again.
+    on(&c, alice.id, Some(two.message.id)).await;
+    settle().await;
+    assert_eq!(alice_b.requests().len(), 2);
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_chordinator_coordinates_only_when_a_worker_got_the_message() {
+    let env = TestEnv::new();
+    let (bob_b, coord) = (Recorder::new("bob"), Recorder::new("coord"));
+    let (daemon, c) = env.start(vec![bob_b.backend(), coord.backend()]).await;
+    let mut events = c.events();
+    with_coordinator(&c).await;
+    let cat = create_category(&c, &env).await;
+    let ch = chordinator(&agents(&c, cat.id).await);
+    let bob = spawn(&c, cat.id, spec("bob", "custom:bob")).await;
+    off(&c, AgentRef::Id { id: bob.id }).await;
+    let g = general(&c, cat.id).await;
+
+    let p = post(&c, g, "@chordinator @bob fix the parser").await;
+    assert_eq!(p.mentions[0], MentionOutcome::Routed { agent: ch.id, name: CHORDINATOR.into() });
+    assert!(matches!(p.mentions[1], MentionOutcome::Offline { agent, .. } if agent == bob.id), "{:?}", p.mentions);
+    wait_for(&mut events, "chordinator answers", turn_end(ch.room)).await;
+    // bob never got it, so the Chordinator is addressed, not told to stand back.
+    let r = coord.inputs();
+    assert_eq!(r.len(), 1, "{r:#?}");
+    assert!(!r[0].contains("coordinate only") && r[0].contains("The person mentioned you") && r[0].contains("Also mentioned: @bob"), "{}", r[0]);
+    assert!(bob_b.requests().is_empty());
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_chordinator_takes_the_next_message_after_a_failed_turn() {
+    let env = TestEnv::new();
+    let coord = Recorder::new("coord");
+    let (daemon, c) = env.start(vec![coord.backend()]).await;
+    let mut events = c.events();
+    with_coordinator(&c).await;
+    let cat = create_category(&c, &env).await;
+    let ch = chordinator(&agents(&c, cat.id).await);
+    let g = general(&c, cat.id).await;
+
+    coord.fail_next(1);
+    assert_eq!(post(&c, g, "Please fix the flaky parser test").await.route, RouteOutcome::Chordinator { agent: ch.id });
+    wait_for(&mut events, "the failed turn", turn_end(ch.room)).await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !status(&c, cat.id).await.iter().any(|r| r.agent.id == ch.id && r.lifecycle == Lifecycle::Error) {
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for the error state");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The next request (and a mention) reach it: that turn is the retry.
+    assert_eq!(post(&c, g, "Please fix the parser").await.route, RouteOutcome::Chordinator { agent: ch.id });
+    wait_for(&mut events, "the retry", turn_end(ch.room)).await;
+    let p = post(&c, g, "@chordinator who is busy?").await;
+    assert_eq!(p.mentions, [MentionOutcome::Routed { agent: ch.id, name: CHORDINATOR.into() }]);
+    wait_for(&mut events, "the mention", turn_end(ch.room)).await;
+    assert_eq!(coord.requests().len(), 3);
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_hand_offs_of_one_message_reach_the_worker_once() {
+    let env = TestEnv::new();
+    let (alice_b, coord) = (Recorder::new("alice"), Recorder::new("coord"));
+    let (daemon, c) = env.start(vec![alice_b.backend(), coord.backend()]).await;
+    let mut events = c.events();
+    with_coordinator(&c).await;
+    let cat = create_category(&c, &env).await;
+    let ch = chordinator(&agents(&c, cat.id).await);
+    let alice = spawn(&c, cat.id, spec("alice", "custom:alice")).await;
+    let g = general(&c, cat.id).await;
+
+    // The Chordinator searches memory, then (as Claude Code may) makes two
+    // assign_task calls at once while its turn is still open.
+    coord.script(tool_call("c1", "memory_search", json!({ "queries": ["parser"] })));
+    let gate = coord.hold_request(2);
+    assert_eq!(post(&c, g, "Fix the flaky parser test").await.route, RouteOutcome::Chordinator { agent: ch.id });
+    until("the memory search", || coord.requests().len() == 2).await;
+    let assign = || Request::InvokeTool {
+        agent: ch.id,
+        name: "assign_task".into(),
+        input: json!({ "agent": "@alice", "task": "Fix the flaky parser test.", "memory": [] }),
+    };
+    let (a, b) = tokio::join!(c.call(assign()), c.call(assign()));
+    let outs: Vec<ToolOutput> = [a, b]
+        .into_iter()
+        .map(|r| match r.unwrap() {
+            Response::ToolOutput(o) => o,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(outs.iter().filter(|o| o.output.contains("Handed to @alice")).count(), 1, "{outs:#?}");
+    assert!(outs.iter().any(|o| o.output.contains("already has this message")), "{outs:#?}");
+    gate.notify_one();
+    wait_for(&mut events, "alice works", turn_end(alice.room)).await;
+    settle().await;
+    assert_eq!(alice_b.requests().len(), 1);
+    assert_eq!(history(&c, alice.room).await.iter().filter(|m| m.author == Author::Agent(ch.id)).count(), 1);
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_agent_called_chordinator_is_renamed_aside() {
+    let env = TestEnv::new();
+    // A project from before the name was reserved, with a user agent that
+    // ends up called "Chordinator".
+    let (daemon, c) = env.start_with(vec![], false).await;
+    let cat = create_category(&c, &env).await;
+    let legacy = spawn(&c, cat.id, spec("legacy", "custom:mock")).await;
+    daemon.shutdown().await;
+    drop(c);
+    {
+        let store = mlc_store::Store::open(env.data_dir().join("malachite.db")).unwrap();
+        store.update_agent(legacy.id, |a| a.spec.name = "Chordinator".into()).unwrap();
+    }
+
+    let (daemon, c) = env.start(vec![]).await;
+    let list = agents(&c, cat.id).await;
+    let ch = chordinator(&list);
+    assert_ne!(ch.id, legacy.id, "the user agent is not taken over");
+    assert_eq!(ch.spec.permission_mode, PermissionMode::ReadOnly);
+    let old = list.iter().find(|a| a.id == legacy.id).unwrap();
+    assert_eq!(old.spec.name, "Chordinator-2");
+    assert_eq!(old.spec.permission_mode, PermissionMode::WorkspaceWrite);
+    assert!(history(&c, old.room).await.iter().any(|m| m.author == Author::System && m.text().contains("@chordinator-2")));
+    let p = post(&c, general(&c, cat.id).await, "@chordinator who is busy?").await;
+    assert_eq!(p.mentions, [MentionOutcome::Routed { agent: ch.id, name: CHORDINATOR.into() }]);
+    daemon.shutdown().await;
+    drop(c);
+
+    // Recognised by its record on the next start: nothing changes.
+    let (daemon, c) = env.start(vec![]).await;
+    let again = agents(&c, cat.id).await;
+    assert_eq!(chordinator(&again).id, ch.id);
+    assert_eq!(again.iter().find(|a| a.id == legacy.id).unwrap().spec.name, "Chordinator-2");
+    assert_eq!(again.len(), 2);
     daemon.shutdown().await;
 }

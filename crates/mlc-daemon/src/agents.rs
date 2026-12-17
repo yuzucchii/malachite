@@ -127,8 +127,8 @@ impl Core {
         }
 
         let _guard = self.lifecycle.lock().await;
-        // 1. Validate the placement and make room under the online cap
-        //    (evicting idle agents only) before creating anything.
+        // 1. Validate the placement and check the online cap before creating
+        //    anything (idle agents are turned off only once the rest worked).
         enum NewRoom {
             Channel(String),
             Thread { forum: ChannelId, title: String },
@@ -155,7 +155,7 @@ impl Core {
             }
         };
         if !builtin {
-            self.make_room(None).await.map_err(|reason| RpcError::new(ErrorCode::Conflict, reason))?;
+            self.room_check(None).map_err(|reason| RpcError::new(ErrorCode::Conflict, reason))?;
         }
 
         // 2. Branch + working copy, then the room, then the record; anything
@@ -194,6 +194,12 @@ impl Core {
             }
             NewRoom::Existing(room) => room,
         };
+
+        // 3. Make room under the cap (evicting idle agents only); if busy
+        //    agents filled it meanwhile, everything above is rolled back.
+        if !builtin {
+            self.make_room(None).await.map_err(|reason| RpcError::new(ErrorCode::Conflict, reason))?;
+        }
 
         let info = AgentInfo {
             id,

@@ -290,6 +290,14 @@ impl AgentEnv for DaemonEnv {
         crate::subzero::release_owner(&self.core, ctx.agent).await;
     }
 
+    fn inputs_dropped(&self, ctx: &AgentCtx, messages: &[MessageId]) {
+        // No turn took them: "Bring online" may deliver them again.
+        for m in messages {
+            self.core.dispatched.release(*m, ctx.agent);
+        }
+        tracing::info!("agent {} stopped with {} message(s) not yet taken; they can be delivered again", ctx.agent, messages.len());
+    }
+
     fn delegates(&self) -> Vec<String> { crate::delegate::available(&self.core) }
 
     async fn session_env(&self, ctx: &AgentCtx) -> (Vec<(String, String)>, Vec<PathBuf>) {

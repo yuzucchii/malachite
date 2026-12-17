@@ -3,7 +3,7 @@
 
 use crate::actor::{Core, UserInput};
 use crate::chat::{auto_commit, finish_turn_status};
-use crate::prompt::{coordinator_system_prompt, external_system_prompt_with, is_coordinator, PromptOptions};
+use crate::prompt::{coordinator_system_prompt, external_system_prompt_with, is_coordinator, PromptOptions, COORDINATOR_DISALLOWED_CLAUDE_TOOLS};
 use crate::tools::EXTERNAL_FINISH_TASK;
 use crate::writer::{CancelToken, MessageWriter};
 use futures::StreamExt;
@@ -80,6 +80,11 @@ impl ExternalState {
             reasoning_effort: effort,
             env,
             extra_write_paths,
+            disallowed_tools: if is_coordinator(&ctx) {
+                COORDINATOR_DISALLOWED_CLAUDE_TOOLS.iter().map(|t| t.to_string()).collect()
+            } else {
+                Vec::new()
+            },
         };
         let session = self.backend.start(cfg).await.map_err(|e| format!("failed to start agent backend: {e}"))?;
         self.session = Some(session);

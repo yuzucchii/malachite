@@ -18,6 +18,11 @@
 //!   not counted): bringing one more agent online turns off the least recently
 //!   active *idle* agents. Busy agents are never evicted; when only busy ones
 //!   are left, the request is refused. Lowering the setting applies at once.
+//!   Every running actor counts, an agent in error included (it may still run
+//!   what was queued); one with a message waiting in its mailbox counts as
+//!   busy, so it is never evicted before that message's turn starts. Spawn
+//!   checks the cap first but evicts only once its room and working copy
+//!   exist, so a spawn that fails turns nobody off.
 //! * **Activity** (last turn start or end, `/agent on`, spawn) is kept in
 //!   memory and in the store (`agents.last_active_ms`), so the LRU order
 //!   survives restarts. On restart, the most recently active online agents
@@ -38,6 +43,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Is this the built-in coordinator (never turned off, not counted by the cap)?
+/// Matched by handle: `crate::chordinator::ensure` keeps the name unique (an
+/// agent called that without being the recorded one is renamed aside) and
+/// spawn refuses it.
 pub(crate) fn is_builtin(info: &AgentInfo) -> bool { is_builtin_name(&info.spec.name) }
 
 /// Is `name` the built-in coordinator's name?
@@ -181,13 +189,19 @@ impl Core {
         Ok(out)
     }
 
-    /// Online agents that count against the cap (not built-in), excluding `except`.
-    fn counted_online(&self, except: Option<AgentId>) -> Vec<AgentInfo> {
+    /// Agents with a running actor that count against the cap (not
+    /// built-in; online or in error), excluding `except`, each with whether
+    /// it may be evicted (idle or in error, nothing waiting in its mailbox).
+    fn counted_online(&self, except: Option<AgentId>) -> Vec<(AgentInfo, bool)> {
         let rts: Vec<_> = self.agents.read().values().cloned().collect();
         rts.iter()
             .filter(|rt| rt.handle.is_alive() && Some(rt.handle.id()) != except)
-            .map(|rt| rt.handle.info())
-            .filter(|i| i.state.lifecycle().is_online() && !is_builtin(i))
+            .map(|rt| (rt.handle.info(), rt.handle.has_pending_input()))
+            .filter(|(i, _)| (i.state.lifecycle().is_online() || i.state.lifecycle() == Lifecycle::Error) && !is_builtin(i))
+            .map(|(i, pending)| {
+                let evictable = !pending && i.state.lifecycle() != Lifecycle::Busy;
+                (i, evictable)
+            })
             .collect()
     }
 
@@ -200,13 +214,17 @@ impl Core {
         self.evict_beyond(cap.saturating_sub(1), incoming).await
     }
 
-    /// Turn off least recently active idle agents until at most `keep` are
-    /// online (busy ones count but are never evicted). Errs, evicting
-    /// nothing, when the busy agents alone are more than `keep`.
-    async fn evict_beyond(self: &Arc<Self>, keep: usize, except: Option<AgentId>) -> Result<Vec<AgentId>, String> {
+    /// Would [`Core::make_room`] succeed? Turns nobody off.
+    pub(crate) fn room_check(&self, incoming: Option<AgentId>) -> Result<(), String> {
+        self.eviction_plan(self.max_online().saturating_sub(1), incoming).map(|_| ())
+    }
+
+    /// The agents to turn off so at most `keep` are online, least recently
+    /// active first; Err when the ones that can't be evicted are more.
+    fn eviction_plan(&self, keep: usize, except: Option<AgentId>) -> Result<Vec<AgentInfo>, String> {
         let online = self.counted_online(except);
         let Some(excess) = online.len().checked_sub(keep).filter(|n| *n > 0) else { return Ok(Vec::new()) };
-        let mut idle: Vec<&AgentInfo> = online.iter().filter(|i| i.state.lifecycle() == Lifecycle::OnlineIdle).collect();
+        let mut idle: Vec<AgentInfo> = online.iter().filter(|(_, e)| *e).map(|(i, _)| i.clone()).collect();
         if idle.len() < excess {
             let cap = self.max_online();
             return Err(format!(
@@ -216,17 +234,29 @@ impl Core {
             ));
         }
         idle.sort_by_key(|i| self.activity.last_active(i));
+        idle.truncate(excess);
+        Ok(idle)
+    }
+
+    /// Turn off least recently active idle agents until at most `keep` are
+    /// online (busy ones count but are never evicted). Errs, evicting
+    /// nothing, when the busy agents alone are more than `keep`.
+    async fn evict_beyond(self: &Arc<Self>, keep: usize, except: Option<AgentId>) -> Result<Vec<AgentId>, String> {
+        let plan = self.eviction_plan(keep, except)?;
         let cap = self.max_online();
         let mut evicted = Vec::new();
-        for info in idle.into_iter().take(excess) {
-            // It may have started a turn since: never evict a busy agent.
-            if self.agent_rt(info.id).is_some_and(|rt| rt.handle.info().state.lifecycle() == Lifecycle::Busy) {
+        for info in plan {
+            // It may have started a turn, or got a message, since: never evict a busy agent.
+            if self
+                .agent_rt(info.id)
+                .is_some_and(|rt| rt.handle.has_pending_input() || rt.handle.info().state.lifecycle() == Lifecycle::Busy)
+            {
                 continue;
             }
             let notice = format!(
                 "{} was turned off to stay within the limit of {cap} online agents (it was the least recently active). Its work and history stay; bring it back with `/agent on {}`.",
                 info.spec.name,
-                at(info)
+                at(&info)
             );
             if let Err(e) = self.turn_off(info.id, Some(notice)).await {
                 tracing::warn!("evict agent {:?}: {e}", info.id);
@@ -354,7 +384,7 @@ impl Core {
     /// (they count, so fewer idle ones remain).
     pub(crate) async fn apply_online_cap(self: &Arc<Self>) {
         let _guard = self.lifecycle.lock().await;
-        let busy = self.counted_online(None).iter().filter(|i| i.state.lifecycle() == Lifecycle::Busy).count();
+        let busy = self.counted_online(None).iter().filter(|(_, evictable)| !evictable).count();
         if let Err(reason) = self.evict_beyond(self.max_online().max(busy), None).await {
             tracing::warn!("online cap: {reason}");
         }

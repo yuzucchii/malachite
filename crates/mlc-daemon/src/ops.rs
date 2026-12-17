@@ -139,6 +139,9 @@ pub(crate) async fn delete_category(core: &Arc<Core>, id: CategoryId) -> RpcResu
         drop(w);
     }
     core.store.delete_category(id)?;
+    if let Err(e) = core.store.delete_setting(&crate::chordinator::marker_key(id)) {
+        tracing::debug!("forget the coordinator of category {id}: {e}");
+    }
     let dir = core.cfg.category_dir(id);
     tokio::task::spawn_blocking(move || {
         if dir.exists()
@@ -196,6 +199,15 @@ pub(crate) fn free_channel_name(core: &Core, category: CategoryId, base: &str) -
 
 pub(crate) async fn delete_channel(core: &Arc<Core>, id: ChannelId) -> RpcResult<()> {
     let ch = core.channel(id)?;
+    // The built-in `@chordinator` lives here: it is always present.
+    if core.cfg.chordinator
+        && let Some(a) = core.store.list_agents(Some(ch.category))?.into_iter().find(|a| a.room.channel == id && crate::lifecycle::is_builtin(a))
+    {
+        return Err(RpcError::new(
+            ErrorCode::Conflict,
+            format!("#{} can't be deleted: it is where {} lives, and every project keeps its coordinator", ch.name, crate::routing::at_name(&a.spec.name)),
+        ));
+    }
     core.stop_agents_where(|a| a.room.channel == id).await;
     let removed: Vec<AgentInfo> = core.store.list_agents(Some(ch.category))?.into_iter().filter(|a| a.room.channel == id).collect();
     core.store.delete_channel(id)?;

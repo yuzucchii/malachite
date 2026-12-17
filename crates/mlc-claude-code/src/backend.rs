@@ -125,6 +125,10 @@ pub fn claude_args(cfg: &AgentSessionConfig, resume: Option<&str>, extra: &[Stri
     a.push("--strict-mcp-config".into());
     a.push("--permission-prompt-tool".into());
     a.push(PERMISSION_PROMPT_TOOL.into());
+    if !cfg.disallowed_tools.is_empty() {
+        a.push("--disallowedTools".into());
+        a.push(cfg.disallowed_tools.join(","));
+    }
     if let Some(r) = resume.or(cfg.resume_session.as_deref()).filter(|s| !s.is_empty()) {
         a.push("--resume".into());
         a.push(r.to_string());

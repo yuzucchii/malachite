@@ -14,7 +14,7 @@ use mlc_protocol::{
 };
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -101,6 +101,8 @@ pub(crate) struct Shared {
     /// The backend holds a process (external) or its conversation in memory
     /// (chat loop); false once an idle external process was released.
     pub resident: AtomicBool,
+    /// Inputs sent to the mailbox that no turn has taken yet.
+    pub pending: AtomicUsize,
 }
 
 /// Cloneable handle to a running agent actor.
@@ -126,7 +128,20 @@ impl AgentHandle {
     /// (to route `Request::CancelMessage`).
     pub fn current_message(&self) -> Option<MessageId> { *self.shared.current.lock() }
     /// Send a raw command. Returns false if the actor has exited.
-    pub fn send(&self, cmd: AgentCommand) -> bool { self.tx.send(cmd).is_ok() }
+    pub fn send(&self, cmd: AgentCommand) -> bool {
+        let input = matches!(cmd, AgentCommand::UserMessage { .. } | AgentCommand::Deliver { .. });
+        if input {
+            self.shared.pending.fetch_add(1, Ordering::SeqCst);
+        }
+        let ok = self.tx.send(cmd).is_ok();
+        if input && !ok {
+            take_pending(&self.shared);
+        }
+        ok
+    }
+    /// A message is waiting for this agent (in its mailbox or queue): it is
+    /// about to be busy, even while its state still reads idle.
+    pub fn has_pending_input(&self) -> bool { self.shared.pending.load(Ordering::SeqCst) > 0 }
     /// Forward a human message.
     pub fn user_message(&self, text: impl Into<String>) -> bool {
         self.send(AgentCommand::UserMessage { text: text.into(), author: Author::Human, message: None })
@@ -183,6 +198,7 @@ pub fn spawn_agent_with(mut info: AgentInfo, backend: Backend, env: Arc<dyn Agen
         turns: AtomicU64::new(0),
         last_active_ms: AtomicU64::new(mlc_protocol::now_ms()),
         resident: AtomicBool::new(resident),
+        pending: AtomicUsize::new(0),
     });
     let kind = match backend {
         Backend::Chat(b) => Kind::Chat(ChatState::new(b)),
@@ -388,6 +404,46 @@ impl PermissionUi for ActorUi<'_> {
     }
 }
 
+/// One input fewer is waiting.
+fn take_pending(shared: &Shared) {
+    let _ = shared.pending.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+}
+
+/// Apply one mailbox command; true when the actor must stop.
+fn take_command(cmd: Option<AgentCommand>, queue: &mut VecDeque<UserInput>, token: Option<&CancelToken>, shared: &Shared, env: &dyn AgentEnv) -> bool {
+    match cmd {
+        None | Some(AgentCommand::Stop) => {
+            if let Some(t) = token { t.cancel(); }
+            return true;
+        }
+        Some(AgentCommand::Cancel) => {
+            if let Some(t) = token { t.cancel(); }
+        }
+        Some(AgentCommand::SetMode(mode)) => {
+            let info = {
+                let mut info = shared.info.lock();
+                info.spec.permission_mode = mode;
+                info.clone()
+            };
+            env.emit(Event::AgentUpserted(info));
+        }
+        Some(AgentCommand::UserMessage { text, author, message }) => {
+            queue.push_back(UserInput::plain(text, author, message));
+        }
+        Some(AgentCommand::Deliver { delivery, room_label }) => {
+            let mb = delivery.mentioned_by;
+            queue.push_back(UserInput {
+                text: delivery.text,
+                author: mb.author,
+                message: Some(mb.message),
+                mentioned_by: Some(mb),
+                room_label,
+            });
+        }
+    }
+    false
+}
+
 async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand>, done: watch::Sender<bool>) {
     let shared = runner.core.shared.clone();
     let env = runner.core.env.clone();
@@ -402,8 +458,15 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
 
     loop {
         if running.is_none() {
+            // Read what is already in the mailbox before starting a turn: a
+            // Stop sent after an input must not start that input's turn.
+            while !stopping {
+                let Ok(cmd) = rx.try_recv() else { break };
+                stopping = take_command(Some(cmd), &mut queue, token.as_ref(), &shared, &*env);
+            }
             if stopping { break; }
             if let Some(input) = queue.pop_front() {
+                take_pending(&shared);
                 let r = idle.take().expect("runner is idle");
                 let tok = CancelToken::new();
                 let queued: Vec<MessageId> = queue.iter().filter_map(|q| q.message).collect();
@@ -419,35 +482,9 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
         }
 
         tokio::select! {
-            cmd = rx.recv(), if !stopping => match cmd {
-                None | Some(AgentCommand::Stop) => {
+            cmd = rx.recv(), if !stopping => {
+                if take_command(cmd, &mut queue, token.as_ref(), &shared, &*env) {
                     stopping = true;
-                    queue.clear();
-                    if let Some(t) = &token { t.cancel(); }
-                }
-                Some(AgentCommand::Cancel) => {
-                    if let Some(t) = &token { t.cancel(); }
-                }
-                Some(AgentCommand::SetMode(mode)) => {
-                    let info = {
-                        let mut info = shared.info.lock();
-                        info.spec.permission_mode = mode;
-                        info.clone()
-                    };
-                    env.emit(Event::AgentUpserted(info));
-                }
-                Some(AgentCommand::UserMessage { text, author, message }) => {
-                    queue.push_back(UserInput::plain(text, author, message));
-                }
-                Some(AgentCommand::Deliver { delivery, room_label }) => {
-                    let mb = delivery.mentioned_by;
-                    queue.push_back(UserInput {
-                        text: delivery.text,
-                        author: mb.author,
-                        message: Some(mb.message),
-                        mentioned_by: Some(mb),
-                        room_label,
-                    });
                 }
             },
             r = async { running.as_mut().expect("running").await }, if running.is_some() => {
@@ -474,6 +511,23 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
                 }
             }
         }
+    }
+
+    // Inputs no turn took (queued, or still in the mailbox): the env forgets
+    // they reached this agent, so they can be delivered again.
+    let mut dropped: Vec<MessageId> = queue.drain(..).filter_map(|q| q.message).collect();
+    rx.close();
+    while let Ok(cmd) = rx.try_recv() {
+        match cmd {
+            AgentCommand::UserMessage { message, .. } => dropped.extend(message),
+            AgentCommand::Deliver { delivery, .. } => dropped.push(delivery.mentioned_by.message),
+            _ => {}
+        }
+    }
+    shared.pending.store(0, Ordering::SeqCst);
+    if !dropped.is_empty() {
+        let ctx = AgentCtx::from_info(&shared.info.lock());
+        env.inputs_dropped(&ctx, &dropped);
     }
 
     if let Some(mut r) = idle {

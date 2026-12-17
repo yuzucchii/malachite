@@ -5,8 +5,15 @@
 //!   category without one gets an agent named `chordinator` in its own
 //!   `#chordinator` channel, read-only, on the default provider
 //!   ([`default_provider`]). One that is offline or in error is brought back.
-//!   It can't be turned off (`crate::lifecycle`) and is not counted by the
+//!   It can't be turned off (`crate::lifecycle`), its channel can't be
+//!   deleted (`crate::ops::delete_channel`), and it is not counted by the
 //!   online cap. People can't spawn another agent with that name.
+//! * **Recognised by a record, not only its name.** The id of the agent mlcd
+//!   created is kept in the setting `agents.chordinator_of.<category>`. An
+//!   agent that is called `chordinator` without being that one (a user agent
+//!   from before the name was reserved) is renamed aside (`chordinator-2`,
+//!   with a notice in its room) and keeps working as a normal agent, so the
+//!   name, which mentions and the coordinator tools go by, stays unique.
 //! * **Editable config, written once.** `$MLC_HOME/agents/chordinator.md`
 //!   (its role prompt) and `$MLC_HOME/routing.toml` (the rule for messages
 //!   that name no agent, `crate::routing`) are written with their defaults if
@@ -172,12 +179,55 @@ pub(crate) async fn ensure_all(core: &Arc<Core>) {
     }
 }
 
+/// Setting that records which agent is the `@chordinator` of `category`.
+pub(crate) fn marker_key(category: CategoryId) -> String { format!("agents.chordinator_of.{category}") }
+
+/// The agent recorded as `category`'s `@chordinator`, if any.
+fn marked(core: &Core, category: CategoryId) -> Option<AgentId> {
+    let v = core.store.get_setting(&marker_key(category)).ok().flatten()?;
+    serde_json::from_value(v).ok()
+}
+
+/// Rename an agent that is called `chordinator` but is not the built-in one
+/// (`chordinator-2`, …): it stays a normal agent with its room, work and
+/// state, and the name stays the built-in's alone.
+async fn set_aside(core: &Arc<Core>, info: AgentInfo) -> RpcResult<()> {
+    let taken: Vec<String> = core.list_agents(Some(info.category))?.iter().map(|a| mlc_protocol::mention::handle(&a.spec.name)).collect();
+    let name = (2..).map(|n| format!("{}-{n}", info.spec.name)).find(|n| !taken.contains(&mlc_protocol::mention::handle(n))).expect("a free name");
+    let live = core.agent_rt(info.id).is_some_and(|rt| rt.handle.is_alive());
+    if live {
+        core.stop_agent(info.id).await?;
+    }
+    let renamed = core.store.update_agent(info.id, |a| a.spec.name = name.clone())?;
+    core.publish(Event::AgentUpserted(renamed.clone()));
+    if live && let Err(e) = core.restore_one(renamed.clone()).await {
+        tracing::warn!("agent {name} ({:?}) after its rename: {e}", info.id);
+    }
+    let text = format!(
+        "This agent is now called {}: {} is the name of the project's built-in coordinator. Its work, branch and history stay.",
+        at_name(&name),
+        at_name(CHORDINATOR)
+    );
+    core.publish(Event::MessageCreated(text_message(info.category, info.room, Author::System, &text)));
+    tracing::info!("agent {:?} called {} renamed to {name}: the name belongs to the built-in coordinator", info.id, info.spec.name);
+    Ok(())
+}
+
 /// `category` has its `@chordinator`, online: created if missing, brought
 /// back if offline or in error, moved off the `custom:mock` fallback once a
 /// real default provider exists (or onto the provider the setting names).
+/// Other agents with that name are renamed aside ([`set_aside`]).
 pub(crate) async fn ensure(core: &Arc<Core>, category: CategoryId) -> RpcResult<AgentInfo> {
     let _guard = core.provisioning.lock().await;
-    let existing = core.list_agents(Some(category))?.into_iter().find(is_builtin);
+    let mark = marked(core, category);
+    let mut existing = None;
+    for a in core.list_agents(Some(category))?.into_iter().filter(is_builtin) {
+        if existing.is_none() && Some(a.id) == mark {
+            existing = Some(a);
+        } else {
+            set_aside(core, a).await?;
+        }
+    }
     let Some(mut info) = existing else {
         let spec = AgentSpec {
             name: CHORDINATOR.to_string(),
@@ -188,6 +238,8 @@ pub(crate) async fn ensure(core: &Arc<Core>, category: CategoryId) -> RpcResult<
             reasoning_effort: None,
         };
         let info = core.spawn_agent_as(category, spec, AgentPlacement::NewChannel, None, true).await?;
+        let id = serde_json::to_value(info.id).map_err(|e| RpcError::internal(e.to_string()))?;
+        core.store.set_setting(&marker_key(category), &id)?;
         tracing::info!("created @chordinator ({:?}) in category {category}", info.id);
         return Ok(info);
     };
@@ -299,13 +351,16 @@ impl Core {
             crate::memory::agent_get(self, ctx, *id).await.map_err(|e| RpcError::bad_request(format!("memory record {id:?}: {}", e.message)))?;
         }
         let source = rt.handle.current_input();
+        let already = || {
+            RpcError::new(
+                ErrorCode::Conflict,
+                format!("{at} already has this message (it was mentioned in it or got it already) and does the work: don't hand it over again, only coordinate"),
+            )
+        };
         if let Some(src) = source
             && self.dispatched.has(src, target.id)
         {
-            return Err(RpcError::new(
-                ErrorCode::Conflict,
-                format!("{at} already has this message (it was mentioned in it or got it already) and does the work: don't hand it over again, only coordinate"),
-            ));
+            return Err(already());
         }
         let state = self.effective_state(&target);
         if !state.lifecycle().is_online() {
@@ -314,18 +369,32 @@ impl Core {
                 format!("{at} is {}: bring it online with agent_on first", state.lifecycle().label()),
             ));
         }
+        // Claim the message for the worker now (not after the hand-off is
+        // posted): of two parallel calls (Claude Code can make them), only one
+        // gets through. Released again if the hand-off doesn't happen.
+        if let Some(src) = source
+            && !self.dispatched.claim(src, target.id)
+        {
+            return Err(already());
+        }
+        let unclaim = || {
+            if let Some(src) = source {
+                self.dispatched.release(src, target.id);
+            }
+        };
         if !self.may_forward(me, target.id) {
+            unclaim();
             return Err(RpcError::new(ErrorCode::Conflict, format!("too many hand-offs to {at} in a short time; wait for it to answer")));
         }
         let ids: Vec<String> = memory.iter().map(|m| format!("{m:?}")).collect();
         let shown = if ids.is_empty() { task.to_string() } else { format!("{task}\n\nMemory: {}", ids.join(", ")) };
         let handoff = text_message(target.category, target.room, Author::Agent(me), &shown);
         self.publish(Event::MessageCreated(handoff.clone()));
-        if let Some(src) = source {
-            self.dispatched.claim(src, target.id);
-        }
         let mentioned = vec![MentionedAgent { id: target.id, name: target.spec.name.clone() }];
-        self.deliver(&target, &handoff, task, MentionRole::Delegated { by: me }, mentioned, memory);
+        if !self.deliver(&target, &handoff, task, MentionRole::Delegated { by: me }, mentioned, memory) {
+            unclaim();
+            return Err(RpcError::new(ErrorCode::Conflict, format!("{at} went offline before it got the hand-off; bring it online with agent_on and try again")));
+        }
         let room = self.room_label(target.room).unwrap_or_else(|| "its room".into());
         Ok(format!("Handed to {at} (in {room}) with {} memory record(s).", ids.len()))
     }

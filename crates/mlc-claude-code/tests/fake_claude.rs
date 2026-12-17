@@ -1,7 +1,7 @@
 //! ClaudeCodeBackend against a fake `claude` shell script emitting canned stream-json.
 
 use futures::StreamExt;
-use mlc_claude_code::ClaudeCodeBackend;
+use mlc_claude_code::{claude_args, ClaudeCodeBackend};
 use mlc_llm::{AgentBackend, AgentEvent, AgentSession, AgentSessionConfig, LlmResult, Usage};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -94,6 +94,7 @@ fn cfg(work: &Path, resume: Option<&str>) -> AgentSessionConfig {
         reasoning_effort: Some("high".into()),
         env: vec![],
         extra_write_paths: vec![],
+        disallowed_tools: vec![],
     }
 }
 
@@ -155,6 +156,7 @@ async fn full_turns_and_flags() {
     assert_eq!(settings["disableAllHooks"], true);
     assert_eq!(settings["permissions"]["disableBypassPermissionsMode"], "disable");
     assert!(!a.contains(&"--resume".to_string()));
+    assert!(!a.contains(&"--disallowedTools".to_string()), "no tool is taken away by default");
     let mcp: serde_json::Value = serde_json::from_str(&arg_after(&a, "--mcp-config").unwrap()).unwrap();
     assert_eq!(mcp["mcpServers"]["malachite"]["command"], "/usr/local/bin/mlc");
     assert_eq!(
@@ -328,4 +330,12 @@ async fn restart_after_shutdown_resumes() {
     collect(session.send("hi again".into()).await.unwrap()).await;
     assert_eq!(arg_after(&args(&env.work), "--resume").as_deref(), Some(sid.as_str()));
     session.shutdown().await.unwrap();
+}
+
+#[test]
+fn disallowed_tools_are_passed_on() {
+    let mut c = cfg(Path::new("/tmp/w"), None);
+    c.disallowed_tools = vec!["Bash".into(), "Edit".into(), "Task".into()];
+    let a = claude_args(&c, None, &[]);
+    assert_eq!(arg_after(&a, "--disallowedTools").as_deref(), Some("Bash,Edit,Task"));
 }

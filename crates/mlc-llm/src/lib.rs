@@ -149,6 +149,10 @@ pub struct AgentSessionConfig {
     /// cargo target dir).
     #[serde(default)]
     pub extra_write_paths: Vec<PathBuf>,
+    /// The backend's own built-in tools this session must not have (Claude
+    /// Code: `--disallowedTools`). Empty: the backend's defaults.
+    #[serde(default)]
+    pub disallowed_tools: Vec<String>,
 }
 
 /// Streamed output of an [`AgentSession`] turn.

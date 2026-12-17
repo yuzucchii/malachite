@@ -247,6 +247,11 @@ pub trait AgentEnv: Send + Sync + 'static {
     /// takes its next message. Default: nothing.
     async fn process_released(&self, _ctx: &AgentCtx) {}
 
+    /// The actor stopped with these messages still waiting (queued, or in its
+    /// mailbox): no turn took them. The daemon forgets that they reached the
+    /// agent, so bringing it back with one of them delivers it. Default: nothing.
+    fn inputs_dropped(&self, _ctx: &AgentCtx, _messages: &[MessageId]) {}
+
     /// Subscription CLIs available for [`Self::delegate`] (e.g. `["claude"]`),
     /// auto-detected by the implementation. Default: none.
     fn delegates(&self) -> Vec<String> { Vec::new() }

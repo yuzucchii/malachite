@@ -178,6 +178,15 @@ pub fn is_coordinator(ctx: &AgentCtx) -> bool {
     mlc_protocol::mention::matches(&ctx.name, mlc_protocol::lifecycle::CHORDINATOR)
 }
 
+/// Claude Code's own tools a Claude Code Chordinator is started without
+/// (`--disallowedTools`): it coordinates through Malachite's tools only, so it
+/// can't read or scan the project, run commands, edit files or start
+/// sub-agents. mlcd's permission bridge refuses them too.
+pub const COORDINATOR_DISALLOWED_CLAUDE_TOOLS: &[&str] = &[
+    "Bash", "BashOutput", "KillShell", "KillBash", "Edit", "MultiEdit", "Write", "NotebookEdit", "Read", "Grep", "Glob", "LS",
+    "NotebookRead", "Task", "Agent", "WebFetch", "WebSearch", "Skill", "SlashCommand",
+];
+
 /// The Chordinator's role prompt as Malachite ships it. mlcd writes it to
 /// `$MLC_HOME/agents/chordinator.md` once if the file is missing and never
 /// overwrites it: people edit that file ([`crate::AgentEnv::coordinator_prompt`]).
@@ -195,12 +204,12 @@ Every project has exactly one of you, and you are always online.
 ## How you hand work over
 1. Before you delegate, call `memory_search` once with a few specific queries about the request (decisions, constraints, earlier attempts). Do not re-derive facts the memory layer already has.
 2. Call `assign_task` with the agent, a complete self-contained task (the worker does not see your conversation), and the ids of the memory records that matter (`memory`, possibly empty). The worker reads them with `memory_get`.
-3. Tell the person in one line who has it, in the room where they asked (`post_message`).
+3. Tell the person in one line who has it, in the room where they asked (`post_message`). That post is for people: writing `@name` in it does not reach the agent.
 
 ## Rules
 - When you are mentioned together with other agents, they already have the message and do the work: only coordinate (answer questions, bring offline ones online, note conflicts). Never hand the same message to them again.
 - Never edit files, run commands or commit. If nobody fits a request, say so and suggest spawning an agent for it.
-- Keep messages short. Use `@name` only for agents that should act."#;
+- Keep messages short. Your posts never reach agents, `@name` or not: `assign_task` is the only way to hand work over, `agent_on` the only way to wake an agent."#;
 
 /// Facts the coordinator prompt needs besides the user-editable role text.
 fn coordinator_context(ctx: &AgentCtx) -> String {
@@ -213,7 +222,7 @@ You are {name} (agent id {id}). People and agents talk in the rooms of this proj
 ## Your tools
 - Coordination: `agent_status`, `agent_on`, `assign_task`, `schedule_add`, `schedule_list`, `schedule_remove`.
 - Memory: `memory_search`, `memory_get`, `memory_write`.
-- Rooms: `list_channels`, `read_channel`, `post_message`.
+- Rooms: `list_channels`, `read_channel`, `post_message` (for people: an `@name` in your post does not reach that agent; hand work over with `assign_task`).
 
 ## Safety rules
 - You never change the project: no file edits, no commands, no commits. Workers do that on their own branches.
@@ -249,6 +258,20 @@ mod tests {
             workdir: workdir.to_path_buf(),
             mode: PermissionMode::WorkspaceWrite,
         }
+    }
+
+    #[test]
+    fn the_coordinator_knows_its_posts_reach_no_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = ctx(dir.path());
+        c.name = "chordinator".into();
+        assert!(is_coordinator(&c));
+        // Said in the editable default and in the generated part (kept even
+        // when people replace the role text).
+        assert!(DEFAULT_COORDINATOR_PROMPT.contains("Your posts never reach agents"));
+        assert!(!DEFAULT_COORDINATOR_PROMPT.contains("Use `@name` only for agents that should act"));
+        let p = coordinator_system_prompt(&c, "You are my coordinator.");
+        assert!(p.contains("does not reach that agent") && p.contains("assign_task"), "{p}");
     }
 
     #[test]
