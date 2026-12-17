@@ -226,6 +226,73 @@ Surfaces (porcelain only): `PendingMerges`, `Conflicts { merge }`, `ResolveFile 
 `mlc vcs show <project> <file> <change>` (pull code). The UI uses a merge card in the room with one row per file:
 who, why, Choose another, Show code.
 
+### 6.1 F2 as built
+
+Where this differs from the sketch above, the code wins. Decisions made without the owner are marked **(decided)**.
+
+**Engine additions** (`mlc-vcs`, `pending.rs`; records stay `format: 1`, new fields default):
+- a pending merge keeps the branch merged in (`from`; `None` for a commit that raced its own branch, and for
+  records written before F2);
+- **questions are per file (decided):** `ask_merge_file(id, path, by, text)`. Asking again replaces the
+  question. It does not touch the decision;
+- `clear_merge_decision(id, path)` takes a decision back, so the file waits again. This is "picks can be undone".
+  Versions written by the old decision become unreferenced;
+- `merge_file_contents(id, path, Side(..) | Decided)` reads one version on request. Nothing else returns contents.
+
+**Protocol** (additive, `mlc_protocol::merge`): `PendingMerges { category }`, `Conflicts { category, merge }`,
+`ResolveFile { category, merge, path, pick, why }` (`pick`: a side, a change id or unique prefix, `combined`
+with the text, or `undecided`), `ShowVersion { category, merge, path, candidate }` (a side, a change, or the
+decided version), `FinishMerge` and `AbortMerge`. Each candidate is shown as a `ChangesetInfo` (author, message),
+never as contents. **ShowVersion is the only request that carries contents (decided):** UTF-8 text up to
+`MAX_VERSION_TEXT` (1 MiB, then `truncated`), and `text: None` for binary files. `Merged` gained an optional
+`merge` naming the waiting merge. This updates §5.1, where the shape was unchanged. Events: `MergePending` (a
+merge started waiting, or a question was asked), `MergeResolved` (one decision), and `MergeFinished` (landed
+with `landed: Some(changeset)`, also announced as `Committed`, or abandoned with `None`). Human-facing errors
+say "a merge `id` waiting for decisions" and never use storage words.
+
+**Who merges (decided):**
+- the agents a merge concerns are those whose branch it involves (`into` or `from` is their branch). They see,
+  decide and ask about only those merges. Other merges answer `PermissionDenied`;
+- when a merge starts waiting, mlcd publishes `MergePending` and gives each involved live agent a system notice.
+  A merge can start waiting because a person merged, because finishing found the target moved, or because an
+  agent's commit raced its branch (checked after every agent commit). The notice lists the files and the merge
+  id, includes the guideline, and says who finishes;
+- agents finish only merges *into* their own branch (raced commits). Merges into another branch, such as
+  `main`, are finished by a person, after seeing the agent's proposals. The person can change any decision;
+- **an agent's why is required, a person's may be empty (decided).** It is cut to one line of at most 300
+  characters.
+
+**Agent tools** (`mlc-agent/src/tools/merge.rs`; also exposed to Claude Code through the MCP bridge):
+`merge_conflicts` (versions as changes), `show_version` (contents, only when the messages are not enough),
+`resolve_conflict` (`pick`: target / incoming / ancestor / a change id / `combined`, plus `why`),
+`ask_about_conflict` and `finish_merge`. **A combined version is written with the normal edit tools (decided)**
+into the conflicted path in the agent's workspace, or `combined_from`. `resolve_conflict` then reads it back.
+That path is checked to be inside the workspace and not secret, so it stays sandboxed. A commit refused because
+the workspace waits now points at these tools. The guideline is `prompt::MERGE_GUIDELINE`. It is in every agent
+prompt (harness and external) and in the notice.
+
+**CLI:** `mlc vcs conflicts <project> [--merge id]`, `mlc vcs pick <project> <file> <version> [--why ..]`
+(`version`: `target`, `incoming`, `ancestor`, a change id, `combined --from <path>`, or `none` to take the
+decision back), `mlc vcs show <project> <file> [version]` (default: the chosen one), `mlc vcs finish <project>` and
+`mlc vcs abort <project>`. The merge is found from `--merge` (an id prefix), else as the one waiting on the file,
+else as the only one waiting. `mlc vcs merge` prints the waiting merge's id and exits 2.
+
+**UI:** `StoreState.merges` (per category) follows the three events and is refetched with everything else.
+`merges_for_room(room)` gives the merges involving the branch of the room's agent; such a room also needs
+attention. `AppStore` gains `pending_merges`, `resolve_file`, `show_version` (not kept in the store),
+`finish_merge` and `abort_merge`. The chat widget shows a merge card above the composer: a row per file with the
+chosen version (change, author, who chose it and why), the alternatives, the question if any, "Choose another"
+(a person's pick, no why needed), "Show code" (fetched on click, kept in the widget until hidden), and Finish /
+Abandon. The mock source seeds one merge (Quill's branch into main: one combined proposal, one question) and
+answers all six requests.
+
+Tests: `crates/mlc-vcs/tests/merge.rs` (`decisions_can_be_asked_about_taken_back_and_shown`),
+`crates/mlc-daemon/tests/merge_decisions.rs` (a person's merge with an agent's proposal, show code, choose
+another, finish, abort; an agent's raced commit asked about, decided and finished by the agent),
+`crates/mlc-cli/tests/cli.rs` (`vcs_merge_decisions`), `crates/mlc-ui-state/tests/state_reducer.rs`
+(`merges_track_events_and_rooms`, `mock_merge_decisions`), `crates/mlc-ui-chat` (card model,
+`merge_card_shows_code_chooses_and_finishes`), plus unit tests in `mlc-protocol`, `mlc-agent` and `mlc-cli`.
+
 ## 7. CI (later)
 
 A CI runner keeps its own fingerprint cache. Each run sends `Missing { have: <last built change>, want: <change> }`,
