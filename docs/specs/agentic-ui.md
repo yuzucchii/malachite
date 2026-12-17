@@ -79,11 +79,18 @@ the system category is off).
     retry) / `AgentOff` (`NeedsConfirm` for busy) / `AgentStatus` in `crates/mlc-daemon/src/lifecycle.rs`; the cap
     and LRU (`agents.last_active_ms`, store migration 3); restore of online agents after a restart; idle process
     release → `ReleaseOwner`, still online; `mlc agent on|off|status`. Tests: `crates/mlc-daemon/tests/lifecycle.rs`,
-    `resources.rs`, `subzero.rs`; `crates/mlc-agent/tests/task_scope.rs`. *Still open:* `PostMessage`, mention
-    delivery (`Delivery`/`mentioned_by`) and `routing.toml` routing (the `// C1: mention routing` stub), and the
-    `$MLC_HOME` defaults for `agents/chordinator.md` and `routing.toml`.
+    `resources.rs`, `subzero.rs`; `crates/mlc-agent/tests/task_scope.rs`.
+  - *Mentions/routing half: done with C2* (DECISIONS 85–86, 89). `PostMessage` / `SendMessage` →
+    `crates/mlc-daemon/src/routing.rs` (mention delivery with `mentioned_by`, the `routing.toml` rule, one delivery
+    per agent per message); `$MLC_HOME` defaults written once.
 - **C2, Chordinator** (after C1): the built-in agent per category, its prompt file, `Coordinator` role (no
   double dispatch), the memory-id hand-off (`MentionedBy::memory`), the schedule tools.
+  - *Done* (DECISIONS 87–88). `crates/mlc-daemon/src/chordinator.rs` (provisioning, default provider, the
+    coordinator actions) and `crates/mlc-agent/src/tools/coordinator.rs` (tools), `prompt.rs` (prompt). Mention
+    autocomplete data: `mention::suggest` (online first, `@chordinator` always). Tests:
+    `crates/mlc-daemon/tests/mentions.rs` (single/multiple/offline/unknown mentions, boot and restart, can't be
+    turned off, routing per config, no double dispatch, hand-off after memory search) and
+    `crates/mlc-agent/tests/coordinator.rs` (no-index guard with a counting env, tool offer, turn headers).
 - **C3, schedules** (mlc-subzero store + loop + outbox, mlcd `subzero.rs` posting, mlc-cli `schedule …`):
   replace the `Schedule*` stubs in sub-zero and the UI mock. Fired commands are tagged, run in their own process
   group, bounded by `DEFAULT_RUN_TIMEOUT_MS` and reported.

@@ -261,7 +261,10 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
   `check_permission` → may raise a `PermissionRequest` and await the human, index queries,
   channel listing/reading/posting within the category, and VCS commit/status/diff/delete.
 * `spawn_agent(info, backend: mlc_llm::Backend, env) -> AgentHandle` (mailbox:
-  `UserMessage`, `Cancel`, `Stop`, `SetMode`). One tokio task per agent.
+  `UserMessage`, `Deliver { delivery, room_label }`, `Cancel`, `Stop`, `SetMode`). One tokio task per agent.
+  A `Deliver` (mention, routed message, hand-off) becomes a `UserInput` with `mentioned_by`.
+  `UserInput::turn_text` adds a one-line header (who, where, why, other agents, memory ids) unless a person wrote
+  in the agent's own room. `AgentHandle::current_input()` and `turn()` let mlcd check what a turn answers.
 * **Chat loop** (OpenAI/xAI/mock): build `ChatRequest` = harness system prompt + spec prompt
   + repo map (budgeted, announced as `Part::ContextInjected`) + transcript + tools. Stream into a
   `Streaming` assistant message (deltas → `Event::MessageDelta`). Execute tool calls → `ToolCall`/
@@ -280,6 +283,13 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
   `invoke_tool(name, input) -> ToolOutput` is also used by the daemon for `Request::InvokeTool`.
   `finish_task { summary }` is always offered: it ends the task (not the agent) and frees its build dir and temp
   files through `AgentEnv::release_task`.
+* **Coordinator** (the built-in `@chordinator`, `prompt::is_coordinator`): `agent_tool_defs_for(env, ctx,
+  external)` offers it only `COORDINATOR_TOOLS` (`agent_status, agent_on, assign_task, schedule_add,
+  schedule_list, schedule_remove`, carried out by `AgentEnv::coordinate(CoordinatorAction)`) plus rooms and memory
+  tools. Workers never get those tools, and calls across the line are refused. Its system prompt is
+  `AgentEnv::coordinator_prompt` (the user's file) plus `prompt::coordinator_system_prompt`'s context. It gets no
+  repo map and no `ContextInjected`; `tests/coordinator.rs` checks this with a counting env (no index, file or
+  repo-map call, and `memory_search` before the hand-off).
 * `AgentHandle` reports the current task (the first line of the message that started the turn), last activity
   and whether the backend process is resident. An idle Claude Code process is stopped after `idle_stop` (10 min)
   and `AgentEnv::process_released` is called; the actor stays and resumes the session on the next message.
@@ -295,12 +305,26 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
   create branch `agent/<slug>-<4 chars>` from `main`, materialize the workdir, and start the agent actor
   with its backend. SendMessage to a room with a live agent forwards to it. `AuthorizeTool` maps
   Claude Code tool names: `Bash` → `check_command`; `Edit|Write|MultiEdit|NotebookEdit` → path
-  inside workdir; `Read|Grep|Glob|LS` → allow except secret dirs; `mcp__malachite__*` → allow;
+  inside workdir; `Read|Grep|Glob|LS` → allow except secret dirs; `mcp__malachite__*` (external and
+  coordinator tools; `InvokeTool` checks the agent's own offer) → allow;
   others → Ask. Approvals and pending permissions are persisted through the store and reloaded on start.
 * Lifecycle (`lifecycle.rs`): `AgentOn` / `AgentOff` / `AgentStatus`, `StopAgent` (= off with confirm), the
-  online cap and LRU eviction (`Activity`, persisted as `agents.last_active_ms`), restore of online agents on
-  start, and notices for messages sent to an offline or error agent. Spawn, on and off are serialized by
-  `core.lifecycle`. Setting `agents.max_online` applies at once (idle agents only).
+  online cap and LRU eviction (`Activity`, persisted as `agents.last_active_ms`), and restore of online agents on
+  start. Spawn, on and off are serialized by `core.lifecycle`. Setting `agents.max_online` applies at once (idle
+  agents only).
+* Mentions and routing (`routing.rs`, DECISIONS 85–86, 89): `post_human` keeps the message, parses its mentions
+  and delivers to each named online agent. Offline and unknown names give `MentionOutcome`s. A message that names
+  no agent follows the rule (`routing.toml` default agent → the room's agents → request → `@chordinator` → chat).
+  `Dispatched` is the (message, agent) ledger that makes every path deliver at most once. `PostMessage` answers
+  `PostResult`; `SendMessage` routes the same and adds system notices. `AgentOn { deliver }` uses
+  `deliver_existing`.
+* Chordinator (`chordinator.rs`, DECISIONS 87–88): `write_defaults` (`routing.toml`, `agents/chordinator.md`,
+  written once, never overwritten). `ensure_all` on start and `ensure` on `CreateCategory` (config flag
+  `chordinator`, default true; tests that count agents turn it off). Also `default_provider`, and
+  `coordinate(CoordinatorAction)`: status text, `agent_on`, `assign_task` (memory search this turn, readable ids,
+  not already delivered, online, rate-limited; posts the hand-off and delivers `Delegated`), and schedules
+  through `subzero::proxy`. `DaemonEnv::memory_search` records the turn for that check. Tests:
+  `tests/mentions.rs`.
 * Message persistence: insert on create, apply deltas in memory, upsert on finish plus a
   throttled checkpoint every 2s.
 * `ProviderId::Custom("mock")` is always registered (`ScriptedChat::echo()`) so the whole stack

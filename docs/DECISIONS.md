@@ -296,3 +296,41 @@ The owner was away while these were made. Each entry gives the decision and the 
     agent while its `claude -p` process runs. After 10 idle minutes (`IDLE_RELEASE_MS`) that process stops, mlcd
     asks sub-zero to end whatever it left (`ReleaseOwner`), and the agent stays online-idle; status shows it as
     "online · process released".
+
+### Mentions, routing and the Chordinator (C2, taken without the owner, 2026-12-17; docs/specs/agentic-ui.md Parts 2–3)
+85. **A message reaches each agent at most once, whatever the path.** Mentions, the routing rule, "Bring online"
+    (`AgentOn { deliver }`) and the Chordinator's `assign_task` all go through one in-memory ledger of
+    (message, agent), covering the last 4096 messages. A message that names agents goes only to them; the room's
+    own agents and the rule are skipped. When `@chordinator` is named together with at least one other existing
+    agent, it gets the `Coordinator` role ("they already have this message: coordinate only"). Every target is
+    claimed before anything is sent, and workers are sent theirs first. If it then calls `assign_task` for one of
+    them, the call is refused ("already has this message"), so the worker does the work exactly once.
+86. **Rule order for a message that names no agent:** (1) `routing.toml`'s `[[default_agent]]` for the channel,
+    (2) the agents living in the room (an agent's own channel gets everything, as before), (3) a request (the pure
+    `looks_like_request` heuristic) → the project's `@chordinator`, (4) otherwise chat. `routing.toml` is read on
+    every post, so edits apply without a restart. If it doesn't parse, steps 1 and 3 are skipped and the outcome
+    is `Unavailable` with the parse error. An offline, failed or ambiguous target is `Unavailable` too, with the
+    reason (`/agent on @x`); the message is always kept. `PostMessage` answers only the outcomes. `SendMessage`
+    (old clients) routes the same way and also posts system notices for what reached nobody.
+87. **One `@chordinator` per project, provisioned by mlcd.** It is created on start in every category and when a
+    category is created, in its own `#chordinator` channel. It runs in ReadOnly mode and gets no repo map. It is
+    offered only the coordinator tools (`agent_status`, `agent_on`, `assign_task`, `schedule_add|list|remove`)
+    plus rooms and memory; worker tools are refused if a model names them. Its system prompt is
+    `$MLC_HOME/agents/chordinator.md` (read every turn) plus a generated "where you are / your tools" section.
+    The file and `routing.toml` are written once if missing and never overwritten. A user agent can't be named
+    `chordinator`. Provider: the setting `agents.default_provider`, else the first signed-in provider, else Claude
+    Code if `claude` is installed, else `custom:mock`. A Chordinator on the mock fallback, or on a provider that
+    has gone, moves to the new default on the next start (always, when the setting names one).
+88. **`assign_task` is the only hand-off, and it needs a memory search first.** The Chordinator must have called
+    `memory_search` in the same turn (tracked per agent by a turn counter on `AgentHandle`). The memory ids it
+    passes must be readable by it. The target must be online (else "agent_on first") and within the forwarding
+    rate limit. The hand-off is posted in the worker's room as a message from `@chordinator` (task + "Memory:
+    mem_…"). The worker gets it as a `Delegated { by }` delivery carrying those ids, and its turn header tells it
+    to `memory_get` them before starting. Schedules go through the sub-zero proxy (C3 owns the store and loop).
+    Schedule targets are `#channel` / `@agent` names in the project, resolved by mlcd.
+89. **Agents answer in their own room.** A delivery from another room (a mention in `#general`, a routed request)
+    starts a turn in the agent's own room. The turn text has a one-line header: who, where (`#general`), why
+    (mentioned / routed / coordinate only / handed over), also-mentioned agents and memory ids. It also says to
+    answer briefly in the source room with `post_message` when that is expected. A message written in the agent's
+    own room reads as plain text, as before. Messages posted by agents do not route mentions (no agent ping-pong);
+    the existing agent-to-agent forwarding is unchanged.
