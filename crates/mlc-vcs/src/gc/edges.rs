@@ -12,10 +12,10 @@
 //! every regular file in `objects/` whose name starts with `seg-`, so a
 //! sibling file would be scanned as a segment (by this and by older builds).
 //!
-//! Format v1 (little endian):
+//! Format v2 (little endian; v2 = v1 plus file-version rows and edges, `MLCEDG01` files are rebuilt):
 //!
 //! ```text
-//! magic "MLCEDG01" | rows u32 | edges u32 | covered u64 | name_len u16 | name
+//! magic "MLCEDG02" | rows u32 | edges u32 | covered u64 | name_len u16 | name
 //! offs     rows × u64       payload offset of each parent record, strictly ascending
 //! ids      rows × [u8; 32]  each parent's id
 //! starts   (rows + 1) × u32 CSR: the children of row r are starts[r]..starts[r + 1]
@@ -48,11 +48,10 @@
 //! are never fsynced (a torn one fails validation) and a dry run never
 //! writes one.
 
-use super::mark::{decode_changeset_children, decode_tree_children};
+use super::mark::{decode_changeset_children, decode_tree_children, decode_version_children};
 use super::snapshot::{ObjIdx, Snapshot};
 use crate::error::{Result, VcsError};
 use crate::id::{ObjectId, ObjectKind};
-use crate::object::EntryKind;
 use crate::store::{ObjectStore, decode_payload};
 use memmap2::Mmap;
 use rayon::prelude::*;
@@ -60,7 +59,11 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-const MAGIC: &[u8; 8] = b"MLCEDG01";
+const MAGIC: &[u8; 8] = b"MLCEDG02";
+/// Format v1 (before file versions): its rows may come from a build that
+/// did not know the version edges of a tree, so it is never trusted: it fails
+/// validation like a damaged file and the next sweep rebuilds it.
+const MAGIC_V1: &[u8; 8] = b"MLCEDG01";
 /// Sidecar directory inside `objects/`.
 pub(crate) const EDGES_DIR: &str = "edges";
 const SUFFIX: &str = ".edges";
@@ -77,17 +80,14 @@ pub(crate) fn path(objects: &Path, segment: &str) -> PathBuf {
     dir(objects).join(format!("{segment}{SUFFIX}"))
 }
 
-/// The kind a parent expects for a child (what `mark` passes along).
-fn tree_child_kind(k: EntryKind) -> ObjectKind {
-    if k == EntryKind::Dir { ObjectKind::Tree } else { ObjectKind::Blob }
-}
-
-/// Children of a decoded tree or changeset body, with the kind each is
-/// expected to have.
+/// Children of a decoded object body, with the kind each is expected to
+/// have. The one definition of the object graph's edges: mark, fsck, the
+/// sidecars and cruft recovery all use it.
 pub(crate) fn decode_children(kind: ObjectKind, body: &[u8]) -> std::result::Result<Vec<(ObjectId, ObjectKind)>, String> {
     Ok(match kind {
         ObjectKind::Blob => vec![],
-        ObjectKind::Tree => decode_tree_children(body)?.into_iter().map(|(h, k)| (h, tree_child_kind(k))).collect(),
+        ObjectKind::Tree => decode_tree_children(body)?,
+        ObjectKind::FileVersion => decode_version_children(body)?,
         ObjectKind::Changeset => {
             let (parents, tree) = decode_changeset_children(body)?;
             let mut v: Vec<(ObjectId, ObjectKind)> =
@@ -137,6 +137,10 @@ impl EdgeFile {
         };
         // SAFETY: sidecars are written once (tmp + rename) and never modified.
         let map = unsafe { Mmap::map(&f) }.ok()?;
+        if map.len() >= 8 && &map[..8] == MAGIC_V1 {
+            tracing::debug!("gc: edge sidecar {} predates file versions; rebuilt", path.display());
+            return None;
+        }
         match Self::validate(map, segment, segment_len) {
             Ok(e) => Some(e),
             Err(why) => {
@@ -418,7 +422,7 @@ pub(crate) fn build_missing(store: &ObjectStore, snap: &Snapshot, index: &mut Ed
     for (i, l) in snap.loc.iter().enumerate() {
         if let Some(&k) = pos.get(l.seg as usize)
             && k != usize::MAX
-            && matches!(l.kind(), Some(ObjectKind::Tree | ObjectKind::Changeset))
+            && matches!(l.kind(), Some(ObjectKind::Tree | ObjectKind::Changeset | ObjectKind::FileVersion))
         {
             per[k].push(i as ObjIdx);
         }
@@ -511,13 +515,13 @@ pub(crate) fn remove_orphans(store: &ObjectStore) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::object::{Changeset, Tree, TreeEntry};
+    use crate::object::{Changeset, EntryKind, Tree, TreeEntry};
     use mlc_protocol::ChangesetId;
 
     fn tree(s: &ObjectStore, entries: &[(&str, EntryKind, ObjectId)]) -> ObjectId {
         let entries = entries
             .iter()
-            .map(|(n, k, h)| TreeEntry { name: n.to_string(), kind: *k, hash: *h, exec: false })
+            .map(|(n, k, h)| TreeEntry { name: n.to_string(), kind: *k, hash: *h, exec: false, version: None })
             .collect();
         s.put(ObjectKind::Tree, &Tree { entries }.encode()).unwrap()
     }

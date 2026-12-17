@@ -772,7 +772,7 @@ mod tests {
     fn tree(repo: &Repo, entries: &[(&str, EntryKind, ObjectId)]) -> ObjectId {
         let entries = entries
             .iter()
-            .map(|(n, k, h)| TreeEntry { name: n.to_string(), kind: *k, hash: *h, exec: false })
+            .map(|(n, k, h)| TreeEntry { name: n.to_string(), kind: *k, hash: *h, exec: false, version: None })
             .collect();
         repo.store().put(ObjectKind::Tree, &Tree { entries }.encode()).unwrap()
     }

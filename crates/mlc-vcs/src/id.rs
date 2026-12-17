@@ -12,6 +12,9 @@ pub enum ObjectKind {
     Blob = 1,
     Tree = 2,
     Changeset = 3,
+    /// A file version: `{ fingerprint, parents, change }` (per-file history,
+    /// see [`crate::FileVersion`]).
+    FileVersion = 4,
 }
 
 impl ObjectKind {
@@ -20,6 +23,7 @@ impl ObjectKind {
             1 => Some(Self::Blob),
             2 => Some(Self::Tree),
             3 => Some(Self::Changeset),
+            4 => Some(Self::FileVersion),
             _ => None,
         }
     }

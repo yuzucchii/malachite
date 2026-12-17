@@ -43,6 +43,7 @@ enum Msg {
     Diff(oneshot::Sender<Result<Vec<FileChange>>>),
     Commit { author: Author, message: String, reply: oneshot::Sender<Result<Option<ChangesetInfo>>> },
     DeleteFile { path: String, reply: oneshot::Sender<Result<Vec<String>>> },
+    MoveFile { from: String, to: String, reply: oneshot::Sender<Result<Vec<String>>> },
     Restore { path: String, from: Option<ChangesetId>, reply: oneshot::Sender<Result<Vec<String>>> },
     SyncFrom { branch: String, author: Author, reply: oneshot::Sender<Result<MergeOutcome>> },
     Head(oneshot::Sender<Result<ChangesetId>>),
@@ -55,7 +56,9 @@ impl Msg {
         match self {
             Msg::Status(r) | Msg::Diff(r) => drop(r.send(Err(e))),
             Msg::Commit { reply, .. } => drop(reply.send(Err(e))),
-            Msg::DeleteFile { reply, .. } | Msg::Restore { reply, .. } => drop(reply.send(Err(e))),
+            Msg::DeleteFile { reply, .. } | Msg::Restore { reply, .. } | Msg::MoveFile { reply, .. } => {
+                drop(reply.send(Err(e)))
+            }
             Msg::SyncFrom { reply, .. } => drop(reply.send(Err(e))),
             Msg::Head(r) => drop(r.send(Err(e))),
             Msg::Panic(r) | Msg::Close(r) => drop(r.send(Err(e))),
@@ -128,6 +131,15 @@ impl WorkspaceHandle {
         self.call(|reply| Msg::DeleteFile { path, reply }).await
     }
 
+    /// Move a file or directory within the working copy. The next commit
+    /// records the move, so each moved file keeps its history (even if it is
+    /// also edited before that commit). Fails if `to` exists. Returns the
+    /// moved files' new paths.
+    pub async fn move_file(&self, from: &str, to: &str) -> Result<Vec<String>> {
+        let (from, to) = (from.to_string(), to.to_string());
+        self.call(|reply| Msg::MoveFile { from, to, reply }).await
+    }
+
     /// Restore a file or directory from `from` (default: the working copy's
     /// parent), or from the actor's trash of deleted files. Returns restored paths.
     pub async fn restore(&self, path: &str, from: Option<ChangesetId>) -> Result<Vec<String>> {
@@ -182,6 +194,10 @@ struct StateFile {
     base: ChangesetId,
     dirstate: HashMap<String, DirEntry>,
     trash: HashMap<String, (EntryKind, ObjectId, bool)>,
+    /// Moves not committed yet: destination → source path in `base`
+    /// (absent in state files written before moves were recorded).
+    #[serde(default)]
+    moves: BTreeMap<String, String>,
 }
 
 struct ActorState {
@@ -194,6 +210,8 @@ struct ActorState {
     base_files: FlatTree,
     dirstate: HashMap<String, DirEntry>,
     trash: HashMap<String, FileMeta>,
+    /// Uncommitted moves: destination → source path in `base`.
+    moves: BTreeMap<String, String>,
 }
 
 fn state_path(repo: &Repo, workdir: &Path) -> PathBuf {
@@ -337,8 +355,9 @@ impl ActorState {
                 trash: saved
                     .trash
                     .into_iter()
-                    .map(|(k, (kind, hash, exec))| (k, FileMeta { kind, hash, exec }))
+                    .map(|(k, (kind, hash, exec))| (k, FileMeta::new(kind, hash, exec)))
                     .collect(),
+                moves: saved.moves,
                 repo,
                 branch,
                 workdir,
@@ -354,6 +373,7 @@ impl ActorState {
                 base_tree,
                 dirstate: HashMap::new(),
                 trash: HashMap::new(),
+                moves: BTreeMap::new(),
                 repo,
                 branch,
                 workdir,
@@ -379,6 +399,7 @@ impl ActorState {
             base: self.base,
             dirstate: self.dirstate.clone(),
             trash: self.trash.iter().map(|(k, m)| (k.clone(), (m.kind, m.hash, m.exec))).collect(),
+            moves: self.moves.clone(),
         };
         let data = rmp_serde::to_vec(&sf).map_err(|e| VcsError::Other(e.to_string()))?;
         fsutil::atomic_write(&self.state_path, &data)
@@ -471,10 +492,10 @@ impl ActorState {
         let working = self.working_files()?;
         let head_tree = self.repo.tree_of(&head)?;
         let head_files = tree_ops::flatten(&self.repo.inner.store, &head_tree)?;
-        if working == head_files {
+        if tree_ops::same_files(&working, &head_files) {
             self.set_base(head, head_tree, head_files);
             self.persist()?;
-        } else if working == self.base_files {
+        } else if tree_ops::same_files(&working, &self.base_files) {
             self.transition(head)?;
             self.persist()?;
         }
@@ -552,7 +573,7 @@ impl ActorState {
                     && d.symlink == f.is_symlink
                     && mt.saturating_add(RACY_NS) < d.recorded_ns
                 {
-                    out.insert(f.rel.clone(), FileMeta { kind, hash: d.hash, exec });
+                    out.insert(f.rel.clone(), FileMeta::new(kind, d.hash, exec));
                     continue;
                 }
             }
@@ -565,7 +586,7 @@ impl ActorState {
                 let hash = ObjectId::compute(ObjectKind::Blob, &data);
                 let kind = if f.is_symlink { EntryKind::Symlink } else { EntryKind::File };
                 let exec = !f.is_symlink && fsutil::is_exec(&md);
-                Some((f.rel, FileMeta { kind, hash, exec }, dir_entry(&md, hash, now)))
+                Some((f.rel, FileMeta::new(kind, hash, exec), dir_entry(&md, hash, now)))
             })
             .collect();
         for (rel, m, d) in hashed {
@@ -581,7 +602,7 @@ impl ActorState {
         let mut changes = Vec::new();
         for (p, m) in &working {
             match self.base_files.get(p) {
-                Some(b) if b == m => {}
+                Some(b) if b.same_content(m) => {}
                 b => changes.push((p.clone(), b.copied(), Some(*m))),
             }
         }
@@ -607,6 +628,9 @@ impl ActorState {
             }
             Msg::DeleteFile { path, reply } => {
                 let _ = reply.send(self.delete_file(&path));
+            }
+            Msg::MoveFile { from, to, reply } => {
+                let _ = reply.send(self.move_file(&from, &to));
             }
             Msg::Restore { path, from, reply } => {
                 let _ = reply.send(self.restore(&path, from));
@@ -694,26 +718,43 @@ impl ActorState {
                     if hash != m.hash {
                         self.dirstate.remove(path);
                     }
-                    map.insert(path.clone(), Some(FileMeta { hash, ..*m }));
+                    map.insert(path.clone(), Some(FileMeta { hash, version: None, ..*m }));
                 }
             }
         }
-        let tree = tree_ops::apply_changes(store, &mut w, &self.base_tree, &map)?;
-        let (id, cs) = repo.write_changeset(&mut w, vec![self.base], tree, &author, &self.branch, message, vec![])?;
+        // File versions: deleted files for rename detection, recorded moves
+        // whose source is in the base and whose destination is committed.
+        let deleted: Vec<FileMeta> =
+            map.iter().filter(|(_, m)| m.is_none()).filter_map(|(p, _)| self.base_files.get(p).copied()).collect();
+        let explicit: HashMap<String, FileMeta> = self
+            .moves
+            .iter()
+            .filter(|(to, _)| matches!(map.get(*to), Some(Some(_))))
+            .filter_map(|(to, from)| Some((to.clone(), *self.base_files.get(from)?)))
+            .collect();
+        let header = crate::repo::ChangeHeader::new(vec![self.base], &author, &self.branch, message);
+        let mut versions = header.versions(deleted, explicit);
+        let tree = tree_ops::apply_changes(store, &mut w, &self.base_tree, &map, Some(&mut versions))?;
+        let (id, cs) = repo.write_changeset(&mut w, header, tree, vec![])?;
         if repo.options().fsync {
             w.sync()?;
         }
         drop(w);
         match repo.inner.refs.cas(&self.branch, self.base, id, "commit", message) {
             Ok(()) => {
+                let assigned: HashMap<String, Option<ObjectId>> = versions.assigned.into_iter().collect();
                 for (p, m) in map {
                     match m {
-                        Some(m) => self.base_files.insert(p, m),
+                        Some(m) => {
+                            let version = assigned.get(&p).copied().flatten();
+                            self.base_files.insert(p, FileMeta { version, ..m })
+                        }
                         None => self.base_files.remove(&p),
                     };
                 }
                 self.base = id;
                 self.base_tree = tree;
+                self.moves.clear();
                 self.persist()?;
                 Ok(Some(cs.info(id)))
             }
@@ -727,6 +768,7 @@ impl ActorState {
                 )?;
                 // Working copy currently equals `tree`; move it to the merge result.
                 self.base_tree = tree;
+                self.moves.clear(); // recorded in `id`, which the merge contains
                 let to_tree = repo.tree_of(&out.head)?;
                 self.transition_from(&tree, out.head, to_tree)?;
                 self.persist()?;
@@ -759,7 +801,7 @@ impl ActorState {
             let data = fsutil::read_content(&a, is_link)?;
             let hash = w.put(ObjectKind::Blob, &data)?;
             let kind = if is_link { EntryKind::Symlink } else { EntryKind::File };
-            self.trash.insert(r.clone(), FileMeta { kind, hash, exec: !is_link && fsutil::is_exec(&md) });
+            self.trash.insert(r.clone(), FileMeta::new(kind, hash, !is_link && fsutil::is_exec(&md)));
             deleted.push(r);
         }
         drop(w);
@@ -769,6 +811,49 @@ impl ActorState {
         }
         self.persist()?;
         Ok(deleted)
+    }
+
+    fn move_file(&mut self, from: &str, to: &str) -> Result<Vec<String>> {
+        let from = fsutil::normalize_rel_path(from)?;
+        let to = fsutil::normalize_rel_path(to)?;
+        if from == to {
+            return Ok(vec![]);
+        }
+        if to.starts_with(&format!("{from}/")) {
+            return Err(VcsError::InvalidPath(format!("cannot move {from} into itself")));
+        }
+        let (abs_from, abs_to) = (self.workdir.join(&from), self.workdir.join(&to));
+        let md = std::fs::symlink_metadata(&abs_from).map_err(|_| VcsError::NotFound(from.clone()))?;
+        if std::fs::symlink_metadata(&abs_to).is_ok() {
+            return Err(VcsError::Other(format!("{to} already exists")));
+        }
+        let mut files: Vec<(String, PathBuf, bool)> = Vec::new();
+        if md.is_dir() {
+            collect_files(&abs_from, &from, &mut files)?;
+        } else {
+            files.push((from.clone(), abs_from.clone(), md.file_type().is_symlink()));
+        }
+        if let Some(parent) = abs_to.parent() {
+            std::fs::create_dir_all(parent).at(parent)?;
+        }
+        std::fs::rename(&abs_from, &abs_to).at(&abs_from)?;
+        let mut moved = Vec::with_capacity(files.len());
+        for (old, _, _) in files {
+            let new = format!("{to}{}", &old[from.len()..]);
+            // A file moved twice keeps its original source.
+            let source = self.moves.remove(&old).unwrap_or(old.clone());
+            if source != new {
+                self.moves.insert(new.clone(), source);
+            }
+            // rename(2) keeps inode and mtime: the dirstate entry stays valid.
+            if let Some(d) = self.dirstate.remove(&old) {
+                self.dirstate.insert(new.clone(), d);
+            }
+            moved.push(new);
+        }
+        moved.sort();
+        self.persist()?;
+        Ok(moved)
     }
 
     fn restore(&mut self, path: &str, from: Option<ChangesetId>) -> Result<Vec<String>> {
@@ -787,7 +872,7 @@ impl ActorState {
                     items.push((format!("{rel}/{p}"), m));
                 }
             }
-            Some(e) => items.push((rel.clone(), FileMeta { kind: e.kind, hash: e.hash, exec: e.exec })),
+            Some(e) => items.push((rel.clone(), FileMeta::of_entry(&e))),
             None => {}
         }
         if items.is_empty() {

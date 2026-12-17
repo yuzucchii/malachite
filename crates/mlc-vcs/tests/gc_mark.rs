@@ -38,7 +38,7 @@ fn blob(repo: &Repo, s: &str) -> ObjectId {
 
 fn tree(repo: &Repo, entries: &[(&str, EntryKind, ObjectId)]) -> ObjectId {
     let mut entries: Vec<TreeEntry> =
-        entries.iter().map(|(n, k, h)| TreeEntry { name: n.to_string(), kind: *k, hash: *h, exec: false }).collect();
+        entries.iter().map(|(n, k, h)| TreeEntry { name: n.to_string(), kind: *k, hash: *h, exec: false, version: None }).collect();
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     repo.store().put(ObjectKind::Tree, &Tree { entries }.encode()).unwrap()
 }
@@ -362,7 +362,7 @@ fn undecodable_tree_aborts_gc_and_is_reported_by_fsck() {
         (tr, below, c)
     };
     let body = Tree {
-        entries: vec![TreeEntry { name: "x".into(), kind: EntryKind::File, hash: below, exec: false }],
+        entries: vec![TreeEntry { name: "x".into(), kind: EntryKind::File, hash: below, exec: false, version: None }],
     }
     .encode();
     assert!(body.len() < 64, "small tree is stored raw");

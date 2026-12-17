@@ -27,6 +27,7 @@
 
 mod diff;
 mod error;
+mod filelog;
 mod fsutil;
 pub mod gc;
 mod git;
@@ -44,7 +45,7 @@ pub use error::{Result, VcsError};
 pub use fsutil::normalize_rel_path;
 pub use gc::{FsckReport, GcOptions, GcReport, PinGuard};
 pub use id::{ObjectId, ObjectKind};
-pub use object::{Changeset, EntryKind, Tree, TreeEntry};
+pub use object::{Changeset, EntryKind, FileVersion, Tree, TreeEntry, change_key};
 pub use refs::OpLogEntry;
 pub use repo::{MAX_IMPORT_FILE, MergeOutcome, Repo, RepoOptions};
 pub use store::{ObjectStore, StoreStats, WriteSession};

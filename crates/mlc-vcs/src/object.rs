@@ -1,4 +1,14 @@
-//! The object model: blobs, per-directory trees and changesets (rmp-encoded).
+//! The object model: blobs, per-directory trees, changesets and file
+//! versions (rmp-encoded).
+//!
+//! **File versions** (per-file history, `docs/VCS_FINGERPRINT_PLAN.md` §2,
+//! the Mercurial filelog analogue): a tree entry of a file names the version
+//! it holds next to its fingerprint (the blob id of its contents). A version
+//! records the fingerprint, the version(s) it was derived from and the change
+//! that introduced it. Trees written before file versions existed have no
+//! version in their entries; such an entry reads as a parentless version
+//! ([`FileVersion::root`]), which is stored only once something derives
+//! from it. Old repositories therefore open and keep working unchanged.
 
 use crate::error::{Result, VcsError};
 use crate::id::{ObjectId, ObjectKind};
@@ -18,8 +28,78 @@ pub enum EntryKind {
 pub struct TreeEntry {
     pub name: String,
     pub kind: EntryKind,
+    /// Directory: the subtree. File or symlink: the fingerprint (blob id) of
+    /// its contents.
     pub hash: ObjectId,
     pub exec: bool,
+    /// File or symlink: its [`FileVersion`] (`None` in trees written before
+    /// file versions existed: read as [`FileVersion::root`] of `hash`).
+    /// Encoded only when present, as the last field, so a tree without
+    /// versions keeps its pre-version encoding (and id), and old trees decode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<ObjectId>,
+}
+
+impl TreeEntry {
+    /// The version of a file entry, legacy entries included (their implicit
+    /// [`FileVersion::root`]). `None` for directories.
+    pub fn file_version(&self) -> Option<ObjectId> {
+        match self.kind {
+            EntryKind::Dir => None,
+            _ => Some(self.version.unwrap_or_else(|| FileVersion::root(self.hash).id())),
+        }
+    }
+}
+
+/// One version of a file (a Mercurial filelog node).
+///
+/// Its id is BLAKE3 of the record, so two histories that reach the same
+/// contents keep separate versions (different `change`) but share the one
+/// stored copy of the contents (the fingerprint).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileVersion {
+    /// Blob id of the contents.
+    pub fingerprint: ObjectId,
+    /// The version(s) this one was derived from: none for a new file (or one
+    /// whose history starts here), one for an edit or a move, two for a merge
+    /// (ours first).
+    pub parents: Vec<ObjectId>,
+    /// The change that introduced this version: the [`change_key`] of its
+    /// changeset (a changeset's id depends on its tree, which depends on this
+    /// record, so the id itself cannot be stored here). NULL for
+    /// [`FileVersion::root`].
+    pub change: ObjectId,
+    /// 1 + the highest parent generation; parentless versions are 1.
+    pub generation: u64,
+}
+
+impl FileVersion {
+    /// The parentless version a pre-version tree entry with contents
+    /// `fingerprint` reads as. Deterministic: equal contents give one id.
+    pub fn root(fingerprint: ObjectId) -> FileVersion {
+        FileVersion { fingerprint, parents: vec![], change: ObjectId::NULL, generation: 1 }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        rmp_serde::to_vec(self).expect("file version encodes")
+    }
+
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        rmp_serde::from_slice(b).map_err(|e| VcsError::Corrupt(format!("file version: {e}")))
+    }
+
+    pub fn id(&self) -> ObjectId {
+        ObjectId::compute(ObjectKind::FileVersion, &self.encode())
+    }
+}
+
+/// Identifies a change before its changeset id exists: BLAKE3 of the
+/// changeset's header (non-NULL parents, author, branch, message, time).
+/// [`Changeset::change_key`] recomputes it from a stored changeset, which is
+/// how a [`FileVersion::change`] is mapped back to its changeset.
+pub fn change_key(parents: &[ChangesetId], author: &str, branch: &str, message: &str, time_ms: u64) -> ObjectId {
+    let body = rmp_serde::to_vec(&(parents, author, branch, message, time_ms)).expect("change header encodes");
+    ObjectId(blake3::Hasher::new_derive_key("mlc-vcs change key v1").update(&body).finalize().into())
 }
 
 /// A directory: entries sorted by name.
@@ -74,6 +154,12 @@ impl Changeset {
         ObjectId::compute(ObjectKind::Changeset, &self.encode()).into()
     }
 
+    /// The key the file versions this changeset introduced carry
+    /// ([`FileVersion::change`]).
+    pub fn change_key(&self) -> ObjectId {
+        change_key(&self.parents, &self.author, &self.branch, &self.message, self.time_ms)
+    }
+
     pub fn author(&self) -> Author {
         author_from_str(&self.author)
     }
@@ -118,7 +204,13 @@ mod tests {
     #[test]
     fn roundtrip() {
         let t = Tree {
-            entries: vec![TreeEntry { name: "a".into(), kind: EntryKind::File, hash: ObjectId([3; 32]), exec: true }],
+            entries: vec![TreeEntry {
+                name: "a".into(),
+                kind: EntryKind::File,
+                hash: ObjectId([3; 32]),
+                exec: true,
+                version: None,
+            }],
         };
         assert_eq!(Tree::decode(&t.encode()).unwrap(), t);
         let a = Author::Agent(AgentId::new());
@@ -137,5 +229,55 @@ mod tests {
         assert_eq!(d, cs);
         assert_eq!(d.author(), a);
         assert_eq!(cs.id(), d.id());
+        assert_eq!(cs.change_key(), change_key(&cs.parents, &cs.author, "main", "m", 5));
+        assert_ne!(cs.change_key(), change_key(&cs.parents, &cs.author, "main", "m", 6));
+    }
+
+    /// The pre-version tree encoding (4-field entries), as older builds wrote it.
+    #[derive(Serialize)]
+    struct OldEntry {
+        name: String,
+        kind: EntryKind,
+        hash: ObjectId,
+        exec: bool,
+    }
+
+    #[derive(Serialize)]
+    struct OldTree {
+        entries: Vec<OldEntry>,
+    }
+
+    #[test]
+    fn trees_without_versions_keep_their_encoding_and_old_trees_decode() {
+        let old = OldTree {
+            entries: vec![
+                OldEntry { name: "a".into(), kind: EntryKind::File, hash: ObjectId([3; 32]), exec: true },
+                OldEntry { name: "d".into(), kind: EntryKind::Dir, hash: ObjectId([4; 32]), exec: false },
+            ],
+        };
+        let bytes = rmp_serde::to_vec(&old).unwrap();
+        let t = Tree::decode(&bytes).unwrap();
+        assert_eq!(t.entries[0].version, None);
+        assert_eq!(t.encode(), bytes, "no versions: byte-identical to the old encoding (same tree id)");
+        assert_eq!(t.entries[0].file_version(), Some(FileVersion::root(ObjectId([3; 32])).id()));
+        assert_eq!(t.entries[1].file_version(), None);
+        // With a version the entry grows a fifth field and round-trips.
+        let mut v = t.clone();
+        v.entries[0].version = Some(ObjectId([5; 32]));
+        let vb = v.encode();
+        assert_ne!(vb, bytes);
+        assert_eq!(Tree::decode(&vb).unwrap(), v);
+    }
+
+    #[test]
+    fn file_version_roundtrip_and_ids() {
+        let fp = ObjectId([1; 32]);
+        let root = FileVersion::root(fp);
+        assert_eq!(root.id(), FileVersion::root(fp).id(), "deterministic");
+        let v = FileVersion { fingerprint: fp, parents: vec![root.id()], change: ObjectId([2; 32]), generation: 2 };
+        assert_eq!(FileVersion::decode(&v.encode()).unwrap(), v);
+        let w = FileVersion { change: ObjectId([3; 32]), ..v.clone() };
+        assert_ne!(v.id(), w.id(), "same contents, different change: separate versions");
+        assert!(FileVersion::decode(b"\xc1").is_err());
     }
 }

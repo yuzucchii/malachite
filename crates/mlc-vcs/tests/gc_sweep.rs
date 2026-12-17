@@ -67,7 +67,7 @@ fn deleted_branch_history_is_collected_once_it_ages_out_of_retention() {
     // changesets, trees and blobs are condemned. Main is untouched.
     let r = repo.gc(&sweep_at(SystemTime::now() + 40 * DAY)).unwrap();
     assert!(r.oplog_compacted > 0, "{r:?}");
-    assert_eq!(r.condemned, 4 * 3, "4 changesets, 4 root trees, 4 blobs: {r:?}");
+    assert_eq!(r.condemned, 4 * 4, "4 changesets, 4 root trees, 4 blobs, 4 file versions: {r:?}");
     for c in &feature {
         assert!(!repo.store().contains(&(*c).into()));
         assert!(repo.changeset(c).is_err());

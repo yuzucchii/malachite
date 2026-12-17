@@ -378,7 +378,9 @@ fn write_shard(
                 }
                 w.write_all(&map[start..end]).at(&tmp)?;
                 let off = len + HEADER as u64;
-                if sidecars && matches!(loc.kind(), Some(ObjectKind::Tree | ObjectKind::Changeset)) {
+                if sidecars
+                    && matches!(loc.kind(), Some(ObjectKind::Tree | ObjectKind::Changeset | ObjectKind::FileVersion))
+                {
                     let children = match cm.edges.lookup(&cm.snap, i) {
                         Some((f, r)) => Some(f.children(r).collect()),
                         None => children_from_record(id, loc.flags, &map[loc.off as usize..end]),
@@ -611,18 +613,8 @@ pub(crate) fn recover(repo: &Repo, id: ObjectId) -> Result<usize> {
         }
         w.put(kind, &body)?;
         recovered += 1;
-        let children: Vec<ObjectId> = match kind {
-            ObjectKind::Blob => vec![],
-            ObjectKind::Tree => super::mark::decode_tree_children(&body)
-                .map_err(VcsError::Corrupt)?
-                .into_iter()
-                .map(|(h, _)| h)
-                .collect(),
-            ObjectKind::Changeset => {
-                let (parents, tree) = super::mark::decode_changeset_children(&body).map_err(VcsError::Corrupt)?;
-                parents.into_iter().map(ObjectId::from).chain([tree]).collect()
-            }
-        };
+        let children: Vec<ObjectId> =
+            edges::decode_children(kind, &body).map_err(VcsError::Corrupt)?.into_iter().map(|(c, _)| c).collect();
         for c in children {
             if !c.is_null() && seen.insert(c) {
                 queue.push(c);
@@ -698,14 +690,7 @@ mod tests {
         for (id, _) in store.index_entries() {
             let (kind, body) = store.get(&id).unwrap_or_else(|e| panic!("{id}: {e}"));
             assert_eq!(ObjectId::compute(kind, &body), id);
-            let children: Vec<ObjectId> = match kind {
-                ObjectKind::Blob => vec![],
-                ObjectKind::Tree => super::super::mark::decode_tree_children(&body).unwrap().into_iter().map(|c| c.0).collect(),
-                ObjectKind::Changeset => {
-                    let (p, t) = super::super::mark::decode_changeset_children(&body).unwrap();
-                    p.into_iter().map(ObjectId::from).chain([t]).collect()
-                }
-            };
+            let children: Vec<ObjectId> = edges::decode_children(kind, &body).unwrap().into_iter().map(|c| c.0).collect();
             for c in children.into_iter().filter(|c| !c.is_null()) {
                 assert!(store.contains(&c), "{id} references {c}, which is gone");
             }
@@ -777,7 +762,7 @@ mod tests {
         }
         repo.delete_branch("feature").unwrap();
         let ob = repo.store().put(ObjectKind::Blob, b"orphan 2").unwrap();
-        let entries = vec![TreeEntry { name: "o".into(), kind: EntryKind::File, hash: ob, exec: false }];
+        let entries = vec![TreeEntry { name: "o".into(), kind: EntryKind::File, hash: ob, exec: false, version: None }];
         repo.store().put(ObjectKind::Tree, &Tree { entries }.encode()).unwrap();
         let repo = reopen(repo);
         commit(&repo, "main", "src/f0.rs", "main again\n");
@@ -918,9 +903,11 @@ mod tests {
         let store = repo.store();
         let mut w = store.writer();
         let blob = w.put(ObjectKind::Blob, b"loser\n").unwrap();
-        let map = BTreeMap::from([("l.txt".to_string(), Some(FileMeta { kind: EntryKind::File, hash: blob, exec: false }))]);
-        let tree = crate::tree_ops::apply_changes(store, &mut w, &repo.tree_of(&head).unwrap(), &map).unwrap();
-        let (cs, _) = repo.write_changeset(&mut w, vec![head], tree, &Author::Human, "main", "loser", vec![]).unwrap();
+        let map = BTreeMap::from([("l.txt".to_string(), Some(FileMeta::new(EntryKind::File, blob, false)))]);
+        // No file versions: the orphans are exactly the blob, the tree and the changeset.
+        let tree = crate::tree_ops::apply_changes(store, &mut w, &repo.tree_of(&head).unwrap(), &map, None).unwrap();
+        let header = crate::repo::ChangeHeader::new(vec![head], &Author::Human, "main", "loser");
+        let (cs, _) = repo.write_changeset(&mut w, header, tree, vec![]).unwrap();
         drop(w);
         assert!(matches!(repo.inner.refs.cas("main", head, cs, "commit", "loser"), Err(VcsError::Stale { .. })));
         let orphans = [blob, tree, cs.into()];
@@ -1097,7 +1084,7 @@ mod tests {
                     }
                     68..=72 => {
                         let x = repo.store().put(ObjectKind::Blob, format!("orphan {}", rng.below(8)).as_bytes()).unwrap();
-                        let entries = vec![TreeEntry { name: "x".into(), kind: EntryKind::File, hash: x, exec: false }];
+                        let entries = vec![TreeEntry { name: "x".into(), kind: EntryKind::File, hash: x, exec: false, version: None }];
                         repo.store().put(ObjectKind::Tree, &Tree { entries }.encode()).unwrap();
                     }
                     73..=76 => {
