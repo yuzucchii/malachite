@@ -15,7 +15,12 @@ pub const ALL_TOOLS: &[&str] = &[
     "read_file", "write_file", "edit_file", "delete_file", "list_dir", "bash", "search_symbols", "grep", "repo_map",
     "outline", "list_channels", "read_channel", "post_message", "commit", "vcs_status", "vcs_diff", "stage_ui_build",
     "finish_task", "delegate",
+    // memory (docs/specs/memory-retrieval.md)
+    "memory_search", "memory_get", "memory_write",
 ];
+
+/// The memory tools, offered only when [`AgentEnv::has_memory`].
+pub const MEMORY_TOOLS: &[&str] = &["memory_search", "memory_get", "memory_write"];
 
 /// Tools offered to external agents (Claude Code has its own file/shell tools,
 /// but `rm` is locked so `delete_file` is included). `delegate` is not
@@ -23,6 +28,7 @@ pub const ALL_TOOLS: &[&str] = &[
 pub const EXTERNAL_TOOLS: &[&str] = &[
     "delete_file", "search_symbols", "grep", "repo_map", "outline", "list_channels", "read_channel", "post_message",
     "commit", "vcs_status", "vcs_diff", "stage_ui_build", "finish_task",
+    "memory_search", "memory_get", "memory_write",
 ];
 
 /// The name Claude Code gives `finish_task` (MCP server `malachite`).
@@ -149,6 +155,31 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
                 "cli": {"type": "string", "description": "Which CLI to use. Default: the first available."},
                 "timeout_s": {"type": "integer", "minimum": 1, "maximum": MAX_DELEGATE_TIMEOUT_S, "description": "Timeout in seconds. Default 600."}
             }), &["task"])),
+        // ── memory (docs/specs/memory-retrieval.md) ──
+        def("memory_search",
+            "Search the project's memory (decisions, constraints, session summaries) plus the global tier. Fuzzy, ranked, at most 10 hits per query, each with a short snippet, where it came from, and whether the files it was pinned to changed since (stale). Batch: pass several specific queries in `queries` in one call rather than calling repeatedly. Records you already received this session come back as ids only. Use memory_get for a full record.",
+            obj(json!({
+                "query": {"type": "string", "description": "What you are looking for: a few words, a tag or a path."},
+                "queries": {"type": "array", "items": {"type": "string"}, "maxItems": 8, "description": "Several queries at once; results are grouped per query."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 10, "description": "Hits per query. Default 10."},
+                "current": {"type": "string", "description": "Id of the record you are working from (records linked to it rank higher). Default: the one you last fetched or wrote."}
+            }), &[])),
+        def("memory_get",
+            "Fetch one memory record in full (body, pins, links, provenance). Call it after memory_search, for the hits you need.",
+            obj(json!({ "id": {"type": "string", "description": "Record id (mem_…)."} }), &["id"])),
+        def("memory_write",
+            "Record a decision, constraint or one-line session summary for later agents. Keep it short: a title and a few lines. It is saved with your current change and the versions of the `paths` it is about (so readers can tell when it goes stale), and a human reviews it. Use tier `unindexed` for longer notes that should only be reachable by id.",
+            obj(json!({
+                "title": {"type": "string", "description": "One line."},
+                "body": {"type": "string", "description": "A few lines: what and why."},
+                "kind": {"type": "string", "enum": ["decision", "constraint", "session", "other"], "description": "Default other."},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Project files this is about (relative paths, committed on your branch)."},
+                "derived_from": {"type": "array", "items": {"type": "string"}, "description": "Ids of records this one refines or replaces."},
+                "depends_on": {"type": "array", "items": {"type": "string"}, "description": "Ids of records this one relies on."},
+                "scope": {"type": "string", "enum": ["project", "global"], "description": "global = useful across projects. Default project."},
+                "tier": {"type": "string", "enum": ["searchable", "unindexed"], "description": "Default searchable."}
+            }), &["title"])),
     ];
     if for_external {
         all.into_iter().filter(|d| EXTERNAL_TOOLS.contains(&d.name.as_str())).collect()
@@ -165,6 +196,7 @@ pub fn agent_tool_defs(env: &dyn AgentEnv, for_external: bool, persistent: bool)
     tool_defs(for_external)
         .into_iter()
         .filter(|d| !(persistent && d.name == "finish_task"))
+        .filter(|d| env.has_memory() || !MEMORY_TOOLS.contains(&d.name.as_str()))
         .filter_map(|mut d| {
             if d.name != "delegate" {
                 return Some(d);
@@ -262,6 +294,9 @@ pub(crate) async fn run_tool(
         "stage_ui_build" => stage_ui_build(env, ctx, &input, ui).await,
         "finish_task" => finish_task(env, ctx, &input).await,
         "delegate" => delegate(env, ctx, &input, ui).await,
+        "memory_search" => memory_search(env, ctx, &input).await,
+        "memory_get" => memory_get(env, ctx, &input).await,
+        "memory_write" => memory_write(env, ctx, &input).await,
         other => Err(format!("unknown tool `{other}`. Available: {}", ALL_TOOLS.join(", "))),
     };
     match r {
@@ -883,6 +918,159 @@ async fn delegate(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: Option<
     let who = if out.cli.is_empty() { cli } else { out.cli };
     s.push_str(&format!("[delegate {who}: exit code {}]", out.exit_code));
     Ok(if out.exit_code == 0 && !out.timed_out { ok(s) } else { err(s) })
+}
+
+// ────────────────── memory (docs/specs/memory-retrieval.md) ──────────────────
+
+fn memory_id(s: &str) -> Result<mlc_protocol::MemoryId, String> {
+    s.trim().parse().map_err(|_| format!("`{s}` is not a memory record id (mem_…)"))
+}
+
+fn memory_ids(input: &Value, key: &str) -> Result<Vec<mlc_protocol::MemoryId>, String> {
+    match input.get(key) {
+        None | Some(Value::Null) => Ok(vec![]),
+        Some(Value::String(s)) => Ok(vec![memory_id(s)?]),
+        Some(Value::Array(a)) => a.iter().map(|v| v.as_str().ok_or_else(|| format!("`{key}` must list ids")).and_then(memory_id)).collect(),
+        Some(_) => Err(format!("`{key}` must be a list of ids")),
+    }
+}
+
+fn strings(input: &Value, key: &str) -> Vec<String> {
+    match input.get(key) {
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+        _ => vec![],
+    }
+}
+
+fn author_word(a: &Author) -> String {
+    match a {
+        Author::Human => "human".into(),
+        Author::Agent(id) => format!("agent {id:?}"),
+        Author::System => "system".into(),
+    }
+}
+
+async fn memory_search(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
+    let mut queries = strings(input, "queries");
+    if let Some(q) = opt_s(input, "query") {
+        queries.insert(0, q.to_string());
+    }
+    let limit = opt_u(input, "limit").unwrap_or(0).min(10) as u32;
+    let current = opt_s(input, "current").map(memory_id).transpose()?;
+    let r = env.memory_search(ctx, queries, limit, current).await.map_err(|e| format!("{e:#}"))?;
+    Ok(ok(render_memory_results(&r, mlc_protocol::now_ms())))
+}
+
+/// Compact text of a search result for the model.
+pub(crate) fn render_memory_results(r: &mlc_protocol::MemorySearchResult, now: u64) -> String {
+    let mut out = String::new();
+    for w in &r.warnings {
+        out.push_str(&format!("[config] {w}\n"));
+    }
+    if let Some(h) = &r.hint {
+        out.push_str(&format!("{h}\n"));
+    }
+    for g in &r.groups {
+        out.push_str(&format!("## `{}`", g.query));
+        if !g.expanded.is_empty() {
+            out.push_str(&format!(" (also: {})", g.expanded.join("; ")));
+        }
+        out.push('\n');
+        for (i, h) in g.hits.iter().enumerate() {
+            let mut flags = Vec::new();
+            if h.low_confidence { flags.push("low confidence".to_string()); }
+            if h.stale { flags.push(format!("STALE: {} changed since", h.stale_paths.join(", "))); }
+            if h.needs_review { flags.push("unreviewed".to_string()); }
+            let scope = if h.category.is_none() { " global" } else { "" };
+            out.push_str(&format!("{}. {:?} [{}{scope}] {}", i + 1, h.id, h.kind.as_str(), h.title));
+            if !flags.is_empty() { out.push_str(&format!("  ({})", flags.join("; "))); }
+            out.push('\n');
+            if !h.snippet.is_empty() { out.push_str(&format!("   {}\n", h.snippet)); }
+            let p = &h.provenance;
+            let mut from = vec![author_word(&p.author), ago(now, p.created_ms)];
+            if let Some(cs) = p.changeset { from.push(format!("change {}", cs.short())); }
+            if !p.pins.is_empty() { from.push(format!("about {}", p.pins.iter().map(|x| x.path.as_str()).collect::<Vec<_>>().join(", "))); }
+            out.push_str(&format!("   by {}\n", from.join(" · ")));
+        }
+        if !g.already_seen.is_empty() {
+            let ids: Vec<String> = g.already_seen.iter().map(|i| format!("{i:?}")).collect();
+            out.push_str(&format!("already sent this session: {}\n", ids.join(", ")));
+        }
+        if let Some(h) = &g.hint { out.push_str(&format!("{h}\n")); }
+        if g.hits.is_empty() && g.already_seen.is_empty() && g.hint.is_none() { out.push_str("no matches\n"); }
+    }
+    out
+}
+
+async fn memory_get(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
+    let id = memory_id(s_arg(input, "id")?)?;
+    let r = env.memory_get(ctx, id).await.map_err(|e| format!("{e:#}"))?;
+    Ok(ok(render_memory_record(&r, mlc_protocol::now_ms())))
+}
+
+pub(crate) fn render_memory_record(r: &mlc_protocol::MemoryRecord, now: u64) -> String {
+    let mut out = format!("{:?} [{}] {}\n", r.id, r.kind.as_str(), r.title);
+    let mut meta = vec![
+        if r.category.is_some() { "project".to_string() } else { "global".to_string() },
+        format!("by {}", author_word(&r.author)),
+        ago(now, r.created_ms),
+    ];
+    if let Some(cs) = r.changeset { meta.push(format!("change {}", cs.short())); }
+    if r.tier == mlc_protocol::MemoryTier::Unindexed { meta.push("unindexed".into()); }
+    if r.needs_review { meta.push("unreviewed".into()); }
+    out.push_str(&meta.join(" · "));
+    out.push('\n');
+    if !r.tags.is_empty() { out.push_str(&format!("tags: {}\n", r.tags.join(", "))); }
+    for p in &r.pins { out.push_str(&format!("about: {} (version {})\n", p.path, p.version)); }
+    let ids = |v: &[mlc_protocol::MemoryId]| v.iter().map(|i| format!("{i:?}")).collect::<Vec<_>>().join(", ");
+    if !r.derived_from.is_empty() { out.push_str(&format!("derived from: {}\n", ids(&r.derived_from))); }
+    if !r.depends_on.is_empty() { out.push_str(&format!("depends on: {}\n", ids(&r.depends_on))); }
+    if let Some(room) = r.session {
+        match room.thread {
+            Some(t) => out.push_str(&format!("written in: channel {:?}, post {:?}\n", room.channel, t)),
+            None => out.push_str(&format!("written in: channel {:?}\n", room.channel)),
+        }
+    }
+    if !r.body.is_empty() {
+        out.push('\n');
+        out.push_str(&r.body);
+        out.push('\n');
+    }
+    out
+}
+
+async fn memory_write(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
+    let kind = match opt_s(input, "kind") {
+        Some(k) => k.parse()?,
+        None => mlc_protocol::MemoryKind::Other,
+    };
+    let tier = match opt_s(input, "tier").map(|t| t.trim().to_ascii_lowercase()) {
+        None => mlc_protocol::MemoryTier::Searchable,
+        Some(t) if t == "searchable" => mlc_protocol::MemoryTier::Searchable,
+        Some(t) if t == "unindexed" => mlc_protocol::MemoryTier::Unindexed,
+        Some(t) => return Err(format!("unknown tier `{t}` (searchable or unindexed)")),
+    };
+    let category = match opt_s(input, "scope").map(|t| t.trim().to_ascii_lowercase()) {
+        None => Some(ctx.category),
+        Some(t) if t == "project" => Some(ctx.category),
+        Some(t) if t == "global" => None,
+        Some(t) => return Err(format!("unknown scope `{t}` (project or global)")),
+    };
+    let new = mlc_protocol::NewMemory {
+        category,
+        tier,
+        kind,
+        title: s_arg(input, "title")?.to_string(),
+        body: input.get("body").and_then(Value::as_str).unwrap_or("").to_string(),
+        tags: strings(input, "tags"),
+        paths: strings(input, "paths"),
+        derived_from: memory_ids(input, "derived_from")?,
+        depends_on: memory_ids(input, "depends_on")?,
+    };
+    let r = env.memory_write(ctx, new).await.map_err(|e| format!("{e:#}"))?;
+    let review = if r.needs_review { "; a human will review it" } else { "" };
+    Ok(ok(format!("Saved {:?} [{}] {}{review}.", r.id, r.kind.as_str(), r.title)))
 }
 
 #[cfg(test)]

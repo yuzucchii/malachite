@@ -9,6 +9,7 @@ use mlc_protocol::{
     AgentId, AgentInfo, CategoryId, Channel, ChangesetInfo, Event, FileChange, ForumThread, GrepHit, Message,
     PermissionMode, PermissionRequest, PermissionResolution, PermissionSubject, PolicyDecision, Room, SymbolHit,
 };
+use mlc_protocol::{MemoryId, MemoryRecord, MemorySearchResult, NewMemory};
 use mlc_protocol::subzero::UiBuild;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -261,6 +262,38 @@ pub trait AgentEnv: Send + Sync + 'static {
             .ok()
             .and_then(|p| p.parent().map(|d| d.join("mlc")))
             .unwrap_or_else(|| PathBuf::from("mlc"))
+    }
+
+    // ── memory (docs/specs/memory-retrieval.md) ──
+
+    /// Whether the `memory_*` tools are offered. Default: no memory here.
+    fn has_memory(&self) -> bool { false }
+
+    /// Fuzzy search over `ctx.category`'s searchable memory plus the global
+    /// tier: one group per query, at most `limit` (0 = 10, max 10) hits each.
+    /// `current`: the record the agent works from (`None` lets the
+    /// implementation pick, e.g. the record it last fetched). Records already
+    /// sent in this agent session come back as ids only.
+    async fn memory_search(
+        &self,
+        _ctx: &AgentCtx,
+        _queries: Vec<String>,
+        _limit: u32,
+        _current: Option<MemoryId>,
+    ) -> Result<MemorySearchResult> {
+        Err(anyhow::anyhow!("memory is not available here"))
+    }
+
+    /// The full record (it must be in `ctx.category` or the global tier).
+    async fn memory_get(&self, _ctx: &AgentCtx, _id: MemoryId) -> Result<MemoryRecord> {
+        Err(anyhow::anyhow!("memory is not available here"))
+    }
+
+    /// Write a record as the agent. Searchable records carry provenance (the
+    /// agent's current change and the pinned paths' versions) and are flagged
+    /// for human review.
+    async fn memory_write(&self, _ctx: &AgentCtx, _record: NewMemory) -> Result<MemoryRecord> {
+        Err(anyhow::anyhow!("memory is not available here"))
     }
 }
 

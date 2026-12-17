@@ -35,6 +35,9 @@
 //! * **Delegation.** `delegate { task, cli?, timeout_s? }` (only listed when
 //!   [`AgentEnv::delegates`] is non-empty) is gated by policy like the
 //!   command `delegate <cli>` and runs through [`AgentEnv::delegate`].
+//! * **Memory.** `memory_search`, `memory_get` and `memory_write`
+//!   (docs/specs/memory-retrieval.md) are offered when [`AgentEnv::has_memory`];
+//!   the daemon serves them with `mlc-memory` over the store.
 
 mod actor;
 mod chat;
@@ -48,4 +51,5 @@ pub use actor::{spawn_agent, spawn_agent_with, AgentCommand, AgentHandle, AgentO
 pub use env::{fs, AgentCtx, AgentEnv, ChannelListing, DelegateOutput, DelegateRequest, DirEntry, ExecOutput, ExecRequest};
 pub use tools::{
     agent_tool_defs, invoke_tool, tool_defs, truncate as truncate_tool_output, ALL_TOOLS, EXTERNAL_TOOLS, MAX_TOOL_OUTPUT,
+    MEMORY_TOOLS,
 };
