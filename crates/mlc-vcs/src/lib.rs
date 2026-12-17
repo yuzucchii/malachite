@@ -25,7 +25,12 @@
 //!   See `docs/VCS_FINGERPRINT_PLAN.md` §2.1.
 //! * [`Repo::workspace`] → [`WorkspaceHandle`]: an Erlang-style branch actor
 //!   owning a working copy (dirstate, commit, delete/restore, sync, supervisor
-//!   restart on panic), materialized with APFS `clonefile(2)` when possible.
+//!   restart on panic). Each file of a working copy is an APFS `clonefile(2)`
+//!   clone of its entry in the shared fingerprint cache
+//!   (`<cache>/<aa>/<fingerprint>`, written once, read-only;
+//!   [`RepoOptions::fp_cache`]), so copies share disk blocks; moving to
+//!   another change re-links only the changed paths. GC releases entries no
+//!   head or workspace needs. See `docs/VCS_FINGERPRINT_PLAN.md` §4.
 //! * [`Repo::export_git`]: gix export to `refs/heads/malachite/<branch>`.
 //! * [`gc`]: snapshot + parallel mark, write barrier and generations,
 //!   [`Repo::fsck`], [`Repo::gc`] (dry run by default; a sweep repacks,
@@ -43,6 +48,7 @@
 mod diff;
 mod error;
 mod filelog;
+mod fpcache;
 mod fsutil;
 pub mod gc;
 mod git;

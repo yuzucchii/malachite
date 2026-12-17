@@ -8,8 +8,11 @@
 //! log) before handling the next message.
 //!
 //! The working copy's dirstate (`path → (mtime, size, ino, hash)`) makes
-//! status O(stat) for unchanged files. Working copies are materialized with
-//! APFS `clonefile(2)` from a cached checkout when possible, otherwise written.
+//! status O(stat) for unchanged files. Every file of a working copy is an APFS
+//! `clonefile(2)` clone of its entry in the shared fingerprint cache
+//! (`crate::fpcache`, plan §4), copied where cloning is not possible. Moving
+//! a working copy to another change re-links only the paths whose contents
+//! changed.
 //!
 //! **Merges that wait for a decision** (`docs/VCS_FINGERPRINT_PLAN.md` §5.1).
 //! No conflict markers are ever written into a working copy:
@@ -255,6 +258,19 @@ pub(crate) fn state_file_roots(bytes: &[u8]) -> Option<(ChangesetId, Vec<ObjectI
     Some((sf.base, sf.trash.into_values().map(|(_, hash, _)| hash).collect()))
 }
 
+/// The bases of every persisted workspace (unreadable state files skipped).
+pub(crate) fn persisted_bases(repo: &Repo) -> Vec<ChangesetId> {
+    let dir = repo.dir().join("workspaces");
+    let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
+    rd.filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "state"))
+        .filter_map(|p| std::fs::read(p).ok())
+        .filter_map(|b| state_file_roots(&b))
+        .map(|(base, _)| base)
+        .collect()
+}
+
 fn now_ns() -> i64 {
     fsutil::now_ns() as i64
 }
@@ -435,7 +451,9 @@ impl ActorState {
         fsutil::atomic_write(&self.state_path, &data)
     }
 
-    /// Materialize `base` into the (missing or empty) workdir.
+    /// Materialize `base` into the (missing or empty) workdir: every file is
+    /// a clone of its entry in the shared fingerprint cache
+    /// (`crate::fpcache`), so it shares disk blocks with every other copy.
     fn materialize(&mut self) -> Result<()> {
         let repo = self.repo.clone();
         let _busy = repo.porcelain_op();
@@ -443,25 +461,10 @@ impl ActorState {
         if wd.exists() {
             let _ = std::fs::remove_dir(&wd);
         }
-        let mut cloned = false;
-        if !self.base_tree.is_null() && cfg!(target_os = "macos") {
-            match self.checkout_cache() {
-                Ok(cache) => {
-                    cloned = fsutil::clone_tree(&cache, &wd)?;
-                }
-                Err(e) => tracing::debug!("checkout cache unavailable: {e}"),
-            }
-        }
-        let flat = if cloned {
-            tree_ops::flatten(&self.repo.inner.store, &self.base_tree)?
-        } else {
-            if wd.exists() {
-                // A failed clone may leave a partial directory behind.
-                std::fs::remove_dir_all(&wd).at(&wd)?;
-            }
-            std::fs::create_dir_all(&wd).at(&wd)?;
-            self.repo.write_tree_to(&self.base_tree, &wd)?
-        };
+        std::fs::create_dir_all(&wd).at(&wd)?;
+        let flat = tree_ops::flatten(&repo.inner.store, &self.base_tree)?;
+        let files: Vec<(&str, FileMeta)> = flat.iter().map(|(p, m)| (p.as_str(), *m)).collect();
+        repo.place_files(&wd, &files, false)?;
         let now = now_ns();
         self.dirstate.clear();
         for (path, m) in &flat {
@@ -471,45 +474,6 @@ impl ActorState {
         }
         self.base_files = flat;
         Ok(())
-    }
-
-    /// A pristine checkout of `base` under `<repo>/checkouts/` used as a clone source.
-    fn checkout_cache(&self) -> Result<PathBuf> {
-        let root = self.repo.dir().join("checkouts");
-        let dir = root.join(self.base.to_hex());
-        if dir.exists() {
-            let _ = std::fs::File::open(&dir)
-                .and_then(|f| f.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now())));
-            return Ok(dir);
-        }
-        std::fs::create_dir_all(&root).at(&root)?;
-        let tmp = root.join(format!(".tmp-{}-{}", self.base.short(), now_ns()));
-        self.repo.write_tree_to(&self.base_tree, &tmp)?;
-        if std::fs::rename(&tmp, &dir).is_err() {
-            let _ = std::fs::remove_dir_all(&tmp);
-            if !dir.exists() {
-                return Err(VcsError::Other("could not create checkout cache".into()));
-            }
-        }
-        self.evict_caches(&root);
-        Ok(dir)
-    }
-
-    fn evict_caches(&self, root: &Path) {
-        let keep = self.repo.options().checkout_cache.max(1);
-        let Ok(rd) = std::fs::read_dir(root) else { return };
-        let mut dirs: Vec<(std::time::SystemTime, PathBuf)> = rd
-            .filter_map(|e| e.ok())
-            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-            .collect();
-        if dirs.len() <= keep {
-            return;
-        }
-        dirs.sort_by_key(|d| std::cmp::Reverse(d.0));
-        for (_, p) in dirs.into_iter().skip(keep) {
-            let _ = std::fs::remove_dir_all(p);
-        }
     }
 
     /// If the branch head moved away from our base (someone merged into us,
@@ -556,22 +520,23 @@ impl ActorState {
         let repo = self.repo.clone();
         let _busy = repo.porcelain_op();
         let store = &repo.inner.store;
+        // Only the paths whose contents changed (identical subtrees are
+        // skipped by id). Removals first, so a path that turns from a file
+        // into a folder (or back) is free when its new files arrive.
         let changes = tree_ops::diff_trees(store, from_tree, &to_tree)?;
-        let now = now_ns();
         for (path, _, after) in &changes {
-            match after {
-                None => {
-                    fsutil::remove_entry(&self.workdir, path)?;
-                    self.dirstate.remove(path);
-                }
-                Some(m) => {
-                    let data = store.get_kind(&m.hash, ObjectKind::Blob)?;
-                    let abs = self.workdir.join(path);
-                    fsutil::write_entry(&abs, &data, m.exec, m.kind == EntryKind::Symlink)?;
-                    if let Ok(md) = std::fs::symlink_metadata(&abs) {
-                        self.dirstate.insert(path.clone(), dir_entry(&md, m.hash, now));
-                    }
-                }
+            if after.is_none() {
+                fsutil::remove_entry(&self.workdir, path)?;
+                self.dirstate.remove(path);
+            }
+        }
+        let placed: Vec<(&str, FileMeta)> =
+            changes.iter().filter_map(|(p, _, after)| after.map(|m| (p.as_str(), m))).collect();
+        repo.place_files(&self.workdir, &placed, true)?;
+        let now = now_ns();
+        for (path, m) in &placed {
+            if let Ok(md) = std::fs::symlink_metadata(self.workdir.join(path)) {
+                self.dirstate.insert(path.to_string(), dir_entry(&md, m.hash, now));
             }
         }
         let files = tree_ops::flatten(store, &to_tree)?;

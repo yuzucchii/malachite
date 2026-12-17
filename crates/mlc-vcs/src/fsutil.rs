@@ -211,32 +211,59 @@ pub(crate) fn remove_entry(root: &Path, rel: &str) -> Result<()> {
     Ok(())
 }
 
-/// Clone a directory tree with APFS `clonefile(2)`. Returns `Ok(false)` if
-/// cloning is unsupported here (other OS / filesystem), so callers fall back to copying.
-pub(crate) fn clone_tree(src: &Path, dst: &Path) -> Result<bool> {
+/// Make room for a file at `abs`: its parent becomes a directory (replacing
+/// files found on the way) and a directory at `abs` is removed. A file or
+/// symlink at `abs` is left for the caller to rename over.
+pub(crate) fn clear_for_file(abs: &Path) -> Result<()> {
+    if let Some(parent) = abs.parent() {
+        ensure_dir(parent)?;
+    }
+    if let Ok(md) = std::fs::symlink_metadata(abs)
+        && md.is_dir()
+    {
+        std::fs::remove_dir_all(abs).at(abs)?;
+    }
+    Ok(())
+}
+
+/// Clone the file `src` to `dst` (which must not exist) with APFS
+/// `clonefile(2)`: `dst` shares `src`'s blocks and gets its mode and times.
+/// `Ok(false)` if cloning is unsupported here (other OS, filesystem or
+/// volume), so callers copy instead.
+pub(crate) fn clone_file(src: &Path, dst: &Path) -> std::io::Result<bool> {
     #[cfg(target_os = "macos")]
     {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
-        let s = CString::new(src.as_os_str().as_bytes()).map_err(|_| VcsError::InvalidPath(src.display().to_string()))?;
-        let d = CString::new(dst.as_os_str().as_bytes()).map_err(|_| VcsError::InvalidPath(dst.display().to_string()))?;
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent).at(parent)?;
-        }
+        let s = CString::new(src.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+        let d = CString::new(dst.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
         const CLONE_NOFOLLOW: u32 = 0x0001;
         // SAFETY: both pointers are valid NUL-terminated C strings.
-        let rc = unsafe { libc::clonefile(s.as_ptr(), d.as_ptr(), CLONE_NOFOLLOW) };
-        if rc == 0 {
+        if unsafe { libc::clonefile(s.as_ptr(), d.as_ptr(), CLONE_NOFOLLOW) } == 0 {
             return Ok(true);
         }
         let err = std::io::Error::last_os_error();
-        tracing::debug!("clonefile {} -> {} failed: {err}", src.display(), dst.display());
-        Ok(false)
+        match err.raw_os_error() {
+            Some(libc::ENOTSUP) | Some(libc::EXDEV) => Ok(false),
+            _ => Err(err),
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (src, dst);
         Ok(false)
+    }
+}
+
+/// Set a file's access and modification times to now (not following symlinks).
+pub(crate) fn touch_now(p: &Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| VcsError::InvalidPath(p.display().to_string()))?;
+    // SAFETY: valid C string; a null `times` means "now".
+    if unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), std::ptr::null(), libc::AT_SYMLINK_NOFOLLOW) } == 0 {
+        Ok(())
+    } else {
+        Err(VcsError::Io { path: p.to_path_buf(), source: std::io::Error::last_os_error() })
     }
 }
 

@@ -2,6 +2,7 @@
 
 use crate::error::{IoCtx, Result, VcsError};
 use crate::filelog::VersionCtx;
+use crate::fpcache::{FpCache, Placed};
 use crate::fsutil;
 use crate::id::{ObjectId, ObjectKind};
 use crate::merge::merge_trees;
@@ -30,8 +31,11 @@ pub struct RepoOptions {
     pub fsync: bool,
     /// zstd level for objects (default 3).
     pub zstd_level: i32,
-    /// How many cached checkouts (APFS clone sources) to keep (default 4).
-    pub checkout_cache: usize,
+    /// Root of the shared fingerprint cache that working copies are cloned
+    /// from (`docs/VCS_FINGERPRINT_PLAN.md` §4). Repositories sharing a root
+    /// share disk blocks. Default (`None`): `<repo>/cache/fp`. The daemon uses
+    /// `$MLC_HOME/cache/fp` for every category.
+    pub fp_cache: Option<PathBuf>,
     /// Op-log entries younger than this survive [`Repo::compact_oplog`]
     /// (default 30 days). Older history, e.g. of deleted branches, becomes
     /// collectible once compacted away.
@@ -51,7 +55,7 @@ impl Default for RepoOptions {
         RepoOptions {
             fsync: true,
             zstd_level: 3,
-            checkout_cache: 4,
+            fp_cache: None,
             oplog_retention: DEFAULT_OPLOG_RETENTION,
             oplog_keep_per_branch: DEFAULT_OPLOG_KEEP_PER_BRANCH,
         }
@@ -147,6 +151,8 @@ pub(crate) struct Inner {
     pub(crate) gc: Arc<crate::gc::GcState>,
     pub(crate) git_tree_cache: DashMap<(PathBuf, ObjectId), gix::ObjectId>,
     pub(crate) actors: DashMap<PathBuf, crate::workspace::ActorEntry>,
+    /// The shared fingerprint cache working copies are made from.
+    pub(crate) fp_cache: FpCache,
     /// Porcelain operations in flight ([`Repo::porcelain_busy`]).
     porcelain: AtomicUsize,
     /// Serializes changes to pending merge records (`crate::pending`).
@@ -214,6 +220,7 @@ impl Repo {
         open.retain(|_, w| w.strong_count() > 0);
         let store = ObjectStore::open_with_level(dir.join("objects"), opts.zstd_level)?;
         let refs = Refs::open_with(&dir, opts.fsync, Some(store.gc_hooks().clone()))?;
+        let fp_cache = FpCache::open(&opts.fp_cache.clone().unwrap_or_else(|| dir.join("cache").join("fp")))?;
         let inner = Arc::new(Inner {
             dir: dir.clone(),
             store,
@@ -223,6 +230,7 @@ impl Repo {
             gc: Default::default(),
             git_tree_cache: DashMap::new(),
             actors: DashMap::new(),
+            fp_cache: fp_cache.clone(),
             porcelain: AtomicUsize::new(0),
             merges: Mutex::new(()),
             #[cfg(test)]
@@ -231,6 +239,7 @@ impl Repo {
             test_hook: Mutex::new(None),
         });
         open.insert(dir, Arc::downgrade(&inner));
+        fp_cache.register(Arc::downgrade(&inner));
         Ok(Repo { inner })
     }
 
@@ -1059,17 +1068,35 @@ impl Repo {
         crate::workspace::open(self.clone(), branch.to_string(), workdir.as_ref().to_path_buf()).await
     }
 
-    /// Write the files of tree `tree` under `dest` (which should be empty).
-    pub(crate) fn write_tree_to(&self, tree: &ObjectId, dest: &Path) -> Result<FlatTree> {
+    /// Put `files` (paths relative to `root`) into a working copy as clones
+    /// of their shared cache entries (`crate::fpcache`). `replace: false`:
+    /// none of them exists yet (a new working copy). `replace: true`: each
+    /// replaces whatever is at its path and gets a fresh mtime (a working
+    /// copy moving to another change). Returns how many were cloned (the
+    /// rest were copied, or are symlinks).
+    pub(crate) fn place_files(&self, root: &Path, files: &[(&str, FileMeta)], replace: bool) -> Result<usize> {
         let _busy = self.porcelain_op();
-        let flat = tree_ops::flatten(&self.inner.store, tree)?;
-        std::fs::create_dir_all(dest).at(dest)?;
+        let cache = &self.inner.fp_cache;
+        cache.note_used(files.iter().filter(|(_, m)| m.kind == EntryKind::File).map(|(_, m)| m.hash));
+        if !replace {
+            std::fs::create_dir_all(root).at(root)?;
+            let mut dirs: Vec<&str> = files.iter().filter_map(|(p, _)| p.rsplit_once('/').map(|d| d.0)).collect();
+            dirs.sort_unstable();
+            dirs.dedup();
+            for d in dirs {
+                let abs = root.join(d);
+                std::fs::create_dir_all(&abs).at(&abs)?;
+            }
+        }
         let store = &self.inner.store;
-        flat.par_iter().try_for_each(|(path, m)| -> Result<()> {
-            let data = store.get_kind(&m.hash, ObjectKind::Blob)?;
-            fsutil::write_entry(&dest.join(path), &data, m.exec, m.kind == EntryKind::Symlink)
-        })?;
-        Ok(flat)
+        let placed: Vec<Placed> =
+            files.par_iter().map(|(p, m)| cache.place(store, m, &root.join(p), replace)).collect::<Result<_>>()?;
+        Ok(placed.iter().filter(|p| **p == Placed::Cloned).count())
+    }
+
+    /// The shared fingerprint cache's root directory.
+    pub(crate) fn fp_cache(&self) -> &FpCache {
+        &self.inner.fp_cache
     }
 }
 

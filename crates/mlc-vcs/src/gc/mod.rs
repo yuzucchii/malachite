@@ -9,8 +9,8 @@
 //!    pins to a fixpoint, remove the condemned ids from the index and the
 //!    changeset cache, drain the log;
 //! 3. repack the chosen sealed segments, relocate, checkpoint, retire the old
-//!    segments into `objects/cruft/`, expire old cruft, release stale
-//!    checkout caches (`sweep`).
+//!    segments into `objects/cruft/`, expire old cruft, release working-copy
+//!    cache entries nothing needs (`sweep`, `crate::fpcache`).
 //!
 //! * `snapshot`: flat SoA copy of the live index (sorted ids, locations,
 //!   young / unsealed bitsets from the store's generation view).
@@ -24,7 +24,7 @@
 //! * `roots`: R1 heads, R2 op log, R3 workspace state, R3b pending merges, R5 pins, R6 hook.
 //! * `barrier`: `gc_gate` and the barrier log (R4).
 //! * `sweep`: segment selection, repack, retire, cruft expiry and recovery,
-//!   checkout-cache release.
+//!   working-copy cache release.
 //! * `fsck`: mark + read and re-hash every reachable object.
 
 pub(crate) mod barrier;
@@ -86,7 +86,7 @@ pub struct GcOptions {
     pub cruft_ttl: Duration,
     /// Optional external roots (R6).
     pub extra_roots: Option<ExtraRoots>,
-    /// The clock for op-log retention, cruft expiry and checkout-cache aging
+    /// The clock for op-log retention, cruft expiry and working-copy cache aging
     /// (`None` = now). Tests and tools use it to age data deterministically.
     pub now: Option<SystemTime>,
     /// Longest exclusive hold of `gc_gate` per finalize attempt (default
@@ -640,15 +640,19 @@ impl Repo {
     /// from every root including the barrier log) from the index, repacks
     /// the chosen segments, moves them to `objects/cruft/` (recoverable with
     /// [`Repo::gc_recover`] for [`GcOptions::cruft_ttl`]), deletes expired
-    /// cruft and releases unused checkout caches. A **dry run** computes the
+    /// cruft and releases working-copy cache entries that no head or
+    /// workspace needs (`crate::fpcache`). A **dry run** computes the
     /// same report without changing anything (no op-log compaction, the
     /// latest watermark instead of a new one).
     ///
     /// Report: `bytes_freed` = segment bytes of the condemned records;
     /// `segments_in` / `segments_out` = segments retired / written by the
     /// repack (dry run: that would be); `cruft_bytes` = bytes in `cruft/`
-    /// after expiry (dry run: now); `checkout_bytes_freed` = checkout caches
-    /// released (dry run: that would be); `cycle` = the generation of this
+    /// after expiry (dry run: now); `checkout_bytes_freed` = working-copy
+    /// cache bytes released: fingerprint cache entries plus leftover
+    /// pre-cache `checkouts/` (dry run: that would be; an entry still cloned
+    /// into a working copy frees its blocks only when the last clone goes);
+    /// `cycle` = the generation of this
     /// cycle. Fails, keeping everything, if a reachable object cannot be
     /// read.
     ///
@@ -676,7 +680,7 @@ impl Repo {
         cm.save_prev_in_place(self);
         let plan = sweep::plan_repack(self.store(), &cm.snap, &view, &cm.condemned_bits, opts.aggressive);
         let now = opts.now();
-        let checkout_bytes_freed = sweep::release_checkouts(self, view.prev_sealed_ms, now, true);
+        let checkout_bytes_freed = sweep::release_working_copy_caches(self, view.prev_sealed_ms, now, true);
         Ok(GcReport {
             cycle: view.generation + 1,
             dry_run: true,

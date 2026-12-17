@@ -1,5 +1,6 @@
 //! The sweep half of a GC cycle (plan §2.5 steps 3–8) plus cruft recovery and
-//! checkout-cache release.
+//! the release of working-copy caches (the shared fingerprint cache, and old
+//! `checkouts/`).
 //!
 //! Crash ordering (every step leaves a state that reopens without losing a
 //! live object):
@@ -267,7 +268,7 @@ pub(crate) fn run(repo: &Repo, opts: &GcOptions, t0: Instant) -> Result<GcReport
     // Step 8.
     let cruft_bytes = expire_cruft(store.dir(), opts.cruft_ttl, now);
     fault(opts, Step::Expired)?;
-    let checkout_bytes_freed = release_checkouts(repo, view.prev_sealed_ms, now, false);
+    let checkout_bytes_freed = release_working_copy_caches(repo, view.prev_sealed_ms, now, false);
     // The cycle succeeded: its durable-root closure may seed the next one.
     moved.sort_unstable_by_key(|m| m.0);
     missed.sort_unstable();
@@ -495,73 +496,54 @@ fn modified_ms(p: &Path) -> Option<u64> {
     std::fs::metadata(p).ok()?.modified().ok().map(ms)
 }
 
-/// Release `checkouts/<cs>` caches (APFS clone sources) that no persisted
-/// workspace uses as its base and that were last used before the previous
-/// cycle's watermark (`prev_ms`; `None`: keep everything). Stale `.tmp-*`
-/// leftovers go too. Returns the bytes released (dry run: that would be).
-///
-/// A cache is renamed away first and its use time re-checked: an actor that
-/// picked it up meanwhile has stamped it (it touches the cache before cloning)
-/// and gets it back; one that looks it up afterwards finds nothing and writes
-/// the tree instead (a failed clone falls back the same way).
-pub(crate) fn release_checkouts(repo: &Repo, prev_ms: Option<u64>, now: SystemTime, dry_run: bool) -> u64 {
+/// Release what working copies were made from: entries of the shared
+/// fingerprint cache no head or workspace needs (`crate::fpcache`), and every
+/// `checkouts/<cs>` left by data dirs from before the cache (nothing reads
+/// them any more; working copies cloned from them keep their blocks).
+/// Returns the bytes released (dry run: that would be).
+pub(crate) fn release_working_copy_caches(repo: &Repo, prev_ms: Option<u64>, now: SystemTime, dry_run: bool) -> u64 {
+    release_checkouts(repo, now, dry_run) + repo.fp_cache().release(repo, prev_ms, now, dry_run)
+}
+
+/// Remove the pre-F3 `checkouts/` directory: every cache in it, interrupted
+/// builds and releases (`.tmp-*`, `.gc-del-*`) once they are a day old (an
+/// older binary may still be writing one), then the directory once empty.
+fn release_checkouts(repo: &Repo, now: SystemTime, dry_run: bool) -> u64 {
     let root = repo.dir().join("checkouts");
     let Ok(rd) = std::fs::read_dir(&root) else { return 0 };
-    let used: HashSet<String> = workspace_bases(repo);
     let mut freed = 0;
     for e in rd.filter_map(|e| e.ok()) {
         let name = e.file_name().to_string_lossy().into_owned();
         let path = e.path();
         if name.starts_with('.') {
-            // An interrupted cache build or release.
             let stale = modified_ms(&path).is_some_and(|m| m + (CHECKOUT_TMP_TTL.as_millis() as u64) <= ms(now));
-            if stale && (name.starts_with(".tmp-") || name.starts_with(".gc-del-")) {
-                let size = dir_size(&path);
-                if dry_run || std::fs::remove_dir_all(&path).is_ok() {
-                    freed += size;
-                }
+            if !stale {
+                continue;
             }
-            continue;
         }
-        let Some(prev) = prev_ms else { continue };
-        if used.contains(&name) || modified_ms(&path).is_none_or(|m| m >= prev) {
-            continue;
-        }
+        let size = dir_size(&path);
         if dry_run {
-            freed += dir_size(&path);
+            freed += size;
             continue;
         }
-        let gone = root.join(format!(".gc-del-{name}-{}", ms(SystemTime::now())));
-        if std::fs::rename(&path, &gone).is_err() {
-            continue;
-        }
-        if modified_ms(&gone).is_none_or(|m| m >= prev) {
-            // Picked up while we looked: put it back (unless rebuilt meanwhile).
-            if path.exists() || std::fs::rename(&gone, &path).is_err() {
-                let _ = std::fs::remove_dir_all(&gone);
+        let gone = if name.starts_with('.') {
+            path
+        } else {
+            let gone = root.join(format!(".gc-del-{name}-{}", ms(SystemTime::now())));
+            if std::fs::rename(&path, &gone).is_err() {
+                continue;
             }
-            continue;
-        }
-        let size = dir_size(&gone);
+            gone
+        };
         match std::fs::remove_dir_all(&gone) {
             Ok(()) => freed += size,
-            Err(e) => tracing::warn!("gc: cannot remove checkout cache {}: {e}", gone.display()),
+            Err(e) => tracing::warn!("gc: cannot remove old checkout {}: {e}", gone.display()),
         }
     }
+    if !dry_run {
+        let _ = std::fs::remove_dir(&root); // only if empty
+    }
     freed
-}
-
-/// Hex ids of the bases of every persisted workspace.
-fn workspace_bases(repo: &Repo) -> HashSet<String> {
-    let dir = repo.dir().join("workspaces");
-    let Ok(rd) = std::fs::read_dir(&dir) else { return HashSet::new() };
-    rd.filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "state"))
-        .filter_map(|p| std::fs::read(p).ok())
-        .filter_map(|b| crate::workspace::state_file_roots(&b))
-        .map(|(base, _)| base.to_hex())
-        .collect()
 }
 
 // ───────────────────────────── recovery (plan §5 Q3) ─────────────────────────────

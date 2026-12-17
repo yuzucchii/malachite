@@ -1,5 +1,5 @@
 //! GC milestone M3 through the public API: sweeps after op-log retention,
-//! recovery from cruft, checkout-cache release, and sweeps looping while
+//! recovery from cruft, removal of old checkouts, and sweeps looping while
 //! workspace actors and direct writers commit.
 
 use mlc_protocol::{Author, ChangesetId};
@@ -139,53 +139,52 @@ fn set_mtime(p: &Path, t: SystemTime) {
     fs::File::open(p).unwrap().set_times(fs::FileTimes::new().set_modified(t)).unwrap();
 }
 
+/// Data dirs from before the shared fingerprint cache have `checkouts/`:
+/// nothing reads it any more, so the first sweep removes it (a dry run only
+/// counts it). Leftovers of an interrupted build go once they are a day old.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checkout_caches_unused_for_a_cycle_are_released() {
+async fn old_checkouts_are_removed_by_the_first_sweep() {
     let t = tempfile::tempdir().unwrap();
     let repo = open(&t.path().join("vcs"));
     repo.create_empty_branch("main", None).unwrap();
     commit(&repo, "main", "a.txt", "a\n");
     let base = repo.head("main").unwrap();
-    let ws = repo.workspace("main", t.path().join("wd")).await.unwrap();
+    let wd = t.path().join("wd");
+    let ws = repo.workspace("main", &wd).await.unwrap();
     ws.close().await.unwrap();
     let checkouts = repo.dir().join("checkouts");
-    // A cache nobody uses, and the leftovers of an interrupted cache build.
-    let stale = checkouts.join(ChangesetId([9; 32]).to_hex());
-    fs::create_dir_all(stale.join("deep")).unwrap();
-    fs::write(stale.join("deep/file"), vec![b'x'; 1000]).unwrap();
-    let tmp = checkouts.join(".tmp-abc-1");
-    fs::create_dir_all(&tmp).unwrap();
-    fs::write(tmp.join("f"), b"half").unwrap();
+    assert!(!checkouts.exists(), "working copies no longer make checkouts");
+    // What an older version left: the base's checkout, another one, and an
+    // interrupted build (fresh, and a day old).
     let used = checkouts.join(base.to_hex());
-    if !used.exists() {
-        fs::create_dir_all(&used).unwrap(); // not on macOS: clonefile off
-    }
-    let past = SystemTime::now() - 2 * DAY;
-    for p in [&stale, &tmp, &used] {
-        set_mtime(p, past);
-    }
+    fs::create_dir_all(&used).unwrap();
+    fs::write(used.join("a.txt"), b"a\n").unwrap();
+    let other = checkouts.join(ChangesetId([9; 32]).to_hex());
+    fs::create_dir_all(other.join("deep")).unwrap();
+    fs::write(other.join("deep/file"), vec![b'x'; 1000]).unwrap();
+    let old_tmp = checkouts.join(".tmp-abc-1");
+    fs::create_dir_all(&old_tmp).unwrap();
+    fs::write(old_tmp.join("f"), b"half").unwrap();
+    set_mtime(&old_tmp, SystemTime::now() - 2 * DAY);
+    let new_tmp = checkouts.join(".tmp-abc-2");
+    fs::create_dir_all(&new_tmp).unwrap();
+    fs::write(new_tmp.join("f"), b"writing").unwrap();
     let r2 = repo.clone();
     let gc = move |o: GcOptions| {
         let r = r2.clone();
         async move { tokio::task::spawn_blocking(move || r.gc(&o).unwrap()).await.unwrap() }
     };
-    // First cycle: no previous cycle to compare with, only stale tmp goes.
-    let r = gc(GcOptions::sweep()).await;
-    assert_eq!(r.checkout_bytes_freed, 4, "{r:?}");
-    assert!(!tmp.exists() && stale.exists());
-    // A dry run says what the next cycle releases; the cycle does it.
     let d = gc(GcOptions::dry_run()).await;
-    assert_eq!(d.checkout_bytes_freed, 1000);
-    assert!(stale.exists());
+    assert_eq!(d.checkout_bytes_freed, 2 + 1000 + 4, "{d:?}");
+    assert!(used.exists() && other.exists() && old_tmp.exists());
     let r = gc(GcOptions::sweep()).await;
-    assert_eq!(r.checkout_bytes_freed, 1000);
-    assert!(!stale.exists());
-    assert!(used.exists(), "the workspace's base is kept however old");
-    // A cache used since the previous cycle is kept.
-    fs::create_dir_all(&stale).unwrap();
-    assert_eq!(gc(GcOptions::sweep()).await.checkout_bytes_freed, 0);
-    assert!(stale.exists());
-    assert!(fs::read_dir(&checkouts).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".gc-del-")));
+    assert_eq!(r.checkout_bytes_freed, 2 + 1000 + 4, "{r:?}");
+    assert!(!used.exists() && !other.exists() && !old_tmp.exists());
+    assert!(new_tmp.exists(), "a build in progress is left alone");
+    assert_eq!(fs::read_to_string(wd.join("a.txt")).unwrap(), "a\n", "the working copy keeps its files");
+    set_mtime(&new_tmp, SystemTime::now() - 2 * DAY);
+    assert_eq!(gc(GcOptions::sweep()).await.checkout_bytes_freed, 7);
+    assert!(!checkouts.exists(), "the empty directory goes too");
 }
 
 /// The 64 actors × 200 commits test, scaled down, with real (aggressive,
