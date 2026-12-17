@@ -55,7 +55,7 @@ impl ExternalState {
             let info = core.shared.info.lock();
             (info.spec.model.clone(), info.spec.reasoning_effort.clone(), info.spec.system_prompt.clone())
         };
-        let opts = PromptOptions { delegates: vec![], persistent: core.opts.persistent };
+        let opts = PromptOptions { delegates: vec![] };
         let mut append = external_system_prompt_with(&ctx, &opts);
         if let Some(p) = spec_prompt.filter(|p| !p.trim().is_empty()) {
             append.push_str("\n\n## Your role (from the user who created you)\n");

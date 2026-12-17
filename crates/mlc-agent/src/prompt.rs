@@ -29,20 +29,15 @@ fn system_section(ctx: &AgentCtx) -> String {
 pub struct PromptOptions {
     /// Subscription CLIs available to the `delegate` tool (empty = no `delegate`).
     pub delegates: Vec<String>,
-    /// A long-lived (24/7) agent: not task-scoped, no `finish_task`.
-    pub persistent: bool,
 }
 
-/// "You are task-scoped" section (empty for persistent agents).
-fn task_section(opts: &PromptOptions, tool: &str) -> String {
-    if opts.persistent {
-        return String::new();
-    }
+/// "Tasks" section: agents are persistent; `finish_task` closes one task.
+fn task_section(tool: &str) -> String {
     format!(
         r#"
 
-## You are task-scoped
-- You exist for one task: the request in your room. Do it, verify it, commit, then call `{tool}` with a short summary (what changed, how you verified it, anything left to do). That ends you: your process, workspace and build dir are released; your branch and history stay.
+## Tasks
+- You stay online in your room between tasks: your workspace, branch and conversation stay. Each request in your room is a task. Do it, verify it, commit, then call `{tool}` with a short summary (what changed, how you verified it, anything left to do). That posts the summary and frees the task's build dir and temp files; then you wait for the next message.
 - Do not grow the task. If you are asked for several independent things, or discover separate follow-up work, do not grind through dozens or hundreds of items yourself: use `post_message` in your room to ask for a separate agent per task (one line each, self-contained), and finish your own part.
 - If you are blocked or need an answer from the human, ask and end your turn without calling `{tool}`."#
     )
@@ -98,18 +93,14 @@ pub const MERGE_GUIDELINE: &str = r#"How to decide a file of a merge that waits 
 
 fn merge_section() -> String { format!("\n\n## Merges that wait for a decision\nWhen a merge involving your branch cannot combine some files on its own, nothing moves until each file is decided; you get a system notice. {MERGE_GUIDELINE}") }
 
-/// System prompt for chat-loop agents (Malachite runs the tools), task-scoped
-/// and without `delegate`. See [`harness_system_prompt_with`].
+/// System prompt for chat-loop agents (Malachite runs the tools), without
+/// `delegate`. See [`harness_system_prompt_with`].
 pub fn harness_system_prompt(ctx: &AgentCtx) -> String { harness_system_prompt_with(ctx, &PromptOptions::default()) }
 
 /// System prompt for chat-loop agents (Malachite runs the tools).
 pub fn harness_system_prompt_with(ctx: &AgentCtx, opts: &PromptOptions) -> String {
-    let finish = if opts.persistent {
-        "When you finish, reply with a short summary of what you changed, how you verified it, and anything left to do."
-    } else {
-        "When you are done, call `finish_task` with a short summary of what you changed, how you verified it, and anything left to do."
-    };
-    let finish_tool = if opts.persistent { "" } else { "\n- Finish: `finish_task` with a summary once your task is done (this ends you)." };
+    let finish = "When a task is done, call `finish_task` with a short summary of what you changed, how you verified it, and anything left to do.";
+    let finish_tool = "\n- Finish: `finish_task` with a summary once a task is done (you stay online for the next one).";
     format!(
         r#"You are {name}, an autonomous coding agent running inside Malachite, a multi-agent coding harness.
 
@@ -140,27 +131,20 @@ Permission mode — {mode}
         system = system_section(ctx),
         finish_tool = finish_tool,
         delegate = delegate_section(opts),
-        task = task_section(opts, "finish_task"),
+        task = task_section("finish_task"),
         finish = finish,
         merges = merge_section(),
     )
 }
 
-/// Text appended to the system prompt of external agents (Claude Code),
-/// task-scoped. See [`external_system_prompt_with`].
+/// Text appended to the system prompt of external agents (Claude Code). See [`external_system_prompt_with`].
 pub fn external_system_prompt(ctx: &AgentCtx) -> String { external_system_prompt_with(ctx, &PromptOptions::default()) }
 
 /// Text appended to the system prompt of external agents (Claude Code).
 /// `opts.delegates` is ignored: Claude Code has its own sub-agents.
-pub fn external_system_prompt_with(ctx: &AgentCtx, opts: &PromptOptions) -> String {
-    let (finish_tool, finish) = if opts.persistent {
-        ("", "When you finish, reply with a short summary of what you changed and how you verified it.")
-    } else {
-        (
-            "\n- `mcp__malachite__finish_task`: call it with a summary once your task is done (commits leftovers, posts the summary, ends you).",
-            "When you are done, call `mcp__malachite__finish_task` with a short summary of what you changed and how you verified it, then end your turn.",
-        )
-    };
+pub fn external_system_prompt_with(ctx: &AgentCtx, _opts: &PromptOptions) -> String {
+    let finish_tool = "\n- `mcp__malachite__finish_task`: call it with a summary once a task is done (commits leftovers, posts the summary; you stay online for the next task).";
+    let finish = "When a task is done, call `mcp__malachite__finish_task` with a short summary of what you changed and how you verified it, then end your turn.";
     format!(
         r#"You are {name}, a coding agent running inside Malachite, a multi-agent coding harness. Your working directory is your own workspace on VCS branch `{branch}`.
 
@@ -180,7 +164,7 @@ Be concise. {finish}{system}"#,
         common = COMMON,
         system = system_section(ctx),
         finish_tool = finish_tool,
-        task = task_section(opts, "mcp__malachite__finish_task"),
+        task = task_section("mcp__malachite__finish_task"),
         finish = finish,
         merges = merge_section(),
     )

@@ -235,9 +235,6 @@ fn answer_text(cli: &str, out: &OneShotOutput, timeout: Duration) -> String {
 
 /// Run `req` to completion (or its timeout).
 pub(crate) async fn run(core: &Arc<Core>, ctx: &AgentCtx, req: DelegateRequest) -> Result<DelegateOutput> {
-    if core.is_finished(ctx.agent) {
-        bail!("this agent finished its task; it can no longer delegate");
-    }
     let (cli, binary) = choose(&detected(core), req.cli.as_deref())?;
     if req.prompt.trim().is_empty() {
         bail!("the delegate prompt is empty");

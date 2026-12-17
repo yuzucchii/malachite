@@ -111,11 +111,9 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
 
     st.transcript.push(Turn::user(user_turn_text(&input)));
 
-    let persistent = core.opts.persistent;
-    let tools = agent_tool_defs(&*core.env, false, persistent);
+    let tools = agent_tool_defs(&*core.env, false);
     let prompt_opts = PromptOptions {
         delegates: if tools.iter().any(|t| t.name == "delegate") { core.env.delegates() } else { vec![] },
-        persistent,
     };
     let tools_tokens = estimate_tokens(&serde_json::to_string(&tools).unwrap_or_default()) as u64;
     let (model, effort, spec_prompt) = {
@@ -273,9 +271,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
                     };
                     match run {
                         Some(r) => {
-                            // Persistent agents are not offered `finish_task`; if
-                            // one calls it anyway it only commits and goes on.
-                            if !persistent && r.finish.is_some() {
+                            if r.finish.is_some() {
                                 finish = r.finish;
                             }
                             (r.output.output, r.output.is_error, r.commit)

@@ -1,5 +1,6 @@
 //! Agent lifecycle: spawn (room + branch + workdir + backend), stop, restore
-//! on start, and message routing to live agents.
+//! on start, and message routing to online agents. Online/offline switching,
+//! the online cap and `/agent status` are in [`crate::lifecycle`].
 
 use crate::core::{AgentRt, Core, RpcResult, blocking, slug, vcs_err};
 use crate::env::DaemonEnv;
@@ -27,21 +28,17 @@ pub(crate) fn text_message(category: CategoryId, room: Room, author: Author, tex
 
 impl Core {
     /// The agent's working copy (live actor's handle, or attach/open by path).
-    /// A finished agent's released working copy is never re-materialized.
     pub async fn workspace_for(self: &Arc<Self>, ctx: &AgentCtx) -> RpcResult<WorkspaceHandle> {
         if let Some(rt) = self.agent_rt(ctx.agent)
             && !rt.ws.is_closed()
         {
             return Ok(rt.ws.clone());
         }
-        if self.is_finished(ctx.agent) {
-            return Err(RpcError::new(ErrorCode::Conflict, format!("agent {} finished its task; its working copy was released", ctx.name)));
-        }
         let cat = self.cat_rt(ctx.category)?;
         cat.repo.workspace(&ctx.branch, &ctx.workdir).await.map_err(vcs_err)
     }
 
-    /// Post as the human; live agents of the room receive it.
+    /// Post as the human; online agents of the room receive it.
     pub fn send_human_message(&self, room: Room, text: &str) -> RpcResult<Message> {
         if text.trim().is_empty() {
             return Err(RpcError::bad_request("message text is empty"));
@@ -54,28 +51,12 @@ impl Core {
             delivered |= rt.handle.send(AgentCommand::UserMessage { text: text.to_string(), author: Author::Human, message: Some(msg.id) });
         }
         if !delivered {
-            self.notify_finished_agents(category, room);
+            self.notify_not_online(category, room);
         }
         Ok(msg)
     }
 
-    /// A message reached the room of an agent that finished its task: say so
-    /// (the same notice `mlc-agent` posts for messages queued at finish time).
-    fn notify_finished_agents(&self, category: CategoryId, room: Room) {
-        let agents = match self.list_agents(Some(category)) {
-            Ok(a) => a,
-            Err(e) => {
-                tracing::debug!("list agents: {e}");
-                return;
-            }
-        };
-        for a in agents.iter().filter(|a| a.room == room && (self.is_finished(a.id) || matches!(a.state, AgentState::Finished { .. }))) {
-            let text = format!("{} has finished its task and no longer takes messages. Spawn a new agent for follow-up work.", a.spec.name);
-            self.publish(Event::MessageCreated(text_message(category, room, Author::System, &text)));
-        }
-    }
-
-    /// Post as an agent (the `post_message` tool). Other live agents of that
+    /// Post as an agent (the `post_message` tool). Other online agents of that
     /// room receive it, rate limited per sender/receiver pair.
     pub fn post_agent_message(&self, ctx: &AgentCtx, room: Room, text: &str) -> Message {
         let msg = text_message(ctx.category, room, Author::Agent(ctx.agent), text);
@@ -140,7 +121,8 @@ impl Core {
         }
 
         let _guard = self.lifecycle.lock().await;
-        // 1. Validate the placement before creating anything.
+        // 1. Validate the placement and make room under the online cap
+        //    (evicting idle agents only) before creating anything.
         enum NewRoom {
             Channel(String),
             Thread { forum: ChannelId, title: String },
@@ -166,6 +148,10 @@ impl Core {
                 NewRoom::Existing(room)
             }
         };
+        let builtin = crate::lifecycle::is_builtin_name(&spec.name);
+        if !builtin {
+            self.make_room(None).await.map_err(|reason| RpcError::new(ErrorCode::Conflict, reason))?;
+        }
 
         // 2. Branch + working copy, then the room, then the record; anything
         //    created is rolled back if a later step fails.
@@ -219,6 +205,7 @@ impl Core {
         self.store.insert_agent(&info)?;
         undo.disarm();
         let info = self.start_actor(info, backend, ws);
+        self.activity.touch(&self.store, info.id);
         drop(_guard);
 
         if let Some(p) = initial_prompt.filter(|p| !p.trim().is_empty()) {
@@ -227,7 +214,7 @@ impl Core {
         Ok(info)
     }
 
-    fn start_actor(self: &Arc<Self>, info: AgentInfo, backend: Backend, ws: WorkspaceHandle) -> AgentInfo {
+    pub(crate) fn start_actor(self: &Arc<Self>, info: AgentInfo, backend: Backend, ws: WorkspaceHandle) -> AgentInfo {
         let env = DaemonEnv::new(self.clone());
         let handle = spawn_agent_with(info, backend, env, self.cfg.agent_options.clone());
         let info = handle.info();
@@ -235,7 +222,8 @@ impl Core {
         info
     }
 
-    /// Stop one agent (live or not). Its record stays, state `Stopped`.
+    /// Stop one agent (live or not). Its record stays, state `Stopped`
+    /// (offline). Use [`Core::turn_off`] to also release its per-task dirs.
     pub async fn stop_agent(self: &Arc<Self>, id: AgentId) -> RpcResult<()> {
         let rt = self.agents.write().remove(&id);
         match rt {
@@ -275,7 +263,10 @@ impl Core {
         ids
     }
 
-    /// Respawn agents that were not stopped when the daemon last exited.
+    /// Bring back the agents that were online when the daemon last exited
+    /// (offline and error agents stay as they are). Actors only: backend
+    /// processes start with the next message. Beyond the online cap, the
+    /// least recently active ones stay offline.
     pub async fn restore_agents(self: &Arc<Self>) {
         let agents = match self.store.list_agents(None) {
             Ok(a) => a,
@@ -284,159 +275,53 @@ impl Core {
                 return;
             }
         };
-        for info in agents {
-            if let AgentState::Finished { summary } = &info.state {
-                // Finished tasks are never resumed. Finish a release the last
-                // run could not complete (crash, shutdown mid-release).
-                self.mark_finished(info.id, summary.clone());
-                if info.workdir.exists() || self.cfg.target_dir(info.category, info.id).exists() {
-                    self.spawn_release(AgentCtx::from_info(&info));
-                }
-                continue;
-            }
-            if info.state == AgentState::Stopped {
-                continue;
-            }
-            let result = if self.cfg.restore_agents { self.restore_one(info.clone()).await } else { Err("agent restore is disabled".to_string()) };
-            if let Err(e) = result {
-                tracing::warn!("agent {:?} ({}) not restored: {e}", info.id, info.spec.name);
-                let state = if self.cfg.restore_agents { AgentState::Failed { error: e } } else { AgentState::Stopped };
-                if let Err(e) = self.store.update_agent(info.id, |a| a.state = state) {
-                    tracing::warn!("update agent {:?}: {e}", info.id);
+        self.activity.load(&self.store);
+        let mut online: Vec<AgentInfo> = agents.into_iter().filter(|a| a.state.lifecycle().is_online()).collect();
+        // Most recently active first: they are the ones kept under the cap.
+        online.sort_by_key(|a| std::cmp::Reverse(self.activity.last_active(a)));
+        let cap = self.max_online();
+        let mut kept = 0usize;
+        for info in online {
+            let builtin = crate::lifecycle::is_builtin(&info);
+            let result = if !self.cfg.restore_agents {
+                Err(None)
+            } else if !builtin && kept >= cap {
+                tracing::info!("agent {} ({:?}) stays offline: more than {cap} agents were online", info.spec.name, info.id);
+                Err(None)
+            } else {
+                self.restore_one(info.clone()).await.map_err(Some)
+            };
+            match result {
+                Ok(()) => kept += usize::from(!builtin),
+                Err(e) => {
+                    let state = match e {
+                        Some(error) => {
+                            tracing::warn!("agent {:?} ({}) not restored: {error}", info.id, info.spec.name);
+                            AgentState::Failed { error }
+                        }
+                        None => AgentState::Stopped,
+                    };
+                    if let Err(e) = self.store.update_agent(info.id, |a| a.state = state) {
+                        tracing::warn!("update agent {:?}: {e}", info.id);
+                    }
                 }
             }
         }
     }
 
-    async fn restore_one(self: &Arc<Self>, info: AgentInfo) -> Result<(), String> {
+    /// Start the actor of a stored agent (restore, `/agent on`). Its working
+    /// copy is opened, or materialized again from its branch if it is gone.
+    pub(crate) async fn restore_one(self: &Arc<Self>, info: AgentInfo) -> Result<(), String> {
         let backend = self.backend(&info.spec.provider).ok_or_else(|| format!("provider {} is not available", info.spec.provider))?;
         let cat = self.cat_rt(info.category).map_err(|e| e.message)?;
+        let w = info.workdir.clone();
+        blocking(move || std::fs::create_dir_all(&w).map_err(|e| RpcError::internal(format!("create {}: {e}", w.display()))))
+            .await
+            .map_err(|e| e.message)?;
         let ws = cat.repo.workspace(&info.branch, &info.workdir).await.map_err(|e| vcs_err(e).message)?;
         let info = self.start_actor(info, backend, ws);
-        tracing::info!("restored agent {} ({:?})", info.spec.name, info.id);
+        tracing::info!("agent {} ({:?}) is online", info.spec.name, info.id);
         Ok(())
-    }
-}
-
-/// How long a finished agent's current turn may take to wrap up (its final
-/// words, auto-commit) before the actor is stopped.
-const FINISH_GRACE: Duration = Duration::from_secs(20);
-
-impl Core {
-    /// `finish_task` (`AgentEnv::release_task`): persist `AgentState::Finished`
-    /// at once, then release everything the task holds in the background — its
-    /// actor and backend process (`claude -p`), the processes sub-zero tracks for
-    /// it, the working copy (uncommitted leftovers are committed to the branch
-    /// first), the per-task cargo target dir and its sandbox `$TMPDIR`. The
-    /// branch and the history stay.
-    ///
-    /// Detached on purpose: the caller is the agent's own actor (or its MCP
-    /// tool call), which has to end its turn before the actor can stop.
-    pub fn release_task(self: &Arc<Self>, ctx: &AgentCtx) -> RpcResult<()> {
-        let mut info = self.agent_info(ctx.agent)?;
-        let announce = !matches!(info.state, AgentState::Finished { .. });
-        if announce {
-            info.state = AgentState::Finished { summary: String::new() };
-        }
-        if let AgentState::Finished { summary } = &info.state {
-            self.mark_finished(info.id, summary.clone());
-        }
-        // Persisted directly (also while shutting down): never resumed again.
-        self.store.upsert_agent(&info)?;
-        if announce {
-            self.publish(Event::AgentUpserted(info));
-        }
-        self.spawn_release(ctx.clone());
-        Ok(())
-    }
-
-    /// Run [`Self::release_resources`] once per agent in the background.
-    pub(crate) fn spawn_release(self: &Arc<Self>, ctx: AgentCtx) {
-        if !self.releasing.lock().insert(ctx.agent) {
-            return;
-        }
-        let core = self.clone();
-        tokio::spawn(async move {
-            core.release_resources(&ctx).await;
-            core.releasing.lock().remove(&ctx.agent);
-        });
-    }
-
-    /// Release a finished agent's resources (idempotent).
-    pub(crate) async fn release_resources(self: &Arc<Self>, ctx: &AgentCtx) {
-        let id = ctx.agent;
-        let rt = self.agent_rt(id);
-        // 1. Let the running turn end, then stop the actor: its backend process ends with it.
-        if let Some(rt) = &rt {
-            let deadline = tokio::time::Instant::now() + FINISH_GRACE;
-            while rt.handle.is_alive() && rt.handle.current_message().is_some() && tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            if tokio::time::timeout(STOP_TIMEOUT, rt.handle.stop()).await.is_err() {
-                tracing::warn!("finished agent {id:?} did not stop within {STOP_TIMEOUT:?}");
-            }
-        }
-        // 2. Whatever its process tree left behind is sub-zero's to end.
-        crate::subzero::release_owner(self, id).await;
-        // 3. Uncommitted leftovers go to the branch, then the working copy closes.
-        let ws = match &rt {
-            Some(rt) if !rt.ws.is_closed() => Some(rt.ws.clone()),
-            // Never re-materialize a working copy that is already gone.
-            _ if ctx.workdir.exists() => match self.cat_rt(ctx.category) {
-                Ok(cat) => cat.repo.workspace(&ctx.branch, &ctx.workdir).await.map_err(|e| tracing::warn!("open the workspace of finished agent {id:?}: {e}")).ok(),
-                Err(_) => None,
-            },
-            _ => None,
-        };
-        // A working copy that exists but could not be opened cannot be
-        // snapshotted: keep its files rather than lose work.
-        let mut keep_workdir = ws.is_none() && ctx.workdir.exists();
-        if keep_workdir {
-            tracing::warn!("finished agent {id:?}: could not open its working copy; keeping {}", ctx.workdir.display());
-        }
-        if let Some(ws) = ws {
-            match ws.commit(Author::Agent(id), "finish_task: work left uncommitted at the end of the task").await {
-                Ok(Some(changeset)) => self.publish(Event::Committed { category: ctx.category, changeset }),
-                Ok(None) => {}
-                Err(e) => {
-                    // Keep the files rather than lose work.
-                    tracing::warn!("finished agent {id:?}: snapshot of the working copy failed ({e}); keeping {}", ctx.workdir.display());
-                    keep_workdir = true;
-                }
-            }
-            if let Err(e) = ws.close().await {
-                tracing::debug!("close workspace of finished agent {id:?}: {e}");
-            }
-        }
-        if let Some(rt) = &rt {
-            let mut agents = self.agents.write();
-            if agents.get(&id).is_some_and(|cur| Arc::ptr_eq(cur, rt)) {
-                agents.remove(&id);
-            }
-        }
-        self.policy.forget_agent(id);
-        self.drop_agent_index(id);
-        // 4. Disk: working copy, per-task target dir, sandbox $TMPDIR.
-        let mut dirs = vec![self.cfg.target_dir(ctx.category, id), crate::env::sandbox_tmp(&self.cfg, ctx)];
-        if !keep_workdir {
-            let workdir = self.cfg.workdir(ctx.category, id);
-            if mlc_agent::fs::real_path(&ctx.workdir) != mlc_agent::fs::real_path(&workdir) {
-                tracing::warn!("finished agent {id:?}: workdir {} is not the daemon's; left in place", ctx.workdir.display());
-            }
-            dirs.push(workdir);
-        }
-        let _ = blocking(move || {
-            for d in dirs {
-                match std::fs::remove_dir_all(&d) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => tracing::warn!("release {}: {e}", d.display()),
-                }
-            }
-            Ok(())
-        })
-        .await;
-        tracing::info!("agent {} ({id:?}) finished; its resources are released", ctx.name);
     }
 }
 
@@ -509,7 +394,7 @@ impl Drop for SpawnUndo {
     }
 }
 
-async fn stop_rt(rt: &AgentRt) {
+pub(crate) async fn stop_rt(rt: &AgentRt) {
     if tokio::time::timeout(STOP_TIMEOUT, rt.handle.stop()).await.is_err() {
         tracing::warn!("agent {:?} did not stop within {STOP_TIMEOUT:?}", rt.handle.id());
     }

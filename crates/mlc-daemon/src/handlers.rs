@@ -128,8 +128,11 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
             Response::Agent(detached(async move { c.spawn_agent(category, spec, placement, initial_prompt).await }).await?)
         }
         Request::StopAgent { id } => {
-            core.stop_agent(id).await?;
-            Response::Ok
+            // C1: StopAgent = AgentOff confirmed (crate::lifecycle).
+            match core.agent_off(&AgentRef::Id { id }, true).await?.outcome {
+                SwitchOutcome::Refused { reason } => return Err(RpcError::new(ErrorCode::Conflict, reason)),
+                _ => Response::Ok,
+            }
         }
         Request::SetPermissionMode { agent, mode } => {
             let info = core.store.update_agent(agent, |a| a.spec.permission_mode = mode)?;
@@ -160,18 +163,18 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         Request::ListTools { agent } => {
             let info = core.agent_info(agent)?;
             let env = DaemonEnv::new(core.clone());
-            Response::Tools(agent_tool_defs(&*env, info.spec.provider == ProviderId::ClaudeCode, core.cfg.agent_options.persistent))
+            Response::Tools(agent_tool_defs(&*env, info.spec.provider == ProviderId::ClaudeCode))
         }
         Request::InvokeTool { agent, name, input } => {
             let info = core.agent_info(agent)?;
-            if core.is_finished(agent) || matches!(info.state, AgentState::Finished { .. }) {
-                return Err(RpcError::new(ErrorCode::Conflict, format!("{} finished its task; its tools are no longer available", info.spec.name)));
+            if core.effective_state(&info).lifecycle() == Lifecycle::Offline {
+                return Err(RpcError::new(ErrorCode::Conflict, format!("{} is offline; its tools are available once it is online again", info.spec.name)));
             }
             // Only the tools offered to the agent (`ListTools`): Claude Code
             // agents get the external set, not `bash`/`write_file` & co, which
             // would bypass Claude Code's own permission flow.
             let env = DaemonEnv::new(core.clone());
-            let offered = agent_tool_defs(&*env, info.spec.provider == ProviderId::ClaudeCode, core.cfg.agent_options.persistent);
+            let offered = agent_tool_defs(&*env, info.spec.provider == ProviderId::ClaudeCode);
             if !offered.iter().any(|d| d.name == name) {
                 return Err(RpcError::new(ErrorCode::PermissionDenied, format!("tool `{name}` is not available to this agent")));
             }
@@ -281,9 +284,16 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
                 let status = core.auth.set_api_key(&provider, k).map_err(auth_err)?;
                 core.publish(Event::AuthChanged(status));
             } else {
+                // C1: the online cap must be a whole number of at least 1.
+                if key == lifecycle::MAX_ONLINE_SETTING && value.as_u64().is_none_or(|n| n < 1) {
+                    return Err(RpcError::bad_request(format!("{} must be a whole number of at least 1", lifecycle::MAX_ONLINE_SETTING)));
+                }
                 core.store.set_setting(&key, &value)?;
                 if key == CUSTOM_PROVIDERS_SETTING {
                     backends::reload_backends(core);
+                }
+                if key == lifecycle::MAX_ONLINE_SETTING {
+                    core.apply_online_cap().await;
                 }
             }
             Response::Ok
@@ -298,10 +308,12 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         | Request::AbortMerge { .. }) => return crate::merges::handle(core, req).await,
 
         // ── agentic UI (docs/specs/agentic-ui.md); each line replaces its stub ──
-        // C1: agent lifecycle and mention routing.
-        Request::AgentOn { .. } | Request::AgentOff { .. } | Request::AgentStatus { .. } | Request::PostMessage { .. } => {
-            return Err(RpcError::bad_request("not available yet"));
-        }
+        // C1: agent lifecycle (crate::lifecycle).
+        Request::AgentOn { agent, deliver } => Response::AgentSwitched(core.agent_on(&agent, deliver).await?),
+        Request::AgentOff { agent, confirm_busy } => Response::AgentSwitched(core.agent_off(&agent, confirm_busy).await?),
+        Request::AgentStatus { category } => Response::AgentStatuses(core.agent_status(category)?),
+        // C1: mention routing.
+        Request::PostMessage { .. } => return Err(RpcError::bad_request("not available yet")),
         // C4: attachments.
         Request::AddAttachment { .. } | Request::ReadAttachment { .. } => return Err(RpcError::bad_request("not available yet")),
     })

@@ -151,7 +151,7 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
                 "note": {"type": "string", "description": "One or two lines for the human: what changed and how you tested it."}
             }), &["binary"])),
         def("finish_task",
-            "Call this once your task is done: it commits any uncommitted work (using the summary as the commit message), posts the summary to your room and ends you. Your process, workspace and build dir are released; your branch and history stay. Do not call it while you are waiting for an answer from the human.",
+            "Call this once your current task is done: it commits any uncommitted work (using the summary as the commit message), posts the summary to your room and frees the task's build dir and temp files. You stay online for the next request; your workspace, branch and conversation stay. Do not call it while you are waiting for an answer from the human.",
             obj(json!({
                 "summary": {"type": "string", "description": "What you did, how you verified it, and anything left to do (a few lines of markdown)."}
             }), &["summary"])),
@@ -200,12 +200,10 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
 
 /// [`tool_defs`] for one agent: `delegate` is only listed when the env has
 /// subscription CLIs ([`AgentEnv::delegates`]), and then names them.
-/// `persistent` agents (not task-scoped) do not get `finish_task`.
-pub fn agent_tool_defs(env: &dyn AgentEnv, for_external: bool, persistent: bool) -> Vec<ToolDef> {
+pub fn agent_tool_defs(env: &dyn AgentEnv, for_external: bool) -> Vec<ToolDef> {
     let clis = env.delegates();
     tool_defs(for_external)
         .into_iter()
-        .filter(|d| !(persistent && d.name == "finish_task"))
         .filter(|d| env.has_memory() || !MEMORY_TOOLS.contains(&d.name.as_str()))
         .filter_map(|mut d| {
             if d.name != "delegate" {
@@ -667,9 +665,9 @@ fn state_word(s: &mlc_protocol::AgentState) -> &'static str {
         Thinking => "thinking",
         RunningTool { .. } => "working",
         AwaitingPermission { .. } => "waiting for approval",
-        Stopped => "stopped",
+        Stopped => "offline",
         Failed { .. } => "failed",
-        Finished { .. } => "finished",
+        Finished { .. } => "offline",
     }
 }
 
@@ -906,7 +904,7 @@ async fn finish_task(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResu
         None => "Nothing to commit.".to_string(),
     };
     let mut run = ok(format!(
-        "{committed} Task finished: the summary is posted to your room and you will be shut down after this turn. Do not call any more tools; end your turn now."
+        "{committed} Task finished: the summary is posted to your room and the task's build dir and temp files are freed after this turn. You stay online for the next request. Do not call any more tools; end your turn now."
     ));
     run.commit = cs;
     run.finish = Some(summary.to_string());

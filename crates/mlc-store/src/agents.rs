@@ -1,9 +1,10 @@
-//! Agents (`AgentInfo` as JSON + an opaque `backend_session`).
+//! Agents (`AgentInfo` as JSON + an opaque `backend_session` + `last_active_ms`).
 
 use crate::Store;
 use crate::codec::{self, sql_u64};
 use crate::error::{Result, StoreError};
-use mlc_protocol::{AgentId, AgentInfo, CategoryId, Room};
+use mlc_protocol::{AgentId, AgentInfo, CategoryId, Millis, Room};
+use std::collections::HashMap;
 use rusqlite::{Connection, OptionalExtension, params};
 
 fn get_agent_on(c: &Connection, id: AgentId) -> Result<Option<AgentInfo>> {
@@ -12,7 +13,8 @@ fn get_agent_on(c: &Connection, id: AgentId) -> Result<Option<AgentInfo>> {
         .optional()?)
 }
 
-/// Writes every column except `backend_session` (left untouched on update).
+/// Writes every column except `backend_session` and `last_active_ms` (left
+/// untouched on update).
 fn write_agent(c: &Connection, a: &AgentInfo, upsert: bool) -> Result<()> {
     let sql = if upsert {
         "INSERT INTO agents (id, category, channel, thread, created_ms, info) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -100,6 +102,32 @@ impl Store {
                 return Err(StoreError::not_found(format!("agent {id}")));
             }
             Ok(())
+        })
+    }
+
+    /// Record when the agent last started or ended a turn (the LRU order of
+    /// the online cap). Fails with `NotFound` if the agent does not exist.
+    pub fn set_agent_active(&self, id: AgentId, ms: Millis) -> Result<()> {
+        self.write(|c| {
+            let n = c
+                .prepare_cached("UPDATE agents SET last_active_ms = ?2 WHERE id = ?1")?
+                .execute(params![id.to_string(), sql_u64(ms)])?;
+            if n == 0 {
+                return Err(StoreError::not_found(format!("agent {id}")));
+            }
+            Ok(())
+        })
+    }
+
+    /// Last activity of every agent: `last_active_ms`, or `created_ms` for an
+    /// agent that never had a turn.
+    pub fn agents_last_active(&self) -> Result<HashMap<AgentId, Millis>> {
+        self.read(|c| {
+            let rows = c
+                .prepare_cached("SELECT id, MAX(last_active_ms, created_ms) FROM agents")?
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows.into_iter().filter_map(|(id, ms)| Some((id.parse().ok()?, ms.max(0) as Millis))).collect())
         })
     }
 

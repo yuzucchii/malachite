@@ -46,10 +46,11 @@ fn migrates_a_version_1_database() {
         let store = Store::open(&p).unwrap();
         cat = category(&store, "old");
     }
-    // Turn it back into a version 1 database (as shipped before memory).
+    // Turn it back into a version 1 database (as shipped before memory and
+    // agent activity).
     {
         let c = rusqlite::Connection::open(&p).unwrap();
-        c.execute_batch("DROP TABLE memory_messages; DROP TABLE memory_edges; DROP TABLE memory_pins; DROP TABLE memory_records; PRAGMA user_version = 1;")
+        c.execute_batch("ALTER TABLE agents DROP COLUMN last_active_ms; DROP TABLE memory_messages; DROP TABLE memory_edges; DROP TABLE memory_pins; DROP TABLE memory_records; PRAGMA user_version = 1;")
             .unwrap();
     }
     let store = Store::open(&p).unwrap();

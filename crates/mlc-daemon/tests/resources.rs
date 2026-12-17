@@ -1,8 +1,9 @@
-//! Resource discipline, end to end: a task-scoped agent that calls
-//! `finish_task` ends `Finished`, its working copy, per-task cargo target dir
-//! and sandbox `$TMPDIR` are released while its branch and history stay, it is
-//! not resumed after a restart; reasoning is streamed but never stored; agent
-//! commands get their own `CARGO_TARGET_DIR`.
+//! Resource discipline, end to end: an agent that calls `finish_task` goes
+//! back to online-idle (not offline); its per-task cargo target dir and
+//! sandbox `$TMPDIR` are released while its working copy, branch and history
+//! stay; the next message is a new task; after a restart it is online again;
+//! reasoning is streamed but never stored; agent commands get their own
+//! `CARGO_TARGET_DIR`.
 //!
 //! One test function: `MLC_HOME` is process-wide, and the whole temp home is
 //! removed when the test ends (also on failure).
@@ -48,7 +49,8 @@ fn tool(call_id: &str, name: &str, args: serde_json::Value) -> Vec<ChatEvent> {
     ]
 }
 
-/// Think (reasoning) → write a file → print the build env → finish.
+/// Think (reasoning) → write a file → print the build env → finish; then
+/// answer every later message.
 fn scripted() -> Backend {
     let mut first = vec![ChatEvent::ReasoningDelta { text: SECRET.into() }, ChatEvent::ReasoningDelta { text: " (more)".into() }];
     first.extend(tool("c1", "write_file", json!({"path": "notes/a.txt", "content": "work\n"})));
@@ -60,6 +62,7 @@ fn scripted() -> Backend {
             json!({"command": "echo \"T=$CARGO_TARGET_DIR\"; touch \"$CARGO_TARGET_DIR/probe\" && echo wrote-target; echo \"TMP=$TMPDIR\""}),
         ),
         tool("c3", "finish_task", json!({"summary": "Wrote notes/a.txt and checked the build env."})),
+        vec![ChatEvent::TextDelta { text: "Follow-up done.".into() }, ChatEvent::Done { stop: StopReason::EndTurn }],
     ]);
     s.provider = ProviderId::Custom("scripted".into());
     Backend::Chat(Arc::new(s))
@@ -161,12 +164,19 @@ async fn scenario(dir: &Path) {
     let Event::MessageDelta { delta: PartDelta::Reasoning { text, .. }, .. } = ev else { unreachable!() };
     assert_eq!(text, SECRET);
 
-    // ── finish_task: Finished, then everything is released ──
-    wait_for(&mut events, "Finished", |e| {
-        matches!(e, Event::AgentUpserted(i) if i.id == a.id && matches!(i.state, AgentState::Finished { .. }))
+    // ── finish_task: online-idle, the task's dirs are released ──
+    wait_for(&mut events, "the finish summary", |e| {
+        matches!(e, Event::MessageCreated(m) if m.room == a.room && m.text().contains("Task finished."))
     })
     .await;
-    wait_until("the working copy, target dir and tmp are released", || !workdir.exists() && !target.exists() && !tmp.exists()).await;
+    wait_until("the target dir and tmp are released", || !target.exists() && !tmp.exists()).await;
+    assert!(workdir.join("notes/a.txt").is_file(), "the working copy stays");
+    let info = agent(&c, cat.id, a.id).await;
+    assert_eq!(info.state, AgentState::Idle, "finishing a task returns the agent to online-idle");
+    let Response::AgentStatuses(st) = c.call(Request::AgentStatus { category: Some(cat.id) }).await.unwrap() else { panic!() };
+    let row = st.iter().find(|r| r.agent.id == a.id).unwrap();
+    assert_eq!(row.lifecycle, lifecycle::Lifecycle::OnlineIdle);
+    assert!(row.resident && row.current_task.is_none(), "{row:?}");
 
     let msgs = history(&c, a.room).await;
     let results: String = msgs
@@ -200,33 +210,34 @@ async fn scenario(dir: &Path) {
     let Response::Diff(diff) = c.call(Request::Diff { category: cat.id, changeset: log[0].id }).await.unwrap() else { panic!() };
     assert!(diff.iter().any(|f| f.path == "notes/a.txt"), "{diff:?}");
 
-    // ── a message to the finished agent gets a notice, no new turn ──
-    let info = agent(&c, cat.id, a.id).await;
-    assert!(matches!(info.state, AgentState::Finished { ref summary } if summary.starts_with("Wrote")), "{info:?}");
+    // ── the next message is a new task for the same agent ──
     c.call(Request::SendMessage { room: a.room, text: "one more thing".into() }).await.unwrap();
-    wait_for(&mut events, "the finished notice", |e| {
-        matches!(e, Event::MessageCreated(m) if m.room == a.room && m.author == Author::System && m.text().contains("finished its task"))
+    wait_for(&mut events, "the follow-up answer", |e| {
+        matches!(e, Event::MessageFinished { room, status: MessageStatus::Complete, .. } if *room == a.room)
     })
     .await;
-    // Tools over MCP are refused, and the working copy is not re-materialized.
+    assert!(history(&c, a.room).await.iter().any(|m| m.text().contains("Follow-up done.")));
+    assert!(history(&c, a.room).await.iter().all(|m| m.author != Author::System), "no offline notice");
     let err = c.call(Request::InvokeTool { agent: a.id, name: "vcs_status".into(), input: json!({}) }).await;
-    assert!(err.is_err(), "{err:?}");
-    assert!(!workdir.exists());
+    assert!(err.is_ok(), "an online agent's tools work: {err:?}");
 
     daemon.shutdown().await;
     drop(c);
 
-    // ── after a restart: still Finished, not resumed; a half-done release is completed ──
-    std::fs::create_dir_all(target.join("debug")).unwrap();
-    std::fs::write(target.join("debug/leftover"), b"x").unwrap();
+    // ── after a restart: online again, with its working copy ──
     let (daemon, c) = start(config(&dir, sandbox)).await;
+    let mut events = c.events();
     let info = agent(&c, cat.id, a.id).await;
-    assert!(matches!(info.state, AgentState::Finished { .. }), "{info:?}");
-    wait_until("the leftover target dir is released after the restart", || !target.exists()).await;
-    assert!(!workdir.exists(), "a finished agent's working copy is not re-materialized");
+    assert_eq!(info.state, AgentState::Idle, "{info:?}");
+    assert!(workdir.join("notes/a.txt").is_file());
     let Response::Branches(branches) = c.call(Request::Branches { category: cat.id }).await.unwrap() else { panic!() };
     assert!(branches.iter().any(|b| b.name == a.branch));
     assert!(!has_reasoning(&history(&c, a.room).await));
+    c.call(Request::SendMessage { room: a.room, text: "after the restart".into() }).await.unwrap();
+    wait_for(&mut events, "an answer after the restart", |e| {
+        matches!(e, Event::MessageFinished { room, status: MessageStatus::Complete, .. } if *room == a.room)
+    })
+    .await;
 
     daemon.shutdown().await;
 }
