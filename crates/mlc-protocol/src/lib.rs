@@ -10,6 +10,7 @@
 //!   (`mlcd`) and clients (CLI, GPUI app, MCP bridge).
 //! * [`wire`]  — length‑prefixed JSON framing over a Unix socket.
 //! * [`paths`] — on-disk locations (data dir, socket path).
+//! * [`subzero`] — the sub-zero init system protocol (process supervision).
 //!
 //! Changing anything here is a cross-team change: keep it additive.
 
@@ -17,6 +18,7 @@ pub mod ids;
 pub mod model;
 pub mod paths;
 pub mod rpc;
+pub mod subzero;
 pub mod wire;
 
 pub use ids::*;

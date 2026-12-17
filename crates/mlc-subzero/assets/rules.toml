@@ -1,0 +1,86 @@
+# sub-zero timeout rules. Edit freely; sub-zero reloads this file on change.
+#
+# Each [[rule]] matches a command *signature* (`argv0 [subcommand]`, e.g.
+# `cargo test`) with a glob, and gives either a duration ("90s", "10m", "2h")
+# or "unbounded" (shown in the GUI as having no predictable end; never closed
+# automatically). The first matching rule wins. Learned history can raise an
+# estimate (p95 x 2) but never lowers it below the rule.
+#
+# Built in (not listed here): `timeout N cmd` / `gtimeout N cmd` -> N,
+# `sleep N` -> N, and any -f / --follow / --watch / watch flag -> unbounded.
+
+[[rule]]
+match = "cargo build"
+timeout = "20m"
+
+[[rule]]
+match = "cargo test"
+timeout = "15m"
+
+[[rule]]
+match = "cargo check"
+timeout = "10m"
+
+[[rule]]
+match = "cargo clippy"
+timeout = "10m"
+
+[[rule]]
+match = "cargo run"
+timeout = "unbounded"
+
+[[rule]]
+match = "rustc"
+timeout = "10m"
+
+[[rule]]
+match = "git *"
+timeout = "5m"
+
+[[rule]]
+match = "npm install"
+timeout = "10m"
+
+[[rule]]
+match = "pnpm install"
+timeout = "10m"
+
+[[rule]]
+match = "npm run dev"
+timeout = "unbounded"
+
+[[rule]]
+match = "vite*"
+timeout = "unbounded"
+
+[[rule]]
+match = "tail"
+timeout = "1m"
+
+[[rule]]
+match = "rust-analyzer"
+timeout = "unbounded"
+
+[[rule]]
+match = "gopls"
+timeout = "unbounded"
+
+[[rule]]
+match = "typescript-language-server"
+timeout = "unbounded"
+
+[[rule]]
+match = "node"
+timeout = "30m"
+
+[[rule]]
+match = "python*"
+timeout = "30m"
+
+[[rule]]
+match = "mlc mcp"
+timeout = "unbounded"
+
+[[rule]]
+match = "*"
+timeout = "30m"

@@ -559,6 +559,7 @@ fn state_word(s: &mlc_protocol::AgentState) -> &'static str {
         AwaitingPermission { .. } => "waiting for approval",
         Stopped => "stopped",
         Failed { .. } => "failed",
+        Finished { .. } => "finished",
     }
 }
 

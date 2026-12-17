@@ -34,6 +34,14 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
             Response::Ok
         }
 
+        // ── VCS GC / sub-zero proxy (implemented by their workstreams) ──
+        Request::VcsGc { .. } | Request::VcsGcRecover { .. } | Request::VcsFsck { .. } => {
+            return Err(RpcError::new(ErrorCode::Unavailable, "VCS GC is not available in this daemon build yet"));
+        }
+        Request::Subzero { .. } => {
+            return Err(RpcError::new(ErrorCode::Unavailable, "sub-zero proxy is not available in this daemon build yet"));
+        }
+
         // ── categories ──
         Request::ListCategories => Response::Categories(core.store.list_categories()?),
         Request::CreateCategory { name, root } => {

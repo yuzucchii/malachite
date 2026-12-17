@@ -520,6 +520,8 @@ impl StoreState {
                 }
                 self.touch();
             }
+            // Handled by the sub-zero / GC slices of the store (mlc-ui-system).
+            Event::GcFinished { .. } | Event::Subzero(_) => {}
             Event::Lagged { .. } => return Followup::RefetchAll,
         }
         Followup::None

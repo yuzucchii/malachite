@@ -34,6 +34,8 @@ pub fn init(source: Arc<dyn DataSource>, cx: &mut App) -> Entity<AppStore> {
     let store = AppStore::init(source, cx);
     mlc_ui_nav::register(cx);
     mlc_ui_chat::register(cx);
+    mlc_ui_system::register(cx);
+    mlc_ui_kdl::register(cx);
 
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &ResetLayout, cx| {

@@ -17,6 +17,8 @@
 //! Must be used from inside a Tokio runtime. GPUI code should own a
 //! dedicated Tokio runtime thread and bridge with channels (see mlc-ui-state).
 
+pub mod subzero;
+
 use mlc_protocol::wire::{self, WireError};
 use mlc_protocol::*;
 use parking_lot::Mutex;

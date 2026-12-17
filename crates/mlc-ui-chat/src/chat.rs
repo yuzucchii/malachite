@@ -656,7 +656,7 @@ impl ChatWidget {
             AgentState::Idle => DotStatus::Idle,
             AgentState::Thinking | AgentState::RunningTool { .. } => DotStatus::Busy,
             AgentState::AwaitingPermission { .. } => DotStatus::Waiting,
-            AgentState::Stopped => DotStatus::Offline,
+            AgentState::Stopped | AgentState::Finished { .. } => DotStatus::Offline,
             AgentState::Failed { .. } => DotStatus::Error,
         });
         div()

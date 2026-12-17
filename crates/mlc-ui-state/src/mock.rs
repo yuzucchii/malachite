@@ -454,6 +454,11 @@ impl MockInner {
                 Response::Ok
             }
             Request::Shutdown => Response::Ok,
+            // ── VCS GC / sub-zero (mock: inert) ──
+            Request::VcsGc { dry_run, .. } => Response::Gc(GcReport { dry_run, ..GcReport::default() }),
+            Request::VcsGcRecover { .. } => Response::Ok,
+            Request::VcsFsck { .. } => Response::Fsck(FsckReport::default()),
+            Request::Subzero { .. } => Response::Subzero(mlc_protocol::subzero::SzResponse::Ok),
         })
     }
 

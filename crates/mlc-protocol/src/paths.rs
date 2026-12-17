@@ -8,10 +8,16 @@
 //! ├── malachite.db           SQLite (WAL): categories, channels, messages, agents, approvals, settings
 //! ├── auth/                  OAuth tokens (0600) when the Keychain store is not used
 //! ├── policy.toml            global command policy overrides
+//! ├── subzero.sock           sub-zero (init system) socket
+//! ├── subzero/               rules.toml, config.toml, history, state, subzero.log
+//! ├── daemons/<name>.bash    user-editable daemon scripts; daemons/enabled/<name> = enabled
+//! ├── ui/builds/<id>/        versioned UI binaries (+ `current`, `previous` symlinks)
+//! ├── ui/widgets/            live KDL widgets (materialized `main` of the system category)
 //! └── categories/<category-id>/
 //!     ├── vcs/               object store, op log, branches
 //!     ├── index/             code index snapshot
-//!     └── work/<agent-id>/   materialized working copy of each agent's branch (APFS clone)
+//!     ├── work/<agent-id>/   materialized working copy of each agent's branch (APFS clone)
+//!     └── target/<agent-id>/ per-task CARGO_TARGET_DIR, deleted when the task finishes
 //! ```
 
 use crate::ids::{AgentId, CategoryId};
@@ -42,3 +48,33 @@ pub fn category_dir(id: CategoryId) -> PathBuf { data_dir().join("categories").j
 pub fn vcs_dir(id: CategoryId) -> PathBuf { category_dir(id).join("vcs") }
 pub fn index_dir(id: CategoryId) -> PathBuf { category_dir(id).join("index") }
 pub fn workdir(cat: CategoryId, agent: AgentId) -> PathBuf { category_dir(cat).join("work").join(agent.to_string()) }
+
+// ── sub-zero / UI / tasks (additive) ──
+
+/// sub-zero socket. Override with `MLC_SUBZERO_SOCKET`.
+pub fn subzero_socket() -> PathBuf {
+    if let Some(p) = std::env::var_os("MLC_SUBZERO_SOCKET") {
+        return PathBuf::from(p);
+    }
+    data_dir().join("subzero.sock")
+}
+/// sub-zero state: `rules.toml`, `config.toml`, `history.json`, `subzero.log`.
+pub fn subzero_dir() -> PathBuf { data_dir().join("subzero") }
+/// User-editable bash daemon scripts.
+pub fn daemons_dir() -> PathBuf { data_dir().join("daemons") }
+/// `daemons/enabled/<name>` symlinks mark enabled daemons.
+pub fn daemons_enabled_dir() -> PathBuf { daemons_dir().join("enabled") }
+pub fn ui_dir() -> PathBuf { data_dir().join("ui") }
+/// `ui/builds/<id>/malachite-ui` + `current` / `previous` symlinks.
+pub fn ui_builds_dir() -> PathBuf { ui_dir().join("builds") }
+/// Live KDL widgets (`*.kdl`), watched by the UI.
+pub fn ui_widgets_dir() -> PathBuf { ui_dir().join("widgets") }
+/// Per-task cargo target dir of an agent (deleted when its task finishes).
+pub fn target_dir(cat: CategoryId, agent: AgentId) -> PathBuf { category_dir(cat).join("target").join(agent.to_string()) }
+/// `~/Library/LaunchAgents/<label>.plist` (not under the data dir).
+pub fn launch_agent_plist() -> PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Library/LaunchAgents")
+        .join(format!("{}.plist", crate::subzero::LAUNCHD_LABEL))
+}

@@ -1,0 +1,30 @@
+//! # mlc-subzero — Malachite's init system
+//!
+//! See `docs/ARCHITECTURE.md` § mlc-subzero and the wire contract in
+//! [`mlc_protocol::subzero`]. Module ownership (one workstream each; modules
+//! talk only through the signatures below):
+//! * [`proc`]      — macOS process table: discovery, tags, ancestry, usage, signals, kqueue exits.
+//! * [`budget`]    — hardware probe → budget, per-owner split, violations.
+//! * [`estimate`]  — timeout estimation: editable rules + learned history.
+//! * [`enforce`]   — graduated enforcement state machine (deprioritize → TERM → KILL).
+//! * [`daemons`]   — bash daemon scripts: headers, enable/disable, runner with restart policy.
+//! * [`launchd`]   — LaunchAgent plist install/uninstall/status.
+//! * [`ui`]        — versioned UI builds, supervised UI process, hot swap + rollback.
+//! * [`supervisor`]— the main loop tying the above together; emits `SzEvent`s.
+//! * [`server`]    — the Unix-socket server (`SzRequest` → supervisor).
+//!
+//! Library-only crate dependency: `mlc-protocol`. Never depends on other core crates.
+
+pub mod budget;
+pub mod config;
+pub mod daemons;
+pub mod enforce;
+pub mod estimate;
+pub mod launchd;
+pub mod proc;
+pub mod server;
+pub mod supervisor;
+pub mod ui;
+
+pub use config::Config;
+pub use supervisor::{SubZero, SubZeroHandle};
