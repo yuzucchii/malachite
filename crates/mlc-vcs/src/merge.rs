@@ -424,7 +424,7 @@ fn follow_moves(
     for d in std::mem::take(&mut cx.deferred) {
         let (deleting, surviving) = if d.ours_survives { (theirs, ours) } else { (ours, theirs) };
         let key = !d.ours_survives; // the deleting side is ours
-        if !added.contains_key(&key) {
+        if let std::collections::hash_map::Entry::Vacant(e) = added.entry(key) {
             let list = tree_ops::diff_trees(store, base, deleting)?
                 .into_iter()
                 .filter_map(|(p, before, after)| match (before, after) {
@@ -432,7 +432,7 @@ fn follow_moves(
                     _ => None,
                 })
                 .collect();
-            added.insert(key, list);
+            e.insert(list);
         }
         let vb = version_ref(&d.base);
         let mut target = None;
