@@ -3,8 +3,8 @@
 
 use crate::actor::{ActorUi, Core, UserInput};
 use crate::env::AgentCtx;
-use crate::prompt::{harness_system_prompt_with, PromptOptions, COMPACTION_PROMPT};
-use crate::tools::{agent_tool_defs, first_line, run_tool};
+use crate::prompt::{coordinator_system_prompt, harness_system_prompt_with, is_coordinator, PromptOptions, COMPACTION_PROMPT};
+use crate::tools::{agent_tool_defs_for, first_line, run_tool};
 use crate::writer::{CancelToken, MessageWriter};
 use futures::StreamExt;
 use mlc_llm::{estimate_tokens, ChatBackend, ChatEvent, ChatRequest, Content, LlmError, Role, Turn, Usage};
@@ -41,8 +41,12 @@ impl ChatState {
         w
     }
 
-    fn system(&self, ctx: &AgentCtx, spec_prompt: Option<&str>, opts: &PromptOptions) -> String {
-        let mut s = harness_system_prompt_with(ctx, opts);
+    /// `role`: the Chordinator's role prompt (it replaces the worker prompt).
+    fn system(&self, ctx: &AgentCtx, spec_prompt: Option<&str>, opts: &PromptOptions, role: Option<&str>) -> String {
+        let mut s = match role {
+            Some(role) => coordinator_system_prompt(ctx, role),
+            None => harness_system_prompt_with(ctx, opts),
+        };
         if let Some(p) = spec_prompt.filter(|p| !p.trim().is_empty()) {
             s.push_str("\n\n## Your role (from the user who created you)\n");
             s.push_str(p.trim());
@@ -59,14 +63,6 @@ enum Outcome {
     Done,
     Cancelled,
     Failed(String),
-}
-
-fn user_turn_text(input: &UserInput) -> String {
-    match input.author {
-        Author::Human => input.text.clone(),
-        Author::Agent(id) => format!("[Message from agent {id}]\n{}", input.text),
-        Author::System => format!("[System notice]\n{}", input.text),
-    }
 }
 
 fn push_text(content: &mut Vec<Content>, t: &str) {
@@ -92,8 +88,10 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
     *core.shared.current.lock() = Some(w.id());
     core.set_state(AgentState::Thinking);
 
-    // Repo map, injected once (and after it becomes available).
-    if st.repo_map.is_none() {
+    // Repo map, injected once (and after it becomes available). Never for
+    // the Chordinator: it acts without any upfront scan of the project.
+    let coordinator = is_coordinator(&ctx0);
+    if st.repo_map.is_none() && !coordinator {
         let budget = core.opts.repo_map_budget.unwrap_or_else(|| (window / 32).clamp(500, 4000));
         if budget > 0 {
             match core.env.repo_map(&ctx0, budget, Some(&input.text)).await {
@@ -109,9 +107,10 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         }
     }
 
-    st.transcript.push(Turn::user(user_turn_text(&input)));
+    st.transcript.push(Turn::user(input.turn_text(ctx0.agent, ctx0.room)));
 
-    let tools = agent_tool_defs(&*core.env, false);
+    let tools = agent_tool_defs_for(&*core.env, &ctx0, false);
+    let role = if coordinator { Some(core.env.coordinator_prompt(&ctx0).await) } else { None };
     let prompt_opts = PromptOptions {
         delegates: if tools.iter().any(|t| t.name == "delegate") { core.env.delegates() } else { vec![] },
     };
@@ -138,7 +137,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
             break;
         }
         let ctx = core.ctx();
-        let system = st.system(&ctx, spec_prompt.as_deref(), &prompt_opts);
+        let system = st.system(&ctx, spec_prompt.as_deref(), &prompt_opts, role.as_deref());
 
         // Compaction at the threshold.
         let est = estimate_tokens(&system) as u64 + estimate_turns(&st.transcript) + tools_tokens;

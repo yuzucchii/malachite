@@ -109,7 +109,7 @@ pub fn classify(policy: &Policy, ctx: &AgentCtx, name: &str, input: &Value) -> V
         n if n.starts_with("mcp__malachite__") => {
             // Only the tools the bridge actually offers (and the prompt tool itself).
             let tool = &n["mcp__malachite__".len()..];
-            if tool == "authorize" || mlc_agent::EXTERNAL_TOOLS.contains(&tool) {
+            if tool == "authorize" || mlc_agent::EXTERNAL_TOOLS.contains(&tool) || mlc_agent::COORDINATOR_TOOLS.contains(&tool) {
                 Verdict::Allow
             } else {
                 Verdict::Deny(format!("`{n}` is not a tool Malachite offers to Claude Code"))

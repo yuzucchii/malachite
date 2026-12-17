@@ -3,12 +3,12 @@
 
 use crate::actor::{Core, UserInput};
 use crate::chat::{auto_commit, finish_turn_status};
-use crate::prompt::{external_system_prompt_with, PromptOptions};
+use crate::prompt::{coordinator_system_prompt, external_system_prompt_with, is_coordinator, PromptOptions};
 use crate::tools::EXTERNAL_FINISH_TASK;
 use crate::writer::{CancelToken, MessageWriter};
 use futures::StreamExt;
 use mlc_llm::{AgentBackend, AgentEvent, AgentSession, AgentSessionConfig, Usage};
-use mlc_protocol::{AgentState, Author, MessageStatus, Part};
+use mlc_protocol::{AgentState, MessageStatus, Part};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -56,7 +56,12 @@ impl ExternalState {
             (info.spec.model.clone(), info.spec.reasoning_effort.clone(), info.spec.system_prompt.clone())
         };
         let opts = PromptOptions { delegates: vec![] };
-        let mut append = external_system_prompt_with(&ctx, &opts);
+        let mut append = if is_coordinator(&ctx) {
+            // The Chordinator's role prompt (user-editable file) replaces the worker prompt.
+            coordinator_system_prompt(&ctx, &core.env.coordinator_prompt(&ctx).await)
+        } else {
+            external_system_prompt_with(&ctx, &opts)
+        };
         if let Some(p) = spec_prompt.filter(|p| !p.trim().is_empty()) {
             append.push_str("\n\n## Your role (from the user who created you)\n");
             append.push_str(p.trim());
@@ -95,11 +100,11 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ExternalState, input: UserInp
         return;
     }
 
-    let mut text = match input.author {
-        Author::Human => input.text.clone(),
-        Author::Agent(id) => format!("[Message from agent {id}]\n{}", input.text),
-        Author::System => format!("[System notice]\n{}", input.text),
-    };
+    let mut text = input.turn_text(ctx.agent, ctx.room);
+    // No repo map for the Chordinator: it acts without an upfront scan.
+    if is_coordinator(&ctx) {
+        st.context_sent = true;
+    }
     if !st.context_sent {
         st.context_sent = true;
         let budget = core.opts.repo_map_budget.unwrap_or(2000);

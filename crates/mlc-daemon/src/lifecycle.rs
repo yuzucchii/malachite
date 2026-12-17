@@ -28,7 +28,7 @@
 
 use crate::agents::{stop_rt, text_message};
 use crate::core::{Core, RpcResult, blocking};
-use mlc_agent::{AgentCommand, AgentCtx};
+use mlc_agent::AgentCtx;
 use mlc_protocol::lifecycle::*;
 use mlc_protocol::mention;
 use mlc_protocol::*;
@@ -286,7 +286,7 @@ impl Core {
         let state = self.effective_state(&info);
         if state.lifecycle().is_online() {
             if let Some(m) = &message {
-                self.deliver(info.id, m);
+                self.deliver_existing(&info, m);
             }
             return Ok(AgentSwitch { status: self.status_entry(&info), outcome: SwitchOutcome::Unchanged });
         }
@@ -317,10 +317,10 @@ impl Core {
             return Err(RpcError::new(ErrorCode::Unavailable, format!("{} can't come online: {error}", stored.spec.name)));
         }
         self.activity.touch(&self.store, info.id);
-        if let Some(m) = &message {
-            self.deliver(info.id, m);
-        }
         let info = self.agent_info(info.id)?;
+        if let Some(m) = &message {
+            self.deliver_existing(&info, m);
+        }
         Ok(AgentSwitch { status: self.status_entry(&info), outcome: SwitchOutcome::Done { evicted } })
     }
 
@@ -365,40 +365,6 @@ impl Core {
         match self.store.update_agent(info.id, |a| a.state = AgentState::Failed { error: error.to_string() }) {
             Ok(a) => self.publish(Event::AgentUpserted(a)),
             Err(e) => tracing::warn!("update agent {:?}: {e}", info.id),
-        }
-    }
-
-    /// Hand a posted message to an online agent: the text with its mention
-    /// tokens taken out, from the message's author.
-    fn deliver(&self, id: AgentId, m: &Message) {
-        let Some(rt) = self.agent_rt(id) else { return };
-        let text = m.text();
-        let body = mention::parse(&text).body;
-        let text = if body.trim().is_empty() { text } else { body };
-        rt.handle.send(AgentCommand::UserMessage { text, author: m.author, message: Some(m.id) });
-    }
-
-    /// A message reached a room whose agents are not online: say how to bring
-    /// them back (nothing is dropped; the message stays in the room).
-    pub(crate) fn notify_not_online(&self, category: CategoryId, room: Room) {
-        let agents = match self.store.agents_in_room(room) {
-            Ok(a) => a,
-            Err(e) => {
-                tracing::debug!("agents in room: {e}");
-                return;
-            }
-        };
-        for a in agents {
-            let text = match self.effective_state(&a) {
-                AgentState::Failed { error } => {
-                    format!("{} stopped on an error ({error}). Retry with `/agent on {}`.", a.spec.name, at(&a))
-                }
-                s if s.lifecycle() == Lifecycle::Offline => {
-                    format!("{} is offline and did not get this message. Bring it online with `/agent on {}`.", a.spec.name, at(&a))
-                }
-                _ => continue,
-            };
-            self.publish(Event::MessageCreated(text_message(category, room, Author::System, &text)));
         }
     }
 }

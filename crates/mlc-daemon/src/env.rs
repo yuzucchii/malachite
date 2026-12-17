@@ -330,7 +330,10 @@ impl AgentEnv for DaemonEnv {
         limit: u32,
         current: Option<MemoryId>,
     ) -> Result<MemorySearchResult> {
-        crate::memory::agent_search(&self.core, ctx, queries, limit, current).await.map_err(rpc)
+        let r = crate::memory::agent_search(&self.core, ctx, queries, limit, current).await.map_err(rpc)?;
+        // C2: the Chordinator searches memory before it hands work over.
+        self.core.note_memory_search(ctx.agent);
+        Ok(r)
     }
 
     async fn memory_get(&self, ctx: &AgentCtx, id: MemoryId) -> Result<MemoryRecord> {
@@ -343,6 +346,17 @@ impl AgentEnv for DaemonEnv {
 
     async fn memory_messages(&self, ctx: &AgentCtx, ids: Vec<MessageId>) -> Result<Vec<Message>> {
         crate::memory::agent_messages(&self.core, ctx, ids).await.map_err(rpc)
+    }
+
+    // ── the Chordinator (crate::chordinator) ──
+
+    async fn coordinator_prompt(&self, _ctx: &AgentCtx) -> String {
+        let cfg = self.core.cfg.clone();
+        blocking(move || Ok(crate::chordinator::role_prompt(&cfg))).await.unwrap_or_else(|_| mlc_agent::prompt::DEFAULT_COORDINATOR_PROMPT.to_string())
+    }
+
+    async fn coordinate(&self, ctx: &AgentCtx, action: mlc_agent::CoordinatorAction) -> Result<String> {
+        crate::chordinator::coordinate(&self.core, ctx, action).await.map_err(|e| anyhow!(e))
     }
 
     // ── merges waiting for decisions (crate::merges) ──

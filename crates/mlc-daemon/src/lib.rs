@@ -31,11 +31,13 @@ mod env;
 /// Automatic storage upkeep. Public only so its schedule can be tested (`tests/gc.rs`).
 #[doc(hidden)]
 pub mod gc;
+mod chordinator;
 mod handlers;
 mod lifecycle;
 mod memory;
 mod merges;
 mod ops;
+mod routing;
 mod server;
 mod subzero;
 mod system;
@@ -121,6 +123,9 @@ impl Daemon {
         }
 
         core.restore_agents().await;
+        // C2: default routing.toml / agents/chordinator.md (written once), then every project's @chordinator.
+        chordinator::write_defaults(&core.cfg);
+        chordinator::ensure_all(&core).await;
         subzero::start(&core);
         let gc_sched = gc::start(&core);
 

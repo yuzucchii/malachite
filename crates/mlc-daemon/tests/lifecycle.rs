@@ -141,9 +141,11 @@ async fn spawn(c: &Client, cat: CategoryId, spec: AgentSpec) -> AgentInfo {
     }
 }
 
+/// `/agent status` of the spawned agents (the built-in `@chordinator` every
+/// project has is left out; tests/mentions.rs covers it).
 async fn status(c: &Client, cat: CategoryId) -> Vec<AgentStatusEntry> {
     match c.call(Request::AgentStatus { category: Some(cat) }).await.unwrap() {
-        Response::AgentStatuses(v) => v,
+        Response::AgentStatuses(v) => v.into_iter().filter(|e| !e.builtin).collect(),
         other => panic!("{other:?}"),
     }
 }

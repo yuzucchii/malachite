@@ -55,6 +55,8 @@ impl TestEnv {
         cfg.allow_network = false;
         cfg.checkpoint_interval = Duration::from_millis(200);
         cfg.claude_binary = Some(self.dir.join("no-claude-here"));
+        // The built-in @chordinator is covered by tests/mentions.rs; these count agents and channels.
+        cfg.chordinator = false;
         cfg
     }
 

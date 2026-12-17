@@ -307,11 +307,89 @@ pub struct PostResult {
     pub route: RouteOutcome,
 }
 
+// ───────────────────────────── autocomplete ─────────────────────────────
+
+/// `@` autocomplete over `Request::AgentStatus` rows (C2): the agents whose
+/// handle starts with `typed` (any agent when it is empty; a leading `@` is
+/// ignored), then those that merely contain it. Online agents (busy or idle)
+/// come first, then error, then offline; by handle within. `@chordinator` is
+/// always listed (first among the online ones) whatever was typed, because it
+/// is mentionable everywhere.
+pub fn suggest<'a>(agents: &'a [crate::lifecycle::AgentStatusEntry], typed: &str) -> Vec<&'a crate::lifecycle::AgentStatusEntry> {
+    let typed = handle(typed);
+    let rank = |e: &crate::lifecycle::AgentStatusEntry| {
+        let h = handle(&e.agent.spec.name);
+        let builtin = e.builtin || matches(&e.agent.spec.name, crate::lifecycle::CHORDINATOR);
+        let fit = if h.starts_with(&typed) {
+            0
+        } else if h.contains(&typed) {
+            1
+        } else if builtin {
+            2
+        } else {
+            return None;
+        };
+        let online = if e.lifecycle.is_online() { 0 } else if e.lifecycle == Lifecycle::Error { 1 } else { 2 };
+        Some((fit, online, !builtin, h))
+    };
+    let mut out: Vec<_> = agents.iter().filter_map(|e| rank(e).map(|r| (r, e))).collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.into_iter().map(|(_, e)| e).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn names(t: &str) -> Vec<String> { find(t).into_iter().map(|m| m.name).collect() }
+
+    #[test]
+    fn suggest_lists_online_first_and_always_the_chordinator() {
+        use crate::lifecycle::AgentStatusEntry;
+        use crate::model::{AgentInfo, AgentSpec, AgentState, PermissionMode};
+        let entry = |name: &str, state: AgentState| {
+            let lifecycle = state.lifecycle();
+            AgentStatusEntry {
+                agent: AgentInfo {
+                    id: AgentId::new(),
+                    category: crate::ids::CategoryId::new(),
+                    room: Room::channel(crate::ids::ChannelId::new()),
+                    spec: AgentSpec {
+                        name: name.into(),
+                        provider: crate::model::ProviderId::Custom("mock".into()),
+                        model: "m".into(),
+                        system_prompt: None,
+                        permission_mode: PermissionMode::ReadOnly,
+                        reasoning_effort: None,
+                    },
+                    state,
+                    branch: String::new(),
+                    workdir: Default::default(),
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    created_ms: 0,
+                },
+                lifecycle,
+                current_task: None,
+                last_active_ms: 0,
+                resident: false,
+                builtin: name == "chordinator",
+            }
+        };
+        let rows = vec![
+            entry("alice", AgentState::Stopped),
+            entry("bob", AgentState::Idle),
+            entry("Builder Bot", AgentState::Thinking),
+            entry("chordinator", AgentState::Idle),
+            entry("carol", AgentState::Failed { error: "x".into() }),
+        ];
+        let got = |typed: &str| suggest(&rows, typed).iter().map(|e| handle(&e.agent.spec.name)).collect::<Vec<_>>();
+        assert_eq!(got(""), ["chordinator", "bob", "builder-bot", "carol", "alice"]);
+        assert_eq!(got("@b"), ["bob", "builder-bot", "chordinator"]);
+        assert_eq!(got("bot"), ["builder-bot", "chordinator"]);
+        assert_eq!(got("zzz"), ["chordinator"]);
+        assert_eq!(got("CHORD"), ["chordinator"]);
+    }
 
     #[test]
     fn finds_plain_mentions() {

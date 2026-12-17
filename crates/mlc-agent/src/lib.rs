@@ -3,7 +3,9 @@
 //! * [`AgentEnv`]: the capabilities an agent needs (events, files, policy,
 //!   permissions, sandboxed exec, index, channels, VCS). The daemon implements it.
 //! * [`spawn_agent`] → [`AgentHandle`]: one tokio task per agent with a mailbox
-//!   ([`AgentCommand`]: `UserMessage`, `Cancel`, `Stop`, `SetMode`).
+//!   ([`AgentCommand`]: `UserMessage`, `Deliver`, `Cancel`, `Stop`, `SetMode`).
+//!   `Deliver` carries a mention or routed message with its `mentioned_by`;
+//!   `UserInput::turn_text` renders who, where, why and memory ids above it.
 //! * Chat loop (OpenAI / xAI / mock `ChatBackend`): system prompt + repo map +
 //!   transcript + tools, streamed into one `Streaming` assistant message per
 //!   turn, tool loop until the model ends its turn (max 64 steps), auto-commit,
@@ -13,6 +15,10 @@
 //! * Tools: [`tool_defs`] (stable names/JSON schemas, also exported over MCP),
 //!   [`agent_tool_defs`] (the list one agent is actually offered) and
 //!   [`invoke_tool`] (used by the daemon for `Request::InvokeTool`).
+//!   [`agent_tool_defs_for`] gives the built-in `@chordinator` only the
+//!   [`COORDINATOR_TOOLS`] (carried out by [`AgentEnv::coordinate`]) plus
+//!   rooms and memory, with its prompt from [`AgentEnv::coordinator_prompt`]
+//!   and no repo map; workers never get those tools.
 //!
 //! ## Resource discipline
 //! * **Persistent agents** (docs/specs/agentic-ui.md, Part 1). An actor
@@ -66,9 +72,9 @@ mod writer;
 
 pub use actor::{spawn_agent, spawn_agent_with, AgentCommand, AgentHandle, AgentOptions};
 pub use env::{
-    fs, AgentCtx, AgentEnv, ChannelListing, DelegateOutput, DelegateRequest, DirEntry, ExecOutput, ExecRequest, FinishedMerge,
+    fs, AgentCtx, AgentEnv, ChannelListing, CoordinatorAction, DelegateOutput, DelegateRequest, DirEntry, ExecOutput, ExecRequest, FinishedMerge,
 };
 pub use tools::{
-    agent_tool_defs, invoke_tool, render_memory_record, render_memory_results, tool_defs, truncate as truncate_tool_output,
+    agent_tool_defs, agent_tool_defs_for, invoke_tool, COORDINATOR_TOOLS, render_memory_record, render_memory_results, tool_defs, truncate as truncate_tool_output,
     ALL_TOOLS, EXTERNAL_TOOLS, MAX_TOOL_OUTPUT, MEMORY_TOOLS,
 };

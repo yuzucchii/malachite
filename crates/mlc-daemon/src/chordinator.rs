@@ -1,0 +1,470 @@
+//! The built-in `@chordinator` (docs/specs/agentic-ui.md, Part 2; owner
+//! decision 2: one per project).
+//!
+//! * **Always present.** On boot and when a project is created, every
+//!   category without one gets an agent named `chordinator` in its own
+//!   `#chordinator` channel, read-only, on the default provider
+//!   ([`default_provider`]). One that is offline or in error is brought back.
+//!   It can't be turned off (`crate::lifecycle`) and is not counted by the
+//!   online cap. People can't spawn another agent with that name.
+//! * **Editable config, written once.** `$MLC_HOME/agents/chordinator.md`
+//!   (its role prompt) and `$MLC_HOME/routing.toml` (the rule for messages
+//!   that name no agent, `crate::routing`) are written with their defaults if
+//!   missing and never overwritten. The prompt is read when its session starts
+//!   (each turn for the chat loop).
+//! * **What it can do** ([`coordinate`], the `mlc-agent` coordinator tools):
+//!   `agent_status` (live state), `agent_on`, `assign_task` (hand-off with
+//!   memory ids), `schedule_add|list|remove` (sub-zero, through mlcd's link).
+//! * **No double dispatch.** `assign_task` is refused for an agent the
+//!   message being answered already reached (`crate::routing::Dispatched`).
+//! * **Memory before delegating.** `assign_task` is refused until the
+//!   Chordinator has called `memory_search` in the same turn; the memory ids it
+//!   passes must be records it may read. The worker gets them in
+//!   `mentioned_by.memory`.
+//! * **No pre-scan.** Nothing here reads project files, the code index or
+//!   embeddings, and the Chordinator gets no repo map: it acts on the message,
+//!   the agent list and what it asks memory for.
+
+use crate::agents::text_message;
+use crate::config::DaemonConfig;
+use crate::core::{Core, RpcResult};
+use crate::lifecycle::is_builtin;
+use crate::routing::at_name;
+use mlc_agent::{AgentCtx, CoordinatorAction};
+use mlc_protocol::lifecycle::{CHORDINATOR, DEFAULT_PROVIDER_SETTING};
+use mlc_protocol::mention::{MentionRole, MentionedAgent};
+use mlc_protocol::routing::{DEFAULT_OPENERS, DEFAULT_VERBS};
+use mlc_protocol::schedule::{NewSchedule, ScheduleId, ScheduleTarget};
+use mlc_protocol::subzero::{SzRequest, SzResponse};
+use mlc_protocol::*;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// `$MLC_HOME/agents/chordinator.md` of this daemon.
+pub(crate) fn prompt_file(cfg: &DaemonConfig) -> PathBuf { cfg.data_dir.join("agents").join("chordinator.md") }
+
+/// The default `routing.toml`: the rule spelled out, the built-in request
+/// lists shown (commented) so people can see and edit them.
+pub(crate) fn default_routing_toml() -> String {
+    let list = |v: &[&str]| v.iter().map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(", ");
+    format!(
+        r##"# Where a message that names no agent goes (Malachite wrote this file once and never
+# changes it; it is read on every message, so edits apply at once).
+#
+#   1. its channel has a default agent below -> that agent
+#   2. agents live in the room                -> them
+#   3. it looks like a request                -> the project's @chordinator
+#   4. anything else stays chat
+#
+# A default agent per channel (`project` is optional: any project when left out):
+#
+# [[default_agent]]
+# project = "my-project"
+# channel = "#build"
+# agent = "builder"
+
+[requests]
+# false: requests that name no agent stay chat.
+to_chordinator = true
+# A message is a request when its first word is one of `verbs` or it starts with one
+# of `openers`. Uncomment a line to replace the built-in list.
+# verbs = [{verbs}]
+# openers = [{openers}]
+"##,
+        verbs = list(DEFAULT_VERBS),
+        openers = list(DEFAULT_OPENERS),
+    )
+}
+
+/// Create `path` with `contents` unless it exists (never overwrites).
+fn write_once(path: &Path, contents: &str) {
+    use std::io::Write;
+    if let Some(dir) = path.parent()
+        && let Err(e) = std::fs::create_dir_all(dir)
+    {
+        tracing::warn!("create {}: {e}", dir.display());
+        return;
+    }
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(mut f) => {
+            if let Err(e) = f.write_all(contents.as_bytes()) {
+                tracing::warn!("write {}: {e}", path.display());
+            } else {
+                tracing::info!("wrote the default {}", path.display());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => tracing::warn!("create {}: {e}", path.display()),
+    }
+}
+
+/// Write the default `routing.toml` and `agents/chordinator.md` if missing.
+pub(crate) fn write_defaults(cfg: &DaemonConfig) {
+    write_once(&crate::routing::routing_file_in(cfg), &default_routing_toml());
+    write_once(&prompt_file(cfg), &format!("{}\n", mlc_agent::prompt::DEFAULT_COORDINATOR_PROMPT));
+}
+
+/// The Chordinator's role prompt: the file, or the built-in text if it is
+/// missing, empty or unreadable.
+pub(crate) fn role_prompt(cfg: &DaemonConfig) -> String {
+    let path = prompt_file(cfg);
+    match std::fs::read_to_string(&path) {
+        Ok(s) if !s.trim().is_empty() => s,
+        Ok(_) => mlc_agent::prompt::DEFAULT_COORDINATOR_PROMPT.to_string(),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!("read {}: {e}; using the built-in prompt", path.display());
+            }
+            mlc_agent::prompt::DEFAULT_COORDINATOR_PROMPT.to_string()
+        }
+    }
+}
+
+/// The setting `agents.default_provider`, if set to an available provider.
+fn provider_setting(core: &Core) -> Option<ProviderId> {
+    let v = core.store.get_setting(DEFAULT_PROVIDER_SETTING).ok().flatten()?;
+    let p: ProviderId = match v.as_str().map(str::parse) {
+        Some(Ok(p)) => p,
+        _ => {
+            tracing::warn!("setting {DEFAULT_PROVIDER_SETTING} is not a provider name: {v}");
+            return None;
+        }
+    };
+    if core.backend(&p).is_none() {
+        tracing::warn!("setting {DEFAULT_PROVIDER_SETTING}: provider {p} is not available");
+        return None;
+    }
+    Some(p)
+}
+
+/// Provider for built-in agents: the `agents.default_provider` setting, else
+/// the first provider the user is signed in to, else Claude Code when `claude`
+/// is installed, else `custom:mock`.
+pub(crate) fn default_provider(core: &Core) -> ProviderId {
+    if let Some(p) = provider_setting(core) {
+        return p;
+    }
+    if let Some(s) = core.auth.status().into_iter().find(|s| matches!(s.state, AuthState::SignedIn { .. }) && core.backend(&s.provider).is_some()) {
+        return s.provider;
+    }
+    if crate::backends::claude_backend(&core.cfg).binary().is_some_and(|b| b.is_file()) {
+        return ProviderId::ClaudeCode;
+    }
+    crate::backends::mock_provider()
+}
+
+/// Every category has its `@chordinator` (boot).
+pub(crate) async fn ensure_all(core: &Arc<Core>) {
+    if !core.cfg.chordinator {
+        return;
+    }
+    let cats = match core.store.list_categories() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("list categories: {e}");
+            return;
+        }
+    };
+    for cat in cats {
+        if let Err(e) = ensure(core, cat.id).await {
+            tracing::warn!("@chordinator of {}: {}", cat.name, e.message);
+        }
+    }
+}
+
+/// `category` has its `@chordinator`, online: created if missing, brought
+/// back if offline or in error, moved off the `custom:mock` fallback once a
+/// real default provider exists (or onto the provider the setting names).
+pub(crate) async fn ensure(core: &Arc<Core>, category: CategoryId) -> RpcResult<AgentInfo> {
+    let _guard = core.provisioning.lock().await;
+    let existing = core.list_agents(Some(category))?.into_iter().find(is_builtin);
+    let Some(mut info) = existing else {
+        let spec = AgentSpec {
+            name: CHORDINATOR.to_string(),
+            provider: default_provider(core),
+            model: String::new(),
+            system_prompt: None,
+            permission_mode: PermissionMode::ReadOnly,
+            reasoning_effort: None,
+        };
+        let info = core.spawn_agent_as(category, spec, AgentPlacement::NewChannel, None, true).await?;
+        tracing::info!("created @chordinator ({:?}) in category {category}", info.id);
+        return Ok(info);
+    };
+    let want = default_provider(core);
+    let follow = provider_setting(core).is_some() || info.spec.provider == crate::backends::mock_provider() || core.backend(&info.spec.provider).is_none();
+    if follow && want != info.spec.provider {
+        let model = match core.backend(&want) {
+            Some(b) => core.default_model(&want, &b).await,
+            None => String::new(),
+        };
+        let was_online = core.effective_state(&info).lifecycle().is_online();
+        if was_online {
+            core.stop_agent(info.id).await?;
+        }
+        info = core.store.update_agent(info.id, |a| {
+            a.spec.provider = want.clone();
+            a.spec.model = model.clone();
+        })?;
+        tracing::info!("@chordinator of category {category} now uses {want}");
+    }
+    if !core.effective_state(&info).lifecycle().is_online() {
+        core.agent_on(&AgentRef::Id { id: info.id }, None).await?;
+        info = core.agent_info(info.id)?;
+    }
+    Ok(info)
+}
+
+/// "3 min ago" style age of `ms`.
+fn ago(ms: Millis) -> String {
+    let s = now_ms().saturating_sub(ms) / 1000;
+    match s {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", s / 60),
+        3600..=86_399 => format!("{} h ago", s / 3600),
+        _ => format!("{} d ago", s / 86_400),
+    }
+}
+
+fn sz_err(e: RpcError) -> String {
+    if e.code == ErrorCode::Unavailable { format!("schedules are handled by sub-zero, which is not reachable right now ({})", e.message) } else { e.message }
+}
+
+async fn sz(core: &Arc<Core>, req: SzRequest) -> Result<SzResponse, String> {
+    match crate::subzero::proxy(core, req).await.map_err(sz_err)? {
+        Response::Subzero(r) => Ok(r),
+        other => Err(format!("unexpected answer from sub-zero: {other:?}")),
+    }
+}
+
+impl Core {
+    /// Note that `agent` called `memory_search` in its current turn.
+    pub(crate) fn note_memory_search(&self, agent: AgentId) {
+        if let Some(rt) = self.agent_rt(agent) {
+            self.searched.lock().insert(agent, rt.handle.turn());
+        }
+    }
+
+    /// Did `agent` call `memory_search` in its current turn?
+    fn searched_this_turn(&self, agent: AgentId) -> bool {
+        let Some(rt) = self.agent_rt(agent) else { return false };
+        self.searched.lock().get(&agent).is_some_and(|t| *t == rt.handle.turn())
+    }
+
+    /// `#name` or `@name` (or a bare channel name) → a schedule target in `category`.
+    fn schedule_target(&self, category: CategoryId, target: Option<&str>) -> RpcResult<ScheduleTarget> {
+        let Some(t) = target.map(str::trim).filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("none")) else {
+            return Ok(ScheduleTarget::None);
+        };
+        if let Some(name) = t.strip_prefix('@') {
+            let info = self.resolve_agent(&AgentRef::Name { category, name: name.to_string() })?;
+            return Ok(ScheduleTarget::Agent { agent: AgentRef::Id { id: info.id } });
+        }
+        let name = t.trim_start_matches('#');
+        let ch = self
+            .store
+            .list_channels(category)?
+            .into_iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| RpcError::not_found(format!("no channel #{name} in this project")))?;
+        Ok(ScheduleTarget::Channel { channel: ch.id })
+    }
+
+    fn target_label(&self, t: &ScheduleTarget) -> String {
+        match t {
+            ScheduleTarget::None => "the system channel".into(),
+            ScheduleTarget::Channel { channel } => self.channel(*channel).map(|c| format!("#{}", c.name)).unwrap_or_else(|_| "a deleted channel".into()),
+            ScheduleTarget::Agent { agent } => match self.resolve_agent(agent) {
+                Ok(a) => at_name(&a.spec.name),
+                Err(_) => "a removed agent".into(),
+            },
+        }
+    }
+
+    /// Hand the Chordinator's current request to a worker (`assign_task`).
+    async fn assign(self: &Arc<Self>, ctx: &AgentCtx, agent: &str, task: &str, memory: Vec<MemoryId>) -> RpcResult<String> {
+        let me = ctx.agent;
+        let rt = self.agent_rt(me).ok_or_else(|| RpcError::new(ErrorCode::Conflict, "@chordinator is not running"))?;
+        let target = self.resolve_agent(&AgentRef::Name { category: ctx.category, name: agent.to_string() })?;
+        let at = at_name(&target.spec.name);
+        if target.id == me {
+            return Err(RpcError::bad_request("that is you: hand the work to a worker agent"));
+        }
+        if !self.searched_this_turn(me) {
+            return Err(RpcError::bad_request(
+                "search memory first: call memory_search with a few queries about this request, then hand it over with the ids of the records that matter (an empty list if none applies)",
+            ));
+        }
+        for id in &memory {
+            crate::memory::agent_get(self, ctx, *id).await.map_err(|e| RpcError::bad_request(format!("memory record {id:?}: {}", e.message)))?;
+        }
+        let source = rt.handle.current_input();
+        if let Some(src) = source
+            && self.dispatched.has(src, target.id)
+        {
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                format!("{at} already has this message (it was mentioned in it or got it already) and does the work: don't hand it over again, only coordinate"),
+            ));
+        }
+        let state = self.effective_state(&target);
+        if !state.lifecycle().is_online() {
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                format!("{at} is {}: bring it online with agent_on first", state.lifecycle().label()),
+            ));
+        }
+        if !self.may_forward(me, target.id) {
+            return Err(RpcError::new(ErrorCode::Conflict, format!("too many hand-offs to {at} in a short time; wait for it to answer")));
+        }
+        let ids: Vec<String> = memory.iter().map(|m| format!("{m:?}")).collect();
+        let shown = if ids.is_empty() { task.to_string() } else { format!("{task}\n\nMemory: {}", ids.join(", ")) };
+        let handoff = text_message(target.category, target.room, Author::Agent(me), &shown);
+        self.publish(Event::MessageCreated(handoff.clone()));
+        if let Some(src) = source {
+            self.dispatched.claim(src, target.id);
+        }
+        let mentioned = vec![MentionedAgent { id: target.id, name: target.spec.name.clone() }];
+        self.deliver(&target, &handoff, task, MentionRole::Delegated { by: me }, mentioned, memory);
+        let room = self.room_label(target.room).unwrap_or_else(|| "its room".into());
+        Ok(format!("Handed to {at} (in {room}) with {} memory record(s).", ids.len()))
+    }
+
+    /// `/agent status` as text for the Chordinator.
+    fn status_text(&self, category: CategoryId) -> RpcResult<String> {
+        let rows = self.agent_status(Some(category))?;
+        let mut out = String::new();
+        for e in rows {
+            let name = at_name(&e.agent.spec.name);
+            let mut line = format!("- {name}: {}", e.lifecycle.label());
+            if let Some(t) = &e.current_task {
+                line.push_str(&format!(", working on \"{t}\""));
+            }
+            if let AgentState::Failed { error } = &e.agent.state {
+                line.push_str(&format!(" ({error})"));
+            }
+            if e.builtin {
+                line.push_str(" (you)");
+            } else {
+                line.push_str(&format!(", last active {}", ago(e.last_active_ms)));
+            }
+            if let Some(room) = self.room_label(e.agent.room) {
+                line.push_str(&format!(", room {room}"));
+            }
+            out.push_str(&line);
+            out.push('\n');
+        }
+        Ok(if out.is_empty() { "No agents in this project.".into() } else { out })
+    }
+}
+
+/// Carry out a coordinator tool call (only for the built-in Chordinator).
+pub(crate) async fn coordinate(core: &Arc<Core>, ctx: &AgentCtx, action: CoordinatorAction) -> Result<String, String> {
+    let info = core.agent_info(ctx.agent).map_err(|e| e.message)?;
+    if !is_builtin(&info) {
+        return Err("only @chordinator can do this".into());
+    }
+    let cat = ctx.category;
+    match action {
+        CoordinatorAction::Status => core.status_text(cat).map_err(|e| e.message),
+        CoordinatorAction::AgentOn { agent, deliver } => {
+            let r = AgentRef::Name { category: cat, name: agent.trim().trim_start_matches('@').to_string() };
+            let target = core.resolve_agent(&r).map_err(|e| e.message)?;
+            let had = deliver.is_some_and(|m| core.dispatched.has(m, target.id));
+            let sw = core.agent_on(&AgentRef::Id { id: target.id }, deliver).await.map_err(|e| e.message)?;
+            let at = at_name(&target.spec.name);
+            let mut text = match sw.outcome {
+                SwitchOutcome::Done { evicted } => {
+                    let mut t = format!("{at} is online.");
+                    if !evicted.is_empty() {
+                        let names: Vec<String> = evicted.iter().filter_map(|id| core.agent_info(*id).ok()).map(|a| at_name(&a.spec.name)).collect();
+                        t.push_str(&format!(" To stay within the online limit, {} went offline.", names.join(", ")));
+                    }
+                    t
+                }
+                SwitchOutcome::Unchanged => format!("{at} was already online."),
+                SwitchOutcome::NeedsConfirm { reason } | SwitchOutcome::Refused { reason } => return Err(reason),
+            };
+            if deliver.is_some() {
+                text.push_str(if had { " It already had that message." } else { " It got the message." });
+            }
+            Ok(text)
+        }
+        CoordinatorAction::Assign { agent, task, memory } => core.assign(ctx, &agent, &task, memory).await.map_err(|e| e.message),
+        CoordinatorAction::ScheduleAdd { cron, command, target, label } => {
+            let target = core.schedule_target(cat, target.as_deref()).map_err(|e| e.message)?;
+            let schedule = NewSchedule { cron, command, target, label };
+            schedule.validate().map_err(|e| e.to_string())?;
+            match sz(core, SzRequest::ScheduleAdd { schedule }).await? {
+                SzResponse::Schedule(s) => Ok(format!(
+                    "Schedule #{} \"{}\" added: `{}` runs `{}`, output to {}.",
+                    s.id,
+                    s.label,
+                    s.cron,
+                    s.command,
+                    core.target_label(&s.target)
+                )),
+                other => Err(format!("unexpected answer from sub-zero: {other:?}")),
+            }
+        }
+        CoordinatorAction::ScheduleList => match sz(core, SzRequest::ScheduleList).await? {
+            SzResponse::Schedules(v) if v.is_empty() => Ok("No schedules.".into()),
+            SzResponse::Schedules(v) => Ok(v
+                .iter()
+                .map(|s| {
+                    let state = if s.enabled { "active" } else { "paused" };
+                    let last = match (&s.last_run_ms, &s.last_status) {
+                        (Some(ms), Some(st)) => format!(", last run {} ({})", ago(*ms), if st.ok { "ok".to_string() } else { format!("exit {:?}", st.exit_code) }),
+                        _ => String::new(),
+                    };
+                    format!("- #{} \"{}\": `{}` runs `{}` → {} ({state}{last})", s.id, s.label, s.cron, s.command, core.target_label(&s.target))
+                })
+                .collect::<Vec<_>>()
+                .join("\n")),
+            other => Err(format!("unexpected answer from sub-zero: {other:?}")),
+        },
+        CoordinatorAction::ScheduleRemove { id } => {
+            sz(core, SzRequest::ScheduleRemove { id: ScheduleId(id) }).await?;
+            Ok(format!("Schedule #{id} removed."))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_routing_file_parses_to_the_built_in_rule() {
+        let cfg: mlc_protocol::routing::RoutingConfig = toml::from_str(&default_routing_toml()).unwrap();
+        assert_eq!(cfg, mlc_protocol::routing::RoutingConfig::default());
+        // The commented lists are the built-in ones, uncommented they parse.
+        let uncommented = default_routing_toml().replace("# verbs = ", "verbs = ").replace("# openers = ", "openers = ");
+        let cfg: mlc_protocol::routing::RoutingConfig = toml::from_str(&uncommented).unwrap();
+        assert_eq!(cfg, mlc_protocol::routing::RoutingConfig::default());
+    }
+
+    #[test]
+    fn defaults_are_written_once_and_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig::with_data_dir(dir.path());
+        write_defaults(&cfg);
+        let routing = cfg.data_dir.join("routing.toml");
+        assert!(std::fs::read_to_string(&routing).unwrap().contains("to_chordinator = true"));
+        assert!(role_prompt(&cfg).contains("@chordinator"));
+        std::fs::write(&routing, "# mine\n").unwrap();
+        std::fs::write(prompt_file(&cfg), "You are my coordinator.\n").unwrap();
+        write_defaults(&cfg);
+        assert_eq!(std::fs::read_to_string(&routing).unwrap(), "# mine\n");
+        assert_eq!(role_prompt(&cfg), "You are my coordinator.\n");
+        // An emptied prompt falls back to the built-in one (the file stays as it is).
+        std::fs::write(prompt_file(&cfg), "  \n").unwrap();
+        assert!(role_prompt(&cfg).contains("assign_task"));
+        assert_eq!(std::fs::read_to_string(prompt_file(&cfg)).unwrap(), "  \n");
+    }
+
+    #[test]
+    fn handles_of_the_builtin() {
+        assert_eq!(mlc_protocol::mention::handle(CHORDINATOR), "chordinator");
+    }
+}

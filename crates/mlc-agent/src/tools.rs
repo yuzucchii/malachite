@@ -37,6 +37,11 @@ pub const EXTERNAL_TOOLS: &[&str] = &[
 /// Merge-decision tools (`docs/VCS_FINGERPRINT_PLAN.md` §6).
 mod merge;
 
+/// The Chordinator's tools (docs/specs/agentic-ui.md, Part 2).
+mod coordinator;
+pub use coordinator::COORDINATOR_TOOLS;
+use coordinator::COORDINATOR_OFFERED;
+
 /// The name Claude Code gives `finish_task` (MCP server `malachite`).
 pub(crate) const EXTERNAL_FINISH_TASK: &str = "mcp__malachite__finish_task";
 
@@ -219,6 +224,23 @@ pub fn agent_tool_defs(env: &dyn AgentEnv, for_external: bool) -> Vec<ToolDef> {
         .collect()
 }
 
+/// The tools one agent is offered: [`agent_tool_defs`] for workers; for the
+/// built-in Chordinator ([`crate::prompt::is_coordinator`]) its coordination
+/// tools plus rooms and memory, and no worker tools (same set for the chat
+/// loop and over MCP).
+pub fn agent_tool_defs_for(env: &dyn AgentEnv, ctx: &AgentCtx, for_external: bool) -> Vec<ToolDef> {
+    if !crate::prompt::is_coordinator(ctx) {
+        return agent_tool_defs(env, for_external);
+    }
+    let mut defs: Vec<ToolDef> = tool_defs(false)
+        .into_iter()
+        .filter(|d| COORDINATOR_OFFERED.contains(&d.name.as_str()))
+        .filter(|d| env.has_memory() || !MEMORY_TOOLS.contains(&d.name.as_str()))
+        .collect();
+    defs.extend(coordinator::defs());
+    defs
+}
+
 /// Hooks so the agent actor can show permission prompts inside its message.
 pub(crate) trait PermissionUi: Send {
     fn requested(&mut self, req: &PermissionRequest);
@@ -282,6 +304,13 @@ pub(crate) async fn run_tool(
     ui: Option<&mut dyn PermissionUi>,
 ) -> ToolRun {
     let input = if input.is_null() { json!({}) } else { input };
+    let coordinator = crate::prompt::is_coordinator(ctx);
+    if coordinator && !COORDINATOR_OFFERED.contains(&name) {
+        return err(format!("`{name}` is a worker tool: @chordinator coordinates. Hand the work to an agent with assign_task."));
+    }
+    if !coordinator && COORDINATOR_TOOLS.contains(&name) {
+        return err(format!("`{name}` is only available to @chordinator"));
+    }
     let r = match name {
         "read_file" => read_file(env, ctx, &input).await,
         "write_file" => write_file(env, ctx, &input, ui).await,
@@ -305,6 +334,7 @@ pub(crate) async fn run_tool(
         "memory_search" => memory_search(env, ctx, &input).await,
         "memory_get" => memory_get(env, ctx, &input).await,
         "memory_write" => memory_write(env, ctx, &input).await,
+        other if COORDINATOR_TOOLS.contains(&other) => coordinator::run(env, ctx, other, &input).await,
         other if merge::MERGE_TOOLS.contains(&other) => match merge::run(env, ctx, other, &input).await {
             Some(r) => r,
             None => Err(format!("unknown tool `{other}`")),

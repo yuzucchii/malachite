@@ -36,6 +36,11 @@ pub const CHORDINATOR: &str = "chordinator";
 pub const MAX_ONLINE_SETTING: &str = "agents.max_online";
 /// Default online cap: beyond it the least recently active idle agent is turned off.
 pub const DEFAULT_MAX_ONLINE: u32 = 8;
+/// Setting key (`SetSetting`) of the provider new built-in agents (`@chordinator`) use.
+/// Value: a JSON string such as `"claude-code"` or `"custom:mock"`. Unset: the first
+/// provider the user is signed in to, else Claude Code when `claude` is installed, else
+/// `custom:mock`.
+pub const DEFAULT_PROVIDER_SETTING: &str = "agents.default_provider";
 /// An online-idle agent releases its backend process after this long (owner decision 1).
 pub const IDLE_RELEASE_MS: u64 = 10 * 60 * 1000;
 

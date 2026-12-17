@@ -38,22 +38,11 @@ impl Core {
         cat.repo.workspace(&ctx.branch, &ctx.workdir).await.map_err(vcs_err)
     }
 
-    /// Post as the human; online agents of the room receive it.
+    /// Post as the human (`SendMessage`): mentions and the routing rule
+    /// apply as for `PostMessage` (`crate::routing`); what reached nobody is
+    /// also said in a system notice, since old clients don't show outcomes.
     pub fn send_human_message(&self, room: Room, text: &str) -> RpcResult<Message> {
-        if text.trim().is_empty() {
-            return Err(RpcError::bad_request("message text is empty"));
-        }
-        let category = self.room_category(room)?;
-        let msg = text_message(category, room, Author::Human, text);
-        self.publish(Event::MessageCreated(msg.clone()));
-        let mut delivered = false;
-        for rt in self.live_agents_in_room(room) {
-            delivered |= rt.handle.send(AgentCommand::UserMessage { text: text.to_string(), author: Author::Human, message: Some(msg.id) });
-        }
-        if !delivered {
-            self.notify_not_online(category, room);
-        }
-        Ok(msg)
+        Ok(self.post_human(room, text, true)?.message)
     }
 
     /// Post as an agent (the `post_message` tool). Other online agents of that
@@ -80,7 +69,7 @@ impl Core {
     }
 
     /// Default model when the spec leaves it empty.
-    async fn default_model(&self, provider: &ProviderId, backend: &Backend) -> String {
+    pub(crate) async fn default_model(&self, provider: &ProviderId, backend: &Backend) -> String {
         match provider {
             ProviderId::OpenAi => mlc_providers::models::default_openai_model().to_string(),
             ProviderId::Xai => mlc_providers::models::default_xai_model().to_string(),
@@ -98,16 +87,33 @@ impl Core {
         }
     }
 
+    /// `SpawnAgent`. The name `chordinator` is reserved for the built-in agent.
     pub async fn spawn_agent(
+        self: &Arc<Self>,
+        category: CategoryId,
+        spec: AgentSpec,
+        placement: AgentPlacement,
+        initial_prompt: Option<String>,
+    ) -> RpcResult<AgentInfo> {
+        self.spawn_agent_as(category, spec, placement, initial_prompt, false).await
+    }
+
+    /// [`Core::spawn_agent`]; `builtin`: allowed to create `@chordinator`
+    /// (`crate::chordinator` only).
+    pub(crate) async fn spawn_agent_as(
         self: &Arc<Self>,
         category: CategoryId,
         mut spec: AgentSpec,
         placement: AgentPlacement,
         initial_prompt: Option<String>,
+        builtin: bool,
     ) -> RpcResult<AgentInfo> {
         spec.name = spec.name.trim().to_string();
         if spec.name.is_empty() {
             return Err(RpcError::bad_request("agent name is empty"));
+        }
+        if !builtin && crate::lifecycle::is_builtin_name(&spec.name) {
+            return Err(RpcError::bad_request("@chordinator is built in: every project has one already. Pick another name."));
         }
         self.category(category)?;
         let cat_rt = self.cat_rt(category)?;
@@ -148,7 +154,6 @@ impl Core {
                 NewRoom::Existing(room)
             }
         };
-        let builtin = crate::lifecycle::is_builtin_name(&spec.name);
         if !builtin {
             self.make_room(None).await.map_err(|reason| RpcError::new(ErrorCode::Conflict, reason))?;
         }
@@ -209,7 +214,8 @@ impl Core {
         drop(_guard);
 
         if let Some(p) = initial_prompt.filter(|p| !p.trim().is_empty()) {
-            self.send_human_message(room, &p)?;
+            // To the new agent only, whatever the room's routing rule says.
+            self.post_to_agent(&info, &p)?;
         }
         Ok(info)
     }

@@ -329,6 +329,37 @@ pub trait AgentEnv: Send + Sync + 'static {
     async fn finish_merge(&self, _ctx: &AgentCtx, _merge: &str) -> Result<FinishedMerge> {
         Err(anyhow::anyhow!("merge decisions are not supported here"))
     }
+
+    // ── the Chordinator (docs/specs/agentic-ui.md, Part 2) ──
+    // Only the built-in coordinator ([`crate::prompt::is_coordinator`]) is offered
+    // these tools; the daemon checks again.
+
+    /// The Chordinator's role prompt: the user-editable `agents/chordinator.md`.
+    /// Default: the built-in text.
+    async fn coordinator_prompt(&self, _ctx: &AgentCtx) -> String { crate::prompt::DEFAULT_COORDINATOR_PROMPT.to_string() }
+
+    /// Carry out a coordination request and answer the text the tool returns.
+    async fn coordinate(&self, _ctx: &AgentCtx, _action: CoordinatorAction) -> Result<String> {
+        Err(anyhow::anyhow!("coordination is not available here"))
+    }
+}
+
+/// What the Chordinator asks of the harness ([`AgentEnv::coordinate`]).
+/// Agents are named as people type them (`@name` or `name`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum CoordinatorAction {
+    /// Every agent of the project with its state and current task.
+    Status,
+    /// Bring an agent online (`/agent on`); `deliver`: a message of the
+    /// project to hand it once online (each agent gets a message at most once).
+    AgentOn { agent: String, deliver: Option<MessageId> },
+    /// Hand the request being answered to a worker: `task` is the complete
+    /// instruction, `memory` the records it should read first.
+    Assign { agent: String, task: String, memory: Vec<MemoryId> },
+    /// Add a schedule. `target`: `#channel`, `@agent` or `None` (system channel).
+    ScheduleAdd { cron: String, command: String, target: Option<String>, label: String },
+    ScheduleList,
+    ScheduleRemove { id: u64 },
 }
 
 /// Result of [`AgentEnv::finish_merge`].

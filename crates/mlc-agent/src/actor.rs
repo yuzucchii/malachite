@@ -7,9 +7,10 @@ use crate::tools::PermissionUi;
 use crate::writer::{CancelToken, MessageWriter};
 use futures::future::BoxFuture;
 use mlc_llm::Backend;
+use mlc_protocol::mention::{handle, Delivery, MentionRole, MentionedBy};
 use mlc_protocol::{
     AgentId, AgentInfo, AgentState, Author, Event, MessageId, Part, PermissionMode,
-    PermissionRequest,
+    PermissionRequest, Room,
 };
 use parking_lot::Mutex;
 use std::collections::VecDeque;
@@ -26,6 +27,12 @@ pub enum AgentCommand {
     /// is the id of that persisted message (used to avoid loading it twice
     /// from history), `author` who wrote it (human, or another agent).
     UserMessage { text: String, author: Author, message: Option<MessageId> },
+    /// A posted message routed to this agent (a mention, the routing rule,
+    /// "Bring online", a hand-off by the Chordinator): the text with its
+    /// mention tokens taken out plus the structured `mentioned_by` (who, where,
+    /// why, which memory records matter). `room_label` names the message's
+    /// room (`#general`) for when it is not the agent's own room.
+    Deliver { delivery: Delivery, room_label: Option<String> },
     /// Cancel the running turn (queued messages stay queued).
     Cancel,
     /// Cancel the running turn, shut the backend down and end the actor.
@@ -85,6 +92,10 @@ pub(crate) struct Shared {
     pub finish: Mutex<Option<String>>,
     /// First line of the message the running turn answers.
     pub task: Mutex<Option<String>>,
+    /// Id of the message the running turn answers (`None` when idle).
+    pub input: Mutex<Option<MessageId>>,
+    /// Turns started so far (identifies the running turn).
+    pub turns: AtomicU64,
     /// When the agent last started or ended a turn (ms since the epoch).
     pub last_active_ms: AtomicU64,
     /// The backend holds a process (external) or its conversation in memory
@@ -125,6 +136,12 @@ impl AgentHandle {
     pub fn is_alive(&self) -> bool { !*self.done.borrow() && !self.tx.is_closed() }
     /// First line of the message the running turn answers (`None` when idle).
     pub fn current_task(&self) -> Option<String> { self.shared.task.lock().clone() }
+    /// Id of the posted message the running turn answers (`None` when idle,
+    /// or when the turn came from text without a message).
+    pub fn current_input(&self) -> Option<MessageId> { *self.shared.input.lock() }
+    /// Number of turns started so far: tells one turn from the next (the
+    /// daemon checks the Chordinator searched memory in the turn it hands work over).
+    pub fn turn(&self) -> u64 { self.shared.turns.load(Ordering::SeqCst) }
     /// When the agent last started or ended a turn (ms since the epoch; its
     /// spawn time before the first turn).
     pub fn last_active_ms(&self) -> mlc_protocol::Millis { self.shared.last_active_ms.load(Ordering::Relaxed) }
@@ -162,6 +179,8 @@ pub fn spawn_agent_with(mut info: AgentInfo, backend: Backend, env: Arc<dyn Agen
         current: Mutex::new(None),
         finish: Mutex::new(None),
         task: Mutex::new(None),
+        input: Mutex::new(None),
+        turns: AtomicU64::new(0),
         last_active_ms: AtomicU64::new(mlc_protocol::now_ms()),
         resident: AtomicBool::new(resident),
     });
@@ -179,6 +198,65 @@ pub(crate) struct UserInput {
     pub text: String,
     pub author: Author,
     pub message: Option<MessageId>,
+    /// Why it reached this agent (a routed message); `None` for plain input.
+    pub mentioned_by: Option<MentionedBy>,
+    /// Name of `mentioned_by.room` (`#general`), when known.
+    pub room_label: Option<String>,
+}
+
+impl UserInput {
+    pub fn plain(text: String, author: Author, message: Option<MessageId>) -> Self {
+        Self { text, author, message, mentioned_by: None, room_label: None }
+    }
+
+    /// What the model sees for this input. Plain text for a person writing in
+    /// the agent's own room; otherwise a one-paragraph header with the
+    /// structured `mentioned_by` (who, where, why, memory ids) above the text.
+    pub fn turn_text(&self, me: AgentId, own_room: Room) -> String {
+        let base = match self.author {
+            Author::Human => self.text.clone(),
+            Author::Agent(id) => format!("[Message from agent {id}]\n{}", self.text),
+            Author::System => format!("[System notice]\n{}", self.text),
+        };
+        let Some(mb) = &self.mentioned_by else { return base };
+        let others: Vec<String> = mb.mentioned.iter().filter(|a| a.id != me).map(|a| format!("@{}", handle(&a.name))).collect();
+        let elsewhere = mb.room != own_room;
+        let routine = matches!(mb.role, MentionRole::Addressed | MentionRole::Routed);
+        if !elsewhere && routine && others.is_empty() && mb.memory.is_empty() {
+            return base;
+        }
+        let from = match mb.author {
+            Author::Human => "The person".to_string(),
+            Author::Agent(id) => format!("Agent {id}"),
+            Author::System => "Malachite".to_string(),
+        };
+        let label = self.room_label.clone().unwrap_or_else(|| "another room".into());
+        let at = if elsewhere { format!(" in {label}") } else { String::new() };
+        let id = mb.message;
+        let mut head = vec![match &mb.role {
+            MentionRole::Addressed => format!("{from} mentioned you{at} (message {id:?})."),
+            MentionRole::Routed => format!("{from} wrote this{at} without naming an agent; the routing rule sent it to you (message {id:?})."),
+            MentionRole::Coordinator => format!(
+                "{from} mentioned you together with {}{at} (message {id:?}). They already have this message and do the work: coordinate only, and do not hand it to them again.",
+                if others.is_empty() { "other agents".to_string() } else { others.join(", ") }
+            ),
+            MentionRole::Delegated { by } => format!("Handed over to you by agent {by} (message {id:?})."),
+        }];
+        if !others.is_empty() && mb.role != MentionRole::Coordinator {
+            head.push(format!("Also mentioned: {}.", others.join(", ")));
+        }
+        if !mb.memory.is_empty() {
+            let ids: Vec<String> = mb.memory.iter().map(|m| format!("{m:?}")).collect();
+            head.push(format!(
+                "Relevant memory: {} (read them with memory_get before you start; don't re-derive what they settle).",
+                ids.join(", ")
+            ));
+        }
+        if elsewhere {
+            head.push(format!("Your reply appears in your own room; if they expect an answer in {label}, post a short one there with post_message."));
+        }
+        format!("[{}]\n{}", head.join(" "), self.text)
+    }
 }
 
 pub(crate) enum Kind {
@@ -332,6 +410,8 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
                 token = Some(tok.clone());
                 idle_deadline = None;
                 *shared.task.lock() = Some(task_label(&input.text));
+                *shared.input.lock() = input.message;
+                shared.turns.fetch_add(1, Ordering::SeqCst);
                 shared.last_active_ms.store(mlc_protocol::now_ms(), Ordering::Relaxed);
                 shared.resident.store(true, Ordering::Relaxed);
                 running = Some(Box::pin(r.turn(input, tok, queued)));
@@ -357,7 +437,17 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
                     env.emit(Event::AgentUpserted(info));
                 }
                 Some(AgentCommand::UserMessage { text, author, message }) => {
-                    queue.push_back(UserInput { text, author, message });
+                    queue.push_back(UserInput::plain(text, author, message));
+                }
+                Some(AgentCommand::Deliver { delivery, room_label }) => {
+                    let mb = delivery.mentioned_by;
+                    queue.push_back(UserInput {
+                        text: delivery.text,
+                        author: mb.author,
+                        message: Some(mb.message),
+                        mentioned_by: Some(mb),
+                        room_label,
+                    });
                 }
             },
             r = async { running.as_mut().expect("running").await }, if running.is_some() => {
@@ -369,6 +459,7 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
                     r.finish_task(summary).await;
                 }
                 *shared.task.lock() = None;
+                *shared.input.lock() = None;
                 shared.last_active_ms.store(mlc_protocol::now_ms(), Ordering::Relaxed);
                 shared.resident.store(r.is_resident(), Ordering::Relaxed);
                 idle_deadline = idle_stop.filter(|_| r.has_idle_process()).map(|d| tokio::time::Instant::now() + d);

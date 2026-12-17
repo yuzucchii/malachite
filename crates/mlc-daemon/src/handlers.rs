@@ -5,7 +5,7 @@ use crate::backends::{self, API_KEY_SETTING_PREFIX, CUSTOM_PROVIDERS_SETTING};
 use crate::core::{Core, RpcResult, blocking, index_err, vcs_err};
 use crate::env::DaemonEnv;
 use crate::ops;
-use mlc_agent::{AgentCtx, agent_tool_defs, invoke_tool};
+use mlc_agent::{AgentCtx, agent_tool_defs_for, invoke_tool};
 use mlc_auth::AuthError;
 use mlc_policy::CommandCtx;
 use mlc_protocol::*;
@@ -48,7 +48,17 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         Request::ListCategories => Response::Categories(core.store.list_categories()?),
         Request::CreateCategory { name, root } => {
             let c = core.clone();
-            Response::Category(detached(async move { ops::create_category(&c, &name, root).await }).await?)
+            Response::Category(detached(async move {
+                let cat = ops::create_category(&c, &name, root).await?;
+                // C2: every project has its @chordinator.
+                if c.cfg.chordinator
+                    && let Err(e) = crate::chordinator::ensure(&c, cat.id).await
+                {
+                    tracing::warn!("@chordinator of {}: {}", cat.name, e.message);
+                }
+                Ok(cat)
+            })
+            .await?)
         }
         Request::RenameCategory { id, name } => {
             let name = name.trim();
@@ -163,7 +173,7 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         Request::ListTools { agent } => {
             let info = core.agent_info(agent)?;
             let env = DaemonEnv::new(core.clone());
-            Response::Tools(agent_tool_defs(&*env, info.spec.provider == ProviderId::ClaudeCode))
+            Response::Tools(agent_tool_defs_for(&*env, &AgentCtx::from_info(&info), info.spec.provider == ProviderId::ClaudeCode))
         }
         Request::InvokeTool { agent, name, input } => {
             let info = core.agent_info(agent)?;
@@ -174,11 +184,11 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
             // agents get the external set, not `bash`/`write_file` & co, which
             // would bypass Claude Code's own permission flow.
             let env = DaemonEnv::new(core.clone());
-            let offered = agent_tool_defs(&*env, info.spec.provider == ProviderId::ClaudeCode);
+            let ctx = AgentCtx::from_info(&info);
+            let offered = agent_tool_defs_for(&*env, &ctx, info.spec.provider == ProviderId::ClaudeCode);
             if !offered.iter().any(|d| d.name == name) {
                 return Err(RpcError::new(ErrorCode::PermissionDenied, format!("tool `{name}` is not available to this agent")));
             }
-            let ctx = AgentCtx::from_info(&info);
             Response::ToolOutput(invoke_tool(&*env, &ctx, &name, input).await)
         }
         Request::AuthorizeTool { agent, name, input } => authorize_tool(core, agent, &name, input).await?,
@@ -312,8 +322,14 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         Request::AgentOn { agent, deliver } => Response::AgentSwitched(core.agent_on(&agent, deliver).await?),
         Request::AgentOff { agent, confirm_busy } => Response::AgentSwitched(core.agent_off(&agent, confirm_busy).await?),
         Request::AgentStatus { category } => Response::AgentStatuses(core.agent_status(category)?),
-        // C1: mention routing.
-        Request::PostMessage { .. } => return Err(RpcError::bad_request("not available yet")),
+        // C2: mentions and the routing rule (crate::routing).
+        Request::PostMessage { room, text, attachments } => {
+            if !attachments.is_empty() {
+                // C4: attachments.
+                return Err(RpcError::bad_request("not available yet"));
+            }
+            Response::Posted(core.post_human(room, &text, false)?)
+        }
         // C4: attachments.
         Request::AddAttachment { .. } | Request::ReadAttachment { .. } => return Err(RpcError::bad_request("not available yet")),
     })

@@ -75,6 +75,13 @@ pub(crate) struct Core {
     pub activity: crate::lifecycle::Activity,
     /// Memory: per-agent-session dedupe (docs/specs/memory-retrieval.md).
     pub memory: crate::memory::MemoryState,
+    // ── C2: mentions + Chordinator (crate::routing, crate::chordinator) ──
+    /// Which agents each recent message reached (each at most once).
+    pub dispatched: crate::routing::Dispatched,
+    /// Turn in which each agent last called `memory_search`.
+    pub searched: Mutex<HashMap<AgentId, u64>>,
+    /// Serializes creating/bringing back `@chordinator`s.
+    pub provisioning: tokio::sync::Mutex<()>,
 }
 
 /// Agent → agent forwards allowed per pair within [`FORWARD_WINDOW`].
@@ -122,6 +129,9 @@ impl Core {
             agent_indexes: Mutex::new(HashMap::new()),
             activity: Default::default(),
             memory: Default::default(),
+            dispatched: Default::default(),
+            searched: Mutex::new(HashMap::new()),
+            provisioning: tokio::sync::Mutex::new(()),
         }
     }
 
