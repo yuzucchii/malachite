@@ -582,7 +582,8 @@ async fn a_racing_commit_waits_for_its_merge() {
 }
 
 /// Abandoning the merge a workspace waits on: the working copy follows the
-/// branch; the commit stays readable.
+/// branch and keeps the commit's changes as uncommitted edits; the commit
+/// stays readable. (More in `merge_followups.rs`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_abandoned_merge_releases_the_waiting_workspace() {
     let t = tempfile::tempdir().unwrap();
@@ -595,8 +596,11 @@ async fn an_abandoned_merge_releases_the_waiting_workspace() {
     let mine = ws.commit(Author::Agent(agent), "mine").await.unwrap().unwrap();
     let id = repo.pending_merges().unwrap()[0].id.clone();
     repo.abort_merge(&id).unwrap();
-    assert!(ws.status().await.unwrap().is_empty());
+    let st = ws.status().await.unwrap();
+    assert_eq!(st.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), ["f"]);
     assert_eq!(ws.head().await.unwrap(), outside);
+    assert_eq!(fs::read_to_string(wd.join("f")).unwrap(), "mine\n");
+    ws.restore("f", None).await.unwrap();
     assert_eq!(fs::read_to_string(wd.join("f")).unwrap(), "outside\n");
     ws.restore("f", Some(mine.id)).await.unwrap();
     assert_eq!(fs::read_to_string(wd.join("f")).unwrap(), "mine\n");

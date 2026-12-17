@@ -2,7 +2,8 @@
 //!
 //! * R1 branch heads, R2 `old`/`new` of every retained op-log entry plus the
 //!   heads in its compaction snapshot ([`Repo::oplog_roots`]; until the log is
-//!   compacted, every changeset that was ever a head is a root), R3 workspace `base` + `trash` from
+//!   compacted, every changeset that was ever a head is a root), R3 workspace `base` (and a commit whose
+//!   merge was abandoned, while the workspace keeps it) + `trash` from
 //!   `workspaces/*.state`, R3b pending merges (`merges/*.merge`: both sides,
 //!   the base, the merged tree, what decisions wrote and a finished merge
 //!   while it lands; see `crate::pending`), R5 pins, R6 the optional
@@ -92,9 +93,11 @@ pub(crate) fn collect(
                     Err(e) => return Err(e).at(&path),
                 };
                 match crate::workspace::state_file_roots(&bytes) {
-                    Some((base, trash)) => {
+                    Some((changes, trash)) => {
                         st.workspaces += 1;
-                        b.cs(base);
+                        for cs in changes {
+                            b.cs(cs);
+                        }
                         for h in trash {
                             b.add(h, Some(ObjectKind::Blob));
                         }

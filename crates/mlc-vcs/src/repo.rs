@@ -84,6 +84,11 @@ pub struct MergeOutcome {
     /// The pending merge holding the undecided files, if any.
     #[serde(default)]
     pub pending: Option<String>,
+    /// Pending merges this merge replaced: the same branch merged into the
+    /// same target again, or the merge being finished (their decisions on
+    /// files whose versions did not change were kept). They no longer wait.
+    #[serde(default)]
+    pub replaced: Vec<String>,
 }
 
 impl MergeOutcome {
@@ -156,7 +161,9 @@ pub(crate) struct Inner {
     /// Porcelain operations in flight ([`Repo::porcelain_busy`]).
     porcelain: AtomicUsize,
     /// Serializes changes to pending merge records (`crate::pending`).
-    pub(crate) merges: Mutex<()>,
+    /// Re-entrant: a finish holds it while it merges into a moved target,
+    /// which may open the merge that replaces it.
+    pub(crate) merges: parking_lot::ReentrantMutex<()>,
     /// Tests: simulate a crash (the last handle's drop writes nothing).
     #[cfg(test)]
     pub(crate) crashed: std::sync::atomic::AtomicBool,
@@ -232,7 +239,7 @@ impl Repo {
             actors: DashMap::new(),
             fp_cache: fp_cache.clone(),
             porcelain: AtomicUsize::new(0),
-            merges: Mutex::new(()),
+            merges: parking_lot::ReentrantMutex::new(()),
             #[cfg(test)]
             crashed: Default::default(),
             #[cfg(test)]
@@ -257,7 +264,7 @@ impl Repo {
 
     /// Test hook point (no-op outside tests).
     #[inline]
-    fn test_point(&self, _at: &str) {
+    pub(crate) fn test_point(&self, _at: &str) {
         #[cfg(test)]
         {
             let hook = self.inner.test_hook.lock().clone();
@@ -313,9 +320,11 @@ impl Repo {
     }
 
     /// Delete a branch (recorded in the op log; its changesets stay in the store
-    /// until op-log retention expires, see [`Repo::compact_oplog`]).
+    /// until op-log retention expires, see [`Repo::compact_oplog`]). Merges
+    /// waiting to land on it are abandoned (nothing could finish them).
     pub fn delete_branch(&self, name: &str) -> Result<()> {
-        self.inner.refs.delete(name).map(|_| ())
+        self.inner.refs.delete(name)?;
+        self.drop_merges_into(name)
     }
 
     /// Force-move a branch head (recorded in the op log as `reset`).
@@ -988,32 +997,46 @@ impl Repo {
         author: Author,
         message: &str,
     ) -> Result<MergeOutcome> {
+        self.merge_into(src, from, into, author, message, None)
+    }
+
+    /// Merge `src` into `into`. A pending merge of the same branch into the
+    /// same target (`from`), and `replacing` (the pending merge a finish
+    /// makes again), are replaced by the result: dropped once it lands, or
+    /// superseded by the new pending merge, which keeps their decisions on
+    /// files whose versions did not change ([`MergeOutcome::replaced`]).
+    /// `replacing` is never returned as "the same merge, still pending".
+    pub(crate) fn merge_into(
+        &self,
+        src: &ChangesetId,
+        from: Option<&str>,
+        into: &str,
+        author: Author,
+        message: &str,
+        replacing: Option<&str>,
+    ) -> Result<MergeOutcome> {
         let _busy = self.porcelain_op();
         let _ticket = self.inner.store.write_ticket();
         if *src != ChangesetId::NULL {
             self.touch_changeset(src)?;
         }
+        let done = |head: ChangesetId, fast_forward: bool, up_to_date: bool| -> Result<MergeOutcome> {
+            let replaced = self.drop_replaced(into, from, replacing)?;
+            Ok(MergeOutcome { head, conflicts: vec![], fast_forward, up_to_date, pending: None, replaced })
+        };
         loop {
             let dst = self.head(into)?;
             if self.is_ancestor(src, &dst)? {
-                return Ok(MergeOutcome { head: dst, conflicts: vec![], fast_forward: false, up_to_date: true, pending: None });
+                return done(dst, false, true);
             }
             if self.is_ancestor(&dst, src)? {
                 match self.inner.refs.cas(into, dst, *src, "merge", &format!("fast-forward: {message}")) {
-                    Ok(()) => {
-                        return Ok(MergeOutcome {
-                            head: *src,
-                            conflicts: vec![],
-                            fast_forward: true,
-                            up_to_date: false,
-                            pending: None,
-                        });
-                    }
+                    Ok(()) => return done(*src, true, false),
                     Err(VcsError::Stale { .. }) => continue,
                     Err(e) => return Err(e),
                 }
             }
-            if let Some(pending) = self.find_pending(into, src)? {
+            if let Some(pending) = self.find_pending(into, src, replacing)? {
                 return Ok(pending);
             }
             let base = self.merge_base(src, &dst)?;
@@ -1031,21 +1054,13 @@ impl Repo {
             if !res.unresolved.is_empty() {
                 self.sync_session(&mut w)?;
                 drop(w);
-                return self.open_pending(dst, *src, base, from, &header, res);
+                return self.open_pending(dst, *src, base, from, &header, res, replacing);
             }
             let (id, _) = self.write_changeset(&mut w, header, res.tree, vec![])?;
             self.sync_session(&mut w)?;
             drop(w);
             match self.inner.refs.cas(into, dst, id, "merge", message) {
-                Ok(()) => {
-                    return Ok(MergeOutcome {
-                        head: id,
-                        conflicts: vec![],
-                        fast_forward: false,
-                        up_to_date: false,
-                        pending: None,
-                    });
-                }
+                Ok(()) => return done(id, false, false),
                 Err(VcsError::Stale { .. }) => continue,
                 Err(e) => return Err(e),
             }

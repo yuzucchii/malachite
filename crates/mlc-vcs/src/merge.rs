@@ -19,7 +19,8 @@
 //! 3. **One side's version descends from the other's:** take the descendant.
 //!    (With exact versions this is already covered by 2; kept as its own rule.)
 //! 4. **Premerge:** a line merge (`diffy`) of the file ancestor's contents
-//!    (empty if the histories are unrelated) with both sides, for text files
+//!    (the project base's for a pre-version file, see below; empty if the
+//!    histories are unrelated) with both sides, for text files
 //!    under [`MAX_DIFF_INPUT`] only. A clean result is a new version with
 //!    both sides as parents, introduced by the merge itself.
 //! 5. Otherwise the file is **unresolved**: a [`Conflict`] lists what ours,
@@ -27,13 +28,20 @@
 //!    merged tree holds ours as a placeholder (the caller keeps the merge
 //!    pending, see `crate::pending`).
 //!
+//! A file whose versions share no history while one side was last written
+//! before file versions existed (its history is missing, not unrelated) has
+//! the project base's file as its ancestor.
+//!
 //! A file one side modified and the other deleted: if the survivor's contents
 //! are the base's, the deletion wins. Otherwise the deleting side may have
 //! **moved** it: a file that side added whose version descends from the
 //! base's is the same file, so the survivor's edit is merged into it there
-//! (rules 1–5 at the new path). If there is no such file, the path is
-//! unresolved (modified vs deleted). A file/folder clash is unresolved too;
-//! the merged folder stays in the tree until someone decides.
+//! (rules 1–5 at the new path). Versions carry no path, so if the deleting
+//! side removed several files sharing the base's version (same contents
+//! written by one change, or pre-version files), the move is ambiguous and
+//! not followed. If there is no such file, the path is unresolved (modified
+//! vs deleted). A file/folder clash is unresolved too; the merged folder
+//! stays in the tree until someone decides.
 
 use crate::diff::{MAX_DIFF_INPUT, is_binary};
 use crate::error::Result;
@@ -293,7 +301,13 @@ fn merge_pair(
     if heads == [vt] {
         return Ok(FileMerge::Take(Some(FileMeta { exec, ..o })));
     }
-    let anc = ancestor_of(store, &heads, 0)?;
+    // A side last written before per-file history has no history to share:
+    // the project base's file is its ancestor (as before file versions).
+    let legacy_base = b.filter(|_| heads.is_empty() && (o.version.is_none() || t.version.is_none()));
+    let anc = match legacy_base {
+        Some(b) => Ancestor::Known(b.hash),
+        None => ancestor_of(store, &heads, 0)?,
+    };
     // 2. Only one side changed it since the file's own ancestor.
     if let Some(a) = anc.fingerprint()
         && o.kind == t.kind
@@ -328,7 +342,7 @@ fn merge_pair(
                 version: Some(*v),
             })
         }
-        None => None,
+        None => legacy_base,
     };
     Ok(FileMerge::Unresolved(Conflict {
         path: path.to_string(),
@@ -418,25 +432,34 @@ fn follow_moves(
         return Ok(overrides);
     }
     let store = cx.store;
-    // Files each side added since the base (computed once per side).
-    let mut added: HashMap<bool, Vec<(String, FileMeta)>> = HashMap::new();
+    // Files each side added since the base, and how many files of each base
+    // version it removed (computed once per side).
+    let mut added: HashMap<bool, (Vec<(String, FileMeta)>, HashMap<ObjectId, usize>)> = HashMap::new();
     let mut claimed: HashSet<String> = HashSet::new();
     for d in std::mem::take(&mut cx.deferred) {
         let (deleting, surviving) = if d.ours_survives { (theirs, ours) } else { (ours, theirs) };
         let key = !d.ours_survives; // the deleting side is ours
         if let std::collections::hash_map::Entry::Vacant(e) = added.entry(key) {
-            let list = tree_ops::diff_trees(store, base, deleting)?
-                .into_iter()
-                .filter_map(|(p, before, after)| match (before, after) {
-                    (None, Some(a)) => Some((p, a)),
-                    _ => None,
-                })
-                .collect();
-            e.insert(list);
+            let mut list = Vec::new();
+            let mut removed: HashMap<ObjectId, usize> = HashMap::new();
+            for (p, before, after) in tree_ops::diff_trees(store, base, deleting)? {
+                match (before, after) {
+                    (None, Some(a)) => list.push((p, a)),
+                    (Some(b), None) => *removed.entry(version_ref(&b)).or_default() += 1,
+                    _ => {}
+                }
+            }
+            e.insert((list, removed));
         }
         let vb = version_ref(&d.base);
+        let (adds, removed) = &added[&key];
+        // A version is not tied to a path: files with the same contents
+        // written by one change share one (so do pre-version files with the
+        // same contents). If the deleting side removed several files of
+        // this version, which one moved where is unknown: no move.
+        let ambiguous = removed.get(&vb).copied().unwrap_or(0) > 1;
         let mut target = None;
-        for (q, m) in &added[&key] {
+        for (q, m) in adds.iter().filter(|_| !ambiguous) {
             if *q == d.path || claimed.contains(q) || m.version.is_none() {
                 continue;
             }

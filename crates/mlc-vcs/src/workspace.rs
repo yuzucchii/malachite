@@ -28,9 +28,14 @@
 //!   the workspace **waits**: commit and sync fail with
 //!   [`VcsError::MergePending`]; status, diff, delete, move and restore work.
 //!   Finished: the branch now contains the commit and the working copy
-//!   follows it. Abandoned: the working copy follows the branch head; the
-//!   commit stays readable (e.g. [`WorkspaceHandle::restore`] from it) for
-//!   as long as history is kept.
+//!   follows it. Finished into a branch that moved again, the result may
+//!   wait in a new pending merge that replaces the first: the workspace
+//!   waits on that one (it holds the commit). Abandoned: the working copy
+//!   follows the branch head and keeps the commit's changes (and any edits
+//!   made while waiting) as uncommitted edits on top of it, so nothing the
+//!   agent wrote is lost; the commit itself stays readable (e.g.
+//!   [`WorkspaceHandle::restore`] from it) and is kept by the workspace (a
+//!   GC root) until its next commit.
 
 use crate::error::{IoCtx, Result, VcsError};
 use crate::fsutil::{self, WalkedFile};
@@ -226,6 +231,10 @@ struct StateFile {
     /// The pending merge `base` waits on (see the module docs).
     #[serde(default)]
     waiting: Option<String>,
+    /// A commit whose merge was abandoned: its changes are uncommitted
+    /// edits of the working copy; kept until the next commit.
+    #[serde(default)]
+    abandoned: Option<ChangesetId>,
 }
 
 struct ActorState {
@@ -242,6 +251,8 @@ struct ActorState {
     moves: BTreeMap<String, String>,
     /// The pending merge `base` (a commit off the branch) waits on.
     waiting: Option<String>,
+    /// A commit whose merge was abandoned (see [`StateFile::abandoned`]).
+    abandoned: Option<ChangesetId>,
 }
 
 fn state_path(repo: &Repo, workdir: &Path) -> PathBuf {
@@ -249,13 +260,15 @@ fn state_path(repo: &Repo, workdir: &Path) -> PathBuf {
     repo.dir().join("workspaces").join(format!("{}.state", &h.to_hex()[..20]))
 }
 
-/// GC roots held by a persisted workspace state file: its `base` changeset and
-/// the blobs in its trash (which keep `delete_file` undoable). Dirstate hashes
-/// are not roots (they may never have been stored). `None` if `bytes` is not a
-/// state file — the actor treats such a file as absent too.
-pub(crate) fn state_file_roots(bytes: &[u8]) -> Option<(ChangesetId, Vec<ObjectId>)> {
+/// GC roots held by a persisted workspace state file: its `base` changeset
+/// (and a commit whose merge was abandoned, while it is kept) and the blobs
+/// in its trash (which keep `delete_file` undoable). Dirstate hashes are not
+/// roots (they may never have been stored). `None` if `bytes` is not a state
+/// file — the actor treats such a file as absent too.
+pub(crate) fn state_file_roots(bytes: &[u8]) -> Option<(Vec<ChangesetId>, Vec<ObjectId>)> {
     let sf = rmp_serde::from_slice::<StateFile>(bytes).ok()?;
-    Some((sf.base, sf.trash.into_values().map(|(_, hash, _)| hash).collect()))
+    let changes = std::iter::once(sf.base).chain(sf.abandoned).collect();
+    Some((changes, sf.trash.into_values().map(|(_, hash, _)| hash).collect()))
 }
 
 /// The bases of the persisted workspaces whose working copy still exists
@@ -405,6 +418,7 @@ impl ActorState {
                     .collect(),
                 moves: saved.moves,
                 waiting: saved.waiting,
+                abandoned: saved.abandoned,
                 repo,
                 branch,
                 workdir,
@@ -422,6 +436,7 @@ impl ActorState {
                 trash: HashMap::new(),
                 moves: BTreeMap::new(),
                 waiting: None,
+                abandoned: None,
                 repo,
                 branch,
                 workdir,
@@ -449,6 +464,7 @@ impl ActorState {
             trash: self.trash.iter().map(|(k, m)| (k.clone(), (m.kind, m.hash, m.exec))).collect(),
             moves: self.moves.clone(),
             waiting: self.waiting.clone(),
+            abandoned: self.abandoned,
         };
         let data = rmp_serde::to_vec(&sf).map_err(|e| VcsError::Other(e.to_string()))?;
         fsutil::atomic_write(&self.state_path, &data)
@@ -486,6 +502,17 @@ impl ActorState {
             if self.repo.merge_is_pending(m) {
                 return Ok(()); // the base is off the branch until it lands
             }
+            // Finished, replaced by another pending merge, or abandoned.
+            let head = self.repo.head(&self.branch)?;
+            if !self.repo.is_ancestor(&self.base, &head)? {
+                if let Some(next) = self.repo.pending_merge_holding(&self.branch, &self.base)? {
+                    self.waiting = Some(next); // a finish into a moved branch waits again
+                    return self.persist();
+                }
+                self.waiting = None;
+                self.keep_abandoned(head)?;
+                return self.persist();
+            }
             self.waiting = None;
             self.persist()?;
         }
@@ -503,6 +530,67 @@ impl ActorState {
             self.transition(head)?;
             self.persist()?;
         }
+        Ok(())
+    }
+
+    /// The merge `base` (a commit off the branch) waited on was abandoned:
+    /// move the working copy to `head`, keeping everything the agent changed
+    /// since the commit's parent (the commit's changes and edits made while
+    /// waiting) as uncommitted edits. A path the agent did not change takes
+    /// the head's file. The commit stays a root of the workspace until the
+    /// next commit.
+    fn keep_abandoned(&mut self, head: ChangesetId) -> Result<()> {
+        let repo = self.repo.clone();
+        let _busy = repo.porcelain_op();
+        let store = &repo.inner.store;
+        let commit = self.base;
+        let parent = repo.load_changeset(&commit)?.parents.first().copied().unwrap_or(ChangesetId::NULL);
+        let parent_files = tree_ops::flatten(store, &repo.tree_of(&parent)?)?;
+        let head_tree = repo.tree_of(&head)?;
+        let head_files = tree_ops::flatten(store, &head_tree)?;
+        let working = self.working_files()?;
+        let changed = |p: &String| match (working.get(p), parent_files.get(p)) {
+            (Some(w), Some(b)) => !w.same_content(b),
+            (None, None) => false,
+            _ => true,
+        };
+        // Paths the agent did not change and the head has differently.
+        let mut paths: Vec<&String> = parent_files.keys().chain(head_files.keys()).chain(working.keys()).collect();
+        paths.sort();
+        paths.dedup();
+        let mut remove: Vec<String> = Vec::new();
+        let mut place: Vec<(&str, FileMeta)> = Vec::new();
+        for p in paths {
+            if changed(p) {
+                continue;
+            }
+            match (working.get(p), head_files.get(p)) {
+                (Some(w), Some(h)) if w.same_content(h) => {}
+                (_, Some(h)) => place.push((p.as_str(), *h)),
+                (Some(_), None) => remove.push(p.clone()),
+                (None, None) => {}
+            }
+        }
+        for p in &remove {
+            fsutil::remove_entry(&self.workdir, p)?;
+            self.dirstate.remove(p);
+        }
+        repo.place_files(&self.workdir, &place, true)?;
+        let now = now_ns();
+        for (p, m) in &place {
+            if let Ok(md) = std::fs::symlink_metadata(self.workdir.join(p)) {
+                self.dirstate.insert(p.to_string(), dir_entry(&md, m.hash, now));
+            }
+        }
+        // Uncommitted moves stay recorded only if their source is still there.
+        self.moves.retain(|_, from| head_files.contains_key(from));
+        tracing::info!(
+            "workspace {}: the merge of {} was abandoned; its changes stay as uncommitted edits",
+            self.workdir.display(),
+            commit.short()
+        );
+        self.abandoned = Some(commit);
+        self.set_base(head, head_tree, head_files);
         Ok(())
     }
 
@@ -758,6 +846,7 @@ impl ActorState {
         match repo.inner.refs.cas(&self.branch, self.base, id, "commit", message) {
             Ok(()) => {
                 self.adopt_commit(id, tree, map, &assigned);
+                self.abandoned = None;
                 self.persist()?;
                 Ok(Some(cs.info(id)))
             }
@@ -774,6 +863,7 @@ impl ActorState {
                     // the working copy's files) and wait (module docs).
                     self.adopt_commit(id, tree, map, &assigned);
                     self.waiting = Some(m);
+                    self.abandoned = None;
                     self.persist()?;
                     return Ok(Some(cs.info(id)));
                 }
@@ -782,6 +872,7 @@ impl ActorState {
                 self.moves.clear(); // recorded in `id`, which the merge contains
                 let to_tree = repo.tree_of(&out.head)?;
                 self.transition_from(&tree, out.head, to_tree)?;
+                self.abandoned = None;
                 self.persist()?;
                 Ok(Some(repo.changeset(&out.head)?))
             }
