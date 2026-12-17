@@ -477,8 +477,15 @@ async fn a_worker_and_the_chordinator_named_together_never_double_dispatch() {
     coord.script(say("alice has it."));
     let p = post(&c, g, "@chordinator @alice fix the parser").await;
     assert_eq!(p.mentions.len(), 2);
-    wait_for(&mut events, "chordinator done", turn_end(ch.room)).await;
-    wait_for(&mut events, "alice done", turn_end(alice.room)).await;
+    // Both turns run concurrently and may end in either order: wait for both at once.
+    let (mut ch_end, mut alice_end) = (turn_end(ch.room), turn_end(alice.room));
+    let (mut ch_done, mut alice_done) = (false, false);
+    wait_for(&mut events, "chordinator and alice done", |e| {
+        ch_done |= ch_end(e);
+        alice_done |= alice_end(e);
+        ch_done && alice_done
+    })
+    .await;
     settle().await;
 
     // alice: exactly one delivery, as the addressee.
