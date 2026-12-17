@@ -1,12 +1,16 @@
 //! Monospace code / tool-output block on `code_bg`, with optional header,
-//! copy button, diff coloring and line numbers.
+//! copy button, syntax highlighting, diff coloring and line numbers.
 
-use gpui::{
-    App, ClipboardItem, ElementId, FontWeight, Hsla, Pixels, SharedString, Window, div, prelude::*, px,
-};
+use std::sync::Arc;
+
+use gpui::{ElementId, FontWeight, Hsla, Pixels, SharedString, StyledText, Window, div, prelude::*, px, App};
 use mlc_ui_theme::ActiveTheme;
 
-use crate::button::IconButton;
+use crate::copy_button::CopyButton;
+use crate::highlight::{self, SyntaxSpan};
+
+/// Debug selector of a code block's copy button (`VisualTestContext::debug_bounds`).
+pub const CODE_COPY_SELECTOR: &str = "code-block-copy";
 
 /// Per-line kind for diff coloring.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +50,17 @@ pub struct CodeBlock {
     wrap: bool,
     max_height: Option<Pixels>,
     text_color: Option<Hsla>,
+    syntax: Syntax,
+    copy_text: Option<SharedString>,
+    header_end: Option<gpui::AnyElement>,
+}
+
+enum Syntax {
+    None,
+    /// Highlight while rendering.
+    Lang(SharedString),
+    /// Spans computed ahead (for big blocks rendered every frame).
+    Spans(Arc<[SyntaxSpan]>),
 }
 
 impl CodeBlock {
@@ -61,7 +76,33 @@ impl CodeBlock {
             wrap: true,
             max_height: None,
             text_color: None,
+            syntax: Syntax::None,
+            copy_text: None,
+            header_end: None,
         }
+    }
+    /// Highlight the code as `language` ([`highlight::highlight`]; unknown
+    /// languages stay plain). Applies to the plain body (not diff / line-number mode).
+    pub fn syntax(mut self, language: impl Into<SharedString>) -> Self {
+        self.syntax = Syntax::Lang(language.into());
+        self
+    }
+    /// Highlight with spans computed ahead over exactly this code (which must
+    /// not contain tabs: they are expanded before rendering, which would shift
+    /// the spans; blocks with tabs then render plain).
+    pub fn spans(mut self, spans: Arc<[SyntaxSpan]>) -> Self {
+        self.syntax = Syntax::Spans(spans);
+        self
+    }
+    /// What the copy button copies (default: the code as given).
+    pub fn copy_text(mut self, text: impl Into<SharedString>) -> Self {
+        self.copy_text = Some(text.into());
+        self
+    }
+    /// Extra controls at the end of the header row, before the copy button.
+    pub fn header_end(mut self, el: impl IntoElement) -> Self {
+        self.header_end = Some(el.into_any_element());
+        self
     }
     /// Language label shown in the header.
     pub fn lang(mut self, lang: impl Into<SharedString>) -> Self {
@@ -114,8 +155,15 @@ impl RenderOnce for CodeBlock {
         let c = &t.colors;
         let code_text = self.text_color.unwrap_or(c.code_text);
         let code: SharedString = if self.code.contains('\t') { self.code.replace('\t', "    ").into() } else { self.code.clone() };
-        let code_for_copy = self.code.clone();
-        let show_header = self.header && (self.lang.is_some() || self.copy);
+        let code_for_copy = self.copy_text.clone().unwrap_or_else(|| self.code.clone());
+        let show_header = self.header && (self.lang.is_some() || self.copy || self.header_end.is_some());
+        let spans: Option<Arc<[SyntaxSpan]>> = match &self.syntax {
+            Syntax::None => None,
+            Syntax::Lang(l) => Some(highlight::highlight(&code, l).into()),
+            Syntax::Spans(s) if !self.code.contains('\t') => Some(s.clone()),
+            Syntax::Spans(_) => None,
+        }
+        .filter(|s| !s.is_empty());
 
         let body = if self.diff || self.line_numbers {
             let width = code.lines().count().max(1).to_string().len();
@@ -162,7 +210,13 @@ impl RenderOnce for CodeBlock {
                 .py(px(8.))
                 .text_color(code_text)
                 .when(!self.wrap, |d| d.whitespace_nowrap())
-                .child(code)
+                .child(match spans {
+                    Some(spans) => {
+                        let styles = spans.iter().filter(|(r, _)| r.end <= code.len()).map(|(r, tok)| (r.clone(), highlight::token_style(*tok, t)));
+                        StyledText::new(code.clone()).with_highlights(styles).into_any_element()
+                    }
+                    None => code.into_any_element(),
+                })
                 .into_any_element()
         };
 
@@ -198,16 +252,16 @@ impl RenderOnce for CodeBlock {
                         .text_color(c.text_faint)
                         .font_family(t.fonts.ui.clone())
                         .font_weight(FontWeight::MEDIUM)
-                        .child(self.lang.clone().unwrap_or_default())
-                        .when(self.copy, |d| {
-                            d.child(
-                                IconButton::new(copy_id, "⧉")
-                                    .tooltip("Copy")
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(code_for_copy.to_string()))
-                                    }),
-                            )
-                        }),
+                        .child(div().flex_1().min_w_0().truncate().child(self.lang.clone().unwrap_or_default()))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(px(4.))
+                                .children(self.header_end)
+                                .when(self.copy, |d| d.child(CopyButton::new(copy_id, code_for_copy).tooltip("Copy code").debug_name(CODE_COPY_SELECTOR))),
+                        ),
                 )
             })
             .child(

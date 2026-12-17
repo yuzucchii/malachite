@@ -113,11 +113,16 @@ fn render_block(block: &Block, ctx: &Ctx) -> AnyElement {
         }
         Block::Paragraph(text) => div().w_full().min_w_0().child(render_rich(text, ctx)).into_any_element(),
         Block::List { ordered, items } => render_list(*ordered, items, ctx),
-        Block::CodeBlock { lang, code } => CodeBlock::new(ctx.next_id("md-code"), code.clone())
-            .maybe_lang(lang.clone())
-            .copy_button(ctx.copy)
-            .header(lang.is_some() || ctx.copy)
-            .into_any_element(),
+        Block::CodeBlock { lang, code } => {
+            let block = CodeBlock::new(ctx.next_id("md-code"), code.clone())
+                .maybe_lang(lang.clone())
+                .copy_button(ctx.copy)
+                .header(lang.is_some() || ctx.copy);
+            match lang {
+                Some(l) => block.syntax(l.clone()).into_any_element(),
+                None => block.into_any_element(),
+            }
+        }
         Block::Quote(blocks) => div()
             .flex()
             .flex_col()
