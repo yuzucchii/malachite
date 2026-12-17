@@ -89,7 +89,9 @@ impl SubZero {
 
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
         let (done, _) = watch::channel(false);
+        let schedules = crate::schedules::Scheduler::open(&cfg);
         let shared = Arc::new(Shared {
+            schedules,
             cfg: cfg.clone(),
             run: run.clone(),
             started_ms,
@@ -106,6 +108,10 @@ impl SubZero {
         std::thread::Builder::new()
             .name("subzero-scan".into())
             .spawn(move || scan_loop(thread_shared, watcher))?;
+        let sched_shared = shared.clone();
+        std::thread::Builder::new()
+            .name("subzero-schedules".into())
+            .spawn(move || crate::schedules::run_loop(sched_shared))?;
 
         tokio::spawn(crate::server::accept_loop(shared.clone(), listener));
         tracing::info!(run = %run, socket = %cfg.socket.display(), data_dir = %cfg.data_dir.display(), "sub-zero started");
@@ -159,6 +165,9 @@ pub(crate) struct Shared {
     pub(crate) done: watch::Sender<bool>,
     /// Inode of the socket we bound (only that file is removed on shutdown).
     socket_ino: AtomicU64,
+    /// Schedules: store, loop and outbox (`crate::schedules`). Own lock, never
+    /// held together with `state`.
+    pub(crate) schedules: crate::schedules::Scheduler,
 }
 
 impl Shared {
@@ -182,10 +191,45 @@ impl Shared {
                 if self.is_shutting() {
                     return Err(RpcError::new(ErrorCode::Unavailable, "sub-zero is shutting down"));
                 }
+                if is_schedule_request(&req) {
+                    return tokio::task::spawn_blocking(move || self.schedules.request(req, &self.events))
+                        .await
+                        .unwrap_or_else(|e| Err(RpcError::internal(format!("request task failed: {e}"))));
+                }
                 tokio::task::spawn_blocking(move || self.handle(req))
                     .await
                     .unwrap_or_else(|e| Err(RpcError::internal(format!("request task failed: {e}"))))
             }
+        }
+    }
+
+    /// A fired schedule's process: supervised like one a spawner reported.
+    /// A command that already exited is not an error.
+    pub(crate) fn register_spawn(&self, pid: u32, owner: ProcOwner, deadline_ms: Millis, signature: String) {
+        let req = SzRequest::Register { pid, owner, lifetime: LifetimeKind::Bounded, deadline_ms: Some(deadline_ms), signature: Some(signature) };
+        if let Err(e) = self.handle(req) {
+            tracing::debug!(pid, "registering a fired schedule: {e}");
+        }
+    }
+
+    /// Terminate whatever `owner` still has (graduated, short grace).
+    pub(crate) fn release(&self, owner: &ProcOwner) {
+        let mut st = self.state.lock();
+        st.release_owner(owner, now_ms());
+    }
+
+    /// Deadline a matching `rules.toml` rule gives a command (× the grace
+    /// factor, where the supervisor would call it overdue). Built-in
+    /// estimates and learned history don't shorten a schedule's deadline.
+    pub(crate) fn schedule_timeout(&self, words: &[String]) -> Option<Duration> {
+        let st = self.state.lock();
+        let est = st.estimator.estimate(words, &signature_of(words));
+        match (&est.source, est.timeout_ms) {
+            (EstimateSource::Rule { pattern }, Some(ms)) if !pattern.starts_with("builtin:") => {
+                let grace = self.cfg.grace_factor.max(1.0) as f64;
+                Some(Duration::from_millis((ms as f64 * grace) as u64))
+            }
+            _ => None,
         }
     }
 
@@ -329,16 +373,32 @@ impl Shared {
                 st.apply_ui_delta(delta);
                 Ok(SzResponse::Ok)
             }
-            // C3: schedules (docs/specs/agentic-ui.md Part 4) replace this stub.
-            SzRequest::ScheduleAdd { .. }
+            // Schedules have their own lock (`crate::schedules`).
+            req @ (SzRequest::ScheduleAdd { .. }
             | SzRequest::ScheduleList
             | SzRequest::ScheduleRemove { .. }
             | SzRequest::SchedulePause { .. }
             | SzRequest::ScheduleResume { .. }
             | SzRequest::ScheduleUndelivered
-            | SzRequest::ScheduleDelivered { .. } => Err(RpcError::bad_request("not available yet")),
+            | SzRequest::ScheduleDelivered { .. }) => {
+                drop(st);
+                self.schedules.request(req, &self.events)
+            }
         }
     }
+}
+
+fn is_schedule_request(req: &SzRequest) -> bool {
+    matches!(
+        req,
+        SzRequest::ScheduleAdd { .. }
+            | SzRequest::ScheduleList
+            | SzRequest::ScheduleRemove { .. }
+            | SzRequest::SchedulePause { .. }
+            | SzRequest::ScheduleResume { .. }
+            | SzRequest::ScheduleUndelivered
+            | SzRequest::ScheduleDelivered { .. }
+    )
 }
 
 fn hello() -> SzResponse {
@@ -1284,6 +1344,8 @@ fn shutdown_sequence(shared: &Arc<Shared>, watcher: &mut ProcWatcher) {
             break;
         }
     }
+    // Fired schedules whose processes just ended record their run (bounded).
+    shared.schedules.wait_idle(Duration::from_secs(3));
     {
         let st = shared.state.lock();
         if let Err(e) = st.estimator.save() {
