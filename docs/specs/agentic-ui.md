@@ -91,6 +91,15 @@ the system category is off).
     `crates/mlc-daemon/tests/mentions.rs` (single/multiple/offline/unknown mentions, boot and restart, can't be
     turned off, routing per config, no double dispatch, hand-off after memory search) and
     `crates/mlc-agent/tests/coordinator.rs` (no-index guard with a counting env, tool offer, turn headers).
+  - *Review fixes* (DECISIONS 81, 82, 85, 87, 89 amended). `@words` naming no agent fall back to the rule; the
+    ledger forgets inputs no turn took (`AgentEnv::inputs_dropped`), so "Bring online" delivers them; `Coordinator`
+    only when a worker got the message; `assign_task` claims before posting; the `#chordinator` channel can't be
+    deleted; a Claude Code Chordinator runs without Claude's own tools (`--disallowedTools` + the permission
+    bridge); its prompt says posts don't reach agents; it keeps taking messages after a failed turn; it is
+    recognised by a stored record (a same-named user agent is renamed aside); agents in error count against the
+    cap and an agent with a waiting message is never evicted; spawn evicts only once its room exists. Tests: the
+    "review fixes" section of `crates/mlc-daemon/tests/mentions.rs`, `authorize.rs` unit tests,
+    `crates/mlc-claude-code/tests/fake_claude.rs`.
 - **C3, schedules** (mlc-subzero store + loop + outbox, mlcd `subzero.rs` posting, mlc-cli `schedule …`):
   replace the `Schedule*` stubs in sub-zero and the UI mock. Fired commands are tagged, run in their own process
   group, bounded by `DEFAULT_RUN_TIMEOUT_MS` and reported.

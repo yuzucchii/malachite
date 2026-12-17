@@ -287,11 +287,16 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
   external)` offers it only `COORDINATOR_TOOLS` (`agent_status, agent_on, assign_task, schedule_add,
   schedule_list, schedule_remove`, carried out by `AgentEnv::coordinate(CoordinatorAction)`) plus rooms and memory
   tools. Workers never get those tools, and calls across the line are refused. Its system prompt is
-  `AgentEnv::coordinator_prompt` (the user's file) plus `prompt::coordinator_system_prompt`'s context. It gets no
+  `AgentEnv::coordinator_prompt` (the user's file) plus `prompt::coordinator_system_prompt`'s context (which also
+  says its posts never reach agents: `@name` in a post is for people, `assign_task` hands work over). It gets no
   repo map and no `ContextInjected`; `tests/coordinator.rs` checks this with a counting env (no index, file or
-  repo-map call, and `memory_search` before the hand-off).
-* `AgentHandle` reports the current task (the first line of the message that started the turn), last activity
-  and whether the backend process is resident. An idle Claude Code process is stopped after `idle_stop` (10 min)
+  repo-map call, and `memory_search` before the hand-off). A Claude Code Chordinator is started with
+  `--disallowedTools` (`prompt::COORDINATOR_DISALLOWED_CLAUDE_TOOLS`, through
+  `AgentSessionConfig::disallowed_tools`): no Read/Grep/Glob, Bash, edits or Task/Agent sub-agents.
+* `AgentHandle` reports the current task (the first line of the message that started the turn), last activity,
+  whether the backend process is resident and whether an input is waiting (`has_pending_input`: sent, no turn
+  has taken it yet). Before starting a queued input the actor reads its whole mailbox, so a `Stop` sent after an
+  input wins. When it stops, the inputs no turn took (queue and mailbox) go to `AgentEnv::inputs_dropped`. An idle Claude Code process is stopped after `idle_stop` (10 min)
   and `AgentEnv::process_released` is called; the actor stays and resumes the session on the next message.
 * Tests use `mlc_llm::mock::ScriptedChat` and a fake in-memory `AgentEnv`.
 
@@ -307,23 +312,31 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
   Claude Code tool names: `Bash` → `check_command`; `Edit|Write|MultiEdit|NotebookEdit` → path
   inside workdir; `Read|Grep|Glob|LS` → allow except secret dirs; `mcp__malachite__*` (external and
   coordinator tools; `InvokeTool` checks the agent's own offer) → allow;
-  others → Ask. Approvals and pending permissions are persisted through the store and reloaded on start.
+  others → Ask. For `@chordinator` every Claude Code tool but the todo list is denied. Approvals and pending permissions are persisted through the store and reloaded on start.
 * Lifecycle (`lifecycle.rs`): `AgentOn` / `AgentOff` / `AgentStatus`, `StopAgent` (= off with confirm), the
   online cap and LRU eviction (`Activity`, persisted as `agents.last_active_ms`), and restore of online agents on
   start. Spawn, on and off are serialized by `core.lifecycle`. Setting `agents.max_online` applies at once (idle
-  agents only).
+  agents only). Every running actor counts against the cap, an agent in error included; one with an input
+  waiting counts as busy. Spawn checks the cap first (`room_check`) and evicts only after its branch, working
+  copy and room exist (a failed spawn turns nobody off).
 * Mentions and routing (`routing.rs`, DECISIONS 85–86, 89): `post_human` keeps the message, parses its mentions
   and delivers to each named online agent. Offline and unknown names give `MentionOutcome`s. A message that names
   no agent follows the rule (`routing.toml` default agent → the room's agents → request → `@chordinator` → chat).
-  `Dispatched` is the (message, agent) ledger that makes every path deliver at most once. `PostMessage` answers
-  `PostResult`; `SendMessage` routes the same and adds system notices. `AgentOn { deliver }` uses
-  `deliver_existing`.
+  `Dispatched` is the (message, agent) ledger that makes every path deliver at most once; an entry is released
+  when the delivery can't be handed to the actor and when an actor stops before a turn took it
+  (`DaemonEnv::inputs_dropped`). `@words` that name no agent at all (`@types/node`) don't address the message:
+  they are `Unknown` and the rule routes it as written. `@chordinator` gets `Coordinator` only when a named
+  worker actually got the message. After a failed turn the Chordinator still takes deliveries while its actor
+  runs (`can_take`). `PostMessage` answers `PostResult`; `SendMessage` routes the same and adds system notices.
+  `AgentOn { deliver }` uses `deliver_existing`.
 * Chordinator (`chordinator.rs`, DECISIONS 87–88): `write_defaults` (`routing.toml`, `agents/chordinator.md`,
   written once, never overwritten). `ensure_all` on start and `ensure` on `CreateCategory` (config flag
   `chordinator`, default true; tests that count agents turn it off). Also `default_provider`, and
   `coordinate(CoordinatorAction)`: status text, `agent_on`, `assign_task` (memory search this turn, readable ids,
-  not already delivered, online, rate-limited; posts the hand-off and delivers `Delegated`), and schedules
-  through `subzero::proxy`. `DaemonEnv::memory_search` records the turn for that check. Tests:
+  not already delivered, online, rate-limited; claims the message for the worker before posting the hand-off, so
+  parallel calls hand it over once; delivers `Delegated`), and schedules through `subzero::proxy`. The agent mlcd
+  created is recorded in the setting `agents.chordinator_of.<category>`; another agent called `chordinator` is
+  renamed aside (`chordinator-2`) by `ensure`. `DeleteChannel` refuses the Chordinator's channel. `DaemonEnv::memory_search` records the turn for that check. Tests:
   `tests/mentions.rs`.
 * Message persistence: insert on create, apply deltas in memory, upsert on finish plus a
   throttled checkpoint every 2s.

@@ -281,13 +281,18 @@ The owner was away while these were made. Each entry gives the decision and the 
     `Finished` agent counts as offline; `/agent on` re-creates its working copy from its branch.
 81. **An agent in error keeps its record but takes no turns.** Messages to it (and to an offline agent) are kept and
     answered with a notice naming `/agent on @x`. It is not restored after a restart; `/agent on` retries. A provider
-    that is gone sends `/agent on` to error with "not available" instead of offline.
+    that is gone sends `/agent on` to error with "not available" instead of offline. Exception: `@chordinator`
+    after a failed turn (its actor still runs) keeps taking messages, and the next turn is the retry, so one
+    rate limit or HTTP error doesn't silently take the always-present coordinator out of routing.
 82. **The online cap (`agents.max_online`, default 8, at least 1) is all-or-nothing and never touches a busy
     agent.** Coming online (spawn or `/agent on`) turns off the least recently active idle agents, each with a
     notice in its room; if busy agents alone fill the cap, it is refused and nothing changes. Lowering the setting
     applies at once to idle agents only. The built-in `@chordinator` (matched by handle) is not counted, cannot be
     turned off, and always comes back. Spawn, on and off are serialized by one lock; a turn that starts between the
-    busy check and the stop is cancelled like a confirmed off (a small window, logged as an open issue).
+    busy check and the stop is cancelled like a confirmed off (a small window, logged as an open issue). Every
+    running actor counts, one in error included (it may still run what was queued). An agent with a message
+    waiting in its mailbox counts as busy and is not evicted. Spawn evicts only after its room and working copy
+    exist.
 83. **Last activity is a store column** (`agents.last_active_ms`, migration 3), written when a turn starts and when
     an agent comes online. After an mlcd restart, the agents that were online (idle or busy) come back
     most recently active first, up to the cap; the rest are stored offline. Chat agents' actors start again; Claude
@@ -305,6 +310,14 @@ The owner was away while these were made. Each entry gives the decision and the 
     agent, it gets the `Coordinator` role ("they already have this message: coordinate only"). Every target is
     claimed before anything is sent, and workers are sent theirs first. If it then calls `assign_task` for one of
     them, the call is refused ("already has this message"), so the worker does the work exactly once.
+    Amended after review: the ledger records a message that reached an inbox, not one that was only queued. An
+    entry is released when the actor is gone at send time, and for inputs an actor drops when it stops (off,
+    eviction) before a turn took them; "Bring online" then delivers them. `Coordinator` is given only when a
+    named worker actually got the message (else `@chordinator` is addressed and sees them as "also mentioned").
+    `assign_task` claims the message for the worker before it posts the hand-off, so parallel calls hand it over
+    once. `@words` that name no agent at all (`@types/node`, `@here`, typos) don't address the message: they
+    get their inline error and the rule routes the text as written, so the room's own agent still gets it. A
+    message in alice's room that names `@bob` still goes to bob only.
 86. **Rule order for a message that names no agent:** (1) `routing.toml`'s `[[default_agent]]` for the channel,
     (2) the agents living in the room (an agent's own channel gets everything, as before), (3) a request (the pure
     `looks_like_request` heuristic) → the project's `@chordinator`, (4) otherwise chat. `routing.toml` is read on
@@ -321,6 +334,11 @@ The owner was away while these were made. Each entry gives the decision and the 
     `chordinator`. Provider: the setting `agents.default_provider`, else the first signed-in provider, else Claude
     Code if `claude` is installed, else `custom:mock`. A Chordinator on the mock fallback, or on a provider that
     has gone, moves to the new default on the next start (always, when the setting names one).
+    Amended after review: the agent mlcd created is recorded in the setting `agents.chordinator_of.<category>`.
+    Another agent called `chordinator` (a user agent from before the name was reserved, or one created by this
+    branch before the record existed) is renamed aside to `chordinator-2` with a notice, not taken over. The
+    Chordinator's channel can't be deleted. A Claude Code Chordinator is started with `--disallowedTools` for
+    Claude's own file, shell, web and sub-agent tools, and the permission bridge denies them too.
 88. **`assign_task` is the only hand-off, and it needs a memory search first.** The Chordinator must have called
     `memory_search` in the same turn (tracked per agent by a turn counter on `AgentHandle`). The memory ids it
     passes must be readable by it. The target must be online (else "agent_on first") and within the forwarding
@@ -333,4 +351,5 @@ The owner was away while these were made. Each entry gives the decision and the 
     (mentioned / routed / coordinate only / handed over), also-mentioned agents and memory ids. It also says to
     answer briefly in the source room with `post_message` when that is expected. A message written in the agent's
     own room reads as plain text, as before. Messages posted by agents do not route mentions (no agent ping-pong);
-    the existing agent-to-agent forwarding is unchanged.
+    the existing agent-to-agent forwarding is unchanged. The Chordinator's prompt says so: `@name` in its posts is
+    for people, `assign_task` is how work is handed over.
