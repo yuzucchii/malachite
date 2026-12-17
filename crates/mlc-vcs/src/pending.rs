@@ -97,6 +97,24 @@ pub struct MergeResolution {
     pub time_ms: u64,
 }
 
+/// An open question about a conflicted file (the agent doing the merge
+/// leaves the decision to a person, plan §6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MergeQuestion {
+    pub by: Author,
+    pub text: String,
+    pub time_ms: u64,
+}
+
+/// Which version of a conflicted file to read ([`Repo::merge_file_contents`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MergeVersion {
+    /// A candidate.
+    Side(MergeSide),
+    /// What the file's decision chose (combined contents included).
+    Decided,
+}
+
 /// A conflicted file of a pending merge.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MergeFile {
@@ -104,6 +122,8 @@ pub struct MergeFile {
     /// Ours, theirs and (if the histories share one) the ancestor.
     pub candidates: Vec<MergeCandidate>,
     pub resolution: Option<MergeResolution>,
+    /// The last question asked about it, if any ([`Repo::ask_merge_file`]).
+    pub question: Option<MergeQuestion>,
 }
 
 impl MergeFile {
@@ -122,6 +142,10 @@ pub struct PendingMerge {
     pub id: String,
     /// The target branch.
     pub into: String,
+    /// The branch merged in, when the merge was asked for by branch
+    /// ([`Repo::merge_as`]); `None` for a change merged by id (e.g. a working
+    /// copy's commit that raced its branch).
+    pub from: Option<String>,
     /// The target's head when the merge was made.
     pub ours: ChangesetId,
     /// The change merged in.
@@ -164,10 +188,19 @@ struct RecResolution {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+struct RecQuestion {
+    by: String,
+    text: String,
+    time_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct RecFile {
     path: String,
     candidates: Vec<RecCandidate>,
     resolution: Option<RecResolution>,
+    #[serde(default)]
+    question: Option<RecQuestion>,
 }
 
 impl RecFile {
@@ -181,6 +214,9 @@ pub(crate) struct Record {
     format: u32,
     id: String,
     into: String,
+    /// The branch merged in, if known (F2; absent in older records).
+    #[serde(default)]
+    from: Option<String>,
     ours: ChangesetId,
     theirs: ChangesetId,
     base: ChangesetId,
@@ -367,6 +403,7 @@ impl Repo {
         ours: ChangesetId,
         theirs: ChangesetId,
         base: ChangesetId,
+        from: Option<&str>,
         header: &ChangeHeader,
         res: MergeResult,
     ) -> Result<MergeOutcome> {
@@ -374,13 +411,19 @@ impl Repo {
         let files: Vec<RecFile> = res
             .unresolved
             .iter()
-            .map(|c| RecFile { path: c.path.clone(), candidates: self.candidates(c, ours, theirs, base), resolution: None })
+            .map(|c| RecFile {
+                path: c.path.clone(),
+                candidates: self.candidates(c, ours, theirs, base),
+                resolution: None,
+                question: None,
+            })
             .collect();
         let key = header.key();
         let rec = Record {
             format: FORMAT,
             id: key.to_hex()[..16].to_string(),
             into: header.branch.clone(),
+            from: from.map(str::to_string),
             ours,
             theirs,
             base,
@@ -488,6 +531,7 @@ impl Repo {
         PendingMerge {
             id: rec.id.clone(),
             into: rec.into.clone(),
+            from: rec.from.clone(),
             ours: rec.ours,
             theirs: rec.theirs,
             author: author_from_str(&rec.author),
@@ -509,6 +553,11 @@ impl Repo {
                         by: author_from_str(&r.by),
                         why: r.why.clone(),
                         time_ms: r.time_ms,
+                    }),
+                    question: f.question.as_ref().map(|q| MergeQuestion {
+                        by: author_from_str(&q.by),
+                        text: q.text.clone(),
+                        time_ms: q.time_ms,
                     }),
                 })
                 .collect(),
@@ -674,7 +723,7 @@ impl Repo {
             // record (a GC root of `m`) stays until that is published.
             drop(g);
             let message = format!("merge concurrent changes into {}", rec.into);
-            let out = self.merge_changeset(&m, &rec.into, author_from_str(&rec.author), &message)?;
+            let out = self.merge_changeset_from(&m, rec.from.as_deref(), &rec.into, author_from_str(&rec.author), &message)?;
             let _g = self.inner.merges.lock();
             self.remove_record(id)?;
             return Ok(out);
@@ -722,6 +771,73 @@ impl Repo {
         }
         self.remove_record(id)
     }
+
+    /// Take back the decision on `path` of pending merge `id` ("undo a
+    /// pick"): the file waits again. Versions written by that decision
+    /// become unreferenced. No-op if it was not decided.
+    pub fn clear_merge_decision(&self, id: &str, path: &str) -> Result<PendingMerge> {
+        let path = fsutil::normalize_rel_path(path)?;
+        let _g = self.inner.merges.lock();
+        let mut rec = self.load_record(id)?.ok_or_else(|| no_such_merge(id))?;
+        let k = file_index(&rec, id, &path)?;
+        if rec.files[k].resolution.take().is_some() {
+            rec.landing = None;
+            self.persist_record(&rec)?;
+        }
+        Ok(self.present(&rec))
+    }
+
+    /// Record a question about `path` of pending merge `id` for a person to
+    /// answer (plan §6: the intents contradict, so the agent does not pick).
+    /// It replaces an earlier question; the file's decision is untouched.
+    pub fn ask_merge_file(&self, id: &str, path: &str, by: Author, question: &str) -> Result<PendingMerge> {
+        let path = fsutil::normalize_rel_path(path)?;
+        let text = question.trim();
+        if text.is_empty() {
+            return Err(VcsError::Other("the question is empty".into()));
+        }
+        let _g = self.inner.merges.lock();
+        let mut rec = self.load_record(id)?.ok_or_else(|| no_such_merge(id))?;
+        let k = file_index(&rec, id, &path)?;
+        rec.files[k].question = Some(RecQuestion {
+            by: crate::object::author_to_string(&by),
+            text: text.to_string(),
+            time_ms: mlc_protocol::now_ms(),
+        });
+        self.persist_record(&rec)?;
+        Ok(self.present(&rec))
+    }
+
+    /// The contents of one version of a conflicted file of pending merge
+    /// `id` ("pull code"): `None` when that version is no file (a deletion,
+    /// a folder) or, for [`MergeVersion::Decided`], when nothing is decided.
+    pub fn merge_file_contents(&self, id: &str, path: &str, which: MergeVersion) -> Result<Option<Vec<u8>>> {
+        let path = fsutil::normalize_rel_path(path)?;
+        let rec = self.load_record(id)?.ok_or_else(|| no_such_merge(id))?;
+        let k = file_index(&rec, id, &path)?;
+        let f = &rec.files[k];
+        let content = match which {
+            MergeVersion::Side(side) => match f.candidates.iter().find(|c| c.side == side) {
+                Some(c) => c.content,
+                None => return Err(VcsError::NotFound(format!("{} version of {path}", side_word(side)))),
+            },
+            MergeVersion::Decided => match &f.resolution {
+                Some(r) => r.result,
+                None => return Ok(None),
+            },
+        };
+        match content {
+            MergeContent::File(m) => Ok(Some(self.inner.store.get_kind(&m.hash, ObjectKind::Blob)?)),
+            MergeContent::Missing | MergeContent::Folder => Ok(None),
+        }
+    }
+}
+
+fn file_index(rec: &Record, id: &str, path: &str) -> Result<usize> {
+    rec.files
+        .iter()
+        .position(|f| f.path == path)
+        .ok_or_else(|| VcsError::NotFound(format!("{path} among the files of merge {id}")))
 }
 
 fn side_word(side: MergeSide) -> &'static str {
@@ -761,6 +877,7 @@ mod tests {
             format: FORMAT,
             id: "0123456789abcdef".into(),
             into: "main".into(),
+            from: Some("agent/x".into()),
             ours: ChangesetId([1; 32]),
             theirs: ChangesetId([2; 32]),
             base: ChangesetId::NULL,
@@ -782,6 +899,7 @@ mod tests {
                     why: "both".into(),
                     time_ms: 9,
                 }),
+                question: None,
             }],
             premerged: vec![],
             landing: Some(ChangesetId([8; 32])),

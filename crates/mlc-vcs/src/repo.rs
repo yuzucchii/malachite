@@ -954,7 +954,7 @@ impl Repo {
 
     pub fn merge_as(&self, branch: &str, into: &str, author: Author) -> Result<MergeOutcome> {
         let src = self.head(branch)?;
-        self.merge_changeset(&src, into, author, &format!("merge {branch} into {into}"))
+        self.merge_changeset_from(&src, Some(branch), into, author, &format!("merge {branch} into {into}"))
     }
 
     /// Merge changeset `src` into branch `into`; fast-forwards when possible.
@@ -966,6 +966,19 @@ impl Repo {
     /// for a merge of the same `src` into `into` while it is pending returns
     /// that same pending merge.
     pub fn merge_changeset(&self, src: &ChangesetId, into: &str, author: Author, message: &str) -> Result<MergeOutcome> {
+        self.merge_changeset_from(src, None, into, author, message)
+    }
+
+    /// [`Repo::merge_changeset`], naming the branch `src` came from (kept by a
+    /// pending merge so people see which branch waits, [`crate::PendingMerge::from`]).
+    pub(crate) fn merge_changeset_from(
+        &self,
+        src: &ChangesetId,
+        from: Option<&str>,
+        into: &str,
+        author: Author,
+        message: &str,
+    ) -> Result<MergeOutcome> {
         let _busy = self.porcelain_op();
         let _ticket = self.inner.store.write_ticket();
         if *src != ChangesetId::NULL {
@@ -1009,7 +1022,7 @@ impl Repo {
             if !res.unresolved.is_empty() {
                 self.sync_session(&mut w)?;
                 drop(w);
-                return self.open_pending(dst, *src, base, &header, res);
+                return self.open_pending(dst, *src, base, from, &header, res);
             }
             let (id, _) = self.write_changeset(&mut w, header, res.tree, vec![])?;
             self.sync_session(&mut w)?;

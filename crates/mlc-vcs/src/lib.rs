@@ -12,7 +12,9 @@
 //!   moves on one side are followed. Anything left is a **pending merge**
 //!   stored off the target branch ([`Repo::pending_merges`],
 //!   [`Repo::resolve_merge_file`] with who and why, [`Repo::finish_merge`],
-//!   [`Repo::abort_merge`]); no conflict markers are ever written. See
+//!   [`Repo::abort_merge`], [`Repo::clear_merge_decision`],
+//!   [`Repo::ask_merge_file`], [`Repo::merge_file_contents`] for "pull
+//!   code"); no conflict markers are ever written. See
 //!   `docs/VCS_FINGERPRINT_PLAN.md` §5.1.
 //! * Per-file history (Mercurial filelog style): tree entries name a
 //!   [`FileVersion`] `{fingerprint, parents, change, generation}`, written by
@@ -61,7 +63,9 @@ pub use gc::{FsckReport, GcOptions, GcReport, PinGuard};
 pub use id::{ObjectId, ObjectKind};
 pub use merge::MergeContent;
 pub use object::{Changeset, EntryKind, FileVersion, Tree, TreeEntry, change_key};
-pub use pending::{MergeCandidate, MergeChoice, MergeFile, MergePick, MergeResolution, MergeSide, PendingMerge};
+pub use pending::{
+    MergeCandidate, MergeChoice, MergeFile, MergePick, MergeQuestion, MergeResolution, MergeSide, MergeVersion, PendingMerge,
+};
 pub use refs::OpLogEntry;
 pub use repo::{MAX_IMPORT_FILE, MergeOutcome, Repo, RepoOptions};
 pub use store::{ObjectStore, StoreStats, WriteSession};
