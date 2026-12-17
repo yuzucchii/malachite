@@ -184,7 +184,7 @@ fn finishing_after_the_target_was_undone_keeps_the_undo() {
     let out = repo.finish_merge(&id).unwrap();
     assert!(out.is_pending() && out.conflicts == ["f"], "{out:?}");
     assert_eq!(repo.head("A").unwrap(), fa2);
-    assert_eq!(out.replaced, [id.clone()]);
+    assert_eq!(out.replaced, std::slice::from_ref(&id));
     let pm = repo.pending_merges().unwrap();
     assert_eq!(pm.len(), 1);
     assert_eq!(pm[0].ours, fa2);
@@ -261,14 +261,14 @@ fn merging_a_moved_branch_again_replaces_the_waiting_merge() {
     commit(&repo, "B", "h", "hb2\n");
     let second = repo.merge("B", "A").unwrap();
     assert!(second.is_pending(), "{second:?}");
-    assert_eq!(second.replaced, [first.clone()]);
+    assert_eq!(second.replaced, std::slice::from_ref(&first));
     assert_eq!(second.conflicts, ["h"], "f keeps its decision, h's incoming version changed");
     let pm = repo.pending_merges().unwrap();
     assert_eq!(pm.len(), 1, "one waiting merge of B into A");
     assert_eq!(pm[0].id, second.pending.clone().unwrap());
     let f = pm[0].files.iter().find(|f| f.path == "f").unwrap();
     let r = f.resolution.as_ref().unwrap();
-    assert_eq!((r.pick, r.why.as_str(), r.by.clone()), (MergePick::Combined, "both", Author::Human));
+    assert_eq!((r.pick, r.why.as_str(), r.by), (MergePick::Combined, "both", Author::Human));
     let h = pm[0].files.iter().find(|f| f.path == "h").unwrap();
     assert!(h.resolution.is_none() && h.question.is_none());
     assert!(matches!(repo.pending_merge(&first), Err(e) if e.is_not_found()));

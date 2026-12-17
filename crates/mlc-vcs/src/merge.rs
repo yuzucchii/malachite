@@ -418,6 +418,10 @@ fn line_merge(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<String> {
     diffy::merge(b, o, t).ok()
 }
 
+/// Per side: the files it added since the base, and how many files of each
+/// base version it removed.
+type SideMoves = (Vec<(String, FileMeta)>, HashMap<ObjectId, usize>);
+
 /// Decide the modified/deleted files: follow a move on the deleting side,
 /// else leave them unresolved. Returns the tree changes to apply.
 fn follow_moves(
@@ -434,7 +438,7 @@ fn follow_moves(
     let store = cx.store;
     // Files each side added since the base, and how many files of each base
     // version it removed (computed once per side).
-    let mut added: HashMap<bool, (Vec<(String, FileMeta)>, HashMap<ObjectId, usize>)> = HashMap::new();
+    let mut added: HashMap<bool, SideMoves> = HashMap::new();
     let mut claimed: HashSet<String> = HashSet::new();
     for d in std::mem::take(&mut cx.deferred) {
         let (deleting, surviving) = if d.ours_survives { (theirs, ours) } else { (ours, theirs) };
