@@ -106,8 +106,59 @@ CREATE TRIGGER agents_cleanup AFTER DELETE ON agents BEGIN
 END;
 "#;
 
+// ── memory (docs/specs/memory-retrieval.md) ──
+// Records are per category (`category` NULL = the global tier). Pins and edges
+// keep their insertion order (`pos`). Edges only point at records that
+// already exist and records are never re-linked, so the graph stays acyclic.
+const V2_MEMORY: &str = r#"
+CREATE TABLE memory_records (
+    id           TEXT PRIMARY KEY NOT NULL,
+    category     TEXT REFERENCES categories(id) ON DELETE CASCADE,
+    tier         TEXT NOT NULL,
+    kind         TEXT NOT NULL,
+    title        TEXT NOT NULL,
+    body         TEXT NOT NULL,
+    tags         TEXT NOT NULL,
+    author       TEXT NOT NULL,
+    session      TEXT,
+    created_ms   INTEGER NOT NULL,
+    changeset    TEXT,
+    needs_review INTEGER NOT NULL
+);
+CREATE INDEX memory_by_category ON memory_records(category, tier, created_ms);
+CREATE INDEX memory_global ON memory_records(tier, created_ms) WHERE category IS NULL;
+CREATE INDEX memory_needs_review ON memory_records(needs_review) WHERE needs_review = 1;
+
+CREATE TABLE memory_pins (
+    record   TEXT NOT NULL REFERENCES memory_records(id) ON DELETE CASCADE,
+    pos      INTEGER NOT NULL,
+    path     TEXT NOT NULL,
+    version  TEXT NOT NULL,
+    PRIMARY KEY (record, path)
+);
+CREATE INDEX memory_pins_by_path ON memory_pins(path);
+
+CREATE TABLE memory_edges (
+    src   TEXT NOT NULL REFERENCES memory_records(id) ON DELETE CASCADE,
+    dst   TEXT NOT NULL REFERENCES memory_records(id) ON DELETE CASCADE,
+    kind  TEXT NOT NULL,
+    pos   INTEGER NOT NULL,
+    PRIMARY KEY (src, dst, kind)
+);
+CREATE INDEX memory_edges_by_dst ON memory_edges(dst);
+
+-- Room messages a record points at (the unindexed tier is only this). No
+-- foreign key to `messages`: a pruned message leaves a dangling id, shown as gone.
+CREATE TABLE memory_messages (
+    record   TEXT NOT NULL REFERENCES memory_records(id) ON DELETE CASCADE,
+    pos      INTEGER NOT NULL,
+    message  TEXT NOT NULL,
+    PRIMARY KEY (record, message)
+);
+"#;
+
 /// Ordered list of migrations; `MIGRATIONS[i]` upgrades version `i` → `i + 1`.
-pub(crate) const MIGRATIONS: &[&str] = &[V1];
+pub(crate) const MIGRATIONS: &[&str] = &[V1, V2_MEMORY];
 
 /// Schema version this build writes.
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;

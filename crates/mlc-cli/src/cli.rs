@@ -181,6 +181,11 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: VcsCmd,
     },
+    /// Project memory: decisions, constraints and notes agents and you can search.
+    Memory {
+        #[command(subcommand)]
+        cmd: crate::memory::MemoryCmd,
+    },
     /// MCP stdio server for a Claude Code agent (spawned by `claude` for mlcd). Ends on
     /// stdin EOF, when its parent process exits, or when the mlcd connection closes.
     Mcp {

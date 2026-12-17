@@ -14,6 +14,7 @@
 //! answers `Setting(None)`, which makes it a cheap liveness probe.
 
 use crate::ids::*;
+use crate::memory::*;
 use crate::merge::*;
 use crate::model::*;
 use serde::{Deserialize, Serialize};
@@ -122,6 +123,29 @@ pub enum Request {
     SetSetting { key: String, value: serde_json::Value },
     Shutdown,
 
+    // ── memory (docs/specs/memory-retrieval.md; additive) ──
+    /// Fuzzy search over the searchable tier of `category` (if any) plus the
+    /// global tier. One result group per query; at most `limit` (0 = 10, max 10)
+    /// hits each. `current` is the record the caller works from (graph
+    /// proximity and ancestry rank higher). Answers [`Response::MemoryResults`].
+    MemorySearch { category: Option<CategoryId>, queries: Vec<String>, limit: u32, current: Option<MemoryId> },
+    /// The full record. Answers [`Response::MemoryRecord`].
+    MemoryGet { id: MemoryId },
+    /// Write a record as the human (no review needed). Answers [`Response::MemoryRecord`].
+    MemoryWrite { record: NewMemory },
+    /// The review queue of `category` plus the global tier (`None` = the global
+    /// tier only): agent-written searchable records not yet accepted. First
+    /// accepts `accept` (clears `needs_review`) and rejects `reject` (deletes
+    /// them; only records still awaiting review can be rejected). Answers
+    /// [`Response::MemoryRecords`] with what is still waiting, oldest first.
+    MemoryReview { category: Option<CategoryId>, accept: Vec<MemoryId>, reject: Vec<MemoryId> },
+    /// Propose alias-map entries from decision titles and change messages of
+    /// `category` (or every project). Writes `memory/aliases.proposed.toml`
+    /// for the user to merge; never touches `aliases.toml`. Answers
+    /// [`Response::MemoryAliasProposal`].
+    MemorySeedAliases { category: Option<CategoryId> },
+    /// Records an agent's current session has already received. Answers [`Response::MemoryIds`].
+    MemorySeen { agent: AgentId },
     // ── merge decisions (docs/VCS_FINGERPRINT_PLAN.md §6; see `crate::merge`) ──
     /// Merges of the category waiting for decisions, oldest first. Answers [`Response::PendingMerges`].
     PendingMerges { category: CategoryId },
@@ -189,6 +213,13 @@ pub enum Response {
     BranchRecovered(BranchInfo),
     Subzero(crate::subzero::SzResponse),
 
+    // ── memory (additive) ──
+    MemoryResults(MemorySearchResult),
+    MemoryRecord(MemoryRecord),
+    /// `path` of the written proposal and how many entries it proposes.
+    MemoryAliasProposal { path: PathBuf, entries: u32 },
+    MemoryIds(Vec<MemoryId>),
+    MemoryRecords(Vec<MemoryRecord>),
     // ── merge decisions ──
     PendingMerges(Vec<PendingMerge>),
     PendingMerge(PendingMerge),

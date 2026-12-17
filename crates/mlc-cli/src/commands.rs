@@ -386,6 +386,7 @@ async fn dispatch(ctx: &Ctx, c: &Client, cmd: Cmd) -> Result<i32> {
             Ok(0)
         }
         Cmd::Vcs { cmd } => cmd_vcs(ctx, c, cmd).await,
+        Cmd::Memory { cmd } => crate::memory::run(ctx, c, cmd).await,
         Cmd::Daemon(_) | Cmd::Status | Cmd::Mcp { .. } | Cmd::Subzero { .. } | Cmd::Sz { .. } => {
             unreachable!("handled in run")
         }

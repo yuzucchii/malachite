@@ -48,6 +48,9 @@ ulid_id!(/// A running (or stopped) agent instance.
     AgentId, "ag");
 ulid_id!(/// A pending permission request raised by an agent.
     PermissionId, "perm");
+// ── memory (additive) ──
+ulid_id!(/// A memory record (docs/specs/memory-retrieval.md).
+    MemoryId, "mem");
 
 /// Content hash of a VCS changeset (BLAKE3, 32 bytes), hex in JSON.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

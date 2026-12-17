@@ -9,6 +9,7 @@ use mlc_protocol::{
     AgentId, AgentInfo, CategoryId, Channel, ChangesetInfo, Event, FileChange, ForumThread, GrepHit, Message,
     PermissionMode, PermissionRequest, PermissionResolution, PermissionSubject, PolicyDecision, Room, SymbolHit,
 };
+use mlc_protocol::{MemoryId, MemoryRecord, MemorySearchResult, MessageId, NewMemory};
 use mlc_protocol::subzero::UiBuild;
 use mlc_protocol::{CandidateRef, ConflictChoice, PendingMerge, VersionContents};
 use std::path::{Path, PathBuf};
@@ -264,6 +265,42 @@ pub trait AgentEnv: Send + Sync + 'static {
             .unwrap_or_else(|| PathBuf::from("mlc"))
     }
 
+    // ── memory (docs/specs/memory-retrieval.md) ──
+
+    /// Whether the `memory_*` tools are offered. Default: no memory here.
+    fn has_memory(&self) -> bool { false }
+
+    /// Fuzzy search over `ctx.category`'s searchable memory plus the global
+    /// tier: one group per query, at most `limit` (0 = 10, max 10) hits each.
+    /// `current`: the record the agent works from (`None` lets the
+    /// implementation pick, e.g. the record it last fetched). Records already
+    /// sent in this agent session come back as ids only.
+    async fn memory_search(
+        &self,
+        _ctx: &AgentCtx,
+        _queries: Vec<String>,
+        _limit: u32,
+        _current: Option<MemoryId>,
+    ) -> Result<MemorySearchResult> {
+        Err(anyhow::anyhow!("memory is not available here"))
+    }
+
+    /// The full record (it must be in `ctx.category` or the global tier).
+    async fn memory_get(&self, _ctx: &AgentCtx, _id: MemoryId) -> Result<MemoryRecord> {
+        Err(anyhow::anyhow!("memory is not available here"))
+    }
+
+    /// Write a record as the agent. Searchable records carry provenance (the
+    /// agent's current change and the pinned paths' versions) and are flagged
+    /// for human review.
+    async fn memory_write(&self, _ctx: &AgentCtx, _record: NewMemory) -> Result<MemoryRecord> {
+        Err(anyhow::anyhow!("memory is not available here"))
+    }
+
+    /// The room messages among `ids` the agent may read (its own category's),
+    /// in order; missing ones are left out. `memory_get` shows them inline
+    /// for records that point at messages. Default: none.
+    async fn memory_messages(&self, _ctx: &AgentCtx, _ids: Vec<MessageId>) -> Result<Vec<Message>> { Ok(Vec::new()) }
     // ── merges waiting for decisions (docs/VCS_FINGERPRINT_PLAN.md §6) ──
     // Scoped to merges involving `ctx.branch` (merged into it or from it).
     // Every decision records the agent as its author. Defaults: none / not supported.

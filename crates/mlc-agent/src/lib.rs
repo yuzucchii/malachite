@@ -35,6 +35,12 @@
 //! * **Delegation.** `delegate { task, cli?, timeout_s? }` (only listed when
 //!   [`AgentEnv::delegates`] is non-empty) is gated by policy like the
 //!   command `delegate <cli>` and runs through [`AgentEnv::delegate`].
+//! * **Memory.** `memory_search`, `memory_get` and `memory_write`
+//!   (docs/specs/memory-retrieval.md) are offered when [`AgentEnv::has_memory`];
+//!   the daemon serves them with `mlc-memory` over the store, on the same
+//!   path as its `MemorySearch` request ([`render_memory_results`] is the
+//!   tool's text for a result). Unindexed records point at room messages,
+//!   which `memory_get` shows inline ([`AgentEnv::memory_messages`]).
 //!
 //! ## Merges that wait for decisions
 //! The agent whose branch a pending merge involves proposes a decision per
@@ -58,5 +64,6 @@ pub use env::{
     fs, AgentCtx, AgentEnv, ChannelListing, DelegateOutput, DelegateRequest, DirEntry, ExecOutput, ExecRequest, FinishedMerge,
 };
 pub use tools::{
-    agent_tool_defs, invoke_tool, tool_defs, truncate as truncate_tool_output, ALL_TOOLS, EXTERNAL_TOOLS, MAX_TOOL_OUTPUT,
+    agent_tool_defs, invoke_tool, render_memory_record, render_memory_results, tool_defs, truncate as truncate_tool_output,
+    ALL_TOOLS, EXTERNAL_TOOLS, MAX_TOOL_OUTPUT, MEMORY_TOOLS,
 };

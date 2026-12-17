@@ -27,6 +27,13 @@ fn auth_err(e: AuthError) -> RpcError {
 /// they are accepted here too (for in-process callers).
 pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response> {
     Ok(match req {
+        // ── memory (docs/specs/memory-retrieval.md) ──
+        req @ (Request::MemorySearch { .. }
+        | Request::MemoryGet { .. }
+        | Request::MemoryWrite { .. }
+        | Request::MemoryReview { .. }
+        | Request::MemorySeedAliases { .. }
+        | Request::MemorySeen { .. }) => return crate::memory::handle(core, req).await,
         Request::Hello { .. } => Response::Hello { protocol_version: PROTOCOL_VERSION, daemon_version: crate::DAEMON_VERSION.into() },
         Request::Subscribe { .. } | Request::Unsubscribe { .. } => Response::Ok,
         Request::Shutdown => {

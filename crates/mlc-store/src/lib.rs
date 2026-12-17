@@ -2,7 +2,8 @@
 //!
 //! Stores every entity of [`mlc_protocol::model`]: categories, channels, forum
 //! threads, messages (parts as JSON), agents (+ an opaque `backend_session`),
-//! persistent approvals, permission requests and settings.
+//! persistent approvals, permission requests, settings and memory records
+//! (with their pins and links; see `docs/specs/memory-retrieval.md`).
 //!
 //! * One writer connection behind a mutex; every write runs in an IMMEDIATE
 //!   transaction. A small pool of `query_only` read connections serves reads
@@ -21,6 +22,7 @@ mod agents;
 mod categories;
 mod codec;
 mod error;
+mod memory;
 mod messages;
 mod permissions;
 mod schema;

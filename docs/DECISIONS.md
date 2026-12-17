@@ -143,3 +143,108 @@ The owner was away while these were made. Each entry gives the decision and the 
     `@chordinator` per project.
 46. **Memory is fuzzy-first,** with no embeddings and no pre-scan. It is per project, plus a global tier.
 47. **Subscription usage is reported in tokens.** Its cost shows as "subscription".
+
+### Memory store and retrieval (taken without the owner, 2026-12-17; docs/specs/memory-retrieval.md)
+48. **`mlc-memory → mlc-index` is a layering exception,** like `providers → auth`. The spec says to reuse the existing
+    fuzzy search, not replace it. So the nucleo query parsing moved into `mlc_index::fuzzy` (`FuzzyMatcher`), and
+    memory and code search share it. `mlc-memory` also depends on `mlc-protocol`, and on nothing else in the core:
+    the store and the VCS reach it through the `MemorySource` and `PinResolver` traits that mlcd implements.
+49. **Pins say "version", not "fingerprint".** A version is the file's content hash on the reader's branch (the
+    agent's own branch for its own project, `main` otherwise; superseded by 53: always `main`). It is looked up only for the hits returned, with one
+    tree read per project per call. Once fingerprints land this becomes a resolver swap; the records stay as they are.
+50. **The unindexed tier is a tier of the same table.** It holds id-only records that search never matches. Agents
+    may write to it freely, with no review flag and a 100k-char body (superseded by 54: message references). Room messages stay the transcripts.
+    Searchable agent writes must be committed on the agent's branch to pin a path. They carry the branch head as
+    their change and are flagged `needs_review`. People's writes use `main` and are not flagged. Global records
+    cannot pin files.
+51. **Session dedupe lists repeats instead of dropping them.** Records already sent in full come back as ids in
+    `already_seen` and don't take cap slots, so a repeat search still makes room for new hits. A record an agent
+    wrote counts as sent. When the agent passes no `current` record, the last record it fetched or wrote is used.
+    The state lives in mlcd, keyed by the agent's runtime, so a stop, finish or restart starts a fresh session.
+52. **Lexical scoring rewards compact matches.** A query word's nucleo score is scaled by `sqrt(len / span)`.
+    Without that, word initials scattered across a sentence ("**ca**refully avoid **c**omputing **h**ashes
+    **e**verywhere" for "cache") scored like real matches, because nucleo rewards word starts.
+
+### Memory wiring (taken without the owner, 2026-12-17; docs/specs/memory-retrieval.md)
+53. **Staleness is measured against `main` for every reader**, replacing the "reader's branch" half of 49. The
+    UI's `MemorySearch` and an agent's `memory_search` must give the same answer, and `main` is what everyone
+    shares. Agent writes still pin the versions on the agent's branch, which is what the agent looked at. So a
+    record about unmerged work reads as stale until the change lands on `main`, then turns fresh. If the
+    branch never lands, the record stays stale, which is true. (Superseded by 59: a record on a change not yet on
+    `main` is not stale.)
+54. **The unindexed tier holds references, not text**, replacing the 100k-char body of 50. An unindexed record is
+    a title, an optional short note (the same 2000-char limit as everywhere) and the ids of existing room messages.
+    - The messages must be in the writer's project.
+    - `memory_get` shows them inline to agents.
+    - To make ids reachable, `read_channel` takes `ids: true` and `post_message` names the id it posted.
+55. **A person's search is a one-call session.** Within one batch, a record already listed by an earlier query
+    comes back as its id, as it does for an agent. That way request and tool match for any batch on a fresh
+    agent session, not only for single queries.
+56. **Review is a queue: accept, or reject (delete).** `MemoryReview { category, accept, reject }` lists the
+    unaccepted agent-written searchable records of a project plus the global tier.
+    - Rejecting deletes the record; it is never kept as hidden data.
+    - Only queued records can be rejected, so `review` cannot remove a person's or an accepted record.
+    - All ids are checked before anything changes.
+57. **CLI memory commands take the project first** (`mlc memory search <project> <query…>`). The word `global`
+    means the global tier when no project has that name; a project named `global` wins over the word. `show` stays
+    as an alias of `get`.
+58. **`memory_messages` lives in the existing migration 2**, not a new migration 3. The memory schema has not
+    shipped: only this branch and its test data dirs have ever run it.
+
+### Memory review fixes (taken without the owner, 2026-12-17; docs/specs/memory-retrieval.md)
+59. **A record written on a change not yet on `main` is not stale**, replacing the last two sentences of 53. The
+    spec defines stale as "the pinned version is older than the current one". A pin on an agent's unmerged change
+    is newer than `main`, not older. So staleness is checked only when the record's change is in `main`'s history
+    (`PinResolver::includes`, a history walk once per change per call). An agent's fresh record is no longer
+    flagged the moment it is written. A record about work that never lands is never flagged; the review queue is
+    where it gets rejected.
+60. **Another project's unreviewed global records are hidden.** A global record an agent writes is shown to its own
+    project, to the global-only view people use, and in the review queue. Every other project's search and
+    `memory_get` skip it until a person accepts it. Otherwise one project's agent could put unreviewed text in front
+    of every other project's agents. The origin is the project of the record's session room. Global records link
+    only to global records, for agents as for people, so they carry no project ids. Agents cannot write unindexed
+    global records: their messages would be unreadable everywhere else.
+61. **A repeat that went stale is sent again.** The session remembers which pinned paths were flagged when a record
+    was sent. If a record now reads stale for a path it was not flagged for, it is returned in full with the flag
+    and takes a cap slot, instead of being listed as a bare id. Records an agent wrote or fetched count as sent
+    unflagged. `already_seen` is capped at the group's hit limit, and `already_seen_omitted` counts the rest
+    (an additive protocol field).
+62. **An agent's session is held for the whole search.** Parallel `memory_search` calls by one agent (Claude Code
+    makes parallel tool calls) take turns on a per-agent async lock. Before this, each call started from a copy of
+    the session, and both sent every record in full.
+63. **Graph signals are capped at half the lexical weight.** The defaults are proximity 0.2, ancestry 0.15, recency
+    0.1 and fan 0.05 (they were 0.5, 0.3, 0.15 and 0.15, which added up to more than the lexical weight). A direct
+    ancestor that matches every query word still beats a stronger match elsewhere by a bounded margin, as the spec's
+    ranking test asks. A weak match (letters spread out, body only) no longer does.
+64. **Queries are matched lowercase, without edge punctuation.** The matcher's smart case made one capital letter
+    case-sensitive, and `mode?` needed a `?`. Memory queries are cleaned first (code search keeps smart case).
+    Words of one character don't count toward the 3-character minimum, so `a b o t` gets the "too short" hint.
+65. **Unindexed records take part in the graph.** mlcd loads every tier of the scope. Only searchable records are
+    matched, but an unindexed `current` record keeps distance, ancestry and fan, and links through unindexed
+    records still connect.
+
+### Fingerprints F0–F3, as built (agents, owner absent; details in `docs/VCS_FINGERPRINT_PLAN.md` §2.1, §4.1, §5.1–§6.1)
+66. **A file version stores a change key, not the changeset id.** The changeset id hashes the tree, which names
+    the versions, so the key is BLAKE3 over the changeset's parents, author, branch, message and time.
+    `file_version_change` walks history to find the changeset. Trees keep the contents' fingerprint inline next
+    to the version. Old trees read as parentless versions; nothing is rewritten.
+67. **Merges follow Mercurial:** rules 1–4 per file, else the file waits. Moves are followed only when version
+    ancestry links them, and not when ambiguous. Binary files never line-merge. Files last written before
+    versions existed merge against the project base.
+68. **Merging the same branch again replaces the waiting merge** and keeps the decisions and questions on files
+    whose versions are unchanged. Finishing after the target moved merges again; after an undo/reset it redoes
+    the merge from `theirs`.
+69. **An agent's commit that races a conflicting branch move waits.** If a person abandons that merge, the working
+    copy steps back to the commit's parent and the changes are uncommitted edits again (nothing on disk moves); the
+    agent is told.
+70. **Who merges:** agents involved in a merge propose and ask; they finish only merges into their own branch. A
+    person finishes merges into other branches and can change any pick. An agent's why is required (one line,
+    300 chars); a person's may be empty.
+71. **Contents only on request.** `ShowVersion` (`mlc vcs show`, "Show code") is the only request returning file
+    contents for a merge (UTF-8 up to 1 MiB; binary → none).
+72. **The shared cache is not fsynced;** an entry this process didn't write is re-hashed on first use. Re-linked
+    files get the current mtime. A removed working copy's state file claims no cache entries (it stays a history
+    root). `GcReport::checkout_bytes_freed` now also counts released cache entries (name kept: additive rule).
+73. **Measured cost of F0/F3:** a version per changed file roughly doubles object count; a 1M-file full mark went
+    from ~70 ms to ~370 ms (~190 ms with the edge cache). A working copy of an already-cached change is slower
+    (~128 ms vs ~31 ms for 3,000 files, per-file clones) and uses far less disk across many working copies.

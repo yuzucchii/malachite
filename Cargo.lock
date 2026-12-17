@@ -4364,6 +4364,7 @@ dependencies = [
  "mlc-client",
  "mlc-index",
  "mlc-llm",
+ "mlc-memory",
  "mlc-policy",
  "mlc-protocol",
  "mlc-providers",
@@ -4419,6 +4420,17 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "mlc-memory"
+version = "0.1.0"
+dependencies = [
+ "mlc-index",
+ "mlc-protocol",
+ "serde",
+ "tempfile",
+ "toml 0.9.12+spec-1.1.0",
 ]
 
 [[package]]

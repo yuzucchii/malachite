@@ -608,3 +608,8 @@ All of these are internal defaults, not user settings.
   that are older than one cycle (`GcReport::checkout_bytes_freed`, M3 note (i)).
 - **Superseded:** the M3–M4 `VcsGc`/`VcsGcRecover`/`VcsFsck` requests, `Event::GcFinished` and `mlc vcs gc|fsck`
   were removed when §0 was adopted (DECISIONS 41).
+
+> **Update (F3, `docs/VCS_FINGERPRINT_PLAN.md` §4.1):** `checkouts/<cs>` no longer exists. Working copies clone
+> from the shared cache `$MLC_HOME/cache/fp`, and GC releases cache entries no branch head or live working copy
+> claims (plus a used-recently and young window). Old `checkouts/` directories are deleted on the next cycle.
+> Mentions of `checkouts/` above describe the pre-F3 design.

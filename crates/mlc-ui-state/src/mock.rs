@@ -477,6 +477,21 @@ impl MockInner {
                 Response::Exported { sha: "0".repeat(40), git_ref: format!("refs/heads/malachite/{branch}") }
             }
 
+            // ── memory (docs/specs/memory-retrieval.md): the mock has no records ──
+            Request::MemorySearch { queries, .. } => Response::MemoryResults(MemorySearchResult {
+                groups: queries.into_iter().map(|query| MemoryResultGroup { query, ..Default::default() }).collect(),
+                ..Default::default()
+            }),
+            Request::MemorySeen { .. } => Response::MemoryIds(vec![]),
+            Request::MemoryGet { id } => return Err(not_found(format!("memory record {id:?}"))),
+            Request::MemoryReview { accept, reject, .. } => match accept.first().or(reject.first()) {
+                Some(id) => return Err(not_found(format!("memory record {id:?}"))),
+                None => Response::MemoryRecords(vec![]),
+            },
+            Request::MemoryWrite { .. } | Request::MemorySeedAliases { .. } => {
+                return Err(rpc_err(ErrorCode::Unavailable, "memory is not available in the mock"));
+            }
+
             // ── auth / models ──
             Request::AuthStatus => Response::AuthStatus(db.auth.clone()),
             Request::Login { provider } => {

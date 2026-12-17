@@ -52,8 +52,8 @@ async fn plain_reply() {
     assert!(req.system.contains("You build things."));
     assert!(req.system.contains("fn main()"), "repo map injected into the system prompt");
     assert_eq!(req.turns, vec![Turn::user("hi")]);
-    // Everything but `delegate` (no subscription CLI in this env).
-    assert_eq!(req.tools.len(), ALL_TOOLS.len() - 1);
+    // Everything but `delegate` (no subscription CLI in this env) and memory (none here).
+    assert_eq!(req.tools.len(), ALL_TOOLS.len() - 1 - MEMORY_TOOLS.len());
     assert!(req.tools.iter().all(|t| t.name != "delegate"));
 
     // Agent is idle again and counted tokens.

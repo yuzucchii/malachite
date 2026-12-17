@@ -41,7 +41,7 @@ cargo run -p mlc-vcs --bin mlc-vcs-dev -- fsck <repo-dir>  # dev-only storage di
   traits + `mock::ScriptedChat`) and `crates/mlc-client` (socket client) are the shared
   contracts. Change them only additively; every other crate builds against them.
 * Core library crates don't depend on each other (exceptions: `providers → auth`,
-  `claude-code → client`). Only `mlc-daemon` wires them. `mlc-agent` reaches the outside
+  `claude-code → client`, `memory → index`). Only `mlc-daemon` wires them. `mlc-agent` reaches the outside
   world only through its `AgentEnv` trait.
 * UI layering: `theme ← kit ← {nav, chat}`. `workspace` depends only on theme. `state` holds entities
   (no views). `nav` and `chat` never import each other. `mlc-ui-app` is the only crate that knows them all.

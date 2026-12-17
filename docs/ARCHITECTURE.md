@@ -33,8 +33,9 @@ and its layers are independent of each other.
 Hard rules:
 * **`mlc-protocol` is the contract.** Only the orchestrator edits it, and only additively.
 * `mlc-llm` holds the backend traits. `mlc-client` holds the socket client. Both are fixed contracts.
-* Core library crates (store, auth, providers, claude-code, policy, vcs, index, agent) **do not
-  depend on each other**, except `providers → auth` and `claude-code → client`. Only
+* Core library crates (store, auth, providers, claude-code, policy, vcs, index, memory, agent) **do not
+  depend on each other**, except `providers → auth`, `claude-code → client` and `memory → index`
+  (DECISIONS 48). Only
   `mlc-daemon` wires them together. `mlc-agent` gets its capabilities through
   an `AgentEnv` trait that it defines and the daemon implements.
 * UI layering: `theme ← kit ← {nav, chat}`; `workspace` depends only on theme; `state`
@@ -193,10 +194,19 @@ Design goals: millions of small concurrent changes, crash isolation, and cheap p
   `BranchActor` (tokio task + mpsc mailbox) that owns the working copy and its dirstate
   (`path → (mtime, size, ino, hash)`). Messages: `status`, `diff`, `commit`, `delete_file`,
   `restore`, `sync_from(branch)` (merge), `close`. A supervisor restarts a crashed actor from the
-  op log. The working copy is materialized with APFS `clonefile(2)` from a cached checkout when possible,
-  otherwise by writing the files.
-* **Merge:** a 3-way merge at tree level. Files use `diffy` 3-way. Conflicts are recorded as conflict
-  markers plus a `conflicts` list and are never fatal.
+  op log. Working copies are cloned file by file (APFS `clonefile(2)`, else copied) from one shared cache of
+  file contents, `$MLC_HOME/cache/fp`. Moving a working copy to another change re-links only the changed files
+  (`docs/VCS_FINGERPRINT_PLAN.md` §4.1).
+* **Per-file history:** every file in a tree carries a file version `{contents, parents, change}`, so each file
+  has its own history (Mercurial filelog style) and its own common ancestor. Explicit moves
+  (`commit_changes(.., moves, ..)`, `WorkspaceHandle::move_file`) and exact-content renames carry history.
+* **Merge:** per file, Mercurial style (§5): same contents → only one side changed since the file's own
+  ancestor → descendant wins → line premerge (`diffy`) → otherwise the file *waits for a decision*. No conflict
+  markers are ever written. A waiting merge is a durable record (`merges/<id>.merge`, a GC root) with, per file,
+  the candidate versions shown as the change that introduced them (author, message), and a pick with who and
+  why. `resolve_merge_file`, `ask_merge_file`, `finish_merge` (refuses while anything waits) and `abort_merge`.
+  The agent whose branch is involved proposes picks; a person sees and can change them, and finishes merges into
+  other branches (§6.1).
 * **API:** `Repo::init_or_open(dir)`, `import_dir(root, branch, author, msg)` (respects
   .gitignore and skips `.git`), `branches`, `head`, `create_branch(name, from, owner)`,
   `log(branch, limit) -> Vec<ChangesetInfo>`, `diff(cs) -> Vec<FileChange>`, `read_file(cs, path)`,
@@ -221,6 +231,29 @@ Design goals: millions of small concurrent changes, crash isolation, and cheap p
   with a debounce to refresh changed paths.
 * Targets: a 10k-file repo cold-indexes in under 3s, warm-opens in under 200ms, and searches in under 10ms.
 
+### mlc-memory — fuzzy-first memory retrieval
+Spec and current mapping: `docs/specs/memory-retrieval.md`.
+* `search(cfg, source, pins, req, session)` is pure. `MemorySource` loads the scope's records (one project plus
+  the global tier) once per call, and only after the queries are checked. `PinResolver` gives the current version
+  of a pinned path (and whether a record's change is in that history), and is asked only for returned hits and
+  for matches the session already received. Nothing is indexed or pre-scanned.
+* It scores with `mlc_index::FuzzyMatcher` over title, tags and body, then ranks by a weighted sum of lexical
+  score, graph proximity to the current record, recency, fan and ancestry. The weights are constants at the top of
+  `retrieval.rs`, overridable in `$MLC_HOME/memory/weights.toml`. A missing signal counts as neutral. The
+  non-lexical weights add up to half the lexical one. Queries are lowercased and stripped of edge punctuation
+  before matching. Unindexed records take part in the graph but are never matched.
+* Each query returns at most 10 hits, each with a bounded snippet, provenance and a stale flag. It also returns
+  batches, the alias map (`aliases.toml`, applied before scoring), session dedupe, hints for short or empty
+  queries, and low-confidence near-misses.
+* `seed` builds `aliases.proposed.toml` from decision titles and change messages. It never writes `aliases.toml`.
+* `check_write` bounds the record sizes and requires unindexed records to point at room messages. The records
+  themselves live in `mlc-store` (`memory_records`, `memory_pins`, `memory_edges`, `memory_messages`).
+* mlcd (`crates/mlc-daemon/src/memory.rs`) serves `MemorySearch` and the agents' `memory_search` tool through
+  one function: same records, same ranking, same staleness (pins against each project's `main`; a record written
+  on a change not yet on `main` is not stale). Only the session differs: an agent's lasts while it runs and is
+  held for the whole of each search; a person's is the one call. Another project's unreviewed global records are
+  not shown to a project.
+
 ### mlc-agent — agent runtime
 * Defines `AgentEnv` (async trait, implemented by the daemon). It covers: emitting `Event`s and
   persisting messages, file ops inside the workdir, `exec` through policy and sandbox,
@@ -238,7 +271,9 @@ Design goals: millions of small concurrent changes, crash isolation, and cheap p
   Auto-commit after `TurnDone`.
 * Tools (names are stable because they are exported over MCP): `read_file, write_file,
   edit_file, delete_file, list_dir, bash, search_symbols, grep, repo_map, outline,
-  list_channels, read_channel, post_message, commit, vcs_status, vcs_diff`.
+  list_channels, read_channel, post_message, commit, vcs_status, vcs_diff`, and `memory_search,
+  memory_get, memory_write` (offered only when `AgentEnv::has_memory()`; `memory_get` shows the room
+  messages a record points at, through `AgentEnv::memory_messages`).
   `tool_defs(for_external: bool)`: external (Claude Code) agents get only the collaboration,
   index and VCS tools, because they have their own file and shell tools.
   `invoke_tool(name, input) -> ToolOutput` is also used by the daemon for `Request::InvokeTool`.
@@ -272,7 +307,8 @@ sub-zero. Also:
 `status`, `login|logout <provider>`, `cat ls|new <name> <path>|rm`, `ch ls|new [--forum]`,
 `thread new`, `send <room> <text>`, `tail <room> [-f]`, `chat <room>` (interactive REPL with
 streamed output), `agent spawn|ls|stop`, `perm ls|allow|deny`, `policy check <cat> <cmd>`,
-`search`, `grep`, `map`, `vcs log|branches|diff|merge|export|undo|deleted|recover`, and `mcp --agent <id>` (→
+`search`, `grep`, `map`, `vcs log|branches|diff|merge|export|undo|deleted|recover|conflicts|pick|show|finish|abort`,
+`memory search|get|add|review|seed-aliases <project|global> …`, and `mcp --agent <id>` (→
 `mlc_claude_code::mcp::serve_stdio`). Rooms are addressed as `project/#channel`,
 `project/forum/<thread title or id>`, or by raw ids. `--json` prints machine-readable output.
 
@@ -350,7 +386,7 @@ Owner decisions are recorded in DECISIONS 17–30. The contract is `mlc_protocol
 * **Artifacts:**
   * Reasoning streams to the UI and is never kept: not persisted, not re-sent (encrypted items included), dropped
     at the end of the turn.
-  * Temp files and checkout caches are released when their consumer finishes. VCS GC collects the rest
+  * Temp files are released when their consumer finishes; shared-cache entries no head or live working copy needs are released by GC. VCS GC collects the rest
     (`docs/VCS_GC_PLAN.md`).
 * **Delegation:** a `delegate` tool runs a sub-task through an installed subscription CLI (claude now; codex/gemini
   auto-detected; `MLC_DELEGATE_PATH` overrides the lookup) as a supervised child that is created, awaited and

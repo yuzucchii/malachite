@@ -21,6 +21,7 @@ mlc-vcs.workspace = true
 mlc-index.workspace = true
 mlc-agent.workspace = true
 mlc-client.workspace = true
+mlc-memory.workspace = true
 tokio.workspace = true
 futures.workspace = true
 async-trait.workspace = true

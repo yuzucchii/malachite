@@ -11,11 +11,13 @@
 //! * [`wire`]  — length‑prefixed JSON framing over a Unix socket.
 //! * [`paths`] — on-disk locations (data dir, socket path).
 //! * [`subzero`] — the sub-zero init system protocol (process supervision).
+//! * [`memory`] — memory records and retrieval results.
 //! * [`merge`] — merges waiting for decisions (per-file versions, who and why).
 //!
 //! Changing anything here is a cross-team change: keep it additive.
 
 pub mod ids;
+pub mod memory;
 pub mod merge;
 pub mod model;
 pub mod paths;
@@ -24,6 +26,7 @@ pub mod subzero;
 pub mod wire;
 
 pub use ids::*;
+pub use memory::*;
 pub use merge::*;
 pub use model::*;
 pub use rpc::*;
