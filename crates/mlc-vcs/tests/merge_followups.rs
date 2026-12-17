@@ -320,9 +320,11 @@ fn deleting_a_branch_abandons_the_merges_waiting_to_land_on_it() {
 
 // ───────────────────────────── workspaces ─────────────────────────────
 
-/// A raced commit whose merge is abandoned: the working copy follows the
-/// branch head and keeps the commit's changes as uncommitted edits, and the
-/// commit stays (GC root of the workspace) until the next commit.
+/// A raced commit whose merge is abandoned: the workspace steps back to the
+/// commit's parent, so its changes are uncommitted edits again (nothing on
+/// disk moves), and the commit stays (GC root of the workspace) until the
+/// next commit. That commit merges them with the branch again: the file both
+/// changed waits for a decision instead of being overwritten.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_abandoned_raced_commit_stays_in_the_working_copy() {
     let t = tempfile::tempdir().unwrap();
@@ -340,10 +342,10 @@ async fn an_abandoned_raced_commit_stays_in_the_working_copy() {
 
     let mut st: Vec<String> = ws.status().await.unwrap().into_iter().map(|c| c.path).collect();
     st.sort();
-    assert_eq!(st, ["f", "h", "n"], "the commit's changes and the edit in progress, on top of the branch");
-    assert_eq!(ws.head().await.unwrap(), outside);
+    assert_eq!(st, ["f", "h", "n"], "the commit's changes and the edit in progress");
+    assert_eq!(ws.head().await.unwrap(), mine.parents[0]);
     assert_eq!(fs::read_to_string(wd.join("f")).unwrap(), "hours of agent work\n");
-    assert_eq!(fs::read_to_string(wd.join("g")).unwrap(), "g outside\n", "the branch's other changes arrive");
+    assert_eq!(fs::read_to_string(wd.join("g")).unwrap(), "g\n", "the branch's changes arrive with the next commit");
     assert_eq!(fs::read_to_string(wd.join("h")).unwrap(), "h being edited\n");
     assert_eq!(fs::read_to_string(wd.join("n")).unwrap(), "new file\n");
 
@@ -359,9 +361,17 @@ async fn an_abandoned_raced_commit_stays_in_the_working_copy() {
     let ws = repo.workspace("A", &wd).await.unwrap();
     ws.restore("f", Some(mine.id)).await.unwrap();
     let c = ws.commit(Author::Agent(agent), "again").await.unwrap().unwrap();
-    assert_eq!(c.parents, vec![outside]);
-    assert_eq!(read(&repo, &c.id, "f").unwrap(), "hours of agent work\n");
-    assert_eq!(read(&repo, &c.id, "g").unwrap(), "g outside\n");
+    assert_eq!(c.parents, mine.parents);
+    assert_eq!(repo.head("A").unwrap(), outside, "the branch's change to f is not overwritten");
+    let pm = repo.pending_merges().unwrap();
+    assert_eq!(pm.len(), 1);
+    assert_eq!(pm[0].unresolved(), ["f"]);
+    repo.resolve_merge_file(&pm[0].id, "f", MergeChoice::Side(MergeSide::Theirs), Author::Agent(agent), "mine").unwrap();
+    let head = repo.finish_merge(&pm[0].id).unwrap().head;
+    assert_eq!(read(&repo, &head, "f").unwrap(), "hours of agent work\n");
+    assert_eq!(read(&repo, &head, "g").unwrap(), "g outside\n");
+    assert_eq!(read(&repo, &head, "h").unwrap(), "h being edited\n");
+    assert_eq!(read(&repo, &head, "n").unwrap(), "new file\n");
     ws.close().await.unwrap();
 }
 

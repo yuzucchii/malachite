@@ -30,12 +30,14 @@
 //!   Finished: the branch now contains the commit and the working copy
 //!   follows it. Finished into a branch that moved again, the result may
 //!   wait in a new pending merge that replaces the first: the workspace
-//!   waits on that one (it holds the commit). Abandoned: the working copy
-//!   follows the branch head and keeps the commit's changes (and any edits
-//!   made while waiting) as uncommitted edits on top of it, so nothing the
-//!   agent wrote is lost; the commit itself stays readable (e.g.
-//!   [`WorkspaceHandle::restore`] from it) and is kept by the workspace (a
-//!   GC root) until its next commit.
+//!   waits on that one (it holds the commit). Abandoned: the workspace steps
+//!   back to the commit's parent and nothing on disk changes, so the commit's
+//!   changes (and any edits made while waiting) are uncommitted edits again
+//!   and nothing the agent wrote is lost. The next commit races the branch
+//!   like any other and is merged with it: a file the branch changed too
+//!   waits for a decision again instead of being overwritten. The abandoned
+//!   commit stays readable (e.g. [`WorkspaceHandle::restore`] from it) and
+//!   is kept by the workspace (a GC root) until its next commit.
 
 use crate::error::{IoCtx, Result, VcsError};
 use crate::fsutil::{self, WalkedFile};
@@ -510,7 +512,7 @@ impl ActorState {
                     return self.persist();
                 }
                 self.waiting = None;
-                self.keep_abandoned(head)?;
+                self.keep_abandoned()?;
                 return self.persist();
             }
             self.waiting = None;
@@ -534,63 +536,23 @@ impl ActorState {
     }
 
     /// The merge `base` (a commit off the branch) waited on was abandoned:
-    /// move the working copy to `head`, keeping everything the agent changed
-    /// since the commit's parent (the commit's changes and edits made while
-    /// waiting) as uncommitted edits. A path the agent did not change takes
-    /// the head's file. The commit stays a root of the workspace until the
-    /// next commit.
-    fn keep_abandoned(&mut self, head: ChangesetId) -> Result<()> {
+    /// step back to the commit's parent, so its changes (and edits made while
+    /// waiting) are uncommitted edits again. The working copy is not touched;
+    /// the next commit merges them with the branch again. The commit stays a
+    /// root of the workspace until then (the dirstate still names its files).
+    fn keep_abandoned(&mut self) -> Result<()> {
         let repo = self.repo.clone();
-        let _busy = repo.porcelain_op();
-        let store = &repo.inner.store;
         let commit = self.base;
         let parent = repo.load_changeset(&commit)?.parents.first().copied().unwrap_or(ChangesetId::NULL);
-        let parent_files = tree_ops::flatten(store, &repo.tree_of(&parent)?)?;
-        let head_tree = repo.tree_of(&head)?;
-        let head_files = tree_ops::flatten(store, &head_tree)?;
-        let working = self.working_files()?;
-        let changed = |p: &String| match (working.get(p), parent_files.get(p)) {
-            (Some(w), Some(b)) => !w.same_content(b),
-            (None, None) => false,
-            _ => true,
-        };
-        // Paths the agent did not change and the head has differently.
-        let mut paths: Vec<&String> = parent_files.keys().chain(head_files.keys()).chain(working.keys()).collect();
-        paths.sort();
-        paths.dedup();
-        let mut remove: Vec<String> = Vec::new();
-        let mut place: Vec<(&str, FileMeta)> = Vec::new();
-        for p in paths {
-            if changed(p) {
-                continue;
-            }
-            match (working.get(p), head_files.get(p)) {
-                (Some(w), Some(h)) if w.same_content(h) => {}
-                (_, Some(h)) => place.push((p.as_str(), *h)),
-                (Some(_), None) => remove.push(p.clone()),
-                (None, None) => {}
-            }
-        }
-        for p in &remove {
-            fsutil::remove_entry(&self.workdir, p)?;
-            self.dirstate.remove(p);
-        }
-        repo.place_files(&self.workdir, &place, true)?;
-        let now = now_ns();
-        for (p, m) in &place {
-            if let Ok(md) = std::fs::symlink_metadata(self.workdir.join(p)) {
-                self.dirstate.insert(p.to_string(), dir_entry(&md, m.hash, now));
-            }
-        }
-        // Uncommitted moves stay recorded only if their source is still there.
-        self.moves.retain(|_, from| head_files.contains_key(from));
+        let tree = repo.tree_of(&parent)?;
+        let files = tree_ops::flatten(&repo.inner.store, &tree)?;
         tracing::info!(
             "workspace {}: the merge of {} was abandoned; its changes stay as uncommitted edits",
             self.workdir.display(),
             commit.short()
         );
         self.abandoned = Some(commit);
-        self.set_base(head, head_tree, head_files);
+        self.set_base(parent, tree, files);
         Ok(())
     }
 

@@ -596,16 +596,22 @@ async fn an_abandoned_merge_releases_the_waiting_workspace() {
     let mine = ws.commit(Author::Agent(agent), "mine").await.unwrap().unwrap();
     let id = repo.pending_merges().unwrap()[0].id.clone();
     repo.abort_merge(&id).unwrap();
+    // The workspace steps back to the commit's parent: the change is an
+    // uncommitted edit again, nothing on disk moved.
     let st = ws.status().await.unwrap();
     assert_eq!(st.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(), ["f"]);
-    assert_eq!(ws.head().await.unwrap(), outside);
+    assert_eq!(ws.head().await.unwrap(), mine.parents[0]);
     assert_eq!(fs::read_to_string(wd.join("f")).unwrap(), "mine\n");
     ws.restore("f", None).await.unwrap();
-    assert_eq!(fs::read_to_string(wd.join("f")).unwrap(), "outside\n");
+    assert_eq!(fs::read_to_string(wd.join("f")).unwrap(), "f\n");
     ws.restore("f", Some(mine.id)).await.unwrap();
     assert_eq!(fs::read_to_string(wd.join("f")).unwrap(), "mine\n");
+    // Committing it again merges it with the branch again: it waits rather
+    // than overwriting the branch's change.
     let c = ws.commit(Author::Agent(agent), "mine again").await.unwrap().unwrap();
-    assert_eq!(c.parents, vec![outside]);
+    assert_eq!(c.parents, mine.parents);
+    assert_eq!(repo.head("A").unwrap(), outside);
+    assert_eq!(repo.pending_merges().unwrap()[0].unresolved(), ["f"]);
 }
 
 /// GC sees a pending merge's objects as kinds it expects (a sanity check
