@@ -37,6 +37,16 @@ pub enum VcsError {
     /// The branch actor panicked while handling this request; it has been restarted.
     #[error("workspace actor crashed while handling the request (restarted)")]
     ActorCrashed,
+    /// A change that existed once but was released by storage upkeep after
+    /// its history window. Shown to people as "this change is no longer available".
+    #[error("this change is no longer available ({0})")]
+    NoLongerAvailable(String),
+    /// Undo has nothing left on the branch (creation, deletion or the history window).
+    #[error("nothing more to undo on {0}")]
+    NothingToUndo(String),
+    /// The deleted branch is outside the history window (or was never deleted).
+    #[error("{0} can no longer be recovered")]
+    NotRecoverable(String),
     #[error("{0}")]
     Other(String),
 }
@@ -54,10 +64,11 @@ impl<T> IoCtx<T> for std::io::Result<T> {
 }
 
 impl VcsError {
-    /// True when the error means "the thing does not exist".
+    /// True when the error means "the thing does not exist" (including a
+    /// change released by storage upkeep, [`VcsError::NoLongerAvailable`]).
     pub fn is_not_found(&self) -> bool {
         match self {
-            VcsError::NotFound(_) | VcsError::NoSuchBranch(_) => true,
+            VcsError::NotFound(_) | VcsError::NoSuchBranch(_) | VcsError::NoLongerAvailable(_) => true,
             VcsError::Io { source, .. } | VcsError::IoPlain(source) => source.kind() == std::io::ErrorKind::NotFound,
             _ => false,
         }

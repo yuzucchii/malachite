@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use parking_lot::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -89,6 +90,8 @@ pub(crate) struct Inner {
     pub(crate) gc: Arc<crate::gc::GcState>,
     pub(crate) git_tree_cache: DashMap<(PathBuf, ObjectId), gix::ObjectId>,
     pub(crate) actors: DashMap<PathBuf, crate::workspace::ActorEntry>,
+    /// Porcelain operations in flight ([`Repo::porcelain_busy`]).
+    porcelain: AtomicUsize,
     /// Tests: simulate a crash (the last handle's drop writes nothing).
     #[cfg(test)]
     pub(crate) crashed: std::sync::atomic::AtomicBool,
@@ -110,6 +113,17 @@ impl Drop for Inner {
         if let Err(e) = self.store.checkpoint() {
             tracing::warn!("object index checkpoint failed: {e}");
         }
+    }
+}
+
+/// A porcelain operation in flight (commit, merge, import, export,
+/// materialization or checkout of a working copy); see
+/// [`Repo::porcelain_busy`]. Released on drop. Nesting is fine.
+pub(crate) struct PorcelainGuard<'a>(&'a AtomicUsize);
+
+impl Drop for PorcelainGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -150,6 +164,7 @@ impl Repo {
             gc: Default::default(),
             git_tree_cache: DashMap::new(),
             actors: DashMap::new(),
+            porcelain: AtomicUsize::new(0),
             #[cfg(test)]
             crashed: Default::default(),
             #[cfg(test)]
@@ -210,12 +225,16 @@ impl Repo {
 
     /// Create `name` at `from` (a branch name or a full changeset hex id).
     pub fn create_branch(&self, name: &str, from: &str, owner: Option<AgentId>) -> Result<BranchInfo> {
+        // Touch → publish is a multi-step write: a stall across two sweeps
+        // must not let the second one condemn the head (see `WriteTicket`).
+        let _ticket = self.inner.store.write_ticket();
         let head = self.resolve(from)?;
         // GC barrier: `from` may be a branch that moves or goes away (and its
         // head out of op-log retention) before the new branch is published.
         if head != ChangesetId::NULL {
             self.touch_changeset(&head)?;
         }
+        self.test_point("publish:touched");
         self.inner.refs.create(name, head, owner, &format!("branch from {from}"))
     }
 
@@ -232,10 +251,12 @@ impl Repo {
 
     /// Force-move a branch head (recorded in the op log as `reset`).
     pub fn reset_branch(&self, name: &str, to: ChangesetId) -> Result<()> {
+        let _ticket = self.inner.store.write_ticket(); // touch → publish (see `create_branch`)
         if to != ChangesetId::NULL {
             self.touch_changeset(&to)?;
             self.load_changeset(&to)?;
         }
+        self.test_point("publish:touched");
         loop {
             let cur = self.head(name)?;
             match self.inner.refs.cas(name, cur, to, "reset", &format!("reset to {}", to.short())) {
@@ -251,6 +272,9 @@ impl Repo {
             return Ok(h);
         }
         // `touch`: the caller is about to reference the id (GC barrier).
+        // A well-formed id we do not hold may have been released after its
+        // history window, but may as well never have existed (a typo):
+        // nothing cheap tells the two apart, so `NotFound`.
         if let Some(id) = ChangesetId::from_hex(rev)
             && (id == ChangesetId::NULL || self.inner.store.touch(&id.into()))
         {
@@ -292,6 +316,98 @@ impl Repo {
         self.inner.refs.referenced_ids()
     }
 
+    /// Branches deleted within the op-log window (retention) and not
+    /// recreated since, newest deletion first. `last_change` is the head the
+    /// branch had when it was deleted (`None` for an empty branch). A branch
+    /// whose last change is no longer in the store (cannot happen while its
+    /// `delete` entry is retained, since that entry is a GC root, but a
+    /// damaged store could get there) is left out: it could not be recovered.
+    pub fn deleted_branches(&self) -> Result<Vec<mlc_protocol::DeletedBranch>> {
+        // One read: a second one could miss the `delete` (compacted away
+        // meanwhile) or see a recreated branch.
+        let entries = self.inner.refs.entries_per_branch()?;
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out = Vec::new();
+        for (k, e) in entries.iter().enumerate() {
+            // Newest first: the first entry of a branch decides its state.
+            if e.op == crate::refs::OP_SNAPSHOT || !seen.insert(e.branch.clone()) {
+                continue;
+            }
+            if e.op != "delete" || self.has_branch(&e.branch) {
+                continue;
+            }
+            let last_change = match self.deleted_head_info(&e.old) {
+                Ok(c) => c,
+                Err(err) if err.is_not_found() => {
+                    tracing::warn!("deleted branch {}: its last change is gone ({err})", e.branch);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            out.push(mlc_protocol::DeletedBranch {
+                name: e.branch.clone(),
+                deleted_ms: e.time_ms,
+                owner: match e.owner {
+                    Some(o) => Some(o),
+                    // A `delete` written before entries carried the owner.
+                    None => owner_before(&entries[k + 1..], &e.branch),
+                },
+                last_change,
+            });
+        }
+        Ok(out)
+    }
+
+    fn deleted_head_info(&self, head: &ChangesetId) -> Result<Option<ChangesetInfo>> {
+        if *head == ChangesetId::NULL {
+            return Ok(None);
+        }
+        self.changeset(head).map(Some)
+    }
+
+    /// Recreate a deleted branch at the head it had when it was deleted, with
+    /// its owner (recorded in the op log as `create`). `BranchExists` if the
+    /// name is taken again; `NotRecoverable` if no deletion of `name` is left
+    /// in the op log (retention) or its last change is no longer stored.
+    pub fn recover_branch(&self, name: &str) -> Result<BranchInfo> {
+        if self.has_branch(name) {
+            return Err(VcsError::BranchExists(name.to_string()));
+        }
+        let entries = self.inner.refs.entries(Some(name), 0)?;
+        let Some(del) = entries.first().filter(|e| e.op == "delete") else {
+            return Err(VcsError::NotRecoverable(name.to_string()));
+        };
+        let head = del.old;
+        let _ticket = self.inner.store.write_ticket(); // touch → publish (see `create_branch`)
+        // GC barrier: compaction may drop the `delete` entry (the root that
+        // protects `head`) between our read and the create; register the
+        // head first and refuse it if it is already gone.
+        if head != ChangesetId::NULL {
+            match self.touch_changeset(&head).and_then(|_| self.load_changeset(&head)) {
+                Ok(_) => {}
+                Err(e) if e.is_not_found() => return Err(VcsError::NotRecoverable(name.to_string())),
+                Err(e) => return Err(e),
+            }
+        }
+        let owner = del.owner.or_else(|| owner_before(&entries[1..], name));
+        self.test_point("publish:touched");
+        self.inner.refs.create(name, head, owner, "recover deleted branch")
+    }
+
+    /// A porcelain operation (commit, merge, import, export, materialization
+    /// or checkout of a working copy) is in flight on this repository right
+    /// now. The daemon's GC scheduler waits, and [`Repo::gc`] gives up at once
+    /// (plan §0 constraint 4).
+    pub fn porcelain_busy(&self) -> bool {
+        self.inner.porcelain.load(Ordering::SeqCst) > 0
+    }
+
+    /// Count a porcelain operation as in flight until the guard is dropped.
+    pub(crate) fn porcelain_op(&self) -> PorcelainGuard<'_> {
+        self.inner.porcelain.fetch_add(1, Ordering::SeqCst);
+        PorcelainGuard(&self.inner.porcelain)
+    }
+
     /// Undo the last (not yet undone) head move of `branch`. Returns the new head.
     /// Stops at the branch's creation, a deletion, or the compaction snapshot.
     pub fn undo(&self, branch: &str) -> Result<ChangesetId> {
@@ -313,12 +429,18 @@ impl Repo {
             target = Some(e.old);
             break;
         }
-        let target = target.ok_or_else(|| VcsError::Other(format!("nothing to undo on {branch}")))?;
+        let target = target.ok_or_else(|| VcsError::NothingToUndo(branch.to_string()))?;
+        let _ticket = self.inner.store.write_ticket(); // touch → publish (see `create_branch`)
         // GC barrier: a compaction may drop the entry we read (and with it
-        // the target's root) before our CAS; refuse a target that is gone.
+        // the target's root) before our CAS; refuse a target that is gone
+        // (it fell out of the history window: nothing more to undo).
         if target != ChangesetId::NULL {
-            self.touch_changeset(&target)?;
+            match self.touch_changeset(&target) {
+                Err(VcsError::NoLongerAvailable(_)) => return Err(VcsError::NothingToUndo(branch.to_string())),
+                r => r?,
+            }
         }
+        self.test_point("publish:touched");
         let cur = self.head(branch)?;
         self.inner.refs.cas(branch, cur, target, "undo", &format!("undo to {}", target.short()))?;
         Ok(target)
@@ -326,13 +448,34 @@ impl Repo {
 
     // ───────────────────────────── changesets ─────────────────────────────
 
-    /// Load a changeset (cached).
+    /// Load a changeset (cached). `NoLongerAvailable` if the store does not
+    /// hold it (released by GC after its history window, or never stored);
+    /// `Corrupt` if it is indexed but its segment is gone.
     pub fn load_changeset(&self, id: &ChangesetId) -> Result<Arc<Changeset>> {
         if let Some(c) = self.inner.cs_cache.get(id) {
             return Ok(c.clone());
         }
         let oid = ObjectId::from(*id);
-        let body = self.inner.store.get_kind(&oid, ObjectKind::Changeset)?;
+        let store = &self.inner.store;
+        let mut tries = 0;
+        let body = loop {
+            match store.get_kind(&oid, ObjectKind::Changeset) {
+                // Not in the index: collected (or never stored).
+                Err(VcsError::NotFound(_)) if !store.contains(&oid) => {
+                    return Err(VcsError::NoLongerAvailable(id.short()));
+                }
+                // Indexed, but its segment is retired or gone. A repack may
+                // have moved it twice meanwhile (retry once); otherwise the
+                // index points into a missing segment: storage damage.
+                Err(VcsError::NotFound(why)) => {
+                    tries += 1;
+                    if tries > 1 {
+                        return Err(VcsError::Corrupt(format!("changeset {}: indexed but unreadable ({why})", id.short())));
+                    }
+                }
+                r => break r?,
+            }
+        };
         let cs = Arc::new(Changeset::decode(&body)?);
         self.inner.cs_cache.insert(*id, cs.clone());
         // A GC finalize may have removed the object (and purged the cache)
@@ -353,12 +496,12 @@ impl Repo {
     }
 
     /// Register a changeset the caller is about to reference with the GC
-    /// barrier; `NotFound` if the store does not hold it.
+    /// barrier; `NoLongerAvailable` if the store does not hold it.
     fn touch_changeset(&self, id: &ChangesetId) -> Result<()> {
         if self.inner.store.touch(&ObjectId::from(*id)) {
             Ok(())
         } else {
-            Err(VcsError::NotFound(format!("changeset {}", id.short())))
+            Err(VcsError::NoLongerAvailable(id.short()))
         }
     }
 
@@ -433,6 +576,7 @@ impl Repo {
         author: Author,
         message: &str,
     ) -> Result<ChangesetInfo> {
+        let _busy = self.porcelain_op();
         let _ticket = self.inner.store.write_ticket();
         let mut w = self.inner.store.writer();
         let mut map: BTreeMap<String, Option<FileMeta>> = BTreeMap::new();
@@ -466,6 +610,7 @@ impl Repo {
     pub fn import_dir(&self, root: &Path, branch: &str, author: Author, msg: &str) -> Result<ChangesetInfo> {
         // Blobs go through pooled writers (sealed by the next GC cycle) and may
         // take minutes before the head moves: keep GC from condemning them.
+        let _busy = self.porcelain_op();
         let _ticket = self.inner.store.write_ticket();
         let files = fsutil::walk(root)?;
         let store = &self.inner.store;
@@ -696,6 +841,7 @@ impl Repo {
 
     /// Merge changeset `src` into branch `into`; fast-forwards when possible.
     pub fn merge_changeset(&self, src: &ChangesetId, into: &str, author: Author, message: &str) -> Result<MergeOutcome> {
+        let _busy = self.porcelain_op();
         let _ticket = self.inner.store.write_ticket();
         if *src != ChangesetId::NULL {
             self.touch_changeset(src)?;
@@ -743,6 +889,7 @@ impl Repo {
     /// git repository at `git_root`. Never touches HEAD, the index or the worktree.
     /// Returns the git commit sha (hex).
     pub fn export_git(&self, branch: &str, git_root: &Path) -> Result<String> {
+        let _busy = self.porcelain_op();
         crate::git::export_git(self, branch, git_root)
     }
 
@@ -754,6 +901,7 @@ impl Repo {
 
     /// Write the files of tree `tree` under `dest` (which should be empty).
     pub(crate) fn write_tree_to(&self, tree: &ObjectId, dest: &Path) -> Result<FlatTree> {
+        let _busy = self.porcelain_op();
         let flat = tree_ops::flatten(&self.inner.store, tree)?;
         std::fs::create_dir_all(dest).at(dest)?;
         let store = &self.inner.store;
@@ -763,4 +911,11 @@ impl Repo {
         })?;
         Ok(flat)
     }
+}
+
+/// The owner `branch` had according to the newest `create` (or compaction
+/// snapshot) among `older` (newest first): `delete` entries written before
+/// they carried the owner.
+fn owner_before(older: &[OpLogEntry], branch: &str) -> Option<AgentId> {
+    older.iter().filter(|e| e.branch == branch).find(|e| e.op == "create" || e.op == crate::refs::OP_SNAPSHOT)?.owner
 }

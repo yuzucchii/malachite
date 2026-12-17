@@ -180,7 +180,12 @@ pub(crate) fn run(repo: &Repo, opts: &GcOptions, t0: Instant) -> Result<GcReport
     let view = store.seal_generation_at(ms(now))?;
     let cycle = view.generation;
     // Steps 1–2: mark and finalize (condemned ids leave the index).
-    let cm = mark_cycle(repo, opts, &view, true)?;
+    let Some(cm) = mark_cycle(repo, opts, &view, true)? else {
+        // Finalize did not fit in its gate budget: nothing was condemned.
+        // The new watermark and the compacted op log stand (a cycle that
+        // condemns nothing is a valid outcome), the barrier log is kept.
+        return Ok(super::abandoned(cycle, false, compacted as u64, t0));
+    };
     fault(opts, Step::Finalized)?;
     // Step 3.
     let plan = plan_repack(store, &cm.snap, &view, &cm.condemned_bits, opts.aggressive);
@@ -290,6 +295,7 @@ pub(crate) fn run(repo: &Repo, opts: &GcOptions, t0: Instant) -> Result<GcReport
         checkout_bytes_freed,
         mark_ms: cm.mark_ms,
         total_ms: t0.elapsed().as_millis() as u64,
+        abandoned: false,
     };
     tracing::info!("gc cycle {cycle} (mark: {:?}): {report:?}", cm.mode);
     Ok(report)
@@ -954,6 +960,8 @@ mod tests {
                         aggressive: i.is_multiple_of(9),
                         cruft_ttl: Duration::ZERO,
                         oplog_retention: i.is_multiple_of(3).then_some(Duration::ZERO),
+                        // Racing the writers is the point (they keep it busy).
+                        yield_to_porcelain: false,
                         ..Default::default()
                     };
                     repo.gc(&opts).unwrap_or_else(|e| panic!("cycle {i}: {e}"));
@@ -1222,13 +1230,16 @@ mod tests {
         set_hook(&repo, move |at| {
             if at == "import:stored" {
                 for _ in 0..3 {
-                    rep.lock().push(r.gc(&GcOptions::sweep()).unwrap());
+                    // The import in flight would make a yielding cycle give up.
+                    let opts = GcOptions { yield_to_porcelain: false, ..GcOptions::sweep() };
+                    rep.lock().push(r.gc(&opts).unwrap());
                 }
             }
         });
         let info = repo.import_dir(root.path(), "main", Author::System, "import").unwrap();
         *repo.inner.test_hook.lock() = None;
         assert_eq!(reports.lock().len(), 3);
+        assert!(reports.lock().iter().all(|r| !r.abandoned));
         assert_eq!(repo.head("main").unwrap(), info.id);
         assert_eq!(repo.read_file(&info.id, "revived.txt").unwrap(), b"revived\n");
         assert_eq!(repo.read_file(&info.id, "new.txt").unwrap(), b"brand new\n");
@@ -1242,6 +1253,70 @@ mod tests {
         repo.gc(&GcOptions::sweep()).unwrap();
         assert_clean(&repo);
         assert_closed(&repo);
+    }
+
+    /// Branch publishes (create from an id, reset, recover) register their
+    /// target and then publish it: a thread stalled in between while sweeps
+    /// run (and the op log entry that protected a deleted branch's head is
+    /// compacted away) must not publish a condemned head. Their write ticket
+    /// makes the sweeps that could condemn it condemn nothing.
+    #[test]
+    fn a_branch_publish_spanning_sweeps_keeps_its_head() {
+        // (repo, an unreferenced old changeset, a deleted branch's head)
+        let setup = |dir: &Path| {
+            let repo = open(dir);
+            repo.create_empty_branch("main", None).unwrap();
+            commit(&repo, "main", "keep.txt", "keep\n");
+            repo.create_branch("orphan", "main", None).unwrap();
+            let orphan = commit(&repo, "orphan", "orphan.txt", "orphan\n");
+            repo.delete_branch("orphan").unwrap();
+            // The deletion ages out: `orphan` is unreferenced.
+            repo.compact_oplog_with(later(), Duration::ZERO, 1).unwrap();
+            repo.create_branch("rec", "main", None).unwrap();
+            let rec = commit(&repo, "rec", "rec.txt", "rec\n");
+            repo.delete_branch("rec").unwrap(); // protected by its `delete` entry, until compacted
+            (reopen(repo), orphan, rec) // all of it is old
+        };
+        // Three sweeps between the touch and the publish (once), compacting
+        // the op log down to nothing.
+        let stall = |repo: &Repo| {
+            let r = repo.clone();
+            let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            set_hook(repo, move |at| {
+                if at == "publish:touched" && !fired.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    for _ in 0..3 {
+                        let opts = GcOptions {
+                            yield_to_porcelain: false,
+                            oplog_retention: Some(Duration::ZERO),
+                            now: Some(later()),
+                            ..GcOptions::sweep()
+                        };
+                        assert!(!r.gc(&opts).unwrap().abandoned);
+                    }
+                }
+            });
+        };
+        let check = |repo: &Repo, c: ChangesetId| {
+            *repo.inner.test_hook.lock() = None;
+            repo.purge_cached_changesets([ObjectId::from(c)]);
+            repo.changeset(&c).unwrap_or_else(|e| panic!("published head {}: {e}", c.short()));
+            assert_branches_readable(repo);
+            assert_clean(repo);
+            assert_closed(repo);
+        };
+        let d = tempfile::tempdir().unwrap();
+        let (repo, orphan, _) = setup(&d.path().join("reset"));
+        stall(&repo);
+        repo.reset_branch("main", orphan).unwrap();
+        check(&repo, orphan);
+        let (repo, orphan, _) = setup(&d.path().join("create"));
+        stall(&repo);
+        repo.create_branch("from-id", &orphan.to_hex(), None).unwrap();
+        check(&repo, orphan);
+        let (repo, _, rec) = setup(&d.path().join("recover"));
+        stall(&repo);
+        assert_eq!(repo.recover_branch("rec").unwrap().head, rec);
+        check(&repo, rec);
     }
 
     /// A writer that dedup-hits old garbage while a cycle is marking keeps
@@ -1280,8 +1355,9 @@ mod tests {
         };
         repo.gc(&opts).unwrap();
         drop(opts);
-        // Cycle a+1, the writer still running.
-        repo.gc(&GcOptions::sweep()).unwrap();
+        // Cycle a+1, the writer still running (a yielding cycle would give up).
+        let r = repo.gc(&GcOptions { yield_to_porcelain: false, ..GcOptions::sweep() }).unwrap();
+        assert!(!r.abandoned);
         go_tx.send(()).unwrap();
         let head = writer.lock().take().unwrap().join().unwrap();
         *repo.inner.test_hook.lock() = None;

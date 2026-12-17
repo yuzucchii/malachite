@@ -1,6 +1,9 @@
-# mlc-vcs garbage collection: implementation plan
+# mlc-vcs garbage collection: plan and implementation
 
-Status: **approved, being implemented** (drafted by poison-ivy on mlc-vcs branch `agent/poison-ivy-18q4`; imported into git 2026-12-17). Source: the "garbage collection" post in the features forum.
+Status: **implemented** (M0–M5 and M4b; constraints of §0 in force). Drafted by poison-ivy (mlc-vcs branch
+`agent/poison-ivy-18q4`), approved by the owner on 2026-12-17 (DECISIONS 41–43). Source: the "garbage collection"
+post in the features forum. The design sections keep the plan's text. *Implementation notes* record what was built
+and where it departs from the plan.
 
 The proposed model is *concurrent generational mark–sweep–repack over a flat Merkle DAG*. This
 plan keeps that model and maps each part onto what `mlc-vcs` actually is today. Where the
@@ -9,7 +12,46 @@ mechanism.
 
 ---
 
-## 1. What exists today (and why there is no garbage yet)
+## 0. Constraints (hard, above everything else in this plan)
+
+These come from the owner (adopted 2026-12-17, DECISIONS 41–43). **Users touch only porcelain. They never change plumbing by hand.**
+Plumbing means the object store, segments, the op log, `refs.json`, workspace dirstate, the cruft
+area and the GC itself. (The "index" in this plan is the *object index* and the *workspace dirstate*.
+It never means the code index, `mlc-index`.)
+
+1. **No user-reachable plumbing.** No CLI command, UI action or protocol request reads, edits, deletes
+   or addresses segments, the op log, the object index, refs, dirstate or cruft.
+2. **GC is automatic.** It runs inside the daemon, with no user command, flag or setting. Every
+   value in `GcOptions` is an internal default, and `Repo::gc` is a library API used only by the daemon and tests.
+3. **Plumbing words never reach the user.** "epoch", "segment", "pack", "cruft", "unreachable",
+   "mark", "sweep", "refs", "gc"/"garbage", "object", "blob" and "tree" must not appear in CLI help or
+   output, in UI strings, or in error messages a human sees. Logs (`tracing`) may use them.
+4. **GC never fails or blocks a porcelain operation.**
+   - GC errors are logged. The cycle is abandoned, and it is retried later with exponential backoff.
+   - The finalize gate (§2.5) is the only point where GC and writers contend. It is held for at
+     most `GATE_BUDGET` (a few ms). If finalize cannot finish within that budget, it releases the gate,
+     abandons the cycle and retries later. Writers never wait longer than the budget.
+   - The daemon scheduler gives way: if a commit, merge or materialization is in flight, the cycle starts later.
+   - If an old id can't be found because GC collected it, porcelain shows the outcome in user terms
+     ("this change is no longer available"). The error never mentions storage.
+5. **Recovery is porcelain, expressed as intent.** The human-facing features are **"undo my last change on X"**
+   and **"recover the branch I deleted"**. Retention and cruft are the mechanism behind them, and nobody browses them.
+   See §3.1.
+6. **Diagnostics are developer-only.** `fsck` and the dry-run report live in tests and in a separate
+   dev binary (`mlc-vcs-dev`, not installed with `mlc`). They never appear in `mlc` help.
+
+*Status:* all six hold. (2) `Repo::gc` is called by the daemon scheduler (`mlc-daemon/src/gc.rs`) and tests
+only. (4) `GATE_BUDGET` = 5 ms, see the constraint-4 notes in 2.5; the "no longer available" outcome is
+`VcsError::NoLongerAvailable`. (5) §3.1. (6) `crates/mlc-vcs/src/bin/mlc-vcs-dev.rs`.
+
+**Enforcement test.** A test in `mlc-cli/tests` renders the full `mlc --help` tree, every subcommand's
+help, and the serialized names of every `Request` variant. It fails if any of them contain a banned term
+from (3) or a GC-shaped command name. Error-message enforcement: the daemon maps `VcsError` to user
+strings in one function (`vcs_err`), and that function gets a unit test across every variant.
+
+---
+
+## 1. What existed before GC (and why there was no garbage yet)
 
 | Piece | Today | GC relevance |
 |---|---|---|
@@ -70,7 +112,7 @@ What we drop from the proposal, and why:
 | R3 | Workspace `base` and `trash` blobs | `workspaces/*.state`, plus in-memory actor state (actors persist before replying; verify per message) |
 | R4 | Barrier log (2.3) | Writes made during the cycle |
 | R5 | Pins | `Repo::pin(id) -> PinGuard`, for long in-process operations |
-| R6 | External roots (optional) | `GcOptions::extra_roots: Box<dyn Fn() -> Vec<ObjectId>>`, which lets the daemon supply chat-referenced changesets |
+| R6 | External roots (optional) | `GcOptions::extra_roots: Arc<dyn Fn() -> Vec<ObjectId>>`. Unused by the daemon: chat is not a root (Q2) |
 | R7 | Young objects | Everything at or beyond the previous cycle's watermark is kept without being traced (generational) |
 
 Dangling references (for example dirstate hashes that were never stored) are counted as `missing`
@@ -131,7 +173,9 @@ of `grace` from the proposal.
    `condemned = sealed ∧ ¬young ∧ ¬marked`, **removes the condemned ids from the live index** and
    from `cs_cache`, then releases the gate.
    After that point a dedup against a condemned object misses, so the writer writes a fresh copy.
-   Resurrection cannot happen.
+   Resurrection cannot happen. *As built:* under the gate the finalize installs a condemned filter instead,
+   and the ids leave the index after the gate is released, so the hold stays within `GATE_BUDGET`
+   (constraint-4 notes (a) below).
 3. **Pick segments.** Choose sealed segments with `live_bytes / bytes < 0.5`, or that are small enough to merge.
 4. **Repack.** Copy live records into `objects/.gc-tmp-<cycle>-<k>`, with one rayon task per output shard
    (shards are disjoint by source segment), then fsync and rename to `seg-gc-<cycle>-<k>`.
@@ -167,12 +211,13 @@ log keeps distinct ids only (per-shard hash set, append-only between drains), so
 of distinct old objects that were touched. A dry run reads it without draining. In M1 nothing drains it,
 because only the M3 finalize may.
 (c) **`gc_gate` lives in the store** (`GcHooks`, shared with `Refs`), striped 16 ways (a writer takes its
-thread's stripe; finalize takes all of them). Dedup hits re-check the index under the gate. If the object
-was removed meanwhile, the writer stores a fresh copy. `Refs::create`/`cas` log the new head before
+thread's stripe; finalize takes all of them). Dedup hits re-check the index (and, first, the condemned filter, see the constraint-4 notes) under the gate. If the object
+was removed or condemned meanwhile, the writer stores a fresh copy. `Refs::create`/`cas` log the new head before
 appending, new records are logged while active, and `Repo::pin` logs while active. The per-repo
 single-flight and pins moved into `repo::Inner::gc`, replacing M0's side table.
 (d) **Callers that reference an id they did not just write** call `touch` (registers it like a dedup hit, or
-`NotFound` if it is gone): `Repo::resolve` (hex ids), `reset_branch`, `merge_changeset`.
+`NoLongerAvailable` at the `Repo` level if it is gone; `NotFound` from `resolve`, see §3.1): `Repo::resolve`
+(hex ids), `reset_branch`, `merge_changeset`, `create_branch`, `undo`, `recover_branch`.
 `load_changeset` drops its cache insert if the store no longer has the id. `Repo::purge_cached_changesets`
 is the finalize-side purge.
 (e) **Sealed.** `seal_generation` closes (and fsyncs) every pooled writer. A writer that was checked out at
@@ -314,7 +359,7 @@ first written with shared atomic counters and cost about 64 ms; with per-word ac
 *Review notes (adversarial review of M0–M5; each item has a test that failed before the fix).*
 (a) **Writes spanning two cycles lost objects.** The barrier log is drained at a sweep's finalize, and pooled
 writers are sealed by the next cycle. A multi-step write that outlived two cycles could therefore have
-an object condemned before it published it. Examples: `import_dir` storing blobs while two manual sweeps
+an object condemned before it published it. Examples: `import_dir` storing blobs while two sweeps
 run back to back, or a dedup hit on old garbage logged during cycle N and then left to cycle N+1. Fix, in two
 parts. (1) `GcState::carry`: the ids drained at a finalize are marked again by the next cycle. (2)
 `ObjectStore::write_ticket()`: an RAII ticket that records the generation the write started in. It is taken
@@ -327,7 +372,7 @@ a_dedup_hit_during_a_cycle_survives_the_next_one}` (they use a `cfg(test)` hook 
 (b) **`undo` and `create_branch` published untouched ids.** `undo` CASes to a target read from the op log,
 and compaction can drop that entry (and the root it was) before the CAS. `create_branch` copies another
 branch's head, which may move or go away meanwhile. Both now `touch_changeset` the target first, which logs
-it and refuses an id the store no longer holds (`NotFound`). Test:
+it and refuses an id the store no longer holds (now `NoLongerAvailable`; `undo` reports `NothingToUndo`). Test:
 `gc::tests::undo_and_branching_refuse_collected_targets`.
 (c) **Retire: rename first, then tombstone.** Previously the slot was tombstoned before the rename into
 `cruft/`, and a failed rename only logged a warning. Later checkpoints then omitted the slot, so the next open
@@ -347,10 +392,79 @@ the same load (stubbed out vs present): 1M blobs 545k/s vs 550–568k/s; dedup h
 data 26M/s vs 26M/s; session puts 695–700k/s vs 700–718k/s. The pre-review baseline taken earlier on a
 less loaded machine was 587k / 52.7M / 29.0M / 740k. Checkpoint 14–16 ms, unchanged with the fsync on this SSD.
 
+*Constraint 4 notes (finalize budget, porcelain yield; `gc/mod.rs::mark_cycle`, `gc/barrier.rs`).*
+(a) **The exclusive hold no longer grows with the number of condemned objects.** Step 2 used to remove every
+condemned id from the index under the gate (O(condemned): ~100k DashMap removals for a deleted large branch).
+Now the candidates (`sealed ∧ ¬young ∧ ¬marked`) and a `HashSet` of their ids are computed *before* the gate,
+right after one more lock-free pass over the barrier log. Under the gate the finalize marks only what was logged
+in the last moments plus the pins; if the mark count changed, it drops newly marked candidates. A sweep then
+**installs the condemned filter** (an `Arc` swap) and **takes** the log: each of the 64 shards' id vector and
+hash set is `mem::take`n and its epoch bumped, O(shards) whatever the log holds. After the gate is released the
+taken shards are concatenated into the new `carry` and the old carry and hash sets are freed (O(entries): the log
+keeps everything since the last successful sweep, ~3 ms for 1M entries, and an abandoned cycle keeps it all).
+Then the condemned ids leave the index and `cs_cache`, the filter is removed, and only then is the barrier
+deactivated. `install_condemned` returns a `FilterGuard` that removes the filter on drop, so a panic cannot
+leave it on.
+While the filter is installed, `log_hit` (every dedup hit and `touch` during a cycle) checks it **before** the
+index and misses on a condemned id, so the writer stores a fresh copy. `index.insert` overwrites the entry, and
+`remove_condemned(id, old_loc)` leaves a moved entry alone. The filter is cleared only after the removals, so a
+cleared filter means the index is exact. Measured (debug, 50k condemned, 2M ids in the barrier log): gate held
+≤ 21 µs, where handling the log under it would take 5–8 ms; a writer hammering dedup hits on old data waited at
+most a few ms (scheduling).
+(b) **Budget.** `GcOptions::gate_budget` (default `gc::GATE_BUDGET` = 5 ms) bounds each finalize attempt, from
+the gate request to its release. The stripes are taken with `try_write_until(deadline)`; writers queue behind a
+pending exclusive request, so they wait at most until the deadline. If the gate cannot be taken in time, or the
+work under it ran past the budget, the attempt releases the gate before installing anything. Nothing has
+changed at that point: the marks only grew and the log was only read. A new attempt follows (after 1, 2, 4 ms;
+`FINALIZE_ATTEMPTS` = 4, so a preempted attempt does not cost the cycle). After the last attempt the cycle is
+**abandoned**: `Ok(GcReport { abandoned: true, .. })`, nothing condemned, repacked or deleted, the barrier
+log and `carry` kept. The previous cycle's incremental seed (`prev`) is put back, since nothing moved, so the
+retry is seeded again instead of marking from scratch (a failed cycle, `Err`, still drops it). A sweep's op-log compaction and new watermark stand. A cycle
+that condemns nothing is already a valid outcome (the write-ticket rule produces one), so every crash-ordering
+and generation argument above holds unchanged. `gc_candidates` (diagnostics) retries up to 8 times.
+(c) **Porcelain yield.** `Repo::porcelain_busy()` counts in-flight porcelain operations (an `AtomicUsize` in
+`repo::Inner`, RAII `PorcelainGuard`, nesting allowed). Counted: `commit_files`, `import_dir`,
+`merge_changeset` (so `merge`, `sync_from`), `export_git`, `write_tree_to` (checkouts and their caches), and
+in the workspace actor `commit`, `delete_file`, `restore`, `materialize` and `transition_from` (checkout of a
+new base). The daemon scheduler does not start a cycle while it is set. `Repo::gc` also returns an abandoned
+report at once if it is set when the cycle starts (before compaction), unless `GcOptions::yield_to_porcelain`
+is false. Tests that race GC against writers on purpose turn it off.
+(d) **Tests.** `gc::tests::{a_finalize_over_its_budget_abandons_the_cycle_cleanly` (budget 0: abandoned after
+`FINALIZE_ATTEMPTS`, a dedup hit's log entry survives, fsck clean, the next cycle collects), `a_slow_finalize_attempt_is_retried`,
+`writers_wait_at_most_the_gate_budget` (50k condemned and 2M ids in the barrier log: max hold ≤ budget + 2 ms and
+below half of what handling the log costs, max writer wait ≤ budget + 50 ms scheduling slack),
+`the_condemned_filter_turns_dedup_hits_into_fresh_copies`, `a_cycle_yields_to_porcelain_in_flight`,
+`an_abandoned_cycle_keeps_the_incremental_seed}` and `barrier::tests::the_condemned_filter_is_removed_even_on_unwind`.
+
+*Second review notes (adversarial review of the constraint-4 and recovery work; a 2,700-cycle stress run
+against 6 writers found no data loss).* (a) **Log work under the gate.** The budget was checked before the
+drain, so a writer could wait budget + O(log). Now only the O(shards) take happens after the check (constraint
+4 notes (a)); `writers_wait_at_most_the_gate_budget` fails with the drain under the gate. (b) **Panic in
+`deleted_branches`.** The owner fallback re-read the op log for the branch and sliced `[1..]`; a compaction in
+between could empty it (panic), and a recreated branch could give the wrong owner. Now one read,
+`Refs::entries_per_branch` (snapshots expanded per branch), and the fallback looks only at entries older than
+the `delete` in that listing. Test: `tests/repo.rs::a_legacy_delete_without_owner_takes_it_from_the_older_entries`.
+(c) **Error kinds.** `resolve` returned `NoLongerAvailable` for any well-formed id it does not hold, including
+ids that never existed; it now returns `NotFound("revision …")`. `load_changeset` mapped every `NotFound`
+from the store to `NoLongerAvailable`, including an index entry pointing into a retired or missing segment;
+now only "not in the index" is `NoLongerAvailable`, and an indexed id that stays unreadable (after one retry,
+for a concurrent repack) is `Corrupt`. Test: `tests/repo.rs::an_indexed_changeset_in_a_missing_segment_is_corrupt`.
+(d) **Filter by RAII** (`FilterGuard`, above). (e) **Touch → publish without a ticket.** `create_branch`,
+`reset_branch`, `undo` and `recover_branch` touched their target and published it without a write ticket, so a
+thread stalled across two sweeps could publish a condemned head. All four now hold `store.write_ticket()` from
+before the touch until after the publish. Test: `gc::sweep::tests::a_branch_publish_spanning_sweeps_keeps_its_head`
+(a hook runs three sweeps with op-log retention 0 between touch and publish, for reset, create from an id and
+recover; it fails without the ticket in each). (f) **Liveness.** An abandoned cycle keeps the incremental
+seed (constraint 4 notes (b)). (g) **Not fixed: the filter is by id, not location.** While the filter is
+installed, a dedup hit on a condemned id misses even if a writer already stored a fresh copy of it in this
+window, so further writers may store more fresh copies of the same object. The removal skips every moved entry
+and the extra copies are ordinary young garbage for the next sweep; the window is the time the removals take
+after the gate. Negligible, left as is.
+
 ### 2.6 Op-log retention (prerequisite for collecting history)
 
 - `RepoOptions::oplog_retention` defaults to 30 days, with a floor of the last K = 50 entries per
-  branch (open question Q1).
+  branch (Q1, confirmed).
 - Compaction runs under the op-log mutex. It writes a new op log whose **first line is a `snapshot`
   record** holding every branch's `(head, owner)`, followed by the retained entries with their
   `seq` preserved. It then fsyncs, atomically renames the file, and calls `persist()` with the new offset.
@@ -374,37 +488,92 @@ less loaded machine was 587k / 52.7M / 29.0M / 740k. Checkpoint 14–16 ms, unch
 
 ## 3. API surface
 
+Everything in this block is **library-internal plumbing** (constraint 2). It is called only by the
+daemon scheduler, tests and the developer tool, and no protocol request reaches it.
+
 ```rust
-// mlc-vcs
-pub struct GcOptions { dry_run: bool, aggressive: bool /* ignore live-ratio threshold */,
-                       oplog_retention: Duration, cruft_ttl: Duration, extra_roots: Option<..> }
-pub struct GcReport  { cycle: u64, objects: u64, marked: u64, condemned: u64, missing: u64,
-                       segments_in: u32, segments_out: u32, bytes_freed: u64, cruft_bytes: u64,
-                       mark_ms: u64, total_ms: u64 }
+// mlc-vcs (gc/mod.rs)
+pub const DEFAULT_CRUFT_TTL: Duration;   // 24 h
+pub const GATE_BUDGET: Duration;         // 5 ms
+pub struct GcOptions { dry_run: bool /* default true */, aggressive: bool, oplog_retention: Option<Duration>,
+                       cruft_ttl: Duration, extra_roots: Option<ExtraRoots>, now: Option<SystemTime>,
+                       gate_budget: Duration, yield_to_porcelain: bool /* default true */ }
+// GcOptions::sweep() = a real cycle. GcReport lives in mlc-protocol (only reaches tracing logs):
+pub struct GcReport  { cycle, dry_run, objects, marked, condemned, missing, segments_in, segments_out,
+                       bytes_freed, cruft_bytes, oplog_compacted, checkout_bytes_freed, mark_ms, total_ms,
+                       abandoned: bool }
 impl Repo {
-    pub fn gc(&self, opts: &GcOptions) -> Result<GcReport>;  // blocking, single-flight (Mutex)
-    pub fn fsck(&self) -> Result<FsckReport>;                // mark from roots, verify every reachable object
+    pub fn gc(&self, opts: &GcOptions) -> Result<GcReport>;        // blocking, single-flight; never blocks porcelain
+    pub fn gc_candidates(&self, opts: &GcOptions) -> Result<Vec<ObjectId>>;
+    pub fn gc_recover(&self, id: ObjectId) -> Result<usize>;       // from cruft (dev tool only)
+    pub fn fsck(&self) -> Result<FsckReport>;                      // mark from roots, verify every reachable object
     pub fn pin(&self, id: ObjectId) -> PinGuard;
+    pub fn porcelain_busy(&self) -> bool;                          // the scheduler waits while true
+    pub fn compact_oplog(&self, now) / compact_oplog_with(..) / oplog_roots();
 }
 ```
 
-The protocol, daemon and CLI touch shared code, so this will be announced before landing:
-`Request::VcsGc { category, dry_run, aggressive }` → `Response::VcsGc(GcReport)` and `mlc vcs gc [--dry-run] [--aggressive]`.
-A daemon task runs GC per category when it is idle and `objects_since_gc > 50k`, or `segments > 64`,
-or every 6 h.
+**There is no GC request, CLI command or setting.** The daemon task (`mlc-daemon/src/gc.rs`) runs a cycle per
+category when its agents are idle, `porcelain_busy()` is false, and the store has grown by more than 50k
+objects, holds more than 64 segments, or was last collected 6 h ago. It backs off exponentially after errors,
+and retries an abandoned cycle at its next tick (constraint 4). `GcReport` only goes to `tracing` logs.
+
+**Developer tool** (constraint 6): `cargo run -p mlc-vcs --bin mlc-vcs-dev -- <cmd> <repo-dir>`, where `<cmd>` is
+`fsck`, `report [--aggressive]` (dry run), `candidates`, or `recover-object <hex>` (`gc_recover`). It is not part of
+`mlc` and not installed with it. It takes the data dir's `mlcd.lock` for its whole run and refuses to start
+while mlcd holds it. Without a lock file it only warns.
+
+### 3.1 Porcelain recovery (approved and implemented)
+
+| Intent | Request → response | CLI | Backed by |
+|---|---|---|---|
+| Undo the last change on a branch | `VcsUndo { category, branch: Option<String> }` → `Response::Undone { head: ChangesetInfo }` | `mlc vcs undo <project> [branch]` (default `main`) | `Repo::undo` |
+| See recently deleted branches | `DeletedBranches { category }` → `Response::DeletedBranches(Vec<DeletedBranch>)` | `mlc vcs deleted <project>` | `Repo::deleted_branches` |
+| Recover a deleted branch | `RecoverBranch { category, name }` → `Response::BranchRecovered(BranchInfo)` | `mlc vcs recover <project> <branch>` | `Repo::recover_branch` |
+
+`DeletedBranch { name, deleted_ms, owner: Option<AgentId>, last_change: Option<ChangesetInfo> }` (mlc-protocol).
+The wording speaks only of changes and branches. Errors (`VcsError`, mapped to user strings by the daemon's `vcs_err`):
+- `NothingToUndo(branch)`: "nothing more to undo on X". Returned at the branch's creation, at a deletion, at the
+  compaction snapshot, or when the target was collected between reading the op log and the CAS.
+- `NotRecoverable(name)`: "X can no longer be recovered". Returned when no `delete` of the name is left in the
+  retained op log, or its last change is no longer stored. `BranchExists` if the name is taken again.
+- `NoLongerAvailable(id)`: "this change is no longer available". Returned by `load_changeset` (and so
+  `changeset`, `diff`, `tree_of`, `read_file`, `log_from`) for a changeset the store's index does not hold,
+  and by the barrier `touch` in `reset_branch`, `merge_changeset` and `create_branch`. `is_not_found()` is true
+  for it. An indexed changeset whose segment is gone is `Corrupt` (storage damage, not collection).
+- `resolve` returns `NotFound("revision …")` for a well-formed 64-hex id the store does not hold: it may have
+  been collected, but it may as well never have existed, and nothing cheap tells the two apart.
+
+*Implementation notes (M4b, `repo.rs`).* (a) `deleted_branches` reads the op log newest first. The first entry of
+each branch decides: a `delete` of a branch that does not exist now is listed, and `deleted_ms` is the entry's
+time. `last_change` is `changeset(entry.old)` (`None` for an empty branch). A branch whose last change is no
+longer stored is **left out** with a warning, because it could not be recovered. While its `delete` entry is
+retained that cannot happen, since the entry is a root (R2). Snapshot records are skipped: a branch
+present only in the snapshot is live. (b) `Refs::delete` now records the branch owner in the `delete` entry (replay
+ignores it). For older entries the owner comes from the branch's newest `create`/snapshot entry older than the
+`delete`, in the same single read of the op log (`Refs::entries_per_branch`). (c)
+`recover_branch` recreates the branch at `delete.old` through `Refs::create` (an op-log `create`, "recover
+deleted branch"). Before publishing it `touch`es and loads the head, the same GC barrier as `undo` and
+`create_branch`: compaction may drop the `delete` entry between the read and the create. It holds a write
+ticket from before the touch until the create (as do `create_branch`, `reset_branch` and `undo`): nothing is
+stored, but a stall across two sweeps must not publish a condemned head. (d) Deleted *files* inside a workspace are already recoverable through the
+workspace `restore` (trash), and GC keeps trash alive as a root (R3). Test:
+`tests/repo.rs::deleted_branches_can_be_listed_and_recovered_within_the_window`, plus
+`gc::tests::a_deleted_branch_whose_last_change_is_gone_is_not_recoverable`.
 
 ---
 
-## 4. Milestones (each one lands green and on its own)
+## 4. Milestones (all landed)
 
-| M | Scope | Risk |
+| M | Scope | Status |
 |---|---|---|
-| **M0** | Snapshot, parallel mark, `fsck`, `gc --dry-run` report. No deletion. | Low. Gives us a correctness oracle before anything is deleted. |
-| **M1** | Store groundwork: stable segment slots and tombstones, sealed/watermark, ckpt v2, `get()` retry, barrier hooks (put, dedup hit, cas), `gc_gate`, `cs_cache` purge. | Medium. Touches hot paths; bench `tests/stress.rs` before and after. |
-| **M2** | Op-log compaction with a `snapshot` record, retention options, `undo` boundary. | Medium. Refs replay correctness. |
-| **M3** | Finalize, sweep, repack, cruft, expiry, with crash ordering as in 2.5. | High. Fault-injection tests. |
-| **M4** | Daemon scheduler, RPC, CLI, metrics in UI/logs. | Low |
-| **M5** | Performance: persisted CSR edge sidecar per sealed segment (a commit-graph analogue), so each cycle decodes only new segments. Incremental mark. | Only if M0 numbers call for it. Landed (Q4); notes in 2.5. |
+| **M0** | Snapshot, parallel mark, `fsck`, dry-run report (tests and `mlc-vcs-dev`). Banned-term enforcement test (mlc-cli). | Landed; notes in 2.2 |
+| **M1** | Store groundwork: stable segment slots and tombstones, sealed/watermark, ckpt v2, `get()` retry, barrier hooks (put, dedup hit, cas), `gc_gate`, `cs_cache` purge. | Landed; notes in 2.5 |
+| **M2** | Op-log compaction with a `snapshot` record, retention options, `undo` boundary. | Landed; notes in 2.6 |
+| **M3** | Finalize, sweep, repack, cruft, expiry, with crash ordering as in 2.5. | Landed; notes in 2.5 |
+| **M4** | Daemon scheduler only: idle and porcelain detection, backoff, log metrics. **No GC RPC or CLI command.** Finalize gate budget. | Landed (mlc-daemon `gc.rs`); constraint-4 notes in 2.5 |
+| **M4b** | Porcelain `undo`, `deleted` and `recover` (§3.1). | Landed |
+| **M5** | Persisted CSR edge sidecar per sealed segment, incremental mark. | Landed (Q4); notes in 2.5 |
 
 ### Tests
 - Unit: bitset and frontier mark on synthetic DAGs (diamonds, deep chains, shared subtrees); ckpt v1 → v2 load.
@@ -414,21 +583,27 @@ or every 6 h.
 - **Concurrency**: the existing 64 actors × 200 commits test with `gc()` looping in parallel, then `fsck` on every head.
 - **Crash injection**: a `cfg(test)` fault hook after each of steps 4–8 in 2.5, then reopen, `fsck`, and check that no live object is lost.
 - Property test: random op sequences (commit, merge, delete, undo, reset, gc), with `fsck` after each gc.
+- **Constraint 4**: see the constraint-4 notes (d) in 2.5. **Porcelain recovery**: see §3.1.
 
 ---
 
 ## 5. Resolved questions (owner, 2026-12-17)
 
-- **Q1 → 30 days + the last 50 entries per branch.** `RepoOptions::oplog_retention = 30d`, `oplog_keep_per_branch = 50`.
-- **Q2 → chat is not a root.** GC stays independent of mlc-store. Old commit cards show "collected" when
-  `Diff` answers `NotFound`. `GcOptions::extra_roots` remains as an optional hook but the daemon does not use it.
-- **Q3 → cruft TTL 24 h, and build `gc --recover <id>` in M3.** `Repo::gc_recover(id)` scans `objects/cruft/*`
-  for the record and re-appends it through a normal `WriteSession` (so it becomes live and indexed again).
-  Implemented as `gc::DEFAULT_CRUFT_TTL` and `Repo::gc_recover(id) -> Result<usize>` (see the M3 notes in 2.5 (h)).
-- **Q4 → large scale: build M5 now.** Persisted CSR edge sidecar per sealed segment and incremental mark.
+All of these are internal defaults, not user settings.
+
+- **Q1 → 30 days + the last 50 entries per branch.** `RepoOptions::oplog_retention = 30d`,
+  `oplog_keep_per_branch = 50` (live branches only, M2 note (b)). This is how far undo goes back and how long a
+  deleted branch can be recovered.
+- **Q2 → chat is not a root.** GC stays independent of mlc-store. An old commit card whose change was collected
+  says "this change is no longer available" (`VcsError::NoLongerAvailable`). `GcOptions::extra_roots` (R6)
+  remains as an optional hook, but the daemon does not use it.
+- **Q3 → cruft TTL 24 h** (`gc::DEFAULT_CRUFT_TTL`). Cruft is only an internal crash and bug safety net. Recovery from
+  it (`Repo::gc_recover`, M3 note (h)) is reachable only from `mlc-vcs-dev recover-object`.
+- **Q4 → large scale: M5 built.** Edge sidecars and incremental mark (M5 notes in 2.5).
+- **Q5 → leave existing porcelain as it is.** `Response::Exported { git_ref }` keeps showing
+  `refs/heads/malachite/<branch>`, because export is the deliberate handoff to git. `mlc vcs diff <rev>` keeps accepting
+  hex changeset ids. A collected one answers "this change is no longer available".
 - Also in scope (resource discipline): GC releases `checkouts/<cs>` caches that no workspace references and
-  that are older than one cycle (`GcReport::checkout_bytes_freed`).
-- Protocol (landed in the contract pass): `Request::VcsGc { category, dry_run, aggressive }` → `Response::Gc(GcReport)`,
-  `Request::VcsGcRecover { category, id }` → `Ok`, `Request::VcsFsck { category }` → `Response::Fsck(FsckReport)`,
-  `Event::GcFinished { category, report }`. CLI: `mlc vcs gc [--dry-run] [--aggressive]`, `mlc vcs gc --recover <id>`,
-  `mlc vcs fsck`.
+  that are older than one cycle (`GcReport::checkout_bytes_freed`, M3 note (i)).
+- **Superseded:** the M3–M4 `VcsGc`/`VcsGcRecover`/`VcsFsck` requests, `Event::GcFinished` and `mlc vcs gc|fsck`
+  were removed when §0 was adopted (DECISIONS 41).

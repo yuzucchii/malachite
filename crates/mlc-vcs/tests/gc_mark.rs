@@ -403,7 +403,7 @@ fn dry_run_concurrent_with_writers() {
                 // In-flight commits (put done, CAS not yet) are young, and old
                 // objects they reuse are reached through the barrier: nothing
                 // may be condemned (M0 could not promise this) or missing.
-                let r = repo.gc(&GcOptions::dry_run()).unwrap();
+                let r = repo.gc(&GcOptions { yield_to_porcelain: false, ..GcOptions::dry_run() }).unwrap();
                 assert_eq!((r.missing, r.condemned), (0, 0));
                 assert!(r.marked <= r.objects);
             }

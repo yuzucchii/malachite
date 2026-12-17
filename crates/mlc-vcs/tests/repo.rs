@@ -190,3 +190,135 @@ fn merge_dir_vs_file_and_criss_cross_bases() {
     let base = repo.merge_base(&repo.head("b").unwrap(), &out.head).unwrap();
     assert_eq!(base, repo.head("b").unwrap());
 }
+
+/// Porcelain recovery (VCS_GC_PLAN §3.1): undo, list deleted branches,
+/// recover one; outside the history window the answers are porcelain errors.
+/// A `delete` written before op log entries carried the owner: the owner
+/// comes from the branch's `create` or, once compacted, its snapshot state,
+/// taken from the same listing (one read of the op log).
+#[test]
+fn a_legacy_delete_without_owner_takes_it_from_the_older_entries() {
+    use std::time::{Duration, SystemTime};
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("vcs");
+    let repo = Repo::open_with(&dir, RepoOptions { fsync: false, ..Default::default() }).unwrap();
+    repo.create_empty_branch("main", None).unwrap();
+    repo.commit_files("main", &files(&[("a.txt", Some("a\n"))]), Author::Human, "a").unwrap();
+    let (old_owner, new_owner) = (AgentId::new(), AgentId::new());
+    repo.create_branch("agent/snap", "main", Some(old_owner)).unwrap();
+    repo.commit_files("agent/snap", &files(&[("s.txt", Some("s\n"))]), Author::Human, "s").unwrap();
+    // Everything so far collapses into the snapshot record.
+    let later = SystemTime::now() + Duration::from_secs(86_400);
+    assert!(repo.compact_oplog_with(later, Duration::ZERO, 1).unwrap() > 0);
+    repo.create_branch("agent/plain", "main", Some(new_owner)).unwrap();
+    repo.delete_branch("agent/plain").unwrap();
+    repo.delete_branch("agent/snap").unwrap();
+    // Strip the owner from both `delete` entries, as an older daemon wrote them.
+    let oplog = dir.join("oplog");
+    let text = fs::read_to_string(&oplog).unwrap();
+    let rewritten: Vec<String> = text
+        .lines()
+        .map(|l| {
+            let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+            if v["op"] == "delete" {
+                v.as_object_mut().unwrap().remove("owner");
+            }
+            v.to_string()
+        })
+        .collect();
+    fs::write(&oplog, rewritten.join("\n") + "\n").unwrap();
+    assert!(repo.oplog(None, 0).unwrap().iter().filter(|e| e.op == "delete").all(|e| e.owner.is_none()));
+    let deleted = repo.deleted_branches().unwrap();
+    let owners: Vec<(&str, Option<AgentId>)> = deleted.iter().map(|d| (d.name.as_str(), d.owner)).collect();
+    assert_eq!(owners, [("agent/snap", Some(old_owner)), ("agent/plain", Some(new_owner))]);
+    assert_eq!(repo.recover_branch("agent/snap").unwrap().owner, Some(old_owner));
+}
+
+#[test]
+fn deleted_branches_can_be_listed_and_recovered_within_the_window() {
+    use std::time::{Duration, SystemTime};
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repo::open_with(t.path().join("vcs"), RepoOptions { fsync: false, ..Default::default() }).unwrap();
+    repo.create_empty_branch("main", None).unwrap();
+    assert!(matches!(repo.undo("main"), Err(VcsError::NothingToUndo(ref b)) if b == "main"));
+    repo.commit_files("main", &files(&[("a.txt", Some("a\n"))]), Author::Human, "a").unwrap();
+    let owner = AgentId::new();
+    repo.create_branch("agent/a", "main", Some(owner)).unwrap();
+    let a_head = repo.commit_files("agent/a", &files(&[("b.txt", Some("b\n"))]), Author::Human, "b").unwrap().id;
+    repo.delete_branch("agent/a").unwrap();
+    repo.create_empty_branch("agent/empty", None).unwrap();
+    repo.delete_branch("agent/empty").unwrap();
+    // Deleted, then recreated: not offered.
+    repo.create_empty_branch("agent/back", None).unwrap();
+    repo.delete_branch("agent/back").unwrap();
+    repo.create_empty_branch("agent/back", None).unwrap();
+
+    let deleted = repo.deleted_branches().unwrap();
+    let names: Vec<&str> = deleted.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(names, ["agent/empty", "agent/a"], "newest deletion first");
+    assert_eq!(deleted[0].last_change, None);
+    let a = &deleted[1];
+    assert_eq!(a.owner, Some(owner));
+    assert_eq!(a.last_change.as_ref().unwrap().id, a_head);
+    assert!(a.deleted_ms > 0);
+
+    let info = repo.recover_branch("agent/a").unwrap();
+    assert_eq!((info.head, info.owner), (a_head, Some(owner)));
+    assert_eq!(repo.branch("agent/a").unwrap().head, a_head);
+    assert_eq!(repo.read_file(&a_head, "b.txt").unwrap(), b"b\n");
+    assert_eq!(repo.oplog(Some("agent/a"), 1).unwrap()[0].op, "create");
+    assert_eq!(repo.deleted_branches().unwrap().len(), 1);
+    assert!(matches!(repo.recover_branch("agent/a"), Err(VcsError::BranchExists(_))));
+    assert!(matches!(repo.recover_branch("main"), Err(VcsError::BranchExists(_))));
+    assert!(matches!(repo.recover_branch("never"), Err(VcsError::NotRecoverable(ref n)) if n == "never"));
+    assert_eq!(repo.recover_branch("agent/empty").unwrap().head, ChangesetId::NULL);
+
+    // Deleted again and aged out of the window: gone for good.
+    repo.delete_branch("agent/a").unwrap();
+    let later = SystemTime::now() + Duration::from_secs(40 * 86_400);
+    assert!(repo.compact_oplog_with(later, Duration::from_secs(30 * 86_400), 50).unwrap() > 0);
+    assert!(repo.deleted_branches().unwrap().is_empty());
+    assert!(matches!(repo.recover_branch("agent/a"), Err(VcsError::NotRecoverable(_))));
+    // Once collected, the old change is "no longer available" (not a storage error).
+    let dir = repo.dir().to_path_buf();
+    drop(repo);
+    let repo = Repo::open_with(&dir, RepoOptions { fsync: false, ..Default::default() }).unwrap();
+    let r = repo.gc(&mlc_vcs::GcOptions { now: Some(later), ..mlc_vcs::GcOptions::sweep() }).unwrap();
+    assert!(!r.abandoned && r.condemned > 0, "{r:?}");
+    for e in [repo.changeset(&a_head).unwrap_err(), repo.diff(&a_head).unwrap_err()] {
+        assert!(matches!(e, VcsError::NoLongerAvailable(_)), "{e}");
+        assert_eq!(e.to_string(), format!("this change is no longer available ({})", a_head.short()));
+    }
+    // A bare id: collected or never there, `resolve` cannot tell.
+    let e = repo.resolve(&a_head.to_hex()).unwrap_err();
+    assert!(matches!(e, VcsError::NotFound(_)) && e.is_not_found(), "{e}");
+}
+
+/// A changeset the index still lists but whose segment file is gone is
+/// storage damage (`Corrupt`), not a collected change.
+#[test]
+fn an_indexed_changeset_in_a_missing_segment_is_corrupt() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("vcs");
+    let opts = || RepoOptions { fsync: false, ..Default::default() };
+    let repo = Repo::open_with(&dir, opts()).unwrap();
+    repo.create_empty_branch("main", None).unwrap();
+    let head = repo.commit_files("main", &files(&[("a.txt", Some("a\n"))]), Author::Human, "a").unwrap().id;
+    drop(repo);
+    // Fresh open (nothing mapped yet), then the segment files disappear.
+    let repo = Repo::open_with(&dir, opts()).unwrap();
+    let away = t.path().join("away");
+    fs::create_dir_all(&away).unwrap();
+    for f in fs::read_dir(dir.join("objects")).unwrap() {
+        let p = f.unwrap().path();
+        if p.is_file() && p.file_name().unwrap() != "index.ckpt" {
+            fs::rename(&p, away.join(p.file_name().unwrap())).unwrap();
+        }
+    }
+    let e = repo.changeset(&head).unwrap_err();
+    assert!(matches!(e, VcsError::Corrupt(_)), "{e}");
+    // An id the index does not list at all: no longer available.
+    let other = ChangesetId([7; 32]);
+    assert!(matches!(repo.changeset(&other), Err(VcsError::NoLongerAvailable(_))));
+    assert!(matches!(repo.resolve(&other.to_hex()), Err(VcsError::NotFound(_))));
+}

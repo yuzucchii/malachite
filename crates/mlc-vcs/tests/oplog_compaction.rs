@@ -154,7 +154,7 @@ fn undo_stops_at_snapshot() {
     assert_eq!(repo.undo("main").unwrap(), c[8]);
     assert_eq!(repo.undo("main").unwrap(), c[7]);
     let err = repo.undo("main").unwrap_err();
-    assert!(err.to_string().contains("nothing to undo"), "{err}");
+    assert!(matches!(err, mlc_vcs::VcsError::NothingToUndo(ref b) if b == "main"), "{err}");
     assert_eq!(repo.head("main").unwrap(), c[7]);
     // A branch with no retained entries cannot be undone at all.
     repo.create_empty_branch("side", None).unwrap();

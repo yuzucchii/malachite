@@ -40,7 +40,7 @@ use crate::error::{Result, VcsError};
 use crate::id::{ObjectId, ObjectKind};
 use crate::repo::Repo;
 use crate::store::GenView;
-use barrier::LogCursor;
+use barrier::{CondemnedSet, LogCursor};
 use edges::EdgeIndex;
 use incremental::PrevMark;
 use mark::{Marker, Root};
@@ -58,6 +58,17 @@ pub type ExtraRoots = Arc<dyn Fn() -> Vec<ObjectId> + Send + Sync>;
 
 /// Default [`GcOptions::cruft_ttl`]: 24 hours (plan §5 Q3).
 pub const DEFAULT_CRUFT_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Default [`GcOptions::gate_budget`]: the longest a cycle holds `gc_gate`
+/// exclusively, i.e. the longest a writer can wait for GC (plan §0
+/// constraint 4). A finalize that cannot finish within it releases the gate
+/// and tries again a few times; then the cycle is abandoned (nothing
+/// deleted, [`GcReport::abandoned`]) and the caller retries later.
+pub const GATE_BUDGET: Duration = Duration::from_millis(5);
+
+/// Finalize attempts within the budget before a cycle is abandoned (a
+/// preempted attempt should not cost a whole cycle). Backoff 1, 2, 4 ms.
+const FINALIZE_ATTEMPTS: u32 = 4;
 
 /// Options of one [`Repo::gc`] cycle.
 #[derive(Clone)]
@@ -78,9 +89,19 @@ pub struct GcOptions {
     /// The clock for op-log retention, cruft expiry and checkout-cache aging
     /// (`None` = now). Tests and tools use it to age data deterministically.
     pub now: Option<SystemTime>,
+    /// Longest exclusive hold of `gc_gate` per finalize attempt (default
+    /// [`GATE_BUDGET`]). `Duration::ZERO` makes every attempt overrun (tests).
+    pub gate_budget: Duration,
+    /// Give up at once ([`GcReport::abandoned`]) if a porcelain operation is
+    /// in flight when the cycle starts ([`Repo::porcelain_busy`]; default
+    /// true). Tests that race GC against writers on purpose turn it off.
+    pub yield_to_porcelain: bool,
     /// Runs between the concurrent mark and the finalize step (race tests).
     #[cfg(test)]
     pub(crate) before_finalize: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Runs under the exclusive gate, before the budget check (tests).
+    #[cfg(test)]
+    pub(crate) in_gate: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Fault injection: called after each sweep step; `true` aborts the
     /// cycle right there (the on-disk state is what a crash would leave).
     #[cfg(test)]
@@ -105,8 +126,12 @@ impl Default for GcOptions {
             cruft_ttl: DEFAULT_CRUFT_TTL,
             extra_roots: None,
             now: None,
+            gate_budget: GATE_BUDGET,
+            yield_to_porcelain: true,
             #[cfg(test)]
             before_finalize: None,
+            #[cfg(test)]
+            in_gate: None,
             #[cfg(test)]
             fault: None,
             #[cfg(test)]
@@ -160,6 +185,8 @@ impl std::fmt::Debug for GcOptions {
             .field("cruft_ttl", &self.cruft_ttl)
             .field("extra_roots", &self.extra_roots.as_ref().map(|_| "<fn>"))
             .field("now", &self.now)
+            .field("gate_budget", &self.gate_budget)
+            .field("yield_to_porcelain", &self.yield_to_porcelain)
             .finish()
     }
 }
@@ -314,6 +341,18 @@ impl CycleMark {
     }
 }
 
+/// The report of a cycle that gave up without changing anything.
+pub(crate) fn abandoned(cycle: u64, dry_run: bool, oplog_compacted: u64, t: Instant) -> GcReport {
+    GcReport {
+        cycle,
+        dry_run,
+        oplog_compacted,
+        total_ms: t.elapsed().as_millis() as u64,
+        abandoned: true,
+        ..Default::default()
+    }
+}
+
 fn as_roots(ids: impl IntoIterator<Item = ObjectId>) -> Vec<Root> {
     ids.into_iter().map(|id| Root { id, kind: None }).collect()
 }
@@ -324,19 +363,30 @@ fn as_roots(ids: impl IntoIterator<Item = ObjectId>) -> Vec<Root> {
 /// 1. Activate the barrier, snapshot the index, collect roots (snapshot
 ///    first: see `roots`), mark concurrently with writers; kept objects
 ///    (young, unsealed) are traced too.
-/// 2. Mark the barrier log (R4) without the gate, then **finalize** under the
-///    exclusive `gc_gate`: mark what was logged meanwhile plus the pins to a
-///    fixpoint and compute `condemned = sealed ∧ ¬young ∧ ¬marked`. A sweep
-///    then removes the condemned ids from the index and the changeset cache
-///    and drains the log before releasing the gate: a later dedup hit misses
-///    and writes a fresh copy. A dry run only reads the log (its entries must
-///    still protect the next real cycle).
+/// 2. Mark the barrier log (R4) without the gate and compute the candidates
+///    (`sealed ∧ ¬young ∧ ¬marked`), then **finalize** under the exclusive
+///    `gc_gate`, within [`GcOptions::gate_budget`]: mark what was logged
+///    meanwhile plus the pins to a fixpoint, drop newly marked candidates. A
+///    sweep then installs the condemned filter (O(1): a dedup hit or `touch`
+///    on a condemned id misses from now on and the writer stores a fresh
+///    copy) and takes the log (O(shards)) before releasing the gate. Only
+///    then, outside the gate, is the taken log turned into the next carry and
+///    do the condemned ids leave the index and the changeset cache; the
+///    filter is removed afterwards. A dry run only reads the log (its
+///    entries must still protect the next real cycle).
+///
+/// If an attempt cannot take the gate or finish by the budget, it releases
+/// the gate having changed nothing (marks only grow; the log was only read)
+/// and is retried; after [`FINALIZE_ATTEMPTS`] the cycle is abandoned:
+/// `Ok(None)`, nothing condemned, the barrier log kept for the next cycle,
+/// and the previous cycle's incremental seed put back.
 ///
 /// Fails, keeping everything, if a reachable object cannot be read.
-fn mark_cycle(repo: &Repo, opts: &GcOptions, view: &GenView, sweep: bool) -> Result<CycleMark> {
+fn mark_cycle(repo: &Repo, opts: &GcOptions, view: &GenView, sweep: bool) -> Result<Option<CycleMark>> {
     let t = Instant::now();
     let store = repo.store();
-    // Whatever happens below, a failed cycle leaves no previous mark behind.
+    // A failed cycle leaves no previous mark behind; an abandoned one (which
+    // changed nothing) puts it back, so the retry is incremental again.
     let prev = repo.inner.gc.prev.lock().take();
     let hooks = store.gc_hooks().clone();
     let active = hooks.activate();
@@ -347,7 +397,7 @@ fn mark_cycle(repo: &Repo, opts: &GcOptions, view: &GenView, sweep: bool) -> Res
     let roots = roots::collect(repo, Vec::new(), opts.extra_roots.as_deref())?;
     let durable_roots = incremental::root_set(&roots.roots);
     let mut m = Marker::new(store, &snap, false, Some(&edges));
-    let (mode, streak) = seed(&mut m, &snap, prev, &durable_roots, opts, store);
+    let (mode, streak) = seed(&mut m, &snap, prev.as_ref(), &durable_roots, opts, store);
     m.run(&roots.roots);
     #[cfg(test)]
     if mode == MarkMode::Incremental && !opts.no_oracle {
@@ -357,8 +407,7 @@ fn mark_cycle(repo: &Repo, opts: &GcOptions, view: &GenView, sweep: bool) -> Res
     m.run(&as_roots(repo.inner.gc.pinned()));
     m.run_kept();
     let mut cur = LogCursor::default();
-    let logged = hooks.read_since(&mut cur);
-    m.run(&as_roots(logged.iter().copied()));
+    let mut logged = 0usize;
     // Not touched elsewhere: only a cycle (single flight) replaces it.
     let carried = repo.inner.gc.carry.lock().clone();
     m.run(&as_roots(carried.iter().copied()));
@@ -366,53 +415,109 @@ fn mark_cycle(repo: &Repo, opts: &GcOptions, view: &GenView, sweep: bool) -> Res
     if let Some(f) = &opts.before_finalize {
         f();
     }
-    let (out, condemned, late) = {
-        let _gate = hooks.gate_exclusive();
-        let mut late = hooks.read_since(&mut cur);
-        late.extend(repo.inner.gc.pinned());
-        m.run(&as_roots(late.iter().copied()));
-        let out = m.finish();
-        if let Some((id, why)) = out.problems.first() {
-            // We cannot know what an unreadable object references: keep everything.
-            return Err(VcsError::Corrupt(format!(
-                "gc aborted: {} reachable object(s) could not be traced (first: {id}: {why}); run fsck",
-                out.problems.len()
-            )));
+    let cycle = if sweep { view.generation } else { view.generation + 1 };
+    let mut attempt = 0u32;
+    let (mut condemned, late, filter_guard, taken) = loop {
+        attempt += 1;
+        // Catch up outside the gate, so the exclusive part only sees what was
+        // logged in the last moments.
+        let more = hooks.read_since(&mut cur);
+        logged += more.len();
+        m.run(&as_roots(more.iter().copied()));
+        let mut cands: Vec<ObjIdx> =
+            (0..snap.len() as ObjIdx).filter(|&i| !m.bits().get(i) && snap.condemnable(i)).collect();
+        let marked = m.bits().count();
+        let mut filter: Option<CondemnedSet> = sweep.then(|| cands.iter().map(|&i| *snap.id(i)).collect());
+        let deadline = Instant::now() + opts.gate_budget;
+        if let Some(gate) = hooks.try_gate_exclusive_until(deadline) {
+            let mut late = hooks.read_since(&mut cur);
+            late.extend(repo.inner.gc.pinned());
+            m.run(&as_roots(late.iter().copied()));
+            let (n_problems, first) = m.problems();
+            if let Some((id, why)) = first {
+                drop(gate);
+                // We cannot know what an unreadable object references: keep everything.
+                return Err(VcsError::Corrupt(format!(
+                    "gc aborted: {n_problems} reachable object(s) could not be traced (first: {id}: {why}); run fsck"
+                )));
+            }
+            // A multi-step write that started two or more generations ago may
+            // hold unpublished objects that are old by now (stored before the
+            // previous watermark) or whose barrier entries were drained by an
+            // earlier finalize. Nobody knows which: condemn nothing this cycle
+            // (and keep the log). New tickets started under the gate cannot be
+            // that old, and tickets ending meanwhile only make this conservative.
+            let writer = store.oldest_write_ticket().filter(|&g| g + 2 <= cycle);
+            if writer.is_some() {
+                cands.clear();
+                filter = None;
+            } else if m.bits().count() != marked {
+                // The late marks reached candidates (rare): they stay.
+                cands.retain(|&i| {
+                    let keep = !m.bits().get(i);
+                    if !keep && let Some(f) = filter.as_mut() {
+                        f.remove(snap.id(i));
+                    }
+                    keep
+                });
+            }
+            #[cfg(test)]
+            if let Some(f) = &opts.in_gate {
+                f();
+            }
+            if gate.held() < opts.gate_budget {
+                // Only O(1)/O(shards) work from the budget check on: the
+                // writers waiting on the gate must not wait for the log's size.
+                let (mut guard, mut taken) = (None, None);
+                if let Some(g) = writer {
+                    tracing::warn!(
+                        "gc cycle {cycle}: a write started in generation {g} is still in flight; condemning nothing this cycle"
+                    );
+                } else if sweep {
+                    if !cands.is_empty() {
+                        guard = Some(hooks.install_condemned(&gate, Arc::new(filter.take().unwrap_or_default())));
+                    }
+                    // Everything logged so far was marked above; later entries
+                    // belong to the next cycle. The taken ones are marked once
+                    // more by the next cycle (`GcState::carry`), then dropped.
+                    taken = Some(hooks.take(&gate));
+                }
+                drop(gate);
+                break (cands, late.len(), guard, taken);
+            }
+            // Over budget. Nothing changed: the marks only grew and the log
+            // was only read (the next attempt re-reads nothing it marked).
         }
-        // A multi-step write that started two or more generations ago may
-        // hold unpublished objects that are old by now (stored before the
-        // previous watermark) or whose barrier entries were drained by an
-        // earlier finalize. Nobody knows which: condemn nothing this cycle
-        // (and keep the log). New tickets started under the gate cannot be
-        // that old, and tickets ending meanwhile only make this conservative.
-        let cycle = if sweep { view.generation } else { view.generation + 1 };
-        let writer = store.oldest_write_ticket().filter(|&g| g + 2 <= cycle);
-        if let Some(g) = writer {
-            tracing::warn!(
-                "gc cycle {cycle}: a write started in generation {g} is still in flight; condemning nothing this cycle"
+        if attempt >= FINALIZE_ATTEMPTS {
+            tracing::info!(
+                "gc cycle {cycle}: finalize did not fit in its gate budget ({:?}) {attempt} times; cycle abandoned",
+                opts.gate_budget
             );
+            drop(active);
+            *repo.inner.gc.prev.lock() = prev;
+            return Ok(None);
         }
-        let mut condemned: Vec<ObjIdx> = if writer.is_some() {
-            Vec::new()
-        } else {
-            (0..snap.len() as ObjIdx).filter(|&i| !out.bits.get(i) && snap.condemnable(i)).collect()
-        };
-        if sweep && writer.is_none() {
-            // An entry that moved since the snapshot (never expected) stays.
-            condemned.retain(|&i| store.remove_condemned(snap.id(i), &snap.loc[i as usize]));
-            let changesets = condemned
-                .iter()
-                .filter(|&&i| snap.kind(i) == Some(ObjectKind::Changeset))
-                .map(|&i| *snap.id(i));
-            repo.purge_cached_changesets(changesets);
-            // Everything logged so far was marked above; later entries belong
-            // to the next cycle. The drained ones are marked once more by the
-            // next cycle (`GcState::carry`), then dropped.
-            *repo.inner.gc.carry.lock() = hooks.drain();
-        }
-        (out, condemned, late.len())
+        std::thread::sleep(Duration::from_millis(1 << (attempt - 1)));
     };
+    if let Some(taken) = taken {
+        // Outside the gate: concatenating the log and freeing the previous
+        // carry are O(entries).
+        let ids = taken.into_ids();
+        let old = std::mem::replace(&mut *repo.inner.gc.carry.lock(), ids);
+        drop(old);
+    }
+    if sweep && !condemned.is_empty() {
+        // Outside the gate: dedup hits see the filter until the ids are gone.
+        // An entry that moved since the snapshot (a fresh copy) stays.
+        condemned.retain(|&i| store.remove_condemned(snap.id(i), &snap.loc[i as usize]));
+        let changesets =
+            condemned.iter().filter(|&&i| snap.kind(i) == Some(ObjectKind::Changeset)).map(|&i| *snap.id(i));
+        repo.purge_cached_changesets(changesets);
+    }
+    // Removes the filter (also on unwind) once the ids left the index.
+    drop(filter_guard);
     drop(active);
+    let out = m.finish();
     let mut condemned_bits = BitSet::new(snap.len());
     for &i in &condemned {
         condemned_bits.set(i as usize);
@@ -422,13 +527,12 @@ fn mark_cycle(repo: &Repo, opts: &GcOptions, view: &GenView, sweep: bool) -> Res
     #[cfg(test)]
     repo.inner.gc.marks.lock().push((mode, out.decoded, out.via_edges));
     tracing::debug!(
-        "gc mark ({mode:?}): generation {}, {} roots ({:?}), barrier log {} + {late} late ({} held, {} logged since open), \
+        "gc mark ({mode:?}): generation {}, {} roots ({:?}), barrier log {logged} + {late} late ({} held, {} logged since open), \
          {} objects ({} young, {} unsealed), {} marked, {} condemned, {} new, {} missing, {} levels, \
-         {} decoded, {} via {sidecars} sidecars, {mark_ms} ms",
+         {} decoded, {} via {sidecars} sidecars, {attempt} finalize attempt(s), gate held at most {:?}, {mark_ms} ms",
         view.generation,
         roots.roots.len(),
         roots.stats,
-        logged.len(),
         hooks.len(),
         hooks.logged_total(),
         snap.len(),
@@ -441,8 +545,9 @@ fn mark_cycle(repo: &Repo, opts: &GcOptions, view: &GenView, sweep: bool) -> Res
         out.levels,
         out.decoded,
         out.via_edges,
+        hooks.max_hold(),
     );
-    Ok(CycleMark { snap, out, condemned, condemned_bits, mark_ms, edges, durable, mode })
+    Ok(Some(CycleMark { snap, out, condemned, condemned_bits, mark_ms, edges, durable, mode }))
 }
 
 /// The edge sidecars for this cycle's mark. A sweep first removes orphaned
@@ -473,7 +578,7 @@ fn load_edges(store: &crate::store::ObjectStore, snap: &snapshot::Snapshot, view
 fn seed(
     m: &mut Marker<'_>,
     snap: &snapshot::Snapshot,
-    prev: Option<PrevMark>,
+    prev: Option<&PrevMark>,
     roots: &incremental::RootSet,
     opts: &GcOptions,
     store: &crate::store::ObjectStore,
@@ -546,14 +651,28 @@ impl Repo {
     /// released (dry run: that would be); `cycle` = the generation of this
     /// cycle. Fails, keeping everything, if a reachable object cannot be
     /// read.
+    ///
+    /// **Never blocks porcelain** (plan §0 constraint 4): writers wait at
+    /// most [`GcOptions::gate_budget`] for it. The cycle gives up, deleting
+    /// nothing, and reports [`GcReport::abandoned`] if its finalize does not
+    /// fit in that budget, or if a porcelain operation is in flight when it
+    /// starts ([`Repo::porcelain_busy`], unless
+    /// [`GcOptions::yield_to_porcelain`] is off). The caller retries later.
     pub fn gc(&self, opts: &GcOptions) -> Result<GcReport> {
         let _flight = self.inner.gc.flight.lock();
         let t = Instant::now();
+        if opts.yield_to_porcelain && self.porcelain_busy() {
+            tracing::debug!("gc: a porcelain operation is in flight; cycle skipped");
+            let cycle = self.store().generation() + 1;
+            return Ok(abandoned(cycle, opts.dry_run, 0, t));
+        }
         if !opts.dry_run {
             return sweep::run(self, opts, t);
         }
         let view = self.store().gen_preview();
-        let cm = mark_cycle(self, opts, &view, false)?;
+        let Some(cm) = mark_cycle(self, opts, &view, false)? else {
+            return Ok(abandoned(view.generation + 1, true, 0, t));
+        };
         cm.save_prev_in_place(self);
         let plan = sweep::plan_repack(self.store(), &cm.snap, &view, &cm.condemned_bits, opts.aggressive);
         let now = opts.now();
@@ -573,6 +692,7 @@ impl Repo {
             checkout_bytes_freed,
             mark_ms: cm.mark_ms,
             total_ms: t.elapsed().as_millis() as u64,
+            abandoned: false,
         })
     }
 
@@ -581,9 +701,14 @@ impl Repo {
     /// nothing is changed.
     pub fn gc_candidates(&self, opts: &GcOptions) -> Result<Vec<ObjectId>> {
         let _flight = self.inner.gc.flight.lock();
-        let cm = mark_cycle(self, opts, &self.store().gen_preview(), false)?;
-        cm.save_prev_in_place(self);
-        Ok(cm.condemned.iter().map(|&i| *cm.snap.id(i)).collect())
+        // Abandoned (finalize over its gate budget): try again a few times.
+        for _ in 0..8 {
+            if let Some(cm) = mark_cycle(self, opts, &self.store().gen_preview(), false)? {
+                cm.save_prev_in_place(self);
+                return Ok(cm.condemned.iter().map(|&i| *cm.snap.id(i)).collect());
+            }
+        }
+        Err(VcsError::Other("gc: finalize kept exceeding its gate budget".into()))
     }
 
     /// Bring a collected object back from `objects/cruft/` (or from a
@@ -791,7 +916,7 @@ mod tests {
         assert_eq!(repo.purge_cached_changesets([ObjectId::from(c), t]), 1);
         assert!(repo.load_changeset(&c).is_err());
         repo.create_branch("b", "main", None).unwrap();
-        assert!(matches!(repo.reset_branch("b", c), Err(VcsError::NotFound(_))));
+        assert!(matches!(repo.reset_branch("b", c), Err(VcsError::NoLongerAvailable(_))));
         assert!(repo.resolve(&c.to_hex()).is_err());
         assert!(repo.merge_changeset(&c, "b", Author::Human, "m").is_err());
     }
@@ -814,7 +939,7 @@ mod tests {
         repo.store().forget_for_test(&a.into());
         repo.purge_cached_changesets([ObjectId::from(a)]);
         let e = repo.undo("main").unwrap_err();
-        assert!(e.is_not_found(), "{e}");
+        assert!(matches!(e, VcsError::NothingToUndo(ref b) if b == "main"), "{e}");
         assert_eq!(repo.head("main").unwrap(), b, "no head may point at a collected changeset");
         // A branch whose head is gone cannot be branched from by name either.
         repo.reset_branch("main", ChangesetId::NULL).unwrap();
@@ -822,13 +947,266 @@ mod tests {
         repo.store().forget_for_test(&c.into());
         repo.purge_cached_changesets([ObjectId::from(c)]);
         let e = repo.create_branch("copy", "main", None).unwrap_err();
-        assert!(e.is_not_found(), "{e}");
+        assert!(matches!(e, VcsError::NoLongerAvailable(_)), "{e}");
         assert!(!repo.has_branch("copy"));
         // Old targets that still exist are logged: a cycle running now keeps them.
         let repo = reopen(repo);
         let before = repo.store().gc_hooks().len();
         repo.create_branch("copy", "other", None).unwrap();
         assert_eq!(repo.store().gc_hooks().len(), before + 1, "the source head was registered");
+    }
+
+    // ───────────── constraint 4: GC never blocks porcelain ─────────────
+
+    fn assert_fsck_clean(repo: &Repo) {
+        let f = repo.fsck().unwrap();
+        assert!(f.missing.is_empty() && f.corrupt.is_empty(), "{f:?}");
+    }
+
+    /// A finalize that cannot fit in its gate budget gives up after a few
+    /// attempts: nothing condemned or moved, the barrier log kept, the store
+    /// consistent; the next cycle collects normally.
+    /// An abandoned cycle changed nothing, so the previous cycle's mark still
+    /// seeds the retry (consecutive abandons do not each mark from scratch).
+    #[test]
+    fn an_abandoned_cycle_keeps_the_incremental_seed() {
+        let d = tempfile::tempdir().unwrap();
+        let (repo, x, _t) = setup(d.path());
+        repo.gc(&GcOptions::default()).unwrap();
+        marks(&repo);
+        assert!(repo.inner.gc.prev.lock().is_some());
+        for dry_run in [false, true, false] {
+            let over = GcOptions { gate_budget: Duration::ZERO, dry_run, ..Default::default() };
+            assert!(repo.gc(&over).unwrap().abandoned);
+            assert!(repo.inner.gc.prev.lock().is_some(), "the seed survives an abandon");
+        }
+        assert!(marks(&repo).is_empty(), "abandoned marks are not recorded");
+        let rep = repo.gc(&GcOptions::sweep()).unwrap();
+        assert!(!rep.abandoned && rep.condemned == 2, "{rep:?}");
+        // Checked against a full mark by the oracle (cfg(test)).
+        assert_eq!(last_mark(&repo).0, MarkMode::Incremental);
+        assert!(!repo.store().contains(&x));
+        assert_fsck_clean(&repo);
+    }
+
+    #[test]
+    fn a_finalize_over_its_budget_abandons_the_cycle_cleanly() {
+        let d = tempfile::tempdir().unwrap();
+        let (repo, x, t) = setup(d.path());
+        let hooks = repo.store().gc_hooks().clone();
+        let attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let a = attempts.clone();
+        let r = repo.clone();
+        let over = GcOptions {
+            gate_budget: Duration::ZERO,
+            // A dedup hit during the mark: its log entry must survive the abandon.
+            before_finalize: Some(Arc::new(move || {
+                r.store().put(ObjectKind::Blob, b"a\n").unwrap();
+            })),
+            in_gate: Some(Arc::new(move || {
+                a.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            })),
+            ..GcOptions::sweep()
+        };
+        let segments = repo.store().live_segments();
+        let rep = repo.gc(&over).unwrap();
+        assert!(rep.abandoned, "{rep:?}");
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::Relaxed), FINALIZE_ATTEMPTS);
+        assert_eq!((rep.condemned, rep.segments_in, rep.segments_out, rep.bytes_freed), (0, 0, 0, 0));
+        assert!(repo.store().contains(&x) && repo.store().contains(&t), "nothing left the index");
+        assert!(!hooks.is_condemned(&x) && !hooks.is_active());
+        assert!(hooks.len() > 0, "the barrier log is kept for the next cycle");
+        assert_eq!(repo.store().live_segments(), segments, "nothing repacked or retired");
+        assert!(repo.inner.gc.prev.lock().is_some(), "the incremental seed is kept");
+        assert_fsck_clean(&repo);
+        // Dry runs give up the same way.
+        assert!(repo.gc(&GcOptions { gate_budget: Duration::ZERO, ..Default::default() }).unwrap().abandoned);
+        // The next cycle (normal budget) collects what the abandoned one would have.
+        let rep = repo.gc(&GcOptions::sweep()).unwrap();
+        assert!(!rep.abandoned);
+        assert_eq!(rep.condemned, 2);
+        assert!(!repo.store().contains(&x) && !repo.store().contains(&t));
+        assert_fsck_clean(&repo);
+        let repo = reopen(repo);
+        assert_fsck_clean(&repo);
+        assert!(!repo.store().contains(&x));
+    }
+
+    /// One slow attempt (a preempted finalize) costs a retry, not the cycle.
+    #[test]
+    fn a_slow_finalize_attempt_is_retried() {
+        let d = tempfile::tempdir().unwrap();
+        let (repo, x, t) = setup(d.path());
+        let attempts = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let a = attempts.clone();
+        let opts = GcOptions {
+            in_gate: Some(Arc::new(move || {
+                if a.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                    std::thread::sleep(GATE_BUDGET * 2);
+                }
+            })),
+            ..GcOptions::sweep()
+        };
+        let rep = repo.gc(&opts).unwrap();
+        assert!(!rep.abandoned);
+        assert!(attempts.load(std::sync::atomic::Ordering::Relaxed) >= 2);
+        assert_eq!(rep.condemned, 2);
+        assert!(!repo.store().contains(&x) && !repo.store().contains(&t));
+        assert_fsck_clean(&repo);
+    }
+
+    /// The exclusive gate hold grows neither with the number of condemned
+    /// objects (they leave the index after the gate is released) nor with the
+    /// barrier log (taken per shard, concatenated after), so a writer hitting
+    /// the gate during a large sweep waits at most about the budget.
+    #[test]
+    fn writers_wait_at_most_the_gate_budget() {
+        const N: usize = 50_000;
+        // Barrier-log entries left over (abandoned cycles keep the log): the
+        // finalize must not touch them one by one under the gate.
+        const LOG: u32 = 2_000_000;
+        // Debug builds on a loaded test machine: scheduling noise only.
+        const SLACK: Duration = Duration::from_millis(50);
+        // After the budget check the gate is held for O(shards) work only.
+        const HOLD_SLACK: Duration = Duration::from_millis(2);
+        let d = tempfile::tempdir().unwrap();
+        let repo = open(d.path());
+        repo.create_empty_branch("main", None).unwrap();
+        repo.commit_files("main", &[("a.txt".into(), Some(b"a\n".to_vec()))], Author::Human, "c").unwrap();
+        let mut w = repo.store().writer();
+        for i in 0..N {
+            w.put(ObjectKind::Blob, format!("garbage {i}").as_bytes()).unwrap();
+        }
+        drop(w);
+        let repo = reopen(repo); // old: dedup hits on it take the gate
+        let hooks = repo.store().gc_hooks().clone();
+        let synthetic = |i: u32| ObjectId::compute(ObjectKind::Blob, &i.to_le_bytes());
+        for i in 0..LOG {
+            hooks.push(synthetic(i));
+        }
+        // What handling that log one entry at a time costs (for the report).
+        let reference = {
+            let h = barrier::GcHooks::new(0);
+            for i in 0..LOG {
+                h.push(synthetic(i));
+            }
+            let t = Instant::now();
+            let g = h.gate_exclusive();
+            let n = h.take(&g).into_ids().len();
+            drop(g);
+            assert_eq!(n, LOG as usize);
+            t.elapsed()
+        };
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (repo, stop) = (repo.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut worst = Duration::ZERO;
+                let mut n = 0u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let t = Instant::now();
+                    repo.store().put(ObjectKind::Blob, b"a\n").unwrap();
+                    worst = worst.max(t.elapsed());
+                    n += 1;
+                }
+                (worst, n)
+            })
+        };
+        let t = Instant::now();
+        let rep = repo.gc(&GcOptions::sweep()).unwrap();
+        let took = t.elapsed();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (worst, n) = writer.join().unwrap();
+        eprintln!(
+            "sweep of {N} condemned, {LOG} logged: {took:?}; gate held at most {:?} \
+             (draining the log under it would take {reference:?}); writer: {n} puts, worst {worst:?}",
+            hooks.max_hold()
+        );
+        assert!(!rep.abandoned, "{rep:?}");
+        assert_eq!(rep.condemned as usize, N);
+        assert!(repo.inner.gc.carry.lock().len() >= LOG as usize, "the log became the carry");
+        assert!(hooks.max_hold() <= GATE_BUDGET + HOLD_SLACK, "gate held {:?}", hooks.max_hold());
+        // The finalize's own work here is tiny (a few late entries), so the
+        // hold is far below the cost of handling the log under the gate.
+        assert!(hooks.max_hold() < reference / 2, "gate held {:?}: the log was handled under it", hooks.max_hold());
+        assert!(worst <= GATE_BUDGET + SLACK, "a writer waited {worst:?}");
+        assert_fsck_clean(&repo);
+    }
+
+    /// While a finalize's condemned ids are still being removed from the
+    /// index, a dedup hit or `touch` on one misses and the writer stores a
+    /// fresh copy, which the removal leaves alone.
+    #[test]
+    fn the_condemned_filter_turns_dedup_hits_into_fresh_copies() {
+        let d = tempfile::tempdir().unwrap();
+        let (repo, x, _t) = setup(d.path());
+        let store = repo.store();
+        let hooks = store.gc_hooks().clone();
+        let loc_of = |id: ObjectId| store.index_entries().into_iter().find(|e| e.0 == id).unwrap().1;
+        let old = loc_of(x);
+        let gate = hooks.gate_exclusive();
+        let filter = hooks.install_condemned(&gate, Arc::new([x].into_iter().collect()));
+        drop(gate);
+        assert!(!store.touch(&x), "condemned: refused");
+        assert_eq!(store.put(ObjectKind::Blob, ORPHAN).unwrap(), x);
+        let fresh = loc_of(x);
+        assert_ne!(fresh, old, "a fresh copy was written");
+        assert!(!store.remove_condemned(&x, &old), "the removal skips a moved entry");
+        drop(filter);
+        assert!(store.touch(&x));
+        assert_eq!(store.get_kind(&x, ObjectKind::Blob).unwrap(), ORPHAN);
+    }
+
+    /// GC gives way to porcelain: a cycle that starts while a commit, merge,
+    /// import, export or checkout is in flight gives up at once.
+    #[test]
+    fn a_cycle_yields_to_porcelain_in_flight() {
+        let d = tempfile::tempdir().unwrap();
+        let (repo, x, _t) = setup(d.path());
+        assert!(!repo.porcelain_busy());
+        {
+            let _op = repo.porcelain_op();
+            let _nested = repo.porcelain_op();
+            assert!(repo.porcelain_busy());
+            let rep = repo.gc(&GcOptions::sweep()).unwrap();
+            assert!(rep.abandoned && rep.condemned == 0);
+            assert!(repo.store().contains(&x));
+            let rep = repo.gc(&GcOptions { yield_to_porcelain: false, ..GcOptions::sweep() }).unwrap();
+            assert!(!rep.abandoned && rep.condemned == 2, "opted out: {rep:?}");
+        }
+        assert!(!repo.porcelain_busy());
+        // Porcelain operations count themselves while they run.
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (r, s2) = (repo.clone(), seen.clone());
+        *repo.inner.test_hook.lock() = Some(Arc::new(move |at: &str| s2.lock().push((at.to_string(), r.porcelain_busy()))));
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("f.txt"), "f\n").unwrap();
+        repo.import_dir(root.path(), "main", Author::System, "import").unwrap();
+        *repo.inner.test_hook.lock() = None;
+        assert_eq!(*seen.lock(), vec![("import:stored".to_string(), true)]);
+        assert!(!repo.porcelain_busy());
+    }
+
+    /// Deleted branches whose last change is gone are not offered, and
+    /// recovering one says so in porcelain terms.
+    #[test]
+    fn a_deleted_branch_whose_last_change_is_gone_is_not_recoverable() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = open(d.path());
+        repo.create_empty_branch("main", None).unwrap();
+        repo.create_branch("gone", "main", None).unwrap();
+        let head = commit(&repo, "gone", "g.txt", "g");
+        repo.delete_branch("gone").unwrap();
+        assert_eq!(repo.deleted_branches().unwrap().len(), 1);
+        repo.store().forget_for_test(&head.into());
+        repo.purge_cached_changesets([ObjectId::from(head)]);
+        assert!(repo.deleted_branches().unwrap().is_empty());
+        assert!(matches!(repo.recover_branch("gone"), Err(VcsError::NotRecoverable(ref n)) if n == "gone"));
+        assert!(!repo.has_branch("gone"));
+        assert!(matches!(repo.changeset(&head), Err(VcsError::NoLongerAvailable(_))));
+        assert!(matches!(repo.diff(&head), Err(VcsError::NoLongerAvailable(_))));
+        // A bare id may as well never have existed: not found.
+        assert!(matches!(repo.resolve(&head.to_hex()), Err(VcsError::NotFound(ref m)) if m.starts_with("revision ")));
     }
 
     // ───────────── M5: edge sidecars and incremental mark ─────────────

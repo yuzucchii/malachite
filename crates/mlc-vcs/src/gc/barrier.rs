@@ -19,22 +19,26 @@
 //!   unpublished id from before it started.)
 //!
 //! The finalize step holds the gate **exclusively** while it reads the log and
-//! (M3) removes condemned ids from the index, so a dedup hit either logs its id
-//! before the log is read, or runs after the removal and misses (and the
-//! writer then stores a fresh copy). Entries pushed after a read simply stay
-//! for the next cycle (over-retention, never loss).
+//! installs the **condemned filter** (the ids the cycle collects), so a dedup
+//! hit either logs its id before the log is read, or runs after the
+//! installation, finds its id condemned and misses (the writer then stores a
+//! fresh copy). The condemned ids leave the index *after* the gate is
+//! released (`gc::mark_cycle`), so the exclusive hold is O(1) in their number
+//! (plan §0 constraint 4: at most `GATE_BUDGET`); the filter is cleared once
+//! they are gone. Entries pushed after a read simply stay for the next cycle
+//! (over-retention, never loss).
 
 use crate::id::{IdBuildHasher, ObjectId};
 use parking_lot::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
 
 const SHARDS: usize = 64;
 /// `gc_gate` is striped: a writer takes one stripe (picked per thread), the
 /// finalize takes all of them, so writers never share a lock cacheline.
 const GATE_STRIPES: usize = 16;
-/// Capacity a shard keeps after a drain.
-const KEEP_CAPACITY: usize = 1 << 10;
 
 #[repr(align(128))]
 #[derive(Default)]
@@ -70,11 +74,39 @@ pub(crate) struct GcHooks {
     old_slots: AtomicU32,
     gate: [Stripe; GATE_STRIPES],
     log: [Shard; SHARDS],
+    /// A condemned filter is installed (fast check before `condemned`).
+    filtering: AtomicBool,
+    /// Ids a sweep's finalize condemned that may still be in the index.
+    /// Installed under the exclusive gate, cleared once they left the index.
+    condemned: RwLock<Option<Arc<CondemnedSet>>>,
+    /// Longest exclusive hold of the gate so far, in microseconds (diagnostics).
+    max_hold_us: AtomicU64,
 }
 
-/// The exclusive side of `gc_gate`: every stripe, taken in order.
+/// The ids a finalize condemned.
+pub(crate) type CondemnedSet = HashSet<ObjectId, IdBuildHasher>;
+
+/// The exclusive side of `gc_gate`: every stripe, taken in order. Records how
+/// long it was held when dropped.
 pub(crate) struct GateExclusive<'a> {
-    _stripes: Vec<RwLockWriteGuard<'a, ()>>,
+    stripes: Vec<RwLockWriteGuard<'a, ()>>,
+    hooks: &'a GcHooks,
+    since: Instant,
+}
+
+impl GateExclusive<'_> {
+    /// How long the gate has been held.
+    pub(crate) fn held(&self) -> std::time::Duration {
+        self.since.elapsed()
+    }
+}
+
+impl Drop for GateExclusive<'_> {
+    fn drop(&mut self) {
+        self.stripes.clear(); // release first, then account
+        let us = self.since.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        self.hooks.max_hold_us.fetch_max(us, Ordering::Relaxed);
+    }
 }
 
 fn my_stripe() -> usize {
@@ -92,6 +124,9 @@ impl GcHooks {
             old_slots: AtomicU32::new(old_slots),
             gate: Default::default(),
             log: std::array::from_fn(|_| Shard::default()),
+            filtering: AtomicBool::new(false),
+            condemned: RwLock::new(None),
+            max_hold_us: AtomicU64::new(0),
         }
     }
 
@@ -113,9 +148,49 @@ impl GcHooks {
         self.gate[my_stripe()].0.read()
     }
 
-    /// Exclusive side of `gc_gate` (GC finalize).
+    /// Exclusive side of `gc_gate`, waiting as long as it takes (tests; the
+    /// GC finalize uses [`GcHooks::try_gate_exclusive_until`]).
+    #[cfg(test)]
     pub(crate) fn gate_exclusive(&self) -> GateExclusive<'_> {
-        GateExclusive { _stripes: self.gate.iter().map(|s| s.0.write()).collect() }
+        let stripes = self.gate.iter().map(|s| s.0.write()).collect();
+        GateExclusive { stripes, hooks: self, since: Instant::now() }
+    }
+
+    /// Exclusive side of `gc_gate`, or `None` if every stripe could not be
+    /// taken by `deadline` (stripes taken so far are released). Writers queue
+    /// behind a pending exclusive request, so they never wait past `deadline`
+    /// for the acquisition itself.
+    pub(crate) fn try_gate_exclusive_until(&self, deadline: Instant) -> Option<GateExclusive<'_>> {
+        let since = Instant::now();
+        let mut stripes = Vec::with_capacity(GATE_STRIPES);
+        for s in &self.gate {
+            stripes.push(s.0.try_write_until(deadline)?);
+        }
+        Some(GateExclusive { stripes, hooks: self, since })
+    }
+
+    /// Longest exclusive hold of the gate since open.
+    pub(crate) fn max_hold(&self) -> std::time::Duration {
+        std::time::Duration::from_micros(self.max_hold_us.load(Ordering::Relaxed))
+    }
+
+    /// Install the condemned filter (caller holds the gate exclusively): from
+    /// now on a dedup hit or `touch` on one of `ids` misses. O(1). Drop the
+    /// guard once the ids left the index: that removes the filter (also on
+    /// unwind, so a panic cannot leave every hit on those ids missing).
+    pub(crate) fn install_condemned(&self, _gate: &GateExclusive<'_>, ids: Arc<CondemnedSet>) -> FilterGuard<'_> {
+        let previous = self.condemned.write().replace(ids);
+        debug_assert!(previous.is_none(), "one filter at a time (single flight)");
+        self.filtering.store(true, Ordering::SeqCst);
+        FilterGuard(self)
+    }
+
+    /// Is `id` in the condemned filter? Callers hold the gate shared and ask
+    /// this **before** looking at the index (the filter is cleared only after
+    /// its ids left the index, so a cleared filter means the index is exact).
+    #[inline]
+    pub(crate) fn is_condemned(&self, id: &ObjectId) -> bool {
+        self.filtering.load(Ordering::SeqCst) && self.condemned.read().as_ref().is_some_and(|c| c.contains(id))
     }
 
     /// Append `id` (caller holds the gate, shared or exclusive).
@@ -170,19 +245,29 @@ impl GcHooks {
         out
     }
 
-    /// Remove and return every entry (M3 finalize, under the exclusive gate).
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn drain(&self) -> Vec<ObjectId> {
-        let mut out = Vec::new();
+    /// Empty the log (the finalize, under the exclusive gate): O(shards),
+    /// whatever the log holds; each shard's buffers are moved out, not
+    /// copied. Concatenate and free the result **after** releasing the gate
+    /// ([`TakenLog::into_ids`]).
+    pub(crate) fn take(&self, _gate: &GateExclusive<'_>) -> TakenLog {
+        let mut shards = Vec::with_capacity(SHARDS);
         for sh in &self.log {
             let mut s = sh.0.lock();
-            out.append(&mut s.ids);
-            s.ids.shrink_to(KEEP_CAPACITY);
-            s.seen.clear();
-            s.seen.shrink_to(KEEP_CAPACITY);
+            let ids = std::mem::take(&mut s.ids);
+            let seen = std::mem::take(&mut s.seen);
             s.epoch += 1;
+            shards.push((ids, seen));
         }
-        out
+        TakenLog(shards)
+    }
+
+    /// Remove and return every entry ([`GcHooks::take`] + [`TakenLog::into_ids`]).
+    #[cfg(test)]
+    pub(crate) fn drain(&self) -> Vec<ObjectId> {
+        let gate = self.gate_exclusive();
+        let taken = self.take(&gate);
+        drop(gate);
+        taken.into_ids()
     }
 
     /// Entries currently held (diagnostics).
@@ -193,6 +278,33 @@ impl GcHooks {
     /// Total pushes since open (diagnostics).
     pub(crate) fn logged_total(&self) -> u64 {
         self.log.iter().map(|s| s.0.lock().pushed).sum()
+    }
+}
+
+/// The barrier log as [`GcHooks::take`] moved it out, per shard.
+pub(crate) struct TakenLog(Vec<(Vec<ObjectId>, HashSet<ObjectId, IdBuildHasher>)>);
+
+impl TakenLog {
+    /// Every id (distinct), freeing the per-shard sets. O(entries): call it
+    /// outside the gate.
+    pub(crate) fn into_ids(self) -> Vec<ObjectId> {
+        let mut out = Vec::with_capacity(self.0.iter().map(|s| s.0.len()).sum());
+        for (ids, seen) in self.0 {
+            out.extend_from_slice(&ids);
+            drop(seen);
+        }
+        out
+    }
+}
+
+/// The installed condemned filter; removed when dropped.
+#[must_use = "the filter is removed when the guard is dropped"]
+pub(crate) struct FilterGuard<'a>(&'a GcHooks);
+
+impl Drop for FilterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.filtering.store(false, Ordering::SeqCst);
+        *self.0.condemned.write() = None;
     }
 }
 
@@ -239,6 +351,28 @@ mod tests {
         h.set_old_slots(10);
         h.set_old_slots(5);
         assert!(h.hit_needs_log(9), "old_slots never shrinks");
+    }
+
+    #[test]
+    fn the_condemned_filter_is_removed_even_on_unwind() {
+        let h = GcHooks::new(0);
+        let ids: Arc<CondemnedSet> = Arc::new([id(1)].into_iter().collect());
+        let gate = h.gate_exclusive();
+        let guard = h.install_condemned(&gate, ids.clone());
+        drop(gate);
+        assert!(h.is_condemned(&id(1)) && !h.is_condemned(&id(2)));
+        drop(guard);
+        assert!(!h.is_condemned(&id(1)));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let gate = h.gate_exclusive();
+            let _guard = h.install_condemned(&gate, ids.clone());
+            drop(gate);
+            assert!(h.is_condemned(&id(1)));
+            panic!("finalize failed half way");
+        }));
+        assert!(r.is_err());
+        assert!(!h.is_condemned(&id(1)), "a panic left the filter on");
+        assert!(h.condemned.read().is_none());
     }
 
     #[test]

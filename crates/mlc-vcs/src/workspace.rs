@@ -386,6 +386,8 @@ impl ActorState {
 
     /// Materialize `base` into the (missing or empty) workdir.
     fn materialize(&mut self) -> Result<()> {
+        let repo = self.repo.clone();
+        let _busy = repo.porcelain_op();
         let wd = self.workdir.clone();
         if wd.exists() {
             let _ = std::fs::remove_dir(&wd);
@@ -493,7 +495,9 @@ impl ActorState {
     }
 
     fn transition_from(&mut self, from_tree: &ObjectId, to: ChangesetId, to_tree: ObjectId) -> Result<()> {
-        let store = &self.repo.inner.store;
+        let repo = self.repo.clone();
+        let _busy = repo.porcelain_op();
+        let store = &repo.inner.store;
         let changes = tree_ops::diff_trees(store, from_tree, &to_tree)?;
         let now = now_ns();
         for (path, _, after) in &changes {
@@ -665,6 +669,7 @@ impl ActorState {
             return Ok(None);
         }
         let repo = self.repo.clone();
+        let _busy = repo.porcelain_op();
         let store = &repo.inner.store;
         // Held until the new base is published (CAS, merge, state file).
         let _ticket = store.write_ticket();
@@ -743,6 +748,7 @@ impl ActorState {
         }
         // Keep the content so the deletion can always be undone.
         let repo = self.repo.clone();
+        let _busy = repo.porcelain_op();
         let store = &repo.inner.store;
         // Held until the trash entries are persisted (GC root R3).
         let _ticket = store.write_ticket();
@@ -767,6 +773,8 @@ impl ActorState {
 
     fn restore(&mut self, path: &str, from: Option<ChangesetId>) -> Result<Vec<String>> {
         let rel = fsutil::normalize_rel_path(path)?;
+        let repo = self.repo.clone();
+        let _busy = repo.porcelain_op();
         let source_tree = match from {
             Some(cs) => self.repo.tree_of(&cs)?,
             None => self.base_tree,
