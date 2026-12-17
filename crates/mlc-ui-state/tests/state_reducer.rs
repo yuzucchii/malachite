@@ -310,7 +310,7 @@ fn merges_track_events_and_rooms() {
         decided_ms: 30,
     });
     s.apply(&Event::MergeResolved { category: c.id, merge: decided.clone(), path: "a.rs".into() });
-    assert!(s.merge(c.id, "m1").unwrap().is_ready());
+    assert!(s.pending_merge(c.id, "m1").unwrap().is_ready());
     let rev = s.revision;
     s.apply(&Event::MergeResolved { category: c.id, merge: decided, path: "a.rs".into() });
     assert_eq!(s.revision, rev);

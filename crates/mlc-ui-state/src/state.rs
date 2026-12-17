@@ -822,7 +822,7 @@ impl StoreState {
     pub fn merges_of(&self, category: CategoryId) -> &[PendingMerge] { self.merges.get(&category).map(Vec::as_slice).unwrap_or(&[]) }
 
     /// One waiting merge by id.
-    pub fn merge(&self, category: CategoryId, id: &str) -> Option<&PendingMerge> { self.merges_of(category).iter().find(|m| m.id == id) }
+    pub fn pending_merge(&self, category: CategoryId, id: &str) -> Option<&PendingMerge> { self.merges_of(category).iter().find(|m| m.id == id) }
 
     /// Waiting merges shown in a room: those involving the branch of the room's agent.
     pub fn merges_for_room(&self, room: Room) -> Vec<&PendingMerge> {
