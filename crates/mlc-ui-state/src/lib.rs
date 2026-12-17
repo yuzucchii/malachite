@@ -7,6 +7,13 @@
 //! * [`AppStore`] — the gpui entity views read (`Deref<Target = StoreState>`)
 //!   and call actions on. Install with [`AppStore::init`], fetch with
 //!   [`AppStore::global`].
+//! * sub-zero slice — [`StoreState::subzero`] ([`SubzeroState`]): supervised
+//!   processes, budget, daemons, UI builds and the "Needs you" list, fed by
+//!   `Event::Subzero` and fetched on (re)connect
+//!   ([`AppStore::refresh_subzero`]; [`SubzeroLink::Unavailable`] when the
+//!   daemon has no sub-zero). Actions: `sz_kill`, `sz_extend`, `sz_ack`,
+//!   `sz_promote`, `daemon_enable/disable/restart`, `ui_apply`, `ui_rollback`.
+//!   The store notifies observers only when the state really changed.
 //!
 //! ```ignore
 //! let source: Arc<dyn DataSource> = if mock { Arc::new(MockSource::new()) } else { Arc::new(DaemonSource::start()?) };
@@ -24,7 +31,10 @@ mod store;
 pub use daemon::{DaemonOptions, DaemonSource, find_mlcd};
 pub use mock::{MockOptions, MockSource};
 pub use source::{BoxFuture, ConnectionState, DataSource, SourceEvent};
-pub use state::{Followup, HISTORY_PAGE, LoadState, REFRESH_PAGE, RoomHistory, StoreState};
+pub use state::{
+    AttentionReason, EnforcementNotice, Followup, HISTORY_PAGE, LoadState, REFRESH_PAGE, RollbackNotice, RoomHistory, StoreState,
+    SubzeroLink, SubzeroState,
+};
 pub use store::{AppStore, GlobalAppStore, StoreEvent};
 
 use std::sync::Arc;

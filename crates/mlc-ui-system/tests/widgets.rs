@@ -1,0 +1,201 @@
+//! Headless GPUI tests of the system widgets on a MockSource (in-memory, no
+//! daemon, no sub-zero, nothing on disk): rendering, the "Needs you" actions,
+//! group collapse, promote-to-daemon, daemons, and the Apply-new-UI overlay.
+
+use gpui::{Context, Entity, IntoElement, Modifiers, Render, TestAppContext, VisualTestContext, Window, div, prelude::*, px};
+use mlc_protocol::subzero::*;
+use mlc_protocol::*;
+use mlc_ui_state::{AppStore, MockOptions, MockSource};
+use mlc_ui_system::*;
+use mlc_ui_workspace::WidgetRegistry;
+use serde_json::Value;
+use std::sync::Arc;
+use std::time::Duration;
+
+struct Root {
+    processes: Entity<ProcessesWidget>,
+    daemons: Entity<DaemonsWidget>,
+    overlay: Entity<SystemOverlay>,
+}
+
+impl Render for Root {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .child(div().flex_1().h_full().child(self.processes.clone()))
+            .child(div().w(px(360.)).h_full().child(self.daemons.clone()))
+            .child(self.overlay.clone())
+    }
+}
+
+fn pump(cx: &mut TestAppContext, store: &Entity<AppStore>, mut done: impl FnMut(&AppStore) -> bool) {
+    for _ in 0..400 {
+        cx.run_until_parked();
+        if store.read_with(cx, |s, _| done(s)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("condition not reached");
+}
+
+fn vpump(cx: &mut VisualTestContext, mut done: impl FnMut(&gpui::App) -> bool) {
+    for _ in 0..400 {
+        cx.run_until_parked();
+        if cx.update(|_, cx| done(cx)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("condition not reached");
+}
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let b = cx.debug_bounds(selector).unwrap_or_else(|| panic!("`{selector}` not rendered"));
+    cx.simulate_click(b.center(), Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn setup(cx: &mut TestAppContext) -> (Entity<Root>, Entity<AppStore>, MockSource, &mut VisualTestContext) {
+    let src = MockSource::with_options(MockOptions { word_delay: Duration::ZERO, seed_demo: true, permission_every: 0 });
+    let store = cx.update(|cx| {
+        mlc_ui_theme::init(cx);
+        mlc_ui_kit::init(cx);
+        mlc_ui_workspace::init(cx);
+        let store = AppStore::init(Arc::new(src.clone()), cx);
+        mlc_ui_system::register(cx);
+        store
+    });
+    pump(cx, &store, |s| s.subzero.is_connected() && !s.subzero.procs.is_empty() && !s.agents.is_empty());
+    let (root, cx) = cx.add_window_view(|window, cx| Root {
+        processes: cx.new(|cx| ProcessesWidget::new(Value::Null, window, cx)),
+        daemons: cx.new(|cx| DaemonsWidget::new(Value::Null, window, cx)),
+        overlay: mlc_ui_system::overlay(cx),
+    });
+    cx.run_until_parked();
+    (root, store, src, cx)
+}
+
+#[gpui::test]
+fn registers_widget_kinds(cx: &mut TestAppContext) {
+    let (_root, _store, _src, cx) = setup(cx);
+    for kind in WIDGET_KINDS {
+        let built = cx.update(|window, cx| {
+            assert!(cx.global::<WidgetRegistry>().contains(kind));
+            WidgetRegistry::build(kind, Value::Null, window, cx)
+        });
+        assert_eq!(cx.update(|_, cx| built.kind(cx)), kind);
+    }
+}
+
+#[gpui::test]
+fn processes_widget_renders_mock_slice(cx: &mut TestAppContext) {
+    let (root, store, src, cx) = setup(cx);
+    let processes = root.read_with(cx, |r, _| r.processes.clone());
+
+    // Groups: agents (named) first, then daemon mlcd, UI, sub-zero.
+    let labels: Vec<String> = processes.read_with(cx, |w, _| {
+        w.rows()
+            .iter()
+            .filter_map(|r| match r {
+                ProcRow::Owner { label, .. } => Some(label.clone()),
+                _ => None,
+            })
+            .collect()
+    });
+    for name in ["Atlas", "Quill", "Bolt", "Iris", "daemon mlcd", "Malachite UI", "sub-zero"] {
+        assert!(labels.iter().any(|l| l == name), "{name} missing from {labels:?}");
+    }
+    assert!(labels.iter().position(|l| l == "Atlas") < labels.iter().position(|l| l == "daemon mlcd"));
+
+    // "Needs you": the unbounded vite dev and the overdue cargo test.
+    let (vite, overdue) = processes.read_with(cx, |w, _| {
+        let att = w.attention();
+        assert_eq!(att.len(), 2);
+        let vite = att.iter().find(|a| a.reason == mlc_ui_state::AttentionReason::Unbounded).unwrap();
+        let overdue = att.iter().find(|a| a.reason == mlc_ui_state::AttentionReason::Overdue).unwrap();
+        assert_eq!(vite.owner_label, "Iris");
+        assert_eq!(overdue.owner_label, "Bolt");
+        (vite.proc.key, overdue.proc.key)
+    });
+    let title = cx.update(|_, cx| mlc_ui_workspace::Widget::title(processes.read(cx), cx));
+    assert_eq!(title.as_ref(), "Processes (2 need you)");
+
+    // Memoization: an identical update does not re-render the widget.
+    let renders = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let r = renders.clone();
+    let _sub = cx.update(|_, cx| cx.observe(&processes, move |_, _| r.set(r.get() + 1)));
+    let p = store.read_with(cx, |s, _| s.subzero.proc(vite).unwrap().clone());
+    src.emit(Event::Subzero(SzEvent::ProcUpdated(p.clone())));
+    cx.run_until_parked();
+    assert_eq!(renders.get(), 0, "no change, no notify");
+    let mut busier = p.clone();
+    busier.cpu_cores += 1.0;
+    src.emit(Event::Subzero(SzEvent::ProcUpdated(busier)));
+    cx.run_until_parked();
+    assert_eq!(renders.get(), 1);
+
+    // Kill the overdue process from its "Needs you" card (a real click).
+    let sel: &'static str = Box::leak(format!("sz-kill-att-{}", overdue.pid).into_boxed_str());
+    click(cx, sel);
+    vpump(cx, |cx| store.read(cx).subzero.proc(overdue).is_none());
+    assert_eq!(processes.read_with(cx, |w, _| w.attention().len()), 1);
+
+    // Collapse the first group by clicking its header.
+    let before = processes.read_with(cx, |w, _| w.rows().len());
+    click(cx, "sz-group-0");
+    let (after, state) = processes.read_with(cx, |w, cx| (w.rows().len(), mlc_ui_workspace::Widget::save_state(w, cx)));
+    assert!(after < before, "{after} < {before}");
+    assert_eq!(state["collapsed"].as_array().map(Vec::len), Some(1));
+}
+
+#[gpui::test]
+fn promote_to_daemon_then_enable(cx: &mut TestAppContext) {
+    let (root, store, _src, cx) = setup(cx);
+    let (processes, daemons) = root.read_with(cx, |r, _| (r.processes.clone(), r.daemons.clone()));
+    let vite = store.read_with(cx, |s, _| s.subzero.procs.values().find(|p| p.lifetime == LifetimeKind::Unbounded).unwrap().key);
+
+    cx.update(|window, cx| processes.update(cx, |w, cx| w.begin_promote(vite, window, cx)));
+    cx.run_until_parked();
+    assert_eq!(processes.read_with(cx, |w, _| w.promoting()), Some(vite));
+    // The suggested name (`vite-dev`) is submitted as is.
+    processes.update(cx, |w, cx| w.submit_promote(cx));
+    vpump(cx, |cx| store.read(cx).subzero.daemon("vite-dev").is_some());
+    vpump(cx, |cx| processes.read(cx).promoting().is_none());
+    assert!(daemons.read_with(cx, |d, _| d.daemons().iter().any(|d| d.name == "vite-dev" && !d.enabled)));
+
+    // Enable it through the store: the daemons widget follows.
+    let t = store.update(cx, |s, cx| s.daemon_enable("vite-dev".into(), cx));
+    cx.run_until_parked();
+    cx.foreground_executor().block_test(t).unwrap();
+    vpump(cx, |cx| daemons.read(cx).daemons().iter().any(|d| d.name == "vite-dev" && d.enabled && d.running.is_some()));
+}
+
+#[gpui::test]
+fn apply_new_ui_card_and_rollback_toast(cx: &mut TestAppContext) {
+    let (root, store, _src, cx) = setup(cx);
+    let overlay = root.read_with(cx, |r, _| r.overlay.clone());
+    let cand = overlay.read_with(cx, |o, _| o.candidate().expect("candidate build shown").id.clone());
+
+    click(cx, "sz-apply-go");
+    vpump(cx, |cx| store.read(cx).subzero.current_build().is_some_and(|b| b.id == cand));
+    vpump(cx, |cx| !overlay.read(cx).is_visible());
+
+    let t = store.update(cx, |s, cx| s.ui_rollback(cx));
+    cx.run_until_parked();
+    cx.foreground_executor().block_test(t).unwrap();
+    vpump(cx, |cx| overlay.read(cx).rollback().is_some_and(|r| r.from == cand));
+    overlay.update(cx, |o, cx| o.dismiss_rollback(cx));
+    vpump(cx, |cx| !overlay.read(cx).is_visible());
+
+    // A newly staged build shows the card again; Dismiss hides it.
+    let t = store.update(cx, |s, cx| {
+        s.call(Request::Subzero { request: SzRequest::StageUiBuild { binary: "/tmp/none".into(), note: Some("next".into()) } }, cx)
+    });
+    cx.run_until_parked();
+    cx.foreground_executor().block_test(t).unwrap();
+    vpump(cx, |cx| overlay.read(cx).candidate().is_some_and(|b| b.note.as_deref() == Some("next")));
+    overlay.update(cx, |o, cx| o.dismiss(cx));
+    vpump(cx, |cx| !overlay.read(cx).is_visible());
+}

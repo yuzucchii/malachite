@@ -331,3 +331,40 @@ async fn cargo_runs_in_the_sandbox() {
         .unwrap();
     assert_eq!(out.exit_code, 0, "{out:?}");
 }
+
+/// Every command is tagged for sub-zero: the agent owning the workdir, a
+/// deadline of start + timeout, and the command's signature.
+#[tokio::test]
+async fn commands_carry_the_subzero_tag() {
+    use mlc_protocol::subzero::{parse_tag_value, ProcOwner};
+    require_sandbox!();
+    let e = common::env();
+    let script = "echo \"tag=$MLC_SZ\"; echo \"life=$MLC_SZ_LIFETIME\"; echo \"deadline=$MLC_SZ_DEADLINE_MS\"; echo \"sig=$MLC_SZ_SIG\"";
+    let field = |out: &str, k: &str| -> String {
+        out.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).unwrap_or_default().to_string()
+    };
+    let before = mlc_protocol::now_ms();
+    // The daemon's layout (`…/work/<agent>`) attributes the command to the agent.
+    let out = sandbox::exec(ExecRequest::new(script, &e.workdir).timeout(Duration::from_secs(40))).await.unwrap();
+    assert_eq!(out.exit_code, 0, "{out:?}");
+    let (_, owner) = parse_tag_value(&field(&out.stdout, "tag")).expect("MLC_SZ is set");
+    assert_eq!(owner, ProcOwner::Agent(e.agent));
+    assert_eq!(field(&out.stdout, "life"), "bounded");
+    let deadline: u64 = field(&out.stdout, "deadline").parse().expect("deadline is set");
+    assert!(deadline >= before + 40_000 && deadline <= mlc_protocol::now_ms() + 40_000, "{deadline}");
+    assert_eq!(field(&out.stdout, "sig"), "echo");
+
+    // An explicit owner wins; descendants (here a detached subshell) inherit the tag.
+    let (_b, work, _) = dirs();
+    let agent = mlc_protocol::AgentId::new();
+    let req = ExecRequest::new("(sh -c 'echo \"child=$MLC_SZ\"') ; cargo --version >/dev/null 2>&1; true", &work)
+        .owner(&ProcOwner::Agent(agent));
+    assert_eq!(sandbox::subzero_owner(&req), ProcOwner::Agent(agent));
+    let out = sandbox::exec(req).await.unwrap();
+    let (_, owner) = parse_tag_value(&field(&out.stdout, "child")).expect("inherited");
+    assert_eq!(owner, ProcOwner::Agent(agent));
+
+    // Anything else is still tagged (never untracked).
+    assert_eq!(sandbox::subzero_owner(&ExecRequest::new("true", &work)), ProcOwner::Other("exec".into()));
+    assert_eq!(sandbox::command_signature("cargo test --release && echo ok").as_deref(), Some("cargo test --release"));
+}

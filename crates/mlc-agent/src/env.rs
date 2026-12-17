@@ -9,6 +9,7 @@ use mlc_protocol::{
     AgentId, AgentInfo, CategoryId, Channel, ChangesetInfo, Event, FileChange, ForumThread, GrepHit, Message,
     PermissionMode, PermissionRequest, PermissionResolution, PermissionSubject, PolicyDecision, Room, SymbolHit,
 };
+use mlc_protocol::subzero::UiBuild;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -191,6 +192,17 @@ pub trait AgentEnv: Send + Sync + 'static {
     async fn commit(&self, ctx: &AgentCtx, message: &str) -> Result<Option<ChangesetInfo>>;
     /// Delete a file through the VCS (undoable). Path is workdir-relative.
     async fn delete_file(&self, ctx: &AgentCtx, path: &str) -> Result<()>;
+
+    // ── Malachite UI (sub-zero) ──
+
+    /// Stage a built Malachite UI binary as a candidate build
+    /// (`SzRequest::StageUiBuild`). `binary` is absolute (already resolved
+    /// against `ctx.workdir`); implementations must check it lies inside the
+    /// agent's workdir or its per-task cargo target dir. Nothing goes live
+    /// until the human clicks Apply. Default: not supported.
+    async fn stage_ui_build(&self, _ctx: &AgentCtx, _binary: &Path, _note: Option<&str>) -> Result<UiBuild> {
+        Err(anyhow::anyhow!("stage_ui_build is not supported here (no sub-zero connection)"))
+    }
 
     // ── external agents (Claude Code) ──
 

@@ -88,6 +88,12 @@ pub enum Request {
     /// Write `branch` (default "main") to the category root's git repo as a git commit
     /// on `malachite/<branch>`. Answers [`Response::Exported`].
     ExportGit { category: CategoryId, branch: Option<String> },
+    /// Run one GC cycle. Answers [`Response::Gc`].
+    VcsGc { category: CategoryId, dry_run: bool, aggressive: bool },
+    /// Re-import an object (hex id) from `objects/cruft/` (24h window). Answers `Ok`.
+    VcsGcRecover { category: CategoryId, id: String },
+    /// Verify every reachable object. Answers [`Response::Fsck`].
+    VcsFsck { category: CategoryId },
 
     // ── auth / models ──
     AuthStatus,
@@ -102,6 +108,10 @@ pub enum Request {
     /// `SetSetting { key: "auth.api_key.<provider>", value: "<key>" }`.)
     SetApiKey { provider: ProviderId, key: String },
     ListModels { provider: Option<ProviderId> },
+
+    // ── sub-zero (proxied by mlcd to the init system) ──
+    /// Forwarded verbatim to sub-zero. Answers [`Response::Subzero`].
+    Subzero { request: crate::subzero::SzRequest },
 
     // ── misc ──
     /// Opaque UI state blob persisted by the daemon (widget layout etc.).
@@ -146,6 +156,9 @@ pub enum Response {
     AuthUrl { url: String },
     Models(Vec<ModelInfo>),
     Setting(Option<serde_json::Value>),
+    Gc(GcReport),
+    Fsck(FsckReport),
+    Subzero(crate::subzero::SzResponse),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -172,6 +185,11 @@ pub enum Event {
     IndexUpdated { category: CategoryId, stats: IndexStats },
     AuthChanged(AuthStatus),
 
+    /// A GC cycle finished (manual or scheduled).
+    GcFinished { category: CategoryId, report: GcReport },
+    /// Forwarded from sub-zero (process lifecycle, enforcement, budget, UI builds).
+    Subzero(crate::subzero::SzEvent),
+
     /// The server dropped events for this client because it was too slow;
     /// the client should refetch state.
     Lagged { skipped: u64 },
@@ -194,7 +212,8 @@ impl Event {
             Event::PermissionRequested(p) | Event::PermissionResolved(p) => p.category,
             Event::Committed { category, .. } => *category,
             Event::IndexUpdated { category, .. } => *category,
-            Event::AuthChanged(_) | Event::Lagged { .. } => return None,
+            Event::GcFinished { category, .. } => *category,
+            Event::AuthChanged(_) | Event::Subzero(_) | Event::Lagged { .. } => return None,
         })
     }
 }
@@ -236,4 +255,23 @@ pub struct ClientFrame {
 pub enum ServerFrame {
     Response { id: u64, result: Result<Response, RpcError> },
     Event { event: Event },
+}
+
+#[cfg(test)]
+mod additive_tests {
+    use super::*;
+    use crate::subzero::*;
+
+    #[test]
+    fn subzero_proxy_roundtrips() {
+        let f = ClientFrame { id: 3, request: Request::Subzero { request: SzRequest::ListProcs { owner: Some(ProcOwner::Ui) } } };
+        let j = serde_json::to_string(&f).unwrap();
+        assert_eq!(serde_json::from_str::<ClientFrame>(&j).unwrap(), f);
+        let r = ServerFrame::Response { id: 3, result: Ok(Response::Subzero(SzResponse::Ok)) };
+        let j = serde_json::to_string(&r).unwrap();
+        assert_eq!(serde_json::from_str::<ServerFrame>(&j).unwrap(), r);
+        let e = ServerFrame::Event { event: Event::GcFinished { category: CategoryId::new(), report: GcReport::default() } };
+        let j = serde_json::to_string(&e).unwrap();
+        assert_eq!(serde_json::from_str::<ServerFrame>(&j).unwrap(), e);
+    }
 }

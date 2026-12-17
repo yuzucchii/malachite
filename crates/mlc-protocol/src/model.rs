@@ -278,6 +278,9 @@ pub enum AgentState {
     AwaitingPermission { request: PermissionId },
     Stopped,
     Failed { error: String },
+    /// Task-scoped agent called `finish_task` (or was closed): its process,
+    /// working copy and build dir are released; branch and history stay.
+    Finished { summary: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -406,6 +409,37 @@ pub struct FileChange {
     pub kind: FileChangeKind,
     /// Unified diff (may be truncated for huge files).
     pub diff: Option<String>,
+}
+
+/// Result of one VCS garbage-collection cycle (`docs/VCS_GC_PLAN.md`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GcReport {
+    pub cycle: u64,
+    pub dry_run: bool,
+    pub objects: u64,
+    pub marked: u64,
+    pub condemned: u64,
+    /// Referenced but absent objects (counted, never fatal).
+    pub missing: u64,
+    pub segments_in: u32,
+    pub segments_out: u32,
+    pub bytes_freed: u64,
+    pub cruft_bytes: u64,
+    /// Op-log entries dropped by retention compaction.
+    pub oplog_compacted: u64,
+    /// Checkout-cache bytes released.
+    pub checkout_bytes_freed: u64,
+    pub mark_ms: u64,
+    pub total_ms: u64,
+}
+
+/// Result of `fsck`: every object reachable from the roots was read and verified.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FsckReport {
+    pub reachable: u64,
+    pub verified: u64,
+    pub missing: Vec<String>,
+    pub corrupt: Vec<String>,
 }
 
 // ──────────────────────────────── code index ─────────────────────────────────

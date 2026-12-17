@@ -441,3 +441,18 @@ fn external_tool_subset() {
     assert!(names.contains(&"delete_file".to_string()) && names.contains(&"read_channel".to_string()));
     assert!(!names.contains(&"bash".to_string()) && !names.contains(&"write_file".to_string()));
 }
+
+// ───────────────────────────── stage_ui_build ────────────────────────────────
+
+#[tokio::test]
+async fn stage_ui_build_tool_defaults_to_unsupported() {
+    let h = harness();
+    let ctx = AgentCtx::from_info(&h.info);
+    let env: &dyn AgentEnv = &*h.env;
+    assert!(tool_defs(false).iter().any(|d| d.name == "stage_ui_build"));
+    assert!(tool_defs(true).iter().any(|d| d.name == "stage_ui_build"));
+    assert!(ALL_TOOLS.contains(&"stage_ui_build") && EXTERNAL_TOOLS.contains(&"stage_ui_build"));
+    // An env without a sub-zero connection keeps compiling (default method) and says so.
+    let out = invoke_tool(env, &ctx, "stage_ui_build", json!({"binary": "target/debug/malachite-ui"})).await;
+    assert!(out.is_error && out.output.contains("not supported"), "{}", out.output);
+}

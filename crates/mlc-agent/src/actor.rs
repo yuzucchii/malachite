@@ -13,6 +13,7 @@ use mlc_protocol::{
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 
 /// Messages accepted by an agent's mailbox.
@@ -46,11 +47,27 @@ pub struct AgentOptions {
     pub auto_commit: bool,
     /// Messages of the agent's room loaded into the transcript on its first turn. Default 200.
     pub history_limit: u32,
+    /// External (Claude Code) agents: stop the backend process after this long
+    /// without a turn; the backend session id is kept and the next message
+    /// transparently starts a new process with `--resume`. `None` = never.
+    /// Default 10 minutes.
+    pub idle_stop: Option<Duration>,
 }
+
+/// Default [`AgentOptions::idle_stop`].
+pub(crate) const DEFAULT_IDLE_STOP: Duration = Duration::from_secs(10 * 60);
 
 impl Default for AgentOptions {
     fn default() -> Self {
-        Self { context_window: None, max_steps: 64, compact_threshold: 0.7, repo_map_budget: None, auto_commit: true, history_limit: 200 }
+        Self {
+            context_window: None,
+            max_steps: 64,
+            compact_threshold: 0.7,
+            repo_map_budget: None,
+            auto_commit: true,
+            history_limit: 200,
+            idle_stop: Some(DEFAULT_IDLE_STOP),
+        }
     }
 }
 
@@ -174,6 +191,22 @@ impl Runner {
             st.shutdown().await;
         }
     }
+
+    /// Does this agent hold a backend process that idles?
+    fn has_idle_process(&self) -> bool { matches!(&self.kind, Kind::External(st) if st.has_session()) }
+
+    /// Idle reaping: stop the backend process, keep its session for `--resume`.
+    async fn idle_stop(&mut self) {
+        if let Kind::External(st) = &mut self.kind
+            && st.suspend().await
+        {
+            tracing::info!("agent {} idle: backend process stopped (resumes on the next message)", self.core.shared.info.lock().id);
+        }
+    }
+}
+
+fn runner_idle_stop(r: Option<&Runner>) -> Option<Duration> {
+    r.and_then(|r| r.core.opts.idle_stop).filter(|d| !d.is_zero())
 }
 
 pub(crate) fn set_state(shared: &Shared, env: &dyn AgentEnv, state: AgentState) {
@@ -220,6 +253,9 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
     let mut token: Option<CancelToken> = None;
     let mut queue: VecDeque<UserInput> = VecDeque::new();
     let mut stopping = false;
+    let idle_stop = runner_idle_stop(idle.as_ref());
+    // When the idle backend process is stopped (set while nothing runs).
+    let mut idle_deadline: Option<tokio::time::Instant> = None;
 
     loop {
         if running.is_none() {
@@ -229,6 +265,7 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
                 let tok = CancelToken::new();
                 let queued: Vec<MessageId> = queue.iter().filter_map(|q| q.message).collect();
                 token = Some(tok.clone());
+                idle_deadline = None;
                 running = Some(Box::pin(r.turn(input, tok, queued)));
             }
         }
@@ -258,7 +295,16 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
             r = async { running.as_mut().expect("running").await }, if running.is_some() => {
                 running = None;
                 token = None;
+                idle_deadline = idle_stop.filter(|_| r.has_idle_process()).map(|d| tokio::time::Instant::now() + d);
                 idle = Some(r);
+            }
+            _ = async { tokio::time::sleep_until(idle_deadline.expect("deadline")).await },
+                if running.is_none() && idle_deadline.is_some() && queue.is_empty() && !stopping =>
+            {
+                idle_deadline = None;
+                if let Some(r) = idle.as_mut() {
+                    r.idle_stop().await;
+                }
             }
         }
     }

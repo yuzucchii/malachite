@@ -11,8 +11,13 @@
 //! Apple Events (`open`, `osascript`) are unavailable.
 //! The child runs in its own process group, which is killed on timeout (and
 //! when background processes keep the output pipes open after the shell exits).
+//!
+//! Every command is tagged for sub-zero ([`subzero_env`]): `MLC_SZ` with its
+//! owner, lifetime `bounded`, deadline = start + `timeout`, and the command's
+//! policy signature, so even detached descendants are attributed and bounded.
 
 use crate::pathutil::{home, lexical, secret_dirs};
+use mlc_protocol::subzero::{parse_tag_value, tag_env_here, LifetimeKind, ProcOwner, ENV_RUN, ENV_TAG};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -102,6 +107,59 @@ impl ExecRequest {
         self.cwd = cwd.into();
         self
     }
+    /// Attribute the command (and its descendants) to `owner` for sub-zero:
+    /// sets `MLC_SZ` in [`ExecRequest::env`] (an explicit tag there wins over
+    /// the workdir-based default of [`subzero_owner`]).
+    pub fn owner(mut self, owner: &ProcOwner) -> Self {
+        self.env.retain(|(k, _)| k != ENV_TAG);
+        let run = std::env::var(ENV_RUN).unwrap_or_default();
+        self.env.push((ENV_TAG.to_string(), format!("{run}/{}", owner.tag())));
+        self
+    }
+}
+
+/// Who a command belongs to, for sub-zero: the owner of an `MLC_SZ` tag in
+/// `req.env` if the spawner set one (see [`ExecRequest::owner`]); else the
+/// agent whose working copy is the workdir (the daemon lays them out as
+/// `…/work/<agent id>`); else `other:exec`.
+pub fn subzero_owner(req: &ExecRequest) -> ProcOwner {
+    if let Some((_, v)) = req.env.iter().rev().find(|(k, _)| k == ENV_TAG)
+        && let Some((_, owner)) = parse_tag_value(v)
+    {
+        return owner;
+    }
+    let w = lexical(&req.workdir);
+    if w.parent().and_then(|p| p.file_name()).is_some_and(|n| n == "work")
+        && let Some(id) = w.file_name().and_then(|n| n.to_str()).and_then(|n| n.parse::<mlc_protocol::AgentId>().ok())
+    {
+        return ProcOwner::Agent(id);
+    }
+    ProcOwner::Other("exec".into())
+}
+
+/// Normalized signature of a command line for sub-zero's duration history
+/// (the first simple command, e.g. `cargo test`). `None` if nothing parses.
+pub fn command_signature(command: &str) -> Option<String> {
+    let cmds = crate::parse::parse(command);
+    let sig = crate::signature::signature(cmds.first()?);
+    let sig = sig.trim();
+    (!sig.is_empty()).then(|| sig.chars().take(120).collect())
+}
+
+/// The sub-zero tag variables for `req`: owner ([`subzero_owner`]), lifetime
+/// `bounded`, deadline `started_ms + timeout`, signature. Variables the spawner
+/// already put in `req.env` (other than the tag itself) are kept as given.
+pub fn subzero_env(req: &ExecRequest, started_ms: mlc_protocol::Millis) -> Vec<(String, String)> {
+    let owner = subzero_owner(req);
+    let deadline = started_ms.saturating_add(req.timeout.as_millis().min(u64::MAX as u128) as u64);
+    let sig = command_signature(&req.command);
+    let mut env = tag_env_here(&owner, LifetimeKind::Bounded, Some(deadline), sig.as_deref());
+    // Keep a run id the spawner chose explicitly.
+    if let Some((_, v)) = req.env.iter().rev().find(|(k, _)| k == ENV_TAG) {
+        env[0].1 = v.clone();
+    }
+    env.retain(|(k, _)| k == ENV_TAG || !req.env.iter().any(|(rk, _)| rk == k));
+    env
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -524,6 +582,11 @@ pub async fn exec(req: ExecRequest) -> Result<ExecOutput, ExecError> {
     for (k, v) in &req.env {
         cmd.env(k, v);
     }
+    // sub-zero attribution (after req.env: the computed tag is authoritative).
+    let started_ms = mlc_protocol::now_ms();
+    for (k, v) in subzero_env(&req, started_ms) {
+        cmd.env(k, v);
+    }
     cmd.current_dir(&cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -534,6 +597,17 @@ pub async fn exec(req: ExecRequest) -> Result<ExecOutput, ExecError> {
     tracing::debug!(command = %req.command, cwd = %cwd.display(), sandboxed = req.sandboxed, network = req.allow_network, "exec");
     let mut child = cmd.spawn()?;
     let pgid = child.id().map(|p| p as i32).unwrap_or(0);
+    // The env tag of platform binaries (sandbox-exec, bash) is invisible to
+    // other processes on macOS: report the child explicitly.
+    if pgid > 0 {
+        mlc_protocol::subzero::report_spawn(mlc_protocol::subzero::Spawned {
+            pid: pgid as u32,
+            owner: subzero_owner(&req),
+            lifetime: LifetimeKind::Bounded,
+            deadline_ms: Some(started_ms.saturating_add(req.timeout.as_millis().min(u64::MAX as u128) as u64)),
+            signature: command_signature(&req.command),
+        });
+    }
     let out_task = child.stdout.take().map(|s| tokio::spawn(read_tail(s, req.max_output)));
     let err_task = child.stderr.take().map(|s| tokio::spawn(read_tail(s, req.max_output)));
 

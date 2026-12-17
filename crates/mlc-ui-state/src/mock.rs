@@ -6,10 +6,18 @@
 //! fake streamed turn: `ContextInjected` → reasoning (word by word) → a tool
 //! call + result → (every Nth turn) a permission request that blocks until
 //! `ResolvePermission` → streamed text → a commit → usage.
+//!
+//! It also fakes sub-zero (`Request::Subzero`): a few supervised processes
+//! per seeded agent (an agent-backend lease, a bounded `bash`), one unbounded
+//! `vite dev` and one overdue `cargo test` that need attention, a budget
+//! derived from 10 cores / 16 GiB, the `mlcd` daemon and a staged candidate
+//! UI build. Actions mutate that data and emit `Event::Subzero` updates
+//! synchronously (no background threads).
 
 use crate::source::{BoxFuture, ConnectionState, DataSource, SourceEvent, Subscribers};
 use futures::FutureExt;
 use futures::channel::mpsc;
+use mlc_protocol::subzero::*;
 use mlc_protocol::*;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -72,7 +80,27 @@ struct Db {
     branches: HashMap<CategoryId, Vec<BranchInfo>>,
     diffs: HashMap<ChangesetId, Vec<FileChange>>,
     index: HashMap<CategoryId, IndexStats>,
+    sz: MockSz,
 }
+
+/// Fake sub-zero state.
+#[derive(Default)]
+struct MockSz {
+    procs: Vec<ProcInfo>,
+    daemons: Vec<DaemonInfo>,
+    builds: Vec<UiBuild>,
+    overrides: BudgetOverrides,
+    next_pid: u32,
+    started_ms: Millis,
+}
+
+const GIB: u64 = 1024 * 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
+/// Mock hardware: 10 cores (6P + 4E), 16 GiB.
+const MOCK_CORES: u32 = 10;
+const MOCK_MEM: u64 = 16 * GIB;
+const MOCK_HEADROOM: u64 = 4 * GIB;
+const MOCK_GPU: u64 = 12 * GIB;
 
 fn rpc_err(code: ErrorCode, msg: impl Into<String>) -> String { RpcError::new(code, msg).to_string() }
 fn not_found(what: impl std::fmt::Display) -> String { RpcError::not_found(what).to_string() }
@@ -129,6 +157,7 @@ impl MockSource {
                 },
             ];
         }
+        inner.db.lock().sz_init();
         let src = MockSource { inner };
         if seed {
             src.seed_demo();
@@ -325,6 +354,8 @@ impl MockInner {
                 a.state = AgentState::Stopped;
                 let a = a.clone();
                 self.emit(Event::AgentUpserted(a));
+                // A stopped agent's processes are released.
+                self.sz_release(db, &ProcOwner::Agent(id));
                 Response::Ok
             }
             Request::SetPermissionMode { agent, mode } => {
@@ -454,6 +485,11 @@ impl MockInner {
                 Response::Ok
             }
             Request::Shutdown => Response::Ok,
+            // ── VCS GC / sub-zero (mock: inert) ──
+            Request::VcsGc { dry_run, .. } => Response::Gc(GcReport { dry_run, ..GcReport::default() }),
+            Request::VcsGcRecover { .. } => Response::Ok,
+            Request::VcsFsck { .. } => Response::Fsck(FsckReport::default()),
+            Request::Subzero { request } => Response::Subzero(self.handle_subzero(db, request)?),
         })
     }
 
@@ -983,6 +1019,471 @@ fn turn_body(t: &Turn<'_>, info: &AgentInfo, turn_no: u32, every: u32, user_text
     t.push(Part::Commit { changeset: changeset.id, summary: changeset.message.clone(), files_changed: changeset.files_changed })?;
     t.push(Part::Usage { input_tokens: 1834 + 40 * user_text.len() as u64, output_tokens: 220, cached_tokens: 1200 })?;
     Ok(())
+}
+
+// ───────────────────────────── fake sub-zero ─────────────────────────────
+
+fn sz_err(code: ErrorCode, msg: impl Into<String>) -> String { rpc_err(code, msg) }
+
+fn signature_of(argv: &[String]) -> String {
+    let base = |s: &String| s.rsplit('/').next().unwrap_or(s).to_string();
+    let mut it = argv.iter();
+    let Some(first) = it.next() else { return String::new() };
+    let mut sig = base(first);
+    // `node …/vite dev` → `vite dev`
+    if sig == "node" && let Some(script) = it.next() {
+        sig = base(script);
+    }
+    if let Some(sub) = it.find(|a| !a.starts_with('-')) {
+        sig.push(' ');
+        sig.push_str(sub);
+    }
+    sig
+}
+
+/// What a new mock process looks like.
+pub(super) struct ProcSpec {
+    pub owner: ProcOwner,
+    pub argv: Vec<String>,
+    pub lifetime: LifetimeKind,
+    pub estimate: EstimateSource,
+    /// Deadline relative to the start, for bounded processes.
+    pub budget_ms: Option<u64>,
+    pub started_ago_ms: u64,
+    pub mem_bytes: u64,
+    pub cpu_cores: f32,
+    pub tracked_via: TrackedVia,
+}
+
+impl ProcSpec {
+    pub(super) fn new(owner: ProcOwner, argv: &[&str], lifetime: LifetimeKind) -> Self {
+        ProcSpec {
+            owner,
+            argv: argv.iter().map(|s| s.to_string()).collect(),
+            lifetime,
+            estimate: EstimateSource::Unknown,
+            budget_ms: None,
+            started_ago_ms: 0,
+            mem_bytes: 32 * MIB,
+            cpu_cores: 0.05,
+            tracked_via: TrackedVia::Tag,
+        }
+    }
+}
+
+impl Db {
+    fn sz_init(&mut self) {
+        self.sz.next_pid = 40_100;
+        self.sz.started_ms = now_ms().saturating_sub(3 * 3_600_000);
+        let subzero = ProcSpec {
+            mem_bytes: 18 * MIB,
+            cpu_cores: 0.02,
+            started_ago_ms: 3 * 3_600_000,
+            tracked_via: TrackedVia::Launched,
+            ..ProcSpec::new(ProcOwner::SubZero, &["subzero", "run"], LifetimeKind::Daemon)
+        };
+        self.sz_add(subzero);
+        let mlcd = self.sz_add(ProcSpec {
+            mem_bytes: 142 * MIB,
+            cpu_cores: 0.15,
+            started_ago_ms: 3 * 3_600_000 - 2_000,
+            tracked_via: TrackedVia::Launched,
+            ..ProcSpec::new(ProcOwner::Daemon("mlcd".into()), &["mlcd"], LifetimeKind::Daemon)
+        });
+        self.sz_add(ProcSpec {
+            mem_bytes: 380 * MIB,
+            cpu_cores: 0.3,
+            started_ago_ms: 3 * 3_600_000 - 3_000,
+            tracked_via: TrackedVia::Launched,
+            ..ProcSpec::new(ProcOwner::Ui, &["malachite-ui"], LifetimeKind::Daemon)
+        });
+        self.sz.daemons = vec![
+            DaemonInfo {
+                name: "mlcd".into(),
+                path: paths::daemons_dir().join("mlcd.bash"),
+                enabled: true,
+                header: DaemonHeader {
+                    description: Some("Malachite core daemon (agents, VCS, index)".into()),
+                    mem_bytes: Some(2 * GIB),
+                    cpu_cores: Some(2.0),
+                    restart: RestartPolicy::Always,
+                },
+                running: Some(mlcd.key),
+                restarts: 0,
+                last_exit: None,
+            },
+            DaemonInfo {
+                name: "docs-preview".into(),
+                path: paths::daemons_dir().join("docs-preview.bash"),
+                enabled: false,
+                header: DaemonHeader {
+                    description: Some("mdbook serve for the docs site".into()),
+                    mem_bytes: Some(256 * MIB),
+                    cpu_cores: Some(0.5),
+                    restart: RestartPolicy::OnFailure,
+                },
+                running: None,
+                restarts: 0,
+                last_exit: Some(ProcState::Exited { code: Some(0), signal: None }),
+            },
+        ];
+        let now = now_ms();
+        self.sz.builds = vec![
+            UiBuild {
+                id: "2026-12-17-a41f".into(),
+                path: paths::ui_builds_dir().join("2026-12-17-a41f"),
+                created_ms: now.saturating_sub(20 * 60_000),
+                status: UiBuildStatus::Candidate,
+                current: false,
+                previous: false,
+                note: Some("Quill: denser process rows and a budget meter (staged from #ui)".into()),
+            },
+            UiBuild {
+                id: "2026-12-15-7c1e".into(),
+                path: paths::ui_builds_dir().join("2026-12-15-7c1e"),
+                created_ms: now.saturating_sub(2 * 86_400_000),
+                status: UiBuildStatus::Good,
+                current: true,
+                previous: false,
+                note: None,
+            },
+        ];
+    }
+
+    /// Add a process (no event).
+    pub(super) fn sz_add(&mut self, spec: ProcSpec) -> ProcInfo {
+        let now = now_ms();
+        let pid = self.sz.next_pid;
+        self.sz.next_pid += 7;
+        let started_ms = now.saturating_sub(spec.started_ago_ms);
+        let deadline_ms = match spec.lifetime {
+            LifetimeKind::Bounded => spec.budget_ms.map(|b| started_ms + b),
+            _ => None,
+        };
+        let state = if deadline_ms.is_some_and(|d| d < now) { ProcState::Overdue } else { ProcState::Running };
+        let p = ProcInfo {
+            key: ProcKey { pid, start_us: started_ms * 1000 + pid as u64 % 1000 },
+            ppid: 1,
+            pgid: pid,
+            signature: signature_of(&spec.argv),
+            owner: spec.owner,
+            argv: spec.argv,
+            started_ms,
+            lifetime: spec.lifetime,
+            estimate: spec.estimate,
+            deadline_ms,
+            mem_bytes: spec.mem_bytes,
+            cpu_cores: spec.cpu_cores,
+            state,
+            tracked_via: spec.tracked_via,
+        };
+        self.sz.procs.push(p.clone());
+        p
+    }
+
+    fn sz_budget(&self) -> BudgetUsage {
+        let o = &self.sz.overrides;
+        let budget = Budget {
+            cpu_cores: o.cpu_cores.unwrap_or(MOCK_CORES as f32),
+            mem_bytes: o.mem_bytes.unwrap_or(MOCK_MEM - o.headroom_bytes.unwrap_or(MOCK_HEADROOM)),
+            gpu_mem_bytes: o.gpu_mem_bytes.unwrap_or(MOCK_GPU),
+            disk_bytes: o.disk_bytes,
+        };
+        // mlcd and the UI get a reserve; live agents share the rest equally.
+        let reserve = Budget { cpu_cores: 1.0, mem_bytes: GIB, gpu_mem_bytes: GIB, disk_bytes: None };
+        let mut owners: Vec<ProcOwner> = Vec::new();
+        for p in &self.sz.procs {
+            if !owners.contains(&p.owner) {
+                owners.push(p.owner.clone());
+            }
+        }
+        let agents = owners.iter().filter(|o| matches!(o, ProcOwner::Agent(_))).count().max(1);
+        let agent_share = Budget {
+            cpu_cores: ((budget.cpu_cores - 2.0 * reserve.cpu_cores) / agents as f32).max(0.5),
+            mem_bytes: budget.mem_bytes.saturating_sub(2 * reserve.mem_bytes) / agents as u64,
+            gpu_mem_bytes: budget.gpu_mem_bytes.saturating_sub(2 * reserve.gpu_mem_bytes) / agents as u64,
+            disk_bytes: None,
+        };
+        let per_owner = owners
+            .into_iter()
+            .map(|owner| {
+                let mine = self.sz.procs.iter().filter(|p| p.owner == owner);
+                let (cpu, mem, n) = mine.fold((0.0f32, 0u64, 0u32), |(c, m, n), p| (c + p.cpu_cores, m + p.mem_bytes, n + 1));
+                let share = if matches!(owner, ProcOwner::Agent(_)) { agent_share.clone() } else { reserve.clone() };
+                OwnerUsage { owner, share, cpu_cores: cpu, mem_bytes: mem, procs: n }
+            })
+            .collect();
+        BudgetUsage {
+            hardware: Hardware {
+                cpu_model: "Apple M2 Pro (mock)".into(),
+                cores: MOCK_CORES,
+                perf_cores: 6,
+                efficiency_cores: 4,
+                mem_bytes: MOCK_MEM,
+            },
+            cpu_cores: self.sz.procs.iter().map(|p| p.cpu_cores).sum(),
+            mem_bytes: self.sz.procs.iter().map(|p| p.mem_bytes).sum(),
+            budget,
+            per_owner,
+        }
+    }
+
+    fn sz_proc_mut(&mut self, key: ProcKey) -> Result<&mut ProcInfo, String> {
+        self.sz.procs.iter_mut().find(|p| p.key == key).ok_or_else(|| not_found("process"))
+    }
+}
+
+impl MockInner {
+    fn sz_emit(&self, ev: SzEvent) { self.emit(Event::Subzero(ev)); }
+
+    fn sz_emit_budget(&self, db: &Db) { self.sz_emit(SzEvent::BudgetUpdated(db.sz_budget())); }
+
+    /// Remove a process and announce its exit.
+    fn sz_exit(&self, db: &mut Db, key: ProcKey, state: ProcState) -> Option<ProcInfo> {
+        let ix = db.sz.procs.iter().position(|p| p.key == key)?;
+        let p = db.sz.procs.remove(ix);
+        self.sz_emit(SzEvent::ProcExited { key, owner: p.owner.clone(), state });
+        Some(p)
+    }
+
+    /// Terminate everything `owner` owns.
+    fn sz_release(&self, db: &mut Db, owner: &ProcOwner) {
+        let keys: Vec<ProcKey> = db.sz.procs.iter().filter(|p| &p.owner == owner).map(|p| p.key).collect();
+        if keys.is_empty() {
+            return;
+        }
+        for key in keys {
+            self.sz_exit(db, key, ProcState::Exited { code: None, signal: Some(15) });
+        }
+        self.sz_emit_budget(db);
+    }
+
+    fn sz_start_daemon(&self, db: &mut Db, name: &str) -> ProcKey {
+        let argv = if name == "mlcd" { vec!["mlcd".to_string()] } else { vec!["/bin/bash".into(), format!("{name}.bash")] };
+        let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let p = db.sz_add(ProcSpec {
+            mem_bytes: 64 * MIB,
+            cpu_cores: 0.05,
+            tracked_via: TrackedVia::Launched,
+            ..ProcSpec::new(ProcOwner::Daemon(name.to_string()), &argv, LifetimeKind::Daemon)
+        });
+        self.sz_emit(SzEvent::ProcStarted(p.clone()));
+        p.key
+    }
+
+    fn handle_subzero(&self, db: &mut Db, request: SzRequest) -> Result<SzResponse, String> {
+        Ok(match request {
+            SzRequest::Hello { .. } => SzResponse::Hello { protocol_version: SUBZERO_PROTOCOL_VERSION, version: "mock".into() },
+            SzRequest::Subscribe | SzRequest::RenewLease { .. } | SzRequest::LaunchUi { .. } | SzRequest::Shutdown => SzResponse::Ok,
+            SzRequest::Status => {
+                SzResponse::Status(SzStatus {
+                    version: "mock".into(),
+                    run: "mock-run".into(),
+                    pid: 40_100,
+                    started_ms: db.sz.started_ms,
+                    launchd: false,
+                    procs: db.sz.procs.len() as u32,
+                    overdue: db.sz.procs.iter().filter(|p| p.state == ProcState::Overdue).count() as u32,
+                    unbounded: db.sz.procs.iter().filter(|p| p.lifetime == LifetimeKind::Unbounded).count() as u32,
+                })
+            }
+            SzRequest::ListProcs { owner } => {
+                SzResponse::Procs(db.sz.procs.iter().filter(|p| owner.as_ref().is_none_or(|o| &p.owner == o)).cloned().collect())
+            }
+            SzRequest::Register { pid, owner, lifetime, deadline_ms, signature } => {
+                let mut spec = ProcSpec::new(owner, &[&format!("pid-{pid}")], lifetime);
+                spec.tracked_via = TrackedVia::Registered;
+                if let Some(d) = deadline_ms {
+                    spec.budget_ms = Some(d.saturating_sub(now_ms()));
+                    spec.estimate = EstimateSource::Hint;
+                }
+                let mut p = db.sz_add(spec);
+                if let Some(sig) = signature {
+                    p.signature = sig.clone();
+                    db.sz_proc_mut(p.key)?.signature = sig;
+                }
+                self.sz_emit(SzEvent::ProcStarted(p.clone()));
+                self.sz_emit_budget(db);
+                SzResponse::Proc(p)
+            }
+            SzRequest::ReleaseOwner { owner } => {
+                self.sz_release(db, &owner);
+                SzResponse::Ok
+            }
+            SzRequest::Extend { key, by_ms } => {
+                let now = now_ms();
+                let p = db.sz_proc_mut(key)?;
+                match by_ms {
+                    Some(ms) => {
+                        if p.lifetime == LifetimeKind::Unbounded {
+                            p.lifetime = LifetimeKind::Bounded;
+                        }
+                        p.estimate = EstimateSource::Hint;
+                        p.deadline_ms = Some(p.deadline_ms.unwrap_or(now).max(now) + ms);
+                        if p.state == ProcState::Overdue {
+                            p.state = ProcState::Running;
+                        }
+                    }
+                    // Acknowledge: stop flagging (an overdue process keeps running).
+                    None => {
+                        if p.state == ProcState::Overdue {
+                            p.state = ProcState::Running;
+                        }
+                    }
+                }
+                let p = p.clone();
+                self.sz_emit(SzEvent::ProcUpdated(p.clone()));
+                SzResponse::Proc(p)
+            }
+            SzRequest::Kill { key } => {
+                if self.sz_exit(db, key, ProcState::Exited { code: None, signal: Some(15) }).is_none() {
+                    return Err(not_found("process"));
+                }
+                self.sz_emit_budget(db);
+                SzResponse::Ok
+            }
+            SzRequest::PromoteToDaemon { key, name } => {
+                let name = name.trim().to_string();
+                let valid = !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+                if !valid {
+                    return Err(sz_err(ErrorCode::BadRequest, "daemon names use letters, digits, '-' and '_'"));
+                }
+                if db.sz.daemons.iter().any(|d| d.name == name) {
+                    return Err(sz_err(ErrorCode::Conflict, format!("daemon `{name}` already exists")));
+                }
+                let p = db.sz_proc_mut(key)?.clone();
+                let d = DaemonInfo {
+                    path: paths::daemons_dir().join(format!("{name}.bash")),
+                    name,
+                    enabled: false,
+                    header: DaemonHeader { description: Some(format!("Promoted from `{}`", p.argv.join(" "))), ..DaemonHeader::default() },
+                    running: None,
+                    restarts: 0,
+                    last_exit: None,
+                };
+                db.sz.daemons.push(d.clone());
+                db.sz.daemons.sort_by(|a, b| a.name.cmp(&b.name));
+                self.sz_emit(SzEvent::DaemonChanged(d.clone()));
+                SzResponse::Daemon(d)
+            }
+            SzRequest::Budget => SzResponse::Budget(db.sz_budget()),
+            SzRequest::SetBudget { overrides } => {
+                db.sz.overrides = overrides;
+                let b = db.sz_budget();
+                self.sz_emit(SzEvent::BudgetUpdated(b.clone()));
+                SzResponse::Budget(b)
+            }
+            SzRequest::ListDaemons => SzResponse::Daemons(db.sz.daemons.clone()),
+            SzRequest::EnableDaemon { name } => {
+                let ix = db.sz.daemons.iter().position(|d| d.name == name).ok_or_else(|| not_found("daemon"))?;
+                if db.sz.daemons[ix].running.is_none() {
+                    let key = self.sz_start_daemon(db, &name);
+                    db.sz.daemons[ix].running = Some(key);
+                    self.sz_emit_budget(db);
+                }
+                let d = &mut db.sz.daemons[ix];
+                d.enabled = true;
+                let d = d.clone();
+                self.sz_emit(SzEvent::DaemonChanged(d.clone()));
+                SzResponse::Daemon(d)
+            }
+            SzRequest::DisableDaemon { name } => {
+                let ix = db.sz.daemons.iter().position(|d| d.name == name).ok_or_else(|| not_found("daemon"))?;
+                let exit = ProcState::Exited { code: None, signal: Some(15) };
+                if let Some(key) = db.sz.daemons[ix].running.take() {
+                    self.sz_exit(db, key, exit.clone());
+                    db.sz.daemons[ix].last_exit = Some(exit);
+                    self.sz_emit_budget(db);
+                }
+                let d = &mut db.sz.daemons[ix];
+                d.enabled = false;
+                let d = d.clone();
+                self.sz_emit(SzEvent::DaemonChanged(d.clone()));
+                SzResponse::Daemon(d)
+            }
+            SzRequest::RestartDaemon { name } => {
+                let ix = db.sz.daemons.iter().position(|d| d.name == name).ok_or_else(|| not_found("daemon"))?;
+                if !db.sz.daemons[ix].enabled {
+                    return Err(sz_err(ErrorCode::BadRequest, format!("daemon `{name}` is not enabled")));
+                }
+                let exit = ProcState::Exited { code: None, signal: Some(15) };
+                if let Some(old) = db.sz.daemons[ix].running.take() {
+                    self.sz_exit(db, old, exit.clone());
+                }
+                let key = self.sz_start_daemon(db, &name);
+                let d = &mut db.sz.daemons[ix];
+                d.running = Some(key);
+                d.restarts += 1;
+                d.last_exit = Some(exit);
+                let d = d.clone();
+                self.sz_emit(SzEvent::DaemonChanged(d.clone()));
+                self.sz_emit_budget(db);
+                SzResponse::Daemon(d)
+            }
+            SzRequest::ListUiBuilds => SzResponse::UiBuilds(db.sz.builds.clone()),
+            SzRequest::StageUiBuild { binary: _, note } => {
+                let now = now_ms();
+                let id = format!("mock-{now}-{}", db.sz.builds.len());
+                let b = UiBuild {
+                    path: paths::ui_builds_dir().join(&id),
+                    id,
+                    created_ms: now,
+                    status: UiBuildStatus::Candidate,
+                    current: false,
+                    previous: false,
+                    note,
+                };
+                db.sz.builds.insert(0, b.clone());
+                self.sz_emit(SzEvent::UiBuildChanged(b.clone()));
+                SzResponse::UiBuild(b)
+            }
+            SzRequest::ApplyUiBuild { id } => {
+                let ix = db.sz.builds.iter().position(|b| b.id == id).ok_or_else(|| not_found("UI build"))?;
+                if db.sz.builds[ix].status == UiBuildStatus::Bad {
+                    return Err(sz_err(ErrorCode::BadRequest, "this build crashed during probation"));
+                }
+                if db.sz.builds[ix].current {
+                    return Ok(SzResponse::UiBuild(db.sz.builds[ix].clone()));
+                }
+                let mut changed = Vec::new();
+                for (i, b) in db.sz.builds.iter_mut().enumerate() {
+                    let (cur, prev) = (b.current, b.previous);
+                    b.previous = b.current;
+                    b.current = i == ix;
+                    if b.current {
+                        b.previous = false;
+                    }
+                    if (cur, prev) != (b.current, b.previous) {
+                        changed.push(b.clone());
+                    }
+                }
+                // The mock "survives" probation immediately.
+                db.sz.builds[ix].status = UiBuildStatus::Good;
+                let applied = db.sz.builds[ix].clone();
+                for b in changed {
+                    let b = if b.id == applied.id { applied.clone() } else { b };
+                    self.sz_emit(SzEvent::UiBuildChanged(b));
+                }
+                SzResponse::UiBuild(applied)
+            }
+            SzRequest::RollbackUi => {
+                let to = db.sz.builds.iter().position(|b| b.previous).ok_or_else(|| sz_err(ErrorCode::BadRequest, "no previous UI build"))?;
+                let from = db.sz.builds.iter().position(|b| b.current);
+                for (i, b) in db.sz.builds.iter_mut().enumerate() {
+                    b.current = i == to;
+                    b.previous = Some(i) == from;
+                }
+                let to_id = db.sz.builds[to].id.clone();
+                let from_id = from.map(|f| db.sz.builds[f].id.clone()).unwrap_or_default();
+                self.sz_emit(SzEvent::UiRolledBack { from: from_id, to: to_id, reason: "requested by the user".into() });
+                let changed: Vec<UiBuild> = db.sz.builds.iter().filter(|b| b.current || b.previous).cloned().collect();
+                for b in changed {
+                    self.sz_emit(SzEvent::UiBuildChanged(b));
+                }
+                SzResponse::Ok
+            }
+        })
+    }
 }
 
 mod seed;

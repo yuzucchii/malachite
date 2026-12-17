@@ -1,6 +1,8 @@
 //! # mlc — the Malachite command line client
 //!
-//! A thin client of `mlcd` over [`mlc_client`]. The binary (`src/main.rs`)
+//! A thin client of `mlcd` over [`mlc_client`]. Every command that needs
+//! `mlcd` first requires sub-zero, Malachite's init system, and refuses to run
+//! without it (see [`subzero`]). The binary (`src/main.rs`)
 //! only parses arguments and calls [`run`]. Modules are public so the pure
 //! pieces (room addressing, formatting, live rendering) can be reused and
 //! tested.
@@ -13,6 +15,7 @@ pub mod format;
 pub mod live;
 pub mod room;
 pub mod style;
+pub mod subzero;
 
 pub use cli::Cli;
 pub use commands::{Ctx, run};

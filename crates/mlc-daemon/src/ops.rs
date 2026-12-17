@@ -67,7 +67,9 @@ pub(crate) fn start_indexing(core: &Arc<Core>, rt: Arc<CatRt>) {
     });
 }
 
-/// Load the runtimes of every stored category (daemon start).
+/// Load the runtimes of every stored category (daemon start), then make sure
+/// the built-in "Malachite" system category exists and its live widgets are
+/// in sync ([`crate::system`]).
 pub(crate) async fn load_categories(core: &Arc<Core>) -> anyhow::Result<()> {
     for cat in core.store.list_categories()? {
         match open_category_rt(core, cat.id, &cat.root, None).await {
@@ -78,10 +80,17 @@ pub(crate) async fn load_categories(core: &Arc<Core>) -> anyhow::Result<()> {
             Err(e) => tracing::warn!("category {} ({}): {}", cat.name, cat.id, e.message),
         }
     }
+    crate::system::start(core).await;
     Ok(())
 }
 
 pub(crate) async fn create_category(core: &Arc<Core>, name: &str, root: PathBuf) -> RpcResult<Category> {
+    let general = core.cfg.create_general_channel;
+    create_category_with(core, name, root, general).await
+}
+
+/// [`create_category`] with explicit control over the `#general` channel.
+pub(crate) async fn create_category_with(core: &Arc<Core>, name: &str, root: PathBuf, general_channel: bool) -> RpcResult<Category> {
     let name = name.trim().to_string();
     if name.is_empty() {
         return Err(RpcError::bad_request("category name is empty"));
@@ -110,7 +119,7 @@ pub(crate) async fn create_category(core: &Arc<Core>, name: &str, root: PathBuf)
     }
     core.cats.write().insert(id, rt.clone());
     core.publish(Event::CategoryUpserted(cat.clone()));
-    if core.cfg.create_general_channel {
+    if general_channel {
         create_channel(core, id, "general", ChannelKind::Text, None)?;
     }
     start_indexing(core, rt);

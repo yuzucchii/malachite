@@ -30,6 +30,8 @@ mod env;
 mod handlers;
 mod ops;
 mod server;
+mod subzero;
+mod system;
 
 pub use backends::{API_KEY_SETTING_PREFIX, CUSTOM_PROVIDERS_SETTING};
 pub use config::DaemonConfig;
@@ -112,6 +114,7 @@ impl Daemon {
         }
 
         core.restore_agents().await;
+        subzero::start(&core);
 
         // ── background tasks ──
         let (done_tx, done_rx) = watch::channel(false);
@@ -176,6 +179,7 @@ async fn teardown(core: &Arc<Core>) {
     tracing::info!("mlcd shutting down");
     core.shutting_down.store(true, Ordering::SeqCst);
     core.stop_agents_where(|_| true).await;
+    subzero::stop(core);
     let c = core.clone();
     let _ = tokio::task::spawn_blocking(move || c.checkpoint_live()).await;
     let rts: Vec<_> = core.cats.read().values().cloned().collect();

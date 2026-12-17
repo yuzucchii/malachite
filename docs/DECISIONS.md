@@ -50,3 +50,58 @@ The owner was away while these were made. Each entry gives the decision and the 
 15. **Network stays on by default** for sandboxed commands, so package managers work. Turn it off per
     daemon config if you want agents to be fully offline.
 16. Added to the protocol during integration: `Request::SetApiKey`, `Response::Exported { sha, git_ref }`.
+
+### sub-zero, resource discipline, VCS GC (owner interview, 2026-12-17)
+17. **sub-zero is an init system for Malachite's own processes only.** It supervises everything Malachite spawns and
+    their descendants, including detached ones. It never watches the user's other processes.
+18. **It is started by launchd** (LaunchAgent `dev.malachite.subzero`, KeepAlive), so it survives UI and mlcd crashes.
+    **Malachite refuses to run without it.** Installing it is an explicit user command. Tests use an in-process mode
+    that is only honoured when `MLC_HOME` is set.
+19. **Daemons are bash scripts** that the user enables explicitly and can read and edit. mlcd is one of them.
+    Nothing else may run forever.
+20. **Budget:** all CPU cores, RAM = total − 4 GiB, GPU memory assumed 12 GiB (unified memory).
+    Enforcement is graduated: background QoS → SIGTERM → SIGKILL.
+21. **Every process gets a timeout:**
+    * The deadline is estimated from argv (editable rules plus learned p95 history).
+    * After 2× the estimate it is flagged in the GUI, not killed.
+    * Processes with no estimate are shown in the GUI and never auto-closed, but resource caps always apply.
+22. **Attribution by env tag** (`MLC_SZ`) plus kqueue and ancestry. This needs zero coupling: core crates only set
+    env vars from `mlc_protocol::subzero::tag_env`.
+23. **Hot UI in two tiers:**
+    * KDL widgets are interpreted and apply live.
+    * Rust UI builds are hot-swapped by sub-zero after a human click, with auto-rollback on a crash within 30 s.
+    * UI customization is agentized through the system category's `#ui` channel.
+24. **Agents are task-scoped** (`finish_task`) for now. 24/7 agents are deferred.
+25. **Reasoning is streamed and never kept** (not persisted, not re-sent).
+26. **CLI follow and REPL modes end after 10 minutes of silence** (`--for` overrides). The owner asked for
+    "predictable, simple".
+27. **Each task gets its own cargo target dir**, deleted when the task finishes. sccache is used if installed
+    (it isn't yet: `brew install sccache` is recommended).
+28. **`delegate` tool:** sub-tasks go to whichever subscription CLIs are installed (claude now), never for code search.
+29. **VCS GC** (`docs/VCS_GC_PLAN.md`): 30 days + last 50 entries per branch, chat is not a root, cruft TTL 24 h with
+    `--recover`, and M5 (incremental mark) is built now.
+30. **Implementation runs in one shared checkout, with disjoint file ownership per agent, instead of git worktrees.**
+    Each worktree would need its own gpui build (a path dependency, so it is recompiled per worktree path) and
+    several GB of target dir. On a 16 GB machine that breaks the very budget this feature introduces. The contract
+    pass (protocol, client, crate skeletons with fixed module signatures) landed first, so parallel agents never
+    edit the same file.
+31. **Spawners report what they start** (`mlc_protocol::subzero::report_spawn` → mlcd → `SzRequest::Register`).
+    On macOS 27, `KERN_PROCARGS2` hides the environment of Apple platform binaries (`/bin/bash`, `/bin/sleep`,
+    `sandbox-exec`, zsh) from every other process, so the `MLC_SZ` tag alone cannot attribute them. The tag stays
+    for ad-hoc-signed binaries. Registration plus ancestry is the primary attribution path; kqueue `NOTE_FORK`
+    triggers `track_descendants` immediately.
+32. **Leases are renewed for every live agent, idle included.** An idle `claude -p` stays up until the actor's
+    10-minute idle stop, so a lease that lapses while mlcd is alive would only produce false "needs attention"
+    notices. A lease now lapses only when mlcd is gone or wedged.
+33. **No catch-all timeout rule ships.** The `match = "*" timeout = "30m"` line in `rules.toml` is commented out, so
+    an unknown command with no spawner deadline shows up as unbounded (GUI, never auto-killed) until history learns
+    it. This matches decision 21. Uncomment it to restore a blanket default.
+34. **The system category is created only for the default data dir** (or with `MLC_SYSTEM_CATEGORY=1`), so embedded
+    test daemons don't get it. If the user already has a category named "Malachite", it is named "Malachite UI".
+35. **`malachite` is a thin launcher.** It asks sub-zero to `LaunchUi`. The real GUI binary is `malachite-ui`.
+    `malachite --mock` runs the GUI in-process for development. The KDL watcher starts only in the real binary
+    (`mlc_ui_app::start_watchers`), because GPUI's deterministic test scheduler rejects the FSEvents thread.
+36. **Open (owner):** mlcd shares the 1.5 GiB / 1-core core reserve with the UI and the CLI. Under sustained
+    pressure sub-zero can therefore deprioritize, and eventually TERM, mlcd itself. `restart=always` brings it back,
+    but running turns are interrupted. Options: `# mlc: mem=4G` in `mlcd.bash` (supported) or exempt `Daemon`
+    owners from TERM/KILL. Left as is for now.

@@ -40,12 +40,23 @@ pub struct DaemonConfig {
     pub index_watch: bool,
     /// Respawn agents that were not stopped when the daemon last exited (default true).
     pub restore_agents: bool,
-    /// Options for every agent actor.
+    /// Options for every agent actor. `agent_options.idle_stop` (default 10
+    /// min) stops an idle Claude Code process; the next message resumes it.
     pub agent_options: AgentOptions,
     /// Create a `#general` text channel in new categories (default true).
     pub create_general_channel: bool,
     /// Bus capacity (events buffered per lagging client).
     pub bus_capacity: usize,
+    /// Link to sub-zero (proxy, events, leases), connecting in the background
+    /// with backoff; its absence is normal (default true).
+    pub subzero: bool,
+    /// sub-zero socket. `None` = `paths::subzero_socket()` (honours
+    /// `MLC_SUBZERO_SOCKET`), resolved when the daemon starts.
+    pub subzero_socket: Option<PathBuf>,
+    /// How often the lease of every active agent is renewed (default 30s).
+    pub lease_interval: Duration,
+    /// Lease length per renewal (default 120s).
+    pub lease_ms: u64,
 }
 
 impl Default for DaemonConfig {
@@ -66,6 +77,10 @@ impl Default for DaemonConfig {
             agent_options: AgentOptions::default(),
             create_general_channel: true,
             bus_capacity: 4096,
+            subzero: true,
+            subzero_socket: None,
+            lease_interval: Duration::from_secs(30),
+            lease_ms: 120_000,
         }
     }
 }
@@ -76,6 +91,9 @@ impl DaemonConfig {
         let data_dir = data_dir.into();
         Self { socket: data_dir.join("mlcd.sock"), data_dir, ..Self::default() }
     }
+
+    /// The sub-zero socket this daemon links to.
+    pub fn resolved_subzero_socket(&self) -> PathBuf { self.subzero_socket.clone().unwrap_or_else(paths::subzero_socket) }
 
     pub fn db_path(&self) -> PathBuf { self.data_dir.join("malachite.db") }
     pub fn auth_dir(&self) -> PathBuf { self.data_dir.join("auth") }
@@ -109,6 +127,7 @@ impl std::fmt::Debug for DaemonConfig {
             .field("extra_backends", &self.extra_backends.iter().map(|b| b.provider().to_string()).collect::<Vec<_>>())
             .field("sandbox", &self.sandbox)
             .field("allow_network", &self.allow_network)
+            .field("subzero", &self.subzero)
             .finish_non_exhaustive()
     }
 }

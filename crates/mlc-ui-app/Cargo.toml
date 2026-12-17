@@ -16,10 +16,14 @@ mlc-ui-workspace.workspace = true
 mlc-ui-state.workspace = true
 mlc-ui-nav.workspace = true
 mlc-ui-chat.workspace = true
+mlc-ui-system.workspace = true
+mlc-ui-kdl.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 anyhow.workspace = true
+mlc-client.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
@@ -27,6 +31,12 @@ gpui = { workspace = true, features = ["test-support"] }
 [lib]
 path = "src/lib.rs"
 
+# Thin launcher: asks sub-zero to run the supervised UI (`--mock` runs it in-process).
 [[bin]]
 name = "malachite"
 path = "src/main.rs"
+
+# The GPUI app itself; sub-zero runs it from `ui/builds/current/`.
+[[bin]]
+name = "malachite-ui"
+path = "src/bin/malachite-ui/main.rs"

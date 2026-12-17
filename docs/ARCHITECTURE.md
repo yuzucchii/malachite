@@ -43,6 +43,17 @@ Hard rules:
 * Everything async runs on Tokio in the core. GPUI code never blocks its foreground thread.
   The UI owns one dedicated Tokio thread for `mlc-client` and bridges to GPUI over channels.
 
+### Process supervision (sub-zero)
+```
+launchd ── subzero (LaunchAgent dev.malachite.subzero, KeepAlive)
+            ├── daemons/mlcd.bash ─ mlcd ─┬─ claude -p … (agent, lease) ─ mlc mcp, Bash tools, LSPs…
+            │                             └─ sandbox-exec bash -lc … (bounded, per tool call)
+            ├── other enabled daemons/*.bash
+            └── malachite-ui (ui/builds/current; hot swap + rollback)
+```
+Every process carries `MLC_SZ=<run>/<owner>` (+ lifetime / deadline / signature), inherited by descendants,
+so sub-zero attributes even setsid'd, reparented children. Nothing Malachite starts is left without an end.
+
 ## On-disk layout
 See `crates/mlc-protocol/src/paths.rs`. Tests MUST set `MLC_HOME` to a temp dir.
 
@@ -175,6 +186,9 @@ Design goals: millions of small concurrent changes, crash isolation, and cheap p
 * **Branches & op log:** `refs.json` is replaced atomically (write tmp + rename). An append-only
   `oplog` records every head move `{op, branch, old, new, time, description}`, which gives undo
   and crash recovery. Branch moves use compare-and-swap per branch, so different branches never block each other.
+  Deleted branches keep their changesets until op-log retention expires (30 days, with a floor of the last 50
+  entries per live branch); compaction then replaces the dropped entries with a leading `snapshot` record, and
+  `undo` stops there.
 * **Actors (Erlang-style):** `Repo::workspace(branch, workdir) -> WorkspaceHandle`. The handle spawns a
   `BranchActor` (tokio task + mpsc mailbox) that owns the working copy and its dirstate
   (`path → (mtime, size, ino, hash)`). Messages: `status`, `diff`, `commit`, `delete_file`,
@@ -259,6 +273,79 @@ streamed output), `agent spawn|ls|stop`, `perm ls|allow|deny`, `policy check <ca
 `mlc_claude_code::mcp::serve_stdio`). Rooms are addressed as `project/#channel`,
 `project/forum/<thread title or id>`, or by raw ids. `--json` prints machine-readable output.
 
+### mlc-subzero — `subzero`, the init system
+Owner decisions are recorded in DECISIONS 17–30. The contract is `mlc_protocol::subzero`, and the client is
+`mlc_client::subzero::SzClient`.
+* **Scope:** only Malachite's processes (everything it spawns and their descendants). It never monitors or touches
+  the user's other processes.
+* **Boot:** LaunchAgent `dev.malachite.subzero` (RunAtLoad, KeepAlive) runs `subzero run`.
+  * `mlc subzero install` is an explicit user action; agents can't run `launchctl`.
+  * **Without the LaunchAgent, Malachite refuses to run** (CLI and UI).
+  * Tests set `MLC_SUBZERO=inproc` together with `MLC_HOME` and run `SubZero::start` in-process.
+* **Daemons:** `$MLC_HOME/daemons/<name>.bash`.
+  * Settings go in a header: `# mlc: description=… mem=2G cpu=2 restart=always|on-failure|never`.
+  * Enabled = a symlink in `daemons/enabled/`.
+  * They run as `/bin/bash <script>` with `MLC_HOME`, `MLC_BIN_DIR`, `MLC_SZ_RUN` and the tag.
+  * Only enabled daemons may run without an end. `mlcd.bash` ships with Malachite and is enabled at install.
+* **Tracking:** a 500 ms scan of `proc_listallpids` → `PROC_PIDTBSDINFO` → `KERN_PROCARGS2` env, which finds
+  `MLC_SZ`. On top of that:
+  * kqueue `EVFILT_PROC` reports exits and forks right away.
+  * Ancestry memory: a child seen under a tracked parent stays tracked after it is reparented.
+  * Identity is (pid, start time).
+  * Processes tagged by a previous run are reaped at start.
+* **Budget:** CPU = all cores; RAM = total − 4 GiB headroom; GPU memory = 12 GiB assumed (unified memory, so it is
+  counted in `ri_phys_footprint`).
+  * mlcd and the UI get a reserve; every live agent gets an equal share of the rest, covering its whole subtree.
+  * Overrides go in `subzero/config.toml`.
+* **Enforcement (graduated):**
+  * `PRIO_DARWIN_BG` (efficiency cores, throttled I/O), then SIGTERM to the group after a grace period, then
+    SIGKILL.
+  * Every step is an `SzEvent::Enforced`, which mlcd posts as a system message into the agent's room.
+  * CPU must stay over budget for 10 consecutive samples before enforcement starts.
+* **Lifetimes:** every process has an effective timeout.
+  * The spawner's deadline (`MLC_SZ_DEADLINE_MS`) wins. Otherwise the estimate = max(rule, p95 × 2), from
+    `subzero/rules.toml` plus `history.json`.
+  * Grace: up to 2× the estimate, then `Overdue` + `NeedsAttention`, and the GUI offers Extend / Kill / Make daemon.
+  * **Unbounded** processes (no estimate) are shown in the GUI and **never auto-closed**. Budget enforcement still
+    applies to them (the tar-pit / miner case).
+  * Agent backend processes hold a **lease** that mlcd renews while the agent works. mlcd stops an idle
+    `claude -p` after 10 minutes and resumes it with `--resume`.
+* **UI ownership:** `malachite` is a thin launcher (`SzRequest::LaunchUi`). sub-zero runs
+  `ui/builds/current/malachite-ui`.
+  * A crash restarts the UI. A crash within 30 s of an apply rolls back to `previous` and marks the build Bad.
+  * `StageUiBuild` → "Apply new UI" card → `ApplyUiBuild`. Agents in mlcd never stop.
+* **Modules:** `proc::{darwin, table}`, `budget`, `estimate`, `enforce`, `daemons`, `launchd`, `ui`, `supervisor`,
+  `server`. The library depends only on `mlc-protocol`.
+
+### Resource discipline (applies to every crate)
+* **UI:**
+  * The Dock drops the entity of any widget that isn't rendered (hidden tab, closed pane) and keeps only its
+    `save_state`; it recreates the widget through the `WidgetRegistry` when it is shown again.
+  * Rendered widgets are memoized with `AnyView::cached`, and `cx.notify()` is called only on real change.
+  * AppStore drops a room's data (history, diffs, search results) as soon as nothing displays it.
+* **CLI create-wait-delete:**
+  * Follow and REPL modes (`tail -f`, `chat`) exit after 10 minutes of silence (`--for <dur>` overrides).
+  * One-shot requests have a 30 s deadline.
+  * `mlc mcp` ends on stdin EOF or when its parent dies.
+* **Agents are task-scoped:**
+  * `finish_task { summary }` ends the agent (`AgentState::Finished`). Its process, working copy and
+    `paths::target_dir` are released; branch and history stay.
+  * Orchestrators fan out to many short task agents instead of one long one.
+* **Artifacts:**
+  * Reasoning streams to the UI and is never kept: not persisted, not re-sent (encrypted items included), dropped
+    at the end of the turn.
+  * Temp files and checkout caches are released when their consumer finishes. VCS GC collects the rest
+    (`docs/VCS_GC_PLAN.md`).
+* **Delegation:** a `delegate` tool runs a sub-task through an installed subscription CLI (claude now; codex/gemini
+  auto-detected) as a supervised child that is created, awaited and deleted. Code search always stays on mlc-index.
+
+### System category (agentized UI)
+* mlcd creates the **"Malachite"** system category once. It has a `#ui` channel where you ask for widgets.
+* KDL widgets live in that category's VCS. Its root is a daemon-owned dir, and `main` is materialized to
+  `paths::ui_widgets_dir()` after every merge into `main`.
+* Rust UI changes: an agent works on the Malachite source category, builds `malachite-ui`, runs the UI tests, then
+  calls `stage_ui_build`. That puts a card in front of the human, and nothing goes live without a click.
+
 ### UI crates (GPUI, `gpui/` local checkout)
 GPUI 0.3 API notes: the entry point is `gpui_platform::application().run(|cx: &mut App| …)`.
 `cx.open_window(opts, |window, cx| cx.new(|cx| View::new(window, cx)))` returns a Task; call
@@ -297,6 +384,13 @@ data_table.rs, popover.rs, drag_drop.rs, tree.rs) and `gpui/docs/`; don't guess 
   Allow once / Allow always / Deny, a red "This turn failed" status, and a streaming indicator.
   Composer card at the bottom with a mode chip; Enter sends). Trajectory tab = the chronological tool
   and commit timeline. `DiffWidget` (VCS log + colored diff). `SymbolSearchWidget`.
+* **mlc-ui-kdl**: live KDL widgets (kind `kdl:<stem>`) from `paths::ui_widgets_dir()`.
+  * Nodes: `col`, `row`, `text`, `badge`, `dot`, `button`, `list`, `if`, `divider`, `spacer`.
+  * `bind="path"` reads from an AppStore snapshot (`rooms`, `agents`, `procs`, `budget`, `selection`, …).
+  * `on-click="action arg…"` uses a fixed action set (select_room, send_message, spawn_agent, stop_agent,
+    open_widget, …).
+  * A parse error keeps the last good version and shows the error inline.
+* **mlc-ui-system**: `ProcessesWidget` (`processes`), `DaemonsWidget` (`daemons`), and the "Apply new UI" overlay card.
 * **mlc-ui-app** (`malachite`): theme init, widget registration, a window (1440×900), and a default
   layout of `Sidebar | Chat | Tabs[Agents, Diff, Symbols]`, persisted under setting `ui.layout`.
   `--mock` / `MLC_UI_MOCK=1` uses MockSource. Keybindings: cmd-k palette, cmd-n new agent. Dialogs:

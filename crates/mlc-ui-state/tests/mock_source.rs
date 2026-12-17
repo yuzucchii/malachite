@@ -334,3 +334,106 @@ async fn auth_settings_and_policy() {
     let Response::Models(m) = call(&src, Request::ListModels { provider: Some(ProviderId::Xai) }).await else { panic!() };
     assert!(m.iter().all(|m| m.provider == ProviderId::Xai) && !m.is_empty());
 }
+
+// ───────────────────────────── fake sub-zero ─────────────────────────────
+
+mod subzero_mock {
+    use super::*;
+    use mlc_protocol::subzero::*;
+
+    async fn sz(src: &MockSource, request: SzRequest) -> SzResponse {
+        match src.call(Request::Subzero { request }).await.expect("sub-zero request failed") {
+            Response::Subzero(r) => r,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    async fn procs(src: &MockSource) -> Vec<ProcInfo> {
+        let SzResponse::Procs(p) = sz(src, SzRequest::ListProcs { owner: None }).await else { panic!() };
+        p
+    }
+
+    #[tokio::test]
+    async fn seeded_processes_budget_daemons_builds() {
+        let src = fast(0, true);
+        let ps = procs(&src).await;
+        let Response::Agents(agents) = call(&src, Request::ListAgents { category: None }).await else { panic!() };
+        for a in &agents {
+            let mine: Vec<&ProcInfo> = ps.iter().filter(|p| p.owner == ProcOwner::Agent(a.id)).collect();
+            assert!(mine.iter().any(|p| p.lifetime == LifetimeKind::Lease), "{} has a backend lease", a.spec.name);
+            assert!(mine.iter().any(|p| p.lifetime == LifetimeKind::Bounded), "{} has a bounded tool call", a.spec.name);
+        }
+        assert!(ps.iter().any(|p| p.lifetime == LifetimeKind::Unbounded && p.signature == "vite dev"));
+        assert!(ps.iter().any(|p| p.state == ProcState::Overdue && p.signature == "cargo test"));
+        assert!(ps.iter().any(|p| p.owner == ProcOwner::Daemon("mlcd".into())));
+
+        let SzResponse::Budget(b) = sz(&src, SzRequest::Budget).await else { panic!() };
+        assert_eq!(b.hardware.cores, 10);
+        assert_eq!(b.budget.cpu_cores, 10.0);
+        assert_eq!(b.budget.mem_bytes, 12 << 30, "16 GiB - 4 GiB headroom");
+        assert_eq!(b.budget.gpu_mem_bytes, 12 << 30);
+        assert!(b.cpu_cores > 0.0 && b.mem_bytes > 0);
+
+        let SzResponse::Daemons(d) = sz(&src, SzRequest::ListDaemons).await else { panic!() };
+        let mlcd = d.iter().find(|d| d.name == "mlcd").unwrap();
+        assert!(mlcd.enabled && mlcd.running.is_some());
+
+        let SzResponse::UiBuilds(builds) = sz(&src, SzRequest::ListUiBuilds).await else { panic!() };
+        assert!(builds.iter().any(|b| b.status == UiBuildStatus::Candidate && !b.current));
+        assert_eq!(builds.iter().filter(|b| b.current).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn actions_emit_events() {
+        let src = fast(0, true);
+        let mut rx = src.events();
+        let ps = procs(&src).await;
+        let overdue = ps.iter().find(|p| p.state == ProcState::Overdue).unwrap().clone();
+        let vite = ps.iter().find(|p| p.lifetime == LifetimeKind::Unbounded).unwrap().clone();
+
+        // Extend: back to running with a later deadline.
+        let SzResponse::Proc(p) = sz(&src, SzRequest::Extend { key: overdue.key, by_ms: Some(600_000) }).await else { panic!() };
+        assert_eq!(p.state, ProcState::Running);
+        assert!(p.deadline_ms.unwrap() >= now_ms() + 590_000);
+        until(&mut rx, |e| matches!(e, Event::Subzero(SzEvent::ProcUpdated(x)) if x.key == overdue.key)).await;
+
+        // Promote, then kill.
+        let SzResponse::Daemon(d) = sz(&src, SzRequest::PromoteToDaemon { key: vite.key, name: "vite-dev".into() }).await else { panic!() };
+        assert!(!d.enabled, "promoted daemons are not enabled");
+        until(&mut rx, |e| matches!(e, Event::Subzero(SzEvent::DaemonChanged(x)) if x.name == "vite-dev")).await;
+        assert!(src.call(Request::Subzero { request: SzRequest::PromoteToDaemon { key: vite.key, name: "vite-dev".into() } }).await.is_err());
+        assert!(src.call(Request::Subzero { request: SzRequest::PromoteToDaemon { key: vite.key, name: "bad name".into() } }).await.is_err());
+
+        assert_eq!(sz(&src, SzRequest::Kill { key: vite.key }).await, SzResponse::Ok);
+        let evs = until(&mut rx, |e| matches!(e, Event::Subzero(SzEvent::BudgetUpdated(_)))).await;
+        assert!(evs.iter().any(|e| matches!(e, Event::Subzero(SzEvent::ProcExited { key, .. }) if *key == vite.key)));
+        assert!(!procs(&src).await.iter().any(|p| p.key == vite.key));
+        assert!(src.call(Request::Subzero { request: SzRequest::Kill { key: vite.key } }).await.is_err());
+
+        // Daemons: enable starts a process, restart replaces it, disable stops it.
+        let SzResponse::Daemon(d) = sz(&src, SzRequest::EnableDaemon { name: "vite-dev".into() }).await else { panic!() };
+        let first = d.running.expect("running after enable");
+        let SzResponse::Daemon(d) = sz(&src, SzRequest::RestartDaemon { name: "vite-dev".into() }).await else { panic!() };
+        assert_eq!(d.restarts, 1);
+        assert_ne!(d.running, Some(first));
+        let SzResponse::Daemon(d) = sz(&src, SzRequest::DisableDaemon { name: "vite-dev".into() }).await else { panic!() };
+        assert!(!d.enabled && d.running.is_none());
+        assert!(!procs(&src).await.iter().any(|p| p.owner == ProcOwner::Daemon("vite-dev".into())));
+
+        // UI builds: apply the candidate, then roll back.
+        let SzResponse::UiBuilds(builds) = sz(&src, SzRequest::ListUiBuilds).await else { panic!() };
+        let cand = builds.iter().find(|b| b.status == UiBuildStatus::Candidate).unwrap().id.clone();
+        let SzResponse::UiBuild(b) = sz(&src, SzRequest::ApplyUiBuild { id: cand.clone() }).await else { panic!() };
+        assert!(b.current);
+        until(&mut rx, |e| matches!(e, Event::Subzero(SzEvent::UiBuildChanged(x)) if x.id == cand && x.current)).await;
+        assert_eq!(sz(&src, SzRequest::RollbackUi).await, SzResponse::Ok);
+        let evs = until(&mut rx, |e| matches!(e, Event::Subzero(SzEvent::UiRolledBack { .. }))).await;
+        assert!(matches!(evs.last(), Some(Event::Subzero(SzEvent::UiRolledBack { from, .. })) if *from == cand));
+
+        // Stopping an agent releases its processes.
+        let Response::Agents(agents) = call(&src, Request::ListAgents { category: None }).await else { panic!() };
+        let a = agents[0].id;
+        call(&src, Request::StopAgent { id: a }).await;
+        assert!(!procs(&src).await.iter().any(|p| p.owner == ProcOwner::Agent(a)));
+    }
+}

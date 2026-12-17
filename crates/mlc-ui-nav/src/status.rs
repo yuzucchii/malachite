@@ -22,7 +22,7 @@ impl AgentActivity {
             AgentState::Thinking | AgentState::RunningTool { .. } => AgentActivity::Busy,
             AgentState::AwaitingPermission { .. } => AgentActivity::Waiting,
             AgentState::Failed { .. } => AgentActivity::Error,
-            AgentState::Stopped => AgentActivity::Stopped,
+            AgentState::Stopped | AgentState::Finished { .. } => AgentActivity::Stopped,
         }
     }
 
@@ -50,6 +50,7 @@ pub fn agent_state_short(state: &AgentState) -> String {
         AgentState::RunningTool { name } => name.clone(),
         AgentState::AwaitingPermission { .. } => "needs you".into(),
         AgentState::Stopped => "stopped".into(),
+        AgentState::Finished { .. } => "finished".into(),
         AgentState::Failed { .. } => "failed".into(),
     }
 }
@@ -62,6 +63,7 @@ pub fn agent_state_long(state: &AgentState) -> String {
         AgentState::RunningTool { name } => format!("Running {name}…"),
         AgentState::AwaitingPermission { .. } => "Waiting for permission".into(),
         AgentState::Stopped => "Stopped".into(),
+        AgentState::Finished { summary } => format!("Finished: {summary}"),
         AgentState::Failed { error } => format!("Failed: {error}"),
     }
 }

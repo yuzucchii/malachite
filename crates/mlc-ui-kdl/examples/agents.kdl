@@ -1,0 +1,51 @@
+// Agents overview: every agent with its status, a button to open its room,
+// and Stop for the ones still running. Also lists processes that need you.
+// Copy to $MLC_HOME/ui/widgets/agents.kdl (or commit it to the system
+// category's widgets/ dir) and open the widget kind "kdl:agents".
+widget "Agents ({counts.active_agents} active)" icon="◉" gap="md" {
+    row {
+        text "Agents" size="lg" weight="semibold" grow=#true
+        badge "{counts.busy_agents} busy" color="busy"
+        if bind="counts.permissions" {
+            badge "{counts.permissions} waiting for you" color="warning"
+        }
+    }
+
+    list bind="agents" as="agent" empty="No agents yet. Use “New agent” to start one." {
+        row gap="sm" padding="sm" rounded=#true bg="surface" {
+            dot color="{agent.status}" tooltip="{agent.status}"
+            col gap=0 grow=#true {
+                text "{agent.name}" weight="medium" truncate=#true
+                text "{agent.category_name} · {agent.room_title} · {agent.model}" size="xs" color="muted" truncate=#true
+                if bind="agent.detail" {
+                    text "{agent.detail}" size="xs" color="faint" truncate=#true
+                }
+            }
+            text "{agent.tokens} tok" size="xs" color="faint" mono=#true
+            button "Open" on-click="select_room {agent.room}" variant="ghost"
+            if bind="agent.active" {
+                button "Stop" on-click="stop_agent {agent.id}" variant="danger"
+            }
+        }
+    }
+
+    if bind="attention" {
+        divider
+        text "Needs you" weight="semibold" color="warning"
+        list bind="attention" {
+            row gap="sm" {
+                badge "{attention}" color="{attention}"
+                text "{command}" mono=#true size="sm" truncate=#true grow=#true tooltip="pid {pid} · {owner_name}"
+                text "{mem_bytes|bytes}" size="xs" color="muted"
+                button "+10m" on-click="sz_extend {pid} 10m" variant="ghost"
+                button "Keep" on-click="sz_ack {pid}" variant="ghost"
+                button "Kill" on-click="sz_kill {pid}" variant="danger"
+            }
+        }
+    }
+
+    row {
+        spacer
+        button "Processes" on-click="open_widget processes" variant="outline"
+    }
+}

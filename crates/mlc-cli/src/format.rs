@@ -231,6 +231,7 @@ pub fn state_name(s: &AgentState) -> String {
         AgentState::AwaitingPermission { .. } => "awaiting permission".into(),
         AgentState::Stopped => "stopped".into(),
         AgentState::Failed { error } => format!("failed: {}", truncate(&one_line(error), 60)),
+        AgentState::Finished { summary } => format!("finished: {}", truncate(&one_line(summary), 60)),
     }
 }
 
@@ -241,7 +242,7 @@ pub fn state_colored(s: &AgentState) -> String {
         AgentState::Idle => green(&t),
         AgentState::Thinking | AgentState::RunningTool { .. } => cyan(&t),
         AgentState::AwaitingPermission { .. } => yellow(&t),
-        AgentState::Stopped => dim(&t),
+        AgentState::Stopped | AgentState::Finished { .. } => dim(&t),
         AgentState::Failed { .. } => red(&t),
     }
 }
@@ -252,7 +253,7 @@ pub fn state_dot(s: &AgentState) -> String {
         AgentState::Idle => green("●"),
         AgentState::Thinking | AgentState::RunningTool { .. } => cyan("●"),
         AgentState::AwaitingPermission { .. } => yellow("●"),
-        AgentState::Stopped => dim("○"),
+        AgentState::Stopped | AgentState::Finished { .. } => dim("○"),
         AgentState::Failed { .. } => red("●"),
     }
 }

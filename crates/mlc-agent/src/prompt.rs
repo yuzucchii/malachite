@@ -2,6 +2,27 @@
 
 use crate::env::AgentCtx;
 use mlc_protocol::PermissionMode;
+use std::path::Path;
+
+/// Marker file at the root of the built-in "Malachite" system category (the
+/// daemon writes it into the category root, so it is in every agent workspace
+/// of that category). Its presence adds [`SYSTEM_CATEGORY_PROMPT`] to the
+/// agent's system prompt.
+pub const SYSTEM_MARKER: &str = ".malachite-system";
+
+/// Is `workdir` a workspace of the Malachite system category?
+pub fn is_system_workspace(workdir: &Path) -> bool { workdir.join(SYSTEM_MARKER).is_file() }
+
+/// Extra instructions for agents of the system category (UI customization).
+pub const SYSTEM_CATEGORY_PROMPT: &str = r#"## You are in the Malachite system category (UI customization)
+This category customizes Malachite's own desktop UI. The human asks for widgets and UI changes in `#ui`.
+- **KDL widgets** (preferred: interpreted, they apply live without a rebuild): one widget per file, `widgets/<name>.kdl` at the root of your workspace (it appears in the UI as widget kind `kdl:<name>`). Only `widgets/*.kdl` is picked up (no subdirectories). The node set, `bind="path"` data bindings and `on-click="action arg…"` actions are described in `README.md` in your workspace (copied from docs/ARCHITECTURE.md § mlc-ui-kdl of the Malachite source). Read it and the existing widgets before writing a new one.
+- Write widgets with your normal file tools and `commit` them. When the human merges your branch into `main`, Malachite copies `main`'s widgets to the live widgets dir and the UI reloads them. A widget that fails to parse keeps its last good version and shows the error inline, so check the syntax carefully.
+- **Rust UI changes** (new native widgets, layout or rendering code) are not made here: they belong to the Malachite source category, where an agent builds the UI binary, runs the UI tests and calls `stage_ui_build`. If a request needs Rust, say so and suggest asking there. Never apply, launch or install a UI build yourself: the human always clicks Apply."#;
+
+fn system_section(ctx: &AgentCtx) -> String {
+    if is_system_workspace(&ctx.workdir) { format!("\n\n{SYSTEM_CATEGORY_PROMPT}") } else { String::new() }
+}
 
 fn mode_line(mode: PermissionMode) -> &'static str {
     match mode {
@@ -48,18 +69,20 @@ Permission mode — {mode}
 - Run: `bash` for builds, tests and other commands (sandboxed; risky ones wait for the user's approval).
 - Version control: `vcs_status`, `vcs_diff`, `commit`.
 - Collaborate: `list_channels`, `read_channel`, `post_message`.
+- Malachite's own UI: `stage_ui_build` hands a built UI binary to the human for review (only when you were asked to change Malachite's UI).
 
 ## Working style
 - Understand before changing: locate the relevant code with the index, read it, then make focused edits that match the surrounding style.
 - Verify your work: build and run the relevant tests when the project has them, and fix what you broke.
 - Commit each coherent unit of work with `commit` and a clear message: a short imperative summary line (e.g. "Fix off-by-one in pager"), then a blank line and the why if it is not obvious. Anything left uncommitted is auto-committed at the end of your turn with a generic message, so prefer committing yourself.
 - Be concise in chat. When you finish, reply with a short summary of what you changed, how you verified it, and anything left to do. Do not paste whole files back.
-- If the request is ambiguous or blocked, say so and ask a specific question instead of guessing."#,
+- If the request is ambiguous or blocked, say so and ask a specific question instead of guessing.{system}"#,
         name = ctx.name,
         workdir = ctx.workdir.display(),
         branch = ctx.branch,
         mode = mode_line(ctx.mode),
         common = COMMON,
+        system = system_section(ctx),
     )
 }
 
@@ -75,13 +98,47 @@ pub fn external_system_prompt(ctx: &AgentCtx) -> String {
 - `mcp__malachite__repo_map`, `search_symbols`, `grep`, `outline`: the shared code index (fast; prefer them for exploring).
 - `mcp__malachite__delete_file`: the only way to delete files (rm is locked).
 - `mcp__malachite__vcs_status`, `vcs_diff`, `commit`: Malachite's VCS. Do not use git to commit; use `commit` with a clear message (short imperative summary line, then details if useful). Uncommitted changes are auto-committed when your turn ends.
+- `mcp__malachite__stage_ui_build`: hand a built Malachite UI binary to the human for review (only when you were asked to change Malachite's own UI).
 
-Be concise. When you finish, reply with a short summary of what you changed and how you verified it."#,
+Be concise. When you finish, reply with a short summary of what you changed and how you verified it.{system}"#,
         name = ctx.name,
         branch = ctx.branch,
         common = COMMON,
+        system = system_section(ctx),
     )
 }
 
 /// System prompt used for compaction summaries.
 pub const COMPACTION_PROMPT: &str = "You are summarizing the earlier part of a coding agent's conversation so the agent can continue with less context. Write a dense, factual summary: the user's goals and constraints, decisions made, files read or changed (with paths), commands run and their outcomes, commits, open problems and next steps. Keep exact identifiers, paths and error messages. Do not invent anything. Output only the summary.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ctx(workdir: &Path) -> AgentCtx {
+        AgentCtx {
+            agent: mlc_protocol::AgentId::new(),
+            name: "ui-bot".into(),
+            category: mlc_protocol::CategoryId::new(),
+            room: mlc_protocol::Room::channel(mlc_protocol::ChannelId::new()),
+            branch: "agent/ui-bot".into(),
+            workdir: workdir.to_path_buf(),
+            mode: PermissionMode::WorkspaceWrite,
+        }
+    }
+
+    #[test]
+    fn system_category_section_follows_the_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        for p in [harness_system_prompt(&c), external_system_prompt(&c)] {
+            assert!(p.contains("stage_ui_build"));
+            assert!(!p.contains("widgets/<name>.kdl"), "no system section outside the system category");
+        }
+        std::fs::write(dir.path().join(SYSTEM_MARKER), "").unwrap();
+        assert!(is_system_workspace(dir.path()));
+        for p in [harness_system_prompt(&c), external_system_prompt(&c)] {
+            assert!(p.contains("widgets/<name>.kdl") && p.contains("mlc-ui-kdl") && p.contains("clicks Apply"), "{p}");
+        }
+    }
+}
