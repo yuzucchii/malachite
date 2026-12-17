@@ -20,6 +20,7 @@ pub mod format;
 pub mod lifetime;
 pub mod live;
 pub mod mcp;
+pub mod memory;
 pub mod room;
 pub mod style;
 pub mod subzero;

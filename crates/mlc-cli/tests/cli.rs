@@ -25,6 +25,7 @@ struct World {
     agent: AgentInfo,
     history: Vec<Message>,
     perm: std::sync::Mutex<Option<PermissionRequest>>,
+    memory_id: MemoryId,
 }
 
 fn world() -> World {
@@ -100,6 +101,7 @@ fn world() -> World {
         agent,
         history,
         perm: Default::default(),
+        memory_id: MemoryId::new(),
     }
 }
 
@@ -308,6 +310,89 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
                 ErrorCode::NotFound,
                 format!("{name} can no longer be recovered"),
             )),
+            // ── memory ──
+            Request::MemorySearch { category, queries, limit, .. } => {
+                assert_eq!(category, Some(w.cat.id));
+                assert_eq!(limit, 3);
+                Ok(Response::MemoryResults(MemorySearchResult {
+                    groups: queries
+                        .into_iter()
+                        .map(|q| {
+                            if q == "wal" {
+                                let r = fake_memory(&w);
+                                MemoryResultGroup {
+                                    query: q,
+                                    expanded: vec!["write-ahead log".into()],
+                                    hits: vec![MemoryHit {
+                                        id: r.id,
+                                        kind: r.kind,
+                                        category: r.category,
+                                        title: r.title.clone(),
+                                        snippet: "The database runs in WAL mode.".into(),
+                                        score: 1.0,
+                                        provenance: MemoryProvenance {
+                                            author: r.author,
+                                            created_ms: r.created_ms,
+                                            changeset: r.changeset,
+                                            pins: r.pins.clone(),
+                                            session: None,
+                                        },
+                                        stale: true,
+                                        stale_paths: vec!["src/db.rs".into()],
+                                        needs_review: true,
+                                        low_confidence: false,
+                                    }],
+                                    ..Default::default()
+                                }
+                            } else {
+                                MemoryResultGroup {
+                                    hint: Some(format!("Nothing matches `{q}`.")),
+                                    suggestions: vec!["write-ahead log".into()],
+                                    query: q,
+                                    ..Default::default()
+                                }
+                            }
+                        })
+                        .collect(),
+                    ..Default::default()
+                }))
+            }
+            Request::MemoryGet { id } if id == fake_memory(&w).id => {
+                Ok(Response::MemoryRecord(fake_memory(&w)))
+            }
+            Request::MemoryGet { .. } => Err(RpcError::not_found("memory record")),
+            Request::MemoryWrite { record } => Ok(Response::MemoryRecord(MemoryRecord {
+                id: MemoryId::new(),
+                category: record.category,
+                tier: record.tier,
+                kind: record.kind,
+                title: record.title,
+                body: record.body,
+                tags: record.tags,
+                author: Author::Human,
+                session: None,
+                created_ms: now_ms(),
+                changeset: None,
+                pins: record
+                    .paths
+                    .into_iter()
+                    .map(|path| MemoryPin { path, version: "abc".into() })
+                    .collect(),
+                needs_review: false,
+                derived_from: record.derived_from,
+                depends_on: record.depends_on,
+            })),
+            Request::MemoryReview { .. } => Ok(Response::MemoryRecord(MemoryRecord {
+                needs_review: false,
+                ..fake_memory(&w)
+            })),
+            Request::MemorySeedAliases { category } => {
+                assert_eq!(category, None);
+                Ok(Response::MemoryAliasProposal {
+                    path: PathBuf::from("/data/memory/aliases.proposed.toml"),
+                    entries: 2,
+                })
+            }
             other => Err(RpcError::bad_request(format!(
                 "fake mlcd does not handle {other:?}"
             ))),
@@ -316,6 +401,27 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
         for e in after {
             ev(&mut wr, subscribed, e).await;
         }
+    }
+}
+
+/// The one memory record the fake mlcd knows (fixed id per world).
+fn fake_memory(w: &World) -> MemoryRecord {
+    MemoryRecord {
+        id: w.memory_id,
+        category: Some(w.cat.id),
+        tier: MemoryTier::Searchable,
+        kind: MemoryKind::Decision,
+        title: "Database journal mode".into(),
+        body: "The database runs in WAL mode.".into(),
+        tags: vec!["store".into()],
+        author: Author::Agent(w.agent.id),
+        session: None,
+        created_ms: now_ms() - 7_200_000,
+        changeset: Some(ChangesetId([0xab; 32])),
+        pins: vec![MemoryPin { path: "src/db.rs".into(), version: "0123456789abcdef".into() }],
+        needs_review: true,
+        derived_from: vec![],
+        depends_on: vec![],
     }
 }
 
@@ -1545,4 +1651,55 @@ async fn mcp_ends_when_mlcd_hangs_up() {
     let err = String::from_utf8_lossy(&o.stderr);
     assert_eq!(o.status.code(), Some(1), "{err}");
     assert!(err.contains("connection to mlcd closed"), "{err}");
+}
+
+// ───────────────────────────── memory ─────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sock, w) = start_fake(dir.path()).await;
+    let id = format!("{:?}", w.memory_id);
+
+    let o = mlc(dir.path(), &sock, &["memory", "search", "-p", "demo", "-n", "3", "wal", "colours"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("wal (also: write-ahead log)"), "{}", o.stdout);
+    assert!(o.stdout.contains(&format!("{id}  decision  Database journal mode  stale: src/db.rs changed unreviewed")), "{}", o.stdout);
+    assert!(o.stdout.contains("    The database runs in WAL mode.\n"), "{}", o.stdout);
+    assert!(o.stdout.contains("Nothing matches `colours`.\ntry: write-ahead log\n"), "{}", o.stdout);
+
+    let o = mlc(dir.path(), &sock, &["memory", "show", &id]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    for want in ["Database journal mode", "project · ", "2h ago · change abababababab", "unreviewed", "tags: store", "about: src/db.rs (version 0123456789ab)", "\nThe database runs in WAL mode.\n"] {
+        assert!(o.stdout.contains(want), "{want}: {}", o.stdout);
+    }
+    let o = mlc(dir.path(), &sock, &["memory", "show", "nope"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("not a memory record id"), "{}", o.stderr);
+
+    let o = mlc(
+        dir.path(),
+        &sock,
+        &["--json", "memory", "add", "-p", "demo", "--title", "Readers are query only", "--kind", "constraint", "--tag", "store", "--about", "src/db.rs", "--depends-on", &id, "So readers never write."],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let r: MemoryRecord = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!((r.category, r.kind, r.tier), (Some(w.cat.id), MemoryKind::Constraint, MemoryTier::Searchable));
+    assert_eq!((r.body.as_str(), r.pins[0].path.as_str()), ("So readers never write.", "src/db.rs"));
+    assert_eq!(r.depends_on, [w.memory_id]);
+    let o = mlc(dir.path(), &sock, &["memory", "add", "--title", "t", "--kind", "rumour"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("rumour"), "{}", o.stderr);
+
+    let o = mlc(dir.path(), &sock, &["memory", "review", &id]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stdout, format!("reviewed {id} Database journal mode\n"));
+
+    let o = mlc(dir.path(), &sock, &["memory", "seed-aliases"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(
+        o.stdout,
+        "2 proposed aliases in /data/memory/aliases.proposed.toml\nNothing is used until you copy entries into aliases.toml next to it.\n"
+    );
 }
