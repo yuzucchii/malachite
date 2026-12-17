@@ -92,7 +92,7 @@ const COMMON: &str = r#"## How Malachite is organized
 /// the notice an agent gets when a merge of its branch starts waiting.
 pub const MERGE_GUIDELINE: &str = r#"How to decide a file of a merge that waits (a person sees each decision and can change it):
 - Pick a version (`resolve_conflict` with `pick` = target, incoming, or the change id) when one change's stated intent covers the other: a revert, a rename or rewrite that supersedes, a fix built on the other side.
-- Write a combined version when both intents are needed: write the file at its path in your workspace with your normal edit tools, then `resolve_conflict` with `pick` = combined. It becomes a new version with both sides as parents.
+- Write a combined version when both intents are needed: write it with your normal edit tools, then `resolve_conflict` with `pick` = combined. It becomes a new version with both sides as parents. For a merge into your own branch, write it at the file's path. For a merge into another branch (e.g. main), write it to a new scratch file and pass it as `combined_from`: the merge does not land on your branch, so leave your own copy of the file as it is (the scratch file is removed once decided).
 - Leave it undecided and ask (`ask_about_conflict`) when the intents contradict (e.g. two different fixes for the same bug): the person decides.
 - Always give `why` in one line. Look at the code (`show_version`) only when the changes' messages are not enough to decide."#;
 

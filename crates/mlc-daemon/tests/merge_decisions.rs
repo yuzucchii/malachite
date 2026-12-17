@@ -176,10 +176,26 @@ async fn decide_show_finish_and_abort(c: &Client, project: &std::path::Path) {
     assert!(o.is_error, "a why is required: {o:?}");
 
     // A combined version, written through the normal edit path, then picked.
+    // The merge goes into main, not Bob's branch: Bob's own copy of the file
+    // stays as it is, the combined version comes from a scratch file.
     let o = tool(&c, bob.id, "write_file", json!({"path": "notes.txt", "content": "ann\nbob\n"})).await;
     assert!(!o.is_error, "{o:?}");
     let o = tool(&c, bob.id, "resolve_conflict", json!({"merge": id, "path": "notes.txt", "pick": "combined", "why": "both notes are needed"})).await;
-    assert!(!o.is_error && o.output.contains("a person reviews"), "{o:?}");
+    assert!(o.is_error && o.output.contains("combined_from"), "not in Bob's own copy: {o:?}");
+    let o = tool(&c, bob.id, "write_file", json!({"path": "notes.txt", "content": "bob\n"})).await;
+    assert!(!o.is_error, "{o:?}");
+    let o = tool(&c, bob.id, "write_file", json!({"path": "notes.txt.combined", "content": "ann\nbob\n"})).await;
+    assert!(!o.is_error, "{o:?}");
+    let o = tool(
+        &c,
+        bob.id,
+        "resolve_conflict",
+        json!({"merge": id, "path": "notes.txt", "pick": "combined", "combined_from": "notes.txt.combined", "why": "both notes are needed"}),
+    )
+    .await;
+    assert!(!o.is_error && o.output.contains("a person reviews") && o.output.contains("Removed the scratch file"), "{o:?}");
+    let o = tool(&c, bob.id, "vcs_status", json!({})).await;
+    assert!(!o.output.contains("notes.txt"), "Bob's workspace is left as it was: {o:?}");
     let Event::MergeResolved { merge: m, path, .. } = wait_for(&mut ev, "MergeResolved", |e| matches!(e, Event::MergeResolved { .. })).await
     else {
         unreachable!()

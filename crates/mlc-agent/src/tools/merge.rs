@@ -3,12 +3,15 @@
 //! Versions are presented as the change that made them (id, author, message);
 //! contents only through `show_version`. A combined version is written with
 //! the normal (policy-checked) edit tools first, then picked from the
-//! workspace.
+//! workspace: at the file's own path for a merge into the agent's branch, in
+//! a new scratch file (removed once decided) for a merge into another branch,
+//! so the agent's own branch is not changed by a merge that lands elsewhere.
 
 use super::{def, err, is_secret_path, obj, ok, opt_s, resolve_path, s_arg, TResult};
 use crate::env::{AgentCtx, AgentEnv};
 use mlc_protocol::{
-    Author, CandidateKind, CandidateRef, CandidateSide, ConflictChoice, ConflictFile, ConflictPick, PendingMerge, ToolDef,
+    Author, CandidateKind, CandidateRef, CandidateSide, ConflictChoice, ConflictFile, ConflictPick, FileChangeKind, PendingMerge,
+    ToolDef,
 };
 use serde_json::{json, Value};
 
@@ -28,13 +31,13 @@ pub(crate) fn defs() -> Vec<ToolDef> {
                 "version": {"type": "string", "description": "target, incoming, ancestor, decided (the version chosen so far), or the id (prefix) of the change that made it."}
             }), &["merge", "path", "version"])),
         def("resolve_conflict",
-            "Decide a file of a waiting merge, with a one-line why (a person sees it and can change it). pick = target, incoming, ancestor or a change id keeps that version; pick = combined takes the file as you wrote it in your workspace (write it at its path with your edit tools first): a new version with both sides as parents; pick = undecided takes your decision back.",
+            "Decide a file of a waiting merge, with a one-line why (a person sees it and can change it). pick = target, incoming, ancestor or a change id keeps that version; pick = combined takes a file you wrote in your workspace with your edit tools first: a new version with both sides as parents. For a merge into your own branch write it at the file's path; for a merge into another branch (e.g. main) write it to a new scratch file and pass it as combined_from (it is removed once decided; your own copy stays as it is). pick = undecided takes your decision back.",
             obj(json!({
                 "merge": {"type": "string"},
                 "path": {"type": "string"},
                 "pick": {"type": "string", "description": "target | incoming | ancestor | <change id> | combined | undecided"},
                 "why": {"type": "string", "description": "One line: why this version (e.g. \"incoming reverts the target's change\")."},
-                "combined_from": {"type": "string", "description": "pick = combined only: the workspace file holding the combined version. Default: the conflicted path itself."}
+                "combined_from": {"type": "string", "description": "pick = combined only: the workspace file holding the combined version. Default: the conflicted path itself (merges into your own branch only)."}
             }), &["merge", "path", "pick", "why"])),
         def("ask_about_conflict",
             "Leave a file of a waiting merge undecided and ask the person a question (when the two changes' intents contradict). The question shows on the merge card and in your room.",
@@ -197,6 +200,7 @@ async fn resolve_conflict(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> 
     if why.is_empty() {
         return Err("`why` is empty: say in one line why this version".into());
     }
+    let mut scratch: Option<String> = None;
     let choice = if let Some(side) = side_arg(pick) {
         ConflictChoice::Side { side }
     } else if pick.eq_ignore_ascii_case("undecided") {
@@ -204,21 +208,38 @@ async fn resolve_conflict(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> 
     } else if pick.eq_ignore_ascii_case("combined") {
         // The combined version comes from the workspace, written with the
         // normal (policy-checked, sandboxed) edit tools.
-        let from = opt_s(input, "combined_from").unwrap_or(path);
+        let from = opt_s(input, "combined_from").map(str::trim).filter(|f| !f.is_empty()).unwrap_or(path);
         let r = resolve_path(&ctx.workdir, from)?;
-        if r.rel.as_deref().is_none_or(str::is_empty) {
+        let Some(rel) = r.rel.clone().filter(|r| !r.is_empty()) else {
             return Err("combined_from must be a file inside your workspace".into());
-        }
+        };
         if is_secret_path(&r.abs) {
             return Err(format!("reading {} is not allowed", r.abs.display()));
         }
+        // A merge into another branch does not land on this workspace's
+        // branch: the combined version must not be left in its copy of the
+        // file (it would be committed to the agent's branch).
+        let merges = env.pending_merges(ctx).await.unwrap_or_default();
+        let elsewhere = merges.into_iter().find(|m| m.id == merge).map(|m| m.into).filter(|into| *into != ctx.branch);
+        if let Some(into) = &elsewhere
+            && rel == path.trim_start_matches("./").trim_matches('/')
+        {
+            return Err(format!(
+                "merge {merge} goes into `{into}`, not your branch: write the combined version to a new scratch file (e.g. `{path}.combined`) and pass it as `combined_from`, and keep your own copy of {path} as it is"
+            ));
+        }
         let bytes = env.fs_read(ctx, &r.abs).await.map_err(|e| format!("cannot read the combined version: {e:#}"))?;
         let text = String::from_utf8(bytes).map_err(|_| "the combined version must be text".to_string())?;
+        scratch = elsewhere.map(|_| rel);
         ConflictChoice::Combined { text }
     } else {
         ConflictChoice::Change { change: change_arg(pick)? }
     };
     let m = env.resolve_conflict(ctx, merge, path, choice, why).await.map_err(|e| format!("{e:#}"))?;
+    let cleanup = match scratch {
+        Some(rel) => remove_scratch(env, ctx, &rel).await,
+        None => String::new(),
+    };
     let left = m.undecided().count();
     let next = if left > 0 {
         format!("{left} file(s) still undecided.")
@@ -227,7 +248,22 @@ async fn resolve_conflict(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> 
     } else {
         "Every file is decided; a person reviews and finishes the merge.".into()
     };
-    Ok(ok(format!("Decided {path} in merge {}. {next}", m.id)))
+    Ok(ok(format!("Decided {path} in merge {}. {next}{cleanup}", m.id)))
+}
+
+/// Remove the scratch file a combined version was written to (for a merge
+/// into another branch), if it is new in the workspace; otherwise say that
+/// it is still changed.
+async fn remove_scratch(env: &dyn AgentEnv, ctx: &AgentCtx, rel: &str) -> String {
+    let status = env.vcs_status(ctx).await.unwrap_or_default();
+    match status.iter().find(|c| c.path == rel).map(|c| c.kind) {
+        Some(FileChangeKind::Added) => match env.delete_file(ctx, rel).await {
+            Ok(()) => format!(" Removed the scratch file {rel}."),
+            Err(e) => format!(" Could not remove the scratch file {rel} ({e:#}): delete it with delete_file."),
+        },
+        Some(_) => format!(" {rel} is still changed in your workspace; restore it unless your branch needs that change."),
+        None => String::new(),
+    }
 }
 
 async fn ask_about_conflict(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
