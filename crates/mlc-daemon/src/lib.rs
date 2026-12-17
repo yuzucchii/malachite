@@ -33,6 +33,7 @@ mod env;
 pub mod gc;
 mod handlers;
 mod memory;
+mod merges;
 mod ops;
 mod server;
 mod subzero;

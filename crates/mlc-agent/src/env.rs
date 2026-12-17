@@ -11,6 +11,7 @@ use mlc_protocol::{
 };
 use mlc_protocol::{MemoryId, MemoryRecord, MemorySearchResult, MessageId, NewMemory};
 use mlc_protocol::subzero::UiBuild;
+use mlc_protocol::{CandidateRef, ConflictChoice, PendingMerge, VersionContents};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -300,6 +301,39 @@ pub trait AgentEnv: Send + Sync + 'static {
     /// in order; missing ones are left out. `memory_get` shows them inline
     /// for records that point at messages. Default: none.
     async fn memory_messages(&self, _ctx: &AgentCtx, _ids: Vec<MessageId>) -> Result<Vec<Message>> { Ok(Vec::new()) }
+    // ── merges waiting for decisions (docs/VCS_FINGERPRINT_PLAN.md §6) ──
+    // Scoped to merges involving `ctx.branch` (merged into it or from it).
+    // Every decision records the agent as its author. Defaults: none / not supported.
+
+    /// Pending merges involving the agent's branch.
+    async fn pending_merges(&self, _ctx: &AgentCtx) -> Result<Vec<PendingMerge>> { Ok(Vec::new()) }
+    /// The contents of one version of a conflicted file ("show code").
+    async fn show_version(&self, _ctx: &AgentCtx, _merge: &str, _path: &str, _candidate: CandidateRef) -> Result<VersionContents> {
+        Err(anyhow::anyhow!("merge decisions are not supported here"))
+    }
+    /// Decide a conflicted file (a candidate, or combined contents) with a one-line why.
+    async fn resolve_conflict(&self, _ctx: &AgentCtx, _merge: &str, _path: &str, _pick: ConflictChoice, _why: &str) -> Result<PendingMerge> {
+        Err(anyhow::anyhow!("merge decisions are not supported here"))
+    }
+    /// Leave a conflicted file to a person with a question (shown on the merge card and in the room).
+    async fn ask_about_conflict(&self, _ctx: &AgentCtx, _merge: &str, _path: &str, _question: &str) -> Result<PendingMerge> {
+        Err(anyhow::anyhow!("merge decisions are not supported here"))
+    }
+    /// Land a merge into the agent's own branch once every file is decided.
+    async fn finish_merge(&self, _ctx: &AgentCtx, _merge: &str) -> Result<FinishedMerge> {
+        Err(anyhow::anyhow!("merge decisions are not supported here"))
+    }
+}
+
+/// Result of [`AgentEnv::finish_merge`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinishedMerge {
+    /// The branch's head afterwards.
+    pub head: mlc_protocol::ChangesetId,
+    /// The branch moved meanwhile and the result waits again: the new merge.
+    pub waiting: Option<String>,
+    /// Files of `waiting` that need a decision.
+    pub conflicts: Vec<String>,
 }
 
 /// Helper used by tools: a permission subject + policy answer → request.

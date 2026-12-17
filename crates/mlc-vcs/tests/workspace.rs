@@ -27,11 +27,11 @@ async fn actor_workflow() {
     let wd = t.path().join("work/a");
     let ws = repo.workspace("agent/a", &wd).await.unwrap();
     assert_eq!(fs::read_to_string(wd.join("src/lib.rs")).unwrap(), "pub fn a() {}\n");
-    if cfg!(target_os = "macos") {
-        // materialized via clonefile(2) from a cached pristine checkout
-        let caches = fs::read_dir(repo.dir().join("checkouts")).unwrap().count();
-        assert_eq!(caches, 1);
-    }
+    // Each file is a clone of its entry in the shared fingerprint cache.
+    let fp = mlc_vcs::ObjectId::compute(mlc_vcs::ObjectKind::Blob, b"pub fn a() {}\n").to_hex();
+    let entry = repo.dir().join("cache/fp").join(&fp[..2]).join(&fp);
+    assert_eq!(fs::read_to_string(&entry).unwrap(), "pub fn a() {}\n");
+    assert!(!repo.dir().join("checkouts").exists());
     assert!(ws.status().await.unwrap().is_empty());
     assert_eq!(ws.commit(Author::Agent(agent), "nothing").await.unwrap(), None);
 

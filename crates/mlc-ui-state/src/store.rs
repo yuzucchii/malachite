@@ -125,6 +125,17 @@ fn apply_sz_response(state: &mut StoreState, r: &SzResponse) -> bool {
     })
 }
 
+/// The answer to [`AppStore::finish_merge`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinishedMerge {
+    /// The target's head afterwards (unchanged when the merge waits again).
+    pub head: ChangesetId,
+    /// Files waiting again, if the target moved meanwhile.
+    pub conflicts: Vec<String>,
+    /// The id under which the merge waits again.
+    pub waiting: Option<String>,
+}
+
 /// `expect!(Response::X(v) => v)` builds a `Response -> Result<T, String>` mapper.
 macro_rules! expect {
     ($pat:pat => $e:expr) => {
@@ -328,11 +339,17 @@ impl AppStore {
                     _ => None,
                 })
                 .collect();
-            let (agents, perms, auth, models) = futures::join!(
+            let merge_futs = cats.iter().map(|c| {
+                let id = c.id;
+                let f = src.call(Request::PendingMerges { category: id });
+                async move { (id, f.await) }
+            });
+            let (agents, perms, auth, models, merges) = futures::join!(
                 src.call(Request::ListAgents { category: None }),
                 src.call(Request::ListPermissions { category: None }),
                 src.call(Request::AuthStatus),
                 src.call(Request::ListModels { provider: None }),
+                futures::future::join_all(merge_futs),
             );
             let _ = this.update(cx, |s, cx| {
                 s.state.set_categories(cats);
@@ -353,6 +370,11 @@ impl AppStore {
                 }
                 if let Ok(Response::Models(m)) = models {
                     s.state.set_models(m);
+                }
+                for (cat, r) in merges {
+                    if let Ok(Response::PendingMerges(v)) = r {
+                        s.state.set_merges(cat, v);
+                    }
                 }
                 // Drop selection of rooms that vanished.
                 if let Some(r) = s.state.selected_room {
@@ -792,7 +814,63 @@ impl AppStore {
 
     /// Merge `branch` into `into` (default "main"). Returns `(new head, conflicted paths)`.
     pub fn merge(&mut self, category: CategoryId, branch: String, into: Option<String>, cx: &mut Context<Self>) -> Task<Result<(ChangesetId, Vec<String>), String>> {
-        self.request(Request::Merge { category, branch, into }, cx, expect!(Response::Merged { head, conflicts } => (head, conflicts)), |_, _, _| {})
+        self.request(Request::Merge { category, branch, into }, cx, expect!(Response::Merged { head, conflicts, .. } => (head, conflicts)), |_, _, _| {})
+    }
+
+    // ── merges waiting for decisions (docs/VCS_FINGERPRINT_PLAN.md §6) ──
+
+    /// Refetch the waiting merges of a category (also kept fresh by events).
+    pub fn pending_merges(&mut self, category: CategoryId, cx: &mut Context<Self>) -> Task<Result<Vec<PendingMerge>, String>> {
+        self.request(Request::PendingMerges { category }, cx, expect!(Response::PendingMerges(v) => v), move |s, v, _| {
+            s.state.set_merges(category, v.clone())
+        })
+    }
+
+    /// Decide (or, with [`ConflictChoice::Undecided`], undecide) one file of a waiting merge.
+    pub fn resolve_file(
+        &mut self,
+        category: CategoryId,
+        merge: String,
+        path: String,
+        pick: ConflictChoice,
+        why: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<PendingMerge, String>> {
+        self.request(Request::ResolveFile { category, merge, path, pick, why }, cx, expect!(Response::PendingMerge(m) => m), move |s, m, _| {
+            s.state.upsert_merge(category, m.clone())
+        })
+    }
+
+    /// Contents of one version of a file in a waiting merge ("Show code";
+    /// fetched on request only, never kept in the state).
+    pub fn show_version(
+        &mut self,
+        category: CategoryId,
+        merge: String,
+        path: String,
+        candidate: CandidateRef,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<VersionContents, String>> {
+        self.request(Request::ShowVersion { category, merge, path, candidate }, cx, expect!(Response::VersionContents(v) => v), |_, _, _| {})
+    }
+
+    /// Land a merge whose files are all decided. When the target moved
+    /// meanwhile, the merge may wait again under a new id
+    /// ([`FinishedMerge::waiting`]) for the files listed.
+    pub fn finish_merge(&mut self, category: CategoryId, merge: String, cx: &mut Context<Self>) -> Task<Result<FinishedMerge, String>> {
+        let id = merge.clone();
+        self.request(
+            Request::FinishMerge { category, merge },
+            cx,
+            expect!(Response::Merged { head, conflicts, merge } => FinishedMerge { head, conflicts, waiting: merge }),
+            move |s, _, _| s.state.remove_merge(category, &id),
+        )
+    }
+
+    /// Abandon a waiting merge; its target is left as it is.
+    pub fn abort_merge(&mut self, category: CategoryId, merge: String, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        let id = merge.clone();
+        self.request(Request::AbortMerge { category, merge }, cx, expect!(Response::Ok => ()), move |s, _, _| s.state.remove_merge(category, &id))
     }
 
     /// Export `branch` (default "main") to the project's git repo. Resolves to the raw response.

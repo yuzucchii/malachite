@@ -6,7 +6,11 @@
 //! leaves and are never read during a GC mark (their kind comes from the record
 //! flags); `fsck` reads and re-hashes every reachable object, blobs included.
 //!
-//! M5: the children of a tree or changeset in a segment with an edge sidecar
+//! Edges (`super::edges::decode_children`): changeset → parents and tree;
+//! tree → subtrees, file fingerprints (blobs) and file versions; file
+//! version → fingerprint and parent versions.
+//!
+//! M5: the children of a tree, changeset or file version in a segment with an edge sidecar
 //! ([`super::edges`]) come from the sidecar (no read, no decompression, no
 //! decoding); only objects without a sidecar row are decoded. The mark can
 //! also be **seeded** with the previous cycle's durable-root closure
@@ -15,7 +19,7 @@
 use super::edges::EdgeIndex;
 use super::snapshot::{BitSet, ObjIdx, Snapshot};
 use crate::id::{IdBuildHasher, ObjectId, ObjectKind};
-use crate::object::{Changeset, EntryKind, Tree};
+use crate::object::{Changeset, EntryKind, FileVersion, Tree};
 use crate::store::ObjectStore;
 use mlc_protocol::ChangesetId;
 use parking_lot::Mutex;
@@ -408,7 +412,7 @@ impl Ctx<'_> {
         // M5: children from the segment's edge sidecar, without reading the object.
         if let Node::Old(i) = n
             && let Some(edges) = self.edges
-            && matches!(self.snap.kind(i), Some(ObjectKind::Tree | ObjectKind::Changeset))
+            && matches!(self.snap.kind(i), Some(ObjectKind::Tree | ObjectKind::Changeset | ObjectKind::FileVersion))
             && let Some((f, r)) = edges.lookup(self.snap, i)
         {
             self.via_edges.fetch_add(1, Ordering::Relaxed);
@@ -459,26 +463,35 @@ impl Ctx<'_> {
             self.decoded.fetch_add(1, Ordering::Relaxed);
         }
         let me = Some(id);
-        match kind {
-            ObjectKind::Blob => {}
-            ObjectKind::Tree => match decode_tree_children(&body) {
-                Ok(children) => {
-                    for (hash, k) in children {
-                        let want = if k == EntryKind::Dir { ObjectKind::Tree } else { ObjectKind::Blob };
-                        self.edge(me, from_old, hash, Some(want), next);
-                    }
+        match super::edges::decode_children(kind, &body) {
+            Ok(children) => {
+                for (c, k) in children {
+                    self.edge(me, from_old, c, Some(k), next);
                 }
-                Err(e) => self.problem(id, e),
-            },
-            ObjectKind::Changeset => match decode_changeset_children(&body) {
-                Ok((parents, tree)) => {
-                    for p in parents {
-                        self.edge(me, from_old, p.into(), Some(ObjectKind::Changeset), next);
-                    }
-                    self.edge(me, from_old, tree, Some(ObjectKind::Tree), next);
-                }
-                Err(e) => self.problem(id, e),
-            },
+            }
+            Err(e) => return self.problem(id, e),
+        }
+        if self.verify && kind == ObjectKind::Tree {
+            self.check_versions(id, &body);
+        }
+    }
+
+    /// fsck: every versioned file entry of a tree names a version of the very
+    /// contents the entry holds. (A missing version is reported as missing by
+    /// the edge itself.)
+    fn check_versions(&self, id: ObjectId, body: &[u8]) {
+        let Ok(t) = Tree::decode(body) else { return };
+        for e in t.entries.iter().filter(|e| e.kind != EntryKind::Dir) {
+            let Some(v) = e.version else { continue };
+            let Ok(bytes) = self.store.get_kind(&v, ObjectKind::FileVersion) else { continue };
+            match FileVersion::decode(&bytes) {
+                Ok(fv) if fv.fingerprint == e.hash => {}
+                Ok(fv) => self.problem(
+                    id,
+                    format!("entry {:?} holds {} but its version {v} is of {}", e.name, e.hash, fv.fingerprint),
+                ),
+                Err(err) => self.problem(v, err.to_string()),
+            }
         }
     }
 }
@@ -502,6 +515,8 @@ struct LeanEntry {
     hash: ObjectId,
     #[allow(dead_code)]
     exec: IgnoredAny,
+    #[serde(default)]
+    version: Option<ObjectId>,
 }
 
 #[derive(Deserialize)]
@@ -518,11 +533,38 @@ struct LeanChangeset {
     conflicts: IgnoredAny,
 }
 
-pub(crate) fn decode_tree_children(body: &[u8]) -> Result<Vec<(ObjectId, EntryKind)>, String> {
-    if let Ok(t) = rmp_serde::from_slice::<LeanTree>(body) {
-        return Ok(t.entries.into_iter().map(|e| (e.hash, e.kind)).collect());
+/// The children of a tree with the kind each must have: subtrees, and for
+/// every file or symlink its fingerprint (blob) and, if it has one, its version.
+pub(crate) fn decode_tree_children(body: &[u8]) -> Result<Vec<(ObjectId, ObjectKind)>, String> {
+    let entries: Vec<(ObjectId, EntryKind, Option<ObjectId>)> = match rmp_serde::from_slice::<LeanTree>(body) {
+        Ok(t) => t.entries.into_iter().map(|e| (e.hash, e.kind, e.version)).collect(),
+        Err(_) => Tree::decode(body)
+            .map_err(|e| e.to_string())?
+            .entries
+            .into_iter()
+            .map(|e| (e.hash, e.kind, e.version))
+            .collect(),
+    };
+    let mut out = Vec::with_capacity(entries.len());
+    for (hash, kind, version) in entries {
+        if kind == EntryKind::Dir {
+            out.push((hash, ObjectKind::Tree));
+        } else {
+            out.push((hash, ObjectKind::Blob));
+            if let Some(v) = version {
+                out.push((v, ObjectKind::FileVersion));
+            }
+        }
     }
-    Tree::decode(body).map(|t| t.entries.into_iter().map(|e| (e.hash, e.kind)).collect()).map_err(|e| e.to_string())
+    Ok(out)
+}
+
+/// The children of a file version: its fingerprint (blob), then its parents.
+pub(crate) fn decode_version_children(body: &[u8]) -> Result<Vec<(ObjectId, ObjectKind)>, String> {
+    let v = FileVersion::decode(body).map_err(|e| e.to_string())?;
+    Ok(std::iter::once((v.fingerprint, ObjectKind::Blob))
+        .chain(v.parents.into_iter().map(|p| (p, ObjectKind::FileVersion)))
+        .collect())
 }
 
 pub(crate) fn decode_changeset_children(body: &[u8]) -> Result<(Vec<ChangesetId>, ObjectId), String> {
@@ -544,7 +586,7 @@ mod tests {
     fn tree(s: &ObjectStore, entries: &[(&str, EntryKind, ObjectId)]) -> ObjectId {
         let mut entries: Vec<TreeEntry> = entries
             .iter()
-            .map(|(n, k, h)| TreeEntry { name: n.to_string(), kind: *k, hash: *h, exec: false })
+            .map(|(n, k, h)| TreeEntry { name: n.to_string(), kind: *k, hash: *h, exec: false, version: None })
             .collect();
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         s.put(ObjectKind::Tree, &Tree { entries }.encode()).unwrap()
@@ -595,16 +637,42 @@ mod tests {
     fn lean_decoders_match_full() {
         let t = Tree {
             entries: vec![
-                TreeEntry { name: "a".into(), kind: EntryKind::File, hash: ObjectId([1; 32]), exec: true },
-                TreeEntry { name: "d".into(), kind: EntryKind::Dir, hash: ObjectId([2; 32]), exec: false },
-                TreeEntry { name: "l".into(), kind: EntryKind::Symlink, hash: ObjectId([3; 32]), exec: false },
+                TreeEntry { name: "a".into(), kind: EntryKind::File, hash: ObjectId([1; 32]), exec: true, version: None },
+                TreeEntry { name: "d".into(), kind: EntryKind::Dir, hash: ObjectId([2; 32]), exec: false, version: None },
+                TreeEntry {
+                    name: "l".into(),
+                    kind: EntryKind::Symlink,
+                    hash: ObjectId([3; 32]),
+                    exec: false,
+                    version: Some(ObjectId([7; 32])),
+                },
             ],
         };
         let b = t.encode();
         assert!(rmp_serde::from_slice::<LeanTree>(&b).is_ok(), "lean tree decoder out of sync");
         assert_eq!(
             decode_tree_children(&b).unwrap(),
-            vec![(ObjectId([1; 32]), EntryKind::File), (ObjectId([2; 32]), EntryKind::Dir), (ObjectId([3; 32]), EntryKind::Symlink)]
+            vec![
+                (ObjectId([1; 32]), ObjectKind::Blob),
+                (ObjectId([2; 32]), ObjectKind::Tree),
+                (ObjectId([3; 32]), ObjectKind::Blob),
+                (ObjectId([7; 32]), ObjectKind::FileVersion),
+            ]
+        );
+        let v = FileVersion {
+            fingerprint: ObjectId([8; 32]),
+            parents: vec![ObjectId([9; 32]), ObjectId([10; 32])],
+            change: ObjectId([11; 32]),
+            generation: 3,
+        };
+        assert_eq!(
+            decode_version_children(&v.encode()).unwrap(),
+            vec![
+                (ObjectId([8; 32]), ObjectKind::Blob),
+                (ObjectId([9; 32]), ObjectKind::FileVersion),
+                (ObjectId([10; 32]), ObjectKind::FileVersion),
+            ],
+            "the change key is not an edge"
         );
         let c = Changeset {
             parents: vec![ChangesetId([4; 32]), ChangesetId([5; 32])],

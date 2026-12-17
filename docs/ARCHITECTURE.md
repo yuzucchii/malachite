@@ -194,10 +194,19 @@ Design goals: millions of small concurrent changes, crash isolation, and cheap p
   `BranchActor` (tokio task + mpsc mailbox) that owns the working copy and its dirstate
   (`path → (mtime, size, ino, hash)`). Messages: `status`, `diff`, `commit`, `delete_file`,
   `restore`, `sync_from(branch)` (merge), `close`. A supervisor restarts a crashed actor from the
-  op log. The working copy is materialized with APFS `clonefile(2)` from a cached checkout when possible,
-  otherwise by writing the files.
-* **Merge:** a 3-way merge at tree level. Files use `diffy` 3-way. Conflicts are recorded as conflict
-  markers plus a `conflicts` list and are never fatal.
+  op log. Working copies are cloned file by file (APFS `clonefile(2)`, else copied) from one shared cache of
+  file contents, `$MLC_HOME/cache/fp`. Moving a working copy to another change re-links only the changed files
+  (`docs/VCS_FINGERPRINT_PLAN.md` §4.1).
+* **Per-file history:** every file in a tree carries a file version `{contents, parents, change}`, so each file
+  has its own history (Mercurial filelog style) and its own common ancestor. Explicit moves
+  (`commit_changes(.., moves, ..)`, `WorkspaceHandle::move_file`) and exact-content renames carry history.
+* **Merge:** per file, Mercurial style (§5): same contents → only one side changed since the file's own
+  ancestor → descendant wins → line premerge (`diffy`) → otherwise the file *waits for a decision*. No conflict
+  markers are ever written. A waiting merge is a durable record (`merges/<id>.merge`, a GC root) with, per file,
+  the candidate versions shown as the change that introduced them (author, message), and a pick with who and
+  why. `resolve_merge_file`, `ask_merge_file`, `finish_merge` (refuses while anything waits) and `abort_merge`.
+  The agent whose branch is involved proposes picks; a person sees and can change them, and finishes merges into
+  other branches (§6.1).
 * **API:** `Repo::init_or_open(dir)`, `import_dir(root, branch, author, msg)` (respects
   .gitignore and skips `.git`), `branches`, `head`, `create_branch(name, from, owner)`,
   `log(branch, limit) -> Vec<ChangesetInfo>`, `diff(cs) -> Vec<FileChange>`, `read_file(cs, path)`,
@@ -298,7 +307,7 @@ sub-zero. Also:
 `status`, `login|logout <provider>`, `cat ls|new <name> <path>|rm`, `ch ls|new [--forum]`,
 `thread new`, `send <room> <text>`, `tail <room> [-f]`, `chat <room>` (interactive REPL with
 streamed output), `agent spawn|ls|stop`, `perm ls|allow|deny`, `policy check <cat> <cmd>`,
-`search`, `grep`, `map`, `vcs log|branches|diff|merge|export|undo|deleted|recover`,
+`search`, `grep`, `map`, `vcs log|branches|diff|merge|export|undo|deleted|recover|conflicts|pick|show|finish|abort`,
 `memory search|get|add|review|seed-aliases <project|global> …`, and `mcp --agent <id>` (→
 `mlc_claude_code::mcp::serve_stdio`). Rooms are addressed as `project/#channel`,
 `project/forum/<thread title or id>`, or by raw ids. `--json` prints machine-readable output.
@@ -377,7 +386,7 @@ Owner decisions are recorded in DECISIONS 17–30. The contract is `mlc_protocol
 * **Artifacts:**
   * Reasoning streams to the UI and is never kept: not persisted, not re-sent (encrypted items included), dropped
     at the end of the turn.
-  * Temp files and checkout caches are released when their consumer finishes. VCS GC collects the rest
+  * Temp files are released when their consumer finishes; shared-cache entries no head or live working copy needs are released by GC. VCS GC collects the rest
     (`docs/VCS_GC_PLAN.md`).
 * **Delegation:** a `delegate` tool runs a sub-task through an installed subscription CLI (claude now; codex/gemini
   auto-detected; `MLC_DELEGATE_PATH` overrides the lookup) as a supervised child that is created, awaited and

@@ -209,6 +209,9 @@ pub(super) fn seed(inner: &Arc<MockInner>) {
 
     db.settings.insert("ui.demo".into(), json!(true));
 
+    // Quill's branch merged into main waits for decisions (one proposed, one asked).
+    super::merges::seed_merge(inner, db, mal.id, &quill, &atlas);
+
     seed_processes(db, &[&atlas, &quill, &bolt, &iris]);
 }
 

@@ -26,6 +26,7 @@ struct World {
     history: Vec<Message>,
     perm: std::sync::Mutex<Option<PermissionRequest>>,
     memory_id: MemoryId,
+    merges: std::sync::Mutex<Vec<PendingMerge>>,
 }
 
 fn world() -> World {
@@ -94,6 +95,7 @@ fn world() -> World {
         status: MessageStatus::Complete,
     }];
     World {
+        merges: std::sync::Mutex::new(vec![fake_merge(&agent)]),
         cat,
         general,
         tasks,
@@ -102,6 +104,96 @@ fn world() -> World {
         history,
         perm: Default::default(),
         memory_id: MemoryId::new(),
+    }
+}
+
+/// One merge of the agent's branch into main, waiting on `notes.txt`.
+fn fake_merge(agent: &AgentInfo) -> PendingMerge {
+    let change = |byte: u8, author: Author, branch: &str, message: &str| ChangesetInfo {
+        id: ChangesetId([byte; 32]),
+        parents: vec![],
+        author,
+        branch: branch.into(),
+        message: message.into(),
+        created_ms: now_ms() - 60_000,
+        files_changed: 1,
+    };
+    let cand = |side, change| ConflictCandidate { side, kind: CandidateKind::File, change: Some(change) };
+    PendingMerge {
+        id: "0123456789abcdef".into(),
+        into: "main".into(),
+        from: Some(agent.branch.clone()),
+        ours: ChangesetId([0x11; 32]),
+        theirs: ChangesetId([0x22; 32]),
+        author: Author::Human,
+        message: format!("merge {} into main", agent.branch),
+        created_ms: now_ms() - 60_000,
+        files: vec![ConflictFile {
+            path: "notes.txt".into(),
+            candidates: vec![
+                cand(CandidateSide::Ours, change(0x11, Author::Human, "main", "your note")),
+                cand(CandidateSide::Theirs, change(0x22, Author::Agent(agent.id), &agent.branch, "coder's note")),
+            ],
+            decision: None,
+            question: Some(ConflictQuestion { by: Author::Agent(agent.id), text: "keep both?".into(), asked_ms: now_ms() }),
+        }],
+        combined: vec![],
+    }
+}
+
+fn fake_merge_answer(w: &World, req: Request) -> Result<Response, RpcError> {
+    let mut merges = w.merges.lock().unwrap();
+    let find = |merges: &mut Vec<PendingMerge>, id: &str| {
+        merges.iter().position(|m| m.id == id).ok_or_else(|| RpcError::not_found(format!("a merge `{id}` waiting for decisions")))
+    };
+    match req {
+        Request::PendingMerges { .. } => Ok(Response::PendingMerges(merges.clone())),
+        Request::ResolveFile { merge, path, pick, why, .. } => {
+            let i = find(&mut merges, &merge)?;
+            let f = merges[i].files.iter_mut().find(|f| f.path == path).ok_or_else(|| RpcError::not_found(path.clone()))?;
+            let pick = match pick {
+                ConflictChoice::Undecided => None,
+                ConflictChoice::Side { side } => Some(ConflictPick::Side { side }),
+                ConflictChoice::Change { change } => Some(ConflictPick::Side {
+                    side: f.candidate_by_change(&change).map_err(RpcError::bad_request)?.side,
+                }),
+                ConflictChoice::Combined { .. } => Some(ConflictPick::Combined),
+            };
+            f.decision = pick.map(|pick| ConflictDecision { pick, result: CandidateKind::File, by: Author::Human, why, decided_ms: now_ms() });
+            Ok(Response::PendingMerge(merges[i].clone()))
+        }
+        Request::ShowVersion { merge, path, candidate, .. } => {
+            let i = find(&mut merges, &merge)?;
+            let side = match candidate {
+                CandidateRef::Side { side } => Some(side),
+                CandidateRef::Change { change } => Some(merges[i].files[0].candidate_by_change(&change).map_err(RpcError::bad_request)?.side),
+                CandidateRef::Decided => None,
+            };
+            let text = format!("{} text of {path}\n", side.map(|s| s.label()).unwrap_or("decided"));
+            Ok(Response::VersionContents(VersionContents {
+                path,
+                side,
+                change: None,
+                kind: CandidateKind::File,
+                size: text.len() as u64,
+                text: Some(text),
+                truncated: false,
+            }))
+        }
+        Request::FinishMerge { merge, .. } => {
+            let i = find(&mut merges, &merge)?;
+            if !merges[i].is_ready() {
+                return Err(RpcError::new(ErrorCode::Conflict, "the merge still waits for a decision on notes.txt"));
+            }
+            merges.remove(i);
+            Ok(Response::Merged { head: ChangesetId([0x33; 32]), conflicts: vec![], merge: None })
+        }
+        Request::AbortMerge { merge, .. } => {
+            let i = find(&mut merges, &merge)?;
+            merges.remove(i);
+            Ok(Response::Ok)
+        }
+        other => Err(RpcError::bad_request(format!("not a merge request: {other:?}"))),
     }
 }
 
@@ -399,6 +491,11 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
                     entries: 2,
                 })
             }
+            req @ (Request::PendingMerges { .. }
+            | Request::ResolveFile { .. }
+            | Request::ShowVersion { .. }
+            | Request::FinishMerge { .. }
+            | Request::AbortMerge { .. }) => fake_merge_answer(&w, req),
             other => Err(RpcError::bad_request(format!(
                 "fake mlcd does not handle {other:?}"
             ))),
@@ -868,6 +965,66 @@ async fn vcs_undo_deleted_and_recover() {
         let o = mlc(dir.path(), &sock, &args).await;
         assert_eq!(o.code, 2, "{args:?} must not parse: {}", o.stdout);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vcs_merge_decisions() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sock, _w) = start_fake(dir.path()).await;
+
+    // The list shows versions as changes (author, message), never contents.
+    let o = mlc(dir.path(), &sock, &["vcs", "conflicts", "demo"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let lines: Vec<&str> = o.stdout.lines().collect();
+    assert!(lines[0].starts_with("merge 0123456789abcdef agent/coder-abcd into main  0/1 decided"), "{}", o.stdout);
+    assert_eq!(lines[1], "  notes.txt  UNDECIDED");
+    assert!(lines[2].starts_with("      target    111111111111  you  your note  "), "{}", o.stdout);
+    assert!(lines[3].starts_with("      incoming  222222222222  coder  coder's note  "), "{}", o.stdout);
+    assert_eq!(lines[4], "      ? coder asks: keep both?");
+    assert_eq!(lines[5], "");
+    assert!(lines[6].starts_with("decide with: mlc vcs pick demo <file>"), "{}", o.stdout);
+    assert!(!o.stdout.contains("text of"), "{}", o.stdout);
+
+    // Finishing before deciding fails with the reason.
+    let o = mlc(dir.path(), &sock, &["vcs", "finish", "demo"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("still waits for a decision on notes.txt"), "{}", o.stderr);
+
+    // Show code on request.
+    let o = mlc(dir.path(), &sock, &["vcs", "show", "demo", "notes.txt", "incoming"]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, "incoming text of notes.txt\n"), "{}", o.stderr);
+    let o = mlc(dir.path(), &sock, &["vcs", "show", "demo", "notes.txt", "1111"]).await;
+    assert_eq!(o.stdout, "target text of notes.txt\n");
+    let o = mlc(dir.path(), &sock, &["vcs", "show", "demo", "other.txt"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("no waiting merge has a decision to take on other.txt"), "{}", o.stderr);
+    let o = mlc(dir.path(), &sock, &["vcs", "show", "demo", "notes.txt", "xyz"]).await;
+    assert!(o.code != 0 && o.stderr.contains("is not a version"), "{}", o.stderr);
+
+    // Pick by change id with a why; then take it back; then pick a side.
+    let o = mlc(dir.path(), &sock, &["vcs", "pick", "demo", "notes.txt", "2222", "--why", "coder's is newer"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(
+        o.stdout,
+        "notes.txt keeps the incoming version 222222222222 (chosen by you: \"coder's is newer\")\n\
+         every file is decided; land it with: mlc vcs finish demo\n"
+    );
+    let o = mlc(dir.path(), &sock, &["vcs", "pick", "demo", "notes.txt", "none"]).await;
+    assert_eq!(o.stdout, "notes.txt waits for a decision again\n1 file(s) still wait for a decision\n");
+    let o = mlc(dir.path(), &sock, &["--json", "vcs", "pick", "demo", "notes.txt", "target", "--merge", "0123"]).await;
+    let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["files"][0]["decision"]["pick"], serde_json::json!({"kind": "side", "side": "ours"}));
+    let o = mlc(dir.path(), &sock, &["vcs", "pick", "demo", "notes.txt", "combined"]).await;
+    assert!(o.code != 0 && o.stderr.contains("--from"), "{}", o.stderr);
+
+    let o = mlc(dir.path(), &sock, &["vcs", "finish", "demo"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stdout, "landed the merge into main → 333333333333\n");
+    let o = mlc(dir.path(), &sock, &["vcs", "conflicts", "demo"]).await;
+    assert_eq!(o.stdout, "no merge is waiting for a decision\n");
+    let o = mlc(dir.path(), &sock, &["vcs", "abort", "demo"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("no merge is waiting"), "{}", o.stderr);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

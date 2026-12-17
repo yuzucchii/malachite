@@ -4,7 +4,7 @@
 //! # Definitions
 //!
 //! * Durable roots `R_k` of cycle `k`: R1 heads, R2 op log, R3 workspace
-//!   state, R6 extra roots. Pins (R5), the barrier log (R4) and kept objects
+//!   state, R3b pending merges, R6 extra roots. Pins (R5), the barrier log (R4) and kept objects
 //!   (R7) are transient; every cycle marks them on top of the durable phase.
 //! * `D_k`: the snapshot-`k` objects marked by the durable phase of cycle
 //!   `k`'s mark (before pins, kept objects and the barrier log), captured

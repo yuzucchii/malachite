@@ -41,6 +41,15 @@
 //!   path as its `MemorySearch` request ([`render_memory_results`] is the
 //!   tool's text for a result). Unindexed records point at room messages,
 //!   which `memory_get` shows inline ([`AgentEnv::memory_messages`]).
+//!
+//! ## Merges that wait for decisions
+//! The agent whose branch a pending merge involves proposes a decision per
+//! file (`docs/VCS_FINGERPRINT_PLAN.md` §6, [`prompt::MERGE_GUIDELINE`]):
+//! `merge_conflicts` (versions shown as change, author, message),
+//! `show_version` (contents on request), `resolve_conflict` (pick a version
+//! or a combined version written with the normal sandboxed edit tools, with a
+//! one-line why), `ask_about_conflict` (leave it to a person) and
+//! `finish_merge` (merges into its own branch only).
 
 mod actor;
 mod chat;
@@ -51,7 +60,9 @@ mod tools;
 mod writer;
 
 pub use actor::{spawn_agent, spawn_agent_with, AgentCommand, AgentHandle, AgentOptions};
-pub use env::{fs, AgentCtx, AgentEnv, ChannelListing, DelegateOutput, DelegateRequest, DirEntry, ExecOutput, ExecRequest};
+pub use env::{
+    fs, AgentCtx, AgentEnv, ChannelListing, DelegateOutput, DelegateRequest, DirEntry, ExecOutput, ExecRequest, FinishedMerge,
+};
 pub use tools::{
     agent_tool_defs, invoke_tool, render_memory_record, render_memory_results, tool_defs, truncate as truncate_tool_output,
     ALL_TOOLS, EXTERNAL_TOOLS, MAX_TOOL_OUTPUT, MEMORY_TOOLS,

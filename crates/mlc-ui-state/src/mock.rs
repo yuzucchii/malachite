@@ -83,6 +83,8 @@ struct Db {
     diffs: HashMap<ChangesetId, Vec<FileChange>>,
     index: HashMap<CategoryId, IndexStats>,
     sz: MockSz,
+    /// Merges waiting for decisions, per category.
+    merges: HashMap<CategoryId, Vec<merges::MockMerge>>,
 }
 
 /// Fake sub-zero state.
@@ -235,6 +237,7 @@ impl MockInner {
                 db.log.remove(&id);
                 db.branches.remove(&id);
                 db.deleted.remove(&id);
+                db.merges.remove(&id);
                 self.emit(Event::CategoryDeleted { id });
                 Response::Ok
             }
@@ -431,7 +434,7 @@ impl MockInner {
                 let into = into.unwrap_or_else(|| "main".into());
                 let files = db.log.get(&category).and_then(|l| l.iter().find(|c| c.branch == branch)).map(|c| c.files_changed).unwrap_or(0);
                 let info = self.commit(db, category, &into, Author::Human, &format!("Merge {branch} into {into}"), files, None);
-                Response::Merged { head: info.id, conflicts: vec![] }
+                Response::Merged { head: info.id, conflicts: vec![], merge: None }
             }
             Request::VcsUndo { category, branch } => {
                 let branch = branch.unwrap_or_else(|| "main".into());
@@ -541,6 +544,14 @@ impl MockInner {
             Request::Shutdown => Response::Ok,
             // ── sub-zero ──
             Request::Subzero { request } => Response::Subzero(self.handle_subzero(db, request)?),
+
+            // ── merges waiting for decisions ──
+            req @ (Request::PendingMerges { .. }
+            | Request::Conflicts { .. }
+            | Request::ResolveFile { .. }
+            | Request::ShowVersion { .. }
+            | Request::FinishMerge { .. }
+            | Request::AbortMerge { .. }) => self.handle_merge(db, req)?,
         })
     }
 
@@ -1539,4 +1550,5 @@ impl MockInner {
     }
 }
 
+mod merges;
 mod seed;

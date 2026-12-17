@@ -517,6 +517,53 @@ pub enum VcsCmd {
     Deleted { project: String },
     /// Bring back a deleted branch as it was when it was deleted (see `mlc vcs deleted`).
     Recover { project: String, branch: String },
+
+    // ── merges waiting for decisions (docs/VCS_FINGERPRINT_PLAN.md §6) ──
+    /// Merges waiting for a decision, one line per file and version.
+    Conflicts {
+        project: String,
+        /// Only this merge (its id or a unique prefix).
+        #[arg(long)]
+        merge: Option<String>,
+    },
+    /// Choose the version of a file a waiting merge keeps.
+    Pick {
+        project: String,
+        file: String,
+        /// `target`, `incoming`, `ancestor`, a change id (unique prefix),
+        /// `combined` (with --from) or `none` to take the decision back.
+        version: String,
+        /// Why this version (one line; shown to everyone).
+        #[arg(long, default_value = "")]
+        why: String,
+        /// With `combined`: a local file holding the combined contents.
+        #[arg(long)]
+        from: Option<PathBuf>,
+        #[arg(long)]
+        merge: Option<String>,
+    },
+    /// Print one version of a file in a waiting merge (default: the chosen one).
+    Show {
+        project: String,
+        file: String,
+        /// `chosen`, `target`, `incoming`, `ancestor` or a change id.
+        #[arg(default_value = "chosen")]
+        version: String,
+        #[arg(long)]
+        merge: Option<String>,
+    },
+    /// Land a merge once every file has a decision.
+    Finish {
+        project: String,
+        #[arg(long)]
+        merge: Option<String>,
+    },
+    /// Abandon a waiting merge; its target stays as it is.
+    Abort {
+        project: String,
+        #[arg(long)]
+        merge: Option<String>,
+    },
 }
 
 #[cfg(test)]

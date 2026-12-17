@@ -1,18 +1,48 @@
 //! Tree algorithms with structural sharing: build, flatten, patch, diff.
 
 use crate::error::{Result, VcsError};
+use crate::filelog::VersionCtx;
 use crate::id::{ObjectId, ObjectKind};
 use crate::object::{EntryKind, Tree, TreeEntry};
 use crate::store::{ObjectStore, WriteSession};
 use std::collections::BTreeMap;
 
 /// A file (or symlink) in a flattened tree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+///
+/// `==` compares the version too; use [`FileMeta::same_content`] for "the
+/// working copy would look the same" (contents, kind and mode).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct FileMeta {
     /// `File` or `Symlink`.
     pub kind: EntryKind,
+    /// Fingerprint: the blob id of the contents.
     pub hash: ObjectId,
     pub exec: bool,
+    /// The entry's file version as stored in the tree (`None`: written before
+    /// file versions existed, or not committed yet, e.g. a working-copy file).
+    pub version: Option<ObjectId>,
+}
+
+impl FileMeta {
+    /// A file or symlink not yet committed (no version).
+    pub fn new(kind: EntryKind, hash: ObjectId, exec: bool) -> FileMeta {
+        FileMeta { kind, hash, exec, version: None }
+    }
+
+    /// Same contents, kind and mode (versions ignored).
+    pub fn same_content(&self, other: &FileMeta) -> bool {
+        self.kind == other.kind && self.hash == other.hash && self.exec == other.exec
+    }
+
+    pub(crate) fn of_entry(e: &TreeEntry) -> FileMeta {
+        FileMeta { kind: e.kind, hash: e.hash, exec: e.exec, version: e.version }
+    }
+}
+
+/// Two listings hold the same files with the same contents and modes
+/// (versions ignored).
+pub(crate) fn same_files(a: &FlatTree, b: &FlatTree) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|((pa, ma), (pb, mb))| pa == pb && ma.same_content(mb))
 }
 
 /// `path → file` for a whole snapshot.
@@ -37,7 +67,7 @@ pub(crate) fn write_tree(w: &mut WriteSession<'_>, t: &Tree) -> Result<ObjectId>
 }
 
 fn file_of(e: &TreeEntry) -> Option<FileMeta> {
-    (e.kind != EntryKind::Dir).then_some(FileMeta { kind: e.kind, hash: e.hash, exec: e.exec })
+    (e.kind != EntryKind::Dir).then(|| FileMeta::of_entry(e))
 }
 
 fn dir_of(e: Option<&TreeEntry>) -> ObjectId {
@@ -59,7 +89,7 @@ fn flatten_rec(store: &ObjectStore, id: &ObjectId, prefix: &str, out: &mut FlatT
         match e.kind {
             EntryKind::Dir => flatten_rec(store, &e.hash, &path, out)?,
             _ => {
-                out.insert(path, FileMeta { kind: e.kind, hash: e.hash, exec: e.exec });
+                out.insert(path, FileMeta::of_entry(&e));
             }
         }
     }
@@ -88,13 +118,37 @@ pub(crate) fn lookup(store: &ObjectStore, root: &ObjectId, path: &str) -> Result
     Ok(None)
 }
 
+/// The files at `paths` in `root`, in order; a path naming a directory
+/// stands for every file below it, a missing path for nothing.
+pub(crate) fn lookup_files<'a>(
+    store: &ObjectStore,
+    root: &ObjectId,
+    paths: impl IntoIterator<Item = &'a String>,
+) -> Result<Vec<FileMeta>> {
+    let mut out = Vec::new();
+    for p in paths {
+        match lookup(store, root, p)? {
+            Some(e) if e.kind == EntryKind::Dir => out.extend(flatten(store, &e.hash)?.into_values()),
+            Some(e) => out.push(FileMeta::of_entry(&e)),
+            None => {}
+        }
+    }
+    Ok(out)
+}
+
 /// Apply `path → Some(file) | None (delete)` changes to `root`, rewriting only
 /// the directories on changed paths.
+///
+/// With `versions`, every file written gets a file version
+/// ([`VersionCtx::version_for`]: kept if its contents did not change, else a
+/// new one derived from the version it replaces or, for a new path, from a
+/// moved file). Without, entries keep the version their [`FileMeta`] names.
 pub(crate) fn apply_changes(
     store: &ObjectStore,
     w: &mut WriteSession<'_>,
     root: &ObjectId,
     changes: &BTreeMap<String, Option<FileMeta>>,
+    versions: Option<&mut VersionCtx>,
 ) -> Result<ObjectId> {
     if changes.is_empty() {
         return Ok(*root);
@@ -102,14 +156,17 @@ pub(crate) fn apply_changes(
     let list: Vec<(Vec<&str>, Option<FileMeta>)> =
         changes.iter().map(|(p, m)| (p.split('/').filter(|s| !s.is_empty()).collect(), *m)).collect();
     let refs: Vec<(&[&str], Option<FileMeta>)> = list.iter().map(|(p, m)| (p.as_slice(), *m)).collect();
-    apply_rec(store, w, root, &refs)
+    let mut versions = versions;
+    apply_rec(store, w, root, "", &refs, &mut versions)
 }
 
 fn apply_rec(
     store: &ObjectStore,
     w: &mut WriteSession<'_>,
     id: &ObjectId,
+    prefix: &str,
     changes: &[(&[&str], Option<FileMeta>)],
+    versions: &mut Option<&mut VersionCtx>,
 ) -> Result<ObjectId> {
     let tree = read_tree(store, id)?;
     let mut map: BTreeMap<String, TreeEntry> = tree.entries.into_iter().map(|e| (e.name.clone(), e)).collect();
@@ -141,7 +198,14 @@ fn apply_rec(
                             rest.join("/")
                         )));
                     }
-                    map.insert(name.to_string(), TreeEntry { name: name.to_string(), kind: f.kind, hash: f.hash, exec: f.exec });
+                    let version = match versions.as_deref_mut() {
+                        Some(v) => v.version_for(store, w, &join(prefix, name), &f, map.get(name))?,
+                        None => f.version,
+                    };
+                    map.insert(
+                        name.to_string(),
+                        TreeEntry { name: name.to_string(), kind: f.kind, hash: f.hash, exec: f.exec, version },
+                    );
                     continue;
                 }
                 None => {
@@ -151,24 +215,23 @@ fn apply_rec(
         }
         if !nested.is_empty() {
             let sub = dir_of(map.get(name));
-            let new_sub = apply_rec(store, w, &sub, &nested)?;
+            let new_sub = apply_rec(store, w, &sub, &join(prefix, name), &nested, versions)?;
             if new_sub.is_null() {
                 map.remove(name);
             } else {
-                map.insert(name.to_string(), TreeEntry { name: name.to_string(), kind: EntryKind::Dir, hash: new_sub, exec: false });
+                map.insert(
+                    name.to_string(),
+                    TreeEntry { name: name.to_string(), kind: EntryKind::Dir, hash: new_sub, exec: false, version: None },
+                );
             }
         }
     }
     write_tree(w, &Tree { entries: map.into_values().collect() })
 }
 
-/// Build a tree from a flat listing.
-pub(crate) fn build_from_flat(store: &ObjectStore, w: &mut WriteSession<'_>, flat: &FlatTree) -> Result<ObjectId> {
-    let changes: BTreeMap<String, Option<FileMeta>> = flat.iter().map(|(k, v)| (k.clone(), Some(*v))).collect();
-    apply_changes(store, w, &ObjectId::NULL, &changes)
-}
-
-/// Changed paths between two trees, skipping identical subtrees. Sorted by path.
+/// Changed paths between two trees, skipping identical subtrees. Sorted by
+/// path. Only changes a working copy would show count (contents, kind, mode):
+/// a path whose version alone differs is not listed.
 pub(crate) fn diff_trees(store: &ObjectStore, a: &ObjectId, b: &ObjectId) -> Result<Vec<TreeChange>> {
     let mut out = Vec::new();
     diff_rec(store, "", a, b, &mut out)?;
@@ -198,7 +261,12 @@ fn diff_rec(store: &ObjectStore, prefix: &str, a: &ObjectId, b: &ObjectId, out: 
         }
         let fa = ea.and_then(file_of);
         let fb = eb.and_then(file_of);
-        if fa != fb {
+        let same = match (&fa, &fb) {
+            (Some(a), Some(b)) => a.same_content(b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
             out.push((path, fa, fb));
         }
     }

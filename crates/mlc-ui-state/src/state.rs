@@ -157,6 +157,9 @@ pub struct StoreState {
     pub last_error: Option<String>,
     /// sub-zero slice: supervised processes, budget, daemons, UI builds.
     pub subzero: SubzeroState,
+    /// Merges waiting for decisions, per category, oldest first
+    /// (docs/VCS_FINGERPRINT_PLAN.md §6).
+    pub merges: HashMap<CategoryId, Vec<PendingMerge>>,
     /// Bumped on every mutation; cheap change detection for views.
     pub revision: u64,
     /// The `revision` of the last change to the navigation metadata:
@@ -433,6 +436,7 @@ impl StoreState {
         self.agents.retain(|_, a| a.category != id);
         self.permissions.retain(|_, p| p.category != id);
         self.commits.remove(&id);
+        self.merges.remove(&id);
         self.index_stats.remove(&id);
         self.rooms.retain(|_, h| h.messages.first().is_none_or(|m| m.category != id));
         if self.selected_category == Some(id) {
@@ -745,6 +749,12 @@ impl StoreState {
                 return followup;
             }
             Event::Lagged { .. } => return Followup::RefetchAll,
+
+            // ── merges waiting for decisions ──
+            Event::MergePending { category, merge } | Event::MergeResolved { category, merge, .. } => {
+                self.upsert_merge(*category, merge.clone())
+            }
+            Event::MergeFinished { category, merge, .. } => self.remove_merge(*category, merge),
         }
         Followup::None
     }
@@ -764,6 +774,60 @@ impl StoreState {
                 }
             }
         }
+    }
+
+    // ───────────────────────────── merges waiting for decisions ─────────────────────────────
+
+    /// Replace the waiting merges of a category.
+    pub fn set_merges(&mut self, category: CategoryId, mut merges: Vec<PendingMerge>) {
+        merges.sort_by(|a, b| (a.created_ms, &a.id).cmp(&(b.created_ms, &b.id)));
+        if self.merges.get(&category).map(Vec::as_slice).unwrap_or(&[]) != merges.as_slice() {
+            if merges.is_empty() {
+                self.merges.remove(&category);
+            } else {
+                self.merges.insert(category, merges);
+            }
+            self.touch_meta();
+        }
+    }
+
+    /// Insert or replace one waiting merge (by id).
+    pub fn upsert_merge(&mut self, category: CategoryId, merge: PendingMerge) {
+        let list = self.merges.entry(category).or_default();
+        match list.iter_mut().find(|m| m.id == merge.id) {
+            Some(m) if *m == merge => return,
+            Some(m) => *m = merge,
+            None => {
+                list.push(merge);
+                list.sort_by(|a, b| (a.created_ms, &a.id).cmp(&(b.created_ms, &b.id)));
+            }
+        }
+        self.touch_meta();
+    }
+
+    /// Forget a merge that landed or was abandoned.
+    pub fn remove_merge(&mut self, category: CategoryId, id: &str) {
+        let Some(list) = self.merges.get_mut(&category) else { return };
+        let before = list.len();
+        list.retain(|m| m.id != id);
+        if list.len() != before {
+            if list.is_empty() {
+                self.merges.remove(&category);
+            }
+            self.touch_meta();
+        }
+    }
+
+    /// Waiting merges of a category, oldest first.
+    pub fn merges_of(&self, category: CategoryId) -> &[PendingMerge] { self.merges.get(&category).map(Vec::as_slice).unwrap_or(&[]) }
+
+    /// One waiting merge by id.
+    pub fn pending_merge(&self, category: CategoryId, id: &str) -> Option<&PendingMerge> { self.merges_of(category).iter().find(|m| m.id == id) }
+
+    /// Waiting merges shown in a room: those involving the branch of the room's agent.
+    pub fn merges_for_room(&self, room: Room) -> Vec<&PendingMerge> {
+        let Some(agent) = self.agent_in_room(room) else { return Vec::new() };
+        self.merges_of(agent.category).iter().filter(|m| m.involves(&agent.branch)).collect()
     }
 
     // ───────────────────────────── queries ─────────────────────────────
@@ -821,9 +885,11 @@ impl StoreState {
         v
     }
 
-    /// Pending permissions raised by the agent(s) of a room (attention highlight).
+    /// Pending permissions raised by the agent(s) of a room, or a merge
+    /// waiting on the room's agent's branch (attention highlight).
     pub fn room_needs_attention(&self, room: Room) -> bool {
         self.permissions.values().any(|p| self.agents.get(&p.agent).is_some_and(|a| a.room == room))
+            || !self.merges_for_room(room).is_empty()
     }
 
     /// Display title: `#name`, `forum › title`.

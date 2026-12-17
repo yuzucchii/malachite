@@ -1,10 +1,12 @@
 //! The repository: object store + refs/op log + high-level operations.
 
 use crate::error::{IoCtx, Result, VcsError};
+use crate::filelog::VersionCtx;
+use crate::fpcache::{FpCache, Placed};
 use crate::fsutil;
 use crate::id::{ObjectId, ObjectKind};
 use crate::merge::merge_trees;
-use crate::object::{Changeset, EntryKind, author_to_string};
+use crate::object::{Changeset, EntryKind, author_to_string, change_key};
 use crate::refs::{OpLogEntry, Refs};
 use crate::store::{ObjectStore, WriteSession};
 use crate::tree_ops::{self, FileMeta, FlatTree};
@@ -29,8 +31,11 @@ pub struct RepoOptions {
     pub fsync: bool,
     /// zstd level for objects (default 3).
     pub zstd_level: i32,
-    /// How many cached checkouts (APFS clone sources) to keep (default 4).
-    pub checkout_cache: usize,
+    /// Root of the shared fingerprint cache that working copies are cloned
+    /// from (`docs/VCS_FINGERPRINT_PLAN.md` §4). Repositories sharing a root
+    /// share disk blocks. Default (`None`): `<repo>/cache/fp`. The daemon uses
+    /// `$MLC_HOME/cache/fp` for every category.
+    pub fp_cache: Option<PathBuf>,
     /// Op-log entries younger than this survive [`Repo::compact_oplog`]
     /// (default 30 days). Older history, e.g. of deleted branches, becomes
     /// collectible once compacted away.
@@ -50,7 +55,7 @@ impl Default for RepoOptions {
         RepoOptions {
             fsync: true,
             zstd_level: 3,
-            checkout_cache: 4,
+            fp_cache: None,
             oplog_retention: DEFAULT_OPLOG_RETENTION,
             oplog_keep_per_branch: DEFAULT_OPLOG_KEEP_PER_BRANCH,
         }
@@ -58,16 +63,77 @@ impl Default for RepoOptions {
 }
 
 /// Result of a merge.
+///
+/// A merge whose files all merged lands at once: `head` is the new head of
+/// the target and `pending` is `None`. A merge with files left unresolved
+/// (`docs/VCS_FINGERPRINT_PLAN.md` §5) does **not** move the target: `head`
+/// is the target's unchanged head, `conflicts` lists the files waiting for a
+/// decision and `pending` names the stored merge ([`Repo::pending_merge`],
+/// [`Repo::resolve_merge_file`], [`Repo::finish_merge`]). No conflict
+/// markers are ever written.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeOutcome {
-    /// New head of the target branch.
+    /// The target branch's head (new if the merge landed, else unchanged).
     pub head: ChangesetId,
-    /// Paths left with conflict markers (never fatal).
+    /// Files waiting for a decision (empty when the merge landed).
     pub conflicts: Vec<String>,
     /// The target was moved forward without a merge changeset.
     pub fast_forward: bool,
     /// Nothing to do: the source was already contained in the target.
     pub up_to_date: bool,
+    /// The pending merge holding the undecided files, if any.
+    #[serde(default)]
+    pub pending: Option<String>,
+    /// Pending merges this merge replaced: the same branch merged into the
+    /// same target again, or the merge being finished (their decisions on
+    /// files whose versions did not change were kept). They no longer wait.
+    #[serde(default)]
+    pub replaced: Vec<String>,
+}
+
+impl MergeOutcome {
+    /// The merge is stored, waiting for decisions; the target did not move.
+    pub fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+}
+
+/// The header of a changeset about to be written: everything but its tree.
+/// Known before the tree is built, so the file versions the change writes
+/// can name it ([`ChangeHeader::key`], see [`crate::FileVersion::change`]).
+pub(crate) struct ChangeHeader {
+    pub(crate) parents: Vec<ChangesetId>,
+    pub(crate) author: String,
+    pub(crate) branch: String,
+    pub(crate) message: String,
+    pub(crate) time_ms: u64,
+}
+
+impl ChangeHeader {
+    /// NULL parents are dropped (as in the stored changeset).
+    pub(crate) fn new(parents: Vec<ChangesetId>, author: &Author, branch: &str, message: &str) -> ChangeHeader {
+        ChangeHeader {
+            parents: parents.into_iter().filter(|p| *p != ChangesetId::NULL).collect(),
+            author: author_to_string(author),
+            branch: branch.to_string(),
+            message: message.to_string(),
+            time_ms: mlc_protocol::now_ms(),
+        }
+    }
+
+    /// Equals [`Changeset::change_key`] of the changeset written from it.
+    pub(crate) fn key(&self) -> ObjectId {
+        change_key(&self.parents, &self.author, &self.branch, &self.message, self.time_ms)
+    }
+
+    /// A [`VersionCtx`] for this change.
+    pub(crate) fn versions(
+        &self,
+        deleted: impl IntoIterator<Item = FileMeta>,
+        explicit: HashMap<String, FileMeta>,
+    ) -> VersionCtx {
+        VersionCtx::new(self.key(), deleted, explicit)
+    }
 }
 
 /// A repository handle. Cheap to clone; `Send + Sync`.
@@ -90,8 +156,14 @@ pub(crate) struct Inner {
     pub(crate) gc: Arc<crate::gc::GcState>,
     pub(crate) git_tree_cache: DashMap<(PathBuf, ObjectId), gix::ObjectId>,
     pub(crate) actors: DashMap<PathBuf, crate::workspace::ActorEntry>,
+    /// The shared fingerprint cache working copies are made from.
+    pub(crate) fp_cache: FpCache,
     /// Porcelain operations in flight ([`Repo::porcelain_busy`]).
     porcelain: AtomicUsize,
+    /// Serializes changes to pending merge records (`crate::pending`).
+    /// Re-entrant: a finish holds it while it merges into a moved target,
+    /// which may open the merge that replaces it.
+    pub(crate) merges: parking_lot::ReentrantMutex<()>,
     /// Tests: simulate a crash (the last handle's drop writes nothing).
     #[cfg(test)]
     pub(crate) crashed: std::sync::atomic::AtomicBool,
@@ -155,6 +227,7 @@ impl Repo {
         open.retain(|_, w| w.strong_count() > 0);
         let store = ObjectStore::open_with_level(dir.join("objects"), opts.zstd_level)?;
         let refs = Refs::open_with(&dir, opts.fsync, Some(store.gc_hooks().clone()))?;
+        let fp_cache = FpCache::open(&opts.fp_cache.clone().unwrap_or_else(|| dir.join("cache").join("fp")))?;
         let inner = Arc::new(Inner {
             dir: dir.clone(),
             store,
@@ -164,13 +237,16 @@ impl Repo {
             gc: Default::default(),
             git_tree_cache: DashMap::new(),
             actors: DashMap::new(),
+            fp_cache: fp_cache.clone(),
             porcelain: AtomicUsize::new(0),
+            merges: parking_lot::ReentrantMutex::new(()),
             #[cfg(test)]
             crashed: Default::default(),
             #[cfg(test)]
             test_hook: Mutex::new(None),
         });
         open.insert(dir, Arc::downgrade(&inner));
+        fp_cache.register(Arc::downgrade(&inner));
         Ok(Repo { inner })
     }
 
@@ -188,7 +264,7 @@ impl Repo {
 
     /// Test hook point (no-op outside tests).
     #[inline]
-    fn test_point(&self, _at: &str) {
+    pub(crate) fn test_point(&self, _at: &str) {
         #[cfg(test)]
         {
             let hook = self.inner.test_hook.lock().clone();
@@ -244,9 +320,11 @@ impl Repo {
     }
 
     /// Delete a branch (recorded in the op log; its changesets stay in the store
-    /// until op-log retention expires, see [`Repo::compact_oplog`]).
+    /// until op-log retention expires, see [`Repo::compact_oplog`]). Merges
+    /// waiting to land on it are abandoned (nothing could finish them).
     pub fn delete_branch(&self, name: &str) -> Result<()> {
-        self.inner.refs.delete(name).map(|_| ())
+        self.inner.refs.delete(name)?;
+        self.drop_merges_into(name)
     }
 
     /// Force-move a branch head (recorded in the op log as `reset`).
@@ -524,18 +602,14 @@ impl Repo {
         Ok(self.load_changeset(id)?.generation)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_changeset(
         &self,
         w: &mut WriteSession<'_>,
-        parents: Vec<ChangesetId>,
+        header: ChangeHeader,
         tree: ObjectId,
-        author: &Author,
-        branch: &str,
-        message: &str,
         conflicts: Vec<String>,
     ) -> Result<(ChangesetId, Arc<Changeset>)> {
-        let parents: Vec<ChangesetId> = parents.into_iter().filter(|p| *p != ChangesetId::NULL).collect();
+        let ChangeHeader { parents, author, branch, message, time_ms } = header;
         let mut generation = 0;
         for p in &parents {
             generation = generation.max(self.generation(p)?);
@@ -548,10 +622,10 @@ impl Repo {
         let cs = Changeset {
             parents,
             tree,
-            author: author_to_string(author),
-            branch: branch.to_string(),
-            message: message.to_string(),
-            time_ms: mlc_protocol::now_ms(),
+            author,
+            branch,
+            message,
+            time_ms,
             generation: generation + 1,
             files_changed,
             conflicts,
@@ -568,11 +642,28 @@ impl Repo {
 
     /// Commit file changes directly to `branch` (no working copy):
     /// `(path, Some(content))` writes, `(path, None)` deletes. Retries on
-    /// concurrent head moves. Returns the new head.
+    /// concurrent head moves. Returns the new head. A new path whose contents
+    /// equal a file this commit deletes carries that file's history (a move).
     pub fn commit_files(
         &self,
         branch: &str,
         changes: &[(String, Option<Vec<u8>>)],
+        author: Author,
+        message: &str,
+    ) -> Result<ChangesetInfo> {
+        self.commit_changes(branch, changes, &[], author, message)
+    }
+
+    /// [`Repo::commit_files`] with explicit moves `(from, to)`: the file at
+    /// `to` continues the history of the file at `from` in the head, whatever
+    /// its contents. `to` takes `from`'s contents unless `changes` writes it,
+    /// and `from` is deleted unless `changes` writes it (then it is a copy).
+    /// `NotFound` if `from` is not a file in the head.
+    pub fn commit_changes(
+        &self,
+        branch: &str,
+        changes: &[(String, Option<Vec<u8>>)],
+        moves: &[(String, String)],
         author: Author,
         message: &str,
     ) -> Result<ChangesetInfo> {
@@ -585,17 +676,40 @@ impl Repo {
             let m = match c {
                 Some(data) => {
                     let hash = w.put(ObjectKind::Blob, data)?;
-                    Some(FileMeta { kind: EntryKind::File, hash, exec: false })
+                    Some(FileMeta::new(EntryKind::File, hash, false))
                 }
                 None => None,
             };
             map.insert(p, m);
         }
+        let moves: Vec<(String, String)> = moves
+            .iter()
+            .map(|(f, t)| Ok((fsutil::normalize_rel_path(f)?, fsutil::normalize_rel_path(t)?)))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|(f, t)| f != t)
+            .collect();
+        let store = &self.inner.store;
         loop {
             let head = self.head(branch)?;
             let base_tree = self.tree_of(&head)?;
-            let tree = tree_ops::apply_changes(&self.inner.store, &mut w, &base_tree, &map)?;
-            let (id, cs) = self.write_changeset(&mut w, vec![head], tree, &author, branch, message, vec![])?;
+            let mut changes = map.clone();
+            let mut explicit: HashMap<String, FileMeta> = HashMap::new();
+            for (from, to) in &moves {
+                let src = match tree_ops::lookup(store, &base_tree, from)? {
+                    Some(e) if e.kind != EntryKind::Dir => FileMeta::of_entry(&e),
+                    _ => return Err(VcsError::NotFound(format!("{from} at {}", head.short()))),
+                };
+                changes.entry(to.clone()).or_insert(Some(FileMeta { version: None, ..src }));
+                changes.entry(from.clone()).or_insert(None);
+                explicit.insert(to.clone(), src);
+            }
+            let gone: Vec<&String> = changes.iter().filter(|(_, m)| m.is_none()).map(|(p, _)| p).collect();
+            let deleted = tree_ops::lookup_files(store, &base_tree, gone)?;
+            let header = ChangeHeader::new(vec![head], &author, branch, message);
+            let mut versions = header.versions(deleted, explicit);
+            let tree = tree_ops::apply_changes(store, &mut w, &base_tree, &changes, Some(&mut versions))?;
+            let (id, cs) = self.write_changeset(&mut w, header, tree, vec![])?;
             self.sync_session(&mut w)?;
             match self.inner.refs.cas(branch, head, id, "commit", message) {
                 Ok(()) => return Ok(cs.info(id)),
@@ -634,21 +748,43 @@ impl Repo {
                 };
                 let hash = store.put(ObjectKind::Blob, &data)?;
                 let kind = if f.is_symlink { EntryKind::Symlink } else { EntryKind::File };
-                Ok(Some((f.rel.clone(), FileMeta { kind, hash, exec: !f.is_symlink && fsutil::is_exec(&md) })))
+                Ok(Some((f.rel.clone(), FileMeta::new(kind, hash, !f.is_symlink && fsutil::is_exec(&md)))))
             })
             .collect::<Result<_>>()?;
         self.test_point("import:stored");
         let flat: FlatTree = metas.into_iter().flatten().collect();
         let mut w = store.writer();
-        let tree = tree_ops::build_from_flat(store, &mut w, &flat)?;
+        // Apply the difference to the head's tree: unchanged files keep
+        // their versions (and subtrees their ids), changed files derive new ones.
         let head = self.inner.refs.head(branch);
+        let base_tree = match head {
+            Some(h) => self.tree_of(&h)?,
+            None => ObjectId::NULL,
+        };
+        let base_flat = tree_ops::flatten(store, &base_tree)?;
+        let mut changes: BTreeMap<String, Option<FileMeta>> = BTreeMap::new();
+        for (p, m) in &flat {
+            if !base_flat.get(p).is_some_and(|b| b.same_content(m)) {
+                changes.insert(p.clone(), Some(*m));
+            }
+        }
+        let mut deleted = Vec::new();
+        for (p, b) in &base_flat {
+            if !flat.contains_key(p) {
+                changes.insert(p.clone(), None);
+                deleted.push(*b);
+            }
+        }
         if let Some(h) = head
             && h != ChangesetId::NULL
-            && self.tree_of(&h)? == tree
+            && changes.is_empty()
         {
             return self.changeset(&h);
         }
-        let (id, cs) = self.write_changeset(&mut w, head.into_iter().collect(), tree, &author, branch, msg, vec![])?;
+        let header = ChangeHeader::new(head.into_iter().collect(), &author, branch, msg);
+        let mut versions = header.versions(deleted, HashMap::new());
+        let tree = tree_ops::apply_changes(store, &mut w, &base_tree, &changes, Some(&mut versions))?;
+        let (id, cs) = self.write_changeset(&mut w, header, tree, vec![])?;
         if self.inner.opts.fsync {
             store.sync()?;
         }
@@ -836,47 +972,95 @@ impl Repo {
 
     pub fn merge_as(&self, branch: &str, into: &str, author: Author) -> Result<MergeOutcome> {
         let src = self.head(branch)?;
-        self.merge_changeset(&src, into, author, &format!("merge {branch} into {into}"))
+        self.merge_changeset_from(&src, Some(branch), into, author, &format!("merge {branch} into {into}"))
     }
 
     /// Merge changeset `src` into branch `into`; fast-forwards when possible.
+    ///
+    /// Files both sides changed are merged per file (§5 of
+    /// `docs/VCS_FINGERPRINT_PLAN.md`, see `crate::merge`). If any file is
+    /// left unresolved, nothing lands: the merge is stored as a pending merge
+    /// and the outcome names it ([`MergeOutcome::pending`]). Asking again
+    /// for a merge of the same `src` into `into` while it is pending returns
+    /// that same pending merge.
     pub fn merge_changeset(&self, src: &ChangesetId, into: &str, author: Author, message: &str) -> Result<MergeOutcome> {
+        self.merge_changeset_from(src, None, into, author, message)
+    }
+
+    /// [`Repo::merge_changeset`], naming the branch `src` came from (kept by a
+    /// pending merge so people see which branch waits, [`crate::PendingMerge::from`]).
+    pub(crate) fn merge_changeset_from(
+        &self,
+        src: &ChangesetId,
+        from: Option<&str>,
+        into: &str,
+        author: Author,
+        message: &str,
+    ) -> Result<MergeOutcome> {
+        self.merge_into(src, from, into, author, message, None)
+    }
+
+    /// Merge `src` into `into`. A pending merge of the same branch into the
+    /// same target (`from`), and `replacing` (the pending merge a finish
+    /// makes again), are replaced by the result: dropped once it lands, or
+    /// superseded by the new pending merge, which keeps their decisions on
+    /// files whose versions did not change ([`MergeOutcome::replaced`]).
+    /// `replacing` is never returned as "the same merge, still pending".
+    pub(crate) fn merge_into(
+        &self,
+        src: &ChangesetId,
+        from: Option<&str>,
+        into: &str,
+        author: Author,
+        message: &str,
+        replacing: Option<&str>,
+    ) -> Result<MergeOutcome> {
         let _busy = self.porcelain_op();
         let _ticket = self.inner.store.write_ticket();
         if *src != ChangesetId::NULL {
             self.touch_changeset(src)?;
         }
+        let done = |head: ChangesetId, fast_forward: bool, up_to_date: bool| -> Result<MergeOutcome> {
+            let replaced = self.drop_replaced(into, from, replacing)?;
+            Ok(MergeOutcome { head, conflicts: vec![], fast_forward, up_to_date, pending: None, replaced })
+        };
         loop {
             let dst = self.head(into)?;
             if self.is_ancestor(src, &dst)? {
-                return Ok(MergeOutcome { head: dst, conflicts: vec![], fast_forward: false, up_to_date: true });
+                return done(dst, false, true);
             }
             if self.is_ancestor(&dst, src)? {
                 match self.inner.refs.cas(into, dst, *src, "merge", &format!("fast-forward: {message}")) {
-                    Ok(()) => {
-                        return Ok(MergeOutcome { head: *src, conflicts: vec![], fast_forward: true, up_to_date: false });
-                    }
+                    Ok(()) => return done(*src, true, false),
                     Err(VcsError::Stale { .. }) => continue,
                     Err(e) => return Err(e),
                 }
             }
+            if let Some(pending) = self.find_pending(into, src, replacing)? {
+                return Ok(pending);
+            }
             let base = self.merge_base(src, &dst)?;
             let mut w = self.inner.store.writer();
+            let header = ChangeHeader::new(vec![dst, *src], &author, into, message);
+            let mut versions = header.versions([], HashMap::new());
             let res = merge_trees(
                 &self.inner.store,
                 &mut w,
                 &self.tree_of(&base)?,
                 &self.tree_of(&dst)?,
                 &self.tree_of(src)?,
+                &mut versions,
             )?;
-            let (id, _) =
-                self.write_changeset(&mut w, vec![dst, *src], res.tree, &author, into, message, res.conflicts.clone())?;
+            if !res.unresolved.is_empty() {
+                self.sync_session(&mut w)?;
+                drop(w);
+                return self.open_pending(dst, *src, base, from, &header, res, replacing);
+            }
+            let (id, _) = self.write_changeset(&mut w, header, res.tree, vec![])?;
             self.sync_session(&mut w)?;
             drop(w);
             match self.inner.refs.cas(into, dst, id, "merge", message) {
-                Ok(()) => {
-                    return Ok(MergeOutcome { head: id, conflicts: res.conflicts, fast_forward: false, up_to_date: false });
-                }
+                Ok(()) => return done(id, false, false),
                 Err(VcsError::Stale { .. }) => continue,
                 Err(e) => return Err(e),
             }
@@ -899,17 +1083,35 @@ impl Repo {
         crate::workspace::open(self.clone(), branch.to_string(), workdir.as_ref().to_path_buf()).await
     }
 
-    /// Write the files of tree `tree` under `dest` (which should be empty).
-    pub(crate) fn write_tree_to(&self, tree: &ObjectId, dest: &Path) -> Result<FlatTree> {
+    /// Put `files` (paths relative to `root`) into a working copy as clones
+    /// of their shared cache entries (`crate::fpcache`). `replace: false`:
+    /// none of them exists yet (a new working copy). `replace: true`: each
+    /// replaces whatever is at its path and gets a fresh mtime (a working
+    /// copy moving to another change). Returns how many were cloned (the
+    /// rest were copied, or are symlinks).
+    pub(crate) fn place_files(&self, root: &Path, files: &[(&str, FileMeta)], replace: bool) -> Result<usize> {
         let _busy = self.porcelain_op();
-        let flat = tree_ops::flatten(&self.inner.store, tree)?;
-        std::fs::create_dir_all(dest).at(dest)?;
+        let cache = &self.inner.fp_cache;
+        cache.note_used(files.iter().filter(|(_, m)| m.kind == EntryKind::File).map(|(_, m)| m.hash));
+        if !replace {
+            std::fs::create_dir_all(root).at(root)?;
+            let mut dirs: Vec<&str> = files.iter().filter_map(|(p, _)| p.rsplit_once('/').map(|d| d.0)).collect();
+            dirs.sort_unstable();
+            dirs.dedup();
+            for d in dirs {
+                let abs = root.join(d);
+                std::fs::create_dir_all(&abs).at(&abs)?;
+            }
+        }
         let store = &self.inner.store;
-        flat.par_iter().try_for_each(|(path, m)| -> Result<()> {
-            let data = store.get_kind(&m.hash, ObjectKind::Blob)?;
-            fsutil::write_entry(&dest.join(path), &data, m.exec, m.kind == EntryKind::Symlink)
-        })?;
-        Ok(flat)
+        let placed: Vec<Placed> =
+            files.par_iter().map(|(p, m)| cache.place(store, m, &root.join(p), replace)).collect::<Result<_>>()?;
+        Ok(placed.iter().filter(|p| **p == Placed::Cloned).count())
+    }
+
+    /// The shared fingerprint cache's root directory.
+    pub(crate) fn fp_cache(&self) -> &FpCache {
+        &self.inner.fp_cache
     }
 }
 

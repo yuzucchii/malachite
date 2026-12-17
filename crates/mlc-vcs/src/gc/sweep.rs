@@ -1,5 +1,6 @@
 //! The sweep half of a GC cycle (plan §2.5 steps 3–8) plus cruft recovery and
-//! checkout-cache release.
+//! the release of working-copy caches (the shared fingerprint cache, and old
+//! `checkouts/`).
 //!
 //! Crash ordering (every step leaves a state that reopens without losing a
 //! live object):
@@ -267,7 +268,7 @@ pub(crate) fn run(repo: &Repo, opts: &GcOptions, t0: Instant) -> Result<GcReport
     // Step 8.
     let cruft_bytes = expire_cruft(store.dir(), opts.cruft_ttl, now);
     fault(opts, Step::Expired)?;
-    let checkout_bytes_freed = release_checkouts(repo, view.prev_sealed_ms, now, false);
+    let checkout_bytes_freed = release_working_copy_caches(repo, view.prev_sealed_ms, now, false);
     // The cycle succeeded: its durable-root closure may seed the next one.
     moved.sort_unstable_by_key(|m| m.0);
     missed.sort_unstable();
@@ -378,7 +379,9 @@ fn write_shard(
                 }
                 w.write_all(&map[start..end]).at(&tmp)?;
                 let off = len + HEADER as u64;
-                if sidecars && matches!(loc.kind(), Some(ObjectKind::Tree | ObjectKind::Changeset)) {
+                if sidecars
+                    && matches!(loc.kind(), Some(ObjectKind::Tree | ObjectKind::Changeset | ObjectKind::FileVersion))
+                {
                     let children = match cm.edges.lookup(&cm.snap, i) {
                         Some((f, r)) => Some(f.children(r).collect()),
                         None => children_from_record(id, loc.flags, &map[loc.off as usize..end]),
@@ -493,73 +496,54 @@ fn modified_ms(p: &Path) -> Option<u64> {
     std::fs::metadata(p).ok()?.modified().ok().map(ms)
 }
 
-/// Release `checkouts/<cs>` caches (APFS clone sources) that no persisted
-/// workspace uses as its base and that were last used before the previous
-/// cycle's watermark (`prev_ms`; `None`: keep everything). Stale `.tmp-*`
-/// leftovers go too. Returns the bytes released (dry run: that would be).
-///
-/// A cache is renamed away first and its use time re-checked: an actor that
-/// picked it up meanwhile has stamped it (it touches the cache before cloning)
-/// and gets it back; one that looks it up afterwards finds nothing and writes
-/// the tree instead (a failed clone falls back the same way).
-pub(crate) fn release_checkouts(repo: &Repo, prev_ms: Option<u64>, now: SystemTime, dry_run: bool) -> u64 {
+/// Release what working copies were made from: entries of the shared
+/// fingerprint cache no head or workspace needs (`crate::fpcache`), and every
+/// `checkouts/<cs>` left by data dirs from before the cache (nothing reads
+/// them any more; working copies cloned from them keep their blocks).
+/// Returns the bytes released (dry run: that would be).
+pub(crate) fn release_working_copy_caches(repo: &Repo, prev_ms: Option<u64>, now: SystemTime, dry_run: bool) -> u64 {
+    release_checkouts(repo, now, dry_run) + repo.fp_cache().release(repo, prev_ms, now, dry_run)
+}
+
+/// Remove the pre-F3 `checkouts/` directory: every cache in it, interrupted
+/// builds and releases (`.tmp-*`, `.gc-del-*`) once they are a day old (an
+/// older binary may still be writing one), then the directory once empty.
+fn release_checkouts(repo: &Repo, now: SystemTime, dry_run: bool) -> u64 {
     let root = repo.dir().join("checkouts");
     let Ok(rd) = std::fs::read_dir(&root) else { return 0 };
-    let used: HashSet<String> = workspace_bases(repo);
     let mut freed = 0;
     for e in rd.filter_map(|e| e.ok()) {
         let name = e.file_name().to_string_lossy().into_owned();
         let path = e.path();
         if name.starts_with('.') {
-            // An interrupted cache build or release.
             let stale = modified_ms(&path).is_some_and(|m| m + (CHECKOUT_TMP_TTL.as_millis() as u64) <= ms(now));
-            if stale && (name.starts_with(".tmp-") || name.starts_with(".gc-del-")) {
-                let size = dir_size(&path);
-                if dry_run || std::fs::remove_dir_all(&path).is_ok() {
-                    freed += size;
-                }
+            if !stale {
+                continue;
             }
-            continue;
         }
-        let Some(prev) = prev_ms else { continue };
-        if used.contains(&name) || modified_ms(&path).is_none_or(|m| m >= prev) {
-            continue;
-        }
+        let size = dir_size(&path);
         if dry_run {
-            freed += dir_size(&path);
+            freed += size;
             continue;
         }
-        let gone = root.join(format!(".gc-del-{name}-{}", ms(SystemTime::now())));
-        if std::fs::rename(&path, &gone).is_err() {
-            continue;
-        }
-        if modified_ms(&gone).is_none_or(|m| m >= prev) {
-            // Picked up while we looked: put it back (unless rebuilt meanwhile).
-            if path.exists() || std::fs::rename(&gone, &path).is_err() {
-                let _ = std::fs::remove_dir_all(&gone);
+        let gone = if name.starts_with('.') {
+            path
+        } else {
+            let gone = root.join(format!(".gc-del-{name}-{}", ms(SystemTime::now())));
+            if std::fs::rename(&path, &gone).is_err() {
+                continue;
             }
-            continue;
-        }
-        let size = dir_size(&gone);
+            gone
+        };
         match std::fs::remove_dir_all(&gone) {
             Ok(()) => freed += size,
-            Err(e) => tracing::warn!("gc: cannot remove checkout cache {}: {e}", gone.display()),
+            Err(e) => tracing::warn!("gc: cannot remove old checkout {}: {e}", gone.display()),
         }
     }
+    if !dry_run {
+        let _ = std::fs::remove_dir(&root); // only if empty
+    }
     freed
-}
-
-/// Hex ids of the bases of every persisted workspace.
-fn workspace_bases(repo: &Repo) -> HashSet<String> {
-    let dir = repo.dir().join("workspaces");
-    let Ok(rd) = std::fs::read_dir(&dir) else { return HashSet::new() };
-    rd.filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "state"))
-        .filter_map(|p| std::fs::read(p).ok())
-        .filter_map(|b| crate::workspace::state_file_roots(&b))
-        .map(|(base, _)| base.to_hex())
-        .collect()
 }
 
 // ───────────────────────────── recovery (plan §5 Q3) ─────────────────────────────
@@ -611,18 +595,8 @@ pub(crate) fn recover(repo: &Repo, id: ObjectId) -> Result<usize> {
         }
         w.put(kind, &body)?;
         recovered += 1;
-        let children: Vec<ObjectId> = match kind {
-            ObjectKind::Blob => vec![],
-            ObjectKind::Tree => super::mark::decode_tree_children(&body)
-                .map_err(VcsError::Corrupt)?
-                .into_iter()
-                .map(|(h, _)| h)
-                .collect(),
-            ObjectKind::Changeset => {
-                let (parents, tree) = super::mark::decode_changeset_children(&body).map_err(VcsError::Corrupt)?;
-                parents.into_iter().map(ObjectId::from).chain([tree]).collect()
-            }
-        };
+        let children: Vec<ObjectId> =
+            edges::decode_children(kind, &body).map_err(VcsError::Corrupt)?.into_iter().map(|(c, _)| c).collect();
         for c in children {
             if !c.is_null() && seen.insert(c) {
                 queue.push(c);
@@ -698,14 +672,7 @@ mod tests {
         for (id, _) in store.index_entries() {
             let (kind, body) = store.get(&id).unwrap_or_else(|e| panic!("{id}: {e}"));
             assert_eq!(ObjectId::compute(kind, &body), id);
-            let children: Vec<ObjectId> = match kind {
-                ObjectKind::Blob => vec![],
-                ObjectKind::Tree => super::super::mark::decode_tree_children(&body).unwrap().into_iter().map(|c| c.0).collect(),
-                ObjectKind::Changeset => {
-                    let (p, t) = super::super::mark::decode_changeset_children(&body).unwrap();
-                    p.into_iter().map(ObjectId::from).chain([t]).collect()
-                }
-            };
+            let children: Vec<ObjectId> = edges::decode_children(kind, &body).unwrap().into_iter().map(|c| c.0).collect();
             for c in children.into_iter().filter(|c| !c.is_null()) {
                 assert!(store.contains(&c), "{id} references {c}, which is gone");
             }
@@ -777,7 +744,7 @@ mod tests {
         }
         repo.delete_branch("feature").unwrap();
         let ob = repo.store().put(ObjectKind::Blob, b"orphan 2").unwrap();
-        let entries = vec![TreeEntry { name: "o".into(), kind: EntryKind::File, hash: ob, exec: false }];
+        let entries = vec![TreeEntry { name: "o".into(), kind: EntryKind::File, hash: ob, exec: false, version: None }];
         repo.store().put(ObjectKind::Tree, &Tree { entries }.encode()).unwrap();
         let repo = reopen(repo);
         commit(&repo, "main", "src/f0.rs", "main again\n");
@@ -918,9 +885,11 @@ mod tests {
         let store = repo.store();
         let mut w = store.writer();
         let blob = w.put(ObjectKind::Blob, b"loser\n").unwrap();
-        let map = BTreeMap::from([("l.txt".to_string(), Some(FileMeta { kind: EntryKind::File, hash: blob, exec: false }))]);
-        let tree = crate::tree_ops::apply_changes(store, &mut w, &repo.tree_of(&head).unwrap(), &map).unwrap();
-        let (cs, _) = repo.write_changeset(&mut w, vec![head], tree, &Author::Human, "main", "loser", vec![]).unwrap();
+        let map = BTreeMap::from([("l.txt".to_string(), Some(FileMeta::new(EntryKind::File, blob, false)))]);
+        // No file versions: the orphans are exactly the blob, the tree and the changeset.
+        let tree = crate::tree_ops::apply_changes(store, &mut w, &repo.tree_of(&head).unwrap(), &map, None).unwrap();
+        let header = crate::repo::ChangeHeader::new(vec![head], &Author::Human, "main", "loser");
+        let (cs, _) = repo.write_changeset(&mut w, header, tree, vec![]).unwrap();
         drop(w);
         assert!(matches!(repo.inner.refs.cas("main", head, cs, "commit", "loser"), Err(VcsError::Stale { .. })));
         let orphans = [blob, tree, cs.into()];
@@ -1097,7 +1066,7 @@ mod tests {
                     }
                     68..=72 => {
                         let x = repo.store().put(ObjectKind::Blob, format!("orphan {}", rng.below(8)).as_bytes()).unwrap();
-                        let entries = vec![TreeEntry { name: "x".into(), kind: EntryKind::File, hash: x, exec: false }];
+                        let entries = vec![TreeEntry { name: "x".into(), kind: EntryKind::File, hash: x, exec: false, version: None }];
                         repo.store().put(ObjectKind::Tree, &Tree { entries }.encode()).unwrap();
                     }
                     73..=76 => {

@@ -222,3 +222,29 @@ The owner was away while these were made. Each entry gives the decision and the 
 65. **Unindexed records take part in the graph.** mlcd loads every tier of the scope. Only searchable records are
     matched, but an unindexed `current` record keeps distance, ancestry and fan, and links through unindexed
     records still connect.
+
+### Fingerprints F0–F3, as built (agents, owner absent; details in `docs/VCS_FINGERPRINT_PLAN.md` §2.1, §4.1, §5.1–§6.1)
+66. **A file version stores a change key, not the changeset id.** The changeset id hashes the tree, which names
+    the versions, so the key is BLAKE3 over the changeset's parents, author, branch, message and time.
+    `file_version_change` walks history to find the changeset. Trees keep the contents' fingerprint inline next
+    to the version. Old trees read as parentless versions; nothing is rewritten.
+67. **Merges follow Mercurial:** rules 1–4 per file, else the file waits. Moves are followed only when version
+    ancestry links them, and not when ambiguous. Binary files never line-merge. Files last written before
+    versions existed merge against the project base.
+68. **Merging the same branch again replaces the waiting merge** and keeps the decisions and questions on files
+    whose versions are unchanged. Finishing after the target moved merges again; after an undo/reset it redoes
+    the merge from `theirs`.
+69. **An agent's commit that races a conflicting branch move waits.** If a person abandons that merge, the working
+    copy steps back to the commit's parent and the changes are uncommitted edits again (nothing on disk moves); the
+    agent is told.
+70. **Who merges:** agents involved in a merge propose and ask; they finish only merges into their own branch. A
+    person finishes merges into other branches and can change any pick. An agent's why is required (one line,
+    300 chars); a person's may be empty.
+71. **Contents only on request.** `ShowVersion` (`mlc vcs show`, "Show code") is the only request returning file
+    contents for a merge (UTF-8 up to 1 MiB; binary → none).
+72. **The shared cache is not fsynced;** an entry this process didn't write is re-hashed on first use. Re-linked
+    files get the current mtime. A removed working copy's state file claims no cache entries (it stays a history
+    root). `GcReport::checkout_bytes_freed` now also counts released cache entries (name kept: additive rule).
+73. **Measured cost of F0/F3:** a version per changed file roughly doubles object count; a 1M-file full mark went
+    from ~70 ms to ~370 ms (~190 ms with the edge cache). A working copy of an already-cached change is slower
+    (~128 ms vs ~31 ms for 3,000 files, per-file clones) and uses far less disk across many working copies.

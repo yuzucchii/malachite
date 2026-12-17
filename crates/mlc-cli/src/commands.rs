@@ -1645,7 +1645,7 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
         } => {
             let cat = resolve_category(c, &project).await?;
             let target = into.clone().unwrap_or_else(|| "main".into());
-            let (head, conflicts) = match c
+            let (head, conflicts, waiting) = match c
                 .call(Request::Merge {
                     category: cat.id,
                     branch: branch.clone(),
@@ -1653,28 +1653,40 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
                 })
                 .await?
             {
-                Response::Merged { head, conflicts } => (head, conflicts),
+                Response::Merged {
+                    head,
+                    conflicts,
+                    merge,
+                } => (head, conflicts, merge),
                 other => return Err(unexpected(&other)),
             };
             if ctx.json {
-                out_json(&json!({ "head": head, "conflicts": conflicts }));
-            } else {
+                out_json(&json!({ "head": head, "conflicts": conflicts, "merge": waiting }));
+            } else if conflicts.is_empty() {
                 outln(&format!(
                     "merged {} into {} → {}",
                     bold(&branch),
                     bold(&target),
                     yellow(&head.short())
                 ));
-                if !conflicts.is_empty() {
-                    outln(&yellow(&format!(
-                        "{} conflicted file(s) (conflict markers committed):",
-                        conflicts.len()
-                    )));
-                    for f in &conflicts {
-                        outln(&format!("  {} {f}", paint("1;31", "C")));
-                    }
-                    return Ok(2);
+            } else {
+                // The merge waits for a decision per file; `target` did not move.
+                outln(&yellow(&format!(
+                    "merging {} into {} waits for a decision on {} file(s); {} is unchanged:",
+                    bold(&branch),
+                    bold(&target),
+                    conflicts.len(),
+                    bold(&target)
+                )));
+                for f in &conflicts {
+                    outln(&format!("  {} {f}", paint("1;31", "C")));
                 }
+                if let Some(id) = waiting {
+                    outln(&dim(&format!(
+                        "the merge waits as {id}; decide with: mlc vcs conflicts {project}"
+                    )));
+                }
+                return Ok(2);
             }
         }
         VcsCmd::Undo { project, branch } => {
@@ -1792,6 +1804,12 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
                 ));
             }
         }
+        // ── merges waiting for decisions (crate::merges) ──
+        cmd @ (VcsCmd::Conflicts { .. }
+        | VcsCmd::Pick { .. }
+        | VcsCmd::Show { .. }
+        | VcsCmd::Finish { .. }
+        | VcsCmd::Abort { .. }) => return crate::merges::cmd(ctx, c, cmd).await,
     }
     Ok(0)
 }

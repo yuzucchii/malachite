@@ -6,11 +6,31 @@
 //!   [`Changeset`]s, rmp-encoded; ids are BLAKE3 of `[kind] ++ encoding`.
 //! * Branches: `refs.json` (atomic replace) + append-only op log, with
 //!   compare-and-swap per branch ([`Repo::undo`], crash recovery by replay).
-//! * [`Repo::merge`]: tree-level 3-way merge, `diffy` for files, conflicts are
-//!   recorded (markers + list) and never fatal.
+//! * [`Repo::merge`]: per-file merge engine (plan §5): a file both sides
+//!   changed is decided along its own history (same contents, one side
+//!   changed since the file's ancestor, descendant wins, `diffy` premerge);
+//!   moves on one side are followed. Anything left is a **pending merge**
+//!   stored off the target branch ([`Repo::pending_merges`],
+//!   [`Repo::resolve_merge_file`] with who and why, [`Repo::finish_merge`],
+//!   [`Repo::abort_merge`], [`Repo::clear_merge_decision`],
+//!   [`Repo::ask_merge_file`], [`Repo::merge_file_contents`] for "pull
+//!   code"); no conflict markers are ever written. See
+//!   `docs/VCS_FINGERPRINT_PLAN.md` §5.1.
+//! * Per-file history (Mercurial filelog style): tree entries name a
+//!   [`FileVersion`] `{fingerprint, parents, change, generation}`, written by
+//!   commit, import, merge and workspaces; moves carry history (exact-contents
+//!   detection, or explicit via [`Repo::commit_changes`] /
+//!   [`WorkspaceHandle::move_file`]); [`Repo::file_ancestor`] finds a file's
+//!   common ancestor. Trees written before versions read as parentless roots.
+//!   See `docs/VCS_FINGERPRINT_PLAN.md` §2.1.
 //! * [`Repo::workspace`] → [`WorkspaceHandle`]: an Erlang-style branch actor
 //!   owning a working copy (dirstate, commit, delete/restore, sync, supervisor
-//!   restart on panic), materialized with APFS `clonefile(2)` when possible.
+//!   restart on panic). Each file of a working copy is an APFS `clonefile(2)`
+//!   clone of its entry in the shared fingerprint cache
+//!   (`<cache>/<aa>/<fingerprint>`, written once, read-only;
+//!   [`RepoOptions::fp_cache`]), so copies share disk blocks; moving to
+//!   another change re-links only the changed paths. GC releases entries no
+//!   head or workspace needs. See `docs/VCS_FINGERPRINT_PLAN.md` §4.
 //! * [`Repo::export_git`]: gix export to `refs/heads/malachite/<branch>`.
 //! * [`gc`]: snapshot + parallel mark, write barrier and generations,
 //!   [`Repo::fsck`], [`Repo::gc`] (dry run by default; a sweep repacks,
@@ -27,12 +47,15 @@
 
 mod diff;
 mod error;
+mod filelog;
+mod fpcache;
 mod fsutil;
 pub mod gc;
 mod git;
 mod id;
 mod merge;
 mod object;
+mod pending;
 mod refs;
 mod repo;
 mod store;
@@ -44,7 +67,11 @@ pub use error::{Result, VcsError};
 pub use fsutil::normalize_rel_path;
 pub use gc::{FsckReport, GcOptions, GcReport, PinGuard};
 pub use id::{ObjectId, ObjectKind};
-pub use object::{Changeset, EntryKind, Tree, TreeEntry};
+pub use merge::MergeContent;
+pub use object::{Changeset, EntryKind, FileVersion, Tree, TreeEntry, change_key};
+pub use pending::{
+    MergeCandidate, MergeChoice, MergeFile, MergePick, MergeQuestion, MergeResolution, MergeSide, MergeVersion, PendingMerge,
+};
 pub use refs::OpLogEntry;
 pub use repo::{MAX_IMPORT_FILE, MergeOutcome, Repo, RepoOptions};
 pub use store::{ObjectStore, StoreStats, WriteSession};

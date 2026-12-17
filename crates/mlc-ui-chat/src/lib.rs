@@ -3,6 +3,8 @@
 //! * [`ChatWidget`] (kind `"chat"`): header (room title, model chip, permission
 //!   mode chip, Chat | Trajectory tabs), a virtualized timeline rendering every
 //!   [`mlc_protocol::Part`], permission cards, and a composer.
+//!   Merges waiting for decisions on the room's agent's branch get a card
+//!   above the composer ([`merge`]).
 //! * [`DiffWidget`] (kind `"diff"`): branches, log and a colored unified diff of
 //!   the selected changeset.
 //! * [`SymbolSearchWidget`] (kind `"symbols"`): fuzzy symbol search over the
@@ -15,6 +17,7 @@
 
 pub mod chat;
 pub mod diff;
+pub mod merge;
 pub mod model;
 mod parts;
 pub mod symbols;

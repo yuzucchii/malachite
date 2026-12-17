@@ -102,6 +102,9 @@ impl DaemonConfig {
         self.data_dir.join("categories").join(id.to_string())
     }
     pub fn vcs_dir(&self, id: mlc_protocol::CategoryId) -> PathBuf { self.category_dir(id).join("vcs") }
+    /// The fingerprint cache every category's working copies are cloned from
+    /// (`docs/VCS_FINGERPRINT_PLAN.md` §4).
+    pub fn fp_cache_dir(&self) -> PathBuf { self.data_dir.join("cache").join("fp") }
     pub fn index_dir(&self, id: mlc_protocol::CategoryId) -> PathBuf { self.category_dir(id).join("index") }
     pub fn workdir(&self, cat: mlc_protocol::CategoryId, agent: mlc_protocol::AgentId) -> PathBuf {
         self.category_dir(cat).join("work").join(agent.to_string())

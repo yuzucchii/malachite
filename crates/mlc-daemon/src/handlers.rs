@@ -217,20 +217,7 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
             let rt = core.cat_rt(category)?;
             Response::Diff(blocking(move || rt.repo.diff(&changeset).map_err(vcs_err)).await?)
         }
-        Request::Merge { category, branch, into } => {
-            let rt = core.cat_rt(category)?;
-            let into = into.filter(|b| !b.trim().is_empty()).unwrap_or_else(|| MAIN_BRANCH.to_string());
-            let (outcome, info) = blocking(move || {
-                let o = rt.repo.merge_as(&branch, &into, Author::Human).map_err(vcs_err)?;
-                let info = if o.up_to_date { None } else { Some(rt.repo.changeset(&o.head).map_err(vcs_err)?) };
-                Ok((o, info))
-            })
-            .await?;
-            if let Some(changeset) = info {
-                core.publish(Event::Committed { category, changeset });
-            }
-            Response::Merged { head: outcome.head, conflicts: outcome.conflicts }
-        }
+        Request::Merge { category, branch, into } => return crate::merges::merge(core, category, branch, into).await,
         Request::ExportGit { category, branch } => {
             let cat = core.category(category)?;
             let rt = core.cat_rt(category)?;
@@ -301,6 +288,14 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
             }
             Response::Ok
         }
+
+        // ── merge decisions (crate::merges, docs/VCS_FINGERPRINT_PLAN.md §6) ──
+        req @ (Request::PendingMerges { .. }
+        | Request::Conflicts { .. }
+        | Request::ResolveFile { .. }
+        | Request::ShowVersion { .. }
+        | Request::FinishMerge { .. }
+        | Request::AbortMerge { .. }) => return crate::merges::handle(core, req).await,
     })
 }
 

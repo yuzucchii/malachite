@@ -46,7 +46,7 @@ pub use state::{
     AttentionReason, EnforcementNotice, Followup, HISTORY_PAGE, LoadState, PREVIEW_CHARS, REFRESH_PAGE, RollbackNotice, RoomHistory,
     RoomMeta, StoreState, SubzeroLink, SubzeroState,
 };
-pub use store::{AppStore, GlobalAppStore, RoomInterest, StoreEvent, is_not_found};
+pub use store::{AppStore, FinishedMerge, GlobalAppStore, RoomInterest, StoreEvent, is_not_found};
 
 use std::sync::Arc;
 
