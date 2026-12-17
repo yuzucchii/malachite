@@ -298,11 +298,15 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
 * Binary `mlcd [--socket P]` logs to `paths::log_path()` and stderr.
 * Integration tests start the daemon in-process on a temp `MLC_HOME`, then exercise category, channel, mock agent,
   streamed reply, history, permissions, VCS log and symbol search through `mlc-client`.
-* Attachments (`attachments.rs`, C4): `AddAttachment` stores a picked file or pasted bytes content-addressed under
-  `<data>/attachments/<2 hex>/<blake3>` with a `<id>.json` sidecar (name, mime, kind, language), refusing anything
-  over setting `attachments.max_bytes` (default 25 MiB) with "x is 30 MB; attachments can be at most 25 MB (setting
-  `attachments.max_bytes`)", folders, special files and secret paths. `ReadAttachment` answers the stored path.
-  `attachments::resolve(ids)` gives the `Part::Attachment`s for `PostMessage` (C1). Nothing is deleted yet.
+* Attachments (`attachments.rs`, C4): `AddAttachment` stores a picked file or pasted bytes under
+  `<data>/attachments/<2 hex>/<id>`, where the id is BLAKE3 (derive-key mode) of the name and the content
+  (`attachments::content_id`), with a `<id>.json` sidecar (name, mime, kind, language). One id is one name and one
+  content, so an id never changes what it resolves to; the same name and content is stored once. It refuses
+  anything over setting `attachments.max_bytes` (default 25 MiB) with "x is 30 MB; attachments can be at most 25 MB
+  (setting `attachments.max_bytes`)", folders, special files and secret paths. A stored copy whose bytes differ is
+  replaced on upload. `ReadAttachment` answers the stored path after checking size and hash (a damaged copy is
+  refused). `attachments::resolve(ids)` gives the `Part::Attachment`s for `PostMessage` (C1), with the same check.
+  Nothing is deleted yet.
 
 ### mlc-cli — `mlc`
 `mlc subzero install|uninstall|status` (the LaunchAgent; the user runs it), `mlc sz …` (processes, budget,
@@ -367,6 +371,10 @@ The contracts for persistent agents, mentions, routing, schedules, attachments a
 `schedule`, `attachment` and `slash`. The parsers (`mention::parse`, `cron::CronExpr`, `slash::parse`,
 `attachment::detect`) are pure, so the composer, the CLI, mlcd and sub-zero share one behaviour. Each is
 unit-tested there.
+* `mention::handle` turns any agent name into a token `find` reads back as itself (runs of characters a mention
+  can't hold become `-`), so `@` + a handle always reaches that agent.
+* `attachment::sniff_mime` calls content HTML when its first tag, after a BOM, whitespace, comments and `<?…?>`
+  prologs, is `<!doctype html` or an HTML tag (the WHATWG sniffing list plus document-level tags).
 * Requests: `AgentOn` / `AgentOff` / `AgentStatus`, `PostMessage`, `AddAttachment` / `ReadAttachment`.
 * Sub-zero requests: `SzRequest::Schedule*`. Events: `SzEvent::ScheduleFired` and friends.
 * `mlc-client` adds typed helpers on `Client` (schedules go through the `Subzero` proxy) and on `SzClient`.
@@ -441,8 +449,10 @@ data_table.rs, popover.rs, drag_drop.rs, tree.rs) and `gpui/docs/`; don't guess 
   simple Form helpers, Tooltip, Divider, and a small fuzzy filter helper. Icons are unicode glyphs.
   `CopyButton` (copies a fixed text exactly, check mark for 1.5 s) is used by `CodeBlock` and the chat's message
   rows. `highlight` is a small lexical highlighter (comments, strings, numbers, keywords, constants, types,
-  attributes; diff / markdown / XML line rules) with theme colors; `CodeBlock::syntax(lang)` highlights while
-  rendering, `CodeBlock::spans(..)` takes spans computed ahead. Markdown fenced blocks with a language use it.
+  attributes; diff / markdown / XML line rules) with theme colors, linear in its input (unclosed constructs
+  included); `CodeBlock::syntax(lang)` highlights while rendering, `CodeBlock::spans(..)` takes spans computed
+  ahead. `MarkdownDoc::parse` highlights fenced blocks once (`MarkdownDoc::code`, tabs expanded); the Markdown
+  element draws those spans and never highlights while rendering.
 * **mlc-ui-workspace**: the `Widget` trait (`kind`, `title`, `save_state`). `WidgetRegistry` Global
   maps a kind to a factory `(serde_json::Value, &mut Window, &mut App) -> AnyWidget`. `Dock` entity:
   a layout tree `Split{axis, children, sizes}` | `Tabs{widgets, active}` with draggable resize
@@ -476,16 +486,23 @@ data_table.rs, popover.rs, drag_drop.rs, tree.rs) and `gpui/docs/`; don't guess 
   asks, then sends `confirm_busy`), the `@` list (up/down, enter/tab, escape), "Bring online" / unknown-name
   notices after posting, and attachments from the + button (file picker), drag-and-drop and paste (images, file
   references) shown as chips and sent with the next message. Keys are captured on the composer box before the
-  text area sees them.
+  text area sees them. Pastes over 8 MiB go to mlcd as a file under their own name in a staging folder of their
+  own (removed after the answer). Showing another room drops the suggestion state, the command answer and the
+  notices (late answers about the old room are ignored); chips stay only within their project.
   Copy and attachments (C5; `attachment.rs` decides, `chat/attachments.rs` fetches and draws): every text row
   has a "Copy message" button shown on hover (the message's text parts joined by a newline, exactly), fenced
-  code blocks copy just their code. `Part::Attachment` rows render by `attachment::effective_kind` (the
+  code blocks copy just their code; a message of attachments only has the button on its first attachment row
+  (copies the names). `Part::Attachment` rows render by `attachment::effective_kind` (the
   carried kind checked again with `attachment::detect`; HTML by any signal, or a disagreement, is download
-  only), one path for agents and people: images preview inline in a box shaped from the image header
-  (click to expand); text and code are read through `ReadAttachment` (at most 256 KiB / 5000 lines),
+  only), one path for agents and people: images are decoded by the widget in the background
+  (`chat::attachments::decode_image`: GPUI's raster decoder with limits, else the bytes as an SVG that can't read
+  any file) and drawn with `ImageSource::Render`, so GPUI's path loader (which follows SVG file references and
+  caches every image for the app's life) is never used; the decoded images are released (also from the sprite
+  atlases) when the widget shows another room or is dropped. Click to expand. Text and code are read through
+  `ReadAttachment` (at most 256 KiB / 5000 lines, lines over 2000 bytes cut for display),
   sanitized (ANSI sequences, control and bidi characters removed), highlighted, collapsed past
-  `COLLAPSE_LINES` (40) with "Show all"; PDFs (GPUI has no PDF renderer), HTML and everything else are
-  download links with a file-type icon and are never read to render. "Save…" asks where
+  `COLLAPSE_LINES` (40) or `COLLAPSE_BYTES` (6 KiB) with "Show all"; PDFs (GPUI has no PDF renderer), HTML and
+  everything else are download links with a file-type icon and are never read to render. "Save…" asks where
   (`prompt_for_new_path`, Downloads first) and copies the stored file there.
 * **mlc-ui-kdl**: live KDL widgets (kind `kdl:<stem>`) from `paths::ui_widgets_dir()`.
   * Nodes: `col`, `row`, `text`, `badge`, `dot`, `button`, `list`, `if`, `divider`, `spacer`.

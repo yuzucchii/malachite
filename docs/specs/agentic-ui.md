@@ -95,14 +95,31 @@ the system category is off).
 ### C5 as built (copy + render; DECISIONS 99a–99c)
 - `mlc-ui-kit`: `CopyButton`, `highlight` (lexical highlighter) and `CodeBlock::syntax` / `spans` / `copy_text`.
 - `mlc-ui-chat/src/attachment.rs` (pure): `effective_kind`, `file_type`, `strip_ansi` / `sanitize`,
-  `text_preview` (bounded, collapsible, highlighted), `image_size` / `fit_image`, `message_raw_text`.
-- `mlc-ui-chat/src/chat/attachments.rs`: fetching (`ReadAttachment` only for images and text), the rows, "Save…".
+  `text_preview` (bounded, collapsible, highlighted), `fit_image`, `message_raw_text`, `attachment_only_copy_text`.
+- `mlc-ui-chat/src/chat/attachments.rs`: fetching (`ReadAttachment` only for images and text), image decoding
+  (`decode_image`), the rows, "Save…".
 - Images preview inline (click to expand); text and code are highlighted and collapsed past 40 lines; **PDFs are
   download links** (GPUI has no PDF renderer); HTML and everything else are download links with a file-type
   icon. Pasted screenshots are images, pasted binaries downloads: the same path as any attachment.
 - Tests: `crates/mlc-ui-chat/tests/render.rs` (exact clipboard text for a message and a code block; image inline
   and expanding; code highlighted and collapsed; PDF / binary / HTML links, HTML never read; saving; pasted
   screenshot and binary; an agent's attachment).
+
+### Review fixes on C4/C5 (DECISIONS 99d–99h)
+- Attachment ids hash the name and the content (`mlcd attachments::content_id`; the mock mirrors it), so an id
+  never changes what it resolves to; stored files are compared on upload and hash-checked on every read/resolve.
+- Images are decoded by the chat widget (`chat/attachments.rs` `decode_image`) and drawn from the decoded image:
+  SVGs can't read other files, and decoded images are released with the room. Tests: `tests/render.rs`
+  `svg_attachments_never_read_other_files`, `decoded_images_are_released_with_the_room`.
+- `mention::handle` output always parses back as itself (`every_handle_parses_back_as_itself`,
+  `mlc-ui-state/tests/agentic.rs` `completed_mentions_reach_the_listed_agent`).
+- HTML sniffing skips comments and prologs and knows the WHATWG opening tags (`describes_content_and_names`).
+- Large pastes keep their name (`tests/composer.rs` `large_pastes_keep_their_name`); composer notices, answers
+  and chips are per room / project (`composer_assist_belongs_to_the_room`).
+- Text previews collapse past 6 KiB and cut lines over 2000 bytes (`one_long_line_collapses_and_is_cut`); the
+  Rust highlighter is linear on unclosed `#[` (`unclosed_constructs_stay_linear`); markdown code blocks are
+  highlighted at parse time (`code_blocks_are_highlighted_once_when_parsed`).
+- Attachment-only messages get "Copy message" (copies the names; `attachment_only_messages_copy_their_names`).
 
 ## Spec (verbatim)
 
