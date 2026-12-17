@@ -81,6 +81,26 @@ fn autocomplete_lists_online_first_and_always_offers_the_chordinator() {
     assert_eq!(s.agent_by_handle(cat, "fix flaky").unwrap().spec.name, "Fix Flaky");
 }
 
+/// What `@` autocomplete inserts reaches the agent it listed, whatever the
+/// agent's name (DECISIONS 76: free-form names stay mentionable).
+#[test]
+fn completed_mentions_reach_the_listed_agent() {
+    let mut s = StoreState::new();
+    let cat = CategoryId::new();
+    for name in ["Ivy", "Ivy's helper", "Review: auth (CI)", "review"] {
+        s.upsert_agent(agent(cat, name, AgentState::Idle, 1));
+    }
+    for (query, name) in [("ivy", "Ivy's helper"), ("rev", "Review: auth (CI)")] {
+        let c = s.mention_candidates(cat, query).into_iter().find(|c| c.name == name).unwrap_or_else(|| panic!("{name} listed"));
+        let text = format!("hey @{query}");
+        let (done, _) = complete_mention(&text, 4, text.len(), &c.handle);
+        let parsed = mention::parse(&done);
+        assert_eq!(parsed.names().len(), 1, "{done:?}");
+        let to = s.agent_by_handle(cat, parsed.names()[0]).map(|a| a.spec.name.as_str());
+        assert_eq!(to, Some(name), "{done:?}");
+    }
+}
+
 #[test]
 fn slash_suggestions_follow_what_is_typed() {
     let cmds = |t: &str| slash_suggestions(t).into_iter().map(|s| s.command).collect::<Vec<_>>();

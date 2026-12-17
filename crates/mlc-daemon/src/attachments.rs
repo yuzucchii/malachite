@@ -1,12 +1,18 @@
 //! Attachments (docs/specs/agentic-ui.md, Part 5): `AddAttachment` and
 //! `ReadAttachment`.
 //!
-//! Files are stored once per content hash under `<data dir>/attachments/<2>/<id>`
-//! (the layout of `mlc_protocol::paths::attachment_path`, rooted at the daemon's
-//! configured data dir). Next to each file, `<id>.json` keeps the
-//! [`Attachment`] of its latest upload (name, size, mime type, kind), so a
-//! message can be posted with ids only ([`resolve`]).
+//! Files are stored under `<data dir>/attachments/<2>/<id>` (the layout of
+//! `mlc_protocol::paths::attachment_path`, rooted at the daemon's configured
+//! data dir). The id hashes the name and the content together ([`content_id`]),
+//! so an id always stands for one name and one content: uploading the same
+//! bytes under another name is another attachment, and an earlier id never
+//! changes what it resolves to. Next to each file, `<id>.json` keeps its
+//! [`Attachment`] (name, size, mime type, kind), so a message can be posted
+//! with ids only ([`resolve`]).
 //!
+//! * The same name and content uploaded again is stored once. A stored copy
+//!   whose bytes differ is replaced; reading or resolving a damaged one is
+//!   refused (the hash is checked every time).
 //! * The size limit is the setting `attachments.max_bytes` (default 25 MiB);
 //!   anything larger is refused with [`mlc_protocol::attachment::too_large`],
 //!   before the content is read when the size is known up front.
@@ -36,16 +42,18 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
             Ok(Response::Attachment(blocking(move || add(&dir, source, max)).await?))
         }
         Request::ReadAttachment { id } => {
-            let path = file_path(&dir(core), &id);
-            let size = std::fs::metadata(&path).map_err(|_| RpcError::not_found(format!("attachment {}", &id.as_str()[..12])))?.len();
-            Ok(Response::AttachmentFile { path, size })
+            let dir = dir(core);
+            let a = blocking(move || load(&dir, &id).map(|a| (file_path(&dir, &a.id), a.size))).await?;
+            Ok(Response::AttachmentFile { path: a.0, size: a.1 })
         }
         other => Err(RpcError::internal(format!("not an attachment request: {other:?}"))),
     }
 }
 
 /// The attachments of a message posted with `ids` (`Request::PostMessage`), as
-/// parts in the given order. Unknown ids are refused.
+/// parts in the given order. Unknown or damaged ids are refused. Each stored
+/// file is hashed again (up to `attachments.max_bytes` each): call it off the
+/// async runtime (`spawn_blocking`).
 #[allow(dead_code)] // C1's `PostMessage` handler calls this.
 pub(crate) fn resolve(core: &Core, ids: &[AttachmentId]) -> RpcResult<Vec<Part>> {
     let dir = dir(core);
@@ -71,13 +79,41 @@ fn meta_path(dir: &Path, id: &AttachmentId) -> PathBuf { dir.join(&id.as_str()[.
 
 fn io_err(what: &str, e: std::io::Error) -> RpcError { RpcError::internal(format!("{what}: {e}")) }
 
-/// The stored [`Attachment`] of `id`.
+/// The id of `data` attached as `name`: BLAKE3 (in its key-derivation mode,
+/// so it is no plain content hash) of the name's length, the name and the data.
+pub(crate) fn content_id(name: &str, data: &[u8]) -> AttachmentId {
+    let mut h = id_hasher(name);
+    h.update(data);
+    id_of(h)
+}
+
+fn id_hasher(name: &str) -> blake3::Hasher {
+    let mut h = blake3::Hasher::new_derive_key("malachite 2026-12-17 attachment id (name + content) v1");
+    h.update(&(name.len() as u64).to_le_bytes());
+    h.update(name.as_bytes());
+    h
+}
+
+fn id_of(h: blake3::Hasher) -> AttachmentId { AttachmentId::parse(h.finalize().to_hex().as_str()).expect("64 lowercase hex chars") }
+
+/// [`content_id`] of the file at `path` (streamed), or `None` if it can't be read.
+fn file_id(name: &str, path: &Path) -> Option<AttachmentId> {
+    let mut h = id_hasher(name);
+    h.update_reader(std::fs::File::open(path).ok()?).ok()?;
+    Some(id_of(h))
+}
+
+/// The stored [`Attachment`] of `id`, after checking that the stored file is
+/// still the one the id names (size and hash).
 pub(crate) fn load(dir: &Path, id: &AttachmentId) -> RpcResult<Attachment> {
-    let missing = || RpcError::not_found(format!("attachment {}", &id.as_str()[..12]));
+    let short = &id.as_str()[..12];
+    let missing = || RpcError::not_found(format!("attachment {short}"));
     let bytes = std::fs::read(meta_path(dir, id)).map_err(|_| missing())?;
     let a: Attachment = serde_json::from_slice(&bytes).map_err(|_| missing())?;
-    if !file_path(dir, id).is_file() {
-        return Err(missing());
+    let file = file_path(dir, id);
+    let size = std::fs::metadata(&file).map_err(|_| missing())?.len();
+    if a.id != *id || size != a.size || file_id(&a.name, &file).as_ref() != Some(id) {
+        return Err(RpcError::not_found(format!("attachment {short} is damaged; attach the file again")));
     }
     Ok(a)
 }
@@ -123,18 +159,26 @@ pub(crate) fn add(dir: &Path, source: AttachmentSource, max: u64) -> RpcResult<A
             (name, data)
         }
     };
-    let id = AttachmentId::parse(blake3::hash(&data).to_hex().as_str()).ok_or_else(|| RpcError::internal("bad content hash"))?;
+    let id = content_id(&name, &data);
     let (mime, kind, language) = att::describe(&name, &data[..data.len().min(att::SNIFF_BYTES)]);
     let attachment = Attachment { id: id.clone(), name, size: data.len() as u64, mime, kind, language };
     let file = file_path(dir, &id);
     let shard = file.parent().expect("sharded path").to_path_buf();
     std::fs::create_dir_all(&shard).map_err(|e| io_err("can't create the attachments folder", e))?;
-    // Same content is stored once; a damaged copy (wrong size) is replaced.
-    if std::fs::metadata(&file).map(|m| m.len()).ok() != Some(attachment.size) {
+    // The same name and content is stored once; a copy whose bytes differ
+    // (damaged, even at the same size) is replaced.
+    let intact = std::fs::metadata(&file).is_ok_and(|m| m.len() == attachment.size)
+        && std::fs::read(&file).is_ok_and(|stored| stored == data);
+    if !intact {
         write_atomic(&shard, &file, &data)?;
     }
+    // The description only changes if `describe` learned something new about
+    // this very name and content; the name an id stands for never changes.
     let meta = serde_json::to_vec_pretty(&attachment).map_err(RpcError::internal)?;
-    write_atomic(&shard, &meta_path(dir, &id), &meta)?;
+    let meta_file = meta_path(dir, &id);
+    if std::fs::read(&meta_file).ok().as_deref() != Some(&meta[..]) {
+        write_atomic(&shard, &meta_file, &meta)?;
+    }
     Ok(attachment)
 }
 
@@ -169,19 +213,51 @@ mod tests {
     fn bytes(name: &str, data: &[u8]) -> AttachmentSource { AttachmentSource::Bytes { name: name.into(), data: data.to_vec() } }
 
     #[test]
-    fn stores_once_per_content() {
+    fn stores_once_per_name_and_content() {
         let dir = tempfile::tempdir().unwrap();
         let a = add(dir.path(), bytes("shot.png", PNG), 1024).unwrap();
         assert_eq!((a.kind, a.mime.as_str(), a.size), (AttachmentKind::Image, "image/png", PNG.len() as u64));
         let stored = file_path(dir.path(), &a.id);
         assert_eq!(std::fs::read(&stored).unwrap(), PNG);
-        // Same bytes under another name: same file, latest name kept.
-        let b = add(dir.path(), bytes("again.png", PNG), 1024).unwrap();
-        assert_eq!(b.id, a.id);
-        assert_eq!(load(dir.path(), &a.id).unwrap().name, "again.png");
+        // Same name and bytes again: the same attachment, stored once.
+        let b = add(dir.path(), bytes("shot.png", PNG), 1024).unwrap();
+        assert_eq!(b, a);
         let shard = stored.parent().unwrap();
         let names: Vec<String> = std::fs::read_dir(shard).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(names.len(), 2, "the file and its description, no temporary files: {names:?}");
+    }
+
+    #[test]
+    fn an_id_keeps_its_name_and_kind_when_the_content_comes_again_under_another_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = add(dir.path(), bytes("report.html", b"<p>quarterly</p>"), 1024).unwrap();
+        assert_eq!(page.kind, AttachmentKind::Html);
+        let notes = add(dir.path(), bytes("notes.txt", b"<p>quarterly</p>"), 1024).unwrap();
+        assert_ne!(notes.id, page.id, "another name is another attachment");
+        // Each id resolves to what was attached under it.
+        let first = load(dir.path(), &page.id).unwrap();
+        assert_eq!((first.name.as_str(), first.kind), ("report.html", AttachmentKind::Html));
+        assert_eq!(load(dir.path(), &notes.id).unwrap().name, "notes.txt");
+    }
+
+    #[test]
+    fn damage_is_repaired_on_upload_and_refused_on_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = add(dir.path(), bytes("x.txt", b"hello"), 1024).unwrap();
+        let file = file_path(dir.path(), &a.id);
+        // Same size, other bytes: refused when read or resolved …
+        std::fs::write(&file, b"HELLO").unwrap();
+        let e = load(dir.path(), &a.id).unwrap_err();
+        assert_eq!(e.code, ErrorCode::NotFound);
+        assert!(e.message.contains("damaged"), "{}", e.message);
+        // … and repaired by uploading the file again.
+        assert_eq!(add(dir.path(), bytes("x.txt", b"hello"), 1024).unwrap(), a);
+        assert_eq!(std::fs::read(&file).unwrap(), b"hello");
+        assert_eq!(load(dir.path(), &a.id).unwrap(), a);
+        // A description that names another id is refused too.
+        let other = add(dir.path(), bytes("y.txt", b"bye"), 1024).unwrap();
+        std::fs::copy(meta_path(dir.path(), &other.id), meta_path(dir.path(), &a.id)).unwrap();
+        assert!(load(dir.path(), &a.id).unwrap_err().message.contains("damaged"));
     }
 
     #[test]

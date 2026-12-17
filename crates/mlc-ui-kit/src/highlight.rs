@@ -235,6 +235,9 @@ fn line_end(s: &[u8], from: usize) -> usize { s[from..].iter().position(|&b| b =
 fn scan(code: &str, lang: &Lang) -> Vec<SyntaxSpan> {
     let s = code.as_bytes();
     let mut out: Vec<SyntaxSpan> = Vec::new();
+    // Where the next `]` is (`None`: none left), for `#[` attributes: looked up
+    // again only once the scan has passed it, so unclosed `#[`s stay linear.
+    let mut next_close: Option<(usize, Option<usize>)> = None;
     let mut i = 0;
     while i < s.len() {
         let b = s[i];
@@ -259,7 +262,15 @@ fn scan(code: &str, lang: &Lang) -> Vec<SyntaxSpan> {
         }
         // Attributes.
         if lang.attributes == Attr::RustHash && b == b'#' && matches!(s.get(i + 1), Some(b'[') | Some(b'!')) {
-            let end = find(s, i, b"]").map_or_else(|| line_end(s, i), |p| p + 1);
+            let close = match next_close {
+                Some((from, found)) if from <= i && found.is_none_or(|p| p >= i) => found,
+                _ => {
+                    let found = find(s, i, b"]");
+                    next_close = Some((i, found));
+                    found
+                }
+            };
+            let end = close.map_or_else(|| line_end(s, i), |p| p + 1);
             out.push((i..end, SyntaxToken::Attribute));
             i = end;
             continue;
@@ -531,6 +542,42 @@ mod tests {
             }
         }
         assert!(highlight("fn x() {}", "unknown-language").is_empty());
+    }
+
+    /// Every construct that looks ahead for its end (attributes, block
+    /// comments, strings, tags) stays linear when the end never comes.
+    #[test]
+    fn unclosed_constructs_stay_linear() {
+        let cases = [
+            ("rust", "#[a\n"),
+            ("rust", "#![a\n"),
+            ("rust", "/* a\n"),
+            ("rust", "\"a\n"),
+            ("py", "'''a\n"),
+            ("xml", "<!-- a\n"),
+            ("xml", "<a b=\"c\n"),
+        ];
+        for (lang, line) in cases {
+            let small = line.repeat(2_000);
+            let big = line.repeat(32_000);
+            let t = std::time::Instant::now();
+            let a = highlight(&small, lang).len();
+            let small_t = t.elapsed();
+            let t = std::time::Instant::now();
+            let b = highlight(&big, lang).len();
+            let big_t = t.elapsed();
+            // 16× the input: linear is ~16× the time; quadratic would be ~256×.
+            assert!(
+                big_t < small_t * 64 + std::time::Duration::from_millis(50),
+                "{lang} {line:?}: {small_t:?} -> {big_t:?} ({a}, {b} spans)"
+            );
+        }
+        // An attribute still ends at its `]`, across lines, after unclosed ones.
+        let code = "#[a\n#[b\nfn x() {}\n#[derive(\n  Debug,\n)]\nstruct S;";
+        let attrs: Vec<&str> = highlight(code, "rust").into_iter().filter(|(_, t)| *t == Attribute).map(|(r, _)| &code[r]).collect();
+        assert_eq!(attrs, ["#[a\n#[b\nfn x() {}\n#[derive(\n  Debug,\n)]"]);
+        assert_eq!(spans("#[a\nlet x = 1;", "rust"), [("#[a", Attribute), ("let", Keyword), ("1", Number)]);
+        assert_eq!(spans("#[a] #[b", "rust"), [("#[a]", Attribute), ("#[b", Attribute)]);
     }
 
     #[test]

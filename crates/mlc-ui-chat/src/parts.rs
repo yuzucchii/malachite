@@ -72,7 +72,14 @@ pub const MESSAGE_COPY_SELECTOR: &str = "message-copy";
 pub fn text(id: ElementId, doc: Arc<MarkdownDoc>, copy: Option<(ElementId, SharedString)>, cx: &App) -> AnyElement {
     let t = cx.theme();
     let row = content_row(div().text_color(t.colors.text).child(Markdown::from_doc(id.clone(), doc).text_size(t.metrics.text_base)));
+    with_copy(row, id, copy, cx)
+}
+
+/// `row` with the hover "Copy message" button (`copy` = `(button id, text)`;
+/// none when the text is empty). `id` names the row.
+pub fn with_copy(row: gpui::Div, id: ElementId, copy: Option<(ElementId, SharedString)>, cx: &App) -> AnyElement {
     let Some((copy_id, raw)) = copy.filter(|(_, raw)| !raw.is_empty()) else { return row.into_any_element() };
+    let t = cx.theme();
     let c = &t.colors;
     row.id(ElementId::NamedChild(Arc::new(id), "row".into()))
         .relative()

@@ -19,7 +19,7 @@ use gpui::{
 use mlc_protocol::attachment::{Attachment, AttachmentKind};
 use mlc_protocol::*;
 use mlc_ui_chat::attachment::COLLAPSE_LINES;
-use mlc_ui_chat::chat::{AttachmentRender, IMAGE_SELECTOR, SaveState, TEXT_SELECTOR, TEXT_TOGGLE_SELECTOR, download_selector};
+use mlc_ui_chat::chat::{AttachmentRender, FileState, IMAGE_SELECTOR, SaveState, TEXT_SELECTOR, TEXT_TOGGLE_SELECTOR, download_selector};
 use mlc_ui_chat::{ChatWidget, MESSAGE_COPY_SELECTOR};
 use mlc_ui_kit::{CODE_COPY_SELECTOR, SyntaxToken};
 use mlc_ui_state::{AppStore, BoxFuture, ConnectionState, DataSource, MockOptions, MockSource, SourceEvent};
@@ -135,13 +135,66 @@ fn click(cx: &mut VisualTestContext, view: &Entity<ChatWidget>, selector: &'stat
     cx.run_until_parked();
 }
 
-/// A PNG header (640×480) with no pixel data: enough to be recognised and sized.
-fn png_header() -> Vec<u8> {
-    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
-    png.extend_from_slice(&640u32.to_be_bytes());
-    png.extend_from_slice(&480u32.to_be_bytes());
-    png.extend_from_slice(&[8, 6, 0, 0, 0]);
-    png
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = 0xFFFF_FFFFu32;
+    for &b in data {
+        c ^= b as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+    }
+    !c
+}
+
+/// A real `w`×`h` PNG of one RGBA color (uncompressed deflate blocks).
+fn png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+    let row: Vec<u8> = std::iter::once(0).chain(rgba.iter().copied().cycle().take((w * 4) as usize)).collect();
+    let raw = row.repeat(h as usize);
+    let mut z = vec![0x78, 0x01];
+    let blocks: Vec<&[u8]> = raw.chunks(65535).collect();
+    for (i, b) in blocks.iter().enumerate() {
+        z.push((i + 1 == blocks.len()) as u8);
+        z.extend_from_slice(&(b.len() as u16).to_le_bytes());
+        z.extend_from_slice(&(!(b.len() as u16)).to_le_bytes());
+        z.extend_from_slice(b);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in &raw {
+        a = (a + x as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    z.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut chunk = |ty: &[u8], data: &[u8]| {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut td = ty.to_vec();
+        td.extend_from_slice(data);
+        out.extend_from_slice(&td);
+        out.extend_from_slice(&crc32(&td).to_be_bytes());
+    };
+    let mut ihdr = w.to_be_bytes().to_vec();
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(b"IHDR", &ihdr);
+    chunk(b"IDAT", &z);
+    chunk(b"IEND", &[]);
+    out
+}
+
+/// A 640×480 screenshot.
+fn png_header() -> Vec<u8> { png(640, 480, [10, 20, 30, 255]) }
+
+/// Red pixels of a decoded (BGRA) image.
+fn red_pixels(image: &gpui::RenderImage) -> usize {
+    image.as_bytes(0).unwrap().chunks(4).filter(|p| p[2] > 200 && p[1] < 60 && p[0] < 60 && p[3] > 200).count()
+}
+
+/// The decoded image of attachment `id` (once fetched).
+fn decoded(chat: &Entity<ChatWidget>, cx: &mut VisualTestContext, id: &attachment::AttachmentId) -> Option<Arc<gpui::RenderImage>> {
+    match chat.read_with(cx, |c, _| c.attachment_file(id).cloned()) {
+        Some(FileState::Ready { image, .. }) => image,
+        other => panic!("{id:?}: {other:?}"),
+    }
 }
 
 fn clipboard_text(cx: &mut VisualTestContext) -> Option<String> { cx.read_from_clipboard().and_then(|c| c.text()) }
@@ -321,4 +374,109 @@ fn pasted_screenshot_renders_inline_and_pasted_binary_offers_download(cx: &mut T
     let bin = chat.read_with(vcx, |c, cx| c.attachment_render(m.id, atts[1].0, cx).unwrap());
     assert!(matches!(bin, AttachmentRender::Download { kind: AttachmentKind::Binary, .. }), "{bin:?}");
     assert!(vcx.debug_bounds(download_selector(AttachmentKind::Binary)).is_some());
+}
+
+/// An SVG attachment (or SVG bytes under an image name) is drawn from its own
+/// bytes only: files it references, by absolute or relative path, are never
+/// read. Nothing goes through GPUI's path loader (which would read them).
+#[gpui::test]
+fn svg_attachments_never_read_other_files(cx: &mut TestAppContext) {
+    let (store, _rec, room) = setup(cx);
+    let (chat, vcx) = open(cx, &store, room);
+    // A red file elsewhere on disk.
+    let home = std::path::PathBuf::from(std::env::var_os("MLC_HOME").unwrap());
+    std::fs::create_dir_all(&home).unwrap();
+    let red = home.join("red-elsewhere.svg");
+    std::fs::write(&red, r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="red"/></svg>"#).unwrap();
+    let referencing = |href: &str| {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="8" height="8"><image href="{href}" xlink:href="{href}" width="8" height="8"/></svg>"#
+        )
+        .into_bytes()
+    };
+    let files: Vec<(&str, Vec<u8>)> = vec![
+        ("logo.svg", referencing(&red.display().to_string())),
+        ("cat.png", referencing(&red.display().to_string())),
+        // Stored files sit in `<home>/mock-attachments/`.
+        ("rel.svg", referencing("../red-elsewhere.svg")),
+        // Control: red drawn by the SVG itself.
+        ("inline.svg", std::fs::read(&red).unwrap()),
+    ];
+    for (name, data) in &files {
+        chat.update(vcx, |c, cx| c.attach_bytes(name.to_string(), data.clone(), cx));
+    }
+    vcx.run_until_parked();
+    send(&chat, vcx, "svgs");
+    let m = last_message(&store, vcx, room);
+    let atts = attachments_of(&m);
+    assert!(atts.iter().all(|(_, a)| a.kind == AttachmentKind::Image), "{atts:?}");
+    draw(vcx, &chat);
+    vcx.run_until_parked();
+    draw(vcx, &chat);
+    for (i, (name, _)) in files.iter().enumerate() {
+        let image = decoded(&chat, vcx, &atts[i].1.id).unwrap_or_else(|| panic!("{name} decoded"));
+        let red = red_pixels(&image);
+        if *name == "inline.svg" {
+            assert!(red >= 64, "{name}: the SVG's own drawing shows ({red} red pixels)");
+        } else {
+            assert_eq!(red, 0, "{name}: the referenced file was not drawn");
+        }
+        let r = chat.read_with(vcx, |c, cx| c.attachment_render(m.id, atts[i].0, cx).unwrap());
+        assert!(matches!(r, AttachmentRender::Image { .. }), "{name}: {r:?}");
+    }
+    // GPUI's own loader never saw a stored path.
+    let stored: Vec<std::path::PathBuf> = std::fs::read_dir(home.join("mock-attachments")).unwrap().map(|e| e.unwrap().path()).collect();
+    vcx.update(|_, cx| {
+        for p in stored.iter().chain([&red]) {
+            assert!(!cx.has_asset::<gpui::ImgResourceLoader>(&gpui::Resource::Path(p.as_path().into())), "{}", p.display());
+        }
+    });
+}
+
+/// Decoded images belong to the widget: leaving the room releases them.
+#[gpui::test]
+fn decoded_images_are_released_with_the_room(cx: &mut TestAppContext) {
+    let (store, _rec, room) = setup(cx);
+    let (chat, vcx) = open(cx, &store, room);
+    chat.update(vcx, |c, cx| c.attach_bytes("shot.png".into(), png(32, 16, [255, 0, 0, 255]), cx));
+    vcx.run_until_parked();
+    send(&chat, vcx, "");
+    let m = last_message(&store, vcx, room);
+    let id = attachments_of(&m)[0].1.id.clone();
+    draw(vcx, &chat);
+    vcx.run_until_parked();
+    draw(vcx, &chat);
+    let image = decoded(&chat, vcx, &id).expect("decoded");
+    assert_eq!((red_pixels(&image), image.size(0).width.0, image.size(0).height.0), (32 * 16, 32, 16));
+    let weak = Arc::downgrade(&image);
+    drop(image);
+
+    let other = store.read_with(vcx, |s, _| {
+        let cat = s.categories.iter().find(|c| c.name == "malachite").unwrap().id;
+        s.channels_of(cat).iter().map(|c| Room::channel(c.id)).find(|r| *r != room).unwrap()
+    });
+    chat.update(vcx, |c, cx| c.set_pinned_room(Some(other), cx));
+    vcx.run_until_parked();
+    draw(vcx, &chat);
+    draw(vcx, &chat);
+    assert!(chat.read_with(vcx, |c, _| c.attachment_file(&id).is_none()));
+    assert!(weak.upgrade().is_none(), "the decoded image was released");
+}
+
+/// A message of attachments only still has "Copy message": it copies the names.
+#[gpui::test]
+fn attachment_only_messages_copy_their_names(cx: &mut TestAppContext) {
+    let (store, _rec, room) = setup(cx);
+    let (chat, vcx) = open(cx, &store, room);
+    chat.update(vcx, |c, cx| c.attach_bytes("data.bin".into(), vec![0, 1, 2, 3], cx));
+    chat.update(vcx, |c, cx| c.attach_bytes("paper.pdf".into(), b"%PDF-1.7".to_vec(), cx));
+    vcx.run_until_parked();
+    send(&chat, vcx, "");
+    draw(vcx, &chat);
+    let link = vcx.debug_bounds(download_selector(AttachmentKind::Binary)).expect("download link");
+    vcx.simulate_mouse_move(link.origin + point(px(4.), px(4.)), None, Modifiers::none());
+    draw(vcx, &chat);
+    assert!(vcx.debug_bounds(MESSAGE_COPY_SELECTOR).is_some(), "shown on hover");
+    click(vcx, &chat, MESSAGE_COPY_SELECTOR);
+    assert_eq!(clipboard_text(vcx).as_deref(), Some("data.bin\npaper.pdf"));
 }

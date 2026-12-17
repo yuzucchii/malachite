@@ -119,6 +119,25 @@ pub(super) struct Assist {
     next_key: u64,
     /// `attachments.max_bytes` (fetched when the widget is built).
     max_bytes: Option<u64>,
+    /// The project the chips were attached in (attachments belong to one).
+    category: Option<CategoryId>,
+}
+
+impl Assist {
+    /// The widget shows another room (of `category`): what was said about the
+    /// last room goes (suggestion state, the command answer, mention notices,
+    /// with any late answers ignored); chips stay only within the same project.
+    pub(super) fn room_changed(&mut self, category: Option<CategoryId>) {
+        self.selected = 0;
+        self.dismissed = false;
+        self.command = None;
+        self.command_seq += 1;
+        self.notices.clear();
+        if category != self.category {
+            self.attachments.clear();
+            self.category = category;
+        }
+    }
 }
 
 fn squeeze(s: &str) -> String { s.trim_start().to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ") }
@@ -314,11 +333,16 @@ impl ChatWidget {
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |this, cx| {
+                // Answers about a room no longer shown stay there.
+                let here = this.room == Some(room);
                 match res {
-                    Ok(posted) => this.assist.notices = post_notices(&posted).into_iter().map(|n| Notice { notice: n, busy: false, error: None }).collect(),
+                    Ok(posted) if here => {
+                        this.assist.notices = post_notices(&posted).into_iter().map(|n| Notice { notice: n, busy: false, error: None }).collect()
+                    }
+                    Ok(_) => {}
                     Err(e) => {
                         this.error = Some(format!("Send failed: {}", error_text(&e)));
-                        if from_composer {
+                        if from_composer && here {
                             this.restore_unsent(&text, cx);
                             let mut back = sent;
                             back.append(&mut this.assist.attachments);
@@ -500,10 +524,16 @@ impl ChatWidget {
         }
         let key = self.push_attachment(name.clone(), Some(size), AttachmentState::Uploading);
         if data.len() > PASTE_INLINE_MAX {
-            let tmp = std::env::temp_dir().join(format!("malachite-paste-{}-{key}-{name}", std::process::id()));
-            match std::fs::write(&tmp, &data) {
-                Ok(()) => self.upload(key, AttachmentSource::Path { path: tmp.clone() }, Some(tmp), cx),
-                Err(e) => self.finish_upload(key, Err(format!("can't stage the paste: {e}"))),
+            // mlcd names a file by its file name, so the paste goes in a folder
+            // of its own under its real name (`pasted.png`), removed afterwards.
+            let dir = std::env::temp_dir().join(format!("malachite-paste-{}-{key}", std::process::id()));
+            let tmp = dir.join(&name);
+            match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&tmp, &data)) {
+                Ok(()) => self.upload(key, AttachmentSource::Path { path: tmp }, Some(dir), cx),
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    self.finish_upload(key, Err(format!("can't stage the paste: {e}")))
+                }
             }
         } else {
             self.upload(key, AttachmentSource::Bytes { name, data }, None, cx);
@@ -511,16 +541,22 @@ impl ChatWidget {
         cx.notify();
     }
 
+    /// Upload `source` for chip `key`; `cleanup` (a staging folder) is removed
+    /// once mlcd answered.
     fn upload(&mut self, key: u64, source: AttachmentSource, cleanup: Option<PathBuf>, cx: &mut Context<Self>) {
         let Some(category) = self.category(cx) else {
+            if let Some(dir) = cleanup {
+                let _ = std::fs::remove_dir_all(dir);
+            }
             self.finish_upload(key, Err("open a channel of a project to attach files".into()));
             return;
         };
+        self.assist.category = Some(category);
         let task = self.store.update(cx, |s, cx| s.add_attachment(category, source, cx));
         cx.spawn(async move |this, cx| {
             let res = task.await;
-            if let Some(p) = cleanup {
-                let _ = std::fs::remove_file(p);
+            if let Some(dir) = cleanup {
+                let _ = std::fs::remove_dir_all(dir);
             }
             let _ = this.update(cx, |this, cx| {
                 this.finish_upload(key, res);

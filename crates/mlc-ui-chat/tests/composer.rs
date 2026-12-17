@@ -339,3 +339,68 @@ fn attachments_from_picker_and_paste_respect_the_size_limit(cx: &mut TestAppCont
     assert_eq!(last.parts.iter().filter(|p| matches!(p, Part::Attachment { .. })).count(), 2);
     draw(vcx, &chat);
 }
+
+/// Pastes too big to send inline are staged as a file, but keep their own name.
+#[gpui::test]
+fn large_pastes_keep_their_name(cx: &mut TestAppContext) {
+    let (store, rec) = setup(cx, |_| {});
+    let (cat, room) = general(&store, cx);
+    let (chat, vcx) = cx.add_window_view(|window, cx| ChatWidget::for_room(room, window, cx));
+    vcx.run_until_parked();
+    rec.take();
+
+    let data = vec![7u8; mlc_ui_chat::chat::PASTE_INLINE_MAX + 16];
+    chat.update(vcx, |c, cx| c.attach_bytes("pasted.png".into(), data.clone(), cx));
+    vcx.run_until_parked();
+    let pending = chat.read_with(vcx, |c, _| c.pending_attachments().to_vec());
+    let AttachmentState::Ready(a) = &pending[0].state else { panic!("{pending:?}") };
+    assert_eq!((pending[0].name.as_str(), a.name.as_str(), a.size), ("pasted.png", "pasted.png", data.len() as u64));
+    // It went as a file (not inline bytes), and the staging folder is gone.
+    let sent = rec.take();
+    let [Request::AddAttachment { category, source: attachment::AttachmentSource::Path { path } }] = &sent[..] else { panic!("{sent:?}") };
+    assert_eq!((*category, path.file_name().and_then(|n| n.to_str())), (cat, Some("pasted.png")));
+    assert!(!path.exists() && !path.parent().unwrap().exists(), "staging removed: {}", path.display());
+}
+
+/// What the composer says about a room stays with that room; chips stay
+/// within their project.
+#[gpui::test]
+fn composer_assist_belongs_to_the_room(cx: &mut TestAppContext) {
+    let (store, rec) = setup(cx, |_| {});
+    let (cat, room) = general(&store, cx);
+    let atlas = agent_id(&store, cx, "Atlas");
+    turn_off(&rec, cx, &store, atlas);
+    let (sibling, elsewhere) = store.read_with(cx, |s, _| {
+        let sibling = s.channels_of(cat).iter().find(|c| Room::channel(c.id) != room).map(|c| Room::channel(c.id)).unwrap();
+        let other = s.categories.iter().find(|c| c.id != cat && !s.channels_of(c.id).is_empty()).unwrap().id;
+        (sibling, Room::channel(s.channels_of(other)[0].id))
+    });
+    let (chat, vcx) = cx.add_window_view(|window, cx| ChatWidget::for_room(room, window, cx));
+    vcx.run_until_parked();
+
+    // A "Bring online" notice and a command answer in #general, and a chip.
+    type_text(&chat, vcx, "@atlas look");
+    assert!(send(&chat, vcx));
+    assert_eq!(chat.read_with(vcx, |c, _| c.notices().len()), 1);
+    type_text(&chat, vcx, "/agent status");
+    assert!(send(&chat, vcx));
+    assert!(chat.read_with(vcx, |c, _| c.command_outcome().is_some()));
+    chat.update(vcx, |c, cx| c.attach_bytes("notes.txt".into(), b"hello".to_vec(), cx));
+    vcx.run_until_parked();
+    assert!(matches!(chat.read_with(vcx, |c, _| c.pending_attachments()[0].state.clone()), AttachmentState::Ready(_)));
+
+    // Another room of the same project: notices and answers go, the chip stays.
+    chat.update(vcx, |c, cx| c.set_pinned_room(Some(sibling), cx));
+    vcx.run_until_parked();
+    chat.read_with(vcx, |c, _| {
+        assert!(c.notices().is_empty() && c.command_outcome().is_none());
+        assert_eq!(c.pending_attachments().len(), 1);
+    });
+    draw(vcx, &chat);
+
+    // A room of another project: the chip goes too (it was attached in the first one).
+    chat.update(vcx, |c, cx| c.set_pinned_room(Some(elsewhere), cx));
+    vcx.run_until_parked();
+    assert!(chat.read_with(vcx, |c, _| c.pending_attachments().is_empty()));
+    draw(vcx, &chat);
+}

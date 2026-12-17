@@ -44,7 +44,7 @@ pub use display::{
 pub use form::{Checkbox, Field, ListRow, Select, SelectEvent, SelectOption, Switch};
 pub use fuzzy::{FuzzyMatch, fuzzy_filter, fuzzy_filter_strs, fuzzy_match};
 pub use input::{InputEvent, TEXT_AREA_CONTEXT, TEXT_INPUT_CONTEXT, TextArea, TextInput};
-pub use markdown::{Block, InlineStyle, ListItem, MarkdownDoc, RichText, Span, parse_markdown};
+pub use markdown::{Block, CodeHighlight, InlineStyle, ListItem, MarkdownDoc, RichText, Span, code_highlights, parse_markdown};
 pub use markdown_view::Markdown;
 pub use modal::{Cancel, Confirm, MODAL_CONTEXT, Menu, Modal};
 pub use tabs::{TabItem, Tabs, TabsVariant};

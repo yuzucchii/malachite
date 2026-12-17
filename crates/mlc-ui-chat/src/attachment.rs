@@ -25,6 +25,12 @@ use mlc_ui_kit::{SyntaxSpan, highlight, icons};
 pub const PREVIEW_MAX_BYTES: usize = 256 * 1024;
 /// At most this many lines of a text attachment are shown.
 pub const PREVIEW_MAX_LINES: usize = 5000;
+/// A collapsed text attachment shows at most this many bytes (besides at most
+/// [`COLLAPSE_LINES`] lines), so one long line (minified JSON or JS) collapses too.
+pub const COLLAPSE_BYTES: usize = 6 * 1024;
+/// Lines longer than this are cut for display (with `…`); "Copy" and "Save…"
+/// keep them whole.
+pub const MAX_LINE_BYTES: usize = 2000;
 /// Tabs are shown as this many spaces.
 const TAB: &str = "    ";
 
@@ -166,18 +172,35 @@ pub struct TextPreview {
     pub copy: SharedString,
     /// Lines in `text`.
     pub lines: usize,
-    /// Byte length of the first [`COLLAPSE_LINES`] lines of `text` (without
-    /// the newline after the last one).
+    /// Byte length of what shows collapsed: the first [`COLLAPSE_LINES`]
+    /// lines of `text` (without the newline after the last one), cut further
+    /// to at most [`COLLAPSE_BYTES`] (at a line end when there is one).
     pub head_end: usize,
     /// How many `spans` lie inside `text[..head_end]`.
     pub head_spans: usize,
     /// The file is longer than what is shown.
     pub truncated: bool,
+    /// Some lines are longer than [`MAX_LINE_BYTES`] and shown cut.
+    pub cut_lines: bool,
 }
 
 impl TextPreview {
-    /// Longer than [`COLLAPSE_LINES`]: shown collapsed until expanded.
-    pub fn collapsible(&self) -> bool { self.lines > COLLAPSE_LINES }
+    /// More than what shows collapsed (over [`COLLAPSE_LINES`] lines or
+    /// [`COLLAPSE_BYTES`]): shown collapsed until expanded.
+    pub fn collapsible(&self) -> bool { self.head_end < self.text.len() }
+
+    /// What a collapsed preview hides: `"60 more lines"`, or its size when
+    /// the head ends inside a line (`"12 KB more"`).
+    pub fn hidden(&self) -> String {
+        let head_lines = if self.head_end == 0 { 0 } else { self.text[..self.head_end].matches('\n').count() + 1 };
+        let ends_on_line = self.text[self.head_end..].starts_with('\n');
+        if ends_on_line && self.lines > head_lines {
+            let n = self.lines - head_lines;
+            format!("{n} more line{}", if n == 1 { "" } else { "s" })
+        } else {
+            format!("{} more", mlc_protocol::attachment::human_size((self.text.len() - self.head_end) as u64))
+        }
+    }
 
     /// Text and spans to show (`collapsed` = only the head).
     pub fn shown(&self, collapsed: bool) -> (&str, &[SyntaxSpan]) {
@@ -215,12 +238,47 @@ pub fn text_preview(head: &[u8], file_size: u64, language: Option<&str>) -> Text
         truncated = true;
     }
     let clean = clean.strip_suffix('\n').map(str::to_string).unwrap_or(clean);
-    let text = clean.replace('\t', TAB);
+    let (text, cut_lines) = cut_long_lines(&clean.replace('\t', TAB));
     let lines = if text.is_empty() { 0 } else { text.matches('\n').count() + 1 };
     let spans: Vec<SyntaxSpan> = language.map(|l| highlight(&text, l)).unwrap_or_default();
-    let head_end = text.match_indices('\n').nth(COLLAPSE_LINES - 1).map_or(text.len(), |(ix, _)| ix);
+    let mut head_end = text.match_indices('\n').nth(COLLAPSE_LINES - 1).map_or(text.len(), |(ix, _)| ix);
+    if head_end > COLLAPSE_BYTES {
+        let mut cut = COLLAPSE_BYTES;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        head_end = match text[..cut].rfind('\n') {
+            Some(nl) if nl > 0 => nl,
+            _ => cut,
+        };
+    }
     let head_spans = spans.partition_point(|(r, _)| r.end <= head_end);
-    TextPreview { text: text.into(), spans: spans.into(), copy: clean.into(), lines, head_end, head_spans, truncated }
+    TextPreview { text: text.into(), spans: spans.into(), copy: clean.into(), lines, head_end, head_spans, truncated, cut_lines }
+}
+
+/// `text` with every line longer than [`MAX_LINE_BYTES`] cut (at a character
+/// boundary) and ended with ` …`; whether any was.
+fn cut_long_lines(text: &str) -> (String, bool) {
+    if !text.split('\n').any(|l| l.len() > MAX_LINE_BYTES) {
+        return (text.to_string(), false);
+    }
+    let mut out = String::with_capacity(text.len().min(PREVIEW_MAX_BYTES));
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        if line.len() > MAX_LINE_BYTES {
+            let mut cut = MAX_LINE_BYTES;
+            while !line.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.push_str(&line[..cut]);
+            out.push_str(" …");
+        } else {
+            out.push_str(line);
+        }
+    }
+    (out, true)
 }
 
 /// Read the preview of the stored file at `path` (at most [`PREVIEW_MAX_BYTES`]).
@@ -246,58 +304,22 @@ pub fn message_raw_text(m: &mlc_protocol::Message) -> String {
     texts.join("\n")
 }
 
-/// Bytes [`image_size`] reads from the start of an image.
-pub const IMAGE_HEAD_BYTES: usize = 128 * 1024;
-
-/// Pixel size of a PNG, GIF, JPEG, WebP or BMP image from its first bytes
-/// (without decoding it), so the preview box has the image's shape before the
-/// image is loaded. `None` for other formats or a header past `head`.
-pub fn image_size(head: &[u8]) -> Option<(u32, u32)> {
-    let be16 = |i: usize| head.get(i..i + 2).map(|b| u16::from_be_bytes([b[0], b[1]]) as u32);
-    let le16 = |i: usize| head.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as u32);
-    let be32 = |i: usize| head.get(i..i + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
-    let le24 = |i: usize| head.get(i..i + 3).map(|b| u32::from_le_bytes([b[0], b[1], b[2], 0]));
-    let le32 = |i: usize| head.get(i..i + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-    let size = if head.starts_with(b"\x89PNG\r\n\x1a\n") && head.get(12..16) == Some(&b"IHDR"[..]) {
-        (be32(16)?, be32(20)?)
-    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
-        (le16(6)?, le16(8)?)
-    } else if head.starts_with(b"BM") {
-        (le32(18)?, le32(22).map(|h| (h as i32).unsigned_abs())?)
-    } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(&b"WEBP"[..]) {
-        match head.get(12..16)? {
-            b"VP8 " => (le16(26)? & 0x3fff, le16(28)? & 0x3fff),
-            b"VP8L" => {
-                let b = le32(21)?;
-                ((b & 0x3fff) + 1, ((b >> 14) & 0x3fff) + 1)
-            }
-            b"VP8X" => (le24(24)? + 1, le24(27)? + 1),
-            _ => return None,
-        }
-    } else if head.starts_with(&[0xFF, 0xD8]) {
-        // Walk the JPEG segments to the first start-of-frame.
-        let mut i = 2;
-        loop {
-            while head.get(i) == Some(&0xFF) && head.get(i + 1) == Some(&0xFF) {
-                i += 1;
-            }
-            if head.get(i) != Some(&0xFF) {
-                return None;
-            }
-            let marker = *head.get(i + 1)?;
-            if matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC) {
-                break (be16(i + 7)?, be16(i + 5)?);
-            }
-            if matches!(marker, 0xD0..=0xD9 | 0x01) {
-                i += 2;
-                continue;
-            }
-            i += 2 + be16(i + 2)? as usize;
-        }
-    } else {
-        return None;
-    };
-    (size.0 > 0 && size.1 > 0).then_some(size)
+/// What "Copy message" copies for a message with attachments but no text:
+/// the attachments' names, one per line (empty for other messages, which
+/// copy their text, [`message_raw_text`]).
+pub fn attachment_only_copy_text(m: &mlc_protocol::Message) -> String {
+    if !message_raw_text(m).is_empty() {
+        return String::new();
+    }
+    let names: Vec<String> = m
+        .parts
+        .iter()
+        .filter_map(|p| match p {
+            mlc_protocol::Part::Attachment { attachment } => Some(display_name(attachment)),
+            _ => None,
+        })
+        .collect();
+    names.join("\n")
 }
 
 /// The size to draw an image of `natural` pixels in at most `max` (never
@@ -383,19 +405,52 @@ mod tests {
         let p = text_preview(many.as_bytes(), many.len() as u64, None);
         assert!(p.truncated);
         assert_eq!(p.lines, PREVIEW_MAX_LINES);
+        assert_eq!(p.hidden(), format!("{} more lines", PREVIEW_MAX_LINES - COLLAPSE_LINES));
     }
 
     #[test]
-    fn image_sizes_from_headers() {
-        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
-        png.extend_from_slice(&640u32.to_be_bytes());
-        png.extend_from_slice(&480u32.to_be_bytes());
-        assert_eq!(image_size(&png), Some((640, 480)));
-        assert_eq!(image_size(b"GIF89a\x10\x00\x20\x00"), Some((16, 32)));
-        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, 0xFF, 0xC0, 0x00, 0x11, 0x08, 0x01, 0x00, 0x02, 0x00];
-        assert_eq!(image_size(&jpeg), Some((512, 256)));
-        assert_eq!(image_size(b"\x89PNG\r\n\x1a\n"), None, "cut header");
-        assert_eq!(image_size(b"<svg"), None);
+    fn one_long_line_collapses_and_is_cut() {
+        // Minified JSON: 200 KiB on one line.
+        let json = format!("{{\"data\":[{}0]}}", "1234567,".repeat(200 * 1024 / 8));
+        let p = text_preview(json.as_bytes(), json.len() as u64, Some("json"));
+        assert_eq!(p.lines, 1);
+        // Shown cut, collapsed or not: never the whole 200 KiB.
+        for collapsed in [true, false] {
+            let shown = p.shown(collapsed).0;
+            assert!(shown.len() <= MAX_LINE_BYTES + 4 && shown.ends_with(" …") && p.cut_lines, "{} bytes shown", shown.len());
+        }
+        assert_eq!(&*p.copy, json, "Copy keeps the whole line");
+        assert!(p.spans.iter().all(|(r, _)| r.end <= p.text.len()));
+
+        // A few long lines are over the collapsed size: collapsed to it.
+        let lines = format!("{json}\n").repeat(5);
+        let p = text_preview(lines.as_bytes(), lines.len() as u64, Some("json"));
+        assert_eq!(p.lines, 5);
+        assert!(p.collapsible(), "few lines, but long ones, still collapse");
+        let head = p.shown(true).0;
+        assert!(head.len() <= COLLAPSE_BYTES && head.lines().count() < 5, "{} bytes", head.len());
+        assert!(p.hidden().ends_with("more line") || p.hidden().ends_with("more lines"), "{}", p.hidden());
+
+        // Many medium lines: the head is cut at a line end within the byte cap.
+        let wide: String = (0..30).map(|i| format!("{i:04} {}\n", "y".repeat(500))).collect();
+        let p = text_preview(wide.as_bytes(), wide.len() as u64, None);
+        assert!(p.collapsible() && !p.cut_lines);
+        let head = p.shown(true).0;
+        assert!(head.len() <= COLLAPSE_BYTES && head.ends_with('y') && p.text[head.len()..].starts_with('\n'));
+        assert_eq!(p.hidden(), format!("{} more lines", 30 - head.lines().count()));
+
+        // A multi-byte character at the cut stays whole.
+        let wide = "é".repeat(MAX_LINE_BYTES);
+        let p = text_preview(wide.as_bytes(), wide.len() as u64, None);
+        assert!(p.text.ends_with("é …") && p.text.is_char_boundary(p.head_end));
+
+        // Short text is not collapsible.
+        let p = text_preview(b"short", 5, None);
+        assert!(!p.collapsible() && !p.cut_lines);
+    }
+
+    #[test]
+    fn image_fits() {
         assert_eq!(fit_image(Some((640, 480)), (320., 240.)), (320., 240.));
         assert_eq!(fit_image(Some((100, 50)), (320., 240.)), (100., 50.), "never enlarged");
         assert_eq!(fit_image(Some((4000, 10)), (320., 240.)), (320., 16.));

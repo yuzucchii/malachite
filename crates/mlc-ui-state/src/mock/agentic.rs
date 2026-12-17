@@ -42,12 +42,14 @@ struct Stored {
     source: Result<PathBuf, Vec<u8>>,
 }
 
-/// A 64-hex id from the content (not BLAKE3: the mock only needs it stable).
-fn content_id(data: &[u8]) -> AttachmentId {
+/// A 64-hex id from the name and content, like mlcd's (not BLAKE3: the mock
+/// only needs it stable).
+fn content_id(name: &str, data: &[u8]) -> AttachmentId {
     let mut hex = String::with_capacity(64);
     for seed in 0..4u64 {
         let mut h = DefaultHasher::new();
         seed.hash(&mut h);
+        name.hash(&mut h);
         data.hash(&mut h);
         hex.push_str(&format!("{:016x}", h.finish()));
     }
@@ -302,7 +304,7 @@ impl MockInner {
                 (name, data, Some(path))
             }
         };
-        let id = content_id(&data);
+        let id = content_id(&name, &data);
         let (mime, kind, language) = att::describe(&name, &data);
         let attachment = Attachment { id: id.clone(), name, size: data.len() as u64, mime, kind, language };
         let source = match from {

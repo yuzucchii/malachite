@@ -1,5 +1,5 @@
 //! Attachments through the daemon (docs/specs/agentic-ui.md, Part 5): files and
-//! pasted bytes are stored once per content under the data dir, the size limit
+//! pasted bytes are stored once per name and content under the data dir, the size limit
 //! is a setting and oversize files are refused with a clear message.
 
 use mlc_client::Client;
@@ -47,13 +47,23 @@ async fn attachments_are_stored_content_addressed() {
     let (path, size) = c.read_attachment(shot.id.clone()).await.unwrap();
     assert_eq!((path.canonicalize().unwrap(), size), (stored.canonicalize().unwrap(), png.len() as u64));
 
-    // A file picked by path; the same content again is stored once.
+    // A file picked by path; the same name and content again is stored once.
     let src = project.join("main.rs");
     std::fs::write(&src, "fn main() {}\n").unwrap();
     let code = c.add_attachment(cat.id, AttachmentSource::Path { path: src.clone() }).await.unwrap();
     assert_eq!((code.kind, code.language.as_deref()), (AttachmentKind::Text, Some("rust")));
-    let again = c.add_attachment(cat.id, AttachmentSource::Bytes { name: "copy.rs".into(), data: b"fn main() {}\n".to_vec() }).await.unwrap();
-    assert_eq!(again.id, code.id);
+    let again = c.add_attachment(cat.id, AttachmentSource::Bytes { name: "main.rs".into(), data: b"fn main() {}\n".to_vec() }).await.unwrap();
+    assert_eq!(again, code);
+    // Under another name it is another attachment; the first id keeps its name.
+    let copy = c.add_attachment(cat.id, AttachmentSource::Bytes { name: "copy.rs".into(), data: b"fn main() {}\n".to_vec() }).await.unwrap();
+    assert_ne!(copy.id, code.id);
+    let stored_code = data.join("attachments").join(&code.id.as_str()[..2]).join(format!("{}.json", code.id.as_str()));
+    assert!(std::fs::read_to_string(stored_code).unwrap().contains("\"main.rs\""));
+    // A damaged copy is not handed out.
+    let code_file = data.join("attachments").join(&code.id.as_str()[..2]).join(code.id.as_str());
+    std::fs::write(&code_file, "fn MAIN() {}\n").unwrap();
+    let e = call_err(&c, Request::ReadAttachment { id: code.id.clone() }).await;
+    assert!(e.message.contains("damaged"), "{}", e.message);
 
     // HTML is download-only whatever its name says.
     let page = c.add_attachment(cat.id, AttachmentSource::Bytes { name: "page.txt".into(), data: b"<!DOCTYPE html><p>hi".to_vec() }).await.unwrap();

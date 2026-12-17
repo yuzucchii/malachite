@@ -122,6 +122,8 @@ impl ChatWidget {
             }
             InputEvent::Changed => this.composer_changed(cx),
         }));
+        // Decoded attachment images belong to this widget.
+        subs.push(cx.on_release(|this, cx| this.attachments.clear(cx)));
 
         let list = ListState::new(0, ListAlignment::Bottom, px(600.));
         list.set_follow_mode(FollowMode::Tail);
@@ -213,7 +215,9 @@ impl ChatWidget {
             self.streaming_reasoning.clear();
             self.resolving.clear();
             self.merge_ui = merge::MergeUi::default();
-            self.attachments.clear();
+            self.attachments.clear(cx);
+            let category = room.and_then(|r| self.store.read(cx).category_of_room(r));
+            self.assist.room_changed(category);
             self.error = None;
             self.synced_room_rev = None;
             let disabled = room.is_none();
@@ -591,7 +595,13 @@ impl ChatWidget {
             }
             (Part::Attachment { attachment }, _) => {
                 let attachment = attachment.clone();
-                self.render_attachment(attachment, key, cx)
+                // A message of attachments only: its first one carries "Copy message".
+                let first = m.parts.iter().position(|p| matches!(p, Part::Attachment { .. })) == Some(part_ix);
+                let copy = first
+                    .then(|| crate::attachment::attachment_only_copy_text(m))
+                    .filter(|t| !t.is_empty())
+                    .map(|t| (part_id("copy-msg", msg_id, part_ix), SharedString::from(t)));
+                self.render_attachment(attachment, key, copy, cx)
             }
             _ => div().into_any_element(),
         }
