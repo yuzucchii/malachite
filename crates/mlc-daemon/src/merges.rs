@@ -9,8 +9,10 @@
 //!   change that made it (author, message), never as contents. Contents leave
 //!   the daemon only through `ShowVersion` ("show code");
 //! * events: `MergePending` when a merge starts waiting (or a question is
-//!   asked), `MergeResolved` per decision, `MergeFinished` when it lands or is
-//!   abandoned (plus `Committed` when it lands);
+//!   asked), `MergeResolved` per decision, `MergeFinished` when it lands, is
+//!   abandoned or is replaced by a newer merge (plus `Committed` when it lands);
+//!   an agent whose raced commit's merge is abandoned is told its changes are
+//!   uncommitted edits again;
 //! * the merging agent: when a merge involving an agent's branch starts
 //!   waiting, the agent gets a system notice asking it to propose a decision
 //!   per file (the guideline, `mlc_agent::prompt::MERGE_GUIDELINE`). Agents
@@ -243,22 +245,63 @@ async fn finish(core: &Arc<Core>, category: CategoryId, merge: String) -> RpcRes
         core.publish(Event::Committed { category, changeset });
     }
     core.publish(Event::MergeFinished { category, merge: before.id.clone(), into: before.into.clone(), landed });
+    replaced(core, category, &before.into, &outcome, Some(&before.id));
     if let Some(m) = next {
         opened(core, category, m);
     }
     Ok((before, outcome))
 }
 
+/// Merges another one replaced (the same branch merged again, or a finish
+/// into a moved target): they are gone, as if abandoned. Their decisions on
+/// unchanged files live on in the replacing merge.
+fn replaced(core: &Arc<Core>, category: CategoryId, into: &str, o: &MergeOutcome, already: Option<&str>) {
+    for id in o.replaced.iter().filter(|id| Some(id.as_str()) != already && o.pending.as_ref() != Some(*id)) {
+        core.publish(Event::MergeFinished { category, merge: id.clone(), into: into.to_string(), landed: None });
+    }
+}
+
 async fn abort(core: &Arc<Core>, category: CategoryId, merge: String) -> RpcResult<PendingMerge> {
     let rt = core.cat_rt(category)?;
-    let m = blocking(move || {
+    let (m, change) = blocking(move || {
         let m = get_blocking(&rt.repo, &merge)?;
+        // A raced commit's merge: the agent's change, by its own message.
+        let change = if m.from.is_none() { rt.repo.changeset(&m.theirs).ok().map(|c| c.message) } else { None };
         rt.repo.abort_merge(&m.id).map_err(vcs_err)?;
-        Ok(m)
+        Ok((m, change))
     })
     .await?;
     core.publish(Event::MergeFinished { category, merge: m.id.clone(), into: m.into.clone(), landed: None });
+    if m.from.is_none() {
+        abandoned_commit(core, category, &m, change.as_deref().unwrap_or(&m.message));
+    }
     Ok(m)
+}
+
+/// A raced commit's merge was abandoned: its changes are uncommitted edits
+/// of the agent's working copy again (`mlc_vcs` steps the workspace back to
+/// the commit's parent). Tell the agent working on that branch.
+fn abandoned_commit(core: &Arc<Core>, category: CategoryId, m: &PendingMerge, change: &str) {
+    let agents = match core.list_agents(Some(category)) {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::debug!("list agents: {e}");
+            return;
+        }
+    };
+    let files: Vec<String> = m.files.iter().map(|f| format!("`{}`", f.path)).collect();
+    let text = format!(
+        "The merge of your change \"{}\" into `{}` was abandoned by a person; it is not on the branch. Your changes are back in your working copy as uncommitted edits. Your next commit merges them with the branch again, and {} will wait for a decision again unless you change them; ask the person what they want before committing.",
+        change.lines().next().unwrap_or("").trim(),
+        m.into,
+        if files.is_empty() { "any file the branch changed too".to_string() } else { files.join(", ") },
+    );
+    for a in agents.iter().filter(|a| a.branch == m.into) {
+        let Some(rt) = core.agent_rt(a.id).filter(|rt| rt.handle.is_alive()) else { continue };
+        let msg = text_message(category, a.room, Author::System, &text);
+        core.publish(Event::MessageCreated(msg.clone()));
+        rt.handle.send(AgentCommand::UserMessage { text: text.clone(), author: Author::System, message: Some(msg.id) });
+    }
 }
 
 /// A merge started waiting: tell the UI, and ask the agents whose branch it
@@ -308,6 +351,7 @@ fn notice(m: &PendingMerge, branch: &str) -> String {
 pub(crate) async fn merge(core: &Arc<Core>, category: CategoryId, branch: String, into: Option<String>) -> RpcResult<Response> {
     let rt = core.cat_rt(category)?;
     let into = into.filter(|b| !b.trim().is_empty()).unwrap_or_else(|| MAIN_BRANCH.to_string());
+    let target = into.clone();
     let (outcome, info, waiting) = blocking(move || {
         let o = rt.repo.merge_as(&branch, &into, Author::Human).map_err(vcs_err)?;
         // A merge waiting for decisions did not move `into`
@@ -324,6 +368,7 @@ pub(crate) async fn merge(core: &Arc<Core>, category: CategoryId, branch: String
     if let Some(changeset) = info {
         core.publish(Event::Committed { category, changeset });
     }
+    replaced(core, category, &target, &outcome, None);
     if let Some(m) = waiting {
         opened(core, category, m);
     }

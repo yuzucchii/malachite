@@ -261,6 +261,7 @@ async fn decide_show_finish_and_abort(c: &Client, project: &std::path::Path) {
         panic!("Ann's second merge waits")
     };
     assert_eq!(before, head, "main did not move");
+    turn_done(&mut ev, ann.room).await; // the notice's turn
     let e = call_err(&c, Request::FinishMerge { category: cat.id, merge: id2.clone() }).await;
     assert_eq!(e.code, ErrorCode::Conflict);
     assert!(e.message.contains("notes.txt"), "{e:?}");
@@ -271,8 +272,22 @@ async fn decide_show_finish_and_abort(c: &Client, project: &std::path::Path) {
     let r = Request::ResolveFile { category: cat.id, merge: id2.clone(), path: "notes.txt".into(), pick: ConflictChoice::Undecided, why: String::new() };
     let Response::PendingMerge(m) = call(&c, r).await else { panic!() };
     assert!(!m.is_ready());
-    let Response::Ok = call(&c, Request::AbortMerge { category: cat.id, merge: id2.clone() }).await else { panic!("abort") };
-    wait_for(&mut ev, "MergeFinished (abandoned)", |e| matches!(e, Event::MergeFinished { merge, landed: None, .. } if *merge == id2)).await;
+    // Ann's branch moves on and is merged again: the newer merge replaces the
+    // waiting one, which the UI hears is gone.
+    let o = tool(&c, ann.id, "write_file", json!({"path": "notes.txt", "content": "ann, third\n"})).await;
+    assert!(!o.is_error, "{o:?}");
+    let o = tool(&c, ann.id, "commit", json!({"message": "Ann's third note"})).await;
+    assert!(!o.is_error, "{o:?}");
+    let Response::Merged { merge: Some(id3), .. } = call(&c, Request::Merge { category: cat.id, branch: ann.branch.clone(), into: None }).await
+    else {
+        panic!("Ann's third merge waits")
+    };
+    assert_ne!(id3, id2);
+    wait_for(&mut ev, "MergeFinished (replaced)", |e| matches!(e, Event::MergeFinished { merge, landed: None, .. } if *merge == id2)).await;
+    let Response::PendingMerges(list) = call(&c, Request::PendingMerges { category: cat.id }).await else { panic!("list") };
+    assert_eq!(list.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), [id3.as_str()]);
+    let Response::Ok = call(&c, Request::AbortMerge { category: cat.id, merge: id3.clone() }).await else { panic!("abort") };
+    wait_for(&mut ev, "MergeFinished (abandoned)", |e| matches!(e, Event::MergeFinished { merge, landed: None, .. } if *merge == id3)).await;
     let Response::Log(l) = call(&c, Request::Log { category: cat.id, branch: Some("main".into()), limit: 1 }).await else { panic!() };
     assert_eq!(l[0].id, head, "abandoning leaves main alone");
 
@@ -356,4 +371,38 @@ async fn an_agent_decides_and_finishes_a_merge_into_its_own_branch(c: &Client, p
     let o = tool(&c, ann.id, "merge_conflicts", json!({})).await;
     assert!(o.output.contains("No merge"), "{o:?}");
 
+    // ── Another race, and this time a person abandons the merge: Ann is told
+    // her change is back in her working copy, and the branch keeps its file.
+    tool(&c, bob.id, "write_file", json!({"path": "other.txt", "content": "bob's other\n"})).await;
+    tool(&c, bob.id, "commit", json!({"message": "Bob's other note"})).await;
+    call(&c, Request::Merge { category: cat.id, branch: bob.branch.clone(), into: None }).await;
+    let Response::Merged { merge: None, head: branch_head, .. } =
+        call(&c, Request::Merge { category: cat.id, branch: "main".into(), into: Some(ann.branch.clone()) }).await
+    else {
+        panic!("main lands on Ann's branch")
+    };
+    let o = tool(&c, ann.id, "write_file", json!({"path": "other.txt", "content": "ann's other\n"})).await;
+    assert!(!o.is_error, "{o:?}");
+    let o = tool(&c, ann.id, "commit", json!({"message": "Ann's other note"})).await;
+    assert!(!o.is_error, "{o:?}");
+    let Event::MergePending { merge: m, .. } =
+        wait_for(&mut ev, "MergePending (race 2)", |e| matches!(e, Event::MergePending { merge, .. } if merge.from.is_none())).await
+    else {
+        unreachable!()
+    };
+    turn_done(&mut ev, ann.room).await;
+    let Response::Ok = call(&c, Request::AbortMerge { category: cat.id, merge: m.id.clone() }).await else { panic!("abort") };
+    let notice = wait_for(&mut ev, "the notice that the merge was abandoned", |e| {
+        matches!(e, Event::MessageCreated(msg) if msg.room == ann.room && msg.author == Author::System && msg.text().contains("abandoned"))
+    })
+    .await;
+    let Event::MessageCreated(notice) = notice else { unreachable!() };
+    let text = notice.text();
+    assert!(text.contains("uncommitted") && text.contains("other.txt") && text.contains("Ann's other note"), "{text}");
+    plumbing_free(&text);
+    turn_done(&mut ev, ann.room).await;
+    let o = tool(&c, ann.id, "read_file", json!({"path": "other.txt"})).await;
+    assert!(!o.is_error && o.output.contains("ann's other"), "the change is kept: {o:?}");
+    let Response::Log(l) = call(&c, Request::Log { category: cat.id, branch: Some(ann.branch.clone()), limit: 1 }).await else { panic!() };
+    assert_eq!(l[0].id, branch_head, "the branch's file is not overwritten");
 }
