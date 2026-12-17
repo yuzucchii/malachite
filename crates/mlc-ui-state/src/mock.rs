@@ -480,7 +480,11 @@ impl MockInner {
                 ..Default::default()
             }),
             Request::MemorySeen { .. } => Response::MemoryIds(vec![]),
-            Request::MemoryGet { id } | Request::MemoryReview { id } => return Err(not_found(format!("memory record {id:?}"))),
+            Request::MemoryGet { id } => return Err(not_found(format!("memory record {id:?}"))),
+            Request::MemoryReview { accept, reject, .. } => match accept.first().or(reject.first()) {
+                Some(id) => return Err(not_found(format!("memory record {id:?}"))),
+                None => Response::MemoryRecords(vec![]),
+            },
             Request::MemoryWrite { .. } | Request::MemorySeedAliases { .. } => {
                 return Err(rpc_err(ErrorCode::Unavailable, "memory is not available in the mock"));
             }

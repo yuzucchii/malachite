@@ -25,6 +25,7 @@ fn rec(title: &str, body: &str, created_ms: Millis) -> MemoryRecord {
         needs_review: false,
         derived_from: vec![],
         depends_on: vec![],
+        messages: vec![],
     }
 }
 

@@ -8,7 +8,7 @@
 //!
 //! Additive contract: everything in this module is new; nothing existing changed.
 
-use crate::ids::{CategoryId, ChangesetId, MemoryId};
+use crate::ids::{CategoryId, ChangesetId, MemoryId, MessageId};
 use crate::model::{Author, Room};
 use crate::Millis;
 use serde::{Deserialize, Serialize};
@@ -55,6 +55,8 @@ pub enum MemoryTier {
     #[default]
     Searchable,
     /// Never matched; reachable by id (and through links) only. Free to write.
+    /// Holds no transcript of its own: it points at existing room messages
+    /// ([`MemoryRecord::messages`]) by id.
     Unindexed,
 }
 
@@ -90,6 +92,9 @@ pub struct MemoryRecord {
     pub derived_from: Vec<MemoryId>,
     /// Records this one depends on.
     pub depends_on: Vec<MemoryId>,
+    /// Room messages the record points at (by id; the transcript stays in the room).
+    #[serde(default)]
+    pub messages: Vec<MessageId>,
 }
 
 /// A record to write. The daemon fills id, author, time, change and pin versions.
@@ -113,6 +118,10 @@ pub struct NewMemory {
     pub derived_from: Vec<MemoryId>,
     #[serde(default)]
     pub depends_on: Vec<MemoryId>,
+    /// Existing room messages the record points at. Required for the
+    /// unindexed tier (that is all it holds); optional for searchable records.
+    #[serde(default)]
+    pub messages: Vec<MessageId>,
 }
 
 /// Where a hit comes from.
@@ -197,6 +206,7 @@ mod tests {
             needs_review: false,
             derived_from: vec![],
             depends_on: vec![],
+            messages: vec![MessageId::new()],
         };
         let j = serde_json::to_string(&r).unwrap();
         assert_eq!(serde_json::from_str::<MemoryRecord>(&j).unwrap(), r);

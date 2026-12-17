@@ -146,6 +146,15 @@ CREATE TABLE memory_edges (
     PRIMARY KEY (src, dst, kind)
 );
 CREATE INDEX memory_edges_by_dst ON memory_edges(dst);
+
+-- Room messages a record points at (the unindexed tier is only this). No
+-- foreign key to `messages`: a pruned message leaves a dangling id, shown as gone.
+CREATE TABLE memory_messages (
+    record   TEXT NOT NULL REFERENCES memory_records(id) ON DELETE CASCADE,
+    pos      INTEGER NOT NULL,
+    message  TEXT NOT NULL,
+    PRIMARY KEY (record, message)
+);
 "#;
 
 /// Ordered list of migrations; `MIGRATIONS[i]` upgrades version `i` → `i + 1`.

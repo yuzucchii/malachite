@@ -8,7 +8,8 @@
 //!   and adds the alias map (`aliases.toml`). Both files are hand-edited.
 //! * [`seed`]: alias-map proposals from decision titles and change messages
 //!   (written to `aliases.proposed.toml`, never merged silently).
-//! * [`check_write`]: what a searchable record must look like.
+//! * [`check_write`]: what a record must look like (searchable: short, with
+//!   provenance; unindexed: references to room messages).
 //!
 //! **No index, by construction.** Searching needs nothing prepared in advance:
 //! records come from a [`MemorySource`] at call time, matching runs per query
@@ -33,11 +34,11 @@ use mlc_protocol::{MemoryTier, NewMemory};
 
 /// Searchable titles are at most this long (characters).
 pub const MAX_TITLE_CHARS: usize = 200;
-/// Searchable bodies are at most this long: memory records are short. Longer
-/// notes belong in a room (the transcript) or the unindexed tier.
+/// Bodies are at most this long: memory records are short. Longer text
+/// belongs in a room (the transcript); an unindexed record points at it.
 pub const MAX_BODY_CHARS: usize = 2_000;
-/// Unindexed records are at most this long.
-pub const MAX_UNINDEXED_BODY_CHARS: usize = 100_000;
+/// At most this many room messages per record.
+pub const MAX_MESSAGES: usize = 64;
 pub const MAX_TAGS: usize = 16;
 pub const MAX_TAG_CHARS: usize = 40;
 pub const MAX_PATHS: usize = 32;
@@ -55,18 +56,27 @@ pub fn check_write(mut n: NewMemory) -> Result<NewMemory, String> {
         return Err(format!("the title is longer than {MAX_TITLE_CHARS} characters: keep it to one line"));
     }
     n.body = n.body.trim().to_string();
-    let max_body = match n.tier {
-        MemoryTier::Searchable => MAX_BODY_CHARS,
-        MemoryTier::Unindexed => MAX_UNINDEXED_BODY_CHARS,
-    };
-    if n.body.chars().count() > max_body {
-        return Err(match n.tier {
-            MemoryTier::Searchable => format!(
-                "the body is longer than {MAX_BODY_CHARS} characters: searchable records are short (a decision, a constraint, a one-line summary). Put the details in a message and link to it, or write it to the unindexed tier"
-            ),
-            MemoryTier::Unindexed => format!("the body is longer than {MAX_UNINDEXED_BODY_CHARS} characters"),
-        });
+    if n.body.chars().count() > MAX_BODY_CHARS {
+        return Err(format!(
+            "the body is longer than {MAX_BODY_CHARS} characters: memory records are short (a decision, a constraint, a one-line summary). Put the details in a message and point at it with `messages`"
+        ));
     }
+    let mut messages = Vec::with_capacity(n.messages.len());
+    for m in &n.messages {
+        if !messages.contains(m) {
+            messages.push(*m);
+        }
+    }
+    if messages.len() > MAX_MESSAGES {
+        return Err(format!("at most {MAX_MESSAGES} messages"));
+    }
+    if n.tier == MemoryTier::Unindexed && messages.is_empty() {
+        return Err(
+            "an unindexed record points at room messages: list their ids in `messages` (it holds no text of its own beyond a short note)"
+                .into(),
+        );
+    }
+    n.messages = messages;
     let mut tags: Vec<String> = Vec::new();
     for t in &n.tags {
         let t = t.trim().trim_start_matches('#').to_lowercase();
@@ -121,8 +131,10 @@ mod tests {
         assert!(check_write(NewMemory { title: " ".into(), ..Default::default() }).is_err());
         let long = "x".repeat(MAX_BODY_CHARS + 1);
         assert!(check_write(NewMemory { title: "t".into(), body: long.clone(), ..Default::default() }).is_err());
-        assert!(
-            check_write(NewMemory { title: "t".into(), body: long, tier: MemoryTier::Unindexed, ..Default::default() }).is_ok()
-        );
+        let m = mlc_protocol::MessageId::new();
+        let unindexed = |messages| NewMemory { title: "t".into(), tier: MemoryTier::Unindexed, messages, ..Default::default() };
+        assert!(check_write(unindexed(vec![])).unwrap_err().contains("messages"), "unindexed = message references");
+        assert_eq!(check_write(unindexed(vec![m, m])).unwrap().messages, [m]);
+        assert!(check_write(NewMemory { body: long, ..unindexed(vec![m]) }).is_err(), "no transcript copies");
     }
 }

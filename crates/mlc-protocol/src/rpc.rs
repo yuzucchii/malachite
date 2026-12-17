@@ -131,8 +131,12 @@ pub enum Request {
     MemoryGet { id: MemoryId },
     /// Write a record as the human (no review needed). Answers [`Response::MemoryRecord`].
     MemoryWrite { record: NewMemory },
-    /// Accept an agent-written record (clears `needs_review`). Answers [`Response::MemoryRecord`].
-    MemoryReview { id: MemoryId },
+    /// The review queue of `category` plus the global tier (`None` = the global
+    /// tier only): agent-written searchable records not yet accepted. First
+    /// accepts `accept` (clears `needs_review`) and rejects `reject` (deletes
+    /// them; only records still awaiting review can be rejected). Answers
+    /// [`Response::MemoryRecords`] with what is still waiting, oldest first.
+    MemoryReview { category: Option<CategoryId>, accept: Vec<MemoryId>, reject: Vec<MemoryId> },
     /// Propose alias-map entries from decision titles and change messages of
     /// `category` (or every project). Writes `memory/aliases.proposed.toml`
     /// for the user to merge; never touches `aliases.toml`. Answers
@@ -190,6 +194,7 @@ pub enum Response {
     /// `path` of the written proposal and how many entries it proposes.
     MemoryAliasProposal { path: PathBuf, entries: u32 },
     MemoryIds(Vec<MemoryId>),
+    MemoryRecords(Vec<MemoryRecord>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

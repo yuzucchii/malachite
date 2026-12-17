@@ -37,6 +37,7 @@ fn record_row(r: &Row<'_>) -> rusqlite::Result<MemoryRecord> {
         pins: Vec::new(),
         derived_from: Vec::new(),
         depends_on: Vec::new(),
+        messages: Vec::new(),
     })
 }
 
@@ -74,6 +75,18 @@ fn attach(c: &Connection, records: &mut [MemoryRecord], filter: &str, args: &[&d
                 DEPENDS_ON => records[i].depends_on.push(dst),
                 _ => {}
             }
+        }
+    }
+    let sql = format!(
+        "SELECT m.record, m.message FROM memory_messages m JOIN memory_records r ON r.id = m.record
+         WHERE {filter} ORDER BY m.record, m.pos"
+    );
+    let mut st = c.prepare_cached(&sql)?;
+    let mut rows = st.query(args)?;
+    while let Some(row) = rows.next()? {
+        let id: MemoryId = codec::id(row, 0)?;
+        if let Some(&i) = at.get(&id) {
+            records[i].messages.push(codec::id(row, 1)?);
         }
     }
     Ok(())
@@ -127,6 +140,10 @@ impl Store {
             for (pos, (dst, kind)) in links.enumerate() {
                 edge.execute(params![m.id.to_string(), dst.to_string(), kind, pos as i64])?;
             }
+            let mut msg = c.prepare_cached("INSERT OR IGNORE INTO memory_messages (record, pos, message) VALUES (?1, ?2, ?3)")?;
+            for (pos, id) in m.messages.iter().enumerate() {
+                msg.execute(params![m.id.to_string(), pos as i64, id.to_string()])?;
+            }
             Ok(())
         })
     }
@@ -149,6 +166,24 @@ impl Store {
                 .query_map(params![cat, tier], record_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             attach(c, &mut recs, filter, &[&cat, &tier])?;
+            Ok(recs)
+        })
+    }
+
+    /// Records awaiting review in `category` plus the global tier
+    /// (`None` = the global tier only), oldest first, with pins and links.
+    pub fn memory_needs_review(&self, category: Option<CategoryId>) -> Result<Vec<MemoryRecord>> {
+        let cat = category.map(|c| c.to_string());
+        let filter = "(r.category IS NULL OR r.category = ?1) AND r.needs_review = 1";
+        self.read(|c| {
+            let mut recs = c
+                .prepare_cached(&format!(
+                    "SELECT {} FROM memory_records r WHERE {filter} ORDER BY r.created_ms, r.id",
+                    COLS.split(", ").map(|col| format!("r.{col}")).collect::<Vec<_>>().join(", ")
+                ))?
+                .query_map(params![cat], record_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            attach(c, &mut recs, filter, &[&cat])?;
             Ok(recs)
         })
     }
