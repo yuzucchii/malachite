@@ -27,6 +27,8 @@ struct World {
     perm: std::sync::Mutex<Option<PermissionRequest>>,
     memory_id: MemoryId,
     merges: std::sync::Mutex<Vec<PendingMerge>>,
+    // C3: the fake sub-zero schedule list behind mlcd's proxy.
+    schedules: std::sync::Mutex<Vec<mlc_protocol::schedule::Schedule>>,
 }
 
 fn world() -> World {
@@ -96,6 +98,7 @@ fn world() -> World {
     }];
     World {
         merges: std::sync::Mutex::new(vec![fake_merge(&agent)]),
+        schedules: std::sync::Mutex::new(vec![]),
         cat,
         general,
         tasks,
@@ -496,6 +499,8 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
             | Request::ShowVersion { .. }
             | Request::FinishMerge { .. }
             | Request::AbortMerge { .. }) => fake_merge_answer(&w, req),
+            // C3 schedules.
+            Request::Subzero { request } if fake_is_schedule(&request) => fake_schedule_answer(&w, request).map(Response::Subzero),
             other => Err(RpcError::bad_request(format!(
                 "fake mlcd does not handle {other:?}"
             ))),
@@ -504,6 +509,64 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
         for e in after {
             ev(&mut wr, subscribed, e).await;
         }
+    }
+}
+
+// ───────────────────────── C3: fake schedules ─────────────────────────
+
+fn fake_is_schedule(r: &SzRequest) -> bool {
+    matches!(
+        r,
+        SzRequest::ScheduleAdd { .. }
+            | SzRequest::ScheduleList
+            | SzRequest::ScheduleRemove { .. }
+            | SzRequest::SchedulePause { .. }
+            | SzRequest::ScheduleResume { .. }
+    )
+}
+
+/// sub-zero's schedule answers, in memory (no runs).
+fn fake_schedule_answer(w: &World, req: SzRequest) -> Result<SzResponse, RpcError> {
+    use mlc_protocol::schedule::*;
+    let mut list = w.schedules.lock().unwrap();
+    let find = |list: &mut Vec<Schedule>, id: ScheduleId| -> Result<usize, RpcError> {
+        list.iter().position(|s| s.id == id).ok_or_else(|| RpcError::not_found(format!("schedule {id} not found")))
+    };
+    match req {
+        SzRequest::ScheduleAdd { schedule: new } => {
+            new.validate().map_err(|e| RpcError::bad_request(format!("invalid schedule: {e}")))?;
+            if let Some(s) = list.iter().find(|s| s.same_job(&new)) {
+                return Err(RpcError::new(ErrorCode::Conflict, format!("schedule {} already runs this command", s.id)));
+            }
+            let s = Schedule {
+                id: ScheduleId(list.iter().map(|s| s.id.0).max().unwrap_or(0) + 1),
+                cron: new.cron,
+                command: new.command,
+                target: new.target,
+                label: new.label,
+                enabled: true,
+                created_ms: now_ms(),
+                last_run_ms: Some(now_ms() - 120_000),
+                last_status: Some(RunStatus { exit_code: Some(2), signal: None, duration_ms: 1500, ok: false, error: None }),
+                next_run_ms: Some(now_ms() + 60_000),
+            };
+            list.push(s.clone());
+            Ok(SzResponse::Schedule(s))
+        }
+        SzRequest::ScheduleList => Ok(SzResponse::Schedules(list.clone())),
+        SzRequest::ScheduleRemove { id } => {
+            let i = find(&mut list, id)?;
+            list.remove(i);
+            Ok(SzResponse::Ok)
+        }
+        SzRequest::SchedulePause { id } | SzRequest::ScheduleResume { id } => {
+            let i = find(&mut list, id)?;
+            let on = matches!(req, SzRequest::ScheduleResume { .. });
+            list[i].enabled = on;
+            list[i].next_run_ms = on.then(|| now_ms() + 60_000);
+            Ok(SzResponse::Schedule(list[i].clone()))
+        }
+        other => Err(RpcError::bad_request(format!("fake sub-zero does not handle {other:?}"))),
     }
 }
 
@@ -1892,4 +1955,60 @@ async fn memory_commands() {
         o.stdout,
         "2 proposed aliases in /data/memory/aliases.proposed.toml\nNothing is used until you copy entries into aliases.toml next to it.\n"
     );
+}
+
+// ───────────────────────────── C3: schedules ─────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schedule_commands() {
+    use mlc_protocol::schedule::*;
+    let dir = tempfile::tempdir().unwrap();
+    let (sock, w) = start_fake(dir.path()).await;
+
+    let o = mlc(dir.path(), &sock, &["schedule", "list"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.starts_with("No schedules."), "{}", o.stdout);
+
+    // A channel target by address, an agent by @name, none.
+    let o = mlc(dir.path(), &sock, &["schedule", "add", "0 9 * * 1-5", "cargo test", "--to", "demo/#general", "--label", "tests"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.starts_with("1  0 9 * * 1-5  tests  → demo/#general\n    $ cargo test\n    next "), "{}", o.stdout);
+    assert!(o.stdout.contains("last: exit 2, 1.5 s, 2m ago"), "{}", o.stdout);
+    let o = mlc(dir.path(), &sock, &["--json", "schedule", "add", "*/5 * * * *", "uptime", "--to", "@coder"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let s: Schedule = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(s.target, ScheduleTarget::Agent { agent: AgentRef::Id { id: w.agent.id } });
+    assert_eq!(s.label, "uptime");
+    let o = mlc(dir.path(), &sock, &["schedule", "add", "@hourly", "date"]).await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(o.stderr.contains("invalid schedule"), "{}", o.stderr);
+    let o = mlc(dir.path(), &sock, &["schedule", "add", "0 * * * *", "date"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("→ #schedules"), "{}", o.stdout);
+    let o = mlc(dir.path(), &sock, &["schedule", "add", "0  *  * * *", "date"]).await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(o.stderr.contains("already runs this command"), "{}", o.stderr);
+    let o = mlc(dir.path(), &sock, &["schedule", "add", "0 * * * *", "date", "--to", "demo/#nope"]).await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+
+    let o = mlc(dir.path(), &sock, &["schedule", "ls"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("2  */5 * * * *  uptime  → @coder\n"), "{}", o.stdout);
+    assert!(o.stdout.contains("3  0 * * * *  date  → #schedules\n"), "{}", o.stdout);
+
+    let o = mlc(dir.path(), &sock, &["schedule", "pause", "#2"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("→ @coder  paused\n") && o.stdout.contains("not running"), "{}", o.stdout);
+    let o = mlc(dir.path(), &sock, &["schedule", "resume", "2"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(!o.stdout.contains("paused") && o.stdout.contains("next "), "{}", o.stdout);
+    let o = mlc(dir.path(), &sock, &["schedule", "rm", "1"]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, "removed schedule 1\n"), "{}", o.stderr);
+    let o = mlc(dir.path(), &sock, &["schedule", "remove", "1"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("schedule 1 not found"), "{}", o.stderr);
+    let o = mlc(dir.path(), &sock, &["schedule", "pause", "one"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("not a schedule number"), "{}", o.stderr);
+    assert_eq!(w.schedules.lock().unwrap().len(), 2);
 }

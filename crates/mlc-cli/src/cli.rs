@@ -186,6 +186,12 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: crate::memory::MemoryCmd,
     },
+    // C3 schedules (docs/specs/agentic-ui.md Part 4).
+    /// Run shell commands on a timetable and post what they print to a channel or agent.
+    Schedule {
+        #[command(subcommand)]
+        cmd: crate::schedule::ScheduleCmd,
+    },
     /// MCP stdio server for a Claude Code agent (spawned by `claude` for mlcd). Ends on
     /// stdin EOF, when its parent process exits, or when the mlcd connection closes.
     Mcp {
