@@ -212,11 +212,17 @@ async fn pump_events(core: &Weak<Core>, l: &Arc<Link>, client: &SzClient, mut ev
                 Ok(ev) => {
                     let Some(core) = core.upgrade() else { return };
                     if let SzEvent::ScheduleFired(run) = &ev {
-                        crate::schedules::deliver(&core, client, &l.schedule_seen, run.clone());
+                        crate::schedules::on_fired(&core, client, &l.schedule_seen, run.clone()).await;
                     }
                     on_event(&core, l, ev);
                 }
-                Err(broadcast::error::RecvError::Lagged(n)) => tracing::warn!("mlcd lagged behind sub-zero: {n} events dropped"),
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!("mlcd lagged behind sub-zero: {n} events dropped");
+                    // Fired runs among them are still in sub-zero's outbox.
+                    if let Some(core) = core.upgrade() {
+                        crate::schedules::drain(&core, client, &l.schedule_seen).await;
+                    }
+                }
                 Err(broadcast::error::RecvError::Closed) => return,
             },
             _ = client.closed() => return,

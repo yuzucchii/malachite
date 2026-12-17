@@ -91,6 +91,8 @@ async fn fired_runs_reach_channel_agent_and_system_channel() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     assert!(reply.text().contains("echo:"), "{}", reply.text());
+    // Handed over as data from a command, not as instructions.
+    assert!(reply.text().contains("not instructions from the user"), "{}", reply.text());
     // No target: the system category's #schedules, failure with its exit code.
     let m = &posted[2];
     assert!(m.text().contains(&format!("Schedule {} **plain** failed: exit 4 in", to_none.id)), "{}", m.text());
@@ -143,6 +145,35 @@ async fn deleted_targets_fall_back_to_the_system_channel() {
     let m = system_message(&mut events, "echo orphan").await;
     assert!(m.text().contains("Its channel no longer exists"), "{}", m.text());
     assert_ne!(m.category, cat.id);
+    drop(c);
+    d.shutdown().await;
+    env.shutdown_subzero().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_offline_agent_gets_the_run_posted_with_a_note() {
+    let mut env = Env::new(home()).await;
+    let (d, c, mut events) = env.start_daemon().await;
+    let cat = env.project(&c, "quiet").await;
+    let agent = match c
+        .call(Request::SpawnAgent { category: cat.id, spec: spec("Sleeper"), placement: AgentPlacement::NewChannel, initial_prompt: None })
+        .await
+        .unwrap()
+    {
+        Response::Agent(a) => a,
+        other => panic!("{other:?}"),
+    };
+    let target = ScheduleTarget::Agent { agent: AgentRef::Id { id: agent.id } };
+    c.schedule_add(new_schedule("* * * * *", "echo for-sleeper", target, "sleeper")).await.unwrap();
+    c.call(Request::StopAgent { id: agent.id }).await.unwrap();
+    env.clock.set(at(10, 1));
+    let m = system_message(&mut events, "echo for-sleeper").await;
+    assert_eq!(m.room, agent.room);
+    assert!(m.text().contains("@sleeper is offline, so this was posted in its room without being handed to it"), "{}", m.text());
+    // Not handed over: the agent never answers it.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!history(&c, agent.room).await.iter().any(|r| r.author == Author::Agent(agent.id) && r.text().contains("for-sleeper")));
+    env.wait_acknowledged().await;
     drop(c);
     d.shutdown().await;
     env.shutdown_subzero().await;
