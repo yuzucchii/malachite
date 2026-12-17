@@ -62,9 +62,23 @@ impl MessageWriter {
 
     pub fn replace(&mut self, index: usize, part: Part) { self.delta(PartDelta::Replace { index, part }); }
 
+    fn drop_reasoning(&mut self) {
+        let reasoning: Vec<usize> =
+            self.msg.parts.iter().enumerate().filter(|(_, p)| matches!(p, Part::Reasoning { .. })).map(|(i, _)| i).collect();
+        for index in reasoning {
+            self.replace(index, Part::Text { text: String::new() });
+        }
+    }
+
+    /// Finish the message. Reasoning is streamed to the UI but never kept:
+    /// every `Part::Reasoning` is first replaced by an empty text part (the
+    /// protocol has no "remove part" delta; empty text renders as nothing
+    /// and keeps the indices of later parts stable), so neither the daemon's
+    /// persisted copy nor any client keeps it past the end of the turn.
     pub fn finish(&mut self, status: MessageStatus) {
         if self.finished { return; }
         self.finished = true;
+        self.drop_reasoning();
         self.msg.status = status.clone();
         self.env.emit(Event::MessageFinished { id: self.msg.id, category: self.msg.category, room: self.msg.room, status });
     }

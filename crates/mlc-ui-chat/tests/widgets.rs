@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{Entity, IntoElement as _, TestAppContext, VisualTestContext, point, px, size};
+use gpui::{AppContext as _, Entity, IntoElement as _, TestAppContext, VisualTestContext, point, px, size};
 use mlc_protocol::*;
 use mlc_ui_chat::model::{RowKind, StatusRow};
 use mlc_ui_chat::{ChatTab, ChatWidget, DiffWidget, SymbolSearchWidget};
@@ -13,11 +13,17 @@ use mlc_ui_state::{AppStore, LoadState, MockOptions, MockSource};
 use mlc_ui_workspace::{Widget, WidgetRegistry};
 use serde_json::Value;
 
-fn setup(cx: &mut TestAppContext) -> Entity<AppStore> {
-    let dir = tempfile::tempdir().unwrap();
+/// Point `MLC_HOME` at a fixed dir under cargo's per-target temp dir (the
+/// mock source never writes there): nothing leaks into the real data dir and
+/// no per-test temp dir is left behind.
+fn set_test_home() {
+    let home = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("mlc-ui-chat-home");
     // SAFETY: tests in this binary all set the same value.
-    unsafe { std::env::set_var("MLC_HOME", dir.path()) };
-    std::mem::forget(dir);
+    unsafe { std::env::set_var("MLC_HOME", home) };
+}
+
+fn setup(cx: &mut TestAppContext) -> Entity<AppStore> {
+    set_test_home();
     let src = MockSource::with_options(MockOptions { word_delay: Duration::ZERO, seed_demo: true, permission_every: 0 });
     let store = cx.update(|cx| {
         mlc_ui_theme::init(cx);
@@ -161,10 +167,7 @@ fn symbol_search_returns_hits(cx: &mut TestAppContext) {
 /// still gets a card in the chat of the agent's room.
 #[gpui::test]
 fn loose_permission_requests_get_a_card(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    // SAFETY: tests in this binary all set the same value.
-    unsafe { std::env::set_var("MLC_HOME", dir.path()) };
-    std::mem::forget(dir);
+    set_test_home();
     let src = MockSource::with_options(MockOptions { word_delay: Duration::ZERO, seed_demo: true, permission_every: 0 });
     let store = cx.update(|cx| {
         mlc_ui_theme::init(cx);
@@ -269,4 +272,156 @@ fn send_while_disconnected_keeps_text_and_sends_nothing(cx: &mut TestAppContext)
     assert_eq!(src.sends.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert!(chat.read_with(vcx, |c, _| c.error().is_some_and(|e| e.contains("Not connected"))));
     draw(vcx, &chat);
+}
+
+fn setup_with_source(cx: &mut TestAppContext) -> (Entity<AppStore>, MockSource) {
+    set_test_home();
+    let src = MockSource::with_options(MockOptions { word_delay: Duration::ZERO, seed_demo: true, permission_every: 0 });
+    let store = cx.update(|cx| {
+        mlc_ui_theme::init(cx);
+        mlc_ui_kit::init(cx);
+        mlc_ui_workspace::init(cx);
+        let store = AppStore::init(Arc::new(src.clone()), cx);
+        mlc_ui_chat::register(cx);
+        store
+    });
+    pump(cx, &store, |s| !s.categories.is_empty() && !s.agents.is_empty());
+    (store, src)
+}
+
+/// Two text rooms of the first category (neither selected).
+fn two_rooms(store: &Entity<AppStore>, cx: &mut TestAppContext) -> (Room, Room) {
+    store.read_with(cx, |s, _| {
+        let cat = s.categories[0].id;
+        let mut rooms = s.channels_of(cat).iter().filter(|c| c.kind == ChannelKind::Text).map(|c| Room::channel(c.id));
+        (rooms.next().unwrap(), rooms.next().unwrap())
+    })
+}
+
+/// A chat widget keeps its room's history in the store exactly as long as
+/// it shows it: re-pinning or dropping the widget evicts the room.
+#[gpui::test]
+fn chat_widget_holds_its_room_while_alive(cx: &mut TestAppContext) {
+    let store = setup(cx);
+    let (a, b) = two_rooms(&store, cx);
+    let (chat, vcx) = cx.add_window_view(|window, cx| ChatWidget::for_room(a, window, cx));
+    pump(vcx, &store, |s| s.history(a).is_some_and(|h| h.load == LoadState::Loaded));
+    store.read_with(vcx, |s, _| {
+        assert_eq!(s.watchers(a), 1);
+        assert!(!s.messages(a).is_empty());
+    });
+
+    chat.update(vcx, |c, cx| c.set_pinned_room(Some(b), cx));
+    pump(vcx, &store, |s| s.history(b).is_some_and(|h| h.load == LoadState::Loaded));
+    store.read_with(vcx, |s, _| {
+        assert_eq!(s.watchers(a), 0);
+        assert!(s.history(a).is_none(), "previous room evicted");
+        assert!(s.room_preview(a).is_some(), "metadata kept");
+        assert_eq!(s.watchers(b), 1);
+    });
+    assert!(chat.read_with(vcx, |c, _| c.rows().len() > 2));
+
+    // A second widget on `a` (e.g. a pinned tab the dock recreated) and then
+    // dropped (the dock dropping a hidden tab): `a` is fetched, then freed.
+    let second = vcx.update(|window, cx| cx.new(|cx| ChatWidget::for_room(a, window, cx)));
+    pump(vcx, &store, |s| s.history(a).is_some_and(|h| h.load == LoadState::Loaded));
+    drop(second);
+    // Entities are released when effects flush (on the next update).
+    vcx.update(|_, _| {});
+    vcx.run_until_parked();
+    store.read_with(vcx, |s, _| {
+        assert_eq!(s.watchers(a), 0);
+        assert!(s.history(a).is_none());
+        assert!(s.history(b).is_some(), "the live widget's room stays");
+    });
+    draw(vcx, &chat);
+}
+
+/// The chat re-renders only when its room's history or the navigation
+/// metadata changes, not for other rooms' streams, commits or sub-zero.
+#[gpui::test]
+fn chat_widget_ignores_unrelated_store_changes(cx: &mut TestAppContext) {
+    let (store, src) = setup_with_source(cx);
+    let (a, b) = two_rooms(&store, cx);
+    let (chat, vcx) = cx.add_window_view(|window, cx| ChatWidget::for_room(a, window, cx));
+    // Something else displays room `b`.
+    let watch_b = store.update(vcx, |s, cx| s.watch_room(b, cx));
+    pump(vcx, &store, |s| [a, b].iter().all(|r| s.history(*r).is_some_and(|h| h.load == LoadState::Loaded)));
+    let cat = store.read_with(vcx, |s, _| s.categories[0].id);
+    let live = Message {
+        id: MessageId::new(),
+        category: cat,
+        room: b,
+        author: Author::System,
+        created_ms: now_ms(),
+        parts: vec![],
+        status: MessageStatus::Streaming,
+    };
+    src.emit(Event::MessageCreated(live.clone()));
+    vcx.run_until_parked();
+
+    let notified = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let n = notified.clone();
+    let _sub = vcx.update(|_, cx| cx.observe(&chat, move |_, _| n.set(n.get() + 1)));
+    let rev = store.read_with(vcx, |s, _| s.revision);
+    for i in 0..20 {
+        src.emit(Event::MessageDelta { id: live.id, category: cat, room: b, delta: PartDelta::Reasoning { index: 0, text: format!("r{i} ") } });
+    }
+    src.emit(Event::Committed {
+        category: cat,
+        changeset: ChangesetInfo {
+            id: ChangesetId::from_hex(&"cd".repeat(32)).unwrap(),
+            parents: vec![],
+            author: Author::Human,
+            branch: "main".into(),
+            message: "unrelated".into(),
+            created_ms: 1,
+            files_changed: 1,
+        },
+    });
+    vcx.run_until_parked();
+    assert!(store.read_with(vcx, |s, _| s.revision) > rev, "the store did change");
+    assert_eq!(notified.get(), 0, "the chat of room a was not re-rendered");
+
+    // Room b streams reasoning live; it is dropped when the turn ends.
+    assert!(store.read_with(vcx, |s, _| matches!(s.message(b, live.id).unwrap().parts.first(), Some(Part::Reasoning { .. }))));
+    src.emit(Event::MessageFinished { id: live.id, category: cat, room: b, status: MessageStatus::Complete });
+    vcx.run_until_parked();
+    assert!(store.read_with(vcx, |s, _| s.message(b, live.id).unwrap().parts.is_empty()));
+
+    // Something the chat shows (its agent) changed: re-rendered.
+    let agent = store.read_with(vcx, |s, _| s.agent_in_room(a).cloned());
+    if let Some(mut agent) = agent {
+        notified.set(0);
+        agent.input_tokens += 1000;
+        src.emit(Event::AgentUpserted(agent));
+        vcx.run_until_parked();
+        assert!(notified.get() > 0);
+    }
+    drop(watch_b);
+    draw(vcx, &chat);
+}
+
+/// `save_state` carries what the dock needs to recreate a dropped chat.
+#[gpui::test]
+fn chat_widget_state_round_trips(cx: &mut TestAppContext) {
+    let store = setup(cx);
+    let (a, _) = two_rooms(&store, cx);
+    let (chat, vcx) = cx.add_window_view(|window, cx| ChatWidget::for_room(a, window, cx));
+    vcx.run_until_parked();
+    chat.update(vcx, |c, cx| {
+        c.set_tab(ChatTab::Trajectory, cx);
+        c.composer().update(cx, |t, cx| t.set_text("half-written prompt", cx));
+    });
+    let state = chat.read_with(vcx, |c, cx| c.save_state(cx));
+    assert_eq!(state["tab"], "trajectory");
+    assert_eq!(state["draft"], "half-written prompt");
+    drop(chat);
+    let again = vcx.update(|window, cx| cx.new(|cx| ChatWidget::new(state.clone(), window, cx)));
+    again.read_with(vcx, |c, cx| {
+        assert_eq!(c.room(), Some(a));
+        assert_eq!(c.tab(), ChatTab::Trajectory);
+        assert_eq!(c.composer().read(cx).text(), "half-written prompt");
+        assert_eq!(c.save_state(cx), state);
+    });
 }

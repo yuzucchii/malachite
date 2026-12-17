@@ -1,6 +1,7 @@
 //! [`ChatWidget`]: header, virtualized timeline / trajectory and composer for one room.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -13,7 +14,7 @@ use mlc_ui_kit::{
     Button, ButtonSize, Chip, IconButton, InputEvent, Label, LabelColor, MarkdownDoc, StatusDot, DotStatus, Tabs, TextArea, TextInput,
     icons,
 };
-use mlc_ui_state::{AppStore, LoadState, StoreState};
+use mlc_ui_state::{AppStore, LoadState, RoomInterest, StoreState};
 use mlc_ui_theme::ActiveTheme;
 use mlc_ui_workspace::Widget;
 use serde_json::{Value, json};
@@ -31,19 +32,32 @@ pub enum ChatTab {
 
 /// Chat view of one room. Follows `AppStore::selected_room` unless created
 /// with a pinned room (`{"room": Room}` state or [`ChatWidget::for_room`]).
+///
+/// It holds a [`RoomInterest`] for the room it shows, so the room's history
+/// stays in the store exactly as long as the widget exists (the dock drops
+/// hidden widgets and recreates them from [`Widget::save_state`]).
 pub struct ChatWidget {
     store: Entity<AppStore>,
     pinned: Option<Room>,
     room: Option<Room>,
+    /// Keeps `room`'s history loaded while this widget lives.
+    interest: Option<RoomInterest>,
     tab: ChatTab,
     rows: Vec<Row>,
     trajectory: Vec<TrajectoryEntry>,
     list: ListState,
     traj_list: ListState,
-    synced_revision: Option<u64>,
-    md_cache: HashMap<(MessageId, usize), (usize, Arc<MarkdownDoc>)>,
+    /// `RoomHistory::revision` the rows were built from (`None` = not built).
+    synced_room_rev: Option<Option<u64>>,
+    /// `StoreState::meta_revision` last rendered (header, agent, permissions).
+    synced_meta: Option<u64>,
+    /// Markdown per text part, validated by the text's (length, hash).
+    md_cache: HashMap<(MessageId, usize), (TextKey, Arc<MarkdownDoc>)>,
     /// Parts whose collapsible (reasoning / tool) is expanded.
     open_parts: HashSet<(MessageId, usize)>,
+    /// Reasoning part indices of streaming messages: the store drops them
+    /// when the message finishes, so `open_parts` is re-indexed then.
+    streaming_reasoning: HashMap<MessageId, Vec<usize>>,
     /// Permission requests with a resolution in flight.
     resolving: HashSet<PermissionId>,
     composer: Entity<TextInput>,
@@ -53,10 +67,22 @@ pub struct ChatWidget {
 }
 
 impl ChatWidget {
-    /// Build from saved state: `{"room": Room}` pins the widget to a room;
-    /// `null` follows the store's selected room.
+    /// Build from saved state: `{"room": Room}` pins the widget to a room
+    /// (absent / `null` follows the store's selected room); `"tab":
+    /// "trajectory"` and `"draft"` (unsent composer text) are restored too.
     pub fn new(state: Value, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::build(crate::parse_room(&state), window, cx)
+        let mut this = Self::build(crate::parse_room(&state), window, cx);
+        if state.get("tab").and_then(Value::as_str) == Some("trajectory") {
+            this.tab = ChatTab::Trajectory;
+        }
+        if let Some(draft) = state.get("draft").and_then(Value::as_str).filter(|d| !d.is_empty()) {
+            let draft = draft.to_string();
+            this.composer.update(cx, |c, cx| {
+                c.set_text(draft, cx);
+                c.move_cursor_to_end(cx);
+            });
+        }
+        this
     }
 
     /// A chat widget pinned to `room`.
@@ -68,10 +94,13 @@ impl ChatWidget {
         let store = AppStore::global(cx);
         let composer = cx.new(|cx| TextArea::multi_line(cx).placeholder("Message…").rows(1, 10));
         let mut subs = Vec::new();
+        // Re-render only when what this widget shows changed: its room's
+        // history or the navigation metadata (title, agent, permissions,
+        // connection). Other rooms' streams and sub-zero updates are skipped.
         subs.push(cx.observe(&store, |this, _, cx| {
-            this.sync(cx);
-            // Header / busy state may change without a row change.
-            cx.notify();
+            if this.sync(cx) {
+                cx.notify();
+            }
         }));
         subs.push(cx.subscribe(&composer, |this, _input, ev: &InputEvent, cx| {
             if let InputEvent::Submit(text) = ev {
@@ -93,14 +122,17 @@ impl ChatWidget {
             store,
             pinned,
             room: None,
+            interest: None,
             tab: ChatTab::Chat,
             rows: Vec::new(),
             trajectory: Vec::new(),
             list,
             traj_list,
-            synced_revision: None,
+            synced_room_rev: None,
+            synced_meta: None,
             md_cache: HashMap::new(),
             open_parts: HashSet::new(),
+            streaming_reasoning: HashMap::new(),
             resolving: HashSet::new(),
             composer,
             error: None,
@@ -117,15 +149,18 @@ impl ChatWidget {
     pub fn tab(&self) -> ChatTab { self.tab }
 
     pub fn set_tab(&mut self, tab: ChatTab, cx: &mut Context<Self>) {
-        self.tab = tab;
-        cx.notify();
+        if self.tab != tab {
+            self.tab = tab;
+            cx.notify();
+        }
     }
 
     /// Pin to a room (`None` = follow the selected room again).
     pub fn set_pinned_room(&mut self, room: Option<Room>, cx: &mut Context<Self>) {
         self.pinned = room;
-        self.sync(cx);
-        cx.notify();
+        if self.sync(cx) {
+            cx.notify();
+        }
     }
 
     pub fn composer(&self) -> &Entity<TextInput> { &self.composer }
@@ -143,7 +178,10 @@ impl ChatWidget {
     pub fn is_streaming(&self, cx: &App) -> bool { self.is_busy(cx) }
 
     /// Pull the room's messages from the store and update rows / list state.
-    fn sync(&mut self, cx: &mut Context<Self>) {
+    /// Returns whether anything this widget renders changed (the caller
+    /// notifies); a no-op when neither the room's history nor the
+    /// navigation metadata changed.
+    fn sync(&mut self, cx: &mut Context<Self>) -> bool {
         let room = {
             let s = self.store.read(cx);
             self.pinned.or(s.selected_room)
@@ -153,41 +191,51 @@ impl ChatWidget {
             self.room = room;
             self.md_cache.clear();
             self.open_parts.clear();
+            self.streaming_reasoning.clear();
             self.resolving.clear();
             self.error = None;
-            self.synced_revision = None;
+            self.synced_room_rev = None;
             let disabled = room.is_none();
             self.composer.update(cx, |c, cx| c.set_disabled(disabled, cx));
-            if let Some(r) = room {
-                self.store.update(cx, |s, cx| s.ensure_history(r, cx));
-            }
+            // Watch the new room first, then release the old one (evicted
+            // unless something else shows it).
+            let interest = room.map(|r| self.store.update(cx, |s, cx| s.watch_room(r, cx)));
+            self.interest = interest;
         }
-        let placeholder = match room {
-            Some(r) => format!("Message {}", self.store.read(cx).room_title(r)),
-            None => "Select a channel to chat".to_string(),
+        let (meta, room_rev) = {
+            let s = self.store.read(cx);
+            (s.meta_revision, room.and_then(|r| s.history(r)).map(|h| h.revision))
         };
-        if placeholder != self.placeholder {
-            self.placeholder = placeholder.clone();
-            self.composer.update(cx, |c, cx| c.set_placeholder(placeholder, cx));
+        let meta_changed = self.synced_meta != Some(meta);
+        self.synced_meta = Some(meta);
+        if meta_changed {
+            let placeholder = match room {
+                Some(r) => format!("Message {}", self.store.read(cx).room_title(r)),
+                None => "Select a channel to chat".to_string(),
+            };
+            if placeholder != self.placeholder {
+                self.placeholder = placeholder.clone();
+                self.composer.update(cx, |c, cx| c.set_placeholder(placeholder, cx));
+            }
+            // Drop resolutions that the store already reflects.
+            let s = self.store.read(cx);
+            self.resolving.retain(|id| s.permissions.contains_key(id));
         }
-        let revision = self.store.read(cx).revision;
-        if !room_changed && self.synced_revision == Some(revision) {
-            return;
+        if !room_changed && self.synced_room_rev == Some(room_rev) {
+            return meta_changed;
         }
-        self.synced_revision = Some(revision);
+        self.synced_room_rev = Some(room_rev);
 
         let s = self.store.read(cx);
         let (new_rows, trajectory) = match room {
             Some(r) => {
                 let msgs = s.messages(r);
+                self.reindex_finished_parts(msgs);
                 let top = s.history(r).filter(|h| h.load == LoadState::Loaded && !msgs.is_empty()).map(|h| (h.has_more, h.loading_older));
                 (model::build_rows(msgs, top), model::extract_trajectory(msgs))
             }
             None => (Vec::new(), Vec::new()),
         };
-        // Drop resolutions that the store already reflects.
-        let still_pending: HashSet<PermissionId> = self.resolving.iter().copied().filter(|id| s.permissions.contains_key(id)).collect();
-        self.resolving = still_pending;
 
         if room_changed {
             self.list.reset(new_rows.len());
@@ -224,17 +272,54 @@ impl ChatWidget {
         }
         self.rows = new_rows;
         self.trajectory = trajectory;
-        cx.notify();
+        true
+    }
+
+    /// The store drops a message's reasoning parts when it finishes, which
+    /// shifts the indices of the parts after them: carry the expanded state
+    /// of those parts over.
+    fn reindex_finished_parts(&mut self, msgs: &[Message]) {
+        let mut streaming: HashMap<MessageId, Vec<usize>> = HashMap::new();
+        for m in msgs.iter().filter(|m| m.status == MessageStatus::Streaming) {
+            let ixs: Vec<usize> = m.parts.iter().enumerate().filter(|(_, p)| matches!(p, Part::Reasoning { .. })).map(|(i, _)| i).collect();
+            if !ixs.is_empty() {
+                streaming.insert(m.id, ixs);
+            }
+        }
+        let before = std::mem::replace(&mut self.streaming_reasoning, streaming);
+        for (id, removed) in before {
+            if self.streaming_reasoning.contains_key(&id) {
+                continue;
+            }
+            // Shift only when the parts were really removed. The daemon path
+            // blanks them in place (empty text at the same index, indices
+            // unchanged); the mock source removes them.
+            let stripped = msgs.iter().rev().find(|m| m.id == id).is_some_and(|m| {
+                let none_left = !m.parts.iter().any(|p| matches!(p, Part::Reasoning { .. }));
+                let blanked = removed.iter().all(|&i| matches!(m.parts.get(i), Some(Part::Text { text }) if text.is_empty()));
+                none_left && !blanked
+            });
+            if !stripped {
+                continue;
+            }
+            let open: Vec<usize> = self.open_parts.iter().filter(|k| k.0 == id).map(|k| k.1).collect();
+            self.open_parts.retain(|k| k.0 != id);
+            for ix in open.into_iter().filter(|ix| !removed.contains(ix)) {
+                let shift = removed.iter().filter(|&&r| r < ix).count();
+                self.open_parts.insert((id, ix - shift));
+            }
+        }
     }
 
     fn markdown(&mut self, msg: MessageId, part: usize, text: &str) -> Arc<MarkdownDoc> {
-        if let Some((len, doc)) = self.md_cache.get(&(msg, part))
-            && *len == text.len()
+        let key = text_key(text);
+        if let Some((k, doc)) = self.md_cache.get(&(msg, part))
+            && *k == key
         {
             return doc.clone();
         }
         let doc = Arc::new(MarkdownDoc::parse(text));
-        self.md_cache.insert((msg, part), (text.len(), doc.clone()));
+        self.md_cache.insert((msg, part), (key, doc.clone()));
         doc
     }
 
@@ -906,14 +991,34 @@ impl Widget for ChatWidget {
         })
     }
 
-    fn save_state(&self, _cx: &App) -> Value {
-        match self.pinned {
-            Some(room) => json!({ "room": room }),
-            None => Value::Null,
+    /// Everything needed to recreate the widget after the dock dropped it:
+    /// the pinned room, the Trajectory tab and an unsent draft. `null` for a
+    /// fresh widget following the selection.
+    fn save_state(&self, cx: &App) -> Value {
+        let mut state = serde_json::Map::new();
+        if let Some(room) = self.pinned {
+            state.insert("room".into(), json!(room));
         }
+        if self.tab == ChatTab::Trajectory {
+            state.insert("tab".into(), json!("trajectory"));
+        }
+        let draft = self.composer.read(cx).text();
+        if !draft.trim().is_empty() {
+            state.insert("draft".into(), json!(draft));
+        }
+        if state.is_empty() { Value::Null } else { Value::Object(state) }
     }
 
     fn focus_handle(&self, cx: &App) -> Option<FocusHandle> { Some(self.composer.focus_handle(cx)) }
+}
+
+/// Cache key of a markdown source: (length, hash).
+type TextKey = (usize, u64);
+
+fn text_key(text: &str) -> TextKey {
+    let mut h = DefaultHasher::new();
+    text.hash(&mut h);
+    (text.len(), h.finish())
 }
 
 /// Exposed for integrators that render rows outside the widget (tests, previews).

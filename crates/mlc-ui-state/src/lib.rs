@@ -14,6 +14,17 @@
 //!   daemon has no sub-zero). Actions: `sz_kill`, `sz_extend`, `sz_ack`,
 //!   `sz_promote`, `daemon_enable/disable/restart`, `ui_apply`, `ui_rollback`.
 //!   The store notifies observers only when the state really changed.
+//! * Resource discipline — a room's history is kept only while something
+//!   displays it: views hold a [`RoomInterest`] from
+//!   [`AppStore::watch_room`] (the selected room is kept too). When the last
+//!   guard drops, the messages are evicted; only [`RoomMeta`] (last
+//!   activity, preview), unread counts and agent infos stay. Reasoning parts
+//!   live only while their message streams.
+//! * Change detection — [`StoreState::revision`] (anything),
+//!   [`StoreState::meta_revision`] (navigation metadata, not message
+//!   content), [`RoomHistory::revision`] (one room's history) and
+//!   [`SubzeroState::revision`]. Views compare the ones they render before
+//!   calling `cx.notify()`.
 //!
 //! ```ignore
 //! let source: Arc<dyn DataSource> = if mock { Arc::new(MockSource::new()) } else { Arc::new(DaemonSource::start()?) };
@@ -32,10 +43,10 @@ pub use daemon::{DaemonOptions, DaemonSource, find_mlcd};
 pub use mock::{MockOptions, MockSource};
 pub use source::{BoxFuture, ConnectionState, DataSource, SourceEvent};
 pub use state::{
-    AttentionReason, EnforcementNotice, Followup, HISTORY_PAGE, LoadState, REFRESH_PAGE, RollbackNotice, RoomHistory, StoreState,
-    SubzeroLink, SubzeroState,
+    AttentionReason, EnforcementNotice, Followup, HISTORY_PAGE, LoadState, PREVIEW_CHARS, REFRESH_PAGE, RollbackNotice, RoomHistory,
+    RoomMeta, StoreState, SubzeroLink, SubzeroState,
 };
-pub use store::{AppStore, GlobalAppStore, StoreEvent};
+pub use store::{AppStore, GlobalAppStore, RoomInterest, StoreEvent};
 
 use std::sync::Arc;
 

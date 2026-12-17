@@ -178,8 +178,13 @@ impl AgentEnv for DaemonEnv {
     }
 
     async fn exec(&self, ctx: &AgentCtx, req: ExecRequest) -> Result<ExecOutput> {
+        if self.core.is_finished(ctx.agent) {
+            bail!("this agent finished its task; it can no longer run commands");
+        }
         let cfg = &self.core.cfg;
         let cwd = if req.cwd.as_os_str().is_empty() { ctx.workdir.clone() } else { req.cwd };
+        let mut extra_write_paths = self.extra_write_paths(ctx);
+        let build_env = build_env(&self.core, ctx, &mut extra_write_paths).await;
         let preq = mlc_policy::ExecRequest {
             command: req.command,
             cwd,
@@ -187,14 +192,14 @@ impl AgentEnv for DaemonEnv {
             allow_network: cfg.allow_network,
             timeout: req.timeout,
             max_output: cfg.exec_max_output,
-            extra_write_paths: self.extra_write_paths(ctx),
-            env: Vec::new(),
+            extra_write_paths,
+            env: build_env,
             sandboxed: cfg.sandbox,
             // The socket / auth dir / database this daemon actually uses (they
             // differ from the default paths with `mlcd --socket` or a custom data dir).
             deny_unix_sockets: vec![cfg.socket.clone()],
             secret_paths: vec![cfg.auth_dir(), cfg.db_path()],
-            state_dir: Some(cfg.data_dir.join("sandbox")),
+            state_dir: Some(cfg.sandbox_state_dir()),
         };
         let out = mlc_policy::exec(preq).await;
         self.core.touch_agent_index(ctx.agent);
@@ -273,6 +278,8 @@ impl AgentEnv for DaemonEnv {
         Ok(())
     }
 
+    async fn release_task(&self, ctx: &AgentCtx) -> Result<()> { self.core.release_task(ctx).map_err(rpc) }
+
     fn delegates(&self) -> Vec<String> { crate::delegate::available(&self.core) }
 
     async fn delegate(&self, ctx: &AgentCtx, req: mlc_agent::DelegateRequest) -> Result<mlc_agent::DelegateOutput> {
@@ -298,7 +305,74 @@ impl AgentEnv for DaemonEnv {
 }
 
 /// The agent's per-task cargo target dir (`paths::target_dir` under this daemon's data dir).
-fn agent_target_dir(core: &Core, ctx: &AgentCtx) -> PathBuf { core.cfg.category_dir(ctx.category).join("target").join(ctx.agent.to_string()) }
+fn agent_target_dir(core: &Core, ctx: &AgentCtx) -> PathBuf { core.cfg.target_dir(ctx.category, ctx.agent) }
+
+/// The sandbox's private `$TMPDIR` for the agent's workdir (released with the task).
+pub(crate) fn sandbox_tmp(cfg: &crate::config::DaemonConfig, ctx: &AgentCtx) -> PathBuf {
+    mlc_policy::sandbox::private_tmp(&mlc_policy::ExecRequest {
+        workdir: ctx.workdir.clone(),
+        state_dir: Some(cfg.sandbox_state_dir()),
+        ..Default::default()
+    })
+}
+
+/// sccache on the daemon's `PATH`, looked up once.
+fn sccache() -> Option<&'static Path> {
+    static SCCACHE: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    SCCACHE
+        .get_or_init(|| {
+            use std::os::unix::fs::PermissionsExt;
+            let path = std::env::var_os("PATH")?;
+            std::env::split_paths(&path)
+                .filter(|d| d.is_absolute())
+                .map(|d| d.join("sccache"))
+                .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+        })
+        .as_deref()
+}
+
+/// Seconds an idle sccache server of an agent lives (sccache's default is 600).
+const SCCACHE_IDLE_SECS: &str = "120";
+
+/// Build environment of an agent command: its own cargo target dir (created
+/// on first use, deleted when the task finishes) and, when sccache is
+/// installed, a compiler cache shared by all tasks. Writable dirs are added
+/// to `write_paths`.
+async fn build_env(core: &Core, ctx: &AgentCtx, write_paths: &mut Vec<PathBuf>) -> Vec<(String, String)> {
+    let target = agent_target_dir(core, ctx);
+    if let Err(e) = tokio::fs::create_dir_all(&target).await {
+        tracing::warn!("create {}: {e}", target.display());
+    }
+    let mut env = vec![("CARGO_TARGET_DIR".to_string(), target.to_string_lossy().into_owned())];
+    write_paths.push(target);
+    if let Some(sccache) = sccache() {
+        // Same place `mlc_policy::sandbox::tool_env` points SCCACHE_DIR at.
+        let dir = core.cfg.sandbox_state_dir().join("cache").join("sccache");
+        if let Err(e) = tokio::fs::create_dir_all(&dir).await {
+            tracing::warn!("create {}: {e}", dir.display());
+        }
+        env.push(("RUSTC_WRAPPER".into(), sccache.to_string_lossy().into_owned()));
+        env.push(("SCCACHE_DIR".into(), dir.to_string_lossy().into_owned()));
+        // One server per agent: a server runs inside the sandbox of the agent
+        // that started it, so it could not write another agent's target dir.
+        // It is attributed to (and released with) that agent.
+        env.push(("SCCACHE_SERVER_PORT".into(), sccache_port(ctx.agent).to_string()));
+        env.push(("SCCACHE_IDLE_TIMEOUT".into(), SCCACHE_IDLE_SECS.into()));
+        write_paths.push(dir);
+    }
+    env
+}
+
+/// A stable per-agent sccache server port in 20000..60000.
+fn sccache_port(agent: AgentId) -> u16 {
+    let h = fnv1a(agent.to_string().as_bytes());
+    20_000 + (h % 40_000) as u16
+}
+
+/// FNV-1a (stable across runs, unlike `DefaultHasher`'s contract).
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x0100_0000_01b3))
+}
 
 /// A UI binary to stage must be a regular file inside the agent's workdir or
 /// its per-task target dir (symlinks resolved), and not a credential location.

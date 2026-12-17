@@ -7,12 +7,16 @@
 //!   Malachite through `--permission-prompt-tool mcp__malachite__authorize`.
 //! * [`mcp`] — the MCP stdio bridge run by `mlc mcp --agent <id>` inside the
 //!   Claude Code process tree ([`mcp::serve_stdio`]).
+//! * [`oneshot`] — supervised one-shot runs of subscription CLIs (`claude -p`
+//!   via [`ClaudeCodeBackend::one_shot`], `codex exec`, `gemini -p`) for the
+//!   `delegate` tool: create, wait, delete; only the final answer is kept.
 //!
 //! Malachite never reads Claude credentials: the user's own `claude` login is used.
 
 pub mod backend;
 pub mod bridge;
 pub mod mcp;
+pub mod oneshot;
 pub mod sandbox;
 pub mod stream;
 
@@ -20,6 +24,7 @@ pub use backend::{
     claude_args, locate_claude, mcp_config_json, session_settings_json, user_message_line, ClaudeCodeBackend,
     ClaudeSession, CLAUDE_BIN_ENV, MCP_SERVER_NAME, PERMISSION_MODE, PERMISSION_PROMPT_TOOL,
 };
+pub use oneshot::{run_supervised, AnswerFormat, ClaudeOneShot, OneShotOutput, Supervised};
 pub use bridge::{bridge_request_allowed, BridgeProxy};
 pub use sandbox::{claude_profile, ClaudeSandbox, CLAUDE_SANDBOX_ENV};
 pub use stream::{Mapped, StreamMapper};

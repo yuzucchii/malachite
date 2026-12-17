@@ -283,3 +283,138 @@ fn app_store_subzero_unavailable(cx: &mut TestAppContext) {
         assert_eq!(s.categories.len(), 1);
     });
 }
+
+fn fake_source(history: Vec<Message>) -> (Arc<FakeSource>, Room, Category) {
+    let cat = Category { id: CategoryId::new(), name: "p".into(), root: "/tmp".into(), position: 0, created_ms: 1 };
+    let chan = Channel { id: ChannelId::new(), category: cat.id, name: "general".into(), kind: ChannelKind::Text, topic: None, position: 0, created_ms: 1 };
+    let room = Room::channel(chan.id);
+    let history = history.into_iter().map(|mut m| {
+        m.room = room;
+        m.category = cat.id;
+        m
+    });
+    let src = Arc::new(FakeSource {
+        cat: cat.clone(),
+        chan,
+        history: parking_lot::Mutex::new(history.collect()),
+        history_calls: Default::default(),
+        subs: Default::default(),
+    });
+    (src, room, cat)
+}
+
+fn text_msg(t: u64, text: &str) -> Message {
+    Message {
+        id: MessageId::new(),
+        category: CategoryId::nil(),
+        room: Room::channel(ChannelId::nil()),
+        author: Author::Human,
+        created_ms: t,
+        parts: vec![Part::Text { text: text.into() }],
+        status: MessageStatus::Complete,
+    }
+}
+
+/// A room's history lives exactly as long as something watches it (or it
+/// is selected); watching it again refetches it from the source.
+#[gpui::test]
+fn app_store_evicts_unwatched_rooms(cx: &mut TestAppContext) {
+    let (src, room, cat) = fake_source(vec![text_msg(10, "hello"), text_msg(11, "world")]);
+    let store = cx.update(|cx| AppStore::init(src.clone(), cx));
+    cx.run_until_parked();
+    assert!(store.read_with(cx, |s, _| s.categories.len() == 1 && s.history(room).is_none()));
+
+    // Nothing watches it: a stray ensure_history does not load it.
+    store.update(cx, |s, cx| s.ensure_history(room, cx));
+    cx.run_until_parked();
+    assert!(store.read_with(cx, |s, _| s.history(room).is_none()));
+    assert!(src.history_calls.lock().is_empty());
+
+    // watch → loaded
+    let guard = store.update(cx, |s, cx| s.watch_room(room, cx));
+    let second = store.update(cx, |s, cx| s.watch_room(room, cx));
+    cx.run_until_parked();
+    assert_eq!(src.history_calls.lock().len(), 1, "two watchers, one fetch");
+    store.read_with(cx, |s, _| {
+        assert_eq!(s.watchers(room), 2);
+        assert_eq!(s.messages(room).len(), 2);
+        assert_eq!(s.room_preview(room), Some("world"));
+    });
+
+    // One watcher left: still kept.
+    drop(second);
+    cx.run_until_parked();
+    assert_eq!(store.read_with(cx, |s, _| s.messages(room).len()), 2);
+
+    // drop the last guard → data gone (metadata stays)
+    drop(guard);
+    cx.run_until_parked();
+    store.read_with(cx, |s, _| {
+        assert_eq!(s.watchers(room), 0);
+        assert!(s.history(room).is_none());
+        assert!(s.rooms.is_empty());
+        assert_eq!(s.room_preview(room), Some("world"));
+        assert_eq!(s.categories.len(), 1);
+    });
+
+    // Events for the unwatched room only update metadata.
+    let live = Message { author: Author::System, status: MessageStatus::Streaming, ..text_msg(20, "") };
+    let live = Message { room, category: cat.id, parts: vec![], ..live };
+    src.push(Event::MessageCreated(live.clone()));
+    for _ in 0..50 {
+        src.push(Event::MessageDelta { id: live.id, category: cat.id, room, delta: PartDelta::Text { index: 0, text: "word ".into() } });
+    }
+    cx.run_until_parked();
+    store.read_with(cx, |s, _| {
+        assert!(s.rooms.is_empty());
+        assert_eq!(s.unread.get(&room), Some(&1));
+        assert_eq!(s.room_last_activity(room), Some(20));
+    });
+
+    // rewatch → refetched
+    src.history.lock().push(Message { parts: vec![Part::Text { text: "word word".into() }], status: MessageStatus::Complete, ..live });
+    let guard = store.update(cx, |s, cx| s.watch_room(room, cx));
+    cx.run_until_parked();
+    assert_eq!(src.history_calls.lock().len(), 2, "refetched from the source");
+    assert_eq!(store.read_with(cx, |s, _| s.messages(room).len()), 3);
+
+    // The selected room is kept without a watcher; selecting another room
+    // (or none) evicts it.
+    store.update(cx, |s, cx| s.select_room(Some(room), cx));
+    drop(guard);
+    cx.run_until_parked();
+    assert_eq!(store.read_with(cx, |s, _| s.messages(room).len()), 3);
+    store.update(cx, |s, cx| s.select_room(None, cx));
+    cx.run_until_parked();
+    assert!(store.read_with(cx, |s, _| s.history(room).is_none()));
+
+    // Released while the first page is in flight: the page is discarded.
+    let guard = store.update(cx, |s, cx| s.watch_room(room, cx));
+    drop(guard);
+    cx.run_until_parked();
+    assert!(store.read_with(cx, |s, _| s.rooms.is_empty()));
+}
+
+/// Eviction works the same on the mock source (the demo UI).
+#[gpui::test]
+fn app_store_evicts_on_mock_source(cx: &mut TestAppContext) {
+    let src = MockSource::with_options(MockOptions { word_delay: Duration::ZERO, seed_demo: true, permission_every: 0 });
+    let store = cx.update(|cx| AppStore::init(Arc::new(src), cx));
+    pump(cx, &store, |s| s.categories.len() == 2 && !s.agents.is_empty());
+    let rooms: Vec<Room> = store.read_with(cx, |s, _| s.categories.iter().flat_map(|c| s.rooms_of(c.id)).collect());
+    assert!(rooms.len() > 2);
+    let guards: Vec<RoomInterest> = rooms.iter().map(|r| store.update(cx, |s, cx| s.watch_room(*r, cx))).collect();
+    pump(cx, &store, |s| rooms.iter().all(|r| s.history(*r).is_some_and(|h| h.load == LoadState::Loaded)));
+    store.read_with(cx, |s, _| {
+        // Seeded finished messages carry reasoning; the store never keeps it.
+        assert!(s.rooms.values().flat_map(|h| &h.messages).all(|m| m.status == MessageStatus::Streaming
+            || !m.parts.iter().any(|p| matches!(p, Part::Reasoning { .. }))));
+        assert!(s.rooms.values().any(|h| !h.messages.is_empty()));
+    });
+    drop(guards);
+    cx.run_until_parked();
+    store.read_with(cx, |s, _| {
+        assert!(s.rooms.is_empty(), "every room evicted: {:?}", s.rooms.keys().collect::<Vec<_>>());
+        assert!(rooms.iter().any(|r| s.room_preview(*r).is_some()));
+    });
+}

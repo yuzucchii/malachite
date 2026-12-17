@@ -2,6 +2,7 @@
 
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -9,7 +10,13 @@ use std::path::PathBuf;
     version,
     about = "Malachite: a multi-agent coding harness (command line client for mlcd)",
     after_help = "Rooms: project/#channel, project/forum/<post title or id>, @agent, or raw ids (ch_…, th_…, ag_…).\n\
-                  Projects and channels match by name (exact, case-insensitive, then unique prefix) or id."
+                  Projects and channels match by name (exact, case-insensitive, then unique prefix) or id.\n\n\
+                  Every command ends on its own:\n\
+                  \x20 • one-shot commands give up after 30s (exit code 124);\n\
+                  \x20 • follow modes (tail -f, chat, send --wait, login waiting for the browser) leave after\n\
+                  \x20   10 minutes without activity (no event shown, no line typed);\n\
+                  \x20 • --for <duration> (e.g. 30s, 5m, 2h; at most 24h, no \"forever\") replaces both: the\n\
+                  \x20   command then runs for at most that long in total."
 )]
 pub struct Cli {
     /// Machine-readable JSON output.
@@ -27,6 +34,10 @@ pub struct Cli {
     /// Show more detail (full reasoning, token usage).
     #[arg(short, long, global = true)]
     pub verbose: bool,
+    /// Run for at most this long in total (e.g. 30s, 5m, 2h; max 24h). Replaces the 30s
+    /// one-shot deadline and the 10-minute idle exit of follow modes.
+    #[arg(long = "for", global = true, value_name = "DURATION", value_parser = crate::lifetime::parse_for)]
+    pub for_: Option<Duration>,
     #[command(subcommand)]
     pub cmd: Cmd,
 }
@@ -54,7 +65,8 @@ pub enum Cmd {
         /// Print the URL instead of opening a browser.
         #[arg(long)]
         no_browser: bool,
-        /// Return right after printing the URL.
+        /// Return right after printing the URL (otherwise wait for the sign-in, at most
+        /// 10 minutes or --for).
         #[arg(long)]
         no_wait: bool,
         /// Store an API key instead of signing in with OAuth (for providers without
@@ -96,17 +108,15 @@ pub enum Cmd {
         /// Message text, words are joined with spaces ("-" reads stdin; use `--` before text starting with -).
         #[arg(required = true)]
         text: Vec<String>,
-        /// Stream the agent's reply and return when it is done.
+        /// Stream the agent's reply and return when it is done (gives up after 10 minutes
+        /// without activity, or after --for).
         #[arg(short, long)]
         wait: bool,
-        /// Max seconds to wait with --wait.
-        #[arg(long, default_value_t = 900)]
-        timeout: u64,
     },
     /// Print a room's recent messages.
     Tail {
         room: String,
-        /// Keep following new messages.
+        /// Keep following new messages (until 10 minutes pass without one, or --for).
         #[arg(short, long)]
         follow: bool,
         /// Number of messages.
@@ -114,6 +124,7 @@ pub enum Cmd {
         limit: u32,
     },
     /// Interactive chat in a room, with streamed replies and inline permission prompts.
+    /// Leaves after 10 minutes without activity (or after --for).
     Chat {
         room: String,
         /// Messages of history to show first.
@@ -170,7 +181,8 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: VcsCmd,
     },
-    /// MCP stdio server for a Claude Code agent (spawned by mlcd).
+    /// MCP stdio server for a Claude Code agent (spawned by `claude` for mlcd). Ends on
+    /// stdin EOF, when its parent process exits, or when the mlcd connection closes.
     Mcp {
         #[arg(long)]
         agent: String,
@@ -415,7 +427,7 @@ pub struct SpawnArgs {
     /// Live in an existing room.
     #[arg(long)]
     pub room: Option<String>,
-    /// Open an interactive chat with the agent afterwards.
+    /// Open an interactive chat with the agent afterwards (follow mode: 10 minutes idle, or --for).
     #[arg(long)]
     pub chat: bool,
 }
@@ -580,6 +592,13 @@ mod tests {
         ));
         assert!(Cli::try_parse_from(["mlc", "daemon", "--unsupervised"]).is_err());
         assert!(Cli::try_parse_from(["mlc", "daemon", "--foreground", "--unsupervised"]).is_ok());
+        let c = Cli::parse_from(["mlc", "tail", "demo/#g", "-f", "--for", "2h"]);
+        assert_eq!(c.for_, Some(Duration::from_secs(7200)));
+        let c = Cli::parse_from(["mlc", "--for", "30s", "chat", "demo/#g"]);
+        assert_eq!(c.for_, Some(Duration::from_secs(30)));
+        assert!(Cli::try_parse_from(["mlc", "tail", "r", "-f", "--for", "forever"]).is_err());
+        assert!(Cli::try_parse_from(["mlc", "tail", "r", "-f", "--for", "25h"]).is_err());
+        assert!(Cli::try_parse_from(["mlc", "send", "r", "x", "--timeout", "5"]).is_err());
         let c = Cli::parse_from(["mlc", "tail", "demo/#g", "-f", "-n", "5"]);
         assert!(matches!(
             c.cmd,

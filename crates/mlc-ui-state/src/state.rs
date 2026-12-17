@@ -17,6 +17,8 @@ const MAX_RECENT_COMMITS: usize = 200;
 const MAX_PENDING_PER_ROOM: usize = 4096;
 /// Page size used to refetch a single (stale) message.
 pub const REFRESH_PAGE: u32 = 8;
+/// Max characters kept in a room's [`RoomMeta::preview`].
+pub const PREVIEW_CHARS: usize = 160;
 
 /// Load state of a room's history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -38,6 +40,10 @@ pub struct RoomHistory {
     pub loading_older: bool,
     /// Last load error, if any.
     pub error: Option<String>,
+    /// The [`StoreState::revision`] of the last change to this room's data.
+    /// Unique across evictions (the global revision is monotonic), so a view
+    /// can compare it to know whether to rebuild its rows.
+    pub revision: u64,
     /// Streaming messages whose content may have missed or duplicated deltas
     /// (they came from a history snapshot that raced the live event stream).
     /// They are refetched from the server once they finish.
@@ -73,6 +79,37 @@ impl RoomHistory {
     fn find_mut(&mut self, id: MessageId) -> Option<&mut Message> { self.messages.iter_mut().rev().find(|m| m.id == id) }
 }
 
+/// Cheap per-room metadata that survives eviction of the room's history
+/// (see [`StoreState::evict_room`]): last activity and a short preview of
+/// the newest message with text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoomMeta {
+    /// `created_ms` of the newest message seen.
+    pub last_ms: Millis,
+    /// First characters of the newest message text seen (≤ [`PREVIEW_CHARS`]).
+    pub preview: Option<String>,
+}
+
+/// Drop the reasoning of a finished message: reasoning is streamed to the UI
+/// and never kept (decision 25). Streaming messages keep it so it can be
+/// shown live; their deltas address parts by index.
+fn strip_reasoning(m: &mut Message) -> bool {
+    if m.status == MessageStatus::Streaming || !m.parts.iter().any(|p| matches!(p, Part::Reasoning { .. })) {
+        return false;
+    }
+    m.parts.retain(|p| !matches!(p, Part::Reasoning { .. }));
+    true
+}
+
+fn preview_of(m: &Message) -> Option<String> {
+    let text = m.text();
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    Some(text.chars().take(PREVIEW_CHARS).collect())
+}
+
 /// What the owner should do after applying an event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Followup {
@@ -99,7 +136,11 @@ pub struct StoreState {
     pub channels: HashMap<CategoryId, Vec<Channel>>,
     /// Per forum, most recently active first.
     pub threads: HashMap<ChannelId, Vec<ForumThread>>,
+    /// Message history of the rooms something displays (see
+    /// [`crate::AppStore::watch_room`]); other rooms are evicted.
     pub rooms: HashMap<Room, RoomHistory>,
+    /// Last activity / preview of every room seen (kept when its history is evicted).
+    pub room_meta: HashMap<Room, RoomMeta>,
     pub agents: HashMap<AgentId, AgentInfo>,
     /// Pending permission requests.
     pub permissions: HashMap<PermissionId, PermissionRequest>,
@@ -120,6 +161,13 @@ pub struct StoreState {
     pub gc_reports: HashMap<CategoryId, GcReport>,
     /// Bumped on every mutation; cheap change detection for views.
     pub revision: u64,
+    /// The `revision` of the last change to the navigation metadata:
+    /// connection, error, categories, channels, threads, agents, permissions,
+    /// auth, models, unread counts, selection and [`RoomMeta`]. Message
+    /// content (see [`RoomHistory::revision`]), commits, index stats, GC
+    /// reports and the sub-zero slice ([`SubzeroState::revision`]) do not
+    /// bump it, so the sidebar & co. skip streaming deltas.
+    pub meta_revision: u64,
 }
 
 impl StoreState {
@@ -127,13 +175,30 @@ impl StoreState {
 
     fn touch(&mut self) { self.revision = self.revision.wrapping_add(1); }
 
+    /// A navigation-metadata change (see [`StoreState::meta_revision`]).
+    fn touch_meta(&mut self) {
+        self.touch();
+        self.meta_revision = self.revision;
+    }
+
+    /// A change of `room`'s history (see [`RoomHistory::revision`]).
+    fn touch_room(&mut self, room: Room) {
+        self.touch();
+        let rev = self.revision;
+        if let Some(h) = self.rooms.get_mut(&room) {
+            h.revision = rev;
+        }
+    }
+
     // ───────────────────────────── connection ─────────────────────────────
 
     /// Returns true when this is a transition *into* `Connected` (caller refetches).
     pub fn set_connection(&mut self, state: ConnectionState) -> bool {
         let became = state.is_connected() && !self.connection.is_connected();
-        self.connection = state;
-        self.touch();
+        if self.connection != state {
+            self.connection = state;
+            self.touch_meta();
+        }
         became
     }
 
@@ -151,7 +216,7 @@ impl StoreState {
         if self.selected_category.is_none_or(|c| !ids.contains(&c)) {
             self.selected_category = ids.first().copied();
         }
-        self.touch();
+        self.touch_meta();
     }
 
     pub fn set_channels(&mut self, category: CategoryId, mut chans: Vec<Channel>) {
@@ -164,13 +229,15 @@ impl StoreState {
             }
         }
         self.channels.insert(category, chans);
-        self.touch();
+        self.touch_meta();
     }
 
     pub fn set_threads(&mut self, forum: ChannelId, mut threads: Vec<ForumThread>) {
         sort_threads(&mut threads);
-        self.threads.insert(forum, threads);
-        self.touch();
+        if self.threads.get(&forum) != Some(&threads) {
+            self.threads.insert(forum, threads);
+            self.touch_meta();
+        }
     }
 
     /// Replace all agents (or only those of `category` when given).
@@ -180,7 +247,7 @@ impl StoreState {
             None => self.agents.clear(),
         }
         self.agents.extend(agents.into_iter().map(|a| (a.id, a)));
-        self.touch();
+        self.touch_meta();
     }
 
     /// Replace pending permissions (or only those of `category` when given).
@@ -191,22 +258,38 @@ impl StoreState {
         }
         self.permissions
             .extend(perms.into_iter().filter(|p| p.resolution == PermissionResolution::Pending).map(|p| (p.id, p)));
-        self.touch();
+        self.touch_meta();
     }
 
     pub fn set_auth(&mut self, auth: Vec<AuthStatus>) {
-        self.auth = auth;
-        self.touch();
+        if self.auth != auth {
+            self.auth = auth;
+            self.touch_meta();
+        }
     }
 
     pub fn set_models(&mut self, models: Vec<ModelInfo>) {
-        self.models = models;
-        self.touch();
+        if self.models != models {
+            self.models = models;
+            self.touch_meta();
+        }
+    }
+
+    /// Set (or clear) the error shown in the status line.
+    pub fn set_error(&mut self, error: Option<String>) -> bool {
+        if self.last_error == error {
+            return false;
+        }
+        self.last_error = error;
+        self.touch_meta();
+        true
     }
 
     pub fn set_index_stats(&mut self, category: CategoryId, stats: IndexStats) {
-        self.index_stats.insert(category, stats);
-        self.touch();
+        if self.index_stats.get(&category) != Some(&stats) {
+            self.index_stats.insert(category, stats);
+            self.touch();
+        }
     }
 
     // ───────────────────────────── upserts ─────────────────────────────
@@ -223,7 +306,7 @@ impl StoreState {
             }
         }
         self.categories.sort_by_key(|c| (c.position, c.created_ms));
-        self.touch();
+        self.touch_meta();
     }
 
     pub fn upsert_channel(&mut self, ch: Channel) {
@@ -239,7 +322,7 @@ impl StoreState {
             None => list.push(ch),
         }
         sort_channels(list);
-        self.touch();
+        self.touch_meta();
     }
 
     pub fn upsert_thread(&mut self, t: ForumThread) {
@@ -249,35 +332,95 @@ impl StoreState {
             None => list.push(t),
         }
         sort_threads(list);
-        self.touch();
+        self.touch_meta();
     }
 
     pub fn upsert_agent(&mut self, a: AgentInfo) {
-        self.agents.insert(a.id, a);
-        self.touch();
+        if self.agents.get(&a.id) != Some(&a) {
+            self.agents.insert(a.id, a);
+            self.touch_meta();
+        }
+    }
+
+    /// Mutate one agent in place (no-op for unknown ids).
+    pub fn update_agent(&mut self, id: AgentId, f: impl FnOnce(&mut AgentInfo)) {
+        let Some(a) = self.agents.get_mut(&id) else { return };
+        let before = a.clone();
+        f(a);
+        if *a != before {
+            self.touch_meta();
+        }
+    }
+
+    /// Forget a pending permission request (it was answered).
+    pub fn remove_permission(&mut self, id: PermissionId) {
+        if self.permissions.remove(&id).is_some() {
+            self.touch_meta();
+        }
     }
 
     /// Insert or replace a message (e.g. the response of `SendMessage`).
-    /// Ignored when the room's history was never requested (it will be fetched lazily).
-    pub fn upsert_message(&mut self, msg: Message) {
+    /// Only the room's metadata is updated when its history is not loaded
+    /// (nothing displays it; it is fetched when watched). A finished
+    /// message's reasoning is dropped.
+    pub fn upsert_message(&mut self, mut msg: Message) {
         let room = msg.room;
+        let mut meta = false;
         if let Some(t) = room.thread {
-            self.bump_thread(room.channel, t, msg.created_ms);
+            meta |= self.bump_thread(room.channel, t, msg.created_ms);
         }
+        meta |= self.note_message(&msg);
         if let Some(h) = self.rooms.get_mut(&room)
-            && h.load != LoadState::NotLoaded {
-                h.upsert(msg);
-            }
-        self.touch();
+            && h.load != LoadState::NotLoaded
+        {
+            strip_reasoning(&mut msg);
+            h.upsert(msg);
+            self.touch_room(room);
+        }
+        if meta {
+            self.touch_meta();
+        }
     }
 
-    fn bump_thread(&mut self, forum: ChannelId, thread: ThreadId, at: Millis) {
+    fn bump_thread(&mut self, forum: ChannelId, thread: ThreadId, at: Millis) -> bool {
         if let Some(list) = self.threads.get_mut(&forum)
             && let Some(t) = list.iter_mut().find(|t| t.id == thread)
-                && at > t.updated_ms {
-                    t.updated_ms = at;
-                    sort_threads(list);
-                }
+            && at > t.updated_ms
+        {
+            t.updated_ms = at;
+            sort_threads(list);
+            return true;
+        }
+        false
+    }
+
+    /// Record `m` in its room's [`RoomMeta`] (newest wins). Returns whether it changed.
+    fn note_message(&mut self, m: &Message) -> bool {
+        let meta = self.room_meta.entry(m.room).or_default();
+        if m.created_ms < meta.last_ms {
+            return false;
+        }
+        let before = meta.clone();
+        meta.last_ms = m.created_ms;
+        if let Some(p) = preview_of(m) {
+            meta.preview = Some(p);
+        }
+        *meta != before
+    }
+
+    /// Like [`Self::note_message`] for the newest message (with text) of a loaded page.
+    fn note_page(&mut self, room: Room) -> bool {
+        let Some(h) = self.rooms.get(&room) else { return false };
+        let (Some(last), with_text) = (h.messages.last(), h.messages.iter().rev().find(|m| preview_of(m).is_some())) else { return false };
+        let meta = self.room_meta.entry(room).or_default();
+        let before = meta.clone();
+        meta.last_ms = meta.last_ms.max(last.created_ms);
+        if let Some(m) = with_text
+            && m.created_ms >= before.last_ms
+        {
+            meta.preview = preview_of(m);
+        }
+        *meta != before
     }
 
     // ───────────────────────────── removals ─────────────────────────────
@@ -306,6 +449,7 @@ impl StoreState {
         }
         self.threads.remove(&id);
         self.rooms.retain(|r, _| r.channel != id);
+        self.room_meta.retain(|r, _| r.channel != id);
         self.unread.retain(|r, _| r.channel != id);
         self.agents.retain(|_, a| a.room.channel != id);
         if self.selected_room.is_some_and(|r| r.channel == id) {
@@ -324,7 +468,7 @@ impl StoreState {
         h.load = LoadState::Loading;
         h.error = None;
         h.pending.clear();
-        self.touch();
+        self.touch_room(room);
         true
     }
 
@@ -360,9 +504,15 @@ impl StoreState {
         let refetch = h.replay_pending();
         h.stale.retain(|id| refetch.contains(id));
         h.stale.extend(h.messages.iter().filter(|m| m.status == MessageStatus::Streaming).map(|m| m.id));
+        for m in h.messages.iter_mut() {
+            strip_reasoning(m);
+        }
         h.load = LoadState::Loaded;
         h.error = None;
-        self.touch();
+        self.touch_room(room);
+        if self.note_page(room) {
+            self.touch_meta();
+        }
         refetch
     }
 
@@ -378,18 +528,23 @@ impl StoreState {
     /// (the daemon persists the final message, so it is authoritative).
     pub fn apply_refreshed(&mut self, room: Room, page: Vec<Message>) {
         let Some(h) = self.rooms.get_mut(&room) else { return };
-        for m in page {
+        let mut changed = false;
+        for mut m in page {
             if m.status == MessageStatus::Streaming {
                 continue;
             }
-            h.stale.remove(&m.id);
+            strip_reasoning(&mut m);
+            changed |= h.stale.remove(&m.id);
             if let Some(local) = h.find_mut(m.id)
                 && *local != m
             {
                 *local = m;
+                changed = true;
             }
         }
-        self.touch();
+        if changed {
+            self.touch_room(room);
+        }
     }
 
     pub fn fail_history_load(&mut self, room: Room, error: String) {
@@ -398,7 +553,35 @@ impl StoreState {
         h.loading_older = false;
         h.pending.clear();
         h.error = Some(error);
+        self.touch_room(room);
+    }
+
+    /// An older-page fetch failed.
+    pub fn fail_load_older(&mut self, room: Room, error: String) {
+        let Some(h) = self.rooms.get_mut(&room) else { return };
+        h.loading_older = false;
+        h.error = Some(error);
+        self.touch_room(room);
+    }
+
+    /// Drop the history of `room` (messages, buffered deltas, load state):
+    /// nothing displays it any more. Its [`RoomMeta`] (preview, last
+    /// activity) and unread count stay. Returns whether anything was dropped.
+    pub fn evict_room(&mut self, room: Room) -> bool {
+        let Some(h) = self.rooms.remove(&room) else { return false };
+        if let Some(m) = h.messages.iter().rev().find(|m| preview_of(m).is_some()) {
+            let meta = self.room_meta.entry(room).or_default();
+            if m.created_ms >= meta.last_ms || meta.preview.is_none() {
+                let p = preview_of(m);
+                if meta.preview != p {
+                    meta.preview = p;
+                    meta.last_ms = meta.last_ms.max(m.created_ms);
+                    self.touch_meta();
+                }
+            }
+        }
         self.touch();
+        true
     }
 
     /// Start loading the page before the oldest known message. Returns the cursor.
@@ -409,7 +592,7 @@ impl StoreState {
         }
         let cursor = h.messages.first()?.id;
         h.loading_older = true;
-        self.touch();
+        self.touch_room(room);
         Some(cursor)
     }
 
@@ -418,22 +601,27 @@ impl StoreState {
         let Some(h) = self.rooms.get_mut(&room) else { return 0 };
         h.loading_older = false;
         h.has_more = page.len() as u32 >= limit && limit > 0;
-        let fresh: Vec<Message> = page.into_iter().filter(|m| !h.messages.iter().any(|x| x.id == m.id)).collect();
+        let mut fresh: Vec<Message> = page.into_iter().filter(|m| !h.messages.iter().any(|x| x.id == m.id)).collect();
+        for m in fresh.iter_mut() {
+            strip_reasoning(m);
+        }
         let n = fresh.len();
         h.messages.splice(0..0, fresh);
-        self.touch();
+        self.touch_room(room);
         n
     }
 
     /// Reset every requested room to `NotLoaded` and return them (for a refetch).
     pub fn invalidate_rooms(&mut self) -> Vec<Room> {
         let rooms: Vec<Room> = self.rooms.iter().filter(|(_, h)| h.load != LoadState::NotLoaded).map(|(r, _)| *r).collect();
+        self.touch();
+        let rev = self.revision;
         for h in self.rooms.values_mut() {
             h.load = LoadState::NotLoaded;
             h.loading_older = false;
             h.pending.clear();
+            h.revision = rev;
         }
-        self.touch();
         rooms
     }
 
@@ -447,12 +635,14 @@ impl StoreState {
                 self.selected_category = Some(cat);
             }
         }
-        self.touch();
+        self.touch_meta();
     }
 
     pub fn select_category(&mut self, cat: Option<CategoryId>) {
-        self.selected_category = cat;
-        self.touch();
+        if self.selected_category != cat {
+            self.selected_category = cat;
+            self.touch_meta();
+        }
     }
 
     // ───────────────────────────── events ─────────────────────────────
@@ -463,25 +653,28 @@ impl StoreState {
             Event::CategoryUpserted(c) => self.upsert_category(c.clone()),
             Event::CategoryDeleted { id } => {
                 self.remove_category_data(*id);
-                self.touch();
+                self.touch_meta();
             }
             Event::ChannelUpserted(c) => self.upsert_channel(c.clone()),
             Event::ChannelDeleted { id, .. } => {
                 self.remove_channel_data(*id);
-                self.touch();
+                self.touch_meta();
             }
             Event::ThreadUpserted(t) => self.upsert_thread(t.clone()),
             Event::MessageCreated(m) => {
                 if self.selected_room != Some(m.room) && m.author != Author::Human {
                     *self.unread.entry(m.room).or_default() += 1;
+                    self.touch_meta();
                 }
                 self.upsert_message(m.clone());
             }
+            // Events of rooms whose history is not loaded only touch metadata
+            // (above): nothing displays them, so nothing is kept.
             Event::MessageDelta { id, room, delta, .. } => {
                 let Some(h) = self.rooms.get_mut(room) else { return Followup::None };
                 if let Some(m) = h.find_mut(*id) {
                     m.apply(delta);
-                    self.touch();
+                    self.touch_room(*room);
                 } else if h.load == LoadState::Loading && h.pending.len() < MAX_PENDING_PER_ROOM {
                     h.pending.push((*id, PendingOp::Delta(delta.clone())));
                 }
@@ -490,8 +683,14 @@ impl StoreState {
                 let Some(h) = self.rooms.get_mut(room) else { return Followup::None };
                 if let Some(m) = h.find_mut(*id) {
                     m.status = status.clone();
+                    // The turn is over: its reasoning is not kept.
+                    strip_reasoning(m);
+                    let m = m.clone();
                     let refetch = *status != MessageStatus::Streaming && h.stale.contains(id);
-                    self.touch();
+                    self.touch_room(*room);
+                    if self.note_message(&m) {
+                        self.touch_meta();
+                    }
                     if refetch {
                         return Followup::RefetchMessage { room: *room, id: *id };
                     }
@@ -501,28 +700,29 @@ impl StoreState {
             }
             Event::AgentUpserted(a) => self.upsert_agent(a.clone()),
             Event::AgentRemoved { id, .. } => {
-                self.agents.remove(id);
-                self.touch();
+                if self.agents.remove(id).is_some() {
+                    self.touch_meta();
+                }
             }
             Event::PermissionRequested(p) => {
                 if p.resolution == PermissionResolution::Pending {
                     self.permissions.insert(p.id, p.clone());
                 }
                 self.patch_permission_part(p);
-                self.touch();
+                self.touch_meta();
             }
             Event::PermissionResolved(p) => {
                 self.permissions.remove(&p.id);
                 self.patch_permission_part(p);
-                self.touch();
+                self.touch_meta();
             }
             Event::Committed { category, changeset } => {
                 let list = self.commits.entry(*category).or_default();
                 if !list.iter().any(|c| c.id == changeset.id) {
                     list.insert(0, changeset.clone());
                     list.truncate(MAX_RECENT_COMMITS);
+                    self.touch();
                 }
-                self.touch();
             }
             Event::IndexUpdated { category, stats } => self.set_index_stats(*category, stats.clone()),
             Event::AuthChanged(s) => {
@@ -530,7 +730,7 @@ impl StoreState {
                     Some(a) => *a = s.clone(),
                     None => self.auth.push(s.clone()),
                 }
-                self.touch();
+                self.touch_meta();
             }
             Event::GcFinished { category, report } => {
                 if self.gc_reports.get(category) != Some(report) {
@@ -565,10 +765,12 @@ impl StoreState {
         for m in h.messages.iter_mut().rev() {
             for part in m.parts.iter_mut() {
                 if let Part::Permission { request } = part
-                    && request.id == p.id {
-                        *request = p.clone();
-                        return;
-                    }
+                    && request.id == p.id
+                {
+                    *request = p.clone();
+                    self.touch_room(room);
+                    return;
+                }
             }
         }
     }
@@ -592,6 +794,12 @@ impl StoreState {
     pub fn message(&self, room: Room, id: MessageId) -> Option<&Message> { self.messages(room).iter().rev().find(|m| m.id == id) }
 
     pub fn category_of_room(&self, room: Room) -> Option<CategoryId> { self.channel(room.channel).map(|c| c.category) }
+
+    /// Short text of the newest message of `room` (kept while its history is evicted).
+    pub fn room_preview(&self, room: Room) -> Option<&str> { self.room_meta.get(&room)?.preview.as_deref() }
+
+    /// `created_ms` of the newest message seen in `room`, if any.
+    pub fn room_last_activity(&self, room: Room) -> Option<Millis> { self.room_meta.get(&room).map(|m| m.last_ms) }
 
     /// Agents sorted by creation time, optionally filtered by category.
     pub fn agents_sorted(&self, category: Option<CategoryId>) -> Vec<&AgentInfo> {

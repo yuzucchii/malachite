@@ -34,6 +34,9 @@ pub struct SymbolSearchWidget {
     search_task: Option<Task<()>>,
     /// Query of the last scheduled search (dedupes Changed events).
     scheduled_query: Option<String>,
+    /// Store data rendered besides the results (category name, index
+    /// stats): re-render only when it changes.
+    synced: Option<(u64, Option<IndexStats>)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -62,6 +65,7 @@ impl SymbolSearchWidget {
             error: None,
             search_task: None,
             scheduled_query: None,
+            synced: None,
             _subscriptions: subs,
         };
         this.sync(cx);
@@ -80,12 +84,20 @@ impl SymbolSearchWidget {
     }
 
     fn sync(&mut self, cx: &mut Context<Self>) {
-        let cat = crate::effective_category(self.store.read(cx), self.pinned);
+        let (cat, shown) = {
+            let s = self.store.read(cx);
+            let cat = crate::effective_category(s, self.pinned);
+            (cat, (s.meta_revision, cat.and_then(|c| s.index_stats.get(&c).cloned())))
+        };
+        let changed = self.synced.as_ref() != Some(&shown);
+        self.synced = Some(shown);
         if cat != self.category {
             self.category = cat;
             self.results.clear();
             self.selected = None;
             self.schedule_search(Duration::ZERO, cx);
+            cx.notify();
+        } else if changed {
             cx.notify();
         }
     }

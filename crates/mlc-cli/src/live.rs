@@ -19,6 +19,8 @@ pub struct LiveRenderer {
     category: Option<CategoryId>,
     pub names: Names,
     room_agents: HashSet<AgentId>,
+    /// Agents of `room_agents` that can no longer answer.
+    silent: HashSet<AgentId>,
     msgs: HashMap<MessageId, Message>,
     current: Option<MessageId>,
     line_start: bool,
@@ -42,6 +44,7 @@ impl LiveRenderer {
             category,
             names: Names::new(agents),
             room_agents: HashSet::new(),
+            silent: HashSet::new(),
             msgs: HashMap::new(),
             current: None,
             line_start: true,
@@ -107,6 +110,11 @@ impl LiveRenderer {
     }
 
     /// Agents living in the room.
+    /// Agents in scope that can still answer (not finished/stopped/failed).
+    pub fn answering_agents(&self) -> Vec<AgentId> {
+        self.room_agents().into_iter().filter(|a| !self.silent.contains(a)).collect()
+    }
+
     pub fn room_agents(&self) -> Vec<AgentId> {
         let mut v: Vec<AgentId> = self.room_agents.iter().copied().collect();
         v.sort();
@@ -180,6 +188,13 @@ impl LiveRenderer {
         };
         if inside {
             self.room_agents.insert(a.id);
+            // A finished/stopped/failed agent never replies: `send --wait`
+            // must not wait for it.
+            if matches!(a.state, AgentState::Finished { .. } | AgentState::Stopped | AgentState::Failed { .. }) {
+                self.silent.insert(a.id);
+            } else {
+                self.silent.remove(&a.id);
+            }
         }
     }
 
@@ -789,5 +804,7 @@ mod tests {
             ..f.agent.clone()
         }));
         assert_eq!(s, "· coder is stopped\n");
+        assert_eq!(r.room_agents(), vec![f.agent.id]);
+        assert!(r.answering_agents().is_empty(), "a stopped agent never answers");
     }
 }

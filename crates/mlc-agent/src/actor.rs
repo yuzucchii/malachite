@@ -8,7 +8,8 @@ use crate::writer::{CancelToken, MessageWriter};
 use futures::future::BoxFuture;
 use mlc_llm::Backend;
 use mlc_protocol::{
-    AgentId, AgentInfo, AgentState, Author, Event, MessageId, Part, PermissionMode, PermissionRequest,
+    AgentId, AgentInfo, AgentState, Author, Event, Message, MessageId, MessageStatus, Part, PermissionMode,
+    PermissionRequest,
 };
 use parking_lot::Mutex;
 use std::collections::VecDeque;
@@ -52,6 +53,12 @@ pub struct AgentOptions {
     /// transparently starts a new process with `--resume`. `None` = never.
     /// Default 10 minutes.
     pub idle_stop: Option<Duration>,
+    /// Hook for future long-lived (24/7) agents. `false` (default): the agent
+    /// is task-scoped — it is told so, gets `finish_task`, and calling it ends
+    /// the actor. `true`: no `finish_task` is offered (if an external agent
+    /// calls it anyway, its work is committed and its summary posted, but it
+    /// stays alive and idle).
+    pub persistent: bool,
 }
 
 /// Default [`AgentOptions::idle_stop`].
@@ -67,6 +74,7 @@ impl Default for AgentOptions {
             auto_commit: true,
             history_limit: 200,
             idle_stop: Some(DEFAULT_IDLE_STOP),
+            persistent: false,
         }
     }
 }
@@ -74,6 +82,9 @@ impl Default for AgentOptions {
 pub(crate) struct Shared {
     pub info: Mutex<AgentInfo>,
     pub current: Mutex<Option<MessageId>>,
+    /// Summary of a successful `finish_task` in the current turn; the actor
+    /// finishes the agent once the turn is over.
+    pub finish: Mutex<Option<String>>,
 }
 
 /// Cloneable handle to a running agent actor.
@@ -129,7 +140,7 @@ pub fn spawn_agent_with(mut info: AgentInfo, backend: Backend, env: Arc<dyn Agen
     let (tx, rx) = mpsc::unbounded_channel();
     let (done_tx, done_rx) = watch::channel(false);
     info.state = AgentState::Idle;
-    let shared = Arc::new(Shared { info: Mutex::new(info.clone()), current: Mutex::new(None) });
+    let shared = Arc::new(Shared { info: Mutex::new(info.clone()), current: Mutex::new(None), finish: Mutex::new(None) });
     let kind = match backend {
         Backend::Chat(b) => Kind::Chat(ChatState::new(b)),
         Backend::Agent(b) => Kind::External(ExternalState::new(b)),
@@ -190,6 +201,32 @@ impl Runner {
         if let Kind::External(st) = &mut self.kind {
             st.shutdown().await;
         }
+    }
+
+    /// `finish_task` succeeded during the last turn: commit already happened
+    /// in the tool. Release the backend, mark the agent `Finished`, post the
+    /// summary to its room and let the daemon release the rest
+    /// ([`AgentEnv::release_task`]). Returns false for persistent agents,
+    /// which stay alive.
+    async fn finish_task(&mut self, summary: String) -> bool {
+        let ctx = self.core.ctx();
+        let persistent = self.core.opts.persistent;
+        if !persistent {
+            self.shutdown().await;
+            self.core.set_state(AgentState::Finished { summary: summary.clone() });
+        }
+        let text = if persistent { summary.clone() } else { format!("**Task finished.** {summary}") };
+        if let Err(e) = self.core.env.post_message(&ctx, ctx.room, &text).await {
+            tracing::warn!("agent {}: posting the finish summary failed: {e:#}", ctx.agent);
+        }
+        if persistent {
+            return false;
+        }
+        if let Err(e) = self.core.env.release_task(&ctx).await {
+            tracing::warn!("agent {}: release_task failed: {e:#}", ctx.agent);
+        }
+        tracing::info!("agent {} finished its task", ctx.agent);
+        true
     }
 
     /// Does this agent hold a backend process that idles?
@@ -253,6 +290,7 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
     let mut token: Option<CancelToken> = None;
     let mut queue: VecDeque<UserInput> = VecDeque::new();
     let mut stopping = false;
+    let mut finished = false;
     let idle_stop = runner_idle_stop(idle.as_ref());
     // When the idle backend process is stopped (set while nothing runs).
     let mut idle_deadline: Option<tokio::time::Instant> = None;
@@ -293,8 +331,16 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
                 }
             },
             r = async { running.as_mut().expect("running").await }, if running.is_some() => {
+                let mut r = r;
                 running = None;
                 token = None;
+                let finish = shared.finish.lock().take();
+                if let Some(summary) = finish
+                    && r.finish_task(summary).await
+                {
+                    finished = true;
+                    break;
+                }
                 idle_deadline = idle_stop.filter(|_| r.has_idle_process()).map(|d| tokio::time::Instant::now() + d);
                 idle = Some(r);
             }
@@ -309,9 +355,41 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
         }
     }
 
-    if let Some(mut r) = idle {
+    if finished {
+        // Anything still queued or already in the mailbox gets a notice; the
+        // actor then exits, so later sends fail (`AgentHandle::send` → false,
+        // `is_alive` → false) and the daemon answers those itself.
+        rx.close();
+        let mut unanswered = queue.len();
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, AgentCommand::UserMessage { .. }) {
+                unanswered += 1;
+            }
+        }
+        if unanswered > 0 {
+            finished_notice(&shared, &*env);
+        }
+    } else if let Some(mut r) = idle {
         r.shutdown().await;
         r.core.set_state(AgentState::Stopped);
     }
     let _ = done.send(true);
+}
+
+/// System message for messages that reach an agent after `finish_task`.
+fn finished_notice(shared: &Shared, env: &dyn AgentEnv) {
+    let info = shared.info.lock().clone();
+    let text = format!(
+        "{} has finished its task and no longer takes messages. Spawn a new agent for follow-up work.",
+        info.spec.name
+    );
+    env.emit(Event::MessageCreated(Message {
+        id: MessageId::new(),
+        category: info.category,
+        room: info.room,
+        author: Author::System,
+        created_ms: mlc_protocol::now_ms(),
+        parts: vec![Part::Text { text }],
+        status: MessageStatus::Complete,
+    }));
 }

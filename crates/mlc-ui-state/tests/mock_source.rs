@@ -159,9 +159,11 @@ async fn agent_streams_a_full_turn() {
     assert!(evs.iter().any(|e| matches!(e, Event::Committed { changeset, .. } if changeset.branch == agent.branch)));
     assert!(evs.iter().any(|e| matches!(e, Event::AgentUpserted(a) if matches!(a.state, AgentState::RunningTool { .. }))));
 
-    // The history matches what the events produced.
+    // The history matches what the events produced, minus the reasoning
+    // (streamed, never persisted).
     let Response::Messages(hist) = call(&src, Request::History { room: agent.room, before: None, limit: 50 }).await else { panic!() };
     assert_eq!(hist.len(), 2);
+    msg.parts.retain(|p| !matches!(p, Part::Reasoning { .. }));
     assert_eq!(hist[1], msg);
 
     // Agent is idle again with token usage.

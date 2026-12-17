@@ -106,6 +106,12 @@ impl DaemonConfig {
     pub fn workdir(&self, cat: mlc_protocol::CategoryId, agent: mlc_protocol::AgentId) -> PathBuf {
         self.category_dir(cat).join("work").join(agent.to_string())
     }
+    /// Per-task cargo target dir of an agent (`paths::target_dir` under this data dir).
+    pub fn target_dir(&self, cat: mlc_protocol::CategoryId, agent: mlc_protocol::AgentId) -> PathBuf {
+        self.category_dir(cat).join("target").join(agent.to_string())
+    }
+    /// Root of the sandbox's private state (tool caches, per-workdir `$TMPDIR`).
+    pub fn sandbox_state_dir(&self) -> PathBuf { self.data_dir.join("sandbox") }
 
     /// The `mlc` binary path used for Claude Code's MCP bridge.
     pub fn resolved_mlc_binary(&self) -> PathBuf {

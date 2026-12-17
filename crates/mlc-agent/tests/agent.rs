@@ -39,7 +39,9 @@ async fn plain_reply() {
     assert_eq!(m.author, Author::Agent(h.info.id));
     assert_eq!(m.text(), "Hello world");
     assert!(matches!(&m.parts[0], Part::ContextInjected { tokens, .. } if *tokens > 0));
-    assert!(m.parts.iter().any(|p| matches!(p, Part::Reasoning { text } if text == "thinking")));
+    // Reasoning streamed to the UI, but the finished message does not keep it.
+    assert!(h.env.events.lock().iter().any(|e| matches!(e, Event::MessageDelta { delta: PartDelta::Reasoning { text, .. }, .. } if text == "thinking")));
+    assert!(m.parts.iter().all(|p| !matches!(p, Part::Reasoning { .. })), "{:?}", m.parts);
     assert!(m.parts.iter().any(|p| matches!(p, Part::Usage { input_tokens: 100, output_tokens: 5, .. })));
     assert!(h.env.commits.lock().is_empty(), "nothing changed, nothing committed");
 
@@ -50,7 +52,9 @@ async fn plain_reply() {
     assert!(req.system.contains("You build things."));
     assert!(req.system.contains("fn main()"), "repo map injected into the system prompt");
     assert_eq!(req.turns, vec![Turn::user("hi")]);
-    assert_eq!(req.tools.len(), ALL_TOOLS.len());
+    // Everything but `delegate` (no subscription CLI in this env).
+    assert_eq!(req.tools.len(), ALL_TOOLS.len() - 1);
+    assert!(req.tools.iter().all(|t| t.name != "delegate"));
 
     // Agent is idle again and counted tokens.
     let info = agent.info();

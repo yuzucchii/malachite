@@ -3,8 +3,8 @@
 
 use crate::actor::{ActorUi, Core, UserInput};
 use crate::env::AgentCtx;
-use crate::prompt::{harness_system_prompt, COMPACTION_PROMPT};
-use crate::tools::{first_line, run_tool, tool_defs};
+use crate::prompt::{harness_system_prompt_with, PromptOptions, COMPACTION_PROMPT};
+use crate::tools::{agent_tool_defs, first_line, run_tool};
 use crate::writer::{CancelToken, MessageWriter};
 use futures::StreamExt;
 use mlc_llm::{estimate_tokens, ChatBackend, ChatEvent, ChatRequest, Content, LlmError, Role, Turn, Usage};
@@ -41,8 +41,8 @@ impl ChatState {
         w
     }
 
-    fn system(&self, ctx: &AgentCtx, spec_prompt: Option<&str>) -> String {
-        let mut s = harness_system_prompt(ctx);
+    fn system(&self, ctx: &AgentCtx, spec_prompt: Option<&str>, opts: &PromptOptions) -> String {
+        let mut s = harness_system_prompt_with(ctx, opts);
         if let Some(p) = spec_prompt.filter(|p| !p.trim().is_empty()) {
             s.push_str("\n\n## Your role (from the user who created you)\n");
             s.push_str(p.trim());
@@ -111,7 +111,12 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
 
     st.transcript.push(Turn::user(user_turn_text(&input)));
 
-    let tools = tool_defs(false);
+    let persistent = core.opts.persistent;
+    let tools = agent_tool_defs(&*core.env, false, persistent);
+    let prompt_opts = PromptOptions {
+        delegates: if tools.iter().any(|t| t.name == "delegate") { core.env.delegates() } else { vec![] },
+        persistent,
+    };
     let tools_tokens = estimate_tokens(&serde_json::to_string(&tools).unwrap_or_default()) as u64;
     let (model, effort, spec_prompt) = {
         let info = core.shared.info.lock();
@@ -122,6 +127,8 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
     let mut outcome = Outcome::Done;
     let mut overflow_retried = false;
     let mut step = 0u32;
+    // Summary of a successful `finish_task` (ends the turn after its batch).
+    let mut finish: Option<String> = None;
 
     'steps: loop {
         if cancel.is_cancelled() {
@@ -133,7 +140,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
             break;
         }
         let ctx = core.ctx();
-        let system = st.system(&ctx, spec_prompt.as_deref());
+        let system = st.system(&ctx, spec_prompt.as_deref(), &prompt_opts);
 
         // Compaction at the threshold.
         let est = estimate_tokens(&system) as u64 + estimate_turns(&st.transcript) + tools_tokens;
@@ -196,10 +203,11 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
                         streamed_reasoning = true;
                         w.reasoning(&text);
                     }
-                    ChatEvent::ReasoningItem { id, encrypted, summary } => {
+                    ChatEvent::ReasoningItem { summary, .. } => {
+                        // Shown (if it was not streamed), never kept: reasoning
+                        // items, encrypted or not, are not re-sent.
                         if !streamed_reasoning && !summary.is_empty() { w.reasoning(&summary); }
                         streamed_reasoning = false;
-                        content.push(Content::Reasoning { text: summary, encrypted, id });
                     }
                     ChatEvent::ToolCall { call_id, name, arguments } => {
                         content.push(Content::ToolCall { call_id: call_id.clone(), name: name.clone(), arguments: arguments.clone() });
@@ -238,6 +246,15 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         let mut results: Vec<Content> = vec![];
         let mut cancelled_at: Option<usize> = None;
         for (i, (call_id, name, args)) in calls.iter().enumerate() {
+            if finish.is_some() {
+                // Nothing runs after `finish_task`.
+                let output = "Not run: the task was already finished.".to_string();
+                let input = serde_json::from_str(args).unwrap_or_else(|_| serde_json::Value::String(args.clone()));
+                w.push(Part::ToolCall { call_id: call_id.clone(), name: name.clone(), input });
+                w.push(Part::ToolResult { call_id: call_id.clone(), output: output.clone(), is_error: true });
+                results.push(Content::ToolResult { call_id: call_id.clone(), output, is_error: true });
+                continue;
+            }
             let parsed: Result<serde_json::Value, _> =
                 if args.trim().is_empty() { Ok(serde_json::json!({})) } else { serde_json::from_str(args) };
             let shown = parsed.as_ref().map(Clone::clone).unwrap_or_else(|_| serde_json::Value::String(args.clone()));
@@ -255,7 +272,14 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
                         }
                     };
                     match run {
-                        Some(r) => (r.output.output, r.output.is_error, r.commit),
+                        Some(r) => {
+                            // Persistent agents are not offered `finish_task`; if
+                            // one calls it anyway it only commits and goes on.
+                            if !persistent && r.finish.is_some() {
+                                finish = r.finish;
+                            }
+                            (r.output.output, r.output.is_error, r.commit)
+                        }
                         None => {
                             cancelled_at = Some(i);
                             break;
@@ -282,6 +306,9 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
             break 'steps;
         }
         st.transcript.push(Turn { role: Role::User, content: results });
+        if finish.is_some() {
+            break;
+        }
         core.set_state(AgentState::Thinking);
     }
 
@@ -289,6 +316,9 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         auto_commit(core, &mut w, &input.text).await;
     }
     finish_turn(core, &mut w, usage, outcome);
+    if let Some(summary) = finish {
+        *core.shared.finish.lock() = Some(summary);
+    }
 }
 
 pub(crate) fn finish_turn_status(core: &Core, w: &mut MessageWriter, usage: Usage, status: MessageStatus) {

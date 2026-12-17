@@ -6,13 +6,20 @@
 //! only parses arguments and calls [`run`]. Modules are public so the pure
 //! pieces (room addressing, formatting, live rendering) can be reused and
 //! tested.
+//!
+//! Every invocation has a defined end (create-wait-delete, see [`lifetime`]):
+//! one-shot commands have a 30 s deadline, follow and REPL modes leave after
+//! 10 minutes without activity, `--for` overrides both, and `mlc mcp` ends with
+//! its stdin, its parent or its mlcd connection.
 
 pub mod chat;
 pub mod cli;
 pub mod commands;
 pub mod daemon;
 pub mod format;
+pub mod lifetime;
 pub mod live;
+pub mod mcp;
 pub mod room;
 pub mod style;
 pub mod subzero;

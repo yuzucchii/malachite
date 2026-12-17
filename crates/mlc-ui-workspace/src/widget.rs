@@ -163,6 +163,9 @@ pub struct WidgetRegistry {
     factories: HashMap<SharedString, (SharedString, WidgetFactory)>,
     /// Registration order (for menus).
     order: Vec<SharedString>,
+    /// Tab-strip glyph per kind, for tabs whose widget isn't alive (declared with
+    /// [`WidgetRegistry::set_icon`] or learned from the first live widget of the kind).
+    icons: HashMap<SharedString, SharedString>,
 }
 
 impl Global for WidgetRegistry {}
@@ -193,6 +196,28 @@ impl WidgetRegistry {
 
     pub fn label(&self, kind: &str) -> Option<SharedString> {
         self.factories.get(kind).map(|(l, _)| l.clone())
+    }
+
+    /// Declares the tab glyph shown for `kind` while none of its widgets is alive
+    /// (e.g. a hidden tab restored from a saved layout). Optional: the dock also learns it
+    /// from the first live widget of the kind.
+    pub fn set_icon(&mut self, kind: impl Into<SharedString>, icon: impl Into<SharedString>) -> &mut Self {
+        self.icons.insert(kind.into(), icon.into());
+        self
+    }
+
+    /// Tab glyph for `kind` (see [`WidgetRegistry::set_icon`]).
+    pub fn icon(&self, kind: &str) -> Option<SharedString> {
+        self.icons.get(kind).cloned()
+    }
+
+    /// Records the icon of a live widget of `kind` unless one was declared.
+    pub(crate) fn learn_icon(&mut self, kind: &SharedString, icon: Option<SharedString>) {
+        if let Some(icon) = icon
+            && !self.icons.contains_key(kind)
+        {
+            self.icons.insert(kind.clone(), icon);
+        }
     }
 
     /// Registered kinds in registration order.

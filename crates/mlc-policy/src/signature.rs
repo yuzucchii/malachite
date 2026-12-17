@@ -9,7 +9,7 @@ use crate::parse::SimpleCommand;
 pub(crate) fn has_subcommand(name: &str) -> bool {
     matches!(
         name,
-        "git" | "cargo" | "npm" | "pnpm" | "yarn" | "bun" | "deno" | "go" | "docker" | "podman" | "kubectl"
+        "git" | "delegate" | "cargo" | "npm" | "pnpm" | "yarn" | "bun" | "deno" | "go" | "docker" | "podman" | "kubectl"
             | "helm" | "brew" | "pip" | "pip3" | "uv" | "poetry" | "pdm" | "hatch" | "rustup" | "gh" | "glab"
             | "make" | "gmake" | "just" | "npx" | "pnpx" | "bunx" | "uvx" | "swift" | "xcrun" | "terraform"
             | "aws" | "gcloud" | "az" | "systemctl" | "dotnet" | "mvn" | "gradle" | "gradlew" | "bundle"

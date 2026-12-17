@@ -72,18 +72,29 @@ pub fn uninstall_explanation() -> String {
 }
 
 /// Ask a yes/no question on the terminal. Non-interactive stdin → `None`.
-async fn confirm(question: &str) -> Option<bool> {
+/// The command's deadline is paused while waiting; the answer itself is
+/// awaited at most the idle limit.
+async fn confirm(ctx: &Ctx, question: &str) -> Option<bool> {
     if !std::io::stdin().is_terminal() {
         return None;
     }
     eprint!("{question} [y/N] ");
-    let line = tokio::task::spawn_blocking(|| {
-        let mut s = String::new();
-        std::io::stdin().read_line(&mut s).map(|_| s)
-    })
-    .await
-    .ok()?
-    .ok()?;
+    let line = match ctx
+        .clock
+        .prompt(|| {
+            let mut s = String::new();
+            std::io::stdin().read_line(&mut s).map(|_| s)
+        })
+        .await
+    {
+        Ok(Ok(line)) => line,
+        Ok(Err(_)) => return Some(false),
+        Err(e) => {
+            eprintln!();
+            eprintln!("{} {e:#}", red("error:"));
+            return Some(false);
+        }
+    };
     Some(matches!(
         line.trim().to_ascii_lowercase().as_str(),
         "y" | "yes"
@@ -95,7 +106,7 @@ pub async fn cmd_subzero(ctx: &Ctx, cmd: SubzeroCmd) -> Result<i32> {
         SubzeroCmd::Install { yes } => {
             if !yes {
                 eprintln!("{}\n", install_explanation());
-                match confirm("Install sub-zero?").await {
+                match confirm(ctx, "Install sub-zero?").await {
                     Some(true) => {}
                     Some(false) => {
                         eprintln!("{}", dim("not installed"));
@@ -115,7 +126,7 @@ pub async fn cmd_subzero(ctx: &Ctx, cmd: SubzeroCmd) -> Result<i32> {
         SubzeroCmd::Uninstall { yes } => {
             if !yes {
                 eprintln!("{}\n", uninstall_explanation());
-                match confirm("Uninstall sub-zero?").await {
+                match confirm(ctx, "Uninstall sub-zero?").await {
                     Some(true) => {}
                     Some(false) => {
                         eprintln!("{}", dim("nothing changed"));
@@ -142,8 +153,10 @@ pub async fn cmd_subzero(ctx: &Ctx, cmd: SubzeroCmd) -> Result<i32> {
 }
 
 /// Run `subzero <sub>` with inherited stdio (stdout goes to our stderr in
-/// `--json` mode), a hard timeout, and kill-on-drop. Returns its exit code.
+/// `--json` mode), a hard timeout (`--for` replaces it), and kill-on-drop.
+/// Returns its exit code.
 async fn run_subzero_bin(ctx: &Ctx, sub: &str, timeout: Duration) -> Result<i32> {
+    let timeout = ctx.clock.for_().unwrap_or(timeout);
     let bin = daemon::find_subzero().ok_or_else(|| {
         anyhow!(
             "cannot find the `subzero` binary (looked in ${}, next to `mlc` and in $PATH)",

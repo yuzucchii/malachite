@@ -45,7 +45,8 @@ pub struct Ranked {
 }
 
 fn room_recency(state: &StoreState, room: Room, fallback: Millis) -> Millis {
-    state.messages(room).last().map(|m| m.created_ms).unwrap_or(fallback).max(fallback)
+    // Metadata only: works for rooms whose history is not loaded (evicted).
+    state.room_last_activity(room).unwrap_or(fallback).max(fallback)
 }
 
 /// Every room, agent and create-command reachable from the palette.

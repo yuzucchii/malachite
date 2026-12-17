@@ -56,8 +56,23 @@ pub use status::{
 pub use time::{format_count, format_relative, format_relative_long};
 pub use tree::{AgentBrief, DEFAULT_THREAD_LIMIT, NavRow, RoomFlags, TreeOptions, flatten_tree, sorted_threads};
 
-use gpui::{App, AppContext as _, Global, KeyBinding, actions};
+use gpui::{App, AppContext as _, Context, Entity, Global, KeyBinding, Subscription, actions};
 use mlc_ui_state::AppStore;
+
+/// Observe the store but re-render only when the navigation metadata
+/// changed ([`mlc_ui_state::StoreState::meta_revision`]: rooms, agents,
+/// permissions, unread counts, selection, previews, auth, connection), not on
+/// message deltas, commits or sub-zero updates, which nav widgets don't show.
+pub(crate) fn observe_meta<T: 'static>(store: &Entity<AppStore>, cx: &mut Context<T>) -> Subscription {
+    let mut seen = store.read(cx).meta_revision;
+    cx.observe(store, move |_, store, cx| {
+        let rev = store.read(cx).meta_revision;
+        if rev != seen {
+            seen = rev;
+            cx.notify();
+        }
+    })
+}
 use mlc_ui_workspace::{AnyWidget, register_widget};
 
 actions!(

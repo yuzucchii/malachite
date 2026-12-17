@@ -5,7 +5,7 @@ use crate::backends::{self, API_KEY_SETTING_PREFIX, CUSTOM_PROVIDERS_SETTING};
 use crate::core::{Core, RpcResult, blocking, index_err, vcs_err};
 use crate::env::DaemonEnv;
 use crate::ops;
-use mlc_agent::{AgentCtx, invoke_tool, tool_defs};
+use mlc_agent::{AgentCtx, agent_tool_defs, invoke_tool};
 use mlc_auth::AuthError;
 use mlc_policy::CommandCtx;
 use mlc_protocol::*;
@@ -155,18 +155,23 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         // ── tools (MCP bridge) ──
         Request::ListTools { agent } => {
             let info = core.agent_info(agent)?;
-            Response::Tools(tool_defs(info.spec.provider == ProviderId::ClaudeCode))
+            let env = DaemonEnv::new(core.clone());
+            Response::Tools(agent_tool_defs(&*env, info.spec.provider == ProviderId::ClaudeCode, core.cfg.agent_options.persistent))
         }
         Request::InvokeTool { agent, name, input } => {
             let info = core.agent_info(agent)?;
+            if core.is_finished(agent) || matches!(info.state, AgentState::Finished { .. }) {
+                return Err(RpcError::new(ErrorCode::Conflict, format!("{} finished its task; its tools are no longer available", info.spec.name)));
+            }
             // Only the tools offered to the agent (`ListTools`): Claude Code
             // agents get the external set, not `bash`/`write_file` & co, which
             // would bypass Claude Code's own permission flow.
-            if !tool_defs(info.spec.provider == ProviderId::ClaudeCode).iter().any(|d| d.name == name) {
+            let env = DaemonEnv::new(core.clone());
+            let offered = agent_tool_defs(&*env, info.spec.provider == ProviderId::ClaudeCode, core.cfg.agent_options.persistent);
+            if !offered.iter().any(|d| d.name == name) {
                 return Err(RpcError::new(ErrorCode::PermissionDenied, format!("tool `{name}` is not available to this agent")));
             }
             let ctx = AgentCtx::from_info(&info);
-            let env = DaemonEnv::new(core.clone());
             Response::ToolOutput(invoke_tool(&*env, &ctx, &name, input).await)
         }
         Request::AuthorizeTool { agent, name, input } => authorize_tool(core, agent, &name, input).await?,

@@ -95,7 +95,7 @@ impl SidebarWidget {
         let overlay = overlay_entity(cx);
         let me = cx.entity_id();
         let subs = vec![
-            cx.observe(&store, |_, _, cx| cx.notify()),
+            crate::observe_meta(&store, cx),
             cx.observe(&overlay, |_, _, cx| cx.notify()),
             cx.on_release(move |_, cx| {
                 let ov = overlay_entity(cx);

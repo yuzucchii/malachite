@@ -1,12 +1,18 @@
 //! `send`, `tail` and the interactive `chat` REPL.
+//!
+//! `send --wait`, `tail -f` and `chat` are follow modes: their setup runs under
+//! the one-shot deadline, then they end after the idle limit without activity
+//! (an event shown, a line typed) or after `--for` (see [`crate::lifetime`]).
 
 use crate::commands::{Ctx, read_stdin};
+use crate::daemon::CALL_TIMEOUT;
 use crate::format::*;
+use crate::lifetime::{self, human};
 use crate::live::LiveRenderer;
 use crate::room::*;
 use crate::style::*;
 use crate::{out, out_json, outln};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 use mlc_client::Client;
 use mlc_protocol::*;
 use std::time::Duration;
@@ -16,14 +22,24 @@ use tokio::sync::mpsc;
 /// Quiet period after the last agent message finished before `send --wait` returns.
 const WAIT_GRACE: Duration = Duration::from_millis(1500);
 
+/// A request made from inside a follow loop, bounded by the one-shot deadline.
+async fn call_bounded(c: &Client, req: Request) -> Result<Response> {
+    match tokio::time::timeout(CALL_TIMEOUT, c.call(req)).await {
+        Ok(r) => Ok(r?),
+        Err(_) => bail!("mlcd did not answer within {}", human(CALL_TIMEOUT)),
+    }
+}
+
 async fn history(c: &Client, room: Room, limit: u32) -> Result<Vec<Message>> {
-    match c
-        .call(Request::History {
+    match call_bounded(
+        c,
+        Request::History {
             room,
             before: None,
             limit,
-        })
-        .await?
+        },
+    )
+    .await?
     {
         Response::Messages(v) => Ok(v),
         other => Err(unexpected(&other)),
@@ -132,16 +148,9 @@ const CHAT_HELP: &str = "\
 
 // ───────────────────────────── send ─────────────────────────────
 
-pub async fn send(
-    ctx: &Ctx,
-    c: &Client,
-    room: &str,
-    text: Vec<String>,
-    wait: bool,
-    timeout: u64,
-) -> Result<i32> {
+pub async fn send(ctx: &Ctx, c: &Client, room: &str, text: Vec<String>, wait: bool) -> Result<i32> {
     let text = if text.len() == 1 && text[0] == "-" {
-        read_stdin()?
+        read_stdin(ctx).await?
     } else {
         text.join(" ")
     };
@@ -187,7 +196,7 @@ pub async fn send(
         }
         return Ok(0);
     };
-    if r.room_agents().is_empty() {
+    if r.answering_agents().is_empty() {
         eprintln!(
             "{}",
             dim(&format!(
@@ -197,8 +206,7 @@ pub async fn send(
         );
         return Ok(0);
     }
-    let deadline = tokio::time::sleep(Duration::from_secs(timeout.max(1)));
-    tokio::pin!(deadline);
+    let mut life = ctx.clock.enter_follow();
     loop {
         let (seen, finished) = r.agent_message_counts();
         let done = seen > 0
@@ -207,19 +215,24 @@ pub async fn send(
             && r.pending_permission().is_none();
         tokio::select! {
             ev = events.recv() => match ev {
-                Ok(e) => out(&r.on_event(&e)),
-                Err(RecvError::Lagged(n)) => out(&r.on_event(&Event::Lagged { skipped: n })),
+                Ok(e) => life.show(&r.on_event(&e)),
+                Err(RecvError::Lagged(n)) => life.show(&r.on_event(&Event::Lagged { skipped: n })),
                 Err(RecvError::Closed) => bail!("connection to mlcd closed"),
             },
-            _ = tokio::time::sleep(WAIT_GRACE), if done => break,
-            _ = &mut deadline => {
+            _ = c.closed() => {
                 out(&r.flush_line());
-                bail!("timed out after {timeout}s waiting for the reply");
+                bail!("connection to mlcd closed");
+            }
+            _ = tokio::time::sleep(WAIT_GRACE), if done => break,
+            _ = life.expired() => {
+                out(&r.flush_line());
+                eprintln!("{} stopped waiting for the reply: {}", red("error:"), life.reason());
+                return Ok(lifetime::EXIT_TIMED_OUT);
             }
             _ = tokio::signal::ctrl_c() => {
                 out(&r.flush_line());
                 for id in r.streaming() {
-                    let _ = c.call(Request::CancelMessage { id }).await;
+                    let _ = call_bounded(c, Request::CancelMessage { id }).await;
                 }
                 eprintln!("{}", dim("cancelled"));
                 return Ok(130);
@@ -260,22 +273,36 @@ pub async fn tail(ctx: &Ctx, c: &Client, room: &str, follow: bool, limit: u32) -
     for m in &msgs {
         r.adopt(m);
     }
+    let mut life = ctx.clock.enter_follow();
     if !ctx.json {
         eprintln!(
             "{}",
-            dim(&format!("following {} — Ctrl-C to stop", rr.label()))
+            dim(&format!(
+                "following {} — Ctrl-C to stop ({})",
+                rr.label(),
+                life.ends_hint()
+            ))
         );
     }
     loop {
         tokio::select! {
             ev = events.recv() => match ev {
-                Ok(e) => out(&r.on_event(&e)),
-                Err(RecvError::Lagged(n)) => out(&r.on_event(&Event::Lagged { skipped: n })),
+                Ok(e) => life.show(&r.on_event(&e)),
+                Err(RecvError::Lagged(n)) => life.show(&r.on_event(&Event::Lagged { skipped: n })),
                 Err(RecvError::Closed) => {
                     out(&r.flush_line());
                     bail!("connection to mlcd closed");
                 }
             },
+            _ = c.closed() => {
+                out(&r.flush_line());
+                bail!("connection to mlcd closed");
+            }
+            _ = life.expired() => {
+                out(&r.flush_line());
+                eprintln!("{}", dim(&format!("stopped following {}: {}", rr.label(), life.reason())));
+                return Ok(0);
+            }
             _ = tokio::signal::ctrl_c() => {
                 out(&r.flush_line());
                 return Ok(0);
@@ -326,11 +353,13 @@ pub async fn chat(ctx: &Ctx, c: &Client, rr: ResolvedRoom, limit: u32) -> Result
         r.adopt(m);
     }
     // Permissions raised before we attached.
-    if let Ok(Response::Permissions(perms)) = c
-        .call(Request::ListPermissions {
+    if let Ok(Response::Permissions(perms)) = call_bounded(
+        c,
+        Request::ListPermissions {
             category: Some(rr.category.id),
-        })
-        .await
+        },
+    )
+    .await
     {
         for p in perms
             .into_iter()
@@ -339,6 +368,7 @@ pub async fn chat(ctx: &Ctx, c: &Client, rr: ResolvedRoom, limit: u32) -> Result
             out(&r.on_event(&Event::PermissionRequested(p)));
         }
     }
+    let mut life = ctx.clock.enter_follow();
     if !ctx.json {
         let who: Vec<String> = agents
             .iter()
@@ -361,8 +391,9 @@ pub async fn chat(ctx: &Ctx, c: &Client, rr: ResolvedRoom, limit: u32) -> Result
         eprintln!(
             "{}",
             dim(&format!(
-                "chatting in {} {with} — /help for commands, Ctrl-D to leave",
-                rr.label()
+                "chatting in {} {with} — /help for commands, Ctrl-D to leave ({})",
+                rr.label(),
+                life.ends_hint()
             ))
         );
     }
@@ -372,23 +403,37 @@ pub async fn chat(ctx: &Ctx, c: &Client, rr: ResolvedRoom, limit: u32) -> Result
     loop {
         tokio::select! {
             ev = events.recv() => match ev {
-                Ok(e) => out(&r.on_event(&e)),
-                Err(RecvError::Lagged(n)) => out(&r.on_event(&Event::Lagged { skipped: n })),
+                Ok(e) => life.show(&r.on_event(&e)),
+                Err(RecvError::Lagged(n)) => life.show(&r.on_event(&Event::Lagged { skipped: n })),
                 Err(RecvError::Closed) => {
                     out(&r.flush_line());
                     bail!("connection to mlcd closed");
                 }
             },
+            _ = c.closed() => {
+                out(&r.flush_line());
+                bail!("connection to mlcd closed");
+            }
+            _ = life.expired() => {
+                out(&r.flush_line());
+                eprintln!("{}", dim(&format!("left {}: {}", rr.label(), life.reason())));
+                break;
+            }
             Some(e) = err_rx.recv() => {
+                life.touch();
                 out(&r.flush_line());
                 eprintln!("{} {e}", red("error:"));
             }
             line = lines.recv() => {
                 let Some(line) = line else { break };
+                life.touch();
                 match parse_chat_input(&line, r.pending_permission().is_some()) {
                     ChatInput::Empty => {}
                     ChatInput::Quit => break,
-                    ChatInput::Help => outln(&dim(CHAT_HELP)),
+                    ChatInput::Help => outln(&dim(&format!(
+                        "{CHAT_HELP}\n  this chat {}",
+                        life.ends_hint()
+                    ))),
                     ChatInput::Answer { allow, scope } => {
                         if let Some(p) = r.pending_permission().cloned() {
                             r.forget_permission(p.id);
@@ -436,7 +481,7 @@ pub async fn chat(ctx: &Ctx, c: &Client, rr: ResolvedRoom, limit: u32) -> Result
                     },
                     ChatInput::Agents => {
                         let mut s = String::new();
-                        if let Ok(all) = c.agents(Some(rr.category.id)).await {
+                        if let Ok(Ok(all)) = tokio::time::timeout(CALL_TIMEOUT, c.agents(Some(rr.category.id))).await {
                             for a in all.iter().filter(|a| a.room == room) {
                                 s.push_str(&format!(
                                     "  {} {} {} · {} {} · {}\n",
@@ -461,6 +506,7 @@ pub async fn chat(ctx: &Ctx, c: &Client, rr: ResolvedRoom, limit: u32) -> Result
                 }
             }
             _ = tokio::signal::ctrl_c() => {
+                life.touch();
                 let ids = r.streaming();
                 if ids.is_empty() {
                     break;
@@ -482,8 +528,8 @@ fn spawn_call(c: &Client, err_tx: &mpsc::UnboundedSender<String>, req: Request) 
     let c = c.clone();
     let err_tx = err_tx.clone();
     tokio::spawn(async move {
-        if let Err(e) = c.call(req).await {
-            let _ = err_tx.send(format!("{:#}", anyhow!(e)));
+        if let Err(e) = call_bounded(&c, req).await {
+            let _ = err_tx.send(format!("{e:#}"));
         }
     });
 }

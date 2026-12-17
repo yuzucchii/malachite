@@ -105,3 +105,16 @@ The owner was away while these were made. Each entry gives the decision and the 
     pressure sub-zero can therefore deprioritize, and eventually TERM, mlcd itself. `restart=always` brings it back,
     but running turns are interrupted. Options: `# mlc: mem=4G` in `mlcd.bash` (supported) or exempt `Daemon`
     owners from TERM/KILL. Left as is for now.
+37. **Delegates only answer; they don't edit.** `claude -p` runs with no permission-prompt tool, so anything not
+    pre-allowed is denied. `codex exec` runs with `--sandbox read-only` and `gemini -p` without auto-approval.
+    codex and gemini are not wrapped in Malachite's Seatbelt profile, because nesting `sandbox-exec` breaks codex's
+    own sandbox. Only their environment is scrubbed. The `delegate` tool is offered only when a CLI is detected,
+    gated like a network command, and its signature is `delegate <cli>`.
+38. **Reasoning is blanked in place.** The protocol has no "remove part" delta, so the agent writer replaces
+    reasoning parts with empty text before `MessageFinished`, and the daemon strips them from what it stores. Part
+    indices stay stable, and the chat widget shifts expanded parts only when parts were actually removed (mock
+    source).
+39. **Hidden dock tabs keep only `save_state`.** Scroll position, an unsent composer draft and the like survive a
+    tab switch only if the widget puts them in `save_state`.
+40. **Finishing a task releases the working copy only if it can be snapshotted.** If the commit fails or the
+    workspace can't be opened, the files stay on disk. The target dir and the sandbox tmp are always removed.

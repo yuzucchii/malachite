@@ -232,7 +232,11 @@ async fn category_channels_index_policy_and_mock_agent() {
 
     // tools for the MCP bridge
     let Response::Tools(tools) = c.call(Request::ListTools { agent: agent.id }).await.unwrap() else { panic!() };
-    assert_eq!(tools.len(), mlc_agent::ALL_TOOLS.len());
+    // Everything except `delegate`, which is offered only when a subscription
+    // CLI is installed (none in tests).
+    assert_eq!(tools.len(), mlc_agent::ALL_TOOLS.len() - 1);
+    assert!(!tools.iter().any(|t| t.name == "delegate"));
+    assert!(tools.iter().any(|t| t.name == "finish_task"));
     let Response::ToolOutput(out) = c
         .call(Request::InvokeTool { agent: agent.id, name: "search_symbols".into(), input: json!({"query": "parse_config"}) })
         .await

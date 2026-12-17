@@ -901,6 +901,8 @@ fn run_turn(weak: &Weak<MockInner>, agent: AgentId, user_text: &str) {
     }
     if let Some(m) = MockInner::find_message(&mut db, info.room, msg.id) {
         m.status = status.clone();
+        // Like mlcd: reasoning is streamed, never persisted (decision 25).
+        m.parts.retain(|p| !matches!(p, Part::Reasoning { .. }));
         inner.emit(Event::MessageFinished { id: msg.id, category: info.category, room: info.room, status });
     }
     db.running.remove(&agent);

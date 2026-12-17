@@ -655,3 +655,140 @@ mod subzero_slice {
         assert!(s.owner_name(&ProcOwner::Agent(AgentId::new())).starts_with("agent "));
     }
 }
+
+// ───────────── resource discipline: reasoning, eviction, revisions ─────────────
+
+fn with_reasoning(category: CategoryId, room: Room, t: u64, status: MessageStatus) -> Message {
+    Message {
+        id: MessageId::new(),
+        category,
+        room,
+        author: Author::System,
+        created_ms: t,
+        parts: vec![Part::Reasoning { text: "secret thoughts".into() }, Part::Text { text: "answer".into() }],
+        status,
+    }
+}
+
+fn has_reasoning(m: &Message) -> bool { m.parts.iter().any(|p| matches!(p, Part::Reasoning { .. })) }
+
+#[test]
+fn reasoning_is_streamed_then_dropped() {
+    let Fixture { mut s, c, general, .. } = fixture();
+    let room = Room::channel(general.id);
+    assert!(s.begin_history_load(room));
+    // History: finished messages lose their reasoning, streaming ones keep it.
+    let done = with_reasoning(c.id, room, 10, MessageStatus::Complete);
+    let live = with_reasoning(c.id, room, 20, MessageStatus::Streaming);
+    s.finish_history_load(room, vec![done.clone(), live.clone()], HISTORY_PAGE);
+    assert!(!has_reasoning(s.message(room, done.id).unwrap()));
+    assert_eq!(s.message(room, done.id).unwrap().text(), "answer");
+    assert!(has_reasoning(s.message(room, live.id).unwrap()));
+
+    // Streamed reasoning is shown live…
+    s.apply(&Event::MessageDelta { id: live.id, category: c.id, room, delta: PartDelta::Reasoning { index: 0, text: " more".into() } });
+    assert!(matches!(&s.message(room, live.id).unwrap().parts[0], Part::Reasoning { text } if text == "secret thoughts more"));
+    // …and dropped when the turn finishes.
+    s.apply(&Event::MessageFinished { id: live.id, category: c.id, room, status: MessageStatus::Complete });
+    let m = s.message(room, live.id).unwrap();
+    assert!(!has_reasoning(m));
+    assert_eq!(m.text(), "answer");
+
+    // Upserted finished messages and older pages never keep it either.
+    let upserted = with_reasoning(c.id, room, 30, MessageStatus::Failed { error: "x".into() });
+    s.upsert_message(upserted.clone());
+    assert!(!has_reasoning(s.message(room, upserted.id).unwrap()));
+    s.rooms.get_mut(&room).unwrap().has_more = true;
+    let cursor = s.begin_load_older(room).unwrap();
+    assert_eq!(cursor, done.id);
+    let older = with_reasoning(c.id, room, 1, MessageStatus::Complete);
+    s.finish_load_older(room, vec![older.clone()], HISTORY_PAGE);
+    assert!(!has_reasoning(s.message(room, older.id).unwrap()));
+    assert!(s.messages(room).iter().all(|m| !has_reasoning(m)));
+}
+
+#[test]
+fn evicted_rooms_keep_only_metadata() {
+    let Fixture { mut s, c, general, .. } = fixture();
+    let room = Room::channel(general.id);
+    assert!(s.begin_history_load(room));
+    let m1 = msg(c.id, room, Author::Human, 10, "first question");
+    s.finish_history_load(room, vec![m1.clone()], HISTORY_PAGE);
+    assert_eq!(s.room_preview(room), Some("first question"));
+
+    assert!(s.evict_room(room));
+    assert!(s.history(room).is_none());
+    assert!(!s.evict_room(room), "already evicted");
+    assert_eq!(s.room_preview(room), Some("first question"));
+    assert_eq!(s.room_last_activity(room), Some(10));
+
+    // Events for an evicted room update only metadata: nothing is buffered.
+    let a = agent(c.id, room);
+    s.upsert_agent(a.clone());
+    let streaming = Message { status: MessageStatus::Streaming, author: Author::Agent(a.id), parts: vec![], ..msg(c.id, room, Author::System, 20, "") };
+    s.apply(&Event::MessageCreated(streaming.clone()));
+    for i in 0..100 {
+        s.apply(&Event::MessageDelta { id: streaming.id, category: c.id, room, delta: PartDelta::Text { index: 0, text: format!("w{i} ") } });
+    }
+    s.apply(&Event::MessageFinished { id: streaming.id, category: c.id, room, status: MessageStatus::Complete });
+    assert!(s.history(room).is_none());
+    assert!(s.rooms.is_empty());
+    assert_eq!(s.unread.get(&room), Some(&1));
+    assert_eq!(s.room_last_activity(room), Some(20));
+    let human = msg(c.id, room, Author::Human, 30, "a new question that is long enough");
+    s.apply(&Event::MessageCreated(human));
+    assert_eq!(s.room_preview(room), Some("a new question that is long enough"));
+    assert!(s.rooms.is_empty());
+
+    // Previews are capped.
+    let long = msg(c.id, room, Author::Human, 40, &"x".repeat(10_000));
+    s.upsert_message(long);
+    assert_eq!(s.room_preview(room).unwrap().chars().count(), PREVIEW_CHARS);
+}
+
+#[test]
+fn revisions_separate_metadata_from_message_content() {
+    let Fixture { mut s, c, general, .. } = fixture();
+    let room = Room::channel(general.id);
+    s.select_room(Some(room));
+    assert!(s.begin_history_load(room));
+    let live = Message { status: MessageStatus::Streaming, parts: vec![], ..msg(c.id, room, Author::System, 10, "") };
+    s.finish_history_load(room, vec![live.clone()], HISTORY_PAGE);
+    let (meta, room_rev) = (s.meta_revision, s.history(room).unwrap().revision);
+
+    // Streaming deltas change the room, not the navigation metadata.
+    s.apply(&Event::MessageDelta { id: live.id, category: c.id, room, delta: PartDelta::Text { index: 0, text: "hi".into() } });
+    assert_eq!(s.meta_revision, meta);
+    assert!(s.history(room).unwrap().revision > room_rev);
+    assert_eq!(s.history(room).unwrap().revision, s.revision);
+
+    // Sub-zero / commits bump only the global revision.
+    let rev = s.revision;
+    s.apply(&Event::Committed {
+        category: c.id,
+        changeset: ChangesetInfo {
+            id: ChangesetId::from_hex(&"ab".repeat(32)).unwrap(),
+            parents: vec![],
+            branch: "main".into(),
+            author: Author::Human,
+            message: "m".into(),
+            created_ms: 1,
+            files_changed: 1,
+        },
+    });
+    assert!(s.revision > rev);
+    assert_eq!(s.meta_revision, meta);
+
+    // Metadata changes bump meta; identical ones do not.
+    let a = agent(c.id, room);
+    s.upsert_agent(a.clone());
+    let meta2 = s.meta_revision;
+    assert!(meta2 > meta);
+    s.upsert_agent(a.clone());
+    assert_eq!(s.meta_revision, meta2, "unchanged agent");
+    s.select_category(Some(c.id));
+    assert_eq!(s.meta_revision, meta2, "unchanged selection");
+    assert!(s.set_error(Some("boom".into())));
+    assert!(s.meta_revision > meta2);
+    assert!(!s.set_error(Some("boom".into())));
+}
