@@ -150,10 +150,10 @@ The owner was away while these were made. Each entry gives the decision and the 
     memory and code search share it. `mlc-memory` also depends on `mlc-protocol`, and on nothing else in the core:
     the store and the VCS reach it through the `MemorySource` and `PinResolver` traits that mlcd implements.
 49. **Pins say "version", not "fingerprint".** A version is the file's content hash on the reader's branch (the
-    agent's own branch for its own project, `main` otherwise). It is looked up only for the hits returned, with one
+    agent's own branch for its own project, `main` otherwise; superseded by 53: always `main`). It is looked up only for the hits returned, with one
     tree read per project per call. Once fingerprints land this becomes a resolver swap; the records stay as they are.
 50. **The unindexed tier is a tier of the same table.** It holds id-only records that search never matches. Agents
-    may write to it freely, with no review flag and a 100k-char body. Room messages stay the transcripts.
+    may write to it freely, with no review flag and a 100k-char body (superseded by 54: message references). Room messages stay the transcripts.
     Searchable agent writes must be committed on the agent's branch to pin a path. They carry the branch head as
     their change and are flagged `needs_review`. People's writes use `main` and are not flagged. Global records
     cannot pin files.
@@ -164,3 +164,28 @@ The owner was away while these were made. Each entry gives the decision and the 
 52. **Lexical scoring rewards compact matches.** A query word's nucleo score is scaled by `sqrt(len / span)`.
     Without that, word initials scattered across a sentence ("**ca**refully avoid **c**omputing **h**ashes
     **e**verywhere" for "cache") scored like real matches, because nucleo rewards word starts.
+
+### Memory wiring (taken without the owner, 2026-12-17; docs/specs/memory-retrieval.md)
+53. **Staleness is measured against `main` for every reader**, replacing the "reader's branch" half of 49. The
+    UI's `MemorySearch` and an agent's `memory_search` must give the same answer, and `main` is what everyone
+    shares. Agent writes still pin the versions on the agent's branch, which is what the agent looked at. So a
+    record about unmerged work reads as stale until the change lands on `main`, then turns fresh. If the
+    branch never lands, the record stays stale, which is true.
+54. **The unindexed tier holds references, not text**, replacing the 100k-char body of 50. An unindexed record is
+    a title, an optional short note (the same 2000-char limit as everywhere) and the ids of existing room messages.
+    - The messages must be in the writer's project.
+    - `memory_get` shows them inline to agents.
+    - To make ids reachable, `read_channel` takes `ids: true` and `post_message` names the id it posted.
+55. **A person's search is a one-call session.** Within one batch, a record already listed by an earlier query
+    comes back as its id, as it does for an agent. That way request and tool match for any batch on a fresh
+    agent session, not only for single queries.
+56. **Review is a queue: accept, or reject (delete).** `MemoryReview { category, accept, reject }` lists the
+    unaccepted agent-written searchable records of a project plus the global tier.
+    - Rejecting deletes the record; it is never kept as hidden data.
+    - Only queued records can be rejected, so `review` cannot remove a person's or an accepted record.
+    - All ids are checked before anything changes.
+57. **CLI memory commands take the project first** (`mlc memory search <project> <query…>`). The word `global`
+    means the global tier when no project has that name; a project named `global` wins over the word. `show` stays
+    as an alias of `get`.
+58. **`memory_messages` lives in the existing migration 2**, not a new migration 3. The memory schema has not
+    shipped: only this branch and its test data dirs have ever run it.

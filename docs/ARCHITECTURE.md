@@ -234,8 +234,11 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
   batches, the alias map (`aliases.toml`, applied before scoring), session dedupe, hints for short or empty
   queries, and low-confidence near-misses.
 * `seed` builds `aliases.proposed.toml` from decision titles and change messages. It never writes `aliases.toml`.
-* `check_write` bounds the record sizes. The records themselves live in `mlc-store` (`memory_records`,
-  `memory_pins`, `memory_edges`).
+* `check_write` bounds the record sizes and requires unindexed records to point at room messages. The records
+  themselves live in `mlc-store` (`memory_records`, `memory_pins`, `memory_edges`, `memory_messages`).
+* mlcd (`crates/mlc-daemon/src/memory.rs`) serves `MemorySearch` and the agents' `memory_search` tool through
+  one function: same records, same ranking, same staleness (pins against each project's `main`). Only the
+  session differs: an agent's lasts while it runs, a person's is the one call.
 
 ### mlc-agent — agent runtime
 * Defines `AgentEnv` (async trait, implemented by the daemon). It covers: emitting `Event`s and
@@ -255,7 +258,8 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
 * Tools (names are stable because they are exported over MCP): `read_file, write_file,
   edit_file, delete_file, list_dir, bash, search_symbols, grep, repo_map, outline,
   list_channels, read_channel, post_message, commit, vcs_status, vcs_diff`, and `memory_search,
-  memory_get, memory_write` (offered only when `AgentEnv::has_memory()`).
+  memory_get, memory_write` (offered only when `AgentEnv::has_memory()`; `memory_get` shows the room
+  messages a record points at, through `AgentEnv::memory_messages`).
   `tool_defs(for_external: bool)`: external (Claude Code) agents get only the collaboration,
   index and VCS tools, because they have their own file and shell tools.
   `invoke_tool(name, input) -> ToolOutput` is also used by the daemon for `Request::InvokeTool`.
@@ -290,7 +294,7 @@ sub-zero. Also:
 `thread new`, `send <room> <text>`, `tail <room> [-f]`, `chat <room>` (interactive REPL with
 streamed output), `agent spawn|ls|stop`, `perm ls|allow|deny`, `policy check <cat> <cmd>`,
 `search`, `grep`, `map`, `vcs log|branches|diff|merge|export|undo|deleted|recover`,
-`memory search|show|add|review|seed-aliases`, and `mcp --agent <id>` (→
+`memory search|get|add|review|seed-aliases <project|global> …`, and `mcp --agent <id>` (→
 `mlc_claude_code::mcp::serve_stdio`). Rooms are addressed as `project/#channel`,
 `project/forum/<thread title or id>`, or by raw ids. `--json` prints machine-readable output.
 

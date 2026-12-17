@@ -18,10 +18,12 @@ What landed (branch `feat/memory`). Keep this section current.
   - `memory_records`: id, category (NULL means global), tier, kind (decision / constraint / session / other),
     title, body, tags, author, session room, created_ms, changeset, needs_review;
   - `memory_pins`: `(path, version)` per record;
-  - `memory_edges`: `derived_from` / `depends_on`.
+  - `memory_edges`: `derived_from` / `depends_on`;
+  - `memory_messages`: the room messages a record points at (by id).
   Links must point at existing records, never at the record itself. Deleting a record or a project cascades.
 - **Protocol (additive):** `MemoryId`, the record and hit types in `mlc_protocol::memory`, and the requests
-  `MemorySearch`, `MemoryGet`, `MemoryWrite`, `MemoryReview`, `MemorySeedAliases` and `MemorySeen`.
+  `MemorySearch`, `MemoryGet`, `MemoryWrite`, `MemoryReview`, `MemorySeedAliases` and `MemorySeen`. `AgentEnv`
+  gained `has_memory`, `memory_search`, `memory_get`, `memory_write` and `memory_messages`, all with defaults.
 
 **Scope and search**
 - **Scope (owner decision):** memory is per project, plus a global tier. A search covers one project and the
@@ -44,7 +46,7 @@ What landed (branch `feat/memory`). Keep this section current.
     recency half when all matches share the same depth or time.
   - Graph distance runs over memory links only. It does not run through VCS change history (see open items).
 - **Current record:** agents may pass `current`. If they don't, mlcd uses the record the agent last fetched or
-  wrote in this session. People can pass it with `mlc memory search --near <id>`.
+  wrote in this session. People can pass it with `mlc memory search <project> --near <id> …`.
 
 **Hits and results**
 - **Cap and hits:**
@@ -57,8 +59,9 @@ What landed (branch `feat/memory`). Keep this section current.
     - `stale` plus `stale_paths`, `needs_review` and `low_confidence`.
 - **Staleness:** a hit is stale when a pinned path's current version differs from the pinned one, or the path is
   gone.
-  - The version is the file's content hash. "Current" means the agent's own branch head for its own project, and
-    `main` otherwise (and for people).
+  - The version is the file's content hash (its blob id in `mlc-vcs`). "Current" means the project's `main`, for
+    every reader, agents included. So a record an agent pinned on its unmerged branch reads as stale until that
+    change lands on `main` (DECISIONS 53).
   - Lookups are lazy: one tree read per project per call, and only for the pins of hits being returned.
   - Global records cannot pin files, so they are never flagged.
   - Stale hits are always returned and flagged.
@@ -66,7 +69,7 @@ What landed (branch `feat/memory`). Keep this section current.
   A query expands to the whole query plus per-word substitutions, and alias matches are discounted
   (`ALIAS_DISCOUNT`). A query shorter than 3 characters is accepted when it is an alias key. Broken config files
   produce a warning in the result and fall back to the defaults. Neither file is ever created by Malachite.
-- **Seeding aliases:** `mlc memory seed-aliases [-p project]` (`MemorySeedAliases`) writes
+- **Seeding aliases:** `mlc memory seed-aliases <project>` (`MemorySeedAliases`) writes
   `$MLC_HOME/memory/aliases.proposed.toml` and never writes `aliases.toml`.
   - Sources: the `docs/DECISIONS.md` (or `DECISIONS.md`) headings and bold list leads on each project's `main`,
     plus the last 500 change messages there.
@@ -83,13 +86,24 @@ What landed (branch `feat/memory`). Keep this section current.
   - alias suggestions (the entries whose key or alternates fuzzily match a query word, at most 6);
   - a hint pointing at `aliases.toml`.
 
+**One search path (request = tool)**
+- `MemorySearch` (the CLI, the future Memory panel) and the agents' `memory_search` tool call the same function in
+  mlcd with the same records, ranking and staleness. The tool's text is `mlc_agent::render_memory_results` of
+  that result.
+- Only the session differs. A person's search is a session that ends with the call: a record already listed by an
+  earlier query of the same batch comes back as its id. An agent's session lasts while it runs.
+- So on a fresh agent session the tool returns exactly the rendering of the request's result.
+  `crates/mlc-daemon/tests/memory.rs` checks this for a fixed batch that includes a truncated group and a stale
+  hit.
+
 **Agent tools, sessions and writes**
 - **Agent tools** (`mlc-agent`; also exported over MCP to Claude Code agents): `memory_search`, `memory_get` and
   `memory_write`. They are offered only when `AgentEnv::has_memory()`. An agent reads its own project's records
   and the global tier only.
 - **Session dedupe:** mlcd keeps it per agent session in memory, keyed by the agent's runtime, and drops it when
   the session ends (stop, finish, restart). A record sent in full once is afterwards listed by id under
-  `already_seen` and does not take a cap slot. Records an agent writes count as sent. The UI can read the list
+  `already_seen` and does not take a cap slot. Records an agent writes or fetches with `memory_get` count as
+  sent. The UI can read the list
   with `MemorySeen { agent }` to highlight what an agent has "read". People's searches have no session.
 - **Write tiers:**
   - **Searchable:** short records. Title ≤ 200 chars, body ≤ 2000, ≤ 16 tags, ≤ 32 pins and ≤ 32 links. Agent
@@ -97,11 +111,23 @@ What landed (branch `feat/memory`). Keep this section current.
     - the author (the agent) and the session room;
     - the agent branch head as the change;
     - pins at their versions on that branch. A path that is not committed there is refused.
-    They are flagged `needs_review`, and `mlc memory review <id>` (`MemoryReview`) clears the flag. A person's
-    write (`mlc memory add`) uses `main` and is not flagged.
-  - **Unindexed:** an id-only tier in the same table, never matched by search. Agents write to it freely; the
-    body limit is 100k chars and there is no review flag. Room messages remain the full transcripts.
-- **CLI:** `mlc memory search|show|add|review|seed-aliases` (`--json` everywhere).
+    They are flagged `needs_review`. A person's write (`mlc memory add`) uses `main` and is not flagged.
+  - **Unindexed:** an id-only tier in the same table, never matched by search. A record there is a title (plus a
+    short note) and the ids of existing room messages (`messages`, required). The transcript stays in the room
+    and is never copied. Agents write to it freely, with no review flag.
+    - Messages must exist and belong to the writer's project. A person's global record may point anywhere.
+    - Agents find message ids with `read_channel { ids: true }`, and `post_message` names the message it posted.
+    - `memory_get` shows the messages inline (the agent's own project's only; gone ones are named).
+    - Searchable records may point at messages too, as extra provenance.
+- **Review:** `MemoryReview { category, accept, reject }` lists the queue: agent-written searchable records not
+  yet accepted, for the project plus the global tier.
+  - Accepting clears `needs_review`. Rejecting deletes the record; only queued records can be rejected.
+  - Every id is checked before anything changes.
+- **CLI:** `mlc memory search|get|add|review|seed-aliases <project> …`, with `--json` on all of them. `<project>`
+  is a project name or id, or `global` for the global tier when no project has that name.
+  - `get` is also `show`.
+  - `review` lists the queue; `--accept <id>` and `--reject <id>` are repeatable.
+  - `seed-aliases global` reads every project's sources.
 
 **Open items**
 - The UI Memory panel (`ops-and-memory-views.md`).
