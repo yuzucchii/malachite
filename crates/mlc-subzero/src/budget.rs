@@ -224,12 +224,19 @@ pub fn violations(
         }
     }
 
-    // Core pool, combined (every core owner's share is the whole pool).
-    let core: Vec<&OwnerUsage> = usage.per_owner.iter().filter(|u| is_core(&u.owner)).collect();
+    // Core pool, combined (every pooled core owner's share is the whole pool).
+    // A core owner whose share was raised beyond the pool (a daemon with
+    // `mem=` / `cpu=` header limits) has its own budget, checked per owner
+    // above, and stays out of the pool: it must not widen it for the others.
+    let pool_mem = CORE_RESERVE_MEM.min(usage.budget.mem_bytes);
+    let pool_cpu = CORE_RESERVE_CPU.min(usage.budget.cpu_cores);
+    let core: Vec<&OwnerUsage> = usage
+        .per_owner
+        .iter()
+        .filter(|u| is_core(&u.owner) && u.share.mem_bytes <= pool_mem && u.share.cpu_cores <= pool_cpu)
+        .collect();
     let pool_key = core_pool_strike_key();
     if core.len() > 1 {
-        let pool_mem = core.iter().map(|u| u.share.mem_bytes).max().unwrap_or(0);
-        let pool_cpu = core.iter().map(|u| u.share.cpu_cores).fold(0.0, f32::max);
         let used_mem = core.iter().map(|u| u.mem_bytes).fold(0u64, u64::saturating_add);
         let used_cpu: f32 = core.iter().map(|u| u.cpu_cores).sum();
         if let Some(o) = over_mem(used_mem, pool_mem)
@@ -653,6 +660,30 @@ mod tests {
         let one = &procs[..1];
         let u = usage(&hw(8, 16 * GIB), &b, &refs(one));
         assert!(violations(&u, &refs(one), &mut HashMap::new(), 10).is_empty());
+    }
+
+    #[test]
+    fn self_budgeted_daemon_leaves_core_pool() {
+        // mlcd with `# mlc: mem=4G` (supervisor applies header limits to shares).
+        let b = budget(8.0, 12 * GIB);
+        let procs = vec![
+            proc_(1, ProcOwner::Daemon("mlcd".into()), 3 * GIB, 0.1),
+            proc_(2, ProcOwner::Ui, 900 * MIB, 0.1),
+        ];
+        let mut u = usage(&hw(8, 16 * GIB), &b, &refs(&procs));
+        for ou in &mut u.per_owner {
+            if ou.owner == ProcOwner::Daemon("mlcd".into()) {
+                ou.share.mem_bytes = 4 * GIB;
+            }
+        }
+        assert!(violations(&u, &refs(&procs), &mut HashMap::new(), 10).is_empty());
+        // Over its own limit it is still enforced.
+        let procs = vec![proc_(1, ProcOwner::Daemon("mlcd".into()), 5 * GIB, 0.1)];
+        let mut u = usage(&hw(8, 16 * GIB), &b, &refs(&procs));
+        u.per_owner[0].share.mem_bytes = 4 * GIB;
+        let v = violations(&u, &refs(&procs), &mut HashMap::new(), 10);
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].owner, ProcOwner::Daemon("mlcd".into()));
     }
 
     #[test]
