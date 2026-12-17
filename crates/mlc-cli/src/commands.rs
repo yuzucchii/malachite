@@ -1676,6 +1676,62 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
                 }
             }
         }
+        VcsCmd::Gc { project, dry_run, aggressive, recover } => {
+            let cat = resolve_category(c, &project).await?;
+            if let Some(id) = recover {
+                c.call(Request::VcsGcRecover { category: cat.id, id: id.clone() }).await?;
+                if ctx.json {
+                    out_json(&serde_json::json!({ "recovered": id }));
+                } else {
+                    outln(&format!("recovered {} (reference it before the next-but-one gc, or it is collected again)", yellow(&id)));
+                }
+                return Ok(0);
+            }
+            let Response::Gc(r) = c.call(Request::VcsGc { category: cat.id, dry_run, aggressive }).await? else {
+                return Err(anyhow!("unexpected answer from mlcd"));
+            };
+            if ctx.json {
+                out_json(&r);
+                return Ok(0);
+            }
+            let verb = if r.dry_run { "would free" } else { "freed" };
+            outln(&format!(
+                "{} {}: {verb} {} ({} of {} objects unreachable), checkout caches {}, segments {} → {}{}",
+                if r.dry_run { dim("dry run") } else { bold(&format!("gc cycle {}", r.cycle)) },
+                bold(&cat.name),
+                bold(&crate::format::bytes(r.bytes_freed)),
+                r.condemned,
+                r.objects,
+                crate::format::bytes(r.checkout_bytes_freed),
+                r.segments_in,
+                r.segments_out,
+                dim(&format!("  ({} ms, mark {} ms)", r.total_ms, r.mark_ms)),
+            ));
+            if r.cruft_bytes > 0 {
+                outln(&dim(&format!("{} recoverable for 24 h (mlc vcs gc {} --recover <id>)", crate::format::bytes(r.cruft_bytes), project)));
+            }
+            if r.missing > 0 {
+                eprintln!("{} {} referenced objects are missing: run `mlc vcs fsck {project}`", red("warning:"), r.missing);
+            }
+        }
+        VcsCmd::Fsck { project } => {
+            let cat = resolve_category(c, &project).await?;
+            let Response::Fsck(r) = c.call(Request::VcsFsck { category: cat.id }).await? else {
+                return Err(anyhow!("unexpected answer from mlcd"));
+            };
+            if ctx.json {
+                out_json(&r);
+            } else {
+                outln(&format!("{} reachable, {} verified", r.reachable, r.verified));
+                for m in &r.missing {
+                    outln(&format!("{} {m}", red("missing")));
+                }
+                for m in &r.corrupt {
+                    outln(&format!("{} {m}", red("corrupt")));
+                }
+            }
+            return Ok(if r.missing.is_empty() && r.corrupt.is_empty() { 0 } else { 1 });
+        }
         VcsCmd::Export { project, branch } => {
             let cat = resolve_category(c, &project).await?;
             let b = branch.clone().unwrap_or_else(|| "main".into());

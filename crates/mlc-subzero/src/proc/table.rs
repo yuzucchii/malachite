@@ -67,6 +67,8 @@ struct Meta {
     reported_state: ProcState,
     /// When the exit was observed.
     exited_ms: Option<Millis>,
+    /// Command name last seen; a change means the process exec'd.
+    comm: String,
 }
 
 /// Relative memory change that counts as an update.
@@ -241,6 +243,7 @@ impl ProcTable {
                 reported_cpu: t.info.cpu_cores,
                 reported_state: t.info.state.clone(),
                 exited_ms: None,
+                comm: String::new(),
             },
         );
         self.procs.insert(key, t);
@@ -436,11 +439,24 @@ impl ProcTable {
             if is_exited(&t.info.state) {
                 continue;
             }
+            let Some(m) = self.meta.get_mut(key) else { continue };
+            let mut execd = false;
             if let Some((b, _)) = live.get(&key.pid) {
                 t.info.ppid = b.ppid;
                 t.info.pgid = b.pgid;
+                // exec(2) keeps pid and start time but replaces argv (a bash
+                // daemon script that `exec`s mlcd): refresh it.
+                if m.comm != b.comm {
+                    execd = !m.comm.is_empty();
+                    m.comm = b.comm.clone();
+                    if execd
+                        && let Some(a) = darwin::proc_args(key.pid)
+                        && !a.argv.is_empty()
+                    {
+                        t.info.argv = a.argv;
+                    }
+                }
             }
-            let Some(m) = self.meta.get_mut(key) else { continue };
             if fresh.contains(key) && t.last_sample_ms == now {
                 continue;
             }
@@ -461,7 +477,7 @@ impl ProcTable {
                 (t.info.mem_bytes as f64 - m.reported_mem as f64).abs() > m.reported_mem as f64 * MEM_DELTA
             };
             let cpu_changed = (t.info.cpu_cores - m.reported_cpu).abs() >= CPU_DELTA;
-            if mem_changed || cpu_changed || t.info.state != m.reported_state {
+            if execd || mem_changed || cpu_changed || t.info.state != m.reported_state {
                 m.reported_mem = t.info.mem_bytes;
                 m.reported_cpu = t.info.cpu_cores;
                 m.reported_state = t.info.state.clone();

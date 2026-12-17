@@ -101,10 +101,11 @@ The owner was away while these were made. Each entry gives the decision and the 
 35. **`malachite` is a thin launcher.** It asks sub-zero to `LaunchUi`. The real GUI binary is `malachite-ui`.
     `malachite --mock` runs the GUI in-process for development. The KDL watcher starts only in the real binary
     (`mlc_ui_app::start_watchers`), because GPUI's deterministic test scheduler rejects the FSEvents thread.
-36. **Open (owner):** mlcd shares the 1.5 GiB / 1-core core reserve with the UI and the CLI. Under sustained
-    pressure sub-zero can therefore deprioritize, and eventually TERM, mlcd itself. `restart=always` brings it back,
-    but running turns are interrupted. Options: `# mlc: mem=4G` in `mlcd.bash` (supported) or exempt `Daemon`
-    owners from TERM/KILL. Left as is for now.
+36. **mlcd has its own 4 GiB budget.** The shipped `mlcd.bash` declares `# mlc: mem=4G`. A core owner whose
+    header share exceeds the 1.5 GiB / 1-core core reserve leaves the shared core pool and is checked only against
+    its own limit, so the UI and CLI can't push mlcd into enforcement and mlcd can't widen the pool for them.
+    Daemons are still not exempt from TERM/KILL: an mlcd above 4 GiB is treated as a leak and restarted
+    (`restart=always`). Existing `mlcd.bash` files are never overwritten; add the header by hand.
 37. **Delegates only answer; they don't edit.** `claude -p` runs with no permission-prompt tool, so anything not
     pre-allowed is denied. `codex exec` runs with `--sandbox read-only` and `gemini -p` without auto-approval.
     codex and gemini are not wrapped in Malachite's Seatbelt profile, because nesting `sandbox-exec` breaks codex's

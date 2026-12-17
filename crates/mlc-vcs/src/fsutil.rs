@@ -8,6 +8,19 @@ use std::path::{Component, Path, PathBuf};
 
 /// Write `data` to `path` atomically (tmp file + rename).
 pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    write_replace(path, data, false)
+}
+
+/// [`atomic_write`] that is also durable: the tmp file is fsynced before the
+/// rename and the directory after it, so a power loss leaves either the old
+/// or the complete new file (never an empty one behind the new name). For
+/// files whose loss costs correctness, not just time (the object index
+/// checkpoint after a GC sweep, `objects/gc.state`).
+pub(crate) fn atomic_write_durable(path: &Path, data: &[u8]) -> Result<()> {
+    write_replace(path, data, true)
+}
+
+fn write_replace(path: &Path, data: &[u8], durable: bool) -> Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).at(dir)?;
     static C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -17,11 +30,21 @@ pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
         path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
         std::process::id()
     ));
-    {
+    let written = (|| -> Result<()> {
         let mut f = std::fs::File::create(&tmp).at(&tmp)?;
         f.write_all(data).at(&tmp)?;
+        if durable {
+            fsync(&f).at(&tmp)?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = written.and_then(|()| std::fs::rename(&tmp, path).at(path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    std::fs::rename(&tmp, path).at(path)?;
+    if durable {
+        std::fs::File::open(dir).and_then(|d| fsync(&d)).at(dir)?;
+    }
     Ok(())
 }
 

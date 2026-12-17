@@ -44,7 +44,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
-const HEADER: usize = 32 + 4 + 1;
+pub(crate) const HEADER: usize = 32 + 4 + 1;
 const FLAG_ZSTD: u8 = 1;
 const SEGMENT_MAX: u64 = 512 << 20;
 const COMPRESS_MIN: usize = 64;
@@ -56,7 +56,6 @@ const GC_STATE_VERSION: u32 = 1;
 /// Repack output in progress (M3); ignored and removed by open.
 pub(crate) const GC_TMP_PREFIX: &str = ".gc-tmp-";
 /// Retired segments (M3); never indexed by open.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const CRUFT_DIR: &str = "cruft";
 
 /// Segment writer states (`Segment::state`).
@@ -95,11 +94,16 @@ struct Segment {
     /// `SEG_POOLED` (its writer is idle in the pool) or `SEG_OUT` (its writer
     /// is checked out by a `put` or a [`WriteSession`]).
     state: AtomicU8,
+    /// Every record below this offset is in the index (or was superseded):
+    /// a checkpoint records it as the scan start, so records whose index
+    /// insert races the checkpoint's iteration are rescanned on open instead
+    /// of being skipped.
+    indexed: AtomicU64,
 }
 
 impl Segment {
     fn new(name: String, path: PathBuf, state: u8) -> Arc<Segment> {
-        Arc::new(Segment { name, path, map: RwLock::new(None), state: AtomicU8::new(state) })
+        Arc::new(Segment { name, path, map: RwLock::new(None), state: AtomicU8::new(state), indexed: AtomicU64::new(0) })
     }
 }
 
@@ -141,6 +145,9 @@ pub(crate) struct GenView {
     old_below: Vec<u64>,
     /// No writer can append to the segment; the only ones a sweep may touch.
     sealed: Vec<bool>,
+    /// When the watermark this cycle compares against was recorded (ms since
+    /// the epoch; `None`: never, or only the implicit open watermark).
+    pub(crate) prev_sealed_ms: Option<u64>,
 }
 
 impl GenView {
@@ -162,6 +169,8 @@ struct GenState {
     /// watermark (or existed at open: `u64::MAX`). The next cycle condemns
     /// only below these.
     latest: Vec<u64>,
+    /// When the latest watermark was recorded.
+    sealed_ms: Option<u64>,
 }
 
 /// `objects/gc.state`.
@@ -171,6 +180,9 @@ struct GcStateFile {
     generation: u64,
     /// The latest watermark: segment name -> length.
     watermark: BTreeMap<String, u64>,
+    /// When it was recorded (ms since the epoch; absent in M1 files).
+    #[serde(default)]
+    sealed_ms: Option<u64>,
 }
 
 /// The object store. `Send + Sync`; share it behind an `Arc` (the [`crate::Repo`] does).
@@ -189,6 +201,37 @@ pub struct ObjectStore {
     generations: Mutex<GenState>,
     /// Bumped by every writer rotation (`seal_generation`).
     rotation: AtomicU64,
+    /// Serializes index checkpoints with a GC sweep's relocate → checkpoint →
+    /// retire sequence (a checkpoint computed mid-relocation must never be
+    /// the last one written before a segment leaves).
+    ckpt_lock: Mutex<()>,
+    /// Mirror of `GenState::generation` (read by [`ObjectStore::write_ticket`]
+    /// without the generation lock, which a seal holds across fsyncs).
+    current_gen: AtomicU64,
+    /// Multi-step writes in flight: generation at their start -> count.
+    tickets: Mutex<BTreeMap<u64, usize>>,
+}
+
+/// A multi-step write in flight (store objects, then publish them by a head
+/// CAS or a state file), from [`ObjectStore::write_ticket`]. While it is held,
+/// no GC cycle condemns what the write stored or dedup-hit since it started:
+/// a cycle whose finalize finds a ticket from two or more generations ago
+/// condemns nothing (see `gc::mark_cycle`). Released on drop.
+pub(crate) struct WriteTicket<'a> {
+    store: &'a ObjectStore,
+    generation: u64,
+}
+
+impl Drop for WriteTicket<'_> {
+    fn drop(&mut self) {
+        let mut t = self.store.tickets.lock();
+        if let Some(n) = t.get_mut(&self.generation) {
+            *n -= 1;
+            if *n == 0 {
+                t.remove(&self.generation);
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -237,8 +280,11 @@ impl ObjectStore {
             // No writer of this process can hold an unpublished id from before
             // open, so every segment present now is old (implicit watermark).
             gc: Arc::new(GcHooks::new(n as u32)),
-            generations: Mutex::new(GenState { generation: 0, latest: vec![u64::MAX; n] }),
+            generations: Mutex::new(GenState { generation: 0, latest: vec![u64::MAX; n], sealed_ms: None }),
             rotation: AtomicU64::new(0),
+            ckpt_lock: Mutex::new(()),
+            current_gen: AtomicU64::new(0),
+            tickets: Mutex::new(BTreeMap::new()),
             dir,
         };
         store.rebuild_index()?;
@@ -268,30 +314,17 @@ impl ObjectStore {
         }
         for (i, seg) in segs.iter().enumerate() {
             let len = std::fs::metadata(&seg.path).at(&seg.path)?.len();
+            seg.indexed.store(start[i], Ordering::Relaxed);
             if len <= start[i] {
                 continue;
             }
             let f = File::open(&seg.path).at(&seg.path)?;
             // SAFETY: segments are append-only and never truncated while open.
             let map = unsafe { Mmap::map(&f) }.at(&seg.path)?;
-            let mut pos = start[i] as usize;
-            while pos + HEADER <= map.len() {
-                let mut h = [0u8; 32];
-                h.copy_from_slice(&map[pos..pos + 32]);
-                let plen = u32::from_le_bytes(map[pos + 32..pos + 36].try_into().unwrap());
-                let flags = map[pos + 36];
-                let end = pos + HEADER + plen as usize;
-                if end > map.len() {
-                    break; // torn tail
-                }
-                self.index.entry(ObjectId(h)).or_insert(Loc {
-                    seg: i as u32,
-                    off: (pos + HEADER) as u64,
-                    len: plen,
-                    flags,
-                });
-                pos = end;
-            }
+            let pos = scan_records(&map, start[i] as usize, |id, off, len, flags| {
+                self.index.entry(id).or_insert(Loc { seg: i as u32, off, len, flags });
+            });
+            seg.indexed.store(pos as u64, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -301,9 +334,17 @@ impl ObjectStore {
     /// v1 (`MLCIDX01`) and v2 (`MLCIDX02`) share the layout: the segment table
     /// lists `(name, scanned end)` and entries refer to positions in that
     /// table, which are mapped to slots by name. v1 listed every segment with
-    /// its slot as the position; v2 lists live segments only. A table entry
-    /// naming a segment that no longer exists (e.g. retired to `cruft/`
-    /// after the checkpoint) rejects the checkpoint: full rescan.
+    /// its slot as the position; v2 lists live segments only. A table row
+    /// naming a segment that no longer exists is skipped if no entry refers
+    /// to it (a GC sweep retired it to `cruft/` after relocating everything
+    /// out of it); otherwise the checkpoint is rejected: full rescan.
+    ///
+    /// A segment shorter than its listed end lost an unsynced tail (power
+    /// loss after the checkpoint was written). Only that segment is affected:
+    /// entries whose record no longer fits in it are dropped (their bytes are
+    /// gone either way) and the rest of the checkpoint stands. Rejecting it
+    /// would rescan every segment and re-index records a GC finalize removed
+    /// (whose children may already be in `cruft/`).
     fn load_checkpoint(&self, segs: &[Arc<Segment>]) -> Option<Vec<u64>> {
         let path = self.dir.join(CKPT_NAME);
         let data = std::fs::read(&path).ok()?;
@@ -315,16 +356,24 @@ impl ObjectStore {
         let nseg = r.u32()? as usize;
         let mut map_idx = Vec::with_capacity(nseg); // ckpt seg idx -> current idx
         let mut start = vec![0u64; segs.len()];
+        let mut short = vec![u64::MAX; segs.len()]; // current idx -> file length, if torn
         for _ in 0..nseg {
             let nlen = r.u16()? as usize;
             let name = std::str::from_utf8(r.take(nlen)?).ok()?.to_string();
             let scanned = r.u64()?;
-            let cur = segs.iter().position(|s| s.name == name)?;
+            let Some(cur) = segs.iter().position(|s| s.name == name) else {
+                map_idx.push(u32::MAX); // gone: fine unless an entry points there
+                continue;
+            };
             let flen = std::fs::metadata(&segs[cur].path).ok()?.len();
             if flen < scanned {
-                return None;
+                tracing::warn!(
+                    "{}: {flen} bytes, checkpoint covered {scanned}; records past the end are lost",
+                    segs[cur].path.display()
+                );
+                short[cur] = flen;
             }
-            start[cur] = scanned;
+            start[cur] = scanned.min(flen);
             map_idx.push(cur as u32);
         }
         let n = r.u64()? as usize;
@@ -337,6 +386,13 @@ impl ObjectStore {
             let len = r.u32()?;
             let flags = r.take(1)?[0];
             let seg = *map_idx.get(seg)?;
+            if seg == u32::MAX {
+                self.index.clear();
+                return None;
+            }
+            if off.saturating_add(len as u64) > short[seg as usize] {
+                continue; // in a lost tail
+            }
             self.index.insert(ObjectId(h), Loc { seg, off, len, flags });
         }
         Some(start)
@@ -347,17 +403,37 @@ impl ObjectStore {
     /// position in that list (tombstoned slots are skipped, together with any
     /// index entry still pointing at one).
     pub fn checkpoint(&self) -> Result<()> {
+        let _g = self.ckpt_lock.lock();
+        self.checkpoint_locked()
+    }
+
+    /// The checkpoint lock (GC sweep: relocate, checkpoint, retire).
+    pub(crate) fn ckpt_lock(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.ckpt_lock.lock()
+    }
+
+    /// [`ObjectStore::checkpoint`] with the lock held.
+    ///
+    /// Each segment's scan start is its `indexed` length taken **before** the
+    /// index is iterated, so a record whose insert races the iteration is
+    /// either in the entries or above the scan start (rescanned on open). A
+    /// closed segment is listed as fully scanned even if no entry points into
+    /// it any more (a GC sweep's sources between relocation and retirement):
+    /// its dead records are never re-indexed, and once it is gone the loader
+    /// skips its row.
+    pub(crate) fn checkpoint_locked(&self) -> Result<()> {
         let slots = self.segments.read().clone();
         // slot -> position in the checkpoint's segment table
         let mut pos = vec![u32::MAX; slots.len()];
         let mut live: Vec<&Arc<Segment>> = Vec::new();
+        let mut ends: Vec<u64> = Vec::new();
         for (i, s) in slots.iter().enumerate() {
             if let Some(s) = s {
                 pos[i] = live.len() as u32;
                 live.push(s);
+                ends.push(s.indexed.load(Ordering::Acquire));
             }
         }
-        let mut ends = vec![0u64; live.len()];
         let mut entries = Vec::with_capacity(self.index.len() * 49 + 64);
         let mut n = 0u64;
         for e in self.index.iter() {
@@ -365,10 +441,6 @@ impl ObjectStore {
             let Some(&p) = pos.get(loc.seg as usize) else { continue };
             if p == u32::MAX {
                 continue;
-            }
-            let end = loc.off + loc.len as u64;
-            if end > ends[p as usize] {
-                ends[p as usize] = end;
             }
             entries.extend_from_slice(&e.key().0);
             entries.extend_from_slice(&p.to_le_bytes());
@@ -387,7 +459,10 @@ impl ObjectStore {
         }
         out.extend_from_slice(&n.to_le_bytes());
         out.extend_from_slice(&entries);
-        crate::fsutil::atomic_write(&self.dir.join(CKPT_NAME), &out)?;
+        // Durable: after a sweep, a lost or torn checkpoint means a full
+        // rescan, which re-indexes condemned records whose children may
+        // already be in cruft (plan §2.5 M3 note (l)).
+        crate::fsutil::atomic_write_durable(&self.dir.join(CKPT_NAME), &out)?;
         self.new_objects.store(0, Ordering::Relaxed);
         Ok(())
     }
@@ -580,6 +655,8 @@ impl ObjectStore {
         self.bytes_written.fetch_add(w.buf.len() as u64, Ordering::Relaxed);
         self.new_objects.fetch_add(1, Ordering::Relaxed);
         self.index.insert(id, loc);
+        // Only this writer stores here; a checkpoint reads it (scan start).
+        w.segment.indexed.store(w.len, Ordering::Release);
         // During a cycle a new record is a barrier root too, so whatever it
         // references (e.g. a reused subtree) is traced at finalize.
         self.gc.log_new(id);
@@ -616,53 +693,40 @@ impl ObjectStore {
             None => return Err(VcsError::Corrupt(format!("segment {} missing", loc.seg))),
         };
         let end = loc.off + loc.len as u64;
-        let map = {
-            let g = seg.map.read();
-            g.as_ref().filter(|m| m.len() as u64 >= end).cloned()
-        };
-        let map = match map {
-            Some(m) => m,
-            None => {
-                let mut g = seg.map.write();
-                match g.as_ref().filter(|m| m.len() as u64 >= end) {
-                    Some(m) => m.clone(),
-                    None => {
-                        let f = match File::open(&seg.path) {
-                            Ok(f) => f,
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                            Err(e) => return Err(VcsError::Io { path: seg.path.clone(), source: e }),
-                        };
-                        // SAFETY: segments are append-only; bytes below `end` never change.
-                        let m = Arc::new(unsafe { Mmap::map(&f) }.at(&seg.path)?);
-                        if (m.len() as u64) < end {
-                            return Err(VcsError::Corrupt(format!("object {id} beyond end of {}", seg.name)));
-                        }
-                        *g = Some(m.clone());
-                        m
-                    }
-                }
-            }
-        };
+        let Some(map) = Self::mapping(&seg, end)? else { return Ok(None) };
+        if (map.len() as u64) < end {
+            return Err(VcsError::Corrupt(format!("object {id} beyond end of {}", seg.name)));
+        }
         let kind = ObjectKind::from_u8(loc.flags >> 4)
             .ok_or_else(|| VcsError::Corrupt(format!("object {id} has bad kind")))?;
-        let bytes = &map[loc.off as usize..end as usize];
-        let body = if loc.flags & FLAG_ZSTD != 0 {
-            if bytes.len() < 4 {
-                return Err(VcsError::Corrupt(format!("object {id} truncated")));
-            }
-            let raw = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
-            DECOMPRESSOR.with(|d| -> Result<Vec<u8>> {
-                let mut d = d.borrow_mut();
-                if d.is_none() {
-                    *d = Some(zstd::bulk::Decompressor::new()?);
-                }
-                let out = d.as_mut().unwrap().decompress(&bytes[4..], raw)?;
-                Ok(out)
-            })?
-        } else {
-            bytes.to_vec()
-        };
+        let body = decode_payload(id, loc.flags, &map[loc.off as usize..end as usize])?;
         Ok(Some((kind, body)))
+    }
+
+    /// The segment's mapping, covering at least `end` bytes if the file is
+    /// that long (refreshed lazily). `Ok(None)`: the file is gone.
+    fn mapping(seg: &Segment, end: u64) -> Result<Option<Arc<Mmap>>> {
+        {
+            let g = seg.map.read();
+            if let Some(m) = g.as_ref().filter(|m| m.len() as u64 >= end) {
+                return Ok(Some(m.clone()));
+            }
+        }
+        let mut g = seg.map.write();
+        if let Some(m) = g.as_ref().filter(|m| m.len() as u64 >= end) {
+            return Ok(Some(m.clone()));
+        }
+        let f = match File::open(&seg.path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(VcsError::Io { path: seg.path.clone(), source: e }),
+        };
+        // SAFETY: segments are append-only; bytes below `end` never change.
+        let m = Arc::new(unsafe { Mmap::map(&f) }.at(&seg.path)?);
+        if m.len() as u64 >= end {
+            *g = Some(m.clone());
+        }
+        Ok(Some(m))
     }
 
     /// Read an object and check its kind.
@@ -702,7 +766,7 @@ impl ObjectStore {
             .iter()
             .map(|s| s.as_ref().is_some_and(|s| s.state.load(Ordering::Acquire) != SEG_OUT))
             .collect();
-        GenView { generation: gens.generation, old_below, sealed }
+        GenView { generation: gens.generation, old_below, sealed, prev_sealed_ms: gens.sealed_ms }
     }
 
     /// Start a generation (the first step of a real GC cycle): rotate every
@@ -715,8 +779,14 @@ impl ObjectStore {
     /// Returns the view **this** cycle uses: the watermark recorded by the
     /// previous call (or the open), so an object must survive one full GC
     /// interval before it can be condemned.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn seal_generation(&self) -> Result<GenView> {
+        self.seal_generation_at(mlc_protocol::now_ms())
+    }
+
+    /// [`ObjectStore::seal_generation`], recording `now_ms` as the time of the
+    /// new watermark ([`GenView::prev_sealed_ms`] of the next cycle).
+    pub(crate) fn seal_generation_at(&self, now_ms: u64) -> Result<GenView> {
         let mut gens = self.generations.lock();
         let retired: Vec<Writer> = {
             let mut pool = self.pool.lock();
@@ -730,7 +800,12 @@ impl ObjectStore {
         let mut latest = gens.latest.clone();
         latest.resize(segs.len(), 0);
         let mut sealed = vec![false; segs.len()];
-        let mut file = GcStateFile { version: GC_STATE_VERSION, generation: gens.generation + 1, ..Default::default() };
+        let mut file = GcStateFile {
+            version: GC_STATE_VERSION,
+            generation: gens.generation + 1,
+            sealed_ms: Some(now_ms),
+            ..Default::default()
+        };
         for (i, s) in segs.iter().enumerate() {
             let Some(s) = s else { continue };
             let closed = s.state.load(Ordering::Acquire) == SEG_CLOSED;
@@ -747,13 +822,15 @@ impl ObjectStore {
             file.watermark.insert(s.name.clone(), len);
         }
         let data = serde_json::to_vec(&file).map_err(|e| VcsError::Other(e.to_string()))?;
-        crate::fsutil::atomic_write(&self.dir.join(GC_STATE_NAME), &data)?;
+        crate::fsutil::atomic_write_durable(&self.dir.join(GC_STATE_NAME), &data)?;
         let mut old_below = std::mem::replace(&mut gens.latest, latest);
         old_below.resize(segs.len(), 0);
         gens.generation = file.generation;
+        self.current_gen.store(file.generation, Ordering::SeqCst);
+        let prev_sealed_ms = gens.sealed_ms.replace(now_ms);
         // From now on dedup hits on anything below the new watermark are logged.
         self.gc.set_old_slots(segs.len() as u32);
-        Ok(GenView { generation: gens.generation, old_below, sealed })
+        Ok(GenView { generation: gens.generation, old_below, sealed, prev_sealed_ms })
     }
 
     /// Load `objects/gc.state` (generation counter and latest watermark).
@@ -771,6 +848,8 @@ impl ObjectStore {
         let mut gens = self.generations.lock(); // lock order: gen, then segments
         let segs = self.segments.read();
         gens.generation = file.generation;
+        self.current_gen.store(file.generation, Ordering::SeqCst);
+        gens.sealed_ms = file.sealed_ms;
         // Every segment present at open is already entirely old (implicit
         // watermark), so this only matters for consistency of the record.
         for (i, s) in segs.iter().enumerate() {
@@ -781,7 +860,25 @@ impl ObjectStore {
         }
     }
 
+    /// Register a multi-step write (see [`WriteTicket`]). Take it before the
+    /// first object is stored and drop it after the objects are published.
+    ///
+    /// The generation is read before the ticket is registered, so a seal
+    /// racing this call can only make the ticket look older (more
+    /// conservative), never younger than the write it covers.
+    pub(crate) fn write_ticket(&self) -> WriteTicket<'_> {
+        let generation = self.current_gen.load(Ordering::SeqCst);
+        *self.tickets.lock().entry(generation).or_insert(0) += 1;
+        WriteTicket { store: self, generation }
+    }
+
+    /// Generation at the start of the oldest multi-step write in flight.
+    pub(crate) fn oldest_write_ticket(&self) -> Option<u64> {
+        self.tickets.lock().keys().next().copied()
+    }
+
     /// Watermarks recorded so far (persisted).
+    #[cfg(test)]
     pub(crate) fn generation(&self) -> u64 {
         self.generations.lock().generation
     }
@@ -789,9 +886,10 @@ impl ObjectStore {
     /// Retire a sealed segment: tombstone its slot (never reused) and drop
     /// the store's reference to its mapping. Readers holding a stale `Loc`
     /// then re-read the index (see [`ObjectStore::get`]). The caller (M3
-    /// sweep) must have relocated every live record first; the file itself
-    /// is left where it is. Returns the segment's path.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// sweep) must have relocated every live record first and moves the file
+    /// into `cruft/` *before* calling this (a tombstoned slot whose file is
+    /// still a `seg-*` would be rescanned by the next open). Returns the
+    /// segment's path.
     pub(crate) fn retire_segment(&self, slot: u32) -> Result<PathBuf> {
         let mut segs = self.segments.write();
         let s = segs
@@ -817,7 +915,6 @@ impl ObjectStore {
     }
 
     /// Slot and name of every live segment.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn live_segments(&self) -> Vec<(u32, String)> {
         self.segments
             .read()
@@ -825,6 +922,75 @@ impl ObjectStore {
             .enumerate()
             .filter_map(|(i, s)| s.as_ref().map(|s| (i as u32, s.name.clone())))
             .collect()
+    }
+
+    // ───────────────────────────── GC sweep primitives (plan §2.5) ─────────────────────────────
+
+    /// This process's writer-name prefix (unique per open).
+    pub(crate) fn session(&self) -> &str {
+        &self.session
+    }
+
+    /// Path of a live slot, if its segment is closed (no writer).
+    pub(crate) fn closed_segment_path(&self, slot: u32) -> Option<PathBuf> {
+        let segs = self.segments.read();
+        let s = segs.get(slot as usize)?.as_ref()?;
+        (s.state.load(Ordering::Acquire) == SEG_CLOSED).then(|| s.path.clone())
+    }
+
+    /// A mapping of a live slot covering at least `len` bytes. `Ok(None)`:
+    /// tombstoned or the file is gone.
+    pub(crate) fn map_segment(&self, slot: u32, len: u64) -> Result<Option<Arc<Mmap>>> {
+        let seg = match self.segments.read().get(slot as usize) {
+            Some(Some(s)) => s.clone(),
+            _ => return Ok(None),
+        };
+        Self::mapping(&seg, len)
+    }
+
+    /// Add a finished repack output (`len` bytes, fsynced, in place under
+    /// `name`) as a closed segment. Its records are copies of records that
+    /// were below the latest watermark, so the segment counts as entirely
+    /// below it too: the next cycle may condemn them, and dedup hits on them
+    /// are logged from now on (before any index entry points here).
+    pub(crate) fn register_segment(&self, name: String, path: PathBuf, len: u64) -> u32 {
+        let mut gens = self.generations.lock(); // lock order: gen, then segments
+        let seg = Segment::new(name, path, SEG_CLOSED);
+        seg.indexed.store(len, Ordering::Release);
+        let slot = {
+            let mut segs = self.segments.write();
+            segs.push(Some(seg));
+            (segs.len() - 1) as u32
+        };
+        if gens.latest.len() <= slot as usize {
+            gens.latest.resize(slot as usize + 1, 0);
+        }
+        gens.latest[slot as usize] = u64::MAX;
+        self.gc.set_old_slots(slot + 1);
+        slot
+    }
+
+    /// Point `id` at its copy `to` if it is still at `from` (plan §2.5 step
+    /// 5: readers see either copy, both are valid). False if it moved or left.
+    pub(crate) fn relocate(&self, id: &ObjectId, from: &Loc, to: Loc) -> bool {
+        match self.index.get_mut(id) {
+            Some(mut l) if *l == *from => {
+                *l = to;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Remove a condemned `id` if it is still at `at`. The caller holds the
+    /// exclusive `gc_gate` (finalize). True if removed.
+    pub(crate) fn remove_condemned(&self, id: &ObjectId, at: &Loc) -> bool {
+        self.index.remove_if(id, |_, l| l == at).is_some()
+    }
+
+    /// Does the index entry of `id` live in `slot`?
+    pub(crate) fn indexed_in(&self, id: &ObjectId, slot: u32) -> bool {
+        self.index.get(id).is_some_and(|l| l.seg == slot)
     }
 }
 
@@ -865,6 +1031,44 @@ impl Drop for WriteSession<'_> {
             self.store.give_back(w);
         }
     }
+}
+
+/// Decode a record payload (`flags` bit 0: zstd with a raw-length prefix).
+pub(crate) fn decode_payload(id: &ObjectId, flags: u8, bytes: &[u8]) -> Result<Vec<u8>> {
+    if flags & FLAG_ZSTD == 0 {
+        return Ok(bytes.to_vec());
+    }
+    if bytes.len() < 4 {
+        return Err(VcsError::Corrupt(format!("object {id} truncated")));
+    }
+    let raw = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+    DECOMPRESSOR.with(|d| -> Result<Vec<u8>> {
+        let mut d = d.borrow_mut();
+        if d.is_none() {
+            *d = Some(zstd::bulk::Decompressor::new()?);
+        }
+        let out = d.as_mut().unwrap().decompress(&bytes[4..], raw)?;
+        Ok(out)
+    })
+}
+
+/// Walk the complete records of a segment image from `pos`:
+/// `f(id, payload offset, payload len, flags)`. Stops at a torn tail.
+/// Returns the end of the last complete record.
+pub(crate) fn scan_records(map: &[u8], mut pos: usize, mut f: impl FnMut(ObjectId, u64, u32, u8)) -> usize {
+    while pos + HEADER <= map.len() {
+        let mut h = [0u8; 32];
+        h.copy_from_slice(&map[pos..pos + 32]);
+        let plen = u32::from_le_bytes(map[pos + 32..pos + 36].try_into().unwrap());
+        let flags = map[pos + 36];
+        let end = pos + HEADER + plen as usize;
+        if end > map.len() {
+            break; // torn tail
+        }
+        f(ObjectId(h), (pos + HEADER) as u64, plen, flags);
+        pos = end;
+    }
+    pos
 }
 
 struct Reader<'a> {
@@ -1255,6 +1459,90 @@ mod tests {
         let new = s.loc(&a).unwrap();
         assert_ne!(new.seg, old.seg, "a fresh record, not a resurrection");
         assert_eq!(s.get(&a).unwrap().1, b"condemned then rewritten");
+    }
+
+    #[test]
+    fn a_checkpoint_racing_writers_loses_no_record() {
+        // Records whose index insert lands in a DashMap shard the checkpoint
+        // has already visited, while a later record of the same segment is
+        // seen: the scan start must not skip the former (`Segment::indexed`).
+        for round in 0..20 {
+            let d = tempfile::tempdir().unwrap();
+            let s = ObjectStore::open(d.path()).unwrap();
+            let stop = std::sync::atomic::AtomicBool::new(false);
+            let ids: Vec<ObjectId> = std::thread::scope(|sc| {
+                let ck = sc.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        s.checkpoint().unwrap();
+                    }
+                });
+                let hs: Vec<_> = (0..4)
+                    .map(|t| {
+                        let s = &s;
+                        let stop = &stop;
+                        sc.spawn(move || {
+                            let mut v = Vec::new();
+                            for i in 0..4000 {
+                                if i == 3000 && t == 0 {
+                                    stop.store(true, Ordering::Relaxed); // last checkpoint races the rest
+                                }
+                                v.push(blob(s, &format!("r{round} t{t} {i}")));
+                            }
+                            v
+                        })
+                    })
+                    .collect();
+                let ids = hs.into_iter().flat_map(|h| h.join().unwrap()).collect();
+                ck.join().unwrap();
+                ids
+            });
+            drop(s); // no final checkpoint: the racing one is what open loads
+            let s = ObjectStore::open(d.path()).unwrap();
+            assert_eq!(s.len(), ids.len(), "round {round}");
+            for id in &ids {
+                assert!(s.contains(id));
+            }
+        }
+    }
+
+    #[test]
+    fn a_segment_shorter_than_its_checkpoint_only_loses_its_tail() {
+        // A power loss can cut an unsynced segment tail that a (durable)
+        // checkpoint already covers. The rest of the checkpoint must stand: a
+        // full rescan would re-index records a GC finalize removed from the
+        // other (sealed, fsynced) segments, whose children may be in cruft.
+        let d = tempfile::tempdir().unwrap();
+        let s = ObjectStore::open(d.path()).unwrap();
+        let keep = blob(&s, "keep");
+        let gone = blob(&s, "condemned");
+        s.seal_generation().unwrap(); // closes (and fsyncs) segment A
+        let b1 = blob(&s, "b1 survives");
+        let b2 = blob(&s, "b2 is cut by the power loss");
+        assert_ne!(s.loc(&b1).unwrap().seg, s.loc(&keep).unwrap().seg);
+        {
+            let _g = s.gc.gate_exclusive();
+            s.index.remove(&gone); // condemned by a finalize
+        }
+        s.checkpoint().unwrap();
+        let l2 = s.loc(&b2).unwrap();
+        let bpath = s.segments.read()[l2.seg as usize].as_ref().unwrap().path.clone();
+        drop(s);
+        let f = OpenOptions::new().write(true).open(&bpath).unwrap();
+        f.set_len(l2.off - HEADER as u64 + 10).unwrap(); // torn inside b2's header
+        drop(f);
+        let s = ObjectStore::open(d.path()).unwrap();
+        assert!(!s.contains(&gone), "a condemned record was re-indexed");
+        assert_eq!(s.get(&keep).unwrap().1, b"keep");
+        assert_eq!(s.get(&b1).unwrap().1, b"b1 survives");
+        assert!(!s.contains(&b2), "lost with the tail");
+        assert_eq!(s.len(), 2);
+        // New writes and a checkpoint round trip.
+        let c = blob(&s, "after");
+        s.checkpoint().unwrap();
+        drop(s);
+        let s = ObjectStore::open(d.path()).unwrap();
+        assert_eq!(s.len(), 3);
+        assert!(s.contains(&c) && !s.contains(&gone));
     }
 
     #[test]

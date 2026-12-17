@@ -13,8 +13,9 @@
 //!   restart on panic), materialized with APFS `clonefile(2)` when possible.
 //! * [`Repo::export_git`]: gix export to `refs/heads/malachite/<branch>`.
 //! * [`gc`]: snapshot + parallel mark, write barrier and generations,
-//!   [`Repo::fsck`], [`Repo::gc`] (dry run until M3; see
-//!   `docs/VCS_GC_PLAN.md`) and [`Repo::pin`].
+//!   [`Repo::fsck`], [`Repo::gc`] (dry run by default; a sweep repacks,
+//!   moves retired segments to `objects/cruft/` and expires them, see
+//!   `docs/VCS_GC_PLAN.md`), [`Repo::gc_recover`] and [`Repo::pin`].
 //!
 //! All [`Repo`] methods are blocking; use `spawn_blocking` from async code.
 

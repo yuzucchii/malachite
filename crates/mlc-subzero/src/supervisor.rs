@@ -444,6 +444,14 @@ impl State {
         };
         let budget = budget::derive(&hw, &overrides);
         let daemon_set = DaemonSet::new(cfg.daemons_dir());
+        // The shipped scripts exist even without `subzero install` (writing one
+        // never enables it, and user edits are never overwritten), so
+        // `mlc daemon` can enable mlcd on any supervised data dir.
+        if cfg.run_daemons
+            && let Err(e) = daemon_set.ensure_defaults()
+        {
+            tracing::warn!("writing the default daemon scripts: {e:#}");
+        }
         let bin_dir = cfg.resolved_bin_dir();
         let daemons = cfg
             .run_daemons
@@ -771,6 +779,10 @@ impl State {
     // ── the tick ──
 
     fn tick(&mut self, now: Millis) {
+        // Before daemons start, so a foreign mlcd is on its way out (and holds
+        // them back) before the supervised one races it for the lock.
+        // Cheap: one lstat, one tiny read, one proc_pidinfo.
+        self.check_foreign_mlcd(now);
         let hold = !self.first_scan_done
             || (!self.reaped.is_empty() && now < self.hold_daemons_until);
         if !hold {
@@ -789,6 +801,7 @@ impl State {
             if self.cfg.reap_orphans {
                 self.reap_orphans(now);
             }
+
         }
         self.lifetimes(now);
         self.enforce_budget(now);
@@ -1002,6 +1015,70 @@ impl State {
         if !self.reaped.is_empty() {
             self.hold_daemons_until = now.saturating_add(self.cfg.enforce.term_grace.as_millis() as u64 + 1_000);
         }
+    }
+
+    /// An mlcd started before sub-zero (by hand, or by a pre-sub-zero build)
+    /// holds this data dir's lock, so the supervised one could only crash-loop
+    /// on "another mlcd is running" while clients talk to a daemon of another
+    /// version. It is Malachite's own process: terminate it (with its agents,
+    /// which share its process group) like a leftover of a previous run, and
+    /// start the supervised mlcd once it is gone.
+    fn check_foreign_mlcd(&mut self, now: Millis) {
+        let Some(d) = self.daemons.as_ref() else { return };
+        if !d.set().is_enabled("mlcd") {
+            return; // a hand-run mlcd is the user's business while mlcd is disabled
+        }
+        if self.replace_unsupervised_mlcd(now)
+            && let Some(d) = self.daemons.as_mut()
+            && d.gave_up("mlcd")
+        {
+            // It crash-looped on the lock; start it again once the old one is gone.
+            let _ = d.restart("mlcd");
+        }
+    }
+
+    /// Returns whether a foreign mlcd is being terminated.
+    fn replace_unsupervised_mlcd(&mut self, now: Millis) -> bool {
+        let lock = self.cfg.data_dir.join("mlcd.lock");
+        let Some(pid) = std::fs::read_to_string(&lock).ok().and_then(|s| s.trim().parse::<u32>().ok()) else {
+            return false;
+        };
+        let Some(info) = darwin::bsd_info(pid) else { return false };
+        // Same user, really an mlcd, and serving this data dir.
+        if info.uid != unsafe { libc::getuid() } || !(info.comm == "mlcd" || info.comm.ends_with("/mlcd")) {
+            return false;
+        }
+        let Some(args) = darwin::proc_args(pid) else { return false };
+        let exe_is_mlcd = args.argv.first().is_some_and(|a| a == "mlcd" || a.ends_with("/mlcd"));
+        let serves_home = match args.env_get("MLC_HOME") {
+            Some(h) => same_path(h, &self.cfg.data_dir),
+            None => self.default_home,
+        };
+        if !exe_is_mlcd || !serves_home {
+            return false;
+        }
+        if self.live_by_pid().contains_key(&pid) {
+            return false; // already supervised (this run), or being replaced
+        }
+        let Some(key) = self.table.register(
+            pid,
+            ProcOwner::Daemon("mlcd".into()),
+            LifetimeKind::Daemon,
+            None,
+            Some("mlcd".into()),
+        ) else {
+            return false;
+        };
+        // The enforcer signals the group only when mlcd leads it.
+        let action = self.enforcer.terminate(key, info.pgid, self.cfg.enforce.term_grace, now);
+        debug_assert!(matches!(action, EnforceAction::Term | EnforceAction::Kill));
+        self.reaped.insert(key);
+        let reason = format!("mlcd pid {pid} was started outside sub-zero; replacing it with the supervised one");
+        tracing::warn!(pid, "{reason}");
+        self.emit(SzEvent::Enforced { key, owner: ProcOwner::Daemon("mlcd".into()), action: EnforceAction::Reaped, reason });
+        self.sync_state(key);
+        self.hold_daemons_until = now.saturating_add(self.cfg.enforce.term_grace.as_millis() as u64 + 1_000);
+        true
     }
 
     // ── requests ──
