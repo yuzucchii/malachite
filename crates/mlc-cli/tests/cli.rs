@@ -107,6 +107,24 @@ fn world() -> World {
     }
 }
 
+/// The fake's agent as a status row: busy with a task, or offline.
+fn fake_status(w: &World, busy: bool) -> lifecycle::AgentStatusEntry {
+    let mut agent = w.agent.clone();
+    agent.state = if busy {
+        AgentState::Thinking
+    } else {
+        AgentState::Stopped
+    };
+    lifecycle::AgentStatusEntry {
+        lifecycle: agent.state.lifecycle(),
+        agent,
+        current_task: busy.then(|| "fix the parser".into()),
+        last_active_ms: now_ms(),
+        resident: busy,
+        builtin: false,
+    }
+}
+
 /// One merge of the agent's branch into main, waiting on `notes.txt`.
 fn fake_merge(agent: &AgentInfo) -> PendingMerge {
     let change = |byte: u8, author: Author, branch: &str, message: &str| ChangesetInfo {
@@ -232,6 +250,25 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
             }
             Request::ListThreads { .. } => Ok(Response::Threads(vec![])),
             Request::ListAgents { .. } => Ok(Response::Agents(vec![w.agent.clone()])),
+            // ── C1 lifecycle: the fake's agent is busy with one task ──
+            Request::AgentStatus { .. } => Ok(Response::AgentStatuses(vec![fake_status(&w, true)])),
+            Request::AgentOn { .. } => Ok(Response::AgentSwitched(lifecycle::AgentSwitch {
+                status: fake_status(&w, true),
+                outcome: lifecycle::SwitchOutcome::Unchanged,
+            })),
+            Request::AgentOff {
+                confirm_busy: false,
+                ..
+            } => Ok(Response::AgentSwitched(lifecycle::AgentSwitch {
+                status: fake_status(&w, true),
+                outcome: lifecycle::SwitchOutcome::NeedsConfirm {
+                    reason: "@coder is busy with \"fix the parser\"".into(),
+                },
+            })),
+            Request::AgentOff { .. } => Ok(Response::AgentSwitched(lifecycle::AgentSwitch {
+                status: fake_status(&w, false),
+                outcome: lifecycle::SwitchOutcome::Done { evicted: vec![] },
+            })),
             Request::History { room, .. } => Ok(Response::Messages(
                 w.history
                     .iter()
@@ -881,6 +918,35 @@ async fn listings() {
 
     let o = mlc(dir.path(), &sock, &["agent", "ls"]).await;
     assert!(o.stdout.contains("demo/#general"), "{}", o.stdout);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_on_off_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sock, w) = start_fake(dir.path()).await;
+
+    let o = mlc(dir.path(), &sock, &["agent", "status"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("STATE") && o.stdout.contains("TASK"), "{}", o.stdout);
+    assert!(o.stdout.contains("busy") && o.stdout.contains("fix the parser"), "{}", o.stdout);
+    assert!(o.stdout.contains("demo/#general"), "{}", o.stdout);
+    let o = mlc(dir.path(), &sock, &["--json", "agent", "status", "demo"]).await;
+    let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v[0]["current_task"], "fix the parser");
+
+    let o = mlc(dir.path(), &sock, &["agent", "on", "@coder"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stdout, "coder is already online\n");
+
+    let o = mlc(dir.path(), &sock, &["agent", "off", "coder"]).await;
+    assert_eq!(o.code, 1, "needs confirmation: {}", o.stdout);
+    assert!(o.stdout.contains("busy with \"fix the parser\"") && o.stdout.contains("--confirm"), "{}", o.stdout);
+    let o = mlc(dir.path(), &sock, &["agent", "off", "coder", "--confirm"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stdout, "coder is now offline\n");
+    let o = mlc(dir.path(), &sock, &["--json", "agent", "off", &format!("ag_{}", w.agent.id), "--confirm"]).await;
+    let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["status"]["lifecycle"], "offline", "{v}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
