@@ -40,11 +40,15 @@ pub struct DiffWidget {
     log_task: Option<Task<()>>,
     diff_task: Option<Task<()>>,
     branches_task: Option<Task<()>>,
+    /// `StoreState::meta_revision` last rendered (category name, authors).
+    synced_meta: Option<u64>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl DiffWidget {
-    /// `{"category": "<id>"}` pins a category; otherwise follows the selection.
+    /// `{"category": "<id>"}` pins a category; otherwise follows the
+    /// selection. `"branch"` and `"changeset"` (hex) restore the branch
+    /// filter and the selected changeset.
     pub fn new(state: Value, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = AppStore::global(cx);
         let branch_select = cx.new(|cx| {
@@ -80,9 +84,21 @@ impl DiffWidget {
             log_task: None,
             diff_task: None,
             branches_task: None,
+            synced_meta: None,
             _subscriptions: subs,
         };
         this.sync(cx);
+        if this.category.is_some() {
+            let changeset = state.get("changeset").and_then(Value::as_str).and_then(ChangesetId::from_hex);
+            match state.get("branch").and_then(Value::as_str).filter(|b| !b.is_empty()) {
+                Some(branch) => {
+                    this.set_branch(Some(branch.to_string()), cx);
+                    this.selected = changeset;
+                }
+                // The log requested by `sync` keeps (and loads) it.
+                None => this.selected = changeset,
+            }
+        }
         this
     }
 
@@ -119,12 +135,15 @@ impl DiffWidget {
     }
 
     fn sync(&mut self, cx: &mut Context<Self>) {
-        let (category, head) = {
+        let (category, head, meta) = {
             let s = self.store.read(cx);
             let cat = crate::effective_category(s, self.pinned);
             let head = cat.and_then(|c| s.commits.get(&c)).and_then(|v| v.first()).map(|c| c.id);
-            (cat, head)
+            (cat, head, s.meta_revision)
         };
+        if self.synced_meta.replace(meta) != Some(meta) {
+            cx.notify();
+        }
         if category != self.category {
             self.category = category;
             self.seen_head = head;
@@ -201,6 +220,8 @@ impl DiffWidget {
                         this.log = log;
                         let keep = this.selected.filter(|id| this.log.iter().any(|c| c.id == *id));
                         match keep {
+                            // Restored selection (see `new`) whose diff is not loaded yet.
+                            Some(id) if this.rows.is_empty() && !this.loading_diff => this.select(id, cx),
                             Some(_) => {}
                             None => {
                                 this.selected = None;
@@ -478,10 +499,19 @@ impl Widget for DiffWidget {
 
     fn icon(&self, _cx: &App) -> Option<SharedString> { Some(icons::DIFF.into()) }
 
+    /// Pinned category, branch filter and selected changeset (`null` when
+    /// all are default) so the dock can drop and recreate the widget.
     fn save_state(&self, _cx: &App) -> Value {
-        match self.pinned {
-            Some(c) => json!({ "category": c.to_string() }),
-            None => Value::Null,
+        let mut state = serde_json::Map::new();
+        if let Some(c) = self.pinned {
+            state.insert("category".into(), json!(c.to_string()));
         }
+        if let Some(b) = &self.branch {
+            state.insert("branch".into(), json!(b));
+        }
+        if let Some(id) = self.selected.filter(|id| self.log.first().map(|c| c.id) != Some(*id)) {
+            state.insert("changeset".into(), json!(id.to_hex()));
+        }
+        if state.is_empty() { Value::Null } else { Value::Object(state) }
     }
 }

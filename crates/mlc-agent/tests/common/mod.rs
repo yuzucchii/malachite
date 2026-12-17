@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 use anyhow::{anyhow, Result};
-use mlc_agent::{AgentCtx, AgentEnv, ChannelListing, DirEntry, ExecOutput, ExecRequest};
+use mlc_agent::{AgentCtx, AgentEnv, ChannelListing, DelegateOutput, DelegateRequest, DirEntry, ExecOutput, ExecRequest};
 use mlc_protocol::*;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -30,6 +30,12 @@ pub struct FakeEnv {
     pub agents: Mutex<Vec<AgentInfo>>,
     pub saved_session: Mutex<Option<String>>,
     pub category: CategoryId,
+    /// `release_task` calls (agent state at the time of the call).
+    pub released: Mutex<Vec<AgentId>>,
+    /// What `delegates()` reports (default: none).
+    pub delegate_clis: Mutex<Vec<String>>,
+    /// `delegate` calls.
+    pub delegated: Mutex<Vec<DelegateRequest>>,
 }
 
 pub struct Harness {
@@ -109,6 +115,9 @@ pub fn harness() -> Harness {
         agents: Mutex::new(vec![info.clone()]),
         saved_session: Mutex::new(None),
         category,
+        released: Mutex::new(vec![]),
+        delegate_clis: Mutex::new(vec![]),
+        delegated: Mutex::new(vec![]),
     });
     Harness { env, events, perms, info }
 }
@@ -258,6 +267,20 @@ impl AgentEnv for FakeEnv {
     }
     fn daemon_socket(&self) -> PathBuf { PathBuf::from("/fake/mlcd.sock") }
     fn mlc_binary(&self) -> PathBuf { PathBuf::from("/fake/bin/mlc") }
+
+    async fn release_task(&self, ctx: &AgentCtx) -> Result<()> {
+        self.released.lock().push(ctx.agent);
+        Ok(())
+    }
+
+    fn delegates(&self) -> Vec<String> { self.delegate_clis.lock().clone() }
+
+    async fn delegate(&self, _ctx: &AgentCtx, req: DelegateRequest) -> Result<DelegateOutput> {
+        let cli = req.cli.clone().unwrap_or_default();
+        let text = format!("delegated answer to: {}", req.prompt);
+        self.delegated.lock().push(req);
+        Ok(DelegateOutput { cli, text, exit_code: 0, timed_out: false })
+    }
 
     async fn delete_file(&self, _ctx: &AgentCtx, path: &str) -> Result<()> {
         self.files.lock().remove(&self.workdir.join(path)).map(|_| ()).ok_or_else(|| anyhow!("{path}: no such file"))

@@ -146,6 +146,10 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
                     .collect(),
             )),
             Request::ListPermissions { .. } => Ok(Response::Permissions(vec![])),
+            // Never answered: one-shot deadlines and the MCP drain grace.
+            Request::RepoMap { .. } | Request::InvokeTool { .. } => {
+                std::future::pending::<Result<Response, RpcError>>().await
+            }
             Request::AuthStatus => Ok(Response::AuthStatus(vec![AuthStatus {
                 provider: ProviderId::Xai,
                 state: AuthState::SignedOut,
@@ -554,7 +558,14 @@ struct Out {
 
 /// `mlc` confined to the temp dir: MLC_HOME and HOME there, inproc sub-zero at `<home>/sz.sock`.
 fn mlc_cmd(home: &Path) -> tokio::process::Command {
-    let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_mlc"));
+    confined(
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_mlc")),
+        home,
+    )
+}
+
+/// The environment of [`mlc_cmd`] on any command (e.g. a shell that runs `mlc`).
+fn confined(mut c: tokio::process::Command, home: &Path) -> tokio::process::Command {
     c.env("MLC_HOME", home)
         .env("HOME", home)
         .env("MLC_SUBZERO", "inproc")
@@ -1089,4 +1100,315 @@ async fn subzero_install_confirms_and_runs_the_binary() {
     assert_eq!(v["installed"], false);
     assert_eq!(v["inproc"], true);
     assert_eq!(v["status"]["version"], "0.1.0-fakesz");
+}
+
+// ───────────────────────────── lifetimes (create-wait-delete) ─────────────────────────────
+
+/// Run `c` (stdin stays an open pipe, so only the idle limit can end it) and
+/// return its output and wall time.
+async fn run_open_stdin(mut c: tokio::process::Command) -> (Out, Duration) {
+    let t0 = std::time::Instant::now();
+    let child = c
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let o = tokio::time::timeout(MLC_TIMEOUT, child.wait_with_output())
+        .await
+        .expect("mlc did not end on its own")
+        .unwrap();
+    (
+        Out {
+            code: o.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+        },
+        t0.elapsed(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn follow_modes_exit_when_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sock, _w) = start_fake(dir.path()).await;
+
+    // tail -f: nothing happens in the room, so it leaves after the (shrunk) idle limit.
+    let mut c = mlc_cmd(dir.path());
+    c.env("MLC_CLI_IDLE_MS", "700")
+        .arg("--socket")
+        .arg(&sock)
+        .args(["--no-autostart", "tail", "demo/#general", "-f"]);
+    let (o, took) = run_open_stdin(c).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(
+        o.stderr.contains("ends after 700ms without activity"),
+        "{}",
+        o.stderr
+    );
+    assert!(
+        o.stderr
+            .contains("stopped following demo/#general: no activity for 700ms"),
+        "{}",
+        o.stderr
+    );
+    assert!(o.stderr.contains("--for"), "{}", o.stderr);
+    assert!(took >= Duration::from_millis(700), "{took:?}");
+
+    // chat: typing counts as activity and pushes the end out.
+    let mut child = mlc_cmd(dir.path())
+        .env("MLC_CLI_IDLE_MS", "1000")
+        .arg("--socket")
+        .arg(&sock)
+        .args(["--no-autostart", "chat", "demo/#general"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    let mut stdin = child.stdin.take().unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    {
+        use tokio::io::AsyncWriteExt;
+        stdin.write_all(b"/help\n").await.unwrap();
+    }
+    let o = tokio::time::timeout(MLC_TIMEOUT, child.wait_with_output())
+        .await
+        .expect("chat did not end on its own")
+        .unwrap();
+    let took = t0.elapsed();
+    drop(stdin);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("left demo/#general: no activity for 1s (pass --for"),
+        "{stderr}"
+    );
+    assert!(
+        took >= Duration::from_millis(1600),
+        "typing didn't count: {took:?}"
+    );
+
+    // --for: a total, overriding the idle limit.
+    let mut c = mlc_cmd(dir.path());
+    c.env("MLC_CLI_IDLE_MS", "100")
+        .arg("--socket")
+        .arg(&sock)
+        .args([
+            "--no-autostart",
+            "tail",
+            "demo/#general",
+            "-f",
+            "--for",
+            "2s",
+        ]);
+    let (o, took) = run_open_stdin(c).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stderr.contains("--for 2s is up"), "{}", o.stderr);
+    assert!(took >= Duration::from_secs(2), "{took:?}");
+
+    // "forever" and more than 24h are refused up front.
+    for bad in ["forever", "25h", "0"] {
+        let o = mlc(
+            dir.path(),
+            &sock,
+            &["tail", "demo/#general", "-f", "--for", bad],
+        )
+        .await;
+        assert_eq!(o.code, 2, "--for {bad}: {}", o.stderr);
+        assert!(o.stderr.contains("--for"), "{}", o.stderr);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_shot_commands_have_a_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sock, _w) = start_fake(dir.path()).await;
+
+    // The fake never answers RepoMap.
+    let mut c = mlc_cmd(dir.path());
+    c.env("MLC_CLI_DEADLINE_MS", "800")
+        .arg("--socket")
+        .arg(&sock)
+        .args(["--no-autostart", "map", "demo"]);
+    let (o, took) = run_open_stdin(c).await;
+    assert_eq!(o.code, 124, "{}", o.stderr);
+    assert!(o.stderr.contains("gave up after 800ms"), "{}", o.stderr);
+    assert!(o.stderr.contains("one-shot deadline"), "{}", o.stderr);
+    assert!(o.stderr.contains("--for <duration>"), "{}", o.stderr);
+    assert!(took < Duration::from_secs(10), "{took:?}");
+
+    let o = mlc(dir.path(), &sock, &["--for", "1s", "map", "demo"]).await;
+    assert_eq!(o.code, 124, "{}", o.stderr);
+    assert!(o.stderr.contains("gave up after --for 1s"), "{}", o.stderr);
+
+    // Commands that finish in time are unaffected.
+    let o = mlc(dir.path(), &sock, &["--for", "5s", "cat", "ls"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+}
+
+// ───────────────────────────── mlc mcp never lingers ─────────────────────────────
+
+const PING: &[u8] = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n";
+
+fn pid_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 sends nothing.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Wait until `pid` is gone; SIGKILL it (we spawned it) and fail if it lingers.
+async fn assert_exits(pid: i32, within: Duration) {
+    let t0 = std::time::Instant::now();
+    while pid_alive(pid) {
+        if t0.elapsed() > within {
+            // SAFETY: plain kill(2) of a process this test started.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            panic!("mlc mcp (pid {pid}) still running after {within:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn read_line_timeout<R: tokio::io::AsyncBufRead + Unpin>(r: &mut R) -> String {
+    use tokio::io::AsyncBufReadExt;
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(10), r.read_line(&mut line))
+        .await
+        .expect("no line within 10s")
+        .unwrap();
+    line
+}
+
+fn spawn_mcp(home: &Path, sock: &Path, agent: &AgentId) -> tokio::process::Child {
+    mlc_cmd(home)
+        .arg("--socket")
+        .arg(sock)
+        .args(["mcp", "--agent", &agent.to_string()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_ends_on_stdin_eof() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let (sock, w) = start_fake(dir.path()).await;
+
+    // Plain EOF: answers, then exits 0 right away.
+    let mut child = spawn_mcp(dir.path(), &sock, &w.agent.id);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    stdin.write_all(PING).await.unwrap();
+    let line = read_line_timeout(&mut stdout).await;
+    assert!(line.contains("\"id\":1"), "{line}");
+    let t0 = std::time::Instant::now();
+    drop(stdin);
+    let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+        .await
+        .expect("mlc mcp lingered after stdin EOF")
+        .unwrap();
+    assert!(status.success());
+    assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+
+    // EOF with a request stuck in mlcd: answered requests are not waited on forever.
+    let mut child = spawn_mcp(dir.path(), &sock, &w.agent.id);
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"read_file\",\"arguments\":{}}}\n")
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(stdin);
+    let status = tokio::time::timeout(Duration::from_secs(15), child.wait())
+        .await
+        .expect("mlc mcp lingered with a stuck request after stdin EOF")
+        .unwrap();
+    assert!(status.success());
+    let mut err = String::new();
+    stderr.read_to_string(&mut err).await.unwrap();
+    assert!(err.contains("stdin closed; dropped requests"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_ends_when_its_parent_dies() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let (sock, w) = start_fake(dir.path()).await;
+    // A shell parent (standing in for `claude`) runs mlc mcp in the background
+    // on the shell's own stdin, prints its pid and waits.
+    let mut sh = confined(tokio::process::Command::new("/bin/sh"), dir.path());
+    sh.arg("-c")
+        .arg("\"$0\" \"$@\" <&0 & echo $!; wait")
+        .arg(env!("CARGO_BIN_EXE_mlc"))
+        .arg("--socket")
+        .arg(&sock)
+        .args(["mcp", "--agent", &w.agent.id.to_string()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut shell = sh.spawn().unwrap();
+    let mut stdin = shell.stdin.take().unwrap();
+    let mut stdout = BufReader::new(shell.stdout.take().unwrap());
+    let mut stderr = shell.stderr.take().unwrap();
+    let pid: i32 = read_line_timeout(&mut stdout).await.trim().parse().unwrap();
+    // It really is serving our pipe (not a /dev/null stdin that would EOF at once).
+    stdin.write_all(PING).await.unwrap();
+    let line = read_line_timeout(&mut stdout).await;
+    assert!(line.contains("\"id\":1"), "{line}");
+
+    shell.kill().await.unwrap(); // SIGKILL + reap: mlc mcp is orphaned
+    // stdin stays open on our side: only the parent watch can end it.
+    assert_exits(pid, Duration::from_secs(5)).await;
+    drop(stdin);
+    let mut err = String::new();
+    tokio::time::timeout(Duration::from_secs(5), stderr.read_to_string(&mut err))
+        .await
+        .expect("stderr still open")
+        .unwrap();
+    assert!(err.contains("parent process"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_ends_when_mlcd_hangs_up() {
+    let dir = tempfile::tempdir().unwrap();
+    // An mlcd that says hello, then closes the connection.
+    let sock = dir.path().join("mlcd.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut rd, mut wr) = s.into_split();
+                if let Ok(Some(f)) = read_frame::<_, ClientFrame>(&mut rd).await {
+                    let hello = ServerFrame::Response {
+                        id: f.id,
+                        result: Ok(Response::Hello {
+                            protocol_version: PROTOCOL_VERSION,
+                            daemon_version: "0.1.0-fake".into(),
+                        }),
+                    };
+                    write_frame(&mut wr, &hello).await.unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            });
+        }
+    });
+    let mut child = spawn_mcp(dir.path(), &sock, &AgentId::new());
+    let stdin = child.stdin.take(); // held open
+    let o = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .expect("mlc mcp lingered after mlcd hung up")
+        .unwrap();
+    drop(stdin);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{err}");
+    assert!(err.contains("connection to mlcd closed"), "{err}");
 }

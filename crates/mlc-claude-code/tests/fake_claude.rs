@@ -92,6 +92,8 @@ fn cfg(work: &Path, resume: Option<&str>) -> AgentSessionConfig {
         daemon_socket: PathBuf::from("/tmp/mlcd-test.sock"),
         mlc_binary: PathBuf::from("/usr/local/bin/mlc"),
         reasoning_effort: Some("high".into()),
+        env: vec![],
+        extra_write_paths: vec![],
     }
 }
 

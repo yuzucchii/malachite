@@ -70,6 +70,13 @@ pub(crate) struct Core {
     pub lifecycle: tokio::sync::Mutex<()>,
     /// Per-agent code indexes of the agents' working copies (lazy, in memory).
     pub agent_indexes: Mutex<HashMap<AgentId, Arc<crate::env::AgentIndex>>>,
+    /// Agents whose task is finished (`AgentState::Finished`), with their
+    /// summary. A finished agent stays finished: later state reports (e.g.
+    /// `Stopped` when its actor exits) are rewritten, it receives no more
+    /// messages, and its released working copy is never re-materialized.
+    finished: Mutex<HashMap<AgentId, String>>,
+    /// Finished agents whose release (process, working copy, build dir) is running.
+    pub releasing: Mutex<std::collections::HashSet<AgentId>>,
 }
 
 /// Agent → agent forwards allowed per pair within [`FORWARD_WINDOW`].
@@ -115,6 +122,8 @@ impl Core {
             forwards: Mutex::new(HashMap::new()),
             lifecycle: tokio::sync::Mutex::new(()),
             agent_indexes: Mutex::new(HashMap::new()),
+            finished: Mutex::new(HashMap::new()),
+            releasing: Mutex::new(Default::default()),
         }
     }
 
@@ -126,15 +135,23 @@ impl Core {
 
     /// Persist what needs persisting, then broadcast. Every event of the
     /// daemon goes through here (agents call it via `AgentEnv::emit`).
-    pub fn publish(&self, ev: Event) {
+    ///
+    /// Reasoning is broadcast live but never kept: the stored (and in-memory
+    /// live) copy of a message carries no reasoning text (see [`scrub_reasoning`]).
+    pub fn publish(&self, mut ev: Event) {
+        if let Event::AgentUpserted(info) = &mut ev {
+            self.keep_finished(info);
+        }
         let mut follow_up = None;
         match &ev {
             Event::MessageCreated(m) => {
                 {
+                    let mut kept = m.clone();
+                    scrub_reasoning(&mut kept);
                     let mut live = self.live.lock();
-                    if let Err(e) = self.store.insert_message(m) {
+                    if let Err(e) = self.store.insert_message(&kept) {
                         if e.is_constraint() && self.store.get_message(m.id).ok().flatten().is_some() {
-                            if let Err(e) = self.store.upsert_message(m) {
+                            if let Err(e) = self.store.upsert_message(&kept) {
                                 tracing::warn!("upsert message {:?}: {e}", m.id);
                             }
                         } else {
@@ -142,7 +159,7 @@ impl Core {
                         }
                     }
                     if m.status == MessageStatus::Streaming {
-                        live.insert(m.id, LiveMsg { msg: m.clone(), dirty: false });
+                        live.insert(m.id, LiveMsg { msg: kept, dirty: false });
                     }
                 }
                 if let Some(t) = m.room.thread
@@ -154,8 +171,13 @@ impl Core {
             Event::MessageDelta { id, delta, .. } => {
                 let mut live = self.live.lock();
                 if let Some(l) = live.get_mut(id) {
-                    l.msg.apply(delta);
-                    l.dirty = true;
+                    let parts = l.msg.parts.len();
+                    match blank_reasoning_delta(delta) {
+                        // Only the part's slot is kept (later deltas address parts by index).
+                        Some(blank) => l.msg.apply(&blank),
+                        None => l.msg.apply(delta),
+                    }
+                    l.dirty |= !matches!(delta, PartDelta::Reasoning { .. }) || l.msg.parts.len() != parts;
                 }
             }
             Event::MessageFinished { id, status, .. } => {
@@ -163,14 +185,17 @@ impl Core {
                 match live.remove(id) {
                     Some(mut l) => {
                         l.msg.status = status.clone();
+                        scrub_reasoning(&mut l.msg);
                         if let Err(e) = self.store.upsert_message(&l.msg) {
                             tracing::warn!("persist finished message {id:?}: {e}");
                         }
                     }
                     None => {
                         let st = status.clone();
-                        if let Err(e) = self.store.update_message(*id, move |m| m.status = st)
-                            && !e.is_not_found()
+                        if let Err(e) = self.store.update_message(*id, move |m| {
+                            m.status = st;
+                            scrub_reasoning(m);
+                        }) && !e.is_not_found()
                         {
                             tracing::warn!("finish message {id:?}: {e}");
                         }
@@ -178,7 +203,9 @@ impl Core {
                 }
             }
             Event::AgentUpserted(info) => {
-                if !self.is_shutting_down()
+                // While shutting down, states are not persisted (agents come
+                // back on the next start), except a finished task.
+                if (!self.is_shutting_down() || matches!(info.state, AgentState::Finished { .. }))
                     && let Err(e) = self.store.upsert_agent(info)
                 {
                     tracing::debug!("persist agent {:?}: {e}", info.id);
@@ -211,6 +238,8 @@ impl Core {
     }
 
     /// Newest-last history with streaming messages overlaid from memory.
+    /// Never contains reasoning (rows written before reasoning was dropped
+    /// from persistence are scrubbed on the way out).
     pub fn history(&self, room: Room, before: Option<MessageId>, limit: u32) -> RpcResult<Vec<Message>> {
         let mut msgs = self.store.history(room, before, limit)?;
         let live = self.live.lock();
@@ -218,12 +247,37 @@ impl Core {
             if let Some(l) = live.get(&m.id) {
                 *m = l.msg.clone();
             }
+            scrub_reasoning(m);
         }
         Ok(msgs)
     }
 
     /// Current in-memory version of a streaming message.
     pub fn live_message(&self, id: MessageId) -> Option<Message> { self.live.lock().get(&id).map(|l| l.msg.clone()) }
+
+    // ───────────────────────────── finished tasks ─────────────────────────────
+
+    /// Has this agent finished its task (`finish_task`)?
+    pub fn is_finished(&self, id: AgentId) -> bool { self.finished.lock().contains_key(&id) }
+
+    /// Remember a finished agent (its summary), e.g. when restored from the store.
+    pub fn mark_finished(&self, id: AgentId, summary: String) { self.finished.lock().insert(id, summary); }
+
+    /// A finished task stays finished: record `Finished` reports and rewrite
+    /// any later state of a finished agent back to `Finished`.
+    fn keep_finished(&self, info: &mut AgentInfo) {
+        let mut finished = self.finished.lock();
+        match &info.state {
+            AgentState::Finished { summary } => {
+                finished.insert(info.id, summary.clone());
+            }
+            _ => {
+                if let Some(summary) = finished.get(&info.id) {
+                    info.state = AgentState::Finished { summary: summary.clone() };
+                }
+            }
+        }
+    }
 
     // ───────────────────────────── lookups ─────────────────────────────
 
@@ -288,9 +342,11 @@ impl Core {
         Ok(out)
     }
 
-    /// Live agents living in `room`.
+    /// Live agents living in `room` (a finished agent receives nothing more).
     pub fn live_agents_in_room(&self, room: Room) -> Vec<Arc<AgentRt>> {
-        self.agents.read().values().filter(|rt| rt.handle.is_alive() && rt.handle.info().room == room).cloned().collect()
+        let agents: Vec<Arc<AgentRt>> =
+            self.agents.read().values().filter(|rt| rt.handle.is_alive() && rt.handle.info().room == room).cloned().collect();
+        agents.into_iter().filter(|rt| !self.is_finished(rt.handle.id())).collect()
     }
 
     pub fn backend(&self, provider: &ProviderId) -> Option<Backend> { self.backends.read().get(provider).cloned() }
@@ -395,6 +451,35 @@ impl Drop for PendingGuard {
     }
 }
 
+// ───────────────────────────── reasoning ─────────────────────────────
+
+/// Reasoning is never kept. While a message streams its reasoning parts are
+/// kept as empty placeholders (deltas address parts by index); once it is
+/// finished they are dropped.
+pub(crate) fn scrub_reasoning(m: &mut Message) {
+    if m.status == MessageStatus::Streaming {
+        for p in &mut m.parts {
+            if let Part::Reasoning { text } = p {
+                text.clear();
+                text.shrink_to_fit();
+            }
+        }
+    } else {
+        m.parts.retain(|p| !matches!(p, Part::Reasoning { .. }));
+    }
+}
+
+/// The text-free form of a delta that carries reasoning (`None` for other deltas).
+fn blank_reasoning_delta(delta: &PartDelta) -> Option<PartDelta> {
+    let blank = || Part::Reasoning { text: String::new() };
+    match delta {
+        PartDelta::Reasoning { index, .. } => Some(PartDelta::Reasoning { index: *index, text: String::new() }),
+        PartDelta::Push { part: Part::Reasoning { .. } } => Some(PartDelta::Push { part: blank() }),
+        PartDelta::Replace { index, part: Part::Reasoning { .. } } => Some(PartDelta::Replace { index: *index, part: blank() }),
+        _ => None,
+    }
+}
+
 // ───────────────────────────── error helpers ─────────────────────────────
 
 pub(crate) fn vcs_err(e: VcsError) -> RpcError {
@@ -444,7 +529,39 @@ pub(crate) fn slug(s: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::slug;
+    use super::{blank_reasoning_delta, scrub_reasoning, slug};
+    use mlc_protocol::*;
+
+    #[test]
+    fn reasoning_is_blanked_while_streaming_and_dropped_when_finished() {
+        let mut m = Message {
+            id: MessageId::new(),
+            category: CategoryId::new(),
+            room: Room::channel(ChannelId::new()),
+            author: Author::System,
+            created_ms: 0,
+            parts: vec![],
+            status: MessageStatus::Streaming,
+        };
+        for d in [
+            PartDelta::Reasoning { index: 0, text: "secret".into() },
+            PartDelta::Text { index: 1, text: "hello".into() },
+            PartDelta::Push { part: Part::Reasoning { text: "more secret".into() } },
+            PartDelta::Text { index: 1, text: " world".into() },
+        ] {
+            m.apply(&blank_reasoning_delta(&d).unwrap_or(d));
+        }
+        // Indices stay aligned with the agent's copy; no reasoning text is kept.
+        assert_eq!(m.parts.len(), 3);
+        assert_eq!(m.text(), "hello world");
+        assert!(!format!("{m:?}").contains("secret"));
+        scrub_reasoning(&mut m);
+        assert_eq!(m.parts.len(), 3);
+        m.status = MessageStatus::Complete;
+        m.parts[0] = Part::Reasoning { text: "old row".into() };
+        scrub_reasoning(&mut m);
+        assert_eq!(m.parts, vec![Part::Text { text: "hello world".into() }]);
+    }
 
     #[test]
     fn slugs() {

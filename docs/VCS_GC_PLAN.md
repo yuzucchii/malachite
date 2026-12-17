@@ -149,10 +149,117 @@ Store changes needed for this:
 - `index.ckpt` becomes `MLCIDX02`. It only writes live segments and remaps indices. v1 is still accepted when loading.
 - `open()` ignores `.gc-tmp-*` and `cruft/`, and cleans up stale tmp files.
 
+*Implementation notes (M1: `store.rs`, `gc/barrier.rs`, `gc/mod.rs`).*
+(a) **Implicit open watermark.** Everything present when the store is opened counts as below a watermark
+(old). No writer in this process can hold an unpublished id from before it started, so this is safe, and it
+means a freshly started daemon can collect pre-existing garbage in its first cycle. Objects written in this
+process become old only once `seal_generation` records a watermark above them. The persisted
+`objects/gc.state` (`{version, generation, watermark: {segment name -> len}}`) is loaded and applied, but
+after a restart the open watermark already covers it, so in practice it carries the generation counter
+(`GcReport::cycle` = generation + 1). Tests that expect in-process orphans to be condemned now reopen the
+repository first.
+(b) **Dedup hits on old objects are logged outside a cycle too.** A hit logged only while `active` leaves a gap:
+a writer dedups against an old orphan just before a cycle starts, and publishes after that cycle's finalize.
+Rule: a hit (or `ObjectStore::touch`) is logged if a cycle is active **or** the object is below the *latest*
+watermark (the hot-path test is `slot < old_slots`, one relaxed load). A hit on young data needs no entry,
+because it cannot be condemned before the cycle after next, which is the same grace new records get. The
+log keeps distinct ids only (per-shard hash set, append-only between drains), so it is bounded by the number
+of distinct old objects that were touched. A dry run reads it without draining. In M1 nothing drains it,
+because only the M3 finalize may.
+(c) **`gc_gate` lives in the store** (`GcHooks`, shared with `Refs`), striped 16 ways (a writer takes its
+thread's stripe; finalize takes all of them). Dedup hits re-check the index under the gate. If the object
+was removed meanwhile, the writer stores a fresh copy. `Refs::create`/`cas` log the new head before
+appending, new records are logged while active, and `Repo::pin` logs while active. The per-repo
+single-flight and pins moved into `repo::Inner::gc`, replacing M0's side table.
+(d) **Callers that reference an id they did not just write** call `touch` (registers it like a dedup hit, or
+`NotFound` if it is gone): `Repo::resolve` (hex ids), `reset_branch`, `merge_changeset`.
+`load_changeset` drops its cache insert if the store no longer has the id. `Repo::purge_cached_changesets`
+is the finalize-side purge.
+(e) **Sealed.** `seal_generation` closes (and fsyncs) every pooled writer. A writer that was checked out at
+that moment is closed when it is returned, never pooled again, so its segment is sealed by a later cycle.
+The dry-run preview treats pooled segments as sealed (a real cycle would rotate them) and checked-out ones as
+unsealed. Segment state is a per-segment atomic (closed, pooled or checked out).
+(f) **`get()` retry.** A `NotFound`-kind failure to map the file, or a tombstoned slot, means the segment is
+gone. Any other read error also triggers one index re-read. If the `Loc` is unchanged, a "gone" failure
+returns `NotFound` and any other error is returned as is (an EMFILE is not reported as "object not found").
+`retire_segment` tombstones a closed segment's slot and drops the store's mapping. Readers keep their own
+`Arc<Mmap>` until they finish.
+(g) **Mark.** It is now resumable (`Marker`). A cycle takes the generation view, activates the barrier,
+snapshots, collects roots, and marks. It then marks the log without the gate, and under the exclusive gate
+marks the log entries added since (cursor) plus the pins, to a fixpoint. M3 inserts condemn, index removal
+and cache purge there.
+(h) **Bench** (`tests/stress.rs`, release, 10 cores, other builds running, so about ±5%). 1M new blobs:
+540–553k/s before, 520–548k/s after. 1M dedup hits on young data: 47–50M/s before and after. 1M dedup hits
+on old data (the logging path, new bench phase): 29M/s. That was 4.2M/s with a single gate lock and a
+global counter, which is why the gate is striped. 256k session puts: about 640k/s before and after. Reopen
+and 100k reads: unchanged (26 ms and 20 ms).
+
 **Crash safety at each step.** Tmp files are ignored. A crash after the rename leaves duplicates, and
 `or_insert` keeps one valid copy. A crash after the checkpoint but before the cruft rename leaves the
 same duplicates. A crash after the cruft rename means the v2 checkpoint no longer names the retired
 segment, so the load falls back to a full rescan, which is correct but slow. We never lose a live object.
+*(M3 changed the last case, see note (b) below: no rescan and no resurrection.)*
+
+*Implementation notes (M3: `gc/sweep.rs`, `gc/mod.rs`, `store.rs`).*
+A real cycle (`GcOptions::sweep()`, or `dry_run: false`) runs: op-log compaction (retention from the options,
+otherwise `RepoOptions`) → `seal_generation_at(now)` → mark and finalize → pick → repack → relocate → checkpoint →
+retire → expire → checkout-cache release. A `cfg(test)` fault hook (`GcOptions::fault`, `gc::Step`) fires after
+finalize and after each of steps 4–8 (including after the *first* retired segment). Departures and decisions:
+(a) **Kept objects are traced.** Mark also traces everything it is not allowed to condemn (young, or in an
+unsealed segment) and marks its children. Otherwise a young orphan tree, or a CAS loser's changeset, would keep
+pointing at an old child that is condemned now, and a later dedup hit on the parent would publish a dangling
+reference. Invariant: *no object that stays in the index references a condemned one.* Cost: one more pass
+over the young part of the snapshot.
+(b) **Step 6 checkpoint lists the retiring sources** as fully scanned with no entries. The v2 loader skips a
+table row for a missing segment when no entry maps to it, and does a full rescan only when an entry does.
+Without this, a crash between steps 6 and 7 would rescan the not-yet-renamed sources and re-index condemned
+records whose children may already be in cruft (from the first rename).
+(c) **Checkpoint scan-start race (pre-existing, fixed).** The checkpoint used the largest indexed offset per
+segment as that segment's scan start, while iterating the DashMap concurrently with writers. An earlier record
+whose insert landed in a shard that had already been visited fell below the scan start and was lost on reopen.
+Each segment now has an `indexed` watermark (stored by its single writer after `index.insert`). The checkpoint
+reads these *before* iterating, under a new `ckpt_lock` that it shares with the relocate–checkpoint–retire
+section. Regression test: `store::tests::a_checkpoint_racing_writers_loses_no_record` (fails against the old
+code). Hot path: one release store per write; the stress bench is unchanged (below).
+(d) **Relocated records stay old.** `register_segment` adds the output as a closed, sealed slot below the
+latest watermark (`old_slots`), so dedup hits on moved objects keep being logged.
+(e) **Picking.** A sealed, closed segment is picked if it has no live bytes, if `aggressive` is set, or if
+live/size < 0.5. Small segments (< 16 MiB) are merged when at least two copying picks result. Output shards
+of about 256 MiB (whole source segments, so they are disjoint) are written in parallel to
+`.gc-tmp-<cycle>-<session>-<k>` (`create_new`, always fsynced, whatever `RepoOptions::fsync` says), then
+renamed to `seg-gc-<cycle:06>-<session>-<k:03>`. The session suffix avoids name clashes across processes. A
+source is retired only when none of its ids is still indexed there. Otherwise it is kept with a warning.
+(f) **Report semantics** (both modes). `segments_in` = sources retired (or that would be), `segments_out` =
+outputs written (or that would be). `bytes_freed` = record bytes of the condemned objects. They leave the
+index at once, but disk space comes back only once their segment is repacked and its cruft expires, so a
+non-aggressive cycle that picks nothing still reports them. `cruft_bytes` = bytes left in `cruft/` after
+expiry.
+(g) **`GcOptions::now`** (an injected clock) drives retention, the seal time, cruft rename mtimes and expiry,
+and checkout aging. Retired files get mtime = `now` on rename, so the TTL counts from retirement.
+(h) **`gc_recover(id) -> usize`** first returns 0 if the id is live (touching it). Otherwise it scans the
+cruft files **and the live segments** (condemned records in segments that were not repacked are unindexed but
+still on disk) for unindexed records. It verifies each hash and re-appends the object **and everything it
+references that is missing**, through a normal `WriteSession` (synced). It returns the number of objects
+restored, or `NotFound` if the root record is nowhere. Recovered objects are young: kept by the next cycle.
+(i) **Checkout caches.** `gc.state` now persists `sealed_ms` (the previous cycle's seal time). A
+`checkouts/<cs>` cache is released if a previous cycle exists, it is not the base of any
+`workspaces/*.state`, and its mtime (the actor touches it on reuse) is older than the previous seal. It is
+renamed to `.gc-del-*`, its mtime is re-checked (and it is renamed back if it was touched), then it is
+removed. Stale `.tmp-*`/`.gc-del-*` directories older than 24 h are removed too. A dry run reports the same
+bytes without deleting anything.
+(j) **Seeded generators instead of a property-testing crate.** `gc::sweep::tests::property_random_ops_with_gc`
+uses xorshift64*. Six seeds × 160 ops (about 35 cycles each, with crashes and reopens); fsck, closure and
+readability are checked after every cycle.
+(k) **Numbers** (release, same laptop). 1M blobs: 556–586k/s before, 585–598k/s after. Dedup hits:
+48–51M/s → 47–49M/s. On old data: 26–27M/s → 28–29M/s. 256k session puts: 711–721k/s → 716–737k/s.
+Checkpoint 15 ms, reopen 25 ms, 100k reads 21 ms, unchanged. `bench_mark_and_fsck`, extended with a deleted
+100k-file branch: a sweep condemning 100,300 of 327,900 objects takes 109 ms. An aggressive repack of the
+remaining 227,600 objects (84 MB → one output) takes 124 ms. Checkpoint plus reopen afterwards: 8 ms.
+(l) **Known gap.** If `index.ckpt` is lost or corrupt, the full rescan re-indexes condemned records in
+segments that were never repacked. They are garbage (unreachable) and are condemned again next cycle, but a
+dedup hit on one in between can publish a reference to a child that was already retired. That shows up as
+`missing` in the next `GcReport` and in `fsck`, and `gc_recover` restores the child while it is in cruft
+(24 h by default). Fixing this needs a persisted list of condemned ids per kept segment (deferred).
 
 ### 2.6 Op-log retention (prerequisite for collecting history)
 
@@ -231,6 +338,7 @@ or every 6 h.
   `Diff` answers `NotFound`. `GcOptions::extra_roots` remains as an optional hook but the daemon does not use it.
 - **Q3 → cruft TTL 24 h, and build `gc --recover <id>` in M3.** `Repo::gc_recover(id)` scans `objects/cruft/*`
   for the record and re-appends it through a normal `WriteSession` (so it becomes live and indexed again).
+  Implemented as `gc::DEFAULT_CRUFT_TTL` and `Repo::gc_recover(id) -> Result<usize>` (see the M3 notes in 2.5 (h)).
 - **Q4 → large scale: build M5 now.** Persisted CSR edge sidecar per sealed segment and incremental mark.
 - Also in scope (resource discipline): GC releases `checkouts/<cs>` caches that no workspace references and
   that are older than one cycle (`GcReport::checkout_bytes_freed`).

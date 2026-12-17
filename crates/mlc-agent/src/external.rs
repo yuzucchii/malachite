@@ -3,7 +3,8 @@
 
 use crate::actor::{Core, UserInput};
 use crate::chat::{auto_commit, finish_turn_status};
-use crate::prompt::external_system_prompt;
+use crate::prompt::{external_system_prompt_with, PromptOptions};
+use crate::tools::EXTERNAL_FINISH_TASK;
 use crate::writer::{CancelToken, MessageWriter};
 use futures::StreamExt;
 use mlc_llm::{AgentBackend, AgentEvent, AgentSession, AgentSessionConfig, Usage};
@@ -54,13 +55,15 @@ impl ExternalState {
             let info = core.shared.info.lock();
             (info.spec.model.clone(), info.spec.reasoning_effort.clone(), info.spec.system_prompt.clone())
         };
-        let mut append = external_system_prompt(&ctx);
+        let opts = PromptOptions { delegates: vec![], persistent: core.opts.persistent };
+        let mut append = external_system_prompt_with(&ctx, &opts);
         if let Some(p) = spec_prompt.filter(|p| !p.trim().is_empty()) {
             append.push_str("\n\n## Your role (from the user who created you)\n");
             append.push_str(p.trim());
         }
         let resume = core.env.load_backend_session(&ctx).await.unwrap_or(None);
         if resume.is_some() { self.context_sent = true; }
+        let (env, extra_write_paths) = core.env.session_env(&ctx).await;
         let cfg = AgentSessionConfig {
             model,
             cwd: ctx.workdir.clone(),
@@ -70,6 +73,8 @@ impl ExternalState {
             daemon_socket: core.env.daemon_socket(),
             mlc_binary: core.env.mlc_binary(),
             reasoning_effort: effort,
+            env,
+            extra_write_paths,
         };
         let session = self.backend.start(cfg).await.map_err(|e| format!("failed to start agent backend: {e}"))?;
         self.session = Some(session);
@@ -129,6 +134,10 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ExternalState, input: UserInp
     };
 
     let mut status = MessageStatus::Complete;
+    // `finish_task` goes daemon → `invoke_tool` (which commits), not through
+    // this actor: watch the backend's events for a successful call.
+    let mut finish_call: Option<(String, String)> = None;
+    let mut finish: Option<String> = None;
     let mut cancelled = false;
     let mut session_broken = false;
     loop {
@@ -174,10 +183,18 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ExternalState, input: UserInp
                 AgentEvent::TextDelta { text } => w.text(&text),
                 AgentEvent::ReasoningDelta { text } => w.reasoning(&text),
                 AgentEvent::ToolCall { call_id, name, input } => {
+                    if is_finish_task(&name)
+                        && let Some(summary) = input.get("summary").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty())
+                    {
+                        finish_call = Some((call_id.clone(), summary.trim().to_string()));
+                    }
                     w.push(Part::ToolCall { call_id, name: name.clone(), input });
                     if !cancelled { core.set_state(AgentState::RunningTool { name }); }
                 }
                 AgentEvent::ToolResult { call_id, output, is_error } => {
+                    if !is_error && finish_call.as_ref().is_some_and(|(id, _)| *id == call_id) {
+                        finish = finish_call.take().map(|(_, summary)| summary);
+                    }
                     w.push(Part::ToolResult { call_id, output: crate::tools::truncate(output), is_error });
                     if !cancelled { core.set_state(AgentState::Thinking); }
                 }
@@ -206,4 +223,9 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ExternalState, input: UserInp
         auto_commit(core, &mut w, &input.text).await;
     }
     finish_turn_status(core, &mut w, usage, status);
+    if let Some(summary) = finish {
+        *core.shared.finish.lock() = Some(summary);
+    }
 }
+
+fn is_finish_task(name: &str) -> bool { name == EXTERNAL_FINISH_TASK || name == "finish_task" }

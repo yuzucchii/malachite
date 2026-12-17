@@ -5,6 +5,9 @@
 //!   Unknown kinds become a [`PlaceholderWidget`] that keeps kind + state.
 //! * [`Dock`] entity rendering a layout tree (`Split` with draggable dividers, `Tabs` with a
 //!   tab bar; drag tabs between panes or onto pane edges to split), driven by [`dock`] actions.
+//! * Resource discipline: only the active tab of each pane holds a live widget. Hidden tabs
+//!   are a [`Tab`] with just `{kind, saved state, title/icon}`; the widget is rebuilt
+//!   through the registry when shown. Shown widgets render via `AnyView::cached`.
 //! * [`LayoutSnapshot`] (serde) save/restore through the registry.
 //! * [`layout`]: the pure tree logic (no GPUI), unit-tested.
 //!
@@ -20,6 +23,7 @@
 
 pub mod dock;
 pub mod layout;
+mod tab;
 mod widget;
 
 use gpui::{App, KeyBinding};
@@ -28,6 +32,7 @@ use serde_json::Value;
 
 pub use dock::{Dock, DockEvent, DropZone};
 pub use layout::{Axis, Direction, Layout, Node, PaneId, SplitId, SplitNode, TabsNode, TreeSnapshot};
+pub use tab::{Tab, TabId, TabMeta};
 pub use widget::{
     AnyWidget, PlaceholderWidget, Widget, WidgetFactory, WidgetKindInfo, WidgetRegistry, register_widget,
 };

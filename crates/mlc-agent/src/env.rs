@@ -43,6 +43,28 @@ impl AgentCtx {
     }
 }
 
+
+/// A sub-task for [`AgentEnv::delegate`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct DelegateRequest {
+    /// Which CLI (one of [`AgentEnv::delegates`]); `None` = the first available.
+    pub cli: Option<String>,
+    /// The complete, self-contained task prompt.
+    pub prompt: String,
+    /// Working directory (absolute, inside the agent's workdir).
+    pub cwd: PathBuf,
+    pub timeout: Duration,
+}
+
+/// Result of [`AgentEnv::delegate`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DelegateOutput {
+    pub cli: String,
+    /// The CLI's final answer (reasoning and tool chatter dropped).
+    pub text: String,
+    pub exit_code: i32,
+    pub timed_out: bool,
+}
 /// A shell command to run (already approved by policy / the human).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExecRequest {
@@ -202,6 +224,31 @@ pub trait AgentEnv: Send + Sync + 'static {
     /// until the human clicks Apply. Default: not supported.
     async fn stage_ui_build(&self, _ctx: &AgentCtx, _binary: &Path, _note: Option<&str>) -> Result<UiBuild> {
         Err(anyhow::anyhow!("stage_ui_build is not supported here (no sub-zero connection)"))
+    }
+
+    // ── task lifecycle & delegation (resource discipline) ──
+
+    /// Per-task build environment and extra writable dirs for an external
+    /// backend process (Claude Code), the same the daemon applies to `exec`.
+    /// Default: none.
+    async fn session_env(&self, _ctx: &AgentCtx) -> (Vec<(String, String)>, Vec<PathBuf>) { (Vec::new(), Vec::new()) }
+
+    /// The agent called `finish_task`: release everything it holds (backend
+    /// process, working-copy checkout, per-task cargo target dir, sub-zero
+    /// owner). Its branch and history stay. Called after the agent emitted
+    /// `AgentState::Finished`. Default: nothing to release.
+    async fn release_task(&self, _ctx: &AgentCtx) -> Result<()> { Ok(()) }
+
+    /// Subscription CLIs available for [`Self::delegate`] (e.g. `["claude"]`),
+    /// auto-detected by the implementation. Default: none.
+    fn delegates(&self) -> Vec<String> { Vec::new() }
+
+    /// Run one self-contained sub-task on a subscription CLI as a supervised,
+    /// create-wait-delete child (tagged for sub-zero, own process group,
+    /// killed at `req.timeout`). Never used for code search (that stays on the
+    /// index tools). Default: not supported.
+    async fn delegate(&self, _ctx: &AgentCtx, _req: DelegateRequest) -> Result<DelegateOutput> {
+        Err(anyhow::anyhow!("delegation is not supported here"))
     }
 
     // ── external agents (Claude Code) ──

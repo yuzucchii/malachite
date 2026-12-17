@@ -9,13 +9,63 @@
 use crate::source::{ConnectionState, DataSource, SourceEvent};
 use crate::state::{Followup, HISTORY_PAGE, REFRESH_PAGE, StoreState, SubzeroLink};
 use futures::StreamExt;
+use futures::channel::mpsc;
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, Task};
 use mlc_protocol::subzero::{BudgetOverrides, DaemonInfo, ProcKey, SzRequest, SzResponse};
 use mlc_protocol::*;
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ops::Deref;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// Watcher counts per room, shared by the store and its [`RoomInterest`]s.
+struct InterestTable {
+    counts: RefCell<HashMap<Room, usize>>,
+    /// Rooms whose last watcher went away; the store evicts them.
+    released: mpsc::UnboundedSender<Room>,
+}
+
+impl InterestTable {
+    fn count(&self, room: Room) -> usize { self.counts.borrow().get(&room).copied().unwrap_or(0) }
+}
+
+/// "Something displays this room": keeps the room's history in the
+/// [`AppStore`] while alive. Get one from [`AppStore::watch_room`] and keep
+/// it in the view; dropping the last guard of a room drops the room's data
+/// (messages, buffered deltas) right away, keeping only metadata (unread
+/// count, last activity, preview). Watching it again refetches it.
+///
+/// The selected room ([`StoreState::selected_room`]) is always kept too.
+pub struct RoomInterest {
+    room: Room,
+    table: Rc<InterestTable>,
+}
+
+impl RoomInterest {
+    pub fn room(&self) -> Room { self.room }
+}
+
+impl std::fmt::Debug for RoomInterest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_tuple("RoomInterest").field(&self.room).finish() }
+}
+
+impl Drop for RoomInterest {
+    fn drop(&mut self) {
+        let mut counts = self.table.counts.borrow_mut();
+        match counts.get_mut(&self.room) {
+            Some(n) if *n > 1 => *n -= 1,
+            Some(_) => {
+                counts.remove(&self.room);
+                // Closed only when the store is gone (then there is nothing to free).
+                let _ = self.table.released.unbounded_send(self.room);
+            }
+            None => {}
+        }
+    }
+}
 
 /// Events emitted by [`AppStore`] (subscribe with `cx.subscribe`).
 #[derive(Clone, Debug, PartialEq)]
@@ -37,7 +87,9 @@ impl Global for GlobalAppStore {}
 pub struct AppStore {
     source: Arc<dyn DataSource>,
     state: StoreState,
+    interest: Rc<InterestTable>,
     _events: Task<()>,
+    _releases: Task<()>,
 }
 
 impl EventEmitter<StoreEvent> for AppStore {}
@@ -112,11 +164,25 @@ impl AppStore {
                 }
             }
         });
+        // Rooms whose last `RoomInterest` was dropped: evict their data.
+        let (released, mut released_rx) = mpsc::unbounded::<Room>();
+        let releases = cx.spawn(async move |this, cx| {
+            while let Some(first) = released_rx.next().await {
+                let mut rooms = vec![first];
+                while let Ok(r) = released_rx.try_recv() {
+                    rooms.push(r);
+                }
+                if this.update(cx, |store, cx| store.evict_unwatched(rooms, cx)).is_err() {
+                    break;
+                }
+            }
+        });
         // Start as `Connecting`: the first item of the event channel is the
         // current connection state, and the transition into `Connected` is what
         // triggers the initial fetch.
         let state = StoreState::default();
-        AppStore { source, state, _events: events }
+        let interest = Rc::new(InterestTable { counts: RefCell::default(), released });
+        AppStore { source, state, interest, _events: events, _releases: releases }
     }
 
     /// Read access to the plain state (also available through `Deref`).
@@ -170,14 +236,15 @@ impl AppStore {
 
     fn report_error(&mut self, error: String, cx: &mut Context<Self>) {
         tracing::warn!("mlc-ui-state: {error}");
-        self.state.last_error = Some(error.clone());
+        self.state.set_error(Some(error.clone()));
         cx.emit(StoreEvent::Error(error));
         cx.notify();
     }
 
     pub fn clear_error(&mut self, cx: &mut Context<Self>) {
-        self.state.last_error = None;
-        cx.notify();
+        if self.state.set_error(None) {
+            cx.notify();
+        }
     }
 
     /// Generic request helper: maps the response, applies `on_ok` to the
@@ -194,8 +261,12 @@ impl AppStore {
             let res = fut.await.and_then(map);
             let _ = this.update(cx, |store, cx| match &res {
                 Ok(v) => {
+                    let before = store.state.revision;
                     on_ok(store, v, cx);
-                    cx.notify();
+                    // Only notify on real change: views memoize on it.
+                    if store.state.revision != before {
+                        cx.notify();
+                    }
                 }
                 Err(e) => store.report_error(e.clone(), cx),
             });
@@ -294,8 +365,10 @@ impl AppStore {
                 let mut to_load = rooms;
                 to_load.extend(s.state.selected_room);
                 for r in to_load {
-                    if s.state.channel(r.channel).is_some() {
+                    if s.state.channel(r.channel).is_some() && s.is_room_kept(r) {
                         s.ensure_history(r, cx);
+                    } else {
+                        s.state.evict_room(r);
                     }
                 }
                 cx.notify();
@@ -329,7 +402,9 @@ impl AppStore {
 
     // ───────────────────────────── selection & history ─────────────────────────────
 
-    /// Select a room (or none), clear its unread count and lazily load its history.
+    /// Select a room (or none), clear its unread count and lazily load its
+    /// history. The selected room's history is kept like a watched room's;
+    /// the previously selected one is evicted unless something watches it.
     pub fn select_room(&mut self, room: Option<Room>, cx: &mut Context<Self>) {
         if self.state.selected_room == room {
             if let Some(r) = room {
@@ -337,7 +412,13 @@ impl AppStore {
             }
             return;
         }
+        let previous = self.state.selected_room;
         self.state.select_room(room);
+        if let Some(r) = previous
+            && !self.is_room_kept(r)
+        {
+            self.state.evict_room(r);
+        }
         if let Some(r) = room {
             self.ensure_history(r, cx);
         }
@@ -345,15 +426,54 @@ impl AppStore {
         cx.notify();
     }
 
+    /// Declare that a view displays `room`: its history is loaded (if
+    /// needed) and kept until every returned [`RoomInterest`] is dropped.
+    pub fn watch_room(&mut self, room: Room, cx: &mut Context<Self>) -> RoomInterest {
+        *self.interest.counts.borrow_mut().entry(room).or_default() += 1;
+        self.ensure_history(room, cx);
+        RoomInterest { room, table: self.interest.clone() }
+    }
+
+    /// Number of live [`RoomInterest`]s of `room`.
+    pub fn watchers(&self, room: Room) -> usize { self.interest.count(room) }
+
+    /// Whether `room`'s history is kept: it is watched or selected.
+    pub fn is_room_kept(&self, room: Room) -> bool { self.state.selected_room == Some(room) || self.interest.count(room) > 0 }
+
+    /// Rooms whose history is kept (watched or selected).
+    pub fn kept_rooms(&self) -> Vec<Room> {
+        let mut v: Vec<Room> = self.interest.counts.borrow().keys().copied().collect();
+        if let Some(r) = self.state.selected_room
+            && !v.contains(&r)
+        {
+            v.push(r);
+        }
+        v
+    }
+
+    /// Evict released rooms nothing watches any more (see [`RoomInterest`]).
+    fn evict_unwatched(&mut self, rooms: Vec<Room>, cx: &mut Context<Self>) {
+        let before = self.state.revision;
+        for r in rooms {
+            if !self.is_room_kept(r) {
+                self.state.evict_room(r);
+            }
+        }
+        if self.state.revision != before {
+            cx.notify();
+        }
+    }
+
     pub fn select_category(&mut self, category: Option<CategoryId>, cx: &mut Context<Self>) {
         self.state.select_category(category);
         cx.notify();
     }
 
-    /// Fetch the newest history page of `room` if it was never loaded. Views
-    /// showing a room that is not the selection should call this once.
+    /// Fetch the newest history page of `room` if it was never loaded and
+    /// is kept (watched or selected; see [`AppStore::watch_room`]); no-op
+    /// otherwise.
     pub fn ensure_history(&mut self, room: Room, cx: &mut Context<Self>) {
-        if !self.state.begin_history_load(room) {
+        if !self.is_room_kept(room) || !self.state.begin_history_load(room) {
             return;
         }
         cx.notify();
@@ -361,6 +481,15 @@ impl AppStore {
         cx.spawn(async move |this, cx| {
             let res = fut.await.and_then(expect!(Response::Messages(m) => m));
             let _ = this.update(cx, |s, cx| {
+                if !s.is_room_kept(room) {
+                    // Released while loading: drop the placeholder and the page.
+                    s.state.evict_room(room);
+                    return;
+                }
+                if s.state.history(room).is_none_or(|h| h.load != crate::state::LoadState::Loading) {
+                    // Evicted and reloaded meanwhile: the newer load wins.
+                    return;
+                }
                 match res {
                     Ok(page) => {
                         for id in s.state.finish_history_load(room, page, HISTORY_PAGE) {
@@ -384,8 +513,11 @@ impl AppStore {
             match fut.await.and_then(expect!(Response::Messages(m) => m)) {
                 Ok(page) => {
                     let _ = this.update(cx, |s, cx| {
+                        let before = s.state.revision;
                         s.state.apply_refreshed(room, page);
-                        cx.notify();
+                        if s.state.revision != before {
+                            cx.notify();
+                        }
                     });
                 }
                 Err(e) => tracing::debug!("mlc-ui-state: refetch message {id:?}: {e}"),
@@ -406,10 +538,7 @@ impl AppStore {
                 let out = match res {
                     Ok(page) => Ok(s.state.finish_load_older(room, page, HISTORY_PAGE)),
                     Err(e) => {
-                        if let Some(h) = s.state.rooms.get_mut(&room) {
-                            h.loading_older = false;
-                            h.error = Some(e.clone());
-                        }
+                        s.state.fail_load_older(room, e.clone());
                         Err(e)
                     }
                 };
@@ -423,6 +552,7 @@ impl AppStore {
     // ───────────────────────────── messages ─────────────────────────────
 
     /// Post `text` as the human. If an agent lives in the room it will answer.
+    /// (The room's history is loaded only if something watches it.)
     pub fn send_message(&mut self, room: Room, text: String, cx: &mut Context<Self>) -> Task<Result<Message, String>> {
         self.ensure_history(room, cx);
         self.request(Request::SendMessage { room, text }, cx, expect!(Response::Message(m) => m), |s, m, _| {
@@ -560,17 +690,13 @@ impl AppStore {
 
     pub fn stop_agent(&mut self, id: AgentId, cx: &mut Context<Self>) -> Task<Result<(), String>> {
         self.request(Request::StopAgent { id }, cx, expect!(Response::Ok => ()), move |s, _, _| {
-            if let Some(a) = s.state.agents.get_mut(&id) {
-                a.state = AgentState::Stopped;
-            }
+            s.state.update_agent(id, |a| a.state = AgentState::Stopped);
         })
     }
 
     pub fn set_permission_mode(&mut self, agent: AgentId, mode: PermissionMode, cx: &mut Context<Self>) -> Task<Result<(), String>> {
         self.request(Request::SetPermissionMode { agent, mode }, cx, expect!(Response::Ok => ()), move |s, _, _| {
-            if let Some(a) = s.state.agents.get_mut(&agent) {
-                a.spec.permission_mode = mode;
-            }
+            s.state.update_agent(agent, |a| a.spec.permission_mode = mode);
         })
     }
 
@@ -592,7 +718,7 @@ impl AppStore {
         cx: &mut Context<Self>,
     ) -> Task<Result<(), String>> {
         self.request(Request::ResolvePermission { id, allow, scope, reason }, cx, expect!(Response::Ok => ()), move |s, _, _| {
-            s.state.permissions.remove(&id);
+            s.state.remove_permission(id);
         })
     }
 

@@ -2,9 +2,10 @@
 
 use crate::cli::*;
 use crate::format::*;
+use crate::lifetime::{self, Clock};
 use crate::room::*;
 use crate::style::*;
-use crate::{chat, daemon, out, out_json, outln, subzero};
+use crate::{chat, daemon, mcp, out, out_json, outln, subzero};
 use anyhow::{Context, Result, anyhow, bail};
 use mlc_client::subzero::SzClient;
 use mlc_client::{Client, ClientError};
@@ -25,6 +26,8 @@ pub struct Ctx {
     /// Pass `--socket` to an unsupervised foreground mlcd (the user chose a non-default socket).
     pub pass_socket: bool,
     pub autostart: bool,
+    /// Deadline / idle / `--for` of this run.
+    pub clock: Clock,
 }
 
 impl Ctx {
@@ -39,6 +42,7 @@ impl Ctx {
             pass_socket: cli.socket.is_some(),
             socket,
             autostart: !cli.no_autostart && !env_off,
+            clock: Clock::new(cli.for_),
         }
     }
 
@@ -72,32 +76,46 @@ impl Ctx {
 /// without it. Exempt: `mlc subzero …` (installs it), `mlc mcp` (spawned by
 /// mlcd itself, already supervised) and the debugging-only
 /// `mlc daemon --foreground`, which checks `--unsupervised` / inproc mode.
+///
+/// Every command runs under its [`lifetime::Kind`]: one-shot commands get a
+/// deadline (exit [`lifetime::EXIT_TIMED_OUT`] when it passes), follow modes
+/// bound their setup the same way and then end on idle or `--for`.
 pub async fn run(cli: Cli) -> Result<i32> {
     set_color(!cli.json && detect_color(cli.no_color));
     let ctx = Ctx::from_cli(&cli);
-    match cli.cmd {
-        Cmd::Subzero { cmd } => subzero::cmd_subzero(&ctx, cmd).await,
-        Cmd::Daemon(a) if a.foreground => cmd_daemon_foreground(&ctx, a).await,
-        Cmd::Mcp { agent } => {
-            let id: AgentId = agent
-                .parse()
-                .map_err(|_| anyhow!("invalid agent id `{agent}`"))?;
-            let client = Client::connect(&ctx.socket, "mlc-mcp").await?;
-            mlc_claude_code::mcp::serve_stdio(client, id).await?;
-            Ok(0)
+    let kind = lifetime::kind_of(&cli.cmd);
+    ctx.clock.arm(kind);
+    if let Cmd::Mcp { agent } = &cli.cmd {
+        let id: AgentId = agent
+            .parse()
+            .map_err(|_| anyhow!("invalid agent id `{agent}`"))?;
+        return mcp::run(&ctx.socket, id, &ctx.clock).await;
+    }
+    match ctx.clock.bound(run_cmd(&ctx, cli.cmd)).await {
+        Ok(r) => r,
+        Err(t) => {
+            eprintln!("{} {t}", red("error:"));
+            Ok(lifetime::EXIT_TIMED_OUT)
         }
+    }
+}
+
+async fn run_cmd(ctx: &Ctx, cmd: Cmd) -> Result<i32> {
+    match cmd {
+        Cmd::Subzero { cmd } => subzero::cmd_subzero(ctx, cmd).await,
+        Cmd::Daemon(a) if a.foreground => cmd_daemon_foreground(ctx, a).await,
         cmd => {
             let sz = match subzero::require().await {
                 Ok(sz) => sz,
                 Err(code) => return Ok(code),
             };
             match cmd {
-                Cmd::Sz { cmd } => subzero::cmd_sz(&ctx, &sz, cmd).await,
-                Cmd::Daemon(a) => cmd_daemon(&ctx, &sz, a).await,
-                Cmd::Status => cmd_status(&ctx, sz).await,
+                Cmd::Sz { cmd } => subzero::cmd_sz(ctx, &sz, cmd).await,
+                Cmd::Daemon(a) => cmd_daemon(ctx, &sz, a).await,
+                Cmd::Status => cmd_status(ctx, sz).await,
                 cmd => {
                     let client = ctx.client(sz).await?;
-                    dispatch(&ctx, &client, cmd).await
+                    dispatch(ctx, &client, cmd).await
                 }
             }
         }
@@ -212,12 +230,7 @@ async fn dispatch(ctx: &Ctx, c: &Client, cmd: Cmd) -> Result<i32> {
         Cmd::Cat { cmd } => cmd_cat(ctx, c, cmd).await,
         Cmd::Ch { cmd } => cmd_ch(ctx, c, cmd).await,
         Cmd::Thread { cmd } => cmd_thread(ctx, c, cmd).await,
-        Cmd::Send {
-            room,
-            text,
-            wait,
-            timeout,
-        } => chat::send(ctx, c, &room, text, wait, timeout).await,
+        Cmd::Send { room, text, wait } => chat::send(ctx, c, &room, text, wait).await,
         Cmd::Tail {
             room,
             follow,
@@ -459,7 +472,9 @@ fn symbols_table(hits: &[SymbolHit]) -> String {
     table(&["KIND", "NAME", "LOCATION", "SIGNATURE"], &rows)
 }
 
-fn confirm(question: &str, yes: bool) -> Result<bool> {
+/// Ask on the terminal. The one-shot deadline is paused while we wait for the
+/// answer, which itself waits at most the idle limit.
+async fn confirm(ctx: &Ctx, question: &str, yes: bool) -> Result<bool> {
     if yes {
         return Ok(true);
     }
@@ -467,21 +482,29 @@ fn confirm(question: &str, yes: bool) -> Result<bool> {
         bail!("refusing to {question} without --yes (stdin is not a terminal)");
     }
     eprint!("{question}? [y/N] ");
-    let mut line = String::new();
-    std::io::stdin().read_line(&mut line)?;
+    let line = ctx
+        .clock
+        .prompt(|| {
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).map(|_| line)
+        })
+        .await??;
     Ok(matches!(
         line.trim().to_ascii_lowercase().as_str(),
         "y" | "yes"
     ))
 }
 
-/// Read all of stdin (for `send room -`).
-pub fn read_stdin() -> Result<String> {
-    let mut s = String::new();
-    std::io::stdin()
-        .read_to_string(&mut s)
-        .context("reading stdin")?;
-    Ok(s)
+/// Read all of stdin (for `send room -`, `login --api-key -`). Like a prompt,
+/// this pauses the one-shot deadline and waits at most the idle limit.
+pub async fn read_stdin(ctx: &Ctx) -> Result<String> {
+    ctx.clock
+        .prompt(|| {
+            let mut s = String::new();
+            std::io::stdin().read_to_string(&mut s).map(|_| s)
+        })
+        .await?
+        .context("reading stdin")
 }
 
 // ───────────────────────────── daemon / status / auth ─────────────────────────────
@@ -659,21 +682,28 @@ async fn cmd_status(ctx: &Ctx, sz: SzClient) -> Result<i32> {
     Ok(0)
 }
 
-fn open_browser(url: &str) -> bool {
+async fn open_browser(url: &str) -> bool {
     let opener = if cfg!(target_os = "macos") {
         "open"
     } else {
         "xdg-open"
     };
-    std::process::Command::new(opener)
+    let child = tokio::process::Command::new(opener)
         .arg(url)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .kill_on_drop(true)
+        .status();
+    // `open` hands the URL to the browser and returns at once.
+    matches!(
+        tokio::time::timeout(OPENER_TIMEOUT, child).await,
+        Ok(Ok(s)) if s.success()
+    )
 }
+
+/// How long `open <url>` may take.
+const OPENER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Daemon setting key prefix for API keys (write-only on the daemon side).
 /// Superseded by `Request::SetApiKey`; kept for scripts that use `mlc setting`.
@@ -687,7 +717,7 @@ pub fn parse_setting_value(raw: &str) -> serde_json::Value {
 async fn cmd_api_key(ctx: &Ctx, c: &Client, provider: &str, key: &str) -> Result<i32> {
     let p = parse_provider(provider).map_err(|e| anyhow!(e))?;
     let key = if key == "-" {
-        read_stdin()?.trim().to_string()
+        read_stdin(ctx).await?.trim().to_string()
     } else {
         key.trim().to_string()
     };
@@ -755,7 +785,7 @@ async fn cmd_login(
         }
         other => return Err(unexpected(&other)),
     };
-    let opened = !no_browser && open_browser(&url);
+    let opened = !no_browser && open_browser(&url).await;
     if ctx.json {
         out_json(&json!({ "provider": p, "url": url, "browser_opened": opened }));
     } else {
@@ -772,14 +802,18 @@ async fn cmd_login(
     if no_wait {
         return Ok(0);
     }
+    // Only the sign-in result counts as activity: this waits at most the idle
+    // limit (or --for).
+    let life = ctx.clock.enter_follow();
     if !ctx.json {
         eprintln!(
             "{}",
-            dim("waiting for the sign-in to complete… (Ctrl-C to stop waiting)")
+            dim(&format!(
+                "waiting for the sign-in to complete… ({}; Ctrl-C to stop waiting)",
+                life.ends_hint()
+            ))
         );
     }
-    let deadline = tokio::time::sleep(Duration::from_secs(600));
-    tokio::pin!(deadline);
     loop {
         tokio::select! {
             ev = events.recv() => match ev {
@@ -795,7 +829,15 @@ async fn cmd_login(
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => bail!("connection to mlcd closed"),
             },
-            _ = &mut deadline => bail!("timed out waiting for the {p} sign-in"),
+            _ = c.closed() => bail!("connection to mlcd closed"),
+            _ = life.expired() => {
+                eprintln!(
+                    "{} stopped waiting for the {p} sign-in: {} (it can still complete in the browser)",
+                    red("error:"),
+                    life.reason()
+                );
+                return Ok(lifetime::EXIT_TIMED_OUT);
+            }
             _ = tokio::signal::ctrl_c() => {
                 eprintln!("{}", dim("stopped waiting; the sign-in can still complete in the browser"));
                 return Ok(130);
@@ -959,13 +1001,16 @@ async fn cmd_cat(ctx: &Ctx, c: &Client, cmd: CatCmd) -> Result<i32> {
         CatCmd::Rm { project, yes } => {
             let cat = resolve_category(c, &project).await?;
             if !confirm(
+                ctx,
                 &format!(
                     "delete project {} (its channels, messages, agents and VCS history; {} is untouched)",
                     cat.name,
                     tilde(&cat.root)
                 ),
                 yes,
-            )? {
+            )
+            .await?
+            {
                 return Ok(1);
             }
             c.call(Request::DeleteCategory { id: cat.id }).await?;
@@ -1036,9 +1081,12 @@ async fn cmd_ch(ctx: &Ctx, c: &Client, cmd: ChCmd) -> Result<i32> {
             let (cat, ch) = resolve_channel(c, &channel).await?;
             let label = room_label(&cat, &ch, None);
             if !confirm(
+                ctx,
                 &format!("delete {label} with its messages, posts and agents"),
                 yes,
-            )? {
+            )
+            .await?
+            {
                 return Ok(1);
             }
             c.call(Request::DeleteChannel { id: ch.id }).await?;

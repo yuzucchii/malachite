@@ -15,13 +15,18 @@ cargo check --workspace                 # fast type-check of everything
 cargo test -p mlc-vcs                   # one crate's tests
 cargo test -p mlc-policy parse::        # tests matching a filter
 cargo test -p mlc-daemon --test e2e -- --nocapture
-cargo run -p mlc-daemon --bin mlcd      # daemon (socket: ~/Library/Application Support/malachite/mlcd.sock)
+cargo run -p mlc-subzero --bin subzero -- install  # LaunchAgent (the user runs this; Malachite refuses to run without it)
 cargo run -p mlc-cli --bin mlc -- status
-cargo run -p mlc-ui-app --bin malachite            # desktop app (auto-starts mlcd)
+cargo run -p mlc-ui-app --bin malachite            # launcher: asks sub-zero to run malachite-ui
+cargo run -p mlc-ui-app --bin malachite-ui         # the GUI itself, unsupervised
 cargo run -p mlc-ui-app --bin malachite -- --mock  # desktop app on in-memory mock data
+cargo run -p mlc-daemon --bin mlcd      # daemon by hand (socket: ~/Library/Application Support/malachite/mlcd.sock)
 cargo clippy --workspace --all-targets
 ```
 * Tests must set `MLC_HOME` to a temp dir; never touch the real data dir.
+* Sub-zero has an in-process test mode (`MLC_SUBZERO=inproc`), honoured only when `MLC_HOME` is set. Every
+  spawned process must have an end: tag it (`mlc_protocol::subzero::tag_env_here`), give it its own process
+  group, and report it (`report_spawn`).
 * The `custom:mock` provider (`ProviderId::Custom("mock")`) is always available. Use it to
   exercise agents end-to-end without accounts or network.
 

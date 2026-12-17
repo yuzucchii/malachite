@@ -152,8 +152,8 @@ pub struct ClaudeCodeBackend {
     interrupt_grace: Duration,
     /// None = [`sandbox_default`].
     sandbox: Option<bool>,
-    deny_paths: Vec<PathBuf>,
-    deny_sockets: Vec<PathBuf>,
+    pub(crate) deny_paths: Vec<PathBuf>,
+    pub(crate) deny_sockets: Vec<PathBuf>,
 }
 
 impl Default for ClaudeCodeBackend {
@@ -201,6 +201,12 @@ impl ClaudeCodeBackend {
     /// Use an explicit `claude` binary (tests point this at a fake script).
     pub fn with_binary(path: impl Into<PathBuf>) -> Self {
         Self { binary: Some(path.into()), ..Self::new() }
+    }
+
+    /// Replace the `claude` binary of an already configured backend.
+    pub fn binary_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.binary = Some(path.into());
+        self
     }
 
     /// Extra CLI arguments appended after the standard ones.
@@ -263,7 +269,7 @@ impl ClaudeCodeBackend {
                 bridge_dir: Some(proxy.dir().to_path_buf()),
                 deny_paths,
                 deny_sockets,
-                extra_write: vec![],
+                extra_write: cfg.extra_write_paths.clone(),
             };
             cfg.daemon_socket = proxy.socket_path().to_path_buf();
             (Some(proxy), Some(sb))
@@ -397,7 +403,7 @@ fn signal(pid: u32, sig: libc::c_int) {
 
 /// Signal the process group led by the `claude` process we spawned
 /// (`process_group(0)`: pgid = its pid).
-fn signal_group(pgid: u32, sig: libc::c_int) {
+pub(crate) fn signal_group(pgid: u32, sig: libc::c_int) {
     if pgid > 1 {
         // SAFETY: plain killpg(2) on the group created for our child.
         unsafe {
@@ -407,14 +413,14 @@ fn signal_group(pgid: u32, sig: libc::c_int) {
 }
 
 /// Does the process group still have members?
-fn group_alive(pgid: u32) -> bool {
+pub(crate) fn group_alive(pgid: u32) -> bool {
     // SAFETY: signal 0 only checks for existence/permission.
     pgid > 1 && unsafe { libc::killpg(pgid as libc::pid_t, 0) } == 0
 }
 
 /// End every process left in the group: SIGTERM, then SIGKILL once `grace`
 /// has passed. Returns as soon as the group is empty.
-async fn terminate_group(pgid: u32, grace: Duration) {
+pub(crate) async fn terminate_group(pgid: u32, grace: Duration) {
     if !group_alive(pgid) {
         return;
     }
@@ -466,6 +472,7 @@ impl Shared {
             .stderr(Stdio::piped())
             // Nested launches from inside a Claude Code terminal are refused otherwise.
             .env_remove("CLAUDECODE")
+            .envs(this.cfg.env.iter().map(|(k, v)| (k, v)))
             .env("MLC_AGENT_ID", &this.cfg.agent_id)
             // Own process group: stop/drop/exit end claude's descendants too.
             .process_group(0)

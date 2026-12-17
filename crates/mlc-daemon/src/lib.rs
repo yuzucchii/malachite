@@ -26,6 +26,7 @@ pub mod authorize;
 mod backends;
 mod config;
 mod core;
+mod delegate;
 mod env;
 mod handlers;
 mod ops;

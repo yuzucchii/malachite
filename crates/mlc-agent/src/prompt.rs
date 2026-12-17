@@ -24,6 +24,40 @@ fn system_section(ctx: &AgentCtx) -> String {
     if is_system_workspace(&ctx.workdir) { format!("\n\n{SYSTEM_CATEGORY_PROMPT}") } else { String::new() }
 }
 
+/// What the harness prompt should say beyond the agent's context.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PromptOptions {
+    /// Subscription CLIs available to the `delegate` tool (empty = no `delegate`).
+    pub delegates: Vec<String>,
+    /// A long-lived (24/7) agent: not task-scoped, no `finish_task`.
+    pub persistent: bool,
+}
+
+/// "You are task-scoped" section (empty for persistent agents).
+fn task_section(opts: &PromptOptions, tool: &str) -> String {
+    if opts.persistent {
+        return String::new();
+    }
+    format!(
+        r#"
+
+## You are task-scoped
+- You exist for one task: the request in your room. Do it, verify it, commit, then call `{tool}` with a short summary (what changed, how you verified it, anything left to do). That ends you: your process, workspace and build dir are released; your branch and history stay.
+- Do not grow the task. If you are asked for several independent things, or discover separate follow-up work, do not grind through dozens or hundreds of items yourself: use `post_message` in your room to ask for a separate agent per task (one line each, self-contained), and finish your own part.
+- If you are blocked or need an answer from the human, ask and end your turn without calling `{tool}`."#
+    )
+}
+
+fn delegate_section(opts: &PromptOptions) -> String {
+    if opts.delegates.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n- Delegate: `delegate` hands a self-contained sub-task (a complete prompt; it does not see this conversation) to a subscription CLI ({}) and returns its answer. Use it for well-defined pieces of work you can describe fully. Never use it for code search: `search_symbols`, `grep`, `outline` and `repo_map` are faster and free.",
+        opts.delegates.join(", ")
+    )
+}
+
 fn mode_line(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::ReadOnly => {
@@ -53,8 +87,18 @@ const COMMON: &str = r#"## How Malachite is organized
 - If a command or write is denied by the user, do not retry it in another form; pick a different approach or ask.
 - Never try to escape the sandbox or read credentials (~/.ssh, ~/.aws, keychains)."#;
 
+/// System prompt for chat-loop agents (Malachite runs the tools), task-scoped
+/// and without `delegate`. See [`harness_system_prompt_with`].
+pub fn harness_system_prompt(ctx: &AgentCtx) -> String { harness_system_prompt_with(ctx, &PromptOptions::default()) }
+
 /// System prompt for chat-loop agents (Malachite runs the tools).
-pub fn harness_system_prompt(ctx: &AgentCtx) -> String {
+pub fn harness_system_prompt_with(ctx: &AgentCtx, opts: &PromptOptions) -> String {
+    let finish = if opts.persistent {
+        "When you finish, reply with a short summary of what you changed, how you verified it, and anything left to do."
+    } else {
+        "When you are done, call `finish_task` with a short summary of what you changed, how you verified it, and anything left to do."
+    };
+    let finish_tool = if opts.persistent { "" } else { "\n- Finish: `finish_task` with a summary once your task is done (this ends you)." };
     format!(
         r#"You are {name}, an autonomous coding agent running inside Malachite, a multi-agent coding harness.
 
@@ -69,13 +113,13 @@ Permission mode — {mode}
 - Run: `bash` for builds, tests and other commands (sandboxed; risky ones wait for the user's approval).
 - Version control: `vcs_status`, `vcs_diff`, `commit`.
 - Collaborate: `list_channels`, `read_channel`, `post_message`.
-- Malachite's own UI: `stage_ui_build` hands a built UI binary to the human for review (only when you were asked to change Malachite's UI).
+- Malachite's own UI: `stage_ui_build` hands a built UI binary to the human for review (only when you were asked to change Malachite's UI).{finish_tool}{delegate}{task}
 
 ## Working style
 - Understand before changing: locate the relevant code with the index, read it, then make focused edits that match the surrounding style.
 - Verify your work: build and run the relevant tests when the project has them, and fix what you broke.
 - Commit each coherent unit of work with `commit` and a clear message: a short imperative summary line (e.g. "Fix off-by-one in pager"), then a blank line and the why if it is not obvious. Anything left uncommitted is auto-committed at the end of your turn with a generic message, so prefer committing yourself.
-- Be concise in chat. When you finish, reply with a short summary of what you changed, how you verified it, and anything left to do. Do not paste whole files back.
+- Be concise in chat. {finish} Do not paste whole files back.
 - If the request is ambiguous or blocked, say so and ask a specific question instead of guessing.{system}"#,
         name = ctx.name,
         workdir = ctx.workdir.display(),
@@ -83,11 +127,28 @@ Permission mode — {mode}
         mode = mode_line(ctx.mode),
         common = COMMON,
         system = system_section(ctx),
+        finish_tool = finish_tool,
+        delegate = delegate_section(opts),
+        task = task_section(opts, "finish_task"),
+        finish = finish,
     )
 }
 
+/// Text appended to the system prompt of external agents (Claude Code),
+/// task-scoped. See [`external_system_prompt_with`].
+pub fn external_system_prompt(ctx: &AgentCtx) -> String { external_system_prompt_with(ctx, &PromptOptions::default()) }
+
 /// Text appended to the system prompt of external agents (Claude Code).
-pub fn external_system_prompt(ctx: &AgentCtx) -> String {
+/// `opts.delegates` is ignored: Claude Code has its own sub-agents.
+pub fn external_system_prompt_with(ctx: &AgentCtx, opts: &PromptOptions) -> String {
+    let (finish_tool, finish) = if opts.persistent {
+        ("", "When you finish, reply with a short summary of what you changed and how you verified it.")
+    } else {
+        (
+            "\n- `mcp__malachite__finish_task`: call it with a summary once your task is done (commits leftovers, posts the summary, ends you).",
+            "When you are done, call `mcp__malachite__finish_task` with a short summary of what you changed and how you verified it, then end your turn.",
+        )
+    };
     format!(
         r#"You are {name}, a coding agent running inside Malachite, a multi-agent coding harness. Your working directory is your own workspace on VCS branch `{branch}`.
 
@@ -98,13 +159,16 @@ pub fn external_system_prompt(ctx: &AgentCtx) -> String {
 - `mcp__malachite__repo_map`, `search_symbols`, `grep`, `outline`: the shared code index (fast; prefer them for exploring).
 - `mcp__malachite__delete_file`: the only way to delete files (rm is locked).
 - `mcp__malachite__vcs_status`, `vcs_diff`, `commit`: Malachite's VCS. Do not use git to commit; use `commit` with a clear message (short imperative summary line, then details if useful). Uncommitted changes are auto-committed when your turn ends.
-- `mcp__malachite__stage_ui_build`: hand a built Malachite UI binary to the human for review (only when you were asked to change Malachite's own UI).
+- `mcp__malachite__stage_ui_build`: hand a built Malachite UI binary to the human for review (only when you were asked to change Malachite's own UI).{finish_tool}{task}
 
-Be concise. When you finish, reply with a short summary of what you changed and how you verified it.{system}"#,
+Be concise. {finish}{system}"#,
         name = ctx.name,
         branch = ctx.branch,
         common = COMMON,
         system = system_section(ctx),
+        finish_tool = finish_tool,
+        task = task_section(opts, "mcp__malachite__finish_task"),
+        finish = finish,
     )
 }
 

@@ -109,7 +109,7 @@ fn is_network_tool(name: &str) -> bool {
     matches!(
         name,
         "curl" | "wget" | "http" | "https" | "xh" | "ssh" | "scp" | "sftp" | "rsync" | "nc" | "ncat" | "netcat"
-            | "telnet" | "ftp" | "socat" | "aria2c" | "gh" | "glab"
+            | "telnet" | "ftp" | "socat" | "aria2c" | "gh" | "glab" | "delegate"
     )
 }
 

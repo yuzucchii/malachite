@@ -12,12 +12,16 @@
 //!   owning a working copy (dirstate, commit, delete/restore, sync, supervisor
 //!   restart on panic), materialized with APFS `clonefile(2)` when possible.
 //! * [`Repo::export_git`]: gix export to `refs/heads/malachite/<branch>`.
+//! * [`gc`]: snapshot + parallel mark, write barrier and generations,
+//!   [`Repo::fsck`], [`Repo::gc`] (dry run until M3; see
+//!   `docs/VCS_GC_PLAN.md`) and [`Repo::pin`].
 //!
 //! All [`Repo`] methods are blocking; use `spawn_blocking` from async code.
 
 mod diff;
 mod error;
 mod fsutil;
+pub mod gc;
 mod git;
 mod id;
 mod merge;
@@ -31,6 +35,7 @@ mod workspace;
 pub use diff::{MAX_DIFF_INPUT, MAX_DIFF_OUTPUT, is_binary, unified_diff};
 pub use error::{Result, VcsError};
 pub use fsutil::normalize_rel_path;
+pub use gc::{FsckReport, GcOptions, GcReport, PinGuard};
 pub use id::{ObjectId, ObjectKind};
 pub use object::{Changeset, EntryKind, Tree, TreeEntry};
 pub use refs::OpLogEntry;

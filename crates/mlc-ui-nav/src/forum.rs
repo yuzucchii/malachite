@@ -56,9 +56,10 @@ impl ForumWidget {
         let store = AppStore::global(cx);
         let overlay = overlay_entity(cx);
         let pinned = state.get("forum").and_then(Value::as_str).and_then(|s| s.parse().ok());
-        let filter = cx.new(|cx| TextInput::single_line(cx).placeholder("Filter posts…"));
+        let query = state.get("filter").and_then(Value::as_str).unwrap_or_default().to_string();
+        let filter = cx.new(|cx| TextInput::single_line(cx).placeholder("Filter posts…").with_text(query));
         let subs = vec![
-            cx.observe(&store, |_, _, cx| cx.notify()),
+            crate::observe_meta(&store, cx),
             cx.observe(&overlay, |_, _, cx| cx.notify()),
             cx.subscribe(&filter, |_, _, _: &InputEvent, cx| cx.notify()),
         ];
@@ -103,7 +104,8 @@ impl ForumWidget {
         let attention = s.room_needs_attention(room);
         let unread = s.unread.get(&room).copied().unwrap_or(0);
         let agent = s.agent_in_room(room).cloned();
-        let last_text = s.messages(room).last().map(|m| m.text()).filter(|t| !t.trim().is_empty());
+        // Metadata only: thread histories are not loaded for the cards.
+        let last_text = s.room_preview(room).map(str::to_string);
         let border = if attention {
             c.warning
         } else if selected {
@@ -318,11 +320,18 @@ impl Widget for ForumWidget {
             .unwrap_or_else(|| "Forum".into())
     }
     fn icon(&self, _cx: &App) -> Option<SharedString> { Some(icons::FORUM.into()) }
-    fn save_state(&self, _cx: &App) -> Value {
-        match self.pinned {
-            Some(f) => json!({ "forum": f.to_string() }),
-            None => Value::Null,
+    /// Pinned forum and the post filter (`null` when both are default), so
+    /// the dock can drop and recreate the widget.
+    fn save_state(&self, cx: &App) -> Value {
+        let mut state = serde_json::Map::new();
+        if let Some(f) = self.pinned {
+            state.insert("forum".into(), json!(f.to_string()));
         }
+        let filter = self.filter.read(cx).text();
+        if !filter.trim().is_empty() {
+            state.insert("filter".into(), json!(filter));
+        }
+        if state.is_empty() { Value::Null } else { Value::Object(state) }
     }
     fn focus_handle(&self, _cx: &App) -> Option<FocusHandle> { Some(self.focus.clone()) }
 }

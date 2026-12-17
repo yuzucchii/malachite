@@ -1,15 +1,17 @@
-//! The `Dock` entity: renders a `Layout<AnyWidget>` as splits and tabbed panes.
+//! The `Dock` entity: renders a `Layout<Tab>` as splits and tabbed panes. Only the active
+//! tab of each pane holds a live (memoized) widget; see [`crate::Tab`].
 
 use gpui::{
     AnyElement, App, AppContext as _, Context, DragMoveEvent, EntityId, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, MouseButton, MouseUpEvent, ParentElement, Pixels, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, anchored, deferred, div, prelude::FluentBuilder, px, relative,
+    StatefulInteractiveElement, StyleRefinement, Styled, Window, anchored, deferred, div, prelude::FluentBuilder, px, relative,
 };
 use mlc_ui_theme::{ActiveTheme, Theme};
 use serde_json::Value;
 
 use crate::actions::*;
 use crate::layout::{Axis, Direction, Layout, Node, PaneId, SplitId, TabsNode};
+use crate::tab::{Tab, TabId};
 use crate::widget::{AnyWidget, WidgetRegistry};
 use crate::{LayoutSnapshot, WidgetSnapshot};
 
@@ -19,8 +21,11 @@ pub enum DockEvent {
     /// The tree, sizes, tab order or active tab changed — persist `Dock::snapshot` (debounce it).
     /// Divider drags emit this once when the drag ends.
     LayoutChanged,
-    /// A widget was removed from the dock (and dropped unless the caller kept a handle).
+    /// A live widget was removed from the dock (and dropped unless the caller kept a handle).
+    /// Not emitted when a hidden tab's widget is merely discarded (the tab stays).
     WidgetClosed(EntityId),
+    /// A tab (live or hidden) was removed from the dock.
+    TabClosed(TabId),
 }
 
 /// Where a dragged tab will land within a pane's content area.
@@ -54,7 +59,7 @@ struct DraggedDivider {
 #[derive(Clone, Debug)]
 struct DraggedTab {
     dock: EntityId,
-    widget: EntityId,
+    tab: TabId,
     title: SharedString,
 }
 
@@ -93,8 +98,19 @@ const TAB_BAR_HEIGHT: f32 = 32.;
 const DIVIDER: f32 = 5.;
 
 /// A dock: a tree of splits whose leaves are tabbed panes of widgets.
+///
+/// Only the active tab of each pane holds a live widget. Hidden tabs keep just their kind,
+/// saved state and tab-strip data ([`Tab`]); their widget is rebuilt through the
+/// [`WidgetRegistry`] when the tab is shown again. Shown widgets are rendered through
+/// `AnyView::cached`, so a pane re-renders only when its widget notifies.
+///
+/// Widget-handle methods (`locate`, `activate_widget`, `close_widget`, `move_widget`,
+/// `widgets`, `find_widget_by_kind`) only see live widgets; their [`TabId`] counterparts
+/// (`locate_tab`, `activate_tab`, `close_tab`, `move_tab`, `tabs`, `find_tab_by_kind`)
+/// see every tab.
 pub struct Dock {
-    layout: Layout<AnyWidget>,
+    layout: Layout<Tab>,
+    next_tab: u64,
     focus_handle: FocusHandle,
     /// Pane whose "+" menu is open.
     add_menu: Option<PaneId>,
@@ -119,6 +135,7 @@ impl Dock {
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
             layout: Layout::new(),
+            next_tab: 1,
             focus_handle: cx.focus_handle(),
             add_menu: None,
             drop_target: None,
@@ -127,38 +144,91 @@ impl Dock {
         }
     }
 
-    /// A dock restored from `snapshot`, building widgets through the [`WidgetRegistry`].
+    /// A dock restored from `snapshot`. Only the active tab of each pane is built (through
+    /// the [`WidgetRegistry`]); the other tabs stay dormant until shown.
     pub fn from_snapshot(snapshot: LayoutSnapshot, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut dock = Self::new(window, cx);
-        dock.layout = Self::build_layout(snapshot, window, cx);
+        dock.layout = dock.dormant_layout(snapshot);
+        dock.sync_tabs(window, cx);
         dock
     }
 
-    fn build_layout(snapshot: LayoutSnapshot, window: &mut Window, cx: &mut App) -> Layout<AnyWidget> {
-        let tree = snapshot.root.map(&mut |w: WidgetSnapshot| WidgetRegistry::build(&w.kind, w.state, window, cx));
+    fn alloc_tab(&mut self) -> TabId {
+        let id = TabId(self.next_tab);
+        self.next_tab += 1;
+        id
+    }
+
+    fn dormant_layout(&mut self, snapshot: LayoutSnapshot) -> Layout<Tab> {
+        let mut next = self.next_tab;
+        let tree = snapshot.root.map(&mut |w: WidgetSnapshot| {
+            next += 1;
+            Tab::dormant(TabId(next - 1), w)
+        });
+        self.next_tab = next;
         Layout::from_snapshot(tree, snapshot.active_pane)
     }
 
-    /// Serializable snapshot of the current layout (calls every widget's `save_state`).
+    fn live_tab(&mut self, widget: AnyWidget, cx: &App) -> Tab {
+        let id = self.alloc_tab();
+        Tab::live(id, widget, cx)
+    }
+
+    /// Enforces "only what is rendered is alive": discards every hidden tab's widget, then
+    /// builds the active tab of each pane if it is dormant. Returns true if anything changed.
+    fn sync_tabs(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        let panes = self.layout.pane_ids();
+        let mut changed = false;
+        for &pane in &panes {
+            if let Some(tabs) = self.layout.pane_mut(pane) {
+                let active = tabs.active;
+                for (ix, tab) in tabs.items.iter_mut().enumerate() {
+                    if ix != active {
+                        changed |= tab.discard(cx).is_some();
+                    }
+                }
+            }
+        }
+        for &pane in &panes {
+            if let Some(tabs) = self.layout.pane_mut(pane) {
+                let active = tabs.active;
+                if let Some(tab) = tabs.items.get_mut(active) {
+                    changed |= tab.materialize(window, cx);
+                }
+            }
+        }
+        changed
+    }
+
+    /// Serializable snapshot of the current layout (live widgets' `save_state`, hidden
+    /// tabs' saved state).
     pub fn snapshot(&self, cx: &App) -> LayoutSnapshot {
-        let (root, active_pane) = self.layout.to_snapshot(|w| w.snapshot(cx));
+        let (root, active_pane) = self.layout.to_snapshot(|t| t.snapshot(cx));
         LayoutSnapshot { version: LayoutSnapshot::VERSION, root, active_pane }
     }
 
     /// Replaces the whole layout (all current widgets are dropped).
     pub fn restore(&mut self, snapshot: LayoutSnapshot, window: &mut Window, cx: &mut Context<Self>) {
-        let old: Vec<EntityId> = self.layout.items().into_iter().map(|(_, _, w)| w.entity_id()).collect();
-        self.layout = Self::build_layout(snapshot, window, cx);
+        let new = self.dormant_layout(snapshot);
+        let old = std::mem::replace(&mut self.layout, new);
         self.add_menu = None;
         self.drop_target = None;
-        for id in old {
+        for (_, _, tab) in old.items() {
+            Self::emit_closed(tab, cx);
+        }
+        drop(old);
+        self.commit(window, cx);
+    }
+
+    fn emit_closed(tab: &Tab, cx: &mut Context<Self>) {
+        if let Some(id) = tab.entity_id() {
             cx.emit(DockEvent::WidgetClosed(id));
         }
-        self.changed(cx);
+        cx.emit(DockEvent::TabClosed(tab.id()));
     }
 
     /// Read access to the tree.
-    pub fn layout(&self) -> &Layout<AnyWidget> {
+    pub fn layout(&self) -> &Layout<Tab> {
         &self.layout
     }
 
@@ -168,22 +238,56 @@ impl Dock {
 
     /// The active widget of the active pane.
     pub fn active_widget(&self) -> Option<AnyWidget> {
-        self.layout.active_item().cloned()
+        self.layout.active_item().and_then(|t| t.widget().cloned())
     }
 
-    /// All widgets, depth first.
+    /// The active tab of the active pane.
+    pub fn active_tab(&self) -> Option<TabId> {
+        self.layout.active_item().map(|t| t.id())
+    }
+
+    /// Live widgets (the active tab of each pane), depth first. See [`Dock::tabs`] for all.
     pub fn widgets(&self) -> Vec<AnyWidget> {
-        self.layout.items().into_iter().map(|(_, _, w)| w.clone()).collect()
+        self.layout.items().into_iter().filter_map(|(_, _, t)| t.widget().cloned()).collect()
     }
 
-    /// First widget of the given kind.
-    pub fn find_widget_by_kind(&self, kind: &str, cx: &App) -> Option<AnyWidget> {
-        self.layout.items().into_iter().find(|(_, _, w)| w.kind(cx).as_ref() == kind).map(|(_, _, w)| w.clone())
+    /// Every tab, live or hidden, depth first.
+    pub fn tabs(&self) -> Vec<&Tab> {
+        self.layout.items().into_iter().map(|(_, _, t)| t).collect()
     }
 
-    /// Location of a widget.
+    pub fn tab(&self, tab: TabId) -> Option<&Tab> {
+        self.layout.items().into_iter().find(|(_, _, t)| t.id() == tab).map(|(_, _, t)| t)
+    }
+
+    /// First live widget of the given kind. Hidden tabs have no widget: use
+    /// [`Dock::find_tab_by_kind`] to find those too.
+    pub fn find_widget_by_kind(&self, kind: &str, _cx: &App) -> Option<AnyWidget> {
+        self.layout.items().into_iter().filter(|(_, _, t)| t.kind_str() == kind).find_map(|(_, _, t)| t.widget().cloned())
+    }
+
+    /// First tab (live or hidden) of the given kind.
+    pub fn find_tab_by_kind(&self, kind: &str) -> Option<TabId> {
+        self.layout.items().into_iter().find(|(_, _, t)| t.kind_str() == kind).map(|(_, _, t)| t.id())
+    }
+
+    /// Location of a live widget.
     pub fn locate(&self, widget: EntityId) -> Option<(PaneId, usize)> {
-        self.layout.find(|w| w.entity_id() == widget)
+        self.layout.find(|t| t.entity_id() == Some(widget))
+    }
+
+    /// Location of a tab.
+    pub fn locate_tab(&self, tab: TabId) -> Option<(PaneId, usize)> {
+        self.layout.find(|t| t.id() == tab)
+    }
+
+    /// Whether `tab` is shown (the active tab of its pane).
+    pub fn is_tab_visible(&self, tab: TabId) -> bool {
+        self.locate_tab(tab).and_then(|(pane, ix)| self.layout.pane(pane).map(|p| p.active == ix)).unwrap_or(false)
+    }
+
+    fn tab_of(&self, widget: EntityId) -> Option<TabId> {
+        self.layout.items().into_iter().find(|(_, _, t)| t.entity_id() == Some(widget)).map(|(_, _, t)| t.id())
     }
 
     /// Minimum pane size enforced while dragging dividers (default 120px).
@@ -194,9 +298,9 @@ impl Dock {
     /// Adds a widget as a new tab in `pane` (default: the active pane), activates and focuses it.
     pub fn add_widget(&mut self, widget: AnyWidget, pane: Option<PaneId>, window: &mut Window, cx: &mut Context<Self>) -> PaneId {
         let pane = pane.unwrap_or(self.layout.active_pane());
-        let (pane, _) = self.layout.add_item(pane, widget, true);
-        self.focus_active(window, cx);
-        self.changed(cx);
+        let tab = self.live_tab(widget, cx);
+        let (pane, _) = self.layout.add_item(pane, tab, true);
+        self.commit(window, cx);
         pane
     }
 
@@ -210,12 +314,13 @@ impl Dock {
         cx: &mut Context<Self>,
     ) -> PaneId {
         let pane = pane.unwrap_or(self.layout.active_pane());
-        let new = match self.layout.split(pane, direction, widget.clone()) {
-            Some(new) => new,
-            None => self.layout.add_item(self.layout.active_pane(), widget, true).0,
+        let tab = self.live_tab(widget, cx);
+        let new = if self.layout.pane(pane).is_some() {
+            self.layout.split(pane, direction, tab).expect("pane exists")
+        } else {
+            self.layout.add_item(self.layout.active_pane(), tab, true).0
         };
-        self.focus_active(window, cx);
-        self.changed(cx);
+        self.commit(window, cx);
         new
     }
 
@@ -226,75 +331,105 @@ impl Dock {
         widget
     }
 
-    /// Activates (and focuses) the first widget of `kind`, or opens one with `state` if none exists.
+    /// Activates (and focuses) the first tab of `kind` (rebuilding its widget if it was
+    /// hidden), or opens one with `state` if none exists. Returns the live widget.
     pub fn activate_or_open_kind(&mut self, kind: &str, state: Value, window: &mut Window, cx: &mut Context<Self>) -> AnyWidget {
-        if let Some(w) = self.find_widget_by_kind(kind, cx) {
-            self.activate_widget(w.entity_id(), window, cx);
-            w
-        } else {
-            self.open_kind(kind, state, None, window, cx)
+        if let Some(tab) = self.find_tab_by_kind(kind) {
+            self.activate_tab(tab, window, cx);
+            if let Some(w) = self.tab(tab).and_then(|t| t.widget().cloned()) {
+                return w;
+            }
+        }
+        self.open_kind(kind, state, None, window, cx)
+    }
+
+    /// Activates the tab holding the live `widget` and focuses it (it is already shown;
+    /// this makes its pane active).
+    pub fn activate_widget(&mut self, widget: EntityId, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match self.tab_of(widget) {
+            Some(tab) => self.activate_tab(tab, window, cx),
+            None => false,
         }
     }
 
-    /// Activates the tab holding `widget`, makes its pane active and focuses it.
-    pub fn activate_widget(&mut self, widget: EntityId, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some((pane, ix)) = self.locate(widget) else { return false };
-        self.activate_tab(pane, ix, window, cx);
+    /// Shows `tab` (rebuilding its widget from its saved state if it was hidden), makes its
+    /// pane active and focuses it. The tab it replaces is discarded.
+    pub fn activate_tab(&mut self, tab: TabId, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((pane, ix)) = self.locate_tab(tab) else { return false };
+        self.activate_at(pane, ix, window, cx);
         true
     }
 
-    fn activate_tab(&mut self, pane: PaneId, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let before = self.layout.pane(pane).map(|p| p.active);
-        if self.layout.activate_item(pane, ix) {
+    fn activate_at(&mut self, pane: PaneId, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let pane_before = self.layout.active_pane();
+        let tab_before = self.layout.pane(pane).map(|p| p.active);
+        if !self.layout.activate_item(pane, ix) {
+            return;
+        }
+        if tab_before != Some(ix) {
+            self.commit(window, cx);
+        } else {
             self.focus_active(window, cx);
-            if before != Some(ix) {
-                self.changed(cx);
-            } else {
+            if pane_before != pane {
                 cx.notify();
             }
         }
     }
 
-    /// Removes a widget from the dock. Returns false if it isn't in this dock.
+    /// Removes a live widget from the dock. Returns false if it isn't live in this dock.
     pub fn close_widget(&mut self, widget: EntityId, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some((pane, ix)) = self.locate(widget) else { return false };
-        self.layout.remove_item(pane, ix);
-        cx.emit(DockEvent::WidgetClosed(widget));
-        self.focus_active(window, cx);
-        self.changed(cx);
+        match self.tab_of(widget) {
+            Some(tab) => self.close_tab(tab, window, cx),
+            None => false,
+        }
+    }
+
+    /// Removes a tab (live or hidden). Returns false if it isn't in this dock.
+    pub fn close_tab(&mut self, tab: TabId, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((pane, ix)) = self.locate_tab(tab) else { return false };
+        if let Some(removed) = self.layout.remove_item(pane, ix) {
+            Self::emit_closed(&removed, cx);
+        }
+        self.commit(window, cx);
         true
     }
 
     /// Closes a pane and all its widgets (the root pane is just emptied).
     pub fn close_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) {
         let removed = self.layout.close_pane(pane);
-        for w in &removed {
-            cx.emit(DockEvent::WidgetClosed(w.entity_id()));
+        for tab in &removed {
+            Self::emit_closed(tab, cx);
         }
-        self.focus_active(window, cx);
-        self.changed(cx);
+        drop(removed);
+        self.commit(window, cx);
     }
 
     /// Duplicates the active widget (rebuilt from its kind + saved state) into a new pane.
     pub fn split_active(&mut self, direction: Direction, window: &mut Window, cx: &mut Context<Self>) -> Option<PaneId> {
-        let active = self.layout.active_item()?.clone();
-        let snap = active.snapshot(cx);
+        let snap = self.layout.active_item()?.snapshot(cx);
         let copy = WidgetRegistry::build_snapshot(snap, window, cx);
         Some(self.add_widget_split(copy, None, direction, window, cx))
     }
 
-    /// Moves a widget to `pane` at `index` (clamped).
+    /// Moves a live widget to `pane` at `index` (clamped).
     pub fn move_widget(&mut self, widget: EntityId, pane: PaneId, index: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some((from, ix)) = self.locate(widget) else { return false };
+        match self.tab_of(widget) {
+            Some(tab) => self.move_tab(tab, pane, index, window, cx),
+            None => false,
+        }
+    }
+
+    /// Moves a tab to `pane` at `index` (clamped). The tab becomes active there.
+    pub fn move_tab(&mut self, tab: TabId, pane: PaneId, index: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((from, ix)) = self.locate_tab(tab) else { return false };
         if !self.layout.move_item(from, ix, pane, index) {
             return false;
         }
-        self.focus_active(window, cx);
-        self.changed(cx);
+        self.commit(window, cx);
         true
     }
 
-    /// Moves a widget into a new pane split off `target` in `direction`.
+    /// Moves a live widget into a new pane split off `target` in `direction`.
     pub fn move_widget_to_split(
         &mut self,
         widget: EntityId,
@@ -303,26 +438,41 @@ impl Dock {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
-        let (from, ix) = self.locate(widget)?;
+        let tab = self.tab_of(widget)?;
+        self.move_tab_to_split(tab, target, direction, window, cx)
+    }
+
+    /// Moves a tab into a new pane split off `target` in `direction`.
+    pub fn move_tab_to_split(
+        &mut self,
+        tab: TabId,
+        target: PaneId,
+        direction: Direction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaneId> {
+        let (from, ix) = self.locate_tab(tab)?;
         let new = self.layout.move_item_to_split(from, ix, target, direction)?;
-        self.focus_active(window, cx);
-        self.changed(cx);
+        self.commit(window, cx);
         Some(new)
     }
 
     /// Makes `pane` active and focuses its active widget.
     pub fn focus_pane(&mut self, pane: PaneId, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let before = self.layout.active_pane();
         if !self.layout.set_active_pane(pane) {
             return false;
         }
         self.focus_active(window, cx);
-        cx.notify();
+        if before != pane {
+            cx.notify();
+        }
         true
     }
 
     /// Focuses the active widget's focus handle, or the dock itself.
     pub fn focus_active(&self, window: &mut Window, cx: &mut App) {
-        let handle = self.layout.active_item().and_then(|w| w.focus_handle(cx)).unwrap_or_else(|| self.focus_handle.clone());
+        let handle = self.layout.active_item().and_then(|t| t.focus_handle(cx)).unwrap_or_else(|| self.focus_handle.clone());
         if !handle.contains_focused(window, cx) {
             window.focus(&handle, cx);
         }
@@ -334,6 +484,13 @@ impl Dock {
             self.resizing = false;
             self.changed(cx);
         }
+    }
+
+    /// After a structural change: discard hidden widgets, build shown ones, focus, persist.
+    fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_tabs(window, cx);
+        self.focus_active(window, cx);
+        self.changed(cx);
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
@@ -350,11 +507,11 @@ impl Dock {
     fn move_active_tab(&mut self, d: Direction, window: &mut Window, cx: &mut Context<Self>) {
         let pane = self.layout.active_pane();
         let Some(tabs) = self.layout.pane(pane) else { return };
-        let Some(w) = tabs.active_item().map(|w| w.entity_id()) else { return };
+        let Some(tab) = tabs.active_item().map(|t| t.id()) else { return };
         if tabs.items.len() > 1 {
-            self.move_widget_to_split(w, pane, d, window, cx);
+            self.move_tab_to_split(tab, pane, d, window, cx);
         } else if let Some(n) = self.layout.neighbor(pane, d) {
-            self.move_widget(w, n, usize::MAX, window, cx);
+            self.move_tab(tab, n, usize::MAX, window, cx);
         }
     }
 
@@ -365,44 +522,42 @@ impl Dock {
     }
 
     fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(w) = self.layout.active_item().cloned()
-            && w.closable(cx)
+        if let Some(t) = self.layout.active_item()
+            && t.closable(cx)
         {
-            self.close_widget(w.entity_id(), window, cx);
+            let id = t.id();
+            self.close_tab(id, window, cx);
         }
     }
 
     fn cycle_tab(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.layout.activate_relative(self.layout.active_pane(), delta) {
-            self.focus_active(window, cx);
-            self.changed(cx);
+        let pane = self.layout.active_pane();
+        let before = self.layout.pane(pane).map(|p| p.active);
+        if self.layout.activate_relative(pane, delta) && self.layout.pane(pane).map(|p| p.active) != before {
+            self.commit(window, cx);
         }
     }
 
     // ── drag & drop ────────────────────────────────────────────────
 
     fn drop_tab(&mut self, tab: &DraggedTab, pane: PaneId, zone: DropZone, window: &mut Window, cx: &mut Context<Self>) {
-        self.drop_target = None;
-        if tab.dock != cx.entity_id() {
-            cx.notify();
-            return;
-        }
-        match zone {
-            DropZone::Center => {
-                if self.locate(tab.widget).map(|(p, _)| p) != Some(pane) {
-                    self.move_widget(tab.widget, pane, usize::MAX, window, cx);
+        let had_target = self.drop_target.take().is_some();
+        let moved = tab.dock == cx.entity_id()
+            && match zone {
+                DropZone::Center => {
+                    self.locate_tab(tab.tab).map(|(p, _)| p) != Some(pane) && self.move_tab(tab.tab, pane, usize::MAX, window, cx)
                 }
-            }
-            DropZone::Edge(d) => {
-                self.move_widget_to_split(tab.widget, pane, d, window, cx);
-            }
+                DropZone::Edge(d) => self.move_tab_to_split(tab.tab, pane, d, window, cx).is_some(),
+            };
+        // A move already notified; otherwise only the drop overlay went away.
+        if had_target && !moved {
+            cx.notify();
         }
-        cx.notify();
     }
 
     // ── rendering ──────────────────────────────────────────────────
 
-    fn render_node(&self, node: &Node<AnyWidget>, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_node(&self, node: &Node<Tab>, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match node {
             Node::Tabs(tabs) => self.render_pane(tabs, t, window, cx),
             Node::Split(s) => {
@@ -479,7 +634,7 @@ impl Dock {
             .into_any_element()
     }
 
-    fn render_pane(&self, pane: &TabsNode<AnyWidget>, t: &Theme, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_pane(&self, pane: &TabsNode<Tab>, t: &Theme, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let pane_id = pane.id;
         let is_active_pane = pane_id == self.layout.active_pane();
         let dock_id = cx.entity_id();
@@ -567,7 +722,12 @@ impl Dock {
             .overflow_hidden()
             .bg(t.colors.background)
             .map(|d| match pane.active_item() {
-                Some(w) => d.child(div().size_full().flex().child(w.view())),
+                // Memoized: re-rendered only when the widget itself notifies.
+                Some(tab) => match tab.widget() {
+                    Some(w) => d.child(w.view().cached(StyleRefinement::default().size_full())),
+                    // Not reachable: every mutation re-syncs, so the active tab is live.
+                    None => d,
+                },
                 None => d.child(self.render_empty_pane(pane_id, t, cx)),
             })
             .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<DraggedTab>, _window, cx| {
@@ -634,22 +794,23 @@ impl Dock {
         &self,
         pane: PaneId,
         ix: usize,
-        w: &AnyWidget,
+        tab: &Tab,
         active: bool,
         pane_active: bool,
         t: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let widget_id = w.entity_id();
-        let title = w.title(cx);
-        let icon = w.icon(cx);
-        let closable = w.closable(cx);
+        let tab_id = tab.id();
+        let title = tab.title(cx);
+        let icon = tab.icon(cx);
+        let closable = tab.closable(cx);
         let dock = cx.entity_id();
         let hover_bg = t.colors.hover;
         let drop_bg = t.colors.accent_subtle;
         let underline = if active && pane_active { t.colors.accent } else if active { t.colors.border_strong } else { t.colors.sidebar };
         div()
-            .id(("tab", widget_id))
+            .id(("tab", tab_id.0))
+            .debug_selector(|| format!("dock-tab:{title}"))
             .group("tab")
             .flex()
             .flex_row()
@@ -672,7 +833,7 @@ impl Dock {
             .when(closable, |d| {
                 d.child(
                     div()
-                        .id(("tab-close", widget_id))
+                        .id(("tab-close", tab_id.0))
                         .flex_none()
                         .px(t.metrics.gap_xs)
                         .rounded(t.metrics.radius_sm)
@@ -686,28 +847,29 @@ impl Dock {
                         .child("\u{00d7}")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
-                            this.close_widget(widget_id, window, cx);
+                            this.close_tab(tab_id, window, cx);
                         })),
                 )
             })
-            .on_click(cx.listener(move |this, _, window, cx| this.activate_tab(pane, ix, window, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.activate_at(pane, ix, window, cx)))
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(move |this, _, window, cx| {
                     if closable {
-                        this.close_widget(widget_id, window, cx);
+                        this.close_tab(tab_id, window, cx);
                     }
                 }),
             )
-            .on_drag(DraggedTab { dock, widget: widget_id, title }, |tab, _, _, cx| {
+            .on_drag(DraggedTab { dock, tab: tab_id, title }, |tab, _, _, cx| {
                 let title = tab.title.clone();
                 cx.new(|_| TabGhost { title })
             })
             .drag_over::<DraggedTab>(move |s, _, _, _| s.bg(drop_bg))
             .on_drop(cx.listener(move |this, tab: &DraggedTab, window, cx| {
-                this.drop_target = None;
-                if tab.dock == cx.entity_id() {
-                    this.move_widget(tab.widget, pane, ix, window, cx);
+                let had_target = this.drop_target.take().is_some();
+                let moved = tab.dock == cx.entity_id() && this.move_tab(tab.tab, pane, ix, window, cx);
+                if had_target && !moved {
+                    cx.notify();
                 }
             }))
             .into_any_element()

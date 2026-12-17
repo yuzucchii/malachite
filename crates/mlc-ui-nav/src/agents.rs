@@ -78,7 +78,7 @@ impl AgentsWidget {
             Some("all") => AgentScope::All,
             _ => AgentScope::Project,
         };
-        let subs = vec![cx.observe(&store, |_, _, cx| cx.notify())];
+        let subs = vec![crate::observe_meta(&store, cx)];
         Self { store, scope, focus: cx.focus_handle(), _subs: subs }
     }
 

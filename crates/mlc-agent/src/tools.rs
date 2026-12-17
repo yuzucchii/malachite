@@ -1,6 +1,6 @@
 //! The stable Malachite tool set (also exported over MCP to Claude Code).
 
-use crate::env::{new_permission_request, AgentCtx, AgentEnv, ExecRequest};
+use crate::env::{new_permission_request, AgentCtx, AgentEnv, DelegateRequest, ExecRequest};
 use mlc_protocol::{
     Author, ChangesetInfo, ChannelId, ChannelKind, Event, FileChangeKind, Message, MessageStatus, Part,
     PermissionMode, PermissionRequest, PermissionResolution, PermissionSubject, PolicyDecision, Room, ThreadId,
@@ -14,19 +14,27 @@ use std::time::Duration;
 pub const ALL_TOOLS: &[&str] = &[
     "read_file", "write_file", "edit_file", "delete_file", "list_dir", "bash", "search_symbols", "grep", "repo_map",
     "outline", "list_channels", "read_channel", "post_message", "commit", "vcs_status", "vcs_diff", "stage_ui_build",
+    "finish_task", "delegate",
 ];
 
 /// Tools offered to external agents (Claude Code has its own file/shell tools,
-/// but `rm` is locked so `delete_file` is included).
+/// but `rm` is locked so `delete_file` is included). `delegate` is not
+/// offered: Claude Code has its own sub-agents.
 pub const EXTERNAL_TOOLS: &[&str] = &[
     "delete_file", "search_symbols", "grep", "repo_map", "outline", "list_channels", "read_channel", "post_message",
-    "commit", "vcs_status", "vcs_diff", "stage_ui_build",
+    "commit", "vcs_status", "vcs_diff", "stage_ui_build", "finish_task",
 ];
+
+/// The name Claude Code gives `finish_task` (MCP server `malachite`).
+pub(crate) const EXTERNAL_FINISH_TASK: &str = "mcp__malachite__finish_task";
 
 /// Max characters of a single tool result fed back to the model.
 pub const MAX_TOOL_OUTPUT: usize = 30_000;
 const DEFAULT_BASH_TIMEOUT_S: u64 = 120;
 const MAX_BASH_TIMEOUT_S: u64 = 600;
+/// Default / maximum `delegate` timeout (seconds).
+pub(crate) const DEFAULT_DELEGATE_TIMEOUT_S: u64 = 600;
+pub(crate) const MAX_DELEGATE_TIMEOUT_S: u64 = 1800;
 const DEFAULT_READ_LINES: usize = 2000;
 const MAX_LINE_CHARS: usize = 2000;
 
@@ -129,12 +137,46 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
                 "binary": {"type": "string", "description": "Path of the built binary: relative to your workspace root, or absolute inside your workspace or its cargo target dir ($CARGO_TARGET_DIR)."},
                 "note": {"type": "string", "description": "One or two lines for the human: what changed and how you tested it."}
             }), &["binary"])),
+        def("finish_task",
+            "Call this once your task is done: it commits any uncommitted work (using the summary as the commit message), posts the summary to your room and ends you. Your process, workspace and build dir are released; your branch and history stay. Do not call it while you are waiting for an answer from the human.",
+            obj(json!({
+                "summary": {"type": "string", "description": "What you did, how you verified it, and anything left to do (a few lines of markdown)."}
+            }), &["summary"])),
+        def("delegate",
+            "Run a self-contained sub-task on a subscription CLI (e.g. claude) and return its final answer. The prompt must contain everything the sub-task needs (it does not see this conversation); the CLI works in your workspace. Never use it for code search: use search_symbols, grep, outline or repo_map instead.",
+            obj(json!({
+                "task": {"type": "string", "description": "The complete, self-contained task prompt."},
+                "cli": {"type": "string", "description": "Which CLI to use. Default: the first available."},
+                "timeout_s": {"type": "integer", "minimum": 1, "maximum": MAX_DELEGATE_TIMEOUT_S, "description": "Timeout in seconds. Default 600."}
+            }), &["task"])),
     ];
     if for_external {
         all.into_iter().filter(|d| EXTERNAL_TOOLS.contains(&d.name.as_str())).collect()
     } else {
         all
     }
+}
+
+/// [`tool_defs`] for one agent: `delegate` is only listed when the env has
+/// subscription CLIs ([`AgentEnv::delegates`]), and then names them.
+/// `persistent` agents (not task-scoped) do not get `finish_task`.
+pub fn agent_tool_defs(env: &dyn AgentEnv, for_external: bool, persistent: bool) -> Vec<ToolDef> {
+    let clis = env.delegates();
+    tool_defs(for_external)
+        .into_iter()
+        .filter(|d| !(persistent && d.name == "finish_task"))
+        .filter_map(|mut d| {
+            if d.name != "delegate" {
+                return Some(d);
+            }
+            if clis.is_empty() {
+                return None;
+            }
+            d.input_schema["properties"]["cli"]["enum"] = json!(clis);
+            d.description.push_str(&format!(" Available: {}.", clis.join(", ")));
+            Some(d)
+        })
+        .collect()
 }
 
 /// Hooks so the agent actor can show permission prompts inside its message.
@@ -156,10 +198,16 @@ pub(crate) struct ToolRun {
     pub output: ToolOutput,
     /// Set when the tool created a changeset.
     pub commit: Option<ChangesetInfo>,
+    /// Set by a successful `finish_task`: the agent's summary.
+    pub finish: Option<String>,
 }
 
-fn ok(s: impl Into<String>) -> ToolRun { ToolRun { output: ToolOutput { output: truncate(s.into()), is_error: false }, commit: None } }
-fn err(s: impl Into<String>) -> ToolRun { ToolRun { output: ToolOutput { output: truncate(s.into()), is_error: true }, commit: None } }
+fn ok(s: impl Into<String>) -> ToolRun {
+    ToolRun { output: ToolOutput { output: truncate(s.into()), is_error: false }, commit: None, finish: None }
+}
+fn err(s: impl Into<String>) -> ToolRun {
+    ToolRun { output: ToolOutput { output: truncate(s.into()), is_error: true }, commit: None, finish: None }
+}
 
 /// Keep head and tail of an over-long output.
 pub fn truncate(s: String) -> String {
@@ -178,6 +226,10 @@ pub fn truncate(s: String) -> String {
 /// agents over MCP). Permission prompts go straight to
 /// [`AgentEnv::request_permission`]; a successful `commit` emits
 /// `Event::Committed`.
+///
+/// `finish_task` commits and answers here, but ending the agent is the
+/// actor's job: the external loop sees the (successful) call in the
+/// backend's event stream and finishes the agent once the turn is over.
 pub async fn invoke_tool(env: &dyn AgentEnv, ctx: &AgentCtx, name: &str, input: Value) -> ToolOutput {
     run_tool(env, ctx, name, input, None).await.output
 }
@@ -208,6 +260,8 @@ pub(crate) async fn run_tool(
         "vcs_status" => vcs_status(env, ctx).await,
         "vcs_diff" => vcs_diff(env, ctx, &input).await,
         "stage_ui_build" => stage_ui_build(env, ctx, &input, ui).await,
+        "finish_task" => finish_task(env, ctx, &input).await,
+        "delegate" => delegate(env, ctx, &input, ui).await,
         other => Err(format!("unknown tool `{other}`. Available: {}", ALL_TOOLS.join(", "))),
     };
     match r {
@@ -763,6 +817,72 @@ async fn stage_ui_build(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: O
         "Staged UI build {} as a candidate. The human now sees an \"Apply new UI\" card and decides when to switch; do not try to apply, launch or install it yourself. If the new UI crashes within 30 s of being applied, sub-zero rolls back to the previous build.",
         build.id
     )))
+}
+
+// ────────────────────────────── task lifecycle ───────────────────────────────
+
+/// Commit message for `finish_task`: the summary, with a subject line short
+/// enough for a log.
+pub(crate) fn finish_commit_message(summary: &str) -> String {
+    let summary = summary.trim();
+    let first = first_line(summary);
+    if first.chars().count() <= 72 {
+        return summary.to_string();
+    }
+    let subject: String = first.chars().take(71).collect();
+    format!("{}…\n\n{summary}", subject.trim_end())
+}
+
+async fn finish_task(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
+    let summary = s_arg(input, "summary")?.trim();
+    if summary.is_empty() { return Err("summary is empty: say what you did and how you verified it".into()); }
+    let cs = do_commit(env, ctx, &finish_commit_message(summary)).await.map_err(|e| format!("commit failed, the task is not finished: {e:#}"))?;
+    let committed = match &cs {
+        Some(cs) => format!("Committed {} on {} ({} files changed).", cs.id.short(), cs.branch, cs.files_changed),
+        None => "Nothing to commit.".to_string(),
+    };
+    let mut run = ok(format!(
+        "{committed} Task finished: the summary is posted to your room and you will be shut down after this turn. Do not call any more tools; end your turn now."
+    ));
+    run.commit = cs;
+    run.finish = Some(summary.to_string());
+    Ok(run)
+}
+
+async fn delegate(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: Option<&mut dyn PermissionUi>) -> TResult {
+    let task = s_arg(input, "task")?.trim();
+    if task.is_empty() { return Err("task is empty: pass a complete, self-contained prompt".into()); }
+    let clis = env.delegates();
+    if clis.is_empty() { return Err("delegation is not available here (no subscription CLI installed)".into()); }
+    let cli = match opt_s(input, "cli").map(str::trim) {
+        None => clis[0].clone(),
+        Some(c) => clis
+            .iter()
+            .find(|x| x.eq_ignore_ascii_case(c))
+            .cloned()
+            .ok_or_else(|| format!("unknown CLI `{c}`. Available: {}", clis.join(", ")))?,
+    };
+    let timeout = opt_u(input, "timeout_s").unwrap_or(DEFAULT_DELEGATE_TIMEOUT_S).clamp(1, MAX_DELEGATE_TIMEOUT_S);
+    // Gated like a network-using command (`delegate <cli>`) in the agent's
+    // mode: policy decides, approvals apply, hard locks stay hard.
+    let command = format!("delegate {cli}");
+    let decision = match env.check_command_in(ctx, &ctx.workdir, &command).await {
+        PolicyDecision::Ask { reason, signature } => PolicyDecision::Ask {
+            reason: format!("network access: hands a sub-task to the `{cli}` subscription CLI ({reason})"),
+            signature,
+        },
+        d => d,
+    };
+    authorize(env, ctx, decision, PermissionSubject::Command { command, cwd: ctx.workdir.clone() }, ui).await?;
+    let req = DelegateRequest { cli: Some(cli.clone()), prompt: task.to_string(), cwd: ctx.workdir.clone(), timeout: Duration::from_secs(timeout) };
+    let out = env.delegate(ctx, req).await.map_err(|e| format!("delegate to {cli} failed: {e:#}"))?;
+    let mut s = out.text.trim_end().to_string();
+    if s.is_empty() { s.push_str("(no answer)"); }
+    s.push('\n');
+    if out.timed_out { s.push_str(&format!("[timed out after {timeout}s]\n")); }
+    let who = if out.cli.is_empty() { cli } else { out.cli };
+    s.push_str(&format!("[delegate {who}: exit code {}]", out.exit_code));
+    Ok(if out.exit_code == 0 && !out.timed_out { ok(s) } else { err(s) })
 }
 
 #[cfg(test)]

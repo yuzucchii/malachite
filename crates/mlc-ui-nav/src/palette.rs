@@ -47,7 +47,7 @@ impl CommandPalette {
                 }
                 InputEvent::Submit(_) => this.confirm_selected(cx),
             }),
-            cx.observe(&store, |_, _, cx| cx.notify()),
+            crate::observe_meta(&store, cx),
         ];
         Self { store, input, selected: 0, embedded, scroll: ScrollHandle::new(), child_index: Vec::new(), _subs: subs }
     }
