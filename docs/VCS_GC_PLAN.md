@@ -149,6 +149,51 @@ Store changes needed for this:
 - `index.ckpt` becomes `MLCIDX02`. It only writes live segments and remaps indices. v1 is still accepted when loading.
 - `open()` ignores `.gc-tmp-*` and `cruft/`, and cleans up stale tmp files.
 
+*Implementation notes (M1: `store.rs`, `gc/barrier.rs`, `gc/mod.rs`).*
+(a) **Implicit open watermark.** Everything present when the store is opened counts as below a watermark
+(old). No writer in this process can hold an unpublished id from before it started, so this is safe, and it
+means a freshly started daemon can collect pre-existing garbage in its first cycle. Objects written in this
+process become old only once `seal_generation` records a watermark above them. The persisted
+`objects/gc.state` (`{version, generation, watermark: {segment name -> len}}`) is loaded and applied, but
+after a restart the open watermark already covers it, so in practice it carries the generation counter
+(`GcReport::cycle` = generation + 1). Tests that expect in-process orphans to be condemned now reopen the
+repository first.
+(b) **Dedup hits on old objects are logged outside a cycle too.** A hit logged only while `active` leaves a gap:
+a writer dedups against an old orphan just before a cycle starts, and publishes after that cycle's finalize.
+Rule: a hit (or `ObjectStore::touch`) is logged if a cycle is active **or** the object is below the *latest*
+watermark (the hot-path test is `slot < old_slots`, one relaxed load). A hit on young data needs no entry,
+because it cannot be condemned before the cycle after next, which is the same grace new records get. The
+log keeps distinct ids only (per-shard hash set, append-only between drains), so it is bounded by the number
+of distinct old objects that were touched. A dry run reads it without draining. In M1 nothing drains it,
+because only the M3 finalize may.
+(c) **`gc_gate` lives in the store** (`GcHooks`, shared with `Refs`), striped 16 ways (a writer takes its
+thread's stripe; finalize takes all of them). Dedup hits re-check the index under the gate. If the object
+was removed meanwhile, the writer stores a fresh copy. `Refs::create`/`cas` log the new head before
+appending, new records are logged while active, and `Repo::pin` logs while active. The per-repo
+single-flight and pins moved into `repo::Inner::gc`, replacing M0's side table.
+(d) **Callers that reference an id they did not just write** call `touch` (registers it like a dedup hit, or
+`NotFound` if it is gone): `Repo::resolve` (hex ids), `reset_branch`, `merge_changeset`.
+`load_changeset` drops its cache insert if the store no longer has the id. `Repo::purge_cached_changesets`
+is the finalize-side purge.
+(e) **Sealed.** `seal_generation` closes (and fsyncs) every pooled writer. A writer that was checked out at
+that moment is closed when it is returned, never pooled again, so its segment is sealed by a later cycle.
+The dry-run preview treats pooled segments as sealed (a real cycle would rotate them) and checked-out ones as
+unsealed. Segment state is a per-segment atomic (closed, pooled or checked out).
+(f) **`get()` retry.** A `NotFound`-kind failure to map the file, or a tombstoned slot, means the segment is
+gone. Any other read error also triggers one index re-read. If the `Loc` is unchanged, a "gone" failure
+returns `NotFound` and any other error is returned as is (an EMFILE is not reported as "object not found").
+`retire_segment` tombstones a closed segment's slot and drops the store's mapping. Readers keep their own
+`Arc<Mmap>` until they finish.
+(g) **Mark.** It is now resumable (`Marker`). A cycle takes the generation view, activates the barrier,
+snapshots, collects roots, and marks. It then marks the log without the gate, and under the exclusive gate
+marks the log entries added since (cursor) plus the pins, to a fixpoint. M3 inserts condemn, index removal
+and cache purge there.
+(h) **Bench** (`tests/stress.rs`, release, 10 cores, other builds running, so about ±5%). 1M new blobs:
+540–553k/s before, 520–548k/s after. 1M dedup hits on young data: 47–50M/s before and after. 1M dedup hits
+on old data (the logging path, new bench phase): 29M/s. That was 4.2M/s with a single gate lock and a
+global counter, which is why the gate is striped. 256k session puts: about 640k/s before and after. Reopen
+and 100k reads: unchanged (26 ms and 20 ms).
+
 **Crash safety at each step.** Tmp files are ignored. A crash after the rename leaves duplicates, and
 `or_insert` keeps one valid copy. A crash after the checkpoint but before the cruft rename leaves the
 same duplicates. A crash after the cruft rename means the v2 checkpoint no longer names the retired

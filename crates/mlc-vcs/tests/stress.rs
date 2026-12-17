@@ -40,3 +40,50 @@ fn stress_1m_blob_writes() {
     });
     println!("read {} blobs in {:?}", N / 10, start.elapsed());
 }
+
+/// Dedup-hit path (`put` of an already-stored object) and session writes:
+/// the paths the GC barrier hooks into.
+/// `cargo test -p mlc-vcs --release --test stress -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn stress_dedup_hits_and_sessions() {
+    const DISTINCT: u64 = 100_000;
+    const ROUNDS: u64 = 10;
+    let t = tempfile::tempdir().unwrap();
+    let store = ObjectStore::open(t.path()).unwrap();
+    let bodies: Vec<String> = (0..DISTINCT).map(|i| format!("dedup blob {i} — small file\n")).collect();
+    bodies.par_iter().for_each(|b| {
+        store.put(ObjectKind::Blob, b.as_bytes()).unwrap();
+    });
+    let start = Instant::now();
+    (0..DISTINCT * ROUNDS).into_par_iter().for_each(|i| {
+        store.put(ObjectKind::Blob, bodies[(i % DISTINCT) as usize].as_bytes()).unwrap();
+    });
+    let el = start.elapsed();
+    println!("{} dedup-hit puts in {el:?}: {:.0} puts/s", DISTINCT * ROUNDS, (DISTINCT * ROUNDS) as f64 / el.as_secs_f64());
+    // 64 sessions x 4000 new objects each (WriteSession::put new-record path)
+    let start = Instant::now();
+    (0..64u64).into_par_iter().for_each(|s| {
+        let mut w = store.writer();
+        for i in 0..4000u64 {
+            w.put(ObjectKind::Blob, format!("session {s} object {i}\n").as_bytes()).unwrap();
+        }
+    });
+    let el = start.elapsed();
+    println!("256000 session puts in {el:?}: {:.0} puts/s", 256_000f64 / el.as_secs_f64());
+    assert_eq!(store.len() as u64, DISTINCT + 256_000);
+    // Reopen: everything is now old, so every dedup hit takes the GC barrier
+    // path (gate read + log push) — the worst case outside a GC cycle.
+    drop(store);
+    let store = ObjectStore::open(t.path()).unwrap();
+    let start = Instant::now();
+    (0..DISTINCT * ROUNDS).into_par_iter().for_each(|i| {
+        store.put(ObjectKind::Blob, bodies[(i % DISTINCT) as usize].as_bytes()).unwrap();
+    });
+    let el = start.elapsed();
+    println!(
+        "{} dedup-hit puts on old data in {el:?}: {:.0} puts/s",
+        DISTINCT * ROUNDS,
+        (DISTINCT * ROUNDS) as f64 / el.as_secs_f64()
+    );
+}

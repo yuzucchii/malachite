@@ -16,6 +16,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use parking_lot::Mutex;
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, SystemTime};
 
 /// Files bigger than this are skipped by [`Repo::import_dir`].
 pub const MAX_IMPORT_FILE: u64 = 256 << 20;
@@ -29,11 +30,29 @@ pub struct RepoOptions {
     pub zstd_level: i32,
     /// How many cached checkouts (APFS clone sources) to keep (default 4).
     pub checkout_cache: usize,
+    /// Op-log entries younger than this survive [`Repo::compact_oplog`]
+    /// (default 30 days). Older history, e.g. of deleted branches, becomes
+    /// collectible once compacted away.
+    pub oplog_retention: Duration,
+    /// Floor: the last this-many entries of every live branch survive
+    /// compaction regardless of age (default 50). Deleted branches get no floor.
+    pub oplog_keep_per_branch: usize,
 }
+
+/// Default [`RepoOptions::oplog_retention`]: 30 days.
+pub const DEFAULT_OPLOG_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// Default [`RepoOptions::oplog_keep_per_branch`].
+pub const DEFAULT_OPLOG_KEEP_PER_BRANCH: usize = 50;
 
 impl Default for RepoOptions {
     fn default() -> Self {
-        RepoOptions { fsync: true, zstd_level: 3, checkout_cache: 4 }
+        RepoOptions {
+            fsync: true,
+            zstd_level: 3,
+            checkout_cache: 4,
+            oplog_retention: DEFAULT_OPLOG_RETENTION,
+            oplog_keep_per_branch: DEFAULT_OPLOG_KEEP_PER_BRANCH,
+        }
     }
 }
 
@@ -66,6 +85,8 @@ pub(crate) struct Inner {
     pub(crate) refs: Refs,
     pub(crate) opts: RepoOptions,
     cs_cache: DashMap<ChangesetId, Arc<Changeset>>,
+    /// GC single flight and pins (the gate and barrier log are in the store).
+    pub(crate) gc: Arc<crate::gc::GcState>,
     pub(crate) git_tree_cache: DashMap<(PathBuf, ObjectId), gix::ObjectId>,
     pub(crate) actors: DashMap<PathBuf, crate::workspace::ActorEntry>,
 }
@@ -105,13 +126,14 @@ impl Repo {
         }
         open.retain(|_, w| w.strong_count() > 0);
         let store = ObjectStore::open_with_level(dir.join("objects"), opts.zstd_level)?;
-        let refs = Refs::open(&dir, opts.fsync)?;
+        let refs = Refs::open_with(&dir, opts.fsync, Some(store.gc_hooks().clone()))?;
         let inner = Arc::new(Inner {
             dir: dir.clone(),
             store,
             refs,
             opts,
             cs_cache: DashMap::new(),
+            gc: Default::default(),
             git_tree_cache: DashMap::new(),
             actors: DashMap::new(),
         });
@@ -167,14 +189,16 @@ impl Repo {
         self.inner.refs.create(name, ChangesetId::NULL, owner, "empty branch")
     }
 
-    /// Delete a branch (its changesets stay in the store; recorded in the op log).
+    /// Delete a branch (recorded in the op log; its changesets stay in the store
+    /// until op-log retention expires, see [`Repo::compact_oplog`]).
     pub fn delete_branch(&self, name: &str) -> Result<()> {
         self.inner.refs.delete(name).map(|_| ())
     }
 
     /// Force-move a branch head (recorded in the op log as `reset`).
     pub fn reset_branch(&self, name: &str, to: ChangesetId) -> Result<()> {
-        if !to.0.iter().all(|&b| b == 0) {
+        if to != ChangesetId::NULL {
+            self.touch_changeset(&to)?;
             self.load_changeset(&to)?;
         }
         loop {
@@ -191,8 +215,9 @@ impl Repo {
         if let Some(h) = self.inner.refs.head(rev) {
             return Ok(h);
         }
+        // `touch`: the caller is about to reference the id (GC barrier).
         if let Some(id) = ChangesetId::from_hex(rev)
-            && (id == ChangesetId::NULL || self.inner.store.contains(&id.into()))
+            && (id == ChangesetId::NULL || self.inner.store.touch(&id.into()))
         {
             return Ok(id);
         }
@@ -206,7 +231,34 @@ impl Repo {
         self.inner.refs.entries(branch, limit)
     }
 
+    /// Compact the op log with the repository's retention options
+    /// ([`RepoOptions::oplog_retention`], [`RepoOptions::oplog_keep_per_branch`]).
+    /// Returns the number of entries dropped (0: the log was left untouched).
+    pub fn compact_oplog(&self, now: SystemTime) -> Result<usize> {
+        let o = &self.inner.opts;
+        self.compact_oplog_with(now, o.oplog_retention, o.oplog_keep_per_branch)
+    }
+
+    /// Compact the op log: entries older than `now - retention` that are not
+    /// among the last `keep_per_branch` entries of their (live) branch are replaced by
+    /// a leading `snapshot` record of every branch (head, owner). Head moves on
+    /// other threads keep working while this runs and are never lost. `undo`
+    /// cannot go back past the snapshot. Returns the number of entries dropped.
+    pub fn compact_oplog_with(&self, now: SystemTime, retention: Duration, keep_per_branch: usize) -> Result<usize> {
+        let now_ms = now.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+        let cutoff_ms = now_ms.saturating_sub(retention.as_millis().min(u64::MAX as u128) as u64);
+        self.inner.refs.compact(cutoff_ms, keep_per_branch)
+    }
+
+    /// Every changeset referenced by the (retained) op log: `old` and `new` of
+    /// each entry plus the snapshot heads. Sorted, deduplicated, NULL omitted.
+    /// GC roots R2 (call after [`Repo::compact_oplog`]).
+    pub fn oplog_roots(&self) -> Result<Vec<ChangesetId>> {
+        self.inner.refs.referenced_ids()
+    }
+
     /// Undo the last (not yet undone) head move of `branch`. Returns the new head.
+    /// Stops at the branch's creation, a deletion, or the compaction snapshot.
     pub fn undo(&self, branch: &str) -> Result<ChangesetId> {
         let entries = self.inner.refs.entries(Some(branch), 0)?;
         let mut skip = 0usize;
@@ -216,7 +268,7 @@ impl Repo {
                 skip += 1;
                 continue;
             }
-            if e.op == "create" || e.op == "delete" {
+            if e.op == "create" || e.op == "delete" || e.op == crate::refs::OP_SNAPSHOT {
                 break;
             }
             if skip > 0 {
@@ -239,10 +291,35 @@ impl Repo {
         if let Some(c) = self.inner.cs_cache.get(id) {
             return Ok(c.clone());
         }
-        let body = self.inner.store.get_kind(&ObjectId::from(*id), ObjectKind::Changeset)?;
+        let oid = ObjectId::from(*id);
+        let body = self.inner.store.get_kind(&oid, ObjectKind::Changeset)?;
         let cs = Arc::new(Changeset::decode(&body)?);
         self.inner.cs_cache.insert(*id, cs.clone());
+        // A GC finalize may have removed the object (and purged the cache)
+        // between our read and the insert: never cache what the store lacks.
+        if !self.inner.store.contains(&oid) {
+            self.inner.cs_cache.remove(id);
+        }
         Ok(cs)
+    }
+
+    /// Drop `ids` from the changeset cache (GC finalize, plan §2.5 step 2,
+    /// after they left the index): otherwise a merge could still load a
+    /// condemned changeset from memory and link to it. Returns how many
+    /// entries were cached.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn purge_cached_changesets(&self, ids: impl IntoIterator<Item = ObjectId>) -> usize {
+        ids.into_iter().filter(|id| self.inner.cs_cache.remove(&ChangesetId::from(*id)).is_some()).count()
+    }
+
+    /// Register a changeset the caller is about to reference with the GC
+    /// barrier; `NotFound` if the store does not hold it.
+    fn touch_changeset(&self, id: &ChangesetId) -> Result<()> {
+        if self.inner.store.touch(&ObjectId::from(*id)) {
+            Ok(())
+        } else {
+            Err(VcsError::NotFound(format!("changeset {}", id.short())))
+        }
     }
 
     pub fn changeset(&self, id: &ChangesetId) -> Result<ChangesetInfo> {
@@ -574,6 +651,9 @@ impl Repo {
 
     /// Merge changeset `src` into branch `into`; fast-forwards when possible.
     pub fn merge_changeset(&self, src: &ChangesetId, into: &str, author: Author, message: &str) -> Result<MergeOutcome> {
+        if *src != ChangesetId::NULL {
+            self.touch_changeset(src)?;
+        }
         loop {
             let dst = self.head(into)?;
             if self.is_ancestor(src, &dst)? {

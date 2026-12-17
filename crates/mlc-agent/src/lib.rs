@@ -22,5 +22,5 @@ mod tools;
 mod writer;
 
 pub use actor::{spawn_agent, spawn_agent_with, AgentCommand, AgentHandle, AgentOptions};
-pub use env::{fs, AgentCtx, AgentEnv, ChannelListing, DirEntry, ExecOutput, ExecRequest};
+pub use env::{fs, AgentCtx, AgentEnv, ChannelListing, DelegateOutput, DelegateRequest, DirEntry, ExecOutput, ExecRequest};
 pub use tools::{invoke_tool, tool_defs, truncate as truncate_tool_output, ALL_TOOLS, EXTERNAL_TOOLS, MAX_TOOL_OUTPUT};

@@ -201,6 +201,15 @@ fn state_path(repo: &Repo, workdir: &Path) -> PathBuf {
     repo.dir().join("workspaces").join(format!("{}.state", &h.to_hex()[..20]))
 }
 
+/// GC roots held by a persisted workspace state file: its `base` changeset and
+/// the blobs in its trash (which keep `delete_file` undoable). Dirstate hashes
+/// are not roots (they may never have been stored). `None` if `bytes` is not a
+/// state file — the actor treats such a file as absent too.
+pub(crate) fn state_file_roots(bytes: &[u8]) -> Option<(ChangesetId, Vec<ObjectId>)> {
+    let sf = rmp_serde::from_slice::<StateFile>(bytes).ok()?;
+    Some((sf.base, sf.trash.into_values().map(|(_, hash, _)| hash).collect()))
+}
+
 fn now_ns() -> i64 {
     fsutil::now_ns() as i64
 }
