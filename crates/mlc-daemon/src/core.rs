@@ -559,6 +559,14 @@ pub(crate) fn vcs_err(e: VcsError) -> RpcError {
             RpcError::new(ErrorCode::Internal, "git reported a problem with the project's repository (details in mlcd.log)")
         }
         VcsError::Io { .. } | VcsError::IoPlain(_) | VcsError::Corrupt(_) => internal(&e),
+        // Merges that wait for decisions (docs/VCS_FINGERPRINT_PLAN.md §5).
+        VcsError::Unresolved(files) => RpcError::new(
+            ErrorCode::Conflict,
+            format!("{} file(s) still need a decision: {}", files.len(), files.join(", ")),
+        ),
+        VcsError::MergePending(_) => {
+            RpcError::new(ErrorCode::Conflict, "this working copy's last change is waiting for a merge decision")
+        }
         // Free-form: shown when it speaks the user's language, else logged.
         VcsError::Other(msg) if !has_plumbing_term(msg) => RpcError::new(ErrorCode::Internal, msg.clone()),
         VcsError::Other(_) => internal(&e),
@@ -672,6 +680,8 @@ mod tests {
                 | E::NoLongerAvailable(_)
                 | E::NothingToUndo(_)
                 | E::NotRecoverable(_)
+                | E::Unresolved(_)
+                | E::MergePending(_)
                 | E::Other(_) => {}
             }
         }
@@ -696,6 +706,8 @@ mod tests {
             E::NoLongerAvailable(format!("object {}", "cd".repeat(32))),
             E::NothingToUndo("main".into()),
             E::NotRecoverable("agent/fix-1a2b".into()),
+            E::Unresolved(vec!["src/lib.rs".into(), "README.md".into()]),
+            E::MergePending("0123456789abcdef".into()),
             E::Other("gc: edge sidecar of seg-1 too large; unreachable epoch mark sweep garbage".into()),
             E::Other("branch main has no changesets to export".into()),
         ];

@@ -110,6 +110,7 @@ What we drop from the proposal, and why:
 | R1 | Branch heads | `Refs::list()` |
 | R2 | `old` and `new` of every **retained** op-log entry | `oplog` after compaction (2.6) |
 | R3 | Workspace `base` and `trash` blobs | `workspaces/*.state`, plus in-memory actor state (actors persist before replying; verify per message) |
+| R3b | Pending merges (added by F1, `docs/VCS_FINGERPRINT_PLAN.md` §5.1) | `merges/*.merge`: both sides, base, draft tree, written decisions |
 | R4 | Barrier log (2.3) | Writes made during the cycle |
 | R5 | Pins | `Repo::pin(id) -> PinGuard`, for long in-process operations |
 | R6 | External roots (optional) | `GcOptions::extra_roots: Arc<dyn Fn() -> Vec<ObjectId>>`. Unused by the daemon: chat is not a root (Q2) |

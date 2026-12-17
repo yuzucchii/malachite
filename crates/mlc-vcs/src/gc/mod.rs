@@ -9,8 +9,8 @@
 //!    pins to a fixpoint, remove the condemned ids from the index and the
 //!    changeset cache, drain the log;
 //! 3. repack the chosen sealed segments, relocate, checkpoint, retire the old
-//!    segments into `objects/cruft/`, expire old cruft, release stale
-//!    checkout caches (`sweep`).
+//!    segments into `objects/cruft/`, expire old cruft, release working-copy
+//!    cache entries nothing needs (`sweep`, `crate::fpcache`).
 //!
 //! * `snapshot`: flat SoA copy of the live index (sorted ids, locations,
 //!   young / unsealed bitsets from the store's generation view).
@@ -21,10 +21,10 @@
 //!   only segments that have none yet (built by sweeps).
 //! * `incremental` (M5): seeds a mark with the previous cycle's durable-root
 //!   closure (soundness argument in the module docs).
-//! * `roots`: R1 heads, R2 op log, R3 workspace state, R5 pins, R6 hook.
+//! * `roots`: R1 heads, R2 op log, R3 workspace state, R3b pending merges, R5 pins, R6 hook.
 //! * `barrier`: `gc_gate` and the barrier log (R4).
 //! * `sweep`: segment selection, repack, retire, cruft expiry and recovery,
-//!   checkout-cache release.
+//!   working-copy cache release.
 //! * `fsck`: mark + read and re-hash every reachable object.
 
 pub(crate) mod barrier;
@@ -86,7 +86,7 @@ pub struct GcOptions {
     pub cruft_ttl: Duration,
     /// Optional external roots (R6).
     pub extra_roots: Option<ExtraRoots>,
-    /// The clock for op-log retention, cruft expiry and checkout-cache aging
+    /// The clock for op-log retention, cruft expiry and working-copy cache aging
     /// (`None` = now). Tests and tools use it to age data deterministically.
     pub now: Option<SystemTime>,
     /// Longest exclusive hold of `gc_gate` per finalize attempt (default
@@ -392,7 +392,7 @@ fn mark_cycle(repo: &Repo, opts: &GcOptions, view: &GenView, sweep: bool) -> Res
     let active = hooks.activate();
     let snap = snapshot::Snapshot::build_with(store, view);
     let edges = load_edges(store, &snap, view, opts, sweep);
-    // Durable roots only (R1–R3, R6): their closure may seed the next cycle.
+    // Durable roots only (R1–R3b, R6): their closure may seed the next cycle.
     // Pins are transient and marked right after.
     let roots = roots::collect(repo, Vec::new(), opts.extra_roots.as_deref())?;
     let durable_roots = incremental::root_set(&roots.roots);
@@ -640,15 +640,19 @@ impl Repo {
     /// from every root including the barrier log) from the index, repacks
     /// the chosen segments, moves them to `objects/cruft/` (recoverable with
     /// [`Repo::gc_recover`] for [`GcOptions::cruft_ttl`]), deletes expired
-    /// cruft and releases unused checkout caches. A **dry run** computes the
+    /// cruft and releases working-copy cache entries that no head or
+    /// workspace needs (`crate::fpcache`). A **dry run** computes the
     /// same report without changing anything (no op-log compaction, the
     /// latest watermark instead of a new one).
     ///
     /// Report: `bytes_freed` = segment bytes of the condemned records;
     /// `segments_in` / `segments_out` = segments retired / written by the
     /// repack (dry run: that would be); `cruft_bytes` = bytes in `cruft/`
-    /// after expiry (dry run: now); `checkout_bytes_freed` = checkout caches
-    /// released (dry run: that would be); `cycle` = the generation of this
+    /// after expiry (dry run: now); `checkout_bytes_freed` = working-copy
+    /// cache bytes released: fingerprint cache entries plus leftover
+    /// pre-cache `checkouts/` (dry run: that would be; an entry still cloned
+    /// into a working copy frees its blocks only when the last clone goes);
+    /// `cycle` = the generation of this
     /// cycle. Fails, keeping everything, if a reachable object cannot be
     /// read.
     ///
@@ -676,7 +680,7 @@ impl Repo {
         cm.save_prev_in_place(self);
         let plan = sweep::plan_repack(self.store(), &cm.snap, &view, &cm.condemned_bits, opts.aggressive);
         let now = opts.now();
-        let checkout_bytes_freed = sweep::release_checkouts(self, view.prev_sealed_ms, now, true);
+        let checkout_bytes_freed = sweep::release_working_copy_caches(self, view.prev_sealed_ms, now, true);
         Ok(GcReport {
             cycle: view.generation + 1,
             dry_run: true,
@@ -726,7 +730,7 @@ impl Repo {
         sweep::recover(self, id)
     }
 
-    /// Mark from the roots (heads, op log, workspaces, pins) and read + verify
+    /// Mark from the roots (heads, op log, workspaces, pending merges, pins) and read + verify
     /// (BLAKE3 matches the id) every reachable object. Referenced-but-absent
     /// ids go to `missing`; unreadable, mismatching or wrongly-typed objects
     /// (the referrer, for a kind mismatch) go to `corrupt`. Read-only.
@@ -772,7 +776,7 @@ mod tests {
     fn tree(repo: &Repo, entries: &[(&str, EntryKind, ObjectId)]) -> ObjectId {
         let entries = entries
             .iter()
-            .map(|(n, k, h)| TreeEntry { name: n.to_string(), kind: *k, hash: *h, exec: false })
+            .map(|(n, k, h)| TreeEntry { name: n.to_string(), kind: *k, hash: *h, exec: false, version: None })
             .collect();
         repo.store().put(ObjectKind::Tree, &Tree { entries }.encode()).unwrap()
     }
@@ -1320,6 +1324,44 @@ mod tests {
             assert_eq!(sidecar_count(&repo), repo.store().live_segments().len());
             assert_eq!(candidates(&repo, &GcOptions::default()), oracle(&repo));
         }
+    }
+
+    /// Sidecars written before file versions (`MLCEDG01`) may lack the
+    /// version edges of trees: they are never read, only rebuilt. The test
+    /// gives them a valid checksum, so only the format version rejects them.
+    #[test]
+    fn v1_sidecars_are_rebuilt_not_read() {
+        let d = tempfile::tempdir().unwrap();
+        let (repo, _x, _t) = setup(d.path());
+        for i in 0..5 {
+            commit(&repo, "main", &format!("d{i}/f.txt"), &format!("v{i}"));
+        }
+        let repo = reopen(repo);
+        repo.gc(&full_sweep()).unwrap();
+        let want = oracle(&repo);
+        let files: Vec<PathBuf> =
+            std::fs::read_dir(edges::dir(repo.store().dir())).unwrap().map(|e| e.unwrap().path()).collect();
+        assert!(!files.is_empty());
+        for f in &files {
+            let mut b = std::fs::read(f).unwrap();
+            assert_eq!(&b[..8], b"MLCEDG02");
+            b[..8].copy_from_slice(b"MLCEDG01");
+            let end = b.len() - 32;
+            let sum = blake3::hash(&b[..end]);
+            b[end..].copy_from_slice(sum.as_bytes());
+            std::fs::write(f, &b).unwrap();
+        }
+        assert_eq!(candidates(&repo, &full_dry()), want);
+        let (_, decoded, via) = last_mark(&repo);
+        assert!(decoded > 0 && via == 0, "v1 sidecars are not used: {decoded} decoded, {via} via sidecars");
+        repo.gc(&full_sweep()).unwrap();
+        assert_eq!(last_mark(&repo).1, 0, "rebuilt before the mark");
+        for f in &files {
+            assert_eq!(&std::fs::read(f).unwrap()[..8], b"MLCEDG02", "rewritten in the current format");
+        }
+        assert_eq!(candidates(&repo, &GcOptions::default()), oracle(&repo));
+        let f = repo.fsck().unwrap();
+        assert!(f.missing.is_empty() && f.corrupt.is_empty(), "{f:?}");
     }
 
     #[test]

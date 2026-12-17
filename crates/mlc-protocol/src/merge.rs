@@ -1,0 +1,267 @@
+//! Merges that wait for decisions (`docs/VCS_FINGERPRINT_PLAN.md` §5–§6).
+//!
+//! When the merge engine cannot combine a file on its own, the merge is not
+//! applied to its target branch. It waits as a [`PendingMerge`] until each
+//! [`ConflictFile`] has a decision. People see every version of a file as
+//! the change that made it (author, message, time: [`ConflictCandidate::change`]),
+//! never as contents: file contents travel only in answer to
+//! `Request::ShowVersion` ("show code").
+//!
+//! Requests: `PendingMerges`, `Conflicts`, `ResolveFile`, `ShowVersion`,
+//! `FinishMerge`, `AbortMerge`. Events: `MergePending`, `MergeResolved`,
+//! `MergeFinished`.
+
+use crate::ids::ChangesetId;
+use crate::model::{Author, ChangesetInfo};
+use crate::Millis;
+use serde::{Deserialize, Serialize};
+
+/// Where a version of a conflicted file comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateSide {
+    /// The target branch (the branch merged into).
+    Ours,
+    /// The change being merged in.
+    Theirs,
+    /// The last version both sides shared (the file's own history).
+    Ancestor,
+}
+
+impl CandidateSide {
+    /// Short human label ("target", "incoming", "common ancestor").
+    pub fn label(self) -> &'static str {
+        match self {
+            CandidateSide::Ours => "target",
+            CandidateSide::Theirs => "incoming",
+            CandidateSide::Ancestor => "common ancestor",
+        }
+    }
+}
+
+/// What a version is at that path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateKind {
+    /// A file.
+    File,
+    /// No file: that side deleted it.
+    Missing,
+    /// A folder is at that path on that side.
+    Folder,
+}
+
+/// One version of a conflicted file, shown as the change that made it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConflictCandidate {
+    pub side: CandidateSide,
+    pub kind: CandidateKind,
+    /// The change that made this version (for a deletion or a folder: the
+    /// last change to the path on that side). `None` if it could not be found.
+    pub change: Option<ChangesetInfo>,
+}
+
+/// What a decision chose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum ConflictPick {
+    /// One of the candidates.
+    Side { side: CandidateSide },
+    /// New contents combining both sides (written by the decider).
+    Combined,
+}
+
+/// The decision on a conflicted file: who chose what, and why.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConflictDecision {
+    pub pick: ConflictPick,
+    /// What the file becomes.
+    pub result: CandidateKind,
+    pub by: Author,
+    /// One line.
+    pub why: String,
+    pub decided_ms: Millis,
+}
+
+/// A question the deciding agent left for a person (the intents contradict).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConflictQuestion {
+    pub by: Author,
+    pub text: String,
+    pub asked_ms: Millis,
+}
+
+/// A file of a pending merge that needed a decision.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConflictFile {
+    pub path: String,
+    /// Target, incoming and (when the histories share one) common ancestor.
+    pub candidates: Vec<ConflictCandidate>,
+    /// `None` while the file waits.
+    pub decision: Option<ConflictDecision>,
+    #[serde(default)]
+    pub question: Option<ConflictQuestion>,
+}
+
+impl ConflictFile {
+    pub fn candidate(&self, side: CandidateSide) -> Option<&ConflictCandidate> {
+        self.candidates.iter().find(|c| c.side == side)
+    }
+
+    pub fn is_decided(&self) -> bool { self.decision.is_some() }
+
+    /// The candidate a change id (or unique prefix of its hex form) names.
+    /// `Err` explains why nothing (or more than one) matched.
+    pub fn candidate_by_change(&self, change: &str) -> Result<&ConflictCandidate, String> {
+        let want = change.trim().to_ascii_lowercase();
+        if want.is_empty() {
+            return Err("no change given".into());
+        }
+        let hits: Vec<&ConflictCandidate> = self
+            .candidates
+            .iter()
+            .filter(|c| c.change.as_ref().is_some_and(|cs| cs.id.to_hex().starts_with(&want)))
+            .collect();
+        match hits.as_slice() {
+            [one] => Ok(one),
+            [] => Err(format!("no version of {} comes from a change starting with `{change}`", self.path)),
+            // Two candidates made by the same change: they are the same version.
+            [first, rest @ ..] if rest.iter().all(|c| c.change.as_ref().map(|x| x.id) == first.change.as_ref().map(|x| x.id)) => {
+                Ok(first)
+            }
+            _ => Err(format!("`{change}` matches several versions of {}; use more digits", self.path)),
+        }
+    }
+}
+
+/// A merge waiting for decisions; its target branch has not moved.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PendingMerge {
+    /// Short id addressing the merge in requests.
+    pub id: String,
+    /// The branch merged into.
+    pub into: String,
+    /// The branch merged in, when known (absent for a working copy's change
+    /// that raced its own branch).
+    pub from: Option<String>,
+    /// The target's head when the merge was asked for.
+    pub ours: ChangesetId,
+    /// The change merged in.
+    pub theirs: ChangesetId,
+    pub author: Author,
+    pub message: String,
+    pub created_ms: Millis,
+    /// Files that need (or had) a decision, sorted by path.
+    pub files: Vec<ConflictFile>,
+    /// Files both sides changed that were combined line by line on their own.
+    #[serde(default)]
+    pub combined: Vec<String>,
+}
+
+impl PendingMerge {
+    pub fn file(&self, path: &str) -> Option<&ConflictFile> { self.files.iter().find(|f| f.path == path) }
+
+    /// Files still waiting for a decision.
+    pub fn undecided(&self) -> impl Iterator<Item = &ConflictFile> { self.files.iter().filter(|f| !f.is_decided()) }
+
+    /// Every file has a decision: `FinishMerge` will land it.
+    pub fn is_ready(&self) -> bool { self.files.iter().all(ConflictFile::is_decided) }
+
+    /// Does this merge concern `branch` (merged into it, or merged from it)?
+    pub fn involves(&self, branch: &str) -> bool { self.into == branch || self.from.as_deref() == Some(branch) }
+}
+
+/// Names one version of a conflicted file (`Request::ShowVersion`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "by")]
+pub enum CandidateRef {
+    Side { side: CandidateSide },
+    /// The candidate made by this change (full id or unique prefix).
+    Change { change: String },
+    /// The version the file's decision chose (combined contents included).
+    Decided,
+}
+
+/// A decision for a conflicted file (`Request::ResolveFile`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "pick")]
+pub enum ConflictChoice {
+    /// Keep the candidate on this side.
+    Side { side: CandidateSide },
+    /// Keep the candidate made by this change (full id or unique prefix).
+    Change { change: String },
+    /// New contents combining both sides.
+    Combined { text: String },
+    /// Take the decision back: the file waits again.
+    Undecided,
+}
+
+/// One version's contents (answer to `Request::ShowVersion`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VersionContents {
+    pub path: String,
+    /// The candidate shown; `None` for the decided version.
+    pub side: Option<CandidateSide>,
+    /// The change that made it, when known.
+    pub change: Option<ChangesetInfo>,
+    pub kind: CandidateKind,
+    /// The contents as text; `None` when not a file or not UTF-8 text.
+    pub text: Option<String>,
+    /// Size in bytes (0 when not a file).
+    pub size: u64,
+    /// `text` was cut at [`MAX_VERSION_TEXT`] bytes.
+    pub truncated: bool,
+}
+
+/// Max bytes of text a `ShowVersion` answer carries.
+pub const MAX_VERSION_TEXT: usize = 1024 * 1024;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Author;
+
+    fn cs(byte: u8) -> ChangesetInfo {
+        ChangesetInfo {
+            id: ChangesetId([byte; 32]),
+            parents: vec![],
+            author: Author::Human,
+            branch: "main".into(),
+            message: "m".into(),
+            created_ms: 1,
+            files_changed: 1,
+        }
+    }
+
+    #[test]
+    fn candidates_by_change_prefix() {
+        let f = ConflictFile {
+            path: "a.rs".into(),
+            candidates: vec![
+                ConflictCandidate { side: CandidateSide::Ours, kind: CandidateKind::File, change: Some(cs(0xab)) },
+                ConflictCandidate { side: CandidateSide::Theirs, kind: CandidateKind::File, change: Some(cs(0xac)) },
+                ConflictCandidate { side: CandidateSide::Ancestor, kind: CandidateKind::File, change: None },
+            ],
+            decision: None,
+            question: None,
+        };
+        assert_eq!(f.candidate_by_change("abab").unwrap().side, CandidateSide::Ours);
+        assert_eq!(f.candidate_by_change("ACAC").unwrap().side, CandidateSide::Theirs);
+        assert!(f.candidate_by_change("a").unwrap_err().contains("several"));
+        assert!(f.candidate_by_change("ff").unwrap_err().contains("no version"));
+        assert!(f.candidate_by_change(" ").is_err());
+    }
+
+    #[test]
+    fn wire_shapes() {
+        let c = ConflictChoice::Side { side: CandidateSide::Theirs };
+        assert_eq!(serde_json::to_value(&c).unwrap(), serde_json::json!({"pick": "side", "side": "theirs"}));
+        let r = CandidateRef::Decided;
+        assert_eq!(serde_json::to_value(&r).unwrap(), serde_json::json!({"by": "decided"}));
+        let p = ConflictPick::Combined;
+        assert_eq!(serde_json::to_value(p).unwrap(), serde_json::json!({"kind": "combined"}));
+        // Files written before questions existed still read.
+        let f: ConflictFile = serde_json::from_value(serde_json::json!({"path": "x", "candidates": [], "decision": null})).unwrap();
+        assert!(f.question.is_none());
+    }
+}

@@ -19,6 +19,7 @@ use mlc_ui_theme::ActiveTheme;
 use mlc_ui_workspace::Widget;
 use serde_json::{Value, json};
 
+use crate::merge::{self, FileKey, ShownCode};
 use crate::model::{self, PartRow, Row, RowKind, ToolStatus, TrajectoryEntry, TrajectoryKind};
 use crate::parts::{self, part_id};
 
@@ -60,6 +61,8 @@ pub struct ChatWidget {
     streaming_reasoning: HashMap<MessageId, Vec<usize>>,
     /// Permission requests with a resolution in flight.
     resolving: HashSet<PermissionId>,
+    /// Merge cards: open "choose another" lists, shown code, requests in flight.
+    merge_ui: merge::MergeUi,
     composer: Entity<TextInput>,
     error: Option<String>,
     placeholder: String,
@@ -134,6 +137,7 @@ impl ChatWidget {
             open_parts: HashSet::new(),
             streaming_reasoning: HashMap::new(),
             resolving: HashSet::new(),
+            merge_ui: merge::MergeUi::default(),
             composer,
             error: None,
             placeholder: String::new(),
@@ -193,6 +197,7 @@ impl ChatWidget {
             self.open_parts.clear();
             self.streaming_reasoning.clear();
             self.resolving.clear();
+            self.merge_ui = merge::MergeUi::default();
             self.error = None;
             self.synced_room_rev = None;
             let disabled = room.is_none();
@@ -220,6 +225,8 @@ impl ChatWidget {
             // Drop resolutions that the store already reflects.
             let s = self.store.read(cx);
             self.resolving.retain(|id| s.permissions.contains_key(id));
+            let live: HashSet<String> = room.map(|r| s.merges_for_room(r).into_iter().map(|m| m.id.clone()).collect()).unwrap_or_default();
+            self.merge_ui.retain(&live);
         }
         if !room_changed && self.synced_room_rev == Some(room_rev) {
             return meta_changed;
@@ -837,6 +844,157 @@ impl ChatWidget {
         Some(col.into_any_element())
     }
 
+    // ───────────────────────────── merges waiting for decisions ─────────────────────────────
+
+    /// Merges waiting for decisions that concern this room's agent's branch, oldest first.
+    pub fn merges(&self, cx: &App) -> Vec<PendingMerge> {
+        let Some(room) = self.room else { return Vec::new() };
+        self.store.read(cx).merges_for_room(room).into_iter().cloned().collect()
+    }
+
+    /// State of the merge cards (open lists, shown code, requests in flight).
+    pub fn merge_ui(&self) -> &merge::MergeUi { &self.merge_ui }
+
+    fn merge_category(&self, cx: &App) -> Option<CategoryId> { self.store.read(cx).category_of_room(self.room?) }
+
+    /// Open or close the "Choose another" list of a decided file.
+    pub fn toggle_choosing(&mut self, key: FileKey, cx: &mut Context<Self>) {
+        if !self.merge_ui.choosing.remove(&key) {
+            self.merge_ui.choosing.insert(key);
+        }
+        cx.notify();
+    }
+
+    /// Keep the version on `side` for a file (a person's decision; no why needed).
+    pub fn choose_version(&mut self, key: FileKey, side: CandidateSide, cx: &mut Context<Self>) {
+        let Some(category) = self.merge_category(cx) else { return };
+        if !self.merge_ui.busy_files.insert(key.clone()) {
+            return;
+        }
+        cx.notify();
+        let (merge, path) = key.clone();
+        let task = self.store.update(cx, |s, cx| s.resolve_file(category, merge, path, ConflictChoice::Side { side }, String::new(), cx));
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.merge_ui.busy_files.remove(&key);
+                match res {
+                    Ok(_) => {
+                        this.merge_ui.choosing.remove(&key);
+                        // What was shown as "the chosen code" is stale now.
+                        if this.merge_ui.shown.get(&key).is_some_and(|s| *s.which() == CandidateRef::Decided) {
+                            this.merge_ui.shown.remove(&key);
+                        }
+                    }
+                    Err(e) => this.error = Some(format!("Could not choose that version: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// "Show code": fetch one version of a file (only now), or hide it if shown.
+    pub fn show_code(&mut self, key: FileKey, which: CandidateRef, cx: &mut Context<Self>) {
+        if self.merge_ui.shown.get(&key).is_some_and(|s| *s.which() == which) {
+            self.merge_ui.shown.remove(&key);
+            cx.notify();
+            return;
+        }
+        let Some(category) = self.merge_category(cx) else { return };
+        self.merge_ui.shown.insert(key.clone(), ShownCode::Loading(which.clone()));
+        cx.notify();
+        let (merge, path) = key.clone();
+        let task = self.store.update(cx, |s, cx| s.show_version(category, merge, path, which.clone(), cx));
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                // Ignore answers for something no longer asked for.
+                if this.merge_ui.shown.get(&key).is_some_and(|s| *s == ShownCode::Loading(which.clone())) {
+                    let shown = match res {
+                        Ok(v) => ShownCode::Ready(which, v),
+                        Err(e) => ShownCode::Failed(which, e),
+                    };
+                    this.merge_ui.shown.insert(key, shown);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Land a merge whose files are all decided.
+    pub fn finish_merge(&mut self, merge: String, cx: &mut Context<Self>) { self.merge_action(merge, true, cx) }
+
+    /// Abandon a waiting merge.
+    pub fn abandon_merge(&mut self, merge: String, cx: &mut Context<Self>) { self.merge_action(merge, false, cx) }
+
+    fn merge_action(&mut self, merge: String, finish: bool, cx: &mut Context<Self>) {
+        let Some(category) = self.merge_category(cx) else { return };
+        if !self.merge_ui.busy_merges.insert(merge.clone()) {
+            return;
+        }
+        cx.notify();
+        let id = merge.clone();
+        let (finishing, abandoning) = if finish {
+            (Some(self.store.update(cx, |s, cx| s.finish_merge(category, merge, cx))), None)
+        } else {
+            (None, Some(self.store.update(cx, |s, cx| s.abort_merge(category, merge, cx))))
+        };
+        cx.spawn(async move |this, cx| {
+            // `Some(files)`: the merge waits again for these files.
+            let res: Result<Option<String>, String> = match (finishing, abandoning) {
+                (Some(t), _) => t.await.map(|f| f.waiting.map(|_| f.conflicts.join(", "))),
+                (_, Some(t)) => t.await.map(|_| None),
+                (None, None) => Ok(None),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.merge_ui.busy_merges.remove(&id);
+                match res {
+                    Ok(None) => {}
+                    Ok(Some(files)) => this.error = Some(format!("The target changed meanwhile; the merge waits again for: {files}")),
+                    Err(e) => this.error = Some(format!("Could not {} the merge: {e}", if finish { "finish" } else { "abandon" })),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_merges(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let merges = self.merges(cx);
+        if merges.is_empty() {
+            return None;
+        }
+        let weak = cx.entity().downgrade();
+        let (w1, w2, w3, w4, w5) = (weak.clone(), weak.clone(), weak.clone(), weak.clone(), weak);
+        let actions = merge::MergeActions {
+            toggle_choosing: Rc::new(move |k, _, cx| {
+                let _ = w1.update(cx, |this, cx| this.toggle_choosing(k, cx));
+            }),
+            choose: Rc::new(move |(k, side), _, cx| {
+                let _ = w2.update(cx, |this, cx| this.choose_version(k, side, cx));
+            }),
+            show_code: Rc::new(move |(k, which), _, cx| {
+                let _ = w3.update(cx, |this, cx| this.show_code(k, which, cx));
+            }),
+            finish: Rc::new(move |m, _, cx| {
+                let _ = w4.update(cx, |this, cx| this.finish_merge(m, cx));
+            }),
+            abandon: Rc::new(move |m, _, cx| {
+                let _ = w5.update(cx, |this, cx| this.abandon_merge(m, cx));
+            }),
+        };
+        let s = self.store.read(cx);
+        let names = |a: Author| s.author_name(a);
+        let cards: Vec<merge::MergeCard> = merges.iter().map(|m| merge::card(m, &names)).collect();
+        let mut col = div().id("chat-merge-cards").flex_none().flex().flex_col().gap(px(6.)).max_h(px(420.)).overflow_y_scroll();
+        for c in &cards {
+            col = col.child(merge::render(c, &self.merge_ui, &actions, cx));
+        }
+        Some(col.into_any_element())
+    }
+
     fn render_composer(&self, agent: Option<&AgentInfo>, busy: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = cx.theme();
         let c = &t.colors;
@@ -955,6 +1113,7 @@ impl Render for ChatWidget {
                 }
             }
         };
+        let merges = self.render_merges(cx);
         let loose = self.render_loose_permissions(cx);
         let composer = self.render_composer(agent.as_ref(), busy, cx);
         div()
@@ -965,6 +1124,7 @@ impl Render for ChatWidget {
             .text_color(text)
             .child(header)
             .child(div().flex_1().min_h_0().flex().flex_col().child(body))
+            .children(merges)
             .children(loose)
             .child(composer)
     }

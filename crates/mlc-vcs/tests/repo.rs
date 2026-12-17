@@ -1,5 +1,5 @@
 use mlc_protocol::{AgentId, Author, ChangesetId, FileChangeKind};
-use mlc_vcs::{Repo, RepoOptions, VcsError};
+use mlc_vcs::{MergeChoice, MergeContent, MergeSide, Repo, RepoOptions, VcsError};
 use std::fs;
 use std::path::Path;
 
@@ -111,22 +111,31 @@ fn branches_merge_and_conflicts() {
     assert!(ff.fast_forward);
     assert_eq!(repo.head("agent/x").unwrap(), out.head);
 
-    // Conflicting edits: recorded, never fatal.
+    // Conflicting edits: the merge waits for a decision, never fatal, no markers.
     repo.commit_files("agent/x", &files(&[("dir/b.txt", Some("theirs\n"))]), Author::Agent(owner), "x2").unwrap();
-    repo.commit_files("main", &files(&[("dir/b.txt", Some("ours\n"))]), Author::Human, "m2").unwrap();
+    let m2 = repo.commit_files("main", &files(&[("dir/b.txt", Some("ours\n"))]), Author::Human, "m2").unwrap();
     let out = repo.merge("agent/x", "main").unwrap();
     assert_eq!(out.conflicts, vec!["dir/b.txt".to_string()]);
-    let text = String::from_utf8(repo.read_file(&out.head, "dir/b.txt").unwrap()).unwrap();
-    assert!(text.contains("<<<<<<<") && text.contains("ours") && text.contains("theirs") && text.contains(">>>>>>>"), "{text}");
-    let d = repo.diff(&out.head).unwrap();
-    assert_eq!(d.iter().find(|f| f.path == "dir/b.txt").unwrap().kind, FileChangeKind::Conflicted);
+    assert!(out.is_pending() && !out.fast_forward && !out.up_to_date);
+    assert_eq!(out.head, m2.id, "main did not move");
+    assert_eq!(repo.head("main").unwrap(), m2.id);
+    let id = out.pending.clone().unwrap();
+    repo.resolve_merge_file(&id, "dir/b.txt", MergeChoice::Side(MergeSide::Theirs), Author::Human, "theirs is right").unwrap();
+    let done = repo.finish_merge(&id).unwrap();
+    assert_eq!(repo.read_file(&done.head, "dir/b.txt").unwrap(), b"theirs\n");
+    let d = repo.diff(&done.head).unwrap();
+    assert!(d.iter().all(|f| f.kind != FileChangeKind::Conflicted), "{d:?}");
 
-    // modify/delete conflict keeps the modification.
+    // modify/delete: waits for a decision too; the modification stays a candidate.
     repo.commit_files("agent/x", &files(&[("new.txt", Some("changed\n"))]), Author::Agent(owner), "x3").unwrap();
-    repo.commit_files("main", &files(&[("new.txt", None)]), Author::Human, "m3").unwrap();
+    let m3 = repo.commit_files("main", &files(&[("new.txt", None)]), Author::Human, "m3").unwrap();
     let out = repo.merge("agent/x", "main").unwrap();
     assert_eq!(out.conflicts, vec!["new.txt".to_string()]);
-    assert_eq!(repo.read_file(&out.head, "new.txt").unwrap(), b"changed\n");
+    assert_eq!(out.head, m3.id);
+    let id = out.pending.unwrap();
+    repo.resolve_merge_file(&id, "new.txt", MergeChoice::Side(MergeSide::Theirs), Author::Human, "keep it").unwrap();
+    let done = repo.finish_merge(&id).unwrap();
+    assert_eq!(repo.read_file(&done.head, "new.txt").unwrap(), b"changed\n");
 
     let names: Vec<String> = repo.branches().into_iter().map(|b| b.name).collect();
     assert_eq!(names, vec!["agent/x", "main"]);
@@ -184,7 +193,14 @@ fn merge_dir_vs_file_and_criss_cross_bases() {
     repo.commit_files("b", &files(&[("x/inner", Some("dir"))]), Author::Human, "dir x").unwrap();
     let out = repo.merge("b", "main").unwrap();
     assert_eq!(out.conflicts, vec!["x".to_string()]);
-    // ours (main) had a file: it is kept.
+    // A file and a folder at one path: someone picks. Ours (main) had the file.
+    let id = out.pending.unwrap();
+    let pm = repo.pending_merge(&id).unwrap();
+    let x = &pm.files[0];
+    assert!(matches!(x.candidate(MergeSide::Ours).unwrap().content, MergeContent::File(_)));
+    assert_eq!(x.candidate(MergeSide::Theirs).unwrap().content, MergeContent::Folder);
+    repo.resolve_merge_file(&id, "x", MergeChoice::Side(MergeSide::Ours), Author::Human, "the file").unwrap();
+    let out = repo.finish_merge(&id).unwrap();
     assert_eq!(repo.read_file(&out.head, "x").unwrap(), b"file");
     assert_eq!(repo.read_file(&out.head, "keep").unwrap(), b"k");
     let base = repo.merge_base(&repo.head("b").unwrap(), &out.head).unwrap();

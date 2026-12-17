@@ -32,6 +32,7 @@ mod env;
 #[doc(hidden)]
 pub mod gc;
 mod handlers;
+mod merges;
 mod ops;
 mod server;
 mod subzero;

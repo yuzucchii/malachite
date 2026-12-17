@@ -425,3 +425,53 @@ fn chat_widget_state_round_trips(cx: &mut TestAppContext) {
         assert_eq!(c.save_state(cx), state);
     });
 }
+
+/// The merge card of the room's agent: show code on request, choose a
+/// version, finish (mock source; docs/VCS_FINGERPRINT_PLAN.md §6).
+#[gpui::test]
+fn merge_card_shows_code_chooses_and_finishes(cx: &mut TestAppContext) {
+    let store = setup(cx);
+    let quill = store.read_with(cx, |s, _| s.agents.values().find(|a| a.spec.name == "Quill").cloned().unwrap());
+    pump(cx, &store, |s| !s.merges_of(quill.category).is_empty());
+    let (chat, vcx) = cx.add_window_view(|window, cx| ChatWidget::for_room(quill.room, window, cx));
+    vcx.run_until_parked();
+    let merges = vcx.update(|_, cx| chat.read(cx).merges(cx));
+    assert_eq!(merges.len(), 1);
+    let m = merges[0].clone();
+    assert!(m.involves(&quill.branch));
+    draw(vcx, &chat);
+
+    // Nothing fetched until "Show code" is clicked.
+    assert!(chat.read_with(vcx, |c, _| c.merge_ui().shown.is_empty()));
+    let decided = m.files.iter().find(|f| f.is_decided()).unwrap().path.clone();
+    let key = (m.id.clone(), decided.clone());
+    chat.update(vcx, |c, cx| c.show_code(key.clone(), CandidateRef::Decided, cx));
+    for _ in 0..200 {
+        vcx.run_until_parked();
+        if chat.read_with(vcx, |c, _| matches!(c.merge_ui().shown.get(&key), Some(mlc_ui_chat::merge::ShownCode::Ready(..)))) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let shown = chat.read_with(vcx, |c, _| c.merge_ui().shown.get(&key).cloned());
+    let Some(mlc_ui_chat::merge::ShownCode::Ready(_, v)) = shown else { panic!("{shown:?}") };
+    assert!(v.text.unwrap().contains("xargs"));
+    draw(vcx, &chat);
+    // Clicking again hides it.
+    chat.update(vcx, |c, cx| c.show_code(key.clone(), CandidateRef::Decided, cx));
+    assert!(chat.read_with(vcx, |c, _| c.merge_ui().shown.is_empty()));
+
+    // Choose a version for the waiting file, then finish.
+    let waiting = m.undecided().next().unwrap().path.clone();
+    chat.update(vcx, |c, cx| c.choose_version((m.id.clone(), waiting.clone()), CandidateSide::Ours, cx));
+    pump(vcx, &store, |s| s.pending_merge(quill.category, &m.id).is_some_and(|m| m.is_ready()));
+    draw(vcx, &chat);
+    chat.update(vcx, |c, cx| c.finish_merge(m.id.clone(), cx));
+    pump(vcx, &store, |s| s.merges_of(quill.category).is_empty());
+    vcx.run_until_parked();
+    chat.read_with(vcx, |c, cx| {
+        assert!(c.merges(cx).is_empty());
+        assert_eq!(c.error(), None);
+    });
+    draw(vcx, &chat);
+}

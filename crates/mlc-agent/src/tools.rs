@@ -15,6 +15,8 @@ pub const ALL_TOOLS: &[&str] = &[
     "read_file", "write_file", "edit_file", "delete_file", "list_dir", "bash", "search_symbols", "grep", "repo_map",
     "outline", "list_channels", "read_channel", "post_message", "commit", "vcs_status", "vcs_diff", "stage_ui_build",
     "finish_task", "delegate",
+    // merges waiting for decisions (`merge::MERGE_TOOLS`)
+    "merge_conflicts", "show_version", "resolve_conflict", "ask_about_conflict", "finish_merge",
 ];
 
 /// Tools offered to external agents (Claude Code has its own file/shell tools,
@@ -23,7 +25,11 @@ pub const ALL_TOOLS: &[&str] = &[
 pub const EXTERNAL_TOOLS: &[&str] = &[
     "delete_file", "search_symbols", "grep", "repo_map", "outline", "list_channels", "read_channel", "post_message",
     "commit", "vcs_status", "vcs_diff", "stage_ui_build", "finish_task",
+    "merge_conflicts", "show_version", "resolve_conflict", "ask_about_conflict", "finish_merge",
 ];
+
+/// Merge-decision tools (`docs/VCS_FINGERPRINT_PLAN.md` §6).
+mod merge;
 
 /// The name Claude Code gives `finish_task` (MCP server `malachite`).
 pub(crate) const EXTERNAL_FINISH_TASK: &str = "mcp__malachite__finish_task";
@@ -150,6 +156,8 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
                 "timeout_s": {"type": "integer", "minimum": 1, "maximum": MAX_DELEGATE_TIMEOUT_S, "description": "Timeout in seconds. Default 600."}
             }), &["task"])),
     ];
+    let mut all = all;
+    all.extend(merge::defs());
     if for_external {
         all.into_iter().filter(|d| EXTERNAL_TOOLS.contains(&d.name.as_str())).collect()
     } else {
@@ -262,6 +270,10 @@ pub(crate) async fn run_tool(
         "stage_ui_build" => stage_ui_build(env, ctx, &input, ui).await,
         "finish_task" => finish_task(env, ctx, &input).await,
         "delegate" => delegate(env, ctx, &input, ui).await,
+        other if merge::MERGE_TOOLS.contains(&other) => match merge::run(env, ctx, other, &input).await {
+            Some(r) => r,
+            None => Err(format!("unknown tool `{other}`")),
+        },
         other => Err(format!("unknown tool `{other}`. Available: {}", ALL_TOOLS.join(", "))),
     };
     match r {
@@ -756,7 +768,15 @@ pub(crate) async fn do_commit(env: &dyn AgentEnv, ctx: &AgentCtx, message: &str)
 async fn commit(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
     let message = s_arg(input, "message")?.trim();
     if message.is_empty() { return Err("commit message is empty".into()); }
-    match do_commit(env, ctx, message).await.map_err(|e| format!("{e:#}"))? {
+    let committed = do_commit(env, ctx, message).await.map_err(|e| {
+        let e = format!("{e:#}");
+        if e.contains("waiting for a merge decision") {
+            format!("{e}. Use merge_conflicts to see the files and decide them, then finish_merge.")
+        } else {
+            e
+        }
+    })?;
+    match committed {
         None => Ok(ok("Nothing to commit: the workspace has no changes.")),
         Some(cs) => {
             let mut run = ok(format!("Committed {} on {} ({} files changed): {}", cs.id.short(), cs.branch, cs.files_changed, first_line(&cs.message)));

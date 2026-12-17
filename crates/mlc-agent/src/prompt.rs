@@ -87,6 +87,17 @@ const COMMON: &str = r#"## How Malachite is organized
 - If a command or write is denied by the user, do not retry it in another form; pick a different approach or ask.
 - Never try to escape the sandbox or read credentials (~/.ssh, ~/.aws, keychains)."#;
 
+/// How the agent doing a merge decides the files the merge engine could not
+/// combine (`docs/VCS_FINGERPRINT_PLAN.md` §6). In every system prompt, and in
+/// the notice an agent gets when a merge of its branch starts waiting.
+pub const MERGE_GUIDELINE: &str = r#"How to decide a file of a merge that waits (a person sees each decision and can change it):
+- Pick a version (`resolve_conflict` with `pick` = target, incoming, or the change id) when one change's stated intent covers the other: a revert, a rename or rewrite that supersedes, a fix built on the other side.
+- Write a combined version when both intents are needed: write it with your normal edit tools, then `resolve_conflict` with `pick` = combined. It becomes a new version with both sides as parents. For a merge into your own branch, write it at the file's path. For a merge into another branch (e.g. main), write it to a new scratch file and pass it as `combined_from`: the merge does not land on your branch, so leave your own copy of the file as it is (the scratch file is removed once decided).
+- Leave it undecided and ask (`ask_about_conflict`) when the intents contradict (e.g. two different fixes for the same bug): the person decides.
+- Always give `why` in one line. Look at the code (`show_version`) only when the changes' messages are not enough to decide."#;
+
+fn merge_section() -> String { format!("\n\n## Merges that wait for a decision\nWhen a merge involving your branch cannot combine some files on its own, nothing moves until each file is decided; you get a system notice. {MERGE_GUIDELINE}") }
+
 /// System prompt for chat-loop agents (Malachite runs the tools), task-scoped
 /// and without `delegate`. See [`harness_system_prompt_with`].
 pub fn harness_system_prompt(ctx: &AgentCtx) -> String { harness_system_prompt_with(ctx, &PromptOptions::default()) }
@@ -111,7 +122,7 @@ Permission mode — {mode}
 - Explore: `repo_map` (project outline), `search_symbols`, `grep`, `outline`, `list_dir`, `read_file`. Prefer the index tools over reading whole directories.
 - Change: `edit_file` for targeted edits (read the file first; `old_string` must match exactly and be unique), `write_file` for new files or full rewrites, `delete_file` to remove files.
 - Run: `bash` for builds, tests and other commands (sandboxed; risky ones wait for the user's approval).
-- Version control: `vcs_status`, `vcs_diff`, `commit`.
+- Version control: `vcs_status`, `vcs_diff`, `commit`; merges that wait for your decision: `merge_conflicts`, `show_version`, `resolve_conflict`, `ask_about_conflict`, `finish_merge`.
 - Collaborate: `list_channels`, `read_channel`, `post_message`.
 - Malachite's own UI: `stage_ui_build` hands a built UI binary to the human for review (only when you were asked to change Malachite's UI).{finish_tool}{delegate}{task}
 
@@ -120,7 +131,7 @@ Permission mode — {mode}
 - Verify your work: build and run the relevant tests when the project has them, and fix what you broke.
 - Commit each coherent unit of work with `commit` and a clear message: a short imperative summary line (e.g. "Fix off-by-one in pager"), then a blank line and the why if it is not obvious. Anything left uncommitted is auto-committed at the end of your turn with a generic message, so prefer committing yourself.
 - Be concise in chat. {finish} Do not paste whole files back.
-- If the request is ambiguous or blocked, say so and ask a specific question instead of guessing.{system}"#,
+- If the request is ambiguous or blocked, say so and ask a specific question instead of guessing.{merges}{system}"#,
         name = ctx.name,
         workdir = ctx.workdir.display(),
         branch = ctx.branch,
@@ -131,6 +142,7 @@ Permission mode — {mode}
         delegate = delegate_section(opts),
         task = task_section(opts, "finish_task"),
         finish = finish,
+        merges = merge_section(),
     )
 }
 
@@ -159,7 +171,8 @@ pub fn external_system_prompt_with(ctx: &AgentCtx, opts: &PromptOptions) -> Stri
 - `mcp__malachite__repo_map`, `search_symbols`, `grep`, `outline`: the shared code index (fast; prefer them for exploring).
 - `mcp__malachite__delete_file`: the only way to delete files (rm is locked).
 - `mcp__malachite__vcs_status`, `vcs_diff`, `commit`: Malachite's VCS. Do not use git to commit; use `commit` with a clear message (short imperative summary line, then details if useful). Uncommitted changes are auto-committed when your turn ends.
-- `mcp__malachite__stage_ui_build`: hand a built Malachite UI binary to the human for review (only when you were asked to change Malachite's own UI).{finish_tool}{task}
+- `mcp__malachite__merge_conflicts`, `show_version`, `resolve_conflict`, `ask_about_conflict`, `finish_merge`: decide the files of a merge of your branch that waits.
+- `mcp__malachite__stage_ui_build`: hand a built Malachite UI binary to the human for review (only when you were asked to change Malachite's own UI).{finish_tool}{task}{merges}
 
 Be concise. {finish}{system}"#,
         name = ctx.name,
@@ -169,6 +182,7 @@ Be concise. {finish}{system}"#,
         finish_tool = finish_tool,
         task = task_section(opts, "mcp__malachite__finish_task"),
         finish = finish,
+        merges = merge_section(),
     )
 }
 
@@ -188,6 +202,16 @@ mod tests {
             branch: "agent/ui-bot".into(),
             workdir: workdir.to_path_buf(),
             mode: PermissionMode::WorkspaceWrite,
+        }
+    }
+
+    #[test]
+    fn merge_guideline_is_in_every_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        for p in [harness_system_prompt(&c), external_system_prompt(&c)] {
+            assert!(p.contains(MERGE_GUIDELINE), "{p}");
+            assert!(p.contains("resolve_conflict") && p.contains("ask_about_conflict"));
         }
     }
 
