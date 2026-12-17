@@ -30,6 +30,8 @@ mod env;
 mod handlers;
 mod ops;
 mod server;
+mod subzero;
+mod system;
 
 pub use backends::{API_KEY_SETTING_PREFIX, CUSTOM_PROVIDERS_SETTING};
 pub use config::DaemonConfig;
