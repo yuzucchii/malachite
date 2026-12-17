@@ -152,9 +152,9 @@ fn image_extension(mime: &str) -> &str {
 
 fn kind_glyph(kind: Option<AttachmentKind>) -> &'static str {
     match kind {
-        Some(AttachmentKind::Image) => "▧",
+        Some(AttachmentKind::Image) => icons::IMAGE,
         Some(AttachmentKind::Text) => icons::FILE,
-        Some(AttachmentKind::Pdf | AttachmentKind::Html) => "▤",
+        Some(AttachmentKind::Pdf | AttachmentKind::Html) => icons::DOCUMENT,
         _ => icons::FILE,
     }
 }

@@ -4551,6 +4551,7 @@ dependencies = [
 name = "mlc-ui-chat"
 version = "0.1.0"
 dependencies = [
+ "dirs",
  "futures",
  "gpui",
  "gpui_platform",

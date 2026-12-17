@@ -14,7 +14,8 @@
 //!   own online agent, as `SendMessage` does.
 //! * Attachments are kept in memory, limited by `attachments.max_bytes`.
 //!   `ReadAttachment` answers the original path of a picked file; pasted
-//!   content is written to the system temp dir on first read.
+//!   content is written on first read to `$MLC_HOME/mock-attachments` when
+//!   `MLC_HOME` is set (tests), else to the system temp dir.
 
 use super::{Db, MockInner, WorkerCmd, not_found, rpc_err};
 use mlc_protocol::attachment::{self as att, Attachment, AttachmentId, AttachmentSource};
@@ -79,7 +80,10 @@ impl MockInner {
                 let path = match &s.source {
                     Ok(p) => p.clone(),
                     Err(bytes) => {
-                        let dir = std::env::temp_dir().join("malachite-mock-attachments");
+                        let dir = match std::env::var_os("MLC_HOME") {
+                            Some(home) => PathBuf::from(home).join("mock-attachments"),
+                            None => std::env::temp_dir().join("malachite-mock-attachments"),
+                        };
                         let p = dir.join(id.as_str());
                         if !p.is_file() {
                             std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&p, bytes)).map_err(|e| rpc_err(ErrorCode::Internal, e.to_string()))?;

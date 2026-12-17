@@ -25,6 +25,9 @@ use crate::parts::{self, part_id};
 
 // Agentic composer: `/` commands, `@` autocomplete, mention notices, attachments (C4).
 mod composer;
+// Attachment rows and saving (C5).
+mod attachments;
+pub use attachments::{AttachmentRender, FileState, IMAGE_SELECTOR, SaveState, TEXT_SELECTOR, TEXT_TOGGLE_SELECTOR, download_selector};
 pub use composer::{AttachmentState, CommandOutcome, CommandStatus, MAX_MENTION_SUGGESTIONS, Notice, PASTE_INLINE_MAX, PendingAttachment, Suggestions};
 
 /// Which tab of the chat widget is visible.
@@ -70,6 +73,8 @@ pub struct ChatWidget {
     composer: Entity<TextInput>,
     /// Suggestions, command answers, mention notices, pending attachments.
     assist: composer::Assist,
+    /// Fetched attachment files and saves in progress.
+    attachments: attachments::AttachmentUi,
     error: Option<String>,
     placeholder: String,
     _subscriptions: Vec<Subscription>,
@@ -147,6 +152,7 @@ impl ChatWidget {
             merge_ui: merge::MergeUi::default(),
             composer,
             assist: Default::default(),
+            attachments: Default::default(),
             error: None,
             placeholder: String::new(),
             _subscriptions: subs,
@@ -207,6 +213,7 @@ impl ChatWidget {
             self.streaming_reasoning.clear();
             self.resolving.clear();
             self.merge_ui = merge::MergeUi::default();
+            self.attachments.clear();
             self.error = None;
             self.synced_room_rev = None;
             let disabled = room.is_none();
@@ -535,8 +542,9 @@ impl ChatWidget {
         match (part, row) {
             (Part::Text { text }, _) => {
                 let text = text.clone();
+                let raw = crate::attachment::message_raw_text(m);
                 let doc = self.markdown(msg_id, part_ix, &text);
-                parts::text(part_id("md", msg_id, part_ix), doc, cx)
+                parts::text(part_id("md", msg_id, part_ix), doc, Some((part_id("copy-msg", msg_id, part_ix), raw.into())), cx)
             }
             (Part::Reasoning { text }, PartRow::Reasoning { streaming }) => {
                 parts::reasoning(part_id("reason", msg_id, part_ix), text, streaming, open, toggle, cx)
@@ -580,6 +588,10 @@ impl ChatWidget {
             }
             (Part::Usage { input_tokens, output_tokens, cached_tokens }, _) => {
                 parts::usage(*input_tokens, *output_tokens, *cached_tokens, cx)
+            }
+            (Part::Attachment { attachment }, _) => {
+                let attachment = attachment.clone();
+                self.render_attachment(attachment, key, cx)
             }
             _ => div().into_any_element(),
         }

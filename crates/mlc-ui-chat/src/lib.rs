@@ -15,6 +15,7 @@
 //! `mlc_ui_theme::init`, `mlc_ui_kit::init`, `mlc_ui_workspace::init` and
 //! `AppStore::init`.
 
+pub mod attachment;
 pub mod chat;
 pub mod diff;
 pub mod merge;
@@ -23,6 +24,7 @@ mod parts;
 pub mod symbols;
 
 pub use chat::{ChatTab, ChatWidget};
+pub use parts::MESSAGE_COPY_SELECTOR;
 pub use diff::DiffWidget;
 pub use symbols::SymbolSearchWidget;
 
