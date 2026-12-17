@@ -1,7 +1,8 @@
 //! Memory through the daemon (docs/specs/memory-retrieval.md): human and
-//! agent writes and their provenance, the per-agent-session dedupe and its
-//! end, staleness against the branch the reader works on, project scoping,
-//! review, and alias proposals.
+//! agent writes and their provenance, unindexed records pointing at room
+//! messages, the per-agent-session dedupe and its end, staleness against
+//! `main`, project scoping, the review queue, alias proposals, and the
+//! `MemorySearch` request and the `memory_search` tool giving the same answer.
 
 use mlc_client::Client;
 use mlc_daemon::{Daemon, DaemonConfig};
@@ -46,6 +47,36 @@ async fn seen(c: &Client, agent: AgentId) -> Vec<MemoryId> {
     }
 }
 
+async fn spawn(c: &Client, category: CategoryId, name: &str) -> AgentInfo {
+    let spec = AgentSpec {
+        name: name.into(),
+        provider: "custom:mock".parse().unwrap(),
+        model: String::new(),
+        system_prompt: None,
+        permission_mode: PermissionMode::WorkspaceWrite,
+        reasoning_effort: None,
+    };
+    match call(c, Request::SpawnAgent { category, spec, placement: AgentPlacement::NewChannel, initial_prompt: None }).await {
+        Response::Agent(a) => a,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A room in `category` (its first channel).
+async fn other_room(c: &Client, category: CategoryId) -> Room {
+    match call(c, Request::ListChannels { category }).await {
+        Response::Channels(v) => Room::channel(v[0].id),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// `text` with every "<n>s ago" / "<n>m ago" … replaced, so two renderings a
+/// moment apart compare equal.
+fn without_ages(text: &str) -> String {
+    let age = |w: &str| w.len() > 1 && w.ends_with(['s', 'm', 'h', 'd']) && w[..w.len() - 1].bytes().all(|b| b.is_ascii_digit());
+    text.split(' ').map(|w| if age(w) { "<n>" } else { w }).collect::<Vec<_>>().join(" ")
+}
+
 fn saved_id(o: &ToolOutput) -> MemoryId {
     assert!(!o.is_error, "{o:?}");
     let id = o.output.split_whitespace().nth(1).expect("Saved <id> …");
@@ -86,19 +117,7 @@ async fn memory_through_the_daemon() {
     let Response::Category(other) = call(&c, Request::CreateCategory { name: "other".into(), root: other_project }).await else {
         panic!("category")
     };
-    let spec = AgentSpec {
-        name: "Mocky".into(),
-        provider: "custom:mock".parse().unwrap(),
-        model: String::new(),
-        system_prompt: None,
-        permission_mode: PermissionMode::WorkspaceWrite,
-        reasoning_effort: None,
-    };
-    let Response::Agent(agent) =
-        call(&c, Request::SpawnAgent { category: cat.id, spec, placement: AgentPlacement::NewChannel, initial_prompt: None }).await
-    else {
-        panic!("agent")
-    };
+    let agent = spawn(&c, cat.id, "Mocky").await;
 
     // The daemon offers the memory tools.
     let Response::Tools(defs) = call(&c, Request::ListTools { agent: agent.id }).await else { panic!("tools") };
@@ -155,10 +174,29 @@ async fn memory_through_the_daemon() {
     // Its own write counts as sent in this session.
     assert_eq!(seen(&c, agent.id).await, [mine.id]);
 
-    // Unindexed notes are not flagged and never searched.
-    let o = tool(&c, agent.id, "memory_write", json!({"title": "Database scratch notes", "body": "long notes", "tier": "unindexed"})).await;
+    // Unindexed records point at existing room messages; not flagged, never searched.
+    let o = tool(&c, agent.id, "post_message", json!({"text": "Database notes: the long version of why open() runs once."})).await;
+    let posted: MessageId = o.output.rsplit_once('(').and_then(|(_, id)| id.strip_suffix(").")).and_then(|id| id.parse().ok())
+        .unwrap_or_else(|| panic!("post_message names the message: {}", o.output));
+    let o = tool(&c, agent.id, "read_channel", json!({"ids": true})).await;
+    assert!(o.output.contains(&format!("{posted:?} [")), "{}", o.output);
+    let o = tool(&c, agent.id, "memory_write", json!({"title": "Database scratch notes", "tier": "unindexed"})).await;
+    assert!(o.is_error && o.output.contains("messages"), "unindexed = message references: {o:?}");
+    let o = tool(&c, agent.id, "memory_write", json!({"title": "Database scratch notes", "tier": "unindexed", "messages": [format!("{posted:?}")]})).await;
     let note = get(&c, saved_id(&o)).await;
     assert!(!note.needs_review && note.tier == MemoryTier::Unindexed);
+    assert_eq!(note.messages, [posted]);
+    let o = tool(&c, agent.id, "memory_get", json!({"id": format!("{:?}", note.id)})).await;
+    assert!(o.output.contains("message(s) it points at") && o.output.contains("the long version of why open() runs once"), "{}", o.output);
+    // Only existing messages of its own project.
+    let o = tool(&c, agent.id, "memory_write", json!({"title": "t", "tier": "unindexed", "messages": [format!("{:?}", MessageId::new())]})).await;
+    assert!(o.is_error && o.output.contains("does not exist"), "{o:?}");
+    let Response::Message(foreign) = call(&c, Request::SendMessage { room: other_room(&c, other.id).await, text: "elsewhere".into() }).await
+    else {
+        panic!("post")
+    };
+    let o = tool(&c, agent.id, "memory_write", json!({"title": "t", "tier": "unindexed", "messages": [format!("{:?}", foreign.id)]})).await;
+    assert!(o.is_error && o.output.contains("another project"), "{o:?}");
 
     // Refusals: uncommitted path, a link into another project, another project's scope.
     std::fs::write(agent.workdir.join("src/new.rs"), "x").unwrap();
@@ -190,27 +228,70 @@ async fn memory_through_the_daemon() {
     // Everything it received or wrote (incl. its unindexed note).
     assert_eq!(seen(&c, agent.id).await.len(), ids.len() + 1);
 
-    // ── staleness follows the reader's branch ──
+    // ── staleness is measured against main, for everyone ──
     std::fs::remove_file(agent.workdir.join("src/new.rs")).unwrap();
     assert!(!tool(&c, agent.id, "write_file", json!({"path": "src/db.rs", "content": "pub fn open_once() {}\n"})).await.is_error);
     assert!(!tool(&c, agent.id, "commit", json!({"message": "open once"})).await.is_error);
-    // A record pinned on main after the agent changed the file on its branch.
+    // Pinned on the agent's branch: not what main has (yet), so it reads as stale.
+    let o = tool(&c, agent.id, "memory_write", json!({"title": "Journal opened once", "kind": "decision", "paths": ["src/db.rs"]})).await;
+    let once = get(&c, saved_id(&o)).await;
     let Response::MemoryRecord(limit) =
         call(&c, Request::MemoryWrite { record: human(Some(cat.id), "Journal size limit", vec!["src/db.rs".into()]) }).await
     else {
         panic!("write")
     };
+    let stale = |g: &MemoryResultGroup, id: MemoryId| g.hits.iter().find(|h| h.id == id).map(|h| h.stale);
     let ui = search(&c, cat.id, "journal").await;
-    assert!(ui.hits.iter().any(|h| h.id == limit.id) && ui.hits.iter().all(|h| !h.stale), "main still has it: {ui:?}");
-    let o = tool(&c, agent.id, "memory_search", json!({"query": "journal"})).await;
-    assert!(o.output.contains(&format!("{:?} [decision] Journal size limit  (STALE: src/db.rs changed since", limit.id)), "{}", o.output);
+    assert_eq!((stale(&ui, limit.id), stale(&ui, once.id)), (Some(false), Some(true)), "{ui:?}");
+    // The agent sees the same flags (its branch does not count).
+    let o = tool(&c, agent.id, "memory_search", json!({"query": "journal size"})).await;
+    assert!(o.output.contains(&format!("{:?} [decision] Journal size limit\n", limit.id)), "{}", o.output);
+    // Once the change lands on main, it flips.
+    let Response::Merged { conflicts, .. } =
+        call(&c, Request::Merge { category: cat.id, branch: agent.branch.clone(), into: None }).await
+    else {
+        panic!("merge")
+    };
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+    let ui = search(&c, cat.id, "journal").await;
+    assert_eq!((stale(&ui, limit.id), stale(&ui, once.id)), (Some(true), Some(false)), "{ui:?}");
+    assert_eq!(ui.hits.iter().find(|h| h.id == limit.id).unwrap().stale_paths, ["src/db.rs"]);
     // Stale records are still returned (and the full record is one call away).
     let o = tool(&c, agent.id, "memory_get", json!({"id": format!("{:?}", wal.id)})).await;
     assert!(!o.is_error && o.output.contains("about: src/db.rs (version"), "{o:?}");
 
-    // ── review ──
-    let Response::MemoryRecord(r) = call(&c, Request::MemoryReview { id: mine.id }).await else { panic!("review") };
-    assert!(!r.needs_review);
+    // ── the request and the tool: one path, the same answer ──
+    let fresh = spawn(&c, cat.id, "Fresh").await.id;
+    let queries = vec!["database".to_string(), "journal".to_string(), "colour".to_string()];
+    let Response::MemoryResults(by_request) =
+        call(&c, Request::MemorySearch { category: Some(cat.id), queries: queries.clone(), limit: 3, current: None }).await
+    else {
+        panic!("search")
+    };
+    let o = tool(&c, fresh, "memory_search", json!({"queries": queries, "limit": 3})).await;
+    assert!(!o.is_error, "{o:?}");
+    let expected = mlc_agent::render_memory_results(&by_request, now_ms());
+    assert_eq!(without_ages(&o.output), without_ages(&expected));
+    assert!(by_request.groups[0].truncated && by_request.groups[0].hits.iter().any(|h| h.stale), "{by_request:?}");
+    assert!(!by_request.groups[1].already_seen.is_empty(), "a batch lists a record once: {by_request:?}");
+    // From then on the agent's session differs: what it received comes back as ids.
+    let o = tool(&c, fresh, "memory_search", json!({"queries": queries, "limit": 3})).await;
+    assert_ne!(without_ages(&o.output), without_ages(&expected));
+    assert!(o.output.contains("already sent this session"), "{}", o.output);
+
+    // ── review: the queue, accept, reject ──
+    let review = |accept: Vec<MemoryId>, reject: Vec<MemoryId>| Request::MemoryReview { category: Some(cat.id), accept, reject };
+    let Response::MemoryRecords(queue) = call(&c, review(vec![], vec![])).await else { panic!("review") };
+    let queued: Vec<MemoryId> = queue.iter().map(|r| r.id).collect();
+    assert_eq!(queued, [mine.id, once.id], "agent-written searchable records, oldest first");
+    let e = c.call(review(vec![wal.id], vec![])).await.map_err(rpc).unwrap_err();
+    assert!(e.message.contains("not awaiting review"), "{e}");
+    let e = c.call(review(vec![elsewhere.id], vec![])).await.map_err(rpc).unwrap_err();
+    assert!(e.message.contains("another project"), "{e}");
+    let Response::MemoryRecords(queue) = call(&c, review(vec![mine.id], vec![once.id])).await else { panic!("review") };
+    assert!(queue.is_empty(), "{queue:?}");
+    assert!(!get(&c, mine.id).await.needs_review);
+    assert!(c.call(Request::MemoryGet { id: once.id }).await.is_err(), "rejected records are removed");
 
     // ── alias proposals: a file next to aliases.toml, never aliases.toml ──
     let Response::MemoryAliasProposal { path, entries } = call(&c, Request::MemorySeedAliases { category: Some(cat.id) }).await

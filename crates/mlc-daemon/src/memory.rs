@@ -1,7 +1,7 @@
 //! Memory (docs/specs/memory-retrieval.md): requests, the agent tools'
 //! backend, per-agent-session dedupe, and the two seams `mlc-memory` needs —
 //! records from the store ([`StoreSource`]) and current pin versions from the
-//! VCS ([`VcsPins`]).
+//! VCS ([`VcsPins`], on each project's `main`).
 //!
 //! Every search loads the scope's rows and matches them at call time; nothing
 //! is indexed or cached between calls. Pin versions are looked up (one tree
@@ -68,25 +68,16 @@ impl MemorySource for StoreSource {
 }
 
 /// Current version of a pinned path: its content version on the project's
-/// `main` (or, for an agent's own project, on the agent's branch). The tree is
-/// read lazily, once per project per call.
+/// `main`, for every reader (agents and people see the same staleness). The
+/// tree is read lazily, once per project per call, and only for the pins of
+/// hits being returned.
 struct VcsPins {
     core: Arc<Core>,
-    agent_branch: Option<(CategoryId, String)>,
     trees: Mutex<HashMap<CategoryId, Option<Arc<FlatTree>>>>,
 }
 
 impl VcsPins {
-    fn new(core: Arc<Core>, agent_branch: Option<(CategoryId, String)>) -> Self {
-        VcsPins { core, agent_branch, trees: Mutex::new(HashMap::new()) }
-    }
-
-    fn branch_for(&self, cat: CategoryId) -> String {
-        match &self.agent_branch {
-            Some((c, b)) if *c == cat => b.clone(),
-            _ => MAIN_BRANCH.to_string(),
-        }
-    }
+    fn new(core: Arc<Core>) -> Self { VcsPins { core, trees: Mutex::new(HashMap::new()) } }
 
     fn tree(&self, cat: CategoryId) -> Option<Arc<FlatTree>> {
         self.trees
@@ -94,7 +85,7 @@ impl VcsPins {
             .entry(cat)
             .or_insert_with(|| {
                 let rt = self.core.cat_rt(cat).ok()?;
-                let head = rt.repo.head(&self.branch_for(cat)).ok()?;
+                let head = rt.repo.head(MAIN_BRANCH).ok()?;
                 rt.repo.flat_tree(&head).ok().map(Arc::new)
             })
             .clone()
@@ -113,7 +104,13 @@ impl PinResolver for VcsPins {
 
 // ───────────────────────────── search ─────────────────────────────
 
-/// Search as `agent` (session dedupe, default current record) or as a person (`None`).
+/// The one search path: `MemorySearch` (people, the UI) and the agents'
+/// `memory_search` tool both land here. A person's search is a session of its
+/// own that ends with the call (a record already listed by an earlier query
+/// of the batch comes back as its id); an agent's session lasts as long as
+/// the agent runs and supplies the default `current` record. So on a fresh
+/// agent session both give the same answer. Search as `agent` or as a person
+/// (`None`).
 async fn search(
     core: &Arc<Core>,
     category: Option<CategoryId>,
@@ -130,13 +127,12 @@ async fn search(
             .memory
             .with_session(core, ctx.agent, |s| (Some(s.session.clone()), current.or(s.current)))
             .unwrap_or((None, current)),
-        None => (None, current),
+        None => (Some(Session::default()), current),
     };
     let c = core.clone();
-    let agent_branch = agent.map(|a| (a.category, a.branch.clone()));
     let (result, session) = blocking(move || {
         let cfg = Config::load(&memory_dir(&c));
-        let pins = VcsPins::new(c.clone(), agent_branch);
+        let pins = VcsPins::new(c.clone());
         let req = SearchRequest { category, queries, limit: limit as usize, current };
         let r = mlc_memory::search(&cfg, &StoreSource(c.store.clone()), &pins, &req, session.as_mut()).map_err(internal)?;
         Ok((r, session))
@@ -168,8 +164,28 @@ pub(crate) async fn agent_get(core: &Arc<Core>, ctx: &AgentCtx, id: MemoryId) ->
     if r.category.is_some_and(|c| c != ctx.category) {
         return Err(RpcError::not_found(format!("memory record {id:?}")));
     }
-    core.memory.with_session(core, ctx.agent, |s| s.current = Some(id));
+    core.memory.with_session(core, ctx.agent, |s| {
+        s.current = Some(id);
+        s.session.note(id);
+    });
     Ok(r)
+}
+
+/// The messages `ctx`'s agent may read among those record `id` points at
+/// (its own project's), in the record's order. Gone ones are skipped.
+pub(crate) async fn agent_messages(core: &Arc<Core>, ctx: &AgentCtx, ids: Vec<MessageId>) -> RpcResult<Vec<Message>> {
+    let store = core.store.clone();
+    let cat = ctx.category;
+    blocking(move || {
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(m) = store.get_message(id)?.filter(|m| m.category == cat) {
+                out.push(m);
+            }
+        }
+        Ok(out)
+    })
+    .await
 }
 
 async fn get(core: &Arc<Core>, id: MemoryId) -> RpcResult<MemoryRecord> {
@@ -211,6 +227,18 @@ fn check_links(core: &Core, scope: Option<CategoryId>, n: &NewMemory) -> RpcResu
     Ok(())
 }
 
+/// Referenced messages must exist and come from `origin`'s rooms (any
+/// project's for a person's global record).
+fn check_messages(core: &Core, origin: Option<CategoryId>, ids: &[MessageId]) -> RpcResult<()> {
+    for id in ids {
+        let m = core.store.get_message(*id)?.ok_or_else(|| RpcError::bad_request(format!("message {id:?} does not exist")))?;
+        if origin.is_some_and(|c| c != m.category) {
+            return Err(RpcError::bad_request(format!("message {id:?} belongs to another project")));
+        }
+    }
+    Ok(())
+}
+
 /// Shared write path. `agent`: written by that agent from its branch (flagged
 /// for review when searchable); `None`: written by the human against `main`.
 async fn write(core: &Arc<Core>, new: NewMemory, agent: Option<&AgentCtx>) -> RpcResult<MemoryRecord> {
@@ -243,6 +271,7 @@ async fn write(core: &Arc<Core>, new: NewMemory, agent: Option<&AgentCtx>) -> Rp
             return Err(RpcError::bad_request("cannot record where this came from (no project change): not saved"));
         }
         check_links(&c, origin, &n)?;
+        check_messages(&c, origin, &n.messages)?;
         let record = MemoryRecord {
             id: MemoryId::new(),
             category: n.category,
@@ -259,6 +288,7 @@ async fn write(core: &Arc<Core>, new: NewMemory, agent: Option<&AgentCtx>) -> Rp
             needs_review: ctx.is_some() && searchable,
             derived_from: n.derived_from,
             depends_on: n.depends_on,
+            messages: n.messages,
         };
         c.store.insert_memory(&record)?;
         Ok(record)
@@ -275,6 +305,46 @@ async fn write(core: &Arc<Core>, new: NewMemory, agent: Option<&AgentCtx>) -> Rp
 
 pub(crate) async fn agent_write(core: &Arc<Core>, ctx: &AgentCtx, new: NewMemory) -> RpcResult<MemoryRecord> {
     write(core, new, Some(ctx)).await
+}
+
+// ───────────────────────────── review ─────────────────────────────
+
+/// Apply `accept` / `reject`, then list what still awaits review in
+/// `category` plus the global tier. Everything is checked before anything
+/// changes: an id outside the queue fails the whole call.
+async fn review(core: &Arc<Core>, category: Option<CategoryId>, accept: Vec<MemoryId>, reject: Vec<MemoryId>) -> RpcResult<Vec<MemoryRecord>> {
+    if let Some(c) = category {
+        core.category(c)?;
+    }
+    if let Some(id) = accept.iter().find(|id| reject.contains(id)) {
+        return Err(RpcError::bad_request(format!("{id:?} is both accepted and rejected")));
+    }
+    let store = core.store.clone();
+    blocking(move || {
+        if accept.is_empty() && reject.is_empty() {
+            return Ok(store.memory_needs_review(category)?);
+        }
+        let queue = store.memory_needs_review(category)?;
+        for id in accept.iter().chain(&reject) {
+            if !queue.iter().any(|r| r.id == *id) {
+                return Err(match store.get_memory(*id)? {
+                    None => RpcError::not_found(format!("memory record {id:?}")),
+                    Some(r) if r.category.is_some() && r.category != category => {
+                        RpcError::bad_request(format!("{id:?} belongs to another project"))
+                    }
+                    Some(_) => RpcError::bad_request(format!("{id:?} is not awaiting review")),
+                });
+            }
+        }
+        for id in &accept {
+            store.set_memory_needs_review(*id, false)?;
+        }
+        for id in &reject {
+            store.delete_memory(*id)?;
+        }
+        Ok(store.memory_needs_review(category)?)
+    })
+    .await
 }
 
 // ───────────────────────────── alias proposals ─────────────────────────────
@@ -324,10 +394,7 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         }
         Request::MemoryGet { id } => Response::MemoryRecord(get(core, id).await?),
         Request::MemoryWrite { record } => Response::MemoryRecord(write(core, record, None).await?),
-        Request::MemoryReview { id } => {
-            let store = core.store.clone();
-            Response::MemoryRecord(blocking(move || Ok(store.set_memory_needs_review(id, false)?)).await?)
-        }
+        Request::MemoryReview { category, accept, reject } => Response::MemoryRecords(review(core, category, accept, reject).await?),
         Request::MemorySeedAliases { category } => {
             let (path, entries) = seed_aliases(core, category).await?;
             Response::MemoryAliasProposal { path, entries }

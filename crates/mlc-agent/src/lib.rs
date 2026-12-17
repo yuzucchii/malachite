@@ -37,7 +37,10 @@
 //!   command `delegate <cli>` and runs through [`AgentEnv::delegate`].
 //! * **Memory.** `memory_search`, `memory_get` and `memory_write`
 //!   (docs/specs/memory-retrieval.md) are offered when [`AgentEnv::has_memory`];
-//!   the daemon serves them with `mlc-memory` over the store.
+//!   the daemon serves them with `mlc-memory` over the store, on the same
+//!   path as its `MemorySearch` request ([`render_memory_results`] is the
+//!   tool's text for a result). Unindexed records point at room messages,
+//!   which `memory_get` shows inline ([`AgentEnv::memory_messages`]).
 
 mod actor;
 mod chat;
@@ -50,6 +53,6 @@ mod writer;
 pub use actor::{spawn_agent, spawn_agent_with, AgentCommand, AgentHandle, AgentOptions};
 pub use env::{fs, AgentCtx, AgentEnv, ChannelListing, DelegateOutput, DelegateRequest, DirEntry, ExecOutput, ExecRequest};
 pub use tools::{
-    agent_tool_defs, invoke_tool, tool_defs, truncate as truncate_tool_output, ALL_TOOLS, EXTERNAL_TOOLS, MAX_TOOL_OUTPUT,
-    MEMORY_TOOLS,
+    agent_tool_defs, invoke_tool, render_memory_record, render_memory_results, tool_defs, truncate as truncate_tool_output,
+    ALL_TOOLS, EXTERNAL_TOOLS, MAX_TOOL_OUTPUT, MEMORY_TOOLS,
 };

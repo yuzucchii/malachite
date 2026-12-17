@@ -18,12 +18,14 @@ struct MemEnv {
     writes: Mutex<Vec<NewMemory>>,
     result: Mutex<MemorySearchResult>,
     record: Mutex<Option<MemoryRecord>>,
+    /// Messages `memory_messages` can return (as if from the agent's project).
+    messages: Mutex<Vec<Message>>,
 }
 
 #[async_trait::async_trait]
 impl AgentEnv for MemEnv {
     fn emit(&self, _: Event) {}
-    async fn history(&self, _: &AgentCtx, _: Room, _: u32) -> Result<Vec<Message>> { Ok(vec![]) }
+    async fn history(&self, _: &AgentCtx, _: Room, _: u32) -> Result<Vec<Message>> { Ok(self.messages.lock().clone()) }
     async fn check_command(&self, _: &AgentCtx, _: &str) -> PolicyDecision { PolicyDecision::Allow }
     async fn request_permission(&self, _: PermissionRequest) -> PermissionResolution { PermissionResolution::Denied { reason: None } }
     async fn exec(&self, _: &AgentCtx, _: ExecRequest) -> Result<ExecOutput> { unreachable!() }
@@ -32,11 +34,15 @@ impl AgentEnv for MemEnv {
     async fn repo_map(&self, _: &AgentCtx, _: u32, _: Option<&str>) -> Result<(String, u32)> { Ok((String::new(), 0)) }
     async fn outline(&self, _: &AgentCtx, _: &str) -> Result<Vec<SymbolHit>> { Ok(vec![]) }
     async fn list_channels(&self, _: &AgentCtx) -> Result<Vec<ChannelListing>> { Ok(vec![]) }
-    async fn post_message(&self, _: &AgentCtx, _: Room, _: &str) -> Result<Message> { unreachable!() }
+    async fn post_message(&self, ctx: &AgentCtx, room: Room, text: &str) -> Result<Message> { Ok(message(ctx, room, text)) }
     async fn vcs_status(&self, _: &AgentCtx) -> Result<Vec<FileChange>> { Ok(vec![]) }
     async fn vcs_diff(&self, _: &AgentCtx, _: Option<&str>) -> Result<Vec<FileChange>> { Ok(vec![]) }
     async fn commit(&self, _: &AgentCtx, _: &str) -> Result<Option<ChangesetInfo>> { Ok(None) }
     async fn delete_file(&self, _: &AgentCtx, _: &str) -> Result<()> { Ok(()) }
+
+    async fn memory_messages(&self, _: &AgentCtx, ids: Vec<MessageId>) -> Result<Vec<Message>> {
+        Ok(self.messages.lock().iter().filter(|m| ids.contains(&m.id)).cloned().collect())
+    }
 
     fn has_memory(&self) -> bool { self.enabled }
     async fn memory_search(&self, _: &AgentCtx, q: Vec<String>, limit: u32, current: Option<MemoryId>) -> Result<MemorySearchResult> {
@@ -64,6 +70,18 @@ fn ctx() -> AgentCtx {
     }
 }
 
+fn message(ctx: &AgentCtx, room: Room, text: &str) -> Message {
+    Message {
+        id: MessageId::new(),
+        category: ctx.category,
+        room,
+        author: Author::Human,
+        created_ms: now_ms(),
+        parts: vec![Part::Text { text: text.into() }],
+        status: MessageStatus::Complete,
+    }
+}
+
 fn record(category: Option<CategoryId>, title: &str, needs_review: bool) -> MemoryRecord {
     MemoryRecord {
         id: MemoryId::new(),
@@ -81,6 +99,7 @@ fn record(category: Option<CategoryId>, title: &str, needs_review: bool) -> Memo
         needs_review,
         derived_from: vec![],
         depends_on: vec![],
+        messages: vec![],
     }
 }
 
@@ -233,13 +252,46 @@ async fn write_maps_scope_tier_kind_and_links() {
     assert_eq!(w.paths, ["crates/mlc-store/src/lib.rs"]);
     assert_eq!(w.derived_from, [parent]);
 
-    let out = invoke_tool(&env, &c, "memory_write", json!({"title": "note", "tier": "unindexed"})).await;
+    let m = MessageId::new();
+    let out = invoke_tool(&env, &c, "memory_write", json!({"title": "note", "tier": "unindexed", "messages": [format!("{m:?}")]})).await;
     assert!(!out.is_error);
     let w = env.writes.lock()[1].clone();
-    assert_eq!((w.category, w.tier), (Some(c.category), MemoryTier::Unindexed));
+    assert_eq!((w.category, w.tier, w.messages.as_slice()), (Some(c.category), MemoryTier::Unindexed, [m].as_slice()));
 
-    for bad in [json!({"title": "t", "kind": "rumour"}), json!({"title": "t", "scope": "galaxy"}), json!({"body": "no title"})] {
+    for bad in [
+        json!({"title": "t", "kind": "rumour"}),
+        json!({"title": "t", "scope": "galaxy"}),
+        json!({"body": "no title"}),
+        json!({"title": "t", "tier": "unindexed", "messages": ["not-an-id"]}),
+    ] {
         let out = invoke_tool(&env, &c, "memory_write", bad.clone()).await;
         assert!(out.is_error, "{bad}: {}", out.output);
+    }
+}
+
+#[tokio::test]
+async fn message_ids_are_reachable_and_get_shows_the_messages() {
+    let env = MemEnv { enabled: true, ..Default::default() };
+    let c = ctx();
+    // post_message names the message it posted; read_channel shows ids on request.
+    let out = invoke_tool(&env, &c, "post_message", json!({"text": "the long story"})).await;
+    assert!(!out.is_error && out.output.contains("(msg_"), "{}", out.output);
+    let kept = message(&c, c.room, "Why the store opens once: the long story, in full.");
+    *env.messages.lock() = vec![kept.clone()];
+    let plain = invoke_tool(&env, &c, "read_channel", json!({})).await;
+    assert!(!plain.output.contains("msg_"), "ids only when asked: {}", plain.output);
+    let with_ids = invoke_tool(&env, &c, "read_channel", json!({"ids": true})).await;
+    assert!(with_ids.output.contains(&format!("{:?} [", kept.id)), "{}", with_ids.output);
+
+    // memory_get inlines what the record points at; gone ones are named.
+    let gone = MessageId::new();
+    let mut r = record(Some(c.category), "Store notes", false);
+    r.tier = MemoryTier::Unindexed;
+    r.messages = vec![kept.id, gone];
+    *env.record.lock() = Some(r.clone());
+    let out = invoke_tool(&env, &c, "memory_get", json!({"id": format!("{:?}", r.id)})).await;
+    assert!(!out.is_error, "{}", out.output);
+    for want in ["unindexed", "--- 2 message(s) it points at ---", "the long story, in full.", &format!("{gone:?} (gone, or in another project)")] {
+        assert!(out.output.contains(want), "{want}: {}", out.output);
     }
 }

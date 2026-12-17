@@ -330,6 +330,10 @@ impl AgentEnv for DaemonEnv {
     async fn memory_write(&self, ctx: &AgentCtx, record: NewMemory) -> Result<MemoryRecord> {
         crate::memory::agent_write(&self.core, ctx, record).await.map_err(rpc)
     }
+
+    async fn memory_messages(&self, ctx: &AgentCtx, ids: Vec<MessageId>) -> Result<Vec<Message>> {
+        crate::memory::agent_messages(&self.core, ctx, ids).await.map_err(rpc)
+    }
 }
 
 /// The agent's per-task cargo target dir (`paths::target_dir` under this daemon's data dir).

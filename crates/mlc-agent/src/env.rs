@@ -9,7 +9,7 @@ use mlc_protocol::{
     AgentId, AgentInfo, CategoryId, Channel, ChangesetInfo, Event, FileChange, ForumThread, GrepHit, Message,
     PermissionMode, PermissionRequest, PermissionResolution, PermissionSubject, PolicyDecision, Room, SymbolHit,
 };
-use mlc_protocol::{MemoryId, MemoryRecord, MemorySearchResult, NewMemory};
+use mlc_protocol::{MemoryId, MemoryRecord, MemorySearchResult, MessageId, NewMemory};
 use mlc_protocol::subzero::UiBuild;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -295,6 +295,11 @@ pub trait AgentEnv: Send + Sync + 'static {
     async fn memory_write(&self, _ctx: &AgentCtx, _record: NewMemory) -> Result<MemoryRecord> {
         Err(anyhow::anyhow!("memory is not available here"))
     }
+
+    /// The room messages among `ids` the agent may read (its own category's),
+    /// in order; missing ones are left out. `memory_get` shows them inline
+    /// for records that point at messages. Default: none.
+    async fn memory_messages(&self, _ctx: &AgentCtx, _ids: Vec<MessageId>) -> Result<Vec<Message>> { Ok(Vec::new()) }
 }
 
 /// Helper used by tools: a permission subject + policy answer → request.

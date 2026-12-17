@@ -119,7 +119,8 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
             obj(json!({
                 "channel": {"type": "string", "description": "Channel name (with or without '#') or id. Omit for your own room."},
                 "thread": {"type": "string", "description": "Forum post title or id (forum channels only)."},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Default 30."}
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Default 30."},
+                "ids": {"type": "boolean", "description": "Show message ids (e.g. to point a memory_write at them). Default false."}
             }), &[])),
         def("post_message",
             "Post a message to a channel or forum post of your category (e.g. to announce a change, ask a sibling agent, or report progress).",
@@ -165,10 +166,10 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
                 "current": {"type": "string", "description": "Id of the record you are working from (records linked to it rank higher). Default: the one you last fetched or wrote."}
             }), &[])),
         def("memory_get",
-            "Fetch one memory record in full (body, pins, links, provenance). Call it after memory_search, for the hits you need.",
+            "Fetch one memory record in full (body, pins, links, provenance, and the room messages it points at). Call it after memory_search, for the hits you need.",
             obj(json!({ "id": {"type": "string", "description": "Record id (mem_…)."} }), &["id"])),
         def("memory_write",
-            "Record a decision, constraint or one-line session summary for later agents. Keep it short: a title and a few lines. It is saved with your current change and the versions of the `paths` it is about (so readers can tell when it goes stale), and a human reviews it. Use tier `unindexed` for longer notes that should only be reachable by id.",
+            "Record a decision, constraint or one-line session summary for later agents. Keep it short: a title and a few lines. It is saved with where it came from (you, this room, your current change, and the versions of the `paths` it is about, so readers can tell when it goes stale), and a human reviews it. For longer material use tier `unindexed`: a title plus the ids of existing room messages (`messages`; read_channel with ids=true shows them). It is never searched, only reached by id or through links, and needs no review.",
             obj(json!({
                 "title": {"type": "string", "description": "One line."},
                 "body": {"type": "string", "description": "A few lines: what and why."},
@@ -177,6 +178,7 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
                 "paths": {"type": "array", "items": {"type": "string"}, "description": "Project files this is about (relative paths, committed on your branch)."},
                 "derived_from": {"type": "array", "items": {"type": "string"}, "description": "Ids of records this one refines or replaces."},
                 "depends_on": {"type": "array", "items": {"type": "string"}, "description": "Ids of records this one relies on."},
+                "messages": {"type": "array", "items": {"type": "string"}, "maxItems": 64, "description": "Ids (msg_…) of messages in this project's rooms the record points at. Required for tier unindexed."},
                 "scope": {"type": "string", "enum": ["project", "global"], "description": "global = useful across projects. Default project."},
                 "tier": {"type": "string", "enum": ["searchable", "unindexed"], "description": "Default searchable."}
             }), &["title"])),
@@ -742,6 +744,12 @@ fn render_message(m: &Message, ctx: &AgentCtx, names: &std::collections::HashMap
     format!("[{}] {who}{status}: {body}\n", ago(now, m.created_ms))
 }
 
+/// [`render_message`], optionally prefixed with the message id.
+fn render_message_with_id(m: &Message, ctx: &AgentCtx, names: &std::collections::HashMap<mlc_protocol::AgentId, String>, now: u64, ids: bool) -> String {
+    let line = render_message(m, ctx, names, now);
+    if ids { format!("{:?} {line}", m.id) } else { line }
+}
+
 fn ago(now: u64, t: u64) -> String {
     let s = now.saturating_sub(t) / 1000;
     if s < 60 { format!("{s}s ago") } else if s < 3600 { format!("{}m ago", s / 60) } else if s < 86400 { format!("{}h ago", s / 3600) } else { format!("{}d ago", s / 86400) }
@@ -750,12 +758,13 @@ fn ago(now: u64, t: u64) -> String {
 async fn read_channel(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
     let (room, label) = resolve_room(env, ctx, input).await?;
     let limit = opt_u(input, "limit").unwrap_or(30).clamp(1, 200) as u32;
+    let ids = input.get("ids").and_then(Value::as_bool).unwrap_or(false);
     let msgs = env.history(ctx, room, limit).await.map_err(|e| format!("{e:#}"))?;
     let names = env.list_agents(ctx).await.unwrap_or_default().into_iter().map(|a| (a.id, a.spec.name)).collect();
     let now = mlc_protocol::now_ms();
     let mut out = format!("--- {label}: last {} message(s) ---\n", msgs.len());
     for m in &msgs {
-        out.push_str(&render_message(m, ctx, &names, now));
+        out.push_str(&render_message_with_id(m, ctx, &names, now, ids));
     }
     Ok(ok(out))
 }
@@ -764,8 +773,8 @@ async fn post_message(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TRes
     let text = s_arg(input, "text")?;
     if text.trim().is_empty() { return Err("text is empty".into()); }
     let (room, label) = resolve_room(env, ctx, input).await?;
-    env.post_message(ctx, room, text).await.map_err(|e| format!("{e:#}"))?;
-    Ok(ok(format!("Posted to {label}.")))
+    let m = env.post_message(ctx, room, text).await.map_err(|e| format!("{e:#}"))?;
+    Ok(ok(format!("Posted to {label} ({:?}).", m.id)))
 }
 
 // ─────────────────────────────────── VCS ─────────────────────────────────────
@@ -962,8 +971,10 @@ async fn memory_search(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TRe
     Ok(ok(render_memory_results(&r, mlc_protocol::now_ms())))
 }
 
-/// Compact text of a search result for the model.
-pub(crate) fn render_memory_results(r: &mlc_protocol::MemorySearchResult, now: u64) -> String {
+/// Compact text of a search result for the model: exactly what the
+/// `memory_search` tool returns for `r` (the daemon's `MemorySearch` request
+/// gives the same `r`; tests compare the two).
+pub fn render_memory_results(r: &mlc_protocol::MemorySearchResult, now: u64) -> String {
     let mut out = String::new();
     for w in &r.warnings {
         out.push_str(&format!("[config] {w}\n"));
@@ -1006,10 +1017,23 @@ pub(crate) fn render_memory_results(r: &mlc_protocol::MemorySearchResult, now: u
 async fn memory_get(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
     let id = memory_id(s_arg(input, "id")?)?;
     let r = env.memory_get(ctx, id).await.map_err(|e| format!("{e:#}"))?;
-    Ok(ok(render_memory_record(&r, mlc_protocol::now_ms())))
+    let now = mlc_protocol::now_ms();
+    let mut out = render_memory_record(&r, now);
+    if !r.messages.is_empty() {
+        let msgs = env.memory_messages(ctx, r.messages.clone()).await.map_err(|e| format!("{e:#}"))?;
+        let names = env.list_agents(ctx).await.unwrap_or_default().into_iter().map(|a| (a.id, a.spec.name)).collect();
+        out.push_str(&format!("\n--- {} message(s) it points at ---\n", r.messages.len()));
+        for id in &r.messages {
+            match msgs.iter().find(|m| m.id == *id) {
+                Some(m) => out.push_str(&render_message_with_id(m, ctx, &names, now, true)),
+                None => out.push_str(&format!("{id:?} (gone, or in another project)\n")),
+            }
+        }
+    }
+    Ok(ok(out))
 }
 
-pub(crate) fn render_memory_record(r: &mlc_protocol::MemoryRecord, now: u64) -> String {
+pub fn render_memory_record(r: &mlc_protocol::MemoryRecord, now: u64) -> String {
     let mut out = format!("{:?} [{}] {}\n", r.id, r.kind.as_str(), r.title);
     let mut meta = vec![
         if r.category.is_some() { "project".to_string() } else { "global".to_string() },
@@ -1067,6 +1091,10 @@ async fn memory_write(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TRes
         paths: strings(input, "paths"),
         derived_from: memory_ids(input, "derived_from")?,
         depends_on: memory_ids(input, "depends_on")?,
+        messages: strings(input, "messages")
+            .iter()
+            .map(|m| m.trim().parse().map_err(|_| format!("`{m}` is not a message id (msg_…)")))
+            .collect::<Result<_, String>>()?,
     };
     let r = env.memory_write(ctx, new).await.map_err(|e| format!("{e:#}"))?;
     let review = if r.needs_review { "; a human will review it" } else { "" };
