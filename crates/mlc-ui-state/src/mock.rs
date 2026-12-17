@@ -96,6 +96,7 @@ struct MockSz {
     overrides: BudgetOverrides,
     next_pid: u32,
     started_ms: Millis,
+    schedules: schedules::MockSchedules,
 }
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -1554,17 +1555,18 @@ impl MockInner {
                 }
                 SzResponse::Ok
             }
-            // C3: schedules replace this stub.
-            SzRequest::ScheduleAdd { .. }
+            // C3 schedules (mock/schedules.rs).
+            req @ (SzRequest::ScheduleAdd { .. }
             | SzRequest::ScheduleList
             | SzRequest::ScheduleRemove { .. }
             | SzRequest::SchedulePause { .. }
             | SzRequest::ScheduleResume { .. }
             | SzRequest::ScheduleUndelivered
-            | SzRequest::ScheduleDelivered { .. } => return Err(rpc_err(ErrorCode::BadRequest, "not available yet")),
+            | SzRequest::ScheduleDelivered { .. }) => return self.handle_schedule(db, req),
         })
     }
 }
 
 mod merges;
+mod schedules;
 mod seed;

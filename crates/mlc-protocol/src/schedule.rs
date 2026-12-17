@@ -94,11 +94,18 @@ impl NewSchedule {
     }
 
     /// Two schedules are duplicates when they run the same command at the same
-    /// times to the same target (labels don't count). Compared after normalizing
-    /// whitespace of the cron expression and trimming the command.
+    /// times to the same target (labels don't count). Times are compared by what
+    /// the expressions fire on ([`CronExpr::same_times`]: `1-5` = `mon-fri`), or
+    /// as whitespace-normalized text when one doesn't parse; commands are trimmed.
+    /// An agent named in one and given by id in the other is not recognized here
+    /// (mlcd resolves names to ids before adding).
     pub fn same_job(&self, cron: &str, command: &str, target: &ScheduleTarget) -> bool {
         let norm = |c: &str| c.split_whitespace().collect::<Vec<_>>().join(" ");
-        norm(&self.cron) == norm(cron) && self.command.trim() == command.trim() && self.target == *target
+        let same_times = match (CronExpr::parse(&self.cron), CronExpr::parse(cron)) {
+            (Ok(a), Ok(b)) => a.same_times(&b),
+            _ => norm(&self.cron) == norm(cron),
+        };
+        same_times && self.command.trim() == command.trim() && self.target == *target
     }
 }
 
@@ -265,6 +272,12 @@ mod tests {
         assert!(n.same_job("*/5  *  * * *", " echo hi ", &ScheduleTarget::None));
         assert!(!n.same_job("*/5 * * * *", "echo hi", &ScheduleTarget::Channel { channel: ChannelId::new() }));
         assert!(!n.same_job("*/6 * * * *", "echo hi", &ScheduleTarget::None));
+        // Same times, spelled differently.
+        assert!(n.same_job("0-59/5 * * * *", "echo hi", &ScheduleTarget::None));
+        let weekdays = NewSchedule { cron: "0 9 * * 1-5".into(), ..n.clone() };
+        assert!(weekdays.same_job("0 9 * * mon-fri", "echo hi", &ScheduleTarget::None));
+        let every = NewSchedule { cron: "*/1 * * * *".into(), ..n.clone() };
+        assert!(every.same_job("* * * * *", "echo hi", &ScheduleTarget::None));
     }
 
     #[test]

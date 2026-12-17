@@ -38,6 +38,7 @@ mod memory;
 mod merges;
 mod ops;
 mod routing;
+mod schedules;
 mod server;
 mod subzero;
 mod system;

@@ -8,9 +8,12 @@
 //!
 //! `minute hour day-of-month month day-of-week`, each a comma list of `*`,
 //! `n`, `a-b`, `*/s`, `a-b/s` or `a/s` (= `a-max/s`). Months take `jan`…`dec`,
-//! weekdays `sun`…`sat` (0 and 7 are Sunday). As in Vixie cron, when both
-//! day-of-month and day-of-week are restricted a day matching **either** fires.
-//! Errors are sentences meant for people.
+//! weekdays `sun`…`sat` (0 and 7 are Sunday). Numbers are plain digits, and a
+//! step is at most the field's largest value. As in Vixie cron, a day field
+//! that starts with `*` (`*`, `*/2`) counts as unrestricted: when neither day
+//! field does, a day matching **either** fires; otherwise a day must match
+//! **both** (`0 0 */2 * mon` = odd-numbered Mondays). Errors are sentences meant
+//! for people.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -68,8 +71,12 @@ pub struct CronExpr {
     months: u16,
     /// Bit 0..=6, Sunday = 0.
     dow: u8,
+    /// The field starts with `*` (Vixie's `DOM_STAR` / `DOW_STAR`).
     dom_any: bool,
     dow_any: bool,
+    /// The minute / hour field starts with `*` (Vixie's `MIN_STAR` / `HR_STAR`).
+    minute_any: bool,
+    hour_any: bool,
 }
 
 impl fmt::Display for CronExpr {
@@ -78,47 +85,56 @@ impl fmt::Display for CronExpr {
 
 fn err(field: Field, msg: impl fmt::Display) -> CronError { CronError(format!("{}: {msg}", field.name())) }
 
+/// Plain decimal digits only (no sign, no spaces). `Err(())` = not a number;
+/// `Ok(None)` = digits too large for a `u32`.
+fn digits(s: &str) -> Result<Option<u32>, ()> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(());
+    }
+    Ok(s.parse().ok())
+}
+
 fn value(field: Field, s: &str) -> Result<u32, CronError> {
     let (lo, hi) = field.range();
     if let Some(i) = field.names().iter().position(|n| s.eq_ignore_ascii_case(n)) {
         return Ok(i as u32 + if field == Field::Month { 1 } else { 0 });
     }
-    let v: u32 = s.parse().map_err(|_| {
+    let v = digits(s).map_err(|_| {
         if field.names().is_empty() {
             err(field, format!("`{s}` is not a number"))
         } else {
             err(field, format!("`{s}` is not a number or a name like `{}`", field.names()[0]))
         }
     })?;
-    if v < lo || v > hi {
-        return Err(err(field, format!("{v} is out of range {lo}–{hi}")));
+    match v {
+        Some(v) if (lo..=hi).contains(&v) => Ok(v),
+        _ => Err(err(field, format!("{s} is out of range {lo}–{hi}"))),
     }
-    Ok(v)
 }
 
-/// Bits allowed by one field; also whether it was `*` (unrestricted).
+/// Bits allowed by one field; also whether it starts with `*` (Vixie's
+/// "star" flag: `*` and `*/n` both count as unrestricted for the day rule).
 fn parse_field(field: Field, s: &str) -> Result<(u64, bool), CronError> {
     let (lo, hi) = field.range();
     let mut bits = 0u64;
-    let mut any = false;
+    let any = s.starts_with('*');
     for item in s.split(',') {
         if item.is_empty() {
             return Err(err(field, format!("empty item in `{s}`")));
         }
         let (range, step) = match item.split_once('/') {
             Some((r, st)) => {
-                let st: u32 = st.parse().map_err(|_| err(field, format!("step `{st}` is not a number")))?;
-                if st == 0 {
-                    return Err(err(field, "a step must be at least 1"));
-                }
+                let st = match digits(st) {
+                    Err(()) => return Err(err(field, format!("step `{st}` is not a number"))),
+                    Ok(Some(0)) => return Err(err(field, "a step must be at least 1")),
+                    Ok(Some(n)) if n <= hi => n,
+                    Ok(_) => return Err(err(field, format!("step {st} is larger than {hi}"))),
+                };
                 (r, Some(st))
             }
             None => (item, None),
         };
         let (a, b) = if range == "*" {
-            if step.is_none() {
-                any = true;
-            }
             (lo, hi)
         } else if let Some((a, b)) = range.split_once('-') {
             let (a, b) = (value(field, a)?, value(field, b)?);
@@ -130,6 +146,7 @@ fn parse_field(field: Field, s: &str) -> Result<(u64, bool), CronError> {
             let a = value(field, range)?;
             (a, if step.is_some() { hi } else { a })
         };
+        // Values are at most 59 and steps at most `hi`, so this can't overflow.
         let step = step.unwrap_or(1);
         let mut v = a;
         while v <= b {
@@ -159,6 +176,8 @@ impl CronExpr {
         }
         let dow = parsed[4].0;
         let e = CronExpr {
+            minute_any: parsed[0].1,
+            hour_any: parsed[1].1,
             source: fields.join(" "),
             minutes: parsed[0].0,
             hours: parsed[1].0 as u32,
@@ -168,8 +187,9 @@ impl CronExpr {
             dom_any: parsed[2].1,
             dow_any: parsed[4].1,
         };
-        // A restricted day of month with `*` day of week must exist in some allowed month.
-        if !e.dom_any && e.dow_any {
+        // When the day fields combine with AND, a day of month must exist in some
+        // allowed month (the weekday then comes round in some year).
+        if e.days_and() {
             let possible = (1..=12u32)
                 .filter(|m| e.months & (1 << m) != 0)
                 .any(|m| (1..=days_in_month(2000, m)).any(|d| e.dom & (1 << d) != 0));
@@ -183,15 +203,31 @@ impl CronExpr {
     /// The expression, normalized to single spaces.
     pub fn as_str(&self) -> &str { &self.source }
 
+    /// Vixie's day rule: AND when either day field starts with `*`, else OR.
+    fn days_and(&self) -> bool { self.dom_any || self.dow_any }
+
     fn day_matches(&self, t: &CivilTime) -> bool {
         let dom = self.dom & (1 << t.day) != 0;
         let dow = self.dow & (1 << t.weekday) != 0;
-        match (self.dom_any, self.dow_any) {
-            (true, true) => true,
-            (false, true) => dom,
-            (true, false) => dow,
-            (false, false) => dom || dow,
-        }
+        if self.days_and() { dom && dow } else { dom || dow }
+    }
+
+    /// The minute or hour field starts with `*` (Vixie's "wildcard" jobs, as
+    /// opposed to fixed-time ones). Across a daylight-saving change a fixed-time
+    /// job runs once for a repeated hour and at the change for a skipped one; a
+    /// wildcard job follows the clock.
+    pub fn wildcard_time(&self) -> bool { self.minute_any || self.hour_any }
+
+    /// Do the two expressions fire at exactly the same minutes? (`0 9 * * 1-5`
+    /// and `0 9 * * mon-fri`, `*/1 * * * *` and `* * * * *`.)
+    pub fn same_times(&self, other: &CronExpr) -> bool {
+        const ALL_DOM: u32 = 0xFFFF_FFFE; // days 1–31
+        const ALL_DOW: u8 = 0x7F;
+        // The set of days, canonically: OR with a full side is every day.
+        let days = |e: &CronExpr| {
+            if !e.days_and() && (e.dom == ALL_DOM || e.dow == ALL_DOW) { (true, ALL_DOM, ALL_DOW) } else { (e.days_and(), e.dom, e.dow) }
+        };
+        self.minutes == other.minutes && self.hours == other.hours && self.months == other.months && days(self) == days(other)
     }
 
     /// Does the expression fire at minute `t`?
@@ -354,6 +390,53 @@ mod tests {
         assert!(bad("0 0 31 apr,jun *").contains("never fires"));
         assert!(CronExpr::parse("0 0 29 2 *").is_ok());
         assert!(CronExpr::parse("0 0 31 2 mon").is_ok(), "either day field may match");
+    }
+
+    #[test]
+    fn huge_steps_and_signs_are_rejected_not_overflowed() {
+        // Used to panic (debug) or wrap (release) in the step loop.
+        assert_eq!(bad("1/4294967295 * * * *"), "minute: step 4294967295 is larger than 59");
+        assert_eq!(bad("*/99999999999 * * * *"), "minute: step 99999999999 is larger than 59");
+        assert_eq!(bad("0 */24 * * *"), "hour: step 24 is larger than 23");
+        assert!(CronExpr::parse("*/59 * * * *").is_ok());
+        assert_eq!(bad("+5 * * * *"), "minute: `+5` is not a number");
+        assert_eq!(bad("*/+5 * * * *"), "minute: step `+5` is not a number");
+        assert_eq!(bad("99999999999 * * * *"), "minute: 99999999999 is out of range 0–59");
+    }
+
+    #[test]
+    fn starred_day_fields_combine_like_vixie() {
+        // `*/2` counts as unrestricted, so the day fields combine with AND.
+        let odd_mondays = e("0 0 */2 * mon");
+        assert!(odd_mondays.matches(&t(2026, 12, 7, 0, 0))); // Monday the 7th
+        assert!(!odd_mondays.matches(&t(2026, 12, 14, 0, 0))); // Monday the 14th
+        assert!(!odd_mondays.matches(&t(2026, 12, 9, 0, 0))); // Wednesday the 9th
+        let every_other_day = e("0 0 */2 * *");
+        assert!(every_other_day.matches(&t(2026, 12, 9, 0, 0)) && !every_other_day.matches(&t(2026, 12, 10, 0, 0)));
+        // Weekdays restricted with a starred day of month: AND as well.
+        assert!(!e("0 0 */2 * */2").matches(&t(2026, 12, 7, 0, 0))); // odd day, Monday (1)
+        assert!(e("0 0 */2 * */2").matches(&t(2026, 12, 1, 0, 0))); // odd day, Tuesday (2)
+        // AND that can never happen is refused.
+        assert!(bad("0 0 30 2 */2").contains("never fires"));
+    }
+
+    #[test]
+    fn same_times_ignores_spelling() {
+        assert!(e("0 9 * * 1-5").same_times(&e("0 9 * * mon-fri")));
+        assert!(e("*/1 * * * *").same_times(&e("* * * * *")));
+        assert!(e("0 0 1-31 * *").same_times(&e("0 0 * * *")));
+        assert!(e("0 0 1-31 * mon").same_times(&e("0 0 * * *")), "OR with a full side is every day");
+        assert!(e("0 0 * jan-dec 0-6").same_times(&e("0 0 * * 7,1-6")));
+        assert!(!e("0 0 * * mon").same_times(&e("0 0 * * *")));
+        assert!(!e("0 0 1 * mon").same_times(&e("0 0 1 * *")));
+        assert!(!e("0 9 * * *").same_times(&e("0 10 * * *")));
+    }
+
+    #[test]
+    fn wildcard_time_follows_the_star_flags() {
+        assert!(e("* * * * *").wildcard_time() && e("*/5 * * * *").wildcard_time() && e("0 * * * *").wildcard_time());
+        assert!(e("0 */2 * * *").wildcard_time());
+        assert!(!e("30 2 * * *").wildcard_time() && !e("0,30 1-3 * * *").wildcard_time());
     }
 
     #[test]

@@ -345,6 +345,16 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
 * Binary `mlcd [--socket P]` logs to `paths::log_path()` and stderr.
 * Integration tests start the daemon in-process on a temp `MLC_HOME`, then exercise category, channel, mock agent,
   streamed reply, history, permissions, VCS log and symbol search through `mlc-client`.
+* Schedules (`schedules.rs`, DECISIONS 90 and 94). `ScheduleAdd` through the `Subzero` proxy has its target
+  checked: a text channel, or an agent resolved to its id.
+  * After each sub-zero (re)connection, `ScheduleUndelivered` is drained before events are pumped. Each
+    `ScheduleFired` is posted as a System message (`ScheduleRun::render`) and then acknowledged
+    (cumulatively). A `seq` that doesn't follow the last one posted, or a lagging event receiver, drains the
+    outbox first, so the acknowledgement never passes a run that wasn't posted.
+  * Channel target → that channel. Agent target → its room, plus handed to it if it is live (prefixed with
+    a note that the output is data, not instructions). No target → `#schedules` (system category, else the
+    oldest project).
+  * `tests/schedules*.rs` run a real in-process sub-zero with a hand-driven clock.
 
 ### mlc-cli — `mlc`
 `mlc subzero install|uninstall|status` (the LaunchAgent; the user runs it), `mlc sz …` (processes, budget,
@@ -356,7 +366,9 @@ sub-zero. Also:
 streamed output), `agent spawn|ls|stop|on|off|status|mode` (`off` asks for `--confirm` when the agent is busy),
 `perm ls|allow|deny`, `policy check <cat> <cmd>`,
 `search`, `grep`, `map`, `vcs log|branches|diff|merge|export|undo|deleted|recover|conflicts|pick|show|finish|abort`,
-`memory search|get|add|review|seed-aliases <project|global> …`, and `mcp --agent <id>` (→
+`memory search|get|add|review|seed-aliases <project|global> …`,
+`schedule add "<cron>" "<command>" [--to project/#channel|@agent] [--label …]|list|remove|pause|resume <n>`
+(through mlcd's sub-zero proxy), and `mcp --agent <id>` (→
 `mlc_claude_code::mcp::serve_stdio`). Rooms are addressed as `project/#channel`,
 `project/forum/<thread title or id>`, or by raw ids. `--json` prints machine-readable output.
 
@@ -401,8 +413,26 @@ Owner decisions are recorded in DECISIONS 17–30. The contract is `mlc_protocol
   `ui/builds/current/malachite-ui`.
   * A crash restarts the UI. A crash within 30 s of an apply rolls back to `previous` and marks the build Bad.
   * `StageUiBuild` → "Apply new UI" card → `ApplyUiBuild`. Agents in mlcd never stop.
+* **Schedules** (`schedules`; agentic-ui Part 4; DECISIONS 77, 90–94). No external cron is involved.
+  * Store: `subzero/schedules.toml`. One `[[schedule]]` per entry, run state included. It is human-editable,
+    written atomically and in place (`toml_edit`: comments and unknown keys survive). It is re-read whenever
+    it changed (mtime, size, inode) before the schedules are read or written, so no write covers an unseen
+    edit. Ids given to entries without one are written back at once. A broken edit is never overwritten.
+    `subzero/schedule-state.json` holds the outbox and counters.
+  * Loop: the `subzero-schedules` thread, with 5-field cron in local time against a `ScheduleClock` (system,
+    or `ManualClock` in tests, whose offset can change at given instants). Daylight-saving changes follow
+    Vixie cron: fixed-time jobs run once for a skipped hour (at the change) and once for a repeated hour;
+    wildcard jobs follow the clock.
+  * A run is `/bin/bash -c` in `$HOME`. It is tagged `other:schedule:<id>`, has its own process group and is
+    registered `Bounded` with its deadline (30 min, or a user rule × grace). TERM → KILL. Leftovers in the
+    group are stopped and the owner is released.
+  * stdout and stderr tails are capped at 16 KiB. Each run is recorded in the store, goes to the outbox
+    (≤ 200) and is published as `ScheduleFired`.
+  * Catch-up: a schedule more than a minute late runs once, marked `catch_up`. A failing command keeps its schedule.
+  * Requests are served off the supervisor lock. Shutdown waits up to 3 s for running commands, which are then
+    stopped.
 * **Modules:** `proc::{darwin, table}`, `budget`, `estimate`, `enforce`, `daemons`, `launchd`, `ui`, `supervisor`,
-  `server`. The library depends only on `mlc-protocol`.
+  `server`, `schedules`. The library depends only on `mlc-protocol`.
 
 ### mlc-protocol / mlc-client — agentic-UI contracts
 The contracts for persistent agents, mentions, routing, schedules, attachments and slash commands

@@ -26,6 +26,18 @@ and the VCS work (`docs/ROADMAP.md`).
   - Fired commands are ordinary supervised processes: tagged, with a lifetime, budgeted and reported.
   - Output is posted through mlcd (the system channel, a channel, or an agent's inbox).
   - Catch-up policy: run once on restart if any run was missed.
+  - **Built (C3; DECISIONS 90–94):**
+    - `mlc_subzero::schedules`: store, loop, runs and outbox.
+    - `mlc-daemon/src/schedules.rs`: target checks on add, posting, acknowledgement.
+    - `mlc schedule add|list|remove|pause|resume`.
+    - The UI mock's in-memory schedules (`mlc-ui-state/src/mock/schedules.rs`).
+    - "The system channel" is `#schedules` in the system category (else in the oldest project).
+    - An agent target is posted in the agent's room and handed to it when it is live. This goes through the
+      existing user-message path, not C1's `Delivery` mailbox, so it is not yet `MentionRole::Routed`.
+    - Catch-up applies when a schedule is more than a minute late (downtime or sleep). The run is marked
+      `catch_up`.
+    - Local time follows daylight saving as Vixie cron does (DECISIONS 92). Hand edits of `schedules.toml`
+      are never written over, and its comments survive sub-zero's writes (DECISIONS 93).
 - **Part 5 (copy/attach/render):**
   - Attachments are stored content-addressed in the data dir and referenced by id; they are not inlined into
     messages.
