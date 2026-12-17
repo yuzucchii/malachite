@@ -262,6 +262,125 @@ fn invalidate_then_reload_prefers_server() {
     assert_eq!(s.messages(room), &[fresh]);
 }
 
+// ───────────── merges waiting for decisions ─────────────
+
+fn pending(id: &str, into: &str, from: Option<&str>, created_ms: u64) -> PendingMerge {
+    PendingMerge {
+        id: id.into(),
+        into: into.into(),
+        from: from.map(str::to_string),
+        ours: ChangesetId([1; 32]),
+        theirs: ChangesetId([2; 32]),
+        author: Author::Human,
+        message: "merge".into(),
+        created_ms,
+        files: vec![ConflictFile { path: "a.rs".into(), candidates: vec![], decision: None, question: None }],
+        combined: vec![],
+    }
+}
+
+#[test]
+fn merges_track_events_and_rooms() {
+    let Fixture { mut s, c, general, .. } = fixture();
+    let room = Room::channel(general.id);
+    let a = agent(c.id, room);
+    s.upsert_agent(a.clone());
+    assert!(!s.room_needs_attention(room));
+
+    // Pending: upserted, sorted oldest first; only merges of the agent's branch show in its room.
+    let mine = pending("m1", "main", Some("agent/a"), 20);
+    let other = pending("m2", "main", Some("agent/b"), 10);
+    s.apply(&Event::MergePending { category: c.id, merge: mine.clone() });
+    s.apply(&Event::MergePending { category: c.id, merge: other.clone() });
+    assert_eq!(s.merges_of(c.id).iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["m2", "m1"]);
+    assert_eq!(s.merges_for_room(room).iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["m1"]);
+    assert!(s.room_needs_attention(room));
+
+    // A merge into the agent's branch (its commit raced) shows there too.
+    s.apply(&Event::MergePending { category: c.id, merge: pending("m3", "agent/a", None, 30) });
+    assert_eq!(s.merges_for_room(room).len(), 2);
+
+    // Resolved: replaced in place; the same state again changes nothing.
+    let mut decided = mine.clone();
+    decided.files[0].decision = Some(ConflictDecision {
+        pick: ConflictPick::Side { side: CandidateSide::Theirs },
+        result: CandidateKind::File,
+        by: Author::Agent(a.id),
+        why: "newer".into(),
+        decided_ms: 30,
+    });
+    s.apply(&Event::MergeResolved { category: c.id, merge: decided.clone(), path: "a.rs".into() });
+    assert!(s.merge(c.id, "m1").unwrap().is_ready());
+    let rev = s.revision;
+    s.apply(&Event::MergeResolved { category: c.id, merge: decided, path: "a.rs".into() });
+    assert_eq!(s.revision, rev);
+
+    // Finished (landed or abandoned): gone.
+    s.apply(&Event::MergeFinished { category: c.id, merge: "m1".into(), into: "main".into(), landed: None });
+    s.apply(&Event::MergeFinished { category: c.id, merge: "m3".into(), into: "agent/a".into(), landed: None });
+    assert!(s.merges_for_room(room).is_empty());
+    assert!(!s.room_needs_attention(room));
+    let rev = s.revision;
+    s.apply(&Event::MergeFinished { category: c.id, merge: "nope".into(), into: "main".into(), landed: None });
+    assert_eq!(s.revision, rev);
+
+    // A full refresh replaces the list; deleting the category drops it.
+    s.set_merges(c.id, vec![mine]);
+    assert_eq!(s.merges_of(c.id).len(), 1);
+    s.apply(&Event::CategoryDeleted { id: c.id });
+    assert!(s.merges_of(c.id).is_empty());
+}
+
+/// The mock's seeded merge: decide, show the chosen version, finish.
+#[tokio::test]
+async fn mock_merge_decisions() {
+    let src = MockSource::with_options(MockOptions { word_delay: Duration::ZERO, seed_demo: true, permission_every: 0 });
+    let mut rx = src.events();
+    let mut s = StoreState::new();
+    let Response::Categories(cats) = src.call(Request::ListCategories).await.unwrap() else { panic!() };
+    let cat = cats[0].id;
+    let Response::Agents(agents) = src.call(Request::ListAgents { category: None }).await.unwrap() else { panic!() };
+    s.set_agents(None, agents.clone());
+    let Response::PendingMerges(list) = src.call(Request::PendingMerges { category: cat }).await.unwrap() else { panic!() };
+    s.set_merges(cat, list.clone());
+    let m = &list[0];
+    let quill = agents.iter().find(|a| a.spec.name == "Quill").unwrap();
+    assert_eq!(s.merges_for_room(quill.room).len(), 1);
+    assert_eq!(m.undecided().count(), 1);
+    assert!(m.files.iter().any(|f| f.question.is_some()));
+
+    // "Show code" of the proposed combined version.
+    let decided = m.files.iter().find(|f| f.is_decided()).unwrap();
+    let Response::VersionContents(v) = src
+        .call(Request::ShowVersion { category: cat, merge: m.id.clone(), path: decided.path.clone(), candidate: CandidateRef::Decided })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert!(v.text.unwrap().contains("xargs"));
+
+    // Finishing early fails; choosing the other one ("choose another") emits MergeResolved.
+    assert!(src.call(Request::FinishMerge { category: cat, merge: m.id.clone() }).await.is_err());
+    let waiting = m.undecided().next().unwrap().path.clone();
+    let theirs = m.file(&waiting).unwrap().candidate(CandidateSide::Theirs).unwrap().change.clone().unwrap();
+    let pick = ConflictChoice::Change { change: theirs.id.to_hex()[..8].to_string() };
+    src.call(Request::ResolveFile { category: cat, merge: m.id.clone(), path: waiting.clone(), pick, why: "keep Quill's".into() })
+        .await
+        .unwrap();
+    let Response::Merged { merge: None, .. } = src.call(Request::FinishMerge { category: cat, merge: m.id.clone() }).await.unwrap() else {
+        panic!()
+    };
+    let mut saw_resolved = false;
+    while let Ok(Some(sev)) = tokio::time::timeout(Duration::from_millis(100), rx.next()).await {
+        let SourceEvent::Event(ev) = sev else { continue };
+        saw_resolved |= matches!(&ev, Event::MergeResolved { path, .. } if *path == waiting);
+        s.apply(&ev);
+    }
+    assert!(saw_resolved);
+    assert!(s.merges_of(cat).is_empty(), "MergeFinished removed it");
+}
+
 /// End to end: drive the reducer with MockSource events; it must converge to the mock's history.
 #[tokio::test]
 async fn reducer_tracks_mock_stream() {
