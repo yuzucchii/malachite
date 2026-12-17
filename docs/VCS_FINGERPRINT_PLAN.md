@@ -131,6 +131,82 @@ Per file, in order:
 A merge with unresolved files is a **pending merge**: it is stored, but not on the target branch yet. No conflict
 markers are written into anyone's files. It lands once every file is resolved.
 
+### 5.1 F1 as built (`crates/mlc-vcs/src/merge.rs`, `pending.rs`)
+
+Where this differs from the sketch above, the code wins. Decisions made without the owner are marked **(decided)**.
+
+- **Tree walk.** `merge_trees` walks the base, ours and theirs trees from the project merge base. A whole subtree
+  that is unchanged on one side is taken from the other without descending. A file both sides changed goes to the
+  per-file engine (`merge_pair`). Folders recurse. The mode bit merges on its own: a side that changed it wins.
+- **Rule order.** The order is 1 (same fingerprint and kind, then `VersionCtx::merge_version`: one version with both
+  parents unless one descends from the other), **3 before 2**, then 4 and 5. Rule 3 compares versions
+  (`common_ancestor_heads == [ours]` means ours is an ancestor of theirs) and is cheaper. When it applies, rule 2
+  would pick the same side. Rule 2 compares fingerprints with the file ancestor's, so an edit and its revert count
+  as unchanged. It takes the other side's version as it is, with no new version.
+- **The file ancestor** is computed per file, from the versions' own history (§2.1), not from the project base.
+  If all ancestor heads share one fingerprint, that is the ancestor. **Two disagreeing heads** (criss-cross) get a
+  git-style *virtual ancestor*: the line merge of the two heads over their own ancestor, recursing at most
+  `MAX_VIRTUAL_DEPTH = 4` levels. If that merge is clean, rules 2 and 4 use its text. Otherwise, with three or
+  more heads, or past the depth limit, the ancestor is *unknown*: rules 2 and 4 are skipped and the file waits for
+  a decision. The ancestor candidate shown is the best real head. Unrelated histories (no common version) premerge
+  against an empty file.
+- **Premerge** (rule 4) runs only when both sides and the ancestor are text (not `is_binary`, valid UTF-8, each
+  under `MAX_DIFF_INPUT`) and `diffy` merges them cleanly. It writes a blob and a version with parents
+  `[ours, theirs]` whose change key is the merge changeset's, so `file_version_change` names the merge. Binary
+  files therefore never line-merge: one side or a decision.
+- **Modify/delete.** If the surviving side's contents equal the base's, the deletion wins. Otherwise **moves are
+  followed (decided)**: among the files the deleting side *added* since the base, the first path (in path order)
+  that is free on the surviving side and whose version descends from the base version is the move target. The
+  surviving side's edit is merged there with the same rules. With no target the file waits, with `Missing` on
+  the deleting side. Only explicit moves (or exact-content renames, §2.1) carry version ancestry, so an undeclared
+  move with edits is a modify/delete.
+- **File/folder clash:** the path waits, with candidates `File` and `Folder` (`MergeContent`). Picking the folder
+  keeps the merged folder. Picking the file replaces it, along with any decisions nested under it.
+- **No conflict markers anywhere.** `FileChangeKind::Conflicted` is no longer produced by merges.
+
+**Pending merges** are records at `<repo>/merges/<id>.merge` (rmp, `format: 1`, written atomically, and durably
+when `fsync` is on). The id is 16 hex characters of the merge's change key. A record holds `into`, `ours` (the
+target head when the merge was asked for), `theirs`, `base`, the author and message, a draft tree (ours as a
+placeholder at each waiting path), the per-file candidates (`ours`/`theirs`/`ancestor`: content as
+`File(FileMeta)`/`Missing`/`Folder`, plus the change that introduced it, from the version's change key or else
+the newest change that touched the path, which is best effort and bounded to 10 000 steps), and each file's
+resolution `{pick: Side(..) | Combined, result, by, why, time_ms}`. The record fixes the merge's header (parents
+`[ours, theirs]`, author, message, time), so versions written by premerge and by decisions carry the change key
+of the changeset that finally lands.
+
+- `Repo::merge_changeset` / `Repo::merge`: if anything waits, the outcome has `pending: Some(id)`, `head` equal to
+  the **unchanged** target head, and `conflicts` listing the waiting paths. Asking for the same merge again
+  (`into`, `theirs`) returns the same pending merge **(decided)**. The protocol shape is unchanged
+  (`Merged { head, conflicts }`). The daemon does not announce a waiting merge as `Committed`. The CLI says the
+  merge waits and exits 2.
+- `resolve_merge_file(id, path, MergeChoice::Side(side) | Contents(bytes), by, why)`: choosing a side that is a
+  file writes a version with both sides as parents (`merge_version`). Combined contents are a new blob and
+  version, with the exec bit from ours (else theirs). Resolving again replaces the pick.
+- `finish_merge(id)` refuses with `VcsError::Unresolved(paths)` while anything waits. Otherwise it writes the merge
+  changeset and CASes the target from `ours`. **If the target moved meanwhile (decided)**, the finished merge
+  changeset is merged into the new head like any other change (message "merge concurrent changes into X"), and
+  that may open a new pending merge. That replaces the old record. A crash between landing and removing the
+  record is healed on load: the record notes its landing changeset, and a record whose landing is in the
+  target's history is removed.
+- `abort_merge(id)` removes the record. The target was never touched.
+- **GC root R3b:** every record's ours, theirs, base, draft tree, landing changeset, and the blob and version of
+  each written decision (`gc/roots.rs`, via `pending::record_roots`). It is durable like R3. A record that can't
+  be read is logged and skipped. Finishing or aborting removes tree roots, so the next incremental mark may fall
+  back to a full mark. That costs performance, not correctness.
+
+**Workspaces.** `sync_from` whose merge waits returns the outcome and leaves the branch, the working copy and its
+base untouched. When the merge is finished, the working copy follows the branch on its next reconcile. A
+**commit that races a conflicting branch move (decided)** keeps its changeset (it is the merge's `theirs`, off the
+branch for now), makes it the working copy's base so the agent's files stay as written, and returns it. The
+workspace then *waits*: `commit` and `sync_from` fail with `VcsError::MergePending(id)` ("this working copy's last
+change is waiting for a merge decision") until the merge is finished or aborted. The wait is persisted in the
+workspace state file, so it survives restarts. After finishing, the working copy follows the branch. After an
+abort it follows the branch head, and the abandoned change stays readable by id (`restore`) until GC.
+
+Tests: `crates/mlc-vcs/tests/merge.rs` (each rule, criss-cross, contradicting criss-cross ancestors, moves, binary,
+modify/delete, file/folder, resolve/finish/abort, finish after the target moved, restart, GC with a pending merge,
+workspaces) and `crates/mlc-daemon/tests/merge_waits.rs`.
+
 ## 6. Who resolves: the guideline
 
 The agent doing the merge proposes a resolution for each unresolved file; a person sees it and can change it.
