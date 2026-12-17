@@ -217,6 +217,9 @@ fn node(store: &ObjectStore, id: &ObjectId) -> Result<(u64, Vec<ObjectId>)> {
 
 // ───────────────────────────── ancestry ─────────────────────────────
 
+/// `(generation, parents)` of a version (see [`node`]).
+pub(crate) type LoadNode<'a> = dyn FnMut(&ObjectId) -> Result<(u64, Vec<ObjectId>)> + 'a;
+
 /// The heads of the common ancestors of `a` and `b` (a version counts as its
 /// own ancestor): every version that is an ancestor of both and not an
 /// ancestor of another such version. Sorted best first: highest generation,
@@ -227,7 +230,7 @@ fn node(store: &ObjectStore, id: &ObjectId) -> Result<(u64, Vec<ObjectId>)> {
 /// painting A and B; a version with both is a head and poisons (STALE) its
 /// ancestors. Stops when only poisoned versions are left to visit.
 pub(crate) fn common_ancestor_heads(
-    load: &mut dyn FnMut(&ObjectId) -> Result<(u64, Vec<ObjectId>)>,
+    load: &mut LoadNode<'_>,
     a: ObjectId,
     b: ObjectId,
 ) -> Result<Vec<ObjectId>> {
@@ -292,7 +295,7 @@ pub(crate) fn common_ancestor_heads(
 
 /// Is `a` an ancestor of (or equal to) `b` along version parents?
 pub(crate) fn is_ancestor_with(
-    load: &mut dyn FnMut(&ObjectId) -> Result<(u64, Vec<ObjectId>)>,
+    load: &mut LoadNode<'_>,
     a: ObjectId,
     b: ObjectId,
 ) -> Result<bool> {
@@ -467,6 +470,55 @@ mod tests {
         // Unequal depths: 10 is reached from b only after a long chain.
         let d = Dag::new(&[(10, &[]), (11, &[10]), (12, &[11]), (13, &[12]), (14, &[13]), (20, &[10]), (21, &[20, 13])]);
         assert_eq!(d.heads(14, 21), vec![13]);
+    }
+
+    fn put_version(store: &ObjectStore, fp: ObjectId, parents: &[ObjectId], change: u8) -> ObjectId {
+        let g = parents.iter().map(|p| read_version(store, p).unwrap().generation).max().unwrap_or(0) + 1;
+        let v = FileVersion { fingerprint: fp, parents: parents.to_vec(), change: id(change), generation: g };
+        store.put(ObjectKind::FileVersion, &v.encode()).unwrap()
+    }
+
+    fn meta(store: &ObjectStore, v: ObjectId) -> FileMeta {
+        let fp = read_version(store, &v).unwrap().fingerprint;
+        FileMeta { kind: EntryKind::File, hash: fp, exec: false, version: Some(v) }
+    }
+
+    /// Mercurial's `_filecommit` rules for a file both sides of a merge touched.
+    #[test]
+    fn merge_version_prefers_a_descendant_and_records_both_parents_otherwise() {
+        let d = tempfile::tempdir().unwrap();
+        let s = ObjectStore::open(d.path()).unwrap();
+        let blob = |b: &str| s.put(ObjectKind::Blob, b.as_bytes()).unwrap();
+        let (f1, f2, f3, f4) = (blob("1"), blob("2"), blob("3"), blob("4"));
+        let v1 = put_version(&s, f1, &[], 1);
+        let v2 = put_version(&s, f2, &[v1], 2); // descends from v1
+        let v3 = put_version(&s, f3, &[v1], 3); // a sibling of v2
+        let mut w = s.writer();
+        let mut cx = VersionCtx::new(id(9), [], HashMap::new());
+        // Ours is an ancestor of theirs and the result is theirs: reuse theirs.
+        assert_eq!(cx.merge_version(&s, &mut w, "f", &meta(&s, v1), &meta(&s, v2), f2).unwrap(), Some(v2));
+        assert_eq!(cx.merge_version(&s, &mut w, "f", &meta(&s, v2), &meta(&s, v1), f2).unwrap(), Some(v2));
+        assert_eq!(cx.written, 0);
+        // ... but different contents: a new version with the descendant as only parent.
+        let n = cx.merge_version(&s, &mut w, "f", &meta(&s, v1), &meta(&s, v2), f4).unwrap().unwrap();
+        let nv = read_version(&s, &n).unwrap();
+        assert_eq!((nv.parents.as_slice(), nv.generation, nv.change), (&[v2][..], 3, id(9)));
+        // Unrelated sides (siblings): both parents, ours first, even with equal contents.
+        let m = cx.merge_version(&s, &mut w, "f", &meta(&s, v3), &meta(&s, v2), f3).unwrap().unwrap();
+        let mv = read_version(&s, &m).unwrap();
+        assert_eq!((mv.parents.as_slice(), mv.fingerprint, mv.generation), (&[v3, v2][..], f3, 3));
+        // Pre-version sides: their root versions are stored as parents.
+        let legacy = |fp| FileMeta { kind: EntryKind::File, hash: fp, exec: false, version: None };
+        let r = cx.merge_version(&s, &mut w, "g", &legacy(f1), &legacy(f2), f4).unwrap().unwrap();
+        let roots = [FileVersion::root(f1).id(), FileVersion::root(f2).id()];
+        assert_eq!(read_version(&s, &r).unwrap().parents, roots);
+        drop(w);
+        assert!(roots.iter().all(|r| s.contains(r)));
+        // The same contents on both pre-version sides: one root, nothing new.
+        let mut w = s.writer();
+        assert_eq!(cx.merge_version(&s, &mut w, "h", &legacy(f1), &legacy(f1), f1).unwrap(), None);
+        let paths: Vec<&str> = cx.assigned.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, ["f", "f", "f", "f", "g", "h"]);
     }
 
     #[test]

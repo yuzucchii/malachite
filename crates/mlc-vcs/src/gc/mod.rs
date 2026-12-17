@@ -1322,6 +1322,44 @@ mod tests {
         }
     }
 
+    /// Sidecars written before file versions (`MLCEDG01`) may lack the
+    /// version edges of trees: they are never read, only rebuilt. The test
+    /// gives them a valid checksum, so only the format version rejects them.
+    #[test]
+    fn v1_sidecars_are_rebuilt_not_read() {
+        let d = tempfile::tempdir().unwrap();
+        let (repo, _x, _t) = setup(d.path());
+        for i in 0..5 {
+            commit(&repo, "main", &format!("d{i}/f.txt"), &format!("v{i}"));
+        }
+        let repo = reopen(repo);
+        repo.gc(&full_sweep()).unwrap();
+        let want = oracle(&repo);
+        let files: Vec<PathBuf> =
+            std::fs::read_dir(edges::dir(repo.store().dir())).unwrap().map(|e| e.unwrap().path()).collect();
+        assert!(!files.is_empty());
+        for f in &files {
+            let mut b = std::fs::read(f).unwrap();
+            assert_eq!(&b[..8], b"MLCEDG02");
+            b[..8].copy_from_slice(b"MLCEDG01");
+            let end = b.len() - 32;
+            let sum = blake3::hash(&b[..end]);
+            b[end..].copy_from_slice(sum.as_bytes());
+            std::fs::write(f, &b).unwrap();
+        }
+        assert_eq!(candidates(&repo, &full_dry()), want);
+        let (_, decoded, via) = last_mark(&repo);
+        assert!(decoded > 0 && via == 0, "v1 sidecars are not used: {decoded} decoded, {via} via sidecars");
+        repo.gc(&full_sweep()).unwrap();
+        assert_eq!(last_mark(&repo).1, 0, "rebuilt before the mark");
+        for f in &files {
+            assert_eq!(&std::fs::read(f).unwrap()[..8], b"MLCEDG02", "rewritten in the current format");
+        }
+        assert_eq!(candidates(&repo, &GcOptions::default()), oracle(&repo));
+        let f = repo.fsck().unwrap();
+        assert!(f.missing.is_empty() && f.corrupt.is_empty(), "{f:?}");
+    }
+
     #[test]
     fn incremental_mark_follows_the_roots() {
         use MarkMode::*;
