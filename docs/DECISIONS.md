@@ -170,7 +170,8 @@ The owner was away while these were made. Each entry gives the decision and the 
     UI's `MemorySearch` and an agent's `memory_search` must give the same answer, and `main` is what everyone
     shares. Agent writes still pin the versions on the agent's branch, which is what the agent looked at. So a
     record about unmerged work reads as stale until the change lands on `main`, then turns fresh. If the
-    branch never lands, the record stays stale, which is true.
+    branch never lands, the record stays stale, which is true. (Superseded by 59: a record on a change not yet on
+    `main` is not stale.)
 54. **The unindexed tier holds references, not text**, replacing the 100k-char body of 50. An unindexed record is
     a title, an optional short note (the same 2000-char limit as everywhere) and the ids of existing room messages.
     - The messages must be in the writer's project.
@@ -189,3 +190,35 @@ The owner was away while these were made. Each entry gives the decision and the 
     as an alias of `get`.
 58. **`memory_messages` lives in the existing migration 2**, not a new migration 3. The memory schema has not
     shipped: only this branch and its test data dirs have ever run it.
+
+### Memory review fixes (taken without the owner, 2026-12-17; docs/specs/memory-retrieval.md)
+59. **A record written on a change not yet on `main` is not stale**, replacing the last two sentences of 53. The
+    spec defines stale as "the pinned version is older than the current one". A pin on an agent's unmerged change
+    is newer than `main`, not older. So staleness is checked only when the record's change is in `main`'s history
+    (`PinResolver::includes`, a history walk once per change per call). An agent's fresh record is no longer
+    flagged the moment it is written. A record about work that never lands is never flagged; the review queue is
+    where it gets rejected.
+60. **Another project's unreviewed global records are hidden.** A global record an agent writes is shown to its own
+    project, to the global-only view people use, and in the review queue. Every other project's search and
+    `memory_get` skip it until a person accepts it. Otherwise one project's agent could put unreviewed text in front
+    of every other project's agents. The origin is the project of the record's session room. Global records link
+    only to global records, for agents as for people, so they carry no project ids. Agents cannot write unindexed
+    global records: their messages would be unreadable everywhere else.
+61. **A repeat that went stale is sent again.** The session remembers which pinned paths were flagged when a record
+    was sent. If a record now reads stale for a path it was not flagged for, it is returned in full with the flag
+    and takes a cap slot, instead of being listed as a bare id. Records an agent wrote or fetched count as sent
+    unflagged. `already_seen` is capped at the group's hit limit, and `already_seen_omitted` counts the rest
+    (an additive protocol field).
+62. **An agent's session is held for the whole search.** Parallel `memory_search` calls by one agent (Claude Code
+    makes parallel tool calls) take turns on a per-agent async lock. Before this, each call started from a copy of
+    the session, and both sent every record in full.
+63. **Graph signals are capped at half the lexical weight.** The defaults are proximity 0.2, ancestry 0.15, recency
+    0.1 and fan 0.05 (they were 0.5, 0.3, 0.15 and 0.15, which added up to more than the lexical weight). A direct
+    ancestor that matches every query word still beats a stronger match elsewhere by a bounded margin, as the spec's
+    ranking test asks. A weak match (letters spread out, body only) no longer does.
+64. **Queries are matched lowercase, without edge punctuation.** The matcher's smart case made one capital letter
+    case-sensitive, and `mode?` needed a `?`. Memory queries are cleaned first (code search keeps smart case).
+    Words of one character don't count toward the 3-character minimum, so `a b o t` gets the "too short" hint.
+65. **Unindexed records take part in the graph.** mlcd loads every tier of the scope. Only searchable records are
+    matched, but an unindexed `current` record keeps distance, ancestry and fan, and links through unindexed
+    records still connect.

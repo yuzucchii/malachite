@@ -226,10 +226,13 @@ Design goals: millions of small concurrent changes, crash isolation, and cheap p
 Spec and current mapping: `docs/specs/memory-retrieval.md`.
 * `search(cfg, source, pins, req, session)` is pure. `MemorySource` loads the scope's records (one project plus
   the global tier) once per call, and only after the queries are checked. `PinResolver` gives the current version
-  of a pinned path, and is asked only for returned hits. Nothing is indexed or pre-scanned.
+  of a pinned path (and whether a record's change is in that history), and is asked only for returned hits and
+  for matches the session already received. Nothing is indexed or pre-scanned.
 * It scores with `mlc_index::FuzzyMatcher` over title, tags and body, then ranks by a weighted sum of lexical
   score, graph proximity to the current record, recency, fan and ancestry. The weights are constants at the top of
-  `retrieval.rs`, overridable in `$MLC_HOME/memory/weights.toml`. A missing signal counts as neutral.
+  `retrieval.rs`, overridable in `$MLC_HOME/memory/weights.toml`. A missing signal counts as neutral. The
+  non-lexical weights add up to half the lexical one. Queries are lowercased and stripped of edge punctuation
+  before matching. Unindexed records take part in the graph but are never matched.
 * Each query returns at most 10 hits, each with a bounded snippet, provenance and a stale flag. It also returns
   batches, the alias map (`aliases.toml`, applied before scoring), session dedupe, hints for short or empty
   queries, and low-confidence near-misses.
@@ -237,8 +240,10 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
 * `check_write` bounds the record sizes and requires unindexed records to point at room messages. The records
   themselves live in `mlc-store` (`memory_records`, `memory_pins`, `memory_edges`, `memory_messages`).
 * mlcd (`crates/mlc-daemon/src/memory.rs`) serves `MemorySearch` and the agents' `memory_search` tool through
-  one function: same records, same ranking, same staleness (pins against each project's `main`). Only the
-  session differs: an agent's lasts while it runs, a person's is the one call.
+  one function: same records, same ranking, same staleness (pins against each project's `main`; a record written
+  on a change not yet on `main` is not stale). Only the session differs: an agent's lasts while it runs and is
+  held for the whole of each search; a person's is the one call. Another project's unreviewed global records are
+  not shown to a project.
 
 ### mlc-agent — agent runtime
 * Defines `AgentEnv` (async trait, implemented by the daemon). It covers: emitting `Event`s and
