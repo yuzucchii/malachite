@@ -8,10 +8,13 @@ use parking_lot::Mutex;
 use serde_json::json;
 use std::path::PathBuf;
 
+/// `memory_search` arguments as received.
+type SearchCall = (Vec<String>, u32, Option<MemoryId>);
+
 #[derive(Default)]
 struct MemEnv {
     enabled: bool,
-    searches: Mutex<Vec<(Vec<String>, u32, Option<MemoryId>)>>,
+    searches: Mutex<Vec<SearchCall>>,
     writes: Mutex<Vec<NewMemory>>,
     result: Mutex<MemorySearchResult>,
     record: Mutex<Option<MemoryRecord>>,

@@ -53,7 +53,7 @@ fn migrates_a_version_1_database() {
     }
     let store = Store::open(&p).unwrap();
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-    assert!(SCHEMA_VERSION >= 2);
+    const { assert!(SCHEMA_VERSION >= 2) };
     assert_eq!(store.get_category(cat).unwrap().unwrap().name, "old", "existing data survives");
     let r = record(Some(cat), "after migration", 5);
     store.insert_memory(&r).unwrap();

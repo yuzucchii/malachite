@@ -484,10 +484,10 @@ fn snippet(m: &mut FuzzyMatcher, q: &FuzzyQuery, body: &str) -> String {
     let first = m.first_match(q, &flat).unwrap_or(0);
     let mut start = first.saturating_sub(SNIPPET_LEAD).min(chars.len() - SNIPPET_CHARS);
     // Start at a word boundary when one is near.
-    if start > 0 {
-        if let Some(sp) = chars[start..(start + 15).min(first.max(start))].iter().position(|c| *c == ' ') {
-            start += sp + 1;
-        }
+    if start > 0
+        && let Some(sp) = chars[start..(start + 15).min(first.max(start))].iter().position(|c| *c == ' ')
+    {
+        start += sp + 1;
     }
     let end = (start + SNIPPET_CHARS).min(chars.len());
     let mut s = String::new();

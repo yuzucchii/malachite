@@ -121,7 +121,7 @@ pub fn propose(decision_titles: &[String], change_messages: &[String], existing:
                     break;
                 }
                 let abbr: String = run.iter().filter_map(|w| w.chars().next()).collect();
-                if abbr.chars().count() < 2 || !tokens.contains(&abbr) || run.iter().any(|w| *w == abbr) {
+                if abbr.chars().count() < 2 || !tokens.contains(&abbr) || run.contains(&abbr) {
                     continue;
                 }
                 let phrase = run.join(" ");
