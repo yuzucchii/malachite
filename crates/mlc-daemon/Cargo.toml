@@ -32,6 +32,7 @@ tracing-subscriber.workspace = true
 anyhow.workspace = true
 parking_lot.workspace = true
 clap.workspace = true
+blake3.workspace = true
 
 [dev-dependencies]
 mlc-client.workspace = true

@@ -302,8 +302,8 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         Request::AgentOn { .. } | Request::AgentOff { .. } | Request::AgentStatus { .. } | Request::PostMessage { .. } => {
             return Err(RpcError::bad_request("not available yet"));
         }
-        // C4: attachments.
-        Request::AddAttachment { .. } | Request::ReadAttachment { .. } => return Err(RpcError::bad_request("not available yet")),
+        // C4: attachments (crate::attachments).
+        req @ (Request::AddAttachment { .. } | Request::ReadAttachment { .. }) => return crate::attachments::handle(core, req).await,
     })
 }
 
