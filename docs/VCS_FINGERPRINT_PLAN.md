@@ -1,7 +1,9 @@
 # Fingerprints, the depot, and simple conflict resolution
 
-Status: **plan** (owner decisions 2026-12-17). Builds on `docs/VCS_GC_PLAN.md`. Its §0 constraints apply
-here too: people touch only porcelain, and storage words never reach them.
+Status: **F0–F3 implemented** (branch `feat/fingerprints`; as built in §2.1, §4.1, §5.1 and §6.1, review
+follow-ups in §5.2). F4 (the depot process) and F5 (CI) are still a plan. Owner decisions 2026-12-17. Builds on
+`docs/VCS_GC_PLAN.md`. Its §0 constraints apply here too: people touch only porcelain, and storage words never
+reach them.
 
 ## 0. Principles
 
@@ -227,7 +229,8 @@ Where this differs from the sketch above, the code wins. Decisions made without 
   `MAX_VIRTUAL_DEPTH = 4` levels. If that merge is clean, rules 2 and 4 use its text. Otherwise, with three or
   more heads, or past the depth limit, the ancestor is *unknown*: rules 2 and 4 are skipped and the file waits for
   a decision. The ancestor candidate shown is the best real head. Unrelated histories (no common version) premerge
-  against an empty file.
+  against an empty file, except when one side was last written before file versions existed (its history is
+  missing, not unrelated): then the project base's file is the ancestor (§5.2).
 - **Premerge** (rule 4) runs only when both sides and the ancestor are text (not `is_binary`, valid UTF-8, each
   under `MAX_DIFF_INPUT`) and `diffy` merges them cleanly. It writes a blob and a version with parents
   `[ours, theirs]` whose change key is the merge changeset's, so `file_version_change` names the merge. Binary
@@ -235,7 +238,9 @@ Where this differs from the sketch above, the code wins. Decisions made without 
 - **Modify/delete.** If the surviving side's contents equal the base's, the deletion wins. Otherwise **moves are
   followed (decided)**: among the files the deleting side *added* since the base, the first path (in path order)
   that is free on the surviving side and whose version descends from the base version is the move target. The
-  surviving side's edit is merged there with the same rules. With no target the file waits, with `Missing` on
+  surviving side's edit is merged there with the same rules. Versions carry no path, so if the deleting side
+  removed several files sharing the base's version (the same contents written by one change, or pre-version
+  files), the move is ambiguous and is not followed (§5.2). With no target the file waits, with `Missing` on
   the deleting side. Only explicit moves (or exact-content renames, §2.1) carry version ancestry, so an undeclared
   move with edits is a modify/delete.
 - **File/folder clash:** the path waits, with candidates `File` and `Folder` (`MergeContent`). Picking the folder
@@ -254,7 +259,8 @@ of the changeset that finally lands.
 
 - `Repo::merge_changeset` / `Repo::merge`: if anything waits, the outcome has `pending: Some(id)`, `head` equal to
   the **unchanged** target head, and `conflicts` listing the waiting paths. Asking for the same merge again
-  (`into`, `theirs`) returns the same pending merge **(decided)**. The protocol shape is unchanged
+  (`into`, `theirs`) returns the same pending merge **(decided)**. Merging the same branch (`from`) into the same
+  target again, after either moved, **replaces** the waiting merge (§5.2). The protocol shape is unchanged
   (`Merged { head, conflicts }`). The daemon does not announce a waiting merge as `Committed`. The CLI says the
   merge waits and exits 2.
 - `resolve_merge_file(id, path, MergeChoice::Side(side) | Contents(bytes), by, why)`: choosing a side that is a
@@ -263,13 +269,17 @@ of the changeset that finally lands.
 - `finish_merge(id)` refuses with `VcsError::Unresolved(paths)` while anything waits. Otherwise it writes the merge
   changeset and CASes the target from `ours`. **If the target moved meanwhile (decided)**, the finished merge
   changeset is merged into the new head like any other change (message "merge concurrent changes into X"), and
-  that may open a new pending merge. That replaces the old record. A crash between landing and removing the
+  that may open a new pending merge. That replaces the old record. If the target moved to something that does
+  not contain `ours` (an undo or reset), the merge is redone from `theirs` against the new head instead (§5.2).
+  The finish holds the merges lock throughout, so a decision taken meanwhile is never lost. A crash between landing and removing the
   record is healed on load: the record notes its landing changeset, and a record whose landing is in the
   target's history is removed.
 - `abort_merge(id)` removes the record. The target was never touched.
 - **GC root R3b:** every record's ours, theirs, base, draft tree, landing changeset, and the blob and version of
-  each written decision (`gc/roots.rs`, via `pending::record_roots`). It is durable like R3. A record that can't
-  be read is logged and skipped. Finishing or aborting removes tree roots, so the next incremental mark may fall
+  each written decision (`gc/roots.rs`, via `pending::record_roots`). It is durable like R3. A record's roots are
+  logged in the GC barrier before and after it is written, like a published head, so a cycle that read the
+  records before the new one existed still keeps what only it references (§5.2). A record that can't be read is
+  logged and skipped. A record whose target branch no longer exists is dropped on load. Finishing or aborting removes tree roots, so the next incremental mark may fall
   back to a full mark. That costs performance, not correctness.
 
 **Workspaces.** `sync_from` whose merge waits returns the outcome and leaves the branch, the working copy and its
@@ -278,12 +288,52 @@ base untouched. When the merge is finished, the working copy follows the branch 
 branch for now), makes it the working copy's base so the agent's files stay as written, and returns it. The
 workspace then *waits*: `commit` and `sync_from` fail with `VcsError::MergePending(id)` ("this working copy's last
 change is waiting for a merge decision") until the merge is finished or aborted. The wait is persisted in the
-workspace state file, so it survives restarts. After finishing, the working copy follows the branch. After an
-abort it follows the branch head, and the abandoned change stays readable by id (`restore`) until GC.
+workspace state file, so it survives restarts. After finishing, the working copy follows the branch. If the
+finish opened a new pending merge that holds the commit, the workspace waits on that one. After an abort the
+workspace **steps back to the commit's parent (decided, §5.2)**: nothing on disk moves, the commit's changes (and
+edits made while waiting) are uncommitted edits again, and the next commit is merged with the branch like any
+raced commit. The abandoned commit stays a root of the workspace (state file `abandoned`, GC R3) until then.
 
 Tests: `crates/mlc-vcs/tests/merge.rs` (each rule, criss-cross, contradicting criss-cross ancestors, moves, binary,
 modify/delete, file/folder, resolve/finish/abort, finish after the target moved, restart, GC with a pending merge,
-workspaces) and `crates/mlc-daemon/tests/merge_waits.rs`.
+workspaces), `crates/mlc-vcs/tests/merge_followups.rs` (§5.2) and `crates/mlc-daemon/tests/merge_waits.rs`.
+
+### 5.2 Review follow-ups
+
+A review of F0–F3 found these; each has a regression test that fails without its fix
+(`crates/mlc-vcs/tests/merge_followups.rs` unless noted).
+
+- **An abandoned raced commit lost the agent's work.** The workspace followed the branch head and dropped the
+  commit's files. Now it steps back to the commit's parent and keeps everything as uncommitted edits (see
+  Workspaces above). An earlier fix that kept the agent's files on top of the head was replaced: the agent's next
+  (end-of-turn) commit would have silently overwritten the branch's version of any file both had changed. Now
+  that file waits for a decision again. mlcd tells the agent (`merge_decisions.rs`).
+- **A decision taken during a finish could be lost.** The finish released the merges lock before merging into a
+  moved target. The lock is now a `ReentrantMutex`, held for the whole finish (the nested merge may replace the
+  record).
+- **Finishing after the target was undone resurrected the undone change.** A target that no longer contains `ours`
+  made the finish fast-forward over it. Now the merge is redone from `theirs` against the new head
+  (`redo_merge`), keeping the decisions whose candidates did not change.
+- **A second pending merge for the same branch pair.** Merging a branch again after it (or the target) moved
+  opened a second record next to the first. Now the new merge replaces the waiting ones with the same
+  `into`/`from`, and a decision (or question) carries over when the file's candidates are the same contents
+  (an ancestor pick also needs the same ancestor). `MergeOutcome.replaced` lists the merges it replaced. mlcd
+  announces each as `MergeFinished` with nothing landed, so the card goes away.
+- **A workspace waiting on a merge that was replaced** was released as if the merge had been abandoned. Now it
+  waits on the pending merge that holds its commit (`pending_merge_holding`).
+- **Deleting a branch left merges waiting to land on it.** `delete_branch` now drops them, and a record whose
+  target is gone is dropped on load.
+- **Pre-version files merged against an empty ancestor.** A file last written before F0 has no version history,
+  so every edit on both sides conflicted. Now such a file premerges against the project base's file.
+- **A version shared by several removed files** was followed as a move to an arbitrary one of them. Now an
+  ambiguous move is not followed and the file waits as modify/delete. The version identity still carries no path
+  (no format change).
+- **GC could collect a waiting merge's draft tree.** A pending merge record published new roots without logging
+  them in the GC barrier. A draft tree written two or more cycles earlier, whose write ticket was gone before the
+  cycle finalized, was condemned. This surfaced as a flaky `gc::sweep::tests::seeded_sweeps_racing_writers`.
+  Records now log their roots like heads (`pending::tests::a_record_written_during_a_cycle_keeps_its_draft`).
+- **A combined version for a merge into another branch** was written at the file's own path in the agent's
+  workspace, so the end-of-turn commit put it on the agent's own branch. See §6.1.
 
 ## 6. Who resolves: the guideline
 
@@ -325,7 +375,9 @@ never as contents. **ShowVersion is the only request that carries contents (deci
 `MAX_VERSION_TEXT` (1 MiB, then `truncated`), and `text: None` for binary files. `Merged` gained an optional
 `merge` naming the waiting merge. This updates §5.1, where the shape was unchanged. Events: `MergePending` (a
 merge started waiting, or a question was asked), `MergeResolved` (one decision), and `MergeFinished` (landed
-with `landed: Some(changeset)`, also announced as `Committed`, or abandoned with `None`). Human-facing errors
+with `landed: Some(changeset)`, also announced as `Committed`, or abandoned or replaced by a newer merge, with
+`None`). When a person abandons the merge of an agent's raced commit, the agent is told that its changes are
+uncommitted edits again, and which files will wait again on its next commit. Human-facing errors
 say "a merge `id` waiting for decisions" and never use storage words.
 
 **Who merges (decided):**
@@ -345,6 +397,9 @@ say "a merge `id` waiting for decisions" and never use storage words.
 `resolve_conflict` (`pick`: target / incoming / ancestor / a change id / `combined`, plus `why`),
 `ask_about_conflict` and `finish_merge`. **A combined version is written with the normal edit tools (decided)**
 into the conflicted path in the agent's workspace, or `combined_from`. `resolve_conflict` then reads it back.
+For a merge into another branch (e.g. `main`), the conflicted path itself is refused. The combined version goes
+in a scratch file (`combined_from`), which is removed once decided, and the agent's own copy stays as it is. The
+merge does not land on the agent's branch, so the version must not be committed there.
 That path is checked to be inside the workspace and not secret, so it stays sandboxed. A commit refused because
 the workspace waits now points at these tools. The guideline is `prompt::MERGE_GUIDELINE`. It is in every agent
 prompt (harness and external) and in the notice.
@@ -381,10 +436,10 @@ cloned and nothing unchanged is transferred.
 
 | M | Scope |
 |---|---|
-| F0 | File versions with parents (format, migration, GC edges); per-file ancestor; tests on criss-cross histories |
-| F1 | Merge engine §5 with pending merges and resolve state, in-process; premerge; replaces conflict markers |
-| F2 | Guideline §6 in the agent prompt and tools; porcelain requests and CLI; UI merge card |
-| F3 | Shared fingerprint cache and per-file `clonefile` working copies (§4); remove `checkouts/` (built, §4.1) |
+| F0 (built) | File versions with parents (format, migration, GC edges); per-file ancestor; tests on criss-cross histories |
+| F1 (built) | Merge engine §5 with pending merges and resolve state, in-process; premerge; replaces conflict markers |
+| F2 (built) | Guideline §6 in the agent prompt and tools; porcelain requests and CLI; UI merge card |
+| F3 (built) | Shared fingerprint cache and per-file `clonefile` working copies (§4); remove `checkouts/` (§4.1) |
 | F4 | `mlc-depot` process: move store, refs, op log, GC and the map behind its socket; mlcd becomes a client; sub-zero daemon script |
 | F5 | `Missing` for CI; a `mlc-depot` client library for runners |
 
