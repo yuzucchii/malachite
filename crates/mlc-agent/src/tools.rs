@@ -13,14 +13,14 @@ use std::time::Duration;
 /// Every tool name, in a stable order.
 pub const ALL_TOOLS: &[&str] = &[
     "read_file", "write_file", "edit_file", "delete_file", "list_dir", "bash", "search_symbols", "grep", "repo_map",
-    "outline", "list_channels", "read_channel", "post_message", "commit", "vcs_status", "vcs_diff",
+    "outline", "list_channels", "read_channel", "post_message", "commit", "vcs_status", "vcs_diff", "stage_ui_build",
 ];
 
 /// Tools offered to external agents (Claude Code has its own file/shell tools,
 /// but `rm` is locked so `delete_file` is included).
 pub const EXTERNAL_TOOLS: &[&str] = &[
     "delete_file", "search_symbols", "grep", "repo_map", "outline", "list_channels", "read_channel", "post_message",
-    "commit", "vcs_status", "vcs_diff",
+    "commit", "vcs_status", "vcs_diff", "stage_ui_build",
 ];
 
 /// Max characters of a single tool result fed back to the model.
@@ -123,6 +123,12 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
         def("vcs_diff",
             "Show the unified diff of uncommitted changes, optionally for a single path.",
             obj(json!({ "path": {"type": "string"} }), &[])),
+        def("stage_ui_build",
+            "Hand a freshly built Malachite desktop UI binary (`malachite-ui`) to the human as a candidate build. Only for changes to Malachite's own UI: build it in your workspace, run the UI tests, then call this. The human sees an \"Apply new UI\" card and decides; nothing goes live without that click. Never launch, install or apply a UI build yourself.",
+            obj(json!({
+                "binary": {"type": "string", "description": "Path of the built binary: relative to your workspace root, or absolute inside your workspace or its cargo target dir ($CARGO_TARGET_DIR)."},
+                "note": {"type": "string", "description": "One or two lines for the human: what changed and how you tested it."}
+            }), &["binary"])),
     ];
     if for_external {
         all.into_iter().filter(|d| EXTERNAL_TOOLS.contains(&d.name.as_str())).collect()
@@ -201,6 +207,7 @@ pub(crate) async fn run_tool(
         "commit" => commit(env, ctx, &input).await,
         "vcs_status" => vcs_status(env, ctx).await,
         "vcs_diff" => vcs_diff(env, ctx, &input).await,
+        "stage_ui_build" => stage_ui_build(env, ctx, &input, ui).await,
         other => Err(format!("unknown tool `{other}`. Available: {}", ALL_TOOLS.join(", "))),
     };
     match r {
@@ -734,6 +741,30 @@ async fn vcs_diff(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult 
     Ok(ok(out))
 }
 
+// ──────────────────────────────── Malachite UI ───────────────────────────────
+
+async fn stage_ui_build(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: Option<&mut dyn PermissionUi>) -> TResult {
+    let binary = s_arg(input, "binary")?.trim();
+    if binary.is_empty() { return Err("`binary` is empty: pass the path of the built UI binary".into()); }
+    let r = resolve_path(&ctx.workdir, binary)?;
+    if is_secret_path(&r.abs) { return Err(format!("{} is not allowed (credential location)", r.abs.display())); }
+    if ctx.mode == PermissionMode::ReadOnly {
+        authorize(
+            env,
+            ctx,
+            PolicyDecision::Ask { reason: "agent is in read-only mode".into(), signature: "stage_ui_build".into() },
+            PermissionSubject::Tool { name: "stage_ui_build".into(), input: input.clone() },
+            ui,
+        )
+        .await?;
+    }
+    let build = env.stage_ui_build(ctx, &r.abs, opt_s(input, "note")).await.map_err(|e| format!("{e:#}"))?;
+    Ok(ok(format!(
+        "Staged UI build {} as a candidate. The human now sees an \"Apply new UI\" card and decides when to switch; do not try to apply, launch or install it yourself. If the new UI crashes within 30 s of being applied, sub-zero rolls back to the previous build.",
+        build.id
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -763,6 +794,85 @@ mod tests {
         for d in all {
             assert_eq!(d.input_schema["type"], "object");
         }
+    }
+
+    #[test]
+    fn stage_ui_build_is_offered_to_every_agent() {
+        assert!(tool_defs(false).iter().any(|d| d.name == "stage_ui_build"));
+        let ext = tool_defs(true);
+        let d = ext.iter().find(|d| d.name == "stage_ui_build").expect("external agents get it over MCP");
+        assert_eq!(d.input_schema["required"], json!(["binary"]));
+    }
+
+    /// Minimal env recording `stage_ui_build` calls.
+    struct StageEnv {
+        staged: parking_lot::Mutex<Vec<(PathBuf, Option<String>)>>,
+        supported: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl AgentEnv for StageEnv {
+        fn emit(&self, _: Event) {}
+        async fn history(&self, _: &AgentCtx, _: Room, _: u32) -> anyhow::Result<Vec<Message>> { Ok(vec![]) }
+        async fn check_command(&self, _: &AgentCtx, _: &str) -> PolicyDecision { PolicyDecision::Allow }
+        async fn request_permission(&self, _: PermissionRequest) -> PermissionResolution { PermissionResolution::Denied { reason: None } }
+        async fn exec(&self, _: &AgentCtx, _: ExecRequest) -> anyhow::Result<crate::env::ExecOutput> { unreachable!() }
+        async fn search_symbols(&self, _: &AgentCtx, _: &str, _: u32) -> anyhow::Result<Vec<mlc_protocol::SymbolHit>> { Ok(vec![]) }
+        async fn grep(&self, _: &AgentCtx, _: &str, _: u32) -> anyhow::Result<Vec<mlc_protocol::GrepHit>> { Ok(vec![]) }
+        async fn repo_map(&self, _: &AgentCtx, _: u32, _: Option<&str>) -> anyhow::Result<(String, u32)> { Ok((String::new(), 0)) }
+        async fn outline(&self, _: &AgentCtx, _: &str) -> anyhow::Result<Vec<mlc_protocol::SymbolHit>> { Ok(vec![]) }
+        async fn list_channels(&self, _: &AgentCtx) -> anyhow::Result<Vec<crate::env::ChannelListing>> { Ok(vec![]) }
+        async fn post_message(&self, _: &AgentCtx, _: Room, _: &str) -> anyhow::Result<Message> { unreachable!() }
+        async fn vcs_status(&self, _: &AgentCtx) -> anyhow::Result<Vec<mlc_protocol::FileChange>> { Ok(vec![]) }
+        async fn vcs_diff(&self, _: &AgentCtx, _: Option<&str>) -> anyhow::Result<Vec<mlc_protocol::FileChange>> { Ok(vec![]) }
+        async fn commit(&self, _: &AgentCtx, _: &str) -> anyhow::Result<Option<ChangesetInfo>> { Ok(None) }
+        async fn delete_file(&self, _: &AgentCtx, _: &str) -> anyhow::Result<()> { Ok(()) }
+        async fn stage_ui_build(&self, ctx: &AgentCtx, binary: &Path, note: Option<&str>) -> anyhow::Result<mlc_protocol::subzero::UiBuild> {
+            if !self.supported {
+                anyhow::bail!("no sub-zero");
+            }
+            self.staged.lock().push((binary.to_path_buf(), note.map(str::to_string)));
+            Ok(mlc_protocol::subzero::UiBuild {
+                id: "b42".into(),
+                path: binary.to_path_buf(),
+                created_ms: 0,
+                status: mlc_protocol::subzero::UiBuildStatus::Candidate,
+                current: false,
+                previous: false,
+                note: Some(format!("{}: {}", ctx.name, note.unwrap_or(""))),
+            })
+        }
+    }
+
+    fn test_ctx(mode: PermissionMode) -> AgentCtx {
+        AgentCtx {
+            agent: mlc_protocol::AgentId::new(),
+            name: "ui".into(),
+            category: mlc_protocol::CategoryId::new(),
+            room: Room::channel(ChannelId::new()),
+            branch: "agent/ui".into(),
+            workdir: PathBuf::from("/w/agent"),
+            mode,
+        }
+    }
+
+    #[tokio::test]
+    async fn stage_ui_build_resolves_the_binary_and_reports_the_build() {
+        let env = StageEnv { staged: Default::default(), supported: true };
+        let ctx = test_ctx(PermissionMode::WorkspaceWrite);
+        let out = invoke_tool(&env, &ctx, "stage_ui_build", json!({"binary": "target/release/malachite-ui", "note": "new sidebar"})).await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(out.output.contains("b42") && out.output.contains("Apply new UI"), "{}", out.output);
+        assert_eq!(*env.staged.lock(), vec![(PathBuf::from("/w/agent/target/release/malachite-ui"), Some("new sidebar".to_string()))]);
+
+        // missing argument, unsupported env, read-only mode denied by the human
+        assert!(invoke_tool(&env, &ctx, "stage_ui_build", json!({})).await.is_error);
+        let ro = invoke_tool(&env, &test_ctx(PermissionMode::ReadOnly), "stage_ui_build", json!({"binary": "x"})).await;
+        assert!(ro.is_error && ro.output.contains("denied"), "{}", ro.output);
+        assert_eq!(env.staged.lock().len(), 1);
+        let none = StageEnv { staged: Default::default(), supported: false };
+        let out = invoke_tool(&none, &ctx, "stage_ui_build", json!({"binary": "x"})).await;
+        assert!(out.is_error && out.output.contains("no sub-zero"), "{}", out.output);
     }
 
     #[test]

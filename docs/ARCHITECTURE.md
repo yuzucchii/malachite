@@ -186,6 +186,9 @@ Design goals: millions of small concurrent changes, crash isolation, and cheap p
 * **Branches & op log:** `refs.json` is replaced atomically (write tmp + rename). An append-only
   `oplog` records every head move `{op, branch, old, new, time, description}`, which gives undo
   and crash recovery. Branch moves use compare-and-swap per branch, so different branches never block each other.
+  Deleted branches keep their changesets until op-log retention expires (30 days, with a floor of the last 50
+  entries per live branch); compaction then replaces the dropped entries with a leading `snapshot` record, and
+  `undo` stops there.
 * **Actors (Erlang-style):** `Repo::workspace(branch, workdir) -> WorkspaceHandle`. The handle spawns a
   `BranchActor` (tokio task + mpsc mailbox) that owns the working copy and its dirstate
   (`path → (mtime, size, ino, hash)`). Messages: `status`, `diff`, `commit`, `delete_file`,

@@ -1,102 +1,36 @@
-//! `malachite` — the GPUI desktop client.
+//! `malachite` — launcher for the desktop client.
 //!
 //! ```text
 //! malachite [--mock] [--socket PATH] [--no-autostart]
 //! ```
-//! `--mock` (or `MLC_UI_MOCK=1`) runs on in-memory demo data; otherwise the app
-//! talks to `mlcd` over its Unix socket (`MLC_SOCKET` / `--socket`), starting
-//! the daemon if nothing is listening.
+//! The UI itself is `malachite-ui`, owned by sub-zero (versioned builds, hot
+//! swap, rollback on a crash). This launcher connects to sub-zero, sends
+//! `SzRequest::LaunchUi { args }` (start, or no-op if the UI is already
+//! running) and exits. Without sub-zero, Malachite refuses to run: the error
+//! explains how to install it (`mlc subzero install`).
+//!
+//! `--mock` (or `MLC_UI_MOCK=1`) is a development convenience: the UI runs
+//! right here, in-process, on in-memory demo data, without sub-zero. (It runs
+//! the same code as `malachite-ui`, so `cargo run --bin malachite -- --mock`
+//! never starts a stale or missing sibling binary.)
 
-use std::path::PathBuf;
-use std::sync::Arc;
+#[path = "bin/malachite-ui/gui.rs"]
+mod gui;
 
-use gpui::{App, TaskExt as _};
-use mlc_ui_state::{DaemonOptions, DaemonSource, DataSource, MockSource};
+use mlc_client::subzero::SzClient;
+use mlc_protocol::subzero::SzRequest;
+use std::time::Duration;
 
-const USAGE: &str = "\
-malachite — multi-agent coding harness (desktop client)
-
-USAGE:
-    malachite [OPTIONS]
-
-OPTIONS:
-    --mock            Use in-memory demo data instead of the daemon (also MLC_UI_MOCK=1)
-    --socket <PATH>   Daemon socket (default: $MLC_SOCKET or <data dir>/mlcd.sock)
-    --no-autostart    Do not start mlcd when it is not running
-    -h, --help        Print this help
-    -V, --version     Print the version
-";
-
-#[derive(Debug, Default, PartialEq)]
-struct Args {
-    mock: bool,
-    socket: Option<PathBuf>,
-    no_autostart: bool,
-}
-
-enum Parsed {
-    Run(Args),
-    Exit(String),
-}
-
-fn parse_args(args: impl IntoIterator<Item = String>, env_mock: Option<&str>) -> Result<Parsed, String> {
-    let mut out = Args {
-        mock: env_mock.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
-        ..Args::default()
-    };
-    let mut it = args.into_iter();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--mock" => out.mock = true,
-            "--no-autostart" => out.no_autostart = true,
-            "--socket" => out.socket = Some(it.next().ok_or("--socket needs a path")?.into()),
-            s if s.starts_with("--socket=") => out.socket = Some(s["--socket=".len()..].into()),
-            "-h" | "--help" => return Ok(Parsed::Exit(USAGE.to_string())),
-            "-V" | "--version" => return Ok(Parsed::Exit(format!("malachite {}", env!("CARGO_PKG_VERSION")))),
-            other => return Err(format!("unknown argument `{other}`\n\n{USAGE}")),
-        }
-    }
-    Ok(Parsed::Run(out))
-}
-
-fn make_source(args: &Args) -> Arc<dyn DataSource> {
-    if args.mock {
-        tracing::info!("using mock data");
-        return Arc::new(MockSource::new());
-    }
-    let mut opts = DaemonOptions::default();
-    if let Some(s) = &args.socket {
-        opts.socket = s.clone();
-    }
-    opts.autostart = !args.no_autostart;
-    tracing::info!("connecting to mlcd at {}", opts.socket.display());
-    match DaemonSource::with_options(opts) {
-        Ok(s) => Arc::new(s),
-        Err(e) => {
-            tracing::error!("cannot start the daemon connection thread ({e}); using mock data");
-            Arc::new(MockSource::new())
-        }
-    }
-}
-
-fn init_logging() {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,naga=warn,wgpu=warn"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).try_init();
-}
-
-fn run(args: Args) {
-    gpui_platform::application().run(move |cx: &mut App| {
-        mlc_ui_app::init(make_source(&args), cx);
-        mlc_ui_app::open_main_window(cx).detach_and_log_err(cx);
-        cx.activate(true);
-    });
-}
+/// How long to wait for the sub-zero socket (launchd may still be starting it).
+const CONNECT_WAIT: Duration = Duration::from_secs(3);
+/// One-shot request deadline.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
 
 fn main() {
-    let args = match parse_args(std::env::args().skip(1), std::env::var("MLC_UI_MOCK").ok().as_deref()) {
-        Ok(Parsed::Run(a)) => a,
-        Ok(Parsed::Exit(msg)) => {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let args = match gui::parse_args(argv.clone(), std::env::var("MLC_UI_MOCK").ok().as_deref()) {
+        Ok(gui::Parsed::Run(a)) => a,
+        Ok(gui::Parsed::Exit(msg)) => {
             println!("{msg}");
             return;
         }
@@ -105,37 +39,90 @@ fn main() {
             std::process::exit(2);
         }
     };
-    init_logging();
-    run(args);
+    if args.mock {
+        gui::init_logging();
+        gui::run(args);
+        return;
+    }
+    if let Err(e) = launch(argv) {
+        eprintln!("malachite: {e}");
+        std::process::exit(1);
+    }
+}
+
+/// Connect to sub-zero and ask it to start the supervised UI.
+fn launch(args: Vec<String>) -> Result<(), String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("cannot start the async runtime: {e}"))?;
+    rt.block_on(async {
+        let client = mlc_client::subzero::require("malachite", CONNECT_WAIT).await.map_err(|e| e.to_string())?;
+        request_launch(&client, args, REQUEST_DEADLINE).await
+    })
+}
+
+async fn request_launch(client: &SzClient, args: Vec<String>, deadline: Duration) -> Result<(), String> {
+    match tokio::time::timeout(deadline, client.call(SzRequest::LaunchUi { args })).await {
+        Err(_) => Err(format!("sub-zero did not answer within {}s", deadline.as_secs())),
+        Ok(Err(e)) => Err(format!("sub-zero could not start the UI: {e}")),
+        Ok(Ok(_)) => Ok(()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mlc_protocol::RpcError;
+    use mlc_protocol::subzero::*;
+    use mlc_protocol::wire;
 
-    fn parse(args: &[&str], env: Option<&str>) -> Result<Parsed, String> {
-        parse_args(args.iter().map(|s| s.to_string()), env)
+    /// A fake sub-zero on one end of a socket pair: answers Hello, then
+    /// `LaunchUi` with `answer`, recording the args it was sent.
+    async fn fake_subzero(
+        answer: Result<SzResponse, RpcError>,
+    ) -> (SzClient, tokio::task::JoinHandle<Option<Vec<String>>>) {
+        let (ours, theirs) = tokio::net::UnixStream::pair().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut rd, mut wr) = theirs.into_split();
+            let mut launched = None;
+            while let Ok(Some(f)) = wire::read_frame::<_, SzClientFrame>(&mut rd).await {
+                let result = match f.request {
+                    SzRequest::Hello { .. } => {
+                        Ok(SzResponse::Hello { protocol_version: SUBZERO_PROTOCOL_VERSION, version: "test".into() })
+                    }
+                    SzRequest::LaunchUi { args } => {
+                        launched = Some(args);
+                        answer.clone()
+                    }
+                    other => Err(RpcError::bad_request(format!("unexpected {other:?}"))),
+                };
+                let frame = SzServerFrame::Response { id: f.id, result };
+                if wire::write_frame(&mut wr, &frame).await.is_err() {
+                    break;
+                }
+            }
+            launched
+        });
+        let client = SzClient::from_stream(ours, "malachite").await.unwrap();
+        (client, server)
     }
 
-    fn run_args(args: &[&str], env: Option<&str>) -> Args {
-        match parse(args, env) {
-            Ok(Parsed::Run(a)) => a,
-            _ => panic!("expected run"),
-        }
+    #[tokio::test]
+    async fn sends_launch_ui_with_args() {
+        let (client, server) = fake_subzero(Ok(SzResponse::Ok)).await;
+        let args = vec!["--socket".to_string(), "/x.sock".to_string()];
+        request_launch(&client, args.clone(), Duration::from_secs(5)).await.unwrap();
+        drop(client);
+        assert_eq!(server.await.unwrap(), Some(args));
     }
 
-    #[test]
-    fn args() {
-        assert_eq!(run_args(&[], None), Args::default());
-        assert!(run_args(&["--mock"], None).mock);
-        assert!(run_args(&[], Some("1")).mock);
-        assert!(run_args(&[], Some("TRUE")).mock);
-        assert!(!run_args(&[], Some("0")).mock);
-        assert_eq!(run_args(&["--socket", "/tmp/s.sock"], None).socket, Some("/tmp/s.sock".into()));
-        assert_eq!(run_args(&["--socket=/x"], None).socket, Some("/x".into()));
-        assert!(run_args(&["--no-autostart"], None).no_autostart);
-        assert!(matches!(parse(&["--help"], None), Ok(Parsed::Exit(_))));
-        assert!(parse(&["--socket"], None).is_err());
-        assert!(parse(&["--bogus"], None).is_err());
+    #[tokio::test]
+    async fn reports_launch_errors() {
+        let (client, server) = fake_subzero(Err(RpcError::internal("no UI build"))).await;
+        let err = request_launch(&client, vec![], Duration::from_secs(5)).await.unwrap_err();
+        assert!(err.contains("no UI build"), "{err}");
+        drop(client);
+        server.await.unwrap();
     }
 }

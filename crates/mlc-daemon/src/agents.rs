@@ -220,6 +220,8 @@ impl Core {
                 self.store.get_agent(id)?.ok_or_else(|| RpcError::not_found(format!("agent {id}")))?;
             }
         }
+        // Whatever the agent's process tree left behind is sub-zero's to end.
+        crate::subzero::release_owner(self, id).await;
         self.policy.forget_agent(id);
         self.drop_agent_index(id);
         if !self.is_shutting_down()
@@ -241,6 +243,7 @@ impl Core {
         };
         let ids: Vec<AgentId> = rts.iter().map(|rt| rt.handle.id()).collect();
         futures::future::join_all(rts.iter().map(|rt| stop_rt(rt))).await;
+        futures::future::join_all(ids.iter().map(|id| crate::subzero::release_owner(self, *id))).await;
         for id in &ids {
             self.policy.forget_agent(*id);
             self.drop_agent_index(*id);

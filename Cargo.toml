@@ -57,7 +57,6 @@ mlc-ui-workspace = { path = "crates/mlc-ui-workspace" }
 mlc-ui-state = { path = "crates/mlc-ui-state" }
 mlc-ui-nav = { path = "crates/mlc-ui-nav" }
 mlc-ui-chat = { path = "crates/mlc-ui-chat" }
-mlc-subzero = { path = "crates/mlc-subzero" }
 mlc-ui-kdl = { path = "crates/mlc-ui-kdl" }
 mlc-ui-system = { path = "crates/mlc-ui-system" }
 

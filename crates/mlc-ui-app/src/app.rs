@@ -26,6 +26,10 @@ gpui::actions!(
         ResetLayout,
         /// Hide the error shown in the status bar.
         DismissError,
+        /// Show sub-zero's Processes widget.
+        ShowProcesses,
+        /// Show sub-zero's Daemons widget.
+        ShowDaemons,
     ]
 );
 
@@ -40,6 +44,8 @@ pub struct MalachiteRoot {
     store: Entity<AppStore>,
     dock: Entity<Dock>,
     overlay: Entity<NavOverlay>,
+    /// "Apply new UI" card + rollback notice (mlc-ui-system).
+    system_overlay: Entity<mlc_ui_system::SystemOverlay>,
     /// Last layout we either loaded or saved; changes equal to it are ignored.
     last_layout: Value,
     /// The persisted layout has been fetched (or failed to load).
@@ -58,6 +64,7 @@ impl MalachiteRoot {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = AppStore::global(cx);
         let overlay = mlc_ui_nav::overlay(cx);
+        let system_overlay = mlc_ui_system::overlay(cx);
         let dock = cx.new(|cx| Dock::from_snapshot(default_layout(), window, cx));
         let last_layout = dock.read(cx).snapshot(cx).to_json();
         let last_forum = mlc_ui_nav::focused_forum(cx);
@@ -105,6 +112,7 @@ impl MalachiteRoot {
             store,
             dock,
             overlay,
+            system_overlay,
             last_layout,
             layout_loaded: false,
             user_changed_layout: false,
@@ -253,6 +261,12 @@ impl MalachiteRoot {
     }
 
     /// Show the first widget of `kind`, opening it next to the chat if absent.
+    /// Bring up a widget of `kind` (activating an existing one, else opening it
+    /// in the content pane). Used by the View menu and KDL `open_widget`.
+    pub fn show_kind(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.reveal_kind(kind, window, cx);
+    }
+
     fn reveal_kind(&mut self, kind: &str, window: &mut Window, cx: &mut Context<Self>) {
         let existing = self.dock.read(cx).find_widget_by_kind(kind, cx);
         match existing {
@@ -346,5 +360,6 @@ impl Render for MalachiteRoot {
             .child(div().flex_1().min_h_0().child(self.dock.clone()))
             .child(self.render_status_bar(cx))
             .child(self.overlay.clone())
+            .child(self.system_overlay.clone())
     }
 }

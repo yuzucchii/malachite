@@ -4517,6 +4517,7 @@ dependencies = [
  "anyhow",
  "gpui",
  "gpui_platform",
+ "mlc-client",
  "mlc-protocol",
  "mlc-ui-chat",
  "mlc-ui-kdl",
@@ -4527,6 +4528,7 @@ dependencies = [
  "mlc-ui-theme",
  "mlc-ui-workspace",
  "serde_json",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]
@@ -4552,6 +4554,7 @@ dependencies = [
 name = "mlc-ui-kdl"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "gpui",
  "kdl",
  "mlc-protocol",

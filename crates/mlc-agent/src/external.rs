@@ -31,6 +31,22 @@ impl ExternalState {
             }
     }
 
+    /// A backend session (process) is running.
+    pub fn has_session(&self) -> bool { self.session.is_some() }
+
+    /// Idle reaping: stop the backend session but keep what is needed to
+    /// resume it — the backend session id is persisted through
+    /// `AgentEnv::save_backend_session`, and the next turn starts a new
+    /// session with `resume_session` (no repo map re-injection). Returns true
+    /// if a session was stopped.
+    pub async fn suspend(&mut self) -> bool {
+        if self.session.is_none() {
+            return false;
+        }
+        self.shutdown().await;
+        true
+    }
+
     async fn ensure_session(&mut self, core: &Core) -> Result<(), String> {
         if self.session.is_some() { return Ok(()); }
         let ctx = core.ctx();

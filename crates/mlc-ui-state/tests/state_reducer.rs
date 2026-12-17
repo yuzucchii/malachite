@@ -450,3 +450,208 @@ fn reload_marks_streaming_messages_stale() {
     assert!(s.history(room).unwrap().is_stale(m.id));
     assert_eq!(s.apply(&finished(&c, &m)), Followup::RefetchMessage { room, id: m.id });
 }
+
+// ───────────────────────────── sub-zero slice ─────────────────────────────
+
+mod subzero_slice {
+    use mlc_protocol::subzero::*;
+    use mlc_protocol::*;
+    use mlc_ui_state::*;
+    use std::path::PathBuf;
+
+    fn proc(pid: u32, owner: ProcOwner, lifetime: LifetimeKind, state: ProcState) -> ProcInfo {
+        ProcInfo {
+            key: ProcKey { pid, start_us: pid as u64 * 10 },
+            ppid: 1,
+            pgid: pid,
+            owner,
+            argv: vec!["cargo".into(), "test".into()],
+            signature: "cargo test".into(),
+            started_ms: pid as u64,
+            lifetime,
+            estimate: EstimateSource::Unknown,
+            deadline_ms: None,
+            mem_bytes: 100,
+            cpu_cores: 0.5,
+            state,
+            tracked_via: TrackedVia::Tag,
+        }
+    }
+
+    fn build(id: &str, created: u64, status: UiBuildStatus, current: bool) -> UiBuild {
+        UiBuild { id: id.into(), path: PathBuf::from(id), created_ms: created, status, current, previous: false, note: None }
+    }
+
+    fn sz(ev: SzEvent) -> Event { Event::Subzero(ev) }
+
+    #[test]
+    fn proc_lifecycle_and_change_detection() {
+        let mut s = StoreState::new();
+        let a = AgentId::new();
+        let p = proc(10, ProcOwner::Agent(a), LifetimeKind::Bounded, ProcState::Running);
+        assert_eq!(s.apply(&sz(SzEvent::ProcStarted(p.clone()))), Followup::None);
+        assert_eq!(s.subzero.procs.len(), 1);
+        assert_eq!(s.subzero.link, SubzeroLink::Connected, "events imply a reachable sub-zero");
+
+        // Identical update: no revision bump (views memoize on it).
+        let (rev, szrev) = (s.revision, s.subzero.revision);
+        s.apply(&sz(SzEvent::ProcUpdated(p.clone())));
+        assert_eq!((s.revision, s.subzero.revision), (rev, szrev));
+
+        let mut q = p.clone();
+        q.mem_bytes = 200;
+        s.apply(&sz(SzEvent::ProcUpdated(q.clone())));
+        assert!(s.revision > rev);
+        assert_eq!(s.subzero.proc(p.key).unwrap().mem_bytes, 200);
+
+        // An update carrying `Exited` removes the process, as does ProcExited.
+        let mut gone = q.clone();
+        gone.state = ProcState::Exited { code: Some(0), signal: None };
+        s.apply(&sz(SzEvent::ProcUpdated(gone)));
+        assert!(s.subzero.procs.is_empty());
+        s.apply(&sz(SzEvent::ProcStarted(p.clone())));
+        s.apply(&sz(SzEvent::ProcExited { key: p.key, owner: p.owner.clone(), state: ProcState::Exited { code: None, signal: Some(9) } }));
+        assert!(s.subzero.procs.is_empty());
+        let rev = s.revision;
+        s.apply(&sz(SzEvent::ProcExited { key: p.key, owner: p.owner.clone(), state: ProcState::Exited { code: None, signal: Some(9) } }));
+        assert_eq!(s.revision, rev, "exit of an unknown process is a no-op");
+    }
+
+    #[test]
+    fn attention_list() {
+        let mut s = StoreState::new();
+        let a = AgentId::new();
+        let running = proc(1, ProcOwner::Agent(a), LifetimeKind::Bounded, ProcState::Running);
+        let overdue = proc(2, ProcOwner::Agent(a), LifetimeKind::Bounded, ProcState::Overdue);
+        let unbounded = proc(3, ProcOwner::Agent(a), LifetimeKind::Unbounded, ProcState::Running);
+        let flagged = proc(4, ProcOwner::Cli, LifetimeKind::Bounded, ProcState::Running);
+        let daemon = proc(5, ProcOwner::Daemon("mlcd".into()), LifetimeKind::Daemon, ProcState::Running);
+        for p in [&running, &overdue, &unbounded, &daemon] {
+            s.apply(&sz(SzEvent::ProcStarted((*p).clone())));
+        }
+        s.apply(&sz(SzEvent::NeedsAttention(flagged.clone())));
+        let keys = |s: &StoreState| s.subzero.attention().iter().map(|p| p.key.pid).collect::<Vec<_>>();
+        assert_eq!(keys(&s), vec![2, 3, 4], "overdue first, then oldest");
+        assert_eq!(s.subzero.attention_reason(&overdue), Some(AttentionReason::Overdue));
+        assert_eq!(s.subzero.attention_reason(&unbounded), Some(AttentionReason::Unbounded));
+        assert_eq!(s.subzero.attention_reason(&flagged), Some(AttentionReason::Flagged));
+        assert_eq!(s.subzero.attention_reason(&running), None);
+
+        // Acknowledged processes leave the list; a new NeedsAttention brings them back.
+        assert!(s.update_subzero(|z| z.acknowledge(unbounded.key)));
+        assert!(!s.update_subzero(|z| z.acknowledge(unbounded.key)), "second ack is a no-op");
+        assert_eq!(keys(&s), vec![2, 4]);
+        s.apply(&sz(SzEvent::NeedsAttention(unbounded.clone())));
+        assert_eq!(keys(&s), vec![2, 3, 4]);
+        // Extending clears the sub-zero flag.
+        s.update_subzero(|z| z.clear_flag(flagged.key));
+        assert_eq!(keys(&s), vec![2, 3]);
+        // Terminating processes are not actionable.
+        let mut term = overdue.clone();
+        term.state = ProcState::Terminating;
+        s.apply(&sz(SzEvent::ProcUpdated(term)));
+        assert_eq!(keys(&s), vec![3]);
+
+        // Grouping: agents first, then daemons, CLI.
+        let groups: Vec<ProcOwner> = s.subzero.by_owner().into_iter().map(|(o, _)| o).collect();
+        assert_eq!(groups, vec![ProcOwner::Agent(a), ProcOwner::Daemon("mlcd".into()), ProcOwner::Cli]);
+        // set_procs replaces and prunes flags of vanished processes.
+        s.update_subzero(|z| z.set_procs(vec![running.clone()]));
+        assert!(s.subzero.flagged.is_empty() && s.subzero.acknowledged.is_empty());
+        assert!(s.subzero.attention().is_empty());
+    }
+
+    #[test]
+    fn budget_daemons_builds_rollback_and_gc() {
+        let mut s = StoreState::new();
+        let usage = BudgetUsage {
+            hardware: Hardware { cpu_model: "m".into(), cores: 10, perf_cores: 6, efficiency_cores: 4, mem_bytes: 16 << 30 },
+            budget: Budget { cpu_cores: 10.0, mem_bytes: 12 << 30, gpu_mem_bytes: 12 << 30, disk_bytes: None },
+            cpu_cores: 2.5,
+            mem_bytes: 3 << 30,
+            per_owner: vec![],
+        };
+        s.apply(&sz(SzEvent::BudgetUpdated(usage.clone())));
+        assert_eq!(s.subzero.usage(), (2.5, 3 << 30));
+        let rev = s.revision;
+        s.apply(&sz(SzEvent::BudgetUpdated(usage)));
+        assert_eq!(s.revision, rev);
+
+        let d = DaemonInfo {
+            name: "mlcd".into(),
+            path: PathBuf::from("/d/mlcd.bash"),
+            enabled: true,
+            header: DaemonHeader::default(),
+            running: None,
+            restarts: 0,
+            last_exit: None,
+        };
+        let mut z = d.clone();
+        z.name = "aaa".into();
+        s.apply(&sz(SzEvent::DaemonChanged(d.clone())));
+        s.apply(&sz(SzEvent::DaemonChanged(z)));
+        assert_eq!(s.subzero.daemons.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), vec!["aaa", "mlcd"]);
+        let mut d2 = d.clone();
+        d2.restarts = 3;
+        s.apply(&sz(SzEvent::DaemonChanged(d2)));
+        assert_eq!(s.subzero.daemon("mlcd").unwrap().restarts, 3);
+
+        // UI builds: a candidate shows the card until applied / dismissed.
+        s.apply(&sz(SzEvent::UiBuildChanged(build("old", 1, UiBuildStatus::Good, true))));
+        assert!(s.subzero.candidate_build().is_none());
+        s.apply(&sz(SzEvent::UiBuildChanged(build("new", 2, UiBuildStatus::Candidate, false))));
+        assert_eq!(s.subzero.candidate_build().unwrap().id, "new");
+        assert_eq!(s.subzero.ui_builds[0].id, "new", "newest first");
+        assert!(s.update_subzero(|z| z.dismiss_build("new")));
+        assert!(s.subzero.candidate_build().is_none());
+        // Applying makes it current; only one build is current.
+        let mut applied = build("new", 2, UiBuildStatus::Good, true);
+        applied.previous = false;
+        s.apply(&sz(SzEvent::UiBuildChanged(applied)));
+        assert_eq!(s.subzero.current_build().unwrap().id, "new");
+        assert_eq!(s.subzero.ui_builds.iter().filter(|b| b.current).count(), 1);
+
+        s.apply(&sz(SzEvent::UiRolledBack { from: "new".into(), to: "old".into(), reason: "crashed in probation".into() }));
+        assert_eq!(s.subzero.rollback.as_ref().unwrap().reason, "crashed in probation");
+        assert_eq!(s.subzero.current_build().unwrap().id, "old");
+        assert!(s.update_subzero(|z| z.clear_rollback()));
+        assert!(s.subzero.rollback.is_none());
+
+        s.apply(&sz(SzEvent::Enforced { key: ProcKey { pid: 9, start_us: 1 }, owner: ProcOwner::Cli, action: EnforceAction::Deprioritize, reason: "cpu".into() }));
+        assert_eq!(s.subzero.enforcements.len(), 1);
+
+        let cat = CategoryId::new();
+        let report = GcReport { cycle: 1, bytes_freed: 42, ..GcReport::default() };
+        s.apply(&Event::GcFinished { category: cat, report: report.clone() });
+        assert_eq!(s.gc_reports.get(&cat), Some(&report));
+        let rev = s.revision;
+        s.apply(&Event::GcFinished { category: cat, report: report.clone() });
+        assert_eq!(s.revision, rev, "same report: no change");
+        let report2 = GcReport { cycle: 2, ..report };
+        s.apply(&Event::GcFinished { category: cat, report: report2.clone() });
+        assert_eq!(s.gc_reports[&cat], report2, "keeps the last report");
+    }
+
+    #[test]
+    fn events_after_unavailable_request_a_refetch() {
+        let mut s = StoreState::new();
+        s.update_subzero(|z| z.set_link(SubzeroLink::Unavailable("Unavailable: sub-zero not connected".into())));
+        let p = proc(1, ProcOwner::Ui, LifetimeKind::Daemon, ProcState::Running);
+        assert_eq!(s.apply(&sz(SzEvent::ProcStarted(p.clone()))), Followup::RefetchSubzero);
+        assert!(s.subzero.is_connected());
+        assert_eq!(s.apply(&sz(SzEvent::ProcUpdated(p))), Followup::None);
+    }
+
+    #[test]
+    fn owner_names_resolve_agents() {
+        let mut s = StoreState::new();
+        let c = CategoryId::new();
+        let ch = ChannelId::new();
+        let mut a = super::agent(c, Room::channel(ch));
+        a.spec.name = "Atlas".into();
+        s.upsert_agent(a.clone());
+        assert_eq!(s.owner_name(&ProcOwner::Agent(a.id)), "Atlas");
+        assert_eq!(s.owner_name(&ProcOwner::Daemon("mlcd".into())), "daemon mlcd");
+        assert!(s.owner_name(&ProcOwner::Agent(AgentId::new())).starts_with("agent "));
+    }
+}

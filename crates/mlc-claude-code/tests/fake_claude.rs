@@ -37,6 +37,12 @@ while IFS= read -r line; do
       echo "fatal oops" >&2
       exit 3
       ;;
+    *SPAWNBG*)
+      printf '%s\n' "$MLC_SZ" "$MLC_SZ_LIFETIME" > sz.txt
+      sh -c 'sleep 60' >/dev/null 2>&1 </dev/null &
+      echo $! > bg.pid
+      echo '{"type":"result","subtype":"success","is_error":false,"result":"spawned"}'
+      ;;
     *)
       echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"m1"}},"parent_tool_use_id":null}'
       echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}},"parent_tool_use_id":null}'
@@ -239,4 +245,85 @@ async fn missing_binary_and_workdir() {
     assert!(backend.start(cfg(&env.work, None)).await.is_err());
     let backend = ClaudeCodeBackend::with_binary(&env.bin);
     assert!(backend.start(cfg(&env.work.join("missing"), None)).await.is_err());
+}
+
+fn pid_alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only checks for existence.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Kills the test's own background grandchild if an assertion failed before the backend did.
+struct KillOnDrop(i32);
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if pid_alive(self.0) {
+            // SAFETY: the pid is the `sleep` this test's fake claude started moments ago.
+            unsafe { libc::kill(self.0, libc::SIGKILL) };
+        }
+    }
+}
+
+async fn wait_dead(pid: i32, within: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + within;
+    while tokio::time::Instant::now() < deadline {
+        if !pid_alive(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    !pid_alive(pid)
+}
+
+async fn spawn_bg(session: &dyn AgentSession, work: &Path) -> KillOnDrop {
+    let ev = collect(session.send("SPAWNBG".into()).await.unwrap()).await;
+    assert_eq!(ev.last(), Some(&AgentEvent::TurnDone { error: None }), "{ev:?}");
+    let pid: i32 = std::fs::read_to_string(work.join("bg.pid")).unwrap().trim().parse().unwrap();
+    let guard = KillOnDrop(pid);
+    assert!(pid_alive(pid), "background grandchild runs");
+    guard
+}
+
+/// Stopping a session ends claude's whole process group: a grandchild the
+/// CLI started in the background does not outlive it. The tree is tagged.
+#[tokio::test]
+async fn shutdown_kills_background_grandchildren() {
+    let env = setup();
+    let backend = ClaudeCodeBackend::with_binary(&env.bin).sandbox(false).interrupt_grace(Duration::from_millis(500));
+    let session = backend.start(cfg(&env.work, None)).await.unwrap();
+    let bg = spawn_bg(&*session, &env.work).await;
+    let sz = std::fs::read_to_string(env.work.join("sz.txt")).unwrap();
+    let mut lines = sz.lines();
+    let (_, owner) = mlc_protocol::subzero::parse_tag_value(lines.next().unwrap()).expect("MLC_SZ set");
+    assert_eq!(owner, mlc_protocol::subzero::ProcOwner::Agent("01ARZ3NDEKTSV4RRFFQ69G5FAV".parse().unwrap()));
+    assert_eq!(lines.next(), Some("lease"));
+
+    tokio::time::timeout(Duration::from_secs(10), session.shutdown()).await.expect("shutdown is bounded").unwrap();
+    assert!(wait_dead(bg.0, Duration::from_secs(2)).await, "grandchild {} survived shutdown", bg.0);
+}
+
+/// Dropping a session (no explicit shutdown) also ends the group.
+#[tokio::test]
+async fn drop_kills_background_grandchildren() {
+    let env = setup();
+    let backend = ClaudeCodeBackend::with_binary(&env.bin).sandbox(false).interrupt_grace(Duration::from_millis(500));
+    let session = backend.start(cfg(&env.work, None)).await.unwrap();
+    let bg = spawn_bg(&*session, &env.work).await;
+    drop(session);
+    assert!(wait_dead(bg.0, Duration::from_secs(5)).await, "grandchild {} survived drop", bg.0);
+}
+
+/// A shut-down session's id survives: a new session resumes it.
+#[tokio::test]
+async fn restart_after_shutdown_resumes() {
+    let env = setup();
+    let backend = ClaudeCodeBackend::with_binary(&env.bin).sandbox(false);
+    let session = backend.start_session(cfg(&env.work, None)).await.unwrap();
+    collect(session.send("hi".into()).await.unwrap()).await;
+    let sid = session.session_id().unwrap();
+    session.shutdown().await.unwrap();
+    assert_eq!(session.pid().await, None);
+    let session = backend.start(cfg(&env.work, Some(&sid))).await.unwrap();
+    collect(session.send("hi again".into()).await.unwrap()).await;
+    assert_eq!(arg_after(&args(&env.work), "--resume").as_deref(), Some(sid.as_str()));
+    session.shutdown().await.unwrap();
 }

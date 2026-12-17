@@ -181,6 +181,35 @@ pub fn tag_env_here(
     tag_env(&run, owner, lifetime, deadline_ms, signature)
 }
 
+/// A process a spawner just started, reported through [`report_spawn`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spawned {
+    pub pid: u32,
+    pub owner: ProcOwner,
+    pub lifetime: LifetimeKind,
+    pub deadline_ms: Option<Millis>,
+    pub signature: Option<String>,
+}
+
+type Reporter = std::sync::Arc<dyn Fn(Spawned) + Send + Sync>;
+static REPORTER: std::sync::RwLock<Option<Reporter>> = std::sync::RwLock::new(None);
+
+/// Install (or clear) the process-wide spawn reporter. mlcd installs one that
+/// forwards to sub-zero as [`SzRequest::Register`]. macOS hides the environment of
+/// platform binaries (`/bin/bash`, `sandbox-exec`, …) from other processes, so the
+/// env tag alone cannot attribute them: spawners report what they start.
+pub fn set_spawn_reporter(f: Option<Reporter>) {
+    *REPORTER.write().unwrap_or_else(|e| e.into_inner()) = f;
+}
+
+/// Report a freshly spawned child (no-op when no reporter is installed). Never blocks.
+pub fn report_spawn(s: Spawned) {
+    let f = REPORTER.read().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(f) = f {
+        f(s);
+    }
+}
+
 /// Process identity that survives pid reuse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ProcKey {

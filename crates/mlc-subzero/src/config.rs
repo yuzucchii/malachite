@@ -1,5 +1,6 @@
 //! sub-zero configuration.
 
+use crate::enforce::EnforceConfig;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -23,6 +24,21 @@ pub struct Config {
     pub reap_orphans: bool,
     /// Consecutive over-budget CPU samples before enforcement starts.
     pub cpu_sustain_samples: u32,
+    /// Run id (`MLC_SZ_RUN`). `None` = a fresh ULID at start. The binary picks
+    /// it before the runtime starts so it can export it in its own environment.
+    pub run: Option<String>,
+    /// Started by launchd (reported in `SzStatus`).
+    pub launchd: bool,
+    /// Graduated enforcement timings (deprioritize → TERM → KILL, release grace).
+    pub enforce: EnforceConfig,
+    /// Lease a `Lease` process gets before its owner first renews it.
+    pub default_lease: Duration,
+    /// On shutdown: TERM → KILL grace for every supervised process.
+    pub shutdown_grace: Duration,
+    /// Minimum interval between `SzEvent::BudgetUpdated` events.
+    pub budget_event_interval: Duration,
+    /// How long exited processes stay in the table (for late `ListProcs` / events).
+    pub keep_exited: Duration,
 }
 
 impl Config {
@@ -37,6 +53,13 @@ impl Config {
             run_ui: true,
             reap_orphans: true,
             cpu_sustain_samples: 10,
+            run: None,
+            launchd: false,
+            enforce: EnforceConfig::default(),
+            default_lease: Duration::from_secs(120),
+            shutdown_grace: Duration::from_secs(5),
+            budget_event_interval: Duration::from_secs(2),
+            keep_exited: Duration::from_secs(60),
         }
     }
 
@@ -50,6 +73,7 @@ impl Config {
             run_ui: false,
             scan_interval: Duration::from_millis(100),
             cpu_sustain_samples: 2,
+            shutdown_grace: Duration::from_secs(2),
             ..Self::from_env()
         }
     }
@@ -57,4 +81,15 @@ impl Config {
     pub fn subzero_dir(&self) -> PathBuf { self.data_dir.join("subzero") }
     pub fn daemons_dir(&self) -> PathBuf { self.data_dir.join("daemons") }
     pub fn ui_builds_dir(&self) -> PathBuf { self.data_dir.join("ui").join("builds") }
+    /// Budget overrides (`[budget]` table).
+    pub fn config_toml(&self) -> PathBuf { self.subzero_dir().join("config.toml") }
+    /// `{run, pid, started_ms}` of the running (or last) sub-zero.
+    pub fn state_json(&self) -> PathBuf { self.subzero_dir().join("state.json") }
+    /// Where the binaries live: `bin_dir`, else the directory of the current exe.
+    pub fn resolved_bin_dir(&self) -> PathBuf {
+        self.bin_dir
+            .clone()
+            .or_else(crate::daemons::bin_dir_of_current_exe)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
 }

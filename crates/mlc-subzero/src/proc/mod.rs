@@ -2,4 +2,5 @@
 pub mod darwin;
 pub mod table;
 
-pub use table::{ProcTable, ScanDelta, Tracked};
+pub use darwin::{ProcNotice, ProcWatcher};
+pub use table::{exit_state, ProcTable, ScanDelta, Tracked};

@@ -76,6 +76,30 @@ What we drop from the proposal, and why:
 Dangling references (for example dirstate hashes that were never stored) are counted as `missing`
 in the report and skipped. They do not abort GC.
 
+*Implementation notes (M0, `crates/mlc-vcs/src/gc/`).*
+(a) **Order: snapshot first, then roots.** Writers store objects before they publish them (head CAS,
+state persist), so every root seen after the snapshot references objects that are either in the snapshot or
+newer. The mark looks newer ones up in the live store and traces through them (so their old children get
+marked) instead of calling them missing. This is a change from "roots, then index": it protects a writer that
+finished between the two steps. A writer still between `put` and its CAS shows up as condemned until R4/R7 land
+in M1. That is harmless while nothing is swept.
+(b) An unreadable or undecodable **reachable** object aborts `gc` (dry run included) with `Corrupt`, because its
+children are unknown. Missing objects never abort. `fsck` reports both instead.
+(c) R2 comes from M2's `Repo::oplog_roots()` (retained entries plus snapshot heads). R3 decodes `workspaces/*.state`
+through `workspace::state_file_roots`. An unreadable state file is skipped with a warning, the same way the actor
+ignores it.
+(d) Per-repo GC state (single-flight mutex, pin counts) lives in a side table keyed by `Weak<Inner>`, so M0 did not
+have to touch `repo.rs` while M2 was editing it. M1 can move it into `Inner` next to `gc_gate`.
+(e) `GcOptions::default()` is a **dry run**. `oplog_retention` is `Option<Duration>` (where `None` means
+`RepoOptions::oplog_retention`), because M2 put retention in `RepoOptions`. In a dry-run report, `bytes_freed` is the
+number of record bytes the condemned candidates occupy, and `segments_in` is the number of segments that hold
+live-index objects. `Repo::gc_candidates(opts)` lists the condemned ids.
+(f) Mark decodes trees and changesets with lean serde mirrors (child ids only). If they fail, it falls back to the full
+decoders, so a format change costs speed, not correctness.
+(g) M0 numbers (release, M-series laptop, other builds running): 227,600 objects (200k files and 5,200 changesets)
+take about 25 ms for a dry run (snapshot plus roots plus mark) and 80 ms for `fsck` (reading and re-hashing every
+object).
+
 ### 2.3 Barrier (Phase 2): log creations **and dedup hits**
 
 `ObjectStore` gets `gc: GcHooks { active: AtomicBool, log: Mutex<Vec<ObjectId>> }` (sharded if it
@@ -141,6 +165,17 @@ segment, so the load falls back to a full rescan, which is correct but slow. We 
   truncated log without it would rebuild the wrong heads.
 - `undo` treats `snapshot` like `create` and stops there. Update the docs, because "deleted branches
   keep their changesets" becomes "...until retention expires".
+- *Implementation notes (M2).* (a) Each branch keeps a contiguous **suffix** of its own entries (from
+  its first young entry, or its last K, whichever is longer), and the snapshot holds each branch's state
+  just before that suffix, so `snapshot + retained` replays to exactly the same heads even with clock skew.
+  (b) The K floor applies only to branches that are **live** at compaction time. Applied to a deleted
+  branch it would pin that branch's last 50 changesets forever, which contradicts "deleted branches keep
+  their changesets until retention expires". (c) Every rewrite bumps an `epoch` stored in the snapshot
+  record and in `refs.json`. If they differ, `refs.json` describes another file, and open replays from 0
+  (this covers a crash between the rename and `persist()`). (d) The parse, replay and select steps run on the
+  stable prefix without the op-log mutex. Under the mutex, compaction only copies the tail appended
+  meanwhile, fsyncs, renames and swaps the append and fsync handles. API: `Repo::compact_oplog(now)`,
+  `Repo::compact_oplog_with(now, retention, keep)` and `Repo::oplog_roots()` (R2).
 
 ---
 

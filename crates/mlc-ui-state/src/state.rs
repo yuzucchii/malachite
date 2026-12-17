@@ -2,8 +2,12 @@
 //! [`crate::AppStore`]. Everything here is plain data so it can be unit tested.
 
 use crate::source::ConnectionState;
+use mlc_protocol::subzero::{
+    BudgetUsage, DaemonInfo, EnforceAction, LifetimeKind, ProcInfo, ProcKey, ProcOwner, ProcState, SzEvent, UiBuild,
+    UiBuildStatus,
+};
 use mlc_protocol::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// Default history page size.
 pub const HISTORY_PAGE: u32 = 50;
@@ -79,6 +83,9 @@ pub enum Followup {
     /// the server's (authoritative) copy, see [`StoreState::refetch_cursor`] and
     /// [`StoreState::apply_refreshed`].
     RefetchMessage { room: Room, id: MessageId },
+    /// A sub-zero event arrived while the slice was marked unavailable:
+    /// refetch the sub-zero lists ([`crate::AppStore::refresh_subzero`]).
+    RefetchSubzero,
 }
 
 /// Plain view-model state. All mutation goes through methods so the reducer
@@ -107,6 +114,10 @@ pub struct StoreState {
     pub selected_category: Option<CategoryId>,
     /// Last error from an action, for a toast/status line.
     pub last_error: Option<String>,
+    /// sub-zero slice: supervised processes, budget, daemons, UI builds.
+    pub subzero: SubzeroState,
+    /// Last VCS GC report per category (`Event::GcFinished`).
+    pub gc_reports: HashMap<CategoryId, GcReport>,
     /// Bumped on every mutation; cheap change detection for views.
     pub revision: u64,
 }
@@ -282,6 +293,7 @@ impl StoreState {
         self.permissions.retain(|_, p| p.category != id);
         self.commits.remove(&id);
         self.index_stats.remove(&id);
+        self.gc_reports.remove(&id);
         self.rooms.retain(|_, h| h.messages.first().is_none_or(|m| m.category != id));
         if self.selected_category == Some(id) {
             self.selected_category = self.categories.first().map(|c| c.id);
@@ -520,8 +532,27 @@ impl StoreState {
                 }
                 self.touch();
             }
-            // Handled by the sub-zero / GC slices of the store (mlc-ui-system).
-            Event::GcFinished { .. } | Event::Subzero(_) => {}
+            Event::GcFinished { category, report } => {
+                if self.gc_reports.get(category) != Some(report) {
+                    self.gc_reports.insert(*category, report.clone());
+                    self.touch();
+                }
+            }
+            Event::Subzero(ev) => {
+                let mut followup = Followup::None;
+                let mut changed = self.subzero.apply(ev);
+                // Events only flow when sub-zero is reachable.
+                if self.subzero.link != SubzeroLink::Connected {
+                    if matches!(self.subzero.link, SubzeroLink::Unavailable(_)) {
+                        followup = Followup::RefetchSubzero;
+                    }
+                    changed |= self.subzero.set_link(SubzeroLink::Connected);
+                }
+                if changed {
+                    self.touch();
+                }
+                return followup;
+            }
             Event::Lagged { .. } => return Followup::RefetchAll,
         }
         Followup::None
@@ -618,6 +649,27 @@ impl StoreState {
     }
 
     pub fn auth_for(&self, provider: &ProviderId) -> Option<&AuthStatus> { self.auth.iter().find(|a| &a.provider == provider) }
+
+    /// Display name of a process owner: agent names are resolved from `agents`.
+    pub fn owner_name(&self, owner: &ProcOwner) -> String {
+        match owner {
+            ProcOwner::SubZero => "sub-zero".into(),
+            ProcOwner::Daemon(n) => format!("daemon {n}"),
+            ProcOwner::Ui => "Malachite UI".into(),
+            ProcOwner::Agent(a) => self.agents.get(a).map(|a| a.spec.name.clone()).unwrap_or_else(|| format!("agent {}", short_id(&a.to_string()))),
+            ProcOwner::Cli => "mlc CLI".into(),
+            ProcOwner::Other(s) => s.clone(),
+        }
+    }
+
+    /// Apply a mutation of the sub-zero slice; bumps the revision only when it changed.
+    pub fn update_subzero(&mut self, f: impl FnOnce(&mut SubzeroState) -> bool) -> bool {
+        let changed = f(&mut self.subzero);
+        if changed {
+            self.touch();
+        }
+        changed
+    }
 
     /// All rooms of a category (text channels and forum threads), in sidebar order.
     pub fn rooms_of(&self, category: CategoryId) -> Vec<Room> {
@@ -733,4 +785,343 @@ fn sort_channels(list: &mut [Channel]) {
 
 fn sort_threads(list: &mut [ForumThread]) {
     list.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(b.created_ms.cmp(&a.created_ms)));
+}
+
+fn short_id(s: &str) -> &str { &s[s.len().saturating_sub(6)..] }
+
+// ───────────────────────────── sub-zero slice ─────────────────────────────
+
+/// Max enforcement notices kept.
+const MAX_ENFORCEMENTS: usize = 64;
+
+/// Whether the sub-zero slice is backed by a reachable sub-zero.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SubzeroLink {
+    /// Not fetched yet (initial state, or a fetch is in flight).
+    #[default]
+    Unknown,
+    Connected,
+    /// The daemon answered `Unavailable` (or another error): the UI shows
+    /// "sub-zero not connected" with the reason.
+    Unavailable(String),
+}
+
+/// One graduated enforcement step, as reported by `SzEvent::Enforced`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EnforcementNotice {
+    pub key: ProcKey,
+    pub owner: ProcOwner,
+    pub action: EnforceAction,
+    pub reason: String,
+    pub at_ms: Millis,
+}
+
+/// `SzEvent::UiRolledBack`, shown as a toast line until dismissed.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RollbackNotice {
+    pub from: String,
+    pub to: String,
+    pub reason: String,
+    pub at_ms: Millis,
+}
+
+/// Why a process is in the "Needs you" list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttentionReason {
+    /// Past its estimate × grace.
+    Overdue,
+    /// No predictable end (never auto-closed).
+    Unbounded,
+    /// sub-zero raised `NeedsAttention` for another reason.
+    Flagged,
+}
+
+/// The sub-zero part of [`StoreState`]. Every mutator returns whether
+/// anything actually changed (views memoize on that).
+#[derive(Clone, Debug, Default)]
+pub struct SubzeroState {
+    pub link: SubzeroLink,
+    /// Live supervised processes (exited ones are dropped).
+    pub procs: BTreeMap<ProcKey, ProcInfo>,
+    pub budget: Option<BudgetUsage>,
+    /// Sorted by name.
+    pub daemons: Vec<DaemonInfo>,
+    /// Newest first.
+    pub ui_builds: Vec<UiBuild>,
+    /// Processes sub-zero raised `NeedsAttention` for.
+    pub flagged: HashSet<ProcKey>,
+    /// Processes the human acknowledged (no longer in the attention list).
+    pub acknowledged: HashSet<ProcKey>,
+    /// Candidate builds whose "Apply new UI" card was dismissed.
+    pub dismissed_builds: HashSet<String>,
+    /// Recent enforcement steps, newest last.
+    pub enforcements: VecDeque<EnforcementNotice>,
+    pub rollback: Option<RollbackNotice>,
+    /// Bumped on every change of this slice (finer than `StoreState::revision`).
+    pub revision: u64,
+}
+
+impl SubzeroState {
+    fn bump(&mut self) -> bool {
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    pub fn is_connected(&self) -> bool { self.link == SubzeroLink::Connected }
+
+    pub fn set_link(&mut self, link: SubzeroLink) -> bool {
+        if self.link == link {
+            return false;
+        }
+        self.link = link;
+        self.bump()
+    }
+
+    /// Replace the process list (prunes flags of processes that are gone).
+    pub fn set_procs(&mut self, procs: Vec<ProcInfo>) -> bool {
+        let new: BTreeMap<ProcKey, ProcInfo> =
+            procs.into_iter().filter(|p| !matches!(p.state, ProcState::Exited { .. })).map(|p| (p.key, p)).collect();
+        let flagged_before = self.flagged.len();
+        let acked_before = self.acknowledged.len();
+        self.flagged.retain(|k| new.contains_key(k));
+        self.acknowledged.retain(|k| new.contains_key(k));
+        let pruned = self.flagged.len() != flagged_before || self.acknowledged.len() != acked_before;
+        if new == self.procs {
+            return if pruned { self.bump() } else { false };
+        }
+        self.procs = new;
+        self.bump()
+    }
+
+    /// Insert or replace a process. A process in state `Exited` is removed.
+    pub fn upsert_proc(&mut self, p: ProcInfo) -> bool {
+        if matches!(p.state, ProcState::Exited { .. }) {
+            return self.remove_proc(p.key);
+        }
+        if self.procs.get(&p.key) == Some(&p) {
+            return false;
+        }
+        self.procs.insert(p.key, p);
+        self.bump()
+    }
+
+    pub fn remove_proc(&mut self, key: ProcKey) -> bool {
+        let a = self.flagged.remove(&key);
+        let b = self.acknowledged.remove(&key);
+        if self.procs.remove(&key).is_some() || a || b { self.bump() } else { false }
+    }
+
+    pub fn set_budget(&mut self, budget: Option<BudgetUsage>) -> bool {
+        if self.budget == budget {
+            return false;
+        }
+        self.budget = budget;
+        self.bump()
+    }
+
+    pub fn set_daemons(&mut self, mut daemons: Vec<DaemonInfo>) -> bool {
+        daemons.sort_by(|a, b| a.name.cmp(&b.name));
+        if self.daemons == daemons {
+            return false;
+        }
+        self.daemons = daemons;
+        self.bump()
+    }
+
+    pub fn upsert_daemon(&mut self, d: DaemonInfo) -> bool {
+        match self.daemons.iter_mut().find(|x| x.name == d.name) {
+            Some(x) if *x == d => return false,
+            Some(x) => *x = d,
+            None => {
+                self.daemons.push(d);
+                self.daemons.sort_by(|a, b| a.name.cmp(&b.name));
+            }
+        }
+        self.bump()
+    }
+
+    pub fn set_ui_builds(&mut self, mut builds: Vec<UiBuild>) -> bool {
+        sort_builds(&mut builds);
+        if self.ui_builds == builds {
+            return false;
+        }
+        self.ui_builds = builds;
+        self.bump()
+    }
+
+    /// Insert or replace a build. Only one build is `current` / `previous`.
+    pub fn upsert_ui_build(&mut self, b: UiBuild) -> bool {
+        if self.ui_builds.contains(&b) {
+            return false;
+        }
+        for x in self.ui_builds.iter_mut().filter(|x| x.id != b.id) {
+            if b.current {
+                x.current = false;
+            }
+            if b.previous {
+                x.previous = false;
+            }
+        }
+        match self.ui_builds.iter_mut().find(|x| x.id == b.id) {
+            Some(x) => *x = b,
+            None => self.ui_builds.push(b),
+        }
+        sort_builds(&mut self.ui_builds);
+        self.bump()
+    }
+
+    /// Mark a process as needing the human (`SzEvent::NeedsAttention`).
+    pub fn flag(&mut self, p: ProcInfo) -> bool {
+        let key = p.key;
+        let mut changed = self.upsert_proc(p);
+        if self.procs.contains_key(&key) {
+            changed |= self.flagged.insert(key);
+            changed |= self.acknowledged.remove(&key);
+        }
+        if changed { self.bump() } else { false }
+    }
+
+    /// The human acknowledged `key` (or extended it): drop it from the attention list.
+    pub fn acknowledge(&mut self, key: ProcKey) -> bool {
+        let a = self.flagged.remove(&key);
+        let b = self.procs.contains_key(&key) && self.acknowledged.insert(key);
+        if a || b { self.bump() } else { false }
+    }
+
+    /// The deadline of `key` was pushed out: no longer flagged (an unbounded
+    /// process that stays unbounded is still listed).
+    pub fn clear_flag(&mut self, key: ProcKey) -> bool {
+        if self.flagged.remove(&key) { self.bump() } else { false }
+    }
+
+    pub fn dismiss_build(&mut self, id: &str) -> bool {
+        if self.dismissed_builds.insert(id.to_string()) { self.bump() } else { false }
+    }
+
+    pub fn clear_rollback(&mut self) -> bool {
+        if self.rollback.take().is_some() { self.bump() } else { false }
+    }
+
+    /// Apply a sub-zero event. Returns whether anything changed.
+    pub fn apply(&mut self, ev: &SzEvent) -> bool {
+        match ev {
+            SzEvent::ProcStarted(p) | SzEvent::ProcUpdated(p) => self.upsert_proc(p.clone()),
+            SzEvent::ProcExited { key, .. } => self.remove_proc(*key),
+            SzEvent::Enforced { key, owner, action, reason } => {
+                self.enforcements.push_back(EnforcementNotice {
+                    key: *key,
+                    owner: owner.clone(),
+                    action: action.clone(),
+                    reason: reason.clone(),
+                    at_ms: now_ms(),
+                });
+                while self.enforcements.len() > MAX_ENFORCEMENTS {
+                    self.enforcements.pop_front();
+                }
+                if matches!(action, EnforceAction::Reaped) {
+                    self.remove_proc(*key);
+                }
+                self.bump()
+            }
+            SzEvent::NeedsAttention(p) => self.flag(p.clone()),
+            SzEvent::BudgetUpdated(b) => self.set_budget(Some(b.clone())),
+            SzEvent::DaemonChanged(d) => self.upsert_daemon(d.clone()),
+            SzEvent::UiBuildChanged(b) => self.upsert_ui_build(b.clone()),
+            SzEvent::UiRolledBack { from, to, reason } => {
+                self.rollback = Some(RollbackNotice { from: from.clone(), to: to.clone(), reason: reason.clone(), at_ms: now_ms() });
+                for b in self.ui_builds.iter_mut() {
+                    b.current = b.id == *to;
+                    b.previous = false;
+                }
+                self.bump()
+            }
+        }
+    }
+
+    // ── queries ──
+
+    pub fn proc(&self, key: ProcKey) -> Option<&ProcInfo> { self.procs.get(&key) }
+
+    /// Why `p` needs the human, if it does: overdue, unbounded or flagged
+    /// by sub-zero, and not acknowledged.
+    pub fn attention_reason(&self, p: &ProcInfo) -> Option<AttentionReason> {
+        if self.acknowledged.contains(&p.key) || matches!(p.state, ProcState::Terminating | ProcState::Exited { .. }) {
+            return None;
+        }
+        if p.state == ProcState::Overdue {
+            Some(AttentionReason::Overdue)
+        } else if p.lifetime == LifetimeKind::Unbounded {
+            Some(AttentionReason::Unbounded)
+        } else if self.flagged.contains(&p.key) {
+            Some(AttentionReason::Flagged)
+        } else {
+            None
+        }
+    }
+
+    pub fn needs_attention(&self, p: &ProcInfo) -> bool { self.attention_reason(p).is_some() }
+
+    /// The "Needs you" list: overdue first, then oldest first.
+    pub fn attention(&self) -> Vec<&ProcInfo> {
+        let mut v: Vec<&ProcInfo> = self.procs.values().filter(|p| self.needs_attention(p)).collect();
+        v.sort_by_key(|p| (p.state != ProcState::Overdue, p.started_ms, p.key));
+        v
+    }
+
+    /// Processes grouped by owner: agents, daemons, UI, CLI, others, sub-zero;
+    /// within a group oldest first.
+    pub fn by_owner(&self) -> Vec<(ProcOwner, Vec<&ProcInfo>)> {
+        let mut groups: Vec<(ProcOwner, Vec<&ProcInfo>)> = Vec::new();
+        for p in self.procs.values() {
+            match groups.iter_mut().find(|(o, _)| *o == p.owner) {
+                Some((_, v)) => v.push(p),
+                None => groups.push((p.owner.clone(), vec![p])),
+            }
+        }
+        for (_, v) in groups.iter_mut() {
+            v.sort_by_key(|p| (p.started_ms, p.key));
+        }
+        groups.sort_by(|(a, av), (b, bv)| {
+            owner_rank(a).cmp(&owner_rank(b)).then(av[0].started_ms.cmp(&bv[0].started_ms)).then(a.tag().cmp(&b.tag()))
+        });
+        groups
+    }
+
+    pub fn daemon(&self, name: &str) -> Option<&DaemonInfo> { self.daemons.iter().find(|d| d.name == name) }
+
+    pub fn current_build(&self) -> Option<&UiBuild> { self.ui_builds.iter().find(|b| b.current) }
+
+    pub fn previous_build(&self) -> Option<&UiBuild> { self.ui_builds.iter().find(|b| b.previous) }
+
+    /// The newest staged, never-run build that was not dismissed: the
+    /// "Apply new UI" card shows it.
+    pub fn candidate_build(&self) -> Option<&UiBuild> {
+        self.ui_builds
+            .iter()
+            .find(|b| b.status == UiBuildStatus::Candidate && !b.current && !self.dismissed_builds.contains(&b.id))
+    }
+
+    /// Total CPU (cores) and memory (bytes) used: the budget's totals when
+    /// known, else summed over the live processes.
+    pub fn usage(&self) -> (f32, u64) {
+        match &self.budget {
+            Some(b) => (b.cpu_cores, b.mem_bytes),
+            None => self.procs.values().fold((0.0, 0), |(c, m), p| (c + p.cpu_cores, m + p.mem_bytes)),
+        }
+    }
+}
+
+fn owner_rank(o: &ProcOwner) -> u8 {
+    match o {
+        ProcOwner::Agent(_) => 0,
+        ProcOwner::Daemon(_) => 1,
+        ProcOwner::Ui => 2,
+        ProcOwner::Cli => 3,
+        ProcOwner::Other(_) => 4,
+        ProcOwner::SubZero => 5,
+    }
+}
+
+fn sort_builds(list: &mut [UiBuild]) {
+    list.sort_by(|a, b| b.created_ms.cmp(&a.created_ms).then(b.id.cmp(&a.id)));
 }

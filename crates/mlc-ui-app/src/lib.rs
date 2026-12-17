@@ -20,7 +20,7 @@ use gpui::{
 };
 use mlc_ui_state::{AppStore, DataSource};
 
-pub use app::{DismissError, LAYOUT_POLL, MalachiteRoot, Quit, ResetLayout};
+pub use app::{DismissError, LAYOUT_POLL, MalachiteRoot, Quit, ResetLayout, ShowDaemons, ShowProcesses};
 pub use layout::{LAYOUT_SETTING, default_layout, parse_saved_layout};
 
 /// Initialise all UI globals on `source`: theme, kit, workspace, the global
@@ -35,7 +35,19 @@ pub fn init(source: Arc<dyn DataSource>, cx: &mut App) -> Entity<AppStore> {
     mlc_ui_nav::register(cx);
     mlc_ui_chat::register(cx);
     mlc_ui_system::register(cx);
-    mlc_ui_kdl::register(cx);
+    // The widget-dir watcher is started separately ([`start_watchers`]): GPUI's
+    // deterministic test scheduler rejects the FSEvents thread.
+    mlc_ui_kdl::register_with_dir(cx, mlc_protocol::paths::ui_widgets_dir(), false);
+    mlc_ui_kdl::set_open_widget_handler(cx, |kind, _window, cx| {
+        let kind = kind.to_string();
+        for_main_window(cx, move |root, window, cx| root.show_kind(&kind, window, cx));
+    });
+    cx.on_action(|_: &ShowProcesses, cx| {
+        for_main_window(cx, |root, window, cx| root.show_kind("processes", window, cx));
+    });
+    cx.on_action(|_: &ShowDaemons, cx| {
+        for_main_window(cx, |root, window, cx| root.show_kind("daemons", window, cx));
+    });
 
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &ResetLayout, cx| {
@@ -48,6 +60,13 @@ pub fn init(source: Arc<dyn DataSource>, cx: &mut App) -> Entity<AppStore> {
     cx.bind_keys([KeyBinding::new(quit, Quit, None)]);
     set_menus(cx);
     store
+}
+
+/// Start the live watchers (KDL widget directory). Real app only, after [`init`].
+pub fn start_watchers(cx: &mut App) {
+    if let Some(lib) = mlc_ui_kdl::KdlLibrary::try_global(cx) {
+        lib.update(cx, |l, cx| l.start_watching(cx));
+    }
 }
 
 /// Run `f` on the active Malachite window (or the first one if none is active).
@@ -92,7 +111,12 @@ pub fn set_menus(cx: &mut App) {
             MenuItem::os_action("Paste", Paste, OsAction::Paste),
             MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
         ]),
-        Menu::new("View").items([MenuItem::action("Reset Layout", ResetLayout)]),
+        Menu::new("View").items([
+            MenuItem::action("Processes", ShowProcesses),
+            MenuItem::action("Daemons", ShowDaemons),
+            MenuItem::separator(),
+            MenuItem::action("Reset Layout", ResetLayout),
+        ]),
     ]);
 }
 

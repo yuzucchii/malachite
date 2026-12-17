@@ -1,4 +1,10 @@
 //! [`ClaudeCodeBackend`]: one long-lived `claude -p` stream-json process per agent.
+//!
+//! Process discipline: `claude` runs as the leader of its own process group,
+//! tagged for sub-zero (`MLC_SZ`, owner = the agent, lifetime `lease`). Stopping
+//! or dropping a session — and an unexpected exit of `claude` — ends the whole
+//! group (SIGTERM, then SIGKILL after `interrupt_grace`), so its descendants
+//! (the `mlc mcp` bridge, Bash tool commands, language servers) never orphan.
 
 use crate::bridge::BridgeProxy;
 use crate::sandbox::{claude_profile, default_deny_paths, is_withheld_env, sandbox_default, ClaudeSandbox, SANDBOX_EXEC};
@@ -7,7 +13,8 @@ use futures::channel::mpsc::{self, UnboundedSender};
 use futures::stream::BoxStream;
 use futures::StreamExt;
 use mlc_llm::{AgentBackend, AgentEvent, AgentSession, AgentSessionConfig, LlmError, LlmResult};
-use mlc_protocol::{ModelInfo, ProviderId};
+use mlc_protocol::subzero::{tag_env_here, LifetimeKind, ProcOwner};
+use mlc_protocol::{AgentId, ModelInfo, ProviderId};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -321,12 +328,23 @@ impl ClaudeSession {
 impl Drop for ClaudeSession {
     fn drop(&mut self) {
         self.shared.shut_down.store(true, Ordering::SeqCst);
-        // Closing stdin makes `claude -p` exit; kill_on_drop covers the rest.
+        // Closing stdin makes `claude -p` exit; the group is terminated too.
         if let Ok(mut p) = self.shared.proc.try_lock()
             && let Some(p) = p.take()
-                && p.alive.load(Ordering::SeqCst) {
-                    signal(p.pid, libc::SIGTERM);
+        {
+            let grace = self.shared.interrupt_grace;
+            let pgid = p.pid;
+            drop(p);
+            if group_alive(pgid) {
+                signal_group(pgid, libc::SIGTERM);
+                match tokio::runtime::Handle::try_current() {
+                    Ok(h) => {
+                        h.spawn(terminate_group(pgid, grace));
+                    }
+                    Err(_) => tracing::debug!(target: "mlc_claude_code", "no runtime: process group {pgid} got SIGTERM only"),
                 }
+            }
+        }
     }
 }
 
@@ -377,6 +395,49 @@ fn signal(pid: u32, sig: libc::c_int) {
     }
 }
 
+/// Signal the process group led by the `claude` process we spawned
+/// (`process_group(0)`: pgid = its pid).
+fn signal_group(pgid: u32, sig: libc::c_int) {
+    if pgid > 1 {
+        // SAFETY: plain killpg(2) on the group created for our child.
+        unsafe {
+            libc::killpg(pgid as libc::pid_t, sig);
+        }
+    }
+}
+
+/// Does the process group still have members?
+fn group_alive(pgid: u32) -> bool {
+    // SAFETY: signal 0 only checks for existence/permission.
+    pgid > 1 && unsafe { libc::killpg(pgid as libc::pid_t, 0) } == 0
+}
+
+/// End every process left in the group: SIGTERM, then SIGKILL once `grace`
+/// has passed. Returns as soon as the group is empty.
+async fn terminate_group(pgid: u32, grace: Duration) {
+    if !group_alive(pgid) {
+        return;
+    }
+    signal_group(pgid, libc::SIGTERM);
+    let deadline = tokio::time::Instant::now() + grace;
+    while group_alive(pgid) {
+        if tokio::time::Instant::now() >= deadline {
+            tracing::warn!(target: "mlc_claude_code", "process group {pgid} survived SIGTERM; sending SIGKILL");
+            signal_group(pgid, libc::SIGKILL);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// sub-zero owner of an agent's `claude` process tree.
+fn agent_owner(agent_id: &str) -> ProcOwner {
+    match agent_id.parse::<AgentId>() {
+        Ok(id) => ProcOwner::Agent(id),
+        Err(_) => ProcOwner::Other(format!("agent-{agent_id}")),
+    }
+}
+
 impl Shared {
     async fn spawn(this: &Arc<Shared>) -> LlmResult<Proc> {
         let resume = this.session_id.lock().unwrap().clone();
@@ -406,11 +467,27 @@ impl Shared {
             // Nested launches from inside a Claude Code terminal are refused otherwise.
             .env_remove("CLAUDECODE")
             .env("MLC_AGENT_ID", &this.cfg.agent_id)
+            // Own process group: stop/drop/exit end claude's descendants too.
+            .process_group(0)
             .kill_on_drop(true);
+        // sub-zero attribution; inherited by the MCP bridge, Bash tools, LSPs…
+        for (k, v) in tag_env_here(&agent_owner(&this.cfg.agent_id), LifetimeKind::Lease, None, Some("claude")) {
+            cmd.env(k, v);
+        }
         let mut child = cmd
             .spawn()
             .map_err(|e| LlmError::Transport(format!("failed to spawn {}: {e}", this.binary.display())))?;
         let pid = child.id().unwrap_or(0);
+        if pid > 0 {
+            // Hardened-runtime / platform binaries hide their env tag: report explicitly.
+            mlc_protocol::subzero::report_spawn(mlc_protocol::subzero::Spawned {
+                pid,
+                owner: agent_owner(&this.cfg.agent_id),
+                lifetime: LifetimeKind::Lease,
+                deadline_ms: None,
+                signature: Some("claude".into()),
+            });
+        }
         let stdin = child.stdin.take().ok_or_else(|| LlmError::Transport("no stdin".into()))?;
         let stdout = child.stdout.take().ok_or_else(|| LlmError::Transport("no stdout".into()))?;
         let stderr = child.stderr.take();
@@ -438,6 +515,7 @@ impl Shared {
         let sh = Arc::downgrade(this);
         let alive_r = alive.clone();
         let exited_r = exited.clone();
+        let grace = this.interrupt_grace;
         tokio::spawn(async move {
             let mut mapper = StreamMapper::new();
             let mut lines = BufReader::new(stdout).lines();
@@ -499,6 +577,9 @@ impl Shared {
                 }
             }
             exited_r.notify_waiters();
+            // Whatever claude left behind in its group (it crashed, or was
+            // killed) is ended too.
+            terminate_group(pid, grace).await;
         });
 
         Ok(Proc { stdin, pid, generation, alive, exited })
@@ -601,7 +682,7 @@ impl Shared {
                 }
                 if let Some(pid) = this.current_pid().await {
                     tracing::warn!(target: "mlc_claude_code", "turn did not stop; sending signal {sig} to claude");
-                    signal(pid, sig);
+                    if sig == libc::SIGKILL { signal_group(pid, sig) } else { signal(pid, sig) }
                 }
             }
         });
@@ -663,6 +744,9 @@ impl Shared {
         Ok(rx.boxed())
     }
 
+    /// Stop the process and everything in its group: stdin EOF (claude -p
+    /// exits on its own), then SIGTERM to the group, then SIGKILL after
+    /// `interrupt_grace`. The session id is kept.
     async fn shutdown(&self) -> LlmResult<()> {
         self.shut_down.store(true, Ordering::SeqCst);
         let proc = self.proc.lock().await.take();
@@ -672,15 +756,10 @@ impl Shared {
         tokio::pin!(notified);
         notified.as_mut().enable();
         drop(stdin); // EOF → claude -p exits after the current turn
-        if !alive.load(Ordering::SeqCst) {
-            return Ok(());
+        if alive.load(Ordering::SeqCst) {
+            let _ = tokio::time::timeout(Duration::from_secs(3), notified.as_mut()).await;
         }
-        if tokio::time::timeout(Duration::from_secs(3), notified.as_mut()).await.is_err() && alive.load(Ordering::SeqCst) {
-            signal(pid, libc::SIGTERM);
-            if tokio::time::timeout(Duration::from_secs(2), notified.as_mut()).await.is_err() && alive.load(Ordering::SeqCst) {
-                signal(pid, libc::SIGKILL);
-            }
-        }
+        terminate_group(pid, self.interrupt_grace).await;
         Ok(())
     }
 }

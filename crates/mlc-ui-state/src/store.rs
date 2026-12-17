@@ -7,13 +7,15 @@
 //! also applied to the state immediately (events that follow are idempotent).
 
 use crate::source::{ConnectionState, DataSource, SourceEvent};
-use crate::state::{Followup, HISTORY_PAGE, REFRESH_PAGE, StoreState};
+use crate::state::{Followup, HISTORY_PAGE, REFRESH_PAGE, StoreState, SubzeroLink};
 use futures::StreamExt;
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, Task};
+use mlc_protocol::subzero::{BudgetOverrides, DaemonInfo, ProcKey, SzRequest, SzResponse};
 use mlc_protocol::*;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Events emitted by [`AppStore`] (subscribe with `cx.subscribe`).
 #[derive(Clone, Debug, PartialEq)]
@@ -46,6 +48,30 @@ impl Deref for AppStore {
 }
 
 fn unexpected(r: Response) -> String { format!("unexpected response: {r:?}") }
+
+fn sz_unexpected(r: SzResponse) -> String { format!("unexpected sub-zero response: {r:?}") }
+
+/// Unwrap `Response::Subzero`.
+fn sz_response(r: Response) -> Result<SzResponse, String> {
+    match r {
+        Response::Subzero(s) => Ok(s),
+        other => Err(unexpected(other)),
+    }
+}
+
+/// Apply whatever entity a sub-zero response carries to the slice.
+fn apply_sz_response(state: &mut StoreState, r: &SzResponse) -> bool {
+    state.update_subzero(|sz| match r {
+        SzResponse::Proc(p) => sz.upsert_proc(p.clone()),
+        SzResponse::Procs(v) => sz.set_procs(v.clone()),
+        SzResponse::Budget(b) => sz.set_budget(Some(b.clone())),
+        SzResponse::Daemon(d) => sz.upsert_daemon(d.clone()),
+        SzResponse::Daemons(v) => sz.set_daemons(v.clone()),
+        SzResponse::UiBuild(b) => sz.upsert_ui_build(b.clone()),
+        SzResponse::UiBuilds(v) => sz.set_ui_builds(v.clone()),
+        SzResponse::Ok | SzResponse::Hello { .. } | SzResponse::Status(_) => false,
+    })
+}
 
 /// `expect!(Response::X(v) => v)` builds a `Response -> Result<T, String>` mapper.
 macro_rules! expect {
@@ -104,7 +130,9 @@ impl AppStore {
     pub fn source_name(&self) -> &'static str { self.source.name() }
 
     fn handle_source_events(&mut self, batch: Vec<SourceEvent>, cx: &mut Context<Self>) {
+        let before = self.state.revision;
         let mut refetch = false;
+        let mut refetch_subzero = false;
         let mut refresh: Vec<(Room, MessageId)> = Vec::new();
         for ev in batch {
             match ev {
@@ -117,6 +145,7 @@ impl AppStore {
                 SourceEvent::Event(ev) => match self.state.apply(&ev) {
                     Followup::None => {}
                     Followup::RefetchAll => refetch = true,
+                    Followup::RefetchSubzero => refetch_subzero = true,
                     Followup::RefetchMessage { room, id } => {
                         if !refresh.contains(&(room, id)) {
                             refresh.push((room, id));
@@ -127,11 +156,16 @@ impl AppStore {
         }
         if refetch {
             self.refetch_all(cx);
+        } else if refetch_subzero {
+            self.refresh_subzero(cx).detach();
         }
         for (room, id) in refresh {
             self.refetch_message(room, id, cx);
         }
-        cx.notify();
+        // Only notify on real change: views memoize on it.
+        if self.state.revision != before {
+            cx.notify();
+        }
     }
 
     fn report_error(&mut self, error: String, cx: &mut Context<Self>) {
@@ -180,6 +214,7 @@ impl AppStore {
     /// models, then reload every room whose history had been requested.
     /// Called automatically on (re)connect and on `Event::Lagged`.
     pub fn refetch_all(&mut self, cx: &mut Context<Self>) {
+        self.refresh_subzero(cx).detach();
         let rooms = self.state.invalidate_rooms();
         let src = self.source.clone();
         cx.spawn(async move |this, cx| {
@@ -649,5 +684,169 @@ impl AppStore {
 
     pub fn set_setting(&mut self, key: String, value: serde_json::Value, cx: &mut Context<Self>) -> Task<Result<(), String>> {
         self.request(Request::SetSetting { key, value }, cx, |_| Ok(()), |_, _, _| {})
+    }
+    // ───────────────────────────── sub-zero ─────────────────────────────
+
+    /// Refetch the sub-zero slice (processes, budget, daemons, UI builds).
+    /// Called on (re)connect. When sub-zero is not reachable (the daemon
+    /// answers `Unavailable`) the slice is marked
+    /// [`SubzeroLink::Unavailable`] and the task resolves to that error; it
+    /// is not reported as an action error.
+    pub fn refresh_subzero(&mut self, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        let src = self.source.clone();
+        let call = move |request: SzRequest| {
+            let f = src.call(Request::Subzero { request });
+            async move { f.await.and_then(sz_response) }
+        };
+        let (procs, budget, daemons, builds) = (
+            call(SzRequest::ListProcs { owner: None }),
+            call(SzRequest::Budget),
+            call(SzRequest::ListDaemons),
+            call(SzRequest::ListUiBuilds),
+        );
+        cx.spawn(async move |this, cx| {
+            let (procs, budget, daemons, builds) = futures::join!(procs, budget, daemons, builds);
+            this.update(cx, |s, cx| {
+                let before = s.state.revision;
+                let out = match procs {
+                    Ok(SzResponse::Procs(p)) => {
+                        s.state.update_subzero(|sz| sz.set_link(SubzeroLink::Connected) | sz.set_procs(p));
+                        if let Ok(SzResponse::Budget(b)) = budget {
+                            s.state.update_subzero(|sz| sz.set_budget(Some(b)));
+                        }
+                        if let Ok(SzResponse::Daemons(d)) = daemons {
+                            s.state.update_subzero(|sz| sz.set_daemons(d));
+                        }
+                        if let Ok(SzResponse::UiBuilds(b)) = builds {
+                            s.state.update_subzero(|sz| sz.set_ui_builds(b));
+                        }
+                        Ok(())
+                    }
+                    Ok(other) => {
+                        let e = sz_unexpected(other);
+                        s.state.update_subzero(|sz| sz.set_link(SubzeroLink::Unavailable(e.clone())));
+                        Err(e)
+                    }
+                    Err(e) => {
+                        tracing::debug!("mlc-ui-state: sub-zero not available: {e}");
+                        s.state.update_subzero(|sz| sz.set_link(SubzeroLink::Unavailable(e.clone())));
+                        Err(e)
+                    }
+                };
+                if s.state.revision != before {
+                    cx.notify();
+                }
+                out
+            })
+            .map_err(|e| e.to_string())?
+        })
+    }
+
+    /// Send a sub-zero request; applies the returned entity (if any) and
+    /// then `on_ok`; notifies only when the state changed; reports errors.
+    fn sz_request<T: 'static>(
+        &self,
+        request: SzRequest,
+        cx: &mut Context<Self>,
+        map: impl FnOnce(&SzResponse) -> Result<T, String> + 'static,
+        on_ok: impl FnOnce(&mut StoreState, &T) -> bool + 'static,
+    ) -> Task<Result<T, String>> {
+        let fut = self.source.call(Request::Subzero { request });
+        cx.spawn(async move |this, cx| {
+            let res = fut.await.and_then(sz_response);
+            this.update(cx, |store, cx| match res {
+                Ok(r) => {
+                    let before = store.state.revision;
+                    let out = map(&r);
+                    if let Ok(v) = &out {
+                        apply_sz_response(&mut store.state, &r);
+                        on_ok(&mut store.state, v);
+                    }
+                    if store.state.revision != before {
+                        cx.notify();
+                    }
+                    if let Err(e) = &out {
+                        store.report_error(e.clone(), cx);
+                    }
+                    out
+                }
+                Err(e) => {
+                    store.report_error(e.clone(), cx);
+                    Err(e)
+                }
+            })
+            .map_err(|e| e.to_string())?
+        })
+    }
+
+    /// Graduated TERM → KILL of the process group of `key`.
+    pub fn sz_kill(&mut self, key: ProcKey, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        self.sz_request(SzRequest::Kill { key }, cx, |_| Ok(()), |_, _| false)
+    }
+
+    /// Push the deadline of `key` out by `by` (e.g. "Extend 10m").
+    pub fn sz_extend(&mut self, key: ProcKey, by: Duration, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        let by_ms = Some(by.as_millis().min(u64::MAX as u128) as u64);
+        self.sz_request(SzRequest::Extend { key, by_ms }, cx, |_| Ok(()), move |s, _| s.update_subzero(|sz| sz.clear_flag(key)))
+    }
+
+    /// Acknowledge an overdue / unbounded process so it stops being flagged.
+    pub fn sz_ack(&mut self, key: ProcKey, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        self.sz_request(SzRequest::Extend { key, by_ms: None }, cx, |_| Ok(()), move |s, _| s.update_subzero(|sz| sz.acknowledge(key)))
+    }
+
+    /// Write `daemons/<name>.bash` running this process's argv (not enabled).
+    /// Resolves to the new daemon when sub-zero returns it.
+    pub fn sz_promote(&mut self, key: ProcKey, name: String, cx: &mut Context<Self>) -> Task<Result<Option<DaemonInfo>, String>> {
+        self.sz_request(
+            SzRequest::PromoteToDaemon { key, name },
+            cx,
+            |r| match r {
+                SzResponse::Daemon(d) => Ok(Some(d.clone())),
+                _ => Ok(None),
+            },
+            |_, _| false,
+        )
+    }
+
+    /// Change the budget overrides (`subzero/config.toml`).
+    pub fn sz_set_budget(&mut self, overrides: BudgetOverrides, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        self.sz_request(SzRequest::SetBudget { overrides }, cx, |_| Ok(()), |_, _| false)
+    }
+
+    pub fn daemon_enable(&mut self, name: String, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        self.sz_request(SzRequest::EnableDaemon { name }, cx, |_| Ok(()), |_, _| false)
+    }
+
+    pub fn daemon_disable(&mut self, name: String, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        self.sz_request(SzRequest::DisableDaemon { name }, cx, |_| Ok(()), |_, _| false)
+    }
+
+    pub fn daemon_restart(&mut self, name: String, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        self.sz_request(SzRequest::RestartDaemon { name }, cx, |_| Ok(()), |_, _| false)
+    }
+
+    /// Make UI build `id` current (sub-zero restarts the UI; 30 s probation).
+    pub fn ui_apply(&mut self, id: String, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        self.sz_request(SzRequest::ApplyUiBuild { id }, cx, |_| Ok(()), |_, _| false)
+    }
+
+    /// Switch back to the previous UI build.
+    pub fn ui_rollback(&mut self, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        self.sz_request(SzRequest::RollbackUi, cx, |_| Ok(()), |_, _| false)
+    }
+
+    /// Hide the "Apply new UI" card for candidate `id` (local only).
+    pub fn ui_dismiss(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.state.update_subzero(|sz| sz.dismiss_build(id)) {
+            cx.notify();
+        }
+    }
+
+    /// Hide the "UI rolled back" notice (local only).
+    pub fn dismiss_rollback_notice(&mut self, cx: &mut Context<Self>) {
+        if self.state.update_subzero(|sz| sz.clear_rollback()) {
+            cx.notify();
+        }
     }
 }

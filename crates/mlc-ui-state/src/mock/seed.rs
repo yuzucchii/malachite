@@ -1,6 +1,7 @@
 //! Demo data for [`super::MockSource`].
 
-use super::{Db, MockInner};
+use super::{Db, MIB, MockInner, ProcSpec};
+use mlc_protocol::subzero::{EstimateSource, LifetimeKind, ProcOwner};
 use mlc_protocol::*;
 use serde_json::json;
 use std::path::PathBuf;
@@ -207,6 +208,66 @@ pub(super) fn seed(inner: &Arc<MockInner>) {
     push(db, web.id, Room::thread(ideas.id, dark.id), Author::Human, 2000, vec![text("Respect `prefers-color-scheme` and add a toggle.")], MessageStatus::Complete);
 
     db.settings.insert("ui.demo".into(), json!(true));
+
+    seed_processes(db, &[&atlas, &quill, &bolt, &iris]);
+}
+
+/// Fake supervised processes: each agent has its backend (a lease) and a
+/// bounded tool call; Iris runs an unbounded `vite dev` and Bolt an overdue
+/// `cargo test` (both show up under "Needs you").
+fn seed_processes(db: &mut Db, agents: &[&AgentInfo]) {
+    const SEC: u64 = 1000;
+    for (i, a) in agents.iter().enumerate() {
+        let owner = ProcOwner::Agent(a.id);
+        let backend: &[&str] = if a.spec.provider == ProviderId::ClaudeCode {
+            &["claude", "-p", "--output-format", "stream-json", "--input-format", "stream-json", "--permission-prompt-tool", "mcp__mlc__authorize"]
+        } else {
+            &["mlc", "mcp", "--stdio"]
+        };
+        db.sz_add(ProcSpec {
+            started_ago_ms: (40 + 7 * i as u64) * MIN,
+            mem_bytes: if a.spec.provider == ProviderId::ClaudeCode { 262 * MIB } else { 24 * MIB },
+            cpu_cores: 0.1 + 0.05 * i as f32,
+            ..ProcSpec::new(owner.clone(), backend, LifetimeKind::Lease)
+        });
+        let (cmd, rule, budget_s, ago_s, mem, cpu) = match i {
+            0 => ("cargo check -p mlc-cli --message-format=json", "cargo check*", 240, 35, 610 * MIB, 3.1),
+            1 => ("cargo test -p mlc-policy parse::", "cargo test*", 300, 12, 480 * MIB, 1.8),
+            2 => ("rg -n reconnect crates/mlc-client", "rg *", 30, 1, 12 * MIB, 0.4),
+            _ => ("npm run lint", "npm run *", 120, 20, 190 * MIB, 0.7),
+        };
+        db.sz_add(ProcSpec {
+            estimate: EstimateSource::Rule { pattern: rule.into() },
+            budget_ms: Some(budget_s * SEC),
+            started_ago_ms: ago_s * SEC,
+            mem_bytes: mem,
+            cpu_cores: cpu,
+            ..ProcSpec::new(owner, &["/usr/bin/sandbox-exec", "-f", "agent.sb", "bash", "-lc", cmd], LifetimeKind::Bounded)
+        });
+    }
+    if let Some(iris) = agents.get(3) {
+        db.sz_add(ProcSpec {
+            started_ago_ms: 25 * MIN,
+            mem_bytes: 410 * MIB,
+            cpu_cores: 0.6,
+            tracked_via: subzero::TrackedVia::Ancestry,
+            ..ProcSpec::new(ProcOwner::Agent(iris.id), &["node", "node_modules/.bin/vite", "dev", "--port", "5173"], LifetimeKind::Unbounded)
+        });
+    }
+    if let Some(bolt) = agents.get(2) {
+        db.sz_add(ProcSpec {
+            estimate: EstimateSource::History { p95_ms: 90 * SEC, samples: 14 },
+            budget_ms: Some(180 * SEC),
+            started_ago_ms: 9 * MIN,
+            mem_bytes: 920 * MIB,
+            cpu_cores: 1.0,
+            ..ProcSpec::new(
+                ProcOwner::Agent(bolt.id),
+                &["cargo", "test", "-p", "mlc-client", "reconnect", "--", "--test-threads=1"],
+                LifetimeKind::Bounded,
+            )
+        });
+    }
 }
 
 // ─────────────────────────────── fake code index ───────────────────────────────

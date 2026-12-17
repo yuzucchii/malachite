@@ -178,3 +178,108 @@ fn app_store_refetches_raced_streaming_message(cx: &mut TestAppContext) {
     assert_eq!(src.history_calls.lock().as_slice(), &[(None, REFRESH_PAGE)]);
     store.read_with(cx, |s, _| assert_eq!(s.message(room, streaming.id).unwrap(), &fin));
 }
+
+/// The sub-zero slice loads on connect, actions go through the store and
+/// update it, and identical events do not notify observers.
+#[gpui::test]
+fn app_store_subzero_slice(cx: &mut TestAppContext) {
+    use mlc_protocol::subzero::*;
+    let src = MockSource::with_options(MockOptions { word_delay: Duration::ZERO, seed_demo: true, permission_every: 0 });
+    let store = cx.update(|cx| AppStore::init(Arc::new(src.clone()), cx));
+    pump(cx, &store, |s| s.subzero.is_connected() && !s.subzero.procs.is_empty() && s.subzero.budget.is_some());
+    let (overdue, vite) = store.read_with(cx, |s, _| {
+        let z = &s.subzero;
+        assert!(z.daemon("mlcd").is_some());
+        assert!(z.candidate_build().is_some());
+        let att = z.attention();
+        assert_eq!(att.len(), 2, "vite dev (unbounded) + overdue cargo test");
+        let overdue = att.iter().find(|p| p.state == ProcState::Overdue).unwrap().key;
+        let vite = att.iter().find(|p| p.lifetime == LifetimeKind::Unbounded).unwrap().key;
+        (overdue, vite)
+    });
+
+    let notifications = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let n = notifications.clone();
+    let _sub = cx.update(|cx| cx.observe(&store, move |_, _| n.set(n.get() + 1)));
+
+    // Identical event: no notify.
+    let p = store.read_with(cx, |s, _| s.subzero.proc(vite).unwrap().clone());
+    src.emit(Event::Subzero(SzEvent::ProcUpdated(p.clone())));
+    cx.run_until_parked();
+    assert_eq!(notifications.get(), 0, "no change, no notify");
+    let mut changed = p.clone();
+    changed.mem_bytes += 1;
+    src.emit(Event::Subzero(SzEvent::ProcUpdated(changed)));
+    cx.run_until_parked();
+    assert_eq!(notifications.get(), 1);
+
+    // Extend the overdue process; acknowledge the unbounded one.
+    let t = store.update(cx, |s, cx| s.sz_extend(overdue, Duration::from_secs(600), cx));
+    cx.run_until_parked();
+    cx.foreground_executor().block_test(t).unwrap();
+    let t = store.update(cx, |s, cx| s.sz_ack(vite, cx));
+    cx.run_until_parked();
+    cx.foreground_executor().block_test(t).unwrap();
+    store.read_with(cx, |s, _| {
+        assert!(s.subzero.attention().is_empty(), "{:?}", s.subzero.attention());
+        assert_eq!(s.subzero.proc(overdue).unwrap().state, ProcState::Running);
+    });
+
+    // Promote + kill.
+    let t = store.update(cx, |s, cx| s.sz_promote(vite, "vite-dev".into(), cx));
+    cx.run_until_parked();
+    let d = cx.foreground_executor().block_test(t).unwrap().expect("daemon returned");
+    assert_eq!(d.name, "vite-dev");
+    store.read_with(cx, |s, _| assert!(s.subzero.daemon("vite-dev").is_some()));
+    let t = store.update(cx, |s, cx| s.sz_kill(vite, cx));
+    cx.run_until_parked();
+    cx.foreground_executor().block_test(t).unwrap();
+    store.read_with(cx, |s, _| assert!(s.subzero.proc(vite).is_none()));
+
+    // Daemons.
+    let t = store.update(cx, |s, cx| s.daemon_enable("docs-preview".into(), cx));
+    cx.run_until_parked();
+    cx.foreground_executor().block_test(t).unwrap();
+    store.read_with(cx, |s, _| {
+        let d = s.subzero.daemon("docs-preview").unwrap();
+        assert!(d.enabled && d.running.is_some_and(|k| s.subzero.proc(k).is_some()));
+    });
+
+    // Apply the candidate UI build, then roll back: the rollback notice shows.
+    let cand = store.read_with(cx, |s, _| s.subzero.candidate_build().unwrap().id.clone());
+    let t = store.update(cx, |s, cx| s.ui_apply(cand.clone(), cx));
+    cx.run_until_parked();
+    cx.foreground_executor().block_test(t).unwrap();
+    store.read_with(cx, |s, _| {
+        assert!(s.subzero.candidate_build().is_none());
+        assert_eq!(s.subzero.current_build().unwrap().id, cand);
+    });
+    let t = store.update(cx, |s, cx| s.ui_rollback(cx));
+    cx.run_until_parked();
+    cx.foreground_executor().block_test(t).unwrap();
+    store.read_with(cx, |s, _| assert_eq!(s.subzero.rollback.as_ref().unwrap().from, cand));
+    store.update(cx, |s, cx| s.dismiss_rollback_notice(cx));
+    store.read_with(cx, |s, _| assert!(s.subzero.rollback.is_none()));
+
+    // Errors are reported.
+    let bad = store.update(cx, |s, cx| s.sz_kill(ProcKey { pid: 1, start_us: 1 }, cx));
+    cx.run_until_parked();
+    assert!(cx.foreground_executor().block_test(bad).is_err());
+    assert!(store.read_with(cx, |s, _| s.last_error.is_some()));
+}
+
+/// A daemon without sub-zero (here: a source that rejects `Subzero`) leaves
+/// the slice "not connected" without reporting an action error.
+#[gpui::test]
+fn app_store_subzero_unavailable(cx: &mut TestAppContext) {
+    let cat = Category { id: CategoryId::new(), name: "p".into(), root: "/tmp".into(), position: 0, created_ms: 1 };
+    let chan = Channel { id: ChannelId::new(), category: cat.id, name: "general".into(), kind: ChannelKind::Text, topic: None, position: 0, created_ms: 1 };
+    let src = Arc::new(FakeSource { cat, chan, history: Default::default(), history_calls: Default::default(), subs: Default::default() });
+    let store = cx.update(|cx| AppStore::init(src.clone(), cx));
+    cx.run_until_parked();
+    store.read_with(cx, |s, _| {
+        assert!(matches!(s.subzero.link, SubzeroLink::Unavailable(_)), "{:?}", s.subzero.link);
+        assert!(s.last_error.is_none());
+        assert_eq!(s.categories.len(), 1);
+    });
+}

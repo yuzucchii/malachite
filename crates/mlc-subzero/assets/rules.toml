@@ -1,20 +1,48 @@
-# sub-zero timeout rules. Edit freely; sub-zero reloads this file on change.
+# sub-zero timeout rules. Edit freely: sub-zero reloads this file when it changes.
+# If the file has a mistake, sub-zero keeps the rules it had before and logs why.
 #
-# Each [[rule]] matches a command *signature* (`argv0 [subcommand]`, e.g.
-# `cargo test`) with a glob, and gives either a duration ("90s", "10m", "2h")
-# or "unbounded" (shown in the GUI as having no predictable end; never closed
-# automatically). The first matching rule wins. Learned history can raise an
-# estimate (p95 x 2) but never lowers it below the rule.
+# What a timeout means here: how long a command is *expected* to run. A process
+# still running after 2x its timeout is flagged in the Malachite GUI ("Overdue")
+# so you can Extend, Kill or Make daemon. sub-zero never kills a process just
+# because it ran long (only budget enforcement - CPU / memory - does that).
 #
-# Built in (not listed here): `timeout N cmd` / `gtimeout N cmd` -> N,
-# `sleep N` -> N, and any -f / --follow / --watch / watch flag -> unbounded.
+# Each [[rule]] matches a command *signature* with a glob (`*` = anything,
+# `?` = one character). A signature is the program name, plus the subcommand
+# for multi-command tools:
+#     cargo test -p foo        ->  "cargo test"
+#     git -C repo status       ->  "git status"
+#     npm run dev              ->  "npm run dev"
+#     docker compose up -d     ->  "docker compose up"
+#     env X=1 npx vite         ->  "vite"
+#     python3 -m pytest        ->  "python3"   (interpreters: program name only)
+#
+# timeout: a duration ("500ms", "90s", "10m", "2h", "1d", "1h30m") or "unbounded".
+# Unbounded = no predictable end (dev servers, language servers): shown in the GUI,
+# never closed automatically.
+#
+# The FIRST matching rule wins, so put specific rules above general ones.
+# sub-zero also learns how long each signature really takes: once it has seen a
+# signature finish 3 times, (95th percentile x 2) can RAISE a rule's timeout, but
+# never lower it. A command no rule matches and with no history yet is treated
+# as unbounded (shown in the GUI, never closed).
+#
+# Built in (checked before these rules, not listed here):
+#     timeout N cmd / gtimeout N cmd   -> N (+ the -k grace)
+#     sleep N                          -> N   (sleep infinity -> unbounded)
+#     tail -f / -F / --follow, journalctl -f, docker|kubectl logs -f,
+#     mlc tail -f, log stream, watch, any --watch flag, less / top / vim  -> unbounded
 
+# --- Rust ---------------------------------------------------------------
 [[rule]]
 match = "cargo build"
 timeout = "20m"
 
 [[rule]]
 match = "cargo test"
+timeout = "15m"
+
+[[rule]]
+match = "cargo nextest"
 timeout = "15m"
 
 [[rule]]
@@ -26,19 +54,56 @@ match = "cargo clippy"
 timeout = "10m"
 
 [[rule]]
+match = "cargo fmt"
+timeout = "2m"
+
+[[rule]]
 match = "cargo run"
 timeout = "unbounded"
+
+[[rule]]
+match = "cargo watch*"
+timeout = "unbounded"
+
+[[rule]]
+match = "cargo *"
+timeout = "20m"
 
 [[rule]]
 match = "rustc"
 timeout = "10m"
 
 [[rule]]
-match = "git *"
-timeout = "5m"
+match = "rust-analyzer"
+timeout = "unbounded"
+
+# --- JavaScript / TypeScript --------------------------------------------
+[[rule]]
+match = "npm run dev"
+timeout = "unbounded"
+
+[[rule]]
+match = "pnpm run dev"
+timeout = "unbounded"
+
+[[rule]]
+match = "yarn run dev"
+timeout = "unbounded"
+
+[[rule]]
+match = "bun run dev"
+timeout = "unbounded"
+
+[[rule]]
+match = "npm run start"
+timeout = "unbounded"
 
 [[rule]]
 match = "npm install"
+timeout = "10m"
+
+[[rule]]
+match = "npm ci"
 timeout = "10m"
 
 [[rule]]
@@ -46,23 +111,19 @@ match = "pnpm install"
 timeout = "10m"
 
 [[rule]]
-match = "npm run dev"
-timeout = "unbounded"
+match = "yarn install"
+timeout = "10m"
+
+[[rule]]
+match = "bun install"
+timeout = "5m"
 
 [[rule]]
 match = "vite*"
 timeout = "unbounded"
 
 [[rule]]
-match = "tail"
-timeout = "1m"
-
-[[rule]]
-match = "rust-analyzer"
-timeout = "unbounded"
-
-[[rule]]
-match = "gopls"
+match = "next"
 timeout = "unbounded"
 
 [[rule]]
@@ -70,17 +131,156 @@ match = "typescript-language-server"
 timeout = "unbounded"
 
 [[rule]]
+match = "tsserver"
+timeout = "unbounded"
+
+[[rule]]
+match = "tsc"
+timeout = "10m"
+
+[[rule]]
 match = "node"
 timeout = "30m"
+
+# --- Go / Python ----------------------------------------------------------
+[[rule]]
+match = "go build"
+timeout = "15m"
+
+[[rule]]
+match = "go test"
+timeout = "15m"
+
+[[rule]]
+match = "go run"
+timeout = "unbounded"
+
+[[rule]]
+match = "gopls"
+timeout = "unbounded"
+
+[[rule]]
+match = "pyright*"
+timeout = "unbounded"
+
+[[rule]]
+match = "uv run*"
+timeout = "30m"
+
+[[rule]]
+match = "pytest"
+timeout = "15m"
 
 [[rule]]
 match = "python*"
 timeout = "30m"
 
+# --- Version control ------------------------------------------------------
+[[rule]]
+match = "git clone"
+timeout = "30m"
+
+[[rule]]
+match = "git *"
+timeout = "5m"
+
+[[rule]]
+match = "git"
+timeout = "5m"
+
+[[rule]]
+match = "gh *"
+timeout = "5m"
+
+# --- Malachite ----------------------------------------------------------------
 [[rule]]
 match = "mlc mcp"
 timeout = "unbounded"
 
 [[rule]]
-match = "*"
+match = "mlc chat"
+timeout = "unbounded"
+
+[[rule]]
+match = "mlc send"
 timeout = "30m"
+
+[[rule]]
+match = "mlc *"
+timeout = "5m"
+
+# --- Everyday tools (quick by nature) -----------------------------------------
+[[rule]]
+match = "tail"
+timeout = "1m"
+
+[[rule]]
+match = "make"
+timeout = "20m"
+
+[[rule]]
+match = "make *"
+timeout = "20m"
+
+[[rule]]
+match = "curl"
+timeout = "10m"
+
+[[rule]]
+match = "rg"
+timeout = "5m"
+
+[[rule]]
+match = "grep"
+timeout = "5m"
+
+[[rule]]
+match = "find"
+timeout = "10m"
+
+[[rule]]
+match = "fd"
+timeout = "5m"
+
+[[rule]]
+match = "ls"
+timeout = "1m"
+
+[[rule]]
+match = "cat"
+timeout = "1m"
+
+[[rule]]
+match = "head"
+timeout = "1m"
+
+[[rule]]
+match = "sed"
+timeout = "5m"
+
+[[rule]]
+match = "awk"
+timeout = "5m"
+
+[[rule]]
+match = "jq"
+timeout = "5m"
+
+[[rule]]
+match = "sort"
+timeout = "5m"
+
+[[rule]]
+match = "diff"
+timeout = "5m"
+
+[[rule]]
+match = "tar"
+timeout = "30m"
+
+# --- Catch-all (off by default) -------------------------------------------------
+# Uncomment to give every command no rule matches a timeout instead of
+# treating it as unbounded:
+# [[rule]]
+# match = "*"
+# timeout = "30m"

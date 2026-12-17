@@ -21,7 +21,7 @@ pub struct Cli {
     /// Disable colours (also honours NO_COLOR).
     #[arg(long, global = true)]
     pub no_color: bool,
-    /// Don't start mlcd automatically when it is not running (also MLC_NO_AUTOSTART=1).
+    /// Don't ask sub-zero to start mlcd when it is not running (also MLC_NO_AUTOSTART=1).
     #[arg(long, global = true)]
     pub no_autostart: bool,
     /// Show more detail (full reasoning, token usage).
@@ -33,8 +33,18 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Cmd {
-    /// Start mlcd in the background (or --foreground, --stop, --restart).
+    /// Make sure mlcd is running under sub-zero (or --stop, --restart).
     Daemon(DaemonArgs),
+    /// Install, remove or inspect sub-zero, Malachite's init system (a launchd LaunchAgent).
+    Subzero {
+        #[command(subcommand)]
+        cmd: SubzeroCmd,
+    },
+    /// Talk to sub-zero: supervised processes, budget, daemons, UI builds.
+    Sz {
+        #[command(subcommand)]
+        cmd: SzCmd,
+    },
     /// Daemon, projects, agents, permissions and sign-in at a glance.
     Status,
     /// Sign in to a provider (opens the browser for OAuth).
@@ -169,15 +179,133 @@ pub enum Cmd {
 
 #[derive(Args, Debug)]
 pub struct DaemonArgs {
-    /// Run in the foreground (exec mlcd).
-    #[arg(long, conflicts_with_all = ["stop"])]
+    /// Debugging only: exec mlcd in the foreground. Needs --unsupervised (or MLC_SUBZERO=inproc).
+    #[arg(long, conflicts_with_all = ["stop", "restart"])]
     pub foreground: bool,
-    /// Stop the running daemon.
+    /// With --foreground: run mlcd outside sub-zero (no budgets, timeouts or orphan reaping).
+    #[arg(long, requires = "foreground")]
+    pub unsupervised: bool,
+    /// Stop mlcd and disable its sub-zero daemon until the next `mlc daemon`.
     #[arg(long, conflicts_with = "restart")]
     pub stop: bool,
-    /// Stop, then start again.
+    /// Ask sub-zero to restart mlcd.
     #[arg(long)]
     pub restart: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SubzeroCmd {
+    /// Install the LaunchAgent (~/Library/LaunchAgents/dev.malachite.subzero.plist) and start sub-zero.
+    Install {
+        /// Don't ask for confirmation.
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Stop sub-zero (and everything it supervises) and remove the LaunchAgent.
+    Uninstall {
+        /// Don't ask for confirmation.
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Is the LaunchAgent installed and sub-zero answering?
+    Status,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SzCmd {
+    /// sub-zero itself: version, run, supervised process counts.
+    Status,
+    /// Supervised processes (overdue and unbounded ones are highlighted).
+    Ps {
+        /// Only this owner: mlcd | ui | cli | subzero | daemon:<name> | agent:<id> | ag_<id> | other:<name>.
+        #[arg(long)]
+        owner: Option<String>,
+        /// Only processes that need a decision (overdue, past their deadline, or unbounded).
+        #[arg(short, long)]
+        attention: bool,
+    },
+    /// Resource budget and per-owner usage.
+    Budget,
+    /// Terminate a supervised process group (TERM, then KILL).
+    Kill { pid: u32 },
+    /// Push a supervised process's deadline out.
+    Extend {
+        pid: u32,
+        /// How much longer, e.g. 90s, 10m, 1h30m.
+        #[arg(long, default_value = "10m", value_parser = parse_duration_ms)]
+        by: u64,
+    },
+    /// Acknowledge an overdue or unbounded process so it stops being flagged.
+    Ack { pid: u32 },
+    /// Bash daemons ($MLC_HOME/daemons/*.bash).
+    Daemons,
+    /// Enable (and start) a daemon.
+    Enable { name: String },
+    /// Disable (and stop) a daemon.
+    Disable { name: String },
+    /// Restart a daemon.
+    Restart { name: String },
+    /// Write daemons/<name>.bash running this process's command line (not enabled).
+    Promote { pid: u32, name: String },
+    /// Desktop UI builds (hot swap and rollback).
+    Ui {
+        #[command(subcommand)]
+        cmd: SzUiCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SzUiCmd {
+    /// List staged UI builds.
+    Builds,
+    /// Make a build current and restart the UI (rolls back automatically on a crash within 30 s).
+    Apply { id: String },
+    /// Switch back to the previous build.
+    Rollback,
+}
+
+/// `90`, `90s`, `10m`, `2h`, `1h30m`, `500ms` → milliseconds. A bare number is seconds.
+pub fn parse_duration_ms(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Err("empty duration".into());
+    }
+    if let Ok(n) = s.parse::<u64>() {
+        return n
+            .checked_mul(1000)
+            .ok_or_else(|| "duration too large".into());
+    }
+    let mut total: u64 = 0;
+    let mut rest = s;
+    while !rest.is_empty() {
+        let digits = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if digits == 0 {
+            return Err(format!("invalid duration `{s}` (use e.g. 90s, 10m, 1h30m)"));
+        }
+        let n: u64 = rest[..digits]
+            .parse()
+            .map_err(|_| format!("invalid duration `{s}`"))?;
+        rest = &rest[digits..];
+        let unit_len = rest
+            .find(|c: char| c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        let mult = match &rest[..unit_len] {
+            "ms" => 1,
+            "s" => 1000,
+            "m" => 60_000,
+            "h" => 3_600_000,
+            "d" => 86_400_000,
+            _ => return Err(format!("invalid duration `{s}` (units: ms, s, m, h, d)")),
+        };
+        rest = &rest[unit_len..];
+        total = n
+            .checked_mul(mult)
+            .and_then(|v| total.checked_add(v))
+            .ok_or_else(|| "duration too large".to_string())?;
+    }
+    Ok(total)
 }
 
 #[derive(Subcommand, Debug)]
@@ -370,6 +498,18 @@ mod tests {
     use clap::CommandFactory;
 
     #[test]
+    fn durations() {
+        assert_eq!(parse_duration_ms("90"), Ok(90_000));
+        assert_eq!(parse_duration_ms("90s"), Ok(90_000));
+        assert_eq!(parse_duration_ms("10m"), Ok(600_000));
+        assert_eq!(parse_duration_ms("1h30m"), Ok(5_400_000));
+        assert_eq!(parse_duration_ms("250ms"), Ok(250));
+        assert!(parse_duration_ms("").is_err());
+        assert!(parse_duration_ms("m").is_err());
+        assert!(parse_duration_ms("5x").is_err());
+    }
+
+    #[test]
     fn cli_is_consistent() {
         Cli::command().debug_assert();
     }
@@ -418,6 +558,28 @@ mod tests {
                 cmd: AgentCmd::Spawn(_)
             }
         ));
+        let c = Cli::parse_from(["mlc", "sz", "extend", "42", "--by", "1h30m"]);
+        assert!(matches!(
+            c.cmd,
+            Cmd::Sz {
+                cmd: SzCmd::Extend {
+                    pid: 42,
+                    by: 5_400_000
+                }
+            }
+        ));
+        let c = Cli::parse_from(["mlc", "sz", "ps", "--owner", "mlcd", "-a"]);
+        assert!(matches!(
+            c.cmd,
+            Cmd::Sz {
+                cmd: SzCmd::Ps {
+                    attention: true,
+                    ..
+                }
+            }
+        ));
+        assert!(Cli::try_parse_from(["mlc", "daemon", "--unsupervised"]).is_err());
+        assert!(Cli::try_parse_from(["mlc", "daemon", "--foreground", "--unsupervised"]).is_ok());
         let c = Cli::parse_from(["mlc", "tail", "demo/#g", "-f", "-n", "5"]);
         assert!(matches!(
             c.cmd,

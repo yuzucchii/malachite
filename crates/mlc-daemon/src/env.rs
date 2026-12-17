@@ -6,6 +6,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use mlc_agent::{AgentCtx, AgentEnv, ChannelListing, DirEntry, ExecOutput, ExecRequest};
 use mlc_policy::CommandCtx;
 use mlc_protocol::*;
+use mlc_protocol::subzero::{SzRequest, SzResponse, UiBuild};
 use mlc_index::CodeIndex;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -272,9 +273,63 @@ impl AgentEnv for DaemonEnv {
         Ok(())
     }
 
+    async fn stage_ui_build(&self, ctx: &AgentCtx, binary: &Path, note: Option<&str>) -> Result<UiBuild> {
+        let binary = check_ui_binary(&self.core, ctx, binary)?;
+        let who = format!("agent {} ({})", ctx.name, ctx.agent);
+        let note = Some(match note.map(str::trim).filter(|n| !n.is_empty()) {
+            Some(n) => format!("{who}: {n}"),
+            None => who,
+        });
+        match sz_call(&self.core, SzRequest::StageUiBuild { binary, note }).await.map_err(rpc)? {
+            SzResponse::UiBuild(b) => Ok(b),
+            other => bail!("unexpected answer from sub-zero: {other:?}"),
+        }
+    }
+
     fn daemon_socket(&self) -> PathBuf { self.core.cfg.socket.clone() }
 
     fn mlc_binary(&self) -> PathBuf { self.core.cfg.resolved_mlc_binary() }
+}
+
+/// The agent's per-task cargo target dir (`paths::target_dir` under this daemon's data dir).
+fn agent_target_dir(core: &Core, ctx: &AgentCtx) -> PathBuf { core.cfg.category_dir(ctx.category).join("target").join(ctx.agent.to_string()) }
+
+/// A UI binary to stage must be a regular file inside the agent's workdir or
+/// its per-task target dir (symlinks resolved), and not a credential location.
+/// Returns the resolved path.
+pub(crate) fn check_ui_binary(core: &Core, ctx: &AgentCtx, binary: &Path) -> Result<PathBuf> {
+    use mlc_agent::fs::real_path;
+    if !binary.is_absolute() {
+        bail!("binary path must be absolute: {}", binary.display());
+    }
+    let real = real_path(binary);
+    if core.is_secret(binary) || core.is_secret(&real) {
+        bail!("{} is not allowed (credential location)", binary.display());
+    }
+    let inside = [ctx.workdir.clone(), agent_target_dir(core, ctx)].iter().any(|d| real.starts_with(real_path(d)));
+    if !inside {
+        bail!("{} is outside your workspace and your cargo target dir; build the UI there and pass that path", binary.display());
+    }
+    let md = std::fs::metadata(&real).with_context(|| format!("{}", binary.display()))?;
+    if !md.is_file() {
+        bail!("{} is not a file", binary.display());
+    }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if md.permissions().mode() & 0o111 == 0 {
+            bail!("{} is not executable (is it the built UI binary?)", binary.display());
+        }
+    }
+    Ok(real)
+}
+
+/// One request to sub-zero through mlcd's link (`Unavailable` when sub-zero
+/// is not connected, e.g. in tests).
+async fn sz_call(core: &Arc<Core>, req: SzRequest) -> RpcResult<SzResponse> {
+    match crate::subzero::proxy(core, req).await? {
+        Response::Subzero(r) => Ok(r),
+        other => Err(RpcError::internal(format!("unexpected answer from the sub-zero proxy: {other:?}"))),
+    }
 }
 
 /// Policy write check on the path the write would really land on: a lexical

@@ -2,16 +2,25 @@
 //! `mlc-client`.
 //!
 //! One dedicated std thread owns a Tokio runtime. A supervisor task on it
-//! connects (auto-starting `mlcd` when nothing listens), subscribes to all
-//! events, forwards them to every [`DataSource::events`] receiver, pings the
-//! daemon to detect dead connections and reconnects with backoff. Requests are
-//! spawned onto that runtime and answered through a `futures` oneshot so the
-//! returned futures can be awaited from any executor (GPUI's included).
+//! connects, subscribes to all events, forwards them to every
+//! [`DataSource::events`] receiver, pings the daemon to detect dead
+//! connections and reconnects with backoff. Requests are spawned onto that
+//! runtime and answered through a `futures` oneshot so the returned futures can
+//! be awaited from any executor (GPUI's included).
+//!
+//! **sub-zero first.** Malachite refuses to run without its init system: every
+//! connection attempt first checks that sub-zero is installed (LaunchAgent
+//! plist) and answering. If not, the [`SubzeroMissing`] explanation becomes
+//! the `Disconnected` error the UI shows. The UI never spawns `mlcd` itself:
+//! when mlcd does not answer (and `autostart` is on) it asks sub-zero to enable
+//! or restart the `mlcd` daemon, then keeps the usual reconnect loop.
 
 use crate::source::{BoxFuture, ConnectionState, DataSource, SourceEvent, Subscribers};
 use futures::FutureExt;
 use futures::channel::{mpsc, oneshot};
+use mlc_client::subzero::{SubzeroMissing, SzClient, inproc_mode};
 use mlc_client::{Client, ClientError};
+use mlc_protocol::subzero::{LAUNCHD_LABEL, SzRequest, SzResponse};
 use mlc_protocol::{Event, Request, Response};
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
@@ -26,10 +35,16 @@ pub struct DaemonOptions {
     pub socket: PathBuf,
     /// Name sent in `Hello`.
     pub client_name: String,
-    /// Spawn `mlcd` when the socket does not answer.
+    /// When mlcd does not answer, ask sub-zero to enable / restart its `mlcd` daemon.
     pub autostart: bool,
-    /// Explicit `mlcd` binary; default = next to the current exe, then `$PATH`.
-    pub mlcd_path: Option<PathBuf>,
+    /// sub-zero socket. Default: `mlc_protocol::paths::subzero_socket()`.
+    pub subzero_socket: PathBuf,
+    /// The LaunchAgent plist whose presence means "sub-zero is installed".
+    /// Default: `mlc_protocol::paths::launch_agent_plist()`. Not required in
+    /// `MLC_SUBZERO=inproc` test mode (only honoured with `MLC_HOME` set).
+    pub launch_agent_plist: PathBuf,
+    /// How long each attempt waits for sub-zero's socket (launchd may still be starting it).
+    pub subzero_wait: Duration,
     /// How long a request waits for a connection before failing.
     pub connect_wait: Duration,
     /// Interval of liveness pings.
@@ -46,7 +61,9 @@ impl Default for DaemonOptions {
             socket: mlc_protocol::paths::socket_path(),
             client_name: "malachite-ui".into(),
             autostart: true,
-            mlcd_path: None,
+            subzero_socket: mlc_protocol::paths::subzero_socket(),
+            launch_agent_plist: mlc_protocol::paths::launch_agent_plist(),
+            subzero_wait: Duration::from_secs(5),
             connect_wait: Duration::from_secs(15),
             ping_interval: Duration::from_secs(3),
             ping_timeout: Duration::from_secs(5),
@@ -91,7 +108,7 @@ pub struct DaemonSource {
 }
 
 impl DaemonSource {
-    /// Start with default options (default socket, autostart on).
+    /// Start with default options (default sockets, autostart through sub-zero on).
     pub fn start() -> std::io::Result<DaemonSource> { Self::with_options(DaemonOptions::default()) }
 
     /// Start the runtime thread and begin connecting in the background.
@@ -127,12 +144,18 @@ impl DataSource for DaemonSource {
         let (tx, rx) = oneshot::channel();
         let mut conn_rx = self.shared.conn.subscribe();
         let wait = self.shared.opts.connect_wait;
+        let shared = self.shared.clone();
         self.shared.handle.spawn(async move {
             let result = async {
                 let client = match tokio::time::timeout(wait, conn_rx.wait_for(|c| c.is_some())).await {
                     Ok(Ok(c)) => c.clone().expect("checked by wait_for"),
                     Ok(Err(_)) => return Err("data source shut down".to_string()),
-                    Err(_) => return Err("not connected to mlcd (timed out waiting for the daemon)".to_string()),
+                    Err(_) => {
+                        return Err(match shared.state.lock().clone() {
+                            ConnectionState::Disconnected { error } => format!("not connected to mlcd: {error}"),
+                            _ => "not connected to mlcd (timed out waiting for the daemon)".to_string(),
+                        });
+                    }
                 };
                 tokio::select! {
                     r = client.call(request) => r.map_err(|e| e.to_string()),
@@ -140,6 +163,7 @@ impl DataSource for DaemonSource {
                 }
             }
             .await;
+            drop(shared);
             let _ = tx.send(result);
         });
         async move { rx.await.unwrap_or_else(|_| Err("data source shut down".to_string())) }.boxed()
@@ -159,10 +183,14 @@ impl DataSource for DaemonSource {
 async fn supervise(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
     let min_backoff = Duration::from_millis(250);
     let mut backoff = min_backoff;
-    let mut last_spawn: Option<Instant> = None;
+    let mut last_start: Option<Instant> = None;
     loop {
         if *shutdown.borrow() { break; }
-        let error = match connect(&shared, &mut last_spawn).await {
+        let attempt = tokio::select! {
+            r = connect(&shared, &mut last_start) => r,
+            _ = shutdown.changed() => break,
+        };
+        let error = match attempt {
             Ok(client) => {
                 backoff = min_backoff;
                 let err = run_connection(&shared, client, &mut shutdown).await;
@@ -183,17 +211,81 @@ async fn supervise(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
     shared.conn.send_replace(None);
 }
 
-async fn connect(shared: &Shared, last_spawn: &mut Option<Instant>) -> Result<Client, String> {
+/// Name of mlcd's sub-zero daemon (`daemons/mlcd.bash`).
+const MLCD_DAEMON: &str = "mlcd";
+/// Don't ask sub-zero to (re)start mlcd more often than this.
+const START_INTERVAL: Duration = Duration::from_secs(30);
+
+/// The text shown when sub-zero is missing.
+fn refusal(e: &SubzeroMissing) -> String { format!("Malachite refuses to run without sub-zero.\n{e}") }
+
+/// Connect to sub-zero or explain why Malachite refuses to run.
+async fn require_subzero(opts: &DaemonOptions) -> Result<SzClient, SubzeroMissing> {
+    if !inproc_mode() && !opts.launch_agent_plist.is_file() {
+        return Err(SubzeroMissing::NotInstalled { plist: opts.launch_agent_plist.clone() });
+    }
+    let deadline = tokio::time::Instant::now() + opts.subzero_wait;
+    loop {
+        match SzClient::connect(&opts.subzero_socket, &opts.client_name).await {
+            Ok(c) => return Ok(c),
+            Err(e) if tokio::time::Instant::now() >= deadline => {
+                return Err(SubzeroMissing::NotRunning {
+                    socket: opts.subzero_socket.clone(),
+                    reason: e.to_string(),
+                    label: LAUNCHD_LABEL,
+                    log: mlc_protocol::paths::subzero_dir().join("subzero.log"),
+                });
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+}
+
+/// One sub-zero request with a deadline.
+async fn sz_call(sz: &SzClient, request: SzRequest) -> Result<SzResponse, String> {
+    match tokio::time::timeout(Duration::from_secs(10), sz.call(request)).await {
+        Ok(r) => r.map_err(|e| format!("sub-zero: {e}")),
+        Err(_) => Err("sub-zero did not answer".into()),
+    }
+}
+
+/// Ask sub-zero to get mlcd running: enable its daemon if disabled, restart it
+/// if enabled but not running (a running one is just starting up).
+async fn start_mlcd(sz: &SzClient) -> Result<(), String> {
+    let daemon = match sz_call(sz, SzRequest::ListDaemons).await? {
+        SzResponse::Daemons(v) => v.into_iter().find(|d| d.name == MLCD_DAEMON),
+        other => return Err(format!("unexpected sub-zero answer: {other:?}")),
+    };
+    match daemon {
+        None => Err(format!(
+            "sub-zero has no `{MLCD_DAEMON}` daemon ({}); reinstall with `mlc subzero install`",
+            mlc_protocol::paths::daemons_dir().join("mlcd.bash").display()
+        )),
+        Some(d) if !d.enabled => {
+            tracing::info!("mlc-ui: asking sub-zero to enable mlcd");
+            sz_call(sz, SzRequest::EnableDaemon { name: MLCD_DAEMON.into() }).await.map(drop)
+        }
+        Some(d) if d.running.is_none() => {
+            tracing::info!("mlc-ui: asking sub-zero to restart mlcd");
+            sz_call(sz, SzRequest::RestartDaemon { name: MLCD_DAEMON.into() }).await.map(drop)
+        }
+        Some(_) => Ok(()),
+    }
+}
+
+async fn connect(shared: &Shared, last_start: &mut Option<Instant>) -> Result<Client, String> {
     let opts = &shared.opts;
+    // Checked on every attempt; the sub-zero connection is released right after.
+    let sz = require_subzero(opts).await.map_err(|e| refusal(&e))?;
     match Client::connect(&opts.socket, &opts.client_name).await {
         Ok(c) => Ok(c),
-        Err(ClientError::Connect { source, .. }) if opts.autostart && last_spawn.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) => {
-            *last_spawn = Some(Instant::now());
-            let Some(bin) = find_mlcd(opts.mlcd_path.as_deref()) else {
-                return Err(format!("mlcd is not running ({source}) and no `mlcd` binary was found next to the app or on PATH"));
-            };
-            tracing::info!("mlc-ui: starting {}", bin.display());
-            spawn_mlcd(&bin, &opts.socket).map_err(|e| format!("failed to start {}: {e}", bin.display()))?;
+        Err(ClientError::Connect { source, .. }) if opts.autostart => {
+            if last_start.is_some_and(|t| t.elapsed() < START_INTERVAL) {
+                return Err(format!("mlcd is not running ({source}); waiting for sub-zero to start it"));
+            }
+            *last_start = Some(Instant::now());
+            start_mlcd(&sz).await.map_err(|e| format!("mlcd is not running ({source}) and {e}"))?;
+            drop(sz);
             let mut last = String::new();
             for _ in 0..60 {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -202,7 +294,7 @@ async fn connect(shared: &Shared, last_spawn: &mut Option<Instant>) -> Result<Cl
                     Err(e) => last = e.to_string(),
                 }
             }
-            Err(format!("started mlcd but could not connect: {last}"))
+            Err(format!("asked sub-zero to start mlcd but could not connect yet: {last}"))
         }
         Err(e) => Err(e.to_string()),
     }
@@ -267,6 +359,7 @@ async fn probe(client: &Client, timeout: Duration) -> Result<(), String> {
 }
 
 /// Locate `mlcd`: explicit path, then next to the current executable, then `$PATH`.
+/// Diagnostics only: the UI never spawns `mlcd`; sub-zero runs it as a daemon.
 pub fn find_mlcd(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit {
         return p.is_file().then(|| p.to_path_buf());
@@ -279,23 +372,4 @@ pub fn find_mlcd(explicit: Option<&Path>) -> Option<PathBuf> {
     }
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path).map(|d| d.join("mlcd")).find(|p| p.is_file())
-}
-
-fn spawn_mlcd(bin: &Path, socket: &Path) -> std::io::Result<()> {
-    use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
-    let mut child = Command::new(bin)
-        .arg("--socket")
-        .arg(socket)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        // Own process group: the daemon outlives the UI (agents keep running).
-        .process_group(0)
-        .spawn()?;
-    // Reap it if it exits while we are alive.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
 }

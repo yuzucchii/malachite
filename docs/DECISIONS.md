@@ -85,3 +85,23 @@ The owner was away while these were made. Each entry gives the decision and the 
     several GB of target dir. On a 16 GB machine that breaks the very budget this feature introduces. The contract
     pass (protocol, client, crate skeletons with fixed module signatures) landed first, so parallel agents never
     edit the same file.
+31. **Spawners report what they start** (`mlc_protocol::subzero::report_spawn` → mlcd → `SzRequest::Register`).
+    On macOS 27, `KERN_PROCARGS2` hides the environment of Apple platform binaries (`/bin/bash`, `/bin/sleep`,
+    `sandbox-exec`, zsh) from every other process, so the `MLC_SZ` tag alone cannot attribute them. The tag stays
+    for ad-hoc-signed binaries. Registration plus ancestry is the primary attribution path; kqueue `NOTE_FORK`
+    triggers `track_descendants` immediately.
+32. **Leases are renewed for every live agent, idle included.** An idle `claude -p` stays up until the actor's
+    10-minute idle stop, so a lease that lapses while mlcd is alive would only produce false "needs attention"
+    notices. A lease now lapses only when mlcd is gone or wedged.
+33. **No catch-all timeout rule ships.** The `match = "*" timeout = "30m"` line in `rules.toml` is commented out, so
+    an unknown command with no spawner deadline shows up as unbounded (GUI, never auto-killed) until history learns
+    it. This matches decision 21. Uncomment it to restore a blanket default.
+34. **The system category is created only for the default data dir** (or with `MLC_SYSTEM_CATEGORY=1`), so embedded
+    test daemons don't get it. If the user already has a category named "Malachite", it is named "Malachite UI".
+35. **`malachite` is a thin launcher.** It asks sub-zero to `LaunchUi`. The real GUI binary is `malachite-ui`.
+    `malachite --mock` runs the GUI in-process for development. The KDL watcher starts only in the real binary
+    (`mlc_ui_app::start_watchers`), because GPUI's deterministic test scheduler rejects the FSEvents thread.
+36. **Open (owner):** mlcd shares the 1.5 GiB / 1-core core reserve with the UI and the CLI. Under sustained
+    pressure sub-zero can therefore deprioritize, and eventually TERM, mlcd itself. `restart=always` brings it back,
+    but running turns are interrupted. Options: `# mlc: mem=4G` in `mlcd.bash` (supported) or exempt `Daemon`
+    owners from TERM/KILL. Left as is for now.

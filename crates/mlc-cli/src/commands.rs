@@ -4,9 +4,11 @@ use crate::cli::*;
 use crate::format::*;
 use crate::room::*;
 use crate::style::*;
-use crate::{chat, daemon, out, out_json, outln};
+use crate::{chat, daemon, out, out_json, outln, subzero};
 use anyhow::{Context, Result, anyhow, bail};
+use mlc_client::subzero::SzClient;
 use mlc_client::{Client, ClientError};
+use mlc_protocol::subzero::{SzRequest, SzResponse};
 use mlc_protocol::*;
 use serde_json::json;
 use std::collections::HashMap;
@@ -20,7 +22,7 @@ pub struct Ctx {
     pub json: bool,
     pub verbose: bool,
     pub socket: PathBuf,
-    /// Pass `--socket` to a daemon we start (the user chose a non-default socket).
+    /// Pass `--socket` to an unsupervised foreground mlcd (the user chose a non-default socket).
     pub pass_socket: bool,
     pub autostart: bool,
 }
@@ -40,17 +42,23 @@ impl Ctx {
         }
     }
 
-    /// Connect, starting the daemon first if needed (and allowed).
-    pub async fn client(&self) -> Result<Client> {
+    /// Connect to mlcd. When it doesn't answer (and autostart is allowed), ask
+    /// sub-zero to enable or restart the `mlcd` daemon and wait for it. The
+    /// sub-zero connection is released as soon as mlcd answers.
+    pub async fn client(&self, sz: SzClient) -> Result<Client> {
         match Client::connect(&self.socket, daemon::CLIENT_NAME).await {
             Ok(c) => Ok(c),
             Err(e @ ClientError::Connect { .. }) => {
-                if !self.autostart || daemon::find_mlcd().is_none() {
+                if !self.autostart {
                     return Err(e.into());
                 }
-                eprintln!("{}", dim("mlcd is not running; starting it…"));
-                let (c, pid) = daemon::start_detached(&self.socket, self.pass_socket).await?;
-                eprintln!("{}", dim(&format!("mlcd started (pid {pid})")));
+                eprintln!(
+                    "{}",
+                    dim("mlcd is not running; asking sub-zero to start it…")
+                );
+                let (c, how) = daemon::ensure_mlcd(&sz, &self.socket).await?;
+                drop(sz);
+                eprintln!("{}", dim(&format!("mlcd {}", how.describe())));
                 Ok(c)
             }
             Err(e) => Err(e.into()),
@@ -59,12 +67,17 @@ impl Ctx {
 }
 
 /// Run a parsed command line. Returns the process exit code.
+///
+/// Everything that needs mlcd first requires sub-zero and refuses to run
+/// without it. Exempt: `mlc subzero …` (installs it), `mlc mcp` (spawned by
+/// mlcd itself, already supervised) and the debugging-only
+/// `mlc daemon --foreground`, which checks `--unsupervised` / inproc mode.
 pub async fn run(cli: Cli) -> Result<i32> {
     set_color(!cli.json && detect_color(cli.no_color));
     let ctx = Ctx::from_cli(&cli);
     match cli.cmd {
-        Cmd::Daemon(a) => cmd_daemon(&ctx, a).await,
-        Cmd::Status => cmd_status(&ctx).await,
+        Cmd::Subzero { cmd } => subzero::cmd_subzero(&ctx, cmd).await,
+        Cmd::Daemon(a) if a.foreground => cmd_daemon_foreground(&ctx, a).await,
         Cmd::Mcp { agent } => {
             let id: AgentId = agent
                 .parse()
@@ -74,8 +87,19 @@ pub async fn run(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         cmd => {
-            let client = ctx.client().await?;
-            dispatch(&ctx, &client, cmd).await
+            let sz = match subzero::require().await {
+                Ok(sz) => sz,
+                Err(code) => return Ok(code),
+            };
+            match cmd {
+                Cmd::Sz { cmd } => subzero::cmd_sz(&ctx, &sz, cmd).await,
+                Cmd::Daemon(a) => cmd_daemon(&ctx, &sz, a).await,
+                Cmd::Status => cmd_status(&ctx, sz).await,
+                cmd => {
+                    let client = ctx.client(sz).await?;
+                    dispatch(&ctx, &client, cmd).await
+                }
+            }
         }
     }
 }
@@ -349,7 +373,9 @@ async fn dispatch(ctx: &Ctx, c: &Client, cmd: Cmd) -> Result<i32> {
             Ok(0)
         }
         Cmd::Vcs { cmd } => cmd_vcs(ctx, c, cmd).await,
-        Cmd::Daemon(_) | Cmd::Status | Cmd::Mcp { .. } => unreachable!("handled in run"),
+        Cmd::Daemon(_) | Cmd::Status | Cmd::Mcp { .. } | Cmd::Subzero { .. } | Cmd::Sz { .. } => {
+            unreachable!("handled in run")
+        }
     }
 }
 
@@ -460,67 +486,102 @@ pub fn read_stdin() -> Result<String> {
 
 // ───────────────────────────── daemon / status / auth ─────────────────────────────
 
-async fn cmd_daemon(ctx: &Ctx, a: DaemonArgs) -> Result<i32> {
-    if a.stop || a.restart {
-        let was = daemon::stop(&ctx.socket).await?;
-        if a.stop {
-            if ctx.json {
-                out_json(&json!({ "stopped": was }));
-            } else if was {
-                outln("mlcd stopped");
-            } else {
-                outln(&dim("mlcd is not running"));
-            }
-            return Ok(0);
-        }
+/// `mlc daemon --foreground`: exec mlcd outside sub-zero, for debugging only.
+async fn cmd_daemon_foreground(ctx: &Ctx, a: DaemonArgs) -> Result<i32> {
+    let inproc = mlc_client::subzero::inproc_mode();
+    if !a.unsupervised && !inproc {
+        bail!(
+            "mlcd runs under sub-zero: use `mlc daemon` (or `mlc sz restart mlcd`).\n  \
+             For debugging only: `mlc daemon --foreground --unsupervised`"
+        );
     }
-    if a.foreground {
-        if let Some(c) = daemon::try_connect(&ctx.socket).await? {
-            let v = daemon::daemon_version(&c)
-                .await
-                .unwrap_or_else(|| "?".into());
-            bail!("mlcd {v} is already running on {}", ctx.socket.display());
-        }
-        daemon::exec_foreground(&ctx.socket, ctx.pass_socket)?;
-        return Ok(0);
+    if !inproc {
+        eprintln!(
+            "{} running mlcd unsupervised: sub-zero does not track it or anything its agents start \
+             (no budget, no timeouts, no orphan reaping). Debugging only.",
+            yellow("warning:")
+        );
     }
     if let Some(c) = daemon::try_connect(&ctx.socket).await? {
-        let v = daemon::daemon_version(&c).await;
+        let v = daemon::daemon_version(&c)
+            .await
+            .unwrap_or_else(|| "?".into());
+        bail!("mlcd {v} is already running on {}", ctx.socket.display());
+    }
+    daemon::exec_foreground(&ctx.socket, ctx.pass_socket)?;
+    Ok(0)
+}
+
+async fn cmd_daemon(ctx: &Ctx, sz: &SzClient, a: DaemonArgs) -> Result<i32> {
+    if a.stop {
+        let was = daemon::stop_mlcd(sz, &ctx.socket).await?;
         if ctx.json {
-            out_json(
-                &json!({ "running": true, "started": false, "version": v, "socket": ctx.socket }),
-            );
+            out_json(&json!({ "stopped": was, "disabled": true }));
+        } else if was {
+            outln("mlcd stopped (its sub-zero daemon is disabled until the next `mlc daemon`)");
         } else {
-            outln(&format!(
-                "mlcd {} already running on {}",
-                v.unwrap_or_default(),
-                tilde(&ctx.socket)
+            outln(&dim(
+                "mlcd is not running (its sub-zero daemon is disabled)",
             ));
         }
         return Ok(0);
     }
-    let (c, pid) = daemon::start_detached(&ctx.socket, ctx.pass_socket).await?;
-    let v = daemon::daemon_version(&c).await;
-    if ctx.json {
-        out_json(
-            &json!({ "running": true, "started": true, "pid": pid, "version": v, "socket": ctx.socket, "log": paths::log_path() }),
-        );
+    let (c, how) = if a.restart {
+        (daemon::restart_mlcd(sz, &ctx.socket).await?, None)
     } else {
+        let (c, how) = daemon::ensure_mlcd(sz, &ctx.socket).await?;
+        (c, Some(how))
+    };
+    let v = daemon::daemon_version(&c).await;
+    let started = how.is_none_or(|h| h.started());
+    let what = match how {
+        None => "restarted by sub-zero",
+        Some(h) => h.describe(),
+    };
+    if ctx.json {
+        out_json(&json!({
+            "running": true,
+            "started": started,
+            "how": what,
+            "version": v,
+            "socket": ctx.socket,
+            "log": paths::log_path(),
+        }));
+    } else if started {
         outln(&format!(
-            "mlcd {} started (pid {pid}) · socket {} · log {}",
+            "mlcd {} {what} · socket {} · log {}",
             v.unwrap_or_default(),
             tilde(&ctx.socket),
             tilde(&paths::log_path())
+        ));
+    } else {
+        outln(&format!(
+            "mlcd {} already running on {}",
+            v.unwrap_or_default(),
+            tilde(&ctx.socket)
         ));
     }
     Ok(0)
 }
 
-async fn cmd_status(ctx: &Ctx) -> Result<i32> {
+async fn cmd_status(ctx: &Ctx, sz: SzClient) -> Result<i32> {
+    let sz_status = match daemon::sz_call(&sz, SzRequest::Status).await {
+        Ok(SzResponse::Status(s)) => Some(s),
+        _ => None,
+    };
+    drop(sz);
+    let sz_line = match &sz_status {
+        Some(s) => subzero::status_text(s, now_ms()),
+        None => format!(
+            "{} sub-zero is connected but did not report its status\n",
+            yellow("●")
+        ),
+    };
     let Some(c) = daemon::try_connect(&ctx.socket).await? else {
         if ctx.json {
-            out_json(&json!({ "running": false, "socket": ctx.socket }));
+            out_json(&json!({ "running": false, "socket": ctx.socket, "subzero": sz_status }));
         } else {
+            out(&sz_line);
             outln(&format!(
                 "{} mlcd is not running ({}) — start it with `mlc daemon`",
                 red("●"),
@@ -547,6 +608,7 @@ async fn cmd_status(ctx: &Ctx) -> Result<i32> {
             "agents": agents,
             "pending_permissions": perms,
             "auth": auth,
+            "subzero": sz_status,
         }));
         return Ok(0);
     }
@@ -565,7 +627,7 @@ async fn cmd_status(ctx: &Ctx) -> Result<i32> {
             )
         })
         .count();
-    let mut s = String::new();
+    let mut s = sz_line;
     s.push_str(&format!(
         "{} mlcd {} · {}\n",
         green("●"),
@@ -629,7 +691,11 @@ async fn cmd_api_key(ctx: &Ctx, c: &Client, provider: &str, key: &str) -> Result
     } else {
         key.trim().to_string()
     };
-    c.call(Request::SetApiKey { provider: p.clone(), key: key.clone() }).await?;
+    c.call(Request::SetApiKey {
+        provider: p.clone(),
+        key: key.clone(),
+    })
+    .await?;
     let status = auth_status(c)
         .await
         .ok()
