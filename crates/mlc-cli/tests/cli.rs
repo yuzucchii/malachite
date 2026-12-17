@@ -381,11 +381,17 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
                 needs_review: false,
                 derived_from: record.derived_from,
                 depends_on: record.depends_on,
+                messages: record.messages,
             })),
-            Request::MemoryReview { .. } => Ok(Response::MemoryRecord(MemoryRecord {
-                needs_review: false,
-                ..fake_memory(&w)
-            })),
+            Request::MemoryReview { category, accept, reject } => {
+                assert_eq!(category, Some(w.cat.id));
+                let r = fake_memory(&w);
+                match (accept.as_slice(), reject.as_slice()) {
+                    ([], []) => Ok(Response::MemoryRecords(vec![r])),
+                    ([a], []) if *a == r.id => Ok(Response::MemoryRecords(vec![])),
+                    _ => Err(RpcError::bad_request("not awaiting review")),
+                }
+            }
             Request::MemorySeedAliases { category } => {
                 assert_eq!(category, None);
                 Ok(Response::MemoryAliasProposal {
@@ -422,6 +428,7 @@ fn fake_memory(w: &World) -> MemoryRecord {
         needs_review: true,
         derived_from: vec![],
         depends_on: vec![],
+        messages: vec![],
     }
 }
 
@@ -1661,26 +1668,32 @@ async fn memory_commands() {
     let (sock, w) = start_fake(dir.path()).await;
     let id = format!("{:?}", w.memory_id);
 
-    let o = mlc(dir.path(), &sock, &["memory", "search", "-p", "demo", "-n", "3", "wal", "colours"]).await;
+    let o = mlc(dir.path(), &sock, &["memory", "search", "demo", "-n", "3", "wal", "colours"]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert!(o.stdout.contains("wal (also: write-ahead log)"), "{}", o.stdout);
     assert!(o.stdout.contains(&format!("{id}  decision  Database journal mode  stale: src/db.rs changed unreviewed")), "{}", o.stdout);
     assert!(o.stdout.contains("    The database runs in WAL mode.\n"), "{}", o.stdout);
     assert!(o.stdout.contains("Nothing matches `colours`.\ntry: write-ahead log\n"), "{}", o.stdout);
 
-    let o = mlc(dir.path(), &sock, &["memory", "show", &id]).await;
+    let o = mlc(dir.path(), &sock, &["memory", "get", "demo", &id]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
     for want in ["Database journal mode", "project · ", "2h ago · change abababababab", "unreviewed", "tags: store", "about: src/db.rs (version 0123456789ab)", "\nThe database runs in WAL mode.\n"] {
         assert!(o.stdout.contains(want), "{want}: {}", o.stdout);
     }
-    let o = mlc(dir.path(), &sock, &["memory", "show", "nope"]).await;
+    let o = mlc(dir.path(), &sock, &["memory", "show", "demo", "nope"]).await;
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("not a memory record id"), "{}", o.stderr);
+    // The record belongs to `demo`: asking the global tier for it says so.
+    let o = mlc(dir.path(), &sock, &["memory", "get", "global", &id]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("belongs to a project, not the global tier"), "{}", o.stderr);
+    let o = mlc(dir.path(), &sock, &["memory", "get", "nosuchproject", &id]).await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
 
     let o = mlc(
         dir.path(),
         &sock,
-        &["--json", "memory", "add", "-p", "demo", "--title", "Readers are query only", "--kind", "constraint", "--tag", "store", "--about", "src/db.rs", "--depends-on", &id, "So readers never write."],
+        &["--json", "memory", "add", "demo", "--title", "Readers are query only", "--kind", "constraint", "--tag", "store", "--about", "src/db.rs", "--depends-on", &id, "So readers never write."],
     )
     .await;
     assert_eq!(o.code, 0, "{}", o.stderr);
@@ -1688,15 +1701,35 @@ async fn memory_commands() {
     assert_eq!((r.category, r.kind, r.tier), (Some(w.cat.id), MemoryKind::Constraint, MemoryTier::Searchable));
     assert_eq!((r.body.as_str(), r.pins[0].path.as_str()), ("So readers never write.", "src/db.rs"));
     assert_eq!(r.depends_on, [w.memory_id]);
-    let o = mlc(dir.path(), &sock, &["memory", "add", "--title", "t", "--kind", "rumour"]).await;
+    let o = mlc(dir.path(), &sock, &["memory", "add", "global", "--title", "t", "--kind", "rumour"]).await;
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("rumour"), "{}", o.stderr);
 
-    let o = mlc(dir.path(), &sock, &["memory", "review", &id]).await;
+    let o = mlc(dir.path(), &sock, &["memory", "add", "global", "--title", "t", "--unindexed", "--message", "nope"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("not a message id"), "{}", o.stderr);
+    let msg = MessageId::new();
+    let o = mlc(dir.path(), &sock, &["--json", "memory", "add", "global", "--title", "Long thread", "--unindexed", "--message", &format!("{msg:?}")]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
-    assert_eq!(o.stdout, format!("reviewed {id} Database journal mode\n"));
+    let r: MemoryRecord = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!((r.category, r.tier, r.messages.as_slice()), (None, MemoryTier::Unindexed, [msg].as_slice()));
 
-    let o = mlc(dir.path(), &sock, &["memory", "seed-aliases"]).await;
+    // Review: the queue, then accepting empties it.
+    let o = mlc(dir.path(), &sock, &["memory", "review", "demo"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.starts_with(&format!("1 waiting for review\n{id}  decision  Database journal mode\n")), "{}", o.stdout);
+    assert!(o.stdout.contains("about src/db.rs") && o.stdout.contains("--accept <id>"), "{}", o.stdout);
+    let o = mlc(dir.path(), &sock, &["memory", "review", "demo", "--accept", &id]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stdout, "accepted 1\nnothing waiting for review\n");
+    let o = mlc(dir.path(), &sock, &["--json", "memory", "review", "demo"]).await;
+    let v: Vec<MemoryRecord> = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v[0].id, w.memory_id);
+    let o = mlc(dir.path(), &sock, &["memory", "review", "demo", "--reject", &id]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("not awaiting review"), "{}", o.stderr);
+
+    let o = mlc(dir.path(), &sock, &["memory", "seed-aliases", "global"]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert_eq!(
         o.stdout,
