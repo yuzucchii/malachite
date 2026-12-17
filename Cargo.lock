@@ -4369,6 +4369,7 @@ dependencies = [
  "mlc-protocol",
  "mlc-providers",
  "mlc-store",
+ "mlc-subzero",
  "mlc-vcs",
  "parking_lot",
  "serde",

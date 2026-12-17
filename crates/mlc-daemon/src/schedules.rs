@@ -1,0 +1,183 @@
+//! Fired schedules → rooms (docs/specs/agentic-ui.md Part 4). sub-zero runs
+//! the commands (`mlc_subzero::schedules`); this module posts what they did.
+//!
+//! * **Delivery:** `SzEvent::ScheduleFired` (and, after every (re)connection,
+//!   `ScheduleUndelivered` first) → a System message with
+//!   [`ScheduleRun::render`] (label, command, exit code, duration, output tails)
+//!   → `ScheduleDelivered { upto: seq }`. Runs already posted on this
+//!   connection are skipped, so the drain/event overlap doesn't post twice;
+//!   across connections delivery is at least once.
+//! * **Targets:**
+//!   * `Channel` → that channel. A channel deleted since goes to the system channel, with a note.
+//!   * `Agent` → posted in the agent's room and handed to it like a message
+//!     (`Author::System`) when it is live. Offline: posted only, with a note.
+//!     An agent that no longer exists → the system channel, with a note.
+//!   * `None` → the system channel: `#schedules` in the system category
+//!     (`crate::system`). When the system category is off (other data dirs,
+//!     `MLC_SYSTEM_CATEGORY=0`), `#schedules` in the oldest project. Either is
+//!     created on first use. With no project at all the run is only logged
+//!     (it is still on the event bus as `Event::Subzero`).
+//! * **Adding** (through mlcd's proxy, i.e. the CLI and the composer): the
+//!   target is checked here because sub-zero knows no rooms. A channel must
+//!   exist and be a text channel. An agent named in a project is resolved to its id.
+//!
+//! Nothing here reads files: the run carries its output.
+
+use crate::agents::text_message;
+use crate::core::{Core, RpcResult};
+use crate::ops;
+use mlc_agent::AgentCommand;
+use mlc_client::subzero::SzClient;
+use mlc_protocol::mention;
+use mlc_protocol::schedule::*;
+use mlc_protocol::subzero::*;
+use mlc_protocol::*;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+/// Name of the channel schedule output without a target goes to.
+pub(crate) const CHANNEL: &str = "schedules";
+const TOPIC: &str = "Output of scheduled commands without a target (/schedule list)";
+/// Deadline of the outbox fetch / acknowledgement.
+const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `ScheduleAdd` through the proxy: check the target, name → id.
+pub(crate) fn check_add(core: &Arc<Core>, request: SzRequest) -> RpcResult<SzRequest> {
+    let SzRequest::ScheduleAdd { schedule: mut new } = request else { return Ok(request) };
+    new.target = match new.target {
+        ScheduleTarget::None => ScheduleTarget::None,
+        ScheduleTarget::Channel { channel } => {
+            let ch = core.channel(channel).map_err(|_| RpcError::bad_request("that channel doesn't exist (any more)"))?;
+            if ch.kind != ChannelKind::Text {
+                return Err(RpcError::bad_request(format!("#{} is a forum; pick a text channel for schedule output", ch.name)));
+            }
+            ScheduleTarget::Channel { channel }
+        }
+        ScheduleTarget::Agent { agent } => {
+            let info = resolve_agent(core, &agent).ok_or_else(|| match &agent {
+                AgentRef::Name { name, .. } => RpcError::bad_request(format!("there is no agent @{} in this project", mention::handle(name))),
+                AgentRef::Id { id } => RpcError::bad_request(format!("agent {id} doesn't exist")),
+            })?;
+            ScheduleTarget::Agent { agent: AgentRef::Id { id: info.id } }
+        }
+    };
+    Ok(SzRequest::ScheduleAdd { schedule: new })
+}
+
+/// An agent by id, or by name within a project (a live one first).
+fn resolve_agent(core: &Arc<Core>, agent: &AgentRef) -> Option<AgentInfo> {
+    match agent {
+        AgentRef::Id { id } => core.agent_info(*id).ok(),
+        AgentRef::Name { category, name } => {
+            let all = core.list_agents(Some(*category)).ok()?;
+            let named: Vec<AgentInfo> = all.into_iter().filter(|a| mention::matches(&a.spec.name, name)).collect();
+            named
+                .iter()
+                .find(|a| core.agent_rt(a.id).is_some_and(|rt| rt.handle.is_alive()))
+                .or_else(|| named.iter().find(|a| a.state != AgentState::Stopped))
+                .or_else(|| named.first())
+                .cloned()
+        }
+    }
+}
+
+/// After connecting: post every run sub-zero still holds.
+pub(crate) async fn drain(core: &Arc<Core>, client: &SzClient, seen: &AtomicU64) {
+    match tokio::time::timeout(CALL_TIMEOUT, client.schedule_undelivered()).await {
+        Ok(Ok(runs)) => {
+            for run in runs {
+                deliver(core, client, seen, run);
+            }
+        }
+        Ok(Err(e)) => tracing::warn!("fetching undelivered schedule runs: {e}"),
+        Err(_) => tracing::warn!("sub-zero did not list undelivered schedule runs in time"),
+    }
+}
+
+/// Post one run (unless already posted on this connection) and acknowledge it.
+pub(crate) fn deliver(core: &Arc<Core>, client: &SzClient, seen: &AtomicU64, run: ScheduleRun) {
+    if run.seq <= seen.load(Ordering::SeqCst) {
+        return;
+    }
+    post(core, &run);
+    seen.fetch_max(run.seq, Ordering::SeqCst);
+    let client = client.clone();
+    let seq = run.seq;
+    tokio::spawn(async move {
+        match tokio::time::timeout(CALL_TIMEOUT, client.schedule_delivered(seq)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::debug!("acknowledging schedule run {seq}: {e}"),
+            Err(_) => tracing::debug!("acknowledging schedule run {seq}: timed out"),
+        }
+    });
+}
+
+/// Post a run to its target.
+fn post(core: &Arc<Core>, run: &ScheduleRun) {
+    let text = run.render();
+    match &run.target {
+        ScheduleTarget::None => post_system(core, &text),
+        ScheduleTarget::Channel { channel } => match core.channel(*channel) {
+            Ok(ch) if ch.kind == ChannelKind::Text => {
+                publish(core, ch.category, Room::channel(ch.id), &text);
+            }
+            _ => post_system(core, &format!("{text}\n\n(Its channel no longer exists, so it is posted here.)")),
+        },
+        ScheduleTarget::Agent { agent } => match resolve_agent(core, agent) {
+            Some(info) => to_agent(core, &info, &text),
+            None => post_system(core, &format!("{text}\n\n(Its agent no longer exists, so it is posted here.)")),
+        },
+    }
+}
+
+fn publish(core: &Arc<Core>, category: CategoryId, room: Room, text: &str) -> Message {
+    let msg = text_message(category, room, Author::System, text);
+    core.publish(Event::MessageCreated(msg.clone()));
+    msg
+}
+
+/// Posted in the agent's room; handed to it when it is live.
+fn to_agent(core: &Arc<Core>, info: &AgentInfo, text: &str) {
+    let live = core.agent_rt(info.id).filter(|rt| rt.handle.is_alive() && !core.is_finished(info.id));
+    match live {
+        Some(rt) => {
+            let msg = publish(core, info.category, info.room, text);
+            rt.handle.send(AgentCommand::UserMessage { text: text.to_string(), author: Author::System, message: Some(msg.id) });
+        }
+        None => {
+            let note = format!(
+                "{text}\n\n(@{} is offline, so this was posted in its room without being handed to it.)",
+                mention::handle(&info.spec.name)
+            );
+            publish(core, info.category, info.room, &note);
+        }
+    }
+}
+
+fn post_system(core: &Arc<Core>, text: &str) {
+    match system_room(core) {
+        Ok(Some((category, room))) => {
+            publish(core, category, room, text);
+        }
+        Ok(None) => tracing::info!("schedule output with no project to post it in: {text}"),
+        Err(e) => tracing::warn!("schedule output could not be posted ({}): {text}", e.message),
+    }
+}
+
+/// `#schedules` of the system category, else of the oldest project (created on first use).
+fn system_room(core: &Arc<Core>) -> RpcResult<Option<(CategoryId, Room)>> {
+    let category = match crate::system::category_id(core) {
+        Some(id) => id,
+        None => match core.store.list_categories()?.into_iter().min_by_key(|c| (c.created_ms, c.position)) {
+            Some(c) => c.id,
+            None => return Ok(None),
+        },
+    };
+    let channels = core.store.list_channels(category)?;
+    let ch = match channels.into_iter().find(|c| c.kind == ChannelKind::Text && c.name.eq_ignore_ascii_case(CHANNEL)) {
+        Some(c) => c,
+        None => ops::create_channel(core, category, CHANNEL, ChannelKind::Text, Some(TOPIC.into()))?,
+    };
+    Ok(Some((category, Room::channel(ch.id))))
+}

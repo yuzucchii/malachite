@@ -35,6 +35,7 @@ mod handlers;
 mod memory;
 mod merges;
 mod ops;
+mod schedules;
 mod server;
 mod subzero;
 mod system;

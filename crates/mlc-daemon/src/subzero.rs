@@ -15,6 +15,10 @@
 //! * Spawn reports: macOS hides the env tag of platform binaries, so spawners
 //!   call [`report_spawn`] and this link forwards it as `SzRequest::Register`.
 //! * Stopping/removing an agent (and `Finished`) sends `ReleaseOwner`.
+//! * Schedules (`crate::schedules`): `ScheduleAdd` through the proxy has its
+//!   target checked first; fired runs are posted to their room and
+//!   acknowledged, and after every (re)connection the undelivered ones are
+//!   posted before any new event is handled.
 //!
 //! `Core` (owned elsewhere) has no slot for the link, so links are kept in a
 //! small registry keyed by the `Core` allocation; [`start`] / [`stop`] bracket
@@ -28,7 +32,7 @@ use mlc_protocol::subzero::*;
 use mlc_protocol::*;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -51,6 +55,8 @@ struct Link {
     /// (process, state) pairs already announced in a room.
     notices: Mutex<HashMap<ProcKey, HashSet<String>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Highest schedule run posted on the current connection.
+    schedule_seen: AtomicU64,
 }
 
 impl Link {
@@ -142,6 +148,7 @@ fn client_err(e: ClientError) -> RpcError {
 /// `Request::Subzero { request }`: forward verbatim, answer `Response::Subzero`.
 pub(crate) async fn proxy(core: &Arc<Core>, request: SzRequest) -> RpcResult<Response> {
     let client = link(core).and_then(|l| l.client()).ok_or_else(not_connected)?;
+    let request = crate::schedules::check_add(core, request)?;
     match tokio::time::timeout(PROXY_TIMEOUT, client.call(request)).await {
         Ok(Ok(r)) => Ok(Response::Subzero(r)),
         Ok(Err(e)) => Err(client_err(e)),
@@ -175,8 +182,10 @@ async fn connect_loop(core: Weak<Core>, l: Arc<Link>, socket: std::path::PathBuf
                     Ok(Ok(_)) => {
                         tracing::info!("connected to sub-zero at {}", socket.display());
                         *l.client.write() = Some(client.clone());
+                        l.schedule_seen.store(0, Ordering::SeqCst);
                         if let Some(core) = core.upgrade() {
                             renew_active(&core, &l);
+                            crate::schedules::drain(&core, &client, &l.schedule_seen).await;
                         }
                         pump_events(&core, &l, &client, events).await;
                         l.client.write().take();
@@ -202,6 +211,9 @@ async fn pump_events(core: &Weak<Core>, l: &Arc<Link>, client: &SzClient, mut ev
             ev = events.recv() => match ev {
                 Ok(ev) => {
                     let Some(core) = core.upgrade() else { return };
+                    if let SzEvent::ScheduleFired(run) = &ev {
+                        crate::schedules::deliver(&core, client, &l.schedule_seen, run.clone());
+                    }
                     on_event(&core, l, ev);
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => tracing::warn!("mlcd lagged behind sub-zero: {n} events dropped"),

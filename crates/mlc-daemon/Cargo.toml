@@ -35,6 +35,8 @@ clap.workspace = true
 
 [dev-dependencies]
 mlc-client.workspace = true
+# In-process sub-zero for the schedule tests (tests/schedules*.rs) only.
+mlc-subzero.workspace = true
 tempfile.workspace = true
 
 [[bin]]

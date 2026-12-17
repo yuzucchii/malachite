@@ -52,6 +52,7 @@ mlc-vcs = { path = "crates/mlc-vcs" }
 mlc-index = { path = "crates/mlc-index" }
 mlc-memory = { path = "crates/mlc-memory" }
 mlc-agent = { path = "crates/mlc-agent" }
+mlc-subzero = { path = "crates/mlc-subzero" }
 mlc-client = { path = "crates/mlc-client" }
 mlc-ui-theme = { path = "crates/mlc-ui-theme" }
 mlc-ui-kit = { path = "crates/mlc-ui-kit" }
