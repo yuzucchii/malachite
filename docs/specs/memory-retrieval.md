@@ -5,33 +5,109 @@ the part to keep current.
 
 ## Mapping onto Malachite
 
-- **"The existing fuzzy search"** is `mlc-index`'s nucleo matcher (`crates/mlc-index/src/search.rs`). It searches
-  code (symbols, paths). Malachite has **no memory records yet**. The DAG the spec assumes is built from:
-  - **Memory records**, a new table in `mlc-store` (SQLite, already per data dir) with columns: id, category, tier,
-    kind (decision / constraint / session / other), title, body, tags, author (agent or human), parent session,
-    created_ms, and provenance.
-  - **Edges:** `derived_from` (ancestry) and `depends_on` (dependency) between records. A record also points at
-    the VCS change it was written on, so graph distance can also run through the change history.
-  - **Provenance:** changeset id plus `(path, fingerprint)` pins. A record is **stale** when the current fingerprint
-    of a pinned path differs from the pinned one. This is a map lookup once `docs/VCS_FINGERPRINT_PLAN.md` F0/F3
-    land, and a tree read before that. No pre-scan is involved.
-- **Scope (owner decision):** memory is per category, plus a global tier for cross-project records. A search
-  covers the current category and the global tier.
-- **Search path:** nucleo over the searchable tier's title, body and tags, computed per query at call time. There
-  is no index build, no embeddings and no file pre-scan. The SQLite rows are the store; the matcher runs over
-  them per query.
-- **Tools:** `memory_search` and `memory_get` are agent tools in `mlc-agent` (like `grep`/`repo_map`), served by
-  mlcd. The same function serves the UI's Memory panel (see `ops-and-memory-views.md`).
-- **Config:** `$MLC_HOME/memory/weights.toml` (ranking weights) and `$MLC_HOME/memory/aliases.toml` (alias map),
-  both hand-edited.
-  - Seeding the alias map is an explicit `mlc memory seed-aliases` that writes a proposal file for the user to
-    merge; it never generates silently.
-  - Sources: `docs/DECISIONS.md` titles and commit messages.
+What landed (branch `feat/memory`). Keep this section current.
+
+**Crates and seams**
+- **Retrieval module:** `crates/mlc-memory` (`retrieval.rs`). It is pure: records come from a `MemorySource`, and
+  current pin versions come from a `PinResolver`. Both are called only after the queries are checked. mlcd plugs in
+  the store and the VCS (`crates/mlc-daemon/src/memory.rs`).
+- **"The existing fuzzy search"** is `mlc-index`'s nucleo matcher. Its query parsing now lives in
+  `mlc_index::fuzzy` (`FuzzyQuery`, `FuzzyMatcher`), and both code search and memory use it. `mlc-memory →
+  mlc-index` is a documented layering exception (DECISIONS 48).
+- **Records:** `mlc-store` migration 2 adds three tables:
+  - `memory_records`: id, category (NULL means global), tier, kind (decision / constraint / session / other),
+    title, body, tags, author, session room, created_ms, changeset, needs_review;
+  - `memory_pins`: `(path, version)` per record;
+  - `memory_edges`: `derived_from` / `depends_on`.
+  Links must point at existing records, never at the record itself. Deleting a record or a project cascades.
+- **Protocol (additive):** `MemoryId`, the record and hit types in `mlc_protocol::memory`, and the requests
+  `MemorySearch`, `MemoryGet`, `MemoryWrite`, `MemoryReview`, `MemorySeedAliases` and `MemorySeen`.
+
+**Scope and search**
+- **Scope (owner decision):** memory is per project, plus a global tier. A search covers one project and the
+  global tier. With no project, it covers the global tier only.
+- **Search path:** each call loads the scope's rows once. The matcher then runs over each searchable record's
+  title, tags and body. Body matches are discounted (`BODY_DISCOUNT`). Nothing is indexed, cached or pre-scanned.
+  - Every query word must match.
+  - A word's score is its nucleo score over its self-score, times a compactness factor
+    `sqrt(word length / matched span)`. This stops letters scattered across a sentence from counting as a match.
+  - Hits need `MIN_RELEVANCE`.
+- **Ranking:** the weights are constants at the top of `retrieval.rs`. `$MLC_HOME/memory/weights.toml` overrides
+  any of them. Signals:
+  - **Lexical:** the match score described above.
+  - **Proximity:** graph distance to the `current` record over both edge kinds, undirected, up to `MAX_HOPS`.
+  - **Recency:** half depth in the `derived_from` chain, half write time, each normalised among the query's
+    matches.
+  - **Fan:** degree / (degree + 3).
+  - **Ancestry:** a bonus when the hit is reachable from `current` through its links.
+  - An unavailable signal is neutral (0.5). Examples: proximity and ancestry when there is no `current`, and a
+    recency half when all matches share the same depth or time.
+  - Graph distance runs over memory links only. It does not run through VCS change history (see open items).
+- **Current record:** agents may pass `current`. If they don't, mlcd uses the record the agent last fetched or
+  wrote in this session. People can pass it with `mlc memory search --near <id>`.
+
+**Hits and results**
+- **Cap and hits:**
+  - At most 10 hits per query (`MAX_LIMIT`; `limit` can lower it).
+  - On truncation the group has `truncated`, `omitted` and a "narrow the query" hint. There is no pagination.
+  - Each hit carries:
+    - id, kind and title (cut to 120 chars);
+    - a snippet of up to 160 chars around the first match;
+    - provenance: author, time, change, pins, session room;
+    - `stale` plus `stale_paths`, `needs_review` and `low_confidence`.
+- **Staleness:** a hit is stale when a pinned path's current version differs from the pinned one, or the path is
+  gone.
+  - The version is the file's content hash. "Current" means the agent's own branch head for its own project, and
+    `main` otherwise (and for people).
+  - Lookups are lazy: one tree read per project per call, and only for the pins of hits being returned.
+  - Global records cannot pin files, so they are never flagged.
+  - Stale hits are always returned and flagged.
+- **Aliases:** `$MLC_HOME/memory/aliases.toml` (`term = "alt"` or `term = ["alt", …]`) is applied before scoring.
+  A query expands to the whole query plus per-word substitutions, and alias matches are discounted
+  (`ALIAS_DISCOUNT`). A query shorter than 3 characters is accepted when it is an alias key. Broken config files
+  produce a warning in the result and fall back to the defaults. Neither file is ever created by Malachite.
+- **Seeding aliases:** `mlc memory seed-aliases [-p project]` (`MemorySeedAliases`) writes
+  `$MLC_HOME/memory/aliases.proposed.toml` and never writes `aliases.toml`.
+  - Sources: the `docs/DECISIONS.md` (or `DECISIONS.md`) headings and bold list leads on each project's `main`,
+    plus the last 500 change messages there.
+  - It proposes abbreviations of 2–4-word runs whose initials appear as a standalone word in the sources (e.g.
+    `wal = ["write ahead log"]`). It lists the titles so you can write more by hand.
+- **Batching:** `queries[]` returns one group per query, in order, from one load. At most 8 queries; the rest are
+  ignored with a hint.
+
+**Edge cases**
+- An empty query gets a hint and no dump.
+- A too-short query gets a per-group hint.
+- A query with no hits gets:
+  - up to 5 near-misses (partial or weaker matches above `NEAR_MISS_RELEVANCE`), flagged `low_confidence`;
+  - alias suggestions (the entries whose key or alternates fuzzily match a query word, at most 6);
+  - a hint pointing at `aliases.toml`.
+
+**Agent tools, sessions and writes**
+- **Agent tools** (`mlc-agent`; also exported over MCP to Claude Code agents): `memory_search`, `memory_get` and
+  `memory_write`. They are offered only when `AgentEnv::has_memory()`. An agent reads its own project's records
+  and the global tier only.
+- **Session dedupe:** mlcd keeps it per agent session in memory, keyed by the agent's runtime, and drops it when
+  the session ends (stop, finish, restart). A record sent in full once is afterwards listed by id under
+  `already_seen` and does not take a cap slot. Records an agent writes count as sent. The UI can read the list
+  with `MemorySeen { agent }` to highlight what an agent has "read". People's searches have no session.
 - **Write tiers:**
-  - **Searchable:** short records with provenance. Writes made by agents are flagged `needs_review`.
-  - **Non-indexed:** transcripts, referenced by id. These are the existing room messages, so nothing new is stored.
-- **Session dedupe:** kept per agent session in mlcd memory and dropped when the session ends. The UI reads it to
-  highlight what an agent has "read".
+  - **Searchable:** short records. Title ≤ 200 chars, body ≤ 2000, ≤ 16 tags, ≤ 32 pins and ≤ 32 links. Agent
+    writes record:
+    - the author (the agent) and the session room;
+    - the agent branch head as the change;
+    - pins at their versions on that branch. A path that is not committed there is refused.
+    They are flagged `needs_review`, and `mlc memory review <id>` (`MemoryReview`) clears the flag. A person's
+    write (`mlc memory add`) uses `main` and is not flagged.
+  - **Unindexed:** an id-only tier in the same table, never matched by search. Agents write to it freely; the
+    body limit is 100k chars and there is no review flag. Room messages remain the full transcripts.
+- **CLI:** `mlc memory search|show|add|review|seed-aliases` (`--json` everywhere).
+
+**Open items**
+- The UI Memory panel (`ops-and-memory-views.md`).
+- Graph distance through VCS change history.
+- Fingerprint-based pin versions once `docs/VCS_FINGERPRINT_PLAN.md` F0/F3 land. This is a resolver swap; records
+  keep `(path, version)`.
 
 ## Spec (verbatim)
 

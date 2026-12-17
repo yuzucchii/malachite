@@ -143,3 +143,24 @@ The owner was away while these were made. Each entry gives the decision and the 
     `@chordinator` per project.
 46. **Memory is fuzzy-first,** with no embeddings and no pre-scan. It is per project, plus a global tier.
 47. **Subscription usage is reported in tokens.** Its cost shows as "subscription".
+
+### Memory store and retrieval (taken without the owner, 2026-12-17; docs/specs/memory-retrieval.md)
+48. **`mlc-memory → mlc-index` is a layering exception,** like `providers → auth`. The spec says to reuse the existing
+    fuzzy search, not replace it. So the nucleo query parsing moved into `mlc_index::fuzzy` (`FuzzyMatcher`), and
+    memory and code search share it. `mlc-memory` also depends on `mlc-protocol`, and on nothing else in the core:
+    the store and the VCS reach it through the `MemorySource` and `PinResolver` traits that mlcd implements.
+49. **Pins say "version", not "fingerprint".** A version is the file's content hash on the reader's branch (the
+    agent's own branch for its own project, `main` otherwise). It is looked up only for the hits returned, with one
+    tree read per project per call. Once fingerprints land this becomes a resolver swap; the records stay as they are.
+50. **The unindexed tier is a tier of the same table.** It holds id-only records that search never matches. Agents
+    may write to it freely, with no review flag and a 100k-char body. Room messages stay the transcripts.
+    Searchable agent writes must be committed on the agent's branch to pin a path. They carry the branch head as
+    their change and are flagged `needs_review`. People's writes use `main` and are not flagged. Global records
+    cannot pin files.
+51. **Session dedupe lists repeats instead of dropping them.** Records already sent in full come back as ids in
+    `already_seen` and don't take cap slots, so a repeat search still makes room for new hits. A record an agent
+    wrote counts as sent. When the agent passes no `current` record, the last record it fetched or wrote is used.
+    The state lives in mlcd, keyed by the agent's runtime, so a stop, finish or restart starts a fresh session.
+52. **Lexical scoring rewards compact matches.** A query word's nucleo score is scaled by `sqrt(len / span)`.
+    Without that, word initials scattered across a sentence ("**ca**refully avoid **c**omputing **h**ashes
+    **e**verywhere" for "cache") scored like real matches, because nucleo rewards word starts.

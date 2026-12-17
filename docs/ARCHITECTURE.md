@@ -33,8 +33,9 @@ and its layers are independent of each other.
 Hard rules:
 * **`mlc-protocol` is the contract.** Only the orchestrator edits it, and only additively.
 * `mlc-llm` holds the backend traits. `mlc-client` holds the socket client. Both are fixed contracts.
-* Core library crates (store, auth, providers, claude-code, policy, vcs, index, agent) **do not
-  depend on each other**, except `providers → auth` and `claude-code → client`. Only
+* Core library crates (store, auth, providers, claude-code, policy, vcs, index, memory, agent) **do not
+  depend on each other**, except `providers → auth`, `claude-code → client` and `memory → index`
+  (DECISIONS 48). Only
   `mlc-daemon` wires them together. `mlc-agent` gets its capabilities through
   an `AgentEnv` trait that it defines and the daemon implements.
 * UI layering: `theme ← kit ← {nav, chat}`; `workspace` depends only on theme; `state`
@@ -221,6 +222,21 @@ Design goals: millions of small concurrent changes, crash isolation, and cheap p
   with a debounce to refresh changed paths.
 * Targets: a 10k-file repo cold-indexes in under 3s, warm-opens in under 200ms, and searches in under 10ms.
 
+### mlc-memory — fuzzy-first memory retrieval
+Spec and current mapping: `docs/specs/memory-retrieval.md`.
+* `search(cfg, source, pins, req, session)` is pure. `MemorySource` loads the scope's records (one project plus
+  the global tier) once per call, and only after the queries are checked. `PinResolver` gives the current version
+  of a pinned path, and is asked only for returned hits. Nothing is indexed or pre-scanned.
+* It scores with `mlc_index::FuzzyMatcher` over title, tags and body, then ranks by a weighted sum of lexical
+  score, graph proximity to the current record, recency, fan and ancestry. The weights are constants at the top of
+  `retrieval.rs`, overridable in `$MLC_HOME/memory/weights.toml`. A missing signal counts as neutral.
+* Each query returns at most 10 hits, each with a bounded snippet, provenance and a stale flag. It also returns
+  batches, the alias map (`aliases.toml`, applied before scoring), session dedupe, hints for short or empty
+  queries, and low-confidence near-misses.
+* `seed` builds `aliases.proposed.toml` from decision titles and change messages. It never writes `aliases.toml`.
+* `check_write` bounds the record sizes. The records themselves live in `mlc-store` (`memory_records`,
+  `memory_pins`, `memory_edges`).
+
 ### mlc-agent — agent runtime
 * Defines `AgentEnv` (async trait, implemented by the daemon). It covers: emitting `Event`s and
   persisting messages, file ops inside the workdir, `exec` through policy and sandbox,
@@ -238,7 +254,8 @@ Design goals: millions of small concurrent changes, crash isolation, and cheap p
   Auto-commit after `TurnDone`.
 * Tools (names are stable because they are exported over MCP): `read_file, write_file,
   edit_file, delete_file, list_dir, bash, search_symbols, grep, repo_map, outline,
-  list_channels, read_channel, post_message, commit, vcs_status, vcs_diff`.
+  list_channels, read_channel, post_message, commit, vcs_status, vcs_diff`, and `memory_search,
+  memory_get, memory_write` (offered only when `AgentEnv::has_memory()`).
   `tool_defs(for_external: bool)`: external (Claude Code) agents get only the collaboration,
   index and VCS tools, because they have their own file and shell tools.
   `invoke_tool(name, input) -> ToolOutput` is also used by the daemon for `Request::InvokeTool`.
@@ -272,7 +289,8 @@ sub-zero. Also:
 `status`, `login|logout <provider>`, `cat ls|new <name> <path>|rm`, `ch ls|new [--forum]`,
 `thread new`, `send <room> <text>`, `tail <room> [-f]`, `chat <room>` (interactive REPL with
 streamed output), `agent spawn|ls|stop`, `perm ls|allow|deny`, `policy check <cat> <cmd>`,
-`search`, `grep`, `map`, `vcs log|branches|diff|merge|export|undo|deleted|recover`, and `mcp --agent <id>` (→
+`search`, `grep`, `map`, `vcs log|branches|diff|merge|export|undo|deleted|recover`,
+`memory search|show|add|review|seed-aliases`, and `mcp --agent <id>` (→
 `mlc_claude_code::mcp::serve_stdio`). Rooms are addressed as `project/#channel`,
 `project/forum/<thread title or id>`, or by raw ids. `--json` prints machine-readable output.
 
