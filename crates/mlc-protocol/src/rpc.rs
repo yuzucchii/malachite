@@ -83,7 +83,8 @@ pub enum Request {
     Branches { category: CategoryId },
     Log { category: CategoryId, branch: Option<String>, limit: u32 },
     Diff { category: CategoryId, changeset: ChangesetId },
-    /// Merge `branch` into `into` (default: "main"); conflicts are reported, not fatal.
+    /// Merge `branch` into `into` (default: "main"). Files that need a decision are
+    /// listed in [`Response::Merged`]`::conflicts`; `into` does not move until they are decided.
     Merge { category: CategoryId, branch: String, into: Option<String> },
     /// Write `branch` (default "main") to the category root's git repo as a git commit
     /// on `malachite/<branch>`. Answers [`Response::Exported`].
@@ -149,6 +150,8 @@ pub enum Response {
     Branches(Vec<BranchInfo>),
     Log(Vec<ChangesetInfo>),
     Diff(Vec<FileChange>),
+    /// `head`: the target's head (unchanged while `conflicts`, the files waiting for a
+    /// decision, is non-empty).
     Merged { head: ChangesetId, conflicts: Vec<String> },
     /// Answer to `ExportGit`: the git commit sha and the ref it was written to
     /// (e.g. `refs/heads/malachite/main`).

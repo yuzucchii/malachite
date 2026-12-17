@@ -6,8 +6,14 @@
 //!   [`Changeset`]s, rmp-encoded; ids are BLAKE3 of `[kind] ++ encoding`.
 //! * Branches: `refs.json` (atomic replace) + append-only op log, with
 //!   compare-and-swap per branch ([`Repo::undo`], crash recovery by replay).
-//! * [`Repo::merge`]: tree-level 3-way merge, `diffy` for files, conflicts are
-//!   recorded (markers + list) and never fatal.
+//! * [`Repo::merge`]: per-file merge engine (plan §5): a file both sides
+//!   changed is decided along its own history (same contents, one side
+//!   changed since the file's ancestor, descendant wins, `diffy` premerge);
+//!   moves on one side are followed. Anything left is a **pending merge**
+//!   stored off the target branch ([`Repo::pending_merges`],
+//!   [`Repo::resolve_merge_file`] with who and why, [`Repo::finish_merge`],
+//!   [`Repo::abort_merge`]); no conflict markers are ever written. See
+//!   `docs/VCS_FINGERPRINT_PLAN.md` §5.1.
 //! * Per-file history (Mercurial filelog style): tree entries name a
 //!   [`FileVersion`] `{fingerprint, parents, change, generation}`, written by
 //!   commit, import, merge and workspaces; moves carry history (exact-contents
@@ -41,6 +47,7 @@ mod git;
 mod id;
 mod merge;
 mod object;
+mod pending;
 mod refs;
 mod repo;
 mod store;
@@ -52,7 +59,9 @@ pub use error::{Result, VcsError};
 pub use fsutil::normalize_rel_path;
 pub use gc::{FsckReport, GcOptions, GcReport, PinGuard};
 pub use id::{ObjectId, ObjectKind};
+pub use merge::MergeContent;
 pub use object::{Changeset, EntryKind, FileVersion, Tree, TreeEntry, change_key};
+pub use pending::{MergeCandidate, MergeChoice, MergeFile, MergePick, MergeResolution, MergeSide, PendingMerge};
 pub use refs::OpLogEntry;
 pub use repo::{MAX_IMPORT_FILE, MergeOutcome, Repo, RepoOptions};
 pub use store::{ObjectStore, StoreStats, WriteSession};

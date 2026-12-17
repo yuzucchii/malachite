@@ -215,7 +215,10 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
             let into = into.filter(|b| !b.trim().is_empty()).unwrap_or_else(|| MAIN_BRANCH.to_string());
             let (outcome, info) = blocking(move || {
                 let o = rt.repo.merge_as(&branch, &into, Author::Human).map_err(vcs_err)?;
-                let info = if o.up_to_date { None } else { Some(rt.repo.changeset(&o.head).map_err(vcs_err)?) };
+                // A merge waiting for decisions did not move `into`
+                // (`conflicts` lists the files; docs/VCS_FINGERPRINT_PLAN.md §5.1).
+                let landed = !o.up_to_date && !o.is_pending();
+                let info = if landed { Some(rt.repo.changeset(&o.head).map_err(vcs_err)?) } else { None };
                 Ok((o, info))
             })
             .await?;

@@ -195,7 +195,7 @@ impl VersionCtx {
 }
 
 /// The version id a file entry stands for (pre-version entries: their root).
-fn version_ref(m: &FileMeta) -> ObjectId {
+pub(crate) fn version_ref(m: &FileMeta) -> ObjectId {
     m.version.unwrap_or_else(|| FileVersion::root(m.hash).id())
 }
 
@@ -207,7 +207,7 @@ pub(crate) fn read_version(store: &ObjectStore, id: &ObjectId) -> Result<FileVer
 /// that is not stored is the root of a pre-version entry nothing derived from
 /// yet (parents are always stored before their children): a parentless
 /// generation-1 version.
-fn node(store: &ObjectStore, id: &ObjectId) -> Result<(u64, Vec<ObjectId>)> {
+pub(crate) fn node(store: &ObjectStore, id: &ObjectId) -> Result<(u64, Vec<ObjectId>)> {
     match read_version(store, id) {
         Ok(v) => Ok((v.generation, v.parents)),
         Err(VcsError::NotFound(_)) if !store.contains(id) => Ok((1, vec![])),
@@ -322,7 +322,7 @@ pub(crate) fn is_ancestor_with(
     Ok(false)
 }
 
-fn is_ancestor_in(store: &ObjectStore, a: &ObjectId, b: &ObjectId) -> Result<bool> {
+pub(crate) fn is_ancestor_in(store: &ObjectStore, a: &ObjectId, b: &ObjectId) -> Result<bool> {
     is_ancestor_with(&mut |id: &ObjectId| node(store, id), *a, *b)
 }
 

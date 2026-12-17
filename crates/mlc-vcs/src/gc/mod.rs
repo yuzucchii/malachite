@@ -21,7 +21,7 @@
 //!   only segments that have none yet (built by sweeps).
 //! * `incremental` (M5): seeds a mark with the previous cycle's durable-root
 //!   closure (soundness argument in the module docs).
-//! * `roots`: R1 heads, R2 op log, R3 workspace state, R5 pins, R6 hook.
+//! * `roots`: R1 heads, R2 op log, R3 workspace state, R3b pending merges, R5 pins, R6 hook.
 //! * `barrier`: `gc_gate` and the barrier log (R4).
 //! * `sweep`: segment selection, repack, retire, cruft expiry and recovery,
 //!   checkout-cache release.
@@ -392,7 +392,7 @@ fn mark_cycle(repo: &Repo, opts: &GcOptions, view: &GenView, sweep: bool) -> Res
     let active = hooks.activate();
     let snap = snapshot::Snapshot::build_with(store, view);
     let edges = load_edges(store, &snap, view, opts, sweep);
-    // Durable roots only (R1–R3, R6): their closure may seed the next cycle.
+    // Durable roots only (R1–R3b, R6): their closure may seed the next cycle.
     // Pins are transient and marked right after.
     let roots = roots::collect(repo, Vec::new(), opts.extra_roots.as_deref())?;
     let durable_roots = incremental::root_set(&roots.roots);
@@ -726,7 +726,7 @@ impl Repo {
         sweep::recover(self, id)
     }
 
-    /// Mark from the roots (heads, op log, workspaces, pins) and read + verify
+    /// Mark from the roots (heads, op log, workspaces, pending merges, pins) and read + verify
     /// (BLAKE3 matches the id) every reachable object. Referenced-but-absent
     /// ids go to `missing`; unreadable, mismatching or wrongly-typed objects
     /// (the referrer, for a kind mismatch) go to `corrupt`. Read-only.

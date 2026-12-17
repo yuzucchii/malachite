@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 ///
 /// `==` compares the version too; use [`FileMeta::same_content`] for "the
 /// working copy would look the same" (contents, kind and mode).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct FileMeta {
     /// `File` or `Symlink`.
     pub kind: EntryKind,

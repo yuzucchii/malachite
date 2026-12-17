@@ -10,6 +10,24 @@
 //! The working copy's dirstate (`path → (mtime, size, ino, hash)`) makes
 //! status O(stat) for unchanged files. Working copies are materialized with
 //! APFS `clonefile(2)` from a cached checkout when possible, otherwise written.
+//!
+//! **Merges that wait for a decision** (`docs/VCS_FINGERPRINT_PLAN.md` §5.1).
+//! No conflict markers are ever written into a working copy:
+//!
+//! * [`WorkspaceHandle::sync_from`] whose merge leaves files unresolved
+//!   returns the outcome with [`MergeOutcome::pending`] set and leaves the
+//!   branch and the working copy as they were. Once the merge is finished,
+//!   the branch moves and the (clean) working copy follows it.
+//! * A commit that races a concurrent change to its branch is merged with
+//!   it. If that merge waits for decisions, the commit is kept as the working
+//!   copy's parent (off the branch, held by the pending merge) and the
+//!   working copy keeps its files. Until the merge is finished or abandoned
+//!   the workspace **waits**: commit and sync fail with
+//!   [`VcsError::MergePending`]; status, diff, delete, move and restore work.
+//!   Finished: the branch now contains the commit and the working copy
+//!   follows it. Abandoned: the working copy follows the branch head; the
+//!   commit stays readable (e.g. [`WorkspaceHandle::restore`] from it) for
+//!   as long as history is kept.
 
 use crate::error::{IoCtx, Result, VcsError};
 use crate::fsutil::{self, WalkedFile};
@@ -118,7 +136,9 @@ impl WorkspaceHandle {
 
     /// Commit all working-copy changes. `None` if there was nothing to commit.
     /// If the branch head moved concurrently, the commit is merged with it and
-    /// the merge result (written to the working copy) is returned.
+    /// the merge result (written to the working copy) is returned; if that
+    /// merge waits for decisions, the commit itself is returned and the
+    /// workspace waits for the merge (see the module docs).
     pub async fn commit(&self, author: Author, message: &str) -> Result<Option<ChangesetInfo>> {
         let message = message.to_string();
         self.call(|reply| Msg::Commit { author, message, reply }).await
@@ -148,7 +168,9 @@ impl WorkspaceHandle {
     }
 
     /// Merge `branch` into this workspace's branch and update the working copy.
-    /// The working copy must be clean ([`VcsError::Dirty`] otherwise).
+    /// The working copy must be clean ([`VcsError::Dirty`] otherwise). A
+    /// merge that waits for decisions ([`MergeOutcome::pending`]) changes
+    /// neither the branch nor the working copy (see the module docs).
     pub async fn sync_from(&self, branch: &str, author: Author) -> Result<MergeOutcome> {
         let branch = branch.to_string();
         self.call(|reply| Msg::SyncFrom { branch, author, reply }).await
@@ -198,6 +220,9 @@ struct StateFile {
     /// (absent in state files written before moves were recorded).
     #[serde(default)]
     moves: BTreeMap<String, String>,
+    /// The pending merge `base` waits on (see the module docs).
+    #[serde(default)]
+    waiting: Option<String>,
 }
 
 struct ActorState {
@@ -212,6 +237,8 @@ struct ActorState {
     trash: HashMap<String, FileMeta>,
     /// Uncommitted moves: destination → source path in `base`.
     moves: BTreeMap<String, String>,
+    /// The pending merge `base` (a commit off the branch) waits on.
+    waiting: Option<String>,
 }
 
 fn state_path(repo: &Repo, workdir: &Path) -> PathBuf {
@@ -358,6 +385,7 @@ impl ActorState {
                     .map(|(k, (kind, hash, exec))| (k, FileMeta::new(kind, hash, exec)))
                     .collect(),
                 moves: saved.moves,
+                waiting: saved.waiting,
                 repo,
                 branch,
                 workdir,
@@ -374,6 +402,7 @@ impl ActorState {
                 dirstate: HashMap::new(),
                 trash: HashMap::new(),
                 moves: BTreeMap::new(),
+                waiting: None,
                 repo,
                 branch,
                 workdir,
@@ -400,6 +429,7 @@ impl ActorState {
             dirstate: self.dirstate.clone(),
             trash: self.trash.iter().map(|(k, m)| (k.clone(), (m.kind, m.hash, m.exec))).collect(),
             moves: self.moves.clone(),
+            waiting: self.waiting.clone(),
         };
         let data = rmp_serde::to_vec(&sf).map_err(|e| VcsError::Other(e.to_string()))?;
         fsutil::atomic_write(&self.state_path, &data)
@@ -485,6 +515,13 @@ impl ActorState {
     /// If the branch head moved away from our base (someone merged into us,
     /// or a crash happened mid-commit), follow it when that is safe.
     fn reconcile(&mut self) -> Result<()> {
+        if let Some(m) = &self.waiting {
+            if self.repo.merge_is_pending(m) {
+                return Ok(()); // the base is off the branch until it lands
+            }
+            self.waiting = None;
+            self.persist()?;
+        }
         let head = self.repo.head(&self.branch)?;
         if head == self.base {
             return Ok(());
@@ -686,8 +723,17 @@ impl ActorState {
             .collect()
     }
 
+    /// Commit and sync wait while the last commit waits on a merge.
+    fn ensure_not_waiting(&self) -> Result<()> {
+        match &self.waiting {
+            Some(m) => Err(VcsError::MergePending(m.clone())),
+            None => Ok(()),
+        }
+    }
+
     fn commit(&mut self, author: Author, message: &str) -> Result<Option<ChangesetInfo>> {
         self.reconcile()?;
+        self.ensure_not_waiting()?;
         let (_, changes) = self.changes_vs_base()?;
         if changes.is_empty() {
             return Ok(None);
@@ -740,21 +786,10 @@ impl ActorState {
             w.sync()?;
         }
         drop(w);
+        let assigned: HashMap<String, Option<ObjectId>> = versions.assigned.into_iter().collect();
         match repo.inner.refs.cas(&self.branch, self.base, id, "commit", message) {
             Ok(()) => {
-                let assigned: HashMap<String, Option<ObjectId>> = versions.assigned.into_iter().collect();
-                for (p, m) in map {
-                    match m {
-                        Some(m) => {
-                            let version = assigned.get(&p).copied().flatten();
-                            self.base_files.insert(p, FileMeta { version, ..m })
-                        }
-                        None => self.base_files.remove(&p),
-                    };
-                }
-                self.base = id;
-                self.base_tree = tree;
-                self.moves.clear();
+                self.adopt_commit(id, tree, map, &assigned);
                 self.persist()?;
                 Ok(Some(cs.info(id)))
             }
@@ -766,6 +801,14 @@ impl ActorState {
                     author,
                     &format!("merge concurrent changes into {}", self.branch),
                 )?;
+                if let Some(m) = out.pending {
+                    // The merge waits for decisions: keep the commit (and
+                    // the working copy's files) and wait (module docs).
+                    self.adopt_commit(id, tree, map, &assigned);
+                    self.waiting = Some(m);
+                    self.persist()?;
+                    return Ok(Some(cs.info(id)));
+                }
                 // Working copy currently equals `tree`; move it to the merge result.
                 self.base_tree = tree;
                 self.moves.clear(); // recorded in `id`, which the merge contains
@@ -776,6 +819,28 @@ impl ActorState {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Our commit `id` (tree `tree`, written from `map`) is the new base.
+    fn adopt_commit(
+        &mut self,
+        id: ChangesetId,
+        tree: ObjectId,
+        map: BTreeMap<String, Option<FileMeta>>,
+        assigned: &HashMap<String, Option<ObjectId>>,
+    ) {
+        for (p, m) in map {
+            match m {
+                Some(m) => {
+                    let version = assigned.get(&p).copied().flatten();
+                    self.base_files.insert(p, FileMeta { version, ..m })
+                }
+                None => self.base_files.remove(&p),
+            };
+        }
+        self.base = id;
+        self.base_tree = tree;
+        self.moves.clear();
     }
 
     fn delete_file(&mut self, path: &str) -> Result<Vec<String>> {
@@ -902,6 +967,7 @@ impl ActorState {
 
     fn sync_from(&mut self, other: &str, author: Author) -> Result<MergeOutcome> {
         self.reconcile()?;
+        self.ensure_not_waiting()?;
         let (_, changes) = self.changes_vs_base()?;
         if !changes.is_empty() {
             return Err(VcsError::Dirty);

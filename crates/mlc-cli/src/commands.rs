@@ -1657,23 +1657,26 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
             };
             if ctx.json {
                 out_json(&json!({ "head": head, "conflicts": conflicts }));
-            } else {
+            } else if conflicts.is_empty() {
                 outln(&format!(
                     "merged {} into {} → {}",
                     bold(&branch),
                     bold(&target),
                     yellow(&head.short())
                 ));
-                if !conflicts.is_empty() {
-                    outln(&yellow(&format!(
-                        "{} conflicted file(s) (conflict markers committed):",
-                        conflicts.len()
-                    )));
-                    for f in &conflicts {
-                        outln(&format!("  {} {f}", paint("1;31", "C")));
-                    }
-                    return Ok(2);
+            } else {
+                // The merge waits for a decision per file; `target` did not move.
+                outln(&yellow(&format!(
+                    "merging {} into {} waits for a decision on {} file(s); {} is unchanged:",
+                    bold(&branch),
+                    bold(&target),
+                    conflicts.len(),
+                    bold(&target)
+                )));
+                for f in &conflicts {
+                    outln(&format!("  {} {f}", paint("1;31", "C")));
                 }
+                return Ok(2);
             }
         }
         VcsCmd::Undo { project, branch } => {

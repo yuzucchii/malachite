@@ -59,27 +59,45 @@ impl Default for RepoOptions {
 }
 
 /// Result of a merge.
+///
+/// A merge whose files all merged lands at once: `head` is the new head of
+/// the target and `pending` is `None`. A merge with files left unresolved
+/// (`docs/VCS_FINGERPRINT_PLAN.md` §5) does **not** move the target: `head`
+/// is the target's unchanged head, `conflicts` lists the files waiting for a
+/// decision and `pending` names the stored merge ([`Repo::pending_merge`],
+/// [`Repo::resolve_merge_file`], [`Repo::finish_merge`]). No conflict
+/// markers are ever written.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MergeOutcome {
-    /// New head of the target branch.
+    /// The target branch's head (new if the merge landed, else unchanged).
     pub head: ChangesetId,
-    /// Paths left with conflict markers (never fatal).
+    /// Files waiting for a decision (empty when the merge landed).
     pub conflicts: Vec<String>,
     /// The target was moved forward without a merge changeset.
     pub fast_forward: bool,
     /// Nothing to do: the source was already contained in the target.
     pub up_to_date: bool,
+    /// The pending merge holding the undecided files, if any.
+    #[serde(default)]
+    pub pending: Option<String>,
+}
+
+impl MergeOutcome {
+    /// The merge is stored, waiting for decisions; the target did not move.
+    pub fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
 }
 
 /// The header of a changeset about to be written: everything but its tree.
 /// Known before the tree is built, so the file versions the change writes
 /// can name it ([`ChangeHeader::key`], see [`crate::FileVersion::change`]).
 pub(crate) struct ChangeHeader {
-    parents: Vec<ChangesetId>,
-    author: String,
-    branch: String,
-    message: String,
-    time_ms: u64,
+    pub(crate) parents: Vec<ChangesetId>,
+    pub(crate) author: String,
+    pub(crate) branch: String,
+    pub(crate) message: String,
+    pub(crate) time_ms: u64,
 }
 
 impl ChangeHeader {
@@ -131,6 +149,8 @@ pub(crate) struct Inner {
     pub(crate) actors: DashMap<PathBuf, crate::workspace::ActorEntry>,
     /// Porcelain operations in flight ([`Repo::porcelain_busy`]).
     porcelain: AtomicUsize,
+    /// Serializes changes to pending merge records (`crate::pending`).
+    pub(crate) merges: Mutex<()>,
     /// Tests: simulate a crash (the last handle's drop writes nothing).
     #[cfg(test)]
     pub(crate) crashed: std::sync::atomic::AtomicBool,
@@ -204,6 +224,7 @@ impl Repo {
             git_tree_cache: DashMap::new(),
             actors: DashMap::new(),
             porcelain: AtomicUsize::new(0),
+            merges: Mutex::new(()),
             #[cfg(test)]
             crashed: Default::default(),
             #[cfg(test)]
@@ -937,6 +958,13 @@ impl Repo {
     }
 
     /// Merge changeset `src` into branch `into`; fast-forwards when possible.
+    ///
+    /// Files both sides changed are merged per file (§5 of
+    /// `docs/VCS_FINGERPRINT_PLAN.md`, see `crate::merge`). If any file is
+    /// left unresolved, nothing lands: the merge is stored as a pending merge
+    /// and the outcome names it ([`MergeOutcome::pending`]). Asking again
+    /// for a merge of the same `src` into `into` while it is pending returns
+    /// that same pending merge.
     pub fn merge_changeset(&self, src: &ChangesetId, into: &str, author: Author, message: &str) -> Result<MergeOutcome> {
         let _busy = self.porcelain_op();
         let _ticket = self.inner.store.write_ticket();
@@ -946,16 +974,25 @@ impl Repo {
         loop {
             let dst = self.head(into)?;
             if self.is_ancestor(src, &dst)? {
-                return Ok(MergeOutcome { head: dst, conflicts: vec![], fast_forward: false, up_to_date: true });
+                return Ok(MergeOutcome { head: dst, conflicts: vec![], fast_forward: false, up_to_date: true, pending: None });
             }
             if self.is_ancestor(&dst, src)? {
                 match self.inner.refs.cas(into, dst, *src, "merge", &format!("fast-forward: {message}")) {
                     Ok(()) => {
-                        return Ok(MergeOutcome { head: *src, conflicts: vec![], fast_forward: true, up_to_date: false });
+                        return Ok(MergeOutcome {
+                            head: *src,
+                            conflicts: vec![],
+                            fast_forward: true,
+                            up_to_date: false,
+                            pending: None,
+                        });
                     }
                     Err(VcsError::Stale { .. }) => continue,
                     Err(e) => return Err(e),
                 }
+            }
+            if let Some(pending) = self.find_pending(into, src)? {
+                return Ok(pending);
             }
             let base = self.merge_base(src, &dst)?;
             let mut w = self.inner.store.writer();
@@ -969,12 +1006,23 @@ impl Repo {
                 &self.tree_of(src)?,
                 &mut versions,
             )?;
-            let (id, _) = self.write_changeset(&mut w, header, res.tree, res.conflicts.clone())?;
+            if !res.unresolved.is_empty() {
+                self.sync_session(&mut w)?;
+                drop(w);
+                return self.open_pending(dst, *src, base, &header, res);
+            }
+            let (id, _) = self.write_changeset(&mut w, header, res.tree, vec![])?;
             self.sync_session(&mut w)?;
             drop(w);
             match self.inner.refs.cas(into, dst, id, "merge", message) {
                 Ok(()) => {
-                    return Ok(MergeOutcome { head: id, conflicts: res.conflicts, fast_forward: false, up_to_date: false });
+                    return Ok(MergeOutcome {
+                        head: id,
+                        conflicts: vec![],
+                        fast_forward: false,
+                        up_to_date: false,
+                        pending: None,
+                    });
                 }
                 Err(VcsError::Stale { .. }) => continue,
                 Err(e) => return Err(e),

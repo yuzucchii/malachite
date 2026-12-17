@@ -47,6 +47,13 @@ pub enum VcsError {
     /// The deleted branch is outside the history window (or was never deleted).
     #[error("{0} can no longer be recovered")]
     NotRecoverable(String),
+    /// A pending merge cannot land yet: these files still need a decision.
+    #[error("{} file(s) still need a decision: {}", .0.len(), .0.join(", "))]
+    Unresolved(Vec<String>),
+    /// The working copy's last change waits for a decision on merge `.0`
+    /// (it raced a concurrent change to its branch); commit and sync wait too.
+    #[error("this working copy's last change is waiting for a merge decision ({0})")]
+    MergePending(String),
     #[error("{0}")]
     Other(String),
 }
