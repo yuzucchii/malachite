@@ -273,6 +273,12 @@ impl AgentEnv for DaemonEnv {
         Ok(())
     }
 
+    fn delegates(&self) -> Vec<String> { crate::delegate::available(&self.core) }
+
+    async fn delegate(&self, ctx: &AgentCtx, req: mlc_agent::DelegateRequest) -> Result<mlc_agent::DelegateOutput> {
+        crate::delegate::run(&self.core, ctx, req).await
+    }
+
     async fn stage_ui_build(&self, ctx: &AgentCtx, binary: &Path, note: Option<&str>) -> Result<UiBuild> {
         let binary = check_ui_binary(&self.core, ctx, binary)?;
         let who = format!("agent {} ({})", ctx.name, ctx.agent);
