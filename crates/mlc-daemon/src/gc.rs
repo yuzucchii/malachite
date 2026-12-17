@@ -187,7 +187,7 @@ async fn pass(weak: &Weak<Core>, schedules: &mut HashMap<CategoryId, CatSchedule
             }
             Ok(Ok(report)) => {
                 tracing::info!(
-                    "gc of category {}: cycle {} freed {} B ({} objects condemned, {} B checkout caches, segments {} -> {}) in {} ms",
+                    "gc of category {}: cycle {} freed {} B ({} objects condemned, {} B working-copy cache, segments {} -> {}) in {} ms",
                     rt.id,
                     report.cycle,
                     report.bytes_freed,

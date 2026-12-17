@@ -4,7 +4,7 @@
 use crate::core::{CatRt, Core, RpcResult, blocking, vcs_err};
 use mlc_index::CodeIndex;
 use mlc_protocol::*;
-use mlc_vcs::{MAIN_BRANCH, Repo};
+use mlc_vcs::{MAIN_BRANCH, Repo, RepoOptions};
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,9 +14,12 @@ use std::sync::Arc;
 pub(crate) async fn open_category_rt(core: &Arc<Core>, id: CategoryId, root: &Path, import: Option<String>) -> RpcResult<Arc<CatRt>> {
     let vcs_dir = core.cfg.vcs_dir(id);
     let index_dir = core.cfg.index_dir(id);
+    let fp_cache = core.cfg.fp_cache_dir();
     let root = root.to_path_buf();
     blocking(move || {
-        let repo = Repo::init_or_open(&vcs_dir).map_err(vcs_err)?;
+        // Every category's working copies are cloned from one shared cache.
+        let opts = RepoOptions { fp_cache: Some(fp_cache), ..Default::default() };
+        let repo = Repo::open_with(&vcs_dir, opts).map_err(vcs_err)?;
         if let Some(msg) = import {
             repo.import_dir(&root, MAIN_BRANCH, Author::System, &msg)
                 .map_err(|e| RpcError::bad_request(format!("cannot import {}: {}", root.display(), vcs_err(e).message)))?;

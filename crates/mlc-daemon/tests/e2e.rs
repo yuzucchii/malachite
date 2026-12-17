@@ -208,6 +208,9 @@ async fn category_channels_index_policy_and_mock_agent() {
     assert!(agent.branch.starts_with("agent/echo-bot-"), "{}", agent.branch);
     assert_eq!(agent.spec.model, "mock");
     assert!(agent.workdir.join("src/lib.rs").exists(), "workdir materialized");
+    // Its files are clones of entries in the data dir's shared cache.
+    let fp = mlc_vcs::ObjectId::compute(mlc_vcs::ObjectKind::Blob, b"# demo\n").to_hex();
+    assert!(env.dir.join("h/cache/fp").join(&fp[..2]).join(&fp).is_file(), "shared working-copy cache");
     let room = agent.room;
     let Response::Message(sent) = c.call(Request::SendMessage { room, text: "hello there".into() }).await.unwrap() else { panic!() };
     assert_eq!(sent.author, Author::Human);
