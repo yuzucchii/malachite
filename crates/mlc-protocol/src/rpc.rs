@@ -14,6 +14,7 @@
 //! answers `Setting(None)`, which makes it a cheap liveness probe.
 
 use crate::ids::*;
+use crate::merge::*;
 use crate::model::*;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -120,6 +121,23 @@ pub enum Request {
     GetSetting { key: String },
     SetSetting { key: String, value: serde_json::Value },
     Shutdown,
+
+    // ── merge decisions (docs/VCS_FINGERPRINT_PLAN.md §6; see `crate::merge`) ──
+    /// Merges of the category waiting for decisions, oldest first. Answers [`Response::PendingMerges`].
+    PendingMerges { category: CategoryId },
+    /// One pending merge with its files. Answers [`Response::PendingMerge`].
+    Conflicts { category: CategoryId, merge: String },
+    /// Decide a file of a pending merge (or take the decision back), recording why.
+    /// Answers [`Response::PendingMerge`] and publishes [`Event::MergeResolved`].
+    ResolveFile { category: CategoryId, merge: String, path: String, pick: ConflictChoice, why: String },
+    /// The contents of one version of a conflicted file ("show code"; the only request that
+    /// returns contents for a conflict). Answers [`Response::VersionContents`].
+    ShowVersion { category: CategoryId, merge: String, path: String, candidate: CandidateRef },
+    /// Land a merge whose files are all decided. Answers [`Response::Merged`]; if the target
+    /// moved meanwhile, the result may wait again (`Merged::merge`).
+    FinishMerge { category: CategoryId, merge: String },
+    /// Abandon a pending merge; the target branch is untouched. Answers `Ok`.
+    AbortMerge { category: CategoryId, merge: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -151,8 +169,13 @@ pub enum Response {
     Log(Vec<ChangesetInfo>),
     Diff(Vec<FileChange>),
     /// `head`: the target's head (unchanged while `conflicts`, the files waiting for a
-    /// decision, is non-empty).
-    Merged { head: ChangesetId, conflicts: Vec<String> },
+    /// decision, is non-empty). `merge`: the pending merge holding them (`Conflicts`).
+    Merged {
+        head: ChangesetId,
+        conflicts: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        merge: Option<String>,
+    },
     /// Answer to `ExportGit`: the git commit sha and the ref it was written to
     /// (e.g. `refs/heads/malachite/main`).
     Exported { sha: String, git_ref: String },
@@ -165,6 +188,11 @@ pub enum Response {
     DeletedBranches(Vec<DeletedBranch>),
     BranchRecovered(BranchInfo),
     Subzero(crate::subzero::SzResponse),
+
+    // ── merge decisions ──
+    PendingMerges(Vec<PendingMerge>),
+    PendingMerge(PendingMerge),
+    VersionContents(VersionContents),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -197,6 +225,15 @@ pub enum Event {
     /// The server dropped events for this client because it was too slow;
     /// the client should refetch state.
     Lagged { skipped: u64 },
+
+    // ── merge decisions ──
+    /// A merge started waiting for decisions, or a question was asked about one of its files.
+    MergePending { category: CategoryId, merge: PendingMerge },
+    /// A file of a pending merge was decided (or its decision taken back).
+    MergeResolved { category: CategoryId, merge: PendingMerge, path: String },
+    /// A pending merge is over: `landed` is the target's new head, `None` when it was
+    /// abandoned or superseded (a new `MergePending` follows then).
+    MergeFinished { category: CategoryId, merge: String, into: String, landed: Option<ChangesetInfo> },
 }
 
 impl Event {
@@ -216,6 +253,9 @@ impl Event {
             Event::PermissionRequested(p) | Event::PermissionResolved(p) => p.category,
             Event::Committed { category, .. } => *category,
             Event::IndexUpdated { category, .. } => *category,
+            Event::MergePending { category, .. }
+            | Event::MergeResolved { category, .. }
+            | Event::MergeFinished { category, .. } => *category,
             Event::AuthChanged(_) | Event::Subzero(_) | Event::Lagged { .. } => return None,
         })
     }
@@ -284,5 +324,31 @@ mod additive_tests {
         };
         let j = serde_json::to_string(&r).unwrap();
         assert_eq!(serde_json::from_str::<ServerFrame>(&j).unwrap(), r);
+    }
+
+    #[test]
+    fn merge_requests_are_additive() {
+        // Older daemons answer `Merged` without `merge`; it reads as `None`.
+        let mut v = serde_json::to_value(Response::Merged { head: ChangesetId::NULL, conflicts: vec![], merge: Some("m".into()) }).unwrap();
+        v["data"].as_object_mut().unwrap().remove("merge");
+        let Response::Merged { merge, .. } = serde_json::from_value::<Response>(v).unwrap() else { panic!("not Merged") };
+        assert_eq!(merge, None);
+        // A landed merge serializes exactly as before.
+        let r = Response::Merged { head: ChangesetId::NULL, conflicts: vec![], merge: None };
+        assert!(serde_json::to_value(&r).unwrap()["data"].get("merge").is_none());
+        let f = ClientFrame {
+            id: 2,
+            request: Request::ResolveFile {
+                category: CategoryId::new(),
+                merge: "0123456789abcdef".into(),
+                path: "src/a.rs".into(),
+                pick: ConflictChoice::Change { change: "ab12".into() },
+                why: "theirs supersedes".into(),
+            },
+        };
+        let j = serde_json::to_string(&f).unwrap();
+        assert_eq!(serde_json::from_str::<ClientFrame>(&j).unwrap(), f);
+        let e = Event::MergeFinished { category: CategoryId::new(), merge: "x".into(), into: "main".into(), landed: None };
+        assert!(e.category().is_some());
     }
 }
