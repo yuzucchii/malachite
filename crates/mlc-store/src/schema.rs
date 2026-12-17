@@ -157,8 +157,15 @@ CREATE TABLE memory_messages (
 );
 "#;
 
+// ── persistent agents (docs/specs/agentic-ui.md, Part 1) ──
+// When an agent last started or ended a turn: the LRU order of the online cap
+// (`agents.max_online`), kept across restarts. 0 = never (falls back to created_ms).
+const V3_AGENT_ACTIVITY: &str = r#"
+ALTER TABLE agents ADD COLUMN last_active_ms INTEGER NOT NULL DEFAULT 0;
+"#;
+
 /// Ordered list of migrations; `MIGRATIONS[i]` upgrades version `i` → `i + 1`.
-pub(crate) const MIGRATIONS: &[&str] = &[V1, V2_MEMORY];
+pub(crate) const MIGRATIONS: &[&str] = &[V1, V2_MEMORY, V3_AGENT_ACTIVITY];
 
 /// Schema version this build writes.
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;

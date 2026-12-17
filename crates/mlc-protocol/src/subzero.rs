@@ -28,6 +28,7 @@
 
 use crate::ids::AgentId;
 use crate::rpc::RpcError;
+use crate::schedule::{NewSchedule, Schedule, ScheduleId, ScheduleRun};
 use crate::Millis;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -106,6 +107,9 @@ impl ProcOwner {
 impl std::fmt::Display for ProcOwner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.tag()) }
 }
+
+/// Owner of a fired schedule's process: `other:schedule:<id>` (additive).
+pub fn schedule_owner(id: ScheduleId) -> ProcOwner { ProcOwner::Other(format!("schedule:{id}")) }
 
 /// Parse an [`ENV_TAG`] value `<run>/<owner>`.
 pub fn parse_tag_value(v: &str) -> Option<(String, ProcOwner)> {
@@ -454,6 +458,23 @@ pub enum SzRequest {
     LaunchUi { args: Vec<String> },
     /// Stop everything and exit (tests / uninstall).
     Shutdown,
+
+    // ── schedules (docs/specs/agentic-ui.md Part 4, `crate::schedule`; additive) ──
+    /// Validate ([`NewSchedule::validate`]) and store, enabled. A duplicate
+    /// (same cron, command and target) is refused with `Conflict`. Answers [`SzResponse::Schedule`].
+    ScheduleAdd { schedule: NewSchedule },
+    /// Every schedule, by id. Answers [`SzResponse::Schedules`].
+    ScheduleList,
+    /// Answers `Ok`. A run in progress finishes and is still delivered.
+    ScheduleRemove { id: ScheduleId },
+    /// Stop firing (kept). Answers [`SzResponse::Schedule`].
+    SchedulePause { id: ScheduleId },
+    /// Fire again from the next matching minute (no catch-up for the pause). Answers [`SzResponse::Schedule`].
+    ScheduleResume { id: ScheduleId },
+    /// Fired runs mlcd has not acknowledged yet, oldest first. Answers [`SzResponse::ScheduleRuns`].
+    ScheduleUndelivered,
+    /// mlcd posted every run with `seq <= upto`: drop them from the outbox. Answers `Ok`.
+    ScheduleDelivered { upto: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -469,6 +490,10 @@ pub enum SzResponse {
     Daemon(DaemonInfo),
     UiBuilds(Vec<UiBuild>),
     UiBuild(UiBuild),
+    // ── schedules ──
+    Schedule(Schedule),
+    Schedules(Vec<Schedule>),
+    ScheduleRuns(Vec<ScheduleRun>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -485,6 +510,12 @@ pub enum SzEvent {
     DaemonChanged(DaemonInfo),
     UiBuildChanged(UiBuild),
     UiRolledBack { from: String, to: String, reason: String },
+    // ── schedules ──
+    /// Added, paused, resumed, or its last run recorded.
+    ScheduleChanged(Schedule),
+    ScheduleRemoved { id: ScheduleId },
+    /// A run ended: mlcd posts it to its target, then sends `ScheduleDelivered`.
+    ScheduleFired(ScheduleRun),
 }
 
 impl SzEvent {
@@ -530,6 +561,37 @@ mod tests {
         let env = tag_env("r1", &ProcOwner::Ui, LifetimeKind::Bounded, Some(5), Some("cargo test"));
         assert_eq!(parse_tag_value(&env[0].1), Some(("r1".into(), ProcOwner::Ui)));
         assert!(env.iter().any(|(k, v)| k == ENV_DEADLINE && v == "5"));
+    }
+
+    #[test]
+    fn schedule_frames_roundtrip() {
+        use crate::schedule::*;
+        assert_eq!(ProcOwner::parse_tag(&schedule_owner(ScheduleId(3)).tag()), Some(schedule_owner(ScheduleId(3))));
+        let add = SzRequest::ScheduleAdd {
+            schedule: NewSchedule { cron: "*/5 * * * *".into(), command: "date".into(), target: ScheduleTarget::None, label: "d".into() },
+        };
+        for request in [add, SzRequest::ScheduleList, SzRequest::SchedulePause { id: ScheduleId(1) }, SzRequest::ScheduleUndelivered] {
+            let f = SzClientFrame { id: 2, request };
+            let j = serde_json::to_string(&f).unwrap();
+            assert_eq!(serde_json::from_str::<SzClientFrame>(&j).unwrap(), f);
+        }
+        let run = ScheduleRun {
+            seq: 7,
+            schedule: ScheduleId(1),
+            label: "d".into(),
+            command: "date".into(),
+            target: ScheduleTarget::None,
+            started_ms: 1,
+            status: RunStatus { exit_code: Some(1), signal: None, duration_ms: 5, ok: false, error: None },
+            stdout: String::new(),
+            stderr: "no".into(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            catch_up: true,
+        };
+        let e = SzServerFrame::Event { event: SzEvent::ScheduleFired(run) };
+        let j = serde_json::to_string(&e).unwrap();
+        assert_eq!(serde_json::from_str::<SzServerFrame>(&j).unwrap(), e);
     }
 
     #[test]

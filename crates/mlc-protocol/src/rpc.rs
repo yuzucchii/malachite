@@ -13,8 +13,11 @@
 //! (daemons older than that answer `Ok`). `GetSetting` for an unknown key
 //! answers `Setting(None)`, which makes it a cheap liveness probe.
 
+use crate::attachment::*;
 use crate::ids::*;
+use crate::lifecycle::*;
 use crate::memory::*;
+use crate::mention::PostResult;
 use crate::merge::*;
 use crate::model::*;
 use serde::{Deserialize, Serialize};
@@ -162,6 +165,42 @@ pub enum Request {
     FinishMerge { category: CategoryId, merge: String },
     /// Abandon a pending merge; the target branch is untouched. Answers `Ok`.
     AbortMerge { category: CategoryId, merge: String },
+
+    // ── agentic UI (docs/specs/agentic-ui.md; additive) ──
+    /// Bring an agent online (start it if offline, retry if in error). `deliver`: a
+    /// message that mentioned it while it was offline, delivered once it is online
+    /// (the "Bring online" button). Answers [`Response::AgentSwitched`].
+    AgentOn {
+        agent: AgentRef,
+        #[serde(default)]
+        deliver: Option<MessageId>,
+    },
+    /// Take an agent offline; its record, working copy and branch stay. A busy agent
+    /// is only stopped with `confirm_busy` (else `SwitchOutcome::NeedsConfirm`, nothing
+    /// changes); `@chordinator` is refused. Answers [`Response::AgentSwitched`].
+    AgentOff {
+        agent: AgentRef,
+        #[serde(default)]
+        confirm_busy: bool,
+    },
+    /// Every agent of `category` (`None` = all) with lifecycle state and current task,
+    /// busy first. Answers [`Response::AgentStatuses`].
+    AgentStatus { category: Option<CategoryId> },
+    /// Post as the human: mentions are routed (or the routing rule applies) and
+    /// `attachments` (from `AddAttachment`) are added as parts. The message is kept
+    /// whatever happens to its mentions. Answers [`Response::Posted`].
+    PostMessage {
+        room: Room,
+        text: String,
+        #[serde(default)]
+        attachments: Vec<AttachmentId>,
+    },
+    /// Store a file to attach (size limit: setting `attachments.max_bytes`).
+    /// Answers [`Response::Attachment`].
+    AddAttachment { category: CategoryId, source: AttachmentSource },
+    /// Where a stored attachment's content is, for rendering or saving. Answers
+    /// [`Response::AttachmentFile`].
+    ReadAttachment { id: AttachmentId },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -224,6 +263,13 @@ pub enum Response {
     PendingMerges(Vec<PendingMerge>),
     PendingMerge(PendingMerge),
     VersionContents(VersionContents),
+    // ── agentic UI ──
+    AgentSwitched(AgentSwitch),
+    AgentStatuses(Vec<AgentStatusEntry>),
+    Posted(PostResult),
+    Attachment(Attachment),
+    /// The stored file (on this machine) and its size.
+    AttachmentFile { path: PathBuf, size: u64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -334,6 +380,8 @@ pub enum ServerFrame {
 #[cfg(test)]
 mod additive_tests {
     use super::*;
+    use crate::mention::MentionOutcome;
+    use crate::routing::RouteOutcome;
     use crate::subzero::*;
 
     #[test]
@@ -381,5 +429,61 @@ mod additive_tests {
         assert_eq!(serde_json::from_str::<ClientFrame>(&j).unwrap(), f);
         let e = Event::MergeFinished { category: CategoryId::new(), merge: "x".into(), into: "main".into(), landed: None };
         assert!(e.category().is_some());
+    }
+
+    #[test]
+    fn agentic_ui_requests_are_additive() {
+        // Optional fields may be left out by older senders.
+        let r: Request = serde_json::from_value(serde_json::json!({
+            "op": "agent_on", "agent": { "type": "id", "id": AgentId::new() }
+        }))
+        .unwrap();
+        assert!(matches!(r, Request::AgentOn { deliver: None, .. }));
+        let r: Request = serde_json::from_value(serde_json::json!({
+            "op": "agent_off", "agent": { "type": "name", "category": CategoryId::new(), "name": "planner" }
+        }))
+        .unwrap();
+        assert!(matches!(r, Request::AgentOff { confirm_busy: false, .. }));
+        let room = Room::channel(ChannelId::new());
+        let r: Request = serde_json::from_value(serde_json::json!({ "op": "post_message", "room": room, "text": "hi" })).unwrap();
+        assert!(matches!(r, Request::PostMessage { ref attachments, .. } if attachments.is_empty()));
+        for req in [
+            Request::AgentStatus { category: None },
+            Request::AddAttachment { category: CategoryId::new(), source: AttachmentSource::Path { path: "/tmp/a.png".into() } },
+            Request::ReadAttachment { id: AttachmentId::parse(&"0f".repeat(32)).unwrap() },
+            Request::Subzero { request: SzRequest::ScheduleDelivered { upto: 4 } },
+        ] {
+            let f = ClientFrame { id: 9, request: req };
+            let j = serde_json::to_string(&f).unwrap();
+            assert_eq!(serde_json::from_str::<ClientFrame>(&j).unwrap(), f);
+        }
+        let msg = Message {
+            id: MessageId::new(),
+            category: CategoryId::new(),
+            room,
+            author: Author::Human,
+            created_ms: 1,
+            parts: vec![Part::Attachment {
+                attachment: Attachment {
+                    id: AttachmentId::parse(&"0f".repeat(32)).unwrap(),
+                    name: "shot.png".into(),
+                    size: 3,
+                    mime: "image/png".into(),
+                    kind: AttachmentKind::Image,
+                    language: None,
+                },
+            }],
+            status: MessageStatus::Complete,
+        };
+        let posted = Response::Posted(PostResult {
+            message: msg,
+            mentions: vec![
+                MentionOutcome::Unknown { name: "nobody".into(), error: "no agent named @nobody in this project".into() },
+            ],
+            route: RouteOutcome::Addressed,
+        });
+        let f = ServerFrame::Response { id: 9, result: Ok(posted) };
+        let j = serde_json::to_string(&f).unwrap();
+        assert_eq!(serde_json::from_str::<ServerFrame>(&j).unwrap(), f);
     }
 }

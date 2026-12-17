@@ -85,6 +85,8 @@ struct Db {
     sz: MockSz,
     /// Merges waiting for decisions, per category.
     merges: HashMap<CategoryId, Vec<merges::MockMerge>>,
+    /// Agentic UI: activity for the online cap, attachments (C4).
+    agentic: agentic::MockAgentic,
 }
 
 /// Fake sub-zero state.
@@ -96,6 +98,7 @@ struct MockSz {
     overrides: BudgetOverrides,
     next_pid: u32,
     started_ms: Millis,
+    schedules: schedules::MockSchedules,
 }
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -552,6 +555,14 @@ impl MockInner {
             | Request::ShowVersion { .. }
             | Request::FinishMerge { .. }
             | Request::AbortMerge { .. }) => self.handle_merge(db, req)?,
+
+            // ── agentic UI (C4: mock/agentic.rs) ──
+            req @ (Request::AgentOn { .. }
+            | Request::AgentOff { .. }
+            | Request::AgentStatus { .. }
+            | Request::PostMessage { .. }
+            | Request::AddAttachment { .. }
+            | Request::ReadAttachment { .. }) => self.handle_agentic(this, db, req)?,
         })
     }
 
@@ -1546,9 +1557,19 @@ impl MockInner {
                 }
                 SzResponse::Ok
             }
+            // C3 schedules (mock/schedules.rs).
+            req @ (SzRequest::ScheduleAdd { .. }
+            | SzRequest::ScheduleList
+            | SzRequest::ScheduleRemove { .. }
+            | SzRequest::SchedulePause { .. }
+            | SzRequest::ScheduleResume { .. }
+            | SzRequest::ScheduleUndelivered
+            | SzRequest::ScheduleDelivered { .. }) => return self.handle_schedule(db, req),
         })
     }
 }
 
+mod agentic;
 mod merges;
+mod schedules;
 mod seed;

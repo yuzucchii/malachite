@@ -10,6 +10,7 @@
 //! * [`daemons`]   — bash daemon scripts: headers, enable/disable, runner with restart policy.
 //! * [`launchd`]   — LaunchAgent plist install/uninstall/status.
 //! * [`ui`]        — versioned UI builds, supervised UI process, hot swap + rollback.
+//! * [`schedules`] — schedule store (`subzero/schedules.toml`), cron loop, fired runs and their outbox.
 //! * [`supervisor`]— the main loop tying the above together; emits `SzEvent`s.
 //! * [`server`]    — the Unix-socket server (`SzRequest` → supervisor).
 //!
@@ -22,9 +23,11 @@ pub mod enforce;
 pub mod estimate;
 pub mod launchd;
 pub mod proc;
+pub mod schedules;
 pub mod server;
 pub mod supervisor;
 pub mod ui;
 
 pub use config::Config;
+pub use schedules::{ManualClock, ScheduleClock};
 pub use supervisor::{SubZero, SubZeroHandle};

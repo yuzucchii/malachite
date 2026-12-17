@@ -18,6 +18,8 @@
 //! dedicated Tokio runtime thread and bridge with channels (see mlc-ui-state).
 
 pub mod subzero;
+// Typed helpers for the agentic-UI requests (additive).
+mod agentic;
 
 use mlc_protocol::wire::{self, WireError};
 use mlc_protocol::*;

@@ -109,10 +109,10 @@ fn memory_tools_are_offered_only_with_memory() {
         assert!(ALL_TOOLS.contains(name) && EXTERNAL_TOOLS.contains(name), "{name}: Claude Code gets it over MCP too");
     }
     let off = MemEnv::default();
-    assert!(agent_tool_defs(&off, false, false).iter().all(|d| !MEMORY_TOOLS.contains(&d.name.as_str())));
+    assert!(agent_tool_defs(&off, false).iter().all(|d| !MEMORY_TOOLS.contains(&d.name.as_str())));
     let on = MemEnv { enabled: true, ..Default::default() };
     for external in [false, true] {
-        let defs = agent_tool_defs(&on, external, false);
+        let defs = agent_tool_defs(&on, external);
         for name in MEMORY_TOOLS {
             assert!(defs.iter().any(|d| d.name == *name), "{name} (external: {external})");
         }

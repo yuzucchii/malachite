@@ -39,6 +39,14 @@ pub struct Config {
     pub budget_event_interval: Duration,
     /// How long exited processes stay in the table (for late `ListProcs` / events).
     pub keep_exited: Duration,
+    /// Time source of the schedule loop (`crate::schedules`; tests drive a manual clock).
+    pub schedule_clock: crate::schedules::ScheduleClock,
+    /// How often the schedule loop looks for due schedules.
+    pub schedule_tick: Duration,
+    /// Deadline of a fired command when no `rules.toml` rule matches it.
+    pub schedule_run_timeout: Duration,
+    /// Working directory of fired commands (`None` = the user's home).
+    pub schedule_cwd: Option<PathBuf>,
 }
 
 impl Config {
@@ -60,6 +68,10 @@ impl Config {
             shutdown_grace: Duration::from_secs(5),
             budget_event_interval: Duration::from_secs(2),
             keep_exited: Duration::from_secs(60),
+            schedule_clock: crate::schedules::ScheduleClock::System,
+            schedule_tick: Duration::from_millis(500),
+            schedule_run_timeout: Duration::from_millis(mlc_protocol::schedule::DEFAULT_RUN_TIMEOUT_MS),
+            schedule_cwd: None,
         }
     }
 
@@ -74,6 +86,7 @@ impl Config {
             scan_interval: Duration::from_millis(100),
             cpu_sustain_samples: 2,
             shutdown_grace: Duration::from_secs(2),
+            schedule_tick: Duration::from_millis(20),
             ..Self::from_env()
         }
     }
@@ -85,6 +98,8 @@ impl Config {
     pub fn config_toml(&self) -> PathBuf { self.subzero_dir().join("config.toml") }
     /// `{run, pid, started_ms}` of the running (or last) sub-zero.
     pub fn state_json(&self) -> PathBuf { self.subzero_dir().join("state.json") }
+    /// The schedules (`crate::schedules`), meant to be human-editable.
+    pub fn schedules_toml(&self) -> PathBuf { self.subzero_dir().join(crate::schedules::SCHEDULES_FILE) }
     /// Where the binaries live: `bin_dir`, else the directory of the current exe.
     pub fn resolved_bin_dir(&self) -> PathBuf {
         self.bin_dir

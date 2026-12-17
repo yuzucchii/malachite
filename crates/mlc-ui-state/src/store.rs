@@ -85,8 +85,8 @@ impl Global for GlobalAppStore {}
 /// The UI view-model entity. Derefs to [`StoreState`] for reads:
 /// `store.read(cx).categories`, `store.read(cx).room_title(room)`, …
 pub struct AppStore {
-    source: Arc<dyn DataSource>,
-    state: StoreState,
+    pub(crate) source: Arc<dyn DataSource>,
+    pub(crate) state: StoreState,
     interest: Rc<InterestTable>,
     _events: Task<()>,
     _releases: Task<()>,
@@ -122,6 +122,8 @@ fn apply_sz_response(state: &mut StoreState, r: &SzResponse) -> bool {
         SzResponse::UiBuild(b) => sz.upsert_ui_build(b.clone()),
         SzResponse::UiBuilds(v) => sz.set_ui_builds(v.clone()),
         SzResponse::Ok | SzResponse::Hello { .. } | SzResponse::Status(_) => false,
+        // C3: schedules are not in the slice yet.
+        SzResponse::Schedule(_) | SzResponse::Schedules(_) | SzResponse::ScheduleRuns(_) => false,
     })
 }
 
@@ -245,7 +247,7 @@ impl AppStore {
         }
     }
 
-    fn report_error(&mut self, error: String, cx: &mut Context<Self>) {
+    pub(crate) fn report_error(&mut self, error: String, cx: &mut Context<Self>) {
         tracing::warn!("mlc-ui-state: {error}");
         self.state.set_error(Some(error.clone()));
         cx.emit(StoreEvent::Error(error));
@@ -260,7 +262,7 @@ impl AppStore {
 
     /// Generic request helper: maps the response, applies `on_ok` to the
     /// store on success and records errors.
-    fn request<T: 'static>(
+    pub(crate) fn request<T: 'static>(
         &self,
         req: Request,
         cx: &mut Context<Self>,

@@ -387,6 +387,7 @@ async fn dispatch(ctx: &Ctx, c: &Client, cmd: Cmd) -> Result<i32> {
         }
         Cmd::Vcs { cmd } => cmd_vcs(ctx, c, cmd).await,
         Cmd::Memory { cmd } => crate::memory::run(ctx, c, cmd).await,
+        Cmd::Schedule { cmd } => crate::schedule::run(ctx, c, cmd).await, // C3
         Cmd::Daemon(_) | Cmd::Status | Cmd::Mcp { .. } | Cmd::Subzero { .. } | Cmd::Sz { .. } => {
             unreachable!("handled in run")
         }
@@ -1346,6 +1347,58 @@ async fn cmd_agent(ctx: &Ctx, c: &Client, cmd: AgentCmd) -> Result<i32> {
                 outln(&format!("stopped {}", a.spec.name))
             }
         }
+        AgentCmd::On { agent } => {
+            let a = resolve_agent(c, &agent).await?;
+            let sw = c.agent_on(a.id, None).await?;
+            return Ok(print_switch(ctx, &sw, "online"));
+        }
+        AgentCmd::Off { agent, confirm } => {
+            let a = resolve_agent(c, &agent).await?;
+            let sw = c.agent_off(a.id, confirm).await?;
+            return Ok(print_switch(ctx, &sw, "offline"));
+        }
+        AgentCmd::Status { project } => {
+            let cat = match project {
+                Some(p) => Some(resolve_category(c, &p).await?.id),
+                None => None,
+            };
+            let entries = c.agent_status(cat).await?;
+            if ctx.json {
+                out_json(&entries);
+                return Ok(0);
+            }
+            if entries.is_empty() {
+                outln(&dim(
+                    "no agents yet — start one with `mlc agent spawn <project> -p <provider>`",
+                ));
+                return Ok(0);
+            }
+            let agents: Vec<AgentInfo> = entries.iter().map(|e| e.agent.clone()).collect();
+            let labels = room_labels(c, &agents).await?;
+            let now = now_ms();
+            let rows: Vec<Vec<String>> = entries
+                .iter()
+                .map(|e| {
+                    let name = if e.builtin {
+                        format!("{} {}", name_color(&e.agent.spec.name), dim("(built-in)"))
+                    } else {
+                        name_color(&e.agent.spec.name)
+                    };
+                    vec![
+                        name,
+                        dim(&format!("ag_{}", e.agent.id)),
+                        lifecycle_colored(e),
+                        status_task(e),
+                        dim(&ago(e.last_active_ms, now)),
+                        labels.get(&e.agent.room).cloned().unwrap_or_default(),
+                    ]
+                })
+                .collect();
+            out(&table(
+                &["AGENT", "ID", "STATE", "TASK", "ACTIVE", "ROOM"],
+                &rows,
+            ));
+        }
         AgentCmd::Mode { agent, mode } => {
             let a = resolve_agent(c, &agent).await?;
             let mode = parse_mode(&mode).map_err(|e| anyhow!(e))?;
@@ -1360,6 +1413,81 @@ async fn cmd_agent(ctx: &Ctx, c: &Client, cmd: AgentCmd) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+/// Print what `agent on|off` did; exit code 1 when it needs confirmation or
+/// was refused.
+fn print_switch(ctx: &Ctx, sw: &lifecycle::AgentSwitch, wanted: &str) -> i32 {
+    use lifecycle::SwitchOutcome;
+    if ctx.json {
+        out_json(sw);
+        return match sw.outcome {
+            SwitchOutcome::Done { .. } | SwitchOutcome::Unchanged => 0,
+            _ => 1,
+        };
+    }
+    let name = name_color(&sw.status.agent.spec.name);
+    match &sw.outcome {
+        SwitchOutcome::Done { evicted } => {
+            outln(&format!("{name} is now {}", lifecycle_colored(&sw.status)));
+            if !evicted.is_empty() {
+                let ids: Vec<String> = evicted.iter().map(|id| format!("ag_{id}")).collect();
+                outln(&dim(&format!(
+                    "turned off to stay within the online limit: {}",
+                    ids.join(", ")
+                )));
+            }
+            0
+        }
+        SwitchOutcome::Unchanged => {
+            outln(&format!("{name} is already {wanted}"));
+            0
+        }
+        SwitchOutcome::NeedsConfirm { reason } => {
+            outln(&yellow(reason));
+            outln(&dim("run it again with --confirm to turn it off anyway"));
+            1
+        }
+        SwitchOutcome::Refused { reason } => {
+            outln(&red(reason));
+            1
+        }
+    }
+}
+
+/// Coloured lifecycle state of a status row (`online · process released`
+/// when an idle agent's backend process was let go).
+fn lifecycle_colored(e: &lifecycle::AgentStatusEntry) -> String {
+    use lifecycle::Lifecycle;
+    let label = e.lifecycle.label();
+    match e.lifecycle {
+        Lifecycle::Busy => cyan(label),
+        Lifecycle::OnlineIdle if !e.resident => {
+            format!("{} {}", green(label), dim("· process released"))
+        }
+        Lifecycle::OnlineIdle => green(label),
+        Lifecycle::Error => red(label),
+        Lifecycle::Offline => dim(label),
+    }
+}
+
+/// TASK column: the current task, or the error.
+fn status_task(e: &lifecycle::AgentStatusEntry) -> String {
+    match (&e.current_task, &e.agent.state) {
+        (Some(t), _) => t.clone(),
+        (None, AgentState::Failed { error }) => red(&truncate_chars(error, 80)),
+        _ => String::new(),
+    }
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    let line = s.lines().next().unwrap_or("");
+    if line.chars().count() <= max {
+        return line.to_string();
+    }
+    let mut t: String = line.chars().take(max - 1).collect();
+    t.push('…');
+    t
 }
 
 // ───────────────────────────── permissions ─────────────────────────────

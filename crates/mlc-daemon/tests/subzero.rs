@@ -514,15 +514,18 @@ async fn active_agents_renew_their_lease() {
     d.shutdown().await;
 }
 
-/// An idle Claude Code process is stopped after `idle_stop`; the next message
-/// starts a new one that resumes the same session.
+/// An idle Claude Code process is stopped after `idle_stop` (sub-zero is
+/// asked to end what it left); the agent stays online, and the next message
+/// starts a new process that resumes the same session.
 #[tokio::test]
 async fn idle_claude_is_stopped_and_resumed() {
     let env = TestEnv::new();
+    let sz = FakeSz::start(env.sz_socket());
     let mut cfg = env.config();
     cfg.claude_binary = Some(fake_claude(&env.dir));
     cfg.agent_options.idle_stop = Some(Duration::from_millis(300));
     let (d, c) = env.start(cfg).await;
+    sz.wait_subscribed().await;
     let cat = env.category(&c).await;
     let agent = spawn(&c, cat.id, ProviderId::ClaudeCode).await;
     let mut events = c.events();
@@ -532,9 +535,14 @@ async fn idle_claude_is_stopped_and_resumed() {
     assert_eq!(pids.len(), 1, "{pids:?}");
     assert!(!claude_args(&env.dir, pids[0]).contains(&"--resume".to_string()));
     assert!(wait_dead(pids[0]).await, "idle claude {} was not stopped", pids[0]);
-    // The agent itself stays (idle, not stopped).
+    sz.wait_request("ReleaseOwner after the idle stop", |r| matches!(r, SzRequest::ReleaseOwner { owner: ProcOwner::Agent(a) } if *a == agent.id))
+        .await;
+    // The agent itself stays (idle, online, not stopped), without a process.
     let Response::Agents(list) = c.call(Request::ListAgents { category: Some(cat.id) }).await.unwrap() else { panic!() };
     assert_eq!(list.iter().find(|a| a.id == agent.id).map(|a| a.state.clone()), Some(AgentState::Idle));
+    let Response::AgentStatuses(st) = c.call(Request::AgentStatus { category: Some(cat.id) }).await.unwrap() else { panic!() };
+    let row = st.iter().find(|r| r.agent.id == agent.id).unwrap();
+    assert!(row.lifecycle == mlc_protocol::lifecycle::Lifecycle::OnlineIdle && !row.resident, "{row:?}");
 
     assert_eq!(turn(&c, &mut events, agent.room, "again").await, MessageStatus::Complete);
     let pids = claude_pids(&env.dir);

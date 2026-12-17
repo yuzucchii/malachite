@@ -4356,6 +4356,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "blake3",
  "clap",
  "futures",
  "mlc-agent",
@@ -4369,12 +4370,14 @@ dependencies = [
  "mlc-protocol",
  "mlc-providers",
  "mlc-store",
+ "mlc-subzero",
  "mlc-vcs",
  "parking_lot",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "toml 0.9.12+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
 ]
@@ -4463,6 +4466,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "toml 0.9.12+spec-1.1.0",
  "ulid",
 ]
 
@@ -4517,6 +4521,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "toml 0.9.12+spec-1.1.0",
+ "toml_edit",
  "tracing",
  "tracing-subscriber",
  "ulid",
@@ -4549,6 +4554,7 @@ dependencies = [
 name = "mlc-ui-chat"
 version = "0.1.0"
 dependencies = [
+ "dirs",
  "futures",
  "gpui",
  "gpui_platform",
@@ -7150,6 +7156,7 @@ dependencies = [
  "indexmap",
  "toml_datetime 1.1.3+spec-1.1.0",
  "toml_parser",
+ "toml_writer",
  "winnow 1.0.5",
 ]
 

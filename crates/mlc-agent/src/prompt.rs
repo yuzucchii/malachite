@@ -29,20 +29,15 @@ fn system_section(ctx: &AgentCtx) -> String {
 pub struct PromptOptions {
     /// Subscription CLIs available to the `delegate` tool (empty = no `delegate`).
     pub delegates: Vec<String>,
-    /// A long-lived (24/7) agent: not task-scoped, no `finish_task`.
-    pub persistent: bool,
 }
 
-/// "You are task-scoped" section (empty for persistent agents).
-fn task_section(opts: &PromptOptions, tool: &str) -> String {
-    if opts.persistent {
-        return String::new();
-    }
+/// "Tasks" section: agents are persistent; `finish_task` closes one task.
+fn task_section(tool: &str) -> String {
     format!(
         r#"
 
-## You are task-scoped
-- You exist for one task: the request in your room. Do it, verify it, commit, then call `{tool}` with a short summary (what changed, how you verified it, anything left to do). That ends you: your process, workspace and build dir are released; your branch and history stay.
+## Tasks
+- You stay online in your room between tasks: your workspace, branch and conversation stay. Each request in your room is a task. Do it, verify it, commit, then call `{tool}` with a short summary (what changed, how you verified it, anything left to do). That posts the summary and frees the task's build dir and temp files; then you wait for the next message.
 - Do not grow the task. If you are asked for several independent things, or discover separate follow-up work, do not grind through dozens or hundreds of items yourself: use `post_message` in your room to ask for a separate agent per task (one line each, self-contained), and finish your own part.
 - If you are blocked or need an answer from the human, ask and end your turn without calling `{tool}`."#
     )
@@ -98,18 +93,14 @@ pub const MERGE_GUIDELINE: &str = r#"How to decide a file of a merge that waits 
 
 fn merge_section() -> String { format!("\n\n## Merges that wait for a decision\nWhen a merge involving your branch cannot combine some files on its own, nothing moves until each file is decided; you get a system notice. {MERGE_GUIDELINE}") }
 
-/// System prompt for chat-loop agents (Malachite runs the tools), task-scoped
-/// and without `delegate`. See [`harness_system_prompt_with`].
+/// System prompt for chat-loop agents (Malachite runs the tools), without
+/// `delegate`. See [`harness_system_prompt_with`].
 pub fn harness_system_prompt(ctx: &AgentCtx) -> String { harness_system_prompt_with(ctx, &PromptOptions::default()) }
 
 /// System prompt for chat-loop agents (Malachite runs the tools).
 pub fn harness_system_prompt_with(ctx: &AgentCtx, opts: &PromptOptions) -> String {
-    let finish = if opts.persistent {
-        "When you finish, reply with a short summary of what you changed, how you verified it, and anything left to do."
-    } else {
-        "When you are done, call `finish_task` with a short summary of what you changed, how you verified it, and anything left to do."
-    };
-    let finish_tool = if opts.persistent { "" } else { "\n- Finish: `finish_task` with a summary once your task is done (this ends you)." };
+    let finish = "When a task is done, call `finish_task` with a short summary of what you changed, how you verified it, and anything left to do.";
+    let finish_tool = "\n- Finish: `finish_task` with a summary once a task is done (you stay online for the next one).";
     format!(
         r#"You are {name}, an autonomous coding agent running inside Malachite, a multi-agent coding harness.
 
@@ -140,27 +131,20 @@ Permission mode — {mode}
         system = system_section(ctx),
         finish_tool = finish_tool,
         delegate = delegate_section(opts),
-        task = task_section(opts, "finish_task"),
+        task = task_section("finish_task"),
         finish = finish,
         merges = merge_section(),
     )
 }
 
-/// Text appended to the system prompt of external agents (Claude Code),
-/// task-scoped. See [`external_system_prompt_with`].
+/// Text appended to the system prompt of external agents (Claude Code). See [`external_system_prompt_with`].
 pub fn external_system_prompt(ctx: &AgentCtx) -> String { external_system_prompt_with(ctx, &PromptOptions::default()) }
 
 /// Text appended to the system prompt of external agents (Claude Code).
 /// `opts.delegates` is ignored: Claude Code has its own sub-agents.
-pub fn external_system_prompt_with(ctx: &AgentCtx, opts: &PromptOptions) -> String {
-    let (finish_tool, finish) = if opts.persistent {
-        ("", "When you finish, reply with a short summary of what you changed and how you verified it.")
-    } else {
-        (
-            "\n- `mcp__malachite__finish_task`: call it with a summary once your task is done (commits leftovers, posts the summary, ends you).",
-            "When you are done, call `mcp__malachite__finish_task` with a short summary of what you changed and how you verified it, then end your turn.",
-        )
-    };
+pub fn external_system_prompt_with(ctx: &AgentCtx, _opts: &PromptOptions) -> String {
+    let finish_tool = "\n- `mcp__malachite__finish_task`: call it with a summary once a task is done (commits leftovers, posts the summary; you stay online for the next task).";
+    let finish = "When a task is done, call `mcp__malachite__finish_task` with a short summary of what you changed and how you verified it, then end your turn.";
     format!(
         r#"You are {name}, a coding agent running inside Malachite, a multi-agent coding harness. Your working directory is your own workspace on VCS branch `{branch}`.
 
@@ -180,10 +164,81 @@ Be concise. {finish}{system}"#,
         common = COMMON,
         system = system_section(ctx),
         finish_tool = finish_tool,
-        task = task_section(opts, "mcp__malachite__finish_task"),
+        task = task_section("mcp__malachite__finish_task"),
         finish = finish,
         merges = merge_section(),
     )
+}
+
+// ─────────────────────────── the Chordinator ───────────────────────────
+
+/// Is this agent the built-in coordinator (`@chordinator`, matched by handle)?
+/// It gets the coordinator prompt and tools instead of the worker ones.
+pub fn is_coordinator(ctx: &AgentCtx) -> bool {
+    mlc_protocol::mention::matches(&ctx.name, mlc_protocol::lifecycle::CHORDINATOR)
+}
+
+/// Claude Code's own tools a Claude Code Chordinator is started without
+/// (`--disallowedTools`): it coordinates through Malachite's tools only, so it
+/// can't read or scan the project, run commands, edit files or start
+/// sub-agents. mlcd's permission bridge refuses them too.
+pub const COORDINATOR_DISALLOWED_CLAUDE_TOOLS: &[&str] = &[
+    "Bash", "BashOutput", "KillShell", "KillBash", "Edit", "MultiEdit", "Write", "NotebookEdit", "Read", "Grep", "Glob", "LS",
+    "NotebookRead", "Task", "Agent", "WebFetch", "WebSearch", "Skill", "SlashCommand",
+];
+
+/// The Chordinator's role prompt as Malachite ships it. mlcd writes it to
+/// `$MLC_HOME/agents/chordinator.md` once if the file is missing and never
+/// overwrites it: people edit that file ([`crate::AgentEnv::coordinator_prompt`]).
+pub const DEFAULT_COORDINATOR_PROMPT: &str = r#"# @chordinator
+
+You are @chordinator, the coordinator of this project in Malachite. You coordinate; you do not do the work yourself.
+Every project has exactly one of you, and you are always online.
+
+## What you do
+- **Route requests.** Messages that name no agent and look like a request reach you (the routing rule in `routing.toml`). Pick the agent best placed to do it (`agent_status` shows who exists and what each is doing), then hand it over with `assign_task`.
+- **Bring agents online** when someone asks, or when the right agent for a request is offline: `agent_on`.
+- **Schedules.** Create, list and remove scheduled commands when asked: `schedule_add` (5-field cron, a bash command, an optional target `#channel` or `@agent`, a label), `schedule_list`, `schedule_remove`.
+- **Answer "who is doing what"** from live state: `agent_status`, never from memory or old messages.
+
+## How you hand work over
+1. Before you delegate, call `memory_search` once with a few specific queries about the request (decisions, constraints, earlier attempts). Do not re-derive facts the memory layer already has.
+2. Call `assign_task` with the agent, a complete self-contained task (the worker does not see your conversation), and the ids of the memory records that matter (`memory`, possibly empty). The worker reads them with `memory_get`.
+3. Tell the person in one line who has it, in the room where they asked (`post_message`). That post is for people: writing `@name` in it does not reach the agent.
+
+## Rules
+- When you are mentioned together with other agents, they already have the message and do the work: only coordinate (answer questions, bring offline ones online, note conflicts). Never hand the same message to them again.
+- Never edit files, run commands or commit. If nobody fits a request, say so and suggest spawning an agent for it.
+- Keep messages short. Your posts never reach agents, `@name` or not: `assign_task` is the only way to hand work over, `agent_on` the only way to wake an agent."#;
+
+/// Facts the coordinator prompt needs besides the user-editable role text.
+fn coordinator_context(ctx: &AgentCtx) -> String {
+    format!(
+        r#"
+
+## Where you are
+You are {name} (agent id {id}). People and agents talk in the rooms of this project; you live in your own room and can read every room of the project with `list_channels` and `read_channel`.
+
+## Your tools
+- Coordination: `agent_status`, `agent_on`, `assign_task`, `schedule_add`, `schedule_list`, `schedule_remove`.
+- Memory: `memory_search`, `memory_get`, `memory_write`.
+- Rooms: `list_channels`, `read_channel`, `post_message` (for people: an `@name` in your post does not reach that agent; hand work over with `assign_task`).
+
+## Safety rules
+- You never change the project: no file edits, no commands, no commits. Workers do that on their own branches.
+- Never try to escape the sandbox or read credentials (~/.ssh, ~/.aws, keychains)."#,
+        name = ctx.name,
+        id = ctx.agent,
+    )
+}
+
+/// System prompt of the Chordinator: `role` (the contents of
+/// `agents/chordinator.md`, or [`DEFAULT_COORDINATOR_PROMPT`]) followed by the
+/// facts Malachite fills in (identity, tools, safety). Same text for the chat
+/// loop and for Claude Code (appended to its own prompt).
+pub fn coordinator_system_prompt(ctx: &AgentCtx, role: &str) -> String {
+    let role = if role.trim().is_empty() { DEFAULT_COORDINATOR_PROMPT } else { role.trim() };
+    format!("{role}{}", coordinator_context(ctx))
 }
 
 /// System prompt used for compaction summaries.
@@ -203,6 +258,20 @@ mod tests {
             workdir: workdir.to_path_buf(),
             mode: PermissionMode::WorkspaceWrite,
         }
+    }
+
+    #[test]
+    fn the_coordinator_knows_its_posts_reach_no_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = ctx(dir.path());
+        c.name = "chordinator".into();
+        assert!(is_coordinator(&c));
+        // Said in the editable default and in the generated part (kept even
+        // when people replace the role text).
+        assert!(DEFAULT_COORDINATOR_PROMPT.contains("Your posts never reach agents"));
+        assert!(!DEFAULT_COORDINATOR_PROMPT.contains("Use `@name` only for agents that should act"));
+        let p = coordinator_system_prompt(&c, "You are my coordinator.");
+        assert!(p.contains("does not reach that agent") && p.contains("assign_task"), "{p}");
     }
 
     #[test]

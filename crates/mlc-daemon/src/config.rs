@@ -45,6 +45,9 @@ pub struct DaemonConfig {
     pub agent_options: AgentOptions,
     /// Create a `#general` text channel in new categories (default true).
     pub create_general_channel: bool,
+    /// Give every category its built-in `@chordinator` (on start and when a
+    /// category is created; default true).
+    pub chordinator: bool,
     /// Bus capacity (events buffered per lagging client).
     pub bus_capacity: usize,
     /// Link to sub-zero (proxy, events, leases), connecting in the background
@@ -76,6 +79,7 @@ impl Default for DaemonConfig {
             restore_agents: true,
             agent_options: AgentOptions::default(),
             create_general_channel: true,
+            chordinator: true,
             bus_capacity: 4096,
             subzero: true,
             subzero_socket: None,

@@ -152,6 +152,7 @@ async fn agent_streams_a_full_turn() {
             Part::Commit { .. } => "commit",
             Part::Permission { .. } => "permission",
             Part::Usage { .. } => "usage",
+            Part::Attachment { .. } => "attachment",
         })
         .collect();
     assert_eq!(kinds, ["context", "reasoning", "tool_call", "tool_result", "text", "commit", "usage"]);
@@ -461,4 +462,33 @@ async fn undo_and_branch_recovery() {
     assert!(e.contains("gone can no longer be recovered"), "{e}");
     let e = src.call(Request::RecoverBranch { category: cat, name: "main".into() }).await.unwrap_err();
     assert!(e.contains("already exists"), "{e}");
+}
+
+// ───────────────────────────── C3: schedules ─────────────────────────────
+
+#[tokio::test]
+async fn mock_schedules_add_list_pause_resume_remove() {
+    use mlc_protocol::schedule::*;
+    use mlc_protocol::subzero::*;
+    let src = fast(3, false);
+    let mut rx = src.events();
+    let sz = |request: SzRequest| src.call(Request::Subzero { request });
+    let new = NewSchedule { cron: "0  9 * * 1-5".into(), command: "cargo test".into(), target: ScheduleTarget::None, label: "tests".into() };
+    let Ok(Response::Subzero(SzResponse::Schedule(s))) = sz(SzRequest::ScheduleAdd { schedule: new.clone() }).await else { panic!() };
+    assert_eq!((s.id, s.cron.as_str(), s.enabled), (ScheduleId(1), "0 9 * * 1-5", true));
+    assert!(s.next_run_ms.is_some_and(|n| n > now_ms()));
+    until(&mut rx, |e| matches!(e, Event::Subzero(SzEvent::ScheduleChanged(x)) if x.id == s.id)).await;
+    let e = sz(SzRequest::ScheduleAdd { schedule: new.clone() }).await.unwrap_err();
+    assert!(e.contains("already runs this command"), "{e}");
+    let e = sz(SzRequest::ScheduleAdd { schedule: NewSchedule { cron: "0 25 * * *".into(), ..new.clone() } }).await.unwrap_err();
+    assert!(e.contains("invalid schedule"), "{e}");
+    let Ok(Response::Subzero(SzResponse::Schedule(p))) = sz(SzRequest::SchedulePause { id: s.id }).await else { panic!() };
+    assert!(!p.enabled && p.next_run_ms.is_none());
+    let Ok(Response::Subzero(SzResponse::Schedule(r))) = sz(SzRequest::ScheduleResume { id: s.id }).await else { panic!() };
+    assert!(r.enabled && r.next_run_ms.is_some());
+    let Ok(Response::Subzero(SzResponse::Schedules(list))) = sz(SzRequest::ScheduleList).await else { panic!() };
+    assert_eq!(list, vec![r]);
+    assert!(matches!(sz(SzRequest::ScheduleRemove { id: s.id }).await, Ok(Response::Subzero(SzResponse::Ok))));
+    until(&mut rx, |e| matches!(e, Event::Subzero(SzEvent::ScheduleRemoved { id }) if *id == s.id)).await;
+    assert!(sz(SzRequest::ScheduleRemove { id: s.id }).await.unwrap_err().contains("schedule 1 not found"));
 }

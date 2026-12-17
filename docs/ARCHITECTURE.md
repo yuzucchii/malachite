@@ -67,7 +67,8 @@ See `crates/mlc-protocol/src/paths.rs`. Tests MUST set `MLC_HOME` to a temp dir.
 * SQLite via rusqlite (bundled) with `journal_mode=WAL`, `synchronous=NORMAL`, and a foreign_keys pragma.
   It uses one writer connection behind a mutex plus a small pool of read connections.
 * Tables: categories, channels, threads, messages (parts as JSON text, indexed by
-  `(channel, thread, id)`), agents (AgentInfo JSON + `backend_session` text), approvals
+  `(channel, thread, id)`), agents (AgentInfo JSON + `backend_session` text + `last_active_ms`, the LRU key of
+  the online cap, written by `set_agent_active` and read by `agents_last_active`), approvals
   (scope, category nullable, signature, created), permissions (PermissionRequest JSON),
   settings (key → JSON).
 * API (sync fns; callers use `spawn_blocking` if needed): CRUD for every entity in
@@ -260,7 +261,10 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
   `check_permission` → may raise a `PermissionRequest` and await the human, index queries,
   channel listing/reading/posting within the category, and VCS commit/status/diff/delete.
 * `spawn_agent(info, backend: mlc_llm::Backend, env) -> AgentHandle` (mailbox:
-  `UserMessage`, `Cancel`, `Stop`, `SetMode`). One tokio task per agent.
+  `UserMessage`, `Deliver { delivery, room_label }`, `Cancel`, `Stop`, `SetMode`). One tokio task per agent.
+  A `Deliver` (mention, routed message, hand-off) becomes a `UserInput` with `mentioned_by`.
+  `UserInput::turn_text` adds a one-line header (who, where, why, other agents, memory ids) unless a person wrote
+  in the agent's own room. `AgentHandle::current_input()` and `turn()` let mlcd check what a turn answers.
 * **Chat loop** (OpenAI/xAI/mock): build `ChatRequest` = harness system prompt + spec prompt
   + repo map (budgeted, announced as `Part::ContextInjected`) + transcript + tools. Stream into a
   `Streaming` assistant message (deltas → `Event::MessageDelta`). Execute tool calls → `ToolCall`/
@@ -277,6 +281,23 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
   `tool_defs(for_external: bool)`: external (Claude Code) agents get only the collaboration,
   index and VCS tools, because they have their own file and shell tools.
   `invoke_tool(name, input) -> ToolOutput` is also used by the daemon for `Request::InvokeTool`.
+  `finish_task { summary }` is always offered: it ends the task (not the agent) and frees its build dir and temp
+  files through `AgentEnv::release_task`.
+* **Coordinator** (the built-in `@chordinator`, `prompt::is_coordinator`): `agent_tool_defs_for(env, ctx,
+  external)` offers it only `COORDINATOR_TOOLS` (`agent_status, agent_on, assign_task, schedule_add,
+  schedule_list, schedule_remove`, carried out by `AgentEnv::coordinate(CoordinatorAction)`) plus rooms and memory
+  tools. Workers never get those tools, and calls across the line are refused. Its system prompt is
+  `AgentEnv::coordinator_prompt` (the user's file) plus `prompt::coordinator_system_prompt`'s context (which also
+  says its posts never reach agents: `@name` in a post is for people, `assign_task` hands work over). It gets no
+  repo map and no `ContextInjected`; `tests/coordinator.rs` checks this with a counting env (no index, file or
+  repo-map call, and `memory_search` before the hand-off). A Claude Code Chordinator is started with
+  `--disallowedTools` (`prompt::COORDINATOR_DISALLOWED_CLAUDE_TOOLS`, through
+  `AgentSessionConfig::disallowed_tools`): no Read/Grep/Glob, Bash, edits or Task/Agent sub-agents.
+* `AgentHandle` reports the current task (the first line of the message that started the turn), last activity,
+  whether the backend process is resident and whether an input is waiting (`has_pending_input`: sent, no turn
+  has taken it yet). Before starting a queued input the actor reads its whole mailbox, so a `Stop` sent after an
+  input wins. When it stops, the inputs no turn took (queue and mailbox) go to `AgentEnv::inputs_dropped`. An idle Claude Code process is stopped after `idle_stop` (10 min)
+  and `AgentEnv::process_released` is called; the actor stays and resumes the session on the next message.
 * Tests use `mlc_llm::mock::ScriptedChat` and a fake in-memory `AgentEnv`.
 
 ### mlc-daemon — `mlcd`
@@ -289,8 +310,34 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
   create branch `agent/<slug>-<4 chars>` from `main`, materialize the workdir, and start the agent actor
   with its backend. SendMessage to a room with a live agent forwards to it. `AuthorizeTool` maps
   Claude Code tool names: `Bash` → `check_command`; `Edit|Write|MultiEdit|NotebookEdit` → path
-  inside workdir; `Read|Grep|Glob|LS` → allow except secret dirs; `mcp__malachite__*` → allow;
-  others → Ask. Approvals and pending permissions are persisted through the store and reloaded on start.
+  inside workdir; `Read|Grep|Glob|LS` → allow except secret dirs; `mcp__malachite__*` (external and
+  coordinator tools; `InvokeTool` checks the agent's own offer) → allow;
+  others → Ask. For `@chordinator` every Claude Code tool but the todo list is denied. Approvals and pending permissions are persisted through the store and reloaded on start.
+* Lifecycle (`lifecycle.rs`): `AgentOn` / `AgentOff` / `AgentStatus`, `StopAgent` (= off with confirm), the
+  online cap and LRU eviction (`Activity`, persisted as `agents.last_active_ms`), and restore of online agents on
+  start. Spawn, on and off are serialized by `core.lifecycle`. Setting `agents.max_online` applies at once (idle
+  agents only). Every running actor counts against the cap, an agent in error included; one with an input
+  waiting counts as busy. Spawn checks the cap first (`room_check`) and evicts only after its branch, working
+  copy and room exist (a failed spawn turns nobody off).
+* Mentions and routing (`routing.rs`, DECISIONS 85–86, 89): `post_human` keeps the message, parses its mentions
+  and delivers to each named online agent. Offline and unknown names give `MentionOutcome`s. A message that names
+  no agent follows the rule (`routing.toml` default agent → the room's agents → request → `@chordinator` → chat).
+  `Dispatched` is the (message, agent) ledger that makes every path deliver at most once; an entry is released
+  when the delivery can't be handed to the actor and when an actor stops before a turn took it
+  (`DaemonEnv::inputs_dropped`). `@words` that name no agent at all (`@types/node`) don't address the message:
+  they are `Unknown` and the rule routes it as written. `@chordinator` gets `Coordinator` only when a named
+  worker actually got the message. After a failed turn the Chordinator still takes deliveries while its actor
+  runs (`can_take`). `PostMessage` answers `PostResult`; `SendMessage` routes the same and adds system notices.
+  `AgentOn { deliver }` uses `deliver_existing`.
+* Chordinator (`chordinator.rs`, DECISIONS 87–88): `write_defaults` (`routing.toml`, `agents/chordinator.md`,
+  written once, never overwritten). `ensure_all` on start and `ensure` on `CreateCategory` (config flag
+  `chordinator`, default true; tests that count agents turn it off). Also `default_provider`, and
+  `coordinate(CoordinatorAction)`: status text, `agent_on`, `assign_task` (memory search this turn, readable ids,
+  not already delivered, online, rate-limited; claims the message for the worker before posting the hand-off, so
+  parallel calls hand it over once; delivers `Delegated`), and schedules through `subzero::proxy`. The agent mlcd
+  created is recorded in the setting `agents.chordinator_of.<category>`; another agent called `chordinator` is
+  renamed aside (`chordinator-2`) by `ensure`. `DeleteChannel` refuses the Chordinator's channel. `DaemonEnv::memory_search` records the turn for that check. Tests:
+  `tests/mentions.rs`.
 * Message persistence: insert on create, apply deltas in memory, upsert on finish plus a
   throttled checkpoint every 2s.
 * `ProviderId::Custom("mock")` is always registered (`ScriptedChat::echo()`) so the whole stack
@@ -298,6 +345,25 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
 * Binary `mlcd [--socket P]` logs to `paths::log_path()` and stderr.
 * Integration tests start the daemon in-process on a temp `MLC_HOME`, then exercise category, channel, mock agent,
   streamed reply, history, permissions, VCS log and symbol search through `mlc-client`.
+* Schedules (`schedules.rs`, DECISIONS 90 and 94). `ScheduleAdd` through the `Subzero` proxy has its target
+  checked: a text channel, or an agent resolved to its id.
+  * After each sub-zero (re)connection, `ScheduleUndelivered` is drained before events are pumped. Each
+    `ScheduleFired` is posted as a System message (`ScheduleRun::render`) and then acknowledged
+    (cumulatively). A `seq` that doesn't follow the last one posted, or a lagging event receiver, drains the
+    outbox first, so the acknowledgement never passes a run that wasn't posted.
+  * Channel target → that channel. Agent target → its room, plus handed to it if it is live (prefixed with
+    a note that the output is data, not instructions). No target → `#schedules` (system category, else the
+    oldest project).
+  * `tests/schedules*.rs` run a real in-process sub-zero with a hand-driven clock.
+* Attachments (`attachments.rs`, C4): `AddAttachment` stores a picked file or pasted bytes under
+  `<data>/attachments/<2 hex>/<id>`, where the id is BLAKE3 (derive-key mode) of the name and the content
+  (`attachments::content_id`), with a `<id>.json` sidecar (name, mime, kind, language). One id is one name and one
+  content, so an id never changes what it resolves to; the same name and content is stored once. It refuses
+  anything over setting `attachments.max_bytes` (default 25 MiB) with "x is 30 MB; attachments can be at most 25 MB
+  (setting `attachments.max_bytes`)", folders, special files and secret paths. A stored copy whose bytes differ is
+  replaced on upload. `ReadAttachment` answers the stored path after checking size and hash (a damaged copy is
+  refused). `attachments::resolve(ids)` gives the `Part::Attachment`s for `PostMessage` (C1), with the same check.
+  Nothing is deleted yet.
 
 ### mlc-cli — `mlc`
 `mlc subzero install|uninstall|status` (the LaunchAgent; the user runs it), `mlc sz …` (processes, budget,
@@ -306,9 +372,12 @@ disables it; `--foreground` execs mlcd unsupervised for debugging). Everything e
 sub-zero. Also:
 `status`, `login|logout <provider>`, `cat ls|new <name> <path>|rm`, `ch ls|new [--forum]`,
 `thread new`, `send <room> <text>`, `tail <room> [-f]`, `chat <room>` (interactive REPL with
-streamed output), `agent spawn|ls|stop`, `perm ls|allow|deny`, `policy check <cat> <cmd>`,
+streamed output), `agent spawn|ls|stop|on|off|status|mode` (`off` asks for `--confirm` when the agent is busy),
+`perm ls|allow|deny`, `policy check <cat> <cmd>`,
 `search`, `grep`, `map`, `vcs log|branches|diff|merge|export|undo|deleted|recover|conflicts|pick|show|finish|abort`,
-`memory search|get|add|review|seed-aliases <project|global> …`, and `mcp --agent <id>` (→
+`memory search|get|add|review|seed-aliases <project|global> …`,
+`schedule add "<cron>" "<command>" [--to project/#channel|@agent] [--label …]|list|remove|pause|resume <n>`
+(through mlcd's sub-zero proxy), and `mcp --agent <id>` (→
 `mlc_claude_code::mcp::serve_stdio`). Rooms are addressed as `project/#channel`,
 `project/forum/<thread title or id>`, or by raw ids. `--json` prints machine-readable output.
 
@@ -353,8 +422,40 @@ Owner decisions are recorded in DECISIONS 17–30. The contract is `mlc_protocol
   `ui/builds/current/malachite-ui`.
   * A crash restarts the UI. A crash within 30 s of an apply rolls back to `previous` and marks the build Bad.
   * `StageUiBuild` → "Apply new UI" card → `ApplyUiBuild`. Agents in mlcd never stop.
+* **Schedules** (`schedules`; agentic-ui Part 4; DECISIONS 77, 90–94). No external cron is involved.
+  * Store: `subzero/schedules.toml`. One `[[schedule]]` per entry, run state included. It is human-editable,
+    written atomically and in place (`toml_edit`: comments and unknown keys survive). It is re-read whenever
+    it changed (mtime, size, inode) before the schedules are read or written, so no write covers an unseen
+    edit. Ids given to entries without one are written back at once. A broken edit is never overwritten.
+    `subzero/schedule-state.json` holds the outbox and counters.
+  * Loop: the `subzero-schedules` thread, with 5-field cron in local time against a `ScheduleClock` (system,
+    or `ManualClock` in tests, whose offset can change at given instants). Daylight-saving changes follow
+    Vixie cron: fixed-time jobs run once for a skipped hour (at the change) and once for a repeated hour;
+    wildcard jobs follow the clock.
+  * A run is `/bin/bash -c` in `$HOME`. It is tagged `other:schedule:<id>`, has its own process group and is
+    registered `Bounded` with its deadline (30 min, or a user rule × grace). TERM → KILL. Leftovers in the
+    group are stopped and the owner is released.
+  * stdout and stderr tails are capped at 16 KiB. Each run is recorded in the store, goes to the outbox
+    (≤ 200) and is published as `ScheduleFired`.
+  * Catch-up: a schedule more than a minute late runs once, marked `catch_up`. A failing command keeps its schedule.
+  * Requests are served off the supervisor lock. Shutdown waits up to 3 s for running commands, which are then
+    stopped.
 * **Modules:** `proc::{darwin, table}`, `budget`, `estimate`, `enforce`, `daemons`, `launchd`, `ui`, `supervisor`,
-  `server`. The library depends only on `mlc-protocol`.
+  `server`, `schedules`. The library depends only on `mlc-protocol`.
+
+### mlc-protocol / mlc-client — agentic-UI contracts
+The contracts for persistent agents, mentions, routing, schedules, attachments and slash commands
+(`docs/specs/agentic-ui.md`, "Contracts (C0)"). The modules are `lifecycle`, `mention`, `routing`, `cron`,
+`schedule`, `attachment` and `slash`. The parsers (`mention::parse`, `cron::CronExpr`, `slash::parse`,
+`attachment::detect`) are pure, so the composer, the CLI, mlcd and sub-zero share one behaviour. Each is
+unit-tested there.
+* `mention::handle` turns any agent name into a token `find` reads back as itself (runs of characters a mention
+  can't hold become `-`), so `@` + a handle always reaches that agent.
+* `attachment::sniff_mime` calls content HTML when its first tag, after a BOM, whitespace, comments and `<?…?>`
+  prologs, is `<!doctype html` or an HTML tag (the WHATWG sniffing list plus document-level tags).
+* Requests: `AgentOn` / `AgentOff` / `AgentStatus`, `PostMessage`, `AddAttachment` / `ReadAttachment`.
+* Sub-zero requests: `SzRequest::Schedule*`. Events: `SzEvent::ScheduleFired` and friends.
+* `mlc-client` adds typed helpers on `Client` (schedules go through the `Subzero` proxy) and on `SzClient`.
 
 ### Resource discipline (applies to every crate)
 * **UI:**
@@ -374,15 +475,20 @@ Owner decisions are recorded in DECISIONS 17–30. The contract is `mlc_protocol
   * One-shot requests have a 30 s deadline, paused while a prompt waits for the user. A timeout exits with
     code 124.
   * `mlc mcp` ends on stdin EOF, when its parent dies, or when its mlcd connection closes.
-* **Agents are task-scoped:**
-  * `finish_task { summary }` ends the agent (`AgentState::Finished`, persisted, so it is never resumed).
-    `AgentEnv::release_task` stops its process, sends sub-zero `ReleaseOwner`, removes the per-task target dir
-    and the sandbox tmp dir, and removes the working copy after snapshotting it. If the snapshot fails or the
-    working copy can't be opened, the files are kept. Branch and history stay. A human message to a finished
-    agent's room gets a System notice telling them to spawn a new agent.
+* **Agents are persistent** (DECISIONS 45, 80–84; `docs/specs/agentic-ui.md` Part 1):
+  * Lifecycle is derived from `AgentState` (`Lifecycle`: busy, online-idle, error, offline). `finish_task
+    { summary }` ends a task, not the agent: it posts "Task finished.", and `AgentEnv::release_task` removes the
+    per-task target dir and the sandbox tmp dir. The working copy, branch, session and history stay, and the agent
+    is online-idle for the next message.
+  * At most `agents.max_online` (default 8) agents are online. Coming online turns off the least recently active
+    *idle* agents (never a busy one, never `@chordinator`); if busy agents alone fill the cap, it is refused. Going
+    offline (`/agent off`, eviction) stops the actor and releases the same per-task dirs.
+  * An idle Claude Code process is stopped after 10 minutes (`IDLE_RELEASE_MS`) and sub-zero is asked to end what
+    it left (`AgentEnv::process_released` → `ReleaseOwner`); the agent stays online and resumes with `--resume`.
+  * After an mlcd restart the agents that were online come back, most recently active first, up to the cap.
   * Every exec, and the Claude Code process, gets `CARGO_TARGET_DIR=paths::target_dir(cat, agent)`, plus
     `RUSTC_WRAPPER=sccache` with a per-agent server when sccache is installed.
-  * Orchestrators fan out to many short task agents instead of one long one.
+  * Orchestrators still prefer a separate agent per task over one ever-growing task.
 * **Artifacts:**
   * Reasoning streams to the UI and is never kept: not persisted, not re-sent (encrypted items included), dropped
     at the end of the turn.
@@ -424,6 +530,12 @@ data_table.rs, popover.rs, drag_drop.rs, tree.rs) and `gpui/docs/`; don't guess 
   Markdown renderer (pulldown-cmark → elements: headings, paragraphs, lists, emphasis, inline
   code, fenced code blocks in mono on `code_bg`, links), CodeBlock, Modal (overlay + card) and
   simple Form helpers, Tooltip, Divider, and a small fuzzy filter helper. Icons are unicode glyphs.
+  `CopyButton` (copies a fixed text exactly, check mark for 1.5 s) is used by `CodeBlock` and the chat's message
+  rows. `highlight` is a small lexical highlighter (comments, strings, numbers, keywords, constants, types,
+  attributes; diff / markdown / XML line rules) with theme colors, linear in its input (unclosed constructs
+  included); `CodeBlock::syntax(lang)` highlights while rendering, `CodeBlock::spans(..)` takes spans computed
+  ahead. `MarkdownDoc::parse` highlights fenced blocks once (`MarkdownDoc::code`, tabs expanded); the Markdown
+  element draws those spans and never highlights while rendering.
 * **mlc-ui-workspace**: the `Widget` trait (`kind`, `title`, `save_state`). `WidgetRegistry` Global
   maps a kind to a factory `(serde_json::Value, &mut Window, &mut App) -> AnyWidget`. `Dock` entity:
   a layout tree `Split{axis, children, sizes}` | `Tabs{widgets, active}` with draggable resize
@@ -437,6 +549,11 @@ data_table.rs, popover.rs, drag_drop.rs, tree.rs) and `gpui/docs/`; don't guess 
   channels, threads, messages per room (lazy History), agents, permissions, auth, selection,
   and connection state. It applies `Event`s and exposes actions (select_room, send_message,
   create_*, spawn_agent, stop_agent, resolve_permission, set_mode, search_symbols, log/diff…).
+  Agentic UI (`agentic.rs`, C4): actions `post_message` (PostMessage, `SendMessage` fallback), `agent_on/off/status`,
+  `run_slash` (C0 `slash` command → request → `CommandReply`), `add_attachment` / `read_attachment`; pure helpers
+  `mention_candidates` (online first, `@chordinator` always), `slash_suggestions`, `composer_token`,
+  `complete_mention`, `describe_reply`, `post_notices`. The mock implements the lifecycle (busy confirmation,
+  online cap), mention routing and in-memory attachments (`mock/agentic.rs`).
 * **mlc-ui-nav**: `SidebarWidget` (app title, a big "New agent" button, collapsible
   uppercase category headers with a + menu, `#` channels, `▤` forums with nested threads and relative
   times, agent presence dots plus state, an attention highlight for pending permissions, and an auth/account
@@ -448,6 +565,28 @@ data_table.rs, popover.rs, drag_drop.rs, tree.rs) and `gpui/docs/`; don't guess 
   Allow once / Allow always / Deny, a red "This turn failed" status, and a streaming indicator.
   Composer card at the bottom with a mode chip; Enter sends). Trajectory tab = the chronological tool
   and commit timeline. `DiffWidget` (VCS log + colored diff). `SymbolSearchWidget`.
+  The composer (`chat/composer.rs`, C4): `/` suggestions and commands with inline answers (a busy `/agent off`
+  asks, then sends `confirm_busy`), the `@` list (up/down, enter/tab, escape), "Bring online" / unknown-name
+  notices after posting, and attachments from the + button (file picker), drag-and-drop and paste (images, file
+  references) shown as chips and sent with the next message. Keys are captured on the composer box before the
+  text area sees them. Pastes over 8 MiB go to mlcd as a file under their own name in a staging folder of their
+  own (removed after the answer). Showing another room drops the suggestion state, the command answer and the
+  notices (late answers about the old room are ignored); chips stay only within their project.
+  Copy and attachments (C5; `attachment.rs` decides, `chat/attachments.rs` fetches and draws): every text row
+  has a "Copy message" button shown on hover (the message's text parts joined by a newline, exactly), fenced
+  code blocks copy just their code; a message of attachments only has the button on its first attachment row
+  (copies the names). `Part::Attachment` rows render by `attachment::effective_kind` (the
+  carried kind checked again with `attachment::detect`; HTML by any signal, or a disagreement, is download
+  only), one path for agents and people: images are decoded by the widget in the background
+  (`chat::attachments::decode_image`: GPUI's raster decoder with limits, else the bytes as an SVG that can't read
+  any file) and drawn with `ImageSource::Render`, so GPUI's path loader (which follows SVG file references and
+  caches every image for the app's life) is never used; the decoded images are released (also from the sprite
+  atlases) when the widget shows another room or is dropped. Click to expand. Text and code are read through
+  `ReadAttachment` (at most 256 KiB / 5000 lines, lines over 2000 bytes cut for display),
+  sanitized (ANSI sequences, control and bidi characters removed), highlighted, collapsed past
+  `COLLAPSE_LINES` (40) or `COLLAPSE_BYTES` (6 KiB) with "Show all"; PDFs (GPUI has no PDF renderer), HTML and
+  everything else are download links with a file-type icon and are never read to render. "Save…" asks where
+  (`prompt_for_new_path`, Downloads first) and copies the stored file there.
 * **mlc-ui-kdl**: live KDL widgets (kind `kdl:<stem>`) from `paths::ui_widgets_dir()`.
   * Nodes: `col`, `row`, `text`, `badge`, `dot`, `button`, `list`, `if`, `divider`, `spacer`.
   * `bind="path"` reads from an AppStore snapshot (`rooms`, `agents`, `procs`, `budget`, `selection`, …).

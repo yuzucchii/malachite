@@ -178,9 +178,6 @@ impl AgentEnv for DaemonEnv {
     }
 
     async fn exec(&self, ctx: &AgentCtx, req: ExecRequest) -> Result<ExecOutput> {
-        if self.core.is_finished(ctx.agent) {
-            bail!("this agent finished its task; it can no longer run commands");
-        }
         let cfg = &self.core.cfg;
         let cwd = if req.cwd.as_os_str().is_empty() { ctx.workdir.clone() } else { req.cwd };
         let mut extra_write_paths = self.extra_write_paths(ctx);
@@ -283,7 +280,23 @@ impl AgentEnv for DaemonEnv {
         Ok(())
     }
 
-    async fn release_task(&self, ctx: &AgentCtx) -> Result<()> { self.core.release_task(ctx).map_err(rpc) }
+    async fn release_task(&self, ctx: &AgentCtx) -> Result<()> {
+        self.core.release_task_dirs(ctx).await;
+        Ok(())
+    }
+
+    async fn process_released(&self, ctx: &AgentCtx) {
+        // Whatever the stopped process tree left behind is sub-zero's to end.
+        crate::subzero::release_owner(&self.core, ctx.agent).await;
+    }
+
+    fn inputs_dropped(&self, ctx: &AgentCtx, messages: &[MessageId]) {
+        // No turn took them: "Bring online" may deliver them again.
+        for m in messages {
+            self.core.dispatched.release(*m, ctx.agent);
+        }
+        tracing::info!("agent {} stopped with {} message(s) not yet taken; they can be delivered again", ctx.agent, messages.len());
+    }
 
     fn delegates(&self) -> Vec<String> { crate::delegate::available(&self.core) }
 
@@ -325,7 +338,10 @@ impl AgentEnv for DaemonEnv {
         limit: u32,
         current: Option<MemoryId>,
     ) -> Result<MemorySearchResult> {
-        crate::memory::agent_search(&self.core, ctx, queries, limit, current).await.map_err(rpc)
+        let r = crate::memory::agent_search(&self.core, ctx, queries, limit, current).await.map_err(rpc)?;
+        // C2: the Chordinator searches memory before it hands work over.
+        self.core.note_memory_search(ctx.agent);
+        Ok(r)
     }
 
     async fn memory_get(&self, ctx: &AgentCtx, id: MemoryId) -> Result<MemoryRecord> {
@@ -338,6 +354,17 @@ impl AgentEnv for DaemonEnv {
 
     async fn memory_messages(&self, ctx: &AgentCtx, ids: Vec<MessageId>) -> Result<Vec<Message>> {
         crate::memory::agent_messages(&self.core, ctx, ids).await.map_err(rpc)
+    }
+
+    // ── the Chordinator (crate::chordinator) ──
+
+    async fn coordinator_prompt(&self, _ctx: &AgentCtx) -> String {
+        let cfg = self.core.cfg.clone();
+        blocking(move || Ok(crate::chordinator::role_prompt(&cfg))).await.unwrap_or_else(|_| mlc_agent::prompt::DEFAULT_COORDINATOR_PROMPT.to_string())
+    }
+
+    async fn coordinate(&self, ctx: &AgentCtx, action: mlc_agent::CoordinatorAction) -> Result<String> {
+        crate::chordinator::coordinate(&self.core, ctx, action).await.map_err(|e| anyhow!(e))
     }
 
     // ── merges waiting for decisions (crate::merges) ──
@@ -367,7 +394,8 @@ impl AgentEnv for DaemonEnv {
 /// The agent's per-task cargo target dir (`paths::target_dir` under this daemon's data dir).
 fn agent_target_dir(core: &Core, ctx: &AgentCtx) -> PathBuf { core.cfg.target_dir(ctx.category, ctx.agent) }
 
-/// The sandbox's private `$TMPDIR` for the agent's workdir (released with the task).
+/// The sandbox's private `$TMPDIR` for the agent's workdir (released when a
+/// task finishes and when the agent goes offline).
 pub(crate) fn sandbox_tmp(cfg: &crate::config::DaemonConfig, ctx: &AgentCtx) -> PathBuf {
     mlc_policy::sandbox::private_tmp(&mlc_policy::ExecRequest {
         workdir: ctx.workdir.clone(),
@@ -395,7 +423,7 @@ fn sccache() -> Option<&'static Path> {
 const SCCACHE_IDLE_SECS: &str = "120";
 
 /// Build environment of an agent command: its own cargo target dir (created
-/// on first use, deleted when the task finishes) and, when sccache is
+/// on first use, deleted when a task finishes or the agent goes offline) and, when sccache is
 /// installed, a compiler cache shared by all tasks. Writable dirs are added
 /// to `write_paths`.
 async fn build_env(core: &Core, ctx: &AgentCtx, write_paths: &mut Vec<PathBuf>) -> Vec<(String, String)> {

@@ -3,7 +3,9 @@
 //! * [`AgentEnv`]: the capabilities an agent needs (events, files, policy,
 //!   permissions, sandboxed exec, index, channels, VCS). The daemon implements it.
 //! * [`spawn_agent`] → [`AgentHandle`]: one tokio task per agent with a mailbox
-//!   ([`AgentCommand`]: `UserMessage`, `Cancel`, `Stop`, `SetMode`).
+//!   ([`AgentCommand`]: `UserMessage`, `Deliver`, `Cancel`, `Stop`, `SetMode`).
+//!   `Deliver` carries a mention or routed message with its `mentioned_by`;
+//!   `UserInput::turn_text` renders who, where, why and memory ids above it.
 //! * Chat loop (OpenAI / xAI / mock `ChatBackend`): system prompt + repo map +
 //!   transcript + tools, streamed into one `Streaming` assistant message per
 //!   turn, tool loop until the model ends its turn (max 64 steps), auto-commit,
@@ -13,20 +15,29 @@
 //! * Tools: [`tool_defs`] (stable names/JSON schemas, also exported over MCP),
 //!   [`agent_tool_defs`] (the list one agent is actually offered) and
 //!   [`invoke_tool`] (used by the daemon for `Request::InvokeTool`).
+//!   [`agent_tool_defs_for`] gives the built-in `@chordinator` only the
+//!   [`COORDINATOR_TOOLS`] (carried out by [`AgentEnv::coordinate`]) plus
+//!   rooms and memory, with its prompt from [`AgentEnv::coordinator_prompt`]
+//!   and no repo map; workers never get those tools.
 //!
 //! ## Resource discipline
-//! * **Task-scoped agents.** `finish_task { summary }` commits leftover work
-//!   (summary as the message; "nothing to commit" otherwise) and returns.
-//!   After that turn the actor shuts its backend down, emits `AgentUpserted`
-//!   with `AgentState::Finished { summary }`, posts the summary to its room,
-//!   calls [`AgentEnv::release_task`] and exits. Messages already queued get
-//!   one `Author::System` notice ("finished, spawn a new agent"); after exit,
-//!   `AgentHandle::send` returns false and `is_alive()` is false, so the
-//!   daemon decides what to tell later senders. Claude Code agents call it
-//!   over MCP (`mcp__malachite__finish_task` → daemon → [`invoke_tool`],
-//!   which commits); the external loop sees the successful call in the
-//!   backend's events and finishes the agent when the turn ends.
-//!   [`AgentOptions::persistent`] is the hook for future 24/7 agents.
+//! * **Persistent agents** (docs/specs/agentic-ui.md, Part 1). An actor
+//!   lives until it is stopped (`AgentCommand::Stop`): between tasks it is
+//!   `Idle` (online-idle), during a turn busy (`Thinking`, `RunningTool`,
+//!   `AwaitingPermission`), after a failed turn `Failed` (error; the daemon
+//!   retries with `/agent on`). `finish_task { summary }` commits leftover
+//!   work (summary as the message; "nothing to commit" otherwise); after
+//!   that turn the actor posts the summary to its room and calls
+//!   [`AgentEnv::release_task`] (per-task build dir and sandbox tmp), and the
+//!   agent stays `Idle` with its working copy, branch, conversation and
+//!   backend session. Claude Code agents call it over MCP
+//!   (`mcp__malachite__finish_task` → daemon → [`invoke_tool`], which
+//!   commits); the external loop sees the successful call in the backend's
+//!   events. An idle external agent releases its backend process after
+//!   [`AgentOptions::idle_stop`] (10 min) and tells the env
+//!   ([`AgentEnv::process_released`]); the next message resumes it with
+//!   `--resume`. [`AgentHandle::current_task`], [`AgentHandle::last_active_ms`]
+//!   and [`AgentHandle::is_resident`] feed `/agent status` and the online cap.
 //! * **Reasoning is never kept.** It streams to the UI as
 //!   `PartDelta::Reasoning`, but every `Part::Reasoning` is replaced by an
 //!   empty text part before `MessageFinished`, and reasoning items
@@ -61,9 +72,9 @@ mod writer;
 
 pub use actor::{spawn_agent, spawn_agent_with, AgentCommand, AgentHandle, AgentOptions};
 pub use env::{
-    fs, AgentCtx, AgentEnv, ChannelListing, DelegateOutput, DelegateRequest, DirEntry, ExecOutput, ExecRequest, FinishedMerge,
+    fs, AgentCtx, AgentEnv, ChannelListing, CoordinatorAction, DelegateOutput, DelegateRequest, DirEntry, ExecOutput, ExecRequest, FinishedMerge,
 };
 pub use tools::{
-    agent_tool_defs, invoke_tool, render_memory_record, render_memory_results, tool_defs, truncate as truncate_tool_output,
+    agent_tool_defs, agent_tool_defs_for, invoke_tool, COORDINATOR_TOOLS, render_memory_record, render_memory_results, tool_defs, truncate as truncate_tool_output,
     ALL_TOOLS, EXTERNAL_TOOLS, MAX_TOOL_OUTPUT, MEMORY_TOOLS,
 };

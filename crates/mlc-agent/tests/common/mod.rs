@@ -32,6 +32,8 @@ pub struct FakeEnv {
     pub category: CategoryId,
     /// `release_task` calls (agent state at the time of the call).
     pub released: Mutex<Vec<AgentId>>,
+    /// `process_released` calls (idle release of an external backend process).
+    pub processes_released: Mutex<Vec<AgentId>>,
     /// What `delegates()` reports (default: none).
     pub delegate_clis: Mutex<Vec<String>>,
     /// `delegate` calls.
@@ -116,6 +118,7 @@ pub fn harness() -> Harness {
         saved_session: Mutex::new(None),
         category,
         released: Mutex::new(vec![]),
+        processes_released: Mutex::new(vec![]),
         delegate_clis: Mutex::new(vec![]),
         delegated: Mutex::new(vec![]),
     });
@@ -272,6 +275,8 @@ impl AgentEnv for FakeEnv {
         self.released.lock().push(ctx.agent);
         Ok(())
     }
+
+    async fn process_released(&self, ctx: &AgentCtx) { self.processes_released.lock().push(ctx.agent); }
 
     fn delegates(&self) -> Vec<String> { self.delegate_clis.lock().clone() }
 

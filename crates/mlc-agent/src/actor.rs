@@ -7,12 +7,14 @@ use crate::tools::PermissionUi;
 use crate::writer::{CancelToken, MessageWriter};
 use futures::future::BoxFuture;
 use mlc_llm::Backend;
+use mlc_protocol::mention::{handle, Delivery, MentionRole, MentionedBy};
 use mlc_protocol::{
-    AgentId, AgentInfo, AgentState, Author, Event, Message, MessageId, MessageStatus, Part, PermissionMode,
-    PermissionRequest,
+    AgentId, AgentInfo, AgentState, Author, Event, MessageId, Part, PermissionMode,
+    PermissionRequest, Room,
 };
 use parking_lot::Mutex;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, watch};
@@ -25,6 +27,12 @@ pub enum AgentCommand {
     /// is the id of that persisted message (used to avoid loading it twice
     /// from history), `author` who wrote it (human, or another agent).
     UserMessage { text: String, author: Author, message: Option<MessageId> },
+    /// A posted message routed to this agent (a mention, the routing rule,
+    /// "Bring online", a hand-off by the Chordinator): the text with its
+    /// mention tokens taken out plus the structured `mentioned_by` (who, where,
+    /// why, which memory records matter). `room_label` names the message's
+    /// room (`#general`) for when it is not the agent's own room.
+    Deliver { delivery: Delivery, room_label: Option<String> },
     /// Cancel the running turn (queued messages stay queued).
     Cancel,
     /// Cancel the running turn, shut the backend down and end the actor.
@@ -50,19 +58,17 @@ pub struct AgentOptions {
     pub history_limit: u32,
     /// External (Claude Code) agents: stop the backend process after this long
     /// without a turn; the backend session id is kept and the next message
-    /// transparently starts a new process with `--resume`. `None` = never.
-    /// Default 10 minutes.
+    /// transparently starts a new process with `--resume`. The agent stays
+    /// online. `None` = never. Default 10 minutes
+    /// (`mlc_protocol::lifecycle::IDLE_RELEASE_MS`, owner decision 1).
     pub idle_stop: Option<Duration>,
-    /// Hook for future long-lived (24/7) agents. `false` (default): the agent
-    /// is task-scoped — it is told so, gets `finish_task`, and calling it ends
-    /// the actor. `true`: no `finish_task` is offered (if an external agent
-    /// calls it anyway, its work is committed and its summary posted, but it
-    /// stays alive and idle).
-    pub persistent: bool,
 }
 
 /// Default [`AgentOptions::idle_stop`].
-pub(crate) const DEFAULT_IDLE_STOP: Duration = Duration::from_secs(10 * 60);
+pub(crate) const DEFAULT_IDLE_STOP: Duration = Duration::from_millis(mlc_protocol::lifecycle::IDLE_RELEASE_MS);
+
+/// Longest [`AgentHandle::current_task`] (characters).
+const TASK_LABEL_MAX: usize = 120;
 
 impl Default for AgentOptions {
     fn default() -> Self {
@@ -74,7 +80,6 @@ impl Default for AgentOptions {
             auto_commit: true,
             history_limit: 200,
             idle_stop: Some(DEFAULT_IDLE_STOP),
-            persistent: false,
         }
     }
 }
@@ -83,8 +88,21 @@ pub(crate) struct Shared {
     pub info: Mutex<AgentInfo>,
     pub current: Mutex<Option<MessageId>>,
     /// Summary of a successful `finish_task` in the current turn; the actor
-    /// finishes the agent once the turn is over.
+    /// posts it and releases the task's resources once the turn is over.
     pub finish: Mutex<Option<String>>,
+    /// First line of the message the running turn answers.
+    pub task: Mutex<Option<String>>,
+    /// Id of the message the running turn answers (`None` when idle).
+    pub input: Mutex<Option<MessageId>>,
+    /// Turns started so far (identifies the running turn).
+    pub turns: AtomicU64,
+    /// When the agent last started or ended a turn (ms since the epoch).
+    pub last_active_ms: AtomicU64,
+    /// The backend holds a process (external) or its conversation in memory
+    /// (chat loop); false once an idle external process was released.
+    pub resident: AtomicBool,
+    /// Inputs sent to the mailbox that no turn has taken yet.
+    pub pending: AtomicUsize,
 }
 
 /// Cloneable handle to a running agent actor.
@@ -110,7 +128,20 @@ impl AgentHandle {
     /// (to route `Request::CancelMessage`).
     pub fn current_message(&self) -> Option<MessageId> { *self.shared.current.lock() }
     /// Send a raw command. Returns false if the actor has exited.
-    pub fn send(&self, cmd: AgentCommand) -> bool { self.tx.send(cmd).is_ok() }
+    pub fn send(&self, cmd: AgentCommand) -> bool {
+        let input = matches!(cmd, AgentCommand::UserMessage { .. } | AgentCommand::Deliver { .. });
+        if input {
+            self.shared.pending.fetch_add(1, Ordering::SeqCst);
+        }
+        let ok = self.tx.send(cmd).is_ok();
+        if input && !ok {
+            take_pending(&self.shared);
+        }
+        ok
+    }
+    /// A message is waiting for this agent (in its mailbox or queue): it is
+    /// about to be busy, even while its state still reads idle.
+    pub fn has_pending_input(&self) -> bool { self.shared.pending.load(Ordering::SeqCst) > 0 }
     /// Forward a human message.
     pub fn user_message(&self, text: impl Into<String>) -> bool {
         self.send(AgentCommand::UserMessage { text: text.into(), author: Author::Human, message: None })
@@ -118,6 +149,21 @@ impl AgentHandle {
     pub fn cancel(&self) -> bool { self.send(AgentCommand::Cancel) }
     pub fn set_mode(&self, mode: PermissionMode) -> bool { self.send(AgentCommand::SetMode(mode)) }
     pub fn is_alive(&self) -> bool { !*self.done.borrow() && !self.tx.is_closed() }
+    /// First line of the message the running turn answers (`None` when idle).
+    pub fn current_task(&self) -> Option<String> { self.shared.task.lock().clone() }
+    /// Id of the posted message the running turn answers (`None` when idle,
+    /// or when the turn came from text without a message).
+    pub fn current_input(&self) -> Option<MessageId> { *self.shared.input.lock() }
+    /// Number of turns started so far: tells one turn from the next (the
+    /// daemon checks the Chordinator searched memory in the turn it hands work over).
+    pub fn turn(&self) -> u64 { self.shared.turns.load(Ordering::SeqCst) }
+    /// When the agent last started or ended a turn (ms since the epoch; its
+    /// spawn time before the first turn).
+    pub fn last_active_ms(&self) -> mlc_protocol::Millis { self.shared.last_active_ms.load(Ordering::Relaxed) }
+    /// Its backend is resident: a chat-loop agent while its actor runs, an
+    /// external agent while its backend process runs (released after
+    /// [`AgentOptions::idle_stop`], resumed by the next message).
+    pub fn is_resident(&self) -> bool { self.is_alive() && self.shared.resident.load(Ordering::Relaxed) }
     /// Stop the agent and wait until its actor has exited.
     pub async fn stop(&self) {
         let _ = self.tx.send(AgentCommand::Stop);
@@ -140,7 +186,20 @@ pub fn spawn_agent_with(mut info: AgentInfo, backend: Backend, env: Arc<dyn Agen
     let (tx, rx) = mpsc::unbounded_channel();
     let (done_tx, done_rx) = watch::channel(false);
     info.state = AgentState::Idle;
-    let shared = Arc::new(Shared { info: Mutex::new(info.clone()), current: Mutex::new(None), finish: Mutex::new(None) });
+    // A chat-loop agent keeps its conversation in the actor; an external one
+    // starts its process lazily, on the first message.
+    let resident = matches!(backend, Backend::Chat(_));
+    let shared = Arc::new(Shared {
+        info: Mutex::new(info.clone()),
+        current: Mutex::new(None),
+        finish: Mutex::new(None),
+        task: Mutex::new(None),
+        input: Mutex::new(None),
+        turns: AtomicU64::new(0),
+        last_active_ms: AtomicU64::new(mlc_protocol::now_ms()),
+        resident: AtomicBool::new(resident),
+        pending: AtomicUsize::new(0),
+    });
     let kind = match backend {
         Backend::Chat(b) => Kind::Chat(ChatState::new(b)),
         Backend::Agent(b) => Kind::External(ExternalState::new(b)),
@@ -155,6 +214,65 @@ pub(crate) struct UserInput {
     pub text: String,
     pub author: Author,
     pub message: Option<MessageId>,
+    /// Why it reached this agent (a routed message); `None` for plain input.
+    pub mentioned_by: Option<MentionedBy>,
+    /// Name of `mentioned_by.room` (`#general`), when known.
+    pub room_label: Option<String>,
+}
+
+impl UserInput {
+    pub fn plain(text: String, author: Author, message: Option<MessageId>) -> Self {
+        Self { text, author, message, mentioned_by: None, room_label: None }
+    }
+
+    /// What the model sees for this input. Plain text for a person writing in
+    /// the agent's own room; otherwise a one-paragraph header with the
+    /// structured `mentioned_by` (who, where, why, memory ids) above the text.
+    pub fn turn_text(&self, me: AgentId, own_room: Room) -> String {
+        let base = match self.author {
+            Author::Human => self.text.clone(),
+            Author::Agent(id) => format!("[Message from agent {id}]\n{}", self.text),
+            Author::System => format!("[System notice]\n{}", self.text),
+        };
+        let Some(mb) = &self.mentioned_by else { return base };
+        let others: Vec<String> = mb.mentioned.iter().filter(|a| a.id != me).map(|a| format!("@{}", handle(&a.name))).collect();
+        let elsewhere = mb.room != own_room;
+        let routine = matches!(mb.role, MentionRole::Addressed | MentionRole::Routed);
+        if !elsewhere && routine && others.is_empty() && mb.memory.is_empty() {
+            return base;
+        }
+        let from = match mb.author {
+            Author::Human => "The person".to_string(),
+            Author::Agent(id) => format!("Agent {id}"),
+            Author::System => "Malachite".to_string(),
+        };
+        let label = self.room_label.clone().unwrap_or_else(|| "another room".into());
+        let at = if elsewhere { format!(" in {label}") } else { String::new() };
+        let id = mb.message;
+        let mut head = vec![match &mb.role {
+            MentionRole::Addressed => format!("{from} mentioned you{at} (message {id:?})."),
+            MentionRole::Routed => format!("{from} wrote this{at} without naming an agent; the routing rule sent it to you (message {id:?})."),
+            MentionRole::Coordinator => format!(
+                "{from} mentioned you together with {}{at} (message {id:?}). They already have this message and do the work: coordinate only, and do not hand it to them again.",
+                if others.is_empty() { "other agents".to_string() } else { others.join(", ") }
+            ),
+            MentionRole::Delegated { by } => format!("Handed over to you by agent {by} (message {id:?})."),
+        }];
+        if !others.is_empty() && mb.role != MentionRole::Coordinator {
+            head.push(format!("Also mentioned: {}.", others.join(", ")));
+        }
+        if !mb.memory.is_empty() {
+            let ids: Vec<String> = mb.memory.iter().map(|m| format!("{m:?}")).collect();
+            head.push(format!(
+                "Relevant memory: {} (read them with memory_get before you start; don't re-derive what they settle).",
+                ids.join(", ")
+            ));
+        }
+        if elsewhere {
+            head.push(format!("Your reply appears in your own room; if they expect an answer in {label}, post a short one there with post_message."));
+        }
+        format!("[{}]\n{}", head.join(" "), self.text)
+    }
 }
 
 pub(crate) enum Kind {
@@ -203,41 +321,45 @@ impl Runner {
         }
     }
 
-    /// `finish_task` succeeded during the last turn: commit already happened
-    /// in the tool. Release the backend, mark the agent `Finished`, post the
-    /// summary to its room and let the daemon release the rest
-    /// ([`AgentEnv::release_task`]). Returns false for persistent agents,
-    /// which stay alive.
-    async fn finish_task(&mut self, summary: String) -> bool {
+    /// `finish_task` succeeded during the last turn (its commit already
+    /// happened in the tool): post the summary to the agent's room and let
+    /// the daemon release the task's resources ([`AgentEnv::release_task`]:
+    /// build dir, sandbox tmp). The agent stays online and idle: its backend
+    /// session, working copy and branch stay, and the next message is a new
+    /// task.
+    async fn finish_task(&mut self, summary: String) {
         let ctx = self.core.ctx();
-        let persistent = self.core.opts.persistent;
-        if !persistent {
-            self.shutdown().await;
-            self.core.set_state(AgentState::Finished { summary: summary.clone() });
-        }
-        let text = if persistent { summary.clone() } else { format!("**Task finished.** {summary}") };
+        let text = format!("**Task finished.** {summary}");
         if let Err(e) = self.core.env.post_message(&ctx, ctx.room, &text).await {
             tracing::warn!("agent {}: posting the finish summary failed: {e:#}", ctx.agent);
-        }
-        if persistent {
-            return false;
         }
         if let Err(e) = self.core.env.release_task(&ctx).await {
             tracing::warn!("agent {}: release_task failed: {e:#}", ctx.agent);
         }
-        tracing::info!("agent {} finished its task", ctx.agent);
-        true
+        tracing::info!("agent {} finished its task; it stays online", ctx.agent);
+    }
+
+    /// Is the backend resident (see [`AgentHandle::is_resident`])?
+    fn is_resident(&self) -> bool {
+        match &self.kind {
+            Kind::Chat(_) => true,
+            Kind::External(st) => st.has_session(),
+        }
     }
 
     /// Does this agent hold a backend process that idles?
     fn has_idle_process(&self) -> bool { matches!(&self.kind, Kind::External(st) if st.has_session()) }
 
-    /// Idle reaping: stop the backend process, keep its session for `--resume`.
+    /// Idle release: stop the backend process, keep its session for
+    /// `--resume`, and let the env end whatever the process left behind.
     async fn idle_stop(&mut self) {
         if let Kind::External(st) = &mut self.kind
             && st.suspend().await
         {
-            tracing::info!("agent {} idle: backend process stopped (resumes on the next message)", self.core.shared.info.lock().id);
+            self.core.shared.resident.store(false, Ordering::Relaxed);
+            let ctx = self.core.ctx();
+            self.core.env.process_released(&ctx).await;
+            tracing::info!("agent {} idle: backend process stopped (resumes on the next message)", ctx.agent);
         }
     }
 }
@@ -282,6 +404,55 @@ impl PermissionUi for ActorUi<'_> {
     }
 }
 
+/// One input fewer is waiting.
+fn take_pending(shared: &Shared) {
+    let _ = shared.pending.try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+}
+
+/// Apply one mailbox command; true when the actor must stop.
+fn take_command(cmd: Option<AgentCommand>, queue: &mut VecDeque<UserInput>, token: Option<&CancelToken>, shared: &Shared, env: &dyn AgentEnv) -> bool {
+    match cmd {
+        None | Some(AgentCommand::Stop) => {
+            if let Some(t) = token { t.cancel(); }
+            return true;
+        }
+        Some(AgentCommand::Cancel) => {
+            if let Some(t) = token { t.cancel(); }
+        }
+        Some(AgentCommand::SetMode(mode)) => {
+            let info = {
+                let mut info = shared.info.lock();
+                info.spec.permission_mode = mode;
+                info.clone()
+            };
+            env.emit(Event::AgentUpserted(info));
+        }
+        Some(AgentCommand::UserMessage { text, author, message }) => {
+            queue.push_back(UserInput::plain(text, author, message));
+        }
+        Some(AgentCommand::Deliver { delivery, room_label }) => {
+            let mb = delivery.mentioned_by;
+            let mut text = delivery.text;
+            if !delivery.attachments.is_empty() {
+                let list: Vec<String> = delivery
+                    .attachments
+                    .iter()
+                    .map(|a| format!("{} ({}, {})", a.name, a.mime, mlc_protocol::attachment::human_size(a.size)))
+                    .collect();
+                text.push_str(&format!("\n\n[Attached to this message: {}]", list.join("; ")));
+            }
+            queue.push_back(UserInput {
+                text,
+                author: mb.author,
+                message: Some(mb.message),
+                mentioned_by: Some(mb),
+                room_label,
+            });
+        }
+    }
+    false
+}
+
 async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand>, done: watch::Sender<bool>) {
     let shared = runner.core.shared.clone();
     let env = runner.core.env.clone();
@@ -290,44 +461,39 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
     let mut token: Option<CancelToken> = None;
     let mut queue: VecDeque<UserInput> = VecDeque::new();
     let mut stopping = false;
-    let mut finished = false;
     let idle_stop = runner_idle_stop(idle.as_ref());
     // When the idle backend process is stopped (set while nothing runs).
     let mut idle_deadline: Option<tokio::time::Instant> = None;
 
     loop {
         if running.is_none() {
+            // Read what is already in the mailbox before starting a turn: a
+            // Stop sent after an input must not start that input's turn.
+            while !stopping {
+                let Ok(cmd) = rx.try_recv() else { break };
+                stopping = take_command(Some(cmd), &mut queue, token.as_ref(), &shared, &*env);
+            }
             if stopping { break; }
             if let Some(input) = queue.pop_front() {
+                take_pending(&shared);
                 let r = idle.take().expect("runner is idle");
                 let tok = CancelToken::new();
                 let queued: Vec<MessageId> = queue.iter().filter_map(|q| q.message).collect();
                 token = Some(tok.clone());
                 idle_deadline = None;
+                *shared.task.lock() = Some(task_label(&input.text));
+                *shared.input.lock() = input.message;
+                shared.turns.fetch_add(1, Ordering::SeqCst);
+                shared.last_active_ms.store(mlc_protocol::now_ms(), Ordering::Relaxed);
+                shared.resident.store(true, Ordering::Relaxed);
                 running = Some(Box::pin(r.turn(input, tok, queued)));
             }
         }
 
         tokio::select! {
-            cmd = rx.recv(), if !stopping => match cmd {
-                None | Some(AgentCommand::Stop) => {
+            cmd = rx.recv(), if !stopping => {
+                if take_command(cmd, &mut queue, token.as_ref(), &shared, &*env) {
                     stopping = true;
-                    queue.clear();
-                    if let Some(t) = &token { t.cancel(); }
-                }
-                Some(AgentCommand::Cancel) => {
-                    if let Some(t) = &token { t.cancel(); }
-                }
-                Some(AgentCommand::SetMode(mode)) => {
-                    let info = {
-                        let mut info = shared.info.lock();
-                        info.spec.permission_mode = mode;
-                        info.clone()
-                    };
-                    env.emit(Event::AgentUpserted(info));
-                }
-                Some(AgentCommand::UserMessage { text, author, message }) => {
-                    queue.push_back(UserInput { text, author, message });
                 }
             },
             r = async { running.as_mut().expect("running").await }, if running.is_some() => {
@@ -335,12 +501,13 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
                 running = None;
                 token = None;
                 let finish = shared.finish.lock().take();
-                if let Some(summary) = finish
-                    && r.finish_task(summary).await
-                {
-                    finished = true;
-                    break;
+                if let Some(summary) = finish {
+                    r.finish_task(summary).await;
                 }
+                *shared.task.lock() = None;
+                *shared.input.lock() = None;
+                shared.last_active_ms.store(mlc_protocol::now_ms(), Ordering::Relaxed);
+                shared.resident.store(r.is_resident(), Ordering::Relaxed);
                 idle_deadline = idle_stop.filter(|_| r.has_idle_process()).map(|d| tokio::time::Instant::now() + d);
                 idle = Some(r);
             }
@@ -355,41 +522,40 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
         }
     }
 
-    if finished {
-        // Anything still queued or already in the mailbox gets a notice; the
-        // actor then exits, so later sends fail (`AgentHandle::send` → false,
-        // `is_alive` → false) and the daemon answers those itself.
-        rx.close();
-        let mut unanswered = queue.len();
-        while let Ok(cmd) = rx.try_recv() {
-            if matches!(cmd, AgentCommand::UserMessage { .. }) {
-                unanswered += 1;
-            }
+    // Inputs no turn took (queued, or still in the mailbox): the env forgets
+    // they reached this agent, so they can be delivered again.
+    let mut dropped: Vec<MessageId> = queue.drain(..).filter_map(|q| q.message).collect();
+    rx.close();
+    while let Ok(cmd) = rx.try_recv() {
+        match cmd {
+            AgentCommand::UserMessage { message, .. } => dropped.extend(message),
+            AgentCommand::Deliver { delivery, .. } => dropped.push(delivery.mentioned_by.message),
+            _ => {}
         }
-        if unanswered > 0 {
-            finished_notice(&shared, &*env);
-        }
-    } else if let Some(mut r) = idle {
+    }
+    shared.pending.store(0, Ordering::SeqCst);
+    if !dropped.is_empty() {
+        let ctx = AgentCtx::from_info(&shared.info.lock());
+        env.inputs_dropped(&ctx, &dropped);
+    }
+
+    if let Some(mut r) = idle {
         r.shutdown().await;
         r.core.set_state(AgentState::Stopped);
     }
+    shared.resident.store(false, Ordering::Relaxed);
+    *shared.task.lock() = None;
     let _ = done.send(true);
 }
 
-/// System message for messages that reach an agent after `finish_task`.
-fn finished_notice(shared: &Shared, env: &dyn AgentEnv) {
-    let info = shared.info.lock().clone();
-    let text = format!(
-        "{} has finished its task and no longer takes messages. Spawn a new agent for follow-up work.",
-        info.spec.name
-    );
-    env.emit(Event::MessageCreated(Message {
-        id: MessageId::new(),
-        category: info.category,
-        room: info.room,
-        author: Author::System,
-        created_ms: mlc_protocol::now_ms(),
-        parts: vec![Part::Text { text }],
-        status: MessageStatus::Complete,
-    }));
+/// What `/agent status` shows as the current task: the first non-empty line
+/// of the message, at most [`TASK_LABEL_MAX`] characters.
+fn task_label(text: &str) -> String {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    if line.chars().count() <= TASK_LABEL_MAX {
+        return line.to_string();
+    }
+    let mut s: String = line.chars().take(TASK_LABEL_MAX - 1).collect();
+    s.push('…');
+    s
 }

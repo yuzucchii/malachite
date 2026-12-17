@@ -70,15 +70,18 @@ pub(crate) struct Core {
     pub lifecycle: tokio::sync::Mutex<()>,
     /// Per-agent code indexes of the agents' working copies (lazy, in memory).
     pub agent_indexes: Mutex<HashMap<AgentId, Arc<crate::env::AgentIndex>>>,
-    /// Agents whose task is finished (`AgentState::Finished`), with their
-    /// summary. A finished agent stays finished: later state reports (e.g.
-    /// `Stopped` when its actor exits) are rewritten, it receives no more
-    /// messages, and its released working copy is never re-materialized.
-    finished: Mutex<HashMap<AgentId, String>>,
-    /// Finished agents whose release (process, working copy, build dir) is running.
-    pub releasing: Mutex<std::collections::HashSet<AgentId>>,
+    /// When each agent last started or ended a turn: the LRU order of the
+    /// online cap (`crate::lifecycle`).
+    pub activity: crate::lifecycle::Activity,
     /// Memory: per-agent-session dedupe (docs/specs/memory-retrieval.md).
     pub memory: crate::memory::MemoryState,
+    // ── C2: mentions + Chordinator (crate::routing, crate::chordinator) ──
+    /// Which agents each recent message reached (each at most once).
+    pub dispatched: crate::routing::Dispatched,
+    /// Turn in which each agent last called `memory_search`.
+    pub searched: Mutex<HashMap<AgentId, u64>>,
+    /// Serializes creating/bringing back `@chordinator`s.
+    pub provisioning: tokio::sync::Mutex<()>,
 }
 
 /// Agent → agent forwards allowed per pair within [`FORWARD_WINDOW`].
@@ -124,9 +127,11 @@ impl Core {
             forwards: Mutex::new(HashMap::new()),
             lifecycle: tokio::sync::Mutex::new(()),
             agent_indexes: Mutex::new(HashMap::new()),
-            finished: Mutex::new(HashMap::new()),
-            releasing: Mutex::new(Default::default()),
+            activity: Default::default(),
             memory: Default::default(),
+            dispatched: Default::default(),
+            searched: Mutex::new(HashMap::new()),
+            provisioning: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -141,10 +146,7 @@ impl Core {
     ///
     /// Reasoning is broadcast live but never kept: the stored (and in-memory
     /// live) copy of a message carries no reasoning text (see [`scrub_reasoning`]).
-    pub fn publish(&self, mut ev: Event) {
-        if let Event::AgentUpserted(info) = &mut ev {
-            self.keep_finished(info);
-        }
+    pub fn publish(&self, ev: Event) {
         let mut follow_up = None;
         match &ev {
             Event::MessageCreated(m) => {
@@ -206,12 +208,13 @@ impl Core {
                 }
             }
             Event::AgentUpserted(info) => {
-                // While shutting down, states are not persisted (agents come
-                // back on the next start), except a finished task.
-                if (!self.is_shutting_down() || matches!(info.state, AgentState::Finished { .. }))
-                    && let Err(e) = self.store.upsert_agent(info)
-                {
-                    tracing::debug!("persist agent {:?}: {e}", info.id);
+                // While shutting down, states are not persisted: online agents
+                // come back online on the next start.
+                if !self.is_shutting_down() {
+                    if let Err(e) = self.store.upsert_agent(info) {
+                        tracing::debug!("persist agent {:?}: {e}", info.id);
+                    }
+                    self.activity.observe(&self.store, info);
                 }
             }
             _ => {}
@@ -257,30 +260,6 @@ impl Core {
 
     /// Current in-memory version of a streaming message.
     pub fn live_message(&self, id: MessageId) -> Option<Message> { self.live.lock().get(&id).map(|l| l.msg.clone()) }
-
-    // ───────────────────────────── finished tasks ─────────────────────────────
-
-    /// Has this agent finished its task (`finish_task`)?
-    pub fn is_finished(&self, id: AgentId) -> bool { self.finished.lock().contains_key(&id) }
-
-    /// Remember a finished agent (its summary), e.g. when restored from the store.
-    pub fn mark_finished(&self, id: AgentId, summary: String) { self.finished.lock().insert(id, summary); }
-
-    /// A finished task stays finished: record `Finished` reports and rewrite
-    /// any later state of a finished agent back to `Finished`.
-    fn keep_finished(&self, info: &mut AgentInfo) {
-        let mut finished = self.finished.lock();
-        match &info.state {
-            AgentState::Finished { summary } => {
-                finished.insert(info.id, summary.clone());
-            }
-            _ => {
-                if let Some(summary) = finished.get(&info.id) {
-                    info.state = AgentState::Finished { summary: summary.clone() };
-                }
-            }
-        }
-    }
 
     // ───────────────────────────── lookups ─────────────────────────────
 
@@ -345,11 +324,18 @@ impl Core {
         Ok(out)
     }
 
-    /// Live agents living in `room` (a finished agent receives nothing more).
+    /// Online agents living in `room` (busy or idle). An agent in error
+    /// receives nothing until `/agent on` retries it.
     pub fn live_agents_in_room(&self, room: Room) -> Vec<Arc<AgentRt>> {
-        let agents: Vec<Arc<AgentRt>> =
-            self.agents.read().values().filter(|rt| rt.handle.is_alive() && rt.handle.info().room == room).cloned().collect();
-        agents.into_iter().filter(|rt| !self.is_finished(rt.handle.id())).collect()
+        self.agents
+            .read()
+            .values()
+            .filter(|rt| rt.handle.is_alive() && {
+                let info = rt.handle.info();
+                info.room == room && info.state.lifecycle().is_online()
+            })
+            .cloned()
+            .collect()
     }
 
     pub fn backend(&self, provider: &ProviderId) -> Option<Backend> { self.backends.read().get(provider).cloned() }

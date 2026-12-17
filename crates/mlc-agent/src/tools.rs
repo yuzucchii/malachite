@@ -37,6 +37,11 @@ pub const EXTERNAL_TOOLS: &[&str] = &[
 /// Merge-decision tools (`docs/VCS_FINGERPRINT_PLAN.md` §6).
 mod merge;
 
+/// The Chordinator's tools (docs/specs/agentic-ui.md, Part 2).
+mod coordinator;
+pub use coordinator::COORDINATOR_TOOLS;
+use coordinator::COORDINATOR_OFFERED;
+
 /// The name Claude Code gives `finish_task` (MCP server `malachite`).
 pub(crate) const EXTERNAL_FINISH_TASK: &str = "mcp__malachite__finish_task";
 
@@ -151,7 +156,7 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
                 "note": {"type": "string", "description": "One or two lines for the human: what changed and how you tested it."}
             }), &["binary"])),
         def("finish_task",
-            "Call this once your task is done: it commits any uncommitted work (using the summary as the commit message), posts the summary to your room and ends you. Your process, workspace and build dir are released; your branch and history stay. Do not call it while you are waiting for an answer from the human.",
+            "Call this once your current task is done: it commits any uncommitted work (using the summary as the commit message), posts the summary to your room and frees the task's build dir and temp files. You stay online for the next request; your workspace, branch and conversation stay. Do not call it while you are waiting for an answer from the human.",
             obj(json!({
                 "summary": {"type": "string", "description": "What you did, how you verified it, and anything left to do (a few lines of markdown)."}
             }), &["summary"])),
@@ -200,12 +205,10 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
 
 /// [`tool_defs`] for one agent: `delegate` is only listed when the env has
 /// subscription CLIs ([`AgentEnv::delegates`]), and then names them.
-/// `persistent` agents (not task-scoped) do not get `finish_task`.
-pub fn agent_tool_defs(env: &dyn AgentEnv, for_external: bool, persistent: bool) -> Vec<ToolDef> {
+pub fn agent_tool_defs(env: &dyn AgentEnv, for_external: bool) -> Vec<ToolDef> {
     let clis = env.delegates();
     tool_defs(for_external)
         .into_iter()
-        .filter(|d| !(persistent && d.name == "finish_task"))
         .filter(|d| env.has_memory() || !MEMORY_TOOLS.contains(&d.name.as_str()))
         .filter_map(|mut d| {
             if d.name != "delegate" {
@@ -219,6 +222,23 @@ pub fn agent_tool_defs(env: &dyn AgentEnv, for_external: bool, persistent: bool)
             Some(d)
         })
         .collect()
+}
+
+/// The tools one agent is offered: [`agent_tool_defs`] for workers; for the
+/// built-in Chordinator ([`crate::prompt::is_coordinator`]) its coordination
+/// tools plus rooms and memory, and no worker tools (same set for the chat
+/// loop and over MCP).
+pub fn agent_tool_defs_for(env: &dyn AgentEnv, ctx: &AgentCtx, for_external: bool) -> Vec<ToolDef> {
+    if !crate::prompt::is_coordinator(ctx) {
+        return agent_tool_defs(env, for_external);
+    }
+    let mut defs: Vec<ToolDef> = tool_defs(false)
+        .into_iter()
+        .filter(|d| COORDINATOR_OFFERED.contains(&d.name.as_str()))
+        .filter(|d| env.has_memory() || !MEMORY_TOOLS.contains(&d.name.as_str()))
+        .collect();
+    defs.extend(coordinator::defs());
+    defs
 }
 
 /// Hooks so the agent actor can show permission prompts inside its message.
@@ -284,6 +304,13 @@ pub(crate) async fn run_tool(
     ui: Option<&mut dyn PermissionUi>,
 ) -> ToolRun {
     let input = if input.is_null() { json!({}) } else { input };
+    let coordinator = crate::prompt::is_coordinator(ctx);
+    if coordinator && !COORDINATOR_OFFERED.contains(&name) {
+        return err(format!("`{name}` is a worker tool: @chordinator coordinates. Hand the work to an agent with assign_task."));
+    }
+    if !coordinator && COORDINATOR_TOOLS.contains(&name) {
+        return err(format!("`{name}` is only available to @chordinator"));
+    }
     let r = match name {
         "read_file" => read_file(env, ctx, &input).await,
         "write_file" => write_file(env, ctx, &input, ui).await,
@@ -307,6 +334,7 @@ pub(crate) async fn run_tool(
         "memory_search" => memory_search(env, ctx, &input).await,
         "memory_get" => memory_get(env, ctx, &input).await,
         "memory_write" => memory_write(env, ctx, &input).await,
+        other if COORDINATOR_TOOLS.contains(&other) => coordinator::run(env, ctx, other, &input, ui).await,
         other if merge::MERGE_TOOLS.contains(&other) => match merge::run(env, ctx, other, &input).await {
             Some(r) => r,
             None => Err(format!("unknown tool `{other}`")),
@@ -667,9 +695,9 @@ fn state_word(s: &mlc_protocol::AgentState) -> &'static str {
         Thinking => "thinking",
         RunningTool { .. } => "working",
         AwaitingPermission { .. } => "waiting for approval",
-        Stopped => "stopped",
+        Stopped => "offline",
         Failed { .. } => "failed",
-        Finished { .. } => "finished",
+        Finished { .. } => "offline",
     }
 }
 
@@ -906,7 +934,7 @@ async fn finish_task(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResu
         None => "Nothing to commit.".to_string(),
     };
     let mut run = ok(format!(
-        "{committed} Task finished: the summary is posted to your room and you will be shut down after this turn. Do not call any more tools; end your turn now."
+        "{committed} Task finished: the summary is posted to your room and the task's build dir and temp files are freed after this turn. You stay online for the next request. Do not call any more tools; end your turn now."
     ));
     run.commit = cs;
     run.finish = Some(summary.to_string());

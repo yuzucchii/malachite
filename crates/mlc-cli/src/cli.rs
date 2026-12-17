@@ -186,6 +186,12 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: crate::memory::MemoryCmd,
     },
+    // C3 schedules (docs/specs/agentic-ui.md Part 4).
+    /// Run shell commands on a timetable and post what they print to a channel or agent.
+    Schedule {
+        #[command(subcommand)]
+        cmd: crate::schedule::ScheduleCmd,
+    },
     /// MCP stdio server for a Claude Code agent (spawned by `claude` for mlcd). Ends on
     /// stdin EOF, when its parent process exits, or when the mlcd connection closes.
     Mcp {
@@ -389,8 +395,23 @@ pub enum AgentCmd {
         #[arg(short, long)]
         all: bool,
     },
-    /// Stop an agent (by @name or id).
+    /// Take an agent offline (by @name or id), even when busy; same as
+    /// `agent off --confirm`.
     Stop { agent: String },
+    // ── persistent agents (docs/specs/agentic-ui.md, Part 1) ──
+    /// Bring an agent online (start it if offline, retry it after an error).
+    /// Beyond the online limit (setting agents.max_online) the least recently
+    /// active idle agent is turned off.
+    On { agent: String },
+    /// Take an agent offline; its work, branch and history stay.
+    Off {
+        agent: String,
+        /// Also when it is busy (its current turn is cancelled).
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Every agent (of one project, or all) with its state and current task.
+    Status { project: Option<String> },
     /// Change an agent's permission mode.
     Mode {
         agent: String,

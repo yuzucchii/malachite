@@ -32,9 +32,13 @@ tracing-subscriber.workspace = true
 anyhow.workspace = true
 parking_lot.workspace = true
 clap.workspace = true
+toml.workspace = true
+blake3.workspace = true
 
 [dev-dependencies]
 mlc-client.workspace = true
+# In-process sub-zero for the schedule tests (tests/schedules*.rs) only.
+mlc-subzero.workspace = true
 tempfile.workspace = true
 
 [[bin]]

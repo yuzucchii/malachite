@@ -1,5 +1,6 @@
-//! Resource discipline in the agent runtime: task-scoped agents
-//! (`finish_task`), reasoning that is never kept, and `delegate`.
+//! Resource discipline in the agent runtime: persistent agents whose
+//! `finish_task` closes one task (they stay online-idle), reasoning that is
+//! never kept, and `delegate`.
 
 mod common;
 
@@ -20,10 +21,6 @@ fn tool_call(id: &str, name: &str, args: serde_json::Value) -> ChatEvent {
 fn text(t: &str) -> ChatEvent { ChatEvent::TextDelta { text: t.into() } }
 fn done(stop: StopReason) -> ChatEvent { ChatEvent::Done { stop } }
 
-async fn wait_exit(agent: &AgentHandle) {
-    tokio::time::timeout(Duration::from_secs(5), agent.wait()).await.expect("actor exits after finish_task");
-}
-
 fn states(env: &FakeEnv) -> Vec<AgentState> {
     env.events.lock().iter().filter_map(|e| match e { Event::AgentUpserted(a) => Some(a.state.clone()), _ => None }).collect()
 }
@@ -35,21 +32,33 @@ fn agent_messages(env: &FakeEnv) -> Vec<Message> {
 
 // ───────────────────────────── finish_task ───────────────────────────────────
 
+/// Wait until `f` holds (the actor finishes a task after its turn's `MessageFinished`).
+async fn eventually(what: &str, mut f: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !f() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting until {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 #[tokio::test]
-async fn finish_task_commits_finishes_releases_and_stops() {
+async fn finish_task_commits_posts_releases_and_stays_online() {
     let mut h = harness();
     h.env.put_file("src/new.rs", "fn new() {}\n");
     let summary = "Added src/new.rs with fn new().\n\nVerified with cargo check.";
-    let chat = Arc::new(ScriptedChat::new(vec![vec![
-        text("Done, finishing."),
-        tool_call("c1", "finish_task", json!({"summary": summary})),
-        tool_call("c2", "bash", json!({"command": "echo after"})),
-        done(StopReason::ToolUse),
-    ]]));
+    let chat = Arc::new(ScriptedChat::new(vec![
+        vec![
+            text("Done, finishing."),
+            tool_call("c1", "finish_task", json!({"summary": summary})),
+            tool_call("c2", "bash", json!({"command": "echo after"})),
+            done(StopReason::ToolUse),
+        ],
+        vec![text("Next task done."), done(StopReason::EndTurn)],
+    ]));
     let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
     agent.user_message("add new.rs");
     assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
-    wait_exit(&agent).await;
+    eventually("the task's resources are released", || !h.env.released.lock().is_empty()).await;
 
     // Committed with the summary, nothing ran after finish_task, no further model request.
     let commits = h.env.commits.lock().clone();
@@ -59,43 +68,74 @@ async fn finish_task_commits_finishes_releases_and_stops() {
     assert_eq!(chat.requests.lock().unwrap().len(), 1);
     let turn = agent_messages(&h.env).into_iter().find(|m| m.author == Author::Agent(h.info.id)).unwrap();
     assert!(turn.parts.iter().any(|p| matches!(p, Part::Commit { files_changed: 1, .. })));
-    assert!(turn.parts.iter().any(|p| matches!(p, Part::ToolResult { call_id, output, is_error: false } if call_id == "c1" && output.contains("Task finished"))));
+    assert!(turn.parts.iter().any(|p| matches!(p, Part::ToolResult { call_id, output, is_error: false } if call_id == "c1" && output.contains("Task finished") && output.contains("stay online"))));
     assert!(turn.parts.iter().any(|p| matches!(p, Part::ToolResult { call_id, is_error: true, .. } if call_id == "c2")));
 
-    // Finished (never Stopped), summary posted to its room, released once, actor gone.
+    // Online-idle (never Finished, never Stopped), summary posted, released once, actor alive.
     let st = states(&h.env);
-    assert_eq!(st.last(), Some(&AgentState::Finished { summary: summary.into() }), "{st:?}");
-    assert!(!st.contains(&AgentState::Stopped));
-    assert_eq!(agent.info().state, AgentState::Finished { summary: summary.into() });
+    assert_eq!(st.last(), Some(&AgentState::Idle), "{st:?}");
+    assert!(!st.iter().any(|s| matches!(s, AgentState::Finished { .. } | AgentState::Stopped)), "{st:?}");
+    assert_eq!(st.last().unwrap().lifecycle(), mlc_protocol::lifecycle::Lifecycle::OnlineIdle);
     let posted = h.env.messages.lock().clone();
-    assert!(posted.iter().any(|m| m.room == h.info.room && m.text().contains(summary)), "{posted:?}");
+    assert!(posted.iter().any(|m| m.room == h.info.room && m.text().contains("Task finished") && m.text().contains(summary)), "{posted:?}");
     assert_eq!(*h.env.released.lock(), vec![h.info.id]);
-    assert!(!agent.is_alive());
-    assert!(!agent.user_message("one more thing"), "a finished agent takes no messages");
-    agent.stop().await; // no-op, returns at once
+    assert!(agent.is_alive() && agent.is_resident());
+    assert_eq!(agent.current_task(), None);
+
+    // The next message is a new task for the same agent (same conversation).
+    assert!(agent.user_message("now the next thing"));
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    let reqs = chat.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[1].turns.iter().any(|t| t.content.iter().any(|c| matches!(c, Content::Text { text } if text.contains("add new.rs")))), "conversation kept");
+    assert_eq!(h.env.released.lock().len(), 1, "no finish_task, nothing released");
+    agent.stop().await;
+    assert_eq!(states(&h.env).last(), Some(&AgentState::Stopped));
 }
 
 #[tokio::test]
-async fn finish_task_with_nothing_to_commit_and_queued_messages_get_a_notice() {
+async fn messages_queued_behind_finish_task_are_answered() {
     let mut h = harness();
     let chat = Arc::new(
-        ScriptedChat::new(vec![vec![tool_call("c1", "finish_task", json!({"summary": "Answered the question."})), done(StopReason::ToolUse)]])
-            .with_delay(Duration::from_millis(20)),
+        ScriptedChat::new(vec![
+            vec![tool_call("c1", "finish_task", json!({"summary": "Answered the question."})), done(StopReason::ToolUse)],
+            vec![text("6"), done(StopReason::EndTurn)],
+        ])
+        .with_delay(Duration::from_millis(20)),
     );
     let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
     agent.user_message("what is 2+2?");
     agent.user_message("and 3+3?"); // queued behind the first turn
     assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
-    wait_exit(&agent).await;
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
 
     assert!(h.env.commits.lock().is_empty());
     let msgs = agent_messages(&h.env);
     assert!(msgs.iter().any(|m| m.parts.iter().any(|p| matches!(p, Part::ToolResult { output, .. } if output.contains("Nothing to commit")))));
-    let notice = msgs.iter().find(|m| m.author == Author::System).expect("system notice for the queued message");
-    assert_eq!(notice.room, h.info.room);
-    assert!(notice.text().contains("finished its task") && notice.text().contains("new agent"), "{}", notice.text());
-    assert_eq!(chat.requests.lock().unwrap().len(), 1, "the queued message never reached the model");
+    assert!(msgs.iter().all(|m| m.author != Author::System), "no notice: the agent is still online");
+    assert_eq!(chat.requests.lock().unwrap().len(), 2, "the queued message reached the model");
     assert_eq!(h.env.released.lock().len(), 1);
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn current_task_and_activity_are_reported() {
+    let mut h = harness();
+    let chat = Arc::new(ScriptedChat::echo().with_delay(Duration::from_millis(150)));
+    let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
+    let spawned = agent.last_active_ms();
+    assert!(spawned > 0 && agent.current_task().is_none());
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let long = format!("\n\n  fix the pager {}\nsecond line", "x".repeat(200));
+    agent.user_message(long);
+    eventually("the turn starts", || agent.current_task().is_some()).await;
+    let task = agent.current_task().unwrap();
+    assert!(task.starts_with("fix the pager") && task.ends_with('…') && task.chars().count() == 120, "{task}");
+    assert!(agent.last_active_ms() > spawned);
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    eventually("the task clears", || agent.current_task().is_none()).await;
+    agent.stop().await;
+    assert!(!agent.is_resident());
 }
 
 #[tokio::test]
@@ -119,21 +159,10 @@ async fn finish_task_requires_a_summary() {
 }
 
 #[tokio::test]
-async fn finish_task_is_offered_to_task_scoped_agents_only() {
+async fn finish_task_is_offered_and_explained() {
     assert!(tool_defs(false).iter().any(|d| d.name == "finish_task"));
     assert!(tool_defs(true).iter().any(|d| d.name == "finish_task"), "Claude Code gets it over MCP");
     assert!(EXTERNAL_TOOLS.contains(&"finish_task") && !EXTERNAL_TOOLS.contains(&"delegate"));
-
-    let mut h = harness();
-    let chat = Arc::new(ScriptedChat::echo());
-    let opts = AgentOptions { persistent: true, ..Default::default() };
-    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone(), opts);
-    agent.user_message("hi");
-    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
-    let req = chat.requests.lock().unwrap()[0].clone();
-    assert!(req.tools.iter().all(|t| t.name != "finish_task"));
-    assert!(!req.system.contains("task-scoped"));
-    agent.stop().await;
 
     let mut h = harness();
     let chat = Arc::new(ScriptedChat::echo());
@@ -142,7 +171,8 @@ async fn finish_task_is_offered_to_task_scoped_agents_only() {
     assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
     let req = chat.requests.lock().unwrap()[0].clone();
     assert!(req.tools.iter().any(|t| t.name == "finish_task"));
-    assert!(req.system.contains("task-scoped") && req.system.contains("finish_task") && req.system.contains("separate agent"));
+    assert!(!req.system.contains("task-scoped") && !req.system.contains("ends you"), "{}", req.system);
+    assert!(req.system.contains("stay online") && req.system.contains("finish_task") && req.system.contains("separate agent"));
     agent.stop().await;
 }
 
@@ -187,24 +217,50 @@ impl AgentBackend for FinishBackend {
 }
 
 #[tokio::test]
-async fn external_agent_finishes_after_its_turn() {
+async fn external_agent_finishes_its_task_and_stays_online() {
     let mut h = harness();
     let backend = Arc::new(FinishBackend { shutdowns: Default::default(), prompts: Default::default() });
     let agent = spawn_agent(h.info.clone(), Backend::Agent(backend.clone()), h.env.clone());
+    assert!(!agent.is_resident(), "the backend process starts with the first message");
     h.env.put_file("x", "data"); // written by Claude Code after the daemon-side commit
     agent.user_message("write x");
     assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
-    wait_exit(&agent).await;
+    eventually("the task's resources are released", || !h.env.released.lock().is_empty()).await;
 
     assert!(backend.prompts.lock()[0].contains("mcp__malachite__finish_task"));
-    assert_eq!(*backend.shutdowns.lock(), 1, "backend process released before release_task");
+    assert_eq!(*backend.shutdowns.lock(), 0, "the backend process stays for the next task");
+    assert!(agent.is_alive() && agent.is_resident());
     assert_eq!(h.env.commits.lock().len(), 1, "leftovers auto-committed");
-    assert_eq!(states(&h.env).last(), Some(&AgentState::Finished { summary: "Wrote x.".into() }));
+    assert_eq!(states(&h.env).last(), Some(&AgentState::Idle));
     assert_eq!(*h.env.released.lock(), vec![h.info.id]);
+    let posted = h.env.messages.lock().clone();
+    assert!(posted.iter().any(|m| m.text().contains("Task finished") && m.text().contains("Wrote x.")), "{posted:?}");
     let m = agent_messages(&h.env).into_iter().find(|m| m.author == Author::Agent(h.info.id)).unwrap();
     assert!(m.parts.iter().all(|p| !matches!(p, Part::Reasoning { .. })), "{:?}", m.parts);
     assert_eq!(m.text().trim(), "Bye");
-    assert!(!agent.is_alive());
+    agent.stop().await;
+    assert_eq!(*backend.shutdowns.lock(), 1);
+}
+
+#[tokio::test]
+async fn idle_external_agent_releases_its_process_and_stays_online() {
+    let mut h = harness();
+    let backend = Arc::new(FinishBackend { shutdowns: Default::default(), prompts: Default::default() });
+    let opts = AgentOptions { idle_stop: Some(Duration::from_millis(50)), ..Default::default() };
+    let agent = spawn_agent_with(h.info.clone(), Backend::Agent(backend.clone()), h.env.clone(), opts);
+    agent.user_message("write x");
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    eventually("the idle process is released", || !h.env.processes_released.lock().is_empty()).await;
+    assert_eq!(*backend.shutdowns.lock(), 1);
+    assert!(agent.is_alive() && !agent.is_resident(), "online, without a process");
+    assert_eq!(agent.info().state, AgentState::Idle);
+    assert_eq!(*h.env.processes_released.lock(), vec![h.info.id]);
+
+    // The next message starts the process again.
+    agent.user_message("again");
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    assert_eq!(backend.prompts.lock().len(), 2);
+    agent.stop().await;
 }
 
 // ───────────────────────────── reasoning ─────────────────────────────────────
@@ -268,17 +324,17 @@ async fn reasoning_is_streamed_but_never_kept_nor_resent() {
 async fn delegate_is_hidden_without_subscription_clis() {
     let h = harness();
     let ctx = AgentCtx::from_info(&h.info);
-    assert!(agent_tool_defs(&*h.env, false, false).iter().all(|d| d.name != "delegate"));
+    assert!(agent_tool_defs(&*h.env, false).iter().all(|d| d.name != "delegate"));
     let out = invoke_tool(&*h.env, &ctx, "delegate", json!({"task": "x"})).await;
     assert!(out.is_error && out.output.contains("not available"), "{}", out.output);
     assert!(h.env.delegated.lock().is_empty());
 
     h.env.delegate_clis.lock().push("claude".into());
-    let defs = agent_tool_defs(&*h.env, false, false);
+    let defs = agent_tool_defs(&*h.env, false);
     let d = defs.iter().find(|d| d.name == "delegate").expect("listed once a CLI is available");
     assert_eq!(d.input_schema["properties"]["cli"]["enum"], json!(["claude"]));
     assert!(d.description.contains("never use it for code search") || d.description.contains("Never use it for code search"));
-    assert!(agent_tool_defs(&*h.env, true, false).iter().all(|d| d.name != "delegate"), "not for Claude Code");
+    assert!(agent_tool_defs(&*h.env, true).iter().all(|d| d.name != "delegate"), "not for Claude Code");
 }
 
 #[tokio::test]

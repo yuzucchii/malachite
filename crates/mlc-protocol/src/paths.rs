@@ -9,11 +9,14 @@
 //! ├── auth/                  OAuth tokens (0600) when the Keychain store is not used
 //! ├── policy.toml            global command policy overrides
 //! ├── subzero.sock           sub-zero (init system) socket
-//! ├── subzero/               rules.toml, config.toml, history, state, subzero.log
+//! ├── subzero/               rules.toml, config.toml, schedules.toml, history, state, subzero.log
 //! ├── daemons/<name>.bash    user-editable daemon scripts; daemons/enabled/<name> = enabled
 //! ├── ui/builds/<id>/        versioned UI binaries (+ `current`, `previous` symlinks)
 //! ├── ui/widgets/            live KDL widgets (materialized `main` of the system category)
 //! ├── memory/                weights.toml, aliases.toml (hand-edited), aliases.proposed.toml
+//! ├── routing.toml           routing rule for messages that name no agent (hand-edited)
+//! ├── agents/chordinator.md  the Chordinator's system prompt (hand-edited)
+//! ├── attachments/<2>/<id>   attached files, content-addressed
 //! └── categories/<category-id>/
 //!     ├── vcs/               object store, op log, branches
 //!     ├── index/             code index snapshot
@@ -85,3 +88,20 @@ pub fn launch_agent_plist() -> PathBuf {
 /// Hand-edited memory config: `weights.toml` (ranking), `aliases.toml` (query
 /// term → alternate terms), and `aliases.proposed.toml` (written on request).
 pub fn memory_dir() -> PathBuf { data_dir().join("memory") }
+
+// ── agentic UI (docs/specs/agentic-ui.md; additive) ──
+
+/// Routing rule for messages that name no agent (`crate::routing`).
+pub fn routing_path() -> PathBuf { data_dir().join("routing.toml") }
+/// Hand-edited agent config files (`chordinator.md`).
+pub fn agents_config_dir() -> PathBuf { data_dir().join("agents") }
+/// The Chordinator's system prompt. Written with a default once if missing, never overwritten.
+pub fn chordinator_prompt_path() -> PathBuf { agents_config_dir().join("chordinator.md") }
+/// sub-zero's schedule store (`crate::schedule`).
+pub fn schedules_path() -> PathBuf { subzero_dir().join("schedules.toml") }
+/// Attached files, content-addressed.
+pub fn attachments_dir() -> PathBuf { data_dir().join("attachments") }
+/// `attachments/<first two hex chars>/<id>`.
+pub fn attachment_path(id: &crate::attachment::AttachmentId) -> PathBuf {
+    attachments_dir().join(&id.as_str()[..2]).join(id.as_str())
+}

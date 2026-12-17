@@ -23,6 +23,7 @@ pub mod mcp;
 pub mod memory;
 pub mod merges;
 pub mod room;
+pub mod schedule; // C3
 pub mod style;
 pub mod subzero;
 

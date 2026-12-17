@@ -45,6 +45,8 @@ pub enum PartRow {
     Permission,
     /// Token usage footer.
     Usage,
+    /// A file: image preview, highlighted text or a download link (`attachment`).
+    Attachment,
 }
 
 /// Status line after a message.
@@ -163,6 +165,7 @@ pub fn part_row(
         Part::Commit { .. } => PartRow::Commit,
         Part::Permission { .. } => PartRow::Permission,
         Part::Usage { .. } => PartRow::Usage,
+        Part::Attachment { .. } => PartRow::Attachment,
     })
 }
 
@@ -182,6 +185,7 @@ fn part_version(messages: &[Message], msg_ix: usize, part_ix: usize, row: &PartR
             }
             Part::Permission { request } => resolution_tag(&request.resolution).hash(h),
             Part::ToolResult { output, .. } => output.len().hash(h),
+            Part::Attachment { attachment } => attachment.id.hash(h),
             _ => {}
         }
         if let PartRow::ToolCall { running, .. } | PartRow::Reasoning { streaming: running } = row {

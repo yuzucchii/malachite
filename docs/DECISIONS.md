@@ -71,11 +71,13 @@ The owner was away while these were made. Each entry gives the decision and the 
     * KDL widgets are interpreted and apply live.
     * Rust UI builds are hot-swapped by sub-zero after a human click, with auto-rollback on a crash within 30 s.
     * UI customization is agentized through the system category's `#ui` channel.
-24. **Agents are task-scoped** (`finish_task`) for now. 24/7 agents are deferred.
+24. ~~**Agents are task-scoped** (`finish_task`) for now. 24/7 agents are deferred.~~ Reversed by 45 and 80:
+    agents are persistent, and `finish_task` ends a task, not the agent.
 25. **Reasoning is streamed and never kept** (not persisted, not re-sent).
 26. **CLI follow and REPL modes end after 10 minutes of silence** (`--for` overrides). The owner asked for
     "predictable, simple".
-27. **Each task gets its own cargo target dir**, deleted when the task finishes. sccache is used if installed
+27. **Each task gets its own cargo target dir**, deleted when the task finishes (`finish_task`) or the agent goes
+    offline. sccache is used if installed
     (it isn't yet: `brew install sccache` is recommended).
 28. **`delegate` tool:** sub-tasks go to whichever subscription CLIs are installed (claude now), never for code search.
 29. **VCS GC** (`docs/VCS_GC_PLAN.md`): 30 days + last 50 entries per branch, chat is not a root, cruft TTL 24 h with
@@ -138,7 +140,7 @@ The owner was away while these were made. Each entry gives the decision and the 
     - merges premerge line edits and leave the rest as a pick between versions;
     - the agent proposes and the human sees (who, why), with code shown only on request;
     - working copies are the whole tree, cloned from a shared fingerprint cache.
-45. **Agents become persistent** (`docs/specs/agentic-ui.md`), replacing the task-scoped rule in 26 and step 2. An
+45. **Agents become persistent** (`docs/specs/agentic-ui.md`), replacing the task-scoped rule in 24 and step 2. An
     online-idle agent still releases its process after 10 idle minutes and resumes with `--resume`. One
     `@chordinator` per project.
 46. **Memory is fuzzy-first,** with no embeddings and no pre-scan. It is per project, plus a global tier.
@@ -248,3 +250,223 @@ The owner was away while these were made. Each entry gives the decision and the 
 73. **Measured cost of F0/F3:** a version per changed file roughly doubles object count; a 1M-file full mark went
     from ~70 ms to ~370 ms (~190 ms with the edge cache). A working copy of an already-cached change is slower
     (~128 ms vs ~31 ms for 3,000 files, per-file clones) and uses far less disk across many working copies.
+
+### Agentic UI contracts (C0, taken without the owner, 2026-12-17; docs/specs/agentic-ui.md)
+74. **Online/offline is derived from `AgentState`, not stored apart.** `Idle` is online-idle; thinking, running a
+    tool or awaiting permission is busy; `Failed` is error; `Stopped` (and the legacy `Finished`) is offline. No
+    `AgentState` variant or `AgentInfo` field was added, so every reader keeps compiling. Current task, last
+    activity and whether the process is resident are reported by `AgentStatus` only.
+75. **Attachments are a message part** (`Part::Attachment`), not a new `Message` field: agents and people use the
+    same part and rendering path, and no `Message` literal changes. Content is stored once per BLAKE3 hash under
+    `attachments/`. HTML is recognized by mime type *or* extension, and either makes it download-only. Pasted
+    content (screenshots) is sent as bytes.
+76. **Mentions keep the sentence readable.** The leading address block (`@a, @b: …`) and a trailing one are
+    removed; a mention inside the sentence keeps the bare name (`ask @bob to review` → `ask bob to review`).
+    Names are matched by handle (lowercase, spaces → `-`), so today's free-form agent names stay mentionable.
+    Code spans, code blocks, emails and URLs never mention.
+77. **Fired schedules reach mlcd as sub-zero events, with an acknowledged outbox.** sub-zero can't depend on mlcd,
+    and mlcd already subscribes to sub-zero. Delivery is at least once (`ScheduleUndelivered` after reconnecting).
+    Schedule ids are small numbers that are never reused, so people can type them. Cron is evaluated in local
+    time. When both day fields are restricted, a day matching either fires (Vixie cron). `@daily`-style shortcuts
+    are rejected. The cron parser lives in `mlc-protocol`, because the composer, the CLI and sub-zero all need it.
+78. **Only `/agent` and `/schedule` lines are commands.** Any other line starting with `/` is sent as a message
+    (pasted paths). From text, `/agent off @x --confirm` stops a busy agent; the UI asks with a dialog instead.
+79. **`PostMessage` is a new request; `SendMessage` stays.** Posting answers the per-mention outcomes and the
+    routing result. Old clients keep `SendMessage` (answers the message; same routing).
+
+### Persistent agents (C1 lifecycle, taken without the owner, 2026-12-17; docs/specs/agentic-ui.md Part 1)
+80. **`finish_task` ends a task, not the agent.** It posts "Task finished." with the summary and releases the
+    task's cargo target dir and sandbox `$TMPDIR`; the agent stays online-idle with its working copy, branch and
+    session, and the next message is a new task. `StopAgent` is now `AgentOff` with `confirm_busy`. A legacy
+    `Finished` agent counts as offline; `/agent on` re-creates its working copy from its branch.
+81. **An agent in error keeps its record but takes no turns.** Messages to it (and to an offline agent) are kept and
+    answered with a notice naming `/agent on @x`. It is not restored after a restart; `/agent on` retries. A provider
+    that is gone sends `/agent on` to error with "not available" instead of offline. Exception: `@chordinator`
+    after a failed turn (its actor still runs) keeps taking messages, and the next turn is the retry, so one
+    rate limit or HTTP error doesn't silently take the always-present coordinator out of routing.
+82. **The online cap (`agents.max_online`, default 8, at least 1) is all-or-nothing and never touches a busy
+    agent.** Coming online (spawn or `/agent on`) turns off the least recently active idle agents, each with a
+    notice in its room; if busy agents alone fill the cap, it is refused and nothing changes. Lowering the setting
+    applies at once to idle agents only. The built-in `@chordinator` (matched by handle) is not counted, cannot be
+    turned off, and always comes back. Spawn, on and off are serialized by one lock; a turn that starts between the
+    busy check and the stop is cancelled like a confirmed off (a small window, logged as an open issue). Every
+    running actor counts, one in error included (it may still run what was queued). An agent with a message
+    waiting in its mailbox counts as busy and is not evicted. Spawn evicts only after its room and working copy
+    exist.
+83. **Last activity is a store column** (`agents.last_active_ms`, migration 3), written when a turn starts and when
+    an agent comes online. After an mlcd restart, the agents that were online (idle or busy) come back
+    most recently active first, up to the cap; the rest are stored offline. Chat agents' actors start again; Claude
+    Code processes start lazily on the first message (`--resume`).
+84. **"Resident" means the backend process is held.** A chat agent is resident while its actor runs; a Claude Code
+    agent while its `claude -p` process runs. After 10 idle minutes (`IDLE_RELEASE_MS`) that process stops, mlcd
+    asks sub-zero to end whatever it left (`ReleaseOwner`), and the agent stays online-idle; status shows it as
+    "online · process released".
+
+### Mentions, routing and the Chordinator (C2, taken without the owner, 2026-12-17; docs/specs/agentic-ui.md Parts 2–3)
+85. **A message reaches each agent at most once, whatever the path.** Mentions, the routing rule, "Bring online"
+    (`AgentOn { deliver }`) and the Chordinator's `assign_task` all go through one in-memory ledger of
+    (message, agent), covering the last 4096 messages. A message that names agents goes only to them; the room's
+    own agents and the rule are skipped. When `@chordinator` is named together with at least one other existing
+    agent, it gets the `Coordinator` role ("they already have this message: coordinate only"). Every target is
+    claimed before anything is sent, and workers are sent theirs first. If it then calls `assign_task` for one of
+    them, the call is refused ("already has this message"), so the worker does the work exactly once.
+    Amended after review: the ledger records a message that reached an inbox, not one that was only queued. An
+    entry is released when the actor is gone at send time, and for inputs an actor drops when it stops (off,
+    eviction) before a turn took them; "Bring online" then delivers them. `Coordinator` is given only when a
+    named worker actually got the message (else `@chordinator` is addressed and sees them as "also mentioned").
+    `assign_task` claims the message for the worker before it posts the hand-off, so parallel calls hand it over
+    once. `@words` that name no agent at all (`@types/node`, `@here`, typos) don't address the message: they
+    get their inline error and the rule routes the text as written, so the room's own agent still gets it. A
+    message in alice's room that names `@bob` still goes to bob only.
+86. **Rule order for a message that names no agent:** (1) `routing.toml`'s `[[default_agent]]` for the channel,
+    (2) the agents living in the room (an agent's own channel gets everything, as before), (3) a request (the pure
+    `looks_like_request` heuristic) → the project's `@chordinator`, (4) otherwise chat. `routing.toml` is read on
+    every post, so edits apply without a restart. If it doesn't parse, steps 1 and 3 are skipped and the outcome
+    is `Unavailable` with the parse error. An offline, failed or ambiguous target is `Unavailable` too, with the
+    reason (`/agent on @x`); the message is always kept. `PostMessage` answers only the outcomes. `SendMessage`
+    (old clients) routes the same way and also posts system notices for what reached nobody.
+87. **One `@chordinator` per project, provisioned by mlcd.** It is created on start in every category and when a
+    category is created, in its own `#chordinator` channel. It runs in ReadOnly mode and gets no repo map. It is
+    offered only the coordinator tools (`agent_status`, `agent_on`, `assign_task`, `schedule_add|list|remove`)
+    plus rooms and memory; worker tools are refused if a model names them. Its system prompt is
+    `$MLC_HOME/agents/chordinator.md` (read every turn) plus a generated "where you are / your tools" section.
+    The file and `routing.toml` are written once if missing and never overwritten. A user agent can't be named
+    `chordinator`. Provider: the setting `agents.default_provider`, else the first signed-in provider, else Claude
+    Code if `claude` is installed, else `custom:mock`. A Chordinator on the mock fallback, or on a provider that
+    has gone, moves to the new default on the next start (always, when the setting names one).
+    Amended after review: the agent mlcd created is recorded in the setting `agents.chordinator_of.<category>`.
+    Another agent called `chordinator` (a user agent from before the name was reserved, or one created by this
+    branch before the record existed) is renamed aside to `chordinator-2` with a notice, not taken over. The
+    Chordinator's channel can't be deleted. A Claude Code Chordinator is started with `--disallowedTools` for
+    Claude's own file, shell, web and sub-agent tools, and the permission bridge denies them too.
+88. **`assign_task` is the only hand-off, and it needs a memory search first.** The Chordinator must have called
+    `memory_search` in the same turn (tracked per agent by a turn counter on `AgentHandle`). The memory ids it
+    passes must be readable by it. The target must be online (else "agent_on first") and within the forwarding
+    rate limit. The hand-off is posted in the worker's room as a message from `@chordinator` (task + "Memory:
+    mem_…"). The worker gets it as a `Delegated { by }` delivery carrying those ids, and its turn header tells it
+    to `memory_get` them before starting. Schedules go through the sub-zero proxy (C3 owns the store and loop).
+    Schedule targets are `#channel` / `@agent` names in the project, resolved by mlcd.
+89. **Agents answer in their own room.** A delivery from another room (a mention in `#general`, a routed request)
+    starts a turn in the agent's own room. The turn text has a one-line header: who, where (`#general`), why
+    (mentioned / routed / coordinate only / handed over), also-mentioned agents and memory ids. It also says to
+    answer briefly in the source room with `post_message` when that is expected. A message written in the agent's
+    own room reads as plain text, as before. Messages posted by agents do not route mentions (no agent ping-pong);
+    the existing agent-to-agent forwarding is unchanged. The Chordinator's prompt says so: `@name` in its posts is
+    for people, `assign_task` is how work is handed over.
+### Schedules (C3, taken without the owner, 2026-12-17; docs/specs/agentic-ui.md Part 4)
+90. **"The system channel" is `#schedules`.** Output of a schedule without a target goes to a `#schedules` channel
+    in the system category, created on first use. When the system category is off (any data dir but the default,
+    or `MLC_SYSTEM_CATEGORY=0`), it goes to `#schedules` in the oldest project. With no project at all, the run
+    is only logged (it is still on the event bus). If a channel target was deleted, or an agent target removed,
+    the output goes to `#schedules` with a note. It is never dropped.
+91. **How a command runs.** The command runs as `/bin/bash -c <command>` in the user's home folder, with stdin closed
+    and `MLC_HOME` set. It may run for 30 minutes, or for a matching user `rules.toml` rule's timeout × the grace
+    factor (built-in rules don't apply; they describe agent tools). At the deadline its process group gets
+    SIGTERM, and SIGKILL 5 s later. When bash exits, anything still in its group is stopped, so a backgrounded
+    child never outlives the run. If the previous run of the same schedule is still going, that time is
+    skipped. sub-zero applies no command policy: schedules come from the user (CLI, composer, file). The C2
+    agent tool must check `mlc-policy` before it sends `ScheduleAdd`.
+92. **Catch-up = one run, marked.** A schedule that is more than a minute late runs once, marked `catch_up`,
+    however many times it missed, then continues from the next time. This covers both sub-zero being down
+    and the Mac sleeping. Paused schedules don't catch up, and resuming one doesn't run the times missed
+    while it was paused. An entry added by hand catches up from its `last_run_ms` (else `created_ms`), so
+    a hand-added entry without either waits for its first time. *Daylight saving (review fix):* as in Vixie
+    cron. When clocks go forward, a fixed-time job (neither minute nor hour starts with `*`) due in the skipped
+    hour runs once at the change, and a wildcard job skips those times. When clocks go back, a fixed-time job
+    runs once (at the first occurrence) and a wildcard job runs in both. Shifts up to 3 h are handled exactly.
+    Cron syntax follows Vixie too: a day field starting with `*` (`*/2`) counts as unrestricted for the
+    day-of-month/day-of-week OR rule. Duplicates are found by the times an expression fires, not its text.
+93. **schedules.toml is the store, run state included.** Each `[[schedule]]` keeps `last_run_ms`, `last_status`
+    and `next_run_ms` next to the cron, so `cat` answers "did it run?". The outbox and the id/run counters live
+    apart in `subzero/schedule-state.json`. A broken file keeps the previous schedules running. Listing and
+    changes then answer "the schedules file needs fixing: …", and sub-zero never writes over the file until it
+    is fixed. *Review fixes:* the file is re-read whenever it changed (mtime, size, inode) before sub-zero reads
+    or writes the schedules, so a write never covers an unseen edit. Writes update the file in place
+    (`toml_edit`), so comments, key order and unknown keys survive. An entry without an `id` gets the next
+    number, which is written back at once so it stays. The run state fields are sub-zero's: after a broken
+    spell the state recorded in memory wins over the stale values in the fixed file (no spurious catch-up).
+    Hand-written duplicates are allowed (the file stays valid) and logged.
+94. **Agent targets: stored by id, handed over as a System message** (prefixed with a note that the output is
+    data from a command, not instructions, since the agent sees System messages as notices). Adding through mlcd checks the target: the
+    channel must exist and be a text channel; `@name` in a project is resolved to the agent's id, so renames
+    don't break it. A fired run is posted in the agent's room and given to a live agent as a System-authored
+    message on the existing user-message path. It does not use C1's `Delivery` mailbox, which this line does
+    not have. An offline agent is not brought online: the post says so. Delivery is at least once. Within one
+    connection a run is posted once (deduplicated by `seq`).
+### Agentic UI composer and attachment store (C4, taken without the owner, 2026-12-17; docs/specs/agentic-ui.md)
+95. **Attachments are stored as `attachments/<2 hex>/<id>` plus a `<id>.json` sidecar** holding the upload's
+    name, mime, kind and language (one id per name and content since 99d), so `PostMessage` can turn ids into `Part::Attachment` without a store table
+    (`attachments::resolve`). Content is written once per hash (temp file + rename). Kind: a strong content
+    signature wins over the name, the name over a weak "looks like text" sniff (`attachment::describe`, shared
+    with the mock). Files in secret dirs are refused like agent reads; folders are refused; the size limit is
+    checked before reading.
+96. **The composer posts with `PostMessage`.** While mlcd answers "not available yet" (C1 not merged) and nothing
+    is attached, it falls back to `SendMessage`. Slash-command answers and errors are shown inline above the
+    composer, not as the global error. A command that failed goes back into the composer; a malformed one is
+    not sent at all.
+97. **"Unknown mention → inline error, message kept" means the message stays posted** in the room; the notice
+    names the unknown handle and the composer is not refilled. "Bring online" sends `AgentOn { id, deliver: that
+    message }` and the notice goes away when it worked.
+98. **`@` order:** online agents (busy before idle) before offline ones; inside each group by match quality
+    (prefix, word start, substring, subsequence), and among equally good matches `@chordinator` first. It is
+    offered even before the store knows a Chordinator (i.e. before C2), so with nothing typed it is first, but an
+    online agent whose name starts with the typed text is listed above it (corrected from "Chordinator first"). Enter and Tab accept; Enter on a command or name typed in full sends instead of
+    completing. In `/agent on @…` the `@` list wins over the `/` help.
+99. **Attachments upload when added, not on send.** Chips show progress; sending waits until none is uploading
+    or failed. Files over `attachments.max_bytes` are refused before uploading (mlcd checks again). Pastes over
+    8 MiB go to mlcd as a temp file (`Path`, in a staging folder of its own under the paste's name, removed after
+    the answer) because requests are JSON frames (64 MiB) and bytes inflate about 3.5×. A pasted image is named `pasted.<ext>`; pasted file references attach the files.
+
+99a. **(C5) PDFs are download links.** GPUI has no PDF renderer, and opening the stored file with the system
+    viewer would need a named copy outside the data dir; "Save…" then opening it is the preview. HTML is never
+    read to render, and neither are PDFs or other download-only kinds: only images and text fetch the file.
+99b. **(C5) The kind is checked again when rendering.** The carried kind must agree with `attachment::detect`
+    on the mime type and name; HTML by any signal stays download-only, and a disagreement is offered as a
+    download. Text previews read at most 256 KiB / 5000 lines, strip ANSI sequences, control and bidi
+    characters, expand tabs for display (Copy keeps them) and collapse past 40 lines. Image previews sit in a
+    box shaped from the image header (PNG, GIF, JPEG, WebP, BMP), so the row height doesn't change when the
+    image loads; unknown sizes get a fixed 360×240 box.
+99c. **(C5) "Copy message" copies the message's text parts joined by a newline, exactly** (no markdown
+    rendering, attachments not included); the button appears on hover over any text row of the message. Code
+    blocks copy the code between the fences without the final newline. Highlighting is a small lexical
+    highlighter in `mlc-ui-kit` (no new dependency), also used for markdown fenced blocks with a language.
+
+99d. **(review) An attachment id hashes the name and the content.** `PostMessage` carries ids only, so with a
+    content-only id the same bytes uploaded again under another name changed what earlier ids resolved to
+    (`report.html`, download only, came back as `notes.txt`, shown inline). Now one id is one name and one
+    content (BLAKE3 derive-key of both); the same bytes under two names are stored twice, the same name and bytes
+    once. The stored file is compared in full on upload (replaced if different) and hashed again on every read
+    and resolve (refused as damaged if it changed). The spec's "content-addressed" still holds: the address is
+    derived from the content (and its name).
+99e. **(review) The chat decodes attachment images itself.** GPUI's `img(path)` falls back to SVG for bytes it
+    can't decode and then reads the files the SVG references (absolute or `..` paths, up to 64 files / 128 MiB),
+    and its asset cache keeps every image decoded for the life of the app. The widget reads the stored file
+    (at most 64 MiB), decodes rasters with GPUI's decoder (128 MiB still / 32 MiB per animation frame) or the
+    bytes as an SVG with no file access (`parse_svg` semantics), and owns the result; leaving the room or
+    dropping the widget releases it, atlas tiles included. Image boxes are shaped from the decoded image (99b's
+    header reader is gone).
+99f. **(review) Mention handles are what the parser reads.** `mention::handle` maps every run of characters a
+    mention can't contain to `-` and trims `-` / `.` at the ends (`Ivy's helper` → `ivy-s-helper`); names of
+    letters, digits, `_`, `.` and single `-`s are unchanged. Otherwise autocomplete inserted `@ivy's-helper`, which mentions `ivy`.
+99g. **(review) HTML sniffing looks past comments and prologs**, and counts the WHATWG list of opening tags
+    (`<body`, `<iframe`, `<div`, `<p`, …) plus document-level ones as HTML. A file that opens with such a tag is
+    download-only whatever its name, which includes Markdown files that start with raw HTML (safety over
+    preview). HTML later in a file doesn't count: rendering it as highlighted text runs nothing.
+99h. **(review) Bounded text previews and per-room composer state.** Text previews also collapse past 6 KiB and
+    cut lines over 2000 bytes for display (Copy and Save keep them whole). Markdown code blocks are highlighted
+    when the message is parsed, not on every draw. Showing another room drops the composer's notices, command
+    answer and suggestion state; chips stay only within the project they were attached in. A message of
+    attachments only gets "Copy message" on its first attachment, copying the names (99c covers messages with
+    text).
+
+### Integration of C (orchestrator, after the three lines merged)
+100. **Schedule output for an agent uses the mention delivery path** (`Core::deliver`, role `Routed`, at most once per
+     message). An online agent whose idle process was released gets it, and its process resumes. Offline or failed
+     agents get it posted in their room with a note.
+101. **The Chordinator's `schedule_add` always asks the person.** The command runs as the user, outside the sandbox,
+     on a timer (91), so: hard-locked by `mlc-policy` → refused; anything else → a permission request keyed on the
+     exact command (`schedule_add <command>`), even in full-auto mode. Schedules people add (composer, CLI, file)
+     are not asked about.
+102. **`PostMessage` attaches stored files as `Part::Attachment`s** after re-checking their hash. A message may be
+     attachments only. Agents receive the list (name, type, size) with the delivery; they can't read the file contents
+     yet (the attachment store is outside their working copy).

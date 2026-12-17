@@ -22,6 +22,9 @@ pub enum Verdict {
 /// sub-agents whose tool uses are authorized individually, …).
 const HARMLESS: &[&str] = &["TodoWrite", "TodoRead", "Task", "Agent", "ExitPlanMode", "BashOutput", "KillShell", "KillBash"];
 
+/// Claude Code's own tools a Claude Code Chordinator keeps.
+const COORDINATOR_KEEPS: &[&str] = &["TodoWrite", "TodoRead", "ExitPlanMode"];
+
 fn str_arg<'a>(input: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|k| input.get(*k).and_then(Value::as_str)).filter(|s| !s.trim().is_empty())
 }
@@ -49,7 +52,16 @@ fn resolve(workdir: &Path, p: &str) -> PathBuf {
 /// * `Read|Grep|Glob|LS|NotebookRead` → allowed except credential locations
 /// * `mcp__malachite__*` and Claude-internal tools → allowed
 /// * anything else → Ask (unless approved before or in `FullAuto`)
+///
+/// The built-in `@chordinator` coordinates through Malachite's tools only:
+/// every Claude Code tool but its todo list is refused (it is also started
+/// without them, `--disallowedTools`).
 pub fn classify(policy: &Policy, ctx: &AgentCtx, name: &str, input: &Value) -> Verdict {
+    if mlc_agent::prompt::is_coordinator(ctx) && !name.starts_with("mcp__malachite__") && !COORDINATOR_KEEPS.contains(&name) {
+        return Verdict::Deny(format!(
+            "`{name}` is not available to @chordinator: it coordinates only (no reading or searching the project, no commands, edits or sub-agents). Hand the work to an agent with assign_task."
+        ));
+    }
     let cctx = command_ctx(ctx);
     match name {
         "Bash" => {
@@ -109,7 +121,7 @@ pub fn classify(policy: &Policy, ctx: &AgentCtx, name: &str, input: &Value) -> V
         n if n.starts_with("mcp__malachite__") => {
             // Only the tools the bridge actually offers (and the prompt tool itself).
             let tool = &n["mcp__malachite__".len()..];
-            if tool == "authorize" || mlc_agent::EXTERNAL_TOOLS.contains(&tool) {
+            if tool == "authorize" || mlc_agent::EXTERNAL_TOOLS.contains(&tool) || mlc_agent::COORDINATOR_TOOLS.contains(&tool) {
                 Verdict::Allow
             } else {
                 Verdict::Deny(format!("`{n}` is not a tool Malachite offers to Claude Code"))
@@ -227,6 +239,32 @@ mod tests {
         assert_eq!(classify(&p, &c, "TodoWrite", &json!({})), Verdict::Allow);
         assert!(matches!(classify(&p, &c, "WebFetch", &json!({"url": "https://x"})), Verdict::Ask { .. }));
         assert_eq!(classify(&p, &ctx(PermissionMode::FullAuto), "WebFetch", &json!({})), Verdict::Allow);
+    }
+
+    #[test]
+    fn the_chordinator_keeps_only_malachite_tools() {
+        let p = Policy::new();
+        let mut c = ctx(PermissionMode::ReadOnly);
+        c.name = "chordinator".into();
+        for (t, input) in [
+            ("Read", json!({"file_path": "src/a.rs"})),
+            ("Grep", json!({"pattern": "fn"})),
+            ("Glob", json!({"pattern": "**/*.rs"})),
+            ("Bash", json!({"command": "ls"})),
+            ("Bash", json!({"command": "git status"})),
+            ("Write", json!({"file_path": "src/a.rs", "content": "x"})),
+            ("Task", json!({"prompt": "scan the repo"})),
+            ("Agent", json!({})),
+            ("WebFetch", json!({"url": "https://x"})),
+        ] {
+            assert!(matches!(classify(&p, &c, t, &input), Verdict::Deny(_)), "{t}");
+        }
+        assert_eq!(classify(&p, &c, "TodoWrite", &json!({})), Verdict::Allow);
+        assert_eq!(classify(&p, &c, "mcp__malachite__assign_task", &json!({})), Verdict::Allow);
+        // A worker in the same mode still reads.
+        let w = ctx(PermissionMode::ReadOnly);
+        assert_eq!(classify(&p, &w, "Read", &json!({"file_path": "src/a.rs"})), Verdict::Allow);
+        assert_eq!(classify(&p, &w, "Task", &json!({})), Verdict::Allow);
     }
 
     #[test]

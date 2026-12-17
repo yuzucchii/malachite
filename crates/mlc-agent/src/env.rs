@@ -235,11 +235,22 @@ pub trait AgentEnv: Send + Sync + 'static {
     /// Default: none.
     async fn session_env(&self, _ctx: &AgentCtx) -> (Vec<(String, String)>, Vec<PathBuf>) { (Vec::new(), Vec::new()) }
 
-    /// The agent called `finish_task`: release everything it holds (backend
-    /// process, working-copy checkout, per-task cargo target dir, sub-zero
-    /// owner). Its branch and history stay. Called after the agent emitted
-    /// `AgentState::Finished`. Default: nothing to release.
+    /// The agent called `finish_task` and its turn is over: release what the
+    /// task held (per-task cargo target dir, sandbox `$TMPDIR`). The agent
+    /// stays online and idle: its working copy, branch, history and backend
+    /// session stay. Default: nothing to release.
     async fn release_task(&self, _ctx: &AgentCtx) -> Result<()> { Ok(()) }
+
+    /// The idle agent's backend process was stopped (idle release; the next
+    /// message resumes it). The implementation ends whatever that process
+    /// tree left behind (e.g. through sub-zero). Awaited before the agent
+    /// takes its next message. Default: nothing.
+    async fn process_released(&self, _ctx: &AgentCtx) {}
+
+    /// The actor stopped with these messages still waiting (queued, or in its
+    /// mailbox): no turn took them. The daemon forgets that they reached the
+    /// agent, so bringing it back with one of them delivers it. Default: nothing.
+    fn inputs_dropped(&self, _ctx: &AgentCtx, _messages: &[MessageId]) {}
 
     /// Subscription CLIs available for [`Self::delegate`] (e.g. `["claude"]`),
     /// auto-detected by the implementation. Default: none.
@@ -323,6 +334,37 @@ pub trait AgentEnv: Send + Sync + 'static {
     async fn finish_merge(&self, _ctx: &AgentCtx, _merge: &str) -> Result<FinishedMerge> {
         Err(anyhow::anyhow!("merge decisions are not supported here"))
     }
+
+    // ── the Chordinator (docs/specs/agentic-ui.md, Part 2) ──
+    // Only the built-in coordinator ([`crate::prompt::is_coordinator`]) is offered
+    // these tools; the daemon checks again.
+
+    /// The Chordinator's role prompt: the user-editable `agents/chordinator.md`.
+    /// Default: the built-in text.
+    async fn coordinator_prompt(&self, _ctx: &AgentCtx) -> String { crate::prompt::DEFAULT_COORDINATOR_PROMPT.to_string() }
+
+    /// Carry out a coordination request and answer the text the tool returns.
+    async fn coordinate(&self, _ctx: &AgentCtx, _action: CoordinatorAction) -> Result<String> {
+        Err(anyhow::anyhow!("coordination is not available here"))
+    }
+}
+
+/// What the Chordinator asks of the harness ([`AgentEnv::coordinate`]).
+/// Agents are named as people type them (`@name` or `name`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum CoordinatorAction {
+    /// Every agent of the project with its state and current task.
+    Status,
+    /// Bring an agent online (`/agent on`); `deliver`: a message of the
+    /// project to hand it once online (each agent gets a message at most once).
+    AgentOn { agent: String, deliver: Option<MessageId> },
+    /// Hand the request being answered to a worker: `task` is the complete
+    /// instruction, `memory` the records it should read first.
+    Assign { agent: String, task: String, memory: Vec<MemoryId> },
+    /// Add a schedule. `target`: `#channel`, `@agent` or `None` (system channel).
+    ScheduleAdd { cron: String, command: String, target: Option<String>, label: String },
+    ScheduleList,
+    ScheduleRemove { id: u64 },
 }
 
 /// Result of [`AgentEnv::finish_merge`].

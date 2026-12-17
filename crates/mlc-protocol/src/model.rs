@@ -138,6 +138,8 @@ pub enum Part {
     Permission { request: PermissionRequest },
     /// Token usage for the turn that produced this message.
     Usage { input_tokens: u64, output_tokens: u64, cached_tokens: u64 },
+    /// A file attached by a person or an agent (`crate::attachment`; additive).
+    Attachment { attachment: crate::attachment::Attachment },
 }
 
 /// Incremental update for a streaming message.

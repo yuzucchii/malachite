@@ -1300,6 +1300,8 @@ impl SubzeroState {
                 }
                 self.bump()
             }
+            // C3: schedules are not in the slice yet.
+            SzEvent::ScheduleChanged(_) | SzEvent::ScheduleRemoved { .. } | SzEvent::ScheduleFired(_) => false,
         }
     }
 

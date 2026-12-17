@@ -404,6 +404,30 @@ fn agent_crud_and_backend_session() {
 }
 
 #[test]
+fn agent_activity_survives_upserts() {
+    let (_d, s) = tmp_store();
+    let f = fixture(&s);
+    let mut a1 = agent(f.cat.id, Room::channel(f.text.id), "alice");
+    a1.created_ms = 1_000;
+    let mut a2 = agent(f.cat.id, Room::channel(f.text.id), "bob");
+    a2.created_ms = 2_000;
+    s.insert_agent(&a1).unwrap();
+    s.insert_agent(&a2).unwrap();
+    // Never active: its creation time.
+    let act = s.agents_last_active().unwrap();
+    assert_eq!((act[&a1.id], act[&a2.id]), (1_000, 2_000));
+    s.set_agent_active(a1.id, 5_000).unwrap();
+    a1.state = AgentState::Thinking;
+    s.upsert_agent(&a1).unwrap();
+    s.update_agent(a1.id, |a| a.state = AgentState::Idle).unwrap();
+    let act = s.agents_last_active().unwrap();
+    assert_eq!((act[&a1.id], act[&a2.id]), (5_000, 2_000));
+    assert!(s.set_agent_active(AgentId::new(), 1).unwrap_err().is_not_found());
+    s.delete_agent(a1.id).unwrap();
+    assert!(!s.agents_last_active().unwrap().contains_key(&a1.id));
+}
+
+#[test]
 fn delete_agent_drops_its_permissions_and_agent_approvals() {
     let (_d, s) = tmp_store();
     let f = fixture(&s);
