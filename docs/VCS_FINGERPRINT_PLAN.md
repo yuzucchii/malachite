@@ -24,6 +24,7 @@ here too: people touch only porcelain, and storage words never reach them.
 - Blobs, per-directory trees and changesets are content-addressed (BLAKE3); identical subtrees share ids.
 - Every working copy is an APFS `clonefile` of a pristine checkout per base changeset under `<repo>/checkouts/`.
   Each checkout extracts the whole tree again, so the checkout cache outgrew the object store (21 MB vs 8.8 MB).
+  *(Replaced by F3, §4.1.)*
 - `merge.rs`: one tree-level 3-way merge from a single project-wide merge base, `diffy` inside files. Conflicts write
   markers into the file and land in the merge commit's `conflicts` list. There's no resolve state and no
   per-file ancestry.
@@ -114,6 +115,83 @@ sub-zero restarts it.
   identical subtrees skipped by hash).
 - The cache is plain files keyed by content. Entries no map references are released by the depot's GC on its usual
   schedule; nobody browses the cache.
+
+### 4.1 F3 as built (`crates/mlc-vcs/src/fpcache.rs`, `workspace.rs`)
+
+This lands inside today's process: mlcd owns the cache until F4 moves it to the depot. Where it differs from
+the sketch above, the code wins. Decisions made without the owner are marked **(decided)**.
+
+- **Layout.** `<root>/<aa>/<fingerprint>` (64 hex), plus `<root>/claims/`. The daemon uses one root for every
+  category, `$MLC_HOME/cache/fp` (`RepoOptions::fp_cache`, `DaemonConfig::fp_cache_dir`). The library default is
+  `<repo>/cache/fp`. One live cache instance per root per process, shared by every `Repo` using it.
+- **Entries** are written once: the blob is read from the store and its fingerprint re-checked, then it goes to a
+  `.tmp-*` file in the same directory, is made read-only (0444) and renamed into place. A concurrent writer of the
+  same entry is harmless (same contents). **No fsync (decided):** instead, an entry this process did not write
+  is re-hashed on its first use in this process. A mismatch, such as a write torn by a power loss or a stray edit,
+  is rewritten. For a 37.5 MB tree that check costs one read of the tree, once per daemon start.
+- **Working copies.** Materializing notes every fingerprint as used, creates the folders, then in parallel clones
+  each file's entry (`clonefile(2)`), sets its mode (0644/0755) and records the dirstate. The clone keeps the
+  entry's mtime. That is safe for a new working copy, which has no build output yet, and it keeps the dirstate
+  trusted at once. Symlinks are written from the store. **Fallbacks:** if the entry vanished between the lookup
+  and the clone, the clone is retried, up to 3 times, rewriting the entry. If cloning is unsupported (other OS,
+  filesystem or volume), the entry is copied (`std::fs::copy`, which clones where it can). If that fails too, the
+  file is written from the store. `checkouts/` is gone.
+- **Transitions** (reconcile, sync, a commit merged with a moved branch) diff the two trees and skip identical
+  subtrees by id. They remove the paths that went away first, so a file↔folder swap has room, then re-link only
+  the changed files. Each new clone is renamed over the old file atomically and **gets the current mtime
+  (decided)**, so build tools see the change. The unchanged files keep their inode and mtime.
+- **Release (GC).** Every sweep, and every dry run (which only counts), runs it after cruft expiry. An entry is
+  kept when any of these holds:
+  1. It is *claimed*: a file of a branch head, or of the base of a workspace whose working copy still exists, of
+     any repository using the root. Repositories open in the process are asked live. Their claims are also
+     written to `claims/<blake3(repo dir)>.claim` (`MLCFPC01`: the repository directory and its fingerprints, with a BLAKE3 checksum) so that a later
+     process knows them before they sweep. A claim whose repository directory is gone is dropped. An unreadable
+     claim skips the release for that cycle. **A state file whose working copy was removed claims nothing
+     (decided)**: the daemon deletes finished agents' directories but leaves their state files, and those would
+     otherwise pin every version ever materialized. They stay GC roots for history (R3), unchanged.
+  2. It was *used recently*: noted by a materialization or transition of this process since the release before
+     last. That is two release intervals, like the generations of segments.
+  3. It is *young*: written at or after the previous cycle's seal (`prev_sealed_ms`), or there was no previous cycle.
+
+  Otherwise it is renamed to a `.del-*` tombstone, the used set is checked again, and it is unlinked (or put
+  back). Leftover `.tmp-*`/`.del-*` files older than a day go too. An empty cache skips everything, including
+  the claims. The bytes released are added to `GcReport::checkout_bytes_freed`, along with old `checkouts/`
+  directories. An entry still cloned into a working copy frees its blocks only when the last clone goes.
+- **Races (constraint 4 kept).** The release takes no lock that porcelain waits on, except the used-set mutex for
+  a moment. Correctness never depends on an entry existing. Users note a fingerprint *before* they look it up, and
+  the release re-checks the note *after* moving the entry away, under the same mutex. So either the release puts
+  the entry back, or the user's lookup happens after the move and rewrites the entry. A clone that still loses
+  its entry retries or falls back. A working copy never depends on an entry once its clone exists. Tests:
+  - `fpcache::tests::a_release_keeps_an_entry_noted_while_it_moved` (a hook makes a working copy inside the
+    release's window)
+  - `a_clone_whose_entry_went_away_retries`
+  - `an_unreadable_entry_falls_back_to_the_store`
+  - `releases_racing_materializations_lose_nothing` (four threads making working copies while releases loop
+    with every entry old and unclaimed, and another thread deletes entries at random)
+  - `tests/fp_cache.rs::sweeps_racing_working_copies_never_break_one` (real sweeps a day ahead, not yielding,
+    while six workspaces are made, committed, synced and merged; every working copy matches its change, the
+    heads' entries survive, fsck clean)
+
+  Mutation check: making a lost entry fail the clone instead of retrying fails three of these tests.
+- **Old data dirs.** The first sweep removes `checkouts/` entirely: every cache, `.tmp-*`/`.gc-del-*` older than
+  a day, then the empty folder. Nothing reads it any more, and working copies cloned from it keep their blocks.
+  (`tests/gc_sweep.rs::old_checkouts_are_removed_by_the_first_sweep`.)
+
+**Numbers** (`tests/working_copies_bench.rs`, release, 10-core laptop, other builds running). The tree is 3,000
+files, 37.5 MB. Disk is the drop in free space after `sync(2)`, so it is accurate to a few MB.
+
+| 20 working copies | before (checkouts/) | after (F3) |
+|---|---|---|
+| of one change: time | 175 ms first, then 31 ms each | 290 ms first, then 128 ms each |
+| of one change: disk | 69 MB | 74 MB |
+| of 20 different changes (10 files apart): time | 220 ms each | 134 ms each |
+| of 20 different changes: disk | **904 MB** | **27–33 MB** |
+| moving all 20 to the newest change: time | 1.24 s | 0.45 s |
+
+Disk now grows with the distinct contents plus per-file metadata, about 0.5 KB per file per working copy, and no
+longer with the number of distinct bases. Per-file cloning costs about 40 µs a file on APFS (≈90 µs
+single-threaded; parallel threads give ≈2×). So a working copy of an *already cached change* is slower than one
+directory clone. A cache of cloned folders keyed by tree id would win that back (not built).
 
 ## 5. Merge engine
 
@@ -306,7 +384,7 @@ cloned and nothing unchanged is transferred.
 | F0 | File versions with parents (format, migration, GC edges); per-file ancestor; tests on criss-cross histories |
 | F1 | Merge engine §5 with pending merges and resolve state, in-process; premerge; replaces conflict markers |
 | F2 | Guideline §6 in the agent prompt and tools; porcelain requests and CLI; UI merge card |
-| F3 | Shared fingerprint cache and per-file `clonefile` working copies (§4); remove `checkouts/` |
+| F3 | Shared fingerprint cache and per-file `clonefile` working copies (§4); remove `checkouts/` (built, §4.1) |
 | F4 | `mlc-depot` process: move store, refs, op log, GC and the map behind its socket; mlcd becomes a client; sub-zero daemon script |
 | F5 | `Missing` for CI; a `mlc-depot` client library for runners |
 
