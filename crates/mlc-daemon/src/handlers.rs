@@ -35,9 +35,12 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         }
 
         // ── VCS GC / sub-zero proxy (implemented by their workstreams) ──
-        Request::VcsGc { .. } | Request::VcsGcRecover { .. } | Request::VcsFsck { .. } => {
-            return Err(RpcError::new(ErrorCode::Unavailable, "VCS GC is not available in this daemon build yet"));
+        Request::VcsGc { category, dry_run, aggressive } => Response::Gc(crate::gc::run(core, category, dry_run, aggressive).await?),
+        Request::VcsGcRecover { category, id } => {
+            crate::gc::recover(core, category, &id).await?;
+            Response::Ok
         }
+        Request::VcsFsck { category } => Response::Fsck(crate::gc::fsck(core, category).await?),
         Request::Subzero { request } => return crate::subzero::proxy(core, request).await,
 
         // ── categories ──

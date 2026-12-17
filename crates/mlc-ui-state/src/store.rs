@@ -766,6 +766,30 @@ impl AppStore {
         self.request(Request::Diff { category, changeset }, cx, expect!(Response::Diff(d) => d), |_, _, _| {})
     }
 
+    /// Like [`Self::diff`], but a changeset the VCS no longer has (collected
+    /// by gc: chat is not a gc root) resolves to `Ok(None)` instead of an
+    /// error banner.
+    pub fn diff_or_collected(
+        &mut self,
+        category: CategoryId,
+        changeset: ChangesetId,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Option<Vec<FileChange>>, String>> {
+        let fut = self.source.call(Request::Diff { category, changeset });
+        cx.spawn(async move |this, cx| {
+            let res = match fut.await {
+                Ok(Response::Diff(d)) => Ok(Some(d)),
+                Ok(other) => Err(format!("unexpected response: {other:?}")),
+                Err(e) if is_not_found(&e) => return Ok(None),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = &res {
+                let _ = this.update(cx, |store, cx| store.report_error(e.clone(), cx));
+            }
+            res
+        })
+    }
+
     /// Merge `branch` into `into` (default "main"). Returns `(new head, conflicted paths)`.
     pub fn merge(&mut self, category: CategoryId, branch: String, into: Option<String>, cx: &mut Context<Self>) -> Task<Result<(ChangesetId, Vec<String>), String>> {
         self.request(Request::Merge { category, branch, into }, cx, expect!(Response::Merged { head, conflicts } => (head, conflicts)), |_, _, _| {})
@@ -974,5 +998,23 @@ impl AppStore {
         if self.state.update_subzero(|sz| sz.clear_rollback()) {
             cx.notify();
         }
+    }
+}
+
+/// An RPC error string (`"{code:?}: {message}"`) with code `NotFound`.
+pub fn is_not_found(error: &str) -> bool {
+    error.starts_with("NotFound:")
+}
+
+#[cfg(test)]
+mod not_found_tests {
+    use super::is_not_found;
+    use mlc_protocol::{ErrorCode, RpcError};
+
+    #[test]
+    fn recognizes_the_rpc_not_found_code() {
+        assert!(is_not_found(&RpcError::new(ErrorCode::NotFound, "changeset abc").to_string()));
+        assert!(!is_not_found(&RpcError::new(ErrorCode::Internal, "NotFound: nope").to_string()));
+        assert!(!is_not_found("connection to mlcd lost"));
     }
 }

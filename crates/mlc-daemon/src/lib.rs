@@ -28,6 +28,7 @@ mod config;
 mod core;
 mod delegate;
 mod env;
+mod gc;
 mod handlers;
 mod ops;
 mod server;
@@ -116,6 +117,7 @@ impl Daemon {
 
         core.restore_agents().await;
         subzero::start(&core);
+        let gc_sched = gc::start(&core);
 
         // ── background tasks ──
         let (done_tx, done_rx) = watch::channel(false);
@@ -134,6 +136,7 @@ impl Daemon {
             server::accept_loop(run_core.clone(), listener).await;
             teardown(&run_core).await;
             checkpoint.abort();
+            gc_sched.abort();
             drop(lock);
             let _ = done_tx.send(true);
         });

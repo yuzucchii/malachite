@@ -502,6 +502,23 @@ pub enum VcsCmd {
         #[arg(short, long)]
         branch: Option<String>,
     },
+    /// Garbage-collect the project's object store (mlcd also does this on its
+    /// own when idle). Collected objects stay recoverable for 24 h. Large
+    /// stores may need more than the 30 s one-shot deadline: add `--for 10m`.
+    Gc {
+        project: String,
+        /// Only report what would be collected.
+        #[arg(long)]
+        dry_run: bool,
+        /// Repack every segment, whatever its live ratio.
+        #[arg(long)]
+        aggressive: bool,
+        /// Bring a collected object (hex id) back from the cruft directory instead.
+        #[arg(long, value_name = "ID", conflicts_with_all = ["dry_run", "aggressive"])]
+        recover: Option<String>,
+    },
+    /// Verify every reachable object of the project (read-only).
+    Fsck { project: String },
 }
 
 #[cfg(test)]
