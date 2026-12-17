@@ -265,11 +265,14 @@ Design goals: millions of small concurrent changes, crash isolation, and cheap p
   streamed reply, history, permissions, VCS log and symbol search through `mlc-client`.
 
 ### mlc-cli — `mlc`
-`mlc daemon` (spawns `mlcd` next to the current exe, detached; `--foreground` execs it),
+`mlc subzero install|uninstall|status` (the LaunchAgent; the user runs it), `mlc sz …` (processes, budget,
+daemons, UI builds), `mlc daemon` (enables sub-zero's `mlcd` daemon and waits for its socket; `--stop`
+disables it; `--foreground` execs mlcd unsupervised for debugging). Everything else refuses to run without
+sub-zero. Also:
 `status`, `login|logout <provider>`, `cat ls|new <name> <path>|rm`, `ch ls|new [--forum]`,
 `thread new`, `send <room> <text>`, `tail <room> [-f]`, `chat <room>` (interactive REPL with
 streamed output), `agent spawn|ls|stop`, `perm ls|allow|deny`, `policy check <cat> <cmd>`,
-`search`, `grep`, `map`, `vcs log|branches|diff|merge|export`, and `mcp --agent <id>` (→
+`search`, `grep`, `map`, `vcs log|branches|diff|merge|export|gc|fsck`, and `mcp --agent <id>` (→
 `mlc_claude_code::mcp::serve_stdio`). Rooms are addressed as `project/#channel`,
 `project/forum/<thread title or id>`, or by raw ids. `--json` prints machine-readable output.
 
@@ -320,16 +323,29 @@ Owner decisions are recorded in DECISIONS 17–30. The contract is `mlc_protocol
 ### Resource discipline (applies to every crate)
 * **UI:**
   * The Dock drops the entity of any widget that isn't rendered (hidden tab, closed pane) and keeps only its
-    `save_state`; it recreates the widget through the `WidgetRegistry` when it is shown again.
+    `save_state`; it recreates the widget through the `WidgetRegistry` when it is shown again. Panes hold
+    `Tab { id: TabId, slot: Live(AnyWidget) | Dormant { state, meta } }`. `TabId` is stable, while the entity id
+    changes on every rebuild, so use the `*_tab` Dock methods (`find_tab_by_kind`, `activate_tab`,
+    `is_tab_visible`, …) for hidden tabs. Anything a widget wants to keep across hiding must be in `save_state`.
   * Rendered widgets are memoized with `AnyView::cached`, and `cx.notify()` is called only on real change.
-  * AppStore drops a room's data (history, diffs, search results) as soon as nothing displays it.
+    AppStore notifies only on a revision change. `meta_revision` and per-room revisions let views re-render
+    only for what they show.
+  * AppStore drops a room's data (history, diffs, search results) as soon as nothing displays it. Views hold a
+    `RoomInterest` (`AppStore::watch_room`), and the data is re-fetched when a room is watched again.
 * **CLI create-wait-delete:**
-  * Follow and REPL modes (`tail -f`, `chat`) exit after 10 minutes of silence (`--for <dur>` overrides).
-  * One-shot requests have a 30 s deadline.
-  * `mlc mcp` ends on stdin EOF or when its parent dies.
+  * Follow and REPL modes (`tail -f`, `chat`, `send --wait`) exit after 10 minutes of silence. The global
+    `--for <dur>` (at most 24 h, no "forever") bounds the total time instead.
+  * One-shot requests have a 30 s deadline, paused while a prompt waits for the user. A timeout exits with
+    code 124.
+  * `mlc mcp` ends on stdin EOF, when its parent dies, or when its mlcd connection closes.
 * **Agents are task-scoped:**
-  * `finish_task { summary }` ends the agent (`AgentState::Finished`). Its process, working copy and
-    `paths::target_dir` are released; branch and history stay.
+  * `finish_task { summary }` ends the agent (`AgentState::Finished`, persisted, so it is never resumed).
+    `AgentEnv::release_task` stops its process, sends sub-zero `ReleaseOwner`, removes the per-task target dir
+    and the sandbox tmp dir, and removes the working copy after snapshotting it. If the snapshot fails or the
+    working copy can't be opened, the files are kept. Branch and history stay. A human message to a finished
+    agent's room gets a System notice telling them to spawn a new agent.
+  * Every exec, and the Claude Code process, gets `CARGO_TARGET_DIR=paths::target_dir(cat, agent)`, plus
+    `RUSTC_WRAPPER=sccache` with a per-agent server when sccache is installed.
   * Orchestrators fan out to many short task agents instead of one long one.
 * **Artifacts:**
   * Reasoning streams to the UI and is never kept: not persisted, not re-sent (encrypted items included), dropped
@@ -337,7 +353,16 @@ Owner decisions are recorded in DECISIONS 17–30. The contract is `mlc_protocol
   * Temp files and checkout caches are released when their consumer finishes. VCS GC collects the rest
     (`docs/VCS_GC_PLAN.md`).
 * **Delegation:** a `delegate` tool runs a sub-task through an installed subscription CLI (claude now; codex/gemini
-  auto-detected) as a supervised child that is created, awaited and deleted. Code search always stays on mlc-index.
+  auto-detected; `MLC_DELEGATE_PATH` overrides the lookup) as a supervised child that is created, awaited and
+  deleted. It is offered only when a CLI exists, is gated like a network command (signature `delegate <cli>`), and
+  is answer-only (DECISIONS 37). Code search always stays on mlc-index.
+* **Spawn reports:** macOS hides the environment of platform binaries from other processes, so spawners call
+  `mlc_protocol::subzero::report_spawn` and mlcd forwards it as `SzRequest::Register` (DECISIONS 31).
+* **VCS GC (M4):** mlcd collects a category on its own when all of its agents are idle and the store has grown
+  by more than 50k objects, holds more than 64 segments, or was last collected 6 h ago. It publishes
+  `Event::GcFinished`. Manual commands: `mlc vcs gc <project> [--dry-run] [--aggressive]`,
+  `mlc vcs gc <project> --recover <id>` and `mlc vcs fsck <project>`. Chat is not a gc root: a commit card whose
+  changeset was collected shows "Collected" in the diff view.
 
 ### System category (agentized UI)
 * mlcd creates the **"Malachite"** system category once. It has a `#ui` channel where you ask for widgets.
