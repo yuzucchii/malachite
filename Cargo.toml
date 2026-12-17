@@ -14,6 +14,7 @@ members = [
     "crates/mlc-policy",
     "crates/mlc-vcs",
     "crates/mlc-index",
+    "crates/mlc-memory",
     "crates/mlc-agent",
     "crates/mlc-client",
     "crates/mlc-daemon",
@@ -49,6 +50,7 @@ mlc-claude-code = { path = "crates/mlc-claude-code" }
 mlc-policy = { path = "crates/mlc-policy" }
 mlc-vcs = { path = "crates/mlc-vcs" }
 mlc-index = { path = "crates/mlc-index" }
+mlc-memory = { path = "crates/mlc-memory" }
 mlc-agent = { path = "crates/mlc-agent" }
 mlc-client = { path = "crates/mlc-client" }
 mlc-ui-theme = { path = "crates/mlc-ui-theme" }

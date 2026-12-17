@@ -72,6 +72,24 @@ impl FuzzyMatcher {
         q.atoms().iter().map(|a| a.score(hay, &mut self.matcher)).collect()
     }
 
+    /// Each term on its own: its score and the span of the haystack it
+    /// matched (characters from its first to its last matched character), or
+    /// `None` where it does not match. A span much longer than the term means
+    /// its letters were picked from far apart (e.g. word initials).
+    pub fn term_matches(&mut self, q: &FuzzyQuery, hay: &str) -> Vec<Option<(u16, u32)>> {
+        let hay = Utf32Str::new(hay, &mut self.buf);
+        q.atoms()
+            .iter()
+            .map(|a| {
+                self.indices.clear();
+                let score = a.indices(hay, &mut self.matcher, &mut self.indices)?;
+                let lo = self.indices.iter().copied().min().unwrap_or(0);
+                let hi = self.indices.iter().copied().max().unwrap_or(0);
+                Some((score, hi - lo + 1))
+            })
+            .collect()
+    }
+
     /// The best score each term can get: the term matched against itself.
     /// Divide [`Self::term_scores`] by it for a 0‥1 relevance.
     pub fn term_best(&mut self, q: &FuzzyQuery) -> Vec<u16> {
@@ -118,5 +136,8 @@ mod tests {
         assert!(m.score(&q, "the cache is warm").is_none(), "every term must match");
         assert!(m.score(&q, "eviction of the cache").is_some());
         assert_eq!(m.first_match(&q, "xx cache"), Some(3));
+        let spans = m.term_matches(&q, "a cache; every vice tion");
+        assert_eq!(spans[0].map(|s| s.1), Some(5));
+        assert!(spans[1].unwrap().1 > 8, "{spans:?}");
     }
 }

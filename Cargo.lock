@@ -4422,6 +4422,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mlc-memory"
+version = "0.1.0"
+dependencies = [
+ "mlc-index",
+ "mlc-protocol",
+ "serde",
+ "tempfile",
+ "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
 name = "mlc-policy"
 version = "0.1.0"
 dependencies = [

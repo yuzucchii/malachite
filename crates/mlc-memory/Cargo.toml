@@ -1,0 +1,17 @@
+[package]
+name = "mlc-memory"
+description = "Fuzzy-first, graph-aware memory retrieval: per-query matching over memory records, no index."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mlc-protocol.workspace = true
+# The fuzzy matcher of the code search, reused (documented exception: memory → index).
+mlc-index.workspace = true
+serde.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

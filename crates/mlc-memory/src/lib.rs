@@ -1,0 +1,128 @@
+//! # mlc-memory — fuzzy-first, graph-aware memory retrieval
+//!
+//! Spec: `docs/specs/memory-retrieval.md`. Memory is per category (project)
+//! plus a global tier; a search covers the current category and the global tier.
+//!
+//! * [`retrieval`]: the search. The ranking weights are constants at the top of
+//!   that module; [`Config`] overrides them from `$MLC_HOME/memory/weights.toml`
+//!   and adds the alias map (`aliases.toml`). Both files are hand-edited.
+//! * [`seed`]: alias-map proposals from decision titles and change messages
+//!   (written to `aliases.proposed.toml`, never merged silently).
+//! * [`check_write`]: what a searchable record must look like.
+//!
+//! **No index, by construction.** Searching needs nothing prepared in advance:
+//! records come from a [`MemorySource`] at call time, matching runs per query
+//! (with `mlc-index`'s fuzzy matcher), and pin versions are resolved through a
+//! [`PinResolver`] only for the hits returned. This crate writes no files
+//! except the alias proposal, and only when asked.
+//!
+//! Core-crate layering: this crate depends on `mlc-protocol` and on `mlc-index`
+//! (for its fuzzy matcher; a documented exception like `providers → auth`). It
+//! never touches the store or the VCS; mlcd implements the two seams.
+
+pub mod config;
+pub mod retrieval;
+pub mod seed;
+
+pub use config::{AliasMap, Config, Weights};
+pub use retrieval::{
+    MemorySource, NoPins, PinResolver, PinState, SearchRequest, Session, SourceError, search, DEFAULT_LIMIT, MAX_LIMIT,
+};
+
+use mlc_protocol::{MemoryTier, NewMemory};
+
+/// Searchable titles are at most this long (characters).
+pub const MAX_TITLE_CHARS: usize = 200;
+/// Searchable bodies are at most this long: memory records are short. Longer
+/// notes belong in a room (the transcript) or the unindexed tier.
+pub const MAX_BODY_CHARS: usize = 2_000;
+/// Unindexed records are at most this long.
+pub const MAX_UNINDEXED_BODY_CHARS: usize = 100_000;
+pub const MAX_TAGS: usize = 16;
+pub const MAX_TAG_CHARS: usize = 40;
+pub const MAX_PATHS: usize = 32;
+pub const MAX_LINKS: usize = 32;
+
+/// Check and tidy a record before it is written: trims the title, lowercases
+/// and dedupes tags, dedupes paths and links. Errors are meant for the writer
+/// (agent or human).
+pub fn check_write(mut n: NewMemory) -> Result<NewMemory, String> {
+    n.title = n.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if n.title.is_empty() {
+        return Err("a memory record needs a title".into());
+    }
+    if n.title.chars().count() > MAX_TITLE_CHARS {
+        return Err(format!("the title is longer than {MAX_TITLE_CHARS} characters: keep it to one line"));
+    }
+    n.body = n.body.trim().to_string();
+    let max_body = match n.tier {
+        MemoryTier::Searchable => MAX_BODY_CHARS,
+        MemoryTier::Unindexed => MAX_UNINDEXED_BODY_CHARS,
+    };
+    if n.body.chars().count() > max_body {
+        return Err(match n.tier {
+            MemoryTier::Searchable => format!(
+                "the body is longer than {MAX_BODY_CHARS} characters: searchable records are short (a decision, a constraint, a one-line summary). Put the details in a message and link to it, or write it to the unindexed tier"
+            ),
+            MemoryTier::Unindexed => format!("the body is longer than {MAX_UNINDEXED_BODY_CHARS} characters"),
+        });
+    }
+    let mut tags: Vec<String> = Vec::new();
+    for t in &n.tags {
+        let t = t.trim().trim_start_matches('#').to_lowercase();
+        if t.is_empty() || tags.contains(&t) {
+            continue;
+        }
+        if t.chars().count() > MAX_TAG_CHARS {
+            return Err(format!("tag `{t}` is longer than {MAX_TAG_CHARS} characters"));
+        }
+        tags.push(t);
+    }
+    if tags.len() > MAX_TAGS {
+        return Err(format!("at most {MAX_TAGS} tags"));
+    }
+    n.tags = tags;
+    let mut paths: Vec<String> = Vec::new();
+    for p in &n.paths {
+        let p = p.trim().trim_start_matches("./").to_string();
+        if !p.is_empty() && !paths.contains(&p) {
+            paths.push(p);
+        }
+    }
+    if paths.len() > MAX_PATHS {
+        return Err(format!("at most {MAX_PATHS} pinned paths"));
+    }
+    n.paths = paths;
+    n.derived_from.dedup();
+    n.depends_on.dedup();
+    if n.derived_from.len() + n.depends_on.len() > MAX_LINKS {
+        return Err(format!("at most {MAX_LINKS} links"));
+    }
+    Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_write_tidies_and_bounds() {
+        let n = check_write(NewMemory {
+            title: "  Use   WAL  ".into(),
+            body: " why \n".into(),
+            tags: vec!["#Store".into(), "store".into(), " ".into()],
+            paths: vec!["./src/a.rs".into(), "src/a.rs".into()],
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!((n.title.as_str(), n.body.as_str()), ("Use WAL", "why"));
+        assert_eq!(n.tags, ["store"]);
+        assert_eq!(n.paths, ["src/a.rs"]);
+        assert!(check_write(NewMemory { title: " ".into(), ..Default::default() }).is_err());
+        let long = "x".repeat(MAX_BODY_CHARS + 1);
+        assert!(check_write(NewMemory { title: "t".into(), body: long.clone(), ..Default::default() }).is_err());
+        assert!(
+            check_write(NewMemory { title: "t".into(), body: long, tier: MemoryTier::Unindexed, ..Default::default() }).is_ok()
+        );
+    }
+}
