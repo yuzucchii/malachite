@@ -482,15 +482,87 @@ fn blank_reasoning_delta(delta: &PartDelta) -> Option<PartDelta> {
 
 // ───────────────────────────── error helpers ─────────────────────────────
 
+/// Words that name storage internals (docs/VCS_GC_PLAN.md §0, constraint 3).
+/// They may appear in `tracing` logs, never in a message a person reads.
+pub(crate) const PLUMBING_TERMS: &[&str] =
+    &["epoch", "segment", "pack", "cruft", "unreachable", "mark", "sweep", "ref", "refs", "repack", "gc", "garbage", "object", "blob", "tree"];
+
+/// Does `text` contain a [`PLUMBING_TERMS`] word (case-insensitive; words are
+/// split at anything that is not a letter or digit, and at camelCase humps;
+/// plurals and `-ed`/`-ing` forms count)?
+pub(crate) fn has_plumbing_term(text: &str) -> bool {
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for c in text.chars() {
+        if !c.is_alphanumeric() {
+            words.push(std::mem::take(&mut cur));
+            prev_lower = false;
+            continue;
+        }
+        if c.is_uppercase() && prev_lower {
+            words.push(std::mem::take(&mut cur));
+        }
+        prev_lower = c.is_lowercase() || c.is_ascii_digit();
+        cur.extend(c.to_lowercase());
+    }
+    words.push(cur);
+    words.iter().filter(|w| !w.is_empty()).any(|w| {
+        PLUMBING_TERMS.iter().any(|t| {
+            w == t || w.strip_prefix(t).is_some_and(|rest| matches!(rest, "s" | "es" | "ed" | "ing"))
+        })
+    })
+}
+
+/// The message people see when the history store fails internally; the
+/// detail goes to `mlcd.log`.
+pub(crate) const STORE_PROBLEM: &str = "Malachite's history store reported an internal problem (details in mlcd.log)";
+
+/// The ONE mapping from [`VcsError`] to what a person reads (CLI, UI, agent
+/// tool output). No message contains a [`PLUMBING_TERMS`] word: internal
+/// details are logged with `tracing` and replaced by user terms.
 pub(crate) fn vcs_err(e: VcsError) -> RpcError {
-    let code = match &e {
-        VcsError::NotFound(_) | VcsError::NoSuchBranch(_) => ErrorCode::NotFound,
-        VcsError::BranchExists(_) | VcsError::Stale { .. } | VcsError::Dirty => ErrorCode::Conflict,
-        VcsError::InvalidBranchName(_) | VcsError::InvalidPath(_) | VcsError::NotAGitRepo(_) => ErrorCode::BadRequest,
-        VcsError::ActorClosed | VcsError::ActorCrashed => ErrorCode::Unavailable,
-        _ => ErrorCode::Internal,
+    let internal = |e: &VcsError| {
+        tracing::warn!("vcs: {e}");
+        RpcError::new(ErrorCode::Internal, STORE_PROBLEM)
     };
-    RpcError::new(code, e.to_string())
+    match &e {
+        // Store-level misses ("object <id>") are a change that storage upkeep released.
+        VcsError::NotFound(what) if has_plumbing_term(what) => {
+            tracing::debug!("vcs: {e}");
+            RpcError::new(ErrorCode::NotFound, "this change is no longer available")
+        }
+        VcsError::NotFound(what) => RpcError::new(ErrorCode::NotFound, format!("not found: {what}")),
+        VcsError::NoLongerAvailable(_) => {
+            tracing::debug!("vcs: {e}");
+            RpcError::new(ErrorCode::NotFound, "this change is no longer available")
+        }
+        VcsError::NoSuchBranch(b) => RpcError::new(ErrorCode::NotFound, format!("no such branch: {b}")),
+        VcsError::NotRecoverable(b) => RpcError::new(ErrorCode::NotFound, format!("{b} can no longer be recovered")),
+        VcsError::BranchExists(b) => RpcError::new(ErrorCode::Conflict, format!("branch already exists: {b}")),
+        VcsError::Stale { branch, .. } => {
+            tracing::debug!("vcs: {e}");
+            RpcError::new(ErrorCode::Conflict, format!("branch {branch} changed while this was running; try again"))
+        }
+        VcsError::Dirty => RpcError::new(ErrorCode::Conflict, "the working copy has uncommitted changes"),
+        VcsError::NothingToUndo(b) => RpcError::new(ErrorCode::Conflict, format!("nothing more to undo on {b}")),
+        VcsError::InvalidBranchName(b) => RpcError::bad_request(format!("invalid branch name: {b}")),
+        VcsError::InvalidPath(p) => RpcError::bad_request(format!("invalid path: {p}")),
+        VcsError::NotAGitRepo(p) => RpcError::bad_request(format!("not a git repository: {}", p.display())),
+        VcsError::ActorClosed => RpcError::new(ErrorCode::Unavailable, "this working copy is closed"),
+        VcsError::ActorCrashed => {
+            tracing::warn!("vcs: {e}");
+            RpcError::new(ErrorCode::Unavailable, "this working copy hit an internal problem and was restarted; try again")
+        }
+        VcsError::Git(_) => {
+            tracing::warn!("vcs: {e}");
+            RpcError::new(ErrorCode::Internal, "git reported a problem with the project's repository (details in mlcd.log)")
+        }
+        VcsError::Io { .. } | VcsError::IoPlain(_) | VcsError::Corrupt(_) => internal(&e),
+        // Free-form: shown when it speaks the user's language, else logged.
+        VcsError::Other(msg) if !has_plumbing_term(msg) => RpcError::new(ErrorCode::Internal, msg.clone()),
+        VcsError::Other(_) => internal(&e),
+    }
 }
 
 pub(crate) fn index_err(e: mlc_index::IndexError) -> RpcError {
@@ -529,7 +601,7 @@ pub(crate) fn slug(s: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{blank_reasoning_delta, scrub_reasoning, slug};
+    use super::{blank_reasoning_delta, has_plumbing_term, scrub_reasoning, slug};
     use mlc_protocol::*;
 
     #[test]
@@ -561,6 +633,89 @@ mod tests {
         m.parts[0] = Part::Reasoning { text: "old row".into() };
         scrub_reasoning(&mut m);
         assert_eq!(m.parts, vec![Part::Text { text: "hello world".into() }]);
+    }
+
+    #[test]
+    fn plumbing_terms_are_words() {
+        use super::has_plumbing_term as t;
+        for bad in ["GC", "run gc", "vcs_gc", "VcsGc", "objects", "Blob", "refs/heads", "the tree", "unreachable", "repacked", "segment 3", "marked", "Garbage"] {
+            assert!(t(bad), "{bad}");
+        }
+        for ok in ["worktree", "subtrees", "package", "marker", "gcc", "remark", "objective", "undo the last change", "no such branch: agent/x-1a2b"] {
+            assert!(!t(ok), "{ok}");
+        }
+    }
+
+    /// Every [`VcsError`] variant, with payloads as plumbing-heavy as the
+    /// library produces, maps to a message without a plumbing word.
+    #[test]
+    fn vcs_errors_never_name_storage_internals() {
+        use mlc_vcs::VcsError as E;
+        use std::path::PathBuf;
+        fn listed(e: &E) {
+            // Fails to compile when a variant is added: add it to `all` below.
+            match e {
+                E::Io { .. }
+                | E::IoPlain(_)
+                | E::NotFound(_)
+                | E::NoSuchBranch(_)
+                | E::BranchExists(_)
+                | E::InvalidBranchName(_)
+                | E::InvalidPath(_)
+                | E::Stale { .. }
+                | E::Dirty
+                | E::Corrupt(_)
+                | E::Git(_)
+                | E::NotAGitRepo(_)
+                | E::ActorClosed
+                | E::ActorCrashed
+                | E::NoLongerAvailable(_)
+                | E::NothingToUndo(_)
+                | E::NotRecoverable(_)
+                | E::Other(_) => {}
+            }
+        }
+        let io = || std::io::Error::other("gc: segment seg-x-1 of the object store");
+        let all = vec![
+            E::Io { path: PathBuf::from("/data/vcs/objects/seg-gc-1-0"), source: io() },
+            E::IoPlain(io()),
+            E::NotFound(format!("object {}", "ab".repeat(32))),
+            E::NotFound("object abc (not in objects/cruft)".into()),
+            E::NotFound("revision 1234".into()),
+            E::NoSuchBranch("agent/fix-1a2b".into()),
+            E::BranchExists("agent/fix-1a2b".into()),
+            E::InvalidBranchName("a..b".into()),
+            E::InvalidPath("../x".into()),
+            E::Stale { branch: "main".into(), expected: "ref a".into(), found: "ref b".into() },
+            E::Dirty,
+            E::Corrupt("gc: record of blob abc not where the index says (tree, segment, pack)".into()),
+            E::Git("refs/heads/malachite/main is a symbolic ref; object missing".into()),
+            E::NotAGitRepo(PathBuf::from("/Users/me/proj")),
+            E::ActorClosed,
+            E::ActorCrashed,
+            E::NoLongerAvailable(format!("object {}", "cd".repeat(32))),
+            E::NothingToUndo("main".into()),
+            E::NotRecoverable("agent/fix-1a2b".into()),
+            E::Other("gc: edge sidecar of seg-1 too large; unreachable epoch mark sweep garbage".into()),
+            E::Other("branch main has no changesets to export".into()),
+        ];
+        for e in all {
+            listed(&e);
+            let debug = format!("{e:?}");
+            let r = super::vcs_err(e);
+            assert!(!has_plumbing_term(&r.message), "{debug} -> {:?}", r.message);
+            assert!(!has_plumbing_term(&r.to_string()), "{debug} -> {r}");
+        }
+        let r = super::vcs_err(E::NoLongerAvailable("x".into()));
+        assert_eq!((r.code, r.message.as_str()), (ErrorCode::NotFound, "this change is no longer available"));
+        let r = super::vcs_err(E::NotFound(format!("object {}", "ab".repeat(32))));
+        assert_eq!((r.code, r.message.as_str()), (ErrorCode::NotFound, "this change is no longer available"));
+        let r = super::vcs_err(E::NothingToUndo("main".into()));
+        assert_eq!((r.code, r.message.as_str()), (ErrorCode::Conflict, "nothing more to undo on main"));
+        let r = super::vcs_err(E::NotRecoverable("agent/x".into()));
+        assert_eq!((r.code, r.message.as_str()), (ErrorCode::NotFound, "agent/x can no longer be recovered"));
+        let r = super::vcs_err(E::Other("branch main has no changesets to export".into()));
+        assert_eq!(r.message, "branch main has no changesets to export");
     }
 
     #[test]

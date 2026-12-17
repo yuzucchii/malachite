@@ -502,23 +502,16 @@ pub enum VcsCmd {
         #[arg(short, long)]
         branch: Option<String>,
     },
-    /// Garbage-collect the project's object store (mlcd also does this on its
-    /// own when idle). Collected objects stay recoverable for 24 h. Large
-    /// stores may need more than the 30 s one-shot deadline: add `--for 10m`.
-    Gc {
+    /// Undo the last change on a branch (default main). Repeat to go further back.
+    Undo {
         project: String,
-        /// Only report what would be collected.
-        #[arg(long)]
-        dry_run: bool,
-        /// Repack every segment, whatever its live ratio.
-        #[arg(long)]
-        aggressive: bool,
-        /// Bring a collected object (hex id) back from the cruft directory instead.
-        #[arg(long, value_name = "ID", conflicts_with_all = ["dry_run", "aggressive"])]
-        recover: Option<String>,
+        /// Branch to undo on (default main).
+        branch: Option<String>,
     },
-    /// Verify every reachable object of the project (read-only).
-    Fsck { project: String },
+    /// Branches deleted recently enough to be recovered.
+    Deleted { project: String },
+    /// Bring back a deleted branch as it was when it was deleted (see `mlc vcs deleted`).
+    Recover { project: String, branch: String },
 }
 
 #[cfg(test)]

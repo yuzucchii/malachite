@@ -119,3 +119,27 @@ The owner was away while these were made. Each entry gives the decision and the 
     tab switch only if the widget puts them in `save_state`.
 40. **Finishing a task releases the working copy only if it can be snapshotted.** If the commit fails or the
     workspace can't be opened, the files stay on disk. The target dir and the sandbox tmp are always removed.
+
+### VCS GC is porcelain-only (owner, 2026-12-17, after poison-ivy's plan update)
+41. **poison-ivy's §0 constraints replace decision 29's `--recover`.** Users touch only porcelain: no request,
+    command or setting addresses storage internals, and plumbing words never reach CLI help or output, UI strings or
+    human-facing errors (`vcs_err` is the one mapping; an `mlc-cli` test enforces the word list over help and
+    request names). `VcsGc`, `VcsGcRecover`, `VcsFsck` and `Event::GcFinished` were removed from the protocol. This
+    is a deliberate exception to "additive only": they shipped the same day and had no other users.
+42. **Recovery by intent:** `VcsUndo`, `DeletedBranches` and `RecoverBranch` (`mlc vcs undo|deleted|recover`),
+    within the op-log window (30 days + last 50 entries per branch). Cruft (24 h) stays an internal safety net,
+    reachable only from `mlc-vcs-dev`.
+43. **GC never blocks porcelain:** it waits while a commit, merge or checkout is in flight, holds the finalize gate
+    for at most `GATE_BUDGET` before abandoning the cycle, and backs off exponentially after errors.
+
+### Roadmap after GC (owner, 2026-12-17; see docs/ROADMAP.md)
+44. **Fingerprints, depot and conflict engine** (`docs/VCS_FINGERPRINT_PLAN.md`):
+    - the depot is a separate process under sub-zero;
+    - merges premerge line edits and leave the rest as a pick between versions;
+    - the agent proposes and the human sees (who, why), with code shown only on request;
+    - working copies are the whole tree, cloned from a shared fingerprint cache.
+45. **Agents become persistent** (`docs/specs/agentic-ui.md`), replacing the task-scoped rule in 26 and step 2. An
+    online-idle agent still releases its process after 10 idle minutes and resumes with `--resume`. One
+    `@chordinator` per project.
+46. **Memory is fuzzy-first,** with no embeddings and no pre-scan. It is per project, plus a global tier.
+47. **Subscription usage is reported in tokens.** Its cost shows as "subscription".

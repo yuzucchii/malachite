@@ -1,7 +1,7 @@
 //! [`DaemonEnv`]: the daemon's implementation of `mlc_agent::AgentEnv`,
 //! backed by the store, policy, sandbox, VCS and code index.
 
-use crate::core::{Core, RpcResult, blocking, index_err};
+use crate::core::{Core, RpcResult, blocking, index_err, vcs_err};
 use anyhow::{Context, Result, anyhow, bail};
 use mlc_agent::{AgentCtx, AgentEnv, ChannelListing, DirEntry, ExecOutput, ExecRequest};
 use mlc_policy::CommandCtx;
@@ -249,12 +249,12 @@ impl AgentEnv for DaemonEnv {
 
     async fn vcs_status(&self, ctx: &AgentCtx) -> Result<Vec<FileChange>> {
         let ws = self.core.workspace_for(ctx).await.map_err(rpc)?;
-        ws.status().await.map_err(|e| anyhow!("{e}"))
+        ws.status().await.map_err(|e| rpc(vcs_err(e)))
     }
 
     async fn vcs_diff(&self, ctx: &AgentCtx, path: Option<&str>) -> Result<Vec<FileChange>> {
         let ws = self.core.workspace_for(ctx).await.map_err(rpc)?;
-        let mut changes = ws.diff().await.map_err(|e| anyhow!("{e}"))?;
+        let mut changes = ws.diff().await.map_err(|e| rpc(vcs_err(e)))?;
         if let Some(p) = path.map(|p| p.trim_matches('/')).filter(|p| !p.is_empty() && *p != ".") {
             let dir = format!("{p}/");
             changes.retain(|c| c.path == p || c.path.starts_with(&dir));
@@ -264,14 +264,14 @@ impl AgentEnv for DaemonEnv {
 
     async fn commit(&self, ctx: &AgentCtx, message: &str) -> Result<Option<ChangesetInfo>> {
         let ws = self.core.workspace_for(ctx).await.map_err(rpc)?;
-        ws.commit(Author::Agent(ctx.agent), message).await.map_err(|e| anyhow!("{e}"))
+        ws.commit(Author::Agent(ctx.agent), message).await.map_err(|e| rpc(vcs_err(e)))
     }
 
     async fn delete_file(&self, ctx: &AgentCtx, path: &str) -> Result<()> {
         let ws = self.core.workspace_for(ctx).await.map_err(rpc)?;
         let removed = ws.delete_file(path).await;
         self.core.touch_agent_index(ctx.agent);
-        let removed = removed.map_err(|e| anyhow!("{e}"))?;
+        let removed = removed.map_err(|e| rpc(vcs_err(e)))?;
         if removed.is_empty() {
             bail!("no such file in the workspace: {path}");
         }

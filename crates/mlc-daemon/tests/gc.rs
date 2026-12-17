@@ -1,73 +1,129 @@
-//! VCS garbage collection through the daemon: `VcsGc` (dry run + sweep),
-//! `VcsFsck`, `VcsGcRecover` errors and the `GcFinished` event.
+//! Automatic storage upkeep: the scheduler's rules (`mlc_daemon::gc`). There
+//! is no request for it (docs/VCS_GC_PLAN.md §0), so nothing here goes
+//! through RPC except the check that such requests do not exist.
 
-use mlc_client::Client;
-use mlc_daemon::{Daemon, DaemonConfig};
-use mlc_protocol::*;
-use std::sync::Arc;
-use std::time::Duration;
+use mlc_daemon::gc::*;
+use std::time::{Duration, Instant};
 
-const WAIT: Duration = Duration::from_secs(30);
+const MIN: Duration = Duration::from_secs(60);
+const HOUR: Duration = Duration::from_secs(3600);
 
-#[tokio::test]
-async fn gc_fsck_and_recover_via_rpc() {
-    let home = tempfile::Builder::new().prefix("mlcgc").tempdir().unwrap();
-    // SAFETY: single-test binary; set before the daemon starts.
-    unsafe { std::env::set_var("MLC_HOME", home.path()) };
-    let project = home.path().join("proj");
-    std::fs::create_dir_all(project.join("src")).unwrap();
-    std::fs::write(project.join("src/lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
-    std::fs::write(project.join("README.md"), "# gc\n").unwrap();
+#[test]
+fn nothing_is_due_right_after_first_sight() {
+    let t0 = Instant::now();
+    let s = CatSchedule::new(t0, 1_000);
+    assert!(!s.due(1_000, 10, t0));
+    assert!(!s.due(1_000, 10, t0 + MIN));
+    // Even a trigger waits for the minimum interval.
+    assert!(!s.due(1_000 + OBJECTS_TRIGGER + 1, 10, t0 + MIN));
+    assert!(!s.due(1_000, SEGMENTS_TRIGGER + 1, t0 + MIN));
+}
 
-    let mut cfg = DaemonConfig::with_data_dir(home.path().join("h"));
-    cfg.token_store = Some(Arc::new(mlc_auth::MemoryTokenStore::new()));
-    cfg.index_watch = false;
-    cfg.sandbox = false;
-    cfg.allow_network = false;
-    cfg.claude_binary = Some(home.path().join("no-claude-here"));
-    let d = Daemon::start(cfg).await.expect("daemon starts");
-    let c = Client::connect(d.socket_path(), "gc-test").await.unwrap();
-    c.call(Request::Subscribe { category: None }).await.unwrap();
-    let mut events = c.events();
+#[test]
+fn triggers() {
+    let t0 = Instant::now();
+    let s = CatSchedule::new(t0, 1_000);
+    let t = t0 + MIN_INTERVAL;
+    assert!(!s.due(1_000, 10, t));
+    assert!(!s.due(1_000 + OBJECTS_TRIGGER, 10, t), "the object trigger is strictly greater");
+    assert!(s.due(1_000 + OBJECTS_TRIGGER + 1, 10, t));
+    assert!(!s.due(1_000, SEGMENTS_TRIGGER, t), "the segment trigger is strictly greater");
+    assert!(s.due(1_000, SEGMENTS_TRIGGER + 1, t));
+    assert!(!s.due(1_000, 10, t0 + MAX_INTERVAL - MIN));
+    assert!(s.due(1_000, 10, t0 + MAX_INTERVAL));
+    // A shrinking store (a cycle freed objects) never underflows.
+    assert!(!s.due(10, 10, t));
+}
 
-    let Response::Category(cat) = c.call(Request::CreateCategory { name: "gc".into(), root: project.clone() }).await.unwrap() else {
-        panic!("category")
-    };
+#[test]
+fn a_completed_cycle_resets_the_clock_and_the_baseline() {
+    let t0 = Instant::now();
+    let mut s = CatSchedule::new(t0, 1_000);
+    let t1 = t0 + MAX_INTERVAL;
+    assert!(s.due(1_000, 10, t1));
+    s.record(Outcome::Done, 800, t1);
+    assert!(!s.due(800, 10, t1 + MIN));
+    assert!(!s.due(800 + OBJECTS_TRIGGER + 1, 10, t1 + MIN), "minimum interval after a cycle");
+    assert!(s.due(800 + OBJECTS_TRIGGER + 1, 10, t1 + MIN_INTERVAL));
+    assert!(s.due(800, 10, t1 + MAX_INTERVAL));
+}
 
-    // Dry run: report only, no event.
-    let Response::Gc(dry) = c.call(Request::VcsGc { category: cat.id, dry_run: true, aggressive: false }).await.unwrap() else {
-        panic!("gc report")
-    };
-    assert!(dry.dry_run);
-    assert!(dry.objects > 0, "the imported project is in the store: {dry:?}");
-    assert_eq!(dry.missing, 0);
+#[test]
+fn backoff_doubles_from_one_minute_up_to_six_hours() {
+    assert_eq!(BACKOFF_BASE, MIN);
+    assert_eq!(BACKOFF_CAP, 6 * HOUR);
+    assert_eq!(backoff(0), Duration::ZERO);
+    assert_eq!(backoff(1), MIN);
+    assert_eq!(backoff(2), 2 * MIN);
+    assert_eq!(backoff(3), 4 * MIN);
+    assert_eq!(backoff(9), 256 * MIN);
+    assert_eq!(backoff(10), 6 * HOUR, "512 min is capped");
+    assert_eq!(backoff(64), 6 * HOUR);
+    assert_eq!(backoff(u32::MAX), 6 * HOUR);
+}
 
-    // Sweep: publishes GcFinished.
-    let Response::Gc(r) = c.call(Request::VcsGc { category: cat.id, dry_run: false, aggressive: true }).await.unwrap() else {
-        panic!("gc report")
-    };
-    assert!(!r.dry_run);
-    let deadline = tokio::time::Instant::now() + WAIT;
-    loop {
-        let ev = tokio::time::timeout_at(deadline, events.recv()).await.expect("GcFinished in time").unwrap();
-        if let Event::GcFinished { category, report } = ev {
-            assert_eq!(category, cat.id);
-            assert_eq!(report.cycle, r.cycle);
-            break;
-        }
+#[test]
+fn failures_back_off_per_category_and_success_resets() {
+    let t0 = Instant::now();
+    let mut s = CatSchedule::new(t0, 0);
+    let mut t = t0 + MAX_INTERVAL;
+    for n in 1..=12u32 {
+        assert!(s.due(0, 10, t), "attempt {n} is due");
+        s.record(Outcome::Failed, 0, t);
+        assert_eq!(s.failures(), n);
+        let wait = backoff(n);
+        assert_eq!(s.retry_at(), Some(t + wait));
+        assert!(!s.due(0, 10, t + wait - Duration::from_secs(1)), "still backing off after failure {n}");
+        // Not even a trigger shortens the wait.
+        assert!(!s.due(u64::MAX, u64::MAX, t + wait - Duration::from_secs(1)));
+        t += wait;
     }
+    assert!(s.due(0, 10, t));
+    s.record(Outcome::Done, 0, t);
+    assert_eq!(s.failures(), 0);
+    assert_eq!(s.retry_at(), None);
+    assert!(!s.due(0, 10, t + MIN));
 
-    // Everything reachable is intact after the sweep.
-    let Response::Fsck(f) = c.call(Request::VcsFsck { category: cat.id }).await.unwrap() else { panic!("fsck") };
-    assert!(f.reachable > 0);
-    assert_eq!(f.reachable, f.verified);
-    assert!(f.missing.is_empty() && f.corrupt.is_empty(), "{f:?}");
+    // Another category's failures do not affect this one.
+    let other = CatSchedule::new(t0, 0);
+    assert!(other.due(0, 10, t0 + MAX_INTERVAL));
+}
 
-    // Recover: bad ids are rejected, unknown ones are not found.
-    let e = c.call(Request::VcsGcRecover { category: cat.id, id: "nope".into() }).await.unwrap_err();
-    assert!(e.to_string().contains("not an object id"), "{e}");
-    let e = c.call(Request::VcsGcRecover { category: cat.id, id: "ab".repeat(32) }).await;
-    assert!(e.is_err(), "an id that was never stored cannot be recovered");
+#[test]
+fn an_abandoned_cycle_is_retried_next_tick_and_is_not_a_failure() {
+    let t0 = Instant::now();
+    let mut s = CatSchedule::new(t0, 0);
+    let t = t0 + MAX_INTERVAL;
+    s.record(Outcome::Abandoned, 0, t);
+    assert_eq!(s.failures(), 0);
+    assert_eq!(s.retry_at(), None);
+    assert!(s.due(0, 10, t + TICK));
 
-    d.shutdown().await;
+    // After failures, an abandoned retry keeps the failure count but does not back off.
+    s.record(Outcome::Failed, 0, t);
+    s.record(Outcome::Failed, 0, t + backoff(1));
+    assert_eq!(s.failures(), 2);
+    let t2 = t + backoff(1) + backoff(2);
+    s.record(Outcome::Abandoned, 0, t2);
+    assert_eq!(s.failures(), 2);
+    assert!(s.due(0, 10, t2 + TICK));
+    // A later failure continues the backoff where it was.
+    s.record(Outcome::Failed, 0, t2 + TICK);
+    assert_eq!(s.failures(), 3);
+    assert_eq!(s.retry_at(), Some(t2 + TICK + backoff(3)));
+}
+
+#[test]
+fn the_tick_is_shorter_than_the_first_backoff_and_the_minimum_interval() {
+    assert!(TICK <= BACKOFF_BASE);
+    assert!(TICK < MIN_INTERVAL);
+    assert!(MIN_INTERVAL < MAX_INTERVAL);
+}
+
+#[test]
+fn there_is_no_request_for_storage_upkeep() {
+    for op in ["vcs_gc", "vcs_gc_recover", "vcs_fsck", "gc", "fsck"] {
+        let frame = format!(r#"{{"op":"{op}","category":"cat_01JAAAAAAAAAAAAAAAAAAAAAAA"}}"#);
+        assert!(serde_json::from_str::<mlc_protocol::Request>(&frame).is_err(), "`{op}` must not be a request");
+    }
 }

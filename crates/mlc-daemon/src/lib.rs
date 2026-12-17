@@ -28,7 +28,9 @@ mod config;
 mod core;
 mod delegate;
 mod env;
-mod gc;
+/// Automatic storage upkeep. Public only so its schedule can be tested (`tests/gc.rs`).
+#[doc(hidden)]
+pub mod gc;
 mod handlers;
 mod ops;
 mod server;

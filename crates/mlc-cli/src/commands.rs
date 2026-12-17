@@ -1676,61 +1676,95 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
                 }
             }
         }
-        VcsCmd::Gc { project, dry_run, aggressive, recover } => {
+        VcsCmd::Undo { project, branch } => {
             let cat = resolve_category(c, &project).await?;
-            if let Some(id) = recover {
-                c.call(Request::VcsGcRecover { category: cat.id, id: id.clone() }).await?;
-                if ctx.json {
-                    out_json(&serde_json::json!({ "recovered": id }));
-                } else {
-                    outln(&format!("recovered {} (reference it before the next-but-one gc, or it is collected again)", yellow(&id)));
-                }
-                return Ok(0);
-            }
-            let Response::Gc(r) = c.call(Request::VcsGc { category: cat.id, dry_run, aggressive }).await? else {
-                return Err(anyhow!("unexpected answer from mlcd"));
+            let b = branch.clone().unwrap_or_else(|| "main".into());
+            let head = match c
+                .call(Request::VcsUndo {
+                    category: cat.id,
+                    branch,
+                })
+                .await?
+            {
+                Response::Undone { head } => head,
+                other => return Err(unexpected(&other)),
             };
             if ctx.json {
-                out_json(&r);
-                return Ok(0);
-            }
-            let verb = if r.dry_run { "would free" } else { "freed" };
-            outln(&format!(
-                "{} {}: {verb} {} ({} of {} objects unreachable), checkout caches {}, segments {} → {}{}",
-                if r.dry_run { dim("dry run") } else { bold(&format!("gc cycle {}", r.cycle)) },
-                bold(&cat.name),
-                bold(&crate::format::bytes(r.bytes_freed)),
-                r.condemned,
-                r.objects,
-                crate::format::bytes(r.checkout_bytes_freed),
-                r.segments_in,
-                r.segments_out,
-                dim(&format!("  ({} ms, mark {} ms)", r.total_ms, r.mark_ms)),
-            ));
-            if r.cruft_bytes > 0 {
-                outln(&dim(&format!("{} recoverable for 24 h (mlc vcs gc {} --recover <id>)", crate::format::bytes(r.cruft_bytes), project)));
-            }
-            if r.missing > 0 {
-                eprintln!("{} {} referenced objects are missing: run `mlc vcs fsck {project}`", red("warning:"), r.missing);
+                out_json(&head);
+            } else if head.id == ChangesetId::NULL {
+                outln(&format!(
+                    "undid the last change on {}; it has no changes now",
+                    bold(&b)
+                ));
+            } else {
+                outln(&format!(
+                    "undid the last change on {} → {}  {}",
+                    bold(&b),
+                    yellow(&head.id.short()),
+                    truncate(head.message.lines().next().unwrap_or(""), 72)
+                ));
             }
         }
-        VcsCmd::Fsck { project } => {
+        VcsCmd::Deleted { project } => {
             let cat = resolve_category(c, &project).await?;
-            let Response::Fsck(r) = c.call(Request::VcsFsck { category: cat.id }).await? else {
-                return Err(anyhow!("unexpected answer from mlcd"));
+            let list = match c
+                .call(Request::DeletedBranches { category: cat.id })
+                .await?
+            {
+                Response::DeletedBranches(v) => v,
+                other => return Err(unexpected(&other)),
             };
             if ctx.json {
-                out_json(&r);
-            } else {
-                outln(&format!("{} reachable, {} verified", r.reachable, r.verified));
-                for m in &r.missing {
-                    outln(&format!("{} {m}", red("missing")));
-                }
-                for m in &r.corrupt {
-                    outln(&format!("{} {m}", red("corrupt")));
-                }
+                out_json(&list);
+                return Ok(0);
             }
-            return Ok(if r.missing.is_empty() && r.corrupt.is_empty() { 0 } else { 1 });
+            if list.is_empty() {
+                outln(&dim("no deleted branches to recover"));
+                return Ok(0);
+            }
+            let now = now_ms();
+            let rows: Vec<Vec<String>> = list
+                .iter()
+                .map(|d| {
+                    let last = match &d.last_change {
+                        Some(cs) => format!(
+                            "{}  {}",
+                            yellow(&cs.id.short()),
+                            truncate(cs.message.lines().next().unwrap_or(""), 60)
+                        ),
+                        None => dim("no changes"),
+                    };
+                    vec![bold(&d.name), dim(&ago(d.deleted_ms, now)), last]
+                })
+                .collect();
+            out(&table(&["BRANCH", "DELETED", "LAST CHANGE"], &rows));
+            outln(&dim(&format!(
+                "bring one back with: mlc vcs recover {project} <branch>"
+            )));
+        }
+        VcsCmd::Recover { project, branch } => {
+            let cat = resolve_category(c, &project).await?;
+            let b = match c
+                .call(Request::RecoverBranch {
+                    category: cat.id,
+                    name: branch,
+                })
+                .await?
+            {
+                Response::BranchRecovered(b) => b,
+                other => return Err(unexpected(&other)),
+            };
+            if ctx.json {
+                out_json(&b);
+            } else if b.head == ChangesetId::NULL {
+                outln(&format!("recovered {} (it has no changes)", bold(&b.name)));
+            } else {
+                outln(&format!(
+                    "recovered {} at {}",
+                    bold(&b.name),
+                    yellow(&b.head.short())
+                ));
+            }
         }
         VcsCmd::Export { project, branch } => {
             let cat = resolve_category(c, &project).await?;

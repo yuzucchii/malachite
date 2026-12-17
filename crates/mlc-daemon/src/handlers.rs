@@ -34,13 +34,7 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
             Response::Ok
         }
 
-        // ── VCS GC / sub-zero proxy (implemented by their workstreams) ──
-        Request::VcsGc { category, dry_run, aggressive } => Response::Gc(crate::gc::run(core, category, dry_run, aggressive).await?),
-        Request::VcsGcRecover { category, id } => {
-            crate::gc::recover(core, category, &id).await?;
-            Response::Ok
-        }
-        Request::VcsFsck { category } => Response::Fsck(crate::gc::fsck(core, category).await?),
+        // ── sub-zero proxy ──
         Request::Subzero { request } => return crate::subzero::proxy(core, request).await,
 
         // ── categories ──
@@ -238,6 +232,25 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
             let sha = blocking(move || rt.repo.export_git(&branch, &cat.root).map_err(vcs_err)).await?;
             tracing::info!("exported category {category} to git commit {sha}");
             Response::Exported { sha, git_ref }
+        }
+
+        // Recovery, expressed as intent (docs/VCS_GC_PLAN.md §3.1). Storage
+        // upkeep itself is automatic and has no request (`crate::gc`).
+        Request::VcsUndo { category, branch } => {
+            let branch = branch.map(|b| b.trim().to_string()).filter(|b| !b.is_empty()).unwrap_or_else(|| MAIN_BRANCH.to_string());
+            Response::Undone { head: ops::undo(core, category, &branch).await? }
+        }
+        Request::DeletedBranches { category } => {
+            let rt = core.cat_rt(category)?;
+            Response::DeletedBranches(blocking(move || rt.repo.deleted_branches().map_err(vcs_err)).await?)
+        }
+        Request::RecoverBranch { category, name } => {
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                return Err(RpcError::bad_request("branch name is empty"));
+            }
+            let rt = core.cat_rt(category)?;
+            Response::BranchRecovered(blocking(move || rt.repo.recover_branch(&name).map_err(vcs_err)).await?)
         }
 
         // ── auth / models ──

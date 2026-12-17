@@ -270,6 +270,44 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
                     _ => Err(RpcError::not_found("permission")),
                 }
             }
+            Request::VcsUndo { branch, .. } => {
+                let branch = branch.unwrap_or_else(|| "main".into());
+                if branch == "fresh" {
+                    Err(RpcError::new(
+                        ErrorCode::Conflict,
+                        "nothing more to undo on fresh",
+                    ))
+                } else {
+                    Ok(Response::Undone {
+                        head: fake_change(&branch, "import the project"),
+                    })
+                }
+            }
+            Request::DeletedBranches { .. } => Ok(Response::DeletedBranches(vec![
+                DeletedBranch {
+                    name: "agent/old-1a2b".into(),
+                    deleted_ms: now_ms() - 2 * 3_600_000,
+                    owner: Some(w.agent.id),
+                    last_change: Some(fake_change("agent/old-1a2b", "add the parser\nmore")),
+                },
+                DeletedBranch {
+                    name: "scratch".into(),
+                    deleted_ms: now_ms() - 10 * 60_000,
+                    owner: None,
+                    last_change: None,
+                },
+            ])),
+            Request::RecoverBranch { name, .. } if name == "agent/old-1a2b" => {
+                Ok(Response::BranchRecovered(BranchInfo {
+                    head: fake_change(&name, "add the parser").id,
+                    name,
+                    owner: Some(w.agent.id),
+                }))
+            }
+            Request::RecoverBranch { name, .. } => Err(RpcError::new(
+                ErrorCode::NotFound,
+                format!("{name} can no longer be recovered"),
+            )),
             other => Err(RpcError::bad_request(format!(
                 "fake mlcd does not handle {other:?}"
             ))),
@@ -278,6 +316,18 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
         for e in after {
             ev(&mut wr, subscribed, e).await;
         }
+    }
+}
+
+fn fake_change(branch: &str, message: &str) -> ChangesetInfo {
+    ChangesetInfo {
+        id: ChangesetId([0xab; 32]),
+        parents: vec![],
+        author: Author::System,
+        branch: branch.into(),
+        message: message.into(),
+        created_ms: now_ms(),
+        files_changed: 1,
     }
 }
 
@@ -621,6 +671,90 @@ async fn listings() {
 
     let o = mlc(dir.path(), &sock, &["agent", "ls"]).await;
     assert!(o.stdout.contains("demo/#general"), "{}", o.stdout);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vcs_undo_deleted_and_recover() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sock, _w) = start_fake(dir.path()).await;
+
+    let o = mlc(dir.path(), &sock, &["vcs", "undo", "demo"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(
+        o.stdout,
+        "undid the last change on main → abababababab  import the project\n"
+    );
+    let o = mlc(dir.path(), &sock, &["vcs", "undo", "demo", "agent/x"]).await;
+    assert!(
+        o.stdout.starts_with("undid the last change on agent/x → "),
+        "{}",
+        o.stdout
+    );
+    let o = mlc(dir.path(), &sock, &["vcs", "undo", "demo", "fresh"]).await;
+    assert_eq!(o.code, 1);
+    assert!(
+        o.stderr.contains("nothing more to undo on fresh"),
+        "{}",
+        o.stderr
+    );
+    let o = mlc(dir.path(), &sock, &["--json", "vcs", "undo", "demo"]).await;
+    let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["branch"], "main");
+
+    let o = mlc(dir.path(), &sock, &["vcs", "deleted", "demo"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let lines: Vec<&str> = o.stdout.lines().collect();
+    assert!(
+        lines[0].starts_with("BRANCH")
+            && lines[0].contains("DELETED")
+            && lines[0].contains("LAST CHANGE"),
+        "{}",
+        o.stdout
+    );
+    assert!(
+        lines[1].starts_with("agent/old-1a2b")
+            && lines[1].contains("2h ago")
+            && lines[1].ends_with("abababababab  add the parser"),
+        "{}",
+        o.stdout
+    );
+    assert!(
+        lines[2].starts_with("scratch")
+            && lines[2].contains("10m ago")
+            && lines[2].ends_with("no changes"),
+        "{}",
+        o.stdout
+    );
+    assert_eq!(
+        lines[3],
+        "bring one back with: mlc vcs recover demo <branch>"
+    );
+    let o = mlc(dir.path(), &sock, &["--json", "vcs", "deleted", "demo"]).await;
+    let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v[0]["name"], "agent/old-1a2b");
+    assert_eq!(v[1]["last_change"], serde_json::Value::Null);
+
+    let o = mlc(
+        dir.path(),
+        &sock,
+        &["vcs", "recover", "demo", "agent/old-1a2b"],
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stdout, "recovered agent/old-1a2b at abababababab\n");
+    let o = mlc(dir.path(), &sock, &["vcs", "recover", "demo", "gone"]).await;
+    assert_eq!(o.code, 1);
+    assert!(
+        o.stderr.contains("gone can no longer be recovered"),
+        "{}",
+        o.stderr
+    );
+
+    // The storage upkeep commands are gone.
+    for args in [["vcs", "gc", "demo"], ["vcs", "fsck", "demo"]] {
+        let o = mlc(dir.path(), &sock, &args).await;
+        assert_eq!(o.code, 2, "{args:?} must not parse: {}", o.stdout);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

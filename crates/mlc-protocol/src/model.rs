@@ -411,7 +411,19 @@ pub struct FileChange {
     pub diff: Option<String>,
 }
 
+/// A branch deleted within the history window (op-log retention), so it can
+/// still be recovered with `RecoverBranch`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DeletedBranch {
+    pub name: String,
+    pub deleted_ms: Millis,
+    pub owner: Option<AgentId>,
+    /// The branch's last change; `None` if it had none (deleted right after creation).
+    pub last_change: Option<ChangesetInfo>,
+}
+
 /// Result of one VCS garbage-collection cycle (`docs/VCS_GC_PLAN.md`).
+/// Library-internal: it only reaches `tracing` logs, never a client.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct GcReport {
     pub cycle: u64,
@@ -431,6 +443,10 @@ pub struct GcReport {
     pub checkout_bytes_freed: u64,
     pub mark_ms: u64,
     pub total_ms: u64,
+    /// The cycle gave up without deleting anything (finalize exceeded its
+    /// gate budget, or a porcelain operation needed the repository); retried later.
+    #[serde(default)]
+    pub abandoned: bool,
 }
 
 /// Result of `fsck`: every object reachable from the roots was read and verified.

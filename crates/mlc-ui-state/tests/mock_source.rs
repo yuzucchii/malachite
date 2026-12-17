@@ -439,3 +439,26 @@ mod subzero_mock {
         assert!(!procs(&src).await.iter().any(|p| p.owner == ProcOwner::Agent(a)));
     }
 }
+
+#[tokio::test]
+async fn undo_and_branch_recovery() {
+    let src = fast(3, false);
+    let (cat, agent) = setup_agent(&src).await;
+    // Only the import on main: nothing to undo.
+    let e = src.call(Request::VcsUndo { category: cat, branch: None }).await.unwrap_err();
+    assert!(e.contains("nothing more to undo on main"), "{e}");
+    let Response::Log(before) = call(&src, Request::Log { category: cat, branch: Some("main".into()), limit: 10 }).await else { panic!() };
+    call(&src, Request::Merge { category: cat, branch: agent.branch.clone(), into: None }).await;
+    let Response::Undone { head } = call(&src, Request::VcsUndo { category: cat, branch: Some("main".into()) }).await else { panic!() };
+    assert_eq!(head.id, before[0].id);
+    let Response::Branches(branches) = call(&src, Request::Branches { category: cat }).await else { panic!() };
+    assert_eq!(branches.iter().find(|b| b.name == "main").unwrap().head, before[0].id);
+    assert!(src.call(Request::VcsUndo { category: cat, branch: Some("nope".into()) }).await.unwrap_err().contains("no such branch"));
+
+    let Response::DeletedBranches(deleted) = call(&src, Request::DeletedBranches { category: cat }).await else { panic!() };
+    assert!(deleted.is_empty());
+    let e = src.call(Request::RecoverBranch { category: cat, name: "gone".into() }).await.unwrap_err();
+    assert!(e.contains("gone can no longer be recovered"), "{e}");
+    let e = src.call(Request::RecoverBranch { category: cat, name: "main".into() }).await.unwrap_err();
+    assert!(e.contains("already exists"), "{e}");
+}
