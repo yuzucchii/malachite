@@ -36,6 +36,8 @@ and the VCS work (`docs/ROADMAP.md`).
       existing user-message path, not C1's `Delivery` mailbox, so it is not yet `MentionRole::Routed`.
     - Catch-up applies when a schedule is more than a minute late (downtime or sleep). The run is marked
       `catch_up`.
+    - Local time follows daylight saving as Vixie cron does (DECISIONS 92). Hand edits of `schedules.toml`
+      are never written over, and its comments survive sub-zero's writes (DECISIONS 93).
 - **Part 5 (copy/attach/render):**
   - Attachments are stored content-addressed in the data dir and referenced by id; they are not inlined into
     messages.

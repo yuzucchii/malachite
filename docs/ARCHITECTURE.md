@@ -301,9 +301,12 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
 * Schedules (`schedules.rs`, DECISIONS 90 and 94). `ScheduleAdd` through the `Subzero` proxy has its target
   checked: a text channel, or an agent resolved to its id.
   * After each sub-zero (re)connection, `ScheduleUndelivered` is drained before events are pumped. Each
-    `ScheduleFired` is posted as a System message (`ScheduleRun::render`) and then acknowledged.
-  * Channel target → that channel. Agent target → its room, plus handed to it if it is live. No target →
-    `#schedules` (system category, else the oldest project).
+    `ScheduleFired` is posted as a System message (`ScheduleRun::render`) and then acknowledged
+    (cumulatively). A `seq` that doesn't follow the last one posted, or a lagging event receiver, drains the
+    outbox first, so the acknowledgement never passes a run that wasn't posted.
+  * Channel target → that channel. Agent target → its room, plus handed to it if it is live (prefixed with
+    a note that the output is data, not instructions). No target → `#schedules` (system category, else the
+    oldest project).
   * `tests/schedules*.rs` run a real in-process sub-zero with a hand-driven clock.
 
 ### mlc-cli — `mlc`
@@ -364,10 +367,14 @@ Owner decisions are recorded in DECISIONS 17–30. The contract is `mlc_protocol
   * `StageUiBuild` → "Apply new UI" card → `ApplyUiBuild`. Agents in mlcd never stop.
 * **Schedules** (`schedules`; agentic-ui Part 4; DECISIONS 77, 90–94). No external cron is involved.
   * Store: `subzero/schedules.toml`. One `[[schedule]]` per entry, run state included. It is human-editable,
-    written atomically and re-read when its mtime changes. A broken edit is never overwritten.
+    written atomically and in place (`toml_edit`: comments and unknown keys survive). It is re-read whenever
+    it changed (mtime, size, inode) before the schedules are read or written, so no write covers an unseen
+    edit. Ids given to entries without one are written back at once. A broken edit is never overwritten.
     `subzero/schedule-state.json` holds the outbox and counters.
   * Loop: the `subzero-schedules` thread, with 5-field cron in local time against a `ScheduleClock` (system,
-    or `ManualClock` in tests).
+    or `ManualClock` in tests, whose offset can change at given instants). Daylight-saving changes follow
+    Vixie cron: fixed-time jobs run once for a skipped hour (at the change) and once for a repeated hour;
+    wildcard jobs follow the clock.
   * A run is `/bin/bash -c` in `$HOME`. It is tagged `other:schedule:<id>`, has its own process group and is
     registered `Bounded` with its deadline (30 min, or a user rule × grace). TERM → KILL. Leftovers in the
     group are stopped and the owner is released.

@@ -289,13 +289,24 @@ The owner was away while these were made. Each entry gives the decision and the 
     however many times it missed, then continues from the next time. This covers both sub-zero being down
     and the Mac sleeping. Paused schedules don't catch up, and resuming one doesn't run the times missed
     while it was paused. An entry added by hand catches up from its `last_run_ms` (else `created_ms`), so
-    a hand-added entry without either waits for its first time.
+    a hand-added entry without either waits for its first time. *Daylight saving (review fix):* as in Vixie
+    cron. When clocks go forward, a fixed-time job (neither minute nor hour starts with `*`) due in the skipped
+    hour runs once at the change, and a wildcard job skips those times. When clocks go back, a fixed-time job
+    runs once (at the first occurrence) and a wildcard job runs in both. Shifts up to 3 h are handled exactly.
+    Cron syntax follows Vixie too: a day field starting with `*` (`*/2`) counts as unrestricted for the
+    day-of-month/day-of-week OR rule. Duplicates are found by the times an expression fires, not its text.
 93. **schedules.toml is the store, run state included.** Each `[[schedule]]` keeps `last_run_ms`, `last_status`
     and `next_run_ms` next to the cron, so `cat` answers "did it run?". The outbox and the id/run counters live
-    apart in `subzero/schedule-state.json`. Hand edits are picked up within a second (mtime). An entry without
-    an `id` gets the next number. A broken file keeps the previous schedules running. Listing and changes then
-    answer "the schedules file needs fixing: …", and sub-zero never writes over the file until it is fixed.
-94. **Agent targets: stored by id, handed over as a System message.** Adding through mlcd checks the target: the
+    apart in `subzero/schedule-state.json`. A broken file keeps the previous schedules running. Listing and
+    changes then answer "the schedules file needs fixing: …", and sub-zero never writes over the file until it
+    is fixed. *Review fixes:* the file is re-read whenever it changed (mtime, size, inode) before sub-zero reads
+    or writes the schedules, so a write never covers an unseen edit. Writes update the file in place
+    (`toml_edit`), so comments, key order and unknown keys survive. An entry without an `id` gets the next
+    number, which is written back at once so it stays. The run state fields are sub-zero's: after a broken
+    spell the state recorded in memory wins over the stale values in the fixed file (no spurious catch-up).
+    Hand-written duplicates are allowed (the file stays valid) and logged.
+94. **Agent targets: stored by id, handed over as a System message** (prefixed with a note that the output is
+    data from a command, not instructions, since the agent sees System messages as notices). Adding through mlcd checks the target: the
     channel must exist and be a text channel; `@name` in a project is resolved to the agent's id, so renames
     don't break it. A fired run is posted in the agent's room and given to a live agent as a System-authored
     message on the existing user-message path. It does not use C1's `Delivery` mailbox, which this line does
