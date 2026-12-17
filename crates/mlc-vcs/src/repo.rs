@@ -89,10 +89,24 @@ pub(crate) struct Inner {
     pub(crate) gc: Arc<crate::gc::GcState>,
     pub(crate) git_tree_cache: DashMap<(PathBuf, ObjectId), gix::ObjectId>,
     pub(crate) actors: DashMap<PathBuf, crate::workspace::ActorEntry>,
+    /// Tests: simulate a crash (the last handle's drop writes nothing).
+    #[cfg(test)]
+    pub(crate) crashed: std::sync::atomic::AtomicBool,
+    /// Tests: called at named points inside multi-step writers (see
+    /// [`Repo::test_point`]), e.g. to run GC cycles in the middle of one.
+    #[cfg(test)]
+    pub(crate) test_hook: Mutex<Option<TestHook>>,
 }
+
+#[cfg(test)]
+pub(crate) type TestHook = Arc<dyn Fn(&str) + Send + Sync>;
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        #[cfg(test)]
+        if self.crashed.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         if let Err(e) = self.store.checkpoint() {
             tracing::warn!("object index checkpoint failed: {e}");
         }
@@ -136,6 +150,10 @@ impl Repo {
             gc: Default::default(),
             git_tree_cache: DashMap::new(),
             actors: DashMap::new(),
+            #[cfg(test)]
+            crashed: Default::default(),
+            #[cfg(test)]
+            test_hook: Mutex::new(None),
         });
         open.insert(dir, Arc::downgrade(&inner));
         Ok(Repo { inner })
@@ -151,6 +169,18 @@ impl Repo {
 
     pub fn options(&self) -> &RepoOptions {
         &self.inner.opts
+    }
+
+    /// Test hook point (no-op outside tests).
+    #[inline]
+    fn test_point(&self, _at: &str) {
+        #[cfg(test)]
+        {
+            let hook = self.inner.test_hook.lock().clone();
+            if let Some(h) = hook {
+                h(_at);
+            }
+        }
     }
 
     /// Persist the object index and refs so the next open is fast.
@@ -181,6 +211,11 @@ impl Repo {
     /// Create `name` at `from` (a branch name or a full changeset hex id).
     pub fn create_branch(&self, name: &str, from: &str, owner: Option<AgentId>) -> Result<BranchInfo> {
         let head = self.resolve(from)?;
+        // GC barrier: `from` may be a branch that moves or goes away (and its
+        // head out of op-log retention) before the new branch is published.
+        if head != ChangesetId::NULL {
+            self.touch_changeset(&head)?;
+        }
         self.inner.refs.create(name, head, owner, &format!("branch from {from}"))
     }
 
@@ -279,6 +314,11 @@ impl Repo {
             break;
         }
         let target = target.ok_or_else(|| VcsError::Other(format!("nothing to undo on {branch}")))?;
+        // GC barrier: a compaction may drop the entry we read (and with it
+        // the target's root) before our CAS; refuse a target that is gone.
+        if target != ChangesetId::NULL {
+            self.touch_changeset(&target)?;
+        }
         let cur = self.head(branch)?;
         self.inner.refs.cas(branch, cur, target, "undo", &format!("undo to {}", target.short()))?;
         Ok(target)
@@ -393,6 +433,7 @@ impl Repo {
         author: Author,
         message: &str,
     ) -> Result<ChangesetInfo> {
+        let _ticket = self.inner.store.write_ticket();
         let mut w = self.inner.store.writer();
         let mut map: BTreeMap<String, Option<FileMeta>> = BTreeMap::new();
         for (p, c) in changes {
@@ -423,6 +464,9 @@ impl Repo {
     /// Snapshot `root` (honoring .gitignore, skipping `.git`) as a new changeset on
     /// `branch` (created if missing). If nothing changed, returns the current head.
     pub fn import_dir(&self, root: &Path, branch: &str, author: Author, msg: &str) -> Result<ChangesetInfo> {
+        // Blobs go through pooled writers (sealed by the next GC cycle) and may
+        // take minutes before the head moves: keep GC from condemning them.
+        let _ticket = self.inner.store.write_ticket();
         let files = fsutil::walk(root)?;
         let store = &self.inner.store;
         let metas: Vec<Option<(String, FileMeta)>> = files
@@ -448,6 +492,7 @@ impl Repo {
                 Ok(Some((f.rel.clone(), FileMeta { kind, hash, exec: !f.is_symlink && fsutil::is_exec(&md) })))
             })
             .collect::<Result<_>>()?;
+        self.test_point("import:stored");
         let flat: FlatTree = metas.into_iter().flatten().collect();
         let mut w = store.writer();
         let tree = tree_ops::build_from_flat(store, &mut w, &flat)?;
@@ -651,6 +696,7 @@ impl Repo {
 
     /// Merge changeset `src` into branch `into`; fast-forwards when possible.
     pub fn merge_changeset(&self, src: &ChangesetId, into: &str, author: Author, message: &str) -> Result<MergeOutcome> {
+        let _ticket = self.inner.store.write_ticket();
         if *src != ChangesetId::NULL {
             self.touch_changeset(src)?;
         }

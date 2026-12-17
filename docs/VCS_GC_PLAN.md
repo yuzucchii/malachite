@@ -45,7 +45,7 @@ struct Snapshot {                // SoA, ObjId = u32 = position in `ids`
     young: BitVec,               // beyond the previous cycle's watermark (see 2.4)
 }
 struct MarkBits(Box<[AtomicU64]>);       // fetch_or test-and-set, Relaxed
-struct Edges { offsets: Vec<u32>, targets: Vec<ObjId> }   // CSR, M5 only (persisted sidecar)
+struct Edges { offsets: Vec<u32>, targets: Vec<ObjId> }   // CSR, M5 only (persisted sidecar; landed ObjId-free, see 2.5 M5 notes)
 ```
 
 What we drop from the proposal, and why:
@@ -260,6 +260,92 @@ segments that were never repacked. They are garbage (unreachable) and are condem
 dedup hit on one in between can publish a reference to a child that was already retired. That shows up as
 `missing` in the next `GcReport` and in `fsck`, and `gc_recover` restores the child while it is in cruft
 (24 h by default). Fixing this needs a persisted list of condemned ids per kept segment (deferred).
+Narrowed by the review (below, (d)): checkpoints and `gc.state` are now durable, and a segment shorter than
+its checkpoint entry no longer rejects the whole checkpoint. What remains is external loss or corruption.
+
+*Implementation notes (M5: `gc/edges.rs`, `gc/incremental.rs`, `gc/mark.rs`, `gc/mod.rs`, `gc/sweep.rs`).*
+(a) **Sidecars live in `objects/edges/<segment>.edges`, not `objects/<segment>.edges`.** This departs from
+the plan because `ObjectStore::open` indexes every regular file in `objects/` whose name starts with `seg-`,
+so `seg-….edges` would be scanned as a segment. The subdirectory also keeps them away from `cruft/`.
+(b) **Format** (`MLCEDG01`, little-endian): a header (rows u32, edges u32, `covered` u64 = segment bytes the
+file describes, the segment name), then `offs` (rows × u64 payload offset, ascending), `ids` (rows × 32),
+`starts` ((rows+1) × u32, CSR offsets), `children` (edges × 32 ObjectId) and `kinds` (edges × u8: what the
+parent expects), then a blake3 checksum of everything before it. There are no `ObjIdx`es: a row is looked up
+by payload offset and **its id is compared**, so a row applies only to the object it names (content
+addressing). Loading validates the size, the segment name, `covered` ≤ segment length, the checksum, ascending
+offsets, monotonic starts and the kind bytes. Any failure is treated like a missing file. Rows exist only
+for trees and changesets.
+(c) **When they are written.** A sweep (never a dry run) first deletes sidecars of segments that are no
+longer live, plus stray tmp files. It then builds the missing sidecar of every sealed, live segment from the
+cycle's snapshot entries in that segment (parallel; one `map_segment` per segment; every record's hash is
+verified before its children are taken), and the mark uses them. Repack writes each output shard's sidecar
+after the shard is renamed, from the source rows (or decoded when there are none). A failed repack removes
+them, and retirement removes a segment's sidecar right after the segment goes to cruft. `atomic_write`
+(tmp + rename) with no fsync: a torn or lost sidecar only costs a decode.
+(d) **Mark.** An *old* tree or changeset with a valid row is expanded from the row. Everything else (young,
+unsealed, no or bad sidecar, or `verify` mode as in fsck) is read and decoded as before. "Never wrong,
+only slower" holds structurally: the row's id equals the object's id, and objects are immutable. Trade-off: a
+mark served from sidecars does not read the segment, so it does not notice bitrot in an old tree. `fsck`
+(verify) still does.
+(e) **Incremental mark** (the soundness argument is the module doc of `gc/incremental.rs`). After the
+durable roots (R1, R2, R3, R6) are traced, and before pins, the barrier log and kept objects, the closure
+`D_k` is captured as (segment name, payload offset, 24-bit id tag) per member, but only if the mark was
+*closed in the snapshot*: nothing unreadable, and no edge to an id outside the snapshot. The next cycle sets
+exactly those bits before tracing (Claim 1: safety, unconditional) if every member is found at its recorded
+location with a matching tag. Otherwise it does a full mark. The seed is used only when every durable root
+that went away is a changeset ancestor of the current roots (Claim 2: exactness, no extra retention).
+Otherwise there is history to collect and the cycle marks from scratch. A sweep records the relocations it
+makes; a member that fails to relocate drops `D_k`. `aggressive` forces a full mark, and so does every 8th
+cycle (`MAX_STREAK`). `D_k` lives only in memory (8 B per member), so a restart means one full mark. In
+`cfg(test)` every seeded mark is asserted equal to a full one. The property test, the crash test and a new
+racing test (`seeded_sweeps_racing_writers`) run with that oracle on, and mutation checks (dropping the
+closed-in-snapshot check, the removed-roots walk, a sidecar row's child, or relocation tracking) each make
+tests fail.
+(f) **Numbers** (release, same laptop; `gc::tests::bench_mark_1m_objects`, 1,041,300 objects = 1M files in
+a 100×10×10×100 tree plus 5000 single-file commits; dry-run `mark_ms`, which includes the 18–23 ms snapshot):
+decoding everything (36,300 trees and changesets) 69–91 ms; with sidecars 63–74 ms (0 decoded); seeded
+after +100 commits 31–40 ms (500 decoded), seeded with nothing new 32–39 ms. The first sweep builds the
+sidecars inside its mark: 140–154 ms (one 71.8 MB sidecar: 36,300 rows, 2.1M edges, 33 B per edge). A seeded
+sweep afterwards: mark 34–42 ms. Sidecars save little here because these trees are small, uncompressed and
+cheap to decode. What remains is the snapshot plus one id binary search per edge. The seed probe was
+first written with shared atomic counters and cost about 64 ms; with per-word accumulation it costs about 5 ms.
+`put`/`get`/`cas` are unchanged (the stress bench was not rerun).
+
+*Review notes (adversarial review of M0–M5; each item has a test that failed before the fix).*
+(a) **Writes spanning two cycles lost objects.** The barrier log is drained at a sweep's finalize, and pooled
+writers are sealed by the next cycle. A multi-step write that outlived two cycles could therefore have
+an object condemned before it published it. Examples: `import_dir` storing blobs while two manual sweeps
+run back to back, or a dedup hit on old garbage logged during cycle N and then left to cycle N+1. Fix, in two
+parts. (1) `GcState::carry`: the ids drained at a finalize are marked again by the next cycle. (2)
+`ObjectStore::write_ticket()`: an RAII ticket that records the generation the write started in. It is taken
+by `commit_files`, `import_dir`, `merge_changeset`, `Workspace::commit` and `Workspace::delete_file` before
+they store anything, and dropped after the head CAS or state-file write. A finalize that finds a ticket from
+two or more generations back condemns nothing (it logs a warning, and the barrier log is kept). The grace rule
+from §2.4 still holds for writers outside these operations (the public `store().put` + `cas`); pins remain
+their escape hatch. Tests: `gc::sweep::tests::{a_writer_spanning_two_sweeps_loses_nothing,
+a_dedup_hit_during_a_cycle_survives_the_next_one}` (they use a `cfg(test)` hook inside `import_dir`).
+(b) **`undo` and `create_branch` published untouched ids.** `undo` CASes to a target read from the op log,
+and compaction can drop that entry (and the root it was) before the CAS. `create_branch` copies another
+branch's head, which may move or go away meanwhile. Both now `touch_changeset` the target first, which logs
+it and refuses an id the store no longer holds (`NotFound`). Test:
+`gc::tests::undo_and_branching_refuse_collected_targets`.
+(c) **Retire: rename first, then tombstone.** Previously the slot was tombstoned before the rename into
+`cruft/`, and a failed rename only logged a warning. Later checkpoints then omitted the slot, so the next open
+fully rescanned the leftover `seg-*` and re-indexed condemned records whose children were already in cruft.
+Now a segment that cannot be moved stays live: it is empty and still listed as fully scanned, and the next
+sweep picks it again. Test: `a_failed_cruft_rename_keeps_the_segment_and_nothing_comes_back` (it makes
+`cruft/` read-only).
+(d) **Crash durability of the index.** `index.ckpt` and `gc.state` are now written with
+`fsutil::atomic_write_durable`: the tmp file is fsynced, renamed, and the directory is fsynced. A
+zero-length checkpoint after a power loss would otherwise mean a full rescan, which is (l). Separately, a
+segment shorter than its checkpoint entry (an unsynced tail cut by a power loss) used to reject the whole
+checkpoint. Now only that segment's entries past its end are dropped; their bytes are gone anyway. Test:
+`store::tests::a_segment_shorter_than_its_checkpoint_only_loses_its_tail`. The fsync uses plain `fsync(2)`,
+as the rest of the crate does; on macOS that does not flush the drive cache (`F_FULLFSYNC`).
+(e) **Numbers.** Put, get and CAS code is unchanged. The two new `ObjectStore` fields were A/B-tested under
+the same load (stubbed out vs present): 1M blobs 545k/s vs 550–568k/s; dedup hits 43–46M/s vs 44–45M/s; on old
+data 26M/s vs 26M/s; session puts 695–700k/s vs 700–718k/s. The pre-review baseline taken earlier on a
+less loaded machine was 587k / 52.7M / 29.0M / 740k. Checkpoint 14–16 ms, unchanged with the fsync on this SSD.
 
 ### 2.6 Op-log retention (prerequisite for collecting history)
 
@@ -318,7 +404,7 @@ or every 6 h.
 | **M2** | Op-log compaction with a `snapshot` record, retention options, `undo` boundary. | Medium. Refs replay correctness. |
 | **M3** | Finalize, sweep, repack, cruft, expiry, with crash ordering as in 2.5. | High. Fault-injection tests. |
 | **M4** | Daemon scheduler, RPC, CLI, metrics in UI/logs. | Low |
-| **M5** | Performance: persisted CSR edge sidecar per sealed segment (a commit-graph analogue), so each cycle decodes only new segments. Incremental mark. | Only if M0 numbers call for it. |
+| **M5** | Performance: persisted CSR edge sidecar per sealed segment (a commit-graph analogue), so each cycle decodes only new segments. Incremental mark. | Only if M0 numbers call for it. Landed (Q4); notes in 2.5. |
 
 ### Tests
 - Unit: bitset and frontier mark on synthetic DAGs (diamonds, deep chains, shared subtrees); ckpt v1 → v2 load.

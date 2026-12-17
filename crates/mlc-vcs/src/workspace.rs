@@ -666,6 +666,8 @@ impl ActorState {
         }
         let repo = self.repo.clone();
         let store = &repo.inner.store;
+        // Held until the new base is published (CAS, merge, state file).
+        let _ticket = store.write_ticket();
         let mut w = store.writer();
         let mut map: BTreeMap<String, Option<FileMeta>> = BTreeMap::new();
         for (path, _, after) in &changes {
@@ -740,7 +742,10 @@ impl ActorState {
             files.push((rel.clone(), abs.clone(), md.file_type().is_symlink()));
         }
         // Keep the content so the deletion can always be undone.
-        let store = &self.repo.inner.store;
+        let repo = self.repo.clone();
+        let store = &repo.inner.store;
+        // Held until the trash entries are persisted (GC root R3).
+        let _ticket = store.write_ticket();
         let mut w = store.writer();
         let mut deleted = Vec::new();
         for (r, a, is_link) in files {
