@@ -271,3 +271,33 @@ The owner was away while these were made. Each entry gives the decision and the 
     (pasted paths). From text, `/agent off @x --confirm` stops a busy agent; the UI asks with a dialog instead.
 79. **`PostMessage` is a new request; `SendMessage` stays.** Posting answers the per-mention outcomes and the
     routing result. Old clients keep `SendMessage` (answers the message; same routing).
+
+### Schedules (C3, taken without the owner, 2026-12-17; docs/specs/agentic-ui.md Part 4)
+90. **"The system channel" is `#schedules`.** Output of a schedule without a target goes to a `#schedules` channel
+    in the system category, created on first use. When the system category is off (any data dir but the default,
+    or `MLC_SYSTEM_CATEGORY=0`), it goes to `#schedules` in the oldest project. With no project at all, the run
+    is only logged (it is still on the event bus). If a channel target was deleted, or an agent target removed,
+    the output goes to `#schedules` with a note. It is never dropped.
+91. **How a command runs.** The command runs as `/bin/bash -c <command>` in the user's home folder, with stdin closed
+    and `MLC_HOME` set. It may run for 30 minutes, or for a matching user `rules.toml` rule's timeout × the grace
+    factor (built-in rules don't apply; they describe agent tools). At the deadline its process group gets
+    SIGTERM, and SIGKILL 5 s later. When bash exits, anything still in its group is stopped, so a backgrounded
+    child never outlives the run. If the previous run of the same schedule is still going, that time is
+    skipped. sub-zero applies no command policy: schedules come from the user (CLI, composer, file). The C2
+    agent tool must check `mlc-policy` before it sends `ScheduleAdd`.
+92. **Catch-up = one run, marked.** A schedule that is more than a minute late runs once, marked `catch_up`,
+    however many times it missed, then continues from the next time. This covers both sub-zero being down
+    and the Mac sleeping. Paused schedules don't catch up, and resuming one doesn't run the times missed
+    while it was paused. An entry added by hand catches up from its `last_run_ms` (else `created_ms`), so
+    a hand-added entry without either waits for its first time.
+93. **schedules.toml is the store, run state included.** Each `[[schedule]]` keeps `last_run_ms`, `last_status`
+    and `next_run_ms` next to the cron, so `cat` answers "did it run?". The outbox and the id/run counters live
+    apart in `subzero/schedule-state.json`. Hand edits are picked up within a second (mtime). An entry without
+    an `id` gets the next number. A broken file keeps the previous schedules running. Listing and changes then
+    answer "the schedules file needs fixing: …", and sub-zero never writes over the file until it is fixed.
+94. **Agent targets: stored by id, handed over as a System message.** Adding through mlcd checks the target: the
+    channel must exist and be a text channel; `@name` in a project is resolved to the agent's id, so renames
+    don't break it. A fired run is posted in the agent's room and given to a live agent as a System-authored
+    message on the existing user-message path. It does not use C1's `Delivery` mailbox, which this line does
+    not have. An offline agent is not brought online: the post says so. Delivery is at least once. Within one
+    connection a run is posted once (deduplicated by `seq`).
