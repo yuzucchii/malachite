@@ -1644,7 +1644,7 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
         } => {
             let cat = resolve_category(c, &project).await?;
             let target = into.clone().unwrap_or_else(|| "main".into());
-            let (head, conflicts) = match c
+            let (head, conflicts, waiting) = match c
                 .call(Request::Merge {
                     category: cat.id,
                     branch: branch.clone(),
@@ -1652,11 +1652,15 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
                 })
                 .await?
             {
-                Response::Merged { head, conflicts } => (head, conflicts),
+                Response::Merged {
+                    head,
+                    conflicts,
+                    merge,
+                } => (head, conflicts, merge),
                 other => return Err(unexpected(&other)),
             };
             if ctx.json {
-                out_json(&json!({ "head": head, "conflicts": conflicts }));
+                out_json(&json!({ "head": head, "conflicts": conflicts, "merge": waiting }));
             } else if conflicts.is_empty() {
                 outln(&format!(
                     "merged {} into {} → {}",
@@ -1675,6 +1679,11 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
                 )));
                 for f in &conflicts {
                     outln(&format!("  {} {f}", paint("1;31", "C")));
+                }
+                if let Some(id) = waiting {
+                    outln(&dim(&format!(
+                        "the merge waits as {id}; decide with: mlc vcs conflicts {project}"
+                    )));
                 }
                 return Ok(2);
             }
@@ -1794,6 +1803,12 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
                 ));
             }
         }
+        // ── merges waiting for decisions (crate::merges) ──
+        cmd @ (VcsCmd::Conflicts { .. }
+        | VcsCmd::Pick { .. }
+        | VcsCmd::Show { .. }
+        | VcsCmd::Finish { .. }
+        | VcsCmd::Abort { .. }) => return crate::merges::cmd(ctx, c, cmd).await,
     }
     Ok(0)
 }
