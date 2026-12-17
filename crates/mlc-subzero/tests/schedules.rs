@@ -381,6 +381,220 @@ async fn hand_edits_are_picked_up_and_a_broken_file_is_never_overwritten() {
     s.shutdown().await;
 }
 
+fn utc(y: i32, mo: u32, d: u32, h: u32, m: u32) -> u64 { CivilTime::new(y, mo, d, h, m).to_unix(0) as u64 * 1000 }
+
+/// America/New_York around the 2026 fall-back and the 2027 spring-forward.
+fn new_york(now: u64) -> Arc<ManualClock> {
+    let c = ManualClock::new(now, -5 * 3600);
+    c.set_offset_from(utc(2026, 3, 8, 7, 0), -4 * 3600);
+    c.set_offset_from(utc(2026, 11, 1, 6, 0), -5 * 3600);
+    c.set_offset_from(utc(2027, 3, 14, 7, 0), -4 * 3600);
+    c
+}
+
+/// List until `pred` holds (edits are picked up asynchronously).
+async fn list_until(s: &Sz, what: &str, pred: impl Fn(&[Schedule]) -> bool) -> Vec<Schedule> {
+    let end = Instant::now() + WAIT;
+    loop {
+        if let Ok(l) = s.client.schedule_list().await
+            && pred(&l)
+        {
+            return l;
+        }
+        assert!(Instant::now() < end, "never: {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Spring forward: jobs due in (or just before) the skipped hour fire once,
+/// not on every tick until the hour is over.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spring_forward_fires_once_not_in_a_loop() {
+    let (_tmp, home) = home();
+    let clock = new_york(utc(2027, 3, 14, 5, 59) + 30_000); // 00:59:30 EST
+    let mut s = Sz::start(&home, clock.clone(), |_| {}).await;
+    let hourly = s.add("0 * * * *", "echo hourly", ScheduleTarget::None, "hourly").await.unwrap();
+    let fixed = s.add("30 2 * * *", "echo two-thirty", ScheduleTarget::None, "two-thirty").await.unwrap();
+    assert_eq!(hourly.next_run_ms, Some(utc(2027, 3, 14, 6, 0)));
+    assert_eq!(fixed.next_run_ms, Some(utc(2027, 3, 14, 7, 0)), "02:30 doesn't exist today: at the change");
+
+    clock.set(utc(2027, 3, 14, 6, 0)); // 01:00 EST
+    assert_eq!(s.fired().await.schedule, hourly.id);
+    // The rest of the hour before the change: quiet (this used to re-fire every tick).
+    for m in [0, 30, 59] {
+        clock.set(utc(2027, 3, 14, 6, m) + 20_000);
+        s.quiet_for(Duration::from_millis(300)).await;
+    }
+    // 03:00 EDT: the hourly run and the skipped 02:30, once each.
+    clock.set(utc(2027, 3, 14, 7, 0));
+    let mut got = vec![s.fired().await.schedule, s.fired().await.schedule];
+    got.sort();
+    assert_eq!(got, [hourly.id, fixed.id]);
+    s.quiet_for(Duration::from_millis(500)).await;
+    let l = s.list().await;
+    assert_eq!(l.iter().find(|x| x.id == hourly.id).unwrap().next_run_ms, Some(utc(2027, 3, 14, 8, 0)));
+    assert_eq!(l.iter().find(|x| x.id == fixed.id).unwrap().next_run_ms, Some(utc(2027, 3, 15, 6, 30)));
+    s.shutdown().await;
+}
+
+/// Fall back: a fixed time in the repeated hour runs once, even though the
+/// offset change makes sub-zero compute every next time again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fall_back_runs_a_fixed_time_once() {
+    let (_tmp, home) = home();
+    let clock = new_york(utc(2026, 11, 1, 5, 29) + 30_000); // 01:29:30 EDT
+    let mut s = Sz::start(&home, clock.clone(), |_| {}).await;
+    let job = s.add("30 1 * * *", "echo once", ScheduleTarget::None, "once").await.unwrap();
+    assert_eq!(job.next_run_ms, Some(utc(2026, 11, 1, 5, 30)));
+    clock.set(utc(2026, 11, 1, 5, 30));
+    assert_eq!(s.fired().await.schedule, job.id);
+    // 01:00 EST (the offset changes), then 01:30 EST again.
+    for (h, m) in [(6, 0), (6, 30), (6, 45)] {
+        clock.set(utc(2026, 11, 1, h, m) + 10_000);
+        s.quiet_for(Duration::from_millis(300)).await;
+    }
+    assert_eq!(s.list().await[0].next_run_ms, Some(utc(2026, 11, 2, 6, 30)));
+    s.shutdown().await;
+}
+
+/// A hand edit made just before sub-zero writes the file is not lost, and
+/// comments people write survive sub-zero's own writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hand_edits_survive_writes_and_keep_their_comments() {
+    let (_tmp, home) = home();
+    let clock = ManualClock::new(t0(), 0);
+    let mut s = Sz::start(&home, clock.clone(), |_| {}).await;
+    let first = s.add("* * * * *", "echo first", ScheduleTarget::None, "first").await.unwrap();
+    let file = home.join("subzero/schedules.toml");
+
+    // Append by hand, and change the schedules right away (no time to notice the edit first).
+    let mut text = std::fs::read_to_string(&file).unwrap();
+    text.push_str("\n# my note: added by hand\n[[schedule]]\ncron = \"0 0 * * *\"   # at midnight\ncommand = \"echo hand\"\n");
+    std::fs::write(&file, &text).unwrap();
+    let second = s.add("0 1 * * *", "echo second", ScheduleTarget::None, "second").await.unwrap();
+    let l = s.list().await;
+    let hand = l.iter().find(|x| x.command == "echo hand").expect("the hand-added schedule survived the add");
+    assert_eq!(l.len(), 3);
+    let on_disk = std::fs::read_to_string(&file).unwrap();
+    for kept in ["# my note: added by hand", "# at midnight", "echo hand", "echo second"] {
+        assert!(on_disk.contains(kept), "lost {kept:?}:\n{on_disk}");
+    }
+    assert!(has_line(&on_disk, &format!("id = {}", hand.id)), "{on_disk}");
+
+    // The same for every kind of write: remove, pause, and a run being recorded.
+    std::fs::write(&file, std::fs::read_to_string(&file).unwrap() + "\n# another note\n").unwrap();
+    s.client.schedule_pause(second.id).await.unwrap();
+    clock.set(at(10, 1));
+    let run = s.fired().await;
+    assert_eq!(run.schedule, first.id);
+    let l = list_until(&s, "the run recorded", |l| l.iter().any(|x| x.id == first.id && x.last_run_ms.is_some())).await;
+    assert_eq!(l.len(), 3);
+    let on_disk = std::fs::read_to_string(&file).unwrap();
+    for kept in ["# my note: added by hand", "# at midnight", "# another note", &format!("last_run_ms = {}", at(10, 1))] {
+        assert!(on_disk.contains(kept), "lost {kept:?}:\n{on_disk}");
+    }
+    s.shutdown().await;
+}
+
+/// An entry written without an id gets one number, written into the file,
+/// and keeps it across later edits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ids_given_to_hand_written_entries_stay() {
+    let (_tmp, home) = home();
+    let clock = ManualClock::new(t0(), 0);
+    let s = Sz::start(&home, clock.clone(), |_| {}).await;
+    s.add("0 0 * * *", "true", ScheduleTarget::None, "nightly").await.unwrap();
+    let file = home.join("subzero/schedules.toml");
+    std::fs::write(&file, std::fs::read_to_string(&file).unwrap() + "\n[[schedule]]\ncron = \"0 3 * * *\"\ncommand = \"echo by hand\"\n").unwrap();
+    let l = list_until(&s, "the hand entry loaded", |l| l.iter().any(|x| x.command == "echo by hand")).await;
+    let id = l.iter().find(|x| x.command == "echo by hand").unwrap().id;
+    assert!(has_line(&std::fs::read_to_string(&file).unwrap(), &format!("id = {id}")), "the id is written into the file");
+    // Touch the file twice more (each edit is re-read): same number every time.
+    for note in ["# one", "# two"] {
+        std::fs::write(&file, std::fs::read_to_string(&file).unwrap() + note + "\n").unwrap();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let l = s.list().await;
+        assert_eq!(l.len(), 2);
+        assert_eq!(l.iter().find(|x| x.command == "echo by hand").unwrap().id, id, "renumbered after {note}");
+    }
+    s.client.schedule_remove(id).await.expect("the number people saw still works");
+    drop(s);
+}
+
+/// Fixing a broken file doesn't bring back the stale run state in it, so
+/// nothing runs again as a "catch-up".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fixing_a_broken_file_does_not_rerun() {
+    let (_tmp, home) = home();
+    let clock = ManualClock::new(t0(), 0);
+    let mut s = Sz::start(&home, clock.clone(), |_| {}).await;
+    let hourly = s.add("0 * * * *", "echo hourly", ScheduleTarget::None, "hourly").await.unwrap();
+    let file = home.join("subzero/schedules.toml");
+    let good = std::fs::read_to_string(&file).unwrap();
+    assert!(good.contains(&format!("next_run_ms = {}", at(11, 0))));
+
+    std::fs::write(&file, "this is not toml [").unwrap();
+    list_until_broken(&s).await;
+    // Runs from memory while the file is broken.
+    clock.set(at(11, 0));
+    let run = s.fired().await;
+    assert!(!run.catch_up);
+    // Fixed (with the stale times from before) at 11:10.
+    clock.set(at(11, 10));
+    std::fs::write(&file, &good).unwrap();
+    let l = list_until(&s, "the fixed file loaded", |_| true).await;
+    s.quiet_for(Duration::from_millis(800)).await;
+    let h = l.iter().find(|x| x.id == hourly.id).unwrap();
+    assert_eq!(h.last_run_ms, Some(at(11, 0)));
+    assert_eq!(h.next_run_ms, Some(at(12, 0)));
+    let on_disk = std::fs::read_to_string(&file).unwrap();
+    assert!(on_disk.contains(&format!("next_run_ms = {}", at(12, 0))), "{on_disk}");
+    s.shutdown().await;
+}
+
+fn has_line(text: &str, line: &str) -> bool { text.lines().any(|l| l.trim() == line) }
+
+async fn list_until_broken(s: &Sz) {
+    let end = Instant::now() + WAIT;
+    while s.client.schedule_list().await.is_ok() {
+        assert!(Instant::now() < end, "the broken file was never noticed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Runs are published in `seq` order (mlcd acknowledges cumulatively).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fired_runs_are_published_in_seq_order() {
+    let (_tmp, home) = home();
+    let clock = ManualClock::new(t0(), 0);
+    let mut s = Sz::start(&home, clock.clone(), |_| {}).await;
+    for i in 0..12 {
+        s.add("* * * * *", &format!("true {i}"), ScheduleTarget::None, &format!("n{i}")).await.unwrap();
+    }
+    clock.set(at(10, 1));
+    let mut seqs = Vec::new();
+    for _ in 0..12 {
+        seqs.push(s.fired().await.seq);
+    }
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+    s.shutdown().await;
+}
+
+/// Same times spelled differently are duplicates too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicates_are_found_by_times_not_text() {
+    let (_tmp, home) = home();
+    let clock = ManualClock::new(t0(), 0);
+    let s = Sz::start(&home, clock.clone(), |_| {}).await;
+    s.add("0 9 * * 1-5", "echo hi", ScheduleTarget::None, "a").await.unwrap();
+    let (c, _) = code(s.add("0 9 * * mon-fri", "echo hi", ScheduleTarget::None, "b").await.unwrap_err());
+    assert_eq!(c, ErrorCode::Conflict);
+    s.add("* * * * *", "date", ScheduleTarget::None, "c").await.unwrap();
+    let (c, _) = code(s.add("*/1 * * * *", "date", ScheduleTarget::None, "d").await.unwrap_err());
+    assert_eq!(c, ErrorCode::Conflict);
+    drop(s);
+}
+
 /// No-index guard (spec TESTS): the schedule path acts on the store file
 /// alone. It doesn't walk, scan or index files, and sub-zero has no index or
 /// embedding dependency.
