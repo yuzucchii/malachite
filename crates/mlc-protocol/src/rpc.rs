@@ -1,0 +1,239 @@
+//! RPC between `mlcd` and its clients.
+//!
+//! Client → server: [`ClientFrame`] `{ id, request }`.
+//! Server → client: [`ServerFrame::Response`] `{ id, result }` for each request,
+//! and [`ServerFrame::Event`] pushed for every subscription the client holds.
+//! Ids are chosen by the client and only need to be unique per connection.
+//!
+//! Responses not obvious from the variant names: `StopAgent`,
+//! `SetPermissionMode`, `ResolvePermission`, `DeleteCategory`,
+//! `DeleteChannel`, `CancelMessage`, `Logout`, `SetApiKey`, `SetSetting`,
+//! `Unsubscribe` and `Shutdown` answer [`Response::Ok`]; `Reindex` answers
+//! [`Response::IndexStats`]; `ExportGit` answers [`Response::Exported`]
+//! (daemons older than that answer `Ok`). `GetSetting` for an unknown key
+//! answers `Setting(None)`, which makes it a cheap liveness probe.
+
+use crate::ids::*;
+use crate::model::*;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "op")]
+pub enum Request {
+    /// Must be the first request on a connection.
+    Hello { protocol_version: u32, client: String },
+
+    // ── subscriptions ──
+    /// Receive `Event`s. `None` = all categories.
+    Subscribe { category: Option<CategoryId> },
+    Unsubscribe { category: Option<CategoryId> },
+
+    // ── categories (projects) ──
+    ListCategories,
+    /// `root` must exist; the daemon creates the VCS repo + index for it.
+    /// If `root` is a git repo, its HEAD is imported into the VCS.
+    CreateCategory { name: String, root: PathBuf },
+    RenameCategory { id: CategoryId, name: String },
+    DeleteCategory { id: CategoryId },
+
+    // ── channels / forums ──
+    ListChannels { category: CategoryId },
+    CreateChannel { category: CategoryId, name: String, kind: ChannelKind, topic: Option<String> },
+    RenameChannel { id: ChannelId, name: String },
+    DeleteChannel { id: ChannelId },
+    ListThreads { forum: ChannelId },
+    CreateThread { forum: ChannelId, title: String, tags: Vec<String> },
+
+    // ── messages ──
+    /// Newest-last page of history. `before` = exclusive cursor.
+    History { room: Room, before: Option<MessageId>, limit: u32 },
+    /// Post as the human. If an agent lives in `room`, it receives the message.
+    SendMessage { room: Room, text: String },
+    /// Cancel the agent turn producing this message.
+    CancelMessage { id: MessageId },
+
+    // ── agents ──
+    ListAgents { category: Option<CategoryId> },
+    SpawnAgent { category: CategoryId, spec: AgentSpec, placement: AgentPlacement, initial_prompt: Option<String> },
+    StopAgent { id: AgentId },
+    SetPermissionMode { agent: AgentId, mode: PermissionMode },
+
+    // ── permissions ──
+    /// Pending (unresolved) permission requests only.
+    ListPermissions { category: Option<CategoryId> },
+    ResolvePermission { id: PermissionId, allow: bool, scope: PermissionScope, reason: Option<String> },
+    /// Dry-run the policy for a command (CLI `mlc policy check`).
+    CheckCommand { category: CategoryId, command: String },
+
+    // ── tools (used by the MCP bridge for Claude Code agents) ──
+    ListTools { agent: AgentId },
+    InvokeTool { agent: AgentId, name: String, input: serde_json::Value },
+    /// Claude Code `--permission-prompt-tool` bridge: may block until a human answers.
+    AuthorizeTool { agent: AgentId, name: String, input: serde_json::Value },
+
+    // ── code index ──
+    SearchSymbols { category: CategoryId, query: String, limit: u32 },
+    Grep { category: CategoryId, pattern: String, limit: u32 },
+    RepoMap { category: CategoryId, budget_tokens: u32, focus: Option<String> },
+    IndexStats { category: CategoryId },
+    Reindex { category: CategoryId },
+
+    // ── VCS ──
+    Branches { category: CategoryId },
+    Log { category: CategoryId, branch: Option<String>, limit: u32 },
+    Diff { category: CategoryId, changeset: ChangesetId },
+    /// Merge `branch` into `into` (default: "main"); conflicts are reported, not fatal.
+    Merge { category: CategoryId, branch: String, into: Option<String> },
+    /// Write `branch` (default "main") to the category root's git repo as a git commit
+    /// on `malachite/<branch>`. Answers [`Response::Exported`].
+    ExportGit { category: CategoryId, branch: Option<String> },
+
+    // ── auth / models ──
+    AuthStatus,
+    /// Starts an OAuth flow. Returns `Response::AuthUrl`; completion is pushed
+    /// as `Event::AuthChanged`.
+    Login { provider: ProviderId },
+    Logout { provider: ProviderId },
+    /// Store an API key for a provider without subscription OAuth (xAI, custom
+    /// OpenAI-compatible providers). An empty `key` removes it. Answers `Ok`;
+    /// the new state is pushed as `Event::AuthChanged`. Keys are never
+    /// readable back. (Older daemons accept the same thing as
+    /// `SetSetting { key: "auth.api_key.<provider>", value: "<key>" }`.)
+    SetApiKey { provider: ProviderId, key: String },
+    ListModels { provider: Option<ProviderId> },
+
+    // ── misc ──
+    /// Opaque UI state blob persisted by the daemon (widget layout etc.).
+    GetSetting { key: String },
+    SetSetting { key: String, value: serde_json::Value },
+    Shutdown,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "type", content = "data")]
+pub enum Response {
+    Ok,
+    Hello { protocol_version: u32, daemon_version: String },
+    Categories(Vec<Category>),
+    Category(Category),
+    Channels(Vec<Channel>),
+    Channel(Channel),
+    Threads(Vec<ForumThread>),
+    Thread(ForumThread),
+    Messages(Vec<Message>),
+    Message(Message),
+    Agents(Vec<AgentInfo>),
+    Agent(AgentInfo),
+    Permissions(Vec<PermissionRequest>),
+    Decision(PolicyDecision),
+    Tools(Vec<ToolDef>),
+    ToolOutput(ToolOutput),
+    /// Answer to `AuthorizeTool`. `updated_input` lets the harness rewrite input.
+    Authorization { allow: bool, message: Option<String>, updated_input: Option<serde_json::Value> },
+    Symbols(Vec<SymbolHit>),
+    GrepHits(Vec<GrepHit>),
+    RepoMap { text: String, tokens: u32 },
+    IndexStats(IndexStats),
+    Branches(Vec<BranchInfo>),
+    Log(Vec<ChangesetInfo>),
+    Diff(Vec<FileChange>),
+    Merged { head: ChangesetId, conflicts: Vec<String> },
+    /// Answer to `ExportGit`: the git commit sha and the ref it was written to
+    /// (e.g. `refs/heads/malachite/main`).
+    Exported { sha: String, git_ref: String },
+    AuthStatus(Vec<AuthStatus>),
+    AuthUrl { url: String },
+    Models(Vec<ModelInfo>),
+    Setting(Option<serde_json::Value>),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "event", content = "data")]
+pub enum Event {
+    CategoryUpserted(Category),
+    CategoryDeleted { id: CategoryId },
+    ChannelUpserted(Channel),
+    ChannelDeleted { id: ChannelId, category: CategoryId },
+    ThreadUpserted(ForumThread),
+
+    /// A new message (possibly `Streaming`).
+    MessageCreated(Message),
+    MessageDelta { id: MessageId, category: CategoryId, room: Room, delta: PartDelta },
+    MessageFinished { id: MessageId, category: CategoryId, room: Room, status: MessageStatus },
+
+    AgentUpserted(AgentInfo),
+    AgentRemoved { id: AgentId, category: CategoryId },
+
+    PermissionRequested(PermissionRequest),
+    PermissionResolved(PermissionRequest),
+
+    Committed { category: CategoryId, changeset: ChangesetInfo },
+    IndexUpdated { category: CategoryId, stats: IndexStats },
+    AuthChanged(AuthStatus),
+
+    /// The server dropped events for this client because it was too slow;
+    /// the client should refetch state.
+    Lagged { skipped: u64 },
+}
+
+impl Event {
+    /// Category this event belongs to, for subscription filtering.
+    pub fn category(&self) -> Option<CategoryId> {
+        Some(match self {
+            Event::CategoryUpserted(c) => c.id,
+            Event::CategoryDeleted { id } => *id,
+            Event::ChannelUpserted(c) => c.category,
+            Event::ChannelDeleted { category, .. } => *category,
+            Event::ThreadUpserted(t) => t.category,
+            Event::MessageCreated(m) => m.category,
+            Event::MessageDelta { category, .. } => *category,
+            Event::MessageFinished { category, .. } => *category,
+            Event::AgentUpserted(a) => a.category,
+            Event::AgentRemoved { category, .. } => *category,
+            Event::PermissionRequested(p) | Event::PermissionResolved(p) => p.category,
+            Event::Committed { category, .. } => *category,
+            Event::IndexUpdated { category, .. } => *category,
+            Event::AuthChanged(_) | Event::Lagged { .. } => return None,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    BadRequest,
+    NotFound,
+    Conflict,
+    Unauthorized,
+    PermissionDenied,
+    Unavailable,
+    Internal,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, thiserror::Error)]
+#[error("{code:?}: {message}")]
+pub struct RpcError {
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+impl RpcError {
+    pub fn new(code: ErrorCode, message: impl Into<String>) -> Self { Self { code, message: message.into() } }
+    pub fn not_found(what: impl std::fmt::Display) -> Self { Self::new(ErrorCode::NotFound, format!("{what} not found")) }
+    pub fn bad_request(m: impl Into<String>) -> Self { Self::new(ErrorCode::BadRequest, m) }
+    pub fn internal(m: impl std::fmt::Display) -> Self { Self::new(ErrorCode::Internal, m.to_string()) }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClientFrame {
+    pub id: u64,
+    pub request: Request,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum ServerFrame {
+    Response { id: u64, result: Result<Response, RpcError> },
+    Event { event: Event },
+}

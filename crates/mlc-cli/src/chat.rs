@@ -1,0 +1,551 @@
+//! `send`, `tail` and the interactive `chat` REPL.
+
+use crate::commands::{Ctx, read_stdin};
+use crate::format::*;
+use crate::live::LiveRenderer;
+use crate::room::*;
+use crate::style::*;
+use crate::{out, out_json, outln};
+use anyhow::{Result, anyhow, bail};
+use mlc_client::Client;
+use mlc_protocol::*;
+use std::time::Duration;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::mpsc;
+
+/// Quiet period after the last agent message finished before `send --wait` returns.
+const WAIT_GRACE: Duration = Duration::from_millis(1500);
+
+async fn history(c: &Client, room: Room, limit: u32) -> Result<Vec<Message>> {
+    match c
+        .call(Request::History {
+            room,
+            before: None,
+            limit,
+        })
+        .await?
+    {
+        Response::Messages(v) => Ok(v),
+        other => Err(unexpected(&other)),
+    }
+}
+
+fn print_history(ctx: &Ctx, msgs: &[Message], names: &Names) {
+    let mut s = String::new();
+    for m in msgs {
+        if ctx.json {
+            s.push_str(&serde_json::to_string(m).unwrap_or_default());
+            s.push('\n');
+        } else {
+            s.push_str(&message_block(m, names, ctx.verbose));
+        }
+    }
+    out(&s);
+}
+
+/// What a line typed into `chat` means.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatInput {
+    Empty,
+    /// Answer to the oldest pending permission prompt.
+    Answer {
+        allow: bool,
+        scope: PermissionScope,
+    },
+    Quit,
+    Help,
+    Cancel,
+    Mode(String),
+    Perms,
+    History(u32),
+    Agents,
+    Unknown(String),
+    Send(String),
+}
+
+/// Parse a typed line. `has_pending` enables the y/a/g/n permission answers.
+pub fn parse_chat_input(line: &str, has_pending: bool) -> ChatInput {
+    let t = line.trim();
+    if t.is_empty() {
+        return ChatInput::Empty;
+    }
+    if has_pending {
+        match t.to_ascii_lowercase().as_str() {
+            "y" | "yes" | "once" => {
+                return ChatInput::Answer {
+                    allow: true,
+                    scope: PermissionScope::Once,
+                };
+            }
+            "a" | "always" => {
+                return ChatInput::Answer {
+                    allow: true,
+                    scope: PermissionScope::Category,
+                };
+            }
+            "g" | "global" => {
+                return ChatInput::Answer {
+                    allow: true,
+                    scope: PermissionScope::Global,
+                };
+            }
+            "n" | "no" | "deny" => {
+                return ChatInput::Answer {
+                    allow: false,
+                    scope: PermissionScope::Once,
+                };
+            }
+            _ => {}
+        }
+    }
+    if let Some(rest) = t.strip_prefix("//") {
+        return ChatInput::Send(format!("/{rest}"));
+    }
+    let Some(cmd) = t.strip_prefix('/') else {
+        return ChatInput::Send(t.to_string());
+    };
+    let mut it = cmd.split_whitespace();
+    let name = it.next().unwrap_or("");
+    let arg = it.collect::<Vec<_>>().join(" ");
+    match name {
+        "q" | "quit" | "exit" => ChatInput::Quit,
+        "h" | "help" | "?" => ChatInput::Help,
+        "c" | "cancel" | "stop" => ChatInput::Cancel,
+        "mode" => ChatInput::Mode(arg),
+        "perms" | "permissions" => ChatInput::Perms,
+        "history" => ChatInput::History(arg.parse().unwrap_or(20)),
+        "agents" | "who" => ChatInput::Agents,
+        other => ChatInput::Unknown(other.to_string()),
+    }
+}
+
+const CHAT_HELP: &str = "\
+  type a message and press Enter to send it to the room
+  y / a / g / n   answer the pending permission (once / always for this project / global / deny)
+  /cancel         cancel the agent's running turn (also Ctrl-C)
+  /mode <m>       set the agent's permission mode (read-only | workspace-write | full-auto)
+  /perms          list pending permission prompts
+  /history [n]    show the last n messages
+  /agents         who lives in this room
+  /quit           leave (also Ctrl-D)
+  //text          send a message starting with /";
+
+// ───────────────────────────── send ─────────────────────────────
+
+pub async fn send(
+    ctx: &Ctx,
+    c: &Client,
+    room: &str,
+    text: Vec<String>,
+    wait: bool,
+    timeout: u64,
+) -> Result<i32> {
+    let text = if text.len() == 1 && text[0] == "-" {
+        read_stdin()?
+    } else {
+        text.join(" ")
+    };
+    let text = text.trim_end().to_string();
+    if text.trim().is_empty() {
+        bail!("refusing to send an empty message");
+    }
+    let rr = resolve_room(c, room).await?;
+    let mut events = c.events();
+    let mut renderer = None;
+    if wait {
+        c.call(Request::Subscribe {
+            category: Some(rr.category.id),
+        })
+        .await?;
+        let agents = c.agents(Some(rr.category.id)).await?;
+        let mut r =
+            LiveRenderer::new(Some(rr.room()), Some(rr.category.id), &agents).json(ctx.json);
+        r.expect_own(&text);
+        renderer = Some(r);
+    }
+    let sent = match c
+        .call(Request::SendMessage {
+            room: rr.room(),
+            text: text.clone(),
+        })
+        .await?
+    {
+        Response::Message(m) => Some(m),
+        Response::Ok => None,
+        other => return Err(unexpected(&other)),
+    };
+    let Some(mut r) = renderer else {
+        if ctx.json {
+            out_json(
+                &serde_json::json!({ "room": rr.room(), "label": rr.label(), "message": sent }),
+            );
+        } else {
+            let id = sent
+                .map(|m| format!(" ({})", dim(&format!("msg_{}", m.id))))
+                .unwrap_or_default();
+            outln(&format!("sent to {}{id}", bold(&rr.label())));
+        }
+        return Ok(0);
+    };
+    if r.room_agents().is_empty() {
+        eprintln!(
+            "{}",
+            dim(&format!(
+                "no agent lives in {}; not waiting for a reply",
+                rr.label()
+            ))
+        );
+        return Ok(0);
+    }
+    let deadline = tokio::time::sleep(Duration::from_secs(timeout.max(1)));
+    tokio::pin!(deadline);
+    loop {
+        let (seen, finished) = r.agent_message_counts();
+        let done = seen > 0
+            && finished >= seen
+            && r.streaming().is_empty()
+            && r.pending_permission().is_none();
+        tokio::select! {
+            ev = events.recv() => match ev {
+                Ok(e) => out(&r.on_event(&e)),
+                Err(RecvError::Lagged(n)) => out(&r.on_event(&Event::Lagged { skipped: n })),
+                Err(RecvError::Closed) => bail!("connection to mlcd closed"),
+            },
+            _ = tokio::time::sleep(WAIT_GRACE), if done => break,
+            _ = &mut deadline => {
+                out(&r.flush_line());
+                bail!("timed out after {timeout}s waiting for the reply");
+            }
+            _ = tokio::signal::ctrl_c() => {
+                out(&r.flush_line());
+                for id in r.streaming() {
+                    let _ = c.call(Request::CancelMessage { id }).await;
+                }
+                eprintln!("{}", dim("cancelled"));
+                return Ok(130);
+            }
+        }
+    }
+    out(&r.flush_line());
+    Ok(0)
+}
+
+// ───────────────────────────── tail ─────────────────────────────
+
+pub async fn tail(ctx: &Ctx, c: &Client, room: &str, follow: bool, limit: u32) -> Result<i32> {
+    let rr = resolve_room(c, room).await?;
+    let mut events = c.events();
+    if follow {
+        c.call(Request::Subscribe {
+            category: Some(rr.category.id),
+        })
+        .await?;
+    }
+    let agents = c.agents(Some(rr.category.id)).await?;
+    let names = Names::new(&agents);
+    let msgs = history(c, rr.room(), limit).await?;
+    if !follow {
+        if ctx.json {
+            out_json(&msgs);
+        } else {
+            if msgs.is_empty() {
+                eprintln!("{}", dim(&format!("{} has no messages yet", rr.label())));
+            }
+            print_history(ctx, &msgs, &names);
+        }
+        return Ok(0);
+    }
+    print_history(ctx, &msgs, &names);
+    let mut r = LiveRenderer::new(Some(rr.room()), Some(rr.category.id), &agents).json(ctx.json);
+    for m in &msgs {
+        r.adopt(m);
+    }
+    if !ctx.json {
+        eprintln!(
+            "{}",
+            dim(&format!("following {} — Ctrl-C to stop", rr.label()))
+        );
+    }
+    loop {
+        tokio::select! {
+            ev = events.recv() => match ev {
+                Ok(e) => out(&r.on_event(&e)),
+                Err(RecvError::Lagged(n)) => out(&r.on_event(&Event::Lagged { skipped: n })),
+                Err(RecvError::Closed) => {
+                    out(&r.flush_line());
+                    bail!("connection to mlcd closed");
+                }
+            },
+            _ = tokio::signal::ctrl_c() => {
+                out(&r.flush_line());
+                return Ok(0);
+            }
+        }
+    }
+}
+
+// ───────────────────────────── chat ─────────────────────────────
+
+fn spawn_stdin_reader() -> mpsc::UnboundedReceiver<String> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    std::thread::Builder::new()
+        .name("mlc-stdin".into())
+        .spawn(move || {
+            use std::io::BufRead;
+            let stdin = std::io::stdin();
+            for line in stdin.lock().lines() {
+                match line {
+                    Ok(l) => {
+                        if tx.send(l).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+        .ok();
+    rx
+}
+
+pub async fn chat(ctx: &Ctx, c: &Client, rr: ResolvedRoom, limit: u32) -> Result<i32> {
+    let room = rr.room();
+    let mut events = c.events();
+    c.call(Request::Subscribe {
+        category: Some(rr.category.id),
+    })
+    .await?;
+    let agents = c.agents(Some(rr.category.id)).await?;
+    let names = Names::new(&agents);
+    let msgs = history(c, room, limit).await?;
+    print_history(ctx, &msgs, &names);
+    let mut r = LiveRenderer::new(Some(room), Some(rr.category.id), &agents)
+        .interactive(true)
+        .json(ctx.json);
+    for m in &msgs {
+        r.adopt(m);
+    }
+    // Permissions raised before we attached.
+    if let Ok(Response::Permissions(perms)) = c
+        .call(Request::ListPermissions {
+            category: Some(rr.category.id),
+        })
+        .await
+    {
+        for p in perms
+            .into_iter()
+            .filter(|p| p.resolution == PermissionResolution::Pending)
+        {
+            out(&r.on_event(&Event::PermissionRequested(p)));
+        }
+    }
+    if !ctx.json {
+        let who: Vec<String> = agents
+            .iter()
+            .filter(|a| a.room == room && a.state != AgentState::Stopped)
+            .map(|a| {
+                format!(
+                    "{} ({} {}, {})",
+                    a.spec.name,
+                    a.spec.provider,
+                    a.spec.model,
+                    mode_name(a.spec.permission_mode)
+                )
+            })
+            .collect();
+        let with = if who.is_empty() {
+            "no agent here".to_string()
+        } else {
+            format!("with {}", who.join(", "))
+        };
+        eprintln!(
+            "{}",
+            dim(&format!(
+                "chatting in {} {with} — /help for commands, Ctrl-D to leave",
+                rr.label()
+            ))
+        );
+    }
+
+    let mut lines = spawn_stdin_reader();
+    let (err_tx, mut err_rx) = mpsc::unbounded_channel::<String>();
+    loop {
+        tokio::select! {
+            ev = events.recv() => match ev {
+                Ok(e) => out(&r.on_event(&e)),
+                Err(RecvError::Lagged(n)) => out(&r.on_event(&Event::Lagged { skipped: n })),
+                Err(RecvError::Closed) => {
+                    out(&r.flush_line());
+                    bail!("connection to mlcd closed");
+                }
+            },
+            Some(e) = err_rx.recv() => {
+                out(&r.flush_line());
+                eprintln!("{} {e}", red("error:"));
+            }
+            line = lines.recv() => {
+                let Some(line) = line else { break };
+                match parse_chat_input(&line, r.pending_permission().is_some()) {
+                    ChatInput::Empty => {}
+                    ChatInput::Quit => break,
+                    ChatInput::Help => outln(&dim(CHAT_HELP)),
+                    ChatInput::Answer { allow, scope } => {
+                        if let Some(p) = r.pending_permission().cloned() {
+                            r.forget_permission(p.id);
+                            let reason = if allow { None } else { Some("denied from mlc chat".to_string()) };
+                            spawn_call(c, &err_tx, Request::ResolvePermission { id: p.id, allow, scope, reason });
+                        }
+                    }
+                    ChatInput::Cancel => {
+                        let ids = r.streaming();
+                        if ids.is_empty() {
+                            outln(&dim("nothing is running"));
+                        }
+                        for id in ids {
+                            spawn_call(c, &err_tx, Request::CancelMessage { id });
+                        }
+                    }
+                    ChatInput::Mode(m) => match parse_mode(&m) {
+                        Ok(mode) => {
+                            let ids = r.room_agents();
+                            if ids.is_empty() {
+                                outln(&dim("no agent lives in this room"));
+                            }
+                            for agent in ids {
+                                spawn_call(c, &err_tx, Request::SetPermissionMode { agent, mode });
+                            }
+                            if !r.room_agents().is_empty() {
+                                outln(&dim(&format!("· mode → {}", mode_name(mode))));
+                            }
+                        }
+                        Err(e) => eprintln!("{} {e}", red("error:")),
+                    },
+                    ChatInput::Perms => {
+                        let pend: Vec<String> = r
+                            .pending_permissions()
+                            .map(|p| format!("  {} {} wants to {}", dim(&format!("perm_{}", p.id)), r.names.agent(p.agent), subject_summary(&p.subject)))
+                            .collect();
+                        if pend.is_empty() { outln(&dim("no pending permissions")) } else { outln(&pend.join("\n")) }
+                    }
+                    ChatInput::History(n) => match history(c, room, n).await {
+                        Ok(msgs) => {
+                            out(&r.flush_line());
+                            print_history(ctx, &msgs, &r.names);
+                        }
+                        Err(e) => eprintln!("{} {e:#}", red("error:")),
+                    },
+                    ChatInput::Agents => {
+                        let mut s = String::new();
+                        if let Ok(all) = c.agents(Some(rr.category.id)).await {
+                            for a in all.iter().filter(|a| a.room == room) {
+                                s.push_str(&format!(
+                                    "  {} {} {} · {} {} · {}\n",
+                                    state_dot(&a.state),
+                                    name_color(&a.spec.name),
+                                    state_colored(&a.state),
+                                    a.spec.provider,
+                                    a.spec.model,
+                                    mode_name(a.spec.permission_mode)
+                                ));
+                            }
+                        }
+                        if s.is_empty() { outln(&dim("no agent lives in this room")) } else { out(&s) }
+                    }
+                    ChatInput::Unknown(cmd) => {
+                        eprintln!("{} unknown command /{cmd} (try /help; use //text to send a message starting with /)", red("error:"));
+                    }
+                    ChatInput::Send(text) => {
+                        r.expect_own(&text);
+                        spawn_call(c, &err_tx, Request::SendMessage { room, text });
+                    }
+                }
+            }
+            _ = tokio::signal::ctrl_c() => {
+                let ids = r.streaming();
+                if ids.is_empty() {
+                    break;
+                }
+                out(&r.flush_line());
+                outln(&dim("· cancelling (Ctrl-C again to leave)"));
+                for id in ids {
+                    spawn_call(c, &err_tx, Request::CancelMessage { id });
+                }
+            }
+        }
+    }
+    out(&r.flush_line());
+    Ok(0)
+}
+
+/// Fire a request without blocking the REPL; errors come back on `err_tx`.
+fn spawn_call(c: &Client, err_tx: &mpsc::UnboundedSender<String>, req: Request) {
+    let c = c.clone();
+    let err_tx = err_tx.clone();
+    tokio::spawn(async move {
+        if let Err(e) = c.call(req).await {
+            let _ = err_tx.send(format!("{:#}", anyhow!(e)));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_input_parsing() {
+        assert_eq!(parse_chat_input("  ", false), ChatInput::Empty);
+        assert_eq!(parse_chat_input("y", false), ChatInput::Send("y".into()));
+        assert_eq!(
+            parse_chat_input("Y", true),
+            ChatInput::Answer {
+                allow: true,
+                scope: PermissionScope::Once
+            }
+        );
+        assert_eq!(
+            parse_chat_input("a", true),
+            ChatInput::Answer {
+                allow: true,
+                scope: PermissionScope::Category
+            }
+        );
+        assert_eq!(
+            parse_chat_input("g", true),
+            ChatInput::Answer {
+                allow: true,
+                scope: PermissionScope::Global
+            }
+        );
+        assert_eq!(
+            parse_chat_input("no", true),
+            ChatInput::Answer {
+                allow: false,
+                scope: PermissionScope::Once
+            }
+        );
+        assert_eq!(
+            parse_chat_input("yes please do", true),
+            ChatInput::Send("yes please do".into())
+        );
+        assert_eq!(parse_chat_input("/quit", false), ChatInput::Quit);
+        assert_eq!(
+            parse_chat_input("/mode full-auto", false),
+            ChatInput::Mode("full-auto".into())
+        );
+        assert_eq!(parse_chat_input("/history 5", false), ChatInput::History(5));
+        assert_eq!(parse_chat_input("/history", false), ChatInput::History(20));
+        assert_eq!(
+            parse_chat_input("//etc/hosts?", false),
+            ChatInput::Send("/etc/hosts?".into())
+        );
+        assert_eq!(
+            parse_chat_input("/frob", false),
+            ChatInput::Unknown("frob".into())
+        );
+        assert_eq!(
+            parse_chat_input("  hello  ", false),
+            ChatInput::Send("hello".into())
+        );
+    }
+}

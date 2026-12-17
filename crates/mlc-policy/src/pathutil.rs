@@ -1,0 +1,402 @@
+//! Path helpers: lexical normalization and the secret / protected / temp zones.
+
+use std::path::{Component, Path, PathBuf};
+
+pub(crate) fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from)
+}
+
+/// Resolve `p` against `base` and remove `.`/`..` lexically (no symlink
+/// resolution; see [`real_path`]). `~`, `~/…`, `~user` and `~user/…` expand
+/// to home directories (an unknown `~user` stays a relative name, as in bash).
+pub fn normalize(base: &Path, p: &str) -> PathBuf {
+    let joined = if let Some(t) = p.strip_prefix('~') {
+        let (user, rest) = match t.find('/') {
+            Some(i) => (&t[..i], &t[i + 1..]),
+            None => (t, ""),
+        };
+        let home = if user.is_empty() { Some(home().unwrap_or_else(|| PathBuf::from("/"))) } else { home_of(user) };
+        match home {
+            Some(h) if rest.is_empty() => h,
+            Some(h) => h.join(rest),
+            None => base.join(p),
+        }
+    } else if p.starts_with('/') {
+        PathBuf::from(p)
+    } else {
+        base.join(p)
+    };
+    lexical(&joined)
+}
+
+/// Home directory of a user name (`getpwnam_r`).
+pub fn home_of(user: &str) -> Option<PathBuf> {
+    use std::ffi::{CStr, CString};
+    if user.is_empty() || user.contains(['/', '\0']) {
+        return None;
+    }
+    let name = CString::new(user).ok()?;
+    let mut buf = vec![0 as libc::c_char; 4096];
+    // SAFETY: getpwnam_r writes into `pwd` and `buf` (both owned here, sized as passed).
+    unsafe {
+        let mut pwd: libc::passwd = std::mem::zeroed();
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = libc::getpwnam_r(name.as_ptr(), &mut pwd, buf.as_mut_ptr(), buf.len(), &mut result);
+        if rc != 0 || result.is_null() || pwd.pw_dir.is_null() {
+            return None;
+        }
+        let dir = CStr::from_ptr(pwd.pw_dir).to_string_lossy().into_owned();
+        (!dir.is_empty()).then(|| PathBuf::from(dir))
+    }
+}
+
+/// Maximum number of symlinks followed while resolving one path.
+const MAX_SYMLINK_HOPS: u32 = 40;
+
+/// Like `realpath(3)`, but the path does not have to exist: symlinks in every
+/// existing prefix are resolved (dangling links are followed to their
+/// target), `..` applies to the resolved directory, and the missing tail is
+/// appended as-is. `p` should be absolute (relative paths are made lexical only).
+pub fn real_path(p: &Path) -> PathBuf {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    if !p.is_absolute() {
+        return lexical(p);
+    }
+    fn push(queue: &mut VecDeque<OsString>, p: &Path, front: bool) {
+        let parts: Vec<OsString> = p
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(n) => Some(n.to_os_string()),
+                Component::ParentDir => Some(OsString::from("..")),
+                _ => None,
+            })
+            .collect();
+        if front {
+            for part in parts.into_iter().rev() {
+                queue.push_front(part);
+            }
+        } else {
+            queue.extend(parts);
+        }
+    }
+    let mut queue = VecDeque::new();
+    push(&mut queue, p, false);
+    let mut out = PathBuf::from("/");
+    let mut hops = 0u32;
+    let mut exists = true;
+    while let Some(c) = queue.pop_front() {
+        if c == ".." {
+            out.pop();
+            continue;
+        }
+        let cand = out.join(&c);
+        if exists {
+            match std::fs::symlink_metadata(&cand) {
+                Ok(m) if m.file_type().is_symlink() && hops < MAX_SYMLINK_HOPS => {
+                    hops += 1;
+                    if let Ok(target) = std::fs::read_link(&cand) {
+                        if target.is_absolute() {
+                            out = PathBuf::from("/");
+                        }
+                        push(&mut queue, &target, true);
+                        continue;
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => exists = false,
+            }
+        }
+        out = cand;
+    }
+    out
+}
+
+pub(crate) fn lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("/");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push("/");
+    }
+    out
+}
+
+/// macOS symlinks a few top-level dirs into /private.
+fn variants(p: &Path) -> Vec<PathBuf> {
+    let mut v = vec![p.to_path_buf()];
+    let s = p.to_string_lossy();
+    for (a, b) in [("/private/var/", "/var/"), ("/private/tmp", "/tmp"), ("/private/etc", "/etc")] {
+        if let Some(rest) = s.strip_prefix(a) {
+            v.push(PathBuf::from(format!("{b}{rest}")));
+        } else if let Some(rest) = s.strip_prefix(b) {
+            v.push(PathBuf::from(format!("{a}{rest}")));
+        }
+    }
+    v
+}
+
+/// Roots that count as "the workspace": the lexical workdir, its /private twin,
+/// and its canonical form.
+pub(crate) fn workspace_roots(workdir: &Path) -> Vec<PathBuf> {
+    // A relative or root workdir would make everything "inside": refuse it.
+    if !workdir.is_absolute() {
+        return Vec::new();
+    }
+    let lex = lexical(workdir);
+    if lex == Path::new("/") || home().is_some_and(|h| lex == h) {
+        return Vec::new();
+    }
+    let mut roots = variants(&lex);
+    if let Ok(c) = std::fs::canonicalize(&lex)
+        && !roots.contains(&c) {
+            roots.push(c);
+        }
+    roots
+}
+
+pub(crate) fn within_any(p: &Path, roots: &[PathBuf]) -> bool {
+    let vs = variants(p);
+    roots.iter().any(|r| vs.iter().any(|v| v.starts_with(r)))
+}
+
+/// Credential, token and private-data locations under `$HOME`: never readable
+/// or writable by agents (policy and Seatbelt). Relative to `$HOME`.
+pub const HOME_SECRETS: &[&str] = &[
+    // keys & cloud credentials
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    "Library/Keychains",
+    ".netrc",
+    ".git-credentials",
+    ".config/gh",
+    ".config/hub",
+    ".config/glab-cli",
+    ".docker/config.json",
+    ".kube",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".config/gcloud",
+    ".azure",
+    ".oci",
+    ".config/doctl",
+    ".config/rclone",
+    ".s3cfg",
+    ".boto",
+    ".terraform.d",
+    ".vault-token",
+    ".password-store",
+    ".config/op",
+    ".op",
+    ".config/sops",
+    ".config/age",
+    ".pgpass",
+    ".my.cnf",
+    ".kaggle",
+    ".huggingface",
+    ".cache/huggingface/token",
+    ".config/configstore",
+    ".config/github-copilot",
+    ".config/stripe",
+    ".tsh",
+    // package-registry tokens
+    ".npmrc",
+    ".yarnrc.yml",
+    ".pypirc",
+    ".gem/credentials",
+    ".nuget/NuGet/NuGet.Config",
+    ".m2/settings-security.xml",
+    // other agents' / tools' tokens
+    ".claude.json",
+    ".claude/.credentials.json",
+    ".codex/auth.json",
+    ".config/claude",
+    "Library/Application Support/Claude",
+    // shell histories
+    ".zsh_history",
+    ".zsh_sessions",
+    ".bash_history",
+    ".bash_sessions",
+    ".sh_history",
+    ".history",
+    ".python_history",
+    ".node_repl_history",
+    ".psql_history",
+    ".mysql_history",
+    ".sqlite_history",
+    ".lesshst",
+    ".local/share/fish/fish_history",
+    // browsers, messages, mail, cookies
+    "Library/Cookies",
+    "Library/Messages",
+    "Library/Mail",
+    "Library/Safari",
+    "Library/Accounts",
+    "Library/Application Support/Google",
+    "Library/Application Support/Firefox",
+    "Library/Application Support/BraveSoftware",
+    "Library/Application Support/Microsoft Edge",
+    "Library/Application Support/Arc",
+    "Library/Application Support/Vivaldi",
+    "Library/Application Support/Slack",
+    "Library/Application Support/discord",
+    "Library/Application Support/Signal",
+    "Library/Application Support/Telegram Desktop",
+    "Library/Application Support/1Password",
+    "Library/Application Support/com.apple.TCC",
+    "Library/Containers/com.apple.mail",
+    "Library/Group Containers/2BUA8C4S2C.com.1password",
+];
+
+/// Credentials and keys: never readable or writable by agents.
+pub fn secret_dirs() -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if let Some(h) = home() {
+        for d in HOME_SECRETS {
+            v.push(h.join(d));
+        }
+    }
+    v.push(mlc_protocol::paths::auth_dir());
+    v
+}
+
+/// Is `path` (absolute) a credential location, lexically or once symlinks are
+/// resolved? Also covers the daemon database.
+pub fn is_secret_path(path: &Path) -> bool {
+    let p = lexical(path);
+    if is_secret_path_lexical(&p) {
+        return true;
+    }
+    let real = real_path(&p);
+    real != p && is_secret_path_lexical(&real)
+}
+
+/// [`is_secret_path`] without symlink resolution.
+pub(crate) fn is_secret_path_lexical(p: &Path) -> bool {
+    let vs = variants(p);
+    if secret_dirs().iter().any(|d| vs.iter().any(|v| v.starts_with(d))) {
+        return true;
+    }
+    let db = mlc_protocol::paths::db_path();
+    let dbs = db.to_string_lossy();
+    vs.iter().any(|v| {
+        let s = v.to_string_lossy();
+        s == dbs || s.starts_with(&format!("{dbs}-"))
+    })
+}
+
+/// Temporary locations writable without asking.
+pub(crate) fn is_temp_path(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    if s == "/tmp" || s.starts_with("/tmp/") || s == "/private/tmp" || s.starts_with("/private/tmp/") {
+        return true;
+    }
+    if let Some(t) = std::env::var_os("TMPDIR") {
+        let t = lexical(Path::new(&t));
+        if !t.as_os_str().is_empty() && within_any(p, &variants(&t)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Device files that are harmless to write to.
+pub(crate) fn is_harmless_device(s: &str) -> bool {
+    matches!(s, "/dev/null" | "/dev/stdout" | "/dev/stderr" | "/dev/tty" | "/dev/zero")
+        || s.starts_with("/dev/fd/")
+}
+
+/// System locations and persistence vectors: writing there is never auto-allowed.
+pub(crate) fn is_protected_path(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    for pre in ["/System", "/bin", "/sbin", "/usr", "/etc", "/private/etc", "/Library", "/Applications", "/opt", "/cores"] {
+        if s == pre || s.starts_with(&format!("{pre}/")) {
+            return true;
+        }
+    }
+    if (s.starts_with("/var/") || s.starts_with("/private/var/")) && !is_temp_path(p) && !s.contains("/var/folders/") {
+        return true;
+    }
+    if let Some(h) = home() {
+        for f in [
+            ".zshrc",
+            ".zshenv",
+            ".zprofile",
+            ".zlogin",
+            ".bashrc",
+            ".bash_profile",
+            ".profile",
+            ".config/fish",
+            ".gitconfig",
+            "Library/LaunchAgents",
+            "Library/LaunchDaemons",
+            ".local/bin",
+            ".cargo",
+            ".rustup",
+            ".config",
+            ".claude",
+            ".mcp.json",
+            ".npm",
+            ".gradle",
+            ".m2",
+            ".yarn",
+            ".yarnrc",
+            ".gemrc",
+            ".gem",
+            ".bundle",
+            ".pub-cache",
+            ".deno",
+            ".bun",
+            "go",
+            ".vimrc",
+            ".vim",
+            ".emacs",
+            ".emacs.d",
+            ".tmux.conf",
+            ".inputrc",
+            ".curlrc",
+            ".wgetrc",
+            ".hgrc",
+            ".vscode",
+            ".cursor",
+            "Library/Application Support/Code",
+            "Library/Application Support/Cursor",
+            "Library/Caches",
+            ".cache",
+            ".local/share",
+        ] {
+            if p.starts_with(h.join(f)) {
+                return true;
+            }
+        }
+    }
+    // The daemon's own data (other agents' workdirs, VCS store, database).
+    let data = mlc_protocol::paths::data_dir();
+    within_any(p, &variants(&lexical(&data)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_paths() {
+        let b = Path::new("/w/a");
+        assert_eq!(normalize(b, "x/../y"), PathBuf::from("/w/a/y"));
+        assert_eq!(normalize(b, "../../../etc"), PathBuf::from("/etc"));
+        assert_eq!(normalize(b, "/tmp/./x"), PathBuf::from("/tmp/x"));
+        assert!(within_any(&normalize(b, "src/main.rs"), &workspace_roots(b)));
+        assert!(!within_any(&normalize(b, "../b"), &workspace_roots(b)));
+        assert!(within_any(Path::new("/private/var/x/y"), &workspace_roots(Path::new("/var/x"))));
+    }
+}

@@ -1,0 +1,47 @@
+//! # mlc — the Malachite command line client
+//!
+//! A thin client of `mlcd` over [`mlc_client`]. The binary (`src/main.rs`)
+//! only parses arguments and calls [`run`]. Modules are public so the pure
+//! pieces (room addressing, formatting, live rendering) can be reused and
+//! tested.
+
+pub mod chat;
+pub mod cli;
+pub mod commands;
+pub mod daemon;
+pub mod format;
+pub mod live;
+pub mod room;
+pub mod style;
+
+pub use cli::Cli;
+pub use commands::{Ctx, run};
+
+use std::io::Write;
+
+/// Write to stdout and flush. Exits quietly if stdout is gone (EPIPE).
+pub fn out(s: &str) {
+    if s.is_empty() {
+        return;
+    }
+    let mut so = std::io::stdout().lock();
+    if so.write_all(s.as_bytes()).and_then(|_| so.flush()).is_err() {
+        std::process::exit(0);
+    }
+}
+
+/// [`out`] plus a newline.
+pub fn outln(s: &str) {
+    let mut line = String::with_capacity(s.len() + 1);
+    line.push_str(s);
+    line.push('\n');
+    out(&line);
+}
+
+/// Pretty JSON to stdout.
+pub fn out_json<T: serde::Serialize + ?Sized>(v: &T) {
+    match serde_json::to_string_pretty(v) {
+        Ok(s) => outln(&s),
+        Err(e) => eprintln!("error: cannot encode JSON: {e}"),
+    }
+}

@@ -1,0 +1,231 @@
+//! Filesystem helpers: atomic writes, path validation, ignore-aware walking,
+//! APFS clonefile.
+
+use crate::error::{IoCtx, Result, VcsError};
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+
+/// Write `data` to `path` atomically (tmp file + rename).
+pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).at(dir)?;
+    static C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = C.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        ".{}.tmp-{}-{n}",
+        path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+        std::process::id()
+    ));
+    {
+        let mut f = std::fs::File::create(&tmp).at(&tmp)?;
+        f.write_all(data).at(&tmp)?;
+    }
+    std::fs::rename(&tmp, path).at(path)?;
+    Ok(())
+}
+
+/// `fsync(2)` (not `F_FULLFSYNC`, which std uses on Apple platforms and which
+/// costs milliseconds per call). Same trade-off as SQLite's default on macOS.
+pub(crate) fn fsync(f: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the fd is valid for the lifetime of `f`.
+    if unsafe { libc::fsync(f.as_raw_fd()) } == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+/// Validate and normalize a repo-relative path (`/`-separated, no `..`, not absolute).
+pub fn normalize_rel_path(p: &str) -> Result<String> {
+    let p = p.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for c in Path::new(&p).components() {
+        match c {
+            Component::Normal(s) => {
+                let s = s.to_str().ok_or_else(|| VcsError::InvalidPath(p.clone()))?;
+                parts.push(s);
+            }
+            Component::CurDir => {}
+            _ => return Err(VcsError::InvalidPath(p.clone())),
+        }
+    }
+    let out = parts.join("/");
+    if out.is_empty() {
+        return Err(VcsError::InvalidPath(p));
+    }
+    Ok(out)
+}
+
+/// A file found while walking a directory.
+#[derive(Debug, Clone)]
+pub(crate) struct WalkedFile {
+    pub rel: String,
+    pub abs: PathBuf,
+    pub is_symlink: bool,
+}
+
+/// Walk `root`, honoring `.gitignore`/`.ignore`/`.git/info/exclude`, including hidden
+/// files, skipping `.git` (and `skip_dirs` at the top level). Returns files and symlinks.
+pub(crate) fn walk(root: &Path) -> Result<Vec<WalkedFile>> {
+    let mut b = ignore::WalkBuilder::new(root);
+    b.hidden(false)
+        .git_ignore(true)
+        .git_global(false)
+        .git_exclude(true)
+        .ignore(true)
+        .parents(false)
+        .require_git(false)
+        .follow_links(false)
+        .filter_entry(|e| e.file_name() != ".git");
+    let mut out = Vec::new();
+    for ent in b.build() {
+        let ent = match ent {
+            Ok(e) => e,
+            Err(err) => {
+                tracing::debug!("walk error: {err}");
+                continue;
+            }
+        };
+        let Some(ft) = ent.file_type() else { continue };
+        if !(ft.is_file() || ft.is_symlink()) {
+            continue;
+        }
+        let abs = ent.path().to_path_buf();
+        let Ok(rel) = abs.strip_prefix(root) else { continue };
+        let Some(rel) = rel.to_str() else {
+            tracing::warn!("skipping non-UTF-8 path {}", abs.display());
+            continue;
+        };
+        out.push(WalkedFile { rel: rel.replace('\\', "/"), abs, is_symlink: ft.is_symlink() });
+    }
+    Ok(out)
+}
+
+/// Read a file (or a symlink's target) as blob content.
+pub(crate) fn read_content(abs: &Path, is_symlink: bool) -> Result<Vec<u8>> {
+    if is_symlink {
+        let t = std::fs::read_link(abs).at(abs)?;
+        Ok(t.as_os_str().as_encoded_bytes().to_vec())
+    } else {
+        std::fs::read(abs).at(abs)
+    }
+}
+
+pub(crate) fn is_exec(md: &std::fs::Metadata) -> bool {
+    md.permissions().mode() & 0o111 != 0
+}
+
+pub(crate) fn mtime_ns(md: &std::fs::Metadata) -> i128 {
+    md.mtime() as i128 * 1_000_000_000 + md.mtime_nsec() as i128
+}
+
+pub(crate) fn now_ns() -> i128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0)
+}
+
+/// Write a file (or symlink) at `abs`, creating parents and clearing whatever
+/// was in the way.
+pub(crate) fn write_entry(abs: &Path, data: &[u8], exec: bool, symlink: bool) -> Result<()> {
+    if let Some(parent) = abs.parent() {
+        ensure_dir(parent)?;
+    }
+    match std::fs::symlink_metadata(abs) {
+        Ok(md) if md.is_dir() => std::fs::remove_dir_all(abs).at(abs)?,
+        Ok(md) if md.file_type().is_symlink() || symlink => std::fs::remove_file(abs).at(abs)?,
+        _ => {}
+    }
+    if symlink {
+        use std::os::unix::ffi::OsStrExt;
+        let target = std::ffi::OsStr::from_bytes(data);
+        std::os::unix::fs::symlink(target, abs).at(abs)?;
+        return Ok(());
+    }
+    std::fs::write(abs, data).at(abs)?;
+    let mode = if exec { 0o755 } else { 0o644 };
+    std::fs::set_permissions(abs, std::fs::Permissions::from_mode(mode)).at(abs)?;
+    Ok(())
+}
+
+/// Make sure `dir` is a directory, replacing files found on the way.
+fn ensure_dir(dir: &Path) -> Result<()> {
+    match std::fs::create_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            // Some ancestor is a file: walk down and replace it.
+            let mut cur = PathBuf::new();
+            for c in dir.components() {
+                cur.push(c);
+                if let Ok(md) = std::fs::symlink_metadata(&cur)
+                    && !md.is_dir()
+                {
+                    std::fs::remove_file(&cur).at(&cur)?;
+                }
+            }
+            std::fs::create_dir_all(dir).at(dir)
+        }
+    }
+}
+
+/// Remove a file and then any now-empty parent directories up to `root`.
+pub(crate) fn remove_entry(root: &Path, rel: &str) -> Result<()> {
+    let abs = root.join(rel);
+    match std::fs::symlink_metadata(&abs) {
+        Ok(md) if md.is_dir() => std::fs::remove_dir_all(&abs).at(&abs)?,
+        Ok(_) => std::fs::remove_file(&abs).at(&abs)?,
+        Err(_) => return Ok(()),
+    }
+    let mut p = abs.parent();
+    while let Some(dir) = p {
+        if dir == root || !dir.starts_with(root) {
+            break;
+        }
+        if std::fs::remove_dir(dir).is_err() {
+            break;
+        }
+        p = dir.parent();
+    }
+    Ok(())
+}
+
+/// Clone a directory tree with APFS `clonefile(2)`. Returns `Ok(false)` if
+/// cloning is unsupported here (other OS / filesystem), so callers fall back to copying.
+pub(crate) fn clone_tree(src: &Path, dst: &Path) -> Result<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let s = CString::new(src.as_os_str().as_bytes()).map_err(|_| VcsError::InvalidPath(src.display().to_string()))?;
+        let d = CString::new(dst.as_os_str().as_bytes()).map_err(|_| VcsError::InvalidPath(dst.display().to_string()))?;
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).at(parent)?;
+        }
+        const CLONE_NOFOLLOW: u32 = 0x0001;
+        // SAFETY: both pointers are valid NUL-terminated C strings.
+        let rc = unsafe { libc::clonefile(s.as_ptr(), d.as_ptr(), CLONE_NOFOLLOW) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = std::io::Error::last_os_error();
+        tracing::debug!("clonefile {} -> {} failed: {err}", src.display(), dst.display());
+        Ok(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (src, dst);
+        Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize() {
+        assert_eq!(normalize_rel_path("./a/b/../c").ok(), None);
+        assert_eq!(normalize_rel_path("a//b/./c").unwrap(), "a/b/c");
+        assert!(normalize_rel_path("/etc/passwd").is_err());
+        assert!(normalize_rel_path("").is_err());
+    }
+}

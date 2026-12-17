@@ -1,0 +1,141 @@
+[workspace]
+resolver = "3"
+# `gpui/` is a separate checkout of zed-industries/gpui with its own workspace.
+exclude = ["gpui"]
+members = [
+    # ── shared contract ──────────────────────────────────────────────
+    "crates/mlc-protocol",
+    "crates/mlc-llm",
+    # ── headless core ────────────────────────────────────────────────
+    "crates/mlc-store",
+    "crates/mlc-auth",
+    "crates/mlc-providers",
+    "crates/mlc-claude-code",
+    "crates/mlc-policy",
+    "crates/mlc-vcs",
+    "crates/mlc-index",
+    "crates/mlc-agent",
+    "crates/mlc-client",
+    "crates/mlc-daemon",
+    "crates/mlc-cli",
+    # ── UI (gpui) ────────────────────────────────────────────────────
+    "crates/mlc-ui-theme",
+    "crates/mlc-ui-kit",
+    "crates/mlc-ui-workspace",
+    "crates/mlc-ui-state",
+    "crates/mlc-ui-nav",
+    "crates/mlc-ui-chat",
+    "crates/mlc-ui-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# internal
+mlc-protocol = { path = "crates/mlc-protocol" }
+mlc-llm = { path = "crates/mlc-llm" }
+mlc-store = { path = "crates/mlc-store" }
+mlc-auth = { path = "crates/mlc-auth" }
+mlc-providers = { path = "crates/mlc-providers" }
+mlc-claude-code = { path = "crates/mlc-claude-code" }
+mlc-policy = { path = "crates/mlc-policy" }
+mlc-vcs = { path = "crates/mlc-vcs" }
+mlc-index = { path = "crates/mlc-index" }
+mlc-agent = { path = "crates/mlc-agent" }
+mlc-client = { path = "crates/mlc-client" }
+mlc-ui-theme = { path = "crates/mlc-ui-theme" }
+mlc-ui-kit = { path = "crates/mlc-ui-kit" }
+mlc-ui-workspace = { path = "crates/mlc-ui-workspace" }
+mlc-ui-state = { path = "crates/mlc-ui-state" }
+mlc-ui-nav = { path = "crates/mlc-ui-nav" }
+mlc-ui-chat = { path = "crates/mlc-ui-chat" }
+
+# gpui from the local checkout (Metal Toolchain is not installed → runtime shaders;
+# `font-kit` is the macOS text system: without it no text is rendered)
+gpui = { path = "gpui/crates/gpui" }
+gpui_platform = { path = "gpui/crates/gpui_platform", features = ["runtime_shaders", "font-kit"] }
+
+# async / runtime
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+async-trait = "0.1"
+
+# serialization
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+rmp-serde = "1"
+toml = "0.9"
+
+# errors / logging
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# ids / hashing / compression / io
+ulid = { version = "1", features = ["serde"] }
+blake3 = { version = "1", features = ["rayon", "mmap"] }
+zstd = "0.13"
+memmap2 = "0.9"
+bytes = "1"
+parking_lot = "0.12"
+dashmap = "6"
+rayon = "1"
+crossbeam-channel = "0.5"
+libc = "0.2"
+
+# storage
+rusqlite = { version = "0.37", features = ["bundled"] }
+
+# http / auth
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "http2"] }
+url = "2"
+base64 = "0.22"
+sha2 = "0.10"
+rand = "0.9"
+security-framework = "3"
+dirs = "6"
+
+# code intelligence
+tree-sitter = "0.25"
+tree-sitter-bash = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+tree-sitter-javascript = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-go = "0.25"
+tree-sitter-c = "0.24"
+streaming-iterator = "0.1"
+nucleo-matcher = "0.3"
+ignore = "0.4"
+notify = "8"
+regex = "1"
+memchr = "2"
+
+# vcs
+imara-diff = "0.1"
+diffy = "0.4"
+gix = { version = "0.73", default-features = false, features = ["max-performance-safe", "index", "worktree-mutation", "revision"] }
+
+# cli / misc
+clap = { version = "4", features = ["derive", "env"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+tempfile = "3"
+which = "8"
+
+[profile.dev]
+# Keep debug builds usable: optimize dependencies, not our crates.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+debug = "line-tables-only"

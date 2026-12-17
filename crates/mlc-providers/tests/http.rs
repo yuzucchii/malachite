@@ -1,0 +1,210 @@
+//! End-to-end against a fake local HTTP server (127.0.0.1, no internet):
+//! headers, auth, 401 → refresh → retry, error mapping, SSE body.
+
+use futures::StreamExt;
+use mlc_auth::{AuthManager, MemoryTokenStore, ProviderAuthConfig, TokenSet};
+use mlc_llm::{ChatBackend, ChatEvent, ChatRequest, LlmError, StopReason, Turn};
+use mlc_protocol::ProviderId;
+use mlc_providers::{OpenAiChat, OpenAiCompatChat};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+#[derive(Clone, Debug)]
+struct Req {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: String,
+}
+
+/// (status, content-type, body)
+type Handler = Arc<dyn Fn(&Req, usize) -> (u16, &'static str, String) + Send + Sync>;
+
+async fn read_req(sock: &mut TcpStream) -> Option<Req> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let end = loop {
+        let n = sock.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break p + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..end]).to_string();
+    let mut lines = head.lines();
+    let mut first = lines.next()?.split_whitespace();
+    let (method, path) = (first.next()?.to_string(), first.next()?.to_string());
+    let headers: HashMap<String, String> = lines.filter_map(|l| l.split_once(':')).map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string())).collect();
+    let len: usize = headers.get("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    while buf.len() < end + len {
+        let n = sock.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Some(Req { method, path, headers, body: String::from_utf8_lossy(&buf[end..]).to_string() })
+}
+
+async fn serve(handler: Handler) -> (String, Arc<Mutex<Vec<Req>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let s2 = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = l.accept().await.unwrap();
+            let (seen, handler) = (s2.clone(), handler.clone());
+            tokio::spawn(async move {
+                let Some(req) = read_req(&mut sock).await else { return };
+                let n = {
+                    let mut s = seen.lock().unwrap();
+                    s.push(req.clone());
+                    s.iter().filter(|r| r.path == req.path).count()
+                };
+                let (status, ctype, body) = handler(&req, n);
+                let resp = format!("HTTP/1.1 {status} X\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    (url, seen)
+}
+
+fn req(model: &str) -> ChatRequest {
+    ChatRequest {
+        model: model.into(),
+        system: "sys".into(),
+        turns: vec![Turn::user("hi")],
+        tools: vec![],
+        reasoning_effort: Some("low".into()),
+        max_output_tokens: None,
+        session_key: Some("s-1".into()),
+    }
+}
+
+const RESPONSES_OK: &str = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"m\",\"delta\":\"Hi!\"}\n\n\
+event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n";
+
+#[tokio::test]
+async fn openai_401_refreshes_and_retries() {
+    let (url, seen) = serve(Arc::new(|r: &Req, n: usize| match r.path.as_str() {
+        "/oauth/token" => (200, "application/json", r#"{"access_token":"fresh","expires_in":3600}"#.to_string()),
+        "/codex/responses" if n == 1 => (401, "application/json", r#"{"detail":"token expired"}"#.to_string()),
+        "/codex/responses" => (200, "text/event-stream", RESPONSES_OK.to_string()),
+        _ => (404, "text/plain", String::new()),
+    }))
+    .await;
+    let mut oauth = mlc_auth::openai_config();
+    oauth.token_url = format!("{url}/oauth/token");
+    let auth = AuthManager::with_options(
+        vec![ProviderAuthConfig { provider: ProviderId::OpenAi, oauth: Some(oauth), api_key_env: None }],
+        Arc::new(MemoryTokenStore::new()),
+        reqwest::Client::new(),
+        120_000,
+    );
+    auth.store_tokens(
+        &ProviderId::OpenAi,
+        TokenSet {
+            access_token: "stale".into(),
+            refresh_token: Some("rt".into()),
+            expires_at_ms: Some(mlc_protocol::now_ms() + 3_600_000),
+            account_id: Some("acc-7".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let chat = OpenAiChat::new(auth.clone()).with_base_url(format!("{url}/codex"));
+    let evs: Vec<_> = chat.stream(req("gpt-5.5")).await.unwrap().collect().await;
+    let evs: Vec<ChatEvent> = evs.into_iter().map(Result::unwrap).collect();
+    assert_eq!(evs.first(), Some(&ChatEvent::TextDelta { text: "Hi!".into() }));
+    assert_eq!(evs.last(), Some(&ChatEvent::Done { stop: StopReason::EndTurn }));
+
+    let seen = seen.lock().unwrap().clone();
+    let calls: Vec<&Req> = seen.iter().filter(|r| r.path == "/codex/responses").collect();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].headers["authorization"], "Bearer stale");
+    let h = &calls[1].headers;
+    assert_eq!(calls[1].method, "POST");
+    assert_eq!(h["authorization"], "Bearer fresh");
+    assert_eq!(h["chatgpt-account-id"], "acc-7");
+    assert_eq!(h["originator"], "codex_cli_rs");
+    assert_eq!(h["openai-beta"], "responses=experimental");
+    assert_eq!(h["session_id"], "s-1");
+    assert_eq!(h["accept"], "text/event-stream");
+    let body: serde_json::Value = serde_json::from_str(&calls[1].body).unwrap();
+    assert_eq!(body["model"], "gpt-5.5");
+    assert_eq!(body["input"][0]["role"], "developer");
+    let refresh: serde_json::Value = serde_json::from_str(&seen.iter().find(|r| r.path == "/oauth/token").unwrap().body).unwrap();
+    assert_eq!(refresh["refresh_token"], "rt");
+    assert_eq!(auth.access_token(&ProviderId::OpenAi).await.unwrap(), "fresh");
+}
+
+#[tokio::test]
+async fn openai_http_errors_and_signed_out() {
+    let (url, _) = serve(Arc::new(|_: &Req, _| (429, "application/json", r#"{"error":{"type":"usage_limit_reached","message":"limit hit","resets_in_seconds":60}}"#.to_string()))).await;
+    let auth = AuthManager::with_options(vec![ProviderAuthConfig::openai()], Arc::new(MemoryTokenStore::new()), reqwest::Client::new(), 120_000);
+    let chat = OpenAiChat::new(auth.clone()).with_base_url(format!("{url}/codex"));
+    assert!(matches!(chat.stream(req("gpt-5.5")).await.err(), Some(LlmError::Unauthorized(_))));
+    auth.store_tokens(&ProviderId::OpenAi, TokenSet { access_token: "t".into(), ..Default::default() }).unwrap();
+    match chat.stream(req("gpt-5.5")).await.err() {
+        Some(LlmError::RateLimited { message, retry_after_ms }) => {
+            assert_eq!(message, "limit hit");
+            assert_eq!(retry_after_ms, Some(60_000));
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!chat.models().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn compat_stream_and_models() {
+    let (url, seen) = serve(Arc::new(|r: &Req, _| match r.path.as_str() {
+        "/v1/chat/completions" => (
+            200,
+            "text/event-stream",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"yo\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string(),
+        ),
+        "/v1/models" => (200, "application/json", r#"{"data":[{"id":"grok-new"},{"id":"grok-4.7"}]}"#.to_string()),
+        _ => (404, "text/plain", String::new()),
+    }))
+    .await;
+    let auth = AuthManager::with_options(vec![ProviderAuthConfig::xai()], Arc::new(MemoryTokenStore::new()), reqwest::Client::new(), 120_000);
+    auth.set_api_key(&ProviderId::Xai, "xai-key").unwrap();
+    let chat = OpenAiCompatChat::new(ProviderId::Xai, format!("{url}/v1"), auth).with_models(mlc_providers::models::xai_models());
+    let evs: Vec<ChatEvent> = chat.stream(req("grok-4.7")).await.unwrap().map(Result::unwrap).collect().await;
+    assert_eq!(evs, vec![ChatEvent::TextDelta { text: "yo".into() }, ChatEvent::Done { stop: StopReason::EndTurn }]);
+    let models = chat.models().await.unwrap();
+    assert_eq!(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["grok-4.7", "grok-new"]);
+    assert_eq!(models[0].context_window, 500_000);
+    let seen = seen.lock().unwrap();
+    let c = seen.iter().find(|r| r.path == "/v1/chat/completions").unwrap();
+    assert_eq!(c.headers["authorization"], "Bearer xai-key");
+    let body: serde_json::Value = serde_json::from_str(&c.body).unwrap();
+    assert_eq!(body["messages"][0]["role"], "system");
+    assert!(body.get("reasoning_effort").is_none());
+}
+
+#[test]
+fn registry_lists_openai_and_xai() {
+    let auth = AuthManager::with_options(vec![ProviderAuthConfig::openai(), ProviderAuthConfig::xai()], Arc::new(MemoryTokenStore::new()), reqwest::Client::new(), 120_000);
+    let ids: Vec<ProviderId> = mlc_providers::registry(&auth).iter().map(|b| b.provider()).collect();
+    assert_eq!(ids, [ProviderId::OpenAi, ProviderId::Xai]);
+    let custom = mlc_providers::CustomProviderConfig {
+        name: "local".into(),
+        base_url: "http://127.0.0.1:1/v1".into(),
+        api_key_env: Some("MLC_TEST_LOCAL_KEY".into()),
+        models: vec!["llama".into()],
+        send_reasoning_effort: false,
+    };
+    let all = mlc_providers::registry_with_custom(&auth, &[custom]);
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[2].provider(), ProviderId::Custom("local".into()));
+    assert!(auth.config(&ProviderId::Custom("local".into())).is_some());
+}

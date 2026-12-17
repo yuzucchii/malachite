@@ -1,0 +1,456 @@
+//! Shared daemon state: store, policy, auth, backends, event bus, live
+//! (streaming) messages, category runtimes, agent runtimes, pending permissions.
+
+use crate::config::DaemonConfig;
+use mlc_agent::AgentHandle;
+use mlc_auth::AuthManager;
+use mlc_index::{CodeIndex, IndexWatcher};
+use mlc_llm::Backend;
+use mlc_policy::Policy;
+use mlc_protocol::*;
+use mlc_store::Store;
+use mlc_vcs::{Repo, VcsError, WorkspaceHandle};
+use parking_lot::{Mutex, RwLock};
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, oneshot, watch};
+
+pub(crate) type RpcResult<T> = Result<T, RpcError>;
+
+/// A message that is still streaming: deltas are applied here and
+/// checkpointed to the store periodically.
+struct LiveMsg {
+    msg: Message,
+    dirty: bool,
+}
+
+/// Per-category runtime: VCS repo + code index (+ fs watcher).
+pub(crate) struct CatRt {
+    pub id: CategoryId,
+    pub root: PathBuf,
+    pub repo: Repo,
+    pub index: Option<CodeIndex>,
+    pub watcher: Mutex<Option<IndexWatcher>>,
+}
+
+impl CatRt {
+    pub fn index(&self) -> RpcResult<&CodeIndex> {
+        self.index.as_ref().ok_or_else(|| {
+            RpcError::new(ErrorCode::Unavailable, format!("the code index of this category is unavailable (is {} still there?)", self.root.display()))
+        })
+    }
+}
+
+/// A running agent actor plus its VCS working copy.
+pub(crate) struct AgentRt {
+    pub handle: AgentHandle,
+    pub ws: WorkspaceHandle,
+}
+
+pub(crate) struct Core {
+    pub cfg: DaemonConfig,
+    pub store: Store,
+    pub policy: Policy,
+    pub auth: AuthManager,
+    pub backends: RwLock<HashMap<ProviderId, Backend>>,
+    pub bus: broadcast::Sender<Event>,
+    live: Mutex<HashMap<MessageId, LiveMsg>>,
+    pub cats: RwLock<HashMap<CategoryId, Arc<CatRt>>>,
+    pub agents: RwLock<HashMap<AgentId, Arc<AgentRt>>>,
+    pub pending: Mutex<HashMap<PermissionId, oneshot::Sender<PermissionResolution>>>,
+    /// Set while shutting down: agent state changes are no longer persisted,
+    /// so agents come back on the next start.
+    pub shutting_down: AtomicBool,
+    pub shutdown_tx: watch::Sender<bool>,
+    forwards: Mutex<HashMap<(AgentId, AgentId), VecDeque<Instant>>>,
+    /// Serializes agent spawns/stops (keeps room/branch bookkeeping simple).
+    pub lifecycle: tokio::sync::Mutex<()>,
+    /// Per-agent code indexes of the agents' working copies (lazy, in memory).
+    pub agent_indexes: Mutex<HashMap<AgentId, Arc<crate::env::AgentIndex>>>,
+}
+
+/// Agent → agent forwards allowed per pair within [`FORWARD_WINDOW`].
+const FORWARD_MAX: usize = 6;
+const FORWARD_WINDOW: Duration = Duration::from_secs(120);
+
+impl Core {
+    /// Is `path` (absolute) a credential location or the daemon database —
+    /// lexically or once symlinks are resolved? Agents may never read or
+    /// write those through the daemon's (unsandboxed) file tools.
+    pub fn is_secret(&self, path: &Path) -> bool {
+        use mlc_agent::fs::real_path;
+        let real = real_path(path);
+        if mlc_policy::is_secret_path(path) || mlc_policy::is_secret_path(&real) {
+            return true;
+        }
+        let mut dirs = mlc_policy::secret_dirs();
+        dirs.push(self.cfg.auth_dir());
+        if dirs.iter().any(|d| real.starts_with(real_path(d))) {
+            return true;
+        }
+        let db = real_path(&self.cfg.db_path());
+        let (rs, dbs) = (real.to_string_lossy(), db.to_string_lossy());
+        rs == dbs || rs.starts_with(&format!("{dbs}-"))
+    }
+
+    pub fn new(cfg: DaemonConfig, store: Store, policy: Policy, auth: AuthManager, backends: HashMap<ProviderId, Backend>) -> Self {
+        let (bus, _) = broadcast::channel(cfg.bus_capacity.max(16));
+        let (shutdown_tx, _) = watch::channel(false);
+        Self {
+            cfg,
+            store,
+            policy,
+            auth,
+            backends: RwLock::new(backends),
+            bus,
+            live: Mutex::new(HashMap::new()),
+            cats: RwLock::new(HashMap::new()),
+            agents: RwLock::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+            shutting_down: AtomicBool::new(false),
+            shutdown_tx,
+            forwards: Mutex::new(HashMap::new()),
+            lifecycle: tokio::sync::Mutex::new(()),
+            agent_indexes: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn is_shutting_down(&self) -> bool { self.shutting_down.load(Ordering::SeqCst) }
+
+    pub fn request_shutdown(&self) { let _ = self.shutdown_tx.send(true); }
+
+    // ───────────────────────────── event bus ─────────────────────────────
+
+    /// Persist what needs persisting, then broadcast. Every event of the
+    /// daemon goes through here (agents call it via `AgentEnv::emit`).
+    pub fn publish(&self, ev: Event) {
+        let mut follow_up = None;
+        match &ev {
+            Event::MessageCreated(m) => {
+                {
+                    let mut live = self.live.lock();
+                    if let Err(e) = self.store.insert_message(m) {
+                        if e.is_constraint() && self.store.get_message(m.id).ok().flatten().is_some() {
+                            if let Err(e) = self.store.upsert_message(m) {
+                                tracing::warn!("upsert message {:?}: {e}", m.id);
+                            }
+                        } else {
+                            tracing::warn!("insert message {:?}: {e}", m.id);
+                        }
+                    }
+                    if m.status == MessageStatus::Streaming {
+                        live.insert(m.id, LiveMsg { msg: m.clone(), dirty: false });
+                    }
+                }
+                if let Some(t) = m.room.thread
+                    && let Ok(Some(th)) = self.store.get_thread(t)
+                {
+                    follow_up = Some(Event::ThreadUpserted(th));
+                }
+            }
+            Event::MessageDelta { id, delta, .. } => {
+                let mut live = self.live.lock();
+                if let Some(l) = live.get_mut(id) {
+                    l.msg.apply(delta);
+                    l.dirty = true;
+                }
+            }
+            Event::MessageFinished { id, status, .. } => {
+                let mut live = self.live.lock();
+                match live.remove(id) {
+                    Some(mut l) => {
+                        l.msg.status = status.clone();
+                        if let Err(e) = self.store.upsert_message(&l.msg) {
+                            tracing::warn!("persist finished message {id:?}: {e}");
+                        }
+                    }
+                    None => {
+                        let st = status.clone();
+                        if let Err(e) = self.store.update_message(*id, move |m| m.status = st)
+                            && !e.is_not_found()
+                        {
+                            tracing::warn!("finish message {id:?}: {e}");
+                        }
+                    }
+                }
+            }
+            Event::AgentUpserted(info) => {
+                if !self.is_shutting_down()
+                    && let Err(e) = self.store.upsert_agent(info)
+                {
+                    tracing::debug!("persist agent {:?}: {e}", info.id);
+                }
+            }
+            _ => {}
+        }
+        let _ = self.bus.send(ev);
+        if let Some(f) = follow_up {
+            let _ = self.bus.send(f);
+        }
+    }
+
+    /// Flush dirty streaming messages to the store (blocking).
+    pub fn checkpoint_live(&self) {
+        let mut live = self.live.lock();
+        let dirty: Vec<Message> = live
+            .values_mut()
+            .filter(|l| l.dirty)
+            .map(|l| {
+                l.dirty = false;
+                l.msg.clone()
+            })
+            .collect();
+        if !dirty.is_empty()
+            && let Err(e) = self.store.upsert_messages(&dirty)
+        {
+            tracing::warn!("checkpoint {} streaming messages: {e}", dirty.len());
+        }
+    }
+
+    /// Newest-last history with streaming messages overlaid from memory.
+    pub fn history(&self, room: Room, before: Option<MessageId>, limit: u32) -> RpcResult<Vec<Message>> {
+        let mut msgs = self.store.history(room, before, limit)?;
+        let live = self.live.lock();
+        for m in &mut msgs {
+            if let Some(l) = live.get(&m.id) {
+                *m = l.msg.clone();
+            }
+        }
+        Ok(msgs)
+    }
+
+    /// Current in-memory version of a streaming message.
+    pub fn live_message(&self, id: MessageId) -> Option<Message> { self.live.lock().get(&id).map(|l| l.msg.clone()) }
+
+    // ───────────────────────────── lookups ─────────────────────────────
+
+    pub fn category(&self, id: CategoryId) -> RpcResult<Category> {
+        self.store.get_category(id)?.ok_or_else(|| RpcError::not_found(format!("category {id}")))
+    }
+
+    pub fn cat_rt(&self, id: CategoryId) -> RpcResult<Arc<CatRt>> {
+        self.cats.read().get(&id).cloned().ok_or_else(|| RpcError::not_found(format!("category {id}")))
+    }
+
+    pub fn channel(&self, id: ChannelId) -> RpcResult<Channel> {
+        self.store.get_channel(id)?.ok_or_else(|| RpcError::not_found(format!("channel {id}")))
+    }
+
+    /// Validate a room and return its category.
+    pub fn room_category(&self, room: Room) -> RpcResult<CategoryId> {
+        let ch = self.channel(room.channel)?;
+        match room.thread {
+            Some(t) => {
+                let th = self.store.get_thread(t)?.ok_or_else(|| RpcError::not_found(format!("thread {t}")))?;
+                if th.channel != ch.id {
+                    return Err(RpcError::bad_request("thread does not belong to that channel"));
+                }
+            }
+            None if ch.kind == ChannelKind::Forum => {
+                return Err(RpcError::bad_request(format!("#{} is a forum: address one of its threads", ch.name)));
+            }
+            None => {}
+        }
+        Ok(ch.category)
+    }
+
+    /// Mark an agent's working-copy index stale (its files may have changed).
+    pub fn touch_agent_index(&self, id: AgentId) {
+        if let Some(ix) = self.agent_indexes.lock().get(&id) {
+            ix.mark_dirty();
+        }
+    }
+
+    /// Drop an agent's working-copy index (agent stopped or removed).
+    pub fn drop_agent_index(&self, id: AgentId) { self.agent_indexes.lock().remove(&id); }
+
+    pub fn agent_rt(&self, id: AgentId) -> Option<Arc<AgentRt>> { self.agents.read().get(&id).cloned() }
+
+    /// Live snapshot if the agent runs, else the stored record.
+    pub fn agent_info(&self, id: AgentId) -> RpcResult<AgentInfo> {
+        if let Some(rt) = self.agent_rt(id) {
+            return Ok(rt.handle.info());
+        }
+        self.store.get_agent(id)?.ok_or_else(|| RpcError::not_found(format!("agent {id}")))
+    }
+
+    pub fn list_agents(&self, category: Option<CategoryId>) -> RpcResult<Vec<AgentInfo>> {
+        let mut out = self.store.list_agents(category)?;
+        let agents = self.agents.read();
+        for a in &mut out {
+            if let Some(rt) = agents.get(&a.id) {
+                *a = rt.handle.info();
+            }
+        }
+        Ok(out)
+    }
+
+    /// Live agents living in `room`.
+    pub fn live_agents_in_room(&self, room: Room) -> Vec<Arc<AgentRt>> {
+        self.agents.read().values().filter(|rt| rt.handle.is_alive() && rt.handle.info().room == room).cloned().collect()
+    }
+
+    pub fn backend(&self, provider: &ProviderId) -> Option<Backend> { self.backends.read().get(provider).cloned() }
+
+    // ──────────────────────────── permissions ────────────────────────────
+
+    /// Persist + announce a permission request and wait for the human.
+    /// Dropping the future marks the request denied ("cancelled").
+    pub async fn request_permission(self: &Arc<Self>, req: PermissionRequest) -> PermissionResolution {
+        if let Err(e) = self.store.upsert_permission(&req) {
+            tracing::warn!("persist permission request: {e}");
+        }
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().insert(req.id, tx);
+        self.publish(Event::PermissionRequested(req.clone()));
+        let mut guard = PendingGuard { core: self.clone(), id: req.id, armed: true };
+        let res = rx.await.unwrap_or(PermissionResolution::Denied { reason: Some("the daemon is shutting down".into()) });
+        guard.armed = false;
+        res
+    }
+
+    /// Resolve a permission (human answer). Records approvals for the scope.
+    pub fn resolve_permission(&self, id: PermissionId, resolution: PermissionResolution) -> RpcResult<PermissionRequest> {
+        let p = self.store.get_permission(id)?.ok_or_else(|| RpcError::not_found(format!("permission {id}")))?;
+        if p.resolution != PermissionResolution::Pending {
+            return Err(RpcError::new(ErrorCode::Conflict, "permission request is already resolved"));
+        }
+        if let PermissionResolution::Allowed { scope } = &resolution {
+            self.record_approval(*scope, p.agent, p.category, &p.signature);
+        }
+        let updated = self.store.resolve_permission(id, resolution.clone())?;
+        self.publish(Event::PermissionResolved(updated.clone()));
+        if let Some(tx) = self.pending.lock().remove(&id) {
+            let _ = tx.send(resolution);
+        }
+        Ok(updated)
+    }
+
+    /// Remember an "allow always" in the policy and persist it (Agent,
+    /// Category and Global scopes; the store drops agent-scoped approvals
+    /// with the agent and category-scoped ones with the category).
+    pub fn record_approval(&self, scope: PermissionScope, agent: AgentId, category: CategoryId, signature: &str) {
+        for a in self.policy.approve(scope, agent, category, signature) {
+            if matches!(a.scope, PermissionScope::Agent | PermissionScope::Category | PermissionScope::Global) {
+                let stored = mlc_store::Approval {
+                    scope: a.scope,
+                    category: a.category,
+                    agent: a.agent,
+                    signature: a.signature.clone(),
+                    created_ms: now_ms(),
+                };
+                if let Err(e) = self.store.add_approval(&stored) {
+                    tracing::warn!("persist approval `{}`: {e}", a.signature);
+                }
+            }
+        }
+    }
+
+    /// Mark a pending request as denied without a human (cancel / expiry).
+    fn expire_permission(&self, id: PermissionId, reason: &str) {
+        self.pending.lock().remove(&id);
+        match self.store.get_permission(id) {
+            Ok(Some(p)) if p.resolution == PermissionResolution::Pending => {
+                match self.store.resolve_permission(id, PermissionResolution::Denied { reason: Some(reason.to_string()) }) {
+                    Ok(updated) => self.publish(Event::PermissionResolved(updated)),
+                    Err(e) => tracing::warn!("expire permission {id:?}: {e}"),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ───────────────────────────── forwarding ─────────────────────────────
+
+    /// Rate limit agent → agent message forwards (avoids ping-pong loops).
+    pub fn may_forward(&self, from: AgentId, to: AgentId) -> bool {
+        let now = Instant::now();
+        let mut f = self.forwards.lock();
+        let q = f.entry((from, to)).or_default();
+        while q.front().is_some_and(|t| now.duration_since(*t) > FORWARD_WINDOW) {
+            q.pop_front();
+        }
+        if q.len() >= FORWARD_MAX {
+            return false;
+        }
+        q.push_back(now);
+        true
+    }
+}
+
+struct PendingGuard {
+    core: Arc<Core>,
+    id: PermissionId,
+    armed: bool,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.core.expire_permission(self.id, "cancelled: the agent's turn ended before an answer");
+        }
+    }
+}
+
+// ───────────────────────────── error helpers ─────────────────────────────
+
+pub(crate) fn vcs_err(e: VcsError) -> RpcError {
+    let code = match &e {
+        VcsError::NotFound(_) | VcsError::NoSuchBranch(_) => ErrorCode::NotFound,
+        VcsError::BranchExists(_) | VcsError::Stale { .. } | VcsError::Dirty => ErrorCode::Conflict,
+        VcsError::InvalidBranchName(_) | VcsError::InvalidPath(_) | VcsError::NotAGitRepo(_) => ErrorCode::BadRequest,
+        VcsError::ActorClosed | VcsError::ActorCrashed => ErrorCode::Unavailable,
+        _ => ErrorCode::Internal,
+    };
+    RpcError::new(code, e.to_string())
+}
+
+pub(crate) fn index_err(e: mlc_index::IndexError) -> RpcError {
+    match e {
+        mlc_index::IndexError::NotFound(p) => RpcError::not_found(format!("file `{p}` in the index")),
+        mlc_index::IndexError::Regex(e) => RpcError::bad_request(e.to_string()),
+        other => RpcError::internal(other),
+    }
+}
+
+/// Run blocking work off the async threads.
+pub(crate) async fn blocking<T, F>(f: F) -> RpcResult<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> RpcResult<T> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f).await.map_err(|e| RpcError::internal(format!("task failed: {e}")))?
+}
+
+/// `fix-parser`-style slug: lowercase ASCII alphanumerics and dashes.
+pub(crate) fn slug(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+        if out.len() >= max {
+            break;
+        }
+    }
+    let out = out.trim_matches('-').to_string();
+    if out.is_empty() { "agent".to_string() } else { out }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slug;
+
+    #[test]
+    fn slugs() {
+        assert_eq!(slug("Fix the Parser!", 24), "fix-the-parser");
+        assert_eq!(slug("  ", 24), "agent");
+        assert_eq!(slug("ÄÖ build", 24), "build");
+        assert_eq!(slug("a-very-long-name-that-goes-on-and-on", 10), "a-very-lon");
+    }
+}

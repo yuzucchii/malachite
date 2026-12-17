@@ -1,0 +1,23 @@
+[package]
+name = "mlc-providers"
+description = "ChatBackend implementations: OpenAI (ChatGPT OAuth, Responses API) and xAI."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mlc-protocol.workspace = true
+mlc-llm.workspace = true
+mlc-auth.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+tracing.workspace = true
+bytes.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

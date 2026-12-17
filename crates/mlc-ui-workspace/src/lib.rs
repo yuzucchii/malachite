@@ -1,0 +1,250 @@
+//! # mlc-ui-workspace — widget framework
+//!
+//! * [`Widget`] trait (`kind`, `title`, `save_state`, …) and its type-erased handle [`AnyWidget`].
+//! * [`WidgetRegistry`] Global: kind → factory `(serde_json::Value, &mut Window, &mut App) -> AnyWidget`.
+//!   Unknown kinds become a [`PlaceholderWidget`] that keeps kind + state.
+//! * [`Dock`] entity rendering a layout tree (`Split` with draggable dividers, `Tabs` with a
+//!   tab bar; drag tabs between panes or onto pane edges to split), driven by [`dock`] actions.
+//! * [`LayoutSnapshot`] (serde) save/restore through the registry.
+//! * [`layout`]: the pure tree logic (no GPUI), unit-tested.
+//!
+//! ```ignore
+//! mlc_ui_theme::init(cx);
+//! mlc_ui_workspace::init(cx);
+//! mlc_ui_workspace::register_widget(cx, "chat", "Chat", |state, window, cx| {
+//!     AnyWidget::new(cx.new(|cx| ChatWidget::new(state, window, cx)))
+//! });
+//! let dock = cx.new(|cx| Dock::from_snapshot(snapshot, window, cx));
+//! cx.subscribe(&dock, |dock, ev: &DockEvent, cx| if let DockEvent::LayoutChanged = ev { /* persist */ });
+//! ```
+
+pub mod dock;
+pub mod layout;
+mod widget;
+
+use gpui::{App, KeyBinding};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub use dock::{Dock, DockEvent, DropZone};
+pub use layout::{Axis, Direction, Layout, Node, PaneId, SplitId, SplitNode, TabsNode, TreeSnapshot};
+pub use widget::{
+    AnyWidget, PlaceholderWidget, Widget, WidgetFactory, WidgetKindInfo, WidgetRegistry, register_widget,
+};
+
+/// Dock actions (key context `"Dock"`). Dispatch them from anywhere inside the dock, or
+/// call the equivalent `Dock` methods directly.
+pub mod actions {
+    gpui::actions!(
+        dock,
+        [
+            /// Duplicate the active widget (via the registry) into a new pane on the right.
+            SplitRight,
+            SplitLeft,
+            SplitUp,
+            SplitDown,
+            /// Close the active tab of the active pane.
+            CloseActiveTab,
+            /// Close the active pane and all its tabs.
+            ClosePane,
+            ActivateNextTab,
+            ActivatePrevTab,
+            /// Focus the neighbouring pane.
+            FocusPaneLeft,
+            FocusPaneRight,
+            FocusPaneUp,
+            FocusPaneDown,
+            /// Move the active tab into a new split in that direction (or, if it is the
+            /// pane's only tab, into the neighbouring pane).
+            MoveTabLeft,
+            MoveTabRight,
+            MoveTabUp,
+            MoveTabDown,
+        ]
+    );
+}
+
+/// Installs the (empty) [`WidgetRegistry`] if absent and the default key bindings
+/// (all scoped to the `"Dock"` key context). Call once after `mlc_ui_theme::init`.
+pub fn init(cx: &mut App) {
+    use actions::*;
+    cx.default_global::<WidgetRegistry>();
+    let ctx = Some("Dock");
+    cx.bind_keys([
+        KeyBinding::new("cmd-\\", SplitRight, ctx),
+        KeyBinding::new("cmd-shift-\\", SplitDown, ctx),
+        KeyBinding::new("cmd-w", CloseActiveTab, ctx),
+        KeyBinding::new("cmd-alt-w", ClosePane, ctx),
+        KeyBinding::new("ctrl-tab", ActivateNextTab, ctx),
+        KeyBinding::new("ctrl-shift-tab", ActivatePrevTab, ctx),
+        KeyBinding::new("cmd-shift-]", ActivateNextTab, ctx),
+        KeyBinding::new("cmd-shift-[", ActivatePrevTab, ctx),
+        KeyBinding::new("cmd-alt-left", FocusPaneLeft, ctx),
+        KeyBinding::new("cmd-alt-right", FocusPaneRight, ctx),
+        KeyBinding::new("cmd-alt-up", FocusPaneUp, ctx),
+        KeyBinding::new("cmd-alt-down", FocusPaneDown, ctx),
+        KeyBinding::new("cmd-ctrl-alt-left", MoveTabLeft, ctx),
+        KeyBinding::new("cmd-ctrl-alt-right", MoveTabRight, ctx),
+        KeyBinding::new("cmd-ctrl-alt-up", MoveTabUp, ctx),
+        KeyBinding::new("cmd-ctrl-alt-down", MoveTabDown, ctx),
+    ]);
+}
+
+/// A persisted widget: its registry kind plus whatever `Widget::save_state` returned.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WidgetSnapshot {
+    pub kind: String,
+    #[serde(default)]
+    pub state: Value,
+}
+
+impl WidgetSnapshot {
+    pub fn new(kind: impl Into<String>, state: Value) -> Self {
+        Self { kind: kind.into(), state }
+    }
+
+    /// A widget with `null` state (the factory's default).
+    pub fn kind(kind: impl Into<String>) -> Self {
+        Self::new(kind, Value::Null)
+    }
+}
+
+/// The whole dock layout, serializable. Shape (JSON):
+/// `{"version":1,"active_pane":0,"root":{"type":"split","axis":"horizontal","sizes":[0.2,0.8],
+///   "children":[{"type":"tabs","active":0,"widgets":[{"kind":"sidebar","state":null}]}, …]}}`
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LayoutSnapshot {
+    #[serde(default = "LayoutSnapshot::current_version")]
+    pub version: u32,
+    pub root: TreeSnapshot<WidgetSnapshot>,
+    /// Depth-first index of the active pane.
+    #[serde(default)]
+    pub active_pane: usize,
+}
+
+impl Default for LayoutSnapshot {
+    fn default() -> Self {
+        Self::new(TreeSnapshot::tabs(Vec::new()))
+    }
+}
+
+impl LayoutSnapshot {
+    pub const VERSION: u32 = 1;
+
+    fn current_version() -> u32 {
+        Self::VERSION
+    }
+
+    pub fn new(root: TreeSnapshot<WidgetSnapshot>) -> Self {
+        Self { version: Self::VERSION, root, active_pane: 0 }
+    }
+
+    pub fn with_active_pane(mut self, index: usize) -> Self {
+        self.active_pane = index;
+        self
+    }
+
+    pub fn to_json(&self) -> Value {
+        serde_json::to_value(self).expect("layout snapshot serializes")
+    }
+
+    pub fn from_json(value: Value) -> Result<Self, serde_json::Error> {
+        serde_json::from_value(value)
+    }
+
+    pub fn to_json_string(&self) -> String {
+        serde_json::to_string(self).expect("layout snapshot serializes")
+    }
+
+    pub fn from_json_str(s: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(s)
+    }
+
+    /// Every widget kind in the layout, depth first (duplicates kept).
+    pub fn widget_kinds(&self) -> Vec<&str> {
+        self.root.items().into_iter().map(|w| w.kind.as_str()).collect()
+    }
+
+    /// The pure layout this snapshot describes, with ids assigned and repairs applied.
+    pub fn to_layout(&self) -> Layout<WidgetSnapshot> {
+        Layout::from_snapshot(self.root.clone(), self.active_pane)
+    }
+
+    /// Normalized copy (sizes summing to 1, degenerate splits collapsed, …).
+    pub fn normalized(&self) -> Self {
+        let (root, active_pane) = self.to_layout().to_snapshot(|w| w.clone());
+        Self { version: Self::VERSION, root, active_pane }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn default_app_layout() -> LayoutSnapshot {
+        LayoutSnapshot::new(TreeSnapshot::split(
+            Axis::Horizontal,
+            vec![
+                (0.2, TreeSnapshot::tabs(vec![WidgetSnapshot::kind("sidebar")])),
+                (0.55, TreeSnapshot::tabs(vec![WidgetSnapshot::new("chat", json!({"room": "abc"}))])),
+                (
+                    0.25,
+                    TreeSnapshot::tabs(vec![
+                        WidgetSnapshot::kind("agents"),
+                        WidgetSnapshot::kind("diff"),
+                        WidgetSnapshot::kind("symbols"),
+                    ]),
+                ),
+            ],
+        ))
+        .with_active_pane(1)
+    }
+
+    #[test]
+    fn layout_snapshot_json_round_trip() {
+        let snap = default_app_layout();
+        let s = snap.to_json_string();
+        let back = LayoutSnapshot::from_json_str(&s).unwrap();
+        assert_eq!(back, snap);
+        let v = snap.to_json();
+        assert_eq!(v["version"], 1);
+        assert_eq!(v["active_pane"], 1);
+        assert_eq!(v["root"]["children"][1]["widgets"][0]["kind"], "chat");
+        assert_eq!(v["root"]["children"][1]["widgets"][0]["state"]["room"], "abc");
+        assert_eq!(LayoutSnapshot::from_json(v).unwrap(), snap);
+        assert_eq!(snap.widget_kinds(), vec!["sidebar", "chat", "agents", "diff", "symbols"]);
+    }
+
+    #[test]
+    fn layout_snapshot_defaults_and_normalization() {
+        // Missing version/active_pane/state fields default sensibly.
+        let v = json!({"root": {"type": "split", "axis": "vertical", "sizes": [3, 1], "children": [
+            {"type": "tabs", "widgets": [{"kind": "a"}]},
+            {"type": "tabs", "widgets": [{"kind": "b"}, {"kind": "c"}], "active": 9}
+        ]}});
+        let snap = LayoutSnapshot::from_json(v).unwrap();
+        assert_eq!(snap.version, LayoutSnapshot::VERSION);
+        assert_eq!(snap.active_pane, 0);
+        assert_eq!(snap.root.items()[0].state, Value::Null);
+        let n = snap.normalized();
+        match &n.root {
+            TreeSnapshot::Split { sizes, children, .. } => {
+                assert_eq!(sizes, &vec![0.75, 0.25]);
+                assert!(matches!(&children[1], TreeSnapshot::Tabs { active: 1, .. }));
+            }
+            _ => panic!("expected split"),
+        }
+        // Normalizing is idempotent.
+        assert_eq!(n.normalized(), n);
+        assert_eq!(LayoutSnapshot::default().widget_kinds(), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn layout_snapshot_to_layout_preserves_active_pane() {
+        let l = default_app_layout().to_layout();
+        assert_eq!(l.active_item().map(|w| w.kind.as_str()), Some("chat"));
+        assert_eq!(l.pane_ids().len(), 3);
+        assert_eq!(l.item_count(), 5);
+    }
+}

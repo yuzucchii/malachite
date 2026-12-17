@@ -1,0 +1,304 @@
+//! [`DaemonEnv`]: the daemon's implementation of `mlc_agent::AgentEnv`,
+//! backed by the store, policy, sandbox, VCS and code index.
+
+use crate::core::{Core, RpcResult, blocking, index_err};
+use anyhow::{Context, Result, anyhow, bail};
+use mlc_agent::{AgentCtx, AgentEnv, ChannelListing, DirEntry, ExecOutput, ExecRequest};
+use mlc_policy::CommandCtx;
+use mlc_protocol::*;
+use mlc_index::CodeIndex;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// An agent's view of the code index: a fork of the category index rooted at
+/// the agent's working copy, so the agent's own edits are searchable.
+/// Refreshed (incrementally) before a query when it is marked dirty — the
+/// agent wrote a file, ran a command, deleted a file, or Claude Code used a
+/// mutating tool — or when the last refresh is older than [`INDEX_MAX_AGE`]
+/// (changes the daemon does not see, e.g. background processes).
+pub(crate) struct AgentIndex {
+    workdir: PathBuf,
+    index: CodeIndex,
+    dirty: AtomicBool,
+    refreshed: parking_lot::Mutex<Option<Instant>>,
+}
+
+/// Re-check an agent's working copy at least this often when queried.
+const INDEX_MAX_AGE: Duration = Duration::from_secs(5);
+
+impl AgentIndex {
+    pub fn mark_dirty(&self) { self.dirty.store(true, Ordering::SeqCst); }
+
+    /// The index, refreshed first if needed (blocking: call on the blocking pool).
+    fn fresh(&self) -> RpcResult<CodeIndex> {
+        let stale = self.refreshed.lock().is_none_or(|t| t.elapsed() > INDEX_MAX_AGE);
+        if self.dirty.swap(false, Ordering::SeqCst) || stale {
+            let started = Instant::now();
+            if let Err(e) = self.index.refresh() {
+                self.mark_dirty();
+                return Err(index_err(e));
+            }
+            *self.refreshed.lock() = Some(started);
+        }
+        Ok(self.index.clone())
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct DaemonEnv {
+    pub core: Arc<Core>,
+}
+
+pub(crate) fn command_ctx(ctx: &AgentCtx) -> CommandCtx {
+    CommandCtx::new(ctx.agent, ctx.category, ctx.workdir.clone(), ctx.mode)
+}
+
+fn rpc(e: RpcError) -> anyhow::Error { anyhow!(e.message) }
+
+impl DaemonEnv {
+    pub fn new(core: Arc<Core>) -> Arc<Self> { Arc::new(Self { core }) }
+
+    /// Directories the agent may write to beyond its workdir (approved `write <dir>` signatures).
+    fn extra_write_paths(&self, ctx: &AgentCtx) -> Vec<PathBuf> {
+        self.core
+            .policy
+            .approvals()
+            .into_iter()
+            .filter(|a| match a.scope {
+                PermissionScope::Global => true,
+                PermissionScope::Category => a.category == Some(ctx.category),
+                PermissionScope::Agent => a.agent == Some(ctx.agent),
+                PermissionScope::Once => false,
+            })
+            // Approved `write <dir>` signatures are literal directories (no globs).
+            .filter_map(|a| a.signature.strip_prefix("write ").map(PathBuf::from))
+            .filter(|p| p.is_absolute() && p.as_os_str() != "/" && !p.to_string_lossy().contains('*'))
+            .collect()
+    }
+
+    /// The agent's working-copy index, up to date (created on first use by
+    /// forking the category index).
+    async fn agent_index(&self, ctx: &AgentCtx) -> Result<CodeIndex> {
+        let existing = self.core.agent_indexes.lock().get(&ctx.agent).filter(|ix| ix.workdir == ctx.workdir).cloned();
+        let ix = match existing {
+            Some(ix) => ix,
+            None => {
+                let rt = self.core.cat_rt(ctx.category).map_err(rpc)?;
+                let base = rt.index().map_err(rpc)?.clone();
+                let workdir = ctx.workdir.clone();
+                let index = blocking(move || base.fork(&workdir).map_err(index_err)).await.map_err(rpc)?;
+                let ix = Arc::new(AgentIndex {
+                    workdir: ctx.workdir.clone(),
+                    index,
+                    dirty: AtomicBool::new(true),
+                    refreshed: parking_lot::Mutex::new(None),
+                });
+                // Only index live agents (a stopped agent's entry would never be dropped).
+                if self.core.agent_rt(ctx.agent).is_some() {
+                    self.core.agent_indexes.lock().insert(ctx.agent, ix.clone());
+                }
+                ix
+            }
+        };
+        blocking(move || ix.fresh()).await.map_err(rpc)
+    }
+
+    fn check_category(&self, ctx: &AgentCtx, room: Room) -> Result<()> {
+        let cat = self.core.room_category(room).map_err(rpc)?;
+        if cat != ctx.category {
+            bail!("that room belongs to another category; agents can only access their own category");
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl AgentEnv for DaemonEnv {
+    fn emit(&self, event: Event) { self.core.publish(event); }
+
+    async fn history(&self, ctx: &AgentCtx, room: Room, limit: u32) -> Result<Vec<Message>> {
+        self.check_category(ctx, room)?;
+        self.core.history(room, None, limit).map_err(rpc)
+    }
+
+    async fn save_backend_session(&self, ctx: &AgentCtx, session: &str) -> Result<()> {
+        self.core.store.set_backend_session(ctx.agent, Some(session)).context("save backend session")
+    }
+
+    async fn load_backend_session(&self, ctx: &AgentCtx) -> Result<Option<String>> {
+        self.core.store.backend_session(ctx.agent).context("load backend session")
+    }
+
+    // The daemon is not sandboxed, so every file op re-checks the
+    // symlink-resolved path (a link in the workdir may point anywhere) and the
+    // `mlc_agent::fs` helpers open exactly that resolved path with O_NOFOLLOW.
+
+    async fn fs_read(&self, _ctx: &AgentCtx, path: &Path) -> Result<Vec<u8>> {
+        if self.core.is_secret(path) {
+            bail!("reading {} is not allowed (credential location)", path.display());
+        }
+        mlc_agent::fs::read(path).await
+    }
+
+    async fn fs_write(&self, ctx: &AgentCtx, path: &Path, data: &[u8]) -> Result<()> {
+        // The containment decision was made by `check_write` on the resolved
+        // path; `fs::write` writes exactly that resolved path (O_NOFOLLOW).
+        if self.core.is_secret(path) {
+            bail!("writing {} is not allowed (credential location)", path.display());
+        }
+        let r = mlc_agent::fs::write(path, data).await;
+        self.core.touch_agent_index(ctx.agent);
+        r
+    }
+
+    async fn fs_list(&self, _ctx: &AgentCtx, path: &Path) -> Result<Vec<DirEntry>> {
+        if self.core.is_secret(path) {
+            bail!("listing {} is not allowed (credential location)", path.display());
+        }
+        mlc_agent::fs::list(path).await
+    }
+
+    async fn check_command(&self, ctx: &AgentCtx, command: &str) -> PolicyDecision {
+        self.core.policy.check_command(&command_ctx(ctx), command)
+    }
+
+    async fn check_command_in(&self, ctx: &AgentCtx, cwd: &Path, command: &str) -> PolicyDecision {
+        self.core.policy.check_command_in(&command_ctx(ctx), cwd, command)
+    }
+
+    async fn check_write(&self, ctx: &AgentCtx, path: &Path) -> PolicyDecision {
+        check_write_resolved(&self.core, ctx, path)
+    }
+
+    async fn request_permission(&self, request: PermissionRequest) -> PermissionResolution {
+        self.core.request_permission(request).await
+    }
+
+    async fn exec(&self, ctx: &AgentCtx, req: ExecRequest) -> Result<ExecOutput> {
+        let cfg = &self.core.cfg;
+        let cwd = if req.cwd.as_os_str().is_empty() { ctx.workdir.clone() } else { req.cwd };
+        let preq = mlc_policy::ExecRequest {
+            command: req.command,
+            cwd,
+            workdir: ctx.workdir.clone(),
+            allow_network: cfg.allow_network,
+            timeout: req.timeout,
+            max_output: cfg.exec_max_output,
+            extra_write_paths: self.extra_write_paths(ctx),
+            env: Vec::new(),
+            sandboxed: cfg.sandbox,
+            // The socket / auth dir / database this daemon actually uses (they
+            // differ from the default paths with `mlcd --socket` or a custom data dir).
+            deny_unix_sockets: vec![cfg.socket.clone()],
+            secret_paths: vec![cfg.auth_dir(), cfg.db_path()],
+            state_dir: Some(cfg.data_dir.join("sandbox")),
+        };
+        let out = mlc_policy::exec(preq).await;
+        self.core.touch_agent_index(ctx.agent);
+        let out = out.map_err(|e| anyhow!("{e}"))?;
+        Ok(ExecOutput { exit_code: out.exit_code, stdout: out.stdout, stderr: out.stderr, timed_out: out.timed_out, truncated: out.truncated })
+    }
+
+    // Index queries run against the agent's own working copy (see [`AgentIndex`]).
+
+    async fn search_symbols(&self, ctx: &AgentCtx, query: &str, limit: u32) -> Result<Vec<SymbolHit>> {
+        Ok(self.agent_index(ctx).await?.search_symbols(query, limit as usize))
+    }
+
+    async fn grep(&self, ctx: &AgentCtx, pattern: &str, limit: u32) -> Result<Vec<GrepHit>> {
+        let index = self.agent_index(ctx).await?;
+        let pattern = pattern.to_string();
+        blocking(move || index.grep(&pattern, limit as usize).map_err(index_err)).await.map_err(rpc)
+    }
+
+    async fn repo_map(&self, ctx: &AgentCtx, budget_tokens: u32, focus: Option<&str>) -> Result<(String, u32)> {
+        let index = self.agent_index(ctx).await?;
+        let focus = focus.map(str::to_string);
+        blocking(move || {
+            let m = index.repo_map(budget_tokens, focus.as_deref());
+            Ok((m.text, m.tokens))
+        })
+        .await
+        .map_err(rpc)
+    }
+
+    async fn outline(&self, ctx: &AgentCtx, path: &str) -> Result<Vec<SymbolHit>> {
+        self.agent_index(ctx).await?.outline(path).map_err(|e| rpc(index_err(e)))
+    }
+
+    async fn list_channels(&self, ctx: &AgentCtx) -> Result<Vec<ChannelListing>> {
+        list_channels(&self.core, ctx.category).map_err(rpc)
+    }
+
+    async fn list_agents(&self, ctx: &AgentCtx) -> Result<Vec<AgentInfo>> {
+        self.core.list_agents(Some(ctx.category)).map_err(rpc)
+    }
+
+    async fn post_message(&self, ctx: &AgentCtx, room: Room, text: &str) -> Result<Message> {
+        self.check_category(ctx, room)?;
+        Ok(self.core.post_agent_message(ctx, room, text))
+    }
+
+    async fn vcs_status(&self, ctx: &AgentCtx) -> Result<Vec<FileChange>> {
+        let ws = self.core.workspace_for(ctx).await.map_err(rpc)?;
+        ws.status().await.map_err(|e| anyhow!("{e}"))
+    }
+
+    async fn vcs_diff(&self, ctx: &AgentCtx, path: Option<&str>) -> Result<Vec<FileChange>> {
+        let ws = self.core.workspace_for(ctx).await.map_err(rpc)?;
+        let mut changes = ws.diff().await.map_err(|e| anyhow!("{e}"))?;
+        if let Some(p) = path.map(|p| p.trim_matches('/')).filter(|p| !p.is_empty() && *p != ".") {
+            let dir = format!("{p}/");
+            changes.retain(|c| c.path == p || c.path.starts_with(&dir));
+        }
+        Ok(changes)
+    }
+
+    async fn commit(&self, ctx: &AgentCtx, message: &str) -> Result<Option<ChangesetInfo>> {
+        let ws = self.core.workspace_for(ctx).await.map_err(rpc)?;
+        ws.commit(Author::Agent(ctx.agent), message).await.map_err(|e| anyhow!("{e}"))
+    }
+
+    async fn delete_file(&self, ctx: &AgentCtx, path: &str) -> Result<()> {
+        let ws = self.core.workspace_for(ctx).await.map_err(rpc)?;
+        let removed = ws.delete_file(path).await;
+        self.core.touch_agent_index(ctx.agent);
+        let removed = removed.map_err(|e| anyhow!("{e}"))?;
+        if removed.is_empty() {
+            bail!("no such file in the workspace: {path}");
+        }
+        Ok(())
+    }
+
+    fn daemon_socket(&self) -> PathBuf { self.core.cfg.socket.clone() }
+
+    fn mlc_binary(&self) -> PathBuf { self.core.cfg.resolved_mlc_binary() }
+}
+
+/// Policy write check on the path the write would really land on: a lexical
+/// Deny (credential location) always wins; otherwise the symlink-resolved
+/// target decides (so a link inside the workdir pointing outside asks).
+pub(crate) fn check_write_resolved(core: &Core, ctx: &AgentCtx, path: &Path) -> PolicyDecision {
+    let cctx = command_ctx(ctx);
+    if core.is_secret(path) {
+        return PolicyDecision::Deny { reason: format!("write {} touches a credential location", path.display()) };
+    }
+    let lexical = core.policy.check_write(&cctx, path);
+    if matches!(lexical, PolicyDecision::Deny { .. }) {
+        return lexical;
+    }
+    let real = mlc_agent::fs::real_path(path);
+    if real == path { lexical } else { core.policy.check_write(&cctx, &real) }
+}
+
+/// Channels of a category, with forum threads.
+pub(crate) fn list_channels(core: &Core, category: CategoryId) -> RpcResult<Vec<ChannelListing>> {
+    let mut out = Vec::new();
+    for channel in core.store.list_channels(category)? {
+        let threads = if channel.kind == ChannelKind::Forum { core.store.list_threads(channel.id)? } else { Vec::new() };
+        out.push(ChannelListing { channel, threads });
+    }
+    Ok(out)
+}

@@ -1,0 +1,22 @@
+[package]
+name = "mlc-ui-kit"
+description = "Reusable GPUI primitives: buttons, inputs, lists, markdown, code blocks, collapsibles."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gpui.workspace = true
+mlc-ui-theme.workspace = true
+pulldown-cmark.workspace = true
+unicode-segmentation = "1.10"
+
+[dev-dependencies]
+tempfile.workspace = true
+gpui = { workspace = true, features = ["test-support"] }
+gpui_platform.workspace = true
+
+[[example]]
+name = "gallery"
+path = "examples/gallery.rs"

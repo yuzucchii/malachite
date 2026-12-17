@@ -1,0 +1,32 @@
+[package]
+name = "mlc-ui-app"
+description = "malachite: the GPUI desktop app."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+mlc-protocol.workspace = true
+mlc-ui-theme.workspace = true
+mlc-ui-kit.workspace = true
+mlc-ui-workspace.workspace = true
+mlc-ui-state.workspace = true
+mlc-ui-nav.workspace = true
+mlc-ui-chat.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "malachite"
+path = "src/main.rs"

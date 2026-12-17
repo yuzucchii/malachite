@@ -1,0 +1,110 @@
+//! # mlc-ui-chat — chat widgets
+//!
+//! * [`ChatWidget`] (kind `"chat"`): header (room title, model chip, permission
+//!   mode chip, Chat | Trajectory tabs), a virtualized timeline rendering every
+//!   [`mlc_protocol::Part`], permission cards, and a composer.
+//! * [`DiffWidget`] (kind `"diff"`): branches, log and a colored unified diff of
+//!   the selected changeset.
+//! * [`SymbolSearchWidget`] (kind `"symbols"`): fuzzy symbol search over the
+//!   category's code index.
+//!
+//! All widgets talk only to [`mlc_ui_state::AppStore`] (global) and render
+//! with `mlc-ui-kit` + `mlc-ui-theme`. Call [`register`] once after
+//! `mlc_ui_theme::init`, `mlc_ui_kit::init`, `mlc_ui_workspace::init` and
+//! `AppStore::init`.
+
+pub mod chat;
+pub mod diff;
+pub mod model;
+mod parts;
+pub mod symbols;
+
+pub use chat::{ChatTab, ChatWidget};
+pub use diff::DiffWidget;
+pub use symbols::SymbolSearchWidget;
+
+use gpui::{App, AppContext as _};
+use mlc_protocol::{CategoryId, Room};
+use mlc_ui_state::{AppStore, StoreState};
+use mlc_ui_workspace::{AnyWidget, PlaceholderWidget, register_widget};
+
+/// Widget kinds registered by [`register`].
+pub const CHAT_KIND: &str = "chat";
+pub const DIFF_KIND: &str = "diff";
+pub const SYMBOLS_KIND: &str = "symbols";
+
+/// Register the `"chat"`, `"diff"` and `"symbols"` widget kinds with the
+/// workspace registry. If no `AppStore` global exists when a widget is built,
+/// a placeholder is returned instead.
+pub fn register(cx: &mut App) {
+    register_widget(cx, CHAT_KIND, "Chat", |state, window, cx| {
+        if AppStore::try_global(cx).is_none() {
+            return PlaceholderWidget::build(CHAT_KIND, state, cx);
+        }
+        AnyWidget::new(cx.new(|cx| ChatWidget::new(state, window, cx)))
+    });
+    register_widget(cx, DIFF_KIND, "Diff", |state, window, cx| {
+        if AppStore::try_global(cx).is_none() {
+            return PlaceholderWidget::build(DIFF_KIND, state, cx);
+        }
+        AnyWidget::new(cx.new(|cx| DiffWidget::new(state, window, cx)))
+    });
+    register_widget(cx, SYMBOLS_KIND, "Symbols", |state, window, cx| {
+        if AppStore::try_global(cx).is_none() {
+            return PlaceholderWidget::build(SYMBOLS_KIND, state, cx);
+        }
+        AnyWidget::new(cx.new(|cx| SymbolSearchWidget::new(state, window, cx)))
+    });
+}
+
+/// The category a category-scoped widget should show: the pinned one if it
+/// still exists, else the selected category, else the selected room's
+/// category, else the first category.
+pub fn effective_category(state: &StoreState, pinned: Option<CategoryId>) -> Option<CategoryId> {
+    if let Some(c) = pinned.filter(|c| state.category(*c).is_some()) {
+        return Some(c);
+    }
+    state
+        .selected_category
+        .filter(|c| state.category(*c).is_some())
+        .or_else(|| state.selected_room.and_then(|r| state.category_of_room(r)))
+        .or_else(|| state.categories.first().map(|c| c.id))
+}
+
+pub(crate) fn parse_room(state: &serde_json::Value) -> Option<Room> {
+    serde_json::from_value(state.get("room")?.clone()).ok()
+}
+
+pub(crate) fn parse_category(state: &serde_json::Value) -> Option<CategoryId> {
+    state.get("category")?.as_str()?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mlc_protocol::*;
+
+    #[test]
+    fn state_parsing() {
+        let room = Room::thread(ChannelId::new(), ThreadId::new());
+        let v = serde_json::json!({ "room": room });
+        assert_eq!(parse_room(&v), Some(room));
+        assert_eq!(parse_room(&serde_json::Value::Null), None);
+        let cat = CategoryId::new();
+        assert_eq!(parse_category(&serde_json::json!({ "category": cat.to_string() })), Some(cat));
+    }
+
+    #[test]
+    fn category_fallbacks() {
+        let mut s = StoreState::new();
+        assert_eq!(effective_category(&s, None), None);
+        let cat = Category { id: CategoryId::new(), name: "p".into(), root: "/tmp".into(), position: 0, created_ms: 0 };
+        let cat2 = Category { id: CategoryId::new(), name: "q".into(), root: "/tmp".into(), position: 1, created_ms: 0 };
+        s.set_categories(vec![cat.clone(), cat2.clone()]);
+        assert_eq!(effective_category(&s, None), Some(cat.id));
+        assert_eq!(effective_category(&s, Some(cat2.id)), Some(cat2.id));
+        assert_eq!(effective_category(&s, Some(CategoryId::new())), Some(cat.id));
+        s.select_category(Some(cat2.id));
+        assert_eq!(effective_category(&s, None), Some(cat2.id));
+    }
+}

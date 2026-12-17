@@ -1,0 +1,773 @@
+//! The stable Malachite tool set (also exported over MCP to Claude Code).
+
+use crate::env::{new_permission_request, AgentCtx, AgentEnv, ExecRequest};
+use mlc_protocol::{
+    Author, ChangesetInfo, ChannelId, ChannelKind, Event, FileChangeKind, Message, MessageStatus, Part,
+    PermissionMode, PermissionRequest, PermissionResolution, PermissionSubject, PolicyDecision, Room, ThreadId,
+    ToolDef, ToolOutput,
+};
+use serde_json::{json, Value};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+/// Every tool name, in a stable order.
+pub const ALL_TOOLS: &[&str] = &[
+    "read_file", "write_file", "edit_file", "delete_file", "list_dir", "bash", "search_symbols", "grep", "repo_map",
+    "outline", "list_channels", "read_channel", "post_message", "commit", "vcs_status", "vcs_diff",
+];
+
+/// Tools offered to external agents (Claude Code has its own file/shell tools,
+/// but `rm` is locked so `delete_file` is included).
+pub const EXTERNAL_TOOLS: &[&str] = &[
+    "delete_file", "search_symbols", "grep", "repo_map", "outline", "list_channels", "read_channel", "post_message",
+    "commit", "vcs_status", "vcs_diff",
+];
+
+/// Max characters of a single tool result fed back to the model.
+pub const MAX_TOOL_OUTPUT: usize = 30_000;
+const DEFAULT_BASH_TIMEOUT_S: u64 = 120;
+const MAX_BASH_TIMEOUT_S: u64 = 600;
+const DEFAULT_READ_LINES: usize = 2000;
+const MAX_LINE_CHARS: usize = 2000;
+
+fn def(name: &str, description: &str, schema: Value) -> ToolDef {
+    ToolDef { name: name.into(), description: description.into(), input_schema: schema }
+}
+
+fn obj(props: Value, required: &[&str]) -> Value {
+    json!({ "type": "object", "properties": props, "required": required, "additionalProperties": false })
+}
+
+/// JSON-schema tool definitions. `for_external`: only the collaboration,
+/// index and VCS tools (for Claude Code agents).
+pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
+    let all = vec![
+        def("read_file",
+            "Read a text file from your workspace. Returns lines prefixed with their 1-based line number and a tab (the prefix is not part of the file). Use offset/limit for large files.",
+            obj(json!({
+                "path": {"type": "string", "description": "Path relative to your workspace root (absolute paths are allowed too)."},
+                "offset": {"type": "integer", "minimum": 1, "description": "First line to return (1-based). Default 1."},
+                "limit": {"type": "integer", "minimum": 1, "description": "Max lines to return. Default 2000."}
+            }), &["path"])),
+        def("write_file",
+            "Create or overwrite a file in your workspace with the given full content. Parent directories are created. Prefer edit_file for small changes to existing files.",
+            obj(json!({
+                "path": {"type": "string", "description": "Path relative to your workspace root."},
+                "content": {"type": "string", "description": "Complete new file content."}
+            }), &["path", "content"])),
+        def("edit_file",
+            "Replace an exact snippet in a file. old_string must match the file exactly (whitespace included, no line-number prefixes) and be unique unless replace_all is true. Read the file first.",
+            obj(json!({
+                "path": {"type": "string"},
+                "old_string": {"type": "string", "description": "Exact text to replace."},
+                "new_string": {"type": "string", "description": "Replacement text."},
+                "replace_all": {"type": "boolean", "description": "Replace every occurrence. Default false."}
+            }), &["path", "old_string", "new_string"])),
+        def("delete_file",
+            "Delete a file from your workspace through the VCS (undoable). This is the only way to delete files: rm and similar commands are hard-locked.",
+            obj(json!({ "path": {"type": "string", "description": "Path relative to your workspace root."} }), &["path"])),
+        def("list_dir",
+            "List a directory of your workspace (non-recursive). Directories end with '/'. Use repo_map for a project overview.",
+            obj(json!({ "path": {"type": "string", "description": "Directory relative to the workspace root. Default '.'."} }), &[])),
+        def("bash",
+            "Run a shell command (bash -lc) in your workspace, sandboxed and checked by policy. Risky commands may wait for human approval; hard-locked commands (rm, sudo, kill, …) are always refused. Returns stdout, stderr and the exit code.",
+            obj(json!({
+                "command": {"type": "string", "description": "The command line."},
+                "cwd": {"type": "string", "description": "Working directory relative to the workspace root. Default '.'."},
+                "timeout_secs": {"type": "integer", "minimum": 1, "maximum": MAX_BASH_TIMEOUT_S, "description": "Timeout in seconds. Default 120."}
+            }), &["command"])),
+        def("search_symbols",
+            "Fuzzy-search code symbols (functions, types, methods…) in the project index. Returns path:line, kind and signature.",
+            obj(json!({
+                "query": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Default 30."}
+            }), &["query"])),
+        def("grep",
+            "Regex search over the project's file contents. Returns path:line: text.",
+            obj(json!({
+                "pattern": {"type": "string", "description": "Regular expression (Rust regex syntax)."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Default 100."}
+            }), &["pattern"])),
+        def("repo_map",
+            "Compact outline of the project (directory tree + top-level signatures), ranked by relevance to an optional focus query.",
+            obj(json!({
+                "focus": {"type": "string", "description": "What you are working on, to rank relevant files first."},
+                "budget_tokens": {"type": "integer", "minimum": 200, "maximum": 16000, "description": "Default 2000."}
+            }), &[])),
+        def("outline",
+            "List the symbols defined in one file (path relative to the project root) with their line numbers.",
+            obj(json!({ "path": {"type": "string"} }), &["path"])),
+        def("list_channels",
+            "List the channels and forum posts of your category (project) and which agent lives in each. Use this to find sibling agents and coordinate.",
+            obj(json!({}), &[])),
+        def("read_channel",
+            "Read recent messages of a channel or forum post in your category. Read sibling channels to see what other agents are doing before touching shared code.",
+            obj(json!({
+                "channel": {"type": "string", "description": "Channel name (with or without '#') or id. Omit for your own room."},
+                "thread": {"type": "string", "description": "Forum post title or id (forum channels only)."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Default 30."}
+            }), &[])),
+        def("post_message",
+            "Post a message to a channel or forum post of your category (e.g. to announce a change, ask a sibling agent, or report progress).",
+            obj(json!({
+                "channel": {"type": "string", "description": "Channel name or id. Omit for your own room."},
+                "thread": {"type": "string", "description": "Forum post title or id (forum channels only)."},
+                "text": {"type": "string", "description": "Markdown text."}
+            }), &["text"])),
+        def("commit",
+            "Commit all current changes of your workspace to your branch. Use a clear message: a short imperative summary line, then details if useful.",
+            obj(json!({ "message": {"type": "string"} }), &["message"])),
+        def("vcs_status",
+            "Show uncommitted changes in your workspace (added/modified/removed files).",
+            obj(json!({}), &[])),
+        def("vcs_diff",
+            "Show the unified diff of uncommitted changes, optionally for a single path.",
+            obj(json!({ "path": {"type": "string"} }), &[])),
+    ];
+    if for_external {
+        all.into_iter().filter(|d| EXTERNAL_TOOLS.contains(&d.name.as_str())).collect()
+    } else {
+        all
+    }
+}
+
+/// Hooks so the agent actor can show permission prompts inside its message.
+pub(crate) trait PermissionUi: Send {
+    fn requested(&mut self, req: &PermissionRequest);
+    fn resolved(&mut self, req: &PermissionRequest);
+}
+
+/// Reborrow an optional UI hook for a nested call (shortens the object lifetime).
+fn reborrow<'b>(ui: &'b mut Option<&mut dyn PermissionUi>) -> Option<&'b mut dyn PermissionUi> {
+    match ui {
+        Some(u) => Some(&mut **u),
+        None => None,
+    }
+}
+
+/// Result of one tool execution.
+pub(crate) struct ToolRun {
+    pub output: ToolOutput,
+    /// Set when the tool created a changeset.
+    pub commit: Option<ChangesetInfo>,
+}
+
+fn ok(s: impl Into<String>) -> ToolRun { ToolRun { output: ToolOutput { output: truncate(s.into()), is_error: false }, commit: None } }
+fn err(s: impl Into<String>) -> ToolRun { ToolRun { output: ToolOutput { output: truncate(s.into()), is_error: true }, commit: None } }
+
+/// Keep head and tail of an over-long output.
+pub fn truncate(s: String) -> String {
+    if s.len() <= MAX_TOOL_OUTPUT { return s; }
+    let half = MAX_TOOL_OUTPUT / 2;
+    let mut head_end = half;
+    while !s.is_char_boundary(head_end) { head_end -= 1; }
+    let mut tail_start = s.len() - half;
+    while !s.is_char_boundary(tail_start) { tail_start += 1; }
+    format!("{}\n\n… [{} bytes omitted] …\n\n{}", &s[..head_end], tail_start - head_end, &s[tail_start..])
+}
+
+/// Execute a tool for an agent and return its output.
+///
+/// This is what the daemon calls for `Request::InvokeTool` (Claude Code
+/// agents over MCP). Permission prompts go straight to
+/// [`AgentEnv::request_permission`]; a successful `commit` emits
+/// `Event::Committed`.
+pub async fn invoke_tool(env: &dyn AgentEnv, ctx: &AgentCtx, name: &str, input: Value) -> ToolOutput {
+    run_tool(env, ctx, name, input, None).await.output
+}
+
+pub(crate) async fn run_tool(
+    env: &dyn AgentEnv,
+    ctx: &AgentCtx,
+    name: &str,
+    input: Value,
+    ui: Option<&mut dyn PermissionUi>,
+) -> ToolRun {
+    let input = if input.is_null() { json!({}) } else { input };
+    let r = match name {
+        "read_file" => read_file(env, ctx, &input).await,
+        "write_file" => write_file(env, ctx, &input, ui).await,
+        "edit_file" => edit_file(env, ctx, &input, ui).await,
+        "delete_file" => delete_file(env, ctx, &input, ui).await,
+        "list_dir" => list_dir(env, ctx, &input).await,
+        "bash" => bash(env, ctx, &input, ui).await,
+        "search_symbols" => search_symbols(env, ctx, &input).await,
+        "grep" => grep(env, ctx, &input).await,
+        "repo_map" => repo_map(env, ctx, &input).await,
+        "outline" => outline(env, ctx, &input).await,
+        "list_channels" => list_channels(env, ctx).await,
+        "read_channel" => read_channel(env, ctx, &input).await,
+        "post_message" => post_message(env, ctx, &input).await,
+        "commit" => commit(env, ctx, &input).await,
+        "vcs_status" => vcs_status(env, ctx).await,
+        "vcs_diff" => vcs_diff(env, ctx, &input).await,
+        other => Err(format!("unknown tool `{other}`. Available: {}", ALL_TOOLS.join(", "))),
+    };
+    match r {
+        Ok(run) => run,
+        Err(e) => err(e),
+    }
+}
+
+type TResult = Result<ToolRun, String>;
+
+// ───────────────────────────── input helpers ────────────────────────────────
+
+fn s_arg<'a>(input: &'a Value, key: &str) -> Result<&'a str, String> {
+    input.get(key).and_then(Value::as_str).ok_or_else(|| format!("missing required string argument `{key}`"))
+}
+fn opt_s<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
+    input.get(key).and_then(Value::as_str).filter(|s| !s.trim().is_empty())
+}
+fn opt_u(input: &Value, key: &str) -> Option<u64> {
+    input.get(key).and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.max(0.0) as u64)).or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+}
+
+/// A path resolved against the workdir.
+pub(crate) struct Resolved {
+    pub abs: PathBuf,
+    /// Workdir-relative path with `/` separators, if inside the workdir.
+    pub rel: Option<String>,
+}
+
+/// Lexically resolve `p` against `workdir` (no filesystem access).
+pub(crate) fn resolve_path(workdir: &Path, p: &str) -> Result<Resolved, String> {
+    let p = p.trim();
+    let joined = if p.is_empty() { workdir.to_path_buf() } else if Path::new(p).is_absolute() { PathBuf::from(p) } else { workdir.join(p) };
+    let mut out = PathBuf::new();
+    for c in joined.components() {
+        match c {
+            Component::ParentDir => {
+                if !out.pop() { return Err(format!("invalid path `{p}`")); }
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    let rel = out.strip_prefix(workdir).ok().map(|r| {
+        r.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/")
+    });
+    Ok(Resolved { abs: out, rel })
+}
+
+/// Credential locations, checked on both the lexical and the symlink-resolved path.
+fn is_secret_path(p: &Path) -> bool {
+    is_secret_lexical(p) || is_secret_lexical(&crate::env::fs::real_path(p))
+}
+
+fn is_secret_lexical(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    [".ssh", ".aws", ".gnupg"].iter().any(|d| p.components().any(|c| c.as_os_str() == *d)) || s.contains("Library/Keychains")
+}
+
+/// Allow / deny / ask the human. `Ok(())` means go ahead.
+async fn authorize(
+    env: &dyn AgentEnv,
+    ctx: &AgentCtx,
+    decision: PolicyDecision,
+    subject: PermissionSubject,
+    ui: Option<&mut dyn PermissionUi>,
+) -> Result<(), String> {
+    match decision {
+        PolicyDecision::Allow => Ok(()),
+        PolicyDecision::Deny { reason } => Err(format!(
+            "Blocked by policy (hard-locked, cannot be approved): {reason}. To delete files use the delete_file tool; otherwise find another approach."
+        )),
+        PolicyDecision::Ask { reason, signature } => {
+            let mut req = new_permission_request(ctx, subject, reason, signature);
+            let mut ui = ui;
+            if let Some(ui) = reborrow(&mut ui) { ui.requested(&req); }
+            let resolution = env.request_permission(req.clone()).await;
+            req.resolution = resolution.clone();
+            if let Some(ui) = reborrow(&mut ui) { ui.resolved(&req); }
+            match resolution {
+                PermissionResolution::Allowed { .. } => Ok(()),
+                PermissionResolution::Denied { reason } => Err(match reason {
+                    Some(r) if !r.trim().is_empty() => format!("The user denied this action: {r}"),
+                    _ => "The user denied this action. Do not retry it; choose another approach or ask the user.".to_string(),
+                }),
+                PermissionResolution::Pending => Err("Permission request was not answered.".into()),
+            }
+        }
+    }
+}
+
+/// Write gate: read-only mode asks, then the path policy.
+async fn authorize_write(
+    env: &dyn AgentEnv,
+    ctx: &AgentCtx,
+    tool: &str,
+    input: &Value,
+    abs: &Path,
+    mut ui: Option<&mut dyn PermissionUi>,
+) -> Result<(), String> {
+    if ctx.mode == PermissionMode::ReadOnly {
+        authorize(
+            env,
+            ctx,
+            PolicyDecision::Ask { reason: "agent is in read-only mode".into(), signature: tool.to_string() },
+            PermissionSubject::Tool { name: tool.to_string(), input: input.clone() },
+            reborrow(&mut ui),
+        )
+        .await?;
+    }
+    let decision = env.check_write(ctx, abs).await;
+    // Show the human where the write really lands (through symlinks).
+    let path = crate::env::fs::real_path(abs);
+    authorize(env, ctx, decision, PermissionSubject::WriteOutside { path }, ui).await
+}
+
+// ──────────────────────────────── file tools ────────────────────────────────
+
+async fn read_file(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
+    let path = s_arg(input, "path")?;
+    let r = resolve_path(&ctx.workdir, path)?;
+    if is_secret_path(&r.abs) { return Err(format!("reading {} is not allowed", r.abs.display())); }
+    let bytes = env.fs_read(ctx, &r.abs).await.map_err(|e| format!("{e:#}"))?;
+    let text = match String::from_utf8(bytes) {
+        Ok(t) => t,
+        Err(e) => return Ok(ok(format!("(binary file, {} bytes)", e.as_bytes().len()))),
+    };
+    if text.is_empty() { return Ok(ok("(empty file)")); }
+    let offset = opt_u(input, "offset").unwrap_or(1).max(1) as usize;
+    let limit = opt_u(input, "limit").map(|l| l as usize).unwrap_or(DEFAULT_READ_LINES).max(1);
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    if offset > total { return Err(format!("offset {offset} is past the end of the file ({total} lines)")); }
+    let end = (offset - 1 + limit).min(total);
+    let mut out = String::with_capacity(text.len().min(MAX_TOOL_OUTPUT) + 64);
+    for (i, line) in lines[offset - 1..end].iter().enumerate() {
+        let line = if line.len() > MAX_LINE_CHARS {
+            let mut cut = MAX_LINE_CHARS;
+            while !line.is_char_boundary(cut) { cut -= 1; }
+            format!("{}… [line truncated]", &line[..cut])
+        } else {
+            line.to_string()
+        };
+        out.push_str(&format!("{:>6}\t{}\n", offset + i, line));
+    }
+    if end < total {
+        out.push_str(&format!("… ({} more lines; continue with offset={})\n", total - end, end + 1));
+    }
+    Ok(ok(out))
+}
+
+async fn write_file(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: Option<&mut dyn PermissionUi>) -> TResult {
+    let path = s_arg(input, "path")?;
+    let content = s_arg(input, "content")?;
+    let r = resolve_path(&ctx.workdir, path)?;
+    authorize_write(env, ctx, "write_file", input, &r.abs, ui).await?;
+    let existed = env.fs_read(ctx, &r.abs).await.is_ok();
+    env.fs_write(ctx, &r.abs, content.as_bytes()).await.map_err(|e| format!("{e:#}"))?;
+    let shown = r.rel.clone().unwrap_or_else(|| r.abs.display().to_string());
+    Ok(ok(format!("{} {} ({} bytes, {} lines)", if existed { "Overwrote" } else { "Created" }, shown, content.len(), content.lines().count())))
+}
+
+async fn edit_file(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: Option<&mut dyn PermissionUi>) -> TResult {
+    let path = s_arg(input, "path")?;
+    let old = s_arg(input, "old_string")?;
+    let new = s_arg(input, "new_string")?;
+    let all = input.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
+    if old.is_empty() { return Err("old_string must not be empty (use write_file to create files)".into()); }
+    if old == new { return Err("old_string and new_string are identical".into()); }
+    let r = resolve_path(&ctx.workdir, path)?;
+    let bytes = env.fs_read(ctx, &r.abs).await.map_err(|e| format!("{e:#}"))?;
+    let text = String::from_utf8(bytes).map_err(|_| "cannot edit a binary file".to_string())?;
+    let count = text.matches(old).count();
+    if count == 0 {
+        return Err("old_string was not found in the file. Re-read the file and copy the exact text (without line-number prefixes).".into());
+    }
+    if count > 1 && !all {
+        return Err(format!("old_string occurs {count} times; add surrounding context to make it unique or set replace_all=true"));
+    }
+    authorize_write(env, ctx, "edit_file", input, &r.abs, ui).await?;
+    let updated = if all { text.replace(old, new) } else { text.replacen(old, new, 1) };
+    env.fs_write(ctx, &r.abs, updated.as_bytes()).await.map_err(|e| format!("{e:#}"))?;
+    let shown = r.rel.clone().unwrap_or_else(|| r.abs.display().to_string());
+    Ok(ok(format!("Edited {shown}: replaced {} occurrence{}", if all { count } else { 1 }, if all && count != 1 { "s" } else { "" })))
+}
+
+async fn delete_file(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: Option<&mut dyn PermissionUi>) -> TResult {
+    let path = s_arg(input, "path")?;
+    let r = resolve_path(&ctx.workdir, path)?;
+    let rel = match r.rel {
+        Some(rel) if !rel.is_empty() => rel,
+        _ => return Err("delete_file only works on files inside your workspace".into()),
+    };
+    if ctx.mode == PermissionMode::ReadOnly {
+        authorize(
+            env,
+            ctx,
+            PolicyDecision::Ask { reason: "agent is in read-only mode".into(), signature: "delete_file".into() },
+            PermissionSubject::Tool { name: "delete_file".into(), input: input.clone() },
+            ui,
+        )
+        .await?;
+    }
+    env.delete_file(ctx, &rel).await.map_err(|e| format!("{e:#}"))?;
+    Ok(ok(format!("Deleted {rel} (recorded in the VCS; it can be restored)")))
+}
+
+async fn list_dir(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
+    let path = opt_s(input, "path").unwrap_or(".");
+    let r = resolve_path(&ctx.workdir, path)?;
+    if is_secret_path(&r.abs) { return Err(format!("listing {} is not allowed", r.abs.display())); }
+    let entries = env.fs_list(ctx, &r.abs).await.map_err(|e| format!("{e:#}"))?;
+    if entries.is_empty() { return Ok(ok("(empty directory)")); }
+    let mut out = String::new();
+    for e in entries {
+        if e.is_dir {
+            out.push_str(&format!("{}/\n", e.name));
+        } else {
+            out.push_str(&format!("{}  ({})\n", e.name, human_size(e.size)));
+        }
+    }
+    Ok(ok(out))
+}
+
+fn human_size(n: u64) -> String {
+    if n < 1024 { format!("{n} B") } else if n < 1024 * 1024 { format!("{:.1} KB", n as f64 / 1024.0) } else { format!("{:.1} MB", n as f64 / 1048576.0) }
+}
+
+// ──────────────────────────────────── bash ───────────────────────────────────
+
+async fn bash(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: Option<&mut dyn PermissionUi>) -> TResult {
+    let command = s_arg(input, "command")?.trim().to_string();
+    if command.is_empty() { return Err("empty command".into()); }
+    let cwd = resolve_path(&ctx.workdir, opt_s(input, "cwd").unwrap_or("."))?.abs;
+    let timeout = opt_u(input, "timeout_secs").unwrap_or(DEFAULT_BASH_TIMEOUT_S).clamp(1, MAX_BASH_TIMEOUT_S);
+    // Judged in the directory it runs in (`cd ..`-free escapes like `touch ../x`).
+    let decision = env.check_command_in(ctx, &cwd, &command).await;
+    authorize(env, ctx, decision, PermissionSubject::Command { command: command.clone(), cwd: cwd.clone() }, ui).await?;
+    let out = env
+        .exec(ctx, ExecRequest { command: command.clone(), cwd, timeout: Duration::from_secs(timeout) })
+        .await
+        .map_err(|e| format!("failed to run command: {e:#}"))?;
+    let mut s = String::new();
+    if !out.stdout.is_empty() {
+        s.push_str(&out.stdout);
+        if !out.stdout.ends_with('\n') { s.push('\n'); }
+    }
+    if !out.stderr.is_empty() {
+        s.push_str("--- stderr ---\n");
+        s.push_str(&out.stderr);
+        if !out.stderr.ends_with('\n') { s.push('\n'); }
+    }
+    if out.truncated { s.push_str("[output truncated; showing the tail]\n"); }
+    if out.timed_out { s.push_str(&format!("[timed out after {timeout}s]\n")); }
+    s.push_str(&format!("[exit code {}]", out.exit_code));
+    let run = if out.exit_code == 0 && !out.timed_out { ok(s) } else { err(s) };
+    Ok(run)
+}
+
+// ──────────────────────────────── index tools ────────────────────────────────
+
+async fn search_symbols(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
+    let q = s_arg(input, "query")?;
+    let limit = opt_u(input, "limit").unwrap_or(30).clamp(1, 200) as u32;
+    let hits = env.search_symbols(ctx, q, limit).await.map_err(|e| format!("{e:#}"))?;
+    if hits.is_empty() { return Ok(ok(format!("no symbols match `{q}`"))); }
+    let mut out = String::new();
+    for h in hits {
+        let name = match &h.scope { Some(s) => format!("{s}::{}", h.name), None => h.name.clone() };
+        out.push_str(&format!("{}:{}  {}  {}  — {}\n", h.path, h.line, kind_str(h.kind), name, h.signature));
+    }
+    Ok(ok(out))
+}
+
+fn kind_str(k: mlc_protocol::SymbolKind) -> String {
+    serde_json::to_value(k).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_else(|| format!("{k:?}"))
+}
+
+async fn grep(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
+    let pattern = s_arg(input, "pattern")?;
+    let limit = opt_u(input, "limit").unwrap_or(100).clamp(1, 500) as u32;
+    let hits = env.grep(ctx, pattern, limit).await.map_err(|e| format!("{e:#}"))?;
+    if hits.is_empty() { return Ok(ok(format!("no matches for `{pattern}`"))); }
+    let n = hits.len();
+    let mut out = String::new();
+    for h in hits {
+        out.push_str(&format!("{}:{}: {}\n", h.path, h.line, h.text.trim_end()));
+    }
+    if n as u32 >= limit { out.push_str(&format!("[limit of {limit} matches reached]\n")); }
+    Ok(ok(out))
+}
+
+async fn repo_map(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
+    let budget = opt_u(input, "budget_tokens").unwrap_or(2000).clamp(200, 16000) as u32;
+    let (text, _tokens) = env.repo_map(ctx, budget, opt_s(input, "focus")).await.map_err(|e| format!("{e:#}"))?;
+    if text.trim().is_empty() { return Ok(ok("(the index is empty or still building)")); }
+    Ok(ok(text))
+}
+
+async fn outline(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
+    let path = s_arg(input, "path")?;
+    let rel = match resolve_path(&ctx.workdir, path)?.rel {
+        Some(rel) => rel,
+        None => path.trim_start_matches("./").to_string(),
+    };
+    let syms = env.outline(ctx, &rel).await.map_err(|e| format!("{e:#}"))?;
+    if syms.is_empty() { return Ok(ok(format!("no symbols found in {rel}"))); }
+    let mut out = String::new();
+    for s in syms {
+        let indent = if s.scope.is_some() { "  " } else { "" };
+        out.push_str(&format!("{indent}{:>5}  {}  {}\n", s.line, kind_str(s.kind), s.signature));
+    }
+    Ok(ok(out))
+}
+
+// ─────────────────────────────── collaboration ───────────────────────────────
+
+async fn list_channels(env: &dyn AgentEnv, ctx: &AgentCtx) -> TResult {
+    let listing = env.list_channels(ctx).await.map_err(|e| format!("{e:#}"))?;
+    let agents = env.list_agents(ctx).await.unwrap_or_default();
+    let who = |room: Room| -> String {
+        let names: Vec<String> = agents
+            .iter()
+            .filter(|a| a.room == room)
+            .map(|a| if a.id == ctx.agent { format!("{} (you)", a.spec.name) } else { format!("{} [{}]", a.spec.name, state_word(&a.state)) })
+            .collect();
+        if names.is_empty() { String::new() } else { format!(" — agents: {}", names.join(", ")) }
+    };
+    let mut out = String::new();
+    for l in listing {
+        let c = &l.channel;
+        let topic = c.topic.as_deref().map(|t| format!(" — {t}")).unwrap_or_default();
+        let here = if ctx.room == Room::channel(c.id) { " (your room)" } else { "" };
+        match c.kind {
+            ChannelKind::Text => out.push_str(&format!("#{}{here}{topic}{}\n", c.name, who(Room::channel(c.id)))),
+            ChannelKind::Forum => {
+                out.push_str(&format!("▤ {} (forum, {} posts){topic}\n", c.name, l.threads.len()));
+                for t in &l.threads {
+                    let room = Room::thread(c.id, t.id);
+                    let here = if ctx.room == room { " (your room)" } else { "" };
+                    out.push_str(&format!("    - \"{}\"{here}{}\n", t.title, who(room)));
+                }
+            }
+        }
+    }
+    if out.is_empty() { out.push_str("(no channels)"); }
+    Ok(ok(out))
+}
+
+fn state_word(s: &mlc_protocol::AgentState) -> &'static str {
+    use mlc_protocol::AgentState::*;
+    match s {
+        Idle => "idle",
+        Thinking => "thinking",
+        RunningTool { .. } => "working",
+        AwaitingPermission { .. } => "waiting for approval",
+        Stopped => "stopped",
+        Failed { .. } => "failed",
+    }
+}
+
+/// Resolve `channel` / `thread` arguments to a room of the category.
+async fn resolve_room(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> Result<(Room, String), String> {
+    let ch_arg = opt_s(input, "channel");
+    let th_arg = opt_s(input, "thread");
+    if ch_arg.is_none() && th_arg.is_none() { return Ok((ctx.room, "your room".into())); }
+    let listing = env.list_channels(ctx).await.map_err(|e| format!("{e:#}"))?;
+    let chan = match ch_arg {
+        Some(arg) => {
+            let a = arg.trim().trim_start_matches('#');
+            let by_id = a.parse::<ChannelId>().ok();
+            listing
+                .iter()
+                .find(|l| Some(l.channel.id) == by_id || l.channel.name.eq_ignore_ascii_case(a))
+                .ok_or_else(|| {
+                    let names: Vec<_> = listing.iter().map(|l| l.channel.name.as_str()).collect();
+                    format!("no channel `{arg}` in this category. Channels: {}", names.join(", "))
+                })?
+        }
+        None => listing
+            .iter()
+            .find(|l| l.channel.id == ctx.room.channel)
+            .ok_or_else(|| "your room's channel was not found".to_string())?,
+    };
+    match chan.channel.kind {
+        ChannelKind::Text => Ok((Room::channel(chan.channel.id), format!("#{}", chan.channel.name))),
+        ChannelKind::Forum => {
+            let Some(t) = th_arg else {
+                let titles: Vec<_> = chan.threads.iter().map(|t| format!("\"{}\"", t.title)).collect();
+                return Err(format!("`{}` is a forum; pass `thread` (one of: {})", chan.channel.name, titles.join(", ")));
+            };
+            let by_id = t.parse::<ThreadId>().ok();
+            let tl = t.to_lowercase();
+            let th = chan
+                .threads
+                .iter()
+                .find(|x| Some(x.id) == by_id || x.title.eq_ignore_ascii_case(t))
+                .or_else(|| chan.threads.iter().find(|x| x.title.to_lowercase().contains(&tl)))
+                .ok_or_else(|| format!("no post `{t}` in forum `{}`", chan.channel.name))?;
+            Ok((Room::thread(chan.channel.id, th.id), format!("{} / \"{}\"", chan.channel.name, th.title)))
+        }
+    }
+}
+
+fn render_message(m: &Message, ctx: &AgentCtx, names: &std::collections::HashMap<mlc_protocol::AgentId, String>, now: u64) -> String {
+    let who = match m.author {
+        Author::Human => "human".to_string(),
+        Author::System => "system".to_string(),
+        Author::Agent(id) if id == ctx.agent => "you".to_string(),
+        Author::Agent(id) => names.get(&id).cloned().unwrap_or_else(|| format!("agent {id}")),
+    };
+    let mut body = String::new();
+    for p in &m.parts {
+        match p {
+            Part::Text { text } => {
+                if !body.is_empty() { body.push('\n'); }
+                body.push_str(text.trim());
+            }
+            Part::ToolCall { name, .. } => {
+                if !body.is_empty() { body.push('\n'); }
+                body.push_str(&format!("[used {name}]"));
+            }
+            Part::Commit { changeset, summary, files_changed } => {
+                if !body.is_empty() { body.push('\n'); }
+                body.push_str(&format!("[committed {} — {summary} ({files_changed} files)]", changeset.short()));
+            }
+            _ => {}
+        }
+    }
+    if body.len() > 4000 {
+        let mut cut = 4000;
+        while !body.is_char_boundary(cut) { cut -= 1; }
+        body.truncate(cut);
+        body.push_str(" …");
+    }
+    let status = match &m.status {
+        MessageStatus::Streaming => " (in progress)",
+        MessageStatus::Failed { .. } => " (failed)",
+        MessageStatus::Cancelled => " (cancelled)",
+        MessageStatus::Complete => "",
+    };
+    format!("[{}] {who}{status}: {body}\n", ago(now, m.created_ms))
+}
+
+fn ago(now: u64, t: u64) -> String {
+    let s = now.saturating_sub(t) / 1000;
+    if s < 60 { format!("{s}s ago") } else if s < 3600 { format!("{}m ago", s / 60) } else if s < 86400 { format!("{}h ago", s / 3600) } else { format!("{}d ago", s / 86400) }
+}
+
+async fn read_channel(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
+    let (room, label) = resolve_room(env, ctx, input).await?;
+    let limit = opt_u(input, "limit").unwrap_or(30).clamp(1, 200) as u32;
+    let msgs = env.history(ctx, room, limit).await.map_err(|e| format!("{e:#}"))?;
+    let names = env.list_agents(ctx).await.unwrap_or_default().into_iter().map(|a| (a.id, a.spec.name)).collect();
+    let now = mlc_protocol::now_ms();
+    let mut out = format!("--- {label}: last {} message(s) ---\n", msgs.len());
+    for m in &msgs {
+        out.push_str(&render_message(m, ctx, &names, now));
+    }
+    Ok(ok(out))
+}
+
+async fn post_message(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
+    let text = s_arg(input, "text")?;
+    if text.trim().is_empty() { return Err("text is empty".into()); }
+    let (room, label) = resolve_room(env, ctx, input).await?;
+    env.post_message(ctx, room, text).await.map_err(|e| format!("{e:#}"))?;
+    Ok(ok(format!("Posted to {label}.")))
+}
+
+// ─────────────────────────────────── VCS ─────────────────────────────────────
+
+fn kind_letter(k: FileChangeKind) -> &'static str {
+    match k {
+        FileChangeKind::Added => "A",
+        FileChangeKind::Modified => "M",
+        FileChangeKind::Removed => "D",
+        FileChangeKind::Conflicted => "C",
+    }
+}
+
+/// Commit the agent's workspace and emit `Event::Committed`.
+pub(crate) async fn do_commit(env: &dyn AgentEnv, ctx: &AgentCtx, message: &str) -> anyhow::Result<Option<ChangesetInfo>> {
+    let cs = env.commit(ctx, message).await?;
+    if let Some(cs) = &cs {
+        env.emit(Event::Committed { category: ctx.category, changeset: cs.clone() });
+    }
+    Ok(cs)
+}
+
+async fn commit(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
+    let message = s_arg(input, "message")?.trim();
+    if message.is_empty() { return Err("commit message is empty".into()); }
+    match do_commit(env, ctx, message).await.map_err(|e| format!("{e:#}"))? {
+        None => Ok(ok("Nothing to commit: the workspace has no changes.")),
+        Some(cs) => {
+            let mut run = ok(format!("Committed {} on {} ({} files changed): {}", cs.id.short(), cs.branch, cs.files_changed, first_line(&cs.message)));
+            run.commit = Some(cs);
+            Ok(run)
+        }
+    }
+}
+
+pub(crate) fn first_line(s: &str) -> &str { s.lines().next().unwrap_or("").trim() }
+
+async fn vcs_status(env: &dyn AgentEnv, ctx: &AgentCtx) -> TResult {
+    let changes = env.vcs_status(ctx).await.map_err(|e| format!("{e:#}"))?;
+    if changes.is_empty() { return Ok(ok(format!("Clean: no uncommitted changes on {}.", ctx.branch))); }
+    let mut out = format!("{} uncommitted change(s) on {}:\n", changes.len(), ctx.branch);
+    for c in changes {
+        out.push_str(&format!("{} {}\n", kind_letter(c.kind), c.path));
+    }
+    Ok(ok(out))
+}
+
+async fn vcs_diff(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
+    let path = opt_s(input, "path").map(|p| resolve_path(&ctx.workdir, p).ok().and_then(|r| r.rel).unwrap_or_else(|| p.to_string()));
+    let changes = env.vcs_diff(ctx, path.as_deref()).await.map_err(|e| format!("{e:#}"))?;
+    if changes.is_empty() { return Ok(ok("No uncommitted changes.")); }
+    let mut out = String::new();
+    for c in changes {
+        match &c.diff {
+            Some(d) if !d.is_empty() => {
+                out.push_str(d);
+                if !d.ends_with('\n') { out.push('\n'); }
+            }
+            _ => out.push_str(&format!("{} {} (no textual diff)\n", kind_letter(c.kind), c.path)),
+        }
+    }
+    Ok(ok(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_paths() {
+        let wd = Path::new("/w/agent");
+        let r = resolve_path(wd, "src/../src/./main.rs").unwrap();
+        assert_eq!(r.abs, PathBuf::from("/w/agent/src/main.rs"));
+        assert_eq!(r.rel.as_deref(), Some("src/main.rs"));
+        let r = resolve_path(wd, "../other/x").unwrap();
+        assert_eq!(r.abs, PathBuf::from("/w/other/x"));
+        assert!(r.rel.is_none());
+        let r = resolve_path(wd, "").unwrap();
+        assert_eq!(r.rel.as_deref(), Some(""));
+        let r = resolve_path(wd, "/w/agent/a.txt").unwrap();
+        assert_eq!(r.rel.as_deref(), Some("a.txt"));
+        assert!(is_secret_path(Path::new("/Users/x/.ssh/id_rsa")));
+    }
+
+    #[test]
+    fn defs_are_stable() {
+        let all = tool_defs(false);
+        assert_eq!(all.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ALL_TOOLS);
+        let ext = tool_defs(true);
+        assert_eq!(ext.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), EXTERNAL_TOOLS);
+        for d in all {
+            assert_eq!(d.input_schema["type"], "object");
+        }
+    }
+
+    #[test]
+    fn truncation_keeps_head_and_tail() {
+        let s = "a".repeat(MAX_TOOL_OUTPUT) + &"b".repeat(MAX_TOOL_OUTPUT);
+        let t = truncate(s);
+        assert!(t.starts_with('a') && t.ends_with('b') && t.len() < MAX_TOOL_OUTPUT + 100);
+    }
+}

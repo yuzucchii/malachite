@@ -1,0 +1,210 @@
+use mlc_protocol::{AgentId, Author, FileChangeKind};
+use mlc_vcs::{Repo, RepoOptions, VcsError};
+use std::fs;
+use std::path::Path;
+
+fn write(root: &Path, rel: &str, data: &str) {
+    let p = root.join(rel);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, data).unwrap();
+}
+
+fn seed(repo: &Repo, t: &Path) {
+    let src = t.join("project");
+    write(&src, "README.md", "readme\n");
+    write(&src, "src/lib.rs", "pub fn a() {}\n");
+    write(&src, "src/util/mod.rs", "// util\n");
+    repo.import_dir(&src, "main", Author::Human, "import").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn actor_workflow() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repo::init_or_open(t.path().join("vcs")).unwrap();
+    seed(&repo, t.path());
+    let agent = AgentId::new();
+    repo.create_branch("agent/a", "main", Some(agent)).unwrap();
+    let wd = t.path().join("work/a");
+    let ws = repo.workspace("agent/a", &wd).await.unwrap();
+    assert_eq!(fs::read_to_string(wd.join("src/lib.rs")).unwrap(), "pub fn a() {}\n");
+    if cfg!(target_os = "macos") {
+        // materialized via clonefile(2) from a cached pristine checkout
+        let caches = fs::read_dir(repo.dir().join("checkouts")).unwrap().count();
+        assert_eq!(caches, 1);
+    }
+    assert!(ws.status().await.unwrap().is_empty());
+    assert_eq!(ws.commit(Author::Agent(agent), "nothing").await.unwrap(), None);
+
+    // Edit, add, delete.
+    write(&wd, "src/lib.rs", "pub fn a() { 1 }\n");
+    write(&wd, "src/new.rs", "new\n");
+    fs::remove_file(wd.join("README.md")).unwrap();
+    let st = ws.status().await.unwrap();
+    let kinds: Vec<(&str, FileChangeKind)> = st.iter().map(|c| (c.path.as_str(), c.kind)).collect();
+    assert_eq!(
+        kinds,
+        vec![
+            ("README.md", FileChangeKind::Removed),
+            ("src/lib.rs", FileChangeKind::Modified),
+            ("src/new.rs", FileChangeKind::Added)
+        ]
+    );
+    let d = ws.diff().await.unwrap();
+    assert!(d[1].diff.as_ref().unwrap().contains("+pub fn a() { 1 }"));
+    let c1 = ws.commit(Author::Agent(agent), "edit").await.unwrap().unwrap();
+    assert_eq!(c1.files_changed, 3);
+    assert_eq!(ws.head().await.unwrap(), c1.id);
+    assert_eq!(repo.head("agent/a").unwrap(), c1.id);
+    assert!(ws.status().await.unwrap().is_empty());
+
+    // delete_file + restore (from trash for uncommitted, from head for tracked).
+    write(&wd, "scratch/tmp.txt", "untracked\n");
+    let del = ws.delete_file("scratch").await.unwrap();
+    assert_eq!(del, vec!["scratch/tmp.txt".to_string()]);
+    assert!(!wd.join("scratch").exists());
+    let back = ws.restore("scratch/tmp.txt", None).await.unwrap();
+    assert_eq!(back, vec!["scratch/tmp.txt".to_string()]);
+    assert_eq!(fs::read_to_string(wd.join("scratch/tmp.txt")).unwrap(), "untracked\n");
+    ws.delete_file("src/lib.rs").await.unwrap();
+    assert_eq!(ws.status().await.unwrap().len(), 2);
+    ws.restore("src", None).await.unwrap();
+    assert_eq!(fs::read_to_string(wd.join("src/lib.rs")).unwrap(), "pub fn a() { 1 }\n");
+    assert!(matches!(ws.delete_file("../etc").await, Err(VcsError::InvalidPath(_))));
+    // restore a deleted-and-committed file from an older changeset
+    let imported = repo.log("main", 1).unwrap()[0].id;
+    ws.restore("README.md", Some(imported)).await.unwrap();
+    assert_eq!(fs::read_to_string(wd.join("README.md")).unwrap(), "readme\n");
+    fs::remove_file(wd.join("README.md")).unwrap();
+    fs::remove_dir_all(wd.join("scratch")).unwrap();
+    assert!(ws.status().await.unwrap().is_empty());
+
+    // sync_from main after main moves.
+    repo.commit_files("main", &[("src/util/mod.rs".into(), Some(b"// util v2\n".to_vec()))], Author::Human, "main edit")
+        .unwrap();
+    write(&wd, "dirty.txt", "x");
+    assert!(matches!(ws.sync_from("main", Author::Agent(agent)).await, Err(VcsError::Dirty)));
+    fs::remove_file(wd.join("dirty.txt")).unwrap();
+    let out = ws.sync_from("main", Author::Agent(agent)).await.unwrap();
+    assert!(out.conflicts.is_empty());
+    assert_eq!(fs::read_to_string(wd.join("src/util/mod.rs")).unwrap(), "// util v2\n");
+    assert_eq!(ws.head().await.unwrap(), out.head);
+    assert!(ws.status().await.unwrap().is_empty());
+
+    // Concurrent head move underneath a dirty workspace: commit merges.
+    repo.commit_files("agent/a", &[("other.txt".into(), Some(b"from outside\n".to_vec()))], Author::Human, "outside")
+        .unwrap();
+    write(&wd, "mine.txt", "mine\n");
+    let c = ws.commit(Author::Agent(agent), "mine").await.unwrap().unwrap();
+    assert_eq!(c.parents.len(), 2);
+    assert_eq!(fs::read_to_string(wd.join("other.txt")).unwrap(), "from outside\n");
+    assert!(ws.status().await.unwrap().is_empty());
+    assert_eq!(repo.read_file(&c.id, "mine.txt").unwrap(), b"mine\n");
+
+    // Second open of the same workdir attaches to the live actor.
+    let ws2 = repo.workspace("agent/a", &wd).await.unwrap();
+    assert_eq!(ws2.head().await.unwrap(), c.id);
+    ws.close().await.unwrap();
+    assert!(matches!(ws2.status().await, Err(VcsError::ActorClosed)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn supervisor_restarts_after_panic_and_reopen_persists() {
+    let t = tempfile::tempdir().unwrap();
+    let wd = t.path().join("work/b");
+    let head = {
+        let repo = Repo::init_or_open(t.path().join("vcs")).unwrap();
+        seed(&repo, t.path());
+        repo.create_branch("agent/b", "main", None).unwrap();
+        let ws = repo.workspace("agent/b", &wd).await.unwrap();
+        write(&wd, "pending.txt", "pending\n");
+        assert!(matches!(ws.inject_panic().await, Err(VcsError::ActorCrashed)));
+        // Next message is handled by a restarted actor that rebuilt its state from disk.
+        let st = ws.status().await.unwrap();
+        assert_eq!(st.len(), 1);
+        assert_eq!(ws.restarts(), 1);
+        let c = ws.commit(Author::Human, "after crash").await.unwrap().unwrap();
+        write(&wd, "uncommitted.txt", "u\n");
+        ws.close().await.unwrap();
+        c.id
+    };
+    // Reopen repo + workspace: base and working copy are preserved.
+    let repo = Repo::init_or_open(t.path().join("vcs")).unwrap();
+    let ws = repo.workspace("agent/b", &wd).await.unwrap();
+    assert_eq!(ws.head().await.unwrap(), head);
+    let st = ws.status().await.unwrap();
+    assert_eq!(st.len(), 1);
+    assert_eq!(st[0].path, "uncommitted.txt");
+    // A second workspace of the same branch elsewhere gets a fresh clone.
+    let wd2 = t.path().join("work/b2");
+    let ws2 = repo.workspace("agent/b", &wd2).await.unwrap();
+    assert_eq!(fs::read_to_string(wd2.join("pending.txt")).unwrap(), "pending\n");
+    assert!(!wd2.join("uncommitted.txt").exists());
+    assert!(ws2.status().await.unwrap().is_empty());
+}
+
+/// 64 actors × 200 commits on separate branches, then merge all into main.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrency_64_actors_200_commits() {
+    const ACTORS: usize = 64;
+    const COMMITS: usize = 200;
+    let t = tempfile::tempdir().unwrap();
+    // Default options (fsync on).
+    let repo = Repo::open_with(t.path().join("vcs"), RepoOptions::default()).unwrap();
+    seed(&repo, t.path());
+    let start = std::time::Instant::now();
+    let mut tasks = Vec::new();
+    for i in 0..ACTORS {
+        let repo = repo.clone();
+        let root = t.path().to_path_buf();
+        tasks.push(tokio::spawn(async move {
+            let branch = format!("agent/{i}");
+            repo.create_branch(&branch, "main", None).unwrap();
+            let wd = root.join(format!("work/{i}"));
+            let ws = repo.workspace(&branch, &wd).await.unwrap();
+            for j in 0..COMMITS {
+                let p = wd.join(format!("agents/{i}/file{}.txt", j % 10));
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(&p, format!("agent {i} commit {j}\n")).unwrap();
+                let c = ws.commit(Author::System, &format!("{i}:{j}")).await.unwrap();
+                assert!(c.is_some(), "commit {i}:{j} empty");
+            }
+            ws.close().await.unwrap();
+            branch
+        }));
+    }
+    let mut branches = Vec::new();
+    for t in tasks {
+        branches.push(t.await.unwrap());
+    }
+    let commit_time = start.elapsed();
+    let r2 = repo.clone();
+    let merged = tokio::task::spawn_blocking(move || {
+        let mut last = None;
+        for b in &branches {
+            let out = r2.merge(b, "main").unwrap();
+            assert!(out.conflicts.is_empty());
+            last = Some(out.head);
+        }
+        last.unwrap()
+    })
+    .await
+    .unwrap();
+    eprintln!(
+        "{} commits in {:?} ({:.0}/s), merges in {:?}",
+        ACTORS * COMMITS,
+        commit_time,
+        (ACTORS * COMMITS) as f64 / commit_time.as_secs_f64(),
+        start.elapsed() - commit_time
+    );
+    for i in 0..ACTORS {
+        assert_eq!(repo.log(&format!("agent/{i}"), 0).unwrap().len(), COMMITS + 1);
+        for k in 0..10 {
+            let j = COMMITS - 10 + k;
+            let data = repo.read_file(&merged, &format!("agents/{i}/file{}.txt", j % 10)).unwrap();
+            assert_eq!(data, format!("agent {i} commit {j}\n").into_bytes());
+        }
+    }
+    assert_eq!(repo.read_file(&merged, "README.md").unwrap(), b"readme\n");
+    // 1 import + 64*200 commits + 63 merge changesets (first merge fast-forwards)
+    assert_eq!(repo.log("main", 0).unwrap().len(), 1 + ACTORS * COMMITS + ACTORS - 1);
+}

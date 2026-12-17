@@ -1,0 +1,640 @@
+//! The repository: object store + refs/op log + high-level operations.
+
+use crate::error::{IoCtx, Result, VcsError};
+use crate::fsutil;
+use crate::id::{ObjectId, ObjectKind};
+use crate::merge::merge_trees;
+use crate::object::{Changeset, EntryKind, author_to_string};
+use crate::refs::{OpLogEntry, Refs};
+use crate::store::{ObjectStore, WriteSession};
+use crate::tree_ops::{self, FileMeta, FlatTree};
+use dashmap::DashMap;
+use mlc_protocol::{AgentId, Author, BranchInfo, ChangesetId, ChangesetInfo, FileChange, FileChangeKind};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use parking_lot::Mutex;
+use std::sync::{Arc, OnceLock, Weak};
+
+/// Files bigger than this are skipped by [`Repo::import_dir`].
+pub const MAX_IMPORT_FILE: u64 = 256 << 20;
+
+/// Tuning knobs for [`Repo::open_with`].
+#[derive(Clone, Debug)]
+pub struct RepoOptions {
+    /// fsync object segments and the op log before moving a head (default true).
+    pub fsync: bool,
+    /// zstd level for objects (default 3).
+    pub zstd_level: i32,
+    /// How many cached checkouts (APFS clone sources) to keep (default 4).
+    pub checkout_cache: usize,
+}
+
+impl Default for RepoOptions {
+    fn default() -> Self {
+        RepoOptions { fsync: true, zstd_level: 3, checkout_cache: 4 }
+    }
+}
+
+/// Result of a merge.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeOutcome {
+    /// New head of the target branch.
+    pub head: ChangesetId,
+    /// Paths left with conflict markers (never fatal).
+    pub conflicts: Vec<String>,
+    /// The target was moved forward without a merge changeset.
+    pub fast_forward: bool,
+    /// Nothing to do: the source was already contained in the target.
+    pub up_to_date: bool,
+}
+
+/// A repository handle. Cheap to clone; `Send + Sync`.
+///
+/// Methods are synchronous and may block on disk I/O: call them from
+/// `tokio::task::spawn_blocking` in async code. Workspaces
+/// ([`Repo::workspace`]) are the async, actor-based API.
+#[derive(Clone)]
+pub struct Repo {
+    pub(crate) inner: Arc<Inner>,
+}
+
+pub(crate) struct Inner {
+    pub(crate) dir: PathBuf,
+    pub(crate) store: ObjectStore,
+    pub(crate) refs: Refs,
+    pub(crate) opts: RepoOptions,
+    cs_cache: DashMap<ChangesetId, Arc<Changeset>>,
+    pub(crate) git_tree_cache: DashMap<(PathBuf, ObjectId), gix::ObjectId>,
+    pub(crate) actors: DashMap<PathBuf, crate::workspace::ActorEntry>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Err(e) = self.store.checkpoint() {
+            tracing::warn!("object index checkpoint failed: {e}");
+        }
+    }
+}
+
+impl std::fmt::Debug for Repo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Repo").field("dir", &self.inner.dir).finish()
+    }
+}
+
+impl Repo {
+    /// Open the repository in `dir`, creating it if needed.
+    pub fn init_or_open(dir: impl AsRef<Path>) -> Result<Repo> {
+        Self::open_with(dir, RepoOptions::default())
+    }
+
+    /// Open with explicit options. If the repository is already open in this
+    /// process, the live instance is returned (and `opts` are ignored).
+    pub fn open_with(dir: impl AsRef<Path>, opts: RepoOptions) -> Result<Repo> {
+        let dir = dir.as_ref().to_path_buf();
+        std::fs::create_dir_all(&dir).at(&dir)?;
+        let dir = dir.canonicalize().at(&dir)?;
+        // One live instance per directory per process: a second open shares it
+        // (two independent instances would each miss the other's writes).
+        static OPEN: OnceLock<Mutex<HashMap<PathBuf, Weak<Inner>>>> = OnceLock::new();
+        let mut open = OPEN.get_or_init(Default::default).lock();
+        if let Some(inner) = open.get(&dir).and_then(Weak::upgrade) {
+            return Ok(Repo { inner });
+        }
+        open.retain(|_, w| w.strong_count() > 0);
+        let store = ObjectStore::open_with_level(dir.join("objects"), opts.zstd_level)?;
+        let refs = Refs::open(&dir, opts.fsync)?;
+        let inner = Arc::new(Inner {
+            dir: dir.clone(),
+            store,
+            refs,
+            opts,
+            cs_cache: DashMap::new(),
+            git_tree_cache: DashMap::new(),
+            actors: DashMap::new(),
+        });
+        open.insert(dir, Arc::downgrade(&inner));
+        Ok(Repo { inner })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.inner.dir
+    }
+
+    pub fn store(&self) -> &ObjectStore {
+        &self.inner.store
+    }
+
+    pub fn options(&self) -> &RepoOptions {
+        &self.inner.opts
+    }
+
+    /// Persist the object index and refs so the next open is fast.
+    pub fn checkpoint(&self) -> Result<()> {
+        self.inner.store.checkpoint()?;
+        self.inner.refs.persist()
+    }
+
+    // ───────────────────────────── branches ─────────────────────────────
+
+    pub fn branches(&self) -> Vec<BranchInfo> {
+        self.inner.refs.list()
+    }
+
+    pub fn branch(&self, name: &str) -> Result<BranchInfo> {
+        self.inner.refs.info(name).ok_or_else(|| VcsError::NoSuchBranch(name.to_string()))
+    }
+
+    pub fn has_branch(&self, name: &str) -> bool {
+        self.inner.refs.head(name).is_some()
+    }
+
+    /// Head of `branch` ([`ChangesetId::NULL`] for an empty branch).
+    pub fn head(&self, branch: &str) -> Result<ChangesetId> {
+        self.inner.refs.head(branch).ok_or_else(|| VcsError::NoSuchBranch(branch.to_string()))
+    }
+
+    /// Create `name` at `from` (a branch name or a full changeset hex id).
+    pub fn create_branch(&self, name: &str, from: &str, owner: Option<AgentId>) -> Result<BranchInfo> {
+        let head = self.resolve(from)?;
+        self.inner.refs.create(name, head, owner, &format!("branch from {from}"))
+    }
+
+    /// Create an empty branch (head = NULL).
+    pub fn create_empty_branch(&self, name: &str, owner: Option<AgentId>) -> Result<BranchInfo> {
+        self.inner.refs.create(name, ChangesetId::NULL, owner, "empty branch")
+    }
+
+    /// Delete a branch (its changesets stay in the store; recorded in the op log).
+    pub fn delete_branch(&self, name: &str) -> Result<()> {
+        self.inner.refs.delete(name).map(|_| ())
+    }
+
+    /// Force-move a branch head (recorded in the op log as `reset`).
+    pub fn reset_branch(&self, name: &str, to: ChangesetId) -> Result<()> {
+        if !to.0.iter().all(|&b| b == 0) {
+            self.load_changeset(&to)?;
+        }
+        loop {
+            let cur = self.head(name)?;
+            match self.inner.refs.cas(name, cur, to, "reset", &format!("reset to {}", to.short())) {
+                Err(VcsError::Stale { .. }) => continue,
+                r => return r,
+            }
+        }
+    }
+
+    /// Resolve a branch name or a 64-char hex changeset id.
+    pub fn resolve(&self, rev: &str) -> Result<ChangesetId> {
+        if let Some(h) = self.inner.refs.head(rev) {
+            return Ok(h);
+        }
+        if let Some(id) = ChangesetId::from_hex(rev)
+            && (id == ChangesetId::NULL || self.inner.store.contains(&id.into()))
+        {
+            return Ok(id);
+        }
+        Err(VcsError::NotFound(format!("revision {rev}")))
+    }
+
+    // ───────────────────────────── op log ─────────────────────────────
+
+    /// Op log entries (newest first), optionally for one branch. `limit == 0` = all.
+    pub fn oplog(&self, branch: Option<&str>, limit: usize) -> Result<Vec<OpLogEntry>> {
+        self.inner.refs.entries(branch, limit)
+    }
+
+    /// Undo the last (not yet undone) head move of `branch`. Returns the new head.
+    pub fn undo(&self, branch: &str) -> Result<ChangesetId> {
+        let entries = self.inner.refs.entries(Some(branch), 0)?;
+        let mut skip = 0usize;
+        let mut target = None;
+        for e in entries {
+            if e.op == "undo" {
+                skip += 1;
+                continue;
+            }
+            if e.op == "create" || e.op == "delete" {
+                break;
+            }
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            target = Some(e.old);
+            break;
+        }
+        let target = target.ok_or_else(|| VcsError::Other(format!("nothing to undo on {branch}")))?;
+        let cur = self.head(branch)?;
+        self.inner.refs.cas(branch, cur, target, "undo", &format!("undo to {}", target.short()))?;
+        Ok(target)
+    }
+
+    // ───────────────────────────── changesets ─────────────────────────────
+
+    /// Load a changeset (cached).
+    pub fn load_changeset(&self, id: &ChangesetId) -> Result<Arc<Changeset>> {
+        if let Some(c) = self.inner.cs_cache.get(id) {
+            return Ok(c.clone());
+        }
+        let body = self.inner.store.get_kind(&ObjectId::from(*id), ObjectKind::Changeset)?;
+        let cs = Arc::new(Changeset::decode(&body)?);
+        self.inner.cs_cache.insert(*id, cs.clone());
+        Ok(cs)
+    }
+
+    pub fn changeset(&self, id: &ChangesetId) -> Result<ChangesetInfo> {
+        Ok(self.load_changeset(id)?.info(*id))
+    }
+
+    /// Root tree of a changeset (NULL for the NULL changeset).
+    pub fn tree_of(&self, id: &ChangesetId) -> Result<ObjectId> {
+        if *id == ChangesetId::NULL {
+            return Ok(ObjectId::NULL);
+        }
+        Ok(self.load_changeset(id)?.tree)
+    }
+
+    fn generation(&self, id: &ChangesetId) -> Result<u64> {
+        if *id == ChangesetId::NULL {
+            return Ok(0);
+        }
+        Ok(self.load_changeset(id)?.generation)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_changeset(
+        &self,
+        w: &mut WriteSession<'_>,
+        parents: Vec<ChangesetId>,
+        tree: ObjectId,
+        author: &Author,
+        branch: &str,
+        message: &str,
+        conflicts: Vec<String>,
+    ) -> Result<(ChangesetId, Arc<Changeset>)> {
+        let parents: Vec<ChangesetId> = parents.into_iter().filter(|p| *p != ChangesetId::NULL).collect();
+        let mut generation = 0;
+        for p in &parents {
+            generation = generation.max(self.generation(p)?);
+        }
+        let first_parent_tree = match parents.first() {
+            Some(p) => self.tree_of(p)?,
+            None => ObjectId::NULL,
+        };
+        let files_changed = tree_ops::diff_trees(&self.inner.store, &first_parent_tree, &tree)?.len() as u32;
+        let cs = Changeset {
+            parents,
+            tree,
+            author: author_to_string(author),
+            branch: branch.to_string(),
+            message: message.to_string(),
+            time_ms: mlc_protocol::now_ms(),
+            generation: generation + 1,
+            files_changed,
+            conflicts,
+        };
+        let id: ChangesetId = w.put(ObjectKind::Changeset, &cs.encode())?.into();
+        let cs = Arc::new(cs);
+        self.inner.cs_cache.insert(id, cs.clone());
+        Ok((id, cs))
+    }
+
+    fn sync_session(&self, w: &mut WriteSession<'_>) -> Result<()> {
+        if self.inner.opts.fsync { w.sync() } else { Ok(()) }
+    }
+
+    /// Commit file changes directly to `branch` (no working copy):
+    /// `(path, Some(content))` writes, `(path, None)` deletes. Retries on
+    /// concurrent head moves. Returns the new head.
+    pub fn commit_files(
+        &self,
+        branch: &str,
+        changes: &[(String, Option<Vec<u8>>)],
+        author: Author,
+        message: &str,
+    ) -> Result<ChangesetInfo> {
+        let mut w = self.inner.store.writer();
+        let mut map: BTreeMap<String, Option<FileMeta>> = BTreeMap::new();
+        for (p, c) in changes {
+            let p = fsutil::normalize_rel_path(p)?;
+            let m = match c {
+                Some(data) => {
+                    let hash = w.put(ObjectKind::Blob, data)?;
+                    Some(FileMeta { kind: EntryKind::File, hash, exec: false })
+                }
+                None => None,
+            };
+            map.insert(p, m);
+        }
+        loop {
+            let head = self.head(branch)?;
+            let base_tree = self.tree_of(&head)?;
+            let tree = tree_ops::apply_changes(&self.inner.store, &mut w, &base_tree, &map)?;
+            let (id, cs) = self.write_changeset(&mut w, vec![head], tree, &author, branch, message, vec![])?;
+            self.sync_session(&mut w)?;
+            match self.inner.refs.cas(branch, head, id, "commit", message) {
+                Ok(()) => return Ok(cs.info(id)),
+                Err(VcsError::Stale { .. }) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Snapshot `root` (honoring .gitignore, skipping `.git`) as a new changeset on
+    /// `branch` (created if missing). If nothing changed, returns the current head.
+    pub fn import_dir(&self, root: &Path, branch: &str, author: Author, msg: &str) -> Result<ChangesetInfo> {
+        let files = fsutil::walk(root)?;
+        let store = &self.inner.store;
+        let metas: Vec<Option<(String, FileMeta)>> = files
+            .par_iter()
+            .map(|f| -> Result<Option<(String, FileMeta)>> {
+                let md = match std::fs::symlink_metadata(&f.abs) {
+                    Ok(md) => md,
+                    Err(_) => return Ok(None),
+                };
+                if md.len() > MAX_IMPORT_FILE && !f.is_symlink {
+                    tracing::warn!("import: skipping huge file {}", f.rel);
+                    return Ok(None);
+                }
+                let data = match fsutil::read_content(&f.abs, f.is_symlink) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        tracing::warn!("import: cannot read {}: {e}", f.rel);
+                        return Ok(None);
+                    }
+                };
+                let hash = store.put(ObjectKind::Blob, &data)?;
+                let kind = if f.is_symlink { EntryKind::Symlink } else { EntryKind::File };
+                Ok(Some((f.rel.clone(), FileMeta { kind, hash, exec: !f.is_symlink && fsutil::is_exec(&md) })))
+            })
+            .collect::<Result<_>>()?;
+        let flat: FlatTree = metas.into_iter().flatten().collect();
+        let mut w = store.writer();
+        let tree = tree_ops::build_from_flat(store, &mut w, &flat)?;
+        let head = self.inner.refs.head(branch);
+        if let Some(h) = head
+            && h != ChangesetId::NULL
+            && self.tree_of(&h)? == tree
+        {
+            return self.changeset(&h);
+        }
+        let (id, cs) = self.write_changeset(&mut w, head.into_iter().collect(), tree, &author, branch, msg, vec![])?;
+        if self.inner.opts.fsync {
+            store.sync()?;
+        }
+        self.sync_session(&mut w)?;
+        drop(w);
+        match head {
+            Some(h) => self.inner.refs.cas(branch, h, id, "import", msg)?,
+            None => {
+                self.inner.refs.create(branch, ChangesetId::NULL, None, "import")?;
+                self.inner.refs.cas(branch, ChangesetId::NULL, id, "import", msg)?;
+            }
+        }
+        if store.objects_since_checkpoint() > 10_000 {
+            store.checkpoint()?;
+        }
+        Ok(cs.info(id))
+    }
+
+    // ───────────────────────────── history ─────────────────────────────
+
+    /// History of `branch`, newest first (all ancestors, topologically ordered).
+    /// `limit == 0` = unlimited.
+    pub fn log(&self, branch: &str, limit: usize) -> Result<Vec<ChangesetInfo>> {
+        self.log_from(&self.head(branch)?, limit)
+    }
+
+    pub fn log_from(&self, start: &ChangesetId, limit: usize) -> Result<Vec<ChangesetInfo>> {
+        let mut out = Vec::new();
+        if *start == ChangesetId::NULL {
+            return Ok(out);
+        }
+        let mut heap = BinaryHeap::new();
+        let mut seen = HashSet::new();
+        let cs = self.load_changeset(start)?;
+        heap.push((cs.generation, cs.time_ms, *start));
+        seen.insert(*start);
+        while let Some((_, _, id)) = heap.pop() {
+            let cs = self.load_changeset(&id)?;
+            out.push(cs.info(id));
+            if limit != 0 && out.len() >= limit {
+                break;
+            }
+            for p in &cs.parents {
+                if seen.insert(*p) {
+                    let pc = self.load_changeset(p)?;
+                    heap.push((pc.generation, pc.time_ms, *p));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Is `a` an ancestor of (or equal to) `b`?
+    pub fn is_ancestor(&self, a: &ChangesetId, b: &ChangesetId) -> Result<bool> {
+        if a == b || *a == ChangesetId::NULL {
+            return Ok(true);
+        }
+        if *b == ChangesetId::NULL {
+            return Ok(false);
+        }
+        let ga = self.generation(a)?;
+        let mut stack = vec![*b];
+        let mut seen = HashSet::new();
+        while let Some(id) = stack.pop() {
+            if id == *a {
+                return Ok(true);
+            }
+            let cs = self.load_changeset(&id)?;
+            for p in &cs.parents {
+                if self.generation(p)? >= ga && seen.insert(*p) {
+                    stack.push(*p);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Best common ancestor (highest generation) of `a` and `b`.
+    pub fn merge_base(&self, a: &ChangesetId, b: &ChangesetId) -> Result<ChangesetId> {
+        if *a == ChangesetId::NULL || *b == ChangesetId::NULL {
+            return Ok(ChangesetId::NULL);
+        }
+        if a == b {
+            return Ok(*a);
+        }
+        const A: u8 = 1;
+        const B: u8 = 2;
+        let mut flags: HashMap<ChangesetId, u8> = HashMap::new();
+        let mut heap = BinaryHeap::new();
+        let mut popped = HashSet::new();
+        flags.insert(*a, A);
+        flags.insert(*b, B);
+        heap.push((self.generation(a)?, *a));
+        heap.push((self.generation(b)?, *b));
+        while let Some((_, id)) = heap.pop() {
+            if !popped.insert(id) {
+                continue;
+            }
+            let f = flags[&id];
+            if f == A | B {
+                return Ok(id);
+            }
+            let cs = self.load_changeset(&id)?;
+            for p in &cs.parents {
+                let e = flags.entry(*p).or_insert(0);
+                *e |= f;
+                if !popped.contains(p) {
+                    heap.push((self.generation(p)?, *p));
+                }
+            }
+        }
+        Ok(ChangesetId::NULL)
+    }
+
+    // ───────────────────────────── content ─────────────────────────────
+
+    /// Read a file at a changeset.
+    pub fn read_file(&self, cs: &ChangesetId, path: &str) -> Result<Vec<u8>> {
+        let path = fsutil::normalize_rel_path(path)?;
+        let tree = self.tree_of(cs)?;
+        match tree_ops::lookup(&self.inner.store, &tree, &path)? {
+            Some(e) if e.kind != EntryKind::Dir => self.inner.store.get_kind(&e.hash, ObjectKind::Blob),
+            _ => Err(VcsError::NotFound(format!("{path} at {}", cs.short()))),
+        }
+    }
+
+    /// All file paths at a changeset (sorted).
+    pub fn list_files(&self, cs: &ChangesetId) -> Result<Vec<String>> {
+        Ok(self.flat_tree(cs)?.into_keys().collect())
+    }
+
+    /// Flattened `path → file` listing at a changeset.
+    pub fn flat_tree(&self, cs: &ChangesetId) -> Result<FlatTree> {
+        tree_ops::flatten(&self.inner.store, &self.tree_of(cs)?)
+    }
+
+    /// Changes introduced by `cs` relative to its first parent.
+    pub fn diff(&self, cs: &ChangesetId) -> Result<Vec<FileChange>> {
+        let c = self.load_changeset(cs)?;
+        let parent = c.parents.first().copied().unwrap_or(ChangesetId::NULL);
+        let mut out = self.diff_between(&parent, cs)?;
+        if !c.conflicts.is_empty() {
+            let set: HashSet<&String> = c.conflicts.iter().collect();
+            for fc in &mut out {
+                if set.contains(&fc.path) {
+                    fc.kind = FileChangeKind::Conflicted;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Unified diffs between two changesets.
+    pub fn diff_between(&self, from: &ChangesetId, to: &ChangesetId) -> Result<Vec<FileChange>> {
+        let a = self.tree_of(from)?;
+        let b = self.tree_of(to)?;
+        let changes = tree_ops::diff_trees(&self.inner.store, &a, &b)?;
+        self.file_changes(changes)
+    }
+
+    pub(crate) fn file_changes(&self, changes: Vec<tree_ops::TreeChange>) -> Result<Vec<FileChange>> {
+        let store = &self.inner.store;
+        changes
+            .into_par_iter()
+            .map(|(path, before, after)| {
+                let kind = match (&before, &after) {
+                    (None, Some(_)) => FileChangeKind::Added,
+                    (Some(_), None) => FileChangeKind::Removed,
+                    _ => FileChangeKind::Modified,
+                };
+                let old = before.map(|m| store.get_kind(&m.hash, ObjectKind::Blob)).transpose()?;
+                let new = after.map(|m| store.get_kind(&m.hash, ObjectKind::Blob)).transpose()?;
+                let diff = crate::diff::unified_diff(&path, old.as_deref(), new.as_deref());
+                Ok(FileChange { path, kind, diff: Some(diff) })
+            })
+            .collect()
+    }
+
+    // ───────────────────────────── merge ─────────────────────────────
+
+    /// Merge `branch` into `into` (authored by `Author::System`).
+    pub fn merge(&self, branch: &str, into: &str) -> Result<MergeOutcome> {
+        self.merge_as(branch, into, Author::System)
+    }
+
+    pub fn merge_as(&self, branch: &str, into: &str, author: Author) -> Result<MergeOutcome> {
+        let src = self.head(branch)?;
+        self.merge_changeset(&src, into, author, &format!("merge {branch} into {into}"))
+    }
+
+    /// Merge changeset `src` into branch `into`; fast-forwards when possible.
+    pub fn merge_changeset(&self, src: &ChangesetId, into: &str, author: Author, message: &str) -> Result<MergeOutcome> {
+        loop {
+            let dst = self.head(into)?;
+            if self.is_ancestor(src, &dst)? {
+                return Ok(MergeOutcome { head: dst, conflicts: vec![], fast_forward: false, up_to_date: true });
+            }
+            if self.is_ancestor(&dst, src)? {
+                match self.inner.refs.cas(into, dst, *src, "merge", &format!("fast-forward: {message}")) {
+                    Ok(()) => {
+                        return Ok(MergeOutcome { head: *src, conflicts: vec![], fast_forward: true, up_to_date: false });
+                    }
+                    Err(VcsError::Stale { .. }) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            let base = self.merge_base(src, &dst)?;
+            let mut w = self.inner.store.writer();
+            let res = merge_trees(
+                &self.inner.store,
+                &mut w,
+                &self.tree_of(&base)?,
+                &self.tree_of(&dst)?,
+                &self.tree_of(src)?,
+            )?;
+            let (id, _) =
+                self.write_changeset(&mut w, vec![dst, *src], res.tree, &author, into, message, res.conflicts.clone())?;
+            self.sync_session(&mut w)?;
+            drop(w);
+            match self.inner.refs.cas(into, dst, id, "merge", message) {
+                Ok(()) => {
+                    return Ok(MergeOutcome { head: id, conflicts: res.conflicts, fast_forward: false, up_to_date: false });
+                }
+                Err(VcsError::Stale { .. }) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    // ───────────────────────────── git / workspaces ─────────────────────────────
+
+    /// Write `branch`'s head as a commit on `refs/heads/malachite/<branch>` in the
+    /// git repository at `git_root`. Never touches HEAD, the index or the worktree.
+    /// Returns the git commit sha (hex).
+    pub fn export_git(&self, branch: &str, git_root: &Path) -> Result<String> {
+        crate::git::export_git(self, branch, git_root)
+    }
+
+    /// Start (or attach to) the branch actor owning `workdir`. Materializes the
+    /// working copy if `workdir` doesn't exist (or is empty). Needs a Tokio runtime.
+    pub async fn workspace(&self, branch: &str, workdir: impl AsRef<Path>) -> Result<crate::WorkspaceHandle> {
+        crate::workspace::open(self.clone(), branch.to_string(), workdir.as_ref().to_path_buf()).await
+    }
+
+    /// Write the files of tree `tree` under `dest` (which should be empty).
+    pub(crate) fn write_tree_to(&self, tree: &ObjectId, dest: &Path) -> Result<FlatTree> {
+        let flat = tree_ops::flatten(&self.inner.store, tree)?;
+        std::fs::create_dir_all(dest).at(dest)?;
+        let store = &self.inner.store;
+        flat.par_iter().try_for_each(|(path, m)| -> Result<()> {
+            let data = store.get_kind(&m.hash, ObjectKind::Blob)?;
+            fsutil::write_entry(&dest.join(path), &data, m.exec, m.kind == EntryKind::Symlink)
+        })?;
+        Ok(flat)
+    }
+}

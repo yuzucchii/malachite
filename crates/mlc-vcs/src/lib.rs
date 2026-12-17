@@ -1,0 +1,43 @@
+//! # mlc-vcs — Mercurial-inspired, actor-based VCS for massively concurrent agent edits
+//!
+//! * [`ObjectStore`]: BLAKE3 content addressing, zstd compression, one
+//!   append-only segment file per writer, mmap reads, index checkpoint.
+//! * Model: blobs, per-directory [`Tree`]s (structural sharing) and
+//!   [`Changeset`]s, rmp-encoded; ids are BLAKE3 of `[kind] ++ encoding`.
+//! * Branches: `refs.json` (atomic replace) + append-only op log, with
+//!   compare-and-swap per branch ([`Repo::undo`], crash recovery by replay).
+//! * [`Repo::merge`]: tree-level 3-way merge, `diffy` for files, conflicts are
+//!   recorded (markers + list) and never fatal.
+//! * [`Repo::workspace`] → [`WorkspaceHandle`]: an Erlang-style branch actor
+//!   owning a working copy (dirstate, commit, delete/restore, sync, supervisor
+//!   restart on panic), materialized with APFS `clonefile(2)` when possible.
+//! * [`Repo::export_git`]: gix export to `refs/heads/malachite/<branch>`.
+//!
+//! All [`Repo`] methods are blocking; use `spawn_blocking` from async code.
+
+mod diff;
+mod error;
+mod fsutil;
+mod git;
+mod id;
+mod merge;
+mod object;
+mod refs;
+mod repo;
+mod store;
+mod tree_ops;
+mod workspace;
+
+pub use diff::{MAX_DIFF_INPUT, MAX_DIFF_OUTPUT, is_binary, unified_diff};
+pub use error::{Result, VcsError};
+pub use fsutil::normalize_rel_path;
+pub use id::{ObjectId, ObjectKind};
+pub use object::{Changeset, EntryKind, Tree, TreeEntry};
+pub use refs::OpLogEntry;
+pub use repo::{MAX_IMPORT_FILE, MergeOutcome, Repo, RepoOptions};
+pub use store::{ObjectStore, StoreStats, WriteSession};
+pub use tree_ops::{FileMeta, FlatTree};
+pub use workspace::WorkspaceHandle;
+
+/// Default branch name used by the daemon for imported projects.
+pub const MAIN_BRANCH: &str = "main";

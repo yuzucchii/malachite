@@ -1,0 +1,74 @@
+//! `mlcd [--socket P] [--home P]` — the Malachite daemon.
+//! Logs to `<data dir>/mlcd.log` and stderr (`RUST_LOG` / `--log` filter).
+
+use clap::Parser;
+use mlc_daemon::{Daemon, DaemonConfig};
+use std::path::PathBuf;
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::fmt::writer::MakeWriterExt;
+
+#[derive(Parser, Debug)]
+#[command(name = "mlcd", version, about = "Malachite daemon")]
+struct Args {
+    /// Unix socket to serve (default: $MLC_SOCKET or <data dir>/mlcd.sock).
+    #[arg(long)]
+    socket: Option<PathBuf>,
+    /// Data dir (default: $MLC_HOME or ~/Library/Application Support/malachite).
+    #[arg(long)]
+    home: Option<PathBuf>,
+    /// Log filter (overrides RUST_LOG), e.g. `info,mlc_daemon=debug`.
+    #[arg(long)]
+    log: Option<String>,
+    /// Run agent commands without sandbox-exec (not recommended).
+    #[arg(long)]
+    no_sandbox: bool,
+    /// Do not let sandboxed agent commands reach the network.
+    #[arg(long)]
+    no_network: bool,
+}
+
+fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+    if let Some(home) = &args.home {
+        // SAFETY: single-threaded here (before the runtime starts). Library
+        // crates read MLC_HOME through mlc_protocol::paths.
+        unsafe { std::env::set_var("MLC_HOME", home) };
+    }
+    let mut cfg = DaemonConfig::default();
+    if let Some(s) = args.socket {
+        // Library crates (the sandbox profiles) deny paths::socket_path(): make
+        // it the socket actually served. SAFETY: single-threaded here.
+        unsafe { std::env::set_var("MLC_SOCKET", &s) };
+        cfg.socket = s;
+    }
+    cfg.sandbox = !args.no_sandbox;
+    cfg.allow_network = !args.no_network;
+
+    std::fs::create_dir_all(&cfg.data_dir)?;
+    let log_path = cfg.data_dir.join("mlcd.log");
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(&log_path)?;
+    let filter = match &args.log {
+        Some(f) => EnvFilter::new(f),
+        None => EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .with_writer(std::io::stderr.and(std::sync::Mutex::new(file)))
+        .init();
+
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    rt.block_on(async move {
+        let handle = Daemon::start(cfg).await?;
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            _ = handle.wait() => {}
+            _ = tokio::signal::ctrl_c() => handle.shutdown().await,
+            _ = term.recv() => handle.shutdown().await,
+        }
+        anyhow::Ok(())
+    })?;
+    // Agent sessions may leave blocking tasks behind; don't wait for them.
+    rt.shutdown_timeout(std::time::Duration::from_secs(2));
+    Ok(())
+}

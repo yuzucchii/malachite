@@ -1,0 +1,242 @@
+//! ClaudeCodeBackend against a fake `claude` shell script emitting canned stream-json.
+
+use futures::StreamExt;
+use mlc_claude_code::ClaudeCodeBackend;
+use mlc_llm::{AgentBackend, AgentEvent, AgentSession, AgentSessionConfig, LlmResult, Usage};
+use serde_json::json;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const FAKE: &str = r#"#!/bin/sh
+printf '%s\n' "$@" > args.txt
+SID=sess-123
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--resume" ]; then SID="$a"; fi
+  prev="$a"
+done
+echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$SID\",\"tools\":[]}"
+noint=0
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> stdin.txt
+  case "$line" in
+    *'"control_request"'*)
+      if [ "$noint" = 1 ]; then continue; fi
+      rid=$(printf '%s' "$line" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+      echo "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"$rid\"}}"
+      echo '{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["aborted"]}'
+      ;;
+    *NOINT*)
+      noint=1
+      echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"stuck"}},"parent_tool_use_id":null}'
+      ;;
+    *HANG*)
+      echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"working"}},"parent_tool_use_id":null}'
+      ;;
+    *DIE*)
+      echo "fatal oops" >&2
+      exit 3
+      ;;
+    *)
+      echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"m1"}},"parent_tool_use_id":null}'
+      echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}},"parent_tool_use_id":null}'
+      echo '{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Hi "}},"parent_tool_use_id":null}'
+      echo '{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"there"}},"parent_tool_use_id":null}'
+      echo '{"type":"assistant","message":{"id":"m1","content":[{"type":"thinking","thinking":"plan"},{"type":"text","text":"Hi there"},{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"ls"}}]},"parent_tool_use_id":null}'
+      echo '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"file.txt","is_error":false}]},"parent_tool_use_id":null}'
+      echo 'garbage line that is not json'
+      echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Hi there\",\"session_id\":\"$SID\",\"usage\":{\"input_tokens\":3,\"cache_read_input_tokens\":4,\"output_tokens\":5}}"
+      ;;
+  esac
+done
+"#;
+
+struct Env {
+    _dir: tempfile::TempDir,
+    bin: PathBuf,
+    work: PathBuf,
+}
+
+fn setup() -> Env {
+    // Sandboxed sessions compute the default socket / auth paths: keep them in a temp dir.
+    static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let h = tempfile::tempdir().unwrap();
+        // SAFETY: set once, before any session starts.
+        unsafe { std::env::set_var("MLC_HOME", h.path()) };
+        h
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("claude");
+    std::fs::write(&bin, FAKE).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    Env { _dir: dir, bin, work }
+}
+
+fn cfg(work: &Path, resume: Option<&str>) -> AgentSessionConfig {
+    AgentSessionConfig {
+        model: "sonnet".into(),
+        cwd: work.to_path_buf(),
+        system_prompt_append: "You are agent X.".into(),
+        resume_session: resume.map(str::to_string),
+        agent_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+        daemon_socket: PathBuf::from("/tmp/mlcd-test.sock"),
+        mlc_binary: PathBuf::from("/usr/local/bin/mlc"),
+        reasoning_effort: Some("high".into()),
+    }
+}
+
+async fn collect(s: futures::stream::BoxStream<'static, LlmResult<AgentEvent>>) -> Vec<AgentEvent> {
+    tokio::time::timeout(Duration::from_secs(10), s.map(|e| e.unwrap()).collect::<Vec<_>>())
+        .await
+        .expect("turn timed out")
+}
+
+fn args(work: &Path) -> Vec<String> {
+    std::fs::read_to_string(work.join("args.txt")).unwrap().lines().map(str::to_string).collect()
+}
+
+fn arg_after(args: &[String], flag: &str) -> Option<String> {
+    args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1).cloned())
+}
+
+#[tokio::test]
+async fn full_turns_and_flags() {
+    let env = setup();
+    // Unconfined, so the MCP config points straight at the daemon socket.
+    let backend = ClaudeCodeBackend::with_binary(&env.bin).sandbox(false);
+    assert!(!backend.models().await.unwrap().is_empty());
+    let session = backend.start(cfg(&env.work, None)).await.unwrap();
+
+    let ev = collect(session.send("hello there".into()).await.unwrap()).await;
+    assert_eq!(ev, vec![
+        AgentEvent::SessionStarted { session_id: "sess-123".into() },
+        AgentEvent::ReasoningDelta { text: "plan".into() },
+        AgentEvent::TextDelta { text: "Hi ".into() },
+        AgentEvent::TextDelta { text: "there".into() },
+        AgentEvent::ToolCall { call_id: "tu1".into(), name: "Bash".into(), input: json!({"command":"ls"}) },
+        AgentEvent::ToolResult { call_id: "tu1".into(), output: "file.txt".into(), is_error: false },
+        AgentEvent::Usage(Usage { input_tokens: 7, output_tokens: 5, cached_tokens: 4 }),
+        AgentEvent::TurnDone { error: None },
+    ]);
+
+    // Second turn on the same process: no repeated SessionStarted.
+    let ev = collect(session.send("again".into()).await.unwrap()).await;
+    assert_eq!(ev.first(), Some(&AgentEvent::ReasoningDelta { text: "plan".into() }));
+    assert_eq!(ev.last(), Some(&AgentEvent::TurnDone { error: None }));
+
+    let a = args(&env.work);
+    assert_eq!(a[0], "-p");
+    assert_eq!(arg_after(&a, "--input-format").as_deref(), Some("stream-json"));
+    assert_eq!(arg_after(&a, "--output-format").as_deref(), Some("stream-json"));
+    assert!(a.contains(&"--verbose".to_string()));
+    assert!(a.contains(&"--include-partial-messages".to_string()));
+    assert_eq!(arg_after(&a, "--model").as_deref(), Some("sonnet"));
+    assert_eq!(arg_after(&a, "--append-system-prompt").as_deref(), Some("You are agent X."));
+    assert_eq!(arg_after(&a, "--effort").as_deref(), Some("high"));
+    assert_eq!(arg_after(&a, "--permission-prompt-tool").as_deref(), Some("mcp__malachite__authorize"));
+    assert!(!a.iter().any(|x| x.contains("dangerously")));
+    // Workspace settings / .mcp.json are ignored, hooks are off.
+    assert_eq!(arg_after(&a, "--setting-sources").as_deref(), Some("user"));
+    assert!(a.contains(&"--strict-mcp-config".to_string()));
+    assert_eq!(arg_after(&a, "--permission-mode").as_deref(), Some("default"));
+    let settings: serde_json::Value = serde_json::from_str(&arg_after(&a, "--settings").unwrap()).unwrap();
+    assert_eq!(settings["disableAllHooks"], true);
+    assert_eq!(settings["permissions"]["disableBypassPermissionsMode"], "disable");
+    assert!(!a.contains(&"--resume".to_string()));
+    let mcp: serde_json::Value = serde_json::from_str(&arg_after(&a, "--mcp-config").unwrap()).unwrap();
+    assert_eq!(mcp["mcpServers"]["malachite"]["command"], "/usr/local/bin/mlc");
+    assert_eq!(
+        mcp["mcpServers"]["malachite"]["args"],
+        json!(["mcp", "--agent", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--socket", "/tmp/mlcd-test.sock"])
+    );
+
+    let stdin = std::fs::read_to_string(env.work.join("stdin.txt")).unwrap();
+    let first: serde_json::Value = serde_json::from_str(stdin.lines().next().unwrap()).unwrap();
+    assert_eq!(first["type"], "user");
+    assert_eq!(first["message"]["role"], "user");
+    assert_eq!(first["message"]["content"][0], json!({"type":"text","text":"hello there"}));
+
+    session.shutdown().await.unwrap();
+    assert!(session.send("after shutdown".into()).await.is_err());
+}
+
+#[tokio::test]
+async fn interrupt_via_control_request() {
+    let env = setup();
+    let backend = ClaudeCodeBackend::with_binary(&env.bin);
+    let session = backend.start_session(cfg(&env.work, None)).await.unwrap();
+    let mut s = session.send("please HANG".into()).await.unwrap();
+    assert_eq!(s.next().await.unwrap().unwrap(), AgentEvent::SessionStarted { session_id: "sess-123".into() });
+    assert_eq!(s.next().await.unwrap().unwrap(), AgentEvent::TextDelta { text: "working".into() });
+    assert!(session.is_busy());
+    // A second turn while one is running is refused.
+    assert!(session.send("x".into()).await.is_err());
+    session.interrupt().await.unwrap();
+    let rest = collect(s).await;
+    assert_eq!(rest, vec![AgentEvent::TurnDone { error: Some("interrupted".into()) }]);
+    let stdin = std::fs::read_to_string(env.work.join("stdin.txt")).unwrap();
+    assert!(stdin.lines().any(|l| l.contains(r#""subtype":"interrupt""#)));
+    // Same process keeps working.
+    let pid = session.pid().await;
+    let ev = collect(session.send("next".into()).await.unwrap()).await;
+    assert_eq!(ev.last(), Some(&AgentEvent::TurnDone { error: None }));
+    assert_eq!(session.pid().await, pid);
+    session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn interrupt_escalates_to_sigint_and_resumes() {
+    let env = setup();
+    let backend = ClaudeCodeBackend::with_binary(&env.bin).interrupt_grace(Duration::from_millis(200));
+    let session = backend.start_session(cfg(&env.work, None)).await.unwrap();
+    let mut s = session.send("NOINT please".into()).await.unwrap();
+    s.next().await.unwrap().unwrap(); // SessionStarted
+    assert_eq!(s.next().await.unwrap().unwrap(), AgentEvent::TextDelta { text: "stuck".into() });
+    session.interrupt().await.unwrap();
+    let rest = collect(s).await;
+    assert_eq!(rest, vec![AgentEvent::TurnDone { error: Some("interrupted".into()) }]);
+    assert_eq!(session.session_id().as_deref(), Some("sess-123"));
+
+    // The process died; the next turn respawns it with --resume.
+    let ev = collect(session.send("hello".into()).await.unwrap()).await;
+    assert_eq!(ev.last(), Some(&AgentEvent::TurnDone { error: None }));
+    assert!(!ev.iter().any(|e| matches!(e, AgentEvent::SessionStarted { .. })), "same session id is not re-announced");
+    assert_eq!(arg_after(&args(&env.work), "--resume").as_deref(), Some("sess-123"));
+    session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn process_death_reports_error_with_stderr() {
+    let env = setup();
+    let backend = ClaudeCodeBackend::with_binary(&env.bin);
+    let session = backend.start_session(cfg(&env.work, None)).await.unwrap();
+    let ev = collect(session.send("DIE now".into()).await.unwrap()).await;
+    let Some(AgentEvent::TurnDone { error: Some(err) }) = ev.last() else { panic!("{ev:?}") };
+    assert!(err.contains("claude exited"), "{err}");
+    assert!(err.contains("fatal oops"), "{err}");
+    assert_eq!(session.pid().await, None);
+}
+
+#[tokio::test]
+async fn resume_from_config() {
+    let env = setup();
+    let backend = ClaudeCodeBackend::with_binary(&env.bin);
+    let session = backend.start(cfg(&env.work, Some("old-session-1"))).await.unwrap();
+    let ev = collect(session.send("hi".into()).await.unwrap()).await;
+    assert_eq!(ev[0], AgentEvent::SessionStarted { session_id: "old-session-1".into() });
+    assert_eq!(arg_after(&args(&env.work), "--resume").as_deref(), Some("old-session-1"));
+    session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_binary_and_workdir() {
+    let env = setup();
+    let backend = ClaudeCodeBackend::with_binary(env.work.join("nope"));
+    assert!(backend.start(cfg(&env.work, None)).await.is_err());
+    let backend = ClaudeCodeBackend::with_binary(&env.bin);
+    assert!(backend.start(cfg(&env.work.join("missing"), None)).await.is_err());
+}

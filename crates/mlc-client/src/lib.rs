@@ -1,0 +1,225 @@
+//! # mlc-client
+//!
+//! ```no_run
+//! # async fn demo() -> Result<(), mlc_client::ClientError> {
+//! use mlc_protocol::*;
+//! let client = mlc_client::Client::connect_default("mlc-cli").await?;
+//! let mut events = client.events();               // broadcast receiver
+//! client.call(Request::Subscribe { category: None }).await?;
+//! if let Response::Categories(cats) = client.call(Request::ListCategories).await? { /* … */ }
+//! # Ok(()) }
+//! ```
+//!
+//! A `Client` is cheap to clone. Requests are multiplexed over one
+//! connection; responses are matched by id; events fan out through a
+//! `tokio::sync::broadcast` channel (slow receivers get `Lagged`).
+//!
+//! Must be used from inside a Tokio runtime. GPUI code should own a
+//! dedicated Tokio runtime thread and bridge with channels (see mlc-ui-state).
+
+use mlc_protocol::wire::{self, WireError};
+use mlc_protocol::*;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::net::UnixStream;
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error("cannot connect to mlcd at {path}: {source} (is the daemon running? try `mlc daemon`)")]
+    Connect { path: PathBuf, source: std::io::Error },
+    #[error("wire: {0}")]
+    Wire(#[from] WireError),
+    #[error(transparent)]
+    Rpc(#[from] RpcError),
+    #[error("connection closed")]
+    Closed,
+    #[error("protocol version mismatch: daemon {daemon}, client {client}")]
+    Version { daemon: u32, client: u32 },
+    #[error("unexpected response: {0:?}")]
+    Unexpected(Box<Response>),
+}
+
+pub type Result<T> = std::result::Result<T, ClientError>;
+
+type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<std::result::Result<Response, RpcError>>>>>;
+
+#[derive(Clone)]
+pub struct Client {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    next_id: AtomicU64,
+    pending: Pending,
+    out: mpsc::UnboundedSender<ClientFrame>,
+    events: broadcast::Sender<Event>,
+    /// Set (while holding the `pending` lock) once the reader task has ended:
+    /// nothing can answer requests any more.
+    closed: watch::Sender<bool>,
+}
+
+impl Client {
+    /// Connect to the default socket ([`mlc_protocol::paths::socket_path`]).
+    pub async fn connect_default(client_name: &str) -> Result<Client> {
+        Self::connect(&mlc_protocol::paths::socket_path(), client_name).await
+    }
+
+    /// Connect and perform the `Hello` handshake.
+    pub async fn connect(path: &Path, client_name: &str) -> Result<Client> {
+        let stream = UnixStream::connect(path)
+            .await
+            .map_err(|source| ClientError::Connect { path: path.to_path_buf(), source })?;
+        Self::from_stream(stream, client_name).await
+    }
+
+    pub async fn from_stream(stream: UnixStream, client_name: &str) -> Result<Client> {
+        let (mut rd, mut wr) = stream.into_split();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ClientFrame>();
+        let (ev_tx, _) = broadcast::channel(4096);
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let (closed_tx, _) = watch::channel(false);
+
+        // writer task
+        tokio::spawn(async move {
+            while let Some(frame) = out_rx.recv().await {
+                if let Err(e) = wire::write_frame(&mut wr, &frame).await {
+                    tracing::warn!("mlc-client write failed: {e}");
+                    break;
+                }
+            }
+        });
+
+        // reader task
+        let pending_r = pending.clone();
+        let ev_tx_r = ev_tx.clone();
+        let closed_r = closed_tx.clone();
+        tokio::spawn(async move {
+            loop {
+                match wire::read_frame::<_, ServerFrame>(&mut rd).await {
+                    Ok(Some(ServerFrame::Response { id, result })) => {
+                        if let Some(tx) = pending_r.lock().remove(&id) {
+                            let _ = tx.send(result);
+                        }
+                    }
+                    Ok(Some(ServerFrame::Event { event })) => {
+                        let _ = ev_tx_r.send(event);
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        tracing::warn!("mlc-client read failed: {e}");
+                        break;
+                    }
+                }
+            }
+            // Fail every outstanding request, and (under the same lock) refuse
+            // new ones so none can be left waiting forever.
+            let mut pending = pending_r.lock();
+            closed_r.send_replace(true);
+            pending.clear();
+        });
+
+        let client = Client {
+            inner: Arc::new(Inner { next_id: AtomicU64::new(1), pending, out: out_tx, events: ev_tx, closed: closed_tx }),
+        };
+        match client.call(Request::Hello { protocol_version: PROTOCOL_VERSION, client: client_name.to_string() }).await? {
+            Response::Hello { protocol_version, .. } if protocol_version == PROTOCOL_VERSION => Ok(client),
+            Response::Hello { protocol_version, .. } => Err(ClientError::Version { daemon: protocol_version, client: PROTOCOL_VERSION }),
+            other => Err(ClientError::Unexpected(Box::new(other))),
+        }
+    }
+
+    /// Send a request and await its response.
+    pub async fn call(&self, request: Request) -> Result<Response> {
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut pending = self.inner.pending.lock();
+            if *self.inner.closed.borrow() {
+                return Err(ClientError::Closed);
+            }
+            pending.insert(id, tx);
+        }
+        if self.inner.out.send(ClientFrame { id, request }).is_err() {
+            self.inner.pending.lock().remove(&id);
+            return Err(ClientError::Closed);
+        }
+        match rx.await {
+            Ok(Ok(resp)) => Ok(resp),
+            Ok(Err(e)) => Err(ClientError::Rpc(e)),
+            Err(_) => Err(ClientError::Closed),
+        }
+    }
+
+    /// Like [`call`](Self::call) but maps `Response::Ok` → `()` and errors on anything else.
+    pub async fn call_ok(&self, request: Request) -> Result<()> {
+        match self.call(request).await? {
+            Response::Ok => Ok(()),
+            other => Err(ClientError::Unexpected(Box::new(other))),
+        }
+    }
+
+    /// New receiver for server-pushed events (only those of subscribed categories).
+    pub fn events(&self) -> broadcast::Receiver<Event> {
+        self.inner.events.subscribe()
+    }
+
+    /// True while the connection is usable (reader and writer both alive).
+    pub fn is_connected(&self) -> bool {
+        !self.inner.out.is_closed() && !*self.inner.closed.borrow()
+    }
+
+    /// Resolves once the connection is gone (the daemon closed it or a read
+    /// failed). After that every [`call`](Self::call) fails with
+    /// [`ClientError::Closed`].
+    pub async fn closed(&self) {
+        let mut rx = self.inner.closed.subscribe();
+        let _ = rx.wait_for(|c| *c).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Fake daemon: answers `Hello`, then `answer` more requests, then hangs up.
+    async fn fake_daemon(stream: UnixStream, answer: usize) {
+        let (mut rd, mut wr) = stream.into_split();
+        for _ in 0..=answer {
+            let Ok(Some(frame)) = wire::read_frame::<_, ClientFrame>(&mut rd).await else { return };
+            let result = match frame.request {
+                Request::Hello { .. } => Ok(Response::Hello { protocol_version: PROTOCOL_VERSION, daemon_version: "test".into() }),
+                _ => Ok(Response::Ok),
+            };
+            wire::write_frame(&mut wr, &ServerFrame::Response { id: frame.id, result }).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn requests_fail_fast_once_the_daemon_hangs_up() {
+        let (a, b) = UnixStream::pair().unwrap();
+        let server = tokio::spawn(fake_daemon(b, 1));
+        let client = Client::from_stream(a, "test").await.unwrap();
+        assert!(client.is_connected());
+        client.call_ok(Request::ListCategories).await.unwrap();
+        server.await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), client.closed()).await.expect("closed() resolves");
+        assert!(!client.is_connected());
+        let r = tokio::time::timeout(Duration::from_secs(5), client.call(Request::ListCategories)).await;
+        assert!(matches!(r, Ok(Err(ClientError::Closed))), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn rpc_error_display_is_not_repeated_by_source() {
+        let e = ClientError::Rpc(RpcError::bad_request("nope"));
+        let shown = e.to_string();
+        assert!(shown.contains("nope"));
+        // `transparent`: the inner error is not reported again as a source.
+        assert!(std::error::Error::source(&e).is_none());
+    }
+}

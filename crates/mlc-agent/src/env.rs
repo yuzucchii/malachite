@@ -1,0 +1,482 @@
+//! [`AgentEnv`]: everything an agent needs from the outside world.
+//!
+//! `mlc-agent` never talks to the store, the policy engine, the VCS or the
+//! index directly. The daemon implements this trait and wires those crates in.
+//! The trait is object safe; agents hold an `Arc<dyn AgentEnv>`.
+
+use anyhow::Result;
+use mlc_protocol::{
+    AgentId, AgentInfo, CategoryId, Channel, ChangesetInfo, Event, FileChange, ForumThread, GrepHit, Message,
+    PermissionMode, PermissionRequest, PermissionResolution, PermissionSubject, PolicyDecision, Room, SymbolHit,
+};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Identity and situation of one agent, passed to every [`AgentEnv`] call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentCtx {
+    pub agent: AgentId,
+    pub name: String,
+    pub category: CategoryId,
+    /// The agent's own room.
+    pub room: Room,
+    /// The agent's VCS branch.
+    pub branch: String,
+    /// Materialized working copy of the branch. All relative tool paths resolve here.
+    pub workdir: PathBuf,
+    /// Current permission mode (changes with `SetMode`).
+    pub mode: PermissionMode,
+}
+
+impl AgentCtx {
+    pub fn from_info(info: &AgentInfo) -> Self {
+        Self {
+            agent: info.id,
+            name: info.spec.name.clone(),
+            category: info.category,
+            room: info.room,
+            branch: info.branch.clone(),
+            workdir: info.workdir.clone(),
+            mode: info.spec.permission_mode,
+        }
+    }
+}
+
+/// A shell command to run (already approved by policy / the human).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExecRequest {
+    pub command: String,
+    /// Directory to run in (inside the workdir).
+    pub cwd: PathBuf,
+    pub timeout: Duration,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ExecOutput {
+    /// Process exit code; `-1` when killed / unknown.
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+    /// Output was cut (the tail is kept).
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+/// A channel of the agent's category plus, for forums, its threads.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChannelListing {
+    pub channel: Channel,
+    /// Forum posts (empty for text channels).
+    pub threads: Vec<ForumThread>,
+}
+
+/// Capabilities the daemon provides to agents.
+///
+/// Conventions:
+/// * Every method is scoped to `ctx.category`; implementations must never let
+///   an agent read or post outside its own category.
+/// * Paths given to `fs_*` and `check_write` are absolute (already resolved
+///   against `ctx.workdir` by the agent). VCS paths are workdir-relative with `/`.
+/// * Methods with default bodies have a sensible local implementation; the
+///   daemon may override them.
+#[async_trait::async_trait]
+pub trait AgentEnv: Send + Sync + 'static {
+    // ── events & persistence ──
+
+    /// Publish an event on the daemon bus. The daemon persists messages from
+    /// these events: insert on `MessageCreated`, apply `MessageDelta`s, upsert
+    /// on `MessageFinished`. Agents also emit `AgentUpserted` on state changes
+    /// and `Committed` after each successful commit.
+    fn emit(&self, event: Event);
+
+    /// Newest-last history of a room of `ctx.category` (at most `limit` messages).
+    async fn history(&self, ctx: &AgentCtx, room: Room, limit: u32) -> Result<Vec<Message>>;
+
+    /// Remember the external backend session id (Claude Code) so it can resume.
+    async fn save_backend_session(&self, _ctx: &AgentCtx, _session: &str) -> Result<()> { Ok(()) }
+
+    /// Previously saved backend session id, if any.
+    async fn load_backend_session(&self, _ctx: &AgentCtx) -> Result<Option<String>> { Ok(None) }
+
+    // ── files (local defaults) ──
+
+    async fn fs_read(&self, _ctx: &AgentCtx, path: &Path) -> Result<Vec<u8>> { fs::read(path).await }
+    async fn fs_write(&self, _ctx: &AgentCtx, path: &Path, data: &[u8]) -> Result<()> { fs::write(path, data).await }
+    async fn fs_list(&self, _ctx: &AgentCtx, path: &Path) -> Result<Vec<DirEntry>> { fs::list(path).await }
+
+    // ── policy & permissions ──
+
+    /// Evaluate a shell command line for this agent (mode, approvals, hard locks).
+    async fn check_command(&self, ctx: &AgentCtx, command: &str) -> PolicyDecision;
+
+    /// Evaluate a shell command line that runs in `cwd` (relative paths in it
+    /// resolve there, not in the workdir). Default: [`Self::check_command`]
+    /// when `cwd` is the workdir; anything else is only allowed if the command
+    /// is also fine from the workdir *and* `cwd` resolves inside it.
+    async fn check_command_in(&self, ctx: &AgentCtx, cwd: &Path, command: &str) -> PolicyDecision {
+        let decision = self.check_command(ctx, command).await;
+        if fs::real_path(cwd) == fs::real_path(&ctx.workdir) || !matches!(decision, PolicyDecision::Allow) {
+            return decision;
+        }
+        if fs::real_path(cwd).starts_with(fs::real_path(&ctx.workdir)) {
+            decision
+        } else {
+            PolicyDecision::Ask {
+                reason: format!("runs in {}, outside the workspace", cwd.display()),
+                signature: format!("cd {} && {command}", cwd.display()),
+            }
+        }
+    }
+
+    /// Evaluate a file write at an absolute path. Default: inside the workdir
+    /// is allowed, anything else asks.
+    async fn check_write(&self, ctx: &AgentCtx, path: &Path) -> PolicyDecision {
+        // Compare resolved paths: a symlink in the workdir must not grant
+        // writes outside it.
+        let real = fs::real_path(path);
+        if real.starts_with(fs::real_path(&ctx.workdir)) {
+            PolicyDecision::Allow
+        } else {
+            PolicyDecision::Ask {
+                reason: "write outside the agent workspace".into(),
+                signature: format!("write {}", real.display()),
+            }
+        }
+    }
+
+    /// Raise a permission request and wait for the human. The daemon persists
+    /// it, emits `PermissionRequested`, records approvals for the chosen scope,
+    /// emits `PermissionResolved` and returns the resolution. The future may be
+    /// dropped if the agent's turn is cancelled; the daemon should then treat
+    /// the request as denied/expired.
+    async fn request_permission(&self, request: PermissionRequest) -> PermissionResolution;
+
+    /// Run an (already authorized) shell command through the sandbox.
+    async fn exec(&self, ctx: &AgentCtx, req: ExecRequest) -> Result<ExecOutput>;
+
+    // ── code index (of the category) ──
+
+    async fn search_symbols(&self, ctx: &AgentCtx, query: &str, limit: u32) -> Result<Vec<SymbolHit>>;
+    async fn grep(&self, ctx: &AgentCtx, pattern: &str, limit: u32) -> Result<Vec<GrepHit>>;
+    /// Token-budgeted project outline. Returns `(text, tokens)`.
+    async fn repo_map(&self, ctx: &AgentCtx, budget_tokens: u32, focus: Option<&str>) -> Result<(String, u32)>;
+    /// Symbols of one file (path relative to the project root).
+    async fn outline(&self, ctx: &AgentCtx, path: &str) -> Result<Vec<SymbolHit>>;
+
+    // ── collaboration (within ctx.category only) ──
+
+    async fn list_channels(&self, ctx: &AgentCtx) -> Result<Vec<ChannelListing>>;
+    /// Agents of the category (to show who lives where). Default: none.
+    async fn list_agents(&self, _ctx: &AgentCtx) -> Result<Vec<AgentInfo>> { Ok(vec![]) }
+    /// Post a complete message authored by `Author::Agent(ctx.agent)` into a
+    /// room of the category. The daemon persists and broadcasts it and decides
+    /// whether an agent living in that room receives it.
+    async fn post_message(&self, ctx: &AgentCtx, room: Room, text: &str) -> Result<Message>;
+
+    // ── VCS (the agent's branch / working copy) ──
+
+    /// Uncommitted changes of the working copy (`diff` may be `None`).
+    async fn vcs_status(&self, ctx: &AgentCtx) -> Result<Vec<FileChange>>;
+    /// Uncommitted changes with unified diffs, optionally for one path.
+    async fn vcs_diff(&self, ctx: &AgentCtx, path: Option<&str>) -> Result<Vec<FileChange>>;
+    /// Commit the working copy to `ctx.branch`. `Ok(None)` when nothing changed.
+    /// Must not emit `Event::Committed` itself (the agent does).
+    async fn commit(&self, ctx: &AgentCtx, message: &str) -> Result<Option<ChangesetInfo>>;
+    /// Delete a file through the VCS (undoable). Path is workdir-relative.
+    async fn delete_file(&self, ctx: &AgentCtx, path: &str) -> Result<()>;
+
+    // ── external agents (Claude Code) ──
+
+    /// Daemon socket passed to the MCP bridge.
+    fn daemon_socket(&self) -> PathBuf { mlc_protocol::paths::socket_path() }
+    /// Absolute path of the `mlc` binary providing `mlc mcp`.
+    fn mlc_binary(&self) -> PathBuf {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("mlc")))
+            .unwrap_or_else(|| PathBuf::from("mlc"))
+    }
+}
+
+/// Helper used by tools: a permission subject + policy answer → request.
+pub(crate) fn new_permission_request(
+    ctx: &AgentCtx,
+    subject: PermissionSubject,
+    reason: String,
+    signature: String,
+) -> PermissionRequest {
+    PermissionRequest {
+        id: mlc_protocol::PermissionId::new(),
+        agent: ctx.agent,
+        category: ctx.category,
+        subject,
+        reason,
+        signature,
+        resolution: PermissionResolution::Pending,
+        created_ms: mlc_protocol::now_ms(),
+    }
+}
+
+/// Local filesystem helpers backing the default `fs_*` methods.
+///
+/// Every helper resolves symlinks first ([`real_path`]) and opens the final,
+/// resolved path with `O_NOFOLLOW`, so the file that is checked is the file
+/// that is touched: a symlink planted in the workdir cannot redirect a read
+/// or write to somewhere the caller did not authorize.
+pub mod fs {
+    use super::DirEntry;
+    use anyhow::{Context, Result, bail};
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::path::{Component, Path, PathBuf};
+
+    /// Maximum number of symlinks followed while resolving one path.
+    const MAX_SYMLINK_HOPS: u32 = 40;
+
+    /// Like `realpath(3)`, but the path does not have to exist: every existing
+    /// prefix has its symlinks resolved, `.`/`..` are applied to the resolved
+    /// path, and the missing tail is appended as-is. Relative paths are taken
+    /// relative to the current directory. A symlink loop leaves the rest of
+    /// the path unresolved.
+    pub fn real_path(path: &Path) -> PathBuf {
+        let start = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")).join(path)
+        };
+        let mut queue: VecDeque<OsString> = VecDeque::new();
+        let mut out = PathBuf::from("/");
+        push_components(&mut queue, &start, false);
+        let mut hops = 0u32;
+        let mut exists = true;
+        while let Some(c) = queue.pop_front() {
+            if c == "." {
+                continue;
+            }
+            if c == ".." {
+                out.pop();
+                continue;
+            }
+            let cand = out.join(&c);
+            if exists {
+                match std::fs::symlink_metadata(&cand) {
+                    Ok(m) if m.file_type().is_symlink() && hops < MAX_SYMLINK_HOPS => {
+                        hops += 1;
+                        if let Ok(target) = std::fs::read_link(&cand) {
+                            if target.is_absolute() {
+                                out = PathBuf::from("/");
+                            }
+                            push_components(&mut queue, &target, true);
+                            continue;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => exists = false,
+                }
+            }
+            out = cand;
+        }
+        out
+    }
+
+    fn push_components(queue: &mut VecDeque<OsString>, p: &Path, front: bool) {
+        let parts: Vec<OsString> = p
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(n) => Some(n.to_os_string()),
+                Component::ParentDir => Some(OsString::from("..")),
+                Component::CurDir => Some(OsString::from(".")),
+                Component::RootDir | Component::Prefix(_) => None,
+            })
+            .collect();
+        if front {
+            for part in parts.into_iter().rev() {
+                queue.push_front(part);
+            }
+        } else {
+            queue.extend(parts);
+        }
+    }
+
+    #[cfg(unix)]
+    fn nofollow(o: &mut std::fs::OpenOptions) {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(not(unix))]
+    fn nofollow(_: &mut std::fs::OpenOptions) {}
+
+    /// Read the file `path` resolves to.
+    pub async fn read(path: &Path) -> Result<Vec<u8>> {
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            use std::io::Read;
+            let real = real_path(&path);
+            let mut o = std::fs::OpenOptions::new();
+            o.read(true);
+            nofollow(&mut o);
+            let mut f = o.open(&real).with_context(|| format!("read {}", path.display()))?;
+            if f.metadata()?.is_dir() {
+                bail!("read {}: is a directory", path.display());
+            }
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf).with_context(|| format!("read {}", path.display()))?;
+            Ok(buf)
+        })
+        .await?
+    }
+
+    /// Write (create or truncate) the file `path` resolves to, creating parent
+    /// dirs first. Fails instead of following a symlink swapped in between
+    /// resolution and open.
+    pub async fn write(path: &Path, data: &[u8]) -> Result<()> {
+        let path = path.to_path_buf();
+        let data = data.to_vec();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            use std::io::Write;
+            let real = real_path(&path);
+            if let Some(parent) = real.parent() {
+                std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+            }
+            if real_path(&path) != real {
+                bail!("write {}: the path changed while it was being written (symlink race)", path.display());
+            }
+            let mut o = std::fs::OpenOptions::new();
+            o.write(true).create(true).truncate(true);
+            nofollow(&mut o);
+            let mut f = o.open(&real).with_context(|| format!("write {}", path.display()))?;
+            f.write_all(&data).with_context(|| format!("write {}", path.display()))?;
+            Ok(())
+        })
+        .await?
+    }
+
+    /// Sorted entries of the directory `path` resolves to (directories first).
+    pub async fn list(path: &Path) -> Result<Vec<DirEntry>> {
+        let real = real_path(path);
+        let mut rd = tokio::fs::read_dir(&real).await.with_context(|| format!("list {}", path.display()))?;
+        let mut out = Vec::new();
+        while let Some(e) = rd.next_entry().await? {
+            let meta = match e.metadata().await {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            out.push(DirEntry { name: e.file_name().to_string_lossy().into_owned(), is_dir: meta.is_dir(), size: meta.len() });
+        }
+        out.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn local_fs_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("a/b/c.txt");
+        super::fs::write(&f, b"hi").await.unwrap();
+        assert_eq!(super::fs::read(&f).await.unwrap(), b"hi");
+        super::fs::write(&dir.path().join("z.txt"), b"z").await.unwrap();
+        let entries = super::fs::list(dir.path()).await.unwrap();
+        let names: Vec<_> = entries.iter().map(|e| (e.name.as_str(), e.is_dir)).collect();
+        assert_eq!(names, [("a", true), ("z.txt", false)]);
+        assert!(super::fs::read(&dir.path().join("missing")).await.is_err());
+    }
+
+    #[test]
+    fn real_path_resolves_symlinks_in_existing_prefixes() {
+        use super::fs::real_path;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(base.join("outside/sub")).unwrap();
+        std::fs::create_dir_all(base.join("work")).unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), base.join("work/k")).unwrap();
+        std::os::unix::fs::symlink("../outside/sub/new.txt", base.join("work/dangling")).unwrap();
+        // existing dir link + missing tail
+        assert_eq!(real_path(&base.join("work/k/sub/x.txt")), base.join("outside/sub/x.txt"));
+        // dangling link resolves to its (missing) target
+        assert_eq!(real_path(&base.join("work/dangling")), base.join("outside/sub/new.txt"));
+        // `..` after a link applies to the resolved path
+        assert_eq!(real_path(&base.join("work/k/sub/../y")), base.join("outside/y"));
+        // a non-canonical prefix (e.g. /var → /private/var on macOS) is resolved
+        assert_eq!(real_path(dir.path()), base);
+        // loops terminate
+        std::os::unix::fs::symlink(base.join("work/loop"), base.join("work/loop")).unwrap();
+        let _ = real_path(&base.join("work/loop/x"));
+    }
+
+    #[tokio::test]
+    async fn default_check_write_and_fs_follow_resolved_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let work = base.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(base.join("outside.txt"), "original").unwrap();
+        std::os::unix::fs::symlink(base.join("outside.txt"), work.join("w")).unwrap();
+        std::fs::write(work.join("real.txt"), "r").unwrap();
+        std::os::unix::fs::symlink(work.join("real.txt"), work.join("inner")).unwrap();
+
+        struct Nop;
+        #[async_trait::async_trait]
+        impl super::AgentEnv for Nop {
+            fn emit(&self, _: mlc_protocol::Event) {}
+            async fn history(&self, _: &super::AgentCtx, _: mlc_protocol::Room, _: u32) -> anyhow::Result<Vec<mlc_protocol::Message>> { Ok(vec![]) }
+            async fn check_command(&self, _: &super::AgentCtx, _: &str) -> mlc_protocol::PolicyDecision { mlc_protocol::PolicyDecision::Allow }
+            async fn request_permission(&self, _: mlc_protocol::PermissionRequest) -> mlc_protocol::PermissionResolution {
+                mlc_protocol::PermissionResolution::Denied { reason: None }
+            }
+            async fn exec(&self, _: &super::AgentCtx, _: super::ExecRequest) -> anyhow::Result<super::ExecOutput> { unreachable!() }
+            async fn search_symbols(&self, _: &super::AgentCtx, _: &str, _: u32) -> anyhow::Result<Vec<mlc_protocol::SymbolHit>> { Ok(vec![]) }
+            async fn grep(&self, _: &super::AgentCtx, _: &str, _: u32) -> anyhow::Result<Vec<mlc_protocol::GrepHit>> { Ok(vec![]) }
+            async fn repo_map(&self, _: &super::AgentCtx, _: u32, _: Option<&str>) -> anyhow::Result<(String, u32)> { Ok((String::new(), 0)) }
+            async fn outline(&self, _: &super::AgentCtx, _: &str) -> anyhow::Result<Vec<mlc_protocol::SymbolHit>> { Ok(vec![]) }
+            async fn list_channels(&self, _: &super::AgentCtx) -> anyhow::Result<Vec<super::ChannelListing>> { Ok(vec![]) }
+            async fn post_message(&self, _: &super::AgentCtx, _: mlc_protocol::Room, _: &str) -> anyhow::Result<mlc_protocol::Message> { unreachable!() }
+            async fn vcs_status(&self, _: &super::AgentCtx) -> anyhow::Result<Vec<mlc_protocol::FileChange>> { Ok(vec![]) }
+            async fn vcs_diff(&self, _: &super::AgentCtx, _: Option<&str>) -> anyhow::Result<Vec<mlc_protocol::FileChange>> { Ok(vec![]) }
+            async fn commit(&self, _: &super::AgentCtx, _: &str) -> anyhow::Result<Option<mlc_protocol::ChangesetInfo>> { Ok(None) }
+            async fn delete_file(&self, _: &super::AgentCtx, _: &str) -> anyhow::Result<()> { Ok(()) }
+        }
+        let ctx = super::AgentCtx {
+            agent: mlc_protocol::AgentId::new(),
+            name: "a".into(),
+            category: mlc_protocol::CategoryId::new(),
+            room: mlc_protocol::Room::channel(mlc_protocol::ChannelId::new()),
+            branch: "agent/a".into(),
+            workdir: work.clone(),
+            mode: mlc_protocol::PermissionMode::WorkspaceWrite,
+        };
+        use super::AgentEnv;
+        // the link leaves the workdir: asks, and names the real target
+        match Nop.check_write(&ctx, &work.join("w")).await {
+            mlc_protocol::PolicyDecision::Ask { signature, .. } => assert!(signature.ends_with("outside.txt"), "{signature}"),
+            d => panic!("expected Ask, got {d:?}"),
+        }
+        assert_eq!(Nop.check_write(&ctx, &work.join("inner")).await, mlc_protocol::PolicyDecision::Allow);
+        assert_eq!(Nop.check_write(&ctx, &work.join("new/file.rs")).await, mlc_protocol::PolicyDecision::Allow);
+        // writes through an in-workdir link update the target, keeping the link
+        super::fs::write(&work.join("inner"), b"updated").await.unwrap();
+        assert_eq!(std::fs::read_to_string(work.join("real.txt")).unwrap(), "updated");
+        assert!(std::fs::symlink_metadata(work.join("inner")).unwrap().file_type().is_symlink());
+        assert_eq!(super::fs::read(&work.join("inner")).await.unwrap(), b"updated");
+
+        // bash `cwd`: judged where the command runs. A directory link out of
+        // the workdir is not the workdir.
+        std::fs::create_dir_all(base.join("elsewhere")).unwrap();
+        std::fs::create_dir_all(work.join("sub")).unwrap();
+        std::os::unix::fs::symlink(base.join("elsewhere"), work.join("away")).unwrap();
+        assert_eq!(Nop.check_command_in(&ctx, &work, "touch x").await, mlc_protocol::PolicyDecision::Allow);
+        assert_eq!(Nop.check_command_in(&ctx, &work.join("sub"), "touch x").await, mlc_protocol::PolicyDecision::Allow);
+        assert!(matches!(
+            Nop.check_command_in(&ctx, &work.join("away"), "touch x").await,
+            mlc_protocol::PolicyDecision::Ask { .. }
+        ));
+    }
+}

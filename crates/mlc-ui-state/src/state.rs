@@ -1,0 +1,734 @@
+//! [`StoreState`]: the gpui-free view-model and event reducer behind
+//! [`crate::AppStore`]. Everything here is plain data so it can be unit tested.
+
+use crate::source::ConnectionState;
+use mlc_protocol::*;
+use std::collections::{HashMap, HashSet};
+
+/// Default history page size.
+pub const HISTORY_PAGE: u32 = 50;
+/// Max commits kept per category from `Event::Committed`.
+const MAX_RECENT_COMMITS: usize = 200;
+/// Max events buffered per room while its first page is loading.
+const MAX_PENDING_PER_ROOM: usize = 4096;
+/// Page size used to refetch a single (stale) message.
+pub const REFRESH_PAGE: u32 = 8;
+
+/// Load state of a room's history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LoadState {
+    #[default]
+    NotLoaded,
+    Loading,
+    Loaded,
+}
+
+/// Messages of one room (lazily loaded, newest last).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RoomHistory {
+    pub messages: Vec<Message>,
+    pub load: LoadState,
+    /// More (older) messages exist on the server.
+    pub has_more: bool,
+    /// An older page is being fetched.
+    pub loading_older: bool,
+    /// Last load error, if any.
+    pub error: Option<String>,
+    /// Streaming messages whose content may have missed or duplicated deltas
+    /// (they came from a history snapshot that raced the live event stream).
+    /// They are refetched from the server once they finish.
+    stale: HashSet<MessageId>,
+    /// Deltas / finishes for messages not known yet, received while the first
+    /// page is `Loading`; replayed onto the snapshot by `finish_history_load`.
+    pending: Vec<(MessageId, PendingOp)>,
+}
+
+/// A buffered stream event (see [`RoomHistory::pending`]).
+#[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+enum PendingOp {
+    Delta(PartDelta),
+    Finished(MessageStatus),
+}
+
+impl RoomHistory {
+    /// Whether `id` may be inaccurate until it is refetched (see [`Followup::RefetchMessage`]).
+    pub fn is_stale(&self, id: MessageId) -> bool { self.stale.contains(&id) }
+
+    fn upsert(&mut self, msg: Message) {
+        match self.messages.iter_mut().rev().find(|m| m.id == msg.id) {
+            Some(m) => *m = msg,
+            None => {
+                // Keep chronological order (events are almost always newest).
+                let pos = self.messages.iter().rposition(|m| m.created_ms <= msg.created_ms).map_or(0, |p| p + 1);
+                self.messages.insert(pos, msg);
+            }
+        }
+    }
+
+    fn find_mut(&mut self, id: MessageId) -> Option<&mut Message> { self.messages.iter_mut().rev().find(|m| m.id == id) }
+}
+
+/// What the owner should do after applying an event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Followup {
+    None,
+    /// State may be stale (`Event::Lagged`, reconnect): refetch everything.
+    RefetchAll,
+    /// A message whose streamed content may be inaccurate has finished: fetch
+    /// the server's (authoritative) copy, see [`StoreState::refetch_cursor`] and
+    /// [`StoreState::apply_refreshed`].
+    RefetchMessage { room: Room, id: MessageId },
+}
+
+/// Plain view-model state. All mutation goes through methods so the reducer
+/// logic is testable without gpui.
+#[derive(Clone, Debug, Default)]
+pub struct StoreState {
+    pub connection: ConnectionState,
+    /// Sorted by (position, created).
+    pub categories: Vec<Category>,
+    /// Per category, sorted by (position, created).
+    pub channels: HashMap<CategoryId, Vec<Channel>>,
+    /// Per forum, most recently active first.
+    pub threads: HashMap<ChannelId, Vec<ForumThread>>,
+    pub rooms: HashMap<Room, RoomHistory>,
+    pub agents: HashMap<AgentId, AgentInfo>,
+    /// Pending permission requests.
+    pub permissions: HashMap<PermissionId, PermissionRequest>,
+    pub auth: Vec<AuthStatus>,
+    pub models: Vec<ModelInfo>,
+    pub index_stats: HashMap<CategoryId, IndexStats>,
+    /// Recent commits seen via events, newest first.
+    pub commits: HashMap<CategoryId, Vec<ChangesetInfo>>,
+    /// Unread message counts for rooms other than the selected one.
+    pub unread: HashMap<Room, u32>,
+    pub selected_room: Option<Room>,
+    pub selected_category: Option<CategoryId>,
+    /// Last error from an action, for a toast/status line.
+    pub last_error: Option<String>,
+    /// Bumped on every mutation; cheap change detection for views.
+    pub revision: u64,
+}
+
+impl StoreState {
+    pub fn new() -> Self { Self::default() }
+
+    fn touch(&mut self) { self.revision = self.revision.wrapping_add(1); }
+
+    // ───────────────────────────── connection ─────────────────────────────
+
+    /// Returns true when this is a transition *into* `Connected` (caller refetches).
+    pub fn set_connection(&mut self, state: ConnectionState) -> bool {
+        let became = state.is_connected() && !self.connection.is_connected();
+        self.connection = state;
+        self.touch();
+        became
+    }
+
+    // ───────────────────────────── bulk loads ─────────────────────────────
+
+    pub fn set_categories(&mut self, mut cats: Vec<Category>) {
+        cats.sort_by_key(|c| (c.position, c.created_ms));
+        let ids: Vec<CategoryId> = cats.iter().map(|c| c.id).collect();
+        self.categories = cats;
+        // Drop data of categories that no longer exist.
+        let gone: Vec<CategoryId> = self.channels.keys().filter(|c| !ids.contains(c)).copied().collect();
+        for id in gone {
+            self.remove_category_data(id);
+        }
+        if self.selected_category.is_none_or(|c| !ids.contains(&c)) {
+            self.selected_category = ids.first().copied();
+        }
+        self.touch();
+    }
+
+    pub fn set_channels(&mut self, category: CategoryId, mut chans: Vec<Channel>) {
+        sort_channels(&mut chans);
+        let keep: Vec<ChannelId> = chans.iter().map(|c| c.id).collect();
+        if let Some(old) = self.channels.get(&category) {
+            let removed: Vec<ChannelId> = old.iter().map(|c| c.id).filter(|id| !keep.contains(id)).collect();
+            for id in removed {
+                self.remove_channel_data(id);
+            }
+        }
+        self.channels.insert(category, chans);
+        self.touch();
+    }
+
+    pub fn set_threads(&mut self, forum: ChannelId, mut threads: Vec<ForumThread>) {
+        sort_threads(&mut threads);
+        self.threads.insert(forum, threads);
+        self.touch();
+    }
+
+    /// Replace all agents (or only those of `category` when given).
+    pub fn set_agents(&mut self, category: Option<CategoryId>, agents: Vec<AgentInfo>) {
+        match category {
+            Some(c) => self.agents.retain(|_, a| a.category != c),
+            None => self.agents.clear(),
+        }
+        self.agents.extend(agents.into_iter().map(|a| (a.id, a)));
+        self.touch();
+    }
+
+    /// Replace pending permissions (or only those of `category` when given).
+    pub fn set_permissions(&mut self, category: Option<CategoryId>, perms: Vec<PermissionRequest>) {
+        match category {
+            Some(c) => self.permissions.retain(|_, p| p.category != c),
+            None => self.permissions.clear(),
+        }
+        self.permissions
+            .extend(perms.into_iter().filter(|p| p.resolution == PermissionResolution::Pending).map(|p| (p.id, p)));
+        self.touch();
+    }
+
+    pub fn set_auth(&mut self, auth: Vec<AuthStatus>) {
+        self.auth = auth;
+        self.touch();
+    }
+
+    pub fn set_models(&mut self, models: Vec<ModelInfo>) {
+        self.models = models;
+        self.touch();
+    }
+
+    pub fn set_index_stats(&mut self, category: CategoryId, stats: IndexStats) {
+        self.index_stats.insert(category, stats);
+        self.touch();
+    }
+
+    // ───────────────────────────── upserts ─────────────────────────────
+
+    pub fn upsert_category(&mut self, cat: Category) {
+        match self.categories.iter_mut().find(|c| c.id == cat.id) {
+            Some(c) => *c = cat,
+            None => {
+                if self.selected_category.is_none() {
+                    self.selected_category = Some(cat.id);
+                }
+                self.channels.entry(cat.id).or_default();
+                self.categories.push(cat);
+            }
+        }
+        self.categories.sort_by_key(|c| (c.position, c.created_ms));
+        self.touch();
+    }
+
+    pub fn upsert_channel(&mut self, ch: Channel) {
+        // A channel may move categories in theory; remove it everywhere first.
+        for (cat, list) in self.channels.iter_mut() {
+            if *cat != ch.category {
+                list.retain(|c| c.id != ch.id);
+            }
+        }
+        let list = self.channels.entry(ch.category).or_default();
+        match list.iter_mut().find(|c| c.id == ch.id) {
+            Some(c) => *c = ch,
+            None => list.push(ch),
+        }
+        sort_channels(list);
+        self.touch();
+    }
+
+    pub fn upsert_thread(&mut self, t: ForumThread) {
+        let list = self.threads.entry(t.channel).or_default();
+        match list.iter_mut().find(|x| x.id == t.id) {
+            Some(x) => *x = t,
+            None => list.push(t),
+        }
+        sort_threads(list);
+        self.touch();
+    }
+
+    pub fn upsert_agent(&mut self, a: AgentInfo) {
+        self.agents.insert(a.id, a);
+        self.touch();
+    }
+
+    /// Insert or replace a message (e.g. the response of `SendMessage`).
+    /// Ignored when the room's history was never requested (it will be fetched lazily).
+    pub fn upsert_message(&mut self, msg: Message) {
+        let room = msg.room;
+        if let Some(t) = room.thread {
+            self.bump_thread(room.channel, t, msg.created_ms);
+        }
+        if let Some(h) = self.rooms.get_mut(&room)
+            && h.load != LoadState::NotLoaded {
+                h.upsert(msg);
+            }
+        self.touch();
+    }
+
+    fn bump_thread(&mut self, forum: ChannelId, thread: ThreadId, at: Millis) {
+        if let Some(list) = self.threads.get_mut(&forum)
+            && let Some(t) = list.iter_mut().find(|t| t.id == thread)
+                && at > t.updated_ms {
+                    t.updated_ms = at;
+                    sort_threads(list);
+                }
+    }
+
+    // ───────────────────────────── removals ─────────────────────────────
+
+    fn remove_category_data(&mut self, id: CategoryId) {
+        if let Some(chans) = self.channels.remove(&id) {
+            for c in chans {
+                self.remove_channel_data(c.id);
+            }
+        }
+        self.categories.retain(|c| c.id != id);
+        self.agents.retain(|_, a| a.category != id);
+        self.permissions.retain(|_, p| p.category != id);
+        self.commits.remove(&id);
+        self.index_stats.remove(&id);
+        self.rooms.retain(|_, h| h.messages.first().is_none_or(|m| m.category != id));
+        if self.selected_category == Some(id) {
+            self.selected_category = self.categories.first().map(|c| c.id);
+        }
+    }
+
+    fn remove_channel_data(&mut self, id: ChannelId) {
+        for list in self.channels.values_mut() {
+            list.retain(|c| c.id != id);
+        }
+        self.threads.remove(&id);
+        self.rooms.retain(|r, _| r.channel != id);
+        self.unread.retain(|r, _| r.channel != id);
+        self.agents.retain(|_, a| a.room.channel != id);
+        if self.selected_room.is_some_and(|r| r.channel == id) {
+            self.selected_room = None;
+        }
+    }
+
+    // ───────────────────────────── history ─────────────────────────────
+
+    /// Mark a room's first page as loading. Returns false if it is already loading/loaded.
+    pub fn begin_history_load(&mut self, room: Room) -> bool {
+        let h = self.rooms.entry(room).or_default();
+        if h.load != LoadState::NotLoaded {
+            return false;
+        }
+        h.load = LoadState::Loading;
+        h.error = None;
+        h.pending.clear();
+        self.touch();
+        true
+    }
+
+    /// Merge the newest page. Messages that arrived via events while loading are kept
+    /// (they are fresher than the server snapshot).
+    ///
+    /// The snapshot was taken at some point while events kept flowing on
+    /// another path, so deltas of messages that were streaming at that point
+    /// may be missing or duplicated. Deltas buffered while loading are replayed
+    /// onto the snapshot (skipping those the snapshot evidently already
+    /// contains), and every message still streaming is marked stale so it is
+    /// refetched once it finishes. Returns messages to refetch right away
+    /// (they finished while the page was in flight).
+    pub fn finish_history_load(&mut self, room: Room, page: Vec<Message>, limit: u32) -> Vec<MessageId> {
+        let h = self.rooms.entry(room).or_default();
+        let live = std::mem::take(&mut h.messages);
+        h.has_more = page.len() as u32 >= limit && limit > 0;
+        let page_last = page.last().map(|m| m.created_ms);
+        h.messages = page;
+        for m in live {
+            match h.find_mut(m.id) {
+                Some(existing) => {
+                    if prefer_live(&m, existing) {
+                        *existing = m;
+                    }
+                }
+                // Arrived after the snapshot: keep. Older ones outside the page are dropped
+                // (the server is authoritative; older pages load on demand).
+                None if page_last.is_none_or(|l| m.created_ms >= l) => h.upsert(m),
+                None => {}
+            }
+        }
+        let refetch = h.replay_pending();
+        h.stale.retain(|id| refetch.contains(id));
+        h.stale.extend(h.messages.iter().filter(|m| m.status == MessageStatus::Streaming).map(|m| m.id));
+        h.load = LoadState::Loaded;
+        h.error = None;
+        self.touch();
+        refetch
+    }
+
+    /// The message to use as `before` cursor of `History { limit: REFRESH_PAGE }`
+    /// so the page contains `id`: the next newer loaded message (`None` = newest page).
+    pub fn refetch_cursor(&self, room: Room, id: MessageId) -> Option<MessageId> {
+        let msgs = self.messages(room);
+        let pos = msgs.iter().rposition(|m| m.id == id)?;
+        msgs.get(pos + 1).map(|m| m.id)
+    }
+
+    /// Apply a refetched page: finished server copies replace local ones by id
+    /// (the daemon persists the final message, so it is authoritative).
+    pub fn apply_refreshed(&mut self, room: Room, page: Vec<Message>) {
+        let Some(h) = self.rooms.get_mut(&room) else { return };
+        for m in page {
+            if m.status == MessageStatus::Streaming {
+                continue;
+            }
+            h.stale.remove(&m.id);
+            if let Some(local) = h.find_mut(m.id)
+                && *local != m
+            {
+                *local = m;
+            }
+        }
+        self.touch();
+    }
+
+    pub fn fail_history_load(&mut self, room: Room, error: String) {
+        let h = self.rooms.entry(room).or_default();
+        h.load = LoadState::NotLoaded;
+        h.loading_older = false;
+        h.pending.clear();
+        h.error = Some(error);
+        self.touch();
+    }
+
+    /// Start loading the page before the oldest known message. Returns the cursor.
+    pub fn begin_load_older(&mut self, room: Room) -> Option<MessageId> {
+        let h = self.rooms.get_mut(&room)?;
+        if h.load != LoadState::Loaded || !h.has_more || h.loading_older {
+            return None;
+        }
+        let cursor = h.messages.first()?.id;
+        h.loading_older = true;
+        self.touch();
+        Some(cursor)
+    }
+
+    /// Prepend an older page. Returns how many new messages were added.
+    pub fn finish_load_older(&mut self, room: Room, page: Vec<Message>, limit: u32) -> usize {
+        let Some(h) = self.rooms.get_mut(&room) else { return 0 };
+        h.loading_older = false;
+        h.has_more = page.len() as u32 >= limit && limit > 0;
+        let fresh: Vec<Message> = page.into_iter().filter(|m| !h.messages.iter().any(|x| x.id == m.id)).collect();
+        let n = fresh.len();
+        h.messages.splice(0..0, fresh);
+        self.touch();
+        n
+    }
+
+    /// Reset every requested room to `NotLoaded` and return them (for a refetch).
+    pub fn invalidate_rooms(&mut self) -> Vec<Room> {
+        let rooms: Vec<Room> = self.rooms.iter().filter(|(_, h)| h.load != LoadState::NotLoaded).map(|(r, _)| *r).collect();
+        for h in self.rooms.values_mut() {
+            h.load = LoadState::NotLoaded;
+            h.loading_older = false;
+            h.pending.clear();
+        }
+        self.touch();
+        rooms
+    }
+
+    // ───────────────────────────── selection ─────────────────────────────
+
+    pub fn select_room(&mut self, room: Option<Room>) {
+        self.selected_room = room;
+        if let Some(r) = room {
+            self.unread.remove(&r);
+            if let Some(cat) = self.category_of_room(r) {
+                self.selected_category = Some(cat);
+            }
+        }
+        self.touch();
+    }
+
+    pub fn select_category(&mut self, cat: Option<CategoryId>) {
+        self.selected_category = cat;
+        self.touch();
+    }
+
+    // ───────────────────────────── events ─────────────────────────────
+
+    /// Apply a pushed event.
+    pub fn apply(&mut self, ev: &Event) -> Followup {
+        match ev {
+            Event::CategoryUpserted(c) => self.upsert_category(c.clone()),
+            Event::CategoryDeleted { id } => {
+                self.remove_category_data(*id);
+                self.touch();
+            }
+            Event::ChannelUpserted(c) => self.upsert_channel(c.clone()),
+            Event::ChannelDeleted { id, .. } => {
+                self.remove_channel_data(*id);
+                self.touch();
+            }
+            Event::ThreadUpserted(t) => self.upsert_thread(t.clone()),
+            Event::MessageCreated(m) => {
+                if self.selected_room != Some(m.room) && m.author != Author::Human {
+                    *self.unread.entry(m.room).or_default() += 1;
+                }
+                self.upsert_message(m.clone());
+            }
+            Event::MessageDelta { id, room, delta, .. } => {
+                let Some(h) = self.rooms.get_mut(room) else { return Followup::None };
+                if let Some(m) = h.find_mut(*id) {
+                    m.apply(delta);
+                    self.touch();
+                } else if h.load == LoadState::Loading && h.pending.len() < MAX_PENDING_PER_ROOM {
+                    h.pending.push((*id, PendingOp::Delta(delta.clone())));
+                }
+            }
+            Event::MessageFinished { id, room, status, .. } => {
+                let Some(h) = self.rooms.get_mut(room) else { return Followup::None };
+                if let Some(m) = h.find_mut(*id) {
+                    m.status = status.clone();
+                    let refetch = *status != MessageStatus::Streaming && h.stale.contains(id);
+                    self.touch();
+                    if refetch {
+                        return Followup::RefetchMessage { room: *room, id: *id };
+                    }
+                } else if h.load == LoadState::Loading && h.pending.len() < MAX_PENDING_PER_ROOM {
+                    h.pending.push((*id, PendingOp::Finished(status.clone())));
+                }
+            }
+            Event::AgentUpserted(a) => self.upsert_agent(a.clone()),
+            Event::AgentRemoved { id, .. } => {
+                self.agents.remove(id);
+                self.touch();
+            }
+            Event::PermissionRequested(p) => {
+                if p.resolution == PermissionResolution::Pending {
+                    self.permissions.insert(p.id, p.clone());
+                }
+                self.patch_permission_part(p);
+                self.touch();
+            }
+            Event::PermissionResolved(p) => {
+                self.permissions.remove(&p.id);
+                self.patch_permission_part(p);
+                self.touch();
+            }
+            Event::Committed { category, changeset } => {
+                let list = self.commits.entry(*category).or_default();
+                if !list.iter().any(|c| c.id == changeset.id) {
+                    list.insert(0, changeset.clone());
+                    list.truncate(MAX_RECENT_COMMITS);
+                }
+                self.touch();
+            }
+            Event::IndexUpdated { category, stats } => self.set_index_stats(*category, stats.clone()),
+            Event::AuthChanged(s) => {
+                match self.auth.iter_mut().find(|a| a.provider == s.provider) {
+                    Some(a) => *a = s.clone(),
+                    None => self.auth.push(s.clone()),
+                }
+                self.touch();
+            }
+            Event::Lagged { .. } => return Followup::RefetchAll,
+        }
+        Followup::None
+    }
+
+    /// Update the `Part::Permission` card for this request in the agent's room, if loaded.
+    fn patch_permission_part(&mut self, p: &PermissionRequest) {
+        let Some(room) = self.agents.get(&p.agent).map(|a| a.room) else { return };
+        let Some(h) = self.rooms.get_mut(&room) else { return };
+        for m in h.messages.iter_mut().rev() {
+            for part in m.parts.iter_mut() {
+                if let Part::Permission { request } = part
+                    && request.id == p.id {
+                        *request = p.clone();
+                        return;
+                    }
+            }
+        }
+    }
+
+    // ───────────────────────────── queries ─────────────────────────────
+
+    pub fn category(&self, id: CategoryId) -> Option<&Category> { self.categories.iter().find(|c| c.id == id) }
+
+    pub fn channels_of(&self, category: CategoryId) -> &[Channel] { self.channels.get(&category).map(Vec::as_slice).unwrap_or(&[]) }
+
+    pub fn channel(&self, id: ChannelId) -> Option<&Channel> { self.channels.values().flatten().find(|c| c.id == id) }
+
+    pub fn threads_of(&self, forum: ChannelId) -> &[ForumThread] { self.threads.get(&forum).map(Vec::as_slice).unwrap_or(&[]) }
+
+    pub fn thread(&self, forum: ChannelId, id: ThreadId) -> Option<&ForumThread> { self.threads_of(forum).iter().find(|t| t.id == id) }
+
+    pub fn history(&self, room: Room) -> Option<&RoomHistory> { self.rooms.get(&room) }
+
+    pub fn messages(&self, room: Room) -> &[Message] { self.rooms.get(&room).map(|h| h.messages.as_slice()).unwrap_or(&[]) }
+
+    pub fn message(&self, room: Room, id: MessageId) -> Option<&Message> { self.messages(room).iter().rev().find(|m| m.id == id) }
+
+    pub fn category_of_room(&self, room: Room) -> Option<CategoryId> { self.channel(room.channel).map(|c| c.category) }
+
+    /// Agents sorted by creation time, optionally filtered by category.
+    pub fn agents_sorted(&self, category: Option<CategoryId>) -> Vec<&AgentInfo> {
+        let mut v: Vec<&AgentInfo> = self.agents.values().filter(|a| category.is_none_or(|c| a.category == c)).collect();
+        v.sort_by_key(|a| (a.created_ms, a.id));
+        v
+    }
+
+    /// The (non-stopped preferred) agent living in a room.
+    pub fn agent_in_room(&self, room: Room) -> Option<&AgentInfo> {
+        let mut best: Option<&AgentInfo> = None;
+        for a in self.agents.values().filter(|a| a.room == room) {
+            let better = match best {
+                None => true,
+                Some(b) => (b.state == AgentState::Stopped && a.state != AgentState::Stopped) || (b.state == a.state && a.created_ms > b.created_ms),
+            };
+            if better {
+                best = Some(a);
+            }
+        }
+        best
+    }
+
+    /// Pending permission requests, oldest first, optionally per category.
+    pub fn pending_permissions(&self, category: Option<CategoryId>) -> Vec<&PermissionRequest> {
+        let mut v: Vec<&PermissionRequest> = self.permissions.values().filter(|p| category.is_none_or(|c| p.category == c)).collect();
+        v.sort_by_key(|p| (p.created_ms, p.id));
+        v
+    }
+
+    /// Pending permissions raised by the agent(s) of a room (attention highlight).
+    pub fn room_needs_attention(&self, room: Room) -> bool {
+        self.permissions.values().any(|p| self.agents.get(&p.agent).is_some_and(|a| a.room == room))
+    }
+
+    /// Display title: `#name`, `forum › title`.
+    pub fn room_title(&self, room: Room) -> String {
+        let Some(ch) = self.channel(room.channel) else { return "unknown room".into() };
+        match room.thread {
+            None => format!("#{}", ch.name),
+            Some(t) => match self.thread(room.channel, t) {
+                Some(t) => format!("{} › {}", ch.name, t.title),
+                None => format!("{} › thread", ch.name),
+            },
+        }
+    }
+
+    /// Display name for a message author.
+    pub fn author_name(&self, author: Author) -> String {
+        match author {
+            Author::Human => "You".into(),
+            Author::System => "System".into(),
+            Author::Agent(id) => self.agents.get(&id).map(|a| a.spec.name.clone()).unwrap_or_else(|| "agent".into()),
+        }
+    }
+
+    pub fn auth_for(&self, provider: &ProviderId) -> Option<&AuthStatus> { self.auth.iter().find(|a| &a.provider == provider) }
+
+    /// All rooms of a category (text channels and forum threads), in sidebar order.
+    pub fn rooms_of(&self, category: CategoryId) -> Vec<Room> {
+        let mut out = Vec::new();
+        for ch in self.channels_of(category) {
+            match ch.kind {
+                ChannelKind::Text => out.push(Room::channel(ch.id)),
+                ChannelKind::Forum => out.extend(self.threads_of(ch.id).iter().map(|t| Room::thread(ch.id, t.id))),
+            }
+        }
+        out
+    }
+}
+
+impl RoomHistory {
+    /// Replay buffered events onto the freshly merged page. Returns messages
+    /// that finished while the page was in flight but whose content had to be
+    /// reconciled heuristically (refetch them).
+    fn replay_pending(&mut self) -> Vec<MessageId> {
+        let pending = std::mem::take(&mut self.pending);
+        let mut order: Vec<MessageId> = Vec::new();
+        let mut by_msg: HashMap<MessageId, (Vec<PartDelta>, Option<MessageStatus>)> = HashMap::new();
+        for (id, op) in pending {
+            let e = by_msg.entry(id).or_insert_with(|| {
+                order.push(id);
+                (Vec::new(), None)
+            });
+            match op {
+                PendingOp::Delta(d) => e.0.push(d),
+                PendingOp::Finished(st) => e.1 = Some(st),
+            }
+        }
+        let mut refetch = Vec::new();
+        for id in order {
+            let (deltas, finished) = by_msg.remove(&id).unwrap_or_default();
+            // Outside the page (older): the message loads on demand with its final content.
+            let Some(m) = self.find_mut(id) else { continue };
+            // Finished before the snapshot: it already holds every delta.
+            if m.status != MessageStatus::Streaming {
+                continue;
+            }
+            let skip = included_prefix(m, &deltas);
+            for d in &deltas[skip..] {
+                m.apply(d);
+            }
+            if let Some(st) = finished {
+                m.status = st;
+                if m.status != MessageStatus::Streaming {
+                    refetch.push(id);
+                }
+            }
+        }
+        refetch
+    }
+}
+
+/// How many of `deltas` (received in order around the time `msg` was
+/// snapshotted) the snapshot already contains: the longest prefix whose text
+/// is a suffix of the corresponding parts. Exact sequencing needs a per-delta
+/// sequence number in the protocol; this is a best effort and the message is
+/// refetched once it finishes.
+fn included_prefix(msg: &Message, deltas: &[PartDelta]) -> usize {
+    // Very long buffers: assume the snapshot is newer than all of them.
+    if deltas.len() > 2048 {
+        return deltas.len();
+    }
+    'k: for k in (1..=deltas.len()).rev() {
+        let mut tails: HashMap<(usize, bool), String> = HashMap::new();
+        for d in &deltas[..k] {
+            match d {
+                PartDelta::Text { index, text } => tails.entry((*index, false)).or_default().push_str(text),
+                PartDelta::Reasoning { index, text } => tails.entry((*index, true)).or_default().push_str(text),
+                PartDelta::Push { part } => {
+                    if !msg.parts.contains(part) {
+                        continue 'k;
+                    }
+                }
+                PartDelta::Replace { index, .. } => {
+                    if *index >= msg.parts.len() {
+                        continue 'k;
+                    }
+                }
+            }
+        }
+        let all = tails.iter().all(|((index, reasoning), tail)| match (msg.parts.get(*index), reasoning) {
+            (Some(Part::Text { text }), false) | (Some(Part::Reasoning { text }), true) => text.ends_with(tail.as_str()),
+            _ => false,
+        });
+        if all {
+            return k;
+        }
+    }
+    0
+}
+
+/// Whether a locally event-applied copy of a message is fresher than the server's.
+fn prefer_live(live: &Message, server: &Message) -> bool {
+    fn progress(m: &Message) -> usize {
+        m.parts
+            .iter()
+            .map(|p| match p {
+                Part::Text { text } | Part::Reasoning { text } => text.len() + 1,
+                _ => 1,
+            })
+            .sum()
+    }
+    server.status == MessageStatus::Streaming && (live.status != MessageStatus::Streaming || progress(live) > progress(server))
+}
+
+fn sort_channels(list: &mut [Channel]) {
+    list.sort_by_key(|c| (c.position, c.created_ms));
+}
+
+fn sort_threads(list: &mut [ForumThread]) {
+    list.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(b.created_ms.cmp(&a.created_ms)));
+}

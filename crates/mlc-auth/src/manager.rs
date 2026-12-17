@@ -1,0 +1,340 @@
+//! [`AuthManager`]: per-provider credentials with automatic, single-flight refresh.
+
+use crate::oauth::{self, BoxFut, CancelHandle, OAuthConfig};
+use crate::store::{TokenSet, TokenStore};
+use crate::{AuthError, consts};
+use mlc_protocol::{AuthState, AuthStatus, ProviderId};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+/// How a provider authenticates.
+#[derive(Clone, Debug)]
+pub struct ProviderAuthConfig {
+    pub provider: ProviderId,
+    /// Subscription OAuth, if the provider has one.
+    pub oauth: Option<OAuthConfig>,
+    /// Env var holding an API key, used when nothing is stored (fallback).
+    pub api_key_env: Option<String>,
+}
+
+impl ProviderAuthConfig {
+    /// ChatGPT subscription (OAuth only).
+    pub fn openai() -> Self { Self { provider: ProviderId::OpenAi, oauth: Some(oauth::openai_config()), api_key_env: None } }
+
+    /// xAI: API key (stored via `set_api_key`, else `XAI_API_KEY`).
+    pub fn xai() -> Self { Self { provider: ProviderId::Xai, oauth: None, api_key_env: Some(consts::xai::API_KEY_ENV.into()) } }
+
+    /// Any provider that only uses API keys.
+    pub fn api_key_only(provider: ProviderId, env: Option<&str>) -> Self { Self { provider, oauth: None, api_key_env: env.map(str::to_string) } }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialKind {
+    /// OAuth access token (subscription).
+    OAuth,
+    /// API key stored with `set_api_key`.
+    ApiKey,
+    /// API key from the provider's env var.
+    EnvApiKey,
+}
+
+/// What a provider needs to authenticate one request.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Credential {
+    /// Bearer token (OAuth access token or API key).
+    pub token: String,
+    pub account_id: Option<String>,
+    pub kind: CredentialKind,
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credential").field("token", &"<redacted>").field("account_id", &self.account_id).field("kind", &self.kind).finish()
+    }
+}
+
+/// A login waiting for the browser. Spawn `fut`; it resolves to the new status
+/// once tokens are saved (emit `Event::AuthChanged` with it).
+pub struct PendingLogin {
+    pub provider: ProviderId,
+    pub url: String,
+    pub fut: BoxFut<Result<AuthStatus, AuthError>>,
+    pub cancel: CancelHandle,
+}
+
+struct Inner {
+    configs: Mutex<HashMap<ProviderId, ProviderAuthConfig>>,
+    order: Mutex<Vec<ProviderId>>,
+    store: Arc<dyn TokenStore>,
+    http: reqwest::Client,
+    skew_ms: u64,
+    /// `None` = known absent; missing key = not loaded yet.
+    cache: Mutex<HashMap<ProviderId, Option<TokenSet>>>,
+    flights: Mutex<HashMap<ProviderId, Arc<tokio::sync::Mutex<()>>>>,
+    logins: Mutex<HashMap<ProviderId, CancelHandle>>,
+    errors: Mutex<HashMap<ProviderId, String>>,
+}
+
+/// Cheap to clone; share one per process.
+#[derive(Clone)]
+pub struct AuthManager {
+    inner: Arc<Inner>,
+}
+
+impl AuthManager {
+    pub fn new(configs: Vec<ProviderAuthConfig>, store: Arc<dyn TokenStore>) -> Self {
+        Self::with_options(configs, store, oauth::http_client(), consts::REFRESH_SKEW_MS)
+    }
+
+    /// Full control (tests use a custom skew / client).
+    pub fn with_options(configs: Vec<ProviderAuthConfig>, store: Arc<dyn TokenStore>, http: reqwest::Client, refresh_skew_ms: u64) -> Self {
+        let order = configs.iter().map(|c| c.provider.clone()).collect();
+        let configs = configs.into_iter().map(|c| (c.provider.clone(), c)).collect();
+        Self {
+            inner: Arc::new(Inner {
+                configs: Mutex::new(configs),
+                order: Mutex::new(order),
+                store,
+                http,
+                skew_ms: refresh_skew_ms,
+                cache: Mutex::new(HashMap::new()),
+                flights: Mutex::new(HashMap::new()),
+                logins: Mutex::new(HashMap::new()),
+                errors: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    /// OpenAI + xAI with [`crate::default_store`].
+    pub fn with_defaults() -> Self { Self::new(vec![ProviderAuthConfig::openai(), ProviderAuthConfig::xai()], crate::store::default_store()) }
+
+    /// Adds or replaces a provider config (e.g. a user-defined custom provider).
+    pub fn add_config(&self, cfg: ProviderAuthConfig) {
+        let p = cfg.provider.clone();
+        let mut order = self.inner.order.lock().unwrap();
+        if !order.contains(&p) {
+            order.push(p.clone());
+        }
+        self.inner.configs.lock().unwrap().insert(p, cfg);
+    }
+
+    pub fn providers(&self) -> Vec<ProviderId> { self.inner.order.lock().unwrap().clone() }
+
+    pub fn config(&self, provider: &ProviderId) -> Option<ProviderAuthConfig> { self.inner.configs.lock().unwrap().get(provider).cloned() }
+
+    pub fn store(&self) -> &Arc<dyn TokenStore> { &self.inner.store }
+
+    fn cached(&self, provider: &ProviderId) -> Result<Option<TokenSet>, AuthError> {
+        if let Some(t) = self.inner.cache.lock().unwrap().get(provider) {
+            return Ok(t.clone());
+        }
+        let t = self.inner.store.load(provider)?;
+        self.inner.cache.lock().unwrap().insert(provider.clone(), t.clone());
+        Ok(t)
+    }
+
+    fn put(&self, provider: &ProviderId, tokens: Option<TokenSet>) -> Result<(), AuthError> {
+        match &tokens {
+            Some(t) => self.inner.store.save(provider, t)?,
+            None => self.inner.store.delete(provider)?,
+        }
+        self.inner.cache.lock().unwrap().insert(provider.clone(), tokens);
+        Ok(())
+    }
+
+    /// Saves tokens for a provider (import, tests).
+    pub fn store_tokens(&self, provider: &ProviderId, tokens: TokenSet) -> Result<(), AuthError> {
+        self.inner.errors.lock().unwrap().remove(provider);
+        self.put(provider, Some(tokens))
+    }
+
+    /// Drops the in-memory cache so the next call re-reads the store.
+    pub fn reload(&self) { self.inner.cache.lock().unwrap().clear(); }
+
+    fn env_key(cfg: Option<&ProviderAuthConfig>) -> Option<(String, String)> {
+        let var = cfg?.api_key_env.clone()?;
+        let v = std::env::var(&var).ok()?;
+        let v = v.trim().to_string();
+        (!v.is_empty()).then_some((var, v))
+    }
+
+    /// Status of every configured provider, in configuration order.
+    pub fn status(&self) -> Vec<AuthStatus> { self.providers().iter().map(|p| self.status_of(p)).collect() }
+
+    pub fn status_of(&self, provider: &ProviderId) -> AuthStatus {
+        let cfg = self.config(provider);
+        let state = (|| {
+            if let Some(msg) = self.inner.errors.lock().unwrap().get(provider) {
+                return AuthState::Error { message: msg.clone() };
+            }
+            match self.cached(provider) {
+                Err(e) => AuthState::Error { message: e.to_string() },
+                Ok(Some(t)) if t.is_api_key() => AuthState::SignedIn { account: Some("API key".into()), expires_ms: None },
+                Ok(Some(t)) => AuthState::SignedIn {
+                    account: t.email().map(str::to_string).or_else(|| t.account_id.clone()),
+                    expires_ms: t.expires_at_ms,
+                },
+                Ok(None) => match Self::env_key(cfg.as_ref()) {
+                    Some((var, _)) => AuthState::SignedIn { account: Some(format!("API key (${var})")), expires_ms: None },
+                    None => AuthState::SignedOut,
+                },
+            }
+        })();
+        AuthStatus { provider: provider.clone(), state }
+    }
+
+    /// Starts the OAuth flow. A previous unfinished login for the same provider is cancelled.
+    pub async fn login(&self, provider: &ProviderId) -> Result<PendingLogin, AuthError> {
+        let cfg = self.config(provider).ok_or_else(|| AuthError::NotConfigured(provider.clone()))?;
+        let Some(oauth_cfg) = cfg.oauth.clone() else {
+            return Err(AuthError::NoOAuth {
+                provider: provider.clone(),
+                hint: match &cfg.api_key_env {
+                    Some(v) => format!("set an API key with `set_api_key` or the {v} environment variable"),
+                    None => "set an API key with `set_api_key`".into(),
+                },
+            });
+        };
+        let prev = self.inner.logins.lock().unwrap().remove(provider);
+        if let Some(prev) = prev {
+            prev.cancel();
+            // Give the aborted task a moment to release the port.
+            tokio::task::yield_now().await;
+        }
+        let mut flow = None;
+        let mut last = None;
+        for _ in 0..10 {
+            match oauth::begin_login_with(&oauth_cfg, self.inner.http.clone(), std::time::Duration::from_secs(consts::LOGIN_TIMEOUT_SECS)).await {
+                Ok(f) => {
+                    flow = Some(f);
+                    break;
+                }
+                Err(e @ AuthError::Io(_)) => {
+                    last = Some(e);
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let flow = match flow {
+            Some(f) => f,
+            None => return Err(last.unwrap_or(AuthError::Other("login failed".into()))),
+        };
+        self.inner.logins.lock().unwrap().insert(provider.clone(), flow.cancel.clone());
+        let this = self.clone();
+        let p = provider.clone();
+        let inner_fut = flow.fut;
+        let fut: BoxFut<Result<AuthStatus, AuthError>> = Box::pin(async move {
+            let res = inner_fut.await;
+            this.inner.logins.lock().unwrap().remove(&p);
+            let tokens = res?;
+            this.store_tokens(&p, tokens)?;
+            Ok(this.status_of(&p))
+        });
+        Ok(PendingLogin { provider: provider.clone(), url: flow.url, fut, cancel: flow.cancel })
+    }
+
+    /// Forgets stored credentials (OAuth tokens and stored API keys) and cancels a pending login.
+    pub fn logout(&self, provider: &ProviderId) -> Result<AuthStatus, AuthError> {
+        if let Some(prev) = self.inner.logins.lock().unwrap().remove(provider) {
+            prev.cancel();
+        }
+        self.inner.errors.lock().unwrap().remove(provider);
+        self.put(provider, None)?;
+        Ok(self.status_of(provider))
+    }
+
+    /// Stores an API key for providers without subscription OAuth (xAI, custom).
+    /// An empty key removes it.
+    pub fn set_api_key(&self, provider: &ProviderId, key: &str) -> Result<AuthStatus, AuthError> {
+        if let Some(cfg) = self.config(provider)
+            && cfg.oauth.is_some()
+        {
+            return Err(AuthError::Config(format!("{provider} uses subscription sign-in; API keys are not accepted")));
+        }
+        if self.config(provider).is_none() {
+            self.add_config(ProviderAuthConfig::api_key_only(provider.clone(), None));
+        }
+        let key = key.trim();
+        self.inner.errors.lock().unwrap().remove(provider);
+        self.put(provider, (!key.is_empty()).then(|| TokenSet::api_key(key)))?;
+        Ok(self.status_of(provider))
+    }
+
+    /// A valid bearer token for `provider`, refreshing it if it expires soon.
+    pub async fn access_token(&self, provider: &ProviderId) -> Result<String, AuthError> { Ok(self.credential(provider).await?.token) }
+
+    fn flight(&self, provider: &ProviderId) -> Arc<tokio::sync::Mutex<()>> {
+        self.inner.flights.lock().unwrap().entry(provider.clone()).or_default().clone()
+    }
+
+    fn to_credential(t: &TokenSet) -> Credential {
+        Credential {
+            token: t.access_token.clone(),
+            account_id: t.account_id.clone(),
+            kind: if t.is_api_key() { CredentialKind::ApiKey } else { CredentialKind::OAuth },
+        }
+    }
+
+    /// Token + account id. OAuth tokens are refreshed [`consts::REFRESH_SKEW_MS`]
+    /// before expiry; concurrent callers share one refresh per provider.
+    pub async fn credential(&self, provider: &ProviderId) -> Result<Credential, AuthError> {
+        let cfg = self.config(provider);
+        let tokens = match self.cached(provider)? {
+            Some(t) => t,
+            None => {
+                return match Self::env_key(cfg.as_ref()) {
+                    Some((_, key)) => Ok(Credential { token: key, account_id: None, kind: CredentialKind::EnvApiKey }),
+                    None => Err(AuthError::NotSignedIn(provider.clone())),
+                };
+            }
+        };
+        if tokens.is_api_key() || !tokens.needs_refresh(mlc_protocol::now_ms(), self.inner.skew_ms) {
+            return Ok(Self::to_credential(&tokens));
+        }
+        self.refresh_locked(provider, None).await
+    }
+
+    /// Refreshes after the server rejected `rejected_token` (HTTP 401). If another
+    /// caller already replaced that token, the current one is returned without a
+    /// new refresh.
+    pub async fn force_refresh(&self, provider: &ProviderId, rejected_token: &str) -> Result<Credential, AuthError> {
+        self.refresh_locked(provider, Some(rejected_token)).await
+    }
+
+    async fn refresh_locked(&self, provider: &ProviderId, rejected: Option<&str>) -> Result<Credential, AuthError> {
+        let lock = self.flight(provider);
+        let _guard = lock.lock().await;
+        // Re-check under the lock: another caller may have refreshed already.
+        let current = self.cached(provider)?.ok_or_else(|| AuthError::NotSignedIn(provider.clone()))?;
+        let now = mlc_protocol::now_ms();
+        let needed = match rejected {
+            Some(tok) => current.access_token == tok,
+            None => current.needs_refresh(now, self.inner.skew_ms),
+        };
+        if !needed {
+            return Ok(Self::to_credential(&current));
+        }
+        if current.is_api_key() {
+            return Err(AuthError::Unauthorized(format!("{provider} rejected the API key")));
+        }
+        let oauth_cfg = self.config(provider).and_then(|c| c.oauth).ok_or_else(|| AuthError::NotConfigured(provider.clone()))?;
+        match oauth::refresh_tokens(&self.inner.http, &oauth_cfg, &current).await {
+            Ok(new) => {
+                tracing::debug!(%provider, "refreshed access token");
+                self.store_tokens(provider, new.clone())?;
+                Ok(Self::to_credential(&new))
+            }
+            Err(e @ AuthError::Unauthorized(_)) => {
+                self.inner.errors.lock().unwrap().insert(provider.clone(), format!("session expired, sign in again ({e})"));
+                Err(e)
+            }
+            Err(e) => {
+                tracing::warn!(%provider, error = %e, "token refresh failed");
+                // Transient failure: keep using the old token while it is still valid.
+                let still_valid = current.expires_at_ms.is_some_and(|exp| exp > now) && rejected.is_none();
+                if still_valid { Ok(Self::to_credential(&current)) } else { Err(e) }
+            }
+        }
+    }
+}

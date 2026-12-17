@@ -1,0 +1,1276 @@
+//! Per-command classification tables: hard locks, read-only tools, dev tools,
+//! destructive subcommands and write targets.
+
+use crate::parse::{RedirectKind, SimpleCommand};
+use crate::signature::subcommand_index;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Class {
+    /// Never modifies anything: allowed in every mode.
+    ReadOnly,
+    /// Common dev tool / writes inside the workspace: allowed unless read-only mode.
+    Dev,
+    /// Needs a human (FullAuto auto-allows).
+    Ask(String),
+    /// Needs a human in every mode (cannot be analyzed statically).
+    Strict(String),
+    /// Hard-locked.
+    Deny(String),
+}
+
+/// Commands that are denied outright and can't be approved from chat.
+pub fn is_hard_locked(name: &str) -> bool {
+    matches!(
+        name,
+        "rm" | "unlink" | "shred" | "srm" | "rmdir" | "xkill" | "kill" | "killall" | "pkill" | "sudo" | "su"
+            | "doas" | "shutdown" | "reboot" | "halt" | "poweroff" | "dd" | "fdisk" | "diskutil" | "launchctl"
+            | "csrutil" | "nvram" | "spctl" | "tccutil" | "security" | "osascript" | "defaults" | "chflags"
+            | "crontab" | "systemsetup" | "networksetup" | "scutil" | "pfctl" | "mount" | "umount" | "chown"
+    ) || name.starts_with("mkfs")
+        || name.starts_with("newfs")
+}
+
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "csh", "tcsh", "ash"];
+
+fn is_shell(name: &str) -> bool {
+    SHELLS.contains(&name)
+}
+
+fn is_code_interpreter(name: &str) -> bool {
+    matches!(name, "node" | "nodejs" | "ruby" | "perl" | "php" | "lua" | "luajit" | "deno" | "bun")
+        || is_python(name)
+}
+
+fn is_python(name: &str) -> bool {
+    name == "python"
+        || name == "pypy"
+        || name == "pypy3"
+        || (name.starts_with("python") && name[6..].chars().all(|c| c.is_ascii_digit() || c == '.'))
+}
+
+fn is_read_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        ":" | "true" | "false" | "echo" | "printf" | "pwd" | "cd" | "pushd" | "popd" | "dirs" | "ls" | "cat"
+            | "head" | "tail" | "less" | "more" | "wc" | "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" | "fd"
+            | "fdfind" | "tree" | "exa" | "eza" | "bat" | "batcat" | "find" | "file" | "stat" | "du" | "df"
+            | "diff" | "cmp" | "sdiff" | "comm" | "sort" | "uniq" | "cut" | "tr" | "nl" | "column" | "paste"
+            | "join" | "fold" | "fmt" | "rev" | "tac" | "expand" | "unexpand" | "od" | "hexdump" | "strings"
+            | "md5" | "md5sum" | "shasum" | "sha1sum" | "sha224sum" | "sha256sum" | "sha384sum" | "sha512sum"
+            | "b2sum" | "b3sum" | "cksum" | "sum" | "basename" | "dirname" | "realpath" | "readlink" | "date"
+            | "cal" | "env" | "printenv" | "whoami" | "id" | "groups" | "uname" | "hostname" | "sw_vers"
+            | "uptime" | "ps" | "pgrep" | "lsof" | "which" | "whereis" | "type" | "command" | "hash"
+            | "jq" | "yq" | "sed" | "gsed" | "awk" | "gawk" | "mawk" | "nawk" | "test" | "[" | "[[" | "expr"
+            | "seq" | "sleep" | "yes" | "base64" | "xxd" | "zcat" | "gzcat" | "bzcat" | "xzcat" | "zstdcat"
+            | "locale" | "getconf" | "nproc" | "sysctl" | "vm_stat" | "top" | "w" | "who" | "last"
+            | "mdfind" | "mdls" | "otool" | "nm" | "objdump" | "lipo" | "size" | "dwarfdump"
+            | "man" | "help" | "history" | "set" | "shopt" | "export" | "unset" | "local" | "declare"
+            | "typeset" | "readonly" | "read" | "wait" | "exit" | "return" | "shift" | "break" | "continue"
+            | "jobs" | "umask" | "ulimit" | "getopts" | "let" | "alias" | "unalias" | "trap" | "exec"
+            | "times" | "tput" | "tty" | "stty" | "clear" | "bc" | "shellcheck" | "tokei" | "cloc"
+            | "scc" | "fzf" | "delta" | "difft" | "colordiff" | "iconv" | "arch"
+            | "xargs" | "time" | "nice" | "nohup" | "timeout" | "gtimeout" | "watch" | "lsblk"
+            | "system_profiler" | "ioreg" | "netstat" | "ifconfig"
+            | "dig" | "nslookup" | "host" | "ping" | "traceroute" | "whois" | "tldr" | "info" | "apropos"
+            | "compgen" | "complete" | "caller" | "builtin" | "enable" | "disown" | "fg" | "bg"
+            | "pbpaste" | "csvlook" | "xmllint" | "uuidgen"
+            | "mktemp" | "logname" | "users" | "finger" | "lsappinfo" | "xcode-select"
+    )
+}
+
+fn is_dev_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "cargo" | "rustc" | "rustup" | "rustfmt" | "rustdoc" | "clippy-driver" | "rust-analyzer" | "cargo-nextest"
+            | "npm" | "npx" | "pnpm" | "pnpx" | "yarn" | "bun" | "bunx" | "deno" | "node" | "nodejs" | "tsc"
+            | "tsx" | "ts-node" | "eslint" | "prettier" | "biome" | "vite" | "vitest" | "jest" | "mocha"
+            | "webpack" | "esbuild" | "rollup" | "turbo" | "nx" | "lerna" | "next" | "astro" | "svelte-kit"
+            | "pip" | "pip3" | "uv" | "uvx" | "poetry" | "pdm" | "hatch" | "pytest" | "ruff" | "mypy"
+            | "pyright" | "black" | "isort" | "flake8" | "pylint" | "tox" | "nox" | "ipython" | "maturin"
+            | "go" | "gofmt" | "goimports" | "golangci-lint" | "gopls" | "make" | "gmake" | "cmake" | "ninja"
+            | "meson" | "bazel" | "bazelisk" | "just" | "gcc" | "g++" | "cc" | "c++" | "clang" | "clang++"
+            | "clang-format" | "clang-tidy" | "ld" | "ar" | "ranlib" | "strip" | "swift" | "swiftc"
+            | "swift-format" | "xcodebuild" | "xcrun" | "java" | "javac" | "mvn" | "gradle" | "gradlew"
+            | "kotlin" | "kotlinc" | "scala" | "sbt" | "ruby" | "bundle" | "bundler" | "rake" | "rspec"
+            | "rubocop" | "php" | "composer" | "phpunit" | "dotnet" | "zig" | "nim" | "elixir" | "mix"
+            | "erl" | "rebar3" | "ghc" | "cabal" | "stack" | "lua" | "luajit" | "protoc" | "buf" | "sqlite3"
+            | "perl" | "tar" | "zip" | "unzip" | "gzip" | "gunzip" | "bzip2" | "bunzip2" | "xz" | "unxz"
+            | "zstd" | "unzstd" | "cp" | "mv" | "mkdir" | "touch" | "tee" | "ln" | "install" | "chmod"
+            | "truncate" | "patch" | "mkfifo" | "pbcopy" | "wasm-pack" | "wasm-bindgen" | "trunk" | "cross"
+            | "sccache" | "pre-commit" | "ctags" | "dot" | "pandoc" | "plutil"
+            | "ditto" | "split" | "csplit" | "sponge" | "dos2unix" | "unix2dos" | "git" | "jj" | "hg"
+            | "tsc-watch" | "nodemon" | "concurrently" | "flutter" | "dart" | "typst" | "latexmk" | "hugo" | "shfmt" | "stylua" | "taplo" | "dprint" | "markdownlint" | "cargo-insta"
+            | "wasmtime" | "wasmer" | "emcc" | "llvm-objdump" | "llvm-ar"
+    )
+}
+
+/// Network clients: ask (FullAuto allows; the sandbox decides about network).
+fn is_network_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "curl" | "wget" | "http" | "https" | "xh" | "ssh" | "scp" | "sftp" | "rsync" | "nc" | "ncat" | "netcat"
+            | "telnet" | "ftp" | "socat" | "aria2c" | "gh" | "glab"
+    )
+}
+
+/// Classify one command (ignoring write targets, which are checked separately).
+pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String]) -> Class {
+    if let Some(reason) = &cmd.opaque {
+        return Class::Strict(format!("cannot analyze `{}`: {reason}", cmd.source));
+    }
+    let name = cmd.name();
+    if name.is_empty() {
+        return Class::Strict("empty command".into());
+    }
+    if is_hard_locked(name) {
+        return Class::Deny(deny_reason(name));
+    }
+    if functions.iter().any(|f| f == name) {
+        return Class::ReadOnly; // body already analyzed
+    }
+    let args = cmd.args();
+    let has = |f: &str| args.iter().any(|a| a == f);
+    let has_prefix = |p: &str| args.iter().any(|a| a.starts_with(p));
+    let has_short = |c: char| {
+        args.iter()
+            .take_while(|a| *a != "--")
+            .any(|a| a.starts_with('-') && !a.starts_with("--") && a.len() > 1 && a[1..].contains(c))
+    };
+
+    // ── shells & scripts ────────────────────────────────────────────────
+    if is_shell(name) || name == "source" || name == "." {
+        return classify_shell(cmd);
+    }
+    if is_code_interpreter(name)
+        && let Some(c) = classify_interpreter(cmd) {
+            return c;
+        }
+
+    match name {
+        "find" => {
+            if has("-delete") {
+                return Class::Deny("`find -delete` deletes files; use the VCS `delete_file` tool instead".into());
+            }
+            if args.iter().any(|a| matches!(a.as_str(), "-fprint" | "-fprint0" | "-fprintf" | "-fls")) {
+                return Class::Dev;
+            }
+            return Class::ReadOnly;
+        }
+        "sed" | "gsed" => {
+            if has_short('f') || has_prefix("--file") {
+                return Class::Ask("sed script read from a file cannot be inspected".into());
+            }
+            let mut writes = false;
+            for (_, script) in sed_scripts(cmd) {
+                let scan = scan_sed(&script);
+                if scan.exec {
+                    return Class::Ask("sed script runs shell commands (`e`)".into());
+                }
+                writes |= !scan.writes.is_empty();
+            }
+            return if writes || has_short('i') || has_prefix("--in-place") {
+                Class::Dev
+            } else {
+                Class::ReadOnly
+            };
+        }
+        "awk" | "gawk" | "mawk" | "nawk" => {
+            if has("-f") || has_prefix("--file") || has_prefix("-f") || has("-E") || has_prefix("--exec") {
+                return Class::Ask("awk program read from a file cannot be inspected".into());
+            }
+            if has_prefix("-l") || has_prefix("--load") || has("-i") && !awk_inplace(cmd) || has_prefix("--include") && !awk_inplace(cmd) {
+                return Class::Ask("awk loads an extension or include file".into());
+            }
+            let Some((_, program)) = awk_program(cmd) else { return Class::ReadOnly };
+            let scan = scan_awk(&program);
+            if scan.runs_commands {
+                return Class::Ask("awk program runs shell commands".into());
+            }
+            if scan.dynamic_write {
+                return Class::Ask("awk program writes to a computed file name".into());
+            }
+            if !scan.writes.is_empty() || awk_inplace(cmd) {
+                return Class::Dev;
+            }
+            return Class::ReadOnly;
+        }
+        "tar" | "bsdtar" | "gtar" => {
+            let first = args.first().map(String::as_str).unwrap_or("");
+            let cluster_has = |c: char| (!first.starts_with("--") && first.contains(c)) || has_short(c);
+            if args.iter().any(|a| {
+                ["--use-compress-program", "--to-command", "--checkpoint-action", "--info-script", "--new-volume-script", "--rsh-command", "--rmt-command"]
+                    .iter()
+                    .any(|o| a.starts_with(o))
+            }) || has("-I") || has("-F")
+            {
+                return Class::Ask("tar option runs an external program".into());
+            }
+            if cluster_has('P') || has("--absolute-names") {
+                return Class::Ask("tar with absolute member names can write anywhere".into());
+            }
+        }
+        "zip" if has("-TT") || has_prefix("--unzip-command") || has_prefix("-TT=") => {
+            return Class::Ask("zip runs a custom test command".into());
+        }
+        "fd" | "fdfind" if has("-x") || has("-X") || has_prefix("--exec") => {
+            return Class::Ask(format!("`{name} --exec` runs a command for each match"));
+        }
+        "rg" if has_prefix("--pre") => return Class::Ask("`rg --pre` runs a preprocessor command".into()),
+        "less" | "more" if args.iter().any(|a| a.starts_with('+') && (a.contains('!') || a.contains('|'))) => {
+            return Class::Ask(format!("`{name}` initial command runs a shell command"));
+        }
+        "less" | "more" if has("-o") || has("-O") || has_prefix("--log-file") || has_prefix("--LOG-FILE") || has_prefix("-o") || has_prefix("-O") => {
+            return Class::Dev;
+        }
+        "man" if has("-P") || has_prefix("--pager") || has("-H") || has_prefix("--html") || has("-B") || has_prefix("--browser") || has_prefix("-P") => {
+            return Class::Ask("`man` with a custom pager or browser runs a command".into());
+        }
+        "sort" if has_prefix("--compress-program") => return Class::Ask("`sort --compress-program` runs a program".into()),
+        "split" | "gsplit" if has_prefix("--filter") => return Class::Ask("`split --filter` runs a command".into()),
+        "fzf" if args.iter().any(|a| ["--preview", "--bind", "--listen", "--with-shell"].iter().any(|o| a.starts_with(o))) => {
+            return Class::Ask("`fzf` preview/bind runs commands".into());
+        }
+        "bat" | "batcat" | "delta" if has_prefix("--pager") => return Class::Ask(format!("`{name} --pager` runs a command")),
+        "sqlite3" if args.iter().any(|a| {
+            let t = a.trim_start();
+            [".shell", ".system", ".output", ".once", ".save", ".backup", ".load", ".excel", ".import", ".clone"].iter().any(|d| t.contains(d))
+        }) || has("-cmd") || has("-init") =>
+        {
+            return Class::Ask("sqlite3 dot-command can run programs or write files".into());
+        }
+        "history" if has_prefix("-w") || has_prefix("-a") || has("-c") => return Class::Ask("`history` writes a history file".into()),
+        "sdiff" | "iconv" | "tree" if has("-o") || has_prefix("--output") => return Class::Dev,
+        "xxd" if positionals(cmd, &["-c", "-g", "-l", "-o", "-s", "-n", "-C", "-cols", "-len", "-seek", "-name"]).len() >= 2 => {
+            return Class::Dev;
+        }
+        "yq" if has("-i") || has_prefix("--inplace") => return Class::Dev,
+        "sort" | "base64" | "uniq" | "xxd" if has_prefix("-o") || has_prefix("--output") || (has("-r") && name == "xxd") => {
+            return Class::Dev;
+        }
+        "uniq" if positionals(cmd, &["-f", "-s"]).len() >= 2 => return Class::Dev,
+        "xargs" | "env" | "time" | "nice" | "nohup" | "timeout" | "gtimeout" | "command" | "exec" | "builtin" => {
+            return Class::ReadOnly; // bare wrapper (the wrapped command is analyzed separately)
+        }
+        "sysctl" if has("-w") || args.iter().any(|a| a.contains('=')) => return Class::Ask("changes kernel state".into()),
+        "ifconfig" if args.len() > 1 => return Class::Ask("changes network configuration".into()),
+        "git" => return classify_git(cmd),
+        "rsync" => {
+            if has("-e") || has_prefix("--rsh") || has_prefix("--rsync-path") || args.iter().any(|a| a.starts_with("-e") && !a.starts_with("--")) {
+                return Class::Ask("`rsync -e/--rsync-path` runs a command".into());
+            }
+            if has_prefix("--delete") || has_prefix("--remove-source-files") {
+                return Class::Ask("rsync deletes files".into());
+            }
+            if args.iter().any(|a| is_remote_spec(a)) {
+                return Class::Ask("network access (rsync to a remote host)".into());
+            }
+            return Class::Dev;
+        }
+        "chmod" if has_short('R') && args.iter().any(|a| a == "/" || a == "~") => {
+            return Class::Ask("recursive chmod on a root directory".into());
+        }
+        "xcrun" | "xcode-select" => {
+            return if has("-f") || has("--find") || has_prefix("--show-") || has("-p") || has("--print-path") || has("-v") {
+                Class::ReadOnly
+            } else if name == "xcrun" {
+                Class::Dev
+            } else {
+                Class::Ask("changes the active developer directory".into())
+            };
+        }
+        "tee" if args.iter().all(|a| a.starts_with('-')) => return Class::ReadOnly,
+        // Hand work to other (unsandboxed) processes: apps, launchd jobs, Shortcuts.
+        "open" | "lsappinfo" | "automator" | "shortcuts" | "launchctl" | "lsregister" | "qlmanage" | "say" => {
+            return Class::Strict(format!("`{name}` runs programs outside the sandbox"));
+        }
+        _ => {}
+    }
+
+    if matches!(name, "cp" | "gcp" | "ln" | "gln" | "install" | "ginstall" | "ditto" | "mv" | "rsync") {
+        for (i, a) in positionals(cmd, &["-S", "--suffix", "-t", "--target-directory", "-m", "-o", "-g", "--mode", "--owner", "--group"]) {
+            if !cmd.arg_is_dynamic(i) && copies_locked_binary(a) {
+                return Class::Deny(format!(
+                    "`{name} {a}` copies or links a hard-locked program under another name, which would bypass the lock"
+                ));
+            }
+        }
+    }
+
+    if let Some(c) = classify_package_manager(cmd) {
+        return c;
+    }
+    if is_read_only_tool(name) {
+        return Class::ReadOnly;
+    }
+    if is_dev_tool(name) || is_python(name) {
+        return Class::Dev;
+    }
+    if is_network_tool(name) {
+        return Class::Ask(format!("network access (`{name}`)"));
+    }
+    if cmd.program.contains('/') {
+        return Class::Ask(format!("runs a local program `{}`", cmd.program));
+    }
+    Class::Ask(format!("unknown command `{name}`"))
+}
+
+fn deny_reason(name: &str) -> String {
+    match name {
+        "rm" | "unlink" | "rmdir" | "shred" | "srm" => {
+            format!("`{name}` is hard-locked: delete files with the VCS `delete_file` tool (it can be undone)")
+        }
+        "kill" | "killall" | "pkill" | "xkill" => format!("`{name}` is hard-locked: agents may not signal processes"),
+        "sudo" | "su" | "doas" => format!("`{name}` is hard-locked: no privilege escalation"),
+        _ => format!("`{name}` is hard-locked (system-level command)"),
+    }
+}
+
+fn is_remote_spec(a: &str) -> bool {
+    // host:path or user@host:path (but not C:\ or ./a:b)
+    match a.find(':') {
+        Some(i) => {
+            let host = &a[..i];
+            !host.is_empty() && !host.contains('/') && !a.starts_with('-')
+        }
+        None => false,
+    }
+}
+
+fn first_positional(cmd: &SimpleCommand, with_value: &[&str]) -> Option<(usize, String)> {
+    let mut i = 1;
+    while i < cmd.argv.len() {
+        let a = cmd.argv[i].as_str();
+        if a == "--" {
+            return cmd.argv.get(i + 1).map(|s| (i + 1, s.clone()));
+        }
+        if a.starts_with('-') && a.len() > 1 {
+            i += if with_value.contains(&a) { 2 } else { 1 };
+            continue;
+        }
+        return Some((i, a.to_string()));
+    }
+    None
+}
+
+fn classify_shell(cmd: &SimpleCommand) -> Class {
+    let name = cmd.name();
+    let reads_stdin_flag = cmd
+        .args()
+        .iter()
+        .take_while(|a| a.starts_with('-') && *a != "--")
+        .any(|a| !a.starts_with("--") && a[1..].contains('s'));
+    // With `-s` the script is stdin and every positional is an argument.
+    let script = if reads_stdin_flag {
+        None
+    } else {
+        first_positional(cmd, &["-o", "+o", "-O", "+O", "--rcfile", "--init-file"])
+    };
+    let stdin_from_pipe = cmd.stdin_piped
+        && !cmd.redirects.iter().any(|r| matches!(r.kind, RedirectKind::Read | RedirectKind::Heredoc | RedirectKind::Herestring) && r.fd.is_none_or(|f| f == 0));
+    match script {
+        Some((i, s)) => {
+            let procsub = cmd.arg_is_dynamic(i) && s.starts_with("<(");
+            if procsub || s == "/dev/stdin" || (s == "-" && stdin_from_pipe) || (s == "/dev/fd/0") {
+                return Class::Deny(format!("`{name}` would run code from a pipe or process substitution (e.g. `curl … | sh`)"));
+            }
+            if (name == "source" || name == ".") && stdin_from_pipe && s.starts_with("/dev/") {
+                return Class::Deny("sourcing code from a pipe".into());
+            }
+            if cmd.arg_is_dynamic(i) {
+                return Class::Strict(format!("`{name}` runs a script whose path cannot be resolved"));
+            }
+            Class::Ask(format!("`{name}` runs the script `{s}`, which the policy cannot inspect"))
+        }
+        None => {
+            if stdin_from_pipe || (reads_stdin_flag && cmd.stdin_piped) {
+                Class::Deny(format!("piping into a shell interpreter (`… | {name}`) is hard-locked"))
+            } else if name == "source" || name == "." {
+                Class::Strict("`source` without a file".into())
+            } else {
+                Class::Ask(format!("`{name}` reads a script from stdin or starts an interactive shell"))
+            }
+        }
+    }
+}
+
+/// Inline code (`python -c`, `node -e`) gets a quick scan; code read from a pipe is denied.
+fn classify_interpreter(cmd: &SimpleCommand) -> Option<Class> {
+    let name = cmd.name();
+    let code_flags: &[&str] = if is_python(name) {
+        &["-c"]
+    } else {
+        match name {
+            "node" | "nodejs" | "bun" => &["-e", "-p", "--eval", "--print"],
+            "ruby" | "perl" => &["-e", "-E"],
+            "php" => &["-r"],
+            "deno" => &["eval"],
+            "lua" | "luajit" => &["-e"],
+            _ => &[],
+        }
+    };
+    let args = cmd.args();
+    // Inline code?
+    for (i, a) in args.iter().enumerate() {
+        let a = a.as_str();
+        let is_code_flag = code_flags.contains(&a)
+            || (is_python(name) && a.starts_with('-') && !a.starts_with("--") && a.ends_with('c') && a.len() <= 4)
+            || ((name == "perl" || name == "ruby") && a.starts_with('-') && !a.starts_with("--") && (a.ends_with('e') || a.ends_with('E')));
+        if is_code_flag {
+            let code = args.get(i + 1).map(String::as_str).unwrap_or("");
+            if cmd.arg_is_dynamic(i + 2) {
+                return Some(Class::Strict(format!("`{name}` runs inline code that cannot be resolved statically")));
+            }
+            if let Some(api) = dangerous_api(code) {
+                return Some(Class::Ask(format!("inline `{name}` code uses `{api}`")));
+            }
+            return None;
+        }
+        if a == "-m" || a == "--module" {
+            return None;
+        }
+        if !a.starts_with('-') {
+            // a script file
+            if cmd.arg_is_dynamic(i + 1) && a.starts_with("<(") {
+                return Some(Class::Deny(format!("`{name}` would run code from a process substitution")));
+            }
+            if a == "-" || a == "/dev/stdin" {
+                break;
+            }
+            return None;
+        }
+    }
+    // Code fed through a here-doc / here-string (`python3 - <<EOF`).
+    if let Some(r) = cmd.redirects.iter().rev().find(|r| {
+        matches!(r.kind, RedirectKind::Heredoc | RedirectKind::Herestring) && r.fd.is_none_or(|f| f == 0)
+    }) {
+        if let Some(api) = dangerous_api(&r.target) {
+            return Some(Class::Ask(format!("`{name}` here-doc code uses `{api}`")));
+        }
+        return None;
+    }
+    if cmd.stdin_piped && !cmd.redirects.iter().any(|r| r.fd.is_none_or(|f| f == 0) && !r.kind.writes() && r.kind != RedirectKind::Dup) {
+        if matches!(name, "deno" | "bun") {
+            return None; // `bun`/`deno` without a script just prints help
+        }
+        return Some(Class::Deny(format!("piping code into `{name}` is hard-locked (like `curl … | sh`)")));
+    }
+    None
+}
+
+fn dangerous_api(code: &str) -> Option<&'static str> {
+    const APIS: &[&str] = &[
+        "rmtree", "os.remove", "os.unlink", "os.rmdir", "os.removedirs", "os.system", "subprocess", "Popen",
+        "os.kill", "unlinkSync", "rmSync", "rmdirSync", "fs.rm", "fs.unlink", "child_process", "execSync",
+        "spawnSync", "process.kill", "FileUtils.rm", "File.delete", "system(", "exec(", "`", "unlink(",
+        "Deno.remove", "Bun.spawn", "shell_exec", "passthru", "unlink", "rmdir", "rm_rf", "rm_r", "os.popen",
+        "shutil.move", "Path.unlink", "kill", "Process.kill", "IO.popen", "spawn", "fork", "popen", "proc_open",
+        "pcntl_exec", "os.exec", "pty.", "ctypes", "Deno.run", "Deno.Command", "Bun.$", "posix_spawn", "System.cmd",
+        "open3", "Open3", "%x", "qx", "|-", "-|", "syscall",
+    ];
+    APIS.iter().find(|a| code.contains(*a)).copied()
+}
+
+fn classify_git(cmd: &SimpleCommand) -> Class {
+    let args = cmd.args();
+    // Global options that can run arbitrary programs or escape the workspace.
+    for (i, a) in args.iter().enumerate() {
+        if Some(i + 1) == subcommand_index(cmd) {
+            break;
+        }
+        if a == "-c" || a.starts_with("--config-env") || a.starts_with("--exec-path=") {
+            return Class::Ask("`git -c` can override hooks, aliases and helpers".into());
+        }
+    }
+    let Some(si) = subcommand_index(cmd) else {
+        return Class::ReadOnly; // `git --version`, `git` (help)
+    };
+    let sub = cmd.argv[si].as_str();
+    let rest = &cmd.argv[si + 1..];
+    let has = |f: &str| rest.iter().any(|a| a == f);
+    let has_prefix = |p: &str| rest.iter().any(|a| a.starts_with(p));
+    let has_short = |c: char| rest.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a[1..].contains(c));
+    let positional: Vec<&String> = rest.iter().filter(|a| !a.starts_with('-')).collect();
+    let destructive = |what: &str| Class::Ask(format!("destructive git operation: `git {what}`"));
+    // Options that run arbitrary programs, whatever the subcommand.
+    if has_prefix("--upload-pack") || has_prefix("--receive-pack") || has_prefix("--exec") || has_prefix("--extcmd")
+        || has_prefix("--open-files-in-pager") || has_prefix("--ext-diff")
+    {
+        return Class::Ask(format!("`git {sub}` option runs an external program"));
+    }
+    match sub {
+        "rebase" if has_short('x') || has_short('i') => return Class::Ask("`git rebase --exec/-i` runs commands".into()),
+        "difftool" | "mergetool" if has_short('x') || has_prefix("--tool") || has_short('t') => {
+            return Class::Ask(format!("`git {sub}` runs an external tool"));
+        }
+        "grep" if has("-O") || has_prefix("-O") => return Class::Ask("`git grep -O` runs a pager command".into()),
+        "bisect" if positional.first().is_some_and(|s| s.as_str() == "run") => {
+            return Class::Ask("`git bisect run` runs an arbitrary command".into());
+        }
+        "clone" if has("-u") => return Class::Ask("`git clone -u` runs an upload-pack program".into()),
+        "archive" if has_prefix("--remote") => return Class::Ask("`git archive --remote` contacts a remote".into()),
+        _ => {}
+    }
+    match sub {
+        "status" | "log" | "diff" | "show" | "blame" | "annotate" | "grep" | "ls-files" | "ls-tree" | "ls-remote"
+        | "rev-parse" | "rev-list" | "describe" | "shortlog" | "cat-file" | "show-ref" | "whatchanged" | "help"
+        | "version" | "var" | "count-objects" | "merge-base" | "name-rev" | "check-ignore" | "check-attr"
+        | "check-ref-format" | "for-each-ref" | "cherry" | "range-diff" | "show-branch" | "verify-commit"
+        | "verify-tag" | "fsck" | "diff-tree" | "diff-files" | "diff-index" | "get-tar-commit-id" => Class::ReadOnly,
+        "branch" => {
+            if has_short('D') || has_short('d') || has("--delete") || has_short('f') || has("--force") || has_short('M') || has_short('C') {
+                destructive("branch -D/-d/-f/-M")
+            } else if positional.is_empty() || has("--list") || has("-l") || has("-a") || has("-r") || has("-v") || has("-vv") || has("--show-current") || has_prefix("--contains") || has_prefix("--merged") {
+                Class::ReadOnly
+            } else {
+                Class::Dev
+            }
+        }
+        "tag" => {
+            if has_short('d') || has("--delete") || has_short('f') || has("--force") {
+                destructive("tag -d/-f")
+            } else if positional.is_empty() || has("-l") || has("--list") {
+                Class::ReadOnly
+            } else {
+                Class::Dev
+            }
+        }
+        "remote" => match positional.first().map(|s| s.as_str()) {
+            None | Some("show") | Some("get-url") => Class::ReadOnly,
+            Some("remove") | Some("rm") | Some("set-url") | Some("prune") => destructive("remote remove/set-url/prune"),
+            _ => Class::Dev,
+        },
+        "stash" => match positional.first().map(|s| s.as_str()) {
+            Some("list") | Some("show") => Class::ReadOnly,
+            Some("drop") | Some("clear") => destructive("stash drop/clear"),
+            _ => Class::Dev,
+        },
+        "reflog" => match positional.first().map(|s| s.as_str()) {
+            Some("expire") | Some("delete") => destructive("reflog expire/delete"),
+            _ => Class::ReadOnly,
+        },
+        "worktree" => match positional.first().map(|s| s.as_str()) {
+            Some("list") => Class::ReadOnly,
+            Some("remove") | Some("prune") => destructive("worktree remove/prune"),
+            _ => Class::Dev,
+        },
+        "notes" => match positional.first().map(|s| s.as_str()) {
+            None | Some("list") | Some("show") => Class::ReadOnly,
+            Some("remove") | Some("prune") => destructive("notes remove"),
+            _ => Class::Dev,
+        },
+        "submodule" => match positional.first().map(|s| s.as_str()) {
+            None | Some("status") | Some("summary") => Class::ReadOnly,
+            Some("deinit") => destructive("submodule deinit"),
+            Some("foreach") => Class::Ask("`git submodule foreach` runs arbitrary commands".into()),
+            _ => Class::Dev,
+        },
+        "config" => {
+            let reading = has("--get") || has("--get-all") || has("--get-regexp") || has("--list") || has("-l")
+                || has("--show-origin") || positional.len() <= 1 && !has("--unset") && !has("--unset-all")
+                || positional.first().map(|s| s.as_str()) == Some("get") || positional.first().map(|s| s.as_str()) == Some("list");
+            if reading {
+                return Class::ReadOnly;
+            }
+            let key = positional.iter().find(|p| p.contains('.')).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+            if key.starts_with("alias.") || key.starts_with("core.hookspath") || key.starts_with("core.sshcommand")
+                || key.starts_with("core.editor") || key.starts_with("core.pager") || key.starts_with("core.fsmonitor")
+                || key.starts_with("core.gitproxy") || key.starts_with("core.askpass") || key.starts_with("core.worktree")
+                || key.starts_with("diff.external") || key.starts_with("sequence.editor") || key.starts_with("pager.")
+                || key.starts_with("interactive.difffilter") || key.starts_with("uploadpack.") || key.starts_with("filter.")
+                || key.ends_with(".program") || key.ends_with(".driver") || key.ends_with(".textconv") || key.ends_with(".cmd")
+                || key.ends_with(".path") && key.starts_with("difftool") || key.ends_with(".path") && key.starts_with("mergetool")
+                || key.contains("helper") || key.starts_with("credential") || key.ends_with(".command")
+                || key.starts_with("include") || has("--global") || has("--system") || has_prefix("--file") || has("-f")
+            {
+                return Class::Ask("git config that can run programs or affects global config".into());
+            }
+            Class::Dev
+        }
+        "push" => {
+            let force = has_short('f') || has_prefix("--force") || has("--mirror") || has("--delete") || has_short('d')
+                || has("--prune") || positional.iter().skip(1).any(|r| r.starts_with('+') || r.starts_with(':'));
+            if force { destructive("push --force/--delete/--mirror") } else { Class::Dev }
+        }
+        "reset" => {
+            if has("--hard") || has("--merge") { destructive("reset --hard") } else { Class::Dev }
+        }
+        "clean" => {
+            if has_short('n') || has("--dry-run") { Class::ReadOnly } else { destructive("clean") }
+        }
+        "checkout" => {
+            if has_short('f') || has("--force") || has("--") || has(".") || has("--ours") || has("--theirs") || has("-p") {
+                destructive("checkout -f / checkout -- <paths>")
+            } else {
+                Class::Dev
+            }
+        }
+        "switch" => {
+            if has_short('f') || has("--force") || has("--discard-changes") || has_short('C') { destructive("switch --discard-changes/-C") } else { Class::Dev }
+        }
+        "restore" => {
+            if (has("--staged") || has_short('S')) && !has("--worktree") && !has_short('W') { Class::Dev } else { destructive("restore (discards working-tree changes)") }
+        }
+        "rm" => destructive("rm (use the VCS delete_file tool)"),
+        "update-ref" => {
+            if has_short('d') { destructive("update-ref -d") } else { Class::Ask("`git update-ref` rewrites refs".into()) }
+        }
+        "filter-branch" | "filter-repo" | "replace" | "prune" | "gc" | "repack" | "prune-packed" | "lfs" => {
+            if sub == "gc" && !has("--prune=now") && !has("--aggressive") { Class::Dev } else { destructive(sub) }
+        }
+        "add" | "commit" | "merge" | "rebase" | "cherry-pick" | "revert" | "fetch" | "pull" | "init" | "clone"
+        | "mv" | "apply" | "am" | "format-patch" | "bisect" | "mergetool" | "difftool" | "archive" | "bundle"
+        | "sparse-checkout" | "maintenance" | "rerere" | "stage" | "citool" | "request-pull" => Class::Dev,
+        _ => Class::Ask(format!("unknown git subcommand or alias `git {sub}`")),
+    }
+}
+
+fn classify_package_manager(cmd: &SimpleCommand) -> Option<Class> {
+    let name = cmd.name();
+    let args = cmd.args();
+    let has = |f: &str| args.iter().any(|a| a == f);
+    let sub = || subcommand_index(cmd).map(|i| cmd.argv[i].as_str()).unwrap_or("");
+    let global = has("-g") || has("--global") || args.iter().any(|a| a.starts_with("--location=global"));
+    match name {
+        "cargo" => match sub() {
+            "publish" | "login" | "logout" | "owner" | "yank" | "install" | "uninstall" => {
+                Some(Class::Ask(format!("`cargo {}` affects state outside the workspace", sub())))
+            }
+            _ => Some(Class::Dev),
+        },
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            let s = sub();
+            if matches!(s, "publish" | "unpublish" | "login" | "logout" | "adduser" | "owner" | "access" | "token" | "deprecate" | "dist-tag" | "team" | "org" | "profile" | "link") {
+                Some(Class::Ask(format!("`{name} {s}` affects state outside the workspace")))
+            } else if global || (name == "yarn" && s == "global") {
+                Some(Class::Ask(format!("global `{name}` install")))
+            } else {
+                Some(Class::Dev)
+            }
+        }
+        "pip" | "pip3" => {
+            if has("--user") || args.iter().any(|a| a.starts_with("--target") || a.starts_with("--prefix") || a == "--break-system-packages") {
+                Some(Class::Ask("pip install outside a virtual environment".into()))
+            } else {
+                Some(Class::Dev)
+            }
+        }
+        "uv" | "poetry" | "pdm" | "hatch" => {
+            let s = sub();
+            if matches!(s, "publish") || (name == "uv" && s == "tool" && args.iter().any(|a| a == "install")) {
+                Some(Class::Ask(format!("`{name} {s}` affects state outside the workspace")))
+            } else {
+                Some(Class::Dev)
+            }
+        }
+        "gem" => match sub() {
+            "push" | "yank" | "owner" | "signin" | "signout" | "install" | "uninstall" | "update" => {
+                Some(Class::Ask(format!("`gem {}` affects state outside the workspace", sub())))
+            }
+            _ => Some(Class::Dev),
+        },
+        "go" => match sub() {
+            "install" => Some(Class::Ask("`go install` writes outside the workspace".into())),
+            _ => Some(Class::Dev),
+        },
+        "swift" | "dotnet" | "mvn" | "gradle" | "gradlew" => {
+            let s = sub();
+            if matches!(s, "publish" | "deploy" | "nuget") {
+                Some(Class::Ask(format!("`{name} {s}` publishes artifacts")))
+            } else {
+                Some(Class::Dev)
+            }
+        }
+        "twine" => Some(Class::Ask("`twine` uploads packages".into())),
+        _ => None,
+    }
+}
+
+// ───────────────────────── sed / awk program scanning ─────────────────────────
+
+/// The sed scripts of a command: `-e X`, `--expression=X`, else the first positional.
+pub(crate) fn sed_scripts(cmd: &SimpleCommand) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let argv = &cmd.argv;
+    let mut i = 1;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if a == "-e" || a == "--expression" {
+            if let Some(v) = argv.get(i + 1) {
+                out.push((i + 1, v.clone()));
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("--expression=") {
+            out.push((i, v.to_string()));
+        } else if a.starts_with("-e") && !a.starts_with("--") && a.len() > 2 {
+            out.push((i, a[2..].to_string()));
+        }
+        i += 1;
+    }
+    if out.is_empty()
+        && let Some((i, p)) = positionals(cmd, &["-e", "-f", "--expression", "--file", "-l", "-i"]).into_iter().next()
+    {
+        // `sed -i '' 's/a/b/' f` (macOS): the empty suffix is not the script.
+        let p = if p.is_empty() {
+            positionals(cmd, &["-e", "-f", "--expression", "--file", "-l"]).into_iter().nth(1).map(|(_, s)| s).unwrap_or("")
+        } else {
+            p
+        };
+        out.push((i, p.to_string()));
+    }
+    out
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct SedScan {
+    /// Runs shell commands (`e` command or `s///e` flag).
+    pub exec: bool,
+    /// Files written by `w`/`W` commands and `s///w` flags.
+    pub writes: Vec<String>,
+}
+
+/// Find `w FILE`, `W FILE`, `s///w FILE`, `e` and `s///e` in a sed script.
+pub(crate) fn scan_sed(script: &str) -> SedScan {
+    let mut scan = SedScan::default();
+    let b: Vec<char> = script.chars().collect();
+    let n = b.len();
+    let mut i = 0;
+    let rest_of_line = |i: &mut usize| -> String {
+        let start = *i;
+        while *i < n && b[*i] != '\n' {
+            *i += 1;
+        }
+        b[start..*i].iter().collect::<String>().trim().to_string()
+    };
+    // Skip a delimited section starting after the delimiter; returns index after the closing delimiter.
+    let skip_delim = |mut i: usize, d: char| -> usize {
+        while i < n {
+            if b[i] == '\\' {
+                i += 2;
+                continue;
+            }
+            if b[i] == d {
+                return i + 1;
+            }
+            i += 1;
+        }
+        n
+    };
+    while i < n {
+        let c = b[i];
+        if c.is_whitespace() || c == ';' || c == '{' || c == '}' || c == '!' {
+            i += 1;
+            continue;
+        }
+        // Addresses.
+        if c.is_ascii_digit() || c == '$' || c == ',' || c == '~' || c == '+' {
+            i += 1;
+            continue;
+        }
+        if c == '/' {
+            i = skip_delim(i + 1, '/');
+            if i < n && (b[i] == 'I' || b[i] == 'M') {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '\\' && i + 1 < n {
+            let d = b[i + 1];
+            i = skip_delim(i + 2, d);
+            continue;
+        }
+        i += 1;
+        match c {
+            's' | 'y' if i < n => {
+                let d = b[i];
+                let mid = skip_delim(i + 1, d);
+                i = skip_delim(mid, d);
+                if c == 'y' {
+                    continue;
+                }
+                // Flags.
+                while i < n && b[i] != ';' && b[i] != '\n' && b[i] != '}' {
+                    match b[i] {
+                        'w' | 'W' => {
+                            i += 1;
+                            scan.writes.push(rest_of_line(&mut i));
+                            break;
+                        }
+                        'e' => {
+                            scan.exec = true;
+                            i += 1;
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            'w' | 'W' => scan.writes.push(rest_of_line(&mut i)),
+            'e' => {
+                scan.exec = true;
+                rest_of_line(&mut i);
+            }
+            'r' | 'R' | 'a' | 'i' | 'c' | ':' | 'b' | 't' | 'T' | 'v' => {
+                // Text / file name / label up to the end of the line (`;` ends labels in GNU sed).
+                if matches!(c, 'b' | 't' | 'T' | ':' | 'v') {
+                    while i < n && b[i] != ';' && b[i] != '\n' && b[i] != '}' {
+                        i += 1;
+                    }
+                } else {
+                    rest_of_line(&mut i);
+                }
+            }
+            _ => {}
+        }
+    }
+    scan.writes.retain(|w| !w.is_empty());
+    scan
+}
+
+/// gawk `-i inplace` / `--include=inplace`.
+fn awk_inplace(cmd: &SimpleCommand) -> bool {
+    let argv = &cmd.argv;
+    argv.iter().enumerate().any(|(i, a)| {
+        ((a == "-i" || a == "--include") && argv.get(i + 1).is_some_and(|v| v == "inplace"))
+            || a == "-iinplace"
+            || a == "--include=inplace"
+    })
+}
+
+/// The awk program text (first operand after options taking values).
+pub(crate) fn awk_program(cmd: &SimpleCommand) -> Option<(usize, String)> {
+    positionals(cmd, &["-v", "-F", "-f", "-i", "--include", "-l", "--load", "--assign", "--field-separator"])
+        .into_iter()
+        .next()
+        .map(|(i, p)| (i, p.to_string()))
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct AwkScan {
+    pub runs_commands: bool,
+    /// String-literal redirection targets of `print`/`printf`.
+    pub writes: Vec<String>,
+    /// A `print > expr` whose target is not a string literal.
+    pub dynamic_write: bool,
+}
+
+/// Scan an awk program for `system()`, pipes (`cmd | getline`, `print | cmd`,
+/// `|&`) and output redirections (`print > "file"`), skipping strings and
+/// regex literals.
+pub(crate) fn scan_awk(prog: &str) -> AwkScan {
+    let mut scan = AwkScan::default();
+    let b: Vec<char> = prog.chars().collect();
+    let n = b.len();
+    let mut i = 0;
+    let mut in_print = false;
+    let mut depth = 0i32;
+    let mut prev_sig: char = ';'; // last significant (non-space) char outside literals
+    let mut word = String::new();
+    let string_end = |mut i: usize| -> usize {
+        while i < n {
+            match b[i] {
+                '\\' => i += 2,
+                '"' => return i + 1,
+                _ => i += 1,
+            }
+        }
+        n
+    };
+    while i < n {
+        let c = b[i];
+        if c.is_ascii_alphanumeric() || c == '_' {
+            word.push(c);
+            i += 1;
+            continue;
+        }
+        if !word.is_empty() {
+            match word.as_str() {
+                "print" | "printf" => in_print = true,
+                "system" => scan.runs_commands = true,
+                _ => {}
+            }
+            word.clear();
+            prev_sig = 'a';
+        }
+        match c {
+            '"' => {
+                i = string_end(i + 1);
+                prev_sig = '"';
+                continue;
+            }
+            '/' if matches!(prev_sig, ';' | '{' | '}' | '(' | ',' | '!' | '~' | '&' | '|' | '\n' | '?' | ':' | '=') => {
+                // Regex literal.
+                i += 1;
+                while i < n && b[i] != '/' && b[i] != '\n' {
+                    if b[i] == '\\' {
+                        i += 1;
+                    }
+                    if b[i] == '[' {
+                        while i < n && b[i] != ']' {
+                            i += 1;
+                        }
+                    }
+                    i += 1;
+                }
+                i += 1;
+                prev_sig = '/';
+                continue;
+            }
+            '#' => {
+                while i < n && b[i] != '\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ';' | '{' | '}' | '\n' => {
+                in_print = false;
+                depth = 0;
+            }
+            '|' => {
+                if i + 1 < n && b[i + 1] == '|' {
+                    i += 2;
+                    prev_sig = '|';
+                    continue;
+                }
+                scan.runs_commands = true;
+            }
+            '>' if in_print && depth <= 0 => {
+                i += 1;
+                if i < n && b[i] == '>' {
+                    i += 1;
+                }
+                while i < n && (b[i] == ' ' || b[i] == '\t') {
+                    i += 1;
+                }
+                if i < n && b[i] == '"' {
+                    let end = string_end(i + 1);
+                    let lit: String = b[i + 1..end.saturating_sub(1).max(i + 1)].iter().collect();
+                    let after = b[end..].iter().find(|c| !matches!(c, ' ' | '\t')).copied();
+                    if matches!(after, None | Some(';') | Some('}') | Some('\n')) {
+                        scan.writes.push(lit);
+                    } else {
+                        scan.dynamic_write = true; // "dir/" name
+                    }
+                    i = end;
+                } else {
+                    scan.dynamic_write = true;
+                }
+                prev_sig = '"';
+                continue;
+            }
+            _ => {}
+        }
+        if !c.is_whitespace() {
+            prev_sig = c;
+        } else if c == '\n' {
+            prev_sig = '\n';
+        }
+        i += 1;
+    }
+    if word == "system" {
+        scan.runs_commands = true;
+    }
+    scan
+}
+
+/// Does a `cp`/`ln` source name a hard-locked program (`/bin/rm`, a link to it)?
+fn copies_locked_binary(src: &str) -> bool {
+    let base = crate::parse::basename(src);
+    if is_hard_locked(base) && (src.starts_with('/') || src.contains('/')) {
+        return true;
+    }
+    if src.starts_with('/') {
+        let real = crate::pathutil::real_path(std::path::Path::new(src));
+        if let Some(name) = real.file_name().and_then(|n| n.to_str())
+            && is_hard_locked(name)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Positional (non-flag) arguments, skipping values of options in `with_value`.
+pub(crate) fn positionals<'a>(cmd: &'a SimpleCommand, with_value: &[&str]) -> Vec<(usize, &'a str)> {
+    let mut out = Vec::new();
+    let mut i = 1;
+    let mut after_dd = false;
+    while i < cmd.argv.len() {
+        let a = cmd.argv[i].as_str();
+        if !after_dd && a == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+        if !after_dd && a.starts_with('-') && a.len() > 1 {
+            i += if with_value.contains(&a) { 2 } else { 1 };
+            continue;
+        }
+        out.push((i, a));
+        i += 1;
+    }
+    out
+}
+
+/// A path a command will write to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Target {
+    pub path: String,
+    pub dynamic: bool,
+}
+
+/// Value of `-o FILE`, `-oFILE`, `--output FILE` or `--output=FILE`.
+fn option_values(cmd: &SimpleCommand, short: &[&str], long: &[&str]) -> Vec<Target> {
+    let mut out = Vec::new();
+    let argv = &cmd.argv;
+    let mut i = 1;
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        if a == "--" {
+            break;
+        }
+        if short.contains(&a) || long.contains(&a) {
+            if let Some(v) = argv.get(i + 1) {
+                out.push(Target { path: v.clone(), dynamic: cmd.arg_is_dynamic(i + 1) });
+            }
+            i += 2;
+            continue;
+        }
+        for l in long {
+            if let Some(v) = a.strip_prefix(&format!("{l}=")) {
+                out.push(Target { path: v.to_string(), dynamic: cmd.arg_is_dynamic(i) });
+            }
+        }
+        for s in short {
+            if a.len() > s.len() && a.starts_with(s) && !a.starts_with("--") && s.len() == 2 {
+                out.push(Target { path: a[s.len()..].to_string(), dynamic: cmd.arg_is_dynamic(i) });
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Paths a command writes, from its arguments and redirections.
+pub(crate) fn write_targets(cmd: &SimpleCommand) -> Vec<Target> {
+    let mut out: Vec<Target> = cmd
+        .redirects
+        .iter()
+        .filter(|r| r.kind.writes())
+        .map(|r| Target { path: r.target.clone(), dynamic: r.dynamic })
+        .collect();
+    if cmd.opaque.is_some() {
+        return out;
+    }
+    let pos_targets = |with_value: &[&str], skip_first: bool| -> Vec<Target> {
+        positionals(cmd, with_value)
+            .into_iter()
+            .skip(if skip_first { 1 } else { 0 })
+            .map(|(i, p)| Target { path: p.to_string(), dynamic: cmd.arg_is_dynamic(i) })
+            .collect()
+    };
+    let name = cmd.name();
+    match name {
+        "cp" | "ln" | "install" | "ditto" => {
+            let t = option_values(cmd, &["-t"], &["--target-directory"]);
+            if !t.is_empty() {
+                out.extend(t);
+            } else {
+                let p = pos_targets(&["-S", "-m", "-o", "-g", "--suffix", "--mode", "--owner", "--group"], false);
+                match p.len() {
+                    0 => {}
+                    1 if name == "ln" => out.push(Target { path: ".".into(), dynamic: false }),
+                    1 => {}
+                    _ => out.push(p.last().unwrap().clone()),
+                }
+            }
+        }
+        "rsync" | "scp" => {
+            let p = pos_targets(&["-e", "--rsh", "-f", "--filter", "--exclude", "--include", "-i", "-P", "-o", "-F"], false);
+            if p.len() >= 2 {
+                let last = p.last().unwrap().clone();
+                if !is_remote_spec(&last.path) {
+                    out.push(last);
+                }
+            }
+        }
+        "mv" => {
+            let t = option_values(cmd, &["-t"], &["--target-directory"]);
+            out.extend(t);
+            out.extend(pos_targets(&["-S", "--suffix"], false));
+        }
+        "touch" => out.extend(pos_targets(&["-r", "-t", "-d", "-A"], false)),
+        "mkdir" => out.extend(pos_targets(&["-m", "--mode"], false)),
+        "tee" | "truncate" | "mkfifo" | "sponge" => out.extend(pos_targets(&["-s", "--size", "-r", "--reference", "-m"], false)),
+        "chmod" | "chgrp" => out.extend(pos_targets(&["--reference"], true)),
+        "awk" | "gawk" | "mawk" | "nawk" => {
+            if let Some((i, program)) = awk_program(cmd) {
+                let dynamic = cmd.arg_is_dynamic(i);
+                out.extend(scan_awk(&program).writes.into_iter().map(|w| Target { path: w, dynamic }));
+                if awk_inplace(cmd) {
+                    out.extend(positionals(cmd, &["-v", "-F", "-f", "-i", "--include", "-l", "--load"]).into_iter().skip(1)
+                        .map(|(i, p)| Target { path: p.to_string(), dynamic: cmd.arg_is_dynamic(i) }));
+                }
+            }
+        }
+        "less" | "more" => out.extend(option_values(cmd, &["-o", "-O"], &["--log-file", "--LOG-FILE"])),
+        "sdiff" | "iconv" | "tree" => out.extend(option_values(cmd, &["-o"], &["--output"])),
+        "xxd" => {
+            let p = positionals(cmd, &["-c", "-g", "-l", "-o", "-s", "-n", "-C", "-cols", "-len", "-seek", "-name"]);
+            if let Some((i, a)) = p.get(1) {
+                out.push(Target { path: a.to_string(), dynamic: cmd.arg_is_dynamic(*i) });
+            }
+        }
+        "yq" if cmd.args().iter().any(|a| a == "-i" || a.starts_with("--inplace")) => {
+            out.extend(pos_targets(&["-o", "--output-format", "-p", "--input-format", "--from-file", "--indent", "-I"], true));
+        }
+        "sed" | "gsed" => {
+            for (i, script) in sed_scripts(cmd) {
+                let dynamic = cmd.arg_is_dynamic(i);
+                out.extend(scan_sed(&script).writes.into_iter().map(|w| Target { path: w, dynamic }));
+            }
+            let in_place = cmd.args().iter().any(|a| a.starts_with("-i") || a.starts_with("--in-place") || (a.starts_with('-') && !a.starts_with("--") && a.contains('i')));
+            if in_place {
+                let explicit_script = cmd.args().iter().any(|a| a == "-e" || a == "-f" || a.starts_with("--expression") || a.starts_with("--file"));
+                let mut p: Vec<(usize, &str)> = positionals(cmd, &["-e", "-f", "--expression", "--file", "-l"]);
+                // macOS `sed -i '' …`: the empty suffix is a separate word.
+                if let Some(idx) = cmd.argv.iter().position(|a| a == "-i")
+                    && let Some(next) = cmd.argv.get(idx + 1)
+                        && (next.is_empty() || (next.starts_with('.') && !next.contains('/'))) {
+                            p.retain(|(i, _)| *i != idx + 1);
+                        }
+                let skip = if explicit_script { 0 } else { 1 };
+                out.extend(p.into_iter().skip(skip).map(|(i, s)| Target { path: s.to_string(), dynamic: cmd.arg_is_dynamic(i) }));
+            }
+        }
+        "perl" => {
+            if cmd.args().iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('i')) {
+                out.extend(pos_targets(&["-e", "-E", "-I", "-M", "-m"], false));
+            }
+        }
+        "sort" | "base64" | "patch" | "rustc" | "swiftc" | "cc" | "gcc" | "g++" | "c++" | "clang" | "clang++" | "ld" | "go" | "curl" => {
+            out.extend(option_values(cmd, &["-o"], &["--output", "--out-dir"]));
+        }
+        "uniq" => {
+            let p = pos_targets(&["-f", "-s"], false);
+            if p.len() >= 2 {
+                out.push(p[1].clone());
+            }
+        }
+        "wget" => {
+            out.extend(option_values(cmd, &["-O", "-P"], &["--output-document", "--directory-prefix"]));
+        }
+        "unzip" => out.extend(option_values(cmd, &["-d"], &[])),
+        "tar" | "bsdtar" | "gtar" => {
+            out.extend(option_values(cmd, &["-C"], &["--directory"]));
+            // Creating an archive: `tar -czf out.tgz …` / `tar cf out.tar …`.
+            let first = cmd.argv.get(1).map(String::as_str).unwrap_or("");
+            let cluster = first.trim_start_matches('-');
+            if (cluster.contains('c') || cluster.contains('r') || cluster.contains('u')) && cluster.ends_with('f') && !first.starts_with("--")
+                && let Some(v) = cmd.argv.get(2) {
+                    out.push(Target { path: v.clone(), dynamic: cmd.arg_is_dynamic(2) });
+                }
+        }
+        "zip" => {
+            if let Some(t) = pos_targets(&["-x", "-i", "-b", "-n", "-t", "-tt"], false).into_iter().next() {
+                out.push(t);
+            }
+        }
+        "find" => {
+            out.extend(option_values(cmd, &["-fprint", "-fprint0", "-fls"], &[]));
+            let argv = &cmd.argv;
+            if let Some(i) = argv.iter().position(|a| a == "-fprintf")
+                && let Some(v) = argv.get(i + 1) {
+                    out.push(Target { path: v.clone(), dynamic: cmd.arg_is_dynamic(i + 1) });
+                }
+        }
+        "git" => {
+            if let Some(si) = subcommand_index(cmd) {
+                // `git log/diff/show --output=FILE`, `git format-patch -o DIR`.
+                let argv = &cmd.argv;
+                let mut j = si + 1;
+                while j < argv.len() {
+                    let a = argv[j].as_str();
+                    if a == "--" {
+                        break;
+                    }
+                    if a == "--output" || a == "--output-directory" || (a == "-o" && argv[si] == "format-patch") {
+                        if let Some(v) = argv.get(j + 1) {
+                            out.push(Target { path: v.clone(), dynamic: cmd.arg_is_dynamic(j + 1) });
+                        }
+                        j += 2;
+                        continue;
+                    }
+                    if let Some(v) = a.strip_prefix("--output=").or_else(|| a.strip_prefix("--output-directory=")) {
+                        out.push(Target { path: v.to_string(), dynamic: cmd.arg_is_dynamic(j) });
+                    }
+                    j += 1;
+                }
+                if cmd.argv[si] == "clone" {
+                    let p: Vec<_> = cmd.argv[si + 1..].iter().enumerate().filter(|(_, a)| !a.starts_with('-')).collect();
+                    if p.len() >= 2 {
+                        let (j, a) = p[1];
+                        out.push(Target { path: a.clone(), dynamic: cmd.arg_is_dynamic(si + 1 + j) });
+                    }
+                }
+                // `git -C dir status` reads; only writing subcommands write there.
+                let writes = !matches!(classify_git(cmd), Class::ReadOnly);
+                for (i, a) in cmd.argv[..si].iter().enumerate().filter(|_| writes) {
+                    if a == "-C" || a == "--work-tree" || a == "--git-dir" {
+                        if let Some(v) = cmd.argv.get(i + 1) {
+                            out.push(Target { path: v.clone(), dynamic: cmd.arg_is_dynamic(i + 1) });
+                        }
+                    } else if let Some(v) = a.strip_prefix("--work-tree=").or_else(|| a.strip_prefix("--git-dir=")) {
+                        out.push(Target { path: v.to_string(), dynamic: cmd.arg_is_dynamic(i) });
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::parse;
+
+    fn targets(s: &str) -> Vec<String> {
+        parse(s).iter().flat_map(write_targets).map(|t| t.path).collect()
+    }
+
+    #[test]
+    fn write_target_extraction() {
+        assert_eq!(targets("cp a b /tmp/dest"), ["/tmp/dest"]);
+        assert_eq!(targets("cp -t /x a b"), ["/x"]);
+        assert_eq!(targets("mv a ../b"), ["a", "../b"]);
+        assert_eq!(targets("touch x y"), ["x", "y"]);
+        assert_eq!(targets("mkdir -p -m 755 a/b"), ["a/b"]);
+        assert_eq!(targets("echo hi > out 2>&1 >> log"), ["out", "log"]);
+        assert_eq!(targets("sed -i '' 's/a/b/' f1 f2"), ["f1", "f2"]);
+        assert_eq!(targets("sed -i 's/a/b/' f1"), ["f1"]);
+        assert_eq!(targets("sed -e 's/a/b/' -i f1"), ["f1"]);
+        assert_eq!(targets("sed 's/a/b/' f1"), Vec::<String>::new());
+        assert_eq!(targets("tar -czf /tmp/x.tgz src"), ["/tmp/x.tgz"]);
+        assert_eq!(targets("tar -xzf a.tgz -C /opt"), ["/opt"]);
+        assert_eq!(targets("curl -o /etc/x https://a"), ["/etc/x"]);
+        assert_eq!(targets("git clone https://x/y.git /tmp/y"), ["/tmp/y"]);
+        assert_eq!(targets("sort -o out.txt in.txt"), ["out.txt"]);
+        assert_eq!(targets("ln -s target"), ["."]);
+        assert_eq!(targets("chmod 755 a b"), ["a", "b"]);
+    }
+
+    #[test]
+    fn hard_locks() {
+        for n in ["rm", "kill", "sudo", "mkfs.ext4", "newfs_apfs", "chown", "osascript"] {
+            assert!(is_hard_locked(n), "{n}");
+        }
+        assert!(!is_hard_locked("cargo"));
+    }
+}

@@ -1,0 +1,225 @@
+//! Category / channel / thread operations and per-category runtimes
+//! (VCS repo + code index + watcher).
+
+use crate::core::{CatRt, Core, RpcResult, blocking, vcs_err};
+use mlc_index::CodeIndex;
+use mlc_protocol::*;
+use mlc_vcs::{MAIN_BRANCH, Repo};
+use parking_lot::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Open (or create) the VCS repo and code index of a category. With
+/// `import`, the project root is snapshotted into `main` first.
+pub(crate) async fn open_category_rt(core: &Arc<Core>, id: CategoryId, root: &Path, import: Option<String>) -> RpcResult<Arc<CatRt>> {
+    let vcs_dir = core.cfg.vcs_dir(id);
+    let index_dir = core.cfg.index_dir(id);
+    let root = root.to_path_buf();
+    blocking(move || {
+        let repo = Repo::init_or_open(&vcs_dir).map_err(vcs_err)?;
+        if let Some(msg) = import {
+            repo.import_dir(&root, MAIN_BRANCH, Author::System, &msg)
+                .map_err(|e| RpcError::bad_request(format!("cannot import {}: {e}", root.display())))?;
+        }
+        if !repo.has_branch(MAIN_BRANCH) {
+            repo.create_empty_branch(MAIN_BRANCH, None).map_err(vcs_err)?;
+        }
+        let index = if root.is_dir() {
+            match CodeIndex::open(&index_dir, &root) {
+                Ok(i) => Some(i),
+                Err(e) => {
+                    tracing::warn!("open index for {}: {e}", root.display());
+                    None
+                }
+            }
+        } else {
+            tracing::warn!("category root {} is missing; index disabled", root.display());
+            None
+        };
+        Ok(Arc::new(CatRt { id, root, repo, index, watcher: Mutex::new(None) }))
+    })
+    .await
+}
+
+/// Refresh the index in the background (→ `IndexUpdated`), then watch the root.
+pub(crate) fn start_indexing(core: &Arc<Core>, rt: Arc<CatRt>) {
+    let Some(idx) = rt.index.clone() else { return };
+    let core = core.clone();
+    tokio::spawn(async move {
+        let category = rt.id;
+        match idx.refresh_async().await {
+            Ok(stats) => core.publish(Event::IndexUpdated { category, stats }),
+            Err(e) => tracing::warn!("index refresh of {}: {e}", rt.root.display()),
+        }
+        let still_there = core.cats.read().get(&category).is_some_and(|r| Arc::ptr_eq(r, &rt));
+        if !core.cfg.index_watch || core.is_shutting_down() || !still_there {
+            return;
+        }
+        let bus = core.bus.clone();
+        match idx.watch(move |r| {
+            if r.changed() {
+                let _ = bus.send(Event::IndexUpdated { category, stats: r.stats.clone() });
+            }
+        }) {
+            Ok(w) => *rt.watcher.lock() = Some(w),
+            Err(e) => tracing::warn!("watch {}: {e}", rt.root.display()),
+        }
+    });
+}
+
+/// Load the runtimes of every stored category (daemon start).
+pub(crate) async fn load_categories(core: &Arc<Core>) -> anyhow::Result<()> {
+    for cat in core.store.list_categories()? {
+        match open_category_rt(core, cat.id, &cat.root, None).await {
+            Ok(rt) => {
+                core.cats.write().insert(cat.id, rt.clone());
+                start_indexing(core, rt);
+            }
+            Err(e) => tracing::warn!("category {} ({}): {}", cat.name, cat.id, e.message),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn create_category(core: &Arc<Core>, name: &str, root: PathBuf) -> RpcResult<Category> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err(RpcError::bad_request("category name is empty"));
+    }
+    let root = expand_tilde(root);
+    if !root.is_absolute() {
+        return Err(RpcError::bad_request(format!("project root must be an absolute path: {}", root.display())));
+    }
+    let root = tokio::fs::canonicalize(&root).await.map_err(|e| RpcError::bad_request(format!("{}: {e}", root.display())))?;
+    if !root.is_dir() {
+        return Err(RpcError::bad_request(format!("{} is not a directory", root.display())));
+    }
+    let id = CategoryId::new();
+    let rt = match open_category_rt(core, id, &root, Some(format!("Import {name}"))).await {
+        Ok(rt) => rt,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(core.cfg.category_dir(id));
+            return Err(e);
+        }
+    };
+    let cat = Category { id, name, root, position: core.store.next_category_position()?, created_ms: now_ms() };
+    if let Err(e) = core.store.insert_category(&cat) {
+        drop(rt);
+        let _ = std::fs::remove_dir_all(core.cfg.category_dir(id));
+        return Err(e.into());
+    }
+    core.cats.write().insert(id, rt.clone());
+    core.publish(Event::CategoryUpserted(cat.clone()));
+    if core.cfg.create_general_channel {
+        create_channel(core, id, "general", ChannelKind::Text, None)?;
+    }
+    start_indexing(core, rt);
+    Ok(cat)
+}
+
+pub(crate) async fn delete_category(core: &Arc<Core>, id: CategoryId) -> RpcResult<()> {
+    core.category(id)?;
+    core.stop_agents_where(|a| a.category == id).await;
+    let rt = core.cats.write().remove(&id);
+    if let Some(rt) = rt
+        && let Some(w) = rt.watcher.lock().take()
+    {
+        drop(w);
+    }
+    core.store.delete_category(id)?;
+    let dir = core.cfg.category_dir(id);
+    tokio::task::spawn_blocking(move || {
+        if dir.exists()
+            && let Err(e) = std::fs::remove_dir_all(&dir)
+        {
+            tracing::warn!("remove {}: {e}", dir.display());
+        }
+    });
+    core.publish(Event::CategoryDeleted { id });
+    Ok(())
+}
+
+pub(crate) fn create_channel(core: &Core, category: CategoryId, name: &str, kind: ChannelKind, topic: Option<String>) -> RpcResult<Channel> {
+    core.category(category)?;
+    let name = name.trim().trim_start_matches('#').trim().to_string();
+    if name.is_empty() {
+        return Err(RpcError::bad_request("channel name is empty"));
+    }
+    ensure_channel_name_free(core, category, &name, None)?;
+    let ch = Channel {
+        id: ChannelId::new(),
+        category,
+        name,
+        kind,
+        topic: topic.filter(|t| !t.trim().is_empty()),
+        position: core.store.next_channel_position(category)?,
+        created_ms: now_ms(),
+    };
+    core.store.insert_channel(&ch)?;
+    core.publish(Event::ChannelUpserted(ch.clone()));
+    Ok(ch)
+}
+
+/// Channel names are unique per category (case-insensitive), so rooms can be
+/// addressed as `project/#name`.
+pub(crate) fn ensure_channel_name_free(core: &Core, category: CategoryId, name: &str, except: Option<ChannelId>) -> RpcResult<()> {
+    let taken = core.store.list_channels(category)?.into_iter().any(|c| Some(c.id) != except && c.name.eq_ignore_ascii_case(name));
+    if taken {
+        return Err(RpcError::new(ErrorCode::Conflict, format!("a channel named `{name}` already exists in this project")));
+    }
+    Ok(())
+}
+
+/// `base`, or `base-2`, `base-3`, … whichever is not yet a channel name in `category`.
+pub(crate) fn free_channel_name(core: &Core, category: CategoryId, base: &str) -> RpcResult<String> {
+    let names: Vec<String> = core.store.list_channels(category)?.into_iter().map(|c| c.name.to_lowercase()).collect();
+    let mut candidate = base.to_string();
+    let mut n = 2;
+    while names.contains(&candidate.to_lowercase()) {
+        candidate = format!("{base}-{n}");
+        n += 1;
+    }
+    Ok(candidate)
+}
+
+pub(crate) async fn delete_channel(core: &Arc<Core>, id: ChannelId) -> RpcResult<()> {
+    let ch = core.channel(id)?;
+    core.stop_agents_where(|a| a.room.channel == id).await;
+    let removed: Vec<AgentInfo> = core.store.list_agents(Some(ch.category))?.into_iter().filter(|a| a.room.channel == id).collect();
+    core.store.delete_channel(id)?;
+    for a in &removed {
+        core.policy.forget_agent(a.id);
+        core.publish(Event::AgentRemoved { id: a.id, category: ch.category });
+        let dir = a.workdir.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = std::fs::remove_dir_all(dir);
+        });
+    }
+    core.publish(Event::ChannelDeleted { id, category: ch.category });
+    Ok(())
+}
+
+pub(crate) fn create_thread(core: &Core, forum: ChannelId, title: &str, tags: Vec<String>) -> RpcResult<ForumThread> {
+    let ch = core.channel(forum)?;
+    if ch.kind != ChannelKind::Forum {
+        return Err(RpcError::bad_request(format!("#{} is not a forum channel", ch.name)));
+    }
+    let title = title.trim().to_string();
+    if title.is_empty() {
+        return Err(RpcError::bad_request("thread title is empty"));
+    }
+    let now = now_ms();
+    let th = ForumThread { id: ThreadId::new(), channel: forum, category: ch.category, title, tags, created_ms: now, updated_ms: now };
+    core.store.insert_thread(&th)?;
+    core.publish(Event::ThreadUpserted(th.clone()));
+    Ok(th)
+}
+
+fn expand_tilde(p: PathBuf) -> PathBuf {
+    if let Ok(rest) = p.strip_prefix("~")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    p
+}

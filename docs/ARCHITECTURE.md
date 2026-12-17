@@ -1,0 +1,304 @@
+# Malachite — architecture & crate specs
+
+Malachite is a multi-agent coding harness. It has a headless Rust core (`mlcd`
+daemon + `mlc` CLI) and a GPUI desktop client (`malachite`). It is organized
+like a simplified Discord:
+
+```
+Category  = a project (root dir + VCS repo + code index)
+├── # text channel     one agent (or humans) per channel
+├── ▤ forum            each post (ForumThread) is its own room; good for "one agent per task"
+└── …                  every agent can READ every room of its own category, never other categories
+```
+
+Goals, in priority order: **it works end-to-end**, it is fast, it stays simple,
+and its layers are independent of each other.
+
+## Process & layer map
+
+```
+ GPUI app (malachite)            CLI (mlc)            Claude Code (claude -p)
+      │ mlc-ui-state                │                       │ MCP stdio
+      └──────── mlc-client ─────────┴──── mlc mcp ──────────┘
+                     │  Unix socket, length-prefixed JSON (mlc-protocol::wire)
+                     ▼
+                mlcd (mlc-daemon) ── event bus (tokio broadcast<Event>)
+   ┌───────┬────────┬────────┬────────┬─────────┬───────────┬──────────────┐
+ store   auth   providers  claude-   policy     vcs        index         agent
+ SQLite  OAuth  OpenAI,xAI  code     tree-sitter actor VCS  tree-sitter   runtime
+ (WAL)   PKCE   ChatBackend Agent-   bash +      blake3/    symbols,      (actors,
+                            Backend  Seatbelt    zstd packs fuzzy, map    loops, tools)
+```
+
+Hard rules:
+* **`mlc-protocol` is the contract.** Only the orchestrator edits it, and only additively.
+* `mlc-llm` holds the backend traits. `mlc-client` holds the socket client. Both are fixed contracts.
+* Core library crates (store, auth, providers, claude-code, policy, vcs, index, agent) **do not
+  depend on each other**, except `providers → auth` and `claude-code → client`. Only
+  `mlc-daemon` wires them together. `mlc-agent` gets its capabilities through
+  an `AgentEnv` trait that it defines and the daemon implements.
+* UI layering: `theme ← kit ← {nav, chat}`; `workspace` depends only on theme; `state`
+  has no views, only entities; `nav` and `chat` never depend on each other; `ui-app` is
+  the only crate that knows every crate.
+* Everything async runs on Tokio in the core. GPUI code never blocks its foreground thread.
+  The UI owns one dedicated Tokio thread for `mlc-client` and bridges to GPUI over channels.
+
+## On-disk layout
+See `crates/mlc-protocol/src/paths.rs`. Tests MUST set `MLC_HOME` to a temp dir.
+
+---
+
+## Crate specs
+
+### mlc-store — persistence
+`Store::open(path) -> Result<Store>`. `Store` is `Clone + Send + Sync` (Arc inside).
+* SQLite via rusqlite (bundled) with `journal_mode=WAL`, `synchronous=NORMAL`, and a foreign_keys pragma.
+  It uses one writer connection behind a mutex plus a small pool of read connections.
+* Tables: categories, channels, threads, messages (parts as JSON text, indexed by
+  `(channel, thread, id)`), agents (AgentInfo JSON + `backend_session` text), approvals
+  (scope, category nullable, signature, created), permissions (PermissionRequest JSON),
+  settings (key → JSON).
+* API (sync fns; callers use `spawn_blocking` if needed): CRUD for every entity in
+  `mlc_protocol::model`, plus `history(room, before, limit)` (newest-last), `upsert_message`,
+  `list_agents(category?)`, `add_approval/list_approvals/remove_approval`,
+  `get_setting/set_setting`, and `delete_category` (cascades).
+* Schema migrations go through `PRAGMA user_version`.
+
+### mlc-auth — OAuth 2.0 + token store
+* `OAuthConfig { provider, authorize_url, token_url, client_id, scopes, redirect_port,
+  redirect_path, extra_authorize_params }`.
+* `begin_login(cfg) -> LoginFlow { url, fut }`. It binds `127.0.0.1:<redirect_port>`, serves one
+  callback with a tiny HTML "you can close this tab" page, verifies `state`, and exchanges the code
+  using the PKCE S256 verifier.
+* `TokenSet { access_token, refresh_token, id_token, expires_at_ms, account_id, extra }`.
+* `TokenStore` trait. The default is `FileTokenStore` (`paths::auth_dir()/<provider>.json`, mode 0600).
+  `KeychainTokenStore` is behind a flag; unsigned dev builds would otherwise trigger Keychain prompts.
+* `AuthManager { configs, store }`. `access_token(provider)` refreshes automatically 120s before
+  expiry and single-flights each provider. Also `status()`, `logout()`, and `set_api_key()` (an API key is a
+  fallback only for providers with no subscription OAuth, such as xAI; env `XAI_API_KEY`).
+* The OpenAI (ChatGPT subscription, "Sign in with ChatGPT") config mirrors the open-source
+  `openai/codex` CLI login. Issuer `https://auth.openai.com`, public client id
+  `app_EMoamEEZ73f0CkXaXp7hrann`, redirect `http://localhost:1455/auth/callback`,
+  scopes `openid profile email offline_access`, plus extra params
+  `id_token_add_organizations=true&codex_cli_simplified_flow=true&originator=codex_cli_rs`.
+  `account_id` comes from the id_token JWT claim `https://api.openai.com/auth` → `chatgpt_account_id`.
+  **Verify these against `openai/codex` (codex-rs/login) if web access is available.** Keep
+  them in one `consts` table.
+
+### mlc-providers — ChatBackend implementations
+* `OpenAiChat`: a ChatGPT-subscription Responses API endpoint
+  (`https://chatgpt.com/backend-api/codex/responses`). Headers: `Authorization: Bearer`,
+  `chatgpt-account-id`, `OpenAI-Beta: responses=experimental`, `originator: codex_cli_rs`,
+  `session_id`. Body: `model, instructions, input[], tools[{type:"function",name,description,
+  parameters,strict:false}], tool_choice:"auto", parallel_tool_calls:false,
+  reasoning:{effort,summary:"auto"}, store:false, stream:true,
+  include:["reasoning.encrypted_content"]`. Parse the SSE events `response.output_text.delta`,
+  `response.reasoning_summary_text.delta`, `response.output_item.done` (function_call and
+  reasoning items), `response.completed` (usage), and `response.failed`/`error`. Map HTTP
+  401→`Unauthorized`, 429→`RateLimited`, and context errors→`ContextOverflow`. The backend may require
+  Codex's official `instructions`; if so, send those as `instructions` and put Malachite's
+  system prompt in a leading `developer` message. Check codex-rs / opencode for the current
+  behaviour and model slugs. Keep the model list in one table; users can type any id.
+* `OpenAiCompatChat`: generic `/v1/chat/completions` streaming. Used for xAI
+  (`https://api.x.ai/v1`, bearer = OAuth token if configured, else API key) and `Custom`.
+* A `registry(auth) -> Vec<Backend>` helper.
+* Tests use canned SSE byte streams (no network).
+
+### mlc-claude-code — Claude Code backend + MCP bridge
+* `ClaudeCodeBackend: AgentBackend`. It locates `claude` (`which`, then `~/.local/bin/claude`).
+  `start(cfg)` spawns **one long-lived process per agent**:
+  `claude -p --input-format stream-json --output-format stream-json --verbose
+  --include-partial-messages --model <m> --append-system-prompt <s>
+  --mcp-config <json: {"mcpServers":{"malachite":{"command":<mlc>,"args":["mcp","--agent",<id>,"--socket",<sock>]}}}>
+  --permission-prompt-tool mcp__malachite__authorize [--resume <session>]` with `cwd = workdir`.
+  Check flags with `claude --help`; the installed version is 2.1.x. **Never** use
+  `--dangerously-skip-permissions`. Malachite never reads Claude credentials; the user's own
+  `claude` login is used as-is.
+* stdin takes one JSON line per user turn:
+  `{"type":"user","message":{"role":"user","content":[{"type":"text","text":…}]}}`.
+* stdout is JSON lines. `system/init` gives the session_id. `stream_event` gives partial deltas. `assistant`
+  gives text/thinking/tool_use blocks. `user` gives tool_result blocks. `result` marks the end of the turn (usage, is_error).
+  Map these to `AgentEvent`. Interrupt with a `control_request` interrupt or SIGINT.
+* `mcp::serve_stdio(client: mlc_client::Client, agent: AgentId) -> anyhow::Result<()>` is a
+  JSON-RPC 2.0, newline-delimited MCP server (protocol `2025-06-18`). It handles `initialize`,
+  `notifications/initialized`, `tools/list` (= `Request::ListTools` + the `authorize` tool),
+  `tools/call` (`authorize` → `Request::AuthorizeTool` → returns a text content
+  `{"behavior":"allow","updatedInput":…}` or `{"behavior":"deny","message":…}`; anything else →
+  `Request::InvokeTool`), and `ping`.
+* Tests use a fake `claude` script that emits canned stream-json, plus an MCP round-trip test
+  over an in-memory pipe.
+
+### mlc-policy — permissions without the nagging
+* `parse(command) -> Vec<SimpleCommand { argv, redirects, env }>` uses **tree-sitter-bash**.
+  It walks pipelines, lists, subshells, `$(…)`, backticks, `sh|bash|zsh -c '…'` (recursively),
+  `env`/`nohup`/`time`/`nice`/`command`/`exec`/`xargs`/`timeout` wrappers, and `find -exec`/`-delete`.
+  argv0 is normalized by basename (`/bin/rm` → `rm`). A dynamic command name (`$X`) or a parse error → Ask.
+* `Policy` (Arc, Send+Sync): `check_command(&CommandCtx, &str) -> PolicyDecision` and
+  `check_write(&CommandCtx, &Path)`. `CommandCtx { agent, category, workdir, mode }`.
+  * **Hard-locked (Deny, can't be approved from chat):** `rm unlink shred srm rmdir xkill kill killall pkill
+    sudo su doas shutdown reboot halt poweroff dd mkfs* fdisk diskutil launchctl csrutil nvram
+    spctl tccutil security osascript defaults chflags crontab systemsetup networksetup scutil pfctl
+    mount umount chown`, `find -delete`, and piping into a shell interpreter (`curl … | sh`). Deleting
+    files is done with the VCS `delete_file` tool instead, which can be undone.
+  * Read-only tools, common dev tools (cargo, npm/pnpm/yarn/bun, node, python/uv/pip, go, make,
+    git (non-destructive subcommands), rg, ls, cat, sed, …) and writes inside `workdir` → Allow in
+    `WorkspaceWrite`/`FullAuto`. In `ReadOnly`, only read-only commands are allowed. Destructive git
+    (`push --force`, `reset --hard`, `clean -f`), writes outside workdir, and unknown binaries → Ask.
+    In `FullAuto`, Ask becomes Allow; Deny stays Deny.
+  * **Signatures:** `argv0 [subcommand] [sorted flags]`, e.g. `cargo test`, `git commit -m`.
+    Approvals are keyed on the signature and the scope (`Agent`/`Category`/`Global`), so approving
+    "always" means you are never asked again. `approve()`, `revoke()`, `load_approvals(iter)`.
+    Persistence is the daemon's job.
+  * The decision cache is a `DashMap` keyed on (mode, category, command hash) and is cleared when
+    rules change. Target: a cached check under 20µs; a parse under 1ms.
+  * Rules can be overridden in TOML (`policy.toml`: `[[rule]] match = "docker *" decision = "ask"`).
+* `sandbox::exec(ExecRequest { command, cwd, workdir, allow_network, timeout, max_output })
+  -> ExecOutput { exit_code, stdout, stderr, timed_out, truncated }` runs
+  `/usr/bin/sandbox-exec -p <SBPL>` `/bin/bash -lc …`. The SBPL profile allows reads everywhere except
+  `~/.ssh ~/.aws ~/.gnupg ~/Library/Keychains`, and writes only to `workdir`, `$TMPDIR`, `/dev/null`, and
+  cache dirs (`~/.cargo/registry`, `~/.npm`, …). It runs in its own process group and kills the group
+  on timeout. Output keeps the tail up to `max_output`.
+* **macOS TCC:** agents work in `paths::workdir` under Application Support, which TCC does
+  not protect, and the sandboxed child is the daemon's child. Only the daemon touches the
+  user's project root (import/export), so you get at most one prompt per signed daemon
+  binary. `script/sign-dev.sh` signs with a stable identity so approvals survive rebuilds.
+
+### mlc-vcs — Mercurial-inspired, actor-based VCS
+Design goals: millions of small concurrent changes, crash isolation, and cheap per-agent copies.
+* **Object store:** content-addressed with BLAKE3, zstd-compressed. Each writer appends to its
+  **own** segment file (`objects/seg-<writer>-<n>`), so writers never contend. Records are
+  `[hash 32][len u32][flags u8][zstd bytes]`. An in-memory `DashMap<Hash, Loc>` index is rebuilt by
+  scanning segments on open, with a checkpoint file for speed. Reads use mmap. Objects are immutable.
+* **Model:** blobs, per-directory trees (sorted entries `name → (kind, hash, exec bit)`, so
+  structural sharing makes snapshots O(changed dirs)), and changesets
+  `{parents ≤2, tree, author, branch, message, time}`, all serialized with rmp. Ids are BLAKE3 of the encoding.
+* **Branches & op log:** `refs.json` is replaced atomically (write tmp + rename). An append-only
+  `oplog` records every head move `{op, branch, old, new, time, description}`, which gives undo
+  and crash recovery. Branch moves use compare-and-swap per branch, so different branches never block each other.
+* **Actors (Erlang-style):** `Repo::workspace(branch, workdir) -> WorkspaceHandle`. The handle spawns a
+  `BranchActor` (tokio task + mpsc mailbox) that owns the working copy and its dirstate
+  (`path → (mtime, size, ino, hash)`). Messages: `status`, `diff`, `commit`, `delete_file`,
+  `restore`, `sync_from(branch)` (merge), `close`. A supervisor restarts a crashed actor from the
+  op log. The working copy is materialized with APFS `clonefile(2)` from a cached checkout when possible,
+  otherwise by writing the files.
+* **Merge:** a 3-way merge at tree level. Files use `diffy` 3-way. Conflicts are recorded as conflict
+  markers plus a `conflicts` list and are never fatal.
+* **API:** `Repo::init_or_open(dir)`, `import_dir(root, branch, author, msg)` (respects
+  .gitignore and skips `.git`), `branches`, `head`, `create_branch(name, from, owner)`,
+  `log(branch, limit) -> Vec<ChangesetInfo>`, `diff(cs) -> Vec<FileChange>`, `read_file(cs, path)`,
+  `merge(branch, into)`, `export_git(branch, git_root) -> sha` (gix: writes a commit on branch
+  `malachite/<branch>` without touching the user's checked-out branch or worktree).
+* Tests: round-trips, a concurrency test (64 actors × 200 commits on separate branches, then merges),
+  and an `#[ignore]` stress test of 1M blob writes reporting throughput.
+
+### mlc-index — the codebase index ("git index for LLMs")
+* `CodeIndex::open(index_dir, root)`. `refresh() -> IndexStats` is incremental: a (mtime, size)
+  fast path, then a BLAKE3 check, using the `ignore` parallel walker and rayon parsing.
+* Symbols come from tree-sitter queries per language (Rust, TS/TSX, JS, Python, Go, C) written in
+  this crate: definitions with kind, scope (impl/class), 1-based line, and signature (first line, trimmed).
+* `search_symbols(query, limit)` is fuzzy with `nucleo-matcher` over `name` and `scope::name`,
+  boosted for exact/prefix and definition kinds. `grep(regex, limit)` searches file contents with
+  memchr/regex prefilters. `outline(path)`.
+* `repo_map(budget_tokens, focus)` is a compact, token-budgeted project outline: a directory tree
+  plus top-level signatures per file, ranked by focus-query relevance, then by symbol centrality
+  (how often the name appears in other files), then by recency. This is what agents get injected
+  instead of the whole codebase.
+* The snapshot (`snapshot.bin`, rmp) is saved after refresh and loaded on open. `watch()` uses notify
+  with a debounce to refresh changed paths.
+* Targets: a 10k-file repo cold-indexes in under 3s, warm-opens in under 200ms, and searches in under 10ms.
+
+### mlc-agent — agent runtime
+* Defines `AgentEnv` (async trait, implemented by the daemon). It covers: emitting `Event`s and
+  persisting messages, file ops inside the workdir, `exec` through policy and sandbox,
+  `check_permission` → may raise a `PermissionRequest` and await the human, index queries,
+  channel listing/reading/posting within the category, and VCS commit/status/diff/delete.
+* `spawn_agent(info, backend: mlc_llm::Backend, env) -> AgentHandle` (mailbox:
+  `UserMessage`, `Cancel`, `Stop`, `SetMode`). One tokio task per agent.
+* **Chat loop** (OpenAI/xAI/mock): build `ChatRequest` = harness system prompt + spec prompt
+  + repo map (budgeted, announced as `Part::ContextInjected`) + transcript + tools. Stream into a
+  `Streaming` assistant message (deltas → `Event::MessageDelta`). Execute tool calls → `ToolCall`/
+  `ToolResult` parts, and loop until `EndTurn` (max 64 steps). Auto-commit after the turn if
+  anything changed (`Part::Commit`). Compact when estimated tokens exceed 70% of the window by
+  summarizing the older half into one turn.
+* **Agent loop** (Claude Code): forward the user text to `AgentSession::send` and map events to parts.
+  Auto-commit after `TurnDone`.
+* Tools (names are stable because they are exported over MCP): `read_file, write_file,
+  edit_file, delete_file, list_dir, bash, search_symbols, grep, repo_map, outline,
+  list_channels, read_channel, post_message, commit, vcs_status, vcs_diff`.
+  `tool_defs(for_external: bool)`: external (Claude Code) agents get only the collaboration,
+  index and VCS tools, because they have their own file and shell tools.
+  `invoke_tool(name, input) -> ToolOutput` is also used by the daemon for `Request::InvokeTool`.
+* Tests use `mlc_llm::mock::ScriptedChat` and a fake in-memory `AgentEnv`.
+
+### mlc-daemon — `mlcd`
+* Wires everything: `Daemon::start(config) -> DaemonHandle`, which is usable in-process from tests.
+  It serves the Unix socket at `paths::socket_path()` (replacing a stale socket, and refusing to start if
+  another daemon answers `Hello`). One task per connection with subscription filtering.
+  It has a global `broadcast<Event>` bus, and a lagging client gets `Event::Lagged`.
+* Implements every `Request`. CreateCategory = store + `vcs import_dir(root)` into `main`
+  + index open/refresh in the background (`IndexUpdated`). SpawnAgent = create a room per placement,
+  create branch `agent/<slug>-<4 chars>` from `main`, materialize the workdir, and start the agent actor
+  with its backend. SendMessage to a room with a live agent forwards to it. `AuthorizeTool` maps
+  Claude Code tool names: `Bash` → `check_command`; `Edit|Write|MultiEdit|NotebookEdit` → path
+  inside workdir; `Read|Grep|Glob|LS` → allow except secret dirs; `mcp__malachite__*` → allow;
+  others → Ask. Approvals and pending permissions are persisted through the store and reloaded on start.
+* Message persistence: insert on create, apply deltas in memory, upsert on finish plus a
+  throttled checkpoint every 2s.
+* `ProviderId::Custom("mock")` is always registered (`ScriptedChat::echo()`) so the whole stack
+  can be demoed and tested without accounts.
+* Binary `mlcd [--socket P]` logs to `paths::log_path()` and stderr.
+* Integration tests start the daemon in-process on a temp `MLC_HOME`, then exercise category, channel, mock agent,
+  streamed reply, history, permissions, VCS log and symbol search through `mlc-client`.
+
+### mlc-cli — `mlc`
+`mlc daemon` (spawns `mlcd` next to the current exe, detached; `--foreground` execs it),
+`status`, `login|logout <provider>`, `cat ls|new <name> <path>|rm`, `ch ls|new [--forum]`,
+`thread new`, `send <room> <text>`, `tail <room> [-f]`, `chat <room>` (interactive REPL with
+streamed output), `agent spawn|ls|stop`, `perm ls|allow|deny`, `policy check <cat> <cmd>`,
+`search`, `grep`, `map`, `vcs log|branches|diff|merge|export`, and `mcp --agent <id>` (→
+`mlc_claude_code::mcp::serve_stdio`). Rooms are addressed as `project/#channel`,
+`project/forum/<thread title or id>`, or by raw ids. `--json` prints machine-readable output.
+
+### UI crates (GPUI, `gpui/` local checkout)
+GPUI 0.3 API notes: the entry point is `gpui_platform::application().run(|cx: &mut App| …)`.
+`cx.open_window(opts, |window, cx| cx.new(|cx| View::new(window, cx)))` returns a Task; call
+`.detach_and_log_err(cx)`. Views implement `Render`. Read `gpui/crates/gpui/examples/`
+(input.rs for text input, uniform_list.rs/list_example.rs for virtual lists,
+data_table.rs, popover.rs, drag_drop.rs, tree.rs) and `gpui/docs/`; don't guess APIs.
+
+* **mlc-ui-theme** (written): `Theme` Global, `cx.theme()`, `color_for(name)`.
+* **mlc-ui-kit**: Button (primary/ghost/subtle/danger), IconButton, Chip, Badge, Avatar
+  (initials, colored by `color_for`), StatusDot, TextInput (single-line, based on examples/input.rs),
+  TextArea composer (multi-line, Enter submits, Shift-Enter adds a newline), Collapsible, Tabs bar,
+  Markdown renderer (pulldown-cmark → elements: headings, paragraphs, lists, emphasis, inline
+  code, fenced code blocks in mono on `code_bg`, links), CodeBlock, Modal (overlay + card) and
+  simple Form helpers, Tooltip, Divider, and a small fuzzy filter helper. Icons are unicode glyphs.
+* **mlc-ui-workspace**: the `Widget` trait (`kind`, `title`, `save_state`). `WidgetRegistry` Global
+  maps a kind to a factory `(serde_json::Value, &mut Window, &mut App) -> AnyWidget`. `Dock` entity:
+  a layout tree `Split{axis, children, sizes}` | `Tabs{widgets, active}` with draggable resize
+  handles, a tab bar, close/split commands, and `LayoutSnapshot` (serde) save/load. Widgets never
+  reference each other.
+* **mlc-ui-state**: `DataSource` trait (`call(Request) -> BoxFuture<Result<Response,String>>`,
+  `events() -> futures mpsc receiver`). `DaemonSource` runs one std thread with a Tokio runtime and an
+  `mlc_client::Client`, auto-starts `mlcd` if needed, and reconnects. `MockSource` is an
+  in-memory implementation of the protocol with a fake streaming agent (reasoning, a tool call,
+  a permission request), so the UI runs with no daemon. `AppStore` (gpui Entity): categories,
+  channels, threads, messages per room (lazy History), agents, permissions, auth, selection,
+  and connection state. It applies `Event`s and exposes actions (select_room, send_message,
+  create_*, spawn_agent, stop_agent, resolve_permission, set_mode, search_symbols, log/diff…).
+* **mlc-ui-nav**: `SidebarWidget` (app title, a big "New agent" button, collapsible
+  uppercase category headers with a + menu, `#` channels, `▤` forums with nested threads and relative
+  times, agent presence dots plus state, an attention highlight for pending permissions, and an auth/account
+  row at the bottom), `ForumWidget` (post cards plus "New post"), `AgentsWidget`, and a `CommandPalette`
+  (cmd-k: fuzzy jump to a room).
+* **mlc-ui-chat**: `ChatWidget` (header: room name, model chip, permission-mode chip, Chat |
+  Trajectory tabs. Virtualized timeline: author, time, markdown text, collapsible reasoning,
+  compact tool call/result rows, "Context injected · N tokens", commit rows, permission cards with
+  Allow once / Allow always / Deny, a red "This turn failed" status, and a streaming indicator.
+  Composer card at the bottom with a mode chip; Enter sends). Trajectory tab = the chronological tool
+  and commit timeline. `DiffWidget` (VCS log + colored diff). `SymbolSearchWidget`.
+* **mlc-ui-app** (`malachite`): theme init, widget registration, a window (1440×900), and a default
+  layout of `Sidebar | Chat | Tabs[Agents, Diff, Symbols]`, persisted under setting `ui.layout`.
+  `--mock` / `MLC_UI_MOCK=1` uses MockSource. Keybindings: cmd-k palette, cmd-n new agent. Dialogs:
+  new category (name + path), new channel/forum/post, spawn agent (provider, model, placement,
+  prompt), login.

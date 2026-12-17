@@ -1,0 +1,114 @@
+//! Daemon configuration.
+
+use mlc_agent::AgentOptions;
+use mlc_auth::TokenStore;
+use mlc_llm::Backend;
+use mlc_protocol::paths;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Everything [`crate::Daemon::start`] needs. `Default` follows
+/// `mlc_protocol::paths` (so it honours `MLC_HOME` / `MLC_SOCKET`).
+#[derive(Clone)]
+pub struct DaemonConfig {
+    /// Root data dir (db, auth, categories/…). Default `paths::data_dir()`.
+    pub data_dir: PathBuf,
+    /// Unix socket to serve. Default `paths::socket_path()`.
+    pub socket: PathBuf,
+    /// Token store for provider credentials. `None` = `MLC_TOKEN_STORE=keychain`
+    /// → Keychain, else 0600 files under `data_dir/auth`.
+    pub token_store: Option<Arc<dyn TokenStore>>,
+    /// Extra / overriding backends, keyed by their `provider()`. Test hook:
+    /// e.g. a `ScriptedChat` with `provider = Custom("scripted")`.
+    pub extra_backends: Vec<Backend>,
+    /// `claude` binary for Claude Code agents (`None` = locate it at spawn time).
+    pub claude_binary: Option<PathBuf>,
+    /// `mlc` binary handed to Claude Code for the MCP bridge
+    /// (`None` = sibling of the current executable named `mlc`).
+    pub mlc_binary: Option<PathBuf>,
+    /// Run agent shell commands inside `sandbox-exec` (default true).
+    pub sandbox: bool,
+    /// Let sandboxed commands reach the network (default true: package
+    /// managers need it; writes are still confined).
+    pub allow_network: bool,
+    /// Max bytes of stdout/stderr kept per stream for agent commands.
+    pub exec_max_output: usize,
+    /// Throttled checkpoint of streaming messages (default 2s).
+    pub checkpoint_interval: Duration,
+    /// Keep an fs watcher per category index (default true).
+    pub index_watch: bool,
+    /// Respawn agents that were not stopped when the daemon last exited (default true).
+    pub restore_agents: bool,
+    /// Options for every agent actor.
+    pub agent_options: AgentOptions,
+    /// Create a `#general` text channel in new categories (default true).
+    pub create_general_channel: bool,
+    /// Bus capacity (events buffered per lagging client).
+    pub bus_capacity: usize,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            data_dir: paths::data_dir(),
+            socket: paths::socket_path(),
+            token_store: None,
+            extra_backends: Vec::new(),
+            claude_binary: None,
+            mlc_binary: None,
+            sandbox: true,
+            allow_network: true,
+            exec_max_output: 64 * 1024,
+            checkpoint_interval: Duration::from_secs(2),
+            index_watch: true,
+            restore_agents: true,
+            agent_options: AgentOptions::default(),
+            create_general_channel: true,
+            bus_capacity: 4096,
+        }
+    }
+}
+
+impl DaemonConfig {
+    /// Config rooted at `data_dir` (socket = `data_dir/mlcd.sock`), other fields default.
+    pub fn with_data_dir(data_dir: impl Into<PathBuf>) -> Self {
+        let data_dir = data_dir.into();
+        Self { socket: data_dir.join("mlcd.sock"), data_dir, ..Self::default() }
+    }
+
+    pub fn db_path(&self) -> PathBuf { self.data_dir.join("malachite.db") }
+    pub fn auth_dir(&self) -> PathBuf { self.data_dir.join("auth") }
+    pub fn policy_path(&self) -> PathBuf { self.data_dir.join("policy.toml") }
+    pub fn category_dir(&self, id: mlc_protocol::CategoryId) -> PathBuf {
+        self.data_dir.join("categories").join(id.to_string())
+    }
+    pub fn vcs_dir(&self, id: mlc_protocol::CategoryId) -> PathBuf { self.category_dir(id).join("vcs") }
+    pub fn index_dir(&self, id: mlc_protocol::CategoryId) -> PathBuf { self.category_dir(id).join("index") }
+    pub fn workdir(&self, cat: mlc_protocol::CategoryId, agent: mlc_protocol::AgentId) -> PathBuf {
+        self.category_dir(cat).join("work").join(agent.to_string())
+    }
+
+    /// The `mlc` binary path used for Claude Code's MCP bridge.
+    pub fn resolved_mlc_binary(&self) -> PathBuf {
+        if let Some(p) = &self.mlc_binary {
+            return p.clone();
+        }
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("mlc")))
+            .unwrap_or_else(|| PathBuf::from("mlc"))
+    }
+}
+
+impl std::fmt::Debug for DaemonConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonConfig")
+            .field("data_dir", &self.data_dir)
+            .field("socket", &self.socket)
+            .field("extra_backends", &self.extra_backends.iter().map(|b| b.provider().to_string()).collect::<Vec<_>>())
+            .field("sandbox", &self.sandbox)
+            .field("allow_network", &self.allow_network)
+            .finish_non_exhaustive()
+    }
+}

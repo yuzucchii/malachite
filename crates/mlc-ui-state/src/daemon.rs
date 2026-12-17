@@ -1,0 +1,301 @@
+//! [`DaemonSource`]: a [`DataSource`] backed by a real `mlcd` over
+//! `mlc-client`.
+//!
+//! One dedicated std thread owns a Tokio runtime. A supervisor task on it
+//! connects (auto-starting `mlcd` when nothing listens), subscribes to all
+//! events, forwards them to every [`DataSource::events`] receiver, pings the
+//! daemon to detect dead connections and reconnects with backoff. Requests are
+//! spawned onto that runtime and answered through a `futures` oneshot so the
+//! returned futures can be awaited from any executor (GPUI's included).
+
+use crate::source::{BoxFuture, ConnectionState, DataSource, SourceEvent, Subscribers};
+use futures::FutureExt;
+use futures::channel::{mpsc, oneshot};
+use mlc_client::{Client, ClientError};
+use mlc_protocol::{Event, Request, Response};
+use parking_lot::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, watch};
+
+/// Options for [`DaemonSource::with_options`].
+#[derive(Clone, Debug)]
+pub struct DaemonOptions {
+    /// Socket to connect to. Default: `mlc_protocol::paths::socket_path()`.
+    pub socket: PathBuf,
+    /// Name sent in `Hello`.
+    pub client_name: String,
+    /// Spawn `mlcd` when the socket does not answer.
+    pub autostart: bool,
+    /// Explicit `mlcd` binary; default = next to the current exe, then `$PATH`.
+    pub mlcd_path: Option<PathBuf>,
+    /// How long a request waits for a connection before failing.
+    pub connect_wait: Duration,
+    /// Interval of liveness pings.
+    pub ping_interval: Duration,
+    /// A ping not answered within this is a dead connection.
+    pub ping_timeout: Duration,
+    /// Max delay between reconnect attempts.
+    pub max_backoff: Duration,
+}
+
+impl Default for DaemonOptions {
+    fn default() -> Self {
+        Self {
+            socket: mlc_protocol::paths::socket_path(),
+            client_name: "malachite-ui".into(),
+            autostart: true,
+            mlcd_path: None,
+            connect_wait: Duration::from_secs(15),
+            ping_interval: Duration::from_secs(3),
+            ping_timeout: Duration::from_secs(5),
+            max_backoff: Duration::from_secs(5),
+        }
+    }
+}
+
+struct Shared {
+    opts: DaemonOptions,
+    subscribers: Subscribers,
+    state: Mutex<ConnectionState>,
+    conn: watch::Sender<Option<Client>>,
+    handle: tokio::runtime::Handle,
+}
+
+impl Shared {
+    fn set_state(&self, state: ConnectionState) {
+        {
+            let mut cur = self.state.lock();
+            if *cur == state { return; }
+            *cur = state.clone();
+        }
+        self.subscribers.send(SourceEvent::Connection(state));
+    }
+}
+
+/// Signals the runtime thread to stop when the last `DaemonSource` clone drops.
+struct ShutdownGuard {
+    tx: watch::Sender<bool>,
+}
+
+impl Drop for ShutdownGuard {
+    fn drop(&mut self) { self.tx.send_replace(true); }
+}
+
+/// Data source talking to `mlcd`. Cheap to clone.
+#[derive(Clone)]
+pub struct DaemonSource {
+    shared: Arc<Shared>,
+    _guard: Arc<ShutdownGuard>,
+}
+
+impl DaemonSource {
+    /// Start with default options (default socket, autostart on).
+    pub fn start() -> std::io::Result<DaemonSource> { Self::with_options(DaemonOptions::default()) }
+
+    /// Start the runtime thread and begin connecting in the background.
+    pub fn with_options(opts: DaemonOptions) -> std::io::Result<DaemonSource> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("mlc-ui-tokio")
+            .enable_all()
+            .build()?;
+        let (conn, _) = watch::channel(None);
+        let shared = Arc::new(Shared {
+            opts,
+            subscribers: Subscribers::default(),
+            state: Mutex::new(ConnectionState::Connecting),
+            conn,
+            handle: rt.handle().clone(),
+        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let sup = shared.clone();
+        std::thread::Builder::new().name("mlc-ui-daemon".into()).spawn(move || {
+            rt.block_on(supervise(sup, shutdown_rx));
+            rt.shutdown_timeout(Duration::from_millis(200));
+        })?;
+        Ok(DaemonSource { shared, _guard: Arc::new(ShutdownGuard { tx: shutdown_tx }) })
+    }
+
+    /// Socket this source connects to.
+    pub fn socket(&self) -> &Path { &self.shared.opts.socket }
+}
+
+impl DataSource for DaemonSource {
+    fn call(&self, request: Request) -> BoxFuture<Result<Response, String>> {
+        let (tx, rx) = oneshot::channel();
+        let mut conn_rx = self.shared.conn.subscribe();
+        let wait = self.shared.opts.connect_wait;
+        self.shared.handle.spawn(async move {
+            let result = async {
+                let client = match tokio::time::timeout(wait, conn_rx.wait_for(|c| c.is_some())).await {
+                    Ok(Ok(c)) => c.clone().expect("checked by wait_for"),
+                    Ok(Err(_)) => return Err("data source shut down".to_string()),
+                    Err(_) => return Err("not connected to mlcd (timed out waiting for the daemon)".to_string()),
+                };
+                tokio::select! {
+                    r = client.call(request) => r.map_err(|e| e.to_string()),
+                    _ = conn_rx.changed() => Err("connection to mlcd lost".to_string()),
+                }
+            }
+            .await;
+            let _ = tx.send(result);
+        });
+        async move { rx.await.unwrap_or_else(|_| Err("data source shut down".to_string())) }.boxed()
+    }
+
+    fn events(&self) -> mpsc::UnboundedReceiver<SourceEvent> {
+        // Hold the state lock so no transition slips between reading and subscribing.
+        let state = self.shared.state.lock();
+        self.shared.subscribers.subscribe(state.clone())
+    }
+
+    fn connection_state(&self) -> ConnectionState { self.shared.state.lock().clone() }
+
+    fn name(&self) -> &'static str { "daemon" }
+}
+
+async fn supervise(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
+    let min_backoff = Duration::from_millis(250);
+    let mut backoff = min_backoff;
+    let mut last_spawn: Option<Instant> = None;
+    loop {
+        if *shutdown.borrow() { break; }
+        let error = match connect(&shared, &mut last_spawn).await {
+            Ok(client) => {
+                backoff = min_backoff;
+                let err = run_connection(&shared, client, &mut shutdown).await;
+                shared.conn.send_replace(None);
+                err
+            }
+            Err(e) => e,
+        };
+        if *shutdown.borrow() { break; }
+        tracing::debug!("mlc-ui: daemon connection: {error}");
+        shared.set_state(ConnectionState::Disconnected { error });
+        tokio::select! {
+            _ = tokio::time::sleep(backoff) => {}
+            _ = shutdown.changed() => {}
+        }
+        backoff = (backoff * 2).min(shared.opts.max_backoff.max(min_backoff));
+    }
+    shared.conn.send_replace(None);
+}
+
+async fn connect(shared: &Shared, last_spawn: &mut Option<Instant>) -> Result<Client, String> {
+    let opts = &shared.opts;
+    match Client::connect(&opts.socket, &opts.client_name).await {
+        Ok(c) => Ok(c),
+        Err(ClientError::Connect { source, .. }) if opts.autostart && last_spawn.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) => {
+            *last_spawn = Some(Instant::now());
+            let Some(bin) = find_mlcd(opts.mlcd_path.as_deref()) else {
+                return Err(format!("mlcd is not running ({source}) and no `mlcd` binary was found next to the app or on PATH"));
+            };
+            tracing::info!("mlc-ui: starting {}", bin.display());
+            spawn_mlcd(&bin, &opts.socket).map_err(|e| format!("failed to start {}: {e}", bin.display()))?;
+            let mut last = String::new();
+            for _ in 0..60 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                match Client::connect(&opts.socket, &opts.client_name).await {
+                    Ok(c) => return Ok(c),
+                    Err(e) => last = e.to_string(),
+                }
+            }
+            Err(format!("started mlcd but could not connect: {last}"))
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Runs one live connection until it fails; returns the reason.
+async fn run_connection(shared: &Shared, client: Client, shutdown: &mut watch::Receiver<bool>) -> String {
+    // Take the receiver before subscribing so no event is missed.
+    let mut events = client.events();
+    if let Err(e) = client.call(Request::Subscribe { category: None }).await {
+        return format!("subscribe failed: {e}");
+    }
+    shared.conn.send_replace(Some(client.clone()));
+    shared.set_state(ConnectionState::Connected);
+    let mut ping = tokio::time::interval(shared.opts.ping_interval);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping.tick().await; // first tick is immediate
+    let closed = client.closed();
+    tokio::pin!(closed);
+    loop {
+        tokio::select! {
+            _ = &mut closed => return "connection closed by mlcd".into(),
+            ev = events.recv() => match ev {
+                Ok(ev) => shared.subscribers.event(ev),
+                Err(broadcast::error::RecvError::Lagged(n)) => shared.subscribers.event(Event::Lagged { skipped: n }),
+                Err(broadcast::error::RecvError::Closed) => return "event stream closed".into(),
+            },
+            _ = ping.tick() => {
+                if let Err(e) = probe(&client, shared.opts.ping_timeout).await {
+                    return e;
+                }
+            }
+            _ = shutdown.changed() => return "shutting down".into(),
+        }
+    }
+}
+
+/// One liveness probe. Any RPC answer (even an error) proves the daemon is alive.
+async fn probe(client: &Client, timeout: Duration) -> Result<(), String> {
+    if !client.is_connected() {
+        return Err("connection closed".into());
+    }
+    // A request sent after the reader died never resolves, so also watch the writer.
+    let call = client.call(Request::GetSetting { key: "ui.ping".into() });
+    tokio::pin!(call);
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            r = &mut call => return match r {
+                Ok(_) | Err(ClientError::Rpc(_)) => Ok(()),
+                Err(e) => Err(format!("connection lost: {e}")),
+            },
+            _ = &mut deadline => return Err("daemon stopped responding".into()),
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                if !client.is_connected() {
+                    return Err("connection closed".into());
+                }
+            }
+        }
+    }
+}
+
+/// Locate `mlcd`: explicit path, then next to the current executable, then `$PATH`.
+pub fn find_mlcd(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return p.is_file().then(|| p.to_path_buf());
+    }
+    if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+        let p = dir.join("mlcd");
+        if p.is_file() { return Some(p); }
+        // `cargo test` binaries live in target/<profile>/deps.
+        if let Some(p) = dir.parent().map(|d| d.join("mlcd")).filter(|p| p.is_file()) { return Some(p); }
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|d| d.join("mlcd")).find(|p| p.is_file())
+}
+
+fn spawn_mlcd(bin: &Path, socket: &Path) -> std::io::Result<()> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(bin)
+        .arg("--socket")
+        .arg(socket)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // Own process group: the daemon outlives the UI (agents keep running).
+        .process_group(0)
+        .spawn()?;
+    // Reap it if it exits while we are alive.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}

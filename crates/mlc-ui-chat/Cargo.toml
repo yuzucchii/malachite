@@ -1,0 +1,27 @@
+[package]
+name = "mlc-ui-chat"
+description = "Chat widgets: message timeline, parts rendering, composer, trajectory, permission prompts."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gpui.workspace = true
+mlc-protocol.workspace = true
+mlc-ui-theme.workspace = true
+mlc-ui-kit.workspace = true
+mlc-ui-workspace.workspace = true
+mlc-ui-state.workspace = true
+serde_json.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+futures.workspace = true
+gpui_platform.workspace = true
+gpui = { workspace = true, features = ["test-support"] }
+
+[[example]]
+name = "chat_demo"
+path = "examples/chat_demo.rs"

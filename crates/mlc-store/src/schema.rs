@@ -1,0 +1,137 @@
+//! Schema + migrations, versioned through `PRAGMA user_version`.
+//!
+//! Each entry of [`MIGRATIONS`] moves the schema from version `i` to `i + 1`.
+//! Never edit a shipped migration; append a new one.
+
+use crate::error::{Result, StoreError};
+use rusqlite::{Connection, TransactionBehavior};
+
+const V1: &str = r#"
+CREATE TABLE categories (
+    id          TEXT PRIMARY KEY NOT NULL,
+    name        TEXT NOT NULL,
+    root        TEXT NOT NULL,
+    position    INTEGER NOT NULL,
+    created_ms  INTEGER NOT NULL
+);
+
+CREATE TABLE channels (
+    id          TEXT PRIMARY KEY NOT NULL,
+    category    TEXT NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+    name        TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    topic       TEXT,
+    position    INTEGER NOT NULL,
+    created_ms  INTEGER NOT NULL
+);
+CREATE INDEX channels_by_category ON channels(category, position);
+
+CREATE TABLE threads (
+    id          TEXT PRIMARY KEY NOT NULL,
+    channel     TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    category    TEXT NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+    title       TEXT NOT NULL,
+    tags        TEXT NOT NULL,
+    created_ms  INTEGER NOT NULL,
+    updated_ms  INTEGER NOT NULL
+);
+CREATE INDEX threads_by_channel ON threads(channel, updated_ms);
+CREATE INDEX threads_by_category ON threads(category);
+
+-- `seq` gives a stable insertion order (ULIDs created in the same
+-- millisecond are not monotonic); history pages on (channel, thread, seq).
+CREATE TABLE messages (
+    seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+    id          TEXT NOT NULL UNIQUE,
+    category    TEXT NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+    channel     TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    thread      TEXT REFERENCES threads(id) ON DELETE CASCADE,
+    author      TEXT NOT NULL,
+    created_ms  INTEGER NOT NULL,
+    status      TEXT NOT NULL,
+    status_json TEXT NOT NULL,
+    parts       TEXT NOT NULL
+);
+CREATE INDEX messages_by_room ON messages(channel, thread, seq);
+CREATE INDEX messages_by_category ON messages(category);
+CREATE INDEX messages_by_thread ON messages(thread) WHERE thread IS NOT NULL;
+CREATE INDEX messages_streaming ON messages(status) WHERE status = 'streaming';
+
+CREATE TABLE agents (
+    id              TEXT PRIMARY KEY NOT NULL,
+    category        TEXT NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+    channel         TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    thread          TEXT REFERENCES threads(id) ON DELETE CASCADE,
+    created_ms      INTEGER NOT NULL,
+    info            TEXT NOT NULL,
+    backend_session TEXT
+);
+CREATE INDEX agents_by_category ON agents(category, created_ms);
+CREATE INDEX agents_by_room ON agents(channel, thread);
+
+CREATE TABLE approvals (
+    id          INTEGER PRIMARY KEY,
+    scope       TEXT NOT NULL,
+    category    TEXT REFERENCES categories(id) ON DELETE CASCADE,
+    agent       TEXT,
+    signature   TEXT NOT NULL,
+    created_ms  INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX approvals_key
+    ON approvals(scope, ifnull(category, ''), ifnull(agent, ''), signature);
+CREATE INDEX approvals_by_category ON approvals(category);
+
+CREATE TABLE permissions (
+    id          TEXT PRIMARY KEY NOT NULL,
+    category    TEXT NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+    agent       TEXT NOT NULL,
+    pending     INTEGER NOT NULL,
+    created_ms  INTEGER NOT NULL,
+    request     TEXT NOT NULL
+);
+CREATE INDEX permissions_by_category ON permissions(category, created_ms);
+CREATE INDEX permissions_by_agent ON permissions(agent);
+CREATE INDEX permissions_pending ON permissions(pending) WHERE pending = 1;
+
+CREATE TABLE settings (
+    key         TEXT PRIMARY KEY NOT NULL,
+    value       TEXT NOT NULL
+);
+
+-- Removing an agent (directly or through a channel/category cascade) drops
+-- its permission requests and agent-scoped approvals.
+CREATE TRIGGER agents_cleanup AFTER DELETE ON agents BEGIN
+    DELETE FROM permissions WHERE agent = old.id;
+    DELETE FROM approvals WHERE agent = old.id;
+END;
+"#;
+
+/// Ordered list of migrations; `MIGRATIONS[i]` upgrades version `i` → `i + 1`.
+pub(crate) const MIGRATIONS: &[&str] = &[V1];
+
+/// Schema version this build writes.
+pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
+
+pub(crate) fn user_version(conn: &Connection) -> Result<u32> {
+    Ok(conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? as u32)
+}
+
+/// Bring `conn`'s database up to [`SCHEMA_VERSION`]. Each step runs in its own
+/// IMMEDIATE transaction, so concurrent openers never apply a step twice.
+pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
+    loop {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let v = user_version(&tx)?;
+        if v > SCHEMA_VERSION {
+            return Err(StoreError::SchemaTooNew { found: v, supported: SCHEMA_VERSION });
+        }
+        if v == SCHEMA_VERSION {
+            tx.commit()?;
+            return Ok(());
+        }
+        tracing::info!(from = v, to = v + 1, "migrating store schema");
+        tx.execute_batch(MIGRATIONS[v as usize])?;
+        tx.pragma_update(None, "user_version", (v + 1) as i64)?;
+        tx.commit()?;
+    }
+}

@@ -1,0 +1,302 @@
+//! Request dispatch: one `Request` → one `Response`.
+
+use crate::authorize::authorize_tool;
+use crate::backends::{self, API_KEY_SETTING_PREFIX, CUSTOM_PROVIDERS_SETTING};
+use crate::core::{Core, RpcResult, blocking, index_err, vcs_err};
+use crate::env::DaemonEnv;
+use crate::ops;
+use mlc_agent::{AgentCtx, invoke_tool, tool_defs};
+use mlc_auth::AuthError;
+use mlc_policy::CommandCtx;
+use mlc_protocol::*;
+use mlc_vcs::MAIN_BRANCH;
+use std::sync::Arc;
+
+fn auth_err(e: AuthError) -> RpcError {
+    let code = match &e {
+        AuthError::NotConfigured(_) | AuthError::NoOAuth { .. } | AuthError::Config(_) => ErrorCode::BadRequest,
+        AuthError::NotSignedIn(_) | AuthError::Unauthorized(_) => ErrorCode::Unauthorized,
+        AuthError::Transport(_) | AuthError::Timeout => ErrorCode::Unavailable,
+        _ => ErrorCode::Internal,
+    };
+    RpcError::new(code, e.to_string())
+}
+
+/// Handle one request. `Hello`, `Subscribe`, `Unsubscribe` and `Shutdown`
+/// are connection-level and are answered by the server before reaching here;
+/// they are accepted here too (for in-process callers).
+pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response> {
+    Ok(match req {
+        Request::Hello { .. } => Response::Hello { protocol_version: PROTOCOL_VERSION, daemon_version: crate::DAEMON_VERSION.into() },
+        Request::Subscribe { .. } | Request::Unsubscribe { .. } => Response::Ok,
+        Request::Shutdown => {
+            core.request_shutdown();
+            Response::Ok
+        }
+
+        // ── categories ──
+        Request::ListCategories => Response::Categories(core.store.list_categories()?),
+        Request::CreateCategory { name, root } => {
+            let c = core.clone();
+            Response::Category(detached(async move { ops::create_category(&c, &name, root).await }).await?)
+        }
+        Request::RenameCategory { id, name } => {
+            let name = name.trim();
+            if name.is_empty() {
+                return Err(RpcError::bad_request("category name is empty"));
+            }
+            let cat = core.store.rename_category(id, name)?;
+            core.publish(Event::CategoryUpserted(cat.clone()));
+            Response::Category(cat)
+        }
+        Request::DeleteCategory { id } => {
+            let c = core.clone();
+            detached(async move { ops::delete_category(&c, id).await }).await?;
+            Response::Ok
+        }
+
+        // ── channels ──
+        Request::ListChannels { category } => {
+            core.category(category)?;
+            Response::Channels(core.store.list_channels(category)?)
+        }
+        Request::CreateChannel { category, name, kind, topic } => {
+            Response::Channel(ops::create_channel(core, category, &name, kind, topic)?)
+        }
+        Request::RenameChannel { id, name } => {
+            let name = name.trim().trim_start_matches('#').trim();
+            if name.is_empty() {
+                return Err(RpcError::bad_request("channel name is empty"));
+            }
+            let category = core.channel(id)?.category;
+            ops::ensure_channel_name_free(core, category, name, Some(id))?;
+            let ch = core.store.rename_channel(id, name)?;
+            core.publish(Event::ChannelUpserted(ch.clone()));
+            Response::Channel(ch)
+        }
+        Request::DeleteChannel { id } => {
+            let c = core.clone();
+            detached(async move { ops::delete_channel(&c, id).await }).await?;
+            Response::Ok
+        }
+        Request::ListThreads { forum } => {
+            core.channel(forum)?;
+            Response::Threads(core.store.list_threads(forum)?)
+        }
+        Request::CreateThread { forum, title, tags } => Response::Thread(ops::create_thread(core, forum, &title, tags)?),
+
+        // ── messages ──
+        Request::History { room, before, limit } => {
+            core.room_category(room)?;
+            let limit = if limit == 0 { 100 } else { limit.min(1000) };
+            Response::Messages(core.history(room, before, limit)?)
+        }
+        Request::SendMessage { room, text } => Response::Message(core.send_human_message(room, &text)?),
+        Request::CancelMessage { id } => {
+            let rts: Vec<_> = core.agents.read().values().cloned().collect();
+            if let Some(rt) = rts.iter().find(|rt| rt.handle.current_message() == Some(id)) {
+                rt.handle.cancel();
+                return Ok(Response::Ok);
+            }
+            let msg = match core.live_message(id) {
+                Some(m) => m,
+                None => core.store.get_message(id)?.ok_or_else(|| RpcError::not_found(format!("message {id}")))?,
+            };
+            if msg.status == MessageStatus::Streaming
+                && let Author::Agent(a) = msg.author
+                && let Some(rt) = core.agent_rt(a)
+            {
+                rt.handle.cancel();
+            }
+            Response::Ok
+        }
+
+        // ── agents ──
+        Request::ListAgents { category } => Response::Agents(core.list_agents(category)?),
+        Request::SpawnAgent { category, spec, placement, initial_prompt } => {
+            let c = core.clone();
+            Response::Agent(detached(async move { c.spawn_agent(category, spec, placement, initial_prompt).await }).await?)
+        }
+        Request::StopAgent { id } => {
+            core.stop_agent(id).await?;
+            Response::Ok
+        }
+        Request::SetPermissionMode { agent, mode } => {
+            let info = core.store.update_agent(agent, |a| a.spec.permission_mode = mode)?;
+            match core.agent_rt(agent).filter(|rt| rt.handle.is_alive()) {
+                // The actor emits AgentUpserted with the new mode.
+                Some(rt) => {
+                    rt.handle.set_mode(mode);
+                }
+                None => core.publish(Event::AgentUpserted(info)),
+            }
+            Response::Ok
+        }
+
+        // ── permissions ──
+        Request::ListPermissions { category } => Response::Permissions(core.store.list_pending_permissions(category)?),
+        Request::ResolvePermission { id, allow, scope, reason } => {
+            let resolution = if allow { PermissionResolution::Allowed { scope } } else { PermissionResolution::Denied { reason } };
+            core.resolve_permission(id, resolution)?;
+            Response::Ok
+        }
+        Request::CheckCommand { category, command } => {
+            let cat = core.category(category)?;
+            let ctx = CommandCtx::new(AgentId::nil(), category, cat.root, PermissionMode::WorkspaceWrite);
+            Response::Decision(core.policy.check_command(&ctx, &command))
+        }
+
+        // ── tools (MCP bridge) ──
+        Request::ListTools { agent } => {
+            let info = core.agent_info(agent)?;
+            Response::Tools(tool_defs(info.spec.provider == ProviderId::ClaudeCode))
+        }
+        Request::InvokeTool { agent, name, input } => {
+            let info = core.agent_info(agent)?;
+            // Only the tools offered to the agent (`ListTools`): Claude Code
+            // agents get the external set, not `bash`/`write_file` & co, which
+            // would bypass Claude Code's own permission flow.
+            if !tool_defs(info.spec.provider == ProviderId::ClaudeCode).iter().any(|d| d.name == name) {
+                return Err(RpcError::new(ErrorCode::PermissionDenied, format!("tool `{name}` is not available to this agent")));
+            }
+            let ctx = AgentCtx::from_info(&info);
+            let env = DaemonEnv::new(core.clone());
+            Response::ToolOutput(invoke_tool(&*env, &ctx, &name, input).await)
+        }
+        Request::AuthorizeTool { agent, name, input } => authorize_tool(core, agent, &name, input).await?,
+
+        // ── code index ──
+        Request::SearchSymbols { category, query, limit } => {
+            let rt = core.cat_rt(category)?;
+            Response::Symbols(rt.index()?.search_symbols(&query, limit as usize))
+        }
+        Request::Grep { category, pattern, limit } => {
+            let rt = core.cat_rt(category)?;
+            Response::GrepHits(blocking(move || rt.index()?.grep(&pattern, limit as usize).map_err(index_err)).await?)
+        }
+        Request::RepoMap { category, budget_tokens, focus } => {
+            let rt = core.cat_rt(category)?;
+            let budget = if budget_tokens == 0 { 2000 } else { budget_tokens };
+            let m = blocking(move || Ok(rt.index()?.repo_map(budget, focus.as_deref()))).await?;
+            Response::RepoMap { text: m.text, tokens: m.tokens }
+        }
+        Request::IndexStats { category } => Response::IndexStats(core.cat_rt(category)?.index()?.stats()),
+        Request::Reindex { category } => {
+            let rt = core.cat_rt(category)?;
+            let stats = rt.index()?.refresh_async().await.map_err(index_err)?;
+            core.publish(Event::IndexUpdated { category, stats: stats.clone() });
+            Response::IndexStats(stats)
+        }
+
+        // ── VCS ──
+        Request::Branches { category } => {
+            let rt = core.cat_rt(category)?;
+            Response::Branches(blocking(move || Ok(rt.repo.branches())).await?)
+        }
+        Request::Log { category, branch, limit } => {
+            let rt = core.cat_rt(category)?;
+            let branch = branch.filter(|b| !b.trim().is_empty()).unwrap_or_else(|| MAIN_BRANCH.to_string());
+            Response::Log(blocking(move || rt.repo.log(&branch, limit as usize).map_err(vcs_err)).await?)
+        }
+        Request::Diff { category, changeset } => {
+            let rt = core.cat_rt(category)?;
+            Response::Diff(blocking(move || rt.repo.diff(&changeset).map_err(vcs_err)).await?)
+        }
+        Request::Merge { category, branch, into } => {
+            let rt = core.cat_rt(category)?;
+            let into = into.filter(|b| !b.trim().is_empty()).unwrap_or_else(|| MAIN_BRANCH.to_string());
+            let (outcome, info) = blocking(move || {
+                let o = rt.repo.merge_as(&branch, &into, Author::Human).map_err(vcs_err)?;
+                let info = if o.up_to_date { None } else { Some(rt.repo.changeset(&o.head).map_err(vcs_err)?) };
+                Ok((o, info))
+            })
+            .await?;
+            if let Some(changeset) = info {
+                core.publish(Event::Committed { category, changeset });
+            }
+            Response::Merged { head: outcome.head, conflicts: outcome.conflicts }
+        }
+        Request::ExportGit { category, branch } => {
+            let cat = core.category(category)?;
+            let rt = core.cat_rt(category)?;
+            let branch = branch.filter(|b| !b.trim().is_empty()).unwrap_or_else(|| MAIN_BRANCH.to_string());
+            let git_ref = format!("refs/heads/malachite/{branch}");
+            let sha = blocking(move || rt.repo.export_git(&branch, &cat.root).map_err(vcs_err)).await?;
+            tracing::info!("exported category {category} to git commit {sha}");
+            Response::Exported { sha, git_ref }
+        }
+
+        // ── auth / models ──
+        Request::AuthStatus => Response::AuthStatus(backends::auth_status(core)),
+        Request::Login { provider } => login(core, provider).await?,
+        Request::SetApiKey { provider, key } => {
+            let status = core.auth.set_api_key(&provider, key.trim()).map_err(auth_err)?;
+            core.publish(Event::AuthChanged(status));
+            Response::Ok
+        }
+        Request::Logout { provider } => {
+            if !core.auth.providers().contains(&provider) {
+                return Err(RpcError::bad_request(format!("{provider} has no Malachite-managed sign-in")));
+            }
+            let status = core.auth.logout(&provider).map_err(auth_err)?;
+            core.publish(Event::AuthChanged(status));
+            Response::Ok
+        }
+        Request::ListModels { provider } => Response::Models(backends::list_models(core, provider).await),
+
+        // ── settings ──
+        Request::GetSetting { key } => {
+            if key.starts_with(API_KEY_SETTING_PREFIX) {
+                // Secrets are write-only.
+                Response::Setting(None)
+            } else {
+                Response::Setting(core.store.get_setting(&key)?)
+            }
+        }
+        Request::SetSetting { key, value } => {
+            if let Some(p) = key.strip_prefix(API_KEY_SETTING_PREFIX) {
+                let provider: ProviderId = p.parse().map_err(RpcError::bad_request)?;
+                let k = value.as_str().unwrap_or("");
+                let status = core.auth.set_api_key(&provider, k).map_err(auth_err)?;
+                core.publish(Event::AuthChanged(status));
+            } else {
+                core.store.set_setting(&key, &value)?;
+                if key == CUSTOM_PROVIDERS_SETTING {
+                    backends::reload_backends(core);
+                }
+            }
+            Response::Ok
+        }
+    })
+}
+
+async fn login(core: &Arc<Core>, provider: ProviderId) -> RpcResult<Response> {
+    if provider == ProviderId::ClaudeCode {
+        return Err(RpcError::bad_request("Claude Code uses your own `claude` login: run `claude` in a terminal to sign in"));
+    }
+    if !core.auth.providers().contains(&provider) {
+        return Err(RpcError::bad_request(format!("{provider} has no sign-in")));
+    }
+    let pending = core.auth.login(&provider).await.map_err(auth_err)?;
+    let url = pending.url.clone();
+    let core2 = core.clone();
+    tokio::spawn(async move {
+        let status = match pending.fut.await {
+            Ok(s) => s,
+            Err(AuthError::Cancelled) => core2.auth.status_of(&provider),
+            Err(e) => {
+                tracing::warn!("login to {provider} failed: {e}");
+                AuthStatus { provider: provider.clone(), state: AuthState::Error { message: e.to_string() } }
+            }
+        };
+        core2.publish(Event::AuthChanged(status));
+    });
+    Ok(Response::AuthUrl { url })
+}
+
+/// Run a lifecycle mutation in its own task: if the requesting client
+/// disconnects (its request tasks are aborted) the mutation still runs to
+/// completion or rolls back, instead of stopping halfway.
+async fn detached<T: Send + 'static>(fut: impl std::future::Future<Output = RpcResult<T>> + Send + 'static) -> RpcResult<T> {
+    tokio::spawn(fut).await.map_err(|e| RpcError::internal(format!("request task failed: {e}")))?
+}

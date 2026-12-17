@@ -1,0 +1,361 @@
+//! Agent lifecycle: spawn (room + branch + workdir + backend), stop, restore
+//! on start, and message routing to live agents.
+
+use crate::core::{AgentRt, Core, RpcResult, blocking, slug, vcs_err};
+use crate::env::DaemonEnv;
+use crate::ops;
+use mlc_agent::{AgentCommand, AgentCtx, spawn_agent_with};
+use mlc_llm::Backend;
+use mlc_protocol::*;
+use mlc_vcs::{MAIN_BRANCH, WorkspaceHandle};
+use std::sync::Arc;
+use std::time::Duration;
+
+const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub(crate) fn text_message(category: CategoryId, room: Room, author: Author, text: &str) -> Message {
+    Message {
+        id: MessageId::new(),
+        category,
+        room,
+        author,
+        created_ms: now_ms(),
+        parts: vec![Part::Text { text: text.to_string() }],
+        status: MessageStatus::Complete,
+    }
+}
+
+impl Core {
+    /// The agent's working copy (live actor's handle, or attach/open by path).
+    pub async fn workspace_for(self: &Arc<Self>, ctx: &AgentCtx) -> RpcResult<WorkspaceHandle> {
+        if let Some(rt) = self.agent_rt(ctx.agent)
+            && !rt.ws.is_closed()
+        {
+            return Ok(rt.ws.clone());
+        }
+        let cat = self.cat_rt(ctx.category)?;
+        cat.repo.workspace(&ctx.branch, &ctx.workdir).await.map_err(vcs_err)
+    }
+
+    /// Post as the human; live agents of the room receive it.
+    pub fn send_human_message(&self, room: Room, text: &str) -> RpcResult<Message> {
+        if text.trim().is_empty() {
+            return Err(RpcError::bad_request("message text is empty"));
+        }
+        let category = self.room_category(room)?;
+        let msg = text_message(category, room, Author::Human, text);
+        self.publish(Event::MessageCreated(msg.clone()));
+        for rt in self.live_agents_in_room(room) {
+            rt.handle.send(AgentCommand::UserMessage { text: text.to_string(), author: Author::Human, message: Some(msg.id) });
+        }
+        Ok(msg)
+    }
+
+    /// Post as an agent (the `post_message` tool). Other live agents of that
+    /// room receive it, rate limited per sender/receiver pair.
+    pub fn post_agent_message(&self, ctx: &AgentCtx, room: Room, text: &str) -> Message {
+        let msg = text_message(ctx.category, room, Author::Agent(ctx.agent), text);
+        self.publish(Event::MessageCreated(msg.clone()));
+        for rt in self.live_agents_in_room(room) {
+            let to = rt.handle.id();
+            if to == ctx.agent {
+                continue;
+            }
+            if self.may_forward(ctx.agent, to) {
+                rt.handle.send(AgentCommand::UserMessage {
+                    text: text.to_string(),
+                    author: Author::Agent(ctx.agent),
+                    message: Some(msg.id),
+                });
+            } else {
+                tracing::warn!("not forwarding message from agent {:?} to {:?}: rate limit (possible ping-pong)", ctx.agent, to);
+            }
+        }
+        msg
+    }
+
+    /// Default model when the spec leaves it empty.
+    async fn default_model(&self, provider: &ProviderId, backend: &Backend) -> String {
+        match provider {
+            ProviderId::OpenAi => mlc_providers::models::default_openai_model().to_string(),
+            ProviderId::Xai => mlc_providers::models::default_xai_model().to_string(),
+            ProviderId::ClaudeCode => "sonnet".to_string(),
+            ProviderId::Custom(_) => {
+                let models = match backend {
+                    Backend::Chat(b) => tokio::time::timeout(Duration::from_secs(3), b.models()).await,
+                    Backend::Agent(b) => tokio::time::timeout(Duration::from_secs(3), b.models()).await,
+                };
+                match models {
+                    Ok(Ok(m)) if !m.is_empty() => m[0].id.clone(),
+                    _ => "default".to_string(),
+                }
+            }
+        }
+    }
+
+    pub async fn spawn_agent(
+        self: &Arc<Self>,
+        category: CategoryId,
+        mut spec: AgentSpec,
+        placement: AgentPlacement,
+        initial_prompt: Option<String>,
+    ) -> RpcResult<AgentInfo> {
+        spec.name = spec.name.trim().to_string();
+        if spec.name.is_empty() {
+            return Err(RpcError::bad_request("agent name is empty"));
+        }
+        self.category(category)?;
+        let cat_rt = self.cat_rt(category)?;
+        let backend = self.backend(&spec.provider).ok_or_else(|| {
+            let mut known: Vec<String> = self.backends.read().keys().map(|p| p.to_string()).collect();
+            known.sort();
+            RpcError::bad_request(format!("provider `{}` is not available (available: {})", spec.provider, known.join(", ")))
+        })?;
+        if spec.model.trim().is_empty() {
+            spec.model = self.default_model(&spec.provider, &backend).await;
+        }
+
+        let _guard = self.lifecycle.lock().await;
+        // 1. Validate the placement before creating anything.
+        enum NewRoom {
+            Channel(String),
+            Thread { forum: ChannelId, title: String },
+            Existing(Room),
+        }
+        let new_room = match placement {
+            AgentPlacement::NewChannel => NewRoom::Channel(ops::free_channel_name(self, category, &slug(&spec.name, 32))?),
+            AgentPlacement::NewForumThread { forum, title } => {
+                let ch = self.channel(forum)?;
+                if ch.category != category {
+                    return Err(RpcError::bad_request("that forum belongs to another category"));
+                }
+                if ch.kind != ChannelKind::Forum {
+                    return Err(RpcError::bad_request(format!("#{} is not a forum channel", ch.name)));
+                }
+                let title = if title.trim().is_empty() { spec.name.clone() } else { title };
+                NewRoom::Thread { forum, title }
+            }
+            AgentPlacement::Existing { room } => {
+                if self.room_category(room)? != category {
+                    return Err(RpcError::bad_request("that room belongs to another category"));
+                }
+                NewRoom::Existing(room)
+            }
+        };
+
+        // 2. Branch + working copy, then the room, then the record; anything
+        //    created is rolled back if a later step fails.
+        let id = AgentId::new();
+        let id_s = id.to_string().to_lowercase();
+        let branch = format!("agent/{}-{}", slug(&spec.name, 24), &id_s[id_s.len() - 4..]);
+        let workdir = self.cfg.workdir(category, id);
+        let mut undo = SpawnUndo { core: self.clone(), repo: cat_rt.repo.clone(), branch: None, workdir: workdir.clone(), room: None, ws: None };
+        {
+            let repo = cat_rt.repo.clone();
+            let (b, w) = (branch.clone(), workdir.clone());
+            blocking(move || {
+                repo.create_branch(&b, MAIN_BRANCH, Some(id)).map_err(vcs_err)?;
+                Ok(())
+            })
+            .await?;
+            undo.branch = Some(branch.clone());
+            blocking(move || std::fs::create_dir_all(&w).map_err(|e| RpcError::internal(format!("create {}: {e}", w.display()))))
+                .await?;
+        }
+        // Canonical path: the sandbox profile and path checks need the real path.
+        let workdir = std::fs::canonicalize(&workdir).unwrap_or(workdir);
+        let ws = cat_rt.repo.workspace(&branch, &workdir).await.map_err(vcs_err)?;
+        undo.ws = Some(ws.clone());
+        let room = match new_room {
+            NewRoom::Channel(name) => {
+                let ch = ops::create_channel(self, category, &name, ChannelKind::Text, None)?;
+                undo.room = Some(CreatedRoom::Channel(ch.id));
+                Room::channel(ch.id)
+            }
+            NewRoom::Thread { forum, title } => {
+                let th = ops::create_thread(self, forum, &title, Vec::new())?;
+                undo.room = Some(CreatedRoom::Thread(th.id));
+                Room::thread(forum, th.id)
+            }
+            NewRoom::Existing(room) => room,
+        };
+
+        let info = AgentInfo {
+            id,
+            category,
+            room,
+            spec,
+            state: AgentState::Idle,
+            branch,
+            workdir,
+            input_tokens: 0,
+            output_tokens: 0,
+            created_ms: now_ms(),
+        };
+        self.store.insert_agent(&info)?;
+        undo.disarm();
+        let info = self.start_actor(info, backend, ws);
+        drop(_guard);
+
+        if let Some(p) = initial_prompt.filter(|p| !p.trim().is_empty()) {
+            self.send_human_message(room, &p)?;
+        }
+        Ok(info)
+    }
+
+    fn start_actor(self: &Arc<Self>, info: AgentInfo, backend: Backend, ws: WorkspaceHandle) -> AgentInfo {
+        let env = DaemonEnv::new(self.clone());
+        let handle = spawn_agent_with(info, backend, env, self.cfg.agent_options.clone());
+        let info = handle.info();
+        self.agents.write().insert(info.id, Arc::new(AgentRt { handle, ws }));
+        info
+    }
+
+    /// Stop one agent (live or not). Its record stays, state `Stopped`.
+    pub async fn stop_agent(self: &Arc<Self>, id: AgentId) -> RpcResult<()> {
+        let rt = self.agents.write().remove(&id);
+        match rt {
+            Some(rt) => stop_rt(&rt).await,
+            None => {
+                self.store.get_agent(id)?.ok_or_else(|| RpcError::not_found(format!("agent {id}")))?;
+            }
+        }
+        self.policy.forget_agent(id);
+        self.drop_agent_index(id);
+        if !self.is_shutting_down()
+            && let Some(info) = self.store.get_agent(id)?
+            && info.state != AgentState::Stopped
+        {
+            let info = self.store.update_agent(id, |a| a.state = AgentState::Stopped)?;
+            self.publish(Event::AgentUpserted(info));
+        }
+        Ok(())
+    }
+
+    /// Stop every live agent matching `pred`; returns their ids.
+    pub async fn stop_agents_where(self: &Arc<Self>, pred: impl Fn(&AgentInfo) -> bool) -> Vec<AgentId> {
+        let rts: Vec<Arc<AgentRt>> = {
+            let mut agents = self.agents.write();
+            let ids: Vec<AgentId> = agents.iter().filter(|(_, rt)| pred(&rt.handle.info())).map(|(id, _)| *id).collect();
+            ids.iter().filter_map(|id| agents.remove(id)).collect()
+        };
+        let ids: Vec<AgentId> = rts.iter().map(|rt| rt.handle.id()).collect();
+        futures::future::join_all(rts.iter().map(|rt| stop_rt(rt))).await;
+        for id in &ids {
+            self.policy.forget_agent(*id);
+            self.drop_agent_index(*id);
+        }
+        ids
+    }
+
+    /// Respawn agents that were not stopped when the daemon last exited.
+    pub async fn restore_agents(self: &Arc<Self>) {
+        let agents = match self.store.list_agents(None) {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::warn!("list agents: {e}");
+                return;
+            }
+        };
+        for info in agents {
+            if info.state == AgentState::Stopped {
+                continue;
+            }
+            let result = if self.cfg.restore_agents { self.restore_one(info.clone()).await } else { Err("agent restore is disabled".to_string()) };
+            if let Err(e) = result {
+                tracing::warn!("agent {:?} ({}) not restored: {e}", info.id, info.spec.name);
+                let state = if self.cfg.restore_agents { AgentState::Failed { error: e } } else { AgentState::Stopped };
+                if let Err(e) = self.store.update_agent(info.id, |a| a.state = state) {
+                    tracing::warn!("update agent {:?}: {e}", info.id);
+                }
+            }
+        }
+    }
+
+    async fn restore_one(self: &Arc<Self>, info: AgentInfo) -> Result<(), String> {
+        let backend = self.backend(&info.spec.provider).ok_or_else(|| format!("provider {} is not available", info.spec.provider))?;
+        let cat = self.cat_rt(info.category).map_err(|e| e.message)?;
+        let ws = cat.repo.workspace(&info.branch, &info.workdir).await.map_err(|e| e.to_string())?;
+        let info = self.start_actor(info, backend, ws);
+        tracing::info!("restored agent {} ({:?})", info.spec.name, info.id);
+        Ok(())
+    }
+}
+
+enum CreatedRoom {
+    Channel(ChannelId),
+    Thread(ThreadId),
+}
+
+/// Rollback of a half-done `spawn_agent` (runs on drop unless disarmed, so
+/// it also covers early `?` returns).
+struct SpawnUndo {
+    core: Arc<Core>,
+    repo: mlc_vcs::Repo,
+    branch: Option<String>,
+    workdir: std::path::PathBuf,
+    room: Option<CreatedRoom>,
+    ws: Option<WorkspaceHandle>,
+}
+
+impl SpawnUndo {
+    fn disarm(&mut self) {
+        self.branch = None;
+        self.room = None;
+        self.ws = None;
+    }
+}
+
+impl Drop for SpawnUndo {
+    fn drop(&mut self) {
+        let Some(branch) = self.branch.take() else { return };
+        tracing::warn!("spawn_agent failed; rolling back branch {branch}");
+        match self.room.take() {
+            Some(CreatedRoom::Channel(id)) => match self.core.channel(id) {
+                Ok(ch) => {
+                    if let Err(e) = self.core.store.delete_channel(id) {
+                        tracing::warn!("rollback: delete channel {id:?}: {e}");
+                    }
+                    self.core.publish(Event::ChannelDeleted { id, category: ch.category });
+                }
+                Err(e) => tracing::warn!("rollback: channel {id:?}: {e}"),
+            },
+            Some(CreatedRoom::Thread(id)) => {
+                if let Err(e) = self.core.store.delete_thread(id) {
+                    tracing::warn!("rollback: delete thread {id:?}: {e}");
+                }
+            }
+            None => {}
+        }
+        let ws = self.ws.take();
+        let repo = self.repo.clone();
+        let workdir = self.workdir.clone();
+        let cleanup = async move {
+            if let Some(ws) = ws {
+                let _ = ws.close().await;
+            }
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(e) = repo.delete_branch(&branch) {
+                    tracing::warn!("rollback: delete branch {branch}: {e}");
+                }
+                let _ = std::fs::remove_dir_all(&workdir);
+            })
+            .await;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) => {
+                h.spawn(cleanup);
+            }
+            Err(_) => tracing::warn!("rollback: no runtime; leaving the branch and workdir behind"),
+        }
+    }
+}
+
+async fn stop_rt(rt: &AgentRt) {
+    if tokio::time::timeout(STOP_TIMEOUT, rt.handle.stop()).await.is_err() {
+        tracing::warn!("agent {:?} did not stop within {STOP_TIMEOUT:?}", rt.handle.id());
+    }
+    if let Err(e) = rt.ws.close().await {
+        tracing::debug!("close workspace of {:?}: {e}", rt.handle.id());
+    }
+}

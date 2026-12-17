@@ -1,0 +1,230 @@
+//! # mlc-daemon — `mlcd`
+//!
+//! Wires every core crate together behind the Unix socket:
+//! * [`Daemon::start`] → [`DaemonHandle`] (usable in-process from tests).
+//! * One task per connection; a global `broadcast<Event>` bus filtered per
+//!   connection by `Subscribe { category }`; lagging clients get `Event::Lagged`.
+//! * Every `Request` is implemented (store, VCS, index, policy, auth, agents).
+//! * Messages are persisted from events: insert on `MessageCreated`, deltas
+//!   applied in memory, upsert on `MessageFinished`, plus a throttled
+//!   checkpoint of streaming messages.
+//! * Agents: one actor per agent (`mlc-agent`) with a [`env`] implementation
+//!   backed by store / policy / sandbox / VCS / index. Agents that were not
+//!   stopped are respawned (idle) when the daemon restarts.
+//! * Permissions and "allow always" approvals are persisted and reloaded;
+//!   requests left pending by a previous run are expired on start.
+//!
+//! Setting conventions handled by the daemon:
+//! * `providers.custom` = `Vec<mlc_providers::CustomProviderConfig>`; changing
+//!   it re-registers the custom OpenAI-compatible backends.
+//! * `auth.api_key.<provider>` (write-only) = API key string for a provider
+//!   without subscription OAuth (e.g. `auth.api_key.xai`); `""` removes it.
+//!   Same effect as `Request::SetApiKey { provider, key }`, which is preferred.
+
+mod agents;
+pub mod authorize;
+mod backends;
+mod config;
+mod core;
+mod env;
+mod handlers;
+mod ops;
+mod server;
+
+pub use backends::{API_KEY_SETTING_PREFIX, CUSTOM_PROVIDERS_SETTING};
+pub use config::DaemonConfig;
+
+use crate::core::Core;
+use anyhow::Context;
+use mlc_auth::{AuthManager, FileTokenStore, ProviderAuthConfig, TokenStore};
+use mlc_policy::Policy;
+use mlc_protocol::*;
+use mlc_store::Store;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use tokio::sync::{broadcast, watch};
+
+/// Version reported in `Response::Hello`.
+pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Entry point.
+pub struct Daemon;
+
+impl Daemon {
+    /// Open the store, reload state (categories, approvals, agents), bind the
+    /// socket and start serving. Must be called inside a Tokio runtime.
+    ///
+    /// Fails if another daemon answers on the socket; a stale socket file is replaced.
+    pub async fn start(mut cfg: DaemonConfig) -> anyhow::Result<DaemonHandle> {
+        std::fs::create_dir_all(&cfg.data_dir).with_context(|| format!("create {}", cfg.data_dir.display()))?;
+        cfg.data_dir = cfg.data_dir.canonicalize()?;
+        if let Some(parent) = cfg.socket.parent() {
+            std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        }
+        // Exclusive lock on the data dir for the daemon's whole lifetime: two
+        // daemons racing on startup would otherwise both pass the socket probe.
+        let lock = acquire_data_lock(&cfg.data_dir)?;
+        server::claim_socket(&cfg.socket).await?;
+
+        // ── store + crash recovery ──
+        let db = cfg.db_path();
+        let store = tokio::task::spawn_blocking(move || Store::open(&db)).await??;
+        let interrupted = store.finish_streaming_messages(&MessageStatus::Failed { error: "interrupted: the daemon stopped".into() })?;
+        if !interrupted.is_empty() {
+            tracing::info!("marked {} interrupted streaming message(s) as failed", interrupted.len());
+        }
+        for p in store.list_pending_permissions(None)? {
+            store.resolve_permission(p.id, PermissionResolution::Denied { reason: Some("expired: the daemon restarted".into()) })?;
+        }
+
+        // ── policy + approvals ──
+        let policy = Policy::new();
+        if let Err(e) = policy.reload_rules(&cfg.policy_path()) {
+            tracing::warn!("policy rules {}: {e}", cfg.policy_path().display());
+        }
+        policy.load_approvals(store.list_approvals()?.into_iter().map(|a| mlc_policy::Approval {
+            scope: a.scope,
+            agent: a.agent,
+            category: a.category,
+            signature: a.signature,
+        }));
+
+        // ── auth + backends ──
+        let token_store: Arc<dyn TokenStore> = match &cfg.token_store {
+            Some(s) => s.clone(),
+            None if std::env::var("MLC_TOKEN_STORE").is_ok_and(|v| v == "keychain") => mlc_auth::default_store(),
+            None => Arc::new(FileTokenStore::new(cfg.auth_dir())),
+        };
+        let auth = AuthManager::new(vec![ProviderAuthConfig::openai(), ProviderAuthConfig::xai()], token_store);
+        let backends = backends::build_backends(&cfg, &auth, &backends::load_custom(&store));
+
+        let socket = cfg.socket.clone();
+        let core = Arc::new(Core::new(cfg, store, policy, auth, backends));
+        ops::load_categories(&core).await?;
+
+        // ── socket ──
+        let _ = std::fs::remove_file(&socket);
+        let listener = tokio::net::UnixListener::bind(&socket).with_context(|| format!("bind {}", socket.display()))?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600));
+        }
+
+        core.restore_agents().await;
+
+        // ── background tasks ──
+        let (done_tx, done_rx) = watch::channel(false);
+        let ck_core = core.clone();
+        let checkpoint = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(ck_core.cfg.checkpoint_interval.max(std::time::Duration::from_millis(50)));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let c = ck_core.clone();
+                let _ = tokio::task::spawn_blocking(move || c.checkpoint_live()).await;
+            }
+        });
+        let run_core = core.clone();
+        tokio::spawn(async move {
+            server::accept_loop(run_core.clone(), listener).await;
+            teardown(&run_core).await;
+            checkpoint.abort();
+            drop(lock);
+            let _ = done_tx.send(true);
+        });
+        tracing::info!("mlcd {DAEMON_VERSION} listening on {}", socket.display());
+        Ok(DaemonHandle { core, done: done_rx })
+    }
+}
+
+/// Name of the lock file in the data dir (contains the owner's pid).
+pub const LOCK_FILE: &str = "mlcd.lock";
+
+/// Take the exclusive advisory lock `<data_dir>/mlcd.lock` (flock), or fail
+/// fast if another daemon holds it. Released when the returned file is dropped.
+fn acquire_data_lock(data_dir: &Path) -> anyhow::Result<std::fs::File> {
+    use std::io::Write;
+    let path = data_dir.join(LOCK_FILE);
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    match f.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let pid = std::fs::read_to_string(&path).unwrap_or_default();
+            let pid = pid.trim();
+            anyhow::bail!(
+                "another mlcd is running on {} (pid {})",
+                data_dir.display(),
+                if pid.is_empty() { "unknown" } else { pid }
+            );
+        }
+        Err(std::fs::TryLockError::Error(e)) => return Err(e).with_context(|| format!("lock {}", path.display())),
+    }
+    f.set_len(0)?;
+    write!(f, "{}", std::process::id())?;
+    let _ = f.flush();
+    Ok(f)
+}
+
+async fn teardown(core: &Arc<Core>) {
+    tracing::info!("mlcd shutting down");
+    core.shutting_down.store(true, Ordering::SeqCst);
+    core.stop_agents_where(|_| true).await;
+    let c = core.clone();
+    let _ = tokio::task::spawn_blocking(move || c.checkpoint_live()).await;
+    let rts: Vec<_> = core.cats.read().values().cloned().collect();
+    for rt in rts {
+        if let Some(w) = rt.watcher.lock().take() {
+            drop(w);
+        }
+        let repo = rt.repo.clone();
+        let _ = tokio::task::spawn_blocking(move || repo.checkpoint()).await;
+    }
+    core.pending.lock().clear();
+    let _ = std::fs::remove_file(&core.cfg.socket);
+    if let Err(e) = core.store.checkpoint() {
+        tracing::debug!("store checkpoint: {e}");
+    }
+}
+
+/// A running daemon. Cloneable; dropping it does not stop the daemon.
+#[derive(Clone)]
+pub struct DaemonHandle {
+    core: Arc<Core>,
+    done: watch::Receiver<bool>,
+}
+
+impl DaemonHandle {
+    /// Socket the daemon serves.
+    pub fn socket_path(&self) -> &Path { &self.core.cfg.socket }
+    /// Canonical data dir.
+    pub fn data_dir(&self) -> &Path { &self.core.cfg.data_dir }
+    /// Working directory the daemon would give `agent` in `category`.
+    pub fn workdir(&self, category: CategoryId, agent: AgentId) -> PathBuf { self.core.cfg.workdir(category, agent) }
+    /// The daemon's store (read-only inspection in tests/tools).
+    pub fn store(&self) -> &Store { &self.core.store }
+    /// In-process event bus (every event, unfiltered).
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> { self.core.bus.subscribe() }
+    /// Handle a request in-process, as if it came over the socket.
+    pub async fn request(&self, req: Request) -> Result<Response, RpcError> { handlers::handle(&self.core, req).await }
+    pub fn is_running(&self) -> bool { !*self.done.borrow() }
+    /// Ask the daemon to shut down (returns immediately).
+    pub fn request_shutdown(&self) { self.core.request_shutdown(); }
+    /// Wait until the daemon has shut down (e.g. after `Request::Shutdown`).
+    pub async fn wait(&self) {
+        let mut rx = self.done.clone();
+        let _ = rx.wait_for(|d| *d).await;
+    }
+    /// Shut down gracefully: stop agents (they are respawned on the next
+    /// start), flush streaming messages, remove the socket.
+    pub async fn shutdown(&self) {
+        self.request_shutdown();
+        self.wait().await;
+    }
+}

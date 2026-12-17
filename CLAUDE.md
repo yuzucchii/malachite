@@ -1,0 +1,51 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+Malachite is a multi-agent coding harness. It has a headless Rust core (`mlcd` daemon + `mlc` CLI)
+and a GPUI desktop client (`malachite`). Projects are "categories" that hold text channels and forums.
+Each agent lives in its own channel or forum thread and can read every room in its category. The full
+design and per-crate specs are in `docs/ARCHITECTURE.md`. Read the section for a crate before
+changing it. Decisions taken without the owner present are logged in `docs/DECISIONS.md`.
+
+## Commands
+```sh
+cargo check --workspace                 # fast type-check of everything
+cargo test -p mlc-vcs                   # one crate's tests
+cargo test -p mlc-policy parse::        # tests matching a filter
+cargo test -p mlc-daemon --test e2e -- --nocapture
+cargo run -p mlc-daemon --bin mlcd      # daemon (socket: ~/Library/Application Support/malachite/mlcd.sock)
+cargo run -p mlc-cli --bin mlc -- status
+cargo run -p mlc-ui-app --bin malachite            # desktop app (auto-starts mlcd)
+cargo run -p mlc-ui-app --bin malachite -- --mock  # desktop app on in-memory mock data
+cargo clippy --workspace --all-targets
+```
+* Tests must set `MLC_HOME` to a temp dir; never touch the real data dir.
+* The `custom:mock` provider (`ProviderId::Custom("mock")`) is always available. Use it to
+  exercise agents end-to-end without accounts or network.
+
+## Layout & contracts
+* `gpui/` is a git submodule of zed-industries/gpui (excluded from the Cargo workspace; `git submodule update --init`)
+  that is consumed through path deps. The Metal Toolchain is not installed, so `gpui_platform` uses the
+  `runtime_shaders` feature. Don't guess GPUI APIs; read `gpui/crates/gpui/examples/` and
+  `gpui/docs/`. GPUI 0.3 entry point: `gpui_platform::application().run(…)`;
+  `cx.open_window(…)` returns a Task (`.detach_and_log_err(cx)`).
+* `crates/mlc-protocol` (domain model, RPC, wire framing, paths), `crates/mlc-llm` (backend
+  traits + `mock::ScriptedChat`) and `crates/mlc-client` (socket client) are the shared
+  contracts. Change them only additively; every other crate builds against them.
+* Core library crates don't depend on each other (exceptions: `providers → auth`,
+  `claude-code → client`). Only `mlc-daemon` wires them. `mlc-agent` reaches the outside
+  world only through its `AgentEnv` trait.
+* UI layering: `theme ← kit ← {nav, chat}`. `workspace` depends only on theme. `state` holds entities
+  (no views). `nav` and `chat` never import each other. `mlc-ui-app` is the only crate that knows them all.
+  Widgets communicate only through `mlc-ui-state`'s `AppStore`.
+* Shared dependency versions live in the root `[workspace.dependencies]`. Crates use `dep.workspace = true`.
+
+## Non-negotiables
+* Anthropic models are used only through the official `claude` CLI (`mlc-claude-code`). Never read or
+  reuse Claude subscription OAuth tokens, and never pass `--dangerously-skip-permissions`.
+* Agents never run hard-locked commands (rm, kill/xkill, sudo, dd, …; see `mlc-policy`). File
+  deletion goes through the VCS `delete_file` tool so it can be undone.
+* Agent work happens in per-agent working copies under the data dir (macOS TCC does not protect
+  it), never directly in the user's project root. Only the daemon imports from and exports to the root.

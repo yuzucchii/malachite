@@ -1,0 +1,824 @@
+//! Erlang-style branch actors that own a materialized working copy.
+//!
+//! [`Repo::workspace`] returns a [`WorkspaceHandle`]: a cheap, cloneable
+//! address of a `BranchActor` (a supervisor tokio task + bounded mpsc
+//! mailbox). Each message is processed on the blocking pool; if the handler
+//! panics, the supervisor drops the actor state, replies `ActorCrashed`, and
+//! rebuilds the state from disk (workspace state file + branch head from the op
+//! log) before handling the next message.
+//!
+//! The working copy's dirstate (`path → (mtime, size, ino, hash)`) makes
+//! status O(stat) for unchanged files. Working copies are materialized with
+//! APFS `clonefile(2)` from a cached checkout when possible, otherwise written.
+
+use crate::error::{IoCtx, Result, VcsError};
+use crate::fsutil::{self, WalkedFile};
+use crate::id::{ObjectId, ObjectKind};
+use crate::object::EntryKind;
+use crate::repo::{MergeOutcome, Repo};
+use crate::tree_ops::{self, FileMeta, FlatTree, TreeChange};
+use mlc_protocol::{Author, ChangesetId, ChangesetInfo, FileChange, FileChangeKind};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use tokio::sync::{mpsc, oneshot};
+
+const MAILBOX: usize = 64;
+/// A dirstate entry is trusted only if the file's mtime is this much older than
+/// when the entry was recorded (guards against same-tick modifications).
+const RACY_NS: i64 = 2_000_000_000;
+
+pub(crate) struct ActorEntry {
+    branch: String,
+    tx: mpsc::WeakSender<Msg>,
+    restarts: Arc<AtomicU32>,
+}
+
+enum Msg {
+    Status(oneshot::Sender<Result<Vec<FileChange>>>),
+    Diff(oneshot::Sender<Result<Vec<FileChange>>>),
+    Commit { author: Author, message: String, reply: oneshot::Sender<Result<Option<ChangesetInfo>>> },
+    DeleteFile { path: String, reply: oneshot::Sender<Result<Vec<String>>> },
+    Restore { path: String, from: Option<ChangesetId>, reply: oneshot::Sender<Result<Vec<String>>> },
+    SyncFrom { branch: String, author: Author, reply: oneshot::Sender<Result<MergeOutcome>> },
+    Head(oneshot::Sender<Result<ChangesetId>>),
+    Panic(oneshot::Sender<Result<()>>),
+    Close(oneshot::Sender<Result<()>>),
+}
+
+impl Msg {
+    fn fail(self, e: VcsError) {
+        match self {
+            Msg::Status(r) | Msg::Diff(r) => drop(r.send(Err(e))),
+            Msg::Commit { reply, .. } => drop(reply.send(Err(e))),
+            Msg::DeleteFile { reply, .. } | Msg::Restore { reply, .. } => drop(reply.send(Err(e))),
+            Msg::SyncFrom { reply, .. } => drop(reply.send(Err(e))),
+            Msg::Head(r) => drop(r.send(Err(e))),
+            Msg::Panic(r) | Msg::Close(r) => drop(r.send(Err(e))),
+        }
+    }
+}
+
+/// Address of a branch actor. Cloneable; all methods are async and
+/// serialized through the actor's mailbox.
+#[derive(Clone)]
+pub struct WorkspaceHandle {
+    tx: mpsc::Sender<Msg>,
+    branch: String,
+    workdir: PathBuf,
+    restarts: Arc<AtomicU32>,
+}
+
+impl std::fmt::Debug for WorkspaceHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkspaceHandle").field("branch", &self.branch).field("workdir", &self.workdir).finish()
+    }
+}
+
+impl WorkspaceHandle {
+    pub fn branch(&self) -> &str {
+        &self.branch
+    }
+
+    pub fn workdir(&self) -> &Path {
+        &self.workdir
+    }
+
+    /// How many times the supervisor restarted this actor after a panic.
+    pub fn restarts(&self) -> u32 {
+        self.restarts.load(Ordering::Relaxed)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    async fn call<T>(&self, make: impl FnOnce(oneshot::Sender<Result<T>>) -> Msg) -> Result<T> {
+        let (tx, rx) = oneshot::channel();
+        self.tx.send(make(tx)).await.map_err(|_| VcsError::ActorClosed)?;
+        rx.await.map_err(|_| VcsError::ActorCrashed)?
+    }
+
+    /// Uncommitted changes relative to the working copy's parent (no diff text).
+    pub async fn status(&self) -> Result<Vec<FileChange>> {
+        self.call(Msg::Status).await
+    }
+
+    /// Uncommitted changes with unified diffs.
+    pub async fn diff(&self) -> Result<Vec<FileChange>> {
+        self.call(Msg::Diff).await
+    }
+
+    /// Commit all working-copy changes. `None` if there was nothing to commit.
+    /// If the branch head moved concurrently, the commit is merged with it and
+    /// the merge result (written to the working copy) is returned.
+    pub async fn commit(&self, author: Author, message: &str) -> Result<Option<ChangesetInfo>> {
+        let message = message.to_string();
+        self.call(|reply| Msg::Commit { author, message, reply }).await
+    }
+
+    /// Delete a file or directory from the working copy (undo with [`Self::restore`]).
+    /// Returns the deleted file paths.
+    pub async fn delete_file(&self, path: &str) -> Result<Vec<String>> {
+        let path = path.to_string();
+        self.call(|reply| Msg::DeleteFile { path, reply }).await
+    }
+
+    /// Restore a file or directory from `from` (default: the working copy's
+    /// parent), or from the actor's trash of deleted files. Returns restored paths.
+    pub async fn restore(&self, path: &str, from: Option<ChangesetId>) -> Result<Vec<String>> {
+        let path = path.to_string();
+        self.call(|reply| Msg::Restore { path, from, reply }).await
+    }
+
+    /// Merge `branch` into this workspace's branch and update the working copy.
+    /// The working copy must be clean ([`VcsError::Dirty`] otherwise).
+    pub async fn sync_from(&self, branch: &str, author: Author) -> Result<MergeOutcome> {
+        let branch = branch.to_string();
+        self.call(|reply| Msg::SyncFrom { branch, author, reply }).await
+    }
+
+    /// The working copy's parent changeset.
+    pub async fn head(&self) -> Result<ChangesetId> {
+        self.call(Msg::Head).await
+    }
+
+    /// Persist state and stop the actor. Other handles get `ActorClosed` afterwards.
+    pub async fn close(&self) -> Result<()> {
+        match self.call(Msg::Close).await {
+            Err(VcsError::ActorClosed) => Ok(()),
+            r => r,
+        }
+    }
+
+    /// Test hook: make the actor panic while handling a message.
+    #[doc(hidden)]
+    pub async fn inject_panic(&self) -> Result<()> {
+        self.call(Msg::Panic).await
+    }
+}
+
+// ─────────────────────────────── actor state ───────────────────────────────
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DirEntry {
+    mtime_ns: i64,
+    size: u64,
+    ino: u64,
+    hash: ObjectId,
+    exec: bool,
+    symlink: bool,
+    recorded_ns: i64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StateFile {
+    branch: String,
+    workdir: PathBuf,
+    base: ChangesetId,
+    dirstate: HashMap<String, DirEntry>,
+    trash: HashMap<String, (EntryKind, ObjectId, bool)>,
+}
+
+struct ActorState {
+    repo: Repo,
+    branch: String,
+    workdir: PathBuf,
+    state_path: PathBuf,
+    base: ChangesetId,
+    base_tree: ObjectId,
+    base_files: FlatTree,
+    dirstate: HashMap<String, DirEntry>,
+    trash: HashMap<String, FileMeta>,
+}
+
+fn state_path(repo: &Repo, workdir: &Path) -> PathBuf {
+    let h = blake3::hash(workdir.as_os_str().as_encoded_bytes());
+    repo.dir().join("workspaces").join(format!("{}.state", &h.to_hex()[..20]))
+}
+
+fn now_ns() -> i64 {
+    fsutil::now_ns() as i64
+}
+
+fn dir_entry(md: &std::fs::Metadata, hash: ObjectId, recorded_ns: i64) -> DirEntry {
+    DirEntry {
+        mtime_ns: fsutil::mtime_ns(md) as i64,
+        size: md.len(),
+        ino: md.ino(),
+        hash,
+        exec: fsutil::is_exec(md),
+        symlink: md.file_type().is_symlink(),
+        recorded_ns,
+    }
+}
+
+fn absolutize(p: &Path) -> Result<PathBuf> {
+    if p.is_absolute() {
+        return Ok(p.to_path_buf());
+    }
+    Ok(std::env::current_dir()?.join(p))
+}
+
+pub(crate) async fn open(repo: Repo, branch: String, workdir: PathBuf) -> Result<WorkspaceHandle> {
+    let workdir = absolutize(&workdir)?;
+    // Attach to a live actor for this workdir if there is one.
+    if let Some(e) = repo.inner.actors.get(&workdir)
+        && let Some(tx) = e.tx.upgrade()
+    {
+        if e.branch != branch {
+            return Err(VcsError::Other(format!(
+                "{} is already a workspace of branch {}",
+                workdir.display(),
+                e.branch
+            )));
+        }
+        return Ok(WorkspaceHandle { tx, branch, workdir, restarts: e.restarts.clone() });
+    }
+    repo.head(&branch)?;
+    let (r, b, w) = (repo.clone(), branch.clone(), workdir.clone());
+    let state = tokio::task::spawn_blocking(move || ActorState::load_or_create(r, b, w))
+        .await
+        .map_err(|e| VcsError::Other(format!("workspace open task failed: {e}")))??;
+    let (tx, rx) = mpsc::channel(MAILBOX);
+    let restarts = Arc::new(AtomicU32::new(0));
+    repo.inner.actors.insert(
+        workdir.clone(),
+        ActorEntry { branch: branch.clone(), tx: tx.downgrade(), restarts: restarts.clone() },
+    );
+    tokio::spawn(supervise(state, rx, restarts.clone()));
+    Ok(WorkspaceHandle { tx, branch, workdir, restarts })
+}
+
+async fn supervise(initial: ActorState, mut rx: mpsc::Receiver<Msg>, restarts: Arc<AtomicU32>) {
+    let repo = initial.repo.clone();
+    let branch = initial.branch.clone();
+    let workdir = initial.workdir.clone();
+    let mut state = Some(initial);
+    while let Some(msg) = rx.recv().await {
+        if let Msg::Close(reply) = msg {
+            let r = match state.take() {
+                Some(s) => tokio::task::spawn_blocking(move || s.persist())
+                    .await
+                    .unwrap_or_else(|e| Err(VcsError::Other(e.to_string()))),
+                None => Ok(()),
+            };
+            let _ = reply.send(r);
+            break;
+        }
+        let st = match state.take() {
+            Some(s) => s,
+            None => {
+                let (r, b, w) = (repo.clone(), branch.clone(), workdir.clone());
+                match tokio::task::spawn_blocking(move || ActorState::load_or_create(r, b, w)).await {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => {
+                        tracing::error!("workspace {}: restart failed: {e}", workdir.display());
+                        msg.fail(e);
+                        continue;
+                    }
+                    Err(e) => {
+                        msg.fail(VcsError::Other(format!("restart failed: {e}")));
+                        continue;
+                    }
+                }
+            }
+        };
+        match tokio::task::spawn_blocking(move || {
+            let mut st = st;
+            st.handle(msg);
+            st
+        })
+        .await
+        {
+            Ok(st) => state = Some(st),
+            Err(e) => {
+                restarts.fetch_add(1, Ordering::Relaxed);
+                tracing::error!("workspace actor for {} crashed: {e}; restarting from disk", workdir.display());
+                state = None;
+            }
+        }
+    }
+    if let Some(s) = state {
+        let _ = tokio::task::spawn_blocking(move || s.persist()).await;
+    }
+    repo.inner.actors.remove_if(&workdir, |_, e| e.tx.upgrade().is_none());
+}
+
+impl ActorState {
+    fn load_or_create(repo: Repo, branch: String, workdir: PathBuf) -> Result<ActorState> {
+        let head = repo.head(&branch)?;
+        let sp = state_path(&repo, &workdir);
+        let saved: Option<StateFile> = std::fs::read(&sp)
+            .ok()
+            .and_then(|b| rmp_serde::from_slice::<StateFile>(&b).ok())
+            .filter(|s| s.branch == branch && s.workdir == workdir);
+        let exists = workdir.exists();
+        let mut st = if let (Some(saved), true) = (saved, exists) {
+            let base_tree = repo.tree_of(&saved.base)?;
+            ActorState {
+                base_files: tree_ops::flatten(&repo.inner.store, &base_tree)?,
+                base: saved.base,
+                base_tree,
+                dirstate: saved.dirstate,
+                trash: saved
+                    .trash
+                    .into_iter()
+                    .map(|(k, (kind, hash, exec))| (k, FileMeta { kind, hash, exec }))
+                    .collect(),
+                repo,
+                branch,
+                workdir,
+                state_path: sp,
+            }
+        } else {
+            let empty = !exists
+                || std::fs::read_dir(&workdir).map(|mut d| d.next().is_none()).unwrap_or(false);
+            let base_tree = repo.tree_of(&head)?;
+            let mut st = ActorState {
+                base_files: FlatTree::new(),
+                base: head,
+                base_tree,
+                dirstate: HashMap::new(),
+                trash: HashMap::new(),
+                repo,
+                branch,
+                workdir,
+                state_path: sp,
+            };
+            if empty {
+                st.materialize()?;
+            } else {
+                // Adopt an existing directory: status will hash everything once.
+                st.base_files = tree_ops::flatten(&st.repo.inner.store, &base_tree)?;
+            }
+            st.persist()?;
+            st
+        };
+        st.reconcile()?;
+        Ok(st)
+    }
+
+    fn persist(&self) -> Result<()> {
+        let sf = StateFile {
+            branch: self.branch.clone(),
+            workdir: self.workdir.clone(),
+            base: self.base,
+            dirstate: self.dirstate.clone(),
+            trash: self.trash.iter().map(|(k, m)| (k.clone(), (m.kind, m.hash, m.exec))).collect(),
+        };
+        let data = rmp_serde::to_vec(&sf).map_err(|e| VcsError::Other(e.to_string()))?;
+        fsutil::atomic_write(&self.state_path, &data)
+    }
+
+    /// Materialize `base` into the (missing or empty) workdir.
+    fn materialize(&mut self) -> Result<()> {
+        let wd = self.workdir.clone();
+        if wd.exists() {
+            let _ = std::fs::remove_dir(&wd);
+        }
+        let mut cloned = false;
+        if !self.base_tree.is_null() && cfg!(target_os = "macos") {
+            match self.checkout_cache() {
+                Ok(cache) => {
+                    cloned = fsutil::clone_tree(&cache, &wd)?;
+                }
+                Err(e) => tracing::debug!("checkout cache unavailable: {e}"),
+            }
+        }
+        let flat = if cloned {
+            tree_ops::flatten(&self.repo.inner.store, &self.base_tree)?
+        } else {
+            if wd.exists() {
+                // A failed clone may leave a partial directory behind.
+                std::fs::remove_dir_all(&wd).at(&wd)?;
+            }
+            std::fs::create_dir_all(&wd).at(&wd)?;
+            self.repo.write_tree_to(&self.base_tree, &wd)?
+        };
+        let now = now_ns();
+        self.dirstate.clear();
+        for (path, m) in &flat {
+            if let Ok(md) = std::fs::symlink_metadata(wd.join(path)) {
+                self.dirstate.insert(path.clone(), dir_entry(&md, m.hash, now));
+            }
+        }
+        self.base_files = flat;
+        Ok(())
+    }
+
+    /// A pristine checkout of `base` under `<repo>/checkouts/` used as a clone source.
+    fn checkout_cache(&self) -> Result<PathBuf> {
+        let root = self.repo.dir().join("checkouts");
+        let dir = root.join(self.base.to_hex());
+        if dir.exists() {
+            let _ = std::fs::File::open(&dir)
+                .and_then(|f| f.set_times(std::fs::FileTimes::new().set_modified(std::time::SystemTime::now())));
+            return Ok(dir);
+        }
+        std::fs::create_dir_all(&root).at(&root)?;
+        let tmp = root.join(format!(".tmp-{}-{}", self.base.short(), now_ns()));
+        self.repo.write_tree_to(&self.base_tree, &tmp)?;
+        if std::fs::rename(&tmp, &dir).is_err() {
+            let _ = std::fs::remove_dir_all(&tmp);
+            if !dir.exists() {
+                return Err(VcsError::Other("could not create checkout cache".into()));
+            }
+        }
+        self.evict_caches(&root);
+        Ok(dir)
+    }
+
+    fn evict_caches(&self, root: &Path) {
+        let keep = self.repo.options().checkout_cache.max(1);
+        let Ok(rd) = std::fs::read_dir(root) else { return };
+        let mut dirs: Vec<(std::time::SystemTime, PathBuf)> = rd
+            .filter_map(|e| e.ok())
+            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+            .collect();
+        if dirs.len() <= keep {
+            return;
+        }
+        dirs.sort_by_key(|d| std::cmp::Reverse(d.0));
+        for (_, p) in dirs.into_iter().skip(keep) {
+            let _ = std::fs::remove_dir_all(p);
+        }
+    }
+
+    /// If the branch head moved away from our base (someone merged into us,
+    /// or a crash happened mid-commit), follow it when that is safe.
+    fn reconcile(&mut self) -> Result<()> {
+        let head = self.repo.head(&self.branch)?;
+        if head == self.base {
+            return Ok(());
+        }
+        let working = self.working_files()?;
+        let head_tree = self.repo.tree_of(&head)?;
+        let head_files = tree_ops::flatten(&self.repo.inner.store, &head_tree)?;
+        if working == head_files {
+            self.set_base(head, head_tree, head_files);
+            self.persist()?;
+        } else if working == self.base_files {
+            self.transition(head)?;
+            self.persist()?;
+        }
+        Ok(())
+    }
+
+    fn set_base(&mut self, base: ChangesetId, tree: ObjectId, files: FlatTree) {
+        self.base = base;
+        self.base_tree = tree;
+        self.base_files = files;
+    }
+
+    /// Check out `to` over a working copy that currently matches `self.base_tree`
+    /// (only the differing files are touched).
+    fn transition(&mut self, to: ChangesetId) -> Result<()> {
+        let to_tree = self.repo.tree_of(&to)?;
+        self.transition_from(&self.base_tree.clone(), to, to_tree)
+    }
+
+    fn transition_from(&mut self, from_tree: &ObjectId, to: ChangesetId, to_tree: ObjectId) -> Result<()> {
+        let store = &self.repo.inner.store;
+        let changes = tree_ops::diff_trees(store, from_tree, &to_tree)?;
+        let now = now_ns();
+        for (path, _, after) in &changes {
+            match after {
+                None => {
+                    fsutil::remove_entry(&self.workdir, path)?;
+                    self.dirstate.remove(path);
+                }
+                Some(m) => {
+                    let data = store.get_kind(&m.hash, ObjectKind::Blob)?;
+                    let abs = self.workdir.join(path);
+                    fsutil::write_entry(&abs, &data, m.exec, m.kind == EntryKind::Symlink)?;
+                    if let Ok(md) = std::fs::symlink_metadata(&abs) {
+                        self.dirstate.insert(path.clone(), dir_entry(&md, m.hash, now));
+                    }
+                }
+            }
+        }
+        let files = tree_ops::flatten(store, &to_tree)?;
+        self.set_base(to, to_tree, files);
+        Ok(())
+    }
+
+    /// Snapshot of the working copy as `path → file` (using the dirstate to
+    /// avoid re-hashing unchanged files).
+    fn working_files(&mut self) -> Result<FlatTree> {
+        let now = now_ns();
+        let mut walked = fsutil::walk(&self.workdir)?;
+        let seen: HashSet<String> = walked.iter().map(|f| f.rel.clone()).collect();
+        // Tracked files that the ignore rules hide are still part of the working copy.
+        for path in self.base_files.keys() {
+            if !seen.contains(path) {
+                let abs = self.workdir.join(path);
+                if let Ok(md) = std::fs::symlink_metadata(&abs)
+                    && (md.is_file() || md.file_type().is_symlink())
+                {
+                    walked.push(WalkedFile { rel: path.clone(), abs, is_symlink: md.file_type().is_symlink() });
+                }
+            }
+        }
+        let mut out = FlatTree::new();
+        let mut rehash: Vec<(WalkedFile, std::fs::Metadata)> = Vec::new();
+        for f in walked {
+            let Ok(md) = std::fs::symlink_metadata(&f.abs) else { continue };
+            let kind = if f.is_symlink { EntryKind::Symlink } else { EntryKind::File };
+            let exec = !f.is_symlink && fsutil::is_exec(&md);
+            if let Some(d) = self.dirstate.get(&f.rel) {
+                let mt = fsutil::mtime_ns(&md) as i64;
+                if d.size == md.len()
+                    && d.mtime_ns == mt
+                    && d.ino == md.ino()
+                    && d.symlink == f.is_symlink
+                    && mt.saturating_add(RACY_NS) < d.recorded_ns
+                {
+                    out.insert(f.rel.clone(), FileMeta { kind, hash: d.hash, exec });
+                    continue;
+                }
+            }
+            rehash.push((f, md));
+        }
+        let hashed: Vec<(String, FileMeta, DirEntry)> = rehash
+            .into_par_iter()
+            .filter_map(|(f, md)| {
+                let data = fsutil::read_content(&f.abs, f.is_symlink).ok()?;
+                let hash = ObjectId::compute(ObjectKind::Blob, &data);
+                let kind = if f.is_symlink { EntryKind::Symlink } else { EntryKind::File };
+                let exec = !f.is_symlink && fsutil::is_exec(&md);
+                Some((f.rel, FileMeta { kind, hash, exec }, dir_entry(&md, hash, now)))
+            })
+            .collect();
+        for (rel, m, d) in hashed {
+            out.insert(rel.clone(), m);
+            self.dirstate.insert(rel, d);
+        }
+        self.dirstate.retain(|k, _| out.contains_key(k));
+        Ok(out)
+    }
+
+    fn changes_vs_base(&mut self) -> Result<(FlatTree, Vec<TreeChange>)> {
+        let working = self.working_files()?;
+        let mut changes = Vec::new();
+        for (p, m) in &working {
+            match self.base_files.get(p) {
+                Some(b) if b == m => {}
+                b => changes.push((p.clone(), b.copied(), Some(*m))),
+            }
+        }
+        for (p, b) in &self.base_files {
+            if !working.contains_key(p) {
+                changes.push((p.clone(), Some(*b), None));
+            }
+        }
+        changes.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok((working, changes))
+    }
+
+    fn handle(&mut self, msg: Msg) {
+        match msg {
+            Msg::Status(r) => {
+                let _ = r.send(self.status(false));
+            }
+            Msg::Diff(r) => {
+                let _ = r.send(self.status(true));
+            }
+            Msg::Commit { author, message, reply } => {
+                let _ = reply.send(self.commit(author, &message));
+            }
+            Msg::DeleteFile { path, reply } => {
+                let _ = reply.send(self.delete_file(&path));
+            }
+            Msg::Restore { path, from, reply } => {
+                let _ = reply.send(self.restore(&path, from));
+            }
+            Msg::SyncFrom { branch, author, reply } => {
+                let _ = reply.send(self.sync_from(&branch, author));
+            }
+            Msg::Head(r) => {
+                let _ = r.send(Ok(self.base));
+            }
+            Msg::Panic(_r) => panic!("injected workspace actor panic"),
+            Msg::Close(r) => {
+                let _ = r.send(self.persist());
+            }
+        }
+    }
+
+    fn status(&mut self, with_diff: bool) -> Result<Vec<FileChange>> {
+        self.reconcile()?;
+        let (_, changes) = self.changes_vs_base()?;
+        if !with_diff {
+            return Ok(changes
+                .into_iter()
+                .map(|(path, b, a)| FileChange {
+                    path,
+                    kind: match (b, a) {
+                        (None, _) => FileChangeKind::Added,
+                        (_, None) => FileChangeKind::Removed,
+                        _ => FileChangeKind::Modified,
+                    },
+                    diff: None,
+                })
+                .collect());
+        }
+        let store = &self.repo.inner.store;
+        let wd = &self.workdir;
+        changes
+            .into_par_iter()
+            .map(|(path, before, after)| {
+                let kind = match (&before, &after) {
+                    (None, _) => FileChangeKind::Added,
+                    (_, None) => FileChangeKind::Removed,
+                    _ => FileChangeKind::Modified,
+                };
+                let old = before.map(|m| store.get_kind(&m.hash, ObjectKind::Blob)).transpose()?;
+                let new = match after {
+                    Some(m) => Some(fsutil::read_content(&wd.join(&path), m.kind == EntryKind::Symlink)?),
+                    None => None,
+                };
+                let diff = crate::diff::unified_diff(&path, old.as_deref(), new.as_deref());
+                Ok(FileChange { path, kind, diff: Some(diff) })
+            })
+            .collect()
+    }
+
+    fn commit(&mut self, author: Author, message: &str) -> Result<Option<ChangesetInfo>> {
+        self.reconcile()?;
+        let (_, changes) = self.changes_vs_base()?;
+        if changes.is_empty() {
+            return Ok(None);
+        }
+        let repo = self.repo.clone();
+        let store = &repo.inner.store;
+        let mut w = store.writer();
+        let mut map: BTreeMap<String, Option<FileMeta>> = BTreeMap::new();
+        for (path, _, after) in &changes {
+            match after {
+                None => {
+                    map.insert(path.clone(), None);
+                }
+                Some(m) => {
+                    let abs = self.workdir.join(path);
+                    let data = match fsutil::read_content(&abs, m.kind == EntryKind::Symlink) {
+                        Ok(d) => d,
+                        Err(e) if e.is_not_found() => {
+                            map.insert(path.clone(), None);
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    let hash = w.put(ObjectKind::Blob, &data)?;
+                    if hash != m.hash {
+                        self.dirstate.remove(path);
+                    }
+                    map.insert(path.clone(), Some(FileMeta { hash, ..*m }));
+                }
+            }
+        }
+        let tree = tree_ops::apply_changes(store, &mut w, &self.base_tree, &map)?;
+        let (id, cs) = repo.write_changeset(&mut w, vec![self.base], tree, &author, &self.branch, message, vec![])?;
+        if repo.options().fsync {
+            w.sync()?;
+        }
+        drop(w);
+        match repo.inner.refs.cas(&self.branch, self.base, id, "commit", message) {
+            Ok(()) => {
+                for (p, m) in map {
+                    match m {
+                        Some(m) => self.base_files.insert(p, m),
+                        None => self.base_files.remove(&p),
+                    };
+                }
+                self.base = id;
+                self.base_tree = tree;
+                self.persist()?;
+                Ok(Some(cs.info(id)))
+            }
+            Err(VcsError::Stale { .. }) => {
+                // Branch moved underneath us: merge our commit with the new head.
+                let out = repo.merge_changeset(
+                    &id,
+                    &self.branch,
+                    author,
+                    &format!("merge concurrent changes into {}", self.branch),
+                )?;
+                // Working copy currently equals `tree`; move it to the merge result.
+                self.base_tree = tree;
+                let to_tree = repo.tree_of(&out.head)?;
+                self.transition_from(&tree, out.head, to_tree)?;
+                self.persist()?;
+                Ok(Some(repo.changeset(&out.head)?))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn delete_file(&mut self, path: &str) -> Result<Vec<String>> {
+        let rel = fsutil::normalize_rel_path(path)?;
+        let abs = self.workdir.join(&rel);
+        let md = std::fs::symlink_metadata(&abs).map_err(|_| VcsError::NotFound(rel.clone()))?;
+        let mut files: Vec<(String, PathBuf, bool)> = Vec::new();
+        if md.is_dir() {
+            collect_files(&abs, &rel, &mut files)?;
+        } else {
+            files.push((rel.clone(), abs.clone(), md.file_type().is_symlink()));
+        }
+        // Keep the content so the deletion can always be undone.
+        let store = &self.repo.inner.store;
+        let mut w = store.writer();
+        let mut deleted = Vec::new();
+        for (r, a, is_link) in files {
+            let md = std::fs::symlink_metadata(&a).at(&a)?;
+            let data = fsutil::read_content(&a, is_link)?;
+            let hash = w.put(ObjectKind::Blob, &data)?;
+            let kind = if is_link { EntryKind::Symlink } else { EntryKind::File };
+            self.trash.insert(r.clone(), FileMeta { kind, hash, exec: !is_link && fsutil::is_exec(&md) });
+            deleted.push(r);
+        }
+        drop(w);
+        fsutil::remove_entry(&self.workdir, &rel)?;
+        for r in &deleted {
+            self.dirstate.remove(r);
+        }
+        self.persist()?;
+        Ok(deleted)
+    }
+
+    fn restore(&mut self, path: &str, from: Option<ChangesetId>) -> Result<Vec<String>> {
+        let rel = fsutil::normalize_rel_path(path)?;
+        let source_tree = match from {
+            Some(cs) => self.repo.tree_of(&cs)?,
+            None => self.base_tree,
+        };
+        let store = &self.repo.inner.store;
+        let mut items: Vec<(String, FileMeta)> = Vec::new();
+        match tree_ops::lookup(store, &source_tree, &rel)? {
+            Some(e) if e.kind == EntryKind::Dir => {
+                for (p, m) in tree_ops::flatten(store, &e.hash)? {
+                    items.push((format!("{rel}/{p}"), m));
+                }
+            }
+            Some(e) => items.push((rel.clone(), FileMeta { kind: e.kind, hash: e.hash, exec: e.exec })),
+            None => {}
+        }
+        if items.is_empty() {
+            let prefix = format!("{rel}/");
+            items = self
+                .trash
+                .iter()
+                .filter(|(p, _)| **p == rel || p.starts_with(&prefix))
+                .map(|(p, m)| (p.clone(), *m))
+                .collect();
+        }
+        if items.is_empty() {
+            return Err(VcsError::NotFound(rel));
+        }
+        let mut restored = Vec::new();
+        for (p, m) in items {
+            let data = store.get_kind(&m.hash, ObjectKind::Blob)?;
+            fsutil::write_entry(&self.workdir.join(&p), &data, m.exec, m.kind == EntryKind::Symlink)?;
+            self.trash.remove(&p);
+            self.dirstate.remove(&p);
+            restored.push(p);
+        }
+        restored.sort();
+        self.persist()?;
+        Ok(restored)
+    }
+
+    fn sync_from(&mut self, other: &str, author: Author) -> Result<MergeOutcome> {
+        self.reconcile()?;
+        let (_, changes) = self.changes_vs_base()?;
+        if !changes.is_empty() {
+            return Err(VcsError::Dirty);
+        }
+        let out = self.repo.merge_as(other, &self.branch, author)?;
+        if out.head != self.base {
+            self.transition(out.head)?;
+            self.persist()?;
+        }
+        Ok(out)
+    }
+}
+
+fn collect_files(abs: &Path, rel: &str, out: &mut Vec<(String, PathBuf, bool)>) -> Result<()> {
+    for e in std::fs::read_dir(abs).at(abs)? {
+        let e = e.at(abs)?;
+        let ft = e.file_type().at(e.path())?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        let r = format!("{rel}/{name}");
+        if ft.is_dir() {
+            collect_files(&e.path(), &r, out)?;
+        } else {
+            out.push((r, e.path(), ft.is_symlink()));
+        }
+    }
+    Ok(())
+}

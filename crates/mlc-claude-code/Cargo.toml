@@ -1,0 +1,24 @@
+[package]
+name = "mlc-claude-code"
+description = "AgentBackend that drives the official claude CLI headless, plus the MCP stdio bridge (mlc mcp)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mlc-protocol.workspace = true
+mlc-llm.workspace = true
+mlc-client.workspace = true
+tokio.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+which.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
