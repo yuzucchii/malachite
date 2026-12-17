@@ -444,6 +444,14 @@ impl State {
         };
         let budget = budget::derive(&hw, &overrides);
         let daemon_set = DaemonSet::new(cfg.daemons_dir());
+        // The shipped scripts exist even without `subzero install` (writing one
+        // never enables it, and user edits are never overwritten), so
+        // `mlc daemon` can enable mlcd on any supervised data dir.
+        if cfg.run_daemons
+            && let Err(e) = daemon_set.ensure_defaults()
+        {
+            tracing::warn!("writing the default daemon scripts: {e:#}");
+        }
         let bin_dir = cfg.resolved_bin_dir();
         let daemons = cfg
             .run_daemons
