@@ -16,8 +16,8 @@
 //! **Release** ([`FpCache::release`], called by a GC sweep). An entry is
 //! kept if any of these holds; otherwise it is removed:
 //!
-//! 1. *Claimed*: a file of a branch head or of a workspace base of any
-//!    repository using the root. Repositories open in this process are asked
+//! 1. *Claimed*: a file of a branch head, or of the base of a working copy
+//!    that still exists, of any repository using the root. Repositories open in this process are asked
 //!    directly, and their claims are written down
 //!    (`<root>/claims/<id>.claim`) for later processes. Repositories not open
 //!    here are known by the claim they left. A claim whose repository
@@ -488,11 +488,12 @@ fn is_older(p: &Path, now: SystemTime, ttl: Duration) -> bool {
 }
 
 /// The fingerprints `repo` wants kept: the files of every branch head and of
-/// every persisted workspace base. Identical subtrees are read once.
+/// the base of every workspace whose working copy exists. Identical subtrees
+/// are read once.
 pub(crate) fn claim_of(repo: &Repo) -> Result<IdSet> {
     let store = repo.store();
     let mut roots: Vec<mlc_protocol::ChangesetId> = repo.branches().into_iter().map(|b| b.head).collect();
-    roots.extend(crate::workspace::persisted_bases(repo));
+    roots.extend(crate::workspace::live_bases(repo));
     let mut trees: IdSet = IdSet::default();
     let mut fps = IdSet::default();
     let mut stack = Vec::new();
@@ -732,10 +733,16 @@ mod tests {
                     })
                 })
                 .collect();
-            for w in workers {
-                w.join().unwrap();
-            }
+            // Stop the helpers before reporting a failed worker (a scope
+            // waits for every thread, so a panic here must not leave them
+            // looping).
+            let results: Vec<_> = workers.into_iter().map(|w| w.join()).collect();
             stop.store(true, Ordering::Relaxed);
+            for r in results {
+                if let Err(p) = r {
+                    std::panic::resume_unwind(p);
+                }
+            }
         });
         assert!(freed.load(Ordering::Relaxed) > 0, "releases took entries while working copies were made");
         assert!(vanished.load(Ordering::Relaxed) > 0);

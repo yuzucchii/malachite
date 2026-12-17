@@ -213,3 +213,111 @@ async fn a_damaged_entry_is_rewritten_before_use() {
     assert_eq!(mode(&e), 0o444);
     ws.close().await.unwrap();
 }
+
+/// Real sweeps loop (clock a day ahead, so every entry counts as old, and
+/// racing porcelain on purpose) while workspaces are made, committed to,
+/// moved to new changes and closed. Every working copy always matches its
+/// change, and the cache ends up holding what heads and workspaces need.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn sweeps_racing_working_copies_never_break_one() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    const AGENTS: usize = 6;
+    const ROUNDS: usize = 12;
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache/fp");
+    let repo = open(&t.path().join("vcs"), &cache);
+    repo.create_empty_branch("main", None).unwrap();
+    let seed: Vec<(String, Option<Vec<u8>>)> =
+        (0..120).map(|i| (format!("d{}/f{i}.txt", i % 6), Some(format!("seed {i}\n").repeat(i % 9 + 1).into_bytes()))).collect();
+    repo.commit_files("main", &seed, Author::Human, "seed").unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (cycles, freed) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let collector = {
+        let (repo, stop, cycles, freed) = (repo.clone(), stop.clone(), cycles.clone(), freed.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let opts = GcOptions {
+                    now: Some(SystemTime::now() + DAY),
+                    yield_to_porcelain: false,
+                    cruft_ttl: Duration::ZERO,
+                    ..GcOptions::sweep()
+                };
+                let r = repo.gc(&opts).unwrap();
+                cycles.fetch_add(1, Ordering::Relaxed);
+                freed.fetch_add(r.checkout_bytes_freed, Ordering::Relaxed);
+            }
+        })
+    };
+    let check = |repo: &Repo, wd: &Path, head: mlc_protocol::ChangesetId| {
+        let files = repo.flat_tree(&head).unwrap();
+        for p in files.keys() {
+            assert_eq!(fs::read(wd.join(p)).unwrap(), repo.read_file(&head, p).unwrap(), "{p} in {}", wd.display());
+        }
+    };
+    let mut tasks = Vec::new();
+    for a in 0..AGENTS {
+        let (repo, root) = (repo.clone(), t.path().to_path_buf());
+        tasks.push(tokio::spawn(async move {
+            let branch = format!("agent/{a}");
+            repo.create_branch(&branch, "main", None).unwrap();
+            for r in 0..ROUNDS {
+                // A fresh working copy each round (the old one is closed and removed).
+                let wd = root.join(format!("w{a}-{r}"));
+                let ws = repo.workspace(&branch, &wd).await.unwrap();
+                check(&repo, &wd, ws.head().await.unwrap());
+                write(&wd, &format!("d{}/f{}.txt", r % 6, (a * 7 + r) % 120), &format!("agent {a} round {r}\n"));
+                ws.commit(Author::Human, "edit").await.unwrap();
+                // Others' work arrives through main.
+                let out = ws.sync_from("main", Author::Human).await.unwrap();
+                assert!(!out.is_pending());
+                check(&repo, &wd, ws.head().await.unwrap());
+                assert!(ws.status().await.unwrap().is_empty());
+                if r % 3 == 2 {
+                    let r2 = repo.clone();
+                    let b = branch.clone();
+                    tokio::task::spawn_blocking(move || r2.merge(&b, "main").unwrap()).await.unwrap();
+                }
+                ws.close().await.unwrap();
+                if r + 1 < ROUNDS {
+                    fs::remove_dir_all(&wd).unwrap();
+                }
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    collector.join().unwrap();
+    eprintln!("during: {} cycles, {} B released", cycles.load(Ordering::Relaxed), freed.load(Ordering::Relaxed));
+    assert!(cycles.load(Ordering::Relaxed) > 3, "sweeps ran meanwhile");
+    // Quiet cycles: entries the heads need stay (claims only keep entries,
+    // they do not make them), the rest may go.
+    let needed: Vec<PathBuf> = repo
+        .branches()
+        .iter()
+        .flat_map(|b| repo.flat_tree(&b.head).unwrap().into_values())
+        .map(|m| {
+            let fp = m.hash.to_hex();
+            cache.join(&fp[..2]).join(&fp)
+        })
+        .filter(|e| e.is_file())
+        .collect();
+    assert!(!needed.is_empty());
+    for _ in 0..3 {
+        let r = repo.clone();
+        let rep = tokio::task::spawn_blocking(move || {
+            r.gc(&GcOptions { now: Some(SystemTime::now() + DAY), ..GcOptions::sweep() }).unwrap()
+        })
+        .await
+        .unwrap();
+        freed.fetch_add(rep.checkout_bytes_freed, Ordering::Relaxed);
+    }
+    assert!(freed.load(Ordering::Relaxed) > 0, "superseded versions were released");
+    for e in &needed {
+        assert!(e.is_file(), "{} is needed by a head", e.display());
+    }
+    let f = repo.fsck().unwrap();
+    assert!(f.missing.is_empty() && f.corrupt.is_empty(), "{f:?}");
+}

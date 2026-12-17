@@ -258,16 +258,19 @@ pub(crate) fn state_file_roots(bytes: &[u8]) -> Option<(ChangesetId, Vec<ObjectI
     Some((sf.base, sf.trash.into_values().map(|(_, hash, _)| hash).collect()))
 }
 
-/// The bases of every persisted workspace (unreadable state files skipped).
-pub(crate) fn persisted_bases(repo: &Repo) -> Vec<ChangesetId> {
+/// The bases of the persisted workspaces whose working copy still exists
+/// (unreadable state files skipped). A state file outlives its working copy
+/// when the daemon removes the directory, so its base alone says nothing.
+pub(crate) fn live_bases(repo: &Repo) -> Vec<ChangesetId> {
     let dir = repo.dir().join("workspaces");
     let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
     rd.filter_map(|e| e.ok())
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|x| x == "state"))
         .filter_map(|p| std::fs::read(p).ok())
-        .filter_map(|b| state_file_roots(&b))
-        .map(|(base, _)| base)
+        .filter_map(|b| rmp_serde::from_slice::<StateFile>(&b).ok())
+        .filter(|sf| sf.workdir.is_dir())
+        .map(|sf| sf.base)
         .collect()
 }
 
