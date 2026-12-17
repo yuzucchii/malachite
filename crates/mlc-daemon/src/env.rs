@@ -308,6 +308,28 @@ impl AgentEnv for DaemonEnv {
     fn daemon_socket(&self) -> PathBuf { self.core.cfg.socket.clone() }
 
     fn mlc_binary(&self) -> PathBuf { self.core.cfg.resolved_mlc_binary() }
+
+    // ── memory (docs/specs/memory-retrieval.md) ──
+
+    fn has_memory(&self) -> bool { true }
+
+    async fn memory_search(
+        &self,
+        ctx: &AgentCtx,
+        queries: Vec<String>,
+        limit: u32,
+        current: Option<MemoryId>,
+    ) -> Result<MemorySearchResult> {
+        crate::memory::agent_search(&self.core, ctx, queries, limit, current).await.map_err(rpc)
+    }
+
+    async fn memory_get(&self, ctx: &AgentCtx, id: MemoryId) -> Result<MemoryRecord> {
+        crate::memory::agent_get(&self.core, ctx, id).await.map_err(rpc)
+    }
+
+    async fn memory_write(&self, ctx: &AgentCtx, record: NewMemory) -> Result<MemoryRecord> {
+        crate::memory::agent_write(&self.core, ctx, record).await.map_err(rpc)
+    }
 }
 
 /// The agent's per-task cargo target dir (`paths::target_dir` under this daemon's data dir).

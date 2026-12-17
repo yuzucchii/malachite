@@ -4364,6 +4364,7 @@ dependencies = [
  "mlc-client",
  "mlc-index",
  "mlc-llm",
+ "mlc-memory",
  "mlc-policy",
  "mlc-protocol",
  "mlc-providers",

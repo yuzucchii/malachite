@@ -77,6 +77,8 @@ pub(crate) struct Core {
     finished: Mutex<HashMap<AgentId, String>>,
     /// Finished agents whose release (process, working copy, build dir) is running.
     pub releasing: Mutex<std::collections::HashSet<AgentId>>,
+    /// Memory: per-agent-session dedupe (docs/specs/memory-retrieval.md).
+    pub memory: crate::memory::MemoryState,
 }
 
 /// Agent → agent forwards allowed per pair within [`FORWARD_WINDOW`].
@@ -124,6 +126,7 @@ impl Core {
             agent_indexes: Mutex::new(HashMap::new()),
             finished: Mutex::new(HashMap::new()),
             releasing: Mutex::new(Default::default()),
+            memory: Default::default(),
         }
     }
 
