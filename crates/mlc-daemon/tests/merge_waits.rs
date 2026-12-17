@@ -68,22 +68,23 @@ async fn a_conflicting_merge_waits_and_leaves_the_target_alone() {
         agents.push(agent);
     }
 
-    let Response::Merged { head: first, conflicts } =
+    let Response::Merged { head: first, conflicts, merge } =
         call(&c, Request::Merge { category: cat.id, branch: agents[0].branch.clone(), into: None }).await
     else {
         panic!("merged")
     };
-    assert!(conflicts.is_empty());
+    assert!(conflicts.is_empty() && merge.is_none());
     assert_eq!(head(&c, cat.id, "main").await, first);
 
     // Both changed the same line: the merge waits for a decision.
     for _ in 0..2 {
-        let Response::Merged { head: h, conflicts } =
+        let Response::Merged { head: h, conflicts, merge } =
             call(&c, Request::Merge { category: cat.id, branch: agents[1].branch.clone(), into: None }).await
         else {
             panic!("merged")
         };
         assert_eq!(conflicts, vec!["notes.txt".to_string()]);
+        assert!(merge.is_some(), "the answer names the waiting merge");
         assert_eq!(h, first, "main did not move");
         assert_eq!(head(&c, cat.id, "main").await, first);
     }

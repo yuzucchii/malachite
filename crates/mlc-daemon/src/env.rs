@@ -264,7 +264,12 @@ impl AgentEnv for DaemonEnv {
 
     async fn commit(&self, ctx: &AgentCtx, message: &str) -> Result<Option<ChangesetInfo>> {
         let ws = self.core.workspace_for(ctx).await.map_err(rpc)?;
-        ws.commit(Author::Agent(ctx.agent), message).await.map_err(|e| rpc(vcs_err(e)))
+        let info = ws.commit(Author::Agent(ctx.agent), message).await.map_err(|e| rpc(vcs_err(e)))?;
+        if let Some(info) = &info {
+            // A commit that raced its branch may wait for merge decisions.
+            crate::merges::after_commit(&self.core, ctx, info).await;
+        }
+        Ok(info)
     }
 
     async fn delete_file(&self, ctx: &AgentCtx, path: &str) -> Result<()> {
@@ -308,6 +313,29 @@ impl AgentEnv for DaemonEnv {
     fn daemon_socket(&self) -> PathBuf { self.core.cfg.socket.clone() }
 
     fn mlc_binary(&self) -> PathBuf { self.core.cfg.resolved_mlc_binary() }
+
+    // ── merges waiting for decisions (crate::merges) ──
+
+    async fn pending_merges(&self, ctx: &AgentCtx) -> Result<Vec<PendingMerge>> {
+        crate::merges::agent_merges(&self.core, ctx).await.map_err(rpc)
+    }
+
+    async fn show_version(&self, ctx: &AgentCtx, merge: &str, path: &str, candidate: CandidateRef) -> Result<VersionContents> {
+        crate::merges::agent_show(&self.core, ctx, merge, path, candidate).await.map_err(rpc)
+    }
+
+    async fn resolve_conflict(&self, ctx: &AgentCtx, merge: &str, path: &str, pick: ConflictChoice, why: &str) -> Result<PendingMerge> {
+        crate::merges::agent_resolve(&self.core, ctx, merge, path, pick, why).await.map_err(rpc)
+    }
+
+    async fn ask_about_conflict(&self, ctx: &AgentCtx, merge: &str, path: &str, question: &str) -> Result<PendingMerge> {
+        crate::merges::agent_ask(&self.core, ctx, merge, path, question).await.map_err(rpc)
+    }
+
+    async fn finish_merge(&self, ctx: &AgentCtx, merge: &str) -> Result<mlc_agent::FinishedMerge> {
+        let (_, o) = crate::merges::agent_finish(&self.core, ctx, merge).await.map_err(rpc)?;
+        Ok(mlc_agent::FinishedMerge { head: o.head, waiting: o.pending, conflicts: o.conflicts })
+    }
 }
 
 /// The agent's per-task cargo target dir (`paths::target_dir` under this daemon's data dir).
