@@ -84,6 +84,14 @@ the system category is off).
   `@` autocomplete (online first, `@chordinator` always), attach/drag/paste, copy buttons, `Part::Attachment`
   rows (stub: hidden), and `AddAttachment`/`ReadAttachment` in mlcd.
 
+### C4 as built (DECISIONS 95–99)
+- mlcd `attachments.rs`: `AddAttachment` / `ReadAttachment`; `attachments::resolve` for C1's `PostMessage`.
+- `mlc-ui-state/src/agentic.rs`: AppStore actions and the pure composer helpers; `mock/agentic.rs` answers the six
+  agentic requests (C1 replaces only mlcd's stubs; the mock's schedule stubs stay C3's).
+- `mlc-ui-chat/src/chat/composer.rs`: suggestions, commands, notices, attachments; `mlc-ui-kit` gained
+  `TextInput::set_cursor`.
+- Not done here: rendering `Part::Attachment` rows (still hidden) and the copy buttons.
+
 ## Spec (verbatim)
 
 TASK: Make the Discord-like agentic UI usable. Five features, one coherent

@@ -298,6 +298,11 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
 * Binary `mlcd [--socket P]` logs to `paths::log_path()` and stderr.
 * Integration tests start the daemon in-process on a temp `MLC_HOME`, then exercise category, channel, mock agent,
   streamed reply, history, permissions, VCS log and symbol search through `mlc-client`.
+* Attachments (`attachments.rs`, C4): `AddAttachment` stores a picked file or pasted bytes content-addressed under
+  `<data>/attachments/<2 hex>/<blake3>` with a `<id>.json` sidecar (name, mime, kind, language), refusing anything
+  over setting `attachments.max_bytes` (default 25 MiB) with "x is 30 MB; attachments can be at most 25 MB (setting
+  `attachments.max_bytes`)", folders, special files and secret paths. `ReadAttachment` answers the stored path.
+  `attachments::resolve(ids)` gives the `Part::Attachment`s for `PostMessage` (C1). Nothing is deleted yet.
 
 ### mlc-cli — `mlc`
 `mlc subzero install|uninstall|status` (the LaunchAgent; the user runs it), `mlc sz …` (processes, budget,
@@ -447,6 +452,11 @@ data_table.rs, popover.rs, drag_drop.rs, tree.rs) and `gpui/docs/`; don't guess 
   channels, threads, messages per room (lazy History), agents, permissions, auth, selection,
   and connection state. It applies `Event`s and exposes actions (select_room, send_message,
   create_*, spawn_agent, stop_agent, resolve_permission, set_mode, search_symbols, log/diff…).
+  Agentic UI (`agentic.rs`, C4): actions `post_message` (PostMessage, `SendMessage` fallback), `agent_on/off/status`,
+  `run_slash` (C0 `slash` command → request → `CommandReply`), `add_attachment` / `read_attachment`; pure helpers
+  `mention_candidates` (online first, `@chordinator` always), `slash_suggestions`, `composer_token`,
+  `complete_mention`, `describe_reply`, `post_notices`. The mock implements the lifecycle (busy confirmation,
+  online cap), mention routing and in-memory attachments (`mock/agentic.rs`).
 * **mlc-ui-nav**: `SidebarWidget` (app title, a big "New agent" button, collapsible
   uppercase category headers with a + menu, `#` channels, `▤` forums with nested threads and relative
   times, agent presence dots plus state, an attention highlight for pending permissions, and an auth/account
@@ -458,6 +468,11 @@ data_table.rs, popover.rs, drag_drop.rs, tree.rs) and `gpui/docs/`; don't guess 
   Allow once / Allow always / Deny, a red "This turn failed" status, and a streaming indicator.
   Composer card at the bottom with a mode chip; Enter sends). Trajectory tab = the chronological tool
   and commit timeline. `DiffWidget` (VCS log + colored diff). `SymbolSearchWidget`.
+  The composer (`chat/composer.rs`, C4): `/` suggestions and commands with inline answers (a busy `/agent off`
+  asks, then sends `confirm_busy`), the `@` list (up/down, enter/tab, escape), "Bring online" / unknown-name
+  notices after posting, and attachments from the + button (file picker), drag-and-drop and paste (images, file
+  references) shown as chips and sent with the next message. Keys are captured on the composer box before the
+  text area sees them.
 * **mlc-ui-kdl**: live KDL widgets (kind `kdl:<stem>`) from `paths::ui_widgets_dir()`.
   * Nodes: `col`, `row`, `text`, `badge`, `dot`, `button`, `list`, `if`, `divider`, `spacer`.
   * `bind="path"` reads from an AppStore snapshot (`rooms`, `agents`, `procs`, `budget`, `selection`, …).

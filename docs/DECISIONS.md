@@ -271,3 +271,26 @@ The owner was away while these were made. Each entry gives the decision and the 
     (pasted paths). From text, `/agent off @x --confirm` stops a busy agent; the UI asks with a dialog instead.
 79. **`PostMessage` is a new request; `SendMessage` stays.** Posting answers the per-mention outcomes and the
     routing result. Old clients keep `SendMessage` (answers the message; same routing).
+
+### Agentic UI composer and attachment store (C4, taken without the owner, 2026-12-17; docs/specs/agentic-ui.md)
+95. **Attachments are stored as `attachments/<2 hex>/<id>` plus a `<id>.json` sidecar** holding the latest upload's
+    name, mime, kind and language, so `PostMessage` can turn ids into `Part::Attachment` without a store table
+    (`attachments::resolve`). Content is written once per hash (temp file + rename). Kind: a strong content
+    signature wins over the name, the name over a weak "looks like text" sniff (`attachment::describe`, shared
+    with the mock). Files in secret dirs are refused like agent reads; folders are refused; the size limit is
+    checked before reading.
+96. **The composer posts with `PostMessage`.** While mlcd answers "not available yet" (C1 not merged) and nothing
+    is attached, it falls back to `SendMessage`. Slash-command answers and errors are shown inline above the
+    composer, not as the global error. A command that failed goes back into the composer; a malformed one is
+    not sent at all.
+97. **"Unknown mention → inline error, message kept" means the message stays posted** in the room; the notice
+    names the unknown handle and the composer is not refilled. "Bring online" sends `AgentOn { id, deliver: that
+    message }` and the notice goes away when it worked.
+98. **`@` order:** `@chordinator` first (offered even before the store knows a Chordinator, i.e. before C2), then
+    online agents (busy before idle), then offline ones; inside a group by match quality (prefix, word start,
+    substring, subsequence). Enter and Tab accept; Enter on a command or name typed in full sends instead of
+    completing. In `/agent on @…` the `@` list wins over the `/` help.
+99. **Attachments upload when added, not on send.** Chips show progress; sending waits until none is uploading
+    or failed. Files over `attachments.max_bytes` are refused before uploading (mlcd checks again). Pastes over
+    8 MiB go to mlcd as a temp file (`Path`, removed after the answer) because requests are JSON frames (64 MiB)
+    and bytes inflate about 3.5×. A pasted image is named `pasted.<ext>`; pasted file references attach the files.
