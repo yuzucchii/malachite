@@ -228,6 +228,11 @@ pub trait AgentEnv: Send + Sync + 'static {
 
     // ── task lifecycle & delegation (resource discipline) ──
 
+    /// Per-task build environment and extra writable dirs for an external
+    /// backend process (Claude Code), the same the daemon applies to `exec`.
+    /// Default: none.
+    async fn session_env(&self, _ctx: &AgentCtx) -> (Vec<(String, String)>, Vec<PathBuf>) { (Vec::new(), Vec::new()) }
+
     /// The agent called `finish_task`: release everything it holds (backend
     /// process, working-copy checkout, per-task cargo target dir, sub-zero
     /// owner). Its branch and history stay. Called after the agent emitted

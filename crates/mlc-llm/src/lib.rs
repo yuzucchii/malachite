@@ -141,6 +141,14 @@ pub struct AgentSessionConfig {
     /// Absolute path of the `mlc` binary that provides `mlc mcp`.
     pub mlc_binary: PathBuf,
     pub reasoning_effort: Option<String>,
+    /// Extra environment for the backend process (per-task build env such as
+    /// `CARGO_TARGET_DIR`).
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+    /// Extra writable directories for a sandboxed backend (e.g. the per-task
+    /// cargo target dir).
+    #[serde(default)]
+    pub extra_write_paths: Vec<PathBuf>,
 }
 
 /// Streamed output of an [`AgentSession`] turn.

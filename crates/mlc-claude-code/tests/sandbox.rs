@@ -149,6 +149,8 @@ async fn claude_runs_confined() {
         daemon_socket: daemon.clone(),
         mlc_binary: PathBuf::from("/usr/local/bin/mlc"),
         reasoning_effort: None,
+        env: vec![],
+        extra_write_paths: vec![],
     };
     // The proxy path is only known from the MCP config: read it from args.txt
     // after start, and re-run the socket probe for it.

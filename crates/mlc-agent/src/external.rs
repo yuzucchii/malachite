@@ -63,6 +63,7 @@ impl ExternalState {
         }
         let resume = core.env.load_backend_session(&ctx).await.unwrap_or(None);
         if resume.is_some() { self.context_sent = true; }
+        let (env, extra_write_paths) = core.env.session_env(&ctx).await;
         let cfg = AgentSessionConfig {
             model,
             cwd: ctx.workdir.clone(),
@@ -72,6 +73,8 @@ impl ExternalState {
             daemon_socket: core.env.daemon_socket(),
             mlc_binary: core.env.mlc_binary(),
             reasoning_effort: effort,
+            env,
+            extra_write_paths,
         };
         let session = self.backend.start(cfg).await.map_err(|e| format!("failed to start agent backend: {e}"))?;
         self.session = Some(session);

@@ -282,6 +282,12 @@ impl AgentEnv for DaemonEnv {
 
     fn delegates(&self) -> Vec<String> { crate::delegate::available(&self.core) }
 
+    async fn session_env(&self, ctx: &AgentCtx) -> (Vec<(String, String)>, Vec<PathBuf>) {
+        let mut write_paths = Vec::new();
+        let env = build_env(&self.core, ctx, &mut write_paths).await;
+        (env, write_paths)
+    }
+
     async fn delegate(&self, ctx: &AgentCtx, req: mlc_agent::DelegateRequest) -> Result<mlc_agent::DelegateOutput> {
         crate::delegate::run(&self.core, ctx, req).await
     }

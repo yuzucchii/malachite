@@ -269,7 +269,7 @@ impl ClaudeCodeBackend {
                 bridge_dir: Some(proxy.dir().to_path_buf()),
                 deny_paths,
                 deny_sockets,
-                extra_write: vec![],
+                extra_write: cfg.extra_write_paths.clone(),
             };
             cfg.daemon_socket = proxy.socket_path().to_path_buf();
             (Some(proxy), Some(sb))
@@ -472,6 +472,7 @@ impl Shared {
             .stderr(Stdio::piped())
             // Nested launches from inside a Claude Code terminal are refused otherwise.
             .env_remove("CLAUDECODE")
+            .envs(this.cfg.env.iter().map(|(k, v)| (k, v)))
             .env("MLC_AGENT_ID", &this.cfg.agent_id)
             // Own process group: stop/drop/exit end claude's descendants too.
             .process_group(0)
