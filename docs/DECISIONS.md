@@ -294,3 +294,17 @@ The owner was away while these were made. Each entry gives the decision and the 
     or failed. Files over `attachments.max_bytes` are refused before uploading (mlcd checks again). Pastes over
     8 MiB go to mlcd as a temp file (`Path`, removed after the answer) because requests are JSON frames (64 MiB)
     and bytes inflate about 3.5×. A pasted image is named `pasted.<ext>`; pasted file references attach the files.
+
+99a. **(C5) PDFs are download links.** GPUI has no PDF renderer, and opening the stored file with the system
+    viewer would need a named copy outside the data dir; "Save…" then opening it is the preview. HTML is never
+    read to render, and neither are PDFs or other download-only kinds: only images and text fetch the file.
+99b. **(C5) The kind is checked again when rendering.** The carried kind must agree with `attachment::detect`
+    on the mime type and name; HTML by any signal stays download-only, and a disagreement is offered as a
+    download. Text previews read at most 256 KiB / 5000 lines, strip ANSI sequences, control and bidi
+    characters, expand tabs for display (Copy keeps them) and collapse past 40 lines. Image previews sit in a
+    box shaped from the image header (PNG, GIF, JPEG, WebP, BMP), so the row height doesn't change when the
+    image loads; unknown sizes get a fixed 360×240 box.
+99c. **(C5) "Copy message" copies the message's text parts joined by a newline, exactly** (no markdown
+    rendering, attachments not included); the button appears on hover over any text row of the message. Code
+    blocks copy the code between the fences without the final newline. Highlighting is a small lexical
+    highlighter in `mlc-ui-kit` (no new dependency), also used for markdown fenced blocks with a language.

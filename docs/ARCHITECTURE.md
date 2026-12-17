@@ -439,6 +439,10 @@ data_table.rs, popover.rs, drag_drop.rs, tree.rs) and `gpui/docs/`; don't guess 
   Markdown renderer (pulldown-cmark → elements: headings, paragraphs, lists, emphasis, inline
   code, fenced code blocks in mono on `code_bg`, links), CodeBlock, Modal (overlay + card) and
   simple Form helpers, Tooltip, Divider, and a small fuzzy filter helper. Icons are unicode glyphs.
+  `CopyButton` (copies a fixed text exactly, check mark for 1.5 s) is used by `CodeBlock` and the chat's message
+  rows. `highlight` is a small lexical highlighter (comments, strings, numbers, keywords, constants, types,
+  attributes; diff / markdown / XML line rules) with theme colors; `CodeBlock::syntax(lang)` highlights while
+  rendering, `CodeBlock::spans(..)` takes spans computed ahead. Markdown fenced blocks with a language use it.
 * **mlc-ui-workspace**: the `Widget` trait (`kind`, `title`, `save_state`). `WidgetRegistry` Global
   maps a kind to a factory `(serde_json::Value, &mut Window, &mut App) -> AnyWidget`. `Dock` entity:
   a layout tree `Split{axis, children, sizes}` | `Tabs{widgets, active}` with draggable resize
@@ -473,6 +477,16 @@ data_table.rs, popover.rs, drag_drop.rs, tree.rs) and `gpui/docs/`; don't guess 
   notices after posting, and attachments from the + button (file picker), drag-and-drop and paste (images, file
   references) shown as chips and sent with the next message. Keys are captured on the composer box before the
   text area sees them.
+  Copy and attachments (C5; `attachment.rs` decides, `chat/attachments.rs` fetches and draws): every text row
+  has a "Copy message" button shown on hover (the message's text parts joined by a newline, exactly), fenced
+  code blocks copy just their code. `Part::Attachment` rows render by `attachment::effective_kind` (the
+  carried kind checked again with `attachment::detect`; HTML by any signal, or a disagreement, is download
+  only), one path for agents and people: images preview inline in a box shaped from the image header
+  (click to expand); text and code are read through `ReadAttachment` (at most 256 KiB / 5000 lines),
+  sanitized (ANSI sequences, control and bidi characters removed), highlighted, collapsed past
+  `COLLAPSE_LINES` (40) with "Show all"; PDFs (GPUI has no PDF renderer), HTML and everything else are
+  download links with a file-type icon and are never read to render. "Save…" asks where
+  (`prompt_for_new_path`, Downloads first) and copies the stored file there.
 * **mlc-ui-kdl**: live KDL widgets (kind `kdl:<stem>`) from `paths::ui_widgets_dir()`.
   * Nodes: `col`, `row`, `text`, `badge`, `dot`, `button`, `list`, `if`, `divider`, `spacer`.
   * `bind="path"` reads from an AppStore snapshot (`rooms`, `agents`, `procs`, `budget`, `selection`, …).

@@ -90,7 +90,19 @@ the system category is off).
   agentic requests (C1 replaces only mlcd's stubs; the mock's schedule stubs stay C3's).
 - `mlc-ui-chat/src/chat/composer.rs`: suggestions, commands, notices, attachments; `mlc-ui-kit` gained
   `TextInput::set_cursor`.
-- Not done here: rendering `Part::Attachment` rows (still hidden) and the copy buttons.
+- Not done in C4: rendering `Part::Attachment` rows and the copy buttons (C5, below).
+
+### C5 as built (copy + render; DECISIONS 99a–99c)
+- `mlc-ui-kit`: `CopyButton`, `highlight` (lexical highlighter) and `CodeBlock::syntax` / `spans` / `copy_text`.
+- `mlc-ui-chat/src/attachment.rs` (pure): `effective_kind`, `file_type`, `strip_ansi` / `sanitize`,
+  `text_preview` (bounded, collapsible, highlighted), `image_size` / `fit_image`, `message_raw_text`.
+- `mlc-ui-chat/src/chat/attachments.rs`: fetching (`ReadAttachment` only for images and text), the rows, "Save…".
+- Images preview inline (click to expand); text and code are highlighted and collapsed past 40 lines; **PDFs are
+  download links** (GPUI has no PDF renderer); HTML and everything else are download links with a file-type
+  icon. Pasted screenshots are images, pasted binaries downloads: the same path as any attachment.
+- Tests: `crates/mlc-ui-chat/tests/render.rs` (exact clipboard text for a message and a code block; image inline
+  and expanding; code highlighted and collapsed; PDF / binary / HTML links, HTML never read; saving; pasted
+  screenshot and binary; an agent's attachment).
 
 ## Spec (verbatim)
 
