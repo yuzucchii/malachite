@@ -13,17 +13,14 @@
 //! * A path must be an absolute path to a regular file; credential locations
 //!   and the daemon's own database are refused.
 //! * The kind comes from the content's first bytes, the file name and its
-//!   extension ([`describe`]); HTML by any signal is download-only.
+//!   extension (`attachment::describe`); HTML by any signal is download-only.
 
 use crate::core::{Core, RpcResult, blocking};
-use mlc_protocol::attachment::{self as att, Attachment, AttachmentId, AttachmentKind, AttachmentSource};
+use mlc_protocol::attachment::{self as att, Attachment, AttachmentId, AttachmentSource};
 use mlc_protocol::*;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
-/// How many leading bytes are looked at to tell the type.
-const SNIFF_BYTES: usize = 4096;
 
 pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response> {
     match req {
@@ -85,36 +82,11 @@ pub(crate) fn load(dir: &Path, id: &AttachmentId) -> RpcResult<Attachment> {
     Ok(a)
 }
 
-/// The name shown for an attachment: the last path component, without control
-/// or bidirectional-override characters; `fallback` if nothing is left.
-pub(crate) fn clean_name(name: &str, fallback: &str) -> String {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    let clean: String = att::sanitize_text(base).replace(['\n', '\t'], " ").trim().chars().take(255).collect();
-    if clean.is_empty() || clean == "." || clean == ".." { fallback.to_string() } else { clean }
-}
-
-/// Mime type, kind and language of content whose first bytes are `head`.
-/// A telling signature in the content wins; plain text defers to the name
-/// (`logo.svg`, `main.rs`); an unknown name falls back to what the content looks like.
-pub(crate) fn describe(name: &str, head: &[u8]) -> (String, AttachmentKind, Option<String>) {
-    let sniffed = att::sniff_mime(head);
-    let by_name = att::mime_from_name(name);
-    let mime = match sniffed {
-        Some(m) if m != "text/plain" => m,
-        _ if by_name != "application/octet-stream" => by_name,
-        Some(m) => m,
-        None => by_name,
-    };
-    let kind = att::detect(Some(mime), name);
-    let language = (kind == AttachmentKind::Text).then(|| att::language_for(name)).flatten().map(str::to_string);
-    (mime.to_string(), kind, language)
-}
-
 /// Store `source` under `dir` (size-checked against `max`) and describe it.
 pub(crate) fn add(dir: &Path, source: AttachmentSource, max: u64) -> RpcResult<Attachment> {
     let (name, data) = match source {
         AttachmentSource::Bytes { name, data } => {
-            let name = clean_name(&name, "pasted");
+            let name = att::clean_name(&name, "pasted");
             if data.len() as u64 > max {
                 return Err(RpcError::bad_request(att::too_large(&name, data.len() as u64, max)));
             }
@@ -124,7 +96,7 @@ pub(crate) fn add(dir: &Path, source: AttachmentSource, max: u64) -> RpcResult<A
             if !path.is_absolute() {
                 return Err(RpcError::bad_request(format!("{} is not an absolute path", path.display())));
             }
-            let name = clean_name(&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), "file");
+            let name = att::clean_name(&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), "file");
             let meta = std::fs::metadata(&path).map_err(|e| match e.kind() {
                 std::io::ErrorKind::NotFound => RpcError::not_found(format!("file {}", path.display())),
                 std::io::ErrorKind::PermissionDenied => {
@@ -152,7 +124,7 @@ pub(crate) fn add(dir: &Path, source: AttachmentSource, max: u64) -> RpcResult<A
         }
     };
     let id = AttachmentId::parse(blake3::hash(&data).to_hex().as_str()).ok_or_else(|| RpcError::internal("bad content hash"))?;
-    let (mime, kind, language) = describe(&name, &data[..data.len().min(SNIFF_BYTES)]);
+    let (mime, kind, language) = att::describe(&name, &data[..data.len().min(att::SNIFF_BYTES)]);
     let attachment = Attachment { id: id.clone(), name, size: data.len() as u64, mime, kind, language };
     let file = file_path(dir, &id);
     let shard = file.parent().expect("sharded path").to_path_buf();
@@ -239,29 +211,6 @@ mod tests {
         std::fs::write(&src, "fn main() {}\n").unwrap();
         let a = add(&store, AttachmentSource::Path { path: src }, 1024).unwrap();
         assert_eq!((a.name.as_str(), a.kind, a.language.as_deref()), ("main.rs", AttachmentKind::Text, Some("rust")));
-    }
-
-    #[test]
-    fn kinds_from_content_and_name() {
-        let d = |name: &str, head: &[u8]| describe(name, head).1;
-        assert_eq!(d("pasted", PNG), AttachmentKind::Image);
-        assert_eq!(d("notes.txt", PNG), AttachmentKind::Image, "the content's signature wins");
-        assert_eq!(d("logo.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>"), AttachmentKind::Image);
-        assert_eq!(d("page.txt", b"<!doctype html><script>alert(1)</script>"), AttachmentKind::Html);
-        assert_eq!(d("page.html", b"just words"), AttachmentKind::Html);
-        assert_eq!(d("paper.pdf", b"%PDF-1.7"), AttachmentKind::Pdf);
-        assert_eq!(d("README", b"plain words\n"), AttachmentKind::Text);
-        assert_eq!(d("blob", b"\0\x01\x02\x03"), AttachmentKind::Binary);
-        assert_eq!(d("app.exe", b"MZ\x90\0"), AttachmentKind::Binary);
-    }
-
-    #[test]
-    fn names_are_cleaned() {
-        assert_eq!(clean_name("../../etc/passwd", "f"), "passwd");
-        assert_eq!(clean_name("a\u{202E}gpj.exe", "f"), "agpj.exe");
-        assert_eq!(clean_name("  ", "pasted"), "pasted");
-        assert_eq!(clean_name("..", "pasted"), "pasted");
-        assert_eq!(clean_name("C:\\Users\\x\\shot.png", "f"), "shot.png");
     }
 
     #[test]

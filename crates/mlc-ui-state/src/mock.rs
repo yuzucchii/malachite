@@ -85,6 +85,8 @@ struct Db {
     sz: MockSz,
     /// Merges waiting for decisions, per category.
     merges: HashMap<CategoryId, Vec<merges::MockMerge>>,
+    /// Agentic UI: activity for the online cap, attachments (C4).
+    agentic: agentic::MockAgentic,
 }
 
 /// Fake sub-zero state.
@@ -553,13 +555,13 @@ impl MockInner {
             | Request::FinishMerge { .. }
             | Request::AbortMerge { .. }) => self.handle_merge(db, req)?,
 
-            // C1 (agent lifecycle, mentions) and C4 (attachments) replace this stub.
-            Request::AgentOn { .. }
+            // ── agentic UI (C4: mock/agentic.rs) ──
+            req @ (Request::AgentOn { .. }
             | Request::AgentOff { .. }
             | Request::AgentStatus { .. }
             | Request::PostMessage { .. }
             | Request::AddAttachment { .. }
-            | Request::ReadAttachment { .. } => return Err(rpc_err(ErrorCode::BadRequest, "not available yet")),
+            | Request::ReadAttachment { .. }) => self.handle_agentic(this, db, req)?,
         })
     }
 
@@ -1566,5 +1568,6 @@ impl MockInner {
     }
 }
 
+mod agentic;
 mod merges;
 mod seed;

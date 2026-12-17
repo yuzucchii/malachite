@@ -265,6 +265,37 @@ pub fn sanitize_text(s: &str) -> String {
         .collect()
 }
 
+/// How many leading bytes [`describe`] needs to look at.
+pub const SNIFF_BYTES: usize = 4096;
+
+/// Mime type, kind and highlighting language of content named `name` whose
+/// first bytes are `head` (up to [`SNIFF_BYTES`]). A telling signature in the
+/// content wins; plain text defers to the name (`logo.svg`, `main.rs`); an
+/// unknown name falls back to what the content looks like. Used by mlcd and the
+/// UI's mock source, so both describe a file the same way.
+pub fn describe(name: &str, head: &[u8]) -> (String, AttachmentKind, Option<String>) {
+    let sniffed = sniff_mime(&head[..head.len().min(SNIFF_BYTES)]);
+    let by_name = mime_from_name(name);
+    let mime = match sniffed {
+        Some(m) if m != "text/plain" => m,
+        _ if by_name != "application/octet-stream" => by_name,
+        Some(m) => m,
+        None => by_name,
+    };
+    let kind = detect(Some(mime), name);
+    let language = (kind == AttachmentKind::Text).then(|| language_for(name)).flatten().map(str::to_string);
+    (mime.to_string(), kind, language)
+}
+
+/// The name shown for an attachment: its last path component, without control
+/// or bidirectional-override characters, at most 255 characters; `fallback`
+/// if nothing is left.
+pub fn clean_name(name: &str, fallback: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let clean: String = sanitize_text(base).replace(['\n', '\t'], " ").trim().chars().take(255).collect();
+    if clean.is_empty() || clean == "." || clean == ".." { fallback.to_string() } else { clean }
+}
+
 /// `512 B`, `1.5 KB`, `31.2 MB` (powers of 1024).
 pub fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
@@ -359,6 +390,27 @@ mod tests {
         assert_eq!(too_large("big.mov", 30 * 1024 * 1024, DEFAULT_MAX_BYTES), "big.mov is 30 MB; attachments can be at most 25 MB (setting `attachments.max_bytes`)");
         assert_eq!(mime_from_name("a.HTML"), "text/html");
         assert_eq!(mime_from_name("a.zzz"), "application/octet-stream");
+    }
+
+    #[test]
+    fn describes_content_and_names() {
+        const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+        let d = |name: &str, head: &[u8]| describe(name, head).1;
+        assert_eq!(d("pasted", PNG), Image);
+        assert_eq!(d("notes.txt", PNG), Image, "the content's signature wins");
+        assert_eq!(d("logo.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>"), Image);
+        assert_eq!(d("page.txt", b"<!doctype html><script>alert(1)</script>"), Html);
+        assert_eq!(d("page.html", b"just words"), Html);
+        assert_eq!(d("paper.pdf", b"%PDF-1.7"), Pdf);
+        assert_eq!(d("README", b"plain words\n"), Text);
+        assert_eq!(d("blob", b"\0\x01\x02\x03"), Binary);
+        assert_eq!(d("app.exe", b"MZ\x90\0"), Binary);
+        assert_eq!(describe("main.rs", b"fn main() {}").2.as_deref(), Some("rust"));
+        assert_eq!(clean_name("../../etc/passwd", "f"), "passwd");
+        assert_eq!(clean_name("a\u{202E}gpj.exe", "f"), "agpj.exe");
+        assert_eq!(clean_name("  ", "pasted"), "pasted");
+        assert_eq!(clean_name("..", "pasted"), "pasted");
+        assert_eq!(clean_name("C:\\Users\\x\\shot.png", "f"), "shot.png");
     }
 
     #[test]
