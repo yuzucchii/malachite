@@ -192,8 +192,14 @@ async fn supervise(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
         };
         let error = match attempt {
             Ok(client) => {
-                backoff = min_backoff;
+                let connected = Instant::now();
                 let err = run_connection(&shared, client, &mut shutdown).await;
+                // Only a connection that lasted resets the backoff: one that is
+                // dropped right away (a daemon that rejects us) must not turn
+                // into a 250 ms reconnect loop.
+                if connected.elapsed() >= Duration::from_secs(10) {
+                    backoff = min_backoff;
+                }
                 shared.conn.send_replace(None);
                 err
             }

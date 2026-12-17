@@ -376,3 +376,33 @@ async fn failed_spawns_leave_nothing_behind() {
     assert!(a.is_empty());
     daemon.shutdown().await;
 }
+
+/// A request this mlcd doesn't know (sent by a newer client) is answered with
+/// an error and the connection stays usable; it used to be dropped, and the UI
+/// reconnected and resent it every 250 ms.
+#[tokio::test]
+async fn unknown_requests_get_an_error_not_a_disconnect() {
+    use mlc_protocol::wire;
+    let env = TestEnv::new();
+    let (d, _c) = env.start(vec![]).await;
+    let mut s = tokio::net::UnixStream::connect(d.socket_path()).await.unwrap();
+    let call = async |s: &mut tokio::net::UnixStream, frame: serde_json::Value| -> ServerFrame {
+        wire::write_frame(s, &frame).await.unwrap();
+        loop {
+            let f: ServerFrame = tokio::time::timeout(WAIT, wire::read_frame(s)).await.unwrap().unwrap().expect("open");
+            if matches!(f, ServerFrame::Response { .. }) {
+                return f;
+            }
+        }
+    };
+    let hello = json!({"id": 1, "request": Request::Hello { protocol_version: PROTOCOL_VERSION, client: "t".into() }});
+    assert!(matches!(call(&mut s, hello).await, ServerFrame::Response { id: 1, result: Ok(_) }));
+    let unknown = json!({"id": 2, "request": {"FromTheFuture": {"x": 1}}});
+    match call(&mut s, unknown).await {
+        ServerFrame::Response { id: 2, result: Err(e) } => assert!(e.message.contains("unsupported request"), "{e:?}"),
+        other => panic!("{other:?}"),
+    }
+    let status = json!({"id": 3, "request": Request::ListCategories});
+    assert!(matches!(call(&mut s, status).await, ServerFrame::Response { id: 3, result: Ok(_) }));
+    d.shutdown().await;
+}

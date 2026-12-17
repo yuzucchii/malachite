@@ -109,15 +109,30 @@ async fn connection(core: Arc<Core>, stream: UnixStream) {
     let mut inflight: Vec<AbortHandle> = Vec::new();
     loop {
         let frame = tokio::select! {
-            f = wire::read_frame::<_, ClientFrame>(&mut rd) => f,
+            f = wire::read_frame::<_, serde_json::Value>(&mut rd) => f,
             _ = async { let _ = shutdown.wait_for(|v| *v).await; } => break,
         };
-        let ClientFrame { id, request } = match frame {
+        let raw = match frame {
             Ok(Some(f)) => f,
             Ok(None) => break,
             Err(e) => {
                 tracing::debug!("client read: {e}");
                 break;
+            }
+        };
+        // A well-framed request this mlcd doesn't know (a newer client) gets an
+        // error answer; dropping the connection would make the client
+        // reconnect and resend it forever.
+        let raw_id = raw.get("id").and_then(serde_json::Value::as_u64);
+        let ClientFrame { id, request } = match serde_json::from_value::<ClientFrame>(raw) {
+            Ok(f) => f,
+            Err(e) => {
+                let Some(id) = raw_id else { break };
+                let msg = format!("unsupported request ({e}); this mlcd {} is older than the client", crate::DAEMON_VERSION);
+                if tx.send(ServerFrame::Response { id, result: Err(RpcError::bad_request(msg)) }).await.is_err() {
+                    break;
+                }
+                continue;
             }
         };
         let immediate = match &request {
