@@ -4356,6 +4356,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "blake3",
  "clap",
  "futures",
  "mlc-agent",
@@ -4553,6 +4554,7 @@ dependencies = [
 name = "mlc-ui-chat"
 version = "0.1.0"
 dependencies = [
+ "dirs",
  "futures",
  "gpui",
  "gpui_platform",

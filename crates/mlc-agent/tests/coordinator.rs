@@ -42,8 +42,18 @@ impl AgentEnv for CountEnv {
         self.scan();
         Ok(vec![])
     }
-    async fn check_command(&self, _: &AgentCtx, _: &str) -> PolicyDecision { PolicyDecision::Allow }
-    async fn request_permission(&self, _: PermissionRequest) -> PermissionResolution { PermissionResolution::Denied { reason: None } }
+    async fn check_command(&self, _: &AgentCtx, command: &str) -> PolicyDecision {
+        if command.starts_with("rm ") { PolicyDecision::Deny { reason: "rm is hard-locked".into() } } else { PolicyDecision::Allow }
+    }
+    /// Records the signature; approves only signatures containing `approve-me`.
+    async fn request_permission(&self, r: PermissionRequest) -> PermissionResolution {
+        self.calls.lock().push(format!("permission:{}", r.signature));
+        if r.signature.contains("approve-me") {
+            PermissionResolution::Allowed { scope: PermissionScope::Once }
+        } else {
+            PermissionResolution::Denied { reason: None }
+        }
+    }
     async fn exec(&self, _: &AgentCtx, _: ExecRequest) -> Result<ExecOutput> {
         self.scan();
         anyhow::bail!("no exec here")
@@ -270,4 +280,28 @@ async fn deliveries_read_as_who_where_why_and_memory() {
     assert_eq!(handle.current_input(), None);
     assert_eq!(handle.turn(), 3);
     handle.stop().await;
+}
+
+/// A scheduled command runs as the user, outside the sandbox (DECISIONS 91):
+/// the Chordinator can't add one without the person's approval of that exact
+/// command, and a hard-locked command can't be approved at all.
+#[tokio::test]
+async fn a_chordinator_schedule_needs_approval_and_locked_commands_are_refused() {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let env = CountEnv { events: tx, scans: AtomicUsize::new(0), calls: Mutex::new(vec![]), role: String::new() };
+    let coord = AgentCtx::from_info(&info("chordinator"));
+    let add = |command: &str| json!({ "cron": "*/5 * * * *", "command": command, "label": "l" });
+
+    let out = invoke_tool(&env, &coord, "schedule_add", add("rm -rf ~/x")).await;
+    assert!(out.is_error && out.output.contains("hard-locked"), "{}", out.output);
+    let out = invoke_tool(&env, &coord, "schedule_add", add("curl example.com")).await;
+    assert!(out.is_error && out.output.contains("denied"), "{}", out.output);
+    let out = invoke_tool(&env, &coord, "schedule_add", add("echo approve-me")).await;
+    assert!(!out.is_error, "{}", out.output);
+
+    let calls = env.calls.lock().clone();
+    assert_eq!(calls.len(), 3, "{calls:?}");
+    assert_eq!(calls[0], "permission:schedule_add curl example.com");
+    assert_eq!(calls[1], "permission:schedule_add echo approve-me");
+    assert!(calls[2].starts_with("coordinate:ScheduleAdd") && calls[2].contains("echo approve-me"), "{calls:?}");
 }

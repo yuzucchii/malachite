@@ -33,6 +33,7 @@
 //! let task = store.update(cx, |s, cx| s.send_message(room, "hi".into(), cx));
 //! ```
 
+pub mod agentic;
 mod daemon;
 mod mock;
 mod source;
@@ -46,6 +47,7 @@ pub use state::{
     AttentionReason, EnforcementNotice, Followup, HISTORY_PAGE, LoadState, PREVIEW_CHARS, REFRESH_PAGE, RollbackNotice, RoomHistory,
     RoomMeta, StoreState, SubzeroLink, SubzeroState,
 };
+pub use agentic::{CommandReply, ComposerToken, MentionCandidate, PostNotice, SlashSuggestion};
 pub use store::{AppStore, FinishedMerge, GlobalAppStore, RoomInterest, StoreEvent, is_not_found};
 
 use std::sync::Arc;

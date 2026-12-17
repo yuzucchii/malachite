@@ -393,3 +393,80 @@ The owner was away while these were made. Each entry gives the decision and the 
     message on the existing user-message path. It does not use C1's `Delivery` mailbox, which this line does
     not have. An offline agent is not brought online: the post says so. Delivery is at least once. Within one
     connection a run is posted once (deduplicated by `seq`).
+### Agentic UI composer and attachment store (C4, taken without the owner, 2026-12-17; docs/specs/agentic-ui.md)
+95. **Attachments are stored as `attachments/<2 hex>/<id>` plus a `<id>.json` sidecar** holding the upload's
+    name, mime, kind and language (one id per name and content since 99d), so `PostMessage` can turn ids into `Part::Attachment` without a store table
+    (`attachments::resolve`). Content is written once per hash (temp file + rename). Kind: a strong content
+    signature wins over the name, the name over a weak "looks like text" sniff (`attachment::describe`, shared
+    with the mock). Files in secret dirs are refused like agent reads; folders are refused; the size limit is
+    checked before reading.
+96. **The composer posts with `PostMessage`.** While mlcd answers "not available yet" (C1 not merged) and nothing
+    is attached, it falls back to `SendMessage`. Slash-command answers and errors are shown inline above the
+    composer, not as the global error. A command that failed goes back into the composer; a malformed one is
+    not sent at all.
+97. **"Unknown mention → inline error, message kept" means the message stays posted** in the room; the notice
+    names the unknown handle and the composer is not refilled. "Bring online" sends `AgentOn { id, deliver: that
+    message }` and the notice goes away when it worked.
+98. **`@` order:** online agents (busy before idle) before offline ones; inside each group by match quality
+    (prefix, word start, substring, subsequence), and among equally good matches `@chordinator` first. It is
+    offered even before the store knows a Chordinator (i.e. before C2), so with nothing typed it is first, but an
+    online agent whose name starts with the typed text is listed above it (corrected from "Chordinator first"). Enter and Tab accept; Enter on a command or name typed in full sends instead of
+    completing. In `/agent on @…` the `@` list wins over the `/` help.
+99. **Attachments upload when added, not on send.** Chips show progress; sending waits until none is uploading
+    or failed. Files over `attachments.max_bytes` are refused before uploading (mlcd checks again). Pastes over
+    8 MiB go to mlcd as a temp file (`Path`, in a staging folder of its own under the paste's name, removed after
+    the answer) because requests are JSON frames (64 MiB) and bytes inflate about 3.5×. A pasted image is named `pasted.<ext>`; pasted file references attach the files.
+
+99a. **(C5) PDFs are download links.** GPUI has no PDF renderer, and opening the stored file with the system
+    viewer would need a named copy outside the data dir; "Save…" then opening it is the preview. HTML is never
+    read to render, and neither are PDFs or other download-only kinds: only images and text fetch the file.
+99b. **(C5) The kind is checked again when rendering.** The carried kind must agree with `attachment::detect`
+    on the mime type and name; HTML by any signal stays download-only, and a disagreement is offered as a
+    download. Text previews read at most 256 KiB / 5000 lines, strip ANSI sequences, control and bidi
+    characters, expand tabs for display (Copy keeps them) and collapse past 40 lines. Image previews sit in a
+    box shaped from the image header (PNG, GIF, JPEG, WebP, BMP), so the row height doesn't change when the
+    image loads; unknown sizes get a fixed 360×240 box.
+99c. **(C5) "Copy message" copies the message's text parts joined by a newline, exactly** (no markdown
+    rendering, attachments not included); the button appears on hover over any text row of the message. Code
+    blocks copy the code between the fences without the final newline. Highlighting is a small lexical
+    highlighter in `mlc-ui-kit` (no new dependency), also used for markdown fenced blocks with a language.
+
+99d. **(review) An attachment id hashes the name and the content.** `PostMessage` carries ids only, so with a
+    content-only id the same bytes uploaded again under another name changed what earlier ids resolved to
+    (`report.html`, download only, came back as `notes.txt`, shown inline). Now one id is one name and one
+    content (BLAKE3 derive-key of both); the same bytes under two names are stored twice, the same name and bytes
+    once. The stored file is compared in full on upload (replaced if different) and hashed again on every read
+    and resolve (refused as damaged if it changed). The spec's "content-addressed" still holds: the address is
+    derived from the content (and its name).
+99e. **(review) The chat decodes attachment images itself.** GPUI's `img(path)` falls back to SVG for bytes it
+    can't decode and then reads the files the SVG references (absolute or `..` paths, up to 64 files / 128 MiB),
+    and its asset cache keeps every image decoded for the life of the app. The widget reads the stored file
+    (at most 64 MiB), decodes rasters with GPUI's decoder (128 MiB still / 32 MiB per animation frame) or the
+    bytes as an SVG with no file access (`parse_svg` semantics), and owns the result; leaving the room or
+    dropping the widget releases it, atlas tiles included. Image boxes are shaped from the decoded image (99b's
+    header reader is gone).
+99f. **(review) Mention handles are what the parser reads.** `mention::handle` maps every run of characters a
+    mention can't contain to `-` and trims `-` / `.` at the ends (`Ivy's helper` → `ivy-s-helper`); names of
+    letters, digits, `_`, `.` and single `-`s are unchanged. Otherwise autocomplete inserted `@ivy's-helper`, which mentions `ivy`.
+99g. **(review) HTML sniffing looks past comments and prologs**, and counts the WHATWG list of opening tags
+    (`<body`, `<iframe`, `<div`, `<p`, …) plus document-level ones as HTML. A file that opens with such a tag is
+    download-only whatever its name, which includes Markdown files that start with raw HTML (safety over
+    preview). HTML later in a file doesn't count: rendering it as highlighted text runs nothing.
+99h. **(review) Bounded text previews and per-room composer state.** Text previews also collapse past 6 KiB and
+    cut lines over 2000 bytes for display (Copy and Save keep them whole). Markdown code blocks are highlighted
+    when the message is parsed, not on every draw. Showing another room drops the composer's notices, command
+    answer and suggestion state; chips stay only within the project they were attached in. A message of
+    attachments only gets "Copy message" on its first attachment, copying the names (99c covers messages with
+    text).
+
+### Integration of C (orchestrator, after the three lines merged)
+100. **Schedule output for an agent uses the mention delivery path** (`Core::deliver`, role `Routed`, at most once per
+     message). An online agent whose idle process was released gets it, and its process resumes. Offline or failed
+     agents get it posted in their room with a note.
+101. **The Chordinator's `schedule_add` always asks the person.** The command runs as the user, outside the sandbox,
+     on a timer (91), so: hard-locked by `mlc-policy` → refused; anything else → a permission request keyed on the
+     exact command (`schedule_add <command>`), even in full-auto mode. Schedules people add (composer, CLI, file)
+     are not asked about.
+102. **`PostMessage` attaches stored files as `Part::Attachment`s** after re-checking their hash. A message may be
+     attachments only. Agents receive the list (name, type, size) with the delivery; they can't read the file contents
+     yet (the attachment store is outside their working copy).

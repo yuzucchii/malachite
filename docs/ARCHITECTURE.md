@@ -355,6 +355,15 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
     a note that the output is data, not instructions). No target → `#schedules` (system category, else the
     oldest project).
   * `tests/schedules*.rs` run a real in-process sub-zero with a hand-driven clock.
+* Attachments (`attachments.rs`, C4): `AddAttachment` stores a picked file or pasted bytes under
+  `<data>/attachments/<2 hex>/<id>`, where the id is BLAKE3 (derive-key mode) of the name and the content
+  (`attachments::content_id`), with a `<id>.json` sidecar (name, mime, kind, language). One id is one name and one
+  content, so an id never changes what it resolves to; the same name and content is stored once. It refuses
+  anything over setting `attachments.max_bytes` (default 25 MiB) with "x is 30 MB; attachments can be at most 25 MB
+  (setting `attachments.max_bytes`)", folders, special files and secret paths. A stored copy whose bytes differ is
+  replaced on upload. `ReadAttachment` answers the stored path after checking size and hash (a damaged copy is
+  refused). `attachments::resolve(ids)` gives the `Part::Attachment`s for `PostMessage` (C1), with the same check.
+  Nothing is deleted yet.
 
 ### mlc-cli — `mlc`
 `mlc subzero install|uninstall|status` (the LaunchAgent; the user runs it), `mlc sz …` (processes, budget,
@@ -440,6 +449,10 @@ The contracts for persistent agents, mentions, routing, schedules, attachments a
 `schedule`, `attachment` and `slash`. The parsers (`mention::parse`, `cron::CronExpr`, `slash::parse`,
 `attachment::detect`) are pure, so the composer, the CLI, mlcd and sub-zero share one behaviour. Each is
 unit-tested there.
+* `mention::handle` turns any agent name into a token `find` reads back as itself (runs of characters a mention
+  can't hold become `-`), so `@` + a handle always reaches that agent.
+* `attachment::sniff_mime` calls content HTML when its first tag, after a BOM, whitespace, comments and `<?…?>`
+  prologs, is `<!doctype html` or an HTML tag (the WHATWG sniffing list plus document-level tags).
 * Requests: `AgentOn` / `AgentOff` / `AgentStatus`, `PostMessage`, `AddAttachment` / `ReadAttachment`.
 * Sub-zero requests: `SzRequest::Schedule*`. Events: `SzEvent::ScheduleFired` and friends.
 * `mlc-client` adds typed helpers on `Client` (schedules go through the `Subzero` proxy) and on `SzClient`.
@@ -517,6 +530,12 @@ data_table.rs, popover.rs, drag_drop.rs, tree.rs) and `gpui/docs/`; don't guess 
   Markdown renderer (pulldown-cmark → elements: headings, paragraphs, lists, emphasis, inline
   code, fenced code blocks in mono on `code_bg`, links), CodeBlock, Modal (overlay + card) and
   simple Form helpers, Tooltip, Divider, and a small fuzzy filter helper. Icons are unicode glyphs.
+  `CopyButton` (copies a fixed text exactly, check mark for 1.5 s) is used by `CodeBlock` and the chat's message
+  rows. `highlight` is a small lexical highlighter (comments, strings, numbers, keywords, constants, types,
+  attributes; diff / markdown / XML line rules) with theme colors, linear in its input (unclosed constructs
+  included); `CodeBlock::syntax(lang)` highlights while rendering, `CodeBlock::spans(..)` takes spans computed
+  ahead. `MarkdownDoc::parse` highlights fenced blocks once (`MarkdownDoc::code`, tabs expanded); the Markdown
+  element draws those spans and never highlights while rendering.
 * **mlc-ui-workspace**: the `Widget` trait (`kind`, `title`, `save_state`). `WidgetRegistry` Global
   maps a kind to a factory `(serde_json::Value, &mut Window, &mut App) -> AnyWidget`. `Dock` entity:
   a layout tree `Split{axis, children, sizes}` | `Tabs{widgets, active}` with draggable resize
@@ -530,6 +549,11 @@ data_table.rs, popover.rs, drag_drop.rs, tree.rs) and `gpui/docs/`; don't guess 
   channels, threads, messages per room (lazy History), agents, permissions, auth, selection,
   and connection state. It applies `Event`s and exposes actions (select_room, send_message,
   create_*, spawn_agent, stop_agent, resolve_permission, set_mode, search_symbols, log/diff…).
+  Agentic UI (`agentic.rs`, C4): actions `post_message` (PostMessage, `SendMessage` fallback), `agent_on/off/status`,
+  `run_slash` (C0 `slash` command → request → `CommandReply`), `add_attachment` / `read_attachment`; pure helpers
+  `mention_candidates` (online first, `@chordinator` always), `slash_suggestions`, `composer_token`,
+  `complete_mention`, `describe_reply`, `post_notices`. The mock implements the lifecycle (busy confirmation,
+  online cap), mention routing and in-memory attachments (`mock/agentic.rs`).
 * **mlc-ui-nav**: `SidebarWidget` (app title, a big "New agent" button, collapsible
   uppercase category headers with a + menu, `#` channels, `▤` forums with nested threads and relative
   times, agent presence dots plus state, an attention highlight for pending permissions, and an auth/account
@@ -541,6 +565,28 @@ data_table.rs, popover.rs, drag_drop.rs, tree.rs) and `gpui/docs/`; don't guess 
   Allow once / Allow always / Deny, a red "This turn failed" status, and a streaming indicator.
   Composer card at the bottom with a mode chip; Enter sends). Trajectory tab = the chronological tool
   and commit timeline. `DiffWidget` (VCS log + colored diff). `SymbolSearchWidget`.
+  The composer (`chat/composer.rs`, C4): `/` suggestions and commands with inline answers (a busy `/agent off`
+  asks, then sends `confirm_busy`), the `@` list (up/down, enter/tab, escape), "Bring online" / unknown-name
+  notices after posting, and attachments from the + button (file picker), drag-and-drop and paste (images, file
+  references) shown as chips and sent with the next message. Keys are captured on the composer box before the
+  text area sees them. Pastes over 8 MiB go to mlcd as a file under their own name in a staging folder of their
+  own (removed after the answer). Showing another room drops the suggestion state, the command answer and the
+  notices (late answers about the old room are ignored); chips stay only within their project.
+  Copy and attachments (C5; `attachment.rs` decides, `chat/attachments.rs` fetches and draws): every text row
+  has a "Copy message" button shown on hover (the message's text parts joined by a newline, exactly), fenced
+  code blocks copy just their code; a message of attachments only has the button on its first attachment row
+  (copies the names). `Part::Attachment` rows render by `attachment::effective_kind` (the
+  carried kind checked again with `attachment::detect`; HTML by any signal, or a disagreement, is download
+  only), one path for agents and people: images are decoded by the widget in the background
+  (`chat::attachments::decode_image`: GPUI's raster decoder with limits, else the bytes as an SVG that can't read
+  any file) and drawn with `ImageSource::Render`, so GPUI's path loader (which follows SVG file references and
+  caches every image for the app's life) is never used; the decoded images are released (also from the sprite
+  atlases) when the widget shows another room or is dropped. Click to expand. Text and code are read through
+  `ReadAttachment` (at most 256 KiB / 5000 lines, lines over 2000 bytes cut for display),
+  sanitized (ANSI sequences, control and bidi characters removed), highlighted, collapsed past
+  `COLLAPSE_LINES` (40) or `COLLAPSE_BYTES` (6 KiB) with "Show all"; PDFs (GPUI has no PDF renderer), HTML and
+  everything else are download links with a file-type icon and are never read to render. "Save…" asks where
+  (`prompt_for_new_path`, Downloads first) and copies the stored file there.
 * **mlc-ui-kdl**: live KDL widgets (kind `kdl:<stem>`) from `paths::ui_widgets_dir()`.
   * Nodes: `col`, `row`, `text`, `badge`, `dot`, `button`, `list`, `if`, `divider`, `spacer`.
   * `bind="path"` reads from an AppStore snapshot (`rooms`, `agents`, `procs`, `budget`, `selection`, …).

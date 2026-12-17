@@ -334,7 +334,7 @@ pub(crate) async fn run_tool(
         "memory_search" => memory_search(env, ctx, &input).await,
         "memory_get" => memory_get(env, ctx, &input).await,
         "memory_write" => memory_write(env, ctx, &input).await,
-        other if COORDINATOR_TOOLS.contains(&other) => coordinator::run(env, ctx, other, &input).await,
+        other if COORDINATOR_TOOLS.contains(&other) => coordinator::run(env, ctx, other, &input, ui).await,
         other if merge::MERGE_TOOLS.contains(&other) => match merge::run(env, ctx, other, &input).await {
             Some(r) => r,
             None => Err(format!("unknown tool `{other}`")),

@@ -324,14 +324,17 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         Request::AgentStatus { category } => Response::AgentStatuses(core.agent_status(category)?),
         // C2: mentions and the routing rule (crate::routing).
         Request::PostMessage { room, text, attachments } => {
-            if !attachments.is_empty() {
-                // C4: attachments.
-                return Err(RpcError::bad_request("not available yet"));
-            }
-            Response::Posted(core.post_human(room, &text, false)?)
+            // Checked against their stored hash (synchronous file reads).
+            let parts = if attachments.is_empty() {
+                Vec::new()
+            } else {
+                let c = core.clone();
+                blocking(move || crate::attachments::resolve(&c, &attachments)).await?
+            };
+            Response::Posted(core.post_human(room, &text, parts, false)?)
         }
-        // C4: attachments.
-        Request::AddAttachment { .. } | Request::ReadAttachment { .. } => return Err(RpcError::bad_request("not available yet")),
+        // C4: attachments (crate::attachments).
+        req @ (Request::AddAttachment { .. } | Request::ReadAttachment { .. }) => return crate::attachments::handle(core, req).await,
     })
 }
 

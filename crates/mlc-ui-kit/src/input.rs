@@ -380,6 +380,13 @@ impl TextInput {
         self.buffer.select_all();
         cx.notify();
     }
+    /// Put the caret at byte `offset` (clamped to a char boundary), collapsing the selection.
+    pub fn set_cursor(&mut self, offset: usize, cx: &mut Context<Self>) {
+        self.buffer.move_to(offset);
+        self.goal_x = None;
+        self.scroll_to_cursor = true;
+        cx.notify();
+    }
     pub fn move_cursor_to_end(&mut self, cx: &mut Context<Self>) {
         self.buffer.move_doc_end(false);
         self.scroll_to_cursor = true;

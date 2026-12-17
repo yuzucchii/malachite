@@ -62,11 +62,29 @@ impl Parsed {
 }
 
 /// Normalized form a name is matched by: lowercase, surrounding whitespace and
-/// a leading `@` dropped, inner whitespace runs → `-`.
+/// a leading `@` dropped, every run of characters a mention can't contain
+/// (whitespace, `'`, `:`, `(`, …) → `-`, and no `-` or `.` at either end. So
+/// `@` + the handle of any name is a token [`find`] reads back as that handle
+/// (`Ivy's helper` → `ivy-s-helper`, `Review: auth (CI)` → `review-auth-ci`).
+/// Empty when nothing mentionable is left.
 pub fn handle(name: &str) -> String {
     let name = name.trim();
-    let name = name.strip_prefix('@').unwrap_or(name);
-    name.split_whitespace().collect::<Vec<_>>().join("-").to_lowercase()
+    let name = name.strip_prefix('@').unwrap_or(name).to_lowercase();
+    let mut out = String::with_capacity(name.len());
+    let mut gap = false;
+    for c in name.chars() {
+        if is_name_char(c) && c != '-' {
+            if gap && !out.is_empty() {
+                out.push('-');
+            }
+            gap = false;
+            out.push(c);
+        } else {
+            gap = true;
+        }
+    }
+    // A token starts with a letter, digit or `_`, and `find` drops trailing dots.
+    out.trim_matches(['-', '.']).to_string()
 }
 
 /// True if `name` (an agent's name) is `@`-mentioned by `token` (a typed name).
@@ -456,9 +474,34 @@ mod tests {
     fn handles_match_names_as_agents_are_named_today() {
         assert_eq!(handle("Fix Flaky  Test"), "fix-flaky-test");
         assert_eq!(handle("@Planner"), "planner");
+        assert_eq!(handle("Ivy's helper"), "ivy-s-helper");
+        assert_eq!(handle("Review: auth (CI)"), "review-auth-ci");
+        assert_eq!(handle("v2.1 bot."), "v2.1-bot");
+        assert_eq!(handle("...!!!"), "");
+        assert!(matches("Ivy's helper", "ivy-s-helper"));
+        assert!(!matches("Ivy's helper", "ivy"));
         assert!(matches("Fix flaky test", "fix-flaky-test"));
         assert!(matches("chordinator", "Chordinator"));
         assert!(!matches("planner", "plan"));
+    }
+
+    /// `@` + a handle is read back as exactly that handle, whatever the name
+    /// (what `@` autocomplete inserts must reach the agent it listed).
+    #[test]
+    fn every_handle_parses_back_as_itself() {
+        let names = [
+            "Ivy's helper", "Review: auth (CI)", "fix--flaky", ".hidden", "-dash-", "foo.-.", "a@b", "日本 語", "İstanbul",
+            "x/y\\z", "`tick`", "émile.", "_under", "R2-D2", "a.b.c", "tab\there", "ok!", "(paren)", "end@",
+        ];
+        for name in names {
+            let h = handle(name);
+            assert!(!h.is_empty(), "{name:?}");
+            let text = format!("hi @{h} please");
+            let found = find(&text);
+            assert_eq!(found.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), [h.as_str()], "{name:?} -> {h:?}");
+            assert!(matches(name, &found[0].name), "{name:?}");
+            assert_eq!(handle(&h), h, "handles are fixed points");
+        }
     }
 
     #[test]

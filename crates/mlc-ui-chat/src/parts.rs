@@ -8,7 +8,7 @@ use std::sync::Arc;
 use gpui::{AnyElement, App, ClickEvent, ElementId, FontWeight, Hsla, SharedString, Window, div, prelude::*, px};
 use mlc_protocol::*;
 use mlc_ui_kit::{
-    Avatar, Button, ButtonSize, ButtonVariant, Chip, CodeBlock, Collapsible, Label, LabelColor, Markdown, MarkdownDoc, Spinner,
+    Avatar, Button, ButtonSize, ButtonVariant, Chip, CodeBlock, Collapsible, CopyButton, Label, LabelColor, Markdown, MarkdownDoc, Spinner,
     icons,
 };
 use mlc_ui_theme::{ActiveTheme, color_for};
@@ -64,9 +64,40 @@ pub fn header(name: &str, author: Author, created_ms: Millis, cx: &App) -> AnyEl
         .into_any_element()
 }
 
-pub fn text(id: ElementId, doc: Arc<MarkdownDoc>, cx: &App) -> AnyElement {
+/// Debug selector of the hover "Copy message" button (`VisualTestContext::debug_bounds`).
+pub const MESSAGE_COPY_SELECTOR: &str = "message-copy";
+
+/// Markdown text. `copy` = `(button id, raw text)`: a "Copy message" button
+/// shown while the row is hovered, copying the message's raw text exactly.
+pub fn text(id: ElementId, doc: Arc<MarkdownDoc>, copy: Option<(ElementId, SharedString)>, cx: &App) -> AnyElement {
     let t = cx.theme();
-    content_row(div().text_color(t.colors.text).child(Markdown::from_doc(id, doc).text_size(t.metrics.text_base))).into_any_element()
+    let row = content_row(div().text_color(t.colors.text).child(Markdown::from_doc(id.clone(), doc).text_size(t.metrics.text_base)));
+    with_copy(row, id, copy, cx)
+}
+
+/// `row` with the hover "Copy message" button (`copy` = `(button id, text)`;
+/// none when the text is empty). `id` names the row.
+pub fn with_copy(row: gpui::Div, id: ElementId, copy: Option<(ElementId, SharedString)>, cx: &App) -> AnyElement {
+    let Some((copy_id, raw)) = copy.filter(|(_, raw)| !raw.is_empty()) else { return row.into_any_element() };
+    let t = cx.theme();
+    let c = &t.colors;
+    row.id(ElementId::NamedChild(Arc::new(id), "row".into()))
+        .relative()
+        .group("chat-text-row")
+        .child(
+            div()
+                .absolute()
+                .top(px(0.))
+                .right(px(ROW_PX))
+                .rounded(t.metrics.radius_sm)
+                .border_1()
+                .border_color(c.border)
+                .bg(c.elevated)
+                .invisible()
+                .group_hover("chat-text-row", |s| s.visible())
+                .child(CopyButton::new(copy_id, raw).tooltip("Copy message").debug_name(MESSAGE_COPY_SELECTOR)),
+        )
+        .into_any_element()
 }
 
 pub fn reasoning(id: ElementId, body: &str, streaming: bool, open: bool, on_toggle: ToggleHandler, cx: &App) -> AnyElement {

@@ -2,6 +2,9 @@
 //! [`crate::markdown_view`].
 
 use std::ops::Range;
+use std::sync::Arc;
+
+use crate::highlight::{SyntaxSpan, highlight};
 
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
@@ -99,15 +102,30 @@ pub enum Block {
     Rule,
 }
 
-/// A parsed markdown document. Cheap to keep around (cache it per message).
+/// A fenced code block as drawn: tabs expanded, highlighted once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeHighlight {
+    /// The code with tabs expanded to four spaces (what the block shows).
+    pub code: Arc<str>,
+    /// Spans over `code` (empty without a language or for unknown ones).
+    pub spans: Arc<[SyntaxSpan]>,
+}
+
+/// A parsed markdown document. Cheap to keep around (cache it per message):
+/// fenced code blocks are highlighted when it is parsed, not when it is drawn.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MarkdownDoc {
     pub blocks: Vec<Block>,
+    /// One entry per [`Block::CodeBlock`], depth first in document order (the
+    /// order [`crate::markdown_view`] draws them in).
+    pub code: Vec<CodeHighlight>,
 }
 
 impl MarkdownDoc {
     pub fn parse(source: &str) -> Self {
-        Self { blocks: parse_markdown(source) }
+        let blocks = parse_markdown(source);
+        let code = code_highlights(&blocks);
+        Self { blocks, code }
     }
 
     /// Concatenated plain text (for copy / search).
@@ -144,6 +162,27 @@ impl MarkdownDoc {
         walk(&self.blocks, &mut s);
         s
     }
+}
+
+/// [`CodeHighlight`]s of every code block of `blocks`, depth first.
+pub fn code_highlights(blocks: &[Block]) -> Vec<CodeHighlight> {
+    fn walk(blocks: &[Block], out: &mut Vec<CodeHighlight>) {
+        for b in blocks {
+            match b {
+                Block::CodeBlock { lang, code } => {
+                    let code: Arc<str> = if code.contains('\t') { code.replace('\t', "    ").into() } else { code.as_str().into() };
+                    let spans = lang.as_deref().map(|l| highlight(&code, l)).unwrap_or_default();
+                    out.push(CodeHighlight { code, spans: spans.into() });
+                }
+                Block::List { items, .. } => items.iter().for_each(|it| walk(&it.blocks, out)),
+                Block::Quote(inner) => walk(inner, out),
+                Block::Heading { .. } | Block::Paragraph(_) | Block::Table { .. } | Block::Rule => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(blocks, &mut out);
+    out
 }
 
 enum Container {
@@ -538,5 +577,18 @@ mod tests {
         let doc = MarkdownDoc::parse("a  \nb\n\n```\ncode\n```");
         assert_eq!(para(&doc.blocks, 0).text, "a\nb");
         assert_eq!(doc.plain_text(), "a\nb\ncode\n");
+    }
+
+    #[test]
+    fn code_blocks_are_highlighted_once_when_parsed() {
+        let src = "```rust\nfn a() {}\n```\n\n- item\n\n  ```\n  plain\n  ```\n\n> ```py\n> \tdef b(): pass\n> ```\n";
+        let doc = MarkdownDoc::parse(src);
+        // Depth first, in document order: the top block, the list's, the quote's.
+        assert_eq!(doc.code.len(), 3);
+        assert_eq!(&*doc.code[0].code, "fn a() {}");
+        assert_eq!(&doc.code[0].code[doc.code[0].spans[0].0.clone()], "fn");
+        assert!(doc.code[1].spans.is_empty(), "no language, no spans");
+        assert_eq!(&*doc.code[2].code, "    def b(): pass", "tabs expanded, spans over what is drawn");
+        assert_eq!(&doc.code[2].code[doc.code[2].spans[0].0.clone()], "def");
     }
 }

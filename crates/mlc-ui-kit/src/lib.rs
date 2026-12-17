@@ -8,7 +8,7 @@
 //! * Buttons: [`Button`], [`IconButton`].
 //! * Display: [`Chip`], [`Badge`], [`Avatar`], [`StatusDot`], [`Kbd`], [`Divider`],
 //!   [`Spinner`], [`HighlightedLabel`], [`SectionHeader`], [`Label`].
-//! * Structure: [`Collapsible`], [`Tabs`], [`CodeBlock`], [`Modal`], [`Menu`],
+//! * Structure: [`Collapsible`], [`Tabs`], [`CodeBlock`] (with [`highlight`]ing), [`CopyButton`], [`Modal`], [`Menu`],
 //!   [`Tooltip`], [`Field`], [`Checkbox`], [`Switch`], [`ListRow`], [`Select`].
 //! * Markdown: [`MarkdownDoc`] (pure model) + [`Markdown`] element.
 //! * Fuzzy: [`fuzzy_match`], [`fuzzy_filter`].
@@ -19,9 +19,11 @@ pub mod buffer;
 pub mod button;
 pub mod code_block;
 pub mod collapsible;
+pub mod copy_button;
 pub mod display;
 pub mod form;
 pub mod fuzzy;
+pub mod highlight;
 pub mod input;
 pub mod markdown;
 pub mod markdown_view;
@@ -31,7 +33,9 @@ pub mod tooltip;
 
 pub use buffer::TextBuffer;
 pub use button::{Button, ButtonSize, ButtonVariant, IconButton};
-pub use code_block::{CodeBlock, DiffLineKind, diff_line_kind};
+pub use code_block::{CODE_COPY_SELECTOR, CodeBlock, DiffLineKind, diff_line_kind};
+pub use copy_button::CopyButton;
+pub use highlight::{SyntaxSpan, SyntaxToken, highlight};
 pub use collapsible::Collapsible;
 pub use display::{
     Avatar, Badge, Chip, Divider, DotStatus, HighlightedLabel, Kbd, Label, LabelColor,
@@ -40,7 +44,7 @@ pub use display::{
 pub use form::{Checkbox, Field, ListRow, Select, SelectEvent, SelectOption, Switch};
 pub use fuzzy::{FuzzyMatch, fuzzy_filter, fuzzy_filter_strs, fuzzy_match};
 pub use input::{InputEvent, TEXT_AREA_CONTEXT, TEXT_INPUT_CONTEXT, TextArea, TextInput};
-pub use markdown::{Block, InlineStyle, ListItem, MarkdownDoc, RichText, Span, parse_markdown};
+pub use markdown::{Block, CodeHighlight, InlineStyle, ListItem, MarkdownDoc, RichText, Span, code_highlights, parse_markdown};
 pub use markdown_view::Markdown;
 pub use modal::{Cancel, Confirm, MODAL_CONTEXT, Menu, Modal};
 pub use tabs::{TabItem, Tabs, TabsVariant};
@@ -85,6 +89,14 @@ pub mod icons {
     pub const EXTERNAL: &str = "↗";
     pub const SPLIT_H: &str = "⬌";
     pub const SPLIT_V: &str = "⬍";
+    pub const IMAGE: &str = "▧";
+    pub const DOCUMENT: &str = "▤";
+    pub const ARCHIVE: &str = "▦";
+    pub const AUDIO: &str = "♪";
+    pub const VIDEO: &str = "▶";
+    pub const CODE: &str = "‹›";
+    pub const PROGRAM: &str = "⚙";
+    pub const DOWNLOAD: &str = "⤓";
 }
 
 /// Register key bindings for [`TextInput`]/[`TextArea`] and [`Modal`]

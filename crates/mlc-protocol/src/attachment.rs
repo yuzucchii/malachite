@@ -3,8 +3,10 @@
 //! * A person picks a file (attach button, drag-and-drop) or pastes one; the UI
 //!   sends `Request::AddAttachment` with a path or the pasted bytes. mlcd checks
 //!   the size against [`MAX_BYTES_SETTING`] (default [`DEFAULT_MAX_BYTES`]),
-//!   hashes the content (BLAKE3, hex = [`AttachmentId`]) and copies it to
-//!   [`crate::paths::attachment_path`]. It answers the [`Attachment`].
+//!   hashes the name and content together (BLAKE3, hex = [`AttachmentId`]) and
+//!   copies the content to [`crate::paths::attachment_path`]. It answers the
+//!   [`Attachment`]. One id always means one name and one content, so the id
+//!   alone (what `PostMessage` carries) tells how the file renders.
 //! * The message then carries it as a `Part::Attachment` (posted with
 //!   `Request::PostMessage { attachments }`). Agents' attachments use the same
 //!   part, so both render the same way.
@@ -24,7 +26,8 @@ pub const DEFAULT_MAX_BYTES: u64 = 25 * 1024 * 1024;
 /// Text attachments longer than this many lines render collapsed.
 pub const COLLAPSE_LINES: usize = 40;
 
-/// Content hash of an attachment: lowercase hex BLAKE3 (64 chars).
+/// Id of a stored attachment: lowercase hex BLAKE3 (64 chars) of its name and
+/// content, so the same bytes under another name are another attachment.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct AttachmentId(String);
@@ -164,8 +167,7 @@ pub fn sniff_mime(head: &[u8]) -> Option<&'static str> {
     if starts(b"%PDF-") {
         return Some("application/pdf");
     }
-    let text = String::from_utf8_lossy(&head[..head.len().min(512)]).trim_start_matches('\u{feff}').trim_start().to_lowercase();
-    if text.starts_with("<!doctype html") || text.starts_with("<html") || text.starts_with("<head") || text.starts_with("<script") {
+    if looks_like_html(head) {
         return Some("text/html");
     }
     // Text if it decodes (a cut multi-byte character at the end is fine) and has no NUL.
@@ -174,6 +176,51 @@ pub fn sniff_mime(head: &[u8]) -> Option<&'static str> {
         Err(e) => e.error_len().is_none(),
     };
     (!head.is_empty() && valid && !head.contains(&0)).then_some("text/plain")
+}
+
+/// Tags that make content HTML when they open it (the WHATWG sniffing list,
+/// plus document-level tags that only make sense in a page).
+const HTML_TAGS: &[&str] = &[
+    "html", "head", "body", "script", "iframe", "h1", "div", "font", "table", "a", "style", "title", "b", "br", "p",
+    "frameset", "frame", "object", "embed", "meta", "link", "base", "form", "template", "noscript",
+];
+
+/// Whether `head` opens like an HTML document: after a byte-order mark,
+/// whitespace, any number of comments (`<!-- … -->`) and processing
+/// instructions such as an XML prolog (`<?xml …?>`), the first tag is
+/// `<!doctype html` or one of [`HTML_TAGS`] (any case, followed by a space,
+/// `>` or `/`). So a page saved with a leading comment, an XHTML document or a
+/// fragment starting with `<body>` / `<iframe>` is HTML, whatever its name.
+fn looks_like_html(head: &[u8]) -> bool {
+    let mut s = head.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(head);
+    loop {
+        let start = s.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(s.len());
+        s = &s[start..];
+        let skip_to = |s: &[u8], close: &[u8]| s.windows(close.len()).position(|w| w == close).map(|p| p + close.len());
+        if s.starts_with(b"<!--") {
+            match skip_to(&s[4..], b"-->") {
+                Some(end) => s = &s[4 + end..],
+                None => return false,
+            }
+        } else if s.starts_with(b"<?") {
+            match skip_to(&s[2..], b"?>") {
+                Some(end) => s = &s[2 + end..],
+                None => return false,
+            }
+        } else {
+            break;
+        }
+    }
+    let Some(rest) = s.strip_prefix(b"<") else { return false };
+    let lower: Vec<u8> = rest.iter().take(32).map(u8::to_ascii_lowercase).collect();
+    if let Some(after) = lower.strip_prefix(b"!doctype") {
+        let after = &after[after.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(after.len())..];
+        return after.starts_with(b"html") && after.get(4).is_none_or(|b| !b.is_ascii_alphanumeric());
+    }
+    HTML_TAGS.iter().any(|tag| {
+        lower.starts_with(tag.as_bytes())
+            && lower.get(tag.len()).is_none_or(|&b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
+    })
 }
 
 fn is_html_mime(m: &str) -> bool { matches!(m, "text/html" | "application/xhtml+xml" | "message/rfc822" | "multipart/related") }
@@ -265,6 +312,37 @@ pub fn sanitize_text(s: &str) -> String {
         .collect()
 }
 
+/// How many leading bytes [`describe`] needs to look at.
+pub const SNIFF_BYTES: usize = 4096;
+
+/// Mime type, kind and highlighting language of content named `name` whose
+/// first bytes are `head` (up to [`SNIFF_BYTES`]). A telling signature in the
+/// content wins; plain text defers to the name (`logo.svg`, `main.rs`); an
+/// unknown name falls back to what the content looks like. Used by mlcd and the
+/// UI's mock source, so both describe a file the same way.
+pub fn describe(name: &str, head: &[u8]) -> (String, AttachmentKind, Option<String>) {
+    let sniffed = sniff_mime(&head[..head.len().min(SNIFF_BYTES)]);
+    let by_name = mime_from_name(name);
+    let mime = match sniffed {
+        Some(m) if m != "text/plain" => m,
+        _ if by_name != "application/octet-stream" => by_name,
+        Some(m) => m,
+        None => by_name,
+    };
+    let kind = detect(Some(mime), name);
+    let language = (kind == AttachmentKind::Text).then(|| language_for(name)).flatten().map(str::to_string);
+    (mime.to_string(), kind, language)
+}
+
+/// The name shown for an attachment: its last path component, without control
+/// or bidirectional-override characters, at most 255 characters; `fallback`
+/// if nothing is left.
+pub fn clean_name(name: &str, fallback: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let clean: String = sanitize_text(base).replace(['\n', '\t'], " ").trim().chars().take(255).collect();
+    if clean.is_empty() || clean == "." || clean == ".." { fallback.to_string() } else { clean }
+}
+
 /// `512 B`, `1.5 KB`, `31.2 MB` (powers of 1024).
 pub fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
@@ -331,6 +409,10 @@ mod tests {
         assert_eq!(sniff_mime(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
         assert_eq!(sniff_mime(b"%PDF-1.7"), Some("application/pdf"));
         assert_eq!(sniff_mime(b"  <!DOCTYPE html><p>x"), Some("text/html"));
+        assert_eq!(sniff_mime(b"<svg xmlns='http://www.w3.org/2000/svg'/>"), Some("text/plain"));
+        assert_eq!(sniff_mime(b"<!-- license -->\n<svg/>"), Some("text/plain"), "a comment alone is no HTML signal");
+        assert_eq!(sniff_mime(b"<abbr>x</abbr>"), Some("text/plain"), "a tag that merely starts like `a`");
+        assert_eq!(sniff_mime(b"<!-- never closed"), Some("text/plain"));
         assert_eq!(sniff_mime(b"fn main() {}\n"), Some("text/plain"));
         assert_eq!(sniff_mime("é".as_bytes().split_at(1).0), Some("text/plain"), "cut character at the end");
         assert_eq!(sniff_mime(b"\0\x01\x02binary"), None);
@@ -359,6 +441,35 @@ mod tests {
         assert_eq!(too_large("big.mov", 30 * 1024 * 1024, DEFAULT_MAX_BYTES), "big.mov is 30 MB; attachments can be at most 25 MB (setting `attachments.max_bytes`)");
         assert_eq!(mime_from_name("a.HTML"), "text/html");
         assert_eq!(mime_from_name("a.zzz"), "application/octet-stream");
+    }
+
+    #[test]
+    fn describes_content_and_names() {
+        const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+        let d = |name: &str, head: &[u8]| describe(name, head).1;
+        assert_eq!(d("pasted", PNG), Image);
+        assert_eq!(d("notes.txt", PNG), Image, "the content's signature wins");
+        assert_eq!(d("logo.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>"), Image);
+        assert_eq!(d("page.txt", b"<!doctype html><script>alert(1)</script>"), Html);
+        // HTML that doesn't open with the doctype is still HTML (download only).
+        assert_eq!(d("notes.txt", b"<!-- saved page -->\n<!DOCTYPE html><html><script>x</script>"), Html);
+        assert_eq!(d("README", b"<body onload=alert(1)>hi"), Html);
+        assert_eq!(d("page", b"\n\n<iframe src=x>"), Html);
+        assert_eq!(d("x.svg", b"<?xml version='1.0'?>\n<html xmlns='http://www.w3.org/1999/xhtml'><body/></html>"), Html);
+        assert_eq!(d("a.md", "\u{feff}<!DOCTYPE  HTML>".as_bytes()), Html);
+        assert_eq!(d("logo.svg", b"<?xml version='1.0'?>\n<!-- by me -->\n<svg xmlns='http://www.w3.org/2000/svg'/>"), Image);
+        assert_eq!(d("notes.md", b"# Title\n\n<p>later html is fine</p>"), Text);
+        assert_eq!(d("page.html", b"just words"), Html);
+        assert_eq!(d("paper.pdf", b"%PDF-1.7"), Pdf);
+        assert_eq!(d("README", b"plain words\n"), Text);
+        assert_eq!(d("data", b"\0\x01\x02\x03"), Binary);
+        assert_eq!(d("app.exe", b"MZ\x90\0"), Binary);
+        assert_eq!(describe("main.rs", b"fn main() {}").2.as_deref(), Some("rust"));
+        assert_eq!(clean_name("../../etc/passwd", "f"), "passwd");
+        assert_eq!(clean_name("a\u{202E}gpj.exe", "f"), "agpj.exe");
+        assert_eq!(clean_name("  ", "pasted"), "pasted");
+        assert_eq!(clean_name("..", "pasted"), "pasted");
+        assert_eq!(clean_name("C:\\Users\\x\\shot.png", "f"), "shot.png");
     }
 
     #[test]

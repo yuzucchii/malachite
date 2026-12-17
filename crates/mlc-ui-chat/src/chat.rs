@@ -23,6 +23,13 @@ use crate::merge::{self, FileKey, ShownCode};
 use crate::model::{self, PartRow, Row, RowKind, ToolStatus, TrajectoryEntry, TrajectoryKind};
 use crate::parts::{self, part_id};
 
+// Agentic composer: `/` commands, `@` autocomplete, mention notices, attachments (C4).
+mod composer;
+// Attachment rows and saving (C5).
+mod attachments;
+pub use attachments::{AttachmentRender, FileState, IMAGE_SELECTOR, SaveState, TEXT_SELECTOR, TEXT_TOGGLE_SELECTOR, download_selector};
+pub use composer::{AttachmentState, CommandOutcome, CommandStatus, MAX_MENTION_SUGGESTIONS, Notice, PASTE_INLINE_MAX, PendingAttachment, Suggestions};
+
 /// Which tab of the chat widget is visible.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ChatTab {
@@ -64,6 +71,10 @@ pub struct ChatWidget {
     /// Merge cards: open "choose another" lists, shown code, requests in flight.
     merge_ui: merge::MergeUi,
     composer: Entity<TextInput>,
+    /// Suggestions, command answers, mention notices, pending attachments.
+    assist: composer::Assist,
+    /// Fetched attachment files and saves in progress.
+    attachments: attachments::AttachmentUi,
     error: Option<String>,
     placeholder: String,
     _subscriptions: Vec<Subscription>,
@@ -105,11 +116,14 @@ impl ChatWidget {
                 cx.notify();
             }
         }));
-        subs.push(cx.subscribe(&composer, |this, _input, ev: &InputEvent, cx| {
-            if let InputEvent::Submit(text) = ev {
+        subs.push(cx.subscribe(&composer, |this, _input, ev: &InputEvent, cx| match ev {
+            InputEvent::Submit(text) => {
                 this.send_text(text.clone(), true, cx);
             }
+            InputEvent::Changed => this.composer_changed(cx),
         }));
+        // Decoded attachment images belong to this widget.
+        subs.push(cx.on_release(|this, cx| this.attachments.clear(cx)));
 
         let list = ListState::new(0, ListAlignment::Bottom, px(600.));
         list.set_follow_mode(FollowMode::Tail);
@@ -139,11 +153,14 @@ impl ChatWidget {
             resolving: HashSet::new(),
             merge_ui: merge::MergeUi::default(),
             composer,
+            assist: Default::default(),
+            attachments: Default::default(),
             error: None,
             placeholder: String::new(),
             _subscriptions: subs,
         };
         this.sync(cx);
+        this.init_assist(cx);
         this
     }
 
@@ -198,6 +215,9 @@ impl ChatWidget {
             self.streaming_reasoning.clear();
             self.resolving.clear();
             self.merge_ui = merge::MergeUi::default();
+            self.attachments.clear(cx);
+            let category = room.and_then(|r| self.store.read(cx).category_of_room(r));
+            self.assist.room_changed(category);
             self.error = None;
             self.synced_room_rev = None;
             let disabled = room.is_none();
@@ -354,39 +374,6 @@ impl ChatWidget {
     pub fn send_from_composer(&mut self, cx: &mut Context<Self>) -> bool {
         let text = self.composer.read(cx).text().to_string();
         self.send_text(text, true, cx)
-    }
-
-    fn send_text(&mut self, text: String, from_composer: bool, cx: &mut Context<Self>) -> bool {
-        let Some(room) = self.room else { return false };
-        let text = text.trim_end().to_string();
-        if text.trim().is_empty() {
-            return false;
-        }
-        if !self.store.read(cx).connection.is_connected() {
-            // Fail fast instead of waiting for the source's reconnect timeout.
-            self.error = Some("Not connected to mlcd: message not sent".into());
-            cx.notify();
-            return false;
-        }
-        self.error = None;
-        self.list.set_follow_mode(FollowMode::Tail);
-        if from_composer {
-            self.composer.update(cx, |c, cx| c.clear(cx));
-        }
-        let task = self.store.update(cx, |s, cx| s.send_message(room, text.clone(), cx));
-        cx.spawn(async move |this, cx| {
-            if let Err(e) = task.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.error = Some(format!("Send failed: {e}"));
-                    if from_composer {
-                        this.restore_unsent(&text, cx);
-                    }
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-        true
     }
 
     /// Put text of a failed send back into the composer (before anything typed since).
@@ -559,8 +546,9 @@ impl ChatWidget {
         match (part, row) {
             (Part::Text { text }, _) => {
                 let text = text.clone();
+                let raw = crate::attachment::message_raw_text(m);
                 let doc = self.markdown(msg_id, part_ix, &text);
-                parts::text(part_id("md", msg_id, part_ix), doc, cx)
+                parts::text(part_id("md", msg_id, part_ix), doc, Some((part_id("copy-msg", msg_id, part_ix), raw.into())), cx)
             }
             (Part::Reasoning { text }, PartRow::Reasoning { streaming }) => {
                 parts::reasoning(part_id("reason", msg_id, part_ix), text, streaming, open, toggle, cx)
@@ -604,6 +592,16 @@ impl ChatWidget {
             }
             (Part::Usage { input_tokens, output_tokens, cached_tokens }, _) => {
                 parts::usage(*input_tokens, *output_tokens, *cached_tokens, cx)
+            }
+            (Part::Attachment { attachment }, _) => {
+                let attachment = attachment.clone();
+                // A message of attachments only: its first one carries "Copy message".
+                let first = m.parts.iter().position(|p| matches!(p, Part::Attachment { .. })) == Some(part_ix);
+                let copy = first
+                    .then(|| crate::attachment::attachment_only_copy_text(m))
+                    .filter(|t| !t.is_empty())
+                    .map(|t| (part_id("copy-msg", msg_id, part_ix), SharedString::from(t)));
+                self.render_attachment(attachment, key, copy, cx)
             }
             _ => div().into_any_element(),
         }
@@ -996,12 +994,27 @@ impl ChatWidget {
     }
 
     fn render_composer(&self, agent: Option<&AgentInfo>, busy: bool, cx: &mut Context<Self>) -> AnyElement {
+        let attaching = !self.pending_attachments().is_empty();
+        let cards = self.render_assist_cards(cx);
+        let suggestions = self.render_suggestions(cx);
+        let attachments = self.render_attachments(cx);
+        let attach = self.render_attach_button(cx);
+        let input_box = self.composer_handlers(div().id("chat-composer-box"), cx);
         let t = cx.theme();
         let c = &t.colors;
         let has_room = self.room.is_some();
         let empty = self.composer.read(cx).text().trim().is_empty();
         let connected = self.store.read(cx).connection.is_connected();
         let tokens = agent.map(|a| a.input_tokens + a.output_tokens).unwrap_or(0);
+        let input_box = input_box
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .p(px(10.))
+            .rounded(t.metrics.radius_lg)
+            .border_1()
+            .border_color(c.border_strong)
+            .bg(c.surface);
         div()
             .flex_none()
             .px(px(parts::ROW_PX))
@@ -1025,28 +1038,24 @@ impl ChatWidget {
                         }))),
                 )
             })
+            .children(cards)
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .p(px(10.))
-                    .rounded(t.metrics.radius_lg)
-                    .border_1()
-                    .border_color(c.border_strong)
-                    .bg(c.surface)
+                input_box
+                    .children(suggestions)
+                    .children(attachments)
                     .child(self.composer.clone())
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(6.))
+                            .child(attach)
                             .when_some(agent, |d, a| d.child(self.mode_chip(a, "chat-mode-chip-composer", cx)))
                             .when(agent.is_none() && has_room, |d| d.child(Label::faint("No agent in this room").small()))
                             .when(tokens > 0, |d| d.child(Label::faint(format!("{} tokens", model::compact_count(tokens))).small()))
                             .child(div().flex_1())
                             .when(!connected, |d| d.child(Label::new("Not connected").color(LabelColor::Danger).small()))
-                            .child(Label::faint("Enter to send · Shift+Enter for newline").small())
+                            .child(Label::faint("Enter to send · Shift+Enter for newline · / for commands · @ to mention").small())
                             .child(if busy {
                                 Button::danger("chat-stop", "Stop")
                                     .size(ButtonSize::Sm)
@@ -1058,7 +1067,7 @@ impl ChatWidget {
                                 Button::primary("chat-send", "Send")
                                     .size(ButtonSize::Sm)
                                     .icon(icons::SEND)
-                                    .disabled(!has_room || empty || !connected)
+                                    .disabled(!has_room || (empty && !attaching) || !connected)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.send_from_composer(cx);
                                     }))

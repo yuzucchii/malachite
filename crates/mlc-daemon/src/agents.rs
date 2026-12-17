@@ -42,7 +42,7 @@ impl Core {
     /// apply as for `PostMessage` (`crate::routing`); what reached nobody is
     /// also said in a system notice, since old clients don't show outcomes.
     pub fn send_human_message(&self, room: Room, text: &str) -> RpcResult<Message> {
-        Ok(self.post_human(room, text, true)?.message)
+        Ok(self.post_human(room, text, Vec::new(), true)?.message)
     }
 
     /// Post as an agent (the `post_message` tool). Other online agents of that

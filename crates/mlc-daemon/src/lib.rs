@@ -22,6 +22,7 @@
 //!   Same effect as `Request::SetApiKey { provider, key }`, which is preferred.
 
 mod agents;
+mod attachments; // C4: docs/specs/agentic-ui.md Part 5
 pub mod authorize;
 mod backends;
 mod config;

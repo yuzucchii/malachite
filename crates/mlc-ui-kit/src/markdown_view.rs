@@ -11,7 +11,7 @@ use mlc_ui_theme::{ActiveTheme, Theme};
 use crate::{
     code_block::CodeBlock,
     display::Divider,
-    markdown::{Block, ListItem, MarkdownDoc, RichText},
+    markdown::{Block, CodeHighlight, ListItem, MarkdownDoc, RichText},
 };
 
 type LinkHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
@@ -57,6 +57,9 @@ struct Ctx<'a> {
     counter: Cell<u64>,
     on_link: LinkHandler,
     copy: bool,
+    /// The document's highlighted code blocks, and the next one to draw.
+    code: &'a [CodeHighlight],
+    code_ix: Cell<usize>,
 }
 
 impl Ctx<'_> {
@@ -77,6 +80,8 @@ impl RenderOnce for Markdown {
             counter: Cell::new(0),
             on_link: self.on_link.unwrap_or_else(|| Rc::new(|url: &str, _: &mut Window, cx: &mut App| cx.open_url(url))),
             copy: self.selectable_code,
+            code: &self.doc.code,
+            code_ix: Cell::new(0),
         };
         div()
             .id(self.id)
@@ -113,11 +118,17 @@ fn render_block(block: &Block, ctx: &Ctx) -> AnyElement {
         }
         Block::Paragraph(text) => div().w_full().min_w_0().child(render_rich(text, ctx)).into_any_element(),
         Block::List { ordered, items } => render_list(*ordered, items, ctx),
-        Block::CodeBlock { lang, code } => CodeBlock::new(ctx.next_id("md-code"), code.clone())
-            .maybe_lang(lang.clone())
-            .copy_button(ctx.copy)
-            .header(lang.is_some() || ctx.copy)
-            .into_any_element(),
+        Block::CodeBlock { lang, code } => {
+            let ix = ctx.code_ix.get();
+            ctx.code_ix.set(ix + 1);
+            let id = ctx.next_id("md-code");
+            // Highlighted when the document was parsed (never while drawing).
+            let block = match ctx.code.get(ix) {
+                Some(h) => CodeBlock::new(id, SharedString::from(h.code.clone())).spans(h.spans.clone()).copy_text(code.clone()),
+                None => CodeBlock::new(id, code.clone()),
+            };
+            block.maybe_lang(lang.clone()).copy_button(ctx.copy).header(lang.is_some() || ctx.copy).into_any_element()
+        }
         Block::Quote(blocks) => div()
             .flex()
             .flex_col()

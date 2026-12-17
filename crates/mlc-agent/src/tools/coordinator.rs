@@ -4,7 +4,8 @@
 //! coordinator ([`crate::prompt::is_coordinator`]), which in turn gets no
 //! worker tools: it coordinates, it does not edit, run or commit.
 
-use super::{def, memory_ids, obj, ok, opt_s, opt_u, s_arg, TResult};
+use super::{authorize, def, memory_ids, obj, ok, opt_s, opt_u, s_arg, PermissionUi, TResult};
+use mlc_protocol::{PermissionSubject, PolicyDecision};
 use crate::env::{AgentCtx, AgentEnv, CoordinatorAction};
 use mlc_protocol::ToolDef;
 use serde_json::{json, Value};
@@ -51,7 +52,13 @@ pub(crate) fn defs() -> Vec<ToolDef> {
     ]
 }
 
-pub(crate) async fn run(env: &dyn AgentEnv, ctx: &AgentCtx, name: &str, input: &Value) -> TResult {
+pub(crate) async fn run(
+    env: &dyn AgentEnv,
+    ctx: &AgentCtx,
+    name: &str,
+    input: &Value,
+    ui: Option<&mut dyn PermissionUi>,
+) -> TResult {
     let action = match name {
         "agent_status" => CoordinatorAction::Status,
         "agent_on" => {
@@ -68,12 +75,16 @@ pub(crate) async fn run(env: &dyn AgentEnv, ctx: &AgentCtx, name: &str, input: &
             }
             CoordinatorAction::Assign { agent: s_arg(input, "agent")?.to_string(), task, memory: memory_ids(input, "memory")? }
         }
-        "schedule_add" => CoordinatorAction::ScheduleAdd {
-            cron: s_arg(input, "cron")?.to_string(),
-            command: s_arg(input, "command")?.to_string(),
-            target: opt_s(input, "target").map(str::to_string),
-            label: s_arg(input, "label")?.to_string(),
-        },
+        "schedule_add" => {
+            let command = s_arg(input, "command")?.to_string();
+            authorize_schedule(env, ctx, &command, ui).await?;
+            CoordinatorAction::ScheduleAdd {
+                cron: s_arg(input, "cron")?.to_string(),
+                command,
+                target: opt_s(input, "target").map(str::to_string),
+                label: s_arg(input, "label")?.to_string(),
+            }
+        }
         "schedule_list" => CoordinatorAction::ScheduleList,
         "schedule_remove" => {
             let id = opt_u(input, "id")
@@ -84,4 +95,19 @@ pub(crate) async fn run(env: &dyn AgentEnv, ctx: &AgentCtx, name: &str, input: &
         other => return Err(format!("unknown tool `{other}`")),
     };
     env.coordinate(ctx, action).await.map(ok).map_err(|e| format!("{e:#}"))
+}
+
+/// A scheduled command runs as the user, outside the sandbox, on a timer
+/// (DECISIONS 91). Hard-locked commands are refused; anything else needs the
+/// person's approval for this exact command (no "always allow" by prefix).
+async fn authorize_schedule(env: &dyn AgentEnv, ctx: &AgentCtx, command: &str, ui: Option<&mut dyn PermissionUi>) -> Result<(), String> {
+    let decision = match env.check_command(ctx, command).await {
+        deny @ PolicyDecision::Deny { .. } => deny,
+        _ => PolicyDecision::Ask {
+            reason: "a scheduled command runs as you, outside the agent sandbox, every time it fires".into(),
+            signature: format!("schedule_add {command}"),
+        },
+    };
+    let subject = PermissionSubject::Tool { name: "schedule_add".into(), input: serde_json::json!({ "command": command }) };
+    authorize(env, ctx, decision, subject, ui).await
 }

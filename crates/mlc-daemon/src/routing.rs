@@ -166,12 +166,16 @@ impl Core {
     /// keep the message, then route it (see the module docs). With `notices`,
     /// mentions and routes that reached nobody also get a system notice in the
     /// room (old clients don't show the outcomes).
-    pub(crate) fn post_human(&self, room: Room, text: &str, notices: bool) -> RpcResult<PostResult> {
-        if text.trim().is_empty() {
+    pub(crate) fn post_human(&self, room: Room, text: &str, attachments: Vec<Part>, notices: bool) -> RpcResult<PostResult> {
+        if text.trim().is_empty() && attachments.is_empty() {
             return Err(RpcError::bad_request("message text is empty"));
         }
         let category = self.room_category(room)?;
-        let message = text_message(category, room, Author::Human, text);
+        let mut message = text_message(category, room, Author::Human, text);
+        if text.trim().is_empty() {
+            message.parts.clear();
+        }
+        message.parts.extend(attachments);
         self.publish(Event::MessageCreated(message.clone()));
         let (mentions, route) = self.route_message(&message);
         if notices {
@@ -402,7 +406,14 @@ impl Core {
         let delivery = Delivery {
             text: text.to_string(),
             mentioned_by: MentionedBy { author: msg.author, message: msg.id, room: msg.room, mentioned, role, memory },
-            attachments: Vec::new(),
+            attachments: msg
+                .parts
+                .iter()
+                .filter_map(|p| match p {
+                    Part::Attachment { attachment } => Some(attachment.clone()),
+                    _ => None,
+                })
+                .collect(),
         };
         rt.handle.send(AgentCommand::Deliver { delivery, room_label: self.room_label(msg.room) })
     }

@@ -85,8 +85,8 @@ impl Global for GlobalAppStore {}
 /// The UI view-model entity. Derefs to [`StoreState`] for reads:
 /// `store.read(cx).categories`, `store.read(cx).room_title(room)`, …
 pub struct AppStore {
-    source: Arc<dyn DataSource>,
-    state: StoreState,
+    pub(crate) source: Arc<dyn DataSource>,
+    pub(crate) state: StoreState,
     interest: Rc<InterestTable>,
     _events: Task<()>,
     _releases: Task<()>,
@@ -247,7 +247,7 @@ impl AppStore {
         }
     }
 
-    fn report_error(&mut self, error: String, cx: &mut Context<Self>) {
+    pub(crate) fn report_error(&mut self, error: String, cx: &mut Context<Self>) {
         tracing::warn!("mlc-ui-state: {error}");
         self.state.set_error(Some(error.clone()));
         cx.emit(StoreEvent::Error(error));
@@ -262,7 +262,7 @@ impl AppStore {
 
     /// Generic request helper: maps the response, applies `on_ok` to the
     /// store on success and records errors.
-    fn request<T: 'static>(
+    pub(crate) fn request<T: 'static>(
         &self,
         req: Request,
         cx: &mut Context<Self>,
