@@ -552,6 +552,14 @@ impl MockInner {
             | Request::ShowVersion { .. }
             | Request::FinishMerge { .. }
             | Request::AbortMerge { .. }) => self.handle_merge(db, req)?,
+
+            // C1 (agent lifecycle, mentions) and C4 (attachments) replace this stub.
+            Request::AgentOn { .. }
+            | Request::AgentOff { .. }
+            | Request::AgentStatus { .. }
+            | Request::PostMessage { .. }
+            | Request::AddAttachment { .. }
+            | Request::ReadAttachment { .. } => return Err(rpc_err(ErrorCode::BadRequest, "not available yet")),
         })
     }
 
@@ -1546,6 +1554,14 @@ impl MockInner {
                 }
                 SzResponse::Ok
             }
+            // C3: schedules replace this stub.
+            SzRequest::ScheduleAdd { .. }
+            | SzRequest::ScheduleList
+            | SzRequest::ScheduleRemove { .. }
+            | SzRequest::SchedulePause { .. }
+            | SzRequest::ScheduleResume { .. }
+            | SzRequest::ScheduleUndelivered
+            | SzRequest::ScheduleDelivered { .. } => return Err(rpc_err(ErrorCode::BadRequest, "not available yet")),
         })
     }
 }

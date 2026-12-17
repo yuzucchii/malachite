@@ -296,6 +296,14 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         | Request::ShowVersion { .. }
         | Request::FinishMerge { .. }
         | Request::AbortMerge { .. }) => return crate::merges::handle(core, req).await,
+
+        // ── agentic UI (docs/specs/agentic-ui.md); each line replaces its stub ──
+        // C1: agent lifecycle and mention routing.
+        Request::AgentOn { .. } | Request::AgentOff { .. } | Request::AgentStatus { .. } | Request::PostMessage { .. } => {
+            return Err(RpcError::bad_request("not available yet"));
+        }
+        // C4: attachments.
+        Request::AddAttachment { .. } | Request::ReadAttachment { .. } => return Err(RpcError::bad_request("not available yet")),
     })
 }
 

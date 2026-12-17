@@ -248,3 +248,26 @@ The owner was away while these were made. Each entry gives the decision and the 
 73. **Measured cost of F0/F3:** a version per changed file roughly doubles object count; a 1M-file full mark went
     from ~70 ms to ~370 ms (~190 ms with the edge cache). A working copy of an already-cached change is slower
     (~128 ms vs ~31 ms for 3,000 files, per-file clones) and uses far less disk across many working copies.
+
+### Agentic UI contracts (C0, taken without the owner, 2026-12-17; docs/specs/agentic-ui.md)
+74. **Online/offline is derived from `AgentState`, not stored apart.** `Idle` is online-idle; thinking, running a
+    tool or awaiting permission is busy; `Failed` is error; `Stopped` (and the legacy `Finished`) is offline. No
+    `AgentState` variant or `AgentInfo` field was added, so every reader keeps compiling. Current task, last
+    activity and whether the process is resident are reported by `AgentStatus` only.
+75. **Attachments are a message part** (`Part::Attachment`), not a new `Message` field: agents and people use the
+    same part and rendering path, and no `Message` literal changes. Content is stored once per BLAKE3 hash under
+    `attachments/`. HTML is recognized by mime type *or* extension, and either makes it download-only. Pasted
+    content (screenshots) is sent as bytes.
+76. **Mentions keep the sentence readable.** The leading address block (`@a, @b: …`) and a trailing one are
+    removed; a mention inside the sentence keeps the bare name (`ask @bob to review` → `ask bob to review`).
+    Names are matched by handle (lowercase, spaces → `-`), so today's free-form agent names stay mentionable.
+    Code spans, code blocks, emails and URLs never mention.
+77. **Fired schedules reach mlcd as sub-zero events, with an acknowledged outbox.** sub-zero can't depend on mlcd,
+    and mlcd already subscribes to sub-zero. Delivery is at least once (`ScheduleUndelivered` after reconnecting).
+    Schedule ids are small numbers that are never reused, so people can type them. Cron is evaluated in local
+    time. When both day fields are restricted, a day matching either fires (Vixie cron). `@daily`-style shortcuts
+    are rejected. The cron parser lives in `mlc-protocol`, because the composer, the CLI and sub-zero all need it.
+78. **Only `/agent` and `/schedule` lines are commands.** Any other line starting with `/` is sent as a message
+    (pasted paths). From text, `/agent off @x --confirm` stops a busy agent; the UI asks with a dialog instead.
+79. **`PostMessage` is a new request; `SendMessage` stays.** Posting answers the per-mention outcomes and the
+    routing result. Old clients keep `SendMessage` (answers the message; same routing).

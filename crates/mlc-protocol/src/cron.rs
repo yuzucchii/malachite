@@ -1,0 +1,418 @@
+//! Standard 5-field cron expressions (docs/specs/agentic-ui.md, Part 4).
+//!
+//! Pure and dependency-free: the composer and the CLI validate with
+//! [`CronExpr::parse`] when a schedule is added; sub-zero evaluates with
+//! [`CronExpr::matches`] / [`CronExpr::next_after`] on local civil time
+//! ([`CivilTime::from_unix`] takes the UTC offset, which sub-zero gets from
+//! `localtime_r`).
+//!
+//! `minute hour day-of-month month day-of-week`, each a comma list of `*`,
+//! `n`, `a-b`, `*/s`, `a-b/s` or `a/s` (= `a-max/s`). Months take `jan`…`dec`,
+//! weekdays `sun`…`sat` (0 and 7 are Sunday). As in Vixie cron, when both
+//! day-of-month and day-of-week are restricted a day matching **either** fires.
+//! Errors are sentences meant for people.
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// Why an expression was rejected.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct CronError(pub String);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Field {
+    Minute,
+    Hour,
+    Dom,
+    Month,
+    Dow,
+}
+
+impl Field {
+    const ALL: [Field; 5] = [Field::Minute, Field::Hour, Field::Dom, Field::Month, Field::Dow];
+    fn name(self) -> &'static str {
+        match self {
+            Field::Minute => "minute",
+            Field::Hour => "hour",
+            Field::Dom => "day of month",
+            Field::Month => "month",
+            Field::Dow => "day of week",
+        }
+    }
+    fn range(self) -> (u32, u32) {
+        match self {
+            Field::Minute => (0, 59),
+            Field::Hour => (0, 23),
+            Field::Dom => (1, 31),
+            Field::Month => (1, 12),
+            Field::Dow => (0, 7),
+        }
+    }
+    fn names(self) -> &'static [&'static str] {
+        match self {
+            Field::Month => &["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"],
+            Field::Dow => &["sun", "mon", "tue", "wed", "thu", "fri", "sat"],
+            _ => &[],
+        }
+    }
+}
+
+/// A parsed expression. Each field is a bit set of allowed values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CronExpr {
+    source: String,
+    minutes: u64,
+    hours: u32,
+    dom: u32,
+    months: u16,
+    /// Bit 0..=6, Sunday = 0.
+    dow: u8,
+    dom_any: bool,
+    dow_any: bool,
+}
+
+impl fmt::Display for CronExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(&self.source) }
+}
+
+fn err(field: Field, msg: impl fmt::Display) -> CronError { CronError(format!("{}: {msg}", field.name())) }
+
+fn value(field: Field, s: &str) -> Result<u32, CronError> {
+    let (lo, hi) = field.range();
+    if let Some(i) = field.names().iter().position(|n| s.eq_ignore_ascii_case(n)) {
+        return Ok(i as u32 + if field == Field::Month { 1 } else { 0 });
+    }
+    let v: u32 = s.parse().map_err(|_| {
+        if field.names().is_empty() {
+            err(field, format!("`{s}` is not a number"))
+        } else {
+            err(field, format!("`{s}` is not a number or a name like `{}`", field.names()[0]))
+        }
+    })?;
+    if v < lo || v > hi {
+        return Err(err(field, format!("{v} is out of range {lo}–{hi}")));
+    }
+    Ok(v)
+}
+
+/// Bits allowed by one field; also whether it was `*` (unrestricted).
+fn parse_field(field: Field, s: &str) -> Result<(u64, bool), CronError> {
+    let (lo, hi) = field.range();
+    let mut bits = 0u64;
+    let mut any = false;
+    for item in s.split(',') {
+        if item.is_empty() {
+            return Err(err(field, format!("empty item in `{s}`")));
+        }
+        let (range, step) = match item.split_once('/') {
+            Some((r, st)) => {
+                let st: u32 = st.parse().map_err(|_| err(field, format!("step `{st}` is not a number")))?;
+                if st == 0 {
+                    return Err(err(field, "a step must be at least 1"));
+                }
+                (r, Some(st))
+            }
+            None => (item, None),
+        };
+        let (a, b) = if range == "*" {
+            if step.is_none() {
+                any = true;
+            }
+            (lo, hi)
+        } else if let Some((a, b)) = range.split_once('-') {
+            let (a, b) = (value(field, a)?, value(field, b)?);
+            if a > b {
+                return Err(err(field, format!("range `{range}` goes backwards")));
+            }
+            (a, b)
+        } else {
+            let a = value(field, range)?;
+            (a, if step.is_some() { hi } else { a })
+        };
+        let step = step.unwrap_or(1);
+        let mut v = a;
+        while v <= b {
+            bits |= 1 << v;
+            v += step;
+        }
+    }
+    Ok((bits, any))
+}
+
+impl CronExpr {
+    /// Parse and validate. Rejects anything that is not exactly five fields,
+    /// out-of-range values, backwards ranges, zero steps, and dates that never
+    /// occur (`0 0 30 2 *`).
+    pub fn parse(s: &str) -> Result<CronExpr, CronError> {
+        let fields: Vec<&str> = s.split_whitespace().collect();
+        if fields.len() != 5 {
+            let hint = if s.trim_start().starts_with('@') { " (shortcuts like @daily are not supported)" } else { "" };
+            return Err(CronError(format!(
+                "a schedule needs 5 fields (minute hour day-of-month month day-of-week), got {}{hint}",
+                fields.len()
+            )));
+        }
+        let mut parsed = [(0u64, false); 5];
+        for (i, f) in Field::ALL.into_iter().enumerate() {
+            parsed[i] = parse_field(f, fields[i])?;
+        }
+        let dow = parsed[4].0;
+        let e = CronExpr {
+            source: fields.join(" "),
+            minutes: parsed[0].0,
+            hours: parsed[1].0 as u32,
+            dom: parsed[2].0 as u32,
+            months: parsed[3].0 as u16,
+            dow: ((dow | (dow >> 7)) & 0x7f) as u8,
+            dom_any: parsed[2].1,
+            dow_any: parsed[4].1,
+        };
+        // A restricted day of month with `*` day of week must exist in some allowed month.
+        if !e.dom_any && e.dow_any {
+            let possible = (1..=12u32)
+                .filter(|m| e.months & (1 << m) != 0)
+                .any(|m| (1..=days_in_month(2000, m)).any(|d| e.dom & (1 << d) != 0));
+            if !possible {
+                return Err(CronError(format!("`{}` never fires: no allowed month has that day", e.source)));
+            }
+        }
+        Ok(e)
+    }
+
+    /// The expression, normalized to single spaces.
+    pub fn as_str(&self) -> &str { &self.source }
+
+    fn day_matches(&self, t: &CivilTime) -> bool {
+        let dom = self.dom & (1 << t.day) != 0;
+        let dow = self.dow & (1 << t.weekday) != 0;
+        match (self.dom_any, self.dow_any) {
+            (true, true) => true,
+            (false, true) => dom,
+            (true, false) => dow,
+            (false, false) => dom || dow,
+        }
+    }
+
+    /// Does the expression fire at minute `t`?
+    pub fn matches(&self, t: &CivilTime) -> bool {
+        self.minutes & (1 << t.minute) != 0
+            && self.hours & (1 << t.hour) != 0
+            && self.months & (1 << t.month) != 0
+            && self.day_matches(t)
+    }
+
+    /// First minute strictly after `t` at which the expression fires (searches
+    /// up to 8 years ahead; `None` beyond, e.g. `0 0 29 2 *` across a gap).
+    pub fn next_after(&self, t: &CivilTime) -> Option<CivilTime> {
+        let mut day = CivilTime { hour: 0, minute: 0, ..*t };
+        let mut first = true;
+        for _ in 0..(366 * 8) {
+            if self.months & (1 << day.month) != 0 && self.day_matches(&day) {
+                for h in 0..24u32 {
+                    if self.hours & (1 << h) == 0 || (first && h < t.hour) {
+                        continue;
+                    }
+                    for m in 0..60u32 {
+                        if self.minutes & (1 << m) == 0 || (first && h == t.hour && m <= t.minute) {
+                            continue;
+                        }
+                        return Some(CivilTime { hour: h, minute: m, ..day });
+                    }
+                }
+            }
+            first = false;
+            day = day.next_day();
+        }
+        None
+    }
+
+    /// Catch-up policy: did a run fall in `(last, now]`? sub-zero then runs the
+    /// command **once**, however many runs were missed.
+    pub fn missed(&self, last: &CivilTime, now: &CivilTime) -> bool { self.next_after(last).is_some_and(|n| n <= *now) }
+}
+
+/// A local wall-clock minute. Ordered chronologically.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct CivilTime {
+    pub year: i32,
+    /// 1–12.
+    pub month: u32,
+    /// 1–31.
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+    /// 0 = Sunday. Derived from the date (kept last so ordering ignores it).
+    pub weekday: u32,
+}
+
+fn is_leap(y: i32) -> bool { (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
+
+fn days_in_month(y: i32, m: u32) -> u32 {
+    match m {
+        2 if is_leap(y) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Days since 1970-01-01 → (year, month, day). Howard Hinnant's algorithm.
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = (yoe + era * 400 + if m <= 2 { 1 } else { 0 }) as i32;
+    (y, m, d)
+}
+
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = i64::from(y) - if m <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(m);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+impl CivilTime {
+    /// A date and time; the weekday is computed. Panics on an invalid date.
+    pub fn new(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> CivilTime {
+        assert!((1..=12).contains(&month) && day >= 1 && day <= days_in_month(year, month) && hour < 24 && minute < 60);
+        let days = days_from_civil(year, month, day);
+        CivilTime { year, month, day, hour, minute, weekday: (days + 4).rem_euclid(7) as u32 }
+    }
+
+    /// Local time of a Unix timestamp (seconds), given the UTC offset in seconds
+    /// (`tm_gmtoff`). Seconds are dropped.
+    pub fn from_unix(secs: i64, utc_offset_secs: i64) -> CivilTime {
+        let local = secs + utc_offset_secs;
+        let days = local.div_euclid(86_400);
+        let rem = local.rem_euclid(86_400);
+        let (y, m, d) = civil_from_days(days);
+        CivilTime {
+            year: y,
+            month: m,
+            day: d,
+            hour: (rem / 3600) as u32,
+            minute: (rem % 3600 / 60) as u32,
+            weekday: (days + 4).rem_euclid(7) as u32,
+        }
+    }
+
+    /// Unix seconds of this local minute, given the UTC offset in seconds.
+    pub fn to_unix(&self, utc_offset_secs: i64) -> i64 {
+        days_from_civil(self.year, self.month, self.day) * 86_400 + i64::from(self.hour) * 3600 + i64::from(self.minute) * 60
+            - utc_offset_secs
+    }
+
+    fn next_day(&self) -> CivilTime {
+        let (mut y, mut m, mut d) = (self.year, self.month, self.day + 1);
+        if d > days_in_month(y, m) {
+            d = 1;
+            m += 1;
+            if m > 12 {
+                m = 1;
+                y += 1;
+            }
+        }
+        CivilTime { year: y, month: m, day: d, hour: 0, minute: 0, weekday: (self.weekday + 1) % 7 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> CivilTime { CivilTime::new(y, mo, d, h, mi) }
+    fn e(s: &str) -> CronExpr { CronExpr::parse(s).unwrap() }
+    fn bad(s: &str) -> String { CronExpr::parse(s).unwrap_err().0 }
+
+    #[test]
+    fn rejects_malformed_with_clear_messages() {
+        assert!(bad("* * * *").contains("needs 5 fields"), "{}", bad("* * * *"));
+        assert!(bad("* * * * * *").contains("got 6"));
+        assert!(bad("@daily").contains("@daily are not supported"));
+        assert_eq!(bad("61 * * * *"), "minute: 61 is out of range 0–59");
+        assert_eq!(bad("* 24 * * *"), "hour: 24 is out of range 0–23");
+        assert_eq!(bad("* * 0 * *"), "day of month: 0 is out of range 1–31");
+        assert_eq!(bad("* * * 13 *"), "month: 13 is out of range 1–12");
+        assert_eq!(bad("* * * * 8"), "day of week: 8 is out of range 0–7");
+        assert_eq!(bad("*/0 * * * *"), "minute: a step must be at least 1");
+        assert_eq!(bad("*/x * * * *"), "minute: step `x` is not a number");
+        assert_eq!(bad("5-1 * * * *"), "minute: range `5-1` goes backwards");
+        assert_eq!(bad("1,,2 * * * *"), "minute: empty item in `1,,2`");
+        assert_eq!(bad("a * * * *"), "minute: `a` is not a number");
+        assert_eq!(bad("* * * foo *"), "month: `foo` is not a number or a name like `jan`");
+        assert!(bad("0 0 30 2 *").contains("never fires"));
+        assert!(bad("0 0 31 apr,jun *").contains("never fires"));
+        assert!(CronExpr::parse("0 0 29 2 *").is_ok());
+        assert!(CronExpr::parse("0 0 31 2 mon").is_ok(), "either day field may match");
+    }
+
+    #[test]
+    fn accepts_standard_forms() {
+        for s in ["* * * * *", "*/5 * * * *", "0 9 * * mon-fri", "30 2 1,15 * *", "0 0 * jan-mar/2 0,7", "5/15 * * * *", "0 12 * * 7"] {
+            assert!(CronExpr::parse(s).is_ok(), "{s}");
+        }
+        assert_eq!(e("  */5   *  * * *").as_str(), "*/5 * * * *");
+    }
+
+    #[test]
+    fn matches_minutes_and_days() {
+        let every5 = e("*/5 * * * *");
+        assert!(every5.matches(&t(2026, 12, 17, 10, 35)));
+        assert!(!every5.matches(&t(2026, 12, 17, 10, 36)));
+        let weekdays = e("0 9 * * mon-fri");
+        assert!(weekdays.matches(&t(2026, 12, 17, 9, 0))); // Thursday
+        assert!(!weekdays.matches(&t(2026, 12, 19, 9, 0))); // Saturday
+        let sunday = e("0 12 * * 7");
+        assert!(sunday.matches(&t(2026, 12, 20, 12, 0)));
+        // dom OR dow when both are restricted.
+        let either = e("0 0 1 * fri");
+        assert!(either.matches(&t(2026, 12, 1, 0, 0))); // Tuesday the 1st
+        assert!(either.matches(&t(2026, 12, 18, 0, 0))); // Friday
+        assert!(!either.matches(&t(2026, 12, 17, 0, 0)));
+        let stepped = e("5/15 * * * *");
+        assert!([5, 20, 35, 50].iter().all(|&m| stepped.matches(&t(2026, 1, 1, 0, m))));
+        assert!(!stepped.matches(&t(2026, 1, 1, 0, 0)));
+    }
+
+    #[test]
+    fn next_after_crosses_hours_days_and_years() {
+        assert_eq!(e("*/5 * * * *").next_after(&t(2026, 12, 17, 10, 35)), Some(t(2026, 12, 17, 10, 40)));
+        assert_eq!(e("*/5 * * * *").next_after(&t(2026, 12, 17, 10, 57)), Some(t(2026, 12, 17, 11, 0)));
+        assert_eq!(e("0 9 * * mon-fri").next_after(&t(2026, 12, 18, 9, 0)), Some(t(2026, 12, 21, 9, 0)));
+        assert_eq!(e("0 0 1 1 *").next_after(&t(2026, 12, 31, 23, 59)), Some(t(2027, 1, 1, 0, 0)));
+        assert_eq!(e("0 0 29 2 *").next_after(&t(2026, 3, 1, 0, 0)), Some(t(2028, 2, 29, 0, 0)));
+        assert_eq!(e("30 8 * * *").next_after(&t(2026, 12, 17, 8, 29)), Some(t(2026, 12, 17, 8, 30)));
+    }
+
+    #[test]
+    fn catch_up_is_a_single_yes() {
+        let hourly = e("0 * * * *");
+        assert!(hourly.missed(&t(2026, 12, 17, 8, 0), &t(2026, 12, 17, 12, 30)));
+        assert!(!hourly.missed(&t(2026, 12, 17, 8, 0), &t(2026, 12, 17, 8, 59)));
+        assert!(hourly.missed(&t(2026, 12, 17, 8, 0), &t(2026, 12, 17, 9, 0)));
+    }
+
+    #[test]
+    fn civil_time_roundtrips_unix() {
+        let c = CivilTime::from_unix(0, 0);
+        assert_eq!(c, t(1970, 1, 1, 0, 0));
+        assert_eq!(c.weekday, 4);
+        let secs = t(2026, 12, 17, 10, 35).to_unix(0);
+        assert_eq!(CivilTime::from_unix(secs + 59, 0), t(2026, 12, 17, 10, 35));
+        // UTC+1: local 11:35.
+        assert_eq!(CivilTime::from_unix(secs, 3600), t(2026, 12, 17, 11, 35));
+        assert_eq!(t(2026, 12, 17, 11, 35).to_unix(3600), secs);
+        assert_eq!(t(2026, 12, 17, 0, 0).weekday, 4); // Thursday
+        assert_eq!(CivilTime::from_unix(-86_400, 0), t(1969, 12, 31, 0, 0));
+    }
+}

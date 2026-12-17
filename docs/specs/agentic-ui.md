@@ -32,6 +32,58 @@ and the VCS work (`docs/ROADMAP.md`).
   - Rendering lives in `mlc-ui-chat`. HTML is never rendered inline.
 - Slash commands are new and parsed in the composer: `/agent`, `/schedule`.
 
+### Contracts (C0, landed first; DECISIONS 74–79)
+
+Everything below is in `mlc-protocol` (additive) with typed helpers in `mlc-client` (`crates/mlc-client/src/agentic.rs`).
+Stubs that answer `"not available yet"` are marked `// C1`, `// C3` or `// C4` where an exhaustive match forced
+one; the owning line replaces them.
+
+| Module | What it fixes |
+|---|---|
+| `lifecycle` | `Lifecycle` (busy / online-idle / error / offline) derived by `AgentState::lifecycle()`; `AgentRef` (id, or name in a category); `AgentStatusEntry` (+ current task, last active, resident, builtin); `AgentSwitch` / `SwitchOutcome` (`Done{evicted}`, `Unchanged`, `NeedsConfirm`, `Refused`); `CHORDINATOR`, `agents.max_online` (default 8), `IDLE_RELEASE_MS` (10 min). |
+| `mention` | `parse` / `find` / `handle` (pure parser); `MentionedBy` + `MentionRole` (`Addressed`, `Coordinator`, `Routed`, `Delegated{by}`, with memory ids); `Delivery` (what an inbox gets); `MentionOutcome` (`Routed`, `Offline` → "Bring online", `Unknown` → inline error); `PostResult`. |
+| `routing` | `RoutingConfig` = `routing.toml` (`[[default_agent]]`, `[requests]` verbs/openers); pure `route()` → `DefaultAgent` / `Chordinator` / `Chat`; `RouteOutcome` in `PostResult`. |
+| `cron` | Pure 5-field parser/evaluator with sentences for errors; `CivilTime` (local time from a UTC offset), `next_after`, `missed` (catch-up = once). Shared by the composer, the CLI (validate at add time) and sub-zero. |
+| `schedule` | `ScheduleId` (small number, never reused), `NewSchedule` (+ `validate`, `same_job` for duplicates), `Schedule`, `ScheduleTarget` (`None` / `Channel` / `Agent(AgentRef)`), `RunStatus`, `ScheduleRun` (+ `capture` tail-truncation at 16 KiB, `render` for posting). |
+| `attachment` | `AttachmentId` (64-hex BLAKE3, path-safe), `Attachment`, `AttachmentKind` (`Image`, `Text`, `Pdf`, `Html`, `Binary`), `AttachmentSource` (`Path` or pasted `Bytes`); `detect`, `sniff_mime`, `mime_from_name`, `language_for`, `sanitize_text`, `human_size`, `too_large`; setting `attachments.max_bytes` (default 25 MiB). |
+| `slash` | `parse` → `SlashCommand` (`None` for lines that are not `/agent` or `/schedule`, so `/usr/bin …` stays a message); `into_request` maps to the requests below; `COMMANDS` for suggestions. |
+
+Wire additions:
+- `Request::AgentOn { agent, deliver }`, `AgentOff { agent, confirm_busy }` → `Response::AgentSwitched`;
+  `AgentStatus { category }` → `AgentStatuses`. State changes stay `Event::AgentUpserted` (no new event).
+- `Request::PostMessage { room, text, attachments }` → `Response::Posted(PostResult)`. `SendMessage` stays for old
+  clients (answers `Message`, same routing).
+- `Request::AddAttachment { category, source }` → `Response::Attachment`; `ReadAttachment { id }` →
+  `AttachmentFile { path, size }`. Messages carry attachments as `Part::Attachment` (not a new `Message` field).
+- `SzRequest::ScheduleAdd|ScheduleList|ScheduleRemove|SchedulePause|ScheduleResume` (reachable through
+  `Request::Subzero`), `ScheduleUndelivered` / `ScheduleDelivered { upto }`; `SzEvent::ScheduleChanged`,
+  `ScheduleRemoved`, `ScheduleFired(ScheduleRun)`. A fired command's owner is `subzero::schedule_owner(id)`
+  (`other:schedule:<id>`).
+- Paths: `routing_path()`, `chordinator_prompt_path()` (`agents/chordinator.md`), `schedules_path()`
+  (`subzero/schedules.toml`), `attachments_dir()` / `attachment_path(id)`.
+
+**How a fired run reaches a room.** `mlc-subzero` depends only on `mlc-protocol` and must not import mlcd, and mlcd
+already holds a subscribed `SzClient`. So sub-zero publishes `SzEvent::ScheduleFired` and keeps the run in an
+outbox (at most 200). mlcd posts it (`ScheduleRun::render`: label, command, exit code, duration, stdout/stderr
+tails) and acknowledges with `ScheduleDelivered { upto: seq }`. After every (re)connection it first drains
+`ScheduleUndelivered`. Delivery is at least once. Targets: `Channel` → that channel; `Agent` → the agent's inbox
+(`Delivery` with `MentionRole::Routed`, author System); `None` → the system channel (C3 decides the fallback when
+the system category is off).
+
+**Who builds what:**
+- **C1, lifecycle + mentions + routing** (mlc-agent, mlcd `agents.rs`/`handlers.rs`, mlc-cli `agent on|off|status`):
+  replace the `AgentOn/AgentOff/AgentStatus/PostMessage` stubs. Finishing a task → `Idle`. The online cap evicts
+  LRU idle agents. `deliver` on `AgentOn`. `Delivery` to the agent's mailbox. Routing of unaddressed messages
+  through `routing.toml`.
+- **C2, Chordinator** (after C1): the built-in agent per category, its prompt file, `Coordinator` role (no
+  double dispatch), the memory-id hand-off (`MentionedBy::memory`), the schedule tools.
+- **C3, schedules** (mlc-subzero store + loop + outbox, mlcd `subzero.rs` posting, mlc-cli `schedule …`):
+  replace the `Schedule*` stubs in sub-zero and the UI mock. Fired commands are tagged, run in their own process
+  group, bounded by `DEFAULT_RUN_TIMEOUT_MS` and reported.
+- **C4, UI** (mlc-ui-chat composer and rendering, mlc-ui-state, mlcd attachment handlers): slash commands,
+  `@` autocomplete (online first, `@chordinator` always), attach/drag/paste, copy buttons, `Part::Attachment`
+  rows (stub: hidden), and `AddAttachment`/`ReadAttachment` in mlcd.
+
 ## Spec (verbatim)
 
 TASK: Make the Discord-like agentic UI usable. Five features, one coherent

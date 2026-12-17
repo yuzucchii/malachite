@@ -356,6 +356,16 @@ Owner decisions are recorded in DECISIONS 17–30. The contract is `mlc_protocol
 * **Modules:** `proc::{darwin, table}`, `budget`, `estimate`, `enforce`, `daemons`, `launchd`, `ui`, `supervisor`,
   `server`. The library depends only on `mlc-protocol`.
 
+### mlc-protocol / mlc-client — agentic-UI contracts
+The contracts for persistent agents, mentions, routing, schedules, attachments and slash commands
+(`docs/specs/agentic-ui.md`, "Contracts (C0)"). The modules are `lifecycle`, `mention`, `routing`, `cron`,
+`schedule`, `attachment` and `slash`. The parsers (`mention::parse`, `cron::CronExpr`, `slash::parse`,
+`attachment::detect`) are pure, so the composer, the CLI, mlcd and sub-zero share one behaviour. Each is
+unit-tested there.
+* Requests: `AgentOn` / `AgentOff` / `AgentStatus`, `PostMessage`, `AddAttachment` / `ReadAttachment`.
+* Sub-zero requests: `SzRequest::Schedule*`. Events: `SzEvent::ScheduleFired` and friends.
+* `mlc-client` adds typed helpers on `Client` (schedules go through the `Subzero` proxy) and on `SzClient`.
+
 ### Resource discipline (applies to every crate)
 * **UI:**
   * The Dock drops the entity of any widget that isn't rendered (hidden tab, closed pane) and keeps only its

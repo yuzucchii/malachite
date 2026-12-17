@@ -13,15 +13,26 @@
 //! * [`subzero`] — the sub-zero init system protocol (process supervision).
 //! * [`memory`] — memory records and retrieval results.
 //! * [`merge`] — merges waiting for decisions (per-file versions, who and why).
+//! * Agentic UI (docs/specs/agentic-ui.md): [`lifecycle`] (online/offline
+//!   agents), [`mention`] (`@name` parsing and delivery), [`routing`]
+//!   (`routing.toml`), [`schedule`] + [`cron`] (sub-zero schedules),
+//!   [`attachment`] (files on messages) and [`slash`] (composer commands).
 //!
 //! Changing anything here is a cross-team change: keep it additive.
 
+pub mod attachment;
+pub mod cron;
 pub mod ids;
+pub mod lifecycle;
 pub mod memory;
+pub mod mention;
 pub mod merge;
 pub mod model;
 pub mod paths;
+pub mod routing;
 pub mod rpc;
+pub mod schedule;
+pub mod slash;
 pub mod subzero;
 pub mod wire;
 
@@ -30,6 +41,11 @@ pub use memory::*;
 pub use merge::*;
 pub use model::*;
 pub use rpc::*;
+// Types named by `Request` / `Response` (the modules' functions stay qualified).
+pub use attachment::{Attachment, AttachmentId, AttachmentKind, AttachmentSource};
+pub use lifecycle::{AgentRef, AgentStatusEntry, AgentSwitch, Lifecycle, SwitchOutcome};
+pub use mention::{MentionOutcome, MentionedBy, PostResult};
+pub use routing::RouteOutcome;
 
 /// Bumped on any incompatible wire change. Checked in `Request::Hello`.
 pub const PROTOCOL_VERSION: u32 = 1;

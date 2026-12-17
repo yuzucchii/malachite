@@ -17,3 +17,6 @@ thiserror.workspace = true
 ulid.workspace = true
 dirs.workspace = true
 tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+toml.workspace = true

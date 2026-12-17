@@ -122,6 +122,8 @@ fn apply_sz_response(state: &mut StoreState, r: &SzResponse) -> bool {
         SzResponse::UiBuild(b) => sz.upsert_ui_build(b.clone()),
         SzResponse::UiBuilds(v) => sz.set_ui_builds(v.clone()),
         SzResponse::Ok | SzResponse::Hello { .. } | SzResponse::Status(_) => false,
+        // C3: schedules are not in the slice yet.
+        SzResponse::Schedule(_) | SzResponse::Schedules(_) | SzResponse::ScheduleRuns(_) => false,
     })
 }
 

@@ -163,6 +163,8 @@ pub fn part_row(
         Part::Commit { .. } => PartRow::Commit,
         Part::Permission { .. } => PartRow::Permission,
         Part::Usage { .. } => PartRow::Usage,
+        // C4: attachment rows (docs/specs/agentic-ui.md Part 5) replace this.
+        Part::Attachment { .. } => return None,
     })
 }
 

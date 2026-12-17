@@ -152,6 +152,7 @@ async fn agent_streams_a_full_turn() {
             Part::Commit { .. } => "commit",
             Part::Permission { .. } => "permission",
             Part::Usage { .. } => "usage",
+            Part::Attachment { .. } => "attachment",
         })
         .collect();
     assert_eq!(kinds, ["context", "reasoning", "tool_call", "tool_result", "text", "commit", "usage"]);

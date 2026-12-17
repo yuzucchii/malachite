@@ -509,6 +509,13 @@ pub fn part_lines(part: &Part, verbose: bool) -> Vec<String> {
                 vec![]
             }
         }
+        // C4: attachments (docs/specs/agentic-ui.md Part 5); a plain line until then.
+        Part::Attachment { attachment: a } => vec![dim(&format!(
+            "attached: {} ({}, {})",
+            a.name,
+            mlc_protocol::attachment::human_size(a.size),
+            a.mime
+        ))],
     }
 }
 

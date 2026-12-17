@@ -329,6 +329,14 @@ impl Shared {
                 st.apply_ui_delta(delta);
                 Ok(SzResponse::Ok)
             }
+            // C3: schedules (docs/specs/agentic-ui.md Part 4) replace this stub.
+            SzRequest::ScheduleAdd { .. }
+            | SzRequest::ScheduleList
+            | SzRequest::ScheduleRemove { .. }
+            | SzRequest::SchedulePause { .. }
+            | SzRequest::ScheduleResume { .. }
+            | SzRequest::ScheduleUndelivered
+            | SzRequest::ScheduleDelivered { .. } => Err(RpcError::bad_request("not available yet")),
         }
     }
 }
