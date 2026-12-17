@@ -403,7 +403,7 @@ mod tests {
         assert_eq!(d("page.html", b"just words"), Html);
         assert_eq!(d("paper.pdf", b"%PDF-1.7"), Pdf);
         assert_eq!(d("README", b"plain words\n"), Text);
-        assert_eq!(d("blob", b"\0\x01\x02\x03"), Binary);
+        assert_eq!(d("data", b"\0\x01\x02\x03"), Binary);
         assert_eq!(d("app.exe", b"MZ\x90\0"), Binary);
         assert_eq!(describe("main.rs", b"fn main() {}").2.as_deref(), Some("rust"));
         assert_eq!(clean_name("../../etc/passwd", "f"), "passwd");
