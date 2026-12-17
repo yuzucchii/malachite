@@ -67,7 +67,8 @@ See `crates/mlc-protocol/src/paths.rs`. Tests MUST set `MLC_HOME` to a temp dir.
 * SQLite via rusqlite (bundled) with `journal_mode=WAL`, `synchronous=NORMAL`, and a foreign_keys pragma.
   It uses one writer connection behind a mutex plus a small pool of read connections.
 * Tables: categories, channels, threads, messages (parts as JSON text, indexed by
-  `(channel, thread, id)`), agents (AgentInfo JSON + `backend_session` text), approvals
+  `(channel, thread, id)`), agents (AgentInfo JSON + `backend_session` text + `last_active_ms`, the LRU key of
+  the online cap, written by `set_agent_active` and read by `agents_last_active`), approvals
   (scope, category nullable, signature, created), permissions (PermissionRequest JSON),
   settings (key → JSON).
 * API (sync fns; callers use `spawn_blocking` if needed): CRUD for every entity in
@@ -277,6 +278,11 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
   `tool_defs(for_external: bool)`: external (Claude Code) agents get only the collaboration,
   index and VCS tools, because they have their own file and shell tools.
   `invoke_tool(name, input) -> ToolOutput` is also used by the daemon for `Request::InvokeTool`.
+  `finish_task { summary }` is always offered: it ends the task (not the agent) and frees its build dir and temp
+  files through `AgentEnv::release_task`.
+* `AgentHandle` reports the current task (the first line of the message that started the turn), last activity
+  and whether the backend process is resident. An idle Claude Code process is stopped after `idle_stop` (10 min)
+  and `AgentEnv::process_released` is called; the actor stays and resumes the session on the next message.
 * Tests use `mlc_llm::mock::ScriptedChat` and a fake in-memory `AgentEnv`.
 
 ### mlc-daemon — `mlcd`
@@ -291,6 +297,10 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
   Claude Code tool names: `Bash` → `check_command`; `Edit|Write|MultiEdit|NotebookEdit` → path
   inside workdir; `Read|Grep|Glob|LS` → allow except secret dirs; `mcp__malachite__*` → allow;
   others → Ask. Approvals and pending permissions are persisted through the store and reloaded on start.
+* Lifecycle (`lifecycle.rs`): `AgentOn` / `AgentOff` / `AgentStatus`, `StopAgent` (= off with confirm), the
+  online cap and LRU eviction (`Activity`, persisted as `agents.last_active_ms`), restore of online agents on
+  start, and notices for messages sent to an offline or error agent. Spawn, on and off are serialized by
+  `core.lifecycle`. Setting `agents.max_online` applies at once (idle agents only).
 * Message persistence: insert on create, apply deltas in memory, upsert on finish plus a
   throttled checkpoint every 2s.
 * `ProviderId::Custom("mock")` is always registered (`ScriptedChat::echo()`) so the whole stack
@@ -306,7 +316,8 @@ disables it; `--foreground` execs mlcd unsupervised for debugging). Everything e
 sub-zero. Also:
 `status`, `login|logout <provider>`, `cat ls|new <name> <path>|rm`, `ch ls|new [--forum]`,
 `thread new`, `send <room> <text>`, `tail <room> [-f]`, `chat <room>` (interactive REPL with
-streamed output), `agent spawn|ls|stop`, `perm ls|allow|deny`, `policy check <cat> <cmd>`,
+streamed output), `agent spawn|ls|stop|on|off|status|mode` (`off` asks for `--confirm` when the agent is busy),
+`perm ls|allow|deny`, `policy check <cat> <cmd>`,
 `search`, `grep`, `map`, `vcs log|branches|diff|merge|export|undo|deleted|recover|conflicts|pick|show|finish|abort`,
 `memory search|get|add|review|seed-aliases <project|global> …`, and `mcp --agent <id>` (→
 `mlc_claude_code::mcp::serve_stdio`). Rooms are addressed as `project/#channel`,
@@ -384,15 +395,20 @@ unit-tested there.
   * One-shot requests have a 30 s deadline, paused while a prompt waits for the user. A timeout exits with
     code 124.
   * `mlc mcp` ends on stdin EOF, when its parent dies, or when its mlcd connection closes.
-* **Agents are task-scoped:**
-  * `finish_task { summary }` ends the agent (`AgentState::Finished`, persisted, so it is never resumed).
-    `AgentEnv::release_task` stops its process, sends sub-zero `ReleaseOwner`, removes the per-task target dir
-    and the sandbox tmp dir, and removes the working copy after snapshotting it. If the snapshot fails or the
-    working copy can't be opened, the files are kept. Branch and history stay. A human message to a finished
-    agent's room gets a System notice telling them to spawn a new agent.
+* **Agents are persistent** (DECISIONS 45, 80–84; `docs/specs/agentic-ui.md` Part 1):
+  * Lifecycle is derived from `AgentState` (`Lifecycle`: busy, online-idle, error, offline). `finish_task
+    { summary }` ends a task, not the agent: it posts "Task finished.", and `AgentEnv::release_task` removes the
+    per-task target dir and the sandbox tmp dir. The working copy, branch, session and history stay, and the agent
+    is online-idle for the next message.
+  * At most `agents.max_online` (default 8) agents are online. Coming online turns off the least recently active
+    *idle* agents (never a busy one, never `@chordinator`); if busy agents alone fill the cap, it is refused. Going
+    offline (`/agent off`, eviction) stops the actor and releases the same per-task dirs.
+  * An idle Claude Code process is stopped after 10 minutes (`IDLE_RELEASE_MS`) and sub-zero is asked to end what
+    it left (`AgentEnv::process_released` → `ReleaseOwner`); the agent stays online and resumes with `--resume`.
+  * After an mlcd restart the agents that were online come back, most recently active first, up to the cap.
   * Every exec, and the Claude Code process, gets `CARGO_TARGET_DIR=paths::target_dir(cat, agent)`, plus
     `RUSTC_WRAPPER=sccache` with a per-agent server when sccache is installed.
-  * Orchestrators fan out to many short task agents instead of one long one.
+  * Orchestrators still prefer a separate agent per task over one ever-growing task.
 * **Artifacts:**
   * Reasoning streams to the UI and is never kept: not persisted, not re-sent (encrypted items included), dropped
     at the end of the turn.

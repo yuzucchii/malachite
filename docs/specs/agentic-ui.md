@@ -5,7 +5,7 @@ and the VCS work (`docs/ROADMAP.md`).
 
 ## Mapping onto Malachite
 
-- **Part 1 (persistent agents)** reverses DECISIONS 26 and the step-2 rule "task-scoped agents, `finish_task`
+- **Part 1 (persistent agents)** reverses DECISIONS 24 and the step-2 rule "task-scoped agents, `finish_task`
   releases everything". New mapping:
   - `AgentState` gains `Online`/`Offline` semantics. Finishing a task returns the agent to idle, **not** finished.
   - The working copy and branch stay. The per-task target dir and sandbox tmp are still released at task end
@@ -75,6 +75,13 @@ the system category is off).
   replace the `AgentOn/AgentOff/AgentStatus/PostMessage` stubs. Finishing a task → `Idle`. The online cap evicts
   LRU idle agents. `deliver` on `AgentOn`. `Delivery` to the agent's mailbox. Routing of unaddressed messages
   through `routing.toml`.
+  - *Lifecycle half: done* (DECISIONS 80–84). `finish_task` → online-idle; `AgentOn` (with `deliver`, error
+    retry) / `AgentOff` (`NeedsConfirm` for busy) / `AgentStatus` in `crates/mlc-daemon/src/lifecycle.rs`; the cap
+    and LRU (`agents.last_active_ms`, store migration 3); restore of online agents after a restart; idle process
+    release → `ReleaseOwner`, still online; `mlc agent on|off|status`. Tests: `crates/mlc-daemon/tests/lifecycle.rs`,
+    `resources.rs`, `subzero.rs`; `crates/mlc-agent/tests/task_scope.rs`. *Still open:* `PostMessage`, mention
+    delivery (`Delivery`/`mentioned_by`) and `routing.toml` routing (the `// C1: mention routing` stub), and the
+    `$MLC_HOME` defaults for `agents/chordinator.md` and `routing.toml`.
 - **C2, Chordinator** (after C1): the built-in agent per category, its prompt file, `Coordinator` role (no
   double dispatch), the memory-id hand-off (`MentionedBy::memory`), the schedule tools.
 - **C3, schedules** (mlc-subzero store + loop + outbox, mlcd `subzero.rs` posting, mlc-cli `schedule …`):

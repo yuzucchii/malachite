@@ -71,11 +71,13 @@ The owner was away while these were made. Each entry gives the decision and the 
     * KDL widgets are interpreted and apply live.
     * Rust UI builds are hot-swapped by sub-zero after a human click, with auto-rollback on a crash within 30 s.
     * UI customization is agentized through the system category's `#ui` channel.
-24. **Agents are task-scoped** (`finish_task`) for now. 24/7 agents are deferred.
+24. ~~**Agents are task-scoped** (`finish_task`) for now. 24/7 agents are deferred.~~ Reversed by 45 and 80:
+    agents are persistent, and `finish_task` ends a task, not the agent.
 25. **Reasoning is streamed and never kept** (not persisted, not re-sent).
 26. **CLI follow and REPL modes end after 10 minutes of silence** (`--for` overrides). The owner asked for
     "predictable, simple".
-27. **Each task gets its own cargo target dir**, deleted when the task finishes. sccache is used if installed
+27. **Each task gets its own cargo target dir**, deleted when the task finishes (`finish_task`) or the agent goes
+    offline. sccache is used if installed
     (it isn't yet: `brew install sccache` is recommended).
 28. **`delegate` tool:** sub-tasks go to whichever subscription CLIs are installed (claude now), never for code search.
 29. **VCS GC** (`docs/VCS_GC_PLAN.md`): 30 days + last 50 entries per branch, chat is not a root, cruft TTL 24 h with
@@ -138,7 +140,7 @@ The owner was away while these were made. Each entry gives the decision and the 
     - merges premerge line edits and leave the rest as a pick between versions;
     - the agent proposes and the human sees (who, why), with code shown only on request;
     - working copies are the whole tree, cloned from a shared fingerprint cache.
-45. **Agents become persistent** (`docs/specs/agentic-ui.md`), replacing the task-scoped rule in 26 and step 2. An
+45. **Agents become persistent** (`docs/specs/agentic-ui.md`), replacing the task-scoped rule in 24 and step 2. An
     online-idle agent still releases its process after 10 idle minutes and resumes with `--resume`. One
     `@chordinator` per project.
 46. **Memory is fuzzy-first,** with no embeddings and no pre-scan. It is per project, plus a global tier.
@@ -271,3 +273,26 @@ The owner was away while these were made. Each entry gives the decision and the 
     (pasted paths). From text, `/agent off @x --confirm` stops a busy agent; the UI asks with a dialog instead.
 79. **`PostMessage` is a new request; `SendMessage` stays.** Posting answers the per-mention outcomes and the
     routing result. Old clients keep `SendMessage` (answers the message; same routing).
+
+### Persistent agents (C1 lifecycle, taken without the owner, 2026-12-17; docs/specs/agentic-ui.md Part 1)
+80. **`finish_task` ends a task, not the agent.** It posts "Task finished." with the summary and releases the
+    task's cargo target dir and sandbox `$TMPDIR`; the agent stays online-idle with its working copy, branch and
+    session, and the next message is a new task. `StopAgent` is now `AgentOff` with `confirm_busy`. A legacy
+    `Finished` agent counts as offline; `/agent on` re-creates its working copy from its branch.
+81. **An agent in error keeps its record but takes no turns.** Messages to it (and to an offline agent) are kept and
+    answered with a notice naming `/agent on @x`. It is not restored after a restart; `/agent on` retries. A provider
+    that is gone sends `/agent on` to error with "not available" instead of offline.
+82. **The online cap (`agents.max_online`, default 8, at least 1) is all-or-nothing and never touches a busy
+    agent.** Coming online (spawn or `/agent on`) turns off the least recently active idle agents, each with a
+    notice in its room; if busy agents alone fill the cap, it is refused and nothing changes. Lowering the setting
+    applies at once to idle agents only. The built-in `@chordinator` (matched by handle) is not counted, cannot be
+    turned off, and always comes back. Spawn, on and off are serialized by one lock; a turn that starts between the
+    busy check and the stop is cancelled like a confirmed off (a small window, logged as an open issue).
+83. **Last activity is a store column** (`agents.last_active_ms`, migration 3), written when a turn starts and when
+    an agent comes online. After an mlcd restart, the agents that were online (idle or busy) come back
+    most recently active first, up to the cap; the rest are stored offline. Chat agents' actors start again; Claude
+    Code processes start lazily on the first message (`--resume`).
+84. **"Resident" means the backend process is held.** A chat agent is resident while its actor runs; a Claude Code
+    agent while its `claude -p` process runs. After 10 idle minutes (`IDLE_RELEASE_MS`) that process stops, mlcd
+    asks sub-zero to end whatever it left (`ReleaseOwner`), and the agent stays online-idle; status shows it as
+    "online · process released".
