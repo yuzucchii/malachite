@@ -20,6 +20,9 @@ pub const MAX_LINES_PER_FILE: usize = 4000;
 
 /// Branch selector value meaning "all branches / daemon default".
 const ALL_BRANCHES: &str = "";
+/// Shown instead of a diff when the change is no longer available. Plain
+/// words only: no recovery command, nothing about storage (docs/VCS_GC_PLAN.md §0).
+pub const UNAVAILABLE_TEXT: &str = "This change is no longer available.";
 
 pub struct DiffWidget {
     store: Entity<AppStore>,
@@ -34,8 +37,9 @@ pub struct DiffWidget {
     diff_list: ListState,
     loading_log: bool,
     loading_diff: bool,
-    /// The selected changeset was garbage-collected (no longer in the VCS).
-    collected: bool,
+    /// The selected change is no longer available (released by automatic
+    /// storage upkeep after its history window).
+    unavailable: bool,
     error: Option<String>,
     /// Newest commit seen via events for the category (triggers a reload).
     seen_head: Option<ChangesetId>,
@@ -81,7 +85,7 @@ impl DiffWidget {
             diff_list: ListState::new(0, ListAlignment::Top, px(800.)),
             loading_log: false,
             loading_diff: false,
-            collected: false,
+            unavailable: false,
             error: None,
             seen_head: None,
             log_task: None,
@@ -251,9 +255,9 @@ impl DiffWidget {
         }
         self.selected = Some(id);
         self.loading_diff = true;
-        self.collected = false;
+        self.unavailable = false;
         cx.notify();
-        let task = self.store.update(cx, |s, cx| s.diff_or_collected(cat, id, cx));
+        let task = self.store.update(cx, |s, cx| s.diff_if_available(cat, id, cx));
         self.diff_task = Some(cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -264,7 +268,7 @@ impl DiffWidget {
                 match res {
                     Ok(Some(changes)) => this.set_rows(model::diff_rows(&changes, MAX_LINES_PER_FILE)),
                     Ok(None) => {
-                        this.collected = true;
+                        this.unavailable = true;
                         this.set_rows(Vec::new());
                     }
                     Err(e) => {
@@ -454,22 +458,8 @@ impl Render for DiffWidget {
             div().p(px(12.)).child(Spinner::new("diff-spin").label("Loading diff…")).into_any_element()
         } else if self.selected.is_none() {
             div().p(px(12.)).child(Label::faint("Select a changeset to see its diff.").small()).into_any_element()
-        } else if self.collected {
-            let id = self.selected.map(|s| s.to_string()).unwrap_or_default();
-            div()
-                .p(px(12.))
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(Label::new("Collected").small())
-                .child(
-                    Label::faint(format!(
-                        "This changeset is no longer in the project's history (garbage-collected). \
-                         Within 24 h of the collection it can be brought back with `mlc vcs gc <project> --recover {id}`."
-                    ))
-                    .small(),
-                )
-                .into_any_element()
+        } else if self.unavailable {
+            div().p(px(12.)).child(Label::faint(UNAVAILABLE_TEXT).small()).into_any_element()
         } else if self.rows.is_empty() {
             div().p(px(12.)).child(Label::faint("No file changes.").small()).into_any_element()
         } else {

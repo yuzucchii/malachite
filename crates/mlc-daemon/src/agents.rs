@@ -311,7 +311,7 @@ impl Core {
     async fn restore_one(self: &Arc<Self>, info: AgentInfo) -> Result<(), String> {
         let backend = self.backend(&info.spec.provider).ok_or_else(|| format!("provider {} is not available", info.spec.provider))?;
         let cat = self.cat_rt(info.category).map_err(|e| e.message)?;
-        let ws = cat.repo.workspace(&info.branch, &info.workdir).await.map_err(|e| e.to_string())?;
+        let ws = cat.repo.workspace(&info.branch, &info.workdir).await.map_err(|e| vcs_err(e).message)?;
         let info = self.start_actor(info, backend, ws);
         tracing::info!("restored agent {} ({:?})", info.spec.name, info.id);
         Ok(())

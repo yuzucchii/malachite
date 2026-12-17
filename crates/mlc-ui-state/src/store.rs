@@ -766,10 +766,10 @@ impl AppStore {
         self.request(Request::Diff { category, changeset }, cx, expect!(Response::Diff(d) => d), |_, _, _| {})
     }
 
-    /// Like [`Self::diff`], but a changeset the VCS no longer has (collected
-    /// by gc: chat is not a gc root) resolves to `Ok(None)` instead of an
-    /// error banner.
-    pub fn diff_or_collected(
+    /// Like [`Self::diff`], but a change that is no longer available (released
+    /// by automatic storage upkeep after its history window; chat does not keep
+    /// changes alive) resolves to `Ok(None)` instead of an error banner.
+    pub fn diff_if_available(
         &mut self,
         category: CategoryId,
         changeset: ChangesetId,

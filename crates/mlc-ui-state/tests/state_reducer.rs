@@ -620,16 +620,6 @@ mod subzero_slice {
         s.apply(&sz(SzEvent::Enforced { key: ProcKey { pid: 9, start_us: 1 }, owner: ProcOwner::Cli, action: EnforceAction::Deprioritize, reason: "cpu".into() }));
         assert_eq!(s.subzero.enforcements.len(), 1);
 
-        let cat = CategoryId::new();
-        let report = GcReport { cycle: 1, bytes_freed: 42, ..GcReport::default() };
-        s.apply(&Event::GcFinished { category: cat, report: report.clone() });
-        assert_eq!(s.gc_reports.get(&cat), Some(&report));
-        let rev = s.revision;
-        s.apply(&Event::GcFinished { category: cat, report: report.clone() });
-        assert_eq!(s.revision, rev, "same report: no change");
-        let report2 = GcReport { cycle: 2, ..report };
-        s.apply(&Event::GcFinished { category: cat, report: report2.clone() });
-        assert_eq!(s.gc_reports[&cat], report2, "keeps the last report");
     }
 
     #[test]

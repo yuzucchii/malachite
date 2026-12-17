@@ -272,7 +272,7 @@ sub-zero. Also:
 `status`, `login|logout <provider>`, `cat ls|new <name> <path>|rm`, `ch ls|new [--forum]`,
 `thread new`, `send <room> <text>`, `tail <room> [-f]`, `chat <room>` (interactive REPL with
 streamed output), `agent spawn|ls|stop`, `perm ls|allow|deny`, `policy check <cat> <cmd>`,
-`search`, `grep`, `map`, `vcs log|branches|diff|merge|export|gc|fsck`, and `mcp --agent <id>` (→
+`search`, `grep`, `map`, `vcs log|branches|diff|merge|export|undo|deleted|recover`, and `mcp --agent <id>` (→
 `mlc_claude_code::mcp::serve_stdio`). Rooms are addressed as `project/#channel`,
 `project/forum/<thread title or id>`, or by raw ids. `--json` prints machine-readable output.
 
@@ -358,11 +358,14 @@ Owner decisions are recorded in DECISIONS 17–30. The contract is `mlc_protocol
   is answer-only (DECISIONS 37). Code search always stays on mlc-index.
 * **Spawn reports:** macOS hides the environment of platform binaries from other processes, so spawners call
   `mlc_protocol::subzero::report_spawn` and mlcd forwards it as `SzRequest::Register` (DECISIONS 31).
-* **VCS GC (M4):** mlcd collects a category on its own when all of its agents are idle and the store has grown
-  by more than 50k objects, holds more than 64 segments, or was last collected 6 h ago. It publishes
-  `Event::GcFinished`. Manual commands: `mlc vcs gc <project> [--dry-run] [--aggressive]`,
-  `mlc vcs gc <project> --recover <id>` and `mlc vcs fsck <project>`. Chat is not a gc root: a commit card whose
-  changeset was collected shows "Collected" in the diff view.
+* **VCS GC (M4):** automatic and invisible (`docs/VCS_GC_PLAN.md` §0). mlcd collects a category when its agents
+  are idle, no commit, merge or checkout is in flight, and the store has grown by more than 50k objects, holds more
+  than 64 segments, or was last collected 6 h ago. Errors back off exponentially; a cycle that would hold up a
+  writer longer than `GATE_BUDGET` gives up and retries. There is no GC request, command or setting, and reports
+  only reach `tracing` logs. Recovery is porcelain: `mlc vcs undo <project> [branch]`, `mlc vcs deleted <project>`
+  and `mlc vcs recover <project> <branch>` (`VcsUndo`, `DeletedBranches`, `RecoverBranch`). Chat is not a root: an
+  old commit card whose change was released says "This change is no longer available." Diagnostics (`fsck`,
+  dry-run reports) live in the developer-only `mlc-vcs-dev` binary.
 
 ### System category (agentized UI)
 * mlcd creates the **"Malachite"** system category once. It has a `#ui` channel where you ask for widgets.

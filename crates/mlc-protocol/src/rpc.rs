@@ -88,12 +88,13 @@ pub enum Request {
     /// Write `branch` (default "main") to the category root's git repo as a git commit
     /// on `malachite/<branch>`. Answers [`Response::Exported`].
     ExportGit { category: CategoryId, branch: Option<String> },
-    /// Run one GC cycle. Answers [`Response::Gc`].
-    VcsGc { category: CategoryId, dry_run: bool, aggressive: bool },
-    /// Re-import an object (hex id) from `objects/cruft/` (24h window). Answers `Ok`.
-    VcsGcRecover { category: CategoryId, id: String },
-    /// Verify every reachable object. Answers [`Response::Fsck`].
-    VcsFsck { category: CategoryId },
+    /// Undo the last change on `branch` (default "main"). Answers [`Response::Undone`].
+    /// Storage upkeep is automatic and has no request (docs/VCS_GC_PLAN.md §0).
+    VcsUndo { category: CategoryId, branch: Option<String> },
+    /// Branches deleted recently enough to be recovered. Answers [`Response::DeletedBranches`].
+    DeletedBranches { category: CategoryId },
+    /// Recreate a deleted branch at its last change. Answers [`Response::BranchRecovered`].
+    RecoverBranch { category: CategoryId, name: String },
 
     // ── auth / models ──
     AuthStatus,
@@ -156,8 +157,10 @@ pub enum Response {
     AuthUrl { url: String },
     Models(Vec<ModelInfo>),
     Setting(Option<serde_json::Value>),
-    Gc(GcReport),
-    Fsck(FsckReport),
+    /// Answer to `VcsUndo`: the branch's head after the undo.
+    Undone { head: ChangesetInfo },
+    DeletedBranches(Vec<DeletedBranch>),
+    BranchRecovered(BranchInfo),
     Subzero(crate::subzero::SzResponse),
 }
 
@@ -185,8 +188,6 @@ pub enum Event {
     IndexUpdated { category: CategoryId, stats: IndexStats },
     AuthChanged(AuthStatus),
 
-    /// A GC cycle finished (manual or scheduled).
-    GcFinished { category: CategoryId, report: GcReport },
     /// Forwarded from sub-zero (process lifecycle, enforcement, budget, UI builds).
     Subzero(crate::subzero::SzEvent),
 
@@ -212,7 +213,6 @@ impl Event {
             Event::PermissionRequested(p) | Event::PermissionResolved(p) => p.category,
             Event::Committed { category, .. } => *category,
             Event::IndexUpdated { category, .. } => *category,
-            Event::GcFinished { category, .. } => *category,
             Event::AuthChanged(_) | Event::Subzero(_) | Event::Lagged { .. } => return None,
         })
     }
@@ -270,8 +270,16 @@ mod additive_tests {
         let r = ServerFrame::Response { id: 3, result: Ok(Response::Subzero(SzResponse::Ok)) };
         let j = serde_json::to_string(&r).unwrap();
         assert_eq!(serde_json::from_str::<ServerFrame>(&j).unwrap(), r);
-        let e = ServerFrame::Event { event: Event::GcFinished { category: CategoryId::new(), report: GcReport::default() } };
-        let j = serde_json::to_string(&e).unwrap();
-        assert_eq!(serde_json::from_str::<ServerFrame>(&j).unwrap(), e);
+        let r = ServerFrame::Response {
+            id: 4,
+            result: Ok(Response::DeletedBranches(vec![DeletedBranch {
+                name: "agent/x".into(),
+                deleted_ms: 1,
+                owner: None,
+                last_change: None,
+            }])),
+        };
+        let j = serde_json::to_string(&r).unwrap();
+        assert_eq!(serde_json::from_str::<ServerFrame>(&j).unwrap(), r);
     }
 }

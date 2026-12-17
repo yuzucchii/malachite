@@ -325,6 +325,8 @@ impl Refs {
             let b = g.as_ref().ok_or_else(|| VcsError::NoSuchBranch(name.to_string()))?;
             let old = b.head;
             let mut e = entry("delete", name, old, ChangesetId::NULL, "delete branch");
+            // Kept so `Repo::recover_branch` can restore the owner (replay ignores it).
+            e.owner = b.owner;
             self.append(&mut e)?;
             *g = None;
             old
@@ -360,6 +362,17 @@ impl Refs {
 
     /// Op log entries, newest first, optionally filtered by branch. `limit == 0` = all.
     pub(crate) fn entries(&self, branch: Option<&str>, limit: usize) -> Result<Vec<OpLogEntry>> {
+        self.read_entries(branch, limit, false)
+    }
+
+    /// Every entry, newest first, with each snapshot record shown once per
+    /// branch it covers (as [`Refs::entries`] shows it filtered by that
+    /// branch): one read of the log gives what every per-branch listing would.
+    pub(crate) fn entries_per_branch(&self) -> Result<Vec<OpLogEntry>> {
+        self.read_entries(None, 0, true)
+    }
+
+    fn read_entries(&self, branch: Option<&str>, limit: usize, expand: bool) -> Result<Vec<OpLogEntry>> {
         let data = match std::fs::read(&self.oplog_path) {
             Ok(d) => d,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -375,6 +388,15 @@ impl Refs {
                 // Shown per branch it covers (an undo boundary), or once unfiltered.
                 let Some(Line::Snapshot(s)) = parse_line(line) else { continue };
                 match branch {
+                    None if expand => {
+                        out.extend(s.branches.iter().map(|(b, st)| OpLogEntry {
+                            branch: b.clone(),
+                            new: st.head,
+                            owner: st.owner,
+                            ..e.clone()
+                        }));
+                        continue;
+                    }
                     None => e,
                     Some(b) => {
                         let Some(st) = s.branches.get(b) else { continue };
@@ -688,6 +710,12 @@ mod tests {
         seqs.sort_unstable();
         seqs.dedup();
         assert_eq!(seqs.len(), all.len());
+        // One unfiltered read gives every per-branch listing.
+        let per = r.entries_per_branch().unwrap();
+        for b in ["main", "agent", "gone"] {
+            let mine: Vec<OpLogEntry> = per.iter().filter(|e| e.branch == b).cloned().collect();
+            assert_eq!(mine, r.entries(Some(b), 0).unwrap(), "{b}");
+        }
         r.create("new", id(1), None, "").unwrap();
         let top = r.entries(None, 1).unwrap();
         assert_eq!(top[0].seq, 2 + 2 * 18 + 2 + 1); // 0-based: 40 entries, then "after"

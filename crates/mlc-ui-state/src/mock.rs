@@ -78,6 +78,8 @@ struct Db {
     /// Newest first per category.
     log: HashMap<CategoryId, Vec<ChangesetInfo>>,
     branches: HashMap<CategoryId, Vec<BranchInfo>>,
+    /// Deleted branches that can still be recovered, newest first.
+    deleted: HashMap<CategoryId, Vec<DeletedBranch>>,
     diffs: HashMap<ChangesetId, Vec<FileChange>>,
     index: HashMap<CategoryId, IndexStats>,
     sz: MockSz,
@@ -232,6 +234,7 @@ impl MockInner {
                 db.permissions.retain(|p| p.category != id);
                 db.log.remove(&id);
                 db.branches.remove(&id);
+                db.deleted.remove(&id);
                 self.emit(Event::CategoryDeleted { id });
                 Response::Ok
             }
@@ -430,6 +433,42 @@ impl MockInner {
                 let info = self.commit(db, category, &into, Author::Human, &format!("Merge {branch} into {into}"), files, None);
                 Response::Merged { head: info.id, conflicts: vec![] }
             }
+            Request::VcsUndo { category, branch } => {
+                let branch = branch.unwrap_or_else(|| "main".into());
+                let head = db
+                    .branches
+                    .get(&category)
+                    .and_then(|bs| bs.iter().find(|b| b.name == branch))
+                    .map(|b| b.head)
+                    .ok_or_else(|| rpc_err(ErrorCode::NotFound, format!("no such branch: {branch}")))?;
+                let log = db.log.get(&category).map(Vec::as_slice).unwrap_or_default();
+                let parent = log.iter().find(|c| c.id == head).and_then(|c| c.parents.first().copied());
+                let Some(parent) = parent.filter(|p| *p != ChangesetId::NULL) else {
+                    return Err(rpc_err(ErrorCode::Conflict, format!("nothing more to undo on {branch}")));
+                };
+                let info = log.iter().find(|c| c.id == parent).cloned().ok_or_else(|| {
+                    rpc_err(ErrorCode::NotFound, "this change is no longer available")
+                })?;
+                if let Some(b) = db.branches.get_mut(&category).and_then(|bs| bs.iter_mut().find(|b| b.name == branch)) {
+                    b.head = parent;
+                }
+                Response::Undone { head: info }
+            }
+            Request::DeletedBranches { category } => Response::DeletedBranches(db.deleted.get(&category).cloned().unwrap_or_default()),
+            Request::RecoverBranch { category, name } => {
+                let name = name.trim().to_string();
+                if db.branches.get(&category).is_some_and(|bs| bs.iter().any(|b| b.name == name)) {
+                    return Err(rpc_err(ErrorCode::Conflict, format!("branch already exists: {name}")));
+                }
+                let deleted = db.deleted.entry(category).or_default();
+                let Some(pos) = deleted.iter().position(|d| d.name == name) else {
+                    return Err(rpc_err(ErrorCode::NotFound, format!("{name} can no longer be recovered")));
+                };
+                let d = deleted.remove(pos);
+                let info = BranchInfo { name, head: d.last_change.map(|c| c.id).unwrap_or(ChangesetId::NULL), owner: d.owner };
+                db.branches.entry(category).or_default().push(info.clone());
+                Response::BranchRecovered(info)
+            }
             Request::ExportGit { branch, .. } => {
                 let branch = branch.unwrap_or_else(|| "main".into());
                 Response::Exported { sha: "0".repeat(40), git_ref: format!("refs/heads/malachite/{branch}") }
@@ -485,10 +524,7 @@ impl MockInner {
                 Response::Ok
             }
             Request::Shutdown => Response::Ok,
-            // ── VCS GC / sub-zero (mock: inert) ──
-            Request::VcsGc { dry_run, .. } => Response::Gc(GcReport { dry_run, ..GcReport::default() }),
-            Request::VcsGcRecover { .. } => Response::Ok,
-            Request::VcsFsck { .. } => Response::Fsck(FsckReport::default()),
+            // ── sub-zero ──
             Request::Subzero { request } => Response::Subzero(self.handle_subzero(db, request)?),
         })
     }

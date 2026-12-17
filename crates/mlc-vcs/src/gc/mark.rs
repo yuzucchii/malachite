@@ -78,6 +78,7 @@ pub(crate) struct Root {
 
 /// What a mark found.
 pub(crate) struct MarkOutcome {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) bits: MarkBits,
     /// Distinct snapshot objects reached (= set bits).
     pub(crate) marked: u64,
@@ -248,6 +249,13 @@ impl<'a> Marker<'a> {
     /// snapshot. Only such a mark may seed a later cycle.
     pub(crate) fn closed_in_snapshot(&self) -> bool {
         !self.ctx.outside_from_old.load(Ordering::Relaxed) && self.ctx.problems.lock().is_empty()
+    }
+
+    /// How many reached objects could not be traced so far, and the one with
+    /// the smallest id (cheap: the finalize checks it under the gate).
+    pub(crate) fn problems(&self) -> (usize, Option<(ObjectId, String)>) {
+        let p = self.ctx.problems.lock();
+        (p.len(), p.iter().min_by_key(|p| p.0).cloned())
     }
 
     /// Are all `targets` reachable from `starts` along changeset → parent

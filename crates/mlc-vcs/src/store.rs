@@ -522,7 +522,9 @@ impl ObjectStore {
     #[inline(never)]
     fn log_hit(&self, id: &ObjectId) -> bool {
         let _gate = self.gc.gate_shared();
-        if !self.index.contains_key(id) {
+        // The condemned filter first: its ids leave the index only after the
+        // gate is released (see `gc::barrier`).
+        if self.gc.is_condemned(id) || !self.index.contains_key(id) {
             return false;
         }
         self.gc.push(*id);
@@ -878,7 +880,6 @@ impl ObjectStore {
     }
 
     /// Watermarks recorded so far (persisted).
-    #[cfg(test)]
     pub(crate) fn generation(&self) -> u64 {
         self.generations.lock().generation
     }
@@ -982,8 +983,9 @@ impl ObjectStore {
         }
     }
 
-    /// Remove a condemned `id` if it is still at `at`. The caller holds the
-    /// exclusive `gc_gate` (finalize). True if removed.
+    /// Remove a condemned `id` if it is still at `at` (a writer that found
+    /// it in the condemned filter may have stored a fresh copy meanwhile).
+    /// Called after the finalize installed the condemned filter. True if removed.
     pub(crate) fn remove_condemned(&self, id: &ObjectId, at: &Loc) -> bool {
         self.index.remove_if(id, |_, l| l == at).is_some()
     }

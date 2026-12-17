@@ -22,6 +22,7 @@ cargo run -p mlc-ui-app --bin malachite-ui         # the GUI itself, unsupervise
 cargo run -p mlc-ui-app --bin malachite -- --mock  # desktop app on in-memory mock data
 cargo run -p mlc-daemon --bin mlcd      # daemon by hand (socket: ~/Library/Application Support/malachite/mlcd.sock)
 cargo clippy --workspace --all-targets
+cargo run -p mlc-vcs --bin mlc-vcs-dev -- fsck <repo-dir>  # dev-only storage diagnostics (stop mlcd first); never in `mlc`
 ```
 * Tests must set `MLC_HOME` to a temp dir; never touch the real data dir.
 * Sub-zero has an in-process test mode (`MLC_SUBZERO=inproc`), honoured only when `MLC_HOME` is set. Every

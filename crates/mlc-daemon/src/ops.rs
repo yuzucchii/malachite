@@ -19,7 +19,7 @@ pub(crate) async fn open_category_rt(core: &Arc<Core>, id: CategoryId, root: &Pa
         let repo = Repo::init_or_open(&vcs_dir).map_err(vcs_err)?;
         if let Some(msg) = import {
             repo.import_dir(&root, MAIN_BRANCH, Author::System, &msg)
-                .map_err(|e| RpcError::bad_request(format!("cannot import {}: {e}", root.display())))?;
+                .map_err(|e| RpcError::bad_request(format!("cannot import {}: {}", root.display(), vcs_err(e).message)))?;
         }
         if !repo.has_branch(MAIN_BRANCH) {
             repo.create_empty_branch(MAIN_BRANCH, None).map_err(vcs_err)?;
@@ -231,4 +231,66 @@ fn expand_tilde(p: PathBuf) -> PathBuf {
         return PathBuf::from(home).join(rest);
     }
     p
+}
+
+// ───────────────────────────── undo ─────────────────────────────
+
+/// `VcsUndo`: move `branch` back to before its last change and return the new head.
+///
+/// If a live agent works on `branch`, its working copy must follow the new
+/// head. That is only safe while the agent is idle and its working copy is
+/// clean: a dirty copy committed later would be merged with the undone head
+/// and bring the undone change back. So the undo is refused otherwise, and the
+/// working copy is moved to the new head right after.
+pub(crate) async fn undo(core: &Arc<Core>, category: CategoryId, branch: &str) -> RpcResult<ChangesetInfo> {
+    let rt = core.cat_rt(category)?;
+    let agent = core
+        .agents
+        .read()
+        .values()
+        .find(|a| !a.ws.is_closed() && a.ws.branch() == branch && a.handle.info().category == category)
+        .cloned();
+    if let Some(a) = &agent {
+        let info = a.handle.info();
+        if matches!(info.state, AgentState::Thinking | AgentState::RunningTool { .. } | AgentState::AwaitingPermission { .. }) {
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                format!("{} is working on {branch} right now; undo once it is idle, or stop it first", info.spec.name),
+            ));
+        }
+        if !a.ws.status().await.map_err(vcs_err)?.is_empty() {
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                format!("{} has uncommitted changes on {branch}; undo once they are committed, or stop the agent first", info.spec.name),
+            ));
+        }
+    }
+    let b = branch.to_string();
+    let repo = rt.repo.clone();
+    let head = blocking(move || {
+        let head = repo.undo(&b).map_err(vcs_err)?;
+        if head == ChangesetId::NULL {
+            // Back to the branch's empty start: there is no changeset to describe.
+            return Ok(ChangesetInfo {
+                id: ChangesetId::NULL,
+                parents: vec![],
+                author: Author::System,
+                branch: b,
+                message: String::new(),
+                created_ms: now_ms(),
+                files_changed: 0,
+            });
+        }
+        repo.changeset(&head).map_err(vcs_err)
+    })
+    .await?;
+    if let Some(a) = agent {
+        // A status call makes the (clean) working copy follow the moved head.
+        if let Err(e) = a.ws.status().await {
+            tracing::warn!("working copy of {branch} after undo: {e}");
+        }
+        core.touch_agent_index(a.handle.id());
+    }
+    tracing::info!("undid the last change on {branch} in category {category}; head is now {}", head.id.short());
+    Ok(head)
 }

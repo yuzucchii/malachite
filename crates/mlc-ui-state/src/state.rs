@@ -157,15 +157,13 @@ pub struct StoreState {
     pub last_error: Option<String>,
     /// sub-zero slice: supervised processes, budget, daemons, UI builds.
     pub subzero: SubzeroState,
-    /// Last VCS GC report per category (`Event::GcFinished`).
-    pub gc_reports: HashMap<CategoryId, GcReport>,
     /// Bumped on every mutation; cheap change detection for views.
     pub revision: u64,
     /// The `revision` of the last change to the navigation metadata:
     /// connection, error, categories, channels, threads, agents, permissions,
     /// auth, models, unread counts, selection and [`RoomMeta`]. Message
-    /// content (see [`RoomHistory::revision`]), commits, index stats, GC
-    /// reports and the sub-zero slice ([`SubzeroState::revision`]) do not
+    /// content (see [`RoomHistory::revision`]), commits, index stats and
+    /// the sub-zero slice ([`SubzeroState::revision`]) do not
     /// bump it, so the sidebar & co. skip streaming deltas.
     pub meta_revision: u64,
 }
@@ -436,7 +434,6 @@ impl StoreState {
         self.permissions.retain(|_, p| p.category != id);
         self.commits.remove(&id);
         self.index_stats.remove(&id);
-        self.gc_reports.remove(&id);
         self.rooms.retain(|_, h| h.messages.first().is_none_or(|m| m.category != id));
         if self.selected_category == Some(id) {
             self.selected_category = self.categories.first().map(|c| c.id);
@@ -731,12 +728,6 @@ impl StoreState {
                     None => self.auth.push(s.clone()),
                 }
                 self.touch_meta();
-            }
-            Event::GcFinished { category, report } => {
-                if self.gc_reports.get(category) != Some(report) {
-                    self.gc_reports.insert(*category, report.clone());
-                    self.touch();
-                }
             }
             Event::Subzero(ev) => {
                 let mut followup = Followup::None;

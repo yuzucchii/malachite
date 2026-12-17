@@ -115,7 +115,7 @@ fn concurrent_commits_and_dry_runs_keep_history_intact() {
         let repo = repo.clone();
         s.spawn(move || {
             for _ in 0..15 {
-                let r = repo.gc(&GcOptions::dry_run()).unwrap();
+                let r = repo.gc(&GcOptions { yield_to_porcelain: false, ..GcOptions::dry_run() }).unwrap();
                 assert_eq!(r.missing, 0);
                 assert!(r.condemned <= 8);
             }

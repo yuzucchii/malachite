@@ -15,7 +15,13 @@
 //! * [`gc`]: snapshot + parallel mark, write barrier and generations,
 //!   [`Repo::fsck`], [`Repo::gc`] (dry run by default; a sweep repacks,
 //!   moves retired segments to `objects/cruft/` and expires them, see
-//!   `docs/VCS_GC_PLAN.md`), [`Repo::gc_recover`] and [`Repo::pin`].
+//!   `docs/VCS_GC_PLAN.md`), [`Repo::gc_recover`] and [`Repo::pin`]. GC is
+//!   plumbing: only the daemon and the developer tool `mlc-vcs-dev` call it,
+//!   and it never blocks porcelain (writers wait at most [`gc::GATE_BUDGET`],
+//!   [`Repo::porcelain_busy`]).
+//! * Recovery by intent (porcelain): [`Repo::undo`], [`Repo::deleted_branches`],
+//!   [`Repo::recover_branch`]; a change released by GC is
+//!   [`VcsError::NoLongerAvailable`].
 //!
 //! All [`Repo`] methods are blocking; use `spawn_blocking` from async code.
 

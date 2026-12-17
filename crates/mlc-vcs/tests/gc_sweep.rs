@@ -218,6 +218,8 @@ async fn sweeps_looping_while_actors_and_writers_commit() {
                     aggressive: i.is_multiple_of(2),
                     cruft_ttl: Duration::ZERO,
                     oplog_retention: retention,
+                    // Racing the writers is the point (they keep it busy).
+                    yield_to_porcelain: false,
                     ..GcOptions::sweep()
                 };
                 let r = repo.gc(&opts).unwrap_or_else(|e| panic!("cycle {i}: {e}"));
