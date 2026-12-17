@@ -13,6 +13,7 @@
 //! ├── daemons/<name>.bash    user-editable daemon scripts; daemons/enabled/<name> = enabled
 //! ├── ui/builds/<id>/        versioned UI binaries (+ `current`, `previous` symlinks)
 //! ├── ui/widgets/            live KDL widgets (materialized `main` of the system category)
+//! ├── memory/                weights.toml, aliases.toml (hand-edited), aliases.proposed.toml
 //! └── categories/<category-id>/
 //!     ├── vcs/               object store, op log, branches
 //!     ├── index/             code index snapshot
@@ -78,3 +79,9 @@ pub fn launch_agent_plist() -> PathBuf {
         .join("Library/LaunchAgents")
         .join(format!("{}.plist", crate::subzero::LAUNCHD_LABEL))
 }
+
+// ── memory (additive) ──
+
+/// Hand-edited memory config: `weights.toml` (ranking), `aliases.toml` (query
+/// term → alternate terms), and `aliases.proposed.toml` (written on request).
+pub fn memory_dir() -> PathBuf { data_dir().join("memory") }

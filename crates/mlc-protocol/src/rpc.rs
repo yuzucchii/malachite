@@ -14,6 +14,7 @@
 //! answers `Setting(None)`, which makes it a cheap liveness probe.
 
 use crate::ids::*;
+use crate::memory::*;
 use crate::model::*;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -119,6 +120,26 @@ pub enum Request {
     GetSetting { key: String },
     SetSetting { key: String, value: serde_json::Value },
     Shutdown,
+
+    // ── memory (docs/specs/memory-retrieval.md; additive) ──
+    /// Fuzzy search over the searchable tier of `category` (if any) plus the
+    /// global tier. One result group per query; at most `limit` (0 = 10, max 10)
+    /// hits each. `current` is the record the caller works from (graph
+    /// proximity and ancestry rank higher). Answers [`Response::MemoryResults`].
+    MemorySearch { category: Option<CategoryId>, queries: Vec<String>, limit: u32, current: Option<MemoryId> },
+    /// The full record. Answers [`Response::MemoryRecord`].
+    MemoryGet { id: MemoryId },
+    /// Write a record as the human (no review needed). Answers [`Response::MemoryRecord`].
+    MemoryWrite { record: NewMemory },
+    /// Accept an agent-written record (clears `needs_review`). Answers [`Response::MemoryRecord`].
+    MemoryReview { id: MemoryId },
+    /// Propose alias-map entries from decision titles and change messages of
+    /// `category` (or every project). Writes `memory/aliases.proposed.toml`
+    /// for the user to merge; never touches `aliases.toml`. Answers
+    /// [`Response::MemoryAliasProposal`].
+    MemorySeedAliases { category: Option<CategoryId> },
+    /// Records an agent's current session has already received. Answers [`Response::MemoryIds`].
+    MemorySeen { agent: AgentId },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -162,6 +183,13 @@ pub enum Response {
     DeletedBranches(Vec<DeletedBranch>),
     BranchRecovered(BranchInfo),
     Subzero(crate::subzero::SzResponse),
+
+    // ── memory (additive) ──
+    MemoryResults(MemorySearchResult),
+    MemoryRecord(MemoryRecord),
+    /// `path` of the written proposal and how many entries it proposes.
+    MemoryAliasProposal { path: PathBuf, entries: u32 },
+    MemoryIds(Vec<MemoryId>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

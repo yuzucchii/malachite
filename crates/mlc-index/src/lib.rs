@@ -10,6 +10,7 @@
 //! ```
 
 mod extract;
+pub mod fuzzy;
 mod grep;
 mod index;
 mod lang;
@@ -18,6 +19,7 @@ mod search;
 mod watch;
 
 pub use extract::{Symbol, extract_symbols};
+pub use fuzzy::{FuzzyMatcher, FuzzyQuery};
 pub use grep::GrepOptions;
 pub use index::{CodeIndex, RefreshReport, SNAPSHOT_FILE};
 pub use lang::Lang;

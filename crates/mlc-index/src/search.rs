@@ -1,12 +1,13 @@
 //! Fuzzy symbol and file search (nucleo-matcher) with ranking boosts.
 
 use mlc_protocol::{SymbolHit, SymbolKind};
-use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
+use nucleo_matcher::pattern::Pattern;
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::extract::Symbol;
+use crate::fuzzy;
 use crate::index::{CodeIndex, FileEntry, to_hit};
 
 /// A fuzzy file-path match.
@@ -58,7 +59,7 @@ impl Query {
         }
         let qualified = q.contains("::") || (q.contains('.') && !q.starts_with('.'));
         let norm = if qualified { q.replace("::", ".").replace('.', "::") } else { q.to_string() };
-        let pattern = Pattern::new(&norm, CaseMatching::Smart, Normalization::Smart, AtomKind::Fuzzy);
+        let pattern = fuzzy::parse(&norm);
         if pattern.atoms.is_empty() {
             return None;
         }
@@ -126,12 +127,6 @@ fn contains_ci(hay: &str, needle_lower: &str) -> bool {
     hay.to_ascii_lowercase().contains(needle_lower)
 }
 
-fn matcher_config() -> Config {
-    let mut cfg = Config::DEFAULT;
-    cfg.prefer_prefix = true;
-    cfg
-}
-
 impl CodeIndex {
     /// Fuzzy search over symbol names (and `scope::name` when the query contains `::`
     /// or `.`), boosted for exact/prefix matches and definition kinds. Best first.
@@ -144,7 +139,7 @@ impl CodeIndex {
             .par_iter()
             .enumerate()
             .fold(
-                || (Matcher::new(matcher_config()), Vec::new(), String::new(), Vec::new()),
+                || (Matcher::new(fuzzy::symbol_config()), Vec::new(), String::new(), Vec::new()),
                 |(mut m, mut buf, mut qb, mut out), (fi, f)| {
                     for (si, s) in f.symbols.iter().enumerate() {
                         if let Some(score) = q.score(&mut m, &mut buf, &mut qb, &f.path, s) {
@@ -186,7 +181,7 @@ impl CodeIndex {
             return Vec::new();
         }
         let limit = if limit == 0 { 50 } else { limit };
-        let pattern = Pattern::new(query, CaseMatching::Smart, Normalization::Smart, AtomKind::Fuzzy);
+        let pattern = fuzzy::parse(query);
         let data = self.data();
         let lower = query.to_lowercase();
         let mut hits: Vec<(u32, usize)> = data
