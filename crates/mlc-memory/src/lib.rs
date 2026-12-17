@@ -103,12 +103,23 @@ pub fn check_write(mut n: NewMemory) -> Result<NewMemory, String> {
         return Err(format!("at most {MAX_PATHS} pinned paths"));
     }
     n.paths = paths;
-    n.derived_from.dedup();
-    n.depends_on.dedup();
+    n.derived_from = unique(&n.derived_from);
+    n.depends_on = unique(&n.depends_on);
     if n.derived_from.len() + n.depends_on.len() > MAX_LINKS {
         return Err(format!("at most {MAX_LINKS} links"));
     }
     Ok(n)
+}
+
+/// `ids` without repeats, first occurrence kept (the store keeps one row per link).
+fn unique(ids: &[mlc_protocol::MemoryId]) -> Vec<mlc_protocol::MemoryId> {
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if !out.contains(id) {
+            out.push(*id);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -136,5 +147,15 @@ mod tests {
         assert!(check_write(unindexed(vec![])).unwrap_err().contains("messages"), "unindexed = message references");
         assert_eq!(check_write(unindexed(vec![m, m])).unwrap().messages, [m]);
         assert!(check_write(NewMemory { body: long, ..unindexed(vec![m]) }).is_err(), "no transcript copies");
+    }
+
+    #[test]
+    fn check_write_dedupes_links_anywhere_in_the_list() {
+        let (a, b) = (mlc_protocol::MemoryId::new(), mlc_protocol::MemoryId::new());
+        let n = check_write(NewMemory { title: "t".into(), derived_from: vec![a, b, a], depends_on: vec![b, a, b], ..Default::default() })
+            .unwrap();
+        assert_eq!((n.derived_from, n.depends_on), (vec![a, b], vec![b, a]));
+        let many: Vec<_> = std::iter::repeat_n(a, MAX_LINKS + 5).collect();
+        assert!(check_write(NewMemory { title: "t".into(), derived_from: many, ..Default::default() }).is_ok(), "repeats do not count");
     }
 }

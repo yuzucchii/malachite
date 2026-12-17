@@ -179,7 +179,7 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
                 "derived_from": {"type": "array", "items": {"type": "string"}, "description": "Ids of records this one refines or replaces."},
                 "depends_on": {"type": "array", "items": {"type": "string"}, "description": "Ids of records this one relies on."},
                 "messages": {"type": "array", "items": {"type": "string"}, "maxItems": 64, "description": "Ids (msg_…) of messages in this project's rooms the record points at. Required for tier unindexed."},
-                "scope": {"type": "string", "enum": ["project", "global"], "description": "global = useful across projects. Default project."},
+                "scope": {"type": "string", "enum": ["project", "global"], "description": "global = useful across projects: other projects see it once a human accepted it. A global record pins no paths and links only to global records. Default project."},
                 "tier": {"type": "string", "enum": ["searchable", "unindexed"], "description": "Default searchable."}
             }), &["title"])),
     ];
@@ -1006,7 +1006,9 @@ pub fn render_memory_results(r: &mlc_protocol::MemorySearchResult, now: u64) -> 
         }
         if !g.already_seen.is_empty() {
             let ids: Vec<String> = g.already_seen.iter().map(|i| format!("{i:?}")).collect();
-            out.push_str(&format!("already sent this session: {}\n", ids.join(", ")));
+            out.push_str(&format!("already sent this session: {}", ids.join(", ")));
+            if g.already_seen_omitted > 0 { out.push_str(&format!(" (and {} more)", g.already_seen_omitted)); }
+            out.push('\n');
         }
         if let Some(h) = &g.hint { out.push_str(&format!("{h}\n")); }
         if g.hits.is_empty() && g.already_seen.is_empty() && g.hint.is_none() { out.push_str("no matches\n"); }

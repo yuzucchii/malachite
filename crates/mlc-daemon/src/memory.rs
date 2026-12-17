@@ -5,50 +5,73 @@
 //!
 //! Every search loads the scope's rows and matches them at call time; nothing
 //! is indexed or cached between calls. Pin versions are looked up (one tree
-//! read per project per call) only for the hits returned.
+//! read per project per call) only for the hits returned and the matches the
+//! session already received.
 
 use crate::core::{AgentRt, Core, RpcResult, blocking, vcs_err};
 use mlc_agent::AgentCtx;
 use mlc_memory::{Config, MemorySource, PinResolver, PinState, SearchRequest, Session, SourceError};
 use mlc_protocol::*;
+use crate::core::CatRt;
 use mlc_vcs::{FlatTree, MAIN_BRANCH};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
-/// What one live agent session has received. Dropped when the session ends
-/// (the agent's runtime goes away or is replaced by a new one).
+/// What one live agent session has received.
+#[derive(Default)]
 struct AgentSession {
-    rt: Weak<AgentRt>,
     session: Session,
     /// The record the agent last fetched or wrote: the default "current" node.
     current: Option<MemoryId>,
 }
 
+/// One agent's session, held for the whole of each search so that parallel
+/// calls by the same agent (Claude Code makes parallel tool calls) take
+/// turns instead of all starting from the same "already sent" set. Dropped
+/// when the session ends (the agent's runtime goes away or is replaced).
+struct Slot {
+    rt: Weak<AgentRt>,
+    state: Arc<tokio::sync::Mutex<AgentSession>>,
+}
+
 /// Per-agent-session memory state, kept in mlcd memory only.
 #[derive(Default)]
 pub(crate) struct MemoryState {
-    sessions: Mutex<HashMap<AgentId, AgentSession>>,
+    sessions: Mutex<HashMap<AgentId, Slot>>,
 }
 
 impl MemoryState {
-    /// Run `f` on `agent`'s live session (created on first use). `None` when
-    /// the agent is not running: nothing is remembered then.
-    fn with_session<T>(&self, core: &Core, agent: AgentId, f: impl FnOnce(&mut AgentSession) -> T) -> Option<T> {
+    /// `agent`'s live session (created on first use). `None` when the agent
+    /// is not running: nothing is remembered then.
+    fn slot(&self, core: &Core, agent: AgentId) -> Option<Arc<tokio::sync::Mutex<AgentSession>>> {
         let rt = core.agent_rt(agent)?;
         let mut map = self.sessions.lock();
         map.retain(|_, s| s.rt.strong_count() > 0);
-        let s = map.entry(agent).or_insert_with(|| AgentSession { rt: Arc::downgrade(&rt), session: Session::default(), current: None });
+        let fresh = || Slot { rt: Arc::downgrade(&rt), state: Default::default() };
+        let s = map.entry(agent).or_insert_with(fresh);
         if !Weak::ptr_eq(&s.rt, &Arc::downgrade(&rt)) {
-            *s = AgentSession { rt: Arc::downgrade(&rt), session: Session::default(), current: None };
+            *s = fresh();
         }
-        Some(f(s))
+        Some(s.state.clone())
+    }
+
+    /// Note that `agent` received record `id` in full (it wrote or fetched it).
+    async fn note(&self, core: &Core, agent: AgentId, id: MemoryId) {
+        if let Some(slot) = self.slot(core, agent) {
+            let mut s = slot.lock().await;
+            s.current = Some(id);
+            s.session.note(id);
+        }
     }
 
     /// Records `agent`'s current session has received, in order.
-    pub(crate) fn seen(&self, core: &Core, agent: AgentId) -> Vec<MemoryId> {
-        self.with_session(core, agent, |s| s.session.seen().to_vec()).unwrap_or_default()
+    pub(crate) async fn seen(&self, core: &Core, agent: AgentId) -> Vec<MemoryId> {
+        match self.slot(core, agent) {
+            Some(slot) => slot.lock().await.session.seen().to_vec(),
+            None => Vec::new(),
+        }
     }
 }
 
@@ -58,34 +81,77 @@ fn internal(e: impl std::fmt::Display) -> RpcError { RpcError::internal(e) }
 
 // ───────────────────────────── seams ──────────────────────────────
 
-/// Records straight from the store, loaded when the search asks.
-struct StoreSource(mlc_store::Store);
+/// Records straight from the store, loaded when the search asks: every tier
+/// (unindexed records take part in the links, never in matching), minus
+/// what this scope may not see ([`visible_in`]).
+struct StoreSource(Arc<Core>);
 
 impl MemorySource for StoreSource {
     fn load(&self, category: Option<CategoryId>) -> Result<Vec<MemoryRecord>, SourceError> {
-        Ok(self.0.memory_scope(category, Some(MemoryTier::Searchable))?)
+        let mut recs = self.0.store.memory_scope(category, None)?;
+        let mut origins = HashMap::new();
+        recs.retain(|r| visible_in(&self.0, r, category, &mut origins));
+        Ok(recs)
+    }
+}
+
+/// The project an agent-written record came from: its session room's.
+fn origin(core: &Core, r: &MemoryRecord, cache: &mut HashMap<Room, Option<CategoryId>>) -> Option<CategoryId> {
+    let room = r.session?;
+    *cache.entry(room).or_insert_with(|| core.room_category(room).ok())
+}
+
+/// May a reader in `scope` (`None` = the global tier only) see `r`? Project
+/// records are scoped by the store. A global record an agent wrote is
+/// unreviewed text from one project: until a person accepts it, only that
+/// project (and the global-only view people use) sees it. Otherwise one
+/// project's agent could put words in front of every other project's agents.
+fn visible_in(core: &Core, r: &MemoryRecord, scope: Option<CategoryId>, cache: &mut HashMap<Room, Option<CategoryId>>) -> bool {
+    if r.category.is_some() || !r.needs_review {
+        return true;
+    }
+    match scope {
+        None => true,
+        Some(c) => origin(core, r, cache) == Some(c),
     }
 }
 
 /// Current version of a pinned path: its content version on the project's
-/// `main`, for every reader (agents and people see the same staleness). The
-/// tree is read lazily, once per project per call, and only for the pins of
-/// hits being returned.
+/// `main`, for every reader (agents and people see the same staleness). A
+/// record written on a change that is not on `main` yet (an agent's unmerged
+/// work) pins newer versions than `main`'s, so it is not stale. `main`'s head
+/// and tree are read lazily, once per project per call, and only for hits.
 struct VcsPins {
     core: Arc<Core>,
+    mains: Mutex<HashMap<CategoryId, Option<MainHead>>>,
     trees: Mutex<HashMap<CategoryId, Option<Arc<FlatTree>>>>,
 }
 
-impl VcsPins {
-    fn new(core: Arc<Core>) -> Self { VcsPins { core, trees: Mutex::new(HashMap::new()) } }
+/// A project's repository and the head of its `main`.
+type MainHead = (Arc<CatRt>, ChangesetId);
 
-    fn tree(&self, cat: CategoryId) -> Option<Arc<FlatTree>> {
-        self.trees
+impl VcsPins {
+    fn new(core: Arc<Core>) -> Self { VcsPins { core, mains: Default::default(), trees: Default::default() } }
+
+    fn main(&self, cat: CategoryId) -> Option<MainHead> {
+        self.mains
             .lock()
             .entry(cat)
             .or_insert_with(|| {
                 let rt = self.core.cat_rt(cat).ok()?;
                 let head = rt.repo.head(MAIN_BRANCH).ok()?;
+                Some((rt, head))
+            })
+            .clone()
+    }
+
+    fn tree(&self, cat: CategoryId) -> Option<Arc<FlatTree>> {
+        let main = self.main(cat);
+        self.trees
+            .lock()
+            .entry(cat)
+            .or_insert_with(|| {
+                let (rt, head) = main?;
                 rt.repo.flat_tree(&head).ok().map(Arc::new)
             })
             .clone()
@@ -99,6 +165,12 @@ impl PinResolver for VcsPins {
             None => PinState::Unknown,
             Some(t) => t.get(path).map_or(PinState::Missing, |m| PinState::Current(m.hash.to_hex())),
         }
+    }
+
+    fn includes(&self, category: Option<CategoryId>, change: ChangesetId) -> bool {
+        let Some((rt, head)) = category.and_then(|c| self.main(c)) else { return true };
+        // A change the history no longer knows is compared like any other.
+        rt.repo.is_ancestor(&change, &head).unwrap_or(true)
     }
 }
 
@@ -122,30 +194,28 @@ async fn search(
     if let Some(c) = category {
         core.category(c)?;
     }
-    let (mut session, current) = match agent {
-        Some(ctx) => core
-            .memory
-            .with_session(core, ctx.agent, |s| (Some(s.session.clone()), current.or(s.current)))
-            .unwrap_or((None, current)),
-        None => (Some(Session::default()), current),
+    // An agent's session is held for the whole search: its parallel calls
+    // take turns, each seeing what the previous one sent.
+    let mut held = match agent.and_then(|ctx| core.memory.slot(core, ctx.agent)) {
+        Some(slot) => Some(slot.lock_owned().await),
+        None => None,
     };
+    let person = agent.is_none();
     let c = core.clone();
-    let (result, session) = blocking(move || {
+    blocking(move || {
         let cfg = Config::load(&memory_dir(&c));
         let pins = VcsPins::new(c.clone());
+        let current = current.or(held.as_ref().and_then(|s| s.current));
         let req = SearchRequest { category, queries, limit: limit as usize, current };
-        let r = mlc_memory::search(&cfg, &StoreSource(c.store.clone()), &pins, &req, session.as_mut()).map_err(internal)?;
-        Ok((r, session))
+        let mut one_call = Session::default();
+        let session = match held.as_mut() {
+            Some(s) => Some(&mut s.session),
+            None if person => Some(&mut one_call),
+            None => None,
+        };
+        mlc_memory::search(&cfg, &StoreSource(c.clone()), &pins, &req, session).map_err(internal)
     })
-    .await?;
-    if let (Some(ctx), Some(done)) = (agent, session) {
-        core.memory.with_session(core, ctx.agent, |s| {
-            for id in done.seen() {
-                s.session.note(*id);
-            }
-        });
-    }
-    Ok(result)
+    .await
 }
 
 pub(crate) async fn agent_search(
@@ -158,16 +228,14 @@ pub(crate) async fn agent_search(
     search(core, Some(ctx.category), queries, limit, current, Some(ctx)).await
 }
 
-/// A record `ctx`'s agent may read: its own project's or the global tier's.
+/// A record `ctx`'s agent may read: its own project's or the global tier's
+/// (another project's unreviewed global records excepted, see [`visible_in`]).
 pub(crate) async fn agent_get(core: &Arc<Core>, ctx: &AgentCtx, id: MemoryId) -> RpcResult<MemoryRecord> {
     let r = get(core, id).await?;
-    if r.category.is_some_and(|c| c != ctx.category) {
+    if r.category.is_some_and(|c| c != ctx.category) || !visible_in(core, &r, Some(ctx.category), &mut HashMap::new()) {
         return Err(RpcError::not_found(format!("memory record {id:?}")));
     }
-    core.memory.with_session(core, ctx.agent, |s| {
-        s.current = Some(id);
-        s.session.note(id);
-    });
+    core.memory.note(core, ctx.agent, id).await;
     Ok(r)
 }
 
@@ -216,12 +284,18 @@ fn pin_paths(core: &Core, cat: CategoryId, branch: &str, paths: &[String]) -> Rp
     Ok((Some(head), pins))
 }
 
-/// Links must point at records the writer can see (its project or the global tier).
+/// Links must point at records every reader of the new record can see: a
+/// project record's at its project's or global ones, a global record's at
+/// global ones only (else other projects would get this project's ids).
 fn check_links(core: &Core, scope: Option<CategoryId>, n: &NewMemory) -> RpcResult<()> {
     for id in n.derived_from.iter().chain(&n.depends_on) {
         let r = core.store.get_memory(*id)?.ok_or_else(|| RpcError::bad_request(format!("linked record {id:?} does not exist")))?;
         if r.category.is_some() && r.category != scope {
-            return Err(RpcError::bad_request(format!("linked record {id:?} belongs to another project")));
+            return Err(RpcError::bad_request(if scope.is_none() {
+                format!("linked record {id:?} belongs to a project: a global record links to global records only")
+            } else {
+                format!("linked record {id:?} belongs to another project")
+            }));
         }
     }
     Ok(())
@@ -258,6 +332,11 @@ async fn write(core: &Arc<Core>, new: NewMemory, agent: Option<&AgentCtx>) -> Rp
             "global records cannot pin project files: leave out `paths`, or write the record in the project",
         ));
     }
+    if agent.is_some() && n.category.is_none() && n.tier == MemoryTier::Unindexed {
+        return Err(RpcError::bad_request(
+            "an unindexed record points at your project's messages, which other projects cannot read: write it in the project",
+        ));
+    }
     let c = core.clone();
     let ctx = agent.cloned();
     let record = blocking(move || {
@@ -270,7 +349,7 @@ async fn write(core: &Arc<Core>, new: NewMemory, agent: Option<&AgentCtx>) -> Rp
         if ctx.is_some() && searchable && changeset.is_none() {
             return Err(RpcError::bad_request("cannot record where this came from (no project change): not saved"));
         }
-        check_links(&c, origin, &n)?;
+        check_links(&c, n.category, &n)?;
         check_messages(&c, origin, &n.messages)?;
         let record = MemoryRecord {
             id: MemoryId::new(),
@@ -295,10 +374,7 @@ async fn write(core: &Arc<Core>, new: NewMemory, agent: Option<&AgentCtx>) -> Rp
     })
     .await?;
     if let Some(ctx) = agent {
-        core.memory.with_session(core, ctx.agent, |s| {
-            s.current = Some(record.id);
-            s.session.note(record.id);
-        });
+        core.memory.note(core, ctx.agent, record.id).await;
     }
     Ok(record)
 }
@@ -401,7 +477,7 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         }
         Request::MemorySeen { agent } => {
             core.agent_info(agent)?;
-            Response::MemoryIds(core.memory.seen(core, agent))
+            Response::MemoryIds(core.memory.seen(core, agent).await)
         }
         other => return Err(RpcError::bad_request(format!("not a memory request: {other:?}"))),
     })

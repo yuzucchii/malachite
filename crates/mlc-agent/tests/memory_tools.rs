@@ -176,6 +176,7 @@ async fn search_batches_queries_and_renders_triage_lines() {
                     low_confidence: false,
                 }],
                 already_seen: vec![seen],
+                already_seen_omitted: 2,
                 truncated: true,
                 omitted: 4,
                 hint: Some("4 more records match `wal`: narrow the query".into()),
@@ -201,7 +202,7 @@ async fn search_batches_queries_and_renders_triage_lines() {
     assert!(o.contains("STALE: src/db.rs changed since") && o.contains("unreviewed"), "{o}");
     assert!(o.contains("Because the store is shared."), "{o}");
     assert!(o.contains("by human · 1h ago · change abababababab · about src/db.rs"), "{o}");
-    assert!(o.contains(&format!("already sent this session: {seen:?}")), "{o}");
+    assert!(o.contains(&format!("already sent this session: {seen:?} (and 2 more)\n")), "{o}");
     assert!(o.contains("narrow the query") && o.contains("Nothing matches `colours`."), "{o}");
 
     let bad = invoke_tool(&env, &c, "memory_search", json!({"query": "x", "current": "nope"})).await;

@@ -295,7 +295,8 @@ pub fn render_results(r: &MemorySearchResult, names: &Names, now: Millis) -> Str
         }
         if !g.already_seen.is_empty() {
             let ids: Vec<String> = g.already_seen.iter().map(|i| format!("{i:?}")).collect();
-            s.push_str(&dim(&format!("also matches (listed above): {}\n", ids.join(", "))));
+            let more = if g.already_seen_omitted > 0 { format!(" and {} more", g.already_seen_omitted) } else { String::new() };
+            s.push_str(&dim(&format!("also matches (listed above): {}{more}\n", ids.join(", "))));
         }
         if let Some(h) = &g.hint {
             s.push_str(&dim(&format!("{h}\n")));

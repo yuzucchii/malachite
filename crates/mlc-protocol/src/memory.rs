@@ -162,8 +162,12 @@ pub struct MemoryResultGroup {
     /// Alternate queries the alias map added (`aliases.toml`).
     pub expanded: Vec<String>,
     pub hits: Vec<MemoryHit>,
-    /// Records this session already received, still matching (ids only, best first).
+    /// Records this session already received, still matching (ids only, best
+    /// first; at most as many as the group's hit limit).
     pub already_seen: Vec<MemoryId>,
+    /// Further already-received matches left out of `already_seen`.
+    #[serde(default)]
+    pub already_seen_omitted: u32,
     /// More records matched than the cap allows.
     pub truncated: bool,
     /// How many matching records were left out.

@@ -412,3 +412,170 @@ fn search_needs_no_index_and_scans_nothing_up_front() {
     // Nothing was written: no index, cache or embedding file appeared.
     assert_eq!(files_under(home.path()), before);
 }
+
+// ───────────────────────── review fixes (B4) ─────────────────────────────
+
+#[test]
+fn capitalised_and_punctuated_queries_match_like_plain_ones() {
+    let records = vec![
+        rec("the database journal runs in wal mode", "", 1),
+        rec("Readers", "the cache keeps the last page", 2),
+    ];
+    for q in ["database journal", "Database journal", "database, journal", "journal mode?", "`WAL` mode!", "Cache"] {
+        let r = run(&Config::default(), records.clone(), &req(&[q]));
+        let g = &r.groups[0];
+        assert_eq!(g.hits.len(), 1, "`{q}`: {g:#?}");
+        assert!(!g.hits[0].low_confidence, "`{q}` is a confident match: {g:#?}");
+        assert!(g.hint.is_none(), "`{q}`: {:?}", g.hint);
+    }
+    // Punctuation alone is not a query.
+    let r = run(&Config::default(), records, &req(&["?!,."]));
+    assert!(r.groups[0].hits.is_empty() && r.groups[0].hint.as_deref().unwrap().contains("too short"));
+}
+
+#[test]
+fn one_letter_words_do_not_count_toward_the_minimum() {
+    let records: Vec<_> = (0..30).map(|i| rec(&format!("about records {i}"), "a body of text", i)).collect();
+    let src = Source::new(records);
+    let r = search(&Config::default(), &src, &NoPins, &req(&["a b o t"]), None).unwrap();
+    let g = &r.groups[0];
+    assert!(g.hits.is_empty(), "{g:#?}");
+    assert!(g.hint.as_deref().unwrap().contains("too short"), "{:?}", g.hint);
+    assert_eq!(src.loads.get(), 0);
+    // One-letter words next to real ones are fine.
+    let r = search(&Config::default(), &src, &NoPins, &req(&["records 7"]), None).unwrap();
+    assert_eq!(r.groups[0].hits[0].title, "about records 7");
+}
+
+/// A pin resolver whose answers can change between calls.
+struct MovingPins(RefCell<HashMap<String, PinState>>);
+
+impl PinResolver for MovingPins {
+    fn current_version(&self, _: Option<CategoryId>, path: &str) -> PinState {
+        self.0.borrow().get(path).cloned().unwrap_or(PinState::Unknown)
+    }
+}
+
+#[test]
+fn a_record_that_goes_stale_after_it_was_sent_comes_back_flagged() {
+    let mut r = rec("Parser keeps spans", "", 1);
+    r.pins = vec![MemoryPin { path: "src/p.rs".into(), version: "v1".into() }];
+    let src = Source::new(vec![r.clone()]);
+    let pins = MovingPins(RefCell::new(HashMap::from([("src/p.rs".to_string(), PinState::Current("v1".into()))])));
+    let cfg = Config::default();
+    let mut session = Session::default();
+
+    let g = search(&cfg, &src, &pins, &req(&["parser spans"]), Some(&mut session)).unwrap().groups.remove(0);
+    assert_eq!(g.hits.len(), 1);
+    assert!(!g.hits[0].stale);
+    // Unchanged: a repeat, listed by id.
+    let g = search(&cfg, &src, &pins, &req(&["parser spans"]), Some(&mut session)).unwrap().groups.remove(0);
+    assert_eq!((g.hits.len(), g.already_seen.as_slice()), (0, [r.id].as_slice()));
+
+    // The pinned file moves on: the record is sent again, flagged.
+    pins.0.borrow_mut().insert("src/p.rs".into(), PinState::Current("v2".into()));
+    let g = search(&cfg, &src, &pins, &req(&["parser spans"]), Some(&mut session)).unwrap().groups.remove(0);
+    assert_eq!(g.hits.len(), 1, "a record that went stale is not a silent repeat: {g:#?}");
+    assert!(g.hits[0].stale && g.hits[0].stale_paths == ["src/p.rs"]);
+    assert!(g.already_seen.is_empty());
+    // Once the agent knows, it is a repeat again.
+    let g = search(&cfg, &src, &pins, &req(&["parser spans"]), Some(&mut session)).unwrap().groups.remove(0);
+    assert_eq!((g.hits.len(), g.already_seen.as_slice()), (0, [r.id].as_slice()));
+
+    // A record noted without a staleness (written or fetched by the agent) that reads stale is sent flagged.
+    let mut s2 = Session::default();
+    s2.note(r.id);
+    let g = search(&cfg, &src, &pins, &req(&["parser spans"]), Some(&mut s2)).unwrap().groups.remove(0);
+    assert!(g.hits.len() == 1 && g.hits[0].stale, "{g:#?}");
+}
+
+#[test]
+fn already_seen_is_capped() {
+    let records: Vec<_> = (0..25).map(|i| rec(&format!("Cache note {i}"), "about the cache", i)).collect();
+    let mut session = Session::default();
+    for r in &records {
+        session.note(r.id);
+    }
+    let src = Source::new(records);
+    let g = search(&Config::default(), &src, &NoPins, &req(&["cache"]), Some(&mut session)).unwrap().groups.remove(0);
+    assert!(g.hits.is_empty());
+    assert_eq!((g.already_seen.len(), g.already_seen_omitted), (DEFAULT_LIMIT, 15), "{g:#?}");
+    let mut q = req(&["cache"]);
+    q.limit = 3;
+    let g = search(&Config::default(), &src, &NoPins, &q, Some(&mut session)).unwrap().groups.remove(0);
+    assert_eq!((g.already_seen.len(), g.already_seen_omitted), (3, 22));
+}
+
+#[test]
+fn an_unindexed_current_record_keeps_the_graph_signals() {
+    let (mut records, current) = ranking_graph();
+    let cur = records.iter_mut().find(|r| r.id == current).unwrap();
+    cur.tier = MemoryTier::Unindexed;
+    let mut q = req(&["retry backoff policy"]);
+    q.current = Some(current);
+    let r = run(&Config::default(), records, &q);
+    assert_eq!(titles(&r.groups[0]), ["Backoff for retries in the sync client", "Retry backoff policy"], "{r:#?}");
+
+    // Links through an unindexed record still connect: a ← (unindexed) u ← current.
+    let a = rec("Retry backoff in the sync client", "notes", 1);
+    let distant = rec("Retry backoff policy", "", 2);
+    let mut u = rec("Transcript pointer", "", 3);
+    u.tier = MemoryTier::Unindexed;
+    u.derived_from = vec![a.id];
+    let mut cur = rec("Rewrite", "", 4);
+    cur.derived_from = vec![u.id];
+    let mut q = req(&["retry backoff"]);
+    q.current = Some(cur.id);
+    let r = run(&Config::default(), vec![a, distant, u, cur], &q);
+    assert_eq!(r.groups[0].hits[0].title, "Retry backoff in the sync client", "{r:#?}");
+}
+
+#[test]
+fn graph_signals_cannot_lift_a_weak_match_over_a_strong_one() {
+    // The non-lexical weights together stay well under the lexical one.
+    let w = Weights::default();
+    assert!(w.proximity + w.ancestry + w.recency + w.fan <= w.lexical / 2.0, "{w:?}");
+
+    // A direct ancestor that matches the query only weakly (letters spread
+    // out, all in the body) does not beat an exact title match.
+    let ancestor = rec("zzz", "re try, p o l i c y", 1);
+    let exact = rec("Retry policy", "", 2);
+    let mut current = rec("Sync client rewrite", "", 3);
+    current.derived_from = vec![ancestor.id];
+    let mut q = req(&["retry policy"]);
+    q.current = Some(current.id);
+    let records = vec![ancestor, exact, current];
+    let r = run(&Config::default(), records.clone(), &q);
+    assert_eq!(titles(&r.groups[0]), ["Retry policy", "zzz"], "{r:#?}");
+
+    // With graph weights larger than half the lexical one, it would.
+    let heavy = Weights { proximity: 0.5, recency: 0.15, fan: 0.15, ancestry: 0.3, ..Weights::default() };
+    let r = run(&Config { weights: heavy, ..Default::default() }, records, &q);
+    assert_eq!(titles(&r.groups[0]), ["zzz", "Retry policy"], "{r:#?}");
+}
+
+/// Current versions from a history that holds some changes and not others.
+struct Landed {
+    landed: Vec<ChangesetId>,
+}
+
+impl PinResolver for Landed {
+    fn current_version(&self, _: Option<CategoryId>, _: &str) -> PinState { PinState::Current("main".into()) }
+    fn includes(&self, _: Option<CategoryId>, change: ChangesetId) -> bool { self.landed.contains(&change) }
+}
+
+#[test]
+fn a_record_written_on_a_change_not_yet_landed_is_not_stale() {
+    let (landed, pending) = (ChangesetId([1; 32]), ChangesetId([2; 32]));
+    let mut on_main = rec("Journal note on main", "", 1);
+    on_main.changeset = Some(landed);
+    on_main.pins = vec![MemoryPin { path: "src/db.rs".into(), version: "old".into() }];
+    let mut on_branch = rec("Journal note on a branch", "", 2);
+    on_branch.changeset = Some(pending);
+    on_branch.pins = vec![MemoryPin { path: "src/db.rs".into(), version: "newer".into() }];
+    let pins = Landed { landed: vec![landed] };
+    let r = search(&Config::default(), &Source::new(vec![on_main, on_branch]), &pins, &req(&["journal note"]), None).unwrap();
+    let stale: HashMap<&str, bool> = r.groups[0].hits.iter().map(|h| (h.title.as_str(), h.stale)).collect();
+    assert!(stale["Journal note on main"], "older than main: stale");
+    assert!(!stale["Journal note on a branch"], "newer than main, not older: not stale");
+}

@@ -9,12 +9,15 @@
 //!
 //! Ranking is a weighted sum of signals in 0‥1 (weights below, overridable in
 //! `$MLC_HOME/memory/weights.toml`). A signal that is unavailable for a record
-//! (no current record, nothing to compare against) counts as [`NEUTRAL`].
+//! (no current record, nothing to compare against) counts as [`NEUTRAL`]. The
+//! non-lexical weights add up to half the lexical one: closeness to the current
+//! record reorders comparable matches, but cannot lift a weak match over a
+//! strong one.
 
 use crate::config::Config;
 use mlc_index::{FuzzyMatcher, FuzzyQuery};
 use mlc_protocol::{
-    CategoryId, MemoryHit, MemoryId, MemoryProvenance, MemoryRecord, MemoryResultGroup, MemorySearchResult, MemoryTier,
+    CategoryId, ChangesetId, MemoryHit, MemoryId, MemoryProvenance, MemoryRecord, MemoryResultGroup, MemorySearchResult, MemoryTier,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -23,13 +26,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 /// Fuzzy relevance of the query (title and tags full weight, body discounted).
 pub const W_LEXICAL: f32 = 1.0;
 /// Graph closeness to the current record: `1 / (1 + hops)`, 0 when unreachable.
-pub const W_PROXIMITY: f32 = 0.5;
+pub const W_PROXIMITY: f32 = 0.2;
 /// Newer is higher: depth in the derivation chain and write time, relative to the other hits.
-pub const W_RECENCY: f32 = 0.15;
+pub const W_RECENCY: f32 = 0.1;
 /// Fan-in + fan-out (records linking to or from this one): hot spots rank higher.
-pub const W_FAN: f32 = 0.15;
+pub const W_FAN: f32 = 0.05;
 /// The hit is an ancestor (derived-from or depends-on, transitively) of the current record.
-pub const W_ANCESTRY: f32 = 0.3;
+pub const W_ANCESTRY: f32 = 0.15;
 
 /// Value of a signal that is unavailable for a record.
 pub const NEUTRAL: f32 = 0.5;
@@ -57,7 +60,8 @@ pub const MAX_LIMIT: usize = 10;
 pub const NEAR_MISS_LIMIT: usize = 5;
 /// Queries per call; the rest are ignored (with a hint).
 pub const MAX_QUERIES: usize = 8;
-/// A query needs this many non-space characters (unless it is an alias-map key).
+/// A query needs this many characters in words of two or more characters,
+/// after case and edge punctuation are dropped (unless it is an alias-map key).
 pub const MIN_QUERY_CHARS: usize = 3;
 /// Snippet length in characters (plus ellipses).
 pub const SNIPPET_CHARS: usize = 160;
@@ -106,6 +110,12 @@ pub enum PinState {
 /// returned hits (mlcd: a lookup in the project's history).
 pub trait PinResolver {
     fn current_version(&self, category: Option<CategoryId>, path: &str) -> PinState;
+
+    /// Is `change` (the one a record was written on) part of the history the
+    /// current versions come from? If not (mlcd: an agent's change not yet on
+    /// `main`), the record's pins are newer than "current", not older, and it
+    /// is not flagged stale. Asked once per change per call, for returned hits.
+    fn includes(&self, _category: Option<CategoryId>, _change: ChangesetId) -> bool { true }
 }
 
 /// A resolver that knows nothing: no hit is ever flagged stale.
@@ -115,21 +125,37 @@ impl PinResolver for NoPins {
     fn current_version(&self, _: Option<CategoryId>, _: &str) -> PinState { PinState::Unknown }
 }
 
-/// Per-agent-session state: which records were already sent in full.
+/// Per-agent-session state: which records were already sent in full, and
+/// which of their pinned paths were flagged stale when they were.
 #[derive(Clone, Debug, Default)]
 pub struct Session {
-    seen: HashSet<MemoryId>,
+    seen: HashMap<MemoryId, Vec<String>>,
     order: Vec<MemoryId>,
 }
 
 impl Session {
-    pub fn has_seen(&self, id: MemoryId) -> bool { self.seen.contains(&id) }
+    pub fn has_seen(&self, id: MemoryId) -> bool { self.seen.contains_key(&id) }
 
-    /// Remember that `id` was sent in full.
+    /// Remember that `id` reached the caller in full (it wrote or fetched the
+    /// record) without a staleness flag. Keeps what an earlier send recorded.
     pub fn note(&mut self, id: MemoryId) {
-        if self.seen.insert(id) {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.seen.entry(id) {
+            e.insert(Vec::new());
             self.order.push(id);
         }
+    }
+
+    /// Remember that `id` was sent in full, flagged stale for `stale_paths`.
+    pub fn note_sent(&mut self, id: MemoryId, stale_paths: &[String]) {
+        if self.seen.insert(id, stale_paths.to_vec()).is_none() {
+            self.order.push(id);
+        }
+    }
+
+    /// `id` was sent, but `stale_paths` names a path it was not flagged for
+    /// then: the caller does not know the record is stale, so it is no repeat.
+    fn went_stale(&self, id: MemoryId, stale_paths: &[String]) -> bool {
+        self.seen.get(&id).is_some_and(|sent| stale_paths.iter().any(|p| !sent.contains(p)))
     }
 
     /// Records sent in full, in the order they were first sent.
@@ -187,11 +213,13 @@ pub fn search(
         return Ok(result);
     }
 
-    let records: Vec<MemoryRecord> =
-        source.load(req.category)?.into_iter().filter(|r| r.tier == MemoryTier::Searchable).collect();
+    // Every record of the scope takes part in the graph (an unindexed record
+    // can be the current one, or a link between two others); only searchable
+    // ones are matched.
+    let records: Vec<MemoryRecord> = source.load(req.category)?;
     let graph = Graph::new(&records, req.current);
     let mut matcher = FuzzyMatcher::prose();
-    let mut pin_cache: HashMap<(Option<CategoryId>, String), PinState> = HashMap::new();
+    let mut pin_cache = PinCache::default();
 
     for (q, plan) in taken.iter().zip(plans) {
         let Some(variants) = plan else {
@@ -211,7 +239,7 @@ fn short_group(q: &str) -> MemoryResultGroup {
         "Empty query: say what you are looking for (a title word, a tag or a path).".to_string()
     } else {
         format!(
-            "`{}` is too short to search: use at least {MIN_QUERY_CHARS} characters (a title word, a tag or a path), or batch several specific queries.",
+            "`{}` is too short to search: use at least {MIN_QUERY_CHARS} characters in words of two or more letters (a title word, a tag or a path), or batch several specific queries.",
             q.trim()
         )
     };
@@ -225,25 +253,40 @@ struct Variant {
     discount: f32,
 }
 
+/// A query as it is matched: lowercase (the matcher's smart case would make
+/// a capitalised word case-sensitive), single-spaced, each word stripped of
+/// leading and trailing punctuation (`mode?`, `journal,`, `` `wal` ``). Inner
+/// punctuation stays (`src/db.rs`, `sub-zero`). Words of punctuation only go.
+pub(crate) fn clean_query(q: &str) -> String {
+    q.split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// The variants of a query, or `None` if it is too short to search.
 fn plan(cfg: &Config, q: &str) -> Option<Vec<Variant>> {
     let norm = crate::config::normalize(q);
-    let chars = norm.chars().filter(|c| !c.is_whitespace()).count();
-    if chars < MIN_QUERY_CHARS && !cfg.aliases.contains_key(&norm) {
+    let clean = clean_query(q);
+    // One-letter words match nearly anything: they don't make a query specific.
+    let chars: usize = clean.split(' ').map(|w| w.chars().count()).filter(|n| *n >= 2).sum();
+    let alias_key = cfg.aliases.contains_key(&norm) || cfg.aliases.contains_key(&clean);
+    if (chars < MIN_QUERY_CHARS && !alias_key) || clean.is_empty() {
         return None;
     }
-    let mut texts: Vec<(String, f32)> = vec![(q.trim().to_string(), 1.0)];
+    let mut texts: Vec<(String, f32)> = vec![(clean.clone(), 1.0)];
     let push = |t: String, texts: &mut Vec<(String, f32)>| {
         if texts.len() < MAX_VARIANTS && !texts.iter().any(|(x, _)| x.eq_ignore_ascii_case(&t)) {
             texts.push((t, cfg.weights.alias_discount));
         }
     };
-    if let Some(alts) = cfg.aliases.get(&norm) {
+    if let Some(alts) = cfg.aliases.get(&norm).or_else(|| cfg.aliases.get(&clean)) {
         for a in alts {
             push(a.clone(), &mut texts);
         }
     }
-    let words: Vec<&str> = norm.split(' ').collect();
+    let words: Vec<&str> = clean.split(' ').collect();
     if words.len() > 1 {
         for (i, w) in words.iter().enumerate() {
             if let Some(alts) = cfg.aliases.get(w) {
@@ -325,7 +368,14 @@ fn search_one(
 ) -> MemoryResultGroup {
     let w = &cfg.weights;
     let best: Vec<Vec<u16>> = variants.iter().map(|v| m.term_best(&v.query)).collect();
-    let lex: Vec<Lexical> = records.iter().map(|r| lexical(cfg, m, variants, &best, r, &r.tags.join(" "))).collect();
+    let lex: Vec<Lexical> = records
+        .iter()
+        .map(|r| match r.tier {
+            MemoryTier::Searchable => lexical(cfg, m, variants, &best, r, &r.tags.join(" ")),
+            MemoryTier::Unindexed => Lexical::default(),
+        })
+        .collect();
+    let searchable = |i: usize| records[i].tier == MemoryTier::Searchable;
 
     let mut group = MemoryResultGroup {
         query: q.to_string(),
@@ -333,10 +383,12 @@ fn search_one(
         ..Default::default()
     };
 
-    let mut matched: Vec<usize> = (0..records.len()).filter(|&i| lex[i].full >= w.min_relevance).collect();
+    let mut matched: Vec<usize> = (0..records.len()).filter(|&i| searchable(i) && lex[i].full >= w.min_relevance).collect();
     let low_confidence = matched.is_empty();
     if low_confidence {
-        matched = (0..records.len()).filter(|&i| lex[i].full.max(lex[i].partial) >= w.near_miss_relevance).collect();
+        matched = (0..records.len())
+            .filter(|&i| searchable(i) && lex[i].full.max(lex[i].partial) >= w.near_miss_relevance)
+            .collect();
     }
     let relevance = |i: usize| if low_confidence { lex[i].full.max(lex[i].partial) } else { lex[i].full };
 
@@ -361,14 +413,29 @@ fn search_one(
     });
 
     // Already sent this session: ids only, and they leave room for new hits.
+    // Unless the record went stale since it was sent: then the caller does
+    // not know, and it is sent again with the flag (never a silent repeat).
     let mut fresh = Vec::with_capacity(ranked.len());
+    let mut stale_of: HashMap<usize, Vec<String>> = HashMap::new();
+    let mut seen = Vec::new();
     for (score, i) in ranked {
         match session.as_deref() {
-            Some(s) if s.has_seen(records[i].id) => group.already_seen.push(records[i].id),
+            Some(s) if s.has_seen(records[i].id) => {
+                let paths = stale(&records[i]);
+                if s.went_stale(records[i].id, &paths) {
+                    fresh.push((score, i));
+                } else {
+                    seen.push(records[i].id);
+                }
+                stale_of.insert(i, paths);
+            }
             _ => fresh.push((score, i)),
         }
     }
     let cap = if low_confidence { limit.min(NEAR_MISS_LIMIT) } else { limit };
+    group.already_seen_omitted = seen.len().saturating_sub(cap) as u32;
+    seen.truncate(cap);
+    group.already_seen = seen;
     if !low_confidence && fresh.len() > cap {
         group.truncated = true;
         group.omitted = (fresh.len() - cap) as u32;
@@ -382,8 +449,11 @@ fn search_one(
 
     for (score, i) in fresh {
         let r = &records[i];
-        let stale_paths = stale(r);
+        let stale_paths = stale_of.remove(&i).unwrap_or_else(|| stale(r));
         let snippet = snippet(m, &variants[lex[i].variant].query, &r.body);
+        if let Some(s) = session.as_deref_mut() {
+            s.note_sent(r.id, &stale_paths);
+        }
         group.hits.push(MemoryHit {
             id: r.id,
             kind: r.kind,
@@ -403,9 +473,6 @@ fn search_one(
             needs_review: r.needs_review,
             low_confidence,
         });
-        if let Some(s) = session.as_deref_mut() {
-            s.note(r.id);
-        }
     }
 
     if low_confidence {
@@ -428,7 +495,7 @@ fn search_one(
 /// Alias-map entries whose key or alternates look like a query term (and were not used yet).
 fn suggestions(cfg: &Config, m: &mut FuzzyMatcher, q: &str, variants: &[Variant]) -> Vec<String> {
     let used: HashSet<String> = variants.iter().map(|v| v.text.to_lowercase()).collect();
-    let terms: Vec<FuzzyQuery> = crate::config::normalize(q).split(' ').filter_map(FuzzyQuery::new).collect();
+    let terms: Vec<FuzzyQuery> = clean_query(q).split(' ').filter_map(FuzzyQuery::new).collect();
     let mut out: Vec<String> = Vec::new();
     for (key, alts) in cfg.aliases.iter() {
         let close = |m: &mut FuzzyMatcher, text: &str| {
@@ -455,11 +522,29 @@ fn suggestions(cfg: &Config, m: &mut FuzzyMatcher, q: &str, variants: &[Variant]
     out
 }
 
-/// Paths of `r`'s pins that changed or disappeared (resolved once per call and path).
-fn staleness(pins: &dyn PinResolver, cache: &mut HashMap<(Option<CategoryId>, String), PinState>, r: &MemoryRecord) -> Vec<String> {
+/// Pin lookups of one call: each path and change is resolved once.
+#[derive(Default)]
+struct PinCache {
+    versions: HashMap<(Option<CategoryId>, String), PinState>,
+    changes: HashMap<(Option<CategoryId>, ChangesetId), bool>,
+}
+
+/// Paths of `r`'s pins that changed or disappeared since it was written.
+/// None when the record was written on a change that current versions do
+/// not include yet: its pins are newer than current, not older.
+fn staleness(pins: &dyn PinResolver, cache: &mut PinCache, r: &MemoryRecord) -> Vec<String> {
     let mut out = Vec::new();
+    if r.pins.is_empty() {
+        return out;
+    }
+    if let Some(cs) = r.changeset
+        && !*cache.changes.entry((r.category, cs)).or_insert_with(|| pins.includes(r.category, cs))
+    {
+        return out;
+    }
     for p in &r.pins {
         let state = cache
+            .versions
             .entry((r.category, p.path.clone()))
             .or_insert_with(|| pins.current_version(r.category, &p.path));
         let changed = match state {

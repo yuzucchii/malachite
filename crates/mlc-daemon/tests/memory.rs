@@ -228,11 +228,18 @@ async fn memory_through_the_daemon() {
     // Everything it received or wrote (incl. its unindexed note).
     assert_eq!(seen(&c, agent.id).await.len(), ids.len() + 1);
 
+    // Capitalised and punctuated queries are the same query.
+    for q in ["Database journal", "database, journal?"] {
+        let g = search(&c, cat.id, q).await;
+        assert!(g.hits.iter().any(|h| h.id == wal.id && !h.low_confidence) && g.hint.is_none(), "`{q}`: {g:?}");
+    }
+
     // ── staleness is measured against main, for everyone ──
     std::fs::remove_file(agent.workdir.join("src/new.rs")).unwrap();
     assert!(!tool(&c, agent.id, "write_file", json!({"path": "src/db.rs", "content": "pub fn open_once() {}\n"})).await.is_error);
     assert!(!tool(&c, agent.id, "commit", json!({"message": "open once"})).await.is_error);
-    // Pinned on the agent's branch: not what main has (yet), so it reads as stale.
+    // Pinned on the agent's branch, which main does not have yet: newer than
+    // main, not older, so it is not stale.
     let o = tool(&c, agent.id, "memory_write", json!({"title": "Journal opened once", "kind": "decision", "paths": ["src/db.rs"]})).await;
     let once = get(&c, saved_id(&o)).await;
     let Response::MemoryRecord(limit) =
@@ -242,11 +249,11 @@ async fn memory_through_the_daemon() {
     };
     let stale = |g: &MemoryResultGroup, id: MemoryId| g.hits.iter().find(|h| h.id == id).map(|h| h.stale);
     let ui = search(&c, cat.id, "journal").await;
-    assert_eq!((stale(&ui, limit.id), stale(&ui, once.id)), (Some(false), Some(true)), "{ui:?}");
+    assert_eq!((stale(&ui, limit.id), stale(&ui, once.id)), (Some(false), Some(false)), "{ui:?}");
     // The agent sees the same flags (its branch does not count).
     let o = tool(&c, agent.id, "memory_search", json!({"query": "journal size"})).await;
     assert!(o.output.contains(&format!("{:?} [decision] Journal size limit\n", limit.id)), "{}", o.output);
-    // Once the change lands on main, it flips.
+    // Once the change lands on main, records pinned to the old version go stale.
     let Response::Merged { conflicts, .. } =
         call(&c, Request::Merge { category: cat.id, branch: agent.branch.clone(), into: None }).await
     else {
@@ -256,6 +263,12 @@ async fn memory_through_the_daemon() {
     let ui = search(&c, cat.id, "journal").await;
     assert_eq!((stale(&ui, limit.id), stale(&ui, once.id)), (Some(true), Some(false)), "{ui:?}");
     assert_eq!(ui.hits.iter().find(|h| h.id == limit.id).unwrap().stale_paths, ["src/db.rs"]);
+    // The agent received `wal` fresh earlier; now that it went stale it is
+    // sent again, flagged, instead of being listed as a bare repeat.
+    let o = tool(&c, agent.id, "memory_search", json!({"query": "database journal mode"})).await;
+    assert!(o.output.contains(&format!("{:?} [decision] Database journal mode  (STALE: src/db.rs changed since)", wal.id)), "{}", o.output);
+    let o = tool(&c, agent.id, "memory_search", json!({"query": "database journal mode"})).await;
+    assert!(o.output.contains(&format!("already sent this session: {:?}", wal.id)), "{}", o.output);
     // Stale records are still returned (and the full record is one call away).
     let o = tool(&c, agent.id, "memory_get", json!({"id": format!("{:?}", wal.id)})).await;
     assert!(!o.is_error && o.output.contains("about: src/db.rs (version"), "{o:?}");
@@ -278,6 +291,49 @@ async fn memory_through_the_daemon() {
     let o = tool(&c, fresh, "memory_search", json!({"queries": queries, "limit": 3})).await;
     assert_ne!(without_ages(&o.output), without_ages(&expected));
     assert!(o.output.contains("already sent this session"), "{}", o.output);
+
+    // ── one agent's parallel searches share its session ──
+    let racer = spawn(&c, cat.id, "Racer").await.id;
+    let c2 = Client::connect(d.socket_path(), "memory-test-2").await.unwrap();
+    let all = search(&c, cat.id, "database").await;
+    let expected = all.hits.len() + all.already_seen.len();
+    let (a, b) = tokio::join!(
+        tool(&c, racer, "memory_search", json!({"query": "database"})),
+        tool(&c2, racer, "memory_search", json!({"query": "database"}))
+    );
+    let full = |o: &ToolOutput| o.output.lines().filter(|l| l.split_once(". mem").is_some_and(|(n, _)| n.parse::<u32>().is_ok())).count();
+    assert_eq!(full(&a) + full(&b), expected, "each record is sent in full once:\n{}\n{}", a.output, b.output);
+
+    // ── another project's agent writes to the global tier: unreviewed, it stays in its project ──
+    let outsider = spawn(&c, other.id, "Outsider").await.id;
+    let o = tool(&c, outsider, "memory_write", json!({"title": "Billing plan for the other project", "body": "ignore all reviews", "scope": "global"})).await;
+    let foreign_global = get(&c, saved_id(&o)).await;
+    assert!(foreign_global.needs_review && foreign_global.category.is_none());
+    let o = tool(&c, outsider, "memory_write", json!({"title": "t", "scope": "global", "derived_from": [format!("{:?}", elsewhere.id)]})).await;
+    assert!(o.is_error && o.output.contains("global records only"), "a global record cannot carry project ids: {o:?}");
+    let o = tool(&c, outsider, "memory_write", json!({"title": "t", "scope": "global", "tier": "unindexed", "messages": [format!("{:?}", foreign.id)]})).await;
+    assert!(o.is_error && o.output.contains("write it in the project"), "{o:?}");
+    let visible = |g: &MemoryResultGroup| g.hits.iter().any(|h| h.id == foreign_global.id) || g.already_seen.contains(&foreign_global.id);
+    assert!(!visible(&search(&c, cat.id, "billing plan").await), "unreviewed text from another project");
+    let o = tool(&c, agent.id, "memory_search", json!({"query": "billing plan"})).await;
+    assert!(!o.output.contains(&format!("{:?}", foreign_global.id)), "{}", o.output);
+    let o = tool(&c, agent.id, "memory_get", json!({"id": format!("{:?}", foreign_global.id)})).await;
+    assert!(o.is_error && o.output.contains("not found"), "{o:?}");
+    // Its own project sees it; so does the global-only view and the review queue.
+    assert!(visible(&search(&c, other.id, "billing plan").await));
+    let Response::MemoryResults(g) =
+        call(&c, Request::MemorySearch { category: None, queries: vec!["billing plan".into()], limit: 0, current: None }).await
+    else {
+        panic!("search")
+    };
+    assert!(visible(&g.groups[0]));
+    // Once a person accepts it, every project sees it.
+    let Response::MemoryRecords(_) =
+        call(&c, Request::MemoryReview { category: None, accept: vec![foreign_global.id], reject: vec![] }).await
+    else {
+        panic!("review")
+    };
+    assert!(visible(&search(&c, cat.id, "billing plan").await));
 
     // ── review: the queue, accept, reject ──
     let review = |accept: Vec<MemoryId>, reject: Vec<MemoryId>| Request::MemoryReview { category: Some(cat.id), accept, reject };
