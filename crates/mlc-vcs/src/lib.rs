@@ -8,6 +8,13 @@
 //!   compare-and-swap per branch ([`Repo::undo`], crash recovery by replay).
 //! * [`Repo::merge`]: tree-level 3-way merge, `diffy` for files, conflicts are
 //!   recorded (markers + list) and never fatal.
+//! * Per-file history (Mercurial filelog style): tree entries name a
+//!   [`FileVersion`] `{fingerprint, parents, change, generation}`, written by
+//!   commit, import, merge and workspaces; moves carry history (exact-contents
+//!   detection, or explicit via [`Repo::commit_changes`] /
+//!   [`WorkspaceHandle::move_file`]); [`Repo::file_ancestor`] finds a file's
+//!   common ancestor. Trees written before versions read as parentless roots.
+//!   See `docs/VCS_FINGERPRINT_PLAN.md` §2.1.
 //! * [`Repo::workspace`] → [`WorkspaceHandle`]: an Erlang-style branch actor
 //!   owning a working copy (dirstate, commit, delete/restore, sync, supervisor
 //!   restart on panic), materialized with APFS `clonefile(2)` when possible.

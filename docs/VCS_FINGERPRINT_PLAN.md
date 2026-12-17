@@ -39,6 +39,50 @@ here too: people touch only porcelain, and storage words never reach them.
 - **Migration:** existing trees are read as file versions with no parents. The first commit touching a file starts
   its history. GC roots and mark traverse file versions (an edge type in the M5 sidecar).
 
+### 2.1 F0 as built (`crates/mlc-vcs/src/filelog.rs`)
+
+Where it differs from the sketch above, the code wins, for these reasons:
+
+- **Record.** `FileVersion { fingerprint, parents, change, generation }`, object kind 4 (`ObjectKind::FileVersion`).
+  `generation` = 1 + max over the parents, as for changesets, so ancestry walks can stop early.
+- **`change` is a change key, not the changeset id.** The changeset id hashes its tree, the tree names the
+  versions, and so a version can't name the changeset id. The key is BLAKE3 (derive_key `"mlc-vcs change key v1"`)
+  of `(parents, author, branch, message, time_ms)`, everything in the changeset except the tree and the derived
+  counts. `Changeset::change_key()` recomputes it, and `Repo::file_version_change(from, version)` walks history from
+  `from` to find the changeset. Two changes with the same key (same parents, author, message and millisecond) that
+  give a path the same contents from the same parent share one version. That's harmless, since it's the same
+  derivation.
+- **Trees keep the fingerprint inline** and add the version: `TreeEntry { name, kind, hash, exec, version }`.
+  `version` is a trailing optional field and is skipped when `None`. So reading contents (checkout, diff, merge,
+  import compare) never takes the extra hop, trees without versions keep their old bytes and ids, and old 4-field
+  entries decode as they are. fsck checks that an entry's version has the entry's fingerprint.
+- **Migration.** Nothing is rewritten. An entry without a version reads as `FileVersion::root(fp)`
+  `{fp, [], change = NULL, generation 1}`. That root is stored only when a new version derives from it. Ancestry walks
+  treat an unstored root as parentless with generation 1. An unchanged entry keeps `version: None`, so untouched
+  old trees are shared byte for byte.
+- **Which version a write gets** (`VersionCtx`): an explicit version wins (workspace commits that already know the
+  file's version). An explicit move (`Repo::commit_changes(.., moves, ..)`, `WorkspaceHandle::move_file`) takes the
+  source as parent. Unchanged contents keep the old version. Changed contents derive from the old version. A new
+  path takes as parent the version of a file deleted in the same change with exactly the same fingerprint (paired
+  in path order, each used once). Otherwise the version starts a new, parentless history. So a file deleted and
+  re-added later gets a new history, and a move with edits counts as a move only if it was declared.
+- **Merge** follows Mercurial's `_filecommit`. A path both sides changed: if one side's version is an ancestor of the
+  other's, the descendant is the only parent, and it's reused as is when the result equals its contents. Otherwise
+  the new version has parents `[ours, theirs]`, even when the contents are equal (criss-cross merges that reach the
+  same text stay two histories, and their merge records both).
+- **Per-file common ancestor** (`Repo::file_common_ancestors`, `file_ancestor`, `file_is_ancestor`): git's
+  `paint_down_to_common` over versions. It uses a generation-ordered heap, paints from both sides, and stops once
+  only stale entries are left. Heads are reduced to those that aren't ancestors of another head, and sorted by
+  (generation desc, id asc), so `file_ancestor` is deterministic on criss-cross histories.
+- **GC.** Version edges are strong: tree → (fingerprint, version), version → (fingerprint, parents); `change` is not
+  an edge. They're defined once, in `gc::edges::decode_children`. The M5 sidecar format went to `MLCEDG02`, which
+  stores rows for versions. `MLCEDG01` files are never read. They're ignored and rebuilt by the next sweep, since
+  their tree rows lack version edges.
+- **Cost** (`bench_mark_1m_objects`, release): the bench's bulk commits create 1M new files. Each now also gets a
+  version, so the store goes from 1.04M to 2.05M objects. Full mark without sidecars: ~70 ms → ~370 ms (1M versions
+  decoded). With sidecars: ~62 ms → ~195 ms. Seeded incremental: ~31 ms → ~70 ms. Store throughput benches are
+  unchanged. A repo with few files per change pays about one small record per changed file.
+
 ## 3. The depot (separate process)
 
 `mlc-depot` is a new crate and binary, run by sub-zero as an enabled daemon (`daemons/depot.bash`), on its own
