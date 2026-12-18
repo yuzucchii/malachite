@@ -34,6 +34,9 @@ pub struct ReleaseSummary {
     /// Signed by a trusted key (false for a local dev release).
     #[serde(default)]
     pub signed: bool,
+    /// Ids (16 hex chars) of the trusted keys whose signatures verified the manifest; empty when unsigned.
+    #[serde(default)]
+    pub signed_by: Vec<String>,
 }
 
 /// How often mlcd looks for a new release.

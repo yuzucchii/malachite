@@ -1524,6 +1524,7 @@ impl MockInner {
             SzRequest::ActivateRelease { .. } | SzRequest::RollbackRelease => {
                 return Err(sz_err(ErrorCode::Unavailable, "releases are not available on the mock"));
             }
+            SzRequest::RestartUi => SzResponse::Ok,
             SzRequest::ListReleases => SzResponse::Releases(Self::mock_releases(db)),
             SzRequest::Subscribe | SzRequest::RenewLease { .. } | SzRequest::LaunchUi { .. } | SzRequest::Shutdown => SzResponse::Ok,
             SzRequest::Status => {

@@ -31,8 +31,8 @@ fn build_dir(dir: &Path, version: &str, commit: &str, salt: &str) {
 }
 
 fn dev_id(version: &str, dir: &Path) -> String {
-    let sha = sha256_hex(&fs::read(dir.join("mlcd")).expect("read"));
-    format!("{version}+dev{}", &sha[..12])
+    let shas: Vec<(String, String)> = mlc_release::manifest::BINARIES.iter().map(|n| (n.to_string(), sha256_hex(&fs::read(dir.join(n)).expect("read")))).collect();
+    format!("{version}+dev{}", mlc_release::layout::local_digest12(shas.iter().map(|(n, s)| (n.as_str(), s.as_str()))))
 }
 
 #[test]
@@ -81,7 +81,7 @@ fn importing_the_same_build_twice_is_a_no_op() {
 }
 
 #[test]
-fn a_rebuilt_mlcd_is_a_new_release_and_a_changed_sibling_alone_is_refused() {
+fn any_rebuilt_binary_is_a_new_release() {
     let fx = Fx::new();
     let src = tempfile::tempdir().expect("tempdir");
     build_dir(src.path(), "0.7.3", "abcdef123456", "s1");
@@ -90,13 +90,14 @@ fn a_rebuilt_mlcd_is_a_new_release_and_a_changed_sibling_alone_is_refused() {
     let second = fx.rel.import_local(src.path()).expect("import rebuilt");
     assert_ne!(first.id, second.id);
     assert_eq!(fx.rel.list().expect("list").len(), 2);
-    // Same mlcd (same id) but a different `mlc`: refuse rather than silently keep either.
+    // Only `mlc` (or the UI) changed: the id covers every binary, so it is a release of its own and
+    // `mlc update install-local` works after rebuilding just the CLI or the GUI.
     let mut b = blob("mlc", "0.7.3", "abcdef123456");
     b.extend_from_slice(b"changed");
     fs::write(src.path().join("mlc"), b).expect("write");
-    let err = fx.rel.import_local(src.path()).expect_err("conflict");
-    assert!(err.to_string().contains("different content"), "{err}");
-    assert_eq!(fx.rel.list().expect("list").len(), 2);
+    let third = fx.rel.import_local(src.path()).expect("import with only mlc changed");
+    assert_ne!(third.id, second.id);
+    assert_eq!(fx.rel.list().expect("list").len(), 3);
     assert!(names(fx.rel.root()).iter().all(|n| !n.starts_with(".staging")));
 }
 

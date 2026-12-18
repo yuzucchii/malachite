@@ -397,6 +397,9 @@ pub enum Response {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "event", content = "data")]
+// `UpdateChanged` carries a whole `UpdateStatus` (it is rare and never in a hot path): boxing it would touch every
+// consumer for no gain.
+#[allow(clippy::large_enum_variant)]
 pub enum Event {
     CategoryUpserted(Category),
     CategoryDeleted { id: CategoryId },

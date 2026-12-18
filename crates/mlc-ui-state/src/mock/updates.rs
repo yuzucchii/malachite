@@ -57,6 +57,7 @@ fn summary_of(build: &BuildInfo, notes: &str, changes: &[&str], signed: bool, pu
         store_schema: 4,
         changes: changes.iter().map(|c| c.to_string()).collect(),
         signed,
+        signed_by: if signed { vec!["a1b2c3d4e5f60718".into()] } else { Vec::new() },
     }
 }
 
@@ -74,6 +75,7 @@ fn release_info(s: &ReleaseSummary, status: ReleaseStatus, active: bool, previou
         api: s.api,
         store_schema: s.store_schema,
         signed: s.signed,
+        signed_by: s.signed_by.clone(),
         subzero_differs: false,
     }
 }

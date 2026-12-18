@@ -457,6 +457,9 @@ pub struct ReleaseInfo {
     /// Signed by a trusted key (false: a local dev release).
     #[serde(default)]
     pub signed: bool,
+    /// Ids (16 hex chars) of the trusted keys that verified the manifest; empty for a local dev release.
+    #[serde(default)]
+    pub signed_by: Vec<String>,
     /// `subzero` in this release differs from the running one (restart sub-zero to finish updating, §7.9).
     #[serde(default)]
     pub subzero_differs: bool,
@@ -541,6 +544,9 @@ pub enum SzRequest {
     /// Switch back to `previous` (restoring the database backup when the last activation migrated it).
     /// Answers [`SzResponse::Release`].
     RollbackRelease,
+    /// Restart the UI and re-run the custom-vs-default policy (docs/specs/updates.md §10.2) without recording an
+    /// explicit acceptance of a build (unlike `ApplyUiBuild`). What the compatibility banner's "Relaunch" uses.
+    RestartUi,
     /// Installed releases, newest first. Answers [`SzResponse::Releases`].
     ListReleases,
 

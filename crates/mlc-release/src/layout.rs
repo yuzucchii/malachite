@@ -186,12 +186,46 @@ fn try_flock(file: &File) -> std::io::Result<bool> {
     if err.raw_os_error() == Some(libc::EWOULDBLOCK) { Ok(false) } else { Err(err) }
 }
 
+/// First 12 hex digits of a digest over every binary's `(name, sha256)`: the identity of a local build. It covers
+/// all five binaries, so rebuilding only `malachite-ui` or `mlc` is a new release (keyed on `mlcd` alone it was not).
+pub fn local_digest12<'a>(binaries: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+    let mut all: Vec<(&str, &str)> = binaries.collect();
+    all.sort_unstable();
+    let mut h = Sha256Stream::new();
+    for (name, sha) in all {
+        h.update(name.as_bytes());
+        h.update(b"\0");
+        h.update(sha.as_bytes());
+        h.update(b"\n");
+    }
+    h.finish().get(..12).unwrap_or_default().to_owned()
+}
+
 /// Remove `com.apple.quarantine` from `path` (not following symlinks). Absence of the attribute and file
 /// systems without extended attributes are not errors (§12).
 fn strip_quarantine(path: &Path) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| ReleaseError::BadPath(format!("{path:?}")))?;
     let name = c"com.apple.quarantine";
+    // `removexattr` needs write permission even when there is nothing to remove, and a read-only file (a release
+    // file shared by a hard link with an installed release) refuses it with EACCES. Looking first needs only read
+    // access: no attribute, nothing to do.
+    #[cfg(target_os = "macos")]
+    // SAFETY: both pointers are valid NUL-terminated strings; a null value buffer with size 0 only asks for the size.
+    let present = unsafe { libc::getxattr(c.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0, 0, libc::XATTR_NOFOLLOW) };
+    #[cfg(not(target_os = "macos"))]
+    // SAFETY: as above.
+    let present = unsafe { libc::getxattr(c.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) };
+    if present < 0 {
+        let code = std::io::Error::last_os_error().raw_os_error();
+        #[cfg(target_os = "macos")]
+        let no_attr = libc::ENOATTR;
+        #[cfg(not(target_os = "macos"))]
+        let no_attr = libc::ENODATA;
+        if matches!(code, Some(c) if c == no_attr || c == libc::ENOTSUP) {
+            return Ok(());
+        }
+    }
     #[cfg(target_os = "macos")]
     // SAFETY: both pointers are valid NUL-terminated strings that outlive the call.
     let rc = unsafe { libc::removexattr(c.as_ptr(), name.as_ptr(), libc::XATTR_NOFOLLOW) };
@@ -351,7 +385,7 @@ impl Staging {
     /// Refusals leave no release and no staging directory behind. If `releases/<id>` already exists with the
     /// same artifacts the existing release is returned (re-staging is idempotent); with different content it is
     /// an error and the installed release is untouched. For [`Source::Local`] pass an empty `sig_bytes`: a local
-    /// release has no signature file; its staging id must be `<version>+dev<first 12 hex of the mlcd sha256>`.
+    /// release has no signature file; its staging id must be `<version>+dev<12 hex of the digest of every binary>`.
     /// Binaries end up `0o555`; assets `0o444`, or `0o555` when the manifest `mode` has an execute bit.
     /// The caller holds [`Releases::lock`].
     pub fn commit(mut self, releases: &Releases, manifest: &Manifest, manifest_bytes: &[u8], sig_bytes: &[u8], source: Source) -> Result<ReleaseInfo> {
@@ -380,9 +414,8 @@ impl Staging {
                 if !sig_bytes.is_empty() {
                     return other("a local release carries no signature file");
                 }
-                // `<version>+dev<12 hex of the mlcd digest>` (see `import_local`), which does not depend on `commit`.
-                let digest = manifest.artifact("mlcd").map(|a| a.sha256.get(..12).unwrap_or(&a.sha256)).unwrap_or_default();
-                let expected = format!("{}+dev{digest}", manifest.version);
+                // `<version>+dev<12 hex of the digest of all binaries>` (see `import_local`).
+                let expected = format!("{}+dev{}", manifest.version, local_digest12(manifest.binaries().map(|a| (a.name.as_str(), a.sha256.as_str()))));
                 if self.id.as_str() != expected {
                     return other(format!("staging {} does not match the local release {expected} the manifest describes", self.id));
                 }
@@ -545,6 +578,10 @@ impl Releases {
             api: m.api,
             store_schema: m.store_schema,
             signed: matches!(meta.source, Source::Signed { .. }),
+            signed_by: match &meta.source {
+                Source::Signed { keyids } => keyids.clone(),
+                _ => Vec::new(),
+            },
             subzero_differs: false,
         }
     }
@@ -620,7 +657,7 @@ impl Releases {
     }
 
     /// Import a local build directory (`mlcd`, `mlc`, `malachite`, `malachite-ui`, `subzero`) as an **unsigned
-    /// local release** (`Source::Local`), id `<version>+dev<12 hex of the mlcd digest>`; versions come from the
+    /// local release** (`Source::Local`), id `<version>+dev<12 hex of the digest of every binary>`; versions come from the
     /// embedded identities (`mlc_protocol::build::read_embedded`). Never reachable from the network.
     ///
     /// The version, api levels and commit come from `mlcd`'s embedded identity. Without one the version falls
@@ -637,8 +674,8 @@ impl Releases {
             inputs.push((name, path, size, sha));
         }
         let mlcd = inputs.iter().find(|i| i.0 == "mlcd").map(|i| (i.1.clone(), i.3.clone()));
-        let (mlcd_path, mlcd_sha) = mlcd.ok_or_else(|| ReleaseError::Other("mlcd is missing".into()))?;
-        let digest12 = mlcd_sha.get(..12).unwrap_or(&mlcd_sha).to_owned();
+        let (mlcd_path, _mlcd_sha) = mlcd.ok_or_else(|| ReleaseError::Other("mlcd is missing".into()))?;
+        let digest12 = local_digest12(inputs.iter().map(|i| (i.0, i.3.as_str())));
 
         let embedded = mlc_protocol::build::read_embedded(&mlcd_path);
         let fallback_version = env!("CARGO_PKG_VERSION");

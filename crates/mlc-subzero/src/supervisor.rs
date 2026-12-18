@@ -254,7 +254,7 @@ impl Shared {
         match req {
             SzRequest::Hello { .. } => Ok(hello()),
             // Release activation (docs/specs/updates.md §7): `releases.rs`.
-            req @ (SzRequest::ActivateRelease { .. } | SzRequest::RollbackRelease | SzRequest::ListReleases) => {
+            req @ (SzRequest::ActivateRelease { .. } | SzRequest::RollbackRelease | SzRequest::ListReleases | SzRequest::RestartUi) => {
                 crate::releases::handle(req)
             }
             SzRequest::Subscribe | SzRequest::Shutdown => Ok(SzResponse::Ok),
