@@ -127,9 +127,9 @@ fn apply_sz_response(state: &mut StoreState, r: &SzResponse) -> bool {
         SzResponse::Daemons(v) => sz.set_daemons(v.clone()),
         SzResponse::UiBuild(b) => sz.upsert_ui_build(b.clone()),
         SzResponse::UiBuilds(v) => sz.set_ui_builds(v.clone()),
+        SzResponse::Release(r) => sz.upsert_release(r.clone()),
+        SzResponse::Releases(v) => sz.set_releases(v.clone()),
         SzResponse::Ok | SzResponse::Hello { .. } | SzResponse::Status(_) => false,
-        // Releases: work package G.
-        SzResponse::Release(_) | SzResponse::Releases(_) => false,
         // C3: schedules are not in the slice yet.
         SzResponse::Schedule(_) | SzResponse::Schedules(_) | SzResponse::ScheduleRuns(_) => false,
     })
@@ -230,6 +230,8 @@ impl AppStore {
                     if self.state.set_connection(state.clone()) {
                         refetch = true;
                         connected = true;
+                        // Judge the daemon that is there now (it may have been upgraded or downgraded).
+                        self.state.learn_daemon_build(self.source.daemon_build());
                     }
                     cx.emit(StoreEvent::Connection(state));
                 }
@@ -255,7 +257,8 @@ impl AppStore {
         }
         // A new connection (the batch may also have lost it again: then the
         // next one probes).
-        if connected && self.state.connection.is_connected() {
+        // An mlcd that reported its build is believed (`StoreState::can`); only one that did not is probed.
+        if connected && self.state.connection.is_connected() && self.state.daemon_build.is_none() {
             self.probe_capabilities(cx);
         }
         for (room, id) in refresh {
@@ -373,6 +376,9 @@ impl AppStore {
     /// Called automatically on (re)connect and on `Event::Lagged`.
     pub fn refetch_all(&mut self, cx: &mut Context<Self>) {
         self.refresh_subzero(cx).detach();
+        if self.state.can_update() {
+            self.update_status(cx).detach();
+        }
         let rooms = self.state.invalidate_rooms();
         let src = self.source.clone();
         cx.spawn(async move |this, cx| {
@@ -1288,14 +1294,15 @@ impl AppStore {
             let f = src.call(Request::Subzero { request });
             async move { f.await.and_then(sz_response) }
         };
-        let (procs, budget, daemons, builds) = (
+        let (procs, budget, daemons, builds, releases) = (
             call(SzRequest::ListProcs { owner: None }),
             call(SzRequest::Budget),
             call(SzRequest::ListDaemons),
             call(SzRequest::ListUiBuilds),
+            call(SzRequest::ListReleases),
         );
         cx.spawn(async move |this, cx| {
-            let (procs, budget, daemons, builds) = futures::join!(procs, budget, daemons, builds);
+            let (procs, budget, daemons, builds, releases) = futures::join!(procs, budget, daemons, builds, releases);
             this.update(cx, |s, cx| {
                 let before = s.state.revision;
                 let out = match procs {
@@ -1309,6 +1316,10 @@ impl AppStore {
                         }
                         if let Ok(SzResponse::UiBuilds(b)) = builds {
                             s.state.update_subzero(|sz| sz.set_ui_builds(b));
+                        }
+                        // A sub-zero without releases answers an error: the list stays empty.
+                        if let Ok(SzResponse::Releases(r)) = releases {
+                            s.state.update_subzero(|sz| sz.set_releases(r));
                         }
                         Ok(())
                     }

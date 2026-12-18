@@ -1,8 +1,23 @@
 //! Trusted keys, signature files and rotation statements (docs/specs/updates.md §5.3–§5.5).
-//! **Owner: work package A (`rel-core`).** The data types are final; `todo!()` bodies are A's.
+//! **Owner: work package A (`rel-core`).** The data types are final.
+//!
+//! A key is *usable* only if every part of it checks out: the algorithm is the one supported (`ed25519`), the
+//! `public` field is canonical padded base64 of exactly 32 bytes, its `keyid` really is the hash of those
+//! bytes (a key cannot be filed under another key's id), and `now` lies inside its validity window. Anything
+//! else is skipped, never an error and never trusted.
 
-use crate::error::Result;
+use crate::error::{ReleaseError, Result};
+use crate::manifest::{is_json_object, len64, show};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
 use serde::{Deserialize, Serialize};
+
+/// The only signature algorithm.
+pub const ALG_ED25519: &str = "ed25519";
+/// Largest `trusted-keys.json` / `keys.json` read from outside the binary.
+pub const MAX_KEYS_BYTES: usize = 256 << 10;
+/// Most keys in one set (a rotation statement with more is refused).
+pub const MAX_KEYS: usize = 64;
 
 fn one() -> u32 {
     1
@@ -74,8 +89,32 @@ pub struct KeyStatement {
 }
 
 /// First 16 hex characters of SHA-256 of the raw public key.
-pub fn key_id(_public: &[u8; 32]) -> String {
-    todo!("work package A")
+pub fn key_id(public: &[u8; 32]) -> String {
+    let mut id = crate::verify::sha256_hex(public);
+    id.truncate(16);
+    id
+}
+
+impl TrustedKey {
+    /// The raw public key if this entry is well formed: a supported `alg`, canonical base64 of exactly 32
+    /// bytes, and a `keyid` equal to [`key_id`] of those bytes. Says nothing about the validity window.
+    pub fn public_bytes(&self) -> Option<[u8; 32]> {
+        if self.alg != ALG_ED25519 {
+            return None;
+        }
+        // 32 bytes are 44 characters of padded base64; anything else is refused before it is decoded.
+        if self.public.len() != 44 {
+            return None;
+        }
+        let raw = B64.decode(self.public.as_bytes()).ok()?;
+        let public: [u8; 32] = raw.try_into().ok()?;
+        (key_id(&public) == self.keyid).then_some(public)
+    }
+
+    /// `not_before_ms <= now < not_after_ms`.
+    pub fn valid_at(&self, now_ms: u64) -> bool {
+        self.not_before_ms <= now_ms && self.not_after_ms.is_none_or(|end| now_ms < end)
+    }
 }
 
 impl TrustedKeys {
@@ -84,25 +123,91 @@ impl TrustedKeys {
     pub fn embedded() -> &'static TrustedKeys {
         static EMBEDDED: std::sync::OnceLock<TrustedKeys> = std::sync::OnceLock::new();
         EMBEDDED.get_or_init(|| {
-            serde_json::from_str(include_str!("../../../release/trusted-keys.json")).unwrap_or_else(|e| {
+            TrustedKeys::parse(include_str!("../../../release/trusted-keys.json").as_bytes()).unwrap_or_else(|e| {
                 tracing::error!("release/trusted-keys.json is not valid, no release key is trusted: {e}");
                 TrustedKeys::default()
             })
         })
     }
 
+    /// Parse a key set read from disk (the stored, rotated copy). Size-capped; an unknown `format` is
+    /// refused rather than half understood. Individual malformed keys are *kept* here and skipped by
+    /// [`TrustedKeys::usable`], so a damaged entry never takes the good ones down with it.
     pub fn parse(bytes: &[u8]) -> Result<TrustedKeys> {
-        Ok(serde_json::from_slice(bytes)?)
+        if bytes.len() > MAX_KEYS_BYTES {
+            return Err(ReleaseError::TooLarge { what: "the key set".into(), size: len64(bytes.len()), limit: len64(MAX_KEYS_BYTES) });
+        }
+        if !is_json_object(bytes) {
+            return Err(ReleaseError::BadKeys("not a key set: it is not a JSON object".into()));
+        }
+        let keys: TrustedKeys = serde_json::from_slice(bytes).map_err(|e| ReleaseError::BadKeys(format!("not a key set: {e}")))?;
+        if keys.format != 1 {
+            return Err(ReleaseError::BadKeys(format!("key set format {} is not understood", keys.format)));
+        }
+        Ok(keys)
     }
 
     /// Whichever of the embedded and the stored (rotated) set has the higher `serial`; embedded wins ties (§5.5).
-    pub fn effective(_embedded: &TrustedKeys, _stored: Option<&TrustedKeys>) -> TrustedKeys {
-        todo!("work package A")
+    pub fn effective(embedded: &TrustedKeys, stored: Option<&TrustedKeys>) -> TrustedKeys {
+        match stored {
+            Some(stored) if stored.serial > embedded.serial => stored.clone(),
+            _ => embedded.clone(),
+        }
     }
 
     /// Keys usable at `now_ms` (`not_before_ms <= now < not_after_ms`, a supported `alg`, a well-formed `public`
-    /// whose `keyid` matches).
-    pub fn usable(&self, _now_ms: u64) -> Vec<&TrustedKey> {
-        todo!("work package A")
+    /// whose `keyid` matches). A `keyid` listed twice is returned once (the first entry).
+    pub fn usable(&self, now_ms: u64) -> Vec<&TrustedKey> {
+        let mut seen: Vec<&str> = Vec::new();
+        let mut out = Vec::new();
+        for key in &self.keys {
+            if key.valid_at(now_ms) && key.public_bytes().is_some() && !seen.contains(&key.keyid.as_str()) {
+                seen.push(&key.keyid);
+                out.push(key);
+            }
+        }
+        out
+    }
+
+    /// How many distinct keys must sign: the declared threshold, but never less than 1 (a threshold of 0 would
+    /// accept a signature file with no signatures at all).
+    pub fn required(&self) -> usize {
+        usize::try_from(self.threshold).unwrap_or(usize::MAX).max(1)
+    }
+}
+
+impl KeyStatement {
+    /// §5.5 shape rules for a *new* key set, applied before a statement is accepted: format 1, between 1 and
+    /// [`MAX_KEYS`] keys, every key well formed (so the set cannot be a trap that nobody can sign with), unique
+    /// key ids, and `1 <= threshold <= keys`. An empty set is refused here: it would end updates for good, and
+    /// "no keys" is expressed by *not* shipping any, not by a signed statement.
+    pub fn check_shape(&self) -> Result<()> {
+        let bad = |why: String| ReleaseError::BadKeys(why);
+        if self.format != 1 {
+            return Err(bad(format!("key statement format {} is not understood", self.format)));
+        }
+        if self.keys.is_empty() || self.keys.len() > MAX_KEYS {
+            return Err(bad(format!("a key statement lists 1 to {MAX_KEYS} keys, this one lists {}", self.keys.len())));
+        }
+        let mut ids: Vec<&str> = Vec::new();
+        for key in &self.keys {
+            if key.public_bytes().is_none() {
+                return Err(bad(format!("key {} is malformed (alg, public key and keyid must agree)", show(&key.keyid))));
+            }
+            if ids.contains(&key.keyid.as_str()) {
+                return Err(bad(format!("key {} is listed twice", show(&key.keyid))));
+            }
+            ids.push(&key.keyid);
+        }
+        let threshold = usize::try_from(self.threshold).unwrap_or(usize::MAX);
+        if threshold == 0 || threshold > self.keys.len() {
+            return Err(bad(format!("threshold {} does not fit {} keys", self.threshold, self.keys.len())));
+        }
+        Ok(())
+    }
+
+    /// The key set this statement installs.
+    pub fn into_trusted(self) -> TrustedKeys {
+        TrustedKeys { format: 1, serial: self.serial, threshold: self.threshold, keys: self.keys }
     }
 }

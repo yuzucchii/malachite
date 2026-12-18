@@ -11,6 +11,12 @@ pub enum ReleaseError {
     BadSignature(String),
     #[error("the release manifest is not valid: {0}")]
     BadManifest(String),
+    #[error("the trusted key set or key statement is not valid: {0}")]
+    BadKeys(String),
+    /// `updates/state.json` exists but cannot be used. It is never reset automatically: forgetting the
+    /// highest version seen would reopen the rollback window (§5.6 step 8).
+    #[error("the update state file {path} cannot be used: {reason}. It is not reset automatically, because that would allow old releases to be installed again: fix it, or delete it if you accept that")]
+    BadState { path: String, reason: String },
     #[error("{what} is too large ({size} bytes, the limit is {limit})")]
     TooLarge { what: String, size: u64, limit: u64 },
     #[error("the manifest is for {found}, this machine needs {wanted}")]

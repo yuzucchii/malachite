@@ -1,28 +1,94 @@
-//! Quiesce / resume before a restart (docs/specs/updates.md §7.3). **Owner: work package D (`buildinfo`)**;
-//! Phase-0 stub (nothing is refused yet).
+//! Quiesce / resume before a restart (docs/specs/updates.md §7.3).
+//!
+//! Before sub-zero swaps the binaries and restarts mlcd it asks mlcd to *quiesce*: stop taking new work and
+//! let the running turns finish, so that the restart cuts as little as possible.
+//!
+//! * **What is refused** (`ErrorCode::Unavailable`, [`REFUSAL`]): everything that would start new work, at the
+//!   points where it starts: human `SendMessage`/`PostMessage` (`Core::post_human`), a spawn with an initial
+//!   prompt, every hand-over to an agent's mailbox (`Core::send_delivery`: mentions, the routing rule,
+//!   "Bring online", scheduled runs for an agent, the Chordinator's hand-offs), an agent forwarding a message
+//!   to another agent, and posting a fired schedule run (it stays in sub-zero's outbox and the next mlcd
+//!   delivers it: at-least-once, nothing is lost).
+//! * **What never is**: reads (`History`, `List*`, …), `Hello`, `Subscribe`, `Shutdown`, `CancelMessage`,
+//!   `Quiesce` itself and `Resume`. They are not gated at all: only the places above look at the flag.
+//! * **How long**: the flag stays set until the process exits or `Resume`. A new daemon starts un-quiesced
+//!   (the flag lives in `Core`, never on disk), so a restart is the way out.
+//! * **Not guaranteed**: a turn that is already running may still queue what its agent does next (a tool call
+//!   that posts to another room is refused, but an input that was in the agent's mailbox before the flag was
+//!   set still runs). `busy_agents` counts those too, so the caller sees them at the deadline.
 
 use crate::core::{Core, RpcResult};
+use mlc_protocol::lifecycle::Lifecycle;
 use mlc_protocol::*;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-/// Quiesce state of one daemon (a field of `Core`). Work package D owns this type and may extend it.
+/// The sentence a refused request carries (the update flow shows it as is).
+pub(crate) const REFUSAL: &str = "mlcd is restarting for an update";
+
+/// The longest a quiesce waits, whatever the caller asked for.
+const MAX_DEADLINE: Duration = Duration::from_secs(30 * 60);
+
+/// How often the wait looks at the agents again. Turn ends are events on the bus, but a poll is enough here:
+/// the wait is measured in minutes, and 100 ms never shows.
+const POLL: Duration = Duration::from_millis(100);
+
+/// Quiesce state of one daemon (a field of `Core`).
 #[derive(Default)]
 pub(crate) struct State {
-    #[allow(dead_code)] // set by `quiesce`, read by `is_quiesced`: package D
-    pub(crate) on: AtomicBool,
+    /// Set by `quiesce`, cleared by `resume`; read at every place new work starts.
+    on: AtomicBool,
 }
 
-/// `Request::Quiesce`: stop accepting new work, wait for busy agents up to `deadline_ms`.
-pub(crate) async fn quiesce(_core: &Arc<Core>, _deadline_ms: u64) -> RpcResult<Response> {
-    Err(RpcError::new(ErrorCode::Unavailable, "quiesce is not implemented yet"))
+/// How many agents have a turn running or about to run (an input waiting in the mailbox is a turn that is
+/// about to start).
+pub(crate) fn busy_agents(core: &Core) -> u32 {
+    let rts: Vec<_> = core.agents.read().values().cloned().collect();
+    let busy = rts
+        .iter()
+        .filter(|rt| rt.handle.is_alive())
+        .filter(|rt| rt.handle.info().state.lifecycle() == Lifecycle::Busy || rt.handle.has_pending_input())
+        .count();
+    u32::try_from(busy).unwrap_or(u32::MAX)
+}
+
+/// `Request::Quiesce`: stop accepting new work, wait for busy agents up to `deadline_ms` (at most 30 minutes).
+pub(crate) async fn quiesce(core: &Arc<Core>, deadline_ms: u64) -> RpcResult<Response> {
+    let started = Instant::now();
+    // Refuse first, then look: an agent that is idle now cannot be handed work between the look and the answer.
+    core.quiesce.on.store(true, Ordering::SeqCst);
+    tracing::info!(deadline_ms, "quiescing: new work is refused until the restart");
+    let deadline = Duration::from_millis(deadline_ms).min(MAX_DEADLINE);
+    let mut busy = busy_agents(core);
+    while busy > 0 && started.elapsed() < deadline && core.quiesce.on.load(Ordering::SeqCst) && !core.is_shutting_down() {
+        let left = deadline.saturating_sub(started.elapsed());
+        tokio::time::sleep(POLL.min(left)).await;
+        busy = busy_agents(core);
+    }
+    let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    tracing::info!(busy, waited_ms, "quiesce answered");
+    Ok(Response::Quiesced { busy_agents: busy, waited_ms })
 }
 
 /// `Request::Resume`.
-pub(crate) fn resume(_core: &Arc<Core>) {}
+pub(crate) fn resume(core: &Arc<Core>) {
+    if core.quiesce.on.swap(false, Ordering::SeqCst) {
+        tracing::info!("resumed: new work is accepted again");
+    }
+}
 
 /// Is new work being refused? Checked by the send and delivery paths.
-#[allow(dead_code)] // wired into those paths by work package D
-pub(crate) fn is_quiesced(_core: &Core) -> bool {
-    false
+pub(crate) fn is_quiesced(core: &Core) -> bool {
+    core.quiesce.on.load(Ordering::SeqCst)
+}
+
+/// The error every refused request gets.
+pub(crate) fn refusal() -> RpcError {
+    RpcError::new(ErrorCode::Unavailable, REFUSAL)
+}
+
+/// `Err(refusal())` while quiesced: the one line a request path needs before it starts new work.
+pub(crate) fn refuse_if_quiesced(core: &Core) -> RpcResult<()> {
+    if is_quiesced(core) { Err(refusal()) } else { Ok(()) }
 }

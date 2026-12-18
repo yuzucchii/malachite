@@ -304,6 +304,11 @@ impl Core {
     /// `AgentOn`: bring an agent online (start it if offline, restart it if in
     /// error), within the online cap; then deliver `deliver` to it.
     pub(crate) async fn agent_on(self: &Arc<Self>, agent: &AgentRef, deliver: Option<MessageId>) -> RpcResult<AgentSwitch> {
+        // Bringing an agent online only starts its actor, but handing it a message starts a turn: refuse that
+        // up front rather than answering "done" for a delivery that `send_delivery` would drop while quiesced.
+        if deliver.is_some() {
+            crate::quiesce::refuse_if_quiesced(self)?;
+        }
         let _guard = self.lifecycle.lock().await;
         let info = self.resolve_agent(agent)?;
         let message = match deliver {

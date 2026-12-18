@@ -8,6 +8,8 @@
 //! * One writer connection behind a mutex; every write runs in an IMMEDIATE
 //!   transaction. A small pool of `query_only` read connections serves reads
 //!   concurrently (WAL lets readers proceed while a write is in progress).
+//! * Before migrating an existing database, `open` snapshots it to `backups/` next to the file
+//!   ([`backup`], docs/specs/updates.md §7.5); a refused snapshot refuses the open.
 //! * All methods are synchronous; async callers should use `spawn_blocking`
 //!   for anything heavier than a single-row read.
 //! * Foreign keys cascade: deleting a category removes its channels, threads,
@@ -18,6 +20,7 @@
 //! * Upserts never use `INSERT OR REPLACE` (which would delete the row and
 //!   trigger cascades); they update in place.
 
+pub mod backup;
 mod agents;
 mod categories;
 mod codec;
@@ -28,6 +31,7 @@ mod permissions;
 mod schema;
 mod settings;
 
+pub use backup::{LastMigration, read_last_migration};
 pub use error::{Result, StoreError};
 pub use permissions::Approval;
 pub use schema::SCHEMA_VERSION;
@@ -83,6 +87,8 @@ impl Store {
 
         let mut writer = Connection::open(&path)?;
         writer.busy_timeout(BUSY_TIMEOUT)?;
+        // Before ANY pragma that could write to the file: a refused snapshot leaves the database as it was.
+        let pending_backup = backup::prepare(&writer, &path)?;
         let mode: String = writer.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
         if !mode.eq_ignore_ascii_case("wal") {
             tracing::warn!(%mode, path = %path.display(), "could not enable WAL journal mode");
@@ -92,6 +98,9 @@ impl Store {
         writer.pragma_update(None, "temp_store", "MEMORY")?;
         writer.set_prepared_statement_cache_capacity(64);
         schema::migrate(&mut writer)?;
+        if let Some(pending) = pending_backup {
+            pending.finish();
+        }
 
         let readers = readers.max(1);
         let (pool_tx, pool_rx) = crossbeam_channel::bounded(readers);

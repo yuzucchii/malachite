@@ -22,12 +22,39 @@ use mlc_client::subzero::SzClient;
 use mlc_protocol::subzero::SzRequest;
 use std::time::Duration;
 
+// The identity `mlc_protocol::build::read_embedded` finds in this file without running it.
+mlc_protocol::embed_build_info!("malachite");
+
+/// `--build-info` / `--version` (docs/specs/updates.md §3.5): answered before anything else is initialised (no
+/// window, no socket, no logging), so that sub-zero and the updater can ask a binary who it is without side
+/// effects. Returns the exit code when a flag was handled.
+fn identity_flags(info: impl FnOnce() -> mlc_protocol::BuildInfo) -> Option<i32> {
+    let mut args = std::env::args().skip(1);
+    let flag = args.find(|a| matches!(a.as_str(), "--build-info" | "--version" | "-V"))?;
+    let info = info();
+    if flag == "--build-info" {
+        match serde_json::to_string_pretty(&info) {
+            Ok(json) => println!("{json}"),
+            Err(e) => {
+                eprintln!("malachite: cannot print the build info: {e}");
+                return Some(1);
+            }
+        }
+    } else {
+        println!("{} {} ({})", info.component, info.version, info.commit);
+    }
+    Some(0)
+}
+
 /// How long to wait for the sub-zero socket (launchd may still be starting it).
 const CONNECT_WAIT: Duration = Duration::from_secs(3);
 /// One-shot request deadline.
 const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
 
 fn main() {
+    if let Some(code) = identity_flags(|| mlc_protocol::build::current("malachite")) {
+        std::process::exit(code);
+    }
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let args = match gui::parse_args(argv.clone(), std::env::var("MLC_UI_MOCK").ok().as_deref()) {
         Ok(gui::Parsed::Run(a)) => a,

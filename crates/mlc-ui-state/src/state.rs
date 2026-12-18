@@ -4,8 +4,8 @@
 use crate::prefs::UiPrefs;
 use crate::source::ConnectionState;
 use mlc_protocol::subzero::{
-    BudgetUsage, DaemonInfo, EnforceAction, LifetimeKind, ProcInfo, ProcKey, ProcOwner, ProcState, SzEvent, UiBuild,
-    UiBuildStatus,
+    BudgetUsage, DaemonInfo, EnforceAction, LifetimeKind, ProcInfo, ProcKey, ProcOwner, ProcState, ReleaseInfo, SzEvent,
+    UiBuild, UiBuildStatus,
 };
 use mlc_protocol::*;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -230,7 +230,18 @@ pub struct StoreState {
     /// UI preferences (change them through the `AppStore` setters); part of
     /// the navigation metadata.
     pub prefs: UiPrefs,
-    /// Requests the source answered as not implemented (see [`Self::can`]).
+    /// What the connected mlcd said it is (its `Hello` answer); `None` for an mlcd that predates the handshake
+    /// or before the first connection. Set by the store on every (re)connect
+    /// ([`StoreState::learn_daemon_build`]); see `compat.rs`.
+    pub daemon_build: Option<BuildInfo>,
+    /// The identity of this app when the app set one ([`StoreState::set_self_build`]); see [`StoreState::self_build`].
+    pub(crate) self_build: Option<BuildInfo>,
+    /// The update service's status (`Event::UpdateChanged` and the `update_*` actions); see `updates.rs`.
+    pub update: UpdateStatus,
+    /// How many `UpdateChanged` events were applied (see `updates.rs`).
+    pub(crate) update_events: u64,
+    /// Requests the source answered as not implemented (see [`Self::can`]); only consulted for an mlcd that
+    /// sent no `BuildInfo`.
     unsupported: HashSet<ManageAction>,
     /// Bumped on every transition into `Connected`: a capability probe answer
     /// from an older connection is ignored.
@@ -246,10 +257,10 @@ pub struct StoreState {
 impl StoreState {
     pub fn new() -> Self { Self::default() }
 
-    fn touch(&mut self) { self.revision = self.revision.wrapping_add(1); }
+    pub(crate) fn touch(&mut self) { self.revision = self.revision.wrapping_add(1); }
 
     /// A navigation-metadata change (see [`StoreState::meta_revision`]).
-    fn touch_meta(&mut self) {
+    pub(crate) fn touch_meta(&mut self) {
         self.touch();
         self.meta_revision = self.revision;
     }
@@ -282,12 +293,19 @@ impl StoreState {
 
     // ───────────────────────────── capabilities ─────────────────────────────
 
-    /// Whether the source implements `action`. True until the store's probe on
-    /// connect finds an mlcd older than the management requests (then all of
-    /// them turn false), or until a request of that kind is answered "not
-    /// available yet" / "unsupported request". Reset on reconnect. Menus use it
-    /// to disable the entry.
-    pub fn can(&self, action: ManageAction) -> bool { !self.unsupported.contains(&action) }
+    /// Whether the source implements `action`. An mlcd that reported its
+    /// [`BuildInfo`] is believed: the action is available iff it provides the
+    /// capability ([`ManageAction::capability`]). For an mlcd that sent none this is
+    /// true until the store's probe on connect finds an mlcd older than the
+    /// management requests (then all of them turn false), or until a request of
+    /// that kind is answered "not available yet" / "unsupported request".
+    /// Reset on reconnect. Menus use it to disable the entry.
+    pub fn can(&self, action: ManageAction) -> bool {
+        match &self.daemon_build {
+            Some(build) => build.provides(action.capability()),
+            None => !self.unsupported.contains(&action),
+        }
+    }
 
     /// Record that the source does not implement `action`. Returns whether that is news.
     pub(crate) fn mark_unsupported(&mut self, action: ManageAction) -> bool {
@@ -1065,8 +1083,10 @@ impl StoreState {
                 return followup;
             }
             Event::Lagged { .. } => return Followup::RefetchAll,
-            // The update service (docs/specs/updates.md §8): work package G keeps the status.
-            Event::UpdateChanged(_) => {}
+            Event::UpdateChanged(status) => {
+                self.update_events = self.update_events.wrapping_add(1);
+                self.set_update(status.clone());
+            }
 
             // ── merges waiting for decisions ──
             Event::MergePending { category, merge } | Event::MergeResolved { category, merge, .. } => {
@@ -1458,12 +1478,21 @@ pub struct SubzeroState {
     /// Recent enforcement steps, newest last.
     pub enforcements: VecDeque<EnforcementNotice>,
     pub rollback: Option<RollbackNotice>,
+    /// Installed releases, newest first (`updates.rs`).
+    pub releases: Vec<ReleaseInfo>,
+    /// The last release rollback (`SzEvent::ReleaseRolledBack`), shown until dismissed.
+    pub release_rollback: Option<crate::updates::ReleaseRollbackNotice>,
+    /// The last time a custom UI gave way to the shipped one (`SzEvent::UiFellBack`), shown until dismissed.
+    pub ui_fallback: Option<crate::updates::UiFallbackNotice>,
+    /// Daemons known to run from a replaced binary, learned from `SzEvent::DaemonStale` (the daemon list's own
+    /// `stale` flag is the other source).
+    pub stale_daemons: BTreeMap<String, crate::updates::StaleNotice>,
     /// Bumped on every change of this slice (finer than `StoreState::revision`).
     pub revision: u64,
 }
 
 impl SubzeroState {
-    fn bump(&mut self) -> bool {
+    pub(crate) fn bump(&mut self) -> bool {
         self.revision = self.revision.wrapping_add(1);
         true
     }
@@ -1522,14 +1551,24 @@ impl SubzeroState {
 
     pub fn set_daemons(&mut self, mut daemons: Vec<DaemonInfo>) -> bool {
         daemons.sort_by(|a, b| a.name.cmp(&b.name));
+        // The list carries each daemon's `stale` flag: it supersedes what events said before.
+        let cleared = !self.stale_daemons.is_empty();
+        self.stale_daemons.clear();
         if self.daemons == daemons {
-            return false;
+            return if cleared { self.bump() } else { false };
         }
         self.daemons = daemons;
         self.bump()
     }
 
     pub fn upsert_daemon(&mut self, d: DaemonInfo) -> bool {
+        // A fresh report of this daemon (a restart clears `stale`) supersedes an earlier stale notice.
+        let cleared = self.stale_daemons.remove(&d.name).is_some();
+        let changed = self.upsert_daemon_info(d);
+        if cleared && !changed { self.bump() } else { changed }
+    }
+
+    fn upsert_daemon_info(&mut self, d: DaemonInfo) -> bool {
         match self.daemons.iter_mut().find(|x| x.name == d.name) {
             Some(x) if *x == d => return false,
             Some(x) => *x = d,
@@ -1638,8 +1677,11 @@ impl SubzeroState {
             }
             // C3: schedules are not in the slice yet.
             SzEvent::ScheduleChanged(_) | SzEvent::ScheduleRemoved { .. } | SzEvent::ScheduleFired(_) => false,
-            // Releases (docs/specs/updates.md): the slice learns about them in work package G.
-            SzEvent::UiFellBack { .. } | SzEvent::ReleaseChanged(_) | SzEvent::ReleaseRolledBack { .. } | SzEvent::DaemonStale { .. } => false,
+            // Releases (docs/specs/updates.md §7, §10.2): `updates.rs`.
+            SzEvent::UiFellBack { from, to, reason } => self.ui_fell_back(from, to, reason),
+            SzEvent::ReleaseChanged(r) => self.upsert_release(r.clone()),
+            SzEvent::ReleaseRolledBack { from, to, reason } => self.release_rolled_back(from, to, reason),
+            SzEvent::DaemonStale { name, running_since_ms, binary_mtime_ms } => self.daemon_stale(name, *running_since_ms, *binary_mtime_ms),
         }
     }
 

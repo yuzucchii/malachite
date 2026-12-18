@@ -28,12 +28,30 @@
 //!   mtime. While `current` is such an import and the shipped binary changes
 //!   (Malachite was updated or rebuilt), [`UiBuilds::current_binary`] imports
 //!   the new one and makes it current. Builds staged by agents are never
-//!   overridden this way.
+//!   overridden this way (dev mode, no active release).
+//!
+//! ## Release policy (docs/specs/updates.md §10.2)
+//! With an active release ([`UiSupervisor::set_release`]) the UI follows the release instead of file mtimes:
+//! * `current` is a **shipped import**: the release's `bin/malachite-ui` becomes current when it differs.
+//! * `current` is **staged** (a custom build) and compatible with the release
+//!   (`built.api >= release.min_peer_api && release.api >= built.min_peer_api`): kept; `UiBuild.behind_release`
+//!   tells the GUI when the release is newer than what the build is based on. A build that carries no embedded
+//!   identity is compatible only while the release has not changed since it was staged, and says so in its note.
+//! * `current` is staged and **incompatible** (or its binary is unreadable): the release's shipped UI becomes
+//!   current, the custom build becomes `previous` with status `Stale` and `SzEvent::UiFellBack` is emitted. The
+//!   custom build is kept: a person can still apply it or roll back to it, and that explicit choice is respected
+//!   until the next release change (`Meta::accepted_release`).
+//! * The identity of a build (`built_against`) is read from the file with `mlc_protocol::build::read_embedded`;
+//!   a staged binary is never executed to learn what it is.
+//!
+//! Nothing here deletes a build for being stale and nothing restarts the UI: the caller does that when the
+//! returned events say `current` changed.
 //! * No thread per child: the child is reaped with `try_wait` from
 //!   [`UiSupervisor::tick`] / [`UiSupervisor::on_exit`]. The UI runs in its own
 //!   process group; [`UiSupervisor::stop`] sends SIGTERM to the group, then SIGKILL.
 
 use anyhow::{Context, bail};
+use mlc_protocol::build::{BuildInfo, read_embedded};
 use mlc_protocol::subzero::*;
 use mlc_protocol::{Millis, now_ms};
 use serde::{Deserialize, Serialize};
@@ -87,6 +105,101 @@ struct Meta {
     /// Set on builds imported from the shipped binary: that file's mtime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shipped_mtime_ms: Option<Millis>,
+    /// Absent in builds from before the release policy: see [`Meta::origin`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<UiOrigin>,
+    /// Shipped imports: the release (`<version>+<commit>`) the binary came from. `None` in dev mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release: Option<String>,
+    /// Identity read from the file at import time (never by running it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    built_against: Option<BuildInfo>,
+    /// Staged builds: the release that was active when the build was staged (`None`: dev mode or older).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    staged_under: Option<String>,
+    /// A person applied (or rolled back to) this build while this release was active: the policy leaves their
+    /// choice alone until the release changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    accepted_release: Option<String>,
+}
+
+impl Meta {
+    /// Builds from before `origin` existed: those imported from the shipped binary remembered its mtime.
+    fn origin(&self) -> UiOrigin {
+        self.origin.unwrap_or(if self.shipped_mtime_ms.is_some() { UiOrigin::Shipped } else { UiOrigin::Staged })
+    }
+}
+
+/// Appended to the note of a custom build whose binary carries no identity.
+const UNVERIFIED_NOTE: &str = "unverified: no embedded build identity";
+
+/// Semver precedence compare (`a < b`), tolerant: `None` when either side does not parse. Build metadata is
+/// ignored. Kept here because sub-zero carries no semver dependency.
+fn semver_cmp(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    fn parse(v: &str) -> Option<([u64; 3], Vec<String>)> {
+        let v = v.trim();
+        let v = v.split_once('+').map_or(v, |(core, _)| core);
+        let (core, pre) = match v.split_once('-') {
+            Some((c, p)) => (c, p.split('.').map(str::to_string).collect()),
+            None => (v, Vec::new()),
+        };
+        let mut nums = [0u64; 3];
+        let mut parts = core.split('.');
+        for slot in nums.iter_mut() {
+            *slot = parts.next()?.parse().ok()?;
+        }
+        if parts.next().is_some() || pre.iter().any(|p| p.is_empty()) {
+            return None;
+        }
+        Some((nums, pre))
+    }
+    let (an, ap) = parse(a)?;
+    let (bn, bp) = parse(b)?;
+    match an.cmp(&bn) {
+        Ordering::Equal => {}
+        o => return Some(o),
+    }
+    match (ap.is_empty(), bp.is_empty()) {
+        (true, true) => return Some(Ordering::Equal),
+        (true, false) => return Some(Ordering::Greater),
+        (false, true) => return Some(Ordering::Less),
+        _ => {}
+    }
+    for (x, y) in ap.iter().zip(&bp) {
+        let o = match (x.parse::<u64>(), y.parse::<u64>()) {
+            (Ok(x), Ok(y)) => x.cmp(&y),
+            (Ok(_), Err(_)) => Ordering::Less,
+            (Err(_), Ok(_)) => Ordering::Greater,
+            (Err(_), Err(_)) => x.cmp(y),
+        };
+        if o != Ordering::Equal {
+            return Some(o);
+        }
+    }
+    Some(ap.len().cmp(&bp.len()))
+}
+
+/// Do two files have identical bytes? (A missing or unreadable file never equals anything.)
+fn same_content(a: &Path, b: &Path) -> bool {
+    let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) else { return false };
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() {
+        return false;
+    }
+    let (Ok(mut fa), Ok(mut fb)) = (fs::File::open(a), fs::File::open(b)) else { return false };
+    let (mut x, mut y) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+    loop {
+        let n = match fa.read(&mut x) {
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+        if n == 0 {
+            return true;
+        }
+        if fb.read_exact(&mut y[..n]).is_err() || x[..n] != y[..n] {
+            return false;
+        }
+    }
 }
 
 /// Is `path` an executable Mach-O file (thin 64-bit or fat)?
@@ -126,10 +239,13 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 
 pub struct UiBuilds {
     pub dir: PathBuf,
+    /// The active release (`None`: dev mode). Set by [`UiSupervisor::set_release`]; it tags new imports and
+    /// lets [`UiBuild::behind_release`] be computed.
+    release: parking_lot::Mutex<Option<ReleaseFacts>>,
 }
 
 impl UiBuilds {
-    pub fn new(dir: impl Into<PathBuf>) -> Self { Self { dir: dir.into() } }
+    pub fn new(dir: impl Into<PathBuf>) -> Self { Self { dir: dir.into(), release: parking_lot::Mutex::new(None) } }
 
     /// Directory of build `id`.
     pub fn build_dir(&self, id: &str) -> PathBuf { self.dir.join(id) }
@@ -179,20 +295,35 @@ impl UiBuilds {
     }
 
     fn to_build(&self, m: Meta, current: Option<&str>, previous: Option<&str>) -> UiBuild {
+        let origin = m.origin();
+        let behind_release = match (&*self.release.lock(), &m.built_against, origin) {
+            (Some(f), Some(b), UiOrigin::Staged) if semver_cmp(&b.version, &f.version) == Some(std::cmp::Ordering::Less) => {
+                Some(f.version.clone())
+            }
+            _ => None,
+        };
         UiBuild {
             path: self.binary_path(&m.id),
             current: current == Some(m.id.as_str()),
             previous: previous == Some(m.id.as_str()),
+            release: if origin == UiOrigin::Shipped { m.release } else { None },
             id: m.id,
             created_ms: m.created_ms,
             status: m.status,
             note: m.note,
-            origin: UiOrigin::default(),
-            built_against: None,
-            release: None,
-            behind_release: None,
+            origin,
+            built_against: m.built_against,
+            behind_release,
         }
     }
+
+    fn update_meta(&self, id: &str, f: impl FnOnce(&mut Meta)) -> anyhow::Result<()> {
+        let mut m = self.read_meta(id)?;
+        f(&mut m);
+        Self::write_meta(&self.build_dir(id), &m)
+    }
+
+    fn set_facts(&self, facts: Option<ReleaseFacts>) { *self.release.lock() = facts; }
 
     /// One build, with current/previous flags.
     pub fn get(&self, id: &str) -> anyhow::Result<UiBuild> {
@@ -235,6 +366,8 @@ impl UiBuilds {
         note: Option<String>,
         status: UiBuildStatus,
         shipped_mtime_ms: Option<Millis>,
+        origin: UiOrigin,
+        release: Option<String>,
     ) -> anyhow::Result<UiBuild> {
         verify_macho(binary)?;
         fs::create_dir_all(&self.dir).with_context(|| format!("cannot create {}", self.dir.display()))?;
@@ -245,7 +378,23 @@ impl UiBuilds {
             let dst = staging.join(UI_BINARY);
             fs::copy(binary, &dst).with_context(|| format!("cannot copy {}", binary.display()))?;
             fs::set_permissions(&dst, fs::Permissions::from_mode(0o755))?;
-            let meta = Meta { id: id.clone(), created_ms: now_ms(), status, note, shipped_mtime_ms };
+            let staged_under = match origin {
+                UiOrigin::Staged => self.release.lock().as_ref().map(|f| f.id.clone()),
+                UiOrigin::Shipped => None,
+            };
+            let meta = Meta {
+                id: id.clone(),
+                created_ms: now_ms(),
+                status,
+                note,
+                shipped_mtime_ms,
+                origin: Some(origin),
+                release,
+                // Read from the copy that will run, from the file, never by executing it.
+                built_against: read_embedded(&dst),
+                staged_under,
+                accepted_release: None,
+            };
             Self::write_meta(&staging, &meta)?;
             fs::rename(&staging, self.build_dir(&id))?;
             Ok(())
@@ -260,11 +409,27 @@ impl UiBuilds {
     /// Copy `binary` into a new build dir (status Candidate). Verifies it is an
     /// executable Mach-O file.
     pub fn stage(&self, binary: &Path, note: Option<String>) -> anyhow::Result<UiBuild> {
-        self.import(binary, note, UiBuildStatus::Candidate, None)
+        self.import(binary, note, UiBuildStatus::Candidate, None, UiOrigin::Staged, None)
     }
 
-    /// previous ← current, current ← `id`. Applying the current build is a no-op.
+    /// previous ← current, current ← `id`. Applying the current build is a no-op. A person applying a build
+    /// (even a `Stale` one) is respected by the release policy until the release changes.
     pub fn apply(&self, id: &str) -> anyhow::Result<UiBuild> {
+        let b = self.switch_to(id)?;
+        self.accept(id);
+        self.get(&b.id)
+    }
+
+    /// Remember that a person chose build `id` under the active release.
+    fn accept(&self, id: &str) {
+        let Some(rid) = self.release.lock().as_ref().map(|f| f.id.clone()) else { return };
+        if let Err(e) = self.update_meta(id, |m| m.accepted_release = Some(rid)) {
+            tracing::warn!("cannot record the choice of UI build {id}: {e:#}");
+        }
+    }
+
+    /// The link swap behind [`UiBuilds::apply`], without recording a person's choice (policy and imports).
+    fn switch_to(&self, id: &str) -> anyhow::Result<UiBuild> {
         self.read_meta(id)?;
         let cur = self.current_id();
         if cur.as_deref() != Some(id) {
@@ -283,6 +448,7 @@ impl UiBuilds {
         self.set_link(CURRENT, Some(&to))?;
         // Keep the old current as `previous` so the rollback can be undone.
         self.set_link(PREVIOUS, from.as_deref())?;
+        self.accept(&to);
         Ok((from.unwrap_or_default(), to))
     }
 
@@ -313,8 +479,10 @@ impl UiBuilds {
             Some(format!("shipped: {}", shipped.display())),
             UiBuildStatus::Good,
             shipped_mtime,
+            UiOrigin::Shipped,
+            None,
         )?;
-        self.apply(&b.id)?;
+        self.switch_to(&b.id)?;
         tracing::info!("imported shipped UI {} as build {}", shipped.display(), b.id);
         Ok((b.id, b.path))
     }
@@ -354,6 +522,173 @@ impl UiBuilds {
             }
         }
         Ok(removed)
+    }
+}
+
+/// What the §10.2 policy decided about a custom build.
+enum Verdict {
+    Keep { unverified: bool },
+    Fallback { reason: String },
+}
+
+impl UiBuilds {
+    /// Judge the staged build `m` against the release (spec §10.2, rules 2 to 4).
+    fn judge(&self, m: &mut Meta, facts: &ReleaseFacts) -> Verdict {
+        let bin = self.binary_path(&m.id);
+        if let Err(e) = verify_macho(&bin) {
+            return Verdict::Fallback { reason: format!("custom UI build {} cannot be used: {e:#}", m.id) };
+        }
+        // Builds staged before identities were read: look once, from the file.
+        if m.built_against.is_none() {
+            m.built_against = read_embedded(&bin);
+        }
+        if m.accepted_release.as_deref() == Some(facts.id.as_str()) {
+            return Verdict::Keep { unverified: m.built_against.is_none() };
+        }
+        match &m.built_against {
+            Some(b) => {
+                if b.api < facts.min_peer_api {
+                    Verdict::Fallback {
+                        reason: format!(
+                            "custom UI build {} (api {}) is older than release {} accepts (min peer api {})",
+                            m.id, b.api, facts.id, facts.min_peer_api
+                        ),
+                    }
+                } else if facts.api < b.min_peer_api {
+                    Verdict::Fallback {
+                        reason: format!(
+                            "release {} (api {}) is older than custom UI build {} accepts (min peer api {})",
+                            facts.id, facts.api, m.id, b.min_peer_api
+                        ),
+                    }
+                } else {
+                    Verdict::Keep { unverified: false }
+                }
+            }
+            // Nothing is known about the build: trust it only while nothing changed under it. A build staged
+            // before any release was known (dev mode, older Malachite) counts as staged under another release.
+            None if m.staged_under.as_deref() == Some(facts.id.as_str()) => Verdict::Keep { unverified: true },
+            None => Verdict::Fallback {
+                reason: format!(
+                    "custom UI build {} carries no build identity and release {} was activated after it was staged",
+                    m.id, facts.id
+                ),
+            },
+        }
+    }
+
+    /// The shipped UI of `facts` as a build: reuse a usable import of this very release, else import
+    /// `<bin_dir>/malachite-ui`.
+    fn shipped_for(&self, facts: &ReleaseFacts) -> anyhow::Result<UiBuild> {
+        let reusable = self.list()?.into_iter().find(|b| {
+            b.origin == UiOrigin::Shipped
+                && b.release.as_deref() == Some(facts.id.as_str())
+                && b.status != UiBuildStatus::Bad
+                && verify_macho(&b.path).is_ok()
+        });
+        if let Some(b) = reusable {
+            return Ok(b);
+        }
+        let shipped = facts.bin_dir.join(UI_BINARY);
+        let b = self
+            .import(
+                &shipped,
+                Some(format!("shipped: {}", shipped.display())),
+                UiBuildStatus::Good,
+                None,
+                UiOrigin::Shipped,
+                Some(facts.id.clone()),
+            )
+            .with_context(|| format!("release {} has no usable {UI_BINARY}", facts.id))?;
+        tracing::info!("imported the UI of release {} as build {}", facts.id, b.id);
+        Ok(b)
+    }
+
+    /// Apply the release policy (docs/specs/updates.md §10.2). `announce`: the release changed since the last
+    /// call, so a kept custom build is re-announced (its `behind_release` may have changed). Idempotent: a
+    /// second call with the same facts changes nothing and returns no events. Never restarts anything.
+    fn enforce_policy(&self, facts: &ReleaseFacts, announce: bool) -> anyhow::Result<Vec<SzEvent>> {
+        let mut events = Vec::new();
+        let cur = self.current_id();
+        let meta = cur.as_deref().and_then(|id| match self.read_meta(id) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                tracing::warn!("current UI build {id} is unreadable: {e:#}");
+                None
+            }
+        });
+        let Some(mut meta) = meta else {
+            // Nothing usable is current: take the release's UI.
+            let b = self.shipped_for(facts)?;
+            self.switch_to(&b.id)?;
+            events.push(SzEvent::UiBuildChanged(self.get(&b.id)?));
+            return Ok(events);
+        };
+        let cur_id = meta.id.clone();
+
+        if meta.origin() == UiOrigin::Shipped {
+            // Rule 1: follow the release.
+            if meta.release.as_deref() == Some(facts.id.as_str()) {
+                return Ok(events);
+            }
+            let shipped = facts.bin_dir.join(UI_BINARY);
+            if same_content(&self.binary_path(&cur_id), &shipped) {
+                // Same bytes under a new release id (an unchanged UI): adopt the tag, import nothing.
+                self.update_meta(&cur_id, |m| {
+                    m.release = Some(facts.id.clone());
+                    // The release owns this import now, not the dev-mode mtime refresh.
+                    m.shipped_mtime_ms = None;
+                })?;
+                events.push(SzEvent::UiBuildChanged(self.get(&cur_id)?));
+                return Ok(events);
+            }
+            let b = self.shipped_for(facts)?;
+            self.switch_to(&b.id)?;
+            events.push(SzEvent::UiBuildChanged(self.get(&b.id)?));
+            events.push(SzEvent::UiBuildChanged(self.get(&cur_id)?));
+            return Ok(events);
+        }
+
+        match self.judge(&mut meta, facts) {
+            Verdict::Keep { unverified } => {
+                let mut changed = announce;
+                let backfilled = self.read_meta(&cur_id).is_ok_and(|on_disk| on_disk.built_against.is_none())
+                    && meta.built_against.is_some();
+                let flag = unverified && !meta.note.as_deref().is_some_and(|n| n.contains(UNVERIFIED_NOTE));
+                if flag || backfilled {
+                    let built_against = meta.built_against.clone();
+                    self.update_meta(&cur_id, |m| {
+                        if m.built_against.is_none() {
+                            m.built_against = built_against;
+                        }
+                        if flag {
+                            m.note = Some(match m.note.take() {
+                                Some(n) if !n.is_empty() => format!("{n} ({UNVERIFIED_NOTE})"),
+                                _ => UNVERIFIED_NOTE.to_string(),
+                            });
+                        }
+                    })?;
+                    changed = true;
+                }
+                if changed {
+                    events.push(SzEvent::UiBuildChanged(self.get(&cur_id)?));
+                }
+            }
+            Verdict::Fallback { reason } => {
+                // Prepare the way back first so a failure leaves the custom build current and untouched.
+                let b = self.shipped_for(facts)?;
+                self.switch_to(&b.id)?;
+                // A build that crashed on probation stays Bad (both are "never auto-selected").
+                if meta.status != UiBuildStatus::Bad {
+                    self.mark(&cur_id, UiBuildStatus::Stale)?;
+                }
+                tracing::warn!("{reason}: fell back to the default UI {}", b.id);
+                events.push(SzEvent::UiFellBack { from: cur_id.clone(), to: b.id.clone(), reason });
+                events.push(SzEvent::UiBuildChanged(self.get(&cur_id)?));
+                events.push(SzEvent::UiBuildChanged(self.get(&b.id)?));
+            }
+        }
+        Ok(events)
     }
 }
 
@@ -397,6 +732,8 @@ struct Running {
 pub struct UiSupervisor {
     builds: UiBuilds,
     shipped: Option<PathBuf>,
+    /// The active release (`None`: dev mode, the mtime-based shipped import applies).
+    release: Option<ReleaseFacts>,
     run: String,
     args: Vec<String>,
     running: Option<Running>,
@@ -446,16 +783,23 @@ fn terminate(child: &mut Child, grace: Duration) {
 impl UiSupervisor {
     /// Tell the supervisor which release is active (`None`: dev mode) and apply the §10.2 policy: follow the
     /// shipped UI of the release, keep a compatible custom build, or fall back from an incompatible one. Does
-    /// **not** restart the UI; the returned events (`UiFellBack`, `UiBuildChanged`) are for the caller to publish.
-    /// **Phase-0 stub; owner: work package E (`sz-ui`).**
-    pub fn set_release(&mut self, _release: Option<ReleaseFacts>) -> anyhow::Result<UiDelta> {
-        Ok(UiDelta::default())
+    /// **not** restart the UI; the returned events (`UiFellBack`, `UiBuildChanged`) are for the caller to publish,
+    /// and `current` has changed iff one of them says so. Idempotent for the same release. Evaluated again at
+    /// every spawn (launch, crash restart), so a build staged or applied meanwhile is judged too.
+    pub fn set_release(&mut self, release: Option<ReleaseFacts>) -> anyhow::Result<UiDelta> {
+        let release_changed = self.release.as_ref().map(|f| &f.id) != release.as_ref().map(|f| &f.id);
+        self.release = release.clone();
+        self.builds.set_facts(release.clone());
+        let Some(facts) = release else { return Ok(UiDelta::default()) };
+        let events = self.builds.enforce_policy(&facts, release_changed)?;
+        Ok(UiDelta { started: None, events })
     }
 
     pub fn new(builds: UiBuilds, shipped: Option<PathBuf>, run: String) -> Self {
         Self {
             builds,
             shipped,
+            release: None,
             run,
             args: Vec::new(),
             running: None,
@@ -468,7 +812,19 @@ impl UiSupervisor {
 
     /// Spawn the current build. Does not touch `wanted` / backoff state.
     fn spawn(&mut self) -> anyhow::Result<UiDelta> {
-        let (id, bin) = self.builds.current_binary(self.shipped.as_deref())?;
+        let mut policy_events = Vec::new();
+        if let Some(facts) = self.release.clone() {
+            match self.builds.enforce_policy(&facts, false) {
+                Ok(ev) => policy_events = ev,
+                Err(e) => tracing::warn!("UI policy for release {} failed: {e:#}", facts.id),
+            }
+        }
+        // With a release the policy owns "which build", so the mtime-based dev-mode refresh stays out of it.
+        let shipped = match &self.release {
+            Some(f) => Some(f.bin_dir.join(UI_BINARY)),
+            None => self.shipped.clone(),
+        };
+        let (id, bin) = self.builds.current_binary(shipped.as_deref())?;
         let mut cmd = Command::new(&bin);
         cmd.args(&self.args)
             .env_remove(ENV_DEADLINE)
@@ -491,7 +847,7 @@ impl UiSupervisor {
         tracing::info!("UI build {id} started (pid {pid})");
         self.running = Some(Running { child, build: id, started_ms: now });
         self.restart_at = None;
-        Ok(UiDelta { started: Some(pid), events: Vec::new() })
+        Ok(UiDelta { started: Some(pid), events: policy_events })
     }
 
     fn backoff(&self) -> Duration {

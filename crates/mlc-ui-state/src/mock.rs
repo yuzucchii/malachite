@@ -129,6 +129,8 @@ struct Db {
     merges: HashMap<CategoryId, Vec<merges::MockMerge>>,
     /// Agentic UI: activity for the online cap, attachments (C4).
     agentic: agentic::MockAgentic,
+    /// The update service and the releases (`mock/updates.rs`).
+    updates: updates::MockUpdates,
 }
 
 /// Fake sub-zero state.
@@ -249,28 +251,36 @@ impl DataSource for MockSource {
     fn connection_state(&self) -> ConnectionState { ConnectionState::Connected }
 
     fn name(&self) -> &'static str { "mock" }
+
+    /// The mock is a complete daemon: it advertises every capability.
+    fn daemon_build(&self) -> Option<BuildInfo> { Some(self.inner.build()) }
 }
 
 impl MockInner {
     fn emit(&self, ev: Event) { self.subscribers.event(ev); }
 
+    /// The identity the mock advertises (in `Hello` and as [`DataSource::daemon_build`]): every capability,
+    /// today's schema.
+    fn build(&self) -> BuildInfo {
+        let mut build = mlc_protocol::build::current("mlcd");
+        build.store_schema = 4;
+        build
+    }
+
     fn handle(&self, this: &Arc<MockInner>, request: Request) -> Result<Response, String> {
         let mut db = self.db.lock();
         let db = &mut *db;
         Ok(match request {
-            Request::Hello { .. } => {
-                // The mock is a complete daemon: every capability, today's schema.
-                let mut build = mlc_protocol::build::current("mlcd");
-                build.store_schema = 4;
-                Response::Hello { protocol_version: PROTOCOL_VERSION, daemon_version: "mock".into(), build: Some(build) }
-            }
+            Request::Hello { .. } => Response::Hello { protocol_version: PROTOCOL_VERSION, daemon_version: "mock".into(), build: Some(self.build()) },
             Request::Quiesce { .. } => Response::Quiesced { busy_agents: 0, waited_ms: 0 },
             Request::Resume => Response::Ok,
-            // Updates: the mock answers a status; the GUI package (G) gives it a fake release to show.
-            Request::UpdateStatus => Response::Update(UpdateStatus { settings: Some(UpdateSettings::default()), ..Default::default() }),
-            Request::UpdateCheck | Request::UpdateDownload | Request::UpdateApply { .. } | Request::UpdateRollback | Request::UpdateCancel => {
-                return Err(rpc_err(ErrorCode::Unavailable, "updates are not available on the mock"));
-            }
+            // Updates: a believable fake release flow (`mock/updates.rs`).
+            req @ (Request::UpdateStatus
+            | Request::UpdateCheck
+            | Request::UpdateDownload
+            | Request::UpdateApply { .. }
+            | Request::UpdateRollback
+            | Request::UpdateCancel) => self.handle_update(this, db, req)?,
             Request::Subscribe { .. } | Request::Unsubscribe { .. } => Response::Ok,
 
             // ── categories ──
@@ -1514,7 +1524,7 @@ impl MockInner {
             SzRequest::ActivateRelease { .. } | SzRequest::RollbackRelease => {
                 return Err(sz_err(ErrorCode::Unavailable, "releases are not available on the mock"));
             }
-            SzRequest::ListReleases => SzResponse::Releases(vec![]),
+            SzRequest::ListReleases => SzResponse::Releases(Self::mock_releases(db)),
             SzRequest::Subscribe | SzRequest::RenewLease { .. } | SzRequest::LaunchUi { .. } | SzRequest::Shutdown => SzResponse::Ok,
             SzRequest::Status => {
                 SzResponse::Status(SzStatus {
@@ -1747,3 +1757,4 @@ mod manage;
 mod merges;
 mod schedules;
 mod seed;
+mod updates;

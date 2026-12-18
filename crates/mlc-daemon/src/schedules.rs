@@ -154,7 +154,10 @@ fn deliver(core: &Arc<Core>, client: &SzClient, seen: &AtomicU64, run: ScheduleR
     if run.seq <= seen.load(Ordering::SeqCst) {
         return;
     }
-    post(core, &run);
+    if !post(core, &run) {
+        // Quiesced: neither posted nor acknowledged, so the run stays in sub-zero's outbox for the next mlcd.
+        return;
+    }
     seen.fetch_max(run.seq, Ordering::SeqCst);
     let client = client.clone();
     let seq = run.seq;
@@ -167,8 +170,14 @@ fn deliver(core: &Arc<Core>, client: &SzClient, seen: &AtomicU64, run: ScheduleR
     });
 }
 
-/// Post a run to its target.
-fn post(core: &Arc<Core>, run: &ScheduleRun) {
+/// Post a run to its target. `false` when it was not posted because mlcd is quiesced for an update: a posted
+/// run can start an agent's turn and a new message, and the run is delivered again by the next mlcd
+/// (sub-zero keeps it until it is acknowledged).
+fn post(core: &Arc<Core>, run: &ScheduleRun) -> bool {
+    if crate::quiesce::is_quiesced(core) {
+        tracing::debug!(seq = run.seq, "schedule run held back: mlcd is quiesced");
+        return false;
+    }
     let text = run.render();
     match &run.target {
         ScheduleTarget::None => post_system(core, &text),
@@ -183,6 +192,7 @@ fn post(core: &Arc<Core>, run: &ScheduleRun) {
             None => post_system(core, &format!("{text}\n\n(Its agent no longer exists, so it is posted here.)")),
         },
     }
+    true
 }
 
 fn publish(core: &Arc<Core>, category: CategoryId, room: Room, text: &str) -> Message {

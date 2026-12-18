@@ -61,6 +61,10 @@ pub(super) struct StatusSnapshot {
     pub(super) queued: usize,
     /// `(supervised processes, processes that need you)` while sub-zero is linked.
     pub(super) subzero: Option<(usize, usize)>,
+    /// The compatibility banner under the titlebar (`compat_banner.rs`).
+    pub(super) banner: Option<mlc_ui_state::Banner>,
+    /// The "Update ready" / "Update available" / "mlcd needs restart" chip (`updates.rs`).
+    pub(super) update: Option<super::updates::Chip>,
 }
 
 impl StatusSnapshot {
@@ -76,6 +80,8 @@ impl StatusSnapshot {
             agents: store.agents.len(),
             queued: store.queue_count(),
             subzero: store.subzero.is_connected().then(|| (store.subzero.procs.len(), store.subzero.attention().len())),
+            banner: store.compat_banner(),
+            update: super::updates::Chip::of(store),
         }
     }
 }
@@ -567,6 +573,14 @@ impl MalachiteRoot {
                 })),
             )
         })
+        .children(s.update.as_ref().map(|chip| {
+            let (icon, tint) = (chip.icon(), if chip.urgent() { c.warning } else { c.accent });
+            clickable("update", chip.tip(), tight, tips, t)
+                .debug_selector(|| "status:update".into())
+                .child(glyph(icon).text_color(tint))
+                .when(!tight, |d| d.child(div().text_color(tint).child(chip.label())))
+                .on_click(cx.listener(|this, _, w, cx| this.open_settings(super::settings::Page::Updates, w, cx)))
+        }))
         .child(
             clickable("agents", format!("{} of {} agents online", s.agents_online, s.agents), tight, tips, t)
                 .child(glyph(icons::AGENT))

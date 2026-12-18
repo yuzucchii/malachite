@@ -34,11 +34,15 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         | Request::MemoryReview { .. }
         | Request::MemorySeedAliases { .. }
         | Request::MemorySeen { .. }) => return crate::memory::handle(core, req).await,
-        Request::Hello { .. } => Response::Hello {
-            protocol_version: PROTOCOL_VERSION,
-            daemon_version: crate::DAEMON_VERSION.into(),
-            build: Some(crate::hello::build_info()),
-        },
+        Request::Hello { client, build, .. } => {
+            // Only logged (debug): a client is never refused for its build (docs/specs/updates.md §3.4).
+            crate::hello::note_client(&client, build.as_ref());
+            Response::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                daemon_version: crate::DAEMON_VERSION.into(),
+                build: Some(crate::hello::build_info()),
+            }
+        }
         // ── restarts and updates (docs/specs/updates.md §7.3, §8) ──
         Request::Quiesce { deadline_ms } => return crate::quiesce::quiesce(core, deadline_ms).await,
         Request::Resume => {

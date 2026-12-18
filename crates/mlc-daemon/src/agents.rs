@@ -85,6 +85,11 @@ impl Core {
     pub fn post_agent_message(&self, ctx: &AgentCtx, room: Room, text: &str) -> Message {
         let msg = text_message(ctx.category, room, Author::Agent(ctx.agent), text);
         self.publish(Event::MessageCreated(msg.clone()));
+        // Forwarding wakes the other agents of the room (a new turn each): not while quiesced. The message
+        // itself is kept and shown, like any message to a room nobody is listening in.
+        if crate::quiesce::is_quiesced(self) {
+            return msg;
+        }
         for rt in self.live_agents_in_room(room) {
             let to = rt.handle.id();
             if to == ctx.agent {
@@ -166,6 +171,10 @@ impl Core {
             return Err(RpcError::bad_request("@chordinator is built in: every project has one already. Pick another name."));
         }
         self.category(category)?;
+        // An initial prompt starts a turn: refuse before anything (branch, room, record) is created.
+        if initial_prompt.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+            crate::quiesce::refuse_if_quiesced(self)?;
+        }
         let cat_rt = self.cat_rt(category)?;
         let backend = self.backend(&spec.provider).ok_or_else(|| {
             let mut known: Vec<String> = self.backends.read().keys().map(|p| p.to_string()).collect();

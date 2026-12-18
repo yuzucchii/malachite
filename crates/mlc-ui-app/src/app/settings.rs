@@ -1,5 +1,6 @@
 //! The settings dialog: Usage, Providers & subscriptions, Layout &
-//! appearance (with the font licenses).
+//! appearance (with the font licenses) and Updates & About (`updates.rs`,
+//! cmd-4: versions, signed releases, the update controls).
 //!
 //! Entry points (wired from `app.rs` / `chrome.rs` / `titlebar.rs`):
 //! * [`Page`] — which page to show; re-exported as `crate::SettingsPage`.
@@ -43,6 +44,7 @@ use super::MalachiteRoot;
 use super::accounts::{self, Accounts, ENVIRONMENTS, demo_providers};
 use super::appearance::ZOOM_RANGE;
 use super::chrome::Command;
+use super::updates;
 
 /// A settings page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,12 +52,15 @@ pub enum Page {
     Usage,
     Providers,
     Layout,
+    /// Versions, signed releases, update controls and the custom-UI line (`updates.rs`).
+    Updates,
 }
 
-const PAGES: [(Page, &str, &str, &str); 3] = [
+const PAGES: [(Page, &str, &str, &str); 4] = [
     (Page::Usage, "Usage", ic::USAGE, "usage"),
     (Page::Providers, "Providers & subscriptions", ic::PLUG, "providers"),
     (Page::Layout, "Layout & appearance", ic::LAYOUT, "layout"),
+    (Page::Updates, "Updates & About", ic::DOWNLOAD, "updates"),
 ];
 
 /// What the Usage page measures (Cost and Limits are demo only).
@@ -97,9 +102,11 @@ pub(super) struct Settings {
     /// Daemon sign-in waiting for the browser.
     pending: Option<ProviderId>,
     cancel_remove: FocusHandle,
-    focus: FocusHandle,
+    pub(super) focus: FocusHandle,
     previous: Option<FocusHandle>,
     refreshed: Option<Instant>,
+    /// What only the Updates & About page needs (`updates.rs`).
+    pub(super) updates: updates::PageState,
     _watch: [Subscription; 2],
     _refreshed: Option<Task<()>>,
     _tick: Option<Task<()>>,
@@ -154,12 +161,16 @@ impl MalachiteRoot {
             focus: focus.clone(),
             previous: w.focused(cx),
             refreshed: None,
+            updates: updates::PageState::default(),
             _watch: self.watch_settings(cx),
             _refreshed: None,
             _tick: demo.then(|| tick_countdowns(cx)),
         });
         w.focus(&focus, cx);
         self.chrome_changed(cx);
+        if page == Page::Updates {
+            self.updates_opened(cx);
+        }
         cx.notify();
     }
 
@@ -204,7 +215,13 @@ impl MalachiteRoot {
         let mut seen = self.store.read(cx).meta_revision;
         let store = cx.observe(&self.store, move |this, store, cx| {
             let s = store.read(cx);
+            // The update status moves without touching the metadata (download progress, a release applied):
+            // the Updates page compares what it shows itself.
+            let updates_moved = this.settings.as_mut().is_some_and(|d| d.page == Page::Updates && d.updates.watch(s));
             if s.meta_revision == seen {
+                if updates_moved {
+                    cx.notify();
+                }
                 return;
             }
             seen = s.meta_revision;
@@ -231,6 +248,9 @@ impl MalachiteRoot {
         if !matches!(action, Act::Remove(_)) {
             d.remove = None
         }
+        if !matches!(action, Act::Cancel) {
+            d.updates.cancel_confirm();
+        }
         match action {
             Act::Close => return self.close_settings(w, cx),
             Act::Page(page) => {
@@ -238,6 +258,9 @@ impl MalachiteRoot {
                 d.manage = None;
                 d.editor = None;
                 w.focus(&d.focus, cx);
+                if page == Page::Updates {
+                    self.updates_opened(cx);
+                }
             }
             Act::Manage(provider) => {
                 d.page = Page::Providers;
@@ -307,6 +330,7 @@ impl MalachiteRoot {
             Act::Save => self.save_editor(w, cx),
             Act::Cancel => {
                 d.editor = None;
+                d.updates.cancel_confirm();
                 w.focus(&d.focus, cx);
             }
             Act::Remove(id) => {
@@ -416,7 +440,7 @@ impl MalachiteRoot {
         let secondary = if cfg!(target_os = "macos") { mods.platform } else { mods.control };
         let action = match ev.keystroke.key.as_str() {
             "escape" if !mods.modified() => {
-                if d.editor.is_some() || d.remove.is_some() {
+                if d.editor.is_some() || d.remove.is_some() || d.updates.confirming() {
                     Act::Cancel
                 } else {
                     Act::Close
@@ -434,6 +458,7 @@ impl MalachiteRoot {
             "1" if secondary => Act::Page(Page::Usage),
             "2" if secondary => Act::Page(Page::Providers),
             "3" if secondary => Act::Page(Page::Layout),
+            "4" if secondary => Act::Page(Page::Updates),
             _ => return,
         };
         self.settings_action(action, w, cx);
@@ -484,13 +509,13 @@ fn browser_sign_in(p: &ProviderId) -> Option<&'static str> {
 }
 
 const PAGE_INSET: f32 = 28.;
-const PAGE_VERTICAL: f32 = 24.;
-const SECTION_GAP: f32 = 20.;
-const SECTION_INNER: f32 = 8.;
-const ROW_HEIGHT: f32 = 64.;
-const ROW_INSET: f32 = 16.;
+pub(super) const PAGE_VERTICAL: f32 = 24.;
+pub(super) const SECTION_GAP: f32 = 20.;
+pub(super) const SECTION_INNER: f32 = 8.;
+pub(super) const ROW_HEIGHT: f32 = 64.;
+pub(super) const ROW_INSET: f32 = 16.;
 
-fn page_heading(title: impl Into<SharedString>, description: impl Into<SharedString>, cx: &Context<MalachiteRoot>) -> Div {
+pub(super) fn page_heading(title: impl Into<SharedString>, description: impl Into<SharedString>, cx: &Context<MalachiteRoot>) -> Div {
     let t = cx.theme();
     line().flex_none().min_h(px(52.)).gap(px(12.)).child(
         stack()
@@ -514,11 +539,11 @@ fn provider_heading(p: &ProviderId, cx: &Context<MalachiteRoot>) -> Div {
         .child(spacer())
 }
 
-fn table(c: &Colors) -> Div {
+pub(super) fn table(c: &Colors) -> Div {
     stack().flex_none().rounded(px(15.)).border_1().border_color(c.border).bg(c.surface).overflow_hidden()
 }
 
-fn cell() -> Div {
+pub(super) fn cell() -> Div {
     stack().flex_1().min_w_0().gap(px(3.))
 }
 
@@ -535,7 +560,7 @@ fn subscription(name: &str, env: usize, pinned: bool, cx: &Context<MalachiteRoot
 }
 
 /// A table row with an icon and a muted message.
-fn notice(icon: &'static str, message: impl Into<SharedString>, cx: &Context<MalachiteRoot>) -> Div {
+pub(super) fn notice(icon: &'static str, message: impl Into<SharedString>, cx: &Context<MalachiteRoot>) -> Div {
     let t = cx.theme();
     line()
         .min_h(px(ROW_HEIGHT))
@@ -585,16 +610,16 @@ fn values(amounts: [u128; 3], decimals: Option<usize>) -> [String; 3] {
     })
 }
 
-fn line() -> Div {
+pub(super) fn line() -> Div {
     div().flex().items_center()
 }
-fn stack() -> Div {
+pub(super) fn stack() -> Div {
     div().flex().flex_col()
 }
 fn spacer() -> Div {
     div().flex_1().min_w_0()
 }
-fn glyph(icon: &'static str) -> Div {
+pub(super) fn glyph(icon: &'static str) -> Div {
     div().flex_none().font_family(ic::FONT).text_size(px(17.)).child(icon)
 }
 
@@ -696,7 +721,7 @@ impl MalachiteRoot {
             .when_some(note.filter(|_| !compact || zoom < 2), |h, note| {
                 h.child(div().text_size(t.metrics.text_xs).text_color(c.text_muted).mr(px(6.)).child(note))
             })
-            .when(d.page != Page::Layout, |h| {
+            .when(!matches!(d.page, Page::Layout | Page::Updates), |h| {
                 h.child(
                     symbol("refresh-data", "Refresh status", if recent { ic::CHECK } else { ic::REFRESH }, Act::Refresh, cx)
                         .tooltip(Tooltip::text("Refresh status")),
@@ -710,6 +735,7 @@ impl MalachiteRoot {
             Page::Usage => self.usage_view(d, book, compact, inset, cx),
             Page::Providers => self.providers_view(d, book, inset, cx),
             Page::Layout => self.layout_view(d, inset, cx),
+            Page::Updates => self.updates_view(d, inset, cx),
         };
         let card = stack()
             .id("settings-dialog")
