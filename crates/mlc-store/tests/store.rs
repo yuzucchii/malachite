@@ -327,6 +327,94 @@ fn history_paging_newest_last_exclusive_cursor() {
 }
 
 #[test]
+fn delete_room_messages_clears_one_room_only() {
+    let (_d, s) = tmp_store();
+    let f = fixture(&s);
+    let room = Room::channel(f.text.id);
+    let troom = Room::thread(f.forum.id, f.th.id);
+    let other_th = thread(&f.forum, "other", 1);
+    s.insert_thread(&other_th).unwrap();
+    let oroom = Room::thread(f.forum.id, other_th.id);
+    let a = agent(f.cat.id, room, "keeper");
+    s.insert_agent(&a).unwrap();
+    for i in 0..3 {
+        s.insert_message(&message(f.cat.id, room, &format!("c{i}"))).unwrap();
+        let mut m = message(f.cat.id, troom, &format!("t{i}"));
+        m.created_ms = 500 + i;
+        s.insert_message(&m).unwrap();
+        s.insert_message(&message(f.cat.id, oroom, &format!("o{i}"))).unwrap();
+    }
+    let updated = s.get_thread(f.th.id).unwrap().unwrap().updated_ms;
+
+    assert_eq!(s.delete_room_messages(troom).unwrap(), 3);
+    assert_eq!(s.message_count(troom).unwrap(), 0);
+    assert_eq!(s.message_count(oroom).unwrap(), 3, "a sibling thread keeps its messages");
+    assert_eq!(s.message_count(room).unwrap(), 3);
+    let th = s.get_thread(f.th.id).unwrap().expect("the thread stays");
+    assert_eq!(th.updated_ms, updated, "clearing does not move the thread");
+
+    assert_eq!(s.delete_room_messages(room).unwrap(), 3);
+    assert!(s.history(room, None, 10).unwrap().is_empty());
+    assert_eq!(s.get_channel(f.text.id).unwrap().map(|c| c.id), Some(f.text.id), "the channel stays");
+    assert_eq!(s.get_agent(a.id).unwrap().map(|x| x.id), Some(a.id), "agents of the room stay");
+    // The bare forum channel holds no messages of its own: its threads are untouched.
+    assert_eq!(s.delete_room_messages(Room::channel(f.forum.id)).unwrap(), 0);
+    assert_eq!(s.message_count(oroom).unwrap(), 3);
+    assert_eq!(s.delete_room_messages(room).unwrap(), 0, "already empty");
+}
+
+#[test]
+fn messages_through_and_batch_insert() {
+    let (_d, s) = tmp_store();
+    let f = fixture(&s);
+    let room = Room::channel(f.text.id);
+    let troom = Room::thread(f.forum.id, f.th.id);
+    let mut ids = Vec::new();
+    for i in 0..4u64 {
+        let mut m = message(f.cat.id, room, &format!("c{i}"));
+        m.created_ms = 100 + i;
+        s.insert_message(&m).unwrap();
+        ids.push(m.id);
+        s.insert_message(&message(f.cat.id, troom, &format!("t{i}"))).unwrap();
+    }
+
+    // The whole room, oldest first; no "next" time.
+    let (all, next) = s.messages_through(room, None).unwrap();
+    assert_eq!(all.iter().map(|m| m.text()).collect::<Vec<_>>(), ["c0", "c1", "c2", "c3"]);
+    assert_eq!(next, None);
+    // Up to and including a message, plus when the following one was written.
+    let (cut, next) = s.messages_through(room, Some(ids[1])).unwrap();
+    assert_eq!(cut.iter().map(|m| m.id).collect::<Vec<_>>(), ids[..2]);
+    assert_eq!(next, Some(102));
+    let (cut, next) = s.messages_through(room, Some(ids[3])).unwrap();
+    assert_eq!((cut.len(), next), (4, None), "the last message has no follower");
+    // A message of another room (or none at all) is not a cut point here.
+    let other = s.messages_through(troom, None).unwrap().0[0].id;
+    assert!(s.messages_through(room, Some(other)).unwrap_err().is_not_found());
+    assert!(s.messages_through(room, Some(MessageId::new())).unwrap_err().is_not_found());
+    assert!(s.messages_through(Room::channel(ChannelId::new()), None).unwrap().0.is_empty());
+
+    // Batch insert: in order, atomic, threads bumped.
+    let th2 = thread(&f.forum, "copy", 1);
+    s.insert_thread(&th2).unwrap();
+    let r2 = Room::thread(f.forum.id, th2.id);
+    let batch: Vec<Message> = (0..3u64)
+        .map(|i| {
+            let mut m = message(f.cat.id, r2, &format!("b{i}"));
+            m.created_ms = 5_000 + i;
+            m
+        })
+        .collect();
+    s.insert_messages(&batch).unwrap();
+    assert_eq!(s.history(r2, None, 10).unwrap().iter().map(|m| m.text()).collect::<Vec<_>>(), ["b0", "b1", "b2"]);
+    assert_eq!(s.get_thread(th2.id).unwrap().unwrap().updated_ms, 5_002);
+    let dup = vec![message(f.cat.id, r2, "new"), batch[0].clone()];
+    assert!(s.insert_messages(&dup).is_err(), "an existing id fails the batch");
+    assert_eq!(s.message_count(r2).unwrap(), 3, "nothing of a failed batch is kept");
+    s.insert_messages(&[]).unwrap();
+}
+
+#[test]
 fn finish_streaming_messages_marks_failed() {
     let (_d, s) = tmp_store();
     let f = fixture(&s);
@@ -425,6 +513,33 @@ fn agent_activity_survives_upserts() {
     assert!(s.set_agent_active(AgentId::new(), 1).unwrap_err().is_not_found());
     s.delete_agent(a1.id).unwrap();
     assert!(!s.agents_last_active().unwrap().contains_key(&a1.id));
+}
+
+#[test]
+fn replacing_an_agent_never_brings_it_back() {
+    let (_d, s) = tmp_store();
+    let f = fixture(&s);
+    let mut a = agent(f.cat.id, Room::channel(f.text.id), "alice");
+    a.created_ms = 1_000;
+    // Unknown: nothing is written.
+    assert!(!s.replace_agent(&a).unwrap());
+    assert_eq!(s.get_agent(a.id).unwrap(), None);
+    s.insert_agent(&a).unwrap();
+    s.set_backend_session(a.id, Some("sess-1")).unwrap();
+    s.set_agent_active(a.id, 9_000).unwrap();
+    let mut b = a.clone();
+    b.state = AgentState::Stopped;
+    b.output_tokens = 7;
+    assert!(s.replace_agent(&b).unwrap());
+    assert_eq!(s.get_agent(a.id).unwrap(), Some(b.clone()));
+    // The session and the activity time are left alone.
+    assert_eq!(s.backend_session(a.id).unwrap().as_deref(), Some("sess-1"));
+    assert_eq!(s.agents_last_active().unwrap()[&a.id], 9_000);
+    // Deleted: a late write does not insert it again.
+    assert!(s.delete_agent(a.id).unwrap());
+    assert!(!s.replace_agent(&b).unwrap());
+    assert_eq!(s.get_agent(a.id).unwrap(), None);
+    assert!(s.list_agents(Some(f.cat.id)).unwrap().is_empty());
 }
 
 #[test]

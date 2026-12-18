@@ -591,6 +591,14 @@ impl<T> Layout<T> {
         None
     }
 
+    /// Moves the divider after child `handle` of `split` so it sits under `pointer` (px from
+    /// the split's start, `extent` px long), keeping every child at least its minimum
+    /// (`minima`, px along the split axis). See `sizing::resize`.
+    pub(crate) fn drag_divider(&mut self, split: SplitId, handle: usize, extent: f32, pointer: f32, minima: &[f32]) -> bool {
+        let Some(s) = self.root.find_split_mut(split) else { return false };
+        crate::sizing::resize(&mut s.sizes, minima, handle, extent, pointer)
+    }
+
     /// Moves the divider after child `handle` of `split` to `position` (a fraction of the
     /// split's full extent, 0..1), keeping both neighbors at least `min_fraction` large.
     /// Other children are untouched.

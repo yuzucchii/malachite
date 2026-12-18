@@ -9,9 +9,10 @@ use gpui::{
     App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
     TestAppContext, VisualTestContext, Window, div, px,
 };
+use gpui::{Focusable as _, Modifiers, MouseButton};
 use mlc_ui_workspace::actions::ActivateNextTab;
 use mlc_ui_workspace::{
-    AnyWidget, Axis, Dock, DockEvent, LayoutSnapshot, TabId, TreeSnapshot, Widget, WidgetSnapshot, register_widget,
+    AnyWidget, Axis, Direction, Dock, DockEvent, LayoutSnapshot, TabId, TreeSnapshot, Widget, WidgetSnapshot, register_widget,
 };
 use serde_json::{Value, json};
 
@@ -324,4 +325,84 @@ fn shown_widgets_are_memoized(cx: &mut TestAppContext) {
     vcx.run_until_parked();
     assert_eq!(dock_notifies.get(), 0);
     assert_eq!(probe.renders("right"), right_before);
+}
+
+#[gpui::test]
+fn keyboard_moves_in_the_tab_strip_keep_focus_and_one_live_entity(cx: &mut TestAppContext) {
+    let (probe, dock, vcx) = setup(cx, LayoutSnapshot::new(TreeSnapshot::tabs(vec![counted("a", 0), counted("b", 0), counted("c", 0)])));
+    assert_eq!(tabs(&dock, vcx)[0], ("a #0".into(), true));
+    // Two tabs with short titles show a plain strip; three collapse into the switcher, whose
+    // heading is the active tab: focus it by clicking it.
+    let tab = vcx.debug_bounds("dock-tab:a #0").expect("active tab rendered");
+    vcx.simulate_click(tab.center(), Modifiers::none());
+    vcx.run_until_parked();
+    let dock_focus = vcx.update(|_, cx| dock.read(cx).focus_handle(cx));
+    let strip_focused = |vcx: &mut VisualTestContext| vcx.update(|window, cx| dock_focus.contains_focused(window, cx) && !dock_focus.is_focused(window));
+    let (events, _sub) = record_events(&dock, vcx);
+    // A heading opens the view switcher on click; close it again.
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(vcx.update(|_, cx| !dock.read(cx).launcher_is_open()));
+    assert!(strip_focused(vcx), "focus is back on the tab strip");
+
+    vcx.simulate_keystrokes("right");
+    vcx.run_until_parked();
+    assert_eq!(tabs(&dock, vcx), vec![("a #0".into(), false), ("b #0".into(), true), ("Counted".into(), false)]);
+    assert_eq!(probe.live.get(), 1);
+    assert!(strip_focused(vcx), "focus stays on the strip");
+    vcx.simulate_keystrokes("end");
+    vcx.run_until_parked();
+    assert_eq!(tabs(&dock, vcx)[2], ("c #0".into(), true));
+    vcx.simulate_keystrokes("right");
+    vcx.run_until_parked();
+    assert_eq!(tabs(&dock, vcx)[0], ("a #0".into(), true), "wraps around");
+    assert_eq!(probe.live.get(), 1);
+    assert!(strip_focused(vcx));
+    assert_eq!(*events.borrow(), vec![DockEvent::LayoutChanged; 3]);
+}
+
+#[gpui::test]
+fn duplicating_a_hidden_tab_does_not_build_it(cx: &mut TestAppContext) {
+    let (probe, dock, vcx) = setup(cx, LayoutSnapshot::default());
+    open(&dock, vcx, "a");
+    bump(&active_counted(&dock, vcx), vcx, 2);
+    open(&dock, vcx, "b");
+    assert_eq!((probe.built.get(), probe.live.get()), (2, 1));
+    let ids = tab_ids(&dock, vcx);
+
+    let copy = vcx.update(|window, cx| dock.update(cx, |d, cx| d.duplicate_tab(ids[0], None, window, cx))).expect("duplicated");
+    vcx.run_until_parked();
+    assert_eq!(probe.built.get(), 3, "only the copy is built (it is shown)");
+    assert_eq!(probe.live.get(), 1);
+    assert_eq!(tabs(&dock, vcx), vec![("a #2".into(), false), ("a #2".into(), true), ("b #0".into(), false)], "inserted after the source");
+    assert_eq!(tab_ids(&dock, vcx)[1], copy);
+
+    // Into a new pane: the hidden b is copied without being built.
+    vcx.update(|window, cx| dock.update(cx, |d, cx| d.duplicate_tab(ids[1], Some(Direction::Right), window, cx)));
+    vcx.run_until_parked();
+    assert_eq!(probe.built.get(), 4);
+    assert_eq!(probe.live.get(), 2, "one live widget per pane");
+    assert_eq!(vcx.update(|_, cx| dock.read(cx).layout().pane_ids().len()), 2);
+    assert_eq!(tabs(&dock, vcx)[3], ("b #0".into(), true));
+}
+
+#[gpui::test]
+fn secondary_click_on_a_tab_shows_it_and_asks_for_the_tab_menu(cx: &mut TestAppContext) {
+    let (_probe, dock, vcx) = setup(cx, LayoutSnapshot::new(TreeSnapshot::Tabs { widgets: vec![counted("a", 0), counted("b", 0)], active: 1 }));
+    open(&dock, vcx, "c");
+    let ids = tab_ids(&dock, vcx);
+    // Make a visible in the strip first (two short tabs: a plain strip).
+    vcx.update(|window, cx| dock.update(cx, |d, cx| d.close_tab(ids[2], window, cx)));
+    vcx.run_until_parked();
+    vcx.update(|window, cx| dock.update(cx, |d, cx| d.activate_tab(ids[0], window, cx)));
+    vcx.run_until_parked();
+    vcx.update(|window, cx| dock.update(cx, |d, cx| d.activate_tab(ids[1], window, cx)));
+    vcx.run_until_parked();
+    let tab = vcx.debug_bounds("dock-tab:a #0").expect("hidden tab a in the strip");
+    let (events, _sub) = record_events(&dock, vcx);
+    vcx.simulate_mouse_down(tab.center(), MouseButton::Right, Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(*events.borrow(), vec![DockEvent::LayoutChanged, DockEvent::TabMenu { tab: ids[0], position: tab.center() }]);
+    assert_eq!(tabs(&dock, vcx), vec![("a #0".into(), true), ("b #0".into(), false)]);
+    vcx.simulate_mouse_up(tab.center(), MouseButton::Right, Modifiers::none());
 }

@@ -199,3 +199,129 @@ fn apply_new_ui_card_and_rollback_toast(cx: &mut TestAppContext) {
     overlay.update(cx, |o, cx| o.dismiss(cx));
     vpump(cx, |cx| !overlay.read(cx).is_visible());
 }
+
+#[gpui::test]
+fn dormant_tabs_show_registry_icons(cx: &mut TestAppContext) {
+    use mlc_ui_kit::icons;
+    use mlc_ui_workspace::{Dock, LayoutSnapshot, TreeSnapshot, WidgetSnapshot};
+    let (_root, _store, _src, cx) = setup(cx);
+    cx.update(|_, cx| {
+        let reg = cx.global::<WidgetRegistry>();
+        assert_eq!(reg.icon("processes").as_deref(), Some(icons::PROCESS_TREE));
+        assert_eq!(reg.icon("daemons").as_deref(), Some(icons::GEAR));
+        assert_eq!(reg.traits("processes"), processes_traits());
+        assert_eq!(reg.traits("daemons"), daemons_traits());
+        for kind in WIDGET_KINDS {
+            let t = reg.traits(kind);
+            assert!(t.tool && !t.hidden_from_launcher && !t.frameless && t.min_size.is_some(), "{kind}: {t:?}");
+        }
+    });
+
+    // A layout restored with Daemons shown and Processes hidden: the hidden tab is not
+    // built, yet shows the Processes glyph (from the registry).
+    let snapshot = LayoutSnapshot::new(TreeSnapshot::tabs(vec![
+        WidgetSnapshot::new("daemons", Value::Null),
+        WidgetSnapshot::new("processes", Value::Null),
+    ]));
+    let dock = cx.update(|window, cx| cx.new(|cx| Dock::from_snapshot(snapshot, window, cx)));
+    cx.update(|_, cx| {
+        let dock = dock.read(cx);
+        let tabs = dock.tabs();
+        let hidden = tabs.iter().find(|t| t.kind_str() == "processes").expect("processes tab");
+        assert!(!hidden.is_live());
+        assert_eq!(hidden.icon(cx).as_deref(), Some(icons::PROCESS_TREE));
+        assert_eq!(hidden.title(cx).as_ref(), "Processes");
+        let shown = tabs.iter().find(|t| t.kind_str() == "daemons").expect("daemons tab");
+        assert!(shown.is_live());
+        assert_eq!(shown.icon(cx).as_deref(), Some(icons::GEAR));
+    });
+    // The live widget agrees with the registry, so a tab keeps its glyph across discard/rebuild.
+    let built = cx.update(|window, cx| WidgetRegistry::build("processes", Value::Null, window, cx));
+    assert_eq!(cx.update(|_, cx| built.icon(cx)).as_deref(), Some(icons::PROCESS_TREE));
+}
+
+#[gpui::test]
+fn overlay_clears_the_status_bar(cx: &mut TestAppContext) {
+    let (root, _store, _src, cx) = setup(cx);
+    let overlay = root.read_with(cx, |r, _| r.overlay.clone());
+    assert!(overlay.read_with(cx, |o, _| o.candidate().is_some()), "the seed stages a candidate build");
+    cx.simulate_resize(gpui::size(px(1200.), px(900.)));
+    cx.run_until_parked();
+    let bar = cx.update(|_, cx| status_bar_height(cx.global::<mlc_ui_theme::Theme>()));
+    let control = cx.update(|_, cx| cx.global::<mlc_ui_theme::Theme>().metrics.control_height());
+    assert_eq!(bar, control + px(5.));
+
+    let card = cx.debug_bounds("sz-apply-ui").expect("card rendered");
+    assert!(card.bottom() <= px(900.) - bar, "card {card:?} overlaps the {bar:?} status bar");
+    assert!(card.right() <= px(1200.) && card.size.height > px(0.));
+    // The Apply button stays clickable (inside the window).
+    let apply = cx.debug_bounds("sz-apply-go").expect("apply rendered");
+    assert!(apply.bottom() <= card.bottom() && apply.size.width > px(0.));
+
+    // The app can ask for more room (e.g. an open terminal drawer), then give it back.
+    overlay.update(cx, |o, cx| o.set_bottom_inset(Some(px(300.)), cx));
+    cx.run_until_parked();
+    let lifted = cx.debug_bounds("sz-apply-ui").expect("card rendered");
+    assert!(lifted.bottom() <= px(600.), "{lifted:?}");
+    assert_eq!(lifted.size, card.size);
+    overlay.update(cx, |o, cx| o.set_bottom_inset(None, cx));
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("sz-apply-ui"), Some(card));
+}
+
+/// The processes widget alone in a pane that clips like a dock pane does.
+struct Pane(Entity<ProcessesWidget>);
+
+impl Render for Pane {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().flex().child(div().flex_1().min_w_0().h_full().overflow_hidden().child(self.0.clone()))
+    }
+}
+
+#[gpui::test]
+fn narrow_process_list_drops_columns_and_settles(cx: &mut TestAppContext) {
+    let src = MockSource::with_options(MockOptions { word_delay: Duration::ZERO, seed_demo: true, permission_every: 0 });
+    let store = cx.update(|cx| {
+        mlc_ui_theme::init(cx);
+        mlc_ui_kit::init(cx);
+        mlc_ui_workspace::init(cx);
+        let store = AppStore::init(Arc::new(src.clone()), cx);
+        mlc_ui_system::register(cx);
+        store
+    });
+    pump(cx, &store, |s| s.subzero.is_connected() && !s.subzero.procs.is_empty());
+    let (pane, cx) = cx.add_window_view(|window, cx| Pane(cx.new(|cx| ProcessesWidget::new(Value::Null, window, cx))));
+    let processes = pane.read_with(cx, |p, _| p.0.clone());
+    cx.simulate_resize(gpui::size(px(1000.), px(700.)));
+    cx.run_until_parked();
+    for col in ["sz-col-lifetime", "sz-col-time", "sz-col-mem", "sz-col-cpu", "sz-col-state"] {
+        assert!(cx.debug_bounds(col).is_some(), "wide list shows {col}");
+    }
+
+    // At 440 px only time and CPU stay beside the command.
+    cx.simulate_resize(gpui::size(px(440.), px(700.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sz-col-time").is_some());
+    assert!(cx.debug_bounds("sz-col-cpu").is_some());
+    for col in ["sz-col-lifetime", "sz-col-state", "sz-col-mem"] {
+        assert!(cx.debug_bounds(col).is_none(), "narrow list hides {col}");
+    }
+    let group = cx.debug_bounds("sz-group-0").expect("rows still render");
+    assert!(group.right() <= px(440.) && group.size.width > px(200.), "{group:?}");
+    let cpu = cx.debug_bounds("sz-col-cpu").unwrap();
+    assert!(cpu.right() <= px(440.), "{cpu:?}");
+
+    // Settled: another frame does not re-render the widget.
+    let notifies = std::rc::Rc::new(std::cell::Cell::new(0));
+    let n = notifies.clone();
+    let _sub = cx.update(|_, cx| cx.observe(&processes, move |_, _| n.set(n.get() + 1)));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert_eq!(notifies.get(), 0);
+
+    // Wide again: the columns come back.
+    cx.simulate_resize(gpui::size(px(1000.), px(700.)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sz-col-lifetime").is_some());
+    assert!(notifies.get() > 0);
+}

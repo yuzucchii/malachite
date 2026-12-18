@@ -1,16 +1,20 @@
 //! # mlc-ui-nav — Discord-style navigation widgets
 //!
-//! * [`SidebarWidget`] (`"sidebar"`): app header, "New agent", collapsible
-//!   project (category) headers with a + menu, `#` channels, `▤` forums with
-//!   nested posts and relative times, agent presence dots and state, attention
-//!   highlight for pending permissions, and the account row.
-//! * [`ForumWidget`] (`"forum"`): post cards of a forum plus "New post".
+//! * [`SidebarWidget`] (`"sidebar"`): projects (categories) with search,
+//!   filters, sort, pins and drag reorder; `#` channels, forums with nested
+//!   posts and relative times, agent presence dots and state, attention
+//!   highlight for pending permissions, and a + menu per project.
+//! * [`ForumWidget`] (`"forum"`): post cards of a forum with search, views,
+//!   sort and "New post".
 //! * [`AgentsWidget`] (`"agents"`): agents with state, model, permission mode,
-//!   tokens, pending permission requests and stop.
-//! * [`CommandPalette`] (`"palette"` when docked; cmd-k overlay otherwise):
-//!   fuzzy jump to any room or agent, plus create commands.
-//! * Dialogs (new project, channel/forum, post, spawn agent, confirms) opened
-//!   with [`open_dialog`] and drawn by the global [`NavOverlay`].
+//!   tokens, pending permission requests, an inspector and stop.
+//! * [`CommandPalette`] (`"palette"` when docked; ⌘K overlay on macOS, Ctrl+K
+//!   elsewhere): fuzzy jump to any room or agent, plus create commands and
+//!   panels.
+//! * Dialogs (new project, channel/forum, post, spawn agent, rename, confirms)
+//!   opened with [`open_dialog`] and drawn by the global [`NavOverlay`].
+//! * Context menus are raised with [`mlc_ui_state::show_menu`] and drawn by
+//!   the app's handler.
 //!
 //! Everything reads and writes through [`mlc_ui_state::AppStore`] only.
 //!
@@ -26,6 +30,7 @@ mod agents;
 mod dialogs;
 mod forms;
 mod forum;
+mod keys;
 mod overlay;
 mod palette;
 mod palette_model;
@@ -35,45 +40,55 @@ mod time;
 mod tree;
 
 pub use agents::{AgentScope, AgentsWidget, activity_rank, agents_for_panel, permission_summary};
-pub use dialogs::{CategoryDialog, ChannelDialog, ConfirmDialog, PostDialog, SpawnAgentDialog, default_provider};
+pub use dialogs::{CategoryDialog, ChannelDialog, ConfirmDialog, PostDialog, RenameDialog, SpawnAgentDialog, default_provider};
 pub use forms::{
     AGENT_NAMES, DialogRequest, SpawnForm, SpawnRequest, build_spawn, default_model_for, derive_post_title, dir_name,
-    expand_home, normalize_channel_name, parse_tags, suggest_agent_name, truncate_chars, validate_category,
-    validate_channel, validate_post,
+    expand_home, normalize_channel_name, parse_tags, suggest_agent_name, truncate_chars, validate_category, validate_channel,
+    validate_post,
 };
 pub use forum::{ForumWidget, resolve_forum};
 pub use overlay::{
-    ActiveDialog, NavOverlay, active_dialog, close_dialog, close_palette, focus_forum, focused_forum, is_palette_open,
-    open_dialog, open_palette, overlay, toggle_palette,
+    ActiveDialog, NavOverlay, OpenPanel, RevealForum, active_dialog, close_dialog, close_palette, focus_forum, focused_forum,
+    is_palette_open, open_commands, open_dialog, open_palette, overlay, toggle_palette,
 };
-pub use palette::{CommandPalette, PALETTE_CONTEXT};
+pub use palette::{CommandPalette, ExternalPanels, PALETTE_CONTEXT, PanelShortcuts};
 pub use palette_model::{PaletteAction, PaletteGroup, PaletteItem, Ranked, match_item, palette_items, rank_items};
-pub use sidebar::{SidebarWidget, tree_options_from_state, tree_options_to_state};
+pub use sidebar::{ProjectScrollbar, SidebarWidget, tree_options_from_state, tree_options_to_state};
 pub use status::{
-    AgentActivity, PERMISSION_MODES, PROVIDERS, agent_state_long, agent_state_short, fallback_model,
-    permission_mode_index, permission_mode_label, provider_label,
+    AgentActivity, PERMISSION_MODES, PROVIDERS, agent_state_long, agent_state_short, fallback_model, permission_mode_index,
+    permission_mode_label, provider_label,
 };
 pub use time::{format_count, format_relative, format_relative_long};
 pub use tree::{AgentBrief, DEFAULT_THREAD_LIMIT, NavRow, RoomFlags, TreeOptions, flatten_tree, sorted_threads};
 
 use gpui::{App, AppContext as _, Context, Entity, Global, KeyBinding, Subscription, actions};
+use mlc_ui_kit::icons;
 use mlc_ui_state::AppStore;
+use mlc_ui_workspace::{AnyWidget, KindTraits, WidgetRegistry};
 
-/// Observe the store but re-render only when the navigation metadata
-/// changed ([`mlc_ui_state::StoreState::meta_revision`]: rooms, agents,
-/// permissions, unread counts, selection, previews, auth, connection), not on
-/// message deltas, commits or sub-zero updates, which nav widgets don't show.
-pub(crate) fn observe_meta<T: 'static>(store: &Entity<AppStore>, cx: &mut Context<T>) -> Subscription {
+/// Observe the store but run `f` only when the navigation metadata changed
+/// ([`mlc_ui_state::StoreState::meta_revision`]: rooms, agents, permissions,
+/// unread counts, selection, previews, auth, connection), not on message
+/// deltas, commits or sub-zero updates, which nav widgets don't show.
+pub(crate) fn observe_meta_with<T: 'static>(
+    store: &Entity<AppStore>,
+    cx: &mut Context<T>,
+    mut f: impl FnMut(&mut T, &mut Context<T>) + 'static,
+) -> Subscription {
     let mut seen = store.read(cx).meta_revision;
-    cx.observe(store, move |_, store, cx| {
+    cx.observe(store, move |this, store, cx| {
         let rev = store.read(cx).meta_revision;
         if rev != seen {
             seen = rev;
-            cx.notify();
+            f(this, cx);
         }
     })
 }
-use mlc_ui_workspace::{AnyWidget, register_widget};
+
+/// [`observe_meta_with`] that re-renders the view.
+pub(crate) fn observe_meta<T: 'static>(store: &Entity<AppStore>, cx: &mut Context<T>) -> Subscription {
+    observe_meta_with(store, cx, |_, cx| cx.notify())
+}
 
 actions!(
     mlc_nav,
@@ -98,20 +113,51 @@ struct Registered;
 impl Global for Registered {}
 
 /// Register the nav widgets (`sidebar`, `forum`, `agents`, `palette`) in the
-/// `WidgetRegistry`, the global action handlers for [`ToggleCommandPalette`],
-/// [`NewAgent`] and [`NewProject`], and key bindings (cmd-k, cmd-n,
-/// cmd-shift-n; up/down/ctrl-n/ctrl-p inside the palette). Call after
-/// `mlc_ui_kit::init` and `AppStore::init`. Widget registration is repeated on
-/// every call; actions and keys are only installed once.
+/// `WidgetRegistry` with their dock traits and tab icons, the global action
+/// handlers for [`ToggleCommandPalette`], [`NewAgent`] and [`NewProject`], and
+/// key bindings (cmd-k, cmd-n, cmd-shift-n on macOS, ctrl elsewhere;
+/// up/down/ctrl-n/ctrl-p inside the palette). Call after `mlc_ui_kit::init`
+/// and `AppStore::init`. Widget registration is repeated on every call;
+/// actions and keys are only installed once.
 pub fn register(cx: &mut App) {
-    register_widget(cx, "sidebar", "Sidebar", |state, window, cx| {
-        AnyWidget::new(cx.new(|cx| SidebarWidget::new(state, window, cx)))
-    });
-    register_widget(cx, "forum", "Forum", |state, window, cx| AnyWidget::new(cx.new(|cx| ForumWidget::new(state, window, cx))));
-    register_widget(cx, "agents", "Agents", |state, window, cx| {
-        AnyWidget::new(cx.new(|cx| AgentsWidget::new(state, window, cx)))
-    });
-    register_widget(cx, "palette", "Jump to", |_state, _window, cx| AnyWidget::new(cx.new(|cx| CommandPalette::new(true, cx))));
+    let registry = cx.default_global::<WidgetRegistry>();
+    registry
+        .register_with(
+            "sidebar",
+            "Projects",
+            KindTraits { min_size: Some((248., 300.)), frameless: true, hidden_from_launcher: true, ..Default::default() },
+            |state, window, cx| AnyWidget::new(cx.new(|cx| SidebarWidget::new(state, window, cx))),
+        )
+        .set_icon("sidebar", icons::SIDEBAR);
+    registry
+        .register_with(
+            "forum",
+            "Forum",
+            KindTraits { min_size: Some((340., 264.)), hidden_from_launcher: true, ..Default::default() },
+            |state, window, cx| AnyWidget::new(cx.new(|cx| ForumWidget::new(state, window, cx))),
+        )
+        .set_icon("forum", icons::FORUM);
+    registry
+        .register_with(
+            "agents",
+            "Agents",
+            KindTraits {
+                min_size: Some((360., 300.)),
+                tool: true,
+                keywords: "manage permissions status".into(),
+                ..Default::default()
+            },
+            |state, window, cx| AnyWidget::new(cx.new(|cx| AgentsWidget::new(state, window, cx))),
+        )
+        .set_icon("agents", icons::AGENT);
+    registry
+        .register_with(
+            "palette",
+            "Jump to",
+            KindTraits { hidden_from_launcher: true, ..Default::default() },
+            |_state, _window, cx| AnyWidget::new(cx.new(|cx| CommandPalette::new(true, cx))),
+        )
+        .set_icon("palette", icons::SEARCH);
 
     if cx.has_global::<Registered>() {
         return;
@@ -130,8 +176,11 @@ pub fn register(cx: &mut App) {
     });
     cx.on_action(|_: &NewProject, cx| open_dialog(DialogRequest::NewCategory, cx));
 
-    let (palette, agent, project) =
-        if cfg!(target_os = "macos") { ("cmd-k", "cmd-n", "cmd-shift-n") } else { ("ctrl-k", "ctrl-n", "ctrl-shift-n") };
+    let (palette, agent, project) = if cfg!(target_os = "macos") {
+        ("cmd-k", "cmd-n", "cmd-shift-n")
+    } else {
+        ("ctrl-k", "ctrl-n", "ctrl-shift-n")
+    };
     let ctx = Some(PALETTE_CONTEXT);
     cx.bind_keys([
         KeyBinding::new(palette, ToggleCommandPalette, None),
@@ -141,7 +190,5 @@ pub fn register(cx: &mut App) {
         KeyBinding::new("up", SelectPrev, ctx),
         KeyBinding::new("ctrl-n", SelectNext, ctx),
         KeyBinding::new("ctrl-p", SelectPrev, ctx),
-        KeyBinding::new("tab", SelectNext, ctx),
-        KeyBinding::new("shift-tab", SelectPrev, ctx),
     ]);
 }

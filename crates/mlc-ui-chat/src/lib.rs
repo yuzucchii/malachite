@@ -1,10 +1,11 @@
 //! # mlc-ui-chat — chat widgets
 //!
-//! * [`ChatWidget`] (kind `"chat"`): header (room title, model chip, permission
-//!   mode chip, Chat | Trajectory tabs), a virtualized timeline rendering every
-//!   [`mlc_protocol::Part`], permission cards, and a composer.
-//!   Merges waiting for decisions on the room's agent's branch get a card
-//!   above the composer ([`merge`]).
+//! * [`ChatWidget`] (kind `"chat"`): a virtualized transcript rendering every
+//!   [`mlc_protocol::Part`] in a centered prose column, a Trajectory (activity)
+//!   view, permission cards and a composer. Its tab-strip toolbar shows the
+//!   agent's status and the Chat / Trajectory toggle. Merges waiting for
+//!   decisions on the room's agent's branch get a card above the composer
+//!   ([`merge`]).
 //! * [`DiffWidget`] (kind `"diff"`): branches, log and a colored unified diff of
 //!   the selected changeset.
 //! * [`SymbolSearchWidget`] (kind `"symbols"`): fuzzy symbol search over the
@@ -18,6 +19,7 @@
 pub mod attachment;
 pub mod chat;
 pub mod diff;
+mod inspector;
 pub mod merge;
 pub mod model;
 mod parts;
@@ -60,6 +62,17 @@ pub fn register(cx: &mut App) {
         }
         AnyWidget::new(cx.new(|cx| SymbolSearchWidget::new(state, window, cx)))
     });
+    cx.default_global::<mlc_ui_workspace::WidgetRegistry>()
+        .set_traits(CHAT_KIND, mlc_ui_workspace::KindTraits {
+            min_size: Some((352., 320.)),
+            keywords: "conversation message room".into(),
+            ..Default::default()
+        })
+        .set_icon(CHAT_KIND, mlc_ui_kit::icons::CHAT)
+        .set_traits(DIFF_KIND, diff::kind_traits())
+        .set_icon(DIFF_KIND, mlc_ui_kit::icons::DIFF)
+        .set_traits(SYMBOLS_KIND, symbols::kind_traits())
+        .set_icon(SYMBOLS_KIND, mlc_ui_kit::icons::SYMBOL);
 }
 
 /// The category a category-scoped widget should show: the pinned one if it

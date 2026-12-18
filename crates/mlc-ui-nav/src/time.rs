@@ -36,7 +36,11 @@ pub fn format_relative(now_ms: Millis, then_ms: Millis) -> String {
 pub fn format_relative_long(now_ms: Millis, then_ms: Millis) -> String {
     let d = now_ms.saturating_sub(then_ms);
     fn unit(n: u64, name: &str) -> String {
-        if n == 1 { format!("1 {name} ago") } else { format!("{n} {name}s ago") }
+        if n == 1 {
+            format!("1 {name} ago")
+        } else {
+            format!("{n} {name}s ago")
+        }
     }
     if d < MIN {
         "just now".into()

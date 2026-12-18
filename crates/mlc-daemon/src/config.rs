@@ -60,6 +60,11 @@ pub struct DaemonConfig {
     pub lease_interval: Duration,
     /// Lease length per renewal (default 120s).
     pub lease_ms: u64,
+    /// How long an agent's actor may take to stop (turn cancelled, backend
+    /// ended) before the daemon goes on without it (default 15s). Requests
+    /// that restart or delete an agent (`UpdateAgent`, `ClearRoom`,
+    /// `RemoveAgent`, a fork rolled back) wait up to four times as long.
+    pub stop_timeout: Duration,
 }
 
 impl Default for DaemonConfig {
@@ -85,6 +90,7 @@ impl Default for DaemonConfig {
             subzero_socket: None,
             lease_interval: Duration::from_secs(30),
             lease_ms: 120_000,
+            stop_timeout: Duration::from_secs(15),
         }
     }
 }
@@ -113,6 +119,9 @@ impl DaemonConfig {
     pub fn workdir(&self, cat: mlc_protocol::CategoryId, agent: mlc_protocol::AgentId) -> PathBuf {
         self.category_dir(cat).join("work").join(agent.to_string())
     }
+    /// Where the working copies of deleted agents go when their uncommitted
+    /// work could not be saved to their branch (`kept/<name>-<id>-<ms>`).
+    pub fn kept_dir(&self, cat: mlc_protocol::CategoryId) -> PathBuf { self.category_dir(cat).join("kept") }
     /// Per-task cargo target dir of an agent (`paths::target_dir` under this data dir).
     pub fn target_dir(&self, cat: mlc_protocol::CategoryId, agent: mlc_protocol::AgentId) -> PathBuf {
         self.category_dir(cat).join("target").join(agent.to_string())

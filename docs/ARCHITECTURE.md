@@ -174,7 +174,9 @@ See `crates/mlc-protocol/src/paths.rs`. Tests MUST set `MLC_HOME` to a temp dir.
 * **macOS TCC:** agents work in `paths::workdir` under Application Support, which TCC does
   not protect, and the sandboxed child is the daemon's child. Only the daemon touches the
   user's project root (import/export), so you get at most one prompt per signed daemon
-  binary. `script/sign-dev.sh` signs with a stable identity so approvals survive rebuilds.
+  binary. The one exception is the GUI's terminal drawer: the person's own commands run in the real project root
+  as children of the GUI (DECISIONS 163). `script/sign-dev.sh` signs with a stable identity so approvals survive
+  rebuilds.
 
 ### mlc-vcs — Mercurial-inspired, actor-based VCS
 Design goals: millions of small concurrent changes, crash isolation, and cheap per-agent copies.
@@ -364,6 +366,27 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
   replaced on upload. `ReadAttachment` answers the stored path after checking size and hash (a damaged copy is
   refused). `attachments::resolve(ids)` gives the `Part::Attachment`s for `PostMessage` (C1), with the same check.
   Nothing is deleted yet.
+* Room and agent management (`manage.rs`, DECISIONS 122–125): `RenameThread`; `DeleteThread` (stops the post's
+  agents, commits their working copies to their branches, removes records and working copies, keeps branches;
+  `AgentRemoved` before `ThreadDeleted`); `DeleteMessage` (a streaming message's turn is cancelled first and the
+  message deleted once it finished; its pending permissions are denied; `MessageDeleted`); `ClearRoom` (deletes the
+  room's messages, denies its agents' permissions, stops their actors, resets backend sessions, restarts those that
+  ran; `RoomCleared`); `UpdateAgent { patch }` (refused while busy; unique handle per project; the Chordinator can't
+  be renamed; a running agent restarts on the new spec, a new provider starts a new session; a notice says what
+  changed); `RemoveAgent` (keeps the branch, the room and its messages; refuses the Chordinator). Tests:
+  `tests/manage.rs`.
+* Project files (`files.rs`, DECISION 126): `ListFiles` / `ReadFile` read the category's VCS (`main`, or a named
+  branch's head), never the project root: `.gitignore`d files never appear, credential locations are hidden and
+  refused (`PermissionDenied`), sizes come from blob headers, contents go through `files::contents_from_bytes`
+  (binary detection, byte cap, `max_bytes: Some(0)` = default). `Outline` answers one file's symbols from the code
+  index. Blocking work runs off the runtime.
+* Fork (`fork.rs`, DECISION 127): `ForkRoom { room, through, into, agents, only_agent }` copies messages (new ids,
+  remapped authors; reasoning and pending cards dropped, streaming made complete, commit cards kept only within a
+  project) into an empty room or a new sibling (`<name>-fork`, `<title> (fork)`), respawns the room's agents but
+  the Chordinator through the normal spawn path (`-copy`, `-copy-2` names) with branches at the fork point, in one
+  transaction (a failure removes everything again), and answers `Forked(ForkResult)`. Claude Code copies get the
+  conversation once as a `<malachite-context>` block (setting `fork.context.<agent>` until handed over). Tests:
+  `tests/fork_files.rs`.
 
 ### mlc-cli — `mlc`
 `mlc subzero install|uninstall|status` (the LaunchAgent; the user runs it), `mlc sz …` (processes, budget,
@@ -456,6 +479,11 @@ unit-tested there.
 * Requests: `AgentOn` / `AgentOff` / `AgentStatus`, `PostMessage`, `AddAttachment` / `ReadAttachment`.
 * Sub-zero requests: `SzRequest::Schedule*`. Events: `SzEvent::ScheduleFired` and friends.
 * `mlc-client` adds typed helpers on `Client` (schedules go through the `Subzero` proxy) and on `SzClient`.
+* GUI port (DECISION 105): `manage` (`AgentPatch` — a `null` effort means the provider default, a missing one
+  "unchanged" — and `ForkResult`) and `files` (`FileEntry`, `FileContents`, `normalize_rel_path`,
+  `contents_from_bytes`, `MAX_READ_FILE_TEXT` 1 MiB, `MAX_READ_FILE_LIMIT` 8 MiB). Requests `RenameThread`,
+  `DeleteThread`, `DeleteMessage`, `ClearRoom`, `UpdateAgent`, `RemoveAgent`, `ForkRoom`, `ListFiles`, `ReadFile`,
+  `Outline`; events `ThreadDeleted`, `MessageDeleted`, `RoomCleared`.
 
 ### Resource discipline (applies to every crate)
 * **UI:**
@@ -523,24 +551,66 @@ GPUI 0.3 API notes: the entry point is `gpui_platform::application().run(|cx: &m
 (input.rs for text input, uniform_list.rs/list_example.rs for virtual lists,
 data_table.rs, popover.rs, drag_drop.rs, tree.rs) and `gpui/docs/`; don't guess APIs.
 
-* **mlc-ui-theme** (written): `Theme` Global, `cx.theme()`, `color_for(name)`.
-* **mlc-ui-kit**: Button (primary/ghost/subtle/danger), IconButton, Chip, Badge, Avatar
-  (initials, colored by `color_for`), StatusDot, TextInput (single-line, based on examples/input.rs),
-  TextArea composer (multi-line, Enter submits, Shift-Enter adds a newline), Collapsible, Tabs bar,
-  Markdown renderer (pulldown-cmark → elements: headings, paragraphs, lists, emphasis, inline
-  code, fenced code blocks in mono on `code_bg`, links), CodeBlock, Modal (overlay + card) and
-  simple Form helpers, Tooltip, Divider, and a small fuzzy filter helper. Icons are unicode glyphs.
+The Desktop Preview GUI was merged crate by crate onto this model (DECISIONS 103–172). UI crates reach data only
+through `AppStore` → `DataSource::call` (104), so every feature works on the mock and on mlcd, or is gated.
+Preview-only features (plans, environments, quota windows, dollar estimates, "fast", simulated sign-in) show only
+when `store.source_name() == "mock"` (106).
+
+* **mlc-ui-theme**: `Theme` Global, `cx.theme()`, `color_for(name)` (named agents, else a 10-swatch palette).
+  Charcoal + mint dark palette, Geist / Geist Mono. The crate owns the fonts and brand assets (`assets/`: Geist
+  400/500/600, Geist Mono, Phosphor, licenses, marks), embedded with `include_bytes!`; `init` loads them once per App
+  (`assets::load_fonts`), and `assets::Assets` serves `mark.svg` and the brand files (109). Every render root sets
+  `Theme::ui_font()` (UI font + Phosphor fallback; `mono_font()` likewise), or icons in plain text draw as tofu.
+  `Theme::desktop_for(appearance, zoom, contrast)` (zoom −1..4; light and dark high contrast) replaces `set_appearance`
+  for runtime changes (111). `keys::label(spec)` turns a gpui keystroke spec into the platform label
+  ("secondary-shift-p" → "⌘⇧P", "Ctrl+Shift+P" elsewhere); `keys::SECONDARY`. `frost(priority, bottom)` is the
+  shade behind popups; the scene-readback blur compiles only with the default-off `frost-blur` feature, and
+  `ReduceEffects` turns it off (110). `icons` holds the Phosphor code points (`icons::FONT = "Phosphor"`, plus the
+  attachment icons). `Control` / `ControlMenu` / `control_menu` let the kit raise editor, tab and code menus.
+  `dialog_bounds` sizes the 640×512 dialogs.
+* **mlc-ui-kit**: Button (primary/ghost/subtle/danger), IconButton, Chip, Badge, Avatar (initials, colored by
+  `color_for`), StatusDot, Kbd, Spinner, Label, SectionHeader, HighlightedLabel, TextInput (single-line, based on
+  examples/input.rs; `field(label)`, context menu and Shift+F10 through `ControlMenu`), TextArea composer
+  (multi-line, Enter submits, Shift-Enter adds a newline), Collapsible (`embedded`), Tabs bar, Field / Checkbox /
+  Switch / ListRow, `Select` (keyboard navigation and type-ahead), Modal (overlay + card) and Menu, Tooltip
+  (`ui_font` root), Divider, and a small fuzzy filter helper. Icons are Phosphor glyphs: `mlc_ui_kit::icons`
+  re-exports `mlc_ui_theme::icons` (112). Modal is the fixed 640×512 dialog (clamped, compact under 560 px high or
+  480 px wide, Tab trapped, secondary+Enter confirms; `icon`, `destructive`, `error`) (114). `panel::{body, context,
+  search}` and `panel::INSET` / `GAP` are the shared tool-pane helpers; `ListScrollbar` decorates a `uniform_list`.
+  Scroll rails and Select notify their own view, never `window.refresh()` (114). Components carry a11y roles, labels
+  and focus rings.
   `CopyButton` (copies a fixed text exactly, check mark for 1.5 s) is used by `CodeBlock` and the chat's message
   rows. `highlight` is a small lexical highlighter (comments, strings, numbers, keywords, constants, types,
   attributes; diff / markdown / XML line rules) with theme colors, linear in its input (unclosed constructs
-  included); `CodeBlock::syntax(lang)` highlights while rendering, `CodeBlock::spans(..)` takes spans computed
-  ahead. `MarkdownDoc::parse` highlights fenced blocks once (`MarkdownDoc::code`, tabs expanded); the Markdown
-  element draws those spans and never highlights while rendering.
-* **mlc-ui-workspace**: the `Widget` trait (`kind`, `title`, `save_state`). `WidgetRegistry` Global
-  maps a kind to a factory `(serde_json::Value, &mut Window, &mut App) -> AnyWidget`. `Dock` entity:
-  a layout tree `Split{axis, children, sizes}` | `Tabs{widgets, active}` with draggable resize
-  handles, a tab bar, close/split commands, and `LayoutSnapshot` (serde) save/load. Widgets never
-  reference each other.
+  included); `fence_language` maps fence labels and paths to languages (`src/main.rs` → rs). `CodeBlock` has a
+  36 px header (icon, file name / dir, +N/−N), `embedded()`, a line-number gutter, a diff gutter, `nowrap`, and a
+  right-click `Control::Code(copy text, diff)` menu; `CodeBlock::syntax(lang)` highlights while rendering,
+  `CodeBlock::spans(..)` takes spans computed ahead, and in line-number mode each row draws its clip of those spans
+  (diff mode is colored by line kind, not highlighted) (113). `MarkdownDoc::parse` highlights fenced blocks once
+  (`MarkdownDoc::code`, tabs expanded); the Markdown element draws those spans and never highlights while
+  rendering. Fences of 4..=200 lines get line numbers, `diff` / `diff:path` fences render as diffs, and copy and the
+  code menu copy the code as written.
+* **mlc-ui-workspace**: the `Widget` trait (`kind`, `title`, `save_state`, `toolbar`). `WidgetRegistry` Global maps a
+  kind to a factory `(serde_json::Value, &mut Window, &mut App) -> AnyWidget`, a tab glyph (`set_icon`) and
+  `KindTraits` (`min_size`, `tool`, `frameless`, `hidden_from_launcher`, `keywords`; `register_with` /
+  `set_traits`), so the dock names no kinds; undeclared kinds get 200×160 and the layout glyph (115). `Dock` entity:
+  a layout tree `Split{axis, children, sizes}` | `Tabs{widgets, active}` and `LayoutSnapshot` (serde) save/load.
+  Only each pane's active tab is a live widget; hidden tabs are a `Tab` (`TabId`, kind, saved state, title, icon)
+  rebuilt through the registry when shown, every structural change ends in `commit`, and shown widgets render via
+  `AnyView::cached` (115). Rendering is the preview's: card panes (none for frameless kinds), hover dividers, a tab
+  strip with insertion markers that becomes a heading for one tab and a "Switch view" popup when compact, the
+  active widget's `Widget::toolbar` beside its tab, "No views open" panes, and edge drop overlays. The strip has no
+  split or close-pane buttons; the actions and bindings stay (172). Keyboard: Left/Right/Home/End, Delete,
+  Enter; middle-click closes; a secondary click (ctrl-click on macOS) shows the tab and emits
+  `DockEvent::TabMenu { tab, position }` (the app owns the menu). Drag: `WidgetDrag::Tab` moves tabs within the
+  strip, between panes or onto an edge; `WidgetDrag::View { snapshot, title, row }` lets other widgets drag a
+  destination in (a matching tab is focused or moved, else one is opened; `matches_target`). Sizing: per-kind
+  minimums (plus `min_pane_size`, growing with text size) count inactive tabs and dividers, dividers stop at them,
+  a split that would not fit opens as a tab, and a window smaller than the tree's minimum scrolls. The view
+  launcher (`actions::OpenWidgetPicker`, Cmd+T; Ctrl+T elsewhere, where Ctrl+W also closes) lists the launcher
+  kinds, drills into their tabs (dormant ones too) and the app's `WidgetTargets` ("Follow selection" for unpinned
+  tabs), then the app's `LauncherCommands` (label, icon, keywords, action dispatched from the restored focus).
+  Labels come from the live bindings. Widgets never reference each other.
 * **mlc-ui-state**: `DataSource` trait (`call(Request) -> BoxFuture<Result<Response,String>>`,
   `events() -> futures mpsc receiver`). `DaemonSource` runs one std thread with a Tokio runtime and an
   `mlc_client::Client`, auto-starts `mlcd` if needed, and reconnects. `MockSource` is an
@@ -554,17 +624,61 @@ data_table.rs, popover.rs, drag_drop.rs, tree.rs) and `gpui/docs/`; don't guess 
   `mention_candidates` (online first, `@chordinator` always), `slash_suggestions`, `composer_token`,
   `complete_mention`, `describe_reply`, `post_notices`. The mock implements the lifecycle (busy confirmation,
   online cap), mention routing and in-memory attachments (`mock/agentic.rs`).
-* **mlc-ui-nav**: `SidebarWidget` (app title, a big "New agent" button, collapsible
-  uppercase category headers with a + menu, `#` channels, `▤` forums with nested threads and relative
-  times, agent presence dots plus state, an attention highlight for pending permissions, and an auth/account
-  row at the bottom), `ForumWidget` (post cards plus "New post"), `AgentsWidget`, and a `CommandPalette`
-  (cmd-k: fuzzy jump to a room).
-* **mlc-ui-chat**: `ChatWidget` (header: room name, model chip, permission-mode chip, Chat |
-  Trajectory tabs. Virtualized timeline: author, time, markdown text, collapsible reasoning,
-  compact tool call/result rows, "Context injected · N tokens", commit rows, permission cards with
-  Allow once / Allow always / Deny, a red "This turn failed" status, and a streaming indicator.
-  Composer card at the bottom with a mode chip; Enter sends). Trajectory tab = the chronological tool
-  and commit timeline. `DiffWidget` (VCS log + colored diff). `SymbolSearchWidget`.
+  * Lookups use slot indexes with a verifying fallback; `RoomCleared` / `MessageDeleted` / `ThreadDeleted` have real
+    reducers, a removed agent keeps its name (`former_author`), and a batch that drops the selected room emits
+    `SelectionChanged(None)` (116).
+  * Management: `rename` / `remove` by `Surface`, `rename_thread`, `delete_thread`, `delete_message`, `clear_room`,
+    `update_agent` / `configure_agent`, `remove_agent`, `fork_room`, and quiet `list_files` / `read_file` / `outline`
+    (errors go to the caller, not the toast). `can(ManageAction)` starts true; on every (re)connect the store sends one
+    probe (`ListFiles` of the nil project id), and only mlcd's own "older than the client" decode error turns all ten
+    actions off; later "not available yet" / "unsupported request" answers disable one action until the next
+    connection. Menus gate on `can_rename`, `can_remove`, `can_replicate`, `can_clone_project` (117).
+  * Copies (`replicate.rs`): `replicate(&Surface, history)` for a channel, post, agent, message or forum, and
+    `clone_project(id, root, history)`, composed from `Create*` / `SpawnAgent` (structure only) or `ForkRoom` per room
+    (with history); the Chordinator is never copied (121).
+  * Delivery queue (`queue.rs`, 120): `QueueMode` Serial / Parallel / Route / ByAgent jobs per conversation,
+    session-only (`enqueue`, `pause_queue`, `move_job`, `remove_job`, `take_job`, `queue`, `active_queues`,
+    `latest_delivery`), sent with `post_message` and followed through events; `queue_revision()` /
+    `StoreEvent::QueueChanged` signal changes.
+  * `UiPrefs` in `StoreState::prefs` (preferred provider `ui.spawn.default_provider`, favourite models
+    `ui.models.favorites`, model accounts, per-agent accounts, fast flags), changed only through setters (118).
+  * `Surface` + `show_menu(target, position)`: nav, chat and the kit raise context menus through the app's
+    `ContextMenu` global (no-op without it).
+  * Mock: `MockSeed::Demo` (`MockSource::new()`, the tests' seed), `Showcase` (`MockSource::showcase()`,
+    `malachite --mock`: 226 projects, the symbol catalog, extra models; only `agents.max_online` agents online), and
+    `Empty` (`MockSource::empty()`) (128, 129). Workers are lazy, one thread per busy agent (119). `mock/manage.rs`
+    answers the management requests like mlcd; `mock/files.rs` serves a fixture tree per project with its commits
+    replayed, under mlcd's `ListFiles` / `ReadFile` / `Outline` / `Grep` rules (130).
+* **mlc-ui-nav**: `SidebarWidget` (kind `sidebar`, label "Projects", frameless): collapsible project headers with a
+  + menu, `#` channels, forums with nested posts and relative times, agent presence dots plus state, and an
+  attention highlight for pending approvals (136). Search, filters (All / Pinned / Live / Attention / Unread), sort
+  (manual / name / newest), pins and drag reorder are saved with the widget; a new sidebar collapses every project
+  but the first once (168); new posts lead a manually ordered forum, and unread or waiting posts never hide behind
+  "Show N more". No account row: sign-in lives in Settings, the connection in the status bar (136). `ForumWidget`
+  (post cards, search, views All / Unread / Review / Unassigned, sort active / newest / title, "New post"),
+  `AgentsWidget` (scope, search, filter, sort; an inspector with model, account, permission mode, tokens and
+  pending requests; Stop in the expanded row) and `CommandPalette` (⌘K overlay, or docked as kind `palette`): fuzzy
+  jump to rooms and agents, create commands and panels, with scopes `#` rooms, `@` agents, `>` commands, `!` needs
+  you. Panel commands are offered only for registered kinds or the app's `ExternalPanels` (opening one emits
+  `OpenPanel`), and show the live binding of the app's `PanelShortcuts` action (134). Dialogs (new project,
+  channel/forum, post, spawn agent with the preferred provider, rename, confirms) are opened with `open_dialog`
+  and drawn by `NavOverlay`; rename and remove go through `AppStore::rename` / `remove` / `clear_room`, show the
+  source's error in place, and explain up front when `can_rename` / `can_remove` is false (132). Right-click and
+  Shift+F10 / the Menu key raise `show_menu` (keyboard menus open under the selected row, 169). Widgets re-render
+  on `meta_revision` only (131) and keep their view state across rebuilds (133). macOS keys: ⌘F find, ⌥1–4 / ⌥S
+  view keys, ctrl-click is a right click (135).
+* **mlc-ui-chat**: `ChatWidget` (kind `chat`): no header; a centered prose column (`prose_measure`) with a
+  virtualized transcript (author, time, markdown text, collapsible reasoning, compact tool frames, "Context
+  injected · N tokens", commit rows, permission cards with Allow once / Allow always / Deny, a red "This turn failed"
+  status, and a streaming indicator; human prompts are right-aligned bubbles with "Add to draft" and "Copy message")
+  and a "Jump to latest" pill derived after layout (139). Its `Widget::toolbar` in the tab strip shows the topic
+  (tooltip "{topic} · {agent} on branch {branch}", 151), the agent's status and the Chat / Trajectory toggle, and
+  re-renders only when its key changes (139). Trajectory = the activity view: filter chips (All / Tools / Commits /
+  Review), folding turns with totals; a transcript turn can be inspected there. Empty states teach the first
+  project when connected (137); a pinned room unpins when it is deleted, and a restored pin to a missing room says
+  "This conversation was deleted" (138, 151). `DiffWidget` (`diff`: commit history with search, file summary,
+  folding, colored diff highlighted per row lazily by extension) and `SymbolSearchWidget` (`symbols`: empty query
+  sends nothing, up to 1024 hits, a pinned file lists its `Outline`) share `inspector.rs` (140).
   The composer (`chat/composer.rs`, C4): `/` suggestions and commands with inline answers (a busy `/agent off`
   asks, then sends `confirm_busy`), the `@` list (up/down, enter/tab, escape), "Bring online" / unknown-name
   notices after posting, and attachments from the + button (file picker), drag-and-drop and paste (images, file
@@ -572,6 +686,15 @@ data_table.rs, popover.rs, drag_drop.rs, tree.rs) and `gpui/docs/`; don't guess 
   text area sees them. Pastes over 8 MiB go to mlcd as a file under their own name in a staging folder of their
   own (removed after the answer). Showing another room drops the suggestion state, the command answer and the
   notices (late answers about the old room are ignored); chips stay only within their project.
+  The port adds: `#` room references and `/` saved prompts, next steps and templates as suggestions (142); unsent
+  text kept per room and saved with the widget (`"drafts"`, `"draft_room"`, 143); the prompt library (⌘/, settings
+  `ui.saved_prompts` / `ui.show_next_steps`, never written before read, 147); the model picker (⌘⇧M, favourites
+  with ⌘1–⌘9, accounts, effort; changes go through `UpdateAgent`, 146); and the delivery panel (⌘⇧D: routes Serial
+  "One by one" / Parallel / Route / By agent, recipients, pause, reorder, "Return to editor", recent replies).
+  The store's queue is used only when the route is not Serial or the room's queue is paused or holds jobs; slash
+  commands, messages naming an agent and plain messages to a busy agent post at once (144). Routes are saved per
+  room (`"routes"`, 149); finished agents are not targets (148). Ready image chips show thumbnails decoded locally
+  and released with `cx.drop_image` (150). Shortcuts use Ctrl off macOS and never fire while an IME composes (145).
   Copy and attachments (C5; `attachment.rs` decides, `chat/attachments.rs` fetches and draws): every text row
   has a "Copy message" button shown on hover (the message's text parts joined by a newline, exactly), fenced
   code blocks copy just their code; a message of attachments only has the button on its first attachment row
@@ -593,9 +716,47 @@ data_table.rs, popover.rs, drag_drop.rs, tree.rs) and `gpui/docs/`; don't guess 
   * `on-click="action arg…"` uses a fixed action set (select_room, send_message, spawn_agent, stop_agent,
     open_widget, …).
   * A parse error keeps the last good version and shows the error inline.
-* **mlc-ui-system**: `ProcessesWidget` (`processes`), `DaemonsWidget` (`daemons`), and the "Apply new UI" overlay card.
-* **mlc-ui-app** (`malachite`): theme init, widget registration, a window (1440×900), and a default
-  layout of `Sidebar | Chat | Tabs[Agents, Diff, Symbols]`, persisted under setting `ui.layout`.
-  `--mock` / `MLC_UI_MOCK=1` uses MockSource. Keybindings: cmd-k palette, cmd-n new agent. Dialogs:
-  new category (name + path), new channel/forum/post, spawn agent (provider, model, placement,
-  prompt), login.
+  * The root `widget` node's `icon=` (the tab glyph) is a unicode glyph, or a Phosphor code point.
+* **mlc-ui-system**: `ProcessesWidget` (`processes`), `DaemonsWidget` (`daemons`), and the "Apply new UI" overlay card,
+  in the preview's look. Both kinds declare glyphs and traits (tools, 320×280 / 300×240). The processes table drops
+  lifetime, then state, memory and CPU when the pane is narrow (row tooltips keep every field). The overlay card
+  sits 12 px above the status bar (`status_bar_height`, `SystemOverlay::set_bottom_inset` while the terminal drawer
+  is open), with no frost behind it (141).
+* **mlc-ui-app** (`malachite` launcher, `malachite-ui` GUI): `malachite-ui --mock` (or `MLC_UI_MOCK=1`) runs on the
+  showcase seed, `--mock --empty` on no projects (`mlc_ui_app::mock_source(empty)`, 158); `malachite --mock` runs the
+  GUI in-process without sub-zero. `init` wires theme, kit, workspace, `AppStore`, nav, chat, system, the app kinds,
+  the menu and launcher globals, KDL, actions, bindings and menus. SIGTERM and SIGHUP quit like Quit
+  (`quit_on_termination_signals`: the layout is saved and terminal sessions end; a second signal kills).
+  * Window: 1440×900, minimum 1050×630, blurred background (opaque with contrast or reduce transparency), native
+    traffic lights over a transparent titlebar. `TitleBar` is its own cached entity (brand, breadcrumb, Search pill,
+    Create, Settings); the app owns the titlebar drag (108, 156). The root sets `ui_font()` and paints
+    `Theme::frame` behind the cached dock.
+  * Actions (Cmd on macOS, Ctrl elsewhere): ⌘K palette, ⌘N new agent, ⌘⇧N new project (nav), ⌘T view launcher,
+    ⌘⇧T / ctrl-` terminal, ⌘⇧E files, ⌘⇧A approvals, ⌘⇧O delivery queue (Ctrl+Shift+Q elsewhere), ⌘⇧P create menu,
+    ⌘, settings, ⌘= / ⌘- / ⌘0 zoom, ⌘[ / ⌘] back / forward between rooms, ⌘Q; plus `ShowProcesses`, `ShowDaemons`,
+    `ResetLayout`. Menu bar: Malachite / File / Edit / View / Go. View actions act only while nothing modal is open,
+    and nav's shortcuts never open under Settings or the clone dialog. Tab / Shift+Tab and Shift+F10 / the Menu key
+    are root fallbacks, not bindings (152). Launcher commands: Terminal, Commands.
+  * Context menus (`app/chrome.rs`): one popup for every `Surface`, acting through `AppStore` and nav dialogs and
+    offering a row only when the source can do it; `DockEvent::TabMenu` gives Duplicate, Open beside, Close, Close
+    group; `ControlMenu` handles editor, tab and code menus; keyboard menus open at the focus (153, 169, 170).
+    "Clone project…" / "Fork project with history…" ask for a folder (154).
+  * Appearance (`ui.appearance`: zoom, contrast, reduce transparency) is applied with `Theme::desktop_for`,
+    `ReduceEffects` and the window background (155). Settings (Usage, Providers & subscriptions, Layout &
+    appearance, licenses) is the only sign-in surface (OpenAI in the browser, API keys for providers without one,
+    Claude Code external) and follows 106 (160, 161, 171). The account book (`app::accounts`) feeds
+    `prefs.model_accounts` (159).
+  * Status bar: connection, usage of the active chat, queue count, pending approvals (opens the oldest), agents
+    online, sub-zero processes, the terminal toggle, and a telemetry entity (memory, disk, process tree, clock;
+    sampled every 5 s on macOS) that never re-renders the root (164).
+  * Terminal drawer (`app/terminal`, 107, 162, 163): the simulated shell on the mock; on mlcd `$SHELL -lc <line>` in
+    the project root, no PTY, its own process group, `tag_env_here`, registered with sub-zero (Bounded, 30 minutes)
+    under one owner per session; Stop is SIGINT → SIGTERM → SIGKILL; End session, removing the project, closing the
+    window and quit kill the groups and release the owner. A missing or blocked folder refuses the command instead
+    of running elsewhere; groups are watched until empty and tracked by job id; at start it releases the sessions of
+    an app process that died. It is a human terminal, so `mlc-policy` does not apply.
+  * App kinds: `files` (explorer over `ListFiles` / `ReadFile` / `Outline` and a quiet `Grep`, `main` or a branch;
+    "Open in terminal", copy contents up to 8 MiB), `orchestration` (delegates only through the delivery queue,
+    165), `approvals` and `outbox` (cross-project inboxes, 166). Default layout
+    `Sidebar | Chat | Tabs[Agents, Diff, Symbols, Files, Orchestration]`, persisted under setting `ui.layout`; unknown
+    kinds in a saved layout are dropped (157).

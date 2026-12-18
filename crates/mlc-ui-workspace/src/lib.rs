@@ -1,10 +1,24 @@
 //! # mlc-ui-workspace — widget framework
 //!
-//! * [`Widget`] trait (`kind`, `title`, `save_state`, …) and its type-erased handle [`AnyWidget`].
+//! * [`Widget`] trait (`kind`, `title`, `save_state`, `toolbar`, …) and its type-erased handle
+//!   [`AnyWidget`].
 //! * [`WidgetRegistry`] Global: kind → factory `(serde_json::Value, &mut Window, &mut App) -> AnyWidget`.
-//!   Unknown kinds become a [`PlaceholderWidget`] that keeps kind + state.
+//!   Unknown kinds become a [`PlaceholderWidget`] that keeps kind + state. Each kind can declare
+//!   [`KindTraits`] (minimum pane size, tool/frameless, launcher visibility, search words) and a
+//!   tab glyph, so the dock never hard-codes kind names.
 //! * [`Dock`] entity rendering a layout tree (`Split` with draggable dividers, `Tabs` with a
-//!   tab bar; drag tabs between panes or onto pane edges to split), driven by [`dock`] actions.
+//!   tab strip that collapses into a view switcher; drag tabs between panes, within the strip
+//!   or onto pane edges to split), driven by [`dock`] actions. The active widget's
+//!   [`Widget::toolbar`] sits beside its tab; a secondary click on a tab emits
+//!   [`DockEvent::TabMenu`] for the app's tab menu.
+//! * View launcher (Cmd+T, `actions::OpenWidgetPicker`): open or focus a view by kind, drill down
+//!   into its instances and the app's [`WidgetTargets`] (pinned scopes, "Follow selection"), plus
+//!   app-supplied [`LauncherCommands`].
+//! * Sizing: every kind has a minimum size (inactive tabs included); dividers stop at the
+//!   minimums, a split that wouldn't fit becomes a tab instead, and the dock scrolls when the
+//!   window is smaller than the whole tree's minimum.
+//! * [`WidgetDrag::View`] lets other widgets (the sidebar, forum posts, agent rows) drag a
+//!   destination into the dock: it focuses a matching tab or opens a new one there.
 //! * Resource discipline: only the active tab of each pane holds a live widget. Hidden tabs
 //!   are a [`Tab`] with just `{kind, saved state, title/icon}`; the widget is rebuilt
 //!   through the registry when shown. Shown widgets render via `AnyView::cached`.
@@ -17,12 +31,16 @@
 //! mlc_ui_workspace::register_widget(cx, "chat", "Chat", |state, window, cx| {
 //!     AnyWidget::new(cx.new(|cx| ChatWidget::new(state, window, cx)))
 //! });
+//! cx.default_global::<WidgetRegistry>()
+//!     .set_icon("chat", icons::CHAT)
+//!     .set_traits("chat", KindTraits { min_size: Some((352., 320.)), ..Default::default() });
 //! let dock = cx.new(|cx| Dock::from_snapshot(snapshot, window, cx));
 //! cx.subscribe(&dock, |dock, ev: &DockEvent, cx| if let DockEvent::LayoutChanged = ev { /* persist */ });
 //! ```
 
 pub mod dock;
 pub mod layout;
+mod sizing;
 mod tab;
 mod widget;
 
@@ -30,11 +48,13 @@ use gpui::{App, KeyBinding};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use dock::{Dock, DockEvent, DropZone};
+pub use dock::{
+    Dock, DockEvent, DropZone, LauncherCommand, LauncherCommands, TabGhost, WidgetDrag, WidgetTarget, WidgetTargets, matches_target,
+};
 pub use layout::{Axis, Direction, Layout, Node, PaneId, SplitId, SplitNode, TabsNode, TreeSnapshot};
 pub use tab::{Tab, TabId, TabMeta};
 pub use widget::{
-    AnyWidget, PlaceholderWidget, Widget, WidgetFactory, WidgetKindInfo, WidgetRegistry, register_widget,
+    AnyWidget, KindTraits, PlaceholderWidget, Widget, WidgetFactory, WidgetKindInfo, WidgetRegistry, register_widget,
 };
 
 /// Dock actions (key context `"Dock"`). Dispatch them from anywhere inside the dock, or
@@ -65,6 +85,8 @@ pub mod actions {
             MoveTabRight,
             MoveTabUp,
             MoveTabDown,
+            /// Open the view launcher for the active pane (or close it).
+            OpenWidgetPicker,
         ]
     );
 }
@@ -93,6 +115,13 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-ctrl-alt-up", MoveTabUp, ctx),
         KeyBinding::new("cmd-ctrl-alt-down", MoveTabDown, ctx),
     ]);
+    let picker = if cfg!(target_os = "macos") { "cmd-t" } else { "ctrl-t" };
+    cx.bind_keys([KeyBinding::new(picker, OpenWidgetPicker, ctx)]);
+    if !cfg!(target_os = "macos") {
+        // On macOS ctrl-w is not a close shortcut (cmd-w above is). Bound last so labels
+        // (the highest-precedence binding) show it.
+        cx.bind_keys([KeyBinding::new("ctrl-w", CloseActiveTab, ctx)]);
+    }
 }
 
 /// A persisted widget: its registry kind plus whatever `Widget::save_state` returned.

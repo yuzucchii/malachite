@@ -1,6 +1,7 @@
 //! Command palette items and ranking (pure, unit tested).
 
 use crate::forms::DialogRequest;
+use crate::keys;
 use crate::status::provider_label;
 use mlc_protocol::*;
 use mlc_ui_kit::{FuzzyMatch, fuzzy_match, icons};
@@ -11,6 +12,7 @@ use mlc_ui_state::StoreState;
 pub enum PaletteAction {
     OpenRoom(Room),
     Dialog(DialogRequest),
+    Panel(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -44,8 +46,9 @@ pub struct Ranked {
     pub positions: Vec<usize>,
 }
 
+/// Last activity from the room's metadata (kept for every room, loaded or
+/// not), never from its history.
 fn room_recency(state: &StoreState, room: Room, fallback: Millis) -> Millis {
-    // Metadata only: works for rooms whose history is not loaded (evicted).
     state.room_last_activity(room).unwrap_or(fallback).max(fallback)
 }
 
@@ -112,24 +115,79 @@ pub fn palette_items(state: &StoreState) -> Vec<PaletteItem> {
         recency: 0,
     };
     let sel_cat = state.selected_category.or_else(|| state.categories.first().map(|c| c.id));
-    items.push(cmd("New agent…".into(), String::new(), icons::SPARK, DialogRequest::SpawnAgent { category: sel_cat, forum: None }));
-    items.push(cmd("Add project…".into(), "new category".into(), icons::FOLDER, DialogRequest::NewCategory));
+    items.push(cmd(
+        "New agent…".into(),
+        keys::label("secondary-n"),
+        icons::SPARK,
+        DialogRequest::SpawnAgent {
+            category: sel_cat,
+            forum: None,
+        },
+    ));
+    items.push(cmd(
+        "Add project…".into(),
+        keys::label("secondary-shift-n"),
+        icons::FOLDER,
+        DialogRequest::NewCategory,
+    ));
     if let Some(cat) = sel_cat.and_then(|id| state.category(id)) {
         items.push(cmd(
             "New text channel…".into(),
             cat.name.clone(),
             icons::HASH,
-            DialogRequest::NewChannel { category: cat.id, kind: ChannelKind::Text },
+            DialogRequest::NewChannel {
+                category: cat.id,
+                kind: ChannelKind::Text,
+            },
         ));
         items.push(cmd(
             "New forum…".into(),
             cat.name.clone(),
             icons::FORUM,
-            DialogRequest::NewChannel { category: cat.id, kind: ChannelKind::Forum },
+            DialogRequest::NewChannel {
+                category: cat.id,
+                kind: ChannelKind::Forum,
+            },
         ));
     }
-    if let Some(forum) = state.selected_room.and_then(|r| state.channel(r.channel)).filter(|c| c.kind == ChannelKind::Forum) {
-        items.push(cmd(format!("New post in {}…", forum.name), String::new(), icons::PLUS, DialogRequest::NewPost { forum: forum.id }));
+    if let Some(forum) = state
+        .selected_room
+        .and_then(|r| state.channel(r.channel))
+        .filter(|c| c.kind == ChannelKind::Forum)
+    {
+        items.push(cmd(
+            format!("New post in {}…", forum.name),
+            String::new(),
+            icons::PLUS,
+            DialogRequest::NewPost { forum: forum.id },
+        ));
+    }
+    // Panel commands (offered only when the app handles the kind, see
+    // `palette::available`). Their shortcut details are the live bindings of
+    // the app's `PanelShortcuts` (`palette::catalog`): nav binds none of them.
+    for (kind, label, detail, icon) in [
+        ("terminal", "Open terminal", "", icons::TERMINAL),
+        ("files", "Browse files", "", icons::FOLDER_OPEN),
+        ("sidebar", "Show projects", "", icons::SIDEBAR),
+        ("agents", "Show agents", "", icons::AGENT),
+        ("orchestration", "Orchestrate agents", "", icons::PROCESS_TREE),
+        ("approvals", "Review permissions", "", icons::SHIELD),
+        ("outbox", "Delivery queue", "", icons::REPLY),
+        ("diff", "Review changes", "Diff", icons::DIFF),
+        ("symbols", "Find symbols", "", icons::SYMBOL),
+        ("processes", "Show processes", "", icons::PROCESS_TREE),
+        ("daemons", "Show daemons", "", icons::GEAR),
+    ] {
+        items.push(PaletteItem {
+            label: label.into(),
+            detail: detail.into(),
+            icon,
+            action: PaletteAction::Panel(kind),
+            group: PaletteGroup::Command,
+            attention: false,
+            unread: 0,
+            recency: 0,
+        });
     }
     items
 }
@@ -169,15 +227,42 @@ pub fn match_item(query: &str, item: &PaletteItem) -> Option<FuzzyMatch> {
 /// Otherwise: fuzzy score plus boosts (attention, unread), best first; ties
 /// keep the empty-query order.
 pub fn rank_items(query: &str, items: &[PaletteItem], selected: Option<Room>) -> Vec<Ranked> {
-    let mut base: Vec<usize> = (0..items.len()).collect();
+    rank_matching(query, items, selected, |_| true)
+}
+
+/// Filter before sorting or fuzzy matching, retaining original indices for activation.
+pub(super) fn rank_matching(
+    query: &str,
+    items: &[PaletteItem],
+    selected: Option<Room>,
+    include: impl Fn(&PaletteItem) -> bool,
+) -> Vec<Ranked> {
+    let mut base: Vec<usize> = (0..items.len()).filter(|&i| include(&items[i])).collect();
     base.sort_by(|&a, &b| {
         let (ia, ib) = (&items[a], &items[b]);
-        let ka = (ia.group == PaletteGroup::Command, !ia.attention, is_selected(ia, selected), ia.group);
-        let kb = (ib.group == PaletteGroup::Command, !ib.attention, is_selected(ib, selected), ib.group);
+        let ka = (
+            ia.group == PaletteGroup::Command,
+            !ia.attention,
+            is_selected(ia, selected),
+            ia.group,
+        );
+        let kb = (
+            ib.group == PaletteGroup::Command,
+            !ib.attention,
+            is_selected(ib, selected),
+            ib.group,
+        );
         ka.cmp(&kb).then(ib.recency.cmp(&ia.recency))
     });
     if query.trim().is_empty() {
-        return base.into_iter().map(|index| Ranked { index, score: 0, positions: Vec::new() }).collect();
+        return base
+            .into_iter()
+            .map(|index| Ranked {
+                index,
+                score: 0,
+                positions: Vec::new(),
+            })
+            .collect();
     }
     let mut out: Vec<Ranked> = base
         .into_iter()
@@ -197,7 +282,11 @@ pub fn rank_items(query: &str, items: &[PaletteItem], selected: Option<Room>) ->
             if item.group == PaletteGroup::Command {
                 score -= COMMAND_PENALTY;
             }
-            Some(Ranked { index, score, positions: m.positions })
+            Some(Ranked {
+                index,
+                score,
+                positions: m.positions,
+            })
         })
         .collect();
     out.sort_by_key(|r| std::cmp::Reverse(r.score));
@@ -214,26 +303,66 @@ mod tests {
     }
 
     #[test]
-    fn items_cover_rooms_agents_commands() {
-        let f = fixture();
+    fn items_cover_rooms_agents_and_contextual_commands() {
+        let mut f = fixture();
         let items = palette_items(&f.state);
         assert!(items.iter().any(|i| i.label == "#general" && i.detail == "alpha"));
         assert!(items.iter().any(|i| i.label == "#random"));
-        assert_eq!(items.iter().filter(|i| i.icon == icons::THREAD).count(), 8);
+        assert_eq!(items.iter().filter(|i| i.icon == icons::THREAD).count(), f.threads.len());
         let agent = items.iter().find(|i| i.group == PaletteGroup::Agent).unwrap();
         assert_eq!(agent.label, "Atlas");
         assert_eq!(agent.action, PaletteAction::OpenRoom(Room::channel(f.general)));
-        assert!(items.iter().any(|i| i.action == PaletteAction::Dialog(DialogRequest::NewCategory)));
-        assert!(items.iter().any(|i| matches!(i.action, PaletteAction::Dialog(DialogRequest::NewChannel { kind: ChannelKind::Forum, .. }))));
-        assert!(!items.iter().any(|i| matches!(i.action, PaletteAction::Dialog(DialogRequest::NewPost { .. }))));
+        assert!(
+            items
+                .iter()
+                .any(|i| i.action == PaletteAction::Dialog(DialogRequest::NewCategory))
+        );
+        assert!(items.iter().any(|i| matches!(
+            i.action,
+            PaletteAction::Dialog(DialogRequest::NewChannel {
+                kind: ChannelKind::Forum,
+                ..
+            })
+        )));
+        assert!(
+            !items
+                .iter()
+                .any(|i| matches!(i.action, PaletteAction::Dialog(DialogRequest::NewPost { .. })))
+        );
+
+        f.state.select_room(Some(Room::thread(f.forum, f.threads[0])));
+        let items = palette_items(&f.state);
+        assert!(
+            items
+                .iter()
+                .any(|i| i.action == PaletteAction::Dialog(DialogRequest::NewPost { forum: f.forum }))
+        );
     }
 
     #[test]
-    fn new_post_command_when_in_forum() {
-        let mut f = fixture();
-        f.state.select_room(Some(Room::thread(f.forum, f.threads[0])));
-        let items = palette_items(&f.state);
-        assert!(items.iter().any(|i| i.action == PaletteAction::Dialog(DialogRequest::NewPost { forum: f.forum })));
+    fn commands_include_contextual_panels_without_duplicates() {
+        let items = palette_items(&fixture().state);
+        for kind in [
+            "sidebar",
+            "terminal",
+            "files",
+            "agents",
+            "approvals",
+            "outbox",
+            "orchestration",
+            "diff",
+            "symbols",
+            "processes",
+            "daemons",
+        ] {
+            assert_eq!(
+                items
+                    .iter()
+                    .filter(|i| i.group == PaletteGroup::Command && i.action == PaletteAction::Panel(kind))
+                    .count(),
+                1
+            );
+        }
     }
 
     #[test]

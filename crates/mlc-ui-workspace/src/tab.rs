@@ -7,7 +7,7 @@
 //! is shown again. [`TabId`] is the tab's identity across those rebuilds; the widget's
 //! `EntityId` changes every time.
 
-use gpui::{App, EntityId, FocusHandle, SharedString, Window};
+use gpui::{AnyView, App, EntityId, FocusHandle, SharedString, Window};
 use serde_json::Value;
 
 use crate::WidgetSnapshot;
@@ -130,6 +130,11 @@ impl Tab {
 
     pub fn focus_handle(&self, cx: &App) -> Option<FocusHandle> {
         self.widget().and_then(|w| w.focus_handle(cx))
+    }
+
+    /// The live widget's toolbar (hidden tabs have none; the active tab is always live).
+    pub fn toolbar(&self, cx: &App) -> Option<AnyView> {
+        self.widget().and_then(|w| w.toolbar(cx))
     }
 
     /// Drops the widget, keeping its saved state and tab-strip data. Returns the dropped

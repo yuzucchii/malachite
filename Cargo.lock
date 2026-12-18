@@ -2858,6 +2858,7 @@ dependencies = [
  "gpui_platform_macos",
  "gpui_platform_web",
  "gpui_platform_windows",
+ "gpui_renderer_wgpu",
 ]
 
 [[package]]
@@ -4532,8 +4533,10 @@ name = "mlc-ui-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "futures",
  "gpui",
  "gpui_platform",
+ "libc",
  "mlc-client",
  "mlc-protocol",
  "mlc-ui-chat",
@@ -4623,6 +4626,7 @@ dependencies = [
  "mlc-client",
  "mlc-protocol",
  "parking_lot",
+ "regex",
  "serde_json",
  "tempfile",
  "tokio",
@@ -4647,8 +4651,10 @@ name = "mlc-ui-theme"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "gpui_platform",
  "serde",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]

@@ -41,6 +41,27 @@ impl Store {
     /// Insert or update an agent in place. Never touches `backend_session`.
     pub fn upsert_agent(&self, a: &AgentInfo) -> Result<()> { self.write(|c| write_agent(c, a, true)) }
 
+    /// Overwrite an existing agent (every column but `backend_session` and
+    /// `last_active_ms`). Never inserts: returns `false`, changing nothing,
+    /// when the agent does not exist (e.g. it was deleted meanwhile).
+    pub fn replace_agent(&self, a: &AgentInfo) -> Result<bool> {
+        self.write(|c| {
+            let n = c
+                .prepare_cached(
+                    "UPDATE agents SET category = ?2, channel = ?3, thread = ?4, created_ms = ?5, info = ?6 WHERE id = ?1",
+                )?
+                .execute(params![
+                    a.id.to_string(),
+                    a.category.to_string(),
+                    a.room.channel.to_string(),
+                    a.room.thread.map(|t| t.to_string()),
+                    sql_u64(a.created_ms),
+                    serde_json::to_string(a)?,
+                ])?;
+            Ok(n > 0)
+        })
+    }
+
     pub fn get_agent(&self, id: AgentId) -> Result<Option<AgentInfo>> { self.read(|c| get_agent_on(c, id)) }
 
     /// Agents of one category (or all with `None`), oldest first.

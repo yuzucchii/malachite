@@ -201,6 +201,74 @@ pub enum Request {
     /// Where a stored attachment's content is, for rendering or saving. Answers
     /// [`Response::AttachmentFile`].
     ReadAttachment { id: AttachmentId },
+
+    // ── room and agent management (GUI port; additive) ──
+    /// Rename a forum post. Answers [`Response::Thread`]; publishes `ThreadUpserted`.
+    RenameThread { id: ThreadId, title: String },
+    /// Delete a forum post with its messages and the agents that live in it (stopped,
+    /// records and working copies removed, branches kept). Answers `Ok`; publishes
+    /// `AgentRemoved` for each agent, then `ThreadDeleted`.
+    DeleteThread { id: ThreadId },
+    /// Delete one message. A streaming message is cancelled first; permission requests
+    /// it raised are denied. Agents' backend context is not rewritten. Answers `Ok`;
+    /// publishes `MessageDeleted`.
+    DeleteMessage { id: MessageId },
+    /// Delete every message of a room. Running turns of the room's agents are cancelled,
+    /// their pending permissions denied and their backend sessions reset, so the next
+    /// turn starts from an empty conversation. Answers `Ok`; publishes `RoomCleared`.
+    ClearRoom { room: Room },
+    /// Change an agent's name, provider, model or reasoning effort. Refused while it is
+    /// busy (`Conflict`). A resident agent is restarted on the new spec; its record,
+    /// working copy, branch and history stay. Changing the provider resets the backend
+    /// session. `@chordinator` can't be renamed; names are unique per project by
+    /// `mention::handle`. Answers [`Response::Agent`]; publishes `AgentUpserted`.
+    UpdateAgent { id: AgentId, patch: crate::manage::AgentPatch },
+    /// Remove an agent: stop it, delete its record and working copy. Its branch stays.
+    /// `@chordinator` is refused. Answers `Ok`; publishes `AgentRemoved`.
+    RemoveAgent { id: AgentId },
+    /// Copy a conversation: messages up to and including `through` (all when `None`)
+    /// get new ids in `into` (an existing room) or in a new sibling room named
+    /// `<name>-fork` / `<title> (fork)`. With `agents`, the room's agents (or only
+    /// `only_agent`) are copied too (same spec, unique names) and authorship is
+    /// remapped to the copies. Reasoning and pending permission cards are dropped,
+    /// streaming messages are copied as complete. Answers [`Response::Forked`].
+    ForkRoom {
+        room: Room,
+        #[serde(default)]
+        through: Option<MessageId>,
+        #[serde(default)]
+        into: Option<Room>,
+        #[serde(default = "default_true")]
+        agents: bool,
+        #[serde(default)]
+        only_agent: Option<AgentId>,
+    },
+
+    // ── project files, read-only (GUI port; additive) ──
+    /// Every file of the project on `branch` (`None` = `main`), sorted by path.
+    /// Answers [`Response::Files`].
+    ListFiles {
+        category: CategoryId,
+        #[serde(default)]
+        branch: Option<String>,
+    },
+    /// One file (see [`crate::files::contents_from_bytes`] for the binary / cap rules).
+    /// `path` is project-relative; absolute paths, `..` and secret locations are
+    /// refused. Answers [`Response::FileContents`].
+    ReadFile {
+        category: CategoryId,
+        path: String,
+        #[serde(default)]
+        branch: Option<String>,
+        #[serde(default)]
+        max_bytes: Option<u64>,
+    },
+    /// Symbols defined in one file, in source order. Answers [`Response::Symbols`].
+    Outline { category: CategoryId, path: String },
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -270,6 +338,10 @@ pub enum Response {
     Attachment(Attachment),
     /// The stored file (on this machine) and its size.
     AttachmentFile { path: PathBuf, size: u64 },
+    // ── GUI port ──
+    Forked(crate::manage::ForkResult),
+    Files(Vec<crate::files::FileEntry>),
+    FileContents(crate::files::FileContents),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -311,6 +383,14 @@ pub enum Event {
     /// A pending merge is over: `landed` is the target's new head, `None` when it was
     /// abandoned or superseded (a new `MergePending` follows then).
     MergeFinished { category: CategoryId, merge: String, into: String, landed: Option<ChangesetInfo> },
+
+    // ── room management (GUI port) ──
+    /// A forum post and its messages are gone.
+    ThreadDeleted { id: ThreadId, forum: ChannelId, category: CategoryId },
+    /// One message is gone.
+    MessageDeleted { id: MessageId, category: CategoryId, room: Room },
+    /// Every message of a room is gone (the room itself stays).
+    RoomCleared { category: CategoryId, room: Room },
 }
 
 impl Event {
@@ -333,6 +413,9 @@ impl Event {
             Event::MergePending { category, .. }
             | Event::MergeResolved { category, .. }
             | Event::MergeFinished { category, .. } => *category,
+            Event::ThreadDeleted { category, .. }
+            | Event::MessageDeleted { category, .. }
+            | Event::RoomCleared { category, .. } => *category,
             Event::AuthChanged(_) | Event::Subzero(_) | Event::Lagged { .. } => return None,
         })
     }
@@ -485,5 +568,58 @@ mod additive_tests {
         let f = ServerFrame::Response { id: 9, result: Ok(posted) };
         let j = serde_json::to_string(&f).unwrap();
         assert_eq!(serde_json::from_str::<ServerFrame>(&j).unwrap(), f);
+    }
+
+    #[test]
+    fn gui_port_requests_are_additive() {
+        use crate::files::{FileContents, FileEntry};
+        use crate::manage::{AgentPatch, ForkResult};
+        let room = Room::channel(ChannelId::new());
+        // Optional fields may be left out.
+        let r: Request = serde_json::from_value(serde_json::json!({ "op": "fork_room", "room": room })).unwrap();
+        assert!(matches!(r, Request::ForkRoom { through: None, into: None, agents: true, only_agent: None, .. }));
+        let cat = CategoryId::new();
+        let r: Request = serde_json::from_value(serde_json::json!({ "op": "list_files", "category": cat })).unwrap();
+        assert!(matches!(r, Request::ListFiles { branch: None, .. }));
+        let r: Request = serde_json::from_value(serde_json::json!({ "op": "read_file", "category": cat, "path": "a.rs" })).unwrap();
+        assert!(matches!(r, Request::ReadFile { branch: None, max_bytes: None, .. }));
+        for req in [
+            Request::RenameThread { id: ThreadId::new(), title: "t".into() },
+            Request::DeleteThread { id: ThreadId::new() },
+            Request::DeleteMessage { id: MessageId::new() },
+            Request::ClearRoom { room },
+            Request::UpdateAgent {
+                id: AgentId::new(),
+                patch: AgentPatch { model: Some("m".into()), reasoning_effort: Some(None), ..Default::default() },
+            },
+            Request::RemoveAgent { id: AgentId::new() },
+            Request::ForkRoom { room, through: Some(MessageId::new()), into: None, agents: false, only_agent: None },
+            Request::ListFiles { category: cat, branch: Some("agent/x".into()) },
+            Request::ReadFile { category: cat, path: "src/a.rs".into(), branch: None, max_bytes: Some(10) },
+            Request::Outline { category: cat, path: "src/a.rs".into() },
+        ] {
+            let f = ClientFrame { id: 5, request: req };
+            let j = serde_json::to_string(&f).unwrap();
+            assert_eq!(serde_json::from_str::<ClientFrame>(&j).unwrap(), f);
+        }
+        for resp in [
+            Response::Forked(ForkResult { room, agents: vec![(AgentId::new(), AgentId::new())], copied: 3 }),
+            Response::Files(vec![FileEntry { path: "a.rs".into(), size: Some(1) }, FileEntry { path: "b".into(), size: None }]),
+            Response::FileContents(FileContents { path: "a.rs".into(), branch: None, text: Some("x".into()), size: 1, truncated: false }),
+        ] {
+            let f = ServerFrame::Response { id: 5, result: Ok(resp) };
+            let j = serde_json::to_string(&f).unwrap();
+            assert_eq!(serde_json::from_str::<ServerFrame>(&j).unwrap(), f);
+        }
+        for ev in [
+            Event::ThreadDeleted { id: ThreadId::new(), forum: ChannelId::new(), category: cat },
+            Event::MessageDeleted { id: MessageId::new(), category: cat, room },
+            Event::RoomCleared { category: cat, room },
+        ] {
+            assert_eq!(ev.category(), Some(cat));
+            let f = ServerFrame::Event { event: ev };
+            let j = serde_json::to_string(&f).unwrap();
+            assert_eq!(serde_json::from_str::<ServerFrame>(&j).unwrap(), f);
+        }
     }
 }

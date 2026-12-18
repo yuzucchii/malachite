@@ -335,6 +335,16 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         }
         // C4: attachments (crate::attachments).
         req @ (Request::AddAttachment { .. } | Request::ReadAttachment { .. }) => return crate::attachments::handle(core, req).await,
+        // GUI port: room and agent management (crate::manage).
+        req @ (Request::RenameThread { .. }
+        | Request::DeleteThread { .. }
+        | Request::DeleteMessage { .. }
+        | Request::ClearRoom { .. }
+        | Request::UpdateAgent { .. }
+        | Request::RemoveAgent { .. }) => return crate::manage::handle(core, req).await,
+        // GUI port: forks (crate::fork) and read-only project files (crate::files).
+        req @ Request::ForkRoom { .. } => return crate::fork::handle(core, req).await,
+        req @ (Request::ListFiles { .. } | Request::ReadFile { .. } | Request::Outline { .. }) => return crate::files::handle(core, req).await,
     })
 }
 
@@ -365,6 +375,6 @@ async fn login(core: &Arc<Core>, provider: ProviderId) -> RpcResult<Response> {
 /// Run a lifecycle mutation in its own task: if the requesting client
 /// disconnects (its request tasks are aborted) the mutation still runs to
 /// completion or rolls back, instead of stopping halfway.
-async fn detached<T: Send + 'static>(fut: impl std::future::Future<Output = RpcResult<T>> + Send + 'static) -> RpcResult<T> {
+pub(crate) async fn detached<T: Send + 'static>(fut: impl std::future::Future<Output = RpcResult<T>> + Send + 'static) -> RpcResult<T> {
     tokio::spawn(fut).await.map_err(|e| RpcError::internal(format!("request task failed: {e}")))?
 }

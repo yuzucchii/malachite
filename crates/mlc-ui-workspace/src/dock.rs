@@ -1,19 +1,27 @@
 //! The `Dock` entity: renders a `Layout<Tab>` as splits and tabbed panes. Only the active
 //! tab of each pane holds a live (memoized) widget; see [`crate::Tab`].
+//!
+//! Every structural mutation ends in `commit()` (or `select_at()` for keyboard moves in a
+//! tab strip, which must keep focus on the strip): hidden tabs are discarded, shown ones are
+//! (re)built, so the active tab of each pane is always live.
 
 use gpui::{
-    AnyElement, App, AppContext as _, Context, DragMoveEvent, EntityId, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, MouseButton, MouseUpEvent, ParentElement, Pixels, Render, SharedString,
+    AnyElement, App, AppContext as _, Context, DragMoveEvent, EntityId, EventEmitter, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, MouseUpEvent, ParentElement, Pixels, Point, Render, SharedString,
     StatefulInteractiveElement, StyleRefinement, Styled, Window, anchored, deferred, div, prelude::FluentBuilder, px, relative,
 };
-use mlc_ui_theme::{ActiveTheme, Theme};
+use mlc_ui_theme::{ActiveTheme, Theme, icons as ic};
 use serde_json::Value;
 
 use crate::actions::*;
 use crate::layout::{Axis, Direction, Layout, Node, PaneId, SplitId, TabsNode};
+use crate::sizing::{self, DIVIDER, Minimum};
 use crate::tab::{Tab, TabId};
 use crate::widget::{AnyWidget, WidgetRegistry};
 use crate::{LayoutSnapshot, WidgetSnapshot};
+
+mod launcher;
+pub use launcher::{LauncherCommand, LauncherCommands, WidgetTarget, WidgetTargets, matches_target};
 
 /// Events emitted by the [`Dock`].
 #[derive(Clone, Debug, PartialEq)]
@@ -26,6 +34,9 @@ pub enum DockEvent {
     WidgetClosed(EntityId),
     /// A tab (live or hidden) was removed from the dock.
     TabClosed(TabId),
+    /// Secondary click on a tab (the tab is already active): the app shows its tab menu at
+    /// `position` (window coordinates).
+    TabMenu { tab: TabId, position: Point<Pixels> },
 }
 
 /// Where a dragged tab will land within a pane's content area.
@@ -55,12 +66,34 @@ struct DraggedDivider {
     handle: usize,
 }
 
-/// Drag payload of a tab.
+/// Drag payload the dock accepts: one of its own tabs, or a destination dragged out of
+/// another widget (a sidebar row, a forum post, an agent row) that opens or focuses a view.
 #[derive(Clone, Debug)]
-struct DraggedTab {
-    dock: EntityId,
-    tab: TabId,
-    title: SharedString,
+pub enum WidgetDrag {
+    /// A tab of the dock `dock` (tab ids are per dock).
+    Tab { dock: EntityId, tab: TabId, title: SharedString },
+    /// A view to open. Dropping it focuses (or moves) a tab of `snapshot.kind` whose saved
+    /// state matches `snapshot.state` ([`matches_target`]), or opens a new tab from the
+    /// snapshot. `row` is set by tree rows (`(group, key, index)`); frameless panes (the
+    /// sidebar) handle those drops themselves.
+    View { snapshot: WidgetSnapshot, title: SharedString, row: Option<(String, String, usize)> },
+}
+
+impl WidgetDrag {
+    /// Drag preview for `.on_drag(drag, WidgetDrag::preview)`.
+    pub fn preview(&self, _: Point<Pixels>, _: &mut Window, cx: &mut App) -> gpui::Entity<TabGhost> {
+        let title = match self {
+            Self::Tab { title, .. } | Self::View { title, .. } => title.clone(),
+        };
+        cx.new(|_| TabGhost { title })
+    }
+
+    fn allowed(&self, dock_id: EntityId, frameless: bool) -> bool {
+        match self {
+            Self::Tab { dock, .. } => *dock == dock_id,
+            Self::View { row, .. } => !frameless || row.is_none(),
+        }
+    }
 }
 
 /// Invisible drag preview for dividers.
@@ -72,8 +105,24 @@ impl Render for NoPreview {
     }
 }
 
-/// Floating tab shown while dragging.
-struct TabGhost {
+/// An icon glyph (Phosphor code point, or any unicode text) in a square box.
+fn glyph(icon: impl Into<SharedString>, size: f32) -> gpui::Div {
+    let icon: SharedString = icon.into();
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(size))
+        .font_family(ic::FONT)
+        .font_weight(FontWeight::NORMAL)
+        .text_size(px(size))
+        .line_height(px(size))
+        .child(icon)
+}
+
+/// Floating tab shown while dragging a [`WidgetDrag`].
+pub struct TabGhost {
     title: SharedString,
 }
 
@@ -81,21 +130,111 @@ impl Render for TabGhost {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme();
         div()
+            .flex()
+            .items_center()
+            .gap(t.metrics.gap)
+            .px(px(10.))
+            .h(t.metrics.row_height + px(4.))
+            .rounded(t.metrics.radius)
+            .bg(t.colors.elevated)
+            .border_1()
+            .border_color(t.colors.border_strong)
+            .font(t.ui_font())
+            .font_weight(FontWeight::MEDIUM)
+            .text_size(t.metrics.text_base)
+            .text_color(t.colors.text)
+            .shadow_md()
+            .max_w(px(280.))
+            .child(glyph(ic::LAYOUT, 17.).text_color(t.colors.accent))
+            .child(div().min_w_0().truncate().child(self.title.clone()))
+    }
+}
+
+// The workspace crate depends only on the theme, independently of the widget kit.
+struct DockTip(SharedString);
+
+impl Render for DockTip {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme();
+        div()
+            .mt(t.metrics.gap_sm)
+            .max_w(px(360.))
             .px(t.metrics.gap)
             .py(t.metrics.gap_sm)
             .rounded(t.metrics.radius_sm)
             .bg(t.colors.elevated)
             .border_1()
-            .border_color(t.colors.accent)
+            .border_color(t.colors.border_strong)
+            .shadow_md()
+            .font(t.ui_font())
             .text_size(t.metrics.text_sm)
             .text_color(t.colors.text)
-            .shadow_md()
-            .child(self.title.clone())
+            .child(self.0.clone())
     }
 }
 
-const TAB_BAR_HEIGHT: f32 = 32.;
-const DIVIDER: f32 = 5.;
+const TAB_BAR_HEIGHT: f32 = 50.;
+const CLOSE_SIZE: f32 = 28.;
+const PICKER_WIDTH: f32 = 32.;
+const PICKER_GUTTER: f32 = 6.;
+
+fn tab_width_limit(minimum: Minimum) -> Pixels {
+    px((minimum.width - PICKER_WIDTH - 2. * PICKER_GUTTER).min(240.))
+}
+
+/// Per-pane tab-strip state (keyed by pane id across frames).
+struct TabStrip {
+    scroll: gpui::ScrollHandle,
+    /// (active index, active tab, text size) last rendered: scroll the selection into view
+    /// when it changes. Tab ids survive the widget being rebuilt; entity ids don't.
+    previous: std::cell::Cell<Option<(usize, TabId, Pixels)>>,
+    bar: FocusHandle,
+    selection: FocusHandle,
+    _focus: gpui::Subscription,
+}
+
+// A drop marker describes the gap in the original row. Layout::move_item
+// expects the destination index *after* taking the source out.
+fn insertion_index(source: Option<(PaneId, usize)>, pane: PaneId, gap: usize) -> usize {
+    if source.is_some_and(|(from, ix)| from == pane && ix < gap) { gap - 1 } else { gap }
+}
+
+/// Screen-reader shortcut notation for the platform's command modifier.
+fn aria_shortcut(key: &str) -> String {
+    let modifier = if cfg!(target_os = "macos") { "Meta" } else { "Control" };
+    format!("{modifier}+{key}")
+}
+
+/// Shortcut texts shown in tooltips, hints and the launcher, from the live key bindings.
+#[derive(Clone, Debug, PartialEq)]
+struct ShortcutLabels {
+    open: SharedString,
+    close: SharedString,
+}
+
+impl Default for ShortcutLabels {
+    fn default() -> Self {
+        Self { open: mlc_ui_theme::keys::label("secondary-t").into(), close: mlc_ui_theme::keys::label("secondary-w").into() }
+    }
+}
+
+impl ShortcutLabels {
+    /// The bindings that would fire with focus inside the dock. Falls back to the default
+    /// bindings' text when none is bound or nothing has been rendered yet (first frame).
+    fn new(window: &Window, focus: &FocusHandle, cx: &App) -> Self {
+        let os = cx.platform_info().os;
+        let fallback = Self::default();
+        let label = |action: &dyn gpui::Action, fallback: SharedString| -> SharedString {
+            window
+                .highest_precedence_binding_for_action_in(action, focus)
+                .map(|b| b.keystrokes().iter().map(|k| k.display(os).to_string()).collect::<Vec<_>>().join(" "))
+                .filter(|s| !s.is_empty())
+                .map(SharedString::from)
+                .unwrap_or(fallback)
+        };
+        Self { open: label(&OpenWidgetPicker, fallback.open), close: label(&CloseActiveTab, fallback.close) }
+    }
+}
 
 /// A dock: a tree of splits whose leaves are tabbed panes of widgets.
 ///
@@ -108,16 +247,24 @@ const DIVIDER: f32 = 5.;
 /// `widgets`, `find_widget_by_kind`) only see live widgets; their [`TabId`] counterparts
 /// (`locate_tab`, `activate_tab`, `close_tab`, `move_tab`, `tabs`, `find_tab_by_kind`)
 /// see every tab.
+///
+/// Sizing: each kind has a minimum pane size ([`crate::KindTraits::min_size`], every tab of
+/// a pane counts). Dividers stop at the minimums, splits that would not fit the dock become
+/// tabs, and the dock scrolls when the window is smaller than the tree's minimum.
 pub struct Dock {
     layout: Layout<Tab>,
     next_tab: u64,
     focus_handle: FocusHandle,
-    /// Pane whose "+" menu is open.
-    add_menu: Option<PaneId>,
+    /// The open view launcher / switcher (at most one per dock).
+    add_menu: Option<launcher::Launcher>,
     /// Current drop target while a tab is dragged over a pane.
     drop_target: Option<(PaneId, DropZone)>,
-    /// Minimum pane extent enforced when dragging dividers.
+    /// Floor added to the per-kind minimums (default 120px).
     min_pane_size: Pixels,
+    /// Scroll viewport of the whole tree (its bounds are the space available to panes).
+    viewport: gpui::ScrollHandle,
+    /// Shortcut texts, refreshed every render.
+    labels: ShortcutLabels,
     /// A divider drag is in progress (LayoutChanged is emitted when it ends).
     resizing: bool,
 }
@@ -140,6 +287,8 @@ impl Dock {
             add_menu: None,
             drop_target: None,
             min_pane_size: px(120.),
+            viewport: gpui::ScrollHandle::new(),
+            labels: ShortcutLabels::default(),
             resizing: false,
         }
     }
@@ -211,7 +360,7 @@ impl Dock {
     pub fn restore(&mut self, snapshot: LayoutSnapshot, window: &mut Window, cx: &mut Context<Self>) {
         let new = self.dormant_layout(snapshot);
         let old = std::mem::replace(&mut self.layout, new);
-        self.add_menu = None;
+        self.drop_launcher(window, cx);
         self.drop_target = None;
         for (_, _, tab) in old.items() {
             Self::emit_closed(tab, cx);
@@ -271,6 +420,17 @@ impl Dock {
         self.layout.items().into_iter().find(|(_, _, t)| t.kind_str() == kind).map(|(_, _, t)| t.id())
     }
 
+    /// First tab (live or hidden) of `kind` whose saved state matches `target` (every field
+    /// of the `target` object is equal in the state; see [`matches_target`]). A `null` or
+    /// empty target matches nothing.
+    pub fn find_tab_matching(&self, kind: &str, target: &Value, cx: &App) -> Option<TabId> {
+        self.layout
+            .items()
+            .into_iter()
+            .find(|(_, _, t)| t.kind_str() == kind && matches_target(&t.save_state(cx), target))
+            .map(|(_, _, t)| t.id())
+    }
+
     /// Location of a live widget.
     pub fn locate(&self, widget: EntityId) -> Option<(PaneId, usize)> {
         self.layout.find(|t| t.entity_id() == Some(widget))
@@ -290,7 +450,8 @@ impl Dock {
         self.layout.items().into_iter().find(|(_, _, t)| t.entity_id() == Some(widget)).map(|(_, _, t)| t.id())
     }
 
-    /// Minimum pane size enforced while dragging dividers (default 120px).
+    /// Floor added to every kind's minimum pane size (default 120px). Never lowers a
+    /// kind's own minimum.
     pub fn set_min_pane_size(&mut self, size: Pixels) {
         self.min_pane_size = size;
     }
@@ -299,12 +460,11 @@ impl Dock {
     pub fn add_widget(&mut self, widget: AnyWidget, pane: Option<PaneId>, window: &mut Window, cx: &mut Context<Self>) -> PaneId {
         let pane = pane.unwrap_or(self.layout.active_pane());
         let tab = self.live_tab(widget, cx);
-        let (pane, _) = self.layout.add_item(pane, tab, true);
-        self.commit(window, cx);
-        pane
+        self.insert_tab(tab, pane, usize::MAX, window, cx).0
     }
 
     /// Adds a widget in a new pane split off `pane` (default: the active pane) in `direction`.
+    /// If the new pane would not fit the dock (kind minimums), it becomes a tab of `pane`.
     pub fn add_widget_split(
         &mut self,
         widget: AnyWidget,
@@ -315,13 +475,64 @@ impl Dock {
     ) -> PaneId {
         let pane = pane.unwrap_or(self.layout.active_pane());
         let tab = self.live_tab(widget, cx);
-        let new = if self.layout.pane(pane).is_some() {
-            self.layout.split(pane, direction, tab).expect("pane exists")
-        } else {
-            self.layout.add_item(self.layout.active_pane(), tab, true).0
-        };
+        self.split_tab(tab, pane, direction, window, cx)
+    }
+
+    /// Inserts `tab` into `pane` at `index` (clamped; the active pane if `pane` is gone) and
+    /// shows it.
+    fn insert_tab(&mut self, tab: Tab, pane: PaneId, index: usize, window: &mut Window, cx: &mut Context<Self>) -> (PaneId, TabId) {
+        let id = tab.id();
+        let (pane, _) = self.layout.insert_item(pane, index, tab, true);
+        self.commit(window, cx);
+        (pane, id)
+    }
+
+    /// Opens `tab` in a new pane split off `pane`, or as a tab of `pane` when another pane
+    /// would not fit the dock. Returns the pane holding it.
+    fn split_tab(&mut self, tab: Tab, pane: PaneId, direction: Direction, window: &mut Window, cx: &mut Context<Self>) -> PaneId {
+        if self.layout.pane(pane).is_none() || !self.fits_beside(pane, direction, tab.kind_str(), None, cx) {
+            return self.insert_tab(tab, pane, usize::MAX, window, cx).0;
+        }
+        let new = self.layout.split(pane, direction, tab).expect("pane exists");
         self.commit(window, cx);
         new
+    }
+
+    /// Opens a new tab from `snapshot` (built once, through the registry, as it is shown):
+    /// `Center` inserts it into `pane` (default: the active pane) at `index` (default: the
+    /// end), `Edge(d)` splits `pane` (falling back to a tab when it would not fit).
+    pub fn open_snapshot(
+        &mut self,
+        snapshot: WidgetSnapshot,
+        pane: Option<PaneId>,
+        zone: DropZone,
+        index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> TabId {
+        let pane = pane.unwrap_or(self.layout.active_pane());
+        let tab = Tab::dormant(self.alloc_tab(), snapshot);
+        let id = tab.id();
+        match zone {
+            DropZone::Center => {
+                self.insert_tab(tab, pane, index.unwrap_or(usize::MAX), window, cx);
+            }
+            DropZone::Edge(direction) => {
+                self.split_tab(tab, pane, direction, window, cx);
+            }
+        }
+        id
+    }
+
+    /// Opens a copy of `tab` (its kind + saved state; a hidden tab is not rebuilt for this):
+    /// right after it in its pane, or in a new pane split off in `split`.
+    pub fn duplicate_tab(&mut self, tab: TabId, split: Option<Direction>, window: &mut Window, cx: &mut Context<Self>) -> Option<TabId> {
+        let (pane, ix) = self.locate_tab(tab)?;
+        let snapshot = self.layout.pane(pane)?.items.get(ix)?.snapshot(cx);
+        Some(match split {
+            None => self.open_snapshot(snapshot, Some(pane), DropZone::Center, Some(ix + 1), window, cx),
+            Some(direction) => self.open_snapshot(snapshot, Some(pane), DropZone::Edge(direction), None, window, cx),
+        })
     }
 
     /// Builds a widget of `kind` via the registry and adds it as a tab.
@@ -360,19 +571,34 @@ impl Dock {
         true
     }
 
-    fn activate_at(&mut self, pane: PaneId, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// Shows tab `ix` of `pane`, makes the pane active and focuses it. Returns true if the
+    /// dock changed (and notified).
+    fn activate_at(&mut self, pane: PaneId, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let pane_before = self.layout.active_pane();
         let tab_before = self.layout.pane(pane).map(|p| p.active);
         if !self.layout.activate_item(pane, ix) {
-            return;
+            return false;
         }
         if tab_before != Some(ix) {
             self.commit(window, cx);
+            true
         } else {
             self.focus_active(window, cx);
             if pane_before != pane {
                 cx.notify();
             }
+            pane_before != pane
+        }
+    }
+
+    /// Keyboard selection inside a tab strip: shows tab `ix` of `pane` without moving focus
+    /// off the strip.
+    fn select_at(&mut self, pane: PaneId, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.layout.pane(pane).map(|p| p.active);
+        if self.layout.activate_item(pane, ix) && before != Some(ix) {
+            // Discard the old, build the new; focus stays where it is.
+            self.sync_tabs(window, cx);
+            self.changed(cx);
         }
     }
 
@@ -404,11 +630,12 @@ impl Dock {
         self.commit(window, cx);
     }
 
-    /// Duplicates the active widget (rebuilt from its kind + saved state) into a new pane.
+    /// Duplicates the active tab (rebuilt from its kind + saved state) into a new pane, or
+    /// into a new tab of its pane when another pane would not fit. Returns the copy's pane.
     pub fn split_active(&mut self, direction: Direction, window: &mut Window, cx: &mut Context<Self>) -> Option<PaneId> {
-        let snap = self.layout.active_item()?.snapshot(cx);
-        let copy = WidgetRegistry::build_snapshot(snap, window, cx);
-        Some(self.add_widget_split(copy, None, direction, window, cx))
+        let tab = self.active_tab()?;
+        let copy = self.duplicate_tab(tab, Some(direction), window, cx)?;
+        self.locate_tab(copy).map(|(pane, _)| pane)
     }
 
     /// Moves a live widget to `pane` at `index` (clamped).
@@ -442,7 +669,9 @@ impl Dock {
         self.move_tab_to_split(tab, target, direction, window, cx)
     }
 
-    /// Moves a tab into a new pane split off `target` in `direction`.
+    /// Moves a tab into a new pane split off `target` in `direction`. When another pane would
+    /// not fit the dock, the tab moves into `target` instead (returns `target`), or stays put
+    /// if it is already there (returns None).
     pub fn move_tab_to_split(
         &mut self,
         tab: TabId,
@@ -452,6 +681,13 @@ impl Dock {
         cx: &mut Context<Self>,
     ) -> Option<PaneId> {
         let (from, ix) = self.locate_tab(tab)?;
+        let kind = self.layout.pane(from)?.items.get(ix)?.kind_str().to_string();
+        if !self.fits_beside(target, direction, &kind, Some(tab), cx) {
+            if from == target {
+                return None;
+            }
+            return self.move_tab(tab, target, usize::MAX, window, cx).then_some(target);
+        }
         let new = self.layout.move_item_to_split(from, ix, target, direction)?;
         self.commit(window, cx);
         Some(new)
@@ -488,6 +724,9 @@ impl Dock {
 
     /// After a structural change: discard hidden widgets, build shown ones, focus, persist.
     fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.add_menu.as_ref().is_some_and(|m| self.layout.pane(m.pane).is_none()) {
+            self.drop_launcher(window, cx);
+        }
         self.sync_tabs(window, cx);
         self.focus_active(window, cx);
         self.changed(cx);
@@ -538,20 +777,123 @@ impl Dock {
         }
     }
 
-    // ── drag & drop ────────────────────────────────────────────────
+    // ── sizing & drag and drop ─────────────────────────────────────
 
-    fn drop_tab(&mut self, tab: &DraggedTab, pane: PaneId, zone: DropZone, window: &mut Window, cx: &mut Context<Self>) {
+    fn widget_minimum(&self, kind: &str, cx: &App) -> Minimum {
+        let base = cx.try_global::<WidgetRegistry>().and_then(|r| r.traits_ref(kind).and_then(|t| t.min_size));
+        Minimum::of(base, f32::from(self.min_pane_size), f32::from(cx.theme().metrics.text_base))
+    }
+
+    fn minimum(&self, node: &Node<Tab>, cx: &App) -> Minimum {
+        sizing::minimum(node, &|t: &Tab| Some(self.widget_minimum(t.kind_str(), cx)), None).unwrap_or_else(|| self.widget_minimum("", cx))
+    }
+
+    /// Simulate the proposed layout, including the removal of the dragged tab.
+    /// When the viewport is already too small, keep existing views reachable
+    /// by scrolling; don't create additional off-screen panels.
+    fn fits_beside(&self, pane: PaneId, direction: Direction, kind: &str, moving: Option<TabId>, cx: &App) -> bool {
+        let Some(target) = self.layout.pane(pane) else { return false };
+        if target.items.len() == 1 && Some(target.items[0].id()) == moving {
+            return false;
+        }
+        let available = self.viewport.bounds().size;
+        if available.width <= px(0.) || available.height <= px(0.) {
+            // Pre-layout API calls (and headless use): sizing is enforced on the first frame.
+            return true;
+        }
+        let size = sizing::minimum(
+            self.layout.root(),
+            &|t: &Tab| (Some(t.id()) != moving).then(|| self.widget_minimum(t.kind_str(), cx)),
+            Some((pane, direction.axis(), self.widget_minimum(kind, cx))),
+        );
+        size.is_some_and(|min| px(min.width) <= available.width && px(min.height) <= available.height)
+    }
+
+    /// Whether the pane is drawn without its card (its active kind is `frameless`).
+    fn frameless(&self, pane: &TabsNode<Tab>, cx: &App) -> bool {
+        pane.active_item()
+            .is_some_and(|t| cx.try_global::<WidgetRegistry>().and_then(|r| r.traits_ref(t.kind_str())).is_some_and(|k| k.frameless))
+    }
+
+    /// The tab a drag refers to: the dragged tab itself, or the first tab whose kind and
+    /// saved state match a dragged view.
+    fn dragged_tab(&self, drag: &WidgetDrag, dock_id: EntityId, cx: &App) -> Option<&Tab> {
+        let (pane, ix) = self.layout.find(|t| match drag {
+            WidgetDrag::Tab { dock, tab, .. } => *dock == dock_id && t.id() == *tab,
+            WidgetDrag::View { snapshot, .. } => t.kind_str() == snapshot.kind && matches_target(&t.save_state(cx), &snapshot.state),
+        })?;
+        self.layout.pane(pane)?.items.get(ix)
+    }
+
+    fn can_drop_beside(&self, drag: &WidgetDrag, pane: PaneId, dir: Direction, dock_id: EntityId, cx: &App) -> bool {
+        if let Some(tab) = self.dragged_tab(drag, dock_id, cx) {
+            self.fits_beside(pane, dir, tab.kind_str(), Some(tab.id()), cx)
+        } else if let WidgetDrag::View { snapshot, .. } = drag {
+            self.fits_beside(pane, dir, &snapshot.kind, None, cx)
+        } else {
+            false
+        }
+    }
+
+    /// What dropping `drag` on `pane` does. `index` is a gap in the tab strip (a drop on the
+    /// strip), `None` a drop on the content area (`zone`). An existing tab moves there (or is
+    /// just shown when dropped on its own pane's content); a dragged view with no matching
+    /// tab opens a new one. Notifies only when something changed or an overlay was shown.
+    pub fn drop_drag(
+        &mut self,
+        drag: &WidgetDrag,
+        pane: PaneId,
+        zone: DropZone,
+        index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let had_target = self.drop_target.take().is_some();
-        let moved = tab.dock == cx.entity_id()
-            && match zone {
-                DropZone::Center => {
-                    self.locate_tab(tab.tab).map(|(p, _)| p) != Some(pane) && self.move_tab(tab.tab, pane, usize::MAX, window, cx)
-                }
-                DropZone::Edge(d) => self.move_tab_to_split(tab.tab, pane, d, window, cx).is_some(),
-            };
-        // A move already notified; otherwise only the drop overlay went away.
-        if had_target && !moved {
+        let changed = self.apply_drop(drag, pane, zone, index, window, cx);
+        // A change already notified; otherwise only the drop overlay went away.
+        if had_target && !changed {
             cx.notify();
+        }
+    }
+
+    /// Returns true if the dock changed (and notified).
+    fn apply_drop(
+        &mut self,
+        drag: &WidgetDrag,
+        pane: PaneId,
+        zone: DropZone,
+        index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let dock_id = cx.entity_id();
+        let Some(tabs) = self.layout.pane(pane) else { return false };
+        let frameless = index.is_none() && self.frameless(tabs, cx);
+        if !drag.allowed(dock_id, frameless) {
+            return false;
+        }
+        if let Some(id) = self.dragged_tab(drag, dock_id, cx).map(Tab::id) {
+            let Some((from, ix)) = self.locate_tab(id) else { return false };
+            match zone {
+                DropZone::Center if from == pane && index.is_none() => self.activate_at(from, ix, window, cx),
+                DropZone::Center => {
+                    let at = index.map_or(usize::MAX, |gap| insertion_index(Some((from, ix)), pane, gap));
+                    if from == pane && at.min(tabs.items.len() - 1) == ix {
+                        // Dropped back into its own gap: just show it.
+                        return self.activate_at(from, ix, window, cx);
+                    }
+                    self.move_tab(id, pane, at, window, cx)
+                }
+                DropZone::Edge(dir) => match self.move_tab_to_split(id, pane, dir, window, cx) {
+                    Some(_) => true,
+                    None => self.locate_tab(id).is_some_and(|(p, i)| self.activate_at(p, i, window, cx)),
+                },
+            }
+        } else if let WidgetDrag::View { snapshot, .. } = drag {
+            self.open_snapshot(snapshot.clone(), Some(pane), zone, index, window, cx);
+            true
+        } else {
+            false
         }
     }
 
@@ -565,6 +907,8 @@ impl Dock {
                 let axis = s.axis;
                 let horizontal = axis == Axis::Horizontal;
                 let dock_id = cx.entity_id();
+                let minimums: Vec<_> = s.children.iter().map(|child| self.minimum(child, cx)).collect();
+                let along_axis: Vec<_> = minimums.iter().map(|size| size.along(axis)).collect();
                 let mut container = div()
                     .id(("split", split_id.0))
                     .flex()
@@ -582,14 +926,8 @@ impl Dock {
                         } else {
                             (e.event.position.y, e.bounds.origin.y, e.bounds.size.height)
                         };
-                        let extent = f32::from(extent);
-                        if extent <= 1.0 {
-                            return;
-                        }
-                        let frac = f32::from(pos - origin) / extent;
-                        let min = (f32::from(this.min_pane_size) / extent).min(0.45);
-                        this.resizing = true;
-                        if this.layout.set_split_position(split_id, d.handle, frac, min) {
+                        if this.layout.drag_divider(split_id, d.handle, f32::from(extent), f32::from(pos - origin), &along_axis) {
+                            this.resizing = true;
                             cx.notify();
                         }
                     }));
@@ -600,8 +938,8 @@ impl Dock {
                             .flex()
                             .flex_basis(relative(*size))
                             .flex_shrink(1.)
-                            .min_w(px(0.))
-                            .min_h(px(0.))
+                            .min_w(px(minimums[i].width))
+                            .min_h(px(minimums[i].height))
                             .overflow_hidden()
                             .when(horizontal, |d| d.h_full())
                             .when(!horizontal, |d| d.w_full())
@@ -617,8 +955,10 @@ impl Dock {
     }
 
     fn render_divider(&self, dock: EntityId, split: SplitId, handle: usize, horizontal: bool, t: &Theme) -> AnyElement {
-        let line = div().bg(t.colors.border).when(horizontal, |d| d.w(px(1.)).h_full()).when(!horizontal, |d| d.h(px(1.)).w_full());
+        let line =
+            div().bg(gpui::transparent_black()).when(horizontal, |d| d.w(px(1.)).h_full()).when(!horizontal, |d| d.h(px(1.)).w_full());
         let hover_bg = t.colors.accent_subtle;
+        let accent = t.colors.accent;
         div()
             .id(("divider", handle))
             .flex_none()
@@ -627,90 +967,150 @@ impl Dock {
             .justify_center()
             .when(horizontal, |d| d.w(px(DIVIDER)).h_full().cursor_col_resize())
             .when(!horizontal, |d| d.h(px(DIVIDER)).w_full().cursor_row_resize())
-            .bg(t.colors.background)
+            .rounded_full()
             .hover(move |s| s.bg(hover_bg))
-            .child(line)
+            .group("pane-divider")
+            .child(line.group_hover("pane-divider", move |s| s.bg(accent)))
             .on_drag(DraggedDivider { dock, split, handle }, |_, _, _, cx| cx.new(|_| NoPreview))
             .into_any_element()
     }
 
-    fn render_pane(&self, pane: &TabsNode<Tab>, t: &Theme, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_pane(&self, pane: &TabsNode<Tab>, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let pane_id = pane.id;
         let is_active_pane = pane_id == self.layout.active_pane();
         let dock_id = cx.entity_id();
-        let multi_pane = self.layout.pane_ids().len() > 1;
-
-        // ── tab bar ──
-        let mut tabs_row = div().id(("tabs", pane_id.0)).flex().flex_row().h_full().overflow_x_scroll();
-        for (ix, w) in pane.items.iter().enumerate() {
-            tabs_row = tabs_row.child(self.render_tab(pane_id, ix, w, ix == pane.active, is_active_pane, t, cx));
+        let c = &t.colors;
+        // A pair of documents can sit side by side. Tool groups and larger sets use the same switcher.
+        let compact = {
+            let registry = cx.try_global::<WidgetRegistry>();
+            let is_tool = |tab: &Tab| registry.and_then(|r| r.traits_ref(tab.kind_str())).is_some_and(|k| k.tool);
+            pane.items.len() > 2
+                || pane.items.len() == 2 && pane.items.iter().any(|tab| tab.title(cx).chars().count() > 16)
+                || pane.items.len() == 2 && pane.items.iter().all(is_tool)
+        };
+        // Arrow navigation keeps focus on the selection as it moves. Tabbing
+        // into another pane also changes the destination of dock shortcuts.
+        let dock = cx.weak_entity();
+        let strip = window.use_keyed_state(("tab-strip", pane_id.0), cx, |window, cx| {
+            let bar = cx.focus_handle();
+            let focus = cx.on_focus_in(&bar, window, move |strip: &mut TabStrip, window, cx| {
+                let _ = dock.update(cx, |this, cx| {
+                    if this.layout.active_pane() != pane_id && this.layout.set_active_pane(pane_id) {
+                        cx.notify();
+                    }
+                    if strip.selection.contains_focused(window, cx)
+                        && let Some(tabs) = this.layout.pane(pane_id)
+                    {
+                        strip.scroll.scroll_to_item(tabs.active);
+                    }
+                });
+            });
+            TabStrip {
+                scroll: gpui::ScrollHandle::new(),
+                previous: std::cell::Cell::new(None),
+                bar,
+                selection: cx.focus_handle().tab_stop(true),
+                _focus: focus,
+            }
+        });
+        let strip = strip.read(cx);
+        let active = pane.active_item().map(|tab| (pane.active, tab.id(), t.metrics.text_base));
+        if (strip.previous.replace(active) != active || self.resizing) && active.is_some() {
+            strip.scroll.scroll_to_item(pane.active);
         }
+
+        let selection = strip.selection.clone();
+        let bar = strip.bar.clone();
+        let mut tabs_row = div()
+            .id(("tabs", pane_id.0))
+            .role(gpui::Role::TabList)
+            .aria_label("Views")
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .items_center()
+            .pl(px(8.))
+            .gap(px(2.))
+            .track_scroll(&strip.scroll)
+            .overflow_x_scroll();
+        for (ix, tab) in pane.items.iter().enumerate() {
+            if compact && ix != pane.active {
+                continue;
+            }
+            let focus = (ix == pane.active).then_some(&selection);
+            tabs_row = tabs_row.child(self.render_tab(pane_id, ix, tab, focus, is_active_pane, pane.items.len() == 1, compact, t, cx));
+        }
+        let end = pane.items.len();
+        let (drop_bg, accent) = (c.accent_subtle, c.accent);
         let drop_area = div()
             .id(("tab-drop", pane_id.0))
             .flex_1()
             .h_full()
-            .min_w(px(16.))
-            .drag_over::<DraggedTab>({
-                let bg = t.colors.accent_subtle;
-                move |s, _, _, _| s.bg(bg)
-            })
-            .on_drop(cx.listener(move |this, tab: &DraggedTab, window, cx| {
-                this.drop_tab(tab, pane_id, DropZone::Center, window, cx);
+            .min_w(px(2.))
+            .drag_over::<WidgetDrag>(move |s, drag, _, _| if drag.allowed(dock_id, false) { s.bg(drop_bg).border_l_2().border_color(accent) } else { s })
+            .on_drop(cx.listener(move |this, drag: &WidgetDrag, window, cx| {
+                this.drop_drag(drag, pane_id, DropZone::Center, Some(end), window, cx);
             }));
 
-        let menu_open = self.add_menu == Some(pane_id);
-        let add_button = div()
-            .relative()
-            .child(self.icon_button(("add", pane_id.0), "+", "Open widget", t).on_click(cx.listener(move |this, _, _, cx| {
-                this.add_menu = if this.add_menu == Some(pane_id) { None } else { Some(pane_id) };
-                cx.stop_propagation();
-                cx.notify();
-            })))
-            .when(menu_open, |d| d.child(self.render_add_menu(pane_id, t, cx)));
+        let menu_open = self.add_menu.as_ref().is_some_and(|m| m.pane == pane_id);
+        let (text, selected) = (c.text, c.selected);
+        let open_tip = SharedString::from(format!("Open view · {}", self.labels.open));
+        let add_button = div().relative().flex_none().mx(px(PICKER_GUTTER)).child(
+            div()
+                // A press outside the menu dismisses it on mouse down.
+                // Keep that press from reopening it on mouse up.
+                .id(("add", pane_id.0))
+                .role(gpui::Role::Button)
+                .aria_label("Open view")
+                .aria_keyshortcuts(aria_shortcut("t"))
+                .aria_expanded(menu_open)
+                .focusable()
+                .tab_stop(true)
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(PICKER_WIDTH))
+                .h(px(32.))
+                .rounded_full()
+                .border_1()
+                .border_color(if menu_open { accent } else { gpui::transparent_black() })
+                .bg(if menu_open { drop_bg } else { gpui::transparent_black() })
+                .text_color(if menu_open { accent } else { c.text_muted })
+                .cursor_pointer()
+                .focus_visible(move |s| s.border_color(accent).text_color(accent))
+                .hover(move |s| s.bg(selected).text_color(text))
+                .active(move |s| s.bg(drop_bg))
+                .child(glyph(ic::CARET_DOWN, 16.))
+                .when(!menu_open, |d| {
+                    d.tooltip(move |_, cx| cx.new(|_| DockTip(open_tip.clone())).into()).on_click(cx.listener(move |this, _, w, cx| {
+                        cx.stop_propagation();
+                        this.launcher(pane_id, None, w, cx);
+                    }))
+                }),
+        );
 
+        // A single view or a collapsed tab group uses the title as a switcher.
+        // Keep its close target outside that switcher and the scrolling strip.
+        let header_close = pane.active_item().filter(|tab| (compact || pane.items.len() == 1) && tab.closable(cx));
         let tab_bar = div()
+            .id(("tab-bar", pane_id.0))
+            .relative()
+            .track_focus(&bar)
             .flex()
-            .flex_row()
             .flex_none()
             .items_center()
             .h(px(TAB_BAR_HEIGHT))
             .w_full()
-            .bg(t.colors.sidebar)
-            .border_b_1()
-            .border_color(t.colors.border)
-            .child(tabs_row)
-            .child(drop_area)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_none()
-                    .items_center()
-                    .gap(t.metrics.gap_xs)
-                    .px(t.metrics.gap_sm)
-                    .child(add_button)
-                    .when(!pane.items.is_empty(), |d| {
-                        d.child(self.icon_button(("split-r", pane_id.0), "\u{25eb}", "Split right", t).on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.layout.set_active_pane(pane_id);
-                                this.split_active(Direction::Right, window, cx);
-                            },
-                        )))
-                        .child(self.icon_button(("split-d", pane_id.0), "\u{229f}", "Split down", t).on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.layout.set_active_pane(pane_id);
-                                this.split_active(Direction::Down, window, cx);
-                            },
-                        )))
-                    })
-                    .when(multi_pane, |d| {
-                        d.child(self.icon_button(("close-pane", pane_id.0), "\u{2715}", "Close pane", t).on_click(cx.listener(
-                            move |this, _, window, cx| this.close_pane(pane_id, window, cx),
-                        )))
-                    }),
-            );
+            .child(tabs_row.child(drop_area))
+            // Fetched from the live widget every frame: the dock never keeps it.
+            .children(pane.active_item().and_then(|tab| tab.toolbar(cx)))
+            .when_some(header_close, |d, tab| d.child(self.close_button(tab.id(), &tab.title(cx), t, cx).mr(px(10.))))
+            .when(!compact && pane.items.len() == 2, |d| d.child(add_button))
+            .when(menu_open, |d| d.child(self.render_add_menu(pane_id, t, window, cx)));
 
         // ── content ──
+        let frameless = self.frameless(pane, cx);
         let dragging_tab = cx.has_active_drag() && self.drop_target.is_some_and(|(p, _)| p == pane_id);
         let content = div()
             .id(("content", pane_id.0))
@@ -720,7 +1120,6 @@ impl Dock {
             .w_full()
             .min_h(px(0.))
             .overflow_hidden()
-            .bg(t.colors.background)
             .map(|d| match pane.active_item() {
                 // Memoized: re-rendered only when the widget itself notifies.
                 Some(tab) => match tab.widget() {
@@ -730,8 +1129,8 @@ impl Dock {
                 },
                 None => d.child(self.render_empty_pane(pane_id, t, cx)),
             })
-            .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<DraggedTab>, _window, cx| {
-                if e.drag(cx).dock != dock_id {
+            .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<WidgetDrag>, _window, cx| {
+                if !e.drag(cx).allowed(dock_id, frameless) {
                     return;
                 }
                 let pos = e.event.position;
@@ -740,7 +1139,11 @@ impl Dock {
                 let target = if inside {
                     let x = f32::from(pos.x - b.origin.x) / f32::from(b.size.width).max(1.0);
                     let y = f32::from(pos.y - b.origin.y) / f32::from(b.size.height).max(1.0);
-                    Some((pane_id, DropZone::from_fractions(x, y)))
+                    let zone = match DropZone::from_fractions(x, y) {
+                        DropZone::Edge(dir) if !this.can_drop_beside(e.drag(cx), pane_id, dir, dock_id, cx) => DropZone::Center,
+                        zone => zone,
+                    };
+                    Some((pane_id, zone))
                 } else if this.drop_target.is_some_and(|(p, _)| p == pane_id) {
                     None
                 } else {
@@ -751,16 +1154,42 @@ impl Dock {
                     cx.notify();
                 }
             }))
-            .on_drop(cx.listener(move |this, tab: &DraggedTab, window, cx| {
+            .on_drop(cx.listener(move |this, drag: &WidgetDrag, window, cx| {
                 let zone = match this.drop_target {
                     Some((p, z)) if p == pane_id => z,
                     _ => DropZone::Center,
                 };
-                this.drop_tab(tab, pane_id, zone, window, cx);
+                this.drop_drag(drag, pane_id, zone, None, window, cx);
             }))
             .when(dragging_tab, |d| {
                 let zone = self.drop_target.map(|(_, z)| z).unwrap_or(DropZone::Center);
-                let overlay = div().absolute().bg(t.colors.accent_subtle).border_2().border_color(t.colors.accent);
+                let overlay = div()
+                    .absolute()
+                    .bg(c.accent_subtle)
+                    .flex()
+                    .justify_center()
+                    .items_start()
+                    .pt(t.metrics.gap_lg)
+                    .child(
+                        div()
+                            .bg(c.elevated)
+                            .shadow_md()
+                            .font_weight(FontWeight::MEDIUM)
+                            .rounded(t.metrics.radius)
+                            .px(px(11.))
+                            .py(px(6.))
+                            .text_color(c.accent)
+                            .text_size(t.metrics.text_sm)
+                            .child(match zone {
+                                DropZone::Center => "Open as tab",
+                                DropZone::Edge(Direction::Left) => "Place left",
+                                DropZone::Edge(Direction::Right) => "Place right",
+                                DropZone::Edge(Direction::Up) => "Place above",
+                                DropZone::Edge(Direction::Down) => "Place below",
+                            }),
+                    )
+                    .border_2()
+                    .border_color(c.accent);
                 let overlay = match zone {
                     DropZone::Center => overlay.inset_0(),
                     DropZone::Edge(Direction::Left) => overlay.left_0().top_0().bottom_0().w(relative(0.5)),
@@ -773,11 +1202,15 @@ impl Dock {
 
         div()
             .id(("pane", pane_id.0))
+            .when(!frameless, |d| d.bg(c.background).rounded(t.metrics.radius_lg))
             .flex()
             .flex_col()
             .size_full()
             .overflow_hidden()
             .capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
+                if menu_open {
+                    return;
+                }
                 if this.layout.active_pane() != pane_id {
                     this.layout.set_active_pane(pane_id);
                     cx.notify();
@@ -789,14 +1222,45 @@ impl Dock {
             .into_any_element()
     }
 
+    fn close_button(&self, tab: TabId, title: &str, t: &Theme, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let c = &t.colors;
+        let (selected, accent, text) = (c.selected, c.accent, c.text);
+        let tip = SharedString::from(format!("Close view · {}", self.labels.close));
+        div()
+            .id(("tab-close", tab.0))
+            .role(gpui::Role::Button)
+            .aria_label(format!("Close {title}"))
+            .aria_keyshortcuts(format!("{} Delete", aria_shortcut("w")))
+            .focusable()
+            .tab_stop(true)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(CLOSE_SIZE))
+            .cursor_pointer()
+            .rounded(t.metrics.radius_sm)
+            .text_color(c.text_faint)
+            .focus_visible(move |s| s.bg(selected).text_color(accent).border_1().border_color(accent))
+            .hover(move |s| s.bg(selected).text_color(text))
+            .child(glyph(ic::CLOSE, 14.))
+            .tooltip(move |_, cx| cx.new(|_| DockTip(tip.clone())).into())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.close_tab(tab, window, cx);
+            }))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_tab(
         &self,
         pane: PaneId,
         ix: usize,
         tab: &Tab,
-        active: bool,
+        focus: Option<&FocusHandle>,
         pane_active: bool,
+        single: bool,
+        compact: bool,
         t: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -804,54 +1268,118 @@ impl Dock {
         let title = tab.title(cx);
         let icon = tab.icon(cx);
         let closable = tab.closable(cx);
+        let heading = single || compact;
+        let menu_open = self.add_menu.is_some();
+        let active = focus.is_some();
         let dock = cx.entity_id();
-        let hover_bg = t.colors.hover;
-        let drop_bg = t.colors.accent_subtle;
-        let underline = if active && pane_active { t.colors.accent } else if active { t.colors.border_strong } else { t.colors.sidebar };
+        let c = &t.colors;
+        let (hover, text, accent, selected) = (c.hover, c.text, c.accent, c.selected);
+        let highlight = active && pane_active;
+        // Even the narrowest supported widget can show the start of its
+        // title and its close button together, without scrolling sideways.
+        let width_limit = tab_width_limit(self.widget_minimum(tab.kind_str(), cx));
+        let open_hint = SharedString::from(format!("Open view · {}", self.labels.open));
+        let tip = if single {
+            open_hint.clone()
+        } else if compact {
+            SharedString::from("Switch view")
+        } else {
+            title.clone()
+        };
         div()
             .id(("tab", tab_id.0))
             .debug_selector(|| format!("dock-tab:{title}"))
-            .group("tab")
-            .flex()
-            .flex_row()
-            .flex_none()
-            .items_center()
-            .gap(t.metrics.gap_sm)
-            .h_full()
-            .pl(t.metrics.gap)
-            .pr(if closable { t.metrics.gap_sm } else { t.metrics.gap })
-            .max_w(px(220.))
-            .border_b_2()
-            .border_color(underline)
-            .text_size(t.metrics.text_sm)
-            .text_color(if active { t.colors.text } else { t.colors.text_muted })
-            .when(active, |d| d.bg(t.colors.background))
-            .hover(move |s| s.bg(hover_bg))
-            .cursor_pointer()
-            .when_some(icon, |d, icon| d.child(div().flex_none().text_color(t.colors.text_faint).child(icon)))
-            .child(div().truncate().child(title.clone()))
-            .when(closable, |d| {
-                d.child(
-                    div()
-                        .id(("tab-close", tab_id.0))
-                        .flex_none()
-                        .px(t.metrics.gap_xs)
-                        .rounded(t.metrics.radius_sm)
-                        .text_color(t.colors.text_faint)
-                        .when(!active, |d| d.invisible().group_hover("tab", |s| s.visible()))
-                        .hover({
-                            let bg = t.colors.hover;
-                            let fg = t.colors.text;
-                            move |s| s.bg(bg).text_color(fg)
-                        })
-                        .child("\u{00d7}")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.close_tab(tab_id, window, cx);
-                        })),
-                )
+            .role(gpui::Role::Tab)
+            .aria_label(title.clone())
+            .aria_selected(active)
+            .when_some(focus, |d, handle| {
+                d.track_focus(handle)
+                    .aria_description("Use Left and Right to switch tabs. Press Enter to focus the view.")
+                    .focus_visible(move |s| s.bg(selected).border_color(accent).text_color(accent))
+                    .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
+                        if ev.keystroke.modifiers.modified() {
+                            return;
+                        }
+                        let Some(tabs) = this.layout.pane(pane) else { return };
+                        let n = tabs.items.len();
+                        if n == 0 {
+                            return;
+                        }
+                        let to = match ev.keystroke.key.as_str() {
+                            "left" => (ix + n - 1) % n,
+                            "right" => (ix + 1) % n,
+                            "home" => 0,
+                            "end" => n - 1,
+                            "enter" | "space" | "down" if heading => {
+                                cx.stop_propagation();
+                                this.switch_inspector(pane, window, cx);
+                                return;
+                            }
+                            "enter" => {
+                                // Into the view (the dock itself when the widget takes no focus).
+                                cx.stop_propagation();
+                                let handle = tabs.active_item().and_then(|t| t.focus_handle(cx)).unwrap_or_else(|| this.focus_handle.clone());
+                                window.focus(&handle, cx);
+                                return;
+                            }
+                            "delete" if closable => {
+                                cx.stop_propagation();
+                                this.close_tab(tab_id, window, cx);
+                                return;
+                            }
+                            _ => return,
+                        };
+                        cx.stop_propagation();
+                        this.select_at(pane, to, window, cx);
+                    }))
             })
-            .on_click(cx.listener(move |this, _, window, cx| this.activate_at(pane, ix, window, cx)))
+            .when(self.add_menu.is_none(), |d| d.tooltip(move |_, cx| cx.new(|_| DockTip(tip.clone())).into()))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &gpui::MouseDownEvent, w, cx| {
+                    cx.stop_propagation();
+                    this.activate_at(pane, ix, w, cx);
+                    cx.emit(DockEvent::TabMenu { tab: tab_id, position: ev.position });
+                }),
+            )
+            .relative()
+            .flex()
+            .min_w_0()
+            .when(!heading, |d| d.flex_none())
+            .items_center()
+            .gap(px(8.))
+            .h(px(36.))
+            .pl(px(7.))
+            .pr(if !heading && active && closable { px(4.) } else { px(9.) })
+            .max_w(width_limit)
+            .rounded(px(11.))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .text_size(if heading { t.metrics.text_base + px(1.) } else { t.metrics.text_base })
+            .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+            .text_color(if active { text } else { c.text_muted })
+            .when(active && !single && !compact, |d| d.bg(if highlight { c.selected } else { c.hover }))
+            .when(!active || heading, |d| d.hover(move |s| s.bg(hover).text_color(text)))
+            .cursor_pointer()
+            .when_some(icon, |d, icon| {
+                d.child(glyph(icon, if heading { 18. } else { 16. }).text_color(if highlight { accent } else { c.text_muted }))
+            })
+            .child(div().min_w_0().truncate().child(title.clone()))
+            .when(heading, |d| {
+                d.aria_description(if single { open_hint.clone() } else { SharedString::from("Switch view") })
+                    .aria_expanded(self.add_menu.as_ref().is_some_and(|menu| menu.pane == pane))
+                    .child(glyph(ic::CARET_DOWN, 13.).text_color(c.text_muted))
+            })
+            .when(active && closable && !heading, |d| d.child(self.close_button(tab_id, &title, t, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if heading {
+                    if !menu_open {
+                        this.switch_inspector(pane, window, cx);
+                    }
+                } else {
+                    this.activate_at(pane, ix, window, cx);
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(move |this, _, window, cx| {
@@ -860,142 +1388,115 @@ impl Dock {
                     }
                 }),
             )
-            .on_drag(DraggedTab { dock, tab: tab_id, title }, |tab, _, _, cx| {
-                let title = tab.title.clone();
-                cx.new(|_| TabGhost { title })
-            })
-            .drag_over::<DraggedTab>(move |s, _, _, _| s.bg(drop_bg))
-            .on_drop(cx.listener(move |this, tab: &DraggedTab, window, cx| {
-                let had_target = this.drop_target.take().is_some();
-                let moved = tab.dock == cx.entity_id() && this.move_tab(tab.tab, pane, ix, window, cx);
-                if had_target && !moved {
-                    cx.notify();
-                }
+            .on_drag(WidgetDrag::Tab { dock, tab: tab_id, title }, WidgetDrag::preview)
+            // Use the same hit regions for the preview and the actual drop.
+            // Absolute children avoid shifting tabs when the marker appears.
+            .children([false, true].map(|after| {
+                let gap = ix + usize::from(after);
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .w(relative(0.5))
+                    .when(after, |d| d.right_0())
+                    .when(!after, |d| d.left_0())
+                    .drag_over::<WidgetDrag>(move |s, drag, _, _| {
+                        if !drag.allowed(dock, false) {
+                            return s;
+                        }
+                        let marker = if after { s.border_r_2() } else { s.border_l_2() };
+                        marker.border_color(accent)
+                    })
+                    .on_drop(cx.listener(move |this, drag: &WidgetDrag, window, cx| {
+                        this.drop_drag(drag, pane, DropZone::Center, Some(gap), window, cx);
+                    }))
             }))
             .into_any_element()
     }
 
-    fn icon_button(&self, id: (&'static str, u64), glyph: &'static str, _tooltip: &'static str, t: &Theme) -> gpui::Stateful<gpui::Div> {
-        let hover_bg = t.colors.hover;
-        let hover_fg = t.colors.text;
-        div()
-            .id(id)
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(22.))
-            .rounded(t.metrics.radius_sm)
-            .text_size(t.metrics.text_sm)
-            .text_color(t.colors.text_muted)
-            .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-            .child(glyph)
-    }
-
-    fn render_add_menu(&self, pane: PaneId, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let kinds = cx.try_global::<WidgetRegistry>().map(|r| r.kinds()).unwrap_or_default();
-        let mut menu = div()
-            .id(("add-menu", pane.0))
-            .flex()
-            .flex_col()
-            .min_w(px(180.))
-            .py(t.metrics.gap_sm)
-            .rounded(t.metrics.radius)
-            .bg(t.colors.elevated)
-            .border_1()
-            .border_color(t.colors.border_strong)
-            .shadow_lg()
-            .text_size(t.metrics.text_sm)
-            .text_color(t.colors.text)
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.add_menu = None;
-                cx.notify();
-            }));
-        if kinds.is_empty() {
-            menu = menu.child(div().px(t.metrics.gap).py(t.metrics.gap_sm).text_color(t.colors.text_faint).child("No widgets registered"));
-        }
-        for info in kinds {
-            let kind = info.kind.clone();
-            let hover_bg = t.colors.hover;
-            menu = menu.child(
-                div()
-                    .id(SharedString::from(format!("add-{}", info.kind)))
-                    .px(t.metrics.gap)
-                    .py(t.metrics.gap_sm)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .child(info.label.clone())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.add_menu = None;
-                        this.open_kind(&kind, Value::Null, Some(pane), window, cx);
-                    })),
-            );
-        }
-        deferred(anchored().anchor(gpui::Anchor::TopRight).snap_to_window_with_margin(px(8.)).child(div().mt(px(24.)).child(menu)))
-            .with_priority(1)
-            .into_any_element()
-    }
-
     fn render_empty_pane(&self, pane: PaneId, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let kinds = cx.try_global::<WidgetRegistry>().map(|r| r.kinds()).unwrap_or_default();
-        let mut col = div()
+        let c = &t.colors;
+        let (hover, accent, text) = (c.accent_hover, c.accent, c.text);
+        div()
             .size_full()
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
             .gap(t.metrics.gap)
-            .text_color(t.colors.text_muted)
+            .text_color(c.text_muted)
             .text_size(t.metrics.text_sm)
-            .child("Nothing open in this pane");
-        let mut row = div().flex().flex_row().flex_wrap().justify_center().gap(t.metrics.gap_sm).max_w(px(420.));
-        for info in kinds {
-            let kind = info.kind.clone();
-            let hover_bg = t.colors.hover;
-            row = row.child(
+            .child(glyph(ic::LAYOUT, 24.))
+            .child(div().font_weight(FontWeight::MEDIUM).text_size(t.metrics.text_base).text_color(text).child("No views open"))
+            .child(
                 div()
-                    .id(SharedString::from(format!("open-{}", info.kind)))
+                    .id(("open-widget", pane.0))
+                    .debug_selector(|| "dock-open-view".to_string())
+                    .role(gpui::Role::Button)
+                    .aria_label("Open view")
+                    .aria_keyshortcuts(aria_shortcut("t"))
+                    .focusable()
+                    .tab_stop(true)
+                    .flex()
+                    .items_center()
+                    .gap(t.metrics.gap_sm)
                     .px(t.metrics.gap)
-                    .py(t.metrics.gap_sm)
-                    .rounded(t.metrics.radius_sm)
-                    .border_1()
-                    .border_color(t.colors.border)
-                    .text_color(t.colors.text)
+                    .h(t.metrics.row_height + px(4.))
+                    .rounded(t.metrics.radius)
+                    .bg(accent)
+                    .text_color(c.accent_text)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
-                    .hover(move |s| s.bg(hover_bg))
-                    .child(info.label.clone())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_kind(&kind, Value::Null, Some(pane), window, cx);
-                    })),
-            );
-        }
-        col = col.child(row);
-        col.into_any_element()
+                    .hover(move |s| s.bg(hover))
+                    .focus_visible(move |s| s.border_2().border_color(text))
+                    .child(glyph(ic::PLUS, 16.))
+                    .child("Open view")
+                    .child(div().ml(t.metrics.gap_sm).font_weight(FontWeight::MEDIUM).text_size(t.metrics.text_xs).child(self.labels.open.clone()))
+                    .on_click(cx.listener(move |this, _, window, cx| this.launcher(pane, None, window, cx))),
+            )
+            .into_any_element()
     }
 }
 
 impl Render for Dock {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme().clone();
+        self.labels = ShortcutLabels::new(window, &self.focus_handle, cx);
         if !cx.has_active_drag() {
             self.drop_target = None;
         }
+        let min = self.minimum(self.layout.root(), cx);
         let root = self.render_node(self.layout.root(), &t, window, cx);
+        // No background: panes are cards on the app's frame (frameless panes show it).
         div()
             .id("dock")
             .key_context("Dock")
             .track_focus(&self.focus_handle)
             .size_full()
             .flex()
-            .overflow_hidden()
-            .bg(t.colors.background)
+            .track_scroll(&self.viewport)
+            .overflow_x_scroll()
+            .overflow_y_scroll()
             .text_color(t.colors.text)
-            .font_family(t.fonts.ui.clone())
+            .font(t.ui_font())
+            .on_action(cx.listener(|this, _: &OpenWidgetPicker, w, cx| {
+                if this.add_menu.is_some() {
+                    this.dismiss_launcher(w, cx);
+                } else {
+                    this.launcher(this.active_pane(), None, w, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &SplitRight, w, cx| this.split_dir(Direction::Right, w, cx)))
             .on_action(cx.listener(|this, _: &SplitLeft, w, cx| this.split_dir(Direction::Left, w, cx)))
             .on_action(cx.listener(|this, _: &SplitUp, w, cx| this.split_dir(Direction::Up, w, cx)))
             .on_action(cx.listener(|this, _: &SplitDown, w, cx| this.split_dir(Direction::Down, w, cx)))
-            .on_action(cx.listener(|this, _: &CloseActiveTab, w, cx| this.close_active_tab(w, cx)))
+            .on_action(cx.listener(|this, _: &CloseActiveTab, w, cx| {
+                if this.add_menu.is_some() {
+                    this.dismiss_launcher(w, cx);
+                } else {
+                    this.close_active_tab(w, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &ClosePane, w, cx| {
                 let p = this.layout.active_pane();
                 this.close_pane(p, w, cx)
@@ -1014,6 +1515,54 @@ impl Render for Dock {
             // A divider drag released outside the dock (status bar, overlay,
             // outside the window) never reaches `on_drop`: end it here too.
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| this.end_resize(cx)))
-            .child(root)
+            .child(div().size_full().flex_none().min_w(px(min.width)).min_h(px(min.height)).child(root))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_marker_uses_the_gap_before_removal() {
+        let mut layout = Layout::new();
+        let pane = layout.active_pane();
+        for title in ["Agents", "Diff", "Symbols"] {
+            layout.add_item(pane, title, true);
+        }
+        let at = insertion_index(Some((pane, 0)), pane, 2);
+        assert!(layout.move_item(pane, 0, pane, at));
+        assert_eq!(layout.pane(pane).unwrap().items, ["Diff", "Agents", "Symbols"]);
+
+        let at = insertion_index(Some((pane, 2)), pane, 0);
+        assert!(layout.move_item(pane, 2, pane, at));
+        assert_eq!(layout.pane(pane).unwrap().items, ["Symbols", "Diff", "Agents"]);
+        assert_eq!(insertion_index(Some((pane, 1)), pane, 1), 1);
+        assert_eq!(insertion_index(Some((pane, 1)), pane, 2), 1);
+        assert_eq!(insertion_index(Some((pane, 0)), pane, 3), 2);
+        assert_eq!(insertion_index(Some((pane, 0)), PaneId(pane.0 + 1), 3), 3);
+        assert_eq!(insertion_index(None, pane, 3), 3);
+    }
+
+    #[test]
+    fn minimum_width_reserves_title_icon_close_and_picker() {
+        for kind in ["", "sidebar", "chat", "agents", "diff", "symbols", "files"] {
+            for size in [13., 14., 15., 18.] {
+                let min = Minimum::of(sizing::preview_base(kind), 120., size);
+                let limit = f32::from(tab_width_limit(min));
+                let fixed = 7. + 16. + 2. * 8. + CLOSE_SIZE + 4. + 2.;
+                assert!(limit - fixed >= 5. * size);
+                assert!(limit + PICKER_WIDTH + 2. * PICKER_GUTTER <= min.width);
+            }
+        }
+    }
+
+    #[test]
+    fn aria_shortcuts_use_the_platform_modifier() {
+        let expected = if cfg!(target_os = "macos") { "Meta+t" } else { "Control+t" };
+        assert_eq!(aria_shortcut("t"), expected);
+        let labels = ShortcutLabels::default();
+        assert_eq!(labels.open.as_ref(), mlc_ui_theme::keys::label("secondary-t"));
+        assert!(!labels.close.is_empty());
     }
 }

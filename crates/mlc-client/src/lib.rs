@@ -20,6 +20,8 @@
 pub mod subzero;
 // Typed helpers for the agentic-UI requests (additive).
 mod agentic;
+// Typed helpers for the GUI-port forks and project files (additive).
+mod port;
 
 use mlc_protocol::wire::{self, WireError};
 use mlc_protocol::*;

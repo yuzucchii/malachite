@@ -8,17 +8,25 @@ use std::sync::Arc;
 use gpui::{AnyElement, App, ClickEvent, ElementId, FontWeight, Hsla, SharedString, Window, div, prelude::*, px};
 use mlc_protocol::*;
 use mlc_ui_kit::{
-    Avatar, Button, ButtonSize, ButtonVariant, Chip, CodeBlock, Collapsible, CopyButton, Label, LabelColor, Markdown, MarkdownDoc, Spinner,
-    icons,
+    Avatar, Button, ButtonSize, ButtonVariant, Chip, CodeBlock, Collapsible, CopyButton, IconButton, Label, LabelColor, Markdown,
+    MarkdownDoc, Spinner, Tooltip, icons,
 };
 use mlc_ui_theme::{ActiveTheme, color_for};
 
 use crate::model::{self, StatusRow};
 
-/// Horizontal padding of every timeline row.
+/// Horizontal padding of blocks drawn outside the prose column's rows (merge cards).
 pub const ROW_PX: f32 = 16.;
-/// Indent of message content (avatar width + gap) so parts align under the name.
-pub const CONTENT_INDENT: f32 = 38.;
+
+/// Debug selector of the hover "Copy message" button (`VisualTestContext::debug_bounds`).
+pub const MESSAGE_COPY_SELECTOR: &str = "message-copy";
+
+/// Hover group of a message row: its actions show while the row is hovered.
+const TEXT_ROW_GROUP: &str = "chat-text-row";
+
+fn glyph(icon: &'static str) -> gpui::Div {
+    div().flex_none().font_family(icons::FONT).text_size(px(16.)).child(icon)
+}
 
 pub type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 pub type ToggleHandler = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
@@ -32,12 +40,19 @@ pub fn part_id(prefix: &'static str, msg: MessageId, part: usize) -> ElementId {
     ElementId::NamedInteger(prefix.into(), h)
 }
 
-/// Content wrapper: indented under the author header.
+/// Horizontal insets come from the shared reading column, including in narrow panes.
 pub fn content_row(child: impl IntoElement) -> gpui::Div {
-    div().w_full().min_w_0().pl(px(ROW_PX + CONTENT_INDENT)).pr(px(ROW_PX)).py(px(3.)).child(child)
+    div().w_full().min_w_0().py(px(3.)).child(child)
 }
 
-pub fn header(name: &str, author: Author, created_ms: Millis, cx: &App) -> AnyElement {
+pub fn header(
+    name: &str,
+    author: Author,
+    created_ms: Millis,
+    model_name: Option<String>,
+    actions: Option<AnyElement>,
+    cx: &App,
+) -> AnyElement {
     let t = cx.theme();
     let c = &t.colors;
     let (glyph, color) = match author {
@@ -45,56 +60,138 @@ pub fn header(name: &str, author: Author, created_ms: Millis, cx: &App) -> AnyEl
         Author::System => (Some(icons::INFO), c.text_faint),
         Author::Agent(_) => (None, color_for(name)),
     };
-    let mut avatar = Avatar::new(SharedString::from(name.to_string())).size(px(28.)).color(color);
+    let mut avatar = Avatar::new(SharedString::from(name.to_string())).size(px(30.)).color(color);
     if let Some(g) = glyph {
         avatar = avatar.glyph(g);
     }
     div()
         .flex()
         .items_center()
-        .gap(px(10.))
+        .gap(px(8.))
         .w_full()
-        .px(px(ROW_PX))
-        .pt(px(14.))
-        .pb(px(2.))
-        .child(avatar)
-        .child(Label::new(name.to_string()).bold().color(if author == Author::Human { LabelColor::Default } else { LabelColor::Custom(color) }))
-        .when(matches!(author, Author::Agent(_)), |d| d.child(Chip::new("agent").icon(icons::AGENT)))
-        .child(Label::faint(model::clock_time(created_ms)).small())
+        .min_w_0()
+        .pt(px(22.))
+        .pb(px(8.))
+        .child(div().flex_none().child(avatar))
+        .child(
+            Label::new(name.to_string())
+                .truncate()
+                .size(t.metrics.prose_size())
+                .bold()
+                .color(if author == Author::Human {
+                    LabelColor::Default
+                } else {
+                    LabelColor::Custom(color)
+                }),
+        )
+        .when_some(model_name, |d, name| {
+            d.child(
+                div()
+                    .min_w_0()
+                    .max_w(gpui::relative(0.42))
+                    .truncate()
+                    .text_size(t.metrics.text_xs)
+                    .text_color(c.text_muted)
+                    .child(name),
+            )
+        })
+        .child(
+            div()
+                .flex_none()
+                .text_color(c.text_faint)
+                .text_size(t.metrics.text_xs)
+                .child(model::clock_time(created_ms)),
+        )
+        .child(div().flex_1().min_w_0())
+        .children(actions)
         .into_any_element()
 }
 
-/// Debug selector of the hover "Copy message" button (`VisualTestContext::debug_bounds`).
-pub const MESSAGE_COPY_SELECTOR: &str = "message-copy";
+/// A person's message: a right-aligned bubble. While the full-width row is
+/// hovered, `reuse` ("Add to draft") and the "Copy message" button (`copy` =
+/// `(button id, raw text)`; none when the text is empty) show beside it.
+pub fn prompt(
+    id: ElementId,
+    doc: Arc<MarkdownDoc>,
+    reuse: IconButton,
+    copy: Option<(ElementId, SharedString)>,
+    cx: &App,
+) -> AnyElement {
+    let t = cx.theme();
+    let copy = copy.filter(|(_, raw)| !raw.is_empty());
+    let actions = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(2.))
+        .invisible()
+        .group_hover(TEXT_ROW_GROUP, |s| s.visible())
+        .child(reuse)
+        .when_some(copy, |d, (copy_id, raw)| {
+            d.child(CopyButton::new(copy_id, raw).tooltip("Copy message").debug_name(MESSAGE_COPY_SELECTOR))
+        });
+    div()
+        .id(ElementId::NamedChild(Arc::new(id.clone()), "row".into()))
+        .group(TEXT_ROW_GROUP)
+        .flex()
+        .justify_end()
+        .items_end()
+        .gap(px(6.))
+        .py(px(8.))
+        .w_full()
+        .min_w_0()
+        .child(actions)
+        .child(
+            div()
+                .min_w_0()
+                .max_w(gpui::relative(0.84))
+                .px(px(16.))
+                .py(px(12.))
+                .bg(t.colors.surface)
+                .rounded(t.metrics.radius_lg)
+                .rounded_br(t.metrics.radius_sm)
+                .text_color(t.colors.text)
+                .child(Markdown::from_doc(id, doc).text_size(t.metrics.prose_size())),
+        )
+        .into_any_element()
+}
 
 /// Markdown text. `copy` = `(button id, raw text)`: a "Copy message" button
 /// shown while the row is hovered, copying the message's raw text exactly.
 pub fn text(id: ElementId, doc: Arc<MarkdownDoc>, copy: Option<(ElementId, SharedString)>, cx: &App) -> AnyElement {
     let t = cx.theme();
-    let row = content_row(div().text_color(t.colors.text).child(Markdown::from_doc(id.clone(), doc).text_size(t.metrics.text_base)));
+    let row = content_row(
+        div()
+            .min_w_0()
+            .py(px(3.))
+            .text_color(t.colors.text)
+            .child(Markdown::from_doc(id.clone(), doc).text_size(t.metrics.prose_size())),
+    );
     with_copy(row, id, copy, cx)
 }
 
 /// `row` with the hover "Copy message" button (`copy` = `(button id, text)`;
 /// none when the text is empty). `id` names the row.
 pub fn with_copy(row: gpui::Div, id: ElementId, copy: Option<(ElementId, SharedString)>, cx: &App) -> AnyElement {
-    let Some((copy_id, raw)) = copy.filter(|(_, raw)| !raw.is_empty()) else { return row.into_any_element() };
+    let Some((copy_id, raw)) = copy.filter(|(_, raw)| !raw.is_empty()) else {
+        return row.into_any_element();
+    };
     let t = cx.theme();
     let c = &t.colors;
     row.id(ElementId::NamedChild(Arc::new(id), "row".into()))
         .relative()
-        .group("chat-text-row")
+        .group(TEXT_ROW_GROUP)
         .child(
             div()
                 .absolute()
                 .top(px(0.))
-                .right(px(ROW_PX))
+                .right(px(0.))
                 .rounded(t.metrics.radius_sm)
                 .border_1()
                 .border_color(c.border)
                 .bg(c.elevated)
                 .invisible()
-                .group_hover("chat-text-row", |s| s.visible())
+                .group_hover(TEXT_ROW_GROUP, |s| s.visible())
                 .child(CopyButton::new(copy_id, raw).tooltip("Copy message").debug_name(MESSAGE_COPY_SELECTOR)),
         )
         .into_any_element()
@@ -105,13 +202,32 @@ pub fn reasoning(id: ElementId, body: &str, streaming: bool, open: bool, on_togg
     let c = &t.colors;
     let words = body.split_whitespace().count();
     let title: AnyElement = if streaming {
-        Spinner::new(ElementId::NamedChild(Arc::new(id.clone()), "spin".into())).color(c.text_muted).label("Thinking…").into_any_element()
+        Spinner::new(ElementId::NamedChild(Arc::new(id.clone()), "spin".into()))
+            .color(c.text_muted)
+            .label("Thinking…")
+            .into_any_element()
     } else {
-        Label::muted(format!("{} Reasoning · {} words", icons::BRAIN, words)).small().into_any_element()
+        div()
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .min_w_0()
+            .child(glyph(icons::BRAIN))
+            .child(
+                Label::muted(format!("Reasoning · {words} word{}", if words == 1 { "" } else { "s" }))
+                    .small()
+                    .truncate(),
+            )
+            .into_any_element()
     };
-    let preview = if !open && streaming { Some(model::truncate_chars(body.lines().last().unwrap_or("").trim(), 120)) } else { None };
+    let preview = if !open && streaming {
+        Some(model::truncate_chars(body.lines().last().unwrap_or("").trim(), 120))
+    } else {
+        None
+    };
     content_row(
         Collapsible::new(id, title)
+            .accessible_name("reasoning")
             .open(open)
             .on_toggle(move |v, w, cx| on_toggle(v, w, cx))
             .child(
@@ -122,17 +238,27 @@ pub fn reasoning(id: ElementId, body: &str, streaming: bool, open: bool, on_togg
                     .border_color(c.border_strong)
                     .text_size(t.metrics.text_sm)
                     .text_color(c.text_muted)
-                    .italic()
+                    .line_height((t.metrics.text_sm * 1.6).round())
                     .child(body.to_string()),
             )
             .when_some(preview.filter(|p| !p.is_empty()), |col, p| {
-                col.header_end(div().max_w(px(360.)).min_w_0().truncate().text_size(t.metrics.text_xs).text_color(c.text_faint).child(p))
+                col.header_end(
+                    div()
+                        .max_w(gpui::relative(0.52))
+                        .min_w_0()
+                        .truncate()
+                        .text_size(t.metrics.text_xs)
+                        .text_color(c.text_faint)
+                        .child(p),
+                )
             }),
     )
     .into_any_element()
 }
 
 pub struct ToolView<'a> {
+    pub first: bool,
+    pub last: bool,
     pub id: ElementId,
     pub name: &'a str,
     pub input: &'a serde_json::Value,
@@ -142,23 +268,48 @@ pub struct ToolView<'a> {
     pub open: bool,
 }
 
-pub fn tool_call(v: ToolView<'_>, on_toggle: ToggleHandler, cx: &App) -> AnyElement {
+/// Use one vocabulary in the transcript and in the tool history.
+pub fn tool_label(name: &str) -> &str {
+    match name {
+        "search_symbols" | "Grep" | "grep" => "Search",
+        "Glob" | "glob" => "Find files",
+        "edit_file" | "Edit" => "Edit",
+        "write_file" | "Write" => "Write",
+        "read_file" | "Read" => "Read",
+        "bash" | "Bash" | "shell" | "exec_command" => "Run",
+        "run_tests" => "Run tests",
+        other => other,
+    }
+}
+
+pub fn tool_icon(name: &str) -> &'static str {
+    match name {
+        "search_symbols" | "Grep" | "grep" | "Glob" | "glob" => icons::SEARCH,
+        "edit_file" | "Edit" | "Write" | "write_file" => icons::PENCIL,
+        "read_file" | "Read" => icons::FILE,
+        "bash" | "Bash" | "shell" | "exec_command" | "run_tests" => icons::TERMINAL,
+        _ => icons::TOOL,
+    }
+}
+
+fn tool_heading(name: &str, summary: String, cx: &App) -> gpui::Div {
     let t = cx.theme();
-    let c = &t.colors;
-    let summary = model::tool_input_summary(v.name, v.input);
-    let status: AnyElement = match (v.running, v.result) {
-        (true, _) => Spinner::new(ElementId::NamedChild(Arc::new(v.id.clone()), "spin".into())).color(c.accent).into_any_element(),
-        (false, Some((_, false))) => Label::new(icons::CHECK).color(LabelColor::Success).small().into_any_element(),
-        (false, Some((_, true))) => Label::new(format!("{} error", icons::ERROR)).color(LabelColor::Danger).small().into_any_element(),
-        (false, None) => Label::faint("no result").small().into_any_element(),
-    };
-    let head = div()
+    div()
         .flex()
         .items_center()
-        .gap(px(6.))
+        .gap(px(8.))
         .min_w_0()
-        .child(div().flex_none().text_color(c.text_faint).child(icons::TOOL))
-        .child(div().flex_none().font_family(t.fonts.mono.clone()).text_size(t.metrics.text_sm).font_weight(FontWeight::MEDIUM).text_color(c.text).child(v.name.to_string()))
+        .child(glyph(tool_icon(name)).text_color(t.colors.text_muted))
+        .child(
+            div()
+                .min_w_0()
+                .max_w(gpui::relative(0.45))
+                .truncate()
+                .text_size(t.metrics.text_sm)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(t.colors.text)
+                .child(tool_label(name).to_string()),
+        )
         .child(
             div()
                 .flex_1()
@@ -166,77 +317,96 @@ pub fn tool_call(v: ToolView<'_>, on_toggle: ToggleHandler, cx: &App) -> AnyElem
                 .truncate()
                 .font_family(t.fonts.mono.clone())
                 .text_size(t.metrics.text_sm)
-                .text_color(c.text_muted)
+                .text_color(t.colors.text_muted)
                 .child(summary),
+        )
+}
+
+fn tool_frame(content: Collapsible, error: bool, first: bool, last: bool, cx: &App) -> AnyElement {
+    let t = cx.theme();
+    let c = &t.colors;
+    // Keep separate list entries for disclosure and remeasurement, with one
+    // shared surface for adjacent calls in a single message.
+    div()
+        .w_full()
+        .min_w_0()
+        .when(first, |d| d.pt(t.metrics.gap))
+        .when(last, |d| d.pb(t.metrics.gap))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .bg(if error { c.diff_removed_bg } else { c.code_bg })
+                .when(first, |d| d.rounded_t(t.metrics.radius))
+                .when(!first, |d| d.border_t_1().border_color(c.border))
+                .when(last, |d| d.rounded_b(t.metrics.radius))
+                .child(content.embedded()),
+        )
+        .into_any_element()
+}
+
+fn tool_output(id: ElementId, output: &str, error: bool, cx: &App) -> CodeBlock {
+    let text = if output.is_empty() { "(empty output)" } else { output };
+    let block = CodeBlock::new(ElementId::NamedChild(Arc::new(id), "out".into()), text.to_string())
+        .embedded()
+        .lang(if error { "Error" } else { "Output" })
+        .max_height(px(320.));
+    if error {
+        block.text_color(cx.theme().colors.diff_removed_text)
+    } else {
+        block
+    }
+}
+
+pub fn tool_call(v: ToolView<'_>, on_toggle: ToggleHandler, cx: &App) -> AnyElement {
+    let c = &cx.theme().colors;
+    let summary = model::tool_input_summary(v.name, v.input);
+    let (state, status): (&str, AnyElement) = match (v.running, v.result) {
+        (true, _) => (
+            "running",
+            Spinner::new(ElementId::NamedChild(Arc::new(v.id.clone()), "spin".into()))
+                .color(c.accent)
+                .into_any_element(),
+        ),
+        (false, Some((_, false))) => ("completed", glyph(icons::CHECK).text_color(c.success).into_any_element()),
+        (false, Some((_, true))) => ("failed", glyph(icons::ERROR).text_color(c.danger).into_any_element()),
+        (false, None) => ("no result", Label::faint("No result").small().into_any_element()),
+    };
+    let description = format!("{} · {summary} · {state}", tool_label(v.name));
+    let heading = tool_heading(v.name, summary, cx);
+    let mut disclosure = Collapsible::new(v.id.clone(), heading)
+        .accessible_name(description)
+        .open(v.open)
+        .on_toggle(move |o, w, cx| on_toggle(o, w, cx))
+        .header_end(status);
+    if v.open {
+        let input = serde_json::to_string_pretty(v.input).unwrap_or_default();
+        disclosure = disclosure.child(
+            CodeBlock::new(ElementId::NamedChild(Arc::new(v.id.clone()), "in".into()), input)
+                .embedded()
+                .lang("Input")
+                .max_height(px(220.)),
         );
-    let input_json = serde_json::to_string_pretty(v.input).unwrap_or_default();
-    let body = div()
-        .flex()
-        .flex_col()
-        .gap(px(6.))
-        .mt(px(4.))
-        .child(CodeBlock::new(ElementId::NamedChild(Arc::new(v.id.clone()), "in".into()), input_json).lang("input").max_height(px(220.)))
-        .when_some(v.result, |d, (out, is_err)| {
-            let out = if out.is_empty() { "(empty output)".to_string() } else { out.to_string() };
-            let mut block = CodeBlock::new(ElementId::NamedChild(Arc::new(v.id.clone()), "out".into()), out)
-                .lang(if is_err { "error" } else { "output" })
-                .max_height(px(320.));
-            if is_err {
-                block = block.text_color(c.diff_removed_text);
-            }
-            d.child(block)
-        });
-    content_row(
-        div()
-            .rounded(t.metrics.radius)
-            .border_1()
-            .border_color(if matches!(v.result, Some((_, true))) { c.danger.opacity(0.4) } else { c.border })
-            .bg(c.surface)
-            .px(px(8.))
-            .py(px(3.))
-            .child(Collapsible::new(v.id.clone(), head).open(v.open).on_toggle(move |o, w, cx| on_toggle(o, w, cx)).header_end(status).child(body)),
-    )
-    .into_any_element()
+        if let Some((output, error)) = v.result {
+            disclosure = disclosure.child(tool_output(v.id, output, error, cx));
+        }
+    }
+    tool_frame(disclosure, matches!(v.result, Some((_, true))), v.first, v.last, cx)
 }
 
 pub fn orphan_result(id: ElementId, output: &str, is_error: bool, open: bool, on_toggle: ToggleHandler, cx: &App) -> AnyElement {
-    let t = cx.theme();
-    let c = &t.colors;
-    let head = div()
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .min_w_0()
-        .child(div().flex_none().text_color(c.text_faint).child(icons::TOOL))
-        .child(div().flex_none().text_size(t.metrics.text_sm).text_color(c.text_muted).child("tool result"))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .font_family(t.fonts.mono.clone())
-                .text_size(t.metrics.text_sm)
-                .text_color(if is_error { c.danger } else { c.text_faint })
-                .child(model::truncate_chars(model::first_line(output), 160)),
-        );
-    let mut block = CodeBlock::new(ElementId::NamedChild(Arc::new(id.clone()), "out".into()), output.to_string()).max_height(px(320.));
-    if is_error {
-        block = block.text_color(c.diff_removed_text);
-    }
-    content_row(
-        div()
-            .rounded(t.metrics.radius)
-            .border_1()
-            .border_color(c.border)
-            .bg(c.surface)
-            .px(px(8.))
-            .py(px(3.))
-            .child(Collapsible::new(id, head).open(open).on_toggle(move |o, w, cx| on_toggle(o, w, cx)).child(div().mt(px(4.)).child(block))),
-    )
-    .into_any_element()
+    let label = if is_error { "Tool error" } else { "Tool result" };
+    let head = tool_heading(label, model::truncate_chars(model::first_line(output), 160), cx);
+    let disclosure = Collapsible::new(id.clone(), head)
+        .accessible_name(label)
+        .open(open)
+        .on_toggle(move |o, w, cx| on_toggle(o, w, cx))
+        .when(open, |d| d.child(tool_output(id, output, is_error, cx)));
+    tool_frame(disclosure, is_error, true, true, cx)
 }
 
-pub fn context(summary: &str, tokens: u32, cx: &App) -> AnyElement {
+pub fn context(id: ElementId, summary: &str, tokens: u32, cx: &App) -> AnyElement {
     let t = cx.theme();
     let c = &t.colors;
     content_row(
@@ -245,16 +415,25 @@ pub fn context(summary: &str, tokens: u32, cx: &App) -> AnyElement {
             .items_center()
             .gap(px(6.))
             .min_w_0()
-            .text_size(t.metrics.text_sm)
+            .text_size(t.metrics.text_xs)
             .text_color(c.text_faint)
-            .child(div().flex_none().child(icons::CONTEXT))
-            .child(div().flex_none().text_color(c.text_muted).child(format!("Context injected · {} tokens", model::compact_count(tokens as u64))))
-            .when(!summary.is_empty(), |d| d.child(div().flex_1().min_w_0().truncate().child(format!("— {summary}")))),
+            .id(id)
+            .tooltip(Tooltip::text(format!("{tokens} context tokens · {summary}")))
+            .child(glyph(icons::CONTEXT).text_size(px(15.)))
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(c.text_muted)
+                    .child(format!("Context · {} tokens", model::compact_count(tokens as u64))),
+            )
+            .when(!summary.is_empty(), |d| {
+                d.child(div().flex_1().min_w_0().truncate().child(format!("· {summary}")))
+            }),
     )
     .into_any_element()
 }
 
-pub fn commit(changeset: ChangesetId, summary: &str, files_changed: u32, cx: &App) -> AnyElement {
+pub fn commit(id: ElementId, changeset: ChangesetId, summary: &str, files_changed: u32, compact: bool, cx: &App) -> AnyElement {
     let t = cx.theme();
     let c = &t.colors;
     content_row(
@@ -268,71 +447,165 @@ pub fn commit(changeset: ChangesetId, summary: &str, files_changed: u32, cx: &Ap
             .rounded(t.metrics.radius)
             .bg(c.accent_subtle)
             .text_size(t.metrics.text_sm)
-            .child(div().flex_none().text_color(c.accent).child(icons::COMMIT))
-            .child(div().flex_none().text_color(c.text_muted).child("Committed"))
-            .child(div().flex_none().font_family(t.fonts.mono.clone()).text_color(c.accent).child(changeset.short()))
-            .child(div().flex_1().min_w_0().truncate().text_color(c.text).child(summary.to_string()))
-            .child(Chip::new(format!("{files_changed} file{}", if files_changed == 1 { "" } else { "s" })).icon(icons::DIFF)),
+            .id(id)
+            .role(gpui::Role::Button)
+            .aria_label(format!("Copy commit ID · {summary}"))
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .focus_visible({
+                let accent = c.accent;
+                move |d| d.border_1().border_color(accent)
+            })
+            .hover({
+                let bg = c.accent.opacity(0.19);
+                move |d| d.bg(bg)
+            })
+            .tooltip(Tooltip::text(format!("Copy commit ID · {} · {summary}", changeset.short())))
+            .on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(changeset.to_hex())))
+            .child(glyph(icons::COMMIT).text_color(c.accent))
+            .when(!compact, |d| {
+                d.child(div().min_w_0().truncate().text_color(c.text_muted).child("Committed"))
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(t.fonts.mono.clone())
+                    .text_color(c.accent)
+                    .child(if compact {
+                        changeset.short().chars().take(7).collect::<String>()
+                    } else {
+                        changeset.short().to_string()
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(c.text)
+                    .child(summary.to_string()),
+            )
+            .child(
+                Chip::new(if compact {
+                    files_changed.to_string()
+                } else {
+                    format!("{files_changed} file{}", if files_changed == 1 { "" } else { "s" })
+                })
+                .icon(icons::DIFF),
+            ),
     )
     .into_any_element()
 }
 
 pub fn usage(input: u64, output: u64, cached: u64, cx: &App) -> AnyElement {
     let t = cx.theme();
-    let mut s = format!("↑ {} in · ↓ {} out", model::compact_count(input), model::compact_count(output));
-    if cached > 0 {
-        s.push_str(&format!(" · {} cached", model::compact_count(cached)));
-    }
-    content_row(div().text_size(t.metrics.text_xs).text_color(t.colors.text_faint).child(s)).into_any_element()
+    let metric = |icon: &'static str, count: u64, label: &'static str| {
+        div()
+            .flex()
+            .flex_none()
+            .gap(px(4.))
+            .items_center()
+            .child(glyph(icon).text_size(px(13.)))
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(t.colors.text_muted)
+                    .child(model::compact_count(count)),
+            )
+            .child(label)
+    };
+    content_row(
+        div()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap(px(12.))
+            .text_size(t.metrics.text_xs)
+            .text_color(t.colors.text_faint)
+            .child(metric(icons::UP, input, "in"))
+            .child(metric(icons::DOWN, output, "out"))
+            .when(cached > 0, |d| d.child(metric(icons::CONTEXT, cached, "cached"))),
+    )
+    .into_any_element()
 }
 
 /// Permission card. `resolving` = a resolution request is in flight;
 /// `actionable` = false for stale pending requests (buttons hidden).
-pub fn permission(request: &PermissionRequest, resolving: bool, actionable: bool, on_resolve: ResolveHandler, cx: &App) -> AnyElement {
+pub fn permission(
+    request: &PermissionRequest,
+    resolving: bool,
+    actionable: bool,
+    on_resolve: ResolveHandler,
+    cx: &App,
+) -> AnyElement {
     let t = cx.theme();
     let c = &t.colors;
     let pending = request.resolution == PermissionResolution::Pending;
-    let border = match &request.resolution {
-        PermissionResolution::Pending => c.warning,
-        PermissionResolution::Allowed { .. } => c.success.opacity(0.5),
-        PermissionResolution::Denied { .. } => c.danger.opacity(0.5),
-    };
     let id = request.id;
+    let metadata = |kind: &'static str, icon: &'static str, text: String| {
+        div()
+            .id(SharedString::from(format!("perm-{kind}-{id}")))
+            .flex()
+            .items_center()
+            .min_w_0()
+            .gap(px(7.))
+            .text_size(t.metrics.text_xs)
+            .text_color(c.text_muted)
+            .tooltip(Tooltip::text(text.clone()))
+            .child(glyph(icon).text_color(c.text_faint))
+            .child(div().flex_1().min_w_0().truncate().child(text))
+    };
     let subject: AnyElement = match &request.subject {
         PermissionSubject::Command { command, cwd } => div()
             .flex()
             .flex_col()
             .gap(px(4.))
-            .child(CodeBlock::new(SharedString::from(format!("perm-cmd-{id}")), command.clone()).lang("bash").max_height(px(180.)))
-            .child(Label::faint(format!("in {}", cwd.display())).small().truncate())
+            .child(
+                CodeBlock::new(SharedString::from(format!("perm-cmd-{id}")), command.clone())
+                    .lang("bash")
+                    .max_height(px(180.)),
+            )
+            .child(metadata("cwd", icons::FOLDER, format!("Folder · {}", cwd.display())))
             .into_any_element(),
         PermissionSubject::WriteOutside { path } => {
-            Label::new(format!("Write outside the workspace: {}", path.display())).mono().small().into_any_element()
+            CodeBlock::new(SharedString::from(format!("perm-file-{id}")), path.display().to_string())
+                .lang("Write outside workspace")
+                .max_height(px(120.))
+                .into_any_element()
         }
-        PermissionSubject::Network { host } => Label::new(format!("Network access to {host}")).mono().small().into_any_element(),
+        PermissionSubject::Network { host } => CodeBlock::new(SharedString::from(format!("perm-host-{id}")), host.clone())
+            .lang("Connect to host")
+            .max_height(px(120.))
+            .into_any_element(),
         PermissionSubject::Tool { name, input } => div()
             .flex()
             .flex_col()
             .gap(px(4.))
-            .child(Label::new(format!("Tool `{name}`")).mono().small())
+            .child(Label::new(name.clone()).mono().small())
             .child(
-                CodeBlock::new(SharedString::from(format!("perm-tool-{id}")), serde_json::to_string_pretty(input).unwrap_or_default())
-                    .lang("json")
-                    .max_height(px(180.)),
+                CodeBlock::new(
+                    SharedString::from(format!("perm-tool-{id}")),
+                    serde_json::to_string_pretty(input).unwrap_or_default(),
+                )
+                .lang("json")
+                .max_height(px(180.)),
             )
             .into_any_element(),
     };
     let footer: AnyElement = if pending && !actionable {
         Label::faint("No longer pending").small().into_any_element()
     } else if pending && resolving {
-        Spinner::new(SharedString::from(format!("perm-spin-{id}"))).label("Sending…").into_any_element()
+        Spinner::new(SharedString::from(format!("perm-spin-{id}")))
+            .label("Sending…")
+            .into_any_element()
     } else if pending {
         let (a, b, d) = (on_resolve.clone(), on_resolve.clone(), on_resolve);
         div()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.))
+            .gap(px(8.))
             .child(
                 Button::primary(SharedString::from(format!("perm-once-{id}")), "Allow once")
                     .size(ButtonSize::Sm)
@@ -340,14 +613,15 @@ pub fn permission(request: &PermissionRequest, resolving: bool, actionable: bool
                     .on_click(move |_, w, cx| a(true, PermissionScope::Once, w, cx)),
             )
             .child(
-                Button::new(SharedString::from(format!("perm-always-{id}")), "Allow always")
+                Button::new(SharedString::from(format!("perm-always-{id}")), "Always allow")
                     .variant(ButtonVariant::Outline)
                     .size(ButtonSize::Sm)
-                    .tooltip(format!("Never ask again for `{}` in this project", request.signature))
+                    .tooltip(format!("Always allow {} in this project", request.signature))
                     .on_click(move |_, w, cx| b(true, PermissionScope::Category, w, cx)),
             )
+            .child(div().flex_1())
             .child(
-                Button::danger(SharedString::from(format!("perm-deny-{id}")), "Deny")
+                Button::ghost(SharedString::from(format!("perm-deny-{id}")), "Deny")
                     .size(ButtonSize::Sm)
                     .on_click(move |_, w, cx| d(false, PermissionScope::Once, w, cx)),
             )
@@ -356,17 +630,17 @@ pub fn permission(request: &PermissionRequest, resolving: bool, actionable: bool
         let (text, color) = match &request.resolution {
             PermissionResolution::Allowed { scope } => (
                 match scope {
-                    PermissionScope::Once => format!("{} Allowed once", icons::CHECK),
-                    PermissionScope::Agent => format!("{} Allowed for this agent", icons::CHECK),
-                    PermissionScope::Category => format!("{} Always allowed in this project", icons::CHECK),
-                    PermissionScope::Global => format!("{} Always allowed", icons::CHECK),
+                    PermissionScope::Once => "Allowed once".to_string(),
+                    PermissionScope::Agent => "Allowed for this agent".to_string(),
+                    PermissionScope::Category => "Always allowed in this project".to_string(),
+                    PermissionScope::Global => "Always allowed".to_string(),
                 },
                 LabelColor::Success,
             ),
             PermissionResolution::Denied { reason } => (
                 match reason {
-                    Some(r) if !r.is_empty() => format!("{} Denied: {r}", icons::ERROR),
-                    _ => format!("{} Denied", icons::ERROR),
+                    Some(r) if !r.is_empty() => format!("Denied: {r}"),
+                    _ => "Denied".to_string(),
                 },
                 LabelColor::Danger,
             ),
@@ -374,29 +648,67 @@ pub fn permission(request: &PermissionRequest, resolving: bool, actionable: bool
         };
         Label::new(text).color(color).small().into_any_element()
     };
+    let (title, icon, accent) = match request.resolution {
+        PermissionResolution::Pending if !actionable => ("Permission expired", icons::INFO, c.text_muted),
+        PermissionResolution::Pending => ("Permission requested", icons::SHIELD, c.warning),
+        PermissionResolution::Allowed { .. } => ("Permission granted", icons::CHECK, c.success),
+        PermissionResolution::Denied { .. } => ("Permission denied", icons::ERROR, c.danger),
+    };
     content_row(
         div()
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .p(px(12.))
-            .rounded(t.metrics.radius)
+            .min_w_0()
+            .w_full()
+            .rounded(t.metrics.radius_lg)
             .border_1()
-            .border_color(border)
-            .bg(if pending { c.warning.opacity(0.06) } else { c.surface })
+            .border_color(if pending && actionable {
+                accent.opacity(0.48)
+            } else {
+                c.border
+            })
+            .bg(c.surface)
+            .overflow_hidden()
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(Label::new(icons::WARNING).color(if pending { LabelColor::Warning } else { LabelColor::Faint }))
-                    .child(Label::new(if pending { "Permission needed" } else { "Permission request" }).bold())
-                    .child(div().flex_1())
-                    .when(!request.signature.is_empty(), |d| d.child(Chip::new(request.signature.clone()).icon(icons::LOCK).tooltip("Signature an \"always\" approval is stored under"))),
+                    .flex_col()
+                    .min_w_0()
+                    .gap(px(8.))
+                    .p(px(12.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .min_w_0()
+                            .child(glyph(icon).text_color(accent).text_size(px(18.)))
+                            .child(Label::new(title).bold().size(t.metrics.prose_size())),
+                    )
+                    .when(!request.reason.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_size(t.metrics.text_sm)
+                                .text_color(c.text_muted)
+                                .line_height((t.metrics.text_sm * 1.5).round())
+                                .child(request.reason.clone()),
+                        )
+                    })
+                    .child(subject)
+                    .when(!request.signature.is_empty(), |d| {
+                        d.child(metadata("scope", icons::LOCK, format!("Rule · {}", request.signature)))
+                    }),
             )
-            .when(!request.reason.is_empty(), |d| d.child(Label::muted(request.reason.clone()).small()))
-            .child(subject)
-            .child(footer),
+            .child(
+                div()
+                    .min_w_0()
+                    .px(px(12.))
+                    .py(px(10.))
+                    .bg(c.code_bg)
+                    .border_t_1()
+                    .border_color(c.border)
+                    .child(footer),
+            ),
     )
     .into_any_element()
 }
@@ -417,20 +729,35 @@ pub fn status(id: ElementId, status: &StatusRow, busy_label: &str, cx: &App) -> 
                 .border_1()
                 .border_color(c.danger.opacity(0.5))
                 .bg(c.danger.opacity(0.08))
-                .child(Label::new(format!("{} This turn failed", icons::ERROR)).color(LabelColor::Danger).bold().small())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(glyph(icons::ERROR).text_color(c.danger))
+                        .child(Label::new("This turn failed").color(LabelColor::Danger).bold().small()),
+                )
                 .when(!error.is_empty(), |d| d.child(Label::muted(error.clone()).small())),
         )
         .into_any_element(),
-        StatusRow::Cancelled => {
-            content_row(Label::faint(format!("{} Cancelled", icons::STOP)).small()).into_any_element()
-        }
+        StatusRow::Cancelled => content_row(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(glyph(icons::STOP).text_color(c.text_faint))
+                .child(Label::faint("Cancelled").small()),
+        )
+        .into_any_element(),
     }
 }
 
-pub fn top(has_more: bool, loading: bool, title: &str, on_load: ClickHandler, cx: &App) -> AnyElement {
-    let t = cx.theme();
+pub fn top(has_more: bool, loading: bool, _title: &str, on_load: ClickHandler, cx: &App) -> AnyElement {
+    let _ = cx;
     let inner: AnyElement = if loading {
-        Spinner::new("chat-load-older").label("Loading older messages…").into_any_element()
+        Spinner::new("chat-load-older")
+            .label("Loading older messages…")
+            .into_any_element()
     } else if has_more {
         Button::ghost("chat-load-older-btn", "Load older messages")
             .size(ButtonSize::Sm)
@@ -438,24 +765,30 @@ pub fn top(has_more: bool, loading: bool, title: &str, on_load: ClickHandler, cx
             .on_click(move |e, w, cx| on_load(e, w, cx))
             .into_any_element()
     } else {
-        div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(2.))
-            .child(Label::new(title.to_string()).bold().size(t.metrics.text_lg))
-            .child(Label::faint("This is the beginning of the conversation.").small())
-            .into_any_element()
+        return div().h(px(4.)).into_any_element();
     };
-    div().w_full().flex().justify_center().py(px(12.)).child(inner).into_any_element()
+    div()
+        .w_full()
+        .flex()
+        .justify_center()
+        .py(px(12.))
+        .child(inner)
+        .into_any_element()
 }
 
-pub fn empty(loading: bool, error: Option<&str>, cx: &App) -> AnyElement {
+/// The empty transcript: loading, the load error, or "No messages yet" with
+/// the channel's `topic` as a faint caption.
+pub fn empty(loading: bool, error: Option<&str>, topic: Option<&str>, cx: &App) -> AnyElement {
     let t = cx.theme();
     let inner: AnyElement = if loading {
-        Spinner::new("chat-history-loading").label("Loading messages…").into_any_element()
+        Spinner::new("chat-history-loading")
+            .label("Loading messages…")
+            .into_any_element()
     } else if let Some(e) = error {
-        Label::new(format!("Could not load messages: {e}")).color(LabelColor::Danger).small().into_any_element()
+        Label::new(format!("Could not load messages: {e}"))
+            .color(LabelColor::Danger)
+            .small()
+            .into_any_element()
     } else {
         div()
             .flex()
@@ -463,10 +796,19 @@ pub fn empty(loading: bool, error: Option<&str>, cx: &App) -> AnyElement {
             .items_center()
             .gap(px(4.))
             .child(Label::muted("No messages yet").size(t.metrics.text_lg))
-            .child(Label::faint("Send a message to start the conversation.").small())
+            .child(Label::muted("Send the first message below.").small())
+            .when_some(topic, |d, topic| {
+                d.child(div().id("chat-empty-topic").debug_selector(|| "chat-empty-topic".into()).pt(px(6.)).max_w(px(420.)).child(Label::faint(topic.to_owned()).small().truncate()))
+            })
             .into_any_element()
     };
-    div().w_full().flex().justify_center().py(px(48.)).child(inner).into_any_element()
+    div()
+        .w_full()
+        .flex()
+        .justify_center()
+        .py(px(48.))
+        .child(inner)
+        .into_any_element()
 }
 
 /// Color for a permission mode chip.

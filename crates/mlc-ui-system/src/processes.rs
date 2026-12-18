@@ -14,18 +14,20 @@
 
 use crate::format::{
     TimeTone, estimate_label, format_argv, format_bytes, format_cores, fraction, lifetime_label, state_label,
-    suggest_daemon_name, time_column, validate_daemon_name,
+    suggest_daemon_name, time_column, truncate, validate_daemon_name,
 };
+use crate::glyph;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, AnyView, App, Context, Entity, FocusHandle, FontWeight, Hsla, SharedString, StyleRefinement,
-    Subscription, Task, UniformListScrollHandle, WeakEntity, Window, div, px, relative, uniform_list,
+    AnyElement, AnyView, App, ClipboardItem, Context, Entity, FocusHandle, FontWeight, Hsla, Pixels, SharedString,
+    StyleRefinement, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, div, px, relative, uniform_list,
 };
 use mlc_protocol::subzero::{BudgetUsage, LifetimeKind, ProcInfo, ProcKey, ProcOwner, ProcState};
 use mlc_protocol::{AgentId, now_ms};
-use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, IconButton, InputEvent, Label, TextInput, icons};
+use mlc_ui_kit::panel::{self, GAP, INSET};
+use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, IconButton, InputEvent, Label, ListScrollbar, TextInput, Tooltip, icons};
 use mlc_ui_state::{AppStore, AttentionReason, StoreState, SubzeroLink};
-use mlc_ui_theme::{ActiveTheme, Theme};
+use mlc_ui_theme::{ActiveTheme, Theme, color_for};
 use mlc_ui_workspace::Widget;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -33,8 +35,9 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 use std::time::Duration;
 
-/// Height of one row of the virtualized process list (headers too).
-pub const ROW_HEIGHT: f32 = 28.;
+/// Minimum height of one row of the virtualized process list (owner headers too); rows
+/// grow with larger text but always share one height.
+pub const ROW_HEIGHT: f32 = 32.;
 /// Height of the cached budget meter.
 pub const METER_HEIGHT: f32 = 56.;
 /// "Extend" pushes a deadline out by this much.
@@ -128,6 +131,87 @@ fn state_color(s: &ProcState, t: &Theme) -> Hsla {
 
 fn key_id(prefix: &str, key: ProcKey) -> SharedString { SharedString::from(format!("{prefix}-{}-{}", key.pid, key.start_us)) }
 
+/// Glyph of an owner group.
+fn owner_glyph(owner: &ProcOwner) -> &'static str {
+    match owner {
+        ProcOwner::Agent(_) => icons::AGENT,
+        ProcOwner::Daemon(_) => icons::GEAR,
+        ProcOwner::SubZero => icons::SHIELD,
+        ProcOwner::Ui => icons::LAYOUT,
+        ProcOwner::Cli => icons::TERMINAL,
+        ProcOwner::Other(_) => icons::TOOL,
+    }
+}
+
+/// Row height at the theme's text size (never below [`ROW_HEIGHT`]).
+fn row_height(t: &Theme) -> Pixels { px(ROW_HEIGHT).max(t.metrics.text_sm + px(19.)) }
+
+// ───────────────────────────── table columns ─────────────────────────────
+
+// Column widths in px at text size 12 (scaled up with larger text).
+const W_DOT: f32 = 10.;
+const W_LIFETIME: f32 = 72.;
+const W_TIME: f32 = 96.;
+const W_MEM: f32 = 64.;
+const W_CPU: f32 = 44.;
+const W_STATE: f32 = 76.;
+const W_KILL: f32 = 24.;
+/// The command column never gets narrower than this to make room for optional columns.
+const MIN_COMMAND: f32 = 140.;
+const COL_GAP: f32 = 8.;
+/// Left inset of the list rows (the right one is the scrollbar's [`INSET`]).
+const LIST_LEFT: f32 = 10.;
+/// Inner padding of a row (its hover background).
+const ROW_PAD: f32 = 6.;
+
+/// Which optional columns the process table shows. They are dropped (lifetime first,
+/// CPU last) when the list is too narrow to show them beside a readable command; the
+/// row tooltip always has everything.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Columns {
+    lifetime: bool,
+    state: bool,
+    mem: bool,
+    cpu: bool,
+    /// Text-size scale of the fixed widths.
+    scale: f32,
+}
+
+impl Columns {
+    const ALL: Columns = Columns { lifetime: true, state: true, mem: true, cpu: true, scale: 1. };
+
+    /// The columns that fit a list `width` px wide at text size `text_xs`. Before the
+    /// first layout (`width` 0) everything is shown.
+    fn fit(width: f32, text_xs: f32) -> Self {
+        let scale = (text_xs / 12.).max(1.);
+        let all = Columns { scale, ..Self::ALL };
+        if width <= 0. {
+            return all;
+        }
+        let candidates = [
+            all,
+            Columns { lifetime: false, ..all },
+            Columns { lifetime: false, state: false, ..all },
+            Columns { lifetime: false, state: false, mem: false, ..all },
+        ];
+        candidates
+            .into_iter()
+            .find(|c| c.needed() <= width)
+            .unwrap_or(Columns { lifetime: false, state: false, mem: false, cpu: false, scale })
+    }
+
+    /// Width a row needs to show these columns with the minimum command width.
+    fn needed(&self) -> f32 {
+        let optional = [(self.lifetime, W_LIFETIME), (self.state, W_STATE), (self.mem, W_MEM), (self.cpu, W_CPU)];
+        let shown = optional.iter().filter(|(on, _)| *on);
+        let n = 4 + shown.clone().count();
+        let widths = W_DOT + MIN_COMMAND + W_TIME + W_KILL + shown.map(|(_, w)| w).sum::<f32>();
+        LIST_LEFT + INSET + ROW_PAD * 2. + widths * self.scale + COL_GAP * (n - 1) as f32
+    }
+
+    fn w(&self, base: f32) -> Pixels { px(base * self.scale) }
+}
+
 // ───────────────────────────── budget meter ─────────────────────────────
 
 /// CPU / RAM / GPU-memory meter. A separate entity so the process widget
@@ -173,20 +257,19 @@ fn meter(label: &'static str, value: String, frac: Option<f32>, t: &Theme) -> im
         .flex_col()
         .flex_1()
         .min_w_0()
-        .gap(px(4.))
+        .gap(px(6.))
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(6.))
                 .text_size(t.metrics.text_xs)
-                .child(div().text_color(c.text_faint).font_weight(FontWeight::SEMIBOLD).child(label))
-                .child(div().flex_1())
-                .child(div().text_color(c.text_muted).truncate().child(value)),
+                .child(div().flex_none().text_color(c.text_muted).font_weight(FontWeight::MEDIUM).child(label))
+                .child(div().flex_1().min_w_0().text_right().text_color(c.text_faint).truncate().child(value)),
         )
         .child(
             div()
-                .h(px(6.))
+                .h(px(5.))
                 .w_full()
                 .rounded_full()
                 .bg(c.border)
@@ -198,7 +281,18 @@ impl Render for BudgetMeter {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme().clone();
         let (budget, cpu, mem) = &self.snapshot;
-        let row = div().id("sz-budget").size_full().flex().items_center().gap(px(16.)).px(px(12.)).border_b_1().border_color(t.colors.border);
+        let row = div()
+            .id("sz-budget")
+            .role(gpui::Role::Group)
+            .aria_label("Resource budget")
+            .size_full()
+            .flex()
+            .items_center()
+            .gap(px(16.))
+            .px(px(12.))
+            .rounded(t.metrics.radius)
+            .bg(t.colors.code_bg)
+            .font_family(t.fonts.ui.clone());
         match budget {
             Some(b) => row
                 .child(meter(
@@ -213,7 +307,7 @@ impl Render for BudgetMeter {
                     Some(fraction(*mem as f64, b.budget.mem_bytes as f64)),
                     &t,
                 ))
-                .child(meter("GPU MEM", format!("budget {} (counted in RAM)", format_bytes(b.budget.gpu_mem_bytes)), None, &t)),
+                .child(meter("GPU memory", format!("budget {} (counted in RAM)", format_bytes(b.budget.gpu_mem_bytes)), None, &t)),
             None => row.child(Label::faint("No budget reported yet.").small()),
         }
     }
@@ -240,6 +334,8 @@ pub struct ProcessesWidget {
     built_from: (u64, u64),
     epoch: u64,
     promote: Option<PromoteEditor>,
+    /// Optional table columns that fit the list's last measured width.
+    columns: Columns,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
@@ -274,6 +370,7 @@ impl ProcessesWidget {
             built_from: (u64::MAX, 0),
             epoch: 0,
             promote: None,
+            columns: Columns::ALL,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
             _subs: subs,
@@ -406,25 +503,30 @@ impl ProcessesWidget {
         let store = self.store.clone();
         Some(
             div()
+                .id("sz-link")
                 .flex()
+                .flex_none()
                 .items_center()
-                .gap(px(8.))
-                .m(px(10.))
-                .p(px(8.))
+                .gap(px(10.))
+                .pl(px(12.))
+                .pr(px(6.))
+                .py(px(8.))
                 .rounded(t.metrics.radius)
                 .border_1()
-                .border_color(color.opacity(0.6))
+                .border_color(color.opacity(0.35))
                 .bg(color.opacity(0.08))
-                .child(div().text_color(color).child(icons::WARNING))
+                .role(gpui::Role::Alert)
+                .child(glyph(icons::WARNING, px(16.)).text_color(color))
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .flex_1()
                         .min_w_0()
+                        .gap(px(2.))
                         .child(div().font_weight(FontWeight::SEMIBOLD).text_color(color).child(title))
                         .when_some(detail, |d, r| {
-                            d.child(div().text_size(t.metrics.text_xs).text_color(c.text_faint).truncate().child(r))
+                            d.child(div().text_size(t.metrics.text_xs).text_color(c.text_muted).truncate().child(r))
                         }),
                 )
                 .child(
@@ -442,27 +544,31 @@ impl ProcessesWidget {
             return None;
         }
         let c = &t.colors;
-        let cards: Vec<AnyElement> = self.attention.iter().map(|item| self.render_attention_card(item, t, now, cx)).collect();
+        let cards: Vec<AnyElement> =
+            self.attention.iter().enumerate().map(|(ix, item)| self.render_attention_card(ix, item, t, now, cx)).collect();
         Some(
             div()
                 .id("sz-needs-you")
+                .role(gpui::Role::Group)
+                .aria_label(format!("{} processes need you", self.attention.len()))
                 .flex()
                 .flex_none()
                 .flex_col()
-                .gap(px(6.))
-                .mx(px(10.))
-                .mt(px(10.))
-                .max_h(px(320.))
+                .gap(px(12.))
+                .px(px(INSET))
+                .pb(px(GAP))
+                .max_h(relative(0.5))
                 .overflow_y_scroll()
                 .child(
                     div()
                         .flex()
+                        .flex_none()
                         .items_center()
                         .gap(px(6.))
                         .text_size(t.metrics.text_sm)
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(c.warning)
-                        .child(icons::WARNING)
+                        .child(glyph(icons::WARNING, px(16.)))
                         .child(format!("Needs you ({})", self.attention.len())),
                 )
                 .children(cards)
@@ -470,7 +576,7 @@ impl ProcessesWidget {
         )
     }
 
-    fn render_attention_card(&self, item: &AttentionItem, t: &Theme, now: u64, cx: &mut Context<Self>) -> AnyElement {
+    fn render_attention_card(&self, ix: usize, item: &AttentionItem, t: &Theme, now: u64, cx: &mut Context<Self>) -> AnyElement {
         let c = &t.colors;
         let p = &item.proc;
         let key = p.key;
@@ -480,38 +586,56 @@ impl ProcessesWidget {
             AttentionReason::Unbounded => format!("No predictable end · running {time} · never auto-closed"),
             AttentionReason::Flagged => format!("Flagged by sub-zero · {time}"),
         };
-        let border = if item.reason == AttentionReason::Overdue { c.danger } else { c.warning };
+        let accent = if item.reason == AttentionReason::Overdue { c.danger } else { c.warning };
         let store = self.store.clone();
         let (s1, s2, s3) = (store.clone(), store.clone(), store);
         let editor = self.promote.as_ref().filter(|e| e.key == key);
+        let command = format_argv(&p.argv, usize::MAX);
+        let shown = truncate(&command, ARGV_CHARS);
         div()
             .id(key_id("sz-att", key))
             .flex()
+            .flex_none()
             .flex_col()
-            .gap(px(6.))
-            .p(px(8.))
-            .rounded(t.metrics.radius)
-            .border_1()
-            .border_color(border.opacity(0.7))
-            .bg(c.surface)
+            .gap(px(8.))
+            .when(ix > 0, |d| d.pt(px(12.)).border_t_1().border_color(c.border))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().size(px(8.)).rounded_full().bg(border))
+                    .child(div().flex_none().size(px(8.)).rounded_full().bg(accent))
+                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(item.owner_label.clone()))
+                    .child(div().flex_none().text_size(t.metrics.text_xs).text_color(tone_color(&tone, t)).child(time.clone())),
+            )
+            .child(div().text_size(t.metrics.text_sm).text_color(c.text_muted).child(why))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .pl(px(10.))
+                    .pr(px(4.))
+                    .py(px(4.))
+                    .rounded(t.metrics.radius_sm)
+                    .bg(c.code_bg)
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
+                            .truncate()
                             .font_family(t.fonts.mono.clone())
                             .text_size(t.metrics.text_sm)
-                            .truncate()
-                            .child(format_argv(&p.argv, ARGV_CHARS)),
+                            .text_color(c.code_text)
+                            .child(shown),
                     )
-                    .child(Label::faint(item.owner_label.clone()).small()),
+                    .child(
+                        IconButton::new(key_id("sz-copy", key), icons::COPY)
+                            .size(ButtonSize::Sm)
+                            .tooltip("Copy command")
+                            .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(command.clone()))),
+                    ),
             )
-            .child(div().text_size(t.metrics.text_xs).text_color(tone_color(&tone, t)).child(why))
             .child(match editor {
                 Some(e) => self.render_promote_editor(e, t, cx),
                 None => div()
@@ -521,6 +645,7 @@ impl ProcessesWidget {
                     .gap(px(6.))
                     .child(
                         Button::subtle(key_id("sz-extend", key), "Extend 10m")
+                            .icon(icons::CLOCK)
                             .size(ButtonSize::Sm)
                             .tooltip("Push the deadline out by 10 minutes")
                             .on_click(move |_, _, cx| s1.update(cx, |s, cx| s.sz_extend(key, EXTEND_BY, cx)).detach()),
@@ -539,8 +664,9 @@ impl ProcessesWidget {
                     )
                     .child(div().flex_1())
                     .child(
-                        div().debug_selector(move || format!("sz-kill-att-{}", key.pid)).child(
+                        div().flex_none().debug_selector(move || format!("sz-kill-att-{}", key.pid)).child(
                             Button::danger(key_id("sz-kill-att", key), "Kill")
+                                .icon(icons::STOP)
                                 .size(ButtonSize::Sm)
                                 .tooltip("SIGTERM the process group, then SIGKILL")
                                 .on_click(move |_, _, cx| s3.update(cx, |s, cx| s.sz_kill(key, cx)).detach()),
@@ -556,58 +682,89 @@ impl ProcessesWidget {
         div()
             .flex()
             .flex_col()
-            .gap(px(4.))
+            .gap(px(6.))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .child(div().text_size(t.metrics.text_xs).text_color(c.text_muted).child("daemons/"))
+                    .child(div().flex_none().font_family(t.fonts.mono.clone()).text_size(t.metrics.text_xs).text_color(c.text_muted).child("daemons/"))
                     .child(div().flex_1().min_w_0().child(e.input.clone()))
-                    .child(div().text_size(t.metrics.text_xs).text_color(c.text_muted).child(".bash"))
+                    .child(div().flex_none().font_family(t.fonts.mono.clone()).text_size(t.metrics.text_xs).text_color(c.text_muted).child(".bash")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(match &e.error {
+                        Some(err) => div().flex_1().min_w_0().text_size(t.metrics.text_xs).text_color(c.danger).child(err.clone()),
+                        None => div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(t.metrics.text_xs)
+                            .text_color(c.text_faint)
+                            .child("The daemon is written but not enabled; enable it in Daemons."),
+                    })
+                    .child(
+                        Button::ghost("sz-promote-cancel", "Cancel")
+                            .size(ButtonSize::Sm)
+                            .on_click(cx.listener(|w, _, _, cx| w.cancel_promote(cx))),
+                    )
                     .child(
                         Button::primary("sz-promote-create", if e.busy { "Creating…" } else { "Create" })
                             .size(ButtonSize::Sm)
                             .disabled(e.busy)
                             .on_click(cx.listener(|w, _, _, cx| w.submit_promote(cx))),
-                    )
-                    .child(
-                        Button::ghost("sz-promote-cancel", "Cancel")
-                            .size(ButtonSize::Sm)
-                            .on_click(cx.listener(|w, _, _, cx| w.cancel_promote(cx))),
                     ),
             )
-            .child(match &e.error {
-                Some(err) => div().text_size(t.metrics.text_xs).text_color(c.danger).child(err.clone()),
-                None => div()
-                    .text_size(t.metrics.text_xs)
-                    .text_color(c.text_faint)
-                    .child("The daemon is written but not enabled; enable it in Daemons."),
-            })
             .into_any_element()
     }
 
-    fn render_column_header(t: &Theme) -> impl IntoElement {
+    fn render_column_header(cols: Columns, t: &Theme) -> impl IntoElement {
         let c = &t.colors;
+        let head = |w: f32, selector: &'static str| div().flex_none().w(cols.w(w)).debug_selector(move || selector.into());
         div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(8.))
-            .h(px(24.))
-            .px(px(12.))
+            .gap(px(COL_GAP))
+            .h(px(24.).max(t.metrics.text_xs + px(10.)))
+            .pl(px(LIST_LEFT + ROW_PAD))
+            .pr(px(INSET + ROW_PAD))
             .text_size(t.metrics.text_xs)
+            .font_weight(FontWeight::MEDIUM)
             .text_color(c.text_faint)
-            .border_b_1()
-            .border_color(c.border)
-            .child(div().w(px(10.)))
-            .child(div().flex_1().child("COMMAND"))
-            .child(div().w(px(72.)).child("LIFETIME"))
-            .child(div().w(px(96.)).child("TIME"))
-            .child(div().w(px(64.)).text_right().child("MEM"))
-            .child(div().w(px(44.)).text_right().child("CPU"))
-            .child(div().w(px(76.)).child("STATE"))
-            .child(div().w(px(24.)))
+            .child(div().flex_none().w(cols.w(W_DOT)))
+            .child(div().flex_1().min_w_0().truncate().child("Command"))
+            .when(cols.lifetime, |d| d.child(head(W_LIFETIME, "sz-col-lifetime").child("Lifetime")))
+            .child(head(W_TIME, "sz-col-time").child("Time"))
+            .when(cols.mem, |d| d.child(head(W_MEM, "sz-col-mem").text_right().child("Memory")))
+            .when(cols.cpu, |d| d.child(head(W_CPU, "sz-col-cpu").text_right().child("CPU")))
+            .when(cols.state, |d| d.child(head(W_STATE, "sz-col-state").child("State")))
+            .child(div().flex_none().w(cols.w(W_KILL)))
+    }
+
+    fn render_empty(t: &Theme) -> AnyElement {
+        let c = &t.colors;
+        div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .items_center()
+            .gap(px(8.))
+            .py(px(32.))
+            .px(px(INSET))
+            .child(glyph(icons::PROCESS_TREE, px(20.)).text_color(c.text_muted))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("No supervised processes"))
+            .child(
+                div()
+                    .text_center()
+                    .text_size(t.metrics.text_sm)
+                    .text_color(c.text_muted)
+                    .child("Everything Malachite starts shows up here until it ends."),
+            )
+            .into_any_element()
     }
 }
 
@@ -615,6 +772,7 @@ impl ProcessesWidget {
 fn render_rows(
     rows: &[ProcRow],
     range: std::ops::Range<usize>,
+    cols: Columns,
     store: &Entity<AppStore>,
     this: &WeakEntity<ProcessesWidget>,
     now: u64,
@@ -622,8 +780,13 @@ fn render_rows(
 ) -> Vec<AnyElement> {
     let t = cx.theme().clone();
     let c = &t.colors;
+    let height = row_height(&t);
     let start = range.start.min(rows.len());
     let end = range.end.min(rows.len());
+    // Every row: the list's left inset, the scrollbar's inset on the right, and a rounded
+    // hover background inside.
+    let frame = || div().flex().items_center().w_full().h(height).pl(px(LIST_LEFT)).pr(px(INSET));
+    let cell = |w: f32| div().flex_none().w(cols.w(w)).text_size(t.metrics.text_xs);
     rows[start..end]
         .iter()
         .enumerate()
@@ -633,41 +796,59 @@ fn render_rows(
                 ProcRow::Owner { owner, label, procs, cpu_cores, mem_bytes, collapsed } => {
                     let this = this.clone();
                     let owner2 = owner.clone();
-                    let glyph = match owner {
-                        ProcOwner::Agent(_) => icons::AGENT,
-                        ProcOwner::Daemon(_) => icons::GEAR,
-                        _ => icons::TOOL,
+                    let tint = match owner {
+                        ProcOwner::Agent(_) => color_for(label),
+                        _ => c.text_muted,
                     };
-                    div()
-                        .id(("sz-group", ix))
-                        .debug_selector(move || format!("sz-group-{ix}"))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .h(px(ROW_HEIGHT))
-                        .px(px(12.))
-                        .bg(c.sidebar)
-                        .border_b_1()
-                        .border_color(c.border)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(c.hover))
-                        .on_click(move |_, _, cx| {
-                            let _ = this.update(cx, |w, cx| w.toggle_group(&owner2, cx));
-                        })
+                    let noun = if *procs == 1 { "process" } else { "processes" };
+                    frame()
                         .child(
                             div()
-                                .w(px(10.))
-                                .text_color(c.text_faint)
-                                .child(if *collapsed { icons::CHEVRON_RIGHT } else { icons::CHEVRON_DOWN }),
+                                .id(("sz-group", ix))
+                                .debug_selector(move || format!("sz-group-{ix}"))
+                                .role(gpui::Role::Button)
+                                .aria_label(format!("{label}, {procs} {noun}"))
+                                .aria_expanded(!*collapsed)
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .items_center()
+                                .gap(px(COL_GAP))
+                                .px(px(ROW_PAD))
+                                .rounded(t.metrics.radius_sm)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(c.hover))
+                                .on_click(move |_, _, cx| {
+                                    let _ = this.update(cx, |w, cx| w.toggle_group(&owner2, cx));
+                                })
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .w(cols.w(W_DOT))
+                                        .text_color(c.text_faint)
+                                        .child(glyph(if *collapsed { icons::CARET_RIGHT } else { icons::CARET_DOWN }, px(12.))),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(glyph(owner_glyph(owner), px(16.)).text_color(tint))
+                                        .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(label.clone()))
+                                        .child(div().flex_none().text_size(t.metrics.text_xs).text_color(c.text_faint).child(format!("{procs}"))),
+                                )
+                                .when(cols.mem, |d| {
+                                    d.child(cell(W_MEM).text_right().text_color(c.text_muted).child(format_bytes(*mem_bytes)))
+                                })
+                                .when(cols.cpu, |d| {
+                                    d.child(cell(W_CPU).text_right().text_color(c.text_muted).child(format_cores(*cpu_cores)))
+                                })
+                                .when(cols.state, |d| d.child(cell(W_STATE)))
+                                .child(cell(W_KILL)),
                         )
-                        .child(div().text_color(c.text_muted).child(glyph))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).truncate().child(label.clone()))
-                        .child(div().text_size(t.metrics.text_xs).text_color(c.text_faint).child(format!("{procs}")))
-                        .child(div().flex_1())
-                        .child(div().w(px(64.)).text_right().text_size(t.metrics.text_xs).text_color(c.text_muted).child(format_bytes(*mem_bytes)))
-                        .child(div().w(px(44.)).text_right().text_size(t.metrics.text_xs).text_color(c.text_muted).child(format_cores(*cpu_cores)))
-                        .child(div().w(px(76.)))
-                        .child(div().w(px(24.)))
                         .into_any_element()
                 }
                 ProcRow::Proc(p) => {
@@ -676,44 +857,72 @@ fn render_rows(
                     let store = store.clone();
                     let argv = format_argv(&p.argv, ARGV_CHARS);
                     let unbounded = p.lifetime == LifetimeKind::Unbounded;
-                    div()
-                        .id(key_id("sz-row", key))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .h(px(ROW_HEIGHT))
-                        .px(px(12.))
-                        .text_size(t.metrics.text_sm)
-                        .hover(|s| s.bg(c.hover))
-                        .child(div().w(px(10.)).flex().justify_center().child(div().size(px(7.)).rounded_full().bg(state_color(&p.state, &t))))
+                    let details = format!(
+                        "{}\n{} · {} · {} · {} · {} cores",
+                        format_argv(&p.argv, ARGV_CHARS * 4),
+                        state_label(&p.state),
+                        lifetime_label(p.lifetime),
+                        time,
+                        format_bytes(p.mem_bytes),
+                        format_cores(p.cpu_cores)
+                    );
+                    frame()
                         .child(
                             div()
+                                .id(key_id("sz-row", key))
+                                .flex()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
-                                .font_family(t.fonts.mono.clone())
-                                .text_size(t.metrics.text_xs)
-                                .child(argv),
-                        )
-                        .child(
-                            div()
-                                .w(px(72.))
-                                .text_size(t.metrics.text_xs)
-                                .text_color(if unbounded { c.warning } else { c.text_faint })
-                                .child(lifetime_label(p.lifetime)),
-                        )
-                        .child(div().w(px(96.)).text_size(t.metrics.text_xs).text_color(tone_color(&tone, &t)).truncate().child(time))
-                        .child(div().w(px(64.)).text_right().text_size(t.metrics.text_xs).text_color(c.text_muted).child(format_bytes(p.mem_bytes)))
-                        .child(div().w(px(44.)).text_right().text_size(t.metrics.text_xs).text_color(c.text_muted).child(format_cores(p.cpu_cores)))
-                        .child(div().w(px(76.)).text_size(t.metrics.text_xs).text_color(state_color(&p.state, &t)).child(state_label(&p.state)))
-                        .child(
-                            div().w(px(24.)).child(
-                                IconButton::new(key_id("sz-kill", key), icons::STOP)
-                                    .variant(ButtonVariant::Ghost)
-                                    .size(ButtonSize::Xs)
-                                    .tooltip("Kill (TERM, then KILL)")
-                                    .on_click(move |_, _, cx| store.update(cx, |s, cx| s.sz_kill(key, cx)).detach()),
-                            ),
+                                .h_full()
+                                .items_center()
+                                .gap(px(COL_GAP))
+                                .px(px(ROW_PAD))
+                                .rounded(t.metrics.radius_sm)
+                                .hover(|s| s.bg(c.hover))
+                                .tooltip(Tooltip::text(details))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .w(cols.w(W_DOT))
+                                        .flex()
+                                        .justify_center()
+                                        .child(div().size(px(7.)).rounded_full().bg(state_color(&p.state, &t))),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(t.fonts.mono.clone())
+                                        .text_size(t.metrics.text_xs)
+                                        .child(argv),
+                                )
+                                .when(cols.lifetime, |d| {
+                                    d.child(
+                                        cell(W_LIFETIME)
+                                            .text_color(if unbounded { c.warning } else { c.text_faint })
+                                            .child(lifetime_label(p.lifetime)),
+                                    )
+                                })
+                                .child(cell(W_TIME).text_color(tone_color(&tone, &t)).truncate().child(time))
+                                .when(cols.mem, |d| {
+                                    d.child(cell(W_MEM).text_right().text_color(c.text_muted).child(format_bytes(p.mem_bytes)))
+                                })
+                                .when(cols.cpu, |d| {
+                                    d.child(cell(W_CPU).text_right().text_color(c.text_muted).child(format_cores(p.cpu_cores)))
+                                })
+                                .when(cols.state, |d| {
+                                    d.child(cell(W_STATE).text_color(state_color(&p.state, &t)).truncate().child(state_label(&p.state)))
+                                })
+                                .child(
+                                    div().flex_none().w(cols.w(W_KILL)).child(
+                                        IconButton::new(key_id("sz-kill", key), icons::STOP)
+                                            .variant(ButtonVariant::Ghost)
+                                            .size(ButtonSize::Xs)
+                                            .tooltip("Kill (TERM, then KILL)")
+                                            .on_click(move |_, _, cx| store.update(cx, |s, cx| s.sz_kill(key, cx)).detach()),
+                                    ),
+                                ),
                         )
                         .into_any_element()
                 }
@@ -730,20 +939,63 @@ impl Render for ProcessesWidget {
         let total: usize = self.rows.iter().map(|r| if let ProcRow::Owner { procs, .. } = r { *procs } else { 0 }).sum();
         let banner = self.render_banner(&t);
         let attention = self.render_attention(&t, now, cx);
-        let rows = self.rows.clone();
-        let store = self.store.clone();
-        let this = cx.entity().downgrade();
+        let cols = self.columns;
         let meter = AnyView::from(self.meter.clone()).cached(StyleRefinement::default().w_full().h(px(METER_HEIGHT)));
-        let list = uniform_list("sz-procs", rows.len(), move |range, _window, cx| render_rows(&rows, range, &store, &this, now, cx))
-            .track_scroll(&self.scroll)
-            .size_full();
+        let summary = match total {
+            0 => "Nothing supervised".to_string(),
+            n => format!("{n} supervised"),
+        };
+        let body = if total == 0 {
+            Self::render_empty(&t)
+        } else {
+            let rows = self.rows.clone();
+            let store = self.store.clone();
+            let this = cx.entity().downgrade();
+            let list = uniform_list("sz-procs", rows.len(), move |range, _window, cx| render_rows(&rows, range, cols, &store, &this, now, cx))
+                .track_scroll(&self.scroll)
+                .with_decoration(ListScrollbar::new(cx.entity_id(), &self.scroll))
+                .size_full();
+            // Measure the list after layout and pick the columns that fit (one extra frame,
+            // only when the set of columns changes).
+            let weak = cx.entity().downgrade();
+            let text_xs = f32::from(t.metrics.text_xs);
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .child(Self::render_column_header(cols, &t))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .on_children_prepainted(move |bounds, window, cx| {
+                            let Some(list) = bounds.first() else { return };
+                            let fit = Columns::fit(f32::from(list.size.width), text_xs);
+                            if fit != cols {
+                                let weak = weak.clone();
+                                window.defer(cx, move |_, cx| {
+                                    let _ = weak.update(cx, |w, cx| {
+                                        if w.columns != fit {
+                                            w.columns = fit;
+                                            cx.notify();
+                                        }
+                                    });
+                                });
+                            }
+                        })
+                        .child(list),
+                )
+                .into_any_element()
+        };
         div()
             .id("sz-processes")
             .track_focus(&self.focus)
             .size_full()
             .flex()
             .flex_col()
-            .bg(c.background)
+            .min_w_0()
+            .min_h_0()
             .text_color(c.text)
             .font_family(t.fonts.ui.clone())
             .text_size(t.metrics.text_base)
@@ -751,44 +1003,27 @@ impl Render for ProcessesWidget {
                 div()
                     .flex()
                     .flex_none()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(12.))
-                    .py(px(8.))
-                    .border_b_1()
-                    .border_color(c.border)
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Processes"))
-                    .child(Label::faint(format!("{total} supervised")).small())
-                    .child(div().flex_1())
+                    .flex_col()
+                    .gap(px(GAP))
+                    .px(px(INSET))
+                    .pt(px(4.))
+                    .pb(px(GAP))
                     .child(
-                        IconButton::new("sz-refresh", icons::REFRESH)
-                            .variant(ButtonVariant::Ghost)
-                            .tooltip("Refresh from sub-zero")
-                            .on_click(cx.listener(|w, _, _, cx| {
-                                w.store.update(cx, |s, cx| s.refresh_subzero(cx)).detach();
-                            })),
-                    ),
+                        panel::context(summary, cx).child(
+                            IconButton::new("sz-refresh", icons::REFRESH)
+                                .variant(ButtonVariant::Ghost)
+                                .size(ButtonSize::Sm)
+                                .tooltip("Refresh from sub-zero")
+                                .on_click(cx.listener(|w, _, _, cx| {
+                                    w.store.update(cx, |s, cx| s.refresh_subzero(cx)).detach();
+                                })),
+                        ),
+                    )
+                    .child(div().flex_none().child(meter))
+                    .children(banner),
             )
-            .child(div().flex_none().child(meter))
-            .children(banner)
             .children(attention)
-            .child(div().h(px(8.)).flex_none())
-            .child(Self::render_column_header(&t))
-            .child(
-                div().flex_1().min_h_0().child(if total == 0 {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(6.))
-                        .p(px(24.))
-                        .child(Label::muted("No supervised processes."))
-                        .child(Label::faint("Everything Malachite starts shows up here until it ends.").small())
-                        .into_any_element()
-                } else {
-                    list.into_any_element()
-                }),
-            )
+            .child(body)
     }
 }
 
@@ -800,7 +1035,7 @@ impl Widget for ProcessesWidget {
             n => format!("Processes ({n} need you)").into(),
         }
     }
-    fn icon(&self, _cx: &App) -> Option<SharedString> { Some(icons::TOOL.into()) }
+    fn icon(&self, _cx: &App) -> Option<SharedString> { Some(icons::PROCESS_TREE.into()) }
     fn save_state(&self, _cx: &App) -> Value { json!({ "collapsed": self.collapsed.iter().collect::<Vec<_>>() }) }
     fn focus_handle(&self, _cx: &App) -> Option<FocusHandle> { Some(self.focus.clone()) }
 }
@@ -819,4 +1054,42 @@ pub fn agents_with_processes(state: &StoreState) -> Vec<AgentId> {
     v.sort();
     v.dedup();
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Columns;
+
+    #[test]
+    fn columns_drop_lifetime_first_and_cpu_last() {
+        // Before the first layout: everything.
+        assert_eq!(Columns::fit(0., 12.), Columns::ALL);
+        assert_eq!(Columns::fit(900., 12.), Columns::ALL);
+        assert_eq!(Columns::fit(620., 12.), Columns::ALL);
+        let c = Columns::fit(619., 12.);
+        assert!(!c.lifetime && c.state && c.mem && c.cpu);
+        let c = Columns::fit(539., 12.);
+        assert!(!c.lifetime && !c.state && c.mem && c.cpu);
+        let c = Columns::fit(455., 12.);
+        assert!(!c.lifetime && !c.state && !c.mem && c.cpu);
+        let c = Columns::fit(383., 12.);
+        assert!(!c.lifetime && !c.state && !c.mem && !c.cpu);
+        // Whatever is shown fits beside the minimum command width.
+        for w in [300., 400., 500., 600., 700.] {
+            let c = Columns::fit(w, 12.);
+            assert!(c.needed() <= w || !c.cpu, "{w}: {c:?}");
+        }
+    }
+
+    #[test]
+    fn columns_scale_with_text_size() {
+        assert_eq!(Columns::fit(700., 12.), Columns::ALL);
+        let c = Columns::fit(700., 15.);
+        assert!(!c.lifetime && c.cpu);
+        assert_eq!(c.scale, 1.25);
+        assert!(Columns::fit(760., 15.).lifetime);
+        // Smaller text never shrinks the columns below their base widths.
+        assert_eq!(Columns::fit(619., 10.).scale, 1.);
+        assert!(!Columns::fit(619., 10.).lifetime);
+    }
 }

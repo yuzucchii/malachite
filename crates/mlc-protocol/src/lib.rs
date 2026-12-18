@@ -17,13 +17,17 @@
 //!   agents), [`mention`] (`@name` parsing and delivery), [`routing`]
 //!   (`routing.toml`), [`schedule`] + [`cron`] (sub-zero schedules),
 //!   [`attachment`] (files on messages) and [`slash`] (composer commands).
+//! * GUI port: [`manage`] (posts, messages, clearing, editing / removing and
+//!   forking) and [`files`] (read-only project files for the explorer).
 //!
 //! Changing anything here is a cross-team change: keep it additive.
 
 pub mod attachment;
 pub mod cron;
+pub mod files;
 pub mod ids;
 pub mod lifecycle;
+pub mod manage;
 pub mod memory;
 pub mod mention;
 pub mod merge;
@@ -43,7 +47,9 @@ pub use model::*;
 pub use rpc::*;
 // Types named by `Request` / `Response` (the modules' functions stay qualified).
 pub use attachment::{Attachment, AttachmentId, AttachmentKind, AttachmentSource};
+pub use files::{FileContents, FileEntry};
 pub use lifecycle::{AgentRef, AgentStatusEntry, AgentSwitch, Lifecycle, SwitchOutcome};
+pub use manage::{AgentPatch, ForkResult};
 pub use mention::{MentionOutcome, MentionedBy, PostResult};
 pub use routing::RouteOutcome;
 

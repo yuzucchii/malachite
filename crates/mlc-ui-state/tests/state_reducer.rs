@@ -901,3 +901,167 @@ fn revisions_separate_metadata_from_message_content() {
     assert!(s.meta_revision > meta2);
     assert!(!s.set_error(Some("boom".into())));
 }
+
+// ───────────────────────── room and agent management ─────────────────────────
+
+fn post(c: &Category, forum: &Channel, title: &str) -> ForumThread {
+    ForumThread { id: ThreadId::new(), channel: forum.id, category: c.id, title: title.into(), tags: vec![], created_ms: 1, updated_ms: 1 }
+}
+
+fn question(c: &Category, a: &AgentInfo) -> PermissionRequest {
+    PermissionRequest {
+        id: PermissionId::new(),
+        agent: a.id,
+        category: c.id,
+        subject: PermissionSubject::Network { host: "example.com".into() },
+        reason: "r".into(),
+        signature: "curl".into(),
+        resolution: PermissionResolution::Pending,
+        created_ms: 1,
+    }
+}
+
+#[test]
+fn clearing_a_room_empties_it_and_drops_pages_in_flight() {
+    let Fixture { mut s, c, general, .. } = fixture();
+    let room = Room::channel(general.id);
+    let a = agent(c.id, room);
+    s.begin_history_load(room);
+    let page = vec![msg(c.id, room, Author::Human, 10, "hi"), msg(c.id, room, Author::Agent(a.id), 20, "hello")];
+    s.finish_history_load(room, page.clone(), 50);
+    s.apply(&Event::MessageCreated(msg(c.id, room, Author::Agent(a.id), 30, "more")));
+    assert_eq!((s.unread.get(&room), s.room_preview(room)), (Some(&1), Some("more")));
+    let (rev, meta, room_rev) = (s.revision, s.meta_revision, s.history(room).unwrap().revision);
+
+    s.apply(&Event::RoomCleared { category: c.id, room });
+    let h = s.history(room).unwrap();
+    assert!(h.messages.is_empty() && h.load == LoadState::Loaded && !h.has_more);
+    assert!(h.revision > room_rev && s.revision > rev && s.meta_revision > meta);
+    assert_eq!((s.unread.get(&room), s.room_preview(room)), (None, None));
+    assert_eq!(s.room_last_activity(room), Some(30), "the last activity stays");
+    // Clearing it again leaves the metadata alone.
+    let meta = s.meta_revision;
+    s.apply(&Event::RoomCleared { category: c.id, room });
+    assert_eq!(s.meta_revision, meta);
+
+    // New messages after the clear show up normally.
+    s.apply(&Event::MessageCreated(msg(c.id, room, Author::Human, 40, "again")));
+    assert_eq!(s.messages(room).len(), 1);
+    assert_eq!(s.room_preview(room), Some("again"));
+}
+
+#[test]
+fn removing_a_message_fixes_unread_preview_and_a_page_in_flight() {
+    let Fixture { mut s, c, general, forum } = fixture();
+    let room = Room::channel(general.id);
+    let a = agent(c.id, room);
+    let first = msg(c.id, room, Author::Human, 10, "hi");
+    let reply = msg(c.id, room, Author::Agent(a.id), 20, "hello");
+    s.begin_history_load(room);
+    s.finish_history_load(room, vec![first.clone()], 50);
+    s.apply(&Event::MessageCreated(reply.clone()));
+    assert_eq!((s.unread.get(&room), s.room_preview(room)), (Some(&1), Some("hello")));
+    let meta = s.meta_revision;
+    s.apply(&Event::MessageDeleted { id: reply.id, category: c.id, room });
+    assert_eq!(s.messages(room).iter().map(|m| m.id).collect::<Vec<_>>(), [first.id]);
+    assert_eq!(s.unread.get(&room), None, "the unread reply is gone");
+    assert_eq!(s.room_preview(room), Some("hi"), "the preview falls back to the previous message");
+    assert!(s.meta_revision > meta);
+    // Deleting an unknown message is a no-op.
+    let rev = s.revision;
+    s.apply(&Event::MessageDeleted { id: MessageId::new(), category: c.id, room });
+    assert_eq!(s.revision, rev);
+
+    // A deletion while the first page is in flight is replayed onto it.
+    let t = post(&c, &forum, "p");
+    let proom = Room::thread(forum.id, t.id);
+    s.set_threads(forum.id, vec![t.clone()]);
+    let page = vec![msg(c.id, proom, Author::Human, 10, "a"), msg(c.id, proom, Author::Human, 11, "b")];
+    s.begin_history_load(proom);
+    s.apply(&Event::MessageDeleted { id: page[1].id, category: c.id, room: proom });
+    s.finish_history_load(proom, page.clone(), 50);
+    assert_eq!(s.messages(proom).iter().map(|m| m.id).collect::<Vec<_>>(), [page[0].id]);
+}
+
+#[test]
+fn deleting_a_post_drops_it_and_its_agents_and_deselects() {
+    let Fixture { mut s, c, general, forum } = fixture();
+    let keep = post(&c, &forum, "keep");
+    let gone = post(&c, &forum, "gone");
+    s.set_threads(forum.id, vec![keep.clone(), gone.clone()]);
+    let room = Room::thread(forum.id, gone.id);
+    let a = agent(c.id, room);
+    let other = agent(c.id, Room::channel(general.id));
+    s.upsert_agent(a.clone());
+    s.upsert_agent(other.clone());
+    s.set_permissions(None, vec![question(&c, &a)]);
+    s.select_room(Some(room));
+    s.begin_history_load(room);
+    s.finish_history_load(room, vec![msg(c.id, room, Author::Human, 5, "x")], 50);
+    s.apply(&Event::ThreadDeleted { id: gone.id, forum: forum.id, category: c.id });
+    assert_eq!(s.threads_of(forum.id).iter().map(|t| t.id).collect::<Vec<_>>(), [keep.id]);
+    assert!(s.history(room).is_none() && s.room_preview(room).is_none());
+    assert_eq!(s.selected_room, None);
+    assert!(!s.agents.contains_key(&a.id) && s.agents.contains_key(&other.id));
+    assert!(s.permissions.is_empty());
+    // A second deletion is a no-op.
+    let meta = s.meta_revision;
+    s.apply(&Event::ThreadDeleted { id: gone.id, forum: forum.id, category: c.id });
+    assert_eq!(s.meta_revision, meta);
+}
+
+#[test]
+fn a_removed_agent_keeps_its_name_and_drops_its_questions() {
+    let Fixture { mut s, c, general, .. } = fixture();
+    let room = Room::channel(general.id);
+    let mut a = agent(c.id, room);
+    a.spec.name = "Atlas".into();
+    s.upsert_agent(a.clone());
+    s.set_permissions(None, vec![question(&c, &a)]);
+    s.update_prefs(|p| {
+        p.fast_agents.insert(a.id);
+    });
+    s.apply(&Event::AgentRemoved { id: a.id, category: c.id });
+    assert!(!s.agents.contains_key(&a.id));
+    assert!(s.permissions.is_empty());
+    assert_eq!(s.author_name(Author::Agent(a.id)), "Atlas");
+    assert_eq!(s.former_author(a.id), Some("Atlas"));
+    assert!(!s.prefs.fast_agents.contains(&a.id), "per-agent preferences are forgotten");
+    let meta = s.meta_revision;
+    s.apply(&Event::AgentRemoved { id: a.id, category: c.id });
+    assert_eq!(s.meta_revision, meta, "a repeated removal changes nothing");
+    // Deleting the project forgets the names of its former agents.
+    s.apply(&Event::CategoryDeleted { id: c.id });
+    assert_eq!(s.former_author(a.id), None);
+}
+
+#[test]
+fn a_moved_channel_survives_a_late_deletion_from_its_old_project() {
+    let Fixture { mut s, c, general, .. } = fixture();
+    let other = cat("q", 1);
+    s.upsert_category(other.clone());
+    let mut moved = general.clone();
+    moved.category = other.id;
+    s.apply(&Event::ChannelUpserted(moved.clone()));
+    assert_eq!(s.category_of_room(Room::channel(general.id)), Some(other.id));
+    assert!(s.channels_of(c.id).iter().all(|ch| ch.id != general.id));
+    s.apply(&Event::ChannelDeleted { id: general.id, category: c.id });
+    assert_eq!(s.channel(general.id).map(|ch| ch.category), Some(other.id), "the stale deletion is ignored");
+    s.apply(&Event::ChannelDeleted { id: general.id, category: other.id });
+    assert!(s.channel(general.id).is_none());
+}
+
+#[test]
+fn management_requests_map_to_capabilities() {
+    let room = Room::channel(ChannelId::new());
+    assert_eq!(ManageAction::of(&Request::ClearRoom { room }), Some(ManageAction::ClearRoom));
+    assert_eq!(
+        ManageAction::of(&Request::ForkRoom { room, through: None, into: None, agents: true, only_agent: None }),
+        Some(ManageAction::ForkRoom)
+    );
+    assert_eq!(ManageAction::of(&Request::ListCategories), None);
+    assert!(StoreState::new().can(ManageAction::ForkRoom));
+    assert!(is_unsupported("BadRequest: not available yet in this mlcd"));
+    assert!(is_unsupported("unsupported request `fork_room`"));
+    assert!(!is_unsupported("NotFound: room"));
+}

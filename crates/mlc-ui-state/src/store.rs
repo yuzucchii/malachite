@@ -6,8 +6,10 @@
 //! the source and return `Task<Result<T, String>>`; successful results are
 //! also applied to the state immediately (events that follow are idempotent).
 
+use crate::menu::Surface;
+use crate::prefs::{FAVORITE_MODELS_SETTING, ModelAccount, PREFERRED_PROVIDER_SETTING};
 use crate::source::{ConnectionState, DataSource, SourceEvent};
-use crate::state::{Followup, HISTORY_PAGE, REFRESH_PAGE, StoreState, SubzeroLink};
+use crate::state::{Followup, HISTORY_PAGE, ManageAction, REFRESH_PAGE, StoreState, SubzeroLink};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, Task};
@@ -76,6 +78,8 @@ pub enum StoreEvent {
     Connection(ConnectionState),
     /// An action or fetch failed (suitable for a toast).
     Error(String),
+    /// The delivery queue changed ([`AppStore::queue_revision`] moved).
+    QueueChanged,
 }
 
 /// Global handle to the app's store (set by [`AppStore::init`]).
@@ -87,6 +91,8 @@ impl Global for GlobalAppStore {}
 pub struct AppStore {
     pub(crate) source: Arc<dyn DataSource>,
     pub(crate) state: StoreState,
+    /// Session-only delivery queue (`queue.rs`).
+    pub(crate) outbox: crate::queue::DeliveryQueue,
     interest: Rc<InterestTable>,
     _events: Task<()>,
     _releases: Task<()>,
@@ -99,7 +105,7 @@ impl Deref for AppStore {
     fn deref(&self) -> &StoreState { &self.state }
 }
 
-fn unexpected(r: Response) -> String { format!("unexpected response: {r:?}") }
+pub(crate) fn unexpected(r: Response) -> String { format!("unexpected response: {r:?}") }
 
 fn sz_unexpected(r: SzResponse) -> String { format!("unexpected sub-zero response: {r:?}") }
 
@@ -195,7 +201,7 @@ impl AppStore {
         // triggers the initial fetch.
         let state = StoreState::default();
         let interest = Rc::new(InterestTable { counts: RefCell::default(), released });
-        AppStore { source, state, interest, _events: events, _releases: releases }
+        AppStore { source, state, outbox: Default::default(), interest, _events: events, _releases: releases }
     }
 
     /// Read access to the plain state (also available through `Deref`).
@@ -210,27 +216,34 @@ impl AppStore {
 
     fn handle_source_events(&mut self, batch: Vec<SourceEvent>, cx: &mut Context<Self>) {
         let before = self.state.revision;
+        let queue_before = self.outbox.revision();
+        let selected = self.state.selected_room;
         let mut refetch = false;
         let mut refetch_subzero = false;
+        let mut connected = false;
         let mut refresh: Vec<(Room, MessageId)> = Vec::new();
         for ev in batch {
             match ev {
                 SourceEvent::Connection(state) => {
                     if self.state.set_connection(state.clone()) {
                         refetch = true;
+                        connected = true;
                     }
                     cx.emit(StoreEvent::Connection(state));
                 }
-                SourceEvent::Event(ev) => match self.state.apply(&ev) {
-                    Followup::None => {}
-                    Followup::RefetchAll => refetch = true,
-                    Followup::RefetchSubzero => refetch_subzero = true,
-                    Followup::RefetchMessage { room, id } => {
-                        if !refresh.contains(&(room, id)) {
-                            refresh.push((room, id));
+                SourceEvent::Event(ev) => {
+                    match self.state.apply(&ev) {
+                        Followup::None => {}
+                        Followup::RefetchAll => refetch = true,
+                        Followup::RefetchSubzero => refetch_subzero = true,
+                        Followup::RefetchMessage { room, id } => {
+                            if !refresh.contains(&(room, id)) {
+                                refresh.push((room, id));
+                            }
                         }
                     }
-                },
+                    self.queue_observe(&ev, cx);
+                }
             }
         }
         if refetch {
@@ -238,9 +251,20 @@ impl AppStore {
         } else if refetch_subzero {
             self.refresh_subzero(cx).detach();
         }
+        // A new connection (the batch may also have lost it again: then the
+        // next one probes).
+        if connected && self.state.connection.is_connected() {
+            self.probe_capabilities(cx);
+        }
         for (room, id) in refresh {
             self.refetch_message(room, id, cx);
         }
+        // The selected room was deleted (post, channel, project).
+        if selected.is_some() && self.state.selected_room.is_none() {
+            cx.emit(StoreEvent::SelectionChanged(None));
+        }
+        // Agents became free, permissions were answered, …: queued work may go.
+        self.settle_queue(queue_before, cx);
         // Only notify on real change: views memoize on it.
         if self.state.revision != before {
             cx.notify();
@@ -269,6 +293,7 @@ impl AppStore {
         map: impl FnOnce(Response) -> Result<T, String> + 'static,
         on_ok: impl FnOnce(&mut Self, &T, &mut Context<Self>) + 'static,
     ) -> Task<Result<T, String>> {
+        let action = ManageAction::of(&req);
         let fut = self.source.call(req);
         cx.spawn(async move |this, cx| {
             let res = fut.await.and_then(map);
@@ -281,8 +306,33 @@ impl AppStore {
                         cx.notify();
                     }
                 }
-                Err(e) => store.report_error(e.clone(), cx),
+                Err(e) => {
+                    if let Some(action) = action.filter(|_| is_unsupported(e)) {
+                        store.state.mark_unsupported(action);
+                    }
+                    store.report_error(e.clone(), cx)
+                }
             });
+            res
+        })
+    }
+
+    /// Like [`Self::request`] for answers shown inline (file explorer): errors
+    /// are only returned (an unsupported request still turns [`StoreState::can`] off).
+    fn quiet_request<T: 'static>(&self, req: Request, cx: &mut Context<Self>, map: impl FnOnce(Response) -> Result<T, String> + 'static) -> Task<Result<T, String>> {
+        let action = ManageAction::of(&req);
+        let fut = self.source.call(req);
+        cx.spawn(async move |this, cx| {
+            let res = fut.await.and_then(map);
+            if let (Err(e), Some(action)) = (&res, action)
+                && is_unsupported(e)
+            {
+                let _ = this.update(cx, |store, cx| {
+                    if store.state.mark_unsupported(action) {
+                        cx.notify();
+                    }
+                });
+            }
             res
         })
     }
@@ -290,6 +340,28 @@ impl AppStore {
     /// Escape hatch: send any request; errors are reported like other actions.
     pub fn call(&self, req: Request, cx: &mut Context<Self>) -> Task<Result<Response, String>> {
         self.request(req, cx, Ok, |_, _, _| {})
+    }
+
+    /// Learn on connect whether the source knows the management requests, so
+    /// menus hide Fork / Clear / Browse files / Rename before a first attempt
+    /// fails. Sends [`capability_probe`] once; if the answer shows an mlcd that
+    /// predates the request ([`predates_management`]), every [`ManageAction`]
+    /// turns unsupported (one revision bump, one notify). Any other answer
+    /// changes nothing, and until it comes the actions stay supported. An
+    /// answer that arrives after a newer connection started is ignored. Never
+    /// reported as an error.
+    fn probe_capabilities(&self, cx: &mut Context<Self>) {
+        let epoch = self.state.connection_epoch();
+        let answer = self.source.call(capability_probe());
+        cx.spawn(async move |this, cx| {
+            let old = matches!(answer.await, Err(e) if predates_management(&e));
+            let _ = this.update(cx, |store, cx| {
+                if old && store.state.connection_epoch() == epoch && store.state.mark_all_unsupported() {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     // ───────────────────────────── (re)fetching ─────────────────────────────
@@ -346,13 +418,20 @@ impl AppStore {
                 let f = src.call(Request::PendingMerges { category: id });
                 async move { (id, f.await) }
             });
-            let (agents, perms, auth, models, merges) = futures::join!(
+            let (agents, perms, auth, models, merges, provider_pref, favorites_pref) = futures::join!(
                 src.call(Request::ListAgents { category: None }),
                 src.call(Request::ListPermissions { category: None }),
                 src.call(Request::AuthStatus),
                 src.call(Request::ListModels { provider: None }),
                 futures::future::join_all(merge_futs),
+                src.call(Request::GetSetting { key: PREFERRED_PROVIDER_SETTING.into() }),
+                src.call(Request::GetSetting { key: FAVORITE_MODELS_SETTING.into() }),
             );
+            let setting = |r: Result<Response, String>| match r {
+                Ok(Response::Setting(v)) => v,
+                _ => None,
+            };
+            let (provider_pref, favorites_pref) = (setting(provider_pref), setting(favorites_pref));
             let _ = this.update(cx, |s, cx| {
                 s.state.set_categories(cats);
                 for (cat, list) in chans {
@@ -378,6 +457,7 @@ impl AppStore {
                         s.state.set_merges(cat, v);
                     }
                 }
+                s.state.update_prefs(|p| p.load_settings(provider_pref, favorites_pref));
                 // Drop selection of rooms that vanished.
                 if let Some(r) = s.state.selected_room {
                     let exists = s.state.channel(r.channel).is_some() && r.thread.is_none_or(|t| s.state.thread(r.channel, t).is_some());
@@ -389,12 +469,15 @@ impl AppStore {
                 let mut to_load = rooms;
                 to_load.extend(s.state.selected_room);
                 for r in to_load {
-                    if s.state.channel(r.channel).is_some() && s.is_room_kept(r) {
+                    let exists = s.state.channel(r.channel).is_some() && r.thread.is_none_or(|t| s.state.thread(r.channel, t).is_some());
+                    if exists && s.is_room_kept(r) {
                         s.ensure_history(r, cx);
                     } else {
                         s.state.evict_room(r);
                     }
                 }
+                // Events may have been missed: check the queue's delivered steps.
+                s.queue_resync(cx);
                 cx.notify();
             });
         })
@@ -559,6 +642,10 @@ impl AppStore {
         cx.spawn(async move |this, cx| {
             let res = fut.await.and_then(expect!(Response::Messages(m) => m));
             this.update(cx, |s, cx| {
+                if s.state.history(room).is_none_or(|h| !h.loading_older) {
+                    // Cleared, evicted or reloaded meanwhile: the page is outdated.
+                    return Ok(0);
+                }
                 let out = match res {
                     Ok(page) => Ok(s.state.finish_load_older(room, page, HISTORY_PAGE)),
                     Err(e) => {
@@ -628,6 +715,7 @@ impl AppStore {
             if had_selection && s.state.selected_room.is_none() {
                 cx.emit(StoreEvent::SelectionChanged(None));
             }
+            s.queue_prune(cx);
         })
     }
 
@@ -671,6 +759,7 @@ impl AppStore {
             if had_selection && s.state.selected_room.is_none() {
                 cx.emit(StoreEvent::SelectionChanged(None));
             }
+            s.queue_prune(cx);
         })
     }
 
@@ -727,6 +816,252 @@ impl AppStore {
     /// Refetch agents (all categories).
     pub fn load_agents(&mut self, cx: &mut Context<Self>) -> Task<Result<Vec<AgentInfo>, String>> {
         self.request(Request::ListAgents { category: None }, cx, expect!(Response::Agents(a) => a), |s, a, _| s.state.set_agents(None, a.clone()))
+    }
+
+    // ───────────────────────────── room & agent management ─────────────────────────────
+
+    /// Rename what `target` names: a project, a channel or forum, a forum
+    /// post or an agent. Other surfaces can't be renamed.
+    pub fn rename(&mut self, target: &Surface, name: String, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        match target {
+            Surface::Project(id) => self.rename_category(*id, name, cx),
+            Surface::Forum(id) | Surface::Room(Room { channel: id, thread: None }) => self.rename_channel(*id, name, cx),
+            Surface::Room(Room { thread: Some(t), .. }) => {
+                let t = self.rename_thread(*t, name, cx);
+                cx.spawn(async move |_, _| t.await.map(|_| ()))
+            }
+            Surface::Agent(id) => {
+                let t = self.rename_agent(*id, name, cx);
+                cx.spawn(async move |_, _| t.await.map(|_| ()))
+            }
+            other => Task::ready(Err(format!("can't rename {}", surface_noun(other)))),
+        }
+    }
+
+    /// Delete what `target` names: a project, a channel or forum, a forum
+    /// post, an agent or a message. Other surfaces can't be removed.
+    pub fn remove(&mut self, target: &Surface, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        match target {
+            Surface::Project(id) => self.delete_category(*id, cx),
+            Surface::Forum(id) | Surface::Room(Room { channel: id, thread: None }) => self.delete_channel(*id, cx),
+            Surface::Room(Room { thread: Some(t), .. }) => self.delete_thread(*t, cx),
+            Surface::Agent(id) => self.remove_agent(*id, cx),
+            Surface::Message(room, id) => self.delete_message(*room, *id, cx),
+            other => Task::ready(Err(format!("can't remove {}", surface_noun(other)))),
+        }
+    }
+
+    /// Whether [`Self::rename`] applies to `target` (and the source implements it).
+    pub fn can_rename(&self, target: &Surface) -> bool {
+        match target {
+            Surface::Project(_) | Surface::Forum(_) | Surface::Room(Room { thread: None, .. }) => true,
+            Surface::Room(Room { thread: Some(_), .. }) => self.state.can(ManageAction::RenameThread),
+            Surface::Agent(id) => self.state.can(ManageAction::UpdateAgent) && self.state.agents.get(id).is_none_or(|a| !is_builtin(a)),
+            _ => false,
+        }
+    }
+
+    /// Whether [`Self::remove`] applies to `target` (and the source implements it).
+    pub fn can_remove(&self, target: &Surface) -> bool {
+        match target {
+            Surface::Project(_) | Surface::Forum(_) | Surface::Room(Room { thread: None, .. }) => true,
+            Surface::Room(Room { thread: Some(_), .. }) => self.state.can(ManageAction::DeleteThread),
+            Surface::Agent(id) => self.state.can(ManageAction::RemoveAgent) && self.state.agents.get(id).is_none_or(|a| !is_builtin(a)),
+            Surface::Message(..) => self.state.can(ManageAction::DeleteMessage),
+            _ => false,
+        }
+    }
+
+    /// Rename a forum post.
+    pub fn rename_thread(&mut self, id: ThreadId, title: String, cx: &mut Context<Self>) -> Task<Result<ForumThread, String>> {
+        self.request(Request::RenameThread { id, title }, cx, expect!(Response::Thread(t) => t), |s, t, _| s.state.upsert_thread(t.clone()))
+    }
+
+    /// Delete a forum post with its messages and agents; it is deselected
+    /// (`StoreEvent::SelectionChanged(None)`) when it was selected.
+    pub fn delete_thread(&mut self, id: ThreadId, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        let forum = self.state.threads.iter().find_map(|(forum, list)| list.iter().any(|t| t.id == id).then_some(*forum));
+        self.request(Request::DeleteThread { id }, cx, expect!(Response::Ok => ()), move |s, _, cx| {
+            if let Some(forum) = forum
+                && s.state.remove_post(Room::thread(forum, id))
+            {
+                cx.emit(StoreEvent::SelectionChanged(None));
+            }
+            s.queue_prune(cx);
+        })
+    }
+
+    /// Delete one message of `room` (a streaming reply is cancelled first).
+    pub fn delete_message(&mut self, room: Room, id: MessageId, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        self.request(Request::DeleteMessage { id }, cx, expect!(Response::Ok => ()), move |s, _, cx| {
+            s.state.remove_message(room, id);
+            let category = s.state.category_of_room(room).unwrap_or_else(CategoryId::nil);
+            s.queue_follow(&Event::MessageDeleted { id, category, room }, cx);
+        })
+    }
+
+    /// Delete every message of `room`; its agents start over from an empty conversation.
+    pub fn clear_room(&mut self, room: Room, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        self.request(Request::ClearRoom { room }, cx, expect!(Response::Ok => ()), move |s, _, cx| {
+            s.state.clear_room(room);
+            let category = s.state.category_of_room(room).unwrap_or_else(CategoryId::nil);
+            s.queue_follow(&Event::RoomCleared { category, room }, cx);
+        })
+    }
+
+    /// Change an agent's name, provider, model or reasoning effort (refused while it is busy).
+    pub fn update_agent(&mut self, id: AgentId, patch: AgentPatch, cx: &mut Context<Self>) -> Task<Result<AgentInfo, String>> {
+        self.request(Request::UpdateAgent { id, patch }, cx, expect!(Response::Agent(a) => a), |s, a, _| s.state.upsert_agent(a.clone()))
+    }
+
+    /// Rename an agent (`@chordinator` can't be renamed).
+    pub fn rename_agent(&mut self, id: AgentId, name: String, cx: &mut Context<Self>) -> Task<Result<AgentInfo, String>> {
+        self.update_agent(id, AgentPatch { name: Some(name), ..Default::default() }, cx)
+    }
+
+    /// Switch an agent's model: provider, model and reasoning effort (`None` clears it).
+    pub fn configure_agent(
+        &mut self,
+        id: AgentId,
+        provider: ProviderId,
+        model: String,
+        reasoning_effort: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<AgentInfo, String>> {
+        self.update_agent(id, AgentPatch { name: None, provider: Some(provider), model: Some(model), reasoning_effort: Some(reasoning_effort) }, cx)
+    }
+
+    /// Remove an agent (stopped, record and working copy deleted; its branch
+    /// and messages stay, see [`StoreState::author_name`]).
+    pub fn remove_agent(&mut self, id: AgentId, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        let category = self.state.agents.get(&id).map(|a| a.category).unwrap_or_else(CategoryId::nil);
+        self.request(Request::RemoveAgent { id }, cx, expect!(Response::Ok => ()), move |s, _, cx| {
+            let ev = Event::AgentRemoved { id, category };
+            s.state.apply(&ev);
+            s.queue_follow(&ev, cx);
+        })
+    }
+
+    /// Copy the conversation of `room` (up to and including `through`) into
+    /// `into` or a new sibling room, with copies of its agents when `agents`
+    /// (only `only_agent` when given). The new room is selected.
+    pub fn fork_room(
+        &mut self,
+        room: Room,
+        through: Option<MessageId>,
+        into: Option<Room>,
+        agents: bool,
+        only_agent: Option<AgentId>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<ForkResult, String>> {
+        let category = self.state.category_of_room(into.unwrap_or(room));
+        self.request(Request::ForkRoom { room, through, into, agents, only_agent }, cx, expect!(Response::Forked(f) => f), move |s, f, cx| {
+            let r = f.room;
+            let known = s.state.channel(r.channel).is_some() && r.thread.is_none_or(|t| s.state.thread(r.channel, t).is_some());
+            let unknown_agent = f.agents.iter().any(|(_, copy)| !s.state.agents.contains_key(copy));
+            if !known && let Some(category) = s.state.category_of_room(r).or(category) {
+                // The answer raced ahead of the Channel/Thread events: fetch them.
+                s.refresh_category(category, cx).detach();
+            }
+            if unknown_agent {
+                s.load_agents(cx).detach();
+            }
+            s.select_room(Some(r), cx);
+        })
+    }
+
+    // ───────────────────────────── project files (read-only) ─────────────────────────────
+
+    /// Every file of the project on `branch` (`None` = main), sorted by path.
+    /// Errors are returned, not raised as the store's error.
+    pub fn list_files(&mut self, category: CategoryId, branch: Option<String>, cx: &mut Context<Self>) -> Task<Result<Vec<FileEntry>, String>> {
+        self.quiet_request(Request::ListFiles { category, branch }, cx, expect!(Response::Files(f) => f))
+    }
+
+    /// One project file (text capped at `max_bytes`, default 1 MiB; binary
+    /// files have no text). Errors are returned, not raised.
+    pub fn read_file(
+        &mut self,
+        category: CategoryId,
+        path: String,
+        branch: Option<String>,
+        max_bytes: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<FileContents, String>> {
+        self.quiet_request(Request::ReadFile { category, path, branch, max_bytes }, cx, expect!(Response::FileContents(f) => f))
+    }
+
+    /// Symbols defined in one file, in source order. Errors are returned, not raised.
+    pub fn outline(&mut self, category: CategoryId, path: String, cx: &mut Context<Self>) -> Task<Result<Vec<SymbolHit>, String>> {
+        self.quiet_request(Request::Outline { category, path }, cx, expect!(Response::Symbols(s) => s))
+    }
+
+    // ───────────────────────────── UI preferences ─────────────────────────────
+
+    /// Provider preselected when spawning (persisted).
+    pub fn set_preferred_provider(&mut self, provider: Option<ProviderId>, cx: &mut Context<Self>) {
+        if self.state.update_prefs(|p| p.preferred_provider = provider.clone()) {
+            self.persist_setting(PREFERRED_PROVIDER_SETTING, serde_json::to_value(&provider).unwrap_or_default(), cx);
+            cx.notify();
+        }
+    }
+
+    /// Replace the account list; assignments to accounts that are gone are dropped.
+    pub fn set_model_accounts(&mut self, accounts: Vec<ModelAccount>, cx: &mut Context<Self>) {
+        if self.state.update_prefs(|p| p.set_model_accounts(accounts)) {
+            cx.notify();
+        }
+    }
+
+    /// Run `agent` on account `account` (`None`: the provider's first account).
+    pub fn assign_account(&mut self, agent: AgentId, account: Option<usize>, cx: &mut Context<Self>) {
+        let changed = self.state.update_prefs(|p| match account {
+            Some(id) => {
+                p.agent_accounts.insert(agent, id);
+            }
+            None => {
+                p.agent_accounts.remove(&agent);
+            }
+        });
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Mark `agent` as "fast" (model picker) or not.
+    pub fn set_fast(&mut self, agent: AgentId, fast: bool, cx: &mut Context<Self>) {
+        let changed = self.state.update_prefs(|p| {
+            if fast {
+                p.fast_agents.insert(agent);
+            } else {
+                p.fast_agents.remove(&agent);
+            }
+        });
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Add `model` to the favorites or remove it (persisted). Returns whether it is a favorite now.
+    pub fn toggle_favorite_model(&mut self, model: &str, cx: &mut Context<Self>) -> bool {
+        let mut now = false;
+        self.state.update_prefs(|p| now = p.toggle_favorite(model));
+        self.persist_setting(FAVORITE_MODELS_SETTING, serde_json::json!(self.state.prefs.favorite_models), cx);
+        cx.notify();
+        now
+    }
+
+    /// Store a preference setting in the background (failures are logged:
+    /// the preference still applies to this session).
+    fn persist_setting(&self, key: &str, value: serde_json::Value, cx: &mut Context<Self>) {
+        let fut = self.source.call(Request::SetSetting { key: key.to_string(), value });
+        let key = key.to_string();
+        cx.background_spawn(async move {
+            if let Err(e) = fut.await {
+                tracing::warn!("mlc-ui-state: saving setting {key}: {e}");
+            }
+        })
+        .detach();
     }
 
     // ───────────────────────────── permissions ─────────────────────────────
@@ -1086,6 +1421,40 @@ pub fn is_not_found(error: &str) -> bool {
     error.starts_with("NotFound:")
 }
 
+/// The source does not implement the request: a daemon stub ("not available
+/// yet") or an mlcd older than the client ("unsupported request").
+pub fn is_unsupported(error: &str) -> bool { error.contains("not available yet") || error.contains("unsupported request") }
+
+/// The request [`AppStore::probe_capabilities`] sends: list the files of a
+/// project that cannot exist (the nil id is never generated). Read-only: a
+/// current mlcd or the mock answers `NotFound` and does nothing else.
+fn capability_probe() -> Request { Request::ListFiles { category: CategoryId::nil(), branch: None } }
+
+/// The answer to [`capability_probe`] comes from an mlcd without the
+/// management requests: it could not even decode the request (mlcd's own
+/// "unsupported request (…); this mlcd … is older than the client"). The ten
+/// requests came together, so that speaks for all of them. Any other
+/// "unsupported" answer speaks only for its own request and is handled when a
+/// real request gets it.
+fn predates_management(error: &str) -> bool { is_unsupported(error) && error.contains("older than the client") }
+
+/// The built-in coordinator (can't be renamed or removed).
+pub(crate) fn is_builtin(agent: &AgentInfo) -> bool { mlc_protocol::mention::handle(&agent.spec.name) == mlc_protocol::lifecycle::CHORDINATOR }
+
+/// "this project", "this message", … for error texts.
+pub(crate) fn surface_noun(target: &Surface) -> &'static str {
+    match target {
+        Surface::Project(_) => "this project",
+        Surface::Room(_) | Surface::Forum(_) => "this room",
+        Surface::Agent(_) => "this agent",
+        Surface::Message(..) => "this message",
+        Surface::Symbol(..) => "a symbol",
+        Surface::Change(_) => "a change",
+        Surface::Code(..) | Surface::Editor => "code",
+        Surface::Workspace | Surface::Create | Surface::Tab | Surface::Layout | Surface::Providers => "this",
+    }
+}
+
 #[cfg(test)]
 mod not_found_tests {
     use super::is_not_found;
@@ -1096,5 +1465,28 @@ mod not_found_tests {
         assert!(is_not_found(&RpcError::new(ErrorCode::NotFound, "changeset abc").to_string()));
         assert!(!is_not_found(&RpcError::new(ErrorCode::Internal, "NotFound: nope").to_string()));
         assert!(!is_not_found("connection to mlcd lost"));
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::{capability_probe, predates_management};
+    use crate::state::ManageAction;
+    use mlc_protocol::RpcError;
+
+    #[test]
+    fn only_an_mlcd_that_cannot_decode_the_probe_predates_management() {
+        // mlc-daemon/src/server.rs, for a request variant it does not know.
+        let older = RpcError::bad_request("unsupported request (unknown variant `list_files`); this mlcd 0.1.0 is older than the client");
+        assert!(predates_management(&older.to_string()));
+        for other in ["BadRequest: unsupported request", "BadRequest: not available yet in this mlcd", "NotFound: category not found", "connection to mlcd lost"] {
+            assert!(!predates_management(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn the_probe_is_a_management_request() {
+        assert_eq!(ManageAction::of(&capability_probe()), Some(ManageAction::ListFiles));
+        assert_eq!(ManageAction::ALL.iter().collect::<std::collections::HashSet<_>>().len(), ManageAction::ALL.len());
     }
 }

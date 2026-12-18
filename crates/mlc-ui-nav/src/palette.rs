@@ -1,238 +1,558 @@
-//! `CommandPalette`: cmd-k fuzzy jump to any room / agent, plus create
-//! commands. Shown as an overlay by [`crate::toggle_palette`] or docked as the
-//! `palette` widget.
+//! Search rooms, agents and workspace commands from a single ⌘K overlay
+//! (Ctrl+K off macOS), or from the docked `"palette"` widget.
 
+#[path = "list_nav.rs"]
+pub(crate) mod list_nav;
+
+use self::list_nav::{filter_button, glyph, open_room, search};
 use crate::overlay::{close_palette, open_dialog};
 use crate::palette_model::*;
 use crate::{SelectNext, SelectPrev};
+use crate::keys;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, ScrollHandle, SharedString, Subscription, Window, div, px,
+    Action, AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Global, ScrollStrategy, SharedString,
+    Subscription, UniformListScrollHandle, Window, div, px, uniform_list,
 };
-use mlc_ui_kit::{Badge, HighlightedLabel, InputEvent, Kbd, ListRow, Modal, TextInput, icons};
+use mlc_ui_kit::{Badge, HighlightedLabel, InputEvent, Kbd, ListRow, Modal, TextInput, Tooltip, icons, panel};
 use mlc_ui_state::AppStore;
 use mlc_ui_theme::ActiveTheme;
-use mlc_ui_workspace::Widget;
+use mlc_ui_workspace::{Widget, WidgetRegistry};
+use std::cell::OnceCell;
 
-/// Key context of the palette (up/down/ctrl-n/ctrl-p move the selection).
 pub const PALETTE_CONTEXT: &str = "MlcPalette";
+
+/// Panel kinds the app opens without a `WidgetRegistry` factory (e.g.
+/// `"terminal"`). The palette offers a panel command only when its kind is
+/// registered or listed here; the app handles the resulting
+/// [`crate::OpenPanel`].
+#[derive(Clone, Debug, Default)]
+pub struct ExternalPanels(pub Vec<SharedString>);
+
+impl Global for ExternalPanels {}
+
+/// Actions the app binds to open panel kinds, e.g.
+/// `PanelShortcuts(vec![("terminal".into(), Box::new(ToggleTerminal))])`.
+/// A panel command shows its action's live key binding as a shortcut chip
+/// (in the platform notation of [`mlc_ui_theme::keys::label`]); kinds
+/// without a bound action show none, so the palette never advertises a dead
+/// shortcut.
+#[derive(Default)]
+pub struct PanelShortcuts(pub Vec<(SharedString, Box<dyn Action>)>);
+
+impl Global for PanelShortcuts {}
+
+impl PanelShortcuts {
+    /// The label of the binding that opens `kind` (the last one added wins,
+    /// as in gpui's own display), if its action is bound.
+    pub fn label(&self, kind: &str, cx: &App) -> Option<String> {
+        let (_, action) = self.0.iter().find(|(k, _)| k.as_ref() == kind)?;
+        let os = cx.platform_info().os;
+        let keymap = cx.key_bindings();
+        let keymap = keymap.borrow();
+        let binding = keymap.bindings_for_action(action.as_ref()).last()?;
+        let spec = binding.keystrokes().iter().map(|k| k.unparse(os)).collect::<Vec<_>>().join(" ");
+        (!spec.is_empty()).then(|| keys::label(&spec))
+    }
+}
+
+/// The catalog with the app's panel shortcuts filled in (see [`PanelShortcuts`]).
+fn catalog(state: &mlc_ui_state::StoreState, cx: &App) -> Vec<PaletteItem> {
+    let mut items = palette_items(state);
+    if let Some(shortcuts) = cx.try_global::<PanelShortcuts>() {
+        for item in &mut items {
+            if let PaletteAction::Panel(kind) = item.action
+                && let Some(label) = shortcuts.label(kind, cx)
+            {
+                item.detail = label;
+            }
+        }
+    }
+    items
+}
+
+/// Whether the palette should offer `item` (panel commands need a handler).
+fn available(item: &PaletteItem, cx: &App) -> bool {
+    match item.action {
+        PaletteAction::Panel(kind) => {
+            cx.try_global::<WidgetRegistry>().is_some_and(|r| r.contains(kind))
+                || cx.try_global::<ExternalPanels>().is_some_and(|e| e.0.iter().any(|k| k.as_ref() == kind))
+        }
+        _ => true,
+    }
+}
+
+const RESULT_GAP: f32 = 6.;
+
+const SCOPES: [(&str, &str); 5] = [
+    ("", "All"),
+    ("#", "Rooms"),
+    ("@", "Agents"),
+    (">", "Commands"),
+    ("!", "Needs you"),
+];
+
+fn split_scope(query: &str) -> (&str, &str) {
+    let q = query.trim();
+    for (prefix, _) in &SCOPES[1..] {
+        if let Some(rest) = q.strip_prefix(*prefix) {
+            return (prefix, rest.trim_start());
+        }
+    }
+    ("", q)
+}
+
+fn in_scope(prefix: &str, item: &PaletteItem) -> bool {
+    match prefix {
+        "#" => item.group == PaletteGroup::Room,
+        "@" => item.group == PaletteGroup::Agent,
+        ">" => item.group == PaletteGroup::Command,
+        "!" => item.attention,
+        _ => true,
+    }
+}
 
 pub struct CommandPalette {
     store: Entity<AppStore>,
     input: Entity<TextInput>,
-    /// Index into the current ranked results.
     selected: usize,
+    /// Docked widget (stays open after a jump) vs overlay (closes).
     embedded: bool,
-    scroll: ScrollHandle,
-    /// Child index (in the scrolled list) of each result row, headers included.
-    child_index: Vec<usize>,
+    scroll: UniformListScrollHandle,
+    // Keep the catalog through query edits, and both caches through cursor movement.
+    catalog: OnceCell<Vec<PaletteItem>>,
+    ranking: OnceCell<Vec<Ranked>>,
     _subs: Vec<Subscription>,
 }
 
 impl Focusable for CommandPalette {
-    fn focus_handle(&self, cx: &App) -> FocusHandle { self.input.focus_handle(cx) }
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.input.focus_handle(cx)
+    }
 }
 
 impl CommandPalette {
     /// `embedded`: docked widget (stays open after a jump) vs overlay (closes).
     pub fn new(embedded: bool, cx: &mut Context<Self>) -> Self {
         let store = AppStore::global(cx);
-        let input = cx.new(|cx| TextInput::single_line(cx).placeholder("Jump to a channel, post or agent…").bordered(embedded));
+        let input = cx.new(|cx| {
+            TextInput::single_line(cx)
+                .field("Search workspace")
+                .placeholder("Search workspace…")
+                .bordered(false)
+        });
         let subs = vec![
             cx.subscribe(&input, |this, _, ev: &InputEvent, cx| match ev {
                 InputEvent::Changed => {
-                    this.selected = 0;
-                    this.scroll.scroll_to_item(0);
+                    this.invalidate_query();
                     cx.notify();
                 }
                 InputEvent::Submit(_) => this.confirm_selected(cx),
             }),
-            crate::observe_meta(&store, cx),
+            // The catalog reads navigation metadata only: skip message deltas.
+            crate::observe_meta_with(&store, cx, |this, cx| {
+                this.catalog.take();
+                this.ranking.take();
+                cx.notify();
+            }),
         ];
-        Self { store, input, selected: 0, embedded, scroll: ScrollHandle::new(), child_index: Vec::new(), _subs: subs }
+        Self {
+            store,
+            input,
+            selected: 0,
+            embedded,
+            scroll: UniformListScrollHandle::new(),
+            catalog: OnceCell::new(),
+            ranking: OnceCell::new(),
+            _subs: subs,
+        }
     }
 
-    pub fn input(&self) -> &Entity<TextInput> { &self.input }
-    pub fn query(&self, cx: &App) -> String { self.input.read(cx).text().to_string() }
-    pub fn selected_index(&self) -> usize { self.selected }
+    pub fn input(&self) -> &Entity<TextInput> {
+        &self.input
+    }
+    pub fn query(&self, cx: &App) -> String {
+        self.input.read(cx).text().to_string()
+    }
+    pub fn selected_index(&self) -> usize {
+        self.selected
+    }
 
     pub fn set_query(&mut self, query: &str, cx: &mut Context<Self>) {
         self.input.update(cx, |i, cx| i.set_text(query, cx));
-        self.selected = 0;
+        self.invalidate_query();
         cx.notify();
     }
 
-    /// Current items and their ranking for the query.
-    pub fn results(&self, cx: &App) -> (Vec<PaletteItem>, Vec<Ranked>) {
+    fn invalidate_query(&mut self) {
+        self.ranking.take();
+        self.selected = 0;
+        self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+    }
+
+    fn matches(&self, cx: &App) -> (&[PaletteItem], &[Ranked]) {
         let s = self.store.read(cx);
-        let items = palette_items(s);
-        let ranked = rank_items(self.input.read(cx).text(), &items, s.selected_room);
+        let items = self.catalog.get_or_init(|| catalog(s, cx));
+        let ranked = self.ranking.get_or_init(|| {
+            let (scope, query) = split_scope(self.input.read(cx).text());
+            rank_matching(query, items, s.selected_room, |item| in_scope(scope, item) && available(item, cx))
+        });
         (items, ranked)
     }
 
+    /// Snapshot for callers that need owned data. Navigation borrows the cache.
+    pub fn results(&self, cx: &App) -> (Vec<PaletteItem>, Vec<Ranked>) {
+        let (items, ranked) = self.matches(cx);
+        (items.to_vec(), ranked.to_vec())
+    }
+
     pub fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let n = self.results(cx).1.len();
-        if n == 0 {
-            return;
+        let len = self.matches(cx).1.len();
+        if len > 0 {
+            let selected = (self.selected as isize + delta).rem_euclid(len as isize) as usize;
+            self.select(selected, cx);
         }
-        self.selected = (self.selected as isize + delta).rem_euclid(n as isize) as usize;
-        self.scroll.scroll_to_item(self.child_index.get(self.selected).copied().unwrap_or(self.selected));
+    }
+
+    fn select(&mut self, selected: usize, cx: &mut Context<Self>) {
+        self.selected = selected;
+        self.scroll.scroll_to_item(selected, ScrollStrategy::Nearest);
         cx.notify();
     }
 
-    /// Run the selected result (Enter).
+    // Page navigation uses the same stride as the virtual list. Commands
+    // fit on one line, leaving room for more entries at large type sizes.
+    fn result_height(&self, cx: &App) -> gpui::Pixels {
+        let m = &cx.theme().metrics;
+        let commands = split_scope(self.input.read(cx).text()).0 == ">";
+        match (commands, m.text_base > px(14.)) {
+            (true, false) => px(43.5),
+            (true, true) => px(48.),
+            (false, false) => px(58.5),
+            (false, true) => px(67.),
+        }
+    }
+
+    fn keyboard(&mut self, ev: &gpui::KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let key = ev.keystroke.key.as_str();
+        let m = ev.keystroke.modifiers;
+        if m.shift || m.alt {
+            return;
+        }
+        let command = keys::secondary(&m);
+        if command && key == "f" {
+            self.input.focus_handle(cx).focus(w, cx);
+            self.input.update(cx, |i, cx| i.select_all_text(cx));
+        } else if self.input.read(cx).is_focused(w) {
+            let last = self.matches(cx).1.len().saturating_sub(1);
+            let height = self.result_height(cx);
+            let step = (self.scroll.0.borrow().base_handle.bounds().size.height / height).max(1.) as usize;
+            match (command, key) {
+                (false, "up") => self.move_selection(-1, cx),
+                (false, "down") => self.move_selection(1, cx),
+                (false, "pageup") => self.select(self.selected.saturating_sub(step), cx),
+                (false, "pagedown") => self.select((self.selected + step).min(last), cx),
+                (true, "home") => self.select(0, cx),
+                (true, "end") => self.select(last, cx),
+                _ => return,
+            }
+        } else {
+            return;
+        }
+        cx.stop_propagation();
+    }
+
+    fn choose_scope(&mut self, prefix: &str, w: &mut Window, cx: &mut Context<Self>) {
+        let (_, rest) = split_scope(self.input.read(cx).text());
+        let query = format!("{prefix}{rest}");
+        self.set_query(&query, cx);
+        self.input.focus_handle(cx).focus(w, cx);
+    }
+
     pub fn confirm_selected(&mut self, cx: &mut Context<Self>) {
-        let (items, ranked) = self.results(cx);
-        if let Some(r) = ranked.get(self.selected.min(ranked.len().saturating_sub(1))) {
-            let action = items[r.index].action.clone();
-            self.run(action, cx);
+        let (items, ranked) = self.matches(cx);
+        if let Some(r) = ranked.get(self.selected) {
+            self.run(items[r.index].action.clone(), cx);
         }
     }
 
     fn run(&mut self, action: PaletteAction, cx: &mut Context<Self>) {
         match action {
             PaletteAction::OpenRoom(room) => {
-                self.store.update(cx, |s, cx| s.select_room(Some(room), cx));
+                open_room(&self.store, room, cx);
                 if self.embedded {
                     self.input.update(cx, |i, cx| i.clear(cx));
+                    self.invalidate_query();
+                    cx.notify();
                 } else {
                     close_palette(cx);
                 }
             }
             PaletteAction::Dialog(req) => open_dialog(req, cx),
+            PaletteAction::Panel(kind) => crate::overlay::open_panel(kind, cx),
         }
     }
 
-    fn render_results(&mut self, max_h: Option<gpui::Pixels>, cx: &mut Context<Self>) -> AnyElement {
-        let t = cx.theme().clone();
-        let (items, ranked) = self.results(cx);
-        if ranked.is_empty() {
+    fn render_results(&self, len: usize, cx: &Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        if len == 0 {
             return div()
+                .flex_1()
+                .justify_center()
                 .p(px(16.))
-                .text_color(t.colors.text_faint)
-                .text_size(t.metrics.text_sm)
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.))
                 .child("No matches")
+                .child(
+                    div()
+                        .text_color(t.colors.text_muted)
+                        .text_size(t.metrics.text_sm)
+                        .child("Try a shorter search or switch to All."),
+                )
                 .into_any_element();
         }
-        let selected = self.selected.min(ranked.len() - 1);
-        let mut last_group = None;
-        let mut children: Vec<AnyElement> = Vec::new();
-        self.child_index.clear();
-        for (ix, r) in ranked.into_iter().enumerate() {
-            let item = &items[r.index];
-            if last_group != Some(item.group) {
-                last_group = Some(item.group);
-                let title = match item.group {
-                    PaletteGroup::Room => "Rooms",
-                    PaletteGroup::Agent => "Agents",
-                    PaletteGroup::Command => "Commands",
-                };
-                // Headers are only useful for the grouped (empty-query) order.
-                if self.input.read(cx).is_empty() {
-                    children.push(
-                        div()
-                            .px(px(10.))
-                            .pt(px(8.))
-                            .pb(px(2.))
-                            .text_size(t.metrics.text_xs)
-                            .text_color(t.colors.text_faint)
-                            .child(SharedString::from(title.to_uppercase()))
-                            .into_any_element(),
-                    );
-                }
-            }
-            let action = item.action.clone();
-            let mut row = ListRow::custom(("palette-row", ix), HighlightedLabel::new(item.label.clone(), r.positions))
-                .icon(item.icon)
-                .selected(ix == selected)
-                .attention(item.attention)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected = ix;
-                    this.run(action.clone(), cx);
-                }));
-            if !item.detail.is_empty() {
-                row = row.detail(item.detail.clone());
-            }
-            if item.unread > 0 {
-                row = row.end(Badge::count(item.unread as usize));
-            } else if item.attention {
-                row = row.end(div().text_color(t.colors.warning).child(icons::WARNING));
-            }
-            self.child_index.push(children.len());
-            children.push(row.into_any_element());
-        }
-        div()
-            .id("palette-results")
-            .track_scroll(&self.scroll)
+        uniform_list(
+            "palette-results",
+            len,
+            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                range.map(|ix| this.result_row(ix, cx)).collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.scroll)
+        .with_decoration(crate::ProjectScrollbar::new(cx.entity_id(), &self.scroll))
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .into_any_element()
+    }
+
+    fn result_row(&self, ix: usize, cx: &Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let (items, ranked) = self.matches(cx);
+        let Some(r) = ranked.get(ix) else {
+            return div().into_any_element();
+        };
+        let item = &items[r.index];
+        let action = item.action.clone();
+        let selected = ix == self.selected;
+        let (name, highlights) = result_label(item, r);
+        let command = item.group == PaletteGroup::Command;
+        let shortcut = command && keys::is_shortcut(&item.detail);
+        let label = div()
+            .id(("palette-name", ix))
+            .tooltip(Tooltip::with_meta(name.to_owned(), item.detail.clone()))
+            .min_w_0()
+            .flex_1()
             .flex()
             .flex_col()
-            .gap(px(1.))
-            .p(px(4.))
-            .when_some(max_h, |d, h| d.max_h(h))
-            .when(max_h.is_none(), |d| d.size_full())
-            .overflow_y_scroll()
-            .children(children)
+            .gap(px(2.))
+            .font_weight(FontWeight::MEDIUM)
+            .child(
+                div()
+                    .truncate()
+                    .child(HighlightedLabel::new(name.to_owned(), highlights).color(t.colors.text)),
+            )
+            .when(!command && !item.detail.is_empty(), |d| {
+                d.child(
+                    div()
+                        .truncate()
+                        .text_size(t.metrics.text_xs)
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(t.colors.text_faint)
+                        .child(item.detail.clone()),
+                )
+            });
+        let end = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .when(shortcut, |d| d.child(Kbd::new(item.detail.clone())))
+            .when(command && !shortcut && !item.detail.is_empty(), |d| {
+                d.child(
+                    div()
+                        .max_w(px(170.))
+                        .truncate()
+                        .text_size(t.metrics.text_xs)
+                        .text_color(t.colors.text_muted)
+                        .child(item.detail.clone()),
+                )
+            })
+            .when(item.attention, |d| {
+                d.child(div().text_color(t.colors.warning).child(glyph(icons::WARNING, 16.)))
+            })
+            .when(item.unread > 0, |d| d.child(Badge::count(item.unread as usize)));
+        div()
+            .flex_none()
+            .w_full()
+            .px(px(panel::INSET))
+            .py(px(RESULT_GAP / 2.))
+            .child(
+                ListRow::custom(("palette-row", ix), label)
+                    .height(self.result_height(cx) - px(RESULT_GAP))
+                    .start(glyph(item.icon, 17.).text_color(if selected { t.colors.accent } else { t.colors.text_muted }))
+                    .selected(selected)
+                    .end(end)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected = ix;
+                        this.run(action.clone(), cx);
+                    })),
+            )
             .into_any_element()
     }
 }
 
+// Keep the leading # searchable but draw it only once, in the icon column.
+fn result_label<'a>(item: &'a PaletteItem, rank: &Ranked) -> (&'a str, Vec<usize>) {
+    if item.icon == icons::HASH
+        && let Some(label) = item.label.strip_prefix('#')
+    {
+        (label, rank.positions.iter().filter_map(|p| p.checked_sub(1)).collect())
+    } else {
+        (&item.label, rank.positions.clone())
+    }
+}
+
 impl Render for CommandPalette {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme().clone();
-        let results = self.render_results(if self.embedded { None } else { Some(px(380.)) }, cx);
-        let body = div()
+        let len = self.matches(cx).1.len();
+        self.selected = self.selected.min(len.saturating_sub(1));
+        let (scope, _) = split_scope(self.input.read(cx).text());
+        let filters = SCOPES.into_iter().map(|(prefix, name)| {
+            let label = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix} {name}")
+            };
+            filter_button(name, label, scope == prefix, format!("Filter by {name}"), cx).on_click(cx.listener(
+                move |this, _, w, cx| {
+                    this.choose_scope(prefix, w, cx);
+                },
+            ))
+        });
+        let body = panel::body(cx)
+            .px(px(0.))
+            .pb(px(0.))
+            .gap(px(8.))
             .key_context(PALETTE_CONTEXT)
             .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.move_selection(1, cx)))
             .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.move_selection(-1, cx)))
-            .flex()
-            .flex_col()
-            .min_h_0();
-        if self.embedded {
-            body.size_full()
-                .bg(t.colors.background)
-                .text_color(t.colors.text)
-                .child(div().p(px(8.)).child(self.input.clone()))
-                .child(div().flex_1().min_h_0().child(results))
-                .into_any_element()
-        } else {
-            Modal::new("nav-palette")
-                .width(px(560.))
-                .show_close_button(false)
-                .on_close(|_, _, cx| close_palette(cx))
-                .child(
-                    body.gap(px(6.))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .pb(px(6.))
-                                .border_b_1()
-                                .border_color(t.colors.border)
-                                .child(div().text_color(t.colors.text_muted).child(icons::SEARCH))
-                                .child(div().flex_1().min_w_0().child(self.input.clone()))
-                                .child(Kbd::new("esc")),
-                        )
-                        .child(results)
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(10.))
-                                .pt(px(4.))
-                                .text_size(t.metrics.text_xs)
-                                .text_color(t.colors.text_faint)
-                                .child(div().flex().gap(px(4.)).items_center().child(Kbd::new("↑↓")).child("navigate"))
-                                .child(div().flex().gap(px(4.)).items_center().child(Kbd::new("↩")).child("open")),
-                        ),
+            .capture_key_down(cx.listener(Self::keyboard))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(panel::INSET))
+                    .child(div().flex_1().min_w_0().child(search(&self.input, window, cx)))
+                    .when(!self.embedded, |d| d.child(Kbd::new(keys::label("escape")))),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .mx(px(panel::INSET))
+                    .pb(px(10.))
+                    .border_b_1()
+                    .border_color(t.colors.border_strong)
+                    .children(filters),
+            )
+            .child(self.render_results(len, cx))
+            .when(len > 0, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .mx(px(panel::INSET))
+                        .pt(px(9.))
+                        .border_t_1()
+                        .border_color(t.colors.border_strong)
+                        .text_size(t.metrics.text_xs)
+                        .text_color(t.colors.text_muted)
+                        .child(div().flex_none().child(format!("{} / {len}", self.selected + 1)))
+                        .child(div().flex_1())
+                        .child(glyph(icons::UP, 14.))
+                        .child(glyph(icons::DOWN, 14.))
+                        .child("Move")
+                        .child(div().w(px(8.)))
+                        .when(self.input.read(cx).is_focused(window), |d| {
+                            d.child(Kbd::new(keys::label("enter"))).child("Open")
+                        })
+                        .when(!self.input.read(cx).is_focused(window), |d| {
+                            d.child(Kbd::new(keys::label("secondary-f"))).child("Search")
+                        }),
                 )
-                .into_any_element()
+            });
+        if self.embedded {
+            return body.size_full().into_any_element();
         }
+        Modal::new("nav-palette")
+            .show_close_button(false)
+            .on_close(|_, _, cx| close_palette(cx))
+            .child(body)
+            .into_any_element()
     }
 }
 
 impl Widget for CommandPalette {
-    fn kind(&self) -> SharedString { "palette".into() }
-    fn title(&self, _cx: &App) -> SharedString { "Jump to".into() }
-    fn icon(&self, _cx: &App) -> Option<SharedString> { Some(icons::SEARCH.into()) }
-    fn focus_handle(&self, cx: &App) -> Option<FocusHandle> { Some(self.input.focus_handle(cx)) }
+    fn kind(&self) -> SharedString {
+        "palette".into()
+    }
+    fn title(&self, _cx: &App) -> SharedString {
+        "Jump to".into()
+    }
+    fn icon(&self, _cx: &App) -> Option<SharedString> {
+        Some(icons::SEARCH.into())
+    }
+    fn focus_handle(&self, cx: &App) -> Option<FocusHandle> {
+        Some(self.input.focus_handle(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_rows_draw_one_hash_and_preserve_match_offsets() {
+        let f = crate::tree::tests::fixture();
+        let items = palette_items(&f.state);
+        let item = items.iter().find(|i| i.label == "#general").unwrap();
+        let rank = Ranked {
+            index: 0,
+            score: 1,
+            positions: vec![0, 1, 3],
+        };
+        assert_eq!(result_label(item, &rank), ("general", vec![0, 2]));
+    }
+
+    #[test]
+    fn prefixes_restrict_the_catalog_without_losing_project_search() {
+        let f = crate::tree::tests::fixture();
+        let items = palette_items(&f.state);
+        let (scope, query) = split_scope("  @ alpha Atlas ");
+        assert_eq!(query, "alpha Atlas");
+        let agents: Vec<_> = items.iter().filter(|i| in_scope(scope, i)).collect();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].label, "Atlas");
+        assert!(match_item(query, agents[0]).is_some());
+        assert_eq!(split_scope("#general"), ("#", "general"));
+        assert_eq!(split_scope(">"), (">", ""));
+        assert_eq!(split_scope("task 5"), ("", "task 5"));
+        assert!(items.iter().all(|i| !in_scope("!", i)));
+        for (scope, _) in SCOPES {
+            for query in ["", "a", "new", "terminal"] {
+                let mut expected = rank_items(query, &items, None);
+                expected.retain(|r| in_scope(scope, &items[r.index]));
+                assert_eq!(rank_matching(query, &items, None, |item| in_scope(scope, item)), expected);
+            }
+        }
+    }
 }

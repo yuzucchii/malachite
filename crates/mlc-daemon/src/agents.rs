@@ -9,10 +9,45 @@ use mlc_agent::{AgentCommand, AgentCtx, spawn_agent_with};
 use mlc_llm::Backend;
 use mlc_protocol::*;
 use mlc_vcs::{MAIN_BRANCH, WorkspaceHandle};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-const STOP_TIMEOUT: Duration = Duration::from_secs(15);
+/// [`Core::pause_actor`] waits this many times `cfg.stop_timeout`: it must
+/// not restart an agent beside its old actor, or delete a record under it.
+const PAUSE_WAIT_FACTOR: u32 = 4;
+
+/// What [`Core::pause_actor`] left behind.
+pub(crate) struct Paused {
+    /// The actor's final snapshot when one was running (`None`: nothing to restart).
+    pub last: Option<AgentInfo>,
+    /// The actor has exited (or there was none). False when it still ran
+    /// after the wait: it must not be started again beside itself, and its
+    /// late state changes may still reach the record.
+    pub exited: bool,
+}
+
+/// Uncommitted work [`Core::discard_agent_files`] could not save to the
+/// agent's branch: its files were kept instead of deleted.
+#[derive(Debug)]
+pub(crate) struct KeptWork {
+    /// Why it could not be saved.
+    pub error: String,
+    /// Where the files are now.
+    pub path: PathBuf,
+}
+
+impl KeptWork {
+    /// The system notice that tells the person.
+    pub fn notice(&self, agent_name: &str) -> String {
+        format!(
+            "The uncommitted work of {} could not be saved to its branch ({}). Its files were kept at {}.",
+            crate::routing::at_name(agent_name),
+            self.error,
+            self.path.display()
+        )
+    }
+}
 
 pub(crate) fn text_message(category: CategoryId, room: Room, author: Author, text: &str) -> Message {
     Message {
@@ -56,8 +91,8 @@ impl Core {
                 continue;
             }
             if self.may_forward(ctx.agent, to) {
-                rt.handle.send(AgentCommand::UserMessage {
-                    text: text.to_string(),
+                self.send_with_fork_context(&rt, text.to_string(), |text| AgentCommand::UserMessage {
+                    text,
                     author: Author::Agent(ctx.agent),
                     message: Some(msg.id),
                 });
@@ -103,10 +138,25 @@ impl Core {
     pub(crate) async fn spawn_agent_as(
         self: &Arc<Self>,
         category: CategoryId,
+        spec: AgentSpec,
+        placement: AgentPlacement,
+        initial_prompt: Option<String>,
+        builtin: bool,
+    ) -> RpcResult<AgentInfo> {
+        self.spawn_agent_from(category, spec, placement, initial_prompt, builtin, None).await
+    }
+
+    /// [`Core::spawn_agent_as`] with the new branch created at `from` (a
+    /// branch name or a full changeset id; `None` = `main`). `ForkRoom` starts
+    /// an agent's copy where the original's branch stood.
+    pub(crate) async fn spawn_agent_from(
+        self: &Arc<Self>,
+        category: CategoryId,
         mut spec: AgentSpec,
         placement: AgentPlacement,
         initial_prompt: Option<String>,
         builtin: bool,
+        from: Option<String>,
     ) -> RpcResult<AgentInfo> {
         spec.name = spec.name.trim().to_string();
         if spec.name.is_empty() {
@@ -168,8 +218,9 @@ impl Core {
         {
             let repo = cat_rt.repo.clone();
             let (b, w) = (branch.clone(), workdir.clone());
+            let from = from.unwrap_or_else(|| MAIN_BRANCH.to_string());
             blocking(move || {
-                repo.create_branch(&b, MAIN_BRANCH, Some(id)).map_err(vcs_err)?;
+                repo.create_branch(&b, &from, Some(id)).map_err(vcs_err)?;
                 Ok(())
             })
             .await?;
@@ -239,7 +290,9 @@ impl Core {
     pub async fn stop_agent(self: &Arc<Self>, id: AgentId) -> RpcResult<()> {
         let rt = self.agents.write().remove(&id);
         match rt {
-            Some(rt) => stop_rt(&rt).await,
+            Some(rt) => {
+                stop_rt(&rt, self.cfg.stop_timeout).await;
+            }
             None => {
                 self.store.get_agent(id)?.ok_or_else(|| RpcError::not_found(format!("agent {id}")))?;
             }
@@ -258,6 +311,141 @@ impl Core {
         Ok(())
     }
 
+    /// Stop a live actor for a restart on a changed record (`UpdateAgent`,
+    /// `ClearRoom`) or before the agent is deleted (`RemoveAgent`, a fork
+    /// rolled back): its turn is cancelled, its working copy closed and
+    /// sub-zero ends whatever its processes left. Unlike [`Core::stop_agent`]
+    /// the policy keeps its approvals (the agent goes on); the actor's last
+    /// state (`Stopped`) is what the store holds until the restart. Waits up
+    /// to [`PAUSE_WAIT_FACTOR`] × `cfg.stop_timeout` for the actor to exit and
+    /// says whether it did ([`Paused::exited`]): an actor still running must
+    /// not get a second one beside it. Call with `self.lifecycle` held.
+    pub(crate) async fn pause_actor(self: &Arc<Self>, id: AgentId) -> Paused {
+        let rt = self.agents.write().remove(&id);
+        let alive = rt.as_ref().is_some_and(|rt| rt.handle.is_alive());
+        let (last, exited) = match rt {
+            Some(rt) => {
+                let exited = stop_rt(&rt, self.cfg.stop_timeout * PAUSE_WAIT_FACTOR).await;
+                (Some(rt.handle.info()), exited)
+            }
+            None => (None, true),
+        };
+        crate::subzero::release_owner(self, id).await;
+        self.drop_agent_index(id);
+        // Turn numbers start over with the next actor.
+        self.searched.lock().remove(&id);
+        Paused { last: last.filter(|_| alive), exited }
+    }
+
+    /// Start the actor of an agent [`Core::pause_actor`] stopped, from its
+    /// stored record (keeping the token counters `last` had). A failure is
+    /// recorded as the agent's error state and returned.
+    pub(crate) async fn resume_actor(self: &Arc<Self>, id: AgentId, last: &AgentInfo) -> RpcResult<AgentInfo> {
+        let mut stored = self.store.get_agent(id)?.ok_or_else(|| RpcError::not_found(format!("agent {id}")))?;
+        stored.input_tokens = stored.input_tokens.max(last.input_tokens);
+        stored.output_tokens = stored.output_tokens.max(last.output_tokens);
+        if let Err(error) = self.restore_one(stored.clone()).await {
+            self.fail(&stored, &error);
+            return Err(RpcError::new(ErrorCode::Unavailable, format!("{} can't come back online: {error}", stored.spec.name)));
+        }
+        self.agent_info(id)
+    }
+
+    /// An agent is being deleted (`RemoveAgent`, `DeleteThread`, a fork
+    /// rolled back): with its actor already stopped, commit what its working
+    /// copy still holds (its branch stays, so nothing done is lost), then free
+    /// its per-task dirs and its working copy. Its record is the caller's to
+    /// delete.
+    ///
+    /// Work that can't be committed (the working copy doesn't open, or the
+    /// commit fails, e.g. while it waits on a pending merge) is never
+    /// deleted: the working copy is moved to `cfg.kept_dir`
+    /// (`kept/<name>-<id>-<ms>`; left where it is if that fails) and the
+    /// returned [`KeptWork`] says why and where, for the caller to tell the
+    /// person.
+    pub(crate) async fn discard_agent_files(self: &Arc<Self>, info: &AgentInfo) -> Option<KeptWork> {
+        let unsaved = if !info.workdir.is_dir() {
+            None
+        } else {
+            match self.cat_rt(info.category) {
+                Err(e) => Some(e.message),
+                Ok(cat) => match cat.repo.workspace(&info.branch, &info.workdir).await {
+                    Ok(ws) => {
+                        let msg = format!("Uncommitted work of {}, saved when the agent was removed", info.spec.name);
+                        let failed = match ws.commit(Author::Agent(info.id), &msg).await {
+                            Ok(Some(cs)) => {
+                                tracing::info!("saved the uncommitted work of agent {:?} as {} on {}", info.id, cs.id.short(), info.branch);
+                                None
+                            }
+                            Ok(None) => None,
+                            Err(e) => Some(vcs_err(e).message),
+                        };
+                        if let Err(e) = ws.close().await {
+                            tracing::debug!("close workspace of {:?}: {e}", info.id);
+                        }
+                        failed
+                    }
+                    Err(e) => Some(vcs_err(e).message),
+                },
+            }
+        };
+        self.release_task_dirs(&AgentCtx::from_info(info)).await;
+        if let Some(error) = unsaved {
+            let path = self.keep_workdir(info).await;
+            tracing::warn!(
+                "the uncommitted work of agent {} ({:?}) on {} could not be saved ({error}); its files were kept at {}",
+                info.spec.name,
+                info.id,
+                info.branch,
+                path.display()
+            );
+            return Some(KeptWork { error, path });
+        }
+        let dir = info.workdir.clone();
+        let _ = blocking(move || {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => tracing::warn!("remove {}: {e}", dir.display()),
+            }
+            Ok(())
+        })
+        .await;
+        None
+    }
+
+    /// Move a deleted agent's working copy to `cfg.kept_dir` and return
+    /// where its files are (its old place if the move fails).
+    async fn keep_workdir(&self, info: &AgentInfo) -> PathBuf {
+        let from = info.workdir.clone();
+        let kept = self.cfg.kept_dir(info.category);
+        let name = format!("{}-{}-{}", slug(&info.spec.name, 24), info.id.to_string().to_lowercase(), now_ms());
+        let fallback = from.clone();
+        let moved = blocking(move || {
+            let to = kept.join(name);
+            let r = std::fs::create_dir_all(&kept).and_then(|()| std::fs::rename(&from, &to));
+            Ok(match r {
+                Ok(()) => to,
+                Err(e) => {
+                    tracing::warn!("move {} to {}: {e}; leaving it where it is", from.display(), to.display());
+                    from
+                }
+            })
+        })
+        .await;
+        moved.unwrap_or(fallback)
+    }
+
+    /// Forget a deleted agent's in-memory traces (approvals held by the
+    /// policy, activity, working-copy index, memory-search turn).
+    pub(crate) fn forget_agent(&self, id: AgentId) {
+        self.policy.forget_agent(id);
+        self.activity.forget(id);
+        self.drop_agent_index(id);
+        self.searched.lock().remove(&id);
+        self.forget_fork_context(id);
+    }
+
     /// Stop every live agent matching `pred`; returns their ids.
     pub async fn stop_agents_where(self: &Arc<Self>, pred: impl Fn(&AgentInfo) -> bool) -> Vec<AgentId> {
         let rts: Vec<Arc<AgentRt>> = {
@@ -266,7 +454,7 @@ impl Core {
             ids.iter().filter_map(|id| agents.remove(id)).collect()
         };
         let ids: Vec<AgentId> = rts.iter().map(|rt| rt.handle.id()).collect();
-        futures::future::join_all(rts.iter().map(|rt| stop_rt(rt))).await;
+        futures::future::join_all(rts.iter().map(|rt| stop_rt(rt, self.cfg.stop_timeout))).await;
         futures::future::join_all(ids.iter().map(|id| crate::subzero::release_owner(self, *id))).await;
         for id in &ids {
             self.policy.forget_agent(*id);
@@ -406,11 +594,15 @@ impl Drop for SpawnUndo {
     }
 }
 
-pub(crate) async fn stop_rt(rt: &AgentRt) {
-    if tokio::time::timeout(STOP_TIMEOUT, rt.handle.stop()).await.is_err() {
-        tracing::warn!("agent {:?} did not stop within {STOP_TIMEOUT:?}", rt.handle.id());
+/// Stop an actor and close its working copy. True when the actor exited
+/// within `timeout`; otherwise it is left running (logged).
+pub(crate) async fn stop_rt(rt: &AgentRt, timeout: Duration) -> bool {
+    let exited = tokio::time::timeout(timeout, rt.handle.stop()).await.is_ok();
+    if !exited {
+        tracing::warn!("agent {:?} did not stop within {timeout:?}", rt.handle.id());
     }
     if let Err(e) = rt.ws.close().await {
         tracing::debug!("close workspace of {:?}: {e}", rt.handle.id());
     }
+    exited
 }

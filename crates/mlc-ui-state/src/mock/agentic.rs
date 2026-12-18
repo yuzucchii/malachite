@@ -1,15 +1,16 @@
 //! The agentic-UI requests in [`super::MockSource`] (docs/specs/agentic-ui.md):
 //! agent on/off/status, posting with mentions, and attachments.
 //!
-//! * Lifecycle: `AgentOn` brings a stopped / failed agent back (a new worker),
-//!   delivering the message that mentioned it; turning agents on past the
+//! * Lifecycle: `AgentOn` brings a stopped / failed agent back, delivering
+//!   the message that mentioned it (every online agent counts as resident:
+//!   its worker thread starts with its first turn); turning agents on past the
 //!   setting `agents.max_online` (default 8) turns off the least recently
 //!   active idle ones. `AgentOff` on a busy agent asks for confirmation; the
 //!   Chordinator can't be turned off.
 //! * The mock has no Chordinator agent: `@chordinator` is answered by name
 //!   (refused off, "not in the mock" otherwise).
-//! * `PostMessage` routes each mention like mlcd: online → the agent's worker
-//!   gets the body without the mention tokens; offline → "Bring online";
+//! * `PostMessage` routes each mention like mlcd: online → the agent gets a
+//!   turn on the body without the mention tokens; offline → "Bring online";
 //!   unknown → an inline error. An unaddressed message goes to the room's
 //!   own online agent, as `SendMessage` does.
 //! * Attachments are kept in memory, limited by `attachments.max_bytes`.
@@ -17,7 +18,7 @@
 //!   content is written on first read to `$MLC_HOME/mock-attachments` when
 //!   `MLC_HOME` is set (tests), else to the system temp dir.
 
-use super::{Db, MockInner, WorkerCmd, not_found, rpc_err};
+use super::{Db, MockInner, not_found, rpc_err};
 use mlc_protocol::attachment::{self as att, Attachment, AttachmentId, AttachmentSource};
 use mlc_protocol::lifecycle::{CHORDINATOR, DEFAULT_MAX_ONLINE, MAX_ONLINE_SETTING};
 use mlc_protocol::mention::{self, handle};
@@ -32,7 +33,7 @@ use std::sync::Arc;
 #[derive(Default)]
 pub(super) struct MockAgentic {
     /// Last time each agent was turned on or sent a message (LRU of the online cap).
-    last_active: HashMap<AgentId, Millis>,
+    pub(super) last_active: HashMap<AgentId, Millis>,
     attachments: HashMap<AttachmentId, Stored>,
 }
 
@@ -70,7 +71,7 @@ impl MockInner {
             }
             Request::AgentOn { agent, deliver } => Response::AgentSwitched(self.agent_on(this, db, agent, deliver)?),
             Request::AgentOff { agent, confirm_busy } => Response::AgentSwitched(self.agent_off(db, agent, confirm_busy)?),
-            Request::PostMessage { room, text, attachments } => Response::Posted(self.post(db, room, text, attachments)?),
+            Request::PostMessage { room, text, attachments } => Response::Posted(self.post(this, db, room, text, attachments)?),
             Request::AddAttachment { category, source } => {
                 if !db.categories.iter().any(|c| c.id == category) {
                     return Err(not_found("category"));
@@ -109,7 +110,7 @@ impl MockInner {
             lifecycle,
             current_task,
             last_active_ms: db.agentic.last_active.get(&a.id).copied().unwrap_or(a.created_ms),
-            resident: lifecycle.is_online() && db.workers.contains_key(&a.id),
+            resident: lifecycle.is_online(),
             builtin: handle(&a.spec.name) == CHORDINATOR,
         }
     }
@@ -144,23 +145,22 @@ impl MockInner {
     fn agent_on(&self, this: &Arc<MockInner>, db: &mut Db, agent: AgentRef, deliver: Option<MessageId>) -> Result<AgentSwitch, String> {
         let id = Self::find_agent(db, &agent)?;
         let info = db.agents.iter().find(|a| a.id == id).cloned().expect("found");
-        let outcome = if info.state.lifecycle().is_online() && db.workers.contains_key(&id) {
+        let outcome = if info.state.lifecycle().is_online() {
             SwitchOutcome::Unchanged
         } else {
-            if !db.workers.contains_key(&id) {
-                self.start_worker(this, db, id);
-            }
-            if !info.state.lifecycle().is_online() {
-                self.set_state(db, id, AgentState::Idle);
-            }
+            self.set_state(db, id, AgentState::Idle);
             db.agentic.last_active.insert(id, now_ms());
             SwitchOutcome::Done { evicted: self.enforce_cap(db, id) }
         };
         if let Some(msg) = deliver {
-            let text = db.messages.values().flatten().find(|m| m.id == msg).map(|m| mention::parse(&m.text()).body).ok_or_else(|| not_found("message"))?;
-            if let Some(w) = db.workers.get(&id) {
-                let _ = w.send(WorkerCmd::User { text });
-            }
+            let (prompt, text) = db
+                .messages
+                .values()
+                .flatten()
+                .find(|m| m.id == msg)
+                .map(|m| ((m.room, m.id), mention::parse(&m.text()).body))
+                .ok_or_else(|| not_found("message"))?;
+            self.queue_turn(this, db, id, Some(prompt), text);
         }
         let a = db.agents.iter().find(|a| a.id == id).expect("found");
         Ok(AgentSwitch { status: Self::status_entry(db, a), outcome })
@@ -223,7 +223,7 @@ impl MockInner {
         Ok(AgentSwitch { status: Self::status_entry(db, a), outcome })
     }
 
-    fn post(&self, db: &mut Db, room: Room, text: String, attachments: Vec<AttachmentId>) -> Result<PostResult, String> {
+    fn post(&self, this: &Arc<MockInner>, db: &mut Db, room: Room, text: String, attachments: Vec<AttachmentId>) -> Result<PostResult, String> {
         let category = Self::room_category(db, room).ok_or_else(|| not_found("room"))?;
         if text.trim().is_empty() && attachments.is_empty() {
             return Err(rpc_err(ErrorCode::BadRequest, "the message is empty"));
@@ -249,10 +249,8 @@ impl MockInner {
                 .min_by_key(|a| a.state.lifecycle() == Lifecycle::Offline)
                 .cloned();
             mentions.push(match found {
-                Some(a) if a.state.lifecycle().is_online() && db.workers.contains_key(&a.id) => {
-                    if let Some(w) = db.workers.get(&a.id) {
-                        let _ = w.send(WorkerCmd::User { text: parsed.body.clone() });
-                    }
+                Some(a) if a.state.lifecycle().is_online() => {
+                    self.queue_turn(this, db, a.id, Some((room, message.id)), parsed.body.clone());
                     db.agentic.last_active.insert(a.id, now_ms());
                     MentionOutcome::Routed { agent: a.id, name: a.spec.name.clone() }
                 }
@@ -268,9 +266,7 @@ impl MockInner {
         } else {
             match db.agents.iter().find(|a| a.room == room && a.state.lifecycle().is_online()).cloned() {
                 Some(a) if !text.trim().is_empty() => {
-                    if let Some(w) = db.workers.get(&a.id) {
-                        let _ = w.send(WorkerCmd::User { text });
-                    }
+                    self.queue_turn(this, db, a.id, Some((room, message.id)), text);
                     db.agentic.last_active.insert(a.id, now_ms());
                     RouteOutcome::DefaultAgent { agent: a.id, name: a.spec.name.clone() }
                 }

@@ -145,6 +145,10 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 opt-level = 2
 
+# The `frost-blur` feature's soften() walks the whole window per popup; ~10x slower unoptimized.
+[profile.dev.package.mlc-ui-theme]
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

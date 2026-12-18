@@ -470,3 +470,317 @@ The owner was away while these were made. Each entry gives the decision and the 
 102. **`PostMessage` attaches stored files as `Part::Attachment`s** after re-checking their hash. A message may be
      attachments only. Agents receive the list (name, type, size) with the delivery; they can't read the file contents
      yet (the attachment store is outside their working copy).
+
+### GUI port of the Desktop Preview (taken without the owner, 2026-12-17; orchestrator + per-area agents)
+The archived "malachite-gui" Windows preview (a mock-only fork of the first commit) is merged into the real app.
+103. **Merged per crate, not copied.** The preview forked from 01b2ce0, so each UI crate is a three-way merge with
+     its own baseline: theme and kit, nav and the app's `src/app/*` views take the preview's code; state and
+     workspace keep HEAD's model and take the preview's hunks and rendering; chat keeps HEAD's semantics (slash
+     commands, mentions, attachments, `PostMessage`) under the preview's structure and look. HEAD-only crates
+     (kdl, system) stay. Every HEAD test and example is kept: the preview deleted them because it was a
+     standalone demo, not on purpose.
+104. **No mock backdoor.** The preview reached its `MockSource` through a gpui global. UI crates now do everything
+     through `AppStore` → `DataSource::call`, so each feature works against the mock and mlcd alike, or is gated.
+105. **New requests are additive** (`mlc-protocol::{manage, files}`): `RenameThread`, `DeleteThread`,
+     `DeleteMessage`, `ClearRoom`, `UpdateAgent { patch }` (a `null` effort means "provider default", a missing
+     one means "unchanged"), `RemoveAgent`, `ForkRoom`, `ListFiles`, `ReadFile`, `Outline`, with the events
+     `ThreadDeleted`, `MessageDeleted` and `RoomCleared`. Copies without history are composed on the client from
+     `Create*`/`SpawnAgent`; contents search reuses `Grep`; ordering, pins, favourites and sort of the project tree
+     are client-side widget state saved with the layout.
+106. **Preview-only features are mock-only.** Plans and subscriptions per provider, Local/Remote environments,
+     5 h / 7 d quota windows, dollar estimates at demo rates, a "fast" mode and the simulated subscription login
+     have no daemon counterpart, so they show only when `store.source_name() == "mock"`. Against mlcd, accounts are
+     one per provider from `AuthStatus`, token counts come from `AgentInfo`, and Claude Code's cost reads
+     "subscription".
+107. **The terminal drawer is real in daemon mode.** The mock keeps the preview's simulated shell over the mock
+     files. Against mlcd each line runs as `$SHELL -lc <line>` (default `/bin/zsh`) from the project root, in its
+     own process group, tagged with `tag_env_here` and registered with sub-zero (Bounded, 30 minutes); Stop sends
+     SIGINT, then SIGTERM, then SIGKILL to the group, and closing the session or quitting kills everything and
+     releases the owner. It is the person's terminal, not an agent's, so agent policy does not apply. No PTY yet.
+108. **Windows code is dropped; macOS gets native chrome.** No `build.rs`/`brand.rc`/`windows-sys`/shader blobs.
+     The window keeps the native traffic lights over a transparent titlebar (the app owns the drag), uses a
+     blurred background unless "reduce transparency" or high contrast is on, and reads status-bar telemetry with
+     libc. The preview's Ctrl shortcuts become Cmd; HEAD's bindings stay; a text field's own Ctrl keys win.
+109. **The theme crate owns the fonts and brand assets.** Geist 400/500/600, Geist Mono and Phosphor 2.1.2 (with
+     their OFL/MIT licenses) and the brand marks are embedded with `include_bytes!` in `mlc-ui-theme`, because
+     sub-zero stages only the `malachite-ui` binary. `mlc_ui_theme::init` registers them once per App (failures are
+     logged), so the app, examples and tests all get them. Memory fonts are not in Core Text's cascade, so every
+     render root sets `Theme::ui_font()` (UI font plus a Phosphor fallback). About 1 MB per UI binary.
+110. **Frost is shade-only by default.** The preview's blur under popups reads back the previous frame, which gpui
+     only exposes with `test-support`. It compiles behind the default-off `frost-blur` feature; `ReduceEffects`
+     turns it off and darkens the shade. The theme builds at `opt-level = 2` in dev so the blur stays fast.
+111. **Zoom and contrast keep the appearance.** `Theme::desktop_for(appearance, zoom, contrast)` replaces the
+     always-dark `Theme::desktop` for runtime changes; light mode gains a high-contrast variant (text faint ≥ 7:1,
+     borders ≥ 3:1). Shortcut labels are derived from the binding's keystroke spec (`keys::label`, ⌃⌥⌘⇧ order).
+112. **One icon set.** `mlc_ui_kit::icons` re-exports the theme's Phosphor glyphs (workspace depends only on the
+     theme); every former kit name, including the attachment icons, still exists.
+113. **Numbered code keeps its highlighting.** Markdown fences of 4–200 lines get a line-number gutter and render
+     row by row; `CodeBlock` clips the spans highlighted at parse time to each row instead of highlighting again
+     (99c/99h hold). Diff fences stay coloured by diff kind. Copy and the code menu copy the code as written.
+114. **Scroll rails notify their view, never refresh the window**, so `AnyView::cached` views stay cached during
+     drags. The redesign's fixed 640×512 modal (clamped, compact under 560×480, Tab trapped, secondary+Enter
+     confirms) is used for every dialog.
+115. **The dock takes the preview's chrome on HEAD's dormant-tab model.** Only each pane's active tab is live, every
+     structural change ends in `commit`, identity is `TabId` (entity ids change on every rebuild). On top: the
+     preview's tab strip, compact switcher, insertion markers, edge drops, the view launcher (Cmd+T) and per-kind
+     minimum sizes. Kinds declare their facts in the registry (`KindTraits`: minimum size, tool, frameless,
+     launcher visibility, keywords, icon); the dock names no kinds. A split that would not fit opens as a tab, and a
+     window smaller than the tree's minimum scrolls. A secondary click on a tab emits `DockEvent::TabMenu` and the
+     app owns the menu; non-view launcher rows (Terminal, Commands) are app-registered `LauncherCommands`.
+116. **Store lookups use slot indexes with a verifying fallback**, and removing a project drops its rooms in one
+     pass. Clearing a room leaves an empty loaded page (unread and preview gone, last activity kept) and drops pages
+     that were in flight, so a late page can't bring deleted messages back. A deletion that arrives while the first
+     page loads is buffered and replayed. When an event batch removes the selected room the store emits
+     `SelectionChanged(None)`.
+117. **Capabilities are probed on connect and learned from answers.** `can(ManageAction)` starts true. On every
+     (re)connection the store forgets what it learned and sends one read-only probe (`ListFiles` for the nil project
+     id); only mlcd's own decode failure ("unsupported request (…); this mlcd … is older than the client") turns
+     all ten actions off at once, since they came together (105). Until it answers everything stays available, and
+     an answer from an older connection is ignored. Later, an action that fails with "not available yet" or
+     "unsupported request" is disabled on its own until the next connection. Plain errors disable nothing. File requests report errors to the caller (shown in
+     the explorer) instead of the global toast.
+118. **UI preferences live in the store.** `StoreState.prefs` (preferred provider, model accounts, per-agent
+     accounts, fast flags, favourite models) changes only through setters that notify on change. The preferred
+     provider (`ui.spawn.default_provider`) and favourite models (`ui.models.favorites`) persist as settings; the
+     rest is session-only. Favourites start empty (the preview's were demo names).
+119. **Mock workers are lazy.** The mock no longer keeps a thread per agent: a worker starts with an agent's first
+     turn and retires when its queue is empty, carrying a generation number so a stale thread never removes a newer
+     one. A queued turn whose prompt was deleted, or whose room was cleared, is skipped. Deleting a streaming reply
+     cancels it (as the protocol says) and `StopAgent` ends the reply as Cancelled at once.
+120. **The delivery queue is client-side and follows replies through events.** Session-only, in `mlc-ui-state`,
+     sending each step with the composer's `PostMessage`, so it needs no protocol. A step's reply is the target's
+     first message in its room after dispatch; an idle agent without a seen reply, or a reconnect, triggers a
+     history check, never a timer. Parallel, Route and ByAgent steps put `@handle` in front and defuse other
+     mentions, so the daemon's routing can only hand the step to its target; a route hand-off carries only the
+     visible text of the previous reply. Explicit targets that are offline are brought online with the message;
+     a Serial job pauses instead. A cancelled, failed or deleted reply ends its job and nothing after it starts;
+     clearing a room or removing an agent drops its jobs.
+121. **Copies.** With history a copy is `ForkRoom` per room; without history it is composed from
+     `CreateChannel`/`CreateThread`/`SpawnAgent` with `<name>-copy` names (retry on `Conflict`). The Chordinator is
+     left to the daemon. A project copy asks for its root, because the daemon never copies files and two projects on
+     one root would export to it. Nothing is rolled back when a copy fails halfway; the error says what exists.
+122. **Clearing a conversation is a hard reset.** `ClearRoom` deletes the room's messages (a channel's threads keep
+     theirs), denies its agents' pending permissions, stops their actors, resets their backend sessions and starts
+     again those that ran, so the next turn starts empty for chat-loop agents and Claude Code alike. Memory records
+     stay.
+123. **Deleting a message cancels it first**; it is removed once its turn has finished, so no late write brings it
+     back. Agents keep their backend context until the room is cleared or they restart.
+124. **Editing an agent restarts it.** `UpdateAgent` is refused while the agent is busy; names stay unique per
+     project by handle; the Chordinator can't be renamed and nobody takes its name; an empty model means the
+     provider default. A running agent restarts on the new spec in the same room, branch and working copy (a new
+     provider also starts a new backend session), and a notice says what changed.
+125. **Removing an agent keeps its work.** `RemoveAgent` (and deleting a post with agents) denies its permissions,
+     stops it, commits what its working copy holds to its branch, then deletes the working copy and the record.
+     The branch stays; for `RemoveAgent` the room and messages stay too. The Chordinator can't be removed.
+126. **Project files come from the VCS, not the root.** `ListFiles`/`ReadFile` serve `main` (or a named branch's
+     head), so clients see what agents see, ignored files never appear and mlcd never reads the project root for
+     the explorer. Credential locations are hidden and refused like agent reads. Sizes come from blob headers;
+     `max_bytes: Some(0)` means the default cap. `Outline` answers from the code index, like `Grep`.
+127. **A fork copies the conversation, the agents and the branch point.** `ForkRoom` copies messages up to
+     `through` into an empty room or a new sibling (`<name>-fork`, `<title> (fork)`), respawns each resident agent
+     but the Chordinator (name kept if free, else `-copy`, `-copy-2`), branching where the original stood at the
+     fork point (from `main` across projects). New ids, remapped authors; reasoning and pending cards dropped,
+     streaming becomes complete, commit cards kept only within a project. One transaction; a failure removes
+     everything again. Chat-loop copies read the copied history like any chat agent; Claude Code copies get a
+     one-time `<malachite-context>` block (newest 24 KiB, pointer to `read_channel`) with their first input,
+     kept in the setting `fork.context.<agent>` until handed over.
+128. **Mock seeds: Demo, Showcase, Empty.** `MockSource::new()`/`with_options` keep the small Demo seed every test
+     depends on. `MockSource::showcase()` (used by `malachite --mock`) adds the preview's data: `#code-review`, 224
+     library projects, the symbol catalog, extra models and favourite models (226 projects, 679 channels, 732
+     posts, 284 agents, 1805 messages). `MockSource::empty()` (`--mock --empty`) has nothing. The seed is a
+     separate constructor (`with_seed`), not a `MockOptions` field, so existing struct literals keep compiling.
+129. **The showcase respects the online cap.** Only `agents.max_online` seeded agents are online (with their
+     backend leases); the rest start offline and no thread starts until a turn runs. A big demo must not look like,
+     or cost, 284 running agents.
+130. **Mock project files live in the mock.** Each mock project serves a fixture chosen by its root folder name (a
+     Rust workspace or a Next.js app) with its commits' diffs replayed on top, so agent branches show their
+     changes. `ListFiles`, `ReadFile`, `Outline` and `Grep` follow mlcd's rules (normalized paths, credential
+     refusal, binary detection, byte cap, regex grep over indexed files), so the explorer and the mock terminal use
+     the same calls on both sources. The app holds no fake data.
+131. **Nav widgets re-render on metadata only.** Sidebar, forum, agents and palette observe the store through
+     `meta_revision`; a streamed token, a commit or a sub-zero update neither rebuilds the tree nor re-ranks the
+     palette. Forum cards read `room_preview` and palette recency `room_last_activity`, so nav never loads history.
+132. **Nav management goes through the store.** Rename and Confirm dialogs call `AppStore::rename`, `remove`,
+     `clear_room` and `stop_agent`, wait for the answer and show the source's error in place; `can_rename`/
+     `can_remove` turn a dialog into an explanation up front (the Chordinator, an older mlcd).
+133. **Docked widgets keep their view state.** Sidebar search, filter, pins and order; forum search, view and sort;
+     agents scope, search, filter and sort come back when the dock rebuilds a hidden tab. Switching forums resets
+     the search and view but keeps the sort.
+134. **The palette offers only panels someone can open** (registered kinds, or kinds the app lists in
+     `ExternalPanels`, like the terminal; opening one emits `OpenPanel`). Panel commands show the live binding of
+     the app's `PanelShortcuts` action in platform notation, or nothing when unbound.
+135. **macOS keys in nav.** Find is ⌘F (Ctrl+F keeps moving the caret in text fields); ⌥1–4 / ⌥S view keys work
+     because gpui reports the unmodified key; ctrl-click is a right click, so every menu opens on it.
+136. **Project attention means pending approvals**, and account sign-in and the connection status leave the
+     sidebar for Settings → Providers and the status bar. A live agent's Stop button sits in its expanded row.
+137. **The chat's empty state teaches the first step** ("Add your first project", with the platform's ⌘⇧N) only
+     when mlcd is connected and there are no projects; while disconnected an empty store means "not loaded".
+138. **A pinned chat unpins when its room is deleted, not when it is missing.** It remembers having seen the room;
+     a pin restored before the store lists the room stays pinned.
+139. **"Jump to latest" is derived from layout** (read after prepaint, notify only on change), because gpui's
+     `is_scrolled_to_end` is `None` while rows are unmeasured. The chat's tab-strip toolbar compares a small key
+     (room, tab, compact, steps, busy, agent, topic) and re-renders only when it changes.
+140. **Diff lines are highlighted per row, lazily** (once, when first drawn, by file extension), not with a kit
+     `CodeBlock` per row, because diffs are virtualized lists of thousands of lines. Pinning a file in the symbol
+     inspector lists its `Outline` (falling back to search hits). An empty symbol query sends nothing; typed
+     queries fetch up to 1024 hits. `Surface::Code(text, diff)`, `Symbol(name, "path:line")` and `Change(id)` keep
+     the preview's menu meanings.
+141. **System widgets declare their glyphs and traits**, so hidden tabs show the right icon; KDL kinds take the
+     file's `icon=` (unicode or Phosphor code point, else the layout glyph) and a deleted file's kind stays
+     registered but leaves the launcher. The Apply-UI card stays 12 px above the status bar and has no frost
+     behind it. The processes table drops columns (lifetime, state, memory, CPU) when narrow.
+142. **The composer has four suggestion kinds, first match wins**: an `@name` lists agents (98's order); a
+     line-start `/` lists commands; a `#` token lists the project's channels and loaded posts (inserted as plain
+     `#name` / `#forum › title`); a `/` token lists saved prompts, next steps, then the 16 templates. Tokens inside
+     paths, addresses or words never trigger.
+143. **Unsent text is kept per room.** Switching rooms stashes and restores drafts (undo never brings back another
+     room's text; chips follow 99h). A send that fails after the user moved on goes back into its own room's draft.
+     Drafts of other rooms are saved with the widget (`"drafts"`), so they survive the dock dropping it.
+144. **The delivery queue engages only when asked**: the room's route is not Serial, or its queue is paused or
+     already holds messages. Slash commands, messages naming an agent and unready chips always go at once. A plain
+     message to a busy agent is posted at once too: mlcd queues deliveries durably, while the client queue is
+     session-only and would lose the text on quit.
+145. **Composer shortcuts on macOS**: ⌘⇧M model picker (⌘M is Minimize), ⌘/ prompt library (⌃Space switches input
+     sources), ⌘⇧D delivery panel, ⌘1–⌘9 favourite models; Ctrl elsewhere; never while an input method composes.
+146. **The model picker writes through the store.** Favourites are `ui.models.favorites`; accounts and "Fast" are UI
+     preferences; a model or effort change is `UpdateAgent` (refused changes leave preferences untouched, and once
+     unsupported the rows are disabled). Effort levels follow the backend (Claude Code: low…max; other mlcd
+     providers: low/medium/high; the mock: all seven); a switch keeps the effort when accepted, else medium.
+     Multi-account badges, Fast and "subscriptions" wording are mock-only (106).
+147. **Saved prompts are app-wide settings** (`ui.saved_prompts`, `ui.show_next_steps`). The library never writes
+     before it has read: edits made earlier are kept and replayed onto the stored values, a failed read is retried
+     (next widget, reconnect, next edit) and a failed write is shown in the composer; "Return to editor" restores a queued message's exact text, route and chips (and
+     says how many chips could not be restored when it was queued from another tab).
+148. **Finished agents are not delivery targets**, like stopped ones: their process and working copy are released.
+     Composer and toolbar controls expose their element ids as debug selectors in test builds only.
+149. **Delivery routes persist with the chat widget** (`"routes"`, non-Serial only, per room, like drafts), pruned
+     only once every project's channel list is loaded.
+150. **Composer thumbnails are decoded locally** from the picked or dropped file or the pasted bytes, off the main
+     thread, with the transcript's image bounds (99e), owned by the widget and released with `cx.drop_image` when the
+     chip goes. The suggestion list gets a pane-local shade instead of `frost`: it must draw in the composer's own
+     pass (a deferred element can't be drawn by the test harness), so the shade is clipped to the pane.
+151. **The topic and the room agent's branch are always visible** (a faint caption in the chat's toolbar with
+     "{topic} · {agent} on branch {branch}" in its tooltip; the topic also under an empty transcript), since the
+     preview removed HEAD's chat header. A pin restored from saved state to a room the loaded store doesn't list
+     shows "This conversation was deleted" with the composer disabled until the user follows the selection; pins
+     made in-session keep "seen, then gone".
+152. **Tab and Shift+F10 are root fallbacks, not key bindings.** GPUI matches bindings before key-down listeners, so
+     global bindings would take Tab from the composer's completion, forms and modals, and Shift+F10 from inputs and
+     lists. The root handles them last in the bubble phase, only when nothing took the key and nothing modal is
+     open: Tab / Shift+Tab move focus, Shift+F10 opens the active room's menu, else the workspace menu.
+153. **Context menus are one popup in the root, gated by the store.** Every `Surface` menu is built in
+     `app/chrome.rs` and acts through `AppStore` or nav dialogs. A row is offered only when the source can do it
+     (`can_rename`, `can_remove`, `can_replicate`, `can_clone_project`, `can(ManageAction)`). Tab right-clicks
+     arrive as `DockEvent::TabMenu` (Duplicate, Open beside, Close, Close group). Lower crates raise menus through
+     the `ContextMenu` / `ControlMenu` globals. `Surface::Change` carries a changeset id, so its menu copies the
+     revision.
+154. **Cloning a project asks for its folder and copies no files.** "Clone project…" and "Fork project with
+     history…" open a dialog prefilled with the source root that warns that channels, posts and agents are copied
+     but files are not, and that two projects on one folder both export to it.
+155. **Appearance is per user** (`ui.appearance`: zoom −1..4, contrast, reduce transparency), applied with
+     `Theme::desktop_for`, `ReduceEffects` and an opaque window background when contrast or reduce transparency is
+     on (blurred otherwise). The traffic lights are re-centred in the caption on every change. A change made before
+     the saved value loads wins.
+156. **The titlebar is its own cached entity with native traffic lights on macOS.** It notifies only when its
+     breadcrumb changes. The app owns the titlebar drag (`start_window_move`, double-click zoom); no drawn window
+     buttons; 84 px left inset (12 px in full screen).
+157. **Saved layouts survive unknown kinds.** Only widgets whose kind this build doesn't register are removed (and
+     panes emptied by that); the default is used only when nothing usable remains. The default layout is
+     `Sidebar | Chat | Tabs[Agents, Diff, Symbols, Files, Orchestration]`. Every app kind (`files`, `orchestration`,
+     `approvals`, `outbox`) builds its real view; there are no placeholder widgets.
+158. **`malachite-ui --mock` shows the showcase seed, `--mock --empty` starts with no projects**
+     (`mlc_ui_app::mock_source(empty)` is the single choice point; tests keep `MockSource::new()`).
+159. **Model accounts are an app-wide book** (`app::accounts`, one global entity) and the source of
+     `prefs.model_accounts`, which the chat picker and the agents inspector read. On the mock it holds the preview's
+     demo subscriptions (environments, quota windows, editable, pinnable). On mlcd it is one account per signed-in
+     or external provider, derived from `AuthStatus` and rebuilt only when that list changes.
+160. **Settings is the only sign-in surface.** On mlcd, OpenAI signs in through `AppStore::login` and the browser;
+     providers without a browser sign-in (xAI, custom) get a masked API key field (`SetApiKey`; the key is never
+     logged or shown again). Claude Code stays external and Malachite never touches its login. Only OpenAI is
+     treated as browser sign-in because it is the only OAuth provider in `mlc-auth`; an additive capability field
+     would remove that assumption.
+161. **Settings follows 106 (G6).** Plans, environments, quota windows and countdowns, pinning to the status bar,
+     dollar estimates and the simulated sign-in appear only on the mock, labelled "Local preview". mlcd shows real
+     data only: sign-in state, the default provider, favourite models (`ui.models.favorites`, with their ⌘1…⌘9
+     picker shortcuts) and token counts from `AgentInfo`. "Set as default" writes `ui.spawn.default_provider`. The
+     dialog re-renders on `meta_revision` and the account book, not on streamed tokens; "Refresh status" also
+     re-samples the status bar telemetry.
+162. **The terminal drawer is a project terminal.** On the mock it is always the simulated shell, so demos never
+     touch the machine. On mlcd it runs `$SHELL -lc` per line in the project root, with no PTY (stdin `/dev/null`,
+     `TERM=dumb`, pagers off; editors and password prompts are not supported), one foreground command at a time
+     (background jobs allowed), and a bare `cd` going to the project root. Each command is tagged, gets its own
+     process group, and is registered with sub-zero as Bounded with a 30-minute deadline under one owner per
+     session (`other:terminal:<project>:<app pid>-<n>`). Registration failures are only logged. End session,
+     removing the project, closing the window and quit kill the session's groups and release the owner. The UI does
+     not kill at the deadline: sub-zero flags overdue Bounded processes and the user decides.
+163. **The human terminal is not an agent** (G9), so `mlc-policy` does not apply and commands run in the user's real
+     project root as children of the GUI; writes reach Malachite as human changes when mlcd imports them. This is
+     the one place the GUI touches the project root directly. Owner: review whether you want it there, or in a
+     working copy of its own.
+164. **Status telemetry is its own entity** (memory, disk, process tree, clock; a macOS sampler every 5 s off the
+     main thread) and notifies only when the rounded values it shows change, so ticks never re-render the root.
+     Other platforms show "Unavailable", not zeros. Errors and a disconnect take the place of the right-hand
+     indicators instead of squeezing between them. The approvals count opens the longest-waiting request.
+165. **Orchestration delegates only through the client delivery queue** (one recipient `ByAgent`, several
+     `Parallel` or a `Route`, always in the task chat's queue), so it shares ordering, pausing and replies with the
+     composer and the Delivery queue panel. Offline agents may be chosen (the queue brings them online). Drafts are
+     per project, in memory only.
+166. **Approvals and the Delivery queue are cross-project inboxes** over `AppStore`: approvals answer with "Allow
+     once" or "Deny" ("Always allow" stays in the chat and the agents panel); the outbox pauses, reorders and
+     removes jobs ("take back into the composer" stays in the chat). Both re-render only on `meta_revision` (and
+     `queue_revision`).
+167. **Prose line height stays 1.6**, as in the preview's code; its README's 1.75 was not what it rendered.
+168. **The sidebar's first fold is for fresh sidebars only.** A new sidebar collapses every project but the first,
+     once, when projects first load. A saved sidebar that already has a `collapsed` set keeps it: builds from before
+     the fold always saved `collapsed` and never `folds_initialized`, so that combination counts as already folded.
+169. **Keyboard menus open at the focus, not the pointer.** Shift+F10 and the Menu key open a context menu under the
+     selected row, inside the panel when nothing is selected, and, when no widget takes the key, inside the focused
+     pane or the terminal drawer. A right-click still opens at the pointer. (The dock doesn't report pane bounds
+     yet; the app derives the active pane's rectangle from the split sizes.)
+170. **Rows follow the daemon.** The project menu offers "Browse files" only when mlcd can list files; the View
+     menu, the shortcut, the palette and the launcher still open the Files view, which says in one line what this
+     mlcd lacks instead of a raw error. A stale Fork row in an already open menu does nothing when clicked.
+171. **Usage counts current agents only.** mlcd has no request for historical token totals, so the Usage page and the
+     status bar tooltip add up the agents that exist now and say so; the mock keeps its "Total". The providers
+     that sign in through the browser are listed in one place (`browser_sign_in`), mirroring mlc-auth.
+172. **The tab strip has no split or close-pane buttons** (the preview's strip). Splits come from dragging a tab to
+     an edge or "Open beside" in the tab menu; "Close group" closes a pane; the keyboard actions and bindings stay.
+173. **A forked Claude Code copy gets its `<malachite-context>` block after the request** (still with its first
+     input, 127), so the request stays the first line: the copy's current task, its auto-commit summary and what
+     the repo map is ranked against.
+174. **Removal waits for the actor.** `RemoveAgent`, `UpdateAgent`, `ClearRoom` and a fork rollback wait up to four
+     times `DaemonConfig::stop_timeout` (15 s) for the agent's actor to exit. A removal goes on after that, and a late
+     state change never brings the agent back (publish only updates existing records and drops the event).
+     `UpdateAgent` changes nothing if the actor didn't stop; `ClearRoom` doesn't restart it next to the old actor and
+     says so in the room. `DeleteMessage` keeps the message's delivery record, so a running turn can't hand the
+     same work out twice.
+175. **Work that can't be saved is kept, not deleted.** If committing a removed agent's working copy fails (for
+     example, it waits on a merge decision), the copy moves to `kept/<name>-<id>-<ms>` in the project's data folder
+     and a system notice gives the error and the path (the agent's room for `RemoveAgent`, `#general` or the first
+     text channel for a deleted post; a fork rollback only logs it).
+176. **The Chordinator is never copied** ("Clone agent" and "Fork with conversation" aren't offered for it). The mock
+     forks and edits agents like mlcd: names kept when free in the destination, commit cards only within a
+     project, a "Forked from …" notice, mentionable names only, an empty model means the provider default, and a
+     notice for every visible change. The rename dialog refuses an unmentionable agent name before sending.
+177. **The terminal never moves a command to another folder.** A command whose folder is gone or blocked by macOS
+     privacy is refused with a message and the line stays in the input; a bare `cd` is always the project root.
+     The GUI touches the root only when the user runs a command or `cd`s, never while following the selection.
+     A command's process group is watched until it is empty and its id is never signalled after that; jobs are
+     keyed by their own id. Removing the last project ends its session too.
+178. **SIGTERM and SIGHUP quit the app like Quit** (a second signal ends it at once), so a sub-zero UI restart and
+     logout still save the layout and end terminal sessions; sub-zero reaps the UI itself during a restart, and a
+     SIGTERM from anyone else is a user quit. On connecting, the terminal releases the sessions of terminal owners
+     whose app process is gone (no panic hook: GPUI catches some panics). "Open in terminal" on a folder only
+     Malachite's copy has keeps the current folder with a note, and is "main only" on a branch. "Copy contents"
+     copies up to 8 MiB and says when it copied part of a file or nothing.
+179. **Nav's shortcuts never open under an app dialog.** While Settings or the clone dialog is open, ⌘K, ⌘N, ⌘⇧N and
+     the app's Commands action do nothing; an open context menu closes first and the action goes on (extends 152).
+180. **⌥ keys that type one ASCII symbol go to the search field** (Spanish ⌥2 "@", ⌥3 "#"); with the list focused,
+     ⌥1–4, ⌥S and ⌥D stay view keys on every layout (amends 135). Posts a manual forum order doesn't know yet lead
+     it, newest first; posts with unread messages are never behind "Show N more"; saved order for things that are
+     gone is dropped once their list has loaded. Keyboard menus in the forum, agents, Changes and Symbols panels
+     open under the selected row; the ⌘⇧M picker hangs from the model button.
+181. **A chat's unsent text remembers its room** (`"draft_room"`): rebuilt on another room or restored before a
+     selection, it waits in its own room's draft; text saved without a room stays and the first room's draft is
+     added after it. A restored Trajectory view applies to the first room selected. Sent attachment previews are
+     released even if the chat closes before mlcd answers.

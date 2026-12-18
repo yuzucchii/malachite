@@ -15,12 +15,14 @@ type ToggleHandler = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
 pub struct Collapsible {
     id: ElementId,
     header: AnyElement,
+    accessible_name: SharedString,
     header_end: Option<AnyElement>,
     children: Vec<AnyElement>,
     open: Option<bool>,
     default_open: bool,
     on_toggle: Option<ToggleHandler>,
     bordered: bool,
+    embedded: bool,
     muted_header: bool,
 }
 
@@ -29,18 +31,26 @@ impl Collapsible {
         Self {
             id: id.into(),
             header: header.into_any_element(),
+            accessible_name: "details".into(),
             header_end: None,
             children: Vec::new(),
             open: None,
             default_open: false,
             on_toggle: None,
             bordered: false,
+            embedded: false,
             muted_header: true,
         }
     }
     /// Header from plain text.
     pub fn text(id: impl Into<ElementId>, title: impl Into<SharedString>) -> Self {
-        Self::new(id, div().min_w_0().truncate().child(title.into()))
+        let title = title.into();
+        Self::new(id, div().min_w_0().truncate().child(title.clone())).accessible_name(title)
+    }
+    /// Name of the content toggled by a custom header.
+    pub fn accessible_name(mut self, name: impl Into<SharedString>) -> Self {
+        self.accessible_name = name.into();
+        self
     }
     /// Controlled open state.
     pub fn open(mut self, open: bool) -> Self {
@@ -65,6 +75,11 @@ impl Collapsible {
     /// Draw the whole thing as a bordered card.
     pub fn bordered(mut self, bordered: bool) -> Self {
         self.bordered = bordered;
+        self
+    }
+    /// Fill an existing surface with a full-width hit target and flush sections.
+    pub fn embedded(mut self) -> Self {
+        self.embedded = true;
         self
     }
     /// Use the regular text color for the header instead of muted.
@@ -93,41 +108,77 @@ impl RenderOnce for Collapsible {
                 ))
             }
         };
-        let is_open = self.open.unwrap_or_else(|| state.as_ref().map(|s| *s.read(cx)).unwrap_or(false));
+        let is_open = self
+            .open
+            .unwrap_or_else(|| state.as_ref().map(|s| *s.read(cx)).unwrap_or(false));
         let t = cx.theme();
-        let (text_color, hover_text) =
-            if self.muted_header { (t.colors.text_muted, t.colors.text) } else { (t.colors.text, t.colors.text) };
-        let on_toggle = self.on_toggle.clone();
+        let (text_color, hover_text) = if self.muted_header {
+            (t.colors.text_muted, t.colors.text)
+        } else {
+            (t.colors.text, t.colors.text)
+        };
+        let on_toggle = self.on_toggle;
+        let toggle = move |window: &mut Window, cx: &mut App| {
+            cx.stop_propagation();
+            let next = !is_open;
+            if let Some(state) = &state {
+                state.update(cx, |s, cx| {
+                    *s = next;
+                    cx.notify();
+                });
+            }
+            if let Some(f) = &on_toggle {
+                f(&next, window, cx);
+            }
+        };
+        let key_toggle = toggle.clone();
+        let accent = t.colors.accent;
+        let hover = t.colors.hover;
         let header = div()
             .id(self.id.clone())
+            .role(gpui::Role::Button)
+            .aria_expanded(is_open)
+            .aria_label(format!(
+                "{} {}",
+                if is_open { "Collapse" } else { "Expand" },
+                self.accessible_name
+            ))
+            .focusable()
+            .tab_stop(true)
+            .when(!self.embedded, |d| d.rounded(t.metrics.radius_sm))
+            .focus_visible(move |s| s.border_1().border_color(accent))
             .flex()
             .items_center()
             .gap(px(6.))
-            .min_h(px(24.))
+            .min_w_0()
+            .min_h(px(28.))
             .when(self.bordered, |d| d.px(t.metrics.gap))
+            .when(self.embedded, |d| {
+                d.min_h(t.metrics.row_height).px(px(12.)).gap(t.metrics.gap)
+            })
             .cursor_pointer()
             .text_color(text_color)
-            .hover(move |s| s.text_color(hover_text))
+            .hover(move |s| s.bg(hover).text_color(hover_text))
             .child(
                 div()
                     .flex_none()
-                    .w(px(10.))
-                    .text_size(px(9.))
-                    .child(if is_open { "▼" } else { "▶" }),
+                    .w(px(14.))
+                    .font_family(mlc_ui_theme::icons::FONT)
+                    .text_size(px(14.))
+                    .child(if is_open {
+                        crate::icons::CHEVRON_DOWN
+                    } else {
+                        crate::icons::CHEVRON_RIGHT
+                    }),
             )
             .child(div().flex_1().min_w_0().child(self.header))
             .children(self.header_end)
-            .on_click(move |_, window, cx| {
-                cx.stop_propagation();
-                let next = !is_open;
-                if let Some(state) = &state {
-                    state.update(cx, |s, cx| {
-                        *s = next;
-                        cx.notify();
-                    });
-                }
-                if let Some(f) = &on_toggle {
-                    f(&next, window, cx);
+            .on_click(move |_, window, cx| toggle(window, cx))
+            .on_key_down(move |ev, window, cx| {
+                // GPUI routes Enter and Space through on_click.
+                let arrow = if is_open { "left" } else { "right" };
+                if !ev.keystroke.modifiers.modified() && ev.keystroke.key == arrow {
+                    key_toggle(window, cx);
                 }
             });
         div()
@@ -135,7 +186,11 @@ impl RenderOnce for Collapsible {
             .flex_col()
             .w_full()
             .when(self.bordered, |d| {
-                d.border_1().border_color(t.colors.border).rounded(t.metrics.radius).bg(t.colors.surface).py(px(4.))
+                d.border_1()
+                    .border_color(t.colors.border)
+                    .rounded(t.metrics.radius)
+                    .bg(t.colors.surface)
+                    .py(px(4.))
             })
             .child(header)
             .when(is_open, |d| {
@@ -143,9 +198,8 @@ impl RenderOnce for Collapsible {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(t.metrics.gap_sm)
-                        .pl(px(16.))
-                        .pt(px(4.))
+                        .min_w_0()
+                        .when(!self.embedded, |d| d.gap(t.metrics.gap_sm).pt(px(4.)))
                         .when(self.bordered, |d| d.pr(t.metrics.gap).pb(px(4.)))
                         .children(self.children),
                 )

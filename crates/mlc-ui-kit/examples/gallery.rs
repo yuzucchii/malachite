@@ -33,6 +33,21 @@ fn main() {
 }
 ```
 
+A fence of 4 to 200 lines gets line numbers (and keeps its highlighting):
+
+```crates/demo/src/lib.rs
+/// Adds one.
+pub fn inc(x: u32) -> u32 {
+    x + 1 // never overflows here
+}
+```
+
+```diff:src/lib.rs
+@@ -1,2 +1,2 @@
+-fn b() {}
++fn b() -> u8 { 1 }
+```
+
 | Tool | Calls |
 |------|------:|
 | bash | 12 |
@@ -155,7 +170,8 @@ impl Render for Gallery {
             .overflow_y_scroll()
             .bg(c.background)
             .text_color(c.text)
-            .font_family(t.fonts.ui.clone())
+            // UI font plus the Phosphor fallback, so icons in plain text render too.
+            .font(t.ui_font())
             .text_size(t.metrics.text_base)
             .child(
                 div()
@@ -410,7 +426,17 @@ impl Render for Gallery {
                     )
                     // ── code
                     .child(Self::section("Code blocks", cx))
-                    .child(CodeBlock::new("code1", "let x = 42;\nprintln!(\"{x}\");").lang("rust").line_numbers(true))
+                    .child(CodeBlock::new("code1", "let x = 42;\nprintln!(\"{x}\");").lang("rust").syntax("rust").line_numbers(true))
+                    .child(CodeBlock::new("code2", "#[derive(Debug)]\nstruct S { name: &'static str } /* plain body */").lang("src/s.rs").syntax("rust"))
+                    .child(
+                        div()
+                            .rounded(t.metrics.radius)
+                            .border_1()
+                            .border_color(c.border)
+                            .bg(c.code_bg)
+                            .child(CodeBlock::new("embedded-in", "{\"path\": \"src/lib.rs\"}").lang("Input").syntax("json").embedded())
+                            .child(CodeBlock::new("embedded-out", "ok").lang("Output").embedded().header_end(Label::faint("0.2s"))),
+                    )
                     .child(CodeBlock::new("diff1", SAMPLE_DIFF).lang("diff").diff(true))
                     .child(Divider::horizontal())
                     // ── markdown

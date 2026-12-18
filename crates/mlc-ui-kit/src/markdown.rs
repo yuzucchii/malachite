@@ -4,7 +4,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::highlight::{SyntaxSpan, highlight};
+use crate::highlight::{SyntaxSpan, fence_language, highlight};
 
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
@@ -107,7 +107,8 @@ pub enum Block {
 pub struct CodeHighlight {
     /// The code with tabs expanded to four spaces (what the block shows).
     pub code: Arc<str>,
-    /// Spans over `code` (empty without a language or for unknown ones).
+    /// Spans over `code` (empty without a language or for unknown ones). The fence label may
+    /// be a path (`src/main.rs`): its extension names the language ([`fence_language`]).
     pub spans: Arc<[SyntaxSpan]>,
 }
 
@@ -171,7 +172,7 @@ pub fn code_highlights(blocks: &[Block]) -> Vec<CodeHighlight> {
             match b {
                 Block::CodeBlock { lang, code } => {
                     let code: Arc<str> = if code.contains('\t') { code.replace('\t', "    ").into() } else { code.as_str().into() };
-                    let spans = lang.as_deref().map(|l| highlight(&code, l)).unwrap_or_default();
+                    let spans = lang.as_deref().map(|l| highlight(&code, fence_language(l))).unwrap_or_default();
                     out.push(CodeHighlight { code, spans: spans.into() });
                 }
                 Block::List { items, .. } => items.iter().for_each(|it| walk(&it.blocks, out)),

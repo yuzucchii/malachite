@@ -1,14 +1,26 @@
 [package]
 name = "mlc-ui-theme"
-description = "Design tokens and theme Global for the Malachite GPUI app."
+description = "Design tokens, embedded fonts/icons and theme Global for the Malachite GPUI app."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Real frosted snapshots under popups (scene readback through `Window::render_to_image`).
+# Off (default): shade-only frost. `render_to_image` only exists with gpui's `test-support`;
+# the app must also enable `gpui_platform/test-support` so the Metal backend implements it
+# (without it the readback fails and frost stays shade-only).
+frost-blur = ["gpui/test-support"]
+
 [dependencies]
 gpui.workspace = true
 serde.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+gpui = { workspace = true, features = ["test-support"] }
+# `current_text_system`: the real Core Text system without a Platform, to check that the
+# embedded fonts load under the family names `Fonts::default()` uses.
+gpui_platform = { workspace = true, features = ["text-system"] }

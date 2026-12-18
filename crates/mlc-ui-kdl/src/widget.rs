@@ -14,6 +14,7 @@ use gpui::{
     WeakEntity, Window, div, px, rgba,
 };
 use mlc_protocol::subzero::ProcState;
+use mlc_ui_kit::panel::INSET;
 use mlc_ui_kit::{Badge, Button, ButtonSize, ButtonVariant, Divider, DotStatus, StatusDot, Tooltip};
 use mlc_ui_state::AppStore;
 use mlc_ui_theme::{ActiveTheme, Theme};
@@ -21,7 +22,7 @@ use mlc_ui_workspace::{Widget, WidgetRegistry};
 
 use crate::action::Action;
 use crate::ast::{Align, Justify, Len, TextSize, Variant, Weight, WidgetDoc, parse_hex};
-use crate::library::{KdlLibrary, kind_of};
+use crate::library::{KdlLibrary, icon_of, kind_of};
 use crate::resolve::{RNode, RStyle, Resolved, resolve};
 
 /// Dispatched (on the focused element) by `open_widget <kind>` when no
@@ -261,9 +262,7 @@ impl Widget for KdlWidget {
         }
     }
 
-    fn icon(&self, _cx: &App) -> Option<SharedString> {
-        Some(self.doc.as_ref().and_then(|d| d.icon.clone()).unwrap_or_else(|| "◇".into()).into())
-    }
+    fn icon(&self, _cx: &App) -> Option<SharedString> { Some(icon_of(self.doc.as_deref()).into()) }
 
     fn focus_handle(&self, _cx: &App) -> Option<FocusHandle> { Some(self.focus.clone()) }
 }
@@ -290,6 +289,7 @@ pub fn theme_color(name: &str, t: &Theme) -> Option<Hsla> {
         "muted" => c.text_muted,
         "faint" => c.text_faint,
         "accent" => c.accent,
+        "accent-hover" => c.accent_hover,
         "accent-text" => c.accent_text,
         "accent-subtle" => c.accent_subtle,
         "success" => c.success,
@@ -305,6 +305,10 @@ pub fn theme_color(name: &str, t: &Theme) -> Option<Hsla> {
         "selected" => c.selected,
         "hover" => c.hover,
         "code" => c.code_bg,
+        "code-text" => c.code_text,
+        "added" => c.diff_added_text,
+        "removed" => c.diff_removed_text,
+        "scrollbar" => c.scrollbar,
         "idle" => c.status_idle,
         "busy" => c.status_busy,
         "waiting" => c.status_waiting,
@@ -387,6 +391,9 @@ struct RenderCx<'a> {
     uid: u64,
     /// Running counter: ids stay stable while the tree's shape does.
     next_id: Cell<usize>,
+    /// The next column rendered is the root one and gets the standard panel insets
+    /// (the `widget` node set no `padding`). Taken by the first column.
+    root_inset: Cell<bool>,
 }
 
 impl RenderCx<'_> {
@@ -427,6 +434,10 @@ fn render_node(n: &RNode, r: &RenderCx<'_>) -> AnyElement {
                 el = el.flex_wrap();
             }
             el = base(el, style, t);
+            if r.root_inset.take() {
+                // Inside the scrolled box, so content scrolls to the pane's edge.
+                el = el.px(px(INSET)).pt(px(4.)).pb(px(INSET));
+            }
             el = el.children(children.iter().map(|c| render_node(c, r)));
             match (&style.tooltip, style.scroll) {
                 (None, false) => el.into_any_element(),
@@ -546,21 +557,9 @@ impl Render for KdlWidget {
         let t = cx.theme().clone();
         let c = &t.colors;
         let uid = cx.entity_id().as_u64();
-        let mut root = div()
-            .id(SharedString::from(format!("kdl-widget-{uid}")))
-            .key_context("KdlWidget")
-            .track_focus(&self.focus)
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap(t.metrics.gap_sm)
-            .p(t.metrics.gap)
-            .bg(c.background)
-            .text_color(c.text)
-            .text_size(t.metrics.text_base)
-            .font_family(t.fonts.ui.clone());
+        let mut notices = Vec::new();
         if self.missing || self.removed {
-            root = root.child(notice(
+            notices.push(notice(
                 format!("widget removed: widgets/{}.kdl no longer exists", self.stem),
                 c.text_muted,
                 c.surface,
@@ -574,24 +573,50 @@ impl Render for KdlWidget {
             } else {
                 format!("widgets/{}.kdl: {e}", self.stem)
             };
-            root = root.child(notice(text, c.danger, c.danger.opacity(0.12), &t, "kdl-error"));
+            notices.push(notice(text, c.danger, c.danger.opacity(0.12), &t, "kdl-error"));
         }
         if let Some(e) = &self.action_error {
-            root = root.child(notice(e.clone(), c.warning, c.warning.opacity(0.12), &t, "kdl-action-error"));
+            notices.push(notice(e.clone(), c.warning, c.warning.opacity(0.12), &t, "kdl-action-error"));
+        }
+        // Notices sit on the pane's insets, above the body.
+        let strip = |children: Vec<AnyElement>| {
+            div().flex().flex_none().flex_col().gap(t.metrics.gap_sm).px(px(INSET)).children(children)
+        };
+        let mut root = div()
+            .id(SharedString::from(format!("kdl-widget-{uid}")))
+            .key_context("KdlWidget")
+            .track_focus(&self.focus)
+            .size_full()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .gap(t.metrics.gap_sm)
+            .font(t.ui_font())
+            .text_color(c.text)
+            .text_size(t.metrics.text_base);
+        if !notices.is_empty() {
+            root = root.pt(px(4.)).child(strip(notices));
         }
         if let Some(res) = self.resolved.clone()
             && !(self.removed || self.missing)
         {
-            let rcx = RenderCx { t: &t, widget: cx.entity().downgrade(), uid, next_id: Cell::new(0) };
+            let inset = self.doc.as_ref().is_none_or(|d| d.style.padding.is_none());
+            let rcx = RenderCx {
+                t: &t,
+                widget: cx.entity().downgrade(),
+                uid,
+                next_id: Cell::new(0),
+                root_inset: Cell::new(inset),
+            };
             root = root.child(render_node(&res.root, &rcx));
             if res.truncated {
-                root = root.child(notice(
+                root = root.pb(t.metrics.gap).child(strip(vec![notice(
                     format!("widget truncated at {} nodes", crate::resolve::MAX_NODES),
                     c.text_muted,
                     c.surface,
                     &t,
                     "kdl-truncated",
-                ));
+                )]));
             }
         }
         root

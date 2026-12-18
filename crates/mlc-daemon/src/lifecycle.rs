@@ -98,6 +98,9 @@ impl Activity {
         }
     }
 
+    /// The agent is gone (removed): drop its entry.
+    pub fn forget(&self, id: AgentId) { self.inner.lock().remove(&id); }
+
     /// The agent was used (turned on, spawned) now.
     pub fn touch(&self, store: &Store, id: AgentId) {
         let now = now_ms();
@@ -336,7 +339,7 @@ impl Core {
         // An agent in error may still have its actor: retry from a fresh one.
         let old = self.agents.write().remove(&info.id);
         if let Some(rt) = old {
-            stop_rt(&rt).await;
+            stop_rt(&rt, self.cfg.stop_timeout).await;
         }
         let mut stored = self.store.get_agent(info.id)?.ok_or_else(|| RpcError::not_found(format!("agent {}", info.id)))?;
         // Keep the live counters the stopped actor had.
@@ -391,7 +394,7 @@ impl Core {
     }
 
     /// Record an error state (bringing the agent online failed).
-    fn fail(&self, info: &AgentInfo, error: &str) {
+    pub(crate) fn fail(&self, info: &AgentInfo, error: &str) {
         match self.store.update_agent(info.id, |a| a.state = AgentState::Failed { error: error.to_string() }) {
             Ok(a) => self.publish(Event::AgentUpserted(a)),
             Err(e) => tracing::warn!("update agent {:?}: {e}", info.id),

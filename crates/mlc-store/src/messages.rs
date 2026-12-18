@@ -84,7 +84,52 @@ impl Store {
         })
     }
 
+    /// Insert many new messages in one transaction, in order (all or none:
+    /// an id that already exists fails the whole batch). Thread `updated_ms`
+    /// is bumped as for [`Store::insert_message`].
+    pub fn insert_messages(&self, msgs: &[Message]) -> Result<()> {
+        self.write(|c| {
+            for m in msgs {
+                write_message(c, m, false)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn get_message(&self, id: MessageId) -> Result<Option<Message>> { self.read(|c| get_message_on(c, id)) }
+
+    /// A room's messages **oldest first**, up to and including `through`
+    /// (the whole room when `None`), and the creation time of the message
+    /// that follows `through` (`None` when it is the last one, or for the
+    /// whole room). `NotFound` if `through` is not a message of `room`.
+    pub fn messages_through(&self, room: Room, through: Option<MessageId>) -> Result<(Vec<Message>, Option<u64>)> {
+        let channel = room.channel.to_string();
+        let thread = room.thread.map(|t| t.to_string());
+        self.read(|c| {
+            let tx = c.unchecked_transaction()?; // one snapshot for the cut and the rows
+            let cut: i64 = match through {
+                None => i64::MAX,
+                Some(id) => tx
+                    .prepare_cached("SELECT seq FROM messages WHERE id = ?1 AND channel = ?2 AND thread IS ?3")?
+                    .query_row(params![id.to_string(), channel, thread], |r| r.get(0))
+                    .optional()?
+                    .ok_or_else(|| StoreError::not_found(format!("message {id} in this room")))?,
+            };
+            let rows = tx
+                .prepare_cached(&format!("SELECT {MSG_COLS} FROM messages WHERE channel = ?1 AND thread IS ?2 AND seq <= ?3 ORDER BY seq"))?
+                .query_map(params![channel, thread, cut], message_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let next: Option<i64> = if through.is_none() {
+                None
+            } else {
+                tx.prepare_cached("SELECT created_ms FROM messages WHERE channel = ?1 AND thread IS ?2 AND seq > ?3 ORDER BY seq LIMIT 1")?
+                    .query_row(params![channel, thread, cut], |r| r.get(0))
+                    .optional()?
+            };
+            tx.commit()?;
+            Ok((rows, next.map(|ms| ms.max(0) as u64)))
+        })
+    }
 
     /// Read-modify-write a message atomically. `f` may not change the id.
     pub fn update_message(&self, id: MessageId, f: impl FnOnce(&mut Message)) -> Result<Message> {
@@ -157,6 +202,18 @@ impl Store {
 
     pub fn delete_message(&self, id: MessageId) -> Result<bool> {
         self.write(|c| Ok(c.prepare_cached("DELETE FROM messages WHERE id = ?1")?.execute([id.to_string()])? > 0))
+    }
+
+    /// Delete every message of one room (a text channel, or one forum thread;
+    /// a channel's threads are other rooms and keep theirs). The room itself
+    /// stays, and so does a thread's `updated_ms`. Returns how many were deleted.
+    pub fn delete_room_messages(&self, room: Room) -> Result<u64> {
+        self.write(|c| {
+            let n = c
+                .prepare_cached("DELETE FROM messages WHERE channel = ?1 AND thread IS ?2")?
+                .execute(params![room.channel.to_string(), room.thread.map(|t| t.to_string())])?;
+            Ok(n as u64)
+        })
     }
 
     /// All messages still marked `Streaming` (oldest first).
