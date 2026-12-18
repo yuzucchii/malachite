@@ -19,9 +19,12 @@
 //!   [`attachment`] (files on messages) and [`slash`] (composer commands).
 //! * GUI port: [`manage`] (posts, messages, clearing, editing / removing and
 //!   forking) and [`files`] (read-only project files for the explorer).
+//! * [`appearance`] — the icons and colors a text channel can take instead of `#`
+//!   (`Request::SetChannelIcon`).
 //!
 //! Changing anything here is a cross-team change: keep it additive.
 
+pub mod appearance;
 pub mod attachment;
 pub mod cron;
 pub mod files;

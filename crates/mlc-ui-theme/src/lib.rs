@@ -391,6 +391,39 @@ pub fn color_for(key: &str) -> Hsla {
     c(ACCENTS[h as usize % ACCENTS.len()])
 }
 
+/// Shades of the channel icon colors as `(name, dark theme, light theme)`. The names are those of
+/// `mlc_protocol::appearance::CHANNEL_COLORS`, in the same order (a test in `mlc-ui-nav` holds the two
+/// lists together). The dark shades are the app's soft accents; the light ones are darker, so that every
+/// color keeps 3:1 (WCAG for graphics) against the sidebar, the canvas and the selected row in both
+/// themes, which a test here checks.
+const CHANNEL_COLORS: [(&str, u32, u32); 9] = [
+    ("red", 0xf58587, 0xc9332f),
+    ("orange", 0xf0a060, 0xc2500f),
+    ("yellow", 0xf1c77b, 0x946200),
+    ("green", 0x99d49f, 0x2a7d3b),
+    ("teal", 0x85d5c9, 0x0f7a6e),
+    ("sky", 0x91cfef, 0x0a74a8),
+    ("blue", 0x7ea6ff, 0x2f5bd9),
+    ("purple", 0xc5abf6, 0x7a45d6),
+    ("pink", 0xeb9cc2, 0xc22a78),
+];
+
+impl Theme {
+    /// The colors a channel icon can take in this theme, as `(name, color)` in the picker's order.
+    /// "No color" (the default tone) is not one of them.
+    pub fn channel_palette(&self) -> [(&'static str, Hsla); CHANNEL_COLORS.len()] {
+        let dark = self.appearance == Appearance::Dark;
+        CHANNEL_COLORS.map(|(name, dark_shade, light_shade)| (name, c(if dark { dark_shade } else { light_shade })))
+    }
+
+    /// The color of the channel icon color `name` in this theme. `None` for `None` and for a name this
+    /// build doesn't know (a newer client chose it): the caller then keeps the default tone.
+    pub fn channel_color(&self, name: Option<&str>) -> Option<Hsla> {
+        let name = name?;
+        self.channel_palette().into_iter().find(|(known, _)| *known == name).map(|(_, color)| color)
+    }
+}
+
 /// Which control asked for a context menu (see [`control_menu`]).
 #[derive(Clone)]
 pub enum Control {
@@ -532,6 +565,59 @@ mod tests {
         for bg in [c.background, c.sidebar, c.surface, c.elevated] {
             assert!(contrast(c.border, bg) >= 3.0, "border on {bg:?}");
             assert!(contrast(c.text_faint, bg) > contrast(Theme::light().colors.text_faint, bg));
+        }
+    }
+    /// A color composited over an opaque background, as the screen shows it.
+    fn over(background: Hsla, overlay: Hsla) -> Hsla {
+        let (over, mut back) = (gpui::Rgba::from(overlay), gpui::Rgba::from(background));
+        back.r += (over.r - back.r) * over.a;
+        back.g += (over.g - back.g) * over.a;
+        back.b += (over.b - back.b) * over.a;
+        back.a = 1.;
+        back.into()
+    }
+    #[test]
+    fn channel_colors_read_on_every_surface() {
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            for high_contrast in [false, true] {
+                let t = Theme::desktop_for(appearance, 0, high_contrast);
+                let c = &t.colors;
+                for (name, color) in t.channel_palette() {
+                    for bg in [c.background, c.sidebar, c.surface, c.elevated, c.code_bg] {
+                        assert!(contrast(color, bg) >= 3.0, "{name} on {bg:?} in {appearance:?}: {}", contrast(color, bg));
+                        for overlay in [c.hover, c.selected, c.accent_subtle] {
+                            let ratio = contrast(color, over(bg, overlay));
+                            assert!(ratio >= 3.0, "{name} on {bg:?} + {overlay:?} in {appearance:?}: {ratio}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn channel_colors_are_distinct_and_looked_up_by_name() {
+        for t in [Theme::dark(), Theme::light()] {
+            let palette = t.channel_palette();
+            for (i, (a_name, a)) in palette.iter().enumerate() {
+                assert_eq!(t.channel_color(Some(a_name)), Some(*a));
+                let a = gpui::Rgba::from(*a);
+                for (b_name, b) in &palette[i + 1..] {
+                    assert_ne!(a_name, b_name);
+                    let b = gpui::Rgba::from(*b);
+                    // Distance in 0..=255 RGB: swatches must not blur into each other.
+                    let d = ((a.r - b.r).powi(2) + (a.g - b.g).powi(2) + (a.b - b.b).powi(2)).sqrt() * 255.;
+                    assert!(d >= 35., "{a_name} and {b_name} are only {d} apart in {:?}", t.appearance);
+                }
+            }
+            // The default tone and names from the future are not colors.
+            assert_eq!(t.channel_color(None), None);
+            assert_eq!(t.channel_color(Some("")), None);
+            assert_eq!(t.channel_color(Some("ultraviolet")), None);
+        }
+        // Light and dark shades differ: the same name must not look the same on both.
+        for (dark, light) in Theme::dark().channel_palette().into_iter().zip(Theme::light().channel_palette()) {
+            assert_eq!(dark.0, light.0);
+            assert_ne!(dark.1, light.1, "{}", dark.0);
         }
     }
     #[test]

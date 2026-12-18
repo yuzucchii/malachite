@@ -372,6 +372,13 @@ impl MalachiteRoot {
         if matches!(target, Surface::Project(_) | Surface::Room(_) | Surface::Forum(_) | Surface::Agent(_)) && store.can_rename(target) {
             rows.push(Entry::new(ic::PENCIL, "Rename…", Dialog(DialogRequest::Rename(target.clone()))).key("f2"));
         }
+        // Text channels only (forums keep their icon); hidden when this mlcd can't change it.
+        if let Surface::Room(room) = target
+            && room.thread.is_none()
+            && store.can_set_channel_icon(room.channel)
+        {
+            rows.push(Entry::new(ic::SHAPES, "Change icon…", Dialog(DialogRequest::ChannelIcon(room.channel))));
+        }
         if matches!(target, Surface::Create | Surface::Workspace | Surface::Project(_) | Surface::Room(_)) {
             rows.push(new_agent);
         }

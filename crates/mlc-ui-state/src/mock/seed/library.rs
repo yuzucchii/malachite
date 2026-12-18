@@ -120,6 +120,28 @@ const COMPONENTS: &[(&str, &str, &str, &str, &str)] = &[
     ),
 ];
 
+/// The icon and color a showcase discussion channel was given, so the sidebar of `malachite --mock`
+/// shows chosen icons beside the default `#`.
+fn showcase_look(channel: &str) -> Option<(&'static str, &'static str)> {
+    Some(match channel {
+        "contracts" => ("check-square", "blue"),
+        "accessibility" => ("heart", "pink"),
+        "offline" => ("cloud", "sky"),
+        "ranking" => ("chart-bar", "orange"),
+        "replication" => ("database", "teal"),
+        "terminal" => ("terminal-window", "green"),
+        "dashboards" => ("chart-bar", "purple"),
+        "data-quality" => ("flask", "yellow"),
+        "shortcuts" => ("lightning", "yellow"),
+        "reports" => ("book-open", "red"),
+        "traffic" => ("globe", "sky"),
+        "queues" => ("package", "orange"),
+        "compatibility" => ("puzzle-piece", "purple"),
+        "permissions" => ("shield-check", "green"),
+        _ => return None,
+    })
+}
+
 pub(super) fn populate(inner: &Arc<MockInner>, db: &mut Db) {
     let now = now_ms();
     let count = PRODUCTS.len() * COMPONENTS.len();
@@ -151,7 +173,7 @@ pub(super) fn populate(inner: &Arc<MockInner>, db: &mut Db) {
         });
 
         // Insert in display order without recounting all preceding projects' channels.
-        let mut add = |position, kind, label: &str, topic| {
+        let mut add = |position, kind, label: &str, topic, look: Option<(&str, &str)>| {
             let id = ChannelId::new();
             db.channels.push(Channel {
                 id,
@@ -161,16 +183,26 @@ pub(super) fn populate(inner: &Arc<MockInner>, db: &mut Db) {
                 topic: Some(topic),
                 position,
                 created_ms,
+                icon: look.map(|(icon, _)| icon.into()),
+                icon_color: look.map(|(_, color)| color.into()),
             });
             id
         };
-        let general = Room::channel(add(0, ChannelKind::Text, "general", format!("{name} · {records}")));
-        let focus = Room::channel(add(1, ChannelKind::Text, channel, format!("Review {flag} for {records}")));
+        // `#general` keeps the default look, the discussion channel has its own.
+        let general = Room::channel(add(0, ChannelKind::Text, "general", format!("{name} · {records}"), None));
+        let focus = Room::channel(add(
+            1,
+            ChannelKind::Text,
+            channel,
+            format!("Review {flag} for {records}"),
+            showcase_look(channel),
+        ));
         let forum = add(
             2,
             ChannelKind::Forum,
             ["tasks", "triage", "roadmap"][i % 3],
             format!("{name} backlog"),
+            None,
         );
 
         let files = 48 + (i as u64 * 73) % 1600;
@@ -417,6 +449,18 @@ mod tests {
     use mlc_protocol::subzero::ProcOwner;
     use std::collections::{HashMap, HashSet};
     use std::time::Duration;
+
+    /// Every discussion channel of the showcase has a look mlcd would accept.
+    #[test]
+    fn every_showcase_look_is_a_valid_name() {
+        for (module, _, channel, _, _) in COMPONENTS {
+            let (icon, color) = showcase_look(channel).unwrap_or_else(|| panic!("#{channel} of {module} has no look"));
+            use mlc_protocol::appearance::{check_color, check_icon};
+            assert_eq!(check_icon(Some(icon)), Ok(Some(icon.to_owned())), "#{channel}");
+            assert_eq!(check_color(Some(color)), Ok(Some(color.to_owned())), "#{channel}");
+        }
+        assert_eq!(showcase_look("general"), None, "#general keeps the default");
+    }
 
     fn source(seed: MockSeed) -> MockSource {
         MockSource::with_seed(MockOptions { word_delay: Duration::ZERO, ..MockOptions::default() }, seed)

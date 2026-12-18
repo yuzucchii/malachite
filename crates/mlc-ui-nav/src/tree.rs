@@ -78,6 +78,9 @@ pub enum NavRow {
         id: ChannelId,
         category: CategoryId,
         name: String,
+        /// The icon shown instead of `#` and its color, as names (`None` = the defaults).
+        icon: Option<String>,
+        icon_color: Option<String>,
         flags: RoomFlags,
     },
     Forum {
@@ -297,6 +300,8 @@ pub(crate) fn flatten_projects(state: &StoreState, opts: &TreeOptions, projects:
                     id: ch.id,
                     category: cat.id,
                     name: ch.name.clone(),
+                    icon: ch.icon.clone(),
+                    icon_color: ch.icon_color.clone(),
                     flags: flags(state, Room::channel(ch.id)),
                 }),
                 ChannelKind::Forum => push_forum(state, opts, ch, &mut rows),
@@ -382,6 +387,8 @@ fn push_selected_only(state: &StoreState, ch: &Channel, sel: Room, rows: &mut Ve
             id: ch.id,
             category: ch.category,
             name: ch.name.clone(),
+            icon: ch.icon.clone(),
+            icon_color: ch.icon_color.clone(),
             flags: flags(state, sel),
         }),
         (ChannelKind::Forum, Some(tid)) => {
@@ -431,6 +438,8 @@ pub(crate) mod tests {
             topic: None,
             position,
             created_ms: 1,
+            icon: None,
+            icon_color: None,
         };
         let general = ch(a.id, "general", ChannelKind::Text, 0);
         let forum = ch(a.id, "tasks", ChannelKind::Forum, 1);
@@ -519,6 +528,35 @@ pub(crate) mod tests {
         assert_eq!(opts.order[&forum].len(), 8);
         assert!(opts.reposition(&f.state, "projects", &format!("cat-{}", f.cat_b), &cat));
         assert_eq!(&keys(&flatten_tree(&f.state, &opts))[..3], &["C:beta", "empty", "C:alpha"]);
+    }
+
+    /// A text channel's chosen icon and color reach its row, also when its project is folded and
+    /// only the selected channel is kept in view; rows of unchosen channels carry the defaults.
+    #[test]
+    fn channel_rows_carry_the_chosen_icon_and_color() {
+        let mut f = fixture();
+        let mut general = f.state.channel(f.general).unwrap().clone();
+        general.icon = Some("rocket-launch".into());
+        general.icon_color = Some("teal".into());
+        f.state.upsert_channel(general);
+        let look = |rows: &[NavRow], id: ChannelId| {
+            rows.iter().find_map(|r| match r {
+                NavRow::Channel { id: row, icon, icon_color, .. } if *row == id => Some((icon.clone(), icon_color.clone())),
+                _ => None,
+            })
+        };
+        let rows = flatten_tree(&f.state, &TreeOptions::default());
+        assert_eq!(look(&rows, f.general), Some((Some("rocket-launch".into()), Some("teal".into()))));
+        assert_eq!(look(&rows, f.random), Some((None, None)), "an unchosen channel keeps the defaults");
+        // A forum row has no icon of its own to change.
+        assert!(rows.iter().any(|r| matches!(r, NavRow::Forum { id, .. } if *id == f.forum)));
+
+        f.state.select_room(Some(Room::channel(f.general)));
+        let mut opts = TreeOptions::default();
+        opts.collapsed_categories.insert(f.cat_a);
+        let rows = flatten_tree(&f.state, &opts);
+        assert_eq!(look(&rows, f.general), Some((Some("rocket-launch".into()), Some("teal".into()))), "the kept row looks the same");
+        assert_eq!(look(&rows, f.random), None, "the folded project hides its other channels");
     }
 
     #[test]

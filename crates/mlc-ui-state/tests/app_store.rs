@@ -136,7 +136,7 @@ impl DataSource for FakeSource {
 #[gpui::test]
 fn app_store_refetches_raced_streaming_message(cx: &mut TestAppContext) {
     let cat = Category { id: CategoryId::new(), name: "p".into(), root: "/tmp".into(), position: 0, created_ms: 1 };
-    let chan = Channel { id: ChannelId::new(), category: cat.id, name: "general".into(), kind: ChannelKind::Text, topic: None, position: 0, created_ms: 1 };
+    let chan = Channel { id: ChannelId::new(), category: cat.id, name: "general".into(), kind: ChannelKind::Text, topic: None, position: 0, created_ms: 1, icon: None, icon_color: None };
     let room = Room::channel(chan.id);
     let streaming = Message {
         id: MessageId::new(),
@@ -273,7 +273,7 @@ fn app_store_subzero_slice(cx: &mut TestAppContext) {
 #[gpui::test]
 fn app_store_subzero_unavailable(cx: &mut TestAppContext) {
     let cat = Category { id: CategoryId::new(), name: "p".into(), root: "/tmp".into(), position: 0, created_ms: 1 };
-    let chan = Channel { id: ChannelId::new(), category: cat.id, name: "general".into(), kind: ChannelKind::Text, topic: None, position: 0, created_ms: 1 };
+    let chan = Channel { id: ChannelId::new(), category: cat.id, name: "general".into(), kind: ChannelKind::Text, topic: None, position: 0, created_ms: 1, icon: None, icon_color: None };
     let src = Arc::new(FakeSource { cat, chan, history: Default::default(), history_calls: Default::default(), subs: Default::default() });
     let store = cx.update(|cx| AppStore::init(src.clone(), cx));
     cx.run_until_parked();
@@ -286,7 +286,7 @@ fn app_store_subzero_unavailable(cx: &mut TestAppContext) {
 
 fn fake_source(history: Vec<Message>) -> (Arc<FakeSource>, Room, Category) {
     let cat = Category { id: CategoryId::new(), name: "p".into(), root: "/tmp".into(), position: 0, created_ms: 1 };
-    let chan = Channel { id: ChannelId::new(), category: cat.id, name: "general".into(), kind: ChannelKind::Text, topic: None, position: 0, created_ms: 1 };
+    let chan = Channel { id: ChannelId::new(), category: cat.id, name: "general".into(), kind: ChannelKind::Text, topic: None, position: 0, created_ms: 1, icon: None, icon_color: None };
     let room = Room::channel(chan.id);
     let history = history.into_iter().map(|mut m| {
         m.room = room;

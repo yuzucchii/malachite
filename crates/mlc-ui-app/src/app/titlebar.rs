@@ -9,7 +9,7 @@
 //! down so a click on them never starts a drag.
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    App, ClickEvent, Context, Entity, FontWeight, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
+    App, ClickEvent, Context, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
     ParentElement as _, Pixels, Point, Render, SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window,
     WindowControlArea, div, point, px, svg,
 };
@@ -35,7 +35,9 @@ pub(crate) fn traffic_light_position(caption: Pixels) -> Point<Pixels> {
 #[derive(Clone, Debug, Default, PartialEq)]
 struct ChromeSnapshot {
     project: Option<(CategoryId, String)>,
-    item: Option<(Surface, String, Option<&'static str>)>,
+    /// What is open: its surface, name, icon glyph and the name of the icon's color (a text channel
+    /// may have been given both; the theme turns the name into a color when drawing).
+    item: Option<(Surface, String, Option<&'static str>, Option<String>)>,
     /// Tooltips only while nothing modal is open (they would cover it).
     tips: bool,
 }
@@ -110,9 +112,9 @@ impl TitleBar {
                 item = Some(match forum {
                     Some(ch) => {
                         project_id = Some(ch.category);
-                        (Surface::Forum(ch.id), ch.name.clone(), Some(ic::FORUM))
+                        (Surface::Forum(ch.id), ch.name.clone(), Some(ic::FORUM), None)
                     }
-                    None => (Surface::Workspace, "Forum".to_string(), Some(ic::FORUM)),
+                    None => (Surface::Workspace, "Forum".to_string(), Some(ic::FORUM), None),
                 });
             }
             Some(w) if matches!(kind.as_ref(), "agents" | "diff" | "symbols" | "files" | "orchestration") => {
@@ -126,11 +128,11 @@ impl TitleBar {
                 let title = w.title(cx);
                 let base = title.split(" · ").next().unwrap_or_default();
                 let name = if all { format!("{base} · All projects") } else { base.to_string() };
-                item = Some((Surface::Workspace, name, None));
+                item = Some((Surface::Workspace, name, None, None));
             }
             Some(w) if !matches!(kind.as_ref(), "chat" | "sidebar") => {
                 project_id = None;
-                item = Some((Surface::Workspace, w.title(cx).to_string(), None));
+                item = Some((Surface::Workspace, w.title(cx).to_string(), None, None));
             }
             _ => {
                 let room = active
@@ -142,9 +144,12 @@ impl TitleBar {
                     project_id = store.category_of_room(room).or(project_id);
                     let title = store.room_title(room);
                     item = Some(if room.thread.is_none() {
-                        (Surface::Room(room), title.strip_prefix('#').unwrap_or(&title).to_owned(), Some(ic::HASH))
+                        let channel = store.channel(room.channel);
+                        let icon = ic::channel_icon(channel.and_then(|c| c.icon.as_deref()));
+                        let name = title.strip_prefix('#').unwrap_or(&title).to_owned();
+                        (Surface::Room(room), name, Some(icon), channel.and_then(|c| c.icon_color.clone()))
                     } else {
-                        (Surface::Room(room), title, Some(ic::CHAT))
+                        (Surface::Room(room), title, Some(ic::CHAT), None)
                     });
                 }
             }
@@ -177,7 +182,12 @@ impl Render for TitleBar {
         let tips = self.snapshot.tips;
         let control = t.metrics.control_height();
 
-        let breadcrumb = |id: &'static str, title: String, surface: Surface, symbol: Option<&'static str>, cx: &mut Context<Self>| {
+        let breadcrumb = |id: &'static str,
+                          title: String,
+                          surface: Surface,
+                          symbol: Option<&'static str>,
+                          tint: Option<Hsla>,
+                          cx: &mut Context<Self>| {
             let is_project = matches!(surface, Surface::Project(_));
             let right = surface.clone();
             let hint = format!("{} · {}", title, if is_project { "Project actions" } else { "Search workspace" });
@@ -200,7 +210,9 @@ impl Render for TitleBar {
                 .font_weight(if is_project { FontWeight::NORMAL } else { FontWeight::MEDIUM })
                 .hover(|d| d.bg(c.hover).text_color(c.text))
                 .focus_visible(|d| d.bg(c.selected).text_color(c.text))
-                .when_some(symbol, |d, glyph| d.child(div().flex_none().text_size(px(15.)).text_color(c.text_faint).child(glyph)))
+                .when_some(symbol, |d, glyph| {
+                    d.child(div().flex_none().text_size(px(15.)).text_color(tint.unwrap_or(c.text_faint)).child(glyph))
+                })
                 .child(div().min_w_0().truncate().child(title))
                 .on_mouse_down(MouseButton::Left, keep_down)
                 .on_click(cx.listener(move |this, e: &ClickEvent, w, cx| {
@@ -230,14 +242,16 @@ impl Render for TitleBar {
         }
         if let Some((id, name)) = project {
             location = location.child(
-                breadcrumb("path-project", name, Surface::Project(id), Some(ic::FOLDER), cx).max_w(px(if wide { 196. } else { 138. })),
+                breadcrumb("path-project", name, Surface::Project(id), Some(ic::FOLDER), None, cx)
+                    .max_w(px(if wide { 196. } else { 138. })),
             );
             if item.is_some() {
                 location = location.child(div().flex_none().text_size(px(11.)).text_color(c.text_faint).child(ic::CHEVRON_RIGHT));
             }
         }
-        if let Some((surface, name, glyph)) = item {
-            location = location.child(breadcrumb("path-item", name, surface, glyph, cx).max_w(px(if wide { 300. } else { 205. })));
+        if let Some((surface, name, glyph, color)) = item {
+            let tint = t.channel_color(color.as_deref());
+            location = location.child(breadcrumb("path-item", name, surface, glyph, tint, cx).max_w(px(if wide { 300. } else { 205. })));
         }
 
         let search_key = keys::label("secondary-k");

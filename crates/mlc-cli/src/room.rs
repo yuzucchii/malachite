@@ -641,6 +641,8 @@ mod tests {
             topic: None,
             position: 0,
             created_ms: 0,
+            icon: None,
+            icon_color: None,
         }
     }
     fn thread(ch: &Channel, title: &str) -> ForumThread {

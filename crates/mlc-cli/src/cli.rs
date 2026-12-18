@@ -368,6 +368,24 @@ pub enum ChCmd {
     },
     /// Rename a channel.
     Rename { channel: String, name: String },
+    /// Choose a text channel's icon and the icon's color, by name (`--list` shows them).
+    /// A name left out keeps what the channel has; `default` brings back the `#` / no color.
+    Icon {
+        /// project/#channel
+        #[arg(required_unless_present = "list")]
+        channel: Option<String>,
+        /// Icon name, e.g. `rocket-launch`.
+        icon: Option<String>,
+        /// Color name, e.g. `teal`.
+        #[arg(long)]
+        color: Option<String>,
+        /// Back to the `#` icon with no color.
+        #[arg(long, conflicts_with_all = ["icon", "color"])]
+        reset: bool,
+        /// List the icon and color names (needs no daemon).
+        #[arg(long, conflicts_with_all = ["channel", "icon", "color", "reset"])]
+        list: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]

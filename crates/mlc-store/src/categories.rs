@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::path::PathBuf;
 
 const CAT_COLS: &str = "id, name, root, position, created_ms";
-const CH_COLS: &str = "id, category, name, kind, topic, position, created_ms";
+const CH_COLS: &str = "id, category, name, kind, topic, position, created_ms, icon, icon_color";
 const TH_COLS: &str = "id, channel, category, title, tags, created_ms, updated_ms";
 
 fn category_row(r: &Row<'_>) -> rusqlite::Result<Category> {
@@ -30,6 +30,8 @@ fn channel_row(r: &Row<'_>) -> rusqlite::Result<Channel> {
         topic: r.get(4)?,
         position: codec::u32_col(r, 5)?,
         created_ms: codec::millis(r, 6)?,
+        icon: r.get(7)?,
+        icon_color: r.get(8)?,
     })
 }
 
@@ -83,14 +85,14 @@ fn write_category(c: &Connection, cat: &Category, upsert: bool) -> Result<()> {
 
 fn write_channel(c: &Connection, ch: &Channel, upsert: bool) -> Result<()> {
     let sql = if upsert {
-        "INSERT INTO channels (id, category, name, kind, topic, position, created_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        "INSERT INTO channels (id, category, name, kind, topic, position, created_ms, icon, icon_color)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(id) DO UPDATE SET category = excluded.category, name = excluded.name,
              kind = excluded.kind, topic = excluded.topic, position = excluded.position,
-             created_ms = excluded.created_ms"
+             created_ms = excluded.created_ms, icon = excluded.icon, icon_color = excluded.icon_color"
     } else {
-        "INSERT INTO channels (id, category, name, kind, topic, position, created_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+        "INSERT INTO channels (id, category, name, kind, topic, position, created_ms, icon, icon_color)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
     };
     c.prepare_cached(sql)?.execute(params![
         ch.id.to_string(),
@@ -100,6 +102,8 @@ fn write_channel(c: &Connection, ch: &Channel, upsert: bool) -> Result<()> {
         ch.topic,
         ch.position as i64,
         sql_u64(ch.created_ms),
+        ch.icon,
+        ch.icon_color,
     ])?;
     Ok(())
 }
@@ -220,6 +224,21 @@ impl Store {
             if n == 0 {
                 return Err(StoreError::not_found(format!("channel {id}")));
             }
+            get_channel_on(c, id)?.ok_or_else(|| StoreError::not_found(format!("channel {id}")))
+        })
+    }
+
+    /// Change a channel's icon and/or its color and return the updated channel: `None` keeps a part,
+    /// `Some(None)` is its default (the `#`, no color), `Some(Some(name))` sets it. The read and the
+    /// write are one transaction, so two changes of different parts never undo each other. Names are
+    /// stored as given: the daemon checks them against `mlc_protocol::appearance` first.
+    pub fn set_channel_icon(&self, id: ChannelId, icon: Option<Option<&str>>, color: Option<Option<&str>>) -> Result<Channel> {
+        self.write(|c| {
+            let current = get_channel_on(c, id)?.ok_or_else(|| StoreError::not_found(format!("channel {id}")))?;
+            let icon = icon.unwrap_or(current.icon.as_deref());
+            let color = color.unwrap_or(current.icon_color.as_deref());
+            c.prepare_cached("UPDATE channels SET icon = ?2, icon_color = ?3 WHERE id = ?1")?
+                .execute(params![id.to_string(), icon, color])?;
             get_channel_on(c, id)?.ok_or_else(|| StoreError::not_found(format!("channel {id}")))
         })
     }

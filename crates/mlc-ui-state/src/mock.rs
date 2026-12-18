@@ -322,6 +322,26 @@ impl MockInner {
                 self.emit(Event::ChannelUpserted(c.clone()));
                 Response::Channel(c)
             }
+            // Like mlcd: not found, then a forum (keeps its own icon), then an unknown name; a part that
+            // is left out stays as it is.
+            Request::SetChannelIcon { id, icon, color } => {
+                use mlc_protocol::appearance::{check_color, check_icon};
+                let c = db.channels.iter_mut().find(|c| c.id == id).ok_or_else(|| not_found("channel"))?;
+                if c.kind != ChannelKind::Text {
+                    return Err(rpc_err(ErrorCode::BadRequest, "only text channels can have their icon changed: a forum keeps its own"));
+                }
+                let icon = icon.map(|n| check_icon(n.as_deref())).transpose().map_err(|e| rpc_err(ErrorCode::BadRequest, e))?;
+                let color = color.map(|n| check_color(n.as_deref())).transpose().map_err(|e| rpc_err(ErrorCode::BadRequest, e))?;
+                if let Some(icon) = icon {
+                    c.icon = icon;
+                }
+                if let Some(color) = color {
+                    c.icon_color = color;
+                }
+                let c = c.clone();
+                self.emit(Event::ChannelUpserted(c.clone()));
+                Response::Channel(c)
+            }
             Request::DeleteChannel { id } => {
                 let ch = db.channels.iter().find(|c| c.id == id).cloned().ok_or_else(|| not_found("channel"))?;
                 let agents: Vec<AgentId> = db.agents.iter().filter(|a| a.room.channel == id).map(|a| a.id).collect();
@@ -671,7 +691,7 @@ impl MockInner {
 
     fn add_channel(&self, db: &mut Db, category: CategoryId, name: &str, kind: ChannelKind, topic: Option<String>) -> Channel {
         let position = db.channels.iter().filter(|c| c.category == category).count() as u32;
-        let ch = Channel { id: ChannelId::new(), category, name: name.trim().to_string(), kind, topic, position, created_ms: now_ms() };
+        let ch = Channel { id: ChannelId::new(), category, name: name.trim().to_string(), kind, topic, position, created_ms: now_ms(), icon: None, icon_color: None };
         db.channels.push(ch.clone());
         self.emit(Event::ChannelUpserted(ch.clone()));
         ch

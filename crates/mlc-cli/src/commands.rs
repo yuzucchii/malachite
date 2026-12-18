@@ -103,6 +103,10 @@ pub async fn run(cli: Cli) -> Result<i32> {
 async fn run_cmd(ctx: &Ctx, cmd: Cmd) -> Result<i32> {
     match cmd {
         Cmd::Subzero { cmd } => subzero::cmd_subzero(ctx, cmd).await,
+        // Names only: nothing to ask mlcd.
+        Cmd::Ch {
+            cmd: ChCmd::Icon { list: true, .. },
+        } => Ok(list_channel_looks(ctx)),
         Cmd::Daemon(a) if a.foreground => cmd_daemon_foreground(ctx, a).await,
         cmd => {
             let sz = match subzero::require().await {
@@ -902,10 +906,19 @@ async fn cmd_tree(ctx: &Ctx, c: &Client, project: Option<&str>) -> Result<i32> {
                         .as_deref()
                         .map(|t| dim(&format!(" — {}", truncate(t, 50))))
                         .unwrap_or_default();
+                    // A terminal can't draw the icon: name it when somebody chose one.
+                    let look = match (ch.icon.as_deref(), ch.icon_color.as_deref()) {
+                        (None, None) => String::new(),
+                        (icon, color) => dim(&format!(
+                            " [{}]",
+                            [icon, color].into_iter().flatten().collect::<Vec<_>>().join(" · ")
+                        )),
+                    };
                     s.push_str(&format!(
-                        "  {} {}{}{}\n",
+                        "  {} {}{}{}{}\n",
                         dim("#"),
                         ch.name,
+                        look,
                         topic,
                         if ag.is_empty() {
                             String::new()
@@ -1098,6 +1111,60 @@ async fn cmd_ch(ctx: &Ctx, c: &Client, cmd: ChCmd) -> Result<i32> {
                 outln(&format!("deleted {label}"))
             }
         }
+        ChCmd::Icon {
+            channel,
+            icon,
+            color,
+            reset,
+            list: _,
+        } => {
+            let channel = channel.ok_or_else(|| anyhow!("name a channel, or use --list"))?;
+            let (cat, ch) = resolve_channel(c, &channel).await?;
+            let label = room_label(&cat, &ch, None);
+            if ch.kind != ChannelKind::Text {
+                bail!("{label} is a forum: only text channels have an icon to change");
+            }
+            // What to send is what was asked for: a name sets that part, `default` clears it, a part
+            // left out is not sent at all, so it stays whatever it is by the time mlcd gets the request.
+            let part = |given: Option<String>, check: fn(Option<&str>) -> Result<Option<String>, String>| {
+                match given.as_deref().map(str::trim) {
+                    None => Ok(None),
+                    Some(name) if name.is_empty() || ["default", "none"].contains(&name.to_lowercase().as_str()) => Ok(Some(None)),
+                    Some(name) => check(Some(name))
+                        .map(Some)
+                        .map_err(|e| anyhow!("{e} (names: `mlc ch icon --list`)")),
+                }
+            };
+            let (icon, color) = if reset {
+                (Some(None), Some(None))
+            } else {
+                (part(icon, appearance::check_icon)?, part(color, appearance::check_color)?)
+            };
+            if icon.is_none() && color.is_none() {
+                bail!("nothing to change: give an icon, --color or --reset (`mlc ch icon --list` has the names)");
+            }
+            let new = match c
+                .call(Request::SetChannelIcon {
+                    id: ch.id,
+                    icon,
+                    color,
+                })
+                .await?
+            {
+                Response::Channel(ch) => ch,
+                other => return Err(unexpected(&other)),
+            };
+            if ctx.json {
+                out_json(&new);
+            } else {
+                outln(&format!(
+                    "{} now shows {} in {}",
+                    bold(&label),
+                    new.icon.as_deref().unwrap_or("the default # icon"),
+                    new.icon_color.as_deref().unwrap_or("the default color"),
+                ));
+            }
+        }
         ChCmd::Rename { channel, name } => {
             let (cat, ch) = resolve_channel(c, &channel).await?;
             let name = name.trim_start_matches('#').to_string();
@@ -1120,6 +1187,30 @@ async fn cmd_ch(ctx: &Ctx, c: &Client, cmd: ChCmd) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+/// `mlc ch icon --list`: the names a channel's icon and color can take.
+fn list_channel_looks(ctx: &Ctx) -> i32 {
+    if ctx.json {
+        out_json(&json!({
+            "icons": &appearance::CHANNEL_ICONS[..],
+            "colors": &appearance::CHANNEL_COLORS[..],
+        }));
+        return 0;
+    }
+    outln(&format!(
+        "{}  {}",
+        bold("icons"),
+        dim("(`default` is the # every channel starts with)")
+    ));
+    outln(&format!("  {}", appearance::CHANNEL_ICONS.join("  ")));
+    outln(&format!(
+        "{}  {}",
+        bold("colors"),
+        dim("(`default` is no color)")
+    ));
+    outln(&format!("  {}", appearance::CHANNEL_COLORS.join("  ")));
+    0
 }
 
 async fn resolve_forum(c: &Client, q: &str) -> Result<(Category, Channel)> {

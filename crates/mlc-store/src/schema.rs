@@ -164,8 +164,16 @@ const V3_AGENT_ACTIVITY: &str = r#"
 ALTER TABLE agents ADD COLUMN last_active_ms INTEGER NOT NULL DEFAULT 0;
 "#;
 
+// ── channel icons ──
+// A text channel may show another icon than `#` and give it a color: names from
+// `mlc_protocol::appearance` (checked by the daemon, not here). NULL = the default.
+const V4_CHANNEL_ICONS: &str = r#"
+ALTER TABLE channels ADD COLUMN icon TEXT;
+ALTER TABLE channels ADD COLUMN icon_color TEXT;
+"#;
+
 /// Ordered list of migrations; `MIGRATIONS[i]` upgrades version `i` → `i + 1`.
-pub(crate) const MIGRATIONS: &[&str] = &[V1, V2_MEMORY, V3_AGENT_ACTIVITY];
+pub(crate) const MIGRATIONS: &[&str] = &[V1, V2_MEMORY, V3_AGENT_ACTIVITY, V4_CHANNEL_ICONS];
 
 /// Schema version this build writes.
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;

@@ -96,6 +96,8 @@ pub const STAR: &str = "\u{e46a}";
 pub const REPLY: &str = "\u{e026}";
 pub const SHIELD_SLASH: &str = "\u{e410}";
 pub const WAVEFORM: &str = "\u{e802}";
+pub const SHAPES: &str = "\u{ec5e}"; // "Change icon…"
+pub const PROHIBIT: &str = "\u{e3de}"; // the "no color" swatch
 
 // Attachment kinds (HEAD C4/C5: mlc-ui-chat attachment.rs / chat/attachments.rs).
 pub const IMAGE: &str = "\u{e2ca}"; // image (alt: file-image ea24)
@@ -106,6 +108,58 @@ pub const VIDEO: &str = "\u{ea22}"; // file-video
 pub const CODE: &str = "\u{e914}"; // file-code (alt: code e1bc)
 pub const PROGRAM: &str = "\u{e5da}"; // app-window (alt: binary ee60)
 pub const DOWNLOAD: &str = "\u{e20c}"; // download-simple (alt: download e20a)
+
+/// The icons a text channel can show instead of [`HASH`], as `(name, glyph)` in the picker's order.
+/// The names are those of `mlc_protocol::appearance::CHANNEL_ICONS` (a test in `mlc-ui-nav` holds the
+/// two lists together); the glyphs are Phosphor Regular 2.1.2 code points, named after Phosphor's own
+/// icon names. The default `#` is not in the table: it is "no icon chosen".
+pub const CHANNEL_ICONS: [(&str, &str); 39] = [
+    ("code", "\u{e1bc}"),
+    ("terminal-window", "\u{eae8}"),
+    ("bug", "\u{e5f4}"),
+    ("git-branch", "\u{e278}"),
+    ("database", "\u{e1de}"),
+    ("cloud", "\u{e1aa}"),
+    ("cpu", "\u{e610}"),
+    ("package", "\u{e390}"),
+    ("wrench", "\u{e5d4}"),
+    ("gear-six", "\u{e272}"),
+    ("rocket-launch", "\u{e3fe}"),
+    ("flask", "\u{e79e}"),
+    ("shield-check", "\u{e40c}"),
+    ("puzzle-piece", "\u{e596}"),
+    ("lightning", "\u{e2de}"),
+    ("brain", "\u{e74e}"),
+    ("robot", "\u{e762}"),
+    ("sparkle", "\u{e6a2}"),
+    ("lightbulb", "\u{e2dc}"),
+    ("magnifying-glass", "\u{e30c}"),
+    ("target", "\u{e47c}"),
+    ("check-square", "\u{e186}"),
+    ("calendar-blank", "\u{e10a}"),
+    ("flag", "\u{e244}"),
+    ("chart-bar", "\u{e150}"),
+    ("book-open", "\u{e0e6}"),
+    ("note-pencil", "\u{e34c}"),
+    ("palette", "\u{e6c8}"),
+    ("folder-simple", "\u{e25a}"),
+    ("megaphone", "\u{e324}"),
+    ("envelope-simple", "\u{e218}"),
+    ("globe", "\u{e288}"),
+    ("house", "\u{e2c2}"),
+    ("heart", "\u{e2a8}"),
+    ("star", "\u{e46a}"),
+    ("fire", "\u{e242}"),
+    ("plant", "\u{ebae}"),
+    ("music-notes", "\u{e340}"),
+    ("game-controller", "\u{e26e}"),
+];
+
+/// The glyph of the channel icon `name`: [`HASH`] for `None` (nothing chosen) and for a name this
+/// build doesn't know (a newer client chose it), so a channel is never drawn without an icon.
+pub fn channel_icon(name: Option<&str>) -> &'static str {
+    name.and_then(|name| CHANNEL_ICONS.iter().find(|(known, _)| *known == name)).map_or(HASH, |&(_, glyph)| glyph)
+}
 
 /// Every icon constant as `(name, glyph)`, parsed from this file so a new constant can't be
 /// forgotten. Test-only: the font test checks each glyph against Phosphor's cmap.
@@ -153,5 +207,32 @@ mod tests {
         assert_eq!(find("PLUS"), super::PLUS);
         assert_eq!(find("DOWNLOAD"), super::DOWNLOAD);
         assert_eq!(find("WAVEFORM"), super::WAVEFORM);
+    }
+
+    #[test]
+    fn channel_icons_are_distinct_single_pua_chars() {
+        use std::collections::HashSet;
+        let table = super::CHANNEL_ICONS;
+        let names: HashSet<_> = table.iter().map(|(name, _)| name).collect();
+        let glyphs: HashSet<_> = table.iter().map(|(_, glyph)| glyph).collect();
+        assert_eq!((names.len(), glyphs.len()), (table.len(), table.len()), "a name or a glyph is listed twice");
+        for (name, glyph) in table {
+            let mut chars = glyph.chars();
+            let ch = chars.next().unwrap_or_else(|| panic!("{name} is empty"));
+            assert!(chars.next().is_none(), "{name} is more than one char");
+            assert!(('\u{e000}'..='\u{f8ff}').contains(&ch), "{name} = {:x} is outside the PUA", ch as u32);
+            assert_ne!(glyph, super::HASH, "{name} would look like the default");
+        }
+    }
+
+    #[test]
+    fn channel_icon_falls_back_to_the_hash() {
+        assert_eq!(super::channel_icon(None), super::HASH);
+        assert_eq!(super::channel_icon(Some("")), super::HASH);
+        assert_eq!(super::channel_icon(Some("an-icon-from-the-future")), super::HASH);
+        assert_eq!(super::channel_icon(Some("rocket-launch")), "\u{e3fe}");
+        for (name, glyph) in super::CHANNEL_ICONS {
+            assert_eq!(super::channel_icon(Some(name)), glyph);
+        }
     }
 }

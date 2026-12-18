@@ -75,7 +75,9 @@ See `crates/mlc-protocol/src/paths.rs`. Tests MUST set `MLC_HOME` to a temp dir.
   `mlc_protocol::model`, plus `history(room, before, limit)` (newest-last), `upsert_message`,
   `list_agents(category?)`, `add_approval/list_approvals/remove_approval`,
   `get_setting/set_setting`, and `delete_category` (cascades).
-* Schema migrations go through `PRAGMA user_version`.
+* Schema migrations go through `PRAGMA user_version`. Version 4 added `channels.icon` and `channels.icon_color`
+  (names from `mlc_protocol::appearance`, NULL = the default `#` / no color; `set_channel_icon`). Like every
+  migration it is one way: an mlcd built before it refuses the database (`SchemaTooNew`).
 
 ### mlc-auth — OAuth 2.0 + token store
 * `OAuthConfig { provider, authorize_url, token_url, client_id, scopes, redirect_port,
@@ -340,6 +342,12 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
   created is recorded in the setting `agents.chordinator_of.<category>`; another agent called `chordinator` is
   renamed aside (`chordinator-2`) by `ensure`. `DeleteChannel` refuses the Chordinator's channel. `DaemonEnv::memory_search` records the turn for that check. Tests:
   `tests/mentions.rs`.
+* Channel icons (DECISION 182): `SetChannelIcon { id, icon, color }` is a patch of a text channel's icon and its
+  color: a part left out is kept, `null` is the default, a name sets it. It answers `NotFound` for an unknown
+  channel, `BadRequest` for a forum (it keeps its own icon) and for a sent name outside `appearance::CHANNEL_ICONS` /
+  `CHANNEL_COLORS` (names are trimmed and lower-cased, blank = default; a request with a bad part changes nothing).
+  The store merges the patch with the stored look in one transaction, so changes of different parts made at once
+  both land. The result is published as `ChannelUpserted`. Tests: `tests/channel_icons.rs`.
 * Message persistence: insert on create, apply deltas in memory, upsert on finish plus a
   throttled checkpoint every 2s.
 * `ProviderId::Custom("mock")` is always registered (`ScriptedChat::echo()`) so the whole stack
@@ -393,7 +401,9 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
 daemons, UI builds), `mlc daemon` (enables sub-zero's `mlcd` daemon and waits for its socket; `--stop`
 disables it; `--foreground` execs mlcd unsupervised for debugging). Everything else refuses to run without
 sub-zero. Also:
-`status`, `login|logout <provider>`, `cat ls|new <name> <path>|rm`, `ch ls|new [--forum]`,
+`status`, `login|logout <provider>`, `cat ls|new <name> <path>|rm`, `ch ls|new [--forum]|rm|rename`,
+`ch icon <project/#channel> [<icon>] [--color <color>] [--reset]` (a part left out stays, `default` clears it;
+`ch icon --list` prints the names and needs no daemon; `ls` notes a chosen look as `[icon · color]`),
 `thread new`, `send <room> <text>`, `tail <room> [-f]`, `chat <room>` (interactive REPL with
 streamed output), `agent spawn|ls|stop|on|off|status|mode` (`off` asks for `--confirm` when the agent is busy),
 `perm ls|allow|deny`, `policy check <cat> <cmd>`,
@@ -479,6 +489,12 @@ unit-tested there.
 * Requests: `AgentOn` / `AgentOff` / `AgentStatus`, `PostMessage`, `AddAttachment` / `ReadAttachment`.
 * Sub-zero requests: `SzRequest::Schedule*`. Events: `SzEvent::ScheduleFired` and friends.
 * `mlc-client` adds typed helpers on `Client` (schedules go through the `Subzero` proxy) and on `SzClient`.
+* Channel looks (DECISION 182): `appearance` lists the icons (`CHANNEL_ICONS`, 39 Phosphor names) and colors
+  (`CHANNEL_COLORS`, 9 names) a text channel can take instead of `#`, and `check_icon` / `check_color` check and
+  normalize one name. `Channel` has `icon` / `icon_color` (`None` = the default; absent on the wire from older
+  daemons) and `Request::SetChannelIcon` is a patch of the two (`Option<Option<String>>` like `AgentPatch`: left out
+  keeps, `null` resets). The catalogs may only grow: a name this build doesn't know is drawn as the default, and
+  stays stored when only the other part is changed.
 * GUI port (DECISION 105): `manage` (`AgentPatch` — a `null` effort means the provider default, a missing one
   "unchanged" — and `ForkResult`) and `files` (`FileEntry`, `FileContents`, `normalize_rel_path`,
   `contents_from_bytes`, `MAX_READ_FILE_TEXT` 1 MiB, `MAX_READ_FILE_LIMIT` 8 MiB). Requests `RenameThread`,
@@ -566,7 +582,9 @@ when `store.source_name() == "mock"` (106).
   ("secondary-shift-p" → "⌘⇧P", "Ctrl+Shift+P" elsewhere); `keys::SECONDARY`. `frost(priority, bottom)` is the
   shade behind popups; the scene-readback blur compiles only with the default-off `frost-blur` feature, and
   `ReduceEffects` turns it off (110). `icons` holds the Phosphor code points (`icons::FONT = "Phosphor"`, plus the
-  attachment icons). `Control` / `ControlMenu` / `control_menu` let the kit raise editor, tab and code menus.
+  attachment icons) and the channel icons (`CHANNEL_ICONS`: name → glyph, `channel_icon(name)` falls back to `#`).
+  `Theme::channel_palette()` / `channel_color(name)` give the nine icon colors for the active appearance (soft
+  accents on dark, darker shades on light; a test keeps each at 3:1 against every surface and overlay). `Control` / `ControlMenu` / `control_menu` let the kit raise editor, tab and code menus.
   `dialog_bounds` sizes the 640×512 dialogs.
 * **mlc-ui-kit**: Button (primary/ghost/subtle/danger), IconButton, Chip, Badge, Avatar (initials, colored by
   `color_for`), StatusDot, Kbd, Spinner, Label, SectionHeader, HighlightedLabel, TextInput (single-line, based on
@@ -628,10 +646,12 @@ when `store.source_name() == "mock"` (106).
     reducers, a removed agent keeps its name (`former_author`), and a batch that drops the selected room emits
     `SelectionChanged(None)` (116).
   * Management: `rename` / `remove` by `Surface`, `rename_thread`, `delete_thread`, `delete_message`, `clear_room`,
-    `update_agent` / `configure_agent`, `remove_agent`, `fork_room`, and quiet `list_files` / `read_file` / `outline`
+    `update_agent` / `configure_agent`, `remove_agent`, `fork_room`, `set_channel_icon` (`can_set_channel_icon`: a
+    text channel and a source that implements it; it came after the ten, so an mlcd that has those can still refuse
+    it, which turns only that action off), and quiet `list_files` / `read_file` / `outline`
     (errors go to the caller, not the toast). `can(ManageAction)` starts true; on every (re)connect the store sends one
-    probe (`ListFiles` of the nil project id), and only mlcd's own "older than the client" decode error turns all ten
-    actions off; later "not available yet" / "unsupported request" answers disable one action until the next
+    probe (`ListFiles` of the nil project id), and only mlcd's own "older than the client" decode error turns every
+    action off (all eleven: `SetChannelIcon` came after the first ten, which came together); later "not available yet" / "unsupported request" answers disable one action until the next
     connection. Menus gate on `can_rename`, `can_remove`, `can_replicate`, `can_clone_project` (117).
   * Copies (`replicate.rs`): `replicate(&Surface, history)` for a channel, post, agent, message or forum, and
     `clone_project(id, root, history)`, composed from `Create*` / `SpawnAgent` (structure only) or `ForkRoom` per room
@@ -650,7 +670,7 @@ when `store.source_name() == "mock"` (106).
     answers the management requests like mlcd; `mock/files.rs` serves a fixture tree per project with its commits
     replayed, under mlcd's `ListFiles` / `ReadFile` / `Outline` / `Grep` rules (130).
 * **mlc-ui-nav**: `SidebarWidget` (kind `sidebar`, label "Projects", frameless): collapsible project headers with a
-  + menu, `#` channels, forums with nested posts and relative times, agent presence dots plus state, and an
+  + menu, `#` channels (or the icon and color a person gave them, DECISION 182), forums with nested posts and relative times, agent presence dots plus state, and an
   attention highlight for pending approvals (136). Search, filters (All / Pinned / Live / Attention / Unread), sort
   (manual / name / newest), pins and drag reorder are saved with the widget; a new sidebar collapses every project
   but the first once (168); new posts lead a manually ordered forum, and unread or waiting posts never hide behind
@@ -661,9 +681,18 @@ when `store.source_name() == "mock"` (106).
   jump to rooms and agents, create commands and panels, with scopes `#` rooms, `@` agents, `>` commands, `!` needs
   you. Panel commands are offered only for registered kinds or the app's `ExternalPanels` (opening one emits
   `OpenPanel`), and show the live binding of the app's `PanelShortcuts` action (134). Dialogs (new project,
-  channel/forum, post, spawn agent with the preferred provider, rename, confirms) are opened with `open_dialog`
-  and drawn by `NavOverlay`; rename and remove go through `AppStore::rename` / `remove` / `clear_room`, show the
-  source's error in place, and explain up front when `can_rename` / `can_remove` is false (132). Right-click and
+  channel/forum, post, spawn agent with the preferred provider, rename, change icon, confirms) are opened with
+  `open_dialog` and drawn by `NavOverlay`; rename and remove go through `AppStore::rename` / `remove` / `clear_room`,
+  show the source's error in place, and explain up front when `can_rename` / `can_remove` is false (132). The
+  "Change icon…" dialog (`DialogRequest::ChannelIcon`, `icon_dialog.rs`, DECISION 182) has a large preview, the icon
+  grid (the default `#` first, then the catalog, ten to a row) and a row of swatches ("no color" first). Each is a
+  radio group with one Tab stop, the chosen cell: arrows, Home and End move the choice and the focus. Save sends
+  `set_channel_icon` with only the parts changed since the dialog opened (a change made elsewhere to the other part,
+  or an icon this build can't draw, is left alone); nothing changed sends nothing. An older mlcd's refusal is shown
+  as "the running mlcd does not support it". The icon and color show in the sidebar
+  row, the palette row (its leading `#` is dropped from the name whatever the icon), the titlebar breadcrumb and
+  the composer's `#` suggestions; a chosen color replaces the selected row's accent, while "needs approval" still
+  turns the icon to the warning color. Right-click and
   Shift+F10 / the Menu key raise `show_menu` (keyboard menus open under the selected row, 169). Widgets re-render
   on `meta_revision` only (131) and keep their view state across rebuilds (133). macOS keys: ⌘F find, ⌥1–4 / ⌥S
   view keys, ctrl-click is a right click (135).
@@ -738,7 +767,8 @@ when `store.source_name() == "mock"` (106).
     and nav's shortcuts never open under Settings or the clone dialog. Tab / Shift+Tab and Shift+F10 / the Menu key
     are root fallbacks, not bindings (152). Launcher commands: Terminal, Commands.
   * Context menus (`app/chrome.rs`): one popup for every `Surface`, acting through `AppStore` and nav dialogs and
-    offering a row only when the source can do it; `DockEvent::TabMenu` gives Duplicate, Open beside, Close, Close
+    offering a row only when the source can do it (a text channel's "Change icon…" among them; the breadcrumb in the
+    titlebar draws the open channel's own icon and color); `DockEvent::TabMenu` gives Duplicate, Open beside, Close, Close
     group; `ControlMenu` handles editor, tab and code menus; keyboard menus open at the focus (153, 169, 170).
     "Clone project…" / "Fork project with history…" ask for a folder (154).
   * Appearance (`ui.appearance`: zoom, contrast, reduce transparency) is applied with `Theme::desktop_for`,

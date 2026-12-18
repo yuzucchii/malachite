@@ -249,7 +249,7 @@ impl DataSource for OldDaemon {
 #[gpui::test]
 fn capabilities_degrade_on_an_older_daemon(cx: &mut TestAppContext) {
     let cat = Category { id: CategoryId::new(), name: "p".into(), root: "/tmp".into(), position: 0, created_ms: 1 };
-    let chan = Channel { id: ChannelId::new(), category: cat.id, name: "general".into(), kind: ChannelKind::Text, topic: None, position: 0, created_ms: 1 };
+    let chan = Channel { id: ChannelId::new(), category: cat.id, name: "general".into(), kind: ChannelKind::Text, topic: None, position: 0, created_ms: 1, icon: None, icon_color: None };
     let room = Room::channel(chan.id);
     let src = Arc::new(OldDaemon { cat: cat.clone(), chan, subs: Default::default() });
     let store = cx.update(|cx| AppStore::init(src.clone(), cx));
@@ -304,7 +304,7 @@ struct Probed {
 impl Probed {
     fn new(old: bool) -> Arc<Self> {
         let cat = Category { id: CategoryId::new(), name: "p".into(), root: "/tmp".into(), position: 0, created_ms: 1 };
-        let chan = Channel { id: ChannelId::new(), category: cat.id, name: "general".into(), kind: ChannelKind::Text, topic: None, position: 0, created_ms: 1 };
+        let chan = Channel { id: ChannelId::new(), category: cat.id, name: "general".into(), kind: ChannelKind::Text, topic: None, position: 0, created_ms: 1, icon: None, icon_color: None };
         Arc::new(Probed {
             cat,
             chan,
@@ -359,6 +359,8 @@ impl DataSource for Probed {
                     Err(format!("NotFound: category {} not found", CategoryId::nil()))
                 }
             }
+            // An mlcd that can't decode a request it has never heard of (here: channel icons).
+            Request::SetChannelIcon { .. } => Err(OLDER_MLCD.to_string()),
             other => Err(format!("unsupported: {other:?}")),
         };
         Box::pin(async move { resp })
@@ -373,7 +375,7 @@ impl DataSource for Probed {
     fn name(&self) -> &'static str { "probed" }
 }
 
-fn capable(s: &AppStore) -> [bool; 10] { ManageAction::ALL.map(|a| s.can(a)) }
+fn capable(s: &AppStore) -> [bool; ManageAction::ALL.len()] { ManageAction::ALL.map(|a| s.can(a)) }
 
 #[gpui::test]
 fn the_connect_probe_finds_an_older_mlcd(cx: &mut TestAppContext) {
@@ -381,7 +383,7 @@ fn the_connect_probe_finds_an_older_mlcd(cx: &mut TestAppContext) {
     let store = cx.update(|cx| AppStore::init(src.clone(), cx));
     pump(cx, &store, |s| s.connection.is_connected() && s.categories.len() == 1);
     store.read_with(cx, |s, _| {
-        assert_eq!(capable(s), [false; 10], "every management action is off before anyone tries one");
+        assert_eq!(capable(s), [false; ManageAction::ALL.len()], "every management action is off before anyone tries one");
         assert!(s.last_error.is_none(), "the probe is never a toast: {:?}", s.last_error);
         let (room, post) = (Room::channel(src.chan.id), Room::thread(src.chan.id, ThreadId::new()));
         assert!(!s.can_rename(&Surface::Room(post)) && !s.can_remove(&Surface::Room(post)));
@@ -401,7 +403,7 @@ fn the_connect_probe_keeps_a_current_source_capable(cx: &mut TestAppContext) {
     pump(cx, &store, |s| s.connection.is_connected() && s.categories.len() == 1);
     assert_eq!(src.listings(), 1);
     store.read_with(cx, |s, _| {
-        assert_eq!(capable(s), [true; 10]);
+        assert_eq!(capable(s), [true; ManageAction::ALL.len()]);
         assert!(s.last_error.is_none(), "the probe's NotFound is not a toast: {:?}", s.last_error);
     });
 
@@ -409,7 +411,7 @@ fn the_connect_probe_keeps_a_current_source_capable(cx: &mut TestAppContext) {
     let store = cx.update(|cx| AppStore::init(mock(), cx));
     pump(cx, &store, |s| s.categories.len() == 2);
     store.read_with(cx, |s, _| {
-        assert_eq!(capable(s), [true; 10]);
+        assert_eq!(capable(s), [true; ManageAction::ALL.len()]);
         assert!(s.last_error.is_none(), "{:?}", s.last_error);
     });
 }
@@ -424,14 +426,14 @@ fn a_reconnect_resets_capabilities_and_probes_again(cx: &mut TestAppContext) {
     src.set_old(false);
     src.reconnect();
     pump(cx, &store, |s| s.connection.is_connected() && s.can(ManageAction::ForkRoom));
-    store.read_with(cx, |s, _| assert_eq!(capable(s), [true; 10]));
+    store.read_with(cx, |s, _| assert_eq!(capable(s), [true; ManageAction::ALL.len()]));
     assert_eq!(src.listings(), 2);
 
     // Downgraded: off again.
     src.set_old(true);
     src.reconnect();
     pump(cx, &store, |s| s.connection.is_connected() && !s.can(ManageAction::ForkRoom));
-    store.read_with(cx, |s, _| assert_eq!(capable(s), [false; 10]));
+    store.read_with(cx, |s, _| assert_eq!(capable(s), [false; ManageAction::ALL.len()]));
     assert_eq!(src.listings(), 3);
 }
 
@@ -447,7 +449,7 @@ fn the_probe_answer_is_one_change_and_a_stale_one_is_ignored(cx: &mut TestAppCon
 
     // Until the probe answers, everything stays available.
     assert_eq!(src.listings(), 1);
-    store.read_with(cx, |s, _| assert_eq!(capable(s), [true; 10]));
+    store.read_with(cx, |s, _| assert_eq!(capable(s), [true; ManageAction::ALL.len()]));
 
     // A newer connection starts before the first probe answers.
     src.reconnect();
@@ -458,7 +460,7 @@ fn the_probe_answer_is_one_change_and_a_stale_one_is_ignored(cx: &mut TestAppCon
     src.answer(true); // the first connection's probe: stale
     cx.run_until_parked();
     store.read_with(cx, |s, _| {
-        assert_eq!(capable(s), [true; 10], "an answer from an older connection is ignored");
+        assert_eq!(capable(s), [true; ManageAction::ALL.len()], "an answer from an older connection is ignored");
         assert_eq!(s.revision, before);
     });
     assert_eq!(notified.get(), 0);
@@ -467,7 +469,7 @@ fn the_probe_answer_is_one_change_and_a_stale_one_is_ignored(cx: &mut TestAppCon
     src.answer(true);
     cx.run_until_parked();
     store.read_with(cx, |s, _| {
-        assert_eq!(capable(s), [false; 10]);
+        assert_eq!(capable(s), [false; ManageAction::ALL.len()]);
         assert_eq!(s.revision, before + 1);
         assert_eq!(s.meta_revision, s.revision, "menus see it");
     });
@@ -571,4 +573,98 @@ fn the_builtin_agent_is_never_replicated(cx: &mut TestAppContext) {
     });
     let Response::Channels(listed) = src.handle(Request::ListChannels { category: atlas.category }).unwrap() else { panic!() };
     assert_eq!(listed.len(), before.len(), "the source made nothing either");
+}
+
+// ───────────────────────────── channel icons ─────────────────────────────
+
+fn text_and_forum(store: &AppStore) -> (Channel, Channel) {
+    let all: Vec<Channel> = store.categories.iter().flat_map(|c| store.channels_of(c.id).to_vec()).collect();
+    let text = all.iter().find(|c| c.kind == ChannelKind::Text).cloned().expect("a text channel");
+    let forum = all.iter().find(|c| c.kind == ChannelKind::Forum).cloned().expect("a forum");
+    (text, forum)
+}
+
+#[gpui::test]
+fn a_channel_icon_is_changed_part_by_part_and_refused_for_forums(cx: &mut TestAppContext) {
+    let store = cx.update(|cx| AppStore::init(mock(), cx));
+    pump(cx, &store, |s| s.categories.len() == 2 && s.agents.len() >= 4);
+    let (text, forum) = store.read_with(cx, |s, _| text_and_forum(s));
+    store.read_with(cx, |s, _| {
+        assert_eq!((text.icon.as_deref(), text.icon_color.as_deref()), (None, None), "the seed is plain");
+        assert!(s.can_set_channel_icon(text.id) && !s.can_set_channel_icon(forum.id), "forums keep their icon");
+        assert!(!s.can_set_channel_icon(ChannelId::new()), "an unknown channel");
+    });
+    let revision = store.read_with(cx, |s, _| s.meta_revision);
+    let look = |cx: &mut TestAppContext| store.read_with(cx, |s, _| {
+        let ch = s.channel(text.id).unwrap();
+        (ch.icon.clone(), ch.icon_color.clone())
+    });
+    let named = |icon: &str, color: &str| (Some(icon.to_owned()), Some(color.to_owned()));
+    let set = |cx: &mut TestAppContext, icon: Option<Option<&str>>, color: Option<Option<&str>>| {
+        let t = store.update(cx, |s, cx| s.set_channel_icon(text.id, icon.map(|n| n.map(Into::into)), color.map(|n| n.map(Into::into)), cx));
+        run(cx, t)
+    };
+
+    set(cx, Some(Some("rocket-launch")), Some(Some("teal"))).unwrap();
+    assert_eq!(look(cx), named("rocket-launch", "teal"));
+    store.read_with(cx, |s, _| {
+        assert_eq!(s.channel(text.id).unwrap().name, text.name, "only the look changed");
+        assert!(s.meta_revision != revision, "views that render navigation metadata are told");
+    });
+
+    // A part left out is kept, so a change made elsewhere to the other part is not undone.
+    set(cx, None, Some(Some("pink"))).unwrap();
+    assert_eq!(look(cx), named("rocket-launch", "pink"));
+    set(cx, Some(Some("bug")), None).unwrap();
+    assert_eq!(look(cx), named("bug", "pink"));
+    // `Some(None)` is the default for that part alone.
+    set(cx, Some(None), None).unwrap();
+    assert_eq!(look(cx), (None, Some("pink".to_owned())));
+    set(cx, None, Some(None)).unwrap();
+    assert_eq!(look(cx), (None, None));
+
+    // The source says no to a forum and to a name it doesn't know; the channel stays as it was.
+    let t = store.update(cx, |s, cx| s.set_channel_icon(forum.id, Some(Some("bug".into())), None, cx));
+    assert!(run(cx, t).unwrap_err().contains("forum"));
+    let t = store.update(cx, |s, cx| s.set_channel_icon(text.id, Some(Some("not-an-icon".into())), None, cx));
+    assert!(run(cx, t).unwrap_err().contains("icon"));
+    store.read_with(cx, |s, _| {
+        assert_eq!(s.channel(forum.id).unwrap().icon, None);
+        assert_eq!(s.channel(text.id).unwrap().icon, None);
+        assert!(s.can(ManageAction::SetChannelIcon), "a refusal for a bad request is not 'unsupported'");
+    });
+}
+
+#[gpui::test]
+fn another_client_changing_an_icon_reaches_the_store_by_event(cx: &mut TestAppContext) {
+    let src = mock();
+    let store = cx.update(|cx| AppStore::init(src.clone(), cx));
+    pump(cx, &store, |s| s.categories.len() == 2 && s.agents.len() >= 4);
+    let (text, _) = store.read_with(cx, |s, _| text_and_forum(s));
+    // Not through the store: as a second window or the CLI would.
+    let request = Request::SetChannelIcon { id: text.id, icon: Some(Some("bug".into())), color: Some(Some("red".into())) };
+    let answer = futures::executor::block_on(src.call(request));
+    assert!(matches!(answer, Ok(Response::Channel(_))), "{answer:?}");
+    pump(cx, &store, |s| s.channel(text.id).is_some_and(|c| c.icon.as_deref() == Some("bug") && c.icon_color.as_deref() == Some("red")));
+    // A change of only the color by someone else leaves the icon this client shows.
+    let request = Request::SetChannelIcon { id: text.id, icon: None, color: Some(Some("blue".into())) };
+    futures::executor::block_on(src.call(request)).unwrap();
+    pump(cx, &store, |s| s.channel(text.id).is_some_and(|c| c.icon.as_deref() == Some("bug") && c.icon_color.as_deref() == Some("blue")));
+}
+
+#[gpui::test]
+fn an_mlcd_without_channel_icons_is_learned_from_the_first_refusal(cx: &mut TestAppContext) {
+    // A daemon that has the ten management requests but not this later one: the connect probe can't
+    // tell, so the action starts out available and turns off for this connection once refused.
+    let src = Probed::new(false);
+    let id = src.chan.id;
+    let store = cx.update(|cx| AppStore::init(src.clone(), cx));
+    pump(cx, &store, |s| s.connection.is_connected() && s.categories.len() == 1);
+    store.read_with(cx, |s, _| assert!(s.can_set_channel_icon(id)));
+    let t = store.update(cx, |s, cx| s.set_channel_icon(id, Some(Some("bug".into())), None, cx));
+    assert!(run(cx, t).is_err());
+    store.read_with(cx, |s, _| {
+        assert!(!s.can(ManageAction::SetChannelIcon) && !s.can_set_channel_icon(id));
+        assert!(s.can(ManageAction::ClearRoom), "only the refused action");
+    });
 }

@@ -17,6 +17,9 @@ use tokio::net::{UnixListener, UnixStream};
 /// Max run time of one `mlc` child.
 const MLC_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The `(icon, color)` of a `SetChannelIcon`: left out, reset (`Some(None)`) or a name.
+type IconPatch = (Option<Option<String>>, Option<Option<String>>);
+
 struct World {
     cat: Category,
     general: Channel,
@@ -29,6 +32,10 @@ struct World {
     merges: std::sync::Mutex<Vec<PendingMerge>>,
     // C3: the fake sub-zero schedule list behind mlcd's proxy.
     schedules: std::sync::Mutex<Vec<mlc_protocol::schedule::Schedule>>,
+    /// The icon and color of `#general`, which `SetChannelIcon` changes.
+    look: std::sync::Mutex<(Option<String>, Option<String>)>,
+    /// Every `SetChannelIcon` the fake received, as sent: `(icon, color)`.
+    icon_requests: std::sync::Mutex<Vec<IconPatch>>,
 }
 
 fn world() -> World {
@@ -47,6 +54,8 @@ fn world() -> World {
         topic: None,
         position: 0,
         created_ms: now_ms(),
+        icon: None,
+        icon_color: None,
     };
     let tasks = Channel {
         id: ChannelId::new(),
@@ -56,6 +65,8 @@ fn world() -> World {
         topic: None,
         position: 1,
         created_ms: now_ms(),
+        icon: None,
+        icon_color: None,
     };
     let thread = ForumThread {
         id: ThreadId::new(),
@@ -99,6 +110,8 @@ fn world() -> World {
     World {
         merges: std::sync::Mutex::new(vec![fake_merge(&agent)]),
         schedules: std::sync::Mutex::new(vec![]),
+        look: Default::default(),
+        icon_requests: Default::default(),
         cat,
         general,
         tasks,
@@ -107,6 +120,14 @@ fn world() -> World {
         history,
         perm: Default::default(),
         memory_id: MemoryId::new(),
+    }
+}
+
+impl World {
+    /// `#general` with the icon and color set so far.
+    fn general_now(&self) -> Channel {
+        let (icon, icon_color) = self.look.lock().unwrap().clone();
+        Channel { icon, icon_color, ..self.general.clone() }
     }
 }
 
@@ -245,8 +266,33 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
             }
             Request::ListCategories => Ok(Response::Categories(vec![w.cat.clone()])),
             Request::ListChannels { category } if category == w.cat.id => {
-                Ok(Response::Channels(vec![w.general.clone(), w.tasks.clone()]))
+                Ok(Response::Channels(vec![w.general_now(), w.tasks.clone()]))
             }
+            // Like mlcd: a forum refuses, only the parts sent are checked and changed, the answer is
+            // the channel as stored.
+            Request::SetChannelIcon { id, icon, color } if id == w.general.id => {
+                use mlc_protocol::appearance::{check_color, check_icon};
+                w.icon_requests.lock().unwrap().push((icon.clone(), color.clone()));
+                let icon = icon.map(|n| check_icon(n.as_deref())).transpose();
+                let color = color.map(|n| check_color(n.as_deref())).transpose();
+                match (icon, color) {
+                    (Ok(icon), Ok(color)) => {
+                        let mut look = w.look.lock().unwrap();
+                        if let Some(icon) = icon {
+                            look.0 = icon;
+                        }
+                        if let Some(color) = color {
+                            look.1 = color;
+                        }
+                        drop(look);
+                        Ok(Response::Channel(w.general_now()))
+                    }
+                    (Err(e), _) | (_, Err(e)) => Err(RpcError::bad_request(e)),
+                }
+            }
+            Request::SetChannelIcon { id, .. } if id == w.tasks.id => Err(RpcError::bad_request(
+                "only text channels can have their icon changed: a forum keeps its own",
+            )),
             Request::ListChannels { .. } => Ok(Response::Channels(vec![])),
             Request::ListThreads { forum } if forum == w.tasks.id => {
                 Ok(Response::Threads(vec![w.thread.clone()]))
@@ -956,6 +1002,81 @@ async fn mlc(home: &Path, sock: &Path, args: &[&str]) -> Out {
     let mut c = mlc_cmd(home);
     c.arg("--socket").arg(sock).arg("--no-autostart").args(args);
     run(c).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channel_icons_are_set_kept_reset_and_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sock, w) = start_fake(dir.path()).await;
+    let show = |o: &Out| format!("{}{}", o.stdout, o.stderr);
+    let sent = |w: &World| w.icon_requests.lock().unwrap().clone();
+    let name = |s: &str| Some(Some(s.to_owned()));
+
+    // The names, without a daemon in the way.
+    let o = mlc(dir.path(), &sock, &["ch", "icon", "--list"]).await;
+    assert_eq!(o.code, 0, "{}", show(&o));
+    for name in ["rocket-launch", "terminal-window", "teal", "pink", "default"] {
+        assert!(o.stdout.contains(name), "{name} in {}", o.stdout);
+    }
+    let o = mlc(dir.path(), &sock, &["--json", "ch", "icon", "--list"]).await;
+    let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["icons"].as_array().unwrap().len(), mlc_protocol::appearance::CHANNEL_ICONS.len());
+    assert_eq!(v["colors"][0], "red");
+    assert!(sent(&w).is_empty());
+
+    // Both at once.
+    let o = mlc(dir.path(), &sock, &["ch", "icon", "demo/#general", "rocket-launch", "--color", "teal"]).await;
+    assert_eq!(o.code, 0, "{}", show(&o));
+    assert!(o.stdout.contains("rocket-launch") && o.stdout.contains("teal"), "{}", o.stdout);
+    assert_eq!(sent(&w), vec![(name("rocket-launch"), name("teal"))]);
+    let o = mlc(dir.path(), &sock, &["ls"]).await;
+    assert!(o.stdout.contains("# general") && o.stdout.contains("[rocket-launch · teal]"), "{}", o.stdout);
+    let o = mlc(dir.path(), &sock, &["--json", "ls"]).await;
+    let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v[0]["channels"][0]["channel"]["icon"], "rocket-launch");
+
+    // A part left out is left out of the request too (so it stays whatever it is at mlcd by then):
+    // only the color changes, then only the icon.
+    let o = mlc(dir.path(), &sock, &["--json", "ch", "icon", "demo/general", "--color", "pink"]).await;
+    assert_eq!(o.code, 0, "{}", show(&o));
+    let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!((v["icon"].as_str(), v["icon_color"].as_str()), (Some("rocket-launch"), Some("pink")));
+    assert_eq!(sent(&w).last().unwrap(), &(None, name("pink")));
+    let o = mlc(dir.path(), &sock, &["--json", "ch", "icon", "demo/general", "bug"]).await;
+    let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!((v["icon"].as_str(), v["icon_color"].as_str()), (Some("bug"), Some("pink")));
+    assert_eq!(sent(&w).last().unwrap(), &(name("bug"), None));
+
+    // `default` clears one part, `--reset` both.
+    let o = mlc(dir.path(), &sock, &["--json", "ch", "icon", "demo/general", "--color", "default"]).await;
+    let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!((v["icon"].as_str(), v["icon_color"].as_str()), (Some("bug"), None));
+    assert_eq!(sent(&w).last().unwrap(), &(None, Some(None)));
+    let o = mlc(dir.path(), &sock, &["ch", "icon", "demo/general", "--reset"]).await;
+    assert_eq!(o.code, 0, "{}", show(&o));
+    assert!(o.stdout.contains("default # icon"), "{}", o.stdout);
+    assert_eq!(sent(&w).last().unwrap(), &(Some(None), Some(None)));
+    let o = mlc(dir.path(), &sock, &["ls"]).await;
+    assert!(o.stdout.contains("# general") && !o.stdout.contains('['), "back to the plain row: {}", o.stdout);
+
+    // Mistakes say what is wrong and where the names are, and send nothing.
+    let before = sent(&w).len();
+    let o = mlc(dir.path(), &sock, &["ch", "icon", "demo/general", "rocket"]).await;
+    assert_ne!(o.code, 0);
+    assert!(o.stderr.contains("unknown channel icon") && o.stderr.contains("--list"), "{}", o.stderr);
+    let o = mlc(dir.path(), &sock, &["ch", "icon", "demo/general", "--color", "beige"]).await;
+    assert!(o.stderr.contains("unknown channel color"), "{}", o.stderr);
+    let o = mlc(dir.path(), &sock, &["ch", "icon", "demo/tasks", "bug"]).await;
+    assert_ne!(o.code, 0);
+    assert!(o.stderr.contains("forum"), "{}", o.stderr);
+    let o = mlc(dir.path(), &sock, &["ch", "icon", "demo/general"]).await;
+    assert_ne!(o.code, 0);
+    assert!(o.stderr.contains("nothing to change"), "{}", o.stderr);
+    let o = mlc(dir.path(), &sock, &["ch", "icon", "demo/general", "bug", "--reset"]).await;
+    assert_ne!(o.code, 0, "--reset takes no names");
+    let o = mlc(dir.path(), &sock, &["ch", "icon"]).await;
+    assert_ne!(o.code, 0, "a channel is required without --list");
+    assert_eq!(sent(&w).len(), before, "no mistake reached mlcd");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

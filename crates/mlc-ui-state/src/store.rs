@@ -751,6 +751,29 @@ impl AppStore {
         cx.spawn(async move |_, _| t.await.map(|_| ()))
     }
 
+    /// Change the icon and/or the color of a text channel: `None` keeps a part, `Some(None)` is its
+    /// default (the `#`, no color), `Some(Some(name))` sets it. Send only what the person changed, so a
+    /// change made elsewhere to the other part isn't undone. Names come from
+    /// `mlc_protocol::appearance`. Forums can't have one.
+    pub fn set_channel_icon(
+        &mut self,
+        id: ChannelId,
+        icon: Option<Option<String>>,
+        color: Option<Option<String>>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), String>> {
+        let t = self.request(Request::SetChannelIcon { id, icon, color }, cx, expect!(Response::Channel(c) => c), |s, c, _| {
+            s.state.upsert_channel(c.clone())
+        });
+        cx.spawn(async move |_, _| t.await.map(|_| ()))
+    }
+
+    /// Whether the icon of channel `id` can be changed: it is a text channel (a forum keeps its own)
+    /// and the source implements [`Request::SetChannelIcon`].
+    pub fn can_set_channel_icon(&self, id: ChannelId) -> bool {
+        self.state.can(ManageAction::SetChannelIcon) && self.state.channel(id).is_some_and(|c| c.kind == ChannelKind::Text)
+    }
+
     pub fn delete_channel(&mut self, id: ChannelId, cx: &mut Context<Self>) -> Task<Result<(), String>> {
         let category = self.state.channel(id).map(|c| c.category).unwrap_or_else(CategoryId::nil);
         self.request(Request::DeleteChannel { id }, cx, expect!(Response::Ok => ()), move |s, _, cx| {
@@ -1432,8 +1455,9 @@ fn capability_probe() -> Request { Request::ListFiles { category: CategoryId::ni
 
 /// The answer to [`capability_probe`] comes from an mlcd without the
 /// management requests: it could not even decode the request (mlcd's own
-/// "unsupported request (…); this mlcd … is older than the client"). The ten
-/// requests came together, so that speaks for all of them. Any other
+/// "unsupported request (…); this mlcd … is older than the client"). The first
+/// ten requests came together, so that speaks for all of them (and for the
+/// later `SetChannelIcon`, which such an mlcd lacks too). Any other
 /// "unsupported" answer speaks only for its own request and is handled when a
 /// real request gets it.
 fn predates_management(error: &str) -> bool { is_unsupported(error) && error.contains("older than the client") }

@@ -9,9 +9,9 @@ use crate::time::format_relative;
 use crate::tree::{NavRow, RoomFlags, TreeOptions, flatten_projects};
 use gpui::prelude::*;
 use gpui::{
-    AnchoredPositionMode, AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, MouseButton, Pixels,
-    Point, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, Window, anchored, deferred, div, px,
-    uniform_list,
+    AnchoredPositionMode, AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla, MouseButton,
+    Pixels, Point, ScrollStrategy, SharedString, Subscription, Task, UniformListScrollHandle, Window, anchored, deferred, div,
+    px, uniform_list,
 };
 use mlc_protocol::*;
 use mlc_ui_kit::{Badge, Button, InputEvent, ListRow, Menu, TextInput, Tooltip, icons};
@@ -93,10 +93,13 @@ fn compact_tree(width: Pixels, base: Pixels) -> bool {
 
 /// All rows share the same label and status columns. The visible branch
 /// connects posts to their forum even if the selected row has a background.
+/// `icon_color` is a color the person chose for the icon: it replaces the selected row's accent,
+/// but "needs approval" still turns the icon to the warning color.
 fn tree_item(
     id: SharedString,
     title: String,
     icon: &'static str,
+    icon_color: Option<Hsla>,
     is_post: bool,
     status: (bool, bool, u32),
     cx: &App,
@@ -166,6 +169,8 @@ fn tree_item(
         })
         .child(glyph(icon, 16.).text_color(if attention {
             c.warning
+        } else if let Some(color) = icon_color {
+            color
         } else if selected {
             c.accent
         } else {
@@ -1031,10 +1036,18 @@ impl SidebarWidget {
                     })
                     .into_any_element()
             }
-            NavRow::Channel { id, name, flags, .. } => tree_item(
+            NavRow::Channel {
+                id,
+                name,
+                icon,
+                icon_color,
+                flags,
+                ..
+            } => tree_item(
                 key.clone().into(),
                 name,
-                icons::HASH,
+                icons::channel_icon(icon.as_deref()),
+                t.channel_color(icon_color.as_deref()),
                 false,
                 (flags.selected && active_forum.is_none(), flags.attention, flags.unread),
                 cx,
@@ -1098,6 +1111,7 @@ impl SidebarWidget {
                     key.into(),
                     name.clone(),
                     icons::FORUM,
+                    None,
                     false,
                     (focused, collapsed && attention, if collapsed { unread } else { 0 }),
                     cx,
@@ -1134,6 +1148,7 @@ impl SidebarWidget {
                 key.clone().into(),
                 title,
                 icons::POST,
+                None,
                 true,
                 (flags.selected && active_forum.is_none(), flags.attention, flags.unread),
                 cx,

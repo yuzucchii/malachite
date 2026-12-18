@@ -1030,7 +1030,7 @@ mod tests {
     }
 
     fn channel(category: CategoryId, name: &str, kind: ChannelKind) -> Channel {
-        Channel { id: ChannelId::new(), category, name: name.into(), kind, topic: None, position: 0, created_ms: 1 }
+        Channel { id: ChannelId::new(), category, name: name.into(), kind, topic: None, position: 0, created_ms: 1, icon: None, icon_color: None }
     }
 
     /// A project with two agent channels (`a`, `b`), an agentless one and a forum.
