@@ -1,0 +1,39 @@
+[package]
+name = "mlc-release"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Signed releases: manifests, verification, the releases directory, managed defaults and the updater (docs/specs/updates.md)"
+
+[features]
+default = []
+# Network feed and the updater (mlcd and the CLI). sub-zero uses the crate without it: no network code there.
+fetch = ["dep:reqwest", "dep:tokio", "dep:async-trait", "dep:futures"]
+# Maintainer tooling: key generation, manifest building, signing (the `mlc-release` binary).
+sign = []
+
+[dependencies]
+mlc-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+base64.workspace = true
+ring.workspace = true
+semver.workspace = true
+libc.workspace = true
+diffy.workspace = true
+reqwest = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true
+
+[[bin]]
+name = "mlc-release"
+path = "src/bin/mlc-release.rs"
+required-features = ["sign"]

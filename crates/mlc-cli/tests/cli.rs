@@ -259,6 +259,7 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
             Request::Hello { .. } => Ok(Response::Hello {
                 protocol_version: PROTOCOL_VERSION,
                 daemon_version: "0.1.0-fake".into(),
+                build: None,
             }),
             Request::Subscribe { .. } => {
                 subscribed = true;
@@ -805,6 +806,8 @@ fn mlcd_daemon(fake: &FakeSz) -> DaemonInfo {
         }),
         restarts: 0,
         last_exit: None,
+        stale: false,
+        binary: None,
     }
 }
 
@@ -820,6 +823,7 @@ fn sz_answer(fake: &FakeSz, req: SzRequest) -> Result<SzResponse, RpcError> {
         SzRequest::Hello { .. } => SzResponse::Hello {
             protocol_version: SUBZERO_PROTOCOL_VERSION,
             version: "0.1.0-fakesz".into(),
+            build: None,
         },
         SzRequest::Status => SzResponse::Status(SzStatus {
             version: "0.1.0-fakesz".into(),
@@ -903,6 +907,10 @@ fn sz_answer(fake: &FakeSz, req: SzRequest) -> Result<SzResponse, RpcError> {
             current: true,
             previous: false,
             note: Some("staged by an agent".into()),
+            origin: Default::default(),
+            built_against: None,
+            release: None,
+            behind_release: None,
         }]),
         other => {
             return Err(RpcError::bad_request(format!(
@@ -2047,6 +2055,7 @@ async fn mcp_ends_when_mlcd_hangs_up() {
                         result: Ok(Response::Hello {
                             protocol_version: PROTOCOL_VERSION,
                             daemon_version: "0.1.0-fake".into(),
+                            build: None,
                         }),
                     };
                     write_frame(&mut wr, &hello).await.unwrap();

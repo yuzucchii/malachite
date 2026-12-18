@@ -187,6 +187,10 @@ impl UiBuilds {
             created_ms: m.created_ms,
             status: m.status,
             note: m.note,
+            origin: UiOrigin::default(),
+            built_against: None,
+            release: None,
+            behind_release: None,
         }
     }
 
@@ -353,6 +357,19 @@ impl UiBuilds {
     }
 }
 
+/// The active release as the UI policy needs it (docs/specs/updates.md §10.2). Built by release activation
+/// (work package J) from `releases/current`'s manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseFacts {
+    /// `<version>+<commit>`.
+    pub id: String,
+    pub version: String,
+    pub api: u32,
+    pub min_peer_api: u32,
+    /// `releases/<id>/bin`: the shipped UI is `<bin_dir>/malachite-ui`.
+    pub bin_dir: PathBuf,
+}
+
 /// What the UI supervisor reports after a tick.
 #[derive(Clone, Debug, Default)]
 pub struct UiDelta {
@@ -427,6 +444,14 @@ fn terminate(child: &mut Child, grace: Duration) {
 }
 
 impl UiSupervisor {
+    /// Tell the supervisor which release is active (`None`: dev mode) and apply the §10.2 policy: follow the
+    /// shipped UI of the release, keep a compatible custom build, or fall back from an incompatible one. Does
+    /// **not** restart the UI; the returned events (`UiFellBack`, `UiBuildChanged`) are for the caller to publish.
+    /// **Phase-0 stub; owner: work package E (`sz-ui`).**
+    pub fn set_release(&mut self, _release: Option<ReleaseFacts>) -> anyhow::Result<UiDelta> {
+        Ok(UiDelta::default())
+    }
+
     pub fn new(builds: UiBuilds, shipped: Option<PathBuf>, run: String) -> Self {
         Self {
             builds,

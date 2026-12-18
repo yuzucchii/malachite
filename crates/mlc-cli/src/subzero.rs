@@ -838,6 +838,7 @@ pub fn ui_builds_table(v: &[UiBuild], now: Millis) -> String {
                 UiBuildStatus::Candidate => yellow("candidate"),
                 UiBuildStatus::Good => green("good"),
                 UiBuildStatus::Bad => red("bad"),
+                UiBuildStatus::Stale => yellow("stale"),
             };
             let role = if b.current {
                 bold("current")

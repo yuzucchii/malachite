@@ -35,17 +35,21 @@ mod fork; // GUI port: ForkRoom
 #[doc(hidden)]
 pub mod gc;
 mod chordinator;
+mod defaults; // updates §11: managed defaults
 mod handlers;
+mod hello; // updates §3.4: the daemon's identity
 mod lifecycle;
 mod manage; // GUI port: posts, messages, clearing, editing and removing agents
 mod memory;
 mod merges;
 mod ops;
+mod quiesce; // updates §7.3
 mod routing;
 mod schedules;
 mod server;
 mod subzero;
 mod system;
+mod updates; // updates §8: the update service
 
 pub use backends::{API_KEY_SETTING_PREFIX, CUSTOM_PROVIDERS_SETTING};
 pub use config::DaemonConfig;
@@ -132,6 +136,9 @@ impl Daemon {
         chordinator::write_defaults(&core.cfg);
         chordinator::ensure_all(&core).await;
         subzero::start(&core);
+        // Updates (docs/specs/updates.md §8) and managed defaults (§11): background services.
+        updates::start(&core);
+        defaults::start(&core);
         let gc_sched = gc::start(&core);
 
         // ── background tasks ──

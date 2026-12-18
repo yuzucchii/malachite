@@ -315,7 +315,7 @@ pub fn build_snapshot(s: &StoreState, source: &str) -> Value {
                 "id": b.id,
                 "path": b.path.display().to_string(),
                 "created_ms": b.created_ms,
-                "status": match b.status { UiBuildStatus::Candidate => "candidate", UiBuildStatus::Good => "good", UiBuildStatus::Bad => "bad" },
+                "status": match b.status { UiBuildStatus::Candidate => "candidate", UiBuildStatus::Good => "good", UiBuildStatus::Bad => "bad", UiBuildStatus::Stale => "stale" },
                 "current": b.current,
                 "previous": b.previous,
                 "note": b.note,

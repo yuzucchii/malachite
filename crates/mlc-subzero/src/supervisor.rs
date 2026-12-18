@@ -253,6 +253,10 @@ impl Shared {
         let now = now_ms();
         match req {
             SzRequest::Hello { .. } => Ok(hello()),
+            // Release activation (docs/specs/updates.md §7): `releases.rs`.
+            req @ (SzRequest::ActivateRelease { .. } | SzRequest::RollbackRelease | SzRequest::ListReleases) => {
+                crate::releases::handle(req)
+            }
             SzRequest::Subscribe | SzRequest::Shutdown => Ok(SzResponse::Ok),
             SzRequest::Status => Ok(SzResponse::Status(self.status(&st))),
             SzRequest::ListProcs { owner } => {
@@ -402,7 +406,11 @@ fn is_schedule_request(req: &SzRequest) -> bool {
 }
 
 fn hello() -> SzResponse {
-    SzResponse::Hello { protocol_version: SUBZERO_PROTOCOL_VERSION, version: env!("CARGO_PKG_VERSION").to_string() }
+    SzResponse::Hello {
+        protocol_version: SUBZERO_PROTOCOL_VERSION,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        build: Some(mlc_protocol::build::current("subzero")),
+    }
 }
 
 fn bad(e: anyhow::Error) -> RpcError { RpcError::bad_request(format!("{e:#}")) }

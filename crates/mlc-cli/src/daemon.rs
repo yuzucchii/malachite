@@ -85,6 +85,7 @@ pub async fn daemon_version(client: &Client) -> Option<String> {
         .call(Request::Hello {
             protocol_version: PROTOCOL_VERSION,
             client: CLIENT_NAME.into(),
+            build: Some(mlc_protocol::build::current("mlc")),
         })
         .await
     {

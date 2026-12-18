@@ -1065,6 +1065,8 @@ impl StoreState {
                 return followup;
             }
             Event::Lagged { .. } => return Followup::RefetchAll,
+            // The update service (docs/specs/updates.md §8): work package G keeps the status.
+            Event::UpdateChanged(_) => {}
 
             // ── merges waiting for decisions ──
             Event::MergePending { category, merge } | Event::MergeResolved { category, merge, .. } => {
@@ -1636,6 +1638,8 @@ impl SubzeroState {
             }
             // C3: schedules are not in the slice yet.
             SzEvent::ScheduleChanged(_) | SzEvent::ScheduleRemoved { .. } | SzEvent::ScheduleFired(_) => false,
+            // Releases (docs/specs/updates.md): the slice learns about them in work package G.
+            SzEvent::UiFellBack { .. } | SzEvent::ReleaseChanged(_) | SzEvent::ReleaseRolledBack { .. } | SzEvent::DaemonStale { .. } => false,
         }
     }
 

@@ -598,7 +598,19 @@ mod subzero_slice {
     }
 
     fn build(id: &str, created: u64, status: UiBuildStatus, current: bool) -> UiBuild {
-        UiBuild { id: id.into(), path: PathBuf::from(id), created_ms: created, status, current, previous: false, note: None }
+        UiBuild {
+            id: id.into(),
+            path: PathBuf::from(id),
+            created_ms: created,
+            status,
+            current,
+            previous: false,
+            note: None,
+            origin: Default::default(),
+            built_against: None,
+            release: None,
+            behind_release: None,
+        }
     }
 
     fn sz(ev: SzEvent) -> Event { Event::Subzero(ev) }
@@ -704,6 +716,8 @@ mod subzero_slice {
             running: None,
             restarts: 0,
             last_exit: None,
+            stale: false,
+            binary: None,
         };
         let mut z = d.clone();
         z.name = "aaa".into();

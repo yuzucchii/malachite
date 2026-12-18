@@ -329,7 +329,17 @@ impl DaemonSet {
         let path = self.script_path(name);
         let text = fs::read_to_string(&path).with_context(|| format!("no daemon `{name}` ({})", path.display()))?;
         let header = parse_header(&text).with_context(|| format!("{}", path.display()))?;
-        Ok(DaemonInfo { name: name.into(), enabled: self.is_enabled(name), path, header, running: None, restarts: 0, last_exit: None })
+        Ok(DaemonInfo {
+            name: name.into(),
+            enabled: self.is_enabled(name),
+            path,
+            header,
+            running: None,
+            restarts: 0,
+            last_exit: None,
+            stale: false,
+            binary: None,
+        })
     }
 
     fn info_lenient(&self, name: &str) -> (DaemonInfo, Option<String>) {
@@ -343,6 +353,8 @@ impl DaemonSet {
                 running: None,
                 restarts: 0,
                 last_exit: None,
+                stale: false,
+                binary: None,
             }, Some(format!("{e:#}"))),
         }
     }
@@ -712,6 +724,8 @@ impl DaemonRunner {
                     running: None,
                     restarts: 0,
                     last_exit: None,
+                    stale: false,
+                    binary: None,
                 });
             }
         }

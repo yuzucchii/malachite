@@ -66,6 +66,9 @@ struct Inner {
     /// Set (while holding the `pending` lock) once the reader task has ended:
     /// nothing can answer requests any more.
     closed: watch::Sender<bool>,
+    /// The daemon's identity from the `Hello` answer; `None` for a daemon that predates the handshake
+    /// (docs/specs/updates.md §3.4).
+    daemon_build: Mutex<Option<BuildInfo>>,
 }
 
 impl Client {
@@ -76,13 +79,28 @@ impl Client {
 
     /// Connect and perform the `Hello` handshake.
     pub async fn connect(path: &Path, client_name: &str) -> Result<Client> {
+        Self::connect_as(path, client_name, None).await
+    }
+
+    /// [`Client::connect`], announcing this client's own build (`mlc_protocol::build::current(..)`) so the
+    /// daemon knows who it talks to.
+    pub async fn connect_as(path: &Path, client_name: &str, build: Option<BuildInfo>) -> Result<Client> {
         let stream = UnixStream::connect(path)
             .await
             .map_err(|source| ClientError::Connect { path: path.to_path_buf(), source })?;
-        Self::from_stream(stream, client_name).await
+        Self::from_stream_as(stream, client_name, build).await
     }
 
     pub async fn from_stream(stream: UnixStream, client_name: &str) -> Result<Client> {
+        Self::from_stream_as(stream, client_name, None).await
+    }
+
+    /// The daemon's identity from the handshake (`None`: it predates `BuildInfo`).
+    pub fn daemon_build(&self) -> Option<BuildInfo> {
+        self.inner.daemon_build.lock().clone()
+    }
+
+    pub async fn from_stream_as(stream: UnixStream, client_name: &str, build: Option<BuildInfo>) -> Result<Client> {
         let (mut rd, mut wr) = stream.into_split();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ClientFrame>();
         let (ev_tx, _) = broadcast::channel(4096);
@@ -129,10 +147,20 @@ impl Client {
         });
 
         let client = Client {
-            inner: Arc::new(Inner { next_id: AtomicU64::new(1), pending, out: out_tx, events: ev_tx, closed: closed_tx }),
+            inner: Arc::new(Inner {
+                next_id: AtomicU64::new(1),
+                pending,
+                out: out_tx,
+                events: ev_tx,
+                closed: closed_tx,
+                daemon_build: Mutex::new(None),
+            }),
         };
-        match client.call(Request::Hello { protocol_version: PROTOCOL_VERSION, client: client_name.to_string() }).await? {
-            Response::Hello { protocol_version, .. } if protocol_version == PROTOCOL_VERSION => Ok(client),
+        match client.call(Request::Hello { protocol_version: PROTOCOL_VERSION, client: client_name.to_string(), build }).await? {
+            Response::Hello { protocol_version, build, .. } if protocol_version == PROTOCOL_VERSION => {
+                *client.inner.daemon_build.lock() = build;
+                Ok(client)
+            }
             Response::Hello { protocol_version, .. } => Err(ClientError::Version { daemon: protocol_version, client: PROTOCOL_VERSION }),
             other => Err(ClientError::Unexpected(Box::new(other))),
         }
@@ -198,7 +226,7 @@ mod tests {
         for _ in 0..=answer {
             let Ok(Some(frame)) = wire::read_frame::<_, ClientFrame>(&mut rd).await else { return };
             let result = match frame.request {
-                Request::Hello { .. } => Ok(Response::Hello { protocol_version: PROTOCOL_VERSION, daemon_version: "test".into() }),
+                Request::Hello { .. } => Ok(Response::Hello { protocol_version: PROTOCOL_VERSION, daemon_version: "test".into(), build: None }),
                 _ => Ok(Response::Ok),
             };
             wire::write_frame(&mut wr, &ServerFrame::Response { id: frame.id, result }).await.unwrap();

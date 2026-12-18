@@ -363,6 +363,13 @@ pub struct DaemonInfo {
     pub running: Option<ProcKey>,
     pub restarts: u32,
     pub last_exit: Option<ProcState>,
+    /// The running process was started from a binary that has since been replaced on disk (or that differs from
+    /// `releases/current`): it needs a restart to run the current code (docs/specs/updates.md §9).
+    #[serde(default)]
+    pub stale: bool,
+    /// The executable the daemon runs (resolved through `MLC_BIN_DIR`), when known.
+    #[serde(default)]
+    pub binary: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -374,6 +381,19 @@ pub enum UiBuildStatus {
     Good,
     /// Crashed during probation; never auto-selected again.
     Bad,
+    /// A custom build that no longer fits the active release (docs/specs/updates.md §10.2): kept, not selected.
+    Stale,
+}
+
+/// Where a UI build came from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiOrigin {
+    /// Imported from the binary shipped with a release (or next to `subzero` in dev mode).
+    #[default]
+    Shipped,
+    /// Staged by an agent (a custom UI).
+    Staged,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -386,6 +406,60 @@ pub struct UiBuild {
     pub previous: bool,
     /// Who staged it and why (agent id / message).
     pub note: Option<String>,
+    #[serde(default)]
+    pub origin: UiOrigin,
+    /// Identity read from the file (never by running it); `None` for a build that predates embedding.
+    #[serde(default)]
+    pub built_against: Option<crate::build::BuildInfo>,
+    /// The release a shipped import came from.
+    #[serde(default)]
+    pub release: Option<String>,
+    /// For a custom build: the active release's version when it is newer than the one this build is based on.
+    #[serde(default)]
+    pub behind_release: Option<String>,
+}
+
+/// Where a release is in its life (docs/specs/updates.md §4.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseStatus {
+    /// Verified and installed, never activated.
+    #[default]
+    Staged,
+    /// Current; still in probation.
+    Active,
+    /// Survived probation.
+    Good,
+    /// Failed a health check or probation and was rolled back from.
+    Bad,
+}
+
+/// An installed release as sub-zero reports it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseInfo {
+    /// `<version>+<commit>`.
+    pub id: String,
+    pub version: String,
+    pub commit: String,
+    pub channel: String,
+    pub status: ReleaseStatus,
+    /// `releases/current` points here.
+    pub active: bool,
+    /// `releases/previous` points here.
+    pub previous: bool,
+    pub installed_ms: Millis,
+    #[serde(default)]
+    pub activated_ms: Option<Millis>,
+    #[serde(default)]
+    pub api: u32,
+    #[serde(default)]
+    pub store_schema: u32,
+    /// Signed by a trusted key (false: a local dev release).
+    #[serde(default)]
+    pub signed: bool,
+    /// `subzero` in this release differs from the running one (restart sub-zero to finish updating, §7.9).
+    #[serde(default)]
+    pub subzero_differs: bool,
 }
 
 /// One graduated enforcement step.
@@ -459,6 +533,17 @@ pub enum SzRequest {
     /// Stop everything and exit (tests / uninstall).
     Shutdown,
 
+    // ── releases (docs/specs/updates.md §7; additive) ──
+    /// Switch to the staged release `id`: re-verify, quiesce mlcd (up to `drain_ms`), switch `current`, restart
+    /// mlcd, health-check, apply the UI policy, probation; roll back on failure. Answers
+    /// [`SzResponse::Release`] once the switch is committed or refused.
+    ActivateRelease { id: String, drain_ms: u64 },
+    /// Switch back to `previous` (restoring the database backup when the last activation migrated it).
+    /// Answers [`SzResponse::Release`].
+    RollbackRelease,
+    /// Installed releases, newest first. Answers [`SzResponse::Releases`].
+    ListReleases,
+
     // ── schedules (docs/specs/agentic-ui.md Part 4, `crate::schedule`; additive) ──
     /// Validate ([`NewSchedule::validate`]) and store, enabled. A duplicate
     /// (same cron, command and target) is refused with `Conflict`. Answers [`SzResponse::Schedule`].
@@ -481,7 +566,12 @@ pub enum SzRequest {
 #[serde(rename_all = "snake_case", tag = "type", content = "data")]
 pub enum SzResponse {
     Ok,
-    Hello { protocol_version: u32, version: String },
+    Hello {
+        protocol_version: u32,
+        version: String,
+        #[serde(default)]
+        build: Option<crate::build::BuildInfo>,
+    },
     Status(SzStatus),
     Procs(Vec<ProcInfo>),
     Proc(ProcInfo),
@@ -490,6 +580,9 @@ pub enum SzResponse {
     Daemon(DaemonInfo),
     UiBuilds(Vec<UiBuild>),
     UiBuild(UiBuild),
+    // ── releases ──
+    Release(ReleaseInfo),
+    Releases(Vec<ReleaseInfo>),
     // ── schedules ──
     Schedule(Schedule),
     Schedules(Vec<Schedule>),
@@ -510,6 +603,13 @@ pub enum SzEvent {
     DaemonChanged(DaemonInfo),
     UiBuildChanged(UiBuild),
     UiRolledBack { from: String, to: String, reason: String },
+    /// A custom UI no longer fits the active release; the shipped UI took over (docs/specs/updates.md §10.2).
+    UiFellBack { from: String, to: String, reason: String },
+    // ── releases ──
+    ReleaseChanged(ReleaseInfo),
+    ReleaseRolledBack { from: String, to: String, reason: String },
+    /// A daemon runs from a binary that was replaced on disk.
+    DaemonStale { name: String, running_since_ms: Millis, binary_mtime_ms: Millis },
     // ── schedules ──
     /// Added, paused, resumed, or its last run recorded.
     ScheduleChanged(Schedule),

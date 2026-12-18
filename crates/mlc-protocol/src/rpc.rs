@@ -17,7 +17,9 @@ use crate::attachment::*;
 use crate::ids::*;
 use crate::lifecycle::*;
 use crate::memory::*;
+use crate::build::BuildInfo;
 use crate::mention::PostResult;
+use crate::update::{ApplyWhen, UpdateStatus};
 use crate::merge::*;
 use crate::model::*;
 use serde::{Deserialize, Serialize};
@@ -27,7 +29,13 @@ use std::path::PathBuf;
 #[serde(rename_all = "snake_case", tag = "op")]
 pub enum Request {
     /// Must be the first request on a connection.
-    Hello { protocol_version: u32, client: String },
+    Hello {
+        protocol_version: u32,
+        client: String,
+        /// The client's identity (docs/specs/updates.md §3.4). Older clients leave it out.
+        #[serde(default)]
+        build: Option<BuildInfo>,
+    },
 
     // ── subscriptions ──
     /// Receive `Event`s. `None` = all categories.
@@ -278,6 +286,26 @@ pub enum Request {
     },
     /// Symbols defined in one file, in source order. Answers [`Response::Symbols`].
     Outline { category: CategoryId, path: String },
+
+    // ── updates and restarts (docs/specs/updates.md §7.3, §8; capability `updates.v1` / `quiesce`) ──
+    /// Where the update service is. Answers [`Response::Update`].
+    UpdateStatus,
+    /// Ask the feed now. Answers [`Response::Update`]; `Unavailable` when no feed is configured.
+    UpdateCheck,
+    /// Download and verify the available release. Answers [`Response::Update`].
+    UpdateDownload,
+    /// Switch to the staged release (sub-zero does the work; see `SzRequest::ActivateRelease`). Answers
+    /// [`Response::Update`] with phase `Applying`.
+    UpdateApply { when: ApplyWhen },
+    /// Go back to the previous release. Answers [`Response::Update`].
+    UpdateRollback,
+    /// Stop a running check or download. Answers [`Response::Update`].
+    UpdateCancel,
+    /// Stop accepting new human sends, agent turns and scheduled deliveries (refused with `Unavailable`), and
+    /// wait until no agent turn runs or `deadline_ms` passes. Answers [`Response::Quiesced`].
+    Quiesce { deadline_ms: u64 },
+    /// Leave the quiesced state. Answers `Ok`.
+    Resume,
 }
 
 fn default_true() -> bool {
@@ -288,11 +316,21 @@ fn default_true() -> bool {
 #[serde(rename_all = "snake_case", tag = "type", content = "data")]
 pub enum Response {
     Ok,
-    Hello { protocol_version: u32, daemon_version: String },
+    Hello {
+        protocol_version: u32,
+        daemon_version: String,
+        /// The daemon's identity, with `caps` and `store_schema` filled. Older daemons leave it out.
+        #[serde(default)]
+        build: Option<BuildInfo>,
+    },
     Categories(Vec<Category>),
     Category(Category),
     Channels(Vec<Channel>),
     Channel(Channel),
+    /// Answer to the update requests.
+    Update(UpdateStatus),
+    /// Answer to `Quiesce`: agents still busy when it returned, and how long it waited.
+    Quiesced { busy_agents: u32, waited_ms: u64 },
     Threads(Vec<ForumThread>),
     Thread(ForumThread),
     Messages(Vec<Message>),
@@ -384,6 +422,9 @@ pub enum Event {
     /// Forwarded from sub-zero (process lifecycle, enforcement, budget, UI builds).
     Subzero(crate::subzero::SzEvent),
 
+    /// The update service changed (check, download, staged, applying, outcome). Global, not per category.
+    UpdateChanged(UpdateStatus),
+
     /// The server dropped events for this client because it was too slow;
     /// the client should refetch state.
     Lagged { skipped: u64 },
@@ -429,7 +470,7 @@ impl Event {
             Event::ThreadDeleted { category, .. }
             | Event::MessageDeleted { category, .. }
             | Event::RoomCleared { category, .. } => *category,
-            Event::AuthChanged(_) | Event::Subzero(_) | Event::Lagged { .. } => return None,
+            Event::AuthChanged(_) | Event::Subzero(_) | Event::Lagged { .. } | Event::UpdateChanged(_) => return None,
         })
     }
 }

@@ -136,7 +136,7 @@ mod tests {
         let (mut rd, mut wr) = stream.into_split();
         while let Ok(Some(frame)) = wire::read_frame::<_, ClientFrame>(&mut rd).await {
             let result = match frame.request {
-                Request::Hello { .. } => Ok(Response::Hello { protocol_version: PROTOCOL_VERSION, daemon_version: "test".into() }),
+                Request::Hello { .. } => Ok(Response::Hello { protocol_version: PROTOCOL_VERSION, daemon_version: "test".into(), build: None }),
                 Request::AgentStatus { .. } => Ok(Response::AgentStatuses(vec![])),
                 Request::Subzero { request: SzRequest::ScheduleList } => Ok(Response::Subzero(SzResponse::Schedules(vec![]))),
                 Request::Subzero { request: SzRequest::ScheduleRemove { .. } } => Ok(Response::Subzero(SzResponse::Schedules(vec![]))),

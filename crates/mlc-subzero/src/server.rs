@@ -100,6 +100,7 @@ async fn connection(shared: Arc<Shared>, stream: UnixStream) {
                     let hello = SzResponse::Hello {
                         protocol_version: SUBZERO_PROTOCOL_VERSION,
                         version: env!("CARGO_PKG_VERSION").to_string(),
+                        build: Some(mlc_protocol::build::current("subzero")),
                     };
                     if tx.send(SzServerFrame::Response { id, result: Ok(hello) }).await.is_err() {
                         break;

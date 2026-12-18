@@ -33,7 +33,7 @@ fn fake_daemon(path: &Path) -> JoinSet<()> {
                 let (mut rd, mut wr) = stream.into_split();
                 while let Ok(Some(frame)) = read_frame::<_, ClientFrame>(&mut rd).await {
                     let result = match frame.request {
-                        Request::Hello { .. } => Ok(Response::Hello { protocol_version: PROTOCOL_VERSION, daemon_version: "fake".into() }),
+                        Request::Hello { .. } => Ok(Response::Hello { protocol_version: PROTOCOL_VERSION, daemon_version: "fake".into(), build: None }),
                         Request::Subscribe { .. } => Ok(Response::Ok),
                         Request::ListCategories => Ok(Response::Categories(vec![])),
                         Request::GetSetting { .. } => Ok(Response::Setting(None)),
@@ -70,6 +70,8 @@ impl FakeSz {
             running: self.mlcd.lock().unwrap().as_ref().map(|_| ProcKey { pid: 1, start_us: 1 }),
             restarts: 0,
             last_exit: None,
+            stale: false,
+            binary: None,
         }
     }
 
@@ -105,7 +107,7 @@ fn fake_subzero(path: &Path, mlcd_sock: &Path, mlcd_enabled: bool) -> (Arc<FakeS
                         f.log.lock().unwrap().push(req.clone());
                     }
                     let result = match req {
-                        SzRequest::Hello { .. } => Ok(SzResponse::Hello { protocol_version: SUBZERO_PROTOCOL_VERSION, version: "fake".into() }),
+                        SzRequest::Hello { .. } => Ok(SzResponse::Hello { protocol_version: SUBZERO_PROTOCOL_VERSION, version: "fake".into(), build: None }),
                         SzRequest::ListDaemons => Ok(SzResponse::Daemons(vec![f.daemon()])),
                         SzRequest::EnableDaemon { name } if name == "mlcd" => {
                             *f.mlcd_enabled.lock().unwrap() = true;

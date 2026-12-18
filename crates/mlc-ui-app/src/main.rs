@@ -90,7 +90,7 @@ mod tests {
             while let Ok(Some(f)) = wire::read_frame::<_, SzClientFrame>(&mut rd).await {
                 let result = match f.request {
                     SzRequest::Hello { .. } => {
-                        Ok(SzResponse::Hello { protocol_version: SUBZERO_PROTOCOL_VERSION, version: "test".into() })
+                        Ok(SzResponse::Hello { protocol_version: SUBZERO_PROTOCOL_VERSION, version: "test".into(), build: None })
                     }
                     SzRequest::LaunchUi { args } => {
                         launched = Some(args);
