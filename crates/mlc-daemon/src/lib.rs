@@ -29,12 +29,15 @@ mod config;
 mod core;
 mod delegate;
 mod env;
+mod files; // GUI port: read-only project files (ListFiles, ReadFile, Outline)
+mod fork; // GUI port: ForkRoom
 /// Automatic storage upkeep. Public only so its schedule can be tested (`tests/gc.rs`).
 #[doc(hidden)]
 pub mod gc;
 mod chordinator;
 mod handlers;
 mod lifecycle;
+mod manage; // GUI port: posts, messages, clearing, editing and removing agents
 mod memory;
 mod merges;
 mod ops;

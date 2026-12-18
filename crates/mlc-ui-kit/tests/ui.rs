@@ -1,7 +1,12 @@
 //! Headless GPUI tests: key bindings → actions → TextInput behavior, and
 //! smoke-rendering every component (catches runtime panics in render code).
 
-use gpui::{Context, Entity, IntoElement, Render, TestAppContext, Window, div, prelude::*, px};
+use std::{cell::RefCell, rc::Rc};
+
+use gpui::{
+    Bounds, Context, Entity, IntoElement, Modifiers, Pixels, Point, Render, TestAppContext, UniformListScrollHandle, VisualTestContext,
+    Window, div, point, prelude::*, px, size, uniform_list,
+};
 use mlc_ui_kit::*;
 
 struct Harness {
@@ -106,11 +111,14 @@ fn single_line_ignores_shift_enter_and_changed_events_fire(cx: &mut TestAppConte
 struct Showcase {
     input: Entity<TextInput>,
     select: Entity<Select>,
+    field: Entity<TextInput>,
+    field_select: Entity<Select>,
+    list: UniformListScrollHandle,
     modal: bool,
 }
 
 impl Render for Showcase {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let md = "# T\n\npara *it* **b** `c` [l](https://x)\n\n- a\n- [x] b\n  1. c\n\n> q\n\n```rs\nfn x() {}\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n---\n";
         div()
             .flex()
@@ -140,7 +148,43 @@ impl Render for Showcase {
             .child(Field::new("f").hint("h").child(Checkbox::new("ck", true).label("c")))
             .child(Switch::new("sw", false))
             .child(Menu::new("m").header("h").item("a", |_, _, _| {}).separator().danger_item("d", |_, _, _| {}))
-            .when(self.modal, |d| d.child(Modal::new("modal").title("T").description("d").child("body").footer("f")))
+            // Highlighted line-number mode, embedded sections, header controls.
+            .child(CodeBlock::new("cb3", "fn a() {\n\t/* x\n  y */\n}").syntax("rust").line_numbers(true).nowrap())
+            .child(CodeBlock::new("cb4", "out").lang("Output").embedded().header_end(Label::faint("x")))
+            .child(CodeBlock::new("cb5", "@@ -1 +1 @@\n-a\n+b").diff(true).lang("src/a.rs").copy_text("patch"))
+            .child(Markdown::new("md2", "```diff:src/a.rs\n@@ -1 +1 @@\n-a\n+b\n```\n\n```rust\nfn a() {\n\tlet x = 1;\n}\n// e\n```\n"))
+            .child(ListRow::navigation("nav", "Navigate").icon(icons::FOLDER))
+            .child(Collapsible::text("c3", "embedded").embedded().accessible_name("Embedded").default_open(true).child("x"))
+            .child(Tabs::new("t3").label("Views").tab("a").tab("b"))
+            .child(Switch::new("sw2", true).aria_label("Toggle"))
+            .child(Field::new("opt").optional().child(self.field.clone()))
+            .child(self.field_select.clone())
+            .child(
+                panel::body(cx)
+                    .child(panel::context("Scope", cx).child(IconButton::new("pc", icons::MORE)))
+                    .child(panel::search(&self.input, window, cx)),
+            )
+            .child(
+                div().h(px(60.)).child(
+                    uniform_list("ul", 50, |range, _, _| range.map(|i| div().h(px(20.)).child(format!("row {i}"))).collect())
+                        .track_scroll(&self.list)
+                        .with_decoration(ListScrollbar::new(cx.entity_id(), &self.list))
+                        .h(px(60.)),
+                ),
+            )
+            .when(self.modal, |d| {
+                d.child(
+                    Modal::new("modal")
+                        .title("T")
+                        .description("d")
+                        .icon(icons::TRASH)
+                        .destructive()
+                        .error(Some("e"))
+                        .child("body")
+                        .child("second field")
+                        .footer("f"),
+                )
+            })
     }
 }
 
@@ -150,6 +194,9 @@ fn smoke_render_all_components(cx: &mut TestAppContext) {
     let (view, cx) = cx.add_window_view(|_, cx| Showcase {
         input: cx.new(|cx| TextInput::single_line(cx).with_text("hello").masked(true)),
         select: cx.new(|cx| Select::new(vec![SelectOption::simple("a"), SelectOption::simple("b")], cx)),
+        field: cx.new(|cx| TextInput::single_line(cx).field("Name").placeholder("e.g. atlas")),
+        field_select: cx.new(|cx| Select::new(vec![SelectOption::simple("x")], cx).field("Kind")),
+        list: UniformListScrollHandle::new(),
         modal: false,
     });
     cx.run_until_parked();
@@ -161,4 +208,84 @@ fn smoke_render_all_components(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let sel = view.read_with(cx, |v, cx| v.select.read(cx).selected_value());
     assert_eq!(sel.as_deref(), Some("b"));
+}
+
+// ── code blocks: copy, menu, highlighting in line-number mode ───────────────
+
+/// A markdown document drawn in a window.
+struct Doc(&'static str);
+
+impl Render for Doc {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().size_full().p(px(20.)).child(Markdown::new("doc", self.0))
+    }
+}
+
+fn open_doc<'a>(cx: &'a mut TestAppContext, source: &'static str) -> &'a mut VisualTestContext {
+    cx.update(mlc_ui_kit::init);
+    let (_view, vcx) = cx.add_window_view(|_, _| Doc(source));
+    vcx.simulate_resize(size(px(900.), px(900.)));
+    vcx.run_until_parked();
+    vcx
+}
+
+fn center(b: Bounds<Pixels>) -> Point<Pixels> {
+    point(b.origin.x + b.size.width / 2., b.origin.y + b.size.height / 2.)
+}
+
+fn redraw(cx: &mut VisualTestContext) {
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+}
+
+fn copy_bounds(cx: &mut VisualTestContext) -> Bounds<Pixels> {
+    redraw(cx);
+    cx.debug_bounds(CODE_COPY_SELECTOR).expect("the code block's copy button is drawn")
+}
+
+fn click_copy(cx: &mut VisualTestContext) -> Option<String> {
+    let b = copy_bounds(cx);
+    cx.simulate_mouse_move(center(b), None, Modifiers::none());
+    cx.simulate_click(center(b), Modifiers::none());
+    cx.run_until_parked();
+    cx.read_from_clipboard().and_then(|c| c.text())
+}
+
+/// Every control menu request, in order.
+fn record_menus(cx: &mut VisualTestContext) -> Rc<RefCell<Vec<mlc_ui_theme::Control>>> {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let log = seen.clone();
+    cx.update(|_, cx| cx.set_global(mlc_ui_theme::ControlMenu(Rc::new(move |which, _, _, _| log.borrow_mut().push(which)))));
+    seen
+}
+
+const NUMBERED: &str = "Here:\n\n```rust\nfn main() {\n\tlet x = 1;   \n\tprintln!(\"{x}\");\n}\n// end\n```\n";
+const NUMBERED_CODE: &str = "fn main() {\n\tlet x = 1;   \n\tprintln!(\"{x}\");\n}\n// end";
+
+/// A 5-line fence draws with line numbers; its copy button and its menu still
+/// copy the code as written (tabs and trailing spaces kept).
+#[gpui::test]
+fn numbered_fence_copies_the_code_as_written(cx: &mut TestAppContext) {
+    let vcx = open_doc(cx, NUMBERED);
+    assert_eq!(click_copy(vcx).as_deref(), Some(NUMBERED_CODE));
+
+    let menus = record_menus(vcx);
+    let b = copy_bounds(vcx);
+    // Right-click the code body, below the header.
+    let body = point(b.origin.x - px(200.), b.origin.y + px(60.));
+    vcx.simulate_mouse_move(body, None, Modifiers::none());
+    vcx.simulate_event(gpui::MouseDownEvent { button: gpui::MouseButton::Right, position: body, modifiers: Modifiers::none(), click_count: 1, first_mouse: false });
+    vcx.simulate_event(gpui::MouseUpEvent { button: gpui::MouseButton::Right, position: body, modifiers: Modifiers::none(), click_count: 1 });
+    let seen = menus.borrow();
+    assert!(
+        matches!(seen.as_slice(), [mlc_ui_theme::Control::Code(text, false)] if text.as_ref() == NUMBERED_CODE),
+        "one code menu over the text as written"
+    );
+}
+
+/// `diff:path` fences render as diffs; copying gives the raw patch.
+#[gpui::test]
+fn diff_fence_renders_and_copies_the_patch(cx: &mut TestAppContext) {
+    let vcx = open_doc(cx, "```diff:src/a.rs\n@@ -1,2 +1,2 @@\n-old\n+new\n same\n```\n");
+    assert_eq!(click_copy(vcx).as_deref(), Some("@@ -1,2 +1,2 @@\n-old\n+new\n same"));
 }

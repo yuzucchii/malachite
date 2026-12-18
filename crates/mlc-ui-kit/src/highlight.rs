@@ -227,6 +227,31 @@ pub fn highlight(code: &str, language: &str) -> Vec<SyntaxSpan> {
     }
 }
 
+/// The language a fence label names, for [`highlight`]: `diff:path` → `diff`,
+/// `src/main.rs` → `rs`, `Cargo.toml` → `toml`, `.bashrc` → `bash`,
+/// `rust,ignore` → `rust`, `rust` → `rust` (labels without a path or an
+/// extension are returned as they are).
+pub fn fence_language(label: &str) -> &str {
+    let label = label.trim();
+    if label.starts_with("diff:") {
+        return "diff";
+    }
+    let label = label.split(',').next().unwrap_or(label);
+    let name = label.rsplit(['/', '\\']).next().unwrap_or(label);
+    match name {
+        "Makefile" | "makefile" | "GNUmakefile" => return "makefile",
+        "Dockerfile" | "Containerfile" => return "dockerfile",
+        "CMakeLists.txt" => return "cmake",
+        ".bashrc" | ".bash_profile" | ".profile" | ".zshrc" | ".zprofile" | ".zshenv" => return "bash",
+        _ => {}
+    }
+    match name.rsplit_once('.') {
+        Some((_, ext)) if !ext.is_empty() => ext,
+        _ if name.is_empty() => label,
+        _ => name,
+    }
+}
+
 fn is_ident_start(b: u8) -> bool { b.is_ascii_alphabetic() || b == b'_' || b == b'$' }
 fn is_ident(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'_' || b == b'$' }
 
@@ -578,6 +603,30 @@ mod tests {
         assert_eq!(attrs, ["#[a\n#[b\nfn x() {}\n#[derive(\n  Debug,\n)]"]);
         assert_eq!(spans("#[a\nlet x = 1;", "rust"), [("#[a", Attribute), ("let", Keyword), ("1", Number)]);
         assert_eq!(spans("#[a] #[b", "rust"), [("#[a]", Attribute), ("#[b", Attribute)]);
+    }
+
+    #[test]
+    fn fence_labels_name_languages() {
+        for (label, lang) in [
+            ("rust", "rust"),
+            ("Rust ", "Rust"),
+            ("rust,ignore", "rust"),
+            ("src/main.rs", "rs"),
+            ("crates\\x\\lib.rs", "rs"),
+            ("Cargo.toml", "toml"),
+            (".bashrc", "bash"),
+            ("c++", "c++"),
+            ("objective-c", "objective-c"),
+            ("diff", "diff"),
+            ("diff:a/b.rs", "diff"),
+            ("docker/Dockerfile", "dockerfile"),
+            ("README", "README"),
+            ("dir/", "dir/"),
+        ] {
+            assert_eq!(fence_language(label), lang, "{label:?}");
+        }
+        assert!(!highlight("fn x() {}", fence_language("crates/x/src/main.rs")).is_empty());
+        assert!(!highlight("[a]\nb = 1", fence_language("Cargo.toml")).is_empty());
     }
 
     #[test]

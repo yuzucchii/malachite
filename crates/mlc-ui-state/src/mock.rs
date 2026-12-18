@@ -1,11 +1,23 @@
 //! [`MockSource`]: an in-memory implementation of the Malachite protocol so
 //! the UI runs (and can be tested) without a daemon.
 //!
-//! It is seeded with demo categories, channels, forum threads, messages and
-//! agents. Every agent has a worker thread that answers human messages with a
-//! fake streamed turn: `ContextInjected` → reasoning (word by word) → a tool
-//! call + result → (every Nth turn) a permission request that blocks until
-//! `ResolvePermission` → streamed text → a commit → usage.
+//! It starts with the data of a [`MockSeed`]: the small demo the tests use
+//! (default), the showcase (`malachite --mock`: the demo plus 224 library
+//! projects, the symbol catalog and extra models; `mock/seed/library.rs`)
+//! or nothing. An agent answers human messages with a fake streamed turn:
+//! `ContextInjected` → reasoning (word by word) → a tool call + result →
+//! (every Nth turn) a permission request that blocks until
+//! `ResolvePermission` → streamed text → a commit → usage. Turns run on a
+//! worker thread started when the agent gets its first message and retired
+//! when its queue is empty (no idle threads). A queued turn whose prompt was
+//! deleted (`DeleteMessage`, `ClearRoom`) does not run.
+//!
+//! Room and agent management (`RenameThread`, `DeleteThread`,
+//! `DeleteMessage`, `ClearRoom`, `UpdateAgent`, `RemoveAgent`, `ForkRoom`)
+//! lives in `mock/manage.rs`; the read-only project files (`ListFiles`,
+//! `ReadFile`, `Outline`) and `Grep` over them in `mock/files.rs`: every
+//! project serves a fixture snapshot (`mock/files/fixture.rs`) chosen by its
+//! root folder.
 //!
 //! It also fakes sub-zero (`Request::Subzero`): a few supervised processes
 //! per seeded agent (an agent-backend lease, a bounded `bash`), one unbounded
@@ -21,12 +33,31 @@ use mlc_protocol::subzero::*;
 use mlc_protocol::*;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as smpsc;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
+
+/// Which data a [`MockSource`] starts with ([`MockSource::with_seed`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MockSeed {
+    /// No projects, channels, agents or messages (`malachite --mock --empty`).
+    Empty,
+    /// The small demo tests rely on: `malachite` and `website`, Atlas, Quill,
+    /// Bolt and Iris, one pending permission, a merge waiting for decisions
+    /// and supervised processes.
+    #[default]
+    Demo,
+    /// The demo plus the archive's preview data (`malachite --mock`):
+    /// `#code-review`, 224 library projects with agents, commits and
+    /// history, the symbol catalog in `SearchSymbols`, two extra models and
+    /// favorite models. 226 projects, 679 channels, 732 posts, 284 agents
+    /// (8 online), 1805 messages; no agent thread starts until a turn runs.
+    Showcase,
+}
 
 /// Options for [`MockSource::with_options`].
 #[derive(Clone, Debug)]
@@ -51,12 +82,21 @@ pub struct MockSource {
 
 struct MockInner {
     opts: MockOptions,
+    seed: MockSeed,
     db: Mutex<Db>,
     subscribers: Subscribers,
 }
 
 enum WorkerCmd {
-    User { text: String },
+    /// Run a turn on `text`; skipped when `prompt` (room, message) was deleted meanwhile.
+    User { prompt: Option<(Room, MessageId)>, text: String },
+}
+
+/// The queue of an agent's worker thread (see [`MockInner::queue_turn`]).
+struct Worker {
+    tx: smpsc::Sender<WorkerCmd>,
+    /// Tells a retiring thread whether this entry is still its own.
+    generation: u64,
 }
 
 #[derive(Default)]
@@ -66,7 +106,9 @@ struct Db {
     threads: Vec<ForumThread>,
     messages: HashMap<Room, Vec<Message>>,
     agents: Vec<AgentInfo>,
-    workers: HashMap<AgentId, smpsc::Sender<WorkerCmd>>,
+    /// Agents with a worker thread (only while they have turns to run).
+    workers: HashMap<AgentId, Worker>,
+    worker_generation: u64,
     turns: HashMap<AgentId, u32>,
     /// Cancel flag of the turn currently running per agent.
     running: HashMap<AgentId, (MessageId, Arc<AtomicBool>)>,
@@ -143,12 +185,24 @@ impl Default for MockSource {
 }
 
 impl MockSource {
-    /// Seeded demo source with default timing.
+    /// Seeded demo source ([`MockSeed::Demo`]) with default timing.
     pub fn new() -> MockSource { Self::with_options(MockOptions::default()) }
 
+    /// [`MockSeed::Demo`] when `opts.seed_demo`, else [`MockSeed::Empty`].
     pub fn with_options(opts: MockOptions) -> MockSource {
-        let seed = opts.seed_demo;
-        let inner = Arc::new(MockInner { opts, db: Mutex::new(Db::default()), subscribers: Subscribers::default() });
+        let seed = if opts.seed_demo { MockSeed::Demo } else { MockSeed::Empty };
+        Self::with_seed(opts, seed)
+    }
+
+    /// The showcase ([`MockSeed::Showcase`]) with default timing (`malachite --mock`).
+    pub fn showcase() -> MockSource { Self::with_seed(MockOptions::default(), MockSeed::Showcase) }
+
+    /// No data ([`MockSeed::Empty`]) with default timing (`malachite --mock --empty`).
+    pub fn empty() -> MockSource { Self::with_seed(MockOptions::default(), MockSeed::Empty) }
+
+    /// Start with `seed`'s data (`opts.seed_demo` is ignored).
+    pub fn with_seed(opts: MockOptions, seed: MockSeed) -> MockSource {
+        let inner = Arc::new(MockInner { opts, seed, db: Mutex::new(Db::default()), subscribers: Subscribers::default() });
         {
             let mut db = inner.db.lock();
             db.auth = vec![
@@ -165,12 +219,16 @@ impl MockSource {
             ];
         }
         inner.db.lock().sz_init();
-        let src = MockSource { inner };
-        if seed {
-            src.seed_demo();
+        match seed {
+            MockSeed::Empty => {}
+            MockSeed::Demo => seed::seed(&inner),
+            MockSeed::Showcase => seed::showcase(&inner),
         }
-        src
+        MockSource { inner }
     }
+
+    /// The data this source started with.
+    pub fn seed(&self) -> MockSeed { self.inner.seed }
 
     /// Handle a request synchronously (the [`DataSource::call`] future is always ready).
     pub fn handle(&self, request: Request) -> Result<Response, String> { self.inner.handle(&self.inner, request) }
@@ -179,10 +237,6 @@ impl MockSource {
     /// demos). The mock's own data is not changed, so a later refetch may
     /// undo its effect on an [`crate::AppStore`].
     pub fn emit(&self, event: Event) { self.inner.emit(event) }
-
-    fn seed_demo(&self) {
-        seed::seed(&self.inner);
-    }
 }
 
 impl DataSource for MockSource {
@@ -229,15 +283,18 @@ impl MockInner {
                 }
                 let agents: Vec<AgentId> = db.agents.iter().filter(|a| a.category == id).map(|a| a.id).collect();
                 for a in agents {
-                    Self::stop_worker(db, a);
+                    self.remove_agent(db, a)?;
                 }
+                let rooms: Vec<ChannelId> = db.channels.iter().filter(|c| c.category == id).map(|c| c.id).collect();
                 db.categories.retain(|c| c.id != id);
                 db.channels.retain(|c| c.category != id);
                 db.threads.retain(|t| t.category != id);
-                db.messages.retain(|_, v| v.first().is_none_or(|m| m.category != id));
-                db.agents.retain(|a| a.category != id);
+                db.messages.retain(|r, v| !rooms.contains(&r.channel) && v.first().is_none_or(|m| m.category != id));
                 db.permissions.retain(|p| p.category != id);
-                db.log.remove(&id);
+                for c in db.log.remove(&id).into_iter().flatten() {
+                    db.diffs.remove(&c.id);
+                }
+                db.index.remove(&id);
                 db.branches.remove(&id);
                 db.deleted.remove(&id);
                 db.merges.remove(&id);
@@ -268,12 +325,8 @@ impl MockInner {
             Request::DeleteChannel { id } => {
                 let ch = db.channels.iter().find(|c| c.id == id).cloned().ok_or_else(|| not_found("channel"))?;
                 let agents: Vec<AgentId> = db.agents.iter().filter(|a| a.room.channel == id).map(|a| a.id).collect();
-                for a in &agents {
-                    Self::stop_worker(db, *a);
-                }
-                db.agents.retain(|a| a.room.channel != id);
                 for a in agents {
-                    self.emit(Event::AgentRemoved { id: a, category: ch.category });
+                    self.remove_agent(db, a)?;
                 }
                 db.channels.retain(|c| c.id != id);
                 db.threads.retain(|t| t.channel != id);
@@ -316,10 +369,9 @@ impl MockInner {
                     status: MessageStatus::Complete,
                 };
                 self.insert_message(db, msg.clone());
-                if let Some(agent) = db.agents.iter().find(|a| a.room == room && a.state != AgentState::Stopped)
-                    && let Some(w) = db.workers.get(&agent.id) {
-                        let _ = w.send(WorkerCmd::User { text });
-                    }
+                if let Some(agent) = db.agents.iter().find(|a| a.room == room && a.state != AgentState::Stopped).map(|a| a.id) {
+                    self.queue_turn(this, db, agent, Some((room, msg.id)), text);
+                }
                 Response::Message(msg)
             }
             Request::CancelMessage { id } => {
@@ -347,10 +399,9 @@ impl MockInner {
                         parts: vec![Part::Text { text: text.clone() }],
                         status: MessageStatus::Complete,
                     };
+                    let prompt = Some((msg.room, msg.id));
                     self.insert_message(db, msg);
-                    if let Some(w) = db.workers.get(&info.id) {
-                        let _ = w.send(WorkerCmd::User { text });
-                    }
+                    self.queue_turn(this, db, info.id, prompt, text);
                 }
                 Response::Agent(info)
             }
@@ -358,6 +409,8 @@ impl MockInner {
                 if !db.agents.iter().any(|a| a.id == id) {
                     return Err(not_found("agent"));
                 }
+                // The streaming reply ends as Cancelled; its question is withdrawn.
+                self.cancel_reply(db, id, "agent stopped");
                 Self::stop_worker(db, id);
                 let a = db.agents.iter_mut().find(|a| a.id == id).expect("checked");
                 a.state = AgentState::Stopped;
@@ -403,8 +456,9 @@ impl MockInner {
             Request::AuthorizeTool { input, .. } => Response::Authorization { allow: true, message: None, updated_input: Some(input) },
 
             // ── index ──
-            Request::SearchSymbols { query, limit, .. } => Response::Symbols(seed::search_symbols(&query, limit as usize)),
-            Request::Grep { pattern, limit, .. } => Response::GrepHits(seed::grep(&pattern, limit as usize)),
+            Request::SearchSymbols { query, limit, .. } => {
+                Response::Symbols(seed::search_symbols(&query, limit as usize, self.seed == MockSeed::Showcase))
+            }
             Request::RepoMap { budget_tokens, focus, .. } => {
                 let mut text = seed::REPO_MAP.to_string();
                 if let Some(f) = focus {
@@ -535,7 +589,8 @@ impl MockInner {
                 Response::Ok
             }
             Request::ListModels { provider } => {
-                Response::Models(seed::models().into_iter().filter(|m| provider.as_ref().is_none_or(|p| &m.provider == p)).collect())
+                let extra = self.seed == MockSeed::Showcase;
+                Response::Models(seed::models(extra).into_iter().filter(|m| provider.as_ref().is_none_or(|p| &m.provider == p)).collect())
             }
 
             // ── misc ──
@@ -563,6 +618,18 @@ impl MockInner {
             | Request::PostMessage { .. }
             | Request::AddAttachment { .. }
             | Request::ReadAttachment { .. }) => self.handle_agentic(this, db, req)?,
+
+            // ── room and agent management (mock/manage.rs) ──
+            req @ (Request::RenameThread { .. }
+            | Request::DeleteThread { .. }
+            | Request::DeleteMessage { .. }
+            | Request::ClearRoom { .. }
+            | Request::UpdateAgent { .. }
+            | Request::RemoveAgent { .. }
+            | Request::ForkRoom { .. }) => self.handle_manage(this, db, req)?,
+
+            // ── project files, read-only, and the code search over them (mock/files.rs) ──
+            req @ (Request::ListFiles { .. } | Request::ReadFile { .. } | Request::Outline { .. } | Request::Grep { .. }) => files::handle(db, req)?,
         })
     }
 
@@ -685,16 +752,19 @@ impl MockInner {
     }
 
     fn stop_worker(db: &mut Db, agent: AgentId) {
-        // Dropping the sender ends the worker loop after the current turn.
+        // Without its entry the worker thread ends after the current turn
+        // (which the flag cancels); queued turns are dropped with the sender.
         db.workers.remove(&agent);
         if let Some((_, flag)) = db.running.get(&agent) {
             flag.store(true, Ordering::SeqCst);
         }
     }
 
+    /// Create an agent (its worker thread starts with its first turn, see
+    /// [`MockInner::queue_turn`]; `_this` is kept for the seed's call sites).
     fn spawn_agent(
         &self,
-        this: &Arc<MockInner>,
+        _this: &Arc<MockInner>,
         db: &mut Db,
         category: CategoryId,
         spec: AgentSpec,
@@ -749,22 +819,44 @@ impl MockInner {
         let main_head = db.branches.get(&category).and_then(|b| b.iter().find(|b| b.name == "main")).map(|b| b.head).unwrap_or(ChangesetId::NULL);
         db.branches.entry(category).or_default().push(BranchInfo { name: info.branch.clone(), head: main_head, owner: Some(id) });
         db.agents.push(info.clone());
-        self.start_worker(this, db, id);
         self.emit(Event::AgentUpserted(info.clone()));
         Ok(info)
     }
 
-    fn start_worker(&self, this: &Arc<MockInner>, db: &mut Db, agent: AgentId) {
-        let (tx, rx) = smpsc::channel();
-        db.workers.insert(agent, tx);
-        let weak = Arc::downgrade(this);
-        let _ = std::thread::Builder::new().name(format!("mock-agent-{agent}")).spawn(move || {
-            while let Ok(cmd) = rx.recv() {
-                match cmd {
-                    WorkerCmd::User { text } => run_turn(&weak, agent, &text),
+    /// Queue a turn of `agent` on `text`. The worker thread is started on
+    /// demand and retires (atomically with respect to new sends, which hold
+    /// the db lock too) once its queue is empty.
+    fn queue_turn(&self, this: &Arc<MockInner>, db: &mut Db, agent: AgentId, prompt: Option<(Room, MessageId)>, text: String) {
+        if !db.workers.contains_key(&agent) {
+            db.worker_generation += 1;
+            let generation = db.worker_generation;
+            let (tx, rx) = smpsc::channel();
+            let weak = Arc::downgrade(this);
+            let spawned = std::thread::Builder::new().name(format!("mock-agent-{agent}")).spawn(move || {
+                let mut next = rx.recv().ok();
+                while let Some(WorkerCmd::User { prompt, text }) = next {
+                    run_turn(&weak, agent, prompt, &text);
+                    let Some(inner) = weak.upgrade() else { break };
+                    let mut db = inner.db.lock();
+                    // Stopped (or stopped and restarted): the queue was dropped.
+                    if db.workers.get(&agent).is_none_or(|w| w.generation != generation) {
+                        break;
+                    }
+                    next = rx.try_recv().ok();
+                    if next.is_none() {
+                        db.workers.remove(&agent);
+                    }
                 }
+            });
+            if let Err(e) = spawned {
+                tracing::warn!("mock: cannot start a worker for agent {agent}: {e}");
+                return;
             }
-        });
+            db.workers.insert(agent, Worker { tx, generation });
+        }
+        if let Some(w) = db.workers.get(&agent) {
+            let _ = w.tx.send(WorkerCmd::User { prompt, text });
+        }
     }
 
     fn resolve_permission(&self, db: &mut Db, id: PermissionId, resolution: PermissionResolution) -> Result<(), String> {
@@ -836,6 +928,8 @@ struct Turn<'a> {
     msg: MessageId,
     cancel: Arc<AtomicBool>,
     delay: Duration,
+    /// The permission request this turn raised (withdrawn if the turn ends first).
+    permission: Cell<Option<PermissionId>>,
 }
 
 enum Halt {
@@ -924,7 +1018,7 @@ fn keyword(text: &str) -> String {
         .to_string()
 }
 
-fn run_turn(weak: &Weak<MockInner>, agent: AgentId, user_text: &str) {
+fn run_turn(weak: &Weak<MockInner>, agent: AgentId, prompt: Option<(Room, MessageId)>, user_text: &str) {
     // ── set up the streaming message ──
     let Some(inner) = weak.upgrade() else { return };
     let cancel = Arc::new(AtomicBool::new(false));
@@ -932,6 +1026,12 @@ fn run_turn(weak: &Weak<MockInner>, agent: AgentId, user_text: &str) {
         let mut db = inner.db.lock();
         let Some(info) = db.agents.iter().find(|a| a.id == agent).cloned() else { return };
         if info.state == AgentState::Stopped {
+            return;
+        }
+        // The prompt was deleted (or its room cleared) while the turn was queued.
+        if let Some((room, id)) = prompt
+            && !db.messages.get(&room).is_some_and(|l| l.iter().any(|m| m.id == id))
+        {
             return;
         }
         let turn_no = {
@@ -956,7 +1056,7 @@ fn run_turn(weak: &Weak<MockInner>, agent: AgentId, user_text: &str) {
     let every = inner.opts.permission_every;
     drop(inner);
 
-    let turn = Turn { weak, agent, category: info.category, room: info.room, msg: msg.id, cancel: cancel.clone(), delay };
+    let turn = Turn { weak, agent, category: info.category, room: info.room, msg: msg.id, cancel: cancel.clone(), delay, permission: Cell::new(None) };
     let result = turn_body(&turn, &info, turn_no, every, user_text);
 
     // ── finish ──
@@ -967,20 +1067,28 @@ fn run_turn(weak: &Weak<MockInner>, agent: AgentId, user_text: &str) {
         Err(Halt::Cancelled) => MessageStatus::Cancelled,
         Err(Halt::Gone) => MessageStatus::Failed { error: "agent went away".into() },
     };
-    // Withdraw any permission this turn was waiting on.
-    let pending: Vec<PermissionId> = db.permissions.iter().filter(|p| p.agent == agent && db.waiters.contains_key(&p.id)).map(|p| p.id).collect();
-    for id in pending {
+    // Withdraw the permission this turn was waiting on, if still pending.
+    if let Some(id) = turn.permission.get()
+        && db.permissions.iter().any(|p| p.id == id)
+    {
         let _ = inner.resolve_permission(&mut db, id, PermissionResolution::Denied { reason: Some("turn cancelled".into()) });
     }
-    if let Some(m) = MockInner::find_message(&mut db, info.room, msg.id) {
+    if let Some(m) = MockInner::find_message(&mut db, info.room, msg.id)
+        && m.status == MessageStatus::Streaming
+    {
         m.status = status.clone();
         // Like mlcd: reasoning is streamed, never persisted (decision 25).
         m.parts.retain(|p| !matches!(p, Part::Reasoning { .. }));
         inner.emit(Event::MessageFinished { id: msg.id, category: info.category, room: info.room, status });
     }
-    db.running.remove(&agent);
+    // A newer turn may have started meanwhile (the agent was stopped and
+    // restarted): it owns the running slot and the agent's state.
+    let ours = db.running.get(&agent).is_some_and(|(id, _)| *id == msg.id);
+    if ours {
+        db.running.remove(&agent);
+    }
     if let Some(a) = db.agents.iter_mut().find(|a| a.id == agent) {
-        if a.state != AgentState::Stopped {
+        if ours && a.state != AgentState::Stopped {
             a.state = AgentState::Idle;
         }
         a.input_tokens += 1834 + 40 * user_text.len() as u64;
@@ -1007,7 +1115,7 @@ fn turn_body(t: &Turn<'_>, info: &AgentInfo, turn_no: u32, every: u32, user_text
     let call_id = format!("call_{turn_no}_1");
     t.push(Part::ToolCall { call_id: call_id.clone(), name: "grep".into(), input: json!({ "pattern": kw, "limit": 20 }) })?;
     t.sleep(t.delay * 4)?;
-    let hits = seed::grep(&kw, 3);
+    let hits = seed::signature_grep(&kw, 3);
     let output = if hits.is_empty() {
         format!("crates/mlc-agent/src/lib.rs:42:    // TODO: handle {kw}\ncrates/mlc-daemon/src/lib.rs:118:    let {kw} = ...;")
     } else {
@@ -1032,15 +1140,18 @@ fn turn_body(t: &Turn<'_>, info: &AgentInfo, turn_no: u32, every: u32, user_text
         };
         {
             let mut db = inner.db.lock();
+            // Cancelled meanwhile: raise nothing (the finish block would not see it).
+            if t.cancel.load(Ordering::SeqCst) {
+                return Err(Halt::Cancelled);
+            }
             db.permissions.push(request.clone());
             db.waiters.insert(request.id, tx);
+            t.permission.set(Some(request.id));
+            // Under the lock: a withdrawal can't overtake the request.
+            inner.emit(Event::PermissionRequested(request.clone()));
         }
         drop(inner);
         t.push(Part::Permission { request: request.clone() })?;
-        {
-            let inner = t.live()?;
-            inner.emit(Event::PermissionRequested(request.clone()));
-        }
         t.set_state(AgentState::AwaitingPermission { request: request.id })?;
         match t.await_permission(&rx)? {
             PermissionResolution::Allowed { .. } => {
@@ -1088,6 +1199,9 @@ fn turn_body(t: &Turn<'_>, info: &AgentInfo, turn_no: u32, every: u32, user_text
                 n = info.spec.name
             )),
         }];
+        if t.cancel.load(Ordering::SeqCst) {
+            return Err(Halt::Cancelled);
+        }
         inner.commit(&mut db, t.category, &info.branch, Author::Agent(t.agent), &format!("{}: handle {kw}", info.spec.name), 1, Some(diff))
     };
     drop(inner);
@@ -1570,6 +1684,8 @@ impl MockInner {
 }
 
 mod agentic;
+mod files;
+mod manage;
 mod merges;
 mod schedules;
 mod seed;

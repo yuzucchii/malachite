@@ -149,9 +149,18 @@ pub fn decode_image(path: &std::path::Path, decoder: &dyn ImageDecoder, svg: &Sv
     if bytes.len() as u64 > MAX_IMAGE_FILE_BYTES {
         return Err("too large to preview; save it to open it".into());
     }
-    match decoder.decode(&bytes, None, IMAGE_LIMITS) {
+    decode_image_bytes(&bytes, decoder, svg)
+}
+
+/// [`decode_image`] for bytes already in memory (a pasted image): the same
+/// size bound and decoding limits, and an SVG is drawn from these bytes alone.
+pub fn decode_image_bytes(bytes: &[u8], decoder: &dyn ImageDecoder, svg: &SvgRenderer) -> Result<Arc<RenderImage>, String> {
+    if bytes.len() as u64 > MAX_IMAGE_FILE_BYTES {
+        return Err(format!("{} is too large to preview; save it to open it", human_size(bytes.len() as u64)));
+    }
+    match decoder.decode(bytes, None, IMAGE_LIMITS) {
         Ok(Some(image)) if image.frame_count() > 0 => Ok(Arc::new(image)),
-        Ok(_) => svg.render_single_frame(&bytes, 1.0).map_err(|_| "can't show this image; save it to open it".to_string()),
+        Ok(_) => svg.render_single_frame(bytes, 1.0).map_err(|_| "can't show this image; save it to open it".to_string()),
         Err(e) => Err(format!("can't show this image ({e}); save it to open it")),
     }
 }
@@ -416,6 +425,8 @@ impl ChatWidget {
                 };
                 let language: String = view::sanitize(a.language.as_deref().unwrap_or_default()).chars().take(40).collect();
                 let head = format!("{name} · {size}{}", if language.is_empty() { String::new() } else { format!(" · {language}") });
+                // The code block header reads a `/` or `\` in its label as a path; this label is not one.
+                let head = head.replace('/', "\u{2215}").replace('\\', "\u{29F5}");
                 let mut block = CodeBlock::new(part_id("att-text", msg, part), text)
                     .lang(head)
                     .spans(spans)

@@ -740,6 +740,43 @@ impl ObjectStore {
         Ok(body)
     }
 
+    /// Length of an object's body without reading it: compressed records carry
+    /// the raw length in front of the zstd bytes, raw records are the body.
+    /// One index lookup and at most a 4-byte read (e.g. file sizes of a tree).
+    pub fn body_len(&self, id: &ObjectId) -> Result<u64> {
+        let loc = self.loc(id)?;
+        let first = match self.body_len_at(id, &loc) {
+            Ok(Some(n)) => return Ok(n),
+            Ok(None) => None,
+            Err(e) => Some(e),
+        };
+        // Relocated by a GC repack between the lookup and the read (as in `get`).
+        let again = self.loc(id)?;
+        if again == loc {
+            return Err(first.unwrap_or_else(|| VcsError::NotFound(format!("object {id}"))));
+        }
+        self.body_len_at(id, &again)?.ok_or_else(|| VcsError::NotFound(format!("object {id}")))
+    }
+
+    /// [`ObjectStore::body_len`] at `loc`; `Ok(None)` as in `read_at`.
+    fn body_len_at(&self, id: &ObjectId, loc: &Loc) -> Result<Option<u64>> {
+        if loc.flags & FLAG_ZSTD == 0 {
+            return Ok(Some(loc.len as u64));
+        }
+        let seg = match self.segments.read().get(loc.seg as usize) {
+            Some(Some(s)) => s.clone(),
+            Some(None) => return Ok(None),
+            None => return Err(VcsError::Corrupt(format!("segment {} missing", loc.seg))),
+        };
+        let end = loc.off + 4;
+        let Some(map) = Self::mapping(&seg, end)? else { return Ok(None) };
+        if loc.len < 4 || (map.len() as u64) < end {
+            return Err(VcsError::Corrupt(format!("object {id} truncated")));
+        }
+        let at = loc.off as usize;
+        Ok(Some(u32::from_le_bytes(map[at..at + 4].try_into().expect("4 bytes")) as u64))
+    }
+
     /// Copy of every live index entry (unordered) — the input of a GC snapshot.
     pub(crate) fn index_entries(&self) -> Vec<(ObjectId, Loc)> {
         let mut out = Vec::with_capacity(self.index.len() + 1024);
@@ -1142,6 +1179,22 @@ mod tests {
         assert_eq!(s.get(&c).unwrap().0, ObjectKind::Tree);
         assert_eq!(s.get(&e).unwrap().1, b"after checkpoint");
         assert!(s.verify(&b).unwrap());
+    }
+
+    #[test]
+    fn body_len_without_reading() {
+        let d = tempfile::tempdir().unwrap();
+        let s = ObjectStore::open(d.path()).unwrap();
+        let small = s.put(ObjectKind::Blob, b"hello").unwrap(); // stored raw
+        let big = s.put(ObjectKind::Blob, &vec![b'x'; 10_000]).unwrap(); // compressed
+        let empty = s.put(ObjectKind::Blob, b"").unwrap();
+        assert_eq!(s.body_len(&small).unwrap(), 5);
+        assert_eq!(s.body_len(&big).unwrap(), 10_000);
+        assert_eq!(s.body_len(&empty).unwrap(), 0);
+        assert!(matches!(s.body_len(&ObjectId::compute(ObjectKind::Blob, b"nope")), Err(VcsError::NotFound(_))));
+        drop(s);
+        let s = ObjectStore::open(d.path()).unwrap();
+        assert_eq!(s.body_len(&big).unwrap(), 10_000);
     }
 
     #[test]

@@ -82,6 +82,8 @@ pub(crate) struct Core {
     pub searched: Mutex<HashMap<AgentId, u64>>,
     /// Serializes creating/bringing back `@chordinator`s.
     pub provisioning: tokio::sync::Mutex<()>,
+    /// GUI port: copied external-loop agents still owed their fork context (`crate::fork`).
+    pub fork_notes: crate::fork::ForkNotes,
 }
 
 /// Agent → agent forwards allowed per pair within [`FORWARD_WINDOW`].
@@ -132,6 +134,7 @@ impl Core {
             dispatched: Default::default(),
             searched: Mutex::new(HashMap::new()),
             provisioning: tokio::sync::Mutex::new(()),
+            fork_notes: Default::default(),
         }
     }
 
@@ -211,10 +214,22 @@ impl Core {
                 // While shutting down, states are not persisted: online agents
                 // come back online on the next start.
                 if !self.is_shutting_down() {
-                    if let Err(e) = self.store.upsert_agent(info) {
-                        tracing::debug!("persist agent {:?}: {e}", info.id);
+                    // Only records that exist are written: agents are inserted
+                    // by the spawn path. An actor that outlives its agent's
+                    // removal (`RemoveAgent`, a deleted post, a fork rolled
+                    // back) can't bring the record back, and clients don't
+                    // hear of it after its `AgentRemoved`.
+                    match self.store.replace_agent(info) {
+                        Ok(true) => self.activity.observe(&self.store, info),
+                        Ok(false) => {
+                            tracing::debug!("agent {:?} is gone; its late state change is dropped", info.id);
+                            return;
+                        }
+                        Err(e) => {
+                            tracing::debug!("persist agent {:?}: {e}", info.id);
+                            self.activity.observe(&self.store, info);
+                        }
                     }
-                    self.activity.observe(&self.store, info);
                 }
             }
             _ => {}
@@ -260,6 +275,29 @@ impl Core {
 
     /// Current in-memory version of a streaming message.
     pub fn live_message(&self, id: MessageId) -> Option<Message> { self.live.lock().get(&id).map(|l| l.msg.clone()) }
+
+    /// The messages still streaming into `room` (in-memory versions).
+    pub fn live_in_room(&self, room: Room) -> Vec<Message> {
+        self.live.lock().values().filter(|l| l.msg.room == room).map(|l| l.msg.clone()).collect()
+    }
+
+    /// Delete a message for good, its in-memory streaming copy included, so a
+    /// late delta, finish or checkpoint can't write it back (`MessageFinished`
+    /// of a message that is gone changes nothing). False if it did not exist.
+    pub fn erase_message(&self, id: MessageId) -> RpcResult<bool> {
+        let mut live = self.live.lock();
+        let was_live = live.remove(&id).is_some();
+        let deleted = self.store.delete_message(id)?;
+        Ok(was_live || deleted)
+    }
+
+    /// [`Core::erase_message`] for every message of `room`; returns how many
+    /// stored messages were deleted.
+    pub fn erase_room_messages(&self, room: Room) -> RpcResult<u64> {
+        let mut live = self.live.lock();
+        live.retain(|_, l| l.msg.room != room);
+        Ok(self.store.delete_room_messages(room)?)
+    }
 
     // ───────────────────────────── lookups ─────────────────────────────
 
@@ -372,6 +410,45 @@ impl Core {
             let _ = tx.send(resolution);
         }
         Ok(updated)
+    }
+
+    /// Deny the pending permission requests of `agents` in `category` without
+    /// a human (`reason` shows on the card): their work was cancelled, cleared
+    /// or removed. A turn waiting on one gets the denial at once. Returns how
+    /// many were denied.
+    pub fn deny_pending_of(&self, category: CategoryId, agents: &[AgentId], reason: &str) -> usize {
+        if agents.is_empty() {
+            return 0;
+        }
+        let pending = match self.store.list_pending_permissions(Some(category)) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("pending permissions of category {category}: {e}");
+                return 0;
+            }
+        };
+        let mut denied = 0;
+        for p in pending.into_iter().filter(|p| agents.contains(&p.agent)) {
+            match self.resolve_permission(p.id, PermissionResolution::Denied { reason: Some(reason.to_string()) }) {
+                Ok(_) => denied += 1,
+                // Answered (or expired) meanwhile.
+                Err(e) => tracing::debug!("deny permission {:?}: {}", p.id, e.message),
+            }
+        }
+        denied
+    }
+
+    /// Deny the given permission requests if they are still pending (see
+    /// [`Core::deny_pending_of`]).
+    pub fn deny_permissions(&self, ids: &[PermissionId], reason: &str) -> usize {
+        let mut denied = 0;
+        for id in ids {
+            let pending = matches!(self.store.get_permission(*id), Ok(Some(p)) if p.resolution == PermissionResolution::Pending);
+            if pending && self.resolve_permission(*id, PermissionResolution::Denied { reason: Some(reason.to_string()) }).is_ok() {
+                denied += 1;
+            }
+        }
+        denied
     }
 
     /// Remember an "allow always" in the policy and persist it (Agent,
@@ -717,6 +794,59 @@ mod tests {
         assert_eq!((r.code, r.message.as_str()), (ErrorCode::NotFound, "agent/x can no longer be recovered"));
         let r = super::vcs_err(E::Other("branch main has no changesets to export".into()));
         assert_eq!(r.message, "branch main has no changesets to export");
+    }
+
+    /// An actor that outlives its agent's removal publishes its last state
+    /// late: the record is not inserted again and clients don't hear of it.
+    #[test]
+    fn late_agent_states_never_bring_a_deleted_agent_back() {
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let store = mlc_store::Store::open(dir.path().join("t.db")).unwrap();
+        let cat = Category { id: CategoryId::new(), name: "p".into(), root: dir.path().into(), position: 0, created_ms: 1 };
+        store.insert_category(&cat).unwrap();
+        let ch = Channel { id: ChannelId::new(), category: cat.id, name: "general".into(), kind: ChannelKind::Text, topic: None, position: 0, created_ms: 1 };
+        store.insert_channel(&ch).unwrap();
+        let info = AgentInfo {
+            id: AgentId::new(),
+            category: cat.id,
+            room: Room::channel(ch.id),
+            spec: AgentSpec {
+                name: "alpha".into(),
+                provider: ProviderId::Custom("mock".into()),
+                model: "echo".into(),
+                system_prompt: None,
+                permission_mode: PermissionMode::WorkspaceWrite,
+                reasoning_effort: None,
+            },
+            state: AgentState::Idle,
+            branch: "agent/alpha-0001".into(),
+            workdir: dir.path().join("w"),
+            input_tokens: 0,
+            output_tokens: 0,
+            created_ms: 1,
+        };
+        store.insert_agent(&info).unwrap();
+        let auth = mlc_auth::AuthManager::new(vec![], Arc::new(mlc_auth::MemoryTokenStore::new()));
+        let cfg = crate::config::DaemonConfig::with_data_dir(dir.path());
+        let core = super::Core::new(cfg, store, mlc_policy::Policy::new(), auth, Default::default());
+        let mut rx = core.bus.subscribe();
+
+        // An agent that exists: written and announced.
+        let mut busy = info.clone();
+        busy.state = AgentState::Thinking;
+        core.publish(Event::AgentUpserted(busy.clone()));
+        assert_eq!(core.store.get_agent(info.id).unwrap(), Some(busy.clone()));
+        assert!(matches!(rx.try_recv(), Ok(Event::AgentUpserted(a)) if a == busy));
+
+        // Removed, then its actor ends: nothing comes back.
+        assert!(core.store.delete_agent(info.id).unwrap());
+        let mut stopped = info.clone();
+        stopped.state = AgentState::Stopped;
+        core.publish(Event::AgentUpserted(stopped));
+        assert_eq!(core.store.get_agent(info.id).unwrap(), None);
+        assert!(core.store.list_agents(Some(cat.id)).unwrap().is_empty());
+        assert!(rx.try_recv().is_err(), "clients don't hear of it after AgentRemoved");
     }
 
     #[test]

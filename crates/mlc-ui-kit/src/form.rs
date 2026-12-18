@@ -4,10 +4,13 @@
 use std::rc::Rc;
 
 use gpui::{
-    Anchor, AnyElement, App, ClickEvent, Context, ElementId, EventEmitter, FocusHandle, Focusable,
-    FontWeight, MouseDownEvent, Pixels, SharedString, Window, anchored, deferred, div, prelude::*, px,
+    Anchor, AnyElement, App, ClickEvent, Context, ElementId, EventEmitter, FocusHandle, Focusable, FontWeight, MouseDownEvent,
+    Pixels, SharedString, Window, anchored, deferred, div, prelude::*, px,
 };
 use mlc_ui_theme::ActiveTheme;
+
+use crate::Tooltip;
+use crate::button::focus_ring;
 
 type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 type MouseDownHandler = Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
@@ -22,12 +25,20 @@ pub struct Field {
     hint: Option<SharedString>,
     error: Option<SharedString>,
     required: bool,
+    optional: bool,
     children: Vec<AnyElement>,
 }
 
 impl Field {
     pub fn new(label: impl Into<SharedString>) -> Self {
-        Self { label: label.into(), hint: None, error: None, required: false, children: Vec::new() }
+        Self {
+            label: label.into(),
+            hint: None,
+            error: None,
+            required: false,
+            optional: false,
+            children: Vec::new(),
+        }
     }
     pub fn hint(mut self, hint: impl Into<SharedString>) -> Self {
         self.hint = Some(hint.into());
@@ -36,6 +47,10 @@ impl Field {
     /// Error text (shown in danger color instead of the hint).
     pub fn error(mut self, error: Option<impl Into<SharedString>>) -> Self {
         self.error = error.map(Into::into);
+        self
+    }
+    pub fn optional(mut self) -> Self {
+        self.optional = true;
         self
     }
     pub fn required(mut self, required: bool) -> Self {
@@ -54,25 +69,75 @@ impl RenderOnce for Field {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme();
         let c = &t.colors;
+        let status = if self.required {
+            Some("Required")
+        } else if self.optional {
+            Some("Optional")
+        } else {
+            None
+        };
+        let name = match status {
+            Some(status) => format!("{}, {status}", self.label),
+            None => self.label.to_string(),
+        };
         div()
+            .id(SharedString::from(format!("field-{}", self.label)))
+            .role(gpui::Role::Group)
+            .aria_label(name)
+            .when_some(self.error.clone().or_else(|| self.hint.clone()), |d, text| {
+                d.aria_description(text)
+            })
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(t.metrics.gap_sm)
+            .flex_none()
             .w_full()
+            .min_w_0()
             .child(
                 div()
                     .flex()
-                    .gap(px(2.))
+                    .min_w_0()
+                    .gap(t.metrics.gap)
+                    .items_center()
                     .text_size(t.metrics.text_sm)
+                    .line_height(px(20.))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(c.text_muted)
-                    .child(self.label)
-                    .when(self.required, |d| d.child(div().text_color(c.danger).child("*"))),
+                    .text_color(c.text)
+                    .child(div().min_w_0().truncate().child(self.label.clone()))
+                    .when_some(status, |d, status| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_size(t.metrics.text_xs)
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(c.text_muted)
+                                .child(status),
+                        )
+                    }),
             )
             .children(self.children)
             .map(|d| match (self.error, self.hint) {
-                (Some(e), _) => d.child(div().text_size(t.metrics.text_xs).text_color(c.danger).child(e)),
-                (None, Some(h)) => d.child(div().text_size(t.metrics.text_xs).text_color(c.text_faint).child(h)),
+                (Some(e), _) => d.child(
+                    div()
+                        .id(SharedString::from(format!("error-{}", self.label)))
+                        .role(gpui::Role::Alert)
+                        .aria_label(format!("{}. {e}", self.label))
+                        .text_size(t.metrics.text_sm)
+                        .line_height(px(20.))
+                        .text_color(c.danger)
+                        .child(e),
+                ),
+                (None, Some(h)) => d.child(
+                    div()
+                        .id(SharedString::from(format!("hint-{}", self.label)))
+                        .min_w_0()
+                        .text_size(t.metrics.text_xs)
+                        .line_height(px(16.))
+                        .text_color(c.text_muted)
+                        .line_clamp(2)
+                        .tooltip(Tooltip::text(h.clone()))
+                        .child(h),
+                ),
                 (None, None) => d,
             })
     }
@@ -92,7 +157,13 @@ pub struct Checkbox {
 
 impl Checkbox {
     pub fn new(id: impl Into<ElementId>, checked: bool) -> Self {
-        Self { id: id.into(), checked, label: None, disabled: false, on_change: None }
+        Self {
+            id: id.into(),
+            checked,
+            label: None,
+            disabled: false,
+            on_change: None,
+        }
     }
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
         self.label = Some(label.into());
@@ -115,13 +186,28 @@ impl RenderOnce for Checkbox {
         let c = &t.colors;
         let checked = self.checked;
         let on_change = self.on_change.filter(|_| !self.disabled);
+        let hover = c.hover;
         div()
             .id(self.id)
+            .role(gpui::Role::CheckBox)
+            .aria_label(self.label.clone().unwrap_or_else(|| "Checkbox".into()))
+            .aria_toggled(checked.into())
+            .aria_disabled(self.disabled)
             .flex()
+            .min_w_0()
             .items_center()
-            .gap(px(8.))
-            .when(self.disabled, |d| d.opacity(0.5))
-            .when(!self.disabled, |d| d.cursor_pointer())
+            .gap(t.metrics.gap)
+            .rounded(t.metrics.radius_sm)
+            .when(self.disabled, |d| d.opacity(0.6).cursor_not_allowed())
+            .when(on_change.is_some(), |d| {
+                d.focusable()
+                    .tab_stop(true)
+                    .min_h(px(32.))
+                    .px(px(4.))
+                    .cursor_pointer()
+                    .focus_visible(|s| s.shadow(focus_ring(c.accent)))
+                    .hover(move |s| s.bg(hover))
+            })
             .child(
                 div()
                     .flex()
@@ -131,20 +217,30 @@ impl RenderOnce for Checkbox {
                     .size(px(16.))
                     .rounded(px(4.))
                     .border_1()
-                    .border_color(if checked { c.accent } else { c.border_strong })
+                    .border_color(if checked { c.accent } else { c.text_muted })
                     .bg(if checked { c.accent } else { c.background })
-                    .text_size(px(11.))
+                    .font_family(mlc_ui_theme::icons::FONT)
+                    .text_size(px(14.))
                     .text_color(c.accent_text)
-                    .when(checked, |d| d.child("✓")),
+                    .line_height(px(16.))
+                    .when(checked, |d| d.child(crate::icons::CHECK)),
             )
-            .when_some(self.label, |d, l| d.child(div().text_size(t.metrics.text_sm).text_color(c.text).child(l)))
-            .when_some(on_change, |d, f| d.on_click(move |_, window, cx| f(&!checked, window, cx)))
+            .when_some(self.label, |d, l| {
+                d.child(div().min_w_0().text_size(t.metrics.text_base).text_color(c.text).child(l))
+            })
+            .when_some(on_change, |d, f| {
+                d.on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    f(&!checked, window, cx);
+                })
+            })
     }
 }
 
 /// Toggle switch. Same API as [`Checkbox`].
 #[derive(IntoElement)]
 pub struct Switch {
+    accessible_name: Option<SharedString>,
     id: ElementId,
     on: bool,
     label: Option<SharedString>,
@@ -153,8 +249,20 @@ pub struct Switch {
 }
 
 impl Switch {
+    /// Name for an adjacent text label, without duplicating it inside the control.
+    pub fn aria_label(mut self, name: impl Into<SharedString>) -> Self {
+        self.accessible_name = Some(name.into());
+        self
+    }
     pub fn new(id: impl Into<ElementId>, on: bool) -> Self {
-        Self { id: id.into(), on, label: None, disabled: false, on_change: None }
+        Self {
+            id: id.into(),
+            accessible_name: None,
+            on,
+            label: None,
+            disabled: false,
+            on_change: None,
+        }
     }
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
         self.label = Some(label.into());
@@ -176,28 +284,54 @@ impl RenderOnce for Switch {
         let c = &t.colors;
         let on = self.on;
         let on_change = self.on_change.filter(|_| !self.disabled);
+        let hover = c.hover;
         div()
             .id(self.id)
+            .role(gpui::Role::Switch)
+            .aria_label(
+                self.accessible_name
+                    .or_else(|| self.label.clone())
+                    .unwrap_or_else(|| "Switch".into()),
+            )
+            .aria_toggled(on.into())
+            .aria_disabled(self.disabled)
             .flex()
+            .min_w_0()
             .items_center()
-            .gap(px(8.))
-            .when(self.disabled, |d| d.opacity(0.5))
-            .when(!self.disabled, |d| d.cursor_pointer())
+            .gap(t.metrics.gap)
+            .rounded(t.metrics.radius_sm)
+            .when(self.disabled, |d| d.opacity(0.6).cursor_not_allowed())
+            .when(on_change.is_some(), |d| {
+                d.focusable()
+                    .tab_stop(true)
+                    .min_h(px(32.))
+                    .px(px(4.))
+                    .cursor_pointer()
+                    .focus_visible(|s| s.shadow(focus_ring(c.accent)))
+                    .hover(move |s| s.bg(hover))
+            })
             .child(
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
-                    .w(px(30.))
-                    .h(px(18.))
+                    .w(px(42.))
+                    .h(px(25.))
                     .p(px(2.))
                     .rounded_full()
                     .bg(if on { c.accent } else { c.border_strong })
                     .when(on, |d| d.justify_end())
-                    .child(div().size(px(14.)).rounded_full().bg(c.accent_text)),
+                    .child(div().size(px(21.)).rounded_full().bg(gpui::white())),
             )
-            .when_some(self.label, |d, l| d.child(div().text_size(t.metrics.text_sm).text_color(c.text).child(l)))
-            .when_some(on_change, |d, f| d.on_click(move |_, window, cx| f(&!on, window, cx)))
+            .when_some(self.label, |d, l| {
+                d.child(div().min_w_0().text_size(t.metrics.text_base).text_color(c.text).child(l))
+            })
+            .when_some(on_change, |d, f| {
+                d.on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    f(&!on, window, cx);
+                })
+            })
     }
 }
 
@@ -207,6 +341,7 @@ impl RenderOnce for Switch {
 #[derive(IntoElement)]
 pub struct ListRow {
     id: ElementId,
+    nav_label: Option<SharedString>,
     start: Option<AnyElement>,
     label: AnyElement,
     detail: Option<SharedString>,
@@ -221,6 +356,14 @@ pub struct ListRow {
 }
 
 impl ListRow {
+    /// Navigation rows keep the full name accessible even when it is clipped.
+    pub fn navigation(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
+        let name: SharedString = label.into();
+        let mut row = Self::new(id, name.clone());
+        row.nav_label = Some(name);
+        row
+    }
+
     pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
         let label: SharedString = label.into();
         Self::custom(id, div().min_w_0().truncate().child(label))
@@ -229,6 +372,7 @@ impl ListRow {
     pub fn custom(id: impl Into<ElementId>, label: impl IntoElement) -> Self {
         Self {
             id: id.into(),
+            nav_label: None,
             start: None,
             label: label.into_any_element(),
             detail: None,
@@ -247,10 +391,22 @@ impl ListRow {
         self.start = Some(el.into_any_element());
         self
     }
-    /// Leading unicode glyph in muted color.
+    /// Leading Phosphor glyph, independent of the label's weight and line box.
     pub fn icon(self, glyph: impl Into<SharedString>) -> Self {
         let glyph: SharedString = glyph.into();
-        self.start(div().flex_none().w(px(16.)).flex().justify_center().opacity(0.75).child(glyph))
+        self.start(
+            div()
+                .flex_none()
+                .size(px(18.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(mlc_ui_theme::icons::FONT)
+                .font_weight(FontWeight::NORMAL)
+                .text_size(px(17.))
+                .line_height(px(18.))
+                .child(glyph),
+        )
     }
     /// Secondary text after the label (faint).
     pub fn detail(mut self, text: impl Into<SharedString>) -> Self {
@@ -300,10 +456,19 @@ impl RenderOnce for ListRow {
         let t = cx.theme();
         let c = &t.colors;
         let hover = c.hover;
-        let text_color = if self.selected || self.attention {
+        let navigation = self.nav_label.is_some();
+        let text_color = if self.selected || self.attention || (navigation && !self.muted) {
             c.text
-        } else if self.muted {
+        } else if self.muted && !navigation {
             c.text_faint
+        } else {
+            c.text_muted
+        };
+        let focus = c.accent;
+        let glyph_color = if self.attention {
+            c.warning
+        } else if self.selected {
+            c.accent
         } else {
             c.text_muted
         };
@@ -312,6 +477,14 @@ impl RenderOnce for ListRow {
         let on_secondary = self.on_secondary_click;
         div()
             .id(self.id)
+            .when_some(self.nav_label, |d, label| {
+                d.role(gpui::Role::Button)
+                    .aria_label(label)
+                    .aria_selected(self.selected)
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(move |s| s.shadow(focus_ring(focus)))
+            })
             .flex()
             .items_center()
             .gap(px(8.))
@@ -319,29 +492,44 @@ impl RenderOnce for ListRow {
             .min_w_0()
             .h(self.height.unwrap_or(t.metrics.row_height))
             .pl(px(8.) + self.indent)
-            .pr(px(6.))
+            .pr(px(8.))
             .rounded(t.metrics.radius_sm + px(2.))
             .text_size(t.metrics.text_base)
             .text_color(text_color)
-            .when(self.selected, |d| d.bg(c.selected))
-            .when(self.attention && !self.selected, |d| d.bg(c.warning.opacity(0.12)))
-            .when(self.attention, |d| d.font_weight(FontWeight::SEMIBOLD))
+            .when(self.selected, |d| d.bg(if navigation { c.accent_subtle } else { c.selected }))
+            .when(self.attention && !self.selected, |d| d.bg(c.warning.opacity(0.09)))
+            .when(self.attention || (navigation && self.selected), |d| {
+                d.font_weight(FontWeight::MEDIUM)
+            })
             .when(!self.selected, |d| d.hover(move |s| s.bg(hover).text_color(hover_text)))
             .when(on_click.is_some(), |d| d.cursor_pointer())
-            .children(self.start)
-            .child(div().flex().flex_1().min_w_0().items_center().gap(px(6.)).child(self.label).when_some(
-                self.detail,
-                |d, detail| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .text_size(t.metrics.text_xs)
-                            .text_color(c.text_faint)
-                            .whitespace_nowrap()
-                            .child(detail),
-                    )
-                },
-            ))
+            .when_some(self.start, |d, start| {
+                if navigation {
+                    d.child(div().flex_none().text_color(glyph_color).child(start))
+                } else {
+                    d.child(start)
+                }
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(self.label)
+                    .when_some(self.detail, |d, detail| {
+                        d.child(
+                            div()
+                                .max_w(gpui::relative(0.44))
+                                .min_w_0()
+                                .text_size(t.metrics.text_xs)
+                                .text_color(c.text_muted)
+                                .truncate()
+                                .child(detail),
+                        )
+                    }),
+            )
             .children(self.end.map(|e| div().flex_none().flex().items_center().gap(px(4.)).child(e)))
             .when_some(on_click, |d, f| d.on_click(move |ev, window, cx| f(ev, window, cx)))
             .when_some(on_secondary, |d, f| {
@@ -364,12 +552,20 @@ pub struct SelectOption {
 
 impl SelectOption {
     pub fn new(value: impl Into<SharedString>, label: impl Into<SharedString>) -> Self {
-        Self { value: value.into(), label: label.into(), detail: None }
+        Self {
+            value: value.into(),
+            label: label.into(),
+            detail: None,
+        }
     }
     /// Value and label are the same string.
     pub fn simple(text: impl Into<SharedString>) -> Self {
         let s: SharedString = text.into();
-        Self { value: s.clone(), label: s, detail: None }
+        Self {
+            value: s.clone(),
+            label: s,
+            detail: None,
+        }
     }
     pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
         self.detail = Some(detail.into());
@@ -391,6 +587,12 @@ pub struct Select {
     selected: Option<usize>,
     placeholder: SharedString,
     open: bool,
+    field_label: Option<SharedString>,
+    cursor: usize,
+    trigger_bounds: Rc<std::cell::Cell<Option<gpui::Bounds<Pixels>>>>,
+    prefix: String,
+    last_input: Option<std::time::Instant>,
+    scroll: gpui::UniformListScrollHandle,
     width: Option<Pixels>,
 }
 
@@ -405,16 +607,26 @@ impl Focusable for Select {
 impl Select {
     pub fn new(options: Vec<SelectOption>, cx: &mut Context<Self>) -> Self {
         Self {
-            focus_handle: cx.focus_handle(),
+            focus_handle: cx.focus_handle().tab_stop(!options.is_empty()),
             options,
             selected: None,
             placeholder: "Select…".into(),
             open: false,
+            field_label: None,
+            cursor: 0,
+            trigger_bounds: Rc::default(),
+            prefix: String::new(),
+            last_input: None,
+            scroll: gpui::UniformListScrollHandle::new(),
             width: None,
         }
     }
+    pub fn field(mut self, label: impl Into<SharedString>) -> Self {
+        self.field_label = Some(label.into());
+        self
+    }
     pub fn selected_index(mut self, ix: Option<usize>) -> Self {
-        self.selected = ix;
+        self.selected = ix.filter(|&i| i < self.options.len());
         self
     }
     pub fn placeholder(mut self, text: impl Into<SharedString>) -> Self {
@@ -441,7 +653,10 @@ impl Select {
     /// Replace options; keeps the selection if the same value still exists.
     pub fn set_options(&mut self, options: Vec<SelectOption>, cx: &mut Context<Self>) {
         let prev = self.selected_value();
+        self.focus_handle = self.focus_handle.clone().tab_stop(!options.is_empty());
         self.options = options;
+        self.open = false;
+        self.cursor = 0;
         self.selected = prev.and_then(|v| self.options.iter().position(|o| o.value == v));
         cx.notify();
     }
@@ -460,6 +675,64 @@ impl Select {
         ix.is_some()
     }
 
+    fn toggle(&mut self, cx: &mut Context<Self>) {
+        self.open = !self.open && !self.options.is_empty();
+        self.cursor = self.selected.unwrap_or(0);
+        self.prefix.clear();
+        if self.open {
+            self.scroll.scroll_to_item(self.cursor, gpui::ScrollStrategy::Nearest);
+        }
+        cx.notify();
+    }
+    fn keys(&mut self, ev: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let count = self.options.len();
+        if count == 0 || ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform {
+            return;
+        }
+        let key = ev.keystroke.key.as_str();
+        match key {
+            "down" | "up" | "enter" | "space" if !self.open => self.toggle(cx),
+            _ if !self.open => return,
+            "down" => self.cursor = (self.cursor + 1) % count,
+            "up" => self.cursor = (self.cursor + count - 1) % count,
+            "pageup" => self.cursor = self.cursor.saturating_sub(8),
+            "pagedown" => self.cursor = (self.cursor + 8).min(count - 1),
+            "home" => self.cursor = 0,
+            "end" => self.cursor = count - 1,
+            "escape" => self.open = false,
+            "enter" | "space" => self.choose(self.cursor, cx),
+            "tab" => {
+                self.open = false;
+                cx.notify();
+                return;
+            }
+            text if text.chars().count() == 1 && !ev.keystroke.modifiers.alt => {
+                if self
+                    .last_input
+                    .is_none_or(|last| last.elapsed() > std::time::Duration::from_millis(850))
+                {
+                    self.prefix.clear();
+                }
+                self.last_input = Some(std::time::Instant::now());
+                let start = self.prefix.len();
+                self.prefix.push_str(&text.to_lowercase());
+                if let Some(index) = self
+                    .options
+                    .iter()
+                    .position(|o| o.label.to_lowercase().starts_with(&self.prefix))
+                {
+                    self.cursor = index;
+                } else {
+                    self.prefix.truncate(start);
+                }
+            }
+            _ => return,
+        }
+        self.scroll.scroll_to_item(self.cursor, gpui::ScrollStrategy::Nearest);
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     fn choose(&mut self, ix: usize, cx: &mut Context<Self>) {
         self.open = false;
         if let Some(opt) = self.options.get(ix) {
@@ -473,90 +746,258 @@ impl Select {
     }
 }
 
+// Leave 8 px at the window edge, 4 px at the trigger and 8 px for menu chrome.
+fn list_placement(top: Pixels, bottom: Pixels, height: Pixels, count: usize) -> (bool, Pixels) {
+    let desired = px(36.) * count.min(8) as f32;
+    let below = height - bottom - px(20.);
+    let above = top - px(20.);
+    let flip = below < desired && above > below;
+    let available = if flip { above } else { below };
+    (flip, desired.min(available.max(px(0.))))
+}
+
 impl Render for Select {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme();
         let c = &t.colors;
         let hover = c.hover;
         let label = self
             .selected_option()
             .map(|o| (o.label.clone(), c.text))
-            .unwrap_or((self.placeholder.clone(), c.text_faint));
+            .unwrap_or((self.placeholder.clone(), c.text_muted));
+        let empty = self.options.is_empty();
+        let field = self.field_label.clone().unwrap_or_else(|| "Select".into());
+        let active = self.options.get(self.cursor).filter(|_| self.open);
+        let value = active.map(|o| o.label.clone()).unwrap_or_else(|| label.0.clone());
+        let hover_border = c.text_muted;
         let open = self.open;
+        let bounds = self.trigger_bounds.clone();
+        let me = cx.entity_id();
         let trigger = div()
             .id("select-trigger")
+            .role(gpui::Role::ComboBox)
+            .aria_label(field.clone())
+            .aria_value(value)
+            .aria_expanded(open)
+            .aria_disabled(empty)
             .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(Self::keys))
+            .on_action(cx.listener(|this, _: &crate::Cancel, _, cx| {
+                if this.open {
+                    this.open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .focus_visible(|s| s.shadow(focus_ring(c.accent)))
             .flex()
+            .min_w_0()
             .items_center()
             .justify_between()
             .gap(px(8.))
-            .h(px(30.))
-            .px(px(10.))
+            .h(if self.field_label.is_some() {
+                (t.metrics.text_base * 1.45).round() + px(20.)
+            } else {
+                px(32.)
+            })
+            .px(px(11.))
             .when_some(self.width, |d, w| d.w(w))
             .when(self.width.is_none(), |d| d.w_full())
             .rounded(t.metrics.radius)
             .border_1()
-            .border_color(if open { c.accent } else { c.border_strong })
-            .bg(c.background)
-            .cursor_pointer()
+            .border_color(if open { c.accent } else { c.border })
+            .bg(c.hover)
+            .when(empty, |d| d.cursor_not_allowed())
+            .when(!empty, |d| {
+                d.cursor_pointer()
+                    .when(!open, |d| d.hover(move |s| s.border_color(hover_border)))
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        w.focus(&this.focus_handle, cx);
+                        this.toggle(cx);
+                    }))
+            })
+            .when(!open, |d| d.tooltip(Tooltip::text(label.0.clone())))
             .text_size(t.metrics.text_base)
-            .child(div().min_w_0().truncate().text_color(label.1).child(label.0))
-            .child(div().flex_none().text_size(px(10.)).text_color(c.text_muted).child("▾"))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.open = !this.open;
-                cx.notify();
-            }));
+            .line_height(px(20.))
+            .child(div().flex_1().min_w_0().truncate().text_color(label.1).child(label.0))
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(mlc_ui_theme::icons::FONT)
+                    .text_size(px(14.))
+                    .text_color(c.text_muted)
+                    .child(if open {
+                        crate::icons::CARET_UP
+                    } else {
+                        crate::icons::CHEVRON_DOWN
+                    }),
+            );
 
         let menu = open.then(|| {
-            let items = self.options.iter().enumerate().map(|(ix, o)| {
-                let selected = Some(ix) == self.selected;
-                div()
-                    .id(("select-opt", ix))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .h(px(28.))
-                    .px(px(8.))
-                    .rounded(t.metrics.radius_sm + px(2.))
-                    .cursor_pointer()
-                    .text_color(c.text)
-                    .when(selected, |d| d.bg(c.selected))
-                    .hover(move |s| s.bg(hover))
-                    .child(div().flex_none().w(px(12.)).text_color(c.accent).child(if selected { "✓" } else { "" }))
-                    .child(div().flex_1().min_w_0().truncate().child(o.label.clone()))
-                    .when_some(o.detail.clone(), |d, det| {
-                        d.child(div().flex_none().text_size(t.metrics.text_xs).text_color(c.text_faint).child(det))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| this.choose(ix, cx)))
-            });
-            deferred(
-                anchored().anchor(Anchor::TopLeft).snap_to_window_with_margin(px(8.)).child(
-                    div()
-                        .id("select-menu")
-                        .occlude()
-                        .mt(px(4.))
-                        .flex()
-                        .flex_col()
-                        .min_w(self.width.unwrap_or(px(200.)))
-                        .max_h(px(320.))
-                        .overflow_y_scroll()
-                        .p(px(4.))
-                        .bg(c.elevated)
-                        .border_1()
-                        .border_color(c.border_strong)
-                        .rounded(t.metrics.radius)
-                        .shadow_lg()
-                        .text_size(t.metrics.text_sm)
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.open = false;
-                            cx.notify();
-                        }))
-                        .children(items),
-                ),
+            let rect = self.trigger_bounds.get().unwrap_or_default();
+            let viewport = window.viewport_size();
+            let (above, height) = list_placement(rect.top(), rect.bottom(), viewport.height, self.options.len());
+            let width = rect.size.width.max(px(248.)).min((viewport.width - px(16.)).max(px(0.)));
+            let items = gpui::uniform_list(
+                "select-options",
+                self.options.len(),
+                cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                    let t = cx.theme();
+                    let c = &t.colors;
+                    range
+                        .filter_map(|ix| {
+                            let o = this.options.get(ix)?;
+                            let selected = Some(ix) == this.selected;
+                            Some(
+                                div()
+                                    .id(("select-opt", ix))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .h(px(36.))
+                                    .px(px(8.))
+                                    .rounded(t.metrics.radius_sm + px(2.))
+                                    .cursor_pointer()
+                                    .text_color(c.text)
+                                    .role(gpui::Role::ListBoxOption)
+                                    .aria_label(o.label.clone())
+                                    .aria_selected(selected)
+                                    .aria_position_in_set(ix + 1)
+                                    .when_some(o.detail.clone(), |d, detail| d.aria_description(detail))
+                                    .tooltip(Tooltip::text(match &o.detail {
+                                        Some(detail) => format!("{} · {detail}", o.label),
+                                        None => o.label.to_string(),
+                                    }))
+                                    .when(this.cursor == ix, |d| d.bg(c.accent_subtle).shadow(focus_ring(c.accent)))
+                                    .hover(move |s| s.bg(hover))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .w(px(16.))
+                                            .font_family(mlc_ui_theme::icons::FONT)
+                                            .text_size(px(16.))
+                                            .text_color(c.accent)
+                                            .when(selected, |d| d.child(crate::icons::CHECK)),
+                                    )
+                                    .child(div().flex_1().min_w_0().truncate().child(o.label.clone()))
+                                    .when_some(o.detail.clone(), |d, det| {
+                                        d.child(
+                                            div()
+                                                .min_w_0()
+                                                .max_w(width * 0.44)
+                                                .truncate()
+                                                .text_ellipsis_middle()
+                                                .text_size(t.metrics.text_xs)
+                                                .text_color(c.text_muted)
+                                                .child(det),
+                                        )
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| this.choose(ix, cx)))
+                                    .into_any_element(),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                }),
             )
-            .priority(20)
+            .track_scroll(&self.scroll)
+            .h(height)
+            .w_full();
+            let anchor = if above { Anchor::BottomLeft } else { Anchor::TopLeft };
+            let pos = if above {
+                rect.origin - gpui::point(px(0.), px(4.))
+            } else {
+                rect.bottom_left() + gpui::point(px(0.), px(4.))
+            };
+            div().absolute().child(mlc_ui_theme::frost(19, None)).child(
+                deferred(
+                    anchored()
+                        .position_mode(gpui::AnchoredPositionMode::Window)
+                        .position(pos)
+                        .anchor(anchor)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(
+                            div()
+                                .id("select-menu")
+                                .role(gpui::Role::ListBox)
+                                .aria_label(field)
+                                .aria_size_of_set(self.options.len())
+                                .occlude()
+                                .flex()
+                                .flex_col()
+                                .w(width)
+                                .overflow_hidden()
+                                .p(px(3.))
+                                .bg(c.surface)
+                                .border_1()
+                                .border_color(c.border_strong)
+                                .rounded(t.metrics.radius)
+                                .shadow_lg()
+                                .text_size(t.metrics.text_base)
+                                .on_mouse_down_out(cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    if rect.contains(&ev.position) {
+                                        return;
+                                    }
+                                    this.open = false;
+                                    cx.notify();
+                                }))
+                                .child(items),
+                        ),
+                )
+                .priority(20),
+            )
         });
 
-        div().flex().flex_col().when(self.width.is_none(), |d| d.w_full()).child(trigger).children(menu)
+        div()
+            .flex()
+            .flex_col()
+            .when(self.width.is_none(), |d| d.w_full())
+            .min_w_0()
+            .on_children_prepainted(move |children, window, _| {
+                let next = children.first().copied();
+                if bounds.replace(next) != next && open {
+                    // Re-place the open menu: re-render this Select only.
+                    window.on_next_frame(move |_, cx| cx.notify(me));
+                }
+            })
+            .child(trigger)
+            .children(menu)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn replacing_options_tracks_values_and_resets_the_cursor(cx: &mut App) {
+        let options = || vec![SelectOption::simple("One"), SelectOption::simple("Two")];
+        let select = cx.new(|cx| Select::new(options(), cx).selected_index(Some(99)));
+        select.update(cx, |s, cx| {
+            assert_eq!(s.selected(), None);
+            s.set_selected(Some(1), cx);
+            s.toggle(cx);
+            assert!(s.open);
+            assert_eq!(s.cursor, 1);
+            s.set_options(vec![SelectOption::simple("Two")], cx);
+            assert!(!s.open);
+            assert_eq!(s.selected(), Some(0));
+            assert_eq!(s.cursor, 0);
+            s.set_options(Vec::new(), cx);
+            s.toggle(cx);
+            assert!(!s.open);
+            assert!(s.selected_value().is_none());
+        });
+    }
+
+    #[test]
+    fn dropdown_prefers_below_then_uses_the_larger_side() {
+        assert_eq!(list_placement(px(240.), px(280.), px(400.), 2), (false, px(72.)));
+        assert_eq!(list_placement(px(240.), px(280.), px(400.), 12), (true, px(220.)));
+        assert_eq!(list_placement(px(60.), px(100.), px(240.), 12), (false, px(120.)));
+        assert_eq!(list_placement(px(12.), px(52.), px(64.), 1).1, px(0.));
+        assert_eq!(list_placement(px(0.), px(40.), px(900.), 400).1, px(288.));
     }
 }

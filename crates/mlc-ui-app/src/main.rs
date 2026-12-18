@@ -1,7 +1,7 @@
 //! `malachite` — launcher for the desktop client.
 //!
 //! ```text
-//! malachite [--mock] [--socket PATH] [--no-autostart]
+//! malachite [--mock [--empty]] [--socket PATH] [--no-autostart]
 //! ```
 //! The UI itself is `malachite-ui`, owned by sub-zero (versioned builds, hot
 //! swap, rollback on a crash). This launcher connects to sub-zero, sends
@@ -10,9 +10,10 @@
 //! explains how to install it (`mlc subzero install`).
 //!
 //! `--mock` (or `MLC_UI_MOCK=1`) is a development convenience: the UI runs
-//! right here, in-process, on in-memory demo data, without sub-zero. (It runs
-//! the same code as `malachite-ui`, so `cargo run --bin malachite -- --mock`
-//! never starts a stale or missing sibling binary.)
+//! right here, in-process, on in-memory demo data (`--empty`: no projects),
+//! without sub-zero. (It runs the same code as `malachite-ui`, so
+//! `cargo run --bin malachite -- --mock` never starts a stale or missing
+//! sibling binary.)
 
 #[path = "bin/malachite-ui/gui.rs"]
 mod gui;

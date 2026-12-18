@@ -37,12 +37,16 @@ impl AgentActivity {
     }
 
     /// Whether the dot should pulse.
-    pub fn animated(self) -> bool { matches!(self, AgentActivity::Busy | AgentActivity::Waiting) }
+    pub fn animated(self) -> bool {
+        matches!(self, AgentActivity::Busy | AgentActivity::Waiting)
+    }
 
-    pub fn is_live(self) -> bool { !matches!(self, AgentActivity::Stopped) }
+    pub fn is_live(self) -> bool {
+        !matches!(self, AgentActivity::Stopped)
+    }
 }
 
-/// Short label for dense rows: `idle`, `thinking`, `bash`, `needs you`, `stopped`, `failed`.
+/// Short label for dense rows: `idle`, `thinking`, `bash`, `needs you`, `stopped`, `finished`, `failed`.
 pub fn agent_state_short(state: &AgentState) -> String {
     match state {
         AgentState::Idle => "idle".into(),
@@ -55,13 +59,13 @@ pub fn agent_state_short(state: &AgentState) -> String {
     }
 }
 
-/// Longer label for cards: `Idle`, `Thinking…`, `Running bash…`, `Waiting for permission`, `Stopped`, `Failed: …`.
+/// Longer label for cards: `Idle`, `Thinking…`, `Running bash…`, `Needs approval`, `Stopped`, `Finished: …`, `Failed: …`.
 pub fn agent_state_long(state: &AgentState) -> String {
     match state {
         AgentState::Idle => "Idle".into(),
         AgentState::Thinking => "Thinking…".into(),
         AgentState::RunningTool { name } => format!("Running {name}…"),
-        AgentState::AwaitingPermission { .. } => "Waiting for permission".into(),
+        AgentState::AwaitingPermission { .. } => "Needs approval".into(),
         AgentState::Stopped => "Stopped".into(),
         AgentState::Finished { summary } => format!("Finished: {summary}"),
         AgentState::Failed { error } => format!("Failed: {error}"),
@@ -97,7 +101,11 @@ pub fn provider_label(provider: &ProviderId) -> String {
     }
 }
 
-pub const PERMISSION_MODES: [PermissionMode; 3] = [PermissionMode::ReadOnly, PermissionMode::WorkspaceWrite, PermissionMode::FullAuto];
+pub const PERMISSION_MODES: [PermissionMode; 3] = [
+    PermissionMode::ReadOnly,
+    PermissionMode::WorkspaceWrite,
+    PermissionMode::FullAuto,
+];
 
 pub fn permission_mode_label(mode: PermissionMode) -> &'static str {
     match mode {
@@ -120,9 +128,20 @@ mod tests {
     fn activity_mapping() {
         assert_eq!(AgentActivity::of(&AgentState::Idle), AgentActivity::Idle);
         assert_eq!(AgentActivity::of(&AgentState::Thinking), AgentActivity::Busy);
-        assert_eq!(AgentActivity::of(&AgentState::RunningTool { name: "bash".into() }), AgentActivity::Busy);
-        assert_eq!(AgentActivity::of(&AgentState::AwaitingPermission { request: PermissionId::new() }), AgentActivity::Waiting);
-        assert_eq!(AgentActivity::of(&AgentState::Failed { error: "x".into() }), AgentActivity::Error);
+        assert_eq!(
+            AgentActivity::of(&AgentState::RunningTool { name: "bash".into() }),
+            AgentActivity::Busy
+        );
+        assert_eq!(
+            AgentActivity::of(&AgentState::AwaitingPermission {
+                request: PermissionId::new()
+            }),
+            AgentActivity::Waiting
+        );
+        assert_eq!(
+            AgentActivity::of(&AgentState::Failed { error: "x".into() }),
+            AgentActivity::Error
+        );
         assert_eq!(AgentActivity::of(&AgentState::Stopped), AgentActivity::Stopped);
         assert!(AgentActivity::Busy.animated());
         assert!(!AgentActivity::Stopped.is_live());
@@ -132,8 +151,18 @@ mod tests {
     #[test]
     fn labels() {
         assert_eq!(agent_state_short(&AgentState::RunningTool { name: "bash".into() }), "bash");
-        assert_eq!(agent_state_long(&AgentState::RunningTool { name: "bash".into() }), "Running bash…");
+        assert_eq!(
+            agent_state_long(&AgentState::RunningTool { name: "bash".into() }),
+            "Running bash…"
+        );
         assert_eq!(agent_state_long(&AgentState::Failed { error: "boom".into() }), "Failed: boom");
+    }
+
+    #[test]
+    fn finished_reads_as_stopped() {
+        assert_eq!(AgentActivity::of(&AgentState::Finished { summary: "done".into() }), AgentActivity::Stopped);
+        assert_eq!(agent_state_short(&AgentState::Finished { summary: "x".into() }), "finished");
+        assert_eq!(agent_state_long(&AgentState::Finished { summary: "done".into() }), "Finished: done");
     }
 
     #[test]

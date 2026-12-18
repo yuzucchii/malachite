@@ -426,6 +426,29 @@ fn chat_widget_state_round_trips(cx: &mut TestAppContext) {
     });
 }
 
+/// An unpinned chat restored on the Trajectory tab before anything is
+/// selected (a restart) keeps that tab for the first room selected; moving
+/// on to another room opens on Chat.
+#[gpui::test]
+fn restored_tab_applies_to_the_first_selected_room(cx: &mut TestAppContext) {
+    let store = setup(cx);
+    let (a, b) = two_rooms(&store, cx);
+    assert_eq!(store.read_with(cx, |s, _| s.selected_room), None);
+    let (chat, vcx) = cx.add_window_view(|window, cx| ChatWidget::new(serde_json::json!({ "tab": "trajectory" }), window, cx));
+    vcx.run_until_parked();
+    assert_eq!(chat.read_with(vcx, |c, _| (c.room(), c.tab())), (None, ChatTab::Trajectory));
+
+    store.update(vcx, |s, cx| s.select_room(Some(a), cx));
+    vcx.run_until_parked();
+    assert_eq!(chat.read_with(vcx, |c, _| (c.room(), c.tab())), (Some(a), ChatTab::Trajectory), "the restored tab applies to the first room");
+    assert_eq!(chat.read_with(vcx, |c, cx| c.save_state(cx))["tab"], "trajectory");
+
+    store.update(vcx, |s, cx| s.select_room(Some(b), cx));
+    vcx.run_until_parked();
+    assert_eq!(chat.read_with(vcx, |c, _| (c.room(), c.tab())), (Some(b), ChatTab::Chat), "another room opens on Chat");
+    draw(vcx, &chat);
+}
+
 /// The merge card of the room's agent: show code on request, choose a
 /// version, finish (mock source; docs/VCS_FINGERPRINT_PLAN.md §6).
 #[gpui::test]

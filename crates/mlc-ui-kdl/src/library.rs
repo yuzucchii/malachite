@@ -1,7 +1,8 @@
 //! The widget library: scans the widgets dir, parses every `*.kdl`, keeps
 //! the last good AST per file, watches the dir (debounced) and registers a
-//! `kdl:<stem>` widget kind per file. Also owns the shared, revision-keyed
-//! AppStore snapshot so several KDL widgets build it only once.
+//! `kdl:<stem>` widget kind per file, with its tab glyph and dock traits (see
+//! [`kind_traits`]). Also owns the shared, revision-keyed AppStore snapshot so
+//! several KDL widgets build it only once.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -14,8 +15,9 @@ use std::time::Duration;
 use futures::StreamExt as _;
 use futures::channel::mpsc;
 use gpui::{App, AppContext as _, Context, Entity, EntityId, Global, Subscription, Task};
+use mlc_ui_kit::icons;
 use mlc_ui_state::AppStore;
-use mlc_ui_workspace::{AnyWidget, register_widget};
+use mlc_ui_workspace::{AnyWidget, KindTraits, WidgetRegistry};
 use notify::{EventKind, RecursiveMode, Watcher as _};
 use serde_json::Value;
 
@@ -32,6 +34,15 @@ pub const KIND_PREFIX: &str = "kdl:";
 
 /// The widget kind of a file stem: `kdl:<stem>`.
 pub fn kind_of(stem: &str) -> String { format!("{KIND_PREFIX}{stem}") }
+
+/// Tab glyph of a widget: the file's `icon=`, else the generic layout glyph.
+pub fn icon_of(doc: Option<&WidgetDoc>) -> String { doc.and_then(|d| d.icon.clone()).unwrap_or_else(|| icons::LAYOUT.to_string()) }
+
+/// Dock facts of a `kdl:*` kind: a tool view; a deleted file's kind stays registered (its
+/// open tabs show "widget removed") but the view launcher no longer offers it.
+pub fn kind_traits(removed: bool) -> KindTraits {
+    KindTraits { tool: true, hidden_from_launcher: removed, keywords: "kdl custom widget".into(), ..Default::default() }
+}
 
 /// One widget file.
 #[derive(Clone, Debug)]
@@ -238,15 +249,34 @@ impl KdlLibrary {
         for stem in new_stems {
             let kind = kind_of(&stem);
             let s = stem.clone();
-            register_widget(cx, kind, stem, move |_state, window, cx| {
+            cx.default_global::<WidgetRegistry>().register(kind, stem, move |_state, window, cx| {
                 let s = s.clone();
                 AnyWidget::new(cx.new(|cx| KdlWidget::new(s, window, cx)))
             });
         }
         if changed {
+            self.declare_kinds(cx);
             cx.notify();
         }
         changed
+    }
+
+    /// Keep each kind's registry glyph and traits in step with its file, so hidden
+    /// (dormant) tabs and the view launcher show the file's current icon, and a removed
+    /// file is no longer offered. Runs only after a visible change.
+    fn declare_kinds(&self, cx: &mut App) {
+        let reg = cx.default_global::<WidgetRegistry>();
+        for f in self.files.values() {
+            let kind = kind_of(&f.stem);
+            let icon = icon_of(f.doc.as_deref());
+            if reg.icon(&kind).as_deref() != Some(icon.as_str()) {
+                reg.set_icon(kind.clone(), icon);
+            }
+            let traits = kind_traits(f.removed);
+            if reg.traits(&kind) != traits {
+                reg.set_traits(kind, traits);
+            }
+        }
     }
 
     /// The snapshot of `store`, rebuilt only when the store's revision changed.

@@ -1,14 +1,42 @@
 //! # mlc-ui-theme — design tokens
 //!
-//! Dark-first palette inspired by the DeepSeek harness (near-black surfaces,
-//! single blue accent) with Discord-like sidebar density. Every UI crate reads
-//! colors/sizes ONLY from here: `cx.theme().colors.text`.
+//! Charcoal surfaces, a malachite accent and embedded Geist / Geist Mono / Phosphor fonts shared
+//! across all widgets. Every UI crate reads colors and sizes only from here: `cx.theme().colors.text`.
 //!
 //! ```ignore
-//! mlc_ui_theme::init(cx);                 // installs Theme::dark() as a Global
+//! mlc_ui_theme::init(cx);                 // registers the embedded fonts, installs Theme::dark()
 //! let t = cx.theme();                     // via ActiveTheme
-//! div().bg(t.colors.surface).text_color(t.colors.text)
+//! div().font(t.ui_font())                 // on every render root (window, tooltip, drag preview)
+//!     .bg(t.colors.surface).text_color(t.colors.text)
 //! ```
+//!
+//! * [`icons`] are Phosphor Regular code points. They render only in the `Phosphor` family:
+//!   components set it themselves, and plain strings resolve it through the fallback that
+//!   [`Theme::ui_font`] carries. So set `.font(cx.theme().ui_font())` on every render root.
+//!   `Styled::font` also resets weight and style, so use it on roots only; nested elements
+//!   inherit the fallback (or set `text_style().font_fallbacks = Some(icon_fallbacks())`).
+//! * [`assets`] embeds the fonts and the brand marks (`include_bytes!`): sub-zero stages only the
+//!   binary, nothing is read from disk. [`init`] loads the fonts once per `App`.
+//! * [`keys::label`] spells shortcuts in the platform's notation ("⌘⇧P" on macOS).
+//! * [`frost`] dims (and, with the `frost-blur` feature, blurs) the window under a popup.
+//! * [`Theme::desktop_for`] applies zoom and high contrast; [`Theme::frame`] tints the window frame
+//!   over the OS blur.
+
+pub mod assets;
+pub mod icons;
+pub mod keys;
+/// Reference geometry for the command palette, widget browser and forms.
+pub const DIALOG_WIDTH: f32 = 640.;
+pub const DIALOG_HEIGHT: f32 = 512.;
+/// The reference dialog size, shrunk to keep a 16 px margin inside small viewports.
+pub fn dialog_bounds(viewport: gpui::Size<Pixels>) -> gpui::Size<Pixels> {
+    gpui::size(
+        px(DIALOG_WIDTH).min((viewport.width - px(32.)).max(px(1.))),
+        px(DIALOG_HEIGHT).min((viewport.height - px(32.)).max(px(1.))),
+    )
+}
+mod frost;
+pub use frost::{ReduceEffects, frost};
 
 use gpui::{App, Global, Hsla, Pixels, SharedString, px, rgb, rgba};
 
@@ -96,44 +124,120 @@ pub struct Theme {
 
 impl Global for Theme {}
 
-fn c(hex: u32) -> Hsla { rgb(hex).into() }
-fn ca(hex: u32) -> Hsla { rgba(hex).into() }
+fn c(hex: u32) -> Hsla {
+    rgb(hex).into()
+}
+fn ca(hex: u32) -> Hsla {
+    rgba(hex).into()
+}
 
 impl Theme {
+    /// Window-frame fill. With a `Blurred` window background the OS composites its blur
+    /// (NSVisualEffectView on macOS) under the frame; a dark tint keeps labels legible even over a
+    /// white desktop. `opaque` (reduce transparency / high contrast) paints it solid. Content panes
+    /// always paint their own solid canvas.
+    pub fn frame(&self, opaque: bool) -> Hsla {
+        if opaque {
+            self.colors.sidebar
+        } else {
+            self.colors.sidebar.opacity(0.84)
+        }
+    }
+
+    /// Density, type scale and contrast are applied together for every panel.
+    /// Always dark; use [`Theme::desktop_for`] to keep the current appearance.
+    pub fn desktop(zoom: i8, contrast: bool) -> Self {
+        Self::desktop_for(Appearance::Dark, zoom, contrast)
+    }
+
+    /// [`Theme::desktop`] for an explicit appearance, so a zoom or contrast change doesn't
+    /// silently switch a light window to dark. `zoom` is clamped to -1..=4 type-scale steps.
+    pub fn desktop_for(appearance: Appearance, zoom: i8, contrast: bool) -> Self {
+        let mut t = match appearance {
+            Appearance::Dark => Self::dark(),
+            Appearance::Light => Self::light(),
+        };
+        let delta = px(zoom.clamp(-1, 4) as f32);
+        let m = &mut t.metrics;
+        m.text_xs = (m.text_xs + delta).max(px(12.));
+        m.text_sm += delta;
+        m.text_base += delta;
+        m.text_lg += delta;
+        m.text_xl += delta;
+        m.row_height += delta * 2.;
+        m.header_height += delta * 2.;
+        if contrast {
+            let k = &mut t.colors;
+            match appearance {
+                Appearance::Dark => {
+                    k.text = c(0xffffff);
+                    k.text_muted = c(0xe8e8ec);
+                    k.text_faint = c(0xc6c6ca);
+                    k.border = c(0x68686a);
+                    k.border_strong = c(0x909095);
+                    k.selected = c(0x434946);
+                }
+                // Darker text tiers (faint ≥ 7:1 on every light surface), borders ≥ 3:1.
+                Appearance::Light => {
+                    k.text = c(0x000000);
+                    k.text_muted = c(0x2b2f36);
+                    k.text_faint = c(0x454b54);
+                    k.border = c(0x80868f);
+                    k.border_strong = c(0x5c636e);
+                    k.selected = c(0xdde3fb);
+                }
+            }
+        }
+        t
+    }
+
+    /// The UI font with the icon font as fallback. Set it on every root of a rendered tree
+    /// (window root, tooltip, drag preview, anything drawn outside the root's text style) so
+    /// Phosphor code points in plain strings resolve. `Styled::font` also resets weight and
+    /// style: don't use it on nested text.
+    pub fn ui_font(&self) -> gpui::Font {
+        gpui::Font { fallbacks: Some(icon_fallbacks()), ..gpui::font(self.fonts.ui.clone()) }
+    }
+
+    /// [`Theme::ui_font`] for monospace roots. Mono text nested under a `ui_font()` root
+    /// (`.font_family(t.fonts.mono.clone())`) already inherits the fallback.
+    pub fn mono_font(&self) -> gpui::Font {
+        gpui::Font { fallbacks: Some(icon_fallbacks()), ..gpui::font(self.fonts.mono.clone()) }
+    }
     pub fn dark() -> Self {
         Self {
             appearance: Appearance::Dark,
             colors: Colors {
-                background: c(0x0f1115),
-                sidebar: c(0x131519),
-                surface: c(0x1a1d22),
-                elevated: c(0x22262c),
-                hover: ca(0xffffff0d),
-                selected: ca(0x4d6bfe29),
-                border: c(0x262a31),
-                border_strong: c(0x353a43),
-                text: c(0xe6e8eb),
-                text_muted: c(0x9aa0a9),
-                text_faint: c(0x5f6670),
-                accent: c(0x4d6bfe),
-                accent_hover: c(0x6680ff),
-                accent_text: c(0xffffff),
-                accent_subtle: ca(0x4d6bfe1f),
-                success: c(0x3fb950),
-                warning: c(0xd29922),
-                danger: c(0xf2555a),
-                info: c(0x58a6ff),
-                code_bg: c(0x0b0d10),
-                code_text: c(0xd6d9de),
-                diff_added_bg: ca(0x3fb95026),
-                diff_added_text: c(0x7ee787),
-                diff_removed_bg: ca(0xf2555a26),
-                diff_removed_text: c(0xff9a9e),
-                scrollbar: ca(0xffffff1f),
-                status_idle: c(0x5f6670),
-                status_busy: c(0x4d6bfe),
-                status_waiting: c(0xd29922),
-                status_error: c(0xf2555a),
+                background: c(0x141416),
+                sidebar: c(0x202127),
+                surface: c(0x232428),
+                elevated: c(0x303136),
+                hover: ca(0xffffff12),
+                selected: ca(0xffffff19),
+                border: c(0x313135),
+                border_strong: c(0x48484e),
+                text: c(0xf3f4f6),
+                text_muted: c(0xd0d0d6),
+                text_faint: c(0xb7b7bf),
+                accent: c(0x78e2b9),
+                accent_hover: c(0x93e5bf),
+                accent_text: c(0x092c21),
+                accent_subtle: ca(0x82dfbc20),
+                success: c(0x65d6a3),
+                warning: c(0xf1be68),
+                danger: c(0xf38485),
+                info: c(0x90bbeb),
+                code_bg: c(0x1b1b1f),
+                code_text: c(0xe1e4ec),
+                diff_added_bg: ca(0x48bd8621),
+                diff_added_text: c(0x8edab4),
+                diff_removed_bg: ca(0xde656526),
+                diff_removed_text: c(0xf29c98),
+                scrollbar: ca(0xffffff38),
+                status_idle: c(0xa5a9b1),
+                status_busy: c(0x77e1b5),
+                status_waiting: c(0xf1be68),
+                status_error: c(0xf38485),
             },
             metrics: Metrics::default(),
             fonts: Fonts::default(),
@@ -181,24 +285,44 @@ impl Theme {
     }
 }
 
+impl Metrics {
+    /// Running text is a step larger than dense workspace controls.
+    pub fn prose_size(&self) -> Pixels {
+        self.text_base + px(1.)
+    }
+    /// Geist Regular zero advances by 663/1000 em in the bundled font.
+    pub fn prose_measure(&self) -> Pixels {
+        (self.prose_size() * (80. * 0.663)).round()
+    }
+}
+
+impl Metrics {
+    /// Use this only for dense text controls. Document prose has its own rhythm.
+    pub fn control_height(&self) -> Pixels {
+        self.text_base + px(18.)
+    }
+    pub fn caption_height(&self) -> Pixels {
+        self.text_base + px(38.)
+    }
+}
 impl Default for Metrics {
     fn default() -> Self {
         Self {
             sidebar_width: px(264.),
             right_panel_width: px(380.),
-            row_height: px(30.),
-            header_height: px(48.),
-            radius_sm: px(4.),
-            radius: px(8.),
-            radius_lg: px(14.),
+            row_height: px(38.),
+            header_height: px(56.),
+            radius_sm: px(9.),
+            radius: px(11.),
+            radius_lg: px(18.),
             gap_xs: px(2.),
             gap_sm: px(4.),
             gap: px(8.),
             gap_lg: px(16.),
-            text_xs: px(11.),
-            text_sm: px(12.5),
+            text_xs: px(12.),
+            text_sm: px(13.),
             text_base: px(14.),
-            text_lg: px(16.),
+            text_lg: px(17.),
             text_xl: px(20.),
         }
     }
@@ -206,7 +330,10 @@ impl Default for Metrics {
 
 impl Default for Fonts {
     fn default() -> Self {
-        Self { ui: ".SystemUIFont".into(), mono: "Menlo".into() }
+        Self {
+            ui: "Geist".into(),
+            mono: "Geist Mono".into(),
+        }
     }
 }
 
@@ -216,12 +343,24 @@ pub trait ActiveTheme {
 }
 
 impl ActiveTheme for App {
-    fn theme(&self) -> &Theme { self.global::<Theme>() }
+    fn theme(&self) -> &Theme {
+        self.global::<Theme>()
+    }
 }
 
-/// Install the dark theme (call once at startup).
+/// Register the embedded fonts (once per `App`, see [`assets::load_fonts`]) and install the dark
+/// theme. Call once at startup; calling it again only resets the theme to dark. Anything that
+/// installs a `Theme` Global without `init` must call [`assets::load_fonts`] itself.
 pub fn init(cx: &mut App) {
+    assets::load_fonts(cx);
     cx.set_global(Theme::dark());
+}
+
+/// Fallback list that resolves Phosphor code points ([`icons`]) inside any other font. On macOS
+/// memory fonts are invisible to Core Text's default cascade, so only an explicit fallback finds
+/// the icon font; the system cascade still follows it for everything else.
+pub fn icon_fallbacks() -> gpui::FontFallbacks {
+    gpui::FontFallbacks::from_fonts(vec![icons::FONT.to_string()])
 }
 
 /// Switch appearance at runtime; callers should `cx.refresh_windows()`.
@@ -234,7 +373,185 @@ pub fn set_appearance(appearance: Appearance, cx: &mut App) {
 
 /// Deterministic color for avatars/agents from a string (e.g. agent name).
 pub fn color_for(key: &str) -> Hsla {
+    match key {
+        "Atlas" => return c(0x77e1b5),
+        "Quill" => return c(0xed936f),
+        "Bolt" => return c(0xb9a4f5),
+        "Iris" => return c(0x84b8ff),
+        _ => {}
+    }
     let mut h: u32 = 2166136261;
-    for b in key.bytes() { h = (h ^ b as u32).wrapping_mul(16777619); }
-    gpui::hsla((h % 360) as f32 / 360., 0.55, 0.58, 1.0)
+    for b in key.bytes() {
+        h = (h ^ b as u32).wrapping_mul(16777619);
+    }
+    // Arbitrary hues at a fixed HSL lightness can leave blue names unreadable.
+    const ACCENTS: [u32; 10] = [
+        0x94baff, 0x85d5c9, 0xc5abf6, 0xe5b682, 0x99d49f, 0xeb9cac, 0x91cfef, 0xf1c77b, 0xe2a8d6, 0xbac5ea,
+    ];
+    c(ACCENTS[h as usize % ACCENTS.len()])
+}
+
+/// Which control asked for a context menu (see [`control_menu`]).
+#[derive(Clone)]
+pub enum Control {
+    /// A text input or text area (cut / copy / paste / select all).
+    Editor,
+    /// A dock tab.
+    Tab,
+    /// A code block: its text, and whether it is a diff.
+    Code(gpui::SharedString, bool),
+}
+/// The handler behind [`ControlMenu`].
+pub type ControlMenuFn = dyn Fn(Control, gpui::Point<Pixels>, &mut gpui::Window, &mut App);
+/// App-level context-menu hook, installed as a Global by the app. Low crates (kit, workspace) ask
+/// for a menu through [`control_menu`] without knowing the app's menus.
+pub struct ControlMenu(pub std::rc::Rc<ControlMenuFn>);
+impl Global for ControlMenu {}
+/// Open the app's context menu for `which` at `position` and stop propagation. Does nothing when
+/// no [`ControlMenu`] is installed (tests, demos).
+pub fn control_menu(which: Control, position: gpui::Point<Pixels>, window: &mut gpui::Window, cx: &mut App) {
+    if let Some(menu) = cx.try_global::<ControlMenu>().map(|m| m.0.clone()) {
+        cx.stop_propagation();
+        menu(which, position, window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn luminance(color: Hsla) -> f32 {
+        let rgb = gpui::Rgba::from(color);
+        let linear = |v: f32| {
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
+    }
+    #[test]
+    fn compact_and_large_text_have_a_stable_reading_scale() {
+        for zoom in -1..=4 {
+            let t = Theme::desktop(zoom, false);
+            let m = &t.metrics;
+            assert!(m.text_xs >= px(12.) && m.text_sm >= m.text_xs && m.text_sm < m.text_base);
+            assert!(m.text_base < m.prose_size() && m.prose_size() < m.text_lg && m.text_lg < m.text_xl);
+            assert!(m.caption_height() >= m.control_height() + px(10.));
+        }
+    }
+    #[test]
+    fn frame_contrast_survives_a_white_desktop() {
+        let t = Theme::dark();
+        let solid = gpui::Rgba::from(t.frame(true));
+        assert_eq!(solid.a, 1.);
+        let mut frame = gpui::Rgba::from(t.frame(false));
+        assert!(frame.a < 1.);
+        frame.r = frame.r * frame.a + 1. - frame.a;
+        frame.g = frame.g * frame.a + 1. - frame.a;
+        frame.b = frame.b * frame.a + 1. - frame.a;
+        frame.a = 1.;
+        assert!((luminance(t.colors.text_faint) + 0.05) / (luminance(frame.into()) + 0.05) >= 4.5);
+    }
+    #[test]
+    fn selections_preserve_secondary_text_contrast() {
+        for high in [false, true] {
+            let c = Theme::desktop(0, high).colors;
+            for overlay in [c.hover, c.selected, c.accent_subtle] {
+                let over = gpui::Rgba::from(overlay);
+                for bg in [c.background, c.sidebar, c.surface, c.elevated] {
+                    let mut back = gpui::Rgba::from(bg);
+                    back.r += (over.r - back.r) * over.a;
+                    back.g += (over.g - back.g) * over.a;
+                    back.b += (over.b - back.b) * over.a;
+                    let ratio = (luminance(c.text_faint) + 0.05) / (luminance(back.into()) + 0.05);
+                    assert!(ratio >= 4.5, "{ratio} contrast for {bg:?} and {overlay:?}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn dark_text_contrast_on_standard_surfaces() {
+        let t = Theme::dark().colors;
+        let backgrounds = [t.background, t.sidebar, t.surface, t.elevated, t.code_bg];
+        let foregrounds = [
+            t.text,
+            t.text_muted,
+            t.text_faint,
+            t.success,
+            t.danger,
+            t.warning,
+            t.accent,
+            t.info,
+        ];
+        for fg in foregrounds.into_iter().chain((0..100).map(|i| color_for(&i.to_string()))) {
+            for bg in backgrounds {
+                let contrast = (luminance(fg) + 0.05) / (luminance(bg) + 0.05);
+                assert!(contrast >= 4.5, "{fg:?} / {bg:?} = {contrast}");
+            }
+        }
+        assert!((luminance(t.accent) + 0.05) / (luminance(t.accent_text) + 0.05) >= 4.5);
+    }
+
+    /// WCAG contrast ratio regardless of which color is lighter.
+    fn contrast(a: Hsla, b: Hsla) -> f32 {
+        let (a, b) = (luminance(a) + 0.05, luminance(b) + 0.05);
+        a.max(b) / a.min(b)
+    }
+    #[test]
+    fn desktop_for_keeps_light_appearance() {
+        let base = Theme::light();
+        let t = Theme::desktop_for(Appearance::Light, 2, false);
+        assert_eq!(t.appearance, Appearance::Light);
+        assert_eq!(t.colors.background, base.colors.background);
+        assert_eq!(t.colors.text, base.colors.text);
+        assert_eq!(t.metrics.text_base, base.metrics.text_base + px(2.));
+        assert_eq!(t.metrics.row_height, base.metrics.row_height + px(4.));
+        // `desktop` stays the dark variant the ARCHIVE app calls.
+        let d = Theme::desktop(2, true);
+        assert_eq!(d.appearance, Appearance::Dark);
+        assert_eq!(d.colors.text, Theme::desktop_for(Appearance::Dark, 2, true).colors.text);
+        // Zoom is clamped.
+        assert_eq!(Theme::desktop_for(Appearance::Light, 100, false).metrics.text_base, base.metrics.text_base + px(4.));
+    }
+    #[test]
+    fn light_high_contrast_raises_secondary_text_contrast() {
+        let c = Theme::desktop_for(Appearance::Light, 0, true).colors;
+        assert_eq!(c.text, super::c(0x000000));
+        for overlay in [c.hover, c.selected, c.accent_subtle] {
+            let over = gpui::Rgba::from(overlay);
+            for bg in [c.background, c.sidebar, c.surface, c.elevated] {
+                let mut back = gpui::Rgba::from(bg);
+                back.r += (over.r - back.r) * over.a;
+                back.g += (over.g - back.g) * over.a;
+                back.b += (over.b - back.b) * over.a;
+                let ratio = contrast(c.text_faint, back.into());
+                assert!(ratio >= 4.5, "{ratio} contrast for {bg:?} and {overlay:?}");
+            }
+        }
+        for bg in [c.background, c.sidebar, c.surface, c.elevated] {
+            assert!(contrast(c.border, bg) >= 3.0, "border on {bg:?}");
+            assert!(contrast(c.text_faint, bg) > contrast(Theme::light().colors.text_faint, bg));
+        }
+    }
+    #[test]
+    fn ui_font_carries_the_icon_fallback() {
+        let t = Theme::dark();
+        for (font, family) in [(t.ui_font(), &t.fonts.ui), (t.mono_font(), &t.fonts.mono)] {
+            assert_eq!(&font.family, family);
+            assert_eq!(font.weight, gpui::FontWeight::default());
+            let fallbacks = font.fallbacks.expect("icon fallback");
+            assert_eq!(fallbacks.fallback_list(), [icons::FONT.to_string()]);
+        }
+        assert_eq!(t.fonts.ui.as_ref(), "Geist");
+        assert_eq!(t.fonts.mono.as_ref(), "Geist Mono");
+    }
+    #[test]
+    fn dialogs_fit_small_viewports() {
+        let big = dialog_bounds(gpui::size(px(1440.), px(900.)));
+        assert_eq!(big, gpui::size(px(DIALOG_WIDTH), px(DIALOG_HEIGHT)));
+        let small = dialog_bounds(gpui::size(px(400.), px(300.)));
+        assert_eq!(small, gpui::size(px(368.), px(268.)));
+        assert!(dialog_bounds(gpui::size(px(0.), px(0.))).width > px(0.));
+    }
 }

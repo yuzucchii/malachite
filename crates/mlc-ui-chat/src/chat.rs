@@ -1,4 +1,13 @@
-//! [`ChatWidget`]: header, virtualized timeline / trajectory and composer for one room.
+//! [`ChatWidget`]: the virtualized transcript or the trajectory, plus the composer, for
+//! one room, in a centered prose column. The agent's status and the Chat / Trajectory
+//! toggle live in the tab strip ([`Widget::toolbar`], `chat/toolbar.rs`).
+//!
+//! * `chat/transcript.rs`: message rows (prompt bubbles, agent turns, tool frames,
+//!   attachments, copy buttons);
+//! * `chat/trajectory.rs` (+ `trajectory/index.rs`): the activity view (filters, folding
+//!   per turn, inspect a message);
+//! * `chat/composer.rs`: commands, mentions, notices, pending attachments (C4);
+//! * `chat/attachments.rs`: attachment rendering and saving (C5).
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -6,16 +15,15 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, AppContext as _, Context, ElementId, Entity, FocusHandle, Focusable, FollowMode, IntoElement, ListAlignment,
-    ListOffset, ListState, Render, SharedString, Subscription, Window, div, list, prelude::*, px,
+    AnyElement, AnyView, App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable, FollowMode, IntoElement,
+    ListAlignment, ListOffset, ListState, Pixels, Render, SharedString, Subscription, Window, div, list, prelude::*, px,
 };
 use mlc_protocol::*;
 use mlc_ui_kit::{
-    Button, ButtonSize, Chip, IconButton, InputEvent, Label, LabelColor, MarkdownDoc, StatusDot, DotStatus, Tabs, TextArea, TextInput,
-    icons,
+    Button, Chip, DotStatus, InputEvent, Label, MarkdownDoc, StatusDot, TextArea, TextInput, Tooltip, icons,
 };
 use mlc_ui_state::{AppStore, LoadState, RoomInterest, StoreState};
-use mlc_ui_theme::ActiveTheme;
+use mlc_ui_theme::{ActiveTheme, keys};
 use mlc_ui_workspace::Widget;
 use serde_json::{Value, json};
 
@@ -23,12 +31,32 @@ use crate::merge::{self, FileKey, ShownCode};
 use crate::model::{self, PartRow, Row, RowKind, ToolStatus, TrajectoryEntry, TrajectoryKind};
 use crate::parts::{self, part_id};
 
-// Agentic composer: `/` commands, `@` autocomplete, mention notices, attachments (C4).
-mod composer;
 // Attachment rows and saving (C5).
 mod attachments;
+// Agentic composer: `/` commands, `@` autocomplete, mention notices, attachments (C4).
+mod composer;
+// Status and the Chat / Trajectory toggle, shown in the dock's tab strip.
+mod toolbar;
+// The activity view of the Trajectory tab.
+mod trajectory;
+// Message rows.
+mod transcript;
 pub use attachments::{AttachmentRender, FileState, IMAGE_SELECTOR, SaveState, TEXT_SELECTOR, TEXT_TOGGLE_SELECTOR, download_selector};
-pub use composer::{AttachmentState, CommandOutcome, CommandStatus, MAX_MENTION_SUGGESTIONS, Notice, PASTE_INLINE_MAX, PendingAttachment, Suggestions};
+pub use composer::{
+    AttachmentState, CommandOutcome, CommandStatus, LocalSource, MAX_MENTION_SUGGESTIONS, Notice, PASTE_INLINE_MAX, PendingAttachment, PromptChoice,
+    RoomRef, Suggestions, THUMBNAIL_SELECTOR,
+};
+pub use toolbar::ROOM_INFO_SELECTOR;
+
+/// Debug selector of the "Jump to latest" pill.
+pub const JUMP_SELECTOR: &str = "chat-jump-to-latest";
+/// Debug selector of the "Follow the selection" button of a deleted pinned room.
+pub const UNPIN_SELECTOR: &str = "chat-unpin";
+
+/// Below this width the chat uses its compact layout (narrow gutters, short labels).
+const COMPACT_WIDTH: f32 = 530.;
+/// Below this height the composer area tightens its padding.
+const COMPACT_HEIGHT: f32 = 410.;
 
 /// Which tab of the chat widget is visible.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -39,7 +67,10 @@ pub enum ChatTab {
 }
 
 /// Chat view of one room. Follows `AppStore::selected_room` unless created
-/// with a pinned room (`{"room": Room}` state or [`ChatWidget::for_room`]).
+/// with a pinned room (`{"room": Room}` state or [`ChatWidget::for_room`]); a
+/// pinned room that is deleted unpins the widget. A pin restored from saved
+/// state whose room the loaded store doesn't list shows "This conversation
+/// was deleted" (composer disabled) until the user follows the selection.
 ///
 /// It holds a [`RoomInterest`] for the room it shows, so the room's history
 /// stays in the store exactly as long as the widget exists (the dock drops
@@ -47,6 +78,13 @@ pub enum ChatTab {
 pub struct ChatWidget {
     store: Entity<AppStore>,
     pinned: Option<Room>,
+    /// The pinned room was seen in the store: its disappearing later means it
+    /// was deleted (then the widget unpins), not that it is still loading.
+    pin_seen: bool,
+    /// The pin came from saved state (`new`), not from [`Self::for_room`].
+    pin_restored: bool,
+    /// The restored pin was never seen and the loaded store doesn't list it.
+    pin_deleted: bool,
     room: Option<Room>,
     /// Keeps `room`'s history loaded while this widget lives.
     interest: Option<RoomInterest>,
@@ -57,7 +95,7 @@ pub struct ChatWidget {
     traj_list: ListState,
     /// `RoomHistory::revision` the rows were built from (`None` = not built).
     synced_room_rev: Option<Option<u64>>,
-    /// `StoreState::meta_revision` last rendered (header, agent, permissions).
+    /// `StoreState::meta_revision` last rendered (title, agent, permissions).
     synced_meta: Option<u64>,
     /// Markdown per text part, validated by the text's (length, hash).
     md_cache: HashMap<(MessageId, usize), (TextKey, Arc<MarkdownDoc>)>,
@@ -73,8 +111,21 @@ pub struct ChatWidget {
     composer: Entity<TextInput>,
     /// Suggestions, command answers, mention notices, pending attachments.
     assist: composer::Assist,
+    /// Drafts per room, model picker, prompt library, delivery routes.
+    compose: composer::Compose,
     /// Fetched attachment files and saves in progress.
     attachments: attachments::AttachmentUi,
+    /// Rows of the Trajectory tab (filter, folded turns).
+    activity: trajectory::Activity,
+    /// Rendered by the dock in the tab strip ([`Widget::toolbar`]).
+    toolbar: Entity<toolbar::ChatToolbar>,
+    /// The pane is narrower than [`COMPACT_WIDTH`].
+    compact_header: bool,
+    /// The pane is shorter than [`COMPACT_HEIGHT`].
+    compact_height: bool,
+    /// The transcript's end is in view (following the tail or scrolled to
+    /// it). `false` shows "Jump to latest". Updated after layout, only on change.
+    following_tail: bool,
     error: Option<String>,
     placeholder: String,
     _subscriptions: Vec<Subscription>,
@@ -83,28 +134,29 @@ pub struct ChatWidget {
 impl ChatWidget {
     /// Build from saved state: `{"room": Room}` pins the widget to a room
     /// (absent / `null` follows the store's selected room); `"tab":
-    /// "trajectory"` and `"draft"` (unsent composer text) are restored too.
+    /// "trajectory"`, `"draft"` (unsent composer text) with `"draft_room"`
+    /// (the room it was typed for), `"drafts"` (other rooms' unsent text,
+    /// `[[room, text], …]`) and `"routes"` (delivery routes, `[[room,
+    /// {"mode", "targets"}], …]`) are restored too.
     pub fn new(state: Value, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut this = Self::build(crate::parse_room(&state), window, cx);
+        let pinned = crate::parse_room(&state);
+        let mut this = Self::build(pinned, pinned.is_some(), window, cx);
+        // After `build`'s first `sync`. The tab applies to the room found
+        // there, or to the first room selected later (only a move from one
+        // room to another resets the tab).
         if state.get("tab").and_then(Value::as_str) == Some("trajectory") {
             this.tab = ChatTab::Trajectory;
         }
-        if let Some(draft) = state.get("draft").and_then(Value::as_str).filter(|d| !d.is_empty()) {
-            let draft = draft.to_string();
-            this.composer.update(cx, |c, cx| {
-                c.set_text(draft, cx);
-                c.move_cursor_to_end(cx);
-            });
-        }
+        this.restore_composer(&state, cx);
         this
     }
 
     /// A chat widget pinned to `room`.
     pub fn for_room(room: Room, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::build(Some(room), window, cx)
+        Self::build(Some(room), false, window, cx)
     }
 
-    fn build(pinned: Option<Room>, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn build(pinned: Option<Room>, pin_restored: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = AppStore::global(cx);
         let composer = cx.new(|cx| TextArea::multi_line(cx).placeholder("Message…").rows(1, 10));
         let mut subs = Vec::new();
@@ -118,16 +170,22 @@ impl ChatWidget {
         }));
         subs.push(cx.subscribe(&composer, |this, _input, ev: &InputEvent, cx| match ev {
             InputEvent::Submit(text) => {
-                this.send_text(text.clone(), true, cx);
+                this.submit_composer(text.clone(), cx);
             }
             InputEvent::Changed => this.composer_changed(cx),
         }));
-        // Decoded attachment images belong to this widget.
-        subs.push(cx.on_release(|this, cx| this.attachments.clear(cx)));
+        let compose = composer::Compose::new(window, cx, &mut subs);
+        // Decoded attachment images and chip thumbnails belong to this widget.
+        subs.push(cx.on_release(|this, cx| {
+            this.attachments.clear(cx);
+            this.release_attachment_chips(cx);
+        }));
 
         let list = ListState::new(0, ListAlignment::Bottom, px(600.));
         list.set_follow_mode(FollowMode::Tail);
         let weak = cx.entity().downgrade();
+        // GPUI re-renders the chat on every scroll event itself; "Jump to
+        // latest" is re-derived after layout (see `Render`), not here.
         list.set_scroll_handler(move |ev, _window, cx| {
             if ev.visible_range.start == 0 {
                 let _ = weak.update(cx, |this, cx| this.load_older(cx));
@@ -135,9 +193,17 @@ impl ChatWidget {
         });
         let traj_list = ListState::new(0, ListAlignment::Top, px(400.));
 
+        // The toolbar follows the chat (agent state, tab, step count) without
+        // observing the store itself.
+        let owner = cx.entity();
+        let toolbar = cx.new(|cx| toolbar::ChatToolbar::new(&owner, cx));
+
         let mut this = Self {
             store,
             pinned,
+            pin_seen: false,
+            pin_restored,
+            pin_deleted: false,
             room: None,
             interest: None,
             tab: ChatTab::Chat,
@@ -154,7 +220,13 @@ impl ChatWidget {
             merge_ui: merge::MergeUi::default(),
             composer,
             assist: Default::default(),
+            compose,
             attachments: Default::default(),
+            activity: Default::default(),
+            toolbar,
+            compact_header: false,
+            compact_height: false,
+            following_tail: true,
             error: None,
             placeholder: String::new(),
             _subscriptions: subs,
@@ -179,12 +251,26 @@ impl ChatWidget {
     /// Pin to a room (`None` = follow the selected room again).
     pub fn set_pinned_room(&mut self, room: Option<Room>, cx: &mut Context<Self>) {
         self.pinned = room;
+        self.pin_seen = false;
+        self.pin_restored = false;
+        self.pin_deleted = false;
         if self.sync(cx) {
             cx.notify();
         }
     }
 
     pub fn composer(&self) -> &Entity<TextInput> { &self.composer }
+
+    /// The channel's topic (channels only) and "{agent} on branch {branch}"
+    /// for the room's agent, as the toolbar's room info shows them.
+    pub fn room_info(&self, cx: &App) -> (Option<String>, Option<String>) { toolbar::room_info(self, cx) }
+
+    /// The room this widget is pinned to, if any.
+    pub fn pinned_room(&self) -> Option<Room> { self.pinned }
+
+    /// The pin restored from saved state names a room the store doesn't list
+    /// (deleted while the widget was away): nothing is shown or sent.
+    pub fn pin_deleted(&self) -> bool { self.pin_deleted }
 
     /// Current timeline rows (see [`model::build_rows`]).
     pub fn rows(&self) -> &[Row] { &self.rows }
@@ -205,11 +291,32 @@ impl ChatWidget {
     fn sync(&mut self, cx: &mut Context<Self>) -> bool {
         let room = {
             let s = self.store.read(cx);
-            self.pinned.or(s.selected_room)
+            if let Some(pin) = self.pinned {
+                if pinned_room_exists(s, pin) {
+                    self.pin_seen = true;
+                    self.pin_deleted = false;
+                } else if self.pin_seen {
+                    // The pinned channel or post was deleted: follow the selection again.
+                    self.pinned = None;
+                    self.pin_seen = false;
+                } else if self.pin_restored && pinned_room_absent(s, pin) {
+                    self.pin_deleted = true;
+                }
+            }
+            if self.pin_deleted { None } else { self.pinned.or(s.selected_room) }
         };
+        self.sync_connection(cx);
         let room_changed = room != self.room;
         if room_changed {
+            let old = self.room;
             self.room = room;
+            self.switch_draft(old, room, cx);
+            // Another room opens on Chat. The first room (after a restart
+            // nothing is selected yet) keeps a tab restored by `new`.
+            if old.is_some() {
+                self.tab = ChatTab::Chat;
+            }
+            self.following_tail = true;
             self.md_cache.clear();
             self.open_parts.clear();
             self.streaming_reasoning.clear();
@@ -217,15 +324,19 @@ impl ChatWidget {
             self.merge_ui = merge::MergeUi::default();
             self.attachments.clear(cx);
             let category = room.and_then(|r| self.store.read(cx).category_of_room(r));
-            self.assist.room_changed(category);
+            let gone = self.assist.room_changed(category);
+            composer::release_chips(gone, cx);
             self.error = None;
             self.synced_room_rev = None;
-            let disabled = room.is_none();
-            self.composer.update(cx, |c, cx| c.set_disabled(disabled, cx));
             // Watch the new room first, then release the old one (evicted
             // unless something else shows it).
             let interest = room.map(|r| self.store.update(cx, |s, cx| s.watch_room(r, cx)));
             self.interest = interest;
+        }
+        // Nothing to write to without a room (also before the first room).
+        let disabled = room.is_none();
+        if self.composer.read(cx).is_disabled() != disabled {
+            self.composer.update(cx, |c, cx| c.set_disabled(disabled, cx));
         }
         let (meta, room_rev) = {
             let s = self.store.read(cx);
@@ -234,14 +345,19 @@ impl ChatWidget {
         let meta_changed = self.synced_meta != Some(meta);
         self.synced_meta = Some(meta);
         if meta_changed {
-            let placeholder = match room {
-                Some(r) => format!("Message {}", self.store.read(cx).room_title(r)),
-                None => "Select a channel to chat".to_string(),
-            };
-            if placeholder != self.placeholder {
-                self.placeholder = placeholder.clone();
-                self.composer.update(cx, |c, cx| c.set_placeholder(placeholder, cx));
+            self.retain_live_targets(cx);
+        }
+        if meta_changed || room_changed {
+            self.refresh_placeholder(cx);
+        }
+        let queue_changed = self.sync_queue(cx);
+        if meta_changed && !room_changed {
+            // The empty transcript shows the channel's topic.
+            if let Some(ix) = self.rows.iter().position(|r| matches!(r.kind, RowKind::Empty)) {
+                self.list.remeasure_items(ix..ix + 1);
             }
+        }
+        if meta_changed {
             // Drop resolutions that the store already reflects.
             let s = self.store.read(cx);
             self.resolving.retain(|id| s.permissions.contains_key(id));
@@ -249,7 +365,7 @@ impl ChatWidget {
             self.merge_ui.retain(&live);
         }
         if !room_changed && self.synced_room_rev == Some(room_rev) {
-            return meta_changed;
+            return meta_changed || queue_changed;
         }
         self.synced_room_rev = Some(room_rev);
 
@@ -267,7 +383,8 @@ impl ChatWidget {
         if room_changed {
             self.list.reset(new_rows.len());
             self.list.set_follow_mode(FollowMode::Tail);
-            self.traj_list.reset(trajectory.len());
+            self.activity = Default::default();
+            self.activity.rebuild(&trajectory, &self.traj_list, true);
         } else {
             if let Some((range, count)) = model::row_splice(&self.rows, &new_rows) {
                 let prefix = range.start;
@@ -286,9 +403,9 @@ impl ChatWidget {
                     self.list.remeasure_items(i..i + 1);
                 }
             }
-            if trajectory.len() != self.trajectory.len() || trajectory != self.trajectory {
-                let keep = self.trajectory.iter().zip(&trajectory).take_while(|(a, b)| a == b).count();
-                self.traj_list.splice(keep..self.trajectory.len(), trajectory.len() - keep);
+            // Only when the steps changed (a streaming text delta leaves them as they are).
+            if trajectory != self.trajectory {
+                self.activity.rebuild(&trajectory, &self.traj_list, false);
             }
         }
         // Forget markdown of messages that are gone.
@@ -301,7 +418,6 @@ impl ChatWidget {
         self.trajectory = trajectory;
         true
     }
-
     /// The store drops a message's reasoning parts when it finishes, which
     /// shifts the indices of the parts after them: carry the expanded state
     /// of those parts over.
@@ -369,11 +485,14 @@ impl ChatWidget {
 
     /// Send the composer's content (Send button / Enter). The composer is
     /// cleared right away; if the send fails its text is put back so nothing
-    /// typed is ever lost. Nothing is sent (and the text stays) while the data
-    /// source is not connected.
+    /// typed is ever lost (into that room's draft when the widget moved on).
+    /// Nothing is sent (and the text stays) while the data source is not
+    /// connected. When the room's delivery queue is engaged (a non-Serial
+    /// route, a paused or non-empty queue) the message is queued instead; a
+    /// message to a busy agent is posted (mlcd queues its delivery).
     pub fn send_from_composer(&mut self, cx: &mut Context<Self>) -> bool {
         let text = self.composer.read(cx).text().to_string();
-        self.send_text(text, true, cx)
+        self.submit_composer(text, cx)
     }
 
     /// Put text of a failed send back into the composer (before anything typed since).
@@ -451,13 +570,22 @@ impl ChatWidget {
         }
         if let Some(ix) = self.rows.iter().position(|r| r.key == model::RowKey::Part(key.0, key.1)) {
             // Expanding a row is user-driven: keep the viewport where it is.
+            // A bottom-aligned list may hold an implicit end anchor: anchor on
+            // the opened row so it grows downwards and its toggle stays in reach.
+            let top = self.list.logical_scroll_top();
             self.list.pause_following_tail();
             self.list.remeasure_items(ix..ix + 1);
+            if open && top.item_ix >= ix {
+                self.list.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(0.) });
+            }
         }
         cx.notify();
     }
 
+    /// Show `msg` (its part `part`, else its first row) in the Chat tab,
+    /// expanding the part.
     fn reveal_part(&mut self, msg: MessageId, part: Option<usize>, cx: &mut Context<Self>) {
+        // Grouped messages can lack a header; human headers are spacing only.
         let ix = self.rows.iter().position(|r| match (r.key, part) {
             (model::RowKey::Part(m, p), Some(want)) => m == msg && p == want,
             (model::RowKey::Header(m), None) | (model::RowKey::Part(m, _), None) | (model::RowKey::Status(m), None) => m == msg,
@@ -469,247 +597,13 @@ impl ChatWidget {
                 self.open_parts.insert((msg, p));
                 self.list.remeasure_items(ix..ix + 1);
             }
+            self.list.pause_following_tail();
             self.list.scroll_to_reveal_item(ix);
         }
         cx.notify();
     }
 
     // ───────────────────────────── rendering ─────────────────────────────
-
-    fn busy_label(state: Option<&AgentState>) -> String {
-        match state {
-            Some(AgentState::RunningTool { name }) => format!("Running {name}…"),
-            Some(AgentState::AwaitingPermission { .. }) => "Waiting for permission…".into(),
-            _ => "Thinking…".into(),
-        }
-    }
-
-    fn render_row(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let (Some(row), Some(room)) = (self.rows.get(ix).cloned(), self.room) else { return div().into_any_element() };
-        let entity = cx.entity().downgrade();
-        match row.kind {
-            RowKind::Top { has_more, loading } => {
-                let title = self.store.read(cx).room_title(room);
-                let weak = entity.clone();
-                parts::top(has_more, loading, &title, Rc::new(move |_, _, cx| {
-                    let _ = weak.update(cx, |this, cx| this.load_older(cx));
-                }), cx)
-            }
-            RowKind::Empty => {
-                let s = self.store.read(cx);
-                let h = s.history(room);
-                let loading = h.is_none_or(|h| h.load != LoadState::Loaded);
-                let error = h.and_then(|h| h.error.clone());
-                parts::empty(loading && error.is_none(), error.as_deref(), cx)
-            }
-            RowKind::Header { author, created_ms, .. } => {
-                let name = self.store.read(cx).author_name(author);
-                parts::header(&name, author, created_ms, cx)
-            }
-            RowKind::Status { msg_ix, status } => {
-                let s = self.store.read(cx);
-                let Some(m) = s.messages(room).get(msg_ix) else { return div().into_any_element() };
-                let label = Self::busy_label(match m.author {
-                    Author::Agent(a) => s.agents.get(&a).map(|a| &a.state),
-                    _ => None,
-                });
-                parts::status(part_id("status", m.id, 0), &status, &label, cx)
-            }
-            RowKind::Part { msg_ix, part_ix, row: part_row } => self.render_part(room, msg_ix, part_ix, part_row, entity, cx),
-        }
-    }
-
-    fn render_part(
-        &mut self,
-        room: Room,
-        msg_ix: usize,
-        part_ix: usize,
-        row: PartRow,
-        entity: gpui::WeakEntity<Self>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let store = self.store.clone();
-        let s = store.read(cx);
-        let msgs = s.messages(room);
-        let Some(m) = msgs.get(msg_ix) else { return div().into_any_element() };
-        let Some(part) = m.parts.get(part_ix) else { return div().into_any_element() };
-        let msg_id = m.id;
-        let key = (msg_id, part_ix);
-        let open = self.open_parts.contains(&key);
-        let toggle = {
-            let weak = entity.clone();
-            Rc::new(move |v: &bool, _: &mut Window, cx: &mut App| {
-                let v = *v;
-                let _ = weak.update(cx, |this, cx| this.toggle_part(key, v, cx));
-            })
-        };
-        match (part, row) {
-            (Part::Text { text }, _) => {
-                let text = text.clone();
-                let raw = crate::attachment::message_raw_text(m);
-                let doc = self.markdown(msg_id, part_ix, &text);
-                parts::text(part_id("md", msg_id, part_ix), doc, Some((part_id("copy-msg", msg_id, part_ix), raw.into())), cx)
-            }
-            (Part::Reasoning { text }, PartRow::Reasoning { streaming }) => {
-                parts::reasoning(part_id("reason", msg_id, part_ix), text, streaming, open, toggle, cx)
-            }
-            (Part::ToolCall { name, input, .. }, PartRow::ToolCall { result, running }) => {
-                let result = result.and_then(|(rm, rp)| match msgs.get(rm).and_then(|m| m.parts.get(rp)) {
-                    Some(Part::ToolResult { output, is_error, .. }) => Some((output.as_str(), *is_error)),
-                    _ => None,
-                });
-                parts::tool_call(
-                    parts::ToolView { id: part_id("tool", msg_id, part_ix), name, input, result, running, open },
-                    toggle,
-                    cx,
-                )
-            }
-            (Part::ToolResult { output, is_error, .. }, _) => {
-                parts::orphan_result(part_id("result", msg_id, part_ix), output, *is_error, open, toggle, cx)
-            }
-            (Part::ContextInjected { summary, tokens }, _) => parts::context(summary, *tokens, cx),
-            (Part::Commit { changeset, summary, files_changed }, _) => parts::commit(*changeset, summary, *files_changed, cx),
-            (Part::Permission { request }, _) => {
-                // A pending part whose request the store no longer lists (and whose
-                // turn is over) cannot be answered any more.
-                let request = request.clone();
-                let actionable = request.resolution != PermissionResolution::Pending
-                    || s.permissions.contains_key(&request.id)
-                    || self.resolving.contains(&request.id)
-                    || m.status == MessageStatus::Streaming;
-                let resolving = self.resolving.contains(&request.id);
-                let id = request.id;
-                let weak = entity.clone();
-                parts::permission(
-                    &request,
-                    resolving,
-                    actionable,
-                    Rc::new(move |allow, scope, _, cx| {
-                        let _ = weak.update(cx, |this, cx| this.resolve_permission(id, allow, scope, cx));
-                    }),
-                    cx,
-                )
-            }
-            (Part::Usage { input_tokens, output_tokens, cached_tokens }, _) => {
-                parts::usage(*input_tokens, *output_tokens, *cached_tokens, cx)
-            }
-            (Part::Attachment { attachment }, _) => {
-                let attachment = attachment.clone();
-                // A message of attachments only: its first one carries "Copy message".
-                let first = m.parts.iter().position(|p| matches!(p, Part::Attachment { .. })) == Some(part_ix);
-                let copy = first
-                    .then(|| crate::attachment::attachment_only_copy_text(m))
-                    .filter(|t| !t.is_empty())
-                    .map(|t| (part_id("copy-msg", msg_id, part_ix), SharedString::from(t)));
-                self.render_attachment(attachment, key, copy, cx)
-            }
-            _ => div().into_any_element(),
-        }
-    }
-
-    fn render_trajectory_row(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(entry) = self.trajectory.get(ix).cloned() else { return div().into_any_element() };
-        let t = cx.theme();
-        let c = &t.colors;
-        let (glyph, color, title, detail): (&str, gpui::Hsla, String, Option<String>) = match &entry.kind {
-            TrajectoryKind::Prompt { text } => (icons::USER, c.accent, text.clone(), None),
-            TrajectoryKind::Tool { name, summary, status, output_preview, .. } => {
-                let color = match status {
-                    ToolStatus::Running => c.accent,
-                    ToolStatus::Ok => c.success,
-                    ToolStatus::Error => c.danger,
-                    ToolStatus::NoResult => c.text_faint,
-                };
-                (icons::TOOL, color, format!("{name}  {summary}"), output_preview.clone())
-            }
-            TrajectoryKind::Commit { changeset, summary, files_changed } => {
-                (icons::COMMIT, c.accent, format!("{} {summary}", changeset.short()), Some(format!("{files_changed} file(s) changed")))
-            }
-            TrajectoryKind::Context { summary, tokens } => {
-                (icons::CONTEXT, c.text_faint, format!("Context injected · {} tokens", model::compact_count(*tokens as u64)), Some(summary.clone()))
-            }
-            TrajectoryKind::Permission { subject, resolution } => {
-                let (color, state) = match resolution {
-                    PermissionResolution::Pending => (c.warning, "pending"),
-                    PermissionResolution::Allowed { .. } => (c.success, "allowed"),
-                    PermissionResolution::Denied { .. } => (c.danger, "denied"),
-                };
-                (icons::LOCK, color, format!("Permission {state}"), Some(subject.clone()))
-            }
-            TrajectoryKind::TurnEnded { failed } => match failed {
-                Some(e) => (icons::ERROR, c.danger, "Turn failed".into(), Some(e.clone())),
-                None => (icons::STOP, c.text_faint, "Turn cancelled".into(), None),
-            },
-        };
-        let running = matches!(entry.kind, TrajectoryKind::Tool { status: ToolStatus::Running, .. });
-        let is_prompt = matches!(entry.kind, TrajectoryKind::Prompt { .. });
-        let mono = matches!(entry.kind, TrajectoryKind::Tool { .. } | TrajectoryKind::Commit { .. });
-        let (msg, part) = (entry.msg_id, entry.part_ix);
-        let line = c.border;
-        let hover = c.hover;
-        div()
-            .id(ElementId::named_usize("traj", ix))
-            .flex()
-            .w_full()
-            .min_w_0()
-            .gap(px(10.))
-            .px(px(parts::ROW_PX))
-            .when(is_prompt && ix > 0, |d| d.mt(px(10.)))
-            .cursor_pointer()
-            .hover(move |st| st.bg(hover))
-            .on_click(cx.listener(move |this, _, _, cx| this.reveal_part(msg, part, cx)))
-            .child(div().flex_none().w(px(40.)).pt(px(5.)).text_size(t.metrics.text_xs).text_color(c.text_faint).child(model::clock_time(entry.created_ms)))
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(18.))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .child(div().pt(px(3.)).text_color(color).text_size(t.metrics.text_sm).child(glyph))
-                    .child(div().flex_1().w(px(1.)).min_h(px(8.)).bg(line)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .py(px(4.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(t.metrics.text_sm)
-                                    .text_color(if is_prompt { c.text } else { c.text_muted })
-                                    .when(is_prompt, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
-                                    .when(mono, |d| d.font_family(t.fonts.mono.clone()))
-                                    .child(title),
-                            )
-                            .when(running, |d| d.child(mlc_ui_kit::Spinner::new(ElementId::named_usize("traj-spin", ix)))),
-                    )
-                    .when_some(detail.filter(|d| !d.is_empty()), |d, detail| {
-                        d.child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(t.metrics.text_xs)
-                                .text_color(c.text_faint)
-                                .when(mono, |d| d.font_family(t.fonts.mono.clone()))
-                                .child(model::truncate_chars(model::first_line(&detail), 200)),
-                        )
-                    }),
-            )
-            .into_any_element()
-    }
 
     fn mode_chip(&self, agent: &AgentInfo, id: &'static str, cx: &mut Context<Self>) -> AnyElement {
         let mode = agent.spec.permission_mode;
@@ -723,74 +617,6 @@ impl ChatWidget {
             chip = chip.color(col);
         }
         chip.into_any_element()
-    }
-
-    fn render_header(&self, agent: Option<&AgentInfo>, busy: bool, cx: &mut Context<Self>) -> AnyElement {
-        let t = cx.theme();
-        let c = &t.colors;
-        let (title, topic) = match self.room {
-            Some(r) => {
-                let s = self.store.read(cx);
-                let topic = if r.thread.is_none() { s.channel(r.channel).and_then(|ch| ch.topic.clone()) } else { None };
-                (s.room_title(r), topic)
-            }
-            None => ("No channel selected".to_string(), None),
-        };
-        let tab_ix = match self.tab {
-            ChatTab::Chat => 0,
-            ChatTab::Trajectory => 1,
-        };
-        let steps = self.trajectory.iter().filter(|e| !matches!(e.kind, TrajectoryKind::Prompt { .. })).count();
-        let weak = cx.entity().downgrade();
-        let status = agent.map(|a| match &a.state {
-            AgentState::Idle => DotStatus::Idle,
-            AgentState::Thinking | AgentState::RunningTool { .. } => DotStatus::Busy,
-            AgentState::AwaitingPermission { .. } => DotStatus::Waiting,
-            AgentState::Stopped | AgentState::Finished { .. } => DotStatus::Offline,
-            AgentState::Failed { .. } => DotStatus::Error,
-        });
-        div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .h(t.metrics.header_height)
-            .px(px(parts::ROW_PX))
-            .border_b_1()
-            .border_color(c.border)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .min_w_0()
-                    .child(Label::new(title).bold().size(t.metrics.text_lg).truncate())
-                    .when_some(status, |d, st| d.child(StatusDot::new(st).pulse(busy)))
-                    .when_some(topic.filter(|t| !t.is_empty()), |d, topic| d.child(Label::faint(topic).small().truncate())),
-            )
-            .child(div().flex_1())
-            .child(
-                div().h_full().flex_none().child(
-                    Tabs::new("chat-tabs")
-                        .item(mlc_ui_kit::TabItem::new("Chat"))
-                        .item(mlc_ui_kit::TabItem::new("Trajectory").badge(if steps > 0 { steps.to_string() } else { String::new() }))
-                        .selected(tab_ix)
-                        .on_select(move |ix, _, cx| {
-                            let tab = if *ix == 0 { ChatTab::Chat } else { ChatTab::Trajectory };
-                            let _ = weak.update(cx, |this, cx| this.set_tab(tab, cx));
-                        }),
-                ),
-            )
-            .when_some(agent, |d, a| {
-                d.child(
-                    Chip::new(format!("{} · {}", a.spec.provider, a.spec.model))
-                        .id("chat-model-chip")
-                        .icon(icons::BRAIN)
-                        .tooltip(format!("{} on branch {}", a.spec.name, a.branch)),
-                )
-                .child(self.mode_chip(a, "chat-mode-chip-header", cx))
-            })
-            .into_any_element()
     }
 
     /// Pending requests from agents living in this room that no message part
@@ -818,13 +644,27 @@ impl ChatWidget {
         out
     }
 
-    fn render_loose_permissions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// Cards for [`Self::loose_permissions`], in a capped, scrolling panel so a
+    /// burst of requests cannot push the composer out of the pane.
+    fn render_loose_permissions(&self, column_width: Pixels, cx: &mut Context<Self>) -> Option<AnyElement> {
         let loose = self.loose_permissions(cx);
         if loose.is_empty() {
             return None;
         }
         let entity = cx.entity().downgrade();
-        let mut col = div().flex_none().flex().flex_col().gap(px(6.)).px(px(parts::ROW_PX)).pt(px(6.));
+        let mut col = div()
+            .id("pending-permissions")
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .w_full()
+            .min_w_0()
+            .max_w(column_width)
+            .min_h_0()
+            .max_h(gpui::relative(0.46))
+            .overflow_y_scroll()
+            .pt(px(4.));
         for request in loose {
             let id = request.id;
             let weak = entity.clone();
@@ -993,149 +833,237 @@ impl ChatWidget {
         Some(col.into_any_element())
     }
 
-    fn render_composer(&self, agent: Option<&AgentInfo>, busy: bool, cx: &mut Context<Self>) -> AnyElement {
-        let attaching = !self.pending_attachments().is_empty();
-        let cards = self.render_assist_cards(cx);
-        let suggestions = self.render_suggestions(cx);
-        let attachments = self.render_attachments(cx);
-        let attach = self.render_attach_button(cx);
-        let input_box = self.composer_handlers(div().id("chat-composer-box"), cx);
+    /// Body without a room: a first-run hint when there is no project yet.
+    fn render_no_room(&self, cx: &App) -> AnyElement {
+        let s = self.store.read(cx);
+        let first_run = s.connection.is_connected() && s.categories.is_empty();
         let t = cx.theme();
-        let c = &t.colors;
-        let has_room = self.room.is_some();
-        let empty = self.composer.read(cx).text().trim().is_empty();
-        let connected = self.store.read(cx).connection.is_connected();
-        let tokens = agent.map(|a| a.input_tokens + a.output_tokens).unwrap_or(0);
-        let input_box = input_box
+        div()
+            .flex_1()
             .flex()
             .flex_col()
+            .items_center()
+            .justify_center()
             .gap(px(6.))
-            .p(px(10.))
-            .rounded(t.metrics.radius_lg)
-            .border_1()
-            .border_color(c.border_strong)
-            .bg(c.surface);
-        div()
-            .flex_none()
-            .px(px(parts::ROW_PX))
-            .pb(px(12.))
-            .pt(px(6.))
-            .when_some(self.error.clone(), |d, e| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .mb(px(6.))
-                        .px(px(10.))
-                        .py(px(4.))
-                        .rounded(t.metrics.radius)
-                        .bg(c.danger.opacity(0.1))
-                        .child(div().flex_1().min_w_0().child(Label::new(e).color(LabelColor::Danger).small()))
-                        .child(IconButton::new("chat-error-dismiss", icons::CLOSE).on_click(cx.listener(|this, _, _, cx| {
-                            this.error = None;
-                            cx.notify();
-                        }))),
-                )
-            })
-            .children(cards)
+            .px(px(18.))
+            .text_center()
             .child(
-                input_box
-                    .children(suggestions)
-                    .children(attachments)
-                    .child(self.composer.clone())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(attach)
-                            .when_some(agent, |d, a| d.child(self.mode_chip(a, "chat-mode-chip-composer", cx)))
-                            .when(agent.is_none() && has_room, |d| d.child(Label::faint("No agent in this room").small()))
-                            .when(tokens > 0, |d| d.child(Label::faint(format!("{} tokens", model::compact_count(tokens))).small()))
-                            .child(div().flex_1())
-                            .when(!connected, |d| d.child(Label::new("Not connected").color(LabelColor::Danger).small()))
-                            .child(Label::faint("Enter to send · Shift+Enter for newline · / for commands · @ to mention").small())
-                            .child(if busy {
-                                Button::danger("chat-stop", "Stop")
-                                    .size(ButtonSize::Sm)
-                                    .icon(icons::STOP)
-                                    .tooltip("Cancel the current turn")
-                                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
-                                    .into_any_element()
-                            } else {
-                                Button::primary("chat-send", "Send")
-                                    .size(ButtonSize::Sm)
-                                    .icon(icons::SEND)
-                                    .disabled(!has_room || (empty && !attaching) || !connected)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.send_from_composer(cx);
-                                    }))
-                                    .into_any_element()
-                            }),
+                div()
+                    .font_family(icons::FONT)
+                    .text_color(t.colors.text_muted)
+                    .text_size(px(28.))
+                    .child(if first_run { icons::ADD_FOLDER } else { icons::CHAT }),
+            )
+            .child(Label::new(if first_run { "Add your first project" } else { "Choose a conversation" }).bold().size(t.metrics.text_lg))
+            .child(
+                Label::muted(if first_run {
+                    format!("Press {} to choose a folder, then open a channel.", keys::label("secondary-shift-n"))
+                } else {
+                    "Open a channel or post from Projects.".to_string()
+                })
+                .small(),
+            )
+            .into_any_element()
+    }
+
+    /// The body for a restored pin whose room was deleted.
+    fn render_deleted(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .px(px(18.))
+            .text_center()
+            .child(div().font_family(icons::FONT).text_color(t.colors.text_muted).text_size(px(28.)).child(icons::TRASH))
+            .child(Label::new("This conversation was deleted").bold().size(t.metrics.text_lg))
+            .child(Label::muted("Its channel or post is gone. This tab was pinned to it.").small())
+            .child(
+                div().pt(px(8.)).child(
+                    div().debug_selector(|| UNPIN_SELECTOR.into()).child(
+                        Button::new(UNPIN_SELECTOR, "Follow the selection")
+                            .tooltip("Show the conversation selected in Projects")
+                            .on_click(cx.listener(|this, _, _, cx| this.set_pinned_room(None, cx))),
                     ),
+                ),
+            )
+            .into_any_element()
+    }
+
+    /// The "Jump to latest" pill over the bottom of the transcript.
+    fn render_jump_to_latest(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let c = &t.colors;
+        let hover = c.hover;
+        div()
+            .absolute()
+            .bottom(px(8.))
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .id("scroll-end")
+                    .debug_selector(|| JUMP_SELECTOR.into())
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(28.))
+                    .px(px(12.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(c.border_strong)
+                    .bg(c.elevated)
+                    .shadow_sm()
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(hover))
+                    .text_size(t.metrics.text_xs)
+                    .text_color(c.text)
+                    .tooltip(Tooltip::text("Go to the latest message"))
+                    .child(div().font_family(icons::FONT).text_size(px(13.)).child(icons::CHEVRON_DOWN))
+                    .child("Jump to latest")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.list.set_follow_mode(FollowMode::Tail);
+                        this.following_tail = true;
+                        cx.notify();
+                    })),
             )
             .into_any_element()
     }
 }
 
+/// Whether the transcript's end is out of view: not following the tail and
+/// the last row's bottom is below the viewport (or the row was not laid out
+/// since it arrived). Read after layout.
+fn away_from_end(list: &ListState) -> bool {
+    let n = list.item_count();
+    if n == 0 || list.is_following_tail() || list.is_scrolled_to_end() == Some(true) {
+        return false;
+    }
+    let viewport = list.viewport_bounds();
+    match list.bounds_for_item(n - 1) {
+        Some(last) => last.bottom() > viewport.bottom() + px(24.),
+        None => list.logical_scroll_top().item_ix < n - 1,
+    }
+}
+
+/// Whether the store lists `pin`'s channel (and, for a post, the post).
+fn pinned_room_exists(s: &StoreState, pin: Room) -> bool {
+    s.channel(pin.channel).is_some() && pin.thread.is_none_or(|t| s.thread(pin.channel, t).is_some())
+}
+
+/// Whether the store is connected and holds the channel list of every
+/// project, so a channel it doesn't list is gone (not loading). A failed list
+/// leaves it `false`.
+pub(crate) fn lists_loaded(s: &StoreState) -> bool {
+    s.connection.is_connected() && !s.categories.is_empty() && s.categories.iter().all(|c| s.channels.contains_key(&c.id))
+}
+
+/// Whether the store authoritatively doesn't list `pin`: a post whose
+/// forum's post list is loaded without it, or a channel no loaded project
+/// lists.
+fn pinned_room_absent(s: &StoreState, pin: Room) -> bool {
+    match (pin.thread, s.channel(pin.channel)) {
+        (Some(thread), Some(_)) => s.connection.is_connected() && s.threads.contains_key(&pin.channel) && s.thread(pin.channel, thread).is_none(),
+        (_, Some(_)) => false,
+        (_, None) => lists_loaded(s),
+    }
+}
+
 impl Render for ChatWidget {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Cheap no-op when nothing changed; covers renders before the first observe.
         self.sync(cx);
+        if self.list.is_following_tail() {
+            // Following again (e.g. after a send) means the end is in view.
+            self.following_tail = true;
+        }
         let t = cx.theme();
         let bg = t.colors.background;
         let text = t.colors.text;
+        let column_width = t.metrics.prose_measure();
+        let pane_radius = t.metrics.radius_lg;
+        let gutter = px(if self.compact_header { 16. } else { 28. });
         let agent = self.agent(cx);
         let busy = self.is_busy(cx);
-        let header = self.render_header(agent.as_ref(), busy, cx);
-        let body: AnyElement = if self.room.is_none() {
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(6.))
-                .child(Label::muted("No channel selected").size(cx.theme().metrics.text_lg))
-                .child(Label::faint("Pick a channel or thread in the sidebar.").small())
-                .into_any_element()
+        let transcript = self.room.is_some() && self.tab == ChatTab::Chat;
+        let body: AnyElement = if self.pin_deleted {
+            self.render_deleted(cx)
+        } else if self.room.is_none() {
+            self.render_no_room(cx)
         } else {
             match self.tab {
                 ChatTab::Chat => list(self.list.clone(), cx.processor(|this, ix, window, cx| this.render_row(ix, window, cx)))
                     .flex_1()
                     .w_full()
                     .into_any_element(),
-                ChatTab::Trajectory if self.trajectory.is_empty() => div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(Label::faint("No tool calls or commits yet.").small())
-                    .into_any_element(),
-                ChatTab::Trajectory => {
-                    list(self.traj_list.clone(), cx.processor(|this, ix, window, cx| this.render_trajectory_row(ix, window, cx)))
-                        .flex_1()
-                        .w_full()
-                        .py(px(8.))
-                        .into_any_element()
-                }
+                ChatTab::Trajectory => self.activity_view(cx),
             }
         };
-        let merges = self.render_merges(cx);
-        let loose = self.render_loose_permissions(cx);
-        let composer = self.render_composer(agent.as_ref(), busy, cx);
+        let jump = (transcript && !self.following_tail).then(|| self.render_jump_to_latest(cx));
+        let merges = self.render_merges(cx).map(|m| div().flex_none().w_full().max_w(column_width).child(m));
+        let loose = self.render_loose_permissions(column_width, cx);
+        let composer = self.render_composer(agent.as_ref(), busy, window, cx);
+
+        // After layout: the pane's size picks the compact modes, and the list's
+        // scroll state shows or hides "Jump to latest". Re-render only on change.
+        let shown = (self.compact_header, self.compact_height, self.following_tail);
+        let list_state = self.list.clone();
+        let weak = cx.entity().downgrade();
         div()
+            .on_children_prepainted(move |bounds: Vec<Bounds<Pixels>>, w, cx| {
+                let Some(pane) = bounds.first() else { return };
+                let at_end = !transcript || !away_from_end(&list_state);
+                let now = (pane.size.width < px(COMPACT_WIDTH), pane.size.height < px(COMPACT_HEIGHT), at_end);
+                if now != shown {
+                    let weak = weak.clone();
+                    w.defer(cx, move |_, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            (this.compact_header, this.compact_height, this.following_tail) = now;
+                            cx.notify();
+                        });
+                    });
+                }
+            })
+            .id("chat-content")
             .size_full()
+            .min_w_0()
+            .min_h_0()
             .flex()
             .flex_col()
+            // The pane's corners (the dock rounds panes by `radius_lg`).
+            .rounded_b(pane_radius)
             .bg(bg)
             .text_color(text)
-            .child(header)
-            .child(div().flex_1().min_h_0().flex().flex_col().child(body))
-            .children(merges)
-            .children(loose)
-            .child(composer)
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                // Composer overlays (suggestions) and input methods get first refusal.
+                if this.tab == ChatTab::Trajectory
+                    && ev.keystroke.key == "escape"
+                    && ev.keystroke.modifiers == gpui::Modifiers::default()
+                    && this.composer.read(cx).buffer().marked_range().is_none()
+                {
+                    this.set_tab(ChatTab::Chat, cx);
+                    window.focus(&this.composer.focus_handle(cx), cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .px(gutter)
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(div().relative().flex_1().min_h_0().flex().flex_col().w_full().max_w(column_width).child(body).children(jump))
+                    .children(merges)
+                    .children(loose)
+                    .child(div().flex_none().min_w_0().w_full().max_w(column_width).child(composer)),
+            )
     }
 }
 
@@ -1146,23 +1074,27 @@ impl Focusable for ChatWidget {
 impl Widget for ChatWidget {
     fn kind(&self) -> SharedString { crate::CHAT_KIND.into() }
 
+    fn toolbar(&self) -> Option<AnyView> { Some(self.toolbar.clone().into()) }
+
+    /// The post's title for forum posts, else the room title ("#general").
     fn title(&self, cx: &App) -> SharedString {
+        let s = self.store.read(cx);
         match self.room {
-            Some(r) => self.store.read(cx).room_title(r).into(),
+            Some(r) => match r.thread.and_then(|id| s.thread(r.channel, id)) {
+                Some(thread) => thread.title.clone().into(),
+                None => s.room_title(r).into(),
+            },
+            None if self.pin_deleted => "Deleted conversation".into(),
             None => "Chat".into(),
         }
     }
 
-    fn icon(&self, _cx: &App) -> Option<SharedString> {
-        Some(match self.room {
-            Some(Room { thread: Some(_), .. }) => icons::THREAD.into(),
-            _ => icons::HASH.into(),
-        })
-    }
+    fn icon(&self, _cx: &App) -> Option<SharedString> { Some(if self.pinned.is_some() { icons::PIN } else { icons::CHAT }.into()) }
 
     /// Everything needed to recreate the widget after the dock dropped it:
-    /// the pinned room, the Trajectory tab and an unsent draft. `null` for a
-    /// fresh widget following the selection.
+    /// the pinned room, the Trajectory tab, unsent drafts (`"draft"` with its
+    /// `"draft_room"`, and `"drafts"`) and the delivery routes (`"routes"`).
+    /// `null` for a fresh widget following the selection.
     fn save_state(&self, cx: &App) -> Value {
         let mut state = serde_json::Map::new();
         if let Some(room) = self.pinned {
@@ -1174,6 +1106,17 @@ impl Widget for ChatWidget {
         let draft = self.composer.read(cx).text();
         if !draft.trim().is_empty() {
             state.insert("draft".into(), json!(draft));
+            // The room the text belongs to: a widget rebuilt on another room
+            // (or on none yet, after a restart) files it under this one.
+            if let Some(room) = self.room {
+                state.insert("draft_room".into(), json!(room));
+            }
+        }
+        if let Some(drafts) = self.saved_drafts() {
+            state.insert("drafts".into(), drafts);
+        }
+        if let Some(routes) = self.saved_routes() {
+            state.insert("routes".into(), routes);
         }
         if state.is_empty() { Value::Null } else { Value::Object(state) }
     }
@@ -1195,4 +1138,216 @@ pub fn rows_for(state: &StoreState, room: Room) -> Vec<Row> {
     let msgs = state.messages(room);
     let top = state.history(room).filter(|h| h.load == LoadState::Loaded && !msgs.is_empty()).map(|h| (h.has_more, h.loading_older));
     model::build_rows(msgs, top)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use gpui::{TestAppContext, VisualTestContext, point, size};
+    use mlc_ui_state::{MockOptions, MockSource};
+    use mlc_ui_workspace::WidgetRegistry;
+
+    use super::*;
+
+    fn setup(cx: &mut TestAppContext) -> Entity<AppStore> { setup_with_source(cx).0 }
+
+    fn setup_with_source(cx: &mut TestAppContext) -> (Entity<AppStore>, MockSource) {
+        // SAFETY: every test of this binary sets the same value; the mock source never writes there.
+        unsafe { std::env::set_var("MLC_HOME", std::env::temp_dir().join("mlc-ui-chat-unit-home")) };
+        let src = MockSource::with_options(MockOptions { word_delay: Duration::ZERO, seed_demo: true, permission_every: 0 });
+        let store = cx.update(|cx| {
+            mlc_ui_theme::init(cx);
+            mlc_ui_kit::init(cx);
+            mlc_ui_workspace::init(cx);
+            let store = AppStore::init(Arc::new(src.clone()), cx);
+            crate::register(cx);
+            store
+        });
+        pump(cx, &store, |s| !s.categories.is_empty() && !s.agents.is_empty());
+        (store, src)
+    }
+
+    fn pump(cx: &mut TestAppContext, store: &Entity<AppStore>, mut done: impl FnMut(&AppStore) -> bool) {
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if store.read_with(cx, |s, _| done(s)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("condition not reached");
+    }
+
+    fn draw(cx: &mut VisualTestContext, view: &Entity<ChatWidget>, w: f32, h: f32) {
+        let view = view.clone();
+        cx.draw(point(px(0.), px(0.)), size(px(w), px(h)), move |_, _| AnyView::from(view).into_any_element());
+        cx.run_until_parked();
+    }
+
+    fn text_rooms(store: &Entity<AppStore>, cx: &mut TestAppContext) -> (Room, Room) {
+        store.read_with(cx, |s, _| {
+            let cat = s.categories[0].id;
+            let mut rooms = s.channels_of(cat).iter().filter(|c| c.kind == ChannelKind::Text).map(|c| Room::channel(c.id));
+            (rooms.next().unwrap(), rooms.next().unwrap())
+        })
+    }
+
+    #[gpui::test]
+    fn registers_dock_traits_icons_and_a_toolbar(cx: &mut TestAppContext) {
+        let store = setup(cx);
+        cx.update(|cx| {
+            let reg = cx.global::<WidgetRegistry>();
+            let chat = reg.traits(crate::CHAT_KIND);
+            assert_eq!(chat.min_size, Some((352., 320.)));
+            assert!(!chat.tool);
+            assert!(reg.traits(crate::DIFF_KIND).tool && reg.traits(crate::SYMBOLS_KIND).tool);
+            assert_eq!(reg.icon(crate::CHAT_KIND).as_deref(), Some(icons::CHAT));
+        });
+        let (room, _) = text_rooms(&store, cx);
+        let (pinned, vcx) = cx.add_window_view(|window, cx| ChatWidget::for_room(room, window, cx));
+        pinned.read_with(vcx, |c, cx| {
+            assert!(c.toolbar().is_some());
+            assert_eq!(c.icon(cx).as_deref(), Some(icons::PIN));
+        });
+        let (following, vcx) = cx.add_window_view(|window, cx| ChatWidget::new(Value::Null, window, cx));
+        following.read_with(vcx, |c, cx| assert_eq!(c.icon(cx).as_deref(), Some(icons::CHAT)));
+    }
+
+    /// A pin restored before its room is listed survives; a pinned room that
+    /// is deleted later makes the widget follow the selection again.
+    #[gpui::test]
+    fn deleted_pinned_room_follows_the_selection(cx: &mut TestAppContext) {
+        let store = setup(cx);
+        let (a, b) = text_rooms(&store, cx);
+        store.update(cx, |s, cx| s.select_room(Some(b), cx));
+        let unknown = Room::channel(ChannelId::new());
+        let (ghost, vcx) = cx.add_window_view(|window, cx| ChatWidget::for_room(unknown, window, cx));
+        vcx.run_until_parked();
+        ghost.read_with(vcx, |c, _| assert_eq!(c.room(), Some(unknown)));
+
+        let (chat, vcx) = cx.add_window_view(|window, cx| ChatWidget::for_room(a, window, cx));
+        pump(vcx, &store, |s| s.history(a).is_some_and(|h| h.load == LoadState::Loaded));
+        chat.read_with(vcx, |c, _| assert_eq!(c.room(), Some(a)));
+        store.update(vcx, |s, cx| s.delete_channel(a.channel, cx)).detach();
+        pump(vcx, &store, |s| s.channel(a.channel).is_none());
+        chat.read_with(vcx, |c, cx| {
+            assert_eq!(c.room(), Some(b));
+            assert_eq!(c.save_state(cx), Value::Null, "no longer pinned");
+            assert_eq!(c.icon(cx).as_deref(), Some(icons::CHAT));
+        });
+        ghost.read_with(vcx, |c, _| assert_eq!(c.room(), Some(unknown)));
+    }
+
+    #[gpui::test]
+    fn pane_size_picks_the_compact_modes(cx: &mut TestAppContext) {
+        let store = setup(cx);
+        let (room, _) = text_rooms(&store, cx);
+        let (chat, vcx) = cx.add_window_view(|window, cx| ChatWidget::for_room(room, window, cx));
+        pump(vcx, &store, |s| s.history(room).is_some_and(|h| h.load == LoadState::Loaded));
+        // The window redraws itself when parked: size it like the pane.
+        for (w, h, compact) in [(900., 700., (false, false)), (400., 300., (true, true)), (400., 700., (true, false))] {
+            vcx.simulate_resize(size(px(w), px(h)));
+            draw(vcx, &chat, w, h);
+            chat.read_with(vcx, |c, _| assert_eq!((c.compact_header, c.compact_height), compact, "{w}×{h}"));
+        }
+    }
+
+    /// The Trajectory view renders, Esc in it returns to the transcript, and
+    /// the activity index follows the room's trajectory.
+    #[gpui::test]
+    fn trajectory_view_renders_and_escape_returns(cx: &mut TestAppContext) {
+        let store = setup(cx);
+        let room = store.read_with(cx, |s, _| {
+            let cat = s.categories[0].id;
+            Room::channel(s.channels_of(cat).iter().find(|c| c.name == "general").unwrap().id)
+        });
+        let (chat, vcx) = cx.add_window_view(|window, cx| ChatWidget::for_room(room, window, cx));
+        pump(vcx, &store, |s| s.history(room).is_some_and(|h| h.load == LoadState::Loaded));
+        chat.read_with(vcx, |c, _| {
+            let steps = c.trajectory().iter().filter(|e| !matches!(e.kind, TrajectoryKind::Prompt { .. })).count();
+            assert_eq!(c.activity.step_count(), steps);
+        });
+        chat.update(vcx, |c, cx| c.set_tab(ChatTab::Trajectory, cx));
+        draw(vcx, &chat, 900., 700.);
+        let focus = chat.read_with(vcx, |c, cx| c.composer.focus_handle(cx));
+        vcx.update(|window, cx| window.focus(&focus, cx));
+        vcx.simulate_keystrokes("escape");
+        chat.read_with(vcx, |c, _| assert_eq!(c.tab(), ChatTab::Chat));
+        draw(vcx, &chat, 900., 700.);
+    }
+
+    /// Scrolling up away from the end shows "Jump to latest"; clicking it
+    /// follows the tail again and hides it.
+    #[gpui::test]
+    fn jump_to_latest_appears_away_from_the_end(cx: &mut TestAppContext) {
+        let (store, src) = setup_with_source(cx);
+        let (room, _) = text_rooms(&store, cx);
+        let category = store.read_with(cx, |s, _| s.categories[0].id);
+        let (chat, vcx) = cx.add_window_view(|window, cx| ChatWidget::for_room(room, window, cx));
+        pump(vcx, &store, |s| s.history(room).is_some_and(|h| h.load == LoadState::Loaded));
+        let before = store.read_with(vcx, |s, _| s.messages(room).len());
+        for i in 0..30 {
+            src.emit(Event::MessageCreated(Message {
+                id: MessageId::new(),
+                category,
+                room,
+                author: Author::Human,
+                created_ms: now_ms(),
+                parts: vec![Part::Text { text: format!("message {i}\n\nwith a second paragraph") }],
+                status: MessageStatus::Complete,
+            }));
+        }
+        pump(vcx, &store, |s| s.messages(room).len() >= before + 30);
+        let (w, h) = (700., 420.);
+        vcx.simulate_resize(size(px(w), px(h)));
+        draw(vcx, &chat, w, h);
+        assert!(chat.read_with(vcx, |c, _| c.following_tail));
+        assert!(vcx.debug_bounds(JUMP_SELECTOR).is_none());
+        assert!(chat.read_with(vcx, |c, _| c.list.is_following_tail()));
+        vcx.simulate_event(gpui::ScrollEvent {
+            position: point(px(w / 2.), px(60.)),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(2000.))),
+            ..Default::default()
+        });
+        draw(vcx, &chat, w, h);
+        draw(vcx, &chat, w, h);
+        assert!(!chat.read_with(vcx, |c, _| c.following_tail));
+        let pill = vcx.debug_bounds(JUMP_SELECTOR).expect("pill shown");
+        vcx.simulate_click(pill.center(), gpui::Modifiers::default());
+        assert!(chat.read_with(vcx, |c, _| c.following_tail && c.list.is_following_tail()));
+        draw(vcx, &chat, w, h);
+        assert!(vcx.debug_bounds(JUMP_SELECTOR).is_none());
+    }
+
+    /// The toolbar re-renders when what it shows changes, not on every
+    /// notification of the chat (streaming, scrolling).
+    #[gpui::test]
+    fn toolbar_notifies_only_on_shown_changes(cx: &mut TestAppContext) {
+        let store = setup(cx);
+        let (room, _) = text_rooms(&store, cx);
+        let (chat, vcx) = cx.add_window_view(|window, cx| ChatWidget::for_room(room, window, cx));
+        pump(vcx, &store, |s| s.history(room).is_some_and(|h| h.load == LoadState::Loaded));
+        let toolbar = chat.read_with(vcx, |c, _| c.toolbar.clone());
+        // Settle the first key.
+        chat.update(vcx, |_, cx| cx.notify());
+        vcx.run_until_parked();
+        let count = Rc::new(std::cell::Cell::new(0));
+        let seen = count.clone();
+        let _watch = vcx.update(|_, cx| cx.observe(&toolbar, move |_, _| seen.set(seen.get() + 1)));
+        chat.update(vcx, |_, cx| cx.notify());
+        vcx.run_until_parked();
+        assert_eq!(count.get(), 0);
+        chat.update(vcx, |c, cx| c.set_tab(ChatTab::Trajectory, cx));
+        vcx.run_until_parked();
+        assert_eq!(count.get(), 1);
+    }
+
+    #[test]
+    fn status_labels() {
+        assert_eq!(toolbar::status_label(&AgentState::Thinking, true), "Working");
+        assert_eq!(toolbar::status_label(&AgentState::Finished { summary: String::new() }, false), "Finished");
+        assert_eq!(toolbar::status_label(&AgentState::Stopped, false), "Offline");
+        assert_eq!(toolbar::agent_status(&AgentState::Finished { summary: String::new() }).1, "Finished");
+    }
 }

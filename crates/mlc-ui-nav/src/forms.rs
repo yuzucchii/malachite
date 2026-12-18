@@ -3,6 +3,7 @@
 
 use crate::status::fallback_model;
 use mlc_protocol::*;
+use mlc_ui_state::Surface;
 use std::path::{Path, PathBuf};
 
 /// What a dialog should be opened for.
@@ -16,27 +17,59 @@ pub enum DialogRequest {
     NewPost { forum: ChannelId },
     /// Spawn an agent. `category` preselects the project (else the selected
     /// one); `forum` preselects "new forum post" placement in that forum.
-    SpawnAgent { category: Option<CategoryId>, forum: Option<ChannelId> },
+    SpawnAgent {
+        category: Option<CategoryId>,
+        forum: Option<ChannelId>,
+    },
     /// Confirm deleting a category (cascades).
     DeleteCategory(CategoryId),
     /// Confirm deleting a channel or forum.
     DeleteChannel(ChannelId),
     /// Confirm stopping an agent.
     StopAgent(AgentId),
+    /// Rename a project, channel, forum, post or agent (`AppStore::rename`).
+    Rename(Surface),
+    /// Clear a conversation without removing the room or its agents.
+    ClearRoom(Room),
+    /// Confirm removing a post, agent or individual message.
+    Remove(Surface),
+}
+
+pub(crate) fn validate_rename(target: &Surface, raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.chars().any(char::is_control) {
+        return Err("Use a single line without control characters.".into());
+    }
+    match target {
+        Surface::Forum(_) | Surface::Room(Room { thread: None, .. }) => validate_channel(name, "").map(|v| v.0),
+        Surface::Room(_) => validate_post(name, "").map(|v| v.0),
+        Surface::Project(_) | Surface::Agent(_) => {
+            if name.is_empty() {
+                return Err("Enter a name.".into());
+            }
+            // mlcd refuses an agent name with nothing left to @-mention.
+            if matches!(target, Surface::Agent(_)) && mention::handle(name).is_empty() {
+                return Err("Use letters or digits in the name, so the agent can be @-mentioned.".into());
+            }
+            Ok(name.to_owned())
+        }
+        _ => Err("This item cannot be renamed.".into()),
+    }
 }
 
 /// Expand a leading `~` to the home directory.
 pub fn expand_home(path: &str) -> PathBuf {
     let path = path.trim();
     if (path == "~" || path.starts_with("~/"))
-        && let Some(home) = std::env::var_os("HOME") {
-            let rest = path.trim_start_matches('~').trim_start_matches('/');
-            let mut p = PathBuf::from(home);
-            if !rest.is_empty() {
-                p.push(rest);
-            }
-            return p;
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        let rest = path.trim_start_matches('~').trim_start_matches('/');
+        let mut p = PathBuf::from(home);
+        if !rest.is_empty() {
+            p.push(rest);
         }
+        return p;
+    }
     PathBuf::from(path)
 }
 
@@ -48,16 +81,22 @@ pub fn validate_category(name: &str, path: &str) -> Result<(String, PathBuf), St
     }
     let root = expand_home(path);
     if !root.is_absolute() {
-        return Err("The path must be absolute (start with / or ~).".into());
+        return Err("Enter the full path to the project folder.".into());
     }
     let name = name.trim();
-    let name = if name.is_empty() { dir_name(&root).ok_or_else(|| "Enter a name.".to_string())? } else { name.to_string() };
+    let name = if name.is_empty() {
+        dir_name(&root).ok_or_else(|| "Enter a name.".to_string())?
+    } else {
+        name.to_string()
+    };
     Ok((name, root))
 }
 
 /// Last component of a path, if any.
 pub fn dir_name(path: &Path) -> Option<String> {
-    path.file_name().map(|s| s.to_string_lossy().to_string()).filter(|s| !s.is_empty())
+    path.file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// Discord-style channel name: lowercase, whitespace → `-`, no leading `#`,
@@ -115,12 +154,17 @@ pub fn validate_post(title: &str, tags: &str) -> Result<(String, Vec<String>), S
 /// Default model for `provider`: the first entry in the store's model list for
 /// that provider, else a built-in fallback.
 pub fn default_model_for(provider: &ProviderId, models: &[ModelInfo]) -> String {
-    models.iter().find(|m| &m.provider == provider).map(|m| m.id.clone()).unwrap_or_else(|| fallback_model(provider).to_string())
+    models
+        .iter()
+        .find(|m| &m.provider == provider)
+        .map(|m| m.id.clone())
+        .unwrap_or_else(|| fallback_model(provider).to_string())
 }
 
 /// Agent names handed out by the spawn dialog.
 pub const AGENT_NAMES: &[&str] = &[
-    "Atlas", "Bolt", "Quill", "Nova", "Orion", "Pixel", "Rune", "Sage", "Vega", "Wren", "Juno", "Kite", "Lumen", "Moss", "Echo", "Flint",
+    "Atlas", "Bolt", "Quill", "Nova", "Orion", "Pixel", "Rune", "Sage", "Vega", "Wren", "Juno", "Kite", "Lumen", "Moss", "Echo",
+    "Flint",
 ];
 
 /// First name of [`AGENT_NAMES`] not in `taken` (case-insensitive), else `Agent N`.
@@ -191,9 +235,15 @@ pub fn build_spawn(form: &SpawnForm) -> Result<SpawnRequest, String> {
     }
     let prompt = form.prompt.trim();
     let placement = if form.in_forum {
-        let forum = form.forum.ok_or("Pick a forum for the post (or place the agent in a new channel).")?;
+        let forum = form
+            .forum
+            .ok_or("Pick a forum for the post (or place the agent in a new channel).")?;
         let title = form.post_title.trim();
-        let title = if title.is_empty() { derive_post_title(prompt, name) } else { title.to_string() };
+        let title = if title.is_empty() {
+            derive_post_title(prompt, name)
+        } else {
+            title.to_string()
+        };
         AgentPlacement::NewForumThread { forum, title }
     } else {
         AgentPlacement::NewChannel
@@ -218,10 +268,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rename_uses_the_original_form_rules() {
+        let channel = ChannelId::new();
+        let post = Surface::Room(Room::thread(channel, ThreadId::new()));
+        assert_eq!(validate_rename(&post, "  Release #2  ").unwrap(), "Release #2");
+        assert!(validate_rename(&post, "  ").is_err());
+        for target in [Surface::Forum(channel), Surface::Room(Room::channel(channel))] {
+            assert_eq!(validate_rename(&target, " #Release Notes ").unwrap(), "release-notes");
+            assert!(validate_rename(&target, "!!!").is_err());
+        }
+        for target in [Surface::Project(CategoryId::new()), Surface::Agent(AgentId::new())] {
+            assert_eq!(validate_rename(&target, "  Río Sur ").unwrap(), "Río Sur");
+            assert!(validate_rename(&target, " ").is_err());
+            assert!(validate_rename(&target, "a\nb").is_err());
+        }
+        // An agent needs a name it can be @-mentioned by (mlcd refuses the
+        // rest); a project name has no such rule.
+        let agent = Surface::Agent(AgentId::new());
+        for name in ["!!!", "@", " -.- ", "@'()"] {
+            let err = validate_rename(&agent, name).unwrap_err();
+            assert!(err.contains("@-mentioned"), "{name:?}: {err}");
+        }
+        assert_eq!(validate_rename(&agent, "@Ivy's helper").unwrap(), "@Ivy's helper");
+        assert_eq!(validate_rename(&agent, "!!!a").unwrap(), "!!!a");
+        assert_eq!(validate_rename(&Surface::Project(CategoryId::new()), "!!!").unwrap(), "!!!");
+        assert!(validate_rename(&Surface::Workspace, "name").is_err());
+    }
+
+    #[test]
     fn category_validation() {
         assert!(validate_category("x", "").is_err());
         assert!(validate_category("x", "relative/dir").is_err());
-        assert_eq!(validate_category(" Proj ", "/a/b").unwrap(), ("Proj".to_string(), PathBuf::from("/a/b")));
+        assert_eq!(
+            validate_category(" Proj ", "/a/b").unwrap(),
+            ("Proj".to_string(), PathBuf::from("/a/b"))
+        );
         assert_eq!(validate_category("", "/a/my-app/").unwrap().0, "my-app");
         if let Some(home) = std::env::var_os("HOME") {
             let (_, p) = validate_category("h", "~/code").unwrap();
@@ -244,16 +325,26 @@ mod tests {
     fn tags_and_posts() {
         assert_eq!(parse_tags("bug, #Perf  bug,,ui"), vec!["bug", "perf", "ui"]);
         assert!(validate_post("  ", "").is_err());
-        assert_eq!(validate_post(" Fix it ", "a").unwrap(), ("Fix it".to_string(), vec!["a".to_string()]));
+        assert_eq!(
+            validate_post(" Fix it ", "a").unwrap(),
+            ("Fix it".to_string(), vec!["a".to_string()])
+        );
     }
 
     #[test]
     fn names_titles_models() {
         assert_eq!(suggest_agent_name::<&str>(&[]), "Atlas");
         assert_eq!(suggest_agent_name(&["atlas", "Bolt"]), "Quill");
-        let all: Vec<String> = AGENT_NAMES.iter().map(|s| s.to_string()).chain(["Agent 2".to_string()]).collect();
+        let all: Vec<String> = AGENT_NAMES
+            .iter()
+            .map(|s| s.to_string())
+            .chain(["Agent 2".to_string()])
+            .collect();
         assert_eq!(suggest_agent_name(&all), "Agent 3");
-        assert_eq!(derive_post_title("\n  Fix the flaky test\nmore", "Bolt"), "Fix the flaky test");
+        assert_eq!(
+            derive_post_title("\n  Fix the flaky test\nmore", "Bolt"),
+            "Fix the flaky test"
+        );
         assert_eq!(derive_post_title("", "Bolt"), "Bolt's task");
         let long = "x".repeat(100);
         let t = derive_post_title(&long, "B");
@@ -267,7 +358,10 @@ mod tests {
             supports_reasoning: false,
         }];
         assert_eq!(default_model_for(&ProviderId::Xai, &models), "grok-x");
-        assert_eq!(default_model_for(&ProviderId::ClaudeCode, &models), fallback_model(&ProviderId::ClaudeCode));
+        assert_eq!(
+            default_model_for(&ProviderId::ClaudeCode, &models),
+            fallback_model(&ProviderId::ClaudeCode)
+        );
     }
 
     #[test]
@@ -295,9 +389,21 @@ mod tests {
         assert!(build_spawn(&f).is_err(), "forum required");
         f.forum = Some(forum);
         let r = build_spawn(&f).unwrap();
-        assert_eq!(r.placement, AgentPlacement::NewForumThread { forum, title: "Port the parser".into() });
+        assert_eq!(
+            r.placement,
+            AgentPlacement::NewForumThread {
+                forum,
+                title: "Port the parser".into()
+            }
+        );
         f.post_title = "Custom".into();
-        assert_eq!(build_spawn(&f).unwrap().placement, AgentPlacement::NewForumThread { forum, title: "Custom".into() });
+        assert_eq!(
+            build_spawn(&f).unwrap().placement,
+            AgentPlacement::NewForumThread {
+                forum,
+                title: "Custom".into()
+            }
+        );
 
         f.provider = "bogus".into();
         assert!(build_spawn(&f).is_err());

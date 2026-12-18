@@ -460,6 +460,11 @@ pub fn clock_time(ms: Millis) -> String {
             return format!("{:02}:{:02}", tm.tm_hour, tm.tm_min);
         }
     }
+    utc_clock_time(secs)
+}
+
+/// `HH:MM` in UTC (the fallback when the local zone can't be resolved).
+fn utc_clock_time(secs: i64) -> String {
     let day = secs.rem_euclid(86_400);
     format!("{:02}:{:02}", day / 3600, (day % 3600) / 60)
 }
@@ -859,5 +864,15 @@ mod tests {
         let capped = diff_rows(&changes[..1], 2);
         assert_eq!(capped.len(), 4);
         assert_eq!(capped[3], DiffRow::Note("5 more lines…".into()));
+    }
+
+    #[test]
+    fn clock_displays_local_minutes_and_wraps_utc_fallback() {
+        let ms = 1_735_705_800_000;
+        let stamp = clock_time(ms);
+        assert_eq!(stamp, clock_time(ms + 59_999));
+        assert_ne!(stamp, clock_time(ms + 60_000));
+        assert_eq!(utc_clock_time(86_399), "23:59");
+        assert_eq!(utc_clock_time(86_400), "00:00");
     }
 }

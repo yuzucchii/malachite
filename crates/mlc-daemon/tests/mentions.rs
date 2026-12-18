@@ -727,6 +727,49 @@ async fn parallel_hand_offs_of_one_message_reach_the_worker_once() {
     daemon.shutdown().await;
 }
 
+/// Deleting a message does not erase whom it reached: the Chordinator's turn
+/// still answering it can't hand it to a worker that already has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_message_is_not_handed_over_again() {
+    let env = TestEnv::new();
+    let (alice_b, coord) = (Recorder::new("alice"), Recorder::new("coord"));
+    let (daemon, c) = env.start(vec![alice_b.backend(), coord.backend()]).await;
+    let mut events = c.events();
+    with_coordinator(&c).await;
+    let cat = create_category(&c, &env).await;
+    let ch = chordinator(&agents(&c, cat.id).await);
+    let alice = spawn(&c, cat.id, spec("alice", "custom:alice")).await;
+    let g = general(&c, cat.id).await;
+
+    // alice gets the message through the mention, the Chordinator to coordinate.
+    coord.script(tool_call("c1", "memory_search", json!({ "queries": ["login"] })));
+    let gate = coord.hold_request(2);
+    let p = post(&c, g, "@chordinator @alice fix the login bug").await;
+    assert_eq!(p.mentions.len(), 2);
+    until("the memory search", || coord.requests().len() == 2).await;
+    wait_for(&mut events, "alice works", turn_end(alice.room)).await;
+    // The person deletes it while the Chordinator's turn still runs.
+    c.call_ok(Request::DeleteMessage { id: p.message.id }).await.unwrap();
+    let Response::ToolOutput(o) = c
+        .call(Request::InvokeTool {
+            agent: ch.id,
+            name: "assign_task".into(),
+            input: json!({ "agent": "@alice", "task": "Fix the login bug.", "memory": [] }),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("a tool output")
+    };
+    assert!(o.output.contains("already has this message"), "{o:#?}");
+    gate.notify_one();
+    wait_for(&mut events, "the Chordinator done", turn_end(ch.room)).await;
+    settle().await;
+    assert_eq!(alice_b.requests().len(), 1, "alice got it once");
+    assert!(history(&c, alice.room).await.iter().all(|m| m.author != Author::Agent(ch.id)), "no hand-off");
+    daemon.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_older_agent_called_chordinator_is_renamed_aside() {
     let env = TestEnv::new();

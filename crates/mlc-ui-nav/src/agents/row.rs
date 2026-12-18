@@ -1,0 +1,320 @@
+//! Agent identities stay compact. Only attention requests and the chosen inspector
+//! use extra height. GPUI's variable-height list creates the visible rows.
+use super::*;
+
+fn line() -> gpui::Div {
+    div().flex().items_center().min_w_0()
+}
+fn stack() -> gpui::Div {
+    div().flex().flex_col().min_w_0()
+}
+
+fn heading(title: &'static str, count: usize, first: bool, cx: &App) -> gpui::Div {
+    let t = cx.theme();
+    let c = &t.colors;
+    line()
+        .pt(px(if first { 0. } else { 18. }))
+        .pb(px(6.))
+        .px(px(2.))
+        .gap(px(8.))
+        .text_size(t.metrics.text_sm)
+        .text_color(c.text_muted)
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+        .child(
+            div()
+                .text_size(t.metrics.text_xs)
+                .text_color(c.text_faint)
+                .child(count.to_string()),
+        )
+}
+
+impl AgentsWidget {
+    pub(super) fn render_row(&self, ix: usize, focused: bool, cx: &Context<Self>) -> AnyElement {
+        let Some(row) = self.rows.get(ix) else {
+            return div().into_any_element();
+        };
+        let state = self.store.read(cx);
+        let Some(a) = state.agents.get(&row.id) else {
+            return div().into_any_element();
+        };
+        let c = &cx.theme().colors;
+        let selected = state.selected_room == Some(a.room);
+        let expanded = self.expanded == Some(a.id);
+        let heading_color = match row.activity {
+            AgentActivity::Waiting => c.warning,
+            AgentActivity::Error => c.danger,
+            AgentActivity::Busy => c.accent,
+            _ => c.text_muted,
+        };
+        let id = a.id;
+        let room = a.room;
+        let pending = row
+            .requests
+            .iter()
+            .filter_map(|id| state.permissions.get(id))
+            .map(|p| self.approval(p, cx));
+        let show_status = self.sort != AgentSort::Activity || matches!(row.activity, AgentActivity::Busy | AgentActivity::Error);
+        let state_text = if !row.requests.is_empty() {
+            "Needs approval".into()
+        } else {
+            agent_state_long(&a.state)
+        };
+        let hover = c.hover;
+        let list = self.list.clone();
+        let card = stack()
+            .id(SharedString::from(format!("agent-card-{id}")))
+            .debug_selector(|| format!("agent-card-{id}"))
+            .w_full()
+            .flex_none()
+            .rounded(cx.theme().metrics.radius)
+            .px(px(8.))
+            .py(px(10.))
+            .gap(px(10.))
+            .border_1()
+            .border_color(if focused && ix == self.cursor {
+                c.accent
+            } else {
+                gpui::transparent_black()
+            })
+            .when(selected || expanded, |d| d.bg(c.hover))
+            .when(!selected && !expanded, |d| d.hover(move |s| s.bg(hover)))
+            .on_drag(
+                mlc_ui_workspace::WidgetDrag::View {
+                    snapshot: mlc_ui_workspace::WidgetSnapshot::new("chat", json!({"room":room})),
+                    title: state.room_title(room).into(),
+                    row: None,
+                },
+                mlc_ui_workspace::WidgetDrag::preview,
+            )
+            .on_mouse_down(gpui::MouseButton::Right, move |ev, w, cx| {
+                mlc_ui_state::show_menu(mlc_ui_state::Surface::Agent(id), ev.position, w, cx)
+            })
+            .on_key_down(move |ev, w, cx| {
+                if context_key(ev) {
+                    let position = menu_anchor(list.bounds_for_item(ix), list.viewport_bounds());
+                    mlc_ui_state::show_menu(mlc_ui_state::Surface::Agent(id), position, w, cx);
+                }
+            })
+            .child(
+                line()
+                    .gap(px(3.))
+                    .child(self.identity(a, row.activity, &state_text, cx))
+                    .child(
+                        IconButton::new(
+                            SharedString::from(format!("agent-details-{id}")),
+                            if expanded { icons::CARET_UP } else { icons::CARET_DOWN },
+                        )
+                        .selected(expanded)
+                        .tooltip(if expanded {
+                            "Hide details".to_string()
+                        } else {
+                            format!("Model, usage and permissions · {}", keys::label("alt-d"))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_details(id, cx))),
+                    )
+                    // Stop stays one click away even without the app's context menu.
+                    .when(expanded && row.activity.is_live(), |d| {
+                        d.child(
+                            IconButton::new(SharedString::from(format!("agent-stop-{id}")), icons::STOP)
+                                .tooltip("Stop agent…")
+                                .on_click(move |_, _, cx| open_dialog(DialogRequest::StopAgent(id), cx)),
+                        )
+                    })
+                    .when(expanded && cx.has_global::<mlc_ui_state::ContextMenu>(), |d| {
+                        d.child(
+                            IconButton::new(SharedString::from(format!("agent-options-{id}")), icons::MORE)
+                                .tooltip("Agent actions")
+                                .on_click(move |ev, w, cx| {
+                                    mlc_ui_state::show_menu(mlc_ui_state::Surface::Agent(id), ev.position(), w, cx)
+                                }),
+                        )
+                    }),
+            )
+            .when(show_status, |d| {
+                d.child(
+                    line()
+                        .gap(px(7.))
+                        .ml(px(46.))
+                        .text_size(cx.theme().metrics.text_xs)
+                        .text_color(heading_color)
+                        .child(glyph(
+                            match row.activity {
+                                AgentActivity::Error => icons::WARNING,
+                                AgentActivity::Waiting => icons::SHIELD,
+                                _ => icons::PULSE,
+                            },
+                            14.,
+                        ))
+                        .child(div().min_w_0().child(state_text)),
+                )
+            })
+            .children(pending)
+            .when(expanded, |d| d.child(self.inspector(a, cx)));
+        stack()
+            .w_full()
+            .pb(px(4.))
+            .when_some(
+                row.section.filter(|_| self.sort == AgentSort::Activity),
+                |d, (title, count)| d.child(heading(title, count, ix == 0, cx).text_color(heading_color)),
+            )
+            .child(card)
+            .into_any_element()
+    }
+
+    fn identity(&self, a: &AgentInfo, activity: AgentActivity, status: &str, cx: &App) -> AnyElement {
+        let t = cx.theme();
+        let c = &t.colors;
+        let state = self.store.read(cx);
+        let selected = state.selected_room == Some(a.room);
+        let room = a.room;
+        let title = state.room_title(room);
+        let context = if self.last_project.is_none() {
+            format!(
+                "{}  /  {}",
+                state.category(a.category).map_or("Project", |p| p.name.as_str()),
+                title
+            )
+        } else {
+            title
+        };
+        let model = model_label(state, a).to_owned();
+        let store = self.store.clone();
+        let accent = c.accent;
+        line()
+            .id(SharedString::from(format!("agent-room-{}", a.id)))
+            .flex_1()
+            .gap(px(10.))
+            .role(gpui::Role::Button)
+            .aria_label(format!("Open {context} · {} · {status} · {model}", a.spec.name))
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |s| s.bg(accent.opacity(0.12)))
+            .cursor_pointer()
+            .rounded(px(8.))
+            .on_click(move |_, _, cx| open_room(&store, room, cx))
+            .tooltip(Tooltip::with_meta(
+                format!("{} · {context}", a.spec.name),
+                format!("{status} · {model}"),
+            ))
+            .child(Avatar::new(a.spec.name.clone()).size(px(36.)).status(Some(activity.dot())))
+            .child(
+                stack()
+                    .flex_1()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(t.metrics.text_base)
+                            .text_color(if selected { c.accent } else { c.text })
+                            .child(a.spec.name.clone()),
+                    )
+                    .child(
+                        line()
+                            .text_size(t.metrics.text_sm)
+                            .text_color(c.text_muted)
+                            .gap(px(6.))
+                            .when(room.thread.is_some(), |d| d.child(glyph(icons::POST, 14.)))
+                            .child(div().min_w_0().truncate().child(context)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn inspector(&self, a: &AgentInfo, cx: &App) -> AnyElement {
+        let t = cx.theme();
+        let c = &t.colors;
+        let store = self.store.read(cx);
+        // The account the agent runs on (UI preferences), else the provider's
+        // signed-in account from the daemon's auth status.
+        let label = store.account_for(a).map(|acc| acc.label.clone()).or_else(|| {
+            let status = store.auth_for(&a.spec.provider)?;
+            ModelAccount::from_auth(std::slice::from_ref(status)).into_iter().next().map(|acc| acc.label)
+        });
+        let provider = provider_label(&a.spec.provider);
+        let account = label.map(|label| format!("{provider} · {label}")).unwrap_or(provider);
+        let id = a.id;
+        let token = |icon: &'static str, value: u64, direction: &'static str| {
+            line()
+                .id(SharedString::from(format!("usage-{id}-{direction}")))
+                .gap(px(5.))
+                .tooltip(Tooltip::text(format!("{value} {direction} tokens")))
+                .child(glyph(icon, 14.))
+                .child(format_count(value))
+        };
+        let branch = a.branch.clone();
+        stack()
+            .gap(px(8.))
+            .p(px(11.))
+            .bg(c.background)
+            .rounded(px(11.))
+            .text_size(t.metrics.text_xs)
+            .text_color(c.text_muted)
+            .child(
+                line().gap(px(8.)).child(glyph(icons::USER, 16.)).child(
+                    div()
+                        .id(SharedString::from(format!("account-{id}")))
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .tooltip(Tooltip::text(account.clone()))
+                        .child(account),
+                ),
+            )
+            .child(
+                line()
+                    .gap(px(8.))
+                    .child(glyph(icons::ROBOT, 16.))
+                    .child(div().flex_1().min_w_0().truncate().child(model_label(store, a).to_owned()))
+                    .when_some(a.spec.reasoning_effort.clone(), |d, effort| d.child(effort)),
+            )
+            .when(!a.branch.is_empty(), |d| {
+                d.child(
+                    line()
+                        .gap(px(8.))
+                        .child(glyph(icons::BRANCH, 16.))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("branch-{id}")))
+                                .tooltip(Tooltip::text(branch.clone()))
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(t.fonts.mono.clone())
+                                .child(branch.clone()),
+                        )
+                        .child(
+                            IconButton::new(SharedString::from(format!("copy-branch-{id}")), icons::COPY)
+                                .tooltip("Copy branch")
+                                .on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(branch.clone()))),
+                        ),
+                )
+            })
+            .child(
+                line()
+                    .gap(px(8.))
+                    .child(glyph(icons::GAUGE, 16.))
+                    .child(div().flex_1().min_w_0().truncate().child("Tokens"))
+                    .child(token(icons::DOWN, a.input_tokens, "input"))
+                    .child(token(icons::UP, a.output_tokens, "output")),
+            )
+            .child(
+                line()
+                    .gap(px(8.))
+                    .pt(px(3.))
+                    .child(
+                        glyph(icons::SHIELD, 16.).text_color(if a.spec.permission_mode == PermissionMode::FullAuto {
+                            c.warning
+                        } else {
+                            c.text_muted
+                        }),
+                    )
+                    .map(|d| match &self.mode {
+                        Some((current, menu, _)) if *current == id => d.child(div().flex_1().min_w_0().child(menu.clone())),
+                        _ => d.child(permission_label(a.spec.permission_mode)),
+                    }),
+            )
+            .into_any_element()
+    }
+}

@@ -1,6 +1,7 @@
 //! [`StoreState`]: the gpui-free view-model and event reducer behind
 //! [`crate::AppStore`]. Everything here is plain data so it can be unit tested.
 
+use crate::prefs::UiPrefs;
 use crate::source::ConnectionState;
 use mlc_protocol::subzero::{
     BudgetUsage, DaemonInfo, EnforceAction, LifetimeKind, ProcInfo, ProcKey, ProcOwner, ProcState, SzEvent, UiBuild,
@@ -59,6 +60,8 @@ pub struct RoomHistory {
 enum PendingOp {
     Delta(PartDelta),
     Finished(MessageStatus),
+    /// `Event::MessageDeleted`: the in-flight snapshot may still contain it.
+    Removed,
 }
 
 impl RoomHistory {
@@ -125,6 +128,55 @@ pub enum Followup {
     RefetchSubzero,
 }
 
+/// Management requests a daemon may not implement yet (see [`StoreState::can`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ManageAction {
+    RenameThread,
+    DeleteThread,
+    DeleteMessage,
+    ClearRoom,
+    UpdateAgent,
+    RemoveAgent,
+    ForkRoom,
+    ListFiles,
+    ReadFile,
+    Outline,
+}
+
+impl ManageAction {
+    /// Every action. The ten requests came in one protocol change, so an mlcd
+    /// that lacks one lacks them all.
+    pub const ALL: [ManageAction; 10] = [
+        ManageAction::RenameThread,
+        ManageAction::DeleteThread,
+        ManageAction::DeleteMessage,
+        ManageAction::ClearRoom,
+        ManageAction::UpdateAgent,
+        ManageAction::RemoveAgent,
+        ManageAction::ForkRoom,
+        ManageAction::ListFiles,
+        ManageAction::ReadFile,
+        ManageAction::Outline,
+    ];
+
+    /// The action a request performs, if it is one of these.
+    pub fn of(request: &Request) -> Option<ManageAction> {
+        Some(match request {
+            Request::RenameThread { .. } => ManageAction::RenameThread,
+            Request::DeleteThread { .. } => ManageAction::DeleteThread,
+            Request::DeleteMessage { .. } => ManageAction::DeleteMessage,
+            Request::ClearRoom { .. } => ManageAction::ClearRoom,
+            Request::UpdateAgent { .. } => ManageAction::UpdateAgent,
+            Request::RemoveAgent { .. } => ManageAction::RemoveAgent,
+            Request::ForkRoom { .. } => ManageAction::ForkRoom,
+            Request::ListFiles { .. } => ManageAction::ListFiles,
+            Request::ReadFile { .. } => ManageAction::ReadFile,
+            Request::Outline { .. } => ManageAction::Outline,
+            _ => return None,
+        })
+    }
+}
+
 /// Plain view-model state. All mutation goes through methods so the reducer
 /// logic is testable without gpui.
 #[derive(Clone, Debug, Default)]
@@ -169,6 +221,20 @@ pub struct StoreState {
     /// the sub-zero slice ([`SubzeroState::revision`]) do not
     /// bump it, so the sidebar & co. skip streaming deltas.
     pub meta_revision: u64,
+    /// UI preferences (change them through the `AppStore` setters); part of
+    /// the navigation metadata.
+    pub prefs: UiPrefs,
+    /// Requests the source answered as not implemented (see [`Self::can`]).
+    unsupported: HashSet<ManageAction>,
+    /// Bumped on every transition into `Connected`: a capability probe answer
+    /// from an older connection is ignored.
+    connection_epoch: u64,
+    /// Index of each category in `categories`.
+    category_slots: HashMap<CategoryId, usize>,
+    /// Category and index in `channels[category]` of each channel.
+    channel_slots: HashMap<ChannelId, (CategoryId, usize)>,
+    /// Names of removed agents, so their messages keep an author name.
+    former_authors: HashMap<AgentId, (CategoryId, String)>,
 }
 
 impl StoreState {
@@ -200,36 +266,104 @@ impl StoreState {
             self.connection = state;
             self.touch_meta();
         }
+        if became {
+            // The daemon may have been upgraded meanwhile: ask again.
+            self.unsupported.clear();
+            self.connection_epoch = self.connection_epoch.wrapping_add(1);
+        }
         became
     }
+
+    // ───────────────────────────── capabilities ─────────────────────────────
+
+    /// Whether the source implements `action`. True until the store's probe on
+    /// connect finds an mlcd older than the management requests (then all of
+    /// them turn false), or until a request of that kind is answered "not
+    /// available yet" / "unsupported request". Reset on reconnect. Menus use it
+    /// to disable the entry.
+    pub fn can(&self, action: ManageAction) -> bool { !self.unsupported.contains(&action) }
+
+    /// Record that the source does not implement `action`. Returns whether that is news.
+    pub(crate) fn mark_unsupported(&mut self, action: ManageAction) -> bool {
+        let new = self.unsupported.insert(action);
+        if new {
+            self.touch_meta();
+        }
+        new
+    }
+
+    /// Record that the source implements none of the [`ManageAction`]s, with
+    /// one revision bump. Returns whether that is news.
+    pub(crate) fn mark_all_unsupported(&mut self) -> bool {
+        let before = self.unsupported.len();
+        self.unsupported.extend(ManageAction::ALL);
+        let new = self.unsupported.len() != before;
+        if new {
+            self.touch_meta();
+        }
+        new
+    }
+
+    /// Which connection this is: changes on every transition into `Connected`.
+    pub(crate) fn connection_epoch(&self) -> u64 { self.connection_epoch }
+
+    // ───────────────────────────── preferences ─────────────────────────────
+
+    /// Change the UI preferences; bumps the metadata revision when they changed.
+    pub fn update_prefs(&mut self, f: impl FnOnce(&mut UiPrefs)) -> bool {
+        let before = self.prefs.clone();
+        f(&mut self.prefs);
+        let changed = self.prefs != before;
+        if changed {
+            self.touch_meta();
+        }
+        changed
+    }
+
+    /// Forget the per-agent preferences of a removed agent.
+    pub(crate) fn prefs_forget_agent(&mut self, id: AgentId) -> bool { self.update_prefs(|p| p.forget_agent(id)) }
+
+    /// The account `agent` runs on (see [`UiPrefs::account_for`]).
+    pub fn account_for(&self, agent: &AgentInfo) -> Option<&crate::prefs::ModelAccount> { self.prefs.account_for(agent) }
 
     // ───────────────────────────── bulk loads ─────────────────────────────
 
     pub fn set_categories(&mut self, mut cats: Vec<Category>) {
         cats.sort_by_key(|c| (c.position, c.created_ms));
-        let ids: Vec<CategoryId> = cats.iter().map(|c| c.id).collect();
-        self.categories = cats;
+        let previous = std::mem::replace(&mut self.categories, cats);
+        self.index_categories();
         // Drop data of categories that no longer exist.
-        let gone: Vec<CategoryId> = self.channels.keys().filter(|c| !ids.contains(c)).copied().collect();
+        let gone: HashSet<CategoryId> =
+            previous.iter().map(|c| c.id).chain(self.channels.keys().copied()).filter(|id| !self.category_slots.contains_key(id)).collect();
         for id in gone {
             self.remove_category_data(id);
         }
-        if self.selected_category.is_none_or(|c| !ids.contains(&c)) {
-            self.selected_category = ids.first().copied();
+        if self.selected_category.is_none_or(|c| !self.category_slots.contains_key(&c)) {
+            self.selected_category = self.categories.first().map(|c| c.id);
         }
         self.touch_meta();
     }
 
+    /// Replace the channels of `category`. A channel listed here that another
+    /// category still holds moved: it is unlinked there, its rooms are kept.
     pub fn set_channels(&mut self, category: CategoryId, mut chans: Vec<Channel>) {
         sort_channels(&mut chans);
-        let keep: Vec<ChannelId> = chans.iter().map(|c| c.id).collect();
-        if let Some(old) = self.channels.get(&category) {
-            let removed: Vec<ChannelId> = old.iter().map(|c| c.id).filter(|id| !keep.contains(id)).collect();
-            for id in removed {
-                self.remove_channel_data(id);
+        let mut keep = HashSet::with_capacity(chans.len());
+        chans.retain(|ch| ch.category == category && keep.insert(ch.id));
+        if let Some(old) = self.channels.remove(&category) {
+            for ch in old {
+                self.channel_slots.remove(&ch.id);
+                if !keep.contains(&ch.id) {
+                    self.drop_channel_rooms(ch.id);
+                }
             }
         }
+        for ch in &chans {
+            // A destination snapshot can precede the source snapshot of a move.
+            self.detach_channel(ch.id, Some(category));
+        }
         self.channels.insert(category, chans);
+        self.index_channels(category);
         self.touch_meta();
     }
 
@@ -295,9 +429,55 @@ impl StoreState {
 
     // ───────────────────────────── upserts ─────────────────────────────
 
+    fn index_categories(&mut self) {
+        self.category_slots.clear();
+        self.category_slots.extend(self.categories.iter().enumerate().map(|(i, c)| (c.id, i)));
+    }
+
+    fn index_channels(&mut self, category: CategoryId) {
+        let Some(list) = self.channels.get(&category) else { return };
+        for (i, ch) in list.iter().enumerate() {
+            self.channel_slots.insert(ch.id, (category, i));
+        }
+    }
+
+    /// The (category, index) of a channel, verified against the lists (they
+    /// are public fields, so a slot is trusted only when it still matches).
+    fn channel_slot(&self, id: ChannelId) -> Option<(CategoryId, usize)> {
+        if let Some(&(category, i)) = self.channel_slots.get(&id)
+            && self.channels.get(&category).and_then(|l| l.get(i)).is_some_and(|c| c.id == id)
+        {
+            return Some((category, i));
+        }
+        self.channels.iter().find_map(|(category, list)| list.iter().position(|c| c.id == id).map(|i| (*category, i)))
+    }
+
+    /// Unlink a channel from its category's ordered list without dropping its
+    /// rooms (a move). The selection follows the room to `destination`.
+    fn detach_channel(&mut self, id: ChannelId, destination: Option<CategoryId>) {
+        let slot = self.channel_slot(id);
+        self.channel_slots.remove(&id);
+        let Some((category, i)) = slot else { return };
+        if destination.is_some() && self.selected_room.is_some_and(|room| room.channel == id) {
+            self.selected_category = destination;
+        }
+        if let Some(list) = self.channels.get_mut(&category) {
+            list.remove(i);
+            self.index_channels(category);
+        }
+    }
+
+    /// Index of a category in `categories`, verified like [`Self::channel_slot`].
+    fn category_slot(&self, id: CategoryId) -> Option<usize> {
+        match self.category_slots.get(&id) {
+            Some(&i) if self.categories.get(i).is_some_and(|c| c.id == id) => Some(i),
+            _ => self.categories.iter().position(|c| c.id == id),
+        }
+    }
+
     pub fn upsert_category(&mut self, cat: Category) {
-        match self.categories.iter_mut().find(|c| c.id == cat.id) {
-            Some(c) => *c = cat,
+        match self.category_slot(cat.id) {
+            Some(i) => self.categories[i] = cat,
             None => {
                 if self.selected_category.is_none() {
                     self.selected_category = Some(cat.id);
@@ -307,22 +487,29 @@ impl StoreState {
             }
         }
         self.categories.sort_by_key(|c| (c.position, c.created_ms));
+        self.index_categories();
         self.touch_meta();
     }
 
+    /// Insert or replace a channel; a channel whose category changed moves
+    /// (its rooms, history and selection are kept).
     pub fn upsert_channel(&mut self, ch: Channel) {
-        // A channel may move categories in theory; remove it everywhere first.
-        for (cat, list) in self.channels.iter_mut() {
-            if *cat != ch.category {
-                list.retain(|c| c.id != ch.id);
+        let category = ch.category;
+        let slot = match self.channel_slot(ch.id) {
+            Some((old, i)) if old == category => Some(i),
+            Some(_) => {
+                self.detach_channel(ch.id, Some(category));
+                None
             }
-        }
-        let list = self.channels.entry(ch.category).or_default();
-        match list.iter_mut().find(|c| c.id == ch.id) {
-            Some(c) => *c = ch,
+            None => None,
+        };
+        let list = self.channels.entry(category).or_default();
+        match slot {
+            Some(i) => list[i] = ch,
             None => list.push(ch),
         }
         sort_channels(list);
+        self.index_channels(category);
         self.touch_meta();
     }
 
@@ -427,34 +614,144 @@ impl StoreState {
     // ───────────────────────────── removals ─────────────────────────────
 
     fn remove_category_data(&mut self, id: CategoryId) {
+        self.former_authors.retain(|_, (category, _)| *category != id);
         if let Some(chans) = self.channels.remove(&id) {
             for c in chans {
-                self.remove_channel_data(c.id);
+                self.channel_slots.remove(&c.id);
+                self.drop_channel_rooms(c.id);
             }
         }
-        self.categories.retain(|c| c.id != id);
+        if let Some(i) = self.category_slot(id) {
+            self.categories.remove(i);
+            self.index_categories();
+        }
         self.agents.retain(|_, a| a.category != id);
         self.permissions.retain(|_, p| p.category != id);
         self.commits.remove(&id);
         self.merges.remove(&id);
         self.index_stats.remove(&id);
-        self.rooms.retain(|_, h| h.messages.first().is_none_or(|m| m.category != id));
+        // Rooms of channels that moved to another category stay.
+        let channel_slots = &self.channel_slots;
+        self.rooms.retain(|room, h| channel_slots.contains_key(&room.channel) || h.messages.first().is_none_or(|m| m.category != id));
         if self.selected_category == Some(id) {
             self.selected_category = self.categories.first().map(|c| c.id);
         }
     }
 
     fn remove_channel_data(&mut self, id: ChannelId) {
-        for list in self.channels.values_mut() {
-            list.retain(|c| c.id != id);
-        }
+        self.detach_channel(id, None);
+        self.drop_channel_rooms(id);
+    }
+
+    /// Everything of a channel but its entry in the channel lists.
+    fn drop_channel_rooms(&mut self, id: ChannelId) {
         self.threads.remove(&id);
         self.rooms.retain(|r, _| r.channel != id);
         self.room_meta.retain(|r, _| r.channel != id);
         self.unread.retain(|r, _| r.channel != id);
-        self.agents.retain(|_, a| a.room.channel != id);
+        self.drop_agents_where(|a| a.room.channel == id);
         if self.selected_room.is_some_and(|r| r.channel == id) {
             self.selected_room = None;
+        }
+    }
+
+    /// Drop the agents matching `gone` (their room went away with them) and
+    /// their pending permissions. Returns whether any was dropped.
+    fn drop_agents_where(&mut self, gone: impl Fn(&AgentInfo) -> bool) -> bool {
+        let ids: Vec<AgentId> = self.agents.values().filter(|a| gone(a)).map(|a| a.id).collect();
+        for id in &ids {
+            self.agents.remove(id);
+        }
+        if !ids.is_empty() {
+            self.permissions.retain(|_, p| !ids.contains(&p.agent));
+        }
+        !ids.is_empty()
+    }
+
+    /// Every message of `room` is gone (`Event::RoomCleared`): its history
+    /// becomes an empty loaded page (an in-flight first page or older page is
+    /// dropped when it lands), the unread count and the preview go; the last
+    /// activity time stays.
+    pub(crate) fn clear_room(&mut self, room: Room) {
+        let mut meta = self.unread.remove(&room).is_some();
+        if let Some(m) = self.room_meta.get_mut(&room) {
+            meta |= m.preview.take().is_some();
+        }
+        if let Some(h) = self.rooms.get_mut(&room) {
+            *h = RoomHistory { load: LoadState::Loaded, ..Default::default() };
+            self.touch_room(room);
+        }
+        if meta {
+            self.touch_meta();
+        }
+    }
+
+    /// A forum post is gone (`Event::ThreadDeleted`): its entry, history,
+    /// metadata, unread count and agents are dropped and it is deselected.
+    /// Returns whether it was the selected room.
+    pub(crate) fn remove_post(&mut self, room: Room) -> bool {
+        let Some(thread) = room.thread else { return false };
+        let mut changed = false;
+        if let Some(list) = self.threads.get_mut(&room.channel) {
+            let n = list.len();
+            list.retain(|t| t.id != thread);
+            changed |= list.len() != n;
+        }
+        changed |= self.rooms.remove(&room).is_some();
+        changed |= self.room_meta.remove(&room).is_some();
+        changed |= self.unread.remove(&room).is_some();
+        changed |= self.drop_agents_where(|a| a.room == room);
+        let selected = self.selected_room == Some(room);
+        if selected {
+            self.selected_room = None;
+            changed = true;
+        }
+        if changed {
+            self.touch_meta();
+        }
+        selected
+    }
+
+    /// One message is gone (`Event::MessageDeleted`). It also leaves the
+    /// unread count when it was one of the unread replies, and the preview
+    /// is recomputed when the loaded history held it (an evicted room keeps
+    /// its preview until the room is loaded again).
+    pub(crate) fn remove_message(&mut self, room: Room, id: MessageId) {
+        let Some(h) = self.rooms.get_mut(&room) else { return };
+        let mut meta = false;
+        if let Some(count) = self.unread.get_mut(&room)
+            && h.messages.iter().rev().filter(|m| m.author != Author::Human).take(*count as usize).any(|m| m.id == id)
+        {
+            *count -= 1;
+            if *count == 0 {
+                self.unread.remove(&room);
+            }
+            meta = true;
+        }
+        let n = h.messages.len();
+        h.messages.retain(|m| m.id != id);
+        let held = h.messages.len() != n;
+        let mut changed = held | h.stale.remove(&id);
+        let pending = h.pending.len();
+        h.pending.retain(|(mid, _)| *mid != id);
+        changed |= h.pending.len() != pending;
+        if h.load == LoadState::Loading && h.pending.len() < MAX_PENDING_PER_ROOM {
+            // The page in flight may still contain it.
+            h.pending.push((id, PendingOp::Removed));
+        }
+        if held {
+            let preview = h.messages.iter().rev().find_map(preview_of);
+            let m = self.room_meta.entry(room).or_default();
+            if m.preview != preview {
+                m.preview = preview;
+                meta = true;
+            }
+        }
+        if changed {
+            self.touch_room(room);
+        }
+        if meta {
+            self.touch_meta();
         }
     }
 
@@ -657,9 +954,12 @@ impl StoreState {
                 self.touch_meta();
             }
             Event::ChannelUpserted(c) => self.upsert_channel(c.clone()),
-            Event::ChannelDeleted { id, .. } => {
-                self.remove_channel_data(*id);
-                self.touch_meta();
+            Event::ChannelDeleted { id, category } => {
+                // A late deletion from a previous owner must not remove a moved channel.
+                if self.channel_slot(*id).is_none_or(|(owner, _)| owner == *category) {
+                    self.remove_channel_data(*id);
+                    self.touch_meta();
+                }
             }
             Event::ThreadUpserted(t) => self.upsert_thread(t.clone()),
             Event::MessageCreated(m) => {
@@ -701,7 +1001,17 @@ impl StoreState {
             }
             Event::AgentUpserted(a) => self.upsert_agent(a.clone()),
             Event::AgentRemoved { id, .. } => {
-                if self.agents.remove(id).is_some() {
+                let mut changed = false;
+                if let Some(a) = self.agents.remove(id) {
+                    // Its messages stay: keep a name for them.
+                    self.former_authors.insert(*id, (a.category, a.spec.name));
+                    changed = true;
+                }
+                let n = self.permissions.len();
+                self.permissions.retain(|_, p| p.agent != *id);
+                changed |= self.permissions.len() != n;
+                changed |= self.prefs_forget_agent(*id);
+                if changed {
                     self.touch_meta();
                 }
             }
@@ -755,6 +1065,12 @@ impl StoreState {
                 self.upsert_merge(*category, merge.clone())
             }
             Event::MergeFinished { category, merge, .. } => self.remove_merge(*category, merge),
+            // ── room management ──
+            Event::ThreadDeleted { id, forum, .. } => {
+                self.remove_post(Room::thread(*forum, *id));
+            }
+            Event::MessageDeleted { id, room, .. } => self.remove_message(*room, *id),
+            Event::RoomCleared { room, .. } => self.clear_room(*room),
         }
         Followup::None
     }
@@ -832,11 +1148,14 @@ impl StoreState {
 
     // ───────────────────────────── queries ─────────────────────────────
 
-    pub fn category(&self, id: CategoryId) -> Option<&Category> { self.categories.iter().find(|c| c.id == id) }
+    pub fn category(&self, id: CategoryId) -> Option<&Category> { self.categories.get(self.category_slot(id)?) }
 
     pub fn channels_of(&self, category: CategoryId) -> &[Channel] { self.channels.get(&category).map(Vec::as_slice).unwrap_or(&[]) }
 
-    pub fn channel(&self, id: ChannelId) -> Option<&Channel> { self.channels.values().flatten().find(|c| c.id == id) }
+    pub fn channel(&self, id: ChannelId) -> Option<&Channel> {
+        let (category, i) = self.channel_slot(id)?;
+        self.channels.get(&category)?.get(i)
+    }
 
     pub fn threads_of(&self, forum: ChannelId) -> &[ForumThread] { self.threads.get(&forum).map(Vec::as_slice).unwrap_or(&[]) }
 
@@ -848,7 +1167,7 @@ impl StoreState {
 
     pub fn message(&self, room: Room, id: MessageId) -> Option<&Message> { self.messages(room).iter().rev().find(|m| m.id == id) }
 
-    pub fn category_of_room(&self, room: Room) -> Option<CategoryId> { self.channel(room.channel).map(|c| c.category) }
+    pub fn category_of_room(&self, room: Room) -> Option<CategoryId> { self.channel_slot(room.channel).map(|(category, _)| category) }
 
     /// Short text of the newest message of `room` (kept while its history is evicted).
     pub fn room_preview(&self, room: Room) -> Option<&str> { self.room_meta.get(&room)?.preview.as_deref() }
@@ -904,12 +1223,20 @@ impl StoreState {
         }
     }
 
-    /// Display name for a message author.
+    /// The name of a removed agent (its messages stay), if it was seen.
+    pub fn former_author(&self, id: AgentId) -> Option<&str> { self.former_authors.get(&id).map(|(_, name)| name.as_str()) }
+
+    /// Display name for a message author (removed agents keep their name).
     pub fn author_name(&self, author: Author) -> String {
         match author {
             Author::Human => "You".into(),
             Author::System => "System".into(),
-            Author::Agent(id) => self.agents.get(&id).map(|a| a.spec.name.clone()).unwrap_or_else(|| "agent".into()),
+            Author::Agent(id) => self
+                .agents
+                .get(&id)
+                .map(|a| a.spec.name.clone())
+                .or_else(|| self.former_authors.get(&id).map(|(_, name)| name.clone()))
+                .unwrap_or_else(|| "agent".into()),
         }
     }
 
@@ -965,6 +1292,7 @@ impl RoomHistory {
             match op {
                 PendingOp::Delta(d) => e.0.push(d),
                 PendingOp::Finished(st) => e.1 = Some(st),
+                PendingOp::Removed => self.messages.retain(|m| m.id != id),
             }
         }
         let mut refetch = Vec::new();
@@ -1391,4 +1719,109 @@ fn owner_rank(o: &ProcOwner) -> u8 {
 
 fn sort_builds(list: &mut [UiBuild]) {
     list.sort_by(|a, b| b.created_ms.cmp(&a.created_ms).then(b.id.cmp(&a.id)));
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+
+    fn project(position: u32) -> Category {
+        Category { id: CategoryId::new(), name: format!("Project {position}"), root: Default::default(), position, created_ms: 1 }
+    }
+
+    fn channel(category: CategoryId, position: u32) -> Channel {
+        Channel { id: ChannelId::new(), category, name: format!("channel-{position}"), kind: ChannelKind::Text, topic: None, position, created_ms: 1 }
+    }
+
+    fn check_indices(s: &StoreState) {
+        assert_eq!(s.category_slots.len(), s.categories.len());
+        assert_eq!(s.channel_slots.len(), s.channels.values().map(Vec::len).sum::<usize>());
+        for category in &s.categories {
+            assert_eq!(s.category_slots.get(&category.id).map(|&i| &s.categories[i]), Some(category));
+            assert_eq!(s.category(category.id), Some(category));
+            for ch in s.channels_of(category.id) {
+                assert_eq!(s.channel_slots.get(&ch.id).map(|&(c, _)| c), Some(category.id));
+                assert_eq!(s.channel(ch.id), Some(ch));
+                assert_eq!(s.category_of_room(Room::channel(ch.id)), Some(category.id));
+            }
+        }
+    }
+
+    #[test]
+    fn events_reindex_sorted_lists_and_preserve_a_moved_room() {
+        let mut state = StoreState::new();
+        let mut a = project(0);
+        let b = project(1);
+        state.set_categories(vec![a.clone(), b.clone()]);
+        let mut moved = channel(a.id, 2);
+        let sibling = channel(a.id, 1);
+        state.set_channels(a.id, vec![moved.clone(), sibling.clone()]);
+        a.position = 3;
+        state.apply(&Event::CategoryUpserted(a.clone()));
+        moved.position = 0;
+        state.apply(&Event::ChannelUpserted(moved.clone()));
+        assert_eq!(state.channels_of(a.id)[0], moved);
+        check_indices(&state);
+
+        let room = Room::channel(moved.id);
+        state.select_room(Some(room));
+        state.begin_history_load(room);
+        moved.category = b.id;
+        state.apply(&Event::ChannelUpserted(moved.clone()));
+        state.apply(&Event::ChannelDeleted { id: moved.id, category: a.id });
+        state.apply(&Event::CategoryDeleted { id: a.id });
+        assert!(state.channel(sibling.id).is_none());
+        assert!(state.category(a.id).is_none());
+        assert_eq!(state.selected_category, Some(b.id));
+        assert!(state.history(room).is_some());
+        check_indices(&state);
+        state.apply(&Event::ChannelDeleted { id: moved.id, category: b.id });
+        assert!(state.channel(moved.id).is_none());
+        assert!(state.history(room).is_none());
+        assert!(state.selected_room.is_none());
+        check_indices(&state);
+    }
+
+    #[test]
+    fn refresh_replaces_moved_channels_and_purges_missing_projects_at_scale() {
+        let mut state = StoreState::new();
+        let projects: Vec<_> = (0..300).map(project).collect();
+        state.set_categories(projects.clone());
+        for cat in &projects {
+            state.set_channels(cat.id, (0..6).rev().map(|pos| channel(cat.id, pos)).collect());
+        }
+        check_indices(&state);
+        let source = projects[0].id;
+        let destination = projects[299].id;
+        let mut moved = state.channels_of(source)[2].clone();
+        let removed = state.channels_of(destination)[1].id;
+        moved.category = destination;
+        state.set_channels(destination, vec![moved.clone(), channel(destination, 0)]);
+        assert_eq!(state.channels_of(source).len(), 5);
+        assert!(state.channel(removed).is_none());
+        check_indices(&state);
+        state.set_categories(vec![projects[299].clone()]);
+        assert!(state.category(source).is_none());
+        assert_eq!(state.channel(moved.id), Some(&moved));
+        assert_eq!(state.channel_slots.len(), 2);
+        check_indices(&state);
+    }
+
+    #[test]
+    fn lookups_survive_direct_edits_of_the_public_lists() {
+        let mut state = StoreState::new();
+        let a = project(0);
+        state.set_categories(vec![a.clone()]);
+        let x = channel(a.id, 0);
+        state.set_channels(a.id, vec![x.clone()]);
+        // The lists are public: a slot that no longer matches is not trusted.
+        let b = project(1);
+        state.categories.insert(0, b.clone());
+        let y = channel(b.id, 0);
+        state.channels.entry(a.id).or_default().insert(0, y.clone());
+        assert_eq!(state.category(a.id), Some(&a));
+        assert_eq!(state.category(b.id), Some(&b));
+        assert_eq!(state.channel(x.id), Some(&x));
+        assert_eq!(state.channel(y.id), Some(&y));
+    }
 }

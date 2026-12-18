@@ -8,12 +8,16 @@
 //! * Buttons: [`Button`], [`IconButton`].
 //! * Display: [`Chip`], [`Badge`], [`Avatar`], [`StatusDot`], [`Kbd`], [`Divider`],
 //!   [`Spinner`], [`HighlightedLabel`], [`SectionHeader`], [`Label`].
-//! * Structure: [`Collapsible`], [`Tabs`], [`CodeBlock`] (with [`highlight`]ing), [`CopyButton`], [`Modal`], [`Menu`],
-//!   [`Tooltip`], [`Field`], [`Checkbox`], [`Switch`], [`ListRow`], [`Select`].
-//! * Markdown: [`MarkdownDoc`] (pure model) + [`Markdown`] element.
+//! * Structure: [`Collapsible`], [`Tabs`], [`CodeBlock`] (with [`highlight`]ing, also in
+//!   line-number mode), [`CopyButton`], [`Modal`], [`Menu`], [`Tooltip`], [`Field`],
+//!   [`Checkbox`], [`Switch`], [`ListRow`], [`Select`], [`ListScrollbar`].
+//! * Panels: [`panel`] helpers (body, context header, search field) shared by tool panes.
+//! * Markdown: [`MarkdownDoc`] (pure model, code highlighted once at parse) + [`Markdown`] element.
 //! * Fuzzy: [`fuzzy_match`], [`fuzzy_filter`].
 //!
-//! Icons are unicode glyphs (see [`icons`]).
+//! Icons use embedded Phosphor Regular, from `mlc_ui_theme::icons` (re-exported as
+//! [`icons`]). They render only where the font is loaded (`mlc_ui_theme::init`) and the
+//! render root carries the Phosphor fallback (`Theme::ui_font()`).
 
 pub mod buffer;
 pub mod button;
@@ -28,76 +32,32 @@ pub mod input;
 pub mod markdown;
 pub mod markdown_view;
 pub mod modal;
+pub mod panel;
+mod scrollbar;
 pub mod tabs;
 pub mod tooltip;
 
 pub use buffer::TextBuffer;
 pub use button::{Button, ButtonSize, ButtonVariant, IconButton};
 pub use code_block::{CODE_COPY_SELECTOR, CodeBlock, DiffLineKind, diff_line_kind};
-pub use copy_button::CopyButton;
-pub use highlight::{SyntaxSpan, SyntaxToken, highlight};
 pub use collapsible::Collapsible;
+pub use copy_button::CopyButton;
 pub use display::{
-    Avatar, Badge, Chip, Divider, DotStatus, HighlightedLabel, Kbd, Label, LabelColor,
-    SectionHeader, Spinner, StatusDot, highlight_ranges, initials,
+    Avatar, Badge, Chip, Divider, DotStatus, HighlightedLabel, Kbd, Label, LabelColor, SectionHeader, Spinner, StatusDot,
+    highlight_ranges, initials,
 };
 pub use form::{Checkbox, Field, ListRow, Select, SelectEvent, SelectOption, Switch};
 pub use fuzzy::{FuzzyMatch, fuzzy_filter, fuzzy_filter_strs, fuzzy_match};
+pub use highlight::{SyntaxSpan, SyntaxToken, fence_language, highlight};
 pub use input::{InputEvent, TEXT_AREA_CONTEXT, TEXT_INPUT_CONTEXT, TextArea, TextInput};
 pub use markdown::{Block, CodeHighlight, InlineStyle, ListItem, MarkdownDoc, RichText, Span, code_highlights, parse_markdown};
 pub use markdown_view::Markdown;
 pub use modal::{Cancel, Confirm, MODAL_CONTEXT, Menu, Modal};
+pub use scrollbar::ListScrollbar;
 pub use tabs::{TabItem, Tabs, TabsVariant};
 pub use tooltip::Tooltip;
 
-/// Unicode glyphs used as icons across the app.
-pub mod icons {
-    pub const PLUS: &str = "+";
-    pub const CLOSE: &str = "✕";
-    pub const CHECK: &str = "✓";
-    pub const CHEVRON_DOWN: &str = "▾";
-    pub const CHEVRON_RIGHT: &str = "▸";
-    pub const CARET_DOWN: &str = "▼";
-    pub const CARET_RIGHT: &str = "▶";
-    pub const HASH: &str = "#";
-    pub const FORUM: &str = "▤";
-    pub const THREAD: &str = "↳";
-    pub const AGENT: &str = "✦";
-    pub const USER: &str = "●";
-    pub const GEAR: &str = "⚙";
-    pub const SEARCH: &str = "⌕";
-    pub const COPY: &str = "⧉";
-    pub const SEND: &str = "↑";
-    pub const STOP: &str = "■";
-    pub const PLAY: &str = "▶";
-    pub const REFRESH: &str = "⟳";
-    pub const TOOL: &str = "⚒";
-    pub const COMMIT: &str = "◉";
-    pub const BRANCH: &str = "⑂";
-    pub const DIFF: &str = "±";
-    pub const LOCK: &str = "🔒";
-    pub const WARNING: &str = "⚠";
-    pub const ERROR: &str = "⨯";
-    pub const INFO: &str = "ⓘ";
-    pub const MORE: &str = "⋯";
-    pub const FOLDER: &str = "▣";
-    pub const FILE: &str = "▢";
-    pub const SYMBOL: &str = "ƒ";
-    pub const SPARK: &str = "✧";
-    pub const BRAIN: &str = "◌";
-    pub const CONTEXT: &str = "⤓";
-    pub const EXTERNAL: &str = "↗";
-    pub const SPLIT_H: &str = "⬌";
-    pub const SPLIT_V: &str = "⬍";
-    pub const IMAGE: &str = "▧";
-    pub const DOCUMENT: &str = "▤";
-    pub const ARCHIVE: &str = "▦";
-    pub const AUDIO: &str = "♪";
-    pub const VIDEO: &str = "▶";
-    pub const CODE: &str = "‹›";
-    pub const PROGRAM: &str = "⚙";
-    pub const DOWNLOAD: &str = "⤓";
-}
+pub use mlc_ui_theme::icons;
 
 /// Register key bindings for [`TextInput`]/[`TextArea`] and [`Modal`]
 /// (escape → [`Cancel`], cmd-enter → [`Confirm`]). Installs the dark theme
@@ -111,5 +71,7 @@ pub fn init(cx: &mut gpui::App) {
     cx.bind_keys([
         gpui::KeyBinding::new("escape", Cancel, Some(MODAL_CONTEXT)),
         gpui::KeyBinding::new(confirm, Confirm, Some(MODAL_CONTEXT)),
+        // Give the modal shortcut precedence over the editor's multiline newline command.
+        gpui::KeyBinding::new(confirm, Confirm, Some("MlcModal > MlcTextArea")),
     ]);
 }

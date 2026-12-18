@@ -3,9 +3,10 @@
 //! for `--mock`).
 //!
 //! ```text
-//! malachite-ui [--mock] [--socket PATH] [--no-autostart]
+//! malachite-ui [--mock [--empty]] [--socket PATH] [--no-autostart]
 //! ```
-//! `--mock` (or `MLC_UI_MOCK=1`) runs on in-memory demo data; otherwise the app
+//! `--mock` (or `MLC_UI_MOCK=1`) runs on in-memory showcase data (`--empty`:
+//! no projects at all); otherwise the app
 //! talks to `mlcd` over its Unix socket (`MLC_SOCKET` / `--socket`), starting
 //! the daemon if nothing is listening.
 
@@ -13,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{App, TaskExt as _};
-use mlc_ui_state::{DaemonOptions, DaemonSource, DataSource, MockSource};
+use mlc_ui_state::{DaemonOptions, DaemonSource, DataSource};
 
 pub const USAGE: &str = "\
 malachite — multi-agent coding harness (desktop client)
@@ -25,6 +26,7 @@ USAGE:
 OPTIONS:
     --mock            Use in-memory demo data instead of the daemon (also MLC_UI_MOCK=1).
                       `malachite --mock` runs the UI directly, without sub-zero (development).
+    --empty           With --mock: start without demo projects
     --socket <PATH>   Daemon socket (default: $MLC_SOCKET or <data dir>/mlcd.sock)
     --no-autostart    Do not start mlcd when it is not running
     -h, --help        Print this help
@@ -34,6 +36,8 @@ OPTIONS:
 #[derive(Debug, Default, PartialEq)]
 pub struct Args {
     pub mock: bool,
+    /// With `mock`: start on an empty mock (no projects).
+    pub empty: bool,
     pub socket: Option<PathBuf>,
     pub no_autostart: bool,
 }
@@ -52,6 +56,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>, env_mock: Option<&str>
     while let Some(a) = it.next() {
         match a.as_str() {
             "--mock" => out.mock = true,
+            "--empty" => out.empty = true,
             "--no-autostart" => out.no_autostart = true,
             "--socket" => out.socket = Some(it.next().ok_or("--socket needs a path")?.into()),
             s if s.starts_with("--socket=") => out.socket = Some(s["--socket=".len()..].into()),
@@ -65,8 +70,12 @@ pub fn parse_args(args: impl IntoIterator<Item = String>, env_mock: Option<&str>
 
 fn make_source(args: &Args) -> Arc<dyn DataSource> {
     if args.mock {
-        tracing::info!("using mock data");
-        return Arc::new(MockSource::new());
+        tracing::info!("using mock data{}", if args.empty { " (empty)" } else { "" });
+        return Arc::new(mlc_ui_app::mock_source(args.empty));
+    }
+    if args.empty {
+        // Forwarded untouched by the launcher; only meaningful with --mock.
+        tracing::warn!("--empty is ignored without --mock");
     }
     let mut opts = DaemonOptions::default();
     if let Some(s) = &args.socket {
@@ -78,7 +87,7 @@ fn make_source(args: &Args) -> Arc<dyn DataSource> {
         Ok(s) => Arc::new(s),
         Err(e) => {
             tracing::error!("cannot start the daemon connection thread ({e}); using mock data");
-            Arc::new(MockSource::new())
+            Arc::new(mlc_ui_app::mock_source(false))
         }
     }
 }
@@ -91,8 +100,13 @@ pub fn init_logging() {
 
 /// Run the app until the user quits.
 pub fn run(args: Args) {
-    gpui_platform::application().run(move |cx: &mut App| {
+    // The theme crate owns the brand assets (`mark.svg`, …) and the fonts
+    // (`mlc_ui_theme::init`, called by `mlc_ui_app::init`, loads them).
+    gpui_platform::application().with_assets(mlc_ui_theme::assets::Assets).run(move |cx: &mut App| {
         mlc_ui_app::init(make_source(&args), cx);
+        // sub-zero restarts the UI with SIGTERM: quit cleanly so terminal
+        // sessions end and the layout is saved.
+        mlc_ui_app::quit_on_termination_signals(cx);
         mlc_ui_app::start_watchers(cx);
         mlc_ui_app::open_main_window(cx).detach_and_log_err(cx);
         cx.activate(true);
@@ -124,6 +138,11 @@ mod tests {
         assert_eq!(run_args(&["--socket", "/tmp/s.sock"], None).socket, Some("/tmp/s.sock".into()));
         assert_eq!(run_args(&["--socket=/x"], None).socket, Some("/x".into()));
         assert!(run_args(&["--no-autostart"], None).no_autostart);
+        let empty = run_args(&["--mock", "--empty"], None);
+        assert!(empty.mock && empty.empty);
+        assert!(!run_args(&["--mock"], None).empty);
+        // Accepted (and ignored) without --mock so the launcher can forward args untouched.
+        assert!(run_args(&["--empty"], None).empty);
         assert!(matches!(parse(&["--help"], None), Ok(Parsed::Exit(_))));
         assert!(parse(&["--socket"], None).is_err());
         assert!(parse(&["--bogus"], None).is_err());

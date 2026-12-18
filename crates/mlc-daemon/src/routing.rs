@@ -403,19 +403,21 @@ impl Core {
         memory: Vec<MemoryId>,
     ) -> bool {
         let Some(rt) = self.agent_rt(info.id).filter(|rt| rt.handle.is_alive()) else { return false };
-        let delivery = Delivery {
-            text: text.to_string(),
-            mentioned_by: MentionedBy { author: msg.author, message: msg.id, room: msg.room, mentioned, role, memory },
-            attachments: msg
-                .parts
-                .iter()
-                .filter_map(|p| match p {
-                    Part::Attachment { attachment } => Some(attachment.clone()),
-                    _ => None,
-                })
-                .collect(),
-        };
-        rt.handle.send(AgentCommand::Deliver { delivery, room_label: self.room_label(msg.room) })
+        let mentioned_by = MentionedBy { author: msg.author, message: msg.id, room: msg.room, mentioned, role, memory };
+        let attachments = msg
+            .parts
+            .iter()
+            .filter_map(|p| match p {
+                Part::Attachment { attachment } => Some(attachment.clone()),
+                _ => None,
+            })
+            .collect();
+        let room_label = self.room_label(msg.room);
+        // A forked copy's first delivery carries its fork context (crate::fork).
+        self.send_with_fork_context(&rt, text.to_string(), |text| AgentCommand::Deliver {
+            delivery: Delivery { text, mentioned_by, attachments },
+            room_label,
+        })
     }
 
     /// "Bring online" (`AgentOn { deliver }`): hand an existing message to an

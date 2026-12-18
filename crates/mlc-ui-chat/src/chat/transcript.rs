@@ -1,0 +1,278 @@
+//! Virtualized transcript. Each entry carries its own message context: person
+//! messages as prompt bubbles, agent turns under a header with the model name,
+//! tool calls grouped into frames, attachments (C5) and "Copy message" (99c).
+use super::*;
+use mlc_ui_kit::IconButton;
+
+impl ChatWidget {
+    fn busy_label(state: Option<&AgentState>) -> String {
+        match state {
+            Some(AgentState::RunningTool { name }) => format!("Running {name}…"),
+            Some(AgentState::AwaitingPermission { .. }) => "Waiting for permission…".into(),
+            _ => "Thinking…".into(),
+        }
+    }
+
+    fn message_actions(&self, room: Room, id: MessageId, cx: &Context<Self>) -> AnyElement {
+        let has_steps = self.trajectory.iter().any(|e| e.msg_id == id);
+        let muted = cx.theme().colors.text_faint;
+        div()
+            .flex()
+            .items_center()
+            .flex_none()
+            .gap(px(2.))
+            .when(has_steps, |d| {
+                d.child(
+                    IconButton::new(part_id("inspect-message", id, 0), icons::PULSE)
+                        .color(muted)
+                        .tooltip("Inspect this turn in Trajectory")
+                        .on_click(cx.listener(move |this, _, _, cx| this.inspect_message(id, cx))),
+                )
+            })
+            .child(
+                IconButton::new(part_id("message-options", id, 0), icons::MORE)
+                    .color(muted)
+                    .tooltip("Message actions")
+                    .on_click(move |ev, w, cx| {
+                        mlc_ui_state::show_menu(mlc_ui_state::Surface::Message(room, id), ev.position(), w, cx)
+                    }),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_row(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let (Some(row), Some(room)) = (self.rows.get(ix).cloned(), self.room) else {
+            return div().into_any_element();
+        };
+        let entity = cx.entity().downgrade();
+        let hit = match &row.kind {
+            RowKind::Part { msg_ix, .. } | RowKind::Header { msg_ix, .. } | RowKind::Status { msg_ix, .. } => {
+                self.store.read(cx).messages(room).get(*msg_ix).map(|m| m.id)
+            }
+            _ => None,
+        };
+        let element = match row.kind {
+            RowKind::Top { has_more, loading } => {
+                let title = self.store.read(cx).room_title(room);
+                let weak = entity.clone();
+                parts::top(
+                    has_more,
+                    loading,
+                    &title,
+                    Rc::new(move |_, _, cx| {
+                        let _ = weak.update(cx, |this, cx| this.load_older(cx));
+                    }),
+                    cx,
+                )
+            }
+            RowKind::Empty => {
+                let s = self.store.read(cx);
+                let h = s.history(room);
+                let loading = h.is_none_or(|h| h.load != LoadState::Loaded);
+                let error = h.and_then(|h| h.error.clone());
+                let topic = super::toolbar::room_info(self, cx).0;
+                parts::empty(loading && error.is_none(), error.as_deref(), topic.as_deref(), cx)
+            }
+            RowKind::Header { author, created_ms, .. } => {
+                if matches!(author, Author::Human) {
+                    return div().h(px(10.)).into_any_element();
+                }
+                let store = self.store.read(cx);
+                let name = store.author_name(author);
+                let model = if let Author::Agent(id) = author {
+                    store.agents.get(&id).map(|a| {
+                        store
+                            .models
+                            .iter()
+                            .find(|m| m.id == a.spec.model && m.provider == a.spec.provider)
+                            .map_or_else(|| a.spec.model.clone(), |m| m.display_name.clone())
+                    })
+                } else {
+                    None
+                };
+                let actions = hit.map(|id| self.message_actions(room, id, cx));
+                parts::header(&name, author, created_ms, model, actions, cx)
+            }
+            RowKind::Status { msg_ix, status } => {
+                let s = self.store.read(cx);
+                let Some(m) = s.messages(room).get(msg_ix) else {
+                    return div().into_any_element();
+                };
+                let label = Self::busy_label(match m.author {
+                    Author::Agent(a) => s.agents.get(&a).map(|a| &a.state),
+                    _ => None,
+                });
+                parts::status(part_id("status", m.id, 0), &status, &label, cx)
+            }
+            RowKind::Part {
+                msg_ix,
+                part_ix,
+                row: part_row,
+            } => self.render_part(room, ix, msg_ix, part_ix, part_row, entity, cx),
+        };
+        div()
+            .w_full()
+            .min_w_0()
+            .on_mouse_down(gpui::MouseButton::Right, move |ev, w, cx| {
+                let target = hit.map_or(mlc_ui_state::Surface::Room(room), |id| {
+                    mlc_ui_state::Surface::Message(room, id)
+                });
+                mlc_ui_state::show_menu(target, ev.position, w, cx)
+            })
+            .child(element)
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_part(
+        &mut self,
+        room: Room,
+        index: usize,
+        msg_ix: usize,
+        part_ix: usize,
+        row: PartRow,
+        entity: gpui::WeakEntity<Self>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let store = self.store.clone();
+        let s = store.read(cx);
+        let msgs = s.messages(room);
+        let Some(m) = msgs.get(msg_ix) else {
+            return div().into_any_element();
+        };
+        let Some(part) = m.parts.get(part_ix) else {
+            return div().into_any_element();
+        };
+        let msg_id = m.id;
+        let key = (msg_id, part_ix);
+        let open = self.open_parts.contains(&key);
+        let toggle = {
+            let weak = entity.clone();
+            Rc::new(move |v: &bool, _: &mut Window, cx: &mut App| {
+                let v = *v;
+                let _ = weak.update(cx, |this, cx| this.toggle_part(key, v, cx));
+            })
+        };
+        match (part, row) {
+            (Part::Text { text }, _) => {
+                let human = matches!(m.author, Author::Human);
+                let doc = self.markdown(msg_id, part_ix, text);
+                // Every text part copies the whole message's raw text (99c).
+                let copy = Some((part_id("copy-msg", msg_id, part_ix), SharedString::from(crate::attachment::message_raw_text(m))));
+                if human {
+                    let reuse = IconButton::new(part_id("reuse", msg_id, part_ix), icons::PENCIL)
+                        .color(cx.theme().colors.text_faint)
+                        .tooltip("Add to draft")
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            let Some(message) = this.store.read(cx).message(room, msg_id).map(Message::text) else {
+                                return;
+                            };
+                            this.composer.update(cx, |input, cx| {
+                                let end = input.text().len();
+                                let prefix = if end == 0 || input.text().ends_with('\n') {
+                                    ""
+                                } else {
+                                    "\n\n"
+                                };
+                                input.replace_range(end..end, &format!("{prefix}{message}"), cx);
+                            });
+                            w.focus(&this.composer.focus_handle(cx), cx);
+                        }));
+                    return parts::prompt(part_id("prompt", msg_id, part_ix), doc, reuse, copy, cx);
+                }
+                parts::text(part_id("md", msg_id, part_ix), doc, copy, cx)
+            }
+            (Part::Reasoning { text }, PartRow::Reasoning { streaming }) => {
+                parts::reasoning(part_id("reason", msg_id, part_ix), text, streaming, open, toggle, cx)
+            }
+            (Part::ToolCall { name, input, .. }, PartRow::ToolCall { result, running }) => {
+                let result = result.and_then(|(rm, rp)| match msgs.get(rm).and_then(|m| m.parts.get(rp)) {
+                    Some(Part::ToolResult { output, is_error, .. }) => Some((output.as_str(), *is_error)),
+                    _ => None,
+                });
+                let adjacent = |idx| {
+                    self.rows.get(idx).is_some_and(|entry: &Row| {
+                        matches!(entry.kind, RowKind::Part {
+                            msg_ix: other, row: PartRow::ToolCall { .. }, ..
+                        } if other == msg_ix)
+                    })
+                };
+                parts::tool_call(
+                    parts::ToolView {
+                        id: part_id("tool", msg_id, part_ix),
+                        first: index == 0 || !adjacent(index - 1),
+                        last: !adjacent(index + 1),
+                        name,
+                        input,
+                        result,
+                        running,
+                        open,
+                    },
+                    toggle,
+                    cx,
+                )
+            }
+            (Part::ToolResult { output, is_error, .. }, _) => {
+                parts::orphan_result(part_id("result", msg_id, part_ix), output, *is_error, open, toggle, cx)
+            }
+            (Part::ContextInjected { summary, tokens }, _) => {
+                parts::context(part_id("injected", msg_id, part_ix), summary, *tokens, cx)
+            }
+            (
+                Part::Commit {
+                    changeset,
+                    summary,
+                    files_changed,
+                },
+                _,
+            ) => parts::commit(
+                part_id("commit", msg_id, part_ix),
+                *changeset,
+                summary,
+                *files_changed,
+                self.compact_header,
+                cx,
+            ),
+            (Part::Permission { request }, _) => {
+                // A pending part whose request the store no longer lists (and whose
+                // turn is over) cannot be answered any more.
+                let request = request.clone();
+                let actionable = request.resolution != PermissionResolution::Pending
+                    || s.permissions.contains_key(&request.id)
+                    || self.resolving.contains(&request.id)
+                    || m.status == MessageStatus::Streaming;
+                let resolving = self.resolving.contains(&request.id);
+                let id = request.id;
+                let weak = entity.clone();
+                parts::permission(
+                    &request,
+                    resolving,
+                    actionable,
+                    Rc::new(move |allow, scope, _, cx| {
+                        let _ = weak.update(cx, |this, cx| this.resolve_permission(id, allow, scope, cx));
+                    }),
+                    cx,
+                )
+            }
+            (
+                Part::Usage {
+                    input_tokens,
+                    output_tokens,
+                    cached_tokens,
+                },
+                _,
+            ) => parts::usage(*input_tokens, *output_tokens, *cached_tokens, cx),
+            (Part::Attachment { attachment }, _) => {
+                let attachment = attachment.clone();
+                // A message of attachments only: its first one carries "Copy message".
+                let first = m.parts.iter().position(|p| matches!(p, Part::Attachment { .. })) == Some(part_ix);
+                let copy = first
+                    .then(|| crate::attachment::attachment_only_copy_text(m))
+                    .filter(|t| !t.is_empty())
+                    .map(|t| (part_id("copy-msg", msg_id, part_ix), SharedString::from(t)));
+                self.render_attachment(attachment, key, copy, cx)
+            }
+            _ => div().into_any_element(),
+        }
+    }
+}

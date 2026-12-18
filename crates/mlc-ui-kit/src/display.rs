@@ -4,8 +4,8 @@
 use std::{ops::Range, rc::Rc, time::Duration};
 
 use gpui::{
-    AnyElement, Animation, AnimationExt, App, ClickEvent, ElementId, FontWeight, HighlightStyle,
-    Hsla, Pixels, SharedString, StyledText, Window, div, prelude::*, px,
+    Animation, AnimationExt, AnyElement, App, ClickEvent, ElementId, FontWeight, HighlightStyle, Hsla, Pixels, SharedString,
+    StyledText, Window, div, prelude::*, px,
 };
 use mlc_ui_theme::{ActiveTheme, color_for};
 
@@ -88,9 +88,9 @@ impl RenderOnce for Chip {
             .flex_none()
             .items_center()
             .gap(px(4.))
-            .h(px(22.))
+            .h(t.metrics.text_xs + px(10.))
             .px(px(8.))
-            .rounded_full()
+            .rounded(t.metrics.radius_sm)
             .border_1()
             .border_color(border)
             .bg(bg)
@@ -131,12 +131,20 @@ pub struct Badge {
 
 impl Badge {
     pub fn new(text: impl Into<SharedString>) -> Self {
-        Self { text: text.into(), color: None, solid: false }
+        Self {
+            text: text.into(),
+            color: None,
+            solid: false,
+        }
     }
     /// Solid accent pill with a number (99+ capped).
     pub fn count(n: usize) -> Self {
         let text = if n > 99 { "99+".to_string() } else { n.to_string() };
-        Self { text: text.into(), color: None, solid: true }
+        Self {
+            text: text.into(),
+            color: None,
+            solid: true,
+        }
     }
     pub fn color(mut self, color: Hsla) -> Self {
         self.color = Some(color);
@@ -153,20 +161,24 @@ impl RenderOnce for Badge {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme();
         let col = self.color.unwrap_or(t.colors.accent);
-        let (bg, fg) = if self.solid { (col, t.colors.accent_text) } else { (col.opacity(0.16), col) };
+        let (bg, fg) = if self.solid {
+            (col, t.colors.accent_text)
+        } else {
+            (col.opacity(0.16), col)
+        };
         div()
             .flex()
             .flex_none()
             .items_center()
             .justify_center()
-            .min_w(px(16.))
-            .h(px(16.))
+            .min_w(t.metrics.text_xs + px(6.))
+            .h(t.metrics.text_xs + px(6.))
             .px(px(5.))
             .rounded_full()
             .bg(bg)
             .text_color(fg)
-            .text_size(px(10.5))
-            .font_weight(FontWeight::BOLD)
+            .text_size(t.metrics.text_xs)
+            .font_weight(FontWeight::SEMIBOLD)
             .whitespace_nowrap()
             .child(self.text)
     }
@@ -212,7 +224,12 @@ pub struct StatusDot {
 
 impl StatusDot {
     pub fn new(status: DotStatus) -> Self {
-        Self { status, size: px(8.), pulse: false, ring: None }
+        Self {
+            status,
+            size: px(8.),
+            pulse: false,
+            ring: None,
+        }
     }
     pub fn size(mut self, size: Pixels) -> Self {
         self.size = size;
@@ -260,10 +277,7 @@ impl RenderOnce for StatusDot {
 /// Up to two uppercase initials from a display name ("claude code" → "CC",
 /// "gpt-5" → "G5", "#general" → "G").
 pub fn initials(name: &str) -> String {
-    let words: Vec<&str> = name
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
+    let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
     let mut out = String::new();
     match words.as_slice() {
         [] => {}
@@ -285,10 +299,11 @@ pub fn initials(name: &str) -> String {
             }
         }
     }
+    out.truncate(out.char_indices().nth(2).map_or(out.len(), |(end, _)| end));
     out
 }
 
-/// Circular avatar with initials on a deterministic color (`color_for(name)`).
+/// Rounded avatar with initials on a deterministic color (`color_for(name)`).
 #[derive(IntoElement)]
 pub struct Avatar {
     name: SharedString,
@@ -300,7 +315,13 @@ pub struct Avatar {
 
 impl Avatar {
     pub fn new(name: impl Into<SharedString>) -> Self {
-        Self { name: name.into(), size: px(28.), glyph: None, color: None, status: None }
+        Self {
+            name: name.into(),
+            size: px(28.),
+            glyph: None,
+            color: None,
+            status: None,
+        }
     }
     pub fn size(mut self, size: Pixels) -> Self {
         self.size = size;
@@ -326,9 +347,23 @@ impl RenderOnce for Avatar {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let t = cx.theme();
         let bg = self.color.unwrap_or_else(|| color_for(&self.name));
-        let label = self.glyph.unwrap_or_else(|| initials(&self.name).into());
+        let label = self.glyph.unwrap_or_else(|| match self.name.as_ref() {
+            "Atlas" => crate::icons::ATLAS.into(),
+            "Bolt" => crate::icons::BOLT.into(),
+            "Quill" => crate::icons::QUILL.into(),
+            "Iris" => crate::icons::IRIS.into(),
+            _ => initials(&self.name).into(),
+        });
         let s = self.size;
         let ring = t.colors.background;
+        let is_icon = label.chars().next().is_some_and(|c| ('\u{e000}'..='\u{f8ff}').contains(&c));
+        let factor = if is_icon {
+            0.65
+        } else if label.chars().count() > 1 {
+            0.43
+        } else {
+            0.54
+        };
         div()
             .relative()
             .flex_none()
@@ -336,18 +371,21 @@ impl RenderOnce for Avatar {
             .child(
                 div()
                     .size_full()
-                    .rounded_full()
+                    .rounded((s * 0.28).round())
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(bg)
-                    .text_color(t.colors.accent_text)
-                    .text_size((s * 0.4).max(px(9.)))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .bg(bg.opacity(0.14))
+                    .text_color(bg)
+                    .text_size((s * factor).round().max(px(10.)))
+                    .line_height(s)
+                    .whitespace_nowrap()
+                    .when(is_icon, |d| d.font_family(mlc_ui_theme::icons::FONT))
+                    .when(!is_icon, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .child(label),
             )
             .when_some(self.status, |d, st| {
-                let dot = (s * 0.36).max(px(8.));
+                let dot = (s * 0.33).round().max(px(8.));
                 d.child(
                     div()
                         .absolute()
@@ -386,7 +424,9 @@ impl RenderOnce for Kbd {
             .bg(t.colors.elevated)
             .text_size(t.metrics.text_xs)
             .text_color(t.colors.text_muted)
-            .font_family(t.fonts.mono.clone())
+            .font_family(t.fonts.ui.clone())
+            .font_weight(FontWeight::MEDIUM)
+            .whitespace_nowrap()
             .child(self.keys)
     }
 }
@@ -403,10 +443,18 @@ pub struct Divider {
 
 impl Divider {
     pub fn horizontal() -> Self {
-        Self { vertical: false, color: None, inset: px(0.) }
+        Self {
+            vertical: false,
+            color: None,
+            inset: px(0.),
+        }
     }
     pub fn vertical() -> Self {
-        Self { vertical: true, color: None, inset: px(0.) }
+        Self {
+            vertical: true,
+            color: None,
+            inset: px(0.),
+        }
     }
     pub fn color(mut self, color: Hsla) -> Self {
         self.color = Some(color);
@@ -445,7 +493,11 @@ pub struct Spinner {
 
 impl Spinner {
     pub fn new(id: impl Into<ElementId>) -> Self {
-        Self { id: id.into(), color: None, label: None }
+        Self {
+            id: id.into(),
+            color: None,
+            label: None,
+        }
     }
     pub fn color(mut self, color: Hsla) -> Self {
         self.color = Some(color);
@@ -472,15 +524,10 @@ impl RenderOnce for Spinner {
                     .flex_none()
                     .text_color(color)
                     .font_family(t.fonts.mono.clone())
-                    .with_animation(
-                        self.id,
-                        Animation::new(Duration::from_millis(800)).repeat(),
-                        |d, delta| {
-                            let ix = ((delta * SPINNER_FRAMES.len() as f32) as usize)
-                                .min(SPINNER_FRAMES.len() - 1);
-                            d.child(SPINNER_FRAMES[ix])
-                        },
-                    ),
+                    .with_animation(self.id, Animation::new(Duration::from_millis(800)).repeat(), |d, delta| {
+                        let ix = ((delta * SPINNER_FRAMES.len() as f32) as usize).min(SPINNER_FRAMES.len() - 1);
+                        d.child(SPINNER_FRAMES[ix])
+                    }),
             )
             .when_some(self.label, |d, l| d.child(div().text_color(t.colors.text_muted).child(l)))
     }
@@ -517,7 +564,11 @@ pub struct HighlightedLabel {
 
 impl HighlightedLabel {
     pub fn new(text: impl Into<SharedString>, positions: Vec<usize>) -> Self {
-        Self { text: text.into(), positions, color: None }
+        Self {
+            text: text.into(),
+            positions,
+            color: None,
+        }
     }
     /// Base text color (default: inherited).
     pub fn color(mut self, color: Hsla) -> Self {
@@ -554,7 +605,10 @@ pub struct SectionHeader {
 
 impl SectionHeader {
     pub fn new(title: impl Into<SharedString>) -> Self {
-        Self { title: title.into(), end: None }
+        Self {
+            title: title.into(),
+            end: None,
+        }
     }
     pub fn end_slot(mut self, el: impl IntoElement) -> Self {
         self.end = Some(el.into_any_element());
@@ -605,7 +659,15 @@ pub enum LabelColor {
 
 impl Label {
     pub fn new(text: impl Into<SharedString>) -> Self {
-        Self { text: text.into(), color: LabelColor::Default, size: None, small: false, weight: None, mono: false, truncate: false }
+        Self {
+            text: text.into(),
+            color: LabelColor::Default,
+            size: None,
+            small: false,
+            weight: None,
+            mono: false,
+            truncate: false,
+        }
     }
     pub fn muted(text: impl Into<SharedString>) -> Self {
         Self::new(text).color(LabelColor::Muted)
@@ -680,6 +742,7 @@ mod tests {
         assert_eq!(initials("#general"), "G");
         assert_eq!(initials("CommandPalette"), "CP");
         assert_eq!(initials(""), "");
+        assert_eq!(initials("ß eta"), "SS");
         assert_eq!(initials("élan vital x"), "ÉV");
     }
 

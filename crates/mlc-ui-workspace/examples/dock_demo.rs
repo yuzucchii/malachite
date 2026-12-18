@@ -1,5 +1,5 @@
 //! Manual demo: `cargo run -p mlc-ui-workspace --example dock_demo`.
-//! Shows a three-pane dock with counters; drag dividers/tabs, use the tab-bar buttons,
+//! Shows a three-pane dock with counters; drag dividers/tabs, cmd-t opens the view launcher,
 //! cmd-\ to split, cmd-w to close. The layout is printed as JSON on every change.
 
 use gpui::{

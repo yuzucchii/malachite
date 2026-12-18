@@ -1,4 +1,12 @@
-//! Demo data for [`super::MockSource`].
+//! Demo data for [`super::MockSource`] ([`super::MockSeed`]):
+//!
+//! * [`seed`] — the default demo the tests rely on (exact names and counts):
+//!   `malachite` and `website`, Atlas / Quill / Bolt / Iris, one pending
+//!   permission, a merge waiting for decisions and supervised processes.
+//! * [`showcase`] — the demo plus the archive's preview data: `#code-review`,
+//!   224 library projects (`seed/library.rs`), the favorite models and, in
+//!   [`super::MockInner`], the symbol catalog (`symbol_catalog.in`) and the
+//!   extra models. No agent thread starts (workers are lazy).
 
 use super::{Db, MIB, MockInner, ProcSpec};
 use mlc_protocol::subzero::{EstimateSource, LifetimeKind, ProcOwner};
@@ -6,6 +14,8 @@ use mlc_protocol::*;
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+mod library;
 
 const MIN: u64 = 60_000;
 
@@ -24,7 +34,7 @@ fn push(db: &mut Db, category: CategoryId, room: Room, author: Author, minutes_a
     let created_ms = now_ms().saturating_sub(minutes_ago * MIN);
     let id = MessageId::new();
     db.messages.entry(room).or_default().push(Message { id, category, room, author, created_ms, parts, status });
-    if let Some(t) = room.thread.and_then(|t| db.threads.iter_mut().find(|x| x.id == t)) {
+    if let Some(t) = room.thread.and_then(|t| db.threads.iter_mut().rev().find(|x| x.id == t)) {
         t.updated_ms = t.updated_ms.max(created_ms);
     }
     id
@@ -32,10 +42,39 @@ fn push(db: &mut Db, category: CategoryId, room: Room, author: Author, minutes_a
 
 fn text(s: &str) -> Part { Part::Text { text: s.into() } }
 
+/// The default demo ([`super::MockSeed::Demo`]).
 pub(super) fn seed(inner: &Arc<MockInner>) {
     let mut guard = inner.db.lock();
-    let db = &mut *guard;
+    demo(inner, &mut guard);
+}
 
+/// The showcase ([`super::MockSeed::Showcase`]): the demo, `#code-review`,
+/// the library projects and the favorite models.
+pub(super) fn showcase(inner: &Arc<MockInner>) {
+    let mut guard = inner.db.lock();
+    let db = &mut *guard;
+    let demo = demo(inner, db);
+    code_review(inner, db, &demo);
+    // Threads created by the seed would otherwise look newer than their messages.
+    for thread in &mut db.threads {
+        if let Some(rows) = db.messages.get(&Room::thread(thread.channel, thread.id))
+            && let (Some(first), Some(last)) = (rows.first(), rows.last())
+        {
+            thread.created_ms = first.created_ms;
+            thread.updated_ms = last.created_ms;
+        }
+    }
+    library::populate(inner, db);
+    db.settings.insert(crate::FAVORITE_MODELS_SETTING.into(), json!(["opus-5.5", "gpt-6.3-astra"]));
+}
+
+/// What the showcase adds to the demo's `malachite`.
+struct Demo {
+    malachite: CategoryId,
+    atlas: AgentId,
+}
+
+fn demo(inner: &Arc<MockInner>, db: &mut Db) -> Demo {
     // ── project 1: malachite ──
     let mal = inner.add_category(db, "malachite", PathBuf::from("/Users/demo/src/malachite"));
     let general = inner.add_channel(db, mal.id, "general", ChannelKind::Text, Some("Project-wide chat".into()));
@@ -213,6 +252,25 @@ pub(super) fn seed(inner: &Arc<MockInner>) {
     super::merges::seed_merge(inner, db, mal.id, &quill, &atlas);
 
     seed_processes(db, &[&atlas, &quill, &bolt, &iris]);
+    Demo { malachite: mal.id, atlas: atlas.id }
+}
+
+/// The archive's `#code-review` channel in `malachite` (showcase only).
+fn code_review(inner: &Arc<MockInner>, db: &mut Db, demo: &Demo) {
+    let review = inner.add_channel(db, demo.malachite, "code-review", ChannelKind::Text, Some("Release checks and review notes".into()));
+    let room = Room::channel(review.id);
+    push(db, demo.malachite, room, Author::Human, 93, vec![text("Can we ship the new status output without breaking existing scripts?")], MessageStatus::Complete);
+    push(
+        db,
+        demo.malachite,
+        room,
+        Author::Agent(demo.atlas),
+        90,
+        vec![text(
+            "**Review notes**\n\nThe text formatter is unchanged. Before merging, check two cases in `crates/mlc-cli/tests/status.rs`.\n\n- Pipe `mlc status --json` into a JSON parser and check the exit code.\n- Run without the flag and compare stdout against the existing snapshot.\n\nKeep connection errors on stderr so a failed command never produces partial JSON.",
+        )],
+        MessageStatus::Complete,
+    );
 }
 
 /// Fake supervised processes: each agent has its backend (a lease) and a
@@ -222,17 +280,7 @@ fn seed_processes(db: &mut Db, agents: &[&AgentInfo]) {
     const SEC: u64 = 1000;
     for (i, a) in agents.iter().enumerate() {
         let owner = ProcOwner::Agent(a.id);
-        let backend: &[&str] = if a.spec.provider == ProviderId::ClaudeCode {
-            &["claude", "-p", "--output-format", "stream-json", "--input-format", "stream-json", "--permission-prompt-tool", "mcp__mlc__authorize"]
-        } else {
-            &["mlc", "mcp", "--stdio"]
-        };
-        db.sz_add(ProcSpec {
-            started_ago_ms: (40 + 7 * i as u64) * MIN,
-            mem_bytes: if a.spec.provider == ProviderId::ClaudeCode { 262 * MIB } else { 24 * MIB },
-            cpu_cores: 0.1 + 0.05 * i as f32,
-            ..ProcSpec::new(owner.clone(), backend, LifetimeKind::Lease)
-        });
+        backend_lease(db, a, i);
         let (cmd, rule, budget_s, ago_s, mem, cpu) = match i {
             0 => ("cargo check -p mlc-cli --message-format=json", "cargo check*", 240, 35, 610 * MIB, 3.1),
             1 => ("cargo test -p mlc-policy parse::", "cargo test*", 300, 12, 480 * MIB, 1.8),
@@ -273,6 +321,22 @@ fn seed_processes(db: &mut Db, agents: &[&AgentInfo]) {
     }
 }
 
+/// The agent-backend process (a lease) of an online agent; `i` staggers start
+/// times and load.
+fn backend_lease(db: &mut Db, a: &AgentInfo, i: usize) {
+    let backend: &[&str] = if a.spec.provider == ProviderId::ClaudeCode {
+        &["claude", "-p", "--output-format", "stream-json", "--input-format", "stream-json", "--permission-prompt-tool", "mcp__mlc__authorize"]
+    } else {
+        &["mlc", "mcp", "--stdio"]
+    };
+    db.sz_add(ProcSpec {
+        started_ago_ms: (40 + 7 * i as u64) * MIN,
+        mem_bytes: if a.spec.provider == ProviderId::ClaudeCode { 262 * MIB } else { 24 * MIB },
+        cpu_cores: 0.1 + 0.05 * i as f32,
+        ..ProcSpec::new(ProcOwner::Agent(a.id), backend, LifetimeKind::Lease)
+    });
+}
+
 // ─────────────────────────────── fake code index ───────────────────────────────
 
 /// (name, kind, path, line, signature, scope)
@@ -301,8 +365,16 @@ const SYMBOLS: &[SymbolRow] = &[
     ("AppStore", SymbolKind::Struct, "crates/mlc-ui-state/src/store.rs", 40, "pub struct AppStore {", None),
 ];
 
+/// The archive's catalog of public declarations (showcase only).
+const CATALOG: &[SymbolRow] = include!("symbol_catalog.in");
+
+/// `SearchSymbols`: the demo's symbols, plus the catalog when `catalog` (the showcase).
+pub(super) fn search_symbols(query: &str, limit: usize, catalog: bool) -> Vec<SymbolHit> {
+    if catalog { catalog_symbols(query, limit) } else { demo_symbols(query, limit) }
+}
+
 /// Case-insensitive subsequence match with exact/prefix boosts.
-pub(super) fn search_symbols(query: &str, limit: usize) -> Vec<SymbolHit> {
+fn demo_symbols(query: &str, limit: usize) -> Vec<SymbolHit> {
     let q = query.to_lowercase();
     let mut hits: Vec<SymbolHit> = SYMBOLS
         .iter()
@@ -340,8 +412,69 @@ pub(super) fn search_symbols(query: &str, limit: usize) -> Vec<SymbolHit> {
     hits
 }
 
-/// Substring grep over the fake index (symbol signatures).
-pub(super) fn grep(pattern: &str, limit: usize) -> Vec<GrepHit> {
+/// The archive's ranking over the demo symbols and the catalog: exact name
+/// 1000, qualified name (`Scope::name`) 900, name prefix 500, name substring
+/// 300, qualified substring 200, path or signature 100, subsequence 50; ties
+/// by name, path and line.
+fn catalog_symbols(query: &str, limit: usize) -> Vec<SymbolHit> {
+    let q = query.trim().to_lowercase();
+    // Rank borrowed rows first; allocate only the returned hits.
+    let mut matches: Vec<(u32, &SymbolRow)> = SYMBOLS
+        .iter()
+        .chain(CATALOG)
+        .filter_map(|row| {
+            let (name, _, path, _, signature, scope) = *row;
+            if q.is_empty() {
+                return Some((1, row));
+            }
+            let name = name.to_lowercase();
+            let score = if name == q {
+                1000
+            } else if name.starts_with(&q) {
+                500
+            } else if name.contains(&q) {
+                300
+            } else {
+                let qualified = match scope {
+                    Some(s) => format!("{}::{name}", s.to_lowercase()),
+                    None => name,
+                };
+                if qualified.trim_start_matches("impl ") == q {
+                    900
+                } else if qualified.contains(&q) {
+                    200
+                } else if path.to_lowercase().contains(&q) || signature.to_lowercase().contains(&q) {
+                    100
+                } else {
+                    let mut chars = qualified.chars();
+                    if !q.chars().all(|c| chars.any(|x| x == c)) {
+                        return None;
+                    }
+                    50
+                }
+            };
+            Some((score, row))
+        })
+        .collect();
+    matches.sort_by_key(|(score, row)| (std::cmp::Reverse(*score), row.0, row.2, row.3));
+    matches
+        .into_iter()
+        .take(limit)
+        .map(|(score, &(name, kind, path, line, signature, scope))| SymbolHit {
+            name: name.into(),
+            kind,
+            path: path.into(),
+            line,
+            signature: signature.into(),
+            scope: scope.map(str::to_owned),
+            score,
+        })
+        .collect()
+}
+
+/// Substring grep over the demo symbols' signatures: the fake agent turn's
+/// `grep` tool output (`Request::Grep` searches the project files, see `files.rs`).
+pub(super) fn signature_grep(pattern: &str, limit: usize) -> Vec<GrepHit> {
     let p = pattern.to_lowercase();
     SYMBOLS
         .iter()
@@ -388,7 +521,8 @@ pub(super) fn sample_diff() -> Vec<FileChange> {
     ]
 }
 
-pub(super) fn models() -> Vec<ModelInfo> {
+/// `ListModels`; `extra` adds the showcase's models (the library agents use them).
+pub(super) fn models(extra: bool) -> Vec<ModelInfo> {
     let m = |provider: ProviderId, id: &str, name: &str, ctx: u32, reasoning: bool| ModelInfo {
         provider,
         id: id.into(),
@@ -396,7 +530,7 @@ pub(super) fn models() -> Vec<ModelInfo> {
         context_window: ctx,
         supports_reasoning: reasoning,
     };
-    vec![
+    let mut models = vec![
         m(ProviderId::OpenAi, "gpt-5-codex", "GPT-5 Codex", 272_000, true),
         m(ProviderId::OpenAi, "gpt-5", "GPT-5", 272_000, true),
         m(ProviderId::Xai, "grok-code-fast-1", "Grok Code Fast", 256_000, true),
@@ -404,5 +538,11 @@ pub(super) fn models() -> Vec<ModelInfo> {
         m(ProviderId::ClaudeCode, "sonnet", "Claude Sonnet (Claude Code)", 200_000, true),
         m(ProviderId::ClaudeCode, "opus", "Claude Opus (Claude Code)", 200_000, true),
         m(ProviderId::Custom("mock".into()), "echo", "Mock echo", 32_000, false),
-    ]
+    ];
+    if extra {
+        models.insert(0, m(ProviderId::OpenAi, "gpt-6.3-astra", "GPT-6.3 Astra", 272_000, true));
+        let claude = models.iter().position(|m| m.provider == ProviderId::ClaudeCode).unwrap_or(models.len());
+        models.insert(claude, m(ProviderId::ClaudeCode, "opus-5.5", "Claude Opus 5.5 (Claude Code)", 200_000, true));
+    }
+    models
 }

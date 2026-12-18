@@ -91,11 +91,19 @@ impl TextBuffer {
     }
     /// The caret position (the moving end of the selection).
     pub fn cursor(&self) -> usize {
-        if self.reversed { self.selection.start } else { self.selection.end }
+        if self.reversed {
+            self.selection.start
+        } else {
+            self.selection.end
+        }
     }
     /// The fixed end of the selection.
     pub fn anchor(&self) -> usize {
-        if self.reversed { self.selection.end } else { self.selection.start }
+        if self.reversed {
+            self.selection.end
+        } else {
+            self.selection.start
+        }
     }
     pub fn marked_range(&self) -> Option<Range<usize>> {
         self.marked.clone()
@@ -176,7 +184,11 @@ impl TextBuffer {
     }
 
     fn move_or_select(&mut self, offset: usize, extend: bool) {
-        if extend { self.select_to(offset) } else { self.move_to(offset) }
+        if extend {
+            self.select_to(offset)
+        } else {
+            self.move_to(offset)
+        }
     }
 
     pub fn move_left(&mut self, extend: bool) {
@@ -263,6 +275,13 @@ impl TextBuffer {
         self.replace_range(range, text);
     }
 
+    /// A cut or paste is one undo step, even for a single character.
+    pub(crate) fn clipboard_edit(&mut self, text: &str) {
+        self.last_edit = EditKind::None;
+        self.insert(text);
+        self.last_edit = EditKind::None;
+    }
+
     /// Replace `range` with `text`; caret ends after the inserted text.
     pub fn replace_range(&mut self, range: Range<usize>, text: &str) {
         let text = self.sanitize(text);
@@ -291,23 +310,26 @@ impl TextBuffer {
     /// IME: replace `range` (or the marked range, or the selection) with
     /// `text`, mark it, and select `new_selection` *relative to the inserted
     /// text* (byte offsets), or put the caret after it.
-    pub fn replace_and_mark(
-        &mut self,
-        range: Option<Range<usize>>,
-        text: &str,
-        new_selection: Option<Range<usize>>,
-    ) {
+    pub fn replace_and_mark(&mut self, range: Option<Range<usize>>, text: &str, new_selection: Option<Range<usize>>) {
+        // IME offsets refer to the original text. Each CRLF shrinks by one byte.
+        let normalized_offset = |offset: usize| {
+            let prefix = &text.as_bytes()[..offset.min(text.len())];
+            prefix.len() - prefix.windows(2).filter(|pair| *pair == b"\r\n").count()
+        };
+        let new_selection = new_selection.map(|r| normalized_offset(r.start)..normalized_offset(r.end));
         let text = self.sanitize(text);
-        let range = range
-            .or(self.marked.clone())
-            .unwrap_or(self.selection.clone());
+        let range = range.or(self.marked.clone()).unwrap_or(self.selection.clone());
         let (start, end) = (self.clamp(range.start), self.clamp(range.end));
         let (start, end) = (start.min(end), start.max(end));
         if self.marked.is_none() {
             self.push_undo(EditKind::None);
         }
         self.text.replace_range(start..end, &text);
-        self.marked = if text.is_empty() { None } else { Some(start..start + text.len()) };
+        self.marked = if text.is_empty() {
+            None
+        } else {
+            Some(start..start + text.len())
+        };
         self.selection = match new_selection {
             Some(sel) => {
                 let a = self.clamp(start + sel.start.min(text.len()));
@@ -435,18 +457,18 @@ impl TextBuffer {
     pub fn prev_word_boundary(&self, offset: usize) -> usize {
         let offset = self.clamp(offset);
         let before = &self.text[..offset];
-        let mut iter = before.char_indices().rev().peekable();
+        let mut iter = before.grapheme_indices(true).rev().peekable();
         // skip non-word chars
         let mut pos = offset;
         while let Some(&(ix, ch)) = iter.peek() {
-            if is_word_char(ch) {
+            if is_word_grapheme(ch) {
                 break;
             }
             pos = ix;
             iter.next();
         }
         while let Some(&(ix, ch)) = iter.peek() {
-            if !is_word_char(ch) {
+            if !is_word_grapheme(ch) {
                 break;
             }
             pos = ix;
@@ -459,19 +481,19 @@ impl TextBuffer {
     pub fn next_word_boundary(&self, offset: usize) -> usize {
         let offset = self.clamp(offset);
         let mut pos = offset;
-        let mut iter = self.text[offset..].char_indices().peekable();
+        let mut iter = self.text[offset..].grapheme_indices(true).peekable();
         while let Some(&(ix, ch)) = iter.peek() {
-            if is_word_char(ch) {
+            if is_word_grapheme(ch) {
                 break;
             }
-            pos = offset + ix + ch.len_utf8();
+            pos = offset + ix + ch.len();
             iter.next();
         }
         while let Some(&(ix, ch)) = iter.peek() {
-            if !is_word_char(ch) {
+            if !is_word_grapheme(ch) {
                 break;
             }
-            pos = offset + ix + ch.len_utf8();
+            pos = offset + ix + ch.len();
             iter.next();
         }
         pos
@@ -481,25 +503,25 @@ impl TextBuffer {
     pub fn word_range_at(&self, offset: usize) -> Range<usize> {
         let offset = self.clamp(offset);
         let probe = self.text[offset..]
-            .chars()
+            .graphemes(true)
             .next()
-            .or_else(|| self.text[..offset].chars().next_back());
+            .or_else(|| self.text[..offset].graphemes(true).next_back());
         let Some(probe) = probe else { return offset..offset };
-        let word = is_word_char(probe);
-        let same = |c: char| is_word_char(c) == word && c != '\n';
+        let word = is_word_grapheme(probe);
+        let same = |g: &str| is_word_grapheme(g) == word && g != "\n";
         let mut start = offset;
-        for (ix, ch) in self.text[..offset].char_indices().rev() {
+        for (ix, ch) in self.text[..offset].grapheme_indices(true).rev() {
             if !same(ch) {
                 break;
             }
             start = ix;
         }
         let mut end = offset;
-        for (ix, ch) in self.text[offset..].char_indices() {
+        for (ix, ch) in self.text[offset..].grapheme_indices(true) {
             if !same(ch) {
                 break;
             }
-            end = offset + ix + ch.len_utf8();
+            end = offset + ix + ch.len();
         }
         start..end
     }
@@ -574,7 +596,11 @@ impl TextBuffer {
 
     fn sanitize(&self, text: &str) -> String {
         if self.multiline {
-            if text.contains('\r') { text.replace("\r\n", "\n").replace('\r', "\n") } else { text.to_string() }
+            if text.contains('\r') {
+                text.replace("\r\n", "\n").replace('\r', "\n")
+            } else {
+                text.to_string()
+            }
         } else if text.contains(['\n', '\r']) {
             text.replace("\r\n", " ").replace(['\n', '\r'], " ")
         } else {
@@ -583,7 +609,11 @@ impl TextBuffer {
     }
 
     fn snapshot(&self) -> Snapshot {
-        Snapshot { text: self.text.clone(), selection: self.selection.clone(), reversed: self.reversed }
+        Snapshot {
+            text: self.text.clone(),
+            selection: self.selection.clone(),
+            reversed: self.reversed,
+        }
     }
 
     fn restore(&mut self, snap: Snapshot) {
@@ -604,8 +634,8 @@ impl TextBuffer {
     }
 }
 
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+fn is_word_grapheme(g: &str) -> bool {
+    g.chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_')
 }
 
 #[cfg(test)]
@@ -679,6 +709,12 @@ mod tests {
         assert!(b.delete_word_left());
         assert_eq!(b.text(), "foo ");
         assert_eq!(b.word_range_at(1), 0..3);
+
+        let mut b = buf("cafe\u{301} noir");
+        assert_eq!(b.word_range_at(2), 0..6);
+        b.move_doc_start(false);
+        assert!(b.delete_word_right());
+        assert_eq!(b.text(), " noir");
     }
 
     #[test]
@@ -734,6 +770,13 @@ mod tests {
         assert_eq!(b.text(), "hey");
         b.insert("!");
         assert!(!b.can_redo());
+
+        b.clipboard_edit("é");
+        b.insert("x");
+        assert!(b.undo());
+        assert_eq!(b.text(), "hey!é");
+        assert!(b.undo());
+        assert_eq!(b.text(), "hey!");
     }
 
     #[test]
@@ -746,6 +789,8 @@ mod tests {
         assert_eq!(b.text(), "Aé🙂Z");
         assert_eq!(b.marked_range(), Some(1..7));
         assert_eq!(b.selection(), 3..7);
+        b.replace_and_mark(None, "a\r\n漢z", Some(3..6));
+        assert_eq!(b.selected_text(), "漢");
         b.replace_and_mark(None, "漢", None);
         assert_eq!(b.text(), "A漢Z");
         assert_eq!(b.marked_range(), Some(1..4));

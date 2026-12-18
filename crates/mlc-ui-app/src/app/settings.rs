@@ -1,0 +1,1305 @@
+//! The settings dialog: Usage, Providers & subscriptions, Layout &
+//! appearance (with the font licenses).
+//!
+//! Entry points (wired from `app.rs` / `chrome.rs` / `titlebar.rs`):
+//! * [`Page`] — which page to show; re-exported as `crate::SettingsPage`.
+//! * [`Settings`] — the open dialog's state, `MalachiteRoot::settings`
+//!   (`None` = closed; the root treats `Some` as modal).
+//! * `MalachiteRoot::open_settings(page, window, cx)` — opens (or switches
+//!   page); called by the gear button, `Surface::Layout` / `Surface::Providers`
+//!   menus, the "Settings…" row. Closes any context menu first.
+//! * `MalachiteRoot::toggle_settings(window, cx)` — the `OpenSettings` action (cmd-,).
+//! * `MalachiteRoot::close_settings(window, cx)` — returns focus where it was.
+//! * `MalachiteRoot::settings_view(window, cx) -> Option<AnyElement>` —
+//!   rendered by the root above the dock.
+//! * Appearance goes through `MalachiteRoot::{appearance, set_appearance,
+//!   zoom, toggle_contrast, toggle_reduce_transparency}` (persisted).
+//!
+//! What the pages offer depends on the source (G6). On the mock source the
+//! dialog is the design preview: demo subscriptions ([`super::accounts`])
+//! with environments, quota windows and countdowns, dollar estimates, add /
+//! edit / remove / pin to the status bar and a simulated sign-in. On the
+//! daemon it signs in for real (`AppStore::login`, then the browser) and out,
+//! stores API keys for providers without a browser sign-in (xAI, custom
+//! providers), and shows token counts reported by the agents (Claude Code
+//! runs on the user's own subscription: no cost). Both offer the default
+//! provider for new agents and favorite models.
+//!
+//! The root re-renders only for status-bar changes, so the open dialog
+//! watches the store's `meta_revision` (auth, agents, prefs, models) and the
+//! account book; nothing is watched while it is closed.
+mod usage;
+
+use std::time::{Duration, Instant};
+
+use gpui::{prelude::*, *};
+use mlc_protocol::{AuthState, AuthStatus, ProviderId, Request};
+use mlc_ui_kit::{InputEvent, TextInput, Tooltip, icons as ic};
+use mlc_ui_nav::provider_label;
+use mlc_ui_state::{AppStore, Surface};
+use mlc_ui_theme::{ActiveTheme as _, Colors, keys};
+
+use super::MalachiteRoot;
+use super::accounts::{self, Accounts, ENVIRONMENTS, demo_providers};
+use super::appearance::ZOOM_RANGE;
+use super::chrome::Command;
+
+/// A settings page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Page {
+    Usage,
+    Providers,
+    Layout,
+}
+
+const PAGES: [(Page, &str, &str, &str); 3] = [
+    (Page::Usage, "Usage", ic::USAGE, "usage"),
+    (Page::Providers, "Providers & subscriptions", ic::PLUG, "providers"),
+    (Page::Layout, "Layout & appearance", ic::LAYOUT, "layout"),
+];
+
+/// What the Usage page measures (Cost and Limits are demo only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Metric {
+    Cost,
+    Tokens,
+    Limits,
+}
+
+/// What an open inline form edits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Edit {
+    /// Add (`id: None`) or edit a demo subscription.
+    Plan { id: Option<usize>, env: usize },
+    /// Store an API key in the daemon (`busy` while the request runs).
+    ApiKey { busy: bool },
+}
+
+struct Editor {
+    edit: Edit,
+    provider: ProviderId,
+    input: Entity<TextInput>,
+    error: Option<SharedString>,
+    _submit: Subscription,
+}
+
+/// The open settings dialog.
+pub(super) struct Settings {
+    pub(super) page: Page,
+    metric: Metric,
+    /// Provider whose section the Providers page shows first ("Manage").
+    manage: Option<ProviderId>,
+    editor: Option<Editor>,
+    /// Demo subscription awaiting removal confirmation.
+    remove: Option<usize>,
+    /// Font licenses expanded (Layout page).
+    licenses: bool,
+    /// Daemon sign-in waiting for the browser.
+    pending: Option<ProviderId>,
+    cancel_remove: FocusHandle,
+    focus: FocusHandle,
+    previous: Option<FocusHandle>,
+    refreshed: Option<Instant>,
+    _watch: [Subscription; 2],
+    _refreshed: Option<Task<()>>,
+    _tick: Option<Task<()>>,
+}
+
+#[derive(Clone)]
+enum Act {
+    Close,
+    Page(Page),
+    Metric(Metric),
+    Refresh,
+    Pin(Option<usize>),
+    DefaultProvider(ProviderId),
+    SignIn(ProviderId),
+    SignOut(ProviderId),
+    ApiKey(ProviderId),
+    Manage(ProviderId),
+    Edit(ProviderId, Option<usize>),
+    Env(usize),
+    Save,
+    Cancel,
+    Remove(usize),
+    Favorite(String),
+    Run(Command),
+    Zoom(i8),
+    Contrast,
+    ReduceTransparency,
+    Licenses,
+}
+
+/// How long "Refreshed" stays in the header.
+const REFRESHED_FOR: Duration = Duration::from_secs(4);
+
+impl MalachiteRoot {
+    /// Open the settings on `page` (or switch to it).
+    pub fn open_settings(&mut self, page: Page, w: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_popup(w, cx);
+        if self.settings.is_some() {
+            return self.settings_action(Act::Page(page), w, cx);
+        }
+        let demo = self.is_demo(cx);
+        let focus = cx.focus_handle();
+        self.settings = Some(Settings {
+            page,
+            metric: if demo { Metric::Limits } else { Metric::Tokens },
+            manage: None,
+            editor: None,
+            remove: None,
+            licenses: false,
+            pending: None,
+            cancel_remove: cx.focus_handle().tab_stop(true),
+            focus: focus.clone(),
+            previous: w.focused(cx),
+            refreshed: None,
+            _watch: self.watch_settings(cx),
+            _refreshed: None,
+            _tick: demo.then(|| tick_countdowns(cx)),
+        });
+        w.focus(&focus, cx);
+        self.chrome_changed(cx);
+        cx.notify();
+    }
+
+    /// Open the settings (Layout page) or close them.
+    pub fn toggle_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.is_some() {
+            self.close_settings(w, cx);
+        } else {
+            self.open_settings(Page::Layout, w, cx);
+        }
+    }
+
+    /// Close the settings; focus returns where it was.
+    pub fn close_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(settings) = self.settings.take() {
+            if let Some(prev) = settings.previous {
+                w.focus(&prev, cx);
+            }
+            self.chrome_changed(cx);
+            cx.notify();
+        }
+    }
+
+    /// Whether the settings dialog is open.
+    pub fn is_settings_open(&self) -> bool {
+        self.settings.is_some()
+    }
+
+    /// The open settings page.
+    pub fn settings_page(&self) -> Option<Page> {
+        self.settings.as_ref().map(|s| s.page)
+    }
+
+    /// The mock source: the dialog is the design preview (G6).
+    fn is_demo(&self, cx: &App) -> bool {
+        self.store.read(cx).source_name() == "mock"
+    }
+
+    /// Re-render the open dialog when its data changes: store metadata
+    /// (not streamed tokens) and the account book.
+    fn watch_settings(&self, cx: &mut Context<Self>) -> [Subscription; 2] {
+        let mut seen = self.store.read(cx).meta_revision;
+        let store = cx.observe(&self.store, move |this, store, cx| {
+            let s = store.read(cx);
+            if s.meta_revision == seen {
+                return;
+            }
+            seen = s.meta_revision;
+            let Some(d) = this.settings.as_mut() else { return };
+            if let Some(p) = &d.pending
+                && s.auth_for(p).is_some_and(|a| !matches!(a.state, AuthState::SignedOut))
+            {
+                d.pending = None;
+            }
+            cx.notify();
+        });
+        let book = accounts::book(cx);
+        let accounts = cx.observe(&book, |this, _, cx| {
+            if this.settings.is_some() {
+                cx.notify()
+            }
+        });
+        [store, accounts]
+    }
+
+    fn settings_action(&mut self, action: Act, w: &mut Window, cx: &mut Context<Self>) {
+        let demo = self.is_demo(cx);
+        let Some(d) = self.settings.as_mut() else { return };
+        if !matches!(action, Act::Remove(_)) {
+            d.remove = None
+        }
+        match action {
+            Act::Close => return self.close_settings(w, cx),
+            Act::Page(page) => {
+                d.page = page;
+                d.manage = None;
+                d.editor = None;
+                w.focus(&d.focus, cx);
+            }
+            Act::Manage(provider) => {
+                d.page = Page::Providers;
+                d.manage = Some(provider);
+                d.editor = None;
+                w.focus(&d.focus, cx);
+            }
+            Act::Metric(metric) => d.metric = metric,
+            Act::Refresh => {
+                d.refreshed = Some(Instant::now());
+                d._refreshed = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(REFRESHED_FOR).await;
+                    let _ = this.update(cx, |root, cx| {
+                        if root.settings.is_some() {
+                            cx.notify()
+                        }
+                    });
+                }));
+                self.store.update(cx, |s, cx| {
+                    s.refresh_auth(cx).detach();
+                    s.list_models(None, cx).detach();
+                });
+                // The status bar's memory / disk / process readings too.
+                self.monitor.refresh(cx);
+            }
+            Act::Pin(id) => accounts::edit(cx, |a| a.pinned = id),
+            Act::DefaultProvider(provider) => self.store.update(cx, |s, cx| s.set_preferred_provider(Some(provider), cx)),
+            Act::SignIn(provider) => {
+                // The mock signs in by itself; its URL leads nowhere.
+                if !demo {
+                    d.pending = Some(provider.clone());
+                }
+                let task = self.store.update(cx, |s, cx| s.login(provider.clone(), cx));
+                cx.spawn(async move |this, cx| match task.await {
+                    Ok(url) if !demo && !url.is_empty() => cx.update(|cx| cx.open_url(&url)),
+                    Ok(_) => {}
+                    // The store reports the error in the status bar.
+                    Err(_) => {
+                        let _ = this.update(cx, |root, cx| {
+                            if let Some(d) = root.settings.as_mut()
+                                && d.pending.as_ref() == Some(&provider)
+                            {
+                                d.pending = None;
+                                cx.notify();
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
+            Act::SignOut(provider) => {
+                d.pending = None;
+                self.store.update(cx, |s, cx| s.logout(provider, cx)).detach();
+            }
+            Act::ApiKey(provider) => self.open_editor(provider, Edit::ApiKey { busy: false }, String::new(), w, cx),
+            Act::Edit(provider, id) => {
+                let book = accounts::book(cx);
+                let plan = book.read(cx).plans.iter().find(|p| Some(p.id) == id).map(|p| (p.name.clone(), p.env));
+                let (name, env) = plan.unwrap_or_default();
+                self.open_editor(provider, Edit::Plan { id, env }, name, w, cx);
+            }
+            Act::Env(env) => {
+                if let Some(Editor { edit: Edit::Plan { env: current, .. }, .. }) = &mut d.editor {
+                    *current = env;
+                }
+            }
+            Act::Save => self.save_editor(w, cx),
+            Act::Cancel => {
+                d.editor = None;
+                w.focus(&d.focus, cx);
+            }
+            Act::Remove(id) => {
+                d.editor = None;
+                if d.remove == Some(id) {
+                    d.remove = None;
+                    w.focus(&d.focus, cx);
+                    accounts::edit(cx, |a| a.remove(id));
+                } else {
+                    d.remove = Some(id);
+                    w.focus(&d.cancel_remove, cx);
+                }
+            }
+            Act::Favorite(model) => {
+                self.store.update(cx, |s, cx| s.toggle_favorite_model(&model, cx));
+            }
+            Act::Licenses => d.licenses = !d.licenses,
+            Act::Run(command) => {
+                self.close_settings(w, cx);
+                self.run_command(command, Surface::Layout, w, cx);
+            }
+            Act::Zoom(step) => self.zoom(step, w, cx),
+            Act::Contrast => self.toggle_contrast(w, cx),
+            Act::ReduceTransparency => self.toggle_reduce_transparency(w, cx),
+        }
+        cx.notify();
+    }
+
+    fn open_editor(&mut self, provider: ProviderId, edit: Edit, text: String, w: &mut Window, cx: &mut Context<Self>) {
+        let label = provider_label(&provider);
+        let input = cx.new(|cx| {
+            let input = TextInput::single_line(cx);
+            match edit {
+                Edit::ApiKey { .. } => input.field(format!("{label} API key")).placeholder("Paste an API key").masked(true),
+                Edit::Plan { .. } => input.field("Subscription name").placeholder("Subscription name").with_text(text),
+            }
+        });
+        w.focus(&input.read(cx).focus_handle(cx), cx);
+        let submit = cx.subscribe_in(&input, w, |this, _, ev: &InputEvent, w, cx| {
+            if matches!(ev, InputEvent::Submit(_)) {
+                this.settings_action(Act::Save, w, cx)
+            }
+        });
+        if let Some(d) = self.settings.as_mut() {
+            d.editor = Some(Editor { edit, provider, input, error: None, _submit: submit });
+        }
+    }
+
+    fn save_editor(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(e) = self.settings.as_ref().and_then(|d| d.editor.as_ref()) else { return };
+        let (edit, provider, text) = (e.edit, e.provider.clone(), e.input.read(cx).text().trim().to_string());
+        match edit {
+            Edit::Plan { id, env } => {
+                let result = accounts::edit(cx, |a| a.save(id, provider, &text, env));
+                let Some(d) = self.settings.as_mut() else { return };
+                match result {
+                    Ok(()) => {
+                        d.editor = None;
+                        w.focus(&d.focus, cx);
+                    }
+                    Err(message) => {
+                        if let Some(e) = &mut d.editor {
+                            e.error = Some(message.into());
+                            w.focus(&e.input.read(cx).focus_handle(cx), cx);
+                        }
+                    }
+                }
+            }
+            Edit::ApiKey { busy: true } => {}
+            Edit::ApiKey { busy: false } => {
+                let Some(e) = self.settings.as_mut().and_then(|d| d.editor.as_mut()) else { return };
+                if text.is_empty() {
+                    e.error = Some("Paste an API key first.".into());
+                    return;
+                }
+                e.edit = Edit::ApiKey { busy: true };
+                e.error = None;
+                let task = self.store.update(cx, |s, cx| s.call(Request::SetApiKey { provider: provider.clone(), key: text }, cx));
+                cx.spawn_in(w, async move |this, cx| {
+                    let result = task.await;
+                    let _ = this.update_in(cx, |root, w, cx| {
+                        let Some(d) = root.settings.as_mut() else { return };
+                        let Some(e) = d.editor.as_mut().filter(|e| e.provider == provider && matches!(e.edit, Edit::ApiKey { .. })) else {
+                            return;
+                        };
+                        match result {
+                            Ok(_) => {
+                                d.editor = None;
+                                w.focus(&d.focus, cx);
+                            }
+                            Err(message) => {
+                                e.edit = Edit::ApiKey { busy: false };
+                                e.error = Some(message.into());
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn settings_key(&mut self, ev: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = &self.settings else { return };
+        let mods = ev.keystroke.modifiers;
+        let secondary = if cfg!(target_os = "macos") { mods.platform } else { mods.control };
+        let action = match ev.keystroke.key.as_str() {
+            "escape" if !mods.modified() => {
+                if d.editor.is_some() || d.remove.is_some() {
+                    Act::Cancel
+                } else {
+                    Act::Close
+                }
+            }
+            "tab" if !secondary && !mods.alt => {
+                if mods.shift { w.focus_prev(cx) } else { w.focus_next(cx) }
+                // Keep focus inside the dialog.
+                if !d.focus.contains_focused(w, cx) {
+                    w.focus(&d.focus, cx)
+                }
+                cx.stop_propagation();
+                return;
+            }
+            "1" if secondary => Act::Page(Page::Usage),
+            "2" if secondary => Act::Page(Page::Providers),
+            "3" if secondary => Act::Page(Page::Layout),
+            _ => return,
+        };
+        self.settings_action(action, w, cx);
+        cx.stop_propagation();
+    }
+}
+
+/// Wake when a demo countdown changes and re-render if it is on screen
+/// (Usage › Limits). Ends with the dialog (the task is the dialog's).
+fn tick_countdowns(cx: &mut Context<MalachiteRoot>) -> Task<()> {
+    cx.spawn(async move |this, cx| {
+        loop {
+            let Some(wait) = cx.update(|cx| accounts::read(cx).and_then(Accounts::next_countdown_change)) else { return };
+            cx.background_executor().timer(wait).await;
+            let open = this.update(cx, |root, cx| {
+                let Some(d) = &root.settings else { return false };
+                if d.page == Page::Usage && d.metric == Metric::Limits {
+                    cx.notify();
+                }
+                true
+            });
+            if !matches!(open, Ok(true)) {
+                return;
+            }
+        }
+    })
+}
+
+/// The provider preselected for new agents: the saved preference, else what
+/// the spawn dialog would pick.
+fn preferred_provider(s: &AppStore) -> ProviderId {
+    s.prefs
+        .preferred_provider
+        .clone()
+        .unwrap_or_else(|| mlc_ui_nav::default_provider(s, s.source_name()).parse().unwrap_or(ProviderId::ClaudeCode))
+}
+
+/// The account a provider's browser sign-in uses, for providers whose sign-in
+/// Malachite runs in the browser (OAuth); `None` = the provider takes an API
+/// key. Mirrors `mlc_auth::ProviderAuthConfig` (crates/mlc-auth/src/manager.rs):
+/// `ProviderAuthConfig::openai()` is the only config with `oauth`. A provider
+/// that gains an OAuth config there gets one arm here and nothing else.
+fn browser_sign_in(p: &ProviderId) -> Option<&'static str> {
+    match p {
+        ProviderId::OpenAi => Some("ChatGPT"),
+        _ => None,
+    }
+}
+
+const PAGE_INSET: f32 = 28.;
+const PAGE_VERTICAL: f32 = 24.;
+const SECTION_GAP: f32 = 20.;
+const SECTION_INNER: f32 = 8.;
+const ROW_HEIGHT: f32 = 64.;
+const ROW_INSET: f32 = 16.;
+
+fn page_heading(title: impl Into<SharedString>, description: impl Into<SharedString>, cx: &Context<MalachiteRoot>) -> Div {
+    let t = cx.theme();
+    line().flex_none().min_h(px(52.)).gap(px(12.)).child(
+        stack()
+            .flex_1()
+            .min_w_0()
+            .gap(px(3.))
+            .child(div().text_size(t.metrics.text_xl).font_weight(FontWeight::SEMIBOLD).child(title.into()))
+            .child(div().text_size(t.metrics.text_sm).text_color(t.colors.text_muted).child(description.into())),
+    )
+}
+
+fn provider_heading(p: &ProviderId, cx: &Context<MalachiteRoot>) -> Div {
+    let t = cx.theme();
+    let (icon, tint) = brand(p, &t.colors);
+    line()
+        .flex_none()
+        .min_h(px(32.))
+        .gap(px(9.))
+        .child(glyph(icon).text_size(px(20.)).text_color(tint))
+        .child(div().font_weight(FontWeight::SEMIBOLD).text_size(t.metrics.text_lg).child(provider_label(p)))
+        .child(spacer())
+}
+
+fn table(c: &Colors) -> Div {
+    stack().flex_none().rounded(px(15.)).border_1().border_color(c.border).bg(c.surface).overflow_hidden()
+}
+
+fn cell() -> Div {
+    stack().flex_1().min_w_0().gap(px(3.))
+}
+
+fn subscription(name: &str, env: usize, pinned: bool, cx: &Context<MalachiteRoot>) -> Div {
+    let t = cx.theme();
+    cell()
+        .child(
+            line()
+                .gap(px(6.))
+                .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(name.to_owned()))
+                .when(pinned, |v| v.child(glyph(ic::PIN).text_color(t.colors.accent))),
+        )
+        .child(div().text_size(t.metrics.text_xs).text_color(t.colors.text_muted).child(ENVIRONMENTS[env]))
+}
+
+/// A table row with an icon and a muted message.
+fn notice(icon: &'static str, message: impl Into<SharedString>, cx: &Context<MalachiteRoot>) -> Div {
+    let t = cx.theme();
+    line()
+        .min_h(px(ROW_HEIGHT))
+        .px(px(ROW_INSET))
+        .gap(px(8.))
+        .text_size(t.metrics.text_sm)
+        .text_color(t.colors.text_muted)
+        .child(glyph(icon))
+        .child(message.into())
+}
+
+fn grouped(n: u128) -> String {
+    let mut digits = n.to_string();
+    let mut at = digits.len();
+    while at > 3 {
+        at -= 3;
+        digits.insert(at, ',');
+    }
+    digits
+}
+
+// Demo prices in dollars per million tokens are also microdollars per token.
+const INPUT_RATE: u128 = 2;
+const OUTPUT_RATE: u128 = 8;
+
+fn amounts(metric: Metric, (input, output): (u128, u128)) -> [u128; 3] {
+    let (i, o) = if metric == Metric::Cost { (input * INPUT_RATE, output * OUTPUT_RATE) } else { (input, output) };
+    [i, o, i + o]
+}
+
+// Use the same number of decimals throughout a table, retaining sub-cent usage.
+fn precision(rows: &[[u128; 3]]) -> usize {
+    (2..6).find(|&places| rows.iter().flatten().all(|n| n % 10u128.pow(6 - places) == 0)).unwrap_or(6) as usize
+}
+
+fn totals(rows: &[[u128; 3]]) -> [u128; 3] {
+    std::array::from_fn(|i| rows.iter().map(|row| row[i]).sum())
+}
+
+fn values(amounts: [u128; 3], decimals: Option<usize>) -> [String; 3] {
+    amounts.map(|n| match decimals {
+        None => grouped(n),
+        Some(places) => {
+            let fraction = format!("{:06}", n % 1_000_000);
+            format!("${}.{}", grouped(n / 1_000_000), &fraction[..places])
+        }
+    })
+}
+
+fn line() -> Div {
+    div().flex().items_center()
+}
+fn stack() -> Div {
+    div().flex().flex_col()
+}
+fn spacer() -> Div {
+    div().flex_1().min_w_0()
+}
+fn glyph(icon: &'static str) -> Div {
+    div().flex_none().font_family(ic::FONT).text_size(px(17.)).child(icon)
+}
+
+/// A focusable, clickable row control without content (see [`button`]).
+fn control(id: impl Into<ElementId>, label: SharedString, selected: bool, selectable: bool, cx: &Context<MalachiteRoot>) -> Stateful<Div> {
+    let t = cx.theme();
+    let c = &t.colors;
+    let hover = if selected { c.selected } else { c.hover };
+    let (ink, accent, focus_bg) = (c.text, c.accent, c.selected);
+    line()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .when(selectable, |d| d.aria_selected(selected))
+        .focusable()
+        .tab_stop(true)
+        .cursor_pointer()
+        .flex_none()
+        .h(t.metrics.row_height.max(px(32.)))
+        .gap(px(7.))
+        .px(px(10.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(transparent_black())
+        .whitespace_nowrap()
+        .text_color(if selected { c.text } else { c.text_muted })
+        .font_weight(FontWeight::MEDIUM)
+        .when(selected, |d| d.bg(c.accent_subtle).border_color(c.border_strong).text_color(c.accent).font_weight(FontWeight::SEMIBOLD))
+        .hover(move |s| s.bg(hover).text_color(ink))
+        .focus_visible(move |s| s.bg(focus_bg).border_color(accent).text_color(ink))
+}
+
+fn button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    icon: &'static str,
+    selected: bool,
+    action: Act,
+    cx: &Context<MalachiteRoot>,
+) -> Stateful<Div> {
+    let label = label.into();
+    let selectable = matches!(
+        &action,
+        Act::Page(_) | Act::Metric(_) | Act::Env(_) | Act::Pin(_) | Act::DefaultProvider(_) | Act::Contrast | Act::ReduceTransparency
+    );
+    control(id, label.clone(), selected, selectable, cx)
+        .when(!icon.is_empty(), |d| d.child(glyph(icon)))
+        .child(label)
+        .on_click(cx.listener(move |root, _, w, cx| {
+            cx.stop_propagation();
+            root.settings_action(action.clone(), w, cx)
+        }))
+}
+
+fn symbol(id: &'static str, label: &'static str, icon: &'static str, act: Act, cx: &Context<MalachiteRoot>) -> Stateful<Div> {
+    button(id, "", icon, false, act, cx).aria_label(label).px_0().gap_0().w(px(32.)).justify_center()
+}
+
+fn brand(p: &ProviderId, c: &Colors) -> (&'static str, Hsla) {
+    match p {
+        ProviderId::OpenAi => (ic::ATLAS, c.text),
+        ProviderId::ClaudeCode => (ic::QUILL, mlc_ui_theme::color_for("Quill")),
+        ProviderId::Xai => (ic::BOLT, mlc_ui_theme::color_for("Bolt")),
+        ProviderId::Custom(_) => (ic::IRIS, c.info),
+    }
+}
+
+impl MalachiteRoot {
+    pub(super) fn settings_view(&self, w: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let d = self.settings.as_ref()?;
+        let fallback;
+        let book = match accounts::read(cx) {
+            Some(book) => book,
+            None => {
+                fallback = Accounts::from_auth(&[]);
+                &fallback
+            }
+        };
+        let demo = book.is_demo();
+        let zoom = self.appearance.zoom;
+        let t = cx.theme();
+        let c = &t.colors;
+        let viewport = w.viewport_size();
+        let width = (viewport.width - px(64.)).min(px(1040.));
+        let compact = width < px(1020. + zoom.max(0) as f32 * 40.);
+        let inset = if compact { 18. } else { PAGE_INSET };
+        let height = (viewport.height - px(64.)).min(px(704.));
+        let mut header = line().flex_none().gap(px(4.)).h(px(68.)).px(px(inset - 10.));
+        for (i, (page, label, icon, _)) in PAGES.into_iter().enumerate() {
+            header = header.child(
+                button(("section", i), label, icon, d.page == page, Act::Page(page), cx)
+                    .tooltip(Tooltip::with_meta(label, keys::label(&format!("secondary-{}", i + 1)))),
+            );
+        }
+        let recent = d.refreshed.is_some_and(|start| start.elapsed() < REFRESHED_FOR);
+        let note = if recent { Some("Refreshed") } else { demo.then_some("Local preview") };
+        header = header
+            .child(spacer())
+            .when_some(note.filter(|_| !compact || zoom < 2), |h, note| {
+                h.child(div().text_size(t.metrics.text_xs).text_color(c.text_muted).mr(px(6.)).child(note))
+            })
+            .when(d.page != Page::Layout, |h| {
+                h.child(
+                    symbol("refresh-data", "Refresh status", if recent { ic::CHECK } else { ic::REFRESH }, Act::Refresh, cx)
+                        .tooltip(Tooltip::text("Refresh status")),
+                )
+            })
+            .child(
+                symbol("close-settings", "Close settings", ic::CLOSE, Act::Close, cx)
+                    .tooltip(Tooltip::with_meta("Close settings", keys::label("escape"))),
+            );
+        let content = match d.page {
+            Page::Usage => self.usage_view(d, book, compact, inset, cx),
+            Page::Providers => self.providers_view(d, book, inset, cx),
+            Page::Layout => self.layout_view(d, inset, cx),
+        };
+        let card = stack()
+            .id("settings-dialog")
+            .role(Role::Dialog)
+            .aria_label("Malachite settings")
+            .track_focus(&d.focus)
+            .tab_group()
+            .occlude()
+            .on_key_down(cx.listener(Self::settings_key))
+            .w(width)
+            .h(height)
+            .overflow_hidden()
+            .bg(c.background)
+            .border_1()
+            .border_color(c.border_strong)
+            .rounded(t.metrics.radius_lg + px(4.))
+            .shadow_lg()
+            .text_size(t.metrics.text_base)
+            .text_color(c.text)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(header)
+            .child(content);
+        let backdrop = line()
+            .id("settings-backdrop")
+            .occlude()
+            .w(viewport.width)
+            .h(viewport.height)
+            .justify_center()
+            .bg(black().opacity(0.12))
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|root, _, w, cx| {
+                    cx.stop_propagation();
+                    root.close_settings(w, cx)
+                }),
+            )
+            .child(card);
+        Some(
+            div()
+                .absolute()
+                .child(mlc_ui_theme::frost(10, None))
+                .child(
+                    deferred(anchored().position_mode(AnchoredPositionMode::Window).position(point(px(0.), px(0.))).child(backdrop))
+                        .priority(11),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn providers_view(&self, d: &Settings, book: &Accounts, inset: f32, cx: &Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let c = &t.colors;
+        let s = self.store.read(cx);
+        let demo = book.is_demo();
+        let active_id = book.active(s, self.active_room(cx)).map(|p| p.id);
+        let preferred = preferred_provider(s);
+        let mut body = stack()
+            .id("providers-body")
+            .debug_selector(|| "settings-page:providers".into())
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(inset))
+            .py(px(PAGE_VERTICAL))
+            .gap(px(SECTION_GAP));
+        body = body.child(if demo {
+            page_heading("Subscriptions", "Choose a default provider and manage demo subscriptions.", cx).child(
+                button(
+                    "follow-chat",
+                    "Follow active chat",
+                    if book.pinned.is_none() { ic::CHECK } else { ic::CHAT },
+                    book.pinned.is_none(),
+                    Act::Pin(None),
+                    cx,
+                )
+                .debug_selector(|| "settings:follow-chat".into()),
+            )
+        } else {
+            page_heading("Providers", "Sign in, choose the default provider for new agents and pick favorite models.", cx)
+        });
+        let mut providers: Vec<ProviderId> =
+            if demo { demo_providers().to_vec() } else { s.auth.iter().map(|a| a.provider.clone()).collect() };
+        if let Some(i) = d.manage.as_ref().and_then(|m| providers.iter().position(|p| p == m)) {
+            let first = providers.remove(i);
+            providers.insert(0, first);
+        }
+        if providers.is_empty() {
+            body = body.child(table(c).child(notice(ic::PLUG, "Sign-in status is not available yet. Refresh to try again.", cx)));
+        }
+        for (i, p) in providers.iter().enumerate() {
+            let auth = s.auth_for(p);
+            let default = preferred == *p;
+            let key = p.to_string();
+            let mut heading = provider_heading(p, cx).child(
+                button(
+                    ("preferred-provider", i),
+                    if default { "Default for agents" } else { "Set as default" },
+                    if default { ic::CHECK } else { "" },
+                    default,
+                    Act::DefaultProvider(p.clone()),
+                    cx,
+                )
+                .debug_selector({
+                    let key = key.clone();
+                    move || format!("settings:default:{key}")
+                }),
+            );
+            heading = heading.children(self.auth_control(i, p, auth, demo, cx));
+            if demo {
+                heading = heading.child(
+                    button(("add-plan", i), "Add subscription", ic::PLUS, false, Act::Edit(p.clone(), None), cx).debug_selector({
+                        let key = key.clone();
+                        move || format!("settings:add-plan:{key}")
+                    }),
+                );
+            }
+            let mut list = table(c);
+            let editor = d.editor.as_ref().filter(|e| e.provider == *p);
+            if demo {
+                list = self.plan_rows(list, d, book, p, editor, active_id, cx);
+            } else if let Some(edit) = editor {
+                list = list.child(edit_form(edit, cx));
+            } else {
+                list = list.child(account_row(p, auth, book, d.pending.as_ref() == Some(p), s, cx));
+            }
+            list = list.children(favorite_models(p, s, cx));
+            body = body.child(stack().flex_none().gap(px(SECTION_INNER)).child(heading).child(list));
+        }
+        body.into_any_element()
+    }
+
+    /// Sign in / out, an API key, or the delegated sign-in's note.
+    fn auth_control(&self, i: usize, p: &ProviderId, auth: Option<&AuthStatus>, demo: bool, cx: &Context<Self>) -> Option<AnyElement> {
+        let t = cx.theme();
+        let key = p.to_string();
+        let control = match &auth?.state {
+            AuthState::External { detail } => div()
+                .id(("auth-external", i))
+                .px(px(10.))
+                .text_size(t.metrics.text_sm)
+                .text_color(t.colors.text_muted)
+                .child(if *p == ProviderId::ClaudeCode || demo { "External sign-in" } else { "Built-in" })
+                .tooltip(Tooltip::text(detail.clone())),
+            AuthState::SignedIn { .. } => button(("auth", i), "Sign out", ic::USER, false, Act::SignOut(p.clone()), cx)
+                .debug_selector(move || format!("settings:sign-out:{key}"))
+                .when(demo, |b| b.tooltip(Tooltip::text("Simulated sign-out for this preview"))),
+            AuthState::SignedOut | AuthState::Error { .. } if demo || browser_sign_in(p).is_some() => {
+                button(("auth", i), "Sign in", ic::USER, false, Act::SignIn(p.clone()), cx)
+                    .debug_selector(move || format!("settings:sign-in:{key}"))
+                    .tooltip(Tooltip::text(if demo { "Simulated sign-in for this preview" } else { "Opens your browser to sign in" }))
+            }
+            AuthState::SignedOut | AuthState::Error { .. } => {
+                button(("auth", i), "Add API key", ic::USER, false, Act::ApiKey(p.clone()), cx)
+                    .debug_selector(move || format!("settings:api-key:{key}"))
+                    .tooltip(Tooltip::text("Stored by the daemon, never shown again"))
+            }
+        };
+        Some(control.into_any_element())
+    }
+
+    /// The demo subscriptions of `p` (with the add / edit form).
+    #[allow(clippy::too_many_arguments)]
+    fn plan_rows(
+        &self,
+        mut list: Div,
+        d: &Settings,
+        book: &Accounts,
+        p: &ProviderId,
+        editor: Option<&Editor>,
+        active_id: Option<usize>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let t = cx.theme();
+        let c = &t.colors;
+        let zoom = self.appearance.zoom;
+        let group = book.group(p, None);
+        if let Some(edit) = editor.filter(|e| matches!(e.edit, Edit::Plan { id: None, .. })) {
+            list = list.child(edit_form(edit, cx));
+        } else if group.is_empty() {
+            list = list.child(notice(ic::PLUG, "No subscriptions yet. Add one to track usage.", cx));
+        }
+        for (j, plan) in group.iter().enumerate() {
+            let id = plan.id;
+            let pinned = book.pinned == Some(id);
+            if let Some(edit) = editor.filter(|e| matches!(e.edit, Edit::Plan { id: Some(other), .. } if other == id)) {
+                list = list.child(edit_form(edit, cx));
+                continue;
+            }
+            let current = active_id == Some(id);
+            let mut row = line()
+                .flex_none()
+                .gap(px(12.))
+                .px(px(ROW_INSET))
+                .h(px(ROW_HEIGHT + zoom.max(0) as f32 * 2.))
+                .when(j > 0, |r| r.border_t_1().border_color(c.border))
+                .when(current, |r| r.bg(c.accent_subtle))
+                .child(subscription(&plan.name, plan.env, pinned, cx))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(132.))
+                        .text_size(t.metrics.text_sm)
+                        .text_color(c.text)
+                        .when(current, |v| v.child("In status bar")),
+                );
+            if d.remove == Some(id) {
+                row = row
+                    .child(glyph(ic::WARNING).text_color(c.danger))
+                    .child("Remove this subscription?")
+                    .child(button(("no", id), "Cancel", "", false, Act::Cancel, cx).track_focus(&d.cancel_remove))
+                    .child(button(("yes", id), "Remove", ic::TRASH, false, Act::Remove(id), cx).bg(c.diff_removed_bg).text_color(c.danger));
+            } else {
+                if let Some([short, week]) = plan.quota() {
+                    let quota = |label: &'static str, window: accounts::WindowUsage| {
+                        line()
+                            .w(px(186.))
+                            .justify_between()
+                            .text_size(t.metrics.text_sm)
+                            .child(div().text_color(c.text_muted).child(label))
+                            .child(div().font_family(t.fonts.mono.clone()).child(format!("{}% left", window.remaining())))
+                    };
+                    row = row.child(
+                        stack()
+                            .flex_none()
+                            .gap(px(3.))
+                            .mr(px(12.))
+                            .debug_selector(move || format!("settings:quota:{id}"))
+                            .child(quota("Weekly", week))
+                            .child(quota("5 hours", short)),
+                    );
+                }
+                row = row
+                    .child(
+                        button(
+                            ("pin", id),
+                            if pinned { "Unpin" } else { "Pin to bar" },
+                            if pinned { ic::UNPIN } else { ic::PIN },
+                            pinned,
+                            Act::Pin((!pinned).then_some(id)),
+                            cx,
+                        )
+                        .aria_label(format!(
+                            "{} · {} · {}",
+                            provider_label(p),
+                            plan.name,
+                            if pinned { "Unpin from status bar" } else { "Pin to status bar" },
+                        ))
+                        .w(px(146.))
+                        .justify_center(),
+                    )
+                    .child(button(("edit", id), "Edit", ic::PENCIL, false, Act::Edit(p.clone(), Some(id)), cx))
+                    .child(div().flex_none().w(px(32.)).when(group.len() > 1, |v| {
+                        v.child(
+                            button(("delete", id), "", ic::TRASH, false, Act::Remove(id), cx)
+                                .px_0()
+                                .gap_0()
+                                .w(px(32.))
+                                .justify_center()
+                                .aria_label(format!("Remove {} subscription", plan.name))
+                                .tooltip(Tooltip::text("Remove subscription")),
+                        )
+                    }));
+            }
+            list = list.child(row);
+        }
+        list
+    }
+
+    fn layout_view(&self, d: &Settings, inset: f32, cx: &Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let c = &t.colors;
+        let a = self.appearance;
+        let duplicate = self.dock.read(cx).active_tab().map(Command::Duplicate);
+        let mut actions = table(c);
+        let rows = [
+            duplicate.map(|cmd| (ic::COPY, "Duplicate view", "Add a copy of the active view to its pane", cmd)),
+            Some((ic::LAYOUT, "Parallel chats", "Show three conversations side by side", Command::Parallel)),
+            Some((ic::REFRESH, "Reset layout", "Restore Projects, Chat and the tool tabs", Command::Reset)),
+        ];
+        for (i, (icon, label, desc, command)) in rows.into_iter().flatten().enumerate() {
+            actions = actions.child(
+                button(("layout-option", i), label, icon, false, Act::Run(command), cx)
+                    .debug_selector(move || format!("settings:layout:{i}"))
+                    .rounded_none()
+                    .h(px(ROW_HEIGHT))
+                    .px(px(ROW_INSET))
+                    .gap(px(12.))
+                    .text_color(c.text)
+                    .when(i > 0, |b| b.border_t_1().border_color(c.border))
+                    .child(spacer())
+                    .child(div().min_w_0().truncate().text_size(t.metrics.text_sm).text_color(c.text_muted).child(desc))
+                    .child(glyph(ic::CHEVRON_RIGHT).text_color(c.text_muted)),
+            );
+        }
+        let size = line()
+            .h(px(ROW_HEIGHT + 10.))
+            .px(px(ROW_INSET))
+            .gap(px(12.))
+            .child(div().font_weight(FontWeight::MEDIUM).child("Text size"))
+            .child(spacer())
+            .when(a.zoom != 0, |v| v.child(button("reset-size", "Reset", "", false, Act::Zoom(0), cx)))
+            .child(
+                line()
+                    .rounded(t.metrics.radius)
+                    .bg(c.hover)
+                    .p(px(2.))
+                    .gap(px(4.))
+                    .child(
+                        symbol("smaller", "Smaller text", ic::MINUS, Act::Zoom(-1), cx)
+                            .debug_selector(|| "settings:zoom-out".into())
+                            .when(a.zoom <= *ZOOM_RANGE.start(), |b| b.opacity(0.4))
+                            .tooltip(Tooltip::with_meta("Smaller text", keys::label("secondary--"))),
+                    )
+                    .child(
+                        div()
+                            .w(px(64.))
+                            .text_center()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(format!("{} px", f32::from(t.metrics.text_base).round() as u32)),
+                    )
+                    .child(
+                        symbol("larger", "Larger text", ic::PLUS, Act::Zoom(1), cx)
+                            .debug_selector(|| "settings:zoom-in".into())
+                            .when(a.zoom >= *ZOOM_RANGE.end(), |b| b.opacity(0.4))
+                            .tooltip(Tooltip::with_meta("Larger text", keys::label("secondary-="))),
+                    ),
+            );
+        let appearance = table(c)
+            .child(size)
+            .child(preference_switch(
+                "reduce-transparency",
+                "Reduce transparency",
+                if a.contrast {
+                    "Solid backgrounds are required for high contrast."
+                } else {
+                    "Use solid backgrounds for the sidebar and window controls."
+                },
+                a.reduce_transparency || a.contrast,
+                a.contrast,
+                Act::ReduceTransparency,
+                cx,
+            ))
+            .child(preference_switch(
+                "contrast",
+                "High contrast",
+                "Strengthen borders, text and selected items.",
+                a.contrast,
+                false,
+                Act::Contrast,
+                cx,
+            ));
+        let fonts = mlc_ui_theme::assets::LICENSES.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(", ");
+        let about = table(c)
+            .child(
+                line()
+                    .min_h(px(ROW_HEIGHT))
+                    .px(px(ROW_INSET))
+                    .gap(px(12.))
+                    .child(
+                        cell()
+                            .child(div().font_weight(FontWeight::MEDIUM).child(format!("Malachite {}", env!("CARGO_PKG_VERSION"))))
+                            .child(div().text_size(t.metrics.text_sm).text_color(c.text_muted).child(format!("Bundled fonts: {fonts}"))),
+                    )
+                    .child(
+                        button("licenses", if d.licenses { "Hide licenses" } else { "Font licenses" }, ic::INFO, d.licenses, Act::Licenses, cx)
+                            .debug_selector(|| "settings:licenses".into()),
+                    ),
+            )
+            .when(d.licenses, |v| {
+                v.child(
+                    stack()
+                        .id("license-texts")
+                        .debug_selector(|| "settings:license-texts".into())
+                        .max_h(px(220.))
+                        .overflow_y_scroll()
+                        .gap(px(12.))
+                        .p(px(ROW_INSET))
+                        .border_t_1()
+                        .border_color(c.border)
+                        .bg(c.code_bg)
+                        .text_size(t.metrics.text_xs)
+                        .children(mlc_ui_theme::assets::LICENSES.iter().map(|(name, text)| {
+                            stack()
+                                .gap(px(4.))
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child(*name))
+                                .child(div().font_family(t.fonts.mono.clone()).text_color(c.text_muted).child(*text))
+                        })),
+                )
+            });
+        let section = |title: &'static str, content: Div| {
+            stack()
+                .flex_none()
+                .gap(px(SECTION_INNER))
+                .child(line().h(px(32.)).font_weight(FontWeight::SEMIBOLD).text_size(t.metrics.text_lg).child(title))
+                .child(content)
+        };
+        stack()
+            .id("layout-options")
+            .debug_selector(|| "settings-page:layout".into())
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(inset))
+            .py(px(PAGE_VERTICAL))
+            .gap(px(SECTION_GAP))
+            .child(page_heading("Layout", "Drag tabs between panes to rearrange your workspace.", cx))
+            .child(actions)
+            .child(section("Appearance", appearance))
+            .child(section("About", about))
+            .into_any_element()
+    }
+}
+
+/// The daemon account row of `p`: who is signed in, or how to sign in.
+fn account_row(p: &ProviderId, auth: Option<&AuthStatus>, book: &Accounts, pending: bool, s: &AppStore, cx: &Context<MalachiteRoot>) -> Div {
+    let t = cx.theme();
+    let c = &t.colors;
+    let account = book.group(p, None).first().map(|plan| plan.name.clone());
+    let (title, detail, tone) = match auth.map(|a| &a.state) {
+        Some(AuthState::SignedIn { .. }) => (account.unwrap_or_else(|| "Signed in".into()), "Signed in".to_string(), c.text_muted),
+        Some(AuthState::External { detail }) => (account.unwrap_or_else(|| "External sign-in".into()), detail.clone(), c.text_muted),
+        Some(AuthState::Error { message }) => ("Sign-in failed".into(), message.clone(), c.danger),
+        Some(AuthState::SignedOut) | None => (
+            "Not signed in".into(),
+            match browser_sign_in(p) {
+                Some(account) => format!("Sign in with your {account} account."),
+                None => "Add an API key to use this provider.".to_string(),
+            },
+            c.text_muted,
+        ),
+    };
+    let detail = if pending { "Finish signing in in your browser.".to_string() } else { detail };
+    let agents = s.agents.values().filter(|a| a.spec.provider == *p).count();
+    line()
+        .min_h(px(ROW_HEIGHT))
+        .px(px(ROW_INSET))
+        .py(px(10.))
+        .gap(px(12.))
+        .child(
+            cell()
+                .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(div().text_size(t.metrics.text_xs).text_color(tone).child(detail)),
+        )
+        .child(div().flex_none().text_size(t.metrics.text_sm).text_color(c.text_muted).child(match agents {
+            0 => "No agents".to_string(),
+            1 => "1 agent".to_string(),
+            n => format!("{n} agents"),
+        }))
+}
+
+/// The models of `p` with favorite toggles (favorites lead the chat's model
+/// picker; the first nine get ⌘1…⌘9 there).
+fn favorite_models(p: &ProviderId, s: &AppStore, cx: &Context<MalachiteRoot>) -> Option<Div> {
+    let t = cx.theme();
+    let c = &t.colors;
+    let models: Vec<_> = s.models.iter().filter(|m| m.provider == *p).collect();
+    if models.is_empty() {
+        return None;
+    }
+    let favorites = &s.prefs.favorite_models;
+    let mut row = line()
+        .flex_wrap()
+        .gap(px(6.))
+        .px(px(ROW_INSET))
+        .py(px(10.))
+        .border_t_1()
+        .border_color(c.border)
+        .child(div().mr(px(4.)).text_size(t.metrics.text_sm).text_color(c.text_muted).child("Favorite models"));
+    for m in models {
+        let favorite = favorites.iter().position(|id| *id == m.id);
+        let id = m.id.clone();
+        let selector = format!("settings:favorite:{id}");
+        row = row.child(
+            control(ElementId::Name(format!("favorite:{p}:{id}").into()), format!("{} {}", if favorite.is_some() { "Remove favorite" } else { "Favorite" }, m.display_name).into(), favorite.is_some(), true, cx)
+                .h(px(28.))
+                .debug_selector(move || selector)
+                .tooltip(Tooltip::with_meta(if favorite.is_some() { "Remove from favorites" } else { "Add to favorites" }, m.id.clone()))
+                .child(glyph(ic::STAR).text_size(px(14.)).text_color(if favorite.is_some() { c.warning } else { c.text_faint }))
+                .child(m.display_name.clone())
+                .when_some(favorite.filter(|n| *n < 9), |v, n| {
+                    v.child(div().text_size(t.metrics.text_xs).text_color(c.text_muted).child(keys::label(&format!("secondary-{}", n + 1))))
+                })
+                .on_click(cx.listener(move |root, _, w, cx| {
+                    cx.stop_propagation();
+                    root.settings_action(Act::Favorite(id.clone()), w, cx)
+                })),
+        );
+    }
+    Some(row)
+}
+
+fn preference_switch(
+    id: &'static str,
+    title: &'static str,
+    description: &'static str,
+    on: bool,
+    disabled: bool,
+    act: Act,
+    cx: &Context<MalachiteRoot>,
+) -> Div {
+    let t = cx.theme();
+    line()
+        .min_h(px(ROW_HEIGHT + 10.))
+        .gap(px(16.))
+        .py(px(12.))
+        .px(px(ROW_INSET))
+        .border_t_1()
+        .border_color(t.colors.border)
+        .child(
+            stack()
+                .flex_1()
+                .min_w_0()
+                .gap(px(3.))
+                .child(div().font_weight(FontWeight::MEDIUM).child(title))
+                .child(div().text_size(t.metrics.text_sm).text_color(t.colors.text_muted).child(description)),
+        )
+        .child(
+            div().debug_selector(move || format!("settings:switch:{id}")).child(
+                mlc_ui_kit::Switch::new(id, on)
+                    .aria_label(title)
+                    .disabled(disabled)
+                    .on_change(cx.listener(move |this, _: &bool, w, cx| this.settings_action(act.clone(), w, cx))),
+            ),
+        )
+}
+
+/// The inline form: a subscription's name and environment, or an API key.
+fn edit_form(e: &Editor, cx: &Context<MalachiteRoot>) -> Div {
+    let t = cx.theme();
+    let c = &t.colors;
+    let mut row = line().gap(px(8.)).child(div().flex_1().min_w_0().child(e.input.clone()));
+    let busy = e.edit == Edit::ApiKey { busy: true };
+    if let Edit::Plan { env, .. } = e.edit {
+        row = row.child(div().text_color(c.text_muted).text_size(t.metrics.text_sm).child("Environment"));
+        for (i, label) in ENVIRONMENTS.iter().enumerate() {
+            row = row.child(button(("env", i), *label, "", i == env, Act::Env(i), cx));
+        }
+    }
+    stack()
+        .gap(px(6.))
+        .p(px(12.))
+        .bg(c.code_bg)
+        .border_t_1()
+        .border_b_1()
+        .border_color(c.border_strong)
+        .child(
+            row.child(button("cancel-edit", "Cancel", "", false, Act::Cancel, cx)).child(
+                button("save-edit", if busy { "Saving…" } else { "Save" }, ic::CHECK, false, Act::Save, cx)
+                    .debug_selector(|| "settings:save".into())
+                    .bg(c.accent_subtle)
+                    .text_color(c.accent),
+            ),
+        )
+        .when_some(e.error.clone(), |v, msg| {
+            v.child(line().gap(px(6.)).text_color(c.danger).text_size(t.metrics.text_sm).child(glyph(ic::WARNING)).child(msg))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Metric, amounts, grouped, precision, totals, values};
+
+    #[test]
+    fn token_totals_keep_every_digit() {
+        let rows = [amounts(Metric::Tokens, (154_200, 24_800)), amounts(Metric::Tokens, (81_300, 8_900))];
+        assert_eq!(values(rows[0], None), ["154,200", "24,800", "179,000"]);
+        assert_eq!(values(totals(&rows), None), ["235,500", "33,700", "269,200"]);
+        assert_eq!(grouped(1_000_000), "1,000,000");
+        assert_eq!(grouped(0), "0");
+    }
+
+    #[test]
+    fn estimated_cost_uses_the_same_totals_as_tokens() {
+        let rows = [amounts(Metric::Cost, (154_200, 24_800)), amounts(Metric::Cost, (81_300, 8_900))];
+        let decimals = Some(precision(&rows));
+        assert_eq!(values(rows[0], decimals), ["$0.3084", "$0.1984", "$0.5068"]);
+        assert_eq!(values(totals(&rows), decimals), ["$0.4710", "$0.2696", "$0.7406"]);
+        assert_eq!(totals(&rows), amounts(Metric::Cost, (235_500, 33_700)));
+    }
+
+    #[test]
+    fn a_single_token_is_distinct_from_zero_cost() {
+        let rows = [amounts(Metric::Cost, (0, 0)), amounts(Metric::Cost, (1, 0))];
+        assert_eq!(precision(&rows[..1]), 2);
+        assert_eq!(values(rows[0], Some(2))[2], "$0.00");
+        assert_eq!(values(rows[1], Some(precision(&rows)))[2], "$0.000002");
+        use super::usage::display_amount;
+        assert_eq!(display_amount(Metric::Cost, 0), "$0.00");
+        assert_eq!(display_amount(Metric::Cost, rows[1][2]), "<$0.01");
+        assert_eq!(display_amount(Metric::Cost, 995_000), "$1.00");
+    }
+}

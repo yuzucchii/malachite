@@ -38,9 +38,11 @@
 //!
 //! The optional top-level `widget` node (it must then be the only top-level
 //! node) gives the tab title (argument or `title=`, may be a template) and
-//! `icon=` (a unicode glyph); it also accepts `gap`, `padding`, `scroll`
-//! (default `#true`), `bg`, `color`. Without it, the top-level nodes form the
-//! body and the title is the file name.
+//! `icon=` (a unicode glyph such as `"◉"`, or a Phosphor code point; without
+//! it the tab shows the generic layout glyph); it also accepts `gap`,
+//! `padding`, `scroll` (default `#true`), `bg`, `color`. Without it, the
+//! top-level nodes form the body and the title is the file name. Unless the
+//! `widget` node sets `padding`, the body gets the standard panel insets.
 //!
 //! ## Nodes
 //!
@@ -69,9 +71,10 @@
 //! semibold, bold), `mono=#true`, `truncate=#true` (one line with "…"),
 //! `tooltip="…"`.
 //!
-//! Colors are theme tokens: `text` `muted` `faint` `accent` `accent-text`
-//! `accent-subtle` `success` `warning` `danger` `info` `background` `surface`
-//! `elevated` `sidebar` `border` `border-strong` `selected` `hover` `code`
+//! Colors are theme tokens: `text` `muted` `faint` `accent` `accent-hover`
+//! `accent-text` `accent-subtle` `success` `warning` `danger` `info`
+//! `background` `surface` `elevated` `sidebar` `border` `border-strong`
+//! `selected` `hover` `code` `code-text` `added` `removed` `scrollbar`
 //! `idle` `busy` `waiting` `error`; state names (`thinking` `running_tool`
 //! `awaiting_permission` `failed` `stopped` `finished` `running` `overdue`
 //! `deprioritized` `terminating` `exited` `connected` `disconnected`
@@ -160,7 +163,8 @@
 //!
 //! [`register`] (called by the app after `mlc_ui_workspace::init` and
 //! `AppStore::init`) creates the widgets dir if missing, loads every file,
-//! registers the kinds and starts the watcher. The watcher thread ends when
+//! registers the kinds (with their tab glyph and [`kind_traits`], kept in step
+//! with each reload) and starts the watcher. The watcher thread ends when
 //! the app quits. `open_widget` calls the handler installed with
 //! [`set_open_widget_handler`], else dispatches the [`OpenWidget`] action.
 
@@ -179,7 +183,7 @@ use gpui::{AppContext as _, Entity};
 pub use action::{ACTIONS, Action, ActionKind, ActionSpec, parse_action, parse_duration, parse_room_id, room_id};
 pub use ast::{ParseError, WidgetDoc, parse_widget};
 pub use bind::{Path, Scope, Template};
-pub use library::{DEBOUNCE, GlobalKdlLibrary, KIND_PREFIX, KdlFile, KdlLibrary, kind_of};
+pub use library::{DEBOUNCE, GlobalKdlLibrary, KIND_PREFIX, KdlFile, KdlLibrary, icon_of, kind_of, kind_traits};
 pub use resolve::{RNode, Resolved, resolve};
 pub use snapshot::{build_snapshot, snapshot_hash};
 pub use widget::{KdlWidget, OpenWidget, set_open_widget_handler, theme_color};

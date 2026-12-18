@@ -4,10 +4,12 @@
 //! daemons may run without an end.
 
 use crate::format::{format_bytes, format_cores, state_label, truncate};
+use crate::glyph;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, Context, Entity, FocusHandle, FontWeight, SharedString, Subscription, Window, div, px};
+use gpui::{AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, FontWeight, SharedString, Subscription, Window, div, px};
 use mlc_protocol::subzero::{DaemonInfo, RestartPolicy};
-use mlc_ui_kit::{Button, ButtonSize, Label, Switch, icons};
+use mlc_ui_kit::panel;
+use mlc_ui_kit::{Button, ButtonSize, IconButton, Switch, icons};
 use mlc_ui_state::{AppStore, SubzeroLink};
 use mlc_ui_theme::{ActiveTheme, Theme};
 use mlc_ui_workspace::Widget;
@@ -43,7 +45,7 @@ impl DaemonsWidget {
     /// Daemons currently listed (sorted by name).
     pub fn daemons(&self) -> &[DaemonInfo] { &self.daemons }
 
-    fn render_daemon(&self, d: &DaemonInfo, t: &Theme) -> AnyElement {
+    fn render_daemon(&self, ix: usize, d: &DaemonInfo, t: &Theme) -> AnyElement {
         let c = &t.colors;
         let name = d.name.clone();
         let (s1, s2) = (self.store.clone(), self.store.clone());
@@ -68,31 +70,29 @@ impl DaemonsWidget {
             limits.push(format!("cpu {}", format_cores(cpu)));
         }
         limits.push(restart.to_string());
+        let path = d.path.display().to_string();
+        let copy = path.clone();
         div()
             .id(SharedString::from(format!("sz-daemon-{name}")))
             .flex()
+            .flex_none()
             .flex_col()
-            .gap(px(6.))
-            .p(px(10.))
-            .rounded(t.metrics.radius)
-            .border_1()
-            .border_color(if d.enabled { c.border_strong } else { c.border })
-            .bg(c.surface)
+            .gap(px(8.))
+            .when(ix > 0, |el| el.pt(px(12.)).border_t_1().border_color(c.border))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(div().text_color(c.text_muted).child(icons::GEAR))
-                    .child(div().font_weight(FontWeight::SEMIBOLD).truncate().child(name.clone()))
-                    .child(div().size(px(7.)).rounded_full().bg(status.1))
-                    .child(div().text_size(t.metrics.text_xs).text_color(status.1).child(status.0))
-                    .child(div().flex_1())
+                    .child(glyph(icons::GEAR, px(16.)).text_color(if d.enabled { c.text_muted } else { c.text_faint }))
+                    .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).truncate().child(name.clone()))
                     .child(
-                        Switch::new(SharedString::from(format!("sz-daemon-enable-{name}")), d.enabled).on_change(move |on, _, cx| {
-                            let name = n1.clone();
-                            s1.update(cx, |s, cx| if *on { s.daemon_enable(name, cx) } else { s.daemon_disable(name, cx) }).detach();
-                        }),
+                        Switch::new(SharedString::from(format!("sz-daemon-enable-{name}")), d.enabled)
+                            .aria_label(format!("Enable {name}"))
+                            .on_change(move |on, _, cx| {
+                                let name = n1.clone();
+                                s1.update(cx, |s, cx| if *on { s.daemon_enable(name, cx) } else { s.daemon_disable(name, cx) }).detach();
+                            }),
                     ),
             )
             .when_some(d.header.description.clone(), |el, desc| {
@@ -102,17 +102,19 @@ impl DaemonsWidget {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(6.))
                     .text_size(t.metrics.text_xs)
-                    .text_color(c.text_faint)
-                    .child(div().child(format!("{} restart{}", d.restarts, if d.restarts == 1 { "" } else { "s" })))
-                    .child(div().child("·"))
-                    .child(div().truncate().child(limits.join(" · ")))
-                    .child(div().flex_1())
+                    .text_color(c.text_muted)
+                    .child(div().flex_none().size(px(7.)).rounded_full().bg(status.1))
+                    .child(div().flex_none().text_color(status.1).child(status.0))
+                    .child(div().flex_none().text_color(c.text_faint).child("·"))
+                    .child(div().flex_none().child(format!("{} restart{}", d.restarts, if d.restarts == 1 { "" } else { "s" })))
+                    .child(div().flex_none().text_color(c.text_faint).child("·"))
+                    .child(div().flex_1().min_w_0().truncate().child(limits.join(" · ")))
                     .child(
                         Button::subtle(SharedString::from(format!("sz-daemon-restart-{name}")), "Restart")
                             .icon(icons::REFRESH)
-                            .size(ButtonSize::Xs)
+                            .size(ButtonSize::Sm)
                             .disabled(!d.enabled)
                             .tooltip(if d.enabled { "Restart the daemon" } else { "Enable the daemon first" })
                             .on_click(move |_, _, cx| s2.update(cx, |s, cx| s.daemon_restart(n2.clone(), cx)).detach()),
@@ -120,11 +122,31 @@ impl DaemonsWidget {
             )
             .child(
                 div()
-                    .font_family(t.fonts.mono.clone())
-                    .text_size(t.metrics.text_xs)
-                    .text_color(c.text_faint)
-                    .truncate()
-                    .child(truncate(&d.path.display().to_string(), 120)),
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .pl(px(10.))
+                    .pr(px(4.))
+                    .py(px(2.))
+                    .rounded(t.metrics.radius_sm)
+                    .bg(c.code_bg)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_ellipsis_middle()
+                            .font_family(t.fonts.mono.clone())
+                            .text_size(t.metrics.text_xs)
+                            .text_color(c.text_muted)
+                            .child(truncate(&path, 240)),
+                    )
+                    .child(
+                        IconButton::new(SharedString::from(format!("sz-daemon-copy-{name}")), icons::COPY)
+                            .size(ButtonSize::Sm)
+                            .tooltip("Copy script path")
+                            .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))),
+                    ),
             )
             .into_any_element()
     }
@@ -134,58 +156,63 @@ impl Render for DaemonsWidget {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme().clone();
         let c = &t.colors;
-        let cards: Vec<AnyElement> = self.daemons.iter().map(|d| self.render_daemon(d, &t)).collect();
+        let cards: Vec<AnyElement> = self.daemons.iter().enumerate().map(|(ix, d)| self.render_daemon(ix, d, &t)).collect();
         let enabled = self.daemons.iter().filter(|d| d.enabled).count();
+        let summary = match self.daemons.len() {
+            0 => "No daemons".to_string(),
+            n => format!("{enabled} of {n} enabled"),
+        };
         let notice = match &self.link {
             SubzeroLink::Connected => None,
             SubzeroLink::Unknown => Some("Connecting to sub-zero…".to_string()),
             SubzeroLink::Unavailable(r) => Some(format!("sub-zero not connected: {r}")),
         };
-        div()
+        panel::body(cx)
             .id("sz-daemons")
             .track_focus(&self.focus)
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(c.background)
-            .text_color(c.text)
-            .font_family(t.fonts.ui.clone())
-            .text_size(t.metrics.text_base)
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(12.))
-                    .py(px(8.))
-                    .border_b_1()
-                    .border_color(c.border)
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Daemons"))
-                    .child(Label::faint(format!("{enabled} enabled")).small()),
-            )
+            .overflow_y_scroll()
+            .child(panel::context(summary, cx))
             .when_some(notice, |d, n| {
-                d.child(div().px(px(12.)).py(px(6.)).text_size(t.metrics.text_xs).text_color(c.warning).child(n))
+                d.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(t.metrics.text_sm)
+                        .text_color(c.warning)
+                        .child(glyph(icons::WARNING, px(16.)))
+                        .child(div().flex_1().min_w_0().child(n)),
+                )
+            })
+            .child(div().id("sz-daemons-list").flex().flex_none().flex_col().gap(px(12.)).children(cards))
+            .when(self.daemons.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(8.))
+                        .py(px(24.))
+                        .child(glyph(icons::GEAR, px(20.)).text_color(c.text_muted))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child("No daemons"))
+                        .child(
+                            div()
+                                .text_center()
+                                .text_size(t.metrics.text_sm)
+                                .text_color(c.text_muted)
+                                .child("Make one from a long-running process in Processes (Make daemon…)."),
+                        ),
+                )
             })
             .child(
                 div()
-                    .id("sz-daemons-list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p(px(10.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .children(cards)
-                    .when(self.daemons.is_empty(), |d| d.child(Label::muted("No daemons.")))
-                    .child(
-                        div()
-                            .pt(px(4.))
-                            .text_size(t.metrics.text_xs)
-                            .text_color(c.text_faint)
-                            .child("Daemons are bash scripts in daemons/. Only enabled daemons may run without an end."),
-                    ),
+                    .flex_none()
+                    .pt(px(4.))
+                    .text_size(t.metrics.text_xs)
+                    .text_color(c.text_faint)
+                    .child("Daemons are bash scripts in daemons/. Only enabled daemons may run without an end."),
             )
     }
 }

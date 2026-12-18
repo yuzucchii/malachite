@@ -39,6 +39,12 @@ pub trait Widget: Render {
     fn closable(&self, _cx: &App) -> bool {
         true
     }
+    /// Compact, independently reactive controls beside the active tab. The dock fetches it
+    /// from the live widget on every render (it never keeps the view), so hidden tabs have
+    /// none. Default: none.
+    fn toolbar(&self) -> Option<AnyView> {
+        None
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -49,6 +55,7 @@ struct WidgetVTable {
     save_state: fn(&AnyView, &App) -> Value,
     focus_handle: fn(&AnyView, &App) -> Option<FocusHandle>,
     closable: fn(&AnyView, &App) -> bool,
+    toolbar: fn(&AnyView, &App) -> Option<AnyView>,
 }
 
 fn entity<W: Widget>(view: &AnyView) -> Entity<W> {
@@ -67,6 +74,7 @@ impl WidgetVTable {
             save_state: |v, cx| entity::<W>(v).read(cx).save_state(cx),
             focus_handle: |v, cx| entity::<W>(v).read(cx).focus_handle(cx),
             closable: |v, cx| entity::<W>(v).read(cx).closable(cx),
+            toolbar: |v, cx| entity::<W>(v).read(cx).toolbar(),
         }
     }
 }
@@ -129,6 +137,11 @@ impl AnyWidget {
         (self.vtable.closable)(&self.view, cx)
     }
 
+    /// The widget's tab-strip toolbar (see [`Widget::toolbar`]).
+    pub fn toolbar(&self, cx: &App) -> Option<AnyView> {
+        (self.vtable.toolbar)(&self.view, cx)
+    }
+
     /// `{kind, state}` for persistence.
     pub fn snapshot(&self, cx: &App) -> WidgetSnapshot {
         WidgetSnapshot { kind: self.kind(cx).to_string(), state: self.save_state(cx) }
@@ -156,6 +169,25 @@ pub struct WidgetKindInfo {
     pub label: SharedString,
 }
 
+/// Static facts about a kind that the dock needs without a live widget (hidden tabs have
+/// none). Declared by the crate that registers the kind ([`WidgetRegistry::set_traits`] or
+/// [`WidgetRegistry::register_with`]); undeclared kinds get the defaults.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct KindTraits {
+    /// Minimum pane size (logical px, tab strip included) at text size ≤ 15; it grows with
+    /// larger text. `None`: 200×160.
+    pub min_size: Option<(f32, f32)>,
+    /// A tool view: two tools sharing a pane collapse into the compact switcher.
+    pub tool: bool,
+    /// Drawn without the pane card (e.g. the sidebar). It also handles its own tree-row
+    /// drops, so `WidgetDrag::View { row: Some(..) }` is not dropped onto it.
+    pub frameless: bool,
+    /// Not offered by the view launcher (contextual views: sidebar, forum, palette, …).
+    pub hidden_from_launcher: bool,
+    /// Extra launcher search words.
+    pub keywords: SharedString,
+}
+
 /// Global map from widget kind to factory. Install with [`crate::init`]; register with
 /// [`register_widget`] or `cx.default_global::<WidgetRegistry>().register(..)`.
 #[derive(Default)]
@@ -166,6 +198,8 @@ pub struct WidgetRegistry {
     /// Tab-strip glyph per kind, for tabs whose widget isn't alive (declared with
     /// [`WidgetRegistry::set_icon`] or learned from the first live widget of the kind).
     icons: HashMap<SharedString, SharedString>,
+    /// Dock facts per kind (see [`KindTraits`]).
+    traits: HashMap<SharedString, KindTraits>,
 }
 
 impl Global for WidgetRegistry {}
@@ -184,6 +218,19 @@ impl WidgetRegistry {
         }
         self.factories.insert(kind, (label.into(), Rc::new(factory)));
         self
+    }
+
+    /// [`WidgetRegistry::register`] plus [`WidgetRegistry::set_traits`].
+    pub fn register_with(
+        &mut self,
+        kind: impl Into<SharedString>,
+        label: impl Into<SharedString>,
+        traits: KindTraits,
+        factory: impl Fn(Value, &mut Window, &mut App) -> AnyWidget + 'static,
+    ) -> &mut Self {
+        let kind = kind.into();
+        self.register(kind.clone(), label, factory);
+        self.set_traits(kind, traits)
     }
 
     pub fn contains(&self, kind: &str) -> bool {
@@ -209,6 +256,22 @@ impl WidgetRegistry {
     /// Tab glyph for `kind` (see [`WidgetRegistry::set_icon`]).
     pub fn icon(&self, kind: &str) -> Option<SharedString> {
         self.icons.get(kind).cloned()
+    }
+
+    /// Declares the dock facts for `kind` (minimum size, tool/frameless, launcher
+    /// visibility, search words). Replaces earlier traits; independent of registration order.
+    pub fn set_traits(&mut self, kind: impl Into<SharedString>, traits: KindTraits) -> &mut Self {
+        self.traits.insert(kind.into(), traits);
+        self
+    }
+
+    /// The traits declared for `kind`, or the defaults.
+    pub fn traits(&self, kind: &str) -> KindTraits {
+        self.traits.get(kind).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn traits_ref(&self, kind: &str) -> Option<&KindTraits> {
+        self.traits.get(kind)
     }
 
     /// Records the icon of a live widget of `kind` unless one was declared.

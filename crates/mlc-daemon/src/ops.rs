@@ -213,6 +213,7 @@ pub(crate) async fn delete_channel(core: &Arc<Core>, id: ChannelId) -> RpcResult
     core.store.delete_channel(id)?;
     for a in &removed {
         core.policy.forget_agent(a.id);
+        core.forget_fork_context(a.id);
         core.publish(Event::AgentRemoved { id: a.id, category: ch.category });
         let dir = a.workdir.clone();
         tokio::task::spawn_blocking(move || {

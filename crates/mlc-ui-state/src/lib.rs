@@ -2,7 +2,10 @@
 //!
 //! * [`DataSource`] — `call(Request)` + `events()`; implemented by
 //!   [`DaemonSource`] (dedicated Tokio thread, auto-start + reconnect) and
-//!   [`MockSource`] (in-memory protocol with a fake streaming agent).
+//!   [`MockSource`] (in-memory protocol with a fake streaming agent; its
+//!   data is a [`MockSeed`]: the tests' demo by default,
+//!   [`MockSource::showcase`] for `malachite --mock`, or
+//!   [`MockSource::empty`]; every mock project serves a fixture file tree).
 //! * [`StoreState`] — plain data + event reducer (gpui-free, unit tested).
 //! * [`AppStore`] — the gpui entity views read (`Deref<Target = StoreState>`)
 //!   and call actions on. Install with [`AppStore::init`], fetch with
@@ -25,6 +28,25 @@
 //!   content), [`RoomHistory::revision`] (one room's history) and
 //!   [`SubzeroState::revision`]. Views compare the ones they render before
 //!   calling `cx.notify()`.
+//! * Management — rename / remove by [`Surface`] (`AppStore::rename`,
+//!   `AppStore::remove`), `clear_room`, `update_agent`, `fork_room` and the
+//!   read-only project files (`list_files`, `read_file`, `outline`).
+//!   [`StoreState::can`] turns false for a [`ManageAction`] an older mlcd
+//!   does not implement: all of them at once when the store's probe on each
+//!   (re)connect (a `ListFiles` of a project that cannot exist) finds an mlcd
+//!   that predates them, or one by one as requests are refused.
+//! * Copies — `AppStore::replicate` (channel, post, agent, message, forum;
+//!   structure only or with history) and `AppStore::clone_project` (a new
+//!   project on a folder the person chooses), composed from `Create*` /
+//!   `SpawnAgent` / `ForkRoom`.
+//! * Delivery queue — [`QueueMode`] jobs per conversation (`AppStore::enqueue`,
+//!   `pause_queue`, `move_job`, `remove_job`, `queue`, `active_queues`,
+//!   `latest_delivery`), session only, posted like `post_message` and
+//!   followed through events; [`AppStore::queue_revision`] /
+//!   [`StoreEvent::QueueChanged`] signal changes.
+//! * [`UiPrefs`] — client-side preferences in [`StoreState::prefs`] with
+//!   `AppStore` setters; [`show_menu`] / [`ContextMenu`] — context menus
+//!   raised by nav and chat, handled by the app.
 //!
 //! ```ignore
 //! let source: Arc<dyn DataSource> = if mock { Arc::new(MockSource::new()) } else { Arc::new(DaemonSource::start()?) };
@@ -35,20 +57,27 @@
 
 pub mod agentic;
 mod daemon;
+mod menu;
 mod mock;
+mod prefs;
+mod queue;
+mod replicate;
 mod source;
 mod state;
 mod store;
 
 pub use daemon::{DaemonOptions, DaemonSource, find_mlcd};
-pub use mock::{MockOptions, MockSource};
+pub use menu::{ContextMenu, MenuHandler, Surface, show_menu};
+pub use mock::{MockOptions, MockSeed, MockSource};
+pub use queue::{Delivery, MAX_RECENT_DELIVERIES, QueueJob, QueueJobId, QueueMode, QueueSnapshot};
+pub use prefs::{FAVORITE_MODELS_SETTING, ModelAccount, PREFERRED_PROVIDER_SETTING, UiPrefs};
 pub use source::{BoxFuture, ConnectionState, DataSource, SourceEvent};
 pub use state::{
-    AttentionReason, EnforcementNotice, Followup, HISTORY_PAGE, LoadState, PREVIEW_CHARS, REFRESH_PAGE, RollbackNotice, RoomHistory,
-    RoomMeta, StoreState, SubzeroLink, SubzeroState,
+    AttentionReason, EnforcementNotice, Followup, HISTORY_PAGE, LoadState, ManageAction, PREVIEW_CHARS, REFRESH_PAGE, RollbackNotice,
+    RoomHistory, RoomMeta, StoreState, SubzeroLink, SubzeroState,
 };
 pub use agentic::{CommandReply, ComposerToken, MentionCandidate, PostNotice, SlashSuggestion};
-pub use store::{AppStore, FinishedMerge, GlobalAppStore, RoomInterest, StoreEvent, is_not_found};
+pub use store::{AppStore, FinishedMerge, GlobalAppStore, RoomInterest, StoreEvent, is_not_found, is_unsupported};
 
 use std::sync::Arc;
 

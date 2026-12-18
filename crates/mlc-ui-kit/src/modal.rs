@@ -4,12 +4,13 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnchoredPositionMode, AnyElement, App, ClickEvent, ElementId, FontWeight, Hsla, MouseButton,
-    Pixels, SharedString, Window, actions, anchored, deferred, div, point, prelude::*, px,
+    AnchoredPositionMode, AnyElement, App, ClickEvent, ElementId, FontWeight, Hsla, MouseButton, Pixels, SharedString, Window,
+    actions, anchored, deferred, div, point, prelude::*, px,
 };
 use mlc_ui_theme::ActiveTheme;
 
-use crate::button::IconButton;
+use crate::Tooltip;
+use crate::button::{IconButton, focus_ring};
 
 actions!(mlc_kit, [Cancel, Confirm]);
 
@@ -18,6 +19,71 @@ pub const MODAL_CONTEXT: &str = "MlcModal";
 
 type Handler = Rc<dyn Fn(&(), &mut Window, &mut App)>;
 type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// A drag target lives beside the scroll container, so it never obscures inputs.
+/// `owner` is the view that draws the modal: it alone re-renders when the rail scrolls.
+fn scroll_rail(scroll: &gpui::ScrollHandle, color: Hsla, owner: gpui::EntityId) -> gpui::AnyElement {
+    use gpui::{Bounds, DragMoveEvent, Empty, canvas, fill, size};
+    struct Grip(std::cell::Cell<Pixels>);
+    let metrics = |s: &gpui::ScrollHandle| {
+        let view = s.bounds().size.height;
+        let max = s.max_offset().y;
+        if max <= px(0.) || view <= px(40.) {
+            return None;
+        }
+        let height = (view * (view / (view + max))).clamp(px(32.), view - px(4.));
+        let top = (view - height) * (-s.offset().y / max).clamp(0., 1.);
+        Some((top, height, view - height, max))
+    };
+    let paint = scroll.clone();
+    let press = scroll.clone();
+    let drag = scroll.clone();
+    div()
+        .id("modal-rail")
+        .absolute()
+        .right_0()
+        .top_0()
+        .bottom_0()
+        .w(px(12.))
+        .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+            if let Some((top, height, travel, max)) = metrics(&press) {
+                let y = ev.position.y - press.bounds().top();
+                if y < top || y > top + height {
+                    press.set_offset(point(px(0.), -max * ((y - height * 0.5) / travel).clamp(0., 1.)));
+                    cx.notify(owner);
+                }
+            }
+        })
+        .on_drag(Grip(Default::default()), {
+            let scroll = scroll.clone();
+            move |grip, pos, _, cx| {
+                if let Some((top, height, _, _)) = metrics(&scroll) {
+                    grip.0.set((pos.y - top).clamp(px(0.), height))
+                }
+                cx.new(|_| Empty)
+            }
+        })
+        .on_drag_move(move |ev: &DragMoveEvent<Grip>, _, cx| {
+            if let Some((_, _, travel, max)) = metrics(&drag) {
+                let y = ev.event.position.y - ev.bounds.top() - ev.drag(cx).0.get();
+                drag.set_offset(point(px(0.), -max * (y / travel).clamp(0., 1.)));
+                cx.notify(owner)
+            }
+        })
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, w, _| {
+                    if let Some((top, height, _, _)) = metrics(&paint) {
+                        let rect = Bounds::new(bounds.origin + point(px(3.), top + px(2.)), size(px(5.), height - px(4.)));
+                        w.paint_quad(fill(rect, color).corner_radii(px(3.)));
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
 
 /// A dialog rendered in a floating layer above everything.
 ///
@@ -36,6 +102,9 @@ pub struct Modal {
     id: ElementId,
     title: Option<SharedString>,
     description: Option<SharedString>,
+    icon: Option<SharedString>,
+    destructive: bool,
+    error: Option<SharedString>,
     width: Pixels,
     children: Vec<AnyElement>,
     footer: Option<AnyElement>,
@@ -51,7 +120,10 @@ impl Modal {
             id: id.into(),
             title: None,
             description: None,
-            width: px(460.),
+            icon: None,
+            destructive: false,
+            error: None,
+            width: px(mlc_ui_theme::DIALOG_WIDTH),
             children: Vec::new(),
             footer: None,
             on_close: None,
@@ -62,6 +134,18 @@ impl Modal {
     }
     pub fn title(mut self, title: impl Into<SharedString>) -> Self {
         self.title = Some(title.into());
+        self
+    }
+    pub fn icon(mut self, glyph: impl Into<SharedString>) -> Self {
+        self.icon = Some(glyph.into());
+        self
+    }
+    pub fn destructive(mut self) -> Self {
+        self.destructive = true;
+        self
+    }
+    pub fn error(mut self, message: Option<&str>) -> Self {
+        self.error = message.map(|m| m.to_owned().into());
         self
     }
     pub fn description(mut self, text: impl Into<SharedString>) -> Self {
@@ -105,6 +189,44 @@ impl ParentElement for Modal {
 
 impl RenderOnce for Modal {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // The view drawing this modal; scrolling re-renders it alone (a window refresh
+        // would bypass every cached view).
+        let owner = window.current_view();
+        let (focus, end, body_scroll) = window
+            .use_keyed_state(self.id.clone(), cx, |_, cx| {
+                (cx.focus_handle(), cx.focus_handle(), gpui::ScrollHandle::new())
+            })
+            .read(cx)
+            .clone();
+        // Keep the whole field (including its label) visible when focus moves through a long form.
+        let fields = self
+            .children
+            .into_iter()
+            .enumerate()
+            .map(|(ix, field)| {
+                if self.title.is_none() {
+                    return field;
+                }
+                let scroll = body_scroll.clone();
+                let id = ElementId::NamedChild(std::sync::Arc::new(self.id.clone()), format!("field-{ix}").into());
+                let row = window.use_keyed_state(id.clone(), cx, |w, cx| {
+                    let handle = cx.focus_handle();
+                    let sub = w.on_focus_in(&handle, cx, move |_, cx| {
+                        scroll.scroll_to_item(ix);
+                        cx.notify(owner);
+                    });
+                    (handle, sub)
+                });
+                div()
+                    .id(id)
+                    .flex_none()
+                    .min_w_0()
+                    .w_full()
+                    .track_focus(&row.read(cx).0)
+                    .child(field)
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>();
         let t = cx.theme();
         let c = &t.colors;
         let viewport = window.viewport_size();
@@ -112,9 +234,49 @@ impl RenderOnce for Modal {
         let esc_close = self.on_close.clone();
         let btn_close = self.on_close.clone();
         let confirm = self.on_confirm.clone();
+        let shortcut = confirm.clone();
+        let end_marker = div().track_focus(&end).size(px(0.));
         let close_id = ElementId::NamedChild(std::sync::Arc::new(self.id.clone()), "close".into());
+        let accent = if self.destructive { c.danger } else { c.accent };
+        let has_header = self.title.is_some() || self.show_close;
+        let compact = viewport.height < px(560.) || viewport.width < px(480.);
+        let pad = if !has_header || compact { px(16.) } else { px(24.) };
+        let edge = if compact { px(8.) } else { px(16.) };
+        let vertical = if compact { px(8.) } else { px(16.) };
+        let icon_size = if compact { px(32.) } else { px(40.) };
         let card = div()
             .id(self.id.clone())
+            .role(gpui::Role::Dialog)
+            .aria_label(self.title.clone().unwrap_or_else(|| "Jump to".into()))
+            .when_some(self.description.clone(), |d, text| d.aria_description(text))
+            .tab_group()
+            .track_focus(&focus)
+            .capture_key_down(move |ev, w, cx| {
+                let mods = ev.keystroke.modifiers;
+                if ev.keystroke.key == "enter"
+                    && mods.secondary(cx)
+                    && !mods.alt
+                    && !mods.shift
+                    && let Some(f) = shortcut.as_ref()
+                {
+                    cx.stop_propagation();
+                    f(&(), w, cx);
+                }
+            })
+            .on_key_down(move |ev, w, cx| {
+                let mods = ev.keystroke.modifiers;
+                if ev.keystroke.key == "tab" && !mods.control && !mods.platform && !mods.alt {
+                    let advance = |w: &mut Window, cx: &mut App| {
+                        if mods.shift { w.focus_prev(cx) } else { w.focus_next(cx) }
+                    };
+                    advance(w, cx);
+                    if !focus.contains_focused(w, cx) {
+                        w.focus(if mods.shift { &end } else { &focus }, cx);
+                        advance(w, cx);
+                    }
+                    cx.stop_propagation();
+                }
+            })
             .key_context(MODAL_CONTEXT)
             .on_action(move |_: &Cancel, window, cx| {
                 if let Some(f) = &esc_close {
@@ -131,87 +293,189 @@ impl RenderOnce for Modal {
             .flex()
             .flex_col()
             .w(self.width)
-            .max_w(viewport.width - px(32.))
-            .max_h(viewport.height - px(96.))
+            .h(mlc_ui_theme::dialog_bounds(viewport).height)
+            .max_w((viewport.width - edge * 2.).max(px(0.)))
+            .max_h((viewport.height - edge * 2.).max(px(0.)))
+            .overflow_hidden()
             .bg(c.surface)
             .border_1()
             .border_color(c.border_strong)
-            .rounded(t.metrics.radius_lg)
+            .rounded(t.metrics.radius_lg + px(4.))
             .shadow_lg()
             .text_color(c.text)
             .text_size(t.metrics.text_base)
             .font_family(t.fonts.ui.clone())
-            .when(self.title.is_some() || self.show_close, |d| {
+            .when(has_header, |d| {
                 d.child(
                     div()
                         .flex()
-                        .items_start()
-                        .justify_between()
-                        .gap(t.metrics.gap)
-                        .px(px(18.))
-                        .pt(px(16.))
-                        .pb(px(6.))
+                        .items_center()
+                        .flex_none()
+                        .gap(px(12.))
+                        .pl(pad)
+                        .pr(if compact { px(8.) } else { px(16.) })
+                        .py(vertical)
+                        .border_b_1()
+                        .border_color(c.border)
+                        .when_some(self.icon.filter(|_| viewport.width >= px(360.)), |d, g| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .size(icon_size)
+                                    .rounded(t.metrics.radius)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(accent.opacity(0.11))
+                                    .text_color(accent)
+                                    .font_family(mlc_ui_theme::icons::FONT)
+                                    .text_size(t.metrics.text_xl)
+                                    .child(g),
+                            )
+                        })
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.))
+                                .flex_1()
+                                .min_w_0()
+                                .gap(if compact { px(0.) } else { t.metrics.gap_sm })
                                 .when_some(self.title, |d, title| {
                                     d.child(
                                         div()
-                                            .text_size(t.metrics.text_lg)
+                                            .id("modal-title")
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_ellipsis_middle()
+                                            .tooltip(Tooltip::text(title.clone()))
+                                            .text_size(if compact { t.metrics.text_lg } else { t.metrics.text_xl })
+                                            .line_height(px(24.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child(title),
                                     )
                                 })
-                                .when_some(self.description, |d, desc| {
-                                    d.child(div().text_size(t.metrics.text_sm).text_color(c.text_muted).child(desc))
+                                .when_some(self.description, |d, text| {
+                                    d.child(
+                                        div()
+                                            .id("modal-description")
+                                            .min_w_0()
+                                            .tooltip(Tooltip::text(text.clone()))
+                                            .when(compact, |d| d.truncate().text_ellipsis_middle())
+                                            .when(!compact, |d| d.line_clamp(2))
+                                            .text_size(t.metrics.text_sm)
+                                            .text_color(c.text_muted)
+                                            .line_height(px(20.))
+                                            .child(text),
+                                    )
                                 }),
                         )
                         .when(self.show_close && btn_close.is_some(), |d| {
-                            d.child(IconButton::new(close_id, "✕").tooltip("Close").on_click(move |_, window, cx| {
-                                if let Some(f) = &btn_close {
-                                    f(&(), window, cx);
-                                }
-                            }))
+                            d.child(
+                                IconButton::new(close_id, crate::icons::CLOSE)
+                                    .size(if compact {
+                                        crate::ButtonSize::Md
+                                    } else {
+                                        crate::ButtonSize::Lg
+                                    })
+                                    .tooltip("Close (Esc)")
+                                    .on_click(move |_, w, cx| {
+                                        if let Some(f) = &btn_close {
+                                            f(&(), w, cx)
+                                        }
+                                    }),
+                            )
                         }),
                 )
             })
             .child(
                 div()
-                    .id("modal-body")
+                    .relative()
                     .flex()
                     .flex_col()
-                    .gap(px(12.))
-                    .px(px(18.))
-                    .py(px(10.))
-                    .overflow_y_scroll()
-                    .children(self.children),
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .id("modal-body")
+                            .track_scroll(&body_scroll)
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .min_h_0()
+                            .min_w_0()
+                            .gap(if compact { px(12.) } else { t.metrics.gap_lg })
+                            .px(pad)
+                            .py(if !has_header || compact { px(12.) } else { px(20.) })
+                            .overflow_y_scroll()
+                            .when(!has_header, |d| d.overflow_hidden())
+                            .children(fields),
+                    )
+                    .when(has_header, |d| d.child(scroll_rail(&body_scroll, c.scrollbar, owner))),
             )
+            .when_some(self.error, |d, message| {
+                d.child(
+                    div()
+                        .id("dialog-error")
+                        .role(gpui::Role::Alert)
+                        .aria_label(message.clone())
+                        .flex_none()
+                        .mx(pad)
+                        .mb(vertical)
+                        .rounded(t.metrics.radius)
+                        .px(px(12.))
+                        .py(px(8.))
+                        .tooltip(Tooltip::text(message.clone()))
+                        .flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .bg(c.danger.opacity(0.09))
+                        .text_color(c.danger)
+                        .text_size(t.metrics.text_sm)
+                        .line_height(px(20.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_family(mlc_ui_theme::icons::FONT)
+                                .text_size(px(16.))
+                                .child(crate::icons::WARNING),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .line_clamp(if compact { 2 } else { 3 })
+                                .child(message),
+                        ),
+                )
+            })
             .when_some(self.footer, |d, footer| {
                 d.child(
                     div()
+                        .flex_none()
                         .flex()
-                        .justify_end()
                         .items_center()
-                        .gap(t.metrics.gap)
-                        .px(px(18.))
-                        .pt(px(8.))
-                        .pb(px(16.))
+                        .justify_end()
+                        .px(pad)
+                        .py(if compact { px(8.) } else { px(12.) })
+                        .bg(c.surface)
+                        .border_t_1()
+                        .border_color(c.border)
                         .child(footer),
                 )
-            });
+            })
+            .child(end_marker);
 
         let backdrop = div()
             .id("mlc-modal-backdrop")
             .w(viewport.width)
             .h(viewport.height)
-            .bg(gpui::black().opacity(0.55))
+            .bg(gpui::black().opacity(0.12))
             .occlude()
             .flex()
             .flex_col()
             .items_center()
-            .pt((viewport.height * 0.12).max(px(24.)))
+            .justify_center()
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 if let Some(f) = &backdrop_close {
                     f(&(), window, cx);
@@ -219,13 +483,15 @@ impl RenderOnce for Modal {
             })
             .child(card);
 
-        deferred(
-            anchored()
-                .position_mode(AnchoredPositionMode::Window)
-                .position(point(px(0.), px(0.)))
-                .child(backdrop),
+        div().absolute().child(mlc_ui_theme::frost(9, None)).child(
+            deferred(
+                anchored()
+                    .position_mode(AnchoredPositionMode::Window)
+                    .position(point(px(0.), px(0.)))
+                    .child(backdrop),
+            )
+            .priority(10),
         )
-        .priority(10)
     }
 }
 
@@ -257,7 +523,12 @@ pub struct Menu {
 
 impl Menu {
     pub fn new(id: impl Into<ElementId>) -> Self {
-        Self { id: id.into(), entries: Vec::new(), min_width: px(180.), on_dismiss: None }
+        Self {
+            id: id.into(),
+            entries: Vec::new(),
+            min_width: px(180.),
+            on_dismiss: None,
+        }
     }
     pub fn item(mut self, label: impl Into<SharedString>, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         self.entries.push(MenuEntry::Item {
@@ -278,11 +549,22 @@ impl Menu {
         hint: Option<SharedString>,
         f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
-        self.entries.push(MenuEntry::Item { label: label.into(), icon, hint, danger: false, disabled: false, on_click: Rc::new(f) });
+        self.entries.push(MenuEntry::Item {
+            label: label.into(),
+            icon,
+            hint,
+            danger: false,
+            disabled: false,
+            on_click: Rc::new(f),
+        });
         self
     }
     /// Destructive item (danger color).
-    pub fn danger_item(mut self, label: impl Into<SharedString>, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
+    pub fn danger_item(
+        mut self,
+        label: impl Into<SharedString>,
+        f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
         self.entries.push(MenuEntry::Item {
             label: label.into(),
             icon: None,
@@ -324,53 +606,94 @@ impl Menu {
 }
 
 impl RenderOnce for Menu {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let viewport = window.viewport_size();
+        let available_width = (viewport.width - px(16.)).max(px(0.));
         let t = cx.theme();
         let c = &t.colors;
         let hover = c.hover;
         let dismiss = self.on_dismiss.clone();
         let menu_id = self.id.clone();
         let rows = self.entries.into_iter().enumerate().map(|(ix, e)| match e {
-            MenuEntry::Item { label, icon, hint, danger, disabled, on_click } => {
+            MenuEntry::Item {
+                label,
+                icon,
+                hint,
+                danger,
+                disabled,
+                on_click,
+            } => {
                 let color: Hsla = if danger { c.danger } else { c.text };
                 div()
-                    .id(ElementId::NamedChild(std::sync::Arc::new(menu_id.clone()), format!("item-{ix}").into()))
+                    .id(ElementId::NamedChild(
+                        std::sync::Arc::new(menu_id.clone()),
+                        format!("item-{ix}").into(),
+                    ))
                     .flex()
                     .items_center()
+                    .role(gpui::Role::MenuItem)
+                    .aria_label(label.clone())
+                    .aria_disabled(disabled)
+                    .flex_none()
                     .gap(px(8.))
-                    .h(px(28.))
+                    .h(px(32.))
                     .px(px(8.))
                     .rounded(t.metrics.radius_sm + px(2.))
                     .text_color(color)
-                    .when(disabled, |d| d.opacity(0.45))
+                    .when(disabled, |d| d.opacity(0.6).cursor_not_allowed())
                     .when(!disabled, |d| {
-                        d.cursor_pointer().hover(move |s| s.bg(hover)).on_click(move |ev, window, cx| {
-                            cx.stop_propagation();
-                            on_click(ev, window, cx)
-                        })
+                        d.focusable()
+                            .tab_stop(true)
+                            .focus_visible(|s| s.shadow(focus_ring(c.accent)))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .on_click(move |ev, window, cx| {
+                                cx.stop_propagation();
+                                on_click(ev, window, cx)
+                            })
                     })
-                    .child(div().flex_none().w(px(14.)).text_color(c.text_muted).children(icon))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(mlc_ui_theme::icons::FONT)
+                            .text_size(px(16.))
+                            .w(px(16.))
+                            .text_color(if danger { c.danger } else { c.text_muted })
+                            .children(icon),
+                    )
                     .child(div().flex_1().min_w_0().truncate().child(label))
-                    .when_some(hint, |d, h| d.child(div().flex_none().text_size(t.metrics.text_xs).text_color(c.text_faint).child(h)))
+                    .when_some(hint, |d, h| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_size(t.metrics.text_xs)
+                                .text_color(c.text_muted)
+                                .child(h),
+                        )
+                    })
                     .into_any_element()
             }
             MenuEntry::Header(text) => div()
                 .px(px(8.))
-                .pt(px(6.))
-                .pb(px(2.))
+                .pt(px(8.))
+                .pb(px(4.))
                 .text_size(t.metrics.text_xs)
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(c.text_faint)
+                .text_color(c.text_muted)
                 .child(text.to_uppercase())
                 .into_any_element(),
             MenuEntry::Separator => div().my(px(4.)).h(px(1.)).bg(c.border).into_any_element(),
         });
         div()
             .id(self.id)
+            .role(gpui::Role::Menu)
             .occlude()
             .flex()
             .flex_col()
-            .min_w(self.min_width)
+            .min_w(self.min_width.min(available_width))
+            .max_w(available_width)
+            .max_h((viewport.height - px(16.)).max(px(0.)))
+            .overflow_y_scroll()
             .p(px(4.))
             .bg(c.elevated)
             .border_1()

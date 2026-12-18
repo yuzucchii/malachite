@@ -265,3 +265,50 @@ fn watcher_picks_up_new_and_changed_files(cx: &mut TestAppContext) {
     lib.update(cx, |l, _| l.stop_watching());
     assert!(!lib.read_with(cx, |l, _| l.is_watching()));
 }
+
+#[gpui::test]
+fn icon_is_registered_and_follows_reload(cx: &mut TestAppContext) {
+    use mlc_ui_kit::icons;
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "a.kdl", "widget \"A\" icon=\"◉\" {\n  text \"a\"\n}\n");
+    let (_store, lib) = setup(cx, dir.path(), false);
+    let registry = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let r = cx.global::<WidgetRegistry>();
+            (r.icon("kdl:a").map(|s| s.to_string()), r.traits("kdl:a"))
+        })
+    };
+    // Registered with the file's icon, as a tool offered by the view launcher.
+    let (icon, traits) = registry(cx);
+    assert_eq!(icon.as_deref(), Some("◉"));
+    assert_eq!(traits, mlc_ui_kdl::kind_traits(false));
+    assert!(traits.tool && !traits.hidden_from_launcher);
+
+    // Rewritten without an icon: the generic layout glyph (dormant tabs and the launcher).
+    write(dir.path(), "a.kdl", "text \"a\"\n");
+    lib.update(cx, |l, cx| assert!(l.rescan(cx)));
+    assert_eq!(registry(cx).0.as_deref(), Some(icons::LAYOUT));
+
+    // A broken edit keeps the last good version, and so its icon.
+    write(dir.path(), "a.kdl", "widget icon=\"★\" {\n  bogus\n}\n");
+    lib.update(cx, |l, cx| assert!(l.rescan(cx)));
+    assert!(lib.read_with(cx, |l, _| l.file("a").is_some_and(|f| f.error.is_some())));
+    assert_eq!(registry(cx).0.as_deref(), Some(icons::LAYOUT));
+
+    // Removed: the kind stays registered (open tabs show the notice) but is no longer offered.
+    std::fs::remove_file(dir.path().join("a.kdl")).unwrap();
+    lib.update(cx, |l, cx| assert!(l.rescan(cx)));
+    let (icon, traits) = registry(cx);
+    assert!(traits.hidden_from_launcher);
+    assert_eq!(icon.as_deref(), Some(icons::LAYOUT));
+    cx.update(|cx| assert!(cx.global::<WidgetRegistry>().contains("kdl:a")));
+
+    // Restored with a new icon: offered again, with that icon; a live widget agrees.
+    write(dir.path(), "a.kdl", "widget icon=\"★\" {\n  text \"back\"\n}\n");
+    lib.update(cx, |l, cx| assert!(l.rescan(cx)));
+    let (icon, traits) = registry(cx);
+    assert_eq!(icon.as_deref(), Some("★"));
+    assert!(!traits.hidden_from_launcher);
+    let (w, cx) = open(cx, "kdl:a");
+    assert_eq!(cx.update(|_, cx| w.read(cx).icon(cx)).as_deref(), Some("★"));
+}
