@@ -420,6 +420,185 @@ fn rename_through_dialog(cx: &mut VisualTestContext, target: Surface, name: &str
     });
 }
 
+fn open_icon_dialog(cx: &mut VisualTestContext, channel: ChannelId) -> Entity<ChannelIconDialog> {
+    cx.update(|_, cx| open_dialog(DialogRequest::ChannelIcon(channel), cx));
+    cx.run_until_parked();
+    let Some(ActiveDialog::ChannelIcon(dlg)) = cx.update(|_, cx| active_dialog(cx)) else { panic!("channel icon dialog") };
+    dlg
+}
+
+fn look(dlg: &Entity<ChannelIconDialog>, cx: &VisualTestContext) -> (Option<String>, Option<String>) {
+    dlg.read_with(cx, |d, _| (d.icon().map(str::to_owned), d.color().map(str::to_owned)))
+}
+
+#[gpui::test]
+fn channel_icon_dialog_saves_through_the_store_and_the_sidebar_shows_it(cx: &mut TestAppContext) {
+    let (root, store, cx) = setup(cx);
+    let (_cat, general, _forum) = seeded(cx, &store);
+    let sidebar_look = |cx: &VisualTestContext| {
+        root.read_with(cx, |r, cx| {
+            r.sidebar.read(cx).rows(cx).into_iter().find_map(|row| match row {
+                NavRow::Channel { id, icon, icon_color, .. } if id == general => Some((icon, icon_color)),
+                _ => None,
+            })
+        })
+    };
+    assert_eq!(sidebar_look(cx), Some((None, None)), "the seed is plain");
+
+    // It opens on what the channel has: the default `#` and no color.
+    let dlg = open_icon_dialog(cx, general);
+    assert_eq!(look(&dlg, cx), (None, None));
+    assert_eq!(dlg.read_with(cx, |d, _| (d.channel(), d.error().map(str::to_owned), d.is_busy())), (general, None, false));
+
+    // Nothing is sent before Save: choosing only changes the dialog.
+    dlg.update(cx, |d, cx| d.pick(Some("rocket-launch"), Some("teal"), cx));
+    cx.run_until_parked();
+    assert_eq!(look(&dlg, cx), (Some("rocket-launch".into()), Some("teal".into())));
+    assert_eq!(store.read_with(cx, |s, _| s.channel(general).unwrap().icon.clone()), None, "not saved yet");
+    // A name this build doesn't know is ignored, the rest of the choice stays.
+    dlg.update(cx, |d, cx| d.pick(Some("an-icon-from-the-future"), Some("ultraviolet"), cx));
+    assert_eq!(look(&dlg, cx), (Some("rocket-launch".into()), Some("teal".into())));
+
+    dlg.update(cx, |d, cx| d.submit(cx));
+    vpump(cx, &store, |s, cx| {
+        s.channel(general).is_some_and(|c| c.icon.as_deref() == Some("rocket-launch") && c.icon_color.as_deref() == Some("teal"))
+            && active_dialog(cx).is_none()
+    });
+    assert_eq!(sidebar_look(cx), Some((Some("rocket-launch".into()), Some("teal".into()))));
+
+    // Reopened, it shows what was saved; changing only the color keeps the icon.
+    let dlg = open_icon_dialog(cx, general);
+    assert_eq!(look(&dlg, cx), (Some("rocket-launch".into()), Some("teal".into())));
+    dlg.update(cx, |d, cx| {
+        d.pick(Some("rocket-launch"), Some("pink"), cx);
+        d.submit(cx);
+    });
+    vpump(cx, &store, |s, cx| s.channel(general).is_some_and(|c| c.icon_color.as_deref() == Some("pink")) && active_dialog(cx).is_none());
+    assert_eq!(sidebar_look(cx), Some((Some("rocket-launch".into()), Some("pink".into()))));
+
+    // Back to the defaults: `None` for both.
+    let dlg = open_icon_dialog(cx, general);
+    dlg.update(cx, |d, cx| {
+        d.pick(None, None, cx);
+        d.submit(cx);
+    });
+    vpump(cx, &store, |s, cx| s.channel(general).is_some_and(|c| c.icon.is_none() && c.icon_color.is_none()) && active_dialog(cx).is_none());
+    assert_eq!(sidebar_look(cx), Some((None, None)));
+}
+
+/// Save sends only what the person changed, so a change made elsewhere (the CLI, a second window) to
+/// the other part while the dialog is open is not put back.
+#[gpui::test]
+fn saving_one_part_does_not_undo_a_change_made_elsewhere_to_the_other(cx: &mut TestAppContext) {
+    let (_root, store, cx) = setup(cx);
+    let (_cat, general, _forum) = seeded(cx, &store);
+    let now = |cx: &VisualTestContext| {
+        store.read_with(cx, |s, _| {
+            let ch = s.channel(general).unwrap();
+            (ch.icon.clone(), ch.icon_color.clone())
+        })
+    };
+    store.update(cx, |s, cx| s.set_channel_icon(general, Some(Some("bug".into())), Some(Some("red".into())), cx)).detach();
+    vpump(cx, &store, |s, _| s.channel(general).is_some_and(|c| c.icon_color.as_deref() == Some("red")));
+
+    let dlg = open_icon_dialog(cx, general);
+    assert_eq!(look(&dlg, cx), (Some("bug".into()), Some("red".into())));
+    // Meanwhile somebody else makes the color blue.
+    store.update(cx, |s, cx| s.set_channel_icon(general, None, Some(Some("blue".into())), cx)).detach();
+    vpump(cx, &store, |s, _| s.channel(general).is_some_and(|c| c.icon_color.as_deref() == Some("blue")));
+    // The dialog still shows red; the person only changes the icon.
+    dlg.update(cx, |d, cx| {
+        d.pick(Some("star"), Some("red"), cx);
+        d.submit(cx);
+    });
+    vpump(cx, &store, |s, cx| s.channel(general).is_some_and(|c| c.icon.as_deref() == Some("star")) && active_dialog(cx).is_none());
+    assert_eq!(now(cx), (Some("star".into()), Some("blue".into())), "the blue was not reverted to red");
+}
+
+#[gpui::test]
+fn saving_what_the_channel_already_has_sends_nothing(cx: &mut TestAppContext) {
+    let (_root, store, cx) = setup(cx);
+    let (_cat, general, _forum) = seeded(cx, &store);
+    let before = store.read_with(cx, |s, _| s.meta_revision);
+    let dlg = open_icon_dialog(cx, general);
+    dlg.update(cx, |d, cx| d.submit(cx));
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| active_dialog(cx)).is_none(), "closed");
+    assert_eq!(store.read_with(cx, |s, _| s.meta_revision), before, "and nothing changed");
+    // Picking and picking back is no change either.
+    let dlg = open_icon_dialog(cx, general);
+    dlg.update(cx, |d, cx| {
+        d.pick(Some("bug"), Some("red"), cx);
+        d.pick(None, None, cx);
+        d.submit(cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| active_dialog(cx)).is_none());
+    assert_eq!(store.read_with(cx, |s, _| s.meta_revision), before);
+}
+
+#[gpui::test]
+fn channel_icon_dialog_refuses_a_forum_and_a_missing_channel(cx: &mut TestAppContext) {
+    let (_root, store, cx) = setup(cx);
+    let (_cat, _general, forum) = seeded(cx, &store);
+    assert!(!store.read_with(cx, |s, _| s.can_set_channel_icon(forum)), "forums keep their icon");
+
+    // Opened on a forum (nothing offers it) the dialog says so and the source refuses too.
+    let dlg = open_icon_dialog(cx, forum);
+    assert_eq!(dlg.read_with(cx, |d, _| d.error().map(str::to_owned)).as_deref(), Some("A forum keeps its own icon."), "the right reason");
+    dlg.update(cx, |d, cx| {
+        d.pick(Some("bug"), None, cx);
+        d.submit(cx);
+    });
+    cx.run_until_parked();
+    assert!(dlg.read_with(cx, |d, _| d.error().is_some()), "refused: {:?}", dlg.read_with(cx, |d, _| d.error().map(str::to_owned)));
+    assert!(cx.update(|_, cx| active_dialog(cx)).is_some(), "the dialog stays open to say it");
+    assert_eq!(store.read_with(cx, |s, _| s.channel(forum).unwrap().icon.clone()), None);
+    cx.update(|_, cx| close_dialog(cx));
+
+    let dlg = open_icon_dialog(cx, ChannelId::new());
+    assert!(dlg.read_with(cx, |d, _| d.error().is_some_and(|e| e.contains("no longer available"))));
+    cx.update(|_, cx| close_dialog(cx));
+}
+
+/// Tab reaches the chosen cell of each group; the arrow keys move inside it and the preview follows.
+#[gpui::test]
+fn channel_icon_dialog_keyboard_model(cx: &mut TestAppContext) {
+    let (_root, store, cx) = setup(cx);
+    let (_cat, general, _forum) = seeded(cx, &store);
+    let dlg = open_icon_dialog(cx, general);
+    let name_at = |ix: usize| mlc_protocol::appearance::CHANNEL_ICONS[ix - 1].to_owned();
+
+    // The chosen cell (the default `#`) has the focus: right moves on to the first icon, `end` to the last.
+    cx.simulate_keystrokes("right");
+    assert_eq!(look(&dlg, cx).0, Some(name_at(1)));
+    cx.simulate_keystrokes("right right");
+    assert_eq!(look(&dlg, cx).0, Some(name_at(3)));
+    cx.simulate_keystrokes("down");
+    assert_eq!(look(&dlg, cx).0, Some(name_at(13)), "a row is ten cells");
+    // Up returns to the first row; a second Up has no row above it and changes nothing (no wrapping).
+    cx.simulate_keystrokes("up up");
+    assert_eq!(look(&dlg, cx).0, Some(name_at(3)));
+    cx.simulate_keystrokes("end");
+    assert_eq!(look(&dlg, cx).0, Some(name_at(39)));
+    cx.simulate_keystrokes("home");
+    assert_eq!(look(&dlg, cx).0, None, "home is the default `#`");
+    // The color was never touched by moving through the icons.
+    assert_eq!(look(&dlg, cx).1, None);
+
+    // Tab leaves the icon group for the chosen swatch ("no color"); there the arrows pick colors.
+    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("right");
+    assert_eq!(look(&dlg, cx).1, Some(mlc_protocol::appearance::CHANNEL_COLORS[0].to_owned()));
+    cx.simulate_keystrokes("end");
+    assert_eq!(look(&dlg, cx).1, Some(mlc_protocol::appearance::CHANNEL_COLORS[8].to_owned()));
+    cx.simulate_keystrokes("down");
+    assert_eq!(look(&dlg, cx).1, Some(mlc_protocol::appearance::CHANNEL_COLORS[8].to_owned()), "one row: down does nothing");
+    cx.simulate_keystrokes("home");
+    assert_eq!(look(&dlg, cx).1, None);
+    assert_eq!(look(&dlg, cx).0, None, "the icon was not touched by moving through the colors");
+}
+
 fn confirm_through_dialog(cx: &mut VisualTestContext, request: DialogRequest) {
     cx.update(|_, cx| open_dialog(request, cx));
     cx.run_until_parked();

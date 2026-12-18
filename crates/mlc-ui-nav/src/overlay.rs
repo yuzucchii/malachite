@@ -6,6 +6,7 @@
 //! the first [`crate::SidebarWidget`] renders it as a fallback.
 
 use crate::dialogs::{CategoryDialog, ChannelDialog, ConfirmDialog, PostDialog, RenameDialog, SpawnAgentDialog};
+use crate::icon_dialog::ChannelIconDialog;
 use crate::forms::DialogRequest;
 use crate::palette::CommandPalette;
 use gpui::{
@@ -22,6 +23,7 @@ pub enum ActiveDialog {
     Post(Entity<PostDialog>),
     Spawn(Entity<SpawnAgentDialog>),
     Rename(Entity<RenameDialog>),
+    ChannelIcon(Entity<ChannelIconDialog>),
     Confirm(Entity<ConfirmDialog>),
 }
 
@@ -33,6 +35,7 @@ impl ActiveDialog {
             ActiveDialog::Post(e) => e.clone().into(),
             ActiveDialog::Spawn(e) => e.clone().into(),
             ActiveDialog::Rename(e) => e.clone().into(),
+            ActiveDialog::ChannelIcon(e) => e.clone().into(),
             ActiveDialog::Confirm(e) => e.clone().into(),
         }
     }
@@ -44,6 +47,7 @@ impl ActiveDialog {
             ActiveDialog::Post(e) => e.read(cx).initial_focus(cx),
             ActiveDialog::Spawn(e) => e.read(cx).initial_focus(cx),
             ActiveDialog::Rename(e) => e.read(cx).initial_focus(cx),
+            ActiveDialog::ChannelIcon(e) => e.read(cx).initial_focus(cx),
             ActiveDialog::Confirm(e) => e.read(cx).focus_handle(cx),
         }
     }
@@ -168,6 +172,7 @@ pub fn open_dialog(request: DialogRequest, cx: &mut App) {
             ActiveDialog::Spawn(cx.new(|cx| SpawnAgentDialog::new(category, forum, cx)))
         }
         DialogRequest::Rename(target) => ActiveDialog::Rename(cx.new(|cx| RenameDialog::new(target, cx))),
+        DialogRequest::ChannelIcon(channel) => ActiveDialog::ChannelIcon(cx.new(|cx| ChannelIconDialog::new(channel, cx))),
         DialogRequest::DeleteCategory(_)
         | DialogRequest::DeleteChannel(_)
         | DialogRequest::StopAgent(_)

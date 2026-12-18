@@ -334,7 +334,8 @@ impl ChatWidget {
                 label: ch.name.clone().into(),
                 detail: ch.topic.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| label.into()).into(),
                 insert: format!("#{}", ch.name),
-                glyph: if forum { ic::FORUM } else { ic::HASH },
+                glyph: if forum { ic::FORUM } else { ic::channel_icon(ch.icon.as_deref()) },
+                tint: if forum { None } else { ch.icon_color.clone() },
             });
             for post in store.threads_of(ch.id) {
                 items.push(RoomRef {
@@ -342,6 +343,7 @@ impl ChatWidget {
                     detail: format!("#{} · Post", ch.name).into(),
                     insert: format!("#{} › {}", ch.name, post.title),
                     glyph: ic::THREAD,
+                    tint: None,
                 });
             }
         }

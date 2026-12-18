@@ -29,7 +29,8 @@
 //!   [`SubzeroState::revision`]. Views compare the ones they render before
 //!   calling `cx.notify()`.
 //! * Management — rename / remove by [`Surface`] (`AppStore::rename`,
-//!   `AppStore::remove`), `clear_room`, `update_agent`, `fork_room` and the
+//!   `AppStore::remove`), `clear_room`, `update_agent`, `fork_room`,
+//!   `set_channel_icon` (a text channel's icon and/or its color) and the
 //!   read-only project files (`list_files`, `read_file`, `outline`).
 //!   [`StoreState::can`] turns false for a [`ManageAction`] an older mlcd
 //!   does not implement: all of them at once when the store's probe on each

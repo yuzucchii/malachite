@@ -141,12 +141,16 @@ pub enum ManageAction {
     ListFiles,
     ReadFile,
     Outline,
+    /// Came one protocol change after the ten above.
+    SetChannelIcon,
 }
 
 impl ManageAction {
-    /// Every action. The ten requests came in one protocol change, so an mlcd
-    /// that lacks one lacks them all.
-    pub const ALL: [ManageAction; 10] = [
+    /// Every action. The first ten requests came in one protocol change, so an
+    /// mlcd that lacks one lacks them all (and `SetChannelIcon`, which came
+    /// later). An mlcd with the ten can still lack `SetChannelIcon`: that one
+    /// is learned when the first attempt is refused.
+    pub const ALL: [ManageAction; 11] = [
         ManageAction::RenameThread,
         ManageAction::DeleteThread,
         ManageAction::DeleteMessage,
@@ -157,6 +161,7 @@ impl ManageAction {
         ManageAction::ListFiles,
         ManageAction::ReadFile,
         ManageAction::Outline,
+        ManageAction::SetChannelIcon,
     ];
 
     /// The action a request performs, if it is one of these.
@@ -172,6 +177,7 @@ impl ManageAction {
             Request::ListFiles { .. } => ManageAction::ListFiles,
             Request::ReadFile { .. } => ManageAction::ReadFile,
             Request::Outline { .. } => ManageAction::Outline,
+            Request::SetChannelIcon { .. } => ManageAction::SetChannelIcon,
             _ => return None,
         })
     }
@@ -1730,7 +1736,7 @@ mod index_tests {
     }
 
     fn channel(category: CategoryId, position: u32) -> Channel {
-        Channel { id: ChannelId::new(), category, name: format!("channel-{position}"), kind: ChannelKind::Text, topic: None, position, created_ms: 1 }
+        Channel { id: ChannelId::new(), category, name: format!("channel-{position}"), kind: ChannelKind::Text, topic: None, position, created_ms: 1, icon: None, icon_color: None }
     }
 
     fn check_indices(s: &StoreState) {

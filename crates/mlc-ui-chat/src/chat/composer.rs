@@ -131,6 +131,8 @@ pub struct RoomRef {
     /// What goes into the composer: `#general`, `#ideas › Parser rewrite`.
     pub insert: String,
     pub glyph: &'static str,
+    /// The color name of a text channel's icon, when a person chose one (`None` = the default tone).
+    pub tint: Option<String>,
 }
 
 /// A prompt offered for a `/` token or in the prompt library.
@@ -1564,9 +1566,14 @@ impl ChatWidget {
             }
             Suggestions::Reference { items, .. } => {
                 for (ix, item) in items.iter().enumerate() {
+                    // A color the person gave the channel's icon wins over the selection tint.
+                    let tint = t.channel_color(item.tint.as_deref());
                     list = list.child(
                         line(ix)
-                            .child(glyph(item.glyph, ix))
+                            .child(match tint {
+                                Some(color) => icon(item.glyph).text_color(color),
+                                None => glyph(item.glyph, ix),
+                            })
                             .child(div().flex_1().min_w_0().truncate().text_color(c.text).font_weight(FontWeight::MEDIUM).child(item.label.clone()))
                             .child(div().max_w(px(155.)).truncate().text_size(t.metrics.text_xs).text_color(c.text_muted).child(item.detail.clone()))
                             .on_click(cx.listener(move |this, _, _, cx| {

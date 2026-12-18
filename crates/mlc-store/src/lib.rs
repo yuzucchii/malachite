@@ -208,6 +208,42 @@ mod tests {
         }
     }
 
+    /// A database left by the build before channel icons (schema version 3) opens, gains the two
+    /// columns, and its channels read as the default look.
+    #[test]
+    fn channel_icon_migration_keeps_existing_channels() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("m.db");
+        let (cat, ch) = (mlc_protocol::CategoryId::new(), mlc_protocol::ChannelId::new());
+        {
+            let c = Connection::open(&p).unwrap();
+            for step in &schema::MIGRATIONS[..3] {
+                c.execute_batch(step).unwrap();
+            }
+            c.pragma_update(None, "user_version", 3_i64).unwrap();
+            c.execute("INSERT INTO categories (id, name, root, position, created_ms) VALUES (?1, 'p', '/p', 0, 1)", [cat.to_string()])
+                .unwrap();
+            c.execute(
+                "INSERT INTO channels (id, category, name, kind, topic, position, created_ms)
+                 VALUES (?1, ?2, 'general', 'text', 'talk', 0, 1)",
+                [ch.to_string(), cat.to_string()],
+            )
+            .unwrap();
+        }
+        let store = Store::open(&p).unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        const { assert!(SCHEMA_VERSION >= 4) };
+        let old = store.get_channel(ch).unwrap().expect("the channel survived");
+        assert_eq!((old.name.as_str(), old.topic.as_deref()), ("general", Some("talk")));
+        assert_eq!((old.icon, old.icon_color), (None, None));
+        let set = store.set_channel_icon(ch, Some(Some("bug")), Some(Some("red"))).unwrap();
+        assert_eq!((set.icon.as_deref(), set.icon_color.as_deref()), (Some("bug"), Some("red")));
+        // Opening again is a no-op, and the choice is kept.
+        drop(store);
+        let store = Store::open(&p).unwrap();
+        assert_eq!(store.get_channel(ch).unwrap().unwrap().icon.as_deref(), Some("bug"));
+    }
+
     #[test]
     fn write_rolls_back_on_error() {
         let dir = tempfile::tempdir().unwrap();

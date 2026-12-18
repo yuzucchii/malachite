@@ -94,6 +94,20 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
             core.publish(Event::ChannelUpserted(ch.clone()));
             Response::Channel(ch)
         }
+        Request::SetChannelIcon { id, icon, color } => {
+            use mlc_protocol::appearance::{check_color, check_icon};
+            // Not found before not a text channel before an unknown name: the first thing wrong is
+            // the one worth saying.
+            if core.channel(id)?.kind != ChannelKind::Text {
+                return Err(RpcError::bad_request("only text channels can have their icon changed: a forum keeps its own"));
+            }
+            // Only the parts that were sent are checked; a part left out keeps what is stored.
+            let icon = icon.map(|name| check_icon(name.as_deref())).transpose().map_err(RpcError::bad_request)?;
+            let color = color.map(|name| check_color(name.as_deref())).transpose().map_err(RpcError::bad_request)?;
+            let ch = core.store.set_channel_icon(id, icon.as_ref().map(|n| n.as_deref()), color.as_ref().map(|n| n.as_deref()))?;
+            core.publish(Event::ChannelUpserted(ch.clone()));
+            Response::Channel(ch)
+        }
         Request::DeleteChannel { id } => {
             let c = core.clone();
             detached(async move { ops::delete_channel(&c, id).await }).await?;

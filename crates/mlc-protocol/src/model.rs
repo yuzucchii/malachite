@@ -46,6 +46,13 @@ pub struct Channel {
     pub topic: Option<String>,
     pub position: u32,
     pub created_ms: Millis,
+    /// The icon shown instead of `#`: a name of [`crate::appearance::CHANNEL_ICONS`]. `None` is the
+    /// default `#`. Only text channels have one (forums keep theirs). Older daemons never send it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// The icon's color: a name of [`crate::appearance::CHANNEL_COLORS`]. `None` is the default tone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_color: Option<String>,
 }
 
 /// A post inside a forum channel. Has its own message history.

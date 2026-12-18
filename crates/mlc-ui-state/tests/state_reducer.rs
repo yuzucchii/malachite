@@ -10,7 +10,7 @@ fn cat(name: &str, pos: u32) -> Category {
     Category { id: CategoryId::new(), name: name.into(), root: PathBuf::from("/tmp"), position: pos, created_ms: 1 }
 }
 fn chan(category: CategoryId, name: &str, kind: ChannelKind, pos: u32) -> Channel {
-    Channel { id: ChannelId::new(), category, name: name.into(), kind, topic: None, position: pos, created_ms: 1 }
+    Channel { id: ChannelId::new(), category, name: name.into(), kind, topic: None, position: pos, created_ms: 1, icon: None, icon_color: None }
 }
 fn msg(category: CategoryId, room: Room, author: Author, t: u64, text: &str) -> Message {
     Message {

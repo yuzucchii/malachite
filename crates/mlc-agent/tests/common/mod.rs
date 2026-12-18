@@ -57,6 +57,8 @@ pub fn harness() -> Harness {
         topic: Some("main room".into()),
         position: 0,
         created_ms: 0,
+        icon: None,
+        icon_color: None,
     };
     let forum = Channel {
         id: ChannelId::new(),
@@ -66,6 +68,8 @@ pub fn harness() -> Harness {
         topic: None,
         position: 1,
         created_ms: 0,
+        icon: None,
+        icon_color: None,
     };
     let thread = ForumThread {
         id: ThreadId::new(),

@@ -805,7 +805,7 @@ mod tests {
         let store = mlc_store::Store::open(dir.path().join("t.db")).unwrap();
         let cat = Category { id: CategoryId::new(), name: "p".into(), root: dir.path().into(), position: 0, created_ms: 1 };
         store.insert_category(&cat).unwrap();
-        let ch = Channel { id: ChannelId::new(), category: cat.id, name: "general".into(), kind: ChannelKind::Text, topic: None, position: 0, created_ms: 1 };
+        let ch = Channel { id: ChannelId::new(), category: cat.id, name: "general".into(), kind: ChannelKind::Text, topic: None, position: 0, created_ms: 1, icon: None, icon_color: None };
         store.insert_channel(&ch).unwrap();
         let info = AgentInfo {
             id: AgentId::new(),

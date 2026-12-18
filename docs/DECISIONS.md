@@ -784,3 +784,27 @@ The archived "malachite-gui" Windows preview (a mock-only fork of the first comm
      selection, it waits in its own room's draft; text saved without a room stays and the first room's draft is
      added after it. A restored Trajectory view applies to the first room selected. Sent attachment previews are
      released even if the chat closes before mlcd answers.
+182. **A text channel can take another icon than `#`, and a color for it; forums keep theirs.** The choice is two
+     optional names on `Channel` (`icon`, `icon_color`), never glyphs or RGB values: `mlc_protocol::appearance`
+     lists the 39 Phosphor icons and 9 colors, `None` is the default (`#`, no color), and `check_icon` / `check_color`
+     check and normalize one name. Names are what travel and persist so each client draws them its own way: the GUI
+     maps an icon name to a Phosphor glyph (`icons::CHANNEL_ICONS`) and a color name to a shade of the active theme (soft accents on
+     dark, darker shades on light, each at 3:1 against every surface and overlay). The catalogs may only grow; a name
+     this build doesn't know is drawn as the default and never stored by it. `SetChannelIcon { id, icon, color }` is a
+     patch, like `AgentPatch`: a part left out is kept, `null` is its default, a name sets it. Clients send only what
+     the person changed (the dialog compares with what it opened with, `mlc ch icon` sends only the flags given), so
+     a change made elsewhere to the other part isn't undone and an icon a newer build chose survives a color change
+     from an older one. mlcd answers `NotFound`, then `BadRequest` for a forum, then `BadRequest` for a bad sent
+     name (the request changes nothing then), merges the patch with the stored look in the store's write transaction
+     and publishes `ChannelUpserted`.
+     **Store schema version 4** adds the two columns; as with every migration, an mlcd built before it refuses the
+     database (`SchemaTooNew`), so going back needs a backup of `malachite.db`.
+     In the GUI "Change icon…" (text channels only, hidden when mlcd can't) opens a dialog like the one in the
+     request: a large preview, ten icons to a row with the default `#` first, and "no color" plus nine swatches. Both
+     are radio groups with one Tab stop and arrow-key movement; Save sends one request with the parts that changed,
+     and an unchanged choice sends none. The icon shows in the sidebar, the palette, the titlebar breadcrumb and the
+     composer's `#` suggestions. A chosen color replaces the selected row's accent, but "needs approval" still turns
+     the icon to the warning color.
+     `SetChannelIcon` is a `ManageAction` but came after the first ten, so an mlcd with those can still refuse it,
+     which turns only that action off. Not done, on purpose: copies (Clone channel, Fork conversation) start with the
+     default look, the create dialog doesn't offer icons, and forum posts and agents are unchanged.

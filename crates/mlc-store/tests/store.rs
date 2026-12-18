@@ -16,7 +16,7 @@ fn category(name: &str, position: u32) -> Category {
 }
 
 fn channel(cat: CategoryId, name: &str, kind: ChannelKind, position: u32) -> Channel {
-    Channel { id: ChannelId::new(), category: cat, name: name.into(), kind, topic: None, position, created_ms: now_ms() }
+    Channel { id: ChannelId::new(), category: cat, name: name.into(), kind, topic: None, position, created_ms: now_ms(), icon: None, icon_color: None }
 }
 
 fn thread(ch: &Channel, title: &str, updated_ms: Millis) -> ForumThread {
@@ -159,6 +159,62 @@ fn channel_crud_and_fk() {
 
     assert!(s.delete_channel(c1.id).unwrap());
     assert_eq!(s.list_channels(cat.id).unwrap(), vec![c2]);
+}
+
+#[test]
+fn channel_icon_is_a_patch_of_two_independent_parts() {
+    let (_d, s) = tmp_store();
+    let cat = category("p", 0);
+    s.insert_category(&cat).unwrap();
+    let mut ch = channel(cat.id, "general", ChannelKind::Text, 0);
+    s.insert_channel(&ch).unwrap();
+    assert_eq!((ch.icon.clone(), ch.icon_color.clone()), (None, None), "a new channel has the default look");
+    let look = |c: &Channel| (c.icon.clone(), c.icon_color.clone());
+    let named = |icon: &str, color: &str| (Some(icon.to_owned()), Some(color.to_owned()));
+
+    // Setting both returns the updated channel and is what a later read sees.
+    let set = s.set_channel_icon(ch.id, Some(Some("rocket-launch")), Some(Some("teal"))).unwrap();
+    assert_eq!(look(&set), named("rocket-launch", "teal"));
+    assert_eq!(s.get_channel(ch.id).unwrap().unwrap(), set);
+    assert_eq!(s.list_channels(cat.id).unwrap(), vec![set.clone()]);
+
+    // A part left out stays; `Some(None)` is the default for that part only.
+    assert_eq!(look(&s.set_channel_icon(ch.id, None, Some(Some("pink"))).unwrap()), named("rocket-launch", "pink"));
+    assert_eq!(look(&s.set_channel_icon(ch.id, Some(Some("bug")), None).unwrap()), named("bug", "pink"));
+    assert_eq!(look(&s.set_channel_icon(ch.id, Some(None), None).unwrap()), (None, Some("pink".to_owned())));
+    assert_eq!(look(&s.set_channel_icon(ch.id, None, Some(None)).unwrap()), (None, None));
+    // Nothing to change is allowed and changes nothing.
+    s.set_channel_icon(ch.id, Some(Some("star")), Some(Some("red"))).unwrap();
+    assert_eq!(look(&s.set_channel_icon(ch.id, None, None).unwrap()), named("star", "red"));
+    assert_eq!(look(&s.set_channel_icon(ch.id, Some(None), Some(None)).unwrap()), (None, None));
+
+    // Renaming and topic changes don't touch the look...
+    s.set_channel_icon(ch.id, Some(Some("rocket-launch")), Some(Some("teal"))).unwrap();
+    assert_eq!(s.rename_channel(ch.id, "ship").unwrap().icon.as_deref(), Some("rocket-launch"));
+    assert_eq!(s.set_channel_topic(ch.id, Some("t")).unwrap().icon_color.as_deref(), Some("teal"));
+    // ...while an upsert writes the whole channel, look included.
+    ch.icon = Some("bug".into());
+    s.upsert_channel(&ch).unwrap();
+    assert_eq!(look(&s.get_channel(ch.id).unwrap().unwrap()), (Some("bug".to_owned()), None));
+
+    assert!(s.set_channel_icon(ChannelId::new(), Some(Some("bug")), None).unwrap_err().is_not_found());
+}
+
+/// The store keeps whatever name it is given (the daemon checks them), and a change of one part leaves
+/// the other alone even when this build wouldn't have accepted that name: an icon a newer client chose
+/// survives a color change.
+#[test]
+fn a_stored_name_this_build_does_not_know_survives_a_change_of_the_other_part() {
+    let (_d, s) = tmp_store();
+    let cat = category("p", 0);
+    s.insert_category(&cat).unwrap();
+    let mut ch = channel(cat.id, "general", ChannelKind::Text, 0);
+    ch.icon = Some("an-icon-from-the-future".into());
+    s.insert_channel(&ch).unwrap();
+    let after = s.set_channel_icon(ch.id, None, Some(Some("blue"))).unwrap();
+    assert_eq!((after.icon.as_deref(), after.icon_color.as_deref()), (Some("an-icon-from-the-future"), Some("blue")));
+    // Only an explicit reset removes it.
+    assert_eq!(s.set_channel_icon(ch.id, Some(None), None).unwrap().icon, None);
 }
 
 #[test]

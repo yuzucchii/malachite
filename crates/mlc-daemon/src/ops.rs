@@ -169,6 +169,8 @@ pub(crate) fn create_channel(core: &Core, category: CategoryId, name: &str, kind
         topic: topic.filter(|t| !t.trim().is_empty()),
         position: core.store.next_channel_position(category)?,
         created_ms: now_ms(),
+        icon: None,
+        icon_color: None,
     };
     core.store.insert_channel(&ch)?;
     core.publish(Event::ChannelUpserted(ch.clone()));

@@ -114,6 +114,7 @@ mlc cat new myproj ~/code/myproj    # imports the directory into Malachite's VCS
 mlc ls                              # projects, channels, forum posts and agents
 mlc ch new myproj review            # another text channel (#general is created for you)
 mlc ch new myproj tasks --forum     # a forum: one post (room) per task
+mlc ch icon myproj/#review rocket-launch --color teal   # a channel's icon and its color (`--list` for the names)
 ```
 
 The import respects `.gitignore`. Your project directory is never edited directly: agents work in

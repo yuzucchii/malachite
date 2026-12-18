@@ -29,6 +29,8 @@ pub enum DialogRequest {
     StopAgent(AgentId),
     /// Rename a project, channel, forum, post or agent (`AppStore::rename`).
     Rename(Surface),
+    /// Pick the icon of a text channel and its color (`AppStore::set_channel_icon`).
+    ChannelIcon(ChannelId),
     /// Clear a conversation without removing the room or its agents.
     ClearRoom(Room),
     /// Confirm removing a post, agent or individual message.

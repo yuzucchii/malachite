@@ -115,7 +115,7 @@ impl Feedback {
     }
 }
 
-fn footer<T: 'static>(
+pub(crate) fn footer<T: 'static>(
     primary_label: &'static str,
     busy: bool,
     danger: bool,

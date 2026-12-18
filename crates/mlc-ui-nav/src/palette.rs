@@ -391,7 +391,11 @@ impl CommandPalette {
             .child(
                 ListRow::custom(("palette-row", ix), label)
                     .height(self.result_height(cx) - px(RESULT_GAP))
-                    .start(glyph(item.icon, 17.).text_color(if selected { t.colors.accent } else { t.colors.text_muted }))
+                    .start(glyph(item.icon, 17.).text_color(
+                        // A color the person gave a channel's icon wins over the selection tint.
+                        t.channel_color(item.icon_color.as_deref())
+                            .unwrap_or(if selected { t.colors.accent } else { t.colors.text_muted }),
+                    ))
                     .selected(selected)
                     .end(end)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -403,9 +407,11 @@ impl CommandPalette {
     }
 }
 
-// Keep the leading # searchable but draw it only once, in the icon column.
+// Keep the leading # searchable but draw it only once, in the icon column (whatever icon the
+// channel was given: its name is `#name` in the list, and the icon stands for the `#`).
 fn result_label<'a>(item: &'a PaletteItem, rank: &Ranked) -> (&'a str, Vec<usize>) {
-    if item.icon == icons::HASH
+    let channel = item.group == PaletteGroup::Room && matches!(item.action, PaletteAction::OpenRoom(room) if room.thread.is_none());
+    if channel
         && let Some(label) = item.label.strip_prefix('#')
     {
         (label, rank.positions.iter().filter_map(|p| p.checked_sub(1)).collect())
@@ -531,6 +537,29 @@ mod tests {
             positions: vec![0, 1, 3],
         };
         assert_eq!(result_label(item, &rank), ("general", vec![0, 2]));
+    }
+
+    /// A chosen icon replaces the `#` in the icon column, and the name still isn't drawn with one;
+    /// forum posts and agents are never stripped.
+    #[test]
+    fn a_chosen_channel_icon_reaches_the_palette_row() {
+        let mut f = crate::tree::tests::fixture();
+        let mut general = f.state.channel(f.general).unwrap().clone();
+        general.icon = Some("bug".into());
+        general.icon_color = Some("red".into());
+        f.state.upsert_channel(general);
+        let items = palette_items(&f.state);
+        let find = |label: &str| items.iter().find(|i| i.label == label).unwrap();
+        let (chosen, plain) = (find("#general"), find("#random"));
+        assert_eq!((chosen.icon, chosen.icon_color.as_deref()), (icons::channel_icon(Some("bug")), Some("red")));
+        assert_ne!(chosen.icon, icons::HASH);
+        assert_eq!((plain.icon, plain.icon_color.as_deref()), (icons::HASH, None));
+        let rank = Ranked { index: 0, score: 1, positions: vec![0, 1, 3] };
+        assert_eq!(result_label(chosen, &rank), ("general", vec![0, 2]), "the `#` is still not drawn twice");
+        let agent = find("Atlas");
+        assert_eq!(result_label(agent, &rank).0, "Atlas");
+        let post = find("task 7");
+        assert_eq!(result_label(post, &rank).0, "task 7");
     }
 
     #[test]

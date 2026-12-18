@@ -11,8 +11,8 @@
 //! * [`CommandPalette`] (`"palette"` when docked; ⌘K overlay on macOS, Ctrl+K
 //!   elsewhere): fuzzy jump to any room or agent, plus create commands and
 //!   panels.
-//! * Dialogs (new project, channel/forum, post, spawn agent, rename, confirms)
-//!   opened with [`open_dialog`] and drawn by the global [`NavOverlay`].
+//! * Dialogs (new project, channel/forum, post, spawn agent, rename, channel
+//!   icon and color, confirms) opened with [`open_dialog`] and drawn by the global [`NavOverlay`].
 //! * Context menus are raised with [`mlc_ui_state::show_menu`] and drawn by
 //!   the app's handler.
 //!
@@ -30,6 +30,7 @@ mod agents;
 mod dialogs;
 mod forms;
 mod forum;
+mod icon_dialog;
 mod keys;
 mod overlay;
 mod palette;
@@ -47,6 +48,7 @@ pub use forms::{
     validate_post,
 };
 pub use forum::{ForumWidget, resolve_forum};
+pub use icon_dialog::ChannelIconDialog;
 pub use overlay::{
     ActiveDialog, NavOverlay, OpenPanel, RevealForum, active_dialog, close_dialog, close_palette, focus_forum, focused_forum,
     is_palette_open, open_commands, open_dialog, open_palette, overlay, toggle_palette,

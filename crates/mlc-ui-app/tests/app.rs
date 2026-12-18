@@ -350,6 +350,32 @@ fn room_menu_clones_through_the_store(cx: &mut TestAppContext) {
     assert!(matches!(vcx.update(|_, cx| mlc_ui_nav::active_dialog(cx)), Some(mlc_ui_nav::ActiveDialog::Confirm(_))));
 }
 
+/// "Change icon…" is offered for text channels only (a forum keeps its icon, and a forum post has
+/// none of its own) and opens the picker for that channel.
+#[gpui::test]
+fn only_text_channels_offer_a_new_icon(cx: &mut TestAppContext) {
+    let store = init(cx);
+    let (root, vcx) = open_root(cx);
+    let room = first_text_room(&store, vcx);
+    let (forum, post) = store.read_with(vcx, |s, _| {
+        let category = s.channel(room.channel).unwrap().category;
+        let forum = s.channels_of(category).iter().find(|c| c.kind == ChannelKind::Forum).map(|c| c.id).expect("a forum");
+        let post = s.threads_of(forum).first().map(|t| Room::thread(forum, t.id)).expect("a post");
+        (forum, post)
+    });
+
+    assert!(open_menu(&root, Surface::Room(room), vcx).contains(&"Change icon…"));
+    assert!(!open_menu(&root, Surface::Forum(forum), vcx).contains(&"Change icon…"), "forums keep their icon");
+    assert!(!open_menu(&root, Surface::Room(post), vcx).contains(&"Change icon…"), "a post has no icon to change");
+
+    open_menu(&root, Surface::Room(room), vcx);
+    activate(&root, "Change icon…", vcx);
+    let Some(mlc_ui_nav::ActiveDialog::ChannelIcon(dialog)) = vcx.update(|_, cx| mlc_ui_nav::active_dialog(cx)) else {
+        panic!("the icon picker opens")
+    };
+    assert_eq!(dialog.read_with(vcx, |d, _| (d.channel(), d.error().map(str::to_owned))), (room.channel, None));
+}
+
 /// The `ContextMenu` / `ControlMenu` globals open the root's menu.
 #[gpui::test]
 fn menu_globals_route_to_the_root(cx: &mut TestAppContext) {

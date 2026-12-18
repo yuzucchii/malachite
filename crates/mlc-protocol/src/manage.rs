@@ -42,7 +42,7 @@ pub struct ForkResult {
 }
 
 /// `Option<Option<T>>` that keeps `Some(None)` (JSON `null`) apart from a missing field.
-mod double_option {
+pub(crate) mod double_option {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     pub fn serialize<S: Serializer, T: Serialize>(v: &Option<Option<T>>, s: S) -> Result<S::Ok, S::Error> {

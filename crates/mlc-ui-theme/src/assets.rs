@@ -137,6 +137,10 @@ mod tests {
             let ch = glyph.chars().next().unwrap();
             assert!(text.glyph_for_char(phosphor, ch).is_some(), "icons::{name} ({:x}) is not in Phosphor", ch as u32);
         }
+        for (name, glyph) in crate::icons::CHANNEL_ICONS {
+            let ch = glyph.chars().next().unwrap();
+            assert!(text.glyph_for_char(phosphor, ch).is_some(), "channel icon {name} ({:x}) is not in Phosphor", ch as u32);
+        }
     }
 
     #[gpui::test]

@@ -46,6 +46,19 @@ pub enum Request {
     ListChannels { category: CategoryId },
     CreateChannel { category: CategoryId, name: String, kind: ChannelKind, topic: Option<String> },
     RenameChannel { id: ChannelId, name: String },
+    /// Change the icon and/or the color of a text channel. A part left out (`None`) stays as it is,
+    /// `Some(None)` brings back its default (the `#`, no color) and `Some(Some(name))` sets it, so a
+    /// client sends only what its person changed. Names come from [`crate::appearance`]; only the names
+    /// sent are checked (trimmed and lower-cased, blank = default), so a stored name this build doesn't
+    /// know survives a change of the other part. A forum refuses: it keeps its own icon. Answers
+    /// [`Response::Channel`] and publishes [`Event::ChannelUpserted`].
+    SetChannelIcon {
+        id: ChannelId,
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "crate::manage::double_option")]
+        icon: Option<Option<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "crate::manage::double_option")]
+        color: Option<Option<String>>,
+    },
     DeleteChannel { id: ChannelId },
     ListThreads { forum: ChannelId },
     CreateThread { forum: ChannelId, title: String, tags: Vec<String> },
@@ -621,5 +634,55 @@ mod additive_tests {
             let j = serde_json::to_string(&f).unwrap();
             assert_eq!(serde_json::from_str::<ServerFrame>(&j).unwrap(), f);
         }
+    }
+
+    #[test]
+    fn channel_icons_are_additive() {
+        let cat = CategoryId::new();
+        let mut ch = Channel {
+            id: ChannelId::new(),
+            category: cat,
+            name: "general".into(),
+            kind: ChannelKind::Text,
+            topic: None,
+            position: 0,
+            created_ms: 1,
+            icon: None,
+            icon_color: None,
+        };
+        // A default channel serializes exactly as before the fields existed...
+        let mut v = serde_json::to_value(&ch).unwrap();
+        assert!(v.get("icon").is_none() && v.get("icon_color").is_none(), "{v}");
+        // ...and an older daemon's channel (no such fields) reads as the default.
+        assert_eq!(serde_json::from_value::<Channel>(v.clone()).unwrap(), ch);
+        ch.icon = Some("rocket-launch".into());
+        ch.icon_color = Some("teal".into());
+        v = serde_json::to_value(&ch).unwrap();
+        assert_eq!(v["icon"], "rocket-launch");
+        assert_eq!(v["icon_color"], "teal");
+        assert_eq!(serde_json::from_value::<Channel>(v).unwrap(), ch);
+        // The request is a patch: left out = keep, `null` = back to the default, a name = set. The three
+        // must stay apart on the wire and survive a round trip.
+        let keep = serde_json::json!({ "op": "set_channel_icon", "id": ch.id });
+        let r: Request = serde_json::from_value(keep.clone()).unwrap();
+        assert_eq!(r, Request::SetChannelIcon { id: ch.id, icon: None, color: None });
+        assert_eq!(serde_json::to_value(&r).unwrap(), keep, "nothing to say is not sent");
+        let reset = serde_json::json!({ "op": "set_channel_icon", "id": ch.id, "icon": null, "color": "teal" });
+        let r: Request = serde_json::from_value(reset.clone()).unwrap();
+        assert_eq!(r, Request::SetChannelIcon { id: ch.id, icon: Some(None), color: Some(Some("teal".into())) });
+        assert_eq!(serde_json::to_value(&r).unwrap(), reset, "a reset is a `null`, not a missing field");
+        for req in [
+            Request::SetChannelIcon { id: ch.id, icon: Some(Some("bug".into())), color: Some(Some("red".into())) },
+            Request::SetChannelIcon { id: ch.id, icon: Some(None), color: Some(None) },
+            Request::SetChannelIcon { id: ch.id, icon: None, color: Some(None) },
+            Request::SetChannelIcon { id: ch.id, icon: Some(Some("star".into())), color: None },
+        ] {
+            let f = ClientFrame { id: 6, request: req };
+            let j = serde_json::to_string(&f).unwrap();
+            assert_eq!(serde_json::from_str::<ClientFrame>(&j).unwrap(), f);
+        }
+        let f = ServerFrame::Event { event: Event::ChannelUpserted(ch.clone()) };
+        let j = serde_json::to_string(&f).unwrap();
+        assert_eq!(serde_json::from_str::<ServerFrame>(&j).unwrap(), f);
     }
 }
