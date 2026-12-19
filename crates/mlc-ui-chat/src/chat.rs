@@ -47,10 +47,23 @@ mod toolbar;
 mod trajectory;
 // Message rows.
 mod transcript;
-pub use attachments::{AttachmentRender, FileState, IMAGE_SELECTOR, SaveState, TEXT_SELECTOR, TEXT_TOGGLE_SELECTOR, download_selector};
+pub use attachments::{
+    ActionNote, AttachmentRender, AUDIO_SELECTOR, FileState, IMAGE_SELECTOR, RICH_SELECTOR, SaveState, TEXT_SELECTOR, TEXT_TOGGLE_SELECTOR,
+    VIDEO_SELECTOR, download_selector,
+};
+pub use lightbox::{LIGHTBOX_IMAGE_SELECTOR, LIGHTBOX_SELECTOR};
+pub use media::{MediaBackend, MediaMeta, MediaProbe, MetaState, RichBody, install_media_backend, media_backend};
 pub use composer::{
     AttachmentState, CommandOutcome, CommandStatus, LocalSource, MAX_MENTION_SUGGESTIONS, Notice, PASTE_INLINE_MAX, PendingAttachment, PromptChoice,
-    RoomRef, Suggestions, THUMBNAIL_SELECTOR,
+    RoomRef, SkillSuggestion, Suggestions, THUMBNAIL_SELECTOR,
+};
+pub use decisions::{
+    CardUi, FORM_SEND_SELECTOR, GRANT_CONFIRM_SELECTOR, GRANT_NETWORK_SELECTOR, option_selector, FORM_SKIP_SELECTOR, GRANT_LOAD_SELECTOR, GRANT_REJECT_SELECTOR, PENDING_CARDS_SELECTOR, PENDING_CARDS_SHOWN,
+    PLAN_APPROVE_SELECTOR, PLAN_EDIT_SELECTOR, PLAN_REJECT_SELECTOR,
+};
+pub use decisions::logic::{
+    FormDraft, GrantDraft, PermissionGroup, PlanDraft, badge_label, dedupe_permissions, grantable_tool, is_pending_twin, pending_badge, remembered_denial,
+    typed_matches,
 };
 pub use toolbar::ROOM_INFO_SELECTOR;
 
@@ -114,6 +127,8 @@ pub struct ChatWidget {
     resolving: HashSet<PermissionId>,
     /// Merge cards: open "choose another" lists, shown code, requests in flight.
     merge_ui: merge::MergeUi,
+    /// Plan, question and skill-grant cards: what is typed into them, answers in flight (`chat/decisions.rs`).
+    cards: decisions::CardUi,
     composer: Entity<TextInput>,
     /// Suggestions, command answers, mention notices, pending attachments.
     assist: composer::Assist,
@@ -226,6 +241,7 @@ impl ChatWidget {
             streaming_reasoning: HashMap::new(),
             resolving: HashSet::new(),
             merge_ui: merge::MergeUi::default(),
+            cards: Default::default(),
             composer,
             assist: Default::default(),
             compose,
@@ -331,6 +347,7 @@ impl ChatWidget {
             self.streaming_reasoning.clear();
             self.resolving.clear();
             self.merge_ui = merge::MergeUi::default();
+            self.cards.clear();
             self.attachments.clear(cx);
             let category = room.and_then(|r| self.store.read(cx).category_of_room(r));
             let gone = self.assist.room_changed(category);
@@ -372,6 +389,7 @@ impl ChatWidget {
             self.resolving.retain(|id| s.permissions.contains_key(id));
             let live: HashSet<String> = room.map(|r| s.merges_for_room(r).into_iter().map(|m| m.id.clone()).collect()).unwrap_or_default();
             self.merge_ui.retain(&live);
+            self.sync_cards(cx);
         }
         if !room_changed && self.synced_room_rev == Some(room_rev) {
             return meta_changed || queue_changed;
@@ -653,6 +671,17 @@ impl ChatWidget {
         out
     }
 
+    /// What a permission card says besides the request: repeats folded into it, and whether its agent is paused on it.
+    pub(super) fn permission_note(&self, request: &PermissionRequest, repeats: usize, cx: &App) -> parts::PermissionNote {
+        let holding = self
+            .store
+            .read(cx)
+            .agents
+            .get(&request.agent)
+            .is_some_and(|a| matches!(&a.state, AgentState::AwaitingPermission { request: r } if *r == request.id));
+        parts::PermissionNote { repeats, holding }
+    }
+
     /// Cards for [`Self::loose_permissions`], in a capped, scrolling panel so a
     /// burst of requests cannot push the composer out of the pane.
     fn render_loose_permissions(&self, column_width: Pixels, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -674,12 +703,15 @@ impl ChatWidget {
             .max_h(gpui::relative(0.46))
             .overflow_y_scroll()
             .pt(px(4.));
-        for request in loose {
+        for group in dedupe_permissions(loose) {
+            let request = group.request;
             let id = request.id;
             let weak = entity.clone();
             let resolving = self.resolving.contains(&id);
-            col = col.child(parts::permission(
+            let note = self.permission_note(&request, group.repeats, cx);
+            col = col.child(parts::permission_with(
                 &request,
+                &note,
                 resolving,
                 true,
                 Rc::new(move |allow, scope, _, cx| {
@@ -1026,7 +1058,10 @@ impl Render for ChatWidget {
         let jump = (transcript && !self.following_tail).then(|| self.render_jump_to_latest(cx));
         let merges = self.render_merges(cx).map(|m| div().flex_none().w_full().max_w(column_width).child(m));
         let loose = self.render_loose_permissions(column_width, cx);
+        let pending_cards = self.render_pending_cards(column_width, cx);
         let composer = self.render_composer(agent.as_ref(), busy, window, cx);
+        // The image viewer (U1): a window-wide overlay while open.
+        let lightbox = self.render_lightbox(window, cx);
 
         // After layout: the pane's size picks the compact modes, and the list's
         // scroll state shows or hides "Jump to latest". Re-render only on change.
@@ -1080,9 +1115,11 @@ impl Render for ChatWidget {
                     .items_center()
                     .child(div().relative().flex_1().min_h_0().flex().flex_col().w_full().max_w(column_width).child(body).children(jump))
                     .children(merges)
+                    .children(pending_cards)
                     .children(loose)
                     .child(div().flex_none().min_w_0().w_full().max_w(column_width).child(composer)),
             )
+            .children(lightbox)
     }
 }
 
