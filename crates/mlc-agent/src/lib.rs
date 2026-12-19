@@ -72,13 +72,17 @@ mod guide;
 mod inject;
 pub mod preset;
 pub mod prompt;
+mod skill_names;
 mod tools;
 mod writer;
 
 pub use actor::{spawn_agent, spawn_agent_with, AgentCommand, AgentHandle, AgentOptions};
 pub use env::{
     fs, AgentCtx, AgentEnv, ChannelListing, CoordinatorAction, DelegateOutput, DelegateRequest, DirEntry, ExecOutput, ExecRequest, FinishedMerge,
+    GeneratedMedia, PermissionPeek, ReplyState, ToolReply,
 };
+/// Names of the tools of docs/specs/skills.md (L3 wires them into `ALL_TOOLS` / `EXTERNAL_TOOLS` and the defs).
+pub use skill_names::{DECISION_TOOLS, MEDIA_TOOLS, SKILL_TOOLS};
 pub use tools::{
     agent_tool_defs, agent_tool_defs_for, invoke_tool, COORDINATOR_TOOLS, render_memory_record, render_memory_results, tool_defs, truncate as truncate_tool_output,
     ALL_TOOLS, EXTERNAL_TOOLS, MAX_TOOL_OUTPUT, MEMORY_TOOLS,

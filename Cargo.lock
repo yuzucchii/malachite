@@ -4373,6 +4373,7 @@ dependencies = [
  "mlc-providers",
  "mlc-release",
  "mlc-search",
+ "mlc-skills",
  "mlc-store",
  "mlc-subzero",
  "mlc-vcs",
@@ -4526,6 +4527,19 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "mlc-skills"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "mlc-protocol",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

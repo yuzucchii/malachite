@@ -13,6 +13,8 @@ use mlc_protocol::{MemoryId, MemoryRecord, MemorySearchResult, MessageId, NewMem
 use mlc_protocol::{WorkflowSpec, WorkflowStatus};
 use mlc_protocol::{AgentStats, ChildInfo, EffectiveTuning, FetchRequest, FetchedPage, SearchQuery, SearchResults, SpawnChild, StoredSummary, WebAvail};
 use mlc_protocol::subzero::UiBuild;
+use mlc_protocol::{Attachment, ConvertInput, MediaTools, PermissionId, PlanInput, SendMediaInput, SkillEntry, SkillInvocation};
+use mlc_protocol::decision::Form;
 use mlc_protocol::{CandidateRef, ConflictChoice, PendingMerge, VersionContents};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -69,6 +71,64 @@ pub struct DelegateOutput {
     pub exit_code: i32,
     pub timed_out: bool,
 }
+
+/// How a skill, plan, ask or media tool ended, for the tool result and the guard (docs/specs/skills.md section 7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplyState {
+    /// Done: `text` is the result.
+    Done,
+    /// A failure of the tool itself (bad input, missing converter): `is_error` result.
+    Error,
+    /// Inert until the owner decides (a card is posted). The result starts with `HELD:`, it is not an error, and it
+    /// counts toward the retry stop.
+    Held,
+    /// The owner said no to this earlier. The result starts with `DENIED:`; it counts toward the retry stop.
+    Denied,
+}
+
+/// What the skill, plan, ask and media methods of [`AgentEnv`] answer. The tool layer turns it into a `ToolOutput`
+/// (`Error` is `is_error`), keeps `attachments` for the turn's message and feeds `state` to the guard.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolReply {
+    pub text: String,
+    pub state: ReplyState,
+    /// Files to show in the chat with this result (`send_media`, `convert_media`): the tool layer pushes them as
+    /// `Part::Attachment`s of the turn's message (chat loop) or the daemon posts them (Claude Code route).
+    pub attachments: Vec<Attachment>,
+}
+
+impl ToolReply {
+    pub fn done(text: impl Into<String>) -> Self { Self { text: text.into(), state: ReplyState::Done, attachments: Vec::new() } }
+    pub fn error(text: impl Into<String>) -> Self { Self { text: text.into(), state: ReplyState::Error, attachments: Vec::new() } }
+    /// `text` should come from `mlc_protocol::skills::hold::held_message`.
+    pub fn held(text: impl Into<String>) -> Self { Self { text: text.into(), state: ReplyState::Held, attachments: Vec::new() } }
+    /// `text` should come from `mlc_protocol::skills::hold::denied_message`.
+    pub fn denied(text: impl Into<String>) -> Self { Self { text: text.into(), state: ReplyState::Denied, attachments: Vec::new() } }
+    pub fn with_attachments(mut self, a: Vec<Attachment>) -> Self { self.attachments = a; self }
+    pub fn is_blocked(&self) -> bool { matches!(self.state, ReplyState::Held | ReplyState::Denied) }
+}
+
+/// What [`AgentEnv::peek_permission`] says before a card is pushed into the message.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PermissionPeek {
+    /// Nothing known: raise the request as usual.
+    Fresh,
+    /// The owner denied this signature earlier (remembered): answer the tool with `denied_message(reason)` at once,
+    /// no card, no wait.
+    Denied(Option<String>),
+    /// The same signature is already waiting on this card: show no second card; call `request_permission` anyway
+    /// (it joins the pending one) and wait.
+    Pending(PermissionId),
+}
+
+/// A file a model produced, to be stored and shown (`ChatEvent::Media`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GeneratedMedia {
+    pub mime: String,
+    pub name: Option<String>,
+    pub data: Vec<u8>,
+}
+
 /// A shell command to run (already approved by policy / the human).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExecRequest {
@@ -393,6 +453,58 @@ pub trait AgentEnv: Send + Sync + 'static {
 
     /// Add one turn's numbers to the agent's statistics (the Fire button's evidence).
     async fn record_stats(&self, _ctx: &AgentCtx, _delta: AgentStats) {}
+
+    // ── skills, plans, forms and media (docs/specs/skills.md; all default to "not available") ──
+
+    /// Offer the skill tools (`skill_install`, `skill_list`, `skill_load`, `skill_run`)?
+    fn skills_enabled(&self) -> bool { false }
+    /// Offer `submit_plan` and `ask_user`?
+    fn decisions_enabled(&self) -> bool { false }
+    /// Offer `send_media` and `convert_media`?
+    fn media_enabled(&self) -> bool { false }
+
+    /// `skill_install`: from a git URL, `owner/repo` or a folder of the working copy. Copies, scans, answers a
+    /// summary (name, risk, findings, commands, state). Never runs the skill.
+    async fn skill_install(&self, _ctx: &AgentCtx, _source: &str, _subdir: Option<&str>) -> Result<ToolReply> { Ok(ToolReply::error("skills are not available here")) }
+    /// `skill_list`: the shelf of this agent, as text for the model.
+    async fn skill_list(&self, _ctx: &AgentCtx) -> Result<ToolReply> { Ok(ToolReply::error("skills are not available here")) }
+    /// `skill_load`: request the load (`Scanned -> Proposed`). The answer carries the scan summary and the skill's
+    /// text as untrusted content and tells the agent to `submit_plan` with `skill`. A skill that is already held,
+    /// denied, blocked or loaded answers with its state (`Held` / `Denied` replies for the first two).
+    async fn skill_load(&self, _ctx: &AgentCtx, _name: &str) -> Result<ToolReply> { Ok(ToolReply::error("skills are not available here")) }
+    /// `skill_run`: one command of a LOADED skill (script, prompt or reference). Held or proposed skills answer
+    /// `Held`; scripts run in the sandbox with the approved grants only (network, paths).
+    async fn skill_run(&self, _ctx: &AgentCtx, _run: SkillInvocation) -> Result<ToolReply> { Ok(ToolReply::error("skills are not available here")) }
+    /// `submit_plan`: validated by the tool layer (`PlanInput::from_tool_input`). With `plan.skill` it completes a
+    /// pending skill load (auto-approved for a harmless skill with no grants, else a card and `Held`). Without it, a
+    /// general plan card. Never blocks: a pending card answers `Held`.
+    async fn submit_plan(&self, _ctx: &AgentCtx, _plan: PlanInput) -> Result<ToolReply> { Ok(ToolReply::error("plans are not available here")) }
+    /// `ask_user`: a validated [`Form`]; posts the card and answers `Held` at once. The answers arrive later as a
+    /// system input.
+    async fn ask_user(&self, _ctx: &AgentCtx, _form: Form) -> Result<ToolReply> { Ok(ToolReply::error("questions are not available here")) }
+    /// The form tier this agent's model may use (`Standard` for mid models, `Open` for strong ones).
+    fn form_tier(&self) -> mlc_protocol::FormTier { mlc_protocol::FormTier::Open }
+    /// The text of the loaded skills for the system prompt (the daemon verifies the pins first; `None` when there is
+    /// none or a skill's files no longer match). Read once per turn and on every Claude Code (re)start.
+    async fn loaded_skills_prompt(&self, _ctx: &AgentCtx) -> Option<String> { None }
+    /// Shelf entries for the Claude Code route's change detection (a load changes the prompt).
+    async fn loaded_skills(&self, _ctx: &AgentCtx) -> Vec<SkillEntry> { Vec::new() }
+
+    /// Before a permission card is shown: is this signature denied or already pending? (Anti-loop, section 7.)
+    async fn peek_permission(&self, _ctx: &AgentCtx, _signature: &str) -> PermissionPeek { PermissionPeek::Fresh }
+
+    /// `send_media`: validate (inside the working copy, not a secret, size cap), sniff and store the file; answers
+    /// the attachment in `ToolReply::attachments`. Does not post a message.
+    async fn send_media(&self, _ctx: &AgentCtx, _req: SendMediaInput) -> Result<ToolReply> { Ok(ToolReply::error("media is not available here")) }
+    /// `convert_media`: ImageMagick, else sips, else ffmpeg; the result is stored like `send_media` and answered in
+    /// `attachments`.
+    async fn convert_media(&self, _ctx: &AgentCtx, _req: ConvertInput) -> Result<ToolReply> { Ok(ToolReply::error("media is not available here")) }
+    /// Which converters exist (for the tool description and error texts).
+    async fn media_tools(&self) -> MediaTools { MediaTools::default() }
+    /// Store a file a model produced (`ChatEvent::Media`) and answer its attachment. The chat loop pushes it into
+    /// the turn's message.
+    async fn store_media(&self, _ctx: &AgentCtx, _media: GeneratedMedia) -> Result<Attachment> { Err(anyhow::anyhow!("media is not available here")) }
+
 }
 
 /// What the Chordinator asks of the harness ([`AgentEnv::coordinate`]).

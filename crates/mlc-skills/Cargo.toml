@@ -1,0 +1,18 @@
+[package]
+name = "mlc-skills"
+description = "Malachite skills: SKILL.md parsing, shelf layout, content pinning and the static safety scan (never executes anything)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mlc-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+blake3.workspace = true
+regex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

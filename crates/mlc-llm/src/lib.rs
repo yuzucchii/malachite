@@ -134,6 +134,12 @@ pub enum ChatEvent {
     ToolCall { call_id: String, name: String, arguments: String },
     Usage(Usage),
     Done { stop: StopReason },
+    /// A file the model produced (an image, audio or other output; docs/specs/skills.md section 10). Complete (the
+    /// provider buffers and decodes it), already size-capped (`mlc_protocol::media::MAX_ITEM_BYTES`) and with a
+    /// sniffed `mime`. The agent loop stores it as an attachment and posts it in the turn's message; it is never
+    /// put into the conversation text. Additive: older consumers ignore what they do not know only if they have a
+    /// wildcard arm, so the agent loop matches it explicitly.
+    Media { mime: String, name: Option<String>, data: Vec<u8> },
 }
 
 #[async_trait::async_trait]

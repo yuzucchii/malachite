@@ -492,6 +492,8 @@ pub fn part_lines(part: &Part, verbose: bool) -> Vec<String> {
             truncate(&one_line(summary), 80),
             dim(&format!("({files_changed} files)"))
         )],
+        // TODO(D2, docs/specs/skills.md): richer lines for plan, form and grant cards.
+        Part::Decision { title, .. } => vec![format!("{} {}", yellow("?"), truncate(&one_line(title), 100))],
         Part::Permission { request } => vec![format!(
             "{} permission to {} · {}",
             yellow("?"),

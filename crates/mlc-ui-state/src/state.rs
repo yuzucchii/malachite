@@ -1112,6 +1112,8 @@ impl StoreState {
             }
             Event::MessageDeleted { id, room, .. } => self.remove_message(*room, *id),
             Event::RoomCleared { room, .. } => self.clear_room(*room),
+            // TODO(U3, docs/specs/skills.md): keep the shelves and cards in the store.
+            Event::SkillsChanged { .. } | Event::DecisionChanged(_) => {}
         }
         Followup::None
     }

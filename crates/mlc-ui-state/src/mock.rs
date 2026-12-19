@@ -274,6 +274,17 @@ impl MockInner {
             Request::Hello { .. } => Response::Hello { protocol_version: PROTOCOL_VERSION, daemon_version: "mock".into(), build: Some(self.build()) },
             Request::Quiesce { .. } => Response::Quiesced { busy_agents: 0, waited_ms: 0 },
             Request::Resume => Response::Ok,
+            // TODO(U4, docs/specs/skills.md): skills, decisions and media on mock data (stubs keep the mock compiling).
+            Request::SkillList { .. } => Response::Skills(Vec::new()),
+            Request::SkillCommands { .. } => Response::SkillCommands(Vec::new()),
+            Request::ListDecisions { .. } => Response::OwnerDecisions(Vec::new()),
+            Request::MediaTools => Response::MediaTools(Default::default()),
+            Request::SkillShow { name, .. } | Request::SkillLoad { name, .. } | Request::SkillOverride { name, .. } => {
+                return Err(format!("skill {name} not found (the mock has no skills yet)"));
+            }
+            Request::SkillInstall { .. } => return Err("the mock cannot install skills yet".into()),
+            Request::SkillRemove { .. } => Response::Ok,
+            Request::AnswerDecision { .. } => return Err("the mock has no cards yet".into()),
             // Providers and keys: a believable catalog and state (`mock/providers.rs`).
             req @ (Request::ListProviders { .. }
             | Request::SetKey { .. }

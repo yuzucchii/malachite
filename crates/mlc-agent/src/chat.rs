@@ -248,6 +248,8 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
                         st.last_prompt_tokens = u.input_tokens + u.output_tokens;
                     }
                     ChatEvent::Done { .. } => break,
+                    // TODO(L3, docs/specs/skills.md section 10): store with `env.store_media` and push `Part::Attachment`.
+                    ChatEvent::Media { .. } => {}
                 },
             }
         }

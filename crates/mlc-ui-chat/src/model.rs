@@ -166,6 +166,8 @@ pub fn part_row(
         Part::Permission { .. } => PartRow::Permission,
         Part::Usage { .. } => PartRow::Usage,
         Part::Attachment { .. } => PartRow::Attachment,
+        // TODO(U2, docs/specs/skills.md): a `PartRow::Decision` that draws the card from the store.
+        Part::Decision { .. } => return None,
     })
 }
 

@@ -149,6 +149,8 @@ pub fn model_caps(model: &str) -> ModelCaps {
             note: Some("Up to 2.5x faster at a higher price per token; billed from usage credits.".into()),
         }),
         open_weight: false,
+        input_modalities: Vec::new(),
+        output_modalities: Vec::new(),
     }
 }
 

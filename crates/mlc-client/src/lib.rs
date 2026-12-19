@@ -22,6 +22,8 @@ pub mod subzero;
 mod agentic;
 // Typed helpers for the GUI-port forks and project files (additive).
 mod port;
+// Typed helpers for skills, plans and media (additive).
+mod skills;
 
 use mlc_protocol::wire::{self, WireError};
 use mlc_protocol::*;

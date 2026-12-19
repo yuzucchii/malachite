@@ -106,6 +106,8 @@ impl CatalogModel {
             intelligence: None,
             fast: None,
             open_weight: self.open,
+            input_modalities: self.input.clone(),
+            output_modalities: self.output.clone(),
         }
     }
 

@@ -542,6 +542,8 @@ fn model(provider: &ProviderId, m: &M) -> ModelInfo {
                 }),
             }),
             open_weight: open_weight(m.id),
+            input_modalities: Vec::new(),
+            output_modalities: Vec::new(),
         },
     }
 }

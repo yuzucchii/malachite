@@ -13,6 +13,7 @@ path = "src/lib.rs"
 mlc-protocol.workspace = true
 mlc-release = { workspace = true, features = ["fetch"] }
 mlc-search.workspace = true
+mlc-skills.workspace = true
 mlc-llm.workspace = true
 mlc-store.workspace = true
 mlc-auth.workspace = true
