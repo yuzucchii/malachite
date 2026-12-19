@@ -33,6 +33,12 @@ use crate::parts::{self, part_id};
 
 // Attachment rows and saving (C5).
 mod attachments;
+// Cards for plans, questions and skill grants above the composer (package U2, docs/specs/skills.md section 14).
+mod decisions;
+// The full-window image viewer (package U1).
+mod lightbox;
+// Rich file previews: audio bar, video poster, PDF, markdown, CSV, JSON, archives (package U1).
+mod media;
 // Agentic composer: `/` commands, `@` autocomplete, mention notices, attachments (C4).
 mod composer;
 // Status and the Chat / Trajectory toggle, shown in the dock's tab strip.

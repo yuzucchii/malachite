@@ -42,6 +42,9 @@ pub const SCANNER_VERSION: u32 = 1;
 pub fn shelf_setting_key(agent: AgentId) -> String { format!("agent.{agent}.skills") }
 /// Setting key holding an agent's decisions (JSON: `Vec<crate::decision::Decision>`, resolved ones capped).
 pub fn decisions_setting_key(agent: AgentId) -> String { format!("agent.{agent}.decisions") }
+/// Setting key holding system inputs for an agent that was offline when a card was answered (JSON: `Vec<String>`),
+/// delivered in order by `agent_on` / at start and then cleared.
+pub fn notices_setting_key(agent: AgentId) -> String { format!("agent.{agent}.notices") }
 /// Directory of the shelves under the data dir: `<data>/skills/<agent-id>/<name>/…`, with `.staging/` beside the names.
 pub const SHELF_DIR: &str = "skills";
 

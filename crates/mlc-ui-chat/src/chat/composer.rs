@@ -37,6 +37,8 @@
 mod assist;
 mod picker;
 mod queue;
+// `/skill:command` completion (package U2, docs/specs/skills.md section 9).
+mod skills;
 mod suggestions;
 
 use std::cell::Cell;

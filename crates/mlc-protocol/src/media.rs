@@ -298,6 +298,7 @@ pub fn engine_order(input_name: &str, output_name: &str) -> Vec<MediaEngine> {
     let out_video = VIDEO_OUT.contains(&o.as_str()) && o != "gif";
     let mut v = Vec::new();
     match ci {
+        // SVG input is refused (it can reference other files); no engine is offered for it.
         MediaClass::Image if i != "svg" && out_image => {
             v.push(MediaEngine::Magick);
             if SIPS_OUT.contains(&o.as_str()) {
@@ -307,7 +308,6 @@ pub fn engine_order(input_name: &str, output_name: &str) -> Vec<MediaEngine> {
                 v.push(MediaEngine::Ffmpeg);
             }
         }
-        MediaClass::Image if i == "svg" && out_image => v.push(MediaEngine::Magick),
         MediaClass::Video if out_image || o == "gif" || out_video || out_audio => v.push(MediaEngine::Ffmpeg),
         MediaClass::Audio if out_audio => v.push(MediaEngine::Ffmpeg),
         _ => {}
@@ -432,7 +432,7 @@ mod tests {
         use MediaEngine::*;
         assert_eq!(engine_order("a.heic", "b.png"), vec![Magick, Sips, Ffmpeg]);
         assert_eq!(engine_order("a.png", "b.webp"), vec![Magick, Ffmpeg], "sips cannot write webp");
-        assert_eq!(engine_order("a.svg", "b.png"), vec![Magick]);
+        assert_eq!(engine_order("a.svg", "b.png"), Vec::<MediaEngine>::new(), "svg input is refused");
         assert_eq!(engine_order("a.mp4", "poster.png"), vec![Ffmpeg]);
         assert_eq!(engine_order("a.wav", "a.mp3"), vec![Ffmpeg]);
         assert_eq!(engine_order("a.wav", "a.png"), Vec::<MediaEngine>::new());
