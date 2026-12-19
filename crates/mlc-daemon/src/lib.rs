@@ -49,6 +49,7 @@ mod media; // skills spec §11: send_media, convert_media, media tools, generate
 mod memory;
 mod merges;
 mod ops;
+#[doc(hidden)] pub mod perceive; // capabilities §5: sips, PDFKit, textutil, afconvert (public for tests/perceive_tools.rs)
 mod plans; // skills spec §8: plans, questions and their cards
 mod providers; // providers §3-§6: provider keys
 mod quiesce; // updates §7.3
