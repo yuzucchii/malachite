@@ -39,7 +39,7 @@ mod picker;
 mod queue;
 // `/skill:command` completion (package U2, docs/specs/skills.md section 9).
 mod skills;
-pub use skills::{MAX_SKILL_SUGGESTIONS, SkillSuggestion};
+pub use skills::SkillSuggestion;
 mod suggestions;
 
 use std::cell::Cell;
@@ -359,6 +359,19 @@ fn kind_glyph(kind: Option<AttachmentKind>) -> &'static str {
         Some(AttachmentKind::Text) => icons::FILE,
         Some(AttachmentKind::Pdf | AttachmentKind::Html) => icons::DOCUMENT,
         _ => icons::FILE,
+    }
+}
+
+/// The chip glyph by what the file is called: audio, video and archives get their own (the kind alone says
+/// `Binary` for all of them).
+fn chip_glyph(kind: Option<AttachmentKind>, name: &str) -> &'static str {
+    use mlc_protocol::media::{MediaClass, classify};
+    match classify("", name) {
+        MediaClass::Audio => icons::AUDIO,
+        MediaClass::Video => icons::VIDEO,
+        MediaClass::Archive => icons::ARCHIVE,
+        MediaClass::Document | MediaClass::Pdf => icons::DOCUMENT,
+        _ => kind_glyph(kind),
     }
 }
 
@@ -1750,7 +1763,7 @@ impl ChatWidget {
                     .border_1()
                     .border_color(if failed { c.danger } else { c.border })
                     .bg(c.sidebar)
-                    .child(icon(kind_glyph(kind)).text_color(c.text_muted))
+                    .child(icon(chip_glyph(kind, &a.name)).text_color(c.text_muted))
                     .child(Label::new(a.name.clone()).small().truncate())
                     .child(div().min_w_0().child(Label::new(detail).color(color).small().truncate()))
                     .child(IconButton::new(("chat-attachment-remove", key), icons::CLOSE).size(ButtonSize::Sm).tooltip(format!("Remove {}", a.name)).on_click(

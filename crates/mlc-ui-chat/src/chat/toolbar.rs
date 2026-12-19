@@ -25,6 +25,8 @@ struct ToolbarKey {
     steps: usize,
     busy: bool,
     agent: Option<(String, AgentState)>,
+    /// Cards of the room's agent waiting for the owner (a held agent shows "Waiting for you", never "Thinking").
+    waiting: usize,
     topic: Option<String>,
     branch: Option<String>,
 }
@@ -50,6 +52,7 @@ impl ToolbarKey {
             steps: chat.activity.step_count(),
             busy: chat.is_busy(cx),
             agent: chat.agent(cx).map(|a| (a.spec.name, a.state)),
+            waiting: chat.agent_waiting(cx),
             topic,
             branch,
         }
@@ -87,7 +90,12 @@ impl Render for ChatToolbar {
         let weak = self.chat.clone();
         let showing_steps = chat.tab == ChatTab::Trajectory;
         let steps = chat.activity.step_count();
-        let status = agent.filter(|a| !matches!(a.state, AgentState::Idle)).map(|a| {
+        let waiting = chat.agent_waiting(cx) > 0;
+        let status = agent.filter(|a| waiting || !matches!(a.state, AgentState::Idle)).map(|a| {
+            // Held on a card: the agent is idle and waits for the owner, which is not "Thinking".
+            if waiting && matches!(a.state, AgentState::Idle | AgentState::Thinking) {
+                return (DotStatus::Waiting, format!("{} · waiting for your answer on a card", a.spec.name), "Waiting");
+            }
             let (status, detail) = agent_status(&a.state);
             (status, format!("{} · {detail}", a.spec.name), status_label(&a.state, busy))
         });
@@ -140,7 +148,7 @@ impl Render for ChatToolbar {
                         .h(px(30.))
                         .aria_label(hint.clone())
                         .tooltip(mlc_ui_kit::Tooltip::text(hint))
-                        .child(StatusDot::new(st).pulse(busy && !matches!(st, DotStatus::Waiting)))
+                        .child(StatusDot::new(st).pulse(busy && !waiting && !matches!(st, DotStatus::Waiting)))
                         .when(!compact, |d| d.child(Label::muted(short).small())),
                 )
             })

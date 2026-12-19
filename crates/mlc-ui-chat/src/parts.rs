@@ -598,19 +598,8 @@ pub struct PermissionNote {
     pub holding: bool,
 }
 
-/// Permission card. `resolving` = a resolution request is in flight;
-/// `actionable` = false for stale pending requests (buttons hidden).
-pub fn permission(
-    request: &PermissionRequest,
-    resolving: bool,
-    actionable: bool,
-    on_resolve: ResolveHandler,
-    cx: &App,
-) -> AnyElement {
-    permission_with(request, &PermissionNote::default(), resolving, actionable, on_resolve, cx)
-}
-
-/// [`permission`] with the held state and the repeat count: "The agent is waiting on this", "Asked 3 times, one
+/// Permission card with the held state and the repeat count. `resolving` = a resolution request is in flight;
+/// `actionable` = false for stale pending requests (buttons hidden). "The agent is waiting on this", "Asked 3 times, one
 /// card", and for an owner denial "Remembered: the agent will not ask again until you write to it".
 pub fn permission_with(
     request: &PermissionRequest,

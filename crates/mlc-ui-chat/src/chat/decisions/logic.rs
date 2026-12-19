@@ -410,20 +410,6 @@ pub fn resolved_line(d: &Decision) -> Option<String> {
     })
 }
 
-/// A fingerprint of the card's visible state: the transcript row is re-measured when it moves.
-pub fn card_revision(d: &Decision) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    match &d.state {
-        DecisionState::Pending => 0u8.hash(&mut h),
-        DecisionState::Approved { edited, .. } => (1u8, *edited).hash(&mut h),
-        DecisionState::Rejected { reason } => (2u8, reason).hash(&mut h),
-        DecisionState::Answered { answers } => (3u8, answers.len()).hash(&mut h),
-        DecisionState::Expired { why } => (4u8, why).hash(&mut h),
-    }
-    h.finish()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -789,7 +775,7 @@ mod tests {
     }
 
     #[test]
-    fn resolved_lines_and_revisions() {
+    fn resolved_lines() {
         let mk = |s| decision(s, 1);
         assert_eq!(resolved_line(&mk(DecisionState::Pending)), None);
         assert_eq!(resolved_line(&mk(DecisionState::Approved { edited: false, grants: None })).unwrap(), "Approved");
@@ -797,8 +783,5 @@ mod tests {
         assert_eq!(resolved_line(&mk(DecisionState::Rejected { reason: Some(" too broad ".into()) })).unwrap(), "Rejected: too broad");
         assert_eq!(resolved_line(&mk(DecisionState::Rejected { reason: Some("  ".into()) })).unwrap(), "Rejected");
         assert_eq!(resolved_line(&mk(DecisionState::Expired { why: "replaced by a newer plan".into() })).unwrap(), "Expired: replaced by a newer plan");
-        let (p, r) = (mk(DecisionState::Pending), mk(DecisionState::Rejected { reason: None }));
-        assert_ne!(card_revision(&p), card_revision(&r));
-        assert_eq!(card_revision(&p), card_revision(&mk(DecisionState::Pending)));
     }
 }

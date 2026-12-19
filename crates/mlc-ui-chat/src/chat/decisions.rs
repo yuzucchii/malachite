@@ -35,6 +35,8 @@ pub const GRANT_LOAD_SELECTOR: &str = "decision-grant-load";
 pub const GRANT_REJECT_SELECTOR: &str = "decision-grant-reject";
 pub const GRANT_NETWORK_SELECTOR: &str = "decision-grant-network";
 pub const GRANT_CONFIRM_SELECTOR: &str = "decision-grant-confirm";
+pub const REJECT_CONFIRM_SELECTOR: &str = "decision-reject-confirm";
+pub const PLAN_GOAL_SELECTOR: &str = "decision-plan-goal";
 pub const PENDING_CARDS_SELECTOR: &str = "chat-pending-cards";
 
 /// The three inputs of one step being edited.
@@ -121,6 +123,16 @@ impl ChatWidget {
         (shown.into_iter().cloned().collect(), more)
     }
 
+    /// How many cards of the room's agent wait for the owner (its status shows "Waiting for you").
+    pub fn agent_waiting(&self, cx: &App) -> usize {
+        let Some(room) = self.room else { return 0 };
+        let s = self.store.read(cx);
+        s.agent_in_room(room).map_or(0, |a| s.pending_decisions_of(a.id).len())
+    }
+
+    /// The loose permission requests of this room, repeats folded into one card each.
+    pub fn loose_permission_groups(&self, cx: &App) -> Vec<logic::PermissionGroup> { logic::dedupe_permissions(self.loose_permissions(cx)) }
+
     /// Cards waiting in this room (all of them), for tests and badges.
     pub fn pending_card_count(&self, cx: &App) -> usize {
         self.room.map_or(0, |r| self.store.read(cx).pending_decisions_in(r).len())
@@ -128,6 +140,7 @@ impl ChatWidget {
 
     // ─────────────────────────────── state ───────────────────────────────
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new_input(&mut self, id: DecisionId, role: InputRole, placeholder: &str, text: &str, field: Option<&str>, multi: bool, mono: bool, cx: &mut Context<Self>) -> (Entity<TextInput>, Subscription) {
         let placeholder = placeholder.to_string();
         let text = text.to_string();

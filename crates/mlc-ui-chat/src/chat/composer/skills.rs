@@ -44,10 +44,10 @@ pub fn slash_token(text: &str, cursor: usize) -> Option<(usize, usize, &str)> {
     Some((start, end, &text[start + 1..end]))
 }
 
-/// Rank `items` for `query` (what follows the slash). Order of preference:
-/// 1. `skill:command` equals the query, 2. it starts with it, 3. the command part starts with it (`/extract` finds
-/// `pdf-tools:extract`), 4. a fuzzy match, best score first. Ties keep the input order (skill, then command).
-/// An empty query lists everything in order. At most [`MAX_SKILL_SUGGESTIONS`].
+/// Rank `items` for `query` (what follows the slash). Order of preference: `skill:command` equals the query; it
+/// starts with it; the command part starts with it (`/extract` finds `pdf-tools:extract`); a fuzzy match, best score
+/// first. Ties keep the input order (skill, then command). An empty query lists everything in order, at most
+/// [`MAX_SKILL_SUGGESTIONS`].
 pub fn rank(items: &[SkillCommandInfo], query: &str) -> Vec<SkillSuggestion> {
     let q = query.trim().to_lowercase();
     let mut scored: Vec<(i64, usize, SkillSuggestion)> = Vec::new();

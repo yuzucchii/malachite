@@ -35,6 +35,8 @@ struct Shell {
 fn shell(s: Shell, body: AnyElement, footer: Option<AnyElement>, cx: &App) -> AnyElement {
     let t = cx.theme();
     let c = &t.colors;
+    // A waiting card is bounded: its body scrolls and the answer buttons stay in view.
+    let bound = s.pending;
     content_row(
         div()
             .id(eid("decision-card", s.id, 0))
@@ -42,6 +44,7 @@ fn shell(s: Shell, body: AnyElement, footer: Option<AnyElement>, cx: &App) -> An
             .flex_col()
             .min_w_0()
             .w_full()
+            .when(bound, |d| d.max_h(px(CARD_MAX_HEIGHT)))
             .rounded(t.metrics.radius_lg)
             .border_1()
             .border_color(if s.pending { s.accent.opacity(0.5) } else { c.border })
@@ -49,9 +52,12 @@ fn shell(s: Shell, body: AnyElement, footer: Option<AnyElement>, cx: &App) -> An
             .overflow_hidden()
             .child(
                 div()
+                    .id(eid("decision-card-body", s.id, 0))
                     .flex()
                     .flex_col()
                     .min_w_0()
+                    .min_h_0()
+                    .when(bound, |d| d.flex_1().overflow_y_scroll())
                     .gap(px(9.))
                     .p(px(12.))
                     .child(
@@ -67,10 +73,13 @@ fn shell(s: Shell, body: AnyElement, footer: Option<AnyElement>, cx: &App) -> An
                     )
                     .child(body),
             )
-            .children(footer.map(|f| div().min_w_0().px(px(12.)).py(px(10.)).bg(c.code_bg).border_t_1().border_color(c.border).child(f))),
+            .children(footer.map(|f| div().flex_none().min_w_0().px(px(12.)).py(px(10.)).bg(c.code_bg).border_t_1().border_color(c.border).child(f))),
     )
     .into_any_element()
 }
+
+/// The tallest a waiting card gets (its body scrolls past this).
+const CARD_MAX_HEIGHT: f32 = 460.;
 
 /// One line of muted explanatory text.
 fn note(text: impl Into<SharedString>, cx: &App) -> gpui::Div {
@@ -150,7 +159,7 @@ fn steps_view(id: DecisionId, plan: &PlanInput, cx: &App) -> AnyElement {
 /// Debug selector of option `ix` of question `qid` (choice and multi rows; for yes_no 0 is Yes and 1 is No).
 pub fn option_selector(qid: &str, ix: usize) -> String { format!("decision-option-{qid}-{ix}") }
 
-fn with_selector(el: impl IntoElement, selector: &'static str) -> AnyElement { div().debug_selector(|| selector.into()).child(el).into_any_element() }
+fn with_selector(el: impl IntoElement, selector: &'static str) -> AnyElement { div().self_start().debug_selector(|| selector.into()).child(el).into_any_element() }
 
 impl ChatWidget {
     /// A callback into this widget for controls that take `Fn(&mut Window, &mut App)`.
@@ -191,6 +200,7 @@ impl ChatWidget {
         }
         let mut col = div()
             .id(PENDING_CARDS_SELECTOR)
+            .debug_selector(|| PENDING_CARDS_SELECTOR.into())
             .flex_none()
             .flex()
             .flex_col()
@@ -408,11 +418,12 @@ impl ChatWidget {
             .gap(px(8.))
             .min_w_0()
             .children(input.map(|i| div().flex_1().min_w_0().child(i)))
-            .child(
+            .child(with_selector(
                 Button::danger(eid("decision-reject-confirm", id, 0), "Reject")
                     .size(ButtonSize::Sm)
                     .on_click(cx.listener(move |this, _, _, cx| this.reject_card(id, cx))),
-            )
+                REJECT_CONFIRM_SELECTOR,
+            ))
             .into_any_element()
     }
 
@@ -420,13 +431,21 @@ impl ChatWidget {
         let theme = cx.theme().clone();
         let t = &theme;
         let c = &t.colors;
+        #[allow(clippy::type_complexity)]
         let (goal, steps): (Option<Entity<TextInput>>, Vec<(Entity<TextInput>, Entity<TextInput>, Entity<TextInput>)>) = match self.cards.cards.get(&id).map(|c| &c.kind) {
             Some(CardKind::Plan(p)) => (p.goal.clone(), p.steps.iter().map(|s| (s.what.clone(), s.tools.clone(), s.files.clone())).collect()),
             _ => (None, Vec::new()),
         };
         let count = steps.len();
         let mut col = div().flex().flex_col().gap(px(9.)).min_w_0();
-        col = col.child(div().flex().flex_col().gap(px(3.)).child(Label::muted("Goal").small()).children(goal));
+        col = col.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(Label::muted("Goal").small())
+                .children(goal.map(|g| div().debug_selector(|| PLAN_GOAL_SELECTOR.into()).child(g))),
+        );
         for (i, (what, tools, files)) in steps.into_iter().enumerate() {
             col = col.child(
                 div()
