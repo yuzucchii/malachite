@@ -24,6 +24,7 @@
 //!   `approvals`, `outbox`) — delegation, approvals and the delivery queue.
 
 mod accounts;
+mod agents_settings;
 mod appearance;
 mod chrome;
 mod clone;
@@ -31,6 +32,7 @@ mod compat_banner;
 mod explorer;
 mod history;
 mod orchestration;
+mod providers;
 mod settings;
 mod status;
 mod terminal;

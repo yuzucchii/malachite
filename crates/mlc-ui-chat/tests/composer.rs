@@ -134,7 +134,8 @@ fn slash_commands_send_their_requests_and_answer_inline(cx: &mut TestAppContext)
     // Typing "/" lists every command; more letters narrow it down.
     type_text(&chat, vcx, "/");
     let n = chat.read_with(vcx, |c, cx| c.suggestions(cx).map(|s| s.len()));
-    assert_eq!(n, Some(mlc_protocol::slash::COMMANDS.len()));
+    // Every protocol command plus the composer's own `/compact`.
+    assert_eq!(n, Some(mlc_protocol::slash::COMMANDS.len() + 1));
     type_text(&chat, vcx, "/agent o");
     let Some(Suggestions::Slash(items)) = chat.read_with(vcx, |c, cx| c.suggestions(cx)) else { panic!() };
     assert_eq!(items.iter().map(|s| s.command).collect::<Vec<_>>(), ["/agent on", "/agent off"]);

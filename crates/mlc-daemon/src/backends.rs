@@ -1,14 +1,20 @@
-//! Backend registry (provider → `mlc_llm::Backend`), auth status and model lists.
+//! Backend registry (provider → `mlc_llm::Backend`), auth status and model lists (docs/specs/providers.md §3, §4).
+//!
+//! The registry holds the built-in backends (ChatGPT sign-in, xAI, OpenRouter, the claude CLI, the mock), the
+//! user's custom endpoints and one backend per catalog provider that has its own API *and* a key we can use. It is
+//! rebuilt by [`reload_backends`] whenever a key or a setting changes.
 
 use crate::config::DaemonConfig;
 use crate::core::Core;
-use mlc_auth::AuthManager;
+use mlc_auth::{AuthManager, ProviderAuthConfig};
 use mlc_claude_code::ClaudeCodeBackend;
 use mlc_llm::{Backend, mock::ScriptedChat};
+use mlc_protocol::providers::ProviderEntry;
 use mlc_protocol::*;
 use mlc_providers::CustomProviderConfig;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 /// Setting key holding `Vec<CustomProviderConfig>` (OpenAI-compatible endpoints).
@@ -18,6 +24,9 @@ pub const CUSTOM_PROVIDERS_SETTING: &str = "providers.custom";
 pub const API_KEY_SETTING_PREFIX: &str = "auth.api_key.";
 
 pub(crate) fn mock_provider() -> ProviderId { ProviderId::Custom("mock".into()) }
+
+/// Setting holding another API root for a catalog provider (a proxy, a regional endpoint).
+pub(crate) fn base_url_setting(slug: &str) -> String { format!("providers.{slug}.base_url") }
 
 pub(crate) fn claude_backend(cfg: &DaemonConfig) -> ClaudeCodeBackend {
     let b = match &cfg.claude_binary {
@@ -34,10 +43,35 @@ pub(crate) fn claude_backend(cfg: &DaemonConfig) -> ClaudeCodeBackend {
         .deny_sockets(vec![cfg.socket.clone()])
 }
 
+/// What the catalog part of the registry looks at. Production reads the process environment, the shell files of
+/// the user's home and the settings table; tests substitute all three.
+pub(crate) struct Sources<'a> {
+    pub rows: &'static [ProviderEntry],
+    /// Value of an environment variable.
+    pub env: &'a dyn Fn(&str) -> Option<String>,
+    /// Home directory whose shell files may hold keys (`None`: do not look).
+    pub home: Option<PathBuf>,
+    /// The `providers.<slug>.base_url` override of a row.
+    pub base_url: &'a dyn Fn(&str) -> Option<String>,
+}
+
+/// Registry without settings: no base-URL overrides. [`reload_backends`] is the full version; the daemon calls it
+/// right after start (`catalog::start`), so overrides apply from the first minute.
 pub(crate) fn build_backends(cfg: &DaemonConfig, auth: &AuthManager, custom: &[CustomProviderConfig]) -> HashMap<ProviderId, Backend> {
+    build_backends_with(cfg, auth, custom, &Sources { rows: mlc_protocol::providers::catalog(), env: &env_var, home: auth.shell_home(), base_url: &|_| None })
+}
+
+pub(crate) fn build_backends_with(cfg: &DaemonConfig, auth: &AuthManager, custom: &[CustomProviderConfig], src: &Sources<'_>) -> HashMap<ProviderId, Backend> {
     let mut map = HashMap::new();
     for b in mlc_providers::registry_with_custom(auth, custom) {
         map.insert(b.provider(), b);
+    }
+    // OpenRouter with a base-URL override (a proxy or a test server), by the same rules as the catalog rows.
+    if let Some(url) = (src.base_url)("openrouter").and_then(|u| accepted_base_url(&u)) {
+        map.insert(ProviderId::OpenRouter, Backend::Chat(Arc::new(mlc_providers::OpenRouterChat::with_base(auth.clone(), Some(url)))));
+    }
+    for (provider, b) in hosted_backends(auth, src) {
+        map.insert(provider, b);
     }
     map.insert(ProviderId::ClaudeCode, Backend::Agent(Arc::new(claude_backend(cfg))));
     map.insert(mock_provider(), Backend::Chat(Arc::new(ScriptedChat::echo())));
@@ -45,6 +79,79 @@ pub(crate) fn build_backends(cfg: &DaemonConfig, auth: &AuthManager, custom: &[C
         map.insert(b.provider(), b.clone());
     }
     map
+}
+
+fn env_var(name: &str) -> Option<String> { std::env::var(name).ok() }
+
+/// One backend per catalog provider that has its own chat API and a key.
+fn hosted_backends(auth: &AuthManager, src: &Sources<'_>) -> Vec<(ProviderId, Backend)> {
+    let mut out = Vec::new();
+    for row in src.rows {
+        let Some(direct) = row.direct.as_ref() else { continue };
+        if !row.kind.has_agent_models() {
+            continue;
+        }
+        // xAI and OpenRouter have their own backends, which a catalog row must not shadow.
+        let provider = ProviderId::from_slug(&row.slug);
+        if !matches!(provider, ProviderId::Hosted(_)) || !has_usable_key(auth, &provider, row, src) {
+            continue;
+        }
+        if auth.config(&provider).is_none_or(|c| c.api_key_env.as_deref() != row.key_env.first().map(String::as_str)) {
+            auth.add_config(ProviderAuthConfig::api_key_only(provider.clone(), row.key_env.first().map(String::as_str)));
+        }
+        let entry = match (src.base_url)(&row.slug).and_then(|u| accepted_base_url(&u)) {
+            Some(url) if url != direct.base_url => with_base_url(row, url),
+            _ => row,
+        };
+        if let Some(b) = mlc_providers::hosted::backend(auth, entry) {
+            out.push((provider, b));
+        }
+    }
+    out
+}
+
+/// A key is usable when the auth manager lists a slot for the provider, or one of the variables the provider is
+/// known by is set, or the user's shell files export one.
+fn has_usable_key(auth: &AuthManager, provider: &ProviderId, row: &ProviderEntry, src: &Sources<'_>) -> bool {
+    let keys = auth.key_slots(provider);
+    if keys.has_key() || !keys.detected.is_empty() {
+        return true;
+    }
+    if row.key_env.iter().any(|v| (src.env)(v).is_some_and(|k| !k.trim().is_empty())) {
+        return true;
+    }
+    src.home.as_deref().is_some_and(|h| !auth.detected_keys(provider, h).is_empty())
+}
+
+/// `https` anywhere, plain `http` only to this machine (a local proxy): the key travels in every request.
+fn accepted_base_url(url: &str) -> Option<String> {
+    let u = url.trim().trim_end_matches('/');
+    if u.is_empty() || u.len() > 512 || u.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    if u.strip_prefix("https://").is_some_and(|r| !r.is_empty() && !r.starts_with('/')) {
+        return Some(u.to_string());
+    }
+    let rest = u.strip_prefix("http://")?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    let name = if let Some(v6) = host.strip_prefix('[') { v6.split(']').next().unwrap_or("") } else { host.split(':').next().unwrap_or("") };
+    (host == host.trim() && !host.contains('@') && matches!(name, "localhost" | "127.0.0.1" | "::1")).then(|| u.to_string())
+}
+
+/// Backends keep a `&'static ProviderEntry`. Catalog rows already are; an overridden copy is leaked once per
+/// distinct (slug, URL) so rebuilding the registry again and again does not grow memory.
+fn with_base_url(row: &ProviderEntry, url: String) -> &'static ProviderEntry {
+    static COPIES: OnceLock<Mutex<HashMap<(String, String), &'static ProviderEntry>>> = OnceLock::new();
+    let mut map = COPIES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    map.entry((row.slug.clone(), url.clone()))
+        .or_insert_with(|| {
+            let mut copy = row.clone();
+            if let Some(d) = copy.direct.as_mut() {
+                d.base_url = url;
+            }
+            Box::leak(Box::new(copy))
+        })
 }
 
 pub(crate) fn load_custom(store: &mlc_store::Store) -> Vec<CustomProviderConfig> {
@@ -57,11 +164,18 @@ pub(crate) fn load_custom(store: &mlc_store::Store) -> Vec<CustomProviderConfig>
     }
 }
 
-/// Rebuild the backend map (after `providers.custom` changed).
+/// Rebuild the backend map (after `providers.custom`, a key or a base URL changed).
 pub(crate) fn reload_backends(core: &Core) {
     let custom = load_custom(&core.store);
-    let map = build_backends(&core.cfg, &core.auth, &custom);
+    let base_url = |slug: &str| match core.store.get_setting(&base_url_setting(slug)) {
+        Ok(Some(serde_json::Value::String(s))) => Some(s),
+        _ => None,
+    };
+    let src = Sources { rows: mlc_protocol::providers::catalog(), env: &env_var, home: core.auth.shell_home(), base_url: &base_url };
+    let map = build_backends_with(&core.cfg, &core.auth, &custom, &src);
     *core.backends.write() = map;
+    // Effort clamping reads the model list: keys, base URLs and the catalog all change it.
+    crate::tuning::forget_models(core);
 }
 
 pub(crate) fn auth_status(core: &Core) -> Vec<AuthStatus> {
@@ -90,20 +204,34 @@ fn fallback_models(p: &ProviderId) -> Vec<ModelInfo> {
         ProviderId::OpenAi => mlc_providers::models::openai_models(),
         ProviderId::Xai => mlc_providers::models::xai_models(),
         ProviderId::ClaudeCode => ClaudeCodeBackend::model_list(),
-        ProviderId::Custom(_) => Vec::new(),
+        ProviderId::OpenRouter => openrouter_models(),
+        // A provider whose `/models` failed (or timed out) shows no models rather than an error.
+        ProviderId::Custom(_) | ProviderId::Hosted(_) => Vec::new(),
     }
 }
 
+/// OpenRouter's models from the freshest catalog (the daemon refreshes it, `crate::catalog`), nothing hidden:
+/// the owner allows Anthropic's models through the gateway too. Only models that produce text can drive an agent.
+pub(crate) fn openrouter_models() -> Vec<ModelInfo> { mlc_providers::catalog::openrouter_models() }
+
 pub(crate) async fn list_models(core: &Core, provider: Option<ProviderId>) -> Vec<ModelInfo> {
-    let mut backends: Vec<(ProviderId, Backend)> = core
+    let backends: Vec<(ProviderId, Backend)> = core
         .backends
         .read()
         .iter()
         .filter(|(p, _)| provider.as_ref().is_none_or(|want| want == *p))
         .map(|(p, b)| (p.clone(), b.clone()))
         .collect();
+    merge_models(backends).await
+}
+
+async fn merge_models(mut backends: Vec<(ProviderId, Backend)>) -> Vec<ModelInfo> {
     backends.sort_by_key(|(p, _)| p.to_string());
     let futs = backends.into_iter().map(|(p, b)| async move {
+        // The gateway's list is the catalog, not a request: it must not depend on the backend's own idea of it.
+        if p == ProviderId::OpenRouter {
+            return openrouter_models();
+        }
         let r = match &b {
             Backend::Chat(c) => tokio::time::timeout(Duration::from_secs(5), c.models()).await,
             Backend::Agent(a) => tokio::time::timeout(Duration::from_secs(5), a.models()).await,
@@ -113,5 +241,159 @@ pub(crate) async fn list_models(core: &Core, provider: Option<ProviderId>) -> Ve
             _ => fallback_models(&p),
         }
     });
-    futures::future::join_all(futs).await.into_iter().flatten().collect()
+    let mut all: Vec<ModelInfo> = futures::future::join_all(futs).await.into_iter().flatten().collect();
+    all.sort_by_cached_key(|m| (m.provider.to_string(), m.display_name.to_lowercase(), m.id.clone()));
+    all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::stream::BoxStream;
+    use mlc_auth::MemoryTokenStore;
+    use mlc_llm::{ChatBackend, ChatEvent, ChatRequest, LlmError, LlmResult};
+    use mlc_protocol::providers::{ApiStyle, AuthStyle, DirectApi, ProviderKind, ReasoningDialect};
+
+    fn auth() -> AuthManager { AuthManager::new(vec![ProviderAuthConfig::openai(), ProviderAuthConfig::xai()], Arc::new(MemoryTokenStore::new())) }
+
+    fn row(slug: &str, kind: ProviderKind, key_env: &str, direct: bool, api: ApiStyle) -> ProviderEntry {
+        ProviderEntry {
+            slug: slug.into(),
+            name: slug.into(),
+            kind,
+            key_env: vec![key_env.into()],
+            direct: direct.then(|| DirectApi {
+                base_url: format!("https://api.{slug}.example/v1"),
+                api,
+                auth: AuthStyle::Bearer,
+                models_path: Some("/models".into()),
+                chat_path: None,
+                dialect: ReasoningDialect::None,
+                headers: vec![],
+                docs_url: None,
+                notes: None,
+            }),
+            ..ProviderEntry::default()
+        }
+    }
+
+    fn rows() -> &'static [ProviderEntry] {
+        Box::leak(
+            vec![
+                row("keyed-oai", ProviderKind::Chat, "N2_KEYED_OAI_KEY", true, ApiStyle::OpenAiChat),
+                row("keyed-anth", ProviderKind::Chat, "N2_KEYED_ANTH_KEY", true, ApiStyle::AnthropicMessages),
+                row("no-key", ProviderKind::Chat, "N2_NO_KEY", true, ApiStyle::OpenAiChat),
+                row("only-via-or", ProviderKind::Chat, "N2_ONLY_VIA_OR_KEY", false, ApiStyle::OpenAiChat),
+                row("images", ProviderKind::Media, "N2_IMAGES_KEY", true, ApiStyle::OpenAiChat),
+                // Built-ins that a catalog row must never replace.
+                row("x-ai", ProviderKind::Chat, "N2_XAI_KEY", true, ApiStyle::OpenAiChat),
+                row("openrouter", ProviderKind::Gateway, "N2_OR_KEY", true, ApiStyle::OpenAiChat),
+            ]
+            .into_boxed_slice(),
+        )
+    }
+
+    fn build(env: &'static [(&'static str, &'static str)], base: Option<(&'static str, &'static str)>) -> (HashMap<ProviderId, Backend>, AuthManager) {
+        let a = auth();
+        let cfg = DaemonConfig::with_data_dir(std::env::temp_dir().join("mlc-n2-unused"));
+        let env_fn = |n: &str| env.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string());
+        let base_fn = |slug: &str| base.filter(|(s, _)| *s == slug).map(|(_, u)| u.to_string());
+        let src = Sources { rows: rows(), env: &env_fn, home: None, base_url: &base_fn };
+        (build_backends_with(&cfg, &a, &[], &src), a)
+    }
+
+    #[test]
+    fn a_catalog_provider_gets_a_backend_only_with_a_key_and_its_own_chat_api() {
+        let (map, a) = build(&[("N2_KEYED_OAI_KEY", "k1"), ("N2_KEYED_ANTH_KEY", "k2"), ("N2_IMAGES_KEY", "k3"), ("N2_ONLY_VIA_OR_KEY", "k4"), ("N2_XAI_KEY", "k5"), ("N2_OR_KEY", "k6")], None);
+        let hosted = |s: &str| map.contains_key(&ProviderId::Hosted(s.into()));
+        assert!(hosted("keyed-oai") && hosted("keyed-anth"));
+        assert!(!hosted("no-key"), "no key, no backend");
+        assert!(!hosted("only-via-or"), "a provider without its own API is reached through OpenRouter");
+        assert!(!hosted("images"), "media providers have no agent models");
+        // xAI and OpenRouter keep their own backends: the catalog rows must not take their place.
+        assert!(!map.contains_key(&ProviderId::Hosted("x-ai".into())) && !map.contains_key(&ProviderId::Hosted("openrouter".into())));
+        assert!(map.contains_key(&ProviderId::Xai) && map.contains_key(&ProviderId::OpenRouter) && map.contains_key(&ProviderId::ClaudeCode));
+        // The key variable is registered with the auth manager so credentials resolve for the backend.
+        let cfg = a.config(&ProviderId::Hosted("keyed-oai".into())).expect("auth config");
+        assert_eq!(cfg.api_key_env.as_deref(), Some("N2_KEYED_OAI_KEY"));
+        assert!(a.config(&ProviderId::Hosted("no-key".into())).is_none());
+    }
+
+    #[test]
+    fn a_blank_variable_is_not_a_key() {
+        let (map, _) = build(&[("N2_KEYED_OAI_KEY", "  \n")], None);
+        assert!(!map.contains_key(&ProviderId::Hosted("keyed-oai".into())));
+    }
+
+    #[test]
+    fn rebuilding_with_a_base_url_override_does_not_leak_a_copy_each_time() {
+        for _ in 0..3 {
+            let (map, _) = build(&[("N2_KEYED_OAI_KEY", "k")], Some(("keyed-oai", "https://proxy.example/v1/")));
+            assert!(map.contains_key(&ProviderId::Hosted("keyed-oai".into())));
+        }
+        let copies = with_base_url(&rows()[0], "https://proxy.example/v1".into());
+        let again = with_base_url(&rows()[0], "https://proxy.example/v1".into());
+        assert!(std::ptr::eq(copies, again));
+        assert_eq!(copies.direct.as_ref().map(|d| d.base_url.as_str()), Some("https://proxy.example/v1"));
+    }
+
+    #[test]
+    fn a_base_url_override_never_sends_a_key_over_plain_http_to_another_machine() {
+        for ok in ["https://proxy.example/v1", "https://proxy.example/v1/", "http://localhost:11434/v1", "http://127.0.0.1:8080", "http://[::1]:8080/v1"] {
+            assert!(accepted_base_url(ok).is_some(), "{ok}");
+        }
+        for bad in [
+            "http://proxy.example/v1",
+            "http://localhost.evil.example/v1",
+            "http://127.0.0.1.evil.example/",
+            "http://localhost@evil.example/v1",
+            "http://evil.example#@localhost/",
+            "ftp://localhost/",
+            "https://",
+            "https:///x",
+            "https://a b.example",
+            "",
+            "javascript:alert(1)",
+        ] {
+            assert!(accepted_base_url(bad).is_none(), "{bad}");
+        }
+    }
+
+    /// `None`: its `/models` answer fails.
+    struct Fixed(ProviderId, Option<Vec<ModelInfo>>);
+
+    #[async_trait::async_trait]
+    impl ChatBackend for Fixed {
+        fn provider(&self) -> ProviderId { self.0.clone() }
+        async fn models(&self) -> LlmResult<Vec<ModelInfo>> { self.1.clone().ok_or_else(|| LlmError::Other("HTTP 503".into())) }
+        async fn stream(&self, _r: ChatRequest) -> LlmResult<BoxStream<'static, LlmResult<ChatEvent>>> { Err(LlmError::Other("unused".into())) }
+    }
+
+    fn info(p: &ProviderId, id: &str, name: &str) -> ModelInfo {
+        ModelInfo { provider: p.clone(), id: id.into(), display_name: name.into(), context_window: 1, supports_reasoning: false, caps: Default::default() }
+    }
+
+    #[tokio::test]
+    async fn openrouter_lists_its_catalog_including_anthropic_and_a_failing_provider_is_just_empty() {
+        let _turn = crate::catalog::test_support::SERIAL.lock().await;
+        let hosted = ProviderId::Hosted("keyed-oai".into());
+        let broken = ProviderId::Hosted("broken".into());
+        let backends = vec![
+            (ProviderId::OpenRouter, Backend::Chat(Arc::new(mlc_providers::OpenRouterChat::new(auth())))),
+            (hosted.clone(), Backend::Chat(Arc::new(Fixed(hosted.clone(), Some(vec![info(&hosted, "z", "Zed"), info(&hosted, "a", "alpha")]))))),
+            (broken.clone(), Backend::Chat(Arc::new(Fixed(broken.clone(), None)))),
+        ];
+        let all = merge_models(backends).await;
+        let or: Vec<&ModelInfo> = all.iter().filter(|m| m.provider == ProviderId::OpenRouter).collect();
+        assert_eq!(or.len(), openrouter_models().len());
+        assert!(or.iter().any(|m| m.id.starts_with("anthropic/")), "nothing is hidden from the gateway's list");
+        assert!(all.iter().all(|m| m.provider != broken), "a failing /models answer is an empty list, not an error");
+        // Sorted by provider, then name (case-insensitively).
+        let keys: Vec<(String, String)> = all.iter().map(|m| (m.provider.to_string(), m.display_name.to_lowercase())).collect();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        assert_eq!(keys, sorted);
+        let own: Vec<&str> = all.iter().filter(|m| m.provider == hosted).map(|m| m.id.as_str()).collect();
+        assert_eq!(own, ["a", "z"]);
+    }
 }

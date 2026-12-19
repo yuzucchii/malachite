@@ -35,6 +35,7 @@ fn agent(category: CategoryId, room: Room) -> AgentInfo {
             system_prompt: None,
             permission_mode: PermissionMode::WorkspaceWrite,
             reasoning_effort: None,
+            tuning: Default::default(),
         },
         state: AgentState::Idle,
         branch: "agent/a".into(),
@@ -42,6 +43,7 @@ fn agent(category: CategoryId, room: Room) -> AgentInfo {
         input_tokens: 0,
         output_tokens: 0,
         created_ms: 5,
+        meta: Default::default(),
     }
 }
 

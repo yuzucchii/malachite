@@ -307,6 +307,9 @@ impl MockInner {
         if let Some(effort) = patch.reasoning_effort {
             spec.reasoning_effort = effort.map(|e| e.trim().to_string()).filter(|e| !e.is_empty());
         }
+        if let Some(t) = patch.tuning {
+            spec.tuning = t;
+        }
         if a.spec == spec {
             return Ok(a);
         }
@@ -715,7 +718,7 @@ mod tests {
     fn update_agent_validates_and_changes_the_model() {
         let src = MockSource::new();
         let quill = agent_named(&src, "Quill");
-        let patch = AgentPatch { provider: Some(ProviderId::OpenAi), model: Some("gpt-5".into()), reasoning_effort: Some(Some("high".into())), name: None };
+        let patch = AgentPatch { provider: Some(ProviderId::OpenAi), model: Some("gpt-5".into()), reasoning_effort: Some(Some("high".into())), name: None, tuning: Default::default() };
         let Response::Agent(a) = src.handle(Request::UpdateAgent { id: quill.id, patch }).unwrap() else { panic!() };
         assert_eq!((a.spec.provider.clone(), a.spec.model.as_str(), a.spec.reasoning_effort.as_deref()), (ProviderId::OpenAi, "gpt-5", Some("high")));
         assert_eq!((a.room, a.branch.as_str()), (quill.room, quill.branch.as_str()), "same room and branch");

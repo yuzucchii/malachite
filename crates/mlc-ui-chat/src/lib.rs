@@ -26,6 +26,7 @@ mod parts;
 pub mod symbols;
 
 pub use chat::{ChatTab, ChatWidget};
+pub use inspector::PerformancePanel;
 pub use parts::MESSAGE_COPY_SELECTOR;
 pub use diff::DiffWidget;
 pub use symbols::SymbolSearchWidget;

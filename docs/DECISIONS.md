@@ -6,7 +6,8 @@ The owner was away while these were made. Each entry gives the decision and the 
    Anthropic's consumer terms allow Pro/Max OAuth tokens only in Claude Code and claude.ai.
    Third-party harnesses that reuse them have been blocked. Running `claude -p` keeps the subscription
    legitimate, and Malachite still controls permissions (`--permission-prompt-tool`) and collaboration
-   (an MCP bridge to channels, the index and the VCS).
+   (an MCP bridge to channels, the index and the VCS). (Amended by 203: the CLI stays the default for the
+   subscription, but an API key and OpenRouter may now run Claude too.)
 2. **OpenAI uses ChatGPT-subscription OAuth (Codex sign-in flow).** The endpoints and client id
    are kept in one constants table so they can be updated when OpenAI changes them. Check
    OpenAI's current terms for third-party use.
@@ -962,3 +963,177 @@ first design. Numbers 200 and up are reserved for the providers work.
      merge of a new default into a custom Rust UI (193). GPG inside the app (187). Managed `mlcd.bash` and
      `rules.toml` (194). A default feed URL (190). Windows and Linux, delta updates, hardware keys. The open item
      that needs the owner is 184.
+200. **Providers: a gateway and direct providers side by side, and no automatic fallback between them.**
+     `ProviderId::OpenRouter` reaches every model OpenRouter lists with one key. `ProviderId::Hosted(slug)` reaches one
+     provider's own API with that provider's key; the slug is the catalog's (`mlc_protocol::providers`: 135 OpenRouter
+     providers plus the gateway, Brave Search and Firecrawl). Of the 135, 86 have a documented first-party API
+     (`direct`: base URL, auth style, model list path, reasoning dialect, key variable names, each from the
+     provider's own documentation); the other 49 are reached through OpenRouter only. A model picked under one provider
+     stays on it. The reasons for no fallback: model ids differ between the two paths (`z-ai/glm-5.2` against
+     `glm-5.2`), so a silent retry would run a different model; the two paths bill different accounts and follow
+     different data policies, and an agent that quietly moves from the user's own account to a gateway (or back) spends
+     money the user did not choose to spend there. A provider whose key is missing simply has no backend, and the error
+     says what to add. xAI and OpenRouter keep their own backends: a catalog row can never shadow them. `hosted:xai`
+     parses to the built-in xAI.
+201. **Several named key slots per provider, one active, resolved in a fixed order.** People have a work and a private
+     key for the same provider, and an agent should be able to use one of them without touching the other. A provider
+     has slots (`default` first, then named ones); one is active, an agent may pin one (`AgentTuning::key`). A request
+     uses the pinned slot, else the active slot, else the first stored slot, else the provider's environment variable,
+     else a key detected in the shell files. A pinned slot that does not exist is an error, not a silent fall back to
+     another account's key. The legacy single key `<provider>.json` is slot `default`, so existing users change
+     nothing. Environment and shell keys are slots too (`env`, `shell`), usable and pinnable but not Malachite's to
+     delete. Values are never in logs, errors, events, responses or `Debug` output: `SetKey` is the only way in, and
+     the UI and CLI show the last four characters. Files are mode 0600 under the auth directory (the provider's
+     directory name escapes every byte but `a-z0-9-`, so `hosted:groq` and `custom:groq` cannot collide); a slot exists
+     when its file exists, so a crash never loses a key and a removal never brings one back.
+202. **Keys are read from literal export lines in the user's shell files, and no shell is run.** `mlcd` starts from a
+     LaunchAgent and does not see what `~/.zshrc` exports, yet that is where people keep their keys. Malachite reads
+     `~/.zshenv`, `~/.zprofile`, `~/.zshrc`, `~/.bash_profile`, `~/.bashrc` and `~/.profile` as text, for the variable
+     names of the catalog only, and accepts a line only when it is a plain literal assignment (`export`, `readonly`,
+     `typeset -x`, `declare -x` or none; unquoted, single or double quoted). Anything else on the line (`$`, a backtick,
+     `~`, a pipe, a second command, an unterminated quote) drops the whole line, so a key is never read in part. Running
+     the user's shell would execute their startup code, which is exactly what a key reader must not do. Found keys
+     are shown as "detected in ~/.zshrc", usable at once, and "Save to Malachite" copies them into slots. A daemon whose
+     data directory is not the real one (tests, sandboxes) does not read the shell files unless `MLC_SHELL_HOME` is set
+     on purpose: without that rule a test run used the developer's real OpenRouter, DeepSeek and Firecrawl keys.
+203. **Anthropic: the owner now allows API keys and OpenRouter for Claude; the `claude` CLI stays the default.** This
+     amends decision 1 and the CLAUDE.md non-negotiable that said Anthropic models are used only through the CLI. The
+     CLI (subscription, effort low to max) is still how a Claude agent runs unless another provider is chosen. Claude
+     models are also reachable through OpenRouter (the daemon's model list hides none of them) and through a direct
+     Anthropic API key (`hosted:anthropic`, the Messages API, `AnthropicChat`). What does not change: Malachite never
+     reads, copies or reuses Claude subscription OAuth tokens (an API key the user typed is a different thing), and
+     never passes `--dangerously-skip-permissions`. Decision 1's reason still holds for the subscription: Anthropic's
+     terms allow those tokens only in Claude Code and claude.ai, which is why the subscription path stays the CLI. The
+     change itself is the owner's call (December 2026): someone with an Anthropic API key or an OpenRouter account can
+     run Claude on it. `anthropic` as a provider name still means the CLI; the API is `hosted:anthropic`.
+204. **Effort levels come from model data, as one string with `"none"` and `"on"`.** Models do not share a scale:
+     Claude through the CLI has low to max, a GLM model may have three levels, a DeepSeek model has max, high, low and
+     off, some models are a bare on/off switch and some cannot be switched off at all. A hard-coded list in the UI would
+     be wrong for most of them, so levels come from data: OpenRouter's per-model `reasoning` object, the Codex model
+     table for ChatGPT, a curated row for the CLI's models. One string carries the choice everywhere
+     (`AgentSpec::reasoning_effort`, `ChatRequest::reasoning_effort`): unset is the model's default, `"none"` is
+     thinking off, `"on"` is on at the default effort, anything else is a level. `ReasoningCaps::resolve` maps whatever
+     was asked for onto what the model accepts (nearest level, ties to the cheaper; off is refused for a model that
+     cannot be switched off), and every backend that sends a reasoning field goes through it, so an agent moved to
+     another model never causes an API error. Each backend spells it in the provider's own way (OpenRouter's
+     `reasoning` object, `reasoning_effort`, a `thinking` object, `enable_thinking`, the Messages API fields, the CLI's
+     `--effort` and `MAX_THINKING_TOKENS=0`). The daemon also normalizes the stored effort when a model is chosen.
+205. **Three guardrail presets, chosen from the model's intelligence.** Capable models do worse when over-managed and
+     small models break things when left free, so one harness cannot suit both. Basic is free (lean prompt, every tool,
+     nothing refused); Moderate is guarded (terse rules, a curated tool set, argument repair, read before edit, loop
+     and size limits, 32 steps, small tool results, tiny context); High is Moderate plus the harness guide for
+     building widgets and the GUI. All keep the core capabilities (version control, merges, `finish_task`, spawning,
+     rooms, memory) and the policy engine's hard locks. The default, in order: the agent's own choice, the setting
+     `agents.guardrails.default`, High for agents in the Malachite system category (they build harness features), then
+     the Artificial Analysis Intelligence Index of the model: 27 and up Basic, else Moderate. A model of unknown
+     intelligence is guarded: free has to be earned. The table (38 models, snapshot 2026-12-18) covers few models, so
+     the rest are guessed from name, size, price and openness, combined with `min` so that one sign of "small" keeps a
+     model under 27. The threshold 27 is the owner's. Claude Code agents count as 60 and are Basic. The guard does not
+     run for Claude Code agents: the CLI runs its own tool loop, so only the preset's prompt and the compaction threshold
+     reach it.
+206. **Fast mode is a capability of the model, and never the reason a request fails.** Some models have a faster tier
+     (OpenRouter's `provider.sort = "throughput"`, ChatGPT's `service_tier: "priority"`, the Anthropic API's `speed:
+     "fast"`, the CLI's `fastMode` for Opus), most do not. The switch is shown only as enabled where `ModelCaps::fast`
+     says so, with the reason where it is not; asking for it elsewhere resolves to Standard, a refused fast request is
+     retried at standard speed, and nothing errors. The CLI's `fastMode` is written to the session's settings every time
+     (`false` included): the user's own `~/.claude/settings.json` may have it on, and an agent that did not ask for
+     fast mode must not bill the fast rate because of that file.
+207. **A stable prefix and lazy loading, to make every request smaller and faster.** The static part of an agent's
+     system prompt (identity, preset prompt, role text) is built once and reused byte for byte; what changes (the
+     repository map) comes after it, so providers' prefix caches keep hitting (`ChatExtras::cache` adds the explicit
+     markers OpenRouter needs for Anthropic and Google models; the Anthropic API gets breakpoints; ChatGPT gets
+     `prompt_cache_key` = the agent id). Nothing is loaded that is not needed: Moderate gets no repository map up front
+     (it has `repo_map` and `outline`), High a capped one (2,000 tokens), Basic one budgeted from the window (a 32nd,
+     500 to 4,000 tokens); Moderate loads at most 24 raw messages of history, and an agent with a stored summary starts
+     from the summary plus the turns after it instead of replaying up to 200 messages. Measured: the prompt is built
+     in about 0.1 to 0.3 microseconds per step instead of 1; the real gain is the byte-stable prefix, not the CPU.
+208. **Compaction never deletes the conversation, and the summary is durable.** Only what the model sees shrinks: the
+     exact conversation stays in the store and on screen, with a `ContextInjected` notice where a summary was made. When the
+     estimated prompt passes the threshold (Moderate 50% of the window, Basic and High 70%; the settings
+     `agents.compaction.*` and a per-agent override, 10 to 95) the older exchanges are summarized and replaced by the
+     summary, never cutting a tool call from its results; tool outputs older than a few exchanges become one-line
+     stubs without a model call. The rolling summary is stored (`agent.<id>.summary`, at most 64 KiB) and restored
+     after a restart, so a restarted agent does not replay the room. If summarizing fails the older turns are replaced
+     by a one-line note and nothing is persisted. The summary is written by the agent's own model: the setting
+     `agents.compaction.model` exists but is not used yet, because the chat loop can reach only its own backend. The
+     `claude` CLI compacts itself; Malachite only sets its threshold (`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`).
+209. **The request to summarize is `SummarizeAgent`, because of the porcelain rule.** `docs/VCS_PORCELAIN_RULE.md` keeps
+     storage-upkeep words out of requests and commands, and `mlc-cli/tests/porcelain_terms.rs` fails on a request or
+     command named `compact`, `gc`, `prune` and the like, even though this "compaction" is about the model's context and
+     not about the store. So the request, the CLI command (`mlc agent summarize`) and the UI store action say
+     "summarize". The composer's `/compact` is a UI-only command (the protocol's slash table is frozen and `mlc` help
+     does not list it) that sends `SummarizeAgent`; it is what people type for this in other tools. The request sets a
+     one-shot flag that the next turn's `effective()` turns into a zero threshold; it is refused for Claude Code agents
+     (the CLI compacts itself) and for offline agents.
+210. **Agents may spawn agents, with limits, and the child's rights never exceed the parent's.** `spawn_agent`,
+     `list_children` and `fire_child` are core capabilities in every preset (and over MCP for Claude Code). Limits are
+     settings with defaults: depth 2 (people's agents are depth 0), 6 live children per agent, 24 live spawned agents
+     per project (`agents.spawn.*`), plus a per-agent switch. They are checked and the child recorded as one step, so
+     two spawns at once cannot pass the same count. The child is a post in a forum named `spawned` (created on first
+     use) on a branch from the parent's, gets the task from the parent, and its `finish_task` summary is posted to
+     the parent's room mentioning it, so the parent ends its turn and is woken instead of polling. It inherits the
+     parent's provider, model, effort and permission mode; key slot and routing pin stay only on the same provider,
+     fast mode only on the same model; the preset is chosen for the child's own model. Spawning counts toward
+     `agents.max_online` and is refused when making room would turn the parent off. The tools stay in the list of an
+     agent that is forbidden or at the depth limit; the call is refused with a sentence that says to do the work
+     itself.
+211. **Firing: an underperforming agent can be let go, and nothing is lost.** `FireAgent`, `RehireAgent`, `mlc agent
+     fire|rehire` and `fire_child` stop the agent (its turn is cancelled, pending permission requests denied, process
+     and per-task directories released) and mark it fired with a reason; its room, history, working copy and branch
+     stay, and nothing starts it again until it is rehired (the check is at the one place that starts agents). The
+     agents it spawned are let go with it and come back with it. The Chordinator cannot be fired. `AgentStats` (turns,
+     failed turns, tool calls and errors, loops stopped, compactions, saved tokens, average turn time) is kept per
+     agent so the GUI can say when one is underperforming (at least 5 turns with half failed, or at least 20 tool calls
+     with half errors) and the person decides: the harness never fires on its own.
+212. **Web tools: Brave Search and Firecrawl, and a guarded plain fetch.** `web_search` uses Brave, else Firecrawl
+     (setting `search.provider`); `web_fetch` uses Firecrawl, else a plain HTTPS GET. A page is untrusted input to a
+     model, so it is wrapped in `<untrusted_web_content>` (the tag escaped inside the page) with a warning, and a model
+     sees one fixed sentence per kind of failure, never a provider's error body. The plain fetch is the boundary between
+     a model (or a page that talks to it) and the user's own network: https only, port 443 or 8443, no credentials in
+     the URL, every resolved address must be public (no loopback, private, link-local, CGNAT, multicast, the metadata
+     address, and the IPv6 forms of those; of IPv6 only 2000::/3), the connection is pinned to the addresses that were
+     checked (no second resolution, no proxy), redirects are followed by hand (4 at most) and each hop is checked
+     again, 2 MiB and 20 s, text content types only. Calls cost the user's credits, so they are never retried against the
+     same backend; the one exception is a Quota or Unauthorized answer, which moves the call once to the other configured
+     backend (and an explicitly named backend never falls back). 20 calls a minute per agent and 120 an hour per project.
+     Requests that carry a key in a custom header (Brave, Firecrawl, the Anthropic API, direct providers) follow no
+     redirect.
+213. **Provider marks: a Phosphor glyph, then a vendored SVG, then a monogram.** One function (`provider_mark`) draws
+     every provider; no screen keeps its own `match`. A Phosphor logo glyph is used when Phosphor has one (OpenAI, Google,
+     Meta, Amazon, and xAI's `x-logo`; the claude CLI keeps the quill, OpenRouter a fork). Otherwise an SVG vendored
+     from `artificialanalysis.ai/img/logos/<name>.svg`, fetched by a maintainer script, sanitized (no scripts, no
+     external references, 40 KB cap) and embedded, so the app never downloads a logo at run time (56 are vendored).
+     Otherwise a monogram (the first letter on a hue from the slug). xAI is never drawn as a lightning bolt.
+214. **Providers integration (the integrator's calls).**
+     (a) *Shell files are only read for the real data directory* (see 202). `AuthManager::shell_home()` is the one place
+     that says where, and the daemon's own scans use it.
+     (b) *A `write_file` to a path that is not on disk is a new file* and is not refused once (the guard learns the
+     workspace from the chat loop); an existing, never-read file is still refused once. The scripted tests that edit
+     without reading pin `guardrails: Basic`: an unknown model (a scripted or custom one) runs Moderate.
+     (c) *`SummarizeAgent`* sets the compaction threshold of that turn to zero (`tuning::effective` takes the one-shot
+     flag), so the next model call compacts whatever the policy says.
+     (d) *The agents panel hosts the fire dialog it opens itself; the context menu uses the overlay's* (`DialogRequest::
+     FireAgent`), so "Let go..." works with no agents panel open. "Model and tuning..." opens `AgentEditDialog`.
+     (e) *Vendored logos that are a tile with the mark cut out* (z-ai, xiaomi) lose the tile, and a pure wordmark
+     (thinking machines) is dropped: as a one-colour mask the tile is a solid block and the wordmark is unreadable at
+     28 px. Those providers get the monogram or the bare mark.
+     (f) *`mlc-vcs` attaches a new workspace handle only to a live actor.* A stopped and restarted agent (every
+     `UpdateAgent`) used to get the closed actor back while an old handle still existed, so the first turn after an
+     update could not auto-commit ("this working copy is closed").
+     (g) *The catalog in use is `mlc_providers::catalog::current()`*, not the embedded snapshot: the OpenRouter backend,
+     the direct backends and the provider model counts read it, so a refresh reaches them. A base-URL override from the
+     settings table (`providers.openrouter.base_url`) is applied to OpenRouter through `OpenRouterChat::with_base`, by
+     the same rule as the catalog rows (https, or http to this machine only). The model lists the daemon caches for
+     effort clamping are dropped when the backends are rebuilt and when the catalog is refreshed.
+     (h) *Removing an agent deletes its settings*: `agent.<id>.meta`, `.summary` and the pending summary request.
+     `chat.rs` copies the compaction's saved tokens into `AgentStats`.
+     (i) *`mlc-search` has `http_client_no_redirect`*, which `TestKey` uses for Brave and Firecrawl; the unused `futures`
+     dependency was dropped.
+215. **The model catalog is a snapshot, refreshed from OpenRouter's public list.** The binary ships the provider list
+     (generated by `script/gen-catalog.py`, never refreshed at run time) and a snapshot of OpenRouter's models (477).
+     The daemon keeps a fresher copy of the model list under its data directory: refreshed 30 s after start when the one
+     in use is older than 20 h, then about daily, and on `RefreshCatalog`, with an anonymous request that carries only
+     `User-Agent: malachite/<version>` (setting `catalog.refresh = "off"` disables it). An answer is validated like
+     untrusted input (size caps, schema, at least 50 usable rows) and written atomically; a failed refresh keeps what
+     was there and says why. A model list from a direct provider is its own `/models`, cached 5 minutes, with each
+     model matched to a catalog row to learn its capabilities.

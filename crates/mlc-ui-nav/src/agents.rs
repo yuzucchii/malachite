@@ -30,6 +30,7 @@ mod tests;
 mod toolbar;
 use model::{AgentFilter, AgentSort, PanelRow, Requests, model_label, panel_agents, permission_label, project, requests};
 pub use model::{AgentScope, activity_rank, agents_for_panel, permission_summary};
+pub use review::{FireAgentRequested, FireDialog, fire_button, fired_note, rehire};
 pub struct AgentsWidget {
     store: Entity<AppStore>,
     scope: AgentScope,

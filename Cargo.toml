@@ -21,6 +21,7 @@ members = [
     "crates/mlc-cli",
     "crates/mlc-subzero",
     "crates/mlc-release",
+    "crates/mlc-search",
     # ── UI (gpui) ────────────────────────────────────────────────────
     "crates/mlc-ui-theme",
     "crates/mlc-ui-kit",
@@ -55,6 +56,7 @@ mlc-memory = { path = "crates/mlc-memory" }
 mlc-agent = { path = "crates/mlc-agent" }
 mlc-subzero = { path = "crates/mlc-subzero" }
 mlc-release = { path = "crates/mlc-release" }
+mlc-search = { path = "crates/mlc-search" }
 mlc-client = { path = "crates/mlc-client" }
 mlc-ui-theme = { path = "crates/mlc-ui-theme" }
 mlc-ui-kit = { path = "crates/mlc-ui-kit" }

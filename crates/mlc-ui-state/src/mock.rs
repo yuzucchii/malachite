@@ -274,6 +274,18 @@ impl MockInner {
             Request::Hello { .. } => Response::Hello { protocol_version: PROTOCOL_VERSION, daemon_version: "mock".into(), build: Some(self.build()) },
             Request::Quiesce { .. } => Response::Quiesced { busy_agents: 0, waited_ms: 0 },
             Request::Resume => Response::Ok,
+            // Providers and keys: a believable catalog and state (`mock/providers.rs`).
+            req @ (Request::ListProviders { .. }
+            | Request::SetKey { .. }
+            | Request::RemoveKey { .. }
+            | Request::UseKey { .. }
+            | Request::TestKey { .. }
+            | Request::SetProviderConfig { .. }
+            | Request::ImportDetectedKeys { .. }
+            | Request::RefreshCatalog
+            | Request::FireAgent { .. }
+            | Request::RehireAgent { .. }
+            | Request::SummarizeAgent { .. }) => self.handle_providers(db, req)?,
             // Updates: a believable fake release flow (`mock/updates.rs`).
             req @ (Request::UpdateStatus
             | Request::UpdateCheck
@@ -632,7 +644,11 @@ impl MockInner {
             }
             Request::ListModels { provider } => {
                 let extra = self.seed == MockSeed::Showcase;
-                Response::Models(seed::models(extra).into_iter().filter(|m| provider.as_ref().is_none_or(|p| &m.provider == p)).collect())
+                let mut models: Vec<ModelInfo> = seed::models(extra).into_iter().filter(|m| provider.as_ref().is_none_or(|p| &m.provider == p)).collect();
+                // OpenRouter's and two direct providers' models: only when asked for by name (the full list is what
+                // other crates' tests and the default picker count on).
+                models.extend(providers::models(provider.as_ref()));
+                Response::Models(models)
             }
 
             // ── misc ──
@@ -857,6 +873,7 @@ impl MockInner {
             input_tokens: 0,
             output_tokens: 0,
             created_ms: now_ms(),
+            meta: Default::default(),
         };
         let main_head = db.branches.get(&category).and_then(|b| b.iter().find(|b| b.name == "main")).map(|b| b.head).unwrap_or(ChangesetId::NULL);
         db.branches.entry(category).or_default().push(BranchInfo { name: info.branch.clone(), head: main_head, owner: Some(id) });
@@ -1756,6 +1773,7 @@ mod agentic;
 mod files;
 mod manage;
 mod merges;
+mod providers;
 mod schedules;
 mod seed;
 mod updates;

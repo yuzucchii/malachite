@@ -199,6 +199,12 @@ pub enum ProviderId {
     ClaudeCode,
     /// Any other OAuth2 / OpenAI-compatible endpoint configured by the user.
     Custom(String),
+    /// OpenRouter: one key, every provider and model it lists (docs/specs/providers.md §3). Model ids are
+    /// OpenRouter's (`z-ai/glm-5.2`).
+    OpenRouter,
+    /// A provider of the catalog ([`crate::providers`]) reached directly with its own API key; the slug is the
+    /// catalog's (`z-ai`, `together`, `groq`). Model ids are the provider's own.
+    Hosted(String),
 }
 
 impl std::fmt::Display for ProviderId {
@@ -208,6 +214,8 @@ impl std::fmt::Display for ProviderId {
             ProviderId::Xai => f.write_str("xai"),
             ProviderId::ClaudeCode => f.write_str("claude-code"),
             ProviderId::Custom(n) => write!(f, "custom:{n}"),
+            ProviderId::OpenRouter => f.write_str("openrouter"),
+            ProviderId::Hosted(s) => write!(f, "hosted:{s}"),
         }
     }
 }
@@ -219,10 +227,24 @@ impl std::str::FromStr for ProviderId {
             "openai" | "chatgpt" => ProviderId::OpenAi,
             "xai" | "grok" => ProviderId::Xai,
             "claude-code" | "claude" | "anthropic" => ProviderId::ClaudeCode,
-            other => match other.strip_prefix("custom:") {
-                Some(n) if !n.is_empty() => ProviderId::Custom(n.to_string()),
-                _ => return Err(format!("unknown provider `{other}` (openai | xai | claude-code | custom:<name>)")),
-            },
+            "openrouter" | "or" => ProviderId::OpenRouter,
+            other => {
+                if let Some(n) = other.strip_prefix("custom:") {
+                    if n.is_empty() {
+                        return Err("custom providers are named: custom:<name>".to_string());
+                    }
+                    return Ok(ProviderId::Custom(n.to_string()));
+                }
+                if let Some(slug) = other.strip_prefix("hosted:") {
+                    return if crate::providers::valid_slug(slug) { Ok(ProviderId::from_slug(slug)) } else { Err(format!("`{slug}` is not a provider slug")) };
+                }
+                // Any provider of the catalog by slug, alias or name (`groq`, `z.ai`, `together`); the ones that
+                // collide with a built-in name above are reached as `hosted:<slug>`.
+                match crate::providers::find(other) {
+                    Some(e) => ProviderId::from_slug(&e.slug),
+                    None => return Err(format!("unknown provider `{other}` (openai | xai | claude-code | openrouter | hosted:<slug> | a provider of `mlc providers ls` | custom:<name>)")),
+                }
+            }
         })
     }
 }
@@ -234,6 +256,9 @@ pub struct ModelInfo {
     pub display_name: String,
     pub context_window: u32,
     pub supports_reasoning: bool,
+    /// What else is known about the model: effort levels, tools, price, intelligence, fast mode.
+    #[serde(default)]
+    pub caps: crate::reasoning::ModelCaps,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -274,8 +299,12 @@ pub struct AgentSpec {
     pub model: String,
     pub system_prompt: Option<String>,
     pub permission_mode: PermissionMode,
-    /// "low" | "medium" | "high" where supported.
+    /// What the chosen model offers (`ModelInfo::caps.reasoning`): `None` = the model's default, `"none"` = thinking
+    /// off, `"on"`, or one of its levels (see `crate::reasoning`).
     pub reasoning_effort: Option<String>,
+    /// Guardrail preset, speed, compaction, key, routing and spawning choices of this agent.
+    #[serde(default)]
+    pub tuning: crate::tuning::AgentTuning,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -307,6 +336,9 @@ pub struct AgentInfo {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub created_ms: Millis,
+    /// Parent, firing and performance.
+    #[serde(default)]
+    pub meta: crate::tuning::AgentMeta,
 }
 
 /// Where a newly spawned agent should live.

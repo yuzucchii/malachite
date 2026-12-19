@@ -24,6 +24,10 @@
 //! * Updates (docs/specs/updates.md): [`build`] (what a binary is, capabilities, compatibility, the
 //!   identity embedded in the file) and [`update`] (status types of the update service).
 //!
+//! * Providers and agent tuning (docs/specs/providers.md): [`providers`] (the catalog of about 135 providers),
+//!   [`keys`] (API key slots), [`reasoning`] (model capabilities and effort levels), [`tuning`] (guardrail presets,
+//!   fast mode, compaction, spawning, firing) and [`web`] (search and fetch for agents).
+//!
 //! Changing anything here is a cross-team change: keep it additive.
 
 pub mod appearance;
@@ -32,6 +36,7 @@ pub mod build;
 pub mod cron;
 pub mod files;
 pub mod ids;
+pub mod keys;
 pub mod lifecycle;
 pub mod manage;
 pub mod memory;
@@ -39,12 +44,16 @@ pub mod mention;
 pub mod merge;
 pub mod model;
 pub mod paths;
+pub mod providers;
+pub mod reasoning;
 pub mod routing;
 pub mod rpc;
 pub mod schedule;
 pub mod slash;
 pub mod subzero;
+pub mod tuning;
 pub mod update;
+pub mod web;
 pub mod wire;
 
 pub use ids::*;
@@ -58,6 +67,14 @@ pub use files::{FileContents, FileEntry};
 pub use lifecycle::{AgentRef, AgentStatusEntry, AgentSwitch, Lifecycle, SwitchOutcome};
 pub use build::{BuildInfo, Compat};
 pub use manage::{AgentPatch, ForkResult};
+pub use keys::{CatalogSource, CatalogStatus, DetectedKey, ImportReport, KeyCheck, KeyId, KeySlot, KeySource, ProviderKeys, ProviderState, Reach};
+pub use providers::{ProviderEntry, ProviderKind};
+pub use reasoning::{FastCaps, FastKind, ModelCaps, ModelPrice, ReasoningCaps};
+pub use tuning::{
+    AgentMeta, AgentStats, AgentTuning, ChildInfo, CompactTuning, CompactionPolicy, EffectiveTuning, Fired, GuardrailPreset, PresetSource,
+    RoutePin, SpawnChild, SpawnLimits, Speed, StoredSummary, WebAvail,
+};
+pub use web::{FetchRequest, FetchedPage, SearchHit, SearchQuery, SearchResults, WebSource};
 pub use mention::{MentionOutcome, MentionedBy, PostResult};
 pub use routing::RouteOutcome;
 pub use update::{ApplyWhen, ReleaseSummary, UpdateOutcome, UpdatePhase, UpdateSettings, UpdateStatus};

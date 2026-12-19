@@ -208,6 +208,7 @@ async fn widgets_follow_main_after_merges() {
         system_prompt: None,
         permission_mode: PermissionMode::WorkspaceWrite,
         reasoning_effort: None,
+        tuning: Default::default(),
     };
     let Response::Agent(agent) = c
         .call(Request::SpawnAgent {

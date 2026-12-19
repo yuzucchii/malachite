@@ -100,6 +100,9 @@ fn spec(name: &str, provider: &str) -> AgentSpec {
         system_prompt: None,
         permission_mode: PermissionMode::WorkspaceWrite,
         reasoning_effort: None,
+        // These tests script a model's calls (edits without reading first, writes through links): the guardrail presets
+        // are not what they test, and an unknown scripted model would run the Moderate one.
+        tuning: mlc_protocol::AgentTuning { guardrails: Some(mlc_protocol::GuardrailPreset::Basic), ..Default::default() },
     }
 }
 

@@ -1,0 +1,232 @@
+{
+  "deepgram": {
+    "kind": "media",
+    "key_url": "https://console.deepgram.com",
+    "key_env": [],
+    "aliases": [],
+    "vendor_ids": [],
+    "notes": "Speech-to-text and text-to-speech, not a chat API. Auth is 'Authorization: Token <key>' (not Bearer). The docs name no environment variable (they use the placeholder YOUR_DEEPGRAM_API_KEY). Docs: https://developers.deepgram.com/docs/authenticating"
+  },
+  "deepinfra": {
+    "kind": "chat",
+    "key_url": "https://deepinfra.com/dash/keys",
+    "key_env": ["DEEPINFRA_API_KEY"],
+    "aliases": ["deep-infra"],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.deepinfra.com/v1/openai",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://docs.deepinfra.com/chat/overview",
+      "notes": "Hosts other people's models. reasoning_effort is documented at https://docs.deepinfra.com/chat/reasoning. GET /models answered 200 anonymously."
+    }
+  },
+  "deepseek": {
+    "kind": "chat",
+    "key_url": "https://platform.deepseek.com/api_keys",
+    "key_env": ["DEEPSEEK_API_KEY"],
+    "aliases": [],
+    "vendor_ids": ["deepseek"],
+    "direct": {
+      "base_url": "https://api.deepseek.com",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "thinking_object",
+      "docs_url": "https://api-docs.deepseek.com/guides/thinking_mode",
+      "notes": "Thinking is on by default: {\"thinking\": {\"type\": \"enabled|disabled\"}} toggles it and a separate reasoning_effort (low|high|max) sets the effort. The reasoning text comes back in reasoning_content. An Anthropic-format endpoint also exists at https://api.deepseek.com/anthropic. GET /models answered 401 anonymously."
+    }
+  },
+  "dekallm": {
+    "kind": "chat",
+    "key_env": [],
+    "aliases": ["deka-llm", "deka", "cloudeka"],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://dekallm.cloudeka.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://docs.cloudeka.ai/guide-for-individual/deka-llm/detail-deka-llm/playground/view-api-code.md",
+      "notes": "Chat example uses 'Authorization: Bearer'. The model-list page (docs.cloudeka.ai .../model-management.md) shows an 'x-api-key' header instead; bearer is taken from the chat example. Keys are created in the Cloudeka portal (Deka LLM > API Key); no direct key URL or environment variable is documented. No reasoning parameter is documented. GET /v1/models answered 401 anonymously."
+    }
+  },
+  "digitalocean": {
+    "kind": "chat",
+    "key_url": "https://cloud.digitalocean.com/model-studio/manage-keys",
+    "key_env": [],
+    "aliases": ["do", "gradient"],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://inference.do-ai.run/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://docs.digitalocean.com/products/inference/reference/api/serverless-inference/",
+      "notes": "Serverless Inference with a 'model access key' (sk-do-...), created under Model access keys. No environment variable is documented for that key (DIGITALOCEAN_TOKEN in the docs is the account API token, a different credential). Some OpenAI models support only the Responses API. GET /v1/models answered 401 anonymously."
+    }
+  },
+  "doubleword": {
+    "kind": "chat",
+    "key_url": "https://app.doubleword.ai",
+    "key_env": ["DOUBLEWORD_API_KEY"],
+    "aliases": [],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.doubleword.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://docs.doubleword.ai/inference-api/creating-an-api-key.md",
+      "notes": "Use an Inference key (a Platform key is for the management API). Also offers an Anthropic-compatible Messages API at https://api.doubleword.ai (SDK appends /v1/messages), not used here. reasoning_effort is documented at https://docs.doubleword.ai/inference-api/reasoning-controls.md and a model that cannot take a level rejects the request. GET /v1/models answered 401 anonymously."
+    }
+  },
+  "elevenlabs": {
+    "kind": "media",
+    "key_url": "https://elevenlabs.io/app/api/api-keys",
+    "key_env": ["ELEVENLABS_API_KEY"],
+    "aliases": ["11labs", "eleven-labs"],
+    "vendor_ids": [],
+    "notes": "Speech and audio, not a chat API. Auth is an 'xi-api-key' header. Docs: https://elevenlabs.io/docs/api-reference/authentication"
+  },
+  "featherless": {
+    "kind": "chat",
+    "key_url": "https://featherless.ai/account/api-keys",
+    "key_env": ["FEATHERLESS_API_KEY"],
+    "aliases": ["featherless-ai"],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.featherless.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://featherless.ai/docs/api-overview-and-common-options",
+      "notes": "Hosts open-weight models from many authors; concurrency is limited by plan. The docs describe no reasoning parameter. GET /v1/models answered 200 anonymously."
+    }
+  },
+  "fireworks": {
+    "kind": "chat",
+    "key_url": "https://app.fireworks.ai/settings/users/api-keys",
+    "key_env": ["FIREWORKS_API_KEY"],
+    "aliases": ["fireworks-ai"],
+    "vendor_ids": ["fireworks"],
+    "direct": {
+      "base_url": "https://api.fireworks.ai/inference/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://docs.fireworks.ai/api-reference/post-chatcompletions",
+      "notes": "reasoning_effort is documented on the chat completions reference; accepted levels depend on the model. The docs' own model list call is the account-scoped /v1/accounts/{id}/models on api.fireworks.ai; /inference/v1/models is the OpenAI-style list (answered 401 anonymously, not described in the pages read)."
+    }
+  },
+  "fish-audio": {
+    "kind": "media",
+    "key_url": "https://fish.audio/app/developers/get-started/",
+    "key_env": ["FISH_API_KEY"],
+    "aliases": ["fish", "fishaudio"],
+    "vendor_ids": [],
+    "notes": "Text-to-speech at https://api.fish.audio/v1/tts, not a chat API. Docs: https://docs.fish.audio/developer-guide/getting-started/quickstart"
+  },
+  "friendli": {
+    "kind": "chat",
+    "key_url": "https://friendli.ai/suite/~/setting/keys",
+    "key_env": [],
+    "aliases": ["friendliai", "friendli-ai"],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.friendli.ai/serverless/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://friendli.ai/docs/openapi/serverless/chat-completions",
+      "notes": "Personal access tokens start with flp_. The docs' examples export the key as the generic API_KEY, so no provider-specific variable is listed. reasoning_effort is documented (model-dependent levels), plus reasoning_budget and parse_reasoning. GET /serverless/v1/models answered 200 anonymously."
+    }
+  },
+  "gmicloud": {
+    "kind": "chat",
+    "key_url": "https://console.gmicloud.ai",
+    "key_env": ["GMI_API_KEY"],
+    "aliases": ["gmi", "gmi-cloud"],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.gmi-serving.com/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://docs.gmicloud.ai/inference-engine/api-reference/llm-api-reference",
+      "notes": "Keys are created under Settings > API Keys in the console. The LLM reference documents no reasoning parameter. GMI_API_KEY is the name used in the reference's curl examples. GET /v1/models answered 401 anonymously."
+    }
+  },
+  "google-ai-studio": {
+    "kind": "chat",
+    "key_url": "https://aistudio.google.com/apikey",
+    "key_env": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+    "aliases": ["gemini", "google-ai", "aistudio", "google-gemini"],
+    "vendor_ids": ["google"],
+    "direct": {
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://aistudio.google.com/docs/openai",
+      "notes": "Gemini's OpenAI-compatible layer. reasoning_effort accepts minimal|low|medium|high; 'none' only on 2.5 models; xhigh only on a few newer models; Gemini 3 and 4 cannot turn reasoning off, and 'minimal' is rejected (400) by most Gemini 4 models. GOOGLE_API_KEY is listed second: it is what Google's SDKs also read, not in the page above. Anonymous GET /models answered 404 (no key), the docs say GET with a bearer key lists models."
+    }
+  },
+  "google-vertex": {
+    "kind": "chat",
+    "key_env": [],
+    "aliases": ["vertex", "vertex-ai", "google-cloud"],
+    "vendor_ids": ["google"],
+    "notes": "No direct row: Vertex AI authenticates with an OAuth access token (gcloud / service account), not an API key, and the URL needs a project id and region (https://aiplatform.googleapis.com/v1/projects/<project>/locations/<region>/endpoints/openapi). Reached through OpenRouter only. Docs: https://docs.cloud.google.com/vertex-ai/generative-ai/docs/start/openai"
+  },
+  "groq": {
+    "kind": "chat",
+    "key_url": "https://console.groq.com/keys",
+    "key_env": ["GROQ_API_KEY"],
+    "aliases": ["groqcloud"],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.groq.com/openai/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://console.groq.com/docs/reasoning",
+      "notes": "reasoning_effort levels depend on the model (gpt-oss: low|medium|high; Qwen: none|default|low|medium|high). reasoning_format (parsed|raw|hidden) is not supported by the gpt-oss models and cannot be combined with include_reasoning. Base URL from https://console.groq.com/docs/openai. GET /openai/v1/models answered 401 anonymously."
+    }
+  },
+  "heygen": {
+    "kind": "media",
+    "key_url": "https://platform.heygen.com/api-keys",
+    "key_env": ["HEYGEN_API_KEY"],
+    "aliases": [],
+    "vendor_ids": [],
+    "notes": "Avatar video generation at https://api.heygen.com, not a chat API. Auth is an 'X-Api-Key' header. Docs: https://docs.heygen.com/docs/quick-start"
+  },
+  "hyperbolic": {
+    "kind": "chat",
+    "key_url": "https://app.hyperbolic.ai/settings/api-keys",
+    "key_env": ["HYPERBOLIC_API_KEY"],
+    "aliases": [],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.hyperbolic.ai/inference/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://hyperbolic.ai/docs/inference/text-apis.md",
+      "notes": "Keys start with sk_live_. Reasoning models return reasoning_content and the thinking counts against max_tokens; no effort parameter is documented. The legacy host api.hyperbolic.xyz serves the same API. GET /inference/v1/models answered 401 anonymously."
+    }
+  }
+}

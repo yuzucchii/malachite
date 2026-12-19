@@ -97,7 +97,7 @@ fn last_user_text(req: &ChatRequest) -> String {
 impl ChatBackend for Recorder {
     fn provider(&self) -> ProviderId { self.provider.clone() }
     async fn models(&self) -> LlmResult<Vec<ModelInfo>> {
-        Ok(vec![ModelInfo { provider: self.provider.clone(), id: "mock".into(), display_name: "Mock".into(), context_window: 128_000, supports_reasoning: false }])
+        Ok(vec![ModelInfo { provider: self.provider.clone(), id: "mock".into(), display_name: "Mock".into(), context_window: 128_000, supports_reasoning: false, caps: Default::default() }])
     }
     async fn stream(&self, req: ChatRequest) -> LlmResult<BoxStream<'static, LlmResult<ChatEvent>>> {
         let n = {
@@ -187,6 +187,7 @@ fn spec(name: &str, provider: &str) -> AgentSpec {
         system_prompt: None,
         permission_mode: PermissionMode::WorkspaceWrite,
         reasoning_effort: None,
+        tuning: Default::default(),
     }
 }
 

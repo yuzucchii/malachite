@@ -27,6 +27,7 @@ fn agent_spec(name: &str, provider: ProviderId, model: &str) -> AgentSpec {
         system_prompt: None,
         permission_mode: PermissionMode::WorkspaceWrite,
         reasoning_effort: Some("medium".into()),
+        tuning: Default::default(),
     }
 }
 
@@ -529,6 +530,7 @@ pub(super) fn models(extra: bool) -> Vec<ModelInfo> {
         display_name: name.into(),
         context_window: ctx,
         supports_reasoning: reasoning,
+        caps: Default::default(),
     };
     let mut models = vec![
         m(ProviderId::OpenAi, "gpt-5-codex", "GPT-5 Codex", 272_000, true),

@@ -1,0 +1,338 @@
+//! The system prompt per guardrail preset (docs/specs/providers.md §7). **Owner: package GR1 (`preset-prompts`);
+//! the harness guide of the High preset is written by GR2 as `prompts/high/*.md`.**
+//!
+//! * Basic: lean. Who you are, where you work, the facts about the harness that cannot be guessed, the tool list.
+//!   Nothing about how to work: the agent finds its own way.
+//! * Moderate: terse and imperative, numbered rules a small model can follow without reasoning about them.
+//! * High: Moderate plus the harness guide for building widgets and the GUI, as one stable (cacheable) block.
+//!
+//! The words live in `prompts/{basic,moderate}.md` (`include_str!`), split into `@@name` segments; this module
+//! fills the few per-agent values in and joins the segments. Providers cache the prefix of a request, so the result
+//! is a pure function of its inputs: no clock, no randomness, no map iteration.
+
+use crate::env::AgentCtx;
+use crate::prompt::{is_system_workspace, PromptOptions, MERGE_GUIDELINE, SYSTEM_CATEGORY_PROMPT};
+use mlc_protocol::{GuardrailPreset, PermissionMode};
+
+const BASIC: &str = include_str!("../prompts/basic.md");
+const MODERATE: &str = include_str!("../prompts/moderate.md");
+
+/// Prefix of Malachite's tools as Claude Code sees them over MCP.
+const MCP_PREFIX: &str = "mcp__malachite__";
+
+/// Heading of the harness guide block of the High preset.
+const GUIDE_HEADER: &str = "## Malachite harness guide";
+
+/// System prompt of a chat-loop agent.
+pub fn system_prompt(preset: GuardrailPreset, ctx: &AgentCtx, opts: &PromptOptions) -> String { assemble(preset, false, ctx, opts) }
+
+/// Text appended to the system prompt of an external (Claude Code) agent.
+pub fn external_prompt(preset: GuardrailPreset, ctx: &AgentCtx, opts: &PromptOptions) -> String { assemble(preset, true, ctx, opts) }
+
+fn assemble(preset: GuardrailPreset, external: bool, ctx: &AgentCtx, opts: &PromptOptions) -> String {
+    let file = match preset {
+        GuardrailPreset::Basic => BASIC,
+        GuardrailPreset::Moderate | GuardrailPreset::High => MODERATE,
+    };
+    let p = if external { MCP_PREFIX } else { "" };
+    let extra = tools_extra(preset, external, opts);
+    let workdir = ctx.workdir.display().to_string();
+    let mode = mode_text(preset, ctx.mode);
+    let vars: [(&str, &str); 7] = [
+        ("name", &ctx.name),
+        ("workdir", &workdir),
+        ("branch", &ctx.branch),
+        ("mode", mode),
+        ("p", p),
+        ("merge_guideline", MERGE_GUIDELINE),
+        ("tools_extra", &extra),
+    ];
+    let pick = |name: &str| render(segment(file, name), &vars);
+    let sfx = if external { "_external" } else { "" };
+
+    let mut parts = vec![pick(&format!("identity{sfx}"))];
+    if preset != GuardrailPreset::Basic {
+        parts.push(pick(&format!("rules{sfx}")));
+    }
+    parts.push(pick("facts"));
+    parts.push(pick("merges"));
+    parts.push(pick(&format!("tools{sfx}")));
+    if is_system_workspace(&ctx.workdir) {
+        parts.push(SYSTEM_CATEGORY_PROMPT.to_string());
+    }
+    if preset == GuardrailPreset::High {
+        parts.push(guide_block());
+    }
+    parts.retain(|s| !s.is_empty());
+    parts.join("\n\n")
+}
+
+/// The harness guide as one block after a fixed heading; empty while there is no guide.
+pub(crate) fn guide_block() -> String {
+    let guide = crate::guide::harness_guide();
+    let guide = guide.trim();
+    if guide.is_empty() { String::new() } else { format!("{GUIDE_HEADER}\n{guide}") }
+}
+
+/// Tools of a preset that belong at the end of its tool list. Moderate's curated subset has neither `delegate` nor
+/// `stage_ui_build` (`guard::tools_for`); High adds them back for agents that build Malachite itself.
+fn tools_extra(preset: GuardrailPreset, external: bool, opts: &PromptOptions) -> String {
+    let mut s = String::new();
+    if preset == GuardrailPreset::High {
+        let (open, close) = if external { ("`mcp__malachite__stage_ui_build`", "") } else { ("`stage_ui_build`", "") };
+        s.push_str(&format!("\n- {open}: hand a built Malachite UI binary to the human for review (when asked to change Malachite's own UI).{close}"));
+    }
+    // Claude Code has its own sub-agents and is not offered `delegate`.
+    if !external && !opts.delegates.is_empty() && preset != GuardrailPreset::Moderate {
+        s.push_str(&format!(
+            "\n- `delegate` hands a self-contained sub-task (a complete prompt; it does not see this conversation) to a subscription CLI ({}) and returns its answer. Never use it for code search.",
+            opts.delegates.join(", ")
+        ));
+    }
+    s
+}
+
+fn mode_text(preset: GuardrailPreset, mode: PermissionMode) -> &'static str {
+    match (preset == GuardrailPreset::Basic, mode) {
+        (true, PermissionMode::ReadOnly) => "read-only: read, search and talk in channels; any write or command needs the user's approval, so propose changes unless asked.",
+        (true, PermissionMode::WorkspaceWrite) => "workspace-write: edit files in your workspace and run common dev commands; risky commands wait for the user's approval.",
+        (true, PermissionMode::FullAuto) => "full-auto: everything not hard-locked runs without asking (still sandboxed). Be careful.",
+        (false, PermissionMode::ReadOnly) => "read-only. Read and search only; propose changes, do not make them unless asked.",
+        (false, PermissionMode::WorkspaceWrite) => "workspace-write. Edit files here; risky commands wait for approval.",
+        (false, PermissionMode::FullAuto) => "full-auto. Everything that is not locked runs without asking. Be careful.",
+    }
+}
+
+/// The text of segment `name` of a prompt file (between its `@@name` line and the next `@@` line, trimmed);
+/// empty when there is no such segment.
+fn segment<'a>(file: &'a str, name: &str) -> &'a str {
+    let mut found: Option<usize> = None;
+    let mut at = 0usize;
+    for line in file.split_inclusive('\n') {
+        let end = at.saturating_add(line.len());
+        if let Some(marker) = line.strip_prefix("@@") {
+            if let Some(start) = found {
+                return file.get(start..at).unwrap_or_default().trim();
+            }
+            if marker.trim() == name {
+                found = Some(end);
+            }
+        }
+        at = end;
+    }
+    found.and_then(|start| file.get(start..)).unwrap_or_default().trim()
+}
+
+/// Replace every `{{key}}` of `template` by its value in one pass. A value is never scanned again (an agent
+/// named `{{p}}` stays that), and an unknown key stays as written.
+fn render(template: &str, vars: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len() + 256);
+    let mut rest = template;
+    while let Some(open) = rest.find("{{") {
+        let (before, after) = rest.split_at(open);
+        out.push_str(before);
+        let body = after.get(2..).unwrap_or_default();
+        match body.find("}}") {
+            Some(close) => {
+                let key = body.get(..close).unwrap_or_default();
+                match vars.iter().find(|(k, _)| *k == key) {
+                    Some((_, v)) => out.push_str(v),
+                    None => {
+                        out.push_str("{{");
+                        out.push_str(key);
+                        out.push_str("}}");
+                    }
+                }
+                rest = body.get(close.saturating_add(2)..).unwrap_or_default();
+            }
+            None => {
+                out.push_str(after);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mlc_llm::estimate_tokens;
+    use std::path::Path;
+
+    const ALL: [GuardrailPreset; 3] = [GuardrailPreset::Basic, GuardrailPreset::Moderate, GuardrailPreset::High];
+
+    fn ctx(workdir: &Path) -> AgentCtx {
+        AgentCtx {
+            agent: mlc_protocol::AgentId::new(),
+            name: "ui-bot".into(),
+            category: mlc_protocol::CategoryId::new(),
+            room: mlc_protocol::Room::channel(mlc_protocol::ChannelId::new()),
+            branch: "agent/ui-bot".into(),
+            workdir: workdir.to_path_buf(),
+            mode: PermissionMode::WorkspaceWrite,
+        }
+    }
+
+    /// The part of a prompt a token budget applies to: everything before the tool list.
+    fn without_tools(p: &str) -> &str { p.split("\n## Tools\n").next().unwrap_or(p).split("\n## Malachite tools").next().unwrap_or(p) }
+
+    #[test]
+    fn every_preset_renders_with_the_facts_the_harness_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        let opts = PromptOptions { delegates: vec!["codex".into()] };
+        for preset in ALL {
+            let chat = system_prompt(preset, &c, &opts);
+            let ext = external_prompt(preset, &c, &opts);
+            for (kind, p) in [("chat", &chat), ("external", &ext)] {
+                let what = format!("{preset:?} {kind}\n{p}");
+                assert!(p.contains("ui-bot") && p.contains("agent/ui-bot"), "{what}");
+                assert!(p.contains(MERGE_GUIDELINE), "{what}");
+                for t in ["delete_file", "spawn_agent", "fire_child", "finish_task", "resolve_conflict"] {
+                    assert!(p.contains(t), "{t} missing: {what}");
+                }
+                assert!(!p.contains("{{") && !p.contains("}}"), "unfilled placeholder: {what}");
+            }
+            assert!(chat.contains(&dir.path().display().to_string()) && chat.contains("workspace-write"), "{preset:?}");
+            assert!(chat.contains("`finish_task`") && !chat.contains("mcp__malachite__"), "{preset:?}");
+        }
+    }
+
+    #[test]
+    fn the_claude_code_variant_names_the_mcp_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        for preset in ALL {
+            let p = external_prompt(preset, &c, &PromptOptions::default());
+            for t in ["mcp__malachite__finish_task", "mcp__malachite__commit", "mcp__malachite__delete_file", "mcp__malachite__spawn_agent"] {
+                assert!(p.contains(t), "{preset:?}: {t}\n{p}");
+            }
+            // Claude Code edits with its own tools: the chat loop's tool names must not leak into its prompt as instructions.
+            assert!(!p.contains("`edit_file`") && !p.contains("`read_file`") && !p.contains("`bash`"), "{preset:?}\n{p}");
+        }
+    }
+
+    #[test]
+    fn moderate_stays_inside_its_token_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        // A path as long as the real data dir gives: ~/Library/Application Support/malachite/agents/<uuid>/work.
+        let mut c = c;
+        c.workdir = "/Users/someone/Library/Application Support/malachite/agents/0190a1b2-aaaa-7000-8000-123456789abc/work".into();
+        for external in [false, true] {
+            let p = if external {
+                external_prompt(GuardrailPreset::Moderate, &c, &PromptOptions::default())
+            } else {
+                system_prompt(GuardrailPreset::Moderate, &c, &PromptOptions::default())
+            };
+            let tokens = estimate_tokens(without_tools(&p));
+            assert!(tokens < 700, "Moderate (external: {external}) is {tokens} tokens without the tool list");
+        }
+    }
+
+    #[test]
+    fn basic_is_lean_and_gives_no_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        let text = system_prompt(GuardrailPreset::Basic, &c, &PromptOptions::default());
+        let p = text.to_lowercase();
+        for word in ["first,", "step 1", "checklist", "1. ", "you must always", "before you edit", "read the file first"] {
+            assert!(!p.contains(word), "Basic must not say how to work ({word:?}):\n{p}");
+        }
+        let tokens = estimate_tokens(without_tools(&text));
+        // The merge guideline alone is ~270 tokens (the harness needs it in the prompt); the rest stays small.
+        assert!(tokens <= 750, "Basic is {tokens} tokens without the tool list");
+        // Moderate is where the process lives.
+        let m = system_prompt(GuardrailPreset::Moderate, &c, &PromptOptions::default());
+        assert!(m.contains("1. ") && m.contains("Read a file before you edit it"));
+    }
+
+    #[test]
+    fn high_is_moderate_plus_the_guide() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        let opts = PromptOptions::default();
+        let high = system_prompt(GuardrailPreset::High, &c, &opts);
+        let moderate = system_prompt(GuardrailPreset::Moderate, &c, &opts);
+        assert!(high.contains("Read a file before you edit it") && high.contains("`stage_ui_build`"));
+        assert!(!moderate.contains("`stage_ui_build`"), "Moderate's tool subset has no UI staging");
+        let guide = crate::guide::harness_guide();
+        if guide.trim().is_empty() {
+            // GR2 has not written it yet: no empty heading.
+            assert!(!high.contains(GUIDE_HEADER));
+        } else {
+            assert!(high.contains(GUIDE_HEADER) && high.contains(guide.trim()), "the guide is one block after its heading");
+            assert!(high.ends_with(guide.trim()));
+        }
+        assert!(!moderate.contains(GUIDE_HEADER));
+    }
+
+    #[test]
+    fn rendering_is_byte_for_byte_stable() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        let opts = PromptOptions { delegates: vec!["claude".into(), "codex".into()] };
+        for preset in ALL {
+            assert_eq!(system_prompt(preset, &c, &opts), system_prompt(preset, &c, &opts));
+            assert_eq!(external_prompt(preset, &c, &opts), external_prompt(preset, &c, &opts));
+        }
+    }
+
+    #[test]
+    fn the_system_category_section_follows_the_marker_in_every_preset() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        let opts = PromptOptions::default();
+        for preset in ALL {
+            // The section itself, not a phrase from it: the High guide describes `widgets/<name>.kdl` for everyone.
+            assert!(!system_prompt(preset, &c, &opts).contains(SYSTEM_CATEGORY_PROMPT), "{preset:?}");
+        }
+        std::fs::write(dir.path().join(crate::prompt::SYSTEM_MARKER), "").unwrap();
+        for preset in ALL {
+            for p in [system_prompt(preset, &c, &opts), external_prompt(preset, &c, &opts)] {
+                assert!(p.contains(SYSTEM_CATEGORY_PROMPT), "{preset:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn delegate_is_described_only_where_the_tool_is_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        let opts = PromptOptions { delegates: vec!["codex".into()] };
+        assert!(system_prompt(GuardrailPreset::Basic, &c, &opts).contains("`delegate`"));
+        assert!(system_prompt(GuardrailPreset::High, &c, &opts).contains("`delegate`"));
+        assert!(!system_prompt(GuardrailPreset::Moderate, &c, &opts).contains("`delegate`"));
+        assert!(!external_prompt(GuardrailPreset::Basic, &c, &opts).contains("`delegate`"));
+        assert!(!system_prompt(GuardrailPreset::Basic, &c, &PromptOptions::default()).contains("`delegate`"));
+    }
+
+    #[test]
+    fn values_are_inserted_once_and_never_expanded() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = ctx(dir.path());
+        // Names are user input: a name that looks like a placeholder must come out as typed.
+        c.name = "{{branch}}{{p}}".into();
+        c.branch = "b{{name}}".into();
+        let p = system_prompt(GuardrailPreset::Basic, &c, &PromptOptions::default());
+        assert!(p.contains("You are {{branch}}{{p}},") && p.contains("`b{{name}}`"), "{p}");
+    }
+
+    #[test]
+    fn segments_are_found_and_missing_ones_are_empty() {
+        for (file, names) in [
+            (BASIC, &["identity", "identity_external", "facts", "merges", "tools", "tools_external"][..]),
+            (MODERATE, &["identity", "identity_external", "rules", "rules_external", "facts", "merges", "tools", "tools_external"][..]),
+        ] {
+            for n in names {
+                assert!(!segment(file, n).is_empty(), "segment {n} missing");
+                assert!(!segment(file, n).contains("@@"), "segment {n} runs into the next one");
+            }
+            assert_eq!(segment(file, "nope"), "");
+        }
+        assert_eq!(segment("@@a\nx\n@@b\ny", "b"), "y");
+        assert_eq!(segment("@@a\nx\n@@b\ny", "a"), "x");
+    }
+}

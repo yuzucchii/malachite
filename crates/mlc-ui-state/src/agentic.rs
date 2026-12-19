@@ -75,7 +75,7 @@ impl StoreState {
         let q = handle(query);
         let mut out: Vec<(u8, MentionCandidate)> = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        let mut agents: Vec<&AgentInfo> = self.agents.values().filter(|a| a.category == category).collect();
+        let mut agents: Vec<&AgentInfo> = self.agents.values().filter(|a| a.category == category && a.meta.fired.is_none()).collect();
         // Live agents before stopped namesakes, so a name is listed once with its live state.
         agents.sort_by_key(|a| (a.state.lifecycle() == Lifecycle::Offline, std::cmp::Reverse(a.created_ms), a.id));
         for a in agents {

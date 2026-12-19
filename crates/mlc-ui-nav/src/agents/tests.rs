@@ -74,6 +74,7 @@ fn cross_project_search_and_filters() {
             display_name: "Deep Orbit".into(),
             context_window: 100_000,
             supports_reasoning: true,
+            caps: Default::default(),
         },
     );
     let pending = requests(&f.state);

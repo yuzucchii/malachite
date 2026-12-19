@@ -213,7 +213,7 @@ impl MalachiteRoot {
         }
         let mut all = Vec::new();
         for (i, (p, group)) in sections.iter().enumerate() {
-            let (_, tint) = brand(p, c);
+            let tint = provider_tint(p, c);
             let figures: Vec<_> = if limits { Vec::new() } else { group.iter().map(|a| amounts(metric, a.tokens)).collect() };
             let decimals = (metric == Metric::Cost).then(|| precision(&figures));
             let summary = totals(&figures);

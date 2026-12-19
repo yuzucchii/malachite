@@ -92,6 +92,7 @@ pub fn harness() -> Harness {
             system_prompt: Some("You build things.".into()),
             permission_mode: PermissionMode::WorkspaceWrite,
             reasoning_effort: None,
+            tuning: Default::default(),
         },
         state: AgentState::Idle,
         branch: "agent/builder-abcd".into(),
@@ -99,6 +100,7 @@ pub fn harness() -> Harness {
         input_tokens: 0,
         output_tokens: 0,
         created_ms: 0,
+        meta: Default::default(),
     };
     let (event_tx, events) = mpsc::unbounded_channel();
     let (perm_tx, perms) = mpsc::unbounded_channel();

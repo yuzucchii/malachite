@@ -311,6 +311,7 @@ impl Core {
         }
         let _guard = self.lifecycle.lock().await;
         let info = self.resolve_agent(agent)?;
+        crate::fire::refuse_if_fired(self, info.id)?;
         let message = match deliver {
             Some(id) => {
                 let m = self.live_message(id).map(Ok).unwrap_or_else(|| self.store.get_message(id)?.ok_or_else(|| RpcError::not_found(format!("message {id}"))))?;

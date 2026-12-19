@@ -240,6 +240,8 @@ pub struct StoreState {
     pub update: UpdateStatus,
     /// How many `UpdateChanged` events were applied (see `updates.rs`).
     pub(crate) update_events: u64,
+    /// Providers, their keys and the catalog (see `providers.rs`).
+    pub providers: crate::providers::ProvidersState,
     /// Requests the source answered as not implemented (see [`Self::can`]); only consulted for an mlcd that
     /// sent no `BuildInfo`.
     unsupported: HashSet<ManageAction>,
@@ -1086,6 +1088,12 @@ impl StoreState {
             Event::UpdateChanged(status) => {
                 self.update_events = self.update_events.wrapping_add(1);
                 self.set_update(status.clone());
+            }
+            Event::ProviderChanged(p) => {
+                self.upsert_provider(p.clone());
+            }
+            Event::CatalogChanged(c) => {
+                self.set_catalog(c.clone());
             }
 
             // ── merges waiting for decisions ──

@@ -105,6 +105,7 @@ async fn decide_show_finish_and_abort(c: &Client, project: &std::path::Path) {
             system_prompt: None,
             permission_mode: PermissionMode::WorkspaceWrite,
             reasoning_effort: None,
+            tuning: Default::default(),
         };
         let Response::Agent(agent) =
             call(&c, Request::SpawnAgent { category: cat.id, spec, placement: AgentPlacement::NewChannel, initial_prompt: None })
@@ -327,6 +328,7 @@ async fn an_agent_decides_and_finishes_a_merge_into_its_own_branch(c: &Client, p
             system_prompt: None,
             permission_mode: PermissionMode::WorkspaceWrite,
             reasoning_effort: None,
+            tuning: Default::default(),
         };
         let Response::Agent(a) =
             call(&c, Request::SpawnAgent { category: cat.id, spec, placement: AgentPlacement::NewChannel, initial_prompt: None }).await

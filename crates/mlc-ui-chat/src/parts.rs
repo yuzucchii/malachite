@@ -406,7 +406,66 @@ pub fn orphan_result(id: ElementId, output: &str, is_error: bool, open: bool, on
     tool_frame(disclosure, is_error, true, true, cx)
 }
 
+/// Prefix of the notice `mlc-agent::compaction` posts when it summarized older turns.
+const SUMMARY_PREFIX: &str = "Compacted ";
+
+/// How many turns a summary notice says it replaced ("Compacted 12 earlier turns into a summary").
+/// `None` when the text is not a summary notice at all (the repository map and memory notices).
+pub fn summary_turns(summary: &str) -> Option<Option<u32>> {
+    let rest = summary.strip_prefix(SUMMARY_PREFIX)?;
+    Some(rest.split_whitespace().next().and_then(|n| n.parse().ok()))
+}
+
+/// The text of a summary notice.
+pub fn summary_line(turns: Option<u32>, tokens: u32) -> String {
+    let t = model::compact_count(tokens as u64);
+    match turns {
+        Some(n) => format!("Earlier turns summarized: {n} {} -> ~{t} tokens", if n == 1 { "turn" } else { "turns" }),
+        None => format!("Earlier turns summarized -> ~{t} tokens"),
+    }
+}
+
+/// What the expanded summary notice explains.
+pub const SUMMARY_DETAIL: &str = "The full conversation is kept; the model sees this summary instead";
+
 pub fn context(id: ElementId, summary: &str, tokens: u32, cx: &App) -> AnyElement {
+    match summary_turns(summary) {
+        Some(turns) => summary_notice(id, turns, tokens, cx),
+        None => context_notice(id, summary, tokens, cx),
+    }
+}
+
+/// A summary of earlier turns: its own icon and an accent so it is not mistaken for the repository map.
+/// Expands (uncontrolled) to say nothing was deleted.
+fn summary_notice(id: ElementId, turns: Option<u32>, tokens: u32, cx: &App) -> AnyElement {
+    let t = cx.theme();
+    let c = &t.colors;
+    let line = summary_line(turns, tokens);
+    let head = div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .min_w_0()
+        .text_size(t.metrics.text_xs)
+        .child(glyph(icons::COMPACT).text_size(px(15.)).text_color(c.accent))
+        .child(div().flex_1().min_w_0().truncate().text_color(c.text_muted).child(line.clone()));
+    content_row(
+        Collapsible::new(id, head)
+            .accessible_name(line)
+            .default_open(false)
+            .child(
+                div()
+                    .pl(px(21.))
+                    .pb(px(2.))
+                    .text_size(t.metrics.text_xs)
+                    .text_color(c.text_faint)
+                    .child(SUMMARY_DETAIL),
+            ),
+    )
+    .into_any_element()
+}
+
+fn context_notice(id: ElementId, summary: &str, tokens: u32, cx: &App) -> AnyElement {
     let t = cx.theme();
     let c = &t.colors;
     content_row(
@@ -818,5 +877,25 @@ pub fn mode_color(mode: PermissionMode, cx: &App) -> Option<Hsla> {
         PermissionMode::ReadOnly => Some(c.info),
         PermissionMode::WorkspaceWrite => None,
         PermissionMode::FullAuto => Some(c.warning),
+    }
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_compaction_notice_is_a_summary() {
+        assert_eq!(summary_turns("Compacted 12 earlier turns into a summary"), Some(Some(12)));
+        assert_eq!(summary_turns("Compacted many earlier turns"), Some(None));
+        assert_eq!(summary_turns("Repository map (214 entries)"), None);
+        assert_eq!(summary_turns("Compacted 99999999999 earlier turns"), Some(None), "overflow does not panic");
+    }
+
+    #[test]
+    fn the_summary_line_names_turns_and_tokens() {
+        assert_eq!(summary_line(Some(12), 1834), "Earlier turns summarized: 12 turns -> ~1.8k tokens");
+        assert_eq!(summary_line(Some(1), 90), "Earlier turns summarized: 1 turn -> ~90 tokens");
+        assert_eq!(summary_line(None, 90), "Earlier turns summarized -> ~90 tokens");
     }
 }

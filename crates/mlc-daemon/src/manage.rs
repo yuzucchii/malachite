@@ -284,7 +284,9 @@ fn change_notice(before: &AgentSpec, after: &AgentSpec) -> Option<String> {
         out.push(format!("This agent is now called {} (it was {}).", at_name(&after.name), at_name(&before.name)));
     }
     if before.provider != after.provider || before.model != after.model || before.reasoning_effort != after.reasoning_effort {
-        let effort = match &after.reasoning_effort {
+        let effort = match after.reasoning_effort.as_deref() {
+            Some("none") => " with thinking off".to_string(),
+            Some("on") => " with thinking on".to_string(),
             Some(e) => format!(" with {e} reasoning effort"),
             None => String::new(),
         };
@@ -293,6 +295,7 @@ fn change_notice(before: &AgentSpec, after: &AgentSpec) -> Option<String> {
     if before.provider != after.provider {
         out.push("Its backend session starts over with the new provider.".to_string());
     }
+    out.extend(crate::tuning::tuning_notice(&before.tuning, &after.tuning));
     (!out.is_empty()).then(|| out.join(" "))
 }
 
@@ -348,8 +351,20 @@ pub(crate) async fn update_agent(core: &Arc<Core>, id: AgentId, patch: AgentPatc
         _ => None,
     }
     .filter(|m| *m != info.spec.model);
-    let effort = patch.reasoning_effort.map(|e| e.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())).filter(|e| *e != info.spec.reasoning_effort);
-    if name.is_none() && provider.is_none() && model.is_none() && effort.is_none() {
+    let mut effort = patch.reasoning_effort.map(|e| e.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+    let tuning = patch.tuning.map(crate::tuning::sanitize_tuning).filter(|t| *t != info.spec.tuning);
+    // The stored effort is always one the final model accepts: a new model re-clamps the old choice, a new choice is
+    // clamped to the model. What is left of it is what really changes (never a reason to refuse the update).
+    if provider.is_some() || model.is_some() || effort.is_some() {
+        let final_model = model.clone().unwrap_or_else(|| info.spec.model.clone());
+        let known = crate::tuning::model_info(core, &target, &final_model).await;
+        let wanted = match &effort {
+            Some(e) => e.clone(),
+            None => info.spec.reasoning_effort.clone(),
+        };
+        effort = Some(crate::tuning::normalize_effort(known.as_ref(), wanted.as_deref())).filter(|e| *e != info.spec.reasoning_effort);
+    }
+    if name.is_none() && provider.is_none() && model.is_none() && effort.is_none() && tuning.is_none() {
         return Ok(info);
     }
 
@@ -386,6 +401,9 @@ pub(crate) async fn update_agent(core: &Arc<Core>, id: AgentId, patch: AgentPatc
         }
         if let Some(e) = &effort {
             a.spec.reasoning_effort = e.clone();
+        }
+        if let Some(t) = &tuning {
+            a.spec.tuning = t.clone();
         }
         if let Some(l) = &last {
             a.input_tokens = a.input_tokens.max(l.input_tokens);
@@ -463,6 +481,7 @@ mod tests {
             system_prompt: None,
             permission_mode: PermissionMode::WorkspaceWrite,
             reasoning_effort: None,
+            tuning: Default::default(),
         }
     }
 

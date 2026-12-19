@@ -237,6 +237,7 @@ pub(crate) async fn ensure(core: &Arc<Core>, category: CategoryId) -> RpcResult<
             system_prompt: None,
             permission_mode: PermissionMode::ReadOnly,
             reasoning_effort: None,
+            tuning: Default::default(),
         };
         let info = core.spawn_agent_as(category, spec, AgentPlacement::NewChannel, None, true).await?;
         let id = serde_json::to_value(info.id).map_err(|e| RpcError::internal(e.to_string()))?;

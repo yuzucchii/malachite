@@ -14,7 +14,7 @@
 //! `mlc-agent` drives both; `mlc-providers` and `mlc-claude-code` implement them.
 
 use futures::stream::BoxStream;
-use mlc_protocol::{ModelInfo, ProviderId, ToolDef};
+use mlc_protocol::{EffectiveTuning, ModelInfo, ProviderId, RoutePin, Speed, ToolDef};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -73,6 +73,24 @@ impl Turn {
     pub fn assistant(text: impl Into<String>) -> Self { Self { role: Role::Assistant, content: vec![Content::Text { text: text.into() }] } }
 }
 
+/// Per-request choices that are not part of the conversation (docs/specs/providers.md §5-§9). All optional.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChatExtras {
+    /// Fast mode: the provider's faster tier of the model when it has one (`ModelCaps::fast`).
+    #[serde(default)]
+    pub speed: Speed,
+    /// Key slot of the provider to use instead of the active one.
+    #[serde(default)]
+    pub key: Option<String>,
+    /// OpenRouter provider routing (`provider.only` / `order`).
+    #[serde(default)]
+    pub route: Option<RoutePin>,
+    /// The system prompt and tools are a stable prefix: mark them cacheable where the provider needs a marker
+    /// (Anthropic-style `cache_control` through OpenRouter). Providers that cache by prefix need nothing.
+    #[serde(default)]
+    pub cache: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChatRequest {
     pub model: String,
@@ -84,6 +102,8 @@ pub struct ChatRequest {
     pub max_output_tokens: Option<u32>,
     /// Stable per-conversation key (prompt caching / session affinity).
     pub session_key: Option<String>,
+    #[serde(default)]
+    pub extras: ChatExtras,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -153,6 +173,10 @@ pub struct AgentSessionConfig {
     /// Code: `--disallowedTools`). Empty: the backend's defaults.
     #[serde(default)]
     pub disallowed_tools: Vec<String>,
+    /// What the daemon resolved for this agent: guardrail preset, speed, compaction (the `claude` CLI's own
+    /// auto-compaction threshold follows it), spawning.
+    #[serde(default)]
+    pub tuning: EffectiveTuning,
 }
 
 /// Streamed output of an [`AgentSession`] turn.
@@ -236,7 +260,7 @@ pub mod mock {
     impl ChatBackend for ScriptedChat {
         fn provider(&self) -> ProviderId { self.provider.clone() }
         async fn models(&self) -> LlmResult<Vec<ModelInfo>> {
-            Ok(vec![ModelInfo { provider: self.provider.clone(), id: "mock".into(), display_name: "Mock".into(), context_window: 128_000, supports_reasoning: false }])
+            Ok(vec![ModelInfo { provider: self.provider.clone(), id: "mock".into(), display_name: "Mock".into(), context_window: 128_000, supports_reasoning: false, caps: Default::default() }])
         }
         async fn stream(&self, req: ChatRequest) -> LlmResult<BoxStream<'static, LlmResult<ChatEvent>>> {
             let events = {
@@ -272,7 +296,7 @@ mod mock_tests {
             ChatEvent::Done { stop: StopReason::EndTurn },
         ]])
         .with_delay(Duration::from_millis(30));
-        let req = ChatRequest { model: "mock".into(), system: String::new(), turns: vec![], tools: vec![], reasoning_effort: None, max_output_tokens: None, session_key: None };
+        let req = ChatRequest { model: "mock".into(), system: String::new(), turns: vec![], tools: vec![], reasoning_effort: None, max_output_tokens: None, session_key: None, extras: Default::default() };
         let start = Instant::now();
         let events: Vec<_> = chat.stream(req).await.unwrap().collect().await;
         assert_eq!(events.len(), 2);

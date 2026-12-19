@@ -1,12 +1,16 @@
 //! Project scope and a quiet search bar. Extra filters are revealed on demand.
 use super::*;
 
+/// The first four share ⌥1..⌥4 with `filter_key`, which takes exactly four.
 const FILTERS: [(&str, AgentFilter); 4] = [
     ("All", AgentFilter::All),
     ("Live", AgentFilter::Live),
     ("Review", AgentFilter::Review),
     ("Stopped", AgentFilter::Stopped),
 ];
+/// Agents that were let go are listed here and nowhere else (⌥5).
+const FIRED: (&str, AgentFilter) = ("Fired", AgentFilter::Fired);
+const SHOWN: [(&str, AgentFilter); 5] = [FILTERS[0], FILTERS[1], FILTERS[2], FILTERS[3], FIRED];
 
 impl AgentSort {
     fn control(self) -> (&'static str, Self) {
@@ -59,6 +63,9 @@ impl AgentsWidget {
             if let Some(id) = self.rows.get(self.cursor).map(|row| row.id) {
                 self.toggle_details(id, cx);
             }
+        } else if mods.alt && !mods.shift && !command && !mods.control && key == "5" && !(editing && option_types_ascii(ev)) {
+            self.filter = FIRED.1;
+            self.reset = true;
         } else {
             let next = self.sort.control().1;
             if filter_key(ev, editing, &FILTERS, &mut self.filter, &mut self.sort, next) {
@@ -124,7 +131,7 @@ impl AgentsWidget {
             menu = menu.separator();
         }
         menu = menu.header("Show");
-        for (ix, (title, filter)) in FILTERS.into_iter().enumerate() {
+        for (ix, (title, filter)) in SHOWN.into_iter().enumerate() {
             menu = menu.item_with(
                 (self.filter == filter).then(|| icons::CHECK.into()),
                 title,
@@ -161,11 +168,16 @@ impl AgentsWidget {
             .last_project
             .and_then(|id| state.category(id))
             .map_or("All projects", |project| project.name.as_str());
-        let title = match FILTERS.iter().find(|(_, filter)| *filter == self.filter) {
+        let title = match SHOWN.iter().find(|(_, filter)| *filter == self.filter) {
             Some((filter, _)) if self.filter != AgentFilter::All => format!("{name} · {filter}"),
             _ => name.to_owned(),
         };
+        // The agent whose room is open: one click to let it go (or to hire it back) without finding its row.
+        let selected = state
+            .selected_room
+            .and_then(|room| state.agents.values().filter(|a| a.room == room).min_by_key(|a| (a.meta.fired.is_some(), a.created_ms, a.id)));
         let header = mlc_ui_kit::panel::context(title, cx)
+            .children(selected.map(|a| super::review::fire_action("agents-toolbar", a)))
             .child(
                 IconButton::new("agents-search", icons::SEARCH)
                     .selected(self.searching)
@@ -209,11 +221,13 @@ impl AgentsWidget {
             .gap(px(mlc_ui_kit::panel::GAP))
             .child(header)
             .when(self.searching, |d| d.child(search(&self.input, window, cx)))
+            .children(self.fire_overlay(cx))
             .into_any_element()
     }
 
     pub(super) fn empty(&self, cx: &Context<Self>) -> AnyElement {
         let filtered = self.filter != AgentFilter::All || !self.input.read(cx).is_empty();
+        let none_fired = self.filter == AgentFilter::Fired && self.input.read(cx).is_empty();
         let c = &cx.theme().colors;
         div()
             .flex_1()
@@ -225,7 +239,13 @@ impl AgentsWidget {
             .justify_center()
             .p(px(16.))
             .child(glyph(if filtered { icons::SEARCH } else { icons::ROBOT }, 26.).text_color(c.text_muted))
-            .child(Label::muted(if filtered { "No matching agents" } else { "No agents yet" }))
+            .child(Label::muted(if none_fired {
+                "Nobody has been let go"
+            } else if filtered {
+                "No matching agents"
+            } else {
+                "No agents yet"
+            }))
             .when(filtered, |d| {
                 d.child(
                     Button::subtle("reset-agents", "Clear filters")

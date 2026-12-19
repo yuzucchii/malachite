@@ -95,6 +95,7 @@ fn cfg(work: &Path, resume: Option<&str>) -> AgentSessionConfig {
         env: vec![],
         extra_write_paths: vec![],
         disallowed_tools: vec![],
+        tuning: Default::default(),
     }
 }
 

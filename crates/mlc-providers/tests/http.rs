@@ -86,6 +86,7 @@ fn req(model: &str) -> ChatRequest {
         reasoning_effort: Some("low".into()),
         max_output_tokens: None,
         session_key: Some("s-1".into()),
+        extras: Default::default(),
     }
 }
 
@@ -192,10 +193,10 @@ async fn compat_stream_and_models() {
 }
 
 #[test]
-fn registry_lists_openai_and_xai() {
+fn registry_lists_openai_xai_and_openrouter() {
     let auth = AuthManager::with_options(vec![ProviderAuthConfig::openai(), ProviderAuthConfig::xai()], Arc::new(MemoryTokenStore::new()), reqwest::Client::new(), 120_000);
     let ids: Vec<ProviderId> = mlc_providers::registry(&auth).iter().map(|b| b.provider()).collect();
-    assert_eq!(ids, [ProviderId::OpenAi, ProviderId::Xai]);
+    assert_eq!(ids, [ProviderId::OpenAi, ProviderId::Xai, ProviderId::OpenRouter]);
     let custom = mlc_providers::CustomProviderConfig {
         name: "local".into(),
         base_url: "http://127.0.0.1:1/v1".into(),
@@ -204,7 +205,7 @@ fn registry_lists_openai_and_xai() {
         send_reasoning_effort: false,
     };
     let all = mlc_providers::registry_with_custom(&auth, &[custom]);
-    assert_eq!(all.len(), 3);
-    assert_eq!(all[2].provider(), ProviderId::Custom("local".into()));
+    assert_eq!(all.len(), 4);
+    assert_eq!(all[3].provider(), ProviderId::Custom("local".into()));
     assert!(auth.config(&ProviderId::Custom("local".into())).is_some());
 }

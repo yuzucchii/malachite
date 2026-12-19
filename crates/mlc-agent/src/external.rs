@@ -3,7 +3,7 @@
 
 use crate::actor::{Core, UserInput};
 use crate::chat::{auto_commit, finish_turn_status};
-use crate::prompt::{coordinator_system_prompt, external_system_prompt_with, is_coordinator, PromptOptions, COORDINATOR_DISALLOWED_CLAUDE_TOOLS};
+use crate::prompt::{coordinator_system_prompt, is_coordinator, PromptOptions, COORDINATOR_DISALLOWED_CLAUDE_TOOLS};
 use crate::tools::EXTERNAL_FINISH_TASK;
 use crate::writer::{CancelToken, MessageWriter};
 use futures::StreamExt;
@@ -56,11 +56,13 @@ impl ExternalState {
             (info.spec.model.clone(), info.spec.reasoning_effort.clone(), info.spec.system_prompt.clone())
         };
         let opts = PromptOptions { delegates: vec![] };
+        // What the daemon resolved for this agent (guardrail preset, speed, compaction, spawning).
+        let eff = core.env.effective(&ctx).await;
         let mut append = if is_coordinator(&ctx) {
             // The Chordinator's role prompt (user-editable file) replaces the worker prompt.
             coordinator_system_prompt(&ctx, &core.env.coordinator_prompt(&ctx).await)
         } else {
-            external_system_prompt_with(&ctx, &opts)
+            crate::preset::external_prompt(eff.preset, &ctx, &opts)
         };
         if let Some(p) = spec_prompt.filter(|p| !p.trim().is_empty()) {
             append.push_str("\n\n## Your role (from the user who created you)\n");
@@ -85,6 +87,7 @@ impl ExternalState {
             } else {
                 Vec::new()
             },
+            tuning: eff,
         };
         let session = self.backend.start(cfg).await.map_err(|e| format!("failed to start agent backend: {e}"))?;
         self.session = Some(session);

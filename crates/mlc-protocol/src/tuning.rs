@@ -1,0 +1,431 @@
+//! How an agent is run, beyond its model (docs/specs/providers.md §7–§11): guardrail presets, speed, compaction,
+//! spawning, key and routing choices, what the daemon resolves them to for one turn, and the bookkeeping that
+//! sits next to an agent (parent, firing, statistics).
+//!
+//! Everything optional means "the default for this agent": the daemon resolves a missing value from the model's
+//! capabilities and the settings (see [`settings`]) when it builds [`EffectiveTuning`].
+
+use crate::ids::AgentId;
+use crate::Millis;
+use serde::{Deserialize, Serialize};
+
+// ───────────────────────────── guardrail presets ──────────────────────────────
+
+/// How much the harness guides and restrains an agent.
+///
+/// * [`Basic`](GuardrailPreset::Basic): the agent is free. A lean prompt with the facts it needs, every tool, no
+///   process to follow; it finds its own way around the harness. For capable models.
+/// * [`Moderate`](GuardrailPreset::Moderate): small and medium models. Strict guardrails (tool subset, argument repair,
+///   loop and budget limits, read before edit) and a tiny, cached context injection, because a small model that roams
+///   free breaks things. Also the fastest to start: little context, much of it cached.
+/// * [`High`](GuardrailPreset::High): Moderate's guardrails plus the full harness guide (how to build widgets and the
+///   GUI). For agents that build harness features.
+///
+/// Every preset keeps the core capabilities: version control, spawning agents, finishing a task, the project's rooms
+/// and memory. The policy engine's hard locks (no `rm`, `sudo`, ...) apply in all of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardrailPreset {
+    Basic,
+    #[default]
+    Moderate,
+    High,
+}
+
+impl GuardrailPreset {
+    pub const ALL: [GuardrailPreset; 3] = [GuardrailPreset::Basic, GuardrailPreset::Moderate, GuardrailPreset::High];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GuardrailPreset::Basic => "Basic",
+            GuardrailPreset::Moderate => "Moderate",
+            GuardrailPreset::High => "High",
+        }
+    }
+
+    /// One sentence for the picker.
+    pub fn blurb(self) -> &'static str {
+        match self {
+            GuardrailPreset::Basic => "Free: a lean prompt and every tool, no process to follow. For capable models.",
+            GuardrailPreset::Moderate => "Guarded and fast: strict guardrails and tiny cached context. For small and medium models.",
+            GuardrailPreset::High => "Builder: guardrails plus the full harness guide for building widgets and the GUI.",
+        }
+    }
+
+    /// The intelligence index from which a model runs free (Artificial Analysis Intelligence Index).
+    pub const FREE_FROM_INTELLIGENCE: f32 = 27.0;
+
+    /// The preset a model gets when nothing says otherwise: capable models run free, the rest are guarded.
+    /// An unknown intelligence is guarded: free is the choice that has to be earned.
+    pub fn for_intelligence(intelligence: Option<f32>) -> GuardrailPreset {
+        match intelligence {
+            Some(i) if i >= Self::FREE_FROM_INTELLIGENCE => GuardrailPreset::Basic,
+            _ => GuardrailPreset::Moderate,
+        }
+    }
+}
+
+impl std::fmt::Display for GuardrailPreset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.label().to_lowercase()) }
+}
+
+impl std::str::FromStr for GuardrailPreset {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_lowercase().as_str() {
+            "basic" | "free" => Ok(GuardrailPreset::Basic),
+            "moderate" | "medium" | "guarded" => Ok(GuardrailPreset::Moderate),
+            "high" | "builder" => Ok(GuardrailPreset::High),
+            other => Err(format!("unknown guardrail preset `{other}` (basic | moderate | high)")),
+        }
+    }
+}
+
+/// Where the effective preset came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresetSource {
+    /// Chosen for this agent.
+    Agent,
+    /// The global default in Settings.
+    Setting,
+    /// The agent lives in the Malachite system category, where harness features are built.
+    SystemCategory,
+    /// From the model's intelligence.
+    Model,
+}
+
+// ───────────────────────────────── speed ──────────────────────────────────────
+
+/// Fast mode: the provider's faster tier of the same model when it has one (see [`crate::reasoning::FastCaps`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Speed {
+    #[default]
+    Standard,
+    Fast,
+}
+
+// ─────────────────────────────── per-agent tuning ─────────────────────────────
+
+/// Compaction overrides of one agent (`None` = the setting / preset default).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactTuning {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// Compact when the prompt reaches this share of the window, 10..=95.
+    #[serde(default)]
+    pub threshold_pct: Option<u8>,
+    /// Model that writes the summaries ("provider:model"); `None`: the agent's own.
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// OpenRouter provider routing for an agent (`provider.only` / `order`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutePin {
+    /// Only these hosting providers (OpenRouter slugs).
+    #[serde(default)]
+    pub only: Vec<String>,
+    /// Try them in this order.
+    #[serde(default)]
+    pub order: Vec<String>,
+    /// May OpenRouter go elsewhere when they fail?
+    #[serde(default)]
+    pub allow_fallbacks: bool,
+}
+
+/// Per-agent choices. The whole struct defaults to "nothing chosen".
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTuning {
+    #[serde(default)]
+    pub guardrails: Option<GuardrailPreset>,
+    #[serde(default)]
+    pub speed: Option<Speed>,
+    #[serde(default)]
+    pub compact: Option<CompactTuning>,
+    /// Key slot of the agent's provider to use instead of the active one.
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub route: Option<RoutePin>,
+    /// `Some(false)`: this agent may not spawn agents.
+    #[serde(default)]
+    pub spawn: Option<bool>,
+}
+
+impl AgentTuning {
+    pub fn is_default(&self) -> bool { *self == AgentTuning::default() }
+}
+
+// ───────────────────────────────── compaction ─────────────────────────────────
+
+/// What compaction does for one agent (docs/specs/providers.md §9).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionPolicy {
+    pub enabled: bool,
+    /// Summarize the older part when the prompt passes this share of the window (percent).
+    pub threshold_pct: u8,
+    /// Turns at the end that are never summarized.
+    pub keep_recent_turns: u8,
+    /// Tool outputs older than this many turns are replaced by a one-line stub (no model call needed).
+    pub mask_after_turns: u8,
+    /// A tool output is cut to this many characters when it enters the transcript.
+    pub tool_result_chars: u32,
+    /// Model for the summaries ("provider:model"); `None`: the agent's own.
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+impl CompactionPolicy {
+    /// The preset's defaults; settings and per-agent overrides are applied on top.
+    pub fn for_preset(preset: GuardrailPreset) -> Self {
+        match preset {
+            GuardrailPreset::Basic => Self { enabled: true, threshold_pct: 70, keep_recent_turns: 8, mask_after_turns: 6, tool_result_chars: 12_000, model: None },
+            GuardrailPreset::Moderate => Self { enabled: true, threshold_pct: 50, keep_recent_turns: 4, mask_after_turns: 2, tool_result_chars: 3_000, model: None },
+            GuardrailPreset::High => Self { enabled: true, threshold_pct: 70, keep_recent_turns: 10, mask_after_turns: 8, tool_result_chars: 20_000, model: None },
+        }
+    }
+
+    /// Apply an agent's overrides (values are clamped to sane ranges).
+    pub fn with_tuning(mut self, t: Option<&CompactTuning>) -> Self {
+        if let Some(t) = t {
+            if let Some(e) = t.enabled { self.enabled = e }
+            if let Some(p) = t.threshold_pct { self.threshold_pct = p.clamp(10, 95) }
+            if t.model.is_some() { self.model = t.model.clone() }
+        }
+        self
+    }
+}
+
+/// The summary an agent's earlier conversation was reduced to. The conversation itself stays in the store; only
+/// this goes back to the model (docs/specs/providers.md §9.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredSummary {
+    /// Everything up to and including this message is summarized.
+    pub upto: Option<crate::ids::MessageId>,
+    pub text: String,
+    /// Estimated tokens of `text`.
+    pub tokens: u32,
+    /// Estimated tokens of the turns it replaced.
+    pub replaced_tokens: u64,
+    pub created_ms: Millis,
+    /// How many times this agent has been compacted (this one included).
+    pub generation: u32,
+}
+
+// ───────────────────────────────── spawning ───────────────────────────────────
+
+/// Limits on agents that spawn agents (Settings; defaults from docs/specs/providers.md §8).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnLimits {
+    pub enabled: bool,
+    /// A child of a child is depth 2.
+    pub max_depth: u8,
+    /// Live children per agent.
+    pub max_children: u8,
+    /// Live spawned agents per project.
+    pub max_live: u16,
+}
+
+impl Default for SpawnLimits {
+    fn default() -> Self { Self { enabled: true, max_depth: 2, max_children: 6, max_live: 24 } }
+}
+
+/// What `spawn_agent` asks for.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SpawnChild {
+    /// The child's name; the daemon makes it unique when it is taken or missing.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The complete, self-contained instruction.
+    pub task: String,
+    /// `provider:model` (`z-ai:glm-5.2`, `openrouter:deepseek/deepseek-v4.1-flash`); `None`: the parent's.
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub guardrails: Option<GuardrailPreset>,
+    /// Ids (mem_…) of memory records the child should read.
+    #[serde(default)]
+    pub memory: Vec<String>,
+}
+
+/// A child as the parent sees it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChildInfo {
+    pub agent: AgentId,
+    pub name: String,
+    pub provider: String,
+    pub model: String,
+    /// `idle`, `working`, `waiting`, `finished`, `failed`, `fired`.
+    pub status: String,
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
+// ──────────────────────────── what the daemon resolves ────────────────────────
+
+/// Tools of the web a turn may use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebAvail {
+    pub search: bool,
+    pub fetch: bool,
+}
+
+/// Everything about one agent's turn that is decided outside the model loop. Computed by the daemon from the agent's
+/// tuning, the model's capabilities and the settings; `mlc-agent` only follows it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EffectiveTuning {
+    pub preset: GuardrailPreset,
+    pub preset_source: PresetSource,
+    pub speed: Speed,
+    pub compaction: CompactionPolicy,
+    pub spawn: SpawnLimits,
+    /// This agent may spawn (limits enabled, not forbidden for it, depth below the maximum).
+    pub may_spawn: bool,
+    pub web: WebAvail,
+    /// The model's context window in tokens.
+    pub window: u32,
+    /// The agent's own key slot, if pinned.
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub route: Option<RoutePin>,
+}
+
+impl Default for EffectiveTuning {
+    fn default() -> Self {
+        Self {
+            preset: GuardrailPreset::Basic,
+            preset_source: PresetSource::Setting,
+            speed: Speed::Standard,
+            compaction: CompactionPolicy::for_preset(GuardrailPreset::Basic),
+            spawn: SpawnLimits { enabled: false, ..SpawnLimits::default() },
+            may_spawn: false,
+            web: WebAvail::default(),
+            window: 128_000,
+            key: None,
+            route: None,
+        }
+    }
+}
+
+// ───────────────────────────── beside the agent ───────────────────────────────
+
+/// An agent that was let go. Its room, history and branch stay; it cannot be brought online until rehired.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fired {
+    pub reason: String,
+    /// Who fired it: a person's name or the agent that spawned it.
+    #[serde(default)]
+    pub by: Option<String>,
+    pub ms: Millis,
+}
+
+/// What an agent has done, for deciding whether it is worth keeping.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentStats {
+    pub turns: u32,
+    pub failed_turns: u32,
+    pub tool_calls: u32,
+    pub tool_errors: u32,
+    /// Times a guardrail stopped it repeating itself.
+    pub loops: u32,
+    pub compactions: u32,
+    pub avg_turn_ms: u32,
+    /// Estimated prompt tokens that compaction and cached context kept out of requests.
+    pub saved_tokens: u64,
+}
+
+impl AgentStats {
+    /// Share of turns that failed, 0.0..=1.0.
+    pub fn failure_rate(&self) -> f32 { if self.turns == 0 { 0.0 } else { self.failed_turns as f32 / self.turns as f32 } }
+
+    /// Underperforming enough to suggest firing: at least five turns and half of them failed, or tool errors dominate.
+    pub fn underperforming(&self) -> bool {
+        (self.turns >= 5 && self.failure_rate() >= 0.5) || (self.tool_calls >= 20 && self.tool_errors * 2 >= self.tool_calls)
+    }
+}
+
+/// Facts about an agent that are not part of its spec: where it came from, whether it was let go, how it did.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentMeta {
+    /// The agent that spawned it.
+    #[serde(default)]
+    pub parent: Option<AgentId>,
+    /// 0 for agents people created, 1 for their children.
+    #[serde(default)]
+    pub depth: u8,
+    #[serde(default)]
+    pub fired: Option<Fired>,
+    #[serde(default)]
+    pub stats: AgentStats,
+}
+
+// ───────────────────────────────── settings ───────────────────────────────────
+
+/// Keys of the settings table (`GetSetting` / `SetSetting`) used by this feature. Values are JSON.
+pub mod settings {
+    /// `"basic" | "moderate" | "high"`: the preset of agents that did not pick one. Unset: by model intelligence.
+    pub const GUARDRAILS_DEFAULT: &str = "agents.guardrails.default";
+    pub const COMPACT_ENABLED: &str = "agents.compaction.enabled";
+    pub const COMPACT_THRESHOLD: &str = "agents.compaction.threshold";
+    /// `"provider:model"` that writes summaries; unset: the agent's own model.
+    pub const COMPACT_MODEL: &str = "agents.compaction.model";
+    pub const SPAWN_ENABLED: &str = "agents.spawn.enabled";
+    pub const SPAWN_MAX_DEPTH: &str = "agents.spawn.max_depth";
+    pub const SPAWN_MAX_CHILDREN: &str = "agents.spawn.max_children";
+    pub const SPAWN_MAX_LIVE: &str = "agents.spawn.max_live";
+    /// `"daily" | "off"`: refresh of the OpenRouter catalogs (public, anonymous).
+    pub const CATALOG_REFRESH: &str = "catalog.refresh";
+    /// `"brave" | "firecrawl" | "auto"`: which search provider `web_search` prefers.
+    pub const SEARCH_PROVIDER: &str = "search.provider";
+    /// Per-agent tuning: `agent.<id>.tuning` (JSON of [`super::AgentTuning`]).
+    pub fn agent_tuning(agent: &impl std::fmt::Display) -> String { format!("agent.{agent}.tuning") }
+    /// Per-agent bookkeeping: `agent.<id>.meta` (JSON of [`super::AgentMeta`]).
+    pub fn agent_meta(agent: &impl std::fmt::Display) -> String { format!("agent.{agent}.meta") }
+    /// The agent's rolling summary: `agent.<id>.summary` (JSON of [`super::StoredSummary`]).
+    pub fn agent_summary(agent: &impl std::fmt::Display) -> String { format!("agent.{agent}.summary") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capable_models_run_free_and_unknown_ones_are_guarded() {
+        assert_eq!(GuardrailPreset::for_intelligence(Some(27.0)), GuardrailPreset::Basic);
+        assert_eq!(GuardrailPreset::for_intelligence(Some(26.9)), GuardrailPreset::Moderate);
+        assert_eq!(GuardrailPreset::for_intelligence(None), GuardrailPreset::Moderate);
+    }
+
+    #[test]
+    fn presets_parse_by_name_and_by_nickname() {
+        assert_eq!("Free".parse(), Ok(GuardrailPreset::Basic));
+        assert_eq!("medium".parse(), Ok(GuardrailPreset::Moderate));
+        assert_eq!("HIGH".parse(), Ok(GuardrailPreset::High));
+        assert!("wild".parse::<GuardrailPreset>().is_err());
+    }
+
+    #[test]
+    fn overrides_are_clamped_and_guarded_models_compact_earlier() {
+        assert!(CompactionPolicy::for_preset(GuardrailPreset::Moderate).threshold_pct < CompactionPolicy::for_preset(GuardrailPreset::Basic).threshold_pct);
+        let t = CompactTuning { enabled: Some(false), threshold_pct: Some(3), model: None };
+        let p = CompactionPolicy::for_preset(GuardrailPreset::Basic).with_tuning(Some(&t));
+        assert!(!p.enabled);
+        assert_eq!(p.threshold_pct, 10);
+    }
+
+    #[test]
+    fn firing_is_suggested_for_agents_that_mostly_fail() {
+        let ok = AgentStats { turns: 10, failed_turns: 1, tool_calls: 40, tool_errors: 3, ..Default::default() };
+        assert!(!ok.underperforming());
+        let bad = AgentStats { turns: 6, failed_turns: 4, ..Default::default() };
+        assert!(bad.underperforming());
+        let flailing = AgentStats { turns: 3, failed_turns: 0, tool_calls: 30, tool_errors: 20, ..Default::default() };
+        assert!(flailing.underperforming());
+        assert!(!AgentStats { turns: 2, failed_turns: 2, ..Default::default() }.underperforming(), "too early to tell");
+    }
+}

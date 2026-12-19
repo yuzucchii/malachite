@@ -25,12 +25,16 @@ mod agents;
 mod attachments; // C4: docs/specs/agentic-ui.md Part 5
 pub mod authorize;
 mod backends;
+mod catalog; // providers §4: the OpenRouter catalog at run time
+mod compaction; // providers §9
 mod config;
 mod core;
 mod delegate;
 mod env;
 mod files; // GUI port: read-only project files (ListFiles, ReadFile, Outline)
+mod fire; // providers §11: letting agents go
 mod fork; // GUI port: ForkRoom
+mod guardrails; // providers §7: which preset an agent runs with
 /// Automatic storage upkeep. Public only so its schedule can be tested (`tests/gc.rs`).
 #[doc(hidden)]
 pub mod gc;
@@ -43,12 +47,16 @@ mod manage; // GUI port: posts, messages, clearing, editing and removing agents
 mod memory;
 mod merges;
 mod ops;
+mod providers; // providers §3-§6: provider keys
 mod quiesce; // updates §7.3
 mod routing;
+mod spawn; // providers §8: agents that spawn agents
 mod schedules;
+mod search; // providers §10: web search and fetch
 mod server;
 mod subzero;
 mod system;
+mod tuning; // providers §5, §7: effort, presets, per-agent tuning
 mod updates; // updates §8: the update service
 
 pub use backends::{API_KEY_SETTING_PREFIX, CUSTOM_PROVIDERS_SETTING};
@@ -117,6 +125,11 @@ impl Daemon {
             None => Arc::new(FileTokenStore::new(cfg.auth_dir())),
         };
         let auth = AuthManager::new(vec![ProviderAuthConfig::openai(), ProviderAuthConfig::xai()], token_store);
+        // A daemon with a data directory of its own (tests, a sandbox) must not pick up the keys exported in the real
+        // user's shell files. `MLC_SHELL_HOME` still turns it on on purpose.
+        if std::env::var_os("MLC_SHELL_HOME").is_none_or(|h| h.is_empty()) && cfg.data_dir != mlc_protocol::paths::data_dir() {
+            auth.set_shell_home(None);
+        }
         let backends = backends::build_backends(&cfg, &auth, &backends::load_custom(&store));
 
         let socket = cfg.socket.clone();
@@ -139,6 +152,7 @@ impl Daemon {
         // Updates (docs/specs/updates.md §8) and managed defaults (§11): background services.
         updates::start(&core);
         defaults::start(&core);
+        catalog::start(&core); // providers §4: the OpenRouter catalog refresh
         let gc_sched = gc::start(&core);
 
         // ── background tasks ──

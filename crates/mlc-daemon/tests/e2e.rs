@@ -99,6 +99,7 @@ fn spec(name: &str, provider: &str) -> AgentSpec {
         system_prompt: None,
         permission_mode: PermissionMode::WorkspaceWrite,
         reasoning_effort: None,
+        tuning: Default::default(),
     }
 }
 
@@ -237,9 +238,13 @@ async fn category_channels_index_policy_and_mock_agent() {
 
     // tools for the MCP bridge
     let Response::Tools(tools) = c.call(Request::ListTools { agent: agent.id }).await.unwrap() else { panic!() };
-    // Everything except `delegate`, which is offered only when a subscription
-    // CLI is installed (none in tests).
-    assert_eq!(tools.len(), mlc_agent::ALL_TOOLS.len() - 1);
+    // Everything except `delegate` (offered only when a subscription CLI is installed: none in tests) and, without a
+    // Brave or Firecrawl key, `web_search`. `web_fetch` is always offered: with no key it is a guarded plain GET
+    // (spec providers.md §8). A key exported in the developer's environment turns `web_search` on, so the test
+    // follows what the daemon says instead of assuming a clean environment.
+    assert!(tools.iter().any(|t| t.name == "web_fetch"));
+    let search = tools.iter().any(|t| t.name == "web_search");
+    assert_eq!(tools.len(), mlc_agent::ALL_TOOLS.len() - 1 - usize::from(!search));
     assert!(!tools.iter().any(|t| t.name == "delegate"));
     assert!(tools.iter().any(|t| t.name == "finish_task"));
     let Response::ToolOutput(out) = c

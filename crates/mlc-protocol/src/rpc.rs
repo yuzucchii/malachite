@@ -18,6 +18,7 @@ use crate::ids::*;
 use crate::lifecycle::*;
 use crate::memory::*;
 use crate::build::BuildInfo;
+use crate::keys::{CatalogStatus, ImportReport, KeyCheck, KeyId, ProviderState};
 use crate::mention::PostResult;
 use crate::update::{ApplyWhen, UpdateStatus};
 use crate::merge::*;
@@ -136,6 +137,67 @@ pub enum Request {
     /// `SetSetting { key: "auth.api_key.<provider>", value: "<key>" }`.)
     SetApiKey { provider: ProviderId, key: String },
     ListModels { provider: Option<ProviderId> },
+
+    // ── providers, keys and the catalog (docs/specs/providers.md §3–§6) ──
+    /// Every provider of the catalog (about 135) plus the gateway, the search providers, the ChatGPT sign-in, the
+    /// claude CLI and custom endpoints, each with its key slots and how it is reached. Providers that only make
+    /// images, audio or video are left out unless `include_non_chat`. Answers [`Response::Providers`].
+    ListProviders {
+        #[serde(default)]
+        include_non_chat: bool,
+    },
+    /// Store an API key as a slot of `provider`. `slot` `None` creates one named from `label` (the first key of a
+    /// provider is `default`); an existing slot is replaced. `activate` makes it the active slot (the first key always
+    /// is). Answers `Ok`; the new state is pushed as [`Event::ProviderChanged`]. The key is never readable back.
+    SetKey {
+        provider: ProviderId,
+        #[serde(default)]
+        slot: Option<KeyId>,
+        #[serde(default)]
+        label: Option<String>,
+        key: String,
+        #[serde(default)]
+        activate: bool,
+    },
+    /// Delete a slot (stored keys only; environment and shell-file keys are not Malachite's to delete).
+    RemoveKey { provider: ProviderId, slot: KeyId },
+    /// Make a slot the one requests use. Answers `Ok`.
+    UseKey { provider: ProviderId, slot: KeyId },
+    /// Ask the provider whether the key works (a cheap authenticated call: OpenRouter `/key`, `/models` elsewhere).
+    /// `slot` `None`: the active one. Answers [`Response::KeyChecked`] and records the result on the slot.
+    TestKey {
+        provider: ProviderId,
+        #[serde(default)]
+        slot: Option<KeyId>,
+    },
+    /// Another API root for a provider (`Some(None)` clears it).
+    SetProviderConfig {
+        provider: ProviderId,
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "crate::manage::double_option")]
+        base_url: Option<Option<String>>,
+    },
+    /// Copy keys found in the environment or the user's shell files into Malachite's store. Empty `vars`: all of them.
+    /// Answers [`Response::Imported`].
+    ImportDetectedKeys {
+        #[serde(default)]
+        vars: Vec<String>,
+    },
+    /// Fetch OpenRouter's provider and model lists now (public, anonymous). Answers [`Response::Catalog`].
+    RefreshCatalog,
+
+    // ── agents: letting go, summaries (docs/specs/providers.md §8, §9, §11) ──
+    /// Let an agent go: it stops, its room and history stay readable, its branch stays, and it cannot be brought
+    /// online until [`Request::RehireAgent`]. Answers `Ok`; the agent is pushed as [`Event::AgentUpserted`] with
+    /// `meta.fired` set.
+    FireAgent {
+        agent: AgentId,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    RehireAgent { agent: AgentId },
+    /// Summarize this agent's earlier conversation now (the same as automatic compaction at its threshold; the
+    /// conversation itself is never deleted). Named for what it does to the model's view, not for storage upkeep.
+    SummarizeAgent { agent: AgentId },
 
     // ── sub-zero (proxied by mlcd to the init system) ──
     /// Forwarded verbatim to sub-zero. Answers [`Response::Subzero`].
@@ -367,6 +429,10 @@ pub enum Response {
     AuthStatus(Vec<AuthStatus>),
     AuthUrl { url: String },
     Models(Vec<ModelInfo>),
+    Providers(Vec<ProviderState>),
+    KeyChecked(KeyCheck),
+    Imported(ImportReport),
+    Catalog(CatalogStatus),
     Setting(Option<serde_json::Value>),
     /// Answer to `VcsUndo`: the branch's head after the undo.
     Undone { head: ChangesetInfo },
@@ -424,6 +490,10 @@ pub enum Event {
     Committed { category: CategoryId, changeset: ChangesetInfo },
     IndexUpdated { category: CategoryId, stats: IndexStats },
     AuthChanged(AuthStatus),
+    /// A provider's keys, routing or reachability changed (the whole new state).
+    ProviderChanged(ProviderState),
+    /// The OpenRouter provider/model lists were refreshed.
+    CatalogChanged(CatalogStatus),
 
     /// Forwarded from sub-zero (process lifecycle, enforcement, budget, UI builds).
     Subzero(crate::subzero::SzEvent),
@@ -476,7 +546,7 @@ impl Event {
             Event::ThreadDeleted { category, .. }
             | Event::MessageDeleted { category, .. }
             | Event::RoomCleared { category, .. } => *category,
-            Event::AuthChanged(_) | Event::Subzero(_) | Event::Lagged { .. } | Event::UpdateChanged(_) => return None,
+            Event::AuthChanged(_) | Event::ProviderChanged(_) | Event::CatalogChanged(_) | Event::Subzero(_) | Event::Lagged { .. } | Event::UpdateChanged(_) => return None,
         })
     }
 }

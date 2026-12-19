@@ -35,6 +35,7 @@ fn spec(name: &str) -> AgentSpec {
         system_prompt: None,
         permission_mode: PermissionMode::FullAuto,
         reasoning_effort: None,
+        tuning: Default::default(),
     }
 }
 

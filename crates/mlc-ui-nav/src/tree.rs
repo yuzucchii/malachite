@@ -472,6 +472,7 @@ pub(crate) mod tests {
                 system_prompt: None,
                 permission_mode: PermissionMode::WorkspaceWrite,
                 reasoning_effort: None,
+                tuning: Default::default(),
             },
             state: AgentState::Thinking,
             branch: "agent/atlas".into(),
@@ -479,6 +480,7 @@ pub(crate) mod tests {
             input_tokens: 0,
             output_tokens: 0,
             created_ms: 5,
+            meta: Default::default(),
         };
         s.set_agents(None, vec![agent.clone()]);
         Fixture {

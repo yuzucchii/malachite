@@ -416,7 +416,7 @@ impl ChatWidget {
                         .px(px(9.))
                         .aria_selected(chosen)
                         .child(row().w(px(21.)).justify_center().text_color(if chosen { c.accent } else { c.text_muted }).child(mark))
-                        .child(icon(provider_icon(&a.spec.provider)))
+                        .child(row().flex_none().justify_center().child(provider_icon(&a.spec.provider, 18., cx)))
                         .child(div().max_w(px(128.)).truncate().font_weight(FontWeight::MEDIUM).text_color(c.text).child(a.spec.name.clone()))
                         .child(div().flex_1().min_w_0().truncate().text_size(t.metrics.text_xs).child(store.room_title(a.room)))
                         .when(pending, |d| d.child(div().text_size(t.metrics.text_xs).text_color(c.warning).child("Approval needed")))

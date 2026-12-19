@@ -10,9 +10,11 @@
 //! * [`consts`]: provider endpoints and client ids in one table.
 
 pub mod consts;
+pub mod keys;
 pub mod manager;
 pub mod oauth;
 pub mod pkce;
+pub mod shellenv;
 pub mod store;
 
 pub use manager::{AuthManager, Credential, CredentialKind, PendingLogin, ProviderAuthConfig};

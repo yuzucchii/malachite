@@ -351,7 +351,7 @@ fn hash_and_template_suggestions_dont_change_commands(cx: &mut TestAppContext) {
     // `/` at the start is still the command list, complete.
     type_text(&chat, vcx, "/");
     let Some(Suggestions::Slash(items)) = chat.read_with(vcx, |c, cx| c.suggestions(cx)) else { panic!("no commands") };
-    assert_eq!(items.len(), slash::COMMANDS.len());
+    assert_eq!(items.len(), slash::COMMANDS.len() + 1, "every protocol command plus the composer's own /compact");
     type_text(&chat, vcx, "/agent");
     assert!(matches!(chat.read_with(vcx, |c, cx| c.suggestions(cx)), Some(Suggestions::Slash(_))));
 

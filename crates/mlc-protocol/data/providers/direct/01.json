@@ -1,0 +1,234 @@
+{
+  "ai21": {
+    "kind": "chat",
+    "key_url": "https://studio.ai21.com/v2/account/api-key",
+    "key_env": ["AI21_API_KEY"],
+    "aliases": ["ai21labs", "jamba"],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.ai21.com/studio/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://docs.ai21.com/reference/jamba-1-6-api-ref",
+      "notes": "Jamba chat completions; the reference documents no reasoning parameter."
+    }
+  },
+  "aion-labs": {
+    "kind": "chat",
+    "key_url": "https://aionlabs.ai/app/api-keys/",
+    "key_env": [],
+    "aliases": ["aion", "aionlabs"],
+    "vendor_ids": ["aion-labs"],
+    "direct": {
+      "base_url": "https://api.aionlabs.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://aionlabs.ai/docs",
+      "notes": "No environment variable name is documented. The docs also accept 'Authorization: Api-Key <key>'; bearer is the OpenAI-compatible form. GET /models is public."
+    }
+  },
+  "akashml": {
+    "kind": "chat",
+    "key_url": "https://akashml.com/settings",
+    "key_env": ["AKASHML_API_KEY"],
+    "aliases": ["akash"],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.akashml.com/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://akashml.com/docs/api-reference/openai/post-v1-chat-completions",
+      "notes": "Settings (/settings after login) creates the keys; a first credit purchase unlocks keys. Also serves the Anthropic Messages API under https://api.akashml.com/anthropic."
+    }
+  },
+  "alibaba": {
+    "kind": "chat",
+    "key_url": "https://modelstudio.console.alibabacloud.com/model/settings/api-key",
+    "key_env": ["DASHSCOPE_API_KEY"],
+    "aliases": ["dashscope", "aliyun", "qwen", "model-studio"],
+    "vendor_ids": ["qwen"],
+    "direct": {
+      "base_url": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "enable_thinking",
+      "docs_url": "https://www.alibabacloud.com/help/en/model-studio/compatibility-of-openai-with-dashscope",
+      "notes": "International (Singapore) endpoint; the docs now recommend https://{WorkspaceId}.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1 but state the dashscope-intl domain still works. Keys are bound to a region: a Singapore key only works on the Singapore endpoint. enable_thinking / thinking_budget: https://www.alibabacloud.com/help/en/model-studio/deep-thinking"
+    }
+  },
+  "amazon-bedrock": {
+    "kind": "chat",
+    "key_url": "https://console.aws.amazon.com/bedrock",
+    "key_env": ["AWS_BEARER_TOKEN_BEDROCK"],
+    "aliases": ["bedrock", "aws"],
+    "vendor_ids": [],
+    "notes": "Bedrock API keys (bearer) exist and the OpenAI-compatible endpoints are https://bedrock-runtime.{region}.amazonaws.com/openai/v1 and https://bedrock-mantle.{region}.api.aws/v1 (docs: https://docs.aws.amazon.com/bedrock/latest/userguide/bedrock-mantle.html), but the host depends on the AWS region and bedrock-runtime has no GET /models, so there is no fixed base URL: OpenRouter only for now."
+  },
+  "amazon-nova": {
+    "kind": "chat",
+    "key_url": "https://nova.amazon.com/dev/documentation",
+    "key_env": [],
+    "aliases": ["nova"],
+    "vendor_ids": ["amazon"],
+    "notes": "Amazon's own Nova API documentation (nova.amazon.com/dev/documentation) sits behind an Amazon sign-in and could not be read anonymously; third-party pages name https://api.nova.amazon.com/v1 but that is not confirmed from Amazon, so no direct row."
+  },
+  "ambient": {
+    "kind": "chat",
+    "key_url": "https://app.ambient.xyz/keys",
+    "key_env": ["AMBIENT_API_KEY"],
+    "aliases": ["ambient-xyz"],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.ambient.xyz/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://ambient.xyz/docs/get-started/quickstart",
+      "notes": "GET /models needs no key, so it does not prove a key works. Reasoning is a 'reasoning' configuration object that none of the dialects covers."
+    }
+  },
+  "antdigital": {
+    "kind": "chat",
+    "key_url": null,
+    "key_env": [],
+    "aliases": ["ant-digital", "ant"],
+    "vendor_ids": [],
+    "notes": "No Ant Digital Technologies API with its own key was found. The Ling API at api.ant-ling.com is published by Ant Ling, which could not be tied to this OpenRouter provider; reachable through OpenRouter only."
+  },
+  "anthropic": {
+    "kind": "chat",
+    "key_url": "https://platform.claude.com/settings/keys",
+    "key_env": ["ANTHROPIC_API_KEY"],
+    "aliases": ["claude"],
+    "vendor_ids": ["anthropic"],
+    "direct": {
+      "base_url": "https://api.anthropic.com/v1",
+      "api": "anthropic_messages",
+      "auth": {"type": "header", "name": "x-api-key"},
+      "models_path": "/models",
+      "dialect": "anthropic_thinking",
+      "headers": [["anthropic-version", "2026-10-21"]],
+      "docs_url": "https://platform.claude.com/docs/en/api/versioning",
+      "notes": "anthropic-version 2026-10-21 is the version the docs tell you to send; from it temperature, top_p and top_k are removed and a request that sends any of them gets a 400. Malachite reaches Anthropic models through the claude CLI by policy; this row is for key-based use only."
+    }
+  },
+  "anyscale": {
+    "kind": "chat",
+    "key_url": null,
+    "key_env": [],
+    "aliases": [],
+    "vendor_ids": [],
+    "notes": "Anyscale Endpoints (api.endpoints.anyscale.com) answers 404 and no current serverless API is documented; reachable through OpenRouter only."
+  },
+  "arcee-ai": {
+    "kind": "chat",
+    "key_url": "https://platform.arcee.ai/api/api-keys",
+    "key_env": [],
+    "aliases": ["arcee"],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.arcee.ai/api/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://docs.arcee.ai/",
+      "notes": "Note the extra /api in the path. No environment variable name is documented. Reasoning comes back in message.reasoning_content; no request parameter is documented."
+    }
+  },
+  "assemblyai": {
+    "kind": "chat",
+    "key_url": null,
+    "key_env": ["ASSEMBLYAI_API_KEY"],
+    "aliases": ["assembly-ai"],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://llm-gateway.assemblyai.com/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://www.assemblyai.com/docs/llm-gateway/overview",
+      "notes": "LLM Gateway; the key is the AssemblyAI API key. EU endpoint: https://llm-gateway.eu.assemblyai.com/v1. The key page of the dashboard is not stated in the docs."
+    }
+  },
+  "atlas-cloud": {
+    "kind": "chat",
+    "key_url": "https://www.atlascloud.ai/console",
+    "key_env": [],
+    "aliases": ["atlascloud", "atlas"],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.atlascloud.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://www.atlascloud.ai/docs/en/models/llm",
+      "notes": "Keys are created in the console (docs: API Keys Management). No environment variable name is documented. Also hosts image and video models, which this row does not cover."
+    }
+  },
+  "avian": {
+    "kind": "chat",
+    "key_url": null,
+    "key_env": [],
+    "aliases": [],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.avian.io/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://avian.io/docs",
+      "notes": "Keys start with 'avian-'. The docs name neither a key page nor an environment variable."
+    }
+  },
+  "azure": {
+    "kind": "chat",
+    "key_url": null,
+    "key_env": ["AZURE_OPENAI_API_KEY"],
+    "aliases": ["azure-openai"],
+    "vendor_ids": [],
+    "notes": "The endpoint is per resource (https://YOUR-RESOURCE-NAME.openai.azure.com/openai/v1/, docs: https://learn.microsoft.com/en-us/azure/ai-foundry/openai/api-version-lifecycle) and models are addressed by deployment name, so there is no fixed base URL: OpenRouter only."
+  },
+  "baidu": {
+    "kind": "chat",
+    "key_url": "https://console.bce.baidu.com/iam/#/iam/apikey/list",
+    "key_env": [],
+    "aliases": ["qianfan", "ernie"],
+    "vendor_ids": ["baidu"],
+    "direct": {
+      "base_url": "https://qianfan.baidubce.com/v2",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "dialect": "none",
+      "docs_url": "https://cloud.baidu.com/doc/qianfan-docs/s/Mm8r1mejk",
+      "notes": "Qianfan v2, key format bce-v3/ALTAK-.... Keys are created under console > Security > API Key (https://cloud.baidu.com/doc/qianfan-api/s/ym9chdsy5). No documented model-list path (an anonymous GET /models answers 403) and no documented environment variable."
+    }
+  },
+  "baseten": {
+    "kind": "chat",
+    "key_url": "https://app.baseten.co/settings/api_keys",
+    "key_env": ["BASETEN_API_KEY"],
+    "aliases": [],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://inference.baseten.co/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://docs.baseten.co/reference/inference-api/chat-completions",
+      "notes": "Model APIs. reasoning_effort accepts none, minimal, low, medium, high, xhigh, max; models without reasoning ignore it. The legacy 'Authorization: Api-Key <key>' scheme also works."
+    }
+  }
+}

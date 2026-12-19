@@ -65,6 +65,10 @@ pub trait TokenStore: Send + Sync + 'static {
     fn load(&self, provider: &ProviderId) -> Result<Option<TokenSet>, AuthError>;
     fn save(&self, provider: &ProviderId, tokens: &TokenSet) -> Result<(), AuthError>;
     fn delete(&self, provider: &ProviderId) -> Result<(), AuthError>;
+
+    /// Directory the named key slots of [`crate::keys`] live in (`keys/<provider>/<slot>.json` below it).
+    /// `None`: keep them in memory (ephemeral stores).
+    fn keys_dir(&self) -> Option<PathBuf> { Some(mlc_protocol::paths::auth_dir()) }
 }
 
 /// File-safe key for a provider: `openai`, `xai`, `claude-code`, `custom_<name>`.
@@ -104,9 +108,11 @@ impl FileTokenStore {
 }
 
 impl TokenStore for FileTokenStore {
+    fn keys_dir(&self) -> Option<PathBuf> { Some(self.dir.clone()) }
+
     fn load(&self, provider: &ProviderId) -> Result<Option<TokenSet>, AuthError> {
         match std::fs::read(self.path_for(provider)) {
-            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).map_err(|e| AuthError::Store(format!("corrupt token file: {e}")))?)),
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).map_err(|e| AuthError::Store(format!("corrupt token file (line {}, column {})", e.line(), e.column())))?)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(AuthError::Store(e.to_string())),
         }
@@ -180,7 +186,7 @@ impl TokenStore for KeychainTokenStore {
     fn load(&self, provider: &ProviderId) -> Result<Option<TokenSet>, AuthError> {
         use security_framework::passwords::get_generic_password;
         match get_generic_password(&self.service, &provider_key(provider)) {
-            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).map_err(|e| AuthError::Store(format!("corrupt keychain item: {e}")))?)),
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).map_err(|_| AuthError::Store("corrupt keychain item".into()))?)),
             Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
             Err(e) => Err(AuthError::Store(format!("keychain: {e}"))),
         }
@@ -213,6 +219,8 @@ impl MemoryTokenStore {
 }
 
 impl TokenStore for MemoryTokenStore {
+    fn keys_dir(&self) -> Option<PathBuf> { None }
+
     fn load(&self, provider: &ProviderId) -> Result<Option<TokenSet>, AuthError> { Ok(self.map.lock().unwrap().get(provider).cloned()) }
     fn save(&self, provider: &ProviderId, tokens: &TokenSet) -> Result<(), AuthError> {
         self.map.lock().unwrap().insert(provider.clone(), tokens.clone());

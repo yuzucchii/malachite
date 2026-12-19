@@ -1,6 +1,34 @@
 //! Agent identities stay compact. Only attention requests and the chosen inspector
 //! use extra height. GPUI's variable-height list creates the visible rows.
+use super::model::{spawned_by, toggle_collapsed};
 use super::*;
+
+/// The trailing action of a row (package U6: fire). `None` leaves the row as it is. Rendered as the last child of
+/// the identity line, so a wide action never pushes the identity off the card.
+pub(super) fn row_actions(agent: &AgentInfo, cx: &App) -> Option<AnyElement> {
+    Some(super::review::fire_button(agent, cx))
+}
+
+/// Deepest indentation: further generations stay readable in a narrow panel.
+const MAX_INDENT: usize = 4;
+
+/// Icon of a guardrail preset: free, guarded, builder.
+fn preset_icon(preset: GuardrailPreset) -> &'static str {
+    match preset {
+        GuardrailPreset::Basic => icons::SPARK,
+        GuardrailPreset::Moderate => icons::SHIELD,
+        GuardrailPreset::High => icons::PROCESS_TREE,
+    }
+}
+
+/// Thinking as one short phrase; `None` when the model's default applies.
+fn effort_text(effort: Option<&str>) -> Option<String> {
+    Some(match effort? {
+        "none" => "thinking off".into(),
+        "on" => "thinking on".into(),
+        level => format!("thinking {level}"),
+    })
+}
 
 fn line() -> gpui::Div {
     div().flex().items_center().min_w_0()
@@ -40,12 +68,15 @@ impl AgentsWidget {
         let c = &cx.theme().colors;
         let selected = state.selected_room == Some(a.room);
         let expanded = self.expanded == Some(a.id);
-        let heading_color = match row.activity {
+        let tone = |activity| match activity {
             AgentActivity::Waiting => c.warning,
             AgentActivity::Error => c.danger,
             AgentActivity::Busy => c.accent,
             _ => c.text_muted,
         };
+        let heading_color = tone(row.activity);
+        // The heading above a family describes its most urgent member, not the parent alone.
+        let section_color = tone(row.group);
         let id = a.id;
         let room = a.room;
         let pending = row
@@ -120,6 +151,13 @@ impl AgentsWidget {
                                 .on_click(move |_, _, cx| open_dialog(DialogRequest::StopAgent(id), cx)),
                         )
                     })
+                    .when(expanded && a.meta.fired.is_none(), |d| {
+                        d.child(
+                            IconButton::new(SharedString::from(format!("agent-edit-{id}")), icons::SLIDERS)
+                                .tooltip("Model and tuning…")
+                                .on_click(move |_, _, cx| open_dialog(DialogRequest::EditAgent(id), cx)),
+                        )
+                    })
                     .when(expanded && cx.has_global::<mlc_ui_state::ContextMenu>(), |d| {
                         d.child(
                             IconButton::new(SharedString::from(format!("agent-options-{id}")), icons::MORE)
@@ -128,7 +166,8 @@ impl AgentsWidget {
                                     mlc_ui_state::show_menu(mlc_ui_state::Surface::Agent(id), ev.position(), w, cx)
                                 }),
                         )
-                    }),
+                    })
+                    .children(row_actions(a, cx)),
             )
             .when(show_status, |d| {
                 d.child(
@@ -148,6 +187,7 @@ impl AgentsWidget {
                         .child(div().min_w_0().child(state_text)),
                 )
             })
+            .child(self.badges(row, a, expanded, cx))
             .children(pending)
             .when(expanded, |d| d.child(self.inspector(a, cx)));
         stack()
@@ -155,10 +195,106 @@ impl AgentsWidget {
             .pb(px(4.))
             .when_some(
                 row.section.filter(|_| self.sort == AgentSort::Activity),
-                |d, (title, count)| d.child(heading(title, count, ix == 0, cx).text_color(heading_color)),
+                |d, (title, count)| d.child(heading(title, count, ix == 0, cx).text_color(section_color)),
             )
-            .child(card)
+            // Children sit under their parent; headings only ever belong to top-level rows.
+            .child(stack().w_full().pl(px(row.depth.min(MAX_INDENT) as f32 * 16.)).child(card))
             .into_any_element()
+    }
+
+    /// Folding control for parents, then what the agent was told to be: who spawned it, its guardrail preset,
+    /// fast mode and thinking. Renders nothing for an agent with none of these.
+    fn badges(&self, row: &PanelRow, a: &AgentInfo, expanded: bool, cx: &Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let c = &t.colors;
+        let state = self.store.read(cx);
+        let id = a.id;
+        let tuning = &a.spec.tuning;
+        let spawned = spawned_by(state, a);
+        // The inspector already lists the effort of an expanded agent.
+        let effort = effort_text(a.spec.reasoning_effort.as_deref()).filter(|_| !expanded);
+        let d = row.descendants;
+        let chip = |key: &str, icon: Option<&'static str>, text: String, tip: String, color: gpui::Hsla| {
+            line()
+                .id(SharedString::from(format!("agent-{key}-{id}")))
+                .gap(px(4.))
+                .px(px(6.))
+                .py(px(1.))
+                .rounded(px(6.))
+                .bg(c.background)
+                .text_size(t.metrics.text_xs)
+                .text_color(color)
+                .tooltip(Tooltip::text(tip))
+                .children(icon.map(|i| glyph(i, 12.)))
+                .child(div().min_w_0().truncate().child(text))
+        };
+        let folded = row.collapsed;
+        let hover = c.hover;
+        let fold = (d.total > 0).then(|| {
+            let mut text = format!("{} spawned", d.total);
+            if d.working > 0 {
+                text.push_str(&format!(" · {} working", d.working));
+            }
+            // Folding must never hide a request for approval or a failure.
+            if d.attention > 0 {
+                text.push_str(&format!(" · {} need attention", d.attention));
+            }
+            let tip = if folded { "Show spawned agents" } else { "Hide spawned agents" };
+            line()
+                .id(SharedString::from(format!("agent-fold-{id}")))
+                .role(gpui::Role::Button)
+                .aria_label(format!("{tip} ({text})"))
+                .gap(px(3.))
+                .pr(px(6.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_size(t.metrics.text_xs)
+                .text_color(if d.attention > 0 { c.warning } else { c.text_muted })
+                .hover(move |s| s.bg(hover))
+                .tooltip(Tooltip::text(tip))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    toggle_collapsed(id);
+                    // The rows are rebuilt from the fold set on the next render.
+                    this.reset_cursor_to(id);
+                    cx.notify();
+                }))
+                .child(glyph(if folded { icons::CARET_RIGHT } else { icons::CARET_DOWN }, 14.))
+                .child(div().min_w_0().truncate().child(text))
+        });
+        let preset = tuning.guardrails.map(|p| {
+            chip(
+                "preset",
+                Some(preset_icon(p)),
+                p.label().to_owned(),
+                format!("{} guardrails: {}", p.label(), p.blurb()),
+                c.text_muted,
+            )
+        });
+        let fast = (tuning.speed == Some(Speed::Fast)).then(|| {
+            chip("fast", Some(icons::FAST), "Fast".into(), "Fast mode: the provider's quicker tier".into(), c.accent)
+        });
+        let think = effort.map(|e| chip("think", Some(icons::BRAIN), e.clone(), format!("Reasoning: {e}"), c.text_muted));
+        let parent = spawned.map(|s| chip("spawned", Some(icons::ROBOT), s.clone(), s, c.text_muted));
+        if fold.is_none() && preset.is_none() && fast.is_none() && think.is_none() && parent.is_none() {
+            return div().into_any_element();
+        }
+        line()
+            .flex_wrap()
+            .gap(px(6.))
+            .ml(px(46.))
+            .children(fold)
+            .children(parent)
+            .children(preset)
+            .children(fast)
+            .children(think)
+            .into_any_element()
+    }
+
+    /// Keeps the keyboard cursor on the row that was folded.
+    fn reset_cursor_to(&mut self, id: AgentId) {
+        if let Some(i) = self.rows.iter().position(|r| r.id == id) {
+            self.cursor = i;
+        }
     }
 
     fn identity(&self, a: &AgentInfo, activity: AgentActivity, status: &str, cx: &App) -> AnyElement {
@@ -180,8 +316,12 @@ impl AgentsWidget {
         let model = model_label(state, a).to_owned();
         let store = self.store.clone();
         let accent = c.accent;
+        // A fired agent is dimmed and says why instead of where it sits.
+        let fired = super::review::fired_note(a);
+        let subtitle = fired.clone().unwrap_or_else(|| context.clone());
         line()
             .id(SharedString::from(format!("agent-room-{}", a.id)))
+            .when(fired.is_some(), |d| d.opacity(0.55))
             .flex_1()
             .gap(px(10.))
             .role(gpui::Role::Button)
@@ -216,7 +356,7 @@ impl AgentsWidget {
                             .text_color(c.text_muted)
                             .gap(px(6.))
                             .when(room.thread.is_some(), |d| d.child(glyph(icons::POST, 14.)))
-                            .child(div().min_w_0().truncate().child(context)),
+                            .child(div().min_w_0().truncate().child(subtitle)),
                     ),
             )
             .into_any_element()

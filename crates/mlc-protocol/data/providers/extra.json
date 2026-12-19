@@ -1,0 +1,51 @@
+[
+ {
+  "slug": "openrouter",
+  "name": "OpenRouter",
+  "kind": "gateway",
+  "headquarters": "US",
+  "key_url": "https://openrouter.ai/settings/keys",
+  "key_env": ["OPEN_ROUTER_API_KEY", "OPENROUTER_API_KEY"],
+  "privacy_policy_url": "https://openrouter.ai/privacy",
+  "terms_of_service_url": "https://openrouter.ai/terms",
+  "status_page_url": "https://status.openrouter.ai",
+  "direct": {
+   "base_url": "https://openrouter.ai/api/v1",
+   "dialect": "open_router",
+   "models_path": "/models",
+   "docs_url": "https://openrouter.ai/docs/quickstart"
+  },
+  "aliases": ["or"],
+  "notes": "One key reaches every provider and model OpenRouter lists."
+ },
+ {
+  "slug": "brave-search",
+  "name": "Brave Search",
+  "kind": "search",
+  "headquarters": "US",
+  "key_url": "https://api-dashboard.search.brave.com/app/keys",
+  "key_env": ["BRAVE_SEARCH_API_KEY", "BRAVE_API_KEY"],
+  "privacy_policy_url": "https://brave.com/privacy/browser/",
+  "direct": {
+   "base_url": "https://api.search.brave.com/res/v1",
+   "auth": {"type": "header", "name": "X-Subscription-Token"},
+   "docs_url": "https://api-dashboard.search.brave.com/app/documentation/web-search/get-started"
+  },
+  "aliases": ["brave"],
+  "notes": "Web search for agents (web_search)."
+ },
+ {
+  "slug": "firecrawl",
+  "name": "Firecrawl",
+  "kind": "search",
+  "headquarters": "US",
+  "key_url": "https://www.firecrawl.dev/app/api-keys",
+  "key_env": ["FIRECRAWL_API_KEY"],
+  "privacy_policy_url": "https://www.firecrawl.dev/privacy-policy",
+  "direct": {
+   "base_url": "https://api.firecrawl.dev/v2",
+   "docs_url": "https://docs.firecrawl.dev/api-reference/introduction"
+  },
+  "notes": "Search, page scraping and crawling for agents (web_search, web_fetch). A self-hosted Firecrawl works with a base URL override."
+ }
+]

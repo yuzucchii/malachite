@@ -55,6 +55,7 @@ async fn spawn(c: &Client, category: CategoryId, name: &str) -> AgentInfo {
         system_prompt: None,
         permission_mode: PermissionMode::WorkspaceWrite,
         reasoning_effort: None,
+        tuning: Default::default(),
     };
     match call(c, Request::SpawnAgent { category, spec, placement: AgentPlacement::NewChannel, initial_prompt: None }).await {
         Response::Agent(a) => a,

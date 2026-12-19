@@ -20,12 +20,15 @@ pub struct AgentPatch {
     /// `Some(None)` clears the effort (the provider's default); `None` keeps it.
     #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
     pub reasoning_effort: Option<Option<String>>,
+    /// Replaces the agent's whole tuning (guardrails, speed, compaction, key, routing, spawning).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tuning: Option<crate::tuning::AgentTuning>,
 }
 
 impl AgentPatch {
     /// Nothing to change.
     pub fn is_empty(&self) -> bool {
-        self.name.is_none() && self.provider.is_none() && self.model.is_none() && self.reasoning_effort.is_none()
+        self.name.is_none() && self.provider.is_none() && self.model.is_none() && self.reasoning_effort.is_none() && self.tuning.is_none()
     }
 }
 

@@ -711,6 +711,66 @@ impl ChatWidget {
     }
 }
 
+/// `/compact` is a composer-level command: the slash table in `mlc-protocol` is frozen and `slash::parse`
+/// leaves the word alone, so without this check the text would be posted as a message.
+pub(super) fn is_compact_command(text: &str) -> bool {
+    text.trim().eq_ignore_ascii_case("/compact")
+}
+
+/// The `/compact` row of the command list.
+pub(super) fn compact_suggestion() -> SlashSuggestion {
+    SlashSuggestion {
+        command: "/compact",
+        help: slash::SlashHelp { usage: "/compact", about: "Summarize this agent's earlier conversation to save tokens (nothing is deleted)" },
+    }
+}
+
+/// `items` (what `slash_suggestions` found for `input`) plus `/compact` where it matches under the same
+/// rules: a prefix of the word while typing it, alone once it is complete and followed by a space.
+pub(super) fn with_compact(input: &str, mut items: Vec<SlashSuggestion>) -> Vec<SlashSuggestion> {
+    let typed = input.trim_start();
+    if !typed.starts_with('/') || typed.contains('\n') {
+        return items;
+    }
+    let lower = typed.to_lowercase();
+    let squeezed = lower.split_whitespace().collect::<Vec<_>>().join(" ");
+    let word = compact_suggestion();
+    if squeezed == word.command && lower.ends_with(' ') {
+        return vec![word];
+    }
+    if word.command.starts_with(squeezed.as_str()) && !items.iter().any(|s| s.command == word.command) {
+        items.push(word);
+    }
+    items
+}
+
+/// What a finished `/compact` shows under the composer.
+fn compact_reply() -> CommandReply {
+    CommandReply::Info {
+        title: "Earlier turns summarized".into(),
+        lines: vec!["The full conversation is kept; the model sees the summary instead".into()],
+    }
+}
+
+impl ChatWidget {
+    /// Run `/compact` for the room's agent: `AppStore::summarize_agent`, never a message. The line stays in the
+    /// composer when there is nobody to summarize or the request fails.
+    pub fn compact_command(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        let line = text.trim().to_string();
+        let Some(agent) = self.agent(cx) else {
+            self.assist.command = Some(CommandOutcome { line, status: CommandStatus::Failed("There is no agent in this room to summarize".into()) });
+            cx.notify();
+            return false;
+        };
+        self.error = None;
+        self.composer.update(cx, |c, cx| c.clear(cx));
+        let task = self.store.update(cx, |s, cx| s.summarize_agent(agent.id, cx));
+        let task = cx.spawn(async move |_, _| task.await.map(|()| compact_reply()));
+        self.track_command(line, true, task, cx);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{completion_text, prompt_range, token};
@@ -743,5 +803,99 @@ mod tests {
             assert!(token(s, s.len()).is_none());
         }
         assert!(token("é", 1).is_none());
+    }
+}
+
+#[cfg(test)]
+mod compact_tests {
+    use super::*;
+    use mlc_ui_state::agentic::slash_suggestions;
+
+    #[test]
+    fn compact_is_suggested_for_its_prefix_only() {
+        let words = |t: &str| with_compact(t, slash_suggestions(t)).iter().map(|s| s.command).collect::<Vec<_>>();
+        assert_eq!(words("/co"), ["/compact"]);
+        assert_eq!(words("/COMP"), ["/compact"]);
+        assert_eq!(words("/ag"), ["/agent on", "/agent off", "/agent status"]);
+        assert!(words("/").contains(&"/compact"));
+        assert_eq!(words("/compact "), ["/compact"]);
+        assert!(words("/compactx").is_empty());
+        assert!(words("hello /co").is_empty());
+        assert!(words("/co\nmore").is_empty());
+        assert_eq!(words("/compact").len(), 1, "never listed twice");
+    }
+
+    #[test]
+    fn only_the_bare_word_is_the_command() {
+        assert!(is_compact_command("/compact"));
+        assert!(is_compact_command("  /Compact \n"));
+        assert!(!is_compact_command("/compact everything"));
+        assert!(!is_compact_command("please /compact"));
+    }
+}
+
+#[cfg(test)]
+mod compact_widget_tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use gpui::{TestAppContext, VisualTestContext};
+    use mlc_ui_state::{BoxFuture, ConnectionState, DataSource, MockOptions, MockSource, SourceEvent};
+
+    use super::*;
+
+    struct Recorder {
+        mock: MockSource,
+        seen: Mutex<Vec<Request>>,
+    }
+
+    impl DataSource for Recorder {
+        fn call(&self, request: Request) -> BoxFuture<Result<Response, String>> {
+            self.seen.lock().unwrap().push(request.clone());
+            self.mock.call(request)
+        }
+        fn events(&self) -> futures::channel::mpsc::UnboundedReceiver<SourceEvent> { self.mock.events() }
+        fn connection_state(&self) -> ConnectionState { self.mock.connection_state() }
+        fn name(&self) -> &'static str { "recorder" }
+    }
+
+    #[gpui::test]
+    fn typing_compact_summarizes_the_agent_and_posts_nothing(cx: &mut TestAppContext) {
+        let home = std::env::temp_dir().join("mlc-ui-chat-compact-home");
+        // SAFETY: only this test of the lib binary sets it, to the same value.
+        unsafe { std::env::set_var("MLC_HOME", home) };
+        let mock = MockSource::with_options(MockOptions { word_delay: Duration::ZERO, seed_demo: true, permission_every: 0 });
+        let rec = Arc::new(Recorder { mock, seen: Mutex::new(Vec::new()) });
+        let store = cx.update(|cx| {
+            mlc_ui_theme::init(cx);
+            mlc_ui_kit::init(cx);
+            mlc_ui_workspace::init(cx);
+            let store = AppStore::init(rec.clone(), cx);
+            crate::register(cx);
+            store
+        });
+        for _ in 0..500 {
+            cx.run_until_parked();
+            if store.read_with(cx, |s, _| s.agents.len() >= 4 && s.connection.is_connected()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let (atlas, room) = store.read_with(cx, |s, _| {
+            let a = s.agents.values().find(|a| a.spec.name == "Atlas").unwrap();
+            (a.id, a.room)
+        });
+        rec.seen.lock().unwrap().clear();
+        let (chat, vcx): (_, &mut VisualTestContext) = cx.add_window_view(|w, cx| ChatWidget::for_room(room, w, cx));
+        let composer = chat.read_with(vcx, |c, _| c.composer().clone());
+        composer.update(vcx, |c, cx| c.set_text("/compact", cx));
+
+        assert!(chat.update(vcx, |c, cx| c.compact_command("/compact", cx)), "the command was taken");
+        vcx.run_until_parked();
+
+        let seen = std::mem::take(&mut *rec.seen.lock().unwrap());
+        assert!(seen.iter().any(|r| matches!(r, Request::SummarizeAgent { agent } if *agent == atlas)), "{seen:?}");
+        assert!(!seen.iter().any(|r| matches!(r, Request::PostMessage { .. })), "no message is posted: {seen:?}");
+        assert!(composer.read_with(vcx, |c, _| c.text().is_empty()));
     }
 }

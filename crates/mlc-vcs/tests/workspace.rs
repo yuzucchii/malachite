@@ -208,3 +208,21 @@ async fn concurrency_64_actors_200_commits() {
     // 1 import + 64*200 commits + 63 merge changesets (first merge fast-forwards)
     assert_eq!(repo.log("main", 0).unwrap().len(), 1 + ACTORS * COMMITS + ACTORS - 1);
 }
+
+/// An agent that is stopped and started again opens its working copy while something still holds a handle of the
+/// closed one: the new handle must reach a live actor, not the closed one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reopening_after_close_while_an_old_handle_lives_gives_a_live_actor() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repo::init_or_open(t.path().join("vcs")).unwrap();
+    seed(&repo, t.path());
+    repo.create_branch("agent/r", "main", Some(AgentId::new())).unwrap();
+    let wd = t.path().join("work/r");
+    let old = repo.workspace("agent/r", &wd).await.unwrap();
+    let held = old.clone();
+    old.close().await.unwrap();
+    let fresh = repo.workspace("agent/r", &wd).await.unwrap();
+    assert!(!fresh.is_closed());
+    assert!(fresh.status().await.unwrap().is_empty(), "the new handle works");
+    assert!(matches!(held.status().await, Err(VcsError::ActorClosed)), "the old one stays closed");
+}

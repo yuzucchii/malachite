@@ -1,0 +1,294 @@
+{
+  "meta": {
+    "kind": "chat",
+    "key_env": [],
+    "aliases": [
+      "llama",
+      "meta-llama",
+      "llama-api"
+    ],
+    "vendor_ids": [
+      "meta-llama"
+    ],
+    "notes": "Meta's developer docs (llama.developer.meta.com, now redirecting to dev.meta.ai) could not be read: pages are client-rendered or return 404 for the OpenAI-compatibility page, and the portal now advertises the Meta Model API. Third-party pages mention https://api.llama.com/compat/v1 and LLAMA_API_KEY, which an anonymous GET confirms exists (401), but nothing was confirmed from Meta's own docs, so it is OpenRouter-only."
+  },
+  "minimax": {
+    "kind": "chat",
+    "key_url": "https://platform.minimax.io/user-center/basic-information/interface-key",
+    "key_env": [
+      "MINIMAX_API_KEY"
+    ],
+    "aliases": [],
+    "vendor_ids": [
+      "minimax"
+    ],
+    "direct": {
+      "base_url": "https://api.minimax.io/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "dialect": "open_ai_effort",
+      "docs_url": "https://platform.minimax.io/docs/api-reference/text-openai-api",
+      "notes": "The docs name no model-list path, so none is set. Reasoning: top-level reasoning_effort (low..max) and a thinking field (adaptive, enabled, disabled). Pay-as-you-go keys come from the interface-key page; M Plan subscription keys (Billing > M Plan) are a different credential. An Anthropic-compatible endpoint exists at https://api.minimax.io/anthropic. The docs also list a US-hosted https://api-us.minimax.io/v1 for some models. MINIMAX_API_KEY is the name the quickstart and coding-tool guides export."
+    }
+  },
+  "mistral": {
+    "kind": "chat",
+    "key_url": "https://console.mistral.ai/api-keys",
+    "key_env": [
+      "MISTRAL_API_KEY"
+    ],
+    "aliases": [
+      "mistralai",
+      "la-plateforme"
+    ],
+    "vendor_ids": [
+      "mistralai"
+    ],
+    "direct": {
+      "base_url": "https://api.mistral.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://docs.mistral.ai/getting-started/quickstarts/studio/activate-and-generate-api-key",
+      "notes": "Chat completions take a reasoning_effort field (and a separate prompt_mode field, not used here); the API reference lists reasoning_effort without values, so the accepted levels are model dependent. Free-mode keys get HTTP 402 on model requests until pay-as-you-go is enabled. The models path /models is the standard one and was not shown on the pages read; an anonymous GET of it answers 401."
+    }
+  },
+  "modal": {
+    "kind": "chat",
+    "key_env": [],
+    "aliases": [],
+    "vendor_ids": [],
+    "notes": "Modal Model APIs use a per-workspace endpoint URL and a two-part Proxy Token (MODAL_PROXY_TOKEN_ID and MODAL_PROXY_TOKEN_SECRET joined as 'id.secret'), not a single key and a fixed base URL: use OpenRouter."
+  },
+  "modelrun": {
+    "kind": "chat",
+    "key_env": [],
+    "aliases": [],
+    "vendor_ids": [],
+    "notes": "No official documentation found for this provider; OpenRouter only."
+  },
+  "modular": {
+    "kind": "chat",
+    "key_url": "https://console.modular.com/api_keys",
+    "key_env": [
+      "MODULAR_API_KEY"
+    ],
+    "aliases": [
+      "max",
+      "modular-cloud"
+    ],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.modular.com/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "dialect": "none",
+      "docs_url": "https://docs.modular.com/quickstart",
+      "notes": "Modular Cloud. The quickstart documents only chat completions; no model-list path or reasoning parameter is documented. A local 'max serve' is a different thing (http://0.0.0.0:8000/v1, key ignored): use a custom provider."
+    }
+  },
+  "moonshotai": {
+    "kind": "chat",
+    "key_url": "https://platform.kimi.ai/console/api-keys",
+    "key_env": [
+      "MOONSHOT_API_KEY"
+    ],
+    "aliases": [
+      "moonshot",
+      "kimi"
+    ],
+    "vendor_ids": [
+      "moonshotai"
+    ],
+    "direct": {
+      "base_url": "https://api.moonshot.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://platform.kimi.ai/docs/api/models-overview",
+      "notes": "K3 series (kimi-k3, kimi-k3.1-pro) always reason and take a top-level reasoning_effort of low, high or max, and reject 'thinking'. kimi-k2.6 and kimi-k2.7-code take thinking: {type: disabled} instead and reject reasoning_effort, so a per-model override may be needed. Temperature, top_p and n are fixed on these models. The models path /models is the standard one and answers 401 anonymously; the pages read did not show it."
+    }
+  },
+  "morph": {
+    "kind": "chat",
+    "key_url": "https://morphllm.com/dashboard/api-keys",
+    "key_env": [
+      "MORPH_API_KEY"
+    ],
+    "aliases": [
+      "morphllm"
+    ],
+    "vendor_ids": [
+      "morph"
+    ],
+    "direct": {
+      "base_url": "https://api.morphllm.com/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "dialect": "none",
+      "docs_url": "https://docs.morphllm.com/quickstart",
+      "notes": "Hosts its own apply/edit models and open models (for example morph-kimik31) on an OpenAI-compatible chat completions API. No model-list path or reasoning parameter is documented."
+    }
+  },
+  "near-ai": {
+    "kind": "chat",
+    "key_url": "https://cloud.near.ai",
+    "key_env": [
+      "NEAR_AI_API_KEY",
+      "NEARAI_API_KEY"
+    ],
+    "aliases": [
+      "near",
+      "nearai"
+    ],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://cloud-api.near.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://docs.near.ai/api-reference/introduction",
+      "notes": "NEAR AI Cloud. Keys are created in the dashboard under API Keys after buying credits. The API reference uses NEAR_AI_API_KEY, the quickstart uses NEARAI_API_KEY. The quickstart examples turn on end-to-end encryption, which is optional. Models path confirmed by an anonymous GET answering 200."
+    }
+  },
+  "nebius": {
+    "kind": "chat",
+    "key_url": "https://tokenfactory.nebius.com",
+    "key_env": [
+      "NEBIUS_API_KEY"
+    ],
+    "aliases": [
+      "nebius-ai",
+      "token-factory"
+    ],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.tokenfactory.nebius.com/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://docs.tokenfactory.nebius.com/api-reference/introduction",
+      "notes": "Nebius Token Factory (formerly AI Studio). The quickstart says to create an account at tokenfactory.nebius.com and get an API key there; no deeper key page is documented. The older host api.studio.nebius.com is not used. No reasoning parameter is documented."
+    }
+  },
+  "nex-agi": {
+    "kind": "chat",
+    "key_env": [],
+    "aliases": [
+      "nex"
+    ],
+    "vendor_ids": [
+      "nex-agi"
+    ],
+    "notes": "No first-party API documentation found (only third-party hosts serve Nex models); OpenRouter only."
+  },
+  "nextbit": {
+    "kind": "chat",
+    "key_env": [],
+    "aliases": [
+      "nextbit256"
+    ],
+    "vendor_ids": [],
+    "notes": "No official API documentation found (only third-party pages); OpenRouter only."
+  },
+  "novita": {
+    "kind": "chat",
+    "key_url": "https://novita.ai/settings/key-management",
+    "key_env": [
+      "NOVITA_API_KEY"
+    ],
+    "aliases": [
+      "novita-ai"
+    ],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.novita.ai/openai/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://docs.novita.ai/guides/llm-api",
+      "notes": "The docs give the SDK base URL as https://api.novita.ai/openai and the curl endpoint as /openai/v1/chat/completions, so the root with /v1 is used. An anonymous GET of /models answers 200. Models are served with their own reasoning behaviour (reasoning_content in replies); no request parameter was confirmed."
+    }
+  },
+  "nscale": {
+    "kind": "chat",
+    "key_env": [
+      "NSCALE_SERVICE_TOKEN"
+    ],
+    "aliases": [],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://inference.api.nscale.com/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "dialect": "none",
+      "docs_url": "https://docs.nscale.com/docs/use-cases/chat",
+      "notes": "The credential is a 'service token' created in the Nscale console (docs.nscale.com/docs/manage/service-tokens); no direct key page URL is documented. The chat guide exports NSCALE_SERVICE_TOKEN. No model-list path or reasoning parameter was confirmed."
+    }
+  },
+  "nvidia": {
+    "kind": "chat",
+    "key_url": "https://build.nvidia.com/settings/api-keys",
+    "key_env": [],
+    "aliases": [
+      "nim",
+      "nvidia-nim",
+      "build.nvidia.com"
+    ],
+    "vendor_ids": [
+      "nvidia"
+    ],
+    "direct": {
+      "base_url": "https://integrate.api.nvidia.com/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://docs.api.nvidia.com/nim/reference/llm-apis",
+      "notes": "NVIDIA API Catalog (hosted NIM). Keys are made with 'Get API Key' on a model page of build.nvidia.com (NVIDIA Developer Program sign-up). The pages read name no environment variable (the sample code has a placeholder), so key_env is empty. An anonymous GET of /models answers 200. No reasoning parameter is documented on the reference page."
+    }
+  },
+  "ollama": {
+    "kind": "chat",
+    "key_env": [],
+    "aliases": [
+      "ollama-local"
+    ],
+    "vendor_ids": [],
+    "notes": "Local, use a custom provider: the OpenAI-compatible endpoint is http://localhost:11434/v1 (not https; the key is required by clients but ignored), documented at https://docs.ollama.com/openai."
+  },
+  "open-inference": {
+    "kind": "chat",
+    "key_env": [],
+    "aliases": [
+      "openinference"
+    ],
+    "vendor_ids": [],
+    "notes": "No official documentation found; OpenRouter only."
+  }
+}

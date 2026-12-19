@@ -12,16 +12,19 @@
 //! 10 minutes without activity, `--for` overrides both, and `mlc mcp` ends with
 //! its stdin, its parent or its mlcd connection.
 
+pub mod agentx;
 pub mod chat;
 pub mod cli;
 pub mod commands;
 pub mod daemon;
 pub mod format;
+pub mod keys;
 pub mod lifetime;
 pub mod live;
 pub mod mcp;
 pub mod memory;
 pub mod merges;
+pub mod providers;
 pub mod room;
 pub mod schedule; // C3
 pub mod style;

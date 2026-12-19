@@ -379,6 +379,8 @@ impl AppStore {
         if self.state.can_update() {
             self.update_status(cx).detach();
         }
+        // Quiet: an mlcd without keys answers "unsupported" and `can_manage_keys` turns false.
+        self.refresh_providers(self.state.providers.include_non_chat, cx).detach();
         let rooms = self.state.invalidate_rooms();
         let src = self.source.clone();
         cx.spawn(async move |this, cx| {
@@ -959,7 +961,7 @@ impl AppStore {
         reasoning_effort: Option<String>,
         cx: &mut Context<Self>,
     ) -> Task<Result<AgentInfo, String>> {
-        self.update_agent(id, AgentPatch { name: None, provider: Some(provider), model: Some(model), reasoning_effort: Some(reasoning_effort) }, cx)
+        self.update_agent(id, AgentPatch { name: None, provider: Some(provider), model: Some(model), reasoning_effort: Some(reasoning_effort), tuning: Default::default() }, cx)
     }
 
     /// Remove an agent (stopped, record and working copy deleted; its branch

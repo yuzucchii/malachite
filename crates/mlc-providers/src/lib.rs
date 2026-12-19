@@ -7,14 +7,20 @@
 //!   and user-defined custom endpoints.
 //! * [`registry`]: the backends the daemon registers.
 
+pub mod anthropic;
+pub mod catalog;
 pub mod compat;
 pub mod errors;
+pub mod hosted;
+pub mod intelligence;
 pub mod models;
 pub mod openai;
+pub mod openrouter;
 pub mod sse;
 
 pub use compat::OpenAiCompatChat;
 pub use openai::{InstructionsMode, OpenAiChat};
+pub use openrouter::OpenRouterChat;
 
 use mlc_auth::{AuthManager, ProviderAuthConfig};
 use mlc_llm::Backend;
@@ -30,9 +36,14 @@ pub(crate) fn http_client() -> reqwest::Client {
         .unwrap_or_default()
 }
 
-/// OpenAI (ChatGPT subscription) and xAI.
+/// OpenAI (ChatGPT subscription), xAI and OpenRouter. Providers reached with their own key are
+/// [`hosted::backend`]s, which the daemon creates for the catalog rows that have a key.
 pub fn registry(auth: &AuthManager) -> Vec<Backend> {
-    vec![Backend::Chat(Arc::new(OpenAiChat::new(auth.clone()))), Backend::Chat(Arc::new(OpenAiCompatChat::xai(auth.clone())))]
+    vec![
+        Backend::Chat(Arc::new(OpenAiChat::new(auth.clone()))),
+        Backend::Chat(Arc::new(OpenAiCompatChat::xai(auth.clone()))),
+        Backend::Chat(Arc::new(OpenRouterChat::new(auth.clone()))),
+    ]
 }
 
 /// A user-defined OpenAI-compatible endpoint (`ProviderId::Custom(name)`).

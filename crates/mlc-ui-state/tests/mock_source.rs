@@ -42,6 +42,7 @@ async fn setup_agent(src: &MockSource) -> (CategoryId, AgentInfo) {
         system_prompt: None,
         permission_mode: PermissionMode::WorkspaceWrite,
         reasoning_effort: None,
+        tuning: Default::default(),
     };
     let Response::Agent(agent) = call(src, Request::SpawnAgent { category: cat.id, spec, placement: AgentPlacement::NewChannel, initial_prompt: None }).await
     else {
@@ -295,6 +296,7 @@ async fn structure_crud_and_cascade() {
         system_prompt: None,
         permission_mode: PermissionMode::ReadOnly,
         reasoning_effort: None,
+        tuning: Default::default(),
     };
     let Response::Agent(a) = call(
         &src,

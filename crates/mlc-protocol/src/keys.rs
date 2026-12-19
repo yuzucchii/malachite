@@ -1,0 +1,218 @@
+//! API keys per provider (docs/specs/providers.md §6): several named keys per provider, one of them active,
+//! detected keys from the environment and the user's shell files, and the state the Providers page shows.
+//!
+//! A key's value never appears in any of these types: only a [`mask_hint`] (the last four characters) does.
+//! Keys travel in exactly one direction, client to daemon, in [`crate::Request::SetKey`].
+
+use crate::Millis;
+use crate::model::ProviderId;
+use crate::providers::{ProviderEntry, ProviderKind};
+use serde::{Deserialize, Serialize};
+
+/// Name of a key slot of one provider: `[a-z0-9][a-z0-9-]{0,31}`. The first key of a provider is [`DEFAULT_KEY`].
+pub type KeyId = String;
+
+pub const DEFAULT_KEY: &str = "default";
+
+pub fn valid_key_id(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 32
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+/// A slot name derived from a label ("Work account" -> "work-account"); `None` when nothing usable is left.
+pub fn key_id_from_label(label: &str) -> Option<KeyId> {
+    let mut out = String::new();
+    for ch in label.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    let out = out.trim_end_matches('-');
+    let out: String = out.chars().take(32).collect();
+    valid_key_id(&out).then_some(out)
+}
+
+/// The last four characters of a key, for recognising it ("…3f9a"). Keys shorter than 12 characters show nothing
+/// of themselves: a short secret is mostly its own suffix.
+pub fn mask_hint(key: &str) -> String {
+    let k = key.trim();
+    let n = k.chars().count();
+    if n < 12 {
+        return "…".into();
+    }
+    let tail: String = k.chars().skip(n - 4).collect();
+    format!("…{tail}")
+}
+
+/// Where a key comes from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum KeySource {
+    /// Stored by Malachite (a file under the data directory, mode 0600).
+    Stored,
+    /// The daemon's own environment variable.
+    Env { var: String },
+    /// A literal `export VAR="..."` line in one of the user's shell files, found by [`crate::Request::ListProviders`].
+    ShellRc { var: String, file: String },
+}
+
+/// Result of testing a key against its provider.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeyCheck {
+    pub ok: bool,
+    /// One line for the user ("Key accepted", "401: the provider rejected this key").
+    pub message: String,
+    pub checked_ms: Millis,
+    /// Extra facts when the provider gives them ("$4.10 of credit left", "1,482 credits left").
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// One stored or detected key, without its value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeySlot {
+    pub id: KeyId,
+    pub label: String,
+    pub source: KeySource,
+    /// [`mask_hint`] of the value.
+    pub hint: String,
+    #[serde(default)]
+    pub created_ms: Millis,
+    #[serde(default)]
+    pub last_used_ms: Option<Millis>,
+    #[serde(default)]
+    pub last_check: Option<KeyCheck>,
+}
+
+/// A key found outside Malachite's own store that could be used or saved.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedKey {
+    /// The variable it was found in (`OPEN_ROUTER_API_KEY`).
+    pub var: String,
+    pub provider: ProviderId,
+    pub source: KeySource,
+    pub hint: String,
+    /// Already copied into the store (a slot with this value exists).
+    #[serde(default)]
+    pub saved: bool,
+}
+
+/// Everything about one provider's keys.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderKeys {
+    /// Stored slots plus environment-backed ones, in the order shown.
+    #[serde(default)]
+    pub slots: Vec<KeySlot>,
+    /// The slot requests use unless an agent pins another.
+    #[serde(default)]
+    pub active: Option<KeyId>,
+    /// Another API root (self-hosted Firecrawl, an Azure resource, a proxy).
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub detected: Vec<DetectedKey>,
+}
+
+impl ProviderKeys {
+    pub fn has_key(&self) -> bool { !self.slots.is_empty() }
+    pub fn active_slot(&self) -> Option<&KeySlot> {
+        let id = self.active.as_deref()?;
+        self.slots.iter().find(|s| s.id == id).or_else(|| self.slots.first())
+    }
+}
+
+/// How requests to a provider flow right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reach {
+    /// Straight to the provider's own API with its key.
+    Direct,
+    /// Through OpenRouter only (no key of its own, or no direct API).
+    Gateway,
+    /// ChatGPT sign-in.
+    Subscription,
+    /// The `claude` CLI.
+    Cli,
+    /// A user-defined endpoint.
+    Custom,
+    /// Nothing is configured.
+    Unavailable,
+}
+
+/// What the Providers page shows for one provider.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProviderState {
+    pub id: ProviderId,
+    pub name: String,
+    pub kind: ProviderKind,
+    /// The catalog row; `None` for the ChatGPT sign-in, the claude CLI and custom endpoints.
+    #[serde(default)]
+    pub entry: Option<ProviderEntry>,
+    #[serde(default)]
+    pub keys: ProviderKeys,
+    pub reach: Reach,
+    /// Models known for it (live list when a key is set, the OpenRouter catalog otherwise).
+    #[serde(default)]
+    pub models: Option<u32>,
+    /// One line of context ("Reached through OpenRouter: this provider has no API of its own that we know of").
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// What [`crate::Request::ImportDetectedKeys`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportReport {
+    pub imported: Vec<(ProviderId, KeyId)>,
+    /// Variables that were not imported, with the reason.
+    pub skipped: Vec<(String, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CatalogSource {
+    /// The snapshot compiled into the binary.
+    Snapshot,
+    /// A file the daemon fetched earlier.
+    Cache,
+    /// Fetched just now.
+    Live,
+}
+
+/// State of the provider/model catalog (the OpenRouter lists).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogStatus {
+    pub providers: u32,
+    pub models: u32,
+    pub source: CatalogSource,
+    #[serde(default)]
+    pub fetched_ms: Option<Millis>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hint_never_shows_more_than_the_last_four_and_nothing_of_a_short_key() {
+        assert_eq!(mask_hint("sk-or-v1-0123456789abcdef"), "…cdef");
+        assert_eq!(mask_hint("short"), "…");
+        assert_eq!(mask_hint("  sk-or-v1-0123456789abcdef \n"), "…cdef");
+    }
+
+    #[test]
+    fn slot_names_come_from_labels_and_stay_valid() {
+        assert_eq!(key_id_from_label("Work account").as_deref(), Some("work-account"));
+        assert_eq!(key_id_from_label("  ¡¡¡ ").as_deref(), None);
+        assert_eq!(key_id_from_label("A  b--c").as_deref(), Some("a-b-c"));
+        assert!(valid_key_id(DEFAULT_KEY));
+        assert!(!valid_key_id("Default") && !valid_key_id("-x") && !valid_key_id(""));
+        assert!(key_id_from_label(&"x".repeat(80)).is_some_and(|k| k.len() == 32));
+    }
+}

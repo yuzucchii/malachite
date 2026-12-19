@@ -1,0 +1,263 @@
+{
+  "black-forest-labs": {
+    "kind": "media",
+    "key_url": "https://dashboard.bfl.ai/",
+    "key_env": [
+      "BFL_API_KEY"
+    ],
+    "aliases": [
+      "bfl",
+      "flux"
+    ],
+    "vendor_ids": []
+  },
+  "celeris": {
+    "kind": "chat",
+    "key_url": "https://console.celeris.ai",
+    "key_env": [
+      "CELERIS_API_KEY"
+    ],
+    "aliases": [],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://inference.celeris.ai/celeris-1/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "dialect": "none",
+      "docs_url": "https://docs.celeris.ai/making-requests.md",
+      "notes": "The base URL carries the model name: celeris-1 here; celeris-1-magnus is served at https://inference.celeris.ai/celeris-1-magnus/v1. Thinking is chat_template_kwargs.enable_thinking (no top-level dialect fits); celeris-1 omits reasoning_effort, Magnus takes low|medium|xhigh.",
+      "models_path": "/models"
+    }
+  },
+  "cerebras": {
+    "kind": "chat",
+    "key_url": "https://cloud.cerebras.ai",
+    "key_env": [
+      "CEREBRAS_API_KEY"
+    ],
+    "aliases": [],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.cerebras.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "dialect": "open_ai_effort",
+      "docs_url": "https://inference-docs.cerebras.ai/resources/openai",
+      "notes": "reasoning_effort is a standard parameter; levels depend on the model. reasoning_format and clear_thinking are Cerebras-specific extras (not sent).",
+      "models_path": "/models"
+    }
+  },
+  "chutes": {
+    "kind": "chat",
+    "key_url": "https://chutes.ai/account/access/",
+    "key_env": [
+      "CHUTES_API_KEY"
+    ],
+    "aliases": [],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://llm.chutes.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "dialect": "none",
+      "docs_url": "https://chutes.ai/docs/getting-started/first-api-request/",
+      "notes": "Thinking is chat_template_kwargs.thinking / enable_thinking (or X-Enable-Thinking header), per model: no top-level dialect fits. Create the key with invocation permission; prepaid credits required.",
+      "models_path": "/models"
+    }
+  },
+  "cirrascale": {
+    "kind": "chat",
+    "key_env": [],
+    "aliases": [],
+    "vendor_ids": []
+  },
+  "clarifai": {
+    "kind": "chat",
+    "key_url": "https://clarifai.com/settings/security",
+    "key_env": [
+      "CLARIFAI_PAT"
+    ],
+    "aliases": [],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.clarifai.com/v2/ext/openai/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "dialect": "none",
+      "docs_url": "https://docs.clarifai.com/compute/inference/open-ai",
+      "notes": "The key is a Personal Access Token sent as the OpenAI api_key (Bearer). Model ids are full Clarifai model URLs (https://clarifai.com/<user>/<app>/models/<model>), so no models_path. docs.clarifai.com and api.clarifai.com did not resolve from the research network: values come from search results of the official docs and were not re-fetched; verify before relying on them."
+    }
+  },
+  "claude-on-aws": {
+    "kind": "chat",
+    "key_url": "https://docs.aws.amazon.com/claude-platform/latest/userguide/authentication.html",
+    "key_env": [
+      "ANTHROPIC_AWS_API_KEY"
+    ],
+    "aliases": [
+      "claude-platform-on-aws",
+      "anthropic-aws"
+    ],
+    "vendor_ids": [
+      "anthropic"
+    ]
+  },
+  "cloudflare": {
+    "kind": "chat",
+    "key_url": "https://dash.cloudflare.com/profile/api-tokens",
+    "key_env": [
+      "CLOUDFLARE_API_KEY"
+    ],
+    "aliases": [
+      "workers-ai",
+      "cloudflare-workers-ai"
+    ],
+    "vendor_ids": []
+  },
+  "cohere": {
+    "kind": "chat",
+    "key_url": "https://dashboard.cohere.com/api-keys",
+    "key_env": [
+      "COHERE_API_KEY",
+      "CO_API_KEY"
+    ],
+    "aliases": [],
+    "vendor_ids": [
+      "cohere"
+    ],
+    "direct": {
+      "base_url": "https://api.cohere.ai/compatibility/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "dialect": "open_ai_effort",
+      "docs_url": "https://docs.cohere.com/docs/compatibility-api",
+      "notes": "OpenAI Compatibility API. reasoning_effort accepts only none and high (thinking off/on). No model list is documented on the compatibility API (the native GET https://api.cohere.com/v1/models is a different base), so models_path is omitted."
+    }
+  },
+  "confidential-ai": {
+    "kind": "chat",
+    "key_url": "https://confidential.ai/request-access",
+    "key_env": [
+      "CONFIDENTIAL_API_KEY"
+    ],
+    "aliases": [
+      "confidential"
+    ],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.confidential.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "dialect": "none",
+      "docs_url": "https://confidential.ai/docs/inference-api/get-started",
+      "notes": "Keys are issued on request (email or the request-access form), not self-serve. The docs name /v1/provider/models as the public catalog; GET /v1/models also answers anonymously in the OpenAI list shape. CC_API_KEY (cc_...) is a different, cloud-management key.",
+      "models_path": "/models"
+    }
+  },
+  "coreweave": {
+    "kind": "chat",
+    "key_url": "https://forge.coreweave.com/settings",
+    "key_env": [
+      "WANDB_API_KEY"
+    ],
+    "aliases": [
+      "wandb"
+    ],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.inference.wandb.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "dialect": "open_ai_effort",
+      "docs_url": "https://docs.coreweave.com/products/inference/serverless/api-reference.md",
+      "notes": "Serverless Inference (Weights & Biases / Forge). Optional team/project usage attribution via the OpenAI-Project header (not sent). Levels beyond low|medium|high depend on the model.",
+      "models_path": "/models"
+    }
+  },
+  "cosine": {
+    "kind": "chat",
+    "key_env": [],
+    "aliases": [],
+    "vendor_ids": []
+  },
+  "crucible": {
+    "kind": "media",
+    "key_env": [],
+    "aliases": [],
+    "vendor_ids": []
+  },
+  "crusoe": {
+    "kind": "chat",
+    "key_url": "https://console.crusoecloud.com/security/inference-api-keys",
+    "key_env": [
+      "CRUSOE_API_KEY"
+    ],
+    "aliases": [
+      "crusoe-cloud"
+    ],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.inference.crusoecloud.com/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "dialect": "none",
+      "docs_url": "https://docs.crusoe.ai/quickstart/getting-started-with-serverless-inference.md",
+      "notes": "Serverless Inference (Intelligence Foundry). The Intelligence API key is separate from Crusoe Cloud access keys. The models path is the OpenAI standard (anonymous GET answers 401); the quickstart does not show it.",
+      "models_path": "/models"
+    }
+  },
+  "darkbloom": {
+    "kind": "chat",
+    "key_url": "https://console.darkbloom.dev",
+    "key_env": [
+      "DARKBLOOM_API_KEY"
+    ],
+    "aliases": [],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.darkbloom.dev/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "dialect": "none",
+      "docs_url": "https://docs.darkbloom.dev/quickstart-consumer.md",
+      "notes": "Keys start with sk-db- and travel only as Authorization: Bearer (x-api-key is ignored). Create them under /api-console. Think tags are stripped from responses by default.",
+      "models_path": "/models"
+    }
+  },
+  "databricks": {
+    "kind": "chat",
+    "key_url": "https://docs.databricks.com/aws/en/dev-tools/auth/pat",
+    "key_env": [
+      "DATABRICKS_TOKEN"
+    ],
+    "aliases": [],
+    "vendor_ids": []
+  },
+  "decart": {
+    "kind": "media",
+    "key_url": "https://platform.decart.ai",
+    "key_env": [
+      "DECART_API_KEY"
+    ],
+    "aliases": [],
+    "vendor_ids": []
+  }
+}
