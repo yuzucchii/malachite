@@ -248,9 +248,10 @@ impl RenderOnce for CapBadge {
                 .font_weight(FontWeight::MEDIUM)
                 .whitespace_nowrap()
                 .child(glyph_el(glyph, px(12.)).text_color(color))
-                .child(div().text_color(if unavailable { c.text_faint } else { c.text }).child(self.name()))
+                // Faint is for the look; the words stay readable (muted text keeps 4.5:1 on light surfaces).
+                .child(div().text_color(if unavailable { c.text_muted } else { c.text }).child(self.name()))
                 .child(div().text_color(c.text_faint).child("·"))
-                .child(div().text_color(color).font_weight(FontWeight::SEMIBOLD).child(self.state.word()))
+                .child(div().text_color(if unavailable { c.text_muted } else { color }).font_weight(FontWeight::SEMIBOLD).child(self.state.word()))
         };
         base.aria_description(detail.clone())
             .debug_selector(move || selector)
@@ -272,10 +273,12 @@ fn glyph_el(glyph: &'static str, size: Pixels) -> Div {
     div().flex_none().font_family(icons::FONT).text_size(size).line_height(size).child(glyph)
 }
 
-/// The icon-only square (compact badge and legend sample). Unavailable is struck through as well as dashed.
+/// The icon-only square (compact badge and legend sample). Unavailable is struck through as well as dashed; the
+/// stroke is darker than the faint glyph so the "no" reads first.
 fn square(d: Stateful<Div>, state: CapState, glyph: &'static str, side: Pixels, cx: &App) -> Stateful<Div> {
     let t = cx.theme();
     let color = state.color(cx);
+    let strike = t.colors.text_muted;
     let side_f = f32::from(side).max(8.);
     let radius = px(f32::from(t.metrics.radius_sm).min(side_f * 0.3));
     look(d, state, color, radius)
@@ -294,7 +297,7 @@ fn square(d: Stateful<Div>, state: CapState, glyph: &'static str, side: Pixels, 
                         path.move_to(point(b.origin.x + px(inset), b.origin.y + px(inset)));
                         path.line_to(point(b.origin.x + b.size.width - px(inset), b.origin.y + b.size.height - px(inset)));
                         if let Ok(path) = path.build() {
-                            window.paint_path(path, color);
+                            window.paint_path(path, strike);
                         }
                     },
                 )
