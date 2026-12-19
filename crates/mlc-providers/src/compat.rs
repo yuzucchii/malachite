@@ -126,7 +126,7 @@ impl OpenAiCompatChat {
         let status = resp.status();
         let text = resp.text().await.map_err(|e| LlmError::Transport(e.to_string()))?;
         if !status.is_success() {
-            return Err(errors::from_http(status.as_u16(), None, &text));
+            return Err(errors::from_http(status.as_u16(), None, &crate::hosted::scrub(&text, &cred.token)));
         }
         let v: Value = serde_json::from_str(&text).map_err(|e| LlmError::Protocol(e.to_string()))?;
         let mut out: Vec<ModelInfo> = v
@@ -396,7 +396,8 @@ impl ChatBackend for OpenAiCompatChat {
         let status = resp.status();
         if !status.is_success() {
             let retry = resp.headers().get("retry-after").and_then(|h| h.to_str().ok()).map(str::to_string);
-            let text = resp.text().await.unwrap_or_default();
+            // Some providers echo the key they rejected; the error ends up in the room and its history.
+            let text = crate::hosted::scrub(&resp.text().await.unwrap_or_default(), &cred.token);
             return Err(errors::from_http(status.as_u16(), retry.as_deref(), &text));
         }
         Ok(event_stream(resp.bytes_stream(), ChatCompletionsMapper::new(), self.idle_timeout))
@@ -467,6 +468,59 @@ mod tests {
         assert_eq!(sent(&custom(false), "llama", Some("high")), None);
         assert_eq!(sent(&custom(true), "llama", Some("high")).as_deref(), Some("high"));
         assert_eq!(sent(&custom(true), "llama", None), None);
+    }
+
+    /// A local server that answers every request with 400 and, in the body, the `Authorization` header it got.
+    async fn echoing_server() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    // The head, then as much body as it announces (answering early could reset the connection).
+                    let (head, want) = loop {
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                            let len = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap_or(0))).unwrap_or(0);
+                            break (head, end + 4 + len);
+                        }
+                    };
+                    while buf.len() < want {
+                        match sock.read(&mut chunk).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let auth = head.lines().find(|l| l.to_ascii_lowercase().starts_with("authorization:")).map(|l| l["authorization:".len()..].trim()).unwrap_or("");
+                    let body = json!({"error": {"message": format!("Invalid key: {auth}")}}).to_string();
+                    let reply = format!("HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    #[tokio::test]
+    async fn an_error_body_that_echoes_the_key_never_carries_it_on() {
+        const KEY: &str = "sk-custom-echoed-secret-0123456789";
+        let provider = ProviderId::Custom("local".into());
+        let auth = AuthManager::with_options(vec![ProviderAuthConfig::api_key_only(provider.clone(), None)], Arc::new(MemoryTokenStore::new()), reqwest::Client::new(), 120_000);
+        auth.set_api_key(&provider, KEY).expect("store key");
+        let chat = OpenAiCompatChat::new(provider, echoing_server().await, auth);
+        let err = chat.stream(req("m", None)).await.err().expect("an error");
+        let text = format!("{err} {err:?}");
+        assert!(!text.contains(KEY) && text.contains("Bearer ***"), "chat: {text}");
+        let err = chat.fetch_model_list().await.expect_err("an error");
+        let text = format!("{err} {err:?}");
+        assert!(!text.contains(KEY) && text.contains("Bearer ***"), "models: {text}");
     }
 
     #[test]

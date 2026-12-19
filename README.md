@@ -88,7 +88,7 @@ Useful environment variables:
 | `MLC_UI_MOCK=1`       | `malachite` uses in-memory mock data (same as `--mock`).        |
 | `MLC_TOKEN_STORE=keychain` | Keep OAuth tokens in the macOS Keychain instead of files. |
 | `XAI_API_KEY`         | Fallback API key for xAI (other providers: see below).         |
-| `MLC_SHELL_HOME`      | Read provider keys from this directory's shell files (`MLC_HOME` runs do not read your real ones). |
+| `MLC_SHELL_HOME`      | Read provider keys from this directory's shell files (a run whose `MLC_HOME` is not the default data dir does not read your real ones). |
 | `RUST_LOG`            | Log filter for `mlcd` and `malachite`.                         |
 
 ## Updating
@@ -145,6 +145,7 @@ Verifying a release yourself:
 
 Not built yet: updating `subzero` itself (a release carries one; `mlc subzero install` re-points the LaunchAgent,
 which is a step you take), merging a new default UI into a customised Rust UI, and GPG verification inside the app.
+
 ## Providers and keys
 
 **Two ways to reach a model.** *OpenRouter* is a gateway: one key reaches every model it lists (about 480 models,

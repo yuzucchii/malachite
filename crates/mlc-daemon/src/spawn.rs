@@ -39,6 +39,8 @@ const MAX_NAME_CHARS: usize = 32;
 const MAX_MEMORY_IDS: usize = 16;
 /// Model ids shown when a name is not on the provider's list.
 const SAMPLE_MODELS: usize = 8;
+/// How often a summary that arrived while mlcd was quiesced looks for `Resume` (a quiesce lasts minutes).
+const QUIESCED_POLL: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Limits are checked and the child is recorded as one step: two spawns at once cannot both pass the same count.
 static SPAWN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -539,10 +541,19 @@ async fn relay(core: Arc<Core>, child: AgentInfo, parent: AgentId, summary: Stri
     let text = format!("{} your helper {} finished: {summary}", at_name(&parent.spec.name), at_name(&child.spec.name));
     let msg = crate::agents::text_message(parent.category, parent.room, Author::Agent(child.id), &text);
     core.publish(Event::MessageCreated(msg.clone()));
+    // While quiesced for an update no turn may start. Like an agent's hand-off (`quiesce::hold_forward`), the summary
+    // is shown now and the parent is woken at `Resume`; a restart ends the wait with the process.
+    while crate::quiesce::is_quiesced(&core) {
+        if core.is_shutting_down() {
+            return;
+        }
+        tokio::time::sleep(QUIESCED_POLL).await;
+    }
     // The same guard as agent-to-agent forwards: a child that finishes in a loop cannot wake its parent in one.
-    if crate::quiesce::is_quiesced(&core) || !core.may_forward(child.id, parent.id) {
+    if !core.may_forward(child.id, parent.id) {
         return;
     }
+    let Ok(parent) = core.agent_info(parent.id) else { return };
     let state = core.effective_state(&parent);
     if core.can_take(&parent, &state) {
         core.deliver_existing(&parent, &msg);
@@ -783,6 +794,28 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         let relays = f.history(parent.room).iter().filter(|m| m.author == Author::Agent(kid_info.id) && m.text().contains("your helper")).count();
         assert_eq!(relays, 1);
+        f.daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_summary_posted_while_quiesced_wakes_the_parent_at_resume() {
+        let f = fixture().await;
+        let parent = f.agent("boss").await;
+        let kid = spawn_child(&f.core, &ctx(&parent), ask("Count the files.")).await.unwrap();
+        let kid_info = f.core.agent_info(kid.agent).unwrap();
+        f.until("the child's first turn", |f| said_by(f, kid_info.room, kid_info.id)).await;
+        let parent_answered = |f: &Fixture| f.history(parent.room).iter().any(|m| m.author == Author::Agent(parent.id) && m.text().contains("Counted 7 files"));
+
+        // An update quiesces mlcd while the child finishes: the summary is shown, the parent is not woken yet.
+        assert!(matches!(f.daemon.request(Request::Quiesce { deadline_ms: 0 }).await.unwrap(), Response::Quiesced { .. }));
+        f.core.post_agent_message(&ctx(&kid_info), kid_info.room, &format!("{FINISH_PREFIX}Counted 7 files."));
+        f.until("the summary in the parent's room", |f| f.history(parent.room).iter().any(|m| m.author == Author::Agent(kid_info.id))).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!parent_answered(&f), "no turn starts while quiesced");
+
+        // The activation was refused or rolled back: like a held hand-off, the parent is woken now.
+        f.daemon.request(Request::Resume).await.unwrap();
+        f.until("the parent's turn on the summary after Resume", parent_answered).await;
         f.daemon.shutdown().await;
     }
 

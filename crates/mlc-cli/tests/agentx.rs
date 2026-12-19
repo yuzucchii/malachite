@@ -1,7 +1,7 @@
 //! `mlc agent set|fire|rehire|summarize` and `mlc models --detail` against a fake mlcd on a temp socket.
 
 use mlc_protocol::reasoning::{FastCaps, FastKind, ModelPrice, ReasoningCaps};
-use mlc_protocol::tuning::{AgentTuning, CompactTuning, GuardrailPreset, Speed};
+use mlc_protocol::tuning::{AgentTuning, CompactTuning, GuardrailPreset, Speed, StoredSummary};
 use mlc_protocol::wire::{read_frame, write_frame};
 use mlc_protocol::*;
 use std::path::{Path, PathBuf};
@@ -13,6 +13,8 @@ struct World {
     agent: Mutex<AgentInfo>,
     patches: Mutex<Vec<AgentPatch>>,
     fired: Mutex<Vec<(AgentId, Option<String>)>>,
+    /// The agent's summary setting; `SummarizeAgent` writes one a moment later, like the agent's next turn does.
+    summary: Mutex<Option<serde_json::Value>>,
 }
 
 fn model(id: &str, caps: ModelCaps) -> ModelInfo {
@@ -33,7 +35,9 @@ fn models() -> Vec<ModelInfo> {
         fast: Some(FastCaps { kind: FastKind::ServiceTier, note: None }),
         ..Default::default()
     };
-    vec![model("always-thinks", always), model("switchy", switchy), model("plain", ModelCaps::default())]
+    // Always thinks and has no levels to pick from (24 OpenRouter models are like this).
+    let always_on = ModelCaps { reasoning: ReasoningCaps::from_levels(true, true, None, &[], None, false), ..Default::default() };
+    vec![model("always-thinks", always), model("switchy", switchy), model("plain", ModelCaps::default()), model("always-on", always_on)]
 }
 
 fn agent() -> AgentInfo {
@@ -86,6 +90,18 @@ async fn serve(stream: UnixStream, w: Arc<World>) {
                 w.fired.lock().unwrap().push((agent, reason));
                 Ok(Response::Ok)
             }
+            Request::GetSetting { key } if key.ends_with(".summary") => Ok(Response::Setting(w.summary.lock().unwrap().clone())),
+            Request::SummarizeAgent { .. } => {
+                // The daemon only sets a flag and starts a turn: the summary is stored after the answer, then the turn ends.
+                let w2 = w.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    let s = StoredSummary { upto: None, text: "- the user asked for a parser".into(), tokens: 9, replaced_tokens: 7000, created_ms: now_ms(), generation: 1 };
+                    *w2.summary.lock().unwrap() = Some(serde_json::to_value(s).unwrap());
+                    w2.agent.lock().unwrap().meta.stats.turns += 1;
+                });
+                Ok(Response::Ok)
+            }
             _ => Err(RpcError::bad_request("not in the fake")),
         };
         let out = ServerFrame::Response { id: frame.id, result: r };
@@ -122,7 +138,7 @@ fn start(sock: &Path) -> Arc<World> {
         start_sz(dir);
     }
     let listener = UnixListener::bind(sock).unwrap();
-    let w = Arc::new(World { agent: Mutex::new(agent()), patches: Mutex::new(vec![]), fired: Mutex::new(vec![]) });
+    let w = Arc::new(World { agent: Mutex::new(agent()), patches: Mutex::new(vec![]), fired: Mutex::new(vec![]), summary: Mutex::new(None) });
     let w2 = w.clone();
     tokio::spawn(async move {
         while let Ok((s, _)) = listener.accept().await {
@@ -242,4 +258,26 @@ async fn fire_sends_the_reason_and_models_detail_shows_what_each_model_can_do() 
     let o = mlc(dir.path(), &["--json", "models", "--search", "plain"]).await;
     let v: Vec<ModelInfo> = serde_json::from_str(&o.stdout).unwrap();
     assert_eq!(v.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_model_that_always_thinks_without_levels_is_not_offered_as_a_switch() {
+    let dir = tempfile::tempdir().unwrap();
+    let _w = start(&dir.path().join("mlcd.sock"));
+    let o = mlc(dir.path(), &["models", "--detail", "--search", "always-on"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let row = o.stdout.lines().find(|l| l.contains("always-on")).unwrap_or_else(|| panic!("{}", o.stdout));
+    let cells: Vec<&str> = row.split("  ").map(str::trim).filter(|c| !c.is_empty()).collect();
+    assert!(cells.contains(&"on") && cells.contains(&"mandatory"), "{row}");
+    assert!(!row.contains("on/off"), "it cannot be switched off: {row}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn summarize_waits_for_the_turn_that_writes_the_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let _w = start(&dir.path().join("mlcd.sock"));
+    let o = mlc(dir.path(), &["agent", "summarize", "@coder"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("the user asked for a parser") && o.stdout.contains("summary 1"), "{}", o.stdout);
+    assert!(!o.stdout.contains("nothing to summarize"), "{}", o.stdout);
 }

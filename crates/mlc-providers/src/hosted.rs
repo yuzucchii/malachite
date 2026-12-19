@@ -157,7 +157,7 @@ impl ChatBackend for HostedChat {
 fn join_url(base: &str, path: &str) -> String { format!("{}/{}", base.trim_end_matches('/'), path.trim_start_matches('/')) }
 
 /// Removes a secret from text that may be shown or logged (a provider can echo the key it rejected).
-fn scrub(text: &str, secret: &str) -> String {
+pub(crate) fn scrub(text: &str, secret: &str) -> String {
     if secret.len() < 4 {
         return text.to_string();
     }

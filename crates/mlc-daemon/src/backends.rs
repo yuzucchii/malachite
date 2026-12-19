@@ -194,7 +194,14 @@ pub(crate) fn auth_status(core: &Core) -> Vec<AuthStatus> {
         .collect();
     extra.sort_by_key(|p| p.to_string());
     for p in extra {
-        out.push(AuthStatus { provider: p, state: AuthState::External { detail: "Built-in backend: no sign-in needed.".into() } });
+        // The gateway and the catalog providers run on a key: say whether there is one (a stored slot, the environment, a
+        // shell file), never "no sign-in needed". OpenRouter's backend always exists, its key config only after a key
+        // request of this daemon's lifetime, so without this a fresh or restarted daemon called it ready to use.
+        let state = match &p {
+            ProviderId::OpenRouter | ProviderId::Hosted(_) => core.auth.status_of(&p).state,
+            _ => AuthState::External { detail: "Built-in backend: no sign-in needed.".into() },
+        };
+        out.push(AuthStatus { provider: p, state });
     }
     out
 }

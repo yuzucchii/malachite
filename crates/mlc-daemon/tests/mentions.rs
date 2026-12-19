@@ -408,6 +408,16 @@ async fn mentions_reach_each_named_agent_once() {
     let notice = wait_for(&mut events, "offline notice", |e| matches!(e, Event::MessageCreated(m) if m.author == Author::System && m.room == g)).await;
     let Event::MessageCreated(m) = notice else { unreachable!() };
     assert!(m.text().contains("bob is offline and did not get this message"), "{}", m.text());
+
+    // A fired agent cannot be brought online (`/agent on` is refused): the notice says how to take it back.
+    c.call(Request::FireAgent { agent: bob.id, reason: None }).await.unwrap();
+    c.call(Request::SendMessage { room: g, text: "@bob ping again".into() }).await.unwrap();
+    let notice = wait_for(&mut events, "let-go notice", |e| {
+        matches!(e, Event::MessageCreated(m) if m.author == Author::System && m.room == g && m.text().contains("did not get this message") && !m.text().contains("offline"))
+    })
+    .await;
+    let Event::MessageCreated(m) = notice else { unreachable!() };
+    assert!(m.text().contains("bob was let go") && m.text().contains("mlc agent rehire @bob"), "{}", m.text());
     daemon.shutdown().await;
 }
 

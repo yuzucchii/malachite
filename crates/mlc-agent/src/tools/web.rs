@@ -212,9 +212,18 @@ fn check_https_url(raw: &str) -> Result<String, String> {
 
 fn envelope(source: WebSource, inner: &str) -> String {
     let src = match source { WebSource::Brave => "brave", WebSource::Firecrawl => "firecrawl", WebSource::Plain => "plain" };
-    let mut body = escape_tag(inner);
+    let mut body = escape_tag(&visible(inner));
     if !body.ends_with('\n') { body.push('\n'); }
     format!("{WARNING}\n<{TAG} source=\"{src}\">\n{body}</{TAG}>")
+}
+
+/// Invisible format characters (zero-width, bidi controls, soft hyphen, BOM) dropped and other Unicode spaces made
+/// plain spaces, so that `<`, a zero-width space, `/untrusted_web_content>` is a tag [`escape_tag`] recognizes.
+fn visible(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(c, '\u{00AD}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}' | '\u{FEFF}'))
+        .map(|c| if c.is_whitespace() && !matches!(c, ' ' | '\n' | '\t' | '\r') { ' ' } else { c })
+        .collect()
 }
 
 /// Make `<untrusted_web_content` and `</untrusted_web_content` (any case, spaces allowed after `<` and `/`) harmless
