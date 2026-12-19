@@ -36,7 +36,8 @@ fn shell(s: Shell, body: AnyElement, footer: Option<AnyElement>, cx: &App) -> An
     let t = cx.theme();
     let c = &t.colors;
     // A waiting card is bounded: its body scrolls and the answer buttons stay in view.
-    let bound = s.pending && BOUND_CARDS.load(std::sync::atomic::Ordering::Relaxed);
+    // The cards column is the only scroller (the pane can be shorter than the window, so a card cap derived from the window cut cards off).
+    let bound = false;
     content_row(
         div()
             .id(eid("decision-card", s.id, 0))
@@ -227,10 +228,8 @@ impl ChatWidget {
             .max_w(column_width)
             .min_h_0()
             .max_h(gpui::relative(0.40))
-            .when(cards.len() > 1, |d| d.overflow_y_scroll())
-            .when(cards.len() <= 1, |d| d.overflow_hidden())
+            .overflow_y_scroll()
             .pt(px(4.));
-        BOUND_CARDS.store(cards.len() <= 1, std::sync::atomic::Ordering::Relaxed);
         for d in &cards {
             let rev = self.store.read(cx).decision_revision(d.id);
             self.cards.seen.insert(d.id, rev);
