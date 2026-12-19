@@ -126,6 +126,16 @@ pub const CODE: &str = "\u{e914}"; // file-code (alt: code e1bc)
 pub const PROGRAM: &str = "\u{e5da}"; // app-window (alt: binary ee60)
 pub const DOWNLOAD: &str = "\u{e20c}"; // download-simple (alt: download e20a)
 
+// Capabilities per model (docs/specs/capabilities.md §2; `mlc_ui_kit::cap_glyph` maps the slugs). The test
+// `commented_names_match_the_font` reads each name from the font's own ligature table.
+pub const EAR: &str = "\u{e70c}"; // ear: hears audio
+pub const PAINT_BRUSH: &str = "\u{e6f0}"; // paint-brush: makes images
+pub const SPEAKER: &str = "\u{e44a}"; // speaker-high: makes audio
+pub const BRACES: &str = "\u{e860}"; // brackets-curly: structured output (the same glyph as SYMBOL)
+pub const LINK: &str = "\u{e2e2}"; // link: reads web pages
+pub const BROWSER: &str = "\u{e0f4}"; // browser: the sandbox browser
+pub const CAPABILITY: &str = "\u{e596}"; // puzzle-piece: a capability this build does not know
+
 /// The icons a text channel can show instead of [`HASH`], as `(name, glyph)` in the picker's order.
 /// The names are those of `mlc_protocol::appearance::CHANNEL_ICONS` (a test in `mlc-ui-nav` holds the
 /// two lists together); the glyphs are Phosphor Regular 2.1.2 code points, named after Phosphor's own
@@ -239,6 +249,133 @@ mod tests {
             assert!(chars.next().is_none(), "{name} is more than one char");
             assert!(('\u{e000}'..='\u{f8ff}').contains(&ch), "{name} = {:x} is outside the PUA", ch as u32);
             assert_ne!(glyph, super::HASH, "{name} would look like the default");
+        }
+    }
+
+    /// The embedded font (made by IcoMoon) names its icons in a GSUB ligature table: typing `browser` gives the
+    /// browser glyph. That table is Phosphor's own name → glyph mapping for exactly the bundled version, so the
+    /// channel icons and every constant whose comment starts with a Phosphor name are checked against it.
+    #[test]
+    fn commented_names_match_the_font() {
+        let font = Font(crate::assets::PHOSPHOR);
+        let cmap = font.cmap();
+        let names = font.ligatures(&cmap);
+        assert!(names.len() > 1000, "read only {} icon names from the font", names.len());
+        let glyph_of = |s: &str| cmap.get(&(s.chars().next().unwrap() as u32)).copied();
+        for (name, glyph) in super::CHANNEL_ICONS {
+            assert_eq!(names.get(name).copied(), glyph_of(glyph), "channel icon {name} is not Phosphor's {name}");
+        }
+        let mut checked = Vec::new();
+        for (constant, glyph) in super::all() {
+            let line = include_str!("icons.rs").lines().find(|l| l.starts_with(&format!("pub const {constant}: "))).unwrap();
+            let Some((_, comment)) = line.split_once("\"; // ") else { continue };
+            let word = comment.split([' ', ':', '(']).next().unwrap_or_default();
+            let Some(&want) = names.get(word) else { continue };
+            assert_eq!(glyph_of(&glyph), Some(want), "icons::{constant} says it is Phosphor's {word}, but it is another glyph");
+            checked.push(constant);
+        }
+        for constant in ["EAR", "PAINT_BRUSH", "SPEAKER", "BRACES", "LINK", "BROWSER", "CAPABILITY", "WEB", "IMAGE"] {
+            assert!(checked.iter().any(|c| c == constant), "icons::{constant} has no Phosphor name in its comment");
+        }
+    }
+
+    /// Just enough of the TrueType format to read `cmap` (formats 4 and 12) and GSUB ligatures (lookup types 4 and 7).
+    struct Font(&'static [u8]);
+
+    impl Font {
+        fn u16(&self, at: usize) -> usize { u16::from_be_bytes([self.0[at], self.0[at + 1]]) as usize }
+        fn u32(&self, at: usize) -> usize { u32::from_be_bytes(self.0[at..at + 4].try_into().unwrap()) as usize }
+        fn table(&self, tag: &[u8; 4]) -> usize {
+            (0..self.u16(4)).map(|i| 12 + 16 * i).find(|&r| &self.0[r..r + 4] == tag).map(|r| self.u32(r + 8)).expect("table")
+        }
+        /// Code point → glyph id.
+        fn cmap(&self) -> std::collections::HashMap<u32, usize> {
+            let base = self.table(b"cmap");
+            let mut out = std::collections::HashMap::new();
+            for i in 0..self.u16(base + 2) {
+                let sub = base + self.u32(base + 8 + 8 * i);
+                match self.u16(sub) {
+                    4 => {
+                        let segs = self.u16(sub + 6) / 2;
+                        let (ends, starts) = (sub + 14, sub + 16 + 2 * segs);
+                        let (deltas, ranges) = (starts + 2 * segs, starts + 4 * segs);
+                        for s in 0..segs {
+                            let (end, start, delta, range) =
+                                (self.u16(ends + 2 * s), self.u16(starts + 2 * s), self.u16(deltas + 2 * s), self.u16(ranges + 2 * s));
+                            for c in start..=end.min(0xfffe) {
+                                let g = if range == 0 {
+                                    (c + delta) & 0xffff
+                                } else {
+                                    match self.u16(ranges + 2 * s + range + 2 * (c - start)) {
+                                        0 => 0,
+                                        g => (g + delta) & 0xffff,
+                                    }
+                                };
+                                if g != 0 {
+                                    out.entry(c as u32).or_insert(g);
+                                }
+                            }
+                        }
+                    }
+                    12 => {
+                        for k in 0..self.u32(sub + 12) {
+                            let group = sub + 16 + 12 * k;
+                            let (first, last, glyph) = (self.u32(group), self.u32(group + 4), self.u32(group + 8));
+                            for c in first..=last {
+                                out.entry(c as u32).or_insert(glyph + c - first);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out
+        }
+        fn coverage(&self, at: usize) -> Vec<usize> {
+            let n = self.u16(at + 2);
+            if self.u16(at) == 1 {
+                return (0..n).map(|i| self.u16(at + 4 + 2 * i)).collect();
+            }
+            let mut out = Vec::new();
+            for r in (0..n).map(|i| at + 4 + 6 * i) {
+                let (start, end, index) = (self.u16(r), self.u16(r + 2), self.u16(r + 4));
+                out.resize(out.len().max(index + end - start + 1), 0);
+                for g in start..=end {
+                    out[index + g - start] = g;
+                }
+            }
+            out
+        }
+        /// Ligature name (the ASCII letters it replaces) → glyph id.
+        fn ligatures(&self, cmap: &std::collections::HashMap<u32, usize>) -> std::collections::HashMap<String, usize> {
+            let letter: std::collections::HashMap<usize, char> =
+                cmap.iter().filter(|(c, _)| **c < 0x80).map(|(c, g)| (*g, char::from_u32(*c).unwrap())).collect();
+            let gsub = self.table(b"GSUB");
+            let lookups = gsub + self.u16(gsub + 8);
+            let mut out = std::collections::HashMap::new();
+            for l in (0..self.u16(lookups)).map(|i| lookups + self.u16(lookups + 2 + 2 * i)) {
+                for sub in (0..self.u16(l + 4)).map(|i| l + self.u16(l + 6 + 2 * i)) {
+                    let (kind, sub) = match self.u16(l) {
+                        7 => (self.u16(sub + 2), sub + self.u32(sub + 4)),
+                        kind => (kind, sub),
+                    };
+                    if kind != 4 {
+                        continue;
+                    }
+                    let firsts = self.coverage(sub + self.u16(sub + 2));
+                    for (k, first) in firsts.iter().enumerate().take(self.u16(sub + 4)) {
+                        let set = sub + self.u16(sub + 6 + 2 * k);
+                        for lig in (0..self.u16(set)).map(|m| set + self.u16(set + 2 + 2 * m)) {
+                            let rest = (1..self.u16(lig + 2)).map(|j| self.u16(lig + 2 + 2 * j));
+                            let name: Option<String> = std::iter::once(*first).chain(rest).map(|g| letter.get(&g).copied()).collect();
+                            if let Some(name) = name {
+                                out.insert(name, self.u16(lig));
+                            }
+                        }
+                    }
+                }
+            }
+            out
         }
     }
 

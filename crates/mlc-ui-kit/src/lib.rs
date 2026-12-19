@@ -8,6 +8,8 @@
 //! * Buttons: [`Button`], [`IconButton`].
 //! * Display: [`Chip`], [`Badge`], [`Avatar`], [`StatusDot`], [`Kbd`], [`Divider`],
 //!   [`Spinner`], [`HighlightedLabel`], [`SectionHeader`], [`Label`].
+//! * Capabilities: [`CapBadge`] (one capability: Native, provided by Malachite or Unavailable), [`CapLegend`],
+//!   [`cap_glyph`] / [`cap_label`] keyed by the capability's slug.
 //! * Structure: [`Collapsible`], [`Tabs`], [`CodeBlock`] (with [`highlight`]ing, also in
 //!   line-number mode), [`CopyButton`], [`Modal`], [`Menu`], [`Tooltip`], [`Field`],
 //!   [`Checkbox`], [`Switch`], [`ListRow`], [`Select`], [`ListScrollbar`].
@@ -23,6 +25,7 @@
 
 pub mod buffer;
 pub mod button;
+pub mod cap_badge; pub use cap_badge::{CAP_SLUGS, CapBadge, CapLegend, CapState, cap_glyph, cap_label, cap_selector};
 pub mod code_block;
 pub mod collapsible;
 pub mod copy_button;
