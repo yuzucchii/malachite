@@ -163,6 +163,12 @@ impl ChatWidget {
         self.attachments.lightbox.as_ref().map(|l| (l.index, l.items.len(), l.zoom))
     }
 
+    /// Pixel size of the full-size decode of the current image, once it is there.
+    pub fn lightbox_full_size(&self) -> Option<(u32, u32)> {
+        let lb = self.attachments.lightbox.as_ref()?;
+        lb.full.as_ref().filter(|(id, _, _)| *id == lb.current().id).map(|(_, _, d)| *d)
+    }
+
     /// Step to the previous (-1) or next (+1) image of the room.
     pub fn lightbox_step(&mut self, delta: isize, cx: &mut Context<Self>) {
         let Some(lb) = self.attachments.lightbox.as_mut() else { return };

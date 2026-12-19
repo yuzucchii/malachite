@@ -80,6 +80,9 @@ const POSTER_LIMITS: ImageDecodeLimits = ImageDecodeLimits { max_image_bytes: 32
 /// Height of an expanded text attachment before it scrolls.
 const TEXT_EXPANDED_MAX_H: f32 = 560.;
 
+/// A thumbnail drawn this recently is never dropped for the budget.
+const EVICT_GRACE: Duration = Duration::from_secs(5);
+
 /// "Copy" of an image reads at most this much.
 const MAX_COPY_IMAGE_BYTES: u64 = 32 << 20;
 
@@ -175,11 +178,16 @@ pub(super) struct AttachmentUi {
     notes: HashMap<AttachmentId, ActionNote>,
     /// Bytes of the decoded thumbnails in `files`.
     thumb_bytes: usize,
-    /// When each file was last drawn (a counter), for dropping the least recently drawn thumbnails.
-    seen: HashMap<AttachmentId, u64>,
+    /// When each file was last drawn (a counter and the time), for dropping the least recently drawn thumbnails.
+    seen: HashMap<AttachmentId, (u64, Instant)>,
     tick: u64,
     pub(super) play: Option<Playing>,
     play_token: u64,
+    /// Thumbnail byte budget (0 = [`media::THUMB_BUDGET`]); tests lower it.
+    budget: usize,
+    /// Thumbnails drawn within this long are never dropped (what is on screen stays; otherwise a room with more
+    /// visible images than the budget would reload them forever). `None` = [`EVICT_GRACE`].
+    grace: Option<Duration>,
     pub(super) lightbox: Option<Lightbox>,
 }
 
@@ -210,18 +218,22 @@ impl AttachmentUi {
 
     /// Drop the thumbnails drawn least recently until the rest fit the budget. `keep` is never dropped.
     fn evict(&mut self, keep: &AttachmentId, cx: &mut App) {
-        if self.thumb_bytes <= media::THUMB_BUDGET {
+        let budget = if self.budget > 0 { self.budget } else { media::THUMB_BUDGET };
+        if self.thumb_bytes <= budget {
             return;
         }
+        let grace = self.grace.unwrap_or(EVICT_GRACE);
+        let now = Instant::now();
         let mut ids: Vec<(u64, AttachmentId)> = self
             .files
             .iter()
             .filter(|(id, st)| *id != keep && matches!(st, FileState::Ready { image: Some(_), .. }))
-            .map(|(id, _)| (self.seen.get(id).copied().unwrap_or(0), id.clone()))
+            .filter(|(id, _)| self.seen.get(*id).is_none_or(|(_, at)| now.duration_since(*at) >= grace))
+            .map(|(id, _)| (self.seen.get(id).map_or(0, |(n, _)| *n), id.clone()))
             .collect();
         ids.sort();
         for (_, id) in ids {
-            if self.thumb_bytes <= media::THUMB_BUDGET {
+            if self.thumb_bytes <= budget {
                 break;
             }
             if let Some(FileState::Ready { image: Some(image), .. }) = self.files.remove(&id) {
@@ -297,6 +309,12 @@ impl ChatWidget {
     /// The note under an attachment row (the last Open, Reveal or Copy).
     pub fn attachment_note(&self, id: &AttachmentId) -> Option<&ActionNote> { self.attachments.notes.get(id) }
 
+    /// Lower (or with 0 restore) the byte budget of decoded thumbnails, and how long a drawn one is safe.
+    pub fn set_thumbnail_budget(&mut self, bytes: usize, grace: Option<Duration>) {
+        self.attachments.budget = bytes;
+        self.attachments.grace = grace;
+    }
+
     /// The audio this widget is playing.
     pub fn playing_attachment(&self) -> Option<&AttachmentId> { self.attachments.play.as_ref().map(|p| &p.id) }
 
@@ -332,7 +350,7 @@ impl ChatWidget {
         let class = view::media_class(a);
         self.attachments.tick += 1;
         let tick = self.attachments.tick;
-        self.attachments.seen.insert(a.id.clone(), tick);
+        self.attachments.seen.insert(a.id.clone(), (tick, Instant::now()));
         if view::wants_meta(class, &a.name) {
             self.ensure_meta(a, class, cx);
         }
@@ -981,7 +999,7 @@ impl ChatWidget {
     fn render_rich(
         &self,
         a: &Attachment,
-        class: MediaClass,
+        _class: MediaClass,
         body: RichBody,
         preview: Arc<TextPreview>,
         collapsed: bool,
@@ -1208,4 +1226,77 @@ fn file_card(
         card = card.on_click(on_save);
     }
     card.action(extra).action(save).into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{ImageFrame, TestAppContext};
+
+    fn image(w: u32, h: u32) -> Arc<RenderImage> {
+        Arc::new(RenderImage::from_frames([ImageFrame::from_bgra(w, h, vec![0; (w * h * 4) as usize], Duration::ZERO).unwrap()]))
+    }
+
+    fn id(c: char) -> AttachmentId { AttachmentId::parse(&c.to_string().repeat(64)).unwrap() }
+
+    fn ui_with(images: &[(char, u64)]) -> AttachmentUi {
+        let mut ui = AttachmentUi::default();
+        for (c, tick) in images {
+            let im = image(100, 100);
+            ui.thumb_bytes += media::image_bytes(&im);
+            ui.files.insert(id(*c), FileState::Ready { path: PathBuf::new(), image: Some(im), preview: None, rich: None, dims: None });
+            ui.seen.insert(id(*c), (*tick, Instant::now() - Duration::from_secs(60)));
+        }
+        ui
+    }
+
+    fn held(ui: &AttachmentUi) -> Vec<char> {
+        let mut v: Vec<char> = "abcd".chars().filter(|c| ui.files.contains_key(&id(*c))).collect();
+        v.sort();
+        v
+    }
+
+    #[gpui::test]
+    fn the_least_recently_drawn_thumbnails_go_first(cx: &mut TestAppContext) {
+        // Four 40 000-byte thumbnails, room for two and a half.
+        let mut ui = ui_with(&[('a', 3), ('b', 1), ('c', 4), ('d', 2)]);
+        ui.budget = 100_000;
+        cx.update(|cx| ui.evict(&id('c'), cx));
+        assert_eq!(held(&ui), vec!['a', 'c'], "b and d (the oldest) went; the newest stayed");
+        assert_eq!(ui.thumb_bytes, 80_000);
+        // The one just inserted is never dropped, even when it alone is over the budget.
+        ui.budget = 10;
+        cx.update(|cx| ui.evict(&id('c'), cx));
+        assert_eq!(held(&ui), vec!['c']);
+        // Within budget nothing happens.
+        ui.budget = 0;
+        cx.update(|cx| ui.evict(&id('c'), cx));
+        assert_eq!(held(&ui), vec!['c']);
+    }
+
+    #[gpui::test]
+    fn what_was_just_drawn_is_safe(cx: &mut TestAppContext) {
+        let mut ui = ui_with(&[('a', 1), ('b', 2), ('c', 3)]);
+        for c in ['a', 'b'] {
+            ui.seen.insert(id(c), (9, Instant::now()));
+        }
+        ui.budget = 1;
+        cx.update(|cx| ui.evict(&id('c'), cx));
+        assert_eq!(held(&ui), vec!['a', 'b', 'c'], "on-screen thumbnails stay even over the budget (no reload loop)");
+        ui.grace = Some(Duration::ZERO);
+        cx.update(|cx| ui.evict(&id('c'), cx));
+        assert_eq!(held(&ui), vec!['c']);
+    }
+
+    #[gpui::test]
+    fn clearing_releases_everything(cx: &mut TestAppContext) {
+        let mut ui = ui_with(&[('a', 1), ('b', 2)]);
+        let weak = match ui.files.get(&id('a')) {
+            Some(FileState::Ready { image: Some(i), .. }) => Arc::downgrade(i),
+            _ => unreachable!(),
+        };
+        cx.update(|cx| ui.clear(cx));
+        assert!(ui.files.is_empty() && ui.thumb_bytes == 0 && ui.lightbox.is_none());
+        assert!(weak.upgrade().is_none());
+    }
 }
