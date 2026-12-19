@@ -163,14 +163,40 @@ fn http_error(status: u16, retry_after: Option<&str>, body: &str) -> LlmError {
     match status {
         401 => LlmError::Unauthorized(REJECTED_KEY.into()),
         402 => LlmError::Http { status: 402, body: OUT_OF_CREDITS.into() },
-        _ => errors::from_http(status, retry_after, body),
+        _ => {
+            let mut e = errors::from_http(status, retry_after, body);
+            let detail = serde_json::from_str::<Value>(body).ok().and_then(|v| v.get("error").and_then(upstream_detail));
+            if let (Some(d), LlmError::RateLimited { message, .. }) = (detail, &mut e) {
+                message.push_str(&d);
+            }
+            e
+        }
     }
+}
+
+/// What the provider behind OpenRouter said (`error.metadata`: its name and the raw text), so "Provider returned error"
+/// tells the user who refused and why. Short, and never anything that looks like a key.
+fn upstream_detail(err: &Value) -> Option<String> {
+    let meta = err.get("metadata")?;
+    let who = meta.get("provider_name").and_then(Value::as_str).unwrap_or("the provider");
+    let raw = match meta.get("raw")? {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let raw: String = raw.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
+    if raw.is_empty() || raw.contains("sk-") {
+        return None;
+    }
+    Some(format!(" ({who}: {raw})"))
 }
 
 /// An `error` object inside a stream. OpenRouter's `code` is a number (the HTTP status the failure maps to) or a
 /// string.
 fn stream_error(err: &Value) -> LlmError {
-    let message = err.get("message").and_then(Value::as_str).map(clip).unwrap_or_default();
+    let mut message = err.get("message").and_then(Value::as_str).map(clip).unwrap_or_default();
+    if let Some(d) = upstream_detail(err) {
+        message.push_str(&d);
+    }
     let numeric = err.get("code").and_then(Value::as_u64);
     let text_code = err.get("code").and_then(Value::as_str);
     match numeric {
@@ -688,5 +714,20 @@ data: [DONE]\n\n";
         let models = chat.models().await.expect("models");
         assert!(models.len() > 300 && models.iter().all(|m| m.provider == ProviderId::OpenRouter));
         assert_eq!(chat.provider(), ProviderId::OpenRouter);
+    }
+}
+
+#[cfg(test)]
+mod upstream_tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_names_the_provider_behind_openrouter() {
+        let err = json!({"code": 429, "message": "Provider returned error", "metadata": {"provider_name": "Z.AI", "raw": "glm-5.3:free is temporarily rate-limited upstream"}});
+        match stream_error(&err) {
+            LlmError::RateLimited { message, .. } => assert!(message.contains("Z.AI: glm-5.3:free is temporarily rate-limited"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(upstream_detail(&json!({"metadata": {"raw": "Invalid key sk-or-abc"}})).is_none());
     }
 }

@@ -65,6 +65,18 @@ enum Outcome {
     Failed(String),
 }
 
+/// How many times a turn waits and asks again when the provider says it is rate limiting (the free models do it a lot).
+const RATE_RETRIES: u32 = 5;
+
+/// Waits as long as the provider asked (else 2, 4, 8 ... seconds), at most 30 s; false when the turn was cancelled.
+async fn rate_wait(attempt: u32, hint_ms: Option<u64>, cancel: &CancelToken) -> bool {
+    let ms = hint_ms.unwrap_or(1000u64 << attempt.min(5)).clamp(1000, 30_000);
+    tokio::select! {
+        _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => true,
+        _ = cancel.cancelled() => false,
+    }
+}
+
 fn push_text(content: &mut Vec<Content>, t: &str) {
     if let Some(Content::Text { text }) = content.last_mut() {
         text.push_str(t);
@@ -132,6 +144,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
     let mut usage = Usage::default();
     let mut outcome = Outcome::Done;
     let mut overflow_retried = false;
+    let mut rate_retries: u32 = 0;
     let mut step = 0u32;
     // Summary of a successful `finish_task` (ends the turn after its batch).
     let mut finish: Option<String> = None;
@@ -176,6 +189,14 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
             Err(LlmError::ContextOverflow(_)) if !overflow_retried => {
                 overflow_retried = true;
                 st.last_prompt_tokens = u64::MAX / 2;
+                continue;
+            }
+            Err(LlmError::RateLimited { retry_after_ms, .. }) if rate_retries < RATE_RETRIES => {
+                rate_retries += 1;
+                if !rate_wait(rate_retries, retry_after_ms, &cancel).await {
+                    outcome = Outcome::Cancelled;
+                    break;
+                }
                 continue;
             }
             Err(e) => {
@@ -232,6 +253,19 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         }
         drop(stream);
 
+        if let Some(LlmError::RateLimited { retry_after_ms, .. }) = &stream_err
+            && !was_cancelled
+            && content.is_empty()
+            && rate_retries < RATE_RETRIES
+        {
+            // Refused before anything arrived: wait as the provider asked and ask again.
+            rate_retries += 1;
+            if !rate_wait(rate_retries, *retry_after_ms, &cancel).await {
+                outcome = Outcome::Cancelled;
+                break;
+            }
+            continue;
+        }
         if was_cancelled || stream_err.is_some() {
             // Keep whatever text was produced; drop half-finished tool calls.
             content.retain(|c| matches!(c, Content::Text { .. }));

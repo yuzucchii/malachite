@@ -1137,3 +1137,16 @@ first design. Numbers 200 and up are reserved for the providers work.
      untrusted input (size caps, schema, at least 50 usable rows) and written atomically; a failed refresh keeps what
      was there and says why. A model list from a direct provider is its own `/models`, cached 5 minutes, with each
      model matched to a catalog row to learn its capabilities.
+
+### Round 2 (taken without the owner, 2026-12-18)
+
+216. **A turn waits and asks again when the provider rate limits it.** Up to 5 times, as long as the provider asked
+     (else 2, 4, 8 … seconds), at most 30 s each, cancellable; only when nothing had arrived yet. Free models answer
+     429 often; before this a single 429 failed the whole turn.
+217. **A refusal names who refused.** OpenRouter's "Provider returned error" now carries the provider behind it and
+     its raw reason (`error.metadata`), clipped to 300 characters and dropped if it looks like a key.
+218. **Detected keys are opt-in, humans can commit, souls have no default, prompts teach phases (waves) with one
+     targeted task per agent, corners (G2 default / G1 / square), window blur and widget opacity, the terminal is a
+     dock widget, arrangement modes.** Details: the module docs of `vcs_human.rs`, `corner.rs`, `frost.rs`,
+     `docs/perf.md`. Not built: OAuth sign-in engine, workflow engine, the iOS Simulator widget (specs in
+     `docs/specs/`), palette entries for the arrangement modes, the owner decision on key-rotation takeover (184).
