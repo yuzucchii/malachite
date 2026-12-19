@@ -488,6 +488,9 @@ impl AppStore {
                 }
                 // Events may have been missed: check the queue's delivered steps.
                 s.queue_resync(cx);
+                // Shelves and cards (quiet: an older mlcd answers "unsupported" and the feature hides).
+                s.refresh_decisions(cx).detach();
+                s.refresh_all_shelves(cx);
                 cx.notify();
             });
         })

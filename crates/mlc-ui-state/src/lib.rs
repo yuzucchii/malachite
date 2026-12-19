@@ -54,6 +54,10 @@
 //!   [`StoreEvent::QueueChanged`] signal changes.
 //! * Workflows — [`StoreState::workflows`] ([`WorkflowsState`]): phases of focused agents, fed by
 //!   `Event::WorkflowChanged`; actions `start_workflow`, `cancel_workflow`, `refresh_workflows`.
+//! * Skills and cards — [`StoreState::skills`] ([`SkillsState`]): per-agent shelves (`Event::SkillsChanged`), plans / questions /
+//!   skill grants (`Event::DecisionChanged`), `skills_for`, `skill_commands_for`, `pending_decisions*`, `decision_revision`;
+//!   actions `refresh_skills`, `skill_install`, `skill_load`, `skill_override`, `skill_remove`, `skill_show`,
+//!   `answer_decision`, `fresh_agent_without_skills` (`skills.rs`, docs/specs/skills.md).
 //! * [`UiPrefs`] — client-side preferences in [`StoreState::prefs`] with
 //!   `AppStore` setters; [`show_menu`] / [`ContextMenu`] — context menus
 //!   raised by nav and chat, handled by the app.
@@ -75,6 +79,7 @@ mod prefs;
 mod providers;
 mod queue;
 mod replicate;
+mod skills;
 mod source;
 mod state;
 mod store;
@@ -89,6 +94,7 @@ pub use mock::{MockOptions, MockSeed, MockSource};
 pub use queue::{Delivery, MAX_RECENT_DELIVERIES, QueueJob, QueueJobId, QueueMode, QueueSnapshot};
 pub use providers::ProvidersState;
 pub use workflows::WorkflowsState;
+pub use skills::{ChipTone, InstallProgress, ShelfSummary, SkillActions, SkillChip, SkillsState, SourceHint, override_enabled, risk_word, source_hint};
 pub use prefs::{FAVORITE_MODELS_SETTING, ModelAccount, PREFERRED_PROVIDER_SETTING, UiPrefs};
 pub use source::{BoxFuture, ConnectionState, DataSource, SourceEvent};
 pub use state::{

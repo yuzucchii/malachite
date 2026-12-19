@@ -244,6 +244,8 @@ pub struct StoreState {
     pub providers: crate::providers::ProvidersState,
     /// Workflows: phases of focused agents (see `workflows.rs`).
     pub workflows: crate::workflows::WorkflowsState,
+    /// Skills shelves and plan / question / grant cards (see `skills.rs`).
+    pub skills: crate::skills::SkillsState,
     /// Requests the source answered as not implemented (see [`Self::can`]); only consulted for an mlcd that
     /// sent no `BuildInfo`.
     unsupported: HashSet<ManageAction>,
@@ -1039,6 +1041,7 @@ impl StoreState {
                 self.permissions.retain(|_, p| p.agent != *id);
                 changed |= self.permissions.len() != n;
                 changed |= self.prefs_forget_agent(*id);
+                changed |= self.forget_agent_skills(*id);
                 if changed {
                     self.touch_meta();
                 }
@@ -1112,8 +1115,12 @@ impl StoreState {
             }
             Event::MessageDeleted { id, room, .. } => self.remove_message(*room, *id),
             Event::RoomCleared { room, .. } => self.clear_room(*room),
-            // TODO(U3, docs/specs/skills.md): keep the shelves and cards in the store.
-            Event::SkillsChanged { .. } | Event::DecisionChanged(_) => {}
+            Event::SkillsChanged { agent, skills, .. } => {
+                self.set_shelf(*agent, skills.clone());
+            }
+            Event::DecisionChanged(d) => {
+                self.upsert_decision(d.clone());
+            }
         }
         Followup::None
     }
@@ -1252,6 +1259,7 @@ impl StoreState {
     pub fn room_needs_attention(&self, room: Room) -> bool {
         self.permissions.values().any(|p| self.agents.get(&p.agent).is_some_and(|a| a.room == room))
             || !self.merges_for_room(room).is_empty()
+            || self.skills_have_pending_in(room)
     }
 
     /// Display title: `#name`, `forum › title`.
