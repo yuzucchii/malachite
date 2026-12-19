@@ -292,10 +292,23 @@ fn search_name(core: &Core) -> &'static str {
     if !brave || (wants_firecrawl && firecrawl_usable(core)) { "Firecrawl" } else { "Brave Search" }
 }
 
-/// Firecrawl works with a key, or without one at a self-hosted address (not the cloud service).
+/// Firecrawl works with a key, or without one at a self-hosted address (not the cloud service), as in `crate::search`.
 fn firecrawl_usable(core: &Core) -> bool {
     core.auth.key_slots(&ProviderId::Hosted(FIRECRAWL_SLUG.into())).has_key()
-        || matches!(setting(core, &crate::backends::base_url_setting(FIRECRAWL_SLUG)), Some(Value::String(s)) if !s.trim().is_empty() && !s.to_ascii_lowercase().contains(FIRECRAWL_CLOUD_HOST))
+        || matches!(setting(core, &crate::backends::base_url_setting(FIRECRAWL_SLUG)), Some(Value::String(s)) if !s.trim().is_empty() && !host_of(&s).eq_ignore_ascii_case(FIRECRAWL_CLOUD_HOST))
+}
+
+/// The host of a base URL (`https://user@Host:8443/x` → `Host`).
+fn host_of(url: &str) -> &str {
+    let url = url.trim();
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => host.split(':').next().unwrap_or_default(),
+    }
+    .trim()
 }
 
 // ───────────────────────────── one agent ─────────────────────────────
@@ -682,6 +695,14 @@ mod tests {
         assert_eq!(r.get(Capability::ImageOut).unwrap().resolution.fix(), Some(fixes::ALLOW_SPAWNING));
         let r = resolve_route(&HarnessServices::default(), &model.provider, &model.id, Some(&model), &Route::default());
         assert_eq!(r.get(Capability::WebSearch).unwrap().resolution.fix(), Some(fixes::SEARCH_KEY));
+    }
+
+    #[test]
+    fn the_cloud_firecrawl_is_known_by_its_host() {
+        assert_eq!(host_of("https://API.firecrawl.dev/v2"), "API.firecrawl.dev");
+        assert_eq!(host_of("http://me:pw@10.0.0.2:3002"), "10.0.0.2");
+        assert_eq!(host_of("http://[::1]:3002/"), "::1");
+        assert_eq!(host_of("https://proxy.example/api.firecrawl.dev"), "proxy.example");
     }
 
     // ── settings ──
