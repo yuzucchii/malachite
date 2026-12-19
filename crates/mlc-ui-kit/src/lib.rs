@@ -38,6 +38,8 @@ pub mod markdown_view;
 pub mod modal;
 pub mod panel;
 pub mod provider_mark;
+pub mod radio; pub use radio::Radio;
+pub mod risk_badge; pub use risk_badge::{Risk, RiskBadge};
 mod scrollbar;
 pub mod slider; pub use slider::Slider;
 pub mod tabs;
