@@ -543,7 +543,7 @@ fn strip_prefix_ci<'s>(s: &'s str, prefix: &str) -> &'s str {
 
 /// Vendors compare without punctuation (`z-ai` = `z.ai` = `zai`) and through the spellings other hosts use for
 /// the same company.
-fn vendor_key(v: &str) -> String {
+pub(crate) fn vendor_key(v: &str) -> String {
     let k: String = v.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect();
     match k.as_str() {
         "deepseekai" => "deepseek",

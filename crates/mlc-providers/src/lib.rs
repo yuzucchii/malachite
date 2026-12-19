@@ -8,6 +8,7 @@
 //! * [`registry`]: the backends the daemon registers.
 
 pub mod anthropic;
+pub mod capabilities;
 pub mod catalog;
 pub mod compat;
 pub mod errors;
@@ -20,6 +21,7 @@ pub mod openai;
 pub mod openrouter;
 pub mod sse;
 
+pub use capabilities::apply_overrides;
 pub use compat::OpenAiCompatChat;
 pub use openai::{InstructionsMode, OpenAiChat};
 pub use openrouter::OpenRouterChat;

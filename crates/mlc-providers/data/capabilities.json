@@ -1,0 +1,33 @@
+{
+ "about": "Malachite's capability table (docs/specs/capabilities.md section 3): facts about models that the catalog cannot give. Each row matches models (provider: a ProviderId such as openrouter or hosted:perplexity, or a catalog slug such as google-vertex; vendor; id, id_prefix or id_contains, compared without case against the whole id and its last /-segment), sets capabilities by slug ({has, via}), and names the page that backs it and the day it was checked. A row never replaces a fact from the provider's API or the backend. Add only rows a docs page backs.",
+ "rows": [
+  {
+   "match": {"provider": "openrouter", "vendor": "perplexity", "id_prefix": "sonar"},
+   "set": {"web_search": {"has": true, "via": "always on"}},
+   "docs_url": "https://openrouter.ai/docs/guides/features/server-tools/web-search",
+   "checked": "2026-12-19",
+   "note": "Perplexity Sonar models search the web on every request (search is core to their API); OpenRouter prices the search per request (pricing.web_search)."
+  },
+  {
+   "match": {"provider": "perplexity", "id_prefix": "sonar"},
+   "set": {"web_search": {"has": true, "via": "always on"}},
+   "docs_url": "https://docs.perplexity.ai/api-reference/chat-completions-post",
+   "checked": "2026-12-19",
+   "note": "The same Sonar models reached with a Perplexity key; ids may carry the perplexity/ prefix."
+  },
+  {
+   "match": {"provider": "google-ai-studio", "id_prefix": "gemini-"},
+   "set": {"structured_output": {"has": true}},
+   "docs_url": "https://aistudio.google.com/docs/structured-output",
+   "checked": "2026-12-19",
+   "note": "Gemini models answer in a given JSON Schema (generationConfig.responseMimeType application/json with responseJsonSchema)."
+  },
+  {
+   "match": {"provider": "google-vertex", "id_prefix": "gemini-"},
+   "set": {"structured_output": {"has": true}},
+   "docs_url": "https://docs.cloud.google.com/vertex-ai/generative-ai/docs/model-reference/inference",
+   "checked": "2026-12-19",
+   "note": "Vertex AI documents responseSchema with responseMimeType for Gemini models."
+  }
+ ]
+}
