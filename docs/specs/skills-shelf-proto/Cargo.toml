@@ -1,0 +1,14 @@
+[package]
+name = "shelf-proto"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+gpui = { path = "/Users/yuzu/malachite.nosync/gpui/crates/gpui", features = ["test-support"] }
+gpui_platform = { path = "/Users/yuzu/malachite.nosync/gpui/crates/gpui_platform", features = ["runtime_shaders", "font-kit", "headless-renderer", "text-system"] }
+mlc-ui-theme = { path = "/Users/yuzu/malachite.nosync/crates/mlc-ui-theme" }
+image = { version = "0.25", default-features = false, features = ["png"] }
+anyhow = "1"
