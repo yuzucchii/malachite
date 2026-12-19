@@ -90,9 +90,8 @@ defaults-base/                the last shipped version of each managed file
 ui/builds/                    shipped imports and staged custom UI builds (origin, built_against, release)
 ```
 
-See `crates/mlc-protocol/src/paths.rs`. Tests MUST set `MLC_HOME` to a temp dir. Provider data: `auth/` holds
-tokens and API keys (`<provider>.json` is key slot `default`, more slots under `auth/keys/<provider>/`; 0600), and
-`catalog/openrouter-models.json` the refreshed OpenRouter model list.
+Provider data: `auth/` holds tokens and API keys (`<provider>.json` is key slot `default`, more slots under
+`auth/keys/<provider>/`; 0600), and `catalog/openrouter-models.json` the refreshed OpenRouter model list.
 
 ---
 

@@ -13,7 +13,7 @@
 //! rebuilt from the files.
 //!
 //! Shell files are read from `$HOME`. They are not read for ephemeral stores ([`crate::MemoryTokenStore`]) nor when
-//! `MLC_HOME` is set (tests and sandboxes), unless a home is given with [`AuthManager::set_shell_home`] or
+//! `MLC_HOME` is set to anything but the user's own data directory (tests and sandboxes), unless a home is given with [`AuthManager::set_shell_home`] or
 //! `MLC_SHELL_HOME`.
 
 use crate::manager::{AuthManager, Credential, CredentialKind};
@@ -29,6 +29,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+/// Is `dir` the data directory Malachite uses when `MLC_HOME` is not set (macOS: `~/Library/Application Support/malachite`)?
+fn is_default_data_dir(dir: &Path) -> bool {
+    let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from) else { return false };
+    let default = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/malachite")
+    } else {
+        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".local/share")).join("malachite")
+    };
+    let norm = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.components().collect());
+    norm(dir) == norm(&default)
+}
 
 /// Slot ids that name something else: environment and shell keys, and the index file.
 const ENV_SLOT: &str = "env";
@@ -147,7 +159,14 @@ impl KeyBook {
         if let Some(h) = std::env::var_os("MLC_SHELL_HOME").filter(|h| !h.is_empty()) {
             return Some(PathBuf::from(h));
         }
-        if matches!(self.backend, Backend::Mem(_)) || std::env::var_os("MLC_HOME").is_some() {
+        if matches!(self.backend, Backend::Mem(_)) {
+            return None;
+        }
+        // `MLC_HOME` marks a sandbox (tests, a scratch daemon) unless it names the user's own data directory: the
+        // LaunchAgent sets it to exactly that, and that daemon is the one that has to find the keys in `~/.zshrc`.
+        if let Some(h) = std::env::var_os("MLC_HOME")
+            && !is_default_data_dir(Path::new(&h))
+        {
             return None;
         }
         std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from)

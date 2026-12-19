@@ -268,6 +268,7 @@ fn fake_agent() -> AgentInfo {
             system_prompt: None,
             permission_mode: PermissionMode::WorkspaceWrite,
             reasoning_effort: None,
+            tuning: Default::default(),
         },
         state: AgentState::Thinking,
         branch: "agent/coder-abcd".into(),
@@ -275,6 +276,7 @@ fn fake_agent() -> AgentInfo {
         input_tokens: 0,
         output_tokens: 0,
         created_ms: now_ms(),
+        meta: Default::default(),
     }
 }
 
