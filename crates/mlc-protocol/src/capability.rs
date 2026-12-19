@@ -254,7 +254,8 @@ impl Serialize for NativeFacts {
 
 impl<'de> Deserialize<'de> for NativeFacts {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let raw = BTreeMap::<String, serde_json::Value>::deserialize(d)?;
+        // `null` reads as no facts.
+        let raw = Option::<BTreeMap<String, serde_json::Value>>::deserialize(d)?.unwrap_or_default();
         let mut map = BTreeMap::new();
         for (key, value) in raw {
             // A capability or a source this build does not know: skip the fact, keep the rest.

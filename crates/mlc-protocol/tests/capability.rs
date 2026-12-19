@@ -369,6 +369,8 @@ fn older_json_without_the_new_fields_still_decodes() {
     let caps: ModelCaps = serde_json::from_value(json!({"tools": true, "vision": true, "input_modalities": ["text", "image"]})).unwrap();
     assert!(caps.native.is_empty());
     assert!(serde_json::to_value(&caps).unwrap().get("native").is_none(), "serializes as before");
+    let caps: ModelCaps = serde_json::from_value(json!({"tools": true, "native": null})).unwrap();
+    assert!(caps.native.is_empty(), "null is no facts");
     // An EffectiveTuning from before `capabilities`.
     let mut v = serde_json::to_value(EffectiveTuning::default()).unwrap();
     v.as_object_mut().unwrap().remove("capabilities");
