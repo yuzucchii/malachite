@@ -300,7 +300,20 @@ impl AgentsWidget {
         });
         let think = effort.map(|e| chip("think", Some(icons::BRAIN), e.clone(), format!("Reasoning: {e}"), c.text_muted));
         let parent = spawned.map(|s| chip("spawned", Some(icons::ROBOT), s.clone(), s, c.text_muted));
-        if fold.is_none() && preset.is_none() && fast.is_none() && think.is_none() && parent.is_none() {
+        // "N skills" (with how many wait for the owner): opens the Skills panel pinned to this agent.
+        let summary = state.shelf_summary(id);
+        let waiting = state.pending_decisions_of(id).len();
+        let skills = summary.chip().map(|text| {
+            let store = self.store.clone();
+            let color = if waiting > 0 { c.warning } else { c.text_muted };
+            let tip = if waiting > 0 { format!("{text}: {waiting} waiting for you. Open the skills shelf") } else { format!("{text}. Open the skills shelf") };
+            let text = if waiting > 0 { format!("{text} · {waiting} waiting") } else { text };
+            chip("skills", Some("\u{e0e6}"), text, tip, color).cursor_pointer().hover(move |s| s.bg(hover)).on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                store.update(cx, |s, cx| s.show_skills(id, cx));
+            })
+        });
+        if fold.is_none() && preset.is_none() && fast.is_none() && think.is_none() && parent.is_none() && skills.is_none() {
             return div().into_any_element();
         }
         line()
@@ -312,6 +325,7 @@ impl AgentsWidget {
             .children(preset)
             .children(fast)
             .children(think)
+            .children(skills)
             .into_any_element()
     }
 

@@ -80,6 +80,8 @@ pub enum StoreEvent {
     Error(String),
     /// The delivery queue changed ([`AppStore::queue_revision`] moved).
     QueueChanged,
+    /// Somebody (the agents panel, a menu) asks for the Skills panel of this agent: the app shows it.
+    ShowSkills(AgentId),
 }
 
 /// Global handle to the app's store (set by [`AppStore::init`]).

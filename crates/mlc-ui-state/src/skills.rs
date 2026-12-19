@@ -582,6 +582,10 @@ impl AppStore {
         })
     }
 
+    /// Ask the app to show the Skills panel of `agent` (nav widgets cannot open a panel themselves: they only
+    /// talk to the store).
+    pub fn show_skills(&mut self, agent: AgentId, cx: &mut Context<Self>) { cx.emit(crate::StoreEvent::ShowSkills(agent)); }
+
     /// Approve / reject / answer a card. The answer is the updated card (the event follows).
     pub fn answer_decision(&mut self, id: DecisionId, answer: DecisionAnswer, cx: &mut Context<Self>) -> Task<Result<Decision, String>> {
         self.request(Request::AnswerDecision { id, answer }, cx, expect!(Response::OwnerDecision(d) => d), |s, d, _| {

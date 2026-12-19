@@ -13,7 +13,7 @@ const PROJECT_KINDS: [&str; 6] = ["diff", "symbols", "agents", "files", "orchest
 /// pinnable scope, using the keys the widgets save (`room` for chat, `forum`
 /// for forum, `category` for project views, `scope: "all"` for agents).
 pub(super) fn targets(kind: &str, cx: &App) -> Vec<WidgetTarget> {
-    if kind != "chat" && kind != "forum" && !PROJECT_KINDS.contains(&kind) {
+    if kind != "chat" && kind != "forum" && kind != "skills" && !PROJECT_KINDS.contains(&kind) {
         return vec![];
     }
     let Some(store) = AppStore::try_global(cx) else { return vec![] };
@@ -28,6 +28,16 @@ pub(super) fn targets(kind: &str, cx: &App) -> Vec<WidgetTarget> {
         .unwrap_or_default(),
         state: Value::Null,
     }];
+    if kind == "skills" {
+        // The first target follows the selected room's agent; the others pin one agent's shelf.
+        result[0].detail = s.selected_room.and_then(|room| s.agent_in_room(room)).map(|a| a.spec.name.clone()).unwrap_or_default();
+        for project in &s.categories {
+            for a in s.agents_sorted(Some(project.id)) {
+                result.push(WidgetTarget { label: a.spec.name.clone(), detail: project.name.clone(), state: json!({"agent": a.id.to_string()}) });
+            }
+        }
+        return result;
+    }
     if kind == "agents" {
         result.push(WidgetTarget { label: "All projects".into(), detail: String::new(), state: json!({"scope": "all"}) });
     }
@@ -85,6 +95,7 @@ pub(super) fn matching_tab(dock: &Dock, kind: &str, cx: &App) -> Option<TabId> {
             "diff" | "symbols" | "files" | "orchestration" | "terminal" => {
                 mlc_ui_chat::effective_category(s, None).map(|id| ("category", id.to_string()))
             }
+            "skills" => s.selected_room.and_then(|room| s.agent_in_room(room)).map(|a| ("agent", a.id.to_string())),
             "agents" => s
                 .selected_room
                 .and_then(|room| s.category_of_room(room))
@@ -95,6 +106,7 @@ pub(super) fn matching_tab(dock: &Dock, kind: &str, cx: &App) -> Option<TabId> {
     });
     let key = match kind {
         "forum" => "forum",
+        "skills" => "agent",
         k if PROJECT_KINDS.contains(&k) => "category",
         _ => return dock.find_tab_by_kind(kind),
     };

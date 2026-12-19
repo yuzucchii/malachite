@@ -20,6 +20,8 @@
 //! * `status` (+ `system`) — the status bar and its telemetry entities.
 //! * `compat_banner` — the row under the titlebar that says when mlcd and this app do not fit (and its button);
 //!   `updates` — Settings → Updates & About and the status-bar chip (docs/specs/updates.md §9).
+//! * `skills` (kind `skills`) — one agent's skills shelf: install, scan report, load (permanent), the held
+//!   grant decision and "New agent without skills" (docs/specs/skills.md section 15.2).
 //! * `orchestration` (kind `orchestration`), `tools` (+ `inbox`; kinds
 //!   `approvals`, `outbox`) — delegation, approvals and the delivery queue.
 
@@ -36,6 +38,7 @@ mod orchestration;
 mod placement_settings;
 mod providers;
 mod settings;
+mod skills;
 mod status;
 mod terminal;
 mod titlebar;
@@ -121,11 +124,12 @@ pub const LAYOUT_POLL: Duration = Duration::from_secs(2);
 type AppKind = (&'static str, (f32, f32), bool, &'static str, &'static str);
 /// Dock traits and tab icons of the app's own kinds. The modules only
 /// register factories; the traits live here so a module rewrite cannot drop them.
-const APP_KINDS: [AppKind; 4] = [
+const APP_KINDS: [AppKind; 5] = [
     ("files", (260., 260.), false, "explorer project folders tree", mlc_ui_kit::icons::FOLDER_OPEN),
     ("orchestration", (340., 320.), false, "delegate team route parallel agents", mlc_ui_kit::icons::PROCESS_TREE),
     ("approvals", (302., 276.), true, "permissions inbox requests", mlc_ui_kit::icons::SHIELD),
     ("outbox", (302., 276.), true, "delivery queue outbox", mlc_ui_kit::icons::PROCESS_TREE),
+    (skills::KIND, (300., 280.), false, "skills shelf skill.md agent plugins commands load", skills::ICON),
 ];
 
 /// Register the app's own widget kinds (`files`, `orchestration`,
@@ -136,6 +140,7 @@ pub(crate) fn register_widgets(cx: &mut App) {
     explorer::register(cx);
     orchestration::register(cx);
     tools::register(cx);
+    skills::register(cx);
     terminal::register(cx);
     let registry = cx.default_global::<WidgetRegistry>();
     for (kind, min, hidden, keywords, icon) in APP_KINDS {
@@ -239,6 +244,7 @@ impl MalachiteRoot {
                 // A new connection is a new daemon: its compatibility banner is judged anew, even one that
                 // was dismissed.
                 StoreEvent::Connection(state) if this.banner.connection(state) => cx.notify(),
+                StoreEvent::ShowSkills(agent) => this.open_skills(*agent, window, cx),
                 _ => {}
             }
         }));
@@ -581,6 +587,22 @@ impl MalachiteRoot {
                 let pane = self.content_pane(cx);
                 self.dock.update(cx, |d, cx| {
                     d.open_kind(kind, state, pane, window, cx);
+                });
+            }
+        }
+    }
+
+    /// Show the Skills panel pinned to `agent`: a tab already pinned there, else a new one in the content pane.
+    pub(crate) fn open_skills(&mut self, agent: mlc_protocol::AgentId, window: &mut Window, cx: &mut Context<Self>) {
+        let state = serde_json::json!({ "agent": agent.to_string() });
+        match self.dock.read(cx).find_tab_matching(skills::KIND, &state, cx) {
+            Some(tab) => {
+                self.dock.update(cx, |d, cx| d.activate_tab(tab, window, cx));
+            }
+            None => {
+                let pane = self.content_pane(cx);
+                self.dock.update(cx, |d, cx| {
+                    d.open_kind(skills::KIND, state, pane, window, cx);
                 });
             }
         }

@@ -73,12 +73,17 @@ pub(super) struct StatusSnapshot {
 impl StatusSnapshot {
     pub(super) fn of(store: &AppStore) -> Self {
         let pending = store.pending_permissions(None);
+        let cards = store.pending_decisions(None);
+        // The oldest of the permissions and the cards (plans, questions, skill grants) is the one to open.
+        let oldest_card = cards.first().map(|d| (d.created_ms, d.room));
+        let oldest_perm = pending.iter().find_map(|p| store.agents.get(&p.agent).map(|a| (p.created_ms, a.room)));
+        let oldest = [oldest_perm, oldest_card].into_iter().flatten().min_by_key(|(ms, _)| *ms).map(|(_, room)| room);
         StatusSnapshot {
             source: store.source_name(),
             connection: store.connection.clone(),
             error: store.last_error.clone(),
-            pending: pending.len(),
-            oldest_pending: pending.iter().find_map(|p| store.agents.get(&p.agent).map(|a| a.room)),
+            pending: pending.len() + cards.len(),
+            oldest_pending: oldest,
             agents_online: store.agents.values().filter(|a| a.state.lifecycle().is_online()).count(),
             agents: store.agents.len(),
             queued: store.queue_count(),

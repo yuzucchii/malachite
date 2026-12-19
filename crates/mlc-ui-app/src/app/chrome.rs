@@ -100,6 +100,8 @@ pub(super) enum Command {
     Inspect(&'static str, CategoryId),
     /// Open the terminal in a project.
     Terminal(CategoryId),
+    /// Show an agent's skills shelf.
+    Skills(mlc_protocol::AgentId),
     Select(Room),
     /// Copy the menu's target next to it (`AppStore::replicate`).
     Replicate { history: bool },
@@ -276,6 +278,9 @@ impl MalachiteRoot {
                 }
                 if !a.branch.is_empty() {
                     rows.push(Entry::new(ic::BRANCH, "Copy branch", Copy(a.branch.clone())));
+                }
+                if store.skills_available() {
+                    rows.push(Entry::new(super::skills::ICON, "Skills…", Skills(*id)));
                 }
                 if a.meta.fired.is_some() {
                     rows.push(Entry::new(ic::UNDO, "Rehire", Rehire(*id)));
@@ -513,6 +518,7 @@ impl MalachiteRoot {
             CloneProject { id, history } => self.open_clone_dialog(id, history, window, cx),
             Select(room) => self.store.update(cx, |s, cx| s.select_room(Some(room), cx)),
             Terminal(category) => self.open_terminal(Some((category, String::new())), window, cx),
+            Skills(agent) => self.open_skills(agent, window, cx),
             Inspect(kind, category) => self.inspect(kind, category, window, cx),
             Catalog => self.dock.update(cx, |d, cx| d.open_launcher(window, cx)),
             Navigate(forward) => self.navigate(forward, window, cx),

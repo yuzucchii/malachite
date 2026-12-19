@@ -1,0 +1,1329 @@
+//! The Skills panel (`"skills"`): one agent's shelf. **Owner: package U3** (docs/specs/skills.md section 15.2).
+//!
+//! Entry point: [`register`] (from `app::register_widgets`). Dock traits and the tab icon live in `app::APP_KINDS`.
+//!
+//! * Saved state: `{"agent": "<id>", "view": "grid"}`. Without `agent` the panel follows the selected room's agent
+//!   (so one panel beside the chat always shows the agent you talk to); the launcher lists every agent as a target
+//!   and the agent's context menu opens a panel pinned to it.
+//! * Header: the agent, the "N skills" chip, `List | Grid | Cards`, **New agent without skills**. Under it the install
+//!   box (a git URL, `owner/repo` or a folder of the working copy, with **Load after install**), with progress and
+//!   the daemon's refusal in place.
+//! * Body: one card per skill (name, state chip, risk badge with the findings count, description, hash, origin,
+//!   command count, the actions its state allows: **Load**, **Inspect**, **Override...**, **Review**, **Remove**, and
+//!   for a loaded skill its `/skill:command`s as copy chips). **Inspect** opens the detail (SKILL.md, scan, grants,
+//!   files, the agent's plan, history) in place; there a held skill is approved or rejected with the whole bundle in
+//!   view. A blocked skill is overridden only by typing its exact name.
+//! * Everything state-related is the store's (`mlc_ui_state::skills`): this view only draws it and sends requests. It
+//!   re-renders when the shelf revision or the navigation metadata moved, never on message deltas.
+//! * Loading is permanent: the copy says so wherever a load can start, and **New agent without skills** is the only
+//!   way back (it copies the agent, not the shelf).
+
+use std::cell::Cell;
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use gpui::{
+    Focusable as _, AnyElement, App, AppContext as _, ClipboardItem, Context, Div, Entity, FocusHandle, FontWeight, IntoElement, KeyDownEvent, Render,
+    SharedString, Subscription, Task, Window, div, prelude::*, px,
+};
+use mlc_protocol::{AgentId, DecisionAnswer, SkillDetail, SkillEntry, SkillFinding, SkillGrants, SkillOrigin, SkillRisk, SkillState};
+use mlc_ui_kit::shelf::{Finding, Shelf, ShelfEvent, ShelfRisk, ShelfState, SkillView};
+use mlc_ui_kit::{
+    Button, ButtonSize, ButtonVariant, Chip, InputEvent, ItemCollection, ItemView, ItemViewSwitch, Risk, RiskBadge, Spinner, Switch, TextInput,
+    icons, items,
+};
+use mlc_ui_state::{AppStore, ChipTone, ShelfSummary, SkillActions, SkillChip, SourceHint, override_enabled, source_hint};
+use mlc_ui_theme::ActiveTheme as _;
+use mlc_ui_workspace::{AnyWidget, Widget, WidgetRegistry};
+use serde_json::{Value, json};
+
+pub(super) const KIND: &str = "skills";
+/// Phosphor `book-open` (it is in the embedded font: the channel icon table uses it).
+pub(super) const ICON: &str = "\u{e0e6}";
+
+const LOADING_IS_PERMANENT: &str = "Loading is permanent for this agent. To remove a skill later you create a new agent.";
+const EMPTY: &str = "A skill is a folder with a SKILL.md: add one above, it is scanned, the agent plans how it will use it, you approve, and it is loaded for good.";
+
+/// Register the `skills` widget kind.
+pub(super) fn register(cx: &mut App) {
+    cx.default_global::<WidgetRegistry>().register(KIND, "Skills", |state, window, cx| AnyWidget::new(cx.new(|cx| SkillsPanel::new(state, window, cx))));
+}
+
+// ───────────────────────────── pure view-model ─────────────────────────────
+
+fn kit_risk(r: SkillRisk) -> Risk {
+    match r {
+        SkillRisk::Harmless => Risk::Harmless,
+        SkillRisk::Caution => Risk::Caution,
+        SkillRisk::Harmful => Risk::Harmful,
+    }
+}
+
+/// What a skill asked for (or was given), one line per item.
+pub(super) fn grant_lines(g: &SkillGrants) -> Vec<String> {
+    let mut v = Vec::new();
+    if g.network {
+        v.push("Network access for its scripts".to_string());
+    }
+    v.extend(g.tools.iter().map(|t| format!("Use {t} without asking")));
+    v.extend(g.paths.iter().map(|p| format!("Write to {p}")));
+    v
+}
+
+/// Where the skill came from, as text.
+pub(super) fn origin_text(o: &SkillOrigin) -> String {
+    let rev = o.rev.as_deref().map(|r| format!(" @ {r}")).unwrap_or_default();
+    match (&o.url, &o.path) {
+        (Some(url), _) => {
+            let url = url.trim_start_matches("https://");
+            if o.subdir.is_empty() { format!("{url}{rev}") } else { format!("{url}{rev} / {}", o.subdir) }
+        }
+        (None, Some(p)) => format!("from the working copy: {p}"),
+        (None, None) => "unknown source".into(),
+    }
+}
+
+pub(super) fn human_bytes(n: u64) -> String {
+    match n {
+        0..=1023 => format!("{n} B"),
+        1024..=1_048_575 => format!("{:.1} KiB", n as f64 / 1024.),
+        _ => format!("{:.1} MiB", n as f64 / 1_048_576.),
+    }
+}
+
+/// The agent a panel shows: the pinned one when it still exists, else the agent of the selected room.
+pub(super) fn resolve_agent(s: &mlc_ui_state::StoreState, pinned: Option<AgentId>) -> Option<AgentId> {
+    match pinned {
+        Some(id) => s.agents.contains_key(&id).then_some(id),
+        None => s.selected_room.and_then(|room| s.agent_in_room(room)).map(|a| a.id),
+    }
+}
+
+/// The skeuomorphic shelf's view of an entry (`detail` supplies the findings once it was fetched).
+pub(super) fn shelf_view_of(e: &SkillEntry, detail: Option<&SkillDetail>) -> SkillView {
+    let risk = |r: SkillRisk| match r {
+        SkillRisk::Harmless => ShelfRisk::Harmless,
+        SkillRisk::Caution => ShelfRisk::Caution,
+        SkillRisk::Harmful => ShelfRisk::Harmful,
+    };
+    let mut findings: Vec<Finding> = detail.map(|d| d.scan.findings.iter().map(|f| Finding { severity: risk(f.risk), text: f.why.clone().into() }).collect()).unwrap_or_default();
+    if findings.is_empty() && e.findings > 0 {
+        findings.push(Finding { severity: risk(e.risk), text: format!("{} finding(s) in the scan. Open the list view to read them.", e.findings).into() });
+    }
+    if e.tampered {
+        findings.insert(0, Finding { severity: ShelfRisk::Harmful, text: "The files on disk no longer match what was loaded.".into() });
+    }
+    if let Some(why) = e.reason.clone().filter(|_| matches!(e.state, SkillState::Blocked | SkillState::Denied)) {
+        findings.insert(0, Finding { severity: risk(e.risk), text: why.into() });
+    }
+    SkillView {
+        id: e.name.clone().into(),
+        name: e.name.clone().into(),
+        description: e.description.clone().into(),
+        state: match e.state {
+            SkillState::Installed => ShelfState::Installed,
+            SkillState::Scanned => ShelfState::Scanned,
+            SkillState::Proposed => ShelfState::Proposed,
+            SkillState::Held => ShelfState::Held,
+            SkillState::Loaded => ShelfState::Loaded,
+            SkillState::Denied => ShelfState::Denied,
+            SkillState::Blocked => ShelfState::Blocked,
+        },
+        risk: risk(e.risk),
+        source: origin_text(&e.origin).into(),
+        commands: e.commands.iter().map(|c| format!("/{}:{}", e.name, c.name).into()).collect(),
+        findings,
+    }
+}
+
+/// The text a Folder tab hands the daemon: always a path, never read as `owner/repo`.
+pub(super) fn folder_source(text: &str) -> String {
+    let t = text.trim();
+    if t.starts_with("./") || t.starts_with('/') || t.starts_with("../") || t == "." { t.to_string() } else { format!("./{t}") }
+}
+
+fn tone_color(tone: ChipTone, cx: &App) -> Option<gpui::Hsla> {
+    let c = &cx.theme().colors;
+    match tone {
+        ChipTone::Neutral => None,
+        ChipTone::Good => Some(c.success),
+        ChipTone::Warn => Some(c.warning),
+        ChipTone::Bad => Some(c.danger),
+        ChipTone::Info => Some(c.info),
+    }
+}
+
+// ───────────────────────────────── the widget ────────────────────────────────
+
+/// A question the owner must answer in place before something happens.
+enum Confirm {
+    /// Typed override of a block.
+    Override { skill: String, input: Entity<TextInput> },
+    /// A copy of the agent without the shelf.
+    Fresh,
+}
+
+struct Notice {
+    text: String,
+    error: bool,
+}
+
+pub(super) struct SkillsPanel {
+    store: Entity<AppStore>,
+    pinned: Option<AgentId>,
+    view: ItemView,
+    /// Draw the shelf as a bookcase (the default) instead of the List / Grid / Cards.
+    shelf_mode: bool,
+    shelf: Entity<Shelf>,
+    /// What the shelf was last given (it only re-lays-out when this changes).
+    pushed: Vec<(SkillEntry, usize)>,
+    /// Skill whose detail is open.
+    detail: Option<String>,
+    show_all_findings: bool,
+    show_all_files: bool,
+    show_full_body: bool,
+    source: Entity<TextInput>,
+    load_after: bool,
+    confirm: Option<Confirm>,
+    notice: Option<Notice>,
+    /// Keys of requests in flight (`load:name`, `remove:name`, `approve`, `fresh`, ...).
+    busy: HashSet<String>,
+    /// The agent whose shelf was last asked for.
+    fetched: Option<AgentId>,
+    cursor: usize,
+    width: Rc<Cell<f32>>,
+    focus: FocusHandle,
+    scroll: gpui::ScrollHandle,
+    /// `(meta_revision, skills.revision)` last rendered.
+    seen: (u64, u64),
+    _subs: Vec<Subscription>,
+}
+
+impl Widget for SkillsPanel {
+    fn kind(&self) -> SharedString { KIND.into() }
+    fn title(&self, cx: &App) -> SharedString {
+        let s = self.store.read(cx);
+        match resolve_agent(s, self.pinned).and_then(|id| s.agents.get(&id)) {
+            Some(a) => format!("Skills · {}", a.spec.name).into(),
+            None => "Skills".into(),
+        }
+    }
+    fn icon(&self, _: &App) -> Option<SharedString> { Some(ICON.into()) }
+    fn save_state(&self, _: &App) -> Value {
+        let mut state = match self.pinned {
+            Some(id) => json!({ "agent": id.to_string() }),
+            None => json!({}),
+        };
+        self.view.save_into(&mut state);
+        if !self.shelf_mode {
+            state["shelf"] = json!(false);
+        }
+        state
+    }
+    fn focus_handle(&self, _: &App) -> Option<FocusHandle> { Some(self.focus.clone()) }
+}
+
+impl SkillsPanel {
+    fn new(state: Value, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let store = AppStore::global(cx);
+        let pinned = state["agent"].as_str().and_then(|id| id.parse().ok());
+        let source = cx.new(|cx| TextInput::single_line(cx).field("Skill source").placeholder("https://github.com/owner/repo, owner/repo or a folder").mono(true));
+        let dark = cx.theme().appearance == mlc_ui_theme::Appearance::Dark;
+        let shelf = cx.new(|cx| Shelf::new(cx, Vec::new(), dark));
+        shelf.update(cx, |sh, _| sh.install_field = Some(source.clone().into()));
+        let subs = vec![
+            cx.subscribe_in(&shelf, window, |this: &mut Self, _, ev: &ShelfEvent, window, cx| this.on_shelf_event(ev.clone(), window, cx)),
+            // Opening a book fetches its scan once, so the pages can list the findings.
+            cx.observe(&shelf, |this: &mut Self, shelf, cx| {
+                let selected = shelf.read(cx).selected.and_then(|i| shelf.read(cx).skills.get(i).map(|v| v.id.to_string()));
+                if let (Some(name), Some(agent)) = (selected, this.agent(cx))
+                    && this.store.read(cx).skill_detail(agent, &name).is_none()
+                    && !this.busy.contains("show")
+                {
+                    let n = name.clone();
+                    let task = this.store.update(cx, |s, cx| s.skill_show(agent, n, cx));
+                    this.track("show".into(), task, None, cx);
+                }
+            }),
+            cx.observe(&store, |this: &mut Self, store, cx| {
+                let s = store.read(cx);
+                let now = (s.meta_revision, s.skills.revision);
+                if now != this.seen {
+                    this.sync(cx);
+                }
+            }),
+            cx.subscribe(&source, |this: &mut Self, _, ev: &InputEvent, cx| match ev {
+                InputEvent::Submit(_) => this.install(cx),
+                InputEvent::Changed => {
+                    // Typing again clears the last refusal.
+                    if let Some(agent) = this.agent(cx) {
+                        this.store.update(cx, |s, cx| s.dismiss_install_error(agent, cx));
+                    }
+                    cx.notify();
+                }
+            }),
+        ];
+        let mut this = Self {
+            store,
+            pinned,
+            view: ItemView::from_state(&state),
+            shelf_mode: state.get("shelf").and_then(Value::as_bool).unwrap_or(true),
+            shelf,
+            pushed: Vec::new(),
+            detail: None,
+            show_all_findings: false,
+            show_all_files: false,
+            show_full_body: false,
+            source,
+            load_after: false,
+            confirm: None,
+            notice: None,
+            busy: HashSet::new(),
+            fetched: None,
+            cursor: 0,
+            width: Rc::new(Cell::new(0.)),
+            focus: cx.focus_handle(),
+            scroll: gpui::ScrollHandle::new(),
+            seen: (u64::MAX, u64::MAX),
+            _subs: subs,
+        };
+        this.sync(cx);
+        this
+    }
+
+    fn agent(&self, cx: &App) -> Option<AgentId> { resolve_agent(self.store.read(cx), self.pinned) }
+
+    /// Follow the store: fetch the shelf of a newly shown agent, close what no longer exists.
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        let (meta, skills) = {
+            let s = self.store.read(cx);
+            (s.meta_revision, s.skills.revision)
+        };
+        self.seen = (meta, skills);
+        let agent = self.agent(cx);
+        if agent != self.fetched {
+            self.fetched = agent;
+            self.detail = None;
+            self.confirm = None;
+            self.notice = None;
+            self.cursor = 0;
+            self.busy.clear();
+            if let Some(agent) = agent {
+                let s = self.store.read(cx);
+                if s.skills_available() && !s.shelf_known(agent) {
+                    self.store.update(cx, |s, cx| s.refresh_skills(agent, cx)).detach();
+                }
+            }
+        }
+        if let (Some(agent), Some(name)) = (agent, self.detail.clone())
+            && self.store.read(cx).skill(agent, &name).is_none()
+        {
+            self.detail = None;
+        }
+        let n = agent.map(|a| self.store.read(cx).skills_for(a).len()).unwrap_or(0);
+        self.cursor = self.cursor.min(n.saturating_sub(1));
+        self.push_shelf(agent, cx);
+        cx.notify();
+    }
+
+    /// Give the bookcase the agent's shelf (only when it changed, so its animations are not reset).
+    fn push_shelf(&mut self, agent: Option<AgentId>, cx: &mut Context<Self>) {
+        let s = self.store.read(cx);
+        let now: Vec<(SkillEntry, usize)> = agent
+            .map(|a| s.skills_for(a).iter().map(|e| (e.clone(), s.skill_detail(a, &e.name).map_or(0, |d| d.scan.findings.len() + 1))).collect())
+            .unwrap_or_default();
+        let running = agent.and_then(|a| s.skill_install_progress(a)).is_some_and(|p| p.running);
+        let views: Vec<SkillView> =
+            agent.map(|a| now.iter().map(|(e, _)| shelf_view_of(e, s.skill_detail(a, &e.name))).collect()).unwrap_or_default();
+        let changed = now != self.pushed;
+        let first = self.pushed.is_empty();
+        self.pushed = now;
+        self.shelf.update(cx, |sh, cx| {
+            if changed {
+                // New books slide in, except when the whole shelf appears at once.
+                sh.set_skills(views, !first);
+            }
+            let progress = running.then_some(0.5);
+            if sh.install_progress != progress {
+                sh.install_progress = progress;
+            }
+            cx.notify();
+        });
+    }
+
+    fn on_shelf_event(&mut self, ev: ShelfEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(agent) = self.agent(cx) else { return };
+        let approve = matches!(ev, ShelfEvent::Approve(_));
+        match ev {
+            ShelfEvent::Load(name) => self.load(name.to_string(), cx),
+            // The typed confirmation is drawn above the bookcase.
+            ShelfEvent::Override(name) => self.start_override(name.to_string(), window, cx),
+            ShelfEvent::Approve(name) | ShelfEvent::Deny(name) => {
+                if let Some(id) = self.store.read(cx).skill_card(agent, &name).map(|d| d.id) {
+                    if approve {
+                        self.answer("approve", id, DecisionAnswer::Approve { edited_plan: None, grants: None, note: None }, "Approved. The agent resumes.", cx);
+                    } else {
+                        self.answer("reject", id, DecisionAnswer::Reject { reason: Some("rejected on the skills shelf".into()) }, "Rejected.", cx);
+                    }
+                }
+            }
+            ShelfEvent::Install { kind, .. } => {
+                // The drawer's field is our TextInput. A Folder tab means a path, never `owner/repo`.
+                if kind == 2 {
+                    let typed = folder_source(self.source.read(cx).text());
+                    if !self.source.read(cx).text().trim().is_empty() {
+                        self.source.update(cx, |i, cx| i.set_text(typed, cx));
+                    }
+                }
+                self.install(cx);
+                self.shelf.update(cx, |sh, cx| {
+                    sh.drawer_open = false;
+                    cx.notify();
+                });
+            }
+        }
+    }
+
+    fn set_view(&mut self, view: ItemView, cx: &mut Context<Self>) {
+        self.view = view;
+        cx.notify();
+    }
+
+    /// Run a request, track it as busy and show its outcome.
+    fn track<T: 'static>(&mut self, key: String, task: Task<Result<T, String>>, success: Option<String>, cx: &mut Context<Self>) {
+        self.busy.insert(key.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy.remove(&key);
+                match res {
+                    Ok(_) => {
+                        if let Some(text) = success {
+                            this.notice = Some(Notice { text, error: false });
+                        }
+                    }
+                    Err(text) => this.notice = Some(Notice { text, error: true }),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install(&mut self, cx: &mut Context<Self>) {
+        let Some(agent) = self.agent(cx) else { return };
+        let text = self.source.read(cx).text().trim().to_string();
+        if text.is_empty() || self.store.read(cx).skill_install_progress(agent).is_some_and(|p| p.running) {
+            return;
+        }
+        let load = self.load_after;
+        let task = self.store.update(cx, |s, cx| s.skill_install(agent, text, None, load, cx));
+        self.notice = None;
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(list) = &res {
+                    this.source.update(cx, |i, cx| i.clear(cx));
+                    let names: Vec<&str> = list.iter().map(|e| e.name.as_str()).collect();
+                    let text = match (list.len(), load) {
+                        (0, _) => "No SKILL.md was found in that source.".to_string(),
+                        (_, true) => format!("Shelved {} and asked the agent to plan the load.", names.join(", ")),
+                        (_, false) => format!("Shelved {}. Load it when you are ready.", names.join(", ")),
+                    };
+                    this.notice = Some(Notice { text, error: list.is_empty() });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn load(&mut self, name: String, cx: &mut Context<Self>) {
+        let Some(agent) = self.agent(cx) else { return };
+        let n = name.clone();
+        let task = self.store.update(cx, |s, cx| s.skill_load(agent, n, cx));
+        self.track(format!("load:{name}"), task, Some(format!("Asked the agent to plan the load of {name}.")), cx);
+    }
+
+    fn remove(&mut self, name: String, cx: &mut Context<Self>) {
+        let Some(agent) = self.agent(cx) else { return };
+        let n = name.clone();
+        let task = self.store.update(cx, |s, cx| s.skill_remove(agent, n, cx));
+        if self.detail.as_deref() == Some(&name) {
+            self.detail = None;
+        }
+        self.track(format!("remove:{name}"), task, Some(format!("Removed {name}.")), cx);
+    }
+
+    fn start_override(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| TextInput::single_line(cx).field("Skill name").placeholder(name.clone()).mono(true));
+        cx.subscribe(&input, |this: &mut Self, _, ev: &InputEvent, cx| match ev {
+            InputEvent::Submit(_) => this.finish_override(cx),
+            InputEvent::Changed => cx.notify(),
+        })
+        .detach();
+        let focus = input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        self.confirm = Some(Confirm::Override { skill: name, input });
+        cx.notify();
+    }
+
+    fn finish_override(&mut self, cx: &mut Context<Self>) {
+        let Some(Confirm::Override { skill, input }) = &self.confirm else { return };
+        let typed = input.read(cx).text().to_string();
+        if !override_enabled(skill, &typed) {
+            return;
+        }
+        let skill = skill.clone();
+        self.confirm = None;
+        let Some(agent) = self.agent(cx) else { return };
+        let n = skill.clone();
+        let task = self.store.update(cx, |s, cx| s.skill_override(agent, n, typed, cx));
+        self.track(format!("override:{skill}"), task, Some(format!("Block on {skill} overridden (logged). Load it when you are ready.")), cx);
+    }
+
+    fn answer(&mut self, key: &str, id: mlc_protocol::DecisionId, answer: DecisionAnswer, done: &str, cx: &mut Context<Self>) {
+        let task = self.store.update(cx, |s, cx| s.answer_decision(id, answer, cx));
+        self.track(key.to_string(), task, Some(done.to_string()), cx);
+    }
+
+    fn fresh(&mut self, with_history: bool, cx: &mut Context<Self>) {
+        let Some(agent) = self.agent(cx) else { return };
+        self.confirm = None;
+        // Selecting the copy reveals it (the store does that); errors show here.
+        let task = self.store.update(cx, |s, cx| s.fresh_agent_without_skills(agent, with_history, cx));
+        self.track("fresh".into(), task, Some("Created a new agent without these skills.".into()), cx);
+    }
+
+    fn open_agent_room(&self, agent: AgentId, cx: &mut Context<Self>) {
+        let Some(room) = self.store.read(cx).agents.get(&agent).map(|a| a.room) else { return };
+        self.store.update(cx, |s, cx| s.select_room(Some(room), cx));
+    }
+
+    fn open_detail(&mut self, name: String, cx: &mut Context<Self>) {
+        let Some(agent) = self.agent(cx) else { return };
+        self.show_all_findings = false;
+        self.show_all_files = false;
+        self.show_full_body = false;
+        let n = name.clone();
+        self.detail = Some(name);
+        let task = self.store.update(cx, |s, cx| s.skill_show(agent, n, cx));
+        self.track("show".into(), task, None, cx);
+    }
+
+    fn copy(&mut self, text: String, what: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.notice = Some(Notice { text: format!("Copied {what}."), error: false });
+        cx.notify();
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if ev.keystroke.modifiers.modified() {
+            return;
+        }
+        let key = ev.keystroke.key.as_str();
+        if key == "escape" {
+            if self.confirm.take().is_some() || self.detail.take().is_some() {
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
+        let Some(agent) = self.agent(cx) else { return };
+        if self.shelf_mode || self.detail.is_some() || self.confirm.is_some() || self.source.read(cx).is_focused(window) {
+            return;
+        }
+        let names: Vec<String> = self.ordered(agent, cx).into_iter().map(|e| e.name).collect();
+        if key == "enter" {
+            if let Some(name) = names.get(self.cursor).cloned() {
+                self.open_detail(name, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        let cols = items::columns(self.view, self.width.get());
+        if let Some(next) = items::step(self.view, key, false, false, self.cursor, names.len(), cols) {
+            self.cursor = next;
+            self.scroll.scroll_to_item(next);
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    /// The shelf in display order: blocked and harmful last (the order of the daemon otherwise).
+    fn ordered(&self, agent: AgentId, cx: &App) -> Vec<SkillEntry> {
+        let mut v = self.store.read(cx).skills_for(agent).to_vec();
+        v.sort_by_key(|e| e.state == SkillState::Blocked || e.risk == SkillRisk::Harmful);
+        v
+    }
+}
+
+// ───────────────────────────────── rendering ────────────────────────────────
+
+fn column() -> Div { div().flex().flex_col().min_w_0() }
+fn row() -> Div { div().flex().items_center().min_w_0().gap(px(6.)) }
+
+impl Render for SkillsPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme();
+        let agent = self.agent(cx);
+        let body = match agent {
+            None => self.centered("Select an agent's room, or pin this panel to an agent from its menu.", cx).into_any_element(),
+            Some(_) if !self.store.read(cx).skills_available() => {
+                self.centered("This mlcd does not provide skills yet. Update it (Settings, Updates) and reconnect.", cx).into_any_element()
+            }
+            Some(agent) => match &self.detail {
+                Some(name) => self.detail_view(agent, name.clone(), cx),
+                None => self.shelf_view(agent, window, cx),
+            },
+        };
+        let mut root = mlc_ui_kit::panel::body(cx)
+            .id("skills-panel")
+            .key_context("SkillsPanel")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .gap(px(8.));
+        if let Some(agent) = agent.filter(|a| self.store.read(cx).skills_available() && self.store.read(cx).agents.contains_key(a)) {
+            root = root.child(self.header(agent, cx));
+            if let Some(confirm) = self.confirm_strip(agent, cx) {
+                root = root.child(confirm);
+            }
+            if self.detail.is_none() && !self.shelf_mode {
+                root = root.child(self.install_box(agent, cx));
+            }
+            // The bookcase has its own install drawer: a refusal still shows here.
+            if self.shelf_mode
+                && let Some(e) = self.store.read(cx).skill_install_progress(agent).and_then(|p| p.error.clone())
+            {
+                root = root.child(self.notice_strip(&Notice { text: format!("Could not add it: {e}"), error: true }, cx));
+            }
+            if let Some(n) = &self.notice {
+                root = root.child(self.notice_strip(n, cx));
+            }
+        }
+        let _ = t;
+        root.child(body)
+    }
+}
+
+impl SkillsPanel {
+    fn centered(&self, text: &'static str, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        div().flex_1().flex().items_center().justify_center().p(px(24.)).text_size(t.metrics.text_sm).text_color(t.colors.text_muted).child(text)
+    }
+
+    fn header(&self, agent: AgentId, cx: &Context<Self>) -> AnyElement {
+        let s = self.store.read(cx);
+        let t = cx.theme();
+        let name = s.agents.get(&agent).map(|a| a.spec.name.clone()).unwrap_or_default();
+        let summary: ShelfSummary = s.shelf_summary(agent);
+        let waiting = s.pending_decisions_of(agent).len();
+        row()
+            .flex_none()
+            .flex_wrap()
+            .gap(px(8.))
+            .child(div().min_w_0().truncate().text_size(t.metrics.text_base).font_weight(FontWeight::SEMIBOLD).child(name))
+            .when_some(summary.chip(), |d, chip| d.child(Chip::new(chip).icon(ICON)))
+            .when(summary.loaded > 0, |d| d.child(Chip::new(format!("{} loaded", summary.loaded)).color(t.colors.success)))
+            .when(waiting > 0, |d| d.child(Chip::new(format!("{waiting} waiting for you")).color(t.colors.warning)))
+            .child(div().flex_1())
+            .when(self.detail.is_none() && self.shelf_mode, |d| {
+                d.child(
+                    Button::primary("shelf-add", "Add skill").size(ButtonSize::Sm).icon(icons::PLUS).on_click(cx.listener(|this, _, window, cx| {
+                        let focus = this.source.read(cx).focus_handle(cx);
+                        this.shelf.update(cx, |sh, cx| {
+                            sh.drawer_open = !sh.drawer_open;
+                            cx.notify();
+                        });
+                        window.focus(&focus, cx);
+                    })),
+                )
+            })
+            .when(self.detail.is_none(), |d| {
+                let this = cx.entity().downgrade();
+                let shelf_on = Button::subtle("mode-shelf", "Shelf")
+                    .size(ButtonSize::Sm)
+                    .selected(self.shelf_mode)
+                    .tooltip("Draw the skills as books on a bookcase")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.shelf_mode = !this.shelf_mode;
+                        cx.notify();
+                    }));
+                d.child(shelf_on).when(!self.shelf_mode, |d| {
+                    d.child(ItemViewSwitch::new("skills-view", self.view).on_change(move |view, _, cx| {
+                        let _ = this.update(cx, |p, cx| p.set_view(view, cx));
+                    }))
+                })
+            })
+            .child(
+                Button::subtle("fresh-agent", "New agent without skills")
+                    .size(ButtonSize::Sm)
+                    .icon(icons::FORK)
+                    .disabled(self.busy.contains("fresh"))
+                    .tooltip("Copy this agent (same model and settings) with an empty shelf. Loaded skills cannot be unloaded, this is how you get rid of them.")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.confirm = Some(Confirm::Fresh);
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn install_box(&self, agent: AgentId, cx: &Context<Self>) -> AnyElement {
+        let s = self.store.read(cx);
+        let t = cx.theme();
+        let c = &t.colors;
+        let progress = s.skill_install_progress(agent);
+        let running = progress.is_some_and(|p| p.running);
+        let text = self.source.read(cx).text().to_string();
+        let hint = source_hint(&text);
+        let (hint_text, hint_bad) = match &hint {
+            SourceHint::Empty => (format!("A git URL, owner/repo, or a folder of {}'s working copy. Nothing runs: it is copied and scanned.", s.agents.get(&agent).map(|a| a.spec.name.as_str()).unwrap_or("the agent")), false),
+            SourceHint::Git(url) => (format!("Will clone {url} (sandboxed) and scan every SKILL.md found."), false),
+            SourceHint::Folder(p) => (format!("Will copy ./{p} from the working copy and scan it."), false),
+            SourceHint::Invalid(e) => (e.clone(), true),
+        };
+        let error = progress.and_then(|p| p.error.clone());
+        column()
+            .flex_none()
+            .gap(px(6.))
+            .p(px(10.))
+            .rounded(t.metrics.radius)
+            .border_1()
+            .border_color(c.border)
+            .bg(c.surface)
+            .child(
+                row()
+                    .child(div().flex_1().min_w_0().child(self.source.clone()))
+                    .child(
+                        Button::primary("skill-add", if running { "Adding..." } else { "Add skill" })
+                            .icon(icons::PLUS)
+                            .disabled(running || matches!(hint, SourceHint::Empty | SourceHint::Invalid(_)))
+                            .on_click(cx.listener(|this, _, _, cx| this.install(cx))),
+                    ),
+            )
+            .child(
+                row()
+                    .flex_wrap()
+                    .child(
+                        Switch::new("skill-load-after", self.load_after)
+                            .label("Load after install")
+                            .on_change({
+                                let this = cx.entity().downgrade();
+                                move |on, _, cx| {
+                                    let on = *on;
+                                    let _ = this.update(cx, |p, cx| {
+                                        p.load_after = on;
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                    )
+                    .child(div().text_size(t.metrics.text_xs).text_color(c.text_faint).child("The agent must submit a plan first; you approve it.")),
+            )
+            .child(match (running, error) {
+                (true, _) => Spinner::new("skill-install").label("Cloning and scanning. Nothing from it runs.").into_any_element(),
+                (_, Some(e)) => div().text_size(t.metrics.text_sm).text_color(c.danger).child(format!("Could not add it: {e}")).into_any_element(),
+                _ => div()
+                    .text_size(t.metrics.text_xs)
+                    .text_color(if hint_bad { c.danger } else { c.text_muted })
+                    .child(hint_text)
+                    .into_any_element(),
+            })
+            .into_any_element()
+    }
+
+    fn notice_strip(&self, n: &Notice, cx: &Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let color = if n.error { t.colors.danger } else { t.colors.success };
+        row()
+            .flex_none()
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(t.metrics.radius_sm)
+            .border_1()
+            .border_color(color.opacity(0.4))
+            .bg(color.opacity(0.1))
+            .child(div().flex_1().min_w_0().text_size(t.metrics.text_sm).child(n.text.clone()))
+            .child(Button::ghost("notice-x", "").icon(icons::CLOSE).size(ButtonSize::Xs).tooltip("Dismiss").on_click(cx.listener(|this, _, _, cx| {
+                this.notice = None;
+                cx.notify();
+            })))
+            .into_any_element()
+    }
+
+    /// The inline question above the list (typed override, or the new-agent explanation).
+    fn confirm_strip(&self, agent: AgentId, cx: &Context<Self>) -> Option<AnyElement> {
+        let t = cx.theme();
+        let c = &t.colors;
+        let frame = |color: gpui::Hsla| {
+            column().flex_none().gap(px(8.)).p(px(12.)).rounded(t.metrics.radius).border_1().border_color(color.opacity(0.5)).bg(color.opacity(0.08))
+        };
+        match self.confirm.as_ref()? {
+            Confirm::Override { skill, input } => {
+                let typed = input.read(cx).text().to_string();
+                let ok = override_enabled(skill, &typed);
+                let reason = self.store.read(cx).skill(agent, skill).and_then(|e| e.reason.clone()).unwrap_or_default();
+                Some(
+                    frame(c.danger)
+                        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c.danger).child(format!("Override the block on {skill}?")))
+                        .child(div().text_size(t.metrics.text_sm).text_color(c.text_muted).child(
+                            "The scan found something harmful. Overriding is logged. The skill still needs a plan and your approval before it loads, and the card shows the findings again.",
+                        ))
+                        .when(!reason.is_empty(), |d| d.child(div().text_size(t.metrics.text_sm).child(reason)))
+                        .child(div().text_size(t.metrics.text_sm).child(format!("Type {skill} to confirm.")))
+                        .child(input.clone())
+                        .child(
+                            row()
+                                .child(div().flex_1())
+                                .child(Button::ghost("override-cancel", "Cancel").on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirm = None;
+                                    cx.notify();
+                                })))
+                                .child(
+                                    Button::new("override-go", "Override block")
+                                        .variant(ButtonVariant::Danger)
+                                        .disabled(!ok)
+                                        .on_click(cx.listener(|this, _, _, cx| this.finish_override(cx))),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            Confirm::Fresh => {
+                let name = self.store.read(cx).agents.get(&agent).map(|a| a.spec.name.clone()).unwrap_or_default();
+                Some(
+                    frame(c.accent)
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("New agent without {name}'s skills")))
+                        .child(div().text_size(t.metrics.text_sm).text_color(c.text_muted).child(format!(
+                            "{LOADING_IS_PERMANENT} This copies {name} (model, tuning, soul) into a new room with an empty shelf. {name} keeps its skills."
+                        )))
+                        .child(
+                            row()
+                                .flex_wrap()
+                                .child(div().flex_1())
+                                .child(Button::ghost("fresh-cancel", "Cancel").on_click(cx.listener(|this, _, _, cx| {
+                                    this.confirm = None;
+                                    cx.notify();
+                                })))
+                                .child(Button::subtle("fresh-history", "Copy with conversation").on_click(cx.listener(|this, _, _, cx| this.fresh(true, cx))))
+                                .child(Button::primary("fresh-go", "Create clean agent").on_click(cx.listener(|this, _, _, cx| this.fresh(false, cx)))),
+                        )
+                        .into_any_element(),
+                )
+            }
+        }
+    }
+
+    // ───────────────────────────── the shelf ─────────────────────────────
+
+    fn shelf_view(&self, agent: AgentId, _window: &mut Window, cx: &Context<Self>) -> AnyElement {
+        if self.shelf_mode {
+            return div().flex_1().min_h_0().min_w_0().child(self.shelf.clone()).into_any_element();
+        }
+        let entries = self.ordered(agent, cx);
+        if entries.is_empty() {
+            let t = cx.theme();
+            let known = self.store.read(cx).shelf_known(agent);
+            return column()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .p(px(24.))
+                .child(div().text_size(px(28.)).text_color(t.colors.text_faint).child(ICON))
+                .child(
+                    div()
+                        .max_w(px(420.))
+                        .text_center()
+                        .text_size(t.metrics.text_sm)
+                        .text_color(t.colors.text_muted)
+                        .child(if known { EMPTY } else { "Loading the shelf..." }),
+                )
+                .into_any_element();
+        }
+        let items: Vec<AnyElement> = entries.iter().enumerate().map(|(ix, e)| self.skill_card(e, ix, cx)).collect();
+        ItemCollection::new("skills-items", self.view, items).measure(self.width.clone()).track_scroll(&self.scroll).into_any_element()
+    }
+
+    fn skill_card(&self, e: &SkillEntry, ix: usize, cx: &Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let c = &t.colors;
+        let chip = SkillChip::of(e);
+        let actions = SkillActions::of(e);
+        let name = e.name.clone();
+        let selected = ix == self.cursor;
+        let busy = |what: &str| self.busy.contains(&format!("{what}:{name}"));
+        let compact = self.view == ItemView::Grid;
+        let open = {
+            let n = name.clone();
+            cx.listener(move |this, _, _, cx| {
+                this.cursor = ix;
+                this.open_detail(n.clone(), cx)
+            })
+        };
+        let button = |id: &'static str, label: &'static str| Button::subtle((id, ix), label).size(ButtonSize::Xs);
+        column()
+            .id(("skill-card", ix))
+            .debug_selector({
+                let n = name.clone();
+                move || format!("skill-card:{n}")
+            })
+            .role(gpui::Role::ListItem)
+            .aria_label(format!("{}, {}, {}", e.name, chip.word, kit_risk(e.risk).word()))
+            .gap(px(6.))
+            .p(px(10.))
+            .rounded(t.metrics.radius)
+            .border_1()
+            .border_color(if selected { c.accent } else { c.border })
+            .bg(c.surface)
+            .when(e.state == SkillState::Loaded && !e.tampered, |d| d.border_l_2().border_color(c.success))
+            .when(e.state == SkillState::Blocked || e.tampered, |d| d.border_color(c.danger.opacity(0.6)))
+            .child(
+                row()
+                    .id(("skill-head", ix))
+                    .cursor_pointer()
+                    .on_click(open)
+                    .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(e.name.clone()))
+                    .child(match tone_color(chip.tone, cx) {
+                        Some(color) => Chip::new(chip.word).color(color),
+                        None => Chip::new(chip.word),
+                    }),
+            )
+            .child(div().text_size(t.metrics.text_sm).text_color(c.text_muted).line_clamp(if compact { 2 } else { 3 }).child(e.description.clone()))
+            .child(row().flex_wrap().child(RiskBadge::new(kit_risk(e.risk)).findings(e.findings)).child(
+                div().text_size(t.metrics.text_xs).text_color(c.text_faint).font_family(t.fonts.mono.clone()).child(e.hash.clone()),
+            ))
+            .when(!compact, |d| {
+                d.child(
+                    div()
+                        .text_size(t.metrics.text_xs)
+                        .text_color(c.text_faint)
+                        .truncate()
+                        .child(format!("{} · {} command{}", origin_text(&e.origin), e.commands.len(), if e.commands.len() == 1 { "" } else { "s" })),
+                )
+            })
+            .when_some(e.reason.clone().filter(|_| matches!(e.state, SkillState::Blocked | SkillState::Denied)), |d, why| {
+                d.child(div().text_size(t.metrics.text_xs).text_color(c.danger).child(why))
+            })
+            .when(actions.copy_commands, |d| {
+                d.child(row().flex_wrap().gap(px(4.)).children(e.commands.iter().enumerate().map(|(ci, cmd)| {
+                    let slash = format!("/{}:{}", e.name, cmd.name);
+                    let copy = slash.clone();
+                    Chip::new(slash.clone())
+                        .id(("skill-cmd", ix * 100 + ci))
+                        .tooltip(format!("{} Click to copy.", cmd.description))
+                        .on_click(cx.listener(move |this, _, _, cx| this.copy(copy.clone(), "the command", cx)))
+                })))
+            })
+            .child(
+                row()
+                    .flex_wrap()
+                    .gap(px(4.))
+                    .when(actions.load, |d| {
+                        let n = name.clone();
+                        d.child(
+                            Button::primary(("skill-load", ix), "Load...")
+                                .size(ButtonSize::Xs)
+                                .disabled(busy("load"))
+                                .tooltip(LOADING_IS_PERMANENT)
+                                .on_click(cx.listener(move |this, _, _, cx| this.load(n.clone(), cx))),
+                        )
+                    })
+                    .when(actions.open_card, |d| {
+                        let n = name.clone();
+                        d.child(button("skill-review", "Review and decide").on_click(cx.listener(move |this, _, _, cx| this.open_detail(n.clone(), cx))))
+                    })
+                    .when(actions.override_block, |d| {
+                        let n = name.clone();
+                        d.child(
+                            Button::new(("skill-override", ix), "Override...")
+                                .variant(ButtonVariant::Danger)
+                                .size(ButtonSize::Xs)
+                                .on_click(cx.listener(move |this, _, window, cx| this.start_override(n.clone(), window, cx))),
+                        )
+                    })
+                    .child(button("skill-inspect", "Inspect").on_click({
+                        let n = name.clone();
+                        cx.listener(move |this, _, _, cx| this.open_detail(n.clone(), cx))
+                    }))
+                    .when(actions.remove, |d| {
+                        let n = name.clone();
+                        d.child(
+                            Button::ghost(("skill-remove", ix), "Remove")
+                                .size(ButtonSize::Xs)
+                                .disabled(busy("remove"))
+                                .on_click(cx.listener(move |this, _, _, cx| this.remove(n.clone(), cx))),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    // ───────────────────────────── the detail ─────────────────────────────
+
+    fn detail_view(&self, agent: AgentId, name: String, cx: &Context<Self>) -> AnyElement {
+        let s = self.store.read(cx);
+        let t = cx.theme();
+        let c = &t.colors;
+        let Some(entry) = s.skill(agent, &name).cloned() else { return self.centered("This skill is gone.", cx).into_any_element() };
+        let detail: Option<SkillDetail> = s.skill_detail(agent, &name).cloned();
+        let actions = SkillActions::of(&entry);
+        let chip = SkillChip::of(&entry);
+        let card = s.skill_card(agent, &name).cloned();
+        let busy = |k: &str| self.busy.contains(k);
+
+        let heading = |text: &'static str| div().mt(px(6.)).text_size(t.metrics.text_xs).font_weight(FontWeight::SEMIBOLD).text_color(c.text_muted).child(text);
+        let mono = || div().font_family(t.fonts.mono.clone()).text_size(t.metrics.text_xs);
+
+        let mut view = column()
+            .id("skill-detail")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap(px(6.))
+            .pb(px(12.))
+            .child(
+                row()
+                    .child(Button::ghost("detail-back", "All skills").icon(icons::CARET_RIGHT).size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| {
+                        this.detail = None;
+                        cx.notify();
+                    })))
+                    .child(div().flex_1()),
+            )
+            .child(
+                row()
+                    .flex_wrap()
+                    .child(div().text_size(t.metrics.text_lg).font_weight(FontWeight::SEMIBOLD).child(entry.name.clone()))
+                    .child(match tone_color(chip.tone, cx) {
+                        Some(color) => Chip::new(chip.word).color(color),
+                        None => Chip::new(chip.word),
+                    })
+                    .child(RiskBadge::new(kit_risk(entry.risk)).findings(entry.findings))
+                    .child(mono().text_color(c.text_faint).child(entry.hash.clone())),
+            )
+            .child(div().text_size(t.metrics.text_sm).text_color(c.text_muted).child(entry.description.clone()))
+            .child(div().text_size(t.metrics.text_xs).text_color(c.text_faint).child(origin_text(&entry.origin)));
+        if entry.tampered {
+            view = view.child(
+                div().text_size(t.metrics.text_sm).text_color(c.danger).child("The files on disk no longer match what was loaded. Its commands refuse and its text is not given to the agent."),
+            );
+        }
+        if let Some(why) = entry.reason.clone().filter(|_| matches!(entry.state, SkillState::Blocked | SkillState::Denied)) {
+            view = view.child(div().text_size(t.metrics.text_sm).text_color(c.danger).child(why));
+        }
+
+        // The decision: the whole bundle is on screen before the buttons.
+        let requested = grant_lines(&entry.requested);
+        if !requested.is_empty() || card.is_some() {
+            view = view.child(heading("ASKS FOR")).children(requested.iter().map(|l| row().text_size(t.metrics.text_sm).child(icons::CHECK).child(l.clone())));
+            if requested.is_empty() {
+                view = view.child(div().text_size(t.metrics.text_sm).text_color(c.text_muted).child("No extra permissions."));
+            }
+        }
+        if let Some(d) = &card {
+            let id = d.id;
+            view = view.child(
+                column()
+                    .gap(px(6.))
+                    .p(px(10.))
+                    .rounded(t.metrics.radius)
+                    .border_1()
+                    .border_color(c.warning.opacity(0.5))
+                    .bg(c.warning.opacity(0.08))
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Waiting for your decision"))
+                    .child(div().text_size(t.metrics.text_sm).text_color(c.text_muted).child(format!(
+                        "Until you decide, its commands do nothing and the agent works on something else. {LOADING_IS_PERMANENT}"
+                    )))
+                    .child(
+                        row()
+                            .flex_wrap()
+                            .child(
+                                Button::primary("approve-skill", "Approve and load for good")
+                                    .disabled(busy("approve"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.answer("approve", id, DecisionAnswer::Approve { edited_plan: None, grants: None, note: None }, "Approved. The agent resumes.", cx)
+                                    })),
+                            )
+                            .child(Button::new("reject-skill", "Reject").variant(ButtonVariant::Danger).disabled(busy("reject")).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.answer("reject", id, DecisionAnswer::Reject { reason: Some("rejected in the Skills panel".into()) }, "Rejected.", cx)
+                                }),
+                            ))
+                            .child(Button::ghost("open-room", "Open the chat card").on_click(cx.listener(move |this, _, _, cx| this.open_agent_room(agent, cx)))),
+                    ),
+            );
+        } else if entry.state == SkillState::Proposed {
+            view = view.child(div().text_size(t.metrics.text_sm).text_color(c.info).child("Waiting for the agent to submit its plan."));
+        }
+        if actions.load || actions.override_block || actions.remove {
+            let n = entry.name.clone();
+            view = view.child(
+                row()
+                    .flex_wrap()
+                    .when(actions.load, |d| {
+                        let n = n.clone();
+                        d.child(Button::primary("detail-load", "Load...").tooltip(LOADING_IS_PERMANENT).disabled(busy(&format!("load:{n}"))).on_click(
+                            cx.listener(move |this, _, _, cx| this.load(n.clone(), cx)),
+                        ))
+                    })
+                    .when(actions.override_block, |d| {
+                        let n = n.clone();
+                        d.child(Button::new("detail-override", "Override...").variant(ButtonVariant::Danger).on_click(
+                            cx.listener(move |this, _, window, cx| this.start_override(n.clone(), window, cx)),
+                        ))
+                    })
+                    .when(actions.remove, |d| {
+                        let n = n.clone();
+                        d.child(Button::ghost("detail-remove", "Remove").on_click(cx.listener(move |this, _, _, cx| this.remove(n.clone(), cx))))
+                    }),
+            );
+        }
+        if entry.state == SkillState::Loaded {
+            let granted = grant_lines(&entry.granted);
+            view = view.child(heading("GRANTED")).child(div().text_size(t.metrics.text_sm).text_color(c.text_muted).child(if granted.is_empty() {
+                "No extra permissions: tools ask as usual.".to_string()
+            } else {
+                granted.join(" · ")
+            }));
+        }
+
+        // Commands.
+        if !entry.commands.is_empty() {
+            let loaded = actions.copy_commands;
+            view = view.child(heading(if loaded { "COMMANDS (click to copy)" } else { "COMMANDS (after loading)" })).children(entry.commands.iter().enumerate().map(|(ci, cmd)| {
+                let slash = format!("/{}:{}", entry.name, cmd.name);
+                let copy = slash.clone();
+                row()
+                    .id(("detail-cmd", ci))
+                    .when(loaded, |d| d.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.copy(copy.clone(), "the command", cx))))
+                    .child(mono().text_color(if loaded { c.text } else { c.text_muted }).child(format!("{slash}{}", cmd.args_hint.as_deref().map(|h| format!(" {h}")).unwrap_or_default())))
+                    .child(div().flex_1().min_w_0().truncate().text_size(t.metrics.text_xs).text_color(c.text_faint).child(cmd.description.clone()))
+            }));
+        }
+
+        match detail {
+            None => {
+                view = view.child(if busy("show") {
+                    Spinner::new("detail-loading").label("Loading the scan and files...").into_any_element()
+                } else {
+                    div().text_size(t.metrics.text_sm).text_color(c.text_muted).child("The scan report is not available.").into_any_element()
+                });
+            }
+            Some(d) => {
+                // The agent's plan.
+                if let Some(plan) = &d.plan {
+                    view = view.child(heading("THE AGENT'S PLAN")).child(div().text_size(t.metrics.text_sm).child(plan.goal.clone())).children(
+                        plan.steps.iter().enumerate().map(|(i, step)| {
+                            column()
+                                .child(div().text_size(t.metrics.text_sm).child(format!("{}. {}", i + 1, step.what)))
+                                .when(!step.tools.is_empty() || !step.files.is_empty(), |d| {
+                                    d.child(mono().pl(px(14.)).text_color(c.text_faint).child(step.tools.iter().chain(step.files.iter()).cloned().collect::<Vec<_>>().join("  ")))
+                                })
+                        }),
+                    );
+                }
+                // The scan.
+                let total = d.scan.total_findings.max(d.scan.findings.len() as u32);
+                view = view.child(heading("SCAN")).child(div().text_size(t.metrics.text_xs).text_color(c.text_faint).child(format!(
+                    "{} files, {}, scanned statically (nothing was run). {} finding{}.",
+                    d.scan.files,
+                    human_bytes(d.scan.bytes),
+                    total,
+                    if total == 1 { "" } else { "s" }
+                )));
+                let shown = if self.show_all_findings { d.scan.findings.len() } else { d.scan.findings.len().min(5) };
+                view = view.children(d.scan.findings.iter().take(shown).enumerate().map(|(i, f)| self.finding(f, i, cx)));
+                if d.scan.findings.len() > shown {
+                    view = view.child(Button::ghost("more-findings", format!("Show all {total}")).size(ButtonSize::Xs).on_click(cx.listener(|this, _, _, cx| {
+                        this.show_all_findings = true;
+                        cx.notify();
+                    })));
+                }
+                // The files.
+                view = view.child(heading("FILES"));
+                let nfiles = if self.show_all_files { d.files.len() } else { d.files.len().min(10) };
+                view = view.children(d.files.iter().take(nfiles).map(|f| {
+                    row()
+                        .child(mono().flex_1().min_w_0().truncate().child(f.path.clone()))
+                        .when(f.executable, |d| d.child(Chip::new("exec").color(c.warning)))
+                        .child(mono().text_color(c.text_faint).child(human_bytes(f.size)))
+                }));
+                if d.files.len() > nfiles {
+                    view = view.child(Button::ghost("more-files", format!("{} more", d.files.len() - nfiles)).size(ButtonSize::Xs).on_click(cx.listener(|this, _, _, cx| {
+                        this.show_all_files = true;
+                        cx.notify();
+                    })));
+                }
+                // SKILL.md, as code: it is untrusted text, never markdown.
+                view = view.child(heading("SKILL.MD"));
+                let lines: Vec<&str> = d.body.lines().collect();
+                let cut = if self.show_full_body { lines.len() } else { lines.len().min(24) };
+                view = view.child(
+                    column().p(px(8.)).rounded(t.metrics.radius_sm).bg(c.code_bg).text_color(c.code_text).gap(px(1.)).children(
+                        lines.iter().take(cut).map(|l| mono().whitespace_normal().child(if l.is_empty() { " ".to_string() } else { l.to_string() })),
+                    ),
+                );
+                if lines.len() > cut {
+                    view = view.child(Button::ghost("more-body", format!("Show the other {} lines", lines.len() - cut)).size(ButtonSize::Xs).on_click(cx.listener(|this, _, _, cx| {
+                        this.show_full_body = true;
+                        cx.notify();
+                    })));
+                }
+                // History.
+                if !d.history.is_empty() {
+                    view = view.child(heading("HISTORY")).children(d.history.iter().rev().take(12).map(|h| {
+                        div().text_size(t.metrics.text_xs).text_color(c.text_muted).child(format!(
+                            "{} -> {} by {}{}",
+                            h.from.label(),
+                            h.to.label(),
+                            h.by,
+                            if h.note.is_empty() { String::new() } else { format!(": {}", h.note) }
+                        ))
+                    }));
+                }
+            }
+        }
+        view.into_any_element()
+    }
+
+    fn finding(&self, f: &SkillFinding, i: usize, cx: &Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let c = &t.colors;
+        let risk = kit_risk(f.risk);
+        let place = match f.line {
+            Some(l) => format!("{}:{l}", f.file),
+            None => f.file.clone(),
+        };
+        column()
+            .id(("finding", i))
+            .gap(px(2.))
+            .p(px(8.))
+            .rounded(t.metrics.radius_sm)
+            .border_1()
+            .border_color(c.border)
+            .child(
+                row()
+                    .flex_wrap()
+                    .child(RiskBadge::new(risk))
+                    .child(div().font_family(t.fonts.mono.clone()).text_size(t.metrics.text_xs).child(f.rule.clone()))
+                    .child(div().font_family(t.fonts.mono.clone()).text_size(t.metrics.text_xs).text_color(c.text_faint).child(place)),
+            )
+            .child(div().text_size(t.metrics.text_sm).child(f.why.clone()))
+            .when(!f.excerpt.is_empty(), |d| {
+                d.child(
+                    div()
+                        .p(px(6.))
+                        .rounded(t.metrics.radius_sm)
+                        .bg(c.code_bg)
+                        .text_color(c.code_text)
+                        .font_family(t.fonts.mono.clone())
+                        .text_size(t.metrics.text_xs)
+                        .whitespace_normal()
+                        .child(f.excerpt.clone()),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::tools::testing::{mock_store, pump};
+    use gpui::{TestAppContext, VisualTestContext};
+    use mlc_protocol::*;
+
+    fn entry(name: &str, state: SkillState, risk: SkillRisk) -> SkillEntry {
+        SkillEntry {
+            name: name.into(),
+            description: format!("{name} does a thing"),
+            state,
+            risk,
+            findings: if risk == SkillRisk::Harmless { 0 } else { 2 },
+            hash: "0123456789ab".into(),
+            origin: SkillOrigin { url: Some("https://github.com/acme/skills".into()), subdir: name.into(), ..Default::default() },
+            commands: vec![SkillCommand {
+                name: "run".into(),
+                description: "run it".into(),
+                args_hint: None,
+                kind: SkillCommandKind::Script { path: "scripts/run.sh".into() },
+            }],
+            requested: SkillGrants { network: true, tools: vec!["write_file".into()], paths: vec![] },
+            granted: SkillGrants::default(),
+            installed_ms: 1,
+            loaded_ms: None,
+            decision: None,
+            tampered: false,
+            reason: (state == SkillState::Blocked).then(|| "curl | sh in scripts/setup.sh".to_string()),
+        }
+    }
+
+    #[test]
+    fn grants_and_origins_read_as_sentences() {
+        let g = SkillGrants { network: true, tools: vec!["write_file".into()], paths: vec!["/tmp/out".into()] };
+        assert_eq!(grant_lines(&g), ["Network access for its scripts", "Use write_file without asking", "Write to /tmp/out"]);
+        assert!(grant_lines(&SkillGrants::default()).is_empty());
+        let o = SkillOrigin { url: Some("https://github.com/a/b".into()), rev: Some("v1".into()), subdir: "pdf".into(), ..Default::default() };
+        assert_eq!(origin_text(&o), "github.com/a/b @ v1 / pdf");
+        assert_eq!(origin_text(&SkillOrigin { path: Some("skills/x".into()), ..Default::default() }), "from the working copy: skills/x");
+        assert_eq!(origin_text(&SkillOrigin::default()), "unknown source");
+        assert_eq!(human_bytes(1023), "1023 B");
+        assert_eq!(human_bytes(2048), "2.0 KiB");
+        assert_eq!(human_bytes(3 * 1_048_576), "3.0 MiB");
+    }
+
+    #[gpui::test]
+    fn the_panel_shows_each_agents_own_shelf_and_follows_events(cx: &mut TestAppContext) {
+        let (store, src) = mock_store(cx);
+        let agents: Vec<AgentId> = store.read_with(cx, |s, _| s.agents_sorted(None).into_iter().map(|a| a.id).take(2).collect());
+        let (a, b) = (agents[0], agents[1]);
+        let window = cx.add_window(|window, cx| SkillsPanel::new(json!({"agent": a.to_string(), "shelf": false}), window, cx));
+        let panel = window.root(cx).unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        // The mock answers an empty shelf first; then the daemon pushes one.
+        src.emit(Event::SkillsChanged {
+            agent: a,
+            category: CategoryId::nil(),
+            skills: vec![entry("pdf-tools", SkillState::Loaded, SkillRisk::Harmless), entry("sketchy", SkillState::Blocked, SkillRisk::Harmful)],
+        });
+        pump(&mut vcx, &store, |s| s.skills_for(a).len() == 2);
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            assert!(panel.read(cx).store.read(cx).skills_for(b).is_empty(), "the other agent has its own shelf");
+        });
+        assert!(vcx.debug_bounds("skill-card:pdf-tools").is_some(), "a card per skill");
+        assert!(vcx.debug_bounds("skill-card:sketchy").is_some());
+        vcx.update(|_, cx| {
+            let p = panel.read(cx);
+            assert_eq!(p.ordered(a, cx).iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["pdf-tools", "sketchy"], "blocked sorts last");
+            assert_eq!(p.save_state(cx)["agent"], a.to_string());
+        });
+    }
+
+    #[gpui::test]
+    fn a_held_skill_is_approved_from_the_detail_with_the_whole_bundle(cx: &mut TestAppContext) {
+        let (store, src) = mock_store(cx);
+        let a: AgentId = store.read_with(cx, |s, _| s.agents_sorted(None)[0].id);
+        let mut held = entry("pdf-tools", SkillState::Held, SkillRisk::Caution);
+        let dec = DecisionId::new();
+        held.decision = Some(dec);
+        let window = cx.add_window(|window, cx| SkillsPanel::new(json!({"agent": a.to_string(), "view": "cards", "shelf": false}), window, cx));
+        let panel = window.root(cx).unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        src.emit(Event::SkillsChanged { agent: a, category: CategoryId::nil(), skills: vec![held] });
+        pump(&mut vcx, &store, |s| s.skills_for(a).len() == 1);
+        let _ = panel.update(&mut vcx, |p, cx| p.open_detail("pdf-tools".into(), cx));
+        vcx.run_until_parked();
+        vcx.update(|_, cx| {
+            let p = panel.read(cx);
+            assert_eq!(p.detail.as_deref(), Some("pdf-tools"));
+            assert_eq!(p.view, ItemView::Cards, "the saved view mode is restored");
+        });
+        assert!(vcx.debug_bounds("skill-card:pdf-tools").is_none(), "the detail replaces the list");
+    }
+}
