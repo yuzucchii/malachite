@@ -100,6 +100,22 @@ pub struct DetectedKey {
     /// Already copied into the store (a slot with this value exists).
     #[serde(default)]
     pub saved: bool,
+    /// Requests use it right now. Off for a provider the person did not switch on (only [`AUTO_SHELL_KEYS`] start on):
+    /// a key that happens to be exported in a shell file is not a sign-in and is not used behind the person's back.
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+/// Providers whose shell-file key is used without being switched on: the ones the owner asked for.
+pub const AUTO_SHELL_KEYS: &[&str] = &["openrouter", "brave-search", "firecrawl"];
+
+/// A signed-in account (OAuth), as opposed to a key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignIn {
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub expires_ms: Option<Millis>,
 }
 
 /// Everything about one provider's keys.
@@ -116,6 +132,12 @@ pub struct ProviderKeys {
     pub base_url: Option<String>,
     #[serde(default)]
     pub detected: Vec<DetectedKey>,
+    /// The provider documents a sign-in Malachite can do (`ProviderEntry::oauth`): the page offers "Sign in" first.
+    #[serde(default)]
+    pub signin_available: bool,
+    /// Signed in (preferred over every key).
+    #[serde(default)]
+    pub signed_in: Option<SignIn>,
 }
 
 impl ProviderKeys {

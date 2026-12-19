@@ -546,7 +546,7 @@ impl AuthManager {
         let active = effective_active(&index, &ids, env.is_some(), shell.is_some());
         let home = self.inner.keys.effective_shell_home();
         let detected = self.detect(provider, home.as_deref());
-        ProviderKeys { slots, active, base_url: None, detected }
+        ProviderKeys { slots, active, base_url: None, detected, signin_available: false, signed_in: None }
     }
 
     /// Store a key. `slot` `None`: a new slot named from `label` (the first key is `default`). An existing slot is
@@ -749,7 +749,7 @@ impl AuthManager {
         let mut out = Vec::new();
         for var in &names {
             if let Some(v) = std::env::var(var).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
-                out.push(DetectedKey { var: var.clone(), provider: provider.clone(), source: KeySource::Env { var: var.clone() }, hint: mask_hint(&v), saved: stored.contains(&v) });
+                out.push(DetectedKey { var: var.clone(), provider: provider.clone(), source: KeySource::Env { var: var.clone() }, hint: mask_hint(&v), saved: stored.contains(&v), enabled: true });
             }
         }
         if let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) {
@@ -766,6 +766,7 @@ impl AuthManager {
                     source: KeySource::ShellRc { var: var.clone(), file: f.file.clone() },
                     hint: mask_hint(v),
                     saved: stored.iter().any(|s| s == v),
+                    enabled: true,
                 });
             }
         }

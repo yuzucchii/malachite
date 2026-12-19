@@ -744,7 +744,7 @@ fn a_detected_key_is_one_row_and_not_also_a_slot() {
     let source = KeySource::ShellRc { var: "OPEN_ROUTER_API_KEY".into(), file: "~/.zshrc".into() };
     let slot = |id: &str, source: KeySource| KeySlot { id: id.into(), label: id.into(), source, hint: "…3f9a".into(), created_ms: 0, last_used_ms: None, last_check: None };
     p.keys.slots = vec![slot("open-router-api-key", source.clone()), slot("default", KeySource::Stored)];
-    p.keys.detected = vec![DetectedKey { var: "OPEN_ROUTER_API_KEY".into(), provider: p.id.clone(), source: source.clone(), hint: "…3f9a".into(), saved: false }];
+    p.keys.detected = vec![DetectedKey { var: "OPEN_ROUTER_API_KEY".into(), provider: p.id.clone(), source: source.clone(), hint: "…3f9a".into(), saved: false, enabled: true }];
     assert_eq!(listed_slots(&p).iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["default"]);
     assert_eq!(slot_of(&p.keys.detected[0], &p.keys.slots).map(|s| s.id.as_str()), Some("open-router-api-key"));
     // Once saved it is an ordinary slot again.

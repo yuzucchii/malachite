@@ -2423,6 +2423,7 @@ mod tuning_dialogs {
                 key: Some("openrouter-api-key".into()),
                 spawn: Some(false),
                 route: None,
+                soul: None,
             }
         );
     }

@@ -97,7 +97,7 @@ fn keyed(id: ProviderId, name: &str, kind: ProviderKind, with_key: bool) -> Prov
         name: name.into(),
         kind,
         entry: None,
-        keys: ProviderKeys { slots, active: with_key.then(|| "default".into()), base_url: None, detected: Vec::new() },
+        keys: ProviderKeys { slots, active: with_key.then(|| "default".into()), base_url: None, detected: Vec::new(), signin_available: false, signed_in: None },
         reach: Reach::Direct,
         models: None,
         note: None,

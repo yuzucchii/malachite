@@ -356,6 +356,8 @@ pub(crate) async fn spawn_child(core: &Arc<Core>, ctx: &AgentCtx, req: SpawnChil
         key: parent_tuning.key.clone().filter(|_| same_provider),
         route: parent_tuning.route.clone().filter(|_| same_provider),
         spawn: None,
+        // A soul is a person's own: a child starts without one.
+        soul: None,
     };
     let name = unique_name(core, parent.category, req.name.as_deref());
     let spec = AgentSpec {

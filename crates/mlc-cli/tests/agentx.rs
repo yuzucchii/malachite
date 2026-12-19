@@ -196,6 +196,7 @@ async fn a_valid_combination_is_one_patch_that_keeps_the_rest_of_the_tuning() {
             key: Some("work".into()),
             route: None,
             spawn: Some(false),
+            soul: None,
         })
     );
     for want in ["effort: xhigh", "guardrails: high", "fast: on", "summaries: off, at 60%", "spawn: off"] {

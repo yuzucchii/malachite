@@ -106,6 +106,51 @@ pub struct DirectApi {
     pub notes: Option<String>,
 }
 
+/// The shape of a provider's sign-in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthFlow {
+    /// Authorization code with PKCE and a localhost redirect.
+    #[default]
+    Pkce,
+    /// OpenRouter's variant: `?callback_url=&code_challenge=` out, `code` back, then `POST /auth/keys` answers an API key.
+    OpenRouterKey,
+    /// Device authorization grant (a code to type in the browser).
+    DeviceCode,
+}
+
+/// What sign-in yields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthResult {
+    /// An access token (with a refresh token) used as the bearer credential.
+    #[default]
+    Bearer,
+    /// An API key issued for this app and the user (the flow replaces pasting a key).
+    ApiKey,
+}
+
+/// A documented way to sign in to a provider instead of pasting an API key. Only flows the provider documents for
+/// third-party apps belong here; another app's client id is never borrowed (docs/specs/providers.md, decision 217).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OAuthSpec {
+    #[serde(default)]
+    pub flow: OAuthFlow,
+    pub authorize_url: String,
+    pub token_url: String,
+    /// Malachite's own public client id with the provider, when the flow needs one.
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub result: OAuthResult,
+    #[serde(default)]
+    pub docs_url: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
 /// One provider.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderEntry {
@@ -132,6 +177,9 @@ pub struct ProviderEntry {
     pub key_env: Vec<String>,
     #[serde(default)]
     pub direct: Option<DirectApi>,
+    /// A documented sign-in (preferred over a pasted key wherever it exists).
+    #[serde(default)]
+    pub oauth: Option<OAuthSpec>,
     /// OpenRouter author prefixes this provider's own models are published under (`z-ai`; Alibaba: `qwen`).
     #[serde(default)]
     pub vendor_ids: Vec<String>,
@@ -152,7 +200,7 @@ impl ProviderEntry {
 
 static BASE: &str = include_str!("../data/providers/base.json");
 static EXTRA: &str = include_str!("../data/providers/extra.json");
-static OVERLAYS: [&str; 8] = [
+static OVERLAYS: [&str; 11] = [
     include_str!("../data/providers/direct/01.json"),
     include_str!("../data/providers/direct/02.json"),
     include_str!("../data/providers/direct/03.json"),
@@ -161,6 +209,9 @@ static OVERLAYS: [&str; 8] = [
     include_str!("../data/providers/direct/06.json"),
     include_str!("../data/providers/direct/07.json"),
     include_str!("../data/providers/direct/08.json"),
+    include_str!("../data/providers/oauth/01.json"),
+    include_str!("../data/providers/oauth/02.json"),
+    include_str!("../data/providers/oauth/03.json"),
 ];
 
 /// The merged catalog, sorted by display name. Built once.
@@ -222,6 +273,7 @@ fn apply_overlay(row: &mut ProviderEntry, patch: &serde_json::Value) -> Result<(
             "key_url" => row.key_url = serde_json::from_value(v.clone()).map_err(|e| format!("key_url: {e}"))?,
             "key_env" => row.key_env = serde_json::from_value(v.clone()).map_err(|e| format!("key_env: {e}"))?,
             "direct" => row.direct = serde_json::from_value(v.clone()).map_err(|e| format!("direct: {e}"))?,
+            "oauth" => row.oauth = serde_json::from_value(v.clone()).map_err(|e| format!("oauth: {e}"))?,
             "vendor_ids" => row.vendor_ids = serde_json::from_value(v.clone()).map_err(|e| format!("vendor_ids: {e}"))?,
             "aliases" => row.aliases = serde_json::from_value(v.clone()).map_err(|e| format!("aliases: {e}"))?,
             "notes" => row.notes = serde_json::from_value(v.clone()).map_err(|e| format!("notes: {e}"))?,
@@ -307,6 +359,9 @@ mod tests {
         for e in c {
             assert!(valid_slug(&e.slug), "bad slug {}", e.slug);
             assert!(!e.name.trim().is_empty(), "{} has no name", e.slug);
+            if let Some(o) = &e.oauth {
+                assert!(o.authorize_url.starts_with("https://") && o.token_url.starts_with("https://"), "{}: OAuth URLs must be https", e.slug);
+            }
             if let Some(d) = &e.direct {
                 assert!(d.base_url.starts_with("https://") && !d.base_url.ends_with('/'), "{}: base_url {:?}", e.slug, d.base_url);
                 assert!(e.kind.has_agent_models() || e.kind == ProviderKind::Search, "{}: only chat providers have a chat API", e.slug);

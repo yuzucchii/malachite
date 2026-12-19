@@ -48,7 +48,7 @@ impl Fake {
         let or = ProviderId::OpenRouter;
         let groq = ProviderId::Hosted("groq".into());
         let mut groq_keys = slots_of(&groq);
-        groq_keys.detected.push(DetectedKey { var: "GROQ_API_KEY".into(), provider: groq.clone(), source: KeySource::ShellRc { var: "GROQ_API_KEY".into(), file: "~/.zshrc".into() }, hint: "…wxyz".into(), saved: false });
+        groq_keys.detected.push(DetectedKey { var: "GROQ_API_KEY".into(), provider: groq.clone(), source: KeySource::ShellRc { var: "GROQ_API_KEY".into(), file: "~/.zshrc".into() }, hint: "…wxyz".into(), saved: false, enabled: true });
         vec![
             state(or.clone(), "OpenRouter", ProviderKind::Gateway, Reach::Direct, slots_of(&or)),
             state(groq, "Groq", ProviderKind::Chat, Reach::Gateway, groq_keys),

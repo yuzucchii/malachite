@@ -152,10 +152,29 @@ pub struct AgentTuning {
     /// `Some(false)`: this agent may not spawn agents.
     #[serde(default)]
     pub spawn: Option<bool>,
+    /// The agent's soul: a short text of the person's own that shapes its personality (voice, temperament, values).
+    /// Empty by default: Malachite ships no default soul. See [`clean_soul`].
+    #[serde(default)]
+    pub soul: Option<String>,
+}
+
+/// Longest soul, in characters.
+pub const SOUL_MAX_CHARS: usize = 800;
+
+/// A soul as it is stored and injected: trimmed, `\r\n` as `\n`, control characters dropped (newlines and tabs stay),
+/// at most [`SOUL_MAX_CHARS`] characters; `None` when nothing is left.
+pub fn clean_soul(text: &str) -> Option<String> {
+    let s: String = text.replace("\r\n", "\n").chars().filter(|c| *c == '\n' || *c == '\t' || !c.is_control()).collect();
+    let s: String = s.trim().chars().take(SOUL_MAX_CHARS).collect();
+    let s = s.trim_end().to_string();
+    (!s.is_empty()).then_some(s)
 }
 
 impl AgentTuning {
     pub fn is_default(&self) -> bool { *self == AgentTuning::default() }
+
+    /// The cleaned soul, if the agent has one.
+    pub fn soul_text(&self) -> Option<String> { self.soul.as_deref().and_then(clean_soul) }
 }
 
 // ───────────────────────────────── compaction ─────────────────────────────────
@@ -382,6 +401,9 @@ pub mod settings {
     pub const CATALOG_REFRESH: &str = "catalog.refresh";
     /// `"brave" | "firecrawl" | "auto"`: which search provider `web_search` prefers.
     pub const SEARCH_PROVIDER: &str = "search.provider";
+    /// Per provider: use the key found in the environment or a shell file (`true`/`false`). Unset: only the providers of
+    /// [`crate::keys::AUTO_SHELL_KEYS`] do.
+    pub fn use_shell_key(slug: &str) -> String { format!("providers.{slug}.use_shell_key") }
     /// Per-agent tuning: `agent.<id>.tuning` (JSON of [`super::AgentTuning`]).
     pub fn agent_tuning(agent: &impl std::fmt::Display) -> String { format!("agent.{agent}.tuning") }
     /// Per-agent bookkeeping: `agent.<id>.meta` (JSON of [`super::AgentMeta`]).
@@ -393,6 +415,14 @@ pub mod settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_soul_is_cleaned_and_capped_and_empty_is_none() {
+        assert_eq!(clean_soul("  Dry wit.\r\nNever flatters.\u{0007}  ").as_deref(), Some("Dry wit.\nNever flatters."));
+        assert_eq!(clean_soul(" \n\t "), None);
+        assert_eq!(clean_soul(&"x".repeat(SOUL_MAX_CHARS + 50)).map(|s| s.chars().count()), Some(SOUL_MAX_CHARS));
+        assert!(AgentTuning::default().soul_text().is_none(), "no default soul");
+    }
 
     #[test]
     fn capable_models_run_free_and_unknown_ones_are_guarded() {

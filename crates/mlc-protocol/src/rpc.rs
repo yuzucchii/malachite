@@ -182,6 +182,9 @@ pub enum Request {
         #[serde(default)]
         vars: Vec<String>,
     },
+    /// Switch the use of a key found in the environment or a shell file on or off for one provider (`providers.<slug>.use_shell_key`).
+    /// Answers `Ok`; the new state is pushed as [`Event::ProviderChanged`].
+    UseDetectedKey { provider: ProviderId, enabled: bool },
     /// Fetch OpenRouter's provider and model lists now (public, anonymous). Answers [`Response::Catalog`].
     RefreshCatalog,
 

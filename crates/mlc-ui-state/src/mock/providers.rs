@@ -79,7 +79,7 @@ fn detect(p: &mut ProviderState, var: &str, file: &str, hint: &str, now: Millis)
     let source = KeySource::ShellRc { var: var.into(), file: file.into() };
     let id: String = var.to_lowercase().replace('_', "-").chars().take(32).collect();
     p.keys.slots.push(slot(&id, var, source.clone(), hint, now));
-    p.keys.detected.push(DetectedKey { var: var.into(), provider: p.id.clone(), source, hint: hint.into(), saved: false });
+    p.keys.detected.push(DetectedKey { var: var.into(), provider: p.id.clone(), source, hint: hint.into(), saved: false, enabled: true });
     p.keys.active.get_or_insert(id);
 }
 
@@ -321,6 +321,14 @@ impl MockInner {
                         other => other,
                     };
                     stored.providers[i].keys.base_url = url;
+                }
+                Response::Ok
+            }
+            Request::UseDetectedKey { provider, enabled } => {
+                if let Some(p) = stored.providers.iter_mut().find(|p| p.id == provider) {
+                    for d in p.keys.detected.iter_mut() {
+                        d.enabled = enabled;
+                    }
                 }
                 Response::Ok
             }
