@@ -281,3 +281,18 @@ fn appearance_controls_apply_and_keep_the_dialog_open(cx: &mut TestAppContext) {
     click(vcx, "settings:layout:0");
     assert!(!root.read_with(vcx, |r, _| r.is_settings_open()));
 }
+
+#[gpui::test]
+fn the_placement_style_is_chosen_in_layout_settings_and_reaches_the_dock(cx: &mut TestAppContext) {
+    init(cx, Arc::new(mock()));
+    let (root, vcx) = open(cx, SettingsPage::Layout);
+    let dock = root.read_with(vcx, |r, _| r.dock().clone());
+    assert_eq!(dock.read_with(vcx, |d, _| d.placement()), mlc_ui_workspace::PlacementStyle::Split, "today's behaviour until chosen");
+    scroll(vcx, "settings-page:layout", -900.);
+    for (key, style) in [("tabbed", mlc_ui_workspace::PlacementStyle::Tabbed), ("fibonacci", mlc_ui_workspace::PlacementStyle::Fibonacci)] {
+        click(vcx, &format!("settings:placement:{key}"));
+        assert_eq!(dock.read_with(vcx, |d, _| d.placement()), style);
+    }
+    let saved = get_setting(vcx, "ui.placement");
+    assert_eq!(saved, Some(serde_json::json!({ "style": "fibonacci" })));
+}

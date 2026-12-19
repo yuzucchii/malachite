@@ -86,10 +86,15 @@ impl AgentsWidget {
                 }
             } else if !mods.alt
                 && !mods.shift
-                && let Some(ix) = model::next_index(key, command, editing, self.cursor, self.rows.len())
+                && let Some(ix) = if self.view.is_wrapped() {
+                    mlc_ui_kit::items::step(self.view, key, command, editing, self.cursor, self.rows.len(), self.tile_columns())
+                } else {
+                    model::next_index(key, command, editing, self.cursor, self.rows.len())
+                }
             {
                 self.cursor = ix;
                 self.list.scroll_to_reveal_item(ix);
+                self.tiles_scroll.scroll_to_item(ix);
             } else {
                 return;
             }
@@ -178,6 +183,10 @@ impl AgentsWidget {
             .and_then(|room| state.agents.values().filter(|a| a.room == room).min_by_key(|a| (a.meta.fired.is_some(), a.created_ms, a.id)));
         let header = mlc_ui_kit::panel::context(title, cx)
             .children(selected.map(|a| super::review::fire_action("agents-toolbar", a)))
+            .child({
+                let this = cx.entity();
+                ItemViewSwitch::new("agents-view", self.view).on_change(move |view, _, cx| this.update(cx, |t, cx| t.set_view(view, cx)))
+            })
             .child(
                 IconButton::new("agents-search", icons::SEARCH)
                     .selected(self.searching)

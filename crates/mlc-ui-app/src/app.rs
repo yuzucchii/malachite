@@ -33,6 +33,7 @@ mod corner_settings;
 mod explorer;
 mod history;
 mod orchestration;
+mod placement_settings;
 mod providers;
 mod settings;
 mod status;
@@ -307,6 +308,7 @@ impl MalachiteRoot {
         this.load_layout(window, cx);
         this.load_appearance(window, cx);
         this.load_corners(window, cx);
+        this.load_placement(window, cx);
         chrome::blur_settings::load(cx);
         this
     }

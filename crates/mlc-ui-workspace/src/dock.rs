@@ -14,13 +14,14 @@ use mlc_ui_theme::{ActiveTheme, Theme, icons as ic};
 use serde_json::Value;
 
 use crate::actions::*;
-use crate::layout::{Arrangement, Axis, Direction, Layout, Node, PaneId, SplitId, TabsNode};
+use crate::layout::{Axis, Direction, Layout, Node, PaneId, PlacementStyle, SplitId, TabsNode};
 use crate::sizing::{self, Minimum};
 use crate::tab::{Tab, TabId};
 use crate::widget::{AnyWidget, WidgetRegistry};
 use crate::{LayoutSnapshot, WidgetSnapshot};
 
 mod arrange_ui;
+mod placement;
 mod drag;
 mod launcher;
 pub use launcher::{LauncherCommand, LauncherCommands, WidgetTarget, WidgetTargets, matches_target};
@@ -281,15 +282,13 @@ pub struct Dock {
     labels: ShortcutLabels,
     /// A divider drag is in progress (LayoutChanged is emitted when it ends).
     resizing: bool,
-    /// How the panes are arranged (saved with the layout).
-    arrangement: Arrangement,
-    /// Pane count when the arrangement was last applied or checked.
-    arranged_panes: usize,
+    /// Where a new widget lands when the opener has no preference of its own.
+    placement: PlacementStyle,
+    /// The root column last centred by the carousel style.
+    carousel_centre: Option<PaneId>,
     /// The pane that fills the dock, if any (not saved).
     maximized: Option<PaneId>,
-    /// The arrangement menu is open.
-    arrange_menu: bool,
-    /// The drag over `drop_target` is a whole pane (flat arrangements say "before/after").
+    /// The drag over `drop_target` is a whole pane (not a tab or a view).
     drop_is_pane: bool,
     /// The pane whose header is being dragged (it is drawn dimmed while the ghost is out).
     dragging: Option<PaneId>,
@@ -318,10 +317,9 @@ impl Dock {
             viewport: gpui::ScrollHandle::new(),
             labels: ShortcutLabels::default(),
             resizing: false,
-            arrangement: Arrangement::Tiles,
-            arranged_panes: 1,
+            placement: PlacementStyle::default(),
+            carousel_centre: None,
             maximized: None,
-            arrange_menu: false,
             drop_is_pane: false,
             dragging: None,
             pane_sizes: Default::default(),
@@ -332,9 +330,7 @@ impl Dock {
     /// the [`WidgetRegistry`]); the other tabs stay dormant until shown.
     pub fn from_snapshot(snapshot: LayoutSnapshot, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut dock = Self::new(window, cx);
-        dock.arrangement = snapshot.arrangement;
         dock.layout = dock.dormant_layout(snapshot);
-        dock.arranged_panes = dock.layout.pane_ids().len();
         dock.sync_tabs(window, cx);
         dock
     }
@@ -392,16 +388,13 @@ impl Dock {
     /// tabs' saved state).
     pub fn snapshot(&self, cx: &App) -> LayoutSnapshot {
         let (root, active_pane) = self.layout.to_snapshot(|t| t.snapshot(cx));
-        LayoutSnapshot { version: LayoutSnapshot::VERSION, root, active_pane, arrangement: self.arrangement }
+        LayoutSnapshot { version: LayoutSnapshot::VERSION, root, active_pane }
     }
 
     /// Replaces the whole layout (all current widgets are dropped).
     pub fn restore(&mut self, snapshot: LayoutSnapshot, window: &mut Window, cx: &mut Context<Self>) {
-        self.arrangement = snapshot.arrangement;
         self.maximized = None;
-        self.arrange_menu = false;
         let new = self.dormant_layout(snapshot);
-        self.arranged_panes = new.pane_ids().len();
         let old = std::mem::replace(&mut self.layout, new);
         self.drop_launcher(window, cx);
         self.drop_target = None;
@@ -581,7 +574,8 @@ impl Dock {
     /// Builds a widget of `kind` via the registry and adds it as a tab.
     pub fn open_kind(&mut self, kind: &str, state: Value, pane: Option<PaneId>, window: &mut Window, cx: &mut Context<Self>) -> AnyWidget {
         let widget = WidgetRegistry::build(kind, state, window, cx);
-        self.add_widget(widget.clone(), pane, window, cx);
+        // A new widget: the placement style decides (`Split`: a tab of `pane`, as before).
+        self.add_widget_placed(widget.clone(), pane, None, window, cx);
         widget
     }
 
@@ -744,6 +738,9 @@ impl Dock {
         }
         self.focus_active(window, cx);
         if before != pane {
+            if self.recentre() {
+                self.changed(cx);
+            }
             cx.notify();
         }
         true
@@ -771,6 +768,7 @@ impl Dock {
             self.drop_launcher(window, cx);
         }
         self.retidy();
+        self.recentre();
         self.sync_tabs(window, cx);
         self.focus_active(window, cx);
         self.changed(cx);
@@ -873,14 +871,8 @@ impl Dock {
     }
 
     fn can_drop_beside(&self, drag: &WidgetDrag, pane: PaneId, dir: Direction, dock_id: EntityId, cx: &App) -> bool {
-        match drag {
-            // A flat arrangement reorders panes instead of nesting them.
-            WidgetDrag::Pane { pane: source, .. } if self.arrangement.is_flat() => return *source != pane,
-            WidgetDrag::Pane { pane: source, .. } => {
-                return *source != pane && self.fits_after(cx, |sim| sim.move_pane_to_split(*source, pane, dir));
-            }
-            WidgetDrag::Tab { .. } if self.arrangement.is_flat() => return false,
-            _ => {}
+        if let WidgetDrag::Pane { pane: source, .. } = drag {
+            return *source != pane && self.fits_after(cx, |sim| sim.move_pane_to_split(*source, pane, dir));
         }
         if let Some(tab) = self.dragged_tab(drag, dock_id, cx) {
             self.fits_beside(pane, dir, tab.kind_str(), Some(tab.id()), cx)
@@ -1019,7 +1011,8 @@ impl Dock {
         let dock_id = cx.entity_id();
         let c = &t.colors;
         // A pair of documents can sit side by side. Tool groups and larger sets use the same switcher.
-        let compact = {
+        // The tabbed placement style always shows every tab, side by side along the top.
+        let compact = self.placement != PlacementStyle::Tabbed && {
             let registry = cx.try_global::<WidgetRegistry>();
             let is_tool = |tab: &Tab| registry.and_then(|r| r.traits_ref(tab.kind_str())).is_some_and(|k| k.tool);
             pane.items.len() > 2
@@ -1176,7 +1169,6 @@ impl Dock {
             .child(tabs_row.child(drop_area))
             // Fetched from the live widget every frame: the dock never keeps it.
             .children(pane.active_item().and_then(|tab| tab.toolbar(cx)).map(control))
-            .children(self.render_arrange_control(pane_id, t, cx).map(control))
             .when_some(header_close, |d, tab| d.child(control(self.close_button(tab.id(), &tab.title(cx), t, cx)).mr(px(10.))))
             .when(!compact && pane.items.len() == 2, |d| d.child(control(add_button)))
             .when(menu_open, |d| d.child(self.render_add_menu(pane_id, t, window, cx)));
@@ -1207,16 +1199,7 @@ impl Dock {
         div()
             .id(("pane", pane_id.0))
             .when(!frameless, |d| {
-                let d = d.bg(c.background);
-                match self.arrangement {
-                    Arrangement::Tiles => d.rounded(t.metrics.radius_lg),
-                    Arrangement::Grid => d.rounded(t.metrics.radius).border_1().border_color(c.border),
-                    // The focused row of a list is marked by its border.
-                    Arrangement::List => {
-                        d.rounded(t.metrics.radius).border_1().border_color(if is_active_pane { c.accent } else { c.border })
-                    }
-                    Arrangement::Cards => d.rounded(t.metrics.radius_lg).border_1().border_color(c.border_strong).shadow_md(),
-                }
+                d.bg(c.background).rounded(t.metrics.radius_lg)
             })
             .relative()
             .flex()
@@ -1231,6 +1214,9 @@ impl Dock {
                 }
                 if this.layout.active_pane() != pane_id {
                     this.layout.set_active_pane(pane_id);
+                    if this.recentre() {
+                        this.changed(cx);
+                    }
                     cx.notify();
                 }
                 this.focus_active(window, cx);
@@ -1519,8 +1505,6 @@ impl Render for Dock {
             Some(pane) => self.render_pane(pane, &t, window, cx),
             None => self.render_node(self.layout.root(), &t, window, cx),
         };
-        // Cards float on the frame, a little apart from its edge.
-        let pad = if self.arrangement == Arrangement::Cards && shown.is_none() { 8. } else { 0. };
         let strips = self.render_edge_strips(&t, cx);
         // No background: panes are cards on the app's frame (frameless panes show it).
         div()
@@ -1570,10 +1554,6 @@ impl Render for Dock {
             .on_action(cx.listener(|this, _: &JoinTabRight, w, cx| this.join_active_tab(Direction::Right, w, cx)))
             .on_action(cx.listener(|this, _: &JoinTabUp, w, cx| this.join_active_tab(Direction::Up, w, cx)))
             .on_action(cx.listener(|this, _: &JoinTabDown, w, cx| this.join_active_tab(Direction::Down, w, cx)))
-            .on_action(cx.listener(|this, _: &ArrangeTiles, w, cx| this.set_arrangement(Arrangement::Tiles, w, cx)))
-            .on_action(cx.listener(|this, _: &ArrangeGrid, w, cx| this.set_arrangement(Arrangement::Grid, w, cx)))
-            .on_action(cx.listener(|this, _: &ArrangeList, w, cx| this.set_arrangement(Arrangement::List, w, cx)))
-            .on_action(cx.listener(|this, _: &ArrangeCards, w, cx| this.set_arrangement(Arrangement::Cards, w, cx)))
             .on_action(cx.listener(|this, _: &ToggleMaximizePane, _, cx| {
                 let pane = this.layout.active_pane();
                 this.toggle_maximize(pane, cx);
@@ -1606,9 +1586,8 @@ impl Render for Dock {
                     .relative()
                     .size_full()
                     .flex_none()
-                    .p(px(pad))
-                    .min_w(px(min.width + 2. * pad))
-                    .min_h(px(min.height + 2. * pad))
+                    .min_w(px(min.width))
+                    .min_h(px(min.height))
                     .child(root)
                     .children(strips),
             )

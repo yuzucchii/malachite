@@ -1163,3 +1163,22 @@ first design. Numbers 200 and up are reserved for the providers work.
      changes nothing; a release over a divider drops where the preview was. The direction arrows are always visible
      24 px buttons (hidden in panes narrower than 300 px). No Reduce Motion setting exists in the repo, so the preview
      is not animated at all.
+
+### Placement styles and item views (taken without the owner, 2026-12-18)
+
+220. **Where a new widget lands is a setting; Grid/List/Cards belong inside widgets. The whole-dock arrangement modes
+     are gone.** Settings > Layout > "New widgets open as" (`ui.placement`) picks a placement style: Split (default,
+     what each opener did before: a tab, or a split beside), Fibonacci (half of the focused widget, alternating right and
+     down), Master and stack (first widget 60 % on the left, the rest stacked on the right), Columns, Rows, Carousel,
+     Tabbed. `Layout::place` (pure, `layout/place.rs`) adds one widget and never moves one that exists; the dock falls
+     back to a tab when the kind minimums leave no room. Every path that opens a NEW widget goes through it
+     (`open_kind`, launcher, palette, pinned room, New terminal); the sidebar's left-edge placement and drops stay explicit.
+     Tabbed shows every tab side by side in the strip along the top. **Carousel is simplified:** a row of columns where the
+     focused column takes 60 % and the others share the rest, re-centred when the focus moves (click, focus arrows); no
+     swipe, no peek chrome, no snapping animation. The Tiles/Grid/List/Cards switcher, its menu, `cmd-alt-1..4`, the
+     header button and the flat-mode drag/arrow code were removed; saved layouts with an `arrangement` field load (the
+     widgets are kept, the field is ignored and no longer written). Per-widget **item views** (`mlc-ui-kit::items`:
+     `ItemView`, `ItemViewSwitch`, `ItemCollection`, keyboard `step`) change how the items INSIDE a widget are laid out and
+     are saved in that widget's state (`"view"`, absent = list). Only the Agents widget has the switch; the sidebar tree,
+     forum, processes, explorer and the other widgets were not cheap to adapt and keep their layout. Grid and Cards wrap
+     in a scroll container and are not virtualised (the list still is).

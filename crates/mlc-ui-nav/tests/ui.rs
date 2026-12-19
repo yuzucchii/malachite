@@ -958,6 +958,29 @@ fn bounds_of(cx: &mut VisualTestContext, selector: String) -> gpui::Bounds<gpui:
 /// Shift+F10 opens the selected post's or agent's menu under its card, not
 /// at the pointer (DECISIONS 169).
 #[gpui::test]
+fn agents_item_view_switches_in_place_and_survives_a_rebuild(cx: &mut TestAppContext) {
+    use mlc_ui_kit::ItemView;
+    use mlc_ui_workspace::Widget as _;
+    let (root, _store, cx) = setup(cx);
+    let agents = root.read_with(cx, |r, _| r.agents.clone());
+    // Saved state from before item views existed loads as a list; the list is not written.
+    assert_eq!(agents.read_with(cx, |a, _| a.view()), ItemView::List);
+    assert!(cx.update(|_, cx| agents.read(cx).save_state(cx)).get("view").is_none());
+
+    let id = agents.read_with(cx, |a, cx| a.listed(cx)[0]);
+    for view in [ItemView::Grid, ItemView::Cards, ItemView::List] {
+        agents.update(cx, |a, cx| a.set_view(view, cx));
+        cx.run_until_parked();
+        // The agent is drawn in every mode (list row, grid tile or card).
+        let card = bounds_of(cx, format!("agent-card-{id}"));
+        assert!(card.size.width > gpui::px(10.), "{view:?}: {card:?}");
+        let saved = cx.update(|_, cx| agents.read(cx).save_state(cx));
+        let rebuilt = cx.update(|window, cx| cx.new(|cx| AgentsWidget::new(saved.clone(), window, cx)));
+        assert_eq!(rebuilt.read_with(cx, |a, _| a.view()), view, "the mode survives a restart");
+    }
+}
+
+#[gpui::test]
 fn keyboard_menus_open_under_the_selected_card(cx: &mut TestAppContext) {
     let (root, _store, cx) = setup(cx);
     use mlc_ui_workspace::Widget as _;

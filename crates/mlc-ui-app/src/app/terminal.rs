@@ -1104,7 +1104,7 @@ impl MalachiteRoot {
     fn spawn_terminal(&mut self, state: Value, w: &mut Window, cx: &mut Context<Self>) -> Option<(TabId, Entity<Terminal>)> {
         let widget = WidgetRegistry::build(KIND, state, w, cx);
         let pane: Option<PaneId> = self.content_pane(cx);
-        self.dock.update(cx, |dock, cx| dock.add_widget_split(widget.clone(), pane, Direction::Down, w, cx));
+        self.dock.update(cx, |dock, cx| dock.add_widget_placed(widget.clone(), pane, Some(Direction::Down), w, cx));
         let id = self.dock.read(cx).tabs().into_iter().find(|t| t.entity_id() == Some(widget.entity_id())).map(|t| t.id())?;
         Some((id, widget.downcast::<Terminal>()?))
     }

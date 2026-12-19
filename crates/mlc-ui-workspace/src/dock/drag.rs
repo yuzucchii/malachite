@@ -62,11 +62,9 @@ pub(super) fn preview_fractions(zone: DropZone) -> (f32, f32, f32, f32) {
 }
 
 /// The preview's label: "Left of Chat". Flat arrangements order panes instead of nesting.
-pub(super) fn zone_label(zone: DropZone, flat: bool, target: &str) -> String {
+pub(super) fn zone_label(zone: DropZone, target: &str) -> String {
     let target = if target.is_empty() { "this widget" } else { target };
     match zone {
-        DropZone::Edge(Direction::Left | Direction::Up) if flat => format!("Before {target}"),
-        DropZone::Edge(Direction::Right | Direction::Down) if flat => format!("After {target}"),
         DropZone::Edge(Direction::Left) => format!("Left of {target}"),
         DropZone::Edge(Direction::Right) => format!("Right of {target}"),
         DropZone::Edge(Direction::Up) => format!("Above {target}"),
@@ -205,7 +203,6 @@ impl Dock {
     pub(super) fn render_drop_preview(&self, zone: DropZone, target: &str, t: &Theme) -> AnyElement {
         let c = &t.colors;
         let (left, top, width, height) = preview_fractions(zone);
-        let flat = self.arrangement.is_flat();
         div()
             .absolute()
             .left(relative(left))
@@ -233,7 +230,7 @@ impl Dock {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(t.metrics.text_base)
                             .shadow_md()
-                            .child(zone_label(zone, flat, target)),
+                            .child(zone_label(zone, target)),
                     ),
             )
             .into_any_element()
@@ -337,7 +334,7 @@ impl Dock {
     pub(super) fn drop_label(&self, cx: &App) -> Option<String> {
         let (pane, zone) = self.drop_target?;
         let title = self.layout.pane(pane)?.active_item().map(|tab| tab.title(cx)).unwrap_or_default();
-        Some(zone_label(zone, self.arrangement.is_flat(), &title))
+        Some(zone_label(zone, &title))
     }
 
     /// Where the dragged widget would land right now (pane, side), while a drag is out.
@@ -390,10 +387,9 @@ mod tests {
 
     #[test]
     fn labels_name_the_target_and_the_side() {
-        assert_eq!(zone_label(DropZone::Edge(Direction::Left), false, "Chat"), "Left of Chat");
-        assert_eq!(zone_label(DropZone::Edge(Direction::Down), false, "Chat"), "Below Chat");
-        assert_eq!(zone_label(DropZone::Edge(Direction::Up), true, "Chat"), "Before Chat");
-        assert_eq!(zone_label(DropZone::Edge(Direction::Right), true, ""), "After this widget");
+        assert_eq!(zone_label(DropZone::Edge(Direction::Left), "Chat"), "Left of Chat");
+        assert_eq!(zone_label(DropZone::Edge(Direction::Down), "Chat"), "Below Chat");
+        assert_eq!(zone_label(DropZone::Edge(Direction::Right), ""), "Right of this widget");
     }
 
     #[test]

@@ -11,6 +11,8 @@
 //! * Structure: [`Collapsible`], [`Tabs`], [`CodeBlock`] (with [`highlight`]ing, also in
 //!   line-number mode), [`CopyButton`], [`Modal`], [`Menu`], [`Tooltip`], [`Field`],
 //!   [`Checkbox`], [`Switch`], [`ListRow`], [`Select`], [`ListScrollbar`].
+//! * Item views: [`ItemView`] (List / Grid / Cards), [`ItemViewSwitch`] and [`ItemCollection`] for widgets that
+//!   hold a collection.
 //! * Panels: [`panel`] helpers (body, context header, search field) shared by tool panes.
 //! * Markdown: [`MarkdownDoc`] (pure model, code highlighted once at parse) + [`Markdown`] element.
 //! * Fuzzy: [`fuzzy_match`], [`fuzzy_filter`].
@@ -30,6 +32,7 @@ pub mod form;
 pub mod fuzzy;
 pub mod highlight;
 pub mod input;
+pub mod items;
 pub mod markdown;
 pub mod markdown_view;
 pub mod modal;
@@ -52,6 +55,7 @@ pub use display::{
 pub use form::{Checkbox, Field, ListRow, Select, SelectEvent, SelectOption, Switch};
 pub use fuzzy::{FuzzyMatch, fuzzy_filter, fuzzy_filter_strs, fuzzy_match};
 pub use highlight::{SyntaxSpan, SyntaxToken, fence_language, highlight};
+pub use items::{ItemCollection, ItemView, ItemViewSwitch};
 pub use input::{InputEvent, TEXT_AREA_CONTEXT, TEXT_INPUT_CONTEXT, TextArea, TextInput};
 pub use markdown::{Block, CodeHighlight, InlineStyle, ListItem, MarkdownDoc, RichText, Span, code_highlights, parse_markdown};
 pub use markdown_view::Markdown;

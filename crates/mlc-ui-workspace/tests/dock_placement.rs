@@ -1,11 +1,11 @@
-//! Arrangement modes, the header as a drag handle, the direction arrows and the dividers' grab
+//! Placement styles for new widgets, the header as a drag handle, the direction arrows and the dividers' grab
 //! area, driven through the real dock (the tree logic itself is tested in `layout/`).
 
 mod support;
 
 use gpui::{Modifiers, MouseButton, point, px};
 use mlc_ui_workspace::{
-    Arrangement, Axis, Direction, DockEvent, DropZone, KindTraits, LayoutSnapshot, Node, TreeSnapshot, WidgetDrag,
+    Axis, Direction, DropZone, KindTraits, LayoutSnapshot, Node, PlacementStyle, TreeSnapshot, WidgetDrag,
 };
 use serde_json::json;
 use support::{Fixture, setup, snap};
@@ -52,101 +52,51 @@ fn root_split(f: &mut Fixture) -> u64 {
 }
 
 #[test]
-fn old_layouts_load_as_tiles_and_the_mode_round_trips() {
-    // A layout saved before arrangements existed.
-    let old = json!({"version": 1, "active_pane": 0, "root": {"type": "tabs", "widgets": [{"kind": "a"}]}});
-    let snap = LayoutSnapshot::from_json(old).unwrap();
-    assert_eq!(snap.arrangement, Arrangement::Tiles);
-    // Tiles is not written (an older build reads what this one writes); the others are.
-    assert!(snap.to_json().get("arrangement").is_none());
-    let grid = snap.clone().with_arrangement(Arrangement::Grid);
-    assert_eq!(grid.to_json()["arrangement"], "grid");
-    assert_eq!(LayoutSnapshot::from_json(grid.to_json()).unwrap().arrangement, Arrangement::Grid);
-    // A mode this build does not know opens as tiles instead of dropping the whole layout.
-    let future = json!({"version": 1, "arrangement": "mosaic", "root": {"type": "tabs", "widgets": [{"kind": "a"}]}});
-    assert_eq!(LayoutSnapshot::from_json(future).unwrap().arrangement, Arrangement::Tiles);
-    // Normalizing keeps the mode.
-    assert_eq!(grid.normalized().arrangement, Arrangement::Grid);
+fn a_saved_arrangement_field_is_ignored_and_the_widgets_load() {
+    // Layouts written while the whole-dock arrangement modes existed.
+    for mode in ["grid", "list", "cards", "mosaic"] {
+        let saved = json!({"version": 1, "arrangement": mode, "root": {"type": "tabs", "widgets": [{"kind": "a"}, {"kind": "b"}]}});
+        let snap = LayoutSnapshot::from_json(saved).unwrap();
+        assert_eq!(snap.widget_kinds(), ["a", "b"]);
+        assert!(snap.to_json().get("arrangement").is_none(), "the field is no longer written");
+    }
 }
 
 #[gpui::test]
-fn modes_rearrange_without_rebuilding_or_losing_a_widget(cx: &mut gpui::TestAppContext) {
+fn a_new_widget_opens_by_the_placement_style_and_nothing_else_moves(cx: &mut gpui::TestAppContext) {
     let mut f = setup(cx, &kinds(), sample(), 1000., 600.);
     let titles = flat(f.panes());
-    assert_eq!(titles.len(), 5);
     let built = f.probe.built.get();
-    let (events, _sub) = f.record_events();
 
-    for mode in [Arrangement::Grid, Arrangement::List, Arrangement::Cards, Arrangement::Tiles] {
-        f.update(|d, w, cx| d.set_arrangement(mode, w, cx));
-        assert_eq!(f.read(|d, _| d.arrangement()), mode);
-        assert_eq!(flat(f.panes()), titles, "{mode:?} lost or duplicated a widget");
-        assert_eq!(f.probe.built.get(), built, "{mode:?} must move widgets, not rebuild them");
-        assert_eq!(f.probe.live.get(), 4, "one live widget per pane");
-        let snapshot = f.read(|d, cx| d.snapshot(cx));
-        assert_eq!(snapshot.arrangement, mode);
-    }
-    assert!(events.borrow().contains(&DockEvent::LayoutChanged));
+    // The default (Split) keeps the opener's choice: a tab of the pane asked for.
+    assert_eq!(f.read(|d, _| d.placement()), PlacementStyle::Split);
+    let target = f.pane_ids()[0];
+    f.update(|d, w, cx| d.open_kind("counted", serde_json::Value::Null, Some(target), w, cx));
+    assert_eq!(f.pane_ids().len(), 4, "Split: a tab, no new pane");
 
-    // The arrangement survives save and restore.
-    f.update(|d, w, cx| d.set_arrangement(Arrangement::List, w, cx));
-    let saved = f.read(|d, cx| d.snapshot(cx));
-    f.update(|d, w, cx| d.set_arrangement(Arrangement::Tiles, w, cx));
-    f.update(|d, w, cx| d.restore(saved, w, cx));
-    assert_eq!(f.read(|d, _| d.arrangement()), Arrangement::List);
-    assert_eq!(flat(f.panes()), titles);
-}
-
-#[gpui::test]
-fn a_flat_mode_stays_tidy_when_widgets_open_and_close(cx: &mut gpui::TestAppContext) {
-    let mut f = setup(cx, &kinds(), sample(), 1000., 900.);
-    f.update(|d, w, cx| d.set_arrangement(Arrangement::List, w, cx));
-    let depth = |f: &mut Fixture| {
-        f.read(|d, _| match d.layout().root() {
-            Node::Split(s) => (s.axis, s.children.iter().all(|c| matches!(c, Node::Tabs(_)))),
-            Node::Tabs(_) => panic!("a list of several panes is a split"),
-        })
-    };
-    assert_eq!(depth(&mut f), (Axis::Vertical, true));
-    // A new widget in its own pane (what an edge drop or the launcher does) joins the column.
-    let active = f.pane_ids()[0];
-    f.update(|d, w, cx| {
-        d.open_snapshot(snap("counted", "new"), Some(active), DropZone::Edge(Direction::Right), None, w, cx);
-    });
-    assert_eq!(f.pane_ids().len(), 5);
-    assert_eq!(depth(&mut f), (Axis::Vertical, true));
-    // Closing a pane re-tidies too.
-    let last = f.pane_ids()[4];
-    f.update(|d, w, cx| d.close_pane(last, w, cx));
+    // Tabbed: a tab of the focused group, and every tab of the group is shown in the strip.
+    f.update(|d, _, cx| d.set_placement(PlacementStyle::Tabbed, cx));
+    f.update(|d, w, cx| d.open_kind("counted", serde_json::Value::Null, Some(target), w, cx));
     assert_eq!(f.pane_ids().len(), 4);
-    assert_eq!(depth(&mut f), (Axis::Vertical, true));
-    assert_eq!(f.probe.live.get(), 4);
-}
+    assert_eq!(f.panes()[0].len(), 3);
 
-#[gpui::test]
-fn keys_and_the_menu_choose_the_mode(cx: &mut gpui::TestAppContext) {
-    let mut f = setup(cx, &kinds(), sample(), 1000., 600.);
-    f.keys("cmd-alt-3");
-    assert_eq!(f.read(|d, _| d.arrangement()), Arrangement::List);
-    f.keys("cmd-alt-2");
-    assert_eq!(f.read(|d, _| d.arrangement()), Arrangement::Grid);
-    f.keys("cmd-alt-4");
-    assert_eq!(f.read(|d, _| d.arrangement()), Arrangement::Cards);
-    f.keys("cmd-alt-1");
-    assert_eq!(f.read(|d, _| d.arrangement()), Arrangement::Tiles);
-
-    // The corner pane's button opens a menu with the four modes.
-    let button = f.bounds("dock-arrange").expect("the arrangement button is drawn");
-    f.vcx.simulate_click(button.center(), Modifiers::none());
-    f.vcx.run_until_parked();
-    let grid = f.bounds("dock-arrange:Grid").expect("the menu lists Grid");
-    for mode in Arrangement::ALL {
-        assert!(f.bounds(format!("dock-arrange:{}", mode.label())).is_some());
+    // Columns and Rows add a pane; Fibonacci splits the focused one; the old widgets stay.
+    for style in [PlacementStyle::Columns, PlacementStyle::Rows, PlacementStyle::Fibonacci, PlacementStyle::MasterStack, PlacementStyle::Carousel] {
+        f.update(|d, _, cx| d.set_placement(style, cx));
+        let (panes, widgets) = (f.pane_ids().len(), flat(f.panes()).len());
+        f.update(|d, w, cx| d.open_kind("counted", serde_json::Value::Null, None, w, cx));
+        assert_eq!(flat(f.panes()).len(), widgets + 1);
+        // A new pane, unless the dock has no room left for one (then it becomes a tab).
+        assert!(f.pane_ids().len() >= panes, "{style:?}");
+        let now = flat(f.panes());
+        for t in &titles {
+            assert!(now.contains(t), "{style:?} lost {t}");
+        }
     }
-    f.vcx.simulate_click(grid.center(), Modifiers::none());
-    f.vcx.run_until_parked();
-    assert_eq!(f.read(|d, _| d.arrangement()), Arrangement::Grid);
-    assert!(f.bounds("dock-arrange:Grid").is_none(), "the menu closes after a choice");
+    assert!(f.probe.built.get() > built);
+    // The style is the dock's to remember: it is not part of the layout snapshot.
+    let saved = f.read(|d, cx| d.snapshot(cx));
+    assert!(saved.to_json().get("placement").is_none());
 }
 
 #[gpui::test]
@@ -179,14 +129,6 @@ fn dropping_a_header_swaps_or_moves_the_whole_pane(cx: &mut gpui::TestAppContext
     let other = f.pane_ids()[0];
     f.update(|d, w, cx| d.drop_drag(&foreign, other, DropZone::Center, None, w, cx));
     assert!(events.borrow().is_empty());
-
-    // In a list, an edge drop reorders instead of nesting.
-    f.update(|d, w, cx| d.set_arrangement(Arrangement::List, w, cx));
-    let order = f.pane_ids();
-    let drag = WidgetDrag::Pane { dock: f.dock.entity_id(), pane: order[3], title: "x".into() };
-    f.update(|d, w, cx| d.drop_drag(&drag, order[0], DropZone::Edge(Direction::Up), None, w, cx));
-    assert_eq!(f.pane_ids(), vec![order[3], order[0], order[1], order[2]]);
-    f.read(|d, _| assert!(matches!(d.layout().root(), Node::Split(s) if s.axis == Axis::Vertical && s.children.iter().all(|c| matches!(c, Node::Tabs(_))))));
 }
 
 #[gpui::test]
@@ -247,17 +189,6 @@ fn arrows_pull_a_widget_and_the_dock_checks_the_room(cx: &mut gpui::TestAppConte
     f.keys("cmd-ctrl-alt-down");
     assert_eq!(f.pane_ids().len(), 4);
     assert_eq!(flat(f.panes()).len(), 5);
-}
-
-#[gpui::test]
-fn arrows_in_a_flat_arrangement_swap_with_the_neighbour(cx: &mut gpui::TestAppContext) {
-    let mut f = setup(cx, &kinds(), sample(), 1000., 600.);
-    f.update(|d, w, cx| d.set_arrangement(Arrangement::List, w, cx));
-    let ids = f.pane_ids();
-    assert!(!f.read(|d, _| d.can_pull(ids[0], Direction::Up)));
-    assert!(!f.read(|d, _| d.can_pull(ids[1], Direction::Left)), "a list has no columns");
-    assert!(f.update(|d, w, cx| d.pull_pane(ids[1], Direction::Up, false, w, cx)));
-    assert_eq!(f.pane_ids(), vec![ids[1], ids[0], ids[2], ids[3]]);
 }
 
 #[gpui::test]

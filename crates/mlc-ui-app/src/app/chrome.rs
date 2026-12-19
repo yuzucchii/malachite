@@ -22,7 +22,7 @@ use mlc_ui_kit::{icons as ic, input};
 use mlc_ui_nav::{DialogRequest, open_dialog, open_palette};
 use mlc_ui_state::{ManageAction, Surface};
 use mlc_ui_theme::{ActiveTheme as _, keys};
-use mlc_ui_workspace::{Axis, Direction, DropZone, Node, PaneId, TabId, WidgetSnapshot};
+use mlc_ui_workspace::{Axis, Direction, Node, PaneId, TabId, WidgetSnapshot};
 
 use super::{MalachiteRoot, settings::Page};
 
@@ -525,7 +525,7 @@ impl MalachiteRoot {
             }
             Pinned(room) => {
                 let snapshot = WidgetSnapshot::new(mlc_ui_chat::CHAT_KIND, serde_json::json!({ "room": room }));
-                self.dock.update(cx, |d, cx| d.open_snapshot(snapshot, None, DropZone::Edge(Direction::Right), None, window, cx));
+                self.dock.update(cx, |d, cx| d.open_snapshot_placed(snapshot, None, Some(Direction::Right), window, cx));
             }
             Reset => self.reset_layout(window, cx),
             CloseTab(tab) => {

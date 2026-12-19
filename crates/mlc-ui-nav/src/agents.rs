@@ -1,7 +1,8 @@
 //! `AgentsWidget`: every agent (of the selected project or all), with
 //! presence, state, model, permission mode, token usage, pending permission
 //! requests and stop. The scope, search text, filter and sort are saved with
-//! the widget (`"scope"`/`"category"`, `"query"`, `"filter"`, `"sort"`).
+//! the widget (`"scope"`/`"category"`, `"query"`, `"filter"`, `"sort"`, `"view"`). `"view"` is the item view
+//! (list rows, grid tiles or cards, switched in the header); an absent value is the list.
 
 use crate::forms::DialogRequest;
 use crate::keys;
@@ -16,7 +17,8 @@ use gpui::{AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight,
 use gpui::{ListAlignment, ListState, list};
 use mlc_protocol::*;
 use mlc_ui_kit::{
-    Avatar, Button, ButtonSize, IconButton, InputEvent, Label, Menu, Select, SelectEvent, SelectOption, TextInput, Tooltip, icons,
+    Avatar, Button, ButtonSize, IconButton, InputEvent, ItemCollection, ItemView, ItemViewSwitch, Label, Menu, Select, SelectEvent, SelectOption,
+    TextInput, Tooltip, icons,
 };
 use mlc_ui_state::{AppStore, ModelAccount, StoreState};
 use mlc_ui_theme::ActiveTheme;
@@ -45,6 +47,11 @@ pub struct AgentsWidget {
     rows: Vec<PanelRow>,
     list: ListState,
     cursor: usize,
+    /// How the agents are laid out (list rows, grid tiles, cards).
+    view: ItemView,
+    /// Width of the tiles' container, measured while painted (columns for the keyboard).
+    tiles_width: std::rc::Rc<std::cell::Cell<f32>>,
+    tiles_scroll: gpui::ScrollHandle,
     reset: bool,
     last_project: Option<CategoryId>,
     _subs: Vec<Subscription>,
@@ -61,6 +68,7 @@ impl AgentsWidget {
                 _ => AgentScope::Project,
             }
         };
+        let view = ItemView::from_state(&state);
         let query = state.get("query").and_then(Value::as_str).unwrap_or_default().to_string();
         let searching = !query.trim().is_empty();
         let filter = state.get("filter").and_then(Value::as_str).and_then(AgentFilter::from_key).unwrap_or(AgentFilter::All);
@@ -108,10 +116,33 @@ impl AgentsWidget {
             rows: Vec::new(),
             list: ListState::new(0, ListAlignment::Top, px(200.)),
             cursor: 0,
+            view,
+            tiles_width: Default::default(),
+            tiles_scroll: gpui::ScrollHandle::new(),
             reset: true,
             last_project: None,
             _subs: subs,
         }
+    }
+
+    pub fn view(&self) -> ItemView {
+        self.view
+    }
+
+    /// Switches how the agents are laid out. The widget keeps its place and size; the cursor stays
+    /// on the same agent.
+    pub fn set_view(&mut self, view: ItemView, cx: &mut Context<Self>) {
+        if self.view == view {
+            return;
+        }
+        self.view = view;
+        self.list.reset(self.rows.len());
+        cx.notify();
+    }
+
+    /// Tiles per row in the wrapped views (1 in the list).
+    fn tile_columns(&self) -> usize {
+        mlc_ui_kit::items::columns(self.view, self.tiles_width.get())
     }
 
     pub fn scope(&self) -> AgentScope {
@@ -169,6 +200,7 @@ impl Widget for AgentsWidget {
         if self.sort != AgentSort::Activity {
             state["sort"] = json!(self.sort.key());
         }
+        self.view.save_into(&mut state);
         state
     }
     fn focus_handle(&self, cx: &App) -> Option<FocusHandle> {
@@ -283,7 +315,15 @@ impl Render for AgentsWidget {
             .child(self.toolbar(window, cx))
             .children(self.options.map(|position| options_menu(position, self.options(cx))))
             .when(self.rows.is_empty(), |d| d.child(self.empty(cx)))
-            .when(!self.rows.is_empty(), |d| {
+            .when(!self.rows.is_empty() && self.view.is_wrapped(), |d| {
+                let items = (0..self.rows.len()).map(|ix| self.render_tile(ix, keyboard, cx)).collect();
+                d.child(
+                    ItemCollection::new("agents-tiles", self.view, items)
+                        .measure(self.tiles_width.clone())
+                        .track_scroll(&self.tiles_scroll),
+                )
+            })
+            .when(!self.rows.is_empty() && !self.view.is_wrapped(), |d| {
                 d.child(
                     list(
                         self.list.clone(),

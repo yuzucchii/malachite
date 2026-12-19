@@ -10,6 +10,7 @@ publish.workspace = true
 gpui.workspace = true
 mlc-ui-theme.workspace = true
 pulldown-cmark.workspace = true
+serde_json.workspace = true
 unicode-segmentation = "1.10"
 
 [dev-dependencies]

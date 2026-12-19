@@ -57,17 +57,46 @@ fn heading(title: &'static str, count: usize, first: bool, cx: &App) -> gpui::Di
 }
 
 impl AgentsWidget {
+    /// One agent as a tile of the grid or card view (no section headings, no indentation).
+    pub(super) fn render_tile(&self, ix: usize, focused: bool, cx: &Context<Self>) -> AnyElement {
+        match self.build_card(ix, focused, Some(self.view), cx) {
+            Some((card, ..)) => card.into_any_element(),
+            None => div().into_any_element(),
+        }
+    }
+
     pub(super) fn render_row(&self, ix: usize, focused: bool, cx: &Context<Self>) -> AnyElement {
-        let Some(row) = self.rows.get(ix) else {
+        let Some((card, row, section_color)) = self.build_card(ix, focused, None, cx) else {
             return div().into_any_element();
         };
+        stack()
+            .w_full()
+            .pb(px(4.))
+            .when_some(
+                row.section.filter(|_| self.sort == AgentSort::Activity),
+                |d, (title, count)| d.child(heading(title, count, ix == 0, cx).text_color(section_color)),
+            )
+            // Children sit under their parent; headings only ever belong to top-level rows.
+            .child(stack().w_full().pl(px(row.depth.min(MAX_INDENT) as f32 * 16.)).child(card))
+            .into_any_element()
+    }
+
+    /// The agent's card. `tile`: `Some(Grid)` is the compact tile (identity, state and requests only),
+    /// `Some(Cards)` the whole card in a bordered frame; `None` is a row of the list.
+    fn build_card(
+        &self,
+        ix: usize,
+        focused: bool,
+        tile: Option<ItemView>,
+        cx: &Context<Self>,
+    ) -> Option<(gpui::Stateful<gpui::Div>, &PanelRow, gpui::Hsla)> {
+        let row = self.rows.get(ix)?;
         let state = self.store.read(cx);
-        let Some(a) = state.agents.get(&row.id) else {
-            return div().into_any_element();
-        };
+        let a = state.agents.get(&row.id)?;
+        let compact = tile == Some(ItemView::Grid);
         let c = &cx.theme().colors;
         let selected = state.selected_room == Some(a.room);
-        let expanded = self.expanded == Some(a.id);
+        let expanded = self.expanded == Some(a.id) && !compact;
         let tone = |activity| match activity {
             AgentActivity::Waiting => c.warning,
             AgentActivity::Error => c.danger,
@@ -104,9 +133,12 @@ impl AgentsWidget {
             .border_1()
             .border_color(if focused && ix == self.cursor {
                 c.accent
+            } else if tile.is_some() {
+                c.border
             } else {
                 gpui::transparent_black()
             })
+            .when(tile == Some(ItemView::Cards), |d| d.bg(c.surface).shadow_sm())
             .when(selected || expanded, |d| d.bg(c.hover))
             .when(!selected && !expanded, |d| d.hover(move |s| s.bg(hover)))
             .on_drag(
@@ -130,19 +162,21 @@ impl AgentsWidget {
                 line()
                     .gap(px(3.))
                     .child(self.identity(a, row.activity, &state_text, cx))
-                    .child(
-                        IconButton::new(
-                            SharedString::from(format!("agent-details-{id}")),
-                            if expanded { icons::CARET_UP } else { icons::CARET_DOWN },
+                    .when(!compact, |d| {
+                        d.child(
+                            IconButton::new(
+                                SharedString::from(format!("agent-details-{id}")),
+                                if expanded { icons::CARET_UP } else { icons::CARET_DOWN },
+                            )
+                            .selected(expanded)
+                            .tooltip(if expanded {
+                                "Hide details".to_string()
+                            } else {
+                                format!("Model, usage and permissions · {}", keys::label("alt-d"))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_details(id, cx))),
                         )
-                        .selected(expanded)
-                        .tooltip(if expanded {
-                            "Hide details".to_string()
-                        } else {
-                            format!("Model, usage and permissions · {}", keys::label("alt-d"))
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_details(id, cx))),
-                    )
+                    })
                     // Stop stays one click away even without the app's context menu.
                     .when(expanded && row.activity.is_live(), |d| {
                         d.child(
@@ -167,7 +201,7 @@ impl AgentsWidget {
                                 }),
                         )
                     })
-                    .children(row_actions(a, cx)),
+                    .children(row_actions(a, cx).filter(|_| !compact)),
             )
             .when(show_status, |d| {
                 d.child(
@@ -187,19 +221,10 @@ impl AgentsWidget {
                         .child(div().min_w_0().child(state_text)),
                 )
             })
-            .child(self.badges(row, a, expanded, cx))
+            .when(!compact, |d| d.child(self.badges(row, a, expanded, cx)))
             .children(pending)
             .when(expanded, |d| d.child(self.inspector(a, cx)));
-        stack()
-            .w_full()
-            .pb(px(4.))
-            .when_some(
-                row.section.filter(|_| self.sort == AgentSort::Activity),
-                |d, (title, count)| d.child(heading(title, count, ix == 0, cx).text_color(section_color)),
-            )
-            // Children sit under their parent; headings only ever belong to top-level rows.
-            .child(stack().w_full().pl(px(row.depth.min(MAX_INDENT) as f32 * 16.)).child(card))
-            .into_any_element()
+        Some((card, row, section_color))
     }
 
     /// Folding control for parents, then what the agent was told to be: who spawned it, its guardrail preset,

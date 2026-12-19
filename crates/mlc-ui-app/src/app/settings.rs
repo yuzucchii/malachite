@@ -1188,6 +1188,7 @@ impl MalachiteRoot {
             .child(actions)
             .child(section("Appearance", appearance))
             .child(super::chrome::blur_settings::section(cx))
+            .child(super::placement_settings::section(self.dock.read(cx).placement(), cx))
             .child(section("About", about))
             .into_any_element()
     }

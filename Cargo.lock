@@ -4638,6 +4638,7 @@ dependencies = [
  "gpui_platform",
  "mlc-ui-theme",
  "pulldown-cmark",
+ "serde_json",
  "tempfile",
  "unicode-segmentation",
 ]
