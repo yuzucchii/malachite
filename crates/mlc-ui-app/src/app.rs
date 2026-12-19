@@ -34,6 +34,7 @@ mod compat_banner;
 mod corner_settings;
 mod explorer;
 mod history;
+pub(crate) mod media_backend;
 mod orchestration;
 mod placement_settings;
 mod providers;

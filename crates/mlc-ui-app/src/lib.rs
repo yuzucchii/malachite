@@ -51,6 +51,8 @@ pub fn init(source: Arc<dyn DataSource>, cx: &mut App) -> Entity<AppStore> {
     let store = AppStore::init(source, cx);
     mlc_ui_nav::register(cx);
     mlc_ui_chat::register(cx);
+    // Audio playback and posters for the chat's rich files (afplay, afinfo, ffmpeg, Quick Look).
+    mlc_ui_chat::chat::install_media_backend(cx, app::media_backend::system());
     mlc_ui_system::register(cx);
     app::register_widgets(cx);
     install_globals(cx);
