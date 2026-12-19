@@ -487,9 +487,13 @@ async fn authorize_tool_bridge() {
     };
     assert!(allow);
 
+    // Claude Code's own web search needs no card (docs/specs/capabilities.md §8).
+    let Response::Authorization { allow, .. } = c.call(auth("WebSearch", json!({"query": "x"}))).await.unwrap() else { panic!() };
+    assert!(allow);
+
     // A client that disconnects while waiting expires its request.
     let c3 = Client::connect(daemon.socket_path(), "bridge").await.unwrap();
-    let req = auth("WebSearch", json!({"query": "x"}));
+    let req = auth("SomeNewClaudeTool", json!({"query": "x"}));
     let c3b = c3.clone();
     let task = tokio::spawn(async move { c3b.call(req).await });
     let Event::PermissionRequested(p) = wait_for(&mut events, "ask", |e| matches!(e, Event::PermissionRequested(_))).await else {
