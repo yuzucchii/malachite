@@ -153,6 +153,14 @@ fn vendor_label(slug: &str) -> String {
     }
 }
 
+/// The mark key of a vendor slug: the catalog row that publishes under it (`x-ai` -> `xai`, `qwen` -> `alibaba`,
+/// `meta-llama` -> `meta`), else the slug. OpenRouter's author prefixes are not mark keys (§13).
+fn vendor_mark_key(slug: &str) -> String {
+    let c = providers_catalog::catalog();
+    let row = c.iter().find(|e| e.slug == slug).or_else(|| c.iter().find(|e| e.vendor_ids.iter().any(|v| v == slug)));
+    row.map(|e| ProviderId::from_slug(&e.slug).mark_key()).unwrap_or_else(|| slug.to_string())
+}
+
 fn vendor_key(slug: &str) -> String { format!("vendor:{slug}") }
 
 /// Build the list from the store's models (in their own order). One pass over the models per query.
@@ -1026,7 +1034,7 @@ impl ChatWidget {
                                 .text_color(c.text)
                                 .aria_expanded(*open)
                                 .child(icon(if *open { ic::CARET_DOWN } else { ic::CARET_RIGHT }).text_size(px(13.)).text_color(c.text_faint))
-                                .child(mlc_ui_kit::provider_mark::provider_mark(slug, label, px(18.), cx))
+                                .child(mlc_ui_kit::provider_mark::provider_mark(&vendor_mark_key(slug), label, px(18.), cx))
                                 .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(label.clone()))
                                 .child(div().flex_none().text_size(t.metrics.text_xs).text_color(c.text_faint).child(format!("{count}")))
                                 .child(space())
@@ -1389,6 +1397,16 @@ mod tests {
             panic!("no header")
         };
         assert_eq!((label.as_str(), *count), ("Z.AI", 1), "the catalog's name for the vendor");
+    }
+
+    /// A vendor section draws the mark of the catalog row behind the author prefix: xAI's X logo for `x-ai`, not a monogram.
+    #[test]
+    fn vendor_sections_use_the_catalog_rows_mark() {
+        for (vendor, key) in [("x-ai", "xai"), ("qwen", "alibaba"), ("meta-llama", "meta"), ("mistralai", "mistral"), ("anthropic", "anthropic")] {
+            assert_eq!(vendor_mark_key(vendor), key, "{vendor}");
+        }
+        assert_eq!(vendor_mark_key("z-ai"), "z-ai");
+        assert_eq!(vendor_mark_key("no-such-vendor-zz"), "no-such-vendor-zz");
     }
 
     /// The cursor moves between stops; a closed section is a stop (Enter opens it) and a query turns

@@ -221,8 +221,10 @@ async fn a_key_is_tested_with_one_authenticated_call_and_the_result_is_kept_on_t
     let fake = Fake::start(200, r#"{"data":{"label":"x","limit":10,"limit_remaining":4.1,"usage":5.9}}"#).await;
     h.ok(Request::SetProviderConfig { provider: or(), base_url: Some(Some(format!("{}/api/v1", fake.url))) }).await;
 
-    // No key yet: nothing to test.
-    assert_eq!(h.err(Request::TestKey { provider: or(), slot: None }).await.code, ErrorCode::NotFound);
+    // No key yet: nothing to test, said once (not "a key of OpenRouter: add one first not found").
+    let none = h.err(Request::TestKey { provider: or(), slot: None }).await;
+    assert_eq!(none.code, ErrorCode::NotFound);
+    assert_eq!(none.message, "OpenRouter has no key to test: add one first");
     assert!(fake.requests().is_empty());
 
     h.set_key(&or(), None, OR_KEY, false).await.unwrap();
@@ -322,4 +324,25 @@ async fn the_search_providers_are_tested_through_their_own_clients() {
     let Response::KeyChecked(c) = h.ok(Request::TestKey { provider: firecrawl.clone(), slot: None }).await else { panic!() };
     assert!(!c.ok, "{c:?}");
     h.assert_never_said(&["BSA-brave-key-0123456789", "fc-key-0123456789abcdef"]);
+}
+
+/// A fresh daemon has OpenRouter's backend but no key for it: the auth status must say signed out (it used to say
+/// "Built-in backend: no sign-in needed", also after a restart with a stored key), and the provider's own line must
+/// not tell people to add "an OpenRouter key, or an OpenRouter key".
+#[tokio::test]
+async fn the_gateway_without_a_key_is_signed_out_and_says_what_to_add_once() {
+    setup();
+    let h = Harness::start().await;
+    let status = |r: Response| match r {
+        Response::AuthStatus(v) => v.into_iter().find(|s| s.provider == or()).map(|s| s.state).expect("OpenRouter is in the auth status"),
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(status(h.ok(Request::AuthStatus).await), AuthState::SignedOut);
+
+    let note = h.provider(&or()).await.note.unwrap();
+    assert_eq!(note.matches("OpenRouter key").count(), 1, "{note}");
+
+    h.set_key(&or(), None, OR_KEY, false).await.unwrap();
+    assert!(matches!(status(h.ok(Request::AuthStatus).await), AuthState::SignedIn { .. }));
+    h.assert_never_said(&[OR_KEY]);
 }

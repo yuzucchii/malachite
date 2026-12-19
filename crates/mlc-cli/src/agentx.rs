@@ -308,17 +308,59 @@ pub async fn rehire(ctx: &Ctx, c: &Client, agent: &str) -> Result<i32> {
     Ok(0)
 }
 
-/// The request answers `Ok`; the summary it wrote is read back from the agent's summary setting.
+/// How long `mlc agent summarize` waits for the turn that makes the summary (one-shot commands end after 30 s).
+const SUMMARY_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+async fn stored_summary(c: &Client, agent: mlc_protocol::AgentId) -> Result<Option<serde_json::Value>> {
+    match c.call(Request::GetSetting { key: settings::agent_summary(&agent) }).await? {
+        Response::Setting(v) => Ok(v),
+        other => Err(unexpected(&other)),
+    }
+}
+
+/// Turns the agent has finished (`None`: it is gone).
+async fn turns_done(c: &Client, a: &mlc_protocol::AgentInfo) -> Result<Option<u32>> {
+    match c.call(Request::ListAgents { category: Some(a.category) }).await? {
+        Response::Agents(v) => Ok(v.into_iter().find(|x| x.id == a.id).map(|x| x.meta.stats.turns)),
+        other => Err(unexpected(&other)),
+    }
+}
+
+/// The request answers `Ok` before anything is summarized: it only asks, and the agent's next turn makes the summary.
+/// So the summary is waited for (a new one in the agent's summary setting), or for that turn to end without one.
 pub async fn summarize(ctx: &Ctx, c: &Client, agent: &str) -> Result<i32> {
     let a = resolve_agent(c, agent).await?;
+    let before = stored_summary(c, a.id).await?;
+    let (turns, idle) = (a.meta.stats.turns, matches!(a.state, mlc_protocol::AgentState::Idle));
     match c.call(Request::SummarizeAgent { agent: a.id }).await? {
         Response::Ok | Response::Agent(_) => {}
         other => return Err(unexpected(&other)),
     }
-    let stored = match c.call(Request::GetSetting { key: settings::agent_summary(&a.id) }).await? {
-        Response::Setting(Some(v)) => serde_json::from_value::<StoredSummary>(v).ok(),
-        _ => None,
+    let deadline = tokio::time::Instant::now() + SUMMARY_WAIT;
+    let fresh = loop {
+        // The turn's end is read before the summary: a summary is stored before its turn ends, so a turn seen ended
+        // with the old summary still there made none. A busy agent summarizes in its next turn, not this one.
+        let ended = idle && turns_done(c, &a).await?.is_none_or(|n| n > turns);
+        let now = stored_summary(c, a.id).await?;
+        if now.is_some() && now != before {
+            break now;
+        }
+        if ended {
+            break None;
+        }
+        if !idle || tokio::time::Instant::now() >= deadline {
+            if ctx.json {
+                out_json(&serde_json::json!({ "agent": a.id, "summary": null, "pending": true }));
+            } else if !idle {
+                outln(&dim(&format!("@{} is working: it summarizes its earlier conversation in its next turn, and its room shows when", a.spec.name)));
+            } else {
+                outln(&dim(&format!("@{} is still writing the summary; its room shows when it is done", a.spec.name)));
+            }
+            return Ok(0);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     };
+    let stored = fresh.and_then(|v| serde_json::from_value::<StoredSummary>(v).ok());
     if ctx.json {
         out_json(&serde_json::json!({ "agent": a.id, "summary": stored }));
         return Ok(0);
@@ -358,7 +400,12 @@ fn effort_text(caps: &ModelCaps) -> String {
     if !r.supported {
         return "-".into();
     }
-    let mut s = if r.efforts.is_empty() { "on/off".to_string() } else { r.efforts.join(" ") };
+    // A model without levels is a switch only when it can be switched off; one that always thinks is just "on".
+    let mut s = match (r.efforts.is_empty(), r.can_disable) {
+        (true, true) => "on/off".to_string(),
+        (true, false) => "on".to_string(),
+        (false, _) => r.efforts.join(" "),
+    };
     if r.can_disable && !r.efforts.is_empty() {
         s.push_str(", off ok");
     }

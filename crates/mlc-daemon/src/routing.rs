@@ -121,6 +121,10 @@ pub(crate) fn routing_config(core: &Core) -> Result<RoutingConfig, String> {
 /// Why an agent can't take a message now, with the command that fixes it.
 fn not_online_reason(info: &AgentInfo, state: &AgentState) -> String {
     let at = at_name(&info.spec.name);
+    // `/agent on` is refused for an agent that was let go: point at what works.
+    if info.meta.fired.is_some() {
+        return format!("{} was let go and did not get this message. Take it back with Rehire, or `mlc agent rehire {at}`.", info.spec.name);
+    }
     match state {
         AgentState::Failed { error } => format!("{} stopped on an error ({error}). Retry with `/agent on {at}`.", info.spec.name),
         _ => format!("{} is offline and did not get this message. Bring it online with `/agent on {at}`.", info.spec.name),

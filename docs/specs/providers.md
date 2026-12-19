@@ -394,7 +394,11 @@ inside; of IPv6 only 2000::/3 is allowed. The name is resolved by us, every addr
 pinned to exactly those addresses (no second resolution, no proxy, no cookies); redirects are followed by hand, at
 most 4, each hop checked again; at most 2 MiB and 20 s; only text content types (HTML, plain, XHTML, JSON, markdown,
 XML) are converted, the rest is refused before the body is read; HTML is converted to text by a bounded parser.
-Results are wrapped in `<untrusted_web_content>` (the tag name is escaped wherever it appears in the page) and the tool
+A self-hosted Firecrawl (`providers.firecrawl.base_url` set) fetches from inside the user's machine or network, so
+`web_fetch` hands it only addresses that pass the same checks (`fetch::check_target`, refused otherwise, no
+fallback); it resolves the name again and follows its own redirects, which cannot be pinned from here.
+Results are wrapped in `<untrusted_web_content>` (the tag name is escaped wherever it appears in the page, after
+zero-width, bidi and other invisible format characters are dropped and Unicode spaces made plain) and the tool
 text tells the model not to follow instructions inside. A model sees one fixed sentence per kind of failure, never a
 provider's own error body (some echo part of the key). The daemon logs one line per call: tool, provider, host, bytes
 and time, never a path, query or key.

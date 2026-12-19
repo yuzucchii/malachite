@@ -211,11 +211,13 @@ fn note_for(core: &Core, spec: &Spec, reach: Reach, keys: &ProviderKeys, has_dir
         }
         (_, Reach::Direct) if spec.kind == ProviderKind::Search => "Used by agents for web search and page reading.".into(),
         (_, Reach::Direct) => format!("Requests go to {name} itself with the active key."),
-        (_, Reach::Gateway) if has_direct => format!("Reached through OpenRouter. Add a {name} key to call it directly."),
+        (_, Reach::Gateway) if has_direct => format!("Reached through OpenRouter. Add a key for {name} to call it directly."),
         (_, Reach::Gateway) => "Reached through OpenRouter: no public API of its own that Malachite knows.".into(),
-        _ if spec.kind == ProviderKind::Search => format!("Add a {name} key to let agents use it."),
+        // The gateway itself: "add an OpenRouter key, or an OpenRouter key" says nothing.
+        (ProviderId::OpenRouter, _) => "Add an OpenRouter key to use it: one key reaches every provider and model it lists.".into(),
+        _ if spec.kind == ProviderKind::Search => format!("Add a key for {name} to let agents use it."),
         _ if keys.has_key() && !has_direct => format!("A key is kept, but Malachite knows no public API of {name}: add an OpenRouter key to reach it."),
-        _ if has_direct => format!("Add a {name} key, or an OpenRouter key, to use it."),
+        _ if has_direct => format!("Add a key for {name}, or an OpenRouter key, to use it."),
         _ => "No public API of its own that Malachite knows: add an OpenRouter key to reach it.".into(),
     }
 }
@@ -698,7 +700,8 @@ async fn test_key(core: &Arc<Core>, provider: ProviderId, slot: Option<KeyId>) -
         None => core.auth.key_slots(&provider).active_slot().map(|s| s.id.clone()),
     };
     let credential = core.auth.credential_slot(&provider, slot_id.as_deref()).await.map_err(|e| match e {
-        AuthError::NotConfigured(_) | AuthError::NotSignedIn(_) => RpcError::not_found(format!("a key of {}: add one first", spec.name)),
+        // Not `RpcError::not_found`, which appends " not found" to the text.
+        AuthError::NotConfigured(_) | AuthError::NotSignedIn(_) => RpcError::new(ErrorCode::NotFound, format!("{} has no key to test: add one first", spec.name)),
         other => auth_err(other, ""),
     })?;
     let check = run_probe(probe, &credential.token).await;

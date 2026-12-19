@@ -114,6 +114,11 @@ type PlainFn = Arc<dyn Fn(FetchRequest) -> BoxFuture<'static, mlc_search::Result
 /// The guarded plain fetch with the default limits. The daemon never relaxes them.
 fn default_plain() -> PlainFn { Arc::new(|r| Box::pin(async move { mlc_search::fetch::fetch(&r, &FetchOptions::default()).await })) }
 
+type GuardFn = Arc<dyn Fn(String) -> BoxFuture<'static, mlc_search::Result<()>> + Send + Sync>;
+
+/// The plain fetch's address rules, checked before a self-hosted Firecrawl is asked for a page.
+fn default_guard() -> GuardFn { Arc::new(|url| Box::pin(async move { mlc_search::fetch::check_target(&url, &FetchOptions::default()).await })) }
+
 /// Everything one call needs. The keys are in here: nothing in this module formats or logs a `Setup`.
 struct Setup {
     pref: Pref,
@@ -121,6 +126,7 @@ struct Setup {
     brave: Option<Backend>,
     firecrawl: Option<Backend>,
     plain: PlainFn,
+    guard: GuardFn,
 }
 
 impl Setup {
@@ -128,7 +134,7 @@ impl Setup {
         let brave = brave_key.filter(|k| !k.trim().is_empty()).map(|key| Backend { key, base: s.brave_base.clone() });
         let fc_key = firecrawl_key.unwrap_or_default();
         let firecrawl = firecrawl_usable(!fc_key.trim().is_empty(), s.firecrawl_base.as_deref()).then(|| Backend { key: fc_key, base: s.firecrawl_base.clone() });
-        Setup { pref: s.pref, fetch_on: s.fetch_on, brave, firecrawl, plain: default_plain() }
+        Setup { pref: s.pref, fetch_on: s.fetch_on, brave, firecrawl, plain: default_plain(), guard: default_guard() }
     }
 
     async fn load(core: &Core) -> Setup {
@@ -432,6 +438,14 @@ async fn fetch_in_order(setup: &Setup, req: &FetchRequest, max: u32, trace: &mut
         && let Some(b) = &setup.firecrawl
     {
         trace.provider = tag_of(WebSource::Firecrawl);
+        // A self-hosted Firecrawl fetches from inside the user's machine or network: it gets only addresses the
+        // plain fetch would accept.
+        if b.base.is_some()
+            && let Err(e) = (setup.guard)(req.url.clone()).await
+        {
+            trace.failure = Some(kind_of(&e));
+            return Err(anyhow!("could not read the page: {}", describe(&e, "the page's server", "", true)));
+        }
         match Firecrawl::new(b.key.clone(), b.base.clone()).scrape(req).await {
             Ok(page) => return Ok(finish(page, max, trace)),
             Err(e) => {
@@ -544,7 +558,10 @@ mod tests {
     }
 
     fn setup(pref: Pref, brave: Option<&Fake>, fc: Option<&Fake>) -> Setup {
-        Setup::build(settings(pref, brave, fc), brave.map(|_| BRAVE_KEY.to_string()), fc.map(|_| FC_KEY.to_string()))
+        let mut s = Setup::build(settings(pref, brave, fc), brave.map(|_| BRAVE_KEY.to_string()), fc.map(|_| FC_KEY.to_string()));
+        // The `*.example` pages stand in for public ones; the real guard has its own test.
+        s.guard = Arc::new(|_| Box::pin(async { Ok(()) }));
+        s
     }
 
     fn ctx() -> AgentCtx {
@@ -747,6 +764,22 @@ mod tests {
         let req = FetchRequest { source: Some(WebSource::Plain), ..page_req("https://page.example/x") };
         assert_eq!(run_fetch(&s, &limiter(), &ctx(), req).await.unwrap().source, WebSource::Plain);
         assert_eq!((fc.count(), plain_calls.load(Ordering::SeqCst)), (1, 1), "Firecrawl was not touched");
+    }
+
+    #[tokio::test]
+    async fn a_self_hosted_firecrawl_is_never_sent_a_private_address() {
+        let fc = serve(vec![(200, FC_PAGE), (200, FC_PAGE), (200, FC_PAGE), (200, FC_PAGE)]).await;
+        let mut s = setup(Pref::Auto, None, Some(&fc));
+        s.guard = default_guard();
+        let (s, plain_calls) = with_plain(s, plain_page);
+        for url in ["https://127.0.0.1:8443/containers/json", "https://[::ffff:127.0.0.1]/", "https://localhost/", "https://169.254.169.254/"] {
+            let err = run_fetch(&s, &limiter(), &ctx(), page_req(url)).await.unwrap_err().to_string();
+            assert!(err.contains("refused: the address points at a private or local network"), "{url}: {err}");
+        }
+        assert_eq!((fc.count(), plain_calls.load(Ordering::SeqCst)), (0, 0), "neither Firecrawl nor the plain fetch was asked");
+        // A public address still goes to Firecrawl (a literal one: no lookup, no network).
+        assert_eq!(run_fetch(&s, &limiter(), &ctx(), page_req("https://1.1.1.1/")).await.unwrap().source, WebSource::Firecrawl);
+        assert_eq!(fc.count(), 1);
     }
 
     #[tokio::test]

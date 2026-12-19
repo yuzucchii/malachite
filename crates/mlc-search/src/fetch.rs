@@ -215,6 +215,23 @@ pub async fn fetch(req: &FetchRequest, opts: &FetchOptions) -> Result<FetchedPag
     }
 }
 
+/// The address rules of [`fetch`] without fetching, for a fetcher that runs on the user's own machine or network (a
+/// self-hosted Firecrawl) and must not be pointed at what the plain fetch refuses. The name is resolved and every
+/// address checked. The other fetcher resolves again and follows its own redirects; this cannot pin it.
+pub async fn check_target(raw: &str, opts: &FetchOptions) -> Result<()> {
+    let raw = raw.trim();
+    if raw.len() > MAX_URL_LEN {
+        return Err(SearchError::Refused("the address is too long".into()));
+    }
+    let url = Url::parse(raw).map_err(|e| SearchError::Refused(format!("not a valid address: {e}")))?;
+    check_url(&url, opts)?;
+    let secs = opts.timeout_secs.max(1);
+    match tokio::time::timeout(Duration::from_secs(secs), resolve_checked(&url, opts)).await {
+        Ok(r) => r.map(|_| ()),
+        Err(_) => Err(SearchError::Transport(format!("timed out after {secs}s"))),
+    }
+}
+
 async fn fetch_inner(mut url: Url, asked: &str, max_chars: usize, opts: &FetchOptions) -> Result<FetchedPage> {
     let mut hops: u8 = 0;
     let resp = loop {
@@ -408,6 +425,31 @@ mod tests {
         ] {
             let m = refused(fetch(&req(url), &opts()).await);
             assert!(m.contains("private or local"), "{url}: {m}");
+        }
+    }
+
+    #[tokio::test]
+    async fn check_target_applies_the_same_rules_without_fetching() {
+        for (url, why) in [
+            ("https://127.0.0.1:8443/", "private or local"),
+            ("https://[::ffff:127.0.0.1]/", "private or local"),
+            ("https://2130706433/", "private or local"),
+            ("https://169.254.169.254/latest/meta-data/", "private or local"),
+            ("https://192.168.1.1/", "private or local"),
+            ("https://localhost/", "private or local"),
+            ("http://example.com/", "https"),
+            ("https://user@1.1.1.1/", "user name"),
+            ("https://1.1.1.1:2375/", "port"),
+            ("not a url", "valid"),
+        ] {
+            match check_target(url, &opts()).await {
+                Err(SearchError::Refused(m)) => assert!(m.contains(why), "{url}: {m}"),
+                other => panic!("{url}: expected a refusal, got {other:?}"),
+            }
+        }
+        // Literal public addresses need no lookup, so this stays off the network.
+        for url in ["https://1.1.1.1/", "https://[2606:4700:4700::1111]:8443/x?q=1"] {
+            assert!(check_target(url, &opts()).await.is_ok(), "{url}");
         }
     }
 

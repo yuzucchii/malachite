@@ -305,7 +305,8 @@ impl ChatBackend for OpenRouterChat {
         let status = resp.status();
         if !status.is_success() {
             let retry = resp.headers().get("retry-after").and_then(|h| h.to_str().ok()).map(str::to_string);
-            let text = read_capped(resp).await;
+            // A gateway or proxy can echo the key it rejected; the error ends up in the room and its history.
+            let text = crate::hosted::scrub(&read_capped(resp).await, &cred.token);
             return Err(http_error(status.as_u16(), retry.as_deref(), &text));
         }
         Ok(event_stream(resp.bytes_stream(), OpenRouterMapper::new(), self.idle_timeout))
@@ -654,6 +655,20 @@ data: [DONE]\n\n";
         assert!(matches!(err("e/429").await, LlmError::RateLimited { retry_after_ms: Some(7000), .. }));
         assert!(matches!(err("e/400").await, LlmError::ContextOverflow(_)));
         assert!(matches!(err("e/other").await, LlmError::Http { status: 502, .. }));
+    }
+
+    #[tokio::test]
+    async fn an_error_body_that_echoes_the_key_never_carries_it_on() {
+        const KEY: &str = "sk-or-v1-echoed-secret-0123456789";
+        let (url, _) = serve(Arc::new(|r: &Seen| {
+            let echoed = r.headers.get("authorization").cloned().unwrap_or_default();
+            (400, "", "application/json", json!({"error": {"code": 400, "message": format!("Invalid key: {echoed}")}}).to_string())
+        }))
+        .await;
+        let err = backend(&url, Some(KEY)).stream(request("a/b", None)).await.err().expect("an error");
+        let text = format!("{err} {err:?}");
+        assert!(!text.contains(KEY), "{text}");
+        assert!(text.contains("Invalid key: Bearer ***"), "{text}");
     }
 
     #[tokio::test]
