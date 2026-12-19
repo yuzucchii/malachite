@@ -56,17 +56,16 @@ pub mod caps {
     /// An editable soul for every agent.
     pub const SOULS_V1: &str = "souls.v1";
     /// Workflows: phases (waves) of agents with a purpose and a goal each.
-    pub const WORKFLOWS_V1: &str = "workflows.v1";
     /// Humans commit to the version control themselves (`mlc vcs commit -m`).
     pub const VCS_HUMAN_V1: &str = "vcs.human.v1";
 
     /// Everything mlcd provides.
     pub const DAEMON: &[&str] =
-        &[BUILD_INFO, MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, QUIESCE, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, WORKFLOWS_V1, VCS_HUMAN_V1];
+        &[BUILD_INFO, MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, QUIESCE, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1];
     /// What the GUI uses (it hides a feature when the daemon lacks the capability).
-    pub const UI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, WORKFLOWS_V1];
+    pub const UI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1];
     /// What the CLI uses.
-    pub const CLI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, WORKFLOWS_V1, VCS_HUMAN_V1];
+    pub const CLI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1];
 
     /// What a capability is, in words for a person (`None`: not one this build knows). The id stays in the
     /// message beside it: it is what a bug report and a search need.
@@ -80,7 +79,6 @@ pub mod caps {
             PROVIDERS_V1 => "providers, sign-in and API keys",
             AGENTS_TUNING_V1 => "agent tuning, firing and summaries",
             SOULS_V1 => "agent souls",
-            WORKFLOWS_V1 => "workflows with phases of agents",
             VCS_HUMAN_V1 => "committing by hand",
             _ => return None,
         })

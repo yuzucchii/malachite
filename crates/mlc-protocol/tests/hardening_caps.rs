@@ -8,7 +8,7 @@ fn daemon_with(provides: &[&str]) -> BuildInfo {
 
 #[test]
 fn this_rounds_capabilities_are_offered_and_a_missing_one_is_named_in_words() {
-    for cap in ["providers.v1", "agents.tuning.v1", "souls.v1", "workflows.v1", "vcs.human.v1"] {
+    for cap in ["providers.v1", "agents.tuning.v1", "souls.v1", "vcs.human.v1"] {
         assert!(caps::DAEMON.contains(&cap), "{cap} is provided");
         assert!(caps::describe(cap).is_some(), "{cap} has words");
     }
