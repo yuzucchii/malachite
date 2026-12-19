@@ -1,6 +1,6 @@
 //! Copying a skill tree into the shelf with the limits of docs/specs/skills.md section 3.2.
 //!
-//! Rules: `.git` is skipped; a symlink is never followed and never copied (it becomes a finding); unsafe names are
+//! Rules: `.git`, `.DS_Store` and `__pycache__` are skipped; a symlink is never followed and never copied (it becomes a finding); unsafe names are
 //! refused; at most `MAX_FILES` files, `MAX_TOTAL_BYTES`, `MAX_FILE_BYTES` per file (`SKILL.md` at most
 //! `MAX_SKILL_MD_BYTES`), `MAX_DEPTH` levels. Going over a limit stops the copy, removes what was copied and records
 //! a Harmful `limits.*` finding. Permissions are normalised and the tree is sealed read-only at the end.
@@ -101,7 +101,7 @@ pub fn copy_tree(src: &Path, dst: &Path, limits: &Limits) -> io::Result<CopyRepo
 
 fn copy_inner(src: &Path, dst: &Path, limits: &Limits) -> io::Result<CopyReport> {
     let mut rep = CopyReport::default();
-    let w = walk(src, limits.max_files * 4 + 1000, &[".git", ".DS_Store"])?;
+    let w = walk(src, limits.max_files * 4 + 1000, &[".git", ".DS_Store", "__pycache__"])?;
     let abort = |rep: &mut CopyReport, rule: &str, file: &str, why: String| {
         rep.findings.push(finding(rule, SkillRisk::Harmful, file, why, file));
         rep.aborted = true;
@@ -227,6 +227,7 @@ mod tests {
         put(&s, "data.bin", b"\x01\x02", 0o755);
         put(&s, ".git/config", b"x", 0o644);
         put(&s, ".DS_Store", b"x", 0o644);
+        put(&s, "__pycache__/x.pyc", b"x\0", 0o644);
         let rep = copy_tree(&s, &d, &Limits::default()).unwrap();
         assert!(!rep.aborted);
         assert_eq!(rep.files, 5);
