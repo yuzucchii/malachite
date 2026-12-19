@@ -191,9 +191,11 @@ async fn file_tools_do_not_follow_symlinks_out_of_bounds() {
     std::os::unix::fs::symlink(agent.workdir.join("real.txt"), agent.workdir.join("inner")).unwrap();
 
     c.call(Request::SendMessage { room: agent.room, text: "go".into() }).await.unwrap();
-    // writes through `w` resolve outside the workdir: the human is asked (deny both)
+    // writes through `w` resolve outside the workdir: the human is asked once and denies. The second write is the
+    // same request (same signature): it is answered at once from the remembered denial, with no second card
+    // (docs/specs/skills.md section 7).
     let mut asked = Vec::new();
-    for _ in 0..2 {
+    for _ in 0..1 {
         let Event::PermissionRequested(p) = wait_for(&mut events, "write permission", |e| matches!(e, Event::PermissionRequested(_))).await
         else {
             unreachable!()
@@ -216,6 +218,7 @@ async fn file_tools_do_not_follow_symlinks_out_of_bounds() {
         assert!(out.contains("not allowed"), "denied as a credential location: {out}");
     }
     assert!(results[3].1 && results[4].1, "{results:#?}");
+    assert!(results[4].0.starts_with("DENIED:"), "the repeat is refused from the memo, not asked again: {}", results[4].0);
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "original");
     // a link that stays inside the workdir works and keeps the link
     assert!(!results[5].1, "{}", results[5].0);
@@ -231,6 +234,8 @@ async fn file_tools_do_not_follow_symlinks_out_of_bounds() {
         panic!()
     };
     assert!(!allow);
+    // The same target was denied above and is remembered; the owner speaking to the agent clears that.
+    c.call(Request::AgentOn { agent: AgentRef::Id { id: agent.id }, deliver: None }).await.unwrap();
     let pending = {
         let c = c.clone();
         let id = agent.id;

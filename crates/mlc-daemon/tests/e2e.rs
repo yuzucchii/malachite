@@ -460,6 +460,16 @@ async fn authorize_tool_bridge() {
     let Response::Authorization { allow, message, .. } = pending.await.unwrap().unwrap() else { panic!() };
     assert!(!allow && message.unwrap().contains("no web"));
 
+    // The owner said no to this exact request: asked again it is answered at once, with no new card (anti-loop,
+    // docs/specs/skills.md section 7). Speaking to the agent (here: bringing it online again) forgets the denial.
+    let Response::Authorization { allow, message, .. } =
+        tokio::time::timeout(Duration::from_secs(5), c.call(auth("WebFetch", json!({"url": "https://example.com"})))).await.unwrap().unwrap()
+    else {
+        panic!()
+    };
+    assert!(!allow && message.as_deref().is_some_and(|m| m.starts_with("DENIED:") && m.contains("no web")), "{message:?}");
+    c.call(Request::AgentOn { agent: AgentRef::Id { id: agent.id }, deliver: None }).await.unwrap();
+
     // Ask again; allow for the agent → later calls pass without asking.
     let c2 = c.clone();
     let req = auth("WebFetch", json!({"url": "https://example.com"}));

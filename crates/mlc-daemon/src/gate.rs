@@ -70,10 +70,7 @@ pub(crate) struct Entered {
 
 impl Inner {
     fn fresh_memo(&mut self, key: &Key, now: Millis) -> Option<Option<String>> {
-        let expired = match self.denied.get(key) {
-            Some(m) => now.saturating_sub(m.at_ms) >= hold::DENY_MEMO_TTL_MS,
-            None => return None,
-        };
+        let expired = now.saturating_sub(self.denied.get(key)?.at_ms) >= hold::DENY_MEMO_TTL_MS;
         if expired {
             self.denied.remove(key);
             self.repeats.remove(key);
