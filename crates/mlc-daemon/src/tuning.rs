@@ -56,18 +56,75 @@ fn model_cache() -> &'static Mutex<HashMap<CacheKey, Cached>> {
 #[allow(dead_code)] // for the key and catalog code (N1, N2) to call when their data changes
 pub(crate) fn forget_models(core: &Core) { lock(model_cache()).retain(|(dir, _), _| *dir != core.cfg.data_dir); }
 
+impl Cached {
+    fn fresh(&self) -> bool { self.at.elapsed() < if self.models.is_empty() { EMPTY_MODELS_TTL } else { MODELS_TTL } }
+}
+
 async fn provider_models(core: &Core, provider: &ProviderId) -> Arc<Vec<ModelInfo>> {
     let key = (core.cfg.data_dir.clone(), provider.clone());
-    if let Some(c) = lock(model_cache()).get(&key) {
-        let ttl = if c.models.is_empty() { EMPTY_MODELS_TTL } else { MODELS_TTL };
-        if c.at.elapsed() < ttl {
-            return c.models.clone();
-        }
+    if let Some(c) = lock(model_cache()).get(&key)
+        && c.fresh()
+    {
+        return c.models.clone();
     }
+    fetch_models(core, provider).await
+}
+
+/// Ask the provider (at most [`MODELS_WAIT`]) and cache what it said; a provider that did not answer is cached empty.
+async fn fetch_models(core: &Core, provider: &ProviderId) -> Arc<Vec<ModelInfo>> {
     let list = tokio::time::timeout(MODELS_WAIT, crate::backends::list_models(core, Some(provider.clone()))).await.unwrap_or_default();
     let models = Arc::new(list);
-    lock(model_cache()).insert(key, Cached { at: Instant::now(), models: models.clone() });
+    lock(model_cache()).insert((core.cfg.data_dir.clone(), provider.clone()), Cached { at: Instant::now(), models: models.clone() });
     models
+}
+
+/// The lists [`models_within`] is fetching in the background (one fetch per data directory and provider).
+fn refreshing() -> &'static Mutex<std::collections::HashSet<CacheKey>> {
+    static R: std::sync::OnceLock<Mutex<std::collections::HashSet<CacheKey>>> = std::sync::OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+/// The model list of `provider` for a caller that must not wait on a slow provider (docs/specs/capabilities.md §2.2):
+/// a fresh cached list at once; a stale one at once while a fetch in the background renews it; with nothing cached, a
+/// fetch waited for `wait` at most, which then goes on in the background and fills the cache. `None`: nothing is
+/// known yet.
+pub(crate) async fn models_within(core: &Arc<Core>, provider: &ProviderId, wait: Duration) -> Option<Arc<Vec<ModelInfo>>> {
+    let key: CacheKey = (core.cfg.data_dir.clone(), provider.clone());
+    let cached = lock(model_cache()).get(&key).map(|c| (c.models.clone(), c.fresh()));
+    if let Some((models, true)) = cached {
+        return Some(models);
+    }
+    if lock(refreshing()).insert(key.clone()) {
+        let (core, provider, done) = (core.clone(), provider.clone(), key.clone());
+        tokio::spawn(async move {
+            // Cleared however the fetch ends, so a later caller can start the next one.
+            struct Done(CacheKey);
+            impl Drop for Done {
+                fn drop(&mut self) { lock(refreshing()).remove(&self.0); }
+            }
+            let _done = Done(done);
+            fetch_models(&core, &provider).await;
+        });
+    }
+    if let Some((models, _)) = cached {
+        return Some(models);
+    }
+    let deadline = Instant::now() + wait;
+    loop {
+        if let Some(c) = lock(model_cache()).get(&key) {
+            return Some(c.models.clone());
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// [`model_info`] for a caller that must not wait on a slow provider ([`models_within`]).
+pub(crate) async fn model_info_within(core: &Arc<Core>, provider: &ProviderId, id: &str, wait: Duration) -> Option<ModelInfo> {
+    let models = models_within(core, provider, wait).await?;
+    find_model(&models, id).cloned()
 }
 
 /// The model `id` of `provider` as the provider lists it: exact id, then ignoring case, then without a `:variant`
@@ -371,8 +428,7 @@ pub(crate) async fn effective(core: &Arc<Core>, ctx: &AgentCtx) -> EffectiveTuni
         _ => Speed::Standard,
     };
     let spawn = spawn_limits(core);
-    let depth = load_meta(core, info.id).depth;
-    let may_spawn = spawn.enabled && tuning.spawn != Some(false) && depth < spawn.max_depth;
+    let may_spawn = may_spawn_with(&spawn, tuning, load_meta(core, info.id).depth);
     let mut compaction = compaction_policy(core, preset, tuning);
     // `SummarizeAgent` asked for a summary now: for this turn the threshold is zero, so the first model call compacts
     // (once per request: the flag is consumed here).
@@ -391,9 +447,14 @@ pub(crate) async fn effective(core: &Arc<Core>, ctx: &AgentCtx) -> EffectiveTuni
         window: model.as_ref().map(|m| m.context_window).filter(|w| *w > 0).unwrap_or(DEFAULT_WINDOW),
         key: tuning.key.clone(),
         route: tuning.route.clone(),
-        capabilities: None,
+        capabilities: Some(crate::capabilities::for_agent_with(core, &info, model.as_ref(), may_spawn).await),
     }
 }
+
+fn may_spawn_with(spawn: &SpawnLimits, tuning: &AgentTuning, depth: u8) -> bool { spawn.enabled && tuning.spawn != Some(false) && depth < spawn.max_depth }
+
+/// May the agent spawn agents now: spawning is on, the agent's own switch allows it and it is not at the maximum depth.
+pub(crate) fn may_spawn(core: &Core, info: &AgentInfo) -> bool { may_spawn_with(&spawn_limits(core), &info.spec.tuning, load_meta(core, info.id).depth) }
 
 #[cfg(test)]
 mod tests {
@@ -466,6 +527,9 @@ mod tests {
         store.insert_channel(&channel).unwrap();
         let cfg = crate::config::DaemonConfig::with_data_dir(dir.path().join("data"));
         let auth = mlc_auth::AuthManager::new(vec![], Arc::new(mlc_auth::MemoryTokenStore::new()));
+        // Keys in the environment of whoever runs the tests are not part of them (web search, helpers).
+        auth.set_process_env_keys(false);
+        auth.set_shell_home(None);
         let mut backends = HashMap::new();
         backends.insert(ProviderId::Custom("tuned".into()), Backend::Chat(Arc::new(Tuned { down: AtomicBool::new(false) })));
         let core = Arc::new(Core::new(cfg, store, mlc_policy::Policy::new(), auth, backends));
@@ -579,6 +643,24 @@ mod tests {
         assert!(note.contains("image MODEL") && note.contains("never give it coding"), "{note}");
         assert_eq!(f.core.capability_note(&p, "big").await, "");
         assert_eq!(f.core.capability_note(&p, "unlisted").await, "");
+    }
+
+    #[tokio::test]
+    async fn every_turn_carries_the_agents_capabilities() {
+        use mlc_protocol::capability::{Capability, fixes};
+        let f = fx();
+        let pic = f.eff(&f.agent("painter", "pic", AgentTuning::default())).await.capabilities.expect("resolved");
+        assert!(pic.is_native(Capability::ImageOut));
+        assert_eq!(pic.get(Capability::WebSearch).unwrap().resolution.fix(), Some(fixes::SEARCH_KEY), "no search key");
+        assert!(pic.get(Capability::Browser).unwrap().resolution.is_malachite());
+        // A text model makes images by spawning the image model it can reach, while it may spawn.
+        let big = f.agent("coder", "big", AgentTuning::default());
+        let caps = f.eff(&big).await.capabilities.unwrap();
+        assert_eq!(caps.get(Capability::ImageOut).unwrap().resolution.tool(), Some("spawn_agent"));
+        let no_spawn = f.agent("loner", "big", AgentTuning { spawn: Some(false), ..Default::default() });
+        let caps = f.eff(&no_spawn).await.capabilities.unwrap();
+        assert_eq!(caps.get(Capability::ImageOut).unwrap().resolution.fix(), Some(fixes::ALLOW_SPAWNING));
+        assert!(!may_spawn(&f.core, &no_spawn) && may_spawn(&f.core, &big));
     }
 
     #[tokio::test]

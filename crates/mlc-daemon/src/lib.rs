@@ -25,6 +25,7 @@ mod agents;
 mod attachments; // C4: docs/specs/agentic-ui.md Part 5
 pub mod authorize;
 mod backends;
+mod capabilities; // capabilities §2.2, §7, §8: what Malachite provides, per-agent resolution, native wins
 mod catalog; // providers §4: the OpenRouter catalog at run time
 mod compaction; // providers §9
 mod config;

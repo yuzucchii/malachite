@@ -232,11 +232,12 @@ fn closest_models<'a>(models: &'a [ModelInfo], wanted: &str, n: usize) -> Vec<&'
     scored.into_iter().take(n).map(|(_, _, id)| id).collect()
 }
 
-/// Does `model` make media (images, audio, video) instead of driving tools? Its listed caps say so (media output and
-/// no tools); a model the provider does not list is judged by its id. Such a child cannot call `finish_task`.
+/// Does `model` make media (images, audio, video) instead of driving tools? Its capability facts say so (media
+/// output and no tools, capabilities §3); a model the provider does not list is judged by its id. Such a child cannot
+/// call `finish_task`.
 async fn makes_media(core: &Core, provider: &ProviderId, model: &str) -> bool {
     match crate::tuning::model_info(core, provider, model).await {
-        Some(m) => m.caps.tools != Some(true) && m.caps.output_modalities.iter().any(|o| matches!(o.as_str(), "image" | "audio" | "video")),
+        Some(m) => crate::capabilities::tools_fact(&m) != Some(true) && !crate::capabilities::media_out(&m).is_empty(),
         None => {
             let l = model.to_ascii_lowercase();
             ["-image", "nano-banana", "imagen", "gpt-image", "dall-e"].iter().any(|k| l.contains(k))

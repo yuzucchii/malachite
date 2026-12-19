@@ -7,8 +7,10 @@ use mlc_agent::AgentCtx;
 use mlc_policy::Policy;
 use mlc_protocol::*;
 use serde_json::Value;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Outcome of classifying one tool use (before asking the human).
 #[derive(Clone, Debug, PartialEq)]
@@ -51,6 +53,7 @@ fn resolve(workdir: &Path, p: &str) -> PathBuf {
 /// * `Edit|Write|MultiEdit|NotebookEdit` → `check_write` on the target path
 /// * `Read|Grep|Glob|LS|NotebookRead` → allowed except credential locations
 /// * `mcp__malachite__*` and Claude-internal tools → allowed
+/// * `WebSearch` → allowed; `WebFetch` → allowed for a public `https` address, else Ask (capabilities §8)
 /// * anything else → Ask (unless approved before or in `FullAuto`)
 ///
 /// The built-in `@chordinator` coordinates through Malachite's tools only:
@@ -128,6 +131,17 @@ pub fn classify(policy: &Policy, ctx: &AgentCtx, name: &str, input: &Value) -> V
             }
         }
         n if HARMLESS.contains(&n) => Verdict::Allow,
+        // Claude Code's own web search: it reads search results, nothing local (capabilities §8).
+        "WebSearch" => Verdict::Allow,
+        // Its page reader: a public https page needs no card; a local, private or plain-http address does.
+        "WebFetch" if ctx.mode == PermissionMode::FullAuto || policy.is_approved(ctx.agent, ctx.category, name) => Verdict::Allow,
+        "WebFetch" => {
+            let url = str_arg(input, &["url"]).unwrap_or("").trim();
+            match public_https(url) {
+                Ok(_) => Verdict::Allow,
+                Err(why) => web_fetch_ask(url, why, input),
+            }
+        }
         other => {
             if ctx.mode == PermissionMode::FullAuto || policy.is_approved(ctx.agent, ctx.category, other) {
                 Verdict::Allow
@@ -141,6 +155,118 @@ pub fn classify(policy: &Policy, ctx: &AgentCtx, name: &str, input: &Value) -> V
         }
     }
 }
+
+fn web_fetch_ask(url: &str, why: &str, input: &Value) -> Verdict {
+    let shown: String = url.chars().take(200).collect();
+    let reason = if shown.is_empty() { format!("WebFetch without an address ({why})") } else { format!("WebFetch of {shown}: {why}") };
+    Verdict::Ask { reason, signature: "WebFetch".into(), subject: PermissionSubject::Tool { name: "WebFetch".into(), input: input.clone() } }
+}
+
+/// A public `https` address, as far as its text tells: an IP literal is judged here; a name still has to resolve to
+/// public addresses ([`authorize_tool`] looks it up).
+#[derive(Debug, PartialEq, Eq)]
+enum PublicHttps {
+    Ip,
+    Name { host: String, port: u16 },
+}
+
+/// DNS names that never reach the public internet (RFC 6761, RFC 6762, RFC 8375 and common private use).
+const LOCAL_SUFFIXES: &[&str] =
+    &["localhost", "local", "internal", "intranet", "lan", "home", "corp", "private", "localdomain", "home.arpa", "arpa", "test", "invalid", "example", "onion"];
+
+/// Names reserved for documentation (RFC 2606), like the documentation address ranges `mlc_search` refuses: no real
+/// page lives there, so a fetch of one is not waved through.
+const EXAMPLE_NAMES: &[&str] = &["example.com", "example.net", "example.org"];
+
+/// Is `url` a public `https` address WebFetch may read without asking? `Err`: why not, in words for the card.
+/// The text is read strictly: anything unusual (other characters, numeric forms other than plain dotted IPv4, a name
+/// without a dot) is not public, so it asks.
+fn public_https(url: &str) -> Result<PublicHttps, &'static str> {
+    if url.is_empty() {
+        return Err("no address given");
+    }
+    if !url.is_ascii() || url.chars().any(|c| c.is_ascii_control() || c == ' ') {
+        return Err("the address has unusual characters");
+    }
+    let Some((scheme, rest)) = url.split_once("://") else { return Err("not an https address") };
+    if scheme.eq_ignore_ascii_case("http") {
+        return Err("plain http, not https");
+    }
+    if !scheme.eq_ignore_ascii_case("https") {
+        return Err("not an https address");
+    }
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
+    // `user:pass@host`: the host is after the last `@`.
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (host, port) = if let Some(r) = host_port.strip_prefix('[') {
+        let Some((ip, after)) = r.split_once(']') else { return Err("the address is malformed") };
+        (ip, after)
+    } else {
+        match host_port.find(':') {
+            Some(i) => (&host_port[..i], &host_port[i..]),
+            None => (host_port, ""),
+        }
+    };
+    let port = match port {
+        "" => 443,
+        p => match p.strip_prefix(':') {
+            Some("") => 443,
+            Some(n) if n.bytes().all(|b| b.is_ascii_digit()) => n.parse::<u16>().map_err(|_| "the address is malformed")?,
+            _ => return Err("the address is malformed"),
+        },
+    };
+    if host_port.starts_with('[') {
+        let ip: Ipv6Addr = host.parse().map_err(|_| "the address is malformed")?;
+        return if mlc_search::fetch::address_allowed(IpAddr::V6(ip)) { Ok(PublicHttps::Ip) } else { Err("a private or local address") };
+    }
+    let lower = host.to_ascii_lowercase();
+    let name = lower.strip_suffix('.').unwrap_or(&lower);
+    if name.is_empty() {
+        return Err("the address has no host");
+    }
+    if let Ok(ip) = name.parse::<Ipv4Addr>() {
+        return if mlc_search::fetch::address_allowed(IpAddr::V4(ip)) { Ok(PublicHttps::Ip) } else { Err("a private or local address") };
+    }
+    let labels: Vec<&str> = name.split('.').collect();
+    let label_ok = |l: &&str| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if name.len() > 253 || !labels.iter().all(label_ok) {
+        return Err("the address is malformed");
+    }
+    let under = |list: &[&str]| list.iter().any(|s| name == *s || name.ends_with(&format!(".{s}")));
+    if under(LOCAL_SUFFIXES) {
+        return Err("a local name");
+    }
+    if under(EXAMPLE_NAMES) {
+        return Err("a name reserved for examples");
+    }
+    // A public name has a dot and a real top-level domain (letters, or an internationalized `xn--` one); numbers
+    // there are another way of writing an IP address (`127.1`, `0x7f.1`).
+    let tld = labels[labels.len() - 1];
+    if labels.len() < 2 {
+        return Err("a local name");
+    }
+    if !(tld.starts_with("xn--") || (tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()))) {
+        return Err("an unusual address");
+    }
+    Ok(PublicHttps::Name { host: name.to_string(), port })
+}
+
+/// How long a WebFetch's name may take to resolve before it is judged on its text alone.
+const RESOLVE_WAIT: Duration = Duration::from_secs(2);
+
+/// A WebFetch to a public-looking name that points at a private or local address (`127.0.0.1.nip.io`) asks too.
+/// A lookup that fails or takes too long leaves the verdict as it is: the fetch itself will fail the same way.
+async fn web_fetch_resolves_privately(input: &Value) -> Option<Verdict> {
+    let url = str_arg(input, &["url"]).unwrap_or("").trim();
+    let Ok(PublicHttps::Name { host, port }) = public_https(url) else { return None };
+    let addrs: Vec<IpAddr> = match tokio::time::timeout(RESOLVE_WAIT, tokio::net::lookup_host((host.as_str(), port))).await {
+        Ok(Ok(a)) => a.map(|s| s.ip()).collect(),
+        _ => return None,
+    };
+    private_among(&addrs).then(|| web_fetch_ask(url, "its name points at a private or local address", input))
+}
+
+fn private_among(addrs: &[IpAddr]) -> bool { addrs.iter().any(|a| !mlc_search::fetch::address_allowed(*a)) }
 
 /// Handle `Request::AuthorizeTool` (may wait for a human).
 pub(crate) async fn authorize_tool(core: &Arc<Core>, agent: AgentId, name: &str, input: Value) -> RpcResult<Response> {
@@ -164,6 +290,14 @@ pub(crate) async fn authorize_tool(core: &Arc<Core>, agent: AgentId, name: &str,
             Verdict::Deny(format!("Blocked by Malachite policy: {} is a credential location", abs.display()))
         }
         _ => classify(&core.policy, &ctx, name, &input),
+    };
+    // A page WebFetch may read on its text alone still has to resolve to public addresses (not when the owner
+    // approved WebFetch or the agent runs in full auto: then it was allowed whatever the address).
+    let verdict = match verdict {
+        Verdict::Allow if name == "WebFetch" && ctx.mode != PermissionMode::FullAuto && !core.policy.is_approved(ctx.agent, ctx.category, name) => {
+            web_fetch_resolves_privately(&input).await.unwrap_or(Verdict::Allow)
+        }
+        v => v,
     };
     // The skill shelf is reachable only through skill_run, and a tool a HELD skill asked a grant for answers HELD at
     // once: its card is already waiting for the owner, no second one, no waiting (docs/specs/skills.md 7.3, 12).
@@ -283,6 +417,113 @@ mod tests {
         let w = ctx(PermissionMode::ReadOnly);
         assert_eq!(classify(&p, &w, "Read", &json!({"file_path": "src/a.rs"})), Verdict::Allow);
         assert_eq!(classify(&p, &w, "Task", &json!({})), Verdict::Allow);
+    }
+
+    #[test]
+    fn claude_web_search_needs_no_card() {
+        let p = Policy::new();
+        for mode in [PermissionMode::ReadOnly, PermissionMode::WorkspaceWrite] {
+            assert_eq!(classify(&p, &ctx(mode), "WebSearch", &json!({"query": "rust 2027 edition"})), Verdict::Allow);
+        }
+        // The Chordinator is still started without it and refused it.
+        let mut c = ctx(PermissionMode::WorkspaceWrite);
+        c.name = "chordinator".into();
+        assert!(matches!(classify(&p, &c, "WebSearch", &json!({"query": "x"})), Verdict::Deny(_)));
+    }
+
+    #[test]
+    fn claude_web_fetch_reads_public_https_pages_and_asks_for_the_rest() {
+        let p = Policy::new();
+        let c = ctx(PermissionMode::WorkspaceWrite);
+        let fetch = |url: &str| classify(&p, &c, "WebFetch", &json!({"url": url, "prompt": "summarize"}));
+        for url in [
+            "https://docs.rs/tokio/latest/tokio/",
+            "HTTPS://Docs.RS",
+            "https://www.rust-lang.org:443/learn?x=1#top",
+            "https://news.ycombinator.com.",
+            "https://xn--bcher-kva.xn--tckwe/",
+            "https://user:pw@github.com/a/b",
+            "https://8.8.8.8/",
+            "https://1.1.1.1:8443/dns-query",
+            "https://[2606:4700:4700::1111]/",
+            "https://[2001:4860:4860::8888]:443/x",
+        ] {
+            assert_eq!(fetch(url), Verdict::Allow, "{url}");
+        }
+        for url in [
+            // not https
+            "http://example.com/",
+            "ftp://example.com/",
+            "file:///etc/passwd",
+            "docs.rs",
+            "",
+            // reserved for documentation
+            "https://example.com",
+            "https://www.example.org/x",
+            // local names
+            "https://localhost/",
+            "https://localhost:3000/api",
+            "https://app.localhost/",
+            "https://printer.local/",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://router.lan/",
+            "https://router.home.arpa/",
+            "https://x",
+            "https://intranet/",
+            // private, loopback, link-local, CGNAT, unspecified
+            "https://127.0.0.1/",
+            "https://10.1.2.3/",
+            "https://172.16.0.1/",
+            "https://192.168.1.10:8443/",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://100.64.0.1/",
+            "https://0.0.0.0/",
+            // IPv6 loopback, ULA, link-local, v4-mapped private
+            "https://[::1]/",
+            "https://[fd12:3456:789a::1]/",
+            "https://[fe80::1]/",
+            "https://[::ffff:127.0.0.1]/",
+            "https://[fe80::1%25en0]/",
+            // other ways of writing an address, and tricks with the authority
+            "https://127.1/",
+            "https://2130706433/",
+            "https://0x7f.0.0.1/",
+            "https://0177.0.0.1/",
+            "https://docs.rs@127.0.0.1/",
+            "https://127.0.0.1\\@docs.rs/",
+            "https://do cs.rs/",
+            "https://döcs.rs/",
+            "https://docs.rs:99999/",
+            "https://docs.rs:abc/",
+            "https://-bad-.com/",
+            "https://[::1/",
+        ] {
+            let v = fetch(url);
+            assert!(matches!(v, Verdict::Ask { ref signature, .. } if signature == "WebFetch"), "{url}: {v:?}");
+        }
+        // The card says what and why.
+        let Verdict::Ask { reason, subject, .. } = fetch("http://localhost:3000/") else { panic!() };
+        assert!(reason.contains("http://localhost:3000/") && reason.contains("http"), "{reason}");
+        assert!(matches!(subject, PermissionSubject::Tool { ref name, .. } if name == "WebFetch"));
+        // Full auto and an approval still allow everything, as before.
+        let full = ctx(PermissionMode::FullAuto);
+        assert_eq!(classify(&p, &full, "WebFetch", &json!({"url": "http://localhost:3000/"})), Verdict::Allow);
+        p.approve(PermissionScope::Category, c.agent, c.category, "WebFetch");
+        assert_eq!(classify(&p, &c, "WebFetch", &json!({"url": "https://192.168.1.1/"})), Verdict::Allow);
+    }
+
+    #[test]
+    fn a_public_name_is_looked_up_and_a_private_answer_asks() {
+        assert_eq!(public_https("https://Docs.RS./x"), Ok(PublicHttps::Name { host: "docs.rs".into(), port: 443 }));
+        assert_eq!(public_https("https://crates.io:8443"), Ok(PublicHttps::Name { host: "crates.io".into(), port: 8443 }));
+        assert_eq!(public_https("https://9.9.9.9"), Ok(PublicHttps::Ip));
+        let public: IpAddr = "93.184.215.14".parse().unwrap();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let ula: IpAddr = "fd00::1".parse().unwrap();
+        assert!(!private_among(&[public]));
+        assert!(private_among(&[public, loopback]));
+        assert!(private_among(&[ula]));
+        assert!(!private_among(&[]));
     }
 
     #[test]

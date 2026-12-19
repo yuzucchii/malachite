@@ -43,8 +43,9 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         | Request::AnswerDecision { .. }) => return crate::skills::handle(core, req).await,
         Request::MediaTools => Response::MediaTools(crate::media::media_tools().await),
         Request::UsageStatus { .. } | Request::RefreshUsage { .. } | Request::ResumeHold { .. } | Request::CancelHold { .. } | Request::SetSpendCap { .. } | Request::SetPauseOnWarning { .. } => return Err(RpcError::bad_request("not available yet in this mlcd")),
-        // ── capabilities per model (docs/specs/capabilities.md §7): a later package answers these ──
-        Request::HarnessServices | Request::ResolveCapabilities { .. } => return Err(RpcError::bad_request("not available yet in this mlcd")),
+        // ── capabilities per model (docs/specs/capabilities.md §7) ──
+        Request::HarnessServices => Response::HarnessServices(crate::capabilities::services(core).await),
+        Request::ResolveCapabilities { provider, model, agent } => Response::Capabilities(crate::capabilities::resolve_request(core, provider, model, agent).await?),
         // ── memory (docs/specs/memory-retrieval.md) ──
         req @ (Request::MemorySearch { .. }
         | Request::MemoryGet { .. }
@@ -240,7 +241,11 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         Request::ListTools { agent } => {
             let info = core.agent_info(agent)?;
             let env = DaemonEnv::new(core.clone());
-            Response::Tools(agent_tool_defs_for(&*env, &AgentCtx::from_info(&info), info.spec.provider == ProviderId::ClaudeCode))
+            let mut tools = agent_tool_defs_for(&*env, &AgentCtx::from_info(&info), info.spec.provider == ProviderId::ClaudeCode);
+            // Native wins (capabilities §8): a tool the model or its backend does itself is not offered twice.
+            let suppressed = crate::capabilities::suppressed(core, &info).await;
+            tools.retain(|d| !suppressed.iter().any(|s| s.tool == d.name));
+            Response::Tools(tools)
         }
         Request::InvokeTool { agent, name, input } => {
             let info = core.agent_info(agent)?;
@@ -255,6 +260,9 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
             let offered = agent_tool_defs_for(&*env, &ctx, info.spec.provider == ProviderId::ClaudeCode);
             if !offered.iter().any(|d| d.name == name) {
                 return Err(RpcError::new(ErrorCode::PermissionDenied, format!("tool `{name}` is not available to this agent")));
+            }
+            if let Some(why) = crate::capabilities::refusal(core, &info, &name).await {
+                return Err(RpcError::new(ErrorCode::PermissionDenied, why));
             }
             // Files and cards a tool produced are posted here: no writer of mlc-agent owns a Claude Code message.
             let inv = mlc_agent::invoke_tool_full(&*env, &ctx, &name, input).await;
@@ -370,6 +378,8 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
                 if key == lifecycle::MAX_ONLINE_SETTING && value.as_u64().is_none_or(|n| n < 1) {
                     return Err(RpcError::bad_request(format!("{} must be a whole number of at least 1", lifecycle::MAX_ONLINE_SETTING)));
                 }
+                // Capabilities §6: a helper or PDF setting that would not be read as meant.
+                crate::capabilities::check_setting(&key, &value).map_err(RpcError::bad_request)?;
                 core.store.set_setting(&key, &value)?;
                 // A base URL set through the generic request must take effect like the dedicated one does:
                 // backends hold the URL they were built with.

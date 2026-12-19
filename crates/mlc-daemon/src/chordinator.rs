@@ -449,11 +449,11 @@ impl Core {
     /// commands or edit files. Empty for an ordinary coding model.
     pub(crate) async fn capability_note(&self, provider: &ProviderId, model: &str) -> String {
         let Some(m) = crate::tuning::model_info(self, provider, model).await else { return String::new() };
-        let makes = |k: &str| m.caps.output_modalities.iter().any(|o| o == k);
-        if makes("image") || makes("audio") || makes("video") {
-            let kinds: Vec<&str> = ["image", "audio", "video"].into_iter().filter(|k| makes(k)).collect();
+        // Its capability facts (capabilities §3): what it makes, whether it calls tools.
+        let kinds = crate::capabilities::media_out(&m);
+        if !kinds.is_empty() {
             format!(" - a {} MODEL: it generates {} from prompts and saves nothing but media; never give it coding, shell, npm or file-editing work", kinds.join("/"), kinds.join("/"))
-        } else if m.caps.tools == Some(false) {
+        } else if crate::capabilities::tools_fact(&m) == Some(false) {
             " - no tool calling: it cannot run commands or edit files, only answer in text".to_string()
         } else {
             String::new()
