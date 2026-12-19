@@ -42,11 +42,6 @@ const FIRECRAWL_SLUG: &str = "firecrawl";
 /// The cloud Firecrawl service refuses a call without a key.
 const FIRECRAWL_CLOUD_HOST: &str = "api.firecrawl.dev";
 
-/// Claude Code's built-in tools that do a capability natively (§3, source Backend), for a model whose list entry does
-/// not say so itself.
-const CLAUDE_CODE_TOOLS: [(Capability, &str); 4] =
-    [(Capability::ImageIn, "Read"), (Capability::FileIn, "Read"), (Capability::WebSearch, "WebSearch"), (Capability::WebFetch, "WebFetch")];
-
 /// Longest model id a helper setting may name.
 const MAX_MODEL_ID: usize = 200;
 
@@ -336,7 +331,8 @@ fn route_caps(provider: &ProviderId, model_id: &str, model: Option<&ModelInfo>, 
         None => ModelCaps::default(),
     };
     if *provider == ProviderId::ClaudeCode {
-        for (cap, tool) in CLAUDE_CODE_TOOLS {
+        // Claude Code's built-in tools that do a capability natively (§3, source Backend).
+        for (cap, tool) in mlc_claude_code::backend::NATIVE_TOOLS {
             if caps.native.get(cap).is_none() {
                 caps.native.set(cap, NativeFact::yes(FactSource::Backend).with_via(tool));
             }
