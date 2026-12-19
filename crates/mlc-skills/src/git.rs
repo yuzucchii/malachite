@@ -145,7 +145,12 @@ pub fn parse_commit(stdout: &str) -> Option<String> {
 
 /// "could not clone <url>: <first line of git's error>", scrubbed of the home path and control characters.
 pub fn clone_error(url: &str, stderr: &str, home: Option<&Path>) -> String {
-    let first = stderr.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("git failed without a message");
+    // git starts with progress ("Cloning into '<staging path>'...") and says what went wrong in a `fatal:`/`error:` line.
+    let lines = || stderr.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines()
+        .find(|l| l.starts_with("fatal:") || l.starts_with("error:"))
+        .or_else(|| lines().find(|l| !l.starts_with("Cloning into") && !l.starts_with("Initialized empty")))
+        .unwrap_or("git failed without a message");
     let mut line = first.trim_start_matches("fatal: ").trim_start_matches("error: ").to_string();
     if let Some(h) = home {
         let h = h.to_string_lossy();
@@ -301,6 +306,11 @@ mod tests {
         let e = clone_error("https://github.com/o/r", "\nfatal: repository '/Users/me/x' not found\u{7}\nmore", Some(Path::new("/Users/me")));
         assert_eq!(e, "could not clone https://github.com/o/r: repository '~/x' not found");
         assert!(clone_error("u", "", None).contains("without a message"));
+        // git's progress line names the staging directory; the reason is the `fatal:` line after it
+        let e = clone_error("https://h.example/o/r", "Cloning into '/data/skills/ag/.staging/s1/repo'...\nfatal: unable to access 'https://h.example/o/r/': Could not resolve host: h.example\n", None);
+        assert_eq!(e, "could not clone https://h.example/o/r: unable to access 'https://h.example/o/r/': Could not resolve host: h.example");
+        let e = clone_error("u", "Cloning into '/x'...\nwarning: You appear to have cloned an empty repository.\n", None);
+        assert!(e.contains("empty repository") && !e.contains("/x"), "{e}");
     }
 
     fn mk(root: &Path, rel: &str) {
