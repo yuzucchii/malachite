@@ -14,6 +14,7 @@
 //! defaults, which is right for an unanswered question.
 
 mod cards;
+pub(in crate::chat) use cards::fit_cards_to;
 pub(crate) mod logic;
 
 use std::collections::{HashMap, HashSet};

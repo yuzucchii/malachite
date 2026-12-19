@@ -700,7 +700,7 @@ impl ChatWidget {
             .min_w_0()
             .max_w(column_width)
             .min_h_0()
-            .max_h(gpui::relative(0.46))
+            .max_h(gpui::relative(0.28))
             .overflow_y_scroll()
             .pt(px(4.));
         for group in dedupe_permissions(loose) {
@@ -1058,6 +1058,7 @@ impl Render for ChatWidget {
         let jump = (transcript && !self.following_tail).then(|| self.render_jump_to_latest(cx));
         let merges = self.render_merges(cx).map(|m| div().flex_none().w_full().max_w(column_width).child(m));
         let loose = self.render_loose_permissions(column_width, cx);
+        decisions::fit_cards_to(f32::from(window.viewport_size().height));
         let pending_cards = self.render_pending_cards(column_width, cx);
         let composer = self.render_composer(agent.as_ref(), busy, window, cx);
         // The image viewer (U1): a window-wide overlay while open.
@@ -1113,7 +1114,7 @@ impl Render for ChatWidget {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .child(div().relative().flex_1().min_h_0().flex().flex_col().w_full().max_w(column_width).child(body).children(jump))
+                    .child(div().relative().flex_1().min_h(px(120.)).flex().flex_col().w_full().max_w(column_width).child(body).children(jump))
                     .children(merges)
                     .children(pending_cards)
                     .children(loose)

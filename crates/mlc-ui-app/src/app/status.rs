@@ -82,7 +82,7 @@ impl StatusSnapshot {
             source: store.source_name(),
             connection: store.connection.clone(),
             error: store.last_error.clone(),
-            pending: pending.len() + cards.len(),
+            pending: store.pending_attention_count(None),
             oldest_pending: oldest,
             agents_online: store.agents.values().filter(|a| a.state.lifecycle().is_online()).count(),
             agents: store.agents.len(),

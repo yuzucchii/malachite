@@ -195,8 +195,13 @@ impl Inbox {
         let c = &t.colors;
         let project = self.project(cx);
         let mut cards = Vec::new();
+        // The same request asked again by one agent is one card (the gate joins them).
+        let mut seen = std::collections::HashSet::new();
         for p in s.pending_permissions(None) {
             if self.project_only && project != Some(p.category) {
+                continue;
+            }
+            if !seen.insert((p.agent, p.signature.as_str())) {
                 continue;
             }
             let Some(agent) = s.agents.get(&p.agent) else { continue };

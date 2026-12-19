@@ -226,7 +226,7 @@ fn click(cx: &mut VisualTestContext, selector: impl AsRef<str>) {
 fn open<'a>(cx: &'a mut TestAppContext, store: &Entity<AppStore>, agent: &AgentInfo) -> (Entity<ChatWidget>, &'a mut VisualTestContext) {
     store.update(cx, |s, cx| s.select_room(Some(agent.room), cx));
     let (chat, vcx) = cx.add_window_view(|window, cx| ChatWidget::new(serde_json::Value::Null, window, cx));
-    vcx.simulate_resize(size(px(900.), px(900.)));
+    vcx.simulate_resize(size(px(900.), px(1400.)));
     vcx.run_until_parked();
     (chat, vcx)
 }

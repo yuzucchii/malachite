@@ -285,9 +285,12 @@ impl StoreState {
     /// A card of `room`'s agent waits for the owner.
     pub(crate) fn skills_have_pending_in(&self, room: Room) -> bool { self.skills.decisions.values().any(|d| d.state.is_pending() && d.room == room) }
 
-    /// The badge number: pending permissions plus pending cards (the status bar and the inbox).
+    /// The badge number: pending permissions plus pending cards (the status bar and the inbox). The same request
+    /// asked again by one agent is one card in the chat (the gate joins it), so it counts once here too.
     pub fn pending_attention_count(&self, category: Option<CategoryId>) -> usize {
-        self.pending_permissions(category).len() + self.pending_decisions(category).len()
+        let mut seen = std::collections::HashSet::new();
+        let asks = self.pending_permissions(category).into_iter().filter(|p| seen.insert((p.agent, p.signature.clone()))).count();
+        asks + self.pending_decisions(category).len()
     }
 
     /// The pending skill-grant card of a held skill.

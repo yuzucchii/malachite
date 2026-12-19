@@ -88,7 +88,12 @@ pub(super) type Requests<'a> = HashMap<AgentId, Vec<&'a PermissionRequest>>;
 
 pub(super) fn requests(state: &StoreState) -> Requests<'_> {
     let mut by_agent = HashMap::new();
+    // The same request asked again by one agent is one card (the gate joins them): show the oldest.
+    let mut seen = std::collections::HashSet::new();
     for p in state.pending_permissions(None) {
+        if !seen.insert((p.agent, p.signature.as_str())) {
+            continue;
+        }
         by_agent.entry(p.agent).or_insert_with(Vec::new).push(p);
     }
     by_agent

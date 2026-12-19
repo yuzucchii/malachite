@@ -44,7 +44,7 @@ fn shell(s: Shell, body: AnyElement, footer: Option<AnyElement>, cx: &App) -> An
             .flex_col()
             .min_w_0()
             .w_full()
-            .when(bound, |d| d.max_h(px(CARD_MAX_HEIGHT)))
+            .when(bound, |d| d.max_h(px(card_max_height())))
             .rounded(t.metrics.radius_lg)
             .border_1()
             .border_color(if s.pending { s.accent.opacity(0.5) } else { c.border })
@@ -78,8 +78,22 @@ fn shell(s: Shell, body: AnyElement, footer: Option<AnyElement>, cx: &App) -> An
     .into_any_element()
 }
 
+/// The first 12 characters of a content hash (the daemon sends the whole digest).
+fn short_hash(h: &str) -> String { h.chars().take(12).collect() }
+
 /// The tallest a waiting card gets (its body scrolls past this).
 const CARD_MAX_HEIGHT: f32 = 460.;
+
+static CARD_MAX_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(CARD_MAX_HEIGHT.to_bits());
+
+fn card_max_height() -> f32 { f32::from_bits(CARD_MAX_BITS.load(std::sync::atomic::Ordering::Relaxed)) }
+
+/// Fit waiting cards to the window: the cards column is 40% of the pane, so one card (body scrolling, answer buttons
+/// pinned) is never taller than the column, or its footer would scroll out of view in a short window.
+pub(in crate::chat) fn fit_cards_to(window_height: f32) {
+    let pane = (window_height - 150.).max(0.);
+    CARD_MAX_BITS.store((pane * 0.40 - 12.).clamp(190., CARD_MAX_HEIGHT).to_bits(), std::sync::atomic::Ordering::Relaxed);
+}
 
 /// One line of muted explanatory text.
 fn note(text: impl Into<SharedString>, cx: &App) -> gpui::Div {
@@ -209,7 +223,7 @@ impl ChatWidget {
             .min_w_0()
             .max_w(column_width)
             .min_h_0()
-            .max_h(gpui::relative(0.58))
+            .max_h(gpui::relative(0.40))
             .overflow_y_scroll()
             .pt(px(4.));
         for d in &cards {
@@ -312,7 +326,7 @@ impl ChatWidget {
                     body = body.child(Label::muted(grant_summary(&g)).small());
                 }
                 let chips = vec![RiskBadge::new(logic::risk_of(card.risk)).findings(card.total_findings).into_any_element(), outcome];
-                shell(Shell { id: d.id, icon: icons::SHIELD, accent, title: format!("Skill {} · {}", card.skill, card.hash).into(), chips, pending: false }, body.into_any_element(), None, cx)
+                shell(Shell { id: d.id, icon: icons::SHIELD, accent, title: format!("Skill {} · {}", card.skill, short_hash(&card.hash)).into(), chips, pending: false }, body.into_any_element(), None, cx)
             }
         }
     }
@@ -853,7 +867,7 @@ impl ChatWidget {
             }
         }
         let chips = vec![RiskBadge::new(logic::risk_of(card.risk)).findings(card.total_findings).into_any_element(), Chip::new("Waiting for you").icon(icons::BELL).color(c.warning).into_any_element()];
-        let title: SharedString = format!("Load skill {} · {}", sanitize(&card.skill), sanitize(&card.hash)).into();
+        let title: SharedString = format!("Load skill {} · {}", sanitize(&card.skill), short_hash(&sanitize(&card.hash))).into();
         shell(Shell { id, icon: icons::SHIELD, accent: if harmful { risk_color } else { c.warning }, title, chips, pending: true }, body.into_any_element(), Some(foot.into_any_element()), cx)
     }
 
