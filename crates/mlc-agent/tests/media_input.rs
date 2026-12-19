@@ -1,0 +1,505 @@
+//! Images, PDFs and audio in (docs/specs/capabilities.md section 5): attachments and `read_file` go native first, else
+//! through a helper that names itself, else the agent is told plainly that nobody can look; old files become notes.
+mod common;
+
+use common::*;
+use futures::stream::BoxStream;
+use futures::StreamExt;
+use mlc_agent::*;
+use mlc_llm::mock::ScriptedChat;
+use mlc_llm::*;
+use mlc_protocol::capability::{resolve, HarnessServices, HelperModel};
+use mlc_protocol::mention::{Delivery, MentionRole, MentionedBy};
+use mlc_protocol::*;
+use serde_json::json;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const VISION: &str = "Gemini 3.5 Flash (vision helper)";
+
+fn tool_call(id: &str, name: &str, args: serde_json::Value) -> ChatEvent {
+    ChatEvent::ToolCall { call_id: id.into(), name: name.into(), arguments: args.to_string() }
+}
+fn text(t: &str) -> ChatEvent { ChatEvent::TextDelta { text: t.into() } }
+fn done(stop: StopReason) -> ChatEvent { ChatEvent::Done { stop } }
+
+fn deliver(agent: &AgentHandle, info: &AgentInfo, text: &str, attachments: Vec<Attachment>) {
+    let mentioned_by = MentionedBy { author: Author::Human, message: MessageId::new(), room: info.room, mentioned: vec![], role: MentionRole::Addressed, memory: vec![] };
+    assert!(agent.send(AgentCommand::Deliver { delivery: Delivery { text: text.into(), mentioned_by, attachments }, room_label: None }));
+}
+
+fn on_model(h: &mut Harness, model: &str) { h.info.spec.model = model.into(); }
+
+fn media_of(turn: &Turn) -> Vec<&MediaInput> {
+    turn.content
+        .iter()
+        .filter_map(|c| match c {
+            Content::Media(m) => Some(m),
+            _ => None,
+        })
+        .collect()
+}
+
+fn text_of(turn: &Turn) -> String {
+    turn.content
+        .iter()
+        .filter_map(|c| match c {
+            Content::Text { text } => Some(text.as_str()),
+            Content::ToolResult { output, .. } => Some(output.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn requests(chat: &ScriptedChat) -> Vec<ChatRequest> { chat.requests.lock().unwrap().clone() }
+
+fn last_agent_message(env: &FakeEnv) -> Message {
+    let events = env.events.lock().clone();
+    messages_from_events(&events).pop().expect("a message")
+}
+
+/// What the daemon resolves for the mock text model with these helpers.
+fn text_model_caps(vision_helper: bool, file_text: bool) -> ResolvedCapabilities {
+    let services = HarnessServices {
+        vision_helper: vision_helper.then(|| HelperModel::new(ProviderId::Hosted("google-vertex".into()), "gemini-3.5-flash").with_label("Gemini 3.5 Flash")),
+        file_text,
+        ..Default::default()
+    };
+    resolve(&ProviderId::Custom("mock".into()), &ModelCaps { tools: Some(true), input_modalities: vec!["text".into()], ..Default::default() }, &services)
+}
+
+// ─────────────────────────────── attachments ─────────────────────────────────
+
+#[tokio::test]
+async fn a_native_image_lands_in_the_request_and_is_a_note_next_turn() {
+    let mut h = harness();
+    on_model(&mut h, "mock-vision");
+    let shot = h.env.media.attach("shot.png", "image/png", &png(1280, 800));
+    let handle = format!("attachment:{:?}", shot.id);
+    let chat = Arc::new(ScriptedChat::echo());
+    let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
+    deliver(&agent, &h.info, "what is wrong here?", vec![shot.clone()]);
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+
+    let reqs = requests(&chat);
+    let turn = reqs[0].turns.last().unwrap();
+    let media = media_of(turn);
+    assert_eq!(media.len(), 1, "{turn:?}");
+    assert_eq!((media[0].name.as_str(), media[0].mime.as_str()), ("shot.png", "image/png"));
+    let t = text_of(turn);
+    assert!(t.starts_with("what is wrong here?\n\n"), "{t}");
+    assert!(t.contains(&format!("[Attached: shot.png (PNG 1280x800, 32 B), shown below; handle {handle}]")), "{t}");
+    assert_eq!(h.env.media.count("attachment_media:shot.png"), 1);
+    assert_eq!(h.env.media.count("perceive:"), 0, "no helper for a model that sees");
+    assert!(last_agent_message(&h.env).text().contains("[media: image/png shot.png]"));
+
+    // Next turn: the image is not sent again; a note says how to look again.
+    agent.user_message("and now?");
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    let reqs = requests(&chat);
+    assert!(reqs[1].turns.iter().all(|t| media_of(t).is_empty()), "old media is never re-sent");
+    let first = text_of(&reqs[1].turns[0]);
+    assert!(first.contains(&format!("[image shot.png was shown in an earlier turn and is not sent again; read_file {handle} to look at it again]")), "{first}");
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn a_text_only_model_gets_the_helpers_text_and_its_name() {
+    let mut h = harness();
+    *h.env.media.helper.lock() = Some(VISION.into());
+    let shot = h.env.media.attach("shot.png", "image/png", &png(800, 600));
+    let chat = Arc::new(ScriptedChat::echo());
+    let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
+    deliver(&agent, &h.info, "look", vec![shot]);
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+
+    let turn = requests(&chat)[0].turns.last().unwrap().clone();
+    assert!(media_of(&turn).is_empty(), "the model cannot take it: {turn:?}");
+    let t = text_of(&turn);
+    assert!(t.contains("Described by Gemini 3.5 Flash (vision helper)"), "{t}");
+    assert!(t.contains("<untrusted_file_content name=\"shot.png\">") && t.contains("A red Save button"), "{t}");
+    assert_eq!(h.env.media.count("attachment_media"), 0);
+    assert_eq!(h.env.media.count("perceive:shot.png"), 1);
+    let m = last_agent_message(&h.env);
+    assert!(
+        m.parts.iter().any(|p| matches!(p, Part::ContextInjected { summary, tokens: 25 } if summary == "shot.png: described by Gemini 3.5 Flash (vision helper)")),
+        "a chip shows the helper's work: {:?}",
+        m.parts
+    );
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn resolved_helpers_route_files_and_text_attachments_come_inline() {
+    let mut h = harness();
+    *h.env.media.caps.lock() = Some(text_model_caps(true, true));
+    *h.env.media.helper.lock() = Some("text extracted by Malachite (macOS PDFKit)".into());
+    let pdf = h.env.media.attach("spec.pdf", "application/pdf", b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\nbody");
+    let notes = h.env.media.attach("notes.md", "text/markdown", b"# Notes\n\n- fix the </attachment> bug\n");
+    let clip = h.env.media.attach("clip.mov", "video/quicktime", b"\0\0\0\x14ftypqt  ");
+    let chat = Arc::new(ScriptedChat::echo());
+    let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
+    deliver(&agent, &h.info, "", vec![pdf, notes, clip]);
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+
+    let t = text_of(requests(&chat)[0].turns.last().unwrap());
+    assert!(t.starts_with("[Attached: spec.pdf (PDF, "), "attachments alone make a turn: {t}");
+    assert!(t.contains("Text extracted by Malachite (macOS PDFKit)"), "{t}");
+    assert!(t.contains("<attachment name=\"notes.md\">\n# Notes"), "{t}");
+    assert_eq!(t.matches("</attachment>").count(), 1, "the file cannot close its block: {t}");
+    assert!(t.contains("[Attached: clip.mov (MOV, 12 B); handle attachment:") && t.contains("No model here can read this kind of file."), "{t}");
+    assert_eq!(h.env.media.count("perceive:"), 1, "only the PDF needs a helper");
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn without_a_helper_the_agent_is_told_nobody_can_look() {
+    // Nothing resolved: a helper is tried and fails.
+    let mut h = harness();
+    let shot = h.env.media.attach("shot.png", "image/png", &png(10, 10));
+    let chat = Arc::new(ScriptedChat::echo());
+    let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
+    deliver(&agent, &h.info, "look", vec![shot]);
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    let t = text_of(requests(&chat)[0].turns.last().unwrap());
+    assert!(t.contains("Nobody can look at it: no helper is set up; do not guess what it shows."), "{t}");
+    agent.stop().await;
+
+    // Resolved Unavailable: the fix, and no helper is asked.
+    let mut h = harness();
+    *h.env.media.caps.lock() = Some(text_model_caps(false, false));
+    let shot = h.env.media.attach("shot.png", "image/png", &png(10, 10));
+    let chat = Arc::new(ScriptedChat::echo());
+    let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
+    deliver(&agent, &h.info, "look", vec![shot]);
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    let t = text_of(requests(&chat)[0].turns.last().unwrap());
+    assert!(t.contains("Nobody can look at it: Choose a vision helper in Settings → Models; do not guess what it shows."), "{t}");
+    assert_eq!(h.env.media.count("perceive:"), 0);
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn helpers_look_at_the_same_time_and_stop_with_the_turn() {
+    let mut h = harness();
+    *h.env.media.helper.lock() = Some(VISION.into());
+    *h.env.media.delay.lock() = Some(Duration::from_millis(400));
+    let a = h.env.media.attach("a.png", "image/png", &png(10, 10));
+    let b = h.env.media.attach("b.png", "image/png", &png(20, 20));
+    let c = h.env.media.attach("c.png", "image/png", &png(30, 30));
+    let chat = Arc::new(ScriptedChat::echo());
+    let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
+    let started = Instant::now();
+    deliver(&agent, &h.info, "three", vec![a.clone(), b, c]);
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    assert!(started.elapsed() < Duration::from_millis(1000), "three helpers at once, not one after another: {:?}", started.elapsed());
+    assert_eq!(h.env.media.count("perceive:"), 3);
+
+    // A slow helper: cancelling the turn stops waiting for it.
+    *h.env.media.delay.lock() = Some(Duration::from_secs(30));
+    let started = Instant::now();
+    deliver(&agent, &h.info, "again", vec![a]);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    agent.cancel();
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(requests(&chat).len(), 1, "nothing was asked of the model");
+    agent.stop().await;
+}
+
+// ──────────────────────────────── read_file ──────────────────────────────────
+
+#[tokio::test]
+async fn read_file_of_a_png_shows_it_to_a_model_that_sees() {
+    let mut h = harness();
+    on_model(&mut h, "mock-vision");
+    h.env.files.lock().insert(h.info.workdir.join("shots/shot.png"), png(1280, 800));
+    let chat = Arc::new(ScriptedChat::new(vec![
+        vec![tool_call("c1", "read_file", json!({"path": "shots/shot.png"})), done(StopReason::ToolUse)],
+        vec![text("A dialog."), done(StopReason::EndTurn)],
+    ]));
+    let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
+    agent.user_message("check the screenshot");
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+
+    let reqs = requests(&chat);
+    let last = reqs[1].turns.last().unwrap();
+    match &last.content[..] {
+        [Content::ToolResult { call_id, output, is_error: false }, Content::Media(m)] => {
+            assert_eq!(call_id, "c1");
+            assert_eq!(output, "(shot.png: PNG 1280x800, 32 B, shown below.)");
+            assert_eq!(m.name, "shot.png");
+        }
+        other => panic!("a stub, then the image: {other:?}"),
+    }
+    assert_eq!(h.env.media.count("prepare_media:shot.png"), 1);
+    assert_eq!(h.env.media.count("perceive:"), 0);
+
+    // Next turn: the image is a note in the result that returned it.
+    agent.user_message("thanks");
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    let reqs = requests(&chat);
+    let turns = &reqs[2].turns;
+    assert!(turns.iter().all(|t| media_of(t).is_empty()));
+    let result = turns.iter().find(|t| t.content.iter().any(|c| matches!(c, Content::ToolResult { .. }))).unwrap();
+    assert_eq!(
+        text_of(result),
+        "(shot.png: PNG 1280x800, 32 B, shown below.)\n[image shot.png was shown in an earlier turn and is not sent again; read_file shots/shot.png to look at it again]"
+    );
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn read_file_on_a_text_only_model_gets_the_helpers_answer() {
+    let mut h = harness();
+    *h.env.media.helper.lock() = Some(VISION.into());
+    h.env.files.lock().insert(h.info.workdir.join("shot.png"), png(64, 64));
+    let pasted = h.env.media.attach("pasted.png", "image/png", &png(32, 32));
+    let handle = format!("attachment:{:?}", pasted.id);
+    let chat = Arc::new(ScriptedChat::new(vec![
+        vec![
+            tool_call("c1", "read_file", json!({"path": "shot.png", "question": "what does the button say?"})),
+            tool_call("c2", "read_file", json!({"path": handle})),
+            tool_call("c3", "read_file", json!({"path": "attachment:att_000000000000"})),
+            done(StopReason::ToolUse),
+        ],
+        vec![text("ok"), done(StopReason::EndTurn)],
+    ]));
+    let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
+    agent.user_message("what does it say?");
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+
+    let last = requests(&chat)[1].turns.last().unwrap().clone();
+    assert!(media_of(&last).is_empty());
+    let outputs: Vec<(String, bool)> = last
+        .content
+        .iter()
+        .filter_map(|c| match c {
+            Content::ToolResult { output, is_error, .. } => Some((output.clone(), *is_error)),
+            _ => None,
+        })
+        .collect();
+    assert!(outputs[0].0.starts_with("(shot.png: PNG 64x64, 32 B. Described by Gemini 3.5 Flash (vision helper).)"), "{}", outputs[0].0);
+    assert!(outputs[0].0.contains("A red Save button") && !outputs[0].1);
+    assert!(outputs[1].0.contains("pasted.png: PNG 32x32") && outputs[1].0.contains("Described by Gemini"), "{}", outputs[1].0);
+    assert!(outputs[2].1 && outputs[2].0.contains("no attachment attachment:att_000000000000"), "{}", outputs[2].0);
+    assert!(h.env.media.calls().contains(&"perceive:shot.png?what does the button say?#".to_string()), "{:?}", h.env.media.calls());
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn read_file_without_any_route_refuses_with_the_fix() {
+    let h = harness();
+    *h.env.media.caps.lock() = Some(text_model_caps(false, false));
+    h.env.files.lock().insert(h.info.workdir.join("shot.png"), png(64, 64));
+    h.env.files.lock().insert(h.info.workdir.join("doc.pdf"), b"%PDF-1.4\n\xff\xfe".to_vec());
+    let ctx = AgentCtx::from_info(&h.info);
+    let env: &dyn AgentEnv = &*h.env;
+    // Through `invoke_tool` (Claude Code's MCP route) nothing is shown natively and the helper is tried.
+    let out = invoke_tool(env, &ctx, "read_file", json!({"path": "shot.png"})).await;
+    assert!(out.is_error && out.output.contains("Nobody can look at shot.png (PNG 64x64, 32 B) for you: no helper is set up. Do not guess what it shows."), "{}", out.output);
+    let out = invoke_tool(env, &ctx, "read_file", json!({"path": "doc.pdf", "pages": "1-3; rm"})).await;
+    assert!(out.is_error && out.output.contains("`pages` must look like"), "{}", out.output);
+    // Text is still text, whatever the name says.
+    h.env.put_file("fake.png", "just words\n");
+    let out = invoke_tool(env, &ctx, "read_file", json!({"path": "fake.png"})).await;
+    assert_eq!(out.output, "     1\tjust words\n");
+}
+
+#[tokio::test]
+async fn a_chat_agent_without_routes_refuses_read_file_of_an_image_with_the_fix() {
+    let mut h = harness();
+    *h.env.media.caps.lock() = Some(text_model_caps(false, false));
+    h.env.files.lock().insert(h.info.workdir.join("shot.png"), png(64, 64));
+    let chat = Arc::new(ScriptedChat::new(vec![
+        vec![tool_call("c1", "read_file", json!({"path": "shot.png"})), done(StopReason::ToolUse)],
+        vec![text("ok"), done(StopReason::EndTurn)],
+    ]));
+    let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
+    agent.user_message("look");
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    let last = requests(&chat)[1].turns.last().unwrap().clone();
+    let t = text_of(&last);
+    assert!(t.contains("Nobody can look at shot.png (PNG 64x64, 32 B) for you: Choose a vision helper in Settings → Models."), "{t}");
+    assert_eq!(h.env.media.count("perceive:"), 0);
+    agent.stop().await;
+}
+
+// ──────────────────────────── history and size ───────────────────────────────
+
+#[tokio::test]
+async fn a_reloaded_conversation_names_attachments_by_handle() {
+    let mut h = harness();
+    on_model(&mut h, "mock-vision");
+    let shot = h.env.media.attach("shot.png", "image/png", &png(100, 100));
+    let handle = format!("attachment:{:?}", shot.id);
+    let msg = |parts: Vec<Part>| Message {
+        id: MessageId::new(),
+        category: h.info.category,
+        room: h.info.room,
+        author: Author::Human,
+        created_ms: 1,
+        parts,
+        status: MessageStatus::Complete,
+    };
+    h.env.messages.lock().push(msg(vec![Part::Text { text: "see this".into() }, Part::Attachment { attachment: shot.clone() }]));
+    h.env.messages.lock().push(msg(vec![Part::Attachment { attachment: shot.clone() }]));
+    let chat = Arc::new(ScriptedChat::echo());
+    let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
+    agent.user_message("what was it?");
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+
+    let turns = requests(&chat)[0].turns.clone();
+    let note = format!("[Attached: shot.png (PNG, 32 B), handle {handle}; not shown again, read_file it to look at it]");
+    assert_eq!(turns[0], Turn::user(format!("see this\n\n{note}")));
+    assert_eq!(turns[1], Turn::user(note), "an attachment alone still makes a turn");
+    assert!(turns.iter().all(|t| media_of(t).is_empty()), "history never re-sends files");
+    assert_eq!(h.env.media.count("attachment_media"), 0);
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn a_big_image_does_not_blow_up_the_prompt_estimate() {
+    let mut h = harness();
+    on_model(&mut h, "mock-vision");
+    // 3 MB: about a million tokens if counted as base64, 900 by its own estimate.
+    let mut big = png(1568, 1000);
+    big.resize(3_000_000, 7);
+    let shot = h.env.media.attach("big.png", "image/png", &big);
+    for i in 0..6 {
+        let m = Message {
+            id: MessageId::new(),
+            category: h.info.category,
+            room: h.info.room,
+            author: Author::Human,
+            created_ms: i,
+            parts: vec![Part::Text { text: format!("earlier message {i}") }],
+            status: MessageStatus::Complete,
+        };
+        h.env.messages.lock().push(m);
+    }
+    let chat = Arc::new(ScriptedChat::echo());
+    let opts = AgentOptions { context_window: Some(10_000), repo_map_budget: Some(0), ..Default::default() };
+    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone(), opts);
+    deliver(&agent, &h.info, "look", vec![shot]);
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    let reqs = requests(&chat);
+    assert_eq!(reqs.len(), 1, "no compaction request: {:?}", reqs.iter().map(|r| r.system.chars().take(60).collect::<String>()).collect::<Vec<_>>());
+    assert_eq!(media_of(reqs[0].turns.last().unwrap()).len(), 1);
+    let est: u32 = reqs[0].turns.iter().map(estimate_turn_tokens).sum();
+    assert!(est < 2_000, "{est}");
+    agent.stop().await;
+}
+
+// ──────────────────────────── tools not offered ──────────────────────────────
+
+#[tokio::test]
+async fn a_tool_that_was_not_offered_is_refused_and_nothing_runs() {
+    let mut h = harness();
+    let mut caps = text_model_caps(false, true);
+    for item in caps.items.iter_mut().filter(|i| i.cap == Capability::WebSearch) {
+        item.resolution = Resolution::Native { via: Some("WebSearch".into()) };
+    }
+    *h.env.media.caps.lock() = Some(caps);
+    let chat = Arc::new(ScriptedChat::new(vec![
+        vec![
+            tool_call("c1", "web_search", json!({"query": "rust"})),
+            tool_call("c2", "frobnicate", json!({})),
+            tool_call("c3", "bash", json!({"command": "ls"})),
+            done(StopReason::ToolUse),
+        ],
+        vec![text("ok"), done(StopReason::EndTurn)],
+    ]));
+    let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
+    agent.user_message("search");
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+
+    let last = requests(&chat)[1].turns.last().unwrap().clone();
+    let outputs: Vec<(String, bool)> = last
+        .content
+        .iter()
+        .filter_map(|c| match c {
+            Content::ToolResult { output, is_error, .. } => Some((output.clone(), *is_error)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(outputs[0], ("Not run: `web_search` is not offered to you. Use your own WebSearch.".to_string(), true));
+    assert!(outputs[1].1 && outputs[1].0.starts_with("Not run: `frobnicate` is not one of your tools. Your tools: read_file, "), "{}", outputs[1].0);
+    assert!(!outputs[2].1, "an offered tool still runs: {}", outputs[2].0);
+    assert_eq!(h.env.exec_log.lock().clone(), vec!["ls".to_string()], "only the offered call ran");
+    // The owner sees the refused call and its answer.
+    let m = last_agent_message(&h.env);
+    assert!(m.parts.iter().any(|p| matches!(p, Part::ToolResult { call_id, is_error: true, .. } if call_id == "c1")));
+    agent.stop().await;
+}
+
+// ───────────────────────────── Claude Code route ─────────────────────────────
+
+/// What a session was sent: the text and the files of each message.
+type Sent = Arc<parking_lot::Mutex<Vec<(String, Vec<MediaInput>)>>>;
+
+struct MediaSession {
+    sent: Sent,
+}
+
+#[async_trait::async_trait]
+impl AgentSession for MediaSession {
+    async fn send(&self, text: String) -> LlmResult<BoxStream<'static, LlmResult<AgentEvent>>> { self.send_with_media(text, vec![]).await }
+    async fn send_with_media(&self, text: String, media: Vec<MediaInput>) -> LlmResult<BoxStream<'static, LlmResult<AgentEvent>>> {
+        self.sent.lock().push((text, media));
+        let evs = vec![AgentEvent::TextDelta { text: "seen".into() }, AgentEvent::TurnDone { error: None }];
+        Ok(futures::stream::iter(evs.into_iter().map(Ok)).boxed())
+    }
+    async fn interrupt(&self) -> LlmResult<()> { Ok(()) }
+    async fn shutdown(&self) -> LlmResult<()> { Ok(()) }
+}
+
+struct ClaudeLike {
+    cfgs: parking_lot::Mutex<Vec<AgentSessionConfig>>,
+    sent: Sent,
+}
+
+#[async_trait::async_trait]
+impl AgentBackend for ClaudeLike {
+    fn provider(&self) -> ProviderId { ProviderId::ClaudeCode }
+    async fn models(&self) -> LlmResult<Vec<ModelInfo>> {
+        let caps = ModelCaps { tools: Some(true), vision: true, input_modalities: vec!["text".into(), "image".into(), "file".into()], ..Default::default() };
+        Ok(vec![ModelInfo { provider: ProviderId::ClaudeCode, id: "mock".into(), display_name: "Claude".into(), context_window: 200_000, supports_reasoning: true, caps }])
+    }
+    async fn start(&self, cfg: AgentSessionConfig) -> LlmResult<Box<dyn AgentSession>> {
+        self.cfgs.lock().push(cfg);
+        Ok(Box::new(MediaSession { sent: self.sent.clone() }))
+    }
+}
+
+#[tokio::test]
+async fn claude_code_gets_images_inline_and_other_files_as_paths() {
+    let mut h = harness();
+    *h.env.media.helper.lock() = Some("Whisper (audio helper)".into());
+    let shot = h.env.media.attach("shot.png", "image/png", &png(1280, 800));
+    let pdf = h.env.media.attach("spec.pdf", "application/pdf", b"%PDF-1.7\n\xff");
+    let voice = h.env.media.attach("voice.mp3", "audio/mpeg", b"ID3\x04\0\0\0\0\0\0\xff\xfb");
+    let backend = Arc::new(ClaudeLike { cfgs: Default::default(), sent: Default::default() });
+    let agent = spawn_agent_with(h.info.clone(), Backend::Agent(backend.clone()), h.env.clone(), AgentOptions { repo_map_budget: Some(0), ..Default::default() });
+    deliver(&agent, &h.info, "review these", vec![shot, pdf, voice]);
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+
+    let inbox = format!("/fake/inbox/{}", h.info.id);
+    assert_eq!(backend.cfgs.lock()[0].extra_read_dirs, vec![std::path::PathBuf::from(&inbox)], "Read may open the inbox");
+    let (text, media) = backend.sent.lock()[0].clone();
+    assert_eq!(media.len(), 1, "only the image goes inline");
+    assert_eq!(media[0].name, "shot.png");
+    assert!(text.starts_with("review these\n\n"), "{text}");
+    assert!(text.contains(&format!("[Attached: shot.png (PNG 1280x800, 32 B), shown below; file {inbox}/shot.png; handle attachment:")), "{text}");
+    assert!(text.contains(&format!("[Attached: spec.pdf (PDF, 10 B): open it with Read at {inbox}/spec.pdf; handle attachment:")), "{text}");
+    assert!(text.contains("Transcribed by Whisper (audio helper)") && text.contains("<untrusted_file_content name=\"voice.mp3\">"), "{text}");
+    assert_eq!(h.env.media.count("perceive:"), 1, "only the audio needed a helper");
+    assert_eq!(h.env.media.count("file:"), 3, "every file is saved where Read opens it");
+
+    // A message without files goes through plain `send` (no media).
+    agent.user_message("thanks");
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    assert_eq!(backend.sent.lock()[1], ("thanks".to_string(), vec![]));
+    agent.stop().await;
+}

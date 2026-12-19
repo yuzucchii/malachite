@@ -2,7 +2,11 @@
 #![allow(dead_code)]
 
 use anyhow::{anyhow, Result};
-use mlc_agent::{AgentCtx, AgentEnv, ChannelListing, DelegateOutput, DelegateRequest, DirEntry, ExecOutput, ExecRequest, GeneratedMedia, PermissionPeek, ToolReply};
+use mlc_agent::{
+    AgentCtx, AgentEnv, ChannelListing, DelegateOutput, DelegateRequest, DirEntry, ExecOutput, ExecRequest, GeneratedMedia, PerceiveRequest, Perceived,
+    PermissionPeek, ToolReply,
+};
+use mlc_llm::MediaInput;
 use mlc_protocol::*;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -40,6 +44,54 @@ pub struct FakeEnv {
     pub delegated: Mutex<Vec<DelegateRequest>>,
     /// Scripted answers of the skill, plan and media methods (docs/specs/skills.md).
     pub fake: FakeSkills,
+    /// Attachments, helpers and what the media-in methods were asked (docs/specs/capabilities.md section 5).
+    pub media: FakeMedia,
+}
+
+/// What the media-in methods of [`FakeEnv`] know and answer, and how often they were called.
+#[derive(Default)]
+pub struct FakeMedia {
+    /// Stored attachments with their bytes ([`FakeMedia::attach`]).
+    pub stored: Mutex<Vec<(Attachment, Vec<u8>)>>,
+    /// The route a helper answers with ("Gemini 3.5 Flash (vision helper)"); `None`: no helper (perceive fails).
+    pub helper: Mutex<Option<String>>,
+    /// What `effective()` resolves (`None`: nothing, the agent falls back to its model's facts).
+    pub caps: Mutex<Option<ResolvedCapabilities>>,
+    /// How long a helper takes.
+    pub delay: Mutex<Option<Duration>>,
+    /// Calls in order: `attachment_media:shot.png`, `prepare_media:shot.png`, `perceive:shot.png?question#pages`,
+    /// `by_handle:attachment:att_…`, `file:shot.png`.
+    pub calls: Mutex<Vec<String>>,
+}
+
+impl FakeMedia {
+    /// Store a file as an attachment; its handle is `attachment:att_<12hex>` of its id.
+    pub fn attach(&self, name: &str, mime: &str, data: &[u8]) -> Attachment {
+        let mut stored = self.stored.lock();
+        let n = stored.len() as u64 + 1;
+        let kind = match mime {
+            m if m.starts_with("image/") => AttachmentKind::Image,
+            "application/pdf" => AttachmentKind::Pdf,
+            m if m.starts_with("text/") => AttachmentKind::Text,
+            _ => AttachmentKind::Binary,
+        };
+        let id = AttachmentId::parse(&format!("{:012x}{}", 0x3f9a_12bc_4500 + n, "0".repeat(52))).unwrap();
+        let att = Attachment { id, name: name.into(), size: data.len() as u64, mime: mime.into(), kind, language: None };
+        stored.push((att.clone(), data.to_vec()));
+        att
+    }
+    pub fn count(&self, prefix: &str) -> usize { self.calls.lock().iter().filter(|c| c.starts_with(prefix)).count() }
+    pub fn calls(&self) -> Vec<String> { self.calls.lock().clone() }
+    fn bytes_of(&self, a: &Attachment) -> Option<Vec<u8>> { self.stored.lock().iter().find(|(s, _)| s.id == a.id).map(|(_, b)| b.clone()) }
+}
+
+/// A PNG header of `w`x`h` and some bytes (enough for the size and the type to be read).
+pub fn png(w: u32, h: u32) -> Vec<u8> {
+    let mut v = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    v.extend_from_slice(&w.to_be_bytes());
+    v.extend_from_slice(&h.to_be_bytes());
+    v.extend_from_slice(&[0x08, 0x06, 0, 0, 0, 0xff, 0xfe, 0xfd]);
+    v
 }
 
 /// What the skill, plan, ask and media methods of [`FakeEnv`] answer, and what they were asked.
@@ -170,6 +222,7 @@ pub fn harness() -> Harness {
         delegate_clis: Mutex::new(vec![]),
         delegated: Mutex::new(vec![]),
         fake: FakeSkills::default(),
+        media: FakeMedia::default(),
     });
     Harness { env, events, perms, info }
 }
@@ -344,11 +397,43 @@ impl AgentEnv for FakeEnv {
     }
 
     async fn effective(&self, _ctx: &AgentCtx) -> EffectiveTuning {
+        let capabilities = self.media.caps.lock().clone();
         match *self.fake.preset.lock() {
-            Some(preset) => EffectiveTuning { preset, compaction: CompactionPolicy::for_preset(preset), ..Default::default() },
-            None => EffectiveTuning::default(),
+            Some(preset) => EffectiveTuning { preset, compaction: CompactionPolicy::for_preset(preset), capabilities, ..Default::default() },
+            None => EffectiveTuning { capabilities, ..Default::default() },
         }
     }
+
+    // ── media in ──
+    async fn attachment_media(&self, _ctx: &AgentCtx, a: &Attachment) -> Result<MediaInput> {
+        self.media.calls.lock().push(format!("attachment_media:{}", a.name));
+        let data = self.media.bytes_of(a).ok_or_else(|| anyhow!("{}: not stored", a.name))?;
+        Ok(MediaInput::new(a.mime.clone(), a.name.clone(), data).with_tokens(900))
+    }
+    async fn prepare_media(&self, _ctx: &AgentCtx, name: &str, data: Vec<u8>) -> Result<MediaInput> {
+        self.media.calls.lock().push(format!("prepare_media:{name}"));
+        let mime = attachment::sniff_mime(&data).unwrap_or("application/octet-stream");
+        Ok(MediaInput::new(mime, name, data).with_tokens(900))
+    }
+    async fn perceive(&self, _ctx: &AgentCtx, req: PerceiveRequest) -> Result<Perceived> {
+        self.media.calls.lock().push(format!("perceive:{}?{}#{}", req.name, req.question.clone().unwrap_or_default(), req.pages.clone().unwrap_or_default()));
+        let delay = *self.media.delay.lock();
+        if let Some(d) = delay {
+            tokio::time::sleep(d).await;
+        }
+        let Some(route) = self.media.helper.lock().clone() else { return Err(anyhow!("no helper is set up")) };
+        Ok(Perceived { text: format!("A red Save button on a grey dialog ({}, {} bytes).", req.name, req.data.len()), route, tokens: 25, cached: false })
+    }
+    async fn attachment_by_handle(&self, _ctx: &AgentCtx, handle: &str) -> Result<(Attachment, Vec<u8>)> {
+        self.media.calls.lock().push(format!("by_handle:{handle}"));
+        let h = handle.strip_prefix("attachment:").unwrap_or(handle);
+        self.media.stored.lock().iter().find(|(a, _)| format!("{:?}", a.id) == h).cloned().ok_or_else(|| anyhow!("no attachment {handle} in this project"))
+    }
+    async fn attachment_file(&self, ctx: &AgentCtx, a: &Attachment) -> Result<PathBuf> {
+        self.media.calls.lock().push(format!("file:{}", a.name));
+        Ok(PathBuf::from(format!("/fake/inbox/{}/{}", ctx.agent, a.name)))
+    }
+    async fn read_dirs(&self, ctx: &AgentCtx) -> Vec<PathBuf> { vec![PathBuf::from(format!("/fake/inbox/{}", ctx.agent))] }
 
     // ── skills, plans, forms and media ──
     fn skills_enabled(&self) -> bool { self.fake.skills_on.load(std::sync::atomic::Ordering::SeqCst) }

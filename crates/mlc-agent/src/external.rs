@@ -4,10 +4,13 @@
 use crate::actor::{Core, UserInput};
 use crate::chat::{auto_commit, finish_turn_status};
 use crate::prompt::{coordinator_system_prompt, is_coordinator, PromptOptions, COORDINATOR_DISALLOWED_CLAUDE_TOOLS};
+use crate::tools::perceive::{self, Routes};
 use crate::tools::EXTERNAL_FINISH_TASK;
 use crate::writer::{CancelToken, MessageWriter};
 use futures::StreamExt;
 use mlc_llm::{AgentBackend, AgentEvent, AgentSession, AgentSessionConfig, Usage};
+use mlc_protocol::media::{MAX_INPUT_MEDIA_BYTES_PER_REQUEST, MAX_INPUT_MEDIA_PER_REQUEST};
+use mlc_protocol::ResolvedCapabilities;
 use mlc_protocol::skills::hold;
 use mlc_protocol::{AgentState, MessageStatus, Part};
 use std::sync::Arc;
@@ -29,10 +32,41 @@ pub(crate) struct ExternalState {
     /// The loaded-skills block the last session was started with (outer `None`: no session was ever started here).
     /// The block is part of the session's fixed prompt, so a different block means a restart.
     skills_started: Option<Option<String>>,
+    /// What the daemon resolved for the agent when its session started (how attachments reach the model).
+    caps: Option<ResolvedCapabilities>,
+    /// The media routes from the model's own facts (`ModelCaps`), read once per model, for when the daemon resolved
+    /// none.
+    fallback: Option<(String, Routes)>,
 }
 
 impl ExternalState {
-    pub fn new(backend: Arc<dyn AgentBackend>) -> Self { Self { backend, session: None, context_sent: false, skills_started: None } }
+    pub fn new(backend: Arc<dyn AgentBackend>) -> Self {
+        Self { backend, session: None, context_sent: false, skills_started: None, caps: None, fallback: None }
+    }
+
+    /// How images, PDFs and audio reach the model: what the daemon resolved, else the model's own facts.
+    async fn routes(&mut self, core: &Core) -> Routes {
+        let provider = self.backend.provider();
+        if let Some(caps) = self.caps.as_ref().filter(|c| !c.items.is_empty()) {
+            return Routes::resolve(Some(caps), &provider, None);
+        }
+        let model = core.shared.info.lock().spec.model.clone();
+        if let Some((m, routes)) = &self.fallback
+            && *m == model
+        {
+            return routes.clone();
+        }
+        let caps = match self.backend.models().await {
+            Ok(models) => models.into_iter().find(|m| m.id == model).map(|m| m.caps),
+            Err(e) => {
+                tracing::debug!("model list unavailable, media goes to helpers: {e}");
+                None
+            }
+        };
+        let routes = Routes::resolve(None, &provider, caps.as_ref());
+        self.fallback = Some((model, routes.clone()));
+        routes
+    }
 
     pub async fn shutdown(&mut self) {
         if let Some(s) = self.session.take()
@@ -110,6 +144,7 @@ impl ExternalState {
         if resume.is_some() { self.context_sent = true; }
         let changed_on_resume = resume.is_some() && matches!(&self.skills_started, Some(prev) if *prev != skills);
         let (env, extra_write_paths) = core.env.session_env(&ctx).await;
+        self.caps = eff.capabilities.clone();
         let cfg = AgentSessionConfig {
             model,
             cwd: ctx.workdir.clone(),
@@ -127,7 +162,8 @@ impl ExternalState {
                 CLAUDE_SKILL_TOOLS.iter().map(|t| t.to_string()).collect()
             },
             tuning: eff,
-            extra_read_dirs: Vec::new(),
+            // The attachment inbox, outside the working copy: Read opens the files saved there.
+            extra_read_dirs: core.env.read_dirs(&ctx).await,
         };
         let session = self.backend.start(cfg).await.map_err(|e| format!("failed to start agent backend: {e}"))?;
         self.session = Some(session);
@@ -163,6 +199,25 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ExternalState, input: UserInp
     }
 
     let mut text = input.turn_text(ctx.agent, ctx.room);
+    // Attachments: images go with the message when the model sees them, every file is saved where Read opens it,
+    // audio and documents arrive as a helper's text (helpers look at the same time).
+    let mut media = Vec::new();
+    if !input.attachments.is_empty() {
+        let routes = st.routes(core).await;
+        let room = (MAX_INPUT_MEDIA_PER_REQUEST, MAX_INPUT_MEDIA_BYTES_PER_REQUEST);
+        let files = tokio::select! {
+            f = perceive::attachments_for_turn(&*core.env, &ctx, &input.attachments, &routes, true, room) => f,
+            _ = cancel.cancelled() => {
+                finish_turn_status(core, &mut w, usage, MessageStatus::Cancelled);
+                return;
+            }
+        };
+        for (summary, tokens) in files.chips {
+            w.push(Part::ContextInjected { summary, tokens });
+        }
+        text = perceive::with_notes(text, &files.notes);
+        media = files.media.into_iter().map(|(m, _)| m).collect();
+    }
     if let Some(block) = skills_changed {
         text = format!("<malachite-context>\n{block}\n</malachite-context>\n\n{text}");
     }
@@ -183,8 +238,9 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ExternalState, input: UserInp
     }
 
     let session = st.session.as_ref().expect("session started");
+    let send = if media.is_empty() { session.send(text) } else { session.send_with_media(text, media) };
     let started = tokio::select! {
-        r = session.send(text) => Some(r),
+        r = send => Some(r),
         _ = cancel.cancelled() => None,
     };
     let mut stream = match started {

@@ -5,13 +5,16 @@ use crate::actor::{ActorUi, Core, UserInput};
 use crate::env::AgentCtx;
 use crate::prompt::{is_coordinator, PromptOptions};
 use crate::{compaction, guard, inject};
+use crate::tools::perceive::{self, Routes};
 use crate::tools::{agent_tool_defs_for, first_line, run_tool};
 use crate::writer::{CancelToken, MessageWriter};
 use futures::StreamExt;
-use mlc_llm::{estimate_tokens, ChatBackend, ChatEvent, ChatRequest, Content, LlmError, Role, Turn, Usage};
+use mlc_llm::{estimate_tokens, ChatBackend, ChatEvent, ChatRequest, Content, LlmError, MediaInput, Role, Turn, Usage};
 use crate::env::{GeneratedMedia, ReplyState};
+use mlc_protocol::capability::{Capability, Resolution};
 use mlc_protocol::skills::hold;
-use mlc_protocol::{AgentId, AgentState, Author, Message, MessageId, MessageStatus, Part};
+use mlc_protocol::{AgentId, AgentState, Author, EffectiveTuning, Message, MessageId, MessageStatus, Part, ToolDef};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 const DEFAULT_WINDOW: u32 = 128_000;
@@ -32,6 +35,12 @@ pub(crate) struct ChatState {
     pub(crate) inject: inject::InjectCache,
     /// The loaded-skills block the last turn showed (`Part::ContextInjected`), to announce a change once.
     skills_seen: Option<String>,
+    /// How to look again at each file the model was shown this turn ([`perceive::media_key`] → "read_file …"), for
+    /// the note that replaces it when the turn ends.
+    pub(crate) media_refs: HashMap<usize, String>,
+    /// The media routes from the model's own facts (`ModelCaps`), read once per model, for when the daemon resolved
+    /// none.
+    fallback: Option<(String, Routes)>,
 }
 
 impl ChatState {
@@ -47,7 +56,33 @@ impl ChatState {
             compaction: Default::default(),
             inject: Default::default(),
             skills_seen: None,
+            media_refs: HashMap::new(),
+            fallback: None,
         }
+    }
+
+    /// How images, PDFs and audio reach the model this turn: what the daemon resolved, else the model's own facts.
+    async fn routes(&mut self, core: &Core, eff: &EffectiveTuning) -> Routes {
+        let provider = self.backend.provider();
+        if let Some(caps) = eff.capabilities.as_ref().filter(|c| !c.items.is_empty()) {
+            return Routes::resolve(Some(caps), &provider, None);
+        }
+        let model = core.shared.info.lock().spec.model.clone();
+        if let Some((m, routes)) = &self.fallback
+            && *m == model
+        {
+            return routes.clone();
+        }
+        let caps = match self.backend.models().await {
+            Ok(models) => models.into_iter().find(|m| m.id == model).map(|m| m.caps),
+            Err(e) => {
+                tracing::debug!("model list unavailable, media goes to helpers: {e}");
+                None
+            }
+        };
+        let routes = Routes::resolve(None, &provider, caps.as_ref());
+        self.fallback = Some((model, routes.clone()));
+        routes
     }
 
     async fn window(&mut self, core: &Core) -> u32 {
@@ -146,6 +181,8 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
     }
     st.guard.begin_turn();
     st.compaction.this_turn = 0;
+    st.media_refs.clear();
+    let routes = st.routes(core, &eff).await;
     if !st.loaded {
         st.loaded = true;
         if !compaction::restore(core, st, &ctx0).await {
@@ -175,7 +212,8 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         }
     }
 
-    st.transcript.push(Turn::user(input.turn_text(ctx0.agent, ctx0.room)));
+    let turn = user_turn(core, st, &mut w, &ctx0, &input, &routes, &cancel).await;
+    st.transcript.push(turn);
 
     let tools = guard::tools_for(&eff, agent_tool_defs_for(&*core.env, &ctx0, false));
     let role = if coordinator { Some(core.env.coordinator_prompt(&ctx0).await) } else { None };
@@ -186,6 +224,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         skills: offered("skill_load"),
         media: offered("send_media"),
         project_root: core.env.project_root(&ctx0).await.map(|p| p.display().to_string()),
+        ..Default::default()
     };
     let skills_on = prompt_opts.skills && !coordinator;
     let mut skills_text = refresh_skills(core, st, &mut w, &ctx0, skills_on).await;
@@ -387,13 +426,24 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
             break;
         }
 
-        // Execute tool calls in order.
+        // Execute tool calls in order. Files `read_file` shows the model share the room left in the request.
         let mut results: Vec<Content> = vec![];
         let mut cancelled_at: Option<usize> = None;
+        let scope = perceive::MediaScope::new(routes.clone(), &st.transcript);
         for (i, (call_id, name, args)) in calls.iter().enumerate() {
             if finish.is_some() || waiting {
                 // Nothing runs after `finish_task`, or once the turn is stopped to wait for the owner.
                 let output = if waiting { "Not run: the turn stopped to wait for the owner.".to_string() } else { "Not run: the task was already finished.".to_string() };
+                let input = serde_json::from_str(args).unwrap_or_else(|_| serde_json::Value::String(args.clone()));
+                w.push(Part::ToolCall { call_id: call_id.clone(), name: name.clone(), input });
+                w.push(Part::ToolResult { call_id: call_id.clone(), output: output.clone(), is_error: true });
+                results.push(Content::ToolResult { call_id: call_id.clone(), output, is_error: true });
+                continue;
+            }
+            if !offered(name) {
+                // Not offered this step (dropped because the model does it natively, or not a tool at all): nothing
+                // runs, and the answer says what to use instead.
+                let output = not_offered(&eff, name, &tools);
                 let input = serde_json::from_str(args).unwrap_or_else(|_| serde_json::Value::String(args.clone()));
                 w.push(Part::ToolCall { call_id: call_id.clone(), name: name.clone(), input });
                 w.push(Part::ToolResult { call_id: call_id.clone(), output: output.clone(), is_error: true });
@@ -416,6 +466,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
             // ended, parts for the message, and whether the guard refused it instead of running it.
             let mut state = ReplyState::Error;
             let mut parts: Vec<Part> = vec![];
+            let mut media: Vec<MediaInput> = vec![];
             let mut guard_denied = false;
             let (output, is_error, commit) = match (parsed, verdict) {
                 (Err(e), _) => (guard::invalid_arguments_message(&eff, name, &e.to_string()), true, None),
@@ -433,7 +484,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
                     let run = {
                         let mut ui = ActorUi { writer: &mut w, core, tool: name.clone(), index: None };
                         tokio::select! {
-                            r = run_tool(&*core.env, &ctx, name, input, Some(&mut ui)) => Some(r),
+                            r = perceive::scoped(scope.clone(), run_tool(&*core.env, &ctx, name, input, Some(&mut ui))) => Some(r),
                             _ = cancel.cancelled() => None,
                         }
                     };
@@ -447,6 +498,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
                                 state = ReplyState::Done;
                             }
                             parts = r.parts;
+                            media = r.media;
                             (r.output.output, r.output.is_error, r.commit)
                         }
                         None => {
@@ -477,6 +529,13 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
                 skills_text = refresh_skills(core, st, &mut w, &ctx0, true).await;
             }
             results.push(Content::ToolResult { call_id: call_id.clone(), output, is_error });
+            // A file the model reads itself goes right after the result that returned it (this request only).
+            for m in media {
+                if let Some(path) = shown.get("path").and_then(serde_json::Value::as_str) {
+                    st.media_refs.insert(perceive::media_key(&m), format!("read_file {path}"));
+                }
+                results.push(Content::Media(m));
+            }
         }
         if let Some(i) = cancelled_at {
             for (call_id, _, _) in &calls[i..] {
@@ -518,6 +577,67 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
     finish_turn(core, &mut w, usage, outcome);
     if let Some(summary) = finish {
         *core.shared.finish.lock() = Some(summary);
+    }
+}
+
+/// The turn of the incoming message: its text, a note per attachment (with its handle), and the files the model
+/// reads itself. Helpers look at the others at the same time; a chip shows each one that did.
+async fn user_turn(core: &Core, st: &mut ChatState, w: &mut MessageWriter, ctx: &AgentCtx, input: &UserInput, routes: &Routes, cancel: &CancelToken) -> Turn {
+    let text = input.turn_text(ctx.agent, ctx.room);
+    if input.attachments.is_empty() {
+        return Turn::user(text);
+    }
+    let room = perceive::room_left(&st.transcript);
+    let files = tokio::select! {
+        f = perceive::attachments_for_turn(&*core.env, ctx, &input.attachments, routes, false, room) => f,
+        // Stopped while helpers looked: the notes alone (the turn ends right away).
+        _ = cancel.cancelled() => {
+            let notes: Vec<String> = input.attachments.iter().map(perceive::history_note).collect();
+            return Turn::user(perceive::with_notes(text, &notes));
+        }
+    };
+    for (summary, tokens) in files.chips {
+        w.push(Part::ContextInjected { summary, tokens });
+    }
+    let mut media = Vec::with_capacity(files.media.len());
+    for (m, reopen) in files.media {
+        st.media_refs.insert(perceive::media_key(&m), reopen);
+        media.push(m);
+    }
+    Turn::user_with_media(perceive::with_notes(text, &files.notes), media)
+}
+
+/// A backend tool name ("WebSearch"), not a phrase ("always on").
+fn is_tool_name(s: &str) -> bool { !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') }
+
+/// The answer to a call of a tool that was not offered this step (docs/specs/capabilities.md section 8).
+fn not_offered(eff: &EffectiveTuning, name: &str, tools: &[ToolDef]) -> String {
+    let shown: String = name.chars().filter(|c| !c.is_control() && *c != '`').take(64).collect();
+    let caps = eff.capabilities.as_ref();
+    if tools.is_empty() || caps.is_some_and(|c| c.no_tools()) {
+        return format!("Not run: this model has no tools here, so `{shown}` cannot run. Answer with text.");
+    }
+    let native = |cap: Capability, does: &str| -> Option<String> {
+        let item = caps?.get(cap)?;
+        Some(match (&item.resolution, item.resolution.via()) {
+            (Resolution::Native { .. }, Some(v)) if is_tool_name(v) => format!("Use your own {v}."),
+            (Resolution::Native { .. }, Some(v)) => format!("Your model {does} by itself ({v}): use that."),
+            (Resolution::Native { .. }, None) => format!("Your model {does} by itself: use that."),
+            (Resolution::Unavailable { fix: Some(fix) }, _) => format!("Nobody here {does} for you; say so if it matters (the owner can change it: {fix})."),
+            _ => return None,
+        })
+    };
+    let instead = match name {
+        "web_search" => native(Capability::WebSearch, "searches the web"),
+        "web_fetch" => native(Capability::WebFetch, "reads web pages"),
+        _ => None,
+    };
+    match instead {
+        Some(instead) => format!("Not run: `{shown}` is not offered to you. {instead}"),
+        None => {
+            let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+            format!("Not run: `{shown}` is not one of your tools. Your tools: {}.", names.join(", "))
+        }
     }
 }
 
@@ -605,18 +725,29 @@ pub(crate) fn transcript_from_history(msgs: &[Message], me: AgentId) -> Vec<Turn
     for m in msgs {
         match m.author {
             Author::Human => {
-                let t = m.text();
+                let t = perceive::with_notes(m.text(), &attachment_notes(m));
                 if !t.trim().is_empty() { turns.push(Turn::user(t)); }
             }
             Author::System => {}
             Author::Agent(id) if id != me => {
-                let t = m.text();
+                let t = perceive::with_notes(m.text(), &attachment_notes(m));
                 if !t.trim().is_empty() { turns.push(Turn::user(format!("[Message from agent {id}]\n{t}"))); }
             }
             Author::Agent(_) => own_message_turns(m, &mut turns),
         }
     }
     turns
+}
+
+/// The files of a message in a reloaded conversation: a note with each handle; the files themselves are not sent again.
+fn attachment_notes(m: &Message) -> Vec<String> {
+    m.parts
+        .iter()
+        .filter_map(|p| match p {
+            Part::Attachment { attachment } => Some(perceive::history_note(attachment)),
+            _ => None,
+        })
+        .collect()
 }
 
 fn own_message_turns(m: &Message, turns: &mut Vec<Turn>) {
@@ -716,5 +847,52 @@ mod tests {
         assert!(matches!(&t[3].content[0], Content::ToolCall { call_id, .. } if call_id == "b"));
         assert!(matches!(&t[4].content[0], Content::ToolResult { call_id, is_error: true, .. } if call_id == "b"));
         assert_eq!(t[5], Turn::assistant("done"));
+    }
+
+    #[test]
+    fn a_tool_that_was_not_offered_gets_a_short_answer() {
+        use mlc_protocol::capability::{resolve, HarnessServices};
+        let tools = vec![ToolDef { name: "read_file".into(), description: String::new(), input_schema: serde_json::json!({}) }];
+        let mock = mlc_protocol::ProviderId::Custom("mock".into());
+        let mut eff = EffectiveTuning::default();
+        assert_eq!(not_offered(&eff, "web_search", &tools), "Not run: `web_search` is not one of your tools. Your tools: read_file.");
+        assert_eq!(not_offered(&eff, "x`y", &[]), "Not run: this model has no tools here, so `xy` cannot run. Answer with text.");
+        eff.capabilities = Some(resolve(&mock, &mlc_protocol::ModelCaps { tools: Some(true), ..Default::default() }, &HarnessServices::default()));
+        assert_eq!(
+            not_offered(&eff, "web_search", &tools),
+            "Not run: `web_search` is not offered to you. Nobody here searches the web for you; say so if it matters (the owner can change it: Add a Brave Search or Firecrawl key in Settings → Keys)."
+        );
+        let mut caps = eff.capabilities.clone().unwrap();
+        for item in caps.items.iter_mut().filter(|i| i.cap == Capability::WebSearch) {
+            item.resolution = Resolution::Native { via: Some("always on".into()) };
+        }
+        eff.capabilities = Some(caps);
+        assert_eq!(not_offered(&eff, "web_search", &tools), "Not run: `web_search` is not offered to you. Your model searches the web by itself (always on): use that.");
+        eff.capabilities = Some(resolve(&mock, &mlc_protocol::ModelCaps { tools: Some(false), ..Default::default() }, &HarnessServices::default()));
+        assert!(not_offered(&eff, "read_file", &tools).starts_with("Not run: this model has no tools here"));
+    }
+
+    #[test]
+    fn attachments_of_reloaded_messages_are_notes_with_handles() {
+        let me = AgentId::new();
+        let att = mlc_protocol::Attachment {
+            id: mlc_protocol::AttachmentId::parse(&format!("3f9a12bc45de{}", "0".repeat(52))).unwrap(),
+            name: "shot.png".into(),
+            size: 2048,
+            mime: "image/png".into(),
+            kind: mlc_protocol::AttachmentKind::Image,
+            language: None,
+        };
+        let other = AgentId::new();
+        let msgs = vec![
+            msg(Author::Human, vec![Part::Attachment { attachment: att.clone() }]),
+            msg(Author::Agent(other), vec![Part::Text { text: "mine".into() }, Part::Attachment { attachment: att.clone() }]),
+            msg(Author::Agent(me), vec![Part::Text { text: "made it".into() }, Part::Attachment { attachment: att }]),
+        ];
+        let t = transcript_from_history(&msgs, me);
+        let note = "[Attached: shot.png (PNG, 2.0 KB), handle attachment:att_3f9a12bc45de; not shown again, read_file it to look at it]";
+        assert_eq!(t[0], Turn::user(note));
+        assert_eq!(t[1], Turn::user(format!("[Message from agent {other}]\nmine\n\n{note}")));
+        assert_eq!(t[2], Turn::assistant("made it"), "the agent's own files are not notes to itself");
     }
 }

@@ -60,6 +60,9 @@ pub use skills::untrusted_skill_content;
 mod plan;
 /// `send_media` and `convert_media` (docs/specs/skills.md section 11).
 mod media;
+/// Images, PDFs, audio and attachments for the model: native, through a helper, or plainly not
+/// (docs/specs/capabilities.md section 5).
+pub(crate) mod perceive;
 
 /// The Chordinator's tools (docs/specs/agentic-ui.md, Part 2).
 mod coordinator;
@@ -92,11 +95,13 @@ fn obj(props: Value, required: &[&str]) -> Value {
 pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
     let all = vec![
         def("read_file",
-            "Read a text file from your workspace. Returns lines prefixed with their 1-based line number and a tab (the prefix is not part of the file). Use offset/limit for large files.",
+            "Read a file from your workspace, or an attachment by its handle (attachment:att_…). Text comes back as lines prefixed with their 1-based line number and a tab (the prefix is not part of the file); use offset/limit for large files. Images, PDFs, audio and office files are shown to you when your model takes them, else a helper describes, extracts or transcribes them and says so.",
             obj(json!({
-                "path": {"type": "string", "description": "Path relative to your workspace root (absolute paths are allowed too)."},
+                "path": {"type": "string", "description": "Path relative to your workspace root (absolute paths are allowed too), or an attachment handle like attachment:att_3f9a12bc45de."},
                 "offset": {"type": "integer", "minimum": 1, "description": "First line to return (1-based). Default 1."},
-                "limit": {"type": "integer", "minimum": 1, "description": "Max lines to return. Default 2000."}
+                "limit": {"type": "integer", "minimum": 1, "description": "Max lines to return. Default 2000."},
+                "question": {"type": "string", "description": "Image or audio read by a helper: what to look or listen for (\"the error text in the dialog\"). Default: a full description."},
+                "pages": {"type": "string", "description": "PDF: the pages to read, like \"3\", \"1-5\" or \"1-3, 8\". Default: from the start."}
             }), &["path"])),
         def("write_file",
             "Create or overwrite a file in your workspace with the given full content. Parent directories are created. Prefer edit_file for small changes to existing files.",
@@ -320,12 +325,15 @@ pub(crate) struct ToolRun {
     /// Parts for the turn's message, in order, pushed right after the result: the caption and the attachments, and
     /// the `Part::Decision` of a card the call created.
     pub parts: Vec<Part>,
+    /// Files the model reads itself (`read_file` of an image or PDF on a model that takes them): the chat loop puts
+    /// them in the request right after the result (docs/specs/capabilities.md section 5).
+    pub media: Vec<mlc_llm::MediaInput>,
 }
 
 impl ToolRun {
     fn new(output: String, is_error: bool) -> ToolRun {
         let state = if is_error { ReplyState::Error } else { ReplyState::Done };
-        ToolRun { output: ToolOutput { output: truncate(output), is_error }, commit: None, finish: None, state, attachments: vec![], parts: vec![] }
+        ToolRun { output: ToolOutput { output: truncate(output), is_error }, commit: None, finish: None, state, attachments: vec![], parts: vec![], media: vec![] }
     }
 
     /// A reply of the skill, plan, ask or media methods as a tool result. A held reply always starts with `HELD:` and a
@@ -342,6 +350,7 @@ impl ToolRun {
         run.state = r.state;
         run.attachments = r.attachments;
         run.parts = r.parts;
+        run.media = r.media;
         run
     }
 }
@@ -614,13 +623,18 @@ fn binary_answer(bytes: &[u8], path: &str, delegates: &[String]) -> String {
 
 async fn read_file(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
     let path = s_arg(input, "path")?;
+    if let Some(run) = perceive::read_attachment(env, ctx, path, input).await {
+        return run;
+    }
     let r = resolve_path(&ctx.workdir, path)?;
     if is_secret_path(&r.abs) { return Err(format!("reading {} is not allowed", r.abs.display())); }
     let bytes = env.fs_read(ctx, &r.abs).await.map_err(|e| format!("{e:#}"))?;
-    let text = match String::from_utf8(bytes) {
-        Ok(t) => t,
-        Err(e) => return Ok(ok(binary_answer(e.as_bytes(), path, &env.delegates()))),
-    };
+    let name = r.abs.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
+    perceive::read_bytes(env, ctx, path, &name, None, bytes, input).await
+}
+
+/// A text file as numbered lines, from `offset` (1-based), at most `limit` lines.
+fn text_answer(text: &str, input: &Value) -> TResult {
     if text.is_empty() { return Ok(ok("(empty file)")); }
     let offset = opt_u(input, "offset").unwrap_or(1).max(1) as usize;
     let limit = opt_u(input, "limit").map(|l| l as usize).unwrap_or(DEFAULT_READ_LINES).max(1);

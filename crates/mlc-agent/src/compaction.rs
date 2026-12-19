@@ -13,7 +13,7 @@ use crate::env::AgentCtx;
 use crate::prompt::COMPACTION_PROMPT;
 use crate::writer::{CancelToken, MessageWriter};
 use futures::StreamExt;
-use mlc_llm::{estimate_tokens, ChatBackend, ChatEvent, ChatRequest, Content, LlmError, Role, Turn};
+use mlc_llm::{estimate_tokens, estimate_turn_tokens, ChatBackend, ChatEvent, ChatRequest, Content, LlmError, MediaInput, Role, Turn};
 use mlc_protocol::{now_ms, AgentId, Author, EffectiveTuning, GuardrailPreset, Message, MessageId, Part, StoredSummary};
 use std::sync::atomic::Ordering;
 
@@ -51,9 +51,9 @@ pub(crate) struct CompactState {
 /// What the last turn kept out of requests (see [`CompactState::saved_tokens`]).
 pub(crate) fn saved(st: &CompactState) -> u64 { st.saved_tokens }
 
-pub(crate) fn estimate_turns(turns: &[Turn]) -> u64 {
-    turns.iter().map(|t| estimate_tokens(&serde_json::to_string(t).unwrap_or_default()) as u64).sum()
-}
+/// Estimated tokens of turns. A file counts by its own estimate, never by its size (a screenshot is about 1,600
+/// tokens to a model, not the 400,000 its base64 would suggest).
+pub(crate) fn estimate_turns(turns: &[Turn]) -> u64 { turns.iter().map(|t| estimate_turn_tokens(t) as u64).sum() }
 
 /// Most prompt tokens an agent carries into a request, whatever its window. Every step of a tool loop sends the whole
 /// prompt again, so its size is the step's latency and cost: a 1M-window model at 70% would otherwise grow to 700k
@@ -248,6 +248,8 @@ pub(crate) async fn restore(core: &Core, st: &mut ChatState, ctx: &AgentCtx) -> 
 /// After a turn: mask old results, count what was saved, remember how far the transcript reaches into the room.
 /// (The summary itself was persisted by [`compact`] when it was made.)
 pub(crate) async fn end_of_turn(core: &Core, st: &mut ChatState, eff: &EffectiveTuning) {
+    let refs = std::mem::take(&mut st.media_refs);
+    stub_old_media(&mut st.transcript, |m| refs.get(&crate::tools::perceive::media_key(m)).cloned());
     let masked = mask_old_tool_results(&mut st.transcript, eff);
     let c = &mut st.compaction;
     c.saved_tokens = std::mem::take(&mut c.turn_saved).saturating_add(masked);
@@ -269,6 +271,36 @@ pub(crate) async fn end_of_turn(core: &Core, st: &mut ChatState, eff: &Effective
     }
 }
 
+/// Files the model saw this turn become one-line notes: a file is shown in the turn it arrives in and never sent
+/// again (docs/specs/capabilities.md section 5). `reopen` says how to look at one again ("read_file attachment:att_…").
+/// A note joins the text or result right before it, so the turns keep their shape.
+pub(crate) fn stub_old_media(turns: &mut [Turn], reopen: impl Fn(&MediaInput) -> Option<String>) -> usize {
+    let mut n = 0;
+    for t in turns.iter_mut() {
+        if !t.content.iter().any(|c| matches!(c, Content::Media(_))) {
+            continue;
+        }
+        let mut out: Vec<Content> = Vec::with_capacity(t.content.len());
+        for c in std::mem::take(&mut t.content) {
+            let Content::Media(m) = c else {
+                out.push(c);
+                continue;
+            };
+            n += 1;
+            let note = crate::tools::perceive::stub(&m, reopen(&m).as_deref());
+            match out.last_mut() {
+                Some(Content::Text { text }) | Some(Content::ToolResult { output: text, .. }) => {
+                    text.push_str(if text.is_empty() { "" } else { "\n" });
+                    text.push_str(&note);
+                }
+                _ => out.push(Content::Text { text: note }),
+            }
+        }
+        t.content = out;
+    }
+    n
+}
+
 fn render_turns(turns: &[Turn]) -> String {
     let mut out = String::new();
     for t in turns {
@@ -286,7 +318,7 @@ fn render_turns(turns: &[Turn]) -> String {
                 Content::ToolResult { output, is_error, .. } => {
                     out.push_str(&format!("TOOL RESULT{}: {}\n\n", if *is_error { " (error)" } else { "" }, clip(output, 2000)));
                 }
-                Content::Media(m) => out.push_str(&format!("{who} attached {} ({})\n\n", m.name, m.mime)),
+                Content::Media(m) => out.push_str(&format!("{who}: [{} {}]\n\n", crate::tools::perceive::kind_word(&m.mime, &m.name), m.name)),
             }
         }
     }
@@ -617,5 +649,40 @@ mod tests {
         assert_eq!(summary_prompt(&e), COMPACTION_PROMPT);
         e.preset = GuardrailPreset::Moderate;
         assert!(summary_prompt(&e).starts_with(COMPACTION_PROMPT) && summary_prompt(&e).contains("at most 400 words"));
+    }
+
+    fn image(name: &str, bytes: usize) -> MediaInput { MediaInput::new("image/png", name, vec![7u8; bytes]) }
+
+    #[test]
+    fn a_file_counts_by_its_estimate_never_by_its_size() {
+        // 3 MB is about a million tokens as base64 text; to a model it is one image.
+        let turns = vec![Turn::user_with_media("look", vec![image("big.png", 3_000_000).with_tokens(900)])];
+        let est = estimate_turns(&turns);
+        assert!((900..1000).contains(&est), "{est}");
+        assert!(estimate_turns(&[Turn::user_with_media("look", vec![image("a.png", 3_000_000)])]) < 2_000, "no estimate: the default");
+    }
+
+    #[test]
+    fn old_media_becomes_a_note_where_it_stood() {
+        let shot = image("shot.png", 10);
+        let pdf = MediaInput::new("application/pdf", "spec.pdf", b"%PDF".to_vec());
+        let mut turns = vec![
+            Turn::user_with_media("look", vec![shot.clone(), pdf]),
+            Turn { role: Role::User, content: vec![Content::ToolResult { call_id: "c1".into(), output: "(a.png: PNG, shown below.)".into(), is_error: false }, Content::Media(image("a.png", 4))] },
+            Turn { role: Role::User, content: vec![Content::Media(image("alone.png", 4))] },
+        ];
+        let key = crate::tools::perceive::media_key(&shot);
+        let n = stub_old_media(&mut turns, |m| (crate::tools::perceive::media_key(m) == key).then(|| "read_file attachment:att_3f9a12bc45de".to_string()));
+        assert_eq!(n, 4);
+        assert_eq!(
+            turns[0],
+            Turn::user(
+                "look\n[image shot.png was shown in an earlier turn and is not sent again; read_file attachment:att_3f9a12bc45de to look at it again]\n[PDF spec.pdf was shown in an earlier turn and is not sent again]"
+            )
+        );
+        assert!(matches!(&turns[1].content[..], [Content::ToolResult { output, .. }] if output.ends_with("shown below.)\n[image a.png was shown in an earlier turn and is not sent again]")));
+        assert_eq!(turns[2], Turn::user("[image alone.png was shown in an earlier turn and is not sent again]"));
+        assert_eq!(stub_old_media(&mut turns, |_| None), 0, "nothing left to stub");
+        assert_eq!(render_turns(&[Turn::user_with_media("see", vec![image("shot.png", 3)])]), "USER: see\n\nUSER: [image shot.png]\n\n");
     }
 }

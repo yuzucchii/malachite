@@ -9,7 +9,7 @@ use futures::future::BoxFuture;
 use mlc_llm::Backend;
 use mlc_protocol::mention::{handle, Delivery, MentionRole, MentionedBy};
 use mlc_protocol::{
-    AgentId, AgentInfo, AgentState, Author, Event, MessageId, Part, PermissionMode,
+    AgentId, AgentInfo, AgentState, Attachment, Author, Event, MessageId, Part, PermissionMode,
     PermissionRequest, Room,
 };
 use parking_lot::Mutex;
@@ -218,11 +218,14 @@ pub(crate) struct UserInput {
     pub mentioned_by: Option<MentionedBy>,
     /// Name of `mentioned_by.room` (`#general`), when known.
     pub room_label: Option<String>,
+    /// Files attached to the message. Each loop turns them into what its model can take: the file itself, a helper's
+    /// text, or a note that nobody can look at it (`tools::perceive::attachments_for_turn`).
+    pub attachments: Vec<Attachment>,
 }
 
 impl UserInput {
     pub fn plain(text: String, author: Author, message: Option<MessageId>) -> Self {
-        Self { text, author, message, mentioned_by: None, room_label: None }
+        Self { text, author, message, mentioned_by: None, room_label: None, attachments: Vec::new() }
     }
 
     /// What the model sees for this input. Plain text for a person writing in
@@ -432,21 +435,13 @@ fn take_command(cmd: Option<AgentCommand>, queue: &mut VecDeque<UserInput>, toke
         }
         Some(AgentCommand::Deliver { delivery, room_label }) => {
             let mb = delivery.mentioned_by;
-            let mut text = delivery.text;
-            if !delivery.attachments.is_empty() {
-                let list: Vec<String> = delivery
-                    .attachments
-                    .iter()
-                    .map(|a| format!("{} ({}, {})", a.name, a.mime, mlc_protocol::attachment::human_size(a.size)))
-                    .collect();
-                text.push_str(&format!("\n\n[Attached to this message: {}]", list.join("; ")));
-            }
             queue.push_back(UserInput {
-                text,
+                text: delivery.text,
                 author: mb.author,
                 message: Some(mb.message),
                 mentioned_by: Some(mb),
                 room_label,
+                attachments: delivery.attachments,
             });
         }
     }
