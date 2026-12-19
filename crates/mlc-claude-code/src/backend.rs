@@ -8,7 +8,7 @@
 
 use crate::bridge::BridgeProxy;
 use crate::sandbox::{claude_profile, default_deny_paths, is_withheld_env, sandbox_default, ClaudeSandbox, SANDBOX_EXEC};
-use crate::stream::StreamMapper;
+use crate::stream::{keep_meter, StreamMapper};
 use futures::channel::mpsc::{self, UnboundedSender};
 use futures::stream::BoxStream;
 use futures::StreamExt;
@@ -21,6 +21,7 @@ use mlc_protocol::media::{
 use mlc_protocol::subzero::{tag_env_here, LifetimeKind, ProcOwner};
 use mlc_protocol::reasoning::{FastCaps, FastKind, ModelCaps, ReasoningCaps};
 use mlc_protocol::tuning::Speed;
+use mlc_protocol::usage::UsageMeter;
 use mlc_protocol::{AgentId, ModelInfo, ProviderId};
 use serde_json::json;
 use std::collections::VecDeque;
@@ -641,6 +642,7 @@ impl ClaudeCodeBackend {
             turn: Mutex::new(None),
             turn_ended: Notify::new(),
             announced: Mutex::new(None),
+            kept_meters: Mutex::new(Vec::new()),
             stderr_tail: Mutex::new(VecDeque::new()),
             shut_down: AtomicBool::new(false),
             turn_seq: AtomicU64::new(0),
@@ -738,6 +740,9 @@ struct Shared {
     session_id: Mutex<Option<String>>,
     /// Last session id delivered to a consumer as `SessionStarted`.
     announced: Mutex<Option<String>>,
+    /// Usage meters that came with no turn to take them (before the first, between turns): sent at the start of the
+    /// next turn ([`keep_meter`]).
+    kept_meters: Mutex<Vec<UsageMeter>>,
     stderr_tail: Mutex<VecDeque<String>>,
     shut_down: AtomicBool,
     turn_seq: AtomicU64,
@@ -960,6 +965,11 @@ impl Shared {
         }
         let mut turn = self.turn.lock().unwrap();
         let Some(t) = turn.as_mut() else {
+            if let AgentEvent::Meter(meter) = ev {
+                tracing::debug!(target: "mlc_claude_code", agent = %self.cfg.agent_id, "usage meter outside of a turn: kept for the next turn");
+                keep_meter(&mut self.kept_meters.lock().unwrap(), meter);
+                return;
+            }
             tracing::debug!(target: "mlc_claude_code", "event outside of a turn: {ev:?}");
             return;
         };
@@ -976,7 +986,11 @@ impl Shared {
             other => other,
         };
         let done = matches!(ev, AgentEvent::TurnDone { .. });
-        let _ = t.tx.unbounded_send(Ok(ev));
+        if let Err(e) = t.tx.unbounded_send(Ok(ev))
+            && let Ok(AgentEvent::Meter(meter)) = e.into_inner() {
+                // Nobody reads this turn any more: the meter goes with the next one.
+                keep_meter(&mut self.kept_meters.lock().unwrap(), meter);
+            }
         if done {
             *turn = None;
             drop(turn);
@@ -1087,7 +1101,7 @@ impl Shared {
 
         let (tx, rx) = mpsc::unbounded();
         let seq = self.turn_seq.fetch_add(1, Ordering::Relaxed);
-        {
+        let flushed = {
             let mut turn = self.turn.lock().unwrap();
             if turn.is_some() {
                 return Err(LlmError::Other("a turn is already running".into()));
@@ -1101,12 +1115,24 @@ impl Shared {
                     let _ = tx.unbounded_send(Ok(AgentEvent::SessionStarted { session_id: sid }));
                 }
             }
+            // Usage meters that came between turns open this one.
+            let flushed = std::mem::take(&mut *self.kept_meters.lock().unwrap());
+            for meter in &flushed {
+                let _ = tx.unbounded_send(Ok(AgentEvent::Meter(meter.clone())));
+            }
             *turn = Some(ActiveTurn { seq, generation, tx, interrupted: false });
-        }
+            flushed
+        };
         if let Err(e) = self.write_line(&line).await {
             let mut turn = self.turn.lock().unwrap();
             if turn.as_ref().is_some_and(|t| t.seq == seq) {
                 *turn = None;
+            }
+            // The turn never started: its meters wait for the next one, before any that came since.
+            let mut kept = self.kept_meters.lock().unwrap();
+            let since = std::mem::replace(&mut *kept, flushed);
+            for meter in since {
+                keep_meter(&mut kept, meter);
             }
             return Err(e);
         }

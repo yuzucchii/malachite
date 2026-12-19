@@ -17,7 +17,8 @@ for a in "$@"; do
   if [ "$prev" = "--resume" ]; then SID="$a"; fi
   prev="$a"
 done
-echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$SID\",\"tools\":[]}"
+echo "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$SID\",\"tools\":[],\"apiKeySource\":\"${FAKE_KEY_SOURCE:-none}\"}"
+if [ -f meter-at-start.json ]; then cat meter-at-start.json; fi
 noint=0
 while IFS= read -r line; do
   printf '%s\n' "$line" >> stdin.txt
@@ -38,6 +39,19 @@ while IFS= read -r line; do
     *DIE*)
       echo "fatal oops" >&2
       exit 3
+      ;;
+    *METER*)
+      echo '{"type":"assistant","message":{"id":"m3","content":[{"type":"text","text":"metered"}]},"parent_tool_use_id":null}'
+      echo '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":4102444800,"rateLimitType":"five_hour","overageStatus":"rejected","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":0.22,"resetsAt":4102444800,"status":"allowed"},"seven_day":{"utilization":0.03,"resetsAt":4102963200,"status":"allowed"}},"usageScopes":{"others":{"scope-0000cccc":{"utilization":0.1,"resets_at":4102444800,"at_limit":false}}}},"session_id":"'"$SID"'","uuid":"00000000-0000-4000-8000-00000000bbbb"}'
+      echo '{"type":"result","subtype":"success","is_error":false,"result":"metered","session_id":"'"$SID"'","uuid":"00000000-0000-4000-8000-00000000bbbb","credential_expires_at":"2099-01-01T00:00:00.000Z","total_cost_usd":0.0413,"model_usage_since_last_result":{"claude-opus-5-5":{"inputTokens":3,"outputTokens":5,"cacheReadInputTokens":4,"cacheCreationInputTokens":0,"costUSD":0.0413,"costBasis":"list"}},"usage":{"input_tokens":3,"cache_read_input_tokens":4,"output_tokens":5}}'
+      echo '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":4102444800,"rateLimitType":"five_hour","unifiedWindows":{"five_hour":{"utilization":0.3,"resetsAt":4102444800,"status":"allowed"}}},"session_id":"'"$SID"'","uuid":"00000000-0000-4000-8000-00000000dddd"}'
+      ;;
+    *LIMIT*)
+      echo '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":4102444800,"rateLimitType":"seven_day","unifiedWindows":{"five_hour":{"utilization":0.3,"resetsAt":4101000000,"status":"allowed"},"seven_day":{"utilization":1.0,"resetsAt":4102444800,"status":"rejected"}}},"session_id":"'"$SID"'"}'
+      echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Weekly limit reached"}'
+      ;;
+    *REFUSED*)
+      echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Weekly limit reached"}'
       ;;
     *SPAWNBG*)
       printf '%s\n' "$MLC_SZ" "$MLC_SZ_LIFETIME" > sz.txt
@@ -387,4 +401,131 @@ fn disallowed_tools_are_passed_on() {
     c.disallowed_tools = vec!["Bash".into(), "Edit".into(), "Task".into()];
     let a = claude_args(&c, None, &[]);
     assert_eq!(arg_after(&a, "--disallowedTools").as_deref(), Some("Bash,Edit,Task"));
+}
+
+// ── usage meters (docs/specs/usage.md §2) ──
+
+const FAR_RESET_MS: u64 = 4_102_444_800_000;
+
+fn five_hour(fraction: f64) -> mlc_protocol::usage::UsageWindow {
+    use mlc_protocol::usage::{pct_from_fraction, LimitStatus, UsageWindow};
+    UsageWindow {
+        used_pct: pct_from_fraction(fraction),
+        resets_at_ms: Some(FAR_RESET_MS),
+        window_minutes: Some(300),
+        binding: true,
+        ..UsageWindow::new("five_hour", LimitStatus::Allowed)
+    }
+}
+
+fn meters(ev: &[AgentEvent]) -> Vec<mlc_protocol::usage::UsageMeter> {
+    ev.iter().filter_map(|e| if let AgentEvent::Meter(m) = e { Some(m.clone()) } else { None }).collect()
+}
+
+/// Nothing but `SessionStarted` names the session; no event carries the event uuids or the credential time.
+fn assert_no_ids(ev: &[AgentEvent]) {
+    for e in ev.iter().filter(|e| !matches!(e, AgentEvent::SessionStarted { .. })) {
+        let text = serde_json::to_string(e).unwrap();
+        for id in ["sess-123", "00000000-0000-4000-8000-00000000bbbb", "00000000-0000-4000-8000-00000000dddd", "scope-0000cccc", "2099-01-01"] {
+            assert!(!text.contains(id), "{id} in {text}");
+        }
+    }
+}
+
+/// A meter sent before the first turn opens that turn, one inside a turn comes in order before `TurnDone`, and one
+/// sent after a `result` opens the next turn. On an API key the turn's dollars come too.
+#[tokio::test]
+async fn usage_meters_reach_the_session_inside_before_and_between_turns() {
+    use mlc_protocol::usage::{CostSource, LimitStatus, UsageMeter, UsageWindow};
+    let env = setup();
+    std::fs::write(
+        env.work.join("meter-at-start.json"),
+        concat!(
+            r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":4102444800,"rateLimitType":"five_hour","#,
+            r#""unifiedWindows":{"five_hour":{"utilization":0.1,"resetsAt":4102444800,"status":"allowed"}}},"session_id":"sess-123","#,
+            r#""uuid":"00000000-0000-4000-8000-00000000dddd"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let backend = ClaudeCodeBackend::with_binary(&env.bin).sandbox(false);
+    let mut c = cfg(&env.work, None);
+    c.env = vec![("FAKE_KEY_SOURCE".into(), "ANTHROPIC_API_KEY".into())];
+    let session = backend.start(c).await.unwrap();
+    // The process starts with the session: its first meter comes while no turn is running.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let ev = collect(session.send("METER please".into()).await.unwrap()).await;
+    let week = UsageWindow {
+        used_pct: mlc_protocol::usage::pct_from_fraction(0.03),
+        resets_at_ms: Some(4_102_963_200_000),
+        window_minutes: Some(10_080),
+        ..UsageWindow::new("seven_day", LimitStatus::Allowed)
+    };
+    assert_eq!(ev, vec![
+        AgentEvent::SessionStarted { session_id: "sess-123".into() },
+        AgentEvent::Meter(UsageMeter::Windows { windows: vec![five_hour(0.1)] }),
+        AgentEvent::TextDelta { text: "metered".into() },
+        AgentEvent::Meter(UsageMeter::Windows { windows: vec![five_hour(0.22), week] }),
+        AgentEvent::Usage(Usage { input_tokens: 7, output_tokens: 5, cached_tokens: 4 }),
+        AgentEvent::Meter(UsageMeter::Metered {
+            input_tokens: 7,
+            output_tokens: 5,
+            cached_tokens: 4,
+            spent_micro_usd: Some(41_300),
+            cost_source: CostSource::Provider,
+            credits_left_micro_usd: None,
+            credit_limit_micro_usd: None,
+        }),
+        AgentEvent::TurnDone { error: None },
+    ]);
+    assert_no_ids(&ev);
+
+    // The fake sent one more meter after its result: it opens the next turn.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let ev = collect(session.send("again".into()).await.unwrap()).await;
+    assert_eq!(ev.first(), Some(&AgentEvent::Meter(UsageMeter::Windows { windows: vec![five_hour(0.3)] })), "{ev:?}");
+    assert_eq!(meters(&ev).len(), 1, "{ev:?}");
+    assert_eq!(ev.last(), Some(&AgentEvent::TurnDone { error: None }));
+    assert_no_ids(&ev);
+
+    // Malachite's caps stop spending between turns; the CLI's own budget flag is never passed.
+    let a = args(&env.work);
+    assert!(!a.iter().any(|x| x.contains("max-budget")), "{a:?}");
+    session.shutdown().await.unwrap();
+}
+
+/// On a subscription login the turn's windows come, its list-price dollars do not.
+#[tokio::test]
+async fn a_subscription_turn_reports_windows_and_no_dollars() {
+    let env = setup();
+    let backend = ClaudeCodeBackend::with_binary(&env.bin).sandbox(false);
+    let session = backend.start(cfg(&env.work, None)).await.unwrap();
+    let ev = collect(session.send("METER please".into()).await.unwrap()).await;
+    let ms = meters(&ev);
+    assert_eq!(ms.len(), 1, "{ev:?}");
+    assert_eq!(ms[0].binding_window(), Some(&five_hour(0.22)));
+    assert!(!ev.iter().any(|e| matches!(e, AgentEvent::Meter(mlc_protocol::usage::UsageMeter::Metered { .. }))));
+    session.shutdown().await.unwrap();
+}
+
+/// A turn refused at the limit carries the rejected windows before its failed `TurnDone`, and so does the next
+/// refused turn although the CLI does not send the unchanged windows again.
+#[tokio::test]
+async fn a_turn_refused_at_the_limit_carries_the_rejected_windows_before_turn_done() {
+    let env = setup();
+    let backend = ClaudeCodeBackend::with_binary(&env.bin).sandbox(false);
+    let session = backend.start(cfg(&env.work, None)).await.unwrap();
+    for word in ["LIMIT", "REFUSED"] {
+        let ev = collect(session.send(format!("{word} now")).await.unwrap()).await;
+        let n = ev.len();
+        assert!(n >= 2, "{word}: {ev:?}");
+        let AgentEvent::Meter(m) = &ev[n - 2] else { panic!("{word}: no meter before TurnDone: {ev:?}") };
+        assert!(m.is_rejected(), "{word}: {m:?}");
+        assert_eq!(m.rejected_until_ms(), Some(FAR_RESET_MS));
+        assert_eq!(m.binding_window().map(|w| w.label.as_str()), Some("weekly"));
+        assert_eq!(ev[n - 1], AgentEvent::TurnDone { error: Some("Weekly limit reached".into()) });
+        assert_eq!(meters(&ev).len(), 1, "{word}: {ev:?}");
+    }
+    session.shutdown().await.unwrap();
 }
