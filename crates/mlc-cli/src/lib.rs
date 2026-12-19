@@ -27,6 +27,7 @@ pub mod merges;
 pub mod providers;
 pub mod room;
 pub mod schedule; // C3
+pub mod skills; // D2
 pub mod style;
 pub mod subzero;
 pub mod update;

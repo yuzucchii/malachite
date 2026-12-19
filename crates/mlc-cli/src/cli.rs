@@ -217,6 +217,23 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: crate::memory::MemoryCmd,
     },
+    // D2 skills, cards and media (docs/specs/skills.md section 14).
+    /// Skills on an agent's own shelf: add, inspect, load (permanent for that agent), plans and permission cards.
+    #[command(visible_alias = "skill")]
+    Skills {
+        #[command(subcommand)]
+        cmd: crate::skills::SkillsCmd,
+    },
+    /// Cards waiting for you: plans, questions and skill permission requests (the same as `skills plan|approve|deny|answer`).
+    Decision {
+        #[command(subcommand)]
+        cmd: crate::skills::DecisionCmd,
+    },
+    /// Files agents put in the chat: which converters this Mac has.
+    Media {
+        #[command(subcommand)]
+        cmd: MediaCmd,
+    },
     // C3 schedules (docs/specs/agentic-ui.md Part 4).
     /// Run shell commands on a timetable and post what they print to a channel or agent.
     Schedule {
@@ -495,6 +512,12 @@ pub enum ThreadCmd {
         #[arg(long = "tag")]
         tags: Vec<String>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum MediaCmd {
+    /// Which of ImageMagick, sips and ffmpeg are installed (agents convert files with them).
+    Tools,
 }
 
 #[derive(Subcommand, Debug)]

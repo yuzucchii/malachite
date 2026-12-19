@@ -413,6 +413,9 @@ async fn dispatch(ctx: &Ctx, c: &Client, cmd: Cmd) -> Result<i32> {
         Cmd::Vcs { cmd } => cmd_vcs(ctx, c, cmd).await,
         Cmd::Memory { cmd } => crate::memory::run(ctx, c, cmd).await,
         Cmd::Schedule { cmd } => crate::schedule::run(ctx, c, cmd).await, // C3
+        Cmd::Skills { cmd } => crate::skills::run(ctx, c, cmd).await, // D2
+        Cmd::Decision { cmd } => crate::skills::decide(ctx, c, cmd).await,
+        Cmd::Media { cmd: crate::cli::MediaCmd::Tools } => crate::skills::media_tools(ctx, c).await,
         Cmd::Daemon(_)
         | Cmd::Status
         | Cmd::Mcp { .. }
