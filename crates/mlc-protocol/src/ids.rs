@@ -48,6 +48,9 @@ ulid_id!(/// A running (or stopped) agent instance.
     AgentId, "ag");
 ulid_id!(/// A pending permission request raised by an agent.
     PermissionId, "perm");
+// ── skills, plans and forms (docs/specs/skills.md; additive) ──
+ulid_id!(/// A card waiting for the owner: a plan, a form or a skill grant (`crate::decision`).
+    DecisionId, "dec");
 // ── memory (additive) ──
 ulid_id!(/// A memory record (docs/specs/memory-retrieval.md).
     MemoryId, "mem");

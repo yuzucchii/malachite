@@ -23,6 +23,8 @@ use crate::mention::PostResult;
 use crate::update::{ApplyWhen, UpdateStatus};
 use crate::workflow::{WorkflowId, WorkflowSpec, WorkflowStatus};
 use crate::merge::*;
+use crate::media::MediaTools;
+use crate::skills::{SkillCommandInfo, SkillDetail, SkillEntry};
 use crate::model::*;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -401,6 +403,55 @@ pub enum Request {
     Quiesce { deadline_ms: u64 },
     /// Leave the quiesced state. Answers `Ok`.
     Resume,
+
+    // ── skills, plans and media (docs/specs/skills.md; capabilities `skills.v1`, `plan.v1`, `media.v1`; additive) ──
+    /// An agent's shelf, in name order. Answers [`Response::Skills`].
+    SkillList { agent: AgentId },
+    /// One skill with its scan, body, files, plan and history. Answers [`Response::SkillDetail`].
+    SkillShow { agent: AgentId, name: String },
+    /// Copy skills from a git URL / `owner/repo` / a folder of the agent's working copy onto its shelf and scan
+    /// them (nothing runs). `subdir` picks one directory of a repository (default: every `SKILL.md` found, at most
+    /// `skills::MAX_SKILLS_PER_SOURCE`). With `load`, a load is requested for each result that is not blocked
+    /// (same as `SkillLoad`). Long: the daemon runs it detached. Answers [`Response::Skills`] (the new entries);
+    /// publishes `SkillsChanged`.
+    SkillInstall {
+        agent: AgentId,
+        source: String,
+        #[serde(default)]
+        subdir: Option<String>,
+        #[serde(default)]
+        load: bool,
+    },
+    /// Ask for the skill to be loaded: `Scanned -> Proposed` (or `Denied -> Proposed`: the owner starts it again).
+    /// The agent is told to `submit_plan`. Loading is irreversible once the plan is approved. Refused (`Conflict`)
+    /// when the skill is blocked, held or loaded. Answers [`Response::Skill`].
+    SkillLoad { agent: AgentId, name: String },
+    /// Override the block of a harmful skill: `typed` must equal the skill's name exactly (the UI asks the owner to
+    /// type it). Logged on the record. Moves `Blocked -> Scanned`; the load still needs a plan and an owner card.
+    /// Answers [`Response::Skill`].
+    SkillOverride { agent: AgentId, name: String, typed: String },
+    /// Take a skill off the shelf (files too). Refused (`Conflict`) for a loaded skill: it cannot be unloaded, make a
+    /// new agent. A pending card of the skill expires. Answers `Ok`; publishes `SkillsChanged`.
+    SkillRemove { agent: AgentId, name: String },
+    /// Commands of the agent's loaded skills (the composer's `/skill:command` list). Answers [`Response::SkillCommands`].
+    SkillCommands { agent: AgentId },
+    /// Cards (plans, forms, skill grants) of `agent`, or of `category`, or all (`None`/`None`), newest last.
+    /// Answers [`Response::OwnerDecisions`].
+    ListDecisions {
+        #[serde(default)]
+        category: Option<CategoryId>,
+        #[serde(default)]
+        agent: Option<AgentId>,
+        #[serde(default)]
+        pending_only: bool,
+    },
+    /// Answer a card. A pending card only (`Conflict` otherwise); a form's answers are checked
+    /// (`Form::check_answers`, `BadRequest` with the message); a skill grant can only narrow its request. The agent
+    /// receives the outcome as a system input and resumes. Answers [`Response::OwnerDecision`]; publishes
+    /// `DecisionChanged` (and `SkillsChanged` for a skill grant).
+    AnswerDecision { id: DecisionId, answer: crate::decision::DecisionAnswer },
+    /// Which converters (ImageMagick, sips, ffmpeg) this machine has. Answers [`Response::MediaTools`].
+    MediaTools,
 }
 
 fn default_true() -> bool {
@@ -501,6 +552,15 @@ pub enum Response {
     Forked(crate::manage::ForkResult),
     Files(Vec<crate::files::FileEntry>),
     FileContents(crate::files::FileContents),
+    /// Skills (docs/specs/skills.md; additive).
+    Skills(Vec<SkillEntry>),
+    Skill(SkillEntry),
+    SkillDetail(Box<SkillDetail>),
+    SkillCommands(Vec<SkillCommandInfo>),
+    /// A card the owner answers (plan, form, skill grant). Not `Decision`: that one is the policy's.
+    OwnerDecision(crate::decision::Decision),
+    OwnerDecisions(Vec<crate::decision::Decision>),
+    MediaTools(MediaTools),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -563,6 +623,12 @@ pub enum Event {
     MessageDeleted { id: MessageId, category: CategoryId, room: Room },
     /// Every message of a room is gone (the room itself stays).
     RoomCleared { category: CategoryId, room: Room },
+
+    // ── skills, plans and media (additive) ──
+    /// An agent's whole shelf changed (install, scan, plan, hold, load, remove). Replaces what a client knows.
+    SkillsChanged { agent: AgentId, category: CategoryId, skills: Vec<SkillEntry> },
+    /// A card was created, answered, or expired (the whole card). Cards are per agent; see `Part::Decision`.
+    DecisionChanged(crate::decision::Decision),
 }
 
 impl Event {
@@ -589,6 +655,8 @@ impl Event {
             | Event::MessageDeleted { category, .. }
             | Event::RoomCleared { category, .. } => *category,
             Event::WorkflowChanged(w) => w.category,
+            Event::SkillsChanged { category, .. } => *category,
+            Event::DecisionChanged(d) => d.category,
             Event::AuthChanged(_) | Event::ProviderChanged(_) | Event::CatalogChanged(_) | Event::Subzero(_) | Event::Lagged { .. } | Event::UpdateChanged(_) => return None,
         })
     }

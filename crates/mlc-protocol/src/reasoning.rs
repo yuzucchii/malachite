@@ -230,6 +230,13 @@ pub struct ModelCaps {
     pub fast: Option<FastCaps>,
     #[serde(default)]
     pub open_weight: bool,
+    /// What the model reads and writes besides text, from the catalog (`text`, `image`, `audio`, `video`, `file`).
+    /// Empty = unknown (treat as text only). A provider asks for non-text output only when it is listed in
+    /// `output_modalities` (a text-only model answers 404 to `modalities`). Additive: older peers leave them out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input_modalities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_modalities: Vec<String>,
 }
 
 impl ModelCaps {

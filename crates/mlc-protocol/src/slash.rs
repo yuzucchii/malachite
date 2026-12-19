@@ -23,6 +23,11 @@ use crate::rpc::Request;
 use crate::schedule::{NewSchedule, ScheduleId, ScheduleTarget};
 use crate::subzero::SzRequest;
 
+/// `/skill:command args`: a command of a loaded skill (docs/specs/skills.md). [`parse`] does not know it (it answers
+/// `None`, so the line stays a message); the daemon expands it for the agent. The same function as
+/// [`crate::skills::parse_invocation`].
+pub fn parse_skill_invocation(line: &str) -> Option<crate::skills::SkillInvocation> { crate::skills::parse_invocation(line) }
+
 /// A parsed slash command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlashCommand {

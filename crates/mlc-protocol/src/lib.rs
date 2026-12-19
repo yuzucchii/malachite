@@ -27,6 +27,9 @@
 //! * Providers and agent tuning (docs/specs/providers.md): [`providers`] (the catalog of about 135 providers),
 //!   [`keys`] (API key slots), [`reasoning`] (model capabilities and effort levels), [`tuning`] (guardrail presets,
 //!   fast mode, compaction, spawning, firing) and [`web`] (search and fetch for agents).
+//! * Skills, plans and media (docs/specs/skills.md): [`skills`] (per-agent shelves of `SKILL.md` directories, scan
+//!   results, grants, the hold texts), [`decision`] (plan / form / skill-grant cards the owner answers) and [`media`]
+//!   (files, audio, video and images agents put into the chat, and the converter rules).
 //! * Workflows: [`workflow`] (phases of focused tasks, one agent each, validated for clarity).
 //!
 //! Changing anything here is a cross-team change: keep it additive.
@@ -35,11 +38,13 @@ pub mod appearance;
 pub mod attachment;
 pub mod build;
 pub mod cron;
+pub mod decision;
 pub mod files;
 pub mod ids;
 pub mod keys;
 pub mod lifecycle;
 pub mod manage;
+pub mod media;
 pub mod memory;
 pub mod mention;
 pub mod merge;
@@ -50,6 +55,7 @@ pub mod reasoning;
 pub mod routing;
 pub mod rpc;
 pub mod schedule;
+pub mod skills;
 pub mod slash;
 pub mod subzero;
 pub mod tuning;
@@ -66,6 +72,15 @@ pub use rpc::*;
 // Types named by `Request` / `Response` (the modules' functions stay qualified).
 pub use attachment::{Attachment, AttachmentId, AttachmentKind, AttachmentSource};
 pub use files::{FileContents, FileEntry};
+pub use decision::{
+    AnswerValue, Decision, DecisionAnswer, DecisionClass, DecisionKind, DecisionState, Form, FormAnswer, FormTier, PlanInput, PlanStep, Question, QuestionKind,
+    SkillGrantCard,
+};
+pub use media::{ConvertInput, MediaClass, MediaEngine, MediaTool, MediaTools, SendMediaInput};
+pub use skills::{
+    SkillCommand, SkillCommandInfo, SkillCommandKind, SkillDetail, SkillEntry, SkillFile, SkillFinding, SkillGrants, SkillInvocation, SkillOrigin, SkillRecord,
+    SkillRisk, SkillScan, SkillSource, SkillState, SkillTransition,
+};
 pub use lifecycle::{AgentRef, AgentStatusEntry, AgentSwitch, Lifecycle, SwitchOutcome};
 pub use build::{BuildInfo, Compat};
 pub use manage::{AgentPatch, ForkResult};

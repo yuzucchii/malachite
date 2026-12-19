@@ -59,9 +59,17 @@ pub mod caps {
     /// Humans commit to the version control themselves (`mlc vcs commit -m`).
     pub const VCS_HUMAN_V1: &str = "vcs.human.v1";
 
+    /// Per-agent skill shelves: the `Skill*` requests, `Event::SkillsChanged`, the skill tools and the permission hold.
+    pub const SKILLS_V1: &str = "skills.v1";
+    /// Plans and forms: `submit_plan` / `ask_user`, `Part::Decision`, the decision requests and `Event::DecisionChanged`.
+    pub const PLAN_V1: &str = "plan.v1";
+    /// Media out: `send_media`, `convert_media`, `Request::MediaTools`, provider image and audio output as attachments.
+    pub const MEDIA_V1: &str = "media.v1";
+
     /// Everything mlcd provides.
-    pub const DAEMON: &[&str] =
-        &[BUILD_INFO, MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, QUIESCE, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1];
+    pub const DAEMON: &[&str] = &[
+        BUILD_INFO, MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, QUIESCE, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1, SKILLS_V1, PLAN_V1, MEDIA_V1,
+    ];
     /// What the GUI uses (it hides a feature when the daemon lacks the capability).
     pub const UI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1];
     /// What the CLI uses.
@@ -80,6 +88,9 @@ pub mod caps {
             AGENTS_TUNING_V1 => "agent tuning, firing and summaries",
             SOULS_V1 => "agent souls",
             VCS_HUMAN_V1 => "committing by hand",
+            SKILLS_V1 => "agent skills",
+            PLAN_V1 => "plans and questions from agents",
+            MEDIA_V1 => "images, audio and video from agents",
             _ => return None,
         })
     }

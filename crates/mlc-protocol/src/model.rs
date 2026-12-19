@@ -147,6 +147,10 @@ pub enum Part {
     Usage { input_tokens: u64, output_tokens: u64, cached_tokens: u64 },
     /// A file attached by a person or an agent (`crate::attachment`; additive).
     Attachment { attachment: crate::attachment::Attachment },
+    /// A card the owner answers: a plan, a form of questions or a skill grant (`crate::decision`; capability
+    /// `plan.v1`). The part only points at it: clients show the live state of `decision` from their store and
+    /// fall back to `title` when they no longer know it.
+    Decision { decision: crate::ids::DecisionId, class: crate::decision::DecisionClass, title: String },
 }
 
 /// Incremental update for a streaming message.
