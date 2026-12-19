@@ -157,6 +157,28 @@ with a voice. Must happen; the engine is up to us.
 
 ---
 
+## L. Placement style for new widgets + per-widget item views (owner correction, 2026-12-18; build TODAY after the drag fix)
+
+Round 2 built "arrangement modes" (Tiles/Grid/List/Cards) that convert the WHOLE dock, switched from the widgets. That
+is wrong. Two separate things instead:
+
+1. **Placement style (Settings > Layout).** Decides only where a NEW widget lands when it is opened. It never moves
+   widgets that already exist (those move by drag and the four arrows). Styles: **Fibonacci** (the new widget takes half
+   of the focused one, alternating right/bottom, spiral), **Master and stack**, **Columns**, **Rows**, **Carousel** (one
+   widget large, neighbours peeking at the sides, arrow keys / swipe to move), **Tabbed** ("swallow": the new widget
+   becomes a tab of the focused group; a horizontal tab strip along the top to switch quickly), and **Split** (what
+   opens a widget today). Pure functions on the layout tree (`place(new, tree, focus, style)`), unit-tested for each
+   style (no widget lost, deterministic). Persisted in settings; the current behaviour stays the default until chosen.
+2. **Item view per widget (List / Grid / Cards).** A segmented control in the HEADER of widgets that hold a collection
+   (Agents first; then channels/rooms, schedules, models, files where it makes sense). It changes how the items INSIDE
+   the widget are laid out; the widget keeps its place and size. Stored per widget instance in the layout snapshot.
+   One shared kit component (`ItemCollection` with row / tile / card renderers and keyboard navigation) so widgets do
+   not each reimplement it.
+3. **Remove** the whole-dock Tiles/Grid/List/Cards switcher, its menu, key bindings and palette entries; saved layouts
+   that carry an arrangement mode keep their widgets and ignore the field.
+
+---
+
 ## Order and budget
 
 The owner has about 8% of the weekly cap left and the reset is at 2 pm. Reference point: the round-2 lean run was 14
