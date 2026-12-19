@@ -79,7 +79,7 @@ mod writer;
 pub use actor::{spawn_agent, spawn_agent_with, AgentCommand, AgentHandle, AgentOptions};
 pub use env::{
     fs, AgentCtx, AgentEnv, ChannelListing, CoordinatorAction, DelegateOutput, DelegateRequest, DirEntry, ExecOutput, ExecRequest, FinishedMerge,
-    GeneratedMedia, PermissionPeek, PerceiveRequest, Perceived, ReplyState, ToolReply,
+    GeneratedMedia, HoldRequest, PermissionPeek, PerceiveRequest, Perceived, ReplyState, ToolReply,
 };
 /// Names of the tools of docs/specs/skills.md (wired into `ALL_TOOLS` / `EXTERNAL_TOOLS` and the defs; each group is
 /// offered only where `AgentEnv::{skills,decisions,media}_enabled()` says so).

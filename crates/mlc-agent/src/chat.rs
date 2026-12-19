@@ -314,6 +314,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
                         st.last_prompt_tokens = u.input_tokens + u.output_tokens;
                     }
                     ChatEvent::Done { .. } => break,
+                    ChatEvent::Meter(_) => {} // A usage meter (docs/specs/usage.md): not content; not booked yet.
                     // A file the model produced: stored and shown as an attachment of this message. It never enters the
                     // conversation text or the turns (the model cannot read it back, and it would not survive masking).
                     ChatEvent::Media { mime, name, data } => {

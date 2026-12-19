@@ -16,6 +16,7 @@
 use base64::Engine as _;
 use futures::stream::BoxStream;
 use mlc_protocol::{EffectiveTuning, ModelInfo, ProviderId, RoutePin, Speed, ToolDef};
+use mlc_protocol::usage::UsageMeter;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -247,6 +248,9 @@ pub enum ChatEvent {
     /// put into the conversation text. Additive: older consumers ignore what they do not know only if they have a
     /// wildcard arm, so the agent loop matches it explicitly.
     Media { mime: String, name: Option<String>, data: Vec<u8> },
+    /// What the provider says about the account's usage: limit windows, or tokens and dollars (docs/specs/usage.md
+    /// §3). Not content: it never counts as an answer having started. Anywhere in the stream, also first.
+    Meter(UsageMeter),
 }
 
 #[async_trait::async_trait]
@@ -308,6 +312,9 @@ pub enum AgentEvent {
     Usage(Usage),
     /// Turn finished.
     TurnDone { error: Option<String> },
+    /// What the backend says about the account's usage (Claude Code's `rate_limit_event`, its cost; docs/specs/usage.md
+    /// §3). Not content. A meter that arrives between turns comes with the next turn.
+    Meter(UsageMeter),
 }
 
 #[async_trait::async_trait]

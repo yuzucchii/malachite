@@ -1121,6 +1121,7 @@ impl StoreState {
             Event::DecisionChanged(d) => {
                 self.upsert_decision(d.clone());
             }
+            Event::UsageChanged(_) => {} // Usage meters (docs/specs/usage.md): not kept yet.
         }
         Followup::None
     }

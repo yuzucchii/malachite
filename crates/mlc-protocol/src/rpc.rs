@@ -22,6 +22,7 @@ use crate::capability::{HarnessServices, ResolvedCapabilities};
 use crate::keys::{CatalogStatus, ImportReport, KeyCheck, KeyId, ProviderState};
 use crate::mention::PostResult;
 use crate::update::{ApplyWhen, UpdateStatus};
+use crate::usage::{CapScope, UsageReport, UsageStatus};
 use crate::workflow::{WorkflowId, WorkflowSpec, WorkflowStatus};
 use crate::merge::*;
 use crate::media::MediaTools;
@@ -466,6 +467,48 @@ pub enum Request {
         #[serde(default)]
         agent: Option<AgentId>,
     },
+
+    // ── usage (docs/specs/usage.md §3; capability `usage.v1`; additive) ──
+    /// Limits per provider account, spend, holds and caps. With `agent`, `agents` lists only that agent.
+    /// Answers [`Response::Usage`].
+    UsageStatus {
+        #[serde(default)]
+        agent: Option<AgentId>,
+    },
+    /// Ask the providers for fresh numbers where they offer them (OpenRouter `/key`): all, or one. Answers
+    /// [`Response::Usage`].
+    RefreshUsage {
+        #[serde(default)]
+        provider: Option<ProviderId>,
+    },
+    /// End a hold now and continue: `agent`'s, or every hold of `provider`'s account. A provider that still refuses
+    /// holds it again. Answers `Ok`.
+    ResumeHold {
+        #[serde(default)]
+        agent: Option<AgentId>,
+        #[serde(default)]
+        provider: Option<ProviderId>,
+    },
+    /// End a hold without continuing (same targets as `ResumeHold`): queued messages stay posted but are not
+    /// delivered. Answers `Ok`.
+    CancelHold {
+        #[serde(default)]
+        agent: Option<AgentId>,
+        #[serde(default)]
+        provider: Option<ProviderId>,
+    },
+    /// Set a dollar cap, or clear it (`None`). Answers `Ok`.
+    SetSpendCap {
+        scope: CapScope,
+        #[serde(default)]
+        micro_usd: Option<u64>,
+    },
+    /// Pause subscription agents when a window reaches its warning, or `at_pct` percent when set. Answers `Ok`.
+    SetPauseOnWarning {
+        on: bool,
+        #[serde(default)]
+        at_pct: Option<u8>,
+    },
 }
 
 fn default_true() -> bool {
@@ -579,6 +622,8 @@ pub enum Response {
     HarnessServices(HarnessServices),
     /// Answer to `ResolveCapabilities`: one item per capability, in display order.
     Capabilities(ResolvedCapabilities),
+    /// Answer to `UsageStatus` and `RefreshUsage` (docs/specs/usage.md §3).
+    Usage(UsageStatus),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -647,6 +692,11 @@ pub enum Event {
     SkillsChanged { agent: AgentId, category: CategoryId, skills: Vec<SkillEntry> },
     /// A card was created, answered, or expired (the whole card). Cards are per agent; see `Part::Decision`.
     DecisionChanged(crate::decision::Decision),
+
+    // ── usage (docs/specs/usage.md §3; additive) ──
+    /// A provider account's meter changed. Global (no category). Sent only to clients whose `Hello` lists `usage.v1`:
+    /// an older client would drop the connection on a variant it does not know.
+    UsageChanged(UsageReport),
 }
 
 impl Event {
@@ -676,6 +726,7 @@ impl Event {
             Event::SkillsChanged { category, .. } => *category,
             Event::DecisionChanged(d) => d.category,
             Event::AuthChanged(_) | Event::ProviderChanged(_) | Event::CatalogChanged(_) | Event::Subzero(_) | Event::Lagged { .. } | Event::UpdateChanged(_) => return None,
+            Event::UsageChanged(_) => return None,
         })
     }
 }

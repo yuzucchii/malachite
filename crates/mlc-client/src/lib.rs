@@ -26,6 +26,9 @@ mod port;
 mod skills;
 // Typed helpers for capabilities per model (additive).
 mod capabilities;
+// Typed helpers for usage: limits, spend, holds and caps (additive).
+mod usage;
+pub use usage::USAGE_TOO_OLD;
 
 use mlc_protocol::wire::{self, WireError};
 use mlc_protocol::*;

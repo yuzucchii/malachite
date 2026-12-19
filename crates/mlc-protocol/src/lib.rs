@@ -33,6 +33,8 @@
 //! * Workflows: [`workflow`] (phases of focused tasks, one agent each, validated for clarity).
 //! * Capabilities per model (docs/specs/capabilities.md): [`capability`] (what a model reads, makes and does, where
 //!   each fact came from, what Malachite provides, and how each capability resolves for an agent).
+//! * Usage (docs/specs/usage.md): [`usage`] (limit windows, tokens and dollars per provider account, spend per agent,
+//!   holds until a limit resets, dollar caps).
 //!
 //! Changing anything here is a cross-team change: keep it additive.
 
@@ -63,6 +65,7 @@ pub mod slash;
 pub mod subzero;
 pub mod tuning;
 pub mod update;
+pub mod usage;
 pub mod web;
 pub mod wire;
 pub mod workflow;
@@ -105,6 +108,9 @@ pub use web::{FetchRequest, FetchedPage, SearchHit, SearchQuery, SearchResults, 
 pub use mention::{MentionOutcome, MentionedBy, PostResult};
 pub use routing::RouteOutcome;
 pub use update::{ApplyWhen, ReleaseSummary, UpdateOutcome, UpdatePhase, UpdateSettings, UpdateStatus};
+pub use usage::{
+    AgentSpend, AgentUsage, CapScope, CostSource, HoldReason, LimitStatus, MeterSource, SpendCaps, UsageHold, UsageMeter, UsageReport, UsageStatus, UsageWindow,
+};
 
 /// Bumped on any incompatible wire change. Checked in `Request::Hello`.
 pub const PROTOCOL_VERSION: u32 = 1;

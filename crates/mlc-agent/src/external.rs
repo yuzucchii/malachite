@@ -286,6 +286,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ExternalState, input: UserInp
                     usage.output_tokens += u.output_tokens;
                     usage.cached_tokens += u.cached_tokens;
                 }
+                AgentEvent::Meter(_) => {} // A usage meter (docs/specs/usage.md): not content; not booked yet.
                 AgentEvent::TurnDone { error } => {
                     if !cancelled
                         && let Some(error) = error {

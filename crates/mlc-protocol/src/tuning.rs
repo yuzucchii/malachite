@@ -7,6 +7,7 @@
 
 use crate::capability::ResolvedCapabilities;
 use crate::ids::AgentId;
+use crate::usage::{AgentSpend, UsageHold};
 use crate::Millis;
 use serde::{Deserialize, Serialize};
 
@@ -387,6 +388,12 @@ pub struct AgentMeta {
     pub fired: Option<Fired>,
     #[serde(default)]
     pub stats: AgentStats,
+    /// Waiting for a limit's reset or the owner (docs/specs/usage.md §4). Left out of the JSON when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<UsageHold>,
+    /// What it has spent. Left out of the JSON while nothing is recorded.
+    #[serde(default, skip_serializing_if = "AgentSpend::is_zero")]
+    pub spend: AgentSpend,
 }
 
 // ───────────────────────────────── settings ───────────────────────────────────

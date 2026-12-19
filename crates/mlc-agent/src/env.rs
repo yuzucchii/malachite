@@ -17,6 +17,8 @@ use mlc_protocol::{Attachment, ConvertInput, MediaTools, PermissionId, PlanInput
 use mlc_protocol::decision::Form;
 use mlc_protocol::{CandidateRef, ConflictChoice, PendingMerge, VersionContents};
 use mlc_llm::{MediaData, MediaInput};
+use mlc_protocol::usage::{HoldReason, UsageMeter};
+use mlc_protocol::ProviderId;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -157,6 +159,18 @@ pub struct Perceived {
     pub tokens: u32,
     /// Answered from the cache (same file, route and question).
     pub cached: bool,
+}
+
+/// A provider's limit stopped the agent ([`AgentEnv::limit_reached`]; docs/specs/usage.md §4): the daemon holds it,
+/// and every agent on the same account, until `until_ms`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HoldRequest {
+    pub provider: ProviderId,
+    /// When the limit resets (Unix ms). `None`: the provider gave no time; only the owner's Resume continues.
+    pub until_ms: Option<u64>,
+    /// The window's label ("5-hour", "weekly").
+    pub window: Option<String>,
+    pub reason: HoldReason,
 }
 
 /// A file a model produced, to be stored and shown (`ChatEvent::Media`).
@@ -574,6 +588,18 @@ pub trait AgentEnv: Send + Sync + 'static {
     }
     /// Directories outside the working copy the agent's backend may read (its attachment inbox).
     async fn read_dirs(&self, _ctx: &AgentCtx) -> Vec<PathBuf> { Vec::new() }
+
+    // ── usage (docs/specs/usage.md §3, §4) ──
+
+    /// A meter the backend reported during a turn (`ChatEvent::Meter`, `AgentEvent::Meter`): the daemon books it for
+    /// the agent's provider account and its spend.
+    async fn record_meter(&self, _ctx: &AgentCtx, _meter: UsageMeter) {}
+    /// A provider's limit was reached and the turn ended with a notice: the daemon holds the agent (and its account)
+    /// until the reset, parks new messages and continues by itself.
+    async fn limit_reached(&self, _ctx: &AgentCtx, _req: HoldRequest) {}
+    /// Asked before each model step. `Some(notice)`: the agent's spend reached a cap; the step does not run and the
+    /// turn ends with the notice ("Stopped at its $5.00 cap: $5.03 spent").
+    async fn spend_check(&self, _ctx: &AgentCtx) -> Option<String> { None }
 }
 
 /// What the Chordinator asks of the harness ([`AgentEnv::coordinate`]).
