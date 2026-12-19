@@ -3,8 +3,9 @@
 //!
 //! One backend type serves every row with a `direct` API of style `open_ai_chat`: base URL, auth header, model list
 //! path and reasoning dialect come from the row. Chat bodies are built by [`crate::compat::build_request_body`] and
-//! then given the dialect's reasoning fields. The model list is the provider's own `/models` (cached for a few
-//! minutes), with capabilities matched against the OpenRouter catalog.
+//! then given the dialect's reasoning fields; input images, PDFs and audio come out of it as content parts. The model
+//! list is the provider's own `/models` (cached for a few minutes), with capabilities matched against the OpenRouter
+//! catalog.
 
 use crate::catalog::{Catalog, CatalogModel};
 use crate::compat::{ChatCompletionsMapper, build_request_body};
@@ -497,6 +498,49 @@ mod tests {
         assert!(b.get("max_tokens").is_none());
         let other = body(ReasoningDialect::None, &ReasoningCaps::none(), None, Some(500));
         assert_eq!(other["max_tokens"], 500);
+    }
+
+    // ── input media (docs/specs/capabilities.md §5) ──
+
+    fn png_in() -> mlc_llm::MediaInput { mlc_llm::MediaInput::new("image/png", "shot.png", vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 2, 0, 0, 0, 2]) }
+
+    fn pdf_in() -> mlc_llm::MediaInput { mlc_llm::MediaInput::new("application/pdf", "brief.pdf", b"%PDF-1.4\n1 0 obj\n".to_vec()) }
+
+    fn wav_in() -> mlc_llm::MediaInput { mlc_llm::MediaInput::new("audio/wav", "memo.wav", b"RIFF\x24\0\0\0WAVEfmt \x10\0\0\0".to_vec()) }
+
+    #[test]
+    fn a_row_sends_images_pdfs_and_audio_as_parts_beside_its_own_fields() {
+        let openai = row("openai", "https://api.openai.com/v1", ReasoningDialect::OpenAiEffort, AuthStyle::Bearer);
+        let mut r = chat_req("gpt-x", Some("high"));
+        r.turns = vec![Turn::user_with_media("What do these say?", vec![png_in(), pdf_in(), wav_in()])];
+        r.max_output_tokens = Some(900);
+        let b = build_body(openai, openai.direct.as_ref().unwrap(), &r, &caps(&["low", "high"], false, false));
+        let content = &b["messages"][1]["content"];
+        let kinds: Vec<&str> = content.as_array().unwrap().iter().map(|p| p["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["text", "image_url", "file", "input_audio"]);
+        assert_eq!(content[2]["file"]["filename"], "brief.pdf");
+        assert_eq!(content[3]["input_audio"]["format"], "wav");
+        // The row's own fields are untouched by the media.
+        assert_eq!((b["reasoning_effort"].clone(), b["max_completion_tokens"].clone()), (json!("high"), json!(900)));
+        assert!(b.get("plugins").is_none(), "the file-parser plugin is OpenRouter's, never a direct provider's");
+        // The same request without media is the plain body it always was.
+        let mut plain = r.clone();
+        plain.turns = vec![Turn::user("What do these say?")];
+        let p = build_body(openai, openai.direct.as_ref().unwrap(), &plain, &caps(&["low", "high"], false, false));
+        assert_eq!(p["messages"][1]["content"], "What do these say?");
+    }
+
+    #[tokio::test]
+    async fn media_reach_the_provider_in_the_request_body() {
+        let (url, seen) = serve(|_| (200, "text/event-stream", SSE.to_string(), String::new())).await;
+        let chat = HostedChat::new(row("acme", &url, ReasoningDialect::None, AuthStyle::Bearer), auth_with_key("acme", "sk-live-secret-6"));
+        let mut r = chat_req("m", None);
+        r.turns = vec![Turn::user_with_media("look", vec![png_in()])];
+        let evs: Vec<ChatEvent> = chat.stream(r).await.unwrap().map(|e| e.unwrap()).collect().await;
+        assert!(matches!(evs.last(), Some(ChatEvent::Done { .. })));
+        let sent: Value = serde_json::from_str(&seen.lock().unwrap()[0].body).unwrap();
+        assert_eq!(sent["messages"][1]["content"][0], json!({"type": "text", "text": "look"}));
+        assert!(sent["messages"][1]["content"][1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,iVBORw0KGgo"));
     }
 
     #[test]

@@ -1,15 +1,21 @@
 //! `OpenAiCompatChat`: generic `/chat/completions` streaming (xAI, custom endpoints).
+//!
+//! The body builder is shared by OpenRouter and the hosted `open_ai_chat` rows. Input media (images, PDFs, audio;
+//! docs/specs/capabilities.md §5) go out as content parts of the user message; a request without media is the plain
+//! string body it always was.
 
 use crate::errors;
-use crate::media_out::MediaCollector;
+use crate::media_out::{MediaCollector, sniff_image};
 use crate::models;
 use crate::sse::{EventMapper, STREAM_IDLE_TIMEOUT, SseEvent, event_stream};
 use futures::stream::BoxStream;
 use mlc_auth::{AuthManager, Credential, consts};
-use mlc_llm::{ChatBackend, ChatEvent, ChatRequest, Content, LlmError, LlmResult, Role, StopReason, Usage};
+use mlc_llm::{ChatBackend, ChatEvent, ChatRequest, Content, LlmError, LlmResult, MediaInput, Role, StopReason, Turn, Usage};
+use mlc_protocol::attachment::human_size;
+use mlc_protocol::media::{InputKind, MAX_INPUT_IMAGE_BYTES, MAX_INPUT_MEDIA_BYTES_PER_REQUEST, MAX_INPUT_MEDIA_PER_REQUEST, input_kind, sniff_media};
 use mlc_protocol::{ModelInfo, ProviderId, ReasoningCaps};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 #[derive(Clone)]
@@ -167,11 +173,12 @@ pub fn build_request_body(req: &ChatRequest, send_reasoning_effort: bool) -> Val
 
 /// Like [`build_request_body`] with the `reasoning_effort` value already decided (see [`level_to_send`]).
 pub fn build_request_body_with_effort(req: &ChatRequest, effort: Option<&str>) -> Value {
+    let plan = plan_media(&req.turns, chat_wire);
     let mut messages: Vec<Value> = Vec::new();
     if !req.system.is_empty() {
         messages.push(json!({"role":"system","content": req.system}));
     }
-    for turn in &req.turns {
+    for (ti, turn) in req.turns.iter().enumerate() {
         match turn.role {
             Role::User => {
                 // Tool results must directly follow the assistant message with the calls.
@@ -180,9 +187,16 @@ pub fn build_request_body_with_effort(req: &ChatRequest, effort: Option<&str>) -
                         messages.push(json!({"role":"tool","tool_call_id": call_id,"content": output}));
                     }
                 }
-                let text: Vec<&str> = turn.content.iter().filter_map(|c| if let Content::Text { text } = c { Some(text.as_str()) } else { None }).collect();
-                if !text.is_empty() {
-                    messages.push(json!({"role":"user","content": text.join("\n\n")}));
+                if turn.content.iter().any(|c| matches!(c, Content::Media(_))) {
+                    // Tool messages take only strings: a file a tool returned rides in this user message.
+                    if let Some(content) = media_content(ti, turn, &plan) {
+                        messages.push(json!({"role":"user","content": content}));
+                    }
+                } else {
+                    let text: Vec<&str> = turn.content.iter().filter_map(|c| if let Content::Text { text } = c { Some(text.as_str()) } else { None }).collect();
+                    if !text.is_empty() {
+                        messages.push(json!({"role":"user","content": text.join("\n\n")}));
+                    }
                 }
             }
             Role::Assistant => {
@@ -237,6 +251,222 @@ pub fn build_request_body_with_effort(req: &ChatRequest, effort: Option<&str>) -
         body["reasoning_effort"] = json!(e);
     }
     body
+}
+
+// ───────────────────────── input media (docs/specs/capabilities.md §5) ─────────────────────────
+
+/// What happens to each media item of a request: sent (`Ok`, with what the encoder needs to send it) or replaced by
+/// a note (`Err`, the reason, for [`media_note`]). Covers every `Content::Media` of a user turn.
+#[derive(Debug)]
+pub struct MediaPlan<T> {
+    items: HashMap<(usize, usize), Result<T, String>>,
+}
+
+impl<T> MediaPlan<T> {
+    /// The plan for content item `content` of turn `turn`; `None` when that is not media in a user turn.
+    pub fn get(&self, turn: usize, content: usize) -> Option<&Result<T, String>> { self.items.get(&(turn, content)) }
+
+    /// How many items are sent.
+    pub fn sent(&self) -> usize { self.items.values().filter(|r| r.is_ok()).count() }
+
+    /// How many items become notes.
+    pub fn noted(&self) -> usize { self.items.len() - self.sent() }
+}
+
+/// Plans the media of a request within [`MAX_INPUT_MEDIA_PER_REQUEST`], [`MAX_INPUT_MEDIA_BYTES_PER_REQUEST`] and,
+/// for images, [`MAX_INPUT_IMAGE_BYTES`]. `wire` says how the encoder sends one item, or why it cannot (that item
+/// costs nothing). The newest turn is served first (the latest attachment or screenshot is the one that matters),
+/// the items of one turn in order. What does not fit becomes a note: the request itself always goes out.
+pub fn plan_media<T>(turns: &[Turn], wire: impl Fn(&MediaInput) -> Result<T, String>) -> MediaPlan<T> {
+    let mut items = HashMap::new();
+    let (mut count, mut bytes) = (0usize, 0usize);
+    let request_cap = human_size(MAX_INPUT_MEDIA_BYTES_PER_REQUEST as u64);
+    for (ti, turn) in turns.iter().enumerate().rev() {
+        if turn.role != Role::User {
+            continue;
+        }
+        for (ci, c) in turn.content.iter().enumerate() {
+            let Content::Media(m) = c else { continue };
+            let len = m.data.len();
+            let size = human_size(len as u64);
+            let planned = wire(m).and_then(|w| {
+                // Rounded sizes can look equal to the limit: these two say "larger" instead.
+                if len > MAX_INPUT_IMAGE_BYTES && is_image(m) {
+                    Err(format!("an image can be at most {} and this one is larger", human_size(MAX_INPUT_IMAGE_BYTES as u64)))
+                } else if len > MAX_INPUT_MEDIA_BYTES_PER_REQUEST {
+                    Err(format!("one request carries at most {request_cap} of files and this one is larger"))
+                } else if count >= MAX_INPUT_MEDIA_PER_REQUEST {
+                    Err(format!("this request already carries {MAX_INPUT_MEDIA_PER_REQUEST} files; open it again in a later step if you need it"))
+                } else if bytes + len > MAX_INPUT_MEDIA_BYTES_PER_REQUEST {
+                    Err(format!("it is {size} and this request already carries {} of the {request_cap} it can; open it again in a later step if you need it", human_size(bytes as u64)))
+                } else {
+                    count += 1;
+                    bytes += len;
+                    Ok(w)
+                }
+            });
+            items.insert((ti, ci), planned);
+        }
+    }
+    MediaPlan { items }
+}
+
+/// The text that stands in for a media item that is not sent. `call_id`: the tool call that returned it.
+pub fn media_note(name: &str, why: &str, call_id: Option<&str>) -> String {
+    let name = shown_name(name, "file");
+    match call_id {
+        Some(id) => format!("(file returned by tool call {id}: {name}, not sent: {why})"),
+        None => format!("({name} not sent: {why})"),
+    }
+}
+
+/// The line that introduces a file a tool call returned, right before the file itself.
+fn returned_by(call_id: &str, name: &str) -> String { format!("(file returned by tool call {call_id}: {})", shown_name(name, "file")) }
+
+/// A file name as a note shows it: one line, at most 120 characters, never empty.
+fn shown_name(name: &str, fallback: &str) -> String {
+    let one: String = name.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).take(120).collect();
+    if one.is_empty() { fallback.to_string() } else { one }
+}
+
+fn is_image(m: &MediaInput) -> bool { sniff_image(head(m)).is_some() || input_kind(&m.mime, &m.name) == InputKind::Image }
+
+/// The first KiB of a media item: enough for every signature checked here.
+fn head(m: &MediaInput) -> &[u8] {
+    let b = m.data.as_bytes();
+    &b[..b.len().min(1024)]
+}
+
+/// How a media item goes into a Chat Completions message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChatWire {
+    /// An `image_url` part with a data URL of this type.
+    Image(&'static str),
+    /// A `file` part with a PDF data URL.
+    Pdf,
+    /// An `input_audio` part in this format (`wav` or `mp3`).
+    Audio(&'static str),
+}
+
+/// What a media item is on the Chat Completions wire, or why it cannot go (the reason a note gives). The bytes decide
+/// when their signature is unambiguous (so a data URL never claims a type its bytes are not), the declared type
+/// otherwise. Providers take PNG, JPEG, WebP and GIF images, PDFs, and WAV or MP3 audio; anything else would fail
+/// the whole request.
+pub fn chat_wire(m: &MediaInput) -> Result<ChatWire, String> {
+    if m.data.is_empty() {
+        return Err("the file is empty".into());
+    }
+    let head = head(m);
+    if let Some(mime) = sniff_image(head) {
+        return match mime {
+            "image/png" | "image/jpeg" | "image/webp" | "image/gif" => Ok(ChatWire::Image(mime)),
+            other => Err(format!("{} images cannot be sent; PNG, JPEG, WebP and GIF can", format_label(other))),
+        };
+    }
+    // A PDF's header may sit anywhere in its first KiB.
+    if head.windows(5).any(|w| w == b"%PDF-") {
+        return Ok(ChatWire::Pdf);
+    }
+    if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WAVE") {
+        return Ok(ChatWire::Audio("wav"));
+    }
+    if head.starts_with(b"ID3") {
+        return Ok(ChatWire::Audio("mp3"));
+    }
+    match input_kind(&m.mime, &m.name) {
+        InputKind::Image => Err("it is not a PNG, JPEG, WebP or GIF image".into()),
+        InputKind::Pdf => Err("it is not a valid PDF".into()),
+        InputKind::Audio => match sniff_media(head) {
+            // An MP3 without a tag starts with a frame; one with junk before its first frame still plays.
+            Some("audio/mpeg") => Ok(ChatWire::Audio("mp3")),
+            None if declared_mp3(m) => Ok(ChatWire::Audio("mp3")),
+            Some(a) if a.starts_with("audio/") => Err(format!("{} audio cannot be sent; WAV and MP3 can", format_label(a))),
+            _ => Err("its audio format is unknown; WAV and MP3 can be sent".into()),
+        },
+        InputKind::Office | InputKind::Text | InputKind::Other => Err("only images, PDFs and audio can be sent to the model as files".into()),
+    }
+}
+
+fn declared_mp3(m: &MediaInput) -> bool {
+    let mime = m.mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    matches!(mime.as_str(), "audio/mpeg" | "audio/mp3" | "audio/mpeg3" | "audio/x-mpeg-3") || m.name.to_ascii_lowercase().ends_with(".mp3")
+}
+
+/// `image/heic` → `HEIC`, `audio/mp4` → `M4A`.
+fn format_label(mime: &str) -> String {
+    match mime {
+        "audio/mp4" => "M4A".into(),
+        _ => mime.rsplit('/').next().unwrap_or(mime).trim_start_matches("x-").to_ascii_uppercase(),
+    }
+}
+
+/// The content part of a media item.
+fn media_part(m: &MediaInput, wire: ChatWire) -> Value {
+    match wire {
+        ChatWire::Image(mime) => json!({"type": "image_url", "image_url": {"url": m.data.data_url(mime)}}),
+        ChatWire::Pdf => json!({"type": "file", "file": {"filename": pdf_filename(&m.name), "file_data": m.data.data_url("application/pdf")}}),
+        ChatWire::Audio(format) => json!({"type": "input_audio", "input_audio": {"data": m.data.base64(), "format": format}}),
+    }
+}
+
+/// The name a `file` part carries: the base name, ending in `.pdf` (APIs tell the type by it).
+fn pdf_filename(name: &str) -> String {
+    let base = shown_name(name.rsplit(['/', '\\']).next().unwrap_or(name), "document");
+    if base.to_ascii_lowercase().ends_with(".pdf") { base } else { format!("{base}.pdf") }
+}
+
+/// Text joined the way plain user messages join it.
+fn add_text(buf: &mut String, t: &str) {
+    if t.is_empty() {
+        return;
+    }
+    if !buf.is_empty() {
+        buf.push_str("\n\n");
+    }
+    buf.push_str(t);
+}
+
+fn flush_text(parts: &mut Vec<Value>, buf: &mut String) {
+    if !buf.is_empty() {
+        parts.push(json!({"type": "text", "text": std::mem::take(buf)}));
+    }
+}
+
+/// The content of the user message of turn `ti`, which has media: text and media parts in turn order, a file that
+/// follows a tool result introduced by the call that returned it. A plain string when no media part is left (every
+/// item became a note), so a text-only provider never sees an array; `None` when there is nothing to say.
+fn media_content(ti: usize, turn: &Turn, plan: &MediaPlan<ChatWire>) -> Option<Value> {
+    let mut parts: Vec<Value> = Vec::new();
+    let mut text = String::new();
+    let mut from_call: Option<&str> = None;
+    for (ci, c) in turn.content.iter().enumerate() {
+        match c {
+            Content::ToolResult { call_id, .. } => from_call = Some(call_id.as_str()),
+            Content::Text { text: t } => {
+                from_call = None;
+                add_text(&mut text, t);
+            }
+            Content::Media(m) => match plan.get(ti, ci) {
+                Some(Ok(wire)) => {
+                    if let Some(id) = from_call {
+                        add_text(&mut text, &returned_by(id, &m.name));
+                    }
+                    flush_text(&mut parts, &mut text);
+                    parts.push(media_part(m, *wire));
+                }
+                other => {
+                    let why = other.and_then(|r| r.as_ref().err()).map_or("it could not be prepared", String::as_str);
+                    add_text(&mut text, &media_note(&m.name, why, from_call));
+                }
+            },
+            Content::Reasoning { .. } | Content::ToolCall { .. } => {}
+        }
+    }
+    if parts.is_empty() {
+        return (!text.is_empty()).then(|| json!(text));
+    }
+    flush_text(&mut parts, &mut text);
+    Some(json!(parts))
 }
 
 #[derive(Default, Debug)]
@@ -556,5 +786,397 @@ mod tests {
         let r = req("whatever", Some("medium"));
         assert!(build_request_body(&r, false).get("reasoning_effort").is_none());
         assert_eq!(build_request_body(&r, true)["reasoning_effort"], "medium");
+    }
+
+    // ───────────── input media (docs/specs/capabilities.md §5) ─────────────
+
+    /// The builder as it was before input media (commit 44ca377), word for word: a request without media must still
+    /// produce exactly this.
+    fn legacy_body(req: &ChatRequest, effort: Option<&str>) -> Value {
+        let mut messages: Vec<Value> = Vec::new();
+        if !req.system.is_empty() {
+            messages.push(json!({"role":"system","content": req.system}));
+        }
+        for turn in &req.turns {
+            match turn.role {
+                Role::User => {
+                    for c in &turn.content {
+                        if let Content::ToolResult { call_id, output, .. } = c {
+                            messages.push(json!({"role":"tool","tool_call_id": call_id,"content": output}));
+                        }
+                    }
+                    let text: Vec<&str> = turn.content.iter().filter_map(|c| if let Content::Text { text } = c { Some(text.as_str()) } else { None }).collect();
+                    if !text.is_empty() {
+                        messages.push(json!({"role":"user","content": text.join("\n\n")}));
+                    }
+                }
+                Role::Assistant => {
+                    let text: String = turn.content.iter().filter_map(|c| if let Content::Text { text } = c { Some(text.as_str()) } else { None }).collect();
+                    let calls: Vec<Value> = turn
+                        .content
+                        .iter()
+                        .filter_map(|c| match c {
+                            Content::ToolCall { call_id, name, arguments } => {
+                                Some(json!({"id": call_id,"type":"function","function":{"name": name,"arguments": arguments}}))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if text.is_empty() && calls.is_empty() {
+                    } else {
+                        let mut m = json!({"role":"assistant","content": if text.is_empty() { Value::Null } else { json!(text) }});
+                        if !calls.is_empty() {
+                            m["tool_calls"] = json!(calls);
+                        }
+                        messages.push(m);
+                    }
+                    for c in &turn.content {
+                        if let Content::ToolResult { call_id, output, .. } = c {
+                            messages.push(json!({"role":"tool","tool_call_id": call_id,"content": output}));
+                        }
+                    }
+                }
+            }
+        }
+        let mut body = json!({
+            "model": req.model,
+            "messages": messages,
+            "stream": true,
+            "stream_options": {"include_usage": true},
+        });
+        if !req.tools.is_empty() {
+            body["tools"] = json!(
+                req.tools
+                    .iter()
+                    .map(|t| json!({"type":"function","function":{"name": t.name,"description": t.description,"parameters": t.input_schema}}))
+                    .collect::<Vec<_>>()
+            );
+            body["tool_choice"] = json!("auto");
+        }
+        if let Some(n) = req.max_output_tokens {
+            body["max_tokens"] = json!(n);
+        }
+        if let Some(e) = effort {
+            body["reasoning_effort"] = json!(e);
+        }
+        body
+    }
+
+    fn b64(b: &[u8]) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(b)
+    }
+
+    /// A 1×1 PNG header (signature and IHDR), `tag` making each one distinct.
+    fn png_bytes(tag: u8) -> Vec<u8> { vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, tag] }
+
+    fn png(name: &str) -> MediaInput { MediaInput::new("image/png", name, png_bytes(0)) }
+
+    fn pdf(name: &str, len: usize) -> MediaInput {
+        let mut b = b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n".to_vec();
+        b.resize(len.max(b.len()), b' ');
+        MediaInput::new("application/pdf", name, b)
+    }
+
+    fn wav() -> MediaInput {
+        let mut b = b"RIFF\x24\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\0\x7d\0\0\x02\0\x10\0data\0\0\0\0".to_vec();
+        b.extend_from_slice(&[0, 0, 1, 0]);
+        MediaInput::new("audio/wav", "note.wav", b)
+    }
+
+    fn media_req(turns: Vec<Turn>) -> ChatRequest { ChatRequest { turns, system: "sys".into(), ..req("m", None) } }
+
+    fn last_user(body: &Value) -> Value { body["messages"].as_array().and_then(|m| m.iter().rev().find(|m| m["role"] == "user")).cloned().unwrap_or(Value::Null) }
+
+    fn tool_def() -> mlc_protocol::ToolDef { mlc_protocol::ToolDef { name: "read_file".into(), description: "Read a file".into(), input_schema: json!({"type": "object"}) } }
+
+    #[test]
+    fn a_request_without_media_is_byte_identical_to_before() {
+        let calls = Turn {
+            role: Role::Assistant,
+            content: vec![
+                Content::Reasoning { text: "hm".into(), encrypted: Some("E".into()), id: Some("r1".into()) },
+                Content::Text { text: "Looking.".into() },
+                Content::ToolCall { call_id: "c1".into(), name: "read_file".into(), arguments: "{\"path\":\"a\"}".into() },
+                Content::ToolCall { call_id: "c2".into(), name: "ls".into(), arguments: "{}".into() },
+            ],
+        };
+        let results = Turn {
+            role: Role::User,
+            content: vec![
+                Content::ToolResult { call_id: "c1".into(), output: "fn main(){}".into(), is_error: false },
+                Content::ToolResult { call_id: "c2".into(), output: "boom".into(), is_error: true },
+            ],
+        };
+        let reasoning_only = Turn { role: Role::Assistant, content: vec![Content::Reasoning { text: "x".into(), encrypted: None, id: None }] };
+        let results_in_assistant = Turn {
+            role: Role::Assistant,
+            content: vec![
+                Content::ToolCall { call_id: "c3".into(), name: "ls".into(), arguments: "".into() },
+                Content::ToolResult { call_id: "c3".into(), output: "ok".into(), is_error: false },
+            ],
+        };
+        let several_texts = Turn { role: Role::User, content: vec![Content::Text { text: "a".into() }, Content::Text { text: "".into() }, Content::Text { text: "b".into() }] };
+        let empty_user = Turn { role: Role::User, content: vec![] };
+        let conversations = vec![
+            vec![Turn::user("hi")],
+            vec![Turn::user("")],
+            vec![Turn::user("fix it"), calls.clone(), results.clone(), Turn::assistant("Done."), Turn::user("thanks")],
+            vec![Turn::user("x"), reasoning_only, results_in_assistant, several_texts, empty_user, Turn::assistant("")],
+            vec![],
+        ];
+        for (i, turns) in conversations.into_iter().enumerate() {
+            for system in ["", "You are Malachite."] {
+                for effort in [None, Some("high")] {
+                    let mut r = ChatRequest { turns: turns.clone(), system: system.into(), ..req("model-x", effort) };
+                    for (tools, max) in [(vec![], None), (vec![tool_def()], Some(4096))] {
+                        r.tools = tools;
+                        r.max_output_tokens = max;
+                        let now = serde_json::to_string(&build_request_body_with_effort(&r, effort)).unwrap();
+                        let before = serde_json::to_string(&legacy_body(&r, effort)).unwrap();
+                        assert_eq!(now, before, "conversation {i}, system {system:?}, effort {effort:?}");
+                        assert!(!now.contains("\"image_url\"") && !now.contains("\"type\":\"text\""), "never an array: {now}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_image_is_a_text_part_then_an_image_url_part() {
+        let bytes = png_bytes(0);
+        let body = build_request_body(&media_req(vec![Turn::user_with_media("What is on it?", vec![png("shot.png")])]), false);
+        assert_eq!(
+            body["messages"],
+            json!([
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "What is on it?"},
+                    {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", b64(&bytes))}},
+                ]},
+            ])
+        );
+    }
+
+    #[test]
+    fn a_pdf_is_a_file_part_named_like_a_pdf() {
+        let doc = pdf("specs/Plan.PDF", 64);
+        let url = format!("data:application/pdf;base64,{}", b64(doc.data.as_bytes()));
+        let body = build_request_body(&media_req(vec![Turn::user_with_media("Summarize", vec![doc])]), false);
+        assert_eq!(
+            last_user(&body)["content"],
+            json!([{"type": "text", "text": "Summarize"}, {"type": "file", "file": {"filename": "Plan.PDF", "file_data": url}}])
+        );
+        // A name without the extension gets one; no name at all still names a PDF.
+        for (name, want) in [("quarterly report", "quarterly report.pdf"), ("", "document.pdf"), ("a\nb.pdf", "a b.pdf")] {
+            let body = build_request_body(&media_req(vec![Turn::user_with_media("x", vec![pdf(name, 32)])]), false);
+            assert_eq!(last_user(&body)["content"][1]["file"]["filename"], want, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn audio_is_input_audio_in_wav_or_mp3() {
+        let w = wav();
+        let tagged = MediaInput::new("audio/mpeg", "talk.mp3", b"ID3\x04\0\0\0\0\0\0\xFF\xFB\x90\x00".to_vec());
+        // An untagged MP3 starts with a frame header; one the sniffer cannot place is taken at its word.
+        let framed = MediaInput::new("audio/mpeg", "raw.mp3", vec![0xFF, 0xFB, 0x90, 0x64, 0, 0, 0, 0]);
+        let junk_first = MediaInput::new("audio/mpeg", "odd.mp3", vec![0, 0, 0xFF, 0xFB, 0x90]);
+        let body = build_request_body(&media_req(vec![Turn::user_with_media("Transcribe", vec![w.clone(), tagged.clone(), framed.clone(), junk_first.clone()])]), false);
+        assert_eq!(
+            last_user(&body)["content"],
+            json!([
+                {"type": "text", "text": "Transcribe"},
+                {"type": "input_audio", "input_audio": {"data": b64(w.data.as_bytes()), "format": "wav"}},
+                {"type": "input_audio", "input_audio": {"data": b64(tagged.data.as_bytes()), "format": "mp3"}},
+                {"type": "input_audio", "input_audio": {"data": b64(framed.data.as_bytes()), "format": "mp3"}},
+                {"type": "input_audio", "input_audio": {"data": b64(junk_first.data.as_bytes()), "format": "mp3"}},
+            ])
+        );
+    }
+
+    #[test]
+    fn the_data_url_names_the_type_the_bytes_are() {
+        let jpeg = MediaInput::new("image/png", "photo.png", vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10, b'J', b'F', b'I', b'F']);
+        let body = build_request_body(&media_req(vec![Turn::user_with_media("", vec![jpeg])]), false);
+        let content = &last_user(&body)["content"];
+        assert_eq!(content.as_array().map(Vec::len), Some(1), "an empty text sends no empty text part: {content}");
+        assert!(content[0]["image_url"]["url"].as_str().unwrap().starts_with("data:image/jpeg;base64,/9j/"), "{content}");
+        // Bytes that are plainly a PDF go as one whatever the declared type.
+        let mislabeled = MediaInput { mime: "application/octet-stream".into(), ..pdf("blob", 40) };
+        assert_eq!(chat_wire(&mislabeled), Ok(ChatWire::Pdf));
+    }
+
+    #[test]
+    fn files_a_tool_returned_follow_the_tool_messages() {
+        let calls = Turn {
+            role: Role::Assistant,
+            content: vec![
+                Content::ToolCall { call_id: "c1".into(), name: "read_file".into(), arguments: "{\"path\":\"shot.png\"}".into() },
+                Content::ToolCall { call_id: "c2".into(), name: "read_file".into(), arguments: "{\"path\":\"spec.pdf\"}".into() },
+                Content::ToolCall { call_id: "c3".into(), name: "ls".into(), arguments: "{}".into() },
+            ],
+        };
+        let doc = pdf("spec.pdf", 40);
+        let results = Turn {
+            role: Role::User,
+            content: vec![
+                Content::ToolResult { call_id: "c1".into(), output: "(image shown below)".into(), is_error: false },
+                Content::Media(png("shot.png")),
+                Content::ToolResult { call_id: "c2".into(), output: "(PDF shown below)".into(), is_error: false },
+                Content::Media(doc.clone()),
+                Content::ToolResult { call_id: "c3".into(), output: "a b".into(), is_error: false },
+            ],
+        };
+        let body = build_request_body(&media_req(vec![Turn::user("look"), calls, results]), false);
+        let msgs = body["messages"].as_array().unwrap();
+        let roles: Vec<&str> = msgs.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, ["system", "user", "assistant", "tool", "tool", "tool", "user"]);
+        assert_eq!(msgs[3], json!({"role": "tool", "tool_call_id": "c1", "content": "(image shown below)"}), "tool messages stay strings");
+        assert_eq!(
+            msgs[6]["content"],
+            json!([
+                {"type": "text", "text": "(file returned by tool call c1: shot.png)"},
+                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", b64(&png_bytes(0)))}},
+                {"type": "text", "text": "(file returned by tool call c2: spec.pdf)"},
+                {"type": "file", "file": {"filename": "spec.pdf", "file_data": format!("data:application/pdf;base64,{}", b64(doc.data.as_bytes()))}},
+            ])
+        );
+        // Text after the results is the user's own again: a file after it is not attributed to a call.
+        let mixed = Turn {
+            role: Role::User,
+            content: vec![
+                Content::ToolResult { call_id: "c1".into(), output: "ok".into(), is_error: false },
+                Content::Text { text: "And this one:".into() },
+                Content::Media(png("mine.png")),
+            ],
+        };
+        let content = last_user(&build_request_body(&media_req(vec![mixed]), false))["content"].clone();
+        assert_eq!(content[0], json!({"type": "text", "text": "And this one:"}));
+        assert_eq!(content[1]["type"], "image_url");
+        assert_eq!(content.as_array().map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn what_cannot_be_sent_is_a_note_and_a_message_of_notes_stays_a_string() {
+        let heic = MediaInput::new("image/heic", "IMG_1.heic", b"\0\0\0\x18ftypheic\0\0\0\0".to_vec());
+        let ogg = MediaInput::new("audio/ogg", "memo.ogg", b"OggS\0\x02\0\0".to_vec());
+        let m4a = MediaInput::new("audio/mp4", "memo.m4a", b"\0\0\0\x20ftypM4A \0\0\0\0".to_vec());
+        let video = MediaInput::new("video/mp4", "clip.mp4", b"\0\0\0\x20ftypisom\0\0\0\0".to_vec());
+        let text = MediaInput::new("text/plain", "notes.txt", b"hello".to_vec());
+        let empty = MediaInput::new("image/png", "blank.png", Vec::<u8>::new());
+        let fake = MediaInput::new("image/png", "fake.png", b"\x89PNG not really".to_vec());
+        let not_pdf = MediaInput::new("application/pdf", "broken.pdf", b"<html>".to_vec());
+        let unknown_audio = MediaInput::new("audio/x-wav", "bad.wav", b"\0\0\0\0".to_vec());
+        let body = build_request_body(&media_req(vec![Turn::user_with_media("See these", vec![heic, ogg, m4a, video, text, empty, fake, not_pdf, unknown_audio])]), false);
+        let want = [
+            "See these",
+            "(IMG_1.heic not sent: HEIC images cannot be sent; PNG, JPEG, WebP and GIF can)",
+            "(memo.ogg not sent: OGG audio cannot be sent; WAV and MP3 can)",
+            "(memo.m4a not sent: M4A audio cannot be sent; WAV and MP3 can)",
+            "(clip.mp4 not sent: only images, PDFs and audio can be sent to the model as files)",
+            "(notes.txt not sent: only images, PDFs and audio can be sent to the model as files)",
+            "(blank.png not sent: the file is empty)",
+            "(fake.png not sent: it is not a PNG, JPEG, WebP or GIF image)",
+            "(broken.pdf not sent: it is not a valid PDF)",
+            "(bad.wav not sent: its audio format is unknown; WAV and MP3 can be sent)",
+        ]
+        .join("\n\n");
+        assert_eq!(last_user(&body)["content"], json!(want), "a plain string: nothing but text is left");
+        // A file a tool returned that cannot go says which call it came from.
+        let results = Turn {
+            role: Role::User,
+            content: vec![Content::ToolResult { call_id: "c9".into(), output: "here".into(), is_error: false }, Content::Media(MediaInput::new("audio/ogg", "a.ogg", b"OggS\0".to_vec()))],
+        };
+        let body = build_request_body(&media_req(vec![results]), false);
+        assert_eq!(body["messages"][1], json!({"role": "tool", "tool_call_id": "c9", "content": "here"}));
+        assert_eq!(body["messages"][2], json!({"role": "user", "content": "(file returned by tool call c9: a.ogg, not sent: OGG audio cannot be sent; WAV and MP3 can)"}));
+    }
+
+    #[test]
+    fn at_most_eight_files_go_and_the_newest_turn_comes_first() {
+        let shots = |prefix: &str, n: u8| (0..n).map(|i| MediaInput::new("image/png", format!("{prefix}{i}.png"), png_bytes(i))).collect::<Vec<_>>();
+        // One turn of ten: the first eight in order, then notes.
+        let body = build_request_body(&media_req(vec![Turn::user_with_media("ten", shots("s", 10))]), false);
+        let content = last_user(&body)["content"].as_array().cloned().unwrap();
+        assert_eq!(content.iter().filter(|p| p["type"] == "image_url").count(), 8);
+        assert_eq!(
+            content.last().unwrap()["text"],
+            "(s8.png not sent: this request already carries 8 files; open it again in a later step if you need it)\n\n(s9.png not sent: this request already carries 8 files; open it again in a later step if you need it)"
+        );
+        // Two turns of five: the later turn keeps all five, the earlier one its first three.
+        let turns = vec![Turn::user_with_media("old", shots("old", 5)), Turn::assistant("ok"), Turn::user_with_media("new", shots("new", 5))];
+        let r = media_req(turns);
+        let plan = plan_media(&r.turns, chat_wire);
+        assert_eq!((plan.sent(), plan.noted()), (8, 2));
+        let body = build_request_body(&r, false);
+        let count = |m: &Value| m["content"].as_array().map_or(0, |c| c.iter().filter(|p| p["type"] == "image_url").count());
+        assert_eq!((count(&body["messages"][1]), count(&body["messages"][3])), (3, 5));
+        assert!(body["messages"][1]["content"].as_array().unwrap().last().unwrap()["text"].as_str().unwrap().starts_with("(old3.png not sent"));
+    }
+
+    #[test]
+    fn the_byte_limits_leave_notes_and_smaller_files_still_fit() {
+        const MIB: usize = 1024 * 1024;
+        // 10 MiB + 3 MiB passes the 12 MiB of a request: the 3 MiB file is a note, the small image after it still goes.
+        let r = media_req(vec![Turn::user_with_media("docs", vec![pdf("big.pdf", 10 * MIB), pdf("mid.pdf", 3 * MIB), png("small.png")])]);
+        let content = last_user(&build_request_body(&r, false))["content"].clone();
+        let kinds: Vec<&str> = content.as_array().unwrap().iter().map(|p| p["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["text", "file", "text", "image_url"]);
+        assert_eq!(content[2]["text"], "(mid.pdf not sent: it is 3.0 MB and this request already carries 10 MB of the 12 MB it can; open it again in a later step if you need it)");
+        // One file over the request limit, one image over the image limit.
+        let huge = pdf("huge.pdf", 13 * MIB);
+        let mut big = png_bytes(1);
+        big.resize(MAX_INPUT_IMAGE_BYTES + 1, 0);
+        let r = media_req(vec![Turn::user_with_media("", vec![huge, MediaInput::new("image/png", "big.png", big)])]);
+        assert_eq!(
+            last_user(&build_request_body(&r, false))["content"],
+            "(huge.pdf not sent: one request carries at most 12 MB of files and this one is larger)\n\n(big.png not sent: an image can be at most 3.6 MB and this one is larger)"
+        );
+        // Exactly at the limits is fine.
+        let mut edge = png_bytes(2);
+        edge.resize(MAX_INPUT_IMAGE_BYTES, 0);
+        let r = media_req(vec![Turn::user_with_media("", vec![MediaInput::new("image/png", "edge.png", edge), pdf("rest.pdf", MAX_INPUT_MEDIA_BYTES_PER_REQUEST - MAX_INPUT_IMAGE_BYTES)])]);
+        assert_eq!(plan_media(&r.turns, chat_wire).sent(), 2);
+    }
+
+    #[test]
+    fn notes_cost_nothing_and_assistant_media_is_left_out() {
+        // Eight files that cannot go do not use up the eight a request carries.
+        let mut items: Vec<MediaInput> = (0..8).map(|i| MediaInput::new("audio/ogg", format!("m{i}.ogg"), b"OggS".to_vec())).collect();
+        items.push(png("real.png"));
+        let plan = plan_media(&[Turn::user_with_media("x", items)], chat_wire);
+        assert_eq!((plan.sent(), plan.noted()), (1, 8));
+        // Media is for user turns: an assistant turn that somehow has some is replayed as before.
+        let with = Turn { role: Role::Assistant, content: vec![Content::Text { text: "Here.".into() }, Content::Media(png("x.png"))] };
+        let r = media_req(vec![Turn::user("hi"), with]);
+        assert_eq!(build_request_body(&r, false), legacy_body(&r, None));
+        assert!(plan_media(&r.turns, chat_wire).get(1, 1).is_none());
+    }
+
+    #[test]
+    fn xai_and_custom_endpoints_send_the_same_parts() {
+        let r = ChatRequest { turns: vec![Turn::user_with_media("look", vec![png("a.png")])], ..req("grok-4.7", Some("high")) };
+        let xai = OpenAiCompatChat::xai(auth()).request_body(&r);
+        assert_eq!(xai["messages"][0]["content"][1]["type"], "image_url");
+        assert_eq!(xai["reasoning_effort"], "high", "the reasoning level is untouched");
+        let custom = OpenAiCompatChat::new(ProviderId::Custom("local".into()), "http://127.0.0.1:1/v1", auth()).request_body(&r);
+        assert_eq!(custom["messages"], xai["messages"]);
+    }
+
+    #[test]
+    fn hostile_names_and_bytes_never_panic() {
+        let names = ["", "\n\n", "../../etc/passwd", &"x".repeat(10_000), "名前.pdf", "a\u{0}b.png"];
+        let datas: [&[u8]; 8] = [b"", b"\x89", b"%PDF", b"%PDF-", b"RIFF", b"RIFF\0\0\0\0WAVE", b"ID3", &[0xFF; 3]];
+        for name in names {
+            for data in datas {
+                for mime in ["", "image/png", "application/pdf", "audio/mpeg", "audio/wav", "video/mp4", "x/y;z"] {
+                    let m = MediaInput::new(mime, name, data);
+                    let _ = chat_wire(&m);
+                    let body = build_request_body(&media_req(vec![Turn::user_with_media("t", vec![m])]), false);
+                    assert_eq!(body["messages"][1]["role"], "user");
+                }
+            }
+        }
+        assert_eq!(media_note(&"y".repeat(500), "why", None).chars().count(), 120 + "( not sent: why)".len());
     }
 }

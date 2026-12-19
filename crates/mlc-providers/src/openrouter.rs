@@ -10,6 +10,8 @@
 //! [`mlc_protocol::ReasoningCaps::resolve`] has already mapped the request onto that list. Streaming deltas carry
 //! the thinking in `delta.reasoning` and, as typed parts, in `delta.reasoning_details`. A mid-stream failure arrives
 //! as a top-level `error` object inside a `200` stream. Cache markers go on a text block of the system message.
+//! Input images, PDFs and audio are the Chat Completions parts of [`crate::compat`]; a request with a PDF names the
+//! `file-parser` plugin's `native` engine, so OpenRouter never falls back to its paid OCR.
 
 use crate::compat::{ChatCompletionsMapper, build_request_body};
 use crate::errors;
@@ -156,6 +158,12 @@ fn output_modalities(caps: &ModelCaps) -> Option<Vec<&'static str>> {
     (m.len() > 1).then_some(m)
 }
 
+/// Whether a message of the body carries a `file` part (a PDF; see [`crate::compat::chat_wire`]).
+fn has_file_part(body: &Value) -> bool {
+    let has = |m: &Value| m.get("content").and_then(Value::as_array).is_some_and(|parts| parts.iter().any(|p| p.get("type").and_then(Value::as_str) == Some("file")));
+    body.get("messages").and_then(Value::as_array).is_some_and(|ms| ms.iter().any(has))
+}
+
 /// The request body for `req` with the capabilities of the model from the catalog.
 pub fn build_body(req: &ChatRequest) -> Value { build_body_with(req, lookup_caps(&req.model).as_ref()) }
 
@@ -182,6 +190,11 @@ pub fn build_body_with(req: &ChatRequest, caps: Option<&ModelCaps>) -> Value {
         body["provider"] = p;
     }
     body["usage"] = json!({"include": true});
+    if has_file_part(&body) {
+        // Without an engine OpenRouter parses a PDF with its paid OCR (billed even with the user's own provider key)
+        // whenever it judges the model unable to read files; `native` hands the file to the model as input tokens.
+        body["plugins"] = json!([{"id": "file-parser", "pdf": {"engine": "native"}}]);
+    }
     if req.extras.cache
         && needs_cache_marker(&req.model)
         && !req.system.is_empty()
@@ -518,6 +531,54 @@ mod tests {
         no_system.system.clear();
         no_system.extras.cache = true;
         assert_eq!(build_body_with(&no_system, None)["messages"][0]["role"], "user", "nothing to mark and nothing broken");
+    }
+
+    // ───────────── media input (docs/specs/capabilities.md §5) ─────────────
+
+    fn png_in() -> mlc_llm::MediaInput { mlc_llm::MediaInput::new("image/png", "shot.png", vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 1, 0, 0, 0, 1]) }
+
+    fn pdf_in(len: usize) -> mlc_llm::MediaInput {
+        let mut b = b"%PDF-1.7\n".to_vec();
+        b.resize(len.max(b.len()), b' ');
+        mlc_llm::MediaInput::new("application/pdf", "spec.pdf", b)
+    }
+
+    fn with_media(media: Vec<mlc_llm::MediaInput>) -> ChatRequest { ChatRequest { turns: vec![Turn::user_with_media("look", media)], ..request("anthropic/claude-sonnet-4.5", None) } }
+
+    const NATIVE_PDF: &str = r#"[{"id":"file-parser","pdf":{"engine":"native"}}]"#;
+
+    #[test]
+    fn a_pdf_names_the_native_file_parser_and_nothing_else_does() {
+        let plugins = |r: &ChatRequest| build_body_with(r, None).get("plugins").cloned();
+        let native: Value = serde_json::from_str(NATIVE_PDF).unwrap();
+        assert_eq!(plugins(&with_media(vec![pdf_in(64)])), Some(native.clone()));
+        assert_eq!(plugins(&with_media(vec![png_in(), pdf_in(64)])), Some(native), "with an image beside it too");
+        assert_eq!(plugins(&with_media(vec![png_in()])), None, "an image alone needs no parser");
+        assert_eq!(plugins(&request("a/b", None)), None, "text only");
+        // A PDF that became a note (over the request limit) is not a file part: no plugin either.
+        let over = with_media(vec![pdf_in(mlc_protocol::media::MAX_INPUT_MEDIA_BYTES_PER_REQUEST + 1)]);
+        let body = build_body_with(&over, None);
+        assert!(body.get("plugins").is_none());
+        assert!(body["messages"][1]["content"].as_str().is_some_and(|t| t.contains("spec.pdf not sent")), "{}", body["messages"][1]);
+        // The rest of the body is what it was: the file part, the cache marker on the system message only.
+        let mut r = with_media(vec![pdf_in(64)]);
+        r.extras.cache = true;
+        let body = build_body_with(&r, None);
+        assert_eq!(body["messages"][0]["content"][0]["cache_control"], json!({"type": "ephemeral"}));
+        assert_eq!(body["messages"][1]["content"][1]["type"], "file");
+        assert_eq!(body["messages"][1]["content"][1]["file"]["filename"], "spec.pdf");
+    }
+
+    #[test]
+    fn a_text_only_body_is_the_compat_body_plus_what_it_always_had() {
+        let mut r = request("z-ai/glm-5", Some("high"));
+        r.extras.speed = Speed::Fast;
+        let body = build_body_with(&r, Some(&efforts(&["high", "low"], false)));
+        let mut want = build_request_body(&r, false);
+        want["reasoning"] = json!({"effort": "high"});
+        want["provider"] = json!({"sort": "throughput"});
+        want["usage"] = json!({"include": true});
+        assert_eq!(serde_json::to_string(&body).unwrap(), serde_json::to_string(&want).unwrap());
     }
 
     #[test]
@@ -868,6 +929,8 @@ data: [DONE]\n\n";
 
     fn manager(key: Option<&str>) -> AuthManager {
         let auth = AuthManager::with_options(vec![ProviderAuthConfig::api_key_only(ProviderId::OpenRouter, None)], Arc::new(MemoryTokenStore::new()), reqwest::Client::new(), 120_000);
+        // Only the key given here: an OpenRouter key in the environment of the machine running the tests is not one.
+        auth.set_process_env_keys(false);
         if let Some(k) = key {
             auth.set_api_key(&ProviderId::OpenRouter, k).expect("store key");
         }
@@ -916,6 +979,23 @@ data: [DONE]\n\n";
         assert_eq!(body["provider"], json!({"sort": "throughput"}));
         assert_eq!(body["usage"], json!({"include": true}));
         assert_eq!(body["stream"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn a_pdf_and_an_image_go_over_the_wire_as_parts_with_the_native_parser() {
+        let (url, seen) = serve(Arc::new(|_: &Seen| (200, "", "text/event-stream", OK_STREAM.to_string()))).await;
+        let chat = backend(&url, Some("sk-or-test-key"));
+        let r = with_media(vec![png_in(), pdf_in(2048)]);
+        let evs: Vec<ChatEvent> = chat.stream(r).await.expect("stream").map(|e| e.expect("event")).collect().await;
+        assert!(matches!(evs.last(), Some(ChatEvent::Done { .. })));
+        let seen = seen.lock().expect("lock");
+        let body: Value = serde_json::from_str(&seen[0].body).expect("json body");
+        assert_eq!(body["plugins"], serde_json::from_str::<Value>(NATIVE_PDF).unwrap());
+        let parts = body["messages"][1]["content"].as_array().expect("parts");
+        let kinds: Vec<&str> = parts.iter().map(|p| p["type"].as_str().unwrap_or("")).collect();
+        assert_eq!(kinds, ["text", "image_url", "file"]);
+        assert!(parts[1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/png;base64,iVBORw0KGgo"));
+        assert!(parts[2]["file"]["file_data"].as_str().unwrap().starts_with("data:application/pdf;base64,JVBERi0xLjcK"));
     }
 
     #[tokio::test]
