@@ -860,3 +860,16 @@ async fn skill_list_and_install_replies_keep_skill_text_inside_the_envelope() {
     let load = tool_load(&f.core, &f.ctx, "hostile").await.unwrap();
     assert_eq!(load.text.matches("</untrusted_skill_content>").count(), 1, "{}", load.text);
 }
+
+#[tokio::test]
+async fn a_read_only_agent_does_not_install_from_a_url_but_may_install_a_folder() {
+    let f = fx();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    *f.core.skills.runner.write() = Some(fake_git(seen.clone(), None));
+    let ro = AgentCtx { mode: PermissionMode::ReadOnly, ..f.ctx.clone() };
+    let r = tool_install(&f.core, &ro, "owner/skills-repo", None).await.unwrap();
+    assert_eq!(r.state, ReplyState::Error);
+    assert!(r.text.contains("read-only") && seen.lock().is_empty(), "{}", r.text);
+    let src = f.src("src/hello", &[("SKILL.md", GOOD)]);
+    assert_eq!(tool_install(&f.core, &ro, &src, None).await.unwrap().state, ReplyState::Done);
+}

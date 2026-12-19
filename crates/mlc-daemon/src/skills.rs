@@ -522,6 +522,13 @@ pub(crate) fn tool_list(core: &Core, ctx: &AgentCtx) -> RpcResult<ToolReply> {
 
 /// `skill_install`.
 pub(crate) async fn tool_install(core: &Arc<Core>, ctx: &AgentCtx, source: &str, subdir: Option<&str>) -> RpcResult<ToolReply> {
+    // A read-only agent does not reach for the network on its own (a `git clone` asks in read-only mode too).
+    if ctx.mode == PermissionMode::ReadOnly {
+        let exists = |p: &str| clean_rel_path(p).map(|c| !c.is_empty() && ctx.workdir.join(c).is_dir()).unwrap_or(false);
+        if matches!(SkillSource::parse(source, &exists), Ok(SkillSource::Git { .. })) {
+            return Ok(ToolReply::error("You are in read-only mode: installing from a URL needs the network. Ask the owner to change your mode, or install a folder of your workspace."));
+        }
+    }
     let out = match install::install(core, ctx.agent, source, subdir, "agent").await {
         Ok(o) => o,
         Err(e) => return Ok(ToolReply::error(e.message)),
