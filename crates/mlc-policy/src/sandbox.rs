@@ -336,6 +336,12 @@ fn is_safe_writable_root(p: &Path) -> bool {
 
 /// Build the Seatbelt profile for a request.
 pub fn profile(req: &ExecRequest) -> String {
+    profile_guarded(req, &[])
+}
+
+/// [`profile`] plus `read_only` paths: directories (all their spellings) that can be read but never written, even
+/// when a writable root (the workdir, a granted path) contains them. Used for a skill's pinned copy on the shelf.
+pub fn profile_guarded(req: &ExecRequest, read_only: &[PathBuf]) -> String {
     let mut writable: Vec<PathBuf> = Vec::new();
     let add = |p: &Path, out: &mut Vec<PathBuf>| {
         if !is_safe_writable_root(p) {
@@ -391,6 +397,18 @@ pub fn profile(req: &ExecRequest) -> String {
     // Git hooks of the workspace run later outside the sandbox (when the user commits).
     for w in both_forms(&req.workdir) {
         sb.push_str(&format!("(deny file-write* (subpath {}))\n", sbpl_str(&w.join(".git/hooks"))));
+    }
+    // Read-only guards (a skill's shelf): later rule, so it wins over every writable root above.
+    let mut guarded: Vec<PathBuf> = Vec::new();
+    for g in read_only {
+        add_forms(g, &mut guarded);
+    }
+    if !guarded.is_empty() {
+        sb.push_str("(deny file-write*\n");
+        for g in &guarded {
+            sb.push_str(&format!("  (subpath {})\n", sbpl_str(g)));
+        }
+        sb.push_str(")\n");
     }
     // Other terminals: no keystroke snooping or output injection.
     sb.push_str("(deny file-read* file-write* (regex #\"^/dev/(ttys|pty|tty[p-w])\"))\n");
@@ -549,6 +567,11 @@ fn kill_group(pgid: i32) {
 
 /// Run a command (sandboxed unless `req.sandboxed` is false).
 pub async fn exec(req: ExecRequest) -> Result<ExecOutput, ExecError> {
+    exec_guarded(req, &[]).await
+}
+
+/// [`exec`] with `read_only` directories the command can read but not write (see [`profile_guarded`]).
+pub async fn exec_guarded(req: ExecRequest, read_only: &[PathBuf]) -> Result<ExecOutput, ExecError> {
     let started = Instant::now();
     let cwd = if req.cwd.as_os_str().is_empty() { req.workdir.clone() } else { req.cwd.clone() };
     if !cwd.is_dir() {
@@ -563,7 +586,7 @@ pub async fn exec(req: ExecRequest) -> Result<ExecOutput, ExecError> {
         }
         prepare_state(&req);
         let mut c = Command::new(SANDBOX_EXEC);
-        c.arg("-p").arg(profile(&req)).arg("/bin/bash").arg("-lc").arg(&req.command);
+        c.arg("-p").arg(profile_guarded(&req, read_only)).arg("/bin/bash").arg("-lc").arg(&req.command);
         for (k, v) in tool_env(&req) {
             c.env(k, v);
         }

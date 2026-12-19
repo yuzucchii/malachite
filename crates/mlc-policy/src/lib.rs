@@ -23,7 +23,12 @@ mod pathutil;
 mod policy;
 pub mod rules;
 pub mod sandbox;
+mod shquote;
 mod signature;
+pub mod skill_scan;
+pub mod git_clone;
+pub mod skill_run;
+pub mod media;
 
 pub use classify::is_hard_locked;
 pub use mlc_protocol::{AgentId, CategoryId, PermissionMode, PermissionScope, PolicyDecision};
@@ -31,5 +36,7 @@ pub use parse::{parse, parse_full, Parsed, Redirect, RedirectKind, SimpleCommand
 pub use pathutil::{is_secret_path, normalize as normalize_path, secret_dirs};
 pub use policy::{Analysis, Approval, CommandCtx, Need, Policy, SIGNATURE_SEPARATOR};
 pub use rules::{Rule, RuleDecision, RuleSet, RulesError};
-pub use sandbox::{exec, ExecError, ExecOutput, ExecRequest};
+pub use sandbox::{exec, exec_guarded, ExecError, ExecOutput, ExecRequest};
+pub use shquote::{sh_join, sh_quote};
 pub use signature::signature;
+pub use skill_scan::scan_shell;
