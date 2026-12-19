@@ -62,13 +62,22 @@ the chat; the owner's answers come back as a structured tool result.
 * **Cost control (the owner's concern).** Tool schema kept to about 250 tokens; the worked example lives only in the
   High guide; nothing is injected for agents that do not have the tools. A test measures the added prompt tokens per
   preset and fails above the budget (High <= 400, Moderate <= 120, Basic = 0).
-* **Small models never see it.** The tools and every word about plan mode are absent from the tool list and prompt
-  for small models. They get the **meta-prompt path** instead: the harness itself (no model involved) shows a fixed
-  brief form before the task starts (Goal / Done when / Do not touch / Context), and the answers are turned into a
-  structured task text. Optionally the Chordinator (a capable model) drafts the brief from the owner's sentence and the
-  owner confirms it. Deterministic, cheap, works with any model.
-* **Gate.** `can_ask` per model: derived from the catalog intelligence score and size class, default off for small
-  models, with a per-agent override switch.
+* **In every preset, with the amount of hand-holding set by model strength (owner decision, 2026-12-18):** the weaker
+  the model, the MORE specific plan-then-approve is; the stronger the model, the LESS specific.
+  * **Guided (small models):** the harness does the asking, not the model: a fixed brief form shown before the task
+    (Goal / Done when / Do not touch / Context), prefilled options wherever possible, then the task text built from the
+    answers (the meta-prompt path). The model's plan is a fill-in template (a few short fixed fields per task), checked
+    by the harness; a malformed plan is sent back with the exact missing field. The model is never asked to design a
+    form itself.
+  * **Standard (mid models):** the model may call `ask_user` with at most 3 simple questions (choice / yes-no /
+    short text) and submits the plan in the template.
+  * **Open (strong models):** full forms (up to 6 questions, all types) and a free-form plan with phases; a short
+    "ask only what you really cannot decide" instruction; may skip questions when the task is clear.
+  * The tier comes from the catalog intelligence score and size class (`strength_tier`), shown in the agent's
+    settings and overridable per agent. This replaces the idea of gating by preset name (the preset names stay as
+    they are: Basic = strongest, Moderate = small/medium, High = harness work).
+
+---
 
 ## B. Browser control and a screenshot feedback loop
 
@@ -162,13 +171,24 @@ agents, about 1.6 M subagent tokens, 39 minutes. I cannot convert that into a pe
    merges, builds release, restarts the daemon, and pushes only when the owner says so.
 6. Hold when usage reaches 1%; resume after 2 pm.
 
-## Open questions for the owner
+## Decisions (owner, 2026-12-18)
 
-1. Round 1 mapped **Basic = strongest models, Moderate = small/medium, High = building the harness itself**. The owner
-   described Basic as the small-model preset. The plan gates by model strength (`can_ask`), not by preset name; confirm
-   that matches what was meant, or say if the presets should be renamed.
-2. Speech: is the macOS system voice an acceptable default, with paid models opt-in?
-3. Wait-for-reset: should agents resume by themselves at the reset time, or wait for a click?
-4. Voice calls: is a 1:1 push-to-talk call with one agent (stage 1) a good first milestone before several AIs and
-   native realtime? Are headphones acceptable for the first version?
-5. Browser engine: confirm the recommendation (installed Chrome over DevTools) unless Playwright itself is required.
+1. **Plan-then-approve goes into all presets**; specificity runs opposite to model strength (section P). Tiers:
+   Guided / Standard / Open.
+2. **Speech:** the macOS system voice is the default and paid voices are opt-in. Available voices depend on the macOS
+   version: the app lists what the machine really has at runtime (enhanced/premium voices may need a download from
+   System Settings) and offers a paid model when no good system voice exists.
+3. **Wait-for-reset:** agents resume by themselves at the reset time. No click needed (a visible "resumes at 2:00 pm"
+   state, with a Resume now and a Cancel).
+4. **Voice calls:** push-to-talk is only the bare minimum and a stepping stone, not the goal. The goal is a natural,
+   hands-free conversation with interruption (barge-in). Build order stays staged, but hands-free + barge-in (stage 2)
+   is the milestone that counts and follows immediately after stage 1.
+5. **Browser:** the owner has Brave, not Chrome. Settings gets a browser picker that lists the Chromium-family
+   browsers found on the machine (Brave, Chrome, Edge, Arc, Chromium) and drives the chosen one over the DevTools
+   protocol with a temporary profile (never the owner's profile). Brave's ad/tracker blocking (Shields) is switched off
+   in that temporary profile so pages render the way a normal user sees them, unless the owner asks otherwise.
+   Playwright is **not required**; it is an optional engine the owner can select in the same setting.
+
+## Still open
+* Nothing blocking. Confirm tomorrow, before building P, the exact Guided brief questions (the four fields above are a
+  proposal).
