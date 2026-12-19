@@ -397,7 +397,7 @@ async fn unknown_requests_get_an_error_not_a_disconnect() {
             }
         }
     };
-    let hello = json!({"id": 1, "request": Request::Hello { protocol_version: PROTOCOL_VERSION, client: "t".into() }});
+    let hello = json!({"id": 1, "request": Request::Hello { protocol_version: PROTOCOL_VERSION, client: "t".into(), build: None }});
     assert!(matches!(call(&mut s, hello).await, ServerFrame::Response { id: 1, result: Ok(_) }));
     let unknown = json!({"id": 2, "request": {"FromTheFuture": {"x": 1}}});
     match call(&mut s, unknown).await {

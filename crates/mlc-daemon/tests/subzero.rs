@@ -102,7 +102,7 @@ async fn serve(stream: tokio::net::UnixStream, reqs: Arc<Mutex<Vec<SzRequest>>>,
     while let Ok(Some(frame)) = wire::read_frame::<_, SzClientFrame>(&mut rd).await {
         reqs.lock().push(frame.request.clone());
         let result = match frame.request {
-            SzRequest::Hello { .. } => Ok(SzResponse::Hello { protocol_version: SUBZERO_PROTOCOL_VERSION, version: "fake".into() }),
+            SzRequest::Hello { .. } => Ok(SzResponse::Hello { protocol_version: SUBZERO_PROTOCOL_VERSION, version: "fake".into(), build: None }),
             SzRequest::Subscribe => {
                 let mut rx = evs.subscribe();
                 let out = out_tx.clone();

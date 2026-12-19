@@ -129,6 +129,8 @@ struct Db {
     merges: HashMap<CategoryId, Vec<merges::MockMerge>>,
     /// Agentic UI: activity for the online cap, attachments (C4).
     agentic: agentic::MockAgentic,
+    /// The update service and the releases (`mock/updates.rs`).
+    updates: updates::MockUpdates,
 }
 
 /// Fake sub-zero state.
@@ -249,16 +251,36 @@ impl DataSource for MockSource {
     fn connection_state(&self) -> ConnectionState { ConnectionState::Connected }
 
     fn name(&self) -> &'static str { "mock" }
+
+    /// The mock is a complete daemon: it advertises every capability.
+    fn daemon_build(&self) -> Option<BuildInfo> { Some(self.inner.build()) }
 }
 
 impl MockInner {
     fn emit(&self, ev: Event) { self.subscribers.event(ev); }
 
+    /// The identity the mock advertises (in `Hello` and as [`DataSource::daemon_build`]): every capability,
+    /// today's schema.
+    fn build(&self) -> BuildInfo {
+        let mut build = mlc_protocol::build::current("mlcd");
+        build.store_schema = 4;
+        build
+    }
+
     fn handle(&self, this: &Arc<MockInner>, request: Request) -> Result<Response, String> {
         let mut db = self.db.lock();
         let db = &mut *db;
         Ok(match request {
-            Request::Hello { .. } => Response::Hello { protocol_version: PROTOCOL_VERSION, daemon_version: "mock".into() },
+            Request::Hello { .. } => Response::Hello { protocol_version: PROTOCOL_VERSION, daemon_version: "mock".into(), build: Some(self.build()) },
+            Request::Quiesce { .. } => Response::Quiesced { busy_agents: 0, waited_ms: 0 },
+            Request::Resume => Response::Ok,
+            // Updates: a believable fake release flow (`mock/updates.rs`).
+            req @ (Request::UpdateStatus
+            | Request::UpdateCheck
+            | Request::UpdateDownload
+            | Request::UpdateApply { .. }
+            | Request::UpdateRollback
+            | Request::UpdateCancel) => self.handle_update(this, db, req)?,
             Request::Subscribe { .. } | Request::Unsubscribe { .. } => Response::Ok,
 
             // ── categories ──
@@ -1320,6 +1342,8 @@ impl Db {
                 running: Some(mlcd.key),
                 restarts: 0,
                 last_exit: None,
+                stale: false,
+                binary: None,
             },
             DaemonInfo {
                 name: "docs-preview".into(),
@@ -1334,6 +1358,8 @@ impl Db {
                 running: None,
                 restarts: 0,
                 last_exit: Some(ProcState::Exited { code: Some(0), signal: None }),
+                stale: false,
+                binary: None,
             },
         ];
         let now = now_ms();
@@ -1346,6 +1372,10 @@ impl Db {
                 current: false,
                 previous: false,
                 note: Some("Quill: denser process rows and a budget meter (staged from #ui)".into()),
+                origin: UiOrigin::default(),
+                built_against: None,
+                release: None,
+                behind_release: None,
             },
             UiBuild {
                 id: "2026-12-15-7c1e".into(),
@@ -1355,6 +1385,10 @@ impl Db {
                 current: true,
                 previous: false,
                 note: None,
+                origin: UiOrigin::default(),
+                built_against: None,
+                release: None,
+                behind_release: None,
             },
         ];
     }
@@ -1482,7 +1516,16 @@ impl MockInner {
 
     fn handle_subzero(&self, db: &mut Db, request: SzRequest) -> Result<SzResponse, String> {
         Ok(match request {
-            SzRequest::Hello { .. } => SzResponse::Hello { protocol_version: SUBZERO_PROTOCOL_VERSION, version: "mock".into() },
+            SzRequest::Hello { .. } => SzResponse::Hello {
+                protocol_version: SUBZERO_PROTOCOL_VERSION,
+                version: "mock".into(),
+                build: Some(mlc_protocol::build::current("subzero")),
+            },
+            SzRequest::ActivateRelease { .. } | SzRequest::RollbackRelease => {
+                return Err(sz_err(ErrorCode::Unavailable, "releases are not available on the mock"));
+            }
+            SzRequest::RestartUi => SzResponse::Ok,
+            SzRequest::ListReleases => SzResponse::Releases(Self::mock_releases(db)),
             SzRequest::Subscribe | SzRequest::RenewLease { .. } | SzRequest::LaunchUi { .. } | SzRequest::Shutdown => SzResponse::Ok,
             SzRequest::Status => {
                 SzResponse::Status(SzStatus {
@@ -1569,6 +1612,8 @@ impl MockInner {
                     running: None,
                     restarts: 0,
                     last_exit: None,
+                    stale: false,
+                    binary: None,
                 };
                 db.sz.daemons.push(d.clone());
                 db.sz.daemons.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1641,6 +1686,10 @@ impl MockInner {
                     current: false,
                     previous: false,
                     note,
+                    origin: UiOrigin::default(),
+                    built_against: None,
+                    release: None,
+                    behind_release: None,
                 };
                 db.sz.builds.insert(0, b.clone());
                 self.sz_emit(SzEvent::UiBuildChanged(b.clone()));
@@ -1709,3 +1758,4 @@ mod manage;
 mod merges;
 mod schedules;
 mod seed;
+mod updates;

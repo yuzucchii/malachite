@@ -20,6 +20,7 @@ members = [
     "crates/mlc-daemon",
     "crates/mlc-cli",
     "crates/mlc-subzero",
+    "crates/mlc-release",
     # ── UI (gpui) ────────────────────────────────────────────────────
     "crates/mlc-ui-theme",
     "crates/mlc-ui-kit",
@@ -53,6 +54,7 @@ mlc-index = { path = "crates/mlc-index" }
 mlc-memory = { path = "crates/mlc-memory" }
 mlc-agent = { path = "crates/mlc-agent" }
 mlc-subzero = { path = "crates/mlc-subzero" }
+mlc-release = { path = "crates/mlc-release" }
 mlc-client = { path = "crates/mlc-client" }
 mlc-ui-theme = { path = "crates/mlc-ui-theme" }
 mlc-ui-kit = { path = "crates/mlc-ui-kit" }
@@ -106,6 +108,9 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 url = "2"
 base64 = "0.22"
 sha2 = "0.10"
+# signed releases (docs/specs/updates.md §5.7): Ed25519 + SHA-256 from ring, already in the tree through rustls
+ring = "0.17"
+semver = { version = "1", features = ["serde"] }
 rand = "0.9"
 security-framework = "3"
 dirs = "6"

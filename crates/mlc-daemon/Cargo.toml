@@ -11,6 +11,7 @@ path = "src/lib.rs"
 
 [dependencies]
 mlc-protocol.workspace = true
+mlc-release = { workspace = true, features = ["fetch"] }
 mlc-llm.workspace = true
 mlc-store.workspace = true
 mlc-auth.workspace = true
@@ -36,6 +37,7 @@ toml.workspace = true
 blake3.workspace = true
 
 [dev-dependencies]
+mlc-release = { workspace = true, features = ["fetch", "sign"] }
 mlc-client.workspace = true
 # In-process sub-zero for the schedule tests (tests/schedules*.rs) only.
 mlc-subzero.workspace = true

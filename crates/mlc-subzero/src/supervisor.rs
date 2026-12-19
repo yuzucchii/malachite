@@ -18,6 +18,14 @@
 //! * Events are sent on a `broadcast` channel straight from under the lock
 //!   (non-blocking); a lagging subscriber silently loses events.
 //!
+//! ## Releases (docs/specs/updates.md §7)
+//! `ActivateRelease`, `RollbackRelease`, `ListReleases` and `RestartUi` are routed in [`Shared::request`], like
+//! the schedule requests, **before** [`Shared::handle`]: they run in `crate::releases` on the blocking pool and
+//! reach the supervisor only through the small facade here ([`Shared::with_daemons`],
+//! [`Shared::apply_release_to_ui`], [`Shared::restart_ui_with_policy`]), each of which takes the state mutex
+//! for one short call. An activation's long part (health check, probation) runs on its own thread and never
+//! holds the mutex while it waits.
+//!
 //! ## Attention and enforcement
 //! * `NeedsAttention` is sent once per process (until it is extended), and not
 //!   for a process whose tracked parent (same owner, same lifetime) was
@@ -34,7 +42,8 @@ use crate::daemons::{DaemonRunner, DaemonSet, RunnerDelta};
 use crate::enforce::{DarwinEffects, Effects, Enforcer};
 use crate::estimate::{signature_of, Estimator};
 use crate::proc::{darwin, ProcNotice, ProcTable, ProcWatcher};
-use crate::ui::{UiBuilds, UiDelta, UiSupervisor, UI_BINARY};
+use crate::releases::{ReleaseRuntime, ReleaseTuning};
+use crate::ui::{ReleaseFacts, UiBuilds, UiDelta, UiSupervisor, UI_BINARY};
 use mlc_protocol::subzero::*;
 use mlc_protocol::{now_ms, ErrorCode, Millis, RpcError};
 use parking_lot::Mutex;
@@ -100,8 +109,12 @@ impl SubZero {
             shutting: AtomicBool::new(false),
             done,
             socket_ino: AtomicU64::new(socket_ino),
+            release: ReleaseRuntime::with_tuning(cfg.release_tuning.clone()),
         });
         shared.state.lock().events = Some(events);
+        // Installed mode: the UI follows `releases/current` from the first spawn on, also after a sub-zero restart
+        // (without this a restarted sub-zero would fall back to the dev-mode mtime logic until the next activation).
+        shared.state.lock().init_release_policy();
 
         let watcher = ProcWatcher::new()?;
         let thread_shared = shared.clone();
@@ -114,6 +127,8 @@ impl SubZero {
             .spawn(move || crate::schedules::run_loop(sched_shared))?;
 
         tokio::spawn(crate::server::accept_loop(shared.clone(), listener));
+        // An activation that an earlier sub-zero left unfinished gets an owner again.
+        crate::releases::reconcile(&shared);
         tracing::info!(run = %run, socket = %cfg.socket.display(), data_dir = %cfg.data_dir.display(), "sub-zero started");
         Ok(SubZeroHandle { guard: Arc::new(Guard(shared.clone())), shared })
     }
@@ -151,6 +166,8 @@ impl SubZeroHandle {
         let _ = rx.wait_for(|d| *d).await;
     }
     pub fn config(&self) -> &Config { &self.shared.cfg }
+    /// Replace the timings of release activation (health check, probation, waits). Tests make them short.
+    pub fn set_release_tuning(&self, tuning: ReleaseTuning) { self.shared.release.set_tuning(tuning); }
 }
 
 // ───────────────────────────── shared state ─────────────────────────────
@@ -168,6 +185,9 @@ pub(crate) struct Shared {
     /// Schedules: store, loop and outbox (`crate::schedules`). Own lock, never
     /// held together with `state`.
     pub(crate) schedules: crate::schedules::Scheduler,
+    /// Release activation: timings and the one-activation-at-a-time book (`crate::releases`). Own locks, never
+    /// held together with `state`.
+    pub(crate) release: ReleaseRuntime,
 }
 
 impl Shared {
@@ -190,6 +210,11 @@ impl Shared {
             req => {
                 if self.is_shutting() {
                     return Err(RpcError::new(ErrorCode::Unavailable, "sub-zero is shutting down"));
+                }
+                if is_release_request(&req) {
+                    return tokio::task::spawn_blocking(move || crate::releases::handle(&self, req))
+                        .await
+                        .unwrap_or_else(|e| Err(RpcError::internal(format!("request task failed: {e}"))));
                 }
                 if is_schedule_request(&req) {
                     return tokio::task::spawn_blocking(move || self.schedules.request(req, &self.events))
@@ -247,12 +272,59 @@ impl Shared {
         }
     }
 
+    /// Run `f` on the daemon runner (one short call under the state mutex). `None` when this sub-zero does not
+    /// run daemons.
+    pub(crate) fn with_daemons<R>(&self, f: impl FnOnce(&mut DaemonRunner) -> R) -> Option<R> {
+        let mut st = self.state.lock();
+        st.daemons.as_mut().map(f)
+    }
+
+    /// Pid of the UI process sub-zero runs, if any.
+    pub(crate) fn ui_pid(&self) -> Option<u32> { self.state.lock().ui.as_ref().and_then(|u| u.pid()) }
+
+    /// Tell the UI supervisor which release is active (`None`: dev mode), publish what the policy decided
+    /// (`UiFellBack`, `UiBuildChanged`) and restart the UI when it must run another build: `current` changed, or
+    /// the running UI is not the current build. A UI whose build is unchanged is never disturbed (`force` restarts
+    /// it anyway). No UI (tests) or an UI nobody launched: nothing to restart.
+    pub(crate) fn apply_release_to_ui(&self, facts: Option<ReleaseFacts>, force: bool) -> anyhow::Result<()> {
+        let mut st = self.state.lock();
+        let Some(ui) = st.ui.as_mut() else { return Ok(()) };
+        let before = ui.builds().current_id();
+        // Back to dev mode while the UI runs a build imported from a release: it must be replaced at the next
+        // spawn by the dev-mode logic, so the UI is restarted even though `current` has not moved yet.
+        let leaving_release = facts.is_none()
+            && before.as_deref().and_then(|id| ui.builds().get(id).ok()).is_some_and(|b| b.origin == UiOrigin::Shipped && b.release.is_some());
+        let delta = ui.set_release(facts)?;
+        st.apply_ui_delta(delta);
+        let Some(ui) = st.ui.as_mut() else { return Ok(()) };
+        let after = ui.builds().current_id();
+        let wrong_build = ui.running_build().is_some_and(|running| after.as_deref() != Some(running));
+        if force || leaving_release || before != after || wrong_build {
+            let delta = ui.restart()?;
+            st.apply_ui_delta(delta);
+        }
+        Ok(())
+    }
+
+    /// `RestartUi`: re-run the custom-vs-default policy for `facts` and restart the UI. Unlike `ApplyUiBuild`
+    /// this records no acceptance of a build.
+    pub(crate) fn restart_ui_with_policy(&self, facts: Option<ReleaseFacts>) -> Result<(), RpcError> {
+        if self.state.lock().ui.is_none() {
+            return Err(RpcError::new(ErrorCode::Unavailable, "this sub-zero does not run the UI"));
+        }
+        self.apply_release_to_ui(facts, true).map_err(RpcError::internal)
+    }
+
     /// Blocking request handling (Tokio blocking pool).
     fn handle(&self, req: SzRequest) -> Result<SzResponse, RpcError> {
         let mut st = self.state.lock();
         let now = now_ms();
         match req {
             SzRequest::Hello { .. } => Ok(hello()),
+            // Release requests are routed in `Shared::request` (they wait, so they must not hold this mutex).
+            SzRequest::ActivateRelease { .. } | SzRequest::RollbackRelease | SzRequest::ListReleases | SzRequest::RestartUi => {
+                Err(RpcError::internal("release requests are routed by Shared::request"))
+            }
             SzRequest::Subscribe | SzRequest::Shutdown => Ok(SzResponse::Ok),
             SzRequest::Status => Ok(SzResponse::Status(self.status(&st))),
             SzRequest::ListProcs { owner } => {
@@ -388,6 +460,10 @@ impl Shared {
     }
 }
 
+fn is_release_request(req: &SzRequest) -> bool {
+    matches!(req, SzRequest::ActivateRelease { .. } | SzRequest::RollbackRelease | SzRequest::ListReleases | SzRequest::RestartUi)
+}
+
 fn is_schedule_request(req: &SzRequest) -> bool {
     matches!(
         req,
@@ -402,7 +478,11 @@ fn is_schedule_request(req: &SzRequest) -> bool {
 }
 
 fn hello() -> SzResponse {
-    SzResponse::Hello { protocol_version: SUBZERO_PROTOCOL_VERSION, version: env!("CARGO_PKG_VERSION").to_string() }
+    SzResponse::Hello {
+        protocol_version: SUBZERO_PROTOCOL_VERSION,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        build: Some(mlc_protocol::build::current("subzero")),
+    }
 }
 
 fn bad(e: anyhow::Error) -> RpcError { RpcError::bad_request(format!("{e:#}")) }
@@ -833,6 +913,22 @@ impl State {
         }
         for info in delta.changed {
             self.emit(SzEvent::DaemonChanged(info));
+        }
+        for ev in delta.events {
+            self.emit(ev);
+        }
+    }
+
+    /// At start: apply the §10.2 UI policy for `releases/current` (no restart: the UI is not running yet). Dev
+    /// mode (no `current`) leaves the supervisor on the mtime-based logic.
+    fn init_release_policy(&mut self) {
+        let facts = crate::releases::current_facts(&self.cfg.data_dir);
+        let Some(ui) = self.ui.as_mut() else { return };
+        // `None` (dev mode) is told to the UI supervisor too: it is what lets it drop a release import that an
+        // earlier run left behind when it rolled back to dev mode.
+        match ui.set_release(facts) {
+            Ok(delta) => self.apply_ui_delta(delta),
+            Err(e) => tracing::warn!("UI policy for the active release: {e:#}"),
         }
     }
 

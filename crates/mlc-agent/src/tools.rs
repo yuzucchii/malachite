@@ -1226,6 +1226,10 @@ mod tests {
                 current: false,
                 previous: false,
                 note: Some(format!("{}: {}", ctx.name, note.unwrap_or(""))),
+                origin: Default::default(),
+                built_against: None,
+                release: None,
+                behind_release: None,
             })
         }
     }

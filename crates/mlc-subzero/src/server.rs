@@ -3,7 +3,9 @@
 //! event push. Socket mode 0600; a stale socket is replaced, a live one refused.
 //!
 //! Requests on one connection are handled concurrently (each in its own task),
-//! so a slow request (UI restart) does not hold up `Status`. Events go through
+//! so a slow request (UI restart) does not hold up `Status`. A request keeps running when its connection goes
+//! away: `ActivateRelease` is usually sent by mlcd, which the activation itself restarts, and the activation must
+//! finish (or roll back) without its caller. Events go through
 //! a bounded per-connection queue: when a client does not keep up, events are
 //! dropped for it (responses never are).
 
@@ -100,6 +102,7 @@ async fn connection(shared: Arc<Shared>, stream: UnixStream) {
                     let hello = SzResponse::Hello {
                         protocol_version: SUBZERO_PROTOCOL_VERSION,
                         version: env!("CARGO_PKG_VERSION").to_string(),
+                        build: Some(mlc_protocol::build::current("subzero")),
                     };
                     if tx.send(SzServerFrame::Response { id, result: Ok(hello) }).await.is_err() {
                         break;

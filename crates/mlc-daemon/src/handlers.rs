@@ -34,7 +34,27 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         | Request::MemoryReview { .. }
         | Request::MemorySeedAliases { .. }
         | Request::MemorySeen { .. }) => return crate::memory::handle(core, req).await,
-        Request::Hello { .. } => Response::Hello { protocol_version: PROTOCOL_VERSION, daemon_version: crate::DAEMON_VERSION.into() },
+        Request::Hello { client, build, .. } => {
+            // Only logged (debug): a client is never refused for its build (docs/specs/updates.md §3.4).
+            crate::hello::note_client(&client, build.as_ref());
+            Response::Hello {
+                protocol_version: PROTOCOL_VERSION,
+                daemon_version: crate::DAEMON_VERSION.into(),
+                build: Some(crate::hello::build_info()),
+            }
+        }
+        // ── restarts and updates (docs/specs/updates.md §7.3, §8) ──
+        Request::Quiesce { deadline_ms } => return crate::quiesce::quiesce(core, deadline_ms).await,
+        Request::Resume => {
+            crate::quiesce::resume(core);
+            Response::Ok
+        }
+        req @ (Request::UpdateStatus
+        | Request::UpdateCheck
+        | Request::UpdateDownload
+        | Request::UpdateApply { .. }
+        | Request::UpdateRollback
+        | Request::UpdateCancel) => return crate::updates::handle(core, req).await,
         Request::Subscribe { .. } | Request::Unsubscribe { .. } => Response::Ok,
         Request::Shutdown => {
             core.request_shutdown();
@@ -318,6 +338,10 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
                 }
                 if key == lifecycle::MAX_ONLINE_SETTING {
                     core.apply_online_cap().await;
+                }
+                if key.starts_with("updates.") {
+                    // The update status embeds these settings: an open Updates page must see the change.
+                    crate::updates::publish(core);
                 }
             }
             Response::Ok

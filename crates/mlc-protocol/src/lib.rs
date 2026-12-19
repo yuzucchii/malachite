@@ -21,11 +21,14 @@
 //!   forking) and [`files`] (read-only project files for the explorer).
 //! * [`appearance`] — the icons and colors a text channel can take instead of `#`
 //!   (`Request::SetChannelIcon`).
+//! * Updates (docs/specs/updates.md): [`build`] (what a binary is, capabilities, compatibility, the
+//!   identity embedded in the file) and [`update`] (status types of the update service).
 //!
 //! Changing anything here is a cross-team change: keep it additive.
 
 pub mod appearance;
 pub mod attachment;
+pub mod build;
 pub mod cron;
 pub mod files;
 pub mod ids;
@@ -41,6 +44,7 @@ pub mod rpc;
 pub mod schedule;
 pub mod slash;
 pub mod subzero;
+pub mod update;
 pub mod wire;
 
 pub use ids::*;
@@ -52,9 +56,11 @@ pub use rpc::*;
 pub use attachment::{Attachment, AttachmentId, AttachmentKind, AttachmentSource};
 pub use files::{FileContents, FileEntry};
 pub use lifecycle::{AgentRef, AgentStatusEntry, AgentSwitch, Lifecycle, SwitchOutcome};
+pub use build::{BuildInfo, Compat};
 pub use manage::{AgentPatch, ForkResult};
 pub use mention::{MentionOutcome, MentionedBy, PostResult};
 pub use routing::RouteOutcome;
+pub use update::{ApplyWhen, ReleaseSummary, UpdateOutcome, UpdatePhase, UpdateSettings, UpdateStatus};
 
 /// Bumped on any incompatible wire change. Checked in `Request::Hello`.
 pub const PROTOCOL_VERSION: u32 = 1;

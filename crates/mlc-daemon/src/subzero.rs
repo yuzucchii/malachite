@@ -156,6 +156,36 @@ pub(crate) async fn proxy(core: &Arc<Core>, request: SzRequest) -> RpcResult<Res
     }
 }
 
+/// One request to sub-zero for mlcd's own services (the update service): the existing link and the proxy's
+/// deadline. `Unavailable` when sub-zero is not connected or does not answer; sub-zero's own refusals keep their
+/// code and message.
+pub(crate) async fn request(core: &Arc<Core>, req: SzRequest) -> Result<SzResponse, RpcError> {
+    request_within(core, req, PROXY_TIMEOUT).await
+}
+
+/// [`request`] with its own deadline: a request sub-zero answers only after it has drained busy agents
+/// (`ActivateRelease`) must not be given up on after the proxy's 30 s.
+pub(crate) async fn request_within(core: &Arc<Core>, req: SzRequest, deadline: Duration) -> Result<SzResponse, RpcError> {
+    let client = link(core).and_then(|l| l.client()).ok_or_else(not_connected)?;
+    match tokio::time::timeout(deadline, client.call(req)).await {
+        Ok(Ok(r)) => Ok(r),
+        Ok(Err(e)) => Err(client_err(e)),
+        Err(_) => Err(RpcError::new(ErrorCode::Unavailable, format!("sub-zero did not answer within {deadline:?}"))),
+    }
+}
+
+/// After `quiesce::resume`: post the schedule runs that were held back while mlcd refused new work (an aborted
+/// activation), at once instead of at the next reconnection. Runs in the background; no sub-zero is no work.
+pub(crate) fn drain_schedules(core: &Arc<Core>) {
+    let Some(l) = link(core) else { return };
+    let Some(client) = l.client() else { return };
+    let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+    let core = core.clone();
+    rt.spawn(async move {
+        crate::schedules::drain(&core, &client, &l.schedule_seen).await;
+    });
+}
+
 /// The agent is done (stopped, removed, finished): sub-zero terminates
 /// whatever it still owns. Bounded; a missing sub-zero is not an error.
 pub(crate) async fn release_owner(core: &Arc<Core>, agent: AgentId) {

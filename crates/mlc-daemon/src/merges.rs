@@ -282,6 +282,11 @@ async fn abort(core: &Arc<Core>, category: CategoryId, merge: String) -> RpcResu
 /// of the agent's working copy again (`mlc_vcs` steps the workspace back to
 /// the commit's parent). Tell the agent working on that branch.
 fn abandoned_commit(core: &Arc<Core>, category: CategoryId, m: &PendingMerge, change: &str) {
+    // The notice wakes the agent (a new turn): not while quiesced for an update. The agent's next commit meets the
+    // same merge again, so nothing is lost by skipping it.
+    if crate::quiesce::is_quiesced(core) {
+        return;
+    }
     let agents = match core.list_agents(Some(category)) {
         Ok(a) => a,
         Err(e) => {
@@ -308,6 +313,11 @@ fn abandoned_commit(core: &Arc<Core>, category: CategoryId, m: &PendingMerge, ch
 /// involves to propose a decision per file.
 pub(crate) fn opened(core: &Arc<Core>, category: CategoryId, m: PendingMerge) {
     core.publish(Event::MergePending { category, merge: m.clone() });
+    // Asking agents for proposals starts turns: not while quiesced for an update. The merge itself stays pending
+    // and the notice is re-derived from it later.
+    if crate::quiesce::is_quiesced(core) {
+        return;
+    }
     let agents = match core.list_agents(Some(category)) {
         Ok(a) => a,
         Err(e) => {

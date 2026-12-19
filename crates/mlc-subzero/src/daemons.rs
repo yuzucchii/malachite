@@ -15,10 +15,23 @@
 //! never reaps a daemon's leader before its group is empty (or SIGKILLed), so
 //! the group id can't be reused while we may still signal it, and nothing the
 //! script started in the background is left behind.
+//!
+//! ## `MLC_BIN_DIR` and stale daemons (docs/specs/updates.md §4.2, §9)
+//! * `MLC_BIN_DIR` is resolved at **every** daemon start, never frozen: `releases/current/bin` (through the
+//!   stable `current` link, not canonicalised to a versioned directory, so a later switch is picked up by the
+//!   next start) when installed mode is in use, else the directory given to [`DaemonRunner::new`] (dev mode,
+//!   exactly as before; it is never switched to installed mode implicitly).
+//! * A daemon whose name is one of the release binaries (`mlcd`) records the executable it was started from
+//!   (`DaemonInfo::binary`, canonical). It is **stale** while it runs and either that file is newer than the
+//!   process start, or the binary a start would use now is a different file (`current` moved). A missing file
+//!   is "unknown", never stale. One [`SzEvent::DaemonStale`] per stale episode (per process), not per scan.
+//! * [`DaemonRunner::pause`] stops a daemon and keeps it down (release rollback restores the database while
+//!   mlcd is not running); [`DaemonRunner::restart`] or [`DaemonRunner::resume`] ends the pause.
 
 use anyhow::{Context, bail};
 use mlc_protocol::Millis;
 use mlc_protocol::subzero::*;
+use mlc_release::manifest::BINARIES;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -26,7 +39,7 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// Shipped `mlcd.bash` (written on install when missing, enabled with the user's OK).
 pub const MLCD_SCRIPT: &str = include_str!("../assets/mlcd.bash");
@@ -329,7 +342,17 @@ impl DaemonSet {
         let path = self.script_path(name);
         let text = fs::read_to_string(&path).with_context(|| format!("no daemon `{name}` ({})", path.display()))?;
         let header = parse_header(&text).with_context(|| format!("{}", path.display()))?;
-        Ok(DaemonInfo { name: name.into(), enabled: self.is_enabled(name), path, header, running: None, restarts: 0, last_exit: None })
+        Ok(DaemonInfo {
+            name: name.into(),
+            enabled: self.is_enabled(name),
+            path,
+            header,
+            running: None,
+            restarts: 0,
+            last_exit: None,
+            stale: false,
+            binary: None,
+        })
     }
 
     fn info_lenient(&self, name: &str) -> (DaemonInfo, Option<String>) {
@@ -343,6 +366,8 @@ impl DaemonSet {
                 running: None,
                 restarts: 0,
                 last_exit: None,
+                stale: false,
+                binary: None,
             }, Some(format!("{e:#}"))),
         }
     }
@@ -397,6 +422,8 @@ struct Live {
     stop: Option<Stop>,
     log_path: PathBuf,
     log_checked_ms: Millis,
+    /// The executable this process was started from (canonical), for the release binaries only.
+    binary: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -415,6 +442,10 @@ struct Slot {
     start_now: bool,
     /// Last header error seen (warned once per change).
     header_error: Option<String>,
+    /// Kept down on purpose ([`DaemonRunner::pause`]): never started until `resume` / `restart`.
+    paused: bool,
+    /// The process whose stale episode was already announced.
+    stale_for: Option<ProcKey>,
 }
 
 impl Slot {
@@ -444,10 +475,13 @@ pub struct RunnerDelta {
     /// (name, pid) of daemons just (re)started — adopt them in the proc table.
     pub started: Vec<(String, u32)>,
     pub changed: Vec<DaemonInfo>,
+    /// Events the runner raises itself (`SzEvent::DaemonStale`): the supervisor publishes them.
+    pub events: Vec<SzEvent>,
 }
 
 impl DaemonRunner {
-    /// `bin_dir` = directory holding `mlcd`, `mlc`, … (exported as `MLC_BIN_DIR`).
+    /// `bin_dir` = directory holding `mlcd`, `mlc`, … : what `MLC_BIN_DIR` is in **dev mode**. In installed mode
+    /// (`releases/current` exists) every start exports `releases/current/bin` instead ([`resolved_bin_dir`](Self::resolved_bin_dir)).
     pub fn new(set: DaemonSet, bin_dir: PathBuf, run: String) -> Self {
         let data_dir = set.dir.parent().map(Path::to_path_buf).unwrap_or_else(|| set.dir.clone());
         Self { set, bin_dir, run, data_dir, slots: BTreeMap::new(), halted: false }
@@ -499,14 +533,15 @@ impl DaemonRunner {
 
         let names: Vec<String> = self.slots.keys().cloned().collect();
         for name in names {
+            let paused = self.slots.get(&name).is_some_and(|s| s.paused);
             let (desired, header) = match &listed {
                 Some(l) => match l.get(&name) {
-                    Some(i) => (i.enabled && !self.halted, i.header.clone()),
+                    Some(i) => (i.enabled && !self.halted && !paused, i.header.clone()),
                     None => (false, DaemonHeader::default()),
                 },
                 None => {
                     let s = &self.slots[&name];
-                    (s.was_enabled && !self.halted, self.set.info_lenient(&name).0.header)
+                    (s.was_enabled && !self.halted && !paused, self.set.info_lenient(&name).0.header)
                 }
             };
             if self.step_live(&name, now, desired, &header) {
@@ -516,7 +551,9 @@ impl DaemonRunner {
             let due = slot.next_start.is_none_or(|t| now >= t);
             if slot.live.is_none() && desired && (slot.start_now || (!slot.gave_up && !slot.finished && due)) {
                 let path = self.set.script_path(&name);
-                match spawn_daemon(&name, &path, &self.data_dir, &self.bin_dir, &self.run, now) {
+                // Resolved at every start: a switched `current` is picked up by the next one.
+                let bin_dir = self.resolved_bin_dir();
+                match spawn_daemon(&name, &path, &self.data_dir, &bin_dir, &self.run, now) {
                     Ok(live) => {
                         let slot = self.slots.get_mut(&name).expect("slot");
                         if slot.started_once {
@@ -538,6 +575,9 @@ impl DaemonRunner {
                         record_failure(&name, slot, now, now);
                     }
                 }
+                changed.insert(name.clone());
+            }
+            if self.note_staleness(&name, &mut delta.events) {
                 changed.insert(name.clone());
             }
         }
@@ -681,6 +721,7 @@ impl DaemonRunner {
         }
         let slot = self.slots.entry(name.to_string()).or_default();
         slot.reset_policy();
+        slot.paused = false;
         match slot.live.as_mut() {
             Some(live) if live.exit.is_none() => match live.stop.as_mut() {
                 Some(stop) => stop.reason = StopReason::Restart,
@@ -712,18 +753,107 @@ impl DaemonRunner {
                     running: None,
                     restarts: 0,
                     last_exit: None,
+                    stale: false,
+                    binary: None,
                 });
             }
         }
+        let bin_dir = self.resolved_bin_dir();
         for info in &mut out {
-            if let Some(slot) = self.slots.get(&info.name) {
+            let slot = self.slots.get(&info.name);
+            if let Some(slot) = slot {
                 info.running = slot.live.as_ref().filter(|l| l.exit.is_none()).map(|l| l.key);
                 info.restarts = slot.restarts;
                 info.last_exit = slot.live.as_ref().and_then(|l| l.exit.clone()).or_else(|| slot.last_exit.clone());
             }
+            // The executable of a live process is the one it was started from; otherwise the one a start would use.
+            let live = slot.and_then(|s| s.live.as_ref()).filter(|l| l.exit.is_none());
+            info.binary = match live {
+                Some(l) => l.binary.clone(),
+                None => canonical_binary(&bin_dir, &info.name).or_else(|| BINARIES.contains(&info.name.as_str()).then(|| bin_dir.join(&info.name))),
+            };
+            info.stale = live.is_some_and(|l| self.staleness(&info.name, l).is_some());
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
+    }
+
+    /// The directory a daemon started now gets as `MLC_BIN_DIR`: `releases/current/bin` (through the `current`
+    /// link) in installed mode, else the directory given at construction (dev mode). Looked up on every call.
+    pub fn resolved_bin_dir(&self) -> PathBuf {
+        mlc_release::layout::current_bin_dir(&self.data_dir).unwrap_or_else(|| self.bin_dir.clone())
+    }
+
+    /// Why `live` (daemon `name`) runs outdated code, if it does: its executable is newer than the process, or a
+    /// start now would use another file. Unknown (no recorded binary, file gone) is not stale.
+    fn staleness(&self, name: &str, live: &Live) -> Option<Staleness> {
+        // A process that is already on its way out (a restart or a stop was requested) is being replaced: that is
+        // the cure, not a state to announce.
+        if live.exit.is_some() || live.stop.is_some() {
+            return None;
+        }
+        let started_from = live.binary.as_ref()?;
+        let mtime_us = mtime_us_of(started_from)?;
+        let since_us = if live.key.start_us > 0 { live.key.start_us } else { live.started_ms.saturating_mul(1000) };
+        let replaced = mtime_us > since_us;
+        let now_resolved = canonical_binary(&self.resolved_bin_dir(), name);
+        let moved = now_resolved.as_ref().is_some_and(|p| p != started_from);
+        if !replaced && !moved {
+            return None;
+        }
+        let shown_us = if moved { now_resolved.as_deref().and_then(mtime_us_of).unwrap_or(mtime_us) } else { mtime_us };
+        Some(Staleness { running_since_ms: since_us / 1000, binary_mtime_ms: shown_us / 1000 })
+    }
+
+    /// Track the stale episode of `name`'s current process: one event when it begins, the episode ends when the
+    /// process goes away (or stops being stale). True when the visible state changed.
+    fn note_staleness(&mut self, name: &str, events: &mut Vec<SzEvent>) -> bool {
+        let found = self
+            .slots
+            .get(name)
+            .and_then(|slot| slot.live.as_ref())
+            .and_then(|live| self.staleness(name, live).map(|s| (live.key, s)));
+        let Some(slot) = self.slots.get_mut(name) else { return false };
+        match found {
+            Some((key, s)) if slot.stale_for != Some(key) => {
+                slot.stale_for = Some(key);
+                tracing::warn!("daemon {name}: runs a binary that was replaced on disk; restart it to run the current one");
+                events.push(SzEvent::DaemonStale { name: name.to_string(), running_since_ms: s.running_since_ms, binary_mtime_ms: s.binary_mtime_ms });
+                true
+            }
+            None if slot.stale_for.is_some() => {
+                slot.stale_for = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Stop `name` (TERM, KILL after the grace, like a disable; the enable link is untouched) and keep it down
+    /// until [`resume`](Self::resume) or [`restart`](Self::restart). Idempotent.
+    pub fn pause(&mut self, name: &str) {
+        let slot = self.slots.entry(name.to_string()).or_default();
+        slot.paused = true;
+        slot.start_now = false;
+        if let Some(live) = slot.live.as_mut()
+            && let Some(stop) = live.stop.as_mut()
+        {
+            // A restart already under way must not start it again after it is gone.
+            stop.reason = StopReason::Disabled;
+        }
+    }
+
+    /// Undo [`pause`](Self::pause): start `name` again now (policy and backoff reset).
+    pub fn resume(&mut self, name: &str) -> anyhow::Result<()> {
+        if !self.slots.get(name).is_some_and(|s| s.paused) {
+            return Ok(());
+        }
+        self.restart(name)
+    }
+
+    /// No process of `name` is left (leader reaped, group empty).
+    pub fn is_down(&self, name: &str) -> bool {
+        self.slots.get(name).is_none_or(|s| s.live.is_none())
     }
 
     /// True when `name` crashed too often and is no longer restarted (until
@@ -872,6 +1002,7 @@ fn spawn_daemon(name: &str, script: &Path, data_dir: &Path, bin_dir: &Path, run:
         stop: None,
         log_path,
         log_checked_ms: now,
+        binary: canonical_binary(bin_dir, name),
     })
 }
 
@@ -945,6 +1076,26 @@ fn start_us(pid: u32) -> Option<u64> {
         );
         (r == size).then(|| info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
     }
+}
+
+/// Why a running daemon is stale (see [`DaemonRunner::staleness`]).
+struct Staleness {
+    running_since_ms: Millis,
+    binary_mtime_ms: Millis,
+}
+
+/// The file a daemon named `name` runs from `bin_dir`, canonical; only for the release binaries (`mlcd`), whose
+/// script is `exec "$MLC_BIN_DIR/mlcd"`. Other daemons are arbitrary scripts: nothing is known about them.
+fn canonical_binary(bin_dir: &Path, name: &str) -> Option<PathBuf> {
+    if !BINARIES.contains(&name) {
+        return None;
+    }
+    fs::canonicalize(bin_dir.join(name)).ok()
+}
+
+fn mtime_us_of(path: &Path) -> Option<u64> {
+    let t = fs::metadata(path).ok()?.modified().ok()?;
+    u64::try_from(t.duration_since(UNIX_EPOCH).ok()?.as_micros()).ok()
 }
 
 pub fn bin_dir_of_current_exe() -> Option<PathBuf> {

@@ -14,11 +14,14 @@
 //!   from before the name was reserved) is renamed aside (`chordinator-2`,
 //!   with a notice in its room) and keeps working as a normal agent, so the
 //!   name, which mentions and the coordinator tools go by, stays unique.
-//! * **Editable config, written once.** `$MLC_HOME/agents/chordinator.md`
+//! * **Editable config, kept current.** `$MLC_HOME/agents/chordinator.md`
 //!   (its role prompt) and `$MLC_HOME/routing.toml` (the rule for messages
 //!   that name no agent, `crate::routing`) are written with their defaults if
-//!   missing and never overwritten. The prompt is read when its session starts
-//!   (each turn for the chat loop).
+//!   missing, and on every start synced with the release's defaults
+//!   (`mlc_release::managed`): a copy the user never edited follows the new
+//!   default, edits are merged when that is clean, and otherwise the user's
+//!   file is kept and the new default is written as `<file>.new`. The prompt
+//!   is read when its session starts (each turn for the chat loop).
 //! * **What it can do** ([`coordinate`], the `mlc-agent` coordinator tools):
 //!   `agent_status` (live state), `agent_on`, `assign_task` (hand-off with
 //!   memory ids), `schedule_add|list|remove` (sub-zero, through mlcd's link).
@@ -55,8 +58,10 @@ pub(crate) fn prompt_file(cfg: &DaemonConfig) -> PathBuf { cfg.data_dir.join("ag
 pub(crate) fn default_routing_toml() -> String {
     let list = |v: &[&str]| v.iter().map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(", ");
     format!(
-        r##"# Where a message that names no agent goes (Malachite wrote this file once and never
-# changes it; it is read on every message, so edits apply at once).
+        r##"# Where a message that names no agent goes (it is read on every message, so edits apply at once).
+# Malachite keeps this file up to date: your edits are merged with a new default, and when
+# they cannot be merged yours stays untouched and the new default is left beside it as
+# routing.toml.new.
 #
 #   1. its channel has a default agent below -> that agent
 #   2. agents live in the room                -> them
@@ -83,32 +88,28 @@ to_chordinator = true
     )
 }
 
-/// Create `path` with `contents` unless it exists (never overwrites).
-fn write_once(path: &Path, contents: &str) {
-    use std::io::Write;
-    if let Some(dir) = path.parent()
-        && let Err(e) = std::fs::create_dir_all(dir)
-    {
-        tracing::warn!("create {}: {e}", dir.display());
-        return;
-    }
-    match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
-        Ok(mut f) => {
-            if let Err(e) = f.write_all(contents.as_bytes()) {
-                tracing::warn!("write {}: {e}", path.display());
-            } else {
-                tracing::info!("wrote the default {}", path.display());
-            }
+/// Keep one default file current (docs/specs/updates.md §11.1): written when missing, replaced when the user
+/// never edited it, merged with their edits when that is clean, and otherwise left alone with the new default
+/// next to it as `<file>.new`, so an update never silently lags and never overwrites an edit.
+fn sync_default(cfg: &DaemonConfig, rel_name: &str, path: &Path, contents: &str) {
+    use mlc_release::managed::{Managed, ManagedOutcome};
+    match Managed::new(&cfg.data_dir).sync_file(rel_name, path, contents.as_bytes()) {
+        Ok(ManagedOutcome::Installed) => tracing::info!("wrote the default {}", path.display()),
+        Ok(ManagedOutcome::Updated) => tracing::info!("updated {} to the new default (it had no edits)", path.display()),
+        Ok(ManagedOutcome::Merged) => tracing::info!("merged the new default into {} (your edits are kept)", path.display()),
+        Ok(ManagedOutcome::Unchanged) => {}
+        Ok(ManagedOutcome::Conflict { new_path }) => {
+            tracing::warn!("{} has your edits and the default changed: yours is untouched, the new default is {}", path.display(), new_path.display());
         }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => tracing::warn!("create {}: {e}", path.display()),
+        Err(e) => tracing::warn!("sync the default {}: {e}", path.display()),
     }
 }
 
-/// Write the default `routing.toml` and `agents/chordinator.md` if missing.
+/// Write the default `routing.toml` and `agents/chordinator.md`, and keep them current across releases
+/// (see [`sync_default`]).
 pub(crate) fn write_defaults(cfg: &DaemonConfig) {
-    write_once(&crate::routing::routing_file_in(cfg), &default_routing_toml());
-    write_once(&prompt_file(cfg), &format!("{}\n", mlc_agent::prompt::DEFAULT_COORDINATOR_PROMPT));
+    sync_default(cfg, "routing.toml", &crate::routing::routing_file_in(cfg), &default_routing_toml());
+    sync_default(cfg, "agents/chordinator.md", &prompt_file(cfg), &format!("{}\n", mlc_agent::prompt::DEFAULT_COORDINATOR_PROMPT));
 }
 
 /// The Chordinator's role prompt: the file, or the built-in text if it is
@@ -385,6 +386,11 @@ impl Core {
         if !self.may_forward(me, target.id) {
             unclaim();
             return Err(RpcError::new(ErrorCode::Conflict, format!("too many hand-offs to {at} in a short time; wait for it to answer")));
+        }
+        // While quiesced for an update no turn may start; refuse before the hand-off is shown in the room.
+        if let Err(e) = crate::quiesce::refuse_if_quiesced(self) {
+            unclaim();
+            return Err(e);
         }
         let ids: Vec<String> = memory.iter().map(|m| format!("{m:?}")).collect();
         let shown = if ids.is_empty() { task.to_string() } else { format!("{task}\n\nMemory: {}", ids.join(", ")) };

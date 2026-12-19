@@ -7,7 +7,7 @@
 //! `futures::executor::block_on`.
 
 use futures::channel::mpsc;
-use mlc_protocol::{Event, Request, Response};
+use mlc_protocol::{BuildInfo, Event, Request, Response};
 use parking_lot::Mutex;
 
 /// Boxed `Send + 'static` future.
@@ -51,6 +51,9 @@ pub trait DataSource: Send + Sync + 'static {
     fn connection_state(&self) -> ConnectionState;
     /// Short label ("daemon" / "mock") for the UI.
     fn name(&self) -> &'static str;
+    /// The identity the connected daemon reported in its handshake (`None`: not connected, or a daemon that
+    /// predates `BuildInfo`). The store reads it on every transition into `Connected`.
+    fn daemon_build(&self) -> Option<BuildInfo> { None }
 }
 
 /// Fan-out helper for event subscribers (closed receivers are pruned).

@@ -23,6 +23,7 @@ pub mod enforce;
 pub mod estimate;
 pub mod launchd;
 pub mod proc;
+pub mod releases;
 pub mod schedules;
 pub mod server;
 pub mod supervisor;

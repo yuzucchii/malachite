@@ -29,7 +29,7 @@ async fn fake_daemon(path: &Path) -> tokio::task::JoinHandle<()> {
                 let (mut rd, mut wr) = s.into_split();
                 while let Ok(Some(f)) = wire::read_frame::<_, ClientFrame>(&mut rd).await {
                     let result = match f.request {
-                        Request::Hello { .. } => Ok(Response::Hello { protocol_version: 1, daemon_version: "t".into() }),
+                        Request::Hello { .. } => Ok(Response::Hello { protocol_version: 1, daemon_version: "t".into(), build: None }),
                         _ => Ok(Response::Ok),
                     };
                     if wire::write_frame(&mut wr, &ServerFrame::Response { id: f.id, result }).await.is_err() {
@@ -54,7 +54,7 @@ fn denied(f: &ServerFrame) -> bool {
 fn only_bridge_requests_of_the_agent_pass() {
     let me: AgentId = AGENT.parse().unwrap();
     let other = AgentId::new();
-    assert!(bridge_request_allowed(&Request::Hello { protocol_version: 1, client: "x".into() }, AGENT));
+    assert!(bridge_request_allowed(&Request::Hello { protocol_version: 1, client: "x".into(), build: None }, AGENT));
     assert!(bridge_request_allowed(&Request::ListTools { agent: me }, AGENT));
     assert!(bridge_request_allowed(&Request::AuthorizeTool { agent: me, name: "Bash".into(), input: serde_json::json!({}) }, AGENT));
     assert!(!bridge_request_allowed(&Request::ListTools { agent: other }, AGENT));
@@ -74,7 +74,7 @@ async fn proxy_forwards_bridge_requests_and_refuses_the_rest() {
     assert_eq!(std::fs::metadata(proxy.dir()).unwrap().permissions().mode() & 0o777, 0o700);
 
     let mut s = UnixStream::connect(&sock).await.unwrap();
-    let r = call(&mut s, 1, Request::Hello { protocol_version: 1, client: "mlc-mcp".into() }).await;
+    let r = call(&mut s, 1, Request::Hello { protocol_version: 1, client: "mlc-mcp".into(), build: None }).await;
     assert!(matches!(r, ServerFrame::Response { id: 1, result: Ok(Response::Hello { .. }) }), "{r:?}");
     let me: AgentId = AGENT.parse().unwrap();
     let r = call(&mut s, 2, Request::ListTools { agent: me }).await;

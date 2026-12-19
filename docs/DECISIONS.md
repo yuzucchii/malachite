@@ -330,7 +330,7 @@ The owner was away while these were made. Each entry gives the decision and the 
     offered only the coordinator tools (`agent_status`, `agent_on`, `assign_task`, `schedule_add|list|remove`)
     plus rooms and memory; worker tools are refused if a model names them. Its system prompt is
     `$MLC_HOME/agents/chordinator.md` (read every turn) plus a generated "where you are / your tools" section.
-    The file and `routing.toml` are written once if missing and never overwritten. A user agent can't be named
+    The file and `routing.toml` are written if missing and kept current across releases (an unedited file is replaced, edits are merged, a conflict leaves `<file>.new` beside it). A user agent can't be named
     `chordinator`. Provider: the setting `agents.default_provider`, else the first signed-in provider, else Claude
     Code if `claude` is installed, else `custom:mock`. A Chordinator on the mock fallback, or on a provider that
     has gone, moves to the new default on the next start (always, when the setting names one).
@@ -808,3 +808,157 @@ The archived "malachite-gui" Windows preview (a mock-only fork of the first comm
      `SetChannelIcon` is a `ManageAction` but came after the first ten, so an mlcd with those can still refuse it,
      which turns only that action off. Not done, on purpose: copies (Clone channel, Fork conversation) start with the
      default look, the create dialog doesn't offer icons, and forum posts and agents are unchanged.
+
+### Updates: integration fixes (taken without the owner, 2026-12-18)
+183. **Adversarial-review findings fixed during integration.** `mlc-release`: a FIFO planted in place of `meta.json` or a
+     managed file no longer hangs `open(2)` (`O_NONBLOCK`); `mlc-release manifest --reuse` refuses a re-issue whose files
+     differ from the previous manifest (only the dates may change; the tool writes nothing); the updater judges freshness
+     against `max(clock, last_check_ms)` so a clock set back cannot revive an expired manifest, and `state.json` keeps the
+     `published_ms` of the highest version seen (`highest_published_ms`) so a validly signed *earlier* publication of that
+     version is a `Rollback`; an `https` feed base or redirect that names loopback, a private, link-local or unique-local
+     address, `localhost`, `*.local` or `*.internal` is refused (the `MLC_UPDATE_ALLOW_LOCALHOST_HTTP` switch still lets a
+     developer reach loopback), and a signed artifact `url` may not be an IP address of any spelling or an internal name
+     (`https://127.0.0.1/x` used to be accepted: its test moved to the refused list); `Managed::sync_file` conflicts instead
+     of merging when an input exceeds 256 KiB or 8000 lines (the line diff is unbounded) or when a clean merge of a `.toml`
+     file no longer parses; small-order and non-canonical Ed25519 public keys are not usable keys; a signed release must
+     carry a signature file in the `release.json.sig` format and `meta.json` records the SHA-256 of `release.json` and its
+     signature, which `reverify` compares (a manifest rewritten after install loses the label; an attacker who rewrites
+     `meta.json` as well is not caught without re-verifying against the key set). `mlc update` accepts `file:///dir` in
+     `updates.url` like mlcd (`feed::file_url_path` is shared).
+184. **Open, needs the owner: a stolen day-to-day key can still take over key rotation for good.** With threshold 1 any
+     key of the set may sign a rotation, so a statement with serial `u64::MAX` replaces the set on every client that sees
+     it and nothing the standby key signs afterwards can win (`docs/RELEASING.md` 8.7 documents the manual repair). Every
+     rule that lets the standby key override it (the previous set, the embedded set, an issue date) lets a key that was
+     revoked undo its own revocation in the same way, so it needs a product choice: roles (a rotation needs the offline
+     key), a threshold above 1 for rotations, or a delay. `crates/mlc-release/tests/review_1.rs` stays red until then.
+
+### Updates: what was built and why (written after the code, 2026-12-18)
+The spec is `docs/specs/updates.md`; these entries record the choices behind it and where the code departs from the
+first design. Numbers 200 and up are reserved for the providers work.
+
+185. **Every binary knows what it is, and clients read capabilities instead of probing.** `mlc_protocol::build`:
+     `BuildInfo { product, component, version, commit, channel, api, min_peer_api, store_schema, caps, wants }`.
+     `Hello` carries one each way (both `#[serde(default)]`). A daemon that sent a `BuildInfo` is believed: the GUI
+     gates `ManageAction`s on `caps` (`manage.v1`, `channel-icons`, `updates.v1`, `quiesce`, `build-info`); only a
+     daemon that sent none is probed and learned from refusals, as in 170. The reason is the failure this started
+     from: an older mlcd answered the new UI's probe with "unsupported request", the UI took that as "no management
+     features" and said nothing, for a day. `compat(me, peer)` gives `Ok | Degraded | PeerTooOld | SelfTooOld |
+     PeerUnknown` and the GUI shows a banner (a state, not a toast) with the button that fixes it; `mlc` prints one
+     line on stderr and never refuses. A client is never refused by mlcd for its build. `API_LEVEL` and
+     `MIN_PEER_API` are both 1 and change only for a breaking change; an additive feature adds a capability string.
+     A binary's identity is also embedded (`embed_build_info!`, its own Mach-O section) so sub-zero, the updater and
+     `mlc-release` read it from the file without running it; every binary answers `--build-info` and `--version`.
+186. **The commit comes only from `MLC_GIT_COMMIT`; there is no build script.** `option_env!` at compile time, `dev`
+     without it (the channel likewise from `MLC_CHANNEL`). A `build.rs` that asked git for the hash would rebuild
+     `mlc-protocol` and everything above it after every commit, which makes iterating on the daemon and the UI
+     unbearable. `script/release.sh` sets both variables, so a release says which commit it is and a dev build
+     honestly says `dev` (its release id is `<version>+dev`). The cost is that a dev build cannot tell two commits
+     apart. The health check compares the version always and the commit for a signed release; a local import is
+     compared by version and `api` (its commit may be a digest).
+187. **Authenticity is an Ed25519 signature over a SHA-256 manifest, with keys pinned in the binaries; GPG is a
+     companion.** `release.json` lists size and SHA-256 of every file; `release.json.sig` is an Ed25519 signature
+     over its exact bytes (verified before it is parsed, no canonicalisation). `release/trusted-keys.json` is compiled
+     into every binary; a rotation statement (`keys.json`) is accepted only if the current set signed it and its
+     serial is higher. Anti-rollback (`highest_seen`) and an expiry (45 days by default) bound what a replayed or
+     frozen feed can do. `ring` was already in the tree through rustls, so there is no new dependency. GPG would
+     need an OpenPGP implementation or the user's keyring inside the app, and an app that shells out to `gpg` for
+     its trust decision is only as trustworthy as that machine's `gpg`. So `script/release.sh` also writes
+     `release.json.asc` and `SHA256SUMS(.asc)` for humans and packagers, and `mlc update verify --gpg
+     <fingerprint-file>` runs `gpg --verify` as a second check that can only add a refusal. mlcd and the GUI never run
+     it; "GPG verification inside the app" is not built. The repository ships `release/trusted-keys.json` with no
+     key: until the maintainer runs `mlc-release keygen` and commits the public half, `NoTrustedKeys` and remote
+     updates cannot work. The private key is never in the repository.
+188. **Nothing depends on Apple notarization; the trust story on macOS is our signature plus a stable code-signing
+     identity.** Files the updater fetches itself carry no `com.apple.quarantine`, so Gatekeeper does not assess
+     them; after verification `Staging::commit` removes the attribute if present, never before and never from
+     anything unverified. arm64 needs at least an ad-hoc code signature, so `script/release.sh` signs the binaries
+     before it hashes them and the updater never re-signs (that would change the digest). A stable identity
+     (`Malachite Release`, else ad hoc) keeps TCC and Keychain approvals across updates. `codesign --verify` runs in
+     `mlc update verify` as a diagnostic, never as proof of authenticity. A first install by browser is quarantined:
+     the maintainer publishes the key fingerprints out of band (README, release notes) and the user compares them
+     with `mlc update keys`.
+189. **A release is files, not an archive.** A manifest entry is one file with a size, a hash and a mode. There is no
+     tar or zip extractor to harden (no path traversal, symlink, hard-link or bomb cases), every byte is counted
+     against the declared size while it streams, and an artifact identical to one in an installed release is
+     hard-linked (or copied) from it instead of downloaded. The price is more requests per release; the gain is a
+     small trust base and a diff of "what restarts" for free (`changes` in the status). Paths are validated like
+     untrusted input (relative, normalised, `[A-Za-z0-9._+/-]`, unique after case folding because APFS folds case,
+     never a file's own directory, never a bookkeeping file).
+190. **Installed mode and dev mode, and a local import that is never signed.** Installed mode is "`releases/current`
+     links to a release with a `bin/`": sub-zero exports `MLC_BIN_DIR=releases/current/bin`, re-resolved at every
+     daemon start. Without it (today's `target/release` workflow) nothing changes and remote updates do not apply:
+     every update request answers `Unavailable` and says why. `mlc update install-local <bin-dir>` imports a build
+     from this machine as a release with `source: local`, id `<version>+dev<12 hex of a digest>`, shown as "local dev
+     build" everywhere; it can never come from the network and the updater can never produce one. Remote updates are
+     off until three things hold: `updates.url` is set (there is no default in the binary), the install is an
+     installed one, and a trusted key exists.
+191. **Fetch, verify and stage happen in mlcd and the CLI; activation happens in sub-zero.** mlcd and `mlc` cannot
+     safely replace their own binary or restart themselves, and sub-zero can stop and start processes. So
+     `mlc-release` has a `fetch` feature (network, updater) used by `mlc-daemon` and `mlc-cli`, and `mlc-subzero` uses
+     the crate without it: no network code runs in the supervisor, which is the process with the power to switch
+     what runs. The CLI does check and download itself so it works when mlcd is down or too old to know the
+     requests. `ActivateRelease` re-verifies every file, refuses a downgrade of the database schema, quiesces mlcd,
+     switches `current`, restarts mlcd, health-checks it (answers `Hello` with this release's version and commit, and
+     stays up 10 s), applies the UI policy and watches a 120 s probation, rolling back on failure. Two additions to
+     the first design: the request answers after at most 5 s (the drain can last ten minutes) and the rest runs on a
+     background thread that survives its caller, and `releases/activation.json` lets a restarted sub-zero take an
+     unfinished activation over (`reconcile`), so an unverified release is never left current with nobody watching.
+     A release that failed its health check or probation is `Bad` (there is no `RolledBack` status) and is never
+     activated again, while one a person rolled back from is not condemned; the event for a status change is
+     `ReleaseChanged` (there is no `ReleaseActivated`).
+192. **The database is snapshotted before any migration, and restored only when the migration belongs to the
+     activation being undone.** `Store::open` takes a `VACUUM INTO` snapshot before the first step, keeps the newest
+     three, and writes `backups/last-migration.json` before that step (marked `pending`), so a migration that dies
+     half-way leaves a snapshot the rollback can find; a migration that keeps failing reuses its snapshot instead of
+     filling the disk. sub-zero restores it only while the release being left is still `Active` and this sub-zero runs
+     its probation: mlcd is stopped and kept down, the snapshot is copied next to the database and moved in with one
+     `rename`, and the migrated file is kept as `malachite.db.migrated-<ms>`. After probation the database holds
+     newer data than any snapshot, so a manual rollback refuses when the previous release cannot open it and says
+     what to do. This is the answer to 182's "going back needs a backup of `malachite.db`".
+193. **A custom UI falls back to the default; it is never replaced and never deleted.** Compatible custom builds
+     (api numbers of the identity read from the file, never by executing it) are kept, and the GUI says when one is
+     based on an older version. An incompatible or unreadable one makes the release's shipped UI `current` and
+     becomes `previous` with status `Stale`, with a `UiFellBack` notice; a person who applies it anyway is respected
+     until the next release change. A build with no identity is trusted only while the release it was staged under
+     is still the active one. The banner's "Relaunch" is `RestartUi`, which re-runs the policy and records no
+     acceptance, unlike `ApplyUiBuild`. Merging a new default into a customised *Rust* UI (the first design's 10.4)
+     is not built; only the hooks (`built_against`, `behind_release`, `kind: source`) exist.
+194. **Managed defaults: a 3-way merge for plain files, the VCS for the system category.** The last shipped version
+     of each file is kept in `defaults-base/`. A file that is missing is written, one the user never edited is
+     replaced, an edited one is merged with `diffy` when that is clean, and otherwise the user's file is left alone and
+     the new default is written beside it as `<file>.new`. Never an overwrite, never a silent loss. Wired to
+     `routing.toml` and `agents/chordinator.md` (this amends the "written once" of 87-88); `daemons/mlcd.bash` and
+     `subzero/rules.toml` are not (sub-zero owns them, and 36 still holds: an existing `mlcd.bash` is never
+     overwritten). KDL widgets go through the system category's own VCS:
+     release assets under `assets/defaults` are the `upstream` branch (its own root, only shipped files), and
+     `main` fast-forwards or `merge(upstream -> main)` runs with the VCS's per-file rules; a file that cannot merge
+     waits as a pending merge, `main` does not move, the widgets keep running, and `Malachite/#ui` gets one line
+     ("Default widgets updated to 0.3.0: 2 merged, 1 needs a decision"). `defaults.synced_release` makes it idempotent.
+195. **mlcd stages on its own, and a person (or an opt-in setting) applies.** With a feed, an installed release and a
+     trusted key, mlcd checks 10 s after start and about every 6 h, downloads and verifies what it finds, and tells the
+     GUI (`UpdateChanged`, the "Update ready" chip). Applying restarts mlcd and interrupts agents, so the default is
+     `updates.apply = ask`; `when-idle` waits until no agent is busy, looked at once a minute. Settings are read when
+     used, so changing one needs no restart, and an unusable value falls back and is named in `last_error`. mlcd
+     accepts an `https://` or `file:///` feed and never plain `http`. Quiesce refuses new human sends, agent turns
+     and hand-offs while mlcd waits for turns to end (up to `drain_minutes`, never more than 30); an agent's
+     message is posted but its forwarding to other agents is held until `Resume`; a fired schedule run stays in
+     sub-zero's outbox for the next mlcd.
+196. **Where the spec and the code differ, the spec now says so.** Corrected in `docs/specs/updates.md`: the
+     commit source (186); no `RolledBack` status and no `ReleaseActivated` event (191); local release ids are
+     `<version>+dev<digest>` (190); the activation request answers within 5 s (191); the migration marker is written
+     before the first step (192); the `upstream` branch has its own root (194); the CLI does not show a stale daemon
+     (`DaemonInfo::stale` reaches the GUI only); `mlc daemon --restart` already existed; a feed can be a directory
+     (`file:///`, `MLC_UPDATE_FEED_DIR`).
+197. **The maintainer's tool never publishes, and a manifest expires.** `mlc-release` (feature `sign`:
+     `keygen | manifest | sign | verify | rotate | fingerprint`) and `script/release.sh` write a feed tree and print
+     what they did; copying it to a server is a separate act. Manifests expire after 45 days by default so a feed
+     nobody re-signs stops delivering rather than delivering something stale for ever; `release.sh --reissue` and
+     `mlc-release manifest --reuse` re-sign with fresh dates and refuse (183) if a file changed. The secret key is
+     read from a 0600 file named on the command line, created exclusively and never printed or logged. Key custody,
+     the re-sign cadence and what to do after a loss are in `docs/RELEASING.md`.
+198. **Not built, on purpose.** Replacing `subzero` itself: a release carries one and `ReleaseInfo::subzero_differs`
+     says when it differs, but `mlc subzero install` (run from inside a release, which writes the stable
+     `releases/current/bin/subzero` into the LaunchAgent) is a user action, since agents cannot run `launchctl`. The
+     merge of a new default into a custom Rust UI (193). GPG inside the app (187). Managed `mlcd.bash` and
+     `rules.toml` (194). A default feed URL (190). Windows and Linux, delta updates, hardware keys. The open item
+     that needs the owner is 184.

@@ -20,6 +20,30 @@ use std::time::{Duration, Instant};
 use tracing_subscriber::fmt::writer::MakeWriterExt;
 use tracing_subscriber::EnvFilter;
 
+// The identity `mlc_protocol::build::read_embedded` finds in this file without running it.
+mlc_protocol::embed_build_info!("subzero");
+
+/// `--build-info` / `--version` (docs/specs/updates.md §3.5): answered before anything else is initialised (no
+/// window, no socket, no logging), so that sub-zero and the updater can ask a binary who it is without side
+/// effects. Returns the exit code when a flag was handled.
+fn identity_flags(info: impl FnOnce() -> mlc_protocol::BuildInfo) -> Option<i32> {
+    let mut args = std::env::args().skip(1);
+    let flag = args.find(|a| matches!(a.as_str(), "--build-info" | "--version" | "-V"))?;
+    let info = info();
+    if flag == "--build-info" {
+        match serde_json::to_string_pretty(&info) {
+            Ok(json) => println!("{json}"),
+            Err(e) => {
+                eprintln!("subzero: cannot print the build info: {e}");
+                return Some(1);
+            }
+        }
+    } else {
+        println!("{} {} ({})", info.component, info.version, info.commit);
+    }
+    Some(0)
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "subzero", version, about = "sub-zero: Malachite's init system")]
 struct Cli {
@@ -61,6 +85,9 @@ enum Cmd {
 }
 
 fn main() {
+    if let Some(code) = identity_flags(|| mlc_protocol::build::current("subzero")) {
+        std::process::exit(code);
+    }
     let cli = Cli::parse();
     let res = match cli.cmd {
         Cmd::Run { home, log } => run(home, log),
@@ -132,6 +159,10 @@ fn install(home: Option<PathBuf>) -> anyhow::Result<i32> {
     let exe = std::env::current_exe()
         .and_then(|p| p.canonicalize())
         .context("cannot locate the subzero binary")?;
+    // Run from inside a release (`releases/<id>/bin/subzero`, what §7.9 tells the user to do after an update),
+    // the LaunchAgent must name the stable `releases/current/bin/subzero`: a versioned directory goes away when
+    // old releases are pruned, and sub-zero would then never move on to a newer release.
+    let exe = mlc_subzero::releases::launch_agent_binary(&data_dir, &exe);
     let bin_dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
 
     let set = mlc_subzero::daemons::DaemonSet::new(data_dir.join("daemons"));

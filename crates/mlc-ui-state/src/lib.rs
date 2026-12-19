@@ -28,6 +28,13 @@
 //!   content), [`RoomHistory::revision`] (one room's history) and
 //!   [`SubzeroState::revision`]. Views compare the ones they render before
 //!   calling `cx.notify()`.
+//! * Compatibility and updates — [`StoreState::daemon_build`] (what mlcd said in its handshake, learned on
+//!   every (re)connect), [`StoreState::compat`] / [`StoreState::compat_banner`] ([`Banner`], with the
+//!   [`BannerAction`] that fixes it) and capability gating from the daemon's `caps` (an mlcd that sent no build
+//!   is probed the old way); [`StoreState::update`] (mlcd's `UpdateStatus`) with `AppStore::update_status`,
+//!   `update_check`, `update_download`, `update_apply`, `update_rollback`, `update_cancel`,
+//!   `restart_daemon`; the sub-zero slice also holds the installed releases and the rollback / UI-fallback /
+//!   stale-daemon notices (docs/specs/updates.md).
 //! * Management — rename / remove by [`Surface`] (`AppStore::rename`,
 //!   `AppStore::remove`), `clear_room`, `update_agent`, `fork_room`,
 //!   `set_channel_icon` (a text channel's icon and/or its color) and the
@@ -57,6 +64,7 @@
 //! ```
 
 pub mod agentic;
+mod compat;
 mod daemon;
 mod menu;
 mod mock;
@@ -66,7 +74,10 @@ mod replicate;
 mod source;
 mod state;
 mod store;
+mod updates;
 
+pub use compat::{Banner, BannerAction, BannerSeverity, banner_for};
+pub use updates::{MLCD, ReleaseRollbackNotice, StaleNotice, UiFallbackNotice};
 pub use daemon::{DaemonOptions, DaemonSource, find_mlcd};
 pub use menu::{ContextMenu, MenuHandler, Surface, show_menu};
 pub use mock::{MockOptions, MockSeed, MockSource};

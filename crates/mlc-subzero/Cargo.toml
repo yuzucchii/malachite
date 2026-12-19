@@ -15,6 +15,8 @@ path = "src/main.rs"
 
 [dependencies]
 mlc-protocol.workspace = true
+# no `fetch`: the supervisor has no network code (docs/specs/updates.md §6)
+mlc-release.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -31,5 +33,6 @@ dirs.workspace = true
 ulid.workspace = true
 
 [dev-dependencies]
+mlc-release = { workspace = true, features = ["sign"] }
 mlc-client.workspace = true
 tempfile.workspace = true

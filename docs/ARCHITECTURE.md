@@ -30,13 +30,25 @@ and its layers are independent of each other.
                             Backend  Seatbelt    zstd packs fuzzy, map    loops, tools)
 ```
 
+Updates (docs/specs/updates.md): `mlcd` and `mlc` fetch, verify and stage signed releases into
+`$MLC_HOME/releases/` (`mlc-release`, feature `fetch`); only sub-zero switches `releases/current` and restarts
+things (`mlc-release` without `fetch`: no network code in the supervisor):
+```
+ feed (https:// or file:///) ──► mlcd update service ─┐                    ┌─► mlcd (restart, health check)
+                              ──► mlc update ─────────┴─► releases/<id> ─►│ subzero: ActivateRelease / RollbackRelease
+ GUI: Updates & About, banner, chip ◄── Event::UpdateChanged             └─► malachite-ui (UI policy: default vs custom)
+```
+
 Hard rules:
 * **`mlc-protocol` is the contract.** Only the orchestrator edits it, and only additively.
 * `mlc-llm` holds the backend traits. `mlc-client` holds the socket client. Both are fixed contracts.
 * Core library crates (store, auth, providers, claude-code, policy, vcs, index, memory, agent) **do not
   depend on each other**, except `providers → auth`, `claude-code → client` and `memory → index`
   (DECISIONS 48). Only
-  `mlc-daemon` wires them together. `mlc-agent` gets its capabilities through
+  `mlc-daemon` wires them together. `mlc-release` (signed releases) is not one of them and depends only on
+  `mlc-protocol`; the exceptions are that `mlc-daemon`, `mlc-cli` and `mlc-subzero` depend on it, the first two with
+  the `fetch` feature and `mlc-subzero` **without** it (DECISIONS 191). No other crate does. In the UI, `mlc-ui-state`
+  has `mlc-store` as a dev-dependency only (a test pins the mock's schema to the real one). `mlc-agent` gets its capabilities through
   an `AgentEnv` trait that it defines and the daemon implements.
 * UI layering: `theme ← kit ← {nav, chat}`; `workspace` depends only on theme; `state`
   has no views, only entities; `nav` and `chat` never depend on each other; `ui-app` is
@@ -54,9 +66,28 @@ launchd ── subzero (LaunchAgent dev.malachite.subzero, KeepAlive)
 ```
 Every process carries `MLC_SZ=<run>/<owner>` (+ lifetime / deadline / signature), inherited by descendants,
 so sub-zero attributes even setsid'd, reparented children. Nothing Malachite starts is left without an end.
+In installed mode (`releases/current` exists) the daemons get `MLC_BIN_DIR=$MLC_HOME/releases/current/bin`,
+resolved at every start, and the UI is the release's `malachite-ui`; without it nothing changes (dev mode).
 
 ## On-disk layout
-See `crates/mlc-protocol/src/paths.rs`. Tests MUST set `MLC_HOME` to a temp dir.
+See `crates/mlc-protocol/src/paths.rs`. Tests MUST set `MLC_HOME` to a temp dir. The update system adds, under
+`$MLC_HOME` (docs/specs/updates.md §4.1):
+```
+releases/
+  .lock                       flock for stage / activate / rollback / prune
+  current -> <id>             relative symlinks, switched with rename(2)      (installed mode = current exists)
+  previous -> <id>
+  <version>+<commit12>/       release.json, release.json.sig, meta.json, bin/{mlcd,mlc,malachite,malachite-ui,subzero},
+                              assets/…   (read-only after verification; a local import is <version>+dev<digest12>)
+  .staging-<id>-<pid>/        in-progress download
+  activation.json             an activation in flight (a restarted sub-zero takes it over)
+  last-activation.json        how the last activation ended; read once by the mlcd that comes up
+updates/                      state.json (anti-rollback floor, last check, staged), trusted-keys.json (a rotated
+                              key set), applying.json, lock files
+backups/                      malachite-v<N>-<ms>.db snapshots (newest 3) and last-migration.json
+defaults-base/                the last shipped version of each managed file
+ui/builds/                    shipped imports and staged custom UI builds (origin, built_against, release)
+```
 
 ---
 
@@ -78,6 +109,13 @@ See `crates/mlc-protocol/src/paths.rs`. Tests MUST set `MLC_HOME` to a temp dir.
 * Schema migrations go through `PRAGMA user_version`. Version 4 added `channels.icon` and `channels.icon_color`
   (names from `mlc_protocol::appearance`, NULL = the default `#` / no color; `set_channel_icon`). Like every
   migration it is one way: an mlcd built before it refuses the database (`SchemaTooNew`).
+* Backup before migration (`backup.rs`, docs/specs/updates.md §7.5, DECISIONS 192): before the first migration step
+  of an existing database, `VACUUM INTO backups/malachite-v<old>-<ms>.db` (0600; the newest 3 kept), and
+  `backups/last-migration.json` `{from, to, backup, ms}` is written before that step with `pending: true` and again
+  when the migration committed. A migration that keeps failing reuses one snapshot (a pending marker younger than an
+  hour); openers serialise on a lock file in `backups/`. A fresh or up-to-date database takes no snapshot. A failed
+  snapshot fails the open before the database is written. `MLC_SKIP_MIGRATION_BACKUP=1` skips it (tests). sub-zero
+  reads the marker to restore the snapshot on rollback; `mlc-store` itself never restores.
 
 ### mlc-auth — OAuth 2.0 + token store
 * `OAuthConfig { provider, authorize_url, token_url, client_id, scopes, redirect_port,
@@ -304,6 +342,32 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
   and `AgentEnv::process_released` is called; the actor stays and resumes the session on the next message.
 * Tests use `mlc_llm::mock::ScriptedChat` and a fake in-memory `AgentEnv`.
 
+### mlc-release — signed releases
+Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. Depends only on `mlc-protocol`.
+* **Features.** None (default): the pure core, which is all sub-zero uses. `fetch`: the network and file feeds and
+  the updater (`reqwest`, `tokio`, `url`; enabled by `mlc-daemon` and `mlc-cli`). `sign`: the maintainer tooling and
+  the `mlc-release` binary (`required-features = ["sign"]`). Never enabled in anything that ships inside the app.
+* **Core modules.**
+  * `manifest`: `Manifest` / `Artifact` (`kind: binary|asset|source`), `ReleaseId`, `BINARIES`, and every validity
+    rule (size caps, path rules, unique names, the five binaries at `bin/<name>`).
+  * `keys`: `TrustedKeys` (embedded from `release/trusted-keys.json`, which ships empty), `SignatureFile`,
+    `KeyStatement`; effective set = the higher `serial` of embedded and stored.
+  * `verify`: `verify_signature`, `verify_manifest` (the §5.6 order), `verify_key_statement`, `verify_artifact_file`
+    (no symlinks, exact size, constant-time SHA-256 compare, embedded identity matches the manifest).
+  * `state`: `updates/state.json`, the anti-rollback floor (`highest_seen`, `highest_published_ms`, `keys_serial`),
+    never reset silently, never lowered by a concurrent writer.
+  * `layout`: `Releases` over `$MLC_HOME/releases` (staging, `commit`, `import_local`, `switch_current`, `rollback`,
+    `reverify`, `prune`, `remove`; the caller takes `Releases::lock`). Links are relative symlinks swapped with
+    `rename(2)`; every read opens without following symlinks and is bounded.
+  * `managed`: `Managed::sync_file`, the 3-way merge of shipped files the user may edit (`defaults-base/`).
+* **`fetch`.** `feed` (`Feed` trait: `HttpFeed`, `FileFeed`; https only, localhost http behind
+  `MLC_UPDATE_ALLOW_LOCALHOST_HTTP`, redirect and address rules, bounded streaming, `file_url_path`) and `updater`
+  (`Updater::check` / `stage`, `Available`, `CheckOutcome`, `effective_keys`; key rotation is processed before the
+  manifest; staging reuses identical files from installed releases).
+* **`sign`.** `sign` module (key generation, `build_manifest`, `sign_with`, atomic writes) and the `mlc-release`
+  binary: `keygen | manifest | sign | verify | rotate | fingerprint`. `script/release.sh` drives it.
+* Open item: key rotation under threshold 1 (DECISIONS 184); `tests/review_1.rs` is red until it is decided.
+
 ### mlc-daemon — `mlcd`
 * Wires everything: `Daemon::start(config) -> DaemonHandle`, which is usable in-process from tests.
   It serves the Unix socket at `paths::socket_path()` (replacing a stale socket, and refusing to start if
@@ -334,7 +398,7 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
   runs (`can_take`). `PostMessage` answers `PostResult`; `SendMessage` routes the same and adds system notices.
   `AgentOn { deliver }` uses `deliver_existing`.
 * Chordinator (`chordinator.rs`, DECISIONS 87–88): `write_defaults` (`routing.toml`, `agents/chordinator.md`,
-  written once, never overwritten). `ensure_all` on start and `ensure` on `CreateCategory` (config flag
+  written if missing, kept current by `Managed::sync_file`: edits are merged, a conflict leaves `<file>.new`). `ensure_all` on start and `ensure` on `CreateCategory` (config flag
   `chordinator`, default true; tests that count agents turn it off). Also `default_provider`, and
   `coordinate(CoordinatorAction)`: status text, `agent_on`, `assign_task` (memory search this turn, readable ids,
   not already delivered, online, rate-limited; claims the message for the worker before posting the hand-off, so
@@ -395,6 +459,25 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
   transaction (a failure removes everything again), and answers `Forked(ForkResult)`. Claude Code copies get the
   conversation once as a `<malachite-context>` block (setting `fork.context.<agent>` until handed over). Tests:
   `tests/fork_files.rs`.
+* Updates (docs/specs/updates.md §8; DECISIONS 185, 191, 195):
+  * `hello.rs`: `build_info()` (`mlc_protocol::build::current("mlcd")` with `store_schema`), put in every `Hello`
+    answer. `note_client` only logs a client's build at debug; a client is never refused.
+  * `updates.rs`: the update service, one state machine in `Core::updates`, persisted through
+    `mlc_release::state` and pushed as `Event::UpdateChanged`. It handles `UpdateStatus | UpdateCheck |
+    UpdateDownload | UpdateApply { Now | WhenIdle } | UpdateRollback | UpdateCancel`, all answered with
+    `Response::Update(UpdateStatus)`. A scheduler checks 10 s after start and about every 6 h (±10 %) when a feed
+    (`updates.url`: `https://` or `file:///`), an installed release and a trusted key exist; it **stages** what it
+    finds and never switches. Apply forwards `SzRequest::ActivateRelease` over the sub-zero link and answers
+    `Applying`; the next mlcd reports the outcome from `releases/last-activation.json` and the marker
+    `updates/applying.json`. Settings (`updates.url|channel|check|apply|drain_minutes`) are read when used.
+  * `quiesce.rs`: `Quiesce { deadline_ms }` / `Resume`. While quiesced, new human sends, agent turns and
+    hand-offs are refused with `Unavailable` ("mlcd is restarting for an update"); an agent's room message is posted
+    but its forwarding is held until `Resume`; merge proposal requests and schedule runs wait. In memory only: a
+    restarted mlcd starts un-quiesced. Reads, `Hello`, `Subscribe` and `Shutdown` are never gated.
+  * `defaults.rs`: the system category's widgets as managed defaults: release assets under `assets/defaults` are the
+    `upstream` branch of its VCS, merged into `main` (fast-forward or a pending merge), one notice in `Malachite/#ui`,
+    `defaults.synced_release` for idempotence; runs at start, never blocks it.
+  * `chordinator.rs` keeps `routing.toml` and `agents/chordinator.md` current with `Managed::sync_file`.
 
 ### mlc-cli — `mlc`
 `mlc subzero install|uninstall|status` (the LaunchAgent; the user runs it), `mlc sz …` (processes, budget,
@@ -411,7 +494,13 @@ streamed output), `agent spawn|ls|stop|on|off|status|mode` (`off` asks for `--co
 `memory search|get|add|review|seed-aliases <project|global> …`,
 `schedule add "<cron>" "<command>" [--to project/#channel|@agent] [--label …]|list|remove|pause|resume <n>`
 (through mlcd's sub-zero proxy), and `mcp --agent <id>` (→
-`mlc_claude_code::mcp::serve_stdio`). Rooms are addressed as `project/#channel`,
+`mlc_claude_code::mcp::serve_stdio`), `version [--json]` (this mlc, mlcd and sub-zero and whether they fit; needs
+neither up), and `update status|check|download|apply [--when-idle] [--drain-minutes N]|rollback|install-local
+<bin-dir>|verify <release-dir> [--gpg <fingerprint-file>]|keys` (`mlc-cli/src/update.rs`, `version.rs`; DECISIONS
+185, 190, 191). `mlc update` runs check, download and verify in-process (`mlc-release` with `fetch`, so it works when
+mlcd is down or too old), talks to sub-zero for apply and rollback, and takes its feed from `MLC_UPDATE_FEED_DIR`,
+`MLC_UPDATE_URL`, then mlcd's `updates.url`. `mlc --version` and `mlc --build-info` answer before anything is parsed
+or connected. Every other command prints a one-line stderr warning when mlcd does not fit this build. Rooms are addressed as `project/#channel`,
 `project/forum/<thread title or id>`, or by raw ids. `--json` prints machine-readable output.
 
 ### mlc-subzero — `subzero`, the init system
@@ -455,6 +544,31 @@ Owner decisions are recorded in DECISIONS 17–30. The contract is `mlc_protocol
   `ui/builds/current/malachite-ui`.
   * A crash restarts the UI. A crash within 30 s of an apply rolls back to `previous` and marks the build Bad.
   * `StageUiBuild` → "Apply new UI" card → `ApplyUiBuild`. Agents in mlcd never stop.
+  * With an active release the UI follows the release instead of file mtimes (policy in `ui.rs`, docs/specs/updates.md
+    §10.2, DECISIONS 193): a shipped import follows `releases/current/bin/malachite-ui`; a staged (custom) build
+    whose embedded `api` numbers fit the release is kept (`UiBuild::behind_release` says when the release is newer);
+    one that does not fit (or is unreadable) is replaced as `current` by the shipped UI and kept as `previous` with
+    status `Stale` (`SzEvent::UiFellBack`). Identities are read from the file with `read_embedded`, never by running
+    the build. `SzRequest::RestartUi` re-runs the policy without recording an acceptance.
+* **Releases** (`releases.rs`, `daemons.rs`; docs/specs/updates.md §7, DECISIONS 191–192). sub-zero depends on
+  `mlc-release` without `fetch`.
+  * `ActivateRelease { id, drain_ms }`: refuse first (release is `Staged|Good` and intact, `reverify`; the database
+    schema is not lowered; the lock is free), write `activation.json`, quiesce mlcd (up to `drain_ms`, ≤ 30 min),
+    switch `current`, restart mlcd, health check (45 s: `Hello` with the release's version and commit, then stays up
+    10 s), apply the UI policy, probation 120 s, `Good`. The request answers when the switch is committed or after 5 s;
+    the rest runs on a thread that outlives its caller. Any failure (or two crashes in probation) rolls back:
+    `current` back, the release `Bad`, the database snapshot restored **only** if a migration ran during this
+    activation (mlcd stopped and kept down meanwhile, the migrated file kept aside), mlcd and UI restarted,
+    `SzEvent::ReleaseRolledBack`. A sub-zero that starts with an `activation.json` takes the activation over
+    (`reconcile`).
+  * `RollbackRelease` (manual): back to `previous`, refused when `previous` is `Bad`, damaged, or cannot open the
+    database; restores a snapshot only during the probation of the release being left. `ListReleases` answers
+    `ReleaseInfo` (status, signed_by, `subzero_differs`). Timings are `ReleaseTuning` (tests shorten them).
+  * `MLC_BIN_DIR` is resolved at every daemon start (`releases/current/bin` in installed mode, else next to
+    `subzero`). `DaemonInfo::stale` / `SzEvent::DaemonStale`: the running daemon's binary is newer than the process
+    or `current` moved. `DaemonRunner::pause` keeps mlcd down for a database restore.
+  * `mlc subzero install` run from a release directory writes the stable `releases/current/bin/subzero` into the
+    LaunchAgent. `subzero` itself is **not** replaced by an update (`subzero_differs` says when it should be).
 * **Schedules** (`schedules`; agentic-ui Part 4; DECISIONS 77, 90–94). No external cron is involved.
   * Store: `subzero/schedules.toml`. One `[[schedule]]` per entry, run state included. It is human-editable,
     written atomically and in place (`toml_edit`: comments and unknown keys survive). It is re-read whenever
@@ -474,7 +588,7 @@ Owner decisions are recorded in DECISIONS 17–30. The contract is `mlc_protocol
   * Requests are served off the supervisor lock. Shutdown waits up to 3 s for running commands, which are then
     stopped.
 * **Modules:** `proc::{darwin, table}`, `budget`, `estimate`, `enforce`, `daemons`, `launchd`, `ui`, `supervisor`,
-  `server`, `schedules`. The library depends only on `mlc-protocol`.
+  `server`, `schedules`, `releases`. The library depends on `mlc-protocol` and `mlc-release` (without `fetch`).
 
 ### mlc-protocol / mlc-client — agentic-UI contracts
 The contracts for persistent agents, mentions, routing, schedules, attachments and slash commands
@@ -495,6 +609,15 @@ unit-tested there.
   daemons) and `Request::SetChannelIcon` is a patch of the two (`Option<Option<String>>` like `AgentPatch`: left out
   keeps, `null` resets). The catalogs may only grow: a name this build doesn't know is drawn as the default, and
   stays stored when only the other part is changed.
+* Build identity and updates (docs/specs/updates.md §3, §8; DECISIONS 185, 186): `build` (`BuildInfo`, `caps`,
+  `compat`, `embed_build_info!`, `read_embedded`; `API_LEVEL` and `MIN_PEER_API` are 1; the commit and channel come
+  from `MLC_GIT_COMMIT` / `MLC_CHANNEL` at compile time, else `dev`) and `update` (`UpdateStatus`, `UpdatePhase`,
+  `UpdateOutcome`, `ReleaseSummary`, `UpdateSettings`, `ApplyWhen`). `Hello` carries a `BuildInfo` each way. Requests
+  `UpdateStatus | UpdateCheck | UpdateDownload | UpdateApply | UpdateRollback | UpdateCancel`, `Quiesce | Resume`;
+  responses `Update`, `Quiesced`; event `UpdateChanged`. Sub-zero: `ActivateRelease`, `RollbackRelease`,
+  `ListReleases`, `RestartUi`; `ReleaseInfo`, `ReleaseStatus` (`Staged | Active | Good | Bad`); events
+  `ReleaseChanged`, `ReleaseRolledBack`, `DaemonStale`, `UiFellBack`; `DaemonInfo::stale`, `UiBuild::{origin,
+  built_against, release, behind_release}`. All additive.
 * GUI port (DECISION 105): `manage` (`AgentPatch` — a `null` effort means the provider default, a missing one
   "unchanged" — and `ForkResult`) and `files` (`FileEntry`, `FileContents`, `normalize_rel_path`,
   `contents_from_bytes`, `MAX_READ_FILE_TEXT` 1 MiB, `MAX_READ_FILE_LIMIT` 8 MiB). Requests `RenameThread`,
@@ -558,7 +681,11 @@ unit-tested there.
 * KDL widgets live in that category's VCS. Its root is a daemon-owned dir, and `main` is materialized to
   `paths::ui_widgets_dir()` after every merge into `main`.
 * Rust UI changes: an agent works on the Malachite source category, builds `malachite-ui`, runs the UI tests, then
-  calls `stage_ui_build`. That puts a card in front of the human, and nothing goes live without a click.
+  calls `stage_ui_build`. That puts a card in front of the human, and nothing goes live without a click. A release
+  does not touch that build unless it no longer fits (it then falls back to the shipped UI and is kept as `Stale`);
+  merging a new default into a custom Rust UI is not built.
+* Shipped widgets are managed defaults (`mlc-daemon::defaults`): release assets under `assets/defaults` are the
+  `upstream` branch and are merged into `main`; a conflict waits as a pending merge and the widgets keep running.
 
 ### UI crates (GPUI, `gpui/` local checkout)
 GPUI 0.3 API notes: the entry point is `gpui_platform::application().run(|cx: &mut App| …)`.
@@ -751,6 +878,12 @@ when `store.source_name() == "mock"` (106).
   lifetime, then state, memory and CPU when the pane is narrow (row tooltips keep every field). The overlay card
   sits 12 px above the status bar (`status_bar_height`, `SystemOverlay::set_bottom_inset` while the terminal drawer
   is open), with no frost behind it (141).
+* **Updates in the GUI** (docs/specs/updates.md §9). `mlc-ui-state`: `compat.rs` (the daemon's `BuildInfo` from
+  `Hello`, `compat_banner` → `Banner`, capability gating from `caps`; only a daemon that sent no `BuildInfo` is
+  probed) and `updates.rs` (`StoreState::update`, the releases and notices sub-zero reports, `update_*` actions,
+  `can_update`, `daemon_is_stale`); the mock has a fake update service (`mock/updates.rs`). `mlc-ui-app`:
+  `app/compat_banner.rs` (a row under the titlebar), `app/updates.rs` (status-bar chip and Settings → Updates &
+  About, cmd-4), `AppStore::restart_daemon` and `restart_ui`.
 * **mlc-ui-app** (`malachite` launcher, `malachite-ui` GUI): `malachite-ui --mock` (or `MLC_UI_MOCK=1`) runs on the
   showcase seed, `--mock --empty` on no projects (`mlc_ui_app::mock_source(empty)`, 158); `malachite --mock` runs the
   GUI in-process without sub-zero. `init` wires theme, kit, workspace, `AppStore`, nav, chat, system, the app kinds,

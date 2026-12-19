@@ -18,6 +18,8 @@
 //! * `terminal` (+ `session`, `shell`, `runner`) — the terminal drawer: the
 //!   simulated shell on the mock, real line-mode commands on the daemon.
 //! * `status` (+ `system`) — the status bar and its telemetry entities.
+//! * `compat_banner` — the row under the titlebar that says when mlcd and this app do not fit (and its button);
+//!   `updates` — Settings → Updates & About and the status-bar chip (docs/specs/updates.md §9).
 //! * `orchestration` (kind `orchestration`), `tools` (+ `inbox`; kinds
 //!   `approvals`, `outbox`) — delegation, approvals and the delivery queue.
 
@@ -25,6 +27,7 @@ mod accounts;
 mod appearance;
 mod chrome;
 mod clone;
+mod compat_banner;
 mod explorer;
 mod history;
 mod orchestration;
@@ -33,6 +36,7 @@ mod status;
 mod terminal;
 mod titlebar;
 mod tools;
+mod updates;
 mod widgets;
 
 use std::time::Duration;
@@ -148,6 +152,8 @@ pub struct MalachiteRoot {
     store: Entity<AppStore>,
     /// Status-bar data last rendered.
     status: status::StatusSnapshot,
+    /// The compatibility banner's session state (dismissed, button running).
+    banner: compat_banner::BannerUi,
     dock: Entity<Dock>,
     overlay: Entity<NavOverlay>,
     /// "Apply new UI" card + rollback notice (mlc-ui-system).
@@ -213,9 +219,15 @@ impl MalachiteRoot {
         });
         subs.push(cx.on_release(|this, cx| this.flush(cx)));
         subs.push(cx.subscribe_in(&store, window, |this, _store, ev: &StoreEvent, window, cx| {
-            if let StoreEvent::SelectionChanged(Some(room)) = ev {
-                this.history.visit(*room);
-                this.reveal_room(*room, window, cx);
+            match ev {
+                StoreEvent::SelectionChanged(Some(room)) => {
+                    this.history.visit(*room);
+                    this.reveal_room(*room, window, cx);
+                }
+                // A new connection is a new daemon: its compatibility banner is judged anew, even one that
+                // was dismissed.
+                StoreEvent::Connection(state) if this.banner.connection(state) => cx.notify(),
+                _ => {}
             }
         }));
         // Clicking a forum in the sidebar (or a forum room being selected)
@@ -242,6 +254,7 @@ impl MalachiteRoot {
         subs.push(cx.observe(&store, |this, store, cx| {
             let status = status::StatusSnapshot::of(store.read(cx));
             if status != this.status {
+                this.banner.follow(status.banner.as_ref());
                 this.status = status;
                 cx.notify();
             }
@@ -256,9 +269,11 @@ impl MalachiteRoot {
         });
 
         let status = status::StatusSnapshot::of(store.read(cx));
+        let connection = status.connection.clone();
         let mut this = Self {
             store,
             status,
+            banner: compat_banner::BannerUi::new(connection),
             dock,
             overlay,
             system_overlay,
@@ -630,6 +645,7 @@ impl Render for MalachiteRoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_bottom_inset(window, cx);
         let status_bar = self.render_status_bar(window, cx);
+        let banner = self.render_compat_banner(cx);
         let drawer = self.terminal_visible.then(|| self.terminal_drawer(window, cx));
         let settings = self.settings_view(window, cx);
         let menu = self.menu_view(cx);
@@ -667,6 +683,8 @@ impl Render for MalachiteRoot {
             // Own entity, memoized: it re-renders when its breadcrumb changes
             // (and on window resize / refresh), not with the root.
             .child(self.titlebar.clone().cached(StyleRefinement::default().w_full().h(caption).flex_none()))
+            // Not a toast: it stays while mlcd and this app do not fit.
+            .children(banner)
             // Memoized: the dock re-renders only when it (or a widget in it)
             // notifies, not for status-bar changes.
             .child(

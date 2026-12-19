@@ -84,6 +84,12 @@ pub(crate) struct Core {
     pub provisioning: tokio::sync::Mutex<()>,
     /// GUI port: copied external-loop agents still owed their fork context (`crate::fork`).
     pub fork_notes: crate::fork::ForkNotes,
+    /// Updates (docs/specs/updates.md): quiescing before a restart (§7.3; work package D) ...
+    #[allow(dead_code)] // read once packages D and K use them
+    pub quiesce: crate::quiesce::State,
+    /// ... and the update service's state machine (§8; work package K).
+    #[allow(dead_code)]
+    pub updates: crate::updates::State,
 }
 
 /// Agent → agent forwards allowed per pair within [`FORWARD_WINDOW`].
@@ -135,6 +141,8 @@ impl Core {
             searched: Mutex::new(HashMap::new()),
             provisioning: tokio::sync::Mutex::new(()),
             fork_notes: Default::default(),
+            quiesce: Default::default(),
+            updates: Default::default(),
         }
     }
 

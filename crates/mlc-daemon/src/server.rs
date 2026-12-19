@@ -136,9 +136,15 @@ async fn connection(core: Arc<Core>, stream: UnixStream) {
             }
         };
         let immediate = match &request {
-            Request::Hello { .. } => {
+            Request::Hello { client, build, .. } => {
+                // Only logged (debug): a client is never refused for its build (docs/specs/updates.md §3.4).
+                crate::hello::note_client(client, build.as_ref());
                 hello = true;
-                Some(Ok(Response::Hello { protocol_version: PROTOCOL_VERSION, daemon_version: crate::DAEMON_VERSION.into() }))
+                Some(Ok(Response::Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    daemon_version: crate::DAEMON_VERSION.into(),
+                    build: Some(crate::hello::build_info()),
+                }))
             }
             _ if !hello => Some(Err(RpcError::bad_request("the first request on a connection must be Hello"))),
             Request::Subscribe { category } => {
@@ -200,7 +206,7 @@ pub(crate) async fn claim_socket(socket: &Path) -> anyhow::Result<()> {
         }
     };
     let probe = async {
-        let hello = ClientFrame { id: 0, request: Request::Hello { protocol_version: PROTOCOL_VERSION, client: "mlcd-probe".into() } };
+        let hello = ClientFrame { id: 0, request: Request::Hello { protocol_version: PROTOCOL_VERSION, client: "mlcd-probe".into(), build: None } };
         wire::write_frame(&mut stream, &hello).await?;
         let f: Option<ServerFrame> = wire::read_frame(&mut stream).await?;
         anyhow::Ok(matches!(f, Some(ServerFrame::Response { result: Ok(Response::Hello { .. }), .. })))

@@ -85,22 +85,34 @@ impl Core {
     pub fn post_agent_message(&self, ctx: &AgentCtx, room: Room, text: &str) -> Message {
         let msg = text_message(ctx.category, room, Author::Agent(ctx.agent), text);
         self.publish(Event::MessageCreated(msg.clone()));
+        // Forwarding wakes the other agents of the room (a new turn each): not while quiesced. The message is
+        // kept and shown, and the hand-off is held until `Resume` (an activation that was refused or rolled
+        // back), so that a chain of agents does not stall silently; a restart ends it like any turn it cuts.
+        if crate::quiesce::hold_forward(self, ctx.agent, room, text, msg.id) {
+            return msg;
+        }
+        self.forward_agent_message(ctx.agent, room, text, msg.id);
+        msg
+    }
+
+    /// Hand a posted agent message to the other live agents of its room (what `post_agent_message` does when
+    /// not quiesced, and what `Resume` does for the ones that were held).
+    pub(crate) fn forward_agent_message(&self, from: AgentId, room: Room, text: &str, message: MessageId) {
         for rt in self.live_agents_in_room(room) {
             let to = rt.handle.id();
-            if to == ctx.agent {
+            if to == from {
                 continue;
             }
-            if self.may_forward(ctx.agent, to) {
+            if self.may_forward(from, to) {
                 self.send_with_fork_context(&rt, text.to_string(), |text| AgentCommand::UserMessage {
                     text,
-                    author: Author::Agent(ctx.agent),
-                    message: Some(msg.id),
+                    author: Author::Agent(from),
+                    message: Some(message),
                 });
             } else {
-                tracing::warn!("not forwarding message from agent {:?} to {:?}: rate limit (possible ping-pong)", ctx.agent, to);
+                tracing::warn!("not forwarding message from agent {:?} to {:?}: rate limit (possible ping-pong)", from, to);
             }
         }
-        msg
     }
 
     /// Default model when the spec leaves it empty.
@@ -166,6 +178,10 @@ impl Core {
             return Err(RpcError::bad_request("@chordinator is built in: every project has one already. Pick another name."));
         }
         self.category(category)?;
+        // An initial prompt starts a turn: refuse before anything (branch, room, record) is created.
+        if initial_prompt.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+            crate::quiesce::refuse_if_quiesced(self)?;
+        }
         let cat_rt = self.cat_rt(category)?;
         let backend = self.backend(&spec.provider).ok_or_else(|| {
             let mut known: Vec<String> = self.backends.read().keys().map(|p| p.to_string()).collect();

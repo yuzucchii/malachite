@@ -167,6 +167,9 @@ impl Core {
     /// mentions and routes that reached nobody also get a system notice in the
     /// room (old clients don't show the outcomes).
     pub(crate) fn post_human(&self, room: Room, text: &str, attachments: Vec<Part>, notices: bool) -> RpcResult<PostResult> {
+        // Every human send (SendMessage, PostMessage) starts here: while mlcd waits to restart for an update,
+        // nothing new may begin, and the message is not stored either so the sender can simply retry.
+        crate::quiesce::refuse_if_quiesced(self)?;
         if text.trim().is_empty() && attachments.is_empty() {
             return Err(RpcError::bad_request("message text is empty"));
         }
@@ -403,6 +406,12 @@ impl Core {
         memory: Vec<MemoryId>,
     ) -> bool {
         let Some(rt) = self.agent_rt(info.id).filter(|rt| rt.handle.is_alive()) else { return false };
+        // The one funnel into an agent's mailbox for mentions, the routing rule, "Bring online", scheduled runs
+        // and the Chordinator's hand-offs: while quiesced no turn may be started. `false` reads as "not handed
+        // over", so callers release the dispatch claim and a later delivery is possible after `Resume`.
+        if crate::quiesce::is_quiesced(self) {
+            return false;
+        }
         let mentioned_by = MentionedBy { author: msg.author, message: msg.id, room: msg.room, mentioned, role, memory };
         let attachments = msg
             .parts
@@ -454,6 +463,7 @@ impl Core {
     /// Post `text` in an agent's own room as the human and hand it to that
     /// agent only (a spawn's initial prompt).
     pub(crate) fn post_to_agent(&self, info: &AgentInfo, text: &str) -> RpcResult<Message> {
+        crate::quiesce::refuse_if_quiesced(self)?;
         let msg = text_message(info.category, info.room, Author::Human, text);
         self.publish(Event::MessageCreated(msg.clone()));
         let me = vec![MentionedAgent { id: info.id, name: info.spec.name.clone() }];

@@ -21,7 +21,7 @@ use futures::channel::{mpsc, oneshot};
 use mlc_client::subzero::{SubzeroMissing, SzClient, inproc_mode};
 use mlc_client::{Client, ClientError};
 use mlc_protocol::subzero::{LAUNCHD_LABEL, SzRequest, SzResponse};
-use mlc_protocol::{Event, Request, Response};
+use mlc_protocol::{BuildInfo, Event, Request, Response};
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -178,6 +178,8 @@ impl DataSource for DaemonSource {
     fn connection_state(&self) -> ConnectionState { self.shared.state.lock().clone() }
 
     fn name(&self) -> &'static str { "daemon" }
+
+    fn daemon_build(&self) -> Option<BuildInfo> { self.shared.conn.borrow().as_ref().and_then(|c| c.daemon_build()) }
 }
 
 async fn supervise(shared: Arc<Shared>, mut shutdown: watch::Receiver<bool>) {
@@ -283,7 +285,7 @@ async fn connect(shared: &Shared, last_start: &mut Option<Instant>) -> Result<Cl
     let opts = &shared.opts;
     // Checked on every attempt; the sub-zero connection is released right after.
     let sz = require_subzero(opts).await.map_err(|e| refusal(&e))?;
-    match Client::connect(&opts.socket, &opts.client_name).await {
+    match Client::connect_as(&opts.socket, &opts.client_name, Some(mlc_protocol::build::current("malachite-ui"))).await {
         Ok(c) => Ok(c),
         Err(ClientError::Connect { source, .. }) if opts.autostart => {
             if last_start.is_some_and(|t| t.elapsed() < START_INTERVAL) {
@@ -295,7 +297,7 @@ async fn connect(shared: &Shared, last_start: &mut Option<Instant>) -> Result<Cl
             let mut last = String::new();
             for _ in 0..60 {
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                match Client::connect(&opts.socket, &opts.client_name).await {
+                match Client::connect_as(&opts.socket, &opts.client_name, Some(mlc_protocol::build::current("malachite-ui"))).await {
                     Ok(c) => return Ok(c),
                     Err(e) => last = e.to_string(),
                 }

@@ -52,6 +52,12 @@ them (or one on `PATH`), and `mlcd` gives Claude Code the `mlc` next to it as it
 Optional: `script/sign-dev.sh [--release]` signs the binaries with a stable identity, so macOS
 privacy approvals survive rebuilds.
 
+Build identity: every binary knows its version, commit and channel. `mlc --version` prints one line and
+`<binary> --build-info` (`mlcd`, `mlc`, `malachite`, `malachite-ui`, `subzero`) prints the full identity as JSON
+without starting anything. The commit and channel come only from the environment variables `MLC_GIT_COMMIT` and
+`MLC_CHANNEL` at compile time (`script/release.sh` sets them); a plain `cargo build` says `dev`. There is deliberately
+no build script that asks git, because that would rebuild the workspace after every commit.
+
 Development commands:
 
 ```sh
@@ -66,7 +72,8 @@ cargo run -p mlc-ui-app --bin malachite -- --mock   # UI on in-memory demo data,
 Everything lives in one data dir: `~/Library/Application Support/malachite`, or `$MLC_HOME` if
 set. It holds the SQLite database, the daemon socket and log, OAuth tokens (0600 files), the
 optional `policy.toml`, and for each project its VCS store, code index and the agents' working
-copies. `MLC_SOCKET` overrides the socket path.
+copies. `releases/`, `updates/` and `backups/` hold installed releases, the update state and database snapshots
+taken before a migration (see Updating). `MLC_SOCKET` overrides the socket path.
 
 Useful environment variables:
 
@@ -79,6 +86,61 @@ Useful environment variables:
 | `MLC_TOKEN_STORE=keychain` | Keep OAuth tokens in the macOS Keychain instead of files. |
 | `XAI_API_KEY`         | Fallback API key for xAI.                                      |
 | `RUST_LOG`            | Log filter for `mlcd` and `malachite`.                         |
+
+## Updating
+
+Malachite can keep itself up to date from a feed of **signed releases**. It does not use Apple notarization and
+nothing depends on it. A release is a set of files (`mlcd`, `mlc`, `malachite`, `malachite-ui`, `subzero`, optional
+assets) plus a `release.json` manifest with the SHA-256 of every file and an Ed25519 signature over it. The public
+keys are compiled into every binary (`release/trusted-keys.json`). Details: `docs/specs/updates.md`; the maintainer's
+side: `docs/RELEASING.md`.
+
+How it works:
+* `mlcd` (or `mlc update`) checks the feed, downloads what changed, verifies the signature, expiry, platform, that the
+  version is not older than anything seen before, and every file's size and hash, and installs it into
+  `$MLC_HOME/releases/<version>+<commit>/`. Nothing downloaded runs before it verifies.
+* By default a person applies it (`mlc update apply`, or the Apply button in Settings → Updates & About, which also
+  shows what runs and whether it is signed). `sub-zero` then lets busy agents finish (up to `updates.drain_minutes`),
+  restarts `mlcd`, checks that the new one is healthy, and goes back to the old release, with a database backup
+  restored if needed, when it is not. `mlc update rollback` goes back by hand.
+* The database is copied to `backups/` before any migration. A custom UI you staged is kept when it still fits the
+  new release and otherwise replaced by the shipped one (the custom build is kept, marked stale).
+* Files Malachite ships and you may edit (`routing.toml`, `agents/chordinator.md`) are merged with the new default; if
+  they cannot be, your file stays and the new one is written next to it as `<file>.new`.
+
+**Remote updates are off until two things exist: a feed and a trusted key.** There is no feed URL compiled in, and
+`release/trusted-keys.json` ships empty until the maintainer publishes a key, so an unmodified checkout cannot verify
+a remote release. They also apply only to an installed layout (`releases/current` exists); a `target/release` setup
+keeps working as before. To try the flow with your own build: `mlc update install-local target/release` imports it as an
+unsigned *local* release (never from the network), and `mlc update apply` switches to it. From then on sub-zero runs
+the binaries under `releases/current`, so a rebuild changes nothing until you import it again.
+
+Settings (`mlc setting <key> <value>`, read when used, no restart needed):
+
+| Setting                 | Values                                  | Default |
+|-------------------------|-----------------------------------------|---------|
+| `updates.url`           | `https://…` feed base, or `file:///dir` | unset (updates off) |
+| `updates.channel`       | `stable`, `beta`                        | `stable` |
+| `updates.check`         | `daily`, `startup`, `never`             | `daily` (at start and about every 6 hours) |
+| `updates.apply`         | `ask`, `when-idle`                      | `ask` |
+| `updates.drain_minutes` | 0 to 30                                 | 10 |
+
+`mlc update status|check|download` work without `mlcd` (the feed can also come from `MLC_UPDATE_URL` or, for a
+directory laid out like the feed, `MLC_UPDATE_FEED_DIR`). `mlc version` shows this `mlc`, `mlcd` and sub-zero and
+whether they fit each other; the app shows a banner when they do not (for example an `mlcd` that predates a feature
+the app uses) with the button that fixes it.
+
+Verifying a release yourself:
+* `mlc update keys` prints the trusted key ids and fingerprints. Compare them with the fingerprints the maintainer
+  publishes **out of band** (release notes, project page), not with anything in the download.
+* `mlc update verify <release-dir>` does what the updater does: signature, expiry, every file's size, hash and
+  embedded identity. `--gpg <fingerprint-file>` also runs `gpg --verify release.json.asc` and requires the signer to be
+  one of the fingerprints in the file; that is a second check, the app never relies on GPG.
+* `shasum -a 256` of a file against `release.json` or `SHA256SUMS` works too. A browser download is quarantined by
+  macOS; files the updater fetches are not, and the quarantine flag is removed only after they verify.
+
+Not built yet: updating `subzero` itself (a release carries one; `mlc subzero install` re-points the LaunchAgent,
+which is a step you take), merging a new default UI into a customised Rust UI, and GPG verification inside the app.
 
 ## First run
 
