@@ -1,21 +1,18 @@
-#![allow(clippy::too_many_arguments, clippy::type_complexity, clippy::module_inception, clippy::collapsible_if, clippy::manual_is_multiple_of)] // ported painting code: a coordinate per argument
-
-//! The skeuomorphic skills shelf: a bookcase drawn with GPUI paths, gradients and procedural textures (wood grain,
-//! leather, cloth, paper). Pure view code with no protocol types: the Skills panel (`mlc-ui-app`) maps its entries to
-//! [`SkillView`] and turns [`ShelfEvent`]s into requests. Design, the state-to-object table and the verified GPUI
-//! techniques: docs/specs/skills-shelf.md; the standalone prototype it grew from: docs/specs/skills-shelf-proto/.
+//! The skills shelf: a row of slim, rounded "books" standing on a ledge, in the app's own colours. Pure view code with
+//! no protocol types: the Skills panel (`mlc-ui-app`) maps its entries to [`SkillView`] and turns [`ShelfEvent`]s into
+//! requests. About 20 to 30 percent skeuomorphic on purpose: the ledge, soft shadows and spine-like tiles; everything
+//! else (card, popover, buttons, chips, tooltips) is the kit's normal UI. Design, tokens, the GPUI techniques and
+//! limits: docs/specs/skills-shelf.md; the offscreen harness that renders it: docs/specs/skills-shelf-proto/.
 //!
-//! Layout of the module: `model` (data), `look` (per-book look from the name's hash), `pen` (rotated drawing
-//! primitives), `texture` (procedural textures, built once), `book` / `case` (painting), `shelf` (the entity: layout,
-//! animation, keyboard), `detail` (the open book and the install drawer).
+//! Modules: `model` (data and plain-word labels), `palette` (theme-derived book colours), `look` (per-book size and
+//! spine title), `book` (one book), `shelf` (the entity: ledge rows, animation, keyboard), `detail` (card, popover).
 mod book;
-mod case;
 mod detail;
 mod look;
 pub mod model;
-mod pen;
+mod palette;
+#[allow(clippy::module_inception)]
 mod shelf;
-mod texture;
 
 pub use model::{Finding, Risk as ShelfRisk, SkillState as ShelfState, SkillView};
 pub use shelf::{Shelf, ShelfEvent};

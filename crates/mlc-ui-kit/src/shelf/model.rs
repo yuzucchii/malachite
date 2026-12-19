@@ -24,13 +24,26 @@ pub enum Risk {
 impl SkillState {
     pub fn label(self) -> &'static str {
         match self {
-            SkillState::Installed => "Installed",
-            SkillState::Scanned => "Scanned",
-            SkillState::Proposed => "Plan proposed",
-            SkillState::Held => "Waiting for the owner",
-            SkillState::Loaded => "Loaded for good",
+            SkillState::Installed => "Just added",
+            SkillState::Scanned => "Not loaded",
+            SkillState::Proposed => "Agent is planning",
+            SkillState::Held => "Waiting for your OK",
+            SkillState::Loaded => "Loaded",
             SkillState::Denied => "Denied",
             SkillState::Blocked => "Blocked",
+        }
+    }
+
+    /// One plain sentence for the card: what this state means for the owner.
+    pub fn explain(self) -> &'static str {
+        match self {
+            SkillState::Installed => "Just added. It is being read and scanned; nothing runs.",
+            SkillState::Scanned => "Not loaded. Nothing of it runs or enters the agent's prompt until you ask the agent to load it.",
+            SkillState::Proposed => "The agent is writing a plan for using this skill. Nothing runs yet.",
+            SkillState::Held => "The agent made a plan and is paused until you say OK. Nothing runs until then.",
+            SkillState::Loaded => "Loaded for good. It can only be removed by making a new agent.",
+            SkillState::Denied => "You said no to loading this version. The agent will not try again.",
+            SkillState::Blocked => "The scan found something harmful. Only a typed override moves it on.",
         }
     }
 }
@@ -38,7 +51,7 @@ impl Risk {
     pub fn label(self) -> &'static str {
         match self {
             Risk::Harmless => "Harmless",
-            Risk::Caution => "Use caution",
+            Risk::Caution => "Caution",
             Risk::Harmful => "Harmful",
         }
     }
@@ -63,14 +76,11 @@ pub struct SkillView {
 }
 
 impl SkillView {
-    /// Blocked and harmful skills are shelved at the very end, chained, so nothing else leans on them.
+    /// Blocked and harmful skills are shelved at the very end (red books).
     pub fn sorts_last(&self) -> bool {
         self.state == SkillState::Blocked || self.risk == Risk::Harmful
     }
-    pub fn is_chained(&self) -> bool {
-        self.sorts_last()
-    }
-    /// Screen-reader label: state and risk in words, since the cues are physical.
+    /// Screen-reader label: state and risk in words (colour is never the only carrier).
     pub fn aria(&self) -> String {
         format!("{}, {}, {}", self.name, self.state.label(), self.risk.label())
     }

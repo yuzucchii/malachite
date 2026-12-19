@@ -1,0 +1,19 @@
+[package]
+name = "shelf-proto"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# A scratch harness, not part of the Malachite workspace: it renders the real `mlc_ui_kit::shelf` offscreen
+# (HeadlessAppContext, Metal, no screen capture) to PNGs. Paths are absolute into this checkout.
+[workspace]
+
+[dependencies]
+gpui = { path = "/Users/yuzu/malachite.nosync/gpui/crates/gpui", features = ["test-support"] }
+gpui_platform = { path = "/Users/yuzu/malachite.nosync/gpui/crates/gpui_platform", features = ["runtime_shaders", "font-kit", "headless-renderer", "text-system"] }
+mlc-ui-theme = { path = "/Users/yuzu/malachite.nosync/crates/mlc-ui-theme" }
+mlc-ui-kit = { path = "/Users/yuzu/malachite.nosync/crates/mlc-ui-kit" }
+image = { version = "0.25", default-features = false, features = ["png"] }
+anyhow = "1"
+mlc-ui-workspace = { path = "/Users/yuzu/malachite.nosync/crates/mlc-ui-workspace" }
+serde_json = "1"
