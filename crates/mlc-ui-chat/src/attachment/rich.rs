@@ -120,10 +120,7 @@ pub fn zip_entry_count(tail: &[u8]) -> Option<u32> {
         return None;
     }
     let last = tail.len() - 22;
-    (0..=last).rev().find(|&i| tail[i..i + 4] == SIG).map(|i| {
-        let total = u16::from_le_bytes([tail[i + 10], tail[i + 11]]) as u32;
-        total
-    })
+    (0..=last).rev().find(|&i| tail[i..i + 4] == SIG).map(|i| u32::from(u16::from_le_bytes([tail[i + 10], tail[i + 11]])))
 }
 
 // ───────────────────────────── CSV ─────────────────────────────
@@ -491,7 +488,7 @@ mod tests {
         let t = parse_csv("a|b\n1|2\n", "x.csv").unwrap();
         assert_eq!((t.delimiter, t.cols), ('|', 2));
         let t = parse_csv("n,v\nx,1,5\ny,2.5\nz,3%\n", "x.csv").unwrap();
-        assert_eq!(t.numeric[1], true);
+        assert!(t.numeric[1]);
         assert_eq!(t.widths[0], 1);
     }
 
