@@ -7,7 +7,7 @@
 //!   them (Claude Code's built-in tools, minus the ones its session is started without), the services with the
 //!   agent's own adjustments (the browser only where the shell has it, spawning only when it may), then
 //!   [`capability::resolve`]. `tuning::effective` puts it in every turn's `EffectiveTuning`.
-//! * [`resolve_request`]: `Request::ResolveCapabilities`.
+//! * [`resolve_request`] answers `Request::ResolveCapabilities`.
 //! * [`suppressed`]: the Malachite tools an agent is not offered because its model or backend does that itself
 //!   (native wins, §8). `ListTools` and `InvokeTool` follow it.
 //! * [`media_out`], [`tools_fact`]: what the Chordinator's status and spawning read about a model.
@@ -369,14 +369,14 @@ fn resolve_route(services: &HarnessServices, provider: &ProviderId, model_id: &s
 /// One agent's capabilities (§2.4 with the adjustments of §7).
 #[allow(dead_code)] // for callers that have nothing but the agent (the CLI, the UI and the turn go through the requests or tuning)
 pub(crate) async fn for_agent(core: &Arc<Core>, info: &AgentInfo) -> ResolvedCapabilities {
-    let model = crate::tuning::model_info(core, &info.spec.provider, &info.spec.model).await;
-    for_agent_with(core, info, model.as_ref(), crate::tuning::may_spawn(core, info)).await
+    let (model, services) = tokio::join!(crate::tuning::model_info(core, &info.spec.provider, &info.spec.model), services(core));
+    for_agent_with(&services, info, model.as_ref(), crate::tuning::may_spawn(core, info))
 }
 
-/// [`for_agent`] for a caller that has the model and the spawn answer already (`tuning::effective`).
-pub(crate) async fn for_agent_with(core: &Arc<Core>, info: &AgentInfo, model: Option<&ModelInfo>, may_spawn: bool) -> ResolvedCapabilities {
-    let services = services(core).await;
-    resolve_route(&services, &info.spec.provider, &info.spec.model, model, &Route::of(info, Some(may_spawn)))
+/// [`for_agent`] for a caller that has the services, the model and the spawn answer already (`tuning::effective`
+/// fetches the services while it looks the model up).
+pub(crate) fn for_agent_with(services: &HarnessServices, info: &AgentInfo, model: Option<&ModelInfo>, may_spawn: bool) -> ResolvedCapabilities {
+    resolve_route(services, &info.spec.provider, &info.spec.model, model, &Route::of(info, Some(may_spawn)))
 }
 
 /// `Request::ResolveCapabilities`: `model` of `provider`, for `agent` when one is named (its adjustments apply to
@@ -600,7 +600,7 @@ mod tests {
         assert_eq!(image_maker(without(&all, |x| x.provider == hosted("google-vertex")).iter()).unwrap().model, "google/gemini-3.5-flash-image");
         assert_eq!(image_maker(without(&all, |x| x.caps.output_modalities.iter().any(|o| o == "image")).iter()), None);
         // The mock makes nothing for real.
-        let mock = vec![m(crate::backends::mock_provider(), "mock-image", TEXT, &["image"], Some(0.0))];
+        let mock = [m(crate::backends::mock_provider(), "mock-image", TEXT, &["image"], Some(0.0))];
         assert_eq!(image_maker(mock.iter()), None);
     }
 
@@ -745,7 +745,10 @@ mod tests {
         Fx { core: Arc::new(Core::new(cfg, store, mlc_policy::Policy::new(), auth, backends)), _dir: dir }
     }
 
-    fn lister(name: &str, models: &[(&str, &[&str], &[&str], Option<f64>)], delay: Duration) -> Lister {
+    /// One listed model: id, what it reads, what it writes, its price.
+    type Row<'a> = (&'a str, &'a [&'a str], &'a [&'a str], Option<f64>);
+
+    fn lister(name: &str, models: &[Row], delay: Duration) -> Lister {
         let provider = ProviderId::Custom(name.into());
         let models = models.iter().map(|(id, i, o, p)| m(provider.clone(), id, i, o, *p)).collect();
         Lister { provider, models, delay }

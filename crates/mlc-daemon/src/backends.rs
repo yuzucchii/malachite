@@ -342,7 +342,11 @@ async fn merge_models(mut backends: Vec<(ProviderId, Backend)>) -> Vec<ModelInfo
         }
     });
     let mut all: Vec<ModelInfo> = futures::future::join_all(futs).await.into_iter().flatten().collect();
-    all.iter_mut().for_each(fill_intelligence);
+    for m in &mut all {
+        fill_intelligence(m);
+        // Malachite's capability table (capabilities §3): applied here once, so every list carries the same facts.
+        mlc_providers::apply_overrides(m);
+    }
     all.sort_by_cached_key(|m| (m.provider.to_string(), m.display_name.to_lowercase(), m.id.clone()));
     all
 }
@@ -518,5 +522,19 @@ mod tests {
         assert_eq!(keys, sorted);
         let own: Vec<&str> = all.iter().filter(|m| m.provider == hosted).map(|m| m.id.as_str()).collect();
         assert_eq!(own, ["a", "z"]);
+    }
+
+    #[tokio::test]
+    async fn every_list_carries_malachites_capability_table_and_keeps_what_the_provider_said() {
+        use mlc_protocol::capability::{Capability, FactSource, NativeFact};
+        let vertex = ProviderId::Hosted("google-vertex".into());
+        let mut said = info(&vertex, "gemini-3.8-flash", "Gemini 3.8 Flash");
+        said.caps.native.set(Capability::StructuredOutput, NativeFact::no(FactSource::ProviderApi));
+        let listed = vec![info(&vertex, "gemini-3.5-flash", "Gemini 3.5 Flash"), said, info(&vertex, "imagen-9", "Imagen 9")];
+        let all = merge_models(vec![(vertex.clone(), Backend::Chat(Arc::new(Fixed(vertex.clone(), Some(listed)))))]).await;
+        let fact = |id: &str| all.iter().find(|m| m.id == id).unwrap().caps.native.get(Capability::StructuredOutput).cloned();
+        assert_eq!(fact("gemini-3.5-flash").map(|f| (f.has, f.source)), Some((true, FactSource::Override)));
+        assert_eq!(fact("gemini-3.8-flash").map(|f| (f.has, f.source)), Some((false, FactSource::ProviderApi)), "the provider's own answer stays");
+        assert_eq!(fact("imagen-9"), None);
     }
 }

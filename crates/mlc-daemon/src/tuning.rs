@@ -419,7 +419,8 @@ pub(crate) async fn effective(core: &Arc<Core>, ctx: &AgentCtx) -> EffectiveTuni
         // The agent is gone: nothing about it is worth guessing.
         return EffectiveTuning::default();
     };
-    let model = model_info(core, &info.spec.provider, &info.spec.model).await;
+    // What Malachite provides (capabilities §2.2) is gathered while the model is looked up: both read model lists.
+    let (model, services) = tokio::join!(model_info(core, &info.spec.provider, &info.spec.model), crate::capabilities::services(core));
     let (preset, preset_source) = crate::guardrails::resolve(core, &info, model.as_ref());
     let tuning = &info.spec.tuning;
     // Fast mode only where the model has a faster tier; asking for it elsewhere is not an error.
@@ -447,7 +448,7 @@ pub(crate) async fn effective(core: &Arc<Core>, ctx: &AgentCtx) -> EffectiveTuni
         window: model.as_ref().map(|m| m.context_window).filter(|w| *w > 0).unwrap_or(DEFAULT_WINDOW),
         key: tuning.key.clone(),
         route: tuning.route.clone(),
-        capabilities: Some(crate::capabilities::for_agent_with(core, &info, model.as_ref(), may_spawn).await),
+        capabilities: Some(crate::capabilities::for_agent_with(&services, &info, model.as_ref(), may_spawn)),
     }
 }
 
