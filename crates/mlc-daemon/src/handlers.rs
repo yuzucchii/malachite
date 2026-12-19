@@ -5,7 +5,7 @@ use crate::backends::{self, API_KEY_SETTING_PREFIX, CUSTOM_PROVIDERS_SETTING};
 use crate::core::{Core, RpcResult, blocking, index_err, vcs_err};
 use crate::env::DaemonEnv;
 use crate::ops;
-use mlc_agent::{AgentCtx, agent_tool_defs_for, invoke_tool_full};
+use mlc_agent::{AgentCtx, agent_tool_defs_for};
 use mlc_auth::AuthError;
 use mlc_policy::CommandCtx;
 use mlc_protocol::*;
@@ -41,9 +41,7 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         | Request::SkillCommands { .. }
         | Request::ListDecisions { .. }
         | Request::AnswerDecision { .. }) => return crate::skills::handle(core, req).await,
-        Request::MediaTools => {
-            return Err(RpcError::new(ErrorCode::Unavailable, "skills, plans and media are not available in this build yet"));
-        }
+        Request::MediaTools => Response::MediaTools(crate::media::media_tools().await),
         // ── memory (docs/specs/memory-retrieval.md) ──
         req @ (Request::MemorySearch { .. }
         | Request::MemoryGet { .. }
@@ -256,7 +254,7 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
                 return Err(RpcError::new(ErrorCode::PermissionDenied, format!("tool `{name}` is not available to this agent")));
             }
             // Files and cards a tool produced are posted here: no writer of mlc-agent owns a Claude Code message.
-            let inv = invoke_tool_full(&*env, &ctx, &name, input).await;
+            let inv = mlc_agent::invoke_tool_full(&*env, &ctx, &name, input).await;
             Response::ToolOutput(crate::media::finish_invocation(core, &ctx, inv))
         }
         Request::AuthorizeTool { agent, name, input } => authorize_tool(core, agent, &name, input).await?,
