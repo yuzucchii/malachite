@@ -29,6 +29,15 @@ const MAX_MESSAGE_CHARS: usize = 2000;
 const OUT_OF_CREDITS: &str = "OpenRouter: out of credits (openrouter.ai/settings/credits)";
 const REJECTED_KEY: &str = "OpenRouter rejected the API key";
 
+/// What a 403 means here: not a bad key (401) and not credits (402). The model's provider refused the request: either
+/// its content, or the ACCOUNT (a trivial request to the same provider is refused too).
+fn content_refusal(detail: &str) -> String {
+    let detail: String = detail.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
+    format!(
+        "Refused by the provider (403): {detail}. The key works. If a trivial request (\"say ok\") to a model of the same provider is refused too, the account or key is blocked at that provider, not this prompt: check openrouter.ai/settings/privacy (data policy / zero-data-retention) and the key's settings, or ask OpenRouter support. Otherwise the content was flagged: reword the prompt, change the reference image, or pick another model."
+    )
+}
+
 #[derive(Clone)]
 pub struct OpenRouterChat {
     auth: AuthManager,
@@ -192,6 +201,13 @@ fn http_error(status: u16, retry_after: Option<&str>, body: &str) -> LlmError {
     match status {
         401 => LlmError::Unauthorized(REJECTED_KEY.into()),
         402 => LlmError::Http { status: 402, body: OUT_OF_CREDITS.into() },
+        403 => {
+            let v = serde_json::from_str::<Value>(body).ok();
+            let err = v.as_ref().and_then(|v| v.get("error"));
+            let message = err.and_then(|e| e.get("message")).and_then(Value::as_str).unwrap_or("the request was refused");
+            let who = err.and_then(upstream_detail).unwrap_or_default();
+            LlmError::Http { status: 403, body: content_refusal(&format!("{message}{who}")) }
+        }
         _ => {
             let mut e = errors::from_http(status, retry_after, body);
             let detail = serde_json::from_str::<Value>(body).ok().and_then(|v| v.get("error").and_then(upstream_detail));
@@ -231,6 +247,7 @@ fn stream_error(err: &Value) -> LlmError {
     match numeric {
         Some(401) => LlmError::Unauthorized(REJECTED_KEY.into()),
         Some(402) => LlmError::Http { status: 402, body: OUT_OF_CREDITS.into() },
+        Some(403) => LlmError::Http { status: 403, body: content_refusal(&message) },
         Some(429) => LlmError::RateLimited { retry_after_ms: errors::retry_hint_ms(&message), message },
         Some(n) => {
             // errors::from_http knows the context-overflow wording; a plain failure keeps the provider's message.
@@ -908,6 +925,7 @@ data: [DONE]\n\n";
             match model.as_str() {
                 "e/401" => (401, "", "application/json", r#"{"error":{"code":401,"message":"No auth credentials found"}}"#.to_string()),
                 "e/402" => (402, "", "application/json", r#"{"error":{"code":402,"message":"Insufficient credits. Add more using https://openrouter.ai/settings/credits"}}"#.to_string()),
+                "e/403" => (403, "", "application/json", r#"{"error":{"code":403,"message":"The request is prohibited due to a violation of provider Terms Of Service","metadata":{"provider_name":"Google AI Studio","raw":"PROHIBITED_CONTENT"}}}"#.to_string()),
                 "e/429" => (429, "Retry-After: 7\r\n", "application/json", r#"{"error":{"code":429,"message":"Rate limit exceeded"}}"#.to_string()),
                 "e/400" => (400, "", "application/json", r#"{"error":{"code":400,"message":"This endpoint's maximum context length is 8192 tokens. However, you requested about 9000 tokens"}}"#.to_string()),
                 _ => (502, "", "text/plain", "bad gateway".to_string()),
@@ -921,6 +939,7 @@ data: [DONE]\n\n";
         };
         assert!(matches!(err("e/401").await, LlmError::Unauthorized(m) if m == "OpenRouter rejected the API key"));
         assert!(matches!(err("e/402").await, LlmError::Http { status: 402, body } if body == "OpenRouter: out of credits (openrouter.ai/settings/credits)"));
+        assert!(matches!(err("e/403").await, LlmError::Http { status: 403, body } if body.contains("Refused by the provider") && body.contains("Google AI Studio") && body.contains("The key works")));
         assert!(matches!(err("e/429").await, LlmError::RateLimited { retry_after_ms: Some(7000), .. }));
         assert!(matches!(err("e/400").await, LlmError::ContextOverflow(_)));
         assert!(matches!(err("e/other").await, LlmError::Http { status: 502, .. }));
