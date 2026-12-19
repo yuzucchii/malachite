@@ -560,7 +560,7 @@ impl ChatWidget {
     /// Open is refused for anything the system would run ([`view::can_open`]).
     pub fn open_attachment(&mut self, a: Attachment, reveal: bool, cx: &mut Context<Self>) {
         let class = view::media_class(&a);
-        if !reveal && !view::can_open(class, &a.name) {
+        if (!reveal && !view::can_open(class, &a.name)) || class == MediaClass::Html {
             self.set_note(&a.id, "This kind of file is never opened from the chat; save it or show it in Finder", true, cx);
             return;
         }
@@ -960,10 +960,12 @@ impl ChatWidget {
             }
             AttachmentRender::Failed(e) => {
                 let retry = ctx.button("att-retry", "Retry", Some(icons::REFRESH), "Try reading it again", |this, a, _, cx| this.retry_attachment(&a.id, cx));
-                file_card(&a, class, &name, &size, Some(e), None, None, save_button, retry, on_save, true, &ctx, cx)
+                file_card(&a, class, &name, &size, Some(e), None, None, save_button, Some(retry), on_save, true, &ctx, cx)
             }
             AttachmentRender::Download { .. } => {
                 let reveal = ctx.button("att-reveal-f", "Reveal", Some(icons::FOLDER_OPEN), "Show in Finder", |this, a, _, cx| this.open_attachment(a, true, cx));
+                // HTML is download-only: no copy of it is made for Finder.
+                let reveal = (class != MediaClass::Html).then_some(reveal);
                 file_card(&a, class, &name, &size, None, meta.as_deref(), Some(&weak), save_button, reveal, on_save, false, &ctx, cx)
             }
         };
@@ -1107,7 +1109,17 @@ impl ChatWidget {
                                     .max_h(px(max_h))
                                     .when(clipped, |d| d.overflow_hidden())
                                     .when(!clipped, |d| d.overflow_y_scroll())
-                                    .child(mlc_ui_kit::Markdown::from_doc(part_id("att-mdv", msg, part), doc).code_copy_buttons(false)),
+                                    .child(
+                                        mlc_ui_kit::Markdown::from_doc(part_id("att-mdv", msg, part), doc)
+                                            .code_copy_buttons(false)
+                                            // A file's links open only as web pages: never `file:`, app schemes or the like.
+                                            .on_link(|url, _, cx| {
+                                                let u = url.trim().to_ascii_lowercase();
+                                                if u.starts_with("https://") || u.starts_with("http://") {
+                                                    cx.open_url(url.trim());
+                                                }
+                                            }),
+                                    ),
                             ),
                     )
                     .when(long, |d| d.child(div().flex().items_center().gap(px(8.)).child(toggle_btn(false)).when(collapsed, |d| d.child(Label::faint(preview.hidden()).small()))))
@@ -1186,7 +1198,7 @@ fn file_card(
     meta: Option<&MediaMeta>,
     _weak: Option<&WeakEntity<ChatWidget>>,
     save: Button,
-    extra: Button,
+    extra: Option<Button>,
     on_save: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
     failed: bool,
     ctx: &Ctx,
@@ -1225,7 +1237,10 @@ fn file_card(
     } else {
         card = card.on_click(on_save);
     }
-    card.action(extra).action(save).into_any_element()
+    if let Some(extra) = extra {
+        card = card.action(extra);
+    }
+    card.action(save).into_any_element()
 }
 
 #[cfg(test)]
