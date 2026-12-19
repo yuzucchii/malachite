@@ -4,7 +4,7 @@
 //! turns rows into `ModelInfo` with capabilities, and (P4) layers a cached/refreshed copy on top, and matches a
 //! provider's own model ids to catalog rows so effort levels are known for direct providers too.
 
-use mlc_protocol::{ModelCaps, ModelInfo, ModelPrice, ProviderId, ReasoningCaps};
+use mlc_protocol::{Capability, FactSource, ModelCaps, ModelInfo, ModelPrice, NativeFact, NativeFacts, ProviderId, ReasoningCaps};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -12,6 +12,14 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock, RwLock};
 
 static SNAPSHOT: &str = include_str!("../data/openrouter-models.json");
+
+/// The entries of OpenRouter's `supported_parameters` a row keeps (docs/specs/capabilities.md §3), in this order.
+/// `script/gen-catalog.py` keeps the same list.
+pub const KEPT_PARAMS: [&str; 8] =
+    ["tools", "tool_choice", "parallel_tool_calls", "structured_outputs", "response_format", "web_search_options", "reasoning", "strict_tool_schemas"];
+
+/// `params` of a row: the [`KEPT_PARAMS`] that `has` says yes to, in that order, each once.
+fn kept_params(has: impl Fn(&str) -> bool) -> Vec<String> { KEPT_PARAMS.iter().filter(|p| has(p)).map(|p| p.to_string()).collect() }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RawReasoning {
@@ -62,6 +70,10 @@ pub struct CatalogModel {
     pub output: Vec<String>,
     #[serde(default)]
     pub tools: bool,
+    /// The request parameters OpenRouter lists for the model that Malachite cares about ([`KEPT_PARAMS`]). Empty on
+    /// rows written before the field existed: nothing is known from them then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<String>,
     #[serde(default)]
     pub reasoning: RawReasoning,
     #[serde(default)]
@@ -132,8 +144,24 @@ impl CatalogModel {
             open_weight: self.open,
             input_modalities: self.input.clone(),
             output_modalities: self.output.clone(),
-            native: Default::default(),
+            native: self.native_facts(),
         }
+    }
+
+    /// Does OpenRouter list `param` among the model's request parameters (only [`KEPT_PARAMS`] are kept)?
+    pub fn has_param(&self, param: &str) -> bool { self.params.iter().any(|p| p == param) }
+
+    /// Facts only the parameters tell (capabilities.md §3): structured output, when OpenRouter lists
+    /// `structured_outputs` or `response_format`. A row without parameters (an older snapshot or cache) states
+    /// nothing. `web_search_options` and a `web_search` price are not native search: Malachite sends neither, so the
+    /// model does not search on Malachite's route.
+    fn native_facts(&self) -> NativeFacts {
+        let mut facts = NativeFacts::new();
+        if !self.params.is_empty() {
+            let structured = self.has_param("structured_outputs") || self.has_param("response_format");
+            facts.set(Capability::StructuredOutput, NativeFact::new(structured, FactSource::Catalog));
+        }
+        facts
     }
 
     /// As a model of `provider` (the id is OpenRouter's).
@@ -166,6 +194,10 @@ pub fn current() -> Arc<Catalog> {
 /// Makes `catalog` the one [`current`] returns (a refresh, or the cache loaded at start-up).
 pub fn set_current(catalog: Catalog) { *CURRENT.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(catalog)); }
 
+/// Tests of this crate that install a catalog hold this, so they do not see each other's.
+#[cfg(test)]
+pub(crate) static TEST_CURRENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Every OpenRouter model as `ModelInfo` of `ProviderId::OpenRouter` (text output only: what an agent can use).
 pub fn openrouter_models() -> Vec<ModelInfo> {
     current().models.iter().filter(|m| m.output.iter().any(|o| o == "text")).map(|m| m.to_info(&ProviderId::OpenRouter)).collect()
@@ -186,6 +218,10 @@ const MAX_ID_LEN: usize = 256;
 const MAX_NAME_LEN: usize = 512;
 const MAX_LIST: usize = 32;
 const MAX_ITEM_LEN: usize = 64;
+/// OpenRouter answers up to 1000 rows a page (500 by default); a list needing more pages than this is not the
+/// catalog.
+const MAX_PAGES: usize = 20;
+const MAX_LINK_LEN: usize = 2048;
 const DEFAULT_ORIGIN: &str = "https://openrouter.ai";
 
 /// Reads `<dir>/openrouter-models.json`. A missing, oversized, malformed or too small file gives `None`: the caller
@@ -236,6 +272,9 @@ fn sanitize(mut m: CatalogModel) -> Option<CatalogModel> {
     };
     bound(&mut m.input);
     bound(&mut m.output);
+    // Only the known parameters, once each and in one order, so a hostile list cannot grow the row.
+    let params = std::mem::take(&mut m.params);
+    m.params = kept_params(|k| params.iter().any(|p| p == k));
     if let Some(p) = m.price.as_mut() {
         // An oversized table must not turn into a smaller one that happens to be all zeros.
         let bad = p.extra.len() > MAX_LIST || p.extra.keys().any(|k| k.len() > MAX_ITEM_LEN) || p.extra.values().any(|v| !v.is_finite());
@@ -254,33 +293,116 @@ fn sanitize(mut m: CatalogModel) -> Option<CatalogModel> {
     Some(m)
 }
 
-/// Fetches OpenRouter's public model list, converts it, writes the cache and returns the new catalog. Any failure
-/// leaves the cache file as it was. The caller decides whether to [`set_current`].
+/// Fetches OpenRouter's public model list (every page of it), converts it, writes the cache and returns the new
+/// catalog. Any failure leaves the cache file as it was. The caller decides whether to [`set_current`].
 pub async fn refresh(client: &reqwest::Client, dir: &Path) -> Result<Catalog, String> { refresh_from(client, DEFAULT_ORIGIN, dir).await }
 
 /// [`refresh`] against another origin (`{base}/api/v1/models`), for tests.
 pub async fn refresh_from(client: &reqwest::Client, base: &str, dir: &Path) -> Result<Catalog, String> {
-    let url = format!("{}/api/v1/models", base.trim_end_matches('/'));
-    // Anonymous: the client's own User-Agent and nothing else is sent.
-    let mut resp = client.get(&url).timeout(std::time::Duration::from_secs(60)).send().await.map_err(|e| if e.is_timeout() { "OpenRouter did not answer in time".to_string() } else { "could not reach OpenRouter".to_string() })?;
-    if !resp.status().is_success() {
-        return Err(format!("OpenRouter answered {}", resp.status().as_u16()));
-    }
-    if resp.content_length().is_some_and(|n| n > MAX_ANSWER_BYTES as u64) {
-        return Err("the model list is larger than expected".into());
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|_| "the connection to OpenRouter broke".to_string())? {
-        if body.len().saturating_add(chunk.len()) > MAX_ANSWER_BYTES {
-            return Err("the model list is larger than expected".into());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    let catalog = convert_answer(&body, now_ms())?;
+    let rows = fetch_all(client, base).await?;
+    let catalog = convert_rows(&rows, now_ms())?;
     let text = snapshot_text(&catalog)?;
     let dir = dir.to_path_buf();
     tokio::task::spawn_blocking(move || write_atomic(&dir, text.as_bytes())).await.map_err(|e| format!("catalog refresh stopped: {e}"))??;
     Ok(catalog)
+}
+
+/// Every row of `{base}/api/v1/models`. The first page is asked for as it is; after it come the pages `links.next`
+/// names (on the same site and path only), or, without a link, `?offset=<rows so far>` while `total_count` says
+/// more rows exist. A list that ends before `total_count` is an error, never a shorter catalog.
+async fn fetch_all(client: &reqwest::Client, base: &str) -> Result<Vec<Value>, String> {
+    let first = reqwest::Url::parse(&format!("{}/api/v1/models", base.trim_end_matches('/'))).map_err(|_| "the model list address is not a URL".to_string())?;
+    let mut url = first.clone();
+    let mut rows: Vec<Value> = Vec::new();
+    let mut fetched: HashSet<String> = HashSet::new();
+    // One budget for the whole list, so many pages cannot add up to more than one oversized answer.
+    let mut budget = MAX_ANSWER_BYTES;
+    for _ in 0..MAX_PAGES {
+        fetched.insert(url.as_str().to_string());
+        let body = fetch_page(client, url.clone(), &mut budget).await?;
+        let page = parse_page(&body)?;
+        let got = page.rows.len();
+        rows.extend(page.rows);
+        if rows.len() > MAX_MODELS {
+            return Err("the model list is larger than expected".into());
+        }
+        match next_page(&first, page.next.as_deref(), page.total, rows.len(), got)? {
+            None => return Ok(rows),
+            Some(next) if fetched.contains(next.as_str()) => return Err("OpenRouter's model list pages go round in a circle".into()),
+            Some(next) => url = next,
+        }
+    }
+    Err("OpenRouter's model list has more pages than expected".into())
+}
+
+/// One page, read up to what is left of `budget` (which it uses up).
+async fn fetch_page(client: &reqwest::Client, url: reqwest::Url, budget: &mut usize) -> Result<Vec<u8>, String> {
+    // Anonymous: the client's own User-Agent and nothing else is sent.
+    let mut resp = client.get(url).timeout(std::time::Duration::from_secs(60)).send().await.map_err(|e| if e.is_timeout() { "OpenRouter did not answer in time".to_string() } else { "could not reach OpenRouter".to_string() })?;
+    if !resp.status().is_success() {
+        return Err(format!("OpenRouter answered {}", resp.status().as_u16()));
+    }
+    let too_big = || "the model list is larger than expected".to_string();
+    if resp.content_length().is_some_and(|n| n > *budget as u64) {
+        return Err(too_big());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|_| "the connection to OpenRouter broke".to_string())? {
+        if body.len().saturating_add(chunk.len()) > *budget {
+            return Err(too_big());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    *budget -= body.len();
+    Ok(body)
+}
+
+/// One page of OpenRouter's answer: its rows, `links.next` and `total_count`.
+struct Page {
+    rows: Vec<Value>,
+    next: Option<String>,
+    total: Option<u64>,
+}
+
+fn parse_page(body: &[u8]) -> Result<Page, String> {
+    let mut v: Value = serde_json::from_slice(body).map_err(|_| "OpenRouter's model list is not JSON".to_string())?;
+    let Some(Value::Array(rows)) = v.get_mut("data").map(Value::take) else { return Err("OpenRouter's answer has no model list".into()) };
+    let next = match v.pointer("/links/next") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(Value::String(s)) if s.len() <= MAX_LINK_LEN => Some(s.trim().to_string()),
+        Some(_) => return Err("OpenRouter's next-page link is not usable".into()),
+    };
+    Ok(Page { rows, next, total: v.get("total_count").and_then(Value::as_u64) })
+}
+
+/// Where the rest of the list is, or `None` when it is complete. `listed` counts every row so far, `got` this page's.
+fn next_page(first: &reqwest::Url, next: Option<&str>, total: Option<u64>, listed: usize, got: usize) -> Result<Option<reqwest::Url>, String> {
+    // An empty page ends the list whatever it links to.
+    if got > 0 {
+        if let Some(link) = next {
+            let url = first.join(link).map_err(|_| "OpenRouter's next-page link is not usable".to_string())?;
+            let same_list = url.scheme() == first.scheme()
+                && url.host_str() == first.host_str()
+                && url.port_or_known_default() == first.port_or_known_default()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.path().trim_end_matches('/') == first.path();
+            if !same_list {
+                return Err("OpenRouter's next-page link leaves its model list".into());
+            }
+            return Ok(Some(url));
+        }
+        if total.is_some_and(|t| (listed as u64) < t) {
+            let mut url = first.clone();
+            url.query_pairs_mut().append_pair("offset", &listed.to_string());
+            return Ok(Some(url));
+        }
+    }
+    match total {
+        Some(t) if (listed as u64) < t => Err(format!("OpenRouter's model list ended after {listed} of {t} models")),
+        _ => Ok(None),
+    }
 }
 
 fn now_ms() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)) }
@@ -305,11 +427,14 @@ fn write_atomic(dir: &Path, bytes: &[u8]) -> Result<(), String> {
     done.map_err(fail)
 }
 
-/// OpenRouter's `/api/v1/models` answer as catalog rows. The mapping is `script/gen-catalog.py`'s; the answer is
-/// untrusted, so every field is optional, bounded and type-checked. A row without an id is skipped.
-fn convert_answer(body: &[u8], snapshot_ms: u64) -> Result<Catalog, String> {
-    let v: Value = serde_json::from_slice(body).map_err(|_| "OpenRouter's model list is not JSON".to_string())?;
-    let data = v.get("data").and_then(Value::as_array).ok_or("OpenRouter's answer has no model list")?;
+/// One page of OpenRouter's `/api/v1/models` answer as catalog rows (what [`convert_rows`] makes of its `data`).
+#[cfg(test)]
+fn convert_answer(body: &[u8], snapshot_ms: u64) -> Result<Catalog, String> { convert_rows(&parse_page(body)?.rows, snapshot_ms) }
+
+/// The rows of OpenRouter's `/api/v1/models` answer (all pages) as the catalog. The mapping is
+/// `script/gen-catalog.py`'s; the answer is untrusted, so every field is optional, bounded and type-checked. A row
+/// without an id is skipped, and a row listed twice (pages may overlap) counts once.
+fn convert_rows(data: &[Value], snapshot_ms: u64) -> Result<Catalog, String> {
     let mut seen = HashSet::new();
     let mut models: Vec<CatalogModel> = data.iter().take(MAX_MODELS).filter_map(row_from_answer).filter_map(sanitize).filter(|m| seen.insert(m.id.clone())).collect();
     if models.len() < MIN_MODELS {
@@ -394,6 +519,7 @@ fn row_from_answer(m: &Value) -> Option<CatalogModel> {
         input: modalities("input_modalities", "text"),
         output: modalities("output_modalities", "text"),
         tools: sp.contains("tools"),
+        params: kept_params(|k| sp.contains(k)),
         reasoning: RawReasoning {
             supported: sp.contains("reasoning") || truthy(r),
             mandatory: truthy(rf("mandatory")),
@@ -778,6 +904,177 @@ mod tests {
         assert!(!d.reasoning.supported && d.open, "a string is not a reasoning object; a non-empty string is truthy for the open flag");
     }
 
+    // ── request parameters and the facts they give ──
+
+    const STRUCTURED: &str = r#"{"id":"acme/structured","name":"Acme S","context_length":8192,"created":1760000000,
+        "architecture":{"input_modalities":["text"],"output_modalities":["text"]},
+        "pricing":{"prompt":"0.000001","completion":"0.000002","web_search":"0.01"},
+        "supported_parameters":["web_search_options","max_tokens","structured_outputs","tool_choice","tools","seed"]}"#;
+    const JSON_MODE: &str = r#"{"id":"acme/json-mode","name":"Acme J","context_length":4096,"supported_parameters":["response_format","temperature"]}"#;
+    const SEARCHER: &str = r#"{"id":"perplexity/sonar","name":"Perplexity: Sonar","context_length":127072,
+        "architecture":{"input_modalities":["text","image"],"output_modalities":["text"]},
+        "pricing":{"prompt":"0.000001","completion":"0.000001","web_search":"0.005"},"supported_parameters":["web_search_options"]}"#;
+    const PAINTER: &str = r#"{"id":"acme/painter","name":"Painter","architecture":{"input_modalities":["text","image"],"output_modalities":["image","text"]},
+        "pricing":{"prompt":"0.0000003","completion":"0.0000025","image":"0.001238","image_output":"0.00003","request":"0"},
+        "supported_parameters":["response_format","max_tokens"],"top_provider":{"context_length":32768,"max_completion_tokens":0}}"#;
+
+    #[test]
+    fn kept_parameters_give_the_structured_output_fact_and_nothing_about_search() {
+        let c = convert_answer(answer(&[STRUCTURED, JSON_MODE, SEARCHER, GLM, VISION_FREE], 60).as_bytes(), 0).unwrap();
+        let s = c.get("acme/structured").unwrap();
+        assert_eq!(s.params, ["tools", "tool_choice", "structured_outputs", "web_search_options"], "the kept ones, in KEPT_PARAMS order");
+        assert!(s.has_param("structured_outputs") && !s.has_param("seed"));
+        let caps = s.caps();
+        assert_eq!(caps.native.get(Capability::StructuredOutput), Some(&NativeFact::yes(FactSource::Catalog)));
+        assert_eq!(caps.native.get(Capability::WebSearch), None, "web_search_options and a search price are not native search");
+        assert_eq!(caps.native.len(), 1);
+        assert_eq!(c.get("acme/json-mode").unwrap().caps().native.has(Capability::StructuredOutput), Some(true), "response_format counts");
+        let sonar = c.get("perplexity/sonar").unwrap().caps();
+        assert_eq!(sonar.native.has(Capability::StructuredOutput), Some(false), "parameters known, none for structured output");
+        assert_eq!(sonar.native.get(Capability::WebSearch), None);
+        let glm = c.get("z-ai/glm-4.6").unwrap();
+        assert_eq!(glm.params, ["tools", "reasoning"]);
+        assert_eq!(glm.caps().native.has(Capability::StructuredOutput), Some(false));
+        // A row with none of the kept parameters says nothing: it cannot be told from a row written before them.
+        let v = c.get("~vendor/some-vision:free").unwrap();
+        assert!(v.params.is_empty() && v.caps().native.is_empty());
+
+        // Resolved: structured output is native for the row that lists it; search stays Malachite's (or unavailable).
+        let services = mlc_protocol::HarnessServices { web_search: Some("Brave Search".into()), ..Default::default() };
+        let r = mlc_protocol::capability::resolve(&ProviderId::OpenRouter, &caps, &services);
+        assert!(r.is_native(Capability::StructuredOutput));
+        assert_eq!(r.get(Capability::WebSearch).map(|i| i.resolution.tool()), Some(Some("web_search")));
+        assert!(!mlc_protocol::capability::resolve(&ProviderId::OpenRouter, &sonar, &services).is_native(Capability::StructuredOutput));
+    }
+
+    #[test]
+    fn params_round_trip_through_the_cache_and_an_old_cache_without_them_still_loads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fresh = convert_answer(answer(&[STRUCTURED], 60).as_bytes(), 7).unwrap();
+        let text = snapshot_text(&fresh).unwrap();
+        assert_eq!(text.matches(r#""params""#).count(), 1, "a row without parameters is written without the key");
+        write_cache(tmp.path(), &text);
+        let back = load_cache(tmp.path()).unwrap();
+        let (a, b) = (back.get("acme/structured").unwrap(), fresh.get("acme/structured").unwrap());
+        assert_eq!((&a.params, a.caps()), (&b.params, b.caps()));
+
+        // A cache written before params existed: every row loads, and structured output is unknown, not "no".
+        let old = (0..55).map(|i| format!(r#"{{"id":"v/m{i}","name":"M{i}","vendor":"v","tools":true,"in":["text","image"],"out":["text"]}}"#)).collect::<Vec<_>>().join(",");
+        write_cache(tmp.path(), &format!(r#"{{"snapshot_ms":5,"models":[{old}]}}"#));
+        let c = load_cache(tmp.path()).unwrap();
+        assert_eq!(c.models.len(), 55);
+        for m in &c.models {
+            let caps = m.caps();
+            assert!(m.params.is_empty() && caps.native.is_empty(), "{}", m.id);
+            let facts = mlc_protocol::capability::model_facts(&ProviderId::OpenRouter, &caps);
+            assert_eq!(facts.get(Capability::StructuredOutput), None);
+            assert_eq!(facts.has(Capability::ImageIn), Some(true), "the rest of the row still says what it did");
+        }
+    }
+
+    #[test]
+    fn hostile_params_are_bounded() {
+        let junk: Vec<String> = (0..1000).map(|i| format!("\"p{i}\"")).collect();
+        let long = "s".repeat(10_000);
+        let row = format!(r#"{{"id":"a/params","supported_parameters":[1,null,{{"x":1}},"{long}",{},"tools","tools","structured_outputs","TOOLS"]}}"#, junk.join(","));
+        let not_a_list = r#"{"id":"a/string","supported_parameters":"structured_outputs,tools"}"#;
+        let c = convert_answer(answer(&[&row, not_a_list], 60).as_bytes(), 0).unwrap();
+        assert_eq!(c.get("a/params").unwrap().params, ["tools", "structured_outputs"]);
+        assert!(c.get("a/string").unwrap().params.is_empty());
+
+        // The cache is untrusted too: unknown, repeated and over-long entries go, and the order is fixed.
+        let tmp = tempfile::tempdir().unwrap();
+        let rows = (0..50).map(|i| format!(r#"{{"id":"v/m{i}","name":"M{i}","vendor":"v"}}"#)).collect::<Vec<_>>().join(",");
+        let many = (0..1000).map(|i| format!("\"x{i}\"")).collect::<Vec<_>>().join(",");
+        let p = format!(r#"{{"id":"v/p","name":"P","vendor":"v","params":[{many},"{long}","response_format","tools","response_format"]}}"#);
+        let bad = r#"{"id":"v/bad","name":"B","vendor":"v","params":[1,2]}"#;
+        write_cache(tmp.path(), &format!(r#"{{"models":[{rows},{p},{bad}]}}"#));
+        let c = load_cache(tmp.path()).unwrap();
+        assert_eq!(c.get("v/p").unwrap().params, ["tools", "response_format"]);
+        assert!(c.get("v/bad").is_none(), "a row of the wrong shape is dropped, the rest stay");
+        assert_eq!(c.models.len(), 51);
+    }
+
+    // ── the generator script makes the same rows ──
+
+    /// Runs `cmd` in its own process group, tagged and reported like every child, and waits at most 30 s.
+    fn run_bounded(cmd: &mut std::process::Command) -> std::process::Output {
+        use mlc_protocol::subzero::{report_spawn, tag_env_here, LifetimeKind, ProcOwner, Spawned};
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+        let owner = ProcOwner::Other("test:gen-catalog".into());
+        let deadline = now_ms() + 30_000;
+        cmd.envs(tag_env_here(&owner, LifetimeKind::Bounded, Some(deadline), None))
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        report_spawn(Spawned { pid: child.id(), owner, lifetime: LifetimeKind::Bounded, deadline_ms: Some(deadline), signature: None });
+        // The answer is small (well under a pipe's buffer), so waiting before reading cannot block the child.
+        let started = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if started.elapsed() > std::time::Duration::from_secs(30) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the script did not finish in 30 s");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        child.stdout.take().unwrap().read_to_end(&mut stdout).unwrap();
+        child.stderr.take().unwrap().read_to_end(&mut stderr).unwrap();
+        std::process::Output { status, stdout, stderr }
+    }
+
+    /// Equal JSON, numbers to 1e-9 (Python rounds in decimal, Rust in binary).
+    fn assert_same_json(a: &Value, b: &Value, at: &str) {
+        match (a, b) {
+            (Value::Number(x), Value::Number(y)) => {
+                let (x, y) = (x.as_f64().unwrap(), y.as_f64().unwrap());
+                assert!((x - y).abs() <= 1e-9 * x.abs().max(1.0), "{at}: {x} != {y}");
+            }
+            (Value::Array(x), Value::Array(y)) => {
+                assert_eq!(x.len(), y.len(), "{at}");
+                for (i, (x, y)) in x.iter().zip(y).enumerate() {
+                    assert_same_json(x, y, &format!("{at}[{i}]"));
+                }
+            }
+            (Value::Object(x), Value::Object(y)) => {
+                let keys = |o: &serde_json::Map<String, Value>| o.keys().cloned().collect::<std::collections::BTreeSet<_>>();
+                assert_eq!(keys(x), keys(y), "{at}");
+                for (k, v) in x {
+                    assert_same_json(v, &y[k], &format!("{at}.{k}"));
+                }
+            }
+            _ => assert_eq!(a, b, "{at}"),
+        }
+    }
+
+    #[test]
+    fn the_generator_script_makes_the_same_rows_as_the_refresh() {
+        let Some(python) = ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"].into_iter().map(Path::new).find(|p| p.exists()) else {
+            eprintln!("python3 not found; skipping");
+            return;
+        };
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../script/gen-catalog.py");
+        let dup = r#"{"id":"acme/json-mode","name":"Second copy","supported_parameters":["tools"]}"#;
+        let body = answer(&[GLM, VISION_FREE, ROUTER, STRUCTURED, JSON_MODE, SEARCHER, PAINTER, dup], 50);
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("answer.json");
+        std::fs::write(&file, &body).unwrap();
+        let out = run_bounded(std::process::Command::new(python).arg("-I").arg(&script).arg("--convert").arg(&file));
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let from_script = &doc["models"];
+        let from_rust = serde_json::to_value(&convert_answer(body.as_bytes(), 0).unwrap().models).unwrap();
+        assert_eq!(from_script.as_array().map(Vec::len), Some(57), "every row once");
+        assert_same_json(from_script, &from_rust, "models");
+    }
+
     // ── cache ──
 
     fn write_cache(dir: &Path, body: &str) {
@@ -824,15 +1121,19 @@ mod tests {
     // ── refresh against a local fake server ──
 
     /// Answers every request with `status` and `body`; returns the origin and the raw request heads it saw.
-    async fn serve(status: u16, body: String) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+    async fn serve(status: u16, body: String) -> (String, std::sync::Arc<Mutex<Vec<String>>>) { serve_with(move |_| (status, body.clone())).await }
+
+    /// Answers each request with what `route` gives for its target (`/api/v1/models?offset=30`).
+    async fn serve_with(route: impl Fn(&str) -> (u16, String) + Send + Sync + 'static) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", l.local_addr().unwrap());
         let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
         let s2 = seen.clone();
+        let route = std::sync::Arc::new(route);
         tokio::spawn(async move {
             loop {
                 let Ok((mut sock, _)) = l.accept().await else { return };
-                let (seen, body) = (s2.clone(), body.clone());
+                let (seen, route) = (s2.clone(), route.clone());
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     let mut chunk = [0u8; 4096];
@@ -842,7 +1143,10 @@ mod tests {
                             Ok(n) => buf.extend_from_slice(&chunk[..n]),
                         }
                     }
-                    seen.lock().unwrap().push(String::from_utf8_lossy(&buf).to_string());
+                    let head = String::from_utf8_lossy(&buf).to_string();
+                    let target = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                    seen.lock().unwrap().push(head);
+                    let (status, body) = route(&target);
                     let head = format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
                     let _ = sock.write_all(head.as_bytes()).await;
                     let _ = sock.write_all(body.as_bytes()).await;
@@ -928,10 +1232,118 @@ mod tests {
         assert!(!tmp.path().join(CACHE_FILE).exists());
     }
 
+    // ── paging ──
+
+    /// A page of filler rows `from..to` (the same rows [`answer`] makes) with `extra` members after `data`.
+    fn page(from: usize, to: usize, extra: &str) -> String {
+        let rows: Vec<String> = (from..to).map(|i| format!(r#"{{"id":"filler/model-{i:03}","name":"Filler {i}","context_length":8192}}"#)).collect();
+        let extra = if extra.is_empty() { String::new() } else { format!(",{extra}") };
+        format!(r#"{{"data":[{}]{extra}}}"#, rows.join(","))
+    }
+
+    fn targets(seen: &Mutex<Vec<String>>) -> Vec<String> { seen.lock().unwrap().iter().map(|h| h.split_whitespace().nth(1).unwrap_or("").to_string()).collect() }
+
+    #[tokio::test]
+    async fn refresh_follows_next_links_and_offsets_so_a_long_list_is_never_cut() {
+        // links.next: relative, then absolute on the same site; the last page has none.
+        let site: std::sync::Arc<OnceLock<String>> = std::sync::Arc::new(OnceLock::new());
+        let s2 = site.clone();
+        let (origin, seen) = serve_with(move |t| match t {
+            "/api/v1/models" => (200, page(0, 30, r#""links":{"next":"/api/v1/models?offset=30"}"#)),
+            "/api/v1/models?offset=30" => (200, page(30, 45, &format!(r#""links":{{"next":"{}/api/v1/models?offset=45"}}"#, s2.get().unwrap()))),
+            "/api/v1/models?offset=45" => (200, page(45, 60, r#""links":{"next":null},"total_count":60"#)),
+            _ => (404, "{}".into()),
+        })
+        .await;
+        site.set(origin.clone()).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let c = refresh_from(&client(), &origin, tmp.path()).await.unwrap();
+        assert_eq!(c.models.len(), 60);
+        assert_eq!(targets(&seen), ["/api/v1/models", "/api/v1/models?offset=30", "/api/v1/models?offset=45"]);
+        for head in seen.lock().unwrap().iter() {
+            let head = head.to_ascii_lowercase();
+            assert!(!head.contains("authorization") && !head.contains("cookie"), "every page is fetched anonymously: {head}");
+        }
+        assert_eq!(load_cache(tmp.path()).map(|c| c.models.len()), Some(60));
+
+        // No link but a total: offsets until the total is reached; rows two pages share count once.
+        let (origin, seen) = serve_with(|t| match t {
+            "/api/v1/models" => (200, page(0, 40, r#""total_count":70"#)),
+            "/api/v1/models?offset=40" => (200, page(35, 70, r#""total_count":70"#)),
+            _ => (404, "{}".into()),
+        })
+        .await;
+        let c = refresh_from(&client(), &origin, tmp.path()).await.unwrap();
+        assert_eq!(c.models.len(), 70);
+        assert_eq!(targets(&seen), ["/api/v1/models", "/api/v1/models?offset=40"]);
+    }
+
+    #[tokio::test]
+    async fn a_list_that_ends_early_or_pages_off_site_is_refused_and_the_cache_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (good, _) = serve(200, answer(&[GLM], 60)).await;
+        refresh_from(&client(), &good, tmp.path()).await.unwrap();
+        let before = std::fs::read(tmp.path().join(CACHE_FILE)).unwrap();
+        type Route = fn(&str) -> (u16, String);
+        let cases: [(Route, &str, usize); 7] = [
+            // The total says 100, the second page is empty.
+            (|t| (200, if t == "/api/v1/models" { page(0, 60, r#""total_count":100"#) } else { page(0, 0, r#""total_count":100"#) }), "ended after 60 of 100", 2),
+            // The second page fails.
+            (|t| if t == "/api/v1/models" { (200, page(0, 60, r#""links":{"next":"/api/v1/models?offset=60"}"#)) } else { (503, "{}".into()) }, "503", 2),
+            // Another site, another path, a link that is not text: not followed.
+            (|_| (200, page(0, 60, r#""links":{"next":"http://evil.invalid/api/v1/models?offset=60"}"#)), "leaves", 1),
+            (|_| (200, page(0, 60, r#""links":{"next":"/api/v1/keys"}"#)), "leaves", 1),
+            (|_| (200, page(0, 60, r#""links":{"next":7}"#)), "not usable", 1),
+            // Pages that link back to the first.
+            (|t| (200, if t == "/api/v1/models" { page(0, 30, r#""links":{"next":"?offset=30"}"#) } else { page(30, 60, r#""links":{"next":"/api/v1/models"}"#) }), "circle", 2),
+            // A list that never ends.
+            (|t| {
+                let at: usize = t.split("offset=").nth(1).and_then(|n| n.parse().ok()).unwrap_or(0);
+                (200, page(at, at + 1, &format!(r#""links":{{"next":"/api/v1/models?offset={}"}}"#, at + 1)))
+            }, "more pages", MAX_PAGES),
+        ];
+        for (route, want, requests) in cases {
+            let (origin, seen) = serve_with(route).await;
+            let err = refresh_from(&client(), &origin, tmp.path()).await.unwrap_err();
+            assert!(err.contains(want), "{want}: {err}");
+            assert_eq!(seen.lock().unwrap().len(), requests, "{want}: {:?}", targets(&seen));
+            assert_eq!(std::fs::read(tmp.path().join(CACHE_FILE)).unwrap(), before, "{want}");
+        }
+    }
+
+    #[test]
+    fn the_next_page_is_on_the_same_list_or_there_is_none() {
+        let first = reqwest::Url::parse("https://openrouter.ai/api/v1/models").unwrap();
+        let next = |link: Option<&str>, total: Option<u64>, listed: usize, got: usize| next_page(&first, link, total, listed, got).map(|u| u.map(String::from));
+        assert_eq!(next(None, None, 500, 500), Ok(None));
+        assert_eq!(next(None, Some(500), 500, 500), Ok(None));
+        assert_eq!(next(Some("/api/v1/models?offset=500&limit=500"), None, 500, 500), Ok(Some("https://openrouter.ai/api/v1/models?offset=500&limit=500".into())));
+        assert_eq!(next(Some("?offset=500"), Some(900), 500, 500), Ok(Some("https://openrouter.ai/api/v1/models?offset=500".into())), "the link wins over the total");
+        assert_eq!(next(Some("https://openrouter.ai:443/api/v1/models/?offset=9"), None, 9, 9), Ok(Some("https://openrouter.ai/api/v1/models/?offset=9".into())));
+        assert_eq!(next(None, Some(900), 500, 500), Ok(Some("https://openrouter.ai/api/v1/models?offset=500".into())));
+        // An empty page ends the list: complete, or an error when the total says more.
+        assert_eq!(next(Some("/api/v1/models?offset=500"), None, 500, 0), Ok(None));
+        assert!(next(None, Some(900), 500, 0).unwrap_err().contains("500 of 900"));
+        for bad in [
+            "http://openrouter.ai/api/v1/models?offset=1",
+            "https://evil.example/api/v1/models",
+            "https://openrouter.ai.evil.example/api/v1/models",
+            "//evil.example/api/v1/models",
+            "https://user:pw@openrouter.ai/api/v1/models",
+            "https://openrouter.ai:8443/api/v1/models",
+            "/api/v1/keys",
+            "/api/v1/models/../keys",
+            "https://openrouter.ai/api/v1/models-other",
+        ] {
+            assert!(next(Some(bad), None, 1, 1).is_err(), "{bad}");
+        }
+    }
+
     // ── the catalog in use ──
 
     #[test]
     fn set_current_replaces_what_openrouter_models_lists() {
+        let _one_at_a_time = TEST_CURRENT.lock().unwrap_or_else(|e| e.into_inner());
         let mut c = Catalog::embedded().clone();
         let n = c.models.len();
         c.models.push(CatalogModel { id: "probe/set-current-marker".into(), name: "Marker".into(), vendor: "probe".into(), output: vec!["text".into()], ..Default::default() });
