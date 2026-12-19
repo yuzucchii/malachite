@@ -54,8 +54,8 @@ async fn plain_reply() {
     assert_eq!(req.turns, vec![Turn::user("hi")]);
     // Everything but `delegate` (no subscription CLI in this env), memory (none here), spawning and the web (not
     // configured here: spawn_agent, list_children, fire_child, run_workflow, workflow_status, cancel_workflow,
-    // web_search, web_fetch).
-    assert_eq!(req.tools.len(), ALL_TOOLS.len() - 1 - MEMORY_TOOLS.len() - 8);
+    // web_search, web_fetch) and the eight tools of skills, plans and media (their flags are off in this env).
+    assert_eq!(req.tools.len(), ALL_TOOLS.len() - 1 - MEMORY_TOOLS.len() - 8 - 8);
     assert!(req.tools.iter().all(|t| t.name != "delegate"));
 
     // Agent is idle again and counted tokens.

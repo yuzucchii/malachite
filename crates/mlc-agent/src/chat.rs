@@ -9,6 +9,8 @@ use crate::tools::{agent_tool_defs_for, first_line, run_tool};
 use crate::writer::{CancelToken, MessageWriter};
 use futures::StreamExt;
 use mlc_llm::{estimate_tokens, ChatBackend, ChatEvent, ChatRequest, Content, LlmError, Role, Turn, Usage};
+use crate::env::{GeneratedMedia, ReplyState};
+use mlc_protocol::skills::hold;
 use mlc_protocol::{AgentId, AgentState, Author, Message, MessageId, MessageStatus, Part};
 use std::sync::Arc;
 
@@ -28,6 +30,8 @@ pub(crate) struct ChatState {
     pub(crate) compaction: compaction::CompactState,
     /// The assembled static prompt (docs/specs/providers.md §9.1).
     pub(crate) inject: inject::InjectCache,
+    /// The loaded-skills block the last turn showed (`Part::ContextInjected`), to announce a change once.
+    skills_seen: Option<String>,
 }
 
 impl ChatState {
@@ -42,6 +46,7 @@ impl ChatState {
             guard: Default::default(),
             compaction: Default::default(),
             inject: Default::default(),
+            skills_seen: None,
         }
     }
 
@@ -61,6 +66,8 @@ impl ChatState {
 
 enum Outcome {
     Done,
+    /// Ended because the agent kept hitting things that wait for the owner (`HELD:` / `DENIED:` results in a row).
+    Waiting,
     Cancelled,
     Failed(String),
 }
@@ -75,6 +82,28 @@ async fn rate_wait(attempt: u32, hint_ms: Option<u64>, cancel: &CancelToken) -> 
         _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => true,
         _ = cancel.cancelled() => false,
     }
+}
+
+/// Names of the skills in a loaded-skills block (`### name (hash)` headings), for the context chip.
+fn skill_names(block: &str) -> Vec<&str> {
+    block.lines().filter_map(|l| l.strip_prefix("### ")).filter_map(|l| l.split_whitespace().next()).collect()
+}
+
+/// Read the loaded-skills block for the system prompt, and show a chip when it changed since the last look. Never for
+/// the Chordinator, and only where the skill tools are offered.
+async fn refresh_skills(core: &Core, st: &mut ChatState, w: &mut MessageWriter, ctx: &AgentCtx, enabled: bool) -> Option<String> {
+    if !enabled {
+        return None;
+    }
+    let block = core.env.loaded_skills_prompt(ctx).await.map(|b| b.trim().to_string()).filter(|b| !b.is_empty());
+    if block != st.skills_seen {
+        if let Some(b) = &block {
+            let names = skill_names(b);
+            w.push(Part::ContextInjected { summary: format!("Skills: {}", names.join(", ")), tokens: estimate_tokens(b) });
+        }
+        st.skills_seen = block.clone();
+    }
+    block
 }
 
 fn push_text(content: &mut Vec<Content>, t: &str) {
@@ -131,9 +160,15 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
 
     let tools = guard::tools_for(&eff, agent_tool_defs_for(&*core.env, &ctx0, false));
     let role = if coordinator { Some(core.env.coordinator_prompt(&ctx0).await) } else { None };
+    let offered = |n: &str| tools.iter().any(|t| t.name == n);
     let prompt_opts = PromptOptions {
-        delegates: if tools.iter().any(|t| t.name == "delegate") { core.env.delegates() } else { vec![] },
+        delegates: if offered("delegate") { core.env.delegates() } else { vec![] },
+        decisions: offered("submit_plan"),
+        skills: offered("skill_load"),
+        media: offered("send_media"),
     };
+    let skills_on = prompt_opts.skills && !coordinator;
+    let mut skills_text = refresh_skills(core, st, &mut w, &ctx0, skills_on).await;
     let tools_tokens = estimate_tokens(&serde_json::to_string(&tools).unwrap_or_default()) as u64;
     // Read once per turn, so a soul the owner edits between turns takes effect on the next one.
     let (model, effort, spec_prompt, soul) = {
@@ -148,6 +183,10 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
     let mut step = 0u32;
     // Summary of a successful `finish_task` (ends the turn after its batch).
     let mut finish: Option<String> = None;
+    // Files a model produced itself (`ChatEvent::Media`) this turn.
+    let mut generated = 0usize;
+    // Set when the blocked-result counter says the owner has to act: nothing more runs, the turn ends.
+    let mut waiting = false;
 
     'steps: loop {
         if cancel.is_cancelled() {
@@ -160,7 +199,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
             break;
         }
         let ctx = core.ctx();
-        let system = inject::system(st.repo_map.as_deref(), &mut st.inject, &ctx, inject::SpecTexts { role: spec_prompt.as_deref(), soul: soul.as_deref() }, &prompt_opts, role.as_deref(), &eff);
+        let system = inject::system(st.repo_map.as_deref(), &mut st.inject, &ctx, inject::SpecTexts { role: spec_prompt.as_deref(), soul: soul.as_deref(), skills: skills_text.as_deref() }, &prompt_opts, role.as_deref(), &eff);
 
         // Compaction at the threshold.
         let est = estimate_tokens(&system) as u64 + compaction::estimate_turns(&st.transcript) + tools_tokens;
@@ -248,8 +287,23 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
                         st.last_prompt_tokens = u.input_tokens + u.output_tokens;
                     }
                     ChatEvent::Done { .. } => break,
-                    // TODO(L3, docs/specs/skills.md section 10): store with `env.store_media` and push `Part::Attachment`.
-                    ChatEvent::Media { .. } => {}
+                    // A file the model produced: stored and shown as an attachment of this message. It never enters the
+                    // conversation text or the turns (the model cannot read it back, and it would not survive masking).
+                    ChatEvent::Media { mime, name, data } => {
+                        if generated >= mlc_protocol::media::MAX_ITEMS_PER_REPLY {
+                            continue;
+                        }
+                        generated += 1;
+                        match core.env.store_media(&ctx0, GeneratedMedia { mime, name, data }).await {
+                            Ok(attachment) => {
+                                w.push(Part::Attachment { attachment });
+                            }
+                            Err(e) => {
+                                tracing::warn!("storing generated media failed: {e:#}");
+                                w.text("\n\n_(A file the model produced could not be saved.)_");
+                            }
+                        }
+                    }
                 },
             }
         }
@@ -289,9 +343,9 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         let mut results: Vec<Content> = vec![];
         let mut cancelled_at: Option<usize> = None;
         for (i, (call_id, name, args)) in calls.iter().enumerate() {
-            if finish.is_some() {
-                // Nothing runs after `finish_task`.
-                let output = "Not run: the task was already finished.".to_string();
+            if finish.is_some() || waiting {
+                // Nothing runs after `finish_task`, or once the turn is stopped to wait for the owner.
+                let output = if waiting { "Not run: the turn stopped to wait for the owner.".to_string() } else { "Not run: the task was already finished.".to_string() };
                 let input = serde_json::from_str(args).unwrap_or_else(|_| serde_json::Value::String(args.clone()));
                 w.push(Part::ToolCall { call_id: call_id.clone(), name: name.clone(), input });
                 w.push(Part::ToolResult { call_id: call_id.clone(), output: output.clone(), is_error: true });
@@ -305,14 +359,22 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
                     parsed = Ok(fixed);
                 }
             let shown = parsed.as_ref().map(Clone::clone).unwrap_or_else(|_| serde_json::Value::String(args.clone()));
-            w.push(Part::ToolCall { call_id: call_id.clone(), name: name.clone(), input: shown });
+            w.push(Part::ToolCall { call_id: call_id.clone(), name: name.clone(), input: shown.clone() });
             let verdict = match &parsed {
                 Ok(input) => guard::before_call(&mut st.guard, &eff, name, input),
                 Err(_) => guard::Verdict::Allow,
             };
+            // What the call came to: the text, whether it is an error, the commit it made, how a skill/plan/media tool
+            // ended, parts for the message, and whether the guard refused it instead of running it.
+            let mut state = ReplyState::Error;
+            let mut parts: Vec<Part> = vec![];
+            let mut guard_denied = false;
             let (output, is_error, commit) = match (parsed, verdict) {
                 (Err(e), _) => (guard::invalid_arguments_message(&eff, name, &e.to_string()), true, None),
-                (Ok(_), guard::Verdict::Deny(message)) => (message, true, None),
+                (Ok(_), guard::Verdict::Deny(message)) => {
+                    guard_denied = true;
+                    (message, true, None)
+                }
                 (Ok(input), verdict) => {
                     let input = match verdict {
                         guard::Verdict::Rewrite(v) => v,
@@ -332,6 +394,11 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
                             if r.finish.is_some() {
                                 finish = r.finish;
                             }
+                            state = r.state;
+                            if !r.output.is_error && state == ReplyState::Error {
+                                state = ReplyState::Done;
+                            }
+                            parts = r.parts;
                             (r.output.output, r.output.is_error, r.commit)
                         }
                         None => {
@@ -346,9 +413,20 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
                 Some(nudge) => format!("{output}\n\n{nudge}"),
                 None => output,
             };
+            if guard::observe(&mut st.guard, name, &shown, state, &output, guard_denied) {
+                waiting = true;
+            }
             w.push(Part::ToolResult { call_id: call_id.clone(), output: output.clone(), is_error });
             if let Some(cs) = commit {
                 w.push(Part::Commit { changeset: cs.id, summary: first_line(&cs.message).to_string(), files_changed: cs.files_changed });
+            }
+            // The caption and files of `send_media`, the card of a plan: after the result, in the agent's own message.
+            for part in parts {
+                w.push(part);
+            }
+            // A load or a plan can change the skills block: read it again for the next step.
+            if skills_on && matches!(name.as_str(), "skill_load" | "skill_install" | "submit_plan") {
+                skills_text = refresh_skills(core, st, &mut w, &ctx0, true).await;
             }
             results.push(Content::ToolResult { call_id: call_id.clone(), output, is_error });
         }
@@ -366,6 +444,11 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         }
         st.transcript.push(Turn { role: Role::User, content: results });
         if finish.is_some() {
+            break;
+        }
+        if waiting {
+            w.text(&format!("\n\n_({})_", hold::WAITING_NOTICE));
+            outcome = Outcome::Waiting;
             break;
         }
         core.set_state(AgentState::Thinking);
@@ -410,7 +493,7 @@ pub(crate) fn finish_turn_status(core: &Core, w: &mut MessageWriter, usage: Usag
 
 fn finish_turn(core: &Core, w: &mut MessageWriter, usage: Usage, outcome: Outcome) {
     let status = match outcome {
-        Outcome::Done => MessageStatus::Complete,
+        Outcome::Done | Outcome::Waiting => MessageStatus::Complete,
         Outcome::Cancelled => MessageStatus::Cancelled,
         Outcome::Failed(error) => MessageStatus::Failed { error },
     };

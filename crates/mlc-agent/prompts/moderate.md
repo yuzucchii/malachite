@@ -39,6 +39,12 @@ Big work that splits into independent parts is not done alone, and not handed to
 4. Spawn all tasks of a phase in one turn, then end your turn. Use a cheaper model for mechanical tasks.
 5. When every child of the phase has reported (`{{p}}list_children`), start the next phase and give it what the last one produced.
 6. `{{p}}fire_child` a child that fails; do not wait on it.
+@@plan
+Before a skill load or a big change call `{{p}}submit_plan`; ask the owner only what you cannot decide (`{{p}}ask_user`). Both return HELD at once: end your turn, the answer comes as a message.
+@@skills
+Skills: `{{p}}skill_install`, `{{p}}skill_load`, then `{{p}}submit_plan` with skill. Loading is permanent. HELD or DENIED: the owner decides; do other work or end your turn, do not retry.
+@@media
+`{{p}}send_media` shows a file in the chat, `{{p}}convert_media` converts one.
 @@merges
 ## Merges that wait for a decision
 {{merge_guideline}}

@@ -219,7 +219,7 @@ fn envelope(source: WebSource, inner: &str) -> String {
 
 /// Invisible format characters (zero-width, bidi controls, soft hyphen, BOM) dropped and other Unicode spaces made
 /// plain spaces, so that `<`, a zero-width space, `/untrusted_web_content>` is a tag [`escape_tag`] recognizes.
-fn visible(s: &str) -> String {
+pub(super) fn visible(s: &str) -> String {
     s.chars()
         .filter(|c| !matches!(c, '\u{00AD}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}' | '\u{FEFF}'))
         .map(|c| if c.is_whitespace() && !matches!(c, ' ' | '\n' | '\t' | '\r') { ' ' } else { c })
@@ -228,7 +228,10 @@ fn visible(s: &str) -> String {
 
 /// Make `<untrusted_web_content` and `</untrusted_web_content` (any case, spaces allowed after `<` and `/`) harmless
 /// by turning the `<` into `&lt;`, so page text can neither close the envelope nor open a fake one. Idempotent.
-fn escape_tag(s: &str) -> String {
+fn escape_tag(s: &str) -> String { escape_named(s, TAG) }
+
+/// [`escape_tag`] for any envelope tag name (lowercase): the skills envelope uses the same rule.
+pub(super) fn escape_named(s: &str, tag: &str) -> String {
     let lower = s.to_ascii_lowercase(); // same byte offsets as `s`
     let b = lower.as_bytes();
     let mut out = String::with_capacity(s.len());
@@ -240,7 +243,7 @@ fn escape_tag(s: &str) -> String {
             j += 1;
             while j < b.len() && (b[j] == b' ' || b[j] == b'\t' || b[j] == b'\n' || b[j] == b'\r') { j += 1; }
         }
-        if lower[j..].starts_with(TAG) {
+        if lower[j..].starts_with(tag) {
             out.push_str(&s[last..i]);
             out.push_str("&lt;");
             last = i + 1;

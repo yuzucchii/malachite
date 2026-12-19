@@ -81,9 +81,10 @@ pub use env::{
     fs, AgentCtx, AgentEnv, ChannelListing, CoordinatorAction, DelegateOutput, DelegateRequest, DirEntry, ExecOutput, ExecRequest, FinishedMerge,
     GeneratedMedia, PermissionPeek, ReplyState, ToolReply,
 };
-/// Names of the tools of docs/specs/skills.md (L3 wires them into `ALL_TOOLS` / `EXTERNAL_TOOLS` and the defs).
+/// Names of the tools of docs/specs/skills.md (wired into `ALL_TOOLS` / `EXTERNAL_TOOLS` and the defs; each group is
+/// offered only where `AgentEnv::{skills,decisions,media}_enabled()` says so).
 pub use skill_names::{DECISION_TOOLS, MEDIA_TOOLS, SKILL_TOOLS};
 pub use tools::{
-    agent_tool_defs, agent_tool_defs_for, invoke_tool, COORDINATOR_TOOLS, render_memory_record, render_memory_results, tool_defs, truncate as truncate_tool_output,
+    agent_tool_defs, agent_tool_defs_for, invoke_tool, invoke_tool_full, untrusted_skill_content, ToolInvocation, COORDINATOR_TOOLS, render_memory_record, render_memory_results, tool_defs, truncate as truncate_tool_output,
     ALL_TOOLS, EXTERNAL_TOOLS, MAX_TOOL_OUTPUT, MEMORY_TOOLS,
 };

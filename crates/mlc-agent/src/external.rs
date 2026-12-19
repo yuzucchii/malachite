@@ -8,6 +8,7 @@ use crate::tools::EXTERNAL_FINISH_TASK;
 use crate::writer::{CancelToken, MessageWriter};
 use futures::StreamExt;
 use mlc_llm::{AgentBackend, AgentEvent, AgentSession, AgentSessionConfig, Usage};
+use mlc_protocol::skills::hold;
 use mlc_protocol::{AgentState, MessageStatus, Part};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,15 +16,23 @@ use std::time::Duration;
 /// How long to wait for the backend to acknowledge an interrupt.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(5);
 
+/// Claude Code's own skill tools: Malachite's per-agent shelf is the only skill system (docs/specs/skills.md section 12).
+const CLAUDE_SKILL_TOOLS: &[&str] = &["Skill", "SlashCommand"];
+/// Held or denied results in a row that end a turn (docs/specs/skills.md section 7.4): the first and three repeats.
+const STOP_AFTER_BLOCKED: u32 = hold::STOP_AFTER_REPEATS + 1;
+
 pub(crate) struct ExternalState {
     backend: Arc<dyn AgentBackend>,
     session: Option<Box<dyn AgentSession>>,
     /// Repo map already given to this backend session.
     context_sent: bool,
+    /// The loaded-skills block the last session was started with (outer `None`: no session was ever started here).
+    /// The block is part of the session's fixed prompt, so a different block means a restart.
+    skills_started: Option<Option<String>>,
 }
 
 impl ExternalState {
-    pub fn new(backend: Arc<dyn AgentBackend>) -> Self { Self { backend, session: None, context_sent: false } }
+    pub fn new(backend: Arc<dyn AgentBackend>) -> Self { Self { backend, session: None, context_sent: false, skills_started: None } }
 
     pub async fn shutdown(&mut self) {
         if let Some(s) = self.session.take()
@@ -48,14 +57,31 @@ impl ExternalState {
         true
     }
 
-    async fn ensure_session(&mut self, core: &Core) -> Result<(), String> {
-        if self.session.is_some() { return Ok(()); }
+    /// The loaded-skills block for this agent now (`None`: none, not offered here, or the Chordinator).
+    async fn skills_now(core: &Core, ctx: &crate::env::AgentCtx) -> Option<String> {
+        if is_coordinator(ctx) || !core.env.skills_enabled() {
+            return None;
+        }
+        core.env.loaded_skills_prompt(ctx).await.map(|b| b.trim().to_string()).filter(|b| !b.is_empty())
+    }
+
+    /// Start the session if there is none. `Ok(Some(block))`: it was started with `--resume` after the skills changed,
+    /// so the block should also go in front of the first message (not verified that `--append-system-prompt` is
+    /// honoured on resume: the block in the message makes it work either way).
+    async fn ensure_session(&mut self, core: &Core) -> Result<Option<String>, String> {
+        if self.session.is_some() { return Ok(None); }
         let ctx = core.ctx();
         let (model, effort, spec_prompt, soul) = {
             let info = core.shared.info.lock();
             (info.spec.model.clone(), info.spec.reasoning_effort.clone(), info.spec.system_prompt.clone(), info.spec.tuning.soul_text())
         };
-        let opts = PromptOptions { delegates: vec![] };
+        let coordinator = is_coordinator(&ctx);
+        let opts = PromptOptions {
+            delegates: vec![],
+            decisions: !coordinator && core.env.decisions_enabled(),
+            skills: !coordinator && core.env.skills_enabled(),
+            media: !coordinator && core.env.media_enabled(),
+        };
         // What the daemon resolved for this agent (guardrail preset, speed, compaction, spawning).
         let eff = core.env.effective(&ctx).await;
         let mut append = if is_coordinator(&ctx) {
@@ -73,8 +99,15 @@ impl ExternalState {
         if let Some(section) = crate::inject::soul_section(soul.as_deref()) {
             append.push_str(&section);
         }
+        // The skills the owner approved (pinned content only), on every start and restart of the session.
+        let skills = Self::skills_now(core, &ctx).await;
+        if let Some(block) = &skills {
+            append.push_str("\n\n");
+            append.push_str(block);
+        }
         let resume = core.env.load_backend_session(&ctx).await.unwrap_or(None);
         if resume.is_some() { self.context_sent = true; }
+        let changed_on_resume = resume.is_some() && matches!(&self.skills_started, Some(prev) if *prev != skills);
         let (env, extra_write_paths) = core.env.session_env(&ctx).await;
         let cfg = AgentSessionConfig {
             model,
@@ -87,16 +120,17 @@ impl ExternalState {
             reasoning_effort: effort,
             env,
             extra_write_paths,
-            disallowed_tools: if is_coordinator(&ctx) {
+            disallowed_tools: if coordinator {
                 COORDINATOR_DISALLOWED_CLAUDE_TOOLS.iter().map(|t| t.to_string()).collect()
             } else {
-                Vec::new()
+                CLAUDE_SKILL_TOOLS.iter().map(|t| t.to_string()).collect()
             },
             tuning: eff,
         };
         let session = self.backend.start(cfg).await.map_err(|e| format!("failed to start agent backend: {e}"))?;
         self.session = Some(session);
-        Ok(())
+        self.skills_started = Some(skills.clone());
+        Ok(if changed_on_resume { skills } else { None })
     }
 }
 
@@ -107,13 +141,29 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ExternalState, input: UserInp
     core.set_state(AgentState::Thinking);
     let mut usage = Usage::default();
 
-    if let Err(e) = st.ensure_session(core).await {
-        w.text(&e);
-        finish_turn_status(core, &mut w, usage, MessageStatus::Failed { error: e });
-        return;
+    // A skill was loaded since the session started: its prompt is fixed at start, so restart it (resumed).
+    if st.session.is_some()
+        && let Some(started) = &st.skills_started
+        && *started != ExternalState::skills_now(core, &ctx).await
+    {
+        st.shutdown().await;
+    }
+    let skills_changed = match st.ensure_session(core).await {
+        Ok(changed) => changed,
+        Err(e) => {
+            w.text(&e);
+            finish_turn_status(core, &mut w, usage, MessageStatus::Failed { error: e });
+            return;
+        }
+    };
+    if let Some(block) = &skills_changed {
+        w.push(Part::ContextInjected { summary: "Skills updated".into(), tokens: mlc_llm::estimate_tokens(block) });
     }
 
     let mut text = input.turn_text(ctx.agent, ctx.room);
+    if let Some(block) = skills_changed {
+        text = format!("<malachite-context>\n{block}\n</malachite-context>\n\n{text}");
+    }
     // No repo map for the Chordinator: it acts without an upfront scan.
     if is_coordinator(&ctx) {
         st.context_sent = true;
@@ -157,6 +207,8 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ExternalState, input: UserInp
     let mut finish_call: Option<(String, String)> = None;
     let mut finish: Option<String> = None;
     let mut cancelled = false;
+    let mut waiting = false;
+    let mut blocked_streak = 0u32;
     let mut session_broken = false;
     loop {
         let ev = if cancelled {
@@ -213,7 +265,18 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ExternalState, input: UserInp
                     if !is_error && finish_call.as_ref().is_some_and(|(id, _)| *id == call_id) {
                         finish = finish_call.take().map(|(_, summary)| summary);
                     }
+                    // HELD / DENIED results in a row: the owner has to act. End the turn, the same way a cancel does.
+                    if hold::is_blocked_result(&output) { blocked_streak += 1 } else { blocked_streak = 0 }
                     w.push(Part::ToolResult { call_id, output: crate::tools::truncate(output), is_error });
+                    if !cancelled && blocked_streak >= STOP_AFTER_BLOCKED {
+                        cancelled = true;
+                        waiting = true;
+                        status = MessageStatus::Complete;
+                        w.text(&format!("\n\n_({})_", hold::WAITING_NOTICE));
+                        if let Err(e) = session.interrupt().await {
+                            tracing::warn!("interrupt failed: {e}");
+                        }
+                    }
                     if !cancelled { core.set_state(AgentState::Thinking); }
                 }
                 AgentEvent::Usage(u) => {
@@ -237,7 +300,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ExternalState, input: UserInp
             let _ = s.shutdown().await;
         }
 
-    if !cancelled && core.opts.auto_commit {
+    if (!cancelled || waiting) && core.opts.auto_commit {
         auto_commit(core, &mut w, &input.text).await;
     }
     finish_turn_status(core, &mut w, usage, status);

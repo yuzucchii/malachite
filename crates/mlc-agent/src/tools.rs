@@ -1,8 +1,9 @@
 //! The stable Malachite tool set (also exported over MCP to Claude Code).
 
-use crate::env::{new_permission_request, AgentCtx, AgentEnv, DelegateRequest, ExecRequest};
+use crate::env::{new_permission_request, AgentCtx, AgentEnv, DelegateRequest, ExecRequest, PermissionPeek, ReplyState, ToolReply};
+use mlc_protocol::skills::hold;
 use mlc_protocol::{
-    Author, ChangesetInfo, ChannelId, ChannelKind, Event, FileChangeKind, Message, MessageStatus, Part,
+    Attachment, Author, ChangesetInfo, ChannelId, ChannelKind, Event, FileChangeKind, Message, MessageStatus, Part,
     PermissionMode, PermissionRequest, PermissionResolution, PermissionSubject, PolicyDecision, Room, ThreadId,
     ToolDef, ToolOutput,
 };
@@ -23,6 +24,8 @@ pub const ALL_TOOLS: &[&str] = &[
     "spawn_agent", "list_children", "fire_child", "web_search", "web_fetch",
     // workflows: phases of focused agents (`workflow::WORKFLOW_TOOLS`)
     "run_workflow", "workflow_status", "cancel_workflow",
+    // skills, plans and questions, media out (docs/specs/skills.md; `crate::SKILL_TOOLS` / `DECISION_TOOLS` / `MEDIA_TOOLS`)
+    "skill_install", "skill_list", "skill_load", "skill_run", "submit_plan", "ask_user", "send_media", "convert_media",
 ];
 
 /// The memory tools, offered only when [`AgentEnv::has_memory`].
@@ -38,6 +41,7 @@ pub const EXTERNAL_TOOLS: &[&str] = &[
     "merge_conflicts", "show_version", "resolve_conflict", "ask_about_conflict", "finish_merge",
     "spawn_agent", "list_children", "fire_child", "web_search", "web_fetch",
     "run_workflow", "workflow_status", "cancel_workflow",
+    "skill_install", "skill_list", "skill_load", "skill_run", "submit_plan", "ask_user", "send_media", "convert_media",
 ];
 
 /// Merge-decision tools (`docs/VCS_FINGERPRINT_PLAN.md` §6).
@@ -49,6 +53,13 @@ mod spawn;
 mod web;
 /// Phases of focused agents (`mlc_protocol::workflow`).
 mod workflow;
+/// Skills of the agent's own shelf (docs/specs/skills.md).
+mod skills;
+pub use skills::untrusted_skill_content;
+/// `submit_plan` and `ask_user`: plans and questions for the owner (docs/specs/skills.md section 8).
+mod plan;
+/// `send_media` and `convert_media` (docs/specs/skills.md section 11).
+mod media;
 
 /// The Chordinator's tools (docs/specs/agentic-ui.md, Part 2).
 mod coordinator;
@@ -212,6 +223,9 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
     all.extend(spawn::defs());
     all.extend(web::defs());
     all.extend(workflow::defs());
+    all.extend(skills::defs());
+    all.extend(plan::defs());
+    all.extend(media::defs());
     if for_external {
         all.into_iter().filter(|d| EXTERNAL_TOOLS.contains(&d.name.as_str())).collect()
     } else {
@@ -228,7 +242,14 @@ pub fn agent_tool_defs(env: &dyn AgentEnv, for_external: bool) -> Vec<ToolDef> {
         .filter(|d| env.has_memory() || !MEMORY_TOOLS.contains(&d.name.as_str()))
         .filter(|d| env.spawn_enabled() || !(spawn::SPAWN_TOOLS.contains(&d.name.as_str()) || workflow::WORKFLOW_TOOLS.contains(&d.name.as_str())))
         .filter(|d| web_offered(env, &d.name))
+        .filter(|d| env.skills_enabled() || !crate::SKILL_TOOLS.contains(&d.name.as_str()))
+        .filter(|d| env.decisions_enabled() || !crate::DECISION_TOOLS.contains(&d.name.as_str()))
+        .filter(|d| env.media_enabled() || !crate::MEDIA_TOOLS.contains(&d.name.as_str()))
         .filter_map(|mut d| {
+            if d.name == "ask_user" {
+                plan::narrow_ask_user(&mut d, env.form_tier());
+                return Some(d);
+            }
             if d.name != "delegate" {
                 return Some(d);
             }
@@ -290,14 +311,42 @@ pub(crate) struct ToolRun {
     pub commit: Option<ChangesetInfo>,
     /// Set by a successful `finish_task`: the agent's summary.
     pub finish: Option<String>,
+    /// How a skill, plan, ask or media tool ended (`Done` for every other tool). `Held` and `Denied` count toward the
+    /// retry stop (docs/specs/skills.md section 7.4).
+    pub state: ReplyState,
+    /// Files the tool stored for the chat (`send_media`, `convert_media`).
+    pub attachments: Vec<Attachment>,
+    /// Parts for the turn's message, in order, pushed right after the result: the caption and the attachments, and
+    /// the `Part::Decision` of a card the call created.
+    pub parts: Vec<Part>,
 }
 
-fn ok(s: impl Into<String>) -> ToolRun {
-    ToolRun { output: ToolOutput { output: truncate(s.into()), is_error: false }, commit: None, finish: None }
+impl ToolRun {
+    fn new(output: String, is_error: bool) -> ToolRun {
+        let state = if is_error { ReplyState::Error } else { ReplyState::Done };
+        ToolRun { output: ToolOutput { output: truncate(output), is_error }, commit: None, finish: None, state, attachments: vec![], parts: vec![] }
+    }
+
+    /// A reply of the skill, plan, ask or media methods as a tool result. A held reply always starts with `HELD:` and a
+    /// denied one with `DENIED:` (the env should use `hold::held_message` / `denied_message`; this makes it certain, so
+    /// the retry counter and the owner-facing text never depend on the env's wording).
+    pub(crate) fn from_reply(r: ToolReply) -> ToolRun {
+        let text = match r.state {
+            ReplyState::Held if !r.text.trim_start().starts_with(hold::HELD_PREFIX) => format!("{} {}", hold::HELD_PREFIX, r.text.trim_start()),
+            ReplyState::Denied if !r.text.trim_start().starts_with(hold::DENIED_PREFIX) => format!("{} {}", hold::DENIED_PREFIX, r.text.trim_start()),
+            _ => r.text,
+        };
+        let is_error = matches!(r.state, ReplyState::Error | ReplyState::Denied);
+        let mut run = ToolRun::new(text, is_error);
+        run.state = r.state;
+        run.attachments = r.attachments;
+        run.parts = r.parts;
+        run
+    }
 }
-fn err(s: impl Into<String>) -> ToolRun {
-    ToolRun { output: ToolOutput { output: truncate(s.into()), is_error: true }, commit: None, finish: None }
-}
+
+fn ok(s: impl Into<String>) -> ToolRun { ToolRun::new(s.into(), false) }
+fn err(s: impl Into<String>) -> ToolRun { ToolRun::new(s.into(), true) }
 
 /// Keep head and tail of an over-long output.
 pub fn truncate(s: String) -> String {
@@ -324,6 +373,25 @@ pub async fn invoke_tool(env: &dyn AgentEnv, ctx: &AgentCtx, name: &str, input: 
     run_tool(env, ctx, name, input, None).await.output
 }
 
+/// Everything one tool call produced, for callers that need more than the text (the daemon's `InvokeTool` handler
+/// for Claude Code agents, which posts `parts` itself because no writer of this crate owns their message).
+#[derive(Clone, Debug)]
+pub struct ToolInvocation {
+    pub output: ToolOutput,
+    /// How the call ended (`Held` and `Denied` are not errors of the tool, the owner has to decide).
+    pub state: ReplyState,
+    /// Files stored for the chat (`send_media`, `convert_media`).
+    pub attachments: Vec<Attachment>,
+    /// Parts for a message of the agent, in order: caption, attachments, `Part::Decision` of a card.
+    pub parts: Vec<Part>,
+}
+
+/// [`invoke_tool`] with the state, attachments and message parts of the call.
+pub async fn invoke_tool_full(env: &dyn AgentEnv, ctx: &AgentCtx, name: &str, input: Value) -> ToolInvocation {
+    let r = run_tool(env, ctx, name, input, None).await;
+    ToolInvocation { output: r.output, state: r.state, attachments: r.attachments, parts: r.parts }
+}
+
 pub(crate) async fn run_tool(
     env: &dyn AgentEnv,
     ctx: &AgentCtx,
@@ -338,6 +406,12 @@ pub(crate) async fn run_tool(
     }
     if !coordinator && COORDINATOR_TOOLS.contains(&name) {
         return err(format!("`{name}` is only available to @chordinator"));
+    }
+    let group_off = (crate::SKILL_TOOLS.contains(&name) && !env.skills_enabled())
+        || (crate::DECISION_TOOLS.contains(&name) && !env.decisions_enabled())
+        || (crate::MEDIA_TOOLS.contains(&name) && !env.media_enabled());
+    if group_off {
+        return err(format!("`{name}` is not available here"));
     }
     let r = match name {
         "read_file" => read_file(env, ctx, &input).await,
@@ -366,6 +440,9 @@ pub(crate) async fn run_tool(
         other if spawn::SPAWN_TOOLS.contains(&other) => spawn::run(env, ctx, other, &input).await,
         other if web::WEB_TOOLS.contains(&other) => web::run(env, ctx, other, &input).await,
         other if workflow::WORKFLOW_TOOLS.contains(&other) => workflow::run(env, ctx, other, &input).await,
+        other if crate::SKILL_TOOLS.contains(&other) => skills::run(env, ctx, other, &input).await,
+        other if crate::DECISION_TOOLS.contains(&other) => plan::run(env, ctx, other, &input).await,
+        other if crate::MEDIA_TOOLS.contains(&other) => media::run(env, ctx, other, &input).await,
         other if merge::MERGE_TOOLS.contains(&other) => match merge::run(env, ctx, other, &input).await {
             Some(r) => r,
             None => Err(format!("unknown tool `{other}`")),
@@ -443,12 +520,19 @@ async fn authorize(
             "Blocked by policy (hard-locked, cannot be approved): {reason}. To delete files use the delete_file tool; otherwise find another approach."
         )),
         PolicyDecision::Ask { reason, signature } => {
+            // The owner already said no to this exact request: answer at once, no second card (anti-loop,
+            // docs/specs/skills.md section 7). The same request already waiting on a card is joined, not repeated.
+            let peek = env.peek_permission(ctx, &signature).await;
+            if let PermissionPeek::Denied(why) = &peek {
+                return Err(hold::denied_message(&describe_subject(&subject, &signature), why.as_deref()));
+            }
+            let joined = matches!(peek, PermissionPeek::Pending(_));
             let mut req = new_permission_request(ctx, subject, reason, signature);
             let mut ui = ui;
-            if let Some(ui) = reborrow(&mut ui) { ui.requested(&req); }
+            if !joined && let Some(ui) = reborrow(&mut ui) { ui.requested(&req); }
             let resolution = env.request_permission(req.clone()).await;
             req.resolution = resolution.clone();
-            if let Some(ui) = reborrow(&mut ui) { ui.resolved(&req); }
+            if !joined && let Some(ui) = reborrow(&mut ui) { ui.resolved(&req); }
             match resolution {
                 PermissionResolution::Allowed { .. } => Ok(()),
                 PermissionResolution::Denied { reason } => Err(match reason {
@@ -458,6 +542,18 @@ async fn authorize(
                 PermissionResolution::Pending => Err("Permission request was not answered.".into()),
             }
         }
+    }
+}
+
+/// A short phrase for what a permission request is about, for the `DENIED:` text.
+fn describe_subject(subject: &PermissionSubject, signature: &str) -> String {
+    let cut = |s: &str| -> String { s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect() };
+    match subject {
+        PermissionSubject::Command { command, .. } if !command.trim().is_empty() => format!("the command `{}`", cut(command)),
+        PermissionSubject::WriteOutside { path } => format!("writing `{}`", cut(&path.to_string_lossy())),
+        PermissionSubject::Network { host } => format!("network access to `{}`", cut(host)),
+        PermissionSubject::Tool { name, .. } if !name.trim().is_empty() => format!("the tool `{}`", cut(name)),
+        _ => format!("`{}`", cut(signature)),
     }
 }
 

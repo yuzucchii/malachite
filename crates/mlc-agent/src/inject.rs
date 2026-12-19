@@ -26,6 +26,10 @@ pub(crate) struct SpecTexts<'a> {
     pub role: Option<&'a str>,
     /// The agent's soul ([`mlc_protocol::AgentTuning::soul_text`]); Malachite ships none.
     pub soul: Option<&'a str>,
+    /// The loaded skills block ([`crate::AgentEnv::loaded_skills_prompt`], already formatted, pins verified): the
+    /// owner-approved skills of this agent, pinned content only. Part of the cached static prefix, so it is rebuilt
+    /// when (and only when) a load or a pin change makes the text different, and survives every other rebuild.
+    pub skills: Option<&'a str>,
 }
 
 /// The soul section of a system prompt (`None` when the soul is empty after cleaning). One function for the chat
@@ -47,7 +51,8 @@ struct Key {
     agent: AgentCtx,
     spec_prompt: Option<String>,
     soul: Option<String>,
-    delegates: Vec<String>,
+    skills: Option<String>,
+    opts: PromptOptions,
     role: Option<String>,
 }
 
@@ -73,13 +78,15 @@ impl InjectCache {
         let spec_prompt = texts.role.map(str::trim).filter(|p| !p.is_empty());
         // The key holds the cleaned soul, so a soul that only differs in what cleaning removes keeps the prefix.
         let soul = texts.soul.and_then(clean_soul);
+        let skills = texts.skills.map(str::trim).filter(|t| !t.is_empty());
         let fresh = match &self.built {
             Some((k, _)) => {
                 !(k.preset == preset
                     && k.agent == *ctx
                     && k.spec_prompt.as_deref() == spec_prompt
                     && k.soul.as_deref() == soul.as_deref()
-                    && k.delegates == opts.delegates
+                    && k.skills.as_deref() == skills
+                    && k.opts == *opts
                     && k.role.as_deref() == role)
             }
             None => true,
@@ -97,12 +104,18 @@ impl InjectCache {
             if let Some(section) = soul_section(soul.as_deref()) {
                 s.push_str(&section);
             }
+            // Then the skills the owner approved. Not for the Chordinator: it has no skill tools.
+            if let Some(block) = skills.filter(|_| role.is_none()) {
+                s.push_str("\n\n");
+                s.push_str(block);
+            }
             let key = Key {
                 preset,
                 agent: ctx.clone(),
                 spec_prompt: spec_prompt.map(str::to_string),
                 soul,
-                delegates: opts.delegates.clone(),
+                skills: skills.map(str::to_string),
+                opts: opts.clone(),
                 role: role.map(str::to_string),
             };
             self.built = Some((key, s));
@@ -176,7 +189,7 @@ mod tests {
     fn eff(preset: GuardrailPreset) -> EffectiveTuning { EffectiveTuning { preset, ..Default::default() } }
 
     fn build(cache: &mut InjectCache, c: &AgentCtx, spec: Option<&str>, map: Option<&str>) -> String {
-        system(map, cache, c, SpecTexts { role: spec, soul: None }, &PromptOptions::default(), None, &eff(GuardrailPreset::Basic))
+        system(map, cache, c, SpecTexts { role: spec, soul: None, skills: None }, &PromptOptions::default(), None, &eff(GuardrailPreset::Basic))
     }
 
     #[test]
@@ -208,7 +221,7 @@ mod tests {
         let mut cache = InjectCache::default();
         let b = eff(GuardrailPreset::Basic);
         let opts = PromptOptions::default();
-        let texts = |soul| SpecTexts { role: Some("You build things."), soul };
+        let texts = |soul| SpecTexts { role: Some("You build things."), soul, skills: None };
         let none = system(Some("MAP"), &mut cache, &c, texts(None), &opts, None, &b);
         assert!(!none.contains("Your soul"));
         let dry = system(Some("MAP"), &mut cache, &c, texts(Some("Dry wit.")), &opts, None, &b);
@@ -228,7 +241,7 @@ mod tests {
         let mut cache = InjectCache::default();
         let basic = eff(GuardrailPreset::Basic);
         let worker = system(None, &mut cache, &c, SpecTexts::default(), &PromptOptions::default(), None, &basic);
-        let with_cli = PromptOptions { delegates: vec!["codex".into()] };
+        let with_cli = PromptOptions { delegates: vec!["codex".into()], ..Default::default() };
         assert!(system(None, &mut cache, &c, SpecTexts::default(), &with_cli, None, &basic).contains("`delegate`"));
         let coord = system(None, &mut cache, &c, SpecTexts::default(), &PromptOptions::default(), Some("You are the boss."), &basic);
         assert!(coord.starts_with("You are the boss.") && coord != worker);
@@ -281,12 +294,12 @@ mod tests {
         let mut cache = InjectCache::default();
         let t = std::time::Instant::now();
         for _ in 0..n {
-            std::hint::black_box(system(Some(&map), &mut cache, &c, SpecTexts { role: Some("You build things."), soul: None }, &opts, None, &e));
+            std::hint::black_box(system(Some(&map), &mut cache, &c, SpecTexts { role: Some("You build things."), soul: None, skills: None }, &opts, None, &e));
         }
         let cached = t.elapsed().as_secs_f64() * 1e6 / f64::from(n);
         let t = std::time::Instant::now();
         for _ in 0..n {
-            std::hint::black_box(system(Some(&map), &mut InjectCache::default(), &c, SpecTexts { role: Some("You build things."), soul: None }, &opts, None, &e));
+            std::hint::black_box(system(Some(&map), &mut InjectCache::default(), &c, SpecTexts { role: Some("You build things."), soul: None, skills: None }, &opts, None, &e));
         }
         let cold = t.elapsed().as_secs_f64() * 1e6 / f64::from(n);
         eprintln!("system() per step: {cached:.2} us cached, {cold:.2} us rebuilt every step");

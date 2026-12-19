@@ -29,6 +29,12 @@ fn system_section(ctx: &AgentCtx) -> String {
 pub struct PromptOptions {
     /// Subscription CLIs available to the `delegate` tool (empty = no `delegate`).
     pub delegates: Vec<String>,
+    /// `submit_plan` / `ask_user` are offered (Moderate and High get a short paragraph about them).
+    pub decisions: bool,
+    /// The skill tools are offered.
+    pub skills: bool,
+    /// `send_media` / `convert_media` are offered.
+    pub media: bool,
 }
 
 /// "Tasks" section: agents are persistent; `finish_task` closes one task.

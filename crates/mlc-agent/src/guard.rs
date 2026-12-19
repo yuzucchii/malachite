@@ -9,6 +9,8 @@
 //! Basic stays out of the way: it keeps counters (and which files were read, which is state rather than policy, so
 //! that a preset change in mid-session does not forget it) but never refuses, rewrites, repairs or nudges.
 
+use crate::env::ReplyState;
+use mlc_protocol::skills::hold;
 use mlc_protocol::{AgentStats, EffectiveTuning, GuardrailPreset, ToolDef};
 use serde_json::{Map, Value};
 use std::collections::hash_map::DefaultHasher;
@@ -24,6 +26,8 @@ pub const CORE_TOOLS: &[&str] = &[
     "run_workflow", "workflow_status", "cancel_workflow",
     "list_channels", "read_channel", "post_message",
     "memory_search", "memory_get", "memory_write",
+    // skills, plans and questions, media out: they only talk to the owner and the chat (docs/specs/skills.md)
+    "skill_install", "skill_list", "skill_load", "skill_run", "submit_plan", "ask_user", "send_media", "convert_media",
 ];
 
 const EXPLORE_TOOLS: &[&str] = &["read_file", "list_dir", "grep", "search_symbols", "outline", "repo_map"];
@@ -44,6 +48,11 @@ const MAX_REPAIR_BYTES: usize = 2 * 1024 * 1024;
 /// Bounds of what the state remembers, so a long session cannot grow it without end.
 const MAX_REMEMBERED_PATHS: usize = 4096;
 const MAX_REMEMBERED_CALLS: usize = 1024;
+/// This many held or denied results in a row end the turn (docs/specs/skills.md section 7.4: the first request and
+/// `STOP_AFTER_REPEATS` repeats).
+const STOP_AFTER_BLOCKED: u32 = hold::STOP_AFTER_REPEATS + 1;
+/// Files `send_media` / `convert_media` may put into the chat in one turn.
+const MAX_MEDIA_PER_TURN: u32 = mlc_protocol::media::MAX_ITEMS_PER_REPLY as u32;
 
 fn guided(eff: &EffectiveTuning) -> bool { eff.preset != GuardrailPreset::Basic }
 
@@ -66,6 +75,15 @@ pub(crate) struct GuardState {
     warned: HashSet<String>,
     /// The agent's working copy, when the chat loop told the guard: lets it see whether a `write_file` target exists.
     pub workdir: Option<std::path::PathBuf>,
+    /// Held or denied results in a row this turn (any preset). At [`STOP_AFTER_BLOCKED`] the turn ends "waiting for you".
+    blocked_streak: u32,
+    /// This turn: calls (by hash) whose result was held or denied, so the same call again counts as a retry.
+    blocked_sigs: HashSet<u64>,
+    /// Skills whose `skill_load` asked for a plan and none was submitted yet: `skill_run` on them is refused here, the
+    /// plan comes first. Kept across turns (the plan may be answered in the next one), bounded.
+    awaiting_plan: HashSet<String>,
+    /// Files put into the chat by media tools this turn.
+    media_sent: u32,
 }
 
 struct Pending {
@@ -86,6 +104,9 @@ impl GuardState {
         self.history.clear();
         self.made.clear();
         self.failed.clear();
+        self.blocked_streak = 0;
+        self.blocked_sigs.clear();
+        self.media_sent = 0;
     }
 
     fn knows(&self, key: &str) -> bool { self.known.contains(key) || self.known.iter().any(|k| same_file(k, key)) }
@@ -485,6 +506,11 @@ fn path_arg(input: &Value) -> Option<&str> { input.get("path").and_then(Value::a
 /// Before a call runs.
 pub(crate) fn before_call(st: &mut GuardState, eff: &EffectiveTuning, tool: &str, input: &Value) -> Verdict {
     st.tool_calls = st.tool_calls.saturating_add(1);
+    // Rules of the skills and media tools hold in every preset, Basic included (they protect the owner, not the model).
+    if let Some(message) = feature_gate(st, tool, input) {
+        st.pending = Some(Pending { tool: tool.to_string(), sig: 0, path: None, denied: true });
+        return Verdict::Deny(message);
+    }
     if !guided(eff) {
         st.pending = Some(Pending { tool: tool.to_string(), sig: 0, path: path_arg(input).and_then(|p| normalize(p).ok()), denied: false });
         return Verdict::Allow;
@@ -580,8 +606,75 @@ fn before_call_checked(st: &mut GuardState, tool: &str, input: &Value) -> Verdic
     Verdict::Allow
 }
 
+/// Plan first: a skill that was asked for (`skill_load` answered "call submit_plan") runs nothing until the plan is in.
+/// And at most [`MAX_MEDIA_PER_TURN`] files per turn go into the chat.
+fn feature_gate(st: &GuardState, tool: &str, input: &Value) -> Option<String> {
+    match tool {
+        "skill_run" => {
+            let skill = input.get("skill").and_then(Value::as_str)?.trim();
+            st.awaiting_plan.contains(skill).then(|| {
+                format!("Skill `{skill}` is not loaded yet: call submit_plan with skill=\"{skill}\" (a short plan) first. skill_run works on a loaded skill only.")
+            })
+        }
+        "send_media" | "convert_media" if st.media_sent >= MAX_MEDIA_PER_TURN => {
+            Some(format!("At most {MAX_MEDIA_PER_TURN} files per turn go into the chat. Say what is left in your reply, or send the rest next turn."))
+        }
+        _ => None,
+    }
+}
+
+/// Look at a finished call: the blocked-result counter and the plan gate. Runs in every preset, once per call, whether
+/// the call ran, was refused by the guard (`guard_denied`) or had unreadable arguments. Returns true when the turn must
+/// stop and show "waiting for you": [`STOP_AFTER_BLOCKED`] held or denied results in a row.
+///
+/// A result is blocked when the tool said so (`Held`, `Denied`, or a text that starts `HELD:` / `DENIED:` / "The user
+/// denied this action"). The same call repeated after a blocked one also counts when the guard refused it instead of
+/// running it (otherwise the guard's loop refusal would reset the count and the agent would never be stopped). Any
+/// other result resets the count; a guard refusal of a call that was not blocked leaves it alone.
+pub(crate) fn observe(st: &mut GuardState, tool: &str, input: &Value, state: ReplyState, output: &str, guard_denied: bool) -> bool {
+    let sig = signature(tool, input);
+    let blocked = matches!(state, ReplyState::Held | ReplyState::Denied)
+        || hold::is_blocked_result(output)
+        || (guard_denied && st.blocked_sigs.contains(&sig));
+    if blocked {
+        if st.blocked_sigs.len() >= MAX_REMEMBERED_CALLS {
+            st.blocked_sigs.clear();
+        }
+        st.blocked_sigs.insert(sig);
+        st.blocked_streak = st.blocked_streak.saturating_add(1);
+    } else if !guard_denied {
+        st.blocked_streak = 0;
+    }
+    if guard_denied {
+        return st.blocked_streak >= STOP_AFTER_BLOCKED;
+    }
+    let skill_arg = |key: &str| input.get(key).and_then(Value::as_str).map(|s| s.trim().to_string());
+    match tool {
+        // The reply asks for a plan: from here on `skill_run` of that skill waits for it.
+        "skill_load" if state == ReplyState::Done && output.contains("submit_plan") => {
+            if let Some(name) = skill_arg("name") {
+                if st.awaiting_plan.len() >= 64 {
+                    st.awaiting_plan.clear();
+                }
+                st.awaiting_plan.insert(name);
+            }
+        }
+        // The plan is in (the skill loaded, or the owner has to approve: the daemon holds it from here).
+        "submit_plan" if matches!(state, ReplyState::Done | ReplyState::Held) => {
+            if let Some(name) = skill_arg("skill") {
+                st.awaiting_plan.remove(&name);
+            }
+        }
+        "send_media" | "convert_media" if state == ReplyState::Done => st.media_sent = st.media_sent.saturating_add(1),
+        _ => {}
+    }
+    st.blocked_streak >= STOP_AFTER_BLOCKED
+}
+
 /// After a call ran. `Some(text)` is appended to the result as a nudge ("you have read this file three times").
 pub(crate) fn after_call(st: &mut GuardState, eff: &EffectiveTuning, tool: &str, is_error: bool, output: &str) -> Option<String> {
+    // `HELD:` and `DENIED:` are the owner's decision, not a failure of the call: no error count, no "failed twice" hint.
+    let is_error = is_error && !hold::is_blocked_result(output);
     if is_error {
         st.tool_errors = st.tool_errors.saturating_add(1);
     }

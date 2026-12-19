@@ -59,6 +59,16 @@ fn assemble(preset: GuardrailPreset, external: bool, ctx: &AgentCtx, opts: &Prom
     }
     parts.push(pick("facts"));
     parts.push(pick("orchestration"));
+    // Moderate and High: a few lines for the tools they are actually offered. Basic gets none (the tool
+    // descriptions carry it), so its prompt does not grow.
+    if preset != GuardrailPreset::Basic {
+        let lines: Vec<String> = [(opts.decisions, "plan"), (opts.skills, "skills"), (opts.media, "media")]
+            .into_iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, name)| pick(name))
+            .collect();
+        parts.push(lines.join("\n"));
+    }
     parts.push(pick("merges"));
     parts.push(pick(&format!("tools{sfx}")));
     if is_system_workspace(&ctx.workdir) {
@@ -186,7 +196,7 @@ mod tests {
     fn every_preset_renders_with_the_facts_the_harness_needs() {
         let dir = tempfile::tempdir().unwrap();
         let c = ctx(dir.path());
-        let opts = PromptOptions { delegates: vec!["codex".into()] };
+        let opts = PromptOptions { delegates: vec!["codex".into()], ..Default::default() };
         for preset in ALL {
             let chat = system_prompt(preset, &c, &opts);
             let ext = external_prompt(preset, &c, &opts);
@@ -281,7 +291,7 @@ mod tests {
     fn rendering_is_byte_for_byte_stable() {
         let dir = tempfile::tempdir().unwrap();
         let c = ctx(dir.path());
-        let opts = PromptOptions { delegates: vec!["claude".into(), "codex".into()] };
+        let opts = PromptOptions { delegates: vec!["claude".into(), "codex".into()], ..Default::default() };
         for preset in ALL {
             assert_eq!(system_prompt(preset, &c, &opts), system_prompt(preset, &c, &opts));
             assert_eq!(external_prompt(preset, &c, &opts), external_prompt(preset, &c, &opts));
@@ -309,7 +319,7 @@ mod tests {
     fn delegate_is_described_only_where_the_tool_is_offered() {
         let dir = tempfile::tempdir().unwrap();
         let c = ctx(dir.path());
-        let opts = PromptOptions { delegates: vec!["codex".into()] };
+        let opts = PromptOptions { delegates: vec!["codex".into()], ..Default::default() };
         assert!(system_prompt(GuardrailPreset::Basic, &c, &opts).contains("`delegate`"));
         assert!(system_prompt(GuardrailPreset::High, &c, &opts).contains("`delegate`"));
         assert!(!system_prompt(GuardrailPreset::Moderate, &c, &opts).contains("`delegate`"));
