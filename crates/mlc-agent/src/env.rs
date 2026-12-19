@@ -95,16 +95,20 @@ pub struct ToolReply {
     /// Files to show in the chat with this result (`send_media`, `convert_media`): the tool layer pushes them as
     /// `Part::Attachment`s of the turn's message (chat loop) or the daemon posts them (Claude Code route).
     pub attachments: Vec<Attachment>,
+    /// Other parts for the turn's message, in order (`Part::Decision` of a card the call created). The chat loop pushes
+    /// them through the writer after the tool result; on the Claude Code route the daemon posts them itself.
+    pub parts: Vec<mlc_protocol::Part>,
 }
 
 impl ToolReply {
-    pub fn done(text: impl Into<String>) -> Self { Self { text: text.into(), state: ReplyState::Done, attachments: Vec::new() } }
-    pub fn error(text: impl Into<String>) -> Self { Self { text: text.into(), state: ReplyState::Error, attachments: Vec::new() } }
+    pub fn done(text: impl Into<String>) -> Self { Self { text: text.into(), state: ReplyState::Done, attachments: Vec::new(), parts: Vec::new() } }
+    pub fn error(text: impl Into<String>) -> Self { Self { text: text.into(), state: ReplyState::Error, attachments: Vec::new(), parts: Vec::new() } }
     /// `text` should come from `mlc_protocol::skills::hold::held_message`.
-    pub fn held(text: impl Into<String>) -> Self { Self { text: text.into(), state: ReplyState::Held, attachments: Vec::new() } }
+    pub fn held(text: impl Into<String>) -> Self { Self { text: text.into(), state: ReplyState::Held, attachments: Vec::new(), parts: Vec::new() } }
     /// `text` should come from `mlc_protocol::skills::hold::denied_message`.
-    pub fn denied(text: impl Into<String>) -> Self { Self { text: text.into(), state: ReplyState::Denied, attachments: Vec::new() } }
+    pub fn denied(text: impl Into<String>) -> Self { Self { text: text.into(), state: ReplyState::Denied, attachments: Vec::new(), parts: Vec::new() } }
     pub fn with_attachments(mut self, a: Vec<Attachment>) -> Self { self.attachments = a; self }
+    pub fn with_parts(mut self, p: Vec<mlc_protocol::Part>) -> Self { self.parts = p; self }
     pub fn is_blocked(&self) -> bool { matches!(self.state, ReplyState::Held | ReplyState::Denied) }
 }
 
