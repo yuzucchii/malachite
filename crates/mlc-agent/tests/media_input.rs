@@ -181,6 +181,35 @@ async fn without_a_helper_the_agent_is_told_nobody_can_look() {
 }
 
 #[tokio::test]
+async fn one_request_carries_at_most_eight_files_and_a_failed_one_goes_to_the_helper() {
+    let mut h = harness();
+    on_model(&mut h, "mock-vision");
+    *h.env.media.helper.lock() = Some(VISION.into());
+    let shots: Vec<Attachment> = (0..9).map(|i| h.env.media.attach(&format!("s{i}.png"), "image/png", &png(10 + i, 10))).collect();
+    let chat = Arc::new(ScriptedChat::echo());
+    let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
+    deliver(&agent, &h.info, "nine", shots);
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    let turn = requests(&chat)[0].turns.last().unwrap().clone();
+    assert_eq!(media_of(&turn).len(), mlc_protocol::media::MAX_INPUT_MEDIA_PER_REQUEST);
+    let t = text_of(&turn);
+    assert!(t.contains("Described by Gemini 3.5 Flash (vision helper)") && t.contains("It was not shown because this request already carries as many files as one request can."), "{t}");
+    assert_eq!(h.env.media.count("attachment_media"), 8);
+    assert_eq!(h.env.media.count("perceive:s8.png"), 1);
+
+    // The model's copy cannot be made: the helper looks instead, and says why.
+    h.env.media.prepare_fails.store(true, std::sync::atomic::Ordering::SeqCst);
+    let shot = h.env.media.attach("broken.png", "image/png", &png(5, 5));
+    deliver(&agent, &h.info, "this one", vec![shot]);
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    let turn = requests(&chat)[1].turns.last().unwrap().clone();
+    assert!(media_of(&turn).is_empty());
+    let t = text_of(&turn);
+    assert!(t.contains("It was not shown because it could not be prepared (the image could not be decoded).") && t.contains("A red Save button"), "{t}");
+    agent.stop().await;
+}
+
+#[tokio::test]
 async fn helpers_look_at_the_same_time_and_stop_with_the_turn() {
     let mut h = harness();
     *h.env.media.helper.lock() = Some(VISION.into());

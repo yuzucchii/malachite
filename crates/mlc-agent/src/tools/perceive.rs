@@ -39,7 +39,7 @@ const MAX_PAGES_CHARS: usize = 40;
 const TURN_TEXT_CHARS: usize = 24_000;
 const MIN_TEXT_CHARS: usize = 4_000;
 /// Why a file the model could read itself is not in the request.
-const FULL: &str = "not shown: this request already carries as many files as one request can";
+const FULL: &str = "not shown because this request already carries as many files as one request can";
 
 // ─────────────────────────────────── routes ──────────────────────────────────
 
@@ -355,7 +355,7 @@ async fn read_media(env: &dyn AgentEnv, ctx: &AgentCtx, shown: &str, name: &str,
                     return Ok(run);
                 }
                 Ok(_) => why_not = Some(FULL.into()),
-                Err(e) => why_not = Some(format!("it could not be shown to you ({})", one_line(&e))),
+                Err(e) => why_not = Some(format!("not shown because it could not be prepared ({})", one_line(&e))),
             },
             _ => why_not = Some(FULL.into()),
         }
@@ -506,7 +506,7 @@ async fn one(env: &dyn AgentEnv, ctx: &AgentCtx, a: &Attachment, kind: InputKind
                         chip: None,
                     };
                 }
-                Err(e) => why_not = Some(format!("it could not be shown to you ({})", one_line(&e))),
+                Err(e) => why_not = Some(format!("not shown because it could not be prepared ({})", one_line(&e))),
             }
         }
     }

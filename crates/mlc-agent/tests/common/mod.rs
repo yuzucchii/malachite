@@ -59,6 +59,8 @@ pub struct FakeMedia {
     pub caps: Mutex<Option<ResolvedCapabilities>>,
     /// How long a helper takes.
     pub delay: Mutex<Option<Duration>>,
+    /// Preparing a file for the model fails (a broken image, a PDF over the limits).
+    pub prepare_fails: std::sync::atomic::AtomicBool,
     /// Calls in order: `attachment_media:shot.png`, `prepare_media:shot.png`, `perceive:shot.png?question#pages`,
     /// `by_handle:attachment:att_…`, `file:shot.png`.
     pub calls: Mutex<Vec<String>>,
@@ -407,11 +409,17 @@ impl AgentEnv for FakeEnv {
     // ── media in ──
     async fn attachment_media(&self, _ctx: &AgentCtx, a: &Attachment) -> Result<MediaInput> {
         self.media.calls.lock().push(format!("attachment_media:{}", a.name));
+        if self.media.prepare_fails.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(anyhow!("the image could not be decoded"));
+        }
         let data = self.media.bytes_of(a).ok_or_else(|| anyhow!("{}: not stored", a.name))?;
         Ok(MediaInput::new(a.mime.clone(), a.name.clone(), data).with_tokens(900))
     }
     async fn prepare_media(&self, _ctx: &AgentCtx, name: &str, data: Vec<u8>) -> Result<MediaInput> {
         self.media.calls.lock().push(format!("prepare_media:{name}"));
+        if self.media.prepare_fails.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(anyhow!("the image could not be decoded"));
+        }
         let mime = attachment::sniff_mime(&data).unwrap_or("application/octet-stream");
         Ok(MediaInput::new(mime, name, data).with_tokens(900))
     }
