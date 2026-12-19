@@ -285,6 +285,30 @@ mod tests {
     /// Prints the cost of one step's system prompt (`cargo test -p mlc-agent --lib inject:: -- --nocapture`);
     /// the bound is generous: it only catches the cache being bypassed by a much slower rebuild.
     #[test]
+    fn loaded_skills_survive_every_rebuild_and_change_the_key_only_with_their_text() {
+        let block = "## Loaded skills\n### pdf (0123456789ab)\nExtract.";
+        let c = ctx();
+        let mut cache = InjectCache::default();
+        let with = |cache: &mut InjectCache, c: &AgentCtx, skills: Option<&str>, role: Option<&str>| {
+            system(None, cache, c, SpecTexts { role: Some("You build things."), soul: None, skills }, &PromptOptions::default(), role, &eff(GuardrailPreset::Basic))
+        };
+        let a = with(&mut cache, &c, Some(block), None);
+        assert!(a.contains("### pdf (0123456789ab)") && a.find("You build things.") < a.find("## Loaded skills"));
+        // Same text: the cached bytes. Another input changes (a rebuild): the block is still there.
+        assert_eq!(a, with(&mut cache, &c, Some(block), None));
+        let mut moved = c.clone();
+        moved.mode = mlc_protocol::PermissionMode::ReadOnly;
+        let b = with(&mut cache, &moved, Some(block), None);
+        assert!(b != a && b.contains("### pdf (0123456789ab)"));
+        // A new pin (another hash) is a different prompt; no block is no block, and nothing stale is kept.
+        assert!(with(&mut cache, &moved, Some(&block.replace("0123456789ab", "ba9876543210")), None).contains("ba9876543210"));
+        assert!(!with(&mut cache, &moved, None, None).contains("Loaded skills"));
+        assert!(!with(&mut cache, &moved, Some("  \n"), None).contains("Loaded skills"));
+        // The Chordinator never carries skills.
+        assert!(!with(&mut cache, &moved, Some(block), Some("You are the boss.")).contains("Loaded skills"));
+    }
+
+    #[test]
     fn cost_per_step() {
         let c = ctx();
         let e = eff(GuardrailPreset::Basic);

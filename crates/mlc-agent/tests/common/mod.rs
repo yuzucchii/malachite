@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 use anyhow::{anyhow, Result};
-use mlc_agent::{AgentCtx, AgentEnv, ChannelListing, DelegateOutput, DelegateRequest, DirEntry, ExecOutput, ExecRequest};
+use mlc_agent::{AgentCtx, AgentEnv, ChannelListing, DelegateOutput, DelegateRequest, DirEntry, ExecOutput, ExecRequest, GeneratedMedia, PermissionPeek, ToolReply};
 use mlc_protocol::*;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -38,6 +38,48 @@ pub struct FakeEnv {
     pub delegate_clis: Mutex<Vec<String>>,
     /// `delegate` calls.
     pub delegated: Mutex<Vec<DelegateRequest>>,
+    /// Scripted answers of the skill, plan and media methods (docs/specs/skills.md).
+    pub fake: FakeSkills,
+}
+
+/// What the skill, plan, ask and media methods of [`FakeEnv`] answer, and what they were asked.
+#[derive(Default)]
+pub struct FakeSkills {
+    pub skills_on: std::sync::atomic::AtomicBool,
+    pub decisions_on: std::sync::atomic::AtomicBool,
+    pub media_on: std::sync::atomic::AtomicBool,
+    /// Calls in order: `skill_run:pdf/extract:a b`, `submit_plan:pdf`, `send_media:out/a.png`, ...
+    pub calls: Mutex<Vec<String>>,
+    /// Answer per method name (`skill_run`, `skill_load`, ...); a method without one answers `ToolReply::done("ok")`.
+    pub replies: Mutex<std::collections::HashMap<&'static str, ToolReply>>,
+    /// The loaded-skills block `loaded_skills_prompt` answers.
+    pub prompt: Mutex<Option<String>>,
+    /// What `peek_permission` answers (`None`: Fresh).
+    pub peek: Mutex<Option<PermissionPeek>>,
+    pub peeks: Mutex<Vec<String>>,
+    pub tier: Mutex<Option<FormTier>>,
+    pub stored: Mutex<Vec<GeneratedMedia>>,
+    pub permission_calls: std::sync::atomic::AtomicU32,
+    /// Guardrail preset `effective()` reports (`None`: the default, Basic).
+    pub preset: Mutex<Option<GuardrailPreset>>,
+    /// Set as the `loaded_skills_prompt` once `submit_plan` has been called (a load that completes with the plan).
+    pub block_after_plan: Mutex<Option<String>>,
+}
+
+impl FakeSkills {
+    pub fn enable(&self, skills: bool, decisions: bool, media: bool) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.skills_on.store(skills, SeqCst);
+        self.decisions_on.store(decisions, SeqCst);
+        self.media_on.store(media, SeqCst);
+    }
+    pub fn reply(&self, method: &'static str, r: ToolReply) { self.replies.lock().insert(method, r); }
+    pub fn calls(&self) -> Vec<String> { self.calls.lock().clone() }
+    pub fn count(&self, prefix: &str) -> usize { self.calls.lock().iter().filter(|c| c.starts_with(prefix)).count() }
+    fn answer(&self, method: &'static str, call: String) -> ToolReply {
+        self.calls.lock().push(call);
+        self.replies.lock().get(method).cloned().unwrap_or_else(|| ToolReply::done("ok"))
+    }
 }
 
 pub struct Harness {
@@ -127,6 +169,7 @@ pub fn harness() -> Harness {
         processes_released: Mutex::new(vec![]),
         delegate_clis: Mutex::new(vec![]),
         delegated: Mutex::new(vec![]),
+        fake: FakeSkills::default(),
     });
     Harness { env, events, perms, info }
 }
@@ -180,6 +223,8 @@ impl AgentEnv for FakeEnv {
         Ok(())
     }
 
+    async fn load_backend_session(&self, _ctx: &AgentCtx) -> Result<Option<String>> { Ok(self.saved_session.lock().clone()) }
+
     async fn fs_read(&self, _ctx: &AgentCtx, path: &Path) -> Result<Vec<u8>> {
         self.files.lock().get(path).cloned().ok_or_else(|| anyhow!("{}: no such file", path.display()))
     }
@@ -208,6 +253,7 @@ impl AgentEnv for FakeEnv {
     }
 
     async fn request_permission(&self, request: PermissionRequest) -> PermissionResolution {
+        self.fake.permission_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         self.emit(Event::PermissionRequested(request.clone()));
         let _ = self.perm_tx.send((request, tx));
@@ -295,6 +341,58 @@ impl AgentEnv for FakeEnv {
 
     async fn delete_file(&self, _ctx: &AgentCtx, path: &str) -> Result<()> {
         self.files.lock().remove(&self.workdir.join(path)).map(|_| ()).ok_or_else(|| anyhow!("{path}: no such file"))
+    }
+
+    async fn effective(&self, _ctx: &AgentCtx) -> EffectiveTuning {
+        match *self.fake.preset.lock() {
+            Some(preset) => EffectiveTuning { preset, compaction: CompactionPolicy::for_preset(preset), ..Default::default() },
+            None => EffectiveTuning::default(),
+        }
+    }
+
+    // ── skills, plans, forms and media ──
+    fn skills_enabled(&self) -> bool { self.fake.skills_on.load(std::sync::atomic::Ordering::SeqCst) }
+    fn decisions_enabled(&self) -> bool { self.fake.decisions_on.load(std::sync::atomic::Ordering::SeqCst) }
+    fn media_enabled(&self) -> bool { self.fake.media_on.load(std::sync::atomic::Ordering::SeqCst) }
+    fn form_tier(&self) -> FormTier { self.fake.tier.lock().unwrap_or_default() }
+    async fn skill_install(&self, _ctx: &AgentCtx, source: &str, subdir: Option<&str>) -> Result<ToolReply> {
+        Ok(self.fake.answer("skill_install", format!("skill_install:{source}:{}", subdir.unwrap_or(""))))
+    }
+    async fn skill_list(&self, _ctx: &AgentCtx) -> Result<ToolReply> { Ok(self.fake.answer("skill_list", "skill_list".into())) }
+    async fn skill_load(&self, _ctx: &AgentCtx, name: &str) -> Result<ToolReply> { Ok(self.fake.answer("skill_load", format!("skill_load:{name}"))) }
+    async fn skill_run(&self, _ctx: &AgentCtx, run: SkillInvocation) -> Result<ToolReply> {
+        Ok(self.fake.answer("skill_run", format!("skill_run:{}/{}:{}", run.skill, run.command, run.args)))
+    }
+    async fn submit_plan(&self, _ctx: &AgentCtx, plan: PlanInput) -> Result<ToolReply> {
+        if let Some(b) = self.fake.block_after_plan.lock().take() { *self.fake.prompt.lock() = Some(b); }
+        Ok(self.fake.answer("submit_plan", format!("submit_plan:{}", plan.skill.clone().unwrap_or_default())))
+    }
+    async fn ask_user(&self, _ctx: &AgentCtx, form: Form) -> Result<ToolReply> {
+        Ok(self.fake.answer("ask_user", format!("ask_user:{}", form.questions.len())))
+    }
+    async fn loaded_skills_prompt(&self, _ctx: &AgentCtx) -> Option<String> { self.fake.prompt.lock().clone() }
+    async fn peek_permission(&self, _ctx: &AgentCtx, signature: &str) -> PermissionPeek {
+        self.fake.peeks.lock().push(signature.to_string());
+        self.fake.peek.lock().clone().unwrap_or(PermissionPeek::Fresh)
+    }
+    async fn send_media(&self, _ctx: &AgentCtx, req: SendMediaInput) -> Result<ToolReply> {
+        Ok(self.fake.answer("send_media", format!("send_media:{}", req.path)))
+    }
+    async fn convert_media(&self, _ctx: &AgentCtx, req: ConvertInput) -> Result<ToolReply> {
+        Ok(self.fake.answer("convert_media", format!("convert_media:{}>{}", req.input, req.output)))
+    }
+    async fn store_media(&self, _ctx: &AgentCtx, media: GeneratedMedia) -> Result<Attachment> {
+        let n = self.fake.stored.lock().len();
+        let att = Attachment {
+            id: AttachmentId::parse(&format!("{:064x}", n + 1)).unwrap(),
+            name: media.name.clone().unwrap_or_else(|| "generated".into()),
+            size: media.data.len() as u64,
+            mime: media.mime.clone(),
+            kind: AttachmentKind::Binary,
+            language: None,
+        };
+        self.fake.stored.lock().push(media);
+        Ok(att)
     }
 }
 

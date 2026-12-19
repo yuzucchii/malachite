@@ -21,7 +21,7 @@ pub(crate) fn defs() -> Vec<ToolDef> {
                 "name": {"type": "string", "description": "Shown file name."}
             }), &["path"])),
         def("convert_media",
-            "Convert an image, audio or video file of your workspace with the converter installed here (ImageMagick, sips or ffmpeg). The output extension picks the format; the result is shown in the chat.",
+            "Convert an image, audio or video file of your workspace (ImageMagick, sips or ffmpeg, whichever is installed). The result is shown in the chat.",
             obj(json!({
                 "input": {"type": "string"},
                 "output": {"type": "string", "description": "New file in your workspace, e.g. out/photo.jpg."},
