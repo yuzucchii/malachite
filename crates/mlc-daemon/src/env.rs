@@ -195,7 +195,8 @@ impl AgentEnv for DaemonEnv {
             // The socket / auth dir / database this daemon actually uses (they
             // differ from the default paths with `mlcd --socket` or a custom data dir).
             deny_unix_sockets: vec![cfg.socket.clone()],
-            secret_paths: vec![cfg.auth_dir(), cfg.db_path()],
+            // The skill shelves too: an agent's shell never reads or writes them (skill_run does, through the plan).
+            secret_paths: vec![cfg.auth_dir(), cfg.db_path(), cfg.skills_dir()],
             state_dir: Some(cfg.sandbox_state_dir()),
         };
         let out = mlc_policy::exec(preq).await;
@@ -326,6 +327,23 @@ impl AgentEnv for DaemonEnv {
     fn daemon_socket(&self) -> PathBuf { self.core.cfg.socket.clone() }
 
     fn mlc_binary(&self) -> PathBuf { self.core.cfg.resolved_mlc_binary() }
+
+    // ── skills, plans and forms (crate::skills, crate::plans; docs/specs/skills.md) ──
+
+    fn skills_enabled(&self) -> bool { true }
+    fn decisions_enabled(&self) -> bool { true }
+    async fn skill_install(&self, ctx: &AgentCtx, source: &str, subdir: Option<&str>) -> Result<mlc_agent::ToolReply> {
+        crate::skills::tool_install(&self.core, ctx, source, subdir).await.map_err(rpc)
+    }
+    async fn skill_list(&self, ctx: &AgentCtx) -> Result<mlc_agent::ToolReply> { crate::skills::tool_list(&self.core, ctx).map_err(rpc) }
+    async fn skill_load(&self, ctx: &AgentCtx, name: &str) -> Result<mlc_agent::ToolReply> { crate::skills::tool_load(&self.core, ctx, name).await.map_err(rpc) }
+    async fn skill_run(&self, ctx: &AgentCtx, run: SkillInvocation) -> Result<mlc_agent::ToolReply> { crate::skills::tool_run(&self.core, ctx, run).await.map_err(rpc) }
+    async fn submit_plan(&self, ctx: &AgentCtx, plan: PlanInput) -> Result<mlc_agent::ToolReply> { crate::plans::submit_plan(&self.core, ctx, plan).await.map_err(rpc) }
+    async fn ask_user(&self, ctx: &AgentCtx, form: Form) -> Result<mlc_agent::ToolReply> { crate::plans::ask_user(&self.core, ctx, form).map_err(rpc) }
+    fn form_tier(&self) -> FormTier { crate::plans::form_tier(&self.core) }
+    async fn loaded_skills_prompt(&self, ctx: &AgentCtx) -> Option<String> { crate::skills::loaded_prompt(&self.core, ctx).await }
+    async fn loaded_skills(&self, ctx: &AgentCtx) -> Vec<SkillEntry> { crate::skills::loaded_entries(&self.core, ctx) }
+    async fn peek_permission(&self, ctx: &AgentCtx, signature: &str) -> mlc_agent::PermissionPeek { self.core.peek_permission(ctx.agent, signature) }
 
     // ── memory (docs/specs/memory-retrieval.md) ──
 

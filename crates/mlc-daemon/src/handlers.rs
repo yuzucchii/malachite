@@ -32,7 +32,7 @@ fn auth_err(e: AuthError) -> RpcError {
 pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response> {
     Ok(match req {
         // ── skills, plans and media (docs/specs/skills.md): D1a and D1b replace this arm with `crate::skills::handle` ──
-        Request::SkillList { .. }
+        req @ (Request::SkillList { .. }
         | Request::SkillShow { .. }
         | Request::SkillInstall { .. }
         | Request::SkillLoad { .. }
@@ -40,10 +40,10 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         | Request::SkillRemove { .. }
         | Request::SkillCommands { .. }
         | Request::ListDecisions { .. }
-        | Request::AnswerDecision { .. } => {
+        | Request::AnswerDecision { .. }) => return crate::skills::handle(core, req).await,
+        Request::MediaTools => {
             return Err(RpcError::new(ErrorCode::Unavailable, "skills, plans and media are not available in this build yet"));
         }
-        Request::MediaTools => Response::MediaTools(crate::media::media_tools().await),
         // ── memory (docs/specs/memory-retrieval.md) ──
         req @ (Request::MemorySearch { .. }
         | Request::MemoryGet { .. }

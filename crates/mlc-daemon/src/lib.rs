@@ -34,6 +34,7 @@ mod env;
 mod files; // GUI port: read-only project files (ListFiles, ReadFile, Outline)
 mod fire; // providers §11: letting agents go
 mod fork; // GUI port: ForkRoom
+mod gate; // skills spec §7: the permission gate (dedupe, deny memo, retry stop)
 mod guardrails; // providers §7: which preset an agent runs with
 /// Automatic storage upkeep. Public only so its schedule can be tested (`tests/gc.rs`).
 #[doc(hidden)]
@@ -48,11 +49,13 @@ mod media; // skills spec §11: send_media, convert_media, media tools, generate
 mod memory;
 mod merges;
 mod ops;
+mod plans; // skills spec §8: plans, questions and their cards
 mod providers; // providers §3-§6: provider keys
 mod quiesce; // updates §7.3
 mod routing;
 mod spawn; // providers §8: agents that spawn agents
 mod schedules;
+mod skills; // skills spec §3-§4, §9: per-agent shelves, the state machine, skill_run
 mod search; // providers §10: web search and fetch
 mod server;
 mod subzero;
@@ -157,6 +160,7 @@ impl Daemon {
         defaults::start(&core);
         catalog::start(&core); // providers §4: the OpenRouter catalog refresh
         workflow::start(&core); // workflows: picks up what a restart left
+        skills::start(&core); // skills: staging cleanup, held-card recovery, owed deliveries
         let gc_sched = gc::start(&core);
 
         // ── background tasks ──
@@ -233,7 +237,7 @@ async fn teardown(core: &Arc<Core>) {
         let repo = rt.repo.clone();
         let _ = tokio::task::spawn_blocking(move || repo.checkpoint()).await;
     }
-    core.pending.lock().clear();
+    core.gate.clear_all();
     let _ = std::fs::remove_file(&core.cfg.socket);
     if let Err(e) = core.store.checkpoint() {
         tracing::debug!("store checkpoint: {e}");

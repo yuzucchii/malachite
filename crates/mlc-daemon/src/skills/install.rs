@@ -268,7 +268,7 @@ pub(crate) fn tree_bytes(dir: &Path, cap: u64) -> u64 {
             let Ok(md) = e.metadata() else { continue };
             if md.is_dir() {
                 stack.push(e.path());
-            } else {
+            } else if md.is_file() {
                 total += md.len();
                 if total > cap {
                     return total;
