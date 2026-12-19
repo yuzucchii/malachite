@@ -14,7 +14,6 @@
 //! defaults, which is right for an unanswered question.
 
 mod cards;
-pub(in crate::chat) use cards::fit_cards_to;
 pub(crate) mod logic;
 
 use std::collections::{HashMap, HashSet};
@@ -39,6 +38,11 @@ pub const GRANT_CONFIRM_SELECTOR: &str = "decision-grant-confirm";
 pub const REJECT_CONFIRM_SELECTOR: &str = "decision-reject-confirm";
 pub const PLAN_GOAL_SELECTOR: &str = "decision-plan-goal";
 pub const PENDING_CARDS_SELECTOR: &str = "chat-pending-cards";
+/// The review panel and its close button.
+pub const REVIEW_PANEL_SELECTOR: &str = "decision-review-panel";
+pub const REVIEW_CLOSE_SELECTOR: &str = "decision-review-close";
+/// The Review button of the bar of a waiting `plan`, `question` or `skill` card.
+pub fn review_selector(kind: &str) -> String { format!("decision-review-{kind}") }
 
 /// The three inputs of one step being edited.
 pub(super) struct StepInputs {
@@ -93,6 +97,8 @@ pub struct CardUi {
     pub(super) errors: HashMap<DecisionId, String>,
     /// `StoreState::decision_revision` each shown card was drawn at: a move re-measures its transcript row.
     pub(super) seen: HashMap<DecisionId, u64>,
+    /// The card open in the review panel.
+    pub(super) review: Option<DecisionId>,
 }
 
 impl CardUi {

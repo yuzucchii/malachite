@@ -58,7 +58,7 @@ pub use composer::{
     RoomRef, SkillSuggestion, Suggestions, THUMBNAIL_SELECTOR,
 };
 pub use decisions::{
-    CardUi, PLAN_GOAL_SELECTOR, REJECT_CONFIRM_SELECTOR, FORM_SEND_SELECTOR, GRANT_CONFIRM_SELECTOR, GRANT_NETWORK_SELECTOR, option_selector, FORM_SKIP_SELECTOR, GRANT_LOAD_SELECTOR, GRANT_REJECT_SELECTOR, PENDING_CARDS_SELECTOR, PENDING_CARDS_SHOWN,
+    CardUi, PLAN_GOAL_SELECTOR, REJECT_CONFIRM_SELECTOR, FORM_SEND_SELECTOR, GRANT_CONFIRM_SELECTOR, GRANT_NETWORK_SELECTOR, option_selector, FORM_SKIP_SELECTOR, GRANT_LOAD_SELECTOR, GRANT_REJECT_SELECTOR, PENDING_CARDS_SELECTOR, PENDING_CARDS_SHOWN, REVIEW_CLOSE_SELECTOR, REVIEW_PANEL_SELECTOR, review_selector,
     PLAN_APPROVE_SELECTOR, PLAN_EDIT_SELECTOR, PLAN_REJECT_SELECTOR,
 };
 pub use decisions::logic::{
@@ -694,6 +694,7 @@ impl ChatWidget {
         let entity = cx.entity().downgrade();
         let mut col = div()
             .id("pending-permissions")
+            .debug_selector(|| "chat-loose".into())
             .flex_none()
             .flex()
             .flex_col()
@@ -1061,11 +1062,12 @@ impl Render for ChatWidget {
         let jump = (transcript && !self.following_tail).then(|| self.render_jump_to_latest(cx));
         let merges = self.render_merges(cx).map(|m| div().flex_none().w_full().max_w(column_width).child(m));
         let loose = self.render_loose_permissions(column_width, cx);
-        decisions::fit_cards_to(f32::from(window.viewport_size().height));
         let pending_cards = self.render_pending_cards(column_width, cx);
         let composer = self.render_composer(agent.as_ref(), busy, window, cx);
         // The image viewer (U1): a window-wide overlay while open.
         let lightbox = self.render_lightbox(window, cx);
+        // The review panel of a waiting plan, question or skill grant: a window-sized overlay while open.
+        let review = self.render_review(window, cx);
 
         // After layout: the pane's size picks the compact modes, and the list's
         // scroll state shows or hides "Jump to latest". Re-render only on change.
@@ -1098,6 +1100,11 @@ impl Render for ChatWidget {
             .bg(bg)
             .text_color(text)
             .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                if this.review_open().is_some() && ev.keystroke.key == "escape" && ev.keystroke.modifiers == gpui::Modifiers::default() {
+                    this.close_review(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 // Composer overlays (suggestions) and input methods get first refusal.
                 if this.tab == ChatTab::Trajectory
                     && ev.keystroke.key == "escape"
@@ -1117,13 +1124,14 @@ impl Render for ChatWidget {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .child(div().relative().flex_1().min_h(px(120.)).flex().flex_col().w_full().max_w(column_width).child(body).children(jump))
+                    .child(div().debug_selector(|| "chat-transcript".into()).relative().flex_1().min_h(px(120.)).flex().flex_col().w_full().max_w(column_width).child(body).children(jump))
                     .children(merges)
                     .children(pending_cards)
                     .children(loose)
-                    .child(div().flex_none().min_w_0().w_full().max_w(column_width).child(composer)),
+                    .child(div().debug_selector(|| "chat-composer".into()).flex_none().min_w_0().w_full().max_w(column_width).child(composer)),
             )
             .children(lightbox)
+            .children(review)
     }
 }
 

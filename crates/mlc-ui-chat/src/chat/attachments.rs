@@ -77,8 +77,6 @@ const MARKDOWN_COLLAPSED_H: f32 = 320.;
 const MARKDOWN_EXPANDED_H: f32 = 640.;
 /// The decoded-size limit of a poster.
 const POSTER_LIMITS: ImageDecodeLimits = ImageDecodeLimits { max_image_bytes: 32 << 20, max_frame_bytes: 32 << 20 };
-/// Height of an expanded text attachment before it scrolls.
-const TEXT_EXPANDED_MAX_H: f32 = 560.;
 
 /// A thumbnail drawn this recently is never dropped for the budget.
 const EVICT_GRACE: Duration = Duration::from_secs(5);
@@ -854,7 +852,7 @@ impl ChatWidget {
                 let head = format!("{name} · {size}{}", if language.is_empty() { String::new() } else { format!(" · {language}") });
                 // The code block header reads a `/` or `\` in its label as a path; this label is not one.
                 let head = head.replace('/', "\u{2215}").replace('\\', "\u{29F5}");
-                let mut block = CodeBlock::new(part_id("att-text", msg, part), text)
+                let block = CodeBlock::new(part_id("att-text", msg, part), text)
                     .lang(head)
                     .spans(spans)
                     .copy_text(preview.copy.clone())
@@ -1041,7 +1039,7 @@ impl ChatWidget {
         match body {
             RichBody::Json(pretty) => {
                 let (text, spans) = pretty.shown_shared(collapsed);
-                let mut block = CodeBlock::new(part_id("att-json", msg, part), text)
+                let block = CodeBlock::new(part_id("att-json", msg, part), text)
                     .lang(format!("{} · {size} · JSON", view::truncate_middle(&name, 40)).replace('/', "\u{2215}"))
                     .spans(spans)
                     .copy_text(pretty.copy.clone())

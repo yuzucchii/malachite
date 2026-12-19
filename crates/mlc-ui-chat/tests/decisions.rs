@@ -12,7 +12,7 @@ use mlc_protocol::skills::SkillOrigin;
 use mlc_protocol::*;
 use mlc_ui_chat::ChatWidget;
 use mlc_ui_chat::chat::{
-    FORM_SEND_SELECTOR, GRANT_CONFIRM_SELECTOR, GRANT_LOAD_SELECTOR, GRANT_NETWORK_SELECTOR, PENDING_CARDS_SELECTOR, PLAN_APPROVE_SELECTOR, PLAN_GOAL_SELECTOR, PLAN_EDIT_SELECTOR,
+    FORM_SEND_SELECTOR, GRANT_CONFIRM_SELECTOR, GRANT_LOAD_SELECTOR, GRANT_NETWORK_SELECTOR, PENDING_CARDS_SELECTOR, REVIEW_PANEL_SELECTOR, PLAN_APPROVE_SELECTOR, PLAN_GOAL_SELECTOR, PLAN_EDIT_SELECTOR,
     PLAN_REJECT_SELECTOR, REJECT_CONFIRM_SELECTOR, Suggestions, option_selector,
 };
 use mlc_ui_state::{AppStore, BoxFuture, ConnectionState, DataSource, MockOptions, MockSource, SourceEvent};
@@ -227,6 +227,8 @@ fn open<'a>(cx: &'a mut TestAppContext, store: &Entity<AppStore>, agent: &AgentI
     store.update(cx, |s, cx| s.select_room(Some(agent.room), cx));
     let (chat, vcx) = cx.add_window_view(|window, cx| ChatWidget::new(serde_json::Value::Null, window, cx));
     vcx.simulate_resize(size(px(900.), px(1400.)));
+    vcx.run_until_parked();
+    chat.update(vcx, |c, cx| c.review_first(cx));
     vcx.run_until_parked();
     (chat, vcx)
 }
@@ -563,4 +565,37 @@ fn waiting_state_and_permission_dedupe(cx: &mut TestAppContext) {
     assert_eq!(groups.len(), 1, "one card for three identical requests");
     assert_eq!(groups[0].repeats, 2);
     assert_eq!(groups[0].request.created_ms, 20, "the oldest keeps the card");
+}
+
+/// The review panel fits any window: its footer (the answer buttons) is inside the window and the panel is never taller than it.
+#[gpui::test]
+fn review_panel_fits_short_windows(cx: &mut TestAppContext) {
+    for kind in 0..3 {
+        let rec = rec();
+        let (store, agent) = connect(cx, &rec);
+        let kind = match kind {
+            0 => DecisionKind::SkillGrant { card: Box::new(grant(SkillRisk::Harmful, false)) },
+            1 => DecisionKind::Plan { plan: plan() },
+            _ => DecisionKind::Form { form: form() },
+        };
+        let d = decision(&agent, kind, 10);
+        rec.decisions.lock().unwrap().push(d.clone());
+        store.update(cx, |s, cx| s.refresh_decisions(cx)).detach();
+        pump(cx, &store, |s| s.decision(d.id).is_some());
+        let (_chat, vcx) = open(cx, &store, &agent);
+        for h in [260., 360., 520., 800., 1400.] {
+            vcx.simulate_resize(size(px(900.), px(h)));
+            vcx.run_until_parked();
+            refresh(vcx);
+            refresh(vcx);
+            let panel = vcx.debug_bounds(REVIEW_PANEL_SELECTOR).expect("the review panel is drawn");
+            let (top, bottom) = (f32::from(panel.origin.y), f32::from(panel.origin.y + panel.size.height));
+            assert!(top >= 0. && bottom <= h, "panel {top}..{bottom} inside a window of {h}");
+            let footer = [PLAN_APPROVE_SELECTOR, GRANT_LOAD_SELECTOR, FORM_SEND_SELECTOR].iter().find_map(|s| vcx.debug_bounds(s));
+            let footer = footer.expect("an answer button is drawn");
+            let fb = f32::from(footer.origin.y + footer.size.height);
+            eprintln!("H={h}: panel={top}..{bottom} button_bottom={fb}");
+            assert!(fb <= bottom + 1. && f32::from(footer.origin.y) >= top, "the answer buttons are inside the panel: {footer:?} vs {panel:?}");
+        }
+    }
 }

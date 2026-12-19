@@ -8,7 +8,7 @@ use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
 use mlc_protocol::skills::SkillState;
 use mlc_protocol::{AgentId, Room};
 use mlc_ui_app::MalachiteRoot;
-use mlc_ui_chat::chat::{GRANT_LOAD_SELECTOR, PENDING_CARDS_SELECTOR};
+use mlc_ui_chat::chat::{GRANT_LOAD_SELECTOR, PENDING_CARDS_SELECTOR, REVIEW_PANEL_SELECTOR, review_selector};
 use mlc_ui_state::{AppStore, MockOptions, MockSeed, MockSource};
 
 fn test_home() {
@@ -80,10 +80,16 @@ fn loading_from_the_grant_card_answers_the_mock_and_the_skill_loads(cx: &mut Tes
     let (_root, vcx) = open_root(cx);
     vcx.update(|window, _| window.refresh());
     vcx.run_until_parked();
-    // Three cards wait in a scrolling column; the grant card's Load button is in view (its footer is pinned).
+    // Three cards wait as slim bars above the composer; Review opens the grant card in the review panel, where its
+    // Load button is in view (its footer is pinned).
+    assert!(vcx.debug_bounds(GRANT_LOAD_SELECTOR).is_none(), "the bars do not carry the answer buttons");
+    let review = vcx.debug_bounds(Box::leak(review_selector("skill").into_boxed_str())).expect("the grant card's Review button");
+    vcx.simulate_click(review.center(), Modifiers::default());
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
     let load = vcx.debug_bounds(GRANT_LOAD_SELECTOR).expect("the grant card is on screen");
-    let cards = vcx.debug_bounds(PENDING_CARDS_SELECTOR).expect("the cards area");
-    assert!(cards.contains(&load.center()), "the answer button is inside the visible area: {load:?} in {cards:?}");
+    let panel = vcx.debug_bounds(REVIEW_PANEL_SELECTOR).expect("the review panel");
+    assert!(panel.contains(&load.center()), "the answer button is inside the panel: {load:?} in {panel:?}");
     store.read_with(vcx, |s, _| assert_eq!(s.skill(agent, "web-research").map(|e| e.state), Some(SkillState::Held)));
     vcx.simulate_click(load.center(), Modifiers::default());
     pump(vcx, &store, |s| s.skill(agent, "web-research").is_some_and(|e| e.state == SkillState::Loaded));
@@ -122,3 +128,4 @@ fn the_skills_panel_opens_on_sages_shelf_and_a_install_lands_on_it(cx: &mut Test
     let e = vcx.foreground_executor().block_test(task).expect_err("loaded skills stay");
     assert!(e.contains("new agent"), "{e}");
 }
+

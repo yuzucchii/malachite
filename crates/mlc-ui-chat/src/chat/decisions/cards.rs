@@ -35,17 +35,17 @@ struct Shell {
 fn shell(s: Shell, body: AnyElement, footer: Option<AnyElement>, cx: &App) -> AnyElement {
     let t = cx.theme();
     let c = &t.colors;
-    // A waiting card is bounded: its body scrolls and the answer buttons stay in view.
-    // The cards column is the only scroller (the pane can be shorter than the window, so a card cap derived from the window cut cards off).
-    let bound = false;
-    content_row(
-        div()
+    // In the review panel the card fills the panel: its body is the one thing that scrolls and the answer buttons
+    // stay pinned below it. Everywhere else it takes its natural height (the chat list is the only scroller).
+    let fill_h = f32::from_bits(FILL_CARD.load(std::sync::atomic::Ordering::Relaxed));
+    let fill = fill_h > 0.;
+    let card = div()
             .id(eid("decision-card", s.id, 0))
             .flex()
             .flex_col()
             .min_w_0()
             .w_full()
-            .when(bound, |d| d.max_h(px(card_max_height())))
+            .when(fill, |d| d.max_h(px(fill_h)).min_h_0())
             .rounded(t.metrics.radius_lg)
             .border_1()
             .border_color(if s.pending { s.accent.opacity(0.5) } else { c.border })
@@ -58,7 +58,7 @@ fn shell(s: Shell, body: AnyElement, footer: Option<AnyElement>, cx: &App) -> An
                     .flex_col()
                     .min_w_0()
                     .min_h_0()
-                    .when(bound, |d| d.flex_1().overflow_y_scroll())
+                    .when(fill, |d| d.flex_1().overflow_y_scroll())
                     .gap(px(9.))
                     .p(px(12.))
                     .child(
@@ -74,30 +74,15 @@ fn shell(s: Shell, body: AnyElement, footer: Option<AnyElement>, cx: &App) -> An
                     )
                     .child(body),
             )
-            .children(footer.map(|f| div().flex_none().min_w_0().px(px(12.)).py(px(10.)).bg(c.code_bg).border_t_1().border_color(c.border).child(f))),
-    )
-    .into_any_element()
+            .children(footer.map(|f| div().flex_none().min_w_0().px(px(12.)).py(px(10.)).bg(c.code_bg).border_t_1().border_color(c.border).child(f)));
+    if fill { card.into_any_element() } else { content_row(card).into_any_element() }
 }
+
+/// While the review panel builds its card: the card's maximum height in pixels, as `f32` bits (0 = not in the panel; see `shell`).
+static FILL_CARD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The first 12 characters of a content hash (the daemon sends the whole digest).
 fn short_hash(h: &str) -> String { h.chars().take(12).collect() }
-
-/// The tallest a waiting card gets (its body scrolls past this).
-const CARD_MAX_HEIGHT: f32 = 460.;
-
-static CARD_MAX_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(CARD_MAX_HEIGHT.to_bits());
-
-/// One waiting card scrolls its own body (buttons pinned); with several the column scrolls instead, so only one thing ever scrolls.
-static BOUND_CARDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-fn card_max_height() -> f32 { f32::from_bits(CARD_MAX_BITS.load(std::sync::atomic::Ordering::Relaxed)) }
-
-/// Fit waiting cards to the window: the cards column is 40% of the pane, so one card (body scrolling, answer buttons
-/// pinned) is never taller than the column, or its footer would scroll out of view in a short window.
-pub(in crate::chat) fn fit_cards_to(window_height: f32) {
-    let pane = (window_height - 150.).max(0.);
-    CARD_MAX_BITS.store((pane * 0.40 - 12.).clamp(190., CARD_MAX_HEIGHT).to_bits(), std::sync::atomic::Ordering::Relaxed);
-}
 
 /// One line of muted explanatory text.
 fn note(text: impl Into<SharedString>, cx: &App) -> gpui::Div {
@@ -210,12 +195,15 @@ impl ChatWidget {
 
     fn shown_above(&self, id: DecisionId, cx: &App) -> bool { self.pending_cards(cx).0.iter().any(|d| d.id == id) }
 
-    /// The waiting cards above the composer, in a capped scrolling column (like the loose permissions).
+    /// The waiting cards above the composer: one slim bar each (what waits, a Review button), never a scroller and
+    /// never taller than a few lines. The whole card opens in the review panel ([`Self::render_review`]), where it
+    /// has the window to itself and is the only thing that scrolls.
     pub(in crate::chat) fn render_pending_cards(&mut self, column_width: Pixels, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (cards, more) = self.pending_cards(cx);
         if cards.is_empty() {
             return None;
         }
+        let (warning, radius) = (cx.theme().colors.warning, cx.theme().metrics.radius);
         let mut col = div()
             .id(PENDING_CARDS_SELECTOR)
             .debug_selector(|| PENDING_CARDS_SELECTOR.into())
@@ -226,20 +214,132 @@ impl ChatWidget {
             .w_full()
             .min_w_0()
             .max_w(column_width)
-            .min_h_0()
-            .max_h(gpui::relative(0.40))
-            .overflow_y_scroll()
             .pt(px(4.));
         for d in &cards {
             let rev = self.store.read(cx).decision_revision(d.id);
             self.cards.seen.insert(d.id, rev);
-            self.ensure_card(d, cx);
-            col = col.child(self.pending_card(d, cx));
+            let id = d.id;
+            let (icon, what, kind) = match &d.kind {
+                DecisionKind::Plan { .. } => (icons::CHECK_BOX, "Plan", "plan"),
+                DecisionKind::Form { .. } => (icons::CHAT, "Question", "question"),
+                DecisionKind::SkillGrant { .. } => (icons::SHIELD, "Load skill", "skill"),
+            };
+            col = col.child(
+                div()
+                    .id(eid("decision-bar", id, 0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w_0()
+                    .px(px(10.))
+                    .py(px(5.))
+                    .rounded(radius)
+                    .border_1()
+                    .border_color(warning.opacity(0.4))
+                    .bg(warning.opacity(0.07))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_review(id, cx)))
+                    .child(glyph(icon).text_color(warning))
+                    .child(div().min_w_0().flex_1().child(Label::new(short(&d.title(), 80)).small().truncate()))
+                    .child(Label::faint(what).small())
+                    .child(
+                        div().flex_none().debug_selector(move || review_selector(kind)).child(
+                            Button::new(eid("decision-review", id, 0), "Review")
+                                .size(ButtonSize::Sm)
+                                .on_click(cx.listener(move |this, _, _, cx| this.open_review(id, cx))),
+                        ),
+                    ),
+            );
         }
         if more > 0 {
             col = col.child(div().px(px(16.)).child(Label::faint(format!("+{more} more waiting for you")).small()));
         }
         Some(col.into_any_element())
+    }
+
+    /// Open the review panel on a waiting card.
+    pub fn open_review(&mut self, id: DecisionId, cx: &mut Context<Self>) {
+        self.cards.review = Some(id);
+        cx.notify();
+    }
+
+    /// Close the review panel (the card stays waiting).
+    pub fn close_review(&mut self, cx: &mut Context<Self>) {
+        if self.cards.review.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Open the first waiting card (the way in for the keyboard and for tests).
+    pub fn review_first(&mut self, cx: &mut Context<Self>) {
+        if let Some(d) = self.pending_cards(cx).0.first() {
+            self.open_review(d.id, cx);
+        }
+    }
+
+    /// The card the review panel shows, if open.
+    pub fn review_open(&self) -> Option<DecisionId> { self.cards.review }
+
+    /// The review panel: a window-sized overlay with one live card in it, sized to the window (not to the pane), the
+    /// card's body scrolling and its answer buttons pinned. Escape, the close button or a click outside closes it;
+    /// answering the card closes it too.
+    pub(in crate::chat) fn render_review(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let id = self.cards.review?;
+        let Some(d) = self.store.read(cx).decision(id).cloned().filter(|d| d.state.is_pending()) else {
+            self.cards.review = None;
+            return None;
+        };
+        self.ensure_card(&d, cx);
+        let viewport = window.viewport_size();
+        let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
+        // The panel leaves a margin around it and a row for the close button; the card takes the rest at most.
+        let (panel_w, card_h) = ((vw - 48.).clamp(260., 760.), (vh - 80. - 40.).max(140.));
+        FILL_CARD.store(card_h.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        let card = self.pending_card(&d, cx);
+        FILL_CARD.store(0, std::sync::atomic::Ordering::Relaxed);
+        let weak = cx.entity().downgrade();
+        let close = {
+            let weak = weak.clone();
+            move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                let _ = weak.update(cx, |this, cx| this.close_review(cx));
+            }
+        };
+        let panel = div()
+            .id("decision-review-panel")
+            .debug_selector(|| REVIEW_PANEL_SELECTOR.into())
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .w(px(panel_w))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div().flex_none().flex().items_center().justify_end().child(
+                    div().debug_selector(|| REVIEW_CLOSE_SELECTOR.into()).child(IconButton::new("decision-review-close", icons::CLOSE).tooltip("Close (Esc)").on_click(close)),
+                ),
+            )
+            .child(card);
+        let overlay = div()
+            .id("decision-review")
+            .occlude()
+            .w(px(vw))
+            .h(px(vh))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::hsla(0., 0., 0., 0.55))
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| this.close_review(cx)))
+            .child(panel);
+        Some(
+            gpui::deferred(
+                gpui::anchored()
+                    .position_mode(gpui::AnchoredPositionMode::Window)
+                    .anchor(gpui::Anchor::TopLeft)
+                    .position(gpui::point::<Pixels>(px(0.), px(0.)))
+                    .child(overlay),
+            )
+            .priority(8)
+            .into_any_element(),
+        )
     }
 
     fn missing_card(&self, id: DecisionId, title: &str, cx: &App) -> AnyElement {
