@@ -54,8 +54,8 @@ pub use code_block::{CODE_COPY_SELECTOR, CodeBlock, DiffLineKind, diff_line_kind
 pub use collapsible::Collapsible;
 pub use copy_button::CopyButton;
 pub use display::{
-    Avatar, Badge, Chip, Divider, DotStatus, HighlightedLabel, Kbd, Label, LabelColor, SectionHeader, Spinner, StatusDot,
-    highlight_ranges, initials,
+    Avatar, Badge, BusyLine, Chip, Divider, DotStatus, HighlightedLabel, Kbd, Label, LabelColor, SectionHeader, Spinner, StatusDot,
+    BUSY_VERBS, busy_verb, elapsed_text, highlight_ranges, initials, tokens_text,
 };
 pub use form::{Checkbox, Field, ListRow, Select, SelectEvent, SelectOption, Switch};
 pub use fuzzy::{FuzzyMatch, fuzzy_filter, fuzzy_filter_strs, fuzzy_match};

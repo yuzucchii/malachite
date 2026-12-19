@@ -229,12 +229,43 @@ pub(super) struct Assist {
     /// Bumped per command so a late answer doesn't overwrite a newer one.
     command_seq: u64,
     notices: Vec<Notice>,
+    /// When the error line, the command answer and the notices were first seen as they are now, so they go by
+    /// themselves ([`ChatWidget::sweep_assist`]); and whether the sweeper task runs.
+    seen: Seen,
+    sweeping: std::cell::Cell<bool>,
     attachments: Vec<PendingAttachment>,
     next_key: u64,
     /// `attachments.max_bytes` (fetched when the widget is built).
     max_bytes: Option<u64>,
     /// The project the chips were attached in (attachments belong to one).
     category: Option<CategoryId>,
+}
+
+/// How long things said above the composer stay when nobody answers them. They used to stay until dismissed or until
+/// the next message, which left old errors and answers stuck to the box.
+const ERROR_SHOWN: std::time::Duration = std::time::Duration::from_secs(12);
+const ANSWER_SHOWN: std::time::Duration = std::time::Duration::from_secs(25);
+const NOTICE_SHOWN: std::time::Duration = std::time::Duration::from_secs(25);
+/// A command that never answered.
+const RUNNING_SHOWN: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Default)]
+pub(super) struct Seen {
+    error: Option<(String, std::time::Instant)>,
+    command: Option<(CommandOutcome, std::time::Instant)>,
+    notices: Option<(Vec<Notice>, std::time::Instant)>,
+}
+
+/// How long `current` has been shown unchanged (`None` when nothing is shown); restarts when it changes.
+fn shown_for<T: PartialEq + Clone>(slot: &mut Option<(T, std::time::Instant)>, current: Option<&T>, now: std::time::Instant) -> Option<std::time::Duration> {
+    let current = current?;
+    match slot {
+        Some((seen, since)) if seen == current => Some(now.saturating_duration_since(*since)),
+        _ => {
+            *slot = Some((current.clone(), now));
+            Some(std::time::Duration::ZERO)
+        }
+    }
 }
 
 impl Assist {
@@ -908,6 +939,46 @@ impl ChatWidget {
         true
     }
 
+    /// Take away what has been shown long enough: an error line, a command answer, mention notices. Answers that
+    /// wait for a click (`Turn off anyway`) stay. Returns whether anything is still shown.
+    fn sweep_assist(&mut self, cx: &mut Context<Self>) -> bool {
+        let now = std::time::Instant::now();
+        let mut seen = std::mem::take(&mut self.assist.seen);
+        let mut changed = false;
+        if shown_for(&mut seen.error, self.error.as_ref(), now).is_some_and(|a| a >= ERROR_SHOWN) {
+            self.error = None;
+            changed = true;
+        }
+        let command = self.assist.command.clone();
+        if let Some(age) = shown_for(&mut seen.command, command.as_ref(), now) {
+            let limit = match command.as_ref().map(|c| &c.status) {
+                Some(CommandStatus::Running) => Some(RUNNING_SHOWN),
+                Some(CommandStatus::Done(CommandReply::NeedsConfirm { .. })) => None,
+                _ => Some(ANSWER_SHOWN),
+            };
+            if limit.is_some_and(|l| age >= l) {
+                self.assist.command = None;
+                // A late answer of the command that never answered is not shown.
+                self.assist.command_seq += 1;
+                changed = true;
+            }
+        }
+        let notices = (!self.assist.notices.is_empty()).then(|| self.assist.notices.clone());
+        if shown_for(&mut seen.notices, notices.as_ref(), now).is_some_and(|a| a >= NOTICE_SHOWN) {
+            self.assist.notices.clear();
+            changed = true;
+        }
+        self.assist.seen = seen;
+        if changed {
+            cx.notify();
+        }
+        let more = self.error.is_some() || self.assist.command.is_some() || !self.assist.notices.is_empty();
+        if !more {
+            self.assist.sweeping.set(false);
+        }
+        more
+    }
+
     /// Show `task`'s answer as the current command outcome.
     fn track_command(&mut self, line: String, restore_on_error: bool, task: gpui::Task<Result<CommandReply, String>>, cx: &mut Context<Self>) {
         self.assist.command_seq += 1;
@@ -1316,6 +1387,19 @@ impl ChatWidget {
     /// and queue summary, the card (suggestions, chips, text, controls) and
     /// its popovers.
     pub(super) fn render_composer(&self, agent: Option<&AgentInfo>, busy: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        // Something is said above the box: make sure it goes away by itself (one task, only while something shows).
+        if (self.error.is_some() || self.assist.command.is_some() || !self.assist.notices.is_empty()) && !self.assist.sweeping.replace(true) {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                    match this.update(cx, |this, cx| this.sweep_assist(cx)) {
+                        Ok(true) => {}
+                        _ => break,
+                    }
+                }
+            })
+            .detach();
+        }
         let mode_chip = agent.map(|a| self.mode_chip(a, "chat-mode-chip-composer", cx));
         let cards = self.render_assist_cards(cx);
         let attachments = self.render_attachments(cx);
@@ -1895,5 +1979,26 @@ impl ChatWidget {
             );
         }
         Some(col.into_any_element())
+    }
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_thing_is_timed_from_when_it_last_changed() {
+        let t0 = Instant::now();
+        let mut slot: Option<(String, Instant)> = None;
+        assert_eq!(shown_for(&mut slot, None, t0), None);
+        let a = "Send failed".to_string();
+        assert_eq!(shown_for(&mut slot, Some(&a), t0), Some(Duration::ZERO));
+        assert_eq!(shown_for(&mut slot, Some(&a), t0 + Duration::from_secs(13)), Some(Duration::from_secs(13)));
+        // Another text starts the clock again; nothing shown forgets it.
+        let b = "Another".to_string();
+        assert_eq!(shown_for(&mut slot, Some(&b), t0 + Duration::from_secs(14)), Some(Duration::ZERO));
+        assert_eq!(shown_for(&mut slot, None, t0 + Duration::from_secs(15)), None);
+        assert!(slot.is_none() || slot.as_ref().is_some_and(|(s, _)| s == "Another"));
     }
 }

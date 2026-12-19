@@ -533,6 +533,113 @@ impl RenderOnce for Spinner {
     }
 }
 
+// ── BusyLine ────────────────────────────────────────────────────────────────
+
+/// The words of the busy line, changed every few seconds (Malachite's own, with a few from the mine).
+pub const BUSY_VERBS: &[&str] = &[
+    "Sprouting", "Cooking", "Spelunking", "Prospecting", "Faceting", "Smelting", "Percolating", "Simmering", "Noodling", "Tinkering",
+    "Conjuring", "Crystallizing", "Excavating", "Polishing", "Brewing", "Forging", "Chiseling", "Geoding", "Pondering", "Weaving",
+    "Distilling", "Foraging", "Kneading", "Mulling", "Unearthing", "Whittling",
+];
+/// How long one word stays.
+const VERB_MS: u64 = 5_000;
+
+/// `4m 26s` style elapsed time.
+pub fn elapsed_text(ms: u64) -> String {
+    let s = ms / 1000;
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m {}s", s / 60, s % 60),
+        _ => format!("{}h {}m", s / 3600, (s % 3600) / 60),
+    }
+}
+
+/// `842` or `12.6k`.
+pub fn tokens_text(n: u64) -> String {
+    if n < 1000 { n.to_string() } else { format!("{:.1}k", n as f64 / 1000.) }
+}
+
+/// The word shown `elapsed_ms` after the start for a line with this `seed` (a stable number per message, so two
+/// agents working at once do not show the same word).
+pub fn busy_verb(seed: u64, elapsed_ms: u64) -> &'static str {
+    BUSY_VERBS[((seed % BUSY_VERBS.len() as u64) + elapsed_ms / VERB_MS) as usize % BUSY_VERBS.len()]
+}
+
+/// `* Sprouting… (4m 26s · ↓ 12.6k tokens · thinking with high effort)`: the line under a message that is being
+/// written. The clock and the word are read while the animation runs, so the line moves with no re-render of the chat.
+#[derive(IntoElement)]
+pub struct BusyLine {
+    id: ElementId,
+    started_ms: u64,
+    seed: u64,
+    tokens: u64,
+    note: Option<SharedString>,
+    color: Option<Hsla>,
+}
+
+impl BusyLine {
+    /// `started_ms`: when the message began (epoch milliseconds).
+    pub fn new(id: impl Into<ElementId>, started_ms: u64) -> Self {
+        Self { id: id.into(), started_ms, seed: started_ms, tokens: 0, note: None, color: None }
+    }
+    pub fn seed(mut self, seed: u64) -> Self {
+        self.seed = seed;
+        self
+    }
+    /// Tokens written so far (shown when not zero).
+    pub fn tokens(mut self, tokens: u64) -> Self {
+        self.tokens = tokens;
+        self
+    }
+    /// What it is doing: `thinking with high effort`, `running bash`.
+    pub fn note(mut self, note: impl Into<SharedString>) -> Self {
+        self.note = Some(note.into());
+        self
+    }
+    pub fn color(mut self, color: Hsla) -> Self {
+        self.color = Some(color);
+        self
+    }
+}
+
+impl RenderOnce for BusyLine {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme();
+        let accent = self.color.unwrap_or(t.colors.accent);
+        let muted = t.colors.text_muted;
+        let Self { id, started_ms, seed, tokens, note, .. } = self;
+        let text_id = ElementId::NamedChild(std::sync::Arc::new(id.clone()), "text".into());
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .text_size(t.metrics.text_sm)
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(accent)
+                    .font_family(t.fonts.mono.clone())
+                    .with_animation(id, Animation::new(Duration::from_millis(800)).repeat(), |d, delta| {
+                        let ix = ((delta * SPINNER_FRAMES.len() as f32) as usize).min(SPINNER_FRAMES.len() - 1);
+                        d.child(SPINNER_FRAMES[ix])
+                    }),
+            )
+            .child(div().flex().items_center().gap(px(6.)).with_animation(text_id, Animation::new(Duration::from_millis(500)).repeat(), move |d, _| {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(started_ms);
+                let elapsed = now.saturating_sub(started_ms);
+                let mut parts = vec![elapsed_text(elapsed)];
+                if tokens > 0 {
+                    parts.push(format!("\u{2193} {} tokens", tokens_text(tokens)));
+                }
+                if let Some(n) = &note {
+                    parts.push(n.to_string());
+                }
+                d.child(div().text_color(accent).child(format!("{}\u{2026}", busy_verb(seed, elapsed))))
+                    .child(div().text_color(muted).child(format!("({})", parts.join(" \u{b7} "))))
+            }))
+    }
+}
+
 // ── HighlightedLabel ────────────────────────────────────────────────────────
 
 /// Merge matched char byte positions into highlight ranges.
@@ -751,5 +858,25 @@ mod tests {
         assert_eq!(highlight_ranges("general", &[0, 1, 2, 5]), vec![0..3, 5..6]);
         assert_eq!(highlight_ranges("aéb", &[1, 3]), vec![1..4]);
         assert_eq!(highlight_ranges("ab", &[9]), Vec::<Range<usize>>::new());
+    }
+}
+
+#[cfg(test)]
+mod busy_tests {
+    use super::*;
+
+    #[test]
+    fn the_busy_line_words_and_numbers() {
+        assert_eq!(elapsed_text(0), "0s");
+        assert_eq!(elapsed_text(59_999), "59s");
+        assert_eq!(elapsed_text(266_000), "4m 26s");
+        assert_eq!(elapsed_text(3_900_000), "1h 5m");
+        assert_eq!(tokens_text(842), "842");
+        assert_eq!(tokens_text(12_600), "12.6k");
+        // The word changes with time, differs between seeds and always exists.
+        assert_ne!(busy_verb(7, 0), busy_verb(7, 5_000));
+        assert_ne!(busy_verb(1, 0), busy_verb(2, 0));
+        assert!(BUSY_VERBS.contains(&busy_verb(u64::MAX, u64::MAX)));
+        assert!(BUSY_VERBS.contains(&"Sprouting") && BUSY_VERBS.contains(&"Cooking") && BUSY_VERBS.contains(&"Spelunking"));
     }
 }

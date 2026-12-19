@@ -8,7 +8,7 @@ use std::sync::Arc;
 use gpui::{AnyElement, App, ClickEvent, ElementId, FontWeight, Hsla, SharedString, Window, div, prelude::*, px};
 use mlc_protocol::*;
 use mlc_ui_kit::{
-    Avatar, Button, ButtonSize, ButtonVariant, Chip, CodeBlock, Collapsible, CopyButton, IconButton, Label, LabelColor, Markdown,
+    Avatar, BusyLine, Button, ButtonSize, ButtonVariant, Chip, CodeBlock, Collapsible, CopyButton, IconButton, Label, LabelColor, Markdown,
     MarkdownDoc, Spinner, Tooltip, icons,
 };
 use mlc_ui_theme::{ActiveTheme, color_for};
@@ -840,11 +840,55 @@ pub fn permission_twin(request: &PermissionRequest, cx: &App) -> AnyElement {
     .into_any_element()
 }
 
-pub fn status(id: ElementId, status: &StatusRow, busy_label: &str, cx: &App) -> AnyElement {
+/// What the busy line of a streaming message shows (`* Sprouting… (4m 26s · ↓ 12.6k tokens · thinking with high effort)`).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Busy {
+    /// When the message began (epoch milliseconds).
+    pub started_ms: u64,
+    /// Tokens written so far, estimated from the text while the turn runs.
+    pub tokens: u64,
+    /// `thinking with high effort`, `running bash`, ...
+    pub note: Option<String>,
+}
+
+impl Busy {
+    /// For the streaming message `m` of an agent in `state` running with `effort`.
+    pub fn of(m: &Message, state: Option<&AgentState>, effort: Option<&str>) -> Self {
+        let mut chars = 0usize;
+        let mut reported = 0u64;
+        for p in &m.parts {
+            match p {
+                Part::Text { text } | Part::Reasoning { text } => chars += text.len(),
+                Part::ToolCall { input, .. } => chars += input.to_string().len(),
+                Part::Usage { output_tokens, .. } => reported += output_tokens,
+                _ => {}
+            }
+        }
+        let note = match state {
+            Some(AgentState::RunningTool { name }) => Some(format!("running {name}")),
+            Some(AgentState::AwaitingPermission { .. }) => Some("waiting for permission".to_string()),
+            Some(AgentState::Thinking) => Some(match effort.map(str::trim).filter(|e| !e.is_empty() && *e != "none") {
+                Some(e) => format!("thinking with {e} effort"),
+                None => "thinking".to_string(),
+            }),
+            _ => None,
+        };
+        Busy { started_ms: m.created_ms, tokens: reported.max(chars as u64 / 4), note }
+    }
+}
+
+pub fn status(id: ElementId, status: &StatusRow, busy: &Busy, cx: &App) -> AnyElement {
     let t = cx.theme();
     let c = &t.colors;
     match status {
-        StatusRow::Streaming => content_row(Spinner::new(id).color(c.accent).label(busy_label.to_string())).into_any_element(),
+        StatusRow::Streaming => {
+            let line = BusyLine::new(id, busy.started_ms).tokens(busy.tokens).color(c.accent);
+            content_row(match &busy.note {
+                Some(n) => line.note(n.clone()),
+                None => line,
+            })
+            .into_any_element()
+        }
         StatusRow::Failed(error) => content_row(
             div()
                 .flex()
@@ -965,5 +1009,29 @@ mod summary_tests {
         assert_eq!(summary_line(Some(12), 1834), "Earlier turns summarized: 12 turns -> ~1.8k tokens");
         assert_eq!(summary_line(Some(1), 90), "Earlier turns summarized: 1 turn -> ~90 tokens");
         assert_eq!(summary_line(None, 90), "Earlier turns summarized -> ~90 tokens");
+    }
+}
+
+#[cfg(test)]
+mod busy_tests {
+    use super::*;
+
+    #[test]
+    fn the_busy_line_knows_the_time_tokens_and_what_the_agent_does() {
+        let m = Message {
+            id: MessageId::new(),
+            category: CategoryId::new(),
+            room: Room::channel(ChannelId::new()),
+            author: Author::System,
+            created_ms: 1234,
+            parts: vec![Part::Text { text: "x".repeat(4000) }, Part::Reasoning { text: "y".repeat(400) }],
+            status: MessageStatus::Streaming,
+        };
+        let b = Busy::of(&m, Some(&AgentState::Thinking), Some("high"));
+        assert_eq!((b.started_ms, b.tokens), (1234, 1100));
+        assert_eq!(b.note.as_deref(), Some("thinking with high effort"));
+        assert_eq!(Busy::of(&m, Some(&AgentState::Thinking), Some("none")).note.as_deref(), Some("thinking"));
+        assert_eq!(Busy::of(&m, Some(&AgentState::RunningTool { name: "bash".into() }), None).note.as_deref(), Some("running bash"));
+        assert_eq!(Busy::of(&m, None, None).note, None);
     }
 }

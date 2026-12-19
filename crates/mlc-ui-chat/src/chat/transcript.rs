@@ -5,14 +5,6 @@ use super::*;
 use mlc_ui_kit::IconButton;
 
 impl ChatWidget {
-    fn busy_label(state: Option<&AgentState>) -> String {
-        match state {
-            Some(AgentState::RunningTool { name }) => format!("Running {name}…"),
-            Some(AgentState::AwaitingPermission { .. }) => "Waiting for permission…".into(),
-            _ => "Thinking…".into(),
-        }
-    }
-
     fn message_actions(&self, room: Room, id: MessageId, cx: &Context<Self>) -> AnyElement {
         let has_steps = self.trajectory.iter().any(|e| e.msg_id == id);
         let muted = cx.theme().colors.text_faint;
@@ -99,11 +91,12 @@ impl ChatWidget {
                 let Some(m) = s.messages(room).get(msg_ix) else {
                     return div().into_any_element();
                 };
-                let label = Self::busy_label(match m.author {
-                    Author::Agent(a) => s.agents.get(&a).map(|a| &a.state),
+                let agent = match m.author {
+                    Author::Agent(a) => s.agents.get(&a),
                     _ => None,
-                });
-                parts::status(part_id("status", m.id, 0), &status, &label, cx)
+                };
+                let busy = parts::Busy::of(m, agent.map(|a| &a.state), agent.and_then(|a| a.spec.reasoning_effort.as_deref()));
+                parts::status(part_id("status", m.id, 0), &status, &busy, cx)
             }
             RowKind::Part {
                 msg_ix,
