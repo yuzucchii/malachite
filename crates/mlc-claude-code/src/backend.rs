@@ -12,7 +12,12 @@ use crate::stream::StreamMapper;
 use futures::channel::mpsc::{self, UnboundedSender};
 use futures::stream::BoxStream;
 use futures::StreamExt;
-use mlc_llm::{AgentBackend, AgentEvent, AgentSession, AgentSessionConfig, LlmError, LlmResult};
+use mlc_llm::{AgentBackend, AgentEvent, AgentSession, AgentSessionConfig, LlmError, LlmResult, MediaInput};
+use mlc_protocol::attachment::sniff_mime;
+use mlc_protocol::capability::{Capability, FactSource, NativeFact, NativeFacts};
+use mlc_protocol::media::{
+    image_dims, input_kind, InputKind, MAX_INPUT_IMAGE_BYTES, MAX_INPUT_MEDIA_BYTES_PER_REQUEST, MAX_INPUT_MEDIA_PER_REQUEST,
+};
 use mlc_protocol::subzero::{tag_env_here, LifetimeKind, ProcOwner};
 use mlc_protocol::reasoning::{FastCaps, FastKind, ModelCaps, ReasoningCaps};
 use mlc_protocol::tuning::Speed;
@@ -123,8 +128,24 @@ fn has_fast_mode(model: &str) -> bool {
     matches!(m.as_str(), "opus" | "best") || m.contains("opus-5")
 }
 
+/// What the `claude` CLI does itself with its own tools, whatever the model (docs/specs/capabilities.md §3, source
+/// Backend): Read opens images and PDFs, WebSearch searches the web, WebFetch reads pages. A session started without
+/// one of these tools has the fact no more (the daemon drops it, see `--disallowedTools`).
+pub const NATIVE_TOOLS: [(Capability, &str); 4] = [
+    (Capability::ImageIn, "Read"),
+    (Capability::FileIn, "Read"),
+    (Capability::WebSearch, "WebSearch"),
+    (Capability::WebFetch, "WebFetch"),
+];
+
+/// [`NATIVE_TOOLS`] as facts: each one `has`, source Backend, `via` the tool.
+pub fn native_facts() -> NativeFacts {
+    NATIVE_TOOLS.into_iter().map(|(c, tool)| (c, NativeFact::yes(FactSource::Backend).with_via(tool))).collect()
+}
+
 /// The capabilities of one `claude --model` value (an alias or a full id). Unknown ids get the generic row: every
-/// level, thinking switchable, no fast mode.
+/// level, thinking switchable, no fast mode. Every id reads text, images and PDFs, writes text, and has the CLI's own
+/// tools ([`native_facts`]).
 pub fn model_caps(model: &str) -> ModelCaps {
     let can_disable = thinking_can_be_disabled(model);
     ModelCaps {
@@ -149,9 +170,10 @@ pub fn model_caps(model: &str) -> ModelCaps {
             note: Some("Up to 2.5x faster at a higher price per token; billed from usage credits.".into()),
         }),
         open_weight: false,
-        input_modalities: Vec::new(),
-        output_modalities: Vec::new(),
-        native: Default::default(),
+        // Images come inline in the message (stream-json image blocks), PDFs as a path Read opens.
+        input_modalities: ["text", "image", "file"].iter().map(|m| m.to_string()).collect(),
+        output_modalities: vec!["text".to_string()],
+        native: native_facts(),
     }
 }
 
@@ -215,7 +237,36 @@ pub fn claude_env(cfg: &AgentSessionConfig) -> ClaudeEnv {
         env.set.push(("DISABLE_AUTO_COMPACT", "1".into()));
         env.unset.push("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE");
     }
+    if !cfg.extra_read_dirs.is_empty() {
+        // The read dirs hold files people sent (the attachment inbox): a CLAUDE.md among them is a file to read, never
+        // instructions, so the CLI must not load it as memory.
+        env.unset.push(ADDITIONAL_DIRS_MEMORY_ENV);
+    }
     env
+}
+
+/// Makes the CLI load `CLAUDE.md` from the `--add-dir` directories too.
+const ADDITIONAL_DIRS_MEMORY_ENV: &str = "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD";
+
+/// The directories of `cfg.extra_read_dirs` that go to `--add-dir`: absolute, existing (the CLI may refuse to start
+/// on a missing one), valid UTF-8, not the workdir itself, each once.
+pub fn read_dirs(cfg: &AgentSessionConfig) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for dir in &cfg.extra_read_dirs {
+        if dir.as_path() == cfg.cwd.as_path() {
+            continue;
+        }
+        let usable = dir.is_absolute() && dir.is_dir();
+        match dir.to_str() {
+            Some(s) if usable => {
+                if !out.iter().any(|o| o == s) {
+                    out.push(s.to_string());
+                }
+            }
+            _ => tracing::warn!(target: "mlc_claude_code", agent = %cfg.agent_id, dir = %dir.display(), "read dir left out: not an existing absolute directory"),
+        }
+    }
+    out
 }
 
 /// Full argv (excluding the program) used to start `claude` for `cfg`.
@@ -225,6 +276,8 @@ pub fn claude_env(cfg: &AgentSessionConfig) -> ClaudeEnv {
 /// `.claude/settings*.json` could define hooks or allow rules), only the
 /// Malachite MCP server is used (`--strict-mcp-config`: a workspace
 /// `.mcp.json` would start arbitrary programs), and hooks are disabled.
+/// Each of [`read_dirs`] becomes `--add-dir <dir>`, so Read opens the files
+/// people sent without a permission prompt.
 pub fn claude_args(cfg: &AgentSessionConfig, resume: Option<&str>, extra: &[String]) -> Vec<String> {
     let mut a: Vec<String> = [
         "-p",
@@ -260,6 +313,11 @@ pub fn claude_args(cfg: &AgentSessionConfig, resume: Option<&str>, extra: &[Stri
     a.push("--mcp-config".into());
     a.push(mcp_config_json(cfg));
     a.push("--strict-mcp-config".into());
+    // `--add-dir` takes several directories: a flag must follow it, never a stray value.
+    for dir in read_dirs(cfg) {
+        a.push("--add-dir".into());
+        a.push(dir);
+    }
     a.push("--permission-prompt-tool".into());
     a.push(PERMISSION_PROMPT_TOOL.into());
     if !cfg.disallowed_tools.is_empty() {
@@ -281,6 +339,157 @@ pub fn user_message_line(text: &str) -> String {
         "session_id": "",
         "parent_tool_use_id": null,
         "message": { "role": "user", "content": [{ "type": "text", "text": text }] },
+    })
+    .to_string()
+}
+
+// ───────────────────── input media (docs/specs/capabilities.md §5) ─────────────────────
+
+/// Image types an image block takes; nothing else goes inline.
+const INLINE_IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// Longest side of an image the API takes at all. A larger one fails the turn, and every later turn too, since the
+/// session keeps it. Prepared images are far smaller (`MAX_INPUT_IMAGE_EDGE`).
+const API_MAX_IMAGE_EDGE: u32 = 8000;
+
+/// Longest file name a note repeats.
+const NOTE_NAME_MAX: usize = 80;
+
+/// Why an input file was not put into the message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeftOut {
+    /// PDFs, audio, documents: Read opens them from a path.
+    NotImage,
+    /// An image the API does not take (HEIC, TIFF, BMP, …), or bytes that are no PNG, JPEG, GIF or WebP.
+    ImageType,
+    Empty,
+    /// Over `MAX_INPUT_IMAGE_BYTES`.
+    Bytes,
+    Edge(u32, u32),
+    Count,
+    Total,
+}
+
+impl LeftOut {
+    fn words(self) -> String {
+        match self {
+            LeftOut::NotImage => "not an image".into(),
+            LeftOut::ImageType => "not a PNG, JPEG, GIF or WebP image".into(),
+            LeftOut::Empty => "empty".into(),
+            LeftOut::Bytes => format!("over {}", megabytes(MAX_INPUT_IMAGE_BYTES)),
+            LeftOut::Edge(w, h) => format!("{w}x{h} pixels, over {API_MAX_IMAGE_EDGE} on a side"),
+            LeftOut::Count => format!("over {MAX_INPUT_MEDIA_PER_REQUEST} images in one message"),
+            LeftOut::Total => format!("over {} in one message", megabytes(MAX_INPUT_MEDIA_BYTES_PER_REQUEST)),
+        }
+    }
+}
+
+fn megabytes(n: usize) -> String {
+    let s = format!("{:.2}", n as f64 / 1_000_000.0);
+    format!("{} MB", s.trim_end_matches('0').trim_end_matches('.'))
+}
+
+/// A file name as a note repeats it: one line, at most [`NOTE_NAME_MAX`] characters.
+fn note_name(name: &str) -> String {
+    let one_line: String = name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let n = one_line.trim();
+    if n.is_empty() {
+        return "an unnamed file".into();
+    }
+    if n.chars().count() <= NOTE_NAME_MAX {
+        return n.to_string();
+    }
+    let cut: String = n.chars().take(NOTE_NAME_MAX - 1).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// A user turn with files, as content blocks.
+struct MediaMessage {
+    content: Vec<serde_json::Value>,
+    /// Images sent inline.
+    images: usize,
+    /// Files left out, named with the reason (for the log).
+    left_out: Vec<String>,
+}
+
+fn media_message(text: &str, media: &[MediaInput]) -> MediaMessage {
+    let mut images = Vec::new();
+    let mut left: Vec<(&MediaInput, LeftOut)> = Vec::new();
+    let mut total = 0usize;
+    for m in media {
+        let bytes = m.data.as_bytes();
+        // The type comes from the bytes: the API refuses an image whose `media_type` does not match them.
+        let Some(media_type) = sniff_mime(bytes).filter(|t| INLINE_IMAGE_TYPES.contains(t)) else {
+            let why = if bytes.is_empty() {
+                LeftOut::Empty
+            } else if input_kind(&m.mime, &m.name) == InputKind::Image {
+                LeftOut::ImageType
+            } else {
+                LeftOut::NotImage
+            };
+            left.push((m, why));
+            continue;
+        };
+        let why = if bytes.len() > MAX_INPUT_IMAGE_BYTES {
+            Some(LeftOut::Bytes)
+        } else if let Some((w, h)) = image_dims(bytes).filter(|(w, h)| (*w).max(*h) > API_MAX_IMAGE_EDGE) {
+            Some(LeftOut::Edge(w, h))
+        } else if images.len() >= MAX_INPUT_MEDIA_PER_REQUEST {
+            Some(LeftOut::Count)
+        } else if total + bytes.len() > MAX_INPUT_MEDIA_BYTES_PER_REQUEST {
+            Some(LeftOut::Total)
+        } else {
+            None
+        };
+        if let Some(why) = why {
+            left.push((m, why));
+            continue;
+        }
+        total += bytes.len();
+        images.push(json!({
+            "type": "image",
+            "source": { "type": "base64", "media_type": media_type, "data": m.data.base64() },
+        }));
+    }
+    let mut content = Vec::with_capacity(images.len() + 2);
+    // The API refuses an empty text block; text alone is sent as it is, empty or not.
+    if !text.trim().is_empty() || (images.is_empty() && left.is_empty()) {
+        content.push(json!({ "type": "text", "text": text }));
+    }
+    let image_count = images.len();
+    content.extend(images);
+    let left_out: Vec<String> = left.iter().map(|(m, why)| format!("{} ({})", note_name(&m.name), why.words())).collect();
+    if !left_out.is_empty() {
+        // The model must know what it did not get, or it may describe a file nobody showed it.
+        content.push(json!({
+            "type": "text",
+            "text": format!(
+                "[Not attached: {}. Open a file with Read if you have its path; do not guess what it holds.]",
+                left_out.join("; ")
+            ),
+        }));
+    }
+    MediaMessage { content, images: image_count, left_out }
+}
+
+/// One stream-json user turn with files (docs/specs/capabilities.md §5), without the trailing newline: the text,
+/// then one `image` block (base64) per PNG, JPEG, GIF or WebP image, its `media_type` read from the bytes. Other
+/// files are not inlined: the agent layer passes PDFs and the rest as paths that Read opens. A file that cannot go
+/// in (not such an image, or over the limits of `mlc_protocol::media`) is named in a short note at the end, so the
+/// model knows what it did not get. Without media this is exactly [`user_message_line`].
+pub fn user_message_line_with_media(text: &str, media: &[MediaInput]) -> String {
+    if media.is_empty() {
+        return user_message_line(text);
+    }
+    media_line(&media_message(text, media))
+}
+
+fn media_line(m: &MediaMessage) -> String {
+    json!({
+        "type": "user",
+        "session_id": "",
+        "parent_tool_use_id": null,
+        "message": { "role": "user", "content": m.content },
     })
     .to_string()
 }
@@ -370,7 +579,8 @@ impl ClaudeCodeBackend {
     pub fn is_available(&self) -> bool { self.binary().is_some() }
 
     /// Static model list (aliases accepted by `claude --model`; users may type any id). The capabilities are
-    /// [`model_caps`]: efforts low..max, thinking that cannot be switched off for the aliases, fast mode for Opus.
+    /// [`model_caps`]: efforts low..max, thinking that cannot be switched off for the aliases, fast mode for Opus,
+    /// images, PDFs and the web through the CLI's own tools.
     pub fn model_list() -> Vec<ModelInfo> {
         [("opus", "Claude Opus"), ("sonnet", "Claude Sonnet"), ("haiku", "Claude Haiku"), ("fable", "Claude Fable")]
             .into_iter()
@@ -847,7 +1057,8 @@ impl Shared {
         Ok(())
     }
 
-    async fn send(self: &Arc<Self>, text: String) -> LlmResult<BoxStream<'static, LlmResult<AgentEvent>>> {
+    /// Start a turn with one stream-json user `line` ([`user_message_line`], [`user_message_line_with_media`]).
+    async fn send(self: &Arc<Self>, line: String) -> LlmResult<BoxStream<'static, LlmResult<AgentEvent>>> {
         if self.shut_down.load(Ordering::SeqCst) {
             return Err(LlmError::Other("claude session was shut down".into()));
         }
@@ -892,7 +1103,7 @@ impl Shared {
             }
             *turn = Some(ActiveTurn { seq, generation, tx, interrupted: false });
         }
-        if let Err(e) = self.write_line(&user_message_line(&text)).await {
+        if let Err(e) = self.write_line(&line).await {
             let mut turn = self.turn.lock().unwrap();
             if turn.as_ref().is_some_and(|t| t.seq == seq) {
                 *turn = None;
@@ -925,7 +1136,21 @@ impl Shared {
 #[async_trait::async_trait]
 impl AgentSession for ClaudeSession {
     async fn send(&self, text: String) -> LlmResult<BoxStream<'static, LlmResult<AgentEvent>>> {
-        self.shared.send(text).await
+        self.shared.send(user_message_line(&text)).await
+    }
+
+    /// Images go inline as image blocks; anything else is named in a note (see [`user_message_line_with_media`]).
+    async fn send_with_media(&self, text: String, media: Vec<MediaInput>) -> LlmResult<BoxStream<'static, LlmResult<AgentEvent>>> {
+        if media.is_empty() {
+            return self.shared.send(user_message_line(&text)).await;
+        }
+        let msg = media_message(&text, &media);
+        let agent = &self.shared.cfg.agent_id;
+        tracing::debug!(target: "mlc_claude_code", agent = %agent, images = msg.images, "sending a message with images");
+        if !msg.left_out.is_empty() {
+            tracing::warn!(target: "mlc_claude_code", agent = %agent, "files not attached to the message: {}", msg.left_out.join("; "));
+        }
+        self.shared.send(media_line(&msg)).await
     }
 
     async fn interrupt(&self) -> LlmResult<()> { self.shared.interrupt().await }
@@ -1050,6 +1275,206 @@ mod tests {
         assert_eq!(set(&env, "DISABLE_AUTO_COMPACT").as_deref(), Some("1"));
         assert_eq!(set(&env, "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"), None);
         assert!(env.unset.contains(&"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"));
+    }
+
+    #[test]
+    fn every_model_reads_images_and_pdfs_and_uses_the_web_through_the_cli_tools() {
+        for id in ["opus", "sonnet", "haiku", "fable", "claude-opus-5", "sonnet[1m]", "default"] {
+            let caps = model_caps(id);
+            assert_eq!(caps.input_modalities, ["text", "image", "file"], "{id}");
+            assert_eq!(caps.output_modalities, ["text"], "{id}");
+            assert!(caps.vision, "{id}");
+            assert_eq!(caps.native.len(), 4, "{id}");
+            for (cap, tool) in [
+                (Capability::ImageIn, "Read"),
+                (Capability::FileIn, "Read"),
+                (Capability::WebSearch, "WebSearch"),
+                (Capability::WebFetch, "WebFetch"),
+            ] {
+                let f = caps.native.get(cap).unwrap_or_else(|| panic!("{id}: no {cap:?} fact"));
+                assert!(f.has, "{id} {cap:?}");
+                assert_eq!(f.source, FactSource::Backend, "{id} {cap:?}");
+                assert_eq!(f.via.as_deref(), Some(tool), "{id} {cap:?}");
+            }
+        }
+        // The list carries them, and they survive the wire.
+        for m in ClaudeCodeBackend::model_list() {
+            assert_eq!(m.caps.native, native_facts(), "{}", m.id);
+            let back: ModelInfo = serde_json::from_value(serde_json::to_value(&m).unwrap()).unwrap();
+            assert_eq!(back.caps.native, native_facts(), "{}", m.id);
+        }
+    }
+
+    #[test]
+    fn native_wins_for_claude_code_so_malachite_offers_no_second_web_search_or_fetch() {
+        use mlc_protocol::capability::{resolve, HarnessServices, HelperModel, Resolution};
+        let everything = HarnessServices {
+            web_search: Some("Brave Search".into()),
+            web_fetch: true,
+            vision_helper: Some(HelperModel::new(ProviderId::OpenRouter, "google/gemini-flash")),
+            file_text: true,
+            browser: true,
+            spawn: true,
+            ..Default::default()
+        };
+        for services in [everything, HarnessServices::default()] {
+            for m in ClaudeCodeBackend::model_list() {
+                let r = resolve(&ProviderId::ClaudeCode, &m.caps, &services);
+                assert_eq!(r.suppressed_tools(), ["web_fetch", "web_search"], "{}", m.id);
+                for (cap, tool) in NATIVE_TOOLS {
+                    let item = r.get(cap).unwrap();
+                    assert_eq!(item.resolution, Resolution::Native { via: Some(tool.into()) }, "{} {cap:?}", m.id);
+                    assert_eq!(item.source, Some(FactSource::Backend), "{} {cap:?}", m.id);
+                }
+                assert!(r.is_native(Capability::Tools) && !r.get(Capability::Tools).unwrap().assumed, "{}", m.id);
+                assert!(r.is_native(Capability::Reasoning), "{}", m.id);
+                // The route carries no audio and the CLI makes no images: those are not native.
+                assert!(!r.is_native(Capability::AudioIn) && !r.is_native(Capability::ImageOut), "{}", m.id);
+                let line = r.prompt_line(true);
+                assert!(line.contains("see images, read PDFs (Read)"), "{line}");
+                assert!(line.contains("search the web (WebSearch); read pages (WebFetch)"), "{line}");
+                assert!(!line.contains("web_search") && !line.contains("web_fetch"), "{line}");
+            }
+        }
+    }
+
+    /// The first bytes of a `w`x`h` PNG: enough for its type and size.
+    fn png_head(w: u32, h: u32) -> Vec<u8> {
+        let mut b = b"\x89PNG\r\n\x1a\n".to_vec();
+        b.extend_from_slice(&13u32.to_be_bytes());
+        b.extend_from_slice(b"IHDR");
+        b.extend_from_slice(&w.to_be_bytes());
+        b.extend_from_slice(&h.to_be_bytes());
+        b.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        b
+    }
+
+    fn padded(mut b: Vec<u8>, len: usize) -> Vec<u8> {
+        b.resize(len, 0);
+        b
+    }
+
+    fn content(line: &str) -> Vec<serde_json::Value> {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(v["type"], "user");
+        assert_eq!(v["message"]["role"], "user");
+        v["message"]["content"].as_array().unwrap().clone()
+    }
+
+    fn image_block(media_type: &str, bytes: &[u8]) -> serde_json::Value {
+        json!({ "type": "image", "source": { "type": "base64", "media_type": media_type, "data": mlc_llm::MediaData::from(bytes).base64() } })
+    }
+
+    #[test]
+    fn a_message_with_images_carries_the_text_then_one_base64_block_each_and_text_alone_is_unchanged() {
+        for text in ["hello there", "", "line\n\"quoted\""] {
+            assert_eq!(user_message_line_with_media(text, &[]), user_message_line(text), "{text:?}");
+        }
+        let red = png_head(16, 16);
+        let jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 16, b'J', b'F', b'I', b'F', 0];
+        let line = user_message_line_with_media("What colour?", &[
+            MediaInput::new("image/png", "red.png", red.clone()),
+            // The type comes from the bytes, not from what the sender said.
+            MediaInput::new("image/png", "photo.png", jpeg.clone()),
+            MediaInput::new("application/octet-stream", "blob", red.clone()),
+        ]);
+        assert_eq!(content(&line), [
+            json!({ "type": "text", "text": "What colour?" }),
+            image_block("image/png", &red),
+            image_block("image/jpeg", &jpeg),
+            image_block("image/png", &red),
+        ]);
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["session_id"], "");
+        assert_eq!(v["parent_tool_use_id"], serde_json::Value::Null);
+        // No empty text block next to an image (the API refuses one).
+        assert_eq!(content(&user_message_line_with_media("  ", &[MediaInput::new("image/png", "a.png", red.clone())])), [
+            image_block("image/png", &red),
+        ]);
+    }
+
+    #[test]
+    fn files_that_cannot_go_inline_are_named_in_a_note_and_never_sent() {
+        let png = |name: &str, bytes: Vec<u8>| MediaInput::new("image/png", name, bytes);
+        let media = vec![
+            MediaInput::new("application/pdf", "spec.pdf", b"%PDF-1.7\n".to_vec()),
+            MediaInput::new("image/heic", "IMG_1.heic", b"\0\0\0\x18ftypheic".to_vec()),
+            MediaInput::new("audio/mpeg", "memo.mp3", b"ID3\x04\0\0\0".to_vec()),
+            png("empty.png", vec![]),
+            png("big.png", padded(png_head(100, 100), MAX_INPUT_IMAGE_BYTES + 1)),
+            png("wide.png", png_head(9000, 10)),
+            png("ok.png", png_head(8, 8)),
+            png("line\nbreak.png", png_head(8, 8)),
+        ];
+        let line = user_message_line_with_media("Look", &media);
+        let c = content(&line);
+        assert_eq!(c.len(), 4, "{c:?}");
+        assert_eq!(c[0]["text"], "Look");
+        assert_eq!(c[1], image_block("image/png", &png_head(8, 8)));
+        assert_eq!(c[2], image_block("image/png", &png_head(8, 8)));
+        let note = c[3]["text"].as_str().unwrap();
+        assert_eq!(c[3]["type"], "text");
+        assert_eq!(
+            note,
+            "[Not attached: spec.pdf (not an image); IMG_1.heic (not a PNG, JPEG, GIF or WebP image); memo.mp3 (not an \
+             image); empty.png (empty); big.png (over 3.75 MB); wide.png (9000x10 pixels, over 8000 on a side). \
+             Open a file with Read if you have its path; do not guess what it holds.]"
+        );
+        assert!(!line.contains("JVBERi0"), "the PDF bytes never travel");
+
+        // At most 8 images, and at most 12 MiB of them, in one message.
+        let nine: Vec<MediaInput> = (0..9).map(|i| png(&format!("{i}.png"), png_head(8, 8))).collect();
+        let c = content(&user_message_line_with_media("", &nine));
+        assert_eq!(c.iter().filter(|b| b["type"] == "image").count(), 8);
+        assert_eq!(c.last().unwrap()["text"], "[Not attached: 8.png (over 8 images in one message). Open a file with Read if you have its path; do not guess what it holds.]");
+        let heavy: Vec<MediaInput> = (0..4).map(|i| png(&format!("h{i}.png"), padded(png_head(1000, 1000), 3_700_000))).collect();
+        let c = content(&user_message_line_with_media("x", &heavy));
+        assert_eq!(c.iter().filter(|b| b["type"] == "image").count(), 3);
+        assert!(c.last().unwrap()["text"].as_str().unwrap().starts_with("[Not attached: h3.png (over 12.58 MB in one message)."));
+
+        // Only a note: no empty text block; a long or unnamed file is named shortly.
+        let long = "n".repeat(200);
+        let c = content(&user_message_line_with_media("", &[
+            MediaInput::new("application/pdf", long.clone(), b"%PDF".to_vec()),
+            MediaInput::new("application/pdf", " ", b"%PDF".to_vec()),
+        ]));
+        assert_eq!(c.len(), 1);
+        let note = c[0]["text"].as_str().unwrap();
+        assert!(note.contains(&format!("{}… (not an image)", "n".repeat(NOTE_NAME_MAX - 1))), "{note}");
+        assert!(note.contains("an unnamed file (not an image)"), "{note}");
+        assert!(note.chars().count() < 260, "{note}");
+    }
+
+    #[test]
+    fn read_dirs_become_add_dir_flags_only_when_set() {
+        let c = cfg("sonnet", None);
+        assert!(!claude_args(&c, None, &[]).contains(&"--add-dir".to_string()));
+        assert!(!claude_env(&c).unset.contains(&ADDITIONAL_DIRS_MEMORY_ENV));
+
+        let work = tempfile::tempdir().unwrap();
+        let inbox = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let mut c = cfg("sonnet", None);
+        c.cwd = work.path().to_path_buf();
+        c.extra_read_dirs = vec![
+            inbox.path().into(),
+            PathBuf::from("relative/inbox"),
+            inbox.path().join("missing"),
+            inbox.path().into(),
+            work.path().into(),
+            other.path().into(),
+        ];
+        let a = claude_args(&c, None, &[]);
+        let dirs: Vec<&str> =
+            a.iter().enumerate().filter(|(i, _)| *i > 0 && a[i - 1] == "--add-dir").map(|(_, d)| d.as_str()).collect();
+        assert_eq!(dirs, [inbox.path().to_str().unwrap(), other.path().to_str().unwrap()]);
+        // `--add-dir` takes several directories: a flag follows each one.
+        for (i, x) in a.iter().enumerate().filter(|(_, x)| *x == "--add-dir") {
+            assert!(a[i + 2].starts_with("--"), "{x} {} then {}", a[i + 1], a[i + 2]);
+        }
+        assert!(!a.iter().any(|x| x.contains("dangerously")));
+        // A CLAUDE.md someone sent is a file to read, not instructions.
+        assert!(claude_env(&c).unset.contains(&ADDITIONAL_DIRS_MEMORY_ENV));
     }
 
     #[test]

@@ -1,8 +1,10 @@
 //! ClaudeCodeBackend against a fake `claude` shell script emitting canned stream-json.
 
+mod common;
+
 use futures::StreamExt;
 use mlc_claude_code::{claude_args, ClaudeCodeBackend};
-use mlc_llm::{AgentBackend, AgentEvent, AgentSession, AgentSessionConfig, LlmResult, Usage};
+use mlc_llm::{AgentBackend, AgentEvent, AgentSession, AgentSessionConfig, LlmResult, MediaData, MediaInput, Usage};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -331,6 +333,51 @@ async fn restart_after_shutdown_resumes() {
     let session = backend.start(cfg(&env.work, Some(&sid))).await.unwrap();
     collect(session.send("hi again".into()).await.unwrap()).await;
     assert_eq!(arg_after(&args(&env.work), "--resume").as_deref(), Some(sid.as_str()));
+    session.shutdown().await.unwrap();
+}
+
+/// An image reaches `claude` inside the user line as a base64 image block; a PDF is only named (Read opens it from
+/// its path). The inbox is passed with `--add-dir`.
+#[tokio::test]
+async fn a_message_with_an_image_reaches_stdin_as_an_image_block() {
+    let env = setup();
+    let inbox = env.work.parent().unwrap().join("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    let backend = ClaudeCodeBackend::with_binary(&env.bin).sandbox(false);
+    let mut c = cfg(&env.work, None);
+    c.extra_read_dirs = vec![inbox.clone()];
+    let session = backend.start(c).await.unwrap();
+
+    let png = common::solid_png(2, 2, [255, 0, 0]);
+    let data = MediaData::from(png.clone()).base64();
+    // The fake reacts to words in a line: the image must not carry one by chance.
+    assert!(["HANG", "DIE", "NOINT", "SPAWNBG", "control_request"].iter().all(|w| !data.contains(w)));
+    let media = vec![
+        MediaInput::new("image/png", "red.png", png),
+        MediaInput::new("application/pdf", "spec.pdf", b"%PDF-1.7\n".to_vec()),
+    ];
+    let ev = collect(session.send_with_media("What colour is it?".into(), media).await.unwrap()).await;
+    assert_eq!(ev.last(), Some(&AgentEvent::TurnDone { error: None }), "{ev:?}");
+
+    let stdin = std::fs::read_to_string(env.work.join("stdin.txt")).unwrap();
+    let line: serde_json::Value = serde_json::from_str(stdin.lines().last().unwrap()).unwrap();
+    assert_eq!(line["type"], "user");
+    let content = line["message"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 3, "{content:?}");
+    assert_eq!(content[0], json!({"type":"text","text":"What colour is it?"}));
+    assert_eq!(content[1], json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":data}}));
+    let note = content[2]["text"].as_str().unwrap();
+    assert!(note.starts_with("[Not attached: spec.pdf (not an image)."), "{note}");
+
+    // Without media the line is the plain text one.
+    collect(session.send_with_media("plain".into(), vec![]).await.unwrap()).await;
+    let stdin = std::fs::read_to_string(env.work.join("stdin.txt")).unwrap();
+    let line: serde_json::Value = serde_json::from_str(stdin.lines().last().unwrap()).unwrap();
+    assert_eq!(line["message"]["content"], json!([{"type":"text","text":"plain"}]));
+
+    let a = args(&env.work);
+    assert_eq!(arg_after(&a, "--add-dir").as_deref(), inbox.to_str());
+    assert!(!a.iter().any(|x| x.contains("dangerously")));
     session.shutdown().await.unwrap();
 }
 
