@@ -277,6 +277,8 @@ impl MockInner {
             Request::Hello { .. } => Response::Hello { protocol_version: PROTOCOL_VERSION, daemon_version: "mock".into(), build: Some(self.build()) },
             Request::Quiesce { .. } => Response::Quiesced { busy_agents: 0, waited_ms: 0 },
             Request::Resume => Response::Ok,
+            // Capabilities per model (docs/specs/capabilities.md §7): not in the mock yet (a later package answers them).
+            Request::HarnessServices | Request::ResolveCapabilities { .. } => return Err(rpc_err(ErrorCode::BadRequest, "not available yet in the mock")),
             // Skills, plan and question cards, media tools (`mock/skills.rs`).
             req @ (Request::SkillList { .. }
             | Request::SkillShow { .. }

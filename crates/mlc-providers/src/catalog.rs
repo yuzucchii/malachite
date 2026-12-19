@@ -132,6 +132,7 @@ impl CatalogModel {
             open_weight: self.open,
             input_modalities: self.input.clone(),
             output_modalities: self.output.clone(),
+            native: Default::default(),
         }
     }
 

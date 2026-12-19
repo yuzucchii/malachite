@@ -24,6 +24,8 @@ mod agentic;
 mod port;
 // Typed helpers for skills, plans and media (additive).
 mod skills;
+// Typed helpers for capabilities per model (additive).
+mod capabilities;
 
 use mlc_protocol::wire::{self, WireError};
 use mlc_protocol::*;

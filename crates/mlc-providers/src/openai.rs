@@ -122,6 +122,8 @@ pub fn build_request_body(req: &ChatRequest, mode: InstructionsMode) -> Value {
                     input.push(json!({"type":"function_call","call_id": call_id,"name": name,"arguments": arguments}))
                 }
                 Content::ToolResult { call_id, output, .. } => input.push(json!({"type":"function_call_output","call_id": call_id,"output": output})),
+                // Input media is not encoded for this API yet (docs/specs/capabilities.md §5): left out.
+                Content::Media(_) => {}
             }
         }
     }

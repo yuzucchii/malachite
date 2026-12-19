@@ -390,6 +390,154 @@ pub fn pcm16_to_wav(pcm: &[u8], sample_rate: u32, channels: u16) -> Vec<u8> {
 /// A text-only model rejects the field with a 404, so `text` is the only default.
 pub fn wants_modality(output_modalities: &[String], kind: &str) -> bool { output_modalities.iter().any(|m| m.eq_ignore_ascii_case(kind)) }
 
+// ──────────────────────── media in (docs/specs/capabilities.md §5) ────────────────────────
+
+/// Longest edge of an image sent to a model (larger ones are scaled down first).
+pub const MAX_INPUT_IMAGE_EDGE: u32 = 1568;
+/// Most pixels of an image sent to a model (about 1,600 tokens).
+pub const MAX_INPUT_IMAGE_PIXELS: u64 = 1_150_000;
+/// Largest image sent to a model, in bytes (Anthropic's 5 MB limit after base64).
+pub const MAX_INPUT_IMAGE_BYTES: usize = 3_750_000;
+/// Most media items in one request.
+pub const MAX_INPUT_MEDIA_PER_REQUEST: usize = 8;
+/// Most media bytes in one request (before base64).
+pub const MAX_INPUT_MEDIA_BYTES_PER_REQUEST: usize = 12 * 1024 * 1024;
+/// Longest PDF a model reads natively, in pages; longer ones go through text extraction.
+pub const MAX_NATIVE_PDF_PAGES: u32 = 100;
+/// Largest PDF a model reads natively, in bytes.
+pub const MAX_NATIVE_PDF_BYTES: usize = 20 * 1024 * 1024;
+/// Longest audio a model hears or a helper transcribes, in seconds.
+pub const MAX_AUDIO_SECONDS: u32 = 420;
+/// Extracted text up to this many characters goes inline into the answer; longer text is paged.
+pub const PDF_TEXT_INLINE_CHARS: usize = 30_000;
+
+/// What kind of input a file is for a model: what decides the native route or the helper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputKind {
+    /// A raster image (PNG, JPEG, GIF, WebP, HEIC, TIFF, …).
+    Image,
+    Pdf,
+    Audio,
+    /// Word, Excel, PowerPoint, OpenDocument, RTF, Pages, … (text through `textutil`).
+    Office,
+    /// Anything a model reads as text (source, Markdown, CSV, JSON, HTML, SVG).
+    Text,
+    /// Video, archives and unknown binaries.
+    Other,
+}
+
+/// Classify a file for input, by mime first, then by name (see [`classify`]). SVG is text (its XML is what a model
+/// can read); video is [`InputKind::Other`] (no model input route in this round).
+pub fn input_kind(mime: &str, name: &str) -> InputKind {
+    let m = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let e = ext_of(name);
+    if m == "image/svg+xml" || e == "svg" {
+        return InputKind::Text;
+    }
+    let office_mime = m == "application/msword"
+        || m == "application/rtf"
+        || m == "text/rtf"
+        || m.starts_with("application/vnd.openxmlformats-officedocument.")
+        || m.starts_with("application/vnd.ms-")
+        || m.starts_with("application/vnd.oasis.opendocument.")
+        || m.starts_with("application/vnd.apple.");
+    if office_mime {
+        return InputKind::Office;
+    }
+    match classify(&m, name) {
+        MediaClass::Image => InputKind::Image,
+        MediaClass::Pdf => InputKind::Pdf,
+        MediaClass::Audio => InputKind::Audio,
+        MediaClass::Document => InputKind::Office,
+        MediaClass::Markdown | MediaClass::Csv | MediaClass::Json | MediaClass::Code | MediaClass::Text | MediaClass::Html => InputKind::Text,
+        MediaClass::Video | MediaClass::Archive | MediaClass::Other => InputKind::Other,
+    }
+}
+
+/// Width and height of a PNG, JPEG, GIF or WebP from its first bytes (`None`: another format, or `head` is too
+/// short). A JPEG's size can sit after large metadata: pass the first 64 KiB or the whole file.
+pub fn image_dims(head: &[u8]) -> Option<(u32, u32)> {
+    let u16le = |o: usize| head.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as u32);
+    let u24le = |o: usize| head.get(o..o + 3).map(|b| u32::from_le_bytes([b[0], b[1], b[2], 0]));
+    let u32be = |o: usize| head.get(o..o + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let at = |o: usize, p: &[u8]| head.get(o..o + p.len()) == Some(p);
+    let dims = if at(0, b"\x89PNG\r\n\x1a\n") && at(12, b"IHDR") {
+        (u32be(16)?, u32be(20)?)
+    } else if at(0, b"GIF87a") || at(0, b"GIF89a") {
+        (u16le(6)?, u16le(8)?)
+    } else if at(0, b"RIFF") && at(8, b"WEBP") {
+        if at(12, b"VP8 ") && at(23, &[0x9D, 0x01, 0x2A]) {
+            (u16le(26)? & 0x3FFF, u16le(28)? & 0x3FFF)
+        } else if at(12, b"VP8L") && at(20, &[0x2F]) {
+            let b = head.get(21..25)?;
+            let bits = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            ((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
+        } else if at(12, b"VP8X") {
+            (u24le(24)? + 1, u24le(27)? + 1)
+        } else {
+            return None;
+        }
+    } else if at(0, &[0xFF, 0xD8]) {
+        jpeg_dims(head)?
+    } else {
+        return None;
+    };
+    (dims.0 > 0 && dims.1 > 0).then_some(dims)
+}
+
+/// Walk the JPEG segments to the first start-of-frame marker.
+fn jpeg_dims(b: &[u8]) -> Option<(u32, u32)> {
+    let mut i = 2;
+    loop {
+        // Markers start with 0xFF; any number of 0xFF fill bytes may precede one.
+        while *b.get(i)? != 0xFF {
+            i += 1;
+        }
+        while *b.get(i)? == 0xFF {
+            i += 1;
+        }
+        let marker = *b.get(i)?;
+        i += 1;
+        match marker {
+            // Stand-alone markers: no length.
+            0x01 | 0xD0..=0xD9 => continue,
+            // Start of scan before any frame header: not a JPEG we can measure.
+            0xDA => return None,
+            // Start of frame (baseline, progressive, …; not DHT, JPG or DAC): length, precision, height, width.
+            0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
+                let seg = b.get(i..i + 7)?;
+                let h = u16::from_be_bytes([seg[3], seg[4]]) as u32;
+                let w = u16::from_be_bytes([seg[5], seg[6]]) as u32;
+                return Some((w, h));
+            }
+            _ => {
+                let len = u16::from_be_bytes([*b.get(i)?, *b.get(i + 1)?]) as usize;
+                if len < 2 {
+                    return None;
+                }
+                i += len;
+            }
+        }
+    }
+}
+
+/// Estimated input tokens of one media item, for budgets and compaction (never its base64 length): an image is
+/// `w*h/750` tokens up to 1,600 (1,600 when its size is unknown), a PDF 1,500 per page, audio 32 per second;
+/// anything else or an unknown count is 1,600.
+pub fn estimate_input_tokens(kind: InputKind, dims: Option<(u32, u32)>, pages: Option<u32>, seconds: Option<u32>) -> u32 {
+    const FALLBACK: u32 = 1_600;
+    match kind {
+        InputKind::Image => match dims {
+            Some((w, h)) => ((w as u64 * h as u64) / 750).clamp(1, FALLBACK as u64) as u32,
+            None => FALLBACK,
+        },
+        InputKind::Pdf => pages.filter(|p| *p > 0).map_or(FALLBACK, |p| p.saturating_mul(1_500)),
+        InputKind::Audio => seconds.filter(|s| *s > 0).map_or(FALLBACK, |s| s.saturating_mul(32)),
+        InputKind::Office | InputKind::Text | InputKind::Other => FALLBACK,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,5 +632,71 @@ mod tests {
         assert!(t.find(MediaEngine::Sips).is_some() && t.find(MediaEngine::Magick).is_none());
         assert!(t.summary().contains("sips"));
         assert!(MediaTools::default().summary().contains("no converters"));
+    }
+    #[test]
+    fn input_kinds() {
+        assert_eq!(input_kind("image/png", "a.png"), InputKind::Image);
+        assert_eq!(input_kind("application/octet-stream", "scan.HEIC"), InputKind::Image);
+        assert_eq!(input_kind("image/svg+xml", "logo.svg"), InputKind::Text, "SVG is read as text");
+        assert_eq!(input_kind("application/pdf", "x"), InputKind::Pdf);
+        assert_eq!(input_kind("", "talk.m4a"), InputKind::Audio);
+        assert_eq!(input_kind("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "x"), InputKind::Office);
+        assert_eq!(input_kind("text/rtf", "notes"), InputKind::Office);
+        assert_eq!(input_kind("", "deck.pptx"), InputKind::Office);
+        assert_eq!(input_kind("text/plain", "a.rs"), InputKind::Text);
+        assert_eq!(input_kind("text/html", "page.html"), InputKind::Text);
+        assert_eq!(input_kind("video/mp4", "clip.mp4"), InputKind::Other);
+        assert_eq!(input_kind("application/zip", "a.zip"), InputKind::Other);
+    }
+
+    #[test]
+    fn image_dims_of_every_format() {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend_from_slice(&640u32.to_be_bytes());
+        png.extend_from_slice(&480u32.to_be_bytes());
+        assert_eq!(image_dims(&png), Some((640, 480)));
+        assert_eq!(image_dims(&png[..20]), None, "too short");
+        assert_eq!(image_dims(b"GIF89a\x20\x03\x58\x02"), Some((800, 600)));
+        // WebP lossy: frame tag, then 14-bit width and height.
+        let mut vp8 = b"RIFF\0\0\0\0WEBPVP8 \0\0\0\0\0\0\0\x9d\x01\x2a".to_vec();
+        vp8.extend_from_slice(&1024u16.to_le_bytes());
+        vp8.extend_from_slice(&768u16.to_le_bytes());
+        assert_eq!(image_dims(&vp8), Some((1024, 768)));
+        // WebP lossless: 14 bits of width-1, 14 bits of height-1.
+        let bits: u32 = (100 - 1) | ((50 - 1) << 14);
+        let mut vp8l = b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0\x2f".to_vec();
+        vp8l.extend_from_slice(&bits.to_le_bytes());
+        assert_eq!(image_dims(&vp8l), Some((100, 50)));
+        // WebP extended: 24-bit canvas width-1 and height-1.
+        let mut vp8x = b"RIFF\0\0\0\0WEBPVP8X\0\0\0\0\0\0\0\0".to_vec();
+        vp8x.extend_from_slice(&[0xCF, 0x07, 0x00, 0x37, 0x04, 0x00]);
+        assert_eq!(image_dims(&vp8x), Some((2000, 1080)));
+        // JPEG: an APP0 segment, fill bytes, then a progressive frame header (SOF2).
+        let mut jpg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        jpg.extend_from_slice(&[0; 14]);
+        jpg.extend_from_slice(&[0xFF, 0xFF, 0xC2, 0x00, 0x11, 0x08, 0x02, 0xD0, 0x05, 0x00]);
+        assert_eq!(image_dims(&jpg), Some((1280, 720)));
+        // A Huffman table (0xC4) is not a frame header.
+        let mut dht = vec![0xFF, 0xD8, 0xFF, 0xC4, 0x00, 0x04, 0x00, 0x00];
+        dht.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x10, 0x00, 0x20]);
+        assert_eq!(image_dims(&dht), Some((32, 16)));
+        assert_eq!(image_dims(&[0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02]), None, "scan before frame");
+        assert_eq!(image_dims(&[0xFF, 0xD8, 0xFF, 0xE1, 0x40, 0x00]), None, "metadata longer than the head");
+        assert_eq!(image_dims(b"%PDF-1.7"), None);
+        assert_eq!(image_dims(b""), None);
+    }
+
+    #[test]
+    fn input_token_estimates() {
+        assert_eq!(estimate_input_tokens(InputKind::Image, Some((1000, 750)), None, None), 1000);
+        assert_eq!(estimate_input_tokens(InputKind::Image, Some((4000, 3000)), None, None), 1600, "capped");
+        assert_eq!(estimate_input_tokens(InputKind::Image, Some((10, 10)), None, None), 1, "never zero (zero means unknown)");
+        assert_eq!(estimate_input_tokens(InputKind::Image, None, None, None), 1600);
+        assert_eq!(estimate_input_tokens(InputKind::Pdf, None, Some(3), None), 4500);
+        assert_eq!(estimate_input_tokens(InputKind::Audio, None, None, Some(60)), 1920);
+        assert_eq!(estimate_input_tokens(InputKind::Audio, None, None, None), 1600);
+        assert_eq!(estimate_input_tokens(InputKind::Office, None, None, None), 1600);
+        const { assert!(MAX_INPUT_IMAGE_BYTES * 4 / 3 <= 5_000_000, "fits Anthropic's 5 MB after base64") };
+        assert_eq!(MAX_INPUT_MEDIA_BYTES_PER_REQUEST, 12 * 1024 * 1024);
     }
 }

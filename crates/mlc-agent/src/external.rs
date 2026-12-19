@@ -127,6 +127,7 @@ impl ExternalState {
                 CLAUDE_SKILL_TOOLS.iter().map(|t| t.to_string()).collect()
             },
             tuning: eff,
+            extra_read_dirs: Vec::new(),
         };
         let session = self.backend.start(cfg).await.map_err(|e| format!("failed to start agent backend: {e}"))?;
         self.session = Some(session);

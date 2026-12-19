@@ -286,6 +286,7 @@ fn render_turns(turns: &[Turn]) -> String {
                 Content::ToolResult { output, is_error, .. } => {
                     out.push_str(&format!("TOOL RESULT{}: {}\n\n", if *is_error { " (error)" } else { "" }, clip(output, 2000)));
                 }
+                Content::Media(m) => out.push_str(&format!("{who} attached {} ({})\n\n", m.name, m.mime)),
             }
         }
     }

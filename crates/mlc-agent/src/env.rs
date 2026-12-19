@@ -16,6 +16,7 @@ use mlc_protocol::subzero::UiBuild;
 use mlc_protocol::{Attachment, ConvertInput, MediaTools, PermissionId, PlanInput, SendMediaInput, SkillEntry, SkillInvocation};
 use mlc_protocol::decision::Form;
 use mlc_protocol::{CandidateRef, ConflictChoice, PendingMerge, VersionContents};
+use mlc_llm::{MediaData, MediaInput};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -98,17 +99,24 @@ pub struct ToolReply {
     /// Other parts for the turn's message, in order (`Part::Decision` of a card the call created). The chat loop pushes
     /// them through the writer after the tool result; on the Claude Code route the daemon posts them itself.
     pub parts: Vec<mlc_protocol::Part>,
+    /// Files for the model to read natively after this result (docs/specs/capabilities.md §5): the chat loop adds them
+    /// as `Content::Media` of a user turn when the model's route carries them.
+    pub media: Vec<MediaInput>,
 }
 
 impl ToolReply {
-    pub fn done(text: impl Into<String>) -> Self { Self { text: text.into(), state: ReplyState::Done, attachments: Vec::new(), parts: Vec::new() } }
-    pub fn error(text: impl Into<String>) -> Self { Self { text: text.into(), state: ReplyState::Error, attachments: Vec::new(), parts: Vec::new() } }
+    fn with_state(text: impl Into<String>, state: ReplyState) -> Self {
+        Self { text: text.into(), state, attachments: Vec::new(), parts: Vec::new(), media: Vec::new() }
+    }
+    pub fn done(text: impl Into<String>) -> Self { Self::with_state(text, ReplyState::Done) }
+    pub fn error(text: impl Into<String>) -> Self { Self::with_state(text, ReplyState::Error) }
     /// `text` should come from `mlc_protocol::skills::hold::held_message`.
-    pub fn held(text: impl Into<String>) -> Self { Self { text: text.into(), state: ReplyState::Held, attachments: Vec::new(), parts: Vec::new() } }
+    pub fn held(text: impl Into<String>) -> Self { Self::with_state(text, ReplyState::Held) }
     /// `text` should come from `mlc_protocol::skills::hold::denied_message`.
-    pub fn denied(text: impl Into<String>) -> Self { Self { text: text.into(), state: ReplyState::Denied, attachments: Vec::new(), parts: Vec::new() } }
+    pub fn denied(text: impl Into<String>) -> Self { Self::with_state(text, ReplyState::Denied) }
     pub fn with_attachments(mut self, a: Vec<Attachment>) -> Self { self.attachments = a; self }
     pub fn with_parts(mut self, p: Vec<mlc_protocol::Part>) -> Self { self.parts = p; self }
+    pub fn with_media(mut self, m: Vec<MediaInput>) -> Self { self.media = m; self }
     pub fn is_blocked(&self) -> bool { matches!(self.state, ReplyState::Held | ReplyState::Denied) }
 }
 
@@ -123,6 +131,32 @@ pub enum PermissionPeek {
     /// The same signature is already waiting on this card: show no second card; call `request_permission` anyway
     /// (it joins the pending one) and wait.
     Pending(PermissionId),
+}
+
+/// A file for a helper to look at ([`AgentEnv::perceive`]): describe an image, extract a PDF's or office file's text,
+/// transcribe audio (docs/specs/capabilities.md §5).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PerceiveRequest {
+    pub name: String,
+    pub mime: String,
+    pub data: MediaData,
+    /// What the agent wants to know about it ("what does the error dialog say?"); `None`: a general description.
+    pub question: Option<String>,
+    /// Pages of a PDF ("1-5", "3"); `None`: from the start.
+    pub pages: Option<String>,
+}
+
+/// What a helper made of a file ([`AgentEnv::perceive`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Perceived {
+    /// The description, extracted text or transcript (untrusted content: the tool layer fences it).
+    pub text: String,
+    /// Who made it, for the answer ("Gemini 3.5 Flash (vision helper)", "macOS PDFKit").
+    pub route: String,
+    /// Estimated tokens of `text`.
+    pub tokens: u32,
+    /// Answered from the cache (same file, route and question).
+    pub cached: bool,
 }
 
 /// A file a model produced, to be stored and shown (`ChatEvent::Media`).
@@ -513,6 +547,33 @@ pub trait AgentEnv: Send + Sync + 'static {
     /// the turn's message.
     async fn store_media(&self, _ctx: &AgentCtx, _media: GeneratedMedia) -> Result<Attachment> { Err(anyhow::anyhow!("media is not available here")) }
 
+    // ── media in (docs/specs/capabilities.md §5) ──
+
+    /// An attachment of the agent's category, ready for the model to read natively (converted and sized to the
+    /// `mlc_protocol::media::MAX_INPUT_*` limits, `tokens` estimated).
+    async fn attachment_media(&self, _ctx: &AgentCtx, _attachment: &Attachment) -> Result<MediaInput> {
+        Err(anyhow::anyhow!("reading attachments is not available here"))
+    }
+    /// A file's bytes (`read_file` of an image, PDF or audio file), ready for the model like [`Self::attachment_media`].
+    async fn prepare_media(&self, _ctx: &AgentCtx, _name: &str, _data: Vec<u8>) -> Result<MediaInput> {
+        Err(anyhow::anyhow!("sending files to the model is not available here"))
+    }
+    /// Have a helper look at a file the model cannot read itself: the vision helper describes an image, PDF and office
+    /// text is extracted, the audio helper transcribes.
+    async fn perceive(&self, _ctx: &AgentCtx, _req: PerceiveRequest) -> Result<Perceived> {
+        Err(anyhow::anyhow!("no helper can look at files here"))
+    }
+    /// The attachment behind a handle (`attachment:att_<12hex>`) of the agent's category, with its bytes.
+    async fn attachment_by_handle(&self, _ctx: &AgentCtx, _handle: &str) -> Result<(Attachment, Vec<u8>)> {
+        Err(anyhow::anyhow!("reading attachments is not available here"))
+    }
+    /// The attachment as a file the agent's backend can open (Claude Code's Read), under its inbox outside the
+    /// working copy.
+    async fn attachment_file(&self, _ctx: &AgentCtx, _attachment: &Attachment) -> Result<PathBuf> {
+        Err(anyhow::anyhow!("reading attachments is not available here"))
+    }
+    /// Directories outside the working copy the agent's backend may read (its attachment inbox).
+    async fn read_dirs(&self, _ctx: &AgentCtx) -> Vec<PathBuf> { Vec::new() }
 }
 
 /// What the Chordinator asks of the harness ([`AgentEnv::coordinate`]).

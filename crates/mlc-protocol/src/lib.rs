@@ -31,12 +31,15 @@
 //!   results, grants, the hold texts), [`decision`] (plan / form / skill-grant cards the owner answers) and [`media`]
 //!   (files, audio, video and images agents put into the chat, and the converter rules).
 //! * Workflows: [`workflow`] (phases of focused tasks, one agent each, validated for clarity).
+//! * Capabilities per model (docs/specs/capabilities.md): [`capability`] (what a model reads, makes and does, where
+//!   each fact came from, what Malachite provides, and how each capability resolves for an agent).
 //!
 //! Changing anything here is a cross-team change: keep it additive.
 
 pub mod appearance;
 pub mod attachment;
 pub mod build;
+pub mod capability;
 pub mod cron;
 pub mod decision;
 pub mod files;
@@ -83,6 +86,10 @@ pub use skills::{
 };
 pub use lifecycle::{AgentRef, AgentStatusEntry, AgentSwitch, Lifecycle, SwitchOutcome};
 pub use build::{BuildInfo, Compat};
+pub use capability::{
+    CapGroup, Capability, Carries, FactSource, HarnessServices, HelperChoice, HelperModel, NativeFact, NativeFacts, Resolution, ResolvedCap,
+    ResolvedCapabilities,
+};
 pub use manage::{AgentPatch, ForkResult};
 pub use keys::{CatalogSource, CatalogStatus, DetectedKey, ImportReport, KeyCheck, KeyId, KeySlot, KeySource, ProviderKeys, ProviderState, Reach};
 pub use providers::{ProviderEntry, ProviderKind};

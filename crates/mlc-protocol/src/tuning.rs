@@ -5,6 +5,7 @@
 //! Everything optional means "the default for this agent": the daemon resolves a missing value from the model's
 //! capabilities and the settings (see [`settings`]) when it builds [`EffectiveTuning`].
 
+use crate::capability::ResolvedCapabilities;
 use crate::ids::AgentId;
 use crate::Millis;
 use serde::{Deserialize, Serialize};
@@ -312,6 +313,10 @@ pub struct EffectiveTuning {
     pub key: Option<String>,
     #[serde(default)]
     pub route: Option<RoutePin>,
+    /// What the agent's model can do on its route and what Malachite fills in (docs/specs/capabilities.md §7).
+    /// `None` = unknown: filter nothing. Additive: older daemons leave it out.
+    #[serde(default)]
+    pub capabilities: Option<ResolvedCapabilities>,
 }
 
 impl Default for EffectiveTuning {
@@ -327,6 +332,7 @@ impl Default for EffectiveTuning {
             window: 128_000,
             key: None,
             route: None,
+            capabilities: None,
         }
     }
 }
@@ -401,6 +407,14 @@ pub mod settings {
     pub const CATALOG_REFRESH: &str = "catalog.refresh";
     /// `"brave" | "firecrawl" | "auto"`: which search provider `web_search` prefers.
     pub const SEARCH_PROVIDER: &str = "search.provider";
+    /// The model that describes images for models that cannot see them: `"auto"` (default when unset) | `"off"` |
+    /// `{"provider": <ProviderId>, "model": "<id>"}` (`crate::capability::HelperChoice`; docs/specs/capabilities.md §6).
+    pub const VISION_HELPER: &str = "capabilities.vision_helper";
+    /// The model that transcribes audio for models that cannot hear it; same values as [`VISION_HELPER`].
+    pub const AUDIO_HELPER: &str = "capabilities.audio_helper";
+    /// `"extract"` (default when unset) | `"off"`: PDF and office text for models without file input
+    /// (`crate::capability::file_text_from_setting`).
+    pub const FILE_TEXT: &str = "capabilities.file_text";
     /// Per provider: use the key found in the environment or a shell file (`true`/`false`). Unset: only the providers of
     /// [`crate::keys::AUTO_SHELL_KEYS`] do.
     pub fn use_shell_key(slug: &str) -> String { format!("providers.{slug}.use_shell_key") }

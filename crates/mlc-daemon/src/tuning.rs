@@ -391,6 +391,7 @@ pub(crate) async fn effective(core: &Arc<Core>, ctx: &AgentCtx) -> EffectiveTuni
         window: model.as_ref().map(|m| m.context_window).filter(|w| *w > 0).unwrap_or(DEFAULT_WINDOW),
         key: tuning.key.clone(),
         route: tuning.route.clone(),
+        capabilities: None,
     }
 }
 

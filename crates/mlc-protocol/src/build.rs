@@ -65,15 +65,19 @@ pub mod caps {
     pub const PLAN_V1: &str = "plan.v1";
     /// Media out: `send_media`, `convert_media`, `Request::MediaTools`, provider image and audio output as attachments.
     pub const MEDIA_V1: &str = "media.v1";
+    /// Capabilities per model (docs/specs/capabilities.md): `Request::HarnessServices`, `Request::ResolveCapabilities`,
+    /// `ModelCaps::native` and `EffectiveTuning::capabilities`.
+    pub const CAPABILITIES_V1: &str = "capabilities.v1";
 
     /// Everything mlcd provides.
     pub const DAEMON: &[&str] = &[
         BUILD_INFO, MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, QUIESCE, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1, SKILLS_V1, PLAN_V1, MEDIA_V1,
+        CAPABILITIES_V1,
     ];
     /// What the GUI uses (it hides a feature when the daemon lacks the capability).
-    pub const UI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1];
+    pub const UI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, CAPABILITIES_V1];
     /// What the CLI uses.
-    pub const CLI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1];
+    pub const CLI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1, CAPABILITIES_V1];
 
     /// What a capability is, in words for a person (`None`: not one this build knows). The id stays in the
     /// message beside it: it is what a bug report and a search need.
@@ -91,6 +95,7 @@ pub mod caps {
             SKILLS_V1 => "agent skills",
             PLAN_V1 => "plans and questions from agents",
             MEDIA_V1 => "images, audio and video from agents",
+            CAPABILITIES_V1 => "model capabilities and helpers",
             _ => return None,
         })
     }

@@ -16,6 +16,7 @@
 //! A request is always passed through [`ReasoningCaps::resolve`] before it reaches a provider, so a level
 //! that the model does not have (an agent was moved to another model) never causes an API error.
 
+use crate::capability::NativeFacts;
 use serde::{Deserialize, Serialize};
 
 /// Every effort level in order, weakest first. `"none"` (off) is not a level but is listed for ordering.
@@ -237,6 +238,10 @@ pub struct ModelCaps {
     pub input_modalities: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub output_modalities: Vec<String>,
+    /// Explicit native facts (override table, provider APIs, backends) laid over what the fields above imply
+    /// (docs/specs/capabilities.md §2; read them with `capability::model_facts`). Additive: older peers leave it out.
+    #[serde(default, skip_serializing_if = "NativeFacts::is_empty")]
+    pub native: NativeFacts,
 }
 
 impl ModelCaps {

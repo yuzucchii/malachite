@@ -517,6 +517,8 @@ fn to_messages(turns: &[mlc_llm::Turn]) -> Vec<Msg> {
                 (Content::ToolCall { call_id, name, arguments }, Role::Assistant) => parts.push(P::Call { id: call_id.clone(), name: name.clone(), args: parse_args(arguments) }),
                 (Content::ToolResult { call_id, output, is_error }, Role::User) => parts.push(P::Result { id: call_id.clone(), output: output.clone(), is_error: *is_error }),
                 (Content::ToolCall { .. } | Content::ToolResult { .. }, _) => {}
+                // Input media is not encoded for this API yet (docs/specs/capabilities.md §5): left out.
+                (Content::Media(_), _) => {}
             }
         }
         if !parts.is_empty() {

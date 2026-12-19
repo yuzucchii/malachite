@@ -18,6 +18,7 @@ use crate::ids::*;
 use crate::lifecycle::*;
 use crate::memory::*;
 use crate::build::BuildInfo;
+use crate::capability::{HarnessServices, ResolvedCapabilities};
 use crate::keys::{CatalogStatus, ImportReport, KeyCheck, KeyId, ProviderState};
 use crate::mention::PostResult;
 use crate::update::{ApplyWhen, UpdateStatus};
@@ -452,6 +453,19 @@ pub enum Request {
     AnswerDecision { id: DecisionId, answer: crate::decision::DecisionAnswer },
     /// Which converters (ImageMagick, sips, ffmpeg) this machine has. Answers [`Response::MediaTools`].
     MediaTools,
+
+    // ── capabilities per model (docs/specs/capabilities.md §7; capability `capabilities.v1`; additive) ──
+    /// What Malachite itself can provide right now (search, helpers, PDF text, image maker, browser, spawning).
+    /// Answers [`Response::HarnessServices`].
+    HarnessServices,
+    /// Resolve the capabilities of `model` of `provider`. With `agent`, the daemon applies that agent's route
+    /// adjustments (disallowed backend tools, browser, spawning). Answers [`Response::Capabilities`].
+    ResolveCapabilities {
+        provider: ProviderId,
+        model: String,
+        #[serde(default)]
+        agent: Option<AgentId>,
+    },
 }
 
 fn default_true() -> bool {
@@ -561,6 +575,10 @@ pub enum Response {
     OwnerDecision(crate::decision::Decision),
     OwnerDecisions(Vec<crate::decision::Decision>),
     MediaTools(MediaTools),
+    /// Answer to `HarnessServices` (docs/specs/capabilities.md §2.2).
+    HarnessServices(HarnessServices),
+    /// Answer to `ResolveCapabilities`: one item per capability, in display order.
+    Capabilities(ResolvedCapabilities),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

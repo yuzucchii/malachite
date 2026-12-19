@@ -153,6 +153,7 @@ async fn claude_runs_confined() {
         extra_write_paths: vec![],
         disallowed_tools: vec![],
         tuning: Default::default(),
+        extra_read_dirs: vec![],
     };
     // The proxy path is only known from the MCP config: read it from args.txt
     // after start, and re-run the socket probe for it.

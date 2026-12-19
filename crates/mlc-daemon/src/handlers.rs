@@ -42,6 +42,8 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         | Request::ListDecisions { .. }
         | Request::AnswerDecision { .. }) => return crate::skills::handle(core, req).await,
         Request::MediaTools => Response::MediaTools(crate::media::media_tools().await),
+        // ── capabilities per model (docs/specs/capabilities.md §7): a later package answers these ──
+        Request::HarnessServices | Request::ResolveCapabilities { .. } => return Err(RpcError::bad_request("not available yet in this mlcd")),
         // ── memory (docs/specs/memory-retrieval.md) ──
         req @ (Request::MemorySearch { .. }
         | Request::MemoryGet { .. }

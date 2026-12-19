@@ -151,6 +151,7 @@ pub fn model_caps(model: &str) -> ModelCaps {
         open_weight: false,
         input_modalities: Vec::new(),
         output_modalities: Vec::new(),
+        native: Default::default(),
     }
 }
 
@@ -952,6 +953,7 @@ mod tests {
             extra_write_paths: vec![],
             disallowed_tools: vec![],
             tuning: Default::default(),
+            extra_read_dirs: vec![],
         }
     }
 
