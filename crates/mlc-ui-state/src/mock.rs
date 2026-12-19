@@ -278,8 +278,8 @@ impl MockInner {
             Request::Quiesce { .. } => Response::Quiesced { busy_agents: 0, waited_ms: 0 },
             Request::Resume => Response::Ok,
             Request::UsageStatus { .. } | Request::RefreshUsage { .. } | Request::ResumeHold { .. } | Request::CancelHold { .. } | Request::SetSpendCap { .. } | Request::SetPauseOnWarning { .. } => return Err(rpc_err(ErrorCode::BadRequest, "not available yet in the mock")),
-            // Capabilities per model (docs/specs/capabilities.md §7): not in the mock yet (a later package answers them).
-            Request::HarnessServices | Request::ResolveCapabilities { .. } => return Err(rpc_err(ErrorCode::BadRequest, "not available yet in the mock")),
+            // Capabilities per model (docs/specs/capabilities.md §7; `mock/capabilities.rs`).
+            req @ (Request::HarnessServices | Request::ResolveCapabilities { .. }) => self.handle_capabilities(db, req)?,
             // Skills, plan and question cards, media tools (`mock/skills.rs`).
             req @ (Request::SkillList { .. }
             | Request::SkillShow { .. }
@@ -676,6 +676,8 @@ impl MockInner {
 
             // ── misc ──
             Request::GetSetting { key } => Response::Setting(db.settings.get(&key).cloned()),
+            // The helper settings are checked like the daemon checks them (`mock/capabilities.rs`).
+            Request::SetSetting { key, value } if key.starts_with("capabilities.") => self.set_capability_setting(db, key, value)?,
             Request::SetSetting { key, value } => {
                 db.settings.insert(key, value);
                 Response::Ok
@@ -1797,6 +1799,7 @@ impl MockInner {
 }
 
 mod agentic;
+mod capabilities;
 mod files;
 mod manage;
 mod merges;

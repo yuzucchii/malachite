@@ -71,6 +71,11 @@
 
 pub mod agentic;
 mod agent_settings; pub use agent_settings::{COMPACT_THRESHOLD_RANGE, CompactionSettings};
+mod capabilities;
+pub use capabilities::{
+    AgentCapabilities, CapChip, CapFilter, CapState, CapabilitySettings, capability_words, chips, event_changes_services, file_text_value, grouped,
+    matches_capability_word, picker_chips, setting_changes_services, short_name, summary,
+};
 mod compat;
 mod daemon;
 mod menu;

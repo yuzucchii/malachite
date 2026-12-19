@@ -216,6 +216,13 @@ impl MockInner {
         db.settings.get(STATE_KEY).and_then(Stored::from_json).unwrap_or_else(seed)
     }
 
+    /// The name of the provider of catalog slug `slug` while it holds a key in use (`brave-search` → its name), for
+    /// what `web_search` would use (`mock/capabilities.rs`).
+    pub(super) fn keyed_provider(&self, db: &Db, slug: &str) -> Option<String> {
+        let id = ProviderId::from_slug(slug);
+        self.load_providers(db).providers.into_iter().find(|p| p.id == id && p.keys.has_key()).map(|p| p.name)
+    }
+
     fn save_providers(&self, db: &mut Db, mut stored: Stored, before: &[ProviderState]) {
         recompute(&mut stored.providers);
         for p in stored.providers.iter().filter(|p| before.iter().find(|b| b.id == p.id) != Some(p)) {
@@ -496,11 +503,33 @@ struct M {
     price: Option<(f64, f64)>,
     intelligence: Option<f32>,
     fast: Option<FastKind>,
+    /// What it reads and makes besides text, as OpenRouter's catalog lists it (`text`, `image`, `file`, `audio`).
+    input: &'static [&'static str],
+    output: &'static [&'static str],
 }
 
 const ALL: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 const THREE: &[&str] = &["low", "medium", "high"];
 const NO_LEVELS: &[&str] = &[];
+
+const TEXT: &[&str] = &["text"];
+const TEXT_IMAGE: &[&str] = &["text", "image"];
+const TEXT_IMAGE_FILE: &[&str] = &["text", "image", "file"];
+const EVERYTHING_IN: &[&str] = &["text", "image", "file", "audio"];
+
+/// Facts the catalog's parameters and Malachite's table add (docs/specs/capabilities.md §3): structured output
+/// where the catalog lists `structured_outputs`, and Perplexity's Sonar searching the web on every answer.
+fn stated_facts(id: &str) -> NativeFacts {
+    let mut facts = NativeFacts::new();
+    const STRUCTURED: [&str; 5] = ["openai/", "google/gemini", "anthropic/", "x-ai/", "mistralai/"];
+    if STRUCTURED.iter().any(|p| id.starts_with(p)) && !id.contains("-image") {
+        facts.set(Capability::StructuredOutput, NativeFact::yes(FactSource::Catalog));
+    }
+    if id.starts_with("perplexity/sonar") {
+        facts.set(Capability::WebSearch, NativeFact::yes(FactSource::Override).with_via("always on"));
+    }
+    facts
+}
 
 fn open_weight(id: &str) -> bool {
     const OPEN: [&str; 9] = ["meta-llama/", "qwen/", "deepseek", "z-ai/", "glm-", "moonshotai/", "mistralai/", "nvidia/", "gpt-oss"];
@@ -542,9 +571,9 @@ fn model(provider: &ProviderId, m: &M) -> ModelInfo {
                 }),
             }),
             open_weight: open_weight(m.id),
-            input_modalities: Vec::new(),
-            output_modalities: Vec::new(),
-            native: Default::default(),
+            input_modalities: m.input.iter().map(|s| s.to_string()).collect(),
+            output_modalities: m.output.iter().map(|s| s.to_string()).collect(),
+            native: stated_facts(m.id),
         },
     }
 }
@@ -553,36 +582,37 @@ fn model(provider: &ProviderId, m: &M) -> ModelInfo {
 fn openrouter_models() -> Vec<M> {
     let t = Some(FastKind::Throughput);
     vec![
-        M { id: "anthropic/claude-opus-5.5", name: "Claude Opus 5.5", ctx: 1_000_000, reasoning: Some((false, ALL, true)), tools: true, vision: true, price: Some((15.0, 75.0)), intelligence: Some(61.0), fast: t },
-        M { id: "anthropic/claude-sonnet-5", name: "Claude Sonnet 5", ctx: 1_000_000, reasoning: Some((false, ALL, true)), tools: true, vision: true, price: Some((3.0, 15.0)), intelligence: Some(55.0), fast: t },
-        M { id: "anthropic/claude-haiku-5", name: "Claude Haiku 5", ctx: 200_000, reasoning: Some((false, THREE, true)), tools: true, vision: true, price: Some((0.8, 4.0)), intelligence: Some(38.0), fast: None },
-        M { id: "openai/gpt-6.3-astra", name: "GPT-6.3 Astra", ctx: 400_000, reasoning: Some((false, ALL, true)), tools: true, vision: true, price: Some((5.0, 30.0)), intelligence: Some(63.0), fast: Some(FastKind::ServiceTier) },
-        M { id: "openai/gpt-6.1-terra", name: "GPT-6.1 Terra", ctx: 400_000, reasoning: Some((false, THREE, true)), tools: true, vision: true, price: Some((1.5, 10.0)), intelligence: Some(47.0), fast: Some(FastKind::ServiceTier) },
-        M { id: "openai/o4-pro", name: "o4 Pro", ctx: 200_000, reasoning: Some((true, THREE, false)), tools: true, vision: true, price: Some((20.0, 80.0)), intelligence: Some(52.0), fast: None },
-        M { id: "openai/gpt-oss-120b", name: "gpt-oss 120B", ctx: 131_072, reasoning: Some((false, THREE, false)), tools: true, vision: false, price: Some((0.1, 0.5)), intelligence: Some(33.0), fast: t },
-        M { id: "openai/gpt-oss-20b:free", name: "gpt-oss 20B (free)", ctx: 131_072, reasoning: Some((false, THREE, false)), tools: true, vision: false, price: Some((0.0, 0.0)), intelligence: Some(24.0), fast: None },
-        M { id: "google/gemini-3-pro", name: "Gemini 3 Pro", ctx: 1_048_576, reasoning: Some((false, THREE, true)), tools: true, vision: true, price: Some((2.0, 12.0)), intelligence: Some(57.0), fast: t },
-        M { id: "google/gemini-3-flash", name: "Gemini 3 Flash", ctx: 1_048_576, reasoning: Some((false, THREE, true)), tools: true, vision: true, price: Some((0.3, 2.5)), intelligence: Some(41.0), fast: t },
-        M { id: "google/gemma-3-27b-it", name: "Gemma 3 27B", ctx: 131_072, reasoning: None, tools: false, vision: true, price: Some((0.1, 0.2)), intelligence: Some(14.0), fast: None },
-        M { id: "x-ai/grok-4.1-fast", name: "Grok 4.1 Fast", ctx: 2_000_000, reasoning: Some((false, NO_LEVELS, true)), tools: true, vision: true, price: Some((0.2, 0.5)), intelligence: Some(39.0), fast: t },
-        M { id: "x-ai/grok-4.5", name: "Grok 4.5", ctx: 256_000, reasoning: Some((true, THREE, false)), tools: true, vision: true, price: Some((3.0, 15.0)), intelligence: Some(53.0), fast: None },
-        M { id: "deepseek/deepseek-v4", name: "DeepSeek V4", ctx: 163_840, reasoning: Some((false, NO_LEVELS, true)), tools: true, vision: false, price: Some((0.3, 0.9)), intelligence: Some(42.0), fast: t },
-        M { id: "deepseek/deepseek-v4-flash", name: "DeepSeek V4 Flash", ctx: 163_840, reasoning: Some((false, NO_LEVELS, true)), tools: true, vision: false, price: Some((0.1, 0.3)), intelligence: Some(30.0), fast: t },
-        M { id: "deepseek/deepseek-r2", name: "DeepSeek R2", ctx: 163_840, reasoning: Some((true, NO_LEVELS, false)), tools: true, vision: false, price: Some((0.5, 2.2)), intelligence: Some(46.0), fast: None },
-        M { id: "z-ai/glm-5.2", name: "GLM 5.2", ctx: 202_752, reasoning: Some((false, NO_LEVELS, true)), tools: true, vision: false, price: Some((0.6, 2.2)), intelligence: Some(45.0), fast: t },
-        M { id: "moonshotai/kimi-k3", name: "Kimi K3", ctx: 262_144, reasoning: Some((false, NO_LEVELS, true)), tools: true, vision: true, price: Some((0.6, 2.5)), intelligence: Some(48.0), fast: t },
-        M { id: "qwen/qwen3.5-coder-480b", name: "Qwen3.5 Coder 480B", ctx: 262_144, reasoning: None, tools: true, vision: false, price: Some((0.3, 1.2)), intelligence: Some(36.0), fast: t },
-        M { id: "qwen/qwen3.5-9b", name: "Qwen3.5 9B", ctx: 131_072, reasoning: Some((false, NO_LEVELS, true)), tools: true, vision: false, price: Some((0.05, 0.15)), intelligence: Some(17.0), fast: None },
-        M { id: "qwen/qwen3.5-72b:free", name: "Qwen3.5 72B (free)", ctx: 65_536, reasoning: Some((false, NO_LEVELS, true)), tools: true, vision: false, price: Some((0.0, 0.0)), intelligence: Some(26.0), fast: None },
-        M { id: "meta-llama/llama-4.5-maverick", name: "Llama 4.5 Maverick", ctx: 1_048_576, reasoning: None, tools: true, vision: true, price: Some((0.2, 0.6)), intelligence: Some(32.0), fast: t },
-        M { id: "meta-llama/llama-3.2-1b-instruct", name: "Llama 3.2 1B", ctx: 60_000, reasoning: None, tools: false, vision: false, price: Some((0.01, 0.01)), intelligence: Some(5.0), fast: None },
-        M { id: "mistralai/mistral-medium-4", name: "Mistral Medium 4", ctx: 131_072, reasoning: Some((false, THREE, true)), tools: true, vision: true, price: Some((0.4, 2.0)), intelligence: Some(34.0), fast: t },
-        M { id: "mistralai/devstral-2", name: "Devstral 2", ctx: 262_144, reasoning: None, tools: true, vision: false, price: Some((0.4, 2.0)), intelligence: Some(31.0), fast: None },
-        M { id: "minimax/minimax-m3", name: "MiniMax M3", ctx: 204_800, reasoning: Some((true, NO_LEVELS, false)), tools: true, vision: false, price: Some((0.3, 1.2)), intelligence: Some(43.0), fast: t },
-        M { id: "nvidia/nemotron-ultra-253b", name: "Nemotron Ultra 253B", ctx: 131_072, reasoning: Some((false, NO_LEVELS, true)), tools: true, vision: false, price: Some((0.6, 1.8)), intelligence: Some(35.0), fast: None },
-        M { id: "cohere/command-a-plus", name: "Command A+", ctx: 256_000, reasoning: None, tools: true, vision: false, price: Some((2.5, 10.0)), intelligence: Some(28.0), fast: None },
-        M { id: "perplexity/sonar-reasoning-pro", name: "Sonar Reasoning Pro", ctx: 128_000, reasoning: Some((true, NO_LEVELS, false)), tools: false, vision: false, price: Some((2.0, 8.0)), intelligence: None, fast: None },
-        M { id: "amazon/nova-premier-2", name: "Nova Premier 2", ctx: 1_000_000, reasoning: Some((false, THREE, true)), tools: true, vision: true, price: Some((2.5, 12.5)), intelligence: Some(37.0), fast: None },
+        M { id: "anthropic/claude-opus-5.5", name: "Claude Opus 5.5", ctx: 1_000_000, reasoning: Some((false, ALL, true)), tools: true, vision: true, price: Some((15.0, 75.0)), intelligence: Some(61.0), fast: t, input: TEXT_IMAGE_FILE, output: TEXT },
+        M { id: "anthropic/claude-sonnet-5", name: "Claude Sonnet 5", ctx: 1_000_000, reasoning: Some((false, ALL, true)), tools: true, vision: true, price: Some((3.0, 15.0)), intelligence: Some(55.0), fast: t, input: TEXT_IMAGE_FILE, output: TEXT },
+        M { id: "anthropic/claude-haiku-5", name: "Claude Haiku 5", ctx: 200_000, reasoning: Some((false, THREE, true)), tools: true, vision: true, price: Some((0.8, 4.0)), intelligence: Some(38.0), fast: None, input: TEXT_IMAGE_FILE, output: TEXT },
+        M { id: "openai/gpt-6.3-astra", name: "GPT-6.3 Astra", ctx: 400_000, reasoning: Some((false, ALL, true)), tools: true, vision: true, price: Some((5.0, 30.0)), intelligence: Some(63.0), fast: Some(FastKind::ServiceTier), input: TEXT_IMAGE_FILE, output: TEXT },
+        M { id: "openai/gpt-6.1-terra", name: "GPT-6.1 Terra", ctx: 400_000, reasoning: Some((false, THREE, true)), tools: true, vision: true, price: Some((1.5, 10.0)), intelligence: Some(47.0), fast: Some(FastKind::ServiceTier), input: TEXT_IMAGE_FILE, output: TEXT },
+        M { id: "openai/o4-pro", name: "o4 Pro", ctx: 200_000, reasoning: Some((true, THREE, false)), tools: true, vision: true, price: Some((20.0, 80.0)), intelligence: Some(52.0), fast: None, input: TEXT_IMAGE_FILE, output: TEXT },
+        M { id: "openai/gpt-oss-120b", name: "gpt-oss 120B", ctx: 131_072, reasoning: Some((false, THREE, false)), tools: true, vision: false, price: Some((0.1, 0.5)), intelligence: Some(33.0), fast: t, input: TEXT, output: TEXT },
+        M { id: "openai/gpt-oss-20b:free", name: "gpt-oss 20B (free)", ctx: 131_072, reasoning: Some((false, THREE, false)), tools: true, vision: false, price: Some((0.0, 0.0)), intelligence: Some(24.0), fast: None, input: TEXT, output: TEXT },
+        M { id: "google/gemini-3-pro", name: "Gemini 3 Pro", ctx: 1_048_576, reasoning: Some((false, THREE, true)), tools: true, vision: true, price: Some((2.0, 12.0)), intelligence: Some(57.0), fast: t, input: EVERYTHING_IN, output: TEXT },
+        M { id: "google/gemini-3-flash", name: "Gemini 3 Flash", ctx: 1_048_576, reasoning: Some((false, THREE, true)), tools: true, vision: true, price: Some((0.3, 2.5)), intelligence: Some(41.0), fast: t, input: EVERYTHING_IN, output: TEXT },
+        M { id: "google/gemma-3-27b-it", name: "Gemma 3 27B", ctx: 131_072, reasoning: None, tools: false, vision: true, price: Some((0.1, 0.2)), intelligence: Some(14.0), fast: None, input: TEXT_IMAGE, output: TEXT },
+        M { id: "google/gemini-3-pro-image", name: "Gemini 3 Pro Image", ctx: 65_536, reasoning: None, tools: false, vision: true, price: Some((2.0, 120.0)), intelligence: None, fast: None, input: TEXT_IMAGE, output: TEXT_IMAGE },
+        M { id: "x-ai/grok-4.1-fast", name: "Grok 4.1 Fast", ctx: 2_000_000, reasoning: Some((false, NO_LEVELS, true)), tools: true, vision: true, price: Some((0.2, 0.5)), intelligence: Some(39.0), fast: t, input: TEXT_IMAGE, output: TEXT },
+        M { id: "x-ai/grok-4.5", name: "Grok 4.5", ctx: 256_000, reasoning: Some((true, THREE, false)), tools: true, vision: true, price: Some((3.0, 15.0)), intelligence: Some(53.0), fast: None, input: TEXT_IMAGE, output: TEXT },
+        M { id: "deepseek/deepseek-v4", name: "DeepSeek V4", ctx: 163_840, reasoning: Some((false, NO_LEVELS, true)), tools: true, vision: false, price: Some((0.3, 0.9)), intelligence: Some(42.0), fast: t, input: TEXT, output: TEXT },
+        M { id: "deepseek/deepseek-v4-flash", name: "DeepSeek V4 Flash", ctx: 163_840, reasoning: Some((false, NO_LEVELS, true)), tools: true, vision: false, price: Some((0.1, 0.3)), intelligence: Some(30.0), fast: t, input: TEXT, output: TEXT },
+        M { id: "deepseek/deepseek-r2", name: "DeepSeek R2", ctx: 163_840, reasoning: Some((true, NO_LEVELS, false)), tools: true, vision: false, price: Some((0.5, 2.2)), intelligence: Some(46.0), fast: None, input: TEXT, output: TEXT },
+        M { id: "z-ai/glm-5.2", name: "GLM 5.2", ctx: 202_752, reasoning: Some((false, NO_LEVELS, true)), tools: true, vision: false, price: Some((0.6, 2.2)), intelligence: Some(45.0), fast: t, input: TEXT, output: TEXT },
+        M { id: "moonshotai/kimi-k3", name: "Kimi K3", ctx: 262_144, reasoning: Some((false, NO_LEVELS, true)), tools: true, vision: true, price: Some((0.6, 2.5)), intelligence: Some(48.0), fast: t, input: TEXT_IMAGE, output: TEXT },
+        M { id: "qwen/qwen3.5-coder-480b", name: "Qwen3.5 Coder 480B", ctx: 262_144, reasoning: None, tools: true, vision: false, price: Some((0.3, 1.2)), intelligence: Some(36.0), fast: t, input: TEXT, output: TEXT },
+        M { id: "qwen/qwen3.5-9b", name: "Qwen3.5 9B", ctx: 131_072, reasoning: Some((false, NO_LEVELS, true)), tools: true, vision: false, price: Some((0.05, 0.15)), intelligence: Some(17.0), fast: None, input: TEXT, output: TEXT },
+        M { id: "qwen/qwen3.5-72b:free", name: "Qwen3.5 72B (free)", ctx: 65_536, reasoning: Some((false, NO_LEVELS, true)), tools: true, vision: false, price: Some((0.0, 0.0)), intelligence: Some(26.0), fast: None, input: TEXT, output: TEXT },
+        M { id: "meta-llama/llama-4.5-maverick", name: "Llama 4.5 Maverick", ctx: 1_048_576, reasoning: None, tools: true, vision: true, price: Some((0.2, 0.6)), intelligence: Some(32.0), fast: t, input: TEXT_IMAGE, output: TEXT },
+        M { id: "meta-llama/llama-3.2-1b-instruct", name: "Llama 3.2 1B", ctx: 60_000, reasoning: None, tools: false, vision: false, price: Some((0.01, 0.01)), intelligence: Some(5.0), fast: None, input: TEXT, output: TEXT },
+        M { id: "mistralai/mistral-medium-4", name: "Mistral Medium 4", ctx: 131_072, reasoning: Some((false, THREE, true)), tools: true, vision: true, price: Some((0.4, 2.0)), intelligence: Some(34.0), fast: t, input: TEXT_IMAGE, output: TEXT },
+        M { id: "mistralai/devstral-2", name: "Devstral 2", ctx: 262_144, reasoning: None, tools: true, vision: false, price: Some((0.4, 2.0)), intelligence: Some(31.0), fast: None, input: TEXT, output: TEXT },
+        M { id: "minimax/minimax-m3", name: "MiniMax M3", ctx: 204_800, reasoning: Some((true, NO_LEVELS, false)), tools: true, vision: false, price: Some((0.3, 1.2)), intelligence: Some(43.0), fast: t, input: TEXT, output: TEXT },
+        M { id: "nvidia/nemotron-ultra-253b", name: "Nemotron Ultra 253B", ctx: 131_072, reasoning: Some((false, NO_LEVELS, true)), tools: true, vision: false, price: Some((0.6, 1.8)), intelligence: Some(35.0), fast: None, input: TEXT, output: TEXT },
+        M { id: "cohere/command-a-plus", name: "Command A+", ctx: 256_000, reasoning: None, tools: true, vision: false, price: Some((2.5, 10.0)), intelligence: Some(28.0), fast: None, input: TEXT, output: TEXT },
+        M { id: "perplexity/sonar-reasoning-pro", name: "Sonar Reasoning Pro", ctx: 128_000, reasoning: Some((true, NO_LEVELS, false)), tools: false, vision: false, price: Some((2.0, 8.0)), intelligence: None, fast: None, input: TEXT, output: TEXT },
+        M { id: "amazon/nova-premier-2", name: "Nova Premier 2", ctx: 1_000_000, reasoning: Some((false, THREE, true)), tools: true, vision: true, price: Some((2.5, 12.5)), intelligence: Some(37.0), fast: None, input: TEXT_IMAGE_FILE, output: TEXT },
     ]
 }
 
@@ -590,12 +620,12 @@ fn openrouter_models() -> Vec<M> {
 fn direct_models(slug: &str) -> Vec<M> {
     match slug {
         "deepseek" => vec![
-            M { id: "deepseek-chat", name: "DeepSeek V4", ctx: 163_840, reasoning: Some((false, NO_LEVELS, true)), tools: true, vision: false, price: Some((0.3, 0.9)), intelligence: Some(42.0), fast: None },
-            M { id: "deepseek-reasoner", name: "DeepSeek R2", ctx: 163_840, reasoning: Some((true, NO_LEVELS, false)), tools: true, vision: false, price: Some((0.5, 2.2)), intelligence: Some(46.0), fast: None },
+            M { id: "deepseek-chat", name: "DeepSeek V4", ctx: 163_840, reasoning: Some((false, NO_LEVELS, true)), tools: true, vision: false, price: Some((0.3, 0.9)), intelligence: Some(42.0), fast: None, input: TEXT, output: TEXT },
+            M { id: "deepseek-reasoner", name: "DeepSeek R2", ctx: 163_840, reasoning: Some((true, NO_LEVELS, false)), tools: true, vision: false, price: Some((0.5, 2.2)), intelligence: Some(46.0), fast: None, input: TEXT, output: TEXT },
         ],
         "z-ai" => vec![
-            M { id: "glm-5.2", name: "GLM 5.2", ctx: 202_752, reasoning: Some((false, NO_LEVELS, true)), tools: true, vision: false, price: Some((0.6, 2.2)), intelligence: Some(45.0), fast: None },
-            M { id: "glm-5.2-air", name: "GLM 5.2 Air", ctx: 131_072, reasoning: Some((false, NO_LEVELS, true)), tools: true, vision: false, price: Some((0.2, 1.1)), intelligence: Some(31.0), fast: None },
+            M { id: "glm-5.2", name: "GLM 5.2", ctx: 202_752, reasoning: Some((false, NO_LEVELS, true)), tools: true, vision: false, price: Some((0.6, 2.2)), intelligence: Some(45.0), fast: None, input: TEXT, output: TEXT },
+            M { id: "glm-5.2-air", name: "GLM 5.2 Air", ctx: 131_072, reasoning: Some((false, NO_LEVELS, true)), tools: true, vision: false, price: Some((0.2, 1.1)), intelligence: Some(31.0), fast: None, input: TEXT, output: TEXT },
         ],
         _ => Vec::new(),
     }

@@ -95,6 +95,8 @@ pub struct AppStore {
     pub(crate) state: StoreState,
     /// Session-only delivery queue (`queue.rs`).
     pub(crate) outbox: crate::queue::DeliveryQueue,
+    /// What Malachite provides, the helper settings and resolved models (`capabilities.rs`).
+    pub(crate) caps: crate::capabilities::CapsState,
     interest: Rc<InterestTable>,
     _events: Task<()>,
     _releases: Task<()>,
@@ -205,7 +207,7 @@ impl AppStore {
         // triggers the initial fetch.
         let state = StoreState::default();
         let interest = Rc::new(InterestTable { counts: RefCell::default(), released });
-        AppStore { source, state, outbox: Default::default(), interest, _events: events, _releases: releases }
+        AppStore { source, state, outbox: Default::default(), caps: Default::default(), interest, _events: events, _releases: releases }
     }
 
     /// Read access to the plain state (also available through `Deref`).
@@ -225,6 +227,7 @@ impl AppStore {
         let mut refetch = false;
         let mut refetch_subzero = false;
         let mut connected = false;
+        let mut services_changed = false;
         let mut refresh: Vec<(Room, MessageId)> = Vec::new();
         for ev in batch {
             match ev {
@@ -249,6 +252,7 @@ impl AppStore {
                         }
                     }
                     self.queue_observe(&ev, cx);
+                    services_changed |= crate::capabilities::event_changes_services(&ev);
                 }
             }
         }
@@ -256,6 +260,10 @@ impl AppStore {
             self.refetch_all(cx);
         } else if refetch_subzero {
             self.refresh_subzero(cx).detach();
+        }
+        // A key, a sign-in or the catalog changed: what Malachite provides may have too (`refetch_all` asks anyway).
+        if services_changed && !refetch {
+            self.refresh_harness_services(cx);
         }
         // A new connection (the batch may also have lost it again: then the
         // next one probes).
@@ -382,7 +390,19 @@ impl AppStore {
             self.update_status(cx).detach();
         }
         // Quiet: an mlcd without keys answers "unsupported" and `can_manage_keys` turns false.
-        self.refresh_providers(self.state.providers.include_non_chat, cx).detach();
+        let providers = self.refresh_providers(self.state.providers.include_non_chat, cx);
+        // Quiet too. An mlcd without `capabilities.v1` is not asked: its services are estimated from the keys, so
+        // again once the providers are in.
+        self.refresh_harness_services(cx);
+        cx.spawn(async move |this, cx| {
+            let _ = providers.await;
+            let _ = this.update(cx, |s, cx| {
+                if s.capabilities_estimated() {
+                    s.refresh_harness_services(cx);
+                }
+            });
+        })
+        .detach();
         let rooms = self.state.invalidate_rooms();
         let src = self.source.clone();
         cx.spawn(async move |this, cx| {
@@ -1286,7 +1306,8 @@ impl AppStore {
     }
 
     pub fn set_setting(&mut self, key: String, value: serde_json::Value, cx: &mut Context<Self>) -> Task<Result<(), String>> {
-        self.request(Request::SetSetting { key, value }, cx, |_| Ok(()), |_, _, _| {})
+        let written = (key.clone(), value.clone());
+        self.request(Request::SetSetting { key, value }, cx, |_| Ok(()), move |s, _, cx| s.capabilities_setting_written(&written.0, &written.1, cx))
     }
     // ───────────────────────────── sub-zero ─────────────────────────────
 

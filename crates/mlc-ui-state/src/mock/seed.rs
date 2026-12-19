@@ -9,6 +9,7 @@
 //!   extra models. No agent thread starts (workers are lazy).
 
 use super::{Db, MIB, MockInner, ProcSpec};
+use mlc_protocol::reasoning::{ModelCaps, ModelPrice};
 use mlc_protocol::subzero::{EstimateSource, LifetimeKind, ProcOwner};
 use mlc_protocol::*;
 use serde_json::json;
@@ -523,29 +524,84 @@ pub(super) fn sample_diff() -> Vec<FileChange> {
     ]
 }
 
-/// `ListModels`; `extra` adds the showcase's models (the library agents use them).
+/// What a seed model reads and makes, whether it calls tools, and the facts its source states (docs/specs/
+/// capabilities.md §3). A reasoning model without a stated Reasoning fact gets one from the catalog: the seed leaves
+/// `ReasoningCaps` alone so the picker's effort rows stay as they were.
+fn model_caps(input: &[&str], output: &[&str], tools: bool, reasoning: bool, facts: &[(Capability, NativeFact)]) -> ModelCaps {
+    let mut native: NativeFacts = facts.iter().cloned().collect();
+    if reasoning && native.get(Capability::Reasoning).is_none() {
+        native.set(Capability::Reasoning, NativeFact::yes(FactSource::Catalog));
+    }
+    let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    ModelCaps {
+        tools: Some(tools),
+        vision: input.contains(&"image"),
+        input_modalities: list(input),
+        output_modalities: list(output),
+        native,
+        ..ModelCaps::default()
+    }
+}
+
+const TEXT: &[&str] = &["text"];
+const TEXT_IMAGE: &[&str] = &["text", "image"];
+const TEXT_IMAGE_FILE: &[&str] = &["text", "image", "file"];
+const EVERYTHING_IN: &[&str] = &["text", "image", "file", "audio"];
+
+/// The `claude` CLI's own tools (Backend facts): it reads images and PDFs with Read and searches and reads the web
+/// itself.
+fn claude_code_facts() -> Vec<(Capability, NativeFact)> {
+    let backend = |via: &str| NativeFact::yes(FactSource::Backend).with_via(via);
+    vec![
+        (Capability::ImageIn, backend("Read")),
+        (Capability::FileIn, backend("Read")),
+        (Capability::WebSearch, backend("WebSearch")),
+        (Capability::WebFetch, backend("WebFetch")),
+        (Capability::Reasoning, NativeFact::yes(FactSource::Backend)),
+    ]
+}
+
+/// The Google Vertex provider of the seed's Gemini models.
+pub(in crate::mock) fn vertex() -> ProviderId { ProviderId::Hosted("google-vertex".into()) }
+
+/// The Gemini Flash the mock's Auto picks to describe images and transcribe audio.
+pub(in crate::mock) const GEMINI_FLASH: &str = "gemini-3.5-flash";
+/// The image model the mock offers through `spawn_agent`.
+pub(in crate::mock) const FLASH_IMAGE: &str = "gemini-3.1-flash-image";
+
+/// `ListModels`; `extra` adds the showcase's models (the library agents use them). Capabilities as a daemon reports
+/// them: Claude Code with its own Read, WebSearch and WebFetch; GPT-5 Codex reads images and PDFs; Gemini Flash
+/// reads images, PDFs and audio and has structured output; the Flash Image model makes images and cannot use tools;
+/// the mock's echo reads text only.
 pub(super) fn models(extra: bool) -> Vec<ModelInfo> {
-    let m = |provider: ProviderId, id: &str, name: &str, ctx: u32, reasoning: bool| ModelInfo {
+    let m = |provider: ProviderId, id: &str, name: &str, ctx: u32, reasoning: bool, caps: ModelCaps| ModelInfo {
         provider,
         id: id.into(),
         display_name: name.into(),
         context_window: ctx,
         supports_reasoning: reasoning,
-        caps: Default::default(),
+        caps,
     };
+    let chat = |input: &[&str], reasoning: bool| model_caps(input, TEXT, true, reasoning, &[]);
+    let claude = || model_caps(TEXT_IMAGE_FILE, TEXT, true, true, &claude_code_facts());
+    let price = |caps: ModelCaps, input: f64, output: f64| ModelCaps { price: Some(ModelPrice { input: Some(input), output: Some(output), cache_read: Some(input / 10.0) }), ..caps };
+    let gemini = price(model_caps(EVERYTHING_IN, TEXT, true, true, &[(Capability::StructuredOutput, NativeFact::yes(FactSource::Override))]), 0.3, 2.5);
+    let image = price(model_caps(TEXT_IMAGE, TEXT_IMAGE, false, false, &[]), 0.3, 30.0);
     let mut models = vec![
-        m(ProviderId::OpenAi, "gpt-5-codex", "GPT-5 Codex", 272_000, true),
-        m(ProviderId::OpenAi, "gpt-5", "GPT-5", 272_000, true),
-        m(ProviderId::Xai, "grok-code-fast-1", "Grok Code Fast", 256_000, true),
-        m(ProviderId::Xai, "grok-4", "Grok 4", 256_000, true),
-        m(ProviderId::ClaudeCode, "sonnet", "Claude Sonnet (Claude Code)", 200_000, true),
-        m(ProviderId::ClaudeCode, "opus", "Claude Opus (Claude Code)", 200_000, true),
-        m(ProviderId::Custom("mock".into()), "echo", "Mock echo", 32_000, false),
+        m(ProviderId::OpenAi, "gpt-5-codex", "GPT-5 Codex", 272_000, true, chat(TEXT_IMAGE_FILE, true)),
+        m(ProviderId::OpenAi, "gpt-5", "GPT-5", 272_000, true, chat(TEXT_IMAGE_FILE, true)),
+        m(ProviderId::Xai, "grok-code-fast-1", "Grok Code Fast", 256_000, true, chat(TEXT, true)),
+        m(ProviderId::Xai, "grok-4", "Grok 4", 256_000, true, chat(TEXT_IMAGE, true)),
+        m(ProviderId::ClaudeCode, "sonnet", "Claude Sonnet (Claude Code)", 200_000, true, claude()),
+        m(ProviderId::ClaudeCode, "opus", "Claude Opus (Claude Code)", 200_000, true, claude()),
+        m(ProviderId::Custom("mock".into()), "echo", "Mock echo", 32_000, false, model_caps(TEXT, TEXT, true, false, &[])),
+        m(vertex(), GEMINI_FLASH, "Gemini 3.5 Flash", 1_048_576, true, gemini),
+        m(vertex(), FLASH_IMAGE, "Gemini 3.1 Flash Image", 65_536, false, image),
     ];
     if extra {
-        models.insert(0, m(ProviderId::OpenAi, "gpt-6.3-astra", "GPT-6.3 Astra", 272_000, true));
-        let claude = models.iter().position(|m| m.provider == ProviderId::ClaudeCode).unwrap_or(models.len());
-        models.insert(claude, m(ProviderId::ClaudeCode, "opus-5.5", "Claude Opus 5.5 (Claude Code)", 200_000, true));
+        models.insert(0, m(ProviderId::OpenAi, "gpt-6.3-astra", "GPT-6.3 Astra", 272_000, true, chat(TEXT_IMAGE_FILE, true)));
+        let claude_at = models.iter().position(|m| m.provider == ProviderId::ClaudeCode).unwrap_or(models.len());
+        models.insert(claude_at, m(ProviderId::ClaudeCode, "opus-5.5", "Claude Opus 5.5 (Claude Code)", 200_000, true, claude()));
     }
     models
 }
