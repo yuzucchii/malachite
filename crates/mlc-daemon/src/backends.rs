@@ -165,7 +165,9 @@ fn has_usable_key(auth: &AuthManager, provider: &ProviderId, row: &ProviderEntry
     if keys.has_key() || keys.detected.iter().any(|d| d.enabled) {
         return true;
     }
-    if auth.process_env_allowed(provider) && auth.detected_key_enabled(provider, true) && row.key_env.iter().any(|v| (src.env)(v).is_some_and(|k| !k.trim().is_empty())) {
+    // A variable shared by two providers (Google's) counts only for the one whose key shape it holds.
+    let fits = |k: &str| !k.trim().is_empty() && mlc_protocol::keys::key_fits(&row.slug, k.trim());
+    if auth.process_env_allowed(provider) && auth.detected_key_enabled(provider, true) && row.key_env.iter().any(|v| (src.env)(v).is_some_and(|k| fits(&k))) {
         return true;
     }
     src.home.as_deref().is_some_and(|h| auth.detected_keys(provider, h).iter().any(|d| d.enabled))

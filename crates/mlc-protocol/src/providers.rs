@@ -47,6 +47,9 @@ pub enum ApiStyle {
     OpenAiChat,
     /// `POST {base}/v1/messages`, Anthropic's Messages API.
     AnthropicMessages,
+    /// Google's native Gemini API: `POST {base}/models/<model>:streamGenerateContent?alt=sse` (Vertex AI Express mode
+    /// and the Gemini API of AI Studio). Additive (DECISIONS 221).
+    GeminiGenerateContent,
 }
 
 /// How the key travels.
@@ -77,6 +80,8 @@ pub enum ReasoningDialect {
     OpenRouter,
     /// The Messages API's own `thinking` / effort fields.
     AnthropicThinking,
+    /// Gemini's `generationConfig.thinkingConfig` (`thinkingLevel` on Gemini 3 and later, `thinkingBudget` on 2.5).
+    GeminiThinking,
 }
 
 /// How to reach a provider without going through OpenRouter.

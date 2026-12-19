@@ -102,6 +102,64 @@ async fn multi_step_tool_loop_write_then_commit() {
     agent.stop().await;
 }
 
+/// A turn used to end at the step cap in the middle of its work, with no word to the owner. The model is warned four
+/// steps before the cap and told before the last step that it is the report; tools asked for in that step do not run.
+#[tokio::test]
+async fn the_last_step_of_a_turn_is_the_report() {
+    let mut h = harness();
+    h.env.put_file("a.txt", "a\n");
+    let read = |i: usize| vec![tool_call(&format!("c{i}"), "read_file", json!({"path": "a.txt"})), done(StopReason::ToolUse)];
+    let mut script: Vec<Vec<ChatEvent>> = (1..6).map(read).collect();
+    script.push(vec![text("Read a.txt five times; it holds `a`. Next: edit it."), tool_call("c6", "write_file", json!({"path": "b.txt", "content": "b"})), done(StopReason::ToolUse)]);
+    let chat = Arc::new(ScriptedChat::new(script));
+    let opts = AgentOptions { max_steps: 6, auto_commit: false, ..Default::default() };
+    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone(), opts);
+    agent.user_message("look at a.txt");
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+
+    let reqs = chat.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 6);
+    let last_result = |r: &ChatRequest| match r.turns.last().and_then(|t| t.content.last()) {
+        Some(Content::ToolResult { output, .. }) => output.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(!last_result(&reqs[1]).contains("[Malachite"), "no notice early on");
+    assert!(last_result(&reqs[2]).contains("3 more steps with tools are left"), "{}", last_result(&reqs[2]));
+    assert!(last_result(&reqs[5]).contains("Your next answer is the last one of the turn"), "{}", last_result(&reqs[5]));
+    assert!(h.env.file("b.txt").is_none(), "a tool asked for in the last step does not run");
+    let m = last_agent_message(&h.env);
+    assert!(m.text().contains("Next: edit it."), "{}", m.text());
+    assert!(!m.text().contains("Stopped after"), "{}", m.text());
+    assert!(!m.parts.iter().any(|p| matches!(p, Part::ToolCall { name, .. } if name == "write_file")));
+    agent.stop().await;
+}
+
+/// A spawned agent reports with `finish_task`: in the last step of a turn it still runs (and nothing else does).
+#[tokio::test]
+async fn finish_task_still_runs_in_the_last_step() {
+    let mut h = harness();
+    h.env.put_file("a.txt", "a\n");
+    let mut script: Vec<Vec<ChatEvent>> = (1..3).map(|i| vec![tool_call(&format!("c{i}"), "read_file", json!({"path": "a.txt"})), done(StopReason::ToolUse)]).collect();
+    script.push(vec![
+        tool_call("c3", "write_file", json!({"path": "b.txt", "content": "b"})),
+        tool_call("c4", "finish_task", json!({"summary": "Read a.txt; it holds `a`. Not done: b.txt."})),
+        done(StopReason::ToolUse),
+    ]);
+    let chat = Arc::new(ScriptedChat::new(script));
+    let opts = AgentOptions { max_steps: 3, auto_commit: false, ..Default::default() };
+    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone(), opts);
+    agent.user_message("look at a.txt");
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    assert_eq!(chat.requests.lock().unwrap().len(), 3);
+    assert!(h.env.file("b.txt").is_none(), "only finish_task runs in the last step");
+    let names: Vec<String> = messages_from_events(&h.env.events.lock().clone())
+        .iter()
+        .flat_map(|m| m.parts.iter().filter_map(|p| if let Part::ToolCall { name, .. } = p { Some(name.clone()) } else { None }))
+        .collect();
+    assert!(names.contains(&"finish_task".to_string()) && !names.contains(&"write_file".to_string()), "{names:?}");
+    agent.stop().await;
+}
+
 #[tokio::test]
 async fn auto_commit_after_turn() {
     let mut h = harness();

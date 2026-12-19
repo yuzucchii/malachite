@@ -157,8 +157,11 @@ fn exact_and_write_approvals() {
     // Broad approvals never satisfy strict needs (protected paths, dynamic commands).
     p.approve(PermissionScope::Agent, me.agent, me.category, &format!("write {home}"));
     p.approve(PermissionScope::Agent, me.agent, me.category, "*");
-    let d = p.check_command(&me, "echo 'alias x=y' >> ~/.zshrc");
-    assert_eq!(sig_of(&d), format!("write {home}/.zshrc"));
+    let d = p.check_command(&me, "echo 'alias x=y' >> ~/.bashrc");
+    assert_eq!(sig_of(&d), format!("write {home}/.bashrc"));
+    // zsh startup files hold the owner's API keys: credentials, never approvable.
+    assert!(is_deny(&p.check_command(&me, "echo 'alias x=y' >> ~/.zshrc")));
+    assert!(is_deny(&p.check_command(&me, "grep API_KEY ~/.zshrc")));
     assert!(is_ask(&p.check_command(&me, "$X foo")));
     // …but the exact signature does.
     p.approve(PermissionScope::Agent, me.agent, me.category, "$X foo");
@@ -211,7 +214,8 @@ fn check_write_zones() {
     assert!(is_allow(&p.check_write(&fa, Path::new(&format!("{home}/Documents/x.txt")))));
     // Protected locations stay Ask in FullAuto; credentials are denied.
     assert!(is_ask(&p.check_write(&fa, Path::new("/etc/hosts"))));
-    assert!(is_ask(&p.check_write(&fa, Path::new(&format!("{home}/.zshrc")))));
+    assert!(is_ask(&p.check_write(&fa, Path::new(&format!("{home}/.bashrc")))));
+    assert!(is_deny(&p.check_write(&fa, Path::new(&format!("{home}/.zshrc")))));
     assert!(is_deny(&p.check_write(&fa, Path::new(&format!("{home}/.ssh/authorized_keys")))));
     assert!(is_deny(&p.check_write(&ws, &mlc_protocol::paths::auth_dir().join("openai.json"))));
     // Another agent's workspace is protected.

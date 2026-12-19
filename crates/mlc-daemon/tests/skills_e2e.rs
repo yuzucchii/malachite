@@ -327,6 +327,35 @@ async fn a_skill_cloned_from_a_repository_is_scanned_planned_loaded_and_run() {
     daemon.shutdown().await;
 }
 
+/// A skill folder named with `subdir` is fetched as a sparse partial clone (the steps run under the real sandbox; the
+/// local `file://` fixture ignores the blob filter, so what it saves is checked in mlc-policy's plan tests).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_skill_folder_is_fetched_by_a_sparse_clone() {
+    if !git_available() {
+        eprintln!("skipped: no git");
+        return;
+    }
+    let mut env = TestEnv::new();
+    let repo = env.dir.join("big-repo");
+    put(&repo, "artwork/a.txt", "not a skill\n");
+    skill_dir(&repo, "skills/hello", HELLO_MD, &[("greet.sh", "#!/bin/sh\n# Greet\necho \"hello $1\"\n")], &[]);
+    skill_dir(&repo, "skills/other", &HELLO_MD.replace("hello-skill", "other-skill"), &[], &[]);
+    git(&repo, &["init", "--quiet"]);
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "--quiet", "-m", "skills"]);
+    env.clone_from = vec![(FAKE_URL.to_string(), repo.clone())];
+    let (_b, backend) = scripted(vec![]);
+    let (daemon, c) = env.start(vec![backend]).await;
+    let cat = make_category(&c, &env).await;
+    let agent = make_agent(&c, cat.id, "Sparse").await;
+
+    let part = invoke(&c, agent.id, "skill_install", json!({"source": FAKE_URL, "subdir": "skills/hello"})).await;
+    assert!(!part.is_error && part.output.contains("hello-skill") && !part.output.contains("other-skill"), "{}", part.output);
+    let e = shelf(&c, agent.id).await;
+    assert_eq!((e.len(), e[0].origin.subdir.as_str()), (1, "skills/hello"));
+    daemon.shutdown().await;
+}
+
 // ─────────────────────────────── 2: caution, grants, hold ───────────────────────────────
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

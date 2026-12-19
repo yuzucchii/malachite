@@ -28,6 +28,10 @@ impl DataSource for Rig {
     fn name(&self) -> &'static str { "perf" }
 }
 
+/// The perf counters are process-wide and the test harness runs tests in parallel: one test at a time, or a test counts
+/// the rows another one builds.
+static SERIAL: Mutex<()> = Mutex::new(());
+
 fn pump(cx: &mut TestAppContext, store: &Entity<AppStore>, mut done: impl FnMut(&AppStore) -> bool) {
     for _ in 0..1000 {
         cx.run_until_parked();
@@ -127,6 +131,7 @@ const MESSAGES: usize = 2000;
 
 #[gpui::test]
 fn typing_in_a_long_room(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (_store, _rig, _room, _chat, vcx) = long_room(cx, MESSAGES);
     let before = perf::snapshot();
     let mut ms = Vec::new();
@@ -144,6 +149,7 @@ fn typing_in_a_long_room(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn streaming_into_a_long_room(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (store, rig, room, _chat, vcx) = long_room(cx, MESSAGES);
     let id = MessageId::new();
     let category = store.read_with(vcx, |s, _| s.category_of_room(room).unwrap());
@@ -172,6 +178,7 @@ fn streaming_into_a_long_room(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn row_building_phases(cx: &mut TestAppContext) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let (store, _rig, room, _chat, vcx) = long_room(cx, MESSAGES);
     let msgs: Vec<Message> = store.read_with(vcx, |s, _| s.messages(room).to_vec());
     let time = |f: &mut dyn FnMut()| {

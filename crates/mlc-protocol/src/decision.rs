@@ -57,7 +57,10 @@ impl PlanInput {
 
     pub fn validate(&self) -> Result<(), String> {
         if !clip_ok(&self.goal, PLAN_GOAL_MAX) {
-            return Err(format!("goal must be 1 to {PLAN_GOAL_MAX} characters"));
+            return Err(format!(
+                "goal must be 1 to {PLAN_GOAL_MAX} characters (yours has {}): say it in one sentence and put the details in the steps",
+                self.goal.chars().count()
+            ));
         }
         if self.steps.is_empty() || self.steps.len() > PLAN_MAX_STEPS {
             return Err(format!("a plan has 1 to {PLAN_MAX_STEPS} steps, you sent {}", self.steps.len()));

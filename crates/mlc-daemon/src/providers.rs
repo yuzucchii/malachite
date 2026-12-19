@@ -581,9 +581,16 @@ async fn set_config(core: &Arc<Core>, provider: ProviderId, base_url: Option<Opt
 
 /// One GET with the key, answer capped. Errors are one fixed line each: never the transport's own text, which names
 /// URLs, and never the body, which some providers fill with a piece of the key they just refused.
-async fn http_get(url: &str, auth: &AuthStyle, extra_headers: &[(String, String)], key: &str) -> Result<(u16, Vec<u8>), String> {
+async fn http_get(url: &str, auth: &AuthStyle, extra_headers: &[(String, String)], key: &str) -> Result<(u16, Vec<u8>), String> { http_send(url, auth, extra_headers, key, None).await }
+
+/// A GET, or a POST of `body` (JSON), with the key; the status and the first bytes of the answer.
+async fn http_send(url: &str, auth: &AuthStyle, extra_headers: &[(String, String)], key: &str, body: Option<&serde_json::Value>) -> Result<(u16, Vec<u8>), String> {
     let client = mlc_search::http_client_no_redirect();
-    let mut req = client.get(url).timeout(CHECK_TIMEOUT).header("Accept", "application/json");
+    let mut req = match body {
+        Some(b) => client.post(url).json(b),
+        None => client.get(url),
+    };
+    req = req.timeout(CHECK_TIMEOUT).header("Accept", "application/json");
     req = match auth {
         AuthStyle::Bearer => req.bearer_auth(key),
         AuthStyle::Header { name } => req.header(name.as_str(), key),
@@ -657,6 +664,9 @@ enum Probe {
     Brave { base: Option<String> },
     Firecrawl { base: Option<String> },
     Get { url: String, auth: AuthStyle, headers: Vec<(String, String)> },
+    /// Google's Gemini API without a model list (Vertex AI Express): `countTokens` of a known model, which costs
+    /// nothing. Google answers a bad key with 400.
+    GeminiCount { url: String, auth: AuthStyle, headers: Vec<(String, String)> },
 }
 
 fn probe_for(spec: &Spec, ctx: &Ctx) -> RpcResult<Probe> {
@@ -682,6 +692,10 @@ fn probe_for(spec: &Spec, ctx: &Ctx) -> RpcResult<Probe> {
                     )));
                 }
             };
+            if models_path.is_none() && direct.is_some_and(|d| d.api == mlc_protocol::providers::ApiStyle::GeminiGenerateContent) {
+                let model = mlc_providers::gemini::VERTEX_EXPRESS_MODELS.first().copied().unwrap_or("gemini-3.5-flash");
+                return Ok(Probe::GeminiCount { url: format!("{}/models/{model}:countTokens", base.trim_end_matches('/')), auth, headers });
+            }
             let path = models_path.ok_or_else(|| RpcError::new(ErrorCode::Unavailable, format!("{} has no model list to test a key against", spec.name)))?;
             Ok(Probe::Get { url: format!("{}{}", base.trim_end_matches('/'), path), auth, headers })
         }
@@ -704,6 +718,19 @@ async fn run_probe(probe: Probe, key: &str) -> KeyCheck {
             }
             Err(m) => (false, m, None),
         },
+        Probe::GeminiCount { url, auth, headers } => {
+            let body = serde_json::json!({"contents": [{"role": "user", "parts": [{"text": "ok"}]}]});
+            match http_send(&url, &auth, &headers, key, Some(&body)).await {
+                Ok((400, body)) if String::from_utf8_lossy(&body).contains("API_KEY_INVALID") || String::from_utf8_lossy(&body).contains("API key not valid") => {
+                    (false, "The provider rejected this key (HTTP 400: API key not valid)".into(), None)
+                }
+                Ok((status, _)) => {
+                    let (ok, msg) = status_message(status);
+                    (ok, msg, None)
+                }
+                Err(m) => (false, m, None),
+            }
+        }
         Probe::Brave { base } => search_outcome(tokio::time::timeout(CHECK_TIMEOUT, mlc_search::Brave::new(key, base).check()).await, key),
         Probe::Firecrawl { base } => search_outcome(tokio::time::timeout(CHECK_TIMEOUT, mlc_search::Firecrawl::new(key, base).check()).await, key),
     };

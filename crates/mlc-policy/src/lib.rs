@@ -7,7 +7,8 @@
 //!   approvals, TOML rule overrides ([`RuleSet`]) and a decision cache.
 //! * [`sandbox::exec`] runs a command under `sandbox-exec` with a generated
 //!   profile, a timeout that kills the whole process group, and tail-truncated
-//!   output.
+//!   output. [`browsers`] gives those commands a headless Chromium that starts
+//!   inside the profile, and a private Playwright registry.
 //!
 //! Skills and media (docs/specs/skills.md): [`skill_scan::scan_shell`] (static analysis of skill shell text),
 //! [`git_clone`] (the daemon's hardened clone plan and the check of an agent's own `git clone`),
@@ -22,6 +23,7 @@
 //! `sh -c`, syntax errors), writes to protected system/dotfile locations, and
 //! explicit `ask` rules — are asked even in `FullAuto`.
 
+pub mod browsers;
 mod classify;
 pub mod parse;
 mod pathutil;

@@ -293,6 +293,35 @@ fn sz_err(e: RpcError) -> String {
     if e.code == ErrorCode::Unavailable { format!("schedules are handled by sub-zero, which is not reachable right now ({})", e.message) } else { e.message }
 }
 
+/// Shortest interval an agent's schedule may have. The owner (CLI, composer) is not limited.
+const AGENT_MIN_INTERVAL_MINUTES: i64 = 5;
+
+/// The shortest time between two runs of `expr` (minutes), looked at over a week and a day from a fixed Monday so
+/// weekday patterns count too (`*/2 9 * * 3`). Stops at the first gap under [`AGENT_MIN_INTERVAL_MINUTES`]. `None`
+/// when it runs at most once in that span.
+fn shortest_gap_minutes(expr: &mlc_protocol::cron::CronExpr) -> Option<i64> {
+    use mlc_protocol::cron::CivilTime;
+    let start = CivilTime::new(2027, 1, 4, 0, 0);
+    let end = start.to_unix(0) / 60 + 8 * 24 * 60;
+    let (mut t, mut prev, mut shortest) = (start, None::<i64>, None::<i64>);
+    while let Some(next) = expr.next_after(&t) {
+        let at = next.to_unix(0) / 60;
+        if at > end {
+            break;
+        }
+        if let Some(p) = prev {
+            let gap = at - p;
+            shortest = Some(shortest.map_or(gap, |s| s.min(gap)));
+            if gap < AGENT_MIN_INTERVAL_MINUTES {
+                break;
+            }
+        }
+        prev = Some(at);
+        t = next;
+    }
+    shortest
+}
+
 async fn sz(core: &Arc<Core>, req: SzRequest) -> Result<SzResponse, String> {
     match crate::subzero::proxy(core, req).await.map_err(sz_err)? {
         Response::Subzero(r) => Ok(r),
@@ -498,7 +527,14 @@ pub(crate) async fn coordinate(core: &Arc<Core>, ctx: &AgentCtx, action: Coordin
         CoordinatorAction::ScheduleAdd { cron, command, target, label } => {
             let target = core.schedule_target(cat, target.as_deref()).map_err(|e| e.message)?;
             let schedule = NewSchedule { cron, command, target, label };
-            schedule.validate().map_err(|e| e.to_string())?;
+            let expr = schedule.validate().map_err(|e| e.to_string())?;
+            if let Some(gap) = shortest_gap_minutes(&expr).filter(|g| *g < AGENT_MIN_INTERVAL_MINUTES) {
+                return Err(format!(
+                    "`{}` runs every {gap} minute{}: schedules made by an agent run at most every {AGENT_MIN_INTERVAL_MINUTES} minutes. A schedule is for a recurring job; it never runs a command once (that one would post every minute until someone removes it). To run something now, hand it to an agent with assign_task.",
+                    schedule.cron,
+                    if gap == 1 { "" } else { "s" }
+                ));
+            }
             match sz(core, SzRequest::ScheduleAdd { schedule }).await? {
                 SzResponse::Schedule(s) => Ok(format!(
                     "Schedule #{} \"{}\" added: `{}` runs `{}`, output to {}.",
@@ -537,6 +573,21 @@ pub(crate) async fn coordinate(core: &Arc<Core>, ctx: &AgentCtx, action: Coordin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agents_schedule_interval_is_measured_from_the_pattern() {
+        let gap = |c: &str| shortest_gap_minutes(&mlc_protocol::cron::CronExpr::parse(c).unwrap());
+        assert_eq!(gap("* * * * *"), Some(1));
+        assert_eq!(gap("*/2 9 * * *"), Some(2), "frequent within one hour of the day");
+        assert_eq!(gap("*/2 9 * * 3"), Some(2), "frequent on one weekday only");
+        assert_eq!(gap("*/5 * * * *"), Some(5));
+        assert_eq!(gap("0,3 * * * *"), Some(3), "uneven: the shortest gap counts");
+        assert_eq!(gap("0 9 * * *"), Some(24 * 60));
+        assert_eq!(gap("0 9 * * 1"), Some(7 * 24 * 60), "weekly");
+        assert_eq!(gap("0 9 1 1 *"), None, "once in the span looked at");
+        assert!(gap("* * * * *").is_some_and(|g| g < AGENT_MIN_INTERVAL_MINUTES));
+        assert!(gap("*/15 * * * *").is_some_and(|g| g >= AGENT_MIN_INTERVAL_MINUTES));
+    }
 
     #[test]
     fn default_routing_file_parses_to_the_built_in_rule() {

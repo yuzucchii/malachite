@@ -20,7 +20,7 @@ pub(crate) fn defs() -> Vec<ToolDef> {
             obj(json!({
                 "task": {"type": "string", "description": "The complete instruction for the new agent: its goal, acceptance criteria, the files it may edit, and everything it needs to know."},
                 "name": {"type": "string", "description": "A short lowercase name. Optional; one is made up if it is missing or taken."},
-                "model": {"type": "string", "description": "provider:model for the child, e.g. `z-ai:glm-5.2` or `openrouter:deepseek/deepseek-v4.1-flash`. Default: your own model. Pick a cheaper or smaller one for simple work. A model that generates images (google/gemini-nano-banana-*, *-image) only makes images from prompts: use it for that and never for coding, shell or npm work."},
+                "model": {"type": "string", "description": "provider:model for the child, e.g. `openrouter:deepseek/deepseek-v4.1-flash`. Default: your own model. Pick a cheaper or smaller one for simple work. Use a provider and model you have seen offered (an unknown one is refused with the list of what is available); never guess ids from memory. A model that generates images (`google-vertex:gemini-3.1-flash-image`, `google-vertex:gemini-2.5-flash-image`) only makes images from the task's prompt: use it for that and never for coding, shell or npm work. It has no tools; its images are saved into YOUR working copy under generated/<its name>/ and its report gives you the paths."},
                 "effort": {"type": "string", "description": "Reasoning effort for the child: none, low, medium, high, xhigh or max, as its model supports. Default: the model's own."},
                 "guardrails": {"type": "string", "enum": ["basic", "moderate", "high"], "description": "How guided the child is. Default: chosen from its model."},
                 "memory": {"type": "array", "items": {"type": "string"}, "maxItems": 16, "description": "Ids (mem_…) of memory records the child should read first."}
@@ -206,6 +206,9 @@ fn refusal(tool: &str, e: &anyhow::Error) -> String {
     let l = msg.to_lowercase();
     let hint = if tool == "fire_child" {
         "Only the agent that spawned a child can let it go; `list_children` shows the names of yours."
+    } else if l.contains("provider `") || l.contains("has no model") {
+        // The model was the problem, not spawning: "not available" here must not read as "you may not spawn".
+        "Spawning works: pick a provider:model from the list in this message and call spawn_agent again."
     } else if l.contains("depth") {
         "You are too deep in the chain of spawned agents: do this task yourself, or finish and report to the agent that spawned you."
     } else if l.contains("limit") || l.contains("too many") || l.contains("at most") || l.contains("max") {
@@ -226,4 +229,20 @@ fn clip(s: &str, max: usize) -> String {
     let mut t: String = s.chars().take(max.saturating_sub(3)).collect();
     t.push_str("...");
     t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bad_model_is_not_read_as_a_ban_on_spawning() {
+        let e = anyhow::anyhow!("provider `hosted:z-ai` is not available (it has no key, or there is no such provider); available: openrouter, xai");
+        let r = refusal("spawn_agent", &e);
+        assert!(r.contains("Spawning works") && !r.contains("You may not spawn"), "{r}");
+        let e = anyhow::anyhow!("openrouter has no model `google/x` (477 models, for example a/b). Write provider:model with one of its models.");
+        assert!(refusal("spawn_agent", &e).contains("Spawning works"));
+        let e = anyhow::anyhow!("spawning is disabled in this project");
+        assert!(refusal("spawn_agent", &e).contains("You may not spawn agents here"));
+    }
 }

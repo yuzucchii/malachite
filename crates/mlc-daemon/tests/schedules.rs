@@ -145,7 +145,18 @@ async fn deleted_targets_fall_back_to_the_system_channel() {
     env.clock.set(at(10, 1));
     let m = system_message(&mut events, "echo orphan").await;
     assert!(m.text().contains("Its channel no longer exists"), "{}", m.text());
+    assert!(m.text().contains("is paused"), "{}", m.text());
     assert_ne!(m.category, cat.id);
+    // Nobody reads it any more: the schedule pauses itself instead of posting every minute.
+    let end = tokio::time::Instant::now() + WAIT;
+    loop {
+        let list = c.schedule_list().await.unwrap();
+        if list.iter().any(|s| s.label == "orphan" && !s.enabled) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < end, "the orphaned schedule was never paused: {list:#?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     drop(c);
     d.shutdown().await;
     env.shutdown_subzero().await;

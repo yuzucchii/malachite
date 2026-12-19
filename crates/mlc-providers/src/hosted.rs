@@ -100,6 +100,7 @@ pub fn backend(auth: &AuthManager, entry: &'static ProviderEntry) -> Option<Back
     match direct.api {
         ApiStyle::OpenAiChat => Some(Backend::Chat(std::sync::Arc::new(HostedChat::new(entry, auth.clone())))),
         ApiStyle::AnthropicMessages => crate::anthropic::backend(auth, entry),
+        ApiStyle::GeminiGenerateContent => crate::gemini::backend(auth, entry),
     }
 }
 
@@ -240,8 +241,8 @@ fn apply_reasoning(body: &mut Value, dialect: ReasoningDialect, caps: &Reasoning
                 body["thinking_budget"] = json!(budget);
             }
         }
-        // OpenRouter's object and the Messages API's thinking fields belong to their own backends.
-        ReasoningDialect::None | ReasoningDialect::OpenRouter | ReasoningDialect::AnthropicThinking => {}
+        // OpenRouter's object, the Messages API's and Gemini's thinking fields belong to their own backends.
+        ReasoningDialect::None | ReasoningDialect::OpenRouter | ReasoningDialect::AnthropicThinking | ReasoningDialect::GeminiThinking => {}
     }
 }
 

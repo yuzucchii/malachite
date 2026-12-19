@@ -120,7 +120,12 @@ fn needed_by_claude(p: &Path, home: Option<&Path>) -> bool {
     let Some(h) = home else { return false };
     let Ok(rel) = p.strip_prefix(h) else { return false };
     let s = rel.to_string_lossy();
-    s.starts_with(".claude") || s.starts_with("Library/Keychains") || s.starts_with(".config/claude")
+    // `.z*` startup files: the Bash tool's shell snapshot sources them (the daemon's PATH is launchd's bare one, so
+    // without them `node`, `bun`, … are not found). Agents' own commands to read them are refused by the policy.
+    s.starts_with(".claude")
+        || s.starts_with("Library/Keychains")
+        || s.starts_with(".config/claude")
+        || matches!(&*s, ".zshrc" | ".zshenv" | ".zprofile" | ".zlogin")
 }
 
 /// The Seatbelt profile for a `claude` process.
@@ -292,6 +297,7 @@ mod tests {
                 PathBuf::from("/Users/u/.ssh"),
                 PathBuf::from("/Users/u/.claude.json"),
                 PathBuf::from("/Users/u/Library/Keychains"),
+                PathBuf::from("/Users/u/.zshrc"),
                 PathBuf::from("/data/auth"),
             ],
             deny_sockets: vec![PathBuf::from("/data/mlcd.sock")],
@@ -305,6 +311,7 @@ mod tests {
         assert!(p.contains("(subpath \"/Users/u/.ssh\")"));
         assert!(p.contains("(subpath \"/data/auth\")"));
         assert!(!p.contains("Keychains"));
+        assert!(!p.contains(".zshrc"), "the Bash tool's shell snapshot reads it");
         assert!(!p.contains("(subpath \"/Users/u/.claude.json\")"));
         assert!(p.contains("(subpath \"/Users/u/.claude/ide\")"));
         assert!(p.contains("(deny network-outbound (remote unix-socket (path-literal \"/data/mlcd.sock\")))"));

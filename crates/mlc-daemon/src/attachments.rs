@@ -118,6 +118,16 @@ pub(crate) fn load(dir: &Path, id: &AttachmentId) -> RpcResult<Attachment> {
     Ok(a)
 }
 
+/// The bytes of a stored attachment, after the same check as [`load`] (the file is still the one the id names).
+pub(crate) fn read(dir: &Path, id: &AttachmentId) -> RpcResult<(Attachment, Vec<u8>)> {
+    let a = load(dir, id)?;
+    let data = std::fs::read(file_path(dir, id)).map_err(|e| io_err("read attachment", e))?;
+    if data.len() as u64 != a.size {
+        return Err(RpcError::not_found(format!("attachment {} changed while it was read", &id.as_str()[..12])));
+    }
+    Ok((a, data))
+}
+
 /// Store `source` under `dir` (size-checked against `max`) and describe it.
 pub(crate) fn add(dir: &Path, source: AttachmentSource, max: u64) -> RpcResult<Attachment> { add_as(dir, source, max, None) }
 

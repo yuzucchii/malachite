@@ -191,6 +191,14 @@ Provider data: `auth/` holds tokens and API keys (`<provider>.json` is key slot 
   row's `anthropic-version`, streaming SSE, text, thinking (signatures kept and replayed within a tool loop from an
   in-memory store; nothing persisted) and `tool_use` blocks, `output_config.effort`, per-model thinking spelling, `speed:
   "fast"`, cache breakpoints, no `temperature`/`top_p`/`top_k`. The header of the file lists the API rules it follows.
+* `GeminiChat` (`gemini.rs`): Google's native `streamGenerateContent?alt=sse` for the rows of style
+  `gemini_generate_content` (`google-ai-studio`, and `google-vertex` in Vertex AI Express mode), key in
+  `x-goog-api-key`. `systemInstruction`, `contents` (user/model), tools as `functionDeclarations` with
+  `parametersJsonSchema`, `functionCall`/`functionResponse`, `thoughtSignature`s kept in memory per session and sent
+  back on the same part (Google's placeholder when one is lost), `thinkingLevel` (Gemini 3+) or `thinkingBudget` (2.5)
+  with `includeThoughts`. Image models get no tools and `responseModalities` text+image; `inlineData` answers become
+  `ChatEvent::Media` through `media_out.rs`. `models()`: AI Studio's `GET /models`, Vertex's curated
+  `VERTEX_EXPRESS_MODELS` (Vertex refuses a key for its list; any id may still be used). docs/specs/providers.md §3.
 * `catalog.rs`: `Catalog` parses `data/openrouter-models.json` (477 models, `script/gen-catalog.py`); `current()` /
   `set_current()` is the catalog in use (the embedded snapshot until a validated cache or refresh replaces it);
   `load_cache`, `refresh` (anonymous `GET /api/v1/models`, validated, written atomically) and `Matcher` (maps a
@@ -279,8 +287,22 @@ key-carrying request follows a redirect.
   -> ExecOutput { exit_code, stdout, stderr, timed_out, truncated }` runs
   `/usr/bin/sandbox-exec -p <SBPL>` `/bin/bash -lc …`. The SBPL profile allows reads everywhere except
   `~/.ssh ~/.aws ~/.gnupg ~/Library/Keychains`, and writes only to `workdir`, `$TMPDIR`, `/dev/null`, and
-  cache dirs (`~/.cargo/registry`, `~/.npm`, …). It runs in its own process group and kills the group
-  on timeout. Output keeps the tail up to `max_output`.
+  the sandbox's private state (`<data dir>/sandbox/cache/<tool>`, where `tool_env` points cargo, npm, pip, …;
+  `sandbox/tmp/<hash>` is the command's `$TMPDIR`). It runs in its own process group and kills the group
+  on timeout, and also 300 ms after the shell exits if a background job still holds the output pipes (a dev
+  server whose output goes to a file outlives the command until the task ends). Output keeps the tail up to
+  `max_output`. LaunchServices (`launchservicesd`, `lsd`) is denied, so nothing can launch an app outside the sandbox.
+* **Browsers** (`browsers.rs`, DECISIONS 226-229): only Playwright's `chrome-headless-shell` starts inside the
+  profile, and only with `--no-sandbox` (Chromium's own Seatbelt cannot nest). Browser apps (Chrome, Chrome for
+  Testing, Brave, Edge, Playwright's WebKit) abort at start because LaunchServices is denied. Before every sandboxed
+  command the daemon links the owner's complete headless shells and ffmpeg from `~/Library/Caches/ms-playwright` into
+  the private registry `sandbox/cache/ms-playwright` (`PLAYWRIGHT_BROWSERS_PATH`). The links are symlinks: Seatbelt
+  checks writes on the resolved path, so the owner's copies stay read-only. An install (`npx playwright install
+  chromium-headless-shell`) goes into the private registry. The daemon also writes the launcher
+  `sandbox/browsers/chrome-headless-shell` (read-only inside the sandbox). It runs the newest shell as
+  `--no-sandbox --use-angle=metal --enable-unsafe-swiftshader <caller's flags>`, or says how to install one. The
+  launcher is on `PATH` and is `CHROME_PATH` and `PUPPETEER_EXECUTABLE_PATH`, and the policy treats it as a dev tool.
+  Agents run the dev server and the capture in one command.
 * **macOS TCC:** agents work in `paths::workdir` under Application Support, which TCC does
   not protect, and the sandboxed child is the daemon's child. Only the daemon touches the
   user's project root (import/export), so you get at most one prompt per signed daemon

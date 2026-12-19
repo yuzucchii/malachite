@@ -101,6 +101,8 @@ fn is_dev_tool(name: &str) -> bool {
             | "ditto" | "split" | "csplit" | "sponge" | "dos2unix" | "unix2dos" | "git" | "jj" | "hg"
             | "tsc-watch" | "nodemon" | "concurrently" | "flutter" | "dart" | "typst" | "latexmk" | "hugo" | "shfmt" | "stylua" | "taplo" | "dprint" | "markdownlint" | "cargo-insta"
             | "wasmtime" | "wasmer" | "emcc" | "llvm-objdump" | "llvm-ar"
+            // The sandbox's headless Chromium (`browsers.rs`): no more than `node` running Playwright.
+            | "chrome-headless-shell"
     )
 }
 

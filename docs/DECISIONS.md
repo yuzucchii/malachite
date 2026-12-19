@@ -1182,3 +1182,143 @@ first design. Numbers 200 and up are reserved for the providers work.
      are saved in that widget's state (`"view"`, absent = list). Only the Agents widget has the switch; the sidebar tree,
      forum, processes, explorer and the other widgets were not cheap to adapt and keep their layout. Grid and Cards wrap
      in a scroll container and are not virtualised (the list still is).
+
+### Agents getting work done (taken without the owner, 2026-12-19)
+
+230. **Compaction has a fixed ceiling and trims tool outputs inside a running tool loop.** The threshold was only a share
+     of the window: kitsune (DeepSeek v4.1 flash, 1M window, 70 %) averaged 140 to 190k prompt tokens per step, 17 minutes
+     per turn and never compacted. Now the limit is min(share of the window, 128k). At the limit, every tool output but
+     the most recent few (2 × `keep_recent_turns`, 4 to 16) becomes the usual one-line stub, also in the exchange that is
+     running; only if the prompt is then still above 75 % of the limit does the model write a summary. Trimming happens
+     only at the limit, so the provider's prompt cache is invalidated once per trim and not on every step. The end-of-turn
+     masking is unchanged (it still never touches the running exchange). The ceiling is a constant, not a setting.
+231. **A schedule whose channel or agent is gone pauses itself.** Its run is posted once to the system channel with a
+     note saying how to resume or remove it. Before, schedule #28 (`* * * * *`, made by a Chordinator whose channel was
+     later deleted) posted to #schedules every minute for six hours. The owner's paused #28 is left paused, not deleted.
+232. **Agents (the Chordinator's `schedule_add`) cannot schedule more often than every 5 minutes**, measured over the
+     next week and a day of the pattern (so `*/2 9 * * *` counts as every 2 minutes). The tool says a schedule is for a
+     recurring job and never for running something once. The owner's own schedules (CLI, composer) are not limited.
+233. **`~/.zshrc`, `~/.zshenv`, `~/.zprofile` and `~/.zlogin` are credential locations.** The owner exports API keys
+     there, and agents were seen grepping them out (akuma for 20 minutes, kitsune reading `GEMINI_API_KEY`). Agents
+     can no longer read or write them, even with approval (writing `~/.zshrc` was an Ask in FullAuto before). The bash
+     startup files stay readable because the harness runs `bash -lc`; the login PATH is computed outside the sandbox.
+     Claude Code agents' Seatbelt still lets the `claude` process read the zsh files, because its Bash tool sources them
+     for its shell snapshot and the daemon's PATH is launchd's bare one. Their commands that name those files are
+     refused by the policy like any other agent's.
+234. **Tool refusals say what to do.** `spawn_agent` with an unknown provider or model now hints "pick a provider:model
+     from the list" instead of "You may not spawn agents here" (the Chordinator took that hint and gave up). The
+     `submit_plan` schema states the 300-character limit for the goal and the steps, and the refusal gives the length sent.
+235. **A skill folder of a git repository is fetched alone.** With `subdir`, the daemon's clone is a sparse partial clone
+     (`--filter=blob:none --no-checkout`, `sparse-checkout set --cone`, then a checkout with network): the
+     nb3-live2d-studio skill is 896 KiB, while its repository (artwork, docs) was refused as past the 50 MiB cap. A
+     GitHub page URL (`…/blob/<rev>/<dir>/SKILL.md`, `…/tree/<rev>/<dir>`) is read as repository, revision and folder;
+     before, it was cloned as a repository and "not found". The cap and the hardened flags are unchanged.
+236. **Every agent is told how to work, not only Moderate's.** The owner asked for the sharpest agents a model allows
+     ("even a 9 billion parameter model"). The rules come from reading every turn of the owner's projects: of sixteen
+     long worker turns four ended with a report, six at the step cap with nothing said, six cancelled by the owner;
+     agents kept to their own plan after the owner named an action ("spawn seedling again", "the endpoint is
+     aiplatform"), narrated in Chinese, sleep-polled settings the owner controls, grepped `~/.zshrc` for keys, read the
+     harness's logs and database, claimed what no check showed, drew images as ASCII art, committed a downloaded
+     repository (28,516 files) and posted one report three times. Every prompt now starts with the working method of
+     `prompts/method.md`: the owner's newest message first (its action first; "stop" ends the turn), understand the
+     goal, look first, plan and small checked steps, debug from evidence, fetch what is missing (only what needs the
+     owner is a blocker), claim only what a check in this turn showed, report and stop (ask "could I report now?" every
+     ten steps or so); habits for each failure above (downloads go to the sandbox's `$TMPDIR`); one report of about six
+     lines in the owner's language. This reverses "Basic gives no process": a capable model loses nothing by being told
+     to verify, and DeepSeek v4.1 flash runs as Basic. Claude Code agents get a short variant. Moderate's nine rules
+     cover only what the guard enforces or the harness needs. Budgets before the tool list: Basic 2,300 tokens,
+     Moderate 2,600 (they were about 1,200; the prefix is cached). **The harness also makes the last step the report**:
+     the tool results four steps before the cap say so, the ones before the last step say its tool calls will not run,
+     and they do not; its words end the turn. The Chordinator gets "How you think" (the owner's newest message first,
+     goals, live facts, done means reported with evidence, a failed task is handed over again with what was learned),
+     quotes the owner's requirements in a task and checks it against the newest message, never spawns with a
+     placeholder task or a guessed model, never tells an agent to find keys. The compaction summary keeps the owner's
+     requirements in their own words, what was verified and what failed. A refused spawn lists the models closest to
+     the one asked for (same vendor, shared name parts), not the first of the alphabet.
+237. **UI tests keep GPUI's debug selectors.** Turning debug assertions off for every dependency (the dev profile, to
+     make frames cheaper) also removed gpui's debug selectors, which exist only with them, and about sixty UI tests
+     that find an element by selector failed whatever the code did. `cargo test` now builds gpui with debug assertions
+     (`[profile.test.package.gpui]`); `gpui-macros` keeps them in every profile, because a proc macro does not follow
+     the test profile and the two must agree (compile time only). The app's dev builds stay as fast. Two UI tests that
+     failed only when run beside others now hold no process-wide state: the review panel's card height is per thread,
+     and the perf tests that read the global render counters run one at a time.
+
+### Browsers in the sandbox (taken without the owner, 2026-12-19)
+
+226. **Agents get Playwright's headless shell, not a browser app.** Under the command profile, Chrome for Testing and
+     Brave abort at start (SIGABRT in HIServices `_RegisterApplication`): they check in with LaunchServices, and the
+     profile denies `com.apple.coreservices.launchservicesd`. Allowing that one service makes them start. Playwright's
+     WebKit aborts the same way. LaunchServices stays denied, because through it a command could launch any app outside
+     the sandbox. So WebKit is not available to agents. `chrome-headless-shell` does not register with LaunchServices
+     and starts. It needs `--no-sandbox`: without it, Chromium's own Seatbelt fails inside ours ("sandbox initialization
+     failed"), the GPU process dies and the browser exits. Our profile still confines it. WebGL works on the GPU
+     (`--use-angle=metal`, "ANGLE Metal Renderer: Apple M5") or on SwiftShader.
+227. **A private Playwright registry, seeded by symlinks, not APFS clones.** `PLAYWRIGHT_BROWSERS_PATH` is
+     `<data dir>/sandbox/cache/ms-playwright`. Before, `npx playwright install` locked the owner's read-only
+     `~/Library/Caches/ms-playwright` and retried for 10 minutes before failing: that was kitsune's "long download".
+     Now an install goes into the private registry (the headless shell and ffmpeg took 7 s here). Before each command
+     the daemon links each complete `chromium_headless_shell-<rev>` and `ffmpeg-<rev>` of the owner into it, and
+     removes a link whose browser is gone. The full `chromium-<rev>` is not linked: it cannot start. Symlinks rather
+     than clones, because a clone turns into a real 200 to 400 MB copy as soon as the owner's Playwright deletes that
+     revision. Pruning a link is an unlink, never a recursive delete by the daemon in agent-writable space. Safety is
+     the same either way: Seatbelt checks writes on the resolved path, so the owner's browsers stay read-only (tested).
+     Puppeteer gets a private cache and skips its download, since the Chrome it fetches cannot start.
+228. **One launcher for the shell, `CHROME_PATH` and Puppeteer.** The daemon writes `sandbox/browsers/chrome-headless-shell`
+     (read-only inside the sandbox). It runs the newest headless shell of the private registry as
+     `--no-sandbox --use-angle=metal --enable-unsafe-swiftshader <caller's flags>`. Chromium takes the last value of a
+     repeated switch, so a script that asks for SwiftShader still gets it. With no shell yet, the launcher looks again
+     when it runs, so an install in the same command works; otherwise it prints the install command and exits 127.
+     The launcher's dir goes first on `PATH`, and the policy classes `chrome-headless-shell` as a dev tool (like `node`
+     running Playwright). `"$CHROME_PATH" …` typed in the shell is still a strict ask (dynamic command name), so the
+     prompt names the plain command. The pattern taught is server and capture in one command
+     (`npx vite preview & sleep 2; chrome-headless-shell --screenshot=…`). A background job whose output is not
+     redirected is reaped with the command; one whose output goes to a file lives on until the task ends.
+229. **Text-only models are told they cannot see an image.** `read_file` of a PNG/JPEG/GIF/WebP used to answer
+     "(binary file, N bytes)". It now names the format and the PNG size, says that it cannot be seen, and points at
+     `delegate` (claude reads images; kitsune already used it that way), a pixel check by script, or `send_media` and
+     the owner. No vision helper was built. The browser line goes into the native agents' workspace note only: a
+     Claude Code agent's Bash runs under its own profile without these variables (open: it cannot run a browser app
+     either).
+
+### Google provider (taken without the owner, 2026-12-19)
+
+221. **Google is called through its own API, not an OpenAI-compatible one.** New `ApiStyle::GeminiGenerateContent` and
+     `ReasoningDialect::GeminiThinking` (additive) and one backend, `mlc_providers::gemini::GeminiChat`, for
+     `google-vertex` (Vertex AI Express: `aiplatform.googleapis.com/v1/publishers/google`) and `google-ai-studio`
+     (switched from its OpenAI-compatible endpoint to `generativelanguage.googleapis.com/v1beta`). Only the native API
+     returns images, thought signatures and `includeThoughts`; the compat layer drops or garbles them, and agents had
+     to run scripts to reach Nano Banana. The OpenRouter route (`google/gemini-*-image`) stays, but it is blocked for
+     this owner, so the tool description and prompts now name `google-vertex:gemini-3.1-flash-image`. AI Studio was
+     not checked live: the owner's project has its API switched off.
+222. **A Google key goes to the provider its shape names.** `AQ.` is a Vertex AI Express key, anything else (`AIza…`)
+     an AI Studio key (`mlc_protocol::keys::key_fits`). Both rows read `GEMINI_API_KEY` and `GOOGLE_API_KEY` and both
+     are in `AUTO_SHELL_KEYS`, so the owner's `export GEMINI_API_KEY=AQ.…` in `~/.zshrc` shows up and works on
+     `google-vertex` with no click, and never appears on AI Studio, where every call would have failed. `SetKey` of
+     the wrong shape is refused with the right provider's name, and mlcd moves a stored key that is on the wrong row
+     at start (`rehome_misplaced_keys`; no duplicate, the active key there is kept). Not done: a per-key "this is a
+     Vertex key" override, since no other key shape is known.
+223. **Vertex AI Express has a curated model list, and any id may still be used.** Vertex refuses an API key on its
+     model list (401 "API keys are not supported by this API"), and Google's own table of Express models did not match
+     what the key reaches: `gemini-2.5-flash`, `gemini-3-flash` and every `-preview` id answered 404, while
+     `gemini-3.5-flash`, `gemini-3.8-flash`, `gemini-3.1-flash-image` and `gemini-2.5-flash-image` answered. The list
+     is those four (`VERTEX_EXPRESS_MODELS`). `spawn_agent` and agents accept another id on a provider without a model
+     list, and Google's 404 is turned into "model X is not available to this key" plus the list. The key test is a
+     free `countTokens` of the first listed model; a bad key comes back as 400 `API_KEY_INVALID`. Vertex's quota
+     returned 429 "Resource exhausted" on a second call within two seconds twice in a row; that is retried like any
+     rate limit (DECISIONS 216).
+224. **A media child's answer is its report, and its files go into the parent's working copy.** An image model has no
+     tools (Gemini image models get none, nor a thinking config), so it can never call `finish_task` and nothing was
+     relayed. Now, for a spawned child whose model makes images, audio or video and has no tools (or, unlisted, whose
+     id says `-image`, `nano-banana`, `imagen`, `gpt-image`, `dall-e`), every answer that finishes or fails is relayed:
+     the daemon writes its attachments to `generated/<child>/<name>` in the parent's working copy (new files only,
+     `-2`, `-3`; plain folders inside the working copy only; `O_NOFOLLOW`; nothing for a read-only parent), posts the
+     child's words, the relative paths, types and sizes, attaches the files, and wakes the parent. The parent then
+     works with real files (npm, a page, a commit); only names and paths ever reach a model, never bytes. The files
+     are left uncommitted in the parent's copy, like anything else it has not committed yet. Thought signatures are
+     kept per session in memory (bounded) and Google's placeholder is sent for a Gemini 3 step whose signature was
+     lost, so a conversation survives a restart.
+225. **Images are not sent TO a model yet.** `mlc_llm::Content` has no image part, and adding one changes code that
+     matches it exhaustively (`mlc-agent::compaction`, owned by another workstream). So an image model only draws from
+     the words of its task: "make this photo brighter" or "use this logo" cannot work yet. When `Content::Image`
+     exists, `GeminiChat` sends it as `inlineData`. Not done either: full Vertex AI (project, region, OAuth or a
+     service account), video output, and the Live API.

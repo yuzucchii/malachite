@@ -54,6 +54,21 @@ pub struct CloneRequest<'a> {
     pub allowed_root: &'a Path,
     /// The git binary (`/usr/bin/git` by default).
     pub git: Option<&'a str>,
+    /// Only this directory of the repository (and the files at its top), fetched as a sparse partial clone: a skill in
+    /// a large repository (artwork, docs) is a few hundred KiB instead of a clone past the size cap.
+    pub sparse: Option<&'a str>,
+}
+
+/// A directory of a repository for a sparse checkout: relative, `/`-separated, no `.`/`..` parts, no leading `-`,
+/// letters, digits, `._-` and spaces only.
+pub fn validate_sparse_dir(dir: &str) -> Result<String, String> {
+    let d = dir.trim().trim_matches('/');
+    let ok = !d.is_empty()
+        && d.len() <= 256
+        && !d.starts_with('-')
+        && d.split('/').all(|p| !p.is_empty() && p != "." && p != ".." && !p.starts_with('-'))
+        && d.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b' '));
+    if ok { Ok(d.to_string()) } else { Err(format!("`{dir}` is not a directory of the repository")) }
 }
 
 /// One git invocation.
@@ -148,11 +163,18 @@ pub fn plan_git_clone(req: &CloneRequest<'_>) -> Result<GitClonePlan, String> {
     let env = clone_env(&st);
     let dest_s = dest.to_string_lossy().into_owned();
     let commit = rev.as_deref().filter(|r| is_commit_rev(r));
+    let sparse = req.sparse.map(validate_sparse_dir).transpose()?;
+    // A sparse clone fetches commits and trees only; the checkout then fetches the blobs of the one directory.
+    let partial = || if sparse.is_some() { vec!["--filter=blob:none".to_string()] } else { vec![] };
 
     let mut steps = Vec::new();
     let mut clone = vec![git.clone()];
     clone.extend(base_flags());
     clone.extend(["clone", "--depth", "1", "--no-tags", "--single-branch", "--no-recurse-submodules"].map(String::from));
+    if sparse.is_some() {
+        clone.extend(partial());
+        clone.push("--no-checkout".into());
+    }
     if let (Some(r), None) = (&rev, commit) {
         clone.push("--branch".into());
         clone.push(r.clone());
@@ -163,12 +185,26 @@ pub fn plan_git_clone(req: &CloneRequest<'_>) -> Result<GitClonePlan, String> {
     if let Some(c) = commit {
         let mut fetch = vec![git.clone()];
         fetch.extend(base_flags());
-        fetch.extend(["fetch", "--depth", "1", "--no-tags", "--no-recurse-submodules", "--", "origin", c].map(String::from));
+        fetch.extend(["fetch", "--depth", "1", "--no-tags", "--no-recurse-submodules"].map(String::from));
+        fetch.extend(partial());
+        fetch.extend(["--", "origin", c].map(String::from));
         steps.push(GitStep { argv: fetch, cwd: dest.clone(), network: true, env: env.clone() });
+    }
+    if let Some(dir) = &sparse {
+        let mut set = vec![git.clone()];
+        set.extend(base_flags());
+        set.extend(["sparse-checkout", "set", "--cone", "--", dir].map(String::from));
+        steps.push(GitStep { argv: set, cwd: dest.clone(), network: false, env: env.clone() });
+    }
+    if commit.is_some() || sparse.is_some() {
         let mut co = vec![git.clone()];
         co.extend(base_flags());
-        co.extend(["checkout", "--quiet", "--detach", "FETCH_HEAD"].map(String::from));
-        steps.push(GitStep { argv: co, cwd: dest.clone(), network: false, env: env.clone() });
+        co.extend(["checkout", "--quiet"].map(String::from));
+        if commit.is_some() {
+            co.extend(["--detach", "FETCH_HEAD"].map(String::from));
+        }
+        // A partial clone fetches the checked-out blobs now.
+        steps.push(GitStep { argv: co, cwd: dest.clone(), network: sparse.is_some(), env: env.clone() });
     }
     let mut rp = vec![git];
     rp.extend(base_flags());
@@ -312,7 +348,7 @@ mod tests {
         Fx { _d: d, skills, staging, work }
     }
     fn plan(f: &Fx, url: &str, rev: Option<&str>) -> Result<GitClonePlan, String> {
-        plan_git_clone(&CloneRequest { url, rev, staging: &f.staging, allowed_root: &f.skills, git: None })
+        plan_git_clone(&CloneRequest { url, rev, staging: &f.staging, allowed_root: &f.skills, git: None, sparse: None })
     }
 
     #[test]
@@ -371,6 +407,33 @@ mod tests {
     }
 
     #[test]
+    fn a_subdirectory_is_a_sparse_partial_clone() {
+        let f = fx();
+        let sp = |rev: Option<&str>, dir: &str| {
+            plan_git_clone(&CloneRequest { url: "https://github.com/acme/big", rev, staging: &f.staging, allowed_root: &f.skills, git: None, sparse: Some(dir) })
+        };
+        let p = sp(None, "/.agents/skills/x/").unwrap();
+        let verbs: Vec<&str> = p.steps.iter().map(|s| s.argv.iter().find(|a| ["clone", "fetch", "sparse-checkout", "checkout", "rev-parse"].contains(&a.as_str())).unwrap().as_str()).collect();
+        assert_eq!(verbs, ["clone", "sparse-checkout", "checkout", "rev-parse"]);
+        let clone = &p.steps[0].argv;
+        let dd = clone.iter().position(|a| a == "--").unwrap();
+        for flag in ["--filter=blob:none", "--no-checkout", "--depth"] {
+            assert!(clone.iter().position(|a| a == flag).is_some_and(|i| i < dd), "{flag} before `--`");
+        }
+        assert!(p.steps[1].argv.ends_with(&["--cone", "--", ".agents/skills/x"].map(String::from)));
+        assert!(!p.steps[1].network && p.steps[2].network && !p.steps[3].network, "the checkout fetches the blobs");
+        // A commit: fetched partially too, then checked out detached, with network.
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let p = sp(Some(sha), "skills/x").unwrap();
+        assert_eq!(p.steps.len(), 5);
+        assert!(p.steps[1].argv.contains(&"--filter=blob:none".to_string()));
+        assert!(p.steps[3].argv.ends_with(&["--detach".to_string(), "FETCH_HEAD".to_string()]) && p.steps[3].network);
+        for bad in ["", "/", "../x", "a/../b", "-x", "a/-b", "a;b", "$(id)", "a\nb", "./x", "é"] {
+            assert!(sp(None, bad).is_err(), "sparse dir {bad:?} must be refused");
+        }
+    }
+
+    #[test]
     fn urls_the_rules_refuse() {
         let f = fx();
         for bad in [
@@ -405,7 +468,7 @@ mod tests {
     fn staging_must_be_inside_the_skills_dir() {
         let f = fx();
         let url = "https://github.com/a/b";
-        let req = |staging: &Path, root: &Path| plan_git_clone(&CloneRequest { url, rev: None, staging, allowed_root: root, git: None });
+        let req = |staging: &Path, root: &Path| plan_git_clone(&CloneRequest { url, rev: None, staging, allowed_root: root, git: None, sparse: None });
         assert!(req(&f.work, &f.skills).is_err(), "outside the skills dir");
         assert!(req(&f.skills, &f.skills).is_err(), "the root itself");
         assert!(req(Path::new("/"), &f.skills).is_err());

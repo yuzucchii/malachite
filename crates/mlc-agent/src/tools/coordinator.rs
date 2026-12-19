@@ -40,7 +40,7 @@ pub(crate) fn defs() -> Vec<ToolDef> {
                 "memory": {"type": "array", "items": {"type": "string"}, "maxItems": 16, "description": "Ids (mem_…) of relevant memory records; empty if none applies."}
             }), &["agent", "task", "memory"])),
         def("schedule_add",
-            "Schedule a bash command (5-field cron, local time). Its output is posted to the target: a #channel, an @agent's inbox, or the system channel when omitted. Duplicates of an existing schedule are refused.",
+            "Schedule a RECURRING bash command (5-field cron, local time, at most every 5 minutes). Its output is posted to the target: a #channel, an @agent's inbox, or the system channel when omitted. It keeps running until removed, so never use it to run something once or to look at something now: hand that to an agent with assign_task. Duplicates of an existing schedule are refused.",
             obj(json!({
                 "cron": {"type": "string", "description": "5 fields: minute hour day-of-month month day-of-week, e.g. \"*/15 * * * *\"."},
                 "command": {"type": "string", "description": "The bash command line."},

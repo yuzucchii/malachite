@@ -173,21 +173,29 @@
     "aliases": ["gemini", "google-ai", "aistudio", "google-gemini"],
     "vendor_ids": ["google"],
     "direct": {
-      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
-      "api": "open_ai_chat",
-      "auth": {"type": "bearer"},
+      "base_url": "https://generativelanguage.googleapis.com/v1beta",
+      "api": "gemini_generate_content",
+      "auth": {"type": "header", "name": "x-goog-api-key"},
       "models_path": "/models",
-      "dialect": "open_ai_effort",
-      "docs_url": "https://aistudio.google.com/docs/openai",
-      "notes": "Gemini's OpenAI-compatible layer. reasoning_effort accepts minimal|low|medium|high; 'none' only on 2.5 models; xhigh only on a few newer models; Gemini 3 and 4 cannot turn reasoning off, and 'minimal' is rejected (400) by most Gemini 4 models. GOOGLE_API_KEY is listed second: it is what Google's SDKs also read, not in the page above. Anonymous GET /models answered 404 (no key), the docs say GET with a bearer key lists models."
+      "dialect": "gemini_thinking",
+      "docs_url": "https://ai.google.dev/api/generate-content",
+      "notes": "Gemini's native API (DECISIONS 221; it replaced the OpenAI-compatible layer at /v1beta/openai, which loses images and thought signatures): POST /models/<model>:streamGenerateContent?alt=sse with the key in x-goog-api-key, GET /models?pageSize=1000 lists models (supportedGenerationMethods). Keys of this provider start with AIza; a key in GEMINI_API_KEY or GOOGLE_API_KEY that starts with AQ. is a Vertex AI Express key and is shown under google-vertex instead (DECISIONS 222). GOOGLE_API_KEY is listed second: it is what Google's SDKs also read. Not checked live with a key of this kind (the owner's project has this API disabled)."
     }
   },
   "google-vertex": {
     "kind": "chat",
-    "key_env": [],
-    "aliases": ["vertex", "vertex-ai", "google-cloud"],
+    "key_url": "https://console.cloud.google.com/agent-platform/api-keys",
+    "key_env": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+    "aliases": ["vertex", "vertex-ai", "google-cloud", "vertex-express"],
     "vendor_ids": ["google"],
-    "notes": "No direct row: Vertex AI authenticates with an OAuth access token (gcloud / service account), not an API key, and the URL needs a project id and region (https://aiplatform.googleapis.com/v1/projects/<project>/locations/<region>/endpoints/openapi). Reached through OpenRouter only. Docs: https://docs.cloud.google.com/vertex-ai/generative-ai/docs/start/openai"
+    "direct": {
+      "base_url": "https://aiplatform.googleapis.com/v1/publishers/google",
+      "api": "gemini_generate_content",
+      "auth": {"type": "header", "name": "x-goog-api-key"},
+      "dialect": "gemini_thinking",
+      "docs_url": "https://docs.cloud.google.com/vertex-ai/generative-ai/docs/start/express-mode/overview",
+      "notes": "Vertex AI Express mode: an API key (it starts with AQ.) in x-goog-api-key, no project id or region in the URL: POST /models/<model>:streamGenerateContent?alt=sse under this base. Checked live 2026-12-19: generateContent and countTokens work with the key; listing publisher models answers 401 (API keys are not supported by ModelGardenService), so the model list is a curated one in mlc-providers/src/gemini.rs and any other id can still be typed. Ids that answered: gemini-3.8-flash, gemini-3.5-flash (text), gemini-3.1-flash-image, gemini-2.5-flash-image (images); gemini-2.5-flash, gemini-3-flash, gemini-3.1-pro and the *-image-preview ids answered 404 for that key; gemini-3-pro-image answered 429. Full Vertex AI (OAuth, project and region) is still not supported: reach those models through OpenRouter. The key variables are shared with google-ai-studio; the key's shape decides where it is shown (DECISIONS 222)."
+    }
   },
   "groq": {
     "kind": "chat",

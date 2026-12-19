@@ -16,9 +16,9 @@ pub(crate) fn defs() -> Vec<ToolDef> {
         def("submit_plan",
             "Give the owner a short plan. With skill=name it completes that skill's load. Returns HELD when the owner must decide: end your turn.",
             obj(json!({
-                "goal": {"type": "string"},
+                "goal": {"type": "string", "maxLength": 300, "description": "One sentence, at most 300 characters; details go in the steps."},
                 "steps": {"type": "array", "maxItems": 12, "items": {"type": "object", "properties": {
-                    "what": {"type": "string"},
+                    "what": {"type": "string", "maxLength": 300},
                     "tools": {"type": "array", "items": {"type": "string"}, "maxItems": 8},
                     "files": {"type": "array", "items": {"type": "string"}, "maxItems": 8}
                 }, "required": ["what"]}},

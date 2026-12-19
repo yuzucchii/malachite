@@ -119,7 +119,7 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
             "List a directory of your workspace (non-recursive). Directories end with '/'. Use repo_map for a project overview.",
             obj(json!({ "path": {"type": "string", "description": "Directory relative to the workspace root. Default '.'."} }), &[])),
         def("bash",
-            "Run a shell command (bash -lc) in your workspace, sandboxed and checked by policy. Risky commands may wait for human approval; hard-locked commands (rm, sudo, kill, …) are always refused. Returns stdout, stderr and the exit code.",
+            "Run a shell command (bash -lc) in your workspace, sandboxed and checked by policy. Risky commands may wait for human approval; hard-locked commands (rm, sudo, kill, …) are always refused. Returns stdout, stderr and the exit code; long output is cut, so filter it (`| tail -n 40`, `grep`). A background process whose output is not redirected to a file stops when the command ends: start a dev server and use it in the same command.",
             obj(json!({
                 "command": {"type": "string", "description": "The command line."},
                 "cwd": {"type": "string", "description": "Working directory relative to the workspace root. Default '.'."},
@@ -585,6 +585,33 @@ async fn authorize_write(
 
 // ──────────────────────────────── file tools ────────────────────────────────
 
+/// `read_file` of a file that is not text. An image says so, and how to get it looked at: the tool answers text only,
+/// and text-only models were seen "reading" their screenshots and guessing. `delegate` runs a CLI (claude) whose own
+/// file reader shows it images.
+fn binary_answer(bytes: &[u8], path: &str, delegates: &[String]) -> String {
+    let kind = match bytes {
+        [0x89, b'P', b'N', b'G', ..] => "PNG",
+        [0xFF, 0xD8, 0xFF, ..] => "JPEG",
+        [b'G', b'I', b'F', b'8', ..] => "GIF",
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "WebP",
+        _ => return format!("(binary file, {} bytes)", bytes.len()),
+    };
+    let size = match bytes.get(12..24) {
+        Some([b'I', b'H', b'D', b'R', w @ .., h0, h1, h2, h3]) if kind == "PNG" => {
+            format!(", {}x{}", u32::from_be_bytes([w[0], w[1], w[2], w[3]]), u32::from_be_bytes([*h0, *h1, *h2, *h3]))
+        }
+        _ => String::new(),
+    };
+    let look = match delegates.first() {
+        Some(cli) => format!("if you have the `delegate` tool, have {cli} describe it (give the path `{path}` and what to check); else "),
+        None => String::new(),
+    };
+    format!(
+        "({kind} image{size}, {} bytes. read_file returns text only, so you cannot see this image. To learn what it shows: {look}check pixels with a script, or `send_media` it and ask the owner.)",
+        bytes.len()
+    )
+}
+
 async fn read_file(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
     let path = s_arg(input, "path")?;
     let r = resolve_path(&ctx.workdir, path)?;
@@ -592,7 +619,7 @@ async fn read_file(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult
     let bytes = env.fs_read(ctx, &r.abs).await.map_err(|e| format!("{e:#}"))?;
     let text = match String::from_utf8(bytes) {
         Ok(t) => t,
-        Err(e) => return Ok(ok(format!("(binary file, {} bytes)", e.as_bytes().len()))),
+        Err(e) => return Ok(ok(binary_answer(e.as_bytes(), path, &env.delegates()))),
     };
     if text.is_empty() { return Ok(ok("(empty file)")); }
     let offset = opt_u(input, "offset").unwrap_or(1).max(1) as usize;
@@ -1282,6 +1309,20 @@ async fn memory_write(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TRes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_file_names_an_image_and_where_to_get_it_seen() {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend_from_slice(&1280u32.to_be_bytes());
+        png.extend_from_slice(&800u32.to_be_bytes());
+        png.extend_from_slice(&[0xff; 40]);
+        let a = binary_answer(&png, "shot.png", &["claude".into()]);
+        assert!(a.starts_with("(PNG image, 1280x800, 64 bytes."), "{a}");
+        assert!(a.contains("have claude describe it (give the path `shot.png`"), "{a}");
+        let a = binary_answer(&[0xFF, 0xD8, 0xFF, 0xE0, 0x80], "a.jpg", &[]);
+        assert!(a.starts_with("(JPEG image, 5 bytes.") && !a.contains("delegate"), "{a}");
+        assert_eq!(binary_answer(&[0, 0x80, 0xff], "x.bin", &[]), "(binary file, 3 bytes)");
+    }
 
     #[test]
     fn resolve_paths() {

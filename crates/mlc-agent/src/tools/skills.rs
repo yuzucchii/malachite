@@ -44,8 +44,8 @@ pub(crate) fn defs() -> Vec<ToolDef> {
         def("skill_install",
             "Step 1 of loading a skill (skill_install, then skill_load, then submit_plan). Puts a skill on your shelf from a git URL, owner/repo, or a folder of your workspace such as .agents/skills/<name> (an absolute path inside the project works too). The tool does the cloning/copying; do not read or clone it yourself first. It is scanned and pinned, never run.",
             obj(json!({
-                "source": {"type": "string", "description": "https git URL, owner/repo, or a workspace folder; optional #branch."},
-                "subdir": {"type": "string", "description": "Folder of the skill inside the source."}
+                "source": {"type": "string", "description": "https git URL, owner/repo, a GitHub page of the skill (…/tree/main/skills/x or …/blob/main/skills/x/SKILL.md), or a workspace folder; optional #branch."},
+                "subdir": {"type": "string", "description": "Folder of the skill inside the source. With a git source only this folder is fetched, so a large repository works."}
             }), &["source"])),
         def("skill_list",
             "List the skills on your shelf with state and risk.",

@@ -12,6 +12,10 @@
 //!   mentioning the parent, and delivered to it (bringing it online if it was turned off). The watcher starts with the
 //!   first spawn, `list_children` or tool list of this process, so children that outlive a restart are covered as soon
 //!   as any agent runs again. The outcome (`agent.<id>.spawn_result`) feeds `list_children`.
+//! * **A media child** (a model that makes images, audio or video and drives no tools, such as
+//!   `google-vertex:gemini-3.1-flash-image`) cannot call `finish_task`: each answer it finishes (or fails) is the
+//!   report. Its files are written into the parent's working copy under `generated/<child>/` and the parent is told
+//!   the paths (the files are attached too; a model only ever reads their names), DECISIONS 224.
 
 use crate::core::Core;
 use crate::lifecycle::{is_builtin, is_builtin_name};
@@ -41,6 +45,8 @@ const MAX_MEMORY_IDS: usize = 16;
 const SAMPLE_MODELS: usize = 8;
 /// How often a summary that arrived while mlcd was quiesced looks for `Resume` (a quiesce lasts minutes).
 const QUIESCED_POLL: std::time::Duration = std::time::Duration::from_millis(200);
+/// Where a media child's files go in its parent's working copy: `generated/<child>/<file>`.
+const GENERATED_DIR: &str = "generated";
 
 /// Limits are checked and the child is recorded as one step: two spawns at once cannot both pass the same count.
 static SPAWN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -193,12 +199,49 @@ async fn resolve_model(core: &Core, provider: &ProviderId, wanted: &str) -> Resu
     if let [one] = lower.as_slice() {
         return Ok(one.id.clone());
     }
-    let sample: Vec<&str> = models.iter().take(SAMPLE_MODELS).map(|m| m.id.as_str()).collect();
+    // A provider that cannot list its models (Vertex AI Express) shows a curated list: another id may still exist,
+    // and the provider's own answer (404: not available to this key) is clearer than a refusal here.
+    if mlc_protocol::providers::entry_of(provider).and_then(|e| e.direct.as_ref()).is_some_and(|d| d.models_path.is_none()) {
+        return Ok(wanted.to_string());
+    }
+    let sample = closest_models(&models, wanted, SAMPLE_MODELS);
     bail!(
-        "{provider} has no model `{wanted}` ({} models, for example {}). Write provider:model with one of its models.",
+        "{provider} has no model `{wanted}` ({} models; the closest: {}). Write provider:model with one of its models.",
         models.len(),
         sample.join(", ")
     )
+}
+
+/// The `n` model ids most like `wanted`: the same vendor (`google/` of `google/gemini-2.5-flash`) first, then the most
+/// shared name parts (`gemini`, `flash`, `2.5`); ties keep the list's order. A model guessed from memory (an id that
+/// was retired) then sees its successors instead of the first models of the alphabet.
+fn closest_models<'a>(models: &'a [ModelInfo], wanted: &str, n: usize) -> Vec<&'a str> {
+    let parts = |s: &str| -> Vec<String> { s.to_ascii_lowercase().split(|c: char| !c.is_ascii_alphanumeric() && c != '.').filter(|p| !p.is_empty()).map(str::to_string).collect() };
+    let vendor = |s: &str| s.split_once('/').map(|(v, _)| v.to_ascii_lowercase());
+    let (want, want_vendor) = (parts(wanted), vendor(wanted));
+    let mut scored: Vec<(usize, usize, &str)> = models
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let same_vendor = want_vendor.is_some() && vendor(&m.id) == want_vendor;
+            let shared = parts(&m.id).iter().filter(|p| want.contains(p)).count();
+            (usize::from(same_vendor) * 100 + shared, i, m.id.as_str())
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    scored.into_iter().take(n).map(|(_, _, id)| id).collect()
+}
+
+/// Does `model` make media (images, audio, video) instead of driving tools? Its listed caps say so (media output and
+/// no tools); a model the provider does not list is judged by its id. Such a child cannot call `finish_task`.
+async fn makes_media(core: &Core, provider: &ProviderId, model: &str) -> bool {
+    match crate::tuning::model_info(core, provider, model).await {
+        Some(m) => m.caps.tools != Some(true) && m.caps.output_modalities.iter().any(|o| matches!(o.as_str(), "image" | "audio" | "video")),
+        None => {
+            let l = model.to_ascii_lowercase();
+            ["-image", "nano-banana", "imagen", "gpt-image", "dall-e"].iter().any(|k| l.contains(k))
+        }
+    }
 }
 
 /// A handle nobody in the project has: the sanitized wish, else `helper`; `-2`, `-3` ... when taken.
@@ -406,10 +449,16 @@ pub(crate) async fn spawn_child(core: &Arc<Core>, ctx: &AgentCtx, req: SpawnChil
     child.meta = meta;
     core.publish(Event::AgentUpserted(child.clone()));
 
-    let text = format!(
-        "Task from {me}: {task}\n\nYou were started by {me} from its branch `{}` (its last commit; uncommitted work is not in your copy). When you are done, call finish_task: your summary goes to {me}.",
-        parent.branch
-    );
+    let text = if makes_media(core, &provider, &model).await {
+        format!(
+            "Task from {me}: {task}\n\nYou have no tools: answer with the file itself (the image, or the audio or video asked for) and one short line about it. Every file in your answer is saved into {me}'s working copy and {me} is told where."
+        )
+    } else {
+        format!(
+            "Task from {me}: {task}\n\nYou were started by {me} from its branch `{}` (its last commit; uncommitted work is not in your copy). When you are done, call finish_task: your summary goes to {me}.",
+            parent.branch
+        )
+    };
     let msg = crate::agents::text_message(child.category, child.room, Author::Agent(parent.id), &text);
     core.publish(Event::MessageCreated(msg.clone()));
     let named = vec![MentionedAgent { id: child.id, name: child.spec.name.clone() }];
@@ -511,6 +560,15 @@ async fn watcher(core: Weak<Core>, mut rx: tokio::sync::broadcast::Receiver<Even
                     tokio::spawn(relay(core.clone(), child, parent, summary));
                 }
             }
+            Event::MessageFinished { id, room, status: MessageStatus::Complete | MessageStatus::Failed { .. }, .. } => {
+                // A media child's answer is its report (it has no finish_task); whether it is one is decided off the
+                // watcher's loop, since it may ask the provider for its model list.
+                if let Some((child, parent)) = reply_of_child(&core, *id, *room) {
+                    // `relay_media` may record a result: the next turn reads it again.
+                    done.remove(&child.id);
+                    tokio::spawn(relay_media(core.clone(), child, parent, *id));
+                }
+            }
             Event::AgentUpserted(info) if info.state.lifecycle() == Lifecycle::Busy => {
                 // A turn began: whatever it said last is no longer the end of the story.
                 let was_done = *done.entry(info.id).or_insert_with(|| outcome_of(&core, info.id).is_some_and(|o| o.done));
@@ -548,10 +606,152 @@ async fn relay(core: Arc<Core>, child: AgentInfo, parent: AgentId, summary: Stri
     // parent reads, and "@child finished" is the part it needs.
     let text = format!("{} your helper {} finished: {summary}", at_name(&parent.spec.name), at_name(&child.spec.name));
     let msg = crate::agents::text_message(parent.category, parent.room, Author::Agent(child.id), &text);
+    post_and_wake(&core, &child, &parent, msg).await;
+}
+
+/// A finished (or failed) answer of a spawned child in its own room: `(child, parent)`.
+fn reply_of_child(core: &Core, id: MessageId, room: Room) -> Option<(AgentInfo, AgentId)> {
+    let m = core.store.get_message(id).ok().flatten()?;
+    let Author::Agent(aid) = m.author else { return None };
+    let child = core.agent_info(aid).ok()?;
+    if child.room != room || m.room != room || m.text().starts_with(FINISH_PREFIX) {
+        return None;
+    }
+    let parent = meta_of(core, aid).parent?;
+    Some((child, parent))
+}
+
+/// A media child's answer to its parent: its files written into the parent's working copy (`generated/<child>/`),
+/// the paths and the child's words posted in the parent's room with the files attached, and the parent woken.
+async fn relay_media(core: Arc<Core>, child: AgentInfo, parent: AgentId, message: MessageId) {
+    if !makes_media(&core, &child.spec.provider, &child.spec.model).await {
+        return;
+    }
+    let Ok(Some(msg)) = core.store.get_message(message) else { return };
+    let Ok(parent) = core.agent_info(parent) else { return };
+    if meta_of(&core, parent.id).fired.is_some() {
+        return;
+    }
+    let files: Vec<Attachment> = msg.parts.iter().filter_map(|p| if let Part::Attachment { attachment } = p { Some(attachment.clone()) } else { None }).collect();
+    let (dir, root, folder, read_only) = (crate::attachments::dir(&core), parent.workdir.clone(), mention::handle(&child.spec.name), parent.spec.permission_mode == PermissionMode::ReadOnly);
+    let to_save = files.clone();
+    let saved = tokio::task::spawn_blocking(move || save_files(&dir, &root, &folder, &to_save, read_only)).await.unwrap_or_default();
+    if saved.iter().any(|(_, r)| r.is_ok()) {
+        core.touch_agent_index(parent.id);
+    }
+
+    let words = clip(msg.text().trim(), MAX_RELAY_CHARS);
+    let (who, kid) = (at_name(&parent.spec.name), at_name(&child.spec.name));
+    let mut text = match (&msg.status, files.is_empty()) {
+        (MessageStatus::Failed { error }, _) => format!("{who} your helper {kid} failed: {}", clip(error.trim(), 2000)),
+        (_, true) => format!("{who} your helper {kid} finished without a file: {}", if words.is_empty() { "(no answer)" } else { words.as_str() }),
+        (_, false) => format!("{who} your helper {kid} finished: {}", if words.is_empty() { "(no text)" } else { words.as_str() }),
+    };
+    if !saved.is_empty() {
+        text.push_str("\n\nFiles in your working copy:");
+        for (a, r) in &saved {
+            match r {
+                Ok(path) => text.push_str(&format!("\n- {path} ({}, {})", a.mime, mlc_protocol::attachment::human_size(a.size))),
+                Err(why) => text.push_str(&format!("\n- {}: not saved ({why}); it is attached to this message", a.name)),
+            }
+        }
+    }
+    save_outcome(&core, child.id, &Outcome { summary: text.clone(), done: true, ms: now_ms() });
+    let mut out = crate::agents::text_message(parent.category, parent.room, Author::Agent(child.id), &text);
+    out.parts.extend(files.into_iter().map(|attachment| Part::Attachment { attachment }));
+    post_and_wake(&core, &child, &parent, out).await;
+}
+
+/// A file name that is safe to create: letters, digits, `.`, `-`, `_`; no leading dot; a short stem, the extension
+/// kept.
+fn safe_file_name(name: &str) -> String {
+    let clean: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '-' }).collect();
+    let clean = clean.trim_start_matches(['.', '-']);
+    let (stem, ext) = match clean.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() && e.len() <= 8 => (s, Some(e)),
+        _ => (clean, None),
+    };
+    let stem: String = stem.chars().take(80).collect();
+    let stem = if stem.is_empty() { "file".to_string() } else { stem };
+    match ext {
+        Some(e) => format!("{stem}.{e}"),
+        None => stem,
+    }
+}
+
+/// `parts` below `root`, created one at a time; anything that is not a plain directory (a symlink planted in the
+/// working copy) is refused, and the result must still be inside `root`.
+fn plain_dir(root: &std::path::Path, parts: &[&str]) -> std::io::Result<std::path::PathBuf> {
+    use std::io::{Error, ErrorKind};
+    let root = root.canonicalize()?;
+    let mut dir = root.clone();
+    for p in parts {
+        dir.push(p);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(m) if m.file_type().is_dir() => {}
+            Ok(_) => return Err(Error::new(ErrorKind::AlreadyExists, format!("{p} in the working copy is not a plain folder"))),
+            Err(e) if e.kind() == ErrorKind::NotFound => std::fs::create_dir(&dir)?,
+            Err(e) => return Err(e),
+        }
+    }
+    let real = dir.canonicalize()?;
+    if !real.starts_with(&root) {
+        return Err(Error::new(ErrorKind::PermissionDenied, "the folder leads out of the working copy"));
+    }
+    Ok(real)
+}
+
+/// Write `data` as a new file in `dir`: `name`, else `name-2`, `name-3` ... (never over an existing file or link).
+fn write_new(dir: &std::path::Path, name: &str, data: &[u8]) -> std::io::Result<String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) => (s, format!(".{e}")),
+        None => (name, String::new()),
+    };
+    for n in 1..=500u32 {
+        let candidate = if n == 1 { name.to_string() } else { format!("{stem}-{n}{ext}") };
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(dir.join(&candidate)) {
+            Ok(mut f) => {
+                f.write_all(data)?;
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "too many files of that name"))
+}
+
+/// Each attachment written into `root/generated/<folder>/`: the path relative to `root`, or why not.
+fn save_files(dir: &std::path::Path, root: &std::path::Path, folder: &str, files: &[Attachment], read_only: bool) -> Vec<(Attachment, std::result::Result<String, String>)> {
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let folder = safe_file_name(folder);
+    let target = if read_only { Err("you are read-only".to_string()) } else { plain_dir(root, &[GENERATED_DIR, &folder]).map_err(|e| e.to_string()) };
+    files
+        .iter()
+        .map(|a| {
+            let r = target.clone().and_then(|t| {
+                let (_, data) = crate::attachments::read(dir, &a.id).map_err(|e| e.message)?;
+                let name = write_new(&t, &safe_file_name(&a.name), &data).map_err(|e| e.to_string())?;
+                Ok(format!("{GENERATED_DIR}/{folder}/{name}"))
+            });
+            if let Err(why) = &r {
+                tracing::warn!("a file of {folder} was not saved into the parent's working copy: {why}");
+            }
+            (a.clone(), r)
+        })
+        .collect()
+}
+
+/// Show `msg` (posted in the parent's room as the child) and wake the parent with it.
+async fn post_and_wake(core: &Arc<Core>, child: &AgentInfo, parent: &AgentInfo, msg: Message) {
     core.publish(Event::MessageCreated(msg.clone()));
     // While quiesced for an update no turn may start. Like an agent's hand-off (`quiesce::hold_forward`), the summary
     // is shown now and the parent is woken at `Resume`; a restart ends the wait with the process.
-    while crate::quiesce::is_quiesced(&core) {
+    while crate::quiesce::is_quiesced(core) {
         if core.is_shutting_down() {
             return;
         }
@@ -843,6 +1043,15 @@ mod tests {
         f.daemon.shutdown().await;
     }
 
+    #[test]
+    fn a_retired_model_id_is_answered_with_its_relatives() {
+        let ids = ["aion-labs/aion-3.5", "anthropic/claude-x", "google/gemini-2.5-flash-image", "google/gemini-3.5-flash", "google/gemini-3.5-flash-lite", "openai/gpt-y"];
+        let models: Vec<ModelInfo> = ids.iter().map(|id| ModelInfo { provider: ProviderId::OpenRouter, id: id.to_string(), display_name: id.to_string(), context_window: 0, supports_reasoning: false, caps: Default::default() }).collect();
+        let got = closest_models(&models, "google/gemini-2.5-flash", 3);
+        assert_eq!(got, ["google/gemini-2.5-flash-image", "google/gemini-3.5-flash", "google/gemini-3.5-flash-lite"]);
+        assert_eq!(closest_models(&models, "zzz", 2), ["aion-labs/aion-3.5", "anthropic/claude-x"], "nothing alike: the list's order");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn unknown_providers_and_models_are_refused_and_known_ones_chosen() {
         let f = fixture().await;
@@ -917,6 +1126,77 @@ mod tests {
         assert!(children(&f.core, &ctx(&parent)).await.unwrap().is_empty());
         // The other agent is the more recent one: the parent is what makes room for its child.
         spawn_child(&f.core, &ctx(&other), ask("fits")).await.unwrap();
+        f.daemon.shutdown().await;
+    }
+
+    /// `custom:painter` lists one model, `pic`, that makes images and drives no tools; every answer is a PNG and a
+    /// line of text.
+    struct Painter;
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x02\0\0\0\x90wS\xde";
+
+    #[async_trait::async_trait]
+    impl mlc_llm::ChatBackend for Painter {
+        fn provider(&self) -> ProviderId { ProviderId::Custom("painter".into()) }
+        async fn models(&self) -> mlc_llm::LlmResult<Vec<ModelInfo>> {
+            let mut pic = ModelInfo { provider: self.provider(), id: "pic".into(), display_name: "Pic".into(), context_window: 32_000, supports_reasoning: false, caps: Default::default() };
+            pic.caps.tools = Some(false);
+            pic.caps.output_modalities = vec!["image".into(), "text".into()];
+            Ok(vec![pic])
+        }
+        async fn stream(&self, req: mlc_llm::ChatRequest) -> mlc_llm::LlmResult<futures::stream::BoxStream<'static, mlc_llm::LlmResult<mlc_llm::ChatEvent>>> {
+            use mlc_llm::ChatEvent as E;
+            let asked = req.turns.iter().any(|m| m.content.iter().any(|c| matches!(c, mlc_llm::Content::Text { text } if text.contains("banana"))));
+            let events = vec![
+                Ok(E::TextDelta { text: if asked { "A ripe banana on a plate.".into() } else { "Nothing to draw.".into() } }),
+                Ok(E::Media { mime: "image/png".into(), name: None, data: PNG.to_vec() }),
+                Ok(E::Done { stop: mlc_llm::StopReason::EndTurn }),
+            ];
+            Ok(Box::pin(futures::stream::iter(events)))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_image_childs_files_land_in_the_parents_working_copy_and_the_parent_is_told_where() {
+        let f = fixture().await;
+        f.core.backends.write().insert(ProviderId::Custom("painter".into()), mlc_llm::Backend::Chat(Arc::new(Painter)));
+        let parent = f.agent("cook").await;
+        let req = SpawnChild { name: Some("banana".into()), model: Some("custom:painter:pic".into()), ..ask("Draw a banana for the menu page.") };
+        let child = spawn_child(&f.core, &ctx(&parent), req).await.unwrap();
+        let info = f.core.agent_info(child.agent).unwrap();
+        // The child is told it has no tools and that its files go to the parent (not to call finish_task).
+        let task = f.history(info.room).into_iter().find(|m| m.author == Author::Agent(parent.id)).expect("the task message").text();
+        assert!(task.contains("You have no tools") && !task.contains("finish_task"), "{task}");
+
+        let report = |f: &Fixture| f.history(parent.room).into_iter().find(|m| m.author == Author::Agent(child.agent) && m.text().contains("Files in your working copy"));
+        f.until("the report in the parent's room", |f| report(f).is_some()).await;
+        let report = report(&f).unwrap();
+        let text = report.text();
+        assert!(text.starts_with("@cook your helper @banana finished: A ripe banana on a plate."), "{text}");
+        let line = text.lines().find(|l| l.starts_with("- generated/banana/")).unwrap_or_else(|| panic!("no path in {text}"));
+        let rel = line.trim_start_matches("- ").split(' ').next().unwrap();
+        assert!(rel.ends_with(".png") && line.contains("(image/png, "), "{line}");
+        assert_eq!(std::fs::read(parent.workdir.join(rel)).unwrap(), PNG, "the bytes the model sent, as a file in the parent's copy");
+        assert!(report.parts.iter().any(|p| matches!(p, Part::Attachment { attachment } if attachment.mime == "image/png")), "the file is attached too");
+        // No bytes in the words a model reads.
+        assert!(!text.contains("PNG\r\n") && text.len() < 600, "{text}");
+        // The parent was woken with the report (the mock echoes what it got).
+        f.until("the parent's turn on the report", |f| f.history(parent.room).iter().any(|m| m.author == Author::Agent(parent.id) && m.text().contains("generated/banana/"))).await;
+        let listed = children(&f.core, &ctx(&parent)).await.unwrap();
+        assert!(listed.iter().any(|c| c.name == "banana"), "{listed:?}");
+
+        // A second picture never overwrites the first; a planted link is not followed.
+        let dir = parent.workdir.join("generated/banana");
+        let before: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        let stored = crate::attachments::add_as(&crate::attachments::dir(&f.core), AttachmentSource::Bytes { name: before[0].to_string_lossy().into_owned(), data: PNG.to_vec() }, 1 << 20, Some("image/png")).unwrap();
+        let again = save_files(&crate::attachments::dir(&f.core), &parent.workdir, "banana", std::slice::from_ref(&stored), false);
+        let path = again[0].1.clone().unwrap();
+        assert_ne!(std::path::Path::new(&path).file_name().unwrap(), before[0].as_os_str(), "a new name: {path}");
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), parent.workdir.join("generated/evil")).unwrap();
+        let refused = save_files(&crate::attachments::dir(&f.core), &parent.workdir, "evil", &[stored], false);
+        assert!(refused[0].1.as_ref().is_err_and(|e| e.contains("not a plain folder")), "{refused:?}");
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
         f.daemon.shutdown().await;
     }
 }

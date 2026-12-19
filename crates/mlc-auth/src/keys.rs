@@ -27,7 +27,7 @@ use crate::manager::{AuthManager, Credential, CredentialKind};
 use crate::shellenv::{self, Found};
 use crate::store::TokenSet;
 use crate::{AuthError, ProviderAuthConfig};
-use mlc_protocol::keys::{AUTO_SHELL_KEYS, DEFAULT_KEY, key_id_from_label, mask_hint, valid_key_id};
+use mlc_protocol::keys::{AUTO_SHELL_KEYS, DEFAULT_KEY, SHAPED_KEY_PROVIDERS, key_fits, key_home, key_id_from_label, mask_hint, valid_key_id};
 use mlc_protocol::providers::{catalog, entry_of};
 use mlc_protocol::{DetectedKey, KeyId, KeySlot, KeySource, ProviderId, ProviderKeys, now_ms};
 use serde::{Deserialize, Serialize};
@@ -382,13 +382,13 @@ impl KeyBook {
         found
     }
 
-    /// The first of `vars` assigned in the shell files: `(var, file, value)`.
-    fn shell_lookup(&self, home: &Path, vars: &[String]) -> Option<(String, String, String)> {
+    /// The first of `vars` assigned in the shell files to a value `fits` accepts: `(var, file, value)`.
+    fn shell_lookup(&self, home: &Path, vars: &[String], fits: impl Fn(&str) -> bool) -> Option<(String, String, String)> {
         let found = self.shell_found(home, vars);
         vars.iter().find_map(|v| {
             let f = found.iter().find(|f| &f.var == v)?;
             let value = f.value().trim();
-            (!value.is_empty()).then(|| (f.var.clone(), f.file.clone(), value.to_string()))
+            (!value.is_empty() && fits(value)).then(|| (f.var.clone(), f.file.clone(), value.to_string()))
         })
     }
 }
@@ -472,7 +472,7 @@ impl AuthManager {
         self.env_names(provider).into_iter().find_map(|var| {
             let v = std::env::var(&var).ok()?;
             let v = v.trim().to_string();
-            (!v.is_empty()).then_some((var, v))
+            (!v.is_empty() && fits(provider, &v)).then_some((var, v))
         })
     }
 
@@ -490,7 +490,7 @@ impl AuthManager {
             return None;
         }
         let home = self.inner.keys.effective_shell_home()?;
-        self.inner.keys.shell_lookup(&home, &names)
+        self.inner.keys.shell_lookup(&home, &names, |v| fits(provider, v))
     }
 
     /// The shell-file key requests may use: found and switched on.
@@ -619,6 +619,9 @@ impl AuthManager {
         if !provider.uses_api_keys() {
             return Err(AuthError::Config(format!("{provider} takes no API keys")));
         }
+        if let Some(home) = provider.catalog_slug().and_then(|s| key_home(s, key)) {
+            return Err(AuthError::Config(format!("this key is one of {home} (its first characters say so); save it under {home}")));
+        }
         self.reject_oauth(provider)?;
         let label = label.map(clean_label).filter(|l| !l.is_empty());
         let _g = lock(&self.inner.keys.write_lock);
@@ -689,6 +692,45 @@ impl AuthManager {
         }
         index.slots.retain(|k, _| ids.contains(k));
         self.inner.keys.write_index(provider, &index)
+    }
+
+    /// Move stored keys saved under the wrong one of two providers that share key variables (a Vertex AI Express key,
+    /// `AQ.`, saved under google-ai-studio: DECISIONS 222). The daemon runs it once at start; returns how many keys
+    /// moved. A moved key keeps its label unless that names a slot the destination already has; it becomes active
+    /// there only when the destination had no usable key. Never logs a value.
+    pub fn rehome_misplaced_keys(&self) -> usize {
+        let mut moved = 0;
+        for slug in SHAPED_KEY_PROVIDERS {
+            let from = ProviderId::from_slug(slug);
+            let index = self.inner.keys.read_index(&from);
+            let Ok(ids) = self.stored_ids(&from, &index) else { continue };
+            for id in ids {
+                let Ok(Some(token)) = self.load_slot(&from, &id) else { continue };
+                let Some(home) = key_home(slug, &token.access_token) else { continue };
+                let to = ProviderId::from_slug(home);
+                let to_index = self.inner.keys.read_index(&to);
+                let to_ids = self.stored_ids(&to, &to_index).unwrap_or_default();
+                let there = to_ids.iter().any(|i| self.load_slot(&to, i).ok().flatten().is_some_and(|t| t.access_token == token.access_token));
+                if !there {
+                    let label = index
+                        .slots
+                        .get(&id)
+                        .map(|m| m.label.clone())
+                        .filter(|l| l != "Default" && key_id_from_label(l).is_none_or(|i| !to_ids.contains(&i) && i != DEFAULT_KEY));
+                    if let Err(e) = self.set_key(&to, None, label.as_deref(), &token.access_token, false) {
+                        tracing::warn!(from = %from, to = %to, slot = %id, "a misplaced key could not be moved: {e}");
+                        continue;
+                    }
+                }
+                if let Err(e) = self.remove_key(&from, &id) {
+                    tracing::warn!(from = %from, slot = %id, "a moved key could not be removed from its old place: {e}");
+                    continue;
+                }
+                tracing::info!(from = %from, to = %to, slot = %id, "moved a stored key to the provider it belongs to");
+                moved += 1;
+            }
+        }
+        moved
     }
 
     /// Make `slot` the one requests use. Refuses a slot that does not exist.
@@ -808,7 +850,7 @@ impl AuthManager {
         if self.process_env_allowed(provider) {
             let enabled = self.detected_key_enabled(provider, true);
             for var in &names {
-                if let Some(v) = std::env::var(var).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+                if let Some(v) = std::env::var(var).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty() && fits(provider, v)) {
                     out.push(DetectedKey { var: var.clone(), provider: provider.clone(), source: KeySource::Env { var: var.clone() }, hint: mask_hint(&v), saved: stored.contains(&v), enabled });
                 }
             }
@@ -819,7 +861,7 @@ impl AuthManager {
             for var in &names {
                 let Some(f) = found.iter().find(|f| &f.var == var) else { continue };
                 let v = f.value().trim();
-                if v.is_empty() {
+                if v.is_empty() || !fits(provider, v) {
                     continue;
                 }
                 out.push(DetectedKey {
@@ -835,6 +877,10 @@ impl AuthManager {
         out
     }
 }
+
+/// Does `key` belong to `provider` by its shape? Only Google's two providers share variables with different keys
+/// ([`key_fits`]): a key found under a shared name is shown and used only where it fits.
+fn fits(provider: &ProviderId, key: &str) -> bool { provider.catalog_slug().is_none_or(|s| key_fits(s, key)) }
 
 /// The slot a request uses without a pin, for display.
 fn effective_active(index: &Index, ids: &[String], env: bool, shell: bool) -> Option<KeyId> {

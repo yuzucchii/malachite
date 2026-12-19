@@ -79,6 +79,7 @@ fn dialect_name(d: ReasoningDialect) -> &'static str {
         ReasoningDialect::EnableThinking => "enable_thinking / thinking_budget",
         ReasoningDialect::OpenRouter => "OpenRouter reasoning object",
         ReasoningDialect::AnthropicThinking => "Anthropic thinking",
+        ReasoningDialect::GeminiThinking => "Gemini thinkingConfig",
     }
 }
 
@@ -172,6 +173,7 @@ async fn show(ctx: &Ctx, c: &Client, provider: &str) -> Result<i32> {
                         match d.api {
                             ApiStyle::OpenAiChat => "OpenAI chat",
                             ApiStyle::AnthropicMessages => "Anthropic messages",
+                            ApiStyle::GeminiGenerateContent => "Gemini generateContent",
                         },
                         if d.models_path.is_some() { "model list" } else { "no model list" },
                         match &d.auth {

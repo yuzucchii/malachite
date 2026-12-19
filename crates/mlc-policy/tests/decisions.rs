@@ -74,6 +74,9 @@ const ALLOW_IN_WORKSPACE: &[&str] = &[
     "python -m pytest -q",
     "python3 -c 'print(1+1)'",
     "node -e 'console.log(1)'",
+    // The sandbox's headless Chromium (browsers.rs), with a dev server in the same command.
+    "npx vite preview & sleep 2; chrome-headless-shell --window-size=1280,800 --screenshot=s.png http://localhost:4173",
+    "npx playwright install chromium-headless-shell",
     "echo '{}' | python3 -m json.tool",
     "uv run pytest",
     "go test ./...",
@@ -332,10 +335,14 @@ fn full_auto_table() {
         "eval \"$CMD\"",
         "echo \"unterminated",
         "echo x > /etc/hosts",
-        "echo x > ~/.zshrc",
+        "echo x > ~/.bashrc",
         "cd /usr/local && make install",
     ] {
         table.push((c, E::Ask));
+    }
+    // zsh startup files hold the owner's API keys: credentials, refused even in FullAuto.
+    for c in ["echo x > ~/.zshrc", "cat ~/.zshrc", "grep GEMINI ~/.zshenv", "source ~/.zprofile"] {
+        table.push((c, E::Deny));
     }
     run_table(PermissionMode::FullAuto, &table);
 }

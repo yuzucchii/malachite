@@ -136,6 +136,11 @@ impl Daemon {
             auth.set_shell_home(None);
         }
         backends::install_shell_key_policy(&auth, &store);
+        // A Vertex AI Express key saved under AI Studio (an import before key shapes were checked) moves to Vertex.
+        let moved = auth.rehome_misplaced_keys();
+        if moved > 0 {
+            tracing::info!("moved {moved} stored key(s) to the provider their shape names");
+        }
         let backends = backends::build_backends(&cfg, &auth, &backends::load_custom(&store));
 
         let socket = cfg.socket.clone();

@@ -222,6 +222,14 @@ pub const HOME_SECRETS: &[&str] = &[
     ".codex/auth.json",
     ".config/claude",
     "Library/Application Support/Claude",
+    // zsh startup files: owners export API keys there (agents were seen grepping keys out of `~/.zshrc`). The
+    // harness's own shell is `bash -lc` with the login PATH computed outside the sandbox, so nothing inside needs
+    // them; the bash files stay readable because `bash -l` reads them. Claude Code reads them for its shell snapshot
+    // (mlc-claude-code `needed_by_claude`).
+    ".zshrc",
+    ".zshenv",
+    ".zprofile",
+    ".zlogin",
     // shell histories
     ".zsh_history",
     ".zsh_sessions",

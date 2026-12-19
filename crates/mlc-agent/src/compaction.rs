@@ -55,14 +55,79 @@ pub(crate) fn estimate_turns(turns: &[Turn]) -> u64 {
     turns.iter().map(|t| estimate_tokens(&serde_json::to_string(t).unwrap_or_default()) as u64).sum()
 }
 
-/// Is it time to summarize? `est`: estimated prompt tokens of the next request.
-pub(crate) fn due(eff: &EffectiveTuning, est: u64, last_prompt_tokens: u64, window: u32) -> bool {
+/// Most prompt tokens an agent carries into a request, whatever its window. Every step of a tool loop sends the whole
+/// prompt again, so its size is the step's latency and cost: a 1M-window model at 70% would otherwise grow to 700k
+/// tokens per step (one agent averaged 190k tokens a step and 17 minutes a turn without ever compacting).
+pub(crate) const WORKING_SET_CAP: u64 = 128_000;
+
+/// The prompt size at which old tool outputs are trimmed and, if that is not enough, the older part summarized:
+/// the policy's share of the window, at most [`WORKING_SET_CAP`]. `0` when compaction is off.
+pub(crate) fn limit(eff: &EffectiveTuning, window: u32) -> u64 {
     if !eff.compaction.enabled {
-        return false;
+        return 0;
     }
-    let limit = (window as f64 * (eff.compaction.threshold_pct as f64 / 100.0)) as u64;
-    est.max(last_prompt_tokens) > limit
+    ((window as f64 * (eff.compaction.threshold_pct as f64 / 100.0)) as u64).min(WORKING_SET_CAP)
 }
+
+/// Is it time to compact? `est`: estimated prompt tokens of the next request.
+pub(crate) fn due(eff: &EffectiveTuning, est: u64, last_prompt_tokens: u64, window: u32) -> bool {
+    eff.compaction.enabled && est.max(last_prompt_tokens) > limit(eff, window)
+}
+
+/// After trimming, a summary is still needed when the prompt is above this share of [`limit`]: trimming that leaves
+/// almost no room would only bring the next compaction a few steps closer.
+const TRIM_ENOUGH_PCT: u64 = 75;
+
+/// Does the prompt still need a summary after [`trim_tool_results`] took `saved` tokens out of it?
+pub(crate) fn needs_summary(eff: &EffectiveTuning, est: u64, saved: u64, window: u32) -> bool {
+    est.saturating_sub(saved) > limit(eff, window) * TRIM_ENOUGH_PCT / 100
+}
+
+/// Tool results that stay whole when [`trim_tool_results`] runs (the most recent ones, wherever they are).
+fn kept_results(eff: &EffectiveTuning) -> usize { (eff.compaction.keep_recent_turns as usize * 2).clamp(4, 16) }
+
+/// The cheap first step of compaction: replace every tool output but the most recent few by a one-line stub, also
+/// inside the exchange that is running (a long tool loop is one exchange, so [`mask_old_tool_results`] never reaches
+/// it). No model call, and the calls, ids, the agent's own text and errors (shortened) stay. Runs only when the
+/// prompt is at the limit, so the prompt cache is invalidated once per trim, not on every step. Returns the estimated
+/// tokens saved.
+pub(crate) fn trim_tool_results(turns: &mut [Turn], eff: &EffectiveTuning) -> u64 {
+    let keep = kept_results(eff);
+    let total = turns.iter().flat_map(|t| t.content.iter()).filter(|c| matches!(c, Content::ToolResult { .. })).count();
+    let Some(mut to_trim) = total.checked_sub(keep).filter(|n| *n > 0) else { return 0 };
+    let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut saved = 0u64;
+    'turns: for t in turns.iter_mut() {
+        for c in &mut t.content {
+            if let Content::ToolCall { call_id, name, .. } = c {
+                names.insert(call_id.clone(), name.clone());
+                continue;
+            }
+            let Content::ToolResult { call_id, output, is_error } = c else { continue };
+            if to_trim == 0 {
+                break 'turns;
+            }
+            to_trim -= 1;
+            if is_stub(output) {
+                continue;
+            }
+            let replacement = if *is_error {
+                if output.len() <= ERROR_KEEP + 64 { continue; }
+                clip(output, ERROR_KEEP)
+            } else {
+                let tool = names.get(call_id.as_str()).map(String::as_str).unwrap_or("tool");
+                format!("[{tool} output omitted: {} bytes; ask again if you need it]", output.len())
+            };
+            if replacement.len() >= output.len() { continue; }
+            saved += (estimate_tokens(output) as u64).saturating_sub(estimate_tokens(&replacement) as u64);
+            *output = replacement;
+        }
+    }
+    saved
+}
+
+/// Count what [`trim_tool_results`] kept out of the requests of this turn.
+pub(crate) fn note_trimmed(st: &mut CompactState, saved: u64) { st.turn_saved = st.turn_saved.saturating_add(saved); }
 
 fn has_result(t: &Turn) -> bool { t.content.iter().any(|c| matches!(c, Content::ToolResult { .. })) }
 
@@ -481,6 +546,55 @@ mod tests {
         assert!(due(&e, 10, 5_001, 10_000), "the provider's own count wins when larger");
         e.compaction.enabled = false;
         assert!(!due(&e, 1_000_000, 1_000_000, 10_000));
+    }
+
+    #[test]
+    fn a_big_window_does_not_mean_a_big_prompt() {
+        let mut e = EffectiveTuning::default();
+        e.compaction.threshold_pct = 70;
+        assert_eq!(limit(&e, 100_000), 70_000, "small windows keep their share");
+        assert_eq!(limit(&e, 1_000_000), WORKING_SET_CAP, "a 1M window would have waited for 700k tokens");
+        assert!(due(&e, WORKING_SET_CAP + 1, 0, 1_000_000));
+        assert!(!due(&e, WORKING_SET_CAP - 1, 0, 1_000_000));
+        // Trimming that leaves room skips the summary; trimming that leaves almost none does not.
+        assert!(!needs_summary(&e, WORKING_SET_CAP + 10, WORKING_SET_CAP / 2, 1_000_000));
+        assert!(needs_summary(&e, WORKING_SET_CAP + 10, 100, 1_000_000));
+        assert!(needs_summary(&e, u64::MAX / 2, WORKING_SET_CAP, 1_000_000), "a context overflow always summarizes");
+    }
+
+    #[test]
+    fn trimming_reaches_into_the_running_tool_loop_and_keeps_the_latest_results() {
+        let mut turns = vec![];
+        exchange(&mut turns, "old", 2);
+        exchange(&mut turns, "loop", 30);
+        let e = eff(6, 4); // keeps 8 results
+        let before = outputs(&turns);
+        let saved = trim_tool_results(&mut turns, &e);
+        let after = outputs(&turns);
+        assert!(saved > 0);
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before.iter().map(|(i, _)| i).collect::<Vec<_>>(), after.iter().map(|(i, _)| i).collect::<Vec<_>>(), "call ids intact");
+        let kept = after.len() - 8;
+        assert!(after[..kept].iter().all(|(_, o)| is_stub(o)), "everything but the last 8 is a stub");
+        assert_eq!(after[kept..], before[kept..], "the latest results stay whole, in the running loop too");
+        assert!(after[0].1.starts_with("[read_file output omitted: 1000 bytes"), "{}", after[0].1);
+        // The agent's own words and calls stay; a second pass has nothing left to do.
+        assert!(turns.iter().any(|t| t.content.iter().any(|c| matches!(c, Content::Text { text } if text == "old: done"))));
+        assert_eq!(trim_tool_results(&mut turns, &e), 0);
+        // Fewer results than kept: nothing to trim.
+        let mut short = vec![];
+        exchange(&mut short, "s", 3);
+        assert_eq!(trim_tool_results(&mut short, &e), 0);
+    }
+
+    #[test]
+    fn trimming_shortens_errors_without_hiding_them() {
+        let long_error = format!("error: {}", "boom ".repeat(400));
+        let mut turns = vec![Turn::user("go"), call("e1", "bash"), result("e1", &long_error, true)];
+        exchange(&mut turns, "b", 8);
+        trim_tool_results(&mut turns, &eff(6, 2)); // keeps 4
+        let out = outputs(&turns);
+        assert!(out[0].1.starts_with("error: boom") && out[0].1.len() < long_error.len() && !is_stub(&out[0].1), "{}", out[0].1);
     }
 
     #[test]

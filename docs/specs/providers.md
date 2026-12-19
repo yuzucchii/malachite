@@ -93,12 +93,13 @@ API). `ProviderId::mark_key()` is what the UI looks a mark up by (the catalog sl
 Rules for a row: every value comes from the provider's official documentation (put the page in `docs_url`); a value
 you could not confirm is left out (`direct` omitted: the provider is reached through OpenRouter only); never guess a
 URL or a variable name. `kind`: `chat` (default), `media` (image, audio, video, speech), `embedding`, `other`. `api`:
-`open_ai_chat` (`POST {base_url}/chat/completions`, or `chat_path` when the provider's path differs) or
-`anthropic_messages` (`POST {base_url}/messages`). `auth`: `bearer`, or `{"type":"header","name":"x-api-key"}`;
+`open_ai_chat` (`POST {base_url}/chat/completions`, or `chat_path` when the provider's path differs),
+`anthropic_messages` (`POST {base_url}/messages`) or `gemini_generate_content` (Google's own API,
+`POST {base_url}/models/<model>:streamGenerateContent?alt=sse`, `mlc_providers::gemini`; see "Google" below). `auth`: `bearer`, or `{"type":"header","name":"x-api-key"}`;
 `headers` holds fixed extra headers (`anthropic-version`). `dialect` is how the provider spells reasoning in a chat
 request: `open_ai_effort` (`reasoning_effort`), `thinking_object` (`thinking: {type: enabled|disabled}`),
-`enable_thinking` (`enable_thinking` / `thinking_budget`), `anthropic_thinking`, `open_router` (only the `openrouter`
-row) or `none`. `key_env` lists the names people export, canonical first. A provider that needs more than a key and a
+`enable_thinking` (`enable_thinking` / `thinking_budget`), `anthropic_thinking`, `gemini_thinking`
+(`generationConfig.thinkingConfig`), `open_router` (only the `openrouter` row) or `none`. `key_env` lists the names people export, canonical first. A provider that needs more than a key and a
 base URL (AWS SigV4 for Bedrock, an Azure resource name, Vertex OAuth, a Cloudflare account id) has no `direct` row;
 say why in `notes`. `logo` is the stem of a vendored logo (§13).
 `mlc_protocol::providers::catalog()` merges the files once; the test `the_embedded_catalog_is_consistent` fails when a
@@ -110,6 +111,34 @@ not chat providers, and 32 chat providers have no first-party API that could be 
 a key, so they are reached through OpenRouter only. Only `chat` rows get a backend. A row's API root can be replaced by the setting `providers.<slug>.base_url` (`SetProviderConfig`): the
 address must be `https://`, or `http://` to this machine only (the key travels in every request), with no user name,
 query or fragment.
+
+**Google** (DECISIONS 221 to 225). Two rows use the native Gemini API with the key in `x-goog-api-key`:
+`google-ai-studio` (`https://generativelanguage.googleapis.com/v1beta`, models from `GET /models`, paginated) and
+`google-vertex` (Vertex AI **Express mode**, `https://aiplatform.googleapis.com/v1/publishers/google`). Vertex AI
+refuses an API key for its model list (401), so `google-vertex` has no `models_path`: the list is
+`mlc_providers::gemini::VERTEX_EXPRESS_MODELS` (the ids that answered an Express key: `gemini-3.8-flash`,
+`gemini-3.5-flash`, `gemini-3.1-flash-image`, `gemini-2.5-flash-image`), and any other id can still be typed or
+spawned (Google's 404 then says "not available to this key", with the list). Full Vertex AI (a project, a region,
+OAuth) is not supported. The backend (`GeminiChat`):
+
+* request: `systemInstruction`; `contents` with roles `user` and `model`; tools as one `functionDeclarations` list with
+  `parametersJsonSchema` (the JSON Schema as is); a tool result is a `functionResponse` `{name, response: {output} or
+  {error}}` with Google's call `id` when it gave one; `generationConfig.maxOutputTokens`.
+* thinking: Gemini 3 and later get `thinkingLevel` (`MINIMAL`, `LOW`, `MEDIUM`, `HIGH`) when an effort is set, Gemini
+  2.5 a `thinkingBudget` (0 switches it off where the model allows it); both `includeThoughts`, so thought summaries
+  arrive as reasoning.
+* thought signatures: each `thoughtSignature` is kept in memory per session (by tool call, and by the text of a
+  plain answer) and sent back on the same part. A Gemini 3 step whose signature is lost (a restart) gets Google's
+  documented placeholder `skip_thought_signature_validator` on its first call, so an old conversation never fails
+  with 400.
+* image models (`*-image`): no tools (tool calls and results in the history become text), no `thinkingConfig`,
+  `responseModalities: ["TEXT", "IMAGE"]`. `inlineData` images in the answer become `ChatEvent::Media` through the
+  checks of `media_out.rs` (size, real type); audio likewise. Images sent TO a model are not supported yet:
+  `mlc_llm::Content` has no image part (see DECISIONS 225).
+* errors: 400 with `API_KEY_INVALID` and 401 are a rejected key; 403 is "the key works but may not use this"; 404 names
+  the model as not available to this key; 429 is a rate limit (with `Retry-After` or Google's `RetryInfo`); a prompt
+  that is too long is a context overflow; a blocked prompt or a safety stop says so. Project numbers in Google's
+  messages are masked.
 
 ## 4. Models and capabilities
 
@@ -224,6 +253,13 @@ characters is not a key. Found keys are `DetectedKey`s: shown as "detected in ~/
 (resolution step four); "Save to Malachite" (`ImportDetectedKeys`, `mlc keys import`) copies them into slots so the
 file stops mattering (`saved` marks the ones already copied).
 
+**Google keys go where their shape says** (`mlc_protocol::keys::key_fits`, DECISIONS 222). Both Google rows read
+`GEMINI_API_KEY` and `GOOGLE_API_KEY`, but a Vertex AI Express key starts with `AQ.` and an AI Studio key with `AIza`:
+a found key (environment or shell file) is shown and used only on the provider it belongs to, `SetKey` of the other
+shape is refused with the right provider's name, and at start mlcd moves a stored key that is on the wrong one
+(`AuthManager::rehome_misplaced_keys`: no duplicate, the active key of the destination kept). Both are in
+`AUTO_SHELL_KEYS`, so a key exported in `~/.zshrc` works without a click.
+
 Where the shell files are read: `$HOME`, unless a home was set (`AuthManager::set_shell_home`, `MLC_SHELL_HOME`).
 `MemoryTokenStore` and a set `MLC_HOME` turn it off, and the daemon turns it off for any data directory that is not
 `paths::data_dir()` unless `MLC_SHELL_HOME` is set on purpose, so a test never picks up the developer's real keys
@@ -232,7 +268,9 @@ Where the shell files are read: `$HOME`, unless a home was set (`AuthManager::se
 ### 6.5 Testing
 
 `TestKey` makes one cheap authenticated call (15 s limit): OpenRouter `GET /api/v1/key` (also reports credit), other
-providers `GET {base}{models_path}` (xAI has its own root; custom endpoints `{base}/models`), Brave a one-result
+providers `GET {base}{models_path}` (xAI has its own root; custom endpoints `{base}/models`), a Gemini row without a
+model list (Vertex AI Express) `POST {base}/models/<first curated model>:countTokens` (free; Google answers a bad key
+with 400 `API_KEY_INVALID`), Brave a one-result
 search, Firecrawl `GET /team/credit-usage`. A provider without a `direct` row is refused with "test your OpenRouter key
 instead". The result is recorded on the slot (`KeyCheck`, setting `providers.<name>.check.<slot>`). Never test
 automatically in a loop. The key tests, Brave, Firecrawl, the Anthropic backend and the direct-provider backends
@@ -246,15 +284,26 @@ through `redact`.
 ### 7.1 What they mean
 
 All presets: the policy engine's hard locks and permission modes apply; the **core capabilities** stay
-(`mlc_agent::guard::CORE_TOOLS`: version control, merges, `finish_task`, spawning, rooms, memory).
+(`mlc_agent::guard::CORE_TOOLS`: version control, merges, `finish_task`, spawning, rooms, memory). Every prompt starts
+with the **working method** (`crates/mlc-agent/prompts/method.md`, right after the identity, about 950 tokens): how to
+work (the owner's newest message first, understand the goal, look first, plan and small checked steps, debug from
+evidence, fetch what is missing, claim only what a check showed, report and stop), habits (small outputs, long commands
+and servers, no polling for outside events, harness tools before scripts, never look for keys or dig in the harness's
+data, images, downloads in `$TMPDIR`, refusals, scope) and how to talk to people (the owner's language only, one short
+report: outcome, evidence, next step; corrections). The rules come from the failures in the owner's transcripts
+(DECISIONS 236). **The last step of a turn is the report**: four steps before the step cap the last tool result says so,
+before the last step it says that the next answer ends the turn and its tool calls will not run, and they do not
+(`chat.rs` `step_notice`); before, six of sixteen long turns ended at the cap with no word to the owner.
+Claude Code agents get a short variant (`method_external`): their CLI has its own way of working.
 
-* **Basic**: the agent is free. A lean system prompt (identity, workspace, the facts the harness needs, the tool list;
-  about 700 tokens, not the 350 to 600 first aimed at, because the merge guideline alone is about 270), every tool, no
-  process to follow, no refusal or rewrite of a tool call (the guard only counts); the repository map is budgeted from
+* **Basic**: the agent is free. A lean system prompt (identity, the working method, workspace, the facts the harness
+  needs, the tool list; at most 2,300 tokens before the tool list), every tool, no enforced process, no refusal or rewrite of a tool call (the guard only counts); the repository map is budgeted from
   the window (a 32nd of it, 500 to 4,000 tokens); it discovers and uses the harness its own way.
-* **Moderate**: for small and medium models, which break things when left free. Terse, directive prompt with nine
-  numbered rules (read before editing, build and test after editing, commit a unit of work, change approach after two
-  failures, ask one question when stuck, `finish_task` with what changed and how it was checked); a curated tool
+* **Moderate**: for small and medium models, which break things when left free. Terse, directive prompt: the working method
+  plus nine numbered rules for what the guard enforces or the harness needs (read before editing and exact
+  `old_string`s, independent calls only in one step, workspace-only writes, results cut at 3,000 characters, 32 steps a
+  turn, a third identical call refused, commit each working unit, one question when blocked, `finish_task` with the
+  check that was run; at most 2,600 tokens before the tool list); a curated tool
   subset (explore, edit, `bash`, the web tools and the core tools: `stage_ui_build` and `delegate` are dropped, a tool
   the guard does not know is never dropped); lenient parsing and repair of malformed tool arguments (markdown fences,
   text around the object, single quotes, unquoted keys, trailing commas, `True`/`None`, raw newlines, an object sent
@@ -318,7 +367,8 @@ parent's branch, with `AgentMeta::parent` and `depth` (setting `agent.<id>.meta`
 `mentioned_by`, and posts the child's `finish_task` summary (cut to 16,000 characters) to the parent's room mentioning
 the parent, so the parent ends its turn and is woken when the work is done (an offline parent is brought online). What
 the child inherits: the parent's provider, model and reasoning effort unless `model` (`provider:model`, `hosted:<slug>:
-<model>`; any provider with a usable key; the model id must be on the provider's list when it can be listed) or
+<model>`; any provider with a usable key; the model id must be on the provider's list when it can be listed, and
+a provider whose list is curated, such as `google-vertex`, takes any id) or
 `effort` say otherwise (the effort is clamped to what the child's model offers); the parent's permission mode (a
 child never has more rights than the agent that made it); the key slot and routing pin only when it stays on the
 parent's provider; fast mode only when it runs the parent's model. It does not inherit the guardrail preset (the
@@ -326,6 +376,17 @@ request's `guardrails`, else the default for its model), compaction overrides or
 most 20,000 characters in the tool (64,000 in the daemon); names are cut to 32 characters and made unique per project
 (`-2`, `-3`); at most 16 memory ids. Spawning counts toward the online cap. `mlc agent spawn`, the dialogs and
 `SpawnAgent` still create agents for people at depth 0.
+
+**A media child** (its model's caps say it makes images, audio or video and drives no tools, or, for a model the
+provider does not list, its id says so: `-image`, `nano-banana`, `imagen`, `gpt-image`, `dall-e`) has no `finish_task`.
+Its task says so, and each answer it finishes or fails is its report (DECISIONS 224): the daemon writes the
+answer's files into the **parent's working copy** as `generated/<child>/<file>` (never over an existing file: `-2`,
+`-3`; every folder must be a plain directory inside the working copy, the file is created with `O_NOFOLLOW`; nothing
+is written for a read-only parent), then posts "`@parent` your helper `@child` finished: <its words>" with a list
+"Files in your working copy: generated/<child>/image-1.png (image/png, 1.0 MB)" and the files attached, and wakes the
+parent as for a summary. A model only ever reads the names, sizes and paths, never the bytes. Example:
+`spawn_agent {model: "google-vertex:gemini-3.1-flash-image", task: "a flat illustration of a pineapple cake"}`, then
+the parent uses `generated/<child>/image-1.png` in its npm work.
 
 ## 9. Context injection and compaction
 
@@ -343,7 +404,11 @@ Goal: far fewer tokens and much faster starts, most of all for small models.
    for High, a budgeted one for Basic (§7.1); history is the rolling summary plus a short window, not up to 200 raw
    messages (Moderate: 24); tool lists are the preset's subset.
 3. **Compaction** (`CompactionPolicy`, `mlc-agent::compaction`): when the estimated prompt passes `threshold_pct` of the
-   window the older part is summarized and replaced by the summary; the last `keep_recent_turns` exchanges stay whole
+   window, **capped at 128k tokens** (`WORKING_SET_CAP`: every step of a tool loop resends the whole prompt, so a 1M
+   window at 70 % meant 700k tokens per step), every tool output but the most recent `2 × keep_recent_turns` (4 to 16)
+   becomes a stub first, also inside the running tool loop (no model call; done only at the limit, so the prompt cache
+   breaks once per trim, not every step). If the prompt is still above 75 % of the limit, the older part is summarized
+   and replaced by the summary; the last `keep_recent_turns` exchanges stay whole
    and the cut never separates a tool call from its results. Defaults by preset (threshold, exchanges kept, exchanges
    before masking, characters of a tool result): Basic 70, 8, 6, 12,000; Moderate 50, 4, 2, 3,000; High 70, 10, 8,
    20,000. Settings `agents.compaction.enabled`, `.threshold` (10 to 95), `.model`; per-agent `tuning.compact`

@@ -106,8 +106,39 @@ pub struct DetectedKey {
     pub enabled: bool,
 }
 
-/// Providers whose shell-file key is used without being switched on: the ones the owner asked for.
-pub const AUTO_SHELL_KEYS: &[&str] = &["openrouter", "brave-search", "firecrawl"];
+/// Providers whose shell-file key is used without being switched on: the ones the owner asked for (Google: DECISIONS
+/// 222; a Google key is only ever shown on the provider its shape names, [`key_fits`]).
+pub const AUTO_SHELL_KEYS: &[&str] = &["openrouter", "brave-search", "firecrawl", "google-vertex", "google-ai-studio"];
+
+/// Providers that share key variables (`GEMINI_API_KEY`, `GOOGLE_API_KEY`) but take different keys: a Vertex AI
+/// Express key starts with `AQ.`, a Gemini API (AI Studio) key with `AIza`.
+const VERTEX: &str = "google-vertex";
+const AI_STUDIO: &str = "google-ai-studio";
+
+/// Does `key` belong to the catalog provider `slug`? Only a few providers share variable names with another one whose
+/// keys look different; for every other provider any key fits. A key found in the environment or a shell file is
+/// shown and used only on the provider it fits (DECISIONS 222). Looks at the first characters only.
+pub fn key_fits(slug: &str, key: &str) -> bool {
+    let vertex_key = key.trim_start().starts_with("AQ.");
+    match slug {
+        VERTEX => vertex_key,
+        AI_STUDIO => !vertex_key,
+        _ => true,
+    }
+}
+
+/// The provider a stored key of `slug` belongs to instead, when its shape says it is another one's (`None`: it is
+/// where it belongs). Used once at start to move a Vertex key that was saved under AI Studio.
+pub fn key_home(slug: &str, key: &str) -> Option<&'static str> {
+    match slug {
+        VERTEX if !key_fits(VERTEX, key) => Some(AI_STUDIO),
+        AI_STUDIO if !key_fits(AI_STUDIO, key) => Some(VERTEX),
+        _ => None,
+    }
+}
+
+/// Catalog providers with a key-shape rule ([`key_fits`]).
+pub const SHAPED_KEY_PROVIDERS: &[&str] = &[AI_STUDIO, VERTEX];
 
 /// A signed-in account (OAuth), as opposed to a key.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,5 +267,22 @@ mod tests {
         assert!(valid_key_id(DEFAULT_KEY));
         assert!(!valid_key_id("Default") && !valid_key_id("-x") && !valid_key_id(""));
         assert!(key_id_from_label(&"x".repeat(80)).is_some_and(|k| k.len() == 32));
+    }
+
+    #[test]
+    fn a_google_key_belongs_to_the_provider_its_shape_names() {
+        // Made-up values of the two shapes (never a real key in a test).
+        let (vertex, studio) = ("AQ.Ab8RN6_made_up_value_for_tests", "AIzaSyMadeUpValueForTests0123456789");
+        assert!(key_fits("google-vertex", vertex) && !key_fits("google-vertex", studio));
+        assert!(key_fits("google-ai-studio", studio) && !key_fits("google-ai-studio", vertex));
+        assert!(key_fits("openrouter", vertex) && key_fits("groq", studio), "no rule elsewhere");
+        assert_eq!(key_home("google-ai-studio", vertex), Some("google-vertex"));
+        assert_eq!(key_home("google-vertex", studio), Some("google-ai-studio"));
+        assert_eq!(key_home("google-vertex", vertex), None);
+        assert_eq!(key_home("openrouter", vertex), None);
+        for slug in SHAPED_KEY_PROVIDERS {
+            assert!(AUTO_SHELL_KEYS.contains(slug), "{slug}: its shell key is used without a switch");
+            assert!(crate::providers::find(slug).is_some(), "{slug} is a catalog row");
+        }
     }
 }

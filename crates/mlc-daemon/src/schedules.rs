@@ -185,14 +185,32 @@ fn post(core: &Arc<Core>, run: &ScheduleRun) -> bool {
             Ok(ch) if ch.kind == ChannelKind::Text => {
                 publish(core, ch.category, Room::channel(ch.id), &text);
             }
-            _ => post_system(core, &format!("{text}\n\n(Its channel no longer exists, so it is posted here.)")),
+            _ => orphaned(core, run, &text, "channel"),
         },
         ScheduleTarget::Agent { agent } => match resolve_agent(core, agent) {
             Some(info) => to_agent(core, &info, &text),
-            None => post_system(core, &format!("{text}\n\n(Its agent no longer exists, so it is posted here.)")),
+            None => orphaned(core, run, &text, "agent"),
         },
     }
     true
+}
+
+/// A run whose channel or agent is gone: posted once to the system channel, and the schedule is paused. Nobody
+/// reads its output any more, and an every-minute schedule left behind by a deleted agent otherwise posts to the
+/// system channel every minute, forever.
+fn orphaned(core: &Arc<Core>, run: &ScheduleRun, text: &str, what: &'static str) {
+    let id = run.schedule;
+    post_system(
+        core,
+        &format!("{text}\n\n(Its {what} no longer exists, so it is posted here, and schedule #{id} is paused: `mlc schedule resume {id}` runs it again, `mlc schedule remove {id}` deletes it.)"),
+    );
+    let core = core.clone();
+    tokio::spawn(async move {
+        match crate::subzero::proxy(&core, SzRequest::SchedulePause { id }).await {
+            Ok(_) => tracing::info!(schedule = %id, "paused a schedule whose {what} no longer exists"),
+            Err(e) => tracing::warn!(schedule = %id, "pausing a schedule whose target is gone: {}", e.message),
+        }
+    });
 }
 
 fn publish(core: &Arc<Core>, category: CategoryId, room: Room, text: &str) -> Message {

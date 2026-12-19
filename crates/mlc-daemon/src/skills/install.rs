@@ -77,7 +77,14 @@ pub(crate) async fn install(core: &Arc<Core>, agent: AgentId, source: &str, subd
     refuse_coordinator(&info.spec.name)?;
     let workdir = info.workdir.clone();
     let exists = |p: &str| clean_rel_path(p).map(|c| !c.is_empty() && workdir.join(c).is_dir()).unwrap_or(false);
-    let mut src = SkillSource::parse(source, &exists).map_err(RpcError::bad_request)?;
+    // A GitHub page of the skill (`…/blob/main/skills/x/SKILL.md`, `…/tree/main/skills/x`): the repository at that
+    // revision, and the folder as the subdirectory (agents paste these; the clone then failed as "not found").
+    let web = github_web_url(source);
+    let (source, subdir) = match &web {
+        Some((repo, rev, dir)) => (format!("{repo}#{rev}"), subdir.or((!dir.is_empty()).then_some(dir.as_str()))),
+        None => (source.to_string(), subdir),
+    };
+    let mut src = SkillSource::parse(&source, &exists).map_err(RpcError::bad_request)?;
     // An absolute folder. The owner may point at any folder of the disk (a skill in their own project, in
     // `~/.claude/skills`, ...): the copy is still scanned and pinned. An agent may only name a folder of the project it
     // works in, which is turned into the same folder of its working copy.
@@ -120,7 +127,7 @@ pub(crate) async fn install(core: &Arc<Core>, agent: AgentId, source: &str, subd
     let mut origin = SkillOrigin::default();
     let (root, label, repo_name): (PathBuf, String, String) = match &src {
         SkillSource::Git { url, rev } => {
-            let (repo, commit) = clone(core, &stage_dir, url, rev.as_deref()).await.map_err(RpcError::bad_request)?;
+            let (repo, commit) = clone(core, &stage_dir, url, rev.as_deref(), subdir).await.map_err(RpcError::bad_request)?;
             origin.url = Some(url.clone());
             origin.rev = rev.clone();
             origin.commit = commit;
@@ -266,10 +273,26 @@ pub(crate) async fn install(core: &Arc<Core>, agent: AgentId, source: &str, subd
 
 // ───────────────────────────── cloning ─────────────────────────────
 
-/// Clone `url` into `<staging>/repo` through the sandbox. Returns the checkout and its commit.
-async fn clone(core: &Arc<Core>, stage: &Path, url: &str, rev: Option<&str>) -> Result<(PathBuf, Option<String>), String> {
+/// `https://github.com/<o>/<r>/(blob|tree)/<rev>[/<path>]` as (repository URL, revision, folder): a `blob` path is a
+/// file, so its folder is taken. A branch with a `/` in its name cannot be told from the path; the first part is taken.
+fn github_web_url(s: &str) -> Option<(String, String, String)> {
+    let rest = s.trim().strip_prefix("https://github.com/")?;
+    let rest = rest.split(['?', '#']).next()?.trim_end_matches('/');
+    let mut parts = rest.splitn(5, '/');
+    let (owner, repo, kind, rev) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let path = parts.next().unwrap_or("");
+    if owner.is_empty() || repo.is_empty() || rev.is_empty() || !matches!(kind, "blob" | "tree") {
+        return None;
+    }
+    let dir = if kind == "blob" { path.rsplit_once('/').map(|(d, _)| d).unwrap_or("") } else { path };
+    Some((format!("https://github.com/{owner}/{repo}"), rev.to_string(), dir.to_string()))
+}
+
+/// Clone `url` into `<staging>/repo` through the sandbox. Returns the checkout and its commit. With `subdir`, only that
+/// folder is fetched (a sparse partial clone), so a skill in a large repository stays under the size cap.
+async fn clone(core: &Arc<Core>, stage: &Path, url: &str, rev: Option<&str>, subdir: Option<&str>) -> Result<(PathBuf, Option<String>), String> {
     let skills_root = core.cfg.skills_dir();
-    let plan = plan_git_clone(&CloneRequest { url, rev, staging: stage, allowed_root: &skills_root, git: None })?;
+    let plan = plan_git_clone(&CloneRequest { url, rev, staging: stage, allowed_root: &skills_root, git: None, sparse: subdir })?;
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let mut commit = None;
     let cap = mlc_skills::git::CLONE_MAX_BYTES;
@@ -285,7 +308,11 @@ async fn clone(core: &Arc<Core>, stage: &Path, url: &str, rev: Option<&str>) -> 
             let watch = overgrown(stage.to_path_buf(), cap);
             tokio::select! {
                 r = run_step(&core.skills, req) => r,
-                _ = watch => Err(format!("{url} is larger than {} MiB: not cloned", cap / (1024 * 1024))),
+                _ = watch => Err(format!(
+                    "{url} is larger than {} MiB: not cloned.{}",
+                    cap / (1024 * 1024),
+                    if subdir.is_none() { " Give the skill's folder as `subdir` (or paste the GitHub URL of that folder): then only that folder is fetched." } else { "" }
+                )),
             }
         }
         .map_err(|e| if e.contains("larger than") { e } else { mlc_skills::clone_error(url, &e, home.as_deref()) })?;
@@ -369,6 +396,22 @@ pub(crate) fn tree_bytes(dir: &Path, cap: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn github_pages_become_repo_rev_and_folder() {
+        let g = github_web_url;
+        let repo = "https://github.com/Misakago/langcore-live2d-studio".to_string();
+        assert_eq!(
+            g("https://github.com/Misakago/langcore-live2d-studio/blob/main/.agents/skills/nb3-live2d-studio/SKILL.md"),
+            Some((repo.clone(), "main".into(), ".agents/skills/nb3-live2d-studio".into()))
+        );
+        assert_eq!(g("https://github.com/Misakago/langcore-live2d-studio/tree/v2/skills/x/"), Some((repo.clone(), "v2".into(), "skills/x".into())));
+        assert_eq!(g("https://github.com/Misakago/langcore-live2d-studio/tree/main"), Some((repo.clone(), "main".into(), String::new())));
+        assert_eq!(g("https://github.com/o/r/blob/main/SKILL.md?plain=1"), Some(("https://github.com/o/r".into(), "main".into(), String::new())));
+        for not in ["https://github.com/o/r", "https://github.com/o/r.git", "https://github.com/o/r/issues/3", "https://gitlab.com/o/r/blob/main/x", "o/r"] {
+            assert_eq!(g(not), None, "{not}");
+        }
+    }
 
     #[test]
     fn tree_bytes_counts_and_stops() {

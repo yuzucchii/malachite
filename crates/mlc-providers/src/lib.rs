@@ -11,6 +11,7 @@ pub mod anthropic;
 pub mod catalog;
 pub mod compat;
 pub mod errors;
+pub mod gemini;
 pub mod hosted;
 pub mod intelligence;
 pub mod media_out;

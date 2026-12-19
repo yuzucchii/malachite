@@ -8,7 +8,8 @@
 //! Unix-domain sockets are reachable only inside the workdir and the sandbox's
 //! private `$TMPDIR` (never the daemon's control socket, tmux, browsers, …).
 //! Signals can only reach processes of the same sandbox, and LaunchServices /
-//! Apple Events (`open`, `osascript`) are unavailable.
+//! Apple Events (`open`, `osascript`) are unavailable (which is also why browser
+//! apps cannot start: commands get Playwright's headless shell, see [`crate::browsers`]).
 //! The child runs in its own process group, which is killed on timeout (and
 //! when background processes keep the output pipes open after the shell exits).
 //!
@@ -354,12 +355,14 @@ pub fn tool_env(req: &ExecRequest) -> Vec<(String, String)> {
     let mut t = tmp.to_string_lossy().into_owned();
     t.push('/');
     env.push(("TMPDIR".into(), t));
+    // Playwright / Puppeteer: the private browser registry and the headless Chromium launcher (`browsers.rs`).
+    env.extend(crate::browsers::env(&state_dir(req)));
     env
 }
 
-/// Create the private dirs and carry over the user's cargo configuration
-/// (registries, linkers): the copy is private, so editing it changes nothing
-/// outside the sandbox.
+/// Create the private dirs, carry over the user's cargo configuration
+/// (registries, linkers: the copy is private, so editing it changes nothing
+/// outside the sandbox) and prepare the headless Chromium ([`crate::browsers::prepare`]).
 fn prepare_state(req: &ExecRequest) {
     let cache = state_dir(req).join("cache");
     let cargo = cache.join("cargo");
@@ -374,6 +377,7 @@ fn prepare_state(req: &ExecRequest) {
             }
         }
     }
+    crate::browsers::prepare(&state_dir(req));
 }
 
 /// A directory that may be made writable: absolute, not `/`, not `$HOME` itself.
@@ -653,10 +657,21 @@ pub async fn exec_guarded(req: ExecRequest, read_only: &[PathBuf]) -> Result<Exe
             cmd.env_remove(k.as_ref());
         }
     }
-    if !req.env.iter().any(|(k, _)| k == "PATH")
-        && let Some(path) = tokio::task::spawn_blocking(login_path).await.ok().flatten()
-    {
-        cmd.env("PATH", path);
+    if !req.env.iter().any(|(k, _)| k == "PATH") {
+        let path = tokio::task::spawn_blocking(login_path).await.ok().flatten();
+        // The headless Chromium launcher (`chrome-headless-shell`) is a plain command.
+        let launcher = crate::browsers::launcher(&state_dir(&req));
+        match (req.sandboxed && launcher.is_file(), path) {
+            (true, path) => {
+                let rest = path.or_else(|| std::env::var("PATH").ok()).unwrap_or_default();
+                let dir = launcher.parent().unwrap_or(Path::new("/")).to_string_lossy().into_owned();
+                cmd.env("PATH", merge_paths(&dir, &rest));
+            }
+            (false, Some(path)) => {
+                cmd.env("PATH", path);
+            }
+            (false, None) => {}
+        }
     }
     for (k, v) in &req.env {
         cmd.env(k, v);

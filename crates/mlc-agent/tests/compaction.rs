@@ -111,7 +111,8 @@ fn stored(text: &str, upto: Option<MessageId>, generation: u32) -> StoredSummary
 }
 
 /// Small window and a big message: a few turns pass the threshold.
-fn small_window() -> AgentOptions { AgentOptions { context_window: Some(8_000), repo_map_budget: Some(0), ..Default::default() } }
+/// Room for the Basic system prompt (about 2,200 tokens since the working method) and a few big turns.
+fn small_window() -> AgentOptions { AgentOptions { context_window: Some(10_000), repo_map_budget: Some(0), ..Default::default() } }
 fn big() -> String { "lorem ipsum dolor sit amet ".repeat(80) }
 
 #[tokio::test]

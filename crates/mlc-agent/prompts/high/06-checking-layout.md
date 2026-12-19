@@ -82,6 +82,6 @@ elif cmd == "ascii": # ascii <name> [columns]: luminance map, shows panels, gaps
         print("".join(ramp[lum(x, y) * 9 // 255] for x in range(step // 2, w, step)).rstrip())
 ```
 * If you can view images (the `Read` tool of Claude Code reads a PNG), convert and look at it; crop to the area that matters, the full window is large (the capture is in device pixels, 2x on Retina).
-* The harness's file-reading tool cannot show images ("binary file"). Then rely on level 1 and the `ascii` map.
+* The harness's file-reading tool cannot show images (it answers "PNG image, WxH … text only"). Then rely on level 1 and the `ascii` map.
 * A box where an icon should be: wrong code point, or a root without `ui_font()`. Text cut at a pane edge: missing `min_w_0()` / `truncate()`.
 * Look at what you changed, not the whole app; say in your note what you verified. Keep the scratch crate and images out of the commit.

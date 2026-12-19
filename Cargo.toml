@@ -153,6 +153,19 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 2
+# gpui's layout, text shaping and painting run on every frame: its debug assertions and the std precondition
+# checks they switch on cost about a third of a frame (docs/perf.md). Dependencies only; our crates keep theirs.
+debug-assertions = false
+overflow-checks = false
+
+# Tests find elements by GPUI's debug selectors, which gpui records only with debug assertions on
+# (`InteractiveElement::debug_selector`): `cargo test` keeps them for gpui, or every UI test that looks an element up
+# fails. Its proc macros must agree with it and do not follow the test profile, so they keep theirs everywhere (compile
+# time only, no cost when the app runs).
+[profile.test.package.gpui]
+debug-assertions = true
+[profile.dev.package.gpui-macros]
+debug-assertions = true
 
 # The `frost-blur` feature's soften() walks the whole window per popup; ~10x slower unoptimized.
 [profile.dev.package.mlc-ui-theme]

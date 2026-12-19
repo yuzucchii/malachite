@@ -106,6 +106,25 @@ async fn refresh_skills(core: &Core, st: &mut ChatState, w: &mut MessageWriter, 
     block
 }
 
+/// Steps left in a turn at which the model is told to wrap up.
+const STEPS_LEFT_WARNING: u32 = 4;
+
+/// Turns used to end at the step cap with no word to the owner (six of sixteen long turns in one project). The
+/// results of the step `left` steps before the cap carry a notice: a warning at [`STEPS_LEFT_WARNING`], and at 1 that
+/// the next answer is the report (of its tool calls only `finish_task` runs). Appended to the last result, so the cached prefix of
+/// the conversation stays as it is.
+fn step_notice(results: &mut [Content], left: u32) {
+    let note = match left {
+        1 => "[Malachite: this turn's steps are used up. Your next answer is the last one of the turn: no tool runs in it except `finish_task`. Write your report now, in the owner's language: what is done (with the check that showed it), what is not, and the next step or the one question you need answered. If another agent spawned you, give that report to `finish_task`.]".to_string(),
+        STEPS_LEFT_WARNING => format!("[Malachite: {} more steps with tools are left in this turn, then you report. Finish a part that works; do not start anything new.]", left - 1),
+        _ => return,
+    };
+    if let Some(Content::ToolResult { output, .. }) = results.iter_mut().rev().find(|c| matches!(c, Content::ToolResult { .. })) {
+        output.push_str("\n\n");
+        output.push_str(&note);
+    }
+}
+
 fn push_text(content: &mut Vec<Content>, t: &str) {
     if let Some(Content::Text { text }) = content.last_mut() {
         text.push_str(t);
@@ -202,13 +221,20 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         let ctx = core.ctx();
         let system = inject::system(st.repo_map.as_deref(), &mut st.inject, &ctx, inject::SpecTexts { role: spec_prompt.as_deref(), soul: soul.as_deref(), skills: skills_text.as_deref() }, &prompt_opts, role.as_deref(), &eff);
 
-        // Compaction at the threshold.
+        // Compaction at the threshold (a share of the window, at most `compaction::WORKING_SET_CAP`): old tool outputs
+        // are trimmed first (no model call); the older part is summarized only when that does not leave room.
         let est = estimate_tokens(&system) as u64 + compaction::estimate_turns(&st.transcript) + tools_tokens;
-        if compaction::due(&eff, est, st.last_prompt_tokens, window)
-            && let Err(()) = compaction::compact(core, st, &mut w, window, &cancel, &eff).await {
-                outcome = Outcome::Cancelled;
-                break;
-            }
+        if compaction::due(&eff, est, st.last_prompt_tokens, window) {
+            let saved = compaction::trim_tool_results(&mut st.transcript, &eff);
+            compaction::note_trimmed(&mut st.compaction, saved);
+            let prompt = est.max(st.last_prompt_tokens);
+            st.last_prompt_tokens = st.last_prompt_tokens.saturating_sub(saved);
+            if compaction::needs_summary(&eff, prompt, saved, window)
+                && let Err(()) = compaction::compact(core, st, &mut w, window, &cancel, &eff).await {
+                    outcome = Outcome::Cancelled;
+                    break;
+                }
+        }
 
         let req = ChatRequest {
             model: model.clone(),
@@ -333,6 +359,26 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
             };
             break;
         }
+        // The last step of the turn is the report (it was told so with the results of the step before): its words
+        // are kept and the turn ends. Of the tools it asks for only `finish_task` runs, the way a spawned agent's
+        // report reaches its parent.
+        if step >= max_steps && !calls.is_empty() {
+            calls.retain(|(_, name, _)| name == "finish_task");
+            calls.truncate(1);
+            content.retain(|c| match c {
+                Content::Text { .. } => true,
+                Content::ToolCall { call_id, .. } => calls.first().is_some_and(|(id, _, _)| id == call_id),
+                _ => false,
+            });
+            if calls.is_empty() {
+                if content.is_empty() {
+                    w.text(&format!("\n\n_(Stopped after {max_steps} steps. Send a message to continue.)_"));
+                } else {
+                    st.transcript.push(Turn { role: Role::Assistant, content });
+                }
+                break;
+            }
+        }
         if !content.is_empty() {
             st.transcript.push(Turn { role: Role::Assistant, content });
         }
@@ -442,6 +488,9 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
             st.transcript.push(Turn { role: Role::User, content: results });
             outcome = Outcome::Cancelled;
             break 'steps;
+        }
+        if finish.is_none() && !waiting {
+            step_notice(&mut results, max_steps.saturating_sub(step));
         }
         st.transcript.push(Turn { role: Role::User, content: results });
         if finish.is_some() {

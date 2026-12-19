@@ -37,7 +37,7 @@ fn shell(s: Shell, body: AnyElement, footer: Option<AnyElement>, cx: &App) -> An
     let c = &t.colors;
     // In the review panel the card fills the panel: its body is the one thing that scrolls and the answer buttons
     // stay pinned below it. Everywhere else it takes its natural height (the chat list is the only scroller).
-    let fill_h = f32::from_bits(FILL_CARD.load(std::sync::atomic::Ordering::Relaxed));
+    let fill_h = FILL_CARD.get();
     let fill = fill_h > 0.;
     let card = div()
             .id(eid("decision-card", s.id, 0))
@@ -78,8 +78,12 @@ fn shell(s: Shell, body: AnyElement, footer: Option<AnyElement>, cx: &App) -> An
     if fill { card.into_any_element() } else { content_row(card).into_any_element() }
 }
 
-/// While the review panel builds its card: the card's maximum height in pixels, as `f32` bits (0 = not in the panel; see `shell`).
-static FILL_CARD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+thread_local! {
+    /// While the review panel builds its card: the card's maximum height in pixels (0 = not in the panel; see `shell`).
+    /// Per thread, as views are built on the thread of their app: a process-wide value let parallel tests' panels
+    /// read each other's height.
+    static FILL_CARD: std::cell::Cell<f32> = const { std::cell::Cell::new(0.) };
+}
 
 /// The first 12 characters of a content hash (the daemon sends the whole digest).
 fn short_hash(h: &str) -> String { h.chars().take(12).collect() }
@@ -294,9 +298,9 @@ impl ChatWidget {
         let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
         // The panel leaves a margin around it and a row for the close button; the card takes the rest at most.
         let (panel_w, card_h) = ((vw - 48.).clamp(260., 760.), (vh - 80. - 40.).max(140.));
-        FILL_CARD.store(card_h.to_bits(), std::sync::atomic::Ordering::Relaxed);
+        FILL_CARD.set(card_h);
         let card = self.pending_card(&d, cx);
-        FILL_CARD.store(0, std::sync::atomic::Ordering::Relaxed);
+        FILL_CARD.set(0.);
         let weak = cx.entity().downgrade();
         let close = {
             let weak = weak.clone();

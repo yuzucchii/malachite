@@ -295,6 +295,35 @@ async fn other_providers_are_tested_against_their_model_list_and_gateway_only_on
 }
 
 #[tokio::test]
+async fn a_vertex_express_key_is_tested_with_count_tokens_and_a_studio_key_is_refused_there() {
+    setup();
+    let h = Harness::start().await;
+    let fake = Fake::start(200, r#"{"totalTokens":1}"#).await;
+    let vertex = ProviderId::from_slug("google-vertex");
+    h.ok(Request::SetProviderConfig { provider: vertex.clone(), base_url: Some(Some(format!("{}/v1/publishers/google", fake.url))) }).await;
+    // A Google AI Studio key (AIza...) is not one of Vertex AI's: the refusal says where it goes, without the key.
+    let e = h.set_key(&vertex, None, "AIzaSyD-0123456789abcdefghijklmnopqrstu", false).await.expect_err("a misfit");
+    assert!(e.message.contains("google-ai-studio") && !e.message.contains("AIzaSyD-0123"), "{e}");
+    h.set_key(&vertex, None, "AQ.Ab8RN6-0123456789abcdefghijklmnop", false).await.unwrap();
+
+    // No model list to read: countTokens of a model that works with Express keys, the key in its header.
+    let Response::KeyChecked(c) = h.ok(Request::TestKey { provider: vertex.clone(), slot: None }).await else { panic!() };
+    assert!(c.ok, "{c:?}");
+    let req = fake.requests().remove(0);
+    assert!(req.starts_with("post /v1/publishers/google/models/gemini-") && req.contains(":counttokens "), "{req}");
+    assert!(req.contains("x-goog-api-key: aq.ab8rn6-0123456789abcdefghijklmnop") && !req.contains("authorization"), "{req}");
+
+    // Google answers a bad key with 400; other statuses as for every provider.
+    fake.set(400, r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"reason":"API_KEY_INVALID"}]}}"#);
+    let Response::KeyChecked(c) = h.ok(Request::TestKey { provider: vertex.clone(), slot: None }).await else { panic!() };
+    assert!(!c.ok && c.message.contains("rejected"), "{c:?}");
+    fake.set(429, "{}");
+    let Response::KeyChecked(c) = h.ok(Request::TestKey { provider: vertex.clone(), slot: None }).await else { panic!() };
+    assert!(!c.ok && c.message.contains("rate limiting"), "{c:?}");
+    h.assert_never_said(&["AQ.Ab8RN6-0123456789abcdefghijklmnop", "AIzaSyD-0123456789abcdefghijklmnopqrstu"]);
+}
+
+#[tokio::test]
 async fn the_search_providers_are_tested_through_their_own_clients() {
     setup();
     let h = Harness::start().await;

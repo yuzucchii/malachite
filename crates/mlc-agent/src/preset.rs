@@ -1,15 +1,18 @@
 //! The system prompt per guardrail preset (docs/specs/providers.md §7). **Owner: package GR1 (`preset-prompts`);
 //! the harness guide of the High preset is written by GR2 as `prompts/high/*.md`.**
 //!
-//! * Basic: lean. Who you are, where you work, the facts about the harness that cannot be guessed, the tool list.
-//!   Nothing about how to work: the agent finds its own way.
+//! * Every preset: the working method of `prompts/method.md` right after the identity (understand, look first, plan,
+//!   small checked steps, debug from evidence, claim only what was seen, stop at the right time; habits; how to talk
+//!   to people). The owner asked for the sharpest agents a model allows, so even Basic is told how to work.
+//! * Basic: lean otherwise. Who you are, where you work, the facts about the harness that cannot be guessed, the tool
+//!   list.
 //! * Moderate: terse and imperative, numbered rules a small model can follow without reasoning about them.
 //! * High: Moderate plus the harness guide for building widgets and the GUI, as one stable (cacheable) block.
 //!
 //! Every preset carries the orchestration guidance (clear purpose, phases, targeted tasks for spawned agents), sized
 //! to its audience: one paragraph for Basic, six numbered rules for Moderate, worked examples in the High guide.
 //!
-//! The words live in `prompts/{basic,moderate}.md` (`include_str!`), split into `@@name` segments; this module
+//! The words live in `prompts/{method,basic,moderate}.md` (`include_str!`), split into `@@name` segments; this module
 //! fills the few per-agent values in and joins the segments. Providers cache the prefix of a request, so the result
 //! is a pure function of its inputs: no clock, no randomness, no map iteration.
 
@@ -19,6 +22,9 @@ use mlc_protocol::{GuardrailPreset, PermissionMode};
 
 const BASIC: &str = include_str!("../prompts/basic.md");
 const MODERATE: &str = include_str!("../prompts/moderate.md");
+/// How to work (understand, look, plan, small checked steps, evidence, honest reports) and how to talk to people:
+/// the same for every preset, right after the identity.
+const METHOD: &str = include_str!("../prompts/method.md");
 
 /// Prefix of Malachite's tools as Claude Code sees them over MCP.
 const MCP_PREFIX: &str = "mcp__malachite__";
@@ -41,7 +47,7 @@ fn assemble(preset: GuardrailPreset, external: bool, ctx: &AgentCtx, opts: &Prom
     let extra = tools_extra(preset, external, opts);
     let workdir = ctx.workdir.display().to_string();
     let mode = mode_text(preset, ctx.mode);
-    let note = workspace_note(&workdir, opts.project_root.as_deref());
+    let note = workspace_note(&workdir, opts.project_root.as_deref(), external);
     let vars: [(&str, &str); 8] = [
         ("name", &ctx.name),
         ("workdir", &workdir),
@@ -56,6 +62,7 @@ fn assemble(preset: GuardrailPreset, external: bool, ctx: &AgentCtx, opts: &Prom
     let sfx = if external { "_external" } else { "" };
 
     let mut parts = vec![pick(&format!("identity{sfx}"))];
+    parts.push(render(segment(METHOD, &format!("method{sfx}")), &vars));
     if preset != GuardrailPreset::Basic {
         parts.push(pick(&format!("rules{sfx}")));
     }
@@ -115,13 +122,17 @@ fn tools_extra(preset: GuardrailPreset, external: bool, opts: &PromptOptions) ->
 }
 
 /// Where the agent is, where the project is, and how the shell behaves: the things agents were seen hunting for
-/// (their own workspace, `node`, a place to `git clone` into).
-fn workspace_note(workdir: &str, root: Option<&str>) -> String {
+/// (their own workspace, `node`, a place to `git clone` into, a browser). The browser line is about the harness's own
+/// `bash` (mlc-policy `browsers.rs`), so Claude Code agents, whose Bash runs elsewhere, do not get it.
+fn workspace_note(workdir: &str, root: Option<&str>, external: bool) -> String {
     let mut s = match root {
         Some(root) => format!("- Your workspace `{workdir}` is a private copy of the owner's project (`{root}`): a path under `{root}/` is the same relative path here. Use relative paths; do not look for the project elsewhere on the disk.\n"),
         None => format!("- Your workspace is `{workdir}`; your shell starts there.\n"),
     };
-    s.push_str("- Shell: `bash -lc` with the owner's login PATH (`node`, `bun`, `cargo` are found; if not, `command -v <name>` once, never search `~/.nvm`; `source ~/.zshrc` does nothing). Writes go in the workspace only; the network works. `git clone https://host/o/r [dir]` must be alone on its line (no `&&`, pipes, `2>&1`). If the sandbox refuses something, say so; do not work around it.\n- If a task or skill step needs a model run (an LLM or image-model call, a script with an API key), prefer an agent: spawn one on that model with a complete task and end your turn; do not run it yourself or ask for the key.");
+    s.push_str("- Shell: `bash -lc` with the owner's login PATH (`node`, `bun`, `cargo` are found; if not, `command -v <name>` once, never search `~/.nvm`; `source ~/.zshrc` does nothing). Writes go in the workspace only; the network works. `git clone https://host/o/r [dir]` must be alone on its line (no `&&`, pipes, `2>&1`).\n- A model run (an LLM, image or audio model, a script that needs an API key) is not yours to do: spawn an agent on that model with the complete prompt and end your turn. An image model's files land in your workspace under `generated/<its name>/` and its report gives the paths.");
+    if !external {
+        s.push_str("\n- Browser: `chrome-headless-shell` (headless Chromium, GPU WebGL; `CHROME_PATH` for scripts and Playwright `executablePath`). Browser apps cannot start here. One command: `npx vite preview & sleep 2; chrome-headless-shell --screenshot=s.png http://localhost:4173`.");
+    }
     s
 }
 
@@ -247,43 +258,65 @@ mod tests {
         }
     }
 
-    #[test]
-    fn moderate_stays_inside_its_token_budget() {
-        let dir = tempfile::tempdir().unwrap();
-        let c = ctx(dir.path());
-        // A path as long as the real data dir gives: ~/Library/Application Support/malachite/agents/<uuid>/work.
-        let mut c = c;
+    /// A path as long as the real data dir gives: ~/Library/Application Support/malachite/agents/<uuid>/work.
+    fn long_ctx() -> AgentCtx {
+        let mut c = ctx(Path::new("/x"));
         c.workdir = "/Users/someone/Library/Application Support/malachite/agents/0190a1b2-aaaa-7000-8000-123456789abc/work".into();
-        for external in [false, true] {
-            let p = if external {
-                external_prompt(GuardrailPreset::Moderate, &c, &PromptOptions::default())
-            } else {
-                system_prompt(GuardrailPreset::Moderate, &c, &PromptOptions::default())
-            };
-            let tokens = estimate_tokens(without_tools(&p));
-            assert!(tokens < 1180, "Moderate (external: {external}) is {tokens} tokens without the tool list");
+        c
+    }
+
+    /// Prompt tokens before the tool list, the per-step cost a provider caches. The method made them larger on
+    /// purpose (the owner wants the sharpest agents a model allows); these ceilings keep them from creeping.
+    #[test]
+    fn every_preset_stays_inside_its_token_budget() {
+        let c = long_ctx();
+        let opts = PromptOptions { decisions: true, skills: true, media: true, ..Default::default() };
+        for (preset, ceiling) in [(GuardrailPreset::Basic, 2300), (GuardrailPreset::Moderate, 2600)] {
+            for external in [false, true] {
+                let p = if external { external_prompt(preset, &c, &opts) } else { system_prompt(preset, &c, &opts) };
+                let tokens = estimate_tokens(without_tools(&p));
+                assert!(tokens <= ceiling, "{preset:?} (external: {external}) is {tokens} tokens without the tool list");
+            }
         }
     }
 
     #[test]
-    fn basic_is_lean_and_gives_no_process() {
+    fn every_preset_is_told_how_to_work() {
         let dir = tempfile::tempdir().unwrap();
         let c = ctx(dir.path());
-        let text = system_prompt(GuardrailPreset::Basic, &c, &PromptOptions::default());
-        // The spawning paragraph is the one place Basic is told how to organise work (it is a deliberate
-        // exception: handing out vague tasks is the failure it prevents); everywhere else Basic is not lectured.
-        let paragraph = segment(BASIC, "orchestration");
-        let p = text.to_lowercase().replace(&render(paragraph, &[("p", "")]).to_lowercase(), "");
-        assert!(p.len() < text.len(), "the orchestration paragraph is in Basic's prompt");
-        for word in ["first,", "step 1", "checklist", "1. ", "you must always", "before you edit", "read the file first", "phase", "wave", "acceptance"] {
-            assert!(!p.contains(word), "Basic must not say how to work ({word:?}):\n{p}");
+        for preset in ALL {
+            let chat = system_prompt(preset, &c, &PromptOptions::default());
+            let ext = external_prompt(preset, &c, &PromptOptions::default());
+            for (kind, p) in [("chat", &chat), ("external", &ext)] {
+                for must in ["Claim only what", "language of the owner's messages", "Never look for API keys", "Never delete or weaken a test"] {
+                    assert!(p.contains(must), "{preset:?} {kind}: {must:?} missing");
+                }
+            }
+            // The method comes right after the identity, before the harness facts.
+            let (m, f) = (chat.find("## How you work").unwrap(), chat.find("## The harness").unwrap());
+            assert!(m < f, "{preset:?}: the method comes first");
+            for step in ["**The owner's newest message comes first.**", "**Understand.**", "**Look first.**", "**Plan, then small checked steps.**", "**Debug from evidence.**", "**Get what you need.**", "**Report, then stop.**"] {
+                assert!(chat.contains(step), "{preset:?}: {step}");
+            }
         }
-        let tokens = estimate_tokens(without_tools(&text));
-        // The merge guideline alone is ~270 tokens (the harness needs it in the prompt); the spawning paragraph ~170 more; the rest stays small.
-        assert!(tokens <= 1180, "Basic is {tokens} tokens without the tool list");
-        // Moderate is where the process lives.
+        // Moderate adds the rules the guard enforces.
         let m = system_prompt(GuardrailPreset::Moderate, &c, &PromptOptions::default());
-        assert!(m.contains("1. ") && m.contains("Read a file before you edit it"));
+        assert!(m.contains("1. Read a file before you edit it") && m.contains("at most 32 steps"));
+        assert!(!system_prompt(GuardrailPreset::Basic, &c, &PromptOptions::default()).contains("at most 32 steps"), "Basic has no step cap");
+    }
+
+    /// `cargo test -p mlc-agent preset::tests::print_prompts -- --ignored --nocapture` shows what each preset sends.
+    #[test]
+    #[ignore]
+    fn print_prompts() {
+        let c = long_ctx();
+        let opts = PromptOptions { decisions: true, skills: true, media: true, project_root: Some("/Users/someone/code/app".into()), ..Default::default() };
+        for preset in [GuardrailPreset::Basic, GuardrailPreset::Moderate] {
+            for external in [false, true] {
+                let p = if external { external_prompt(preset, &c, &opts) } else { system_prompt(preset, &c, &opts) };
+                println!("===== {preset:?} external={external}: {} tokens before the tools\n{p}\n", estimate_tokens(without_tools(&p)));
+            }
+        }
     }
 
     #[test]
