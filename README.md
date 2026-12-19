@@ -26,8 +26,11 @@ Agents keep running when you close the window. The app and the CLI are just clie
 Models:
 
 * **OpenAI**: ChatGPT-subscription sign-in (the Codex "Sign in with ChatGPT" flow).
-* **Anthropic**: only through the official `claude` CLI (Claude Code) running headless, with
-  your own `claude` login. Malachite never reads or reuses Claude credentials.
+* **Anthropic**: by default through the official `claude` CLI (Claude Code) running headless, with
+  your own `claude` login. Malachite never reads or reuses Claude subscription credentials. An Anthropic API key
+  or OpenRouter can run Claude too.
+* **OpenRouter** (one key, every model it lists) and **135 providers' own APIs** (86 have one Malachite knows):
+  API keys. See [Providers and keys](#providers-and-keys).
 * **xAI** and **custom OpenAI-compatible** providers: API key.
 * **`custom:mock`**: a built-in echo backend that needs no account. Use it to try everything out.
 
@@ -64,7 +67,7 @@ cargo run -p mlc-ui-app --bin malachite -- --mock   # UI on in-memory demo data,
 ## Data and configuration
 
 Everything lives in one data dir: `~/Library/Application Support/malachite`, or `$MLC_HOME` if
-set. It holds the SQLite database, the daemon socket and log, OAuth tokens (0600 files), the
+set. It holds the SQLite database, the daemon socket and log, OAuth tokens and API keys (0600 files), the
 optional `policy.toml`, and for each project its VCS store, code index and the agents' working
 copies. `MLC_SOCKET` overrides the socket path.
 
@@ -77,8 +80,66 @@ Useful environment variables:
 | `MLC_NO_AUTOSTART=1`  | `mlc` does not start `mlcd` by itself.                         |
 | `MLC_UI_MOCK=1`       | `malachite` uses in-memory mock data (same as `--mock`).        |
 | `MLC_TOKEN_STORE=keychain` | Keep OAuth tokens in the macOS Keychain instead of files. |
-| `XAI_API_KEY`         | Fallback API key for xAI.                                      |
+| `XAI_API_KEY`         | Fallback API key for xAI (other providers: see below).         |
+| `MLC_SHELL_HOME`      | Read provider keys from this directory's shell files (`MLC_HOME` runs do not read your real ones). |
 | `RUST_LOG`            | Log filter for `mlcd` and `malachite`.                         |
+
+## Providers and keys
+
+**Two ways to reach a model.** *OpenRouter* is a gateway: one key reaches every model it lists (about 480 models,
+135 providers). *Direct providers* are reached with their own key and their own API: 86 of those 135 have a documented
+first-party API that Malachite knows (Together, Groq, DeepSeek, Z.AI, Mistral, Cerebras, Anthropic, ...); the others are
+reached through OpenRouter only. A model chosen under one provider stays on it: Malachite never quietly retries on the
+other path, because model ids and accounts differ. Providers are written `openrouter`, `hosted:<slug>` or just the slug
+(`groq`, `z-ai`).
+
+```sh
+mlc keys set openrouter -                 # reads the key from stdin, so it stays out of your shell history
+mlc keys set deepseek - --label work      # a second key for the same provider: `--label`, then `mlc keys use deepseek work`
+mlc keys ls                               # which providers have keys (only the last four characters are shown)
+mlc keys test openrouter                  # one cheap authenticated call; also reports OpenRouter credit
+mlc providers ls                          # every provider: reached directly, through OpenRouter, or not at all yet
+mlc models --search deepseek --detail     # effort levels, thinking switch, tools, price, intelligence, fast mode
+```
+
+The same is in the app: Settings, **API keys & search** (cmd-5 in Settings). A key you type is held in a masked field
+only until it is saved.
+
+* **Keys from your shell files.** `mlcd` is started by a LaunchAgent and does not see what `~/.zshrc` exports, so
+  Malachite reads `~/.zshenv`, `~/.zprofile`, `~/.zshrc`, `~/.bash_profile`, `~/.bashrc` and `~/.profile` as text and
+  picks up literal lines such as `export OPENROUTER_API_KEY="..."` (also `OPEN_ROUTER_API_KEY`, `DEEPSEEK_API_KEY`,
+  `FIRECRAWL_API_KEY`, ... the names `mlc providers show <provider>` lists). It never runs your shell: a line with a
+  `$`, a command substitution or anything else that is not a plain literal is ignored whole. Detected keys work at
+  once; `mlc keys import` (or "Save to Malachite" in the app) copies them into Malachite so the file stops mattering.
+* **Where keys are stored.** In the data dir, `auth/` (files mode 0600): the first key of a provider is
+  `auth/<provider>.json`, further named keys are under `auth/keys/<provider>/`. A provider can have several keys, one
+  active; an agent can use a specific one (`mlc agent set @name --key work`). Agents cannot read these files.
+  A key is never printed, logged or sent back to a client.
+* **Web search.** `web_search` and `web_fetch` are offered to agents once there is a key for **Brave Search**
+  (`BRAVE_SEARCH_API_KEY` or `BRAVE_API_KEY`) or **Firecrawl** (`FIRECRAWL_API_KEY`). Search uses Brave, else Firecrawl
+  (setting `search.provider`); reading a page uses Firecrawl, else a guarded plain HTTPS fetch that refuses private and
+  local addresses. Page text reaches the model marked as untrusted.
+* **Claude.** The `claude` CLI is still the default for Claude models. An Anthropic API key (`anthropic` ->
+  `hosted:anthropic`) and OpenRouter can run Claude as well; Malachite never reads your Claude subscription login.
+
+**Effort, thinking and fast mode.** What a model offers comes from its data: some have `low` to `max`, some only
+on/off, some cannot be switched off. Pick them in the model picker (cmd-shift-M) or
+`mlc agent set @name --effort high --thinking on --fast on`; an agent moved to another model is mapped to the nearest
+level it has. Fast mode switches on only where the model has a faster tier and never makes a request fail.
+
+**Guardrail presets.** *Basic* is free: a lean prompt and every tool, for capable models. *Moderate* is guarded for
+small and medium models: terse rules, a curated tool set, repaired tool arguments, read-before-edit, loop and size
+limits, and a very small context. *High* is Moderate plus the guide to building Malachite's own widgets and GUI. The
+default comes from the model's Artificial Analysis Intelligence Index (27 and up: Basic, otherwise Moderate; unknown:
+Moderate), and agents in the Malachite system category get High. Override per agent with `--guardrails`, or for all
+with `mlc setting agents.guardrails.default moderate`. Long conversations are summarized for the model when they pass
+a share of its window (Settings, Agents & context); the conversation itself is never deleted. `mlc agent summarize
+@name` or `/compact` does it now.
+
+**Spawning and firing.** Every agent can spawn others (`spawn_agent`): up to 2 levels deep, 6 live children each, 24
+per project (settings `agents.spawn.*`). A child gets its own room and branch, and its summary comes back to the parent
+as a message. A weak agent can be let go (`mlc agent fire @name --reason "..."`, or Fire in the app): it stops, its
+room, history and branch stay, and `mlc agent rehire` takes it back.
 
 ## First run
 
@@ -99,6 +160,9 @@ mlc login openai                  # opens the browser for ChatGPT sign-in (local
 mlc login xai --api-key -         # reads an xAI API key from stdin ("" removes it)
 mlc auth                          # sign-in state of every provider
 ```
+
+Provider API keys (OpenRouter, Anthropic, DeepSeek, Brave, ...) are covered in
+[Providers and keys](#providers-and-keys).
 
 **Claude Code prerequisites.** Install Anthropic's `claude` CLI (Malachite looks on `PATH`,
 then in `~/.local/bin/claude`) and sign in once by running `claude` in a terminal. Malachite
@@ -131,6 +195,7 @@ mlc tail 'myproj/#general'
 # real agents
 mlc agent spawn myproj -p openai --forum tasks --title "Fix the parser" --prompt "Fix the failing parser test"
 mlc agent spawn myproj -p claude-code -m sonnet --name claude --chat   # new #claude channel, then an interactive chat
+mlc agent spawn myproj -p openrouter -m deepseek/deepseek-v4.1-flash --name cheap   # any provider with a key (see Providers and keys)
 mlc chat @claude                       # streamed replies with inline permission prompts
 mlc agent ls
 mlc agent mode @claude full-auto       # read-only | workspace-write | full-auto
@@ -208,7 +273,9 @@ Keys: `cmd-k` jump to any room or agent, `cmd-n` new agent, `cmd-shift-n` new pr
 * Tested on macOS only. The sandbox (`sandbox-exec`) and the default paths are macOS-specific.
 * Nothing has been run against the live ChatGPT, xAI or Claude Code services. The OpenAI
   request format follows the open-source Codex CLI; the Claude Code stream-json and permission-tool
-  protocol follow the documented SDK and are tested only with canned output.
+  protocol follow the documented SDK and are tested only with canned output. The same holds for OpenRouter,
+  the direct providers, the Anthropic API, Brave Search and Firecrawl: their request formats follow each provider's
+  documentation and are tested against local fake servers only.
 * While Claude Code waits for a permission answer, its agent still shows "Thinking". The request
   appears in the chat (as a card above the composer), in the Agents panel and in `mlc perm ls`.
 * Each project has one code index, built from your project directory. Agents' uncommitted or

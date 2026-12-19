@@ -221,6 +221,7 @@ impl ChatWidget {
             .w_full()
             .flex()
             .flex_col()
+            .children(self.performance.as_ref().map(|(_, panel)| div().flex_none().w_full().pb(px(8.)).child(panel.clone())))
             .child(self.activity_controls(cx));
         if self.activity.rows.is_empty() {
             let filtered = self.activity.filter != Filter::All;

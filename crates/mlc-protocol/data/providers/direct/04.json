@@ -1,1 +1,289 @@
-{}
+{
+  "inception": {
+    "kind": "chat",
+    "key_url": "https://platform.inceptionlabs.ai/dashboard/api-keys",
+    "key_env": [
+      "INCEPTION_API_KEY"
+    ],
+    "aliases": [
+      "inceptionlabs",
+      "mercury"
+    ],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.inceptionlabs.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://docs.inceptionlabs.ai/get-started/get-started",
+      "notes": "Mercury models; reasoning_effort is shown in the docs examples. The docs state the Mercury API is winding down and stays available through 2026-12-28. models_path: anonymous GET answered 200; the docs page does not describe it."
+    }
+  },
+  "inceptron": {
+    "kind": "chat",
+    "key_url": "https://console.inceptron.io",
+    "key_env": [
+      "INCEPTRON_API_KEY"
+    ],
+    "aliases": [],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.inceptron.io/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://docs.inceptron.io/",
+      "notes": "The docs list no reasoning parameter, so no effort is sent. Key creation: 'API Keys' section of the account dashboard (console link taken from the site header)."
+    }
+  },
+  "inferact-vllm": {
+    "kind": "chat",
+    "key_env": [],
+    "aliases": [
+      "inferact"
+    ],
+    "vendor_ids": [],
+    "notes": "Managed vLLM from the vLLM creators; no public API documentation or endpoint could be found (inferact.ai carries only announcements), so it is reached through OpenRouter only."
+  },
+  "inference-net": {
+    "kind": "chat",
+    "key_url": "https://inference.net/dashboard/api-keys",
+    "key_env": [
+      "INFERENCE_API_KEY"
+    ],
+    "aliases": [
+      "inference",
+      "inferencenet"
+    ],
+    "vendor_ids": [
+      "inference-net"
+    ],
+    "direct": {
+      "base_url": "https://api.inference.net/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://inference.net/docs/api/quickstart/",
+      "notes": "Bearer key. A US-only host exists (https://us.api.inference.net/v1). reasoning_effort accepts none..max per https://inference.net/docs/api/reasoning."
+    }
+  },
+  "infermatic": {
+    "kind": "chat",
+    "key_env": [],
+    "aliases": [
+      "totalgpt"
+    ],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.totalgpt.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "dialect": "none",
+      "docs_url": "https://infermatic.ai/",
+      "notes": "Base URL from the 'OpenAI-compatible API' section of infermatic.ai (needs a plan with API access). No variable name, key page or model-list path is documented, so models_path is left out; the host answers 401 anonymously."
+    },
+    "notes": "Key is created in the account on infermatic.ai; the exact page is not documented."
+  },
+  "inflection": {
+    "kind": "chat",
+    "key_env": [],
+    "aliases": [
+      "pi",
+      "inflection-ai"
+    ],
+    "vendor_ids": [],
+    "notes": "Developer portal https://developers.inflection.ai documents only its own endpoint (POST /external/api/inference, bearer token issued by Inflection, host not stable across sources), not an OpenAI-compatible chat API, so it is reached through OpenRouter only. Third-party catalogs disagree on the host."
+  },
+  "inworld": {
+    "kind": "chat",
+    "key_url": "https://platform.inworld.ai/api-keys",
+    "key_env": [
+      "INWORLD_API_KEY"
+    ],
+    "aliases": [
+      "inworld-ai"
+    ],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.inworld.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "dialect": "open_ai_effort",
+      "docs_url": "https://docs.inworld.ai/router/openai-compatibility",
+      "notes": "Inference router (provider/model ids). The key is a Base64 credential; the docs accept it as Bearer (what OpenAI SDKs send) and as Basic. GET /v1/models is not served (404); models are listed at https://api.inworld.ai/llm/v1alpha/models, which is outside base_url, so models_path is left out. Anthropic Messages is also served at https://api.inworld.ai."
+    }
+  },
+  "io-net": {
+    "kind": "chat",
+    "key_url": "https://ai.io.net/ai/api-keys",
+    "key_env": [
+      "IOINTELLIGENCE_API_KEY"
+    ],
+    "aliases": [
+      "ionet",
+      "io-intelligence",
+      "io.net"
+    ],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.intelligence.io.solutions/api/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "open_router",
+      "docs_url": "https://io.net/docs/reference/ai-models/get-started-with-io-intelligence-api.md",
+      "notes": "IO Intelligence. Variable name taken from the docs' examples (a placeholder in their code, not an SDK default). Reasoning is the OpenRouter-style reasoning.effort object (https://io.net/docs/guides/intelligence/reasoning-for-chat-completions.md)."
+    }
+  },
+  "ionstream": {
+    "kind": "chat",
+    "key_env": [],
+    "aliases": [],
+    "vendor_ids": [],
+    "notes": "No public API documentation found (ionstream.ai has only a contact page and no docs site), so it is reached through OpenRouter only."
+  },
+  "juice": {
+    "kind": "chat",
+    "key_env": [],
+    "aliases": [],
+    "vendor_ids": [
+      "juice"
+    ],
+    "notes": "No public site or API documentation could be found, so it is reached through OpenRouter only."
+  },
+  "krea": {
+    "kind": "media",
+    "key_url": "https://www.krea.ai/app/api/keys",
+    "key_env": [],
+    "aliases": [
+      "krea-ai"
+    ],
+    "vendor_ids": [],
+    "notes": "Image and video generation API (https://api.krea.ai, bearer token in id:secret form; https://docs.krea.ai/developers/api-keys-and-billing). Not a chat API, so no direct row. No environment variable name is documented."
+  },
+  "kt": {
+    "kind": "chat",
+    "key_url": "https://tokenfactory.kt.com",
+    "key_env": [
+      "TOKENFACTORY_API_KEY"
+    ],
+    "aliases": [
+      "kt-tokenfactory",
+      "tokenfactory",
+      "midm"
+    ],
+    "vendor_ids": [
+      "kt"
+    ],
+    "direct": {
+      "base_url": "https://api.tokenfactory.kt.com/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://tokenfactory.kt.com/docs",
+      "notes": "KT Token Factory. Keys are issued in the console after corporate verification and a product contract. The home page example shows another host (tf-gateway.kt.com); the docs page names this one, which answers 401 anonymously. reasoning_effort is shown for models that support it."
+    }
+  },
+  "langchain": {
+    "kind": "chat",
+    "key_env": [],
+    "aliases": [],
+    "vendor_ids": [],
+    "notes": "LangChain is a framework with no inference API of its own, so it is reached through OpenRouter only."
+  },
+  "liquid": {
+    "kind": "chat",
+    "key_url": "https://console.liquid.ai/dashboard/api-keys",
+    "key_env": [
+      "LIQUID_API_KEY"
+    ],
+    "aliases": [
+      "liquidai",
+      "lfm"
+    ],
+    "vendor_ids": [
+      "liquid"
+    ],
+    "direct": {
+      "base_url": "https://api.liquid.ai/openai/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://docs.liquid.ai/api/quickstart.md",
+      "notes": "Chat models speak the OpenAI API; GET /models with the bearer key lists the models. The API docs describe no reasoning parameter."
+    }
+  },
+  "makora": {
+    "kind": "chat",
+    "key_url": "https://app.makora.com",
+    "key_env": [
+      "MAKORA_API_KEY"
+    ],
+    "aliases": [
+      "makora-inference"
+    ],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://inference.makora.com/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://docs.makora.com/inference/getting-started.html",
+      "notes": "Token is created under API Tokens in the Account section (tick the Makora Inference scope). Also serves Anthropic Messages at https://inference.makora.com. reasoning_effort must be one of the levels the model advertises in reasoning_levels; unsupported levels are rejected with 400, never mapped (https://docs.makora.com/inference/model_features.html). Anonymous GET of /models answered 403."
+    }
+  },
+  "mancer": {
+    "kind": "chat",
+    "key_url": "https://mancer.tech",
+    "key_env": [],
+    "aliases": [
+      "mancer-2",
+      "neuro-mancer"
+    ],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://neuro.mancer.tech/oai/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://mancer.tech/resources/api-docs-webui.yml",
+      "notes": "From Mancer's OpenAPI document (server https://neuro.mancer.tech, paths /oai/v1/...; bearer key). Accepts reasoning_effort and a reasoning object. No variable name is documented; the key page is not named in the document, so key_url is the site."
+    }
+  },
+  "mara": {
+    "kind": "chat",
+    "key_env": [],
+    "aliases": [
+      "mara-cloud"
+    ],
+    "vendor_ids": [],
+    "notes": "MARA's cloud site (cloud.mara.com) mentions an OpenAI-compatible inference dashboard with API keys, but no official base URL or API reference could be confirmed (only an unofficial docs mirror naming a SambaNova host), so it is reached through OpenRouter only."
+  }
+}

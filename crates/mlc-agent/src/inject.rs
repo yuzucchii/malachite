@@ -6,47 +6,239 @@
 //! models get a short window of recent turns plus the rolling summary, not 200 raw messages, and the repository map
 //! is fetched on demand instead of up front); what has to be sent is small (budgets per preset).
 //!
-//! Phase-0 state: behaviour is what it was before presets.
+//! Per preset: Basic injects the map as before, Moderate none (the model asks with `repo_map` / `outline`), High a
+//! capped one.
 
 use crate::env::AgentCtx;
 use crate::prompt::{coordinator_system_prompt, PromptOptions};
-use mlc_protocol::EffectiveTuning;
+use mlc_protocol::{EffectiveTuning, GuardrailPreset};
 
-/// Cache of the assembled static part of the system prompt (owner decides the key and the contents).
+/// Moderate models get this many raw messages at most; the rolling summary carries the rest.
+const MODERATE_HISTORY: u32 = 24;
+/// The most map tokens High injects up front.
+const HIGH_MAP_CAP: u32 = 2000;
+
+/// Everything the static part of the system prompt is built from. Compared field by field instead of hashed: the
+/// comparison is a few memcmps (cheaper than hashing a multi-KB role prompt on every step) and cannot collide.
+#[derive(PartialEq)]
+struct Key {
+    preset: GuardrailPreset,
+    agent: AgentCtx,
+    spec_prompt: Option<String>,
+    delegates: Vec<String>,
+    role: Option<String>,
+}
+
+/// Cache of the assembled static part of the system prompt: identity, preset prompt and the creator's role text.
+/// It is rebuilt only when one of [`Key`]'s inputs changes (a `SetMode`, a renamed agent, an edited role prompt),
+/// so the bytes a provider sees in front of the repository map are the same on every step and turn and its prefix
+/// cache keeps hitting. Not watched: the system-category marker file (written once when the category is created).
 #[derive(Default)]
-pub(crate) struct InjectCache {}
+pub(crate) struct InjectCache {
+    built: Option<(Key, String)>,
+}
 
-/// The system prompt for one step. `role`: the Chordinator's role prompt (it replaces the worker prompt).
+impl InjectCache {
+    fn static_part(
+        &mut self,
+        ctx: &AgentCtx,
+        spec_prompt: Option<&str>,
+        opts: &PromptOptions,
+        role: Option<&str>,
+        preset: GuardrailPreset,
+    ) -> &str {
+        let spec_prompt = spec_prompt.map(str::trim).filter(|p| !p.is_empty());
+        let fresh = match &self.built {
+            Some((k, _)) => {
+                !(k.preset == preset
+                    && k.agent == *ctx
+                    && k.spec_prompt.as_deref() == spec_prompt
+                    && k.delegates == opts.delegates
+                    && k.role.as_deref() == role)
+            }
+            None => true,
+        };
+        if fresh {
+            let mut s = match role {
+                Some(role) => coordinator_system_prompt(ctx, role),
+                None => crate::preset::system_prompt(preset, ctx, opts),
+            };
+            if let Some(p) = spec_prompt {
+                s.push_str("\n\n## Your role (from the user who created you)\n");
+                s.push_str(p);
+            }
+            let key = Key {
+                preset,
+                agent: ctx.clone(),
+                spec_prompt: spec_prompt.map(str::to_string),
+                delegates: opts.delegates.clone(),
+                role: role.map(str::to_string),
+            };
+            self.built = Some((key, s));
+        }
+        self.built.as_ref().map(|(_, s)| s.as_str()).unwrap_or_default()
+    }
+}
+
+/// The system prompt for one step: the cached static part, then what changes (the repository map).
+/// `role`: the Chordinator's role prompt (it replaces the worker prompt).
 pub(crate) fn system(
     repo_map: Option<&str>,
-    _cache: &mut InjectCache,
+    cache: &mut InjectCache,
     ctx: &AgentCtx,
     spec_prompt: Option<&str>,
     opts: &PromptOptions,
     role: Option<&str>,
     eff: &EffectiveTuning,
 ) -> String {
-    let mut s = match role {
-        Some(role) => coordinator_system_prompt(ctx, role),
-        None => crate::preset::system_prompt(eff.preset, ctx, opts),
-    };
-    if let Some(p) = spec_prompt.filter(|p| !p.trim().is_empty()) {
-        s.push_str("\n\n## Your role (from the user who created you)\n");
-        s.push_str(p.trim());
-    }
+    let base = cache.static_part(ctx, spec_prompt, opts, role, eff.preset);
+    const MAP_HEADING: &str = "\n\n## Repository map (snapshot of the project index; may be slightly stale)\n";
+    let mut s = String::with_capacity(base.len() + repo_map.map_or(0, |m| m.len() + MAP_HEADING.len()));
+    s.push_str(base);
     if let Some(map) = repo_map {
-        s.push_str("\n\n## Repository map (snapshot of the project index; may be slightly stale)\n");
+        s.push_str(MAP_HEADING);
         s.push_str(map);
     }
     s
 }
 
 /// Tokens of repository map to inject at the start of the first turn (`None`: none). `configured` is
-/// [`crate::AgentOptions::repo_map_budget`].
-pub(crate) fn repo_map_budget(_eff: &EffectiveTuning, configured: Option<u32>, window: u32) -> Option<u32> {
-    let budget = configured.unwrap_or_else(|| (window / 32).clamp(500, 4000));
+/// [`crate::AgentOptions::repo_map_budget`] (`Some(0)` turns the map off).
+pub(crate) fn repo_map_budget(eff: &EffectiveTuning, configured: Option<u32>, window: u32) -> Option<u32> {
+    let budget = match eff.preset {
+        // A small model drowns in an up-front map and pays for it on every step; it asks when it needs one.
+        GuardrailPreset::Moderate => return None,
+        GuardrailPreset::Basic => configured.unwrap_or_else(|| default_budget(window)),
+        GuardrailPreset::High => configured.unwrap_or_else(|| default_budget(window)).min(HIGH_MAP_CAP),
+    };
     (budget > 0).then_some(budget)
 }
 
+fn default_budget(window: u32) -> u32 { (window / 32).clamp(500, 4000) }
+
 /// Messages of the room to load into a fresh transcript (`configured` is [`crate::AgentOptions::history_limit`]).
-pub(crate) fn history_limit(_eff: &EffectiveTuning, configured: u32) -> u32 { configured }
+/// Not used when a stored summary is restored: the summary replaces the raw history.
+pub(crate) fn history_limit(eff: &EffectiveTuning, configured: u32) -> u32 {
+    match eff.preset {
+        GuardrailPreset::Moderate => configured.min(MODERATE_HISTORY),
+        GuardrailPreset::Basic | GuardrailPreset::High => configured,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mlc_protocol::{AgentId, CategoryId, ChannelId, PermissionMode, Room};
+
+    fn ctx() -> AgentCtx {
+        AgentCtx {
+            agent: AgentId::new(),
+            name: "ui-bot".into(),
+            category: CategoryId::new(),
+            room: Room::channel(ChannelId::new()),
+            branch: "agent/ui-bot".into(),
+            workdir: std::path::PathBuf::from("/nonexistent/malachite-test/ui-bot"),
+            mode: PermissionMode::WorkspaceWrite,
+        }
+    }
+
+    fn eff(preset: GuardrailPreset) -> EffectiveTuning { EffectiveTuning { preset, ..Default::default() } }
+
+    fn build(cache: &mut InjectCache, c: &AgentCtx, spec: Option<&str>, map: Option<&str>) -> String {
+        system(map, cache, c, spec, &PromptOptions::default(), None, &eff(GuardrailPreset::Basic))
+    }
+
+    #[test]
+    fn the_static_prefix_is_byte_identical_and_follows_its_inputs() {
+        let c = ctx();
+        let mut cache = InjectCache::default();
+        let a = build(&mut cache, &c, Some("You build things."), None);
+        let b = build(&mut cache, &c, Some("You build things."), Some("src/\n  main.rs\n"));
+        // Same bytes in front of the map on every step, so a provider's prefix cache hits.
+        assert!(b.starts_with(&a), "the map comes after an unchanged prefix");
+        assert!(b[a.len()..].starts_with("\n\n## Repository map") && b.ends_with("main.rs\n"));
+        assert_eq!(a, build(&mut InjectCache::default(), &c, Some("You build things."), None), "the cache changes nothing");
+
+        // Each input of the key changes the prompt; none is served stale.
+        let spec = build(&mut cache, &c, Some("You test things."), None);
+        assert!(spec.contains("You test things.") && !spec.contains("You build things."));
+        let mut moved = c.clone();
+        moved.branch = "agent/other".into();
+        assert!(build(&mut cache, &moved, Some("You test things."), None).contains("agent/other"));
+        let mut ro = c.clone();
+        ro.mode = mlc_protocol::PermissionMode::ReadOnly;
+        assert!(build(&mut cache, &ro, None, None).contains("read-only"), "SetMode shows in the next step");
+        assert!(!build(&mut cache, &ro, Some("  \n"), None).contains("Your role (from the user"), "a blank role text adds nothing");
+    }
+
+    #[test]
+    fn role_and_delegates_and_preset_rebuild_the_prefix() {
+        let c = ctx();
+        let mut cache = InjectCache::default();
+        let basic = eff(GuardrailPreset::Basic);
+        let worker = system(None, &mut cache, &c, None, &PromptOptions::default(), None, &basic);
+        let with_cli = PromptOptions { delegates: vec!["codex".into()] };
+        assert!(system(None, &mut cache, &c, None, &with_cli, None, &basic).contains("`delegate`"));
+        let coord = system(None, &mut cache, &c, None, &PromptOptions::default(), Some("You are the boss."), &basic);
+        assert!(coord.starts_with("You are the boss.") && coord != worker);
+        assert!(system(None, &mut cache, &c, None, &PromptOptions::default(), Some("You are the other boss."), &basic)
+            .starts_with("You are the other boss."));
+        assert_eq!(worker, system(None, &mut cache, &c, None, &PromptOptions::default(), None, &basic));
+    }
+
+    #[test]
+    fn map_budget_per_preset() {
+        let basic = eff(GuardrailPreset::Basic);
+        let moderate = eff(GuardrailPreset::Moderate);
+        let high = eff(GuardrailPreset::High);
+        // Basic: window / 32 clamped to 500..4000, unless configured; zero switches it off.
+        assert_eq!(repo_map_budget(&basic, None, 8_000), Some(500));
+        assert_eq!(repo_map_budget(&basic, None, 128_000), Some(4000));
+        assert_eq!(repo_map_budget(&basic, None, 1_000_000), Some(4000));
+        assert_eq!(repo_map_budget(&basic, None, 64_000), Some(2000));
+        assert_eq!(repo_map_budget(&basic, Some(1234), 128_000), Some(1234));
+        assert_eq!(repo_map_budget(&basic, Some(0), 128_000), None);
+        // Moderate never injects, whatever is configured: the tools exist.
+        assert_eq!(repo_map_budget(&moderate, None, 128_000), None);
+        assert_eq!(repo_map_budget(&moderate, Some(3000), 128_000), None);
+        // High: as Basic, at most 2000.
+        assert_eq!(repo_map_budget(&high, None, 128_000), Some(2000));
+        assert_eq!(repo_map_budget(&high, None, 8_000), Some(500));
+        assert_eq!(repo_map_budget(&high, Some(3000), 128_000), Some(2000));
+        assert_eq!(repo_map_budget(&high, Some(900), 128_000), Some(900));
+        assert_eq!(repo_map_budget(&high, Some(0), 128_000), None);
+    }
+
+    #[test]
+    fn history_window_per_preset() {
+        assert_eq!(history_limit(&eff(GuardrailPreset::Basic), 200), 200);
+        assert_eq!(history_limit(&eff(GuardrailPreset::High), 200), 200);
+        assert_eq!(history_limit(&eff(GuardrailPreset::Moderate), 200), 24);
+        assert_eq!(history_limit(&eff(GuardrailPreset::Moderate), 10), 10, "never more than configured");
+        assert_eq!(history_limit(&eff(GuardrailPreset::Moderate), 0), 0);
+    }
+
+    /// Prints the cost of one step's system prompt (`cargo test -p mlc-agent --lib inject:: -- --nocapture`);
+    /// the bound is generous: it only catches the cache being bypassed by a much slower rebuild.
+    #[test]
+    fn cost_per_step() {
+        let c = ctx();
+        let e = eff(GuardrailPreset::Basic);
+        let opts = PromptOptions::default();
+        let map = "src/\n  main.rs: fn main()\n".repeat(100);
+        let n = 5000u32;
+        let mut cache = InjectCache::default();
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(system(Some(&map), &mut cache, &c, Some("You build things."), &opts, None, &e));
+        }
+        let cached = t.elapsed().as_secs_f64() * 1e6 / f64::from(n);
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            std::hint::black_box(system(Some(&map), &mut InjectCache::default(), &c, Some("You build things."), &opts, None, &e));
+        }
+        let cold = t.elapsed().as_secs_f64() * 1e6 / f64::from(n);
+        eprintln!("system() per step: {cached:.2} us cached, {cold:.2} us rebuilt every step");
+        assert!(cached < 500.0, "{cached} us per step");
+    }
+}

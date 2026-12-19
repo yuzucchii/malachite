@@ -56,15 +56,31 @@ pub enum Page {
     Layout,
     /// Versions, signed releases, update controls and the custom-UI line (`updates.rs`).
     Updates,
+    /// When agents summarize their earlier turns (`agents_settings.rs`).
+    Agents,
 }
 
-const PAGES: [(Page, &str, &str, &str); 5] = [
+const PAGES: [(Page, &str, &str, &str); 6] = [
     (Page::Usage, "Usage", ic::USAGE, "usage"),
     (Page::Providers, "Providers & subscriptions", ic::PLUG, "providers"),
     (Page::Keys, "API keys & search", ic::KEY, "keys"),
     (Page::Layout, "Layout & appearance", ic::LAYOUT, "layout"),
     (Page::Updates, "Updates & About", ic::DOWNLOAD, "updates"),
+    (Page::Agents, "Agents & context", ic::COMPACT, "agents"),
 ];
+
+/// The digit of a page's shortcut (`secondary-<digit>`), as the key handler maps it: the pages keep the order of
+/// the shortcuts they got, which is not the order of the tabs.
+fn page_shortcut(page: Page) -> u8 {
+    match page {
+        Page::Usage => 1,
+        Page::Providers => 2,
+        Page::Layout => 3,
+        Page::Updates => 4,
+        Page::Keys => 5,
+        Page::Agents => 6,
+    }
+}
 
 /// What the Usage page measures (Cost and Limits are demo only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +126,8 @@ pub(super) struct Settings {
     refreshed: Option<Instant>,
     /// What only the Updates & About page needs (`updates.rs`).
     pub(super) updates: updates::PageState,
+    /// What only the Agents & context page needs (`agents_settings.rs`).
+    pub(super) agents: super::agents_settings::PageState,
     _watch: [Subscription; 2],
     _refreshed: Option<Task<()>>,
     _tick: Option<Task<()>>,
@@ -165,6 +183,7 @@ impl MalachiteRoot {
             previous: w.focused(cx),
             refreshed: None,
             updates: updates::PageState::default(),
+            agents: Default::default(),
             _watch: self.watch_settings(cx),
             _refreshed: None,
             _tick: demo.then(|| tick_countdowns(cx)),
@@ -173,6 +192,9 @@ impl MalachiteRoot {
         self.chrome_changed(cx);
         if page == Page::Updates {
             self.updates_opened(cx);
+        }
+        if page == Page::Agents {
+            self.agents_opened(cx);
         }
         cx.notify();
     }
@@ -263,6 +285,9 @@ impl MalachiteRoot {
                 w.focus(&d.focus, cx);
                 if page == Page::Updates {
                     self.updates_opened(cx);
+                }
+                if page == Page::Agents {
+                    self.agents_opened(cx);
                 }
             }
             Act::Manage(provider) => {
@@ -463,6 +488,7 @@ impl MalachiteRoot {
             "3" if secondary => Act::Page(Page::Layout),
             "4" if secondary => Act::Page(Page::Updates),
             "5" if secondary => Act::Page(Page::Keys),
+            "6" if secondary => Act::Page(Page::Agents),
             _ => return,
         };
         self.settings_action(action, w, cx);
@@ -533,12 +559,12 @@ pub(super) fn page_heading(title: impl Into<SharedString>, description: impl Int
 
 fn provider_heading(p: &ProviderId, cx: &Context<MalachiteRoot>) -> Div {
     let t = cx.theme();
-    let (icon, tint) = brand(p, &t.colors);
+    let mark = mlc_ui_kit::provider_mark::provider_mark(&p.mark_key(), &provider_label(p), px(20.), cx);
     line()
         .flex_none()
         .min_h(px(32.))
         .gap(px(9.))
-        .child(glyph(icon).text_size(px(20.)).text_color(tint))
+        .child(mark)
         .child(div().font_weight(FontWeight::SEMIBOLD).text_size(t.metrics.text_lg).child(provider_label(p)))
         .child(spacer())
 }
@@ -682,12 +708,13 @@ fn symbol(id: &'static str, label: &'static str, icon: &'static str, act: Act, c
     button(id, "", icon, false, act, cx).aria_label(label).px_0().gap_0().w(px(32.)).justify_center()
 }
 
-fn brand(p: &ProviderId, c: &Colors) -> (&'static str, Hsla) {
-    match p {
-        ProviderId::OpenAi => (ic::ATLAS, c.text),
-        ProviderId::ClaudeCode => (ic::QUILL, mlc_ui_theme::color_for("Quill")),
-        ProviderId::Xai => (ic::BOLT, mlc_ui_theme::color_for("Bolt")),
-        ProviderId::Custom(_) | ProviderId::OpenRouter | ProviderId::Hosted(_) => (ic::IRIS, c.info),
+/// The provider's accent for charts. Only the tint: the mark itself is `mlc_ui_kit::provider_mark`.
+fn provider_tint(p: &ProviderId, c: &Colors) -> Hsla {
+    match p.mark_key().as_str() {
+        "chatgpt" => c.text,
+        "claude-code" => mlc_ui_theme::color_for("Quill"),
+        "xai" => mlc_ui_theme::color_for("Bolt"),
+        _ => c.info,
     }
 }
 
@@ -707,16 +734,21 @@ impl MalachiteRoot {
         let t = cx.theme();
         let c = &t.colors;
         let viewport = w.viewport_size();
-        let width = (viewport.width - px(64.)).min(px(1040.));
+        // Six pages with their names need about 1,170 px; below that the pages you are not on show only their icon.
+        let width = (viewport.width - px(64.)).min(px(1200.));
+        let named = width >= px(1180. + zoom.max(0) as f32 * 60.);
         let compact = width < px(1020. + zoom.max(0) as f32 * 40.);
         let inset = if compact { 18. } else { PAGE_INSET };
         let height = (viewport.height - px(64.)).min(px(704.));
         let mut header = line().flex_none().gap(px(4.)).h(px(68.)).px(px(inset - 10.));
         for (i, (page, label, icon, _)) in PAGES.into_iter().enumerate() {
-            header = header.child(
-                button(("section", i), label, icon, d.page == page, Act::Page(page), cx)
-                    .tooltip(Tooltip::with_meta(label, keys::label(&format!("secondary-{}", i + 1)))),
-            );
+            let selected = d.page == page;
+            let tab = if named || selected {
+                button(("section", i), label, icon, selected, Act::Page(page), cx)
+            } else {
+                button(("section", i), "", icon, false, Act::Page(page), cx).aria_label(label).px(px(9.)).gap_0()
+            };
+            header = header.child(tab.tooltip(Tooltip::with_meta(label, keys::label(&format!("secondary-{}", page_shortcut(page))))));
         }
         let recent = d.refreshed.is_some_and(|start| start.elapsed() < REFRESHED_FOR);
         let note = if recent { Some("Refreshed") } else { demo.then_some("Local preview") };
@@ -741,6 +773,7 @@ impl MalachiteRoot {
             Page::Keys => self.keys_view(d, inset, cx),
             Page::Layout => self.layout_view(d, inset, cx),
             Page::Updates => self.updates_view(d, inset, cx),
+            Page::Agents => self.agents_view(d, inset, cx),
         };
         let card = stack()
             .id("settings-dialog")

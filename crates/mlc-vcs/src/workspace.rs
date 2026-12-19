@@ -315,8 +315,11 @@ fn absolutize(p: &Path) -> Result<PathBuf> {
 pub(crate) async fn open(repo: Repo, branch: String, workdir: PathBuf) -> Result<WorkspaceHandle> {
     let workdir = absolutize(&workdir)?;
     // Attach to a live actor for this workdir if there is one.
+    // A closed actor is not attached to: a handle somebody still holds keeps its sender alive after `close`, and a
+    // new handle onto it would fail every call (an agent that was stopped and started again).
     if let Some(e) = repo.inner.actors.get(&workdir)
         && let Some(tx) = e.tx.upgrade()
+        && !tx.is_closed()
     {
         if e.branch != branch {
             return Err(VcsError::Other(format!(

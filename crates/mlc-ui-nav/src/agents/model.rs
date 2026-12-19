@@ -2,7 +2,11 @@
 use crate::status::{AgentActivity, agent_state_long, provider_label};
 use mlc_protocol::*;
 use mlc_ui_state::StoreState;
-use std::{cmp::Reverse, collections::HashMap};
+use std::{
+    cell::RefCell,
+    cmp::{Ordering, Reverse},
+    collections::{HashMap, HashSet},
+};
 /// Which agents the panel lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum AgentScope {
@@ -35,10 +39,12 @@ pub(super) enum AgentFilter {
     Live,
     Review,
     Stopped,
+    /// Agents that were let go (`meta.fired`). Every other filter leaves them out.
+    Fired,
 }
 
 impl AgentFilter {
-    const ALL: [AgentFilter; 4] = [Self::All, Self::Live, Self::Review, Self::Stopped];
+    const ALL: [AgentFilter; 5] = [Self::All, Self::Live, Self::Review, Self::Stopped, Self::Fired];
 
     /// Name in the saved state.
     pub(super) fn key(self) -> &'static str {
@@ -47,6 +53,7 @@ impl AgentFilter {
             Self::Live => "live",
             Self::Review => "review",
             Self::Stopped => "stopped",
+            Self::Fired => "fired",
         }
     }
 
@@ -110,12 +117,13 @@ pub(super) fn panel_agents<'a>(
     let query = query.to_lowercase();
     let terms: Vec<_> = query.split_whitespace().collect();
     let activity = |a: &AgentInfo| presence(a, pending);
-    let mut agents: Vec<_> = state
+    let matched: Vec<&AgentInfo> = state
         .agents
         .values()
         .filter(|a| cat.is_none_or(|id| id == a.category))
+        .filter(|a| (filter == AgentFilter::Fired) == a.meta.fired.is_some())
         .filter(|a| match filter {
-            AgentFilter::All => true,
+            AgentFilter::All | AgentFilter::Fired => true,
             AgentFilter::Live => AgentActivity::of(&a.state).is_live(),
             AgentFilter::Review => matches!(activity(a), AgentActivity::Waiting | AgentActivity::Error),
             AgentFilter::Stopped => !AgentActivity::of(&a.state).is_live(),
@@ -154,12 +162,137 @@ pub(super) fn panel_agents<'a>(
             })
         })
         .collect();
-    match sort {
-        AgentSort::Activity => agents.sort_by_key(|a| (activity_rank(activity(a)), a.created_ms, a.id)),
-        AgentSort::Newest => agents.sort_by_key(|a| (Reverse(a.created_ms), a.id)),
-        AgentSort::Name => agents.sort_by_cached_key(|a| (a.spec.name.to_lowercase(), a.id)),
+    arrange(with_parents(state, matched, cat), sort, &activity)
+}
+
+/// A match keeps the agents that spawned it (as far as they are in scope), so a child is never shown without its
+/// context. The parents are listed even when they do not match the search or the filter themselves.
+fn with_parents<'a>(state: &'a StoreState, mut agents: Vec<&'a AgentInfo>, cat: Option<CategoryId>) -> Vec<&'a AgentInfo> {
+    let mut listed: HashSet<AgentId> = agents.iter().map(|a| a.id).collect();
+    // A parent chain may be cyclic in damaged data: the set stops it, the cursor walks only what is new.
+    for i in 0..agents.len() {
+        let mut cursor = agents.get(i).and_then(|a| a.meta.parent);
+        while let Some(parent) = cursor {
+            let Some(p) = state.agents.get(&parent).filter(|p| cat.is_none_or(|id| id == p.category)) else {
+                break;
+            };
+            if !listed.insert(p.id) {
+                break;
+            }
+            agents.push(p);
+            cursor = p.meta.parent;
+        }
     }
     agents
+}
+
+/// Roots in sort order, each followed by its descendants (siblings in the same sort). Nothing is dropped: agents
+/// whose parent is not listed are roots, and members of a parent cycle are broken open at the first in sort order.
+fn arrange<'a>(
+    agents: Vec<&'a AgentInfo>,
+    sort: AgentSort,
+    activity: &dyn Fn(&AgentInfo) -> AgentActivity,
+) -> Vec<&'a AgentInfo> {
+    let n = agents.len();
+    let (parent, own) = (parents(&agents), agents.iter().map(|a| activity_rank(activity(a))).collect::<Vec<_>>());
+    // A top-level agent ranks as the most urgent of its family: a child waiting for approval must not hide
+    // under an idle parent in the "Available" group.
+    let mut best = own.clone();
+    for (i, rank) in own.iter().enumerate() {
+        for p in ancestors(&parent, i) {
+            best[p] = best[p].min(*rank);
+        }
+    }
+    let names: Vec<String> = match sort {
+        AgentSort::Name => agents.iter().map(|a| a.spec.name.to_lowercase()).collect(),
+        _ => Vec::new(),
+    };
+    let cmp = |i: usize, j: usize| -> Ordering {
+        let (a, b) = (agents[i], agents[j]);
+        match sort {
+            AgentSort::Activity => {
+                let rank = |k: usize| if parent[k].is_none() { best[k] } else { own[k] };
+                rank(i).cmp(&rank(j)).then(a.created_ms.cmp(&b.created_ms)).then(a.id.cmp(&b.id))
+            }
+            AgentSort::Newest => Reverse(a.created_ms).cmp(&Reverse(b.created_ms)).then(a.id.cmp(&b.id)),
+            AgentSort::Name => names[i].cmp(&names[j]).then(a.id.cmp(&b.id)),
+        }
+    };
+    let mut children = vec![Vec::new(); n];
+    let mut roots = Vec::new();
+    for (i, p) in parent.iter().enumerate() {
+        match p {
+            Some(p) => children[*p].push(i),
+            None => roots.push(i),
+        }
+    }
+    roots.sort_by(|a, b| cmp(*a, *b));
+    for kids in &mut children {
+        kids.sort_by(|a, b| cmp(*a, *b));
+    }
+    let mut order = Vec::with_capacity(n);
+    let mut seen = vec![false; n];
+    // Cycle members have a parent but are unreachable from any root: they come last, in sort order.
+    let mut stray: Vec<usize> = (0..n).filter(|i| parent[*i].is_some()).collect();
+    stray.sort_by(|a, b| cmp(*a, *b));
+    for root in roots.into_iter().chain(stray) {
+        // Explicit stack: a long chain of children must not be able to overflow the call stack.
+        let mut stack = vec![root];
+        while let Some(i) = stack.pop() {
+            if std::mem::replace(&mut seen[i], true) {
+                continue;
+            }
+            order.push(agents[i]);
+            stack.extend(children[i].iter().rev());
+        }
+    }
+    order
+}
+
+/// Index of each agent's parent within `agents`; `None` for top-level agents and for orphans.
+fn parents(agents: &[&AgentInfo]) -> Vec<Option<usize>> {
+    let index: HashMap<AgentId, usize> = agents.iter().enumerate().map(|(i, a)| (a.id, i)).collect();
+    agents
+        .iter()
+        .enumerate()
+        .map(|(i, a)| a.meta.parent.and_then(|p| index.get(&p).copied()).filter(|p| *p != i))
+        .collect()
+}
+
+/// The agents above `i`, nearest first. Bounded, so a cycle ends the walk.
+fn ancestors(parent: &[Option<usize>], i: usize) -> impl Iterator<Item = usize> + '_ {
+    std::iter::successors(parent.get(i).copied().flatten(), move |p| parent.get(*p).copied().flatten()).take(parent.len())
+}
+
+/// "spawned by @name" for an agent another agent created, whether or not that agent is listed.
+pub(super) fn spawned_by(state: &StoreState, a: &AgentInfo) -> Option<String> {
+    let parent = a.meta.parent?;
+    Some(match state.agents.get(&parent) {
+        Some(p) => format!("spawned by @{}", p.spec.name),
+        None => "spawned by an unknown agent".into(),
+    })
+}
+
+thread_local! {
+    /// Parents whose children are folded away. One set for every agents panel (the interface runs on one
+    /// thread): folding a parent in one panel folds it in the other, which is what people expect of an agent.
+    static COLLAPSED: RefCell<HashSet<AgentId>> = RefCell::new(HashSet::new());
+}
+
+pub(super) fn collapsed_ids() -> HashSet<AgentId> {
+    COLLAPSED.with(|c| c.borrow().clone())
+}
+
+/// Folds or unfolds the children of `id`; returns whether they are folded now.
+pub(super) fn toggle_collapsed(id: AgentId) -> bool {
+    COLLAPSED.with(|c| {
+        let mut set = c.borrow_mut();
+        let folded = set.insert(id);
+        if !folded {
+            set.remove(&id);
+        }
+        folded
+    })
 }
 
 /// One-line summary of what a permission request is about.
@@ -197,6 +330,15 @@ fn presence(agent: &AgentInfo, pending: &Requests<'_>) -> AgentActivity {
     }
 }
 
+/// What an agent has spawned (all generations) among the listed agents.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Descendants {
+    pub total: usize,
+    pub working: usize,
+    /// Waiting for approval or failed: shown even while the children are folded.
+    pub attention: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PanelRow {
     pub id: AgentId,
@@ -204,32 +346,76 @@ pub(super) struct PanelRow {
     pub requests: Vec<PermissionId>,
     /// A heading belongs to the first row in its group, so keyboard indices always refer to an agent.
     pub section: Option<(&'static str, usize)>,
+    /// Generations below a top-level row; orphans (parent not listed) are top level.
+    pub depth: usize,
+    /// The activity the group heading is about: for a top-level row, the most urgent of its family.
+    pub group: AgentActivity,
+    pub descendants: Descendants,
+    /// The children of this row exist but are folded away.
+    pub collapsed: bool,
 }
 
 impl PanelRow {
+    /// Rows for `agents` (in the order `panel_agents` returns them) with the parents folded in the panels.
     pub fn collect(agents: &[&AgentInfo], pending: &Requests<'_>, sort: AgentSort) -> Vec<Self> {
-        let mut rows: Vec<_> = agents
-            .iter()
-            .map(|a| {
-                let activity = presence(a, pending);
-                let requests = pending.get(&a.id).into_iter().flatten().map(|p| p.id).collect();
+        Self::collect_with(agents, pending, sort, &collapsed_ids())
+    }
+
+    pub fn collect_with(agents: &[&AgentInfo], pending: &Requests<'_>, sort: AgentSort, collapsed: &HashSet<AgentId>) -> Vec<Self> {
+        let n = agents.len();
+        let parent = parents(agents);
+        let activity: Vec<_> = agents.iter().map(|a| presence(a, pending)).collect();
+        let mut best = activity.clone();
+        let mut below = vec![Descendants::default(); n];
+        for (i, act) in activity.iter().enumerate() {
+            for p in ancestors(&parent, i) {
+                let d = &mut below[p];
+                d.total += 1;
+                d.working += usize::from(*act == AgentActivity::Busy);
+                d.attention += usize::from(matches!(act, AgentActivity::Waiting | AgentActivity::Error));
+                if activity_rank(*act) < activity_rank(best[p]) {
+                    best[p] = *act;
+                }
+            }
+        }
+        // Tree order puts a parent before its children; a parent that comes later (a broken cycle) starts a family.
+        let mut depth = vec![0usize; n];
+        let mut group = best.clone();
+        let mut hidden = vec![false; n];
+        for i in 0..n {
+            if let Some(p) = parent[i].filter(|p| *p < i) {
+                depth[i] = depth[p] + 1;
+                group[i] = group[p];
+                hidden[i] = hidden[p] || collapsed.contains(&agents[p].id);
+            }
+        }
+        let mut rows: Vec<_> = (0..n)
+            .filter(|i| !hidden[*i])
+            .map(|i| {
+                let a = agents[i];
                 PanelRow {
                     id: a.id,
-                    activity,
-                    requests,
+                    activity: activity[i],
+                    requests: pending.get(&a.id).into_iter().flatten().map(|p| p.id).collect(),
                     section: None,
+                    depth: depth[i],
+                    group: group[i],
+                    descendants: below[i],
+                    collapsed: below[i].total > 0 && collapsed.contains(&a.id),
                 }
             })
             .collect();
         // Alphabetical and chronological sort must preserve one uninterrupted sequence.
         if sort != AgentSort::Activity {
+            let count = rows.len();
             if let Some(first) = rows.first_mut() {
-                first.section = Some(("Agents", agents.len()));
+                first.section = Some(("Agents", count));
             }
             return rows;
         }
-        for group in rows.chunk_by_mut(|a, b| a.activity == b.activity) {
-            let title = match group[0].activity {
+        // Children stay with their parent, so the groups are those of the top-level agents.
+        for group in rows.chunk_by_mut(|a, b| a.group == b.group) {
+            let title = match group[0].group {
                 AgentActivity::Waiting => "Needs approval",
                 AgentActivity::Error => "Failed",
                 AgentActivity::Busy => "Working",
@@ -254,4 +440,210 @@ pub(super) fn next_index(key: &str, command: bool, editing: bool, index: usize, 
         (_, "end") if command || !editing => end,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod family_tests {
+    use super::*;
+    use crate::tree::tests::fixture;
+
+    struct Family {
+        f: crate::tree::tests::Fixture,
+    }
+
+    impl Family {
+        fn new() -> Self {
+            let mut f = fixture();
+            // Atlas is created at 5; keep it Idle so it is not "working" by itself.
+            f.state.agents.get_mut(&f.agent).unwrap().state = AgentState::Idle;
+            Family { f }
+        }
+        fn add(&mut self, name: &str, parent: Option<AgentId>, state: AgentState, created: u64) -> AgentId {
+            let mut a = self.f.state.agents[&self.f.agent].clone();
+            a.id = AgentId::new();
+            a.spec.name = name.into();
+            a.state = state;
+            a.created_ms = created;
+            a.meta.parent = parent;
+            a.meta.depth = u8::from(parent.is_some());
+            let id = a.id;
+            self.f.state.upsert_agent(a);
+            id
+        }
+        fn names(&self, query: &str, filter: AgentFilter, sort: AgentSort) -> Vec<String> {
+            let pending = requests(&self.f.state);
+            panel_agents(&self.f.state, AgentScope::All, query, filter, sort, &pending)
+                .into_iter()
+                .map(|a| a.spec.name.clone())
+                .collect()
+        }
+        fn rows(&self, sort: AgentSort, collapsed: &[AgentId]) -> Vec<(String, usize)> {
+            let pending = requests(&self.f.state);
+            let agents = panel_agents(&self.f.state, AgentScope::All, "", AgentFilter::All, sort, &pending);
+            PanelRow::collect_with(&agents, &pending, sort, &collapsed.iter().copied().collect())
+                .into_iter()
+                .map(|r| (self.f.state.agents[&r.id].spec.name.clone(), r.depth))
+                .collect()
+        }
+    }
+
+    fn row(name: &str, depth: usize) -> (String, usize) {
+        (name.into(), depth)
+    }
+
+    #[test]
+    fn children_follow_their_parent_in_the_sort_order_of_their_siblings() {
+        let mut fam = Family::new();
+        let atlas = fam.f.agent;
+        let zed = fam.add("Zed", None, AgentState::Idle, 6);
+        // Created out of order, named out of order.
+        let c2 = fam.add("Cobalt", Some(atlas), AgentState::Idle, 9);
+        let c1 = fam.add("Beryl", Some(atlas), AgentState::Idle, 8);
+        fam.add("Deep", Some(c1), AgentState::Idle, 10);
+        fam.add("Zinc", Some(zed), AgentState::Idle, 7);
+        let _ = c2;
+        assert_eq!(
+            fam.rows(AgentSort::Name, &[]),
+            vec![
+                row("Atlas", 0),
+                row("Beryl", 1),
+                row("Deep", 2),
+                row("Cobalt", 1),
+                row("Zed", 0),
+                row("Zinc", 1)
+            ]
+        );
+        assert_eq!(
+            fam.names("", AgentFilter::All, AgentSort::Newest),
+            // Newest root first; inside Atlas the newest child first.
+            vec!["Zed", "Zinc", "Atlas", "Cobalt", "Beryl", "Deep"]
+        );
+    }
+
+    #[test]
+    fn folding_a_parent_hides_every_generation_below_it() {
+        let mut fam = Family::new();
+        let atlas = fam.f.agent;
+        let kid = fam.add("Beryl", Some(atlas), AgentState::Thinking, 8);
+        fam.add("Deep", Some(kid), AgentState::Thinking, 9);
+        fam.add("Other", None, AgentState::Idle, 20);
+        assert_eq!(fam.rows(AgentSort::Name, &[atlas]), vec![row("Atlas", 0), row("Other", 0)]);
+        // Folding only the child keeps the parent's other lines.
+        assert_eq!(
+            fam.rows(AgentSort::Name, &[kid]),
+            vec![row("Atlas", 0), row("Beryl", 1), row("Other", 0)]
+        );
+        let pending = requests(&fam.f.state);
+        let agents = panel_agents(&fam.f.state, AgentScope::All, "", AgentFilter::All, AgentSort::Name, &pending);
+        let rows = PanelRow::collect_with(&agents, &pending, AgentSort::Name, &HashSet::from([atlas]));
+        assert!(rows[0].collapsed);
+        assert_eq!(rows[0].descendants, Descendants { total: 2, working: 2, attention: 0 });
+        // The heading counts what is listed, so keyboard "n / m" stays true.
+        assert_eq!(rows[0].section, Some(("Agents", 2)));
+        // A leaf that is "folded" has nothing to fold.
+        let rows = PanelRow::collect_with(&agents, &pending, AgentSort::Name, &HashSet::from([kid, atlas]));
+        assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn a_matching_child_keeps_its_parents_visible() {
+        let mut fam = Family::new();
+        let atlas = fam.f.agent;
+        let kid = fam.add("Beryl", Some(atlas), AgentState::Stopped, 8);
+        fam.add("Deep", Some(kid), AgentState::Thinking, 9);
+        fam.add("Sibling", Some(atlas), AgentState::Idle, 10);
+        fam.add("Loner", None, AgentState::Idle, 11);
+        // The search matches the grandchild only: both ancestors come along, nothing else does.
+        assert_eq!(fam.names("deep", AgentFilter::All, AgentSort::Name), vec!["Atlas", "Beryl", "Deep"]);
+        // The filter matches the grandchild only (Live): same.
+        assert_eq!(fam.names("@deep", AgentFilter::Review, AgentSort::Name), Vec::<String>::new());
+        assert_eq!(
+            fam.names("", AgentFilter::Stopped, AgentSort::Name),
+            vec!["Atlas", "Beryl"],
+            "a stopped child is shown under its parent although the parent is not stopped"
+        );
+    }
+
+    #[test]
+    fn orphans_are_top_level_and_say_who_spawned_them() {
+        let mut fam = Family::new();
+        let atlas = fam.f.agent;
+        let kid = fam.add("Beryl", Some(atlas), AgentState::Idle, 8);
+        // The parent lives in another project: out of scope when only the other project is listed.
+        let other = fam.f.cat_b;
+        fam.f.state.agents.get_mut(&kid).unwrap().category = other;
+        let pending = requests(&fam.f.state);
+        let listed = panel_agents(&fam.f.state, AgentScope::Pinned(other), "", AgentFilter::All, AgentSort::Name, &pending);
+        let rows = PanelRow::collect_with(&listed, &pending, AgentSort::Name, &HashSet::new());
+        assert_eq!(rows.iter().map(|r| (r.id, r.depth)).collect::<Vec<_>>(), vec![(kid, 0)]);
+        assert_eq!(spawned_by(&fam.f.state, &fam.f.state.agents[&kid]).as_deref(), Some("spawned by @Atlas"));
+        // A parent the store has never heard of.
+        let ghost = fam.add("Ghost child", Some(AgentId::new()), AgentState::Idle, 12);
+        assert_eq!(
+            spawned_by(&fam.f.state, &fam.f.state.agents[&ghost]).as_deref(),
+            Some("spawned by an unknown agent")
+        );
+        assert_eq!(spawned_by(&fam.f.state, &fam.f.state.agents[&atlas]), None);
+        assert_eq!(fam.rows(AgentSort::Name, &[]).iter().filter(|r| r.0 == "Ghost child").map(|r| r.1).collect::<Vec<_>>(), vec![0]);
+    }
+
+    #[test]
+    fn a_child_that_needs_approval_surfaces_its_family_even_when_folded() {
+        let mut fam = Family::new();
+        let atlas = fam.f.agent;
+        let kid = fam.add("Beryl", Some(atlas), AgentState::Idle, 8);
+        fam.add("Quiet", None, AgentState::Idle, 2);
+        let perm = PermissionRequest {
+            id: PermissionId::new(),
+            agent: kid,
+            category: fam.f.cat_a,
+            subject: PermissionSubject::Network { host: "x.ai".into() },
+            reason: "r".into(),
+            signature: "s".into(),
+            resolution: PermissionResolution::Pending,
+            created_ms: 1,
+        };
+        fam.f.state.set_permissions(None, vec![perm]);
+        let pending = requests(&fam.f.state);
+        let agents = panel_agents(&fam.f.state, AgentScope::All, "", AgentFilter::All, AgentSort::Activity, &pending);
+        let rows = PanelRow::collect_with(&agents, &pending, AgentSort::Activity, &HashSet::from([atlas]));
+        // Atlas is idle but its family comes first, under the heading that says why.
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![atlas, agents[2].id]);
+        assert_eq!(rows[0].activity, AgentActivity::Idle);
+        assert_eq!(rows[0].section, Some(("Needs approval", 1)));
+        assert_eq!(rows[0].descendants.attention, 1);
+        assert_eq!(rows[1].section, Some(("Available", 1)));
+    }
+
+    #[test]
+    fn a_parent_cycle_in_damaged_data_loses_nobody() {
+        let mut fam = Family::new();
+        let a = fam.add("A", None, AgentState::Idle, 1);
+        let b = fam.add("B", Some(a), AgentState::Idle, 2);
+        fam.f.state.agents.get_mut(&a).unwrap().meta.parent = Some(b);
+        // A lone agent that is its own parent is simply a top-level agent.
+        let me = fam.add("Me", None, AgentState::Idle, 3);
+        fam.f.state.agents.get_mut(&me).unwrap().meta.parent = Some(me);
+        let mut names = fam.names("", AgentFilter::All, AgentSort::Name);
+        names.sort();
+        assert_eq!(names, vec!["A", "Atlas", "B", "Me"]);
+        assert_eq!(fam.rows(AgentSort::Name, &[]).len(), 4);
+    }
+
+    #[test]
+    fn fired_agents_appear_only_under_the_fired_filter_and_bring_their_parent() {
+        let mut fam = Family::new();
+        let atlas = fam.f.agent;
+        let kid = fam.add("Beryl", Some(atlas), AgentState::Stopped, 8);
+        fam.f.state.agents.get_mut(&kid).unwrap().meta.fired = Some(Fired {
+            reason: "slow".into(),
+            by: None,
+            ms: 1,
+        });
+        for filter in [AgentFilter::All, AgentFilter::Stopped] {
+            assert!(!fam.names("", filter, AgentSort::Name).contains(&"Beryl".to_string()));
+        }
+        assert_eq!(fam.names("", AgentFilter::Fired, AgentSort::Name), vec!["Atlas", "Beryl"]);
+        assert_eq!(AgentFilter::from_key("fired"), Some(AgentFilter::Fired));
+    }
 }

@@ -4517,7 +4517,6 @@ dependencies = [
 name = "mlc-search"
 version = "0.1.0"
 dependencies = [
- "futures",
  "mlc-protocol",
  "reqwest",
  "serde",

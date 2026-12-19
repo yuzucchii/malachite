@@ -4,13 +4,16 @@
 use crate::forms::*;
 use crate::keys;
 use crate::overlay::close_dialog;
-use crate::status::{PERMISSION_MODES, PROVIDERS, permission_mode_index, permission_mode_label};
+use crate::status::{AgentActivity, PERMISSION_MODES, PROVIDERS, permission_mode_index, permission_mode_label, provider_label};
 use gpui::prelude::*;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use gpui::{App, Context, Entity, FocusHandle, Focusable, PathPromptOptions, Subscription, Window, div, px};
 use mlc_protocol::*;
 use mlc_ui_kit::{
-    Button, ButtonSize, Field, InputEvent, Modal, Select, SelectEvent, SelectOption, Tabs, TabsVariant, TextArea, TextInput,
-    icons,
+    Button, ButtonSize, Collapsible, Field, InputEvent, Modal, Select, SelectEvent, SelectOption, Slider, Switch, Tabs, TabsVariant,
+    TextArea, TextInput, Tooltip, icons,
 };
 use mlc_ui_state::{AppStore, Surface};
 use mlc_ui_theme::ActiveTheme;
@@ -650,18 +653,558 @@ impl Render for PostDialog {
     }
 }
 
+// ───────────────────────────── model, effort and tuning (shared) ─────────────────────────────
+
+fn provider_options(cx: &App) -> Vec<SelectOption> {
+    let store = AppStore::global(cx);
+    let s = store.read(cx);
+    provider_choices(&s.providers.list, PROVIDERS)
+        .into_iter()
+        .map(|c| {
+            let sign_in = c.value.parse::<ProviderId>().ok().and_then(|p| s.auth_for(&p)).map(|a| match &a.state {
+                AuthState::SignedIn { .. } => "signed in",
+                AuthState::SignedOut => "signed out",
+                AuthState::External { .. } => "external",
+                AuthState::Error { .. } => "error",
+            });
+            let detail = sign_in.map(str::to_owned).or(c.detail);
+            let o = SelectOption::new(c.value, c.label);
+            match detail {
+                Some(d) => o.detail(d),
+                None => o,
+            }
+        })
+        .collect()
+}
+
+/// Provider select, model field and what goes with them (model suggestions, a note about the provider's account):
+/// shared by the spawn dialog and the agent editor.
+struct ModelFields {
+    provider: Entity<Select>,
+    model: Entity<TextInput>,
+    /// The model an untouched field follows when the provider changes.
+    default_model: String,
+    /// `ListModels` answers for providers whose models the store's list does not hold (the store keeps the list of
+    /// every provider's models only when the daemon sends one; OpenRouter's has hundreds). An empty entry: asked for.
+    fetched: Rc<RefCell<HashMap<ProviderId, Vec<ModelInfo>>>>,
+}
+
+impl ModelFields {
+    fn new<T: 'static>(provider: &ProviderId, model: String, cx: &mut Context<T>) -> Self {
+        let value = provider.to_string();
+        let mut opts = provider_options(cx);
+        // A provider the agent already runs on stays selectable even when the list no longer offers it.
+        if !opts.iter().any(|o| o.value.as_ref() == value) {
+            opts.push(SelectOption::new(value.clone(), provider_label(provider)));
+        }
+        let ix = opts.iter().position(|o| o.value.as_ref() == value);
+        Self {
+            provider: cx.new(|cx| Select::new(opts, cx).field("Provider").selected_index(ix)),
+            model: cx.new(|cx| TextInput::single_line(cx).field("Model").with_text(model.clone()).mono(true)),
+            default_model: model,
+            fetched: Rc::default(),
+        }
+    }
+
+    /// Run `f` on the models of `provider`: the store's list when it has them, else what `ListModels` answered.
+    fn with_models<R>(&self, provider: &ProviderId, cx: &App, f: impl FnOnce(&[ModelInfo]) -> R) -> R {
+        let store = AppStore::global(cx);
+        let s = store.read(cx);
+        if s.models.iter().any(|m| &m.provider == provider) {
+            return f(&s.models);
+        }
+        let fetched = self.fetched.borrow();
+        f(fetched.get(provider).map_or(&[], Vec::as_slice))
+    }
+
+    /// Ask for the selected provider's models when the store has none; `then` runs once they arrive.
+    fn fetch<T: 'static>(&self, then: fn(&mut T, &mut Context<T>), cx: &mut Context<T>) {
+        let Some(provider) = self.selected_provider(cx) else { return };
+        let known = AppStore::global(cx).read(cx).models.iter().any(|m| m.provider == provider);
+        if known || self.fetched.borrow().contains_key(&provider) {
+            return;
+        }
+        self.fetched.borrow_mut().insert(provider.clone(), Vec::new());
+        let task = AppStore::global(cx).update(cx, |s, cx| s.list_models(Some(provider.clone()), cx));
+        let fetched = self.fetched.clone();
+        cx.spawn(async move |this, cx| {
+            // A refusal leaves the typed model unchecked, as before: the field still takes any id.
+            if let Ok(models) = task.await {
+                fetched.borrow_mut().insert(provider, models);
+                let _ = this.update(cx, then);
+            }
+        })
+        .detach();
+    }
+
+    fn selected_provider(&self, cx: &App) -> Option<ProviderId> {
+        self.provider.read(cx).selected_value().and_then(|v| v.parse().ok())
+    }
+
+    /// The selected provider and what the store knows about the typed model.
+    fn target(&self, cx: &App) -> (Option<ProviderId>, Option<ModelCaps>) {
+        let provider = self.selected_provider(cx);
+        let caps = provider
+            .as_ref()
+            .and_then(|p| self.with_models(p, cx, |models| model_caps(models, p, self.model.read(cx).text()).cloned()));
+        (provider, caps)
+    }
+
+    /// The provider select was changed: an untouched model follows the provider's default.
+    fn provider_changed(&mut self, cx: &mut App) {
+        let Some(provider) = self.selected_provider(cx) else { return };
+        let new_default = self.with_models(&provider, cx, |models| default_model_for(&provider, models));
+        let current = self.model.read(cx).text().trim().to_string();
+        if current.is_empty() || current == self.default_model {
+            self.model.update(cx, |m, cx| m.set_text(new_default.clone(), cx));
+        }
+        self.default_model = new_default;
+    }
+
+    /// The provider list arrives after the dialog opens (and changes with the keys): refresh the options.
+    fn sync_options(&self, cx: &mut App) {
+        let mut opts = provider_options(cx);
+        let selected = self.provider.read(cx).selected_option().cloned();
+        if let Some(sel) = selected
+            && !opts.iter().any(|o| o.value == sel.value)
+        {
+            opts.push(sel);
+        }
+        if self.provider.read(cx).options() != opts.as_slice() {
+            self.provider.update(cx, |p, cx| p.set_options(opts, cx));
+        }
+    }
+
+    /// Provider and model side by side, the matching models as chips, and a note about the account.
+    fn render(&self, stacked: bool, busy: bool, errors: (Option<String>, Option<String>), cx: &App) -> Vec<gpui::AnyElement> {
+        let t = cx.theme();
+        let provider = self.selected_provider(cx);
+        let current_model = self.model.read(cx).text().to_string();
+        let store = AppStore::global(cx);
+        let s = store.read(cx);
+        let suggestions: Vec<(String, String)> = provider
+            .as_ref()
+            .map(|p| {
+                self.with_models(p, cx, |models| {
+                    model_matches(models, p, &current_model, 8)
+                        .into_iter()
+                        .map(|m| (m.id.clone(), m.display_name.clone()))
+                        .collect()
+                })
+            })
+            .unwrap_or_default();
+        let note = provider.as_ref().and_then(|p| {
+            let account = s.auth_for(p).and_then(|a| match &a.state {
+                AuthState::SignedOut => Some("Sign in from Settings → Providers & subscriptions.".to_owned()),
+                AuthState::External { .. } if s.source_name() == "mock" => Some("This preview uses a simulated account.".to_owned()),
+                AuthState::External { detail } => Some(detail.clone()),
+                AuthState::Error { message } => Some(message.clone()),
+                AuthState::SignedIn { .. } => None,
+            });
+            account.or_else(|| s.provider(p).filter(|st| st.reach == Reach::Unavailable).and_then(|st| st.note.clone()))
+        });
+        let mut out = pair(
+            stacked,
+            Field::new("Provider")
+                .required(true)
+                .error(errors.0)
+                .child(self.provider.clone()),
+            Field::new("Model")
+                .required(true)
+                .when(provider.as_ref().is_some_and(|p| *p == ProviderId::OpenRouter), |f| {
+                    f.hint("Type to search every OpenRouter model.")
+                })
+                .error(errors.1)
+                .child(self.model.clone()),
+        );
+        if suggestions.iter().any(|(id, _)| id != &current_model) {
+            let model = self.model.clone();
+            out.push(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .w_full()
+                    .min_w_0()
+                    .gap(t.metrics.gap_sm)
+                    .children(suggestions.into_iter().enumerate().map(|(ix, (id, label))| {
+                        let selected = id == current_model;
+                        let label = if label.trim().is_empty() { id.clone() } else { label };
+                        let model = model.clone();
+                        div().min_w_0().max_w(gpui::relative(1.)).child(
+                            Button::subtle(("nav-model-sugg", ix), label)
+                                .size(ButtonSize::Sm)
+                                .selected(selected)
+                                .tooltip(id.clone())
+                                .disabled(busy)
+                                .on_click(move |_, _, cx| model.update(cx, |m, cx| m.set_text(id.clone(), cx))),
+                        )
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if let Some(note) = note {
+            out.push(
+                div()
+                    .id("provider-note")
+                    .role(gpui::Role::Status)
+                    .aria_label(note.clone())
+                    .tooltip(mlc_ui_kit::Tooltip::text(note.clone()))
+                    .flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap(t.metrics.gap)
+                    .text_size(t.metrics.text_sm)
+                    .line_height(px(20.))
+                    .text_color(t.colors.text_muted)
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(icons::FONT)
+                            .text_size(t.metrics.text_lg)
+                            .text_color(t.colors.info)
+                            .child(icons::INFO),
+                    )
+                    .child(div().flex_1().min_w_0().line_clamp(2).child(note))
+                    .into_any_element(),
+            );
+        }
+        out
+    }
+}
+
+fn effort_options(view: &EffortView) -> Vec<SelectOption> {
+    let default = SelectOption::new("", "Model default");
+    let mut out = vec![match view.default_level {
+        Some(level) => default.detail(level),
+        None => default,
+    }];
+    out.extend(view.levels.iter().map(|(value, label)| SelectOption::new(value.clone(), *label)));
+    out
+}
+
+fn key_options(choices: Vec<KeyChoice>) -> Vec<SelectOption> {
+    choices
+        .into_iter()
+        .map(|c| {
+            let o = SelectOption::new(c.value, c.label);
+            if c.detail.is_empty() { o } else { o.detail(c.detail) }
+        })
+        .collect()
+}
+
+/// A small muted line under a control.
+fn note_line(text: impl Into<gpui::SharedString>, cx: &App) -> gpui::Div {
+    let t = cx.theme();
+    div()
+        .min_w_0()
+        .text_size(t.metrics.text_xs)
+        .line_height(px(16.))
+        .text_color(t.colors.text_muted)
+        .line_clamp(2)
+        .child(text.into())
+}
+
+/// The choices that depend on the model, as controls: effort, thinking, fast, guardrails, and (collapsed by default)
+/// summaries, API key and spawning. The dialogs hand it the model they have; it keeps the form.
+struct TuningPanel {
+    form: TuningForm,
+    provider: Option<ProviderId>,
+    caps: Option<ModelCaps>,
+    effort: Entity<Select>,
+    key: Entity<Select>,
+    advanced_open: bool,
+    _subs: Vec<Subscription>,
+}
+
+impl TuningPanel {
+    fn new(form: TuningForm, provider: Option<ProviderId>, caps: Option<ModelCaps>, cx: &mut Context<Self>) -> Self {
+        let effort = cx.new(|cx| Select::new(Vec::new(), cx).field("Effort").placeholder("Not available"));
+        let key = cx.new(|cx| Select::new(Vec::new(), cx).field("API key").placeholder("No keys"));
+        let store = AppStore::global(cx);
+        let subs = vec![
+            cx.subscribe(&effort, |this, _, ev: &SelectEvent, cx| {
+                let SelectEvent::Changed(_, value) = ev;
+                this.form.set_effort(value);
+                cx.notify();
+            }),
+            cx.subscribe(&key, |this, _, ev: &SelectEvent, cx| {
+                let SelectEvent::Changed(_, value) = ev;
+                this.form.key = Some(value.to_string()).filter(|v| !v.is_empty());
+                cx.notify();
+            }),
+            // Keys and the model list arrive and change after the dialog opens.
+            cx.observe(&store, |this, _, cx| this.sync(cx)),
+        ];
+        let mut panel = Self { form, provider, caps, effort, key, advanced_open: false, _subs: subs };
+        panel.sync(cx);
+        panel
+    }
+
+    /// The model (or provider) changed. What no longer applies is dropped from the form; the key goes with the provider.
+    fn set_target(&mut self, provider: Option<ProviderId>, caps: Option<ModelCaps>, cx: &mut Context<Self>) {
+        if self.provider == provider && self.caps == caps {
+            return;
+        }
+        if self.provider != provider {
+            self.form.key = None;
+        }
+        self.provider = provider;
+        self.caps = caps;
+        self.form.retarget(self.caps.as_ref());
+        self.sync(cx);
+        cx.notify();
+    }
+
+    /// Bring the two selects in line with the form, the model and the stored keys.
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        let view = effort_view(self.caps.as_ref(), self.form.effort.as_deref());
+        let options = if view.picker_note.is_some() { Vec::new() } else { effort_options(&view) };
+        let mut changed = sync_select(&self.effort, options, &view.selected, cx);
+        let store = AppStore::global(cx);
+        let choices = {
+            let s = store.read(cx);
+            key_choices(self.provider.as_ref().and_then(|p| s.provider(p)), self.form.key.as_deref())
+        };
+        let options = choices.map(key_options).unwrap_or_default();
+        changed |= sync_select(&self.key, options, self.form.key.as_deref().unwrap_or(""), cx);
+        if changed {
+            cx.notify();
+        }
+    }
+}
+
+/// Set a select's options and selection; true when something changed.
+fn sync_select(select: &Entity<Select>, options: Vec<SelectOption>, selected: &str, cx: &mut App) -> bool {
+    select.update(cx, |s, cx| {
+        let mut changed = false;
+        if s.options() != options.as_slice() {
+            s.set_options(options, cx);
+            changed = true;
+        }
+        if !s.options().is_empty() && s.selected_value().as_deref() != Some(selected) {
+            changed |= s.set_selected_value(selected, cx);
+        }
+        changed
+    })
+}
+
+impl Render for TuningPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let caps = self.caps.as_ref();
+        let stacked = window.viewport_size().width < px(520.);
+        let view = effort_view(caps, self.form.effort.as_deref());
+
+        // Effort, Thinking and Fast.
+        let effort = Field::new("Effort")
+            .when_some(view.picker_note, |f, note| f.hint(note))
+            .when(view.picker_note.is_none() && view.default_level.is_some(), |f| {
+                f.hint(format!("Model default: {}", view.default_level.unwrap_or_default()))
+            })
+            .child(self.effort.clone());
+        let (can_switch, reason) = match view.thinking {
+            ThinkingControl::Switch => (true, None),
+            ThinkingControl::Locked(why) | ThinkingControl::Unavailable(why) => (false, Some(why)),
+        };
+        let thinking = div()
+            .id("nav-thinking-row")
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .when_some(reason, |d, why| d.tooltip(Tooltip::text(why)))
+            .child(
+                Switch::new("nav-thinking", view.thinking_on)
+                    .label("Thinking")
+                    .disabled(!can_switch)
+                    .on_change(cx.listener(|this, on: &bool, _, cx| {
+                        this.form.set_thinking(this.caps.as_ref(), *on);
+                        this.sync(cx);
+                        cx.notify();
+                    })),
+            )
+            .when_some(reason, |d, why| d.child(note_line(why, cx).pl(px(4.))));
+        let fast = fast_of(caps).map(|f| {
+            div()
+                .id("nav-fast-row")
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .child(
+                    Switch::new("nav-fast", self.form.fast)
+                        .label("Fast")
+                        .on_change(cx.listener(|this, on: &bool, _, cx| {
+                            this.form.fast = *on;
+                            cx.notify();
+                        })),
+                )
+                .when_some(f.note.clone(), |d, note| d.child(note_line(note, cx).pl(px(4.))))
+        });
+        let switches = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .min_w_0()
+            .flex_1()
+            .when(!stacked, |d| d.pt(px(26.)))
+            .child(thinking)
+            .children(fast);
+        let reasoning = if stacked {
+            div().flex().flex_col().gap(px(12.)).w_full().child(effort).child(switches)
+        } else {
+            div()
+                .flex()
+                .gap(px(16.))
+                .w_full()
+                .min_w_0()
+                .child(div().flex_1().min_w_0().child(effort))
+                .child(switches)
+        };
+
+        // Guardrails: Automatic, then the three presets.
+        let effective = self.form.guardrails.unwrap_or_else(|| default_preset(caps));
+        let guardrails = Field::new("Guardrails").hint(effective.blurb()).child(
+            Tabs::new("nav-guardrails")
+                .label("Guardrails")
+                .variant(TabsVariant::Segmented)
+                .full_width()
+                .item(mlc_ui_kit::TabItem::new("Automatic"))
+                .items(
+                    GuardrailPreset::ALL
+                        .iter()
+                        .map(|p| mlc_ui_kit::TabItem::new(p.label()).icon(preset_icon(*p))),
+                )
+                .selected(guardrail_index(self.form.guardrails))
+                .on_select(cx.listener(|this, ix: &usize, _, cx| {
+                    this.form.guardrails = guardrail_at(*ix);
+                    cx.notify();
+                })),
+        );
+        let guardrails = guardrails.child(note_line(default_preset_hint(caps), cx));
+
+        // Tuning: summaries, key, spawning.
+        let automatic = self.form.automatic_threshold(caps);
+        let summaries_off = self.form.summaries == Tri::No;
+        let threshold = self.form.threshold.unwrap_or(automatic);
+        let threshold_line = if summaries_off {
+            "Summaries are off: the model sees the whole conversation until its window is full.".to_owned()
+        } else if self.form.threshold.is_some() {
+            format!("Summarize at {threshold}% of the model's window")
+        } else {
+            format!("Automatic: {automatic}% of the window ({} preset)", effective.label())
+        };
+        let summaries = Field::new("Summaries")
+            .hint("Older turns are summarized for the model. The chat keeps every message.")
+            .child(
+                Tabs::new("nav-summaries")
+                    .label("Summaries")
+                    .variant(TabsVariant::Segmented)
+                    .full_width()
+                    .items(["Automatic", "On", "Off"].map(mlc_ui_kit::TabItem::new))
+                    .selected(self.form.summaries.index())
+                    .on_select(cx.listener(|this, ix: &usize, _, cx| {
+                        this.form.summaries = Tri::ALL.get(*ix).copied().unwrap_or_default();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .min_w_0()
+                    .child(div().flex_1().min_w_0().text_size(t.metrics.text_sm).text_color(t.colors.text).child(threshold_line))
+                    .when(self.form.threshold.is_some() && !summaries_off, |d| {
+                        d.child(Button::ghost("nav-threshold-auto", "Automatic").size(ButtonSize::Sm).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.form.threshold = None;
+                                cx.notify();
+                            },
+                        )))
+                    }),
+            )
+            .child(
+                div().w_full().px(px(8.)).pb(px(20.)).child(
+                    Slider::new("nav-threshold")
+                        .range(f32::from(THRESHOLD_MIN), f32::from(THRESHOLD_MAX))
+                        .step(1.)
+                        .value(f32::from(threshold))
+                        .markers(vec![(10., "10%"), (50., "50%"), (70., "70%"), (95., "95%")])
+                        .disabled(summaries_off)
+                        .aria_label("Summarize at this share of the context window")
+                        .on_change(cx.listener(|this, v: &f32, _, cx| {
+                            this.form.set_threshold(*v);
+                            cx.notify();
+                        })),
+                ),
+            );
+        let key = (!self.key.read(cx).options().is_empty()).then(|| {
+            Field::new("API key")
+                .hint("Use this key for the agent instead of the provider's active one.")
+                .child(self.key.clone())
+        });
+        let spawn_hint = match self.form.spawn {
+            Tri::Auto => "Follows the spawn limits in Settings.",
+            Tri::Yes => "May start other agents, within the spawn limits in Settings.",
+            Tri::No => "Cannot start other agents.",
+        };
+        let spawning = Field::new("May spawn agents").hint(spawn_hint).child(
+            Tabs::new("nav-spawn-permission")
+                .label("May spawn agents")
+                .variant(TabsVariant::Segmented)
+                .full_width()
+                .items(["Automatic", "Yes", "No"].map(mlc_ui_kit::TabItem::new))
+                .selected(self.form.spawn.index())
+                .on_select(cx.listener(|this, ix: &usize, _, cx| {
+                    this.form.spawn = Tri::ALL.get(*ix).copied().unwrap_or_default();
+                    cx.notify();
+                })),
+        );
+        let set = self.form.advanced_summary();
+        let tuning = Collapsible::text("nav-tuning", "Tuning")
+            .open(self.advanced_open)
+            .on_toggle(cx.listener(|this, open: &bool, _, cx| {
+                this.advanced_open = *open;
+                cx.notify();
+            }))
+            .when(!set.is_empty(), |c| {
+                c.header_end(div().text_size(t.metrics.text_xs).text_color(t.colors.text_muted).child(set))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .w_full()
+                    .min_w_0()
+                    .pt(px(8.))
+                    .child(summaries)
+                    .children(key)
+                    .child(spawning),
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .w_full()
+            .min_w_0()
+            .child(reasoning)
+            .child(guardrails)
+            .child(tuning)
+    }
+}
+
 // ───────────────────────────── spawn agent ─────────────────────────────
 
-/// Spawn an agent: project, name, provider, model, placement (new channel or
+/// Spawn an agent: project, name, provider, model, effort and the other tuning choices, placement (new channel or
 /// new forum post), permission mode and an optional first prompt.
 pub struct SpawnAgentDialog {
     category: Entity<Select>,
     name: Entity<TextInput>,
     /// Last auto-suggested name; replaced on project change while unedited.
     suggested_name: String,
-    provider: Entity<Select>,
-    model: Entity<TextInput>,
-    default_model: String,
+    fields: ModelFields,
+    tuning: Entity<TuningPanel>,
     in_forum: bool,
     forum: Entity<Select>,
     post_title: Entity<TextInput>,
@@ -689,26 +1232,6 @@ fn forum_options(category: Option<CategoryId>, cx: &App) -> Vec<SelectOption> {
         .iter()
         .filter(|c| c.kind == ChannelKind::Forum)
         .map(|c| SelectOption::new(c.id.to_string(), c.name.clone()))
-        .collect()
-}
-
-fn provider_options(cx: &App) -> Vec<SelectOption> {
-    let store = AppStore::global(cx);
-    let s = store.read(cx);
-    PROVIDERS
-        .iter()
-        .map(|(value, label)| {
-            let mut o = SelectOption::new(*value, *label);
-            if let Some(a) = value.parse::<ProviderId>().ok().and_then(|p| s.auth_for(&p)) {
-                o = o.detail(match &a.state {
-                    AuthState::SignedIn { .. } => "signed in",
-                    AuthState::SignedOut => "signed out",
-                    AuthState::External { .. } => "external",
-                    AuthState::Error { .. } => "error",
-                });
-            }
-            o
-        })
         .collect()
 }
 
@@ -776,31 +1299,22 @@ impl SpawnAgentDialog {
         // Only a provider the select lists can be preselected: a stored preference for
         // anything else (an unlisted custom provider, a malformed `custom:`) falls back
         // to the usual default instead of leaving the select empty or panicking.
+        let listed = provider_options(cx);
         let default_provider = {
             let s = store.read(cx);
             s.prefs
                 .preferred_provider
                 .as_ref()
                 .map(ToString::to_string)
-                .filter(|p| PROVIDERS.iter().any(|(v, _)| *v == p.as_str()))
+                .filter(|p| listed.iter().any(|o| o.value.as_ref() == p.as_str()))
                 .unwrap_or_else(|| default_provider(s.state(), s.source_name()).to_owned())
         };
-        let prov_opts = provider_options(cx);
-        let prov_ix = prov_opts.iter().position(|o| o.value.as_ref() == default_provider);
-        let provider = cx.new(|cx| Select::new(prov_opts, cx).field("Provider").selected_index(prov_ix));
-        let default_model = default_provider
-            .parse::<ProviderId>()
-            .map(|p| default_model_for(&p, &models))
-            .unwrap_or_default();
+        let provider = default_provider.parse::<ProviderId>().unwrap_or(ProviderId::OpenAi);
+        let default_model = default_model_for(&provider, &models);
+        let fields = ModelFields::new(&provider, default_model, cx);
 
         let name_text = suggest_agent_name(&agent_names_in(category, cx));
         let name = cx.new(|cx| TextInput::single_line(cx).field("Agent name").with_text(name_text.clone()));
-        let model = cx.new(|cx| {
-            TextInput::single_line(cx)
-                .field("Model")
-                .with_text(default_model.clone())
-                .mono(true)
-        });
         let post_title = cx.new(|cx| {
             TextInput::single_line(cx)
                 .field("Post title")
@@ -814,18 +1328,26 @@ impl SpawnAgentDialog {
                 .rows(3, 6)
                 .submit_on_enter(false)
         });
+        fields.fetch(Self::on_model_changed, cx);
+        let (target_provider, caps) = fields.target(cx);
+        let tuning = cx.new(|cx| TuningPanel::new(TuningForm::default(), target_provider, caps, cx));
 
         let mut subs = vec![
-            wire_input(&model, cx, |t| t.error.clear(), Self::submit),
+            wire_input(&fields.model, cx, |t| t.error.clear(), Self::submit),
             wire_input(&post_title, cx, |t| t.error.clear(), Self::submit),
             wire_input(&prompt, cx, |t| t.error.clear(), Self::submit),
             wire_input(&name, cx, |t| t.error.clear(), Self::submit),
         ];
+        subs.push(cx.subscribe(&fields.model, |this, _, ev: &InputEvent, cx| {
+            if *ev == InputEvent::Changed {
+                this.on_model_changed(cx);
+            }
+        }));
         subs.push(cx.subscribe(&category_sel, |this, _, ev: &SelectEvent, cx| {
             let SelectEvent::Changed(..) = ev;
             this.on_category_changed(cx);
         }));
-        subs.push(cx.subscribe(&provider, |this, _, ev: &SelectEvent, cx| {
+        subs.push(cx.subscribe(&fields.provider, |this, _, ev: &SelectEvent, cx| {
             let SelectEvent::Changed(..) = ev;
             this.on_provider_changed(cx);
         }));
@@ -833,14 +1355,17 @@ impl SpawnAgentDialog {
             this.error.clear();
             cx.notify();
         }));
+        subs.push(cx.observe(&store, |this, _, cx| {
+            this.fields.sync_options(cx);
+            this.on_model_changed(cx);
+        }));
 
         Self {
             category: category_sel,
             name,
             suggested_name: name_text,
-            provider,
-            model,
-            default_model,
+            fields,
+            tuning,
             in_forum: forum.is_some(),
             forum: forum_sel,
             post_title,
@@ -856,7 +1381,7 @@ impl SpawnAgentDialog {
         &self.category
     }
     pub fn provider_select(&self) -> &Entity<Select> {
-        &self.provider
+        &self.fields.provider
     }
     pub fn forum_select(&self) -> &Entity<Select> {
         &self.forum
@@ -865,7 +1390,7 @@ impl SpawnAgentDialog {
         &self.name
     }
     pub fn model_input(&self) -> &Entity<TextInput> {
-        &self.model
+        &self.fields.model
     }
     pub fn post_title_input(&self) -> &Entity<TextInput> {
         &self.post_title
@@ -900,22 +1425,17 @@ impl SpawnAgentDialog {
     /// Selecting a provider via [`Select::set_selected_value`] does not emit;
     /// call this afterwards (the UI path does it automatically).
     pub fn on_provider_changed(&mut self, cx: &mut Context<Self>) {
-        let Some(provider) = self
-            .provider
-            .read(cx)
-            .selected_value()
-            .and_then(|v| v.parse::<ProviderId>().ok())
-        else {
-            return;
-        };
-        let models = AppStore::global(cx).read(cx).models.clone();
-        let new_default = default_model_for(&provider, &models);
-        let current = self.model.read(cx).text().trim().to_string();
-        if current.is_empty() || current == self.default_model {
-            self.model.update(cx, |m, cx| m.set_text(new_default.clone(), cx));
-        }
-        self.default_model = new_default;
+        self.fields.provider_changed(cx);
+        self.fields.fetch(Self::on_model_changed, cx);
+        self.on_model_changed(cx);
         self.error.clear();
+        cx.notify();
+    }
+
+    /// The model text or provider changed: the effort levels, the Fast switch and the key list follow the model.
+    fn on_model_changed(&mut self, cx: &mut Context<Self>) {
+        let (provider, caps) = self.fields.target(cx);
+        self.tuning.update(cx, |p, cx| p.set_target(provider, caps, cx));
         cx.notify();
     }
 
@@ -945,18 +1465,35 @@ impl SpawnAgentDialog {
             category: self.selected_category(cx),
             name: self.name.read(cx).text().to_string(),
             provider: self
+                .fields
                 .provider
                 .read(cx)
                 .selected_value()
                 .map(|v| v.to_string())
                 .unwrap_or_default(),
-            model: self.model.read(cx).text().to_string(),
+            model: self.fields.model.read(cx).text().to_string(),
             in_forum: self.in_forum,
             forum: self.forum.read(cx).selected_value().and_then(|v| v.parse().ok()),
             post_title: self.post_title.read(cx).text().to_string(),
             prompt: self.prompt.read(cx).text().to_string(),
             mode: self.mode,
+            tuning: self.tuning.read(cx).form.clone(),
+            caps: self.fields.target(cx).1,
         }
+    }
+
+    /// The tuning controls, for tests and callers that drive the dialog without a pointer.
+    pub fn tuning_form(&self, cx: &App) -> TuningForm {
+        self.tuning.read(cx).form.clone()
+    }
+
+    /// Change the tuning choices as the controls would.
+    pub fn edit_tuning(&mut self, edit: impl FnOnce(&mut TuningForm, Option<&ModelCaps>), cx: &mut Context<Self>) {
+        self.tuning.update(cx, |p, cx| {
+            edit(&mut p.form, p.caps.as_ref());
+            p.sync(cx);
+            cx.notify();
+        });
     }
 
     pub fn submit(&mut self, cx: &mut Context<Self>) {
@@ -968,17 +1505,19 @@ impl SpawnAgentDialog {
             Ok(r) => r,
             Err(e) => {
                 let target = if form.category.is_none() {
-                    self.category.focus_handle(cx)
+                    Some(self.category.focus_handle(cx))
                 } else if form.name.trim().is_empty() {
-                    self.name.focus_handle(cx)
+                    Some(self.name.focus_handle(cx))
                 } else if form.provider.parse::<ProviderId>().is_err() {
-                    self.provider.focus_handle(cx)
+                    Some(self.fields.provider.focus_handle(cx))
                 } else if form.model.trim().is_empty() {
-                    self.model.focus_handle(cx)
+                    Some(self.fields.model.focus_handle(cx))
+                } else if form.tuning.validate().is_err() {
+                    None
                 } else {
-                    self.forum.focus_handle(cx)
+                    Some(self.forum.focus_handle(cx))
                 };
-                self.error.show(e, Some(target));
+                self.error.show(e, target);
                 cx.notify();
                 return;
             }
@@ -1007,64 +1546,15 @@ impl SpawnAgentDialog {
 impl Render for SpawnAgentDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.error.focus_once(window, cx);
-        let t = cx.theme().clone();
         let stacked = window.viewport_size().width < px(520.);
         let has_projects = !self.category.read(cx).options().is_empty();
         let has_forums = !self.forum.read(cx).options().is_empty();
-        let provider = self
-            .provider
-            .read(cx)
-            .selected_value()
-            .and_then(|v| v.parse::<ProviderId>().ok());
-        let store = AppStore::global(cx);
-        let (suggestions, auth_note): (Vec<(String, String)>, Option<String>) = {
-            let s = store.read(cx);
-            let sugg = provider
-                .as_ref()
-                .map(|p| {
-                    s.models
-                        .iter()
-                        .filter(|m| &m.provider == p)
-                        .take(6)
-                        .map(|m| (m.id.clone(), m.display_name.clone()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let note = provider.as_ref().and_then(|p| s.auth_for(p)).and_then(|a| match &a.state {
-                AuthState::SignedOut => Some("Sign in from Settings → Providers & subscriptions.".to_owned()),
-                AuthState::External { .. } if s.source_name() == "mock" => {
-                    Some("This preview uses a simulated account.".to_owned())
-                }
-                AuthState::External { detail } => Some(detail.clone()),
-                AuthState::Error { message } => Some(message.clone()),
-                AuthState::SignedIn { .. } => None,
-            });
-            (sugg, note)
-        };
-        let current_model = self.model.read(cx).text().to_string();
-
-        let has_suggestions = suggestions.iter().any(|(id, _)| id != &current_model);
-        let suggestions =
-            div()
-                .flex()
-                .flex_wrap()
-                .w_full()
-                .min_w_0()
-                .gap(t.metrics.gap_sm)
-                .children(suggestions.into_iter().enumerate().map(|(ix, (id, label))| {
-                    let selected = id == current_model;
-                    let label = if label.trim().is_empty() { id.clone() } else { label };
-                    div().min_w_0().max_w(gpui::relative(1.)).child(
-                        Button::subtle(("nav-model-sugg", ix), label)
-                            .size(ButtonSize::Sm)
-                            .selected(selected)
-                            .tooltip(id.clone())
-                            .disabled(self.busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.model.update(cx, |m, cx| m.set_text(id.clone(), cx));
-                            })),
-                    )
-                }));
+        let model_fields = self.fields.render(
+            stacked,
+            self.busy,
+            (self.error.field(&self.fields.provider, cx), self.error.field(&self.fields.model, cx)),
+            cx,
+        );
         let permissions = match self.mode {
             PermissionMode::ReadOnly => "Can read files and rooms. Cannot edit files or run commands.",
             PermissionMode::WorkspaceWrite => "Can edit workspace files. Risky commands need approval.",
@@ -1090,43 +1580,8 @@ impl Render for SpawnAgentDialog {
                     .child(self.name.clone()),
             ))
             .child(Field::new("First prompt").optional().child(self.prompt.clone()))
-            .children(pair(
-                stacked,
-                Field::new("Provider")
-                    .required(true)
-                    .error(self.error.field(&self.provider, cx))
-                    .child(self.provider.clone()),
-                Field::new("Model")
-                    .required(true)
-                    .error(self.error.field(&self.model, cx))
-                    .child(self.model.clone()),
-            ))
-            .when(has_suggestions, |m| m.child(suggestions))
-            .when_some(auth_note, |m, note| {
-                m.child(
-                    div()
-                        .id("provider-note")
-                        .role(gpui::Role::Status)
-                        .aria_label(note.clone())
-                        .tooltip(mlc_ui_kit::Tooltip::text(note.clone()))
-                        .flex()
-                        .min_w_0()
-                        .items_center()
-                        .gap(t.metrics.gap)
-                        .text_size(t.metrics.text_sm)
-                        .line_height(px(20.))
-                        .text_color(t.colors.text_muted)
-                        .child(
-                            div()
-                                .flex_none()
-                                .font_family(icons::FONT)
-                                .text_size(t.metrics.text_lg)
-                                .text_color(t.colors.info)
-                                .child(icons::INFO),
-                        )
-                        .child(div().flex_1().min_w_0().line_clamp(2).child(note)),
-                )
-            })
+            .children(model_fields)
+            .child(self.tuning.clone())
             .child(
                 Field::new("Open in").child(
                     Tabs::new("nav-spawn-placement")
@@ -1179,6 +1634,191 @@ impl Render for SpawnAgentDialog {
             )
             .error(self.error.banner())
             .footer(footer("Create agent", self.busy, false, window, cx, Self::submit))
+    }
+}
+
+// ───────────────────────────── edit agent ─────────────────────────────
+
+/// Change the model, effort and tuning of an existing agent. Only what differs from the agent as it was when the
+/// dialog opened is sent (`UpdateAgent`); mlcd refuses any change while the agent is working, so the dialog says so.
+pub struct AgentEditDialog {
+    agent: AgentId,
+    /// The agent when the dialog opened; `None` when it no longer exists.
+    original: Option<AgentSpec>,
+    fields: ModelFields,
+    tuning: Entity<TuningPanel>,
+    error: Feedback,
+    busy: bool,
+    _subs: Vec<Subscription>,
+}
+
+impl AgentEditDialog {
+    pub fn new(agent: AgentId, cx: &mut Context<Self>) -> Self {
+        let store = AppStore::global(cx);
+        let original = store.read(cx).agents.get(&agent).map(|a| a.spec.clone());
+        let spec = original.clone().unwrap_or_else(|| AgentSpec {
+            name: String::new(),
+            provider: ProviderId::OpenAi,
+            model: String::new(),
+            system_prompt: None,
+            permission_mode: PermissionMode::WorkspaceWrite,
+            reasoning_effort: None,
+            tuning: Default::default(),
+        });
+        let fields = ModelFields::new(&spec.provider, spec.model.clone(), cx);
+        fields.fetch(Self::on_model_changed, cx);
+        let (provider, caps) = fields.target(cx);
+        let tuning = cx.new(|cx| TuningPanel::new(TuningForm::from_spec(&spec), provider, caps, cx));
+        let mut subs = vec![wire_input(&fields.model, cx, |t| t.error.clear(), Self::submit)];
+        subs.push(cx.subscribe(&fields.model, |this, _, ev: &InputEvent, cx| {
+            if *ev == InputEvent::Changed {
+                this.on_model_changed(cx);
+            }
+        }));
+        subs.push(cx.subscribe(&fields.provider, |this, _, ev: &SelectEvent, cx| {
+            let SelectEvent::Changed(..) = ev;
+            this.on_provider_changed(cx);
+        }));
+        subs.push(cx.observe(&store, |this, _, cx| {
+            this.fields.sync_options(cx);
+            this.on_model_changed(cx);
+        }));
+        Self { agent, original, fields, tuning, error: Feedback::default(), busy: false, _subs: subs }
+    }
+
+    pub fn provider_select(&self) -> &Entity<Select> {
+        &self.fields.provider
+    }
+    pub fn model_input(&self) -> &Entity<TextInput> {
+        &self.fields.model
+    }
+    pub fn error(&self) -> Option<&str> {
+        self.error.message.as_deref()
+    }
+    pub fn is_busy(&self) -> bool {
+        self.busy
+    }
+    pub fn initial_focus(&self, cx: &App) -> FocusHandle {
+        self.fields.model.focus_handle(cx)
+    }
+
+    pub fn on_provider_changed(&mut self, cx: &mut Context<Self>) {
+        self.fields.provider_changed(cx);
+        self.fields.fetch(Self::on_model_changed, cx);
+        self.on_model_changed(cx);
+        self.error.clear();
+        cx.notify();
+    }
+
+    fn on_model_changed(&mut self, cx: &mut Context<Self>) {
+        let (provider, caps) = self.fields.target(cx);
+        self.tuning.update(cx, |p, cx| p.set_target(provider, caps, cx));
+        cx.notify();
+    }
+
+    pub fn form(&self, cx: &App) -> EditForm {
+        EditForm {
+            provider: self.fields.provider.read(cx).selected_value().map(|v| v.to_string()).unwrap_or_default(),
+            model: self.fields.model.read(cx).text().to_string(),
+            tuning: self.tuning.read(cx).form.clone(),
+            caps: self.fields.target(cx).1,
+        }
+    }
+
+    /// Change the tuning choices as the controls would.
+    pub fn edit_tuning(&mut self, edit: impl FnOnce(&mut TuningForm, Option<&ModelCaps>), cx: &mut Context<Self>) {
+        self.tuning.update(cx, |p, cx| {
+            edit(&mut p.form, p.caps.as_ref());
+            p.sync(cx);
+            cx.notify();
+        });
+    }
+
+    pub fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(original) = self.original.clone() else {
+            self.error.show("This agent is no longer available.".into(), None);
+            cx.notify();
+            return;
+        };
+        let form = self.form(cx);
+        let patch = match build_patch(&original, &form) {
+            Ok(p) => p,
+            Err(e) => {
+                let target = if form.provider.parse::<ProviderId>().is_err() {
+                    Some(self.fields.provider.focus_handle(cx))
+                } else if form.model.trim().is_empty() {
+                    Some(self.fields.model.focus_handle(cx))
+                } else {
+                    None
+                };
+                self.error.show(e, target);
+                cx.notify();
+                return;
+            }
+        };
+        if patch.is_empty() {
+            close_dialog(cx);
+            return;
+        }
+        self.error.clear();
+        self.busy = true;
+        cx.notify();
+        let agent = self.agent;
+        let task = AppStore::global(cx).update(cx, |s, cx| s.update_agent(agent, patch, cx));
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match res {
+                    Ok(_) => close_dialog(cx),
+                    Err(e) => this.error.show(e, None),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+impl Render for AgentEditDialog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.error.focus_once(window, cx);
+        let stacked = window.viewport_size().width < px(520.);
+        let store = AppStore::global(cx);
+        let (name, working) = {
+            let s = store.read(cx);
+            let agent = s.agents.get(&self.agent);
+            (
+                agent.map(|a| a.spec.name.clone()).unwrap_or_default(),
+                agent.is_some_and(|a| matches!(AgentActivity::of(&a.state), AgentActivity::Busy | AgentActivity::Waiting)),
+            )
+        };
+        let model_fields = self.fields.render(
+            stacked,
+            self.busy,
+            (self.error.field(&self.fields.provider, cx), self.error.field(&self.fields.model, cx)),
+            cx,
+        );
+        let t = cx.theme().clone();
+        Modal::new("nav-edit-agent")
+            .title("Edit agent")
+            .icon(icons::AGENT)
+            .when(!name.is_empty(), |m| m.description(name))
+            .on_close(|_, _, cx| close_dialog(cx))
+            .on_confirm(cx.listener(|this, _, _, cx| this.submit(cx)))
+            .when(self.original.is_none(), |m| {
+                m.child(note_line("This agent is no longer available.", cx).text_color(t.colors.danger))
+            })
+            .when(working, |m| {
+                m.child(note_line("This agent is working. Changes are refused until its turn ends: stop it first, or wait.", cx))
+            })
+            .children(model_fields)
+            .child(self.tuning.clone())
+            .error(self.error.banner())
+            .footer(footer("Save changes", self.busy, false, window, cx, Self::submit))
     }
 }
 
@@ -1618,5 +2258,234 @@ mod tests {
             },
         ]);
         assert_eq!(default_provider(&s, "daemon"), "xai");
+    }
+}
+
+/// The dialogs against a mock source: the controls, the model's effect on them, and what reaches the store.
+#[cfg(test)]
+mod tuning_dialogs {
+    use super::*;
+    use crate::overlay::{ActiveDialog, active_dialog, open_dialog};
+    use gpui::{TestAppContext, VisualTestContext};
+    use mlc_ui_state::{MockOptions, MockSource};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct Host(Entity<crate::NavOverlay>);
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.0.clone())
+        }
+    }
+
+    fn setup(cx: &mut TestAppContext) -> (Entity<AppStore>, &mut VisualTestContext) {
+        let store = cx.update(|cx| {
+            mlc_ui_theme::init(cx);
+            mlc_ui_kit::init(cx);
+            let src = MockSource::with_options(MockOptions { word_delay: Duration::ZERO, seed_demo: true, permission_every: 0 });
+            AppStore::init(Arc::new(src), cx)
+        });
+        pump(cx, &store, |s| !s.categories.is_empty());
+        store.update(cx, |s, cx| s.refresh_providers(true, cx).detach());
+        pump(cx, &store, |s| s.providers.loaded);
+        let (_, cx) = cx.add_window_view(|_, cx| Host(crate::overlay(cx)));
+        cx.run_until_parked();
+        (store, cx)
+    }
+
+    fn pump(cx: &mut TestAppContext, store: &Entity<AppStore>, mut done: impl FnMut(&AppStore) -> bool) {
+        for _ in 0..400 {
+            cx.run_until_parked();
+            if store.read_with(cx, |s, _| done(s)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("condition not reached");
+    }
+
+    fn spawn_dialog(cx: &mut VisualTestContext, store: &Entity<AppStore>) -> Entity<SpawnAgentDialog> {
+        let cat = store.read_with(cx, |s, _| s.categories[0].id);
+        cx.update(|_, cx| open_dialog(DialogRequest::SpawnAgent { category: Some(cat), forum: None }, cx));
+        cx.run_until_parked();
+        let Some(ActiveDialog::Spawn(dlg)) = cx.update(|_, cx| active_dialog(cx)) else { panic!("spawn dialog") };
+        dlg
+    }
+
+    /// Pick a provider and a model the way the controls do, then wait for the provider's models to arrive.
+    fn choose(cx: &mut VisualTestContext, dlg: &Entity<SpawnAgentDialog>, provider: &str, model: &str) {
+        dlg.update(cx, |d, cx| {
+            d.provider_select().update(cx, |p, cx| assert!(p.set_selected_value(provider, cx), "{provider} is offered"));
+            d.on_provider_changed(cx);
+            d.model_input().update(cx, |m, cx| m.set_text(model, cx));
+        });
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if dlg.read_with(cx, |d, cx| d.form(cx).caps.is_some()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("{model} did not become known");
+    }
+
+    #[gpui::test]
+    fn the_spawn_dialog_offers_the_gateway_and_keyed_providers_and_follows_the_model(cx: &mut TestAppContext) {
+        let (store, cx) = setup(cx);
+        let dlg = spawn_dialog(cx, &store);
+        let offered: Vec<String> = dlg.read_with(cx, |d, cx| d.provider_select().read(cx).options().iter().map(|o| o.value.to_string()).collect());
+        assert!(offered.iter().any(|v| v == "openrouter"), "{offered:?}");
+        assert!(offered.iter().any(|v| v == "hosted:deepseek"), "a provider with keys of its own is offered: {offered:?}");
+        assert!(offered.iter().any(|v| v == "claude-code") && offered.iter().any(|v| v == "custom:mock"));
+        // A provider without a key is reached through OpenRouter: a vendor there, not a provider of its own.
+        let keyless = store.read_with(cx, |s, _| {
+            s.providers.list.iter().filter(|p| matches!(p.id, ProviderId::Hosted(_)) && !p.keys.has_key()).map(|p| p.id.to_string()).collect::<Vec<_>>()
+        });
+        assert!(!keyless.is_empty());
+        assert!(keyless.iter().all(|v| !offered.contains(v)), "{offered:?}");
+
+        // Sonnet: five effort levels, a fast tier. The levels are the model's own.
+        choose(cx, &dlg, "openrouter", "anthropic/claude-sonnet-5");
+        let (efforts, fast) = dlg.read_with(cx, |d, cx| {
+            let caps = d.form(cx).caps.unwrap();
+            (caps.reasoning.efforts.clone(), caps.fast.is_some())
+        });
+        assert_eq!(efforts, ["low", "medium", "high", "xhigh", "max"]);
+        assert!(fast);
+        dlg.update(cx, |d, cx| {
+            d.edit_tuning(
+                |t, caps| {
+                    t.set_effort("max");
+                    t.fast = true;
+                    assert!(caps.is_some());
+                },
+                cx,
+            )
+        });
+        // Haiku has three levels and no fast tier: "max" becomes "high", Fast is off.
+        dlg.update(cx, |d, cx| d.model_input().update(cx, |m, cx| m.set_text("anthropic/claude-haiku-5", cx)));
+        cx.run_until_parked();
+        let t = dlg.read_with(cx, |d, cx| d.tuning_form(cx));
+        assert_eq!(t.effort.as_deref(), Some("high"));
+        assert!(!t.fast);
+        // A model that is not listed: nothing about it is known, so nothing is kept.
+        dlg.update(cx, |d, cx| d.model_input().update(cx, |m, cx| m.set_text("anthropic/not-a-model", cx)));
+        cx.run_until_parked();
+        let form = dlg.read_with(cx, |d, cx| d.form(cx));
+        assert!(form.caps.is_none());
+        assert_eq!(form.tuning.effort, None);
+    }
+
+    #[gpui::test]
+    fn spawning_sends_the_chosen_tuning_and_an_untouched_dialog_sends_none(cx: &mut TestAppContext) {
+        let (store, cx) = setup(cx);
+        let before = store.read_with(cx, |s, _| s.agents.len());
+
+        // Everything automatic.
+        let dlg = spawn_dialog(cx, &store);
+        dlg.update(cx, |d, cx| {
+            d.name_input().update(cx, |n, cx| n.set_text("Plain", cx));
+            d.submit(cx);
+        });
+        pump(cx, &store, |s| s.agents.len() == before + 1);
+        let plain = store.read_with(cx, |s, _| s.agents.values().find(|a| a.spec.name == "Plain").unwrap().spec.clone());
+        assert_eq!(plain.tuning, AgentTuning::default());
+        assert_eq!(plain.reasoning_effort, None);
+
+        // High preset, fast, a threshold, a pinned key and spawning forbidden, on a model that has all of it.
+        let dlg = spawn_dialog(cx, &store);
+        choose(cx, &dlg, "openrouter", "anthropic/claude-sonnet-5");
+        dlg.update(cx, |d, cx| {
+            d.name_input().update(cx, |n, cx| n.set_text("Builder", cx));
+            d.edit_tuning(
+                |t, _| {
+                    t.set_effort("xhigh");
+                    t.fast = true;
+                    t.guardrails = Some(GuardrailPreset::High);
+                    t.set_threshold(80.0);
+                    t.key = Some("openrouter-api-key".into());
+                    t.spawn = Tri::No;
+                },
+                cx,
+            );
+            d.submit(cx);
+        });
+        pump(cx, &store, |s| s.agents.len() == before + 2);
+        let a = store.read_with(cx, |s, _| s.agents.values().find(|a| a.spec.name == "Builder").unwrap().spec.clone());
+        assert_eq!((a.provider.to_string().as_str(), a.model.as_str()), ("openrouter", "anthropic/claude-sonnet-5"));
+        assert_eq!(a.reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(
+            a.tuning,
+            AgentTuning {
+                guardrails: Some(GuardrailPreset::High),
+                speed: Some(Speed::Fast),
+                compact: Some(CompactTuning { enabled: None, threshold_pct: Some(80), model: None }),
+                key: Some("openrouter-api-key".into()),
+                spawn: Some(false),
+                route: None,
+            }
+        );
+    }
+
+    #[gpui::test]
+    fn changing_the_provider_drops_the_pinned_key(cx: &mut TestAppContext) {
+        let (store, cx) = setup(cx);
+        let dlg = spawn_dialog(cx, &store);
+        choose(cx, &dlg, "openrouter", "anthropic/claude-sonnet-5");
+        dlg.update(cx, |d, cx| d.edit_tuning(|t, _| t.key = Some("openrouter-api-key".into()), cx));
+        assert!(dlg.read_with(cx, |d, cx| d.tuning_form(cx).key.is_some()));
+        choose(cx, &dlg, "hosted:deepseek", "deepseek-chat");
+        assert_eq!(dlg.read_with(cx, |d, cx| d.tuning_form(cx).key), None, "a slot of another provider means nothing here");
+    }
+
+    #[gpui::test]
+    fn the_editor_starts_from_the_agent_and_sends_only_what_changed(cx: &mut TestAppContext) {
+        let (store, cx) = setup(cx);
+        let cat = store.read_with(cx, |s, _| s.categories[0].id);
+        let spec = AgentSpec {
+            name: "Edith".into(),
+            provider: ProviderId::OpenRouter,
+            model: "anthropic/claude-sonnet-5".into(),
+            system_prompt: None,
+            permission_mode: PermissionMode::WorkspaceWrite,
+            reasoning_effort: Some("high".into()),
+            tuning: AgentTuning { guardrails: Some(GuardrailPreset::Moderate), speed: Some(Speed::Fast), ..Default::default() },
+        };
+        store.update(cx, |s, cx| s.spawn_agent(cat, spec.clone(), AgentPlacement::NewChannel, None, cx).detach());
+        pump_visual(cx, &store, |s| s.agents.values().any(|a| a.spec.name == "Edith"));
+        let agent = store.read_with(cx, |s, _| s.agents.values().find(|a| a.spec.name == "Edith").unwrap().id);
+        let (dlg, cx) = cx.add_window_view(|_, cx| AgentEditDialog::new(agent, cx));
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if dlg.read_with(cx, |d, cx| d.form(cx).caps.is_some()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let form = dlg.read_with(cx, |d, cx| d.form(cx));
+        assert_eq!(form.tuning.guardrails, Some(GuardrailPreset::Moderate));
+        assert!(form.tuning.fast);
+        assert_eq!(form.tuning.effort.as_deref(), Some("high"));
+        assert_eq!(build_patch(&spec, &form).map(|p| p.is_empty()), Ok(true), "opening and saving changes nothing");
+
+        // Another model: the effort and the speed are re-checked against it and reach the agent.
+        dlg.update(cx, |d, cx| d.model_input().update(cx, |m, cx| m.set_text("anthropic/claude-haiku-5", cx)));
+        cx.run_until_parked();
+        dlg.update(cx, |d, cx| d.submit(cx));
+        pump_visual(cx, &store, |s| s.agents.get(&agent).is_some_and(|a| a.spec.model == "anthropic/claude-haiku-5"));
+        let a = store.read_with(cx, |s, _| s.agents.get(&agent).unwrap().spec.clone());
+        assert_eq!(a.reasoning_effort.as_deref(), Some("high"));
+        assert!(!dlg.read_with(cx, |d, cx| d.form(cx).tuning.fast), "haiku has no fast tier");
+    }
+
+    fn pump_visual(cx: &mut VisualTestContext, store: &Entity<AppStore>, mut done: impl FnMut(&AppStore) -> bool) {
+        for _ in 0..400 {
+            cx.run_until_parked();
+            if store.read_with(cx, |s, _| done(s)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("condition not reached");
     }
 }

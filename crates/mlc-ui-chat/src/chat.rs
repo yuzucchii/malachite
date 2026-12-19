@@ -117,6 +117,8 @@ pub struct ChatWidget {
     attachments: attachments::AttachmentUi,
     /// Rows of the Trajectory tab (filter, folded turns).
     activity: trajectory::Activity,
+    /// The agent's Performance block, shown above the Trajectory steps (created when that tab first draws).
+    performance: Option<(AgentId, Entity<crate::inspector::PerformancePanel>)>,
     /// Rendered by the dock in the tab strip ([`Widget::toolbar`]).
     toolbar: Entity<toolbar::ChatToolbar>,
     /// The pane is narrower than [`COMPACT_WIDTH`].
@@ -223,6 +225,7 @@ impl ChatWidget {
             compose,
             attachments: Default::default(),
             activity: Default::default(),
+            performance: None,
             toolbar,
             compact_header: false,
             compact_height: false,
@@ -991,6 +994,16 @@ impl Render for ChatWidget {
         let agent = self.agent(cx);
         let busy = self.is_busy(cx);
         let transcript = self.room.is_some() && self.tab == ChatTab::Chat;
+        if self.tab == ChatTab::Trajectory {
+            match &agent {
+                Some(a) if self.performance.as_ref().is_none_or(|(id, _)| *id != a.id) => {
+                    let id = a.id;
+                    self.performance = Some((id, cx.new(|cx| crate::inspector::PerformancePanel::new(id, cx))));
+                }
+                None => self.performance = None,
+                _ => {}
+            }
+        }
         let body: AnyElement = if self.pin_deleted {
             self.render_deleted(cx)
         } else if self.room.is_none() {

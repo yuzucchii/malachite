@@ -36,6 +36,8 @@ pub enum CredentialKind {
     ApiKey,
     /// API key from the provider's env var.
     EnvApiKey,
+    /// API key found as a literal `export` line in one of the user's shell files (never stored by Malachite).
+    ShellKey,
 }
 
 /// What a provider needs to authenticate one request.
@@ -73,6 +75,8 @@ pub(crate) struct Inner {
     pub(crate) flights: Mutex<HashMap<ProviderId, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) logins: Mutex<HashMap<ProviderId, CancelHandle>>,
     pub(crate) errors: Mutex<HashMap<ProviderId, String>>,
+    /// Named key slots, the active slot and the shell-file detection (see [`crate::keys`]).
+    pub(crate) keys: crate::keys::KeyBook,
 }
 
 /// Cheap to clone; share one per process.
@@ -89,6 +93,7 @@ impl AuthManager {
     /// Full control (tests use a custom skew / client).
     pub fn with_options(configs: Vec<ProviderAuthConfig>, store: Arc<dyn TokenStore>, http: reqwest::Client, refresh_skew_ms: u64) -> Self {
         let order = configs.iter().map(|c| c.provider.clone()).collect();
+        let keys = crate::keys::KeyBook::new(store.keys_dir());
         let configs = configs.into_iter().map(|c| (c.provider.clone(), c)).collect();
         Self {
             inner: Arc::new(Inner {
@@ -101,6 +106,7 @@ impl AuthManager {
                 flights: Mutex::new(HashMap::new()),
                 logins: Mutex::new(HashMap::new()),
                 errors: Mutex::new(HashMap::new()),
+                keys,
             }),
         }
     }
@@ -124,7 +130,7 @@ impl AuthManager {
 
     pub fn store(&self) -> &Arc<dyn TokenStore> { &self.inner.store }
 
-    fn cached(&self, provider: &ProviderId) -> Result<Option<TokenSet>, AuthError> {
+    pub(crate) fn cached(&self, provider: &ProviderId) -> Result<Option<TokenSet>, AuthError> {
         if let Some(t) = self.inner.cache.lock().unwrap().get(provider) {
             return Ok(t.clone());
         }
@@ -133,7 +139,7 @@ impl AuthManager {
         Ok(t)
     }
 
-    fn put(&self, provider: &ProviderId, tokens: Option<TokenSet>) -> Result<(), AuthError> {
+    pub(crate) fn put(&self, provider: &ProviderId, tokens: Option<TokenSet>) -> Result<(), AuthError> {
         match &tokens {
             Some(t) => self.inner.store.save(provider, t)?,
             None => self.inner.store.delete(provider)?,
@@ -149,20 +155,15 @@ impl AuthManager {
     }
 
     /// Drops the in-memory cache so the next call re-reads the store.
-    pub fn reload(&self) { self.inner.cache.lock().unwrap().clear(); }
-
-    fn env_key(cfg: Option<&ProviderAuthConfig>) -> Option<(String, String)> {
-        let var = cfg?.api_key_env.clone()?;
-        let v = std::env::var(&var).ok()?;
-        let v = v.trim().to_string();
-        (!v.is_empty()).then_some((var, v))
+    pub fn reload(&self) {
+        self.inner.cache.lock().unwrap().clear();
+        self.inner.keys.forget_shell_scan();
     }
 
     /// Status of every configured provider, in configuration order.
     pub fn status(&self) -> Vec<AuthStatus> { self.providers().iter().map(|p| self.status_of(p)).collect() }
 
     pub fn status_of(&self, provider: &ProviderId) -> AuthStatus {
-        let cfg = self.config(provider);
         let state = (|| {
             if let Some(msg) = self.inner.errors.lock().unwrap().get(provider) {
                 return AuthState::Error { message: msg.clone() };
@@ -174,8 +175,8 @@ impl AuthManager {
                     account: t.email().map(str::to_string).or_else(|| t.account_id.clone()),
                     expires_ms: t.expires_at_ms,
                 },
-                Ok(None) => match Self::env_key(cfg.as_ref()) {
-                    Some((var, _)) => AuthState::SignedIn { account: Some(format!("API key (${var})")), expires_ms: None },
+                Ok(None) => match self.key_status(provider) {
+                    Some(account) => AuthState::SignedIn { account: Some(account), expires_ms: None },
                     None => AuthState::SignedOut,
                 },
             }
@@ -241,24 +242,29 @@ impl AuthManager {
         }
         self.inner.errors.lock().unwrap().remove(provider);
         self.put(provider, None)?;
+        // Signed out means no stored key is left: the named slots go with the legacy one.
+        self.inner.keys.remove_all(provider)?;
         Ok(self.status_of(provider))
     }
 
-    /// Stores an API key for providers without subscription OAuth (xAI, custom).
-    /// An empty key removes it.
+    /// Stores an API key for providers without subscription OAuth (xAI, custom) in slot `default`
+    /// (the first key of a provider also becomes its active one). An empty key removes that slot.
     pub fn set_api_key(&self, provider: &ProviderId, key: &str) -> Result<AuthStatus, AuthError> {
-        if let Some(cfg) = self.config(provider)
-            && cfg.oauth.is_some()
-        {
-            return Err(AuthError::Config(format!("{provider} uses subscription sign-in; API keys are not accepted")));
+        if key.trim().is_empty() {
+            self.reject_oauth(provider)?;
+            self.remove_key(provider, mlc_protocol::keys::DEFAULT_KEY)?;
+        } else {
+            self.set_key(provider, Some(mlc_protocol::keys::DEFAULT_KEY), None, key, false)?;
         }
-        if self.config(provider).is_none() {
-            self.add_config(ProviderAuthConfig::api_key_only(provider.clone(), None));
-        }
-        let key = key.trim();
-        self.inner.errors.lock().unwrap().remove(provider);
-        self.put(provider, (!key.is_empty()).then(|| TokenSet::api_key(key)))?;
         Ok(self.status_of(provider))
+    }
+
+    /// Providers with a subscription sign-in take no API keys.
+    pub(crate) fn reject_oauth(&self, provider: &ProviderId) -> Result<(), AuthError> {
+        match self.config(provider) {
+            Some(cfg) if cfg.oauth.is_some() => Err(AuthError::Config(format!("{provider} uses subscription sign-in; API keys are not accepted"))),
+            _ => Ok(()),
+        }
     }
 
     /// A valid bearer token for `provider`, refreshing it if it expires soon.
@@ -276,19 +282,13 @@ impl AuthManager {
         }
     }
 
-    /// Token + account id. OAuth tokens are refreshed [`consts::REFRESH_SKEW_MS`]
-    /// before expiry; concurrent callers share one refresh per provider.
-    pub async fn credential(&self, provider: &ProviderId) -> Result<Credential, AuthError> {
-        let cfg = self.config(provider);
-        let tokens = match self.cached(provider)? {
-            Some(t) => t,
-            None => {
-                return match Self::env_key(cfg.as_ref()) {
-                    Some((_, key)) => Ok(Credential { token: key, account_id: None, kind: CredentialKind::EnvApiKey }),
-                    None => Err(AuthError::NotSignedIn(provider.clone())),
-                };
-            }
-        };
+    /// Token + account id of the active key (or the sign-in). OAuth tokens are refreshed
+    /// [`consts::REFRESH_SKEW_MS`] before expiry; concurrent callers share one refresh per provider.
+    pub async fn credential(&self, provider: &ProviderId) -> Result<Credential, AuthError> { self.credential_slot(provider, None).await }
+
+    /// The stored subscription tokens of `provider`, refreshed when they expire soon.
+    pub(crate) async fn oauth_credential(&self, provider: &ProviderId) -> Result<Credential, AuthError> {
+        let tokens = self.cached(provider)?.ok_or_else(|| AuthError::NotSignedIn(provider.clone()))?;
         if tokens.is_api_key() || !tokens.needs_refresh(mlc_protocol::now_ms(), self.inner.skew_ms) {
             return Ok(Self::to_credential(&tokens));
         }
@@ -299,6 +299,10 @@ impl AuthManager {
     /// caller already replaced that token, the current one is returned without a
     /// new refresh.
     pub async fn force_refresh(&self, provider: &ProviderId, rejected_token: &str) -> Result<Credential, AuthError> {
+        // Keys (stored in any slot, from the environment or the shell files) cannot be refreshed.
+        if self.config(provider).is_none_or(|c| c.oauth.is_none()) {
+            return Err(AuthError::Unauthorized(format!("{provider} rejected the API key")));
+        }
         self.refresh_locked(provider, Some(rejected_token)).await
     }
 

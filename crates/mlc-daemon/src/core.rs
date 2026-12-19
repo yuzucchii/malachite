@@ -157,7 +157,11 @@ impl Core {
     ///
     /// Reasoning is broadcast live but never kept: the stored (and in-memory
     /// live) copy of a message carries no reasoning text (see [`scrub_reasoning`]).
-    pub fn publish(&self, ev: Event) {
+    pub fn publish(&self, mut ev: Event) {
+        // Parent, firing and statistics live in the settings table (`crate::tuning`), not in the actors' snapshots.
+        if let Event::AgentUpserted(info) = &mut ev {
+            crate::tuning::attach_meta(self, info);
+        }
         let mut follow_up = None;
         match &ev {
             Event::MessageCreated(m) => {
@@ -353,10 +357,12 @@ impl Core {
 
     /// Live snapshot if the agent runs, else the stored record.
     pub fn agent_info(&self, id: AgentId) -> RpcResult<AgentInfo> {
-        if let Some(rt) = self.agent_rt(id) {
-            return Ok(rt.handle.info());
-        }
-        self.store.get_agent(id)?.ok_or_else(|| RpcError::not_found(format!("agent {id}")))
+        let mut info = match self.agent_rt(id) {
+            Some(rt) => rt.handle.info(),
+            None => self.store.get_agent(id)?.ok_or_else(|| RpcError::not_found(format!("agent {id}")))?,
+        };
+        crate::tuning::attach_meta(self, &mut info);
+        Ok(info)
     }
 
     pub fn list_agents(&self, category: Option<CategoryId>) -> RpcResult<Vec<AgentInfo>> {
@@ -366,6 +372,7 @@ impl Core {
             if let Some(rt) = agents.get(&a.id) {
                 *a = rt.handle.info();
             }
+            crate::tuning::attach_meta(self, a);
         }
         Ok(out)
     }

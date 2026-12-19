@@ -307,6 +307,9 @@ impl MockInner {
         if let Some(effort) = patch.reasoning_effort {
             spec.reasoning_effort = effort.map(|e| e.trim().to_string()).filter(|e| !e.is_empty());
         }
+        if let Some(t) = patch.tuning {
+            spec.tuning = t;
+        }
         if a.spec == spec {
             return Ok(a);
         }

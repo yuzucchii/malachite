@@ -1,1 +1,324 @@
-{}
+{
+  "openai": {
+    "kind": "chat",
+    "key_url": "https://platform.openai.com/settings/organization/api-keys",
+    "key_env": [
+      "OPENAI_API_KEY"
+    ],
+    "aliases": [
+      "gpt",
+      "chatgpt"
+    ],
+    "vendor_ids": [
+      "openai"
+    ],
+    "direct": {
+      "base_url": "https://api.openai.com/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://developers.openai.com/api/reference/overview",
+      "notes": "Bearer API key. Chat Completions at /chat/completions; reasoning models take reasoning_effort (the Responses API spells it reasoning.effort, see spec section 5)."
+    }
+  },
+  "ornn": {
+    "kind": "chat",
+    "key_url": "https://compute.ornn.com",
+    "key_env": [
+      "ORNN_API_KEY"
+    ],
+    "aliases": [],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.inference.ornn.com/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://docs.ornn.com/inference.md",
+      "notes": "Ornn is mainly a compute marketplace; Ornn Inference serves models through offers with their own API format and Ornn picks a Chat Completions offer. Keys are created under Account settings -> API keys in the Compute console (read-write key needed). Model ids are publisher/model. The docs document no reasoning parameter."
+    }
+  },
+  "parallel": {
+    "kind": "other",
+    "key_url": "https://platform.parallel.ai",
+    "key_env": [
+      "PARALLEL_API_KEY"
+    ],
+    "aliases": [
+      "parallel-web"
+    ],
+    "vendor_ids": [],
+    "notes": "Web search, extract and deep-research APIs (https://api.parallel.ai/v1, header x-api-key), not a model provider for agents; no direct row. Docs also mention a chat API that was not confirmed here."
+  },
+  "parasail": {
+    "kind": "chat",
+    "key_url": "https://platform.parasail.io/api-keys",
+    "key_env": [
+      "PARASAIL_API_KEY"
+    ],
+    "aliases": [],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.parasail.io/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://docs.parasail.io/parasail-docs/api-reference/authentication",
+      "notes": "Hosts other vendors' open models. Reasoning is controlled per model through chat_template_kwargs (thinking, enable_thinking, GPT-OSS effort), not one common field, so no dialect."
+    }
+  },
+  "pareto-alpha": {
+    "kind": "chat",
+    "key_url": "",
+    "key_env": [],
+    "aliases": [
+      "paretoalpha"
+    ],
+    "vendor_ids": [],
+    "notes": "paretoalphainference.com shows only 'Coming Soon' (privacy policy and terms); no API documentation exists. OpenRouter only."
+  },
+  "pareto-inference": {
+    "kind": "chat",
+    "key_url": "https://paretoinference.com/dashboard",
+    "key_env": [
+      "PARETO_API_KEY"
+    ],
+    "aliases": [
+      "pareto"
+    ],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.paretoinference.com/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://docs.paretoinference.com/api-reference.md",
+      "notes": "Serves GLM 5.3 Flash and DeepSeek V4.1 Flash. GET /models needs no key. Keys: dashboard -> API Keys after buying prepaid credits. reasoning_effort accepts none..max; also takes the OpenRouter reasoning object."
+    }
+  },
+  "particle-ai": {
+    "kind": "chat",
+    "key_url": "https://platform.particle.ai",
+    "key_env": [
+      "PARTICLE_API_KEY"
+    ],
+    "aliases": [
+      "particle"
+    ],
+    "vendor_ids": [
+      "particle-ai"
+    ],
+    "direct": {
+      "base_url": "https://api.particle.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://docs.particle.ai/quickstart.md",
+      "notes": "Keys look like pai-...; create under API keys in the platform and add credits first. Thinking is on by default (high); reasoning_effort 'none' turns it off except on GLM which rejects it. Also serves DeepSeek, Kimi and GLM."
+    }
+  },
+  "pearl-research": {
+    "kind": "chat",
+    "key_url": "https://platform.pearlresearch.ai/api-keys",
+    "key_env": [
+      "PEARL_API_KEY"
+    ],
+    "aliases": [
+      "pearl"
+    ],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://inference.pearlresearch.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://platform.pearlresearch.ai/docs/quickstart.md",
+      "notes": "EU organizations use their own base URL. The docs say the flat reasoning_effort was removed in favour of a reasoning object ({enabled, effort}), which is not one of the catalog dialects, so none. Also serves the Anthropic Messages API on the same base URL."
+    }
+  },
+  "perceptron": {
+    "kind": "chat",
+    "key_url": "https://platform.perceptron.inc/",
+    "key_env": [
+      "PERCEPTRON_API_KEY"
+    ],
+    "aliases": [
+      "perceptron-inc"
+    ],
+    "vendor_ids": [
+      "perceptron"
+    ],
+    "direct": {
+      "base_url": "https://api.perceptron.inc/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://docs.perceptron.inc/perceptron-mk1.5/guides/python/auth.md",
+      "notes": "Multimodal (image, video, audio) models. reasoning_effort accepts none, minimal, low, medium, high."
+    }
+  },
+  "perplexity": {
+    "kind": "chat",
+    "key_url": "https://console.perplexity.ai/project/keys",
+    "key_env": [
+      "PERPLEXITY_API_KEY",
+      "PPLX_API_KEY"
+    ],
+    "aliases": [
+      "pplx",
+      "sonar"
+    ],
+    "vendor_ids": [
+      "perplexity"
+    ],
+    "direct": {
+      "base_url": "https://api.perplexity.ai/orchestrator/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://docs.perplexity.ai/docs/orchestrator/quickstart.md",
+      "notes": "Orchestrator API: plain model access (Chat Completions, Responses, Messages) with full ids such as openai/... or perplexity/...; reasoning_effort accepts none..max. Not the Sonar/Agent endpoints at the bare host (Sonar chat completions is being reformulated as the web-grounded Agent API). PPLX_API_KEY is a community alias, not in the docs."
+    }
+  },
+  "phala": {
+    "kind": "chat",
+    "key_url": "https://cloud.phala.com",
+    "key_env": [
+      "PHALA_AI_API_KEY"
+    ],
+    "aliases": [
+      "phala-network",
+      "redpill"
+    ],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://inference.phala.com/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://docs.phala.com/phala-cloud/confidential-ai/confidential-model/confidential-ai-api.md",
+      "notes": "Confidential (TEE) inference. Keys: dashboard -> Private AI -> API Keys. reasoning_effort is accepted as an alias of reasoning.effort. GET /models is public. The sister gateway RedPill uses https://api.redpill.ai/v1 and REDPILL_AI_API_KEY."
+    }
+  },
+  "poolside": {
+    "kind": "chat",
+    "key_url": "https://platform.poolside.ai/",
+    "key_env": [],
+    "aliases": [],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://inference.poolside.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "enable_thinking",
+      "docs_url": "https://docs.poolside.ai/api/overview.md",
+      "notes": "Keys: Poolside Platform -> API Keys tab -> New key. No environment variable name is documented. Thinking is on by default; chat_template_kwargs.enable_thinking=false turns it off."
+    }
+  },
+  "primalabs": {
+    "kind": "chat",
+    "key_url": "https://dashboard.primalabs.ai",
+    "key_env": [],
+    "aliases": [
+      "prima",
+      "prima-labs"
+    ],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.primalabs.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://docs.primalabs.ai/inference/authentication.md",
+      "notes": "No environment variable name is documented. Accepted reasoning_effort values differ per model and endpoint; GET /models lists them (reasoning_effort_accepted). Also serves the Anthropic and Responses formats."
+    }
+  },
+  "primeintellect": {
+    "kind": "chat",
+    "key_url": "https://app.primeintellect.ai/dashboard/tokens",
+    "key_env": [
+      "PRIME_API_KEY"
+    ],
+    "aliases": [
+      "prime",
+      "prime-intellect"
+    ],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.pinference.ai/api/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://docs.primeintellect.ai/inference/overview.md",
+      "notes": "The key needs the Inference permission. Optional X-Prime-Team-ID header bills a team. No reasoning parameter is documented in the chat completions reference."
+    }
+  },
+  "quiver": {
+    "kind": "media",
+    "key_url": "https://platform.quiver.ai/api-keys",
+    "key_env": [
+      "QUIVERAI_API_KEY"
+    ],
+    "aliases": [
+      "quiverai"
+    ],
+    "vendor_ids": [],
+    "notes": "SVG generation API at api.quiver.ai (bearer key); not a chat provider."
+  },
+  "recraft": {
+    "kind": "media",
+    "key_url": "https://www.recraft.ai/app/api/api-keys",
+    "key_env": [
+      "RECRAFT_API_TOKEN"
+    ],
+    "aliases": [],
+    "vendor_ids": [],
+    "notes": "Image generation API at https://external.api.recraft.ai/v1 (bearer token, /images/generations); not a chat provider. Needs a positive API unit balance to create a token."
+  },
+  "recursive": {
+    "kind": "chat",
+    "key_url": "",
+    "key_env": [],
+    "aliases": [],
+    "vendor_ids": [
+      "recursive"
+    ],
+    "notes": "Recursive publishes Flint, a model run locally (rec, Ollama, vLLM, SGLang); its docs describe no hosted API or API key. OpenRouter only."
+  }
+}

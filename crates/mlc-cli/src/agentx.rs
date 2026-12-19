@@ -7,19 +7,415 @@
 
 use crate::cli::AgentSetArgs;
 use crate::commands::Ctx;
-use anyhow::{Result, bail};
+use crate::format::{parse_provider, table, tokens};
+use crate::room::{resolve_agent, unexpected};
+use crate::style::{bold, dim, red};
+use crate::{out, out_json, outln};
+use anyhow::Result;
 use mlc_client::Client;
-use mlc_protocol::ProviderId;
+use mlc_protocol::tuning::{AgentTuning, CompactTuning, GuardrailPreset, Speed, StoredSummary, settings};
+use mlc_protocol::{AgentPatch, ModelCaps, ModelInfo, ProviderId, Request, Response};
 
-pub async fn set(_ctx: &Ctx, _c: &Client, _a: AgentSetArgs) -> Result<i32> { bail!("`mlc agent set` is not implemented yet") }
+/// A mistake in what the user asked for: reported on stderr, exit code 2, nothing sent.
+struct Usage(String);
 
-pub async fn fire(_ctx: &Ctx, _c: &Client, _agent: &str, _reason: Option<String>) -> Result<i32> { bail!("`mlc agent fire` is not implemented yet") }
+fn usage(msg: impl Into<String>) -> Usage { Usage(msg.into()) }
 
-pub async fn rehire(_ctx: &Ctx, _c: &Client, _agent: &str) -> Result<i32> { bail!("`mlc agent rehire` is not implemented yet") }
+async fn list_models(c: &Client, provider: Option<ProviderId>) -> Result<Vec<ModelInfo>> {
+    match c.call(Request::ListModels { provider }).await? {
+        Response::Models(v) => Ok(v),
+        other => Err(unexpected(&other)),
+    }
+}
 
-pub async fn summarize(_ctx: &Ctx, _c: &Client, _agent: &str) -> Result<i32> { bail!("`mlc agent summarize` is not implemented yet") }
+// ───────────────────────────────── set ──────────────────────────────────────
+
+/// `provider:model`. `custom:` and `hosted:` providers carry their own colon.
+fn split_model(s: &str) -> Result<(ProviderId, String), Usage> {
+    let s = s.trim();
+    let first = s.find(':');
+    let cut = match first {
+        Some(i) if s.starts_with("custom:") || s.starts_with("hosted:") => s[i + 1..].find(':').map(|j| j + i + 1),
+        other => other,
+    };
+    let Some(cut) = cut else { return Err(usage(format!("`{s}` is not provider:model (e.g. z-ai:glm-5.2)"))) };
+    let (p, m) = (s.get(..cut).unwrap_or(""), s.get(cut + 1..).unwrap_or(""));
+    if m.is_empty() {
+        return Err(usage(format!("`{s}` names no model after the provider")));
+    }
+    Ok((parse_provider(p).map_err(usage)?, m.to_string()))
+}
+
+fn on_off_default(flag: &str, v: &str) -> Result<Option<bool>, Usage> {
+    match v.trim().to_lowercase().as_str() {
+        "on" | "true" | "yes" => Ok(Some(true)),
+        "off" | "false" | "no" => Ok(Some(false)),
+        "default" => Ok(None),
+        other => Err(usage(format!("--{flag} takes on, off or default, not `{other}`"))),
+    }
+}
+
+/// What a model offers for `--effort`, one per line with labels, for an error message.
+fn choices_text(caps: &ModelCaps) -> String {
+    let ch = caps.reasoning.choices();
+    if ch.is_empty() {
+        return "this model does not reason, so it has no effort levels".into();
+    }
+    let list: Vec<String> = ch.iter().map(|c| format!("  {} ({})", c.value, c.label)).collect();
+    format!("this model offers:\n{}\n  default (the model's own)", list.join("\n"))
+}
+
+/// What the effort request becomes: untouched, cleared, or a value checked against the model.
+fn plan_effort(caps: &ModelCaps, a: &AgentSetArgs) -> Result<Option<Option<String>>, Usage> {
+    if a.effort.is_some() && a.thinking.is_some() {
+        return Err(usage("--effort and --thinking both set the same thing: give one"));
+    }
+    if let Some(e) = &a.effort {
+        let e = e.trim().to_lowercase();
+        if e == "default" {
+            return Ok(Some(None));
+        }
+        if caps.reasoning.choices().iter().any(|c| c.value == e) {
+            return Ok(Some(Some(e)));
+        }
+        let why = if matches!(e.as_str(), "off" | "none") && caps.reasoning.supported && !caps.reasoning.can_disable {
+            "this model cannot be switched off".to_string()
+        } else {
+            format!("`{e}` is not an effort level of this model")
+        };
+        return Err(usage(format!("{why}; {}", choices_text(caps))));
+    }
+    let Some(t) = &a.thinking else { return Ok(None) };
+    match on_off_default("thinking", t)? {
+        None => Ok(Some(None)),
+        Some(_) if !caps.reasoning.supported => Err(usage("this model does not think: there is nothing to switch")),
+        Some(true) => Ok(Some(Some("on".into()))),
+        Some(false) if !caps.reasoning.can_disable => {
+            Err(usage(format!("this model always thinks and cannot be switched off; {}", choices_text(caps))))
+        }
+        Some(false) => Ok(Some(Some("none".into()))),
+    }
+}
+
+/// The tuning the agent will have: its current one with the requested changes on top; `None` when nothing differs.
+fn plan_tuning(caps: &ModelCaps, a: &AgentSetArgs, cur: &AgentTuning) -> Result<Option<AgentTuning>, Usage> {
+    let mut t = cur.clone();
+    if let Some(g) = &a.guardrails {
+        t.guardrails = match g.trim().to_lowercase().as_str() {
+            "default" => None,
+            other => Some(other.parse::<GuardrailPreset>().map_err(usage)?),
+        };
+    }
+    if let Some(f) = &a.fast {
+        t.speed = match on_off_default("fast", f)? {
+            None => None,
+            Some(_) if caps.fast.is_none() => return Err(usage("this model has no fast mode")),
+            Some(true) => Some(Speed::Fast),
+            Some(false) => Some(Speed::Standard),
+        };
+    }
+    if a.summaries.is_some() || a.summarize_at.is_some() {
+        let mut ct: CompactTuning = t.compact.take().unwrap_or_default();
+        if let Some(s) = &a.summaries {
+            ct.enabled = on_off_default("summaries", s)?;
+        }
+        if let Some(p) = a.summarize_at {
+            if !(10..=95).contains(&p) {
+                return Err(usage(format!("--summarize-at takes a percentage from 10 to 95, not {p}")));
+            }
+            ct.threshold_pct = Some(p);
+        }
+        t.compact = (ct != CompactTuning::default()).then_some(ct);
+    }
+    if let Some(k) = &a.key {
+        let k = k.trim();
+        if k.is_empty() {
+            return Err(usage("--key names a key slot, or `default`"));
+        }
+        t.key = (k != "default").then(|| k.to_string());
+    }
+    if let Some(s) = &a.spawn {
+        t.spawn = on_off_default("spawn", s)?;
+    }
+    Ok((t != *cur).then_some(t))
+}
+
+pub async fn set(ctx: &Ctx, c: &Client, a: AgentSetArgs) -> Result<i32> {
+    match set_inner(ctx, c, &a).await? {
+        Ok(()) => Ok(0),
+        Err(Usage(m)) => {
+            eprintln!("{} {m}", red("error:"));
+            Ok(2)
+        }
+    }
+}
+
+async fn set_inner(ctx: &Ctx, c: &Client, a: &AgentSetArgs) -> Result<Result<(), Usage>> {
+    let nothing = a.model.is_none()
+        && a.effort.is_none()
+        && a.thinking.is_none()
+        && a.fast.is_none()
+        && a.guardrails.is_none()
+        && a.summaries.is_none()
+        && a.summarize_at.is_none()
+        && a.key.is_none()
+        && a.spawn.is_none();
+    if nothing {
+        return Ok(Err(usage("nothing to change: give --model, --effort, --thinking, --fast, --guardrails, --summaries, --summarize-at, --key or --spawn")));
+    }
+    let agent = resolve_agent(c, &a.agent).await?;
+    let switch = match a.model.as_deref().map(split_model).transpose() {
+        Ok(s) => s,
+        Err(u) => return Ok(Err(u)),
+    };
+    let (provider, model) = match &switch {
+        Some((p, m)) => (p.clone(), m.clone()),
+        None => (agent.spec.provider.clone(), agent.spec.model.clone()),
+    };
+    let catalog = list_models(c, Some(provider.clone())).await?;
+    let info = catalog.iter().find(|m| m.id == model);
+    if info.is_none() && switch.is_some() {
+        return Ok(Err(usage(format!("{provider} has no model `{model}` (see `mlc models --search {model}`)"))));
+    }
+    // An agent on a model the list no longer carries still takes the settings that need no capabilities.
+    let caps = info.map(|m| m.caps.clone()).unwrap_or_default();
+
+    let mut patch = AgentPatch::default();
+    if switch.is_some() {
+        patch.provider = Some(provider.clone());
+        patch.model = Some(model.clone());
+    }
+    let mut notes: Vec<String> = Vec::new();
+    match plan_effort(&caps, a) {
+        Ok(e) => patch.reasoning_effort = e,
+        Err(u) => return Ok(Err(u)),
+    }
+    // A switched model keeps the effort only if it offers it.
+    if switch.is_some()
+        && patch.reasoning_effort.is_none()
+        && let Some(cur) = agent.spec.reasoning_effort.as_deref()
+        && !caps.reasoning.choices().iter().any(|c| c.value == cur)
+    {
+        patch.reasoning_effort = Some(None);
+        notes.push(format!("effort `{cur}` is not offered by {model}: back to its default"));
+    }
+    let mut tuning = match plan_tuning(&caps, a, &agent.spec.tuning) {
+        Ok(t) => t,
+        Err(u) => return Ok(Err(u)),
+    };
+    if switch.is_some() && caps.fast.is_none() && tuning.as_ref().unwrap_or(&agent.spec.tuning).speed.is_some() {
+        let mut t = tuning.unwrap_or_else(|| agent.spec.tuning.clone());
+        t.speed = None;
+        tuning = Some(t);
+        notes.push(format!("{model} has no fast mode: speed back to its default"));
+    }
+    patch.tuning = tuning;
+    if patch.is_empty() {
+        outln(&dim("already set that way"));
+        return Ok(Ok(()));
+    }
+
+    let after = match c.call(Request::UpdateAgent { id: agent.id, patch: patch.clone() }).await? {
+        Response::Agent(info) => info,
+        other => return Err(unexpected(&other)),
+    };
+    if ctx.json {
+        out_json(&after);
+        return Ok(Ok(()));
+    }
+    // The values below are read from the daemon's answer, so they are what the agent really has now.
+    let line = |k: &str, v: String| outln(&format!("{} {v}", bold(&format!("{k}:"))));
+    for n in &notes {
+        outln(&dim(n));
+    }
+    if patch.model.is_some() {
+        line("model", format!("{}:{}", after.spec.provider, after.spec.model));
+    }
+    if patch.reasoning_effort.is_some() {
+        let req = after.spec.reasoning_effort.as_deref();
+        line(
+            "effort",
+            match (req, caps.reasoning.current(req)) {
+                (_, None) => "none (this model does not reason)".into(),
+                (None, Some(eff)) => format!("default ({eff})"),
+                (Some(_), Some(eff)) => eff,
+            },
+        );
+    }
+    let (was, now) = (&agent.spec.tuning, &after.spec.tuning);
+    let word = |o: Option<bool>| match o {
+        Some(true) => "on",
+        Some(false) => "off",
+        None => "default",
+    };
+    if was.guardrails != now.guardrails {
+        let eff = now.guardrails.unwrap_or_else(|| GuardrailPreset::for_intelligence(caps.intelligence));
+        line("guardrails", match now.guardrails {
+            Some(g) => g.to_string(),
+            None => format!("default ({eff} for this model unless Settings say otherwise)"),
+        });
+    }
+    if was.speed != now.speed {
+        line("fast", match now.speed {
+            Some(Speed::Fast) => "on".into(),
+            Some(Speed::Standard) => "off".into(),
+            None => "default".into(),
+        });
+    }
+    if was.compact != now.compact {
+        let c = now.compact.clone().unwrap_or_default();
+        line(
+            "summaries",
+            format!("{}, at {}", word(c.enabled), c.threshold_pct.map_or("the default threshold".into(), |p| format!("{p}% of the window"))),
+        );
+    }
+    if was.key != now.key {
+        line("key", now.key.clone().unwrap_or_else(|| "default".into()));
+    }
+    if was.spawn != now.spawn {
+        line("spawn", word(now.spawn).into());
+    }
+    Ok(Ok(()))
+}
+
+// ─────────────────────────── fire / rehire / summarize ───────────────────────
+
+pub async fn fire(ctx: &Ctx, c: &Client, agent: &str, reason: Option<String>) -> Result<i32> {
+    let a = resolve_agent(c, agent).await?;
+    match c.call(Request::FireAgent { agent: a.id, reason: reason.clone() }).await? {
+        Response::Ok | Response::Agent(_) => {}
+        other => return Err(unexpected(&other)),
+    }
+    if ctx.json {
+        out_json(&serde_json::json!({ "agent": a.id, "fired": true, "reason": reason }));
+    } else {
+        outln(&format!("fired @{}{}", a.spec.name, reason.map(|r| format!(": {r}")).unwrap_or_default()));
+    }
+    Ok(0)
+}
+
+pub async fn rehire(ctx: &Ctx, c: &Client, agent: &str) -> Result<i32> {
+    let a = resolve_agent(c, agent).await?;
+    match c.call(Request::RehireAgent { agent: a.id }).await? {
+        Response::Ok | Response::Agent(_) => {}
+        other => return Err(unexpected(&other)),
+    }
+    if ctx.json {
+        out_json(&serde_json::json!({ "agent": a.id, "fired": false }));
+    } else {
+        outln(&format!("rehired @{}", a.spec.name));
+    }
+    Ok(0)
+}
+
+/// The request answers `Ok`; the summary it wrote is read back from the agent's summary setting.
+pub async fn summarize(ctx: &Ctx, c: &Client, agent: &str) -> Result<i32> {
+    let a = resolve_agent(c, agent).await?;
+    match c.call(Request::SummarizeAgent { agent: a.id }).await? {
+        Response::Ok | Response::Agent(_) => {}
+        other => return Err(unexpected(&other)),
+    }
+    let stored = match c.call(Request::GetSetting { key: settings::agent_summary(&a.id) }).await? {
+        Response::Setting(Some(v)) => serde_json::from_value::<StoredSummary>(v).ok(),
+        _ => None,
+    };
+    if ctx.json {
+        out_json(&serde_json::json!({ "agent": a.id, "summary": stored }));
+        return Ok(0);
+    }
+    match stored {
+        Some(s) => {
+            let saved = s.replaced_tokens.saturating_sub(s.tokens as u64);
+            outln(&dim(&format!(
+                "@{}: summary {}, {} tokens in place of {}",
+                a.spec.name,
+                s.generation,
+                tokens(s.tokens as u64),
+                tokens(s.tokens as u64 + saved)
+            )));
+            outln(&s.text);
+        }
+        None => outln(&dim(&format!("@{} has nothing to summarize yet", a.spec.name))),
+    }
+    Ok(0)
+}
+
+// ───────────────────────────────── models ────────────────────────────────────
+
+fn thinking_kind(caps: &ModelCaps) -> &'static str {
+    let r = &caps.reasoning;
+    if !r.supported {
+        "none"
+    } else if !r.can_disable {
+        "mandatory"
+    } else {
+        "switch"
+    }
+}
+
+fn effort_text(caps: &ModelCaps) -> String {
+    let r = &caps.reasoning;
+    if !r.supported {
+        return "-".into();
+    }
+    let mut s = if r.efforts.is_empty() { "on/off".to_string() } else { r.efforts.join(" ") };
+    if r.can_disable && !r.efforts.is_empty() {
+        s.push_str(", off ok");
+    }
+    s
+}
+
+fn price_text(caps: &ModelCaps) -> String {
+    let Some(p) = &caps.price else { return "?".into() };
+    if p.is_free() {
+        return "free".into();
+    }
+    let f = |v: Option<f64>| v.map_or("?".to_string(), |v| format!("${}", format!("{v:.2}").trim_end_matches('0').trim_end_matches('.')));
+    format!("{} / {}", f(p.input), f(p.output))
+}
 
 /// `mlc models` with `--search` or `--detail`: capabilities, effort levels, price, intelligence, fast mode.
-pub async fn models(_ctx: &Ctx, _c: &Client, _provider: Option<ProviderId>, _search: Option<String>, _detail: bool) -> Result<i32> {
-    bail!("`mlc models --search/--detail` is not implemented yet")
+pub async fn models(ctx: &Ctx, c: &Client, provider: Option<ProviderId>, search: Option<String>, detail: bool) -> Result<i32> {
+    let mut list = list_models(c, provider).await?;
+    if let Some(q) = search.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+        let q = q.to_lowercase();
+        list.retain(|m| [m.id.clone(), m.display_name.clone(), m.provider.to_string()].iter().any(|f| f.to_lowercase().contains(&q)));
+    }
+    if ctx.json {
+        out_json(&list);
+        return Ok(0);
+    }
+    if list.is_empty() {
+        eprintln!("{}", dim("no models match"));
+        return Ok(0);
+    }
+    let yn = |b: bool| if b { "yes".to_string() } else { dim("no") };
+    let rows: Vec<Vec<String>> = list
+        .iter()
+        .map(|m| {
+            let mut row = vec![m.provider.to_string(), bold(&m.id), m.display_name.clone(), tokens(m.context_window as u64)];
+            if detail {
+                let caps = &m.caps;
+                row.extend([
+                    effort_text(caps),
+                    thinking_kind(caps).to_string(),
+                    caps.tools.map_or(dim("?"), yn),
+                    yn(caps.vision),
+                    price_text(caps),
+                    caps.intelligence.map_or("?".to_string(), |i| format!("{i:.0}")),
+                    caps.fast.as_ref().map_or(dim("no"), |f| f.note.clone().unwrap_or_else(|| "yes".into())),
+                ]);
+            } else {
+                row.push(yn(m.supports_reasoning));
+            }
+            row
+        })
+        .collect();
+    let header: &[&str] = if detail {
+        &["PROVIDER", "MODEL", "NAME", "CONTEXT", "EFFORT", "THINKING", "TOOLS", "VISION", "$/M IN / OUT", "IQ", "FAST"]
+    } else {
+        &["PROVIDER", "MODEL", "NAME", "CONTEXT", "REASONING"]
+    };
+    out(&table(header, &rows));
+    Ok(0)
 }

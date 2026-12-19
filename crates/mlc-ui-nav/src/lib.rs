@@ -40,10 +40,14 @@ mod status;
 mod time;
 mod tree;
 
-pub use agents::{AgentScope, AgentsWidget, activity_rank, agents_for_panel, permission_summary};
-pub use dialogs::{CategoryDialog, ChannelDialog, ConfirmDialog, PostDialog, RenameDialog, SpawnAgentDialog, default_provider};
+pub use agents::{
+    AgentScope, AgentsWidget, FireAgentRequested, FireDialog, activity_rank, agents_for_panel, fire_button, fired_note, permission_summary,
+    rehire,
+};
+pub use dialogs::{AgentEditDialog, CategoryDialog, ChannelDialog, ConfirmDialog, PostDialog, RenameDialog, SpawnAgentDialog, default_provider};
 pub use forms::{
-    AGENT_NAMES, DialogRequest, SpawnForm, SpawnRequest, build_spawn, default_model_for, derive_post_title, dir_name,
+    AGENT_NAMES, DialogRequest, EditForm, SpawnForm, Tri, TuningForm, build_patch, effort_view, key_choices, provider_choices,
+    SpawnRequest, build_spawn, default_model_for, derive_post_title, dir_name,
     expand_home, normalize_channel_name, parse_tags, suggest_agent_name, truncate_chars, validate_category, validate_channel,
     validate_post,
 };

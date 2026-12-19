@@ -79,6 +79,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
     // What the daemon resolved for this turn (guardrail preset, speed, compaction, ...), once. A threshold set
     // through `AgentOptions` (tests, embedders) still wins over the policy default.
     let mut eff = core.env.effective(&ctx0).await;
+    st.guard.workdir = Some(ctx0.workdir.clone());
     eff.window = window;
     if (core.opts.compact_threshold - 0.7).abs() > f32::EPSILON {
         eff.compaction.threshold_pct = (core.opts.compact_threshold * 100.0).round().clamp(1.0, 99.0) as u8;
@@ -98,18 +99,19 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
     // Repo map, injected once (and after it becomes available). Never for
     // the Chordinator: it acts without any upfront scan of the project.
     let coordinator = is_coordinator(&ctx0);
-    if st.repo_map.is_none() && !coordinator {
-        if let Some(budget) = inject::repo_map_budget(&eff, core.opts.repo_map_budget, window) {
-            match core.env.repo_map(&ctx0, budget, Some(&input.text)).await {
-                Ok((text, tokens)) if !text.trim().is_empty() => {
-                    let tokens = if tokens == 0 { estimate_tokens(&text) } else { tokens };
-                    let files = text.lines().filter(|l| !l.starts_with(char::is_whitespace) && !l.trim().is_empty()).count();
-                    w.push(Part::ContextInjected { summary: format!("Repository map ({files} entries)"), tokens });
-                    st.repo_map = Some(text);
-                }
-                Ok(_) => {}
-                Err(e) => tracing::debug!("repo map unavailable: {e:#}"),
+    if st.repo_map.is_none()
+        && !coordinator
+        && let Some(budget) = inject::repo_map_budget(&eff, core.opts.repo_map_budget, window)
+    {
+        match core.env.repo_map(&ctx0, budget, Some(&input.text)).await {
+            Ok((text, tokens)) if !text.trim().is_empty() => {
+                let tokens = if tokens == 0 { estimate_tokens(&text) } else { tokens };
+                let files = text.lines().filter(|l| !l.starts_with(char::is_whitespace) && !l.trim().is_empty()).count();
+                w.push(Part::ContextInjected { summary: format!("Repository map ({files} entries)"), tokens });
+                st.repo_map = Some(text);
             }
+            Ok(_) => {}
+            Err(e) => tracing::debug!("repo map unavailable: {e:#}"),
         }
     }
 
@@ -340,6 +342,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
     compaction::end_of_turn(core, st, &eff).await;
     let mut stats = guard::take_stats(&mut st.guard, failed);
     stats.compactions = st.compaction.this_turn;
+    stats.saved_tokens = compaction::saved(&st.compaction);
     core.env.record_stats(&ctx0, stats).await;
     finish_turn(core, &mut w, usage, outcome);
     if let Some(summary) = finish {

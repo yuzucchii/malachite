@@ -422,12 +422,8 @@ impl Render for Usage {
         let (compact, tight) = breakpoints(window, t);
         let v = &self.view;
         let name = provider_label(&v.provider);
-        let (symbol, tint) = match &v.provider {
-            ProviderId::OpenAi => (icons::ATLAS, c.accent),
-            ProviderId::ClaudeCode => (icons::QUILL, mlc_ui_theme::color_for("Quill")),
-            ProviderId::Xai => (icons::BOLT, mlc_ui_theme::color_for("Bolt")),
-            ProviderId::Custom(_) | ProviderId::OpenRouter | ProviderId::Hosted(_) => (icons::IRIS, c.info),
-        };
+        let tint = c.accent;
+        let mark = mlc_ui_kit::provider_mark::provider_mark(&v.provider.mark_key(), &name, px(18.), cx);
         let open_usage = {
             let root = self.root.clone();
             move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
@@ -452,7 +448,7 @@ impl Render for Usage {
         let mut row = div().flex().flex_none().items_center().gap(px(1.)).child(
             clickable("provider", provider_tip, tight, true, t)
                 .on_click(open_usage.clone())
-                .child(glyph(symbol).text_size(px(18.)).text_color(tint))
+                .child(mark)
                 .child(div().max_w(px(if tight { 88. } else { 164. })).truncate().text_color(ink).child(label))
                 .child(glyph(if v.pinned { icons::PIN } else { icons::CARET_UP }).text_size(px(11.)))
                 .when_some(v.quotas.filter(|_| !tight), |d, [session, _]| {

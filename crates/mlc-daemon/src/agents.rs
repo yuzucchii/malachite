@@ -184,6 +184,8 @@ impl Core {
         if spec.model.trim().is_empty() {
             spec.model = self.default_model(&spec.provider, &backend).await;
         }
+        // Provider and model are final: the stored effort is one the model accepts (never a reason to refuse).
+        crate::tuning::clamp_spec(self, &mut spec).await;
 
         let _guard = self.lifecycle.lock().await;
         // 1. Validate the placement and check the online cap before creating
@@ -284,6 +286,8 @@ impl Core {
             // To the new agent only, whatever the room's routing rule says.
             self.post_to_agent(&info, &p)?;
         }
+        let mut info = info;
+        crate::tuning::attach_meta(self, &mut info);
         Ok(info)
     }
 
@@ -454,6 +458,12 @@ impl Core {
         self.drop_agent_index(id);
         self.searched.lock().remove(&id);
         self.forget_fork_context(id);
+        // Its small per-agent settings (bookkeeping, summary, pending summary request) go with it.
+        for key in [mlc_protocol::tuning::settings::agent_meta(&id), mlc_protocol::tuning::settings::agent_summary(&id), crate::compaction::summarize_next_key(id)] {
+            if let Err(e) = self.store.delete_setting(&key) {
+                tracing::debug!("forget {key}: {e}");
+            }
+        }
     }
 
     /// Stop every live agent matching `pred`; returns their ids.

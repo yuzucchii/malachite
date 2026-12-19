@@ -5,7 +5,8 @@
 //! The app should render [`overlay`] once in its root view. If it does not,
 //! the first [`crate::SidebarWidget`] renders it as a fallback.
 
-use crate::dialogs::{CategoryDialog, ChannelDialog, ConfirmDialog, PostDialog, RenameDialog, SpawnAgentDialog};
+use crate::agents::FireDialog;
+use crate::dialogs::{AgentEditDialog, CategoryDialog, ChannelDialog, ConfirmDialog, PostDialog, RenameDialog, SpawnAgentDialog};
 use crate::icon_dialog::ChannelIconDialog;
 use crate::forms::DialogRequest;
 use crate::palette::CommandPalette;
@@ -25,6 +26,8 @@ pub enum ActiveDialog {
     Rename(Entity<RenameDialog>),
     ChannelIcon(Entity<ChannelIconDialog>),
     Confirm(Entity<ConfirmDialog>),
+    EditAgent(Entity<AgentEditDialog>),
+    Fire(Entity<FireDialog>),
 }
 
 impl ActiveDialog {
@@ -37,6 +40,8 @@ impl ActiveDialog {
             ActiveDialog::Rename(e) => e.clone().into(),
             ActiveDialog::ChannelIcon(e) => e.clone().into(),
             ActiveDialog::Confirm(e) => e.clone().into(),
+            ActiveDialog::EditAgent(e) => e.clone().into(),
+            ActiveDialog::Fire(e) => e.clone().into(),
         }
     }
 
@@ -49,6 +54,8 @@ impl ActiveDialog {
             ActiveDialog::Rename(e) => e.read(cx).initial_focus(cx),
             ActiveDialog::ChannelIcon(e) => e.read(cx).initial_focus(cx),
             ActiveDialog::Confirm(e) => e.read(cx).focus_handle(cx),
+            ActiveDialog::EditAgent(e) => e.read(cx).initial_focus(cx),
+            ActiveDialog::Fire(e) => e.read(cx).initial_focus(cx),
         }
     }
 }
@@ -173,6 +180,8 @@ pub fn open_dialog(request: DialogRequest, cx: &mut App) {
         }
         DialogRequest::Rename(target) => ActiveDialog::Rename(cx.new(|cx| RenameDialog::new(target, cx))),
         DialogRequest::ChannelIcon(channel) => ActiveDialog::ChannelIcon(cx.new(|cx| ChannelIconDialog::new(channel, cx))),
+        DialogRequest::FireAgent(agent) => ActiveDialog::Fire(cx.new(|cx| FireDialog::new(agent, cx))),
+        DialogRequest::EditAgent(agent) => ActiveDialog::EditAgent(cx.new(|cx| AgentEditDialog::new(agent, cx))),
         DialogRequest::DeleteCategory(_)
         | DialogRequest::DeleteChannel(_)
         | DialogRequest::StopAgent(_)
@@ -296,4 +305,15 @@ pub fn focused_forum(cx: &App) -> Option<ChannelId> {
 
 pub(crate) fn active_forum(cx: &App) -> Option<ChannelId> {
     cx.try_global::<GlobalNavOverlay>().and_then(|g| g.0.read(cx).active_forum)
+}
+
+/// Close the open dialog if it is the fire confirmation (the dialog's own buttons call this).
+pub(crate) fn close_fire_dialog(cx: &mut App) {
+    let ov = overlay_entity(cx);
+    ov.update(cx, |o, cx| {
+        if matches!(o.dialog, Some(ActiveDialog::Fire(_))) {
+            o.dialog = None;
+            cx.notify();
+        }
+    });
 }

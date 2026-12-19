@@ -367,13 +367,9 @@ fn icon(s: &'static str) -> Div {
     row().flex_none().justify_center().font_family(icons::FONT).font_weight(FontWeight::NORMAL).line_height(px(22.)).text_size(px(17.)).child(s)
 }
 
-fn provider_icon(p: &ProviderId) -> &'static str {
-    match p {
-        ProviderId::OpenAi => ic::ATLAS,
-        ProviderId::ClaudeCode => ic::QUILL,
-        ProviderId::Xai => ic::BOLT,
-        _ => ic::IRIS,
-    }
+/// The provider's mark, `size` pixels square (the one shared drawing of `mlc_ui_kit::provider_mark`).
+fn provider_icon(p: &ProviderId, size: f32, cx: &App) -> AnyElement {
+    mlc_ui_kit::provider_mark::provider_mark(&p.mark_key(), &p.display_name(), px(size), cx)
 }
 
 /// A borderless, focusable button of the card. Its element id doubles as its
@@ -594,7 +590,7 @@ impl ChatWidget {
                 return (!s.is_empty()).then_some(s);
             }
             Some(ComposerToken::Slash) => {
-                let items = slash_suggestions(text);
+                let items = assist::with_compact(text, slash_suggestions(text));
                 if !items.is_empty() {
                     return Some(Suggestions::Slash(items));
                 }
@@ -777,6 +773,9 @@ impl ChatWidget {
         }
         if self.pin_deleted() {
             return false;
+        }
+        if from_composer && assist::is_compact_command(&text) {
+            return self.compact_command(&text, cx);
         }
         if from_composer && let Some(parsed) = slash::parse(&text) {
             return self.run_command_line(text, parsed, cx);
@@ -1790,7 +1789,7 @@ impl ChatWidget {
                 .child(IconButton::new("chat-command-dismiss", icons::CLOSE).on_click(cx.listener(|this, _, _, cx| this.dismiss_command(cx))));
             let mut body = card().id("chat-command").child(head);
             body = match &cmd.status {
-                CommandStatus::Running => body.child(Label::faint("Running…").small()),
+                CommandStatus::Running => body.child(Label::faint(if assist::is_compact_command(&cmd.line) { "Summarizing earlier turns…" } else { "Running…" }).small()),
                 CommandStatus::Failed(e) => body.child(Label::new(e.clone()).color(LabelColor::Danger).small()),
                 CommandStatus::Done(CommandReply::Info { title, lines }) => {
                     body.child(Label::new(title.clone()).small().bold()).children(lines.iter().map(|l| Label::muted(l.clone()).small()))

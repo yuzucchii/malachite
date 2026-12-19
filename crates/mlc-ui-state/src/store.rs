@@ -379,6 +379,8 @@ impl AppStore {
         if self.state.can_update() {
             self.update_status(cx).detach();
         }
+        // Quiet: an mlcd without keys answers "unsupported" and `can_manage_keys` turns false.
+        self.refresh_providers(self.state.providers.include_non_chat, cx).detach();
         let rooms = self.state.invalidate_rooms();
         let src = self.source.clone();
         cx.spawn(async move |this, cx| {

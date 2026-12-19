@@ -14,19 +14,42 @@ use crate::prompt::COMPACTION_PROMPT;
 use crate::writer::{CancelToken, MessageWriter};
 use futures::StreamExt;
 use mlc_llm::{estimate_tokens, ChatBackend, ChatEvent, ChatRequest, Content, LlmError, Role, Turn};
-use mlc_protocol::{EffectiveTuning, Part};
+use mlc_protocol::{now_ms, AgentId, Author, EffectiveTuning, GuardrailPreset, Message, MessageId, Part, StoredSummary};
+use std::sync::atomic::Ordering;
+
+/// Most marks kept; older ones only make `upto` less precise (it then falls back to the previous summary's).
+const MAX_MARKS: usize = 512;
+/// Messages of the room history fetched on restore: enough to find where the summary ends.
+const RESTORE_FETCH: u32 = 200;
+/// Messages after the summary that restore turns back into turns.
+const RESTORE_TAIL: usize = 40;
+/// An error output longer than this is cut (never masked: the model needs to know what failed).
+const ERROR_KEEP: usize = 400;
+/// Output of the summary request for the Moderate preset (small models drift when asked for long text).
+const MODERATE_SUMMARY_TOKENS: u32 = 1500;
+const SUMMARY_TOKENS: u32 = 4096;
 
 /// What compaction remembers between turns of one agent.
 #[derive(Default)]
 pub(crate) struct CompactState {
-    /// Compactions since the agent started.
+    /// Compactions since the agent started (continues from the stored summary after a restart).
     pub generation: u32,
     /// Compactions during the current turn (for `AgentStats`).
     pub this_turn: u32,
-    /// Estimated tokens kept out of requests so far this turn.
-    #[allow(dead_code)] // CMP1 reports it through `AgentStats::saved_tokens`
+    /// Estimated tokens kept out of requests by the turn that just ended (summaries and masked results). Final
+    /// after [`end_of_turn`]; the chat loop copies it into `AgentStats::saved_tokens` (read it with [`saved`]).
     pub saved_tokens: u64,
+    /// Same, still being added to while the turn runs.
+    turn_saved: u64,
+    /// `(n, id)`: `transcript[..n]` ends with turns that are all covered by messages up to and including `id`.
+    /// Lets a summary say how far it reaches (`StoredSummary::upto`) without ever touching the stored messages.
+    marks: Vec<(usize, MessageId)>,
+    /// How far the latest persisted summary reaches.
+    upto: Option<MessageId>,
 }
+
+/// What the last turn kept out of requests (see [`CompactState::saved_tokens`]).
+pub(crate) fn saved(st: &CompactState) -> u64 { st.saved_tokens }
 
 pub(crate) fn estimate_turns(turns: &[Turn]) -> u64 {
     turns.iter().map(|t| estimate_tokens(&serde_json::to_string(t).unwrap_or_default()) as u64).sum()
@@ -41,16 +64,145 @@ pub(crate) fn due(eff: &EffectiveTuning, est: u64, last_prompt_tokens: u64, wind
     est.max(last_prompt_tokens) > limit
 }
 
-/// Replace tool outputs older than the policy's `mask_after_turns` by a one-line stub (no model call).
-#[allow(dead_code)] // CMP1 calls it from `end_of_turn`
-pub(crate) fn mask_old_tool_results(_turns: &mut [Turn], _eff: &EffectiveTuning) -> u64 { 0 }
+fn has_result(t: &Turn) -> bool { t.content.iter().any(|c| matches!(c, Content::ToolResult { .. })) }
+
+/// A turn that starts an exchange: the user speaking, not the results of tool calls.
+fn starts_exchange(t: &Turn) -> bool { t.role == Role::User && !has_result(t) }
+
+fn is_stub(output: &str) -> bool { output.starts_with('[') && output.contains(" output omitted: ") && output.ends_with("ask again if you need it]") }
+
+/// Replace tool outputs older than the policy's `mask_after_turns` exchanges by a one-line stub (no model call).
+/// An exchange is a user message and everything up to the next one, so a long tool loop is one exchange. The last
+/// `mask_after_turns` exchanges (at least one: the running turn) are never touched. Call ids stay, so a call and its
+/// result still pair up. Errors are only shortened. Returns the estimated tokens saved.
+pub(crate) fn mask_old_tool_results(turns: &mut [Turn], eff: &EffectiveTuning) -> u64 {
+    let keep = (eff.compaction.mask_after_turns as usize).max(1);
+    let starts: Vec<usize> = (0..turns.len()).filter(|&i| starts_exchange(&turns[i])).collect();
+    let Some(cutoff) = starts.len().checked_sub(keep).and_then(|i| starts.get(i)).copied() else { return 0 };
+    let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for t in &turns[..cutoff] {
+        for c in &t.content {
+            if let Content::ToolCall { call_id, name, .. } = c {
+                names.insert(call_id.clone(), name.clone());
+            }
+        }
+    }
+    let mut saved = 0u64;
+    for t in &mut turns[..cutoff] {
+        for c in &mut t.content {
+            let Content::ToolResult { call_id, output, is_error } = c else { continue };
+            if is_stub(output) { continue; }
+            let replacement = if *is_error {
+                // The slack keeps the cut idempotent: a cut output is a little longer than `ERROR_KEEP`.
+                if output.len() <= ERROR_KEEP + 64 { continue; }
+                clip(output, ERROR_KEEP)
+            } else {
+                let tool = names.get(call_id.as_str()).map(String::as_str).unwrap_or("tool");
+                format!("[{tool} output omitted: {} bytes; ask again if you need it]", output.len())
+            };
+            if replacement.len() >= output.len() { continue; }
+            saved += (estimate_tokens(output) as u64).saturating_sub(estimate_tokens(&replacement) as u64);
+            *output = replacement;
+        }
+    }
+    saved
+}
+
+/// Put the summary where the model reads it first: into the first user turn, or as a user turn of its own.
+/// Returns how many turns that added.
+fn prepend_summary(turns: &mut Vec<Turn>, text: String) -> usize {
+    match turns.first_mut() {
+        Some(first) if starts_exchange(first) => {
+            first.content.insert(0, Content::Text { text: format!("{text}\n\n") });
+            0
+        }
+        _ => {
+            turns.insert(0, Turn::user(text));
+            1
+        }
+    }
+}
+
+/// Does the first line of `m` say what the running turn was asked? (`Shared::task` holds the label of the input.)
+fn answers_current_input(core: &Core, m: &Message, me: AgentId) -> bool {
+    if m.author == Author::Agent(me) { return false; }
+    if core.shared.input.lock().is_some_and(|id| id == m.id) { return true; }
+    let Some(task) = core.shared.task.lock().clone() else { return false };
+    let text = m.text();
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    !task.is_empty() && (line == task || task.strip_suffix('…').is_some_and(|p| line.starts_with(p)))
+}
 
 /// Load the persisted summary and the turns after it into a fresh transcript. `true`: the transcript is ready and
-/// the raw history must not be loaded.
-pub(crate) async fn restore(_core: &Core, _st: &mut ChatState, _ctx: &AgentCtx) -> bool { false }
+/// the raw history must not be loaded. The stored messages are only read.
+pub(crate) async fn restore(core: &Core, st: &mut ChatState, ctx: &AgentCtx) -> bool {
+    let summary = match core.env.load_summary(ctx).await {
+        Ok(Some(s)) if !s.text.trim().is_empty() => s,
+        Ok(_) => return false,
+        Err(e) => {
+            tracing::warn!("loading the summary failed: {e:#}");
+            return false;
+        }
+    };
+    let history = match core.env.history(ctx, ctx.room, RESTORE_FETCH).await {
+        Ok(h) => h,
+        Err(e) => {
+            // The summary alone beats raw history of unknown extent; the room is untouched either way.
+            tracing::warn!("loading history after the summary failed: {e:#}");
+            Vec::new()
+        }
+    };
+    // Position first: ULIDs made in the same millisecond are not ordered, the store's order is.
+    let mut after: Vec<&Message> = match summary.upto {
+        Some(u) => match history.iter().position(|m| m.id == u) {
+            Some(i) => history[i + 1..].iter().collect(),
+            None => history.iter().filter(|m| m.id > u).collect(),
+        },
+        None => history.iter().collect(),
+    };
+    // The message that started this turn is added by the loop itself.
+    if after.last().is_some_and(|m| answers_current_input(core, m, ctx.agent)) {
+        after.pop();
+    }
+    let skip = after.len().saturating_sub(RESTORE_TAIL);
+    let mut turns: Vec<Turn> = Vec::new();
+    let mut ends: Vec<(usize, MessageId)> = Vec::new();
+    for m in &after[skip..] {
+        turns.extend(crate::chat::transcript_from_history(std::slice::from_ref(*m), ctx.agent));
+        ends.push((turns.len(), m.id));
+    }
+    let added = prepend_summary(&mut turns, summary.text.clone());
+    st.transcript = turns;
+    st.last_prompt_tokens = 0;
+    st.compaction.generation = summary.generation;
+    st.compaction.upto = summary.upto;
+    st.compaction.marks = ends.into_iter().map(|(n, id)| (n + added, id)).collect();
+    true
+}
 
-/// After a turn: mask old results, persist the summary if one was made, count what was saved.
-pub(crate) async fn end_of_turn(_core: &Core, _st: &mut ChatState, _eff: &EffectiveTuning) {}
+/// After a turn: mask old results, count what was saved, remember how far the transcript reaches into the room.
+/// (The summary itself was persisted by [`compact`] when it was made.)
+pub(crate) async fn end_of_turn(core: &Core, st: &mut ChatState, eff: &EffectiveTuning) {
+    let masked = mask_old_tool_results(&mut st.transcript, eff);
+    let c = &mut st.compaction;
+    c.saved_tokens = std::mem::take(&mut c.turn_saved).saturating_add(masked);
+
+    // Everything up to this id is in the transcript. With nothing waiting that is this turn's own message; with
+    // inputs queued, messages written meanwhile may still be unread, so only the input of this turn counts.
+    let id = if core.shared.pending.load(Ordering::SeqCst) == 0 {
+        *core.shared.current.lock()
+    } else {
+        *core.shared.input.lock()
+    };
+    let len = st.transcript.len();
+    if let Some(id) = id {
+        c.marks.retain(|(n, _)| *n < len);
+        c.marks.push((len, id));
+        if c.marks.len() > MAX_MARKS {
+            c.marks.remove(0);
+        }
+    }
+}
 
 fn render_turns(turns: &[Turn]) -> String {
     let mut out = String::new();
@@ -82,30 +234,68 @@ pub(crate) fn clip(s: &str, max: usize) -> String {
     format!("{}… [{} bytes clipped]", &s[..cut], s.len() - cut)
 }
 
-/// Summarize the older half of the transcript into one turn.
-/// `Err(())` = cancelled. `Ok(false)` = nothing to compact.
-pub(crate) async fn compact(core: &Core, st: &mut ChatState, w: &mut MessageWriter, window: u32, cancel: &CancelToken, _eff: &EffectiveTuning) -> Result<bool, ()> {
-    let n = st.transcript.len();
-    if n < 3 { return Ok(false); }
+/// Where to cut: everything before the returned index is summarized, the rest stays. Never inside a tool call and
+/// its results (a result turn is never first), at least `min_older` estimated tokens before the cut, and the last
+/// `keep_recent` exchanges stay whole. When that leaves nothing to summarize while the prompt is over the threshold
+/// anyway (few huge exchanges, or one long tool loop), the older half goes instead: an overflowing request helps no
+/// one, but the last exchange always stays.
+fn choose_split(turns: &[Turn], keep_recent: u8, min_older: u64) -> Option<usize> {
+    let n = turns.len();
+    if n < 3 { return None; }
+    let starts: Vec<usize> = (0..n).filter(|&i| starts_exchange(&turns[i])).collect();
+    let big_enough = |s: usize| estimate_turns(&turns[..s]) >= min_older;
+    let keep = (keep_recent as usize).max(1);
+    if starts.len() > keep {
+        let s = starts[starts.len() - keep];
+        if big_enough(s) { return Some(s); }
+    }
+    let cap = match starts.last() {
+        Some(&last) if last >= 1 => last,
+        _ => n - 2,
+    };
+    let valid = |s: usize| s >= 1 && s <= cap && s < n && !has_result(&turns[s]);
     let mid = n / 2;
-    // A split point must not separate tool calls from their results.
-    let valid = |s: usize| s >= 1 && s < n && !st.transcript[s].content.iter().any(|c| matches!(c, Content::ToolResult { .. }));
-    let split = (0..n).flat_map(|d| [mid.checked_sub(d), Some(mid + d)]).flatten().find(|&s| valid(s));
-    let Some(split) = split else { return Ok(false) };
-    let older = estimate_turns(&st.transcript[..split]);
-    if older < (window as u64 / 20).max(1) { return Ok(false); }
+    let nearest = (0..n).flat_map(|d| [mid.checked_sub(d), mid.checked_add(d)]).flatten().find(|&s| valid(s));
+    if let Some(s) = nearest.filter(|&s| big_enough(s)) { return Some(s); }
+    (1..=cap.min(n - 1)).rev().find(|&s| valid(s)).filter(|&s| big_enough(s))
+}
+
+/// The system prompt of the summary request. Small models drift when asked for long prose, so Moderate gets a
+/// stricter variant.
+fn summary_prompt(eff: &EffectiveTuning) -> String {
+    match eff.preset {
+        GuardrailPreset::Moderate => format!(
+            "{COMPACTION_PROMPT}\n\nBe strict: bullet points only, at most 400 words, no preamble. Leave out anything the agent can read again from the files or the repository."
+        ),
+        _ => COMPACTION_PROMPT.to_string(),
+    }
+}
+
+/// Summarize the older part of the transcript into one turn (the policy's `keep_recent_turns` exchanges at the end
+/// stay), and persist the summary so a restart continues from it. The messages in the store are never touched.
+/// `Err(())` = cancelled. `Ok(false)` = nothing to compact.
+pub(crate) async fn compact(core: &Core, st: &mut ChatState, w: &mut MessageWriter, window: u32, cancel: &CancelToken, eff: &EffectiveTuning) -> Result<bool, ()> {
+    let min_older = (window as u64 / 20).max(1);
+    let Some(split) = choose_split(&st.transcript, eff.compaction.keep_recent_turns, min_older) else { return Ok(false) };
+    let replaced = estimate_turns(&st.transcript[..split]);
 
     let rendered = crate::tools::truncate(render_turns(&st.transcript[..split]));
     let max_bytes = (window as usize).saturating_mul(2).max(4000);
     let rendered = clip(&rendered, max_bytes);
+    // The summarizing model: `compaction.model` names another provider and model, but only the agent's own backend
+    // is reachable from here, so that is the one used (the daemon resolves a separate model when it can).
+    if let Some(m) = &eff.compaction.model {
+        tracing::debug!("summarizing with the agent's own model; {m} is not reachable from the agent");
+    }
     let model = core.shared.info.lock().spec.model.clone();
+    let max_output = if eff.preset == GuardrailPreset::Moderate { MODERATE_SUMMARY_TOKENS } else { SUMMARY_TOKENS };
     let req = ChatRequest {
         model,
-        system: COMPACTION_PROMPT.to_string(),
+        system: summary_prompt(eff),
         turns: vec![Turn::user(format!("Summarize this conversation so far:\n\n{rendered}"))],
         tools: vec![],
         reasoning_effort: None,
-        max_output_tokens: Some(4096),
+        max_output_tokens: Some(max_output),
         session_key: None,
         extras: Default::default(),
     };
@@ -113,22 +303,41 @@ pub(crate) async fn compact(core: &Core, st: &mut ChatState, w: &mut MessageWrit
         r = summarize(&*st.backend, req, core) => r,
         _ = cancel.cancelled() => return Err(()),
     };
-    let summary = match summary {
-        Ok(s) if !s.trim().is_empty() => s,
-        Ok(_) | Err(_) => "(The earlier part of the conversation was dropped to fit the context window.)".to_string(),
+    let (summary, real) = match summary {
+        Ok(s) if !s.trim().is_empty() => (s, true),
+        Ok(_) => ("(The earlier part of the conversation was dropped to fit the context window.)".to_string(), false),
+        Err(e) => {
+            tracing::warn!("summarizing failed: {e}");
+            ("(The earlier part of the conversation was dropped to fit the context window.)".to_string(), false)
+        }
     };
     let text = format!("[Summary of the earlier conversation, compacted to fit the context window]\n{}", summary.trim());
     let tokens = estimate_tokens(&text);
+
+    // How far the summary reaches: the last message whose turns all lie before the cut.
+    let c = &mut st.compaction;
+    let upto = c.marks.iter().rev().find(|(n, _)| *n <= split).map(|(_, id)| *id).or(c.upto);
     let mut rest: Vec<Turn> = st.transcript.split_off(split);
-    match rest.first_mut() {
-        Some(first) if first.role == Role::User => first.content.insert(0, Content::Text { text: format!("{text}\n\n") }),
-        _ => rest.insert(0, Turn::user(text)),
-    }
+    let added = prepend_summary(&mut rest, text.clone());
     st.transcript = rest;
+    c.marks = c.marks.iter().filter(|(n, _)| *n > split).map(|(n, id)| (n - split + added, *id)).collect();
     st.last_prompt_tokens = 0;
-    st.compaction.generation += 1;
-    st.compaction.this_turn += 1;
+    c.generation += 1;
+    c.this_turn += 1;
+    c.turn_saved = c.turn_saved.saturating_add(replaced.saturating_sub(tokens as u64));
+    let generation = c.generation;
+    if real {
+        c.upto = upto;
+    }
     w.push(Part::ContextInjected { summary: format!("Compacted {split} earlier turns into a summary"), tokens });
+
+    // A placeholder is not worth keeping: the previous stored summary plus the turns after it say more.
+    if real {
+        let stored = StoredSummary { upto, text, tokens, replaced_tokens: replaced, created_ms: now_ms(), generation };
+        if let Err(e) = core.env.save_summary(&core.ctx(), stored).await {
+            tracing::warn!("saving the summary failed: {e:#}");
+        }
+    }
     Ok(true)
 }
 
@@ -144,4 +353,154 @@ async fn summarize(backend: &dyn ChatBackend, req: ChatRequest, core: &Core) -> 
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(id: &str, name: &str) -> Turn {
+        Turn { role: Role::Assistant, content: vec![Content::ToolCall { call_id: id.into(), name: name.into(), arguments: "{}".into() }] }
+    }
+    fn result(id: &str, output: &str, is_error: bool) -> Turn {
+        Turn { role: Role::User, content: vec![Content::ToolResult { call_id: id.into(), output: output.into(), is_error }] }
+    }
+    /// One exchange: the user asks, the assistant runs `tools` tools (each with a big result) and answers.
+    fn exchange(turns: &mut Vec<Turn>, tag: &str, tools: usize) {
+        turns.push(Turn::user(format!("{tag}: please do the thing {}", "x".repeat(200))));
+        for i in 0..tools {
+            turns.push(call(&format!("{tag}{i}"), "read_file"));
+            turns.push(result(&format!("{tag}{i}"), &"data ".repeat(200), false));
+        }
+        turns.push(Turn::assistant(format!("{tag}: done")));
+    }
+    fn eff(mask_after: u8, keep: u8) -> EffectiveTuning {
+        let mut e = EffectiveTuning::default();
+        e.compaction.mask_after_turns = mask_after;
+        e.compaction.keep_recent_turns = keep;
+        e
+    }
+    fn outputs(turns: &[Turn]) -> Vec<(String, String)> {
+        turns.iter().flat_map(|t| t.content.iter()).filter_map(|c| match c {
+            Content::ToolResult { call_id, output, .. } => Some((call_id.clone(), output.clone())),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn split_never_separates_a_call_from_its_results_and_keeps_the_recent_exchanges() {
+        let mut turns = vec![];
+        for tag in ["a", "b", "c", "d", "e"] { exchange(&mut turns, tag, 2); }
+        for keep in 1..=4u8 {
+            let s = choose_split(&turns, keep, 1).expect("a split");
+            assert!(!has_result(&turns[s]), "keep {keep}: cut before a result at {s}");
+            assert!(starts_exchange(&turns[s]), "keep {keep}: cut inside an exchange at {s}");
+            let kept = turns[s..].iter().filter(|t| starts_exchange(t)).count();
+            assert_eq!(kept, keep as usize);
+        }
+        // Whatever the fallback picks, a result never leads and the last exchange stays.
+        for keep in [8u8, 10] {
+            let s = choose_split(&turns, keep, 1).expect("fallback split");
+            assert!(!has_result(&turns[s]));
+            assert!(s <= turns.iter().rposition(starts_exchange).unwrap());
+        }
+    }
+
+    #[test]
+    fn one_long_tool_loop_can_still_be_compacted() {
+        let mut turns = vec![];
+        exchange(&mut turns, "only", 30);
+        let s = choose_split(&turns, 4, 1).expect("the older half of a single exchange");
+        assert!(s >= 1 && s < turns.len() - 1);
+        assert!(!has_result(&turns[s]), "a result is never first");
+        // Every cut point tried across a loop of any length is safe.
+        for tools in 1..12 {
+            let mut t = vec![];
+            exchange(&mut t, "x", tools);
+            if let Some(s) = choose_split(&t, 1, 1) { assert!(!has_result(&t[s]) && s < t.len()); }
+        }
+    }
+
+    #[test]
+    fn nothing_to_summarize_when_the_older_part_is_small() {
+        let mut turns = vec![Turn::user("hi"), Turn::assistant("hello")];
+        exchange(&mut turns, "b", 0);
+        exchange(&mut turns, "c", 0);
+        assert_eq!(choose_split(&turns, 1, 1_000_000), None);
+        assert_eq!(choose_split(&turns[..2], 1, 1), None, "fewer than three turns");
+    }
+
+    #[test]
+    fn masking_stubs_old_outputs_keeps_ids_and_the_recent_window() {
+        let mut turns = vec![];
+        for tag in ["a", "b", "c", "d"] { exchange(&mut turns, tag, 1); }
+        let before = outputs(&turns);
+        let saved = mask_old_tool_results(&mut turns, &eff(2, 4));
+        let after = outputs(&turns);
+        assert!(saved > 0);
+        assert_eq!(before.iter().map(|(i, _)| i).collect::<Vec<_>>(), after.iter().map(|(i, _)| i).collect::<Vec<_>>(), "call ids intact");
+        assert_eq!(after[0].1, "[read_file output omitted: 1000 bytes; ask again if you need it]");
+        assert!(is_stub(&after[1].1));
+        assert_eq!(after[2], before[2], "the last two exchanges are untouched");
+        assert_eq!(after[3], before[3]);
+        // Calls are untouched, and a second pass does nothing.
+        assert!(turns.iter().any(|t| matches!(&t.content[0], Content::ToolCall { call_id, name, .. } if call_id == "a0" && name == "read_file")));
+        assert_eq!(mask_old_tool_results(&mut turns, &eff(2, 4)), 0);
+        assert_eq!(outputs(&turns), after);
+    }
+
+    #[test]
+    fn masking_shortens_errors_without_hiding_them_and_ignores_unknown_calls() {
+        let long_error = format!("error: {}", "boom ".repeat(400));
+        let mut turns = vec![Turn::user("one"), call("e1", "bash"), result("e1", &long_error, true), result("ghost", &"z".repeat(500), false)];
+        exchange(&mut turns, "b", 0);
+        let saved = mask_old_tool_results(&mut turns, &eff(1, 4));
+        assert!(saved > 0);
+        let out = outputs(&turns);
+        assert!(out[0].1.starts_with("error: boom") && out[0].1.len() < long_error.len() && !is_stub(&out[0].1), "{}", out[0].1);
+        assert!(out[1].1.starts_with("[tool output omitted: 500 bytes"), "{}", out[1].1);
+        assert_eq!(mask_old_tool_results(&mut turns, &eff(1, 4)), 0, "idempotent");
+    }
+
+    #[test]
+    fn masking_never_touches_the_running_exchange() {
+        let mut turns = vec![];
+        exchange(&mut turns, "a", 3);
+        let before = turns.clone();
+        // Even a policy of zero keeps the exchange that is running.
+        assert_eq!(mask_old_tool_results(&mut turns, &eff(0, 4)), 0);
+        assert_eq!(turns, before);
+    }
+
+    #[test]
+    fn due_follows_enabled_and_threshold() {
+        let mut e = EffectiveTuning::default();
+        e.compaction.threshold_pct = 50;
+        assert!(!due(&e, 4_999, 0, 10_000));
+        assert!(due(&e, 5_001, 0, 10_000));
+        assert!(due(&e, 10, 5_001, 10_000), "the provider's own count wins when larger");
+        e.compaction.enabled = false;
+        assert!(!due(&e, 1_000_000, 1_000_000, 10_000));
+    }
+
+    #[test]
+    fn the_summary_joins_the_first_user_turn_or_stands_alone() {
+        let mut t = vec![Turn::user("question")];
+        assert_eq!(prepend_summary(&mut t, "S".into()), 0);
+        assert_eq!(t.len(), 1);
+        assert!(matches!(&t[0].content[0], Content::Text { text } if text == "S\n\n"));
+        let mut t = vec![Turn::assistant("answer")];
+        assert_eq!(prepend_summary(&mut t, "S".into()), 1);
+        assert_eq!(t[0], Turn::user("S"));
+        let mut t = vec![result("a", "r", false)];
+        assert_eq!(prepend_summary(&mut t, "S".into()), 1, "a result is never preceded by anything but its call");
+    }
+
+    #[test]
+    fn the_moderate_prompt_is_stricter() {
+        let mut e = EffectiveTuning::default();
+        assert_eq!(summary_prompt(&e), COMPACTION_PROMPT);
+        e.preset = GuardrailPreset::Moderate;
+        assert!(summary_prompt(&e).starts_with(COMPACTION_PROMPT) && summary_prompt(&e).contains("at most 400 words"));
+    }
 }

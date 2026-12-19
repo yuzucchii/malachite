@@ -95,10 +95,9 @@ pub fn fallback_model(provider: &ProviderId) -> &'static str {
 /// Human label of a provider (`OpenAI`, `xAI`, `Claude Code`, `mock`).
 pub fn provider_label(provider: &ProviderId) -> String {
     match provider {
+        // The sign-in's long display name ("OpenAI (ChatGPT sign-in)") is too long for chips and rows.
         ProviderId::OpenAi => "OpenAI".into(),
-        ProviderId::Xai => "xAI".into(),
-        ProviderId::ClaudeCode => "Claude Code".into(),
-        ProviderId::Custom(n) => n.clone(),
+        // xAI, Claude Code and the catalog providers carry their own names (`display_name`).
         other => other.display_name(),
     }
 }

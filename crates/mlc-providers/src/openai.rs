@@ -6,7 +6,7 @@ use crate::sse::{EventMapper, STREAM_IDLE_TIMEOUT, SseEvent, event_stream};
 use futures::stream::BoxStream;
 use mlc_auth::{AuthManager, Credential, consts};
 use mlc_llm::{ChatBackend, ChatEvent, ChatRequest, Content, LlmError, LlmResult, Role, StopReason, Usage};
-use mlc_protocol::{ModelInfo, ProviderId};
+use mlc_protocol::{FastKind, ModelInfo, ProviderId, ReasoningCaps, Speed};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::Duration;
@@ -78,6 +78,26 @@ impl OpenAiChat {
     }
 }
 
+/// The `reasoning` object for a request, or `None` when the model must not get one: a model that cannot reason, or
+/// one whose default is "off" and nobody asked for thinking.
+fn reasoning_field(caps: &ReasoningCaps, requested: Option<&str>) -> Option<Value> {
+    if !caps.supported {
+        return None;
+    }
+    let resolved = caps.resolve(requested);
+    if !resolved.enabled {
+        // `resolve` only reaches "off" with an explicit request for a model that can be switched off, or
+        // for a model whose own default is off.
+        let asked = requested.map(str::trim).is_some_and(|r| !r.is_empty());
+        return (asked && caps.can_disable).then(|| json!({"effort":"none"}));
+    }
+    let mut r = json!({"summary":"auto"});
+    if let Some(e) = resolved.effort {
+        r["effort"] = json!(e);
+    }
+    Some(r)
+}
+
 /// Builds the Responses API request body.
 pub fn build_request_body(req: &ChatRequest, mode: InstructionsMode) -> Value {
     let mut input: Vec<Value> = Vec::new();
@@ -110,23 +130,27 @@ pub fn build_request_body(req: &ChatRequest, mode: InstructionsMode) -> Value {
         .iter()
         .map(|t| json!({"type":"function","name": t.name,"description": t.description,"parameters": t.input_schema,"strict": false}))
         .collect();
-    let mut reasoning = json!({"summary":"auto"});
-    if let Some(e) = &req.reasoning_effort {
-        reasoning["effort"] = json!(e);
-    }
     let mut body = json!({
         "model": req.model,
         "input": input,
         "tools": tools,
         "tool_choice": "auto",
         "parallel_tool_calls": false,
-        "reasoning": reasoning,
         "store": false,
         "stream": true,
         "include": ["reasoning.encrypted_content"],
     });
     if mode == InstructionsMode::TopLevel {
         body["instructions"] = json!(req.system);
+    }
+    let caps = models::openai_caps(&req.model);
+    if let Some(r) = reasoning_field(&caps.reasoning, req.reasoning_effort.as_deref()) {
+        body["reasoning"] = r;
+    }
+    // Same wire field Codex sends for its "Fast" setting (`service_tier: "priority"`); only for models whose
+    // Codex entry lists the tier, and silently left out for the rest: fast mode never fails a request.
+    if req.extras.speed == Speed::Fast && caps.fast.as_ref().is_some_and(|f| f.kind == FastKind::ServiceTier) {
+        body["service_tier"] = json!("priority");
     }
     if let Some(k) = &req.session_key {
         body["prompt_cache_key"] = json!(k);
@@ -312,5 +336,109 @@ impl ChatBackend for OpenAiChat {
             return Err(errors::from_http(status.as_u16(), retry.as_deref(), &text));
         }
         Ok(event_stream(resp.bytes_stream(), ResponsesMapper::new(), self.idle_timeout))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mlc_llm::Turn;
+
+    fn req(model: &str, effort: Option<&str>, speed: Speed) -> ChatRequest {
+        let mut r = ChatRequest {
+            model: model.into(),
+            system: "sys".into(),
+            turns: vec![Turn::user("hi")],
+            tools: vec![],
+            reasoning_effort: effort.map(str::to_string),
+            max_output_tokens: None,
+            session_key: Some("agent-7".into()),
+            extras: Default::default(),
+        };
+        r.extras.speed = speed;
+        r
+    }
+
+    fn body(model: &str, effort: Option<&str>, speed: Speed) -> Value { build_request_body(&req(model, effort, speed), InstructionsMode::DeveloperMessage) }
+
+    #[test]
+    fn golden_body_for_a_model_with_levels() {
+        let expected = json!({
+            "model": "gpt-6.3-astra",
+            "input": [
+                {"type":"message","role":"developer","content":[{"type":"input_text","text":"sys"}]},
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},
+            ],
+            "tools": [],
+            "tool_choice": "auto",
+            "parallel_tool_calls": false,
+            "reasoning": {"effort":"xhigh","summary":"auto"},
+            "store": false,
+            "stream": true,
+            "include": ["reasoning.encrypted_content"],
+            "prompt_cache_key": "agent-7",
+        });
+        assert_eq!(body("gpt-6.3-astra", Some("xhigh"), Speed::Standard), expected);
+    }
+
+    #[test]
+    fn effort_is_mapped_onto_the_levels_of_the_model() {
+        let effort = |model: &str, e: Option<&str>| body(model, e, Speed::Standard)["reasoning"].clone();
+        // gpt-5.5 stops at xhigh, gpt-6.3-astra goes to max.
+        assert_eq!(effort("gpt-5.5", Some("max")), json!({"effort":"xhigh","summary":"auto"}));
+        assert_eq!(effort("gpt-6.3-astra", Some("max")), json!({"effort":"max","summary":"auto"}));
+        assert_eq!(effort("gpt-5.5", Some("minimal")), json!({"effort":"low","summary":"auto"}));
+        // No request: the model's own default, so no effort on the wire.
+        assert_eq!(effort("gpt-5.5", None), json!({"summary":"auto"}));
+    }
+
+    #[test]
+    fn off_is_not_sent_to_models_the_backend_cannot_switch_off() {
+        // The ChatGPT backend lists no "none" level: asking for off runs the default and never sends "none".
+        let r = body("gpt-6.1-sol", Some("none"), Speed::Standard)["reasoning"].clone();
+        assert_eq!(r, json!({"summary":"auto"}));
+    }
+
+    #[test]
+    fn off_is_sent_where_caps_allow_it_and_a_model_that_cannot_reason_gets_no_field() {
+        let can_off = ReasoningCaps::from_levels(true, false, Some(true), &["high".into(), "low".into(), "none".into()], Some("low"), false);
+        assert_eq!(reasoning_field(&can_off, Some("none")), Some(json!({"effort":"none"})));
+        assert_eq!(reasoning_field(&can_off, Some("high")), Some(json!({"effort":"high","summary":"auto"})));
+        // A model whose default is off and nobody asked for thinking: nothing at all.
+        let default_off = ReasoningCaps::from_levels(true, false, Some(false), &["high".into(), "none".into()], None, false);
+        assert_eq!(reasoning_field(&default_off, None), None);
+        assert_eq!(reasoning_field(&ReasoningCaps::none(), Some("high")), None);
+    }
+
+    #[test]
+    fn an_unlisted_model_id_gets_only_the_levels_every_openai_model_takes() {
+        let r = body("gpt-9-future", Some("xhigh"), Speed::Standard)["reasoning"].clone();
+        assert_eq!(r, json!({"effort":"high","summary":"auto"}));
+        assert!(body("gpt-9-future", Some("xhigh"), Speed::Fast).get("service_tier").is_none(), "no priority tier is promised for a model we know nothing about");
+    }
+
+    #[test]
+    fn fast_mode_is_the_priority_service_tier() {
+        assert_eq!(body("gpt-5.5", Some("high"), Speed::Fast)["service_tier"], "priority");
+        assert!(body("gpt-5.5", Some("high"), Speed::Standard).get("service_tier").is_none(), "standard leaves the tier to the server");
+    }
+
+    #[test]
+    fn every_chatgpt_row_has_tools_levels_and_a_fast_tier() {
+        for m in models::openai_models() {
+            assert_eq!(m.caps.tools, Some(true), "{}", m.id);
+            assert!(m.caps.reasoning.efforts.len() >= 4 && !m.caps.reasoning.can_disable, "{}", m.id);
+            assert!(m.caps.reasoning.default_effort.as_ref().is_some_and(|d| m.caps.reasoning.efforts.contains(d)), "{}", m.id);
+            assert_eq!(m.caps.fast.as_ref().map(|f| f.kind), Some(FastKind::ServiceTier), "{}", m.id);
+            assert!(m.caps.price.is_some(), "{}", m.id);
+        }
+    }
+
+    #[test]
+    fn the_session_key_is_the_prompt_cache_key() {
+        let mut r = req("gpt-5.5", None, Speed::Standard);
+        assert_eq!(build_request_body(&r, InstructionsMode::TopLevel)["prompt_cache_key"], "agent-7");
+        r.session_key = None;
+        assert!(build_request_body(&r, InstructionsMode::TopLevel).get("prompt_cache_key").is_none());
     }
 }

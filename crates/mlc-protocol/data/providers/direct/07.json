@@ -1,1 +1,315 @@
-{}
+{
+  "reflection": {
+    "kind": "chat",
+    "key_url": "https://platform.reflection.ai",
+    "key_env": [
+      "REFLECTION_API_KEY"
+    ],
+    "aliases": [],
+    "vendor_ids": [
+      "reflection"
+    ],
+    "direct": {
+      "base_url": "https://api.reflection.ai/openai/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://developers.reflection.ai/reasoning",
+      "notes": "Chat Completions takes reasoning_effort (low, medium, high, xhigh, max); the reasoning comes back in message.reasoning_content. Also serves Messages (x-api-key) on the same host."
+    }
+  },
+  "reka": {
+    "kind": "chat",
+    "key_url": "https://developer.reka.ai/keys",
+    "key_env": [
+      "REKA_API_KEY"
+    ],
+    "aliases": [
+      "rekaai"
+    ],
+    "vendor_ids": [
+      "rekaai"
+    ],
+    "direct": {
+      "base_url": "https://api.reka.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://docs.reka.ai/quickstart",
+      "notes": "Reasoning models think by themselves (supported_features lists reasoning); the chat docs document no effort parameter. GET /v1/models lists per-model supported features."
+    }
+  },
+  "relace": {
+    "kind": "chat",
+    "key_url": "https://app.relace.ai/settings/api-keys",
+    "key_env": [
+      "RELACE_API_KEY"
+    ],
+    "aliases": [],
+    "vendor_ids": [
+      "relace"
+    ],
+    "direct": {
+      "base_url": "https://models.relace.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://docs.relace.ai/api-reference/open-models/chat-completions",
+      "notes": "Hosts a few open-weight models (DeepSeek, GLM, Kimi); the chat reference documents no reasoning parameter. Relace's own task models (apply, compact, search) use other routes under https://models.relace.ai. Also serves /v1/messages (x-api-key)."
+    }
+  },
+  "respan": {
+    "kind": "chat",
+    "key_url": "https://platform.respan.ai/platform/gateway/api-keys",
+    "key_env": [
+      "RESPAN_API_KEY"
+    ],
+    "aliases": [],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://gateway.respan.ai",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "dialect": "open_ai_effort",
+      "docs_url": "https://www.respan.ai/docs/ai-gateway/quickstart",
+      "notes": "A gateway: POST {base}/chat/completions with no /v1 segment; model ids have no vendor prefix (see respan.ai/models). reasoning_effort is mapped across upstream providers. The quickstart documents no models-list route, so models_path is omitted."
+    }
+  },
+  "river": {
+    "kind": "chat",
+    "key_url": "https://console.river.ai/keys",
+    "key_env": [
+      "RIVER_API_KEY"
+    ],
+    "aliases": [
+      "riverai"
+    ],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.river.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://docs.river.ai/guides/inference",
+      "notes": "Hosts open-weight models (Qwen, Kimi, GLM, DeepSeek); chat takes reasoning_effort, and some models cannot turn reasoning off (see inference-controls). GET /v1/models answers 401 without a key."
+    }
+  },
+  "runway": {
+    "kind": "media",
+    "key_url": "https://dev.runway.com/",
+    "key_env": [
+      "RUNWAYML_API_SECRET"
+    ],
+    "aliases": [
+      "runwayml"
+    ],
+    "vendor_ids": [],
+    "notes": "Video, image and audio generation with its own task API; the setup guide gives the key variable and the Dev portal (API Keys tab of a project) but no chat wire format, so no direct row."
+  },
+  "sail-research": {
+    "kind": "chat",
+    "key_url": "https://app.sailresearch.com",
+    "key_env": [
+      "SAIL_API_KEY"
+    ],
+    "aliases": [
+      "sail"
+    ],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.sailresearch.com/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://docs.sailresearch.com/quickstart",
+      "notes": "Serverless open-model inference. Chat Completions takes reasoning_effort (none, minimal, low, medium, high, xhigh, max); Responses and Messages are served too. GET /v1/models answers 401 without a key."
+    }
+  },
+  "sakana": {
+    "kind": "chat",
+    "key_url": "https://console.sakana.ai/api-keys",
+    "key_env": [
+      "SAKANA_API_KEY"
+    ],
+    "aliases": [
+      "sakanaai",
+      "fugu",
+      "namazu"
+    ],
+    "vendor_ids": [
+      "sakana"
+    ],
+    "direct": {
+      "base_url": "https://api.sakana.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://console.sakana.ai/get-started",
+      "notes": "Models: fugu, fugu-max, fugu-ultra, sakana-namazu. The get-started page documents effort only as reasoning.effort (high, xhigh, max), the Responses spelling, so the chat dialect is left none. The page documents no models route; GET /v1/models answers 401, so the host serves one. Claude Code can use https://api.sakana.ai with ANTHROPIC_AUTH_TOKEN."
+    }
+  },
+  "sambanova": {
+    "kind": "chat",
+    "key_url": "https://cloud.sambanova.ai/apis",
+    "key_env": [
+      "SAMBANOVA_API_KEY"
+    ],
+    "aliases": [
+      "sambacloud",
+      "samba-nova"
+    ],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.sambanova.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://docs.sambanova.ai/docs/en/get-started/api-keys-urls",
+      "notes": "SambaCloud only (SambaStack uses a customer-specific URL). reasoning_effort values depend on the model (GLM-5.3: low, high, max). GET /v1/models answers 200 without a key."
+    }
+  },
+  "scaledown": {
+    "kind": "other",
+    "key_url": "https://scaledown.ai/auth",
+    "key_env": [],
+    "aliases": [],
+    "vendor_ids": [
+      "scaledown"
+    ],
+    "notes": "Five task-specific constrained models (classify, extract, toolcall, summarize, compress) behind https://api.scaledown.ai/v1/chat/completions with the x-api-key header (docs: https://docs.scaledown.ai/quickstart). They are not general chat models, so no direct row; any chat models stay reachable through OpenRouter. The docs use a YOUR_API_KEY placeholder and name no variable."
+  },
+  "seed": {
+    "kind": "chat",
+    "key_env": [
+      "ARK_API_KEY"
+    ],
+    "aliases": [
+      "bytedance",
+      "byteplus",
+      "modelark",
+      "volcengine",
+      "doubao"
+    ],
+    "vendor_ids": [
+      "bytedance-seed",
+      "bytedance"
+    ],
+    "direct": {
+      "base_url": "https://ark.ap-southeast.bytepluses.com/api/v3",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "thinking_object",
+      "docs_url": "https://docs.byteplus.com/en/docs/modelark/base-url-and-authentication",
+      "notes": "BytePlus ModelArk international, Asia Pacific (Johor); Europe is https://ark.eu-west.bytepluses.com/api/v3. Key and base URL must belong to the same region. Bearer auth with ARK_API_KEY. The chat reference lists thinking (type enabled, disabled, auto) and reasoning_effort; the exact value sets were not read, hence thinking_object. Model id may need to be an endpoint id when using access keys. The key page of the console was not confirmed, so key_url is omitted. Mainland Volcengine is a different host and account."
+    }
+  },
+  "siliconflow": {
+    "kind": "chat",
+    "key_url": "https://cloud.siliconflow.com/account/ak",
+    "key_env": [],
+    "aliases": [
+      "siliconcloud",
+      "silicon-flow"
+    ],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.siliconflow.com/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "enable_thinking",
+      "docs_url": "https://docs.siliconflow.com/en/api-reference/chat-completions/chat-completions",
+      "notes": "International site (.com); the China site is a separate account. enable_thinking (bool, default true, only some models) and thinking_budget (128 to 32768). The quickstart uses a YOUR_API_KEY placeholder, so no variable name is confirmed. GET /v1/models answers 401 without a key."
+    }
+  },
+  "sourceful": {
+    "kind": "media",
+    "key_env": [],
+    "aliases": [
+      "riverflow"
+    ],
+    "vendor_ids": [],
+    "notes": "Riverflow image models. No first-party API documentation was found (sourceful.com and riverflow.ai show only the product); they are reachable through OpenRouter and image hosts."
+  },
+  "speechify": {
+    "kind": "media",
+    "key_url": "https://platform.speechify.ai",
+    "key_env": [
+      "SPEECHIFY_API_KEY"
+    ],
+    "aliases": [],
+    "vendor_ids": [],
+    "notes": "Text to speech: POST https://api.speechify.ai/v1/audio/speech style API (docs: https://docs.speechify.ai/v1/docs/get-started/quickstart); not a chat API, so no direct row. The key page is the API Keys section of the platform."
+  },
+  "stealth": {
+    "kind": "chat",
+    "key_env": [],
+    "aliases": [],
+    "vendor_ids": [],
+    "notes": "OpenRouter's stealth label for pre-release models offered anonymously through OpenRouter; it has no API of its own."
+  },
+  "stepfun": {
+    "kind": "chat",
+    "key_url": "https://platform.stepfun.ai/interface-key",
+    "key_env": [
+      "STEP_API_KEY"
+    ],
+    "aliases": [
+      "step",
+      "stepfun-ai"
+    ],
+    "vendor_ids": [
+      "stepfun"
+    ],
+    "direct": {
+      "base_url": "https://api.stepfun.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {
+        "type": "bearer"
+      },
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://platform.stepfun.ai/docs/en/guides/developer/openai",
+      "notes": "Global platform; keys are tied to the site they were created on (the China platform is a separate host and account). Chat Completions takes reasoning_effort (step-3.7-flash: low, medium, high). Also serves a Messages API. GET /v1/models answers 401 without a key."
+    }
+  },
+  "streamlake": {
+    "kind": "chat",
+    "key_env": [],
+    "aliases": [
+      "kat",
+      "kat-coder",
+      "vanchin"
+    ],
+    "vendor_ids": [],
+    "notes": "Docs (https://streamlake.ai/document/DOC/mg6k6nlp8j6qxicx4c9) give OpenAI-compatible bases https://vanchin.streamlake.ai/api/gateway/v1/endpoints (pay as you go) and .../gateway/coding/v1 (Coding Plan), but no request path or auth header, and the two billing plans need different bases and keys, so no direct row. A third party (LiteLLM) names STREAMLAKE_API_KEY; the official page does not."
+  }
+}

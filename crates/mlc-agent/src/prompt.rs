@@ -91,7 +91,11 @@ pub const MERGE_GUIDELINE: &str = r#"How to decide a file of a merge that waits 
 - Leave it undecided and ask (`ask_about_conflict`) when the intents contradict (e.g. two different fixes for the same bug): the person decides.
 - Always give `why` in one line. Look at the code (`show_version`) only when the changes' messages are not enough to decide."#;
 
-fn merge_section() -> String { format!("\n\n## Merges that wait for a decision\nWhen a merge involving your branch cannot combine some files on its own, nothing moves until each file is decided; you get a system notice. {MERGE_GUIDELINE}") }
+/// Does not depend on the agent: built once.
+fn merge_section() -> &'static str {
+    static SECTION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SECTION.get_or_init(|| format!("\n\n## Merges that wait for a decision\nWhen a merge involving your branch cannot combine some files on its own, nothing moves until each file is decided; you get a system notice. {MERGE_GUIDELINE}"))
+}
 
 /// System prompt for chat-loop agents (Malachite runs the tools), without
 /// `delegate`. See [`harness_system_prompt_with`].

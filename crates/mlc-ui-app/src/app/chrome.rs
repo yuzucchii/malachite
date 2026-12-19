@@ -17,7 +17,7 @@ use gpui::{
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point, ScrollHandle,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, anchored, deferred, div, point, px, size,
 };
-use mlc_protocol::{AgentState, CategoryId, ChannelKind, Room};
+use mlc_protocol::{AgentId, AgentState, CategoryId, ChannelKind, Room};
 use mlc_ui_kit::{icons as ic, input};
 use mlc_ui_nav::{DialogRequest, open_dialog, open_palette};
 use mlc_ui_state::{ManageAction, Surface};
@@ -113,6 +113,8 @@ pub(super) enum Command {
     Settings,
     /// Show the KDL widget folder in the file manager.
     WidgetFolder,
+    /// Hire a fired agent back.
+    Rehire(AgentId),
 }
 
 /// A menu row: icon, label, shortcut label, command.
@@ -277,6 +279,12 @@ impl MalachiteRoot {
                 }
                 if !a.branch.is_empty() {
                     rows.push(Entry::new(ic::BRANCH, "Copy branch", Copy(a.branch.clone())));
+                }
+                if a.meta.fired.is_some() {
+                    rows.push(Entry::new(ic::UNDO, "Rehire", Rehire(*id)));
+                } else {
+                    rows.push(Entry::new(ic::SLIDERS, "Model and tuning…", Dialog(DialogRequest::EditAgent(*id))));
+                    rows.push(Entry::new(ic::FIRE_AGENT, "Let go…", Dialog(DialogRequest::FireAgent(*id))));
                 }
                 subject = Some(a.room);
             }
@@ -465,6 +473,7 @@ impl MalachiteRoot {
         use Command::*;
         match cmd {
             Dialog(request) => open_dialog(request, cx),
+            Rehire(agent) => mlc_ui_nav::rehire(agent, cx),
             Jump => open_palette(cx),
             PinProject(id) => {
                 if let Some(sidebar) =

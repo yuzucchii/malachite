@@ -1,1 +1,199 @@
-{}
+{
+  "subquadratic": {
+    "kind": "chat",
+    "key_url": "https://console.subq.ai/api-keys",
+    "key_env": ["SUBQ_API_KEY"],
+    "aliases": ["subq"],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.subq.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://docs.subq.ai/endpoints/chat-completions-api/",
+      "notes": "reasoning_effort is low|high|max; reasoning cannot be turned off and 'none' is rejected; temperature is fixed at 1."
+    }
+  },
+  "switchpoint": {
+    "kind": "chat",
+    "aliases": [],
+    "vendor_ids": [],
+    "notes": "No official Switchpoint API documentation found (only OpenRouter and resellers list switchpoint/router); reached through OpenRouter only."
+  },
+  "tencent": {
+    "kind": "chat",
+    "key_env": ["HUNYUAN_API_KEY"],
+    "aliases": ["hunyuan"],
+    "vendor_ids": ["tencent"],
+    "direct": {
+      "base_url": "https://api.hunyuan.cloud.tencent.com/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://cloud.tencent.com/document/product/1729/111007",
+      "notes": "Hunyuan OpenAI-compatible endpoint (page last updated 2025-07; the host answers 401 anonymously). Tencent also runs a newer region-keyed TokenHub gateway (tokenhub.tencentcloudmaas.com / tokenhub-intl.tencentcloudmaas.com); keys are not interchangeable and it is not used here. Key creation page and reasoning dialect not confirmed."
+    }
+  },
+  "tenstorrent": {
+    "kind": "chat",
+    "aliases": [],
+    "vendor_ids": [],
+    "notes": "Only a third-party page (Mastra) lists a hosted endpoint and TENSTORRENT_API_KEY; Tenstorrent's own docs cover self-hosted vLLM only. Not confirmed; reached through OpenRouter only."
+  },
+  "thinkingmachines": {
+    "kind": "other",
+    "key_env": ["TINKER_API_KEY"],
+    "aliases": ["thinking-machines", "tinker"],
+    "vendor_ids": ["thinkingmachines"],
+    "notes": "Tinker's OpenAI-compatible route (https://tinker.thinkingmachines.dev/services/tinker-prod/oai/api/v1) only samples from your own fine-tuned checkpoints (tinker:// paths), not hosted base models, so no direct row; the models are reached through OpenRouter. Docs: https://tinker-docs.thinkingmachines.ai/compatible-apis/openai/"
+  },
+  "tinfoil": {
+    "kind": "chat",
+    "key_url": "https://docs.tinfoil.sh/get-api-key",
+    "key_env": ["TINFOIL_API_KEY"],
+    "aliases": [],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://inference.tinfoil.sh/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://docs.tinfoil.sh/quickstart",
+      "notes": "Models run in attested enclaves; Tinfoil SDKs verify the attestation, a plain HTTP client does not. Reasoning parameter not confirmed."
+    }
+  },
+  "together": {
+    "kind": "chat",
+    "key_url": "https://api.together.ai/settings/projects/~current/api-keys",
+    "key_env": ["TOGETHER_API_KEY"],
+    "aliases": ["togetherai", "together-ai"],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.together.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://docs.together.ai/docs/openai-api-compatibility",
+      "notes": "reasoning_effort (low|medium|high) works on GPT-OSS models; other models use Together's own reasoning toggle ({reasoning:{enabled}}). US-only processing: https://us-api.together.ai/v1."
+    }
+  },
+  "typesafe": {
+    "kind": "chat",
+    "aliases": [],
+    "vendor_ids": ["typesafe"],
+    "notes": "Documented only through OpenRouter (typesafe/jev-router); no TypeSafe API of its own was found in official docs. OpenRouter only."
+  },
+  "unbiased": {
+    "kind": "chat",
+    "aliases": [],
+    "vendor_ids": [],
+    "notes": "No official API documentation found. OpenRouter only."
+  },
+  "upstage": {
+    "kind": "chat",
+    "key_url": "https://console.upstage.ai/api-keys",
+    "key_env": ["UPSTAGE_API_KEY"],
+    "aliases": ["solar"],
+    "vendor_ids": ["upstage"],
+    "direct": {
+      "base_url": "https://api.upstage.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://console.upstage.ai/docs/capabilities/chat",
+      "notes": "Docs use UPSTAGE_API_KEY as the placeholder name. Solar Pro 4 reasoning is off by default and is enabled by sending reasoning_effort; the trace comes back in message.reasoning."
+    }
+  },
+  "venice": {
+    "kind": "chat",
+    "key_url": "https://venice.ai/settings/api",
+    "key_env": ["VENICE_API_KEY"],
+    "aliases": ["venice-ai"],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://api.venice.ai/api/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://docs.venice.ai/overview/getting-started",
+      "notes": "Paid from account credit (402 without balance). Reasoning controls are Venice-specific (venice_parameters) and not confirmed here."
+    }
+  },
+  "voyageai": {
+    "kind": "embedding",
+    "key_url": "https://dashboard.voyageai.com/organization/api-keys",
+    "key_env": ["VOYAGE_API_KEY"],
+    "aliases": ["voyage"],
+    "vendor_ids": [],
+    "notes": "Embeddings and rerank only (POST https://api.voyageai.com/v1/embeddings, bearer auth; docs https://docs.voyageai.com/docs/api-key-and-installation). No chat endpoint, so no direct row."
+  },
+  "wafer": {
+    "kind": "chat",
+    "key_url": "https://app.wafer.ai",
+    "aliases": ["wafer-ai"],
+    "vendor_ids": [],
+    "direct": {
+      "base_url": "https://pass.wafer.ai/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://docs.wafer.ai/serverless/chat-completions.md",
+      "notes": "reasoning_effort: none|low|medium|high|xhigh|max, per-model support listed in the model catalog. Also serves Anthropic Messages at /v1/messages (x-api-key accepted). Key variable name is not documented."
+    }
+  },
+  "xai": {
+    "kind": "chat",
+    "key_url": "https://console.x.ai/team/default/api-keys",
+    "key_env": ["XAI_API_KEY"],
+    "aliases": ["x-ai", "grok"],
+    "vendor_ids": ["x-ai"],
+    "direct": {
+      "base_url": "https://api.grok.com/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "open_ai_effort",
+      "docs_url": "https://docs.x.ai/developers/quickstart",
+      "notes": "Current docs give api.grok.com/v1; the older https://api.x.ai/v1 host still answers (401 anonymously). reasoning_effort is accepted only by models that support it; values vary per model."
+    }
+  },
+  "xiaomi": {
+    "kind": "chat",
+    "key_url": "https://platform.xiaomimimo.com/#/console/usage",
+    "key_env": ["MIMO_API_KEY"],
+    "aliases": ["mimo", "xiaomi-mimo"],
+    "vendor_ids": ["xiaomi"],
+    "direct": {
+      "base_url": "https://api.xiaomimimo.com/v1",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "none",
+      "docs_url": "https://mimo.mi.com/docs/en-US/quick-start/summary/first-api-call",
+      "notes": "Pay-as-you-go endpoint; Token Plan subscriptions use a different base URL and key shown on the Token Plan page. Anthropic format is also served at https://api.xiaomimimo.com/anthropic. Keys are created on the console's API Keys page (exact URL not confirmed). Reasoning dialect not confirmed."
+    }
+  },
+  "z-ai": {
+    "kind": "chat",
+    "key_url": "https://z.ai/manage-apikey/apikey-list",
+    "key_env": ["ZAI_API_KEY"],
+    "aliases": ["zai", "zhipu", "glm"],
+    "vendor_ids": ["z-ai"],
+    "direct": {
+      "base_url": "https://api.z.ai/api/paas/v4",
+      "api": "open_ai_chat",
+      "auth": {"type": "bearer"},
+      "models_path": "/models",
+      "dialect": "thinking_object",
+      "docs_url": "https://docs.z.ai/api-reference/llm/chat-completion",
+      "notes": "General pay-as-you-go API. GLM Coding Plan keys use https://api.z.ai/api/coding/paas/v4 (OpenAI) or https://api.z.ai/api/anthropic (Messages), documented at https://docs.z.ai/devpack/quick-start. thinking is {type: enabled|disabled}."
+    }
+  }
+}

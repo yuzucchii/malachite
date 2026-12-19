@@ -64,6 +64,7 @@
 //! ```
 
 pub mod agentic;
+mod agent_settings; pub use agent_settings::{COMPACT_THRESHOLD_RANGE, CompactionSettings};
 mod compat;
 mod daemon;
 mod menu;
@@ -83,6 +84,7 @@ pub use daemon::{DaemonOptions, DaemonSource, find_mlcd};
 pub use menu::{ContextMenu, MenuHandler, Surface, show_menu};
 pub use mock::{MockOptions, MockSeed, MockSource};
 pub use queue::{Delivery, MAX_RECENT_DELIVERIES, QueueJob, QueueJobId, QueueMode, QueueSnapshot};
+pub use providers::ProvidersState;
 pub use prefs::{FAVORITE_MODELS_SETTING, ModelAccount, PREFERRED_PROVIDER_SETTING, UiPrefs};
 pub use source::{BoxFuture, ConnectionState, DataSource, SourceEvent};
 pub use state::{

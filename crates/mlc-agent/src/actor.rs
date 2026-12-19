@@ -201,7 +201,7 @@ pub fn spawn_agent_with(mut info: AgentInfo, backend: Backend, env: Arc<dyn Agen
         pending: AtomicUsize::new(0),
     });
     let kind = match backend {
-        Backend::Chat(b) => Kind::Chat(ChatState::new(b)),
+        Backend::Chat(b) => Kind::Chat(Box::new(ChatState::new(b))),
         Backend::Agent(b) => Kind::External(ExternalState::new(b)),
     };
     let runner = Runner { core: Core { env: env.clone(), shared: shared.clone(), opts }, kind };
@@ -276,7 +276,7 @@ impl UserInput {
 }
 
 pub(crate) enum Kind {
-    Chat(ChatState),
+    Chat(Box<ChatState>),
     External(ExternalState),
 }
 

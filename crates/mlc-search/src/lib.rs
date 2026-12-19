@@ -53,3 +53,15 @@ pub fn http_client() -> reqwest::Client {
         .build()
         .unwrap_or_default()
 }
+
+/// Like [`http_client`] but never follows a redirect. For requests that carry a key in a custom header: reqwest keeps
+/// such headers across origins, so a redirect would hand the key to another host.
+pub fn http_client_no_redirect() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
+        .user_agent(concat!("malachite/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_default()
+}

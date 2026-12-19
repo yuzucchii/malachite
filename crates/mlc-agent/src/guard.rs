@@ -6,10 +6,14 @@
 //! control, spawning agents, finishing a task, rooms, memory) are offered in every preset. The policy engine's
 //! hard locks sit below all of this and never change.
 //!
-//! Phase-0 state: every function is a pass-through, so behaviour is unchanged until GR3 fills them in.
+//! Basic stays out of the way: it keeps counters (and which files were read, which is state rather than policy, so
+//! that a preset change in mid-session does not forget it) but never refuses, rewrites, repairs or nudges.
 
-use mlc_protocol::{AgentStats, EffectiveTuning, ToolDef};
-use serde_json::Value;
+use mlc_protocol::{AgentStats, EffectiveTuning, GuardrailPreset, ToolDef};
+use serde_json::{Map, Value};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 /// Tools every agent keeps whatever its preset (docs/specs/providers.md §7.1).
 pub const CORE_TOOLS: &[&str] = &[
@@ -21,13 +25,54 @@ pub const CORE_TOOLS: &[&str] = &[
     "memory_search", "memory_get", "memory_write",
 ];
 
+const EXPLORE_TOOLS: &[&str] = &["read_file", "list_dir", "grep", "search_symbols", "outline", "repo_map"];
+const EDIT_TOOLS: &[&str] = &["edit_file", "write_file", "delete_file"];
+const RUN_TOOLS: &[&str] = &["bash"];
+const WEB_TOOLS: &[&str] = &["web_search", "web_fetch"];
+
+/// A `write_file` above this is refused for guided presets: small models that rewrite a whole big file lose parts of it.
+const MAX_WRITE_BYTES: usize = 400 * 1024;
+/// Moderate runs at most this many model steps per turn, whatever the configured default.
+const MODERATE_MAX_STEPS: u32 = 32;
+/// The same call this many times in a row is refused (the third time).
+const LOOP_IN_A_ROW: usize = 3;
+/// The same call this many times in one turn is refused and counted as a loop.
+const LOOP_IN_TURN: u32 = 5;
+/// Raw arguments longer than this are not repaired (a repair allocates a copy).
+const MAX_REPAIR_BYTES: usize = 2 * 1024 * 1024;
+/// Bounds of what the state remembers, so a long session cannot grow it without end.
+const MAX_REMEMBERED_PATHS: usize = 4096;
+const MAX_REMEMBERED_CALLS: usize = 1024;
+
+fn guided(eff: &EffectiveTuning) -> bool { eff.preset != GuardrailPreset::Basic }
+
 /// What the guard keeps between calls of one agent (reset per turn where it says so).
 #[derive(Default)]
 pub(crate) struct GuardState {
-    // Owner (GR3) adds what it needs: recent calls for loop detection, files read this session, counters.
     pub tool_calls: u32,
     pub tool_errors: u32,
     pub loops: u32,
+    /// The call `before_call` just looked at, for the matching `after_call` (taken there).
+    pending: Option<Pending>,
+    /// This turn's calls in order (hashes of tool name and arguments), for "the same call three times in a row".
+    history: Vec<u64>,
+    /// This turn: how often each call was made / failed.
+    made: HashMap<u64, u32>,
+    failed: HashMap<u64, u32>,
+    /// This session: files the agent has read or written (normalized paths), and files `write_file` was already
+    /// warned about. Kept across turns because the agent still remembers what it read.
+    known: HashSet<String>,
+    warned: HashSet<String>,
+    /// The agent's working copy, when the chat loop told the guard: lets it see whether a `write_file` target exists.
+    pub workdir: Option<std::path::PathBuf>,
+}
+
+struct Pending {
+    tool: String,
+    sig: u64,
+    path: Option<String>,
+    /// The guard refused it: nothing ran, so the result says nothing about the file or about failures.
+    denied: bool,
 }
 
 impl GuardState {
@@ -36,11 +81,33 @@ impl GuardState {
         self.tool_calls = 0;
         self.tool_errors = 0;
         self.loops = 0;
+        self.pending = None;
+        self.history.clear();
+        self.made.clear();
+        self.failed.clear();
+    }
+
+    fn knows(&self, key: &str) -> bool { self.known.contains(key) || self.known.iter().any(|k| same_file(k, key)) }
+
+    fn learn(&mut self, key: String) {
+        if self.known.len() >= MAX_REMEMBERED_PATHS {
+            self.known.clear();
+        }
+        self.known.insert(key);
+    }
+
+    fn forget(&mut self, key: &str) {
+        self.known.retain(|k| k != key && !same_file(k, key));
+    }
+
+    /// The files this agent changed or saw are different now, so repeating a call may give a different answer.
+    fn state_changed(&mut self) {
+        self.history.clear();
+        self.made.clear();
     }
 }
 
 /// What to do with a tool call.
-#[allow(dead_code)] // GR3 returns `Rewrite` and `Deny`
 pub(crate) enum Verdict {
     Allow,
     /// Run it with these (repaired or tightened) arguments instead.
@@ -50,35 +117,876 @@ pub(crate) enum Verdict {
 }
 
 /// The tools offered this turn: `defs` filtered for the preset (core tools always stay).
-pub(crate) fn tools_for(_eff: &EffectiveTuning, defs: Vec<ToolDef>) -> Vec<ToolDef> { defs }
+///
+/// Only tools the harness knows and the preset does not want are dropped. A name that is not in
+/// [`crate::tools::ALL_TOOLS`] (the Chordinator's tools, anything added later) is never filtered: the subset is
+/// about taking noise away from small models, and silently removing a capability nobody listed here would break
+/// agents in ways that are hard to see.
+pub(crate) fn tools_for(eff: &EffectiveTuning, defs: Vec<ToolDef>) -> Vec<ToolDef> {
+    if !guided(eff) {
+        return defs;
+    }
+    let high = eff.preset == GuardrailPreset::High;
+    defs.into_iter()
+        .filter(|d| {
+            let n = d.name.as_str();
+            CORE_TOOLS.contains(&n)
+                || !crate::tools::ALL_TOOLS.contains(&n)
+                || EXPLORE_TOOLS.contains(&n)
+                || EDIT_TOOLS.contains(&n)
+                || RUN_TOOLS.contains(&n)
+                || WEB_TOOLS.contains(&n)
+                // Agents that build Malachite itself need the UI staging and sub-agents; others do not.
+                || (high && matches!(n, "stage_ui_build" | "delegate"))
+        })
+        .collect()
+}
 
 /// Model steps per turn for this preset (`default` is [`crate::AgentOptions::max_steps`]).
-pub(crate) fn max_steps(_eff: &EffectiveTuning, default: u32) -> u32 { default }
+pub(crate) fn max_steps(eff: &EffectiveTuning, default: u32) -> u32 {
+    match eff.preset {
+        GuardrailPreset::Moderate => default.min(MODERATE_MAX_STEPS),
+        GuardrailPreset::Basic | GuardrailPreset::High => default,
+    }
+}
+
+// ──────────────────────────── argument repair ────────────────────────────
 
 /// Malformed tool arguments (small models write bad JSON): a repaired value, or `None` to report the error.
-pub(crate) fn repair_arguments(_eff: &EffectiveTuning, _tool: &str, _raw: &str) -> Option<Value> { None }
+///
+/// Repairs: markdown fences, text around the object, single quotes, unquoted keys, trailing commas, Python
+/// `True`/`False`/`None`, raw newlines inside strings, and an object that was sent as a JSON string. Anything that
+/// is cut off (an unterminated string, a missing brace) is not repaired: a half-written `write_file` must not be
+/// run as if it were complete.
+pub(crate) fn repair_arguments(eff: &EffectiveTuning, _tool: &str, raw: &str) -> Option<Value> {
+    if !guided(eff) {
+        return None;
+    }
+    repair_text(raw, 0)
+}
+
+fn repair_text(raw: &str, depth: u8) -> Option<Value> {
+    if raw.len() > MAX_REPAIR_BYTES || depth > 3 {
+        return None;
+    }
+    let text = strip_fences(raw);
+    let text = text.trim();
+    if text.starts_with('"') || text.starts_with('\'') {
+        // A JSON string that holds the JSON: unwrap it and go again.
+        let mut p = Parser::new(text, 0);
+        let q = *p.b.first()?;
+        p.i = 1;
+        let inner = p.string(q)?;
+        return repair_text(&inner, depth + 1);
+    }
+    let start = text.find('{')?;
+    match Parser::new(text, start).value(0)? {
+        v @ Value::Object(_) => Some(v),
+        _ => None,
+    }
+}
+
+/// The part inside the first markdown code fence, or the text itself.
+fn strip_fences(raw: &str) -> &str {
+    let Some(open) = raw.find("```") else { return raw };
+    let after = &raw[open + 3..];
+    // Skip the language tag ("json") up to the end of the line, unless the fence is on one line with the JSON.
+    let body = match after.find('\n') {
+        Some(nl) if !after[..nl].contains(['{', '[']) => &after[nl + 1..],
+        _ => after,
+    };
+    match body.find("```") {
+        Some(close) => &body[..close],
+        None => body,
+    }
+}
+
+/// A forgiving JSON reader. Works on bytes: every character it treats specially is ASCII, so a multi-byte
+/// character is only ever copied whole.
+struct Parser<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+const MAX_DEPTH: u8 = 24;
+
+impl<'a> Parser<'a> {
+    fn new(s: &'a str, at: usize) -> Self { Self { b: s.as_bytes(), i: at } }
+
+    fn ws(&mut self) {
+        while matches!(self.b.get(self.i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.i += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> { self.b.get(self.i).copied() }
+
+    fn value(&mut self, depth: u8) -> Option<Value> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        self.ws();
+        match self.peek()? {
+            b'{' => {
+                self.i += 1;
+                self.object(depth)
+            }
+            b'[' => {
+                self.i += 1;
+                self.array(depth)
+            }
+            q @ (b'"' | b'\'') => {
+                self.i += 1;
+                self.string(q).map(Value::String)
+            }
+            b'-' | b'+' | b'.' | b'0'..=b'9' => self.number(),
+            _ => {
+                let word = self.ident()?;
+                match word.to_ascii_lowercase().as_str() {
+                    "true" => Some(Value::Bool(true)),
+                    "false" => Some(Value::Bool(false)),
+                    "null" | "none" => Some(Value::Null),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    fn object(&mut self, depth: u8) -> Option<Value> {
+        let mut map = Map::new();
+        loop {
+            self.ws();
+            match self.peek()? {
+                b'}' => {
+                    self.i += 1;
+                    return Some(Value::Object(map));
+                }
+                q @ (b'"' | b'\'') => {
+                    self.i += 1;
+                    let key = self.string(q)?;
+                    self.entry(&mut map, key, depth)?;
+                }
+                _ => {
+                    let key = self.ident()?;
+                    self.entry(&mut map, key, depth)?;
+                }
+            }
+        }
+    }
+
+    /// `: value` and the comma after it (a trailing comma is fine, a missing one is not).
+    fn entry(&mut self, map: &mut Map<String, Value>, key: String, depth: u8) -> Option<()> {
+        self.ws();
+        if self.peek()? != b':' {
+            return None;
+        }
+        self.i += 1;
+        let v = self.value(depth + 1)?;
+        map.insert(key, v);
+        self.ws();
+        match self.peek()? {
+            b',' => self.i += 1,
+            b'}' => {}
+            _ => return None,
+        }
+        Some(())
+    }
+
+    fn array(&mut self, depth: u8) -> Option<Value> {
+        let mut items = vec![];
+        loop {
+            self.ws();
+            if self.peek()? == b']' {
+                self.i += 1;
+                return Some(Value::Array(items));
+            }
+            items.push(self.value(depth + 1)?);
+            self.ws();
+            match self.peek()? {
+                b',' => self.i += 1,
+                b']' => {}
+                _ => return None,
+            }
+        }
+    }
+
+    /// An unquoted word: a bare key, or `True` / `None`.
+    fn ident(&mut self) -> Option<String> {
+        let start = self.i;
+        while matches!(self.b.get(self.i), Some(c) if c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$' | b'-' | b'.')) {
+            self.i += 1;
+        }
+        if self.i == start {
+            return None;
+        }
+        Some(String::from_utf8_lossy(self.b.get(start..self.i)?).into_owned())
+    }
+
+    fn number(&mut self) -> Option<Value> {
+        let start = self.i;
+        while matches!(self.b.get(self.i), Some(b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E')) {
+            self.i += 1;
+        }
+        let t = std::str::from_utf8(self.b.get(start..self.i)?).ok()?;
+        if let Ok(n) = t.parse::<i64>() {
+            return Some(Value::from(n));
+        }
+        if let Ok(n) = t.parse::<u64>() {
+            return Some(Value::from(n));
+        }
+        serde_json::Number::from_f64(t.parse::<f64>().ok()?).map(Value::Number)
+    }
+
+    /// The text of a string whose opening quote `q` was just consumed. A quote closes it only when what follows is
+    /// structure (`,` `}` `]` `:` or the end), so `"say "hi" now"` and `'don't'` come out as written.
+    fn string(&mut self, q: u8) -> Option<String> {
+        let mut out: Vec<u8> = vec![];
+        loop {
+            let c = self.peek()?;
+            if c == b'\\' {
+                let e = *self.b.get(self.i + 1)?;
+                self.i += 2;
+                match e {
+                    b'n' => out.push(b'\n'),
+                    b't' => out.push(b'\t'),
+                    b'r' => out.push(b'\r'),
+                    b'b' => out.push(8),
+                    b'f' => out.push(12),
+                    b'\\' | b'/' | b'"' | b'\'' => out.push(e),
+                    b'u' => {
+                        let ch = self.unicode();
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                    // Not an escape JSON knows (a regex `\d`, a Windows path): keep what was written.
+                    _ => {
+                        out.push(b'\\');
+                        self.i -= 1;
+                    }
+                }
+                continue;
+            }
+            self.i += 1;
+            if c == q && self.closes_here() {
+                return Some(String::from_utf8_lossy(&out).into_owned());
+            }
+            out.push(c);
+        }
+    }
+
+    fn closes_here(&self) -> bool {
+        let mut j = self.i;
+        while matches!(self.b.get(j), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            j += 1;
+        }
+        matches!(self.b.get(j), None | Some(b',' | b'}' | b']' | b':'))
+    }
+
+    /// After `\u`: four hex digits, and a following low surrogate when the first is a high one.
+    fn unicode(&mut self) -> char {
+        let mut unit = self.hex4().unwrap_or(0xFFFD);
+        if (0xD800..0xDC00).contains(&unit) && self.b.get(self.i..self.i + 2) == Some(b"\\u") {
+            let save = self.i;
+            self.i += 2;
+            match self.hex4() {
+                Some(low) if (0xDC00..0xE000).contains(&low) => {
+                    unit = 0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
+                }
+                _ => self.i = save,
+            }
+        }
+        char::from_u32(unit).unwrap_or('\u{FFFD}')
+    }
+
+    fn hex4(&mut self) -> Option<u32> {
+        let digits = self.b.get(self.i..self.i + 4)?;
+        let n = u32::from_str_radix(std::str::from_utf8(digits).ok()?, 16).ok()?;
+        self.i += 4;
+        Some(n)
+    }
+}
 
 /// The text of the result for arguments that could not be parsed or repaired.
-pub(crate) fn invalid_arguments_message(_eff: &EffectiveTuning, _tool: &str, error: &str) -> String { format!("invalid JSON arguments: {error}") }
+pub(crate) fn invalid_arguments_message(eff: &EffectiveTuning, tool: &str, error: &str) -> String {
+    if !guided(eff) {
+        return format!("invalid JSON arguments: {error}");
+    }
+    let error: String = error.chars().take(160).collect();
+    let mut msg = format!("The arguments of `{tool}` are not valid JSON ({error}).");
+    match arguments_shape(tool) {
+        Some(shape) => msg.push_str(&format!(" Send exactly one JSON object, double-quoted keys and strings, nothing around it: {shape}")),
+        None => msg.push_str(" Send exactly one JSON object, double-quoted keys and strings, nothing around it."),
+    }
+    msg
+}
+
+/// `{"path": <string>, "offset"?: <integer>}` for a tool, from its schema (`?` marks optional arguments).
+fn arguments_shape(tool: &str) -> Option<String> {
+    let defs = crate::tools::tool_defs(false);
+    let def = defs.iter().find(|d| d.name == tool)?;
+    let props = def.input_schema.get("properties")?.as_object()?;
+    let required: Vec<&str> = def.input_schema.get("required").and_then(Value::as_array).map(|r| r.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    if props.is_empty() {
+        return Some("{}".into());
+    }
+    let fields: Vec<String> = props
+        .iter()
+        .take(10)
+        .map(|(k, v)| {
+            let ty = v.get("type").and_then(Value::as_str).unwrap_or("value");
+            format!("\"{k}\"{}: <{ty}>", if required.contains(&k.as_str()) { "" } else { "?" })
+        })
+        .collect();
+    Some(format!("{{{}}}", fields.join(", ")))
+}
+
+// ───────────────────────────── before / after ────────────────────────────
+
+/// A workspace path as comparable text: `.` and `..` resolved lexically. `Err` when a relative path climbs out of
+/// the workspace. Absolute paths cannot be judged here (the guard does not know the workspace); the sandbox does.
+fn normalize(path: &str) -> Result<String, ()> {
+    let p = path.trim();
+    let abs = p.starts_with('/');
+    let mut parts: Vec<&str> = vec![];
+    for c in p.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() && !abs {
+                    return Err(());
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    Ok(format!("{}{}", if abs { "/" } else { "" }, parts.join("/")))
+}
+
+/// One path absolute and ending in the other, relative one: the same file seen from inside and outside the workspace.
+fn same_file(a: &str, b: &str) -> bool {
+    let (abs, rel) = match (a.starts_with('/'), b.starts_with('/')) {
+        (true, false) => (a, b),
+        (false, true) => (b, a),
+        _ => return false,
+    };
+    !rel.is_empty() && abs.len() > rel.len() && abs.ends_with(rel) && abs.as_bytes().get(abs.len() - rel.len() - 1) == Some(&b'/')
+}
+
+fn signature(tool: &str, input: &Value) -> u64 {
+    let mut h = DefaultHasher::new();
+    tool.hash(&mut h);
+    input.to_string().hash(&mut h);
+    h.finish()
+}
+
+fn path_arg(input: &Value) -> Option<&str> { input.get("path").and_then(Value::as_str) }
 
 /// Before a call runs.
-pub(crate) fn before_call(st: &mut GuardState, _eff: &EffectiveTuning, _tool: &str, _input: &Value) -> Verdict {
-    st.tool_calls += 1;
+pub(crate) fn before_call(st: &mut GuardState, eff: &EffectiveTuning, tool: &str, input: &Value) -> Verdict {
+    st.tool_calls = st.tool_calls.saturating_add(1);
+    if !guided(eff) {
+        st.pending = Some(Pending { tool: tool.to_string(), sig: 0, path: path_arg(input).and_then(|p| normalize(p).ok()), denied: false });
+        return Verdict::Allow;
+    }
+
+    // An object sent as a JSON string parses fine and would then fail with "missing argument": unwrap it.
+    if let Value::String(s) = input
+        && let Some(fixed @ Value::Object(_)) = repair_text(s, 0)
+    {
+        let verdict = before_call_checked(st, tool, &fixed);
+        return match verdict {
+            Verdict::Allow => Verdict::Rewrite(fixed),
+            other => other,
+        };
+    }
+    before_call_checked(st, tool, input)
+}
+
+fn before_call_checked(st: &mut GuardState, tool: &str, input: &Value) -> Verdict {
+    let sig = signature(tool, input);
+    let path = path_arg(input).and_then(|p| normalize(p).ok());
+    st.pending = Some(Pending { tool: tool.to_string(), sig, path: path.clone(), denied: true });
+
+    let deny = |text: String| Verdict::Deny(text);
+
+    // The same call again: three in a row, or five in the turn.
+    let run = st.history.iter().rev().take_while(|h| **h == sig).count();
+    if st.history.len() >= MAX_REMEMBERED_CALLS {
+        st.history.clear();
+    }
+    st.history.push(sig);
+    let total = {
+        let n = st.made.entry(sig).or_insert(0);
+        *n = n.saturating_add(1);
+        *n
+    };
+    if total >= LOOP_IN_TURN {
+        if total == LOOP_IN_TURN {
+            st.loops = st.loops.saturating_add(1);
+        }
+        return deny(format!("You have made this exact `{tool}` call {total} times this turn. Stop repeating it: change approach, or finish with what you have and say what is blocking you."));
+    }
+    if run + 1 >= LOOP_IN_A_ROW {
+        return deny("You already did this and got the same result. Change approach: different arguments, a different tool, or read what you need from a different place.".to_string());
+    }
+
+    match tool {
+        "read_file" | "list_dir" | "edit_file" | "write_file" | "delete_file" => {
+            if let Some(p) = path_arg(input)
+                && normalize(p).is_err()
+            {
+                return deny(format!("`{p}` is outside your workspace. Use a path inside it (relative to the workspace root)."));
+            }
+        }
+        _ => {}
+    }
+
+    if tool == "write_file"
+        && let Some(content) = input.get("content").and_then(Value::as_str)
+        && content.len() > MAX_WRITE_BYTES
+    {
+        return deny(format!(
+            "This write_file is {} KiB; the limit is {} KiB. Write the file in pieces: create it with the first part, then add the rest with edit_file, or split it into several files.",
+            content.len() / 1024,
+            MAX_WRITE_BYTES / 1024
+        ));
+    }
+
+    if tool == "edit_file"
+        && let Some(key) = &path
+        && !st.knows(key)
+    {
+        let shown = path_arg(input).unwrap_or(key);
+        return deny(format!("You have not read `{shown}` in this session. Call read_file on it first, then retry edit_file with old_string copied exactly from the result."));
+    }
+
+    // `write_file` over a file that exists loses what was there. With the workspace known, a path that is not on
+    // disk is a new file and goes through at once. Otherwise (or when something is there) a first write to a path
+    // nobody has seen is refused once; the same call again is taken as "it is a new file".
+    if tool == "write_file"
+        && let Some(key) = &path
+        && !st.knows(key)
+        && !st.workdir.as_ref().is_some_and(|w| std::fs::symlink_metadata(w.join(key)).is_err())
+        && st.warned.insert(key.clone())
+    {
+        let shown = path_arg(input).unwrap_or(key);
+        return deny(format!("`{shown}` has not been read in this session. If the file already exists, read_file it first so you do not overwrite what is there (use edit_file for changes). If it is a new file, send the same write_file call again."));
+    }
+
+    if let Some(p) = &mut st.pending {
+        p.denied = false;
+    }
     Verdict::Allow
 }
 
 /// After a call ran. `Some(text)` is appended to the result as a nudge ("you have read this file three times").
-pub(crate) fn after_call(st: &mut GuardState, _eff: &EffectiveTuning, _tool: &str, is_error: bool, _output: &str) -> Option<String> {
+pub(crate) fn after_call(st: &mut GuardState, eff: &EffectiveTuning, tool: &str, is_error: bool, output: &str) -> Option<String> {
     if is_error {
-        st.tool_errors += 1;
+        st.tool_errors = st.tool_errors.saturating_add(1);
     }
-    None
+    let pending = match st.pending.take() {
+        Some(p) if p.tool == tool => p,
+        // `before_call` did not run: the arguments could not be parsed. It still was a call.
+        _ => {
+            st.tool_calls = st.tool_calls.saturating_add(1);
+            return None;
+        }
+    };
+    if pending.denied {
+        return None;
+    }
+
+    if !is_error {
+        match (tool, &pending.path) {
+            ("read_file" | "edit_file" | "write_file", Some(p)) => st.learn(p.clone()),
+            ("delete_file", Some(p)) => {
+                st.forget(p);
+                st.warned.insert(p.clone());
+            }
+            _ => {}
+        }
+        if EDIT_TOOLS.contains(&tool) {
+            st.state_changed();
+        }
+    }
+    if !guided(eff) {
+        return None;
+    }
+
+    let mut hints: Vec<&str> = vec![];
+    if is_error {
+        if tool == "edit_file" && output.contains("was not found") {
+            // Force a fresh read: what the agent remembers of the file is wrong.
+            if let Some(p) = &pending.path {
+                st.forget(p);
+            }
+            hints.push("Read the file again and copy old_string exactly, without the line-number prefixes.");
+        }
+        let n = st.failed.entry(pending.sig).or_insert(0);
+        *n = n.saturating_add(1);
+        if *n >= 2 {
+            hints.push("This exact call has now failed twice; change the arguments or the approach instead of retrying it.");
+        }
+    }
+    if hints.is_empty() { None } else { Some(hints.join(" ")) }
 }
 
-/// Cut a tool result to what the preset allows into the transcript.
-pub(crate) fn clip_result(_eff: &EffectiveTuning, output: String) -> String { output }
+/// Cut a tool result to what the preset allows into the transcript: the head and the tail stay (a build error is at
+/// the end, a header at the start), the middle goes.
+pub(crate) fn clip_result(eff: &EffectiveTuning, output: String) -> String {
+    if !guided(eff) {
+        return output;
+    }
+    let limit = (eff.compaction.tool_result_chars as usize).max(200);
+    if output.len() <= limit {
+        return output;
+    }
+    let total = output.chars().count();
+    if total <= limit {
+        return output;
+    }
+    let head_chars = limit * 3 / 5;
+    let tail_chars = limit - head_chars;
+    let head_end = output.char_indices().nth(head_chars).map_or(output.len(), |(i, _)| i);
+    let tail_start = output.char_indices().nth(total.saturating_sub(tail_chars)).map_or(output.len(), |(i, _)| i);
+    let omitted = tail_start.saturating_sub(head_end);
+    format!("{}\n\n… [{omitted} bytes omitted] …\n\n{}", &output[..head_end], &output[tail_start..])
+}
 
 /// The turn's numbers for `AgentStats` (the compaction part is added by the caller).
 pub(crate) fn take_stats(st: &mut GuardState, failed: bool) -> AgentStats {
     AgentStats { turns: 1, failed_turns: u32::from(failed), tool_calls: st.tool_calls, tool_errors: st.tool_errors, loops: st.loops, ..Default::default() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mlc_protocol::CompactionPolicy;
+    use serde_json::json;
+
+    fn eff(preset: GuardrailPreset) -> EffectiveTuning {
+        EffectiveTuning { preset, compaction: CompactionPolicy::for_preset(preset), ..EffectiveTuning::default() }
+    }
+
+    fn names(defs: &[ToolDef]) -> Vec<&str> { defs.iter().map(|d| d.name.as_str()).collect() }
+
+    /// Run one call through the guard the way the chat loop does; `ran` is the tool's result when it was allowed.
+    fn call(st: &mut GuardState, e: &EffectiveTuning, tool: &str, input: Value, result: (&str, bool)) -> (Option<String>, Option<String>) {
+        match before_call(st, e, tool, &input) {
+            Verdict::Deny(m) => {
+                let nudge = after_call(st, e, tool, true, &m);
+                (Some(m), nudge)
+            }
+            _ => (None, after_call(st, e, tool, result.1, result.0)),
+        }
+    }
+
+    #[test]
+    fn core_tools_survive_every_preset() {
+        let mut defs = crate::tools::tool_defs(false);
+        defs.push(ToolDef { name: "chordinator_thing".into(), description: String::new(), input_schema: json!({}) });
+        for preset in GuardrailPreset::ALL {
+            let kept = tools_for(&eff(preset), defs.clone());
+            for core in CORE_TOOLS {
+                assert!(names(&kept).contains(core), "{preset:?} lost core tool {core}");
+            }
+            assert!(names(&kept).contains(&"chordinator_thing"), "{preset:?} dropped a tool the guard does not know");
+            for t in ["read_file", "edit_file", "bash", "web_search"] {
+                assert!(names(&kept).contains(&t), "{preset:?} lost {t}");
+            }
+        }
+        let basic = tools_for(&eff(GuardrailPreset::Basic), defs.clone());
+        assert_eq!(basic.len(), defs.len());
+        let moderate = tools_for(&eff(GuardrailPreset::Moderate), defs.clone());
+        assert!(!names(&moderate).contains(&"delegate") && !names(&moderate).contains(&"stage_ui_build"));
+        let high = tools_for(&eff(GuardrailPreset::High), defs);
+        assert!(names(&high).contains(&"stage_ui_build"));
+    }
+
+    #[test]
+    fn step_budget() {
+        assert_eq!(max_steps(&eff(GuardrailPreset::Basic), 60), 60);
+        assert_eq!(max_steps(&eff(GuardrailPreset::Moderate), 60), 32);
+        assert_eq!(max_steps(&eff(GuardrailPreset::Moderate), 10), 10);
+        assert_eq!(max_steps(&eff(GuardrailPreset::High), 60), 60);
+    }
+
+    #[test]
+    fn repairs_what_small_models_write() {
+        let m = eff(GuardrailPreset::Moderate);
+        let table: &[(&str, Value)] = &[
+            ("{'path': 'src/a.rs', 'limit': 5}", json!({"path": "src/a.rs", "limit": 5})),
+            (r#"{"path": "a.rs", "limit": 5,}"#, json!({"path": "a.rs", "limit": 5})),
+            (r#"{"items": [1, 2,], }"#, json!({"items": [1, 2]})),
+            ("{path: \"a.rs\", offset: 3}", json!({"path": "a.rs", "offset": 3})),
+            (r#"{"replace_all": True, "x": None, "y": False}"#, json!({"replace_all": true, "x": null, "y": false})),
+            ("```json\n{\"path\": \"a.rs\"}\n```", json!({"path": "a.rs"})),
+            ("```{\"path\": \"a.rs\"}```", json!({"path": "a.rs"})),
+            ("Sure, here is the call: {\"path\": \"a.rs\"} Let me know!", json!({"path": "a.rs"})),
+            (r#""{\"path\": \"a.rs\"}""#, json!({"path": "a.rs"})),
+            ("{\"content\": \"line one\nline two\", \"path\": \"x\"}", json!({"content": "line one\nline two", "path": "x"})),
+            (r#"{"content": "say "hi" now", "path": "x"}"#, json!({"content": "say \"hi\" now", "path": "x"})),
+            (r#"{'old_string': 'don't', 'new_string': 'do not'}"#, json!({"old_string": "don't", "new_string": "do not"})),
+            (r#"{"pattern": "\d+\.rs", "path": "C:\dir"}"#, json!({"pattern": "\\d+\\.rs", "path": "C:\\dir"})),
+            (r#"{"s": "caf\u00e9 \ud83d\ude00 é"}"#, json!({"s": "café 😀 é"})),
+            ("{'a': {'b': [1, -2.5, 1e3]}, }", json!({"a": {"b": [1, -2.5, 1000.0]}})),
+        ];
+        for (raw, want) in table {
+            assert_eq!(repair_arguments(&m, "x", raw).as_ref(), Some(want), "raw: {raw}");
+        }
+        assert!(repair_arguments(&eff(GuardrailPreset::High), "x", "{'a': 1}").is_some());
+    }
+
+    #[test]
+    fn hopeless_arguments_are_not_repaired() {
+        let m = eff(GuardrailPreset::Moderate);
+        for raw in [
+            "I will read the file now",
+            "",
+            "{",
+            r#"{"path": "a.rs""#,
+            // cut off in the middle of a string: running half a file would be worse than an error
+            r#"{"path": "a.rs", "content": "fn main() {"#,
+            r#"{"path" "a.rs"}"#,
+            r#"{"path": some_variable}"#,
+            r#"{"a": 1 "b": 2}"#,
+            "[1, 2, 3]",
+            "{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{{",
+        ] {
+            assert_eq!(repair_arguments(&m, "x", raw), None, "raw: {raw:?}");
+        }
+        let deep = format!("{}1{}", "[".repeat(5000), "]".repeat(5000));
+        assert_eq!(repair_arguments(&m, "x", &format!("{{'a': {deep}}}")), None);
+        assert_eq!(repair_arguments(&m, "x", &"{".repeat(3 * 1024 * 1024)), None);
+    }
+
+    #[test]
+    fn basic_gets_the_plain_error() {
+        let b = eff(GuardrailPreset::Basic);
+        assert_eq!(repair_arguments(&b, "read_file", "{'path': 'a'}"), None);
+        assert_eq!(invalid_arguments_message(&b, "read_file", "expected value at line 1"), "invalid JSON arguments: expected value at line 1");
+    }
+
+    #[test]
+    fn invalid_arguments_show_the_expected_shape() {
+        let m = invalid_arguments_message(&eff(GuardrailPreset::Moderate), "edit_file", "trailing characters");
+        assert!(m.contains("trailing characters"), "{m}");
+        assert!(m.contains(r#""path": <string>"#) && m.contains(r#""old_string": <string>"#), "{m}");
+        assert!(m.contains(r#""replace_all"?: <boolean>"#), "optional arguments are marked: {m}");
+        let unknown = invalid_arguments_message(&eff(GuardrailPreset::Moderate), "no_such_tool", "x");
+        assert!(unknown.contains("no_such_tool") && !unknown.contains('<'));
+    }
+
+    #[test]
+    fn object_sent_as_a_json_string_is_unwrapped() {
+        let m = eff(GuardrailPreset::Moderate);
+        let mut st = GuardState::default();
+        let v = before_call(&mut st, &m, "list_dir", &Value::String(r#"{"path": "src"}"#.into()));
+        assert!(matches!(v, Verdict::Rewrite(ref r) if *r == json!({"path": "src"})));
+        // plain strings that hold no object are left for the tool to complain about
+        assert!(matches!(before_call(&mut st, &m, "list_dir", &Value::String("src".into())), Verdict::Allow));
+    }
+
+    #[test]
+    fn edit_needs_a_read_first() {
+        let m = eff(GuardrailPreset::Moderate);
+        let mut st = GuardState::default();
+        let edit = json!({"path": "src/a.rs", "old_string": "a", "new_string": "b"});
+        let (denied, _) = call(&mut st, &m, "edit_file", edit.clone(), ("", false));
+        assert!(denied.expect("unread file").contains("read_file"));
+        // a read that failed (no such file) does not count
+        call(&mut st, &m, "read_file", json!({"path": "src/a.rs"}), ("No such file", true));
+        assert!(call(&mut st, &m, "edit_file", edit.clone(), ("", false)).0.is_some());
+        call(&mut st, &m, "read_file", json!({"path": "./src/../src/a.rs"}), ("1\tfn a() {}", false));
+        assert_eq!(call(&mut st, &m, "edit_file", edit.clone(), ("Edited", false)).0, None);
+        // the same file by an absolute path of the workspace
+        assert_eq!(call(&mut st, &m, "edit_file", json!({"path": "/work/ws/src/a.rs", "old_string": "x", "new_string": "y"}), ("Edited", false)).0, None);
+        // but not a different file with the same tail
+        let (d, _) = call(&mut st, &m, "edit_file", json!({"path": "/work/ws/lib/a.rs", "old_string": "x", "new_string": "y"}), ("", false));
+        assert!(d.is_some());
+        let (d, _) = call(&mut st, &m, "edit_file", json!({"path": "src/aa.rs", "old_string": "x", "new_string": "y"}), ("", false));
+        assert!(d.is_some());
+        // a new turn keeps what was read
+        st.begin_turn();
+        assert_eq!(call(&mut st, &m, "edit_file", json!({"path": "src/a.rs", "old_string": "q", "new_string": "r"}), ("Edited", false)).0, None);
+    }
+
+    #[test]
+    fn failed_match_forces_a_new_read() {
+        let m = eff(GuardrailPreset::High);
+        let mut st = GuardState::default();
+        call(&mut st, &m, "read_file", json!({"path": "a.rs"}), ("1\tx", false));
+        let edit = json!({"path": "a.rs", "old_string": "zzz", "new_string": "b"});
+        let (denied, nudge) = call(&mut st, &m, "edit_file", edit.clone(), ("old_string was not found in the file. Re-read ...", true));
+        assert_eq!(denied, None);
+        assert!(nudge.expect("nudge").contains("Read the file again and copy old_string exactly"));
+        assert!(call(&mut st, &m, "edit_file", json!({"path": "a.rs", "old_string": "yyy", "new_string": "b"}), ("", false)).0.is_some(), "read again first");
+    }
+
+    #[test]
+    fn a_write_to_a_path_that_is_not_on_disk_is_a_new_file() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("old.rs"), "fn old() {}").unwrap();
+        let m = eff(GuardrailPreset::Moderate);
+        let mut st = GuardState { workdir: Some(dir.path().to_path_buf()), ..Default::default() };
+        // not on disk: no warning, no second try
+        assert_eq!(call(&mut st, &m, "write_file", json!({"path": "src/new.rs", "content": "x"}), ("Created", false)).0, None);
+        // on disk and never read: still refused once
+        let over = json!({"path": "old.rs", "content": "y"});
+        assert!(call(&mut st, &m, "write_file", over.clone(), ("", false)).0.expect("exists").contains("send the same write_file call again"));
+        assert_eq!(call(&mut st, &m, "write_file", over, ("Overwrote", false)).0, None);
+    }
+
+    #[test]
+    fn write_file_rules() {
+        let m = eff(GuardrailPreset::Moderate);
+        let mut st = GuardState::default();
+        let w = json!({"path": "new.rs", "content": "fn main() {}"});
+        // unseen path: refused once, then taken as a new file
+        assert!(call(&mut st, &m, "write_file", w.clone(), ("", false)).0.expect("first write").contains("send the same write_file call again"));
+        assert_eq!(call(&mut st, &m, "write_file", w.clone(), ("Created new.rs", false)).0, None);
+        // it is now known: editing it is fine
+        assert_eq!(call(&mut st, &m, "edit_file", json!({"path": "new.rs", "old_string": "a", "new_string": "b"}), ("Edited", false)).0, None);
+        // a file that was read is overwritten at once
+        call(&mut st, &m, "read_file", json!({"path": "old.rs"}), ("1\tx", false));
+        assert_eq!(call(&mut st, &m, "write_file", json!({"path": "old.rs", "content": "y"}), ("Overwrote", false)).0, None);
+        // too large, even when the file is known
+        let big = json!({"path": "old.rs", "content": "x".repeat(MAX_WRITE_BYTES + 1)});
+        assert!(call(&mut st, &m, "write_file", big, ("", false)).0.expect("too big").contains("400 KiB"));
+        let fits = json!({"path": "old.rs", "content": "x".repeat(MAX_WRITE_BYTES)});
+        assert_eq!(call(&mut st, &m, "write_file", fits, ("Overwrote", false)).0, None);
+        // delete, then write again: the agent knows it is gone
+        call(&mut st, &m, "delete_file", json!({"path": "old.rs"}), ("Deleted", false));
+        assert_eq!(call(&mut st, &m, "write_file", json!({"path": "old.rs", "content": "z"}), ("Created", false)).0, None);
+    }
+
+    #[test]
+    fn paths_outside_the_workspace_are_refused_with_a_message() {
+        let m = eff(GuardrailPreset::Moderate);
+        let mut st = GuardState::default();
+        for tool in ["read_file", "write_file", "edit_file", "delete_file", "list_dir"] {
+            let (d, _) = call(&mut st, &m, tool, json!({"path": "../../etc/passwd", "content": "", "old_string": "a", "new_string": "b"}), ("", false));
+            assert!(d.expect(tool).contains("outside your workspace"), "{tool}");
+        }
+        let (d, _) = call(&mut st, &m, "read_file", json!({"path": "a/../../x"}), ("", false));
+        assert!(d.is_some());
+        assert_eq!(call(&mut st, &m, "read_file", json!({"path": "a/../b"}), ("1\tx", false)).0, None);
+        assert_eq!(call(&mut st, &m, "list_dir", json!({}), ("a/", false)).0, None);
+    }
+
+    #[test]
+    fn loops_three_in_a_row_and_five_in_a_turn() {
+        let m = eff(GuardrailPreset::Moderate);
+        let mut st = GuardState::default();
+        let ls = json!({"command": "ls"});
+        assert_eq!(call(&mut st, &m, "bash", ls.clone(), ("a", false)).0, None);
+        assert_eq!(call(&mut st, &m, "bash", ls.clone(), ("a", false)).0, None);
+        let third = call(&mut st, &m, "bash", ls.clone(), ("a", false)).0.expect("third in a row");
+        assert!(third.contains("already did this"), "{third}");
+        assert_eq!(st.loops, 0, "three in a row is refused but is not yet a counted loop");
+        // another call in between resets the run, but the total keeps counting
+        assert_eq!(call(&mut st, &m, "bash", json!({"command": "pwd"}), ("/", false)).0, None);
+        let fourth = call(&mut st, &m, "bash", ls.clone(), ("a", false));
+        assert_eq!(fourth.0, None, "the denied call counted toward the total, so this is the fourth");
+        assert_eq!(call(&mut st, &m, "bash", json!({"command": "pwd"}), ("/", false)).0, None);
+        let fifth = call(&mut st, &m, "bash", ls.clone(), ("a", false)).0.expect("fifth in the turn");
+        assert!(fifth.contains("5 times"), "{fifth}");
+        assert_eq!(st.loops, 1);
+        call(&mut st, &m, "bash", json!({"command": "pwd"}), ("/", false));
+        assert!(call(&mut st, &m, "bash", ls, ("a", false)).0.is_some());
+        assert_eq!(st.loops, 1, "one loop is counted once");
+        // the next turn starts clean
+        st.begin_turn();
+        assert_eq!(call(&mut st, &m, "bash", json!({"command": "ls"}), ("a", false)).0, None);
+    }
+
+    #[test]
+    fn a_successful_edit_makes_repeating_a_check_legitimate() {
+        let m = eff(GuardrailPreset::Moderate);
+        let mut st = GuardState::default();
+        call(&mut st, &m, "read_file", json!({"path": "a.rs"}), ("1\tx", false));
+        let test = json!({"command": "cargo test"});
+        for _ in 0..6 {
+            assert_eq!(call(&mut st, &m, "bash", test.clone(), ("FAILED", true)).0, None);
+            assert_eq!(call(&mut st, &m, "edit_file", json!({"path": "a.rs", "old_string": "a", "new_string": "b"}), ("Edited", false)).0, None);
+        }
+        assert_eq!(st.loops, 0);
+    }
+
+    #[test]
+    fn repeated_failure_gets_a_hint() {
+        let m = eff(GuardrailPreset::Moderate);
+        let mut st = GuardState::default();
+        let c = json!({"command": "cargo build"});
+        assert_eq!(call(&mut st, &m, "bash", c.clone(), ("error", true)).1, None);
+        call(&mut st, &m, "bash", json!({"command": "pwd"}), ("/", false));
+        let hint = call(&mut st, &m, "bash", c, ("error", true)).1.expect("second identical failure");
+        assert!(hint.contains("failed twice"));
+        // a refusal by the guard says nothing about the tool and gets no extra hint
+        let (d, n) = call(&mut st, &m, "edit_file", json!({"path": "u.rs", "old_string": "a", "new_string": "b"}), ("", false));
+        assert!(d.is_some() && n.is_none());
+    }
+
+    #[test]
+    fn basic_never_interferes() {
+        let b = eff(GuardrailPreset::Basic);
+        let mut st = GuardState::default();
+        let ls = json!({"command": "ls"});
+        for _ in 0..8 {
+            assert!(matches!(before_call(&mut st, &b, "bash", &ls), Verdict::Allow));
+            assert_eq!(after_call(&mut st, &b, "bash", true, "boom"), None);
+        }
+        for input in [
+            json!({"path": "unread.rs", "old_string": "a", "new_string": "b"}),
+            json!({"path": "../../x", "old_string": "a", "new_string": "b"}),
+        ] {
+            assert!(matches!(before_call(&mut st, &b, "edit_file", &input), Verdict::Allow));
+            assert_eq!(after_call(&mut st, &b, "edit_file", true, "old_string was not found in the file"), None);
+        }
+        let huge = json!({"path": "x", "content": "x".repeat(MAX_WRITE_BYTES * 2)});
+        assert!(matches!(before_call(&mut st, &b, "write_file", &huge), Verdict::Allow));
+        assert!(matches!(before_call(&mut st, &b, "list_dir", &Value::String(r#"{"path": "."}"#.into())), Verdict::Allow));
+        assert_eq!(st.loops, 0);
+        let long = "x".repeat(100_000);
+        assert_eq!(clip_result(&b, long.clone()), long);
+    }
+
+    #[test]
+    fn clip_keeps_head_and_tail() {
+        let mut m = eff(GuardrailPreset::Moderate);
+        m.compaction.tool_result_chars = 1000;
+        let text = format!("HEAD{}TAIL", "m".repeat(5000));
+        let out = clip_result(&m, text.clone());
+        assert!(out.starts_with("HEAD") && out.ends_with("TAIL"), "{out}");
+        assert!(out.contains("bytes omitted"));
+        assert!(out.len() < 1100);
+        let short = "short".to_string();
+        assert_eq!(clip_result(&m, short.clone()), short);
+        // multi-byte text is cut on character boundaries, and counted in characters
+        let wide = "é".repeat(900);
+        assert_eq!(clip_result(&m, wide.clone()), wide, "900 chars fit in 1000");
+        let wide = "日本語".repeat(1000);
+        let out = clip_result(&m, wide);
+        assert!(out.contains("bytes omitted") && out.starts_with('日'));
+        // High has its own limit
+        let mut h = eff(GuardrailPreset::High);
+        h.compaction.tool_result_chars = 20_000;
+        let t = "x".repeat(15_000);
+        assert_eq!(clip_result(&h, t.clone()), t);
+    }
+
+    #[test]
+    fn counters_feed_the_stats() {
+        let m = eff(GuardrailPreset::Moderate);
+        let mut st = GuardState::default();
+        call(&mut st, &m, "read_file", json!({"path": "a"}), ("1\tx", false));
+        call(&mut st, &m, "bash", json!({"command": "false"}), ("exit 1", true));
+        // unparsable arguments: `before_call` is skipped by the chat loop but it was a failed call
+        assert_eq!(after_call(&mut st, &m, "bash", true, "invalid JSON arguments"), None);
+        let s = take_stats(&mut st, true);
+        assert_eq!((s.turns, s.failed_turns, s.tool_calls, s.tool_errors, s.loops), (1, 1, 3, 2, 0));
+        st.begin_turn();
+        let s = take_stats(&mut st, false);
+        assert_eq!((s.failed_turns, s.tool_calls, s.tool_errors), (0, 0, 0));
+    }
 }

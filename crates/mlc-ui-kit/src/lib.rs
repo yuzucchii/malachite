@@ -35,6 +35,7 @@ pub mod modal;
 pub mod panel;
 pub mod provider_mark;
 mod scrollbar;
+pub mod slider; pub use slider::Slider;
 pub mod tabs;
 pub mod tooltip;
 

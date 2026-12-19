@@ -125,6 +125,11 @@ impl Daemon {
             None => Arc::new(FileTokenStore::new(cfg.auth_dir())),
         };
         let auth = AuthManager::new(vec![ProviderAuthConfig::openai(), ProviderAuthConfig::xai()], token_store);
+        // A daemon with a data directory of its own (tests, a sandbox) must not pick up the keys exported in the real
+        // user's shell files. `MLC_SHELL_HOME` still turns it on on purpose.
+        if std::env::var_os("MLC_SHELL_HOME").is_none_or(|h| h.is_empty()) && cfg.data_dir != mlc_protocol::paths::data_dir() {
+            auth.set_shell_home(None);
+        }
         let backends = backends::build_backends(&cfg, &auth, &backends::load_custom(&store));
 
         let socket = cfg.socket.clone();

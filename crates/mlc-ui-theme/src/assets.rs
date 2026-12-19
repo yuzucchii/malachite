@@ -76,11 +76,16 @@ pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        if let Some(stem) = path.strip_prefix("providers/").and_then(|p| p.strip_suffix(".svg")) {
+            return Ok(crate::provider_logos::LOGOS.iter().find(|(s, _)| *s == stem).map(|(_, bytes)| Cow::Borrowed(*bytes)));
+        }
         Ok(FILES.iter().find(|(name, _)| *name == path).map(|(_, bytes)| Cow::Borrowed(*bytes)))
     }
 
     fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
-        Ok(FILES.iter().filter(|(name, _)| name.starts_with(path)).map(|(name, _)| SharedString::from(*name)).collect())
+        let logos = crate::provider_logos::LOGOS.iter().map(|(stem, _)| format!("providers/{stem}.svg"));
+        let brand = FILES.iter().map(|(name, _)| (*name).to_string());
+        Ok(brand.chain(logos).filter(|name| name.starts_with(path)).map(SharedString::from).collect())
     }
 }
 
@@ -95,11 +100,12 @@ mod tests {
         assert!(mark.starts_with(b"<svg"));
         assert!(Assets.load("nope.svg").unwrap().is_none());
         let all = Assets.list("").unwrap();
-        assert_eq!(all.len(), FILES.len());
+        assert_eq!(all.len(), FILES.len() + crate::provider_logos::LOGOS.len());
         for path in &all {
             let bytes = Assets.load(path).unwrap().unwrap_or_else(|| panic!("{path} listed but not served"));
             assert!(!bytes.is_empty(), "{path}");
         }
+        assert!(Assets.load("providers/zai.svg").unwrap().is_some());
         let brand = Assets.list("brand/").unwrap();
         assert!(!brand.iter().any(|p| p == "mark.svg") && brand.iter().any(|p| p == "brand/logo-dark.svg"));
         assert!(APP_ICON_PNG.starts_with(b"\x89PNG\r\n\x1a\n"));
