@@ -61,7 +61,7 @@ pub(crate) fn resolve(core: &Core, ids: &[AttachmentId]) -> RpcResult<Vec<Part>>
 }
 
 /// The setting `attachments.max_bytes`, or its default.
-fn max_bytes(core: &Core) -> u64 {
+pub(crate) fn max_bytes(core: &Core) -> u64 {
     core.store
         .get_setting(att::MAX_BYTES_SETTING)
         .ok()
@@ -71,7 +71,7 @@ fn max_bytes(core: &Core) -> u64 {
         .unwrap_or(att::DEFAULT_MAX_BYTES)
 }
 
-fn dir(core: &Core) -> PathBuf { core.cfg.data_dir.join("attachments") }
+pub(crate) fn dir(core: &Core) -> PathBuf { core.cfg.data_dir.join("attachments") }
 
 fn file_path(dir: &Path, id: &AttachmentId) -> PathBuf { dir.join(&id.as_str()[..2]).join(id.as_str()) }
 
@@ -119,7 +119,11 @@ pub(crate) fn load(dir: &Path, id: &AttachmentId) -> RpcResult<Attachment> {
 }
 
 /// Store `source` under `dir` (size-checked against `max`) and describe it.
-pub(crate) fn add(dir: &Path, source: AttachmentSource, max: u64) -> RpcResult<Attachment> {
+pub(crate) fn add(dir: &Path, source: AttachmentSource, max: u64) -> RpcResult<Attachment> { add_as(dir, source, max, None) }
+
+/// [`add`] with the mime type already decided by the caller (the media tools sniff content themselves, including
+/// audio and video, which `describe` does not know). The kind follows the mime type; the id is unchanged.
+pub(crate) fn add_as(dir: &Path, source: AttachmentSource, max: u64, mime: Option<&str>) -> RpcResult<Attachment> {
     let (name, data) = match source {
         AttachmentSource::Bytes { name, data } => {
             let name = att::clean_name(&name, "pasted");
@@ -160,7 +164,14 @@ pub(crate) fn add(dir: &Path, source: AttachmentSource, max: u64) -> RpcResult<A
         }
     };
     let id = content_id(&name, &data);
-    let (mime, kind, language) = att::describe(&name, &data[..data.len().min(att::SNIFF_BYTES)]);
+    let (mime, kind, language) = match mime {
+        Some(m) => {
+            let kind = att::detect(Some(m), &name);
+            let language = (kind == AttachmentKind::Text).then(|| att::language_for(&name)).flatten().map(str::to_string);
+            (m.to_string(), kind, language)
+        }
+        None => att::describe(&name, &data[..data.len().min(att::SNIFF_BYTES)]),
+    };
     let attachment = Attachment { id: id.clone(), name, size: data.len() as u64, mime, kind, language };
     let file = file_path(dir, &id);
     let shard = file.parent().expect("sharded path").to_path_buf();

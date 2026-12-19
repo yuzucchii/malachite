@@ -44,6 +44,7 @@ mod handlers;
 mod hello; // updates §3.4: the daemon's identity
 mod lifecycle;
 mod manage; // GUI port: posts, messages, clearing, editing and removing agents
+mod media; // skills spec §11: send_media, convert_media, media tools, generated media
 mod memory;
 mod merges;
 mod ops;

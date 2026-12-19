@@ -372,6 +372,14 @@ impl AgentEnv for DaemonEnv {
         crate::memory::agent_messages(&self.core, ctx, ids).await.map_err(rpc)
     }
 
+    // ── media out (crate::media; docs/specs/skills.md section 11) ──
+
+    fn media_enabled(&self) -> bool { true }
+    async fn send_media(&self, ctx: &AgentCtx, req: SendMediaInput) -> Result<mlc_agent::ToolReply> { Ok(crate::media::send_media(&self.core, ctx, req).await) }
+    async fn convert_media(&self, ctx: &AgentCtx, req: ConvertInput) -> Result<mlc_agent::ToolReply> { Ok(crate::media::convert_media(&self.core, ctx, req).await) }
+    async fn media_tools(&self) -> MediaTools { crate::media::media_tools().await }
+    async fn store_media(&self, ctx: &AgentCtx, media: mlc_agent::GeneratedMedia) -> Result<Attachment> { crate::media::store_media(&self.core, ctx, media).await }
+
     // ── the Chordinator (crate::chordinator) ──
 
     async fn coordinator_prompt(&self, _ctx: &AgentCtx) -> String {
