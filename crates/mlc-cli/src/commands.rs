@@ -251,6 +251,8 @@ async fn dispatch(ctx: &Ctx, c: &Client, cmd: Cmd) -> Result<i32> {
             }
             Ok(0)
         }
+        Cmd::Capabilities { model, agent } => crate::agentx::caps::capabilities(ctx, c, model, agent).await,
+        Cmd::Helpers { cmd } => crate::agentx::caps::helpers(ctx, c, cmd).await,
         Cmd::Ls { project } => cmd_tree(ctx, c, project.as_deref()).await,
         Cmd::Cat { cmd } => cmd_cat(ctx, c, cmd).await,
         Cmd::Ch { cmd } => cmd_ch(ctx, c, cmd).await,

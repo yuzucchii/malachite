@@ -3,7 +3,8 @@
 //!
 //! `set`: model, effort (checked against what the model offers, with the choices listed on a mistake), thinking
 //! on/off, fast mode, guardrail preset, summaries, key slot, spawning: one `UpdateAgent` with an `AgentPatch`.
-//! `fire` / `rehire` / `summarize` are one request each. Also `mlc models --search --detail`.
+//! `fire` / `rehire` / `summarize` are one request each. Also `mlc models --search --detail`, whose CAPS column,
+//! `mlc capabilities` and `mlc helpers` live in [`caps`] (docs/specs/capabilities.md).
 
 use crate::cli::AgentSetArgs;
 use crate::commands::Ctx;
@@ -16,12 +17,16 @@ use mlc_client::Client;
 use mlc_protocol::tuning::{AgentTuning, CompactTuning, GuardrailPreset, Speed, StoredSummary, settings};
 use mlc_protocol::{AgentPatch, ModelCaps, ModelInfo, ProviderId, Request, Response};
 
+// A path attribute because `lib.rs` is not this package's to edit.
+#[path = "caps.rs"]
+pub mod caps;
+
 /// A mistake in what the user asked for: reported on stderr, exit code 2, nothing sent.
-struct Usage(String);
+pub(crate) struct Usage(pub(crate) String);
 
 fn usage(msg: impl Into<String>) -> Usage { Usage(msg.into()) }
 
-async fn list_models(c: &Client, provider: Option<ProviderId>) -> Result<Vec<ModelInfo>> {
+pub(crate) async fn list_models(c: &Client, provider: Option<ProviderId>) -> Result<Vec<ModelInfo>> {
     match c.call(Request::ListModels { provider }).await? {
         Response::Models(v) => Ok(v),
         other => Err(unexpected(&other)),
@@ -31,7 +36,7 @@ async fn list_models(c: &Client, provider: Option<ProviderId>) -> Result<Vec<Mod
 // ───────────────────────────────── set ──────────────────────────────────────
 
 /// `provider:model`. `custom:` and `hosted:` providers carry their own colon.
-fn split_model(s: &str) -> Result<(ProviderId, String), Usage> {
+pub(crate) fn split_model(s: &str) -> Result<(ProviderId, String), Usage> {
     let s = s.trim();
     let first = s.find(':');
     let cut = match first {
@@ -458,7 +463,8 @@ fn price_text(caps: &ModelCaps) -> String {
     format!("{} / {}", f(p.input), f(p.output))
 }
 
-/// `mlc models` with `--search` or `--detail`: capabilities, effort levels, price, intelligence, fast mode.
+/// `mlc models` with `--search` or `--detail`: capabilities (CAPS, resolved with what Malachite provides now), effort
+/// levels, price, intelligence, fast mode. An mlcd too old for capabilities gets the TOOLS and VISION columns instead.
 pub async fn models(ctx: &Ctx, c: &Client, provider: Option<ProviderId>, search: Option<String>, detail: bool) -> Result<i32> {
     let mut list = list_models(c, provider).await?;
     if let Some(q) = search.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
@@ -473,6 +479,7 @@ pub async fn models(ctx: &Ctx, c: &Client, provider: Option<ProviderId>, search:
         eprintln!("{}", dim("no models match"));
         return Ok(0);
     }
+    let services = if detail { caps::table_services(c).await } else { None };
     let yn = |b: bool| if b { "yes".to_string() } else { dim("no") };
     let rows: Vec<Vec<String>> = list
         .iter()
@@ -480,11 +487,12 @@ pub async fn models(ctx: &Ctx, c: &Client, provider: Option<ProviderId>, search:
             let mut row = vec![m.provider.to_string(), bold(&m.id), m.display_name.clone(), tokens(m.context_window as u64)];
             if detail {
                 let caps = &m.caps;
+                row.extend([effort_text(caps), thinking_kind(caps).to_string()]);
+                match &services {
+                    Some(s) => row.push(caps::compact(&m.provider, &caps::resolve_listed(m, s))),
+                    None => row.extend([caps.tools.map_or(dim("?"), yn), yn(caps.vision)]),
+                }
                 row.extend([
-                    effort_text(caps),
-                    thinking_kind(caps).to_string(),
-                    caps.tools.map_or(dim("?"), yn),
-                    yn(caps.vision),
                     price_text(caps),
                     caps.intelligence.map_or("?".to_string(), |i| format!("{i:.0}")),
                     caps.fast.as_ref().map_or(dim("no"), |f| f.note.clone().unwrap_or_else(|| "yes".into())),
@@ -495,11 +503,15 @@ pub async fn models(ctx: &Ctx, c: &Client, provider: Option<ProviderId>, search:
             row
         })
         .collect();
-    let header: &[&str] = if detail {
-        &["PROVIDER", "MODEL", "NAME", "CONTEXT", "EFFORT", "THINKING", "TOOLS", "VISION", "$/M IN / OUT", "IQ", "FAST"]
-    } else {
-        &["PROVIDER", "MODEL", "NAME", "CONTEXT", "REASONING"]
+    let header: &[&str] = match (detail, services.is_some()) {
+        (true, true) => &["PROVIDER", "MODEL", "NAME", "CONTEXT", "EFFORT", "THINKING", "CAPS", "$/M IN / OUT", "IQ", "FAST"],
+        (true, false) => &["PROVIDER", "MODEL", "NAME", "CONTEXT", "EFFORT", "THINKING", "TOOLS", "VISION", "$/M IN / OUT", "IQ", "FAST"],
+        (false, _) => &["PROVIDER", "MODEL", "NAME", "CONTEXT", "REASONING"],
     };
     out(&table(header, &rows));
+    if services.is_some() {
+        outln("");
+        outln(&caps::legend());
+    }
     Ok(0)
 }

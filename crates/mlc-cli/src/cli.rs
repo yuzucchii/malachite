@@ -93,9 +93,33 @@ pub enum Cmd {
         /// Only models whose id, name or provider contains this text.
         #[arg(long)]
         search: Option<String>,
-        /// Show what each model offers: effort levels, thinking switch, tools, price, intelligence, fast mode.
+        /// Show what each model offers: effort levels, thinking switch, capabilities (CAPS: what it reads, makes
+        /// and does, by itself or through Malachite), price, intelligence, fast mode.
         #[arg(long)]
         detail: bool,
+    },
+    /// What a model can read, make and do, and who does each.
+    ///
+    /// Each capability is Native (the model or its backend does it), provided by Malachite (a tool or a helper
+    /// model), Unavailable (with the fix when there is one) or Unknown (nobody says). -v adds where each fact comes
+    /// from and the line an agent's prompt gets.
+    #[command(visible_alias = "caps")]
+    Capabilities {
+        /// provider:model, e.g. claude-code:opus or openrouter:google/gemini-3.5-flash (with --agent: default the
+        /// agent's own model).
+        #[arg(required_unless_present = "agent", value_name = "PROVIDER:MODEL")]
+        model: Option<String>,
+        /// As this agent gets them (@name or id): its backend's own tools, the browser and spawning as they apply.
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// Helper models for models that cannot see images or hear audio, and PDF text.
+    ///
+    /// Without a subcommand: what each is set to, what Auto picked, and what else Malachite provides (web search,
+    /// pages, image making, the browser, spawning).
+    Helpers {
+        #[command(subcommand)]
+        cmd: Option<HelpersCmd>,
     },
     /// API keys per provider: list, set, choose the active one, test, import from your shell files.
     Keys {
@@ -310,6 +334,25 @@ pub enum KeysCmd {
     Import {
         /// Only these variables (OPEN_ROUTER_API_KEY, ...); none: every key found.
         vars: Vec<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum HelpersCmd {
+    /// The model that describes images for models that cannot see them.
+    Vision {
+        /// auto (the cheapest signed-in model that sees images, Google Flash first) | off | provider:model.
+        choice: String,
+    },
+    /// The model that transcribes audio for models that cannot hear it.
+    Audio {
+        /// auto (the cheapest signed-in model that hears audio, Google Flash first) | off | provider:model.
+        choice: String,
+    },
+    /// Text extracted from PDFs and documents (macOS PDFKit, textutil) for models that cannot read them.
+    PdfText {
+        /// on | off.
+        state: String,
     },
 }
 
@@ -826,6 +869,21 @@ mod tests {
     #[test]
     fn cli_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn capabilities_and_helpers() {
+        let c = Cli::parse_from(["mlc", "caps", "claude-code:opus"]);
+        assert!(matches!(c.cmd, Cmd::Capabilities { model: Some(ref m), agent: None } if m == "claude-code:opus"));
+        let c = Cli::parse_from(["mlc", "capabilities", "--agent", "@coder"]);
+        assert!(matches!(c.cmd, Cmd::Capabilities { model: None, agent: Some(ref a) } if a == "@coder"));
+        assert!(Cli::try_parse_from(["mlc", "capabilities"]).is_err(), "a model or an agent");
+        assert!(matches!(Cli::parse_from(["mlc", "helpers"]).cmd, Cmd::Helpers { cmd: None }));
+        let c = Cli::parse_from(["mlc", "helpers", "vision", "hosted:google-vertex:gemini-3.5-flash"]);
+        assert!(matches!(c.cmd, Cmd::Helpers { cmd: Some(HelpersCmd::Vision { ref choice }) } if choice == "hosted:google-vertex:gemini-3.5-flash"));
+        let c = Cli::parse_from(["mlc", "helpers", "pdf-text", "off"]);
+        assert!(matches!(c.cmd, Cmd::Helpers { cmd: Some(HelpersCmd::PdfText { ref state }) } if state == "off"));
+        assert!(Cli::try_parse_from(["mlc", "helpers", "audio"]).is_err(), "a choice is needed");
     }
 
     #[test]
