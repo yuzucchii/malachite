@@ -246,7 +246,8 @@ fn a_shell_file_key_is_usable_listed_read_only_and_saved_on_request() {
     assert_eq!(k.active.as_deref(), Some("shell"));
     let c = tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(m.credential_slot(&p, None)).unwrap();
     assert_eq!((c.token.as_str(), c.kind), ("gsk-shell-0123456789abcdef-SHEL", CredentialKind::ShellKey));
-    assert_eq!(m.status_of(&p).state, AuthState::SignedIn { account: Some("API key ($MLC_AUTH_A1_TEST_SHELL_KEY_5E1 in ~/.zshrc)".into()), expires_ms: None });
+    // A key that merely sits in a shell file is used here (a custom endpoint named the variable) but is not a sign-in.
+    assert_eq!(m.status_of(&p).state, AuthState::SignedOut);
     assert!(m.remove_key(&p, "shell").is_err());
     assert!(!auth.exists() || !dir_contains(&auth, "SHEL"), "a shell key is never written by a read");
 

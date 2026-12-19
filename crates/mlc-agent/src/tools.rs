@@ -21,6 +21,8 @@ pub const ALL_TOOLS: &[&str] = &[
     "merge_conflicts", "show_version", "resolve_conflict", "ask_about_conflict", "finish_merge",
     // agents that spawn agents (`spawn::SPAWN_TOOLS`) and the web (`web::WEB_TOOLS`)
     "spawn_agent", "list_children", "fire_child", "web_search", "web_fetch",
+    // workflows: phases of focused agents (`workflow::WORKFLOW_TOOLS`)
+    "run_workflow", "workflow_status", "cancel_workflow",
 ];
 
 /// The memory tools, offered only when [`AgentEnv::has_memory`].
@@ -35,6 +37,7 @@ pub const EXTERNAL_TOOLS: &[&str] = &[
     "memory_search", "memory_get", "memory_write",
     "merge_conflicts", "show_version", "resolve_conflict", "ask_about_conflict", "finish_merge",
     "spawn_agent", "list_children", "fire_child", "web_search", "web_fetch",
+    "run_workflow", "workflow_status", "cancel_workflow",
 ];
 
 /// Merge-decision tools (`docs/VCS_FINGERPRINT_PLAN.md` §6).
@@ -44,6 +47,8 @@ mod merge;
 mod spawn;
 /// Web search and page reading (docs/specs/providers.md §10).
 mod web;
+/// Phases of focused agents (`mlc_protocol::workflow`).
+mod workflow;
 
 /// The Chordinator's tools (docs/specs/agentic-ui.md, Part 2).
 mod coordinator;
@@ -206,6 +211,7 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
     all.extend(merge::defs());
     all.extend(spawn::defs());
     all.extend(web::defs());
+    all.extend(workflow::defs());
     if for_external {
         all.into_iter().filter(|d| EXTERNAL_TOOLS.contains(&d.name.as_str())).collect()
     } else {
@@ -220,7 +226,7 @@ pub fn agent_tool_defs(env: &dyn AgentEnv, for_external: bool) -> Vec<ToolDef> {
     tool_defs(for_external)
         .into_iter()
         .filter(|d| env.has_memory() || !MEMORY_TOOLS.contains(&d.name.as_str()))
-        .filter(|d| env.spawn_enabled() || !spawn::SPAWN_TOOLS.contains(&d.name.as_str()))
+        .filter(|d| env.spawn_enabled() || !(spawn::SPAWN_TOOLS.contains(&d.name.as_str()) || workflow::WORKFLOW_TOOLS.contains(&d.name.as_str())))
         .filter(|d| web_offered(env, &d.name))
         .filter_map(|mut d| {
             if d.name != "delegate" {
@@ -359,6 +365,7 @@ pub(crate) async fn run_tool(
         other if COORDINATOR_TOOLS.contains(&other) => coordinator::run(env, ctx, other, &input, ui).await,
         other if spawn::SPAWN_TOOLS.contains(&other) => spawn::run(env, ctx, other, &input).await,
         other if web::WEB_TOOLS.contains(&other) => web::run(env, ctx, other, &input).await,
+        other if workflow::WORKFLOW_TOOLS.contains(&other) => workflow::run(env, ctx, other, &input).await,
         other if merge::MERGE_TOOLS.contains(&other) => match merge::run(env, ctx, other, &input).await {
             Some(r) => r,
             None => Err(format!("unknown tool `{other}`")),

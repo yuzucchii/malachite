@@ -13,7 +13,7 @@
 //! may keep data without touching `Db`), as JSON of [`Stored`].
 
 use super::{Db, MockInner, not_found, rpc_err};
-use mlc_protocol::keys::{DEFAULT_KEY, key_id_from_label, mask_hint, valid_key_id};
+use mlc_protocol::keys::{AUTO_SHELL_KEYS, DEFAULT_KEY, key_id_from_label, mask_hint, valid_key_id};
 use mlc_protocol::providers::{self, ProviderEntry, ProviderKind};
 use mlc_protocol::reasoning::{FastCaps, FastKind, ModelCaps, ModelPrice, ReasoningCaps};
 use mlc_protocol::*;
@@ -74,14 +74,25 @@ fn check(ok: bool, message: &str, detail: Option<&str>, checked_ms: Millis) -> K
     KeyCheck { ok, message: message.into(), checked_ms, detail: detail.map(str::to_string) }
 }
 
-/// A shell-file key as the daemon shows it: a slot with a source tag and an entry of `detected`.
-fn detect(p: &mut ProviderState, var: &str, file: &str, hint: &str, now: Millis) {
-    let source = KeySource::ShellRc { var: var.into(), file: file.into() };
+/// The slot a shell-file key becomes while it is switched on (the daemon lists it among the slots then, and only then).
+fn shell_slot(var: &str, file: &str, hint: &str, now: Millis) -> KeySlot {
     let id: String = var.to_lowercase().replace('_', "-").chars().take(32).collect();
-    p.keys.slots.push(slot(&id, var, source.clone(), hint, now));
-    p.keys.detected.push(DetectedKey { var: var.into(), provider: p.id.clone(), source, hint: hint.into(), saved: false, enabled: true });
-    p.keys.active.get_or_insert(id);
+    slot(&id, var, KeySource::ShellRc { var: var.into(), file: file.into() }, hint, now)
 }
+
+/// A shell-file key as the daemon shows it: an entry of `detected`, and, while it is switched on, a slot with a
+/// source tag. A provider the owner did not ask for (anything but `AUTO_SHELL_KEYS`) starts switched off: such a key
+/// is not a sign-in and is not used behind the person's back.
+fn detect(p: &mut ProviderState, var: &str, file: &str, hint: &str, now: Millis, enabled: bool) {
+    let s = shell_slot(var, file, hint, now);
+    p.keys.detected.push(DetectedKey { var: var.into(), provider: p.id.clone(), source: s.source.clone(), hint: hint.into(), saved: false, enabled });
+    if enabled {
+        p.keys.active.get_or_insert_with(|| s.id.clone());
+        p.keys.slots.push(s);
+    }
+}
+
+fn auto_shell_key(p: &ProviderState) -> bool { p.id.catalog_slug().is_some_and(|s| AUTO_SHELL_KEYS.contains(&s)) }
 
 fn seed() -> Stored {
     let now = now_ms();
@@ -105,7 +116,10 @@ fn seed() -> Stored {
     if let Some(i) = at(&mut list, "openrouter") {
         let p = &mut list[i];
         let var = p.entry.as_ref().and_then(|e| e.key_env.first().cloned()).unwrap_or_else(|| "OPEN_ROUTER_API_KEY".into());
-        detect(p, &var, "~/.zshrc", "…9c2e", now);
+        let on = auto_shell_key(p);
+        detect(p, &var, "~/.zshrc", "…9c2e", now, on);
+        // OpenRouter documents a sign-in: the page offers it before any key.
+        p.keys.signin_available = true;
     }
     if let Some(i) = at(&mut list, "deepseek") {
         let p = &mut list[i];
@@ -114,6 +128,10 @@ fn seed() -> Stored {
         personal.last_check = Some(check(true, "Key accepted", Some("12 models listed"), now - 3 * DAY_MS));
         p.keys.slots = vec![personal, slot("work", "Work", KeySource::Stored, "…77d0", now - 6 * DAY_MS)];
         p.keys.active = Some("personal".into());
+        // DeepSeek's key sits in the shell file too: found, not used until the switch is turned on.
+        let var = p.entry.as_ref().and_then(|e| e.key_env.first().cloned()).unwrap_or_else(|| "DEEPSEEK_API_KEY".into());
+        let on = auto_shell_key(p);
+        detect(p, &var, "~/.zshrc", "…d3a8", now, on);
     }
     if let Some(i) = at(&mut list, "groq") {
         let p = &mut list[i];
@@ -133,15 +151,22 @@ fn seed() -> Stored {
     if let Some(i) = at(&mut list, "brave-search") {
         let p = &mut list[i];
         let var = p.entry.as_ref().and_then(|e| e.key_env.first().cloned()).unwrap_or_else(|| "BRAVE_SEARCH_API_KEY".into());
-        detect(p, &var, "~/.zshrc", "…c4d7", now);
+        let on = auto_shell_key(p);
+        detect(p, &var, "~/.zshrc", "…c4d7", now, on);
     }
     if let Some(i) = at(&mut list, "firecrawl") {
         let p = &mut list[i];
-        let mut s = slot(DEFAULT_KEY, "Default", KeySource::Stored, "…58aa", now - 2 * DAY_MS);
-        s.last_used_ms = Some(now - 3_600_000);
-        s.last_check = Some(check(true, "Key accepted", Some("1,482 credits left"), now - 3_600_000));
-        p.keys.slots = vec![s];
-        p.keys.active = Some(DEFAULT_KEY.into());
+        let var = p.entry.as_ref().and_then(|e| e.key_env.first().cloned()).unwrap_or_else(|| "FIRECRAWL_API_KEY".into());
+        let on = auto_shell_key(p);
+        detect(p, &var, "~/.zshrc", "…58aa", now, on);
+        if let Some(s) = p.keys.slots.first_mut() {
+            s.last_used_ms = Some(now - 3_600_000);
+            s.last_check = Some(check(true, "Key accepted", Some("1,482 credits left"), now - 3_600_000));
+        }
+    }
+    // Every provider with a documented sign-in offers it.
+    for p in list.iter_mut().filter(|p| p.entry.as_ref().is_some_and(|e| e.oauth.is_some())) {
+        p.keys.signin_available = true;
     }
     recompute(&mut list);
     let catalog = CatalogStatus { providers: providers::catalog().len() as u32, models: OPENROUTER_MODELS, source: CatalogSource::Snapshot, fetched_ms: None, error: None };
@@ -325,9 +350,35 @@ impl MockInner {
                 Response::Ok
             }
             Request::UseDetectedKey { provider, enabled } => {
-                if let Some(p) = stored.providers.iter_mut().find(|p| p.id == provider) {
-                    for d in p.keys.detected.iter_mut() {
-                        d.enabled = enabled;
+                let i = find(&stored, &provider)?;
+                let p = &mut stored.providers[i];
+                if !p.keys.detected.iter().any(|d| !d.saved) {
+                    return Err(rpc_err(ErrorCode::BadRequest, format!("no key for {} was found in your environment or shell files", p.name)));
+                }
+                for d in 0..p.keys.detected.len() {
+                    if p.keys.detected[d].saved {
+                        continue;
+                    }
+                    p.keys.detected[d].enabled = enabled;
+                    let det = p.keys.detected[d].clone();
+                    let listed = p.keys.slots.iter().position(|s| s.source == det.source);
+                    match (enabled, listed) {
+                        (true, None) => {
+                            let file = match &det.source {
+                                KeySource::ShellRc { file, .. } => file.clone(),
+                                _ => "the environment".to_string(),
+                            };
+                            let s = shell_slot(&det.var, &file, &det.hint, now_ms());
+                            p.keys.active.get_or_insert_with(|| s.id.clone());
+                            p.keys.slots.push(s);
+                        }
+                        (false, Some(at)) => {
+                            let gone = p.keys.slots.remove(at);
+                            if p.keys.active.as_deref() == Some(gone.id.as_str()) {
+                                p.keys.active = p.keys.slots.first().map(|s| s.id.clone());
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 Response::Ok
@@ -341,7 +392,6 @@ impl MockInner {
                             continue;
                         }
                         let from = p.keys.slots.iter().position(|s| matches!(&s.source, KeySource::ShellRc { var: v, .. } | KeySource::Env { var: v } if *v == var));
-                        let Some(from) = from else { continue };
                         let first = !p.keys.slots.iter().any(|s| s.source == KeySource::Stored);
                         let wanted = if first { DEFAULT_KEY.to_string() } else { key_id_from_label(&var).unwrap_or_else(|| "imported".into()) };
                         let mut id = wanted.clone();
@@ -350,11 +400,21 @@ impl MockInner {
                             id = format!("{wanted}-{n}");
                             n += 1;
                         }
-                        let old = p.keys.slots[from].id.clone();
-                        p.keys.slots[from].id = id.clone();
-                        p.keys.slots[from].source = KeySource::Stored;
-                        if p.keys.active.as_deref() == Some(old.as_str()) {
-                            p.keys.active = Some(id.clone());
+                        match from {
+                            Some(from) => {
+                                let old = p.keys.slots[from].id.clone();
+                                p.keys.slots[from].id = id.clone();
+                                p.keys.slots[from].source = KeySource::Stored;
+                                if p.keys.active.as_deref() == Some(old.as_str()) {
+                                    p.keys.active = Some(id.clone());
+                                }
+                            }
+                            // Switched off: saving it still copies the key into the store.
+                            None => {
+                                let hint = p.keys.detected[d].hint.clone();
+                                p.keys.slots.push(slot(&id, &var, KeySource::Stored, &hint, now_ms()));
+                                p.keys.active.get_or_insert(id.clone());
+                            }
                         }
                         p.keys.detected[d].saved = true;
                         report.imported.push((p.id.clone(), id));

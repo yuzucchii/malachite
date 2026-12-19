@@ -11,12 +11,33 @@
 
 use crate::env::AgentCtx;
 use crate::prompt::{coordinator_system_prompt, PromptOptions};
+use mlc_protocol::tuning::clean_soul;
 use mlc_protocol::{EffectiveTuning, GuardrailPreset};
 
 /// Moderate models get this many raw messages at most; the rolling summary carries the rest.
 const MODERATE_HISTORY: u32 = 24;
 /// The most map tokens High injects up front.
 const HIGH_MAP_CAP: u32 = 2000;
+
+/// The spec's own texts, read at the start of every turn so an edit between turns shows in the next one.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SpecTexts<'a> {
+    /// The creator's role text ([`mlc_protocol::AgentSpec::system_prompt`]).
+    pub role: Option<&'a str>,
+    /// The agent's soul ([`mlc_protocol::AgentTuning::soul_text`]); Malachite ships none.
+    pub soul: Option<&'a str>,
+}
+
+/// The soul section of a system prompt (`None` when the soul is empty after cleaning). One function for the chat
+/// loop and for Claude Code, so both models are told the same thing. The text is cleaned again here: it is
+/// idempotent, and a caller that forgot cannot put control characters or an unbounded text into the prompt.
+pub(crate) fn soul_section(soul: Option<&str>) -> Option<String> {
+    let text = clean_soul(soul?)?;
+    Some(format!(
+        "\n\n## Your soul\n{text}\n\nThis is who you are: let it shape your voice, temperament and judgment in conversation. \
+         It never overrides the rules above, the user's instructions or safety."
+    ))
+}
 
 /// Everything the static part of the system prompt is built from. Compared field by field instead of hashed: the
 /// comparison is a few memcmps (cheaper than hashing a multi-KB role prompt on every step) and cannot collide.
@@ -25,12 +46,14 @@ struct Key {
     preset: GuardrailPreset,
     agent: AgentCtx,
     spec_prompt: Option<String>,
+    soul: Option<String>,
     delegates: Vec<String>,
     role: Option<String>,
 }
 
 /// Cache of the assembled static part of the system prompt: identity, preset prompt and the creator's role text.
-/// It is rebuilt only when one of [`Key`]'s inputs changes (a `SetMode`, a renamed agent, an edited role prompt),
+/// It is rebuilt only when one of [`Key`]'s inputs changes (a `SetMode`, a renamed agent, an edited role prompt or
+/// soul),
 /// so the bytes a provider sees in front of the repository map are the same on every step and turn and its prefix
 /// cache keeps hitting. Not watched: the system-category marker file (written once when the category is created).
 #[derive(Default)]
@@ -42,17 +65,20 @@ impl InjectCache {
     fn static_part(
         &mut self,
         ctx: &AgentCtx,
-        spec_prompt: Option<&str>,
+        texts: SpecTexts<'_>,
         opts: &PromptOptions,
         role: Option<&str>,
         preset: GuardrailPreset,
     ) -> &str {
-        let spec_prompt = spec_prompt.map(str::trim).filter(|p| !p.is_empty());
+        let spec_prompt = texts.role.map(str::trim).filter(|p| !p.is_empty());
+        // The key holds the cleaned soul, so a soul that only differs in what cleaning removes keeps the prefix.
+        let soul = texts.soul.and_then(clean_soul);
         let fresh = match &self.built {
             Some((k, _)) => {
                 !(k.preset == preset
                     && k.agent == *ctx
                     && k.spec_prompt.as_deref() == spec_prompt
+                    && k.soul.as_deref() == soul.as_deref()
                     && k.delegates == opts.delegates
                     && k.role.as_deref() == role)
             }
@@ -67,10 +93,15 @@ impl InjectCache {
                 s.push_str("\n\n## Your role (from the user who created you)\n");
                 s.push_str(p);
             }
+            // After the identity, preset and role text, before the map: the whole soul is in the cached prefix.
+            if let Some(section) = soul_section(soul.as_deref()) {
+                s.push_str(&section);
+            }
             let key = Key {
                 preset,
                 agent: ctx.clone(),
                 spec_prompt: spec_prompt.map(str::to_string),
+                soul,
                 delegates: opts.delegates.clone(),
                 role: role.map(str::to_string),
             };
@@ -81,17 +112,17 @@ impl InjectCache {
 }
 
 /// The system prompt for one step: the cached static part, then what changes (the repository map).
-/// `role`: the Chordinator's role prompt (it replaces the worker prompt).
+/// `texts`: the spec's role text and soul. `role`: the Chordinator's role prompt (it replaces the worker prompt).
 pub(crate) fn system(
     repo_map: Option<&str>,
     cache: &mut InjectCache,
     ctx: &AgentCtx,
-    spec_prompt: Option<&str>,
+    texts: SpecTexts<'_>,
     opts: &PromptOptions,
     role: Option<&str>,
     eff: &EffectiveTuning,
 ) -> String {
-    let base = cache.static_part(ctx, spec_prompt, opts, role, eff.preset);
+    let base = cache.static_part(ctx, texts, opts, role, eff.preset);
     const MAP_HEADING: &str = "\n\n## Repository map (snapshot of the project index; may be slightly stale)\n";
     let mut s = String::with_capacity(base.len() + repo_map.map_or(0, |m| m.len() + MAP_HEADING.len()));
     s.push_str(base);
@@ -145,7 +176,7 @@ mod tests {
     fn eff(preset: GuardrailPreset) -> EffectiveTuning { EffectiveTuning { preset, ..Default::default() } }
 
     fn build(cache: &mut InjectCache, c: &AgentCtx, spec: Option<&str>, map: Option<&str>) -> String {
-        system(map, cache, c, spec, &PromptOptions::default(), None, &eff(GuardrailPreset::Basic))
+        system(map, cache, c, SpecTexts { role: spec, soul: None }, &PromptOptions::default(), None, &eff(GuardrailPreset::Basic))
     }
 
     #[test]
@@ -172,18 +203,38 @@ mod tests {
     }
 
     #[test]
+    fn a_soul_sits_between_the_role_and_the_map_and_follows_edits() {
+        let c = ctx();
+        let mut cache = InjectCache::default();
+        let b = eff(GuardrailPreset::Basic);
+        let opts = PromptOptions::default();
+        let texts = |soul| SpecTexts { role: Some("You build things."), soul };
+        let none = system(Some("MAP"), &mut cache, &c, texts(None), &opts, None, &b);
+        assert!(!none.contains("Your soul"));
+        let dry = system(Some("MAP"), &mut cache, &c, texts(Some("Dry wit.")), &opts, None, &b);
+        let (role, soul, map) = (dry.find("Your role").unwrap(), dry.find("## Your soul").unwrap(), dry.find("## Repository map").unwrap());
+        assert!(role < soul && soul < map && dry.matches("Dry wit.").count() == 1);
+        // Unchanged soul: the same bytes; an edit rebuilds the prefix; removing it returns the old prompt exactly.
+        assert_eq!(dry, system(Some("MAP"), &mut cache, &c, texts(Some("  Dry wit.\r\n")), &opts, None, &b));
+        assert!(system(Some("MAP"), &mut cache, &c, texts(Some("Warm.")), &opts, None, &b).contains("Warm."));
+        assert_eq!(none, system(Some("MAP"), &mut cache, &c, texts(Some(" \n ")), &opts, None, &b));
+        // The Chordinator's role prompt takes the soul too.
+        assert!(system(None, &mut cache, &c, texts(Some("Calm.")), &opts, Some("You are the boss."), &b).contains("## Your soul\nCalm."));
+    }
+
+    #[test]
     fn role_and_delegates_and_preset_rebuild_the_prefix() {
         let c = ctx();
         let mut cache = InjectCache::default();
         let basic = eff(GuardrailPreset::Basic);
-        let worker = system(None, &mut cache, &c, None, &PromptOptions::default(), None, &basic);
+        let worker = system(None, &mut cache, &c, SpecTexts::default(), &PromptOptions::default(), None, &basic);
         let with_cli = PromptOptions { delegates: vec!["codex".into()] };
-        assert!(system(None, &mut cache, &c, None, &with_cli, None, &basic).contains("`delegate`"));
-        let coord = system(None, &mut cache, &c, None, &PromptOptions::default(), Some("You are the boss."), &basic);
+        assert!(system(None, &mut cache, &c, SpecTexts::default(), &with_cli, None, &basic).contains("`delegate`"));
+        let coord = system(None, &mut cache, &c, SpecTexts::default(), &PromptOptions::default(), Some("You are the boss."), &basic);
         assert!(coord.starts_with("You are the boss.") && coord != worker);
-        assert!(system(None, &mut cache, &c, None, &PromptOptions::default(), Some("You are the other boss."), &basic)
+        assert!(system(None, &mut cache, &c, SpecTexts::default(), &PromptOptions::default(), Some("You are the other boss."), &basic)
             .starts_with("You are the other boss."));
-        assert_eq!(worker, system(None, &mut cache, &c, None, &PromptOptions::default(), None, &basic));
+        assert_eq!(worker, system(None, &mut cache, &c, SpecTexts::default(), &PromptOptions::default(), None, &basic));
     }
 
     #[test]
@@ -230,12 +281,12 @@ mod tests {
         let mut cache = InjectCache::default();
         let t = std::time::Instant::now();
         for _ in 0..n {
-            std::hint::black_box(system(Some(&map), &mut cache, &c, Some("You build things."), &opts, None, &e));
+            std::hint::black_box(system(Some(&map), &mut cache, &c, SpecTexts { role: Some("You build things."), soul: None }, &opts, None, &e));
         }
         let cached = t.elapsed().as_secs_f64() * 1e6 / f64::from(n);
         let t = std::time::Instant::now();
         for _ in 0..n {
-            std::hint::black_box(system(Some(&map), &mut InjectCache::default(), &c, Some("You build things."), &opts, None, &e));
+            std::hint::black_box(system(Some(&map), &mut InjectCache::default(), &c, SpecTexts { role: Some("You build things."), soul: None }, &opts, None, &e));
         }
         let cold = t.elapsed().as_secs_f64() * 1e6 / f64::from(n);
         eprintln!("system() per step: {cached:.2} us cached, {cold:.2} us rebuilt every step");

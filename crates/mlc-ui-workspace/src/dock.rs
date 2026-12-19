@@ -14,12 +14,13 @@ use mlc_ui_theme::{ActiveTheme, Theme, icons as ic};
 use serde_json::Value;
 
 use crate::actions::*;
-use crate::layout::{Axis, Direction, Layout, Node, PaneId, SplitId, TabsNode};
-use crate::sizing::{self, DIVIDER, Minimum};
+use crate::layout::{Arrangement, Axis, Direction, Layout, Node, PaneId, SplitId, TabsNode};
+use crate::sizing::{self, Minimum};
 use crate::tab::{Tab, TabId};
 use crate::widget::{AnyWidget, WidgetRegistry};
 use crate::{LayoutSnapshot, WidgetSnapshot};
 
+mod arrange_ui;
 mod launcher;
 pub use launcher::{LauncherCommand, LauncherCommands, WidgetTarget, WidgetTargets, matches_target};
 
@@ -58,6 +59,11 @@ impl DropZone {
     }
 }
 
+/// Whether widgets of `kind` survive being hidden ([`crate::KindTraits::keep_alive`]).
+fn kept_alive(kind: &str, cx: &App) -> bool {
+    cx.try_global::<WidgetRegistry>().and_then(|r| r.traits_ref(kind)).is_some_and(|k| k.keep_alive)
+}
+
 /// Drag payload of a split divider.
 #[derive(Clone, Copy, Debug)]
 struct DraggedDivider {
@@ -72,6 +78,8 @@ struct DraggedDivider {
 pub enum WidgetDrag {
     /// A tab of the dock `dock` (tab ids are per dock).
     Tab { dock: EntityId, tab: TabId, title: SharedString },
+    /// A whole pane (its tab group), dragged by the empty part of its header.
+    Pane { dock: EntityId, pane: PaneId, title: SharedString },
     /// A view to open. Dropping it focuses (or moves) a tab of `snapshot.kind` whose saved
     /// state matches `snapshot.state` ([`matches_target`]), or opens a new tab from the
     /// snapshot. `row` is set by tree rows (`(group, key, index)`); frameless panes (the
@@ -83,14 +91,14 @@ impl WidgetDrag {
     /// Drag preview for `.on_drag(drag, WidgetDrag::preview)`.
     pub fn preview(&self, _: Point<Pixels>, _: &mut Window, cx: &mut App) -> gpui::Entity<TabGhost> {
         let title = match self {
-            Self::Tab { title, .. } | Self::View { title, .. } => title.clone(),
+            Self::Tab { title, .. } | Self::Pane { title, .. } | Self::View { title, .. } => title.clone(),
         };
         cx.new(|_| TabGhost { title })
     }
 
     fn allowed(&self, dock_id: EntityId, frameless: bool) -> bool {
         match self {
-            Self::Tab { dock, .. } => *dock == dock_id,
+            Self::Tab { dock, .. } | Self::Pane { dock, .. } => *dock == dock_id,
             Self::View { row, .. } => !frameless || row.is_none(),
         }
     }
@@ -238,7 +246,8 @@ impl ShortcutLabels {
 
 /// A dock: a tree of splits whose leaves are tabbed panes of widgets.
 ///
-/// Only the active tab of each pane holds a live widget. Hidden tabs keep just their kind,
+/// Only the active tab of each pane holds a live widget (except kinds declared `keep_alive`,
+/// which stay live while hidden). Hidden tabs keep just their kind,
 /// saved state and tab-strip data ([`Tab`]); their widget is rebuilt through the
 /// [`WidgetRegistry`] when the tab is shown again. Shown widgets are rendered through
 /// `AnyView::cached`, so a pane re-renders only when its widget notifies.
@@ -267,6 +276,16 @@ pub struct Dock {
     labels: ShortcutLabels,
     /// A divider drag is in progress (LayoutChanged is emitted when it ends).
     resizing: bool,
+    /// How the panes are arranged (saved with the layout).
+    arrangement: Arrangement,
+    /// Pane count when the arrangement was last applied or checked.
+    arranged_panes: usize,
+    /// The pane that fills the dock, if any (not saved).
+    maximized: Option<PaneId>,
+    /// The arrangement menu is open.
+    arrange_menu: bool,
+    /// The drag over `drop_target` is a whole pane (the overlay says "swap", not "open as tab").
+    drop_is_pane: bool,
 }
 
 impl EventEmitter<DockEvent> for Dock {}
@@ -290,6 +309,11 @@ impl Dock {
             viewport: gpui::ScrollHandle::new(),
             labels: ShortcutLabels::default(),
             resizing: false,
+            arrangement: Arrangement::Tiles,
+            arranged_panes: 1,
+            maximized: None,
+            arrange_menu: false,
+            drop_is_pane: false,
         }
     }
 
@@ -297,7 +321,9 @@ impl Dock {
     /// the [`WidgetRegistry`]); the other tabs stay dormant until shown.
     pub fn from_snapshot(snapshot: LayoutSnapshot, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut dock = Self::new(window, cx);
+        dock.arrangement = snapshot.arrangement;
         dock.layout = dock.dormant_layout(snapshot);
+        dock.arranged_panes = dock.layout.pane_ids().len();
         dock.sync_tabs(window, cx);
         dock
     }
@@ -332,7 +358,9 @@ impl Dock {
             if let Some(tabs) = self.layout.pane_mut(pane) {
                 let active = tabs.active;
                 for (ix, tab) in tabs.items.iter_mut().enumerate() {
-                    if ix != active {
+                    // A `keep_alive` kind (the terminal) stays live while hidden: its widget owns
+                    // running processes that a discard would kill.
+                    if ix != active && !kept_alive(tab.kind_str(), cx) {
                         changed |= tab.discard(cx).is_some();
                     }
                 }
@@ -353,12 +381,16 @@ impl Dock {
     /// tabs' saved state).
     pub fn snapshot(&self, cx: &App) -> LayoutSnapshot {
         let (root, active_pane) = self.layout.to_snapshot(|t| t.snapshot(cx));
-        LayoutSnapshot { version: LayoutSnapshot::VERSION, root, active_pane }
+        LayoutSnapshot { version: LayoutSnapshot::VERSION, root, active_pane, arrangement: self.arrangement }
     }
 
     /// Replaces the whole layout (all current widgets are dropped).
     pub fn restore(&mut self, snapshot: LayoutSnapshot, window: &mut Window, cx: &mut Context<Self>) {
+        self.arrangement = snapshot.arrangement;
+        self.maximized = None;
+        self.arrange_menu = false;
         let new = self.dormant_layout(snapshot);
+        self.arranged_panes = new.pane_ids().len();
         let old = std::mem::replace(&mut self.layout, new);
         self.drop_launcher(window, cx);
         self.drop_target = None;
@@ -727,6 +759,7 @@ impl Dock {
         if self.add_menu.as_ref().is_some_and(|m| self.layout.pane(m.pane).is_none()) {
             self.drop_launcher(window, cx);
         }
+        self.retidy();
         self.sync_tabs(window, cx);
         self.focus_active(window, cx);
         self.changed(cx);
@@ -743,15 +776,17 @@ impl Dock {
         self.split_active(d, window, cx);
     }
 
+    /// The arrows' keyboard form: several tabs split the active one out, one widget is pulled
+    /// a step (see [`Layout::pull_plan`]); flat arrangements swap with the neighbour.
     fn move_active_tab(&mut self, d: Direction, window: &mut Window, cx: &mut Context<Self>) {
         let pane = self.layout.active_pane();
-        let Some(tabs) = self.layout.pane(pane) else { return };
-        let Some(tab) = tabs.active_item().map(|t| t.id()) else { return };
-        if tabs.items.len() > 1 {
-            self.move_tab_to_split(tab, pane, d, window, cx);
-        } else if let Some(n) = self.layout.neighbor(pane, d) {
-            self.move_tab(tab, n, usize::MAX, window, cx);
-        }
+        self.pull_pane(pane, d, false, window, cx);
+    }
+
+    /// The active widget becomes a tab of the neighbouring pane in `d`.
+    fn join_active_tab(&mut self, d: Direction, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.layout.active_pane();
+        self.pull_pane(pane, d, true, window, cx);
     }
 
     fn focus_dir(&mut self, d: Direction, window: &mut Window, cx: &mut Context<Self>) {
@@ -821,11 +856,21 @@ impl Dock {
         let (pane, ix) = self.layout.find(|t| match drag {
             WidgetDrag::Tab { dock, tab, .. } => *dock == dock_id && t.id() == *tab,
             WidgetDrag::View { snapshot, .. } => t.kind_str() == snapshot.kind && matches_target(&t.save_state(cx), &snapshot.state),
+            WidgetDrag::Pane { .. } => false,
         })?;
         self.layout.pane(pane)?.items.get(ix)
     }
 
     fn can_drop_beside(&self, drag: &WidgetDrag, pane: PaneId, dir: Direction, dock_id: EntityId, cx: &App) -> bool {
+        match drag {
+            // A flat arrangement reorders panes instead of nesting them.
+            WidgetDrag::Pane { pane: source, .. } if self.arrangement.is_flat() => return *source != pane,
+            WidgetDrag::Pane { pane: source, .. } => {
+                return *source != pane && self.fits_after(cx, |sim| sim.move_pane_to_split(*source, pane, dir));
+            }
+            WidgetDrag::Tab { .. } if self.arrangement.is_flat() => return false,
+            _ => {}
+        }
         if let Some(tab) = self.dragged_tab(drag, dock_id, cx) {
             self.fits_beside(pane, dir, tab.kind_str(), Some(tab.id()), cx)
         } else if let WidgetDrag::View { snapshot, .. } = drag {
@@ -867,6 +912,9 @@ impl Dock {
         cx: &mut Context<Self>,
     ) -> bool {
         let dock_id = cx.entity_id();
+        if let WidgetDrag::Pane { dock, pane: source, .. } = drag {
+            return *dock == dock_id && self.apply_pane_drop(*source, pane, zone, index, window, cx);
+        }
         let Some(tabs) = self.layout.pane(pane) else { return false };
         let frameless = index.is_none() && self.frameless(tabs, cx);
         if !drag.allowed(dock_id, frameless) {
@@ -946,33 +994,12 @@ impl Dock {
                             .child(self.render_node(child, t, window, cx)),
                     );
                     if i + 1 < n {
-                        container = container.child(self.render_divider(dock_id, split_id, i, horizontal, t));
+                        container = container.child(self.render_divider_handle(dock_id, split_id, i, horizontal, t, cx));
                     }
                 }
                 container.into_any_element()
             }
         }
-    }
-
-    fn render_divider(&self, dock: EntityId, split: SplitId, handle: usize, horizontal: bool, t: &Theme) -> AnyElement {
-        let line =
-            div().bg(gpui::transparent_black()).when(horizontal, |d| d.w(px(1.)).h_full()).when(!horizontal, |d| d.h(px(1.)).w_full());
-        let hover_bg = t.colors.accent_subtle;
-        let accent = t.colors.accent;
-        div()
-            .id(("divider", handle))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .when(horizontal, |d| d.w(px(DIVIDER)).h_full().cursor_col_resize())
-            .when(!horizontal, |d| d.h(px(DIVIDER)).w_full().cursor_row_resize())
-            .rounded_full()
-            .hover(move |s| s.bg(hover_bg))
-            .group("pane-divider")
-            .child(line.group_hover("pane-divider", move |s| s.bg(accent)))
-            .on_drag(DraggedDivider { dock, split, handle }, |_, _, _, cx| cx.new(|_| NoPreview))
-            .into_any_element()
     }
 
     fn render_pane(&self, pane: &TabsNode<Tab>, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1043,11 +1070,29 @@ impl Dock {
         }
         let end = pane.items.len();
         let (drop_bg, accent) = (c.accent_subtle, c.accent);
+        let active_title = pane.active_item().map(|tab| tab.title(cx));
         let drop_area = div()
             .id(("tab-drop", pane_id.0))
+            .debug_selector(move || format!("dock-header:{}", pane_id.0))
             .flex_1()
+            .flex()
+            .items_center()
+            .justify_end()
+            .overflow_hidden()
             .h_full()
             .min_w(px(2.))
+            // The empty part of the header is the handle of the whole pane (like the empty
+            // part of a browser's tab strip): drag it to move the widget, double-click it to
+            // fill the dock or put it back.
+            .when_some(active_title.clone(), |d, title| {
+                d.on_drag(WidgetDrag::Pane { dock: dock_id, pane: pane_id, title }, WidgetDrag::preview)
+            })
+            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                if ev.click_count() >= 2 {
+                    this.toggle_maximize(pane_id, cx);
+                }
+            }))
+            .child(self.render_arrows(pane_id, &active_title.unwrap_or_default(), t, cx))
             .drag_over::<WidgetDrag>(move |s, drag, _, _| if drag.allowed(dock_id, false) { s.bg(drop_bg).border_l_2().border_color(accent) } else { s })
             .on_drop(cx.listener(move |this, drag: &WidgetDrag, window, cx| {
                 this.drop_drag(drag, pane_id, DropZone::Center, Some(end), window, cx);
@@ -1095,6 +1140,7 @@ impl Dock {
         let header_close = pane.active_item().filter(|tab| (compact || pane.items.len() == 1) && tab.closable(cx));
         let tab_bar = div()
             .id(("tab-bar", pane_id.0))
+            .group("pane-header")
             .relative()
             .track_focus(&bar)
             .flex()
@@ -1105,6 +1151,7 @@ impl Dock {
             .child(tabs_row.child(drop_area))
             // Fetched from the live widget every frame: the dock never keeps it.
             .children(pane.active_item().and_then(|tab| tab.toolbar(cx)))
+            .children(self.render_arrange_control(pane_id, t, cx))
             .when_some(header_close, |d, tab| d.child(self.close_button(tab.id(), &tab.title(cx), t, cx).mr(px(10.))))
             .when(!compact && pane.items.len() == 2, |d| d.child(add_button))
             .when(menu_open, |d| d.child(self.render_add_menu(pane_id, t, window, cx)));
@@ -1112,6 +1159,7 @@ impl Dock {
         // ── content ──
         let frameless = self.frameless(pane, cx);
         let dragging_tab = cx.has_active_drag() && self.drop_target.is_some_and(|(p, _)| p == pane_id);
+        let flat = self.arrangement.is_flat();
         let content = div()
             .id(("content", pane_id.0))
             .relative()
@@ -1134,6 +1182,22 @@ impl Dock {
                     return;
                 }
                 let pos = e.event.position;
+                // The strips along the dock's edge take the drop (window edge zones).
+                if !matches!(e.drag(cx), WidgetDrag::View { .. }) && this.near_window_edge(pos) {
+                    if this.drop_target.take().is_some() {
+                        cx.notify();
+                    }
+                    return;
+                }
+                let is_pane = matches!(e.drag(cx), WidgetDrag::Pane { .. });
+                if is_pane && matches!(e.drag(cx), WidgetDrag::Pane { pane: source, .. } if *source == pane_id) {
+                    // Over its own pane: nothing to drop on.
+                    if this.drop_target.take().is_some() {
+                        cx.notify();
+                    }
+                    return;
+                }
+                this.drop_is_pane = is_pane;
                 let b = e.bounds;
                 let inside = b.contains(&pos);
                 let target = if inside {
@@ -1181,6 +1245,9 @@ impl Dock {
                             .text_color(c.accent)
                             .text_size(t.metrics.text_sm)
                             .child(match zone {
+                                DropZone::Center if self.drop_is_pane => "Swap places",
+                                DropZone::Edge(Direction::Left | Direction::Up) if self.drop_is_pane && flat => "Move before",
+                                DropZone::Edge(Direction::Right | Direction::Down) if self.drop_is_pane && flat => "Move after",
                                 DropZone::Center => "Open as tab",
                                 DropZone::Edge(Direction::Left) => "Place left",
                                 DropZone::Edge(Direction::Right) => "Place right",
@@ -1202,7 +1269,18 @@ impl Dock {
 
         div()
             .id(("pane", pane_id.0))
-            .when(!frameless, |d| d.bg(c.background).rounded(t.metrics.radius_lg))
+            .when(!frameless, |d| {
+                let d = d.bg(c.background);
+                match self.arrangement {
+                    Arrangement::Tiles => d.rounded(t.metrics.radius_lg),
+                    Arrangement::Grid => d.rounded(t.metrics.radius).border_1().border_color(c.border),
+                    // The focused row of a list is marked by its border.
+                    Arrangement::List => {
+                        d.rounded(t.metrics.radius).border_1().border_color(if is_active_pane { c.accent } else { c.border })
+                    }
+                    Arrangement::Cards => d.rounded(t.metrics.radius_lg).border_1().border_color(c.border_strong).shadow_md(),
+                }
+            })
             .flex()
             .flex_col()
             .size_full()
@@ -1465,8 +1543,21 @@ impl Render for Dock {
         if !cx.has_active_drag() {
             self.drop_target = None;
         }
-        let min = self.minimum(self.layout.root(), cx);
-        let root = self.render_node(self.layout.root(), &t, window, cx);
+        let shown = self.maximized.and_then(|p| self.layout.pane(p));
+        let min = match shown {
+            Some(pane) => pane.items.iter().map(|tab| self.widget_minimum(tab.kind_str(), cx)).fold(
+                self.widget_minimum("", cx),
+                |a, b| Minimum { width: a.width.max(b.width), height: a.height.max(b.height) },
+            ),
+            None => self.minimum(self.layout.root(), cx),
+        };
+        let root = match shown {
+            Some(pane) => self.render_pane(pane, &t, window, cx),
+            None => self.render_node(self.layout.root(), &t, window, cx),
+        };
+        // Cards float on the frame, a little apart from its edge.
+        let pad = if self.arrangement == Arrangement::Cards && shown.is_none() { 8. } else { 0. };
+        let strips = self.render_edge_strips(&t, cx);
         // No background: panes are cards on the app's frame (frameless panes show it).
         div()
             .id("dock")
@@ -1511,11 +1602,33 @@ impl Render for Dock {
             .on_action(cx.listener(|this, _: &MoveTabRight, w, cx| this.move_active_tab(Direction::Right, w, cx)))
             .on_action(cx.listener(|this, _: &MoveTabUp, w, cx| this.move_active_tab(Direction::Up, w, cx)))
             .on_action(cx.listener(|this, _: &MoveTabDown, w, cx| this.move_active_tab(Direction::Down, w, cx)))
+            .on_action(cx.listener(|this, _: &JoinTabLeft, w, cx| this.join_active_tab(Direction::Left, w, cx)))
+            .on_action(cx.listener(|this, _: &JoinTabRight, w, cx| this.join_active_tab(Direction::Right, w, cx)))
+            .on_action(cx.listener(|this, _: &JoinTabUp, w, cx| this.join_active_tab(Direction::Up, w, cx)))
+            .on_action(cx.listener(|this, _: &JoinTabDown, w, cx| this.join_active_tab(Direction::Down, w, cx)))
+            .on_action(cx.listener(|this, _: &ArrangeTiles, w, cx| this.set_arrangement(Arrangement::Tiles, w, cx)))
+            .on_action(cx.listener(|this, _: &ArrangeGrid, w, cx| this.set_arrangement(Arrangement::Grid, w, cx)))
+            .on_action(cx.listener(|this, _: &ArrangeList, w, cx| this.set_arrangement(Arrangement::List, w, cx)))
+            .on_action(cx.listener(|this, _: &ArrangeCards, w, cx| this.set_arrangement(Arrangement::Cards, w, cx)))
+            .on_action(cx.listener(|this, _: &ToggleMaximizePane, _, cx| {
+                let pane = this.layout.active_pane();
+                this.toggle_maximize(pane, cx);
+            }))
             .on_drop(cx.listener(|this, _: &DraggedDivider, _, cx| this.end_resize(cx)))
             // A divider drag released outside the dock (status bar, overlay,
             // outside the window) never reaches `on_drop`: end it here too.
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| this.end_resize(cx)))
-            .child(div().size_full().flex_none().min_w(px(min.width)).min_h(px(min.height)).child(root))
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .flex_none()
+                    .p(px(pad))
+                    .min_w(px(min.width + 2. * pad))
+                    .min_h(px(min.height + 2. * pad))
+                    .child(root)
+                    .children(strips),
+            )
     }
 }
 

@@ -17,6 +17,10 @@ use std::io::{IsTerminal, Read};
 use std::path::PathBuf;
 use std::time::Duration;
 
+// `mlc vcs status` and `mlc vcs commit`. A path attribute because `lib.rs` is not this package's to edit.
+#[path = "vcs.rs"]
+mod vcs;
+
 /// Global options shared by all commands.
 #[derive(Clone, Debug)]
 pub struct Ctx {
@@ -211,6 +215,7 @@ async fn dispatch(ctx: &Ctx, c: &Client, cmd: Cmd) -> Result<i32> {
         }
         Cmd::Keys { cmd } => crate::keys::run(ctx, c, cmd).await,
         Cmd::Providers { cmd } => crate::providers::run(ctx, c, cmd).await,
+        Cmd::Workflow { cmd } => crate::workflow::run(ctx, c, cmd).await,
         Cmd::Models { provider, search, detail } => {
             let provider = provider
                 .map(|p| parse_provider(&p))
@@ -1361,6 +1366,10 @@ async fn cmd_agent(ctx: &Ctx, c: &Client, cmd: AgentCmd) -> Result<i32> {
             } else {
                 AgentPlacement::NewChannel
             };
+            let mut tuning = mlc_protocol::tuning::AgentTuning::default();
+            if let Some(raw) = &a.soul {
+                tuning.soul = crate::agentx::soul_arg(raw)?;
+            }
             let spec = AgentSpec {
                 name,
                 provider,
@@ -1368,7 +1377,7 @@ async fn cmd_agent(ctx: &Ctx, c: &Client, cmd: AgentCmd) -> Result<i32> {
                 system_prompt: a.system,
                 permission_mode: mode,
                 reasoning_effort: a.effort,
-                tuning: Default::default(),
+                tuning,
             };
             let info = match c
                 .call(Request::SpawnAgent {
@@ -1431,10 +1440,12 @@ async fn cmd_agent(ctx: &Ctx, c: &Client, cmd: AgentCmd) -> Result<i32> {
                 return Ok(0);
             }
             let labels = room_labels(c, &agents).await?;
+            // A SOUL column only when some agent has one: no soul, nothing printed about souls.
+            let souls = agents.iter().any(|a| a.spec.tuning.soul_text().is_some());
             let rows: Vec<Vec<String>> = agents
                 .iter()
                 .map(|a| {
-                    vec![
+                    let mut row = vec![
                         format!("{} {}", state_dot(&a.state), name_color(&a.spec.name)),
                         dim(&format!("ag_{}", a.id)),
                         format!("{} {}", a.spec.provider, a.spec.model),
@@ -1446,21 +1457,18 @@ async fn cmd_agent(ctx: &Ctx, c: &Client, cmd: AgentCmd) -> Result<i32> {
                             tokens(a.input_tokens),
                             tokens(a.output_tokens)
                         )),
-                    ]
+                    ];
+                    if souls {
+                        row.push(dim(&crate::agentx::soul_snippet(&a.spec.tuning).unwrap_or_default()));
+                    }
+                    row
                 })
                 .collect();
-            out(&table(
-                &[
-                    "AGENT",
-                    "ID",
-                    "MODEL",
-                    "STATE",
-                    "MODE",
-                    "ROOM",
-                    "TOKENS in/out",
-                ],
-                &rows,
-            ));
+            let mut heads = vec!["AGENT", "ID", "MODEL", "STATE", "MODE", "ROOM", "TOKENS in/out"];
+            if souls {
+                heads.push("SOUL");
+            }
+            out(&table(&heads, &rows));
         }
         AgentCmd::Stop { agent } => {
             let a = resolve_agent(c, &agent).await?;
@@ -2056,6 +2064,8 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
                 ));
             }
         }
+        // ── your own changes in the project folder (vcs.rs) ──
+        cmd @ (VcsCmd::Status { .. } | VcsCmd::Commit { .. }) => return vcs::cmd(ctx, c, cmd).await,
         // ── merges waiting for decisions (crate::merges) ──
         cmd @ (VcsCmd::Conflicts { .. }
         | VcsCmd::Pick { .. }

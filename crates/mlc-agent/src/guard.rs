@@ -21,6 +21,7 @@ pub const CORE_TOOLS: &[&str] = &[
     "merge_conflicts", "show_version", "resolve_conflict", "ask_about_conflict", "finish_merge",
     "finish_task",
     "spawn_agent", "list_children", "fire_child",
+    "run_workflow", "workflow_status", "cancel_workflow",
     "list_channels", "read_channel", "post_message",
     "memory_search", "memory_get", "memory_write",
 ];

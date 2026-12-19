@@ -352,7 +352,7 @@ pub(crate) async fn update_agent(core: &Arc<Core>, id: AgentId, patch: AgentPatc
     }
     .filter(|m| *m != info.spec.model);
     let mut effort = patch.reasoning_effort.map(|e| e.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
-    let tuning = patch.tuning.map(crate::tuning::sanitize_tuning).filter(|t| *t != info.spec.tuning);
+    let tuning = patch.tuning.map(crate::tuning::sanitize_tuning).map(clean_tuning_soul).filter(|t| *t != info.spec.tuning);
     // The stored effort is always one the final model accepts: a new model re-clamps the old choice, a new choice is
     // clamped to the model. What is left of it is what really changes (never a reason to refuse the update).
     if provider.is_some() || model.is_some() || effort.is_some() {
@@ -467,6 +467,13 @@ pub(crate) async fn remove_agent(core: &Arc<Core>, id: AgentId) -> RpcResult<()>
     }
     tracing::info!("removed agent {} ({id:?}); its branch {} stays", info.spec.name, info.branch);
     Ok(())
+}
+
+/// A stored soul is always clean (trimmed, no control characters, capped; empty becomes none). The same cleaning is
+/// idempotent with `sanitize_tuning`, so it stays right once that one also does it.
+fn clean_tuning_soul(mut t: mlc_protocol::tuning::AgentTuning) -> mlc_protocol::tuning::AgentTuning {
+    t.soul = t.soul.as_deref().and_then(mlc_protocol::tuning::clean_soul);
+    t
 }
 
 #[cfg(test)]

@@ -107,6 +107,12 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: ProvidersCmd,
     },
+    /// Workflows: phases (waves) of focused agents, each with one clear goal; the next phase starts when the last one is done.
+    #[command(visible_alias = "wf")]
+    Workflow {
+        #[command(subcommand)]
+        cmd: WorkflowCmd,
+    },
     /// Show projects with their channels, posts and agents.
     Ls { project: Option<String> },
     /// Projects (categories).
@@ -288,6 +294,23 @@ pub enum KeysCmd {
         /// Only these variables (OPEN_ROUTER_API_KEY, ...); none: every key found.
         vars: Vec<String>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum WorkflowCmd {
+    /// Start a workflow from a JSON file ("-" reads stdin): phases of tasks, one agent per task, each with a goal,
+    /// a complete instruction and an acceptance line. A vague spec is refused with what to fix.
+    Start {
+        file: String,
+        /// The project (default: the one the current directory belongs to).
+        project: Option<String>,
+    },
+    /// Workflows with their phase and progress (of one project, or all).
+    Ls { project: Option<String> },
+    /// One workflow: every phase and task with its state, agent and summary.
+    Show { id: String },
+    /// Stop a running workflow: running agents are cancelled and later phases never start.
+    Cancel { id: String },
 }
 
 #[derive(Subcommand, Debug)]
@@ -553,6 +576,10 @@ pub struct AgentSetArgs {
     /// May this agent spawn agents: on | off | default.
     #[arg(long)]
     pub spawn: Option<String>,
+    /// The agent's soul: a short text of your own that shapes its personality. "-" reads it from stdin
+    /// (a long soul stays out of shell history); "" or "none" clears it.
+    #[arg(long, allow_hyphen_values = true)]
+    pub soul: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -591,6 +618,9 @@ pub struct SpawnArgs {
     /// Open an interactive chat with the agent afterwards (follow mode: 10 minutes idle, or --for).
     #[arg(long)]
     pub chat: bool,
+    /// The agent's soul: a short text of your own that shapes its personality ("-" reads stdin). There is no default.
+    #[arg(long, allow_hyphen_values = true)]
+    pub soul: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -673,6 +703,37 @@ pub enum VcsCmd {
     Deleted { project: String },
     /// Bring back a deleted branch as it was when it was deleted (see `mlc vcs deleted`).
     Recover { project: String, branch: String },
+
+    // ── your own changes in the project folder (crate::vcs) ──
+    /// What a commit would contain: the files of the project folder that differ from what you last committed.
+    Status {
+        /// The project (default: the one the current directory belongs to).
+        project: Option<String>,
+        /// The branch a commit would go on (default main).
+        #[arg(short, long)]
+        branch: Option<String>,
+    },
+    /// Commit your own changes in the project folder: mlc vcs commit -m "what you changed".
+    ///
+    /// Only what you changed is committed. Whatever agents merged into the branch meanwhile is kept, and a file you
+    /// both changed waits for your decision instead of being overwritten (see `mlc vcs conflicts`). Without
+    /// paths every change is committed; `mlc vcs status` lists them first.
+    Commit {
+        /// What you changed. Repeat for a longer message (each -m is a paragraph). Nothing is ever opened to
+        /// write it for you.
+        #[arg(short, long, allow_hyphen_values = true, value_name = "MESSAGE")]
+        message: Vec<String>,
+        /// The branch to commit onto (default main).
+        #[arg(short, long)]
+        branch: Option<String>,
+        /// Commit every change (what happens anyway without paths).
+        #[arg(short, long, conflicts_with = "paths")]
+        all: bool,
+        /// The project (default: the one the current directory belongs to).
+        project: Option<String>,
+        /// Commit only these files or folders (relative to where you are, or absolute).
+        paths: Vec<String>,
+    },
 
     // ── merges waiting for decisions (docs/VCS_FINGERPRINT_PLAN.md §6) ──
     /// Merges waiting for a decision, one line per file and version.

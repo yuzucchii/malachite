@@ -184,11 +184,45 @@ fn importing_detected_keys_saves_them_into_slots(cx: &mut TestAppContext) {
         assert_eq!(p.keys.active.as_deref(), Some("default"));
     });
 
-    // Everything else that is detected (Brave Search); nothing is imported twice.
+    // Everything else that is detected (Brave Search, Firecrawl, and DeepSeek's key that is switched off);
+    // nothing is imported twice.
     let t = store.update(cx, |s, cx| s.import_keys(Vec::new(), cx));
-    assert_eq!(run(cx, t).unwrap(), 1);
+    assert_eq!(run(cx, t).unwrap(), 3);
     let t = store.update(cx, |s, cx| s.import_keys(Vec::new(), cx));
     assert_eq!(run(cx, t).unwrap(), 0);
+}
+
+#[gpui::test]
+fn a_key_found_in_a_shell_file_is_used_only_while_its_switch_is_on(cx: &mut TestAppContext) {
+    let (_src, store) = connected(cx);
+    let ds = hosted("deepseek");
+    let detected = |store: &Entity<AppStore>, cx: &mut TestAppContext, p: &ProviderId| {
+        store.read_with(cx, |s, _| s.provider(p).unwrap().keys.detected.iter().map(|d| d.enabled).collect::<Vec<_>>())
+    };
+    // The owner asked for OpenRouter, Brave and Firecrawl to work from a shell file; DeepSeek's key waits for its switch.
+    assert_eq!(detected(&store, cx, &ds), [false]);
+    assert_eq!(slot_ids(&store, cx, &ds), ["personal", "work"], "a key that is switched off is not one of the slots");
+    for auto in ["openrouter", "brave-search", "firecrawl"] {
+        let id = ProviderId::from_slug(auto);
+        assert_eq!(detected(&store, cx, &id), [true], "{auto}");
+    }
+    assert!(store.read_with(cx, |s, _| s.provider(&ProviderId::OpenRouter).unwrap().keys.signin_available), "OpenRouter signs in");
+    assert!(store.read_with(cx, |s, _| s.provider(&ds).unwrap().keys.signed_in.is_none()));
+
+    let t = store.update(cx, |s, cx| s.use_detected_key(ds.clone(), true, cx));
+    run(cx, t).unwrap();
+    assert_eq!(detected(&store, cx, &ds), [true]);
+    assert_eq!(slot_ids(&store, cx, &ds), ["personal", "work", "deepseek-api-key"]);
+    assert_eq!(active(&store, cx, &ds).as_deref(), Some("personal"), "switching a key on does not take over");
+
+    let t = store.update(cx, |s, cx| s.use_detected_key(ds.clone(), false, cx));
+    run(cx, t).unwrap();
+    assert_eq!(slot_ids(&store, cx, &ds), ["personal", "work"]);
+
+    // Nothing was found for Groq: the daemon's refusal comes back as text, without a toast.
+    let t = store.update(cx, |s, cx| s.use_detected_key(hosted("groq"), true, cx));
+    assert!(run(cx, t).unwrap_err().contains("no key for"));
+    store.read_with(cx, |s, _| assert!(s.last_error.is_none()));
 }
 
 #[gpui::test]

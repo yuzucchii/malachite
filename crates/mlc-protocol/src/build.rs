@@ -49,12 +49,42 @@ pub mod caps {
     /// `Request::Quiesce` / `Request::Resume`.
     pub const QUIESCE: &str = "quiesce";
 
+    /// The provider, key, sign-in and catalog requests (docs/specs/providers.md).
+    pub const PROVIDERS_V1: &str = "providers.v1";
+    /// Per-agent tuning (effort, context, guardrails), firing and summaries.
+    pub const AGENTS_TUNING_V1: &str = "agents.tuning.v1";
+    /// An editable soul for every agent.
+    pub const SOULS_V1: &str = "souls.v1";
+    /// Workflows: phases (waves) of agents with a purpose and a goal each.
+    pub const WORKFLOWS_V1: &str = "workflows.v1";
+    /// Humans commit to the version control themselves (`mlc vcs commit -m`).
+    pub const VCS_HUMAN_V1: &str = "vcs.human.v1";
+
     /// Everything mlcd provides.
-    pub const DAEMON: &[&str] = &[BUILD_INFO, MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, QUIESCE];
+    pub const DAEMON: &[&str] =
+        &[BUILD_INFO, MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, QUIESCE, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, WORKFLOWS_V1, VCS_HUMAN_V1];
     /// What the GUI uses (it hides a feature when the daemon lacks the capability).
-    pub const UI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS, UPDATES_V1];
+    pub const UI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, WORKFLOWS_V1];
     /// What the CLI uses.
-    pub const CLI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS];
+    pub const CLI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, WORKFLOWS_V1, VCS_HUMAN_V1];
+
+    /// What a capability is, in words for a person (`None`: not one this build knows). The id stays in the
+    /// message beside it: it is what a bug report and a search need.
+    pub fn describe(cap: &str) -> Option<&'static str> {
+        Some(match cap {
+            BUILD_INFO => "version reporting",
+            MANAGE_V1 => "renaming, deleting, forking and browsing files",
+            CHANNEL_ICONS => "channel icons",
+            UPDATES_V1 => "updates",
+            QUIESCE => "pausing agents for an update",
+            PROVIDERS_V1 => "providers, sign-in and API keys",
+            AGENTS_TUNING_V1 => "agent tuning, firing and summaries",
+            SOULS_V1 => "agent souls",
+            WORKFLOWS_V1 => "workflows with phases of agents",
+            VCS_HUMAN_V1 => "committing by hand",
+            _ => return None,
+        })
+    }
 }
 
 /// What a binary is. See docs/specs/updates.md §3.1.
@@ -145,7 +175,14 @@ impl Compat {
         Some(match self {
             Compat::Ok => return None,
             Compat::Degraded { missing } => {
-                format!("{peer} lacks features this build uses ({}): update or restart it.", missing.join(", "))
+                let named: Vec<String> = missing
+                    .iter()
+                    .map(|c| match caps::describe(c) {
+                        Some(words) => format!("{words} [{c}]"),
+                        None => c.clone(),
+                    })
+                    .collect();
+                format!("{peer} lacks features this build uses ({}): update or restart it.", named.join(", "))
             }
             Compat::PeerTooOld { need, have } => {
                 format!("{peer} is too old for this build (needs api {need}, has {have}): update or restart it.")

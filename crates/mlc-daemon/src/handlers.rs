@@ -12,6 +12,10 @@ use mlc_protocol::*;
 use mlc_vcs::MAIN_BRANCH;
 use std::sync::Arc;
 
+// A person's own commit (status and commit); a path attribute because `lib.rs` is not this package's to edit.
+#[path = "vcs_human.rs"]
+mod vcs_human;
+
 fn auth_err(e: AuthError) -> RpcError {
     let code = match &e {
         AuthError::NotConfigured(_) | AuthError::NoOAuth { .. } | AuthError::Config(_) => ErrorCode::BadRequest,
@@ -68,6 +72,8 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         // ── letting agents go, summary on request ──
         req @ (Request::FireAgent { .. } | Request::RehireAgent { .. }) => return crate::fire::handle(core, req).await,
         Request::SummarizeAgent { agent } => return crate::compaction::compact_now(core, agent).await,
+        // ── workflows: phases of focused tasks ──
+        req @ (Request::StartWorkflow { .. } | Request::ListWorkflows { .. } | Request::CancelWorkflow { .. }) => return crate::workflow::handle(core, req).await,
         Request::Subscribe { .. } | Request::Unsubscribe { .. } => Response::Ok,
         Request::Shutdown => {
             core.request_shutdown();
@@ -307,6 +313,9 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
             Response::BranchRecovered(blocking(move || rt.repo.recover_branch(&name).map_err(vcs_err)).await?)
         }
 
+        // A person commits what they changed in the project folder (docs in `vcs_human.rs`).
+        req @ (Request::VcsStatus { .. } | Request::VcsCommit { .. }) => return vcs_human::handle(core, req).await,
+
         // ── auth / models ──
         Request::AuthStatus => Response::AuthStatus(backends::auth_status(core)),
         Request::Login { provider } => login(core, provider).await?,
@@ -346,7 +355,9 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
                     return Err(RpcError::bad_request(format!("{} must be a whole number of at least 1", lifecycle::MAX_ONLINE_SETTING)));
                 }
                 core.store.set_setting(&key, &value)?;
-                if key == CUSTOM_PROVIDERS_SETTING {
+                // A base URL set through the generic request must take effect like the dedicated one does:
+                // backends hold the URL they were built with.
+                if key == CUSTOM_PROVIDERS_SETTING || (key.starts_with("providers.") && key.ends_with(".base_url")) {
                     backends::reload_backends(core);
                 }
                 if key == lifecycle::MAX_ONLINE_SETTING {

@@ -10,6 +10,7 @@ use mlc_protocol::{
     PermissionMode, PermissionRequest, PermissionResolution, PermissionSubject, PolicyDecision, Room, SymbolHit,
 };
 use mlc_protocol::{MemoryId, MemoryRecord, MemorySearchResult, MessageId, NewMemory};
+use mlc_protocol::{WorkflowSpec, WorkflowStatus};
 use mlc_protocol::{AgentStats, ChildInfo, EffectiveTuning, FetchRequest, FetchedPage, SearchQuery, SearchResults, SpawnChild, StoredSummary, WebAvail};
 use mlc_protocol::subzero::UiBuild;
 use mlc_protocol::{CandidateRef, ConflictChoice, PendingMerge, VersionContents};
@@ -367,6 +368,16 @@ pub trait AgentEnv: Send + Sync + 'static {
 
     /// Let go of a child (`child` is `@name`). Only the parent may.
     async fn fire_child(&self, _ctx: &AgentCtx, _child: &str, _reason: &str) -> Result<ChildInfo> { Err(anyhow::anyhow!("firing agents is not available here")) }
+
+    /// Start a workflow in `ctx.agent`'s project (`run_workflow`): phases of focused tasks, one agent each. The daemon
+    /// validates the spec ([`WorkflowSpec::validate`]) and enforces the limits.
+    async fn start_workflow(&self, _ctx: &AgentCtx, _spec: WorkflowSpec) -> Result<WorkflowStatus> { Err(anyhow::anyhow!("workflows are not available here")) }
+
+    /// The workflows `ctx.agent` started.
+    async fn workflows(&self, _ctx: &AgentCtx) -> Result<Vec<WorkflowStatus>> { Ok(Vec::new()) }
+
+    /// Cancel a workflow `ctx.agent` started.
+    async fn cancel_workflow(&self, _ctx: &AgentCtx, _id: &str) -> Result<()> { Err(anyhow::anyhow!("workflows are not available here")) }
 
     /// Which web tools are configured (a search key and/or a page reader).
     fn web_tools(&self) -> WebAvail { WebAvail::default() }

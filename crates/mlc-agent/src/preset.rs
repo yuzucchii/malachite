@@ -6,6 +6,9 @@
 //! * Moderate: terse and imperative, numbered rules a small model can follow without reasoning about them.
 //! * High: Moderate plus the harness guide for building widgets and the GUI, as one stable (cacheable) block.
 //!
+//! Every preset carries the orchestration guidance (clear purpose, phases, targeted tasks for spawned agents), sized
+//! to its audience: one paragraph for Basic, six numbered rules for Moderate, worked examples in the High guide.
+//!
 //! The words live in `prompts/{basic,moderate}.md` (`include_str!`), split into `@@name` segments; this module
 //! fills the few per-agent values in and joins the segments. Providers cache the prefix of a request, so the result
 //! is a pure function of its inputs: no clock, no randomness, no map iteration.
@@ -55,6 +58,7 @@ fn assemble(preset: GuardrailPreset, external: bool, ctx: &AgentCtx, opts: &Prom
         parts.push(pick(&format!("rules{sfx}")));
     }
     parts.push(pick("facts"));
+    parts.push(pick("orchestration"));
     parts.push(pick("merges"));
     parts.push(pick(&format!("tools{sfx}")));
     if is_system_workspace(&ctx.workdir) {
@@ -228,7 +232,7 @@ mod tests {
                 system_prompt(GuardrailPreset::Moderate, &c, &PromptOptions::default())
             };
             let tokens = estimate_tokens(without_tools(&p));
-            assert!(tokens < 700, "Moderate (external: {external}) is {tokens} tokens without the tool list");
+            assert!(tokens < 950, "Moderate (external: {external}) is {tokens} tokens without the tool list");
         }
     }
 
@@ -237,13 +241,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let c = ctx(dir.path());
         let text = system_prompt(GuardrailPreset::Basic, &c, &PromptOptions::default());
-        let p = text.to_lowercase();
-        for word in ["first,", "step 1", "checklist", "1. ", "you must always", "before you edit", "read the file first"] {
+        // The spawning paragraph is the one place Basic is told how to organise work (it is a deliberate
+        // exception: handing out vague tasks is the failure it prevents); everywhere else Basic is not lectured.
+        let paragraph = segment(BASIC, "orchestration");
+        let p = text.to_lowercase().replace(&render(paragraph, &[("p", "")]).to_lowercase(), "");
+        assert!(p.len() < text.len(), "the orchestration paragraph is in Basic's prompt");
+        for word in ["first,", "step 1", "checklist", "1. ", "you must always", "before you edit", "read the file first", "phase", "wave", "acceptance"] {
             assert!(!p.contains(word), "Basic must not say how to work ({word:?}):\n{p}");
         }
         let tokens = estimate_tokens(without_tools(&text));
-        // The merge guideline alone is ~270 tokens (the harness needs it in the prompt); the rest stays small.
-        assert!(tokens <= 750, "Basic is {tokens} tokens without the tool list");
+        // The merge guideline alone is ~270 tokens (the harness needs it in the prompt); the spawning paragraph ~170 more; the rest stays small.
+        assert!(tokens <= 950, "Basic is {tokens} tokens without the tool list");
         // Moderate is where the process lives.
         let m = system_prompt(GuardrailPreset::Moderate, &c, &PromptOptions::default());
         assert!(m.contains("1. ") && m.contains("Read a file before you edit it"));
@@ -323,8 +331,8 @@ mod tests {
     #[test]
     fn segments_are_found_and_missing_ones_are_empty() {
         for (file, names) in [
-            (BASIC, &["identity", "identity_external", "facts", "merges", "tools", "tools_external"][..]),
-            (MODERATE, &["identity", "identity_external", "rules", "rules_external", "facts", "merges", "tools", "tools_external"][..]),
+            (BASIC, &["identity", "identity_external", "facts", "orchestration", "merges", "tools", "tools_external"][..]),
+            (MODERATE, &["identity", "identity_external", "rules", "rules_external", "facts", "orchestration", "merges", "tools", "tools_external"][..]),
         ] {
             for n in names {
                 assert!(!segment(file, n).is_empty(), "segment {n} missing");

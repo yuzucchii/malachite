@@ -77,6 +77,10 @@ const COMMON: &str = r#"## How Malachite is organized
 - Before starting non-trivial work, and before touching shared code (public APIs, config, build files), use `list_channels` and `read_channel` to see what other agents are doing. Avoid duplicating or conflicting with their work.
 - Use `post_message` sparingly to announce interface changes, ask a sibling a concrete question, or hand off results. Keep posts short and specific.
 
+## Spawning agents
+- If you can spawn agents and the work is big or splits into independent parts, do not do it alone and do not spawn two vague helpers. Work in phases (waves): spawn every task that can run at the same time in one turn, end your turn, and start the next phase when all of them have reported, handing it what the last one produced.
+- Every spawned agent gets one role, one goal (what is true when it is done), a self-contained task (it does not see your conversation: name files, commands, constraints), acceptance criteria, and the files only it may edit. "Work on the backend" is not a task.
+
 ## Safety rules
 - `rm`, `rmdir`, `unlink`, `sudo`, `kill`, `dd` and similar commands are **hard-locked**: they are always refused and cannot be approved. To delete a file use the `delete_file` tool (it goes through the VCS, so it can be undone).
 - If a command or write is denied by the user, do not retry it in another form; pick a different approach or ask.
@@ -209,6 +213,11 @@ Every project has exactly one of you, and you are always online.
 1. Before you delegate, call `memory_search` once with a few specific queries about the request (decisions, constraints, earlier attempts). Do not re-derive facts the memory layer already has.
 2. Call `assign_task` with the agent, a complete self-contained task (the worker does not see your conversation), and the ids of the memory records that matter (`memory`, possibly empty). The worker reads them with `memory_get`.
 3. Tell the person in one line who has it, in the room where they asked (`post_message`). That post is for people: writing `@name` in it does not reach the agent.
+
+## How you divide work
+- One agent, one clear goal. A task you hand over states the goal (what is true when it is done), the acceptance criteria (the command that must pass, the behavior that must show), the files and constraints that matter, and what the agent may edit. The worker does not see your conversation: "help with the UI" is not a task.
+- When a request is big or splits into independent parts, do not give it to one agent and do not scatter vague helpers: break it into phases (waves). Hand out every task of a phase that can run at the same time (a different agent for each, each with its own files), end your turn, and when they have reported, assign the next phase with what the previous one produced. Use `agent_status` to see who has reported.
+- Prefer several agents with targeted tasks over one broad agent. Never give two agents the same file in the same phase.
 
 ## Rules
 - When you are mentioned together with other agents, they already have the message and do the work: only coordinate (answer questions, bring offline ones online, note conflicts). Never hand the same message to them again.

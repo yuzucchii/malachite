@@ -58,6 +58,7 @@ mod subzero;
 mod system;
 mod tuning; // providers §5, §7: effort, presets, per-agent tuning
 mod updates; // updates §8: the update service
+mod workflow; // phases of focused tasks: workflows
 
 pub use backends::{API_KEY_SETTING_PREFIX, CUSTOM_PROVIDERS_SETTING};
 pub use config::DaemonConfig;
@@ -130,6 +131,7 @@ impl Daemon {
         if std::env::var_os("MLC_SHELL_HOME").is_none_or(|h| h.is_empty()) && cfg.data_dir != mlc_protocol::paths::data_dir() {
             auth.set_shell_home(None);
         }
+        backends::install_shell_key_policy(&auth, &store);
         let backends = backends::build_backends(&cfg, &auth, &backends::load_custom(&store));
 
         let socket = cfg.socket.clone();
@@ -153,6 +155,7 @@ impl Daemon {
         updates::start(&core);
         defaults::start(&core);
         catalog::start(&core); // providers §4: the OpenRouter catalog refresh
+        workflow::start(&core); // workflows: picks up what a restart left
         let gc_sched = gc::start(&core);
 
         // ── background tasks ──
@@ -163,8 +166,7 @@ impl Daemon {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
-                let c = ck_core.clone();
-                let _ = tokio::task::spawn_blocking(move || c.checkpoint_live()).await;
+                ck_core.checkpoint_if_dirty().await;
             }
         });
         let run_core = core.clone();

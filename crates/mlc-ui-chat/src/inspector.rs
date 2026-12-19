@@ -6,9 +6,10 @@ use std::rc::Rc;
 use gpui::{
     App, Bounds, Context, Div, Entity, FontWeight, Hsla, KeyDownEvent, Pixels, Point, SharedString, Window, div, point, prelude::*, px,
 };
-use mlc_protocol::{AgentId, AgentInfo, AgentStats, Millis};
+use mlc_protocol::tuning::{SOUL_MAX_CHARS, clean_soul};
+use mlc_protocol::{AgentId, AgentInfo, AgentPatch, AgentSpec, AgentStats, Millis};
 use mlc_ui_kit::{Button, ButtonSize, InputEvent, TextInput, icons};
-use mlc_ui_state::AppStore;
+use mlc_ui_state::{AppStore, Surface};
 use mlc_ui_theme::ActiveTheme;
 
 pub(crate) fn row() -> Div {
@@ -128,6 +129,205 @@ pub(crate) fn notice(icon: &'static str, title: &'static str, detail: impl Into<
         )
 }
 
+// ─────────────────────────────── an agent's soul ───────────────────────────────
+
+/// The soul as it is shown in the empty field.
+const SOUL_PLACEHOLDER: &str = "Optional. A few lines that shape this agent's personality, e.g. \"Dry, terse, allergic to hype. Asks one sharp question when something is unclear.\"";
+
+/// `412 / 800`. (The create and edit dialogs in `mlc-ui-nav` show the same counter; the two crates never import each
+/// other, so the few lines are written twice.)
+pub(crate) fn soul_counter(text: &str) -> String {
+    format!("{} / {SOUL_MAX_CHARS}", text.chars().count())
+}
+
+/// The text cut to the soul limit when it is over it (`None`: it fits).
+pub(crate) fn soul_cap(text: &str) -> Option<String> {
+    let end = text.char_indices().nth(SOUL_MAX_CHARS).map(|(i, _)| i)?;
+    Some(text[..end].to_owned())
+}
+
+/// What to send to give `spec` the soul `text`: its whole tuning with only the soul replaced (everything else the
+/// agent has stays), or `None` when the text is the soul it already has (a busy agent refuses any change, so an
+/// untouched editor must send nothing).
+pub(crate) fn soul_patch(spec: &AgentSpec, text: &str) -> Option<AgentPatch> {
+    let soul = clean_soul(text);
+    if soul == spec.tuning.soul_text() {
+        return None;
+    }
+    let mut tuning = spec.tuning.clone();
+    tuning.soul = soul;
+    Some(AgentPatch { tuning: Some(tuning), ..Default::default() })
+}
+
+/// The Soul block of an agent's inspector: the text, or "No soul yet", and a quick editor in place. The full
+/// dialog (model, tuning and soul) is the nav panel's "Model and tuning…".
+pub struct SoulPanel {
+    agent: AgentId,
+    input: Entity<TextInput>,
+    editing: bool,
+    busy: bool,
+    error: Option<String>,
+}
+
+impl SoulPanel {
+    pub fn new(agent: AgentId, cx: &mut Context<Self>) -> Self {
+        // Empty unless the agent has a soul; the placeholder is a hint, never a value.
+        let input = cx.new(|cx| {
+            TextInput::multi_line(cx)
+                .field("Soul")
+                .placeholder(SOUL_PLACEHOLDER)
+                .bordered(true)
+                .rows(3, 6)
+                .submit_on_enter(false)
+        });
+        cx.subscribe(&input, |this, input, ev: &InputEvent, cx| {
+            if !matches!(ev, InputEvent::Changed) {
+                return;
+            }
+            this.error = None;
+            // Over the limit (typed or pasted): cut it; that arrives here again as one more change.
+            let capped = soul_cap(input.read(cx).text());
+            if let Some(capped) = capped {
+                input.update(cx, |i, cx| i.set_text(capped, cx));
+            }
+            cx.notify();
+        })
+        .detach();
+        Self { agent, input, editing: false, busy: false, error: None }
+    }
+
+    fn spec(&self, cx: &App) -> Option<AgentSpec> {
+        AppStore::global(cx).read(cx).agents.get(&self.agent).map(|a| a.spec.clone())
+    }
+
+    /// Open the editor on the agent's current soul.
+    pub fn edit(&mut self, cx: &mut Context<Self>) {
+        let Some(spec) = self.spec(cx) else { return };
+        let text = spec.tuning.soul.clone().unwrap_or_default();
+        self.input.update(cx, |i, cx| i.set_text(text, cx));
+        self.editing = true;
+        self.error = None;
+        cx.notify();
+    }
+
+    /// Close the editor; nothing is sent.
+    pub fn cancel(&mut self, cx: &mut Context<Self>) {
+        self.editing = false;
+        self.error = None;
+        cx.notify();
+    }
+
+    /// Empty the editor (saving then removes the soul).
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.input.update(cx, |i, cx| i.clear(cx));
+    }
+
+    /// Send the typed soul. The editor closes once the daemon accepted; an unchanged soul sends nothing.
+    pub fn save(&mut self, cx: &mut Context<Self>) {
+        if self.busy || !self.editing {
+            return;
+        }
+        let Some(spec) = self.spec(cx) else { return };
+        let Some(patch) = soul_patch(&spec, self.input.read(cx).text()) else {
+            self.cancel(cx);
+            return;
+        };
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let agent = self.agent;
+        let task = AppStore::global(cx).update(cx, |s, cx| s.update_agent(agent, patch, cx));
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match res {
+                    Ok(_) => this.editing = false,
+                    Err(e) => this.error = Some(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+impl Render for SoulPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let store = AppStore::global(cx);
+        let (soul, can_edit) = {
+            let s = store.read(cx);
+            let Some(a) = s.agents.get(&self.agent) else { return div().into_any_element() };
+            (a.spec.tuning.soul_text(), s.can_rename(&Surface::Agent(self.agent)))
+        };
+        let t = cx.theme();
+        let c = &t.colors;
+        let id = self.agent;
+        let heading = row()
+            .gap(px(8.))
+            .child(div().flex_1().min_w_0().font_weight(FontWeight::SEMIBOLD).text_color(c.text).child("Soul"))
+            .when(!self.editing && can_edit, |d| {
+                d.child(
+                    Button::subtle(SharedString::from(format!("edit-soul-{id}")), "Edit")
+                        .size(ButtonSize::Sm)
+                        .icon(icons::PENCIL)
+                        .on_click(cx.listener(|this, _, _, cx| this.edit(cx))),
+                )
+            });
+        let body = if self.editing {
+            let text = self.input.read(cx).text().to_owned();
+            let full = text.chars().count() >= SOUL_MAX_CHARS;
+            column()
+                .gap(px(6.))
+                .child(self.input.clone())
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .child(div().flex_1().min_w_0().text_color(c.text_muted).child("No default soul: this is yours."))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(if full { c.warning } else { c.text_muted })
+                                .child(soul_counter(&text))
+                                .debug_selector(|| "soul-counter".into()),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .child(
+                            Button::primary(SharedString::from(format!("save-soul-{id}")), if self.busy { "Saving…" } else { "Save" })
+                                .size(ButtonSize::Sm)
+                                .disabled(self.busy)
+                                .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+                        )
+                        .child(
+                            Button::ghost(SharedString::from(format!("cancel-soul-{id}")), "Cancel")
+                                .size(ButtonSize::Sm)
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                        )
+                        .child(
+                            Button::ghost(SharedString::from(format!("clear-soul-{id}")), "Clear")
+                                .size(ButtonSize::Sm)
+                                .disabled(text.is_empty())
+                                .on_click(cx.listener(|this, _, _, cx| this.clear(cx))),
+                        ),
+                )
+                .when_some(self.error.clone(), |d, e| {
+                    d.child(row().gap(px(8.)).items_start().text_color(c.warning).child(glyph(icons::WARNING, c.warning)).child(div().flex_1().min_w_0().child(e)))
+                })
+        } else {
+            match soul {
+                Some(text) => column().child(
+                    div().min_w_0().text_color(c.text_muted).line_height(t.metrics.text_xs + px(6.)).child(text).debug_selector(|| "soul-text".into()),
+                ),
+                None => column().child(div().text_color(c.text_muted).child("No soul yet: give it one").debug_selector(|| "soul-empty".into())),
+            }
+        };
+        column().gap(px(8.)).text_size(t.metrics.text_xs).child(heading).child(body).into_any_element()
+    }
+}
+
 // ─────────────────────────── an agent's performance ───────────────────────────
 
 /// `2026-12-18` (UTC: the chat crate has no time-zone database, and a day is all the line needs).
@@ -172,6 +372,8 @@ pub struct PerformancePanel {
     confirming: bool,
     busy: bool,
     error: Option<String>,
+    /// The Soul block above the numbers: the inspector's one agent panel (the chat view only knows this entity).
+    soul: Entity<SoulPanel>,
 }
 
 impl PerformancePanel {
@@ -185,7 +387,8 @@ impl PerformancePanel {
             }
         })
         .detach();
-        Self { agent, reason, confirming: false, busy: false, error: None }
+        let soul = cx.new(|cx| SoulPanel::new(agent, cx));
+        Self { agent, reason, confirming: false, busy: false, error: None, soul }
     }
 
     /// Show the reason field and the "Fire" / "Keep" buttons.
@@ -350,14 +553,14 @@ impl Render for PerformancePanel {
                 })
                 .child(row().child(fire))
         };
-        column()
+        let performance = column()
             .gap(px(8.))
             .text_size(t.metrics.text_xs)
             .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c.text).child("Performance"))
             .child(Self::lines(&a, cx))
             .child(tail)
-            .when_some(self.error.clone(), |d, e| d.child(warning(e.into())))
-            .into_any_element()
+            .when_some(self.error.clone(), |d, e| d.child(warning(e.into())));
+        column().gap(px(16.)).child(self.soul.clone()).child(performance).into_any_element()
     }
 }
 
@@ -396,7 +599,7 @@ mod tests {
             mlc_ui_kit::init(cx);
             AppStore::init(src.clone(), cx)
         });
-        for _ in 0..400 {
+        for _ in 0..2000 {
             cx.run_until_parked();
             if store.read_with(cx, |s, _| s.agents.len() >= 2) {
                 break;
@@ -408,7 +611,7 @@ mod tests {
     }
 
     fn wait(cx: &mut TestAppContext, mut done: impl FnMut(&TestAppContext) -> bool) {
-        for _ in 0..400 {
+        for _ in 0..2000 {
             cx.run_until_parked();
             if done(cx) {
                 return;
@@ -416,6 +619,82 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         panic!("condition not reached");
+    }
+
+    fn spec_with_soul(soul: Option<&str>) -> AgentSpec {
+        let mut spec = AgentSpec {
+            name: "Edith".into(),
+            provider: mlc_protocol::ProviderId::OpenRouter,
+            model: "m".into(),
+            system_prompt: None,
+            permission_mode: mlc_protocol::PermissionMode::WorkspaceWrite,
+            reasoning_effort: Some("high".into()),
+            tuning: Default::default(),
+        };
+        spec.tuning.guardrails = Some(mlc_protocol::tuning::GuardrailPreset::Moderate);
+        spec.tuning.soul = soul.map(str::to_owned);
+        spec
+    }
+
+    #[test]
+    fn a_soul_patch_changes_only_the_soul_and_only_when_it_differs() {
+        assert!(soul_patch(&spec_with_soul(None), "  ").is_none());
+        assert!(soul_patch(&spec_with_soul(Some("Dry.")), "Dry.\r\n").is_none());
+        let typed = soul_patch(&spec_with_soul(None), " Warm. ").unwrap().tuning.unwrap();
+        assert_eq!(typed.soul.as_deref(), Some("Warm."));
+        assert_eq!(typed.guardrails, Some(mlc_protocol::tuning::GuardrailPreset::Moderate), "the other tuning stays");
+        let cleared = soul_patch(&spec_with_soul(Some("Dry.")), "").unwrap().tuning.unwrap();
+        assert_eq!(cleared.soul, None);
+        assert_eq!(soul_counter("héllo"), "5 / 800");
+        assert_eq!(soul_cap(&"x".repeat(SOUL_MAX_CHARS)), None);
+        assert_eq!(soul_cap(&"é".repeat(SOUL_MAX_CHARS + 5)).map(|s| s.chars().count()), Some(SOUL_MAX_CHARS));
+    }
+
+    /// Both states draw; the quick editor sends a patch for a typed soul, nothing for an untouched one, and a cleared
+    /// soul removes it; the editor is capped at the limit.
+    #[gpui::test]
+    fn the_soul_block_shows_both_states_and_edits_in_place(cx: &mut TestAppContext) {
+        let (store, agent) = connected(cx);
+        let (panel, vcx) = cx.add_window_view(|_, cx| SoulPanel::new(agent, cx));
+        vcx.run_until_parked();
+        // The seeded agent has no soul (and none is made up).
+        assert!(store.read_with(vcx, |s, _| s.agents[&agent].spec.tuning.soul.is_none()));
+        assert!(vcx.debug_bounds("soul-empty").is_some(), "No soul yet: give it one");
+        assert!(vcx.debug_bounds("soul-text").is_none());
+
+        // Untouched editor: Save sends nothing and closes.
+        panel.update(vcx, |p, cx| p.edit(cx));
+        assert!(panel.read_with(vcx, |p, cx| p.input.read(cx).text().is_empty()), "nothing is pre-filled");
+        panel.update(vcx, |p, cx| p.save(cx));
+        assert!(!panel.read_with(vcx, |p, _| p.editing));
+
+        // A typed soul reaches the agent; the other tuning stays; the block shows it.
+        panel.update(vcx, |p, cx| {
+            p.edit(cx);
+            p.input.update(cx, |i, cx| i.set_text(" Dry.\nTerse. ", cx));
+        });
+        vcx.run_until_parked();
+        panel.update(vcx, |p, cx| p.save(cx));
+        wait(vcx, |cx| store.read_with(cx, |s, _| s.agents[&agent].spec.tuning.soul.is_some()));
+        wait(vcx, |cx| !panel.read_with(cx, |p, _| p.editing));
+        assert_eq!(store.read_with(vcx, |s, _| s.agents[&agent].spec.tuning.soul.clone()).as_deref(), Some("Dry.\nTerse."));
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("soul-text").is_some(), "the soul is shown");
+        assert!(vcx.debug_bounds("soul-empty").is_none());
+
+        // The editor starts from the soul and cuts a paste at the limit.
+        panel.update(vcx, |p, cx| p.edit(cx));
+        assert_eq!(panel.read_with(vcx, |p, cx| p.input.read(cx).text().to_owned()), "Dry.\nTerse.");
+        panel.update(vcx, |p, cx| p.input.update(cx, |i, cx| i.set_text("y".repeat(SOUL_MAX_CHARS + 50), cx)));
+        vcx.run_until_parked();
+        assert_eq!(panel.read_with(vcx, |p, cx| p.input.read(cx).text().chars().count()), SOUL_MAX_CHARS);
+        assert!(vcx.debug_bounds("soul-counter").is_some());
+
+        // Cleared: the soul goes.
+        panel.update(vcx, |p, cx| p.clear(cx));
+        vcx.run_until_parked();
+        panel.update(vcx, |p, cx| p.save(cx));
+        wait(vcx, |cx| store.read_with(cx, |s, _| s.agents[&agent].spec.tuning.soul.is_none()));
     }
 
     #[gpui::test]

@@ -27,6 +27,7 @@
 //! * Providers and agent tuning (docs/specs/providers.md): [`providers`] (the catalog of about 135 providers),
 //!   [`keys`] (API key slots), [`reasoning`] (model capabilities and effort levels), [`tuning`] (guardrail presets,
 //!   fast mode, compaction, spawning, firing) and [`web`] (search and fetch for agents).
+//! * Workflows: [`workflow`] (phases of focused tasks, one agent each, validated for clarity).
 //!
 //! Changing anything here is a cross-team change: keep it additive.
 
@@ -55,6 +56,7 @@ pub mod tuning;
 pub mod update;
 pub mod web;
 pub mod wire;
+pub mod workflow;
 
 pub use ids::*;
 pub use memory::*;
@@ -73,6 +75,9 @@ pub use reasoning::{FastCaps, FastKind, ModelCaps, ModelPrice, ReasoningCaps};
 pub use tuning::{
     AgentMeta, AgentStats, AgentTuning, ChildInfo, CompactTuning, CompactionPolicy, EffectiveTuning, Fired, GuardrailPreset, PresetSource,
     RoutePin, SpawnChild, SpawnLimits, Speed, StoredSummary, WebAvail,
+};
+pub use workflow::{
+    OnFailure, PhaseSpec, PhaseState, PhaseStatus, TaskSpec, TaskState, TaskStatus, WorkflowId, WorkflowSpec, WorkflowState, WorkflowStatus,
 };
 pub use web::{FetchRequest, FetchedPage, SearchHit, SearchQuery, SearchResults, WebSource};
 pub use mention::{MentionOutcome, MentionedBy, PostResult};

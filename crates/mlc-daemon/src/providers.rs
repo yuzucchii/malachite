@@ -1,6 +1,7 @@
 //! Provider and key requests (docs/specs/providers.md §3–§6). **Owner: package N1 (`key-rpcs`).**
 //!
-//! `ListProviders`, `SetKey`, `RemoveKey`, `UseKey`, `TestKey`, `SetProviderConfig`, `ImportDetectedKeys`: built on
+//! `ListProviders`, `SetKey`, `RemoveKey`, `UseKey`, `TestKey`, `SetProviderConfig`, `ImportDetectedKeys`,
+//! `UseDetectedKey`: built on
 //! `mlc_auth` (key slots, shell-file detection) and the catalog in `mlc_protocol::providers`. After every change the
 //! affected provider's state is pushed as `Event::ProviderChanged` and the backends are rebuilt
 //! (`crate::backends::reload_backends`).
@@ -12,7 +13,10 @@
 //!
 //! Settings written here (the table is the daemon's own, not the key store):
 //! * `providers.<name>.base_url`: another API root for the provider (the backend registry reads it too);
-//! * `providers.<name>.check.<slot>`: the last [`KeyCheck`] of a slot.
+//! * `providers.<name>.check.<slot>`: the last [`KeyCheck`] of a slot;
+//! * `providers.<name>.use_shell_key`: the person's switch for a key found in the environment or a shell file
+//!   (`UseDetectedKey`). A key found there is listed but is not used, and is not a sign-in, until it is switched on;
+//!   only OpenRouter, Brave Search and Firecrawl start on (`mlc_protocol::keys::AUTO_SHELL_KEYS`).
 //!
 //! `<name>` is the catalog slug (`openrouter`, `xai`, `groq`).
 
@@ -50,6 +54,7 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         Request::TestKey { provider, slot } => test_key(core, provider, slot).await,
         Request::SetProviderConfig { provider, base_url } => set_config(core, provider, base_url).await,
         Request::ImportDetectedKeys { vars } => import(core, vars).await,
+        Request::UseDetectedKey { provider, enabled } => use_detected_key(core, provider, enabled).await,
         _ => Err(RpcError::internal("not a provider request")),
     }
 }
@@ -150,14 +155,14 @@ fn all_specs(core: &Core, custom: &[CustomProviderConfig], include_non_chat: boo
 struct Ctx {
     settings: Settings,
     custom: Vec<CustomProviderConfig>,
-    /// An OpenRouter key exists (stored, in the environment or detected in a shell file): providers without a key of their own are reached through it.
+    /// An OpenRouter key is usable (stored, or detected and switched on): providers without a key of their own are reached through it.
     openrouter_key: bool,
 }
 
 impl Ctx {
     fn load(core: &Core) -> Self {
         let or = core.auth.key_slots(&ProviderId::OpenRouter);
-        Ctx { settings: Settings::load(core), custom: crate::backends::load_custom(&core.store), openrouter_key: or.has_key() || !or.detected.is_empty() }
+        Ctx { settings: Settings::load(core), custom: crate::backends::load_custom(&core.store), openrouter_key: or.has_key() || or.detected.iter().any(|d| d.enabled) }
     }
 }
 
@@ -181,7 +186,8 @@ fn build_state(core: &Core, ctx: &Ctx, spec: &Spec) -> ProviderState {
         keys.base_url = Some(c.base_url.clone());
     }
 
-    let usable_key = keys.has_key() || !keys.detected.is_empty();
+    // A key that merely sits in the environment or a shell file counts only when it is switched on.
+    let usable_key = keys.has_key() || keys.detected.iter().any(|d| d.enabled);
     let has_direct = spec.entry.is_some_and(|e| e.is_direct()) || *id == ProviderId::Xai;
     // A search provider with another API root (self-hosted Firecrawl) works without a key.
     let self_hosted = spec.kind == ProviderKind::Search && ctx.settings.base_urls.contains_key(&setting_name(id));
@@ -193,7 +199,10 @@ fn build_state(core: &Core, ctx: &Ctx, spec: &Spec) -> ProviderState {
         _ if spec.kind.has_agent_models() && ctx.openrouter_key => Reach::Gateway,
         _ => Reach::Unavailable,
     };
-    let note = note_for(core, spec, reach, &keys, has_direct);
+    let mut note = note_for(core, spec, reach, &keys, has_direct);
+    if !keys.detected.is_empty() && !keys.detected.iter().any(|d| d.enabled) {
+        note.push_str(" A key was found in your environment or shell files; it is not used until you switch it on.");
+    }
     ProviderState { id: id.clone(), name: spec.name.clone(), kind: spec.kind, entry: spec.entry.cloned(), keys, reach, models: catalog_count(spec), note: Some(note) }
 }
 
@@ -271,7 +280,7 @@ fn is_configured(core: &Core, s: &ProviderState) -> bool {
     match s.reach {
         Reach::Cli | Reach::Custom => true,
         Reach::Subscription => matches!(core.auth.status_of(&s.id).state, AuthState::SignedIn { .. }),
-        _ => s.keys.has_key() || !s.keys.detected.is_empty(),
+        _ => s.keys.has_key() || s.keys.detected.iter().any(|d| d.enabled),
     }
 }
 
@@ -523,6 +532,28 @@ async fn use_key(core: &Arc<Core>, provider: ProviderId, slot: KeyId) -> RpcResu
     let c = core.clone();
     let p = provider.clone();
     blocking(move || c.auth.use_key(&p, &slot).map_err(|e| auth_err(e, ""))).await?;
+    changed(core, &provider).await;
+    Ok(Response::Ok)
+}
+
+/// Switch the use of a key found in the environment or a shell file on or off for one provider. The switch is the
+/// setting `providers.<name>.use_shell_key`; the backends are rebuilt so the change counts at once.
+async fn use_detected_key(core: &Arc<Core>, provider: ProviderId, enabled: bool) -> RpcResult<Response> {
+    let spec = keyed_spec(core, &provider)?;
+    let c = core.clone();
+    let p = provider.clone();
+    let found = blocking(move || Ok(!c.auth.key_slots(&p).detected.is_empty())).await?;
+    if !found {
+        return Err(RpcError::bad_request(format!(
+            "no key of {} was found in the environment or in your shell files: there is nothing to switch",
+            spec.name
+        )));
+    }
+    if enabled {
+        // The backend resolves credentials through the auth config, which is made when the key is first used.
+        ensure_config(core, &spec);
+    }
+    core.store.set_setting(&mlc_protocol::tuning::settings::use_shell_key(&setting_name(&provider)), &serde_json::Value::Bool(enabled))?;
     changed(core, &provider).await;
     Ok(Response::Ok)
 }

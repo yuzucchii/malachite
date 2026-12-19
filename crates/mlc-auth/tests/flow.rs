@@ -294,7 +294,8 @@ async fn api_keys_and_env_fallback() {
     unsafe { std::env::set_var(var, "env-key") };
     let c = m.credential(&p).await.unwrap();
     assert_eq!((c.token.as_str(), c.kind), ("env-key", CredentialKind::EnvApiKey));
-    assert!(matches!(m.status_of(&p).state, AuthState::SignedIn { .. }));
+    // An environment key is used but is not a sign-in.
+    assert_eq!(m.status_of(&p).state, AuthState::SignedOut);
     // A stored key wins over the env var.
     m.set_api_key(&p, " stored-key ").unwrap();
     let c = m.credential(&p).await.unwrap();

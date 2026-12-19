@@ -94,6 +94,8 @@ enum Op {
     Remove(ProviderId, KeyId),
     Import(ProviderId, String),
     Url(ProviderId),
+    /// The switch of a key found in the environment or a shell file.
+    Detect(ProviderId),
 }
 
 /// A line next to a field: what an action answered.
@@ -175,8 +177,13 @@ pub(super) struct KeysPage {
     query: String,
     open: HashSet<ProviderId>,
     toggles: HashMap<ProviderId, FocusHandle>,
+    /// One handle per provider that holds the focus of everything inside it (not a tab stop): tells which list entry
+    /// the keyboard is in, so Tab can carry on into entries the virtualized list has not drawn.
+    shells: HashMap<ProviderId, FocusHandle>,
     forms: HashMap<ProviderId, Form>,
     msgs: HashMap<ProviderId, Msg>,
+    /// What the daemon answered to the "Use this key" switch, shown beside it.
+    detect_msgs: HashMap<ProviderId, Msg>,
     outcomes: HashMap<(ProviderId, KeyId), Outcome>,
     busy: HashSet<Op>,
     /// The slot whose "Remove" waits for a second click.
@@ -227,8 +234,10 @@ impl KeysPage {
             query: String::new(),
             open: HashSet::new(),
             toggles: HashMap::new(),
+            shells: HashMap::new(),
             forms: HashMap::new(),
             msgs: HashMap::new(),
+            detect_msgs: HashMap::new(),
             outcomes: HashMap::new(),
             busy: HashSet::new(),
             confirm: None,
@@ -642,6 +651,83 @@ impl KeysPage {
         cx.notify();
     }
 
+    /// The "Use this key" switch of a key found outside Malachite. The daemon's answer is shown beside it.
+    fn set_detected(&mut self, id: ProviderId, enabled: bool, cx: &mut Context<Self>) {
+        let op = Op::Detect(id.clone());
+        if self.busy.contains(&op) {
+            return;
+        }
+        self.busy.insert(op.clone());
+        self.detect_msgs.remove(&id);
+        let task = self.store.update(cx, |s, cx| s.use_detected_key(id.clone(), enabled, cx));
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |page, cx| {
+                page.busy.remove(&op);
+                let msg = match result {
+                    Ok(()) if enabled => Msg { ok: true, text: "Switched on. Requests may use this key now.".into() },
+                    Ok(()) => Msg { ok: true, text: "Switched off. The key is left alone and not used.".into() },
+                    Err(e) => Msg { ok: false, text: e.into() },
+                };
+                page.detect_msgs.insert(id.clone(), msg);
+                page.remeasure(&id);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ───────────────────────────── keyboard across the virtual list ─────────────────────────────
+
+    /// The list entry the keyboard is in, if it is in one.
+    fn focused_item(&self, window: &Window, cx: &App) -> Option<usize> {
+        self.items.iter().position(|i| match i {
+            Item::Row(id) | Item::Card(id) => self.shells.get(id).is_some_and(|h| h.contains_focused(window, cx)),
+            _ => false,
+        })
+    }
+
+    fn has_stop(&self, ix: usize) -> bool { matches!(self.items.get(ix), Some(Item::Row(_) | Item::Card(_))) }
+
+    /// Tab / Shift-Tab inside the list. GPUI walks only the controls that are drawn, and the list draws the rows in
+    /// view and a little around them, so on its own Tab would wrap after the last drawn row. When it would leave
+    /// the list (or go the wrong way), carry on into the next entry: scroll to it, and focus it once it is drawn.
+    /// Returns whether the key was handled; when it was not, focus is where it was.
+    fn tab(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(cur) = self.focused_item(window, cx) else { return false };
+        let before = window.focused(cx);
+        if back { window.focus_prev(cx) } else { window.focus_next(cx) }
+        if let Some(n) = self.focused_item(window, cx).filter(|&n| if back { n <= cur } else { n >= cur }) {
+            self.list.scroll_to_reveal_item(n);
+            cx.notify();
+            return true;
+        }
+        let target = if back { (0..cur).rev().find(|&j| self.has_stop(j)) } else { (cur + 1..self.items.len()).find(|&j| self.has_stop(j)) };
+        let Some(j) = target else {
+            if let Some(h) = before {
+                window.focus(&h, cx);
+            }
+            return false;
+        };
+        self.focus_entry(j, window, cx);
+        true
+    }
+
+    /// Put the keyboard on entry `ix`: its header (Tab goes on from there into the entry's own controls).
+    fn focus_entry(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (card, id) = match self.items.get(ix) {
+            Some(Item::Row(id)) => (false, id.clone()),
+            Some(Item::Card(id)) => (true, id.clone()),
+            _ => return,
+        };
+        // The entry may not be drawn yet, so its handle may not exist: make it now; the row adopts it when it is drawn.
+        let h = self.toggle_handle(&id, !card, cx);
+        window.focus(&h, cx);
+        self.list.scroll_to_reveal_item(ix);
+        cx.notify();
+    }
+
     fn refresh_catalog(&mut self, cx: &mut Context<Self>) {
         if self.refreshing {
             return;
@@ -721,6 +807,15 @@ fn reach_label(r: Reach) -> &'static str {
         Reach::Custom => "Custom",
         Reach::Unavailable => "Not configured",
     }
+}
+
+/// What the chip of a provider says. A key that only sits in a shell file or the environment is not "your key in
+/// Malachite": say where it comes from instead of "Own key".
+fn reach_chip(p: &ProviderState) -> &'static str {
+    if p.reach == Reach::Direct && !p.keys.slots.is_empty() && p.keys.slots.iter().all(|s| s.source != KeySource::Stored) {
+        return if p.keys.slots.iter().all(|s| matches!(s.source, KeySource::Env { .. })) { "From environment" } else { "From shell file" };
+    }
+    reach_label(p.reach)
 }
 
 fn reach_color(r: Reach, c: &Colors) -> Option<Hsla> {
@@ -890,6 +985,12 @@ impl Render for KeysPage {
             .pt(px(PAGE_VERTICAL))
             .pb(px(12.))
             .gap(px(12.))
+            .on_key_down(cx.listener(|page, ev: &KeyDownEvent, window, cx| {
+                let m = ev.keystroke.modifiers;
+                if ev.keystroke.key == "tab" && !m.control && !m.alt && !m.platform && page.tab(m.shift, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 stack()
                     .flex_none()
@@ -981,6 +1082,7 @@ impl KeysPage {
     /// is borrowed for drawing.
     fn provider(&mut self, id: &ProviderId, card: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let handle = self.toggle_handle(id, !card, cx);
+        let shell_handle = self.shells.entry(id.clone()).or_insert_with(|| cx.focus_handle().tab_stop(false)).clone();
         let open = card || self.open.contains(id);
         if open {
             self.ensure_form(id, window, cx);
@@ -1003,12 +1105,13 @@ impl KeysPage {
             match (&p.note, p.models) {
                 (Some(n), _) => n.clone().into(),
                 (None, Some(n)) => count(n, "model").into(),
-                (None, None) => p.entry.as_ref().and_then(|e| e.headquarters.clone()).unwrap_or_default().into(),
+                // Not the headquarters ("US"): that says nothing about keys or models. The variable a key is read from does.
+                (None, None) => p.entry.as_ref().and_then(|e| e.key_env.first()).map(|v| format!("Key variable {v}")).unwrap_or_default().into(),
             }
         };
         let mark = provider_mark(&id.mark_key(), &p.name, px(if prominent { 36. } else { 28. }), cx);
         let chip = {
-            let chip = Chip::new(reach_label(p.reach));
+            let chip = Chip::new(reach_chip(p));
             match reach_color(p.reach, c) {
                 Some(color) => chip.color(color),
                 None => chip,
@@ -1038,7 +1141,7 @@ impl KeysPage {
             )
             .child(chip)
             .child(div().flex_none().w(px(58.)).text_size(t.metrics.text_sm).text_color(c.text_muted).child(key_count(p.keys.slots.len())));
-        let label = format!("{}, {}, {}", p.name, reach_label(p.reach), key_count(p.keys.slots.len()));
+        let label = format!("{}, {}, {}", p.name, reach_chip(p), key_count(p.keys.slots.len()));
         let (accent, selected) = (c.accent, c.selected);
         let header: AnyElement = if card {
             div()
@@ -1087,6 +1190,7 @@ impl KeysPage {
             .border_color(if prominent { c.accent.opacity(0.5) } else { c.border })
             .bg(c.surface)
             .overflow_hidden()
+            .track_focus(&shell_handle)
             .child(header);
         if open {
             shell = shell.child(self.body(p, id, prominent, now, cx));
@@ -1138,7 +1242,8 @@ impl KeysPage {
                     .gap(px(6.))
                     .text_size(t.metrics.text_sm)
                     .text_color(if ok { c.text_muted } else { c.danger })
-                    .child(glyph(if ok { ic::CHECK } else { ic::WARNING }).text_size(px(15.)))
+                    // A key that was never tested has no verdict: a neutral mark, not a success check.
+                    .child(glyph(if !ok { ic::WARNING } else if p.keys.active_slot().is_some_and(|s| s.last_check.is_none()) { ic::INFO } else { ic::CHECK }).text_size(px(15.)))
                     .child(text),
             );
         }
@@ -1246,36 +1351,52 @@ impl KeysPage {
             .into_any_element()
     }
 
-    /// "Detected in ~/.zshrc (OPEN_ROUTER_API_KEY …3f9a)" with [Use it] and [Save to Malachite].
+    /// A key found in the environment or a shell file: "Use this key" (a switch, bound to what the daemon says),
+    /// where it was found, Test (while it is switched on) and "Save to Malachite". A found key is not a sign-in and
+    /// is only used while the switch is on; the providers in `AUTO_SHELL_KEYS` arrive with it on.
     fn detected_row(&self, p: &ProviderState, d: &DetectedKey, cx: &Context<Self>) -> Div {
         let t = cx.theme();
         let c = &t.colors;
         let slug = p.id.to_string();
-        let slot = slot_of(d, &p.keys.slots);
+        let slot = if d.enabled { slot_of(d, &p.keys.slots) } else { None };
         let active = slot.is_some_and(|s| p.keys.active_slot().is_some_and(|a| a.id == s.id));
         let (provider, var) = (p.id.clone(), d.var.clone());
         let saving = self.busy.contains(&Op::Import(p.id.clone(), d.var.clone()));
         let using = slot.is_some_and(|s| self.busy.contains(&Op::Use(p.id.clone(), s.id.clone())));
+        let switching = self.busy.contains(&Op::Detect(p.id.clone()));
         let outcome = slot.and_then(|s| self.outcomes.get(&(p.id.clone(), s.id.clone())));
-        let use_button = slot.map(|s| {
+        let page = cx.entity().downgrade();
+        let switch = {
+            let provider = p.id.clone();
+            tagged(
+                format!("keys:use-detected:{slug}:{}", d.var),
+                Switch::new(id_of(&["keys-use-detected", &slug, &d.var]), d.enabled)
+                    .label("Use this key")
+                    .aria_label(format!("Use this key, found in {} ({})", source_where(&d.source), d.var))
+                    .disabled(switching)
+                    .on_change(move |on: &bool, _, cx| {
+                        let on = *on;
+                        let provider = provider.clone();
+                        let _ = page.update(cx, |page, cx| page.set_detected(provider, on, cx));
+                    }),
+            )
+        };
+        // Switched on but another key leads: offer to make this one lead.
+        let lead = slot.filter(|_| !active).map(|s| {
             let (provider, slot) = (p.id.clone(), s.id.clone());
-            if active {
-                div().flex_none().child(Chip::new("In use").color(c.success)).into_any_element()
-            } else {
-                tagged(
-                    format!("keys:use-detected:{slug}:{}", d.var),
-                    Button::new(id_of(&["keys-use-detected", &slug, &d.var]), "Use it")
-                        .variant(ButtonVariant::Outline)
-                        .size(ButtonSize::Sm)
-                        .disabled(using)
-                        .tooltip("Use this key as it is, without storing it")
-                        .on_click(cx.listener(move |page, _: &ClickEvent, window, cx| page.use_slot(provider.clone(), slot.clone(), window, cx))),
-                )
-                .into_any_element()
-            }
+            tagged(
+                format!("keys:make-active:{slug}:{}", d.var),
+                Button::new(id_of(&["keys-make-active", &slug, &d.var]), "Make active")
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Sm)
+                    .disabled(using)
+                    .tooltip("Send requests with this key instead of the one in use")
+                    .on_click(cx.listener(move |page, _: &ClickEvent, window, cx| page.use_slot(provider.clone(), slot.clone(), window, cx))),
+            )
         });
         let test_button = slot.map(|s| self.test_button(p, s, cx));
-        let text = format!("Detected in {} ({} {})", source_where(&d.source), d.var, d.hint);
+        let found = format!("Found in {}. Not a sign-in: it is only used while this switch is on.", source_where(&d.source));
+        let name = format!("{} {}", d.var, d.hint);
         stack()
             .gap(px(4.))
             .child(
@@ -1286,13 +1407,15 @@ impl KeysPage {
                         move || sel.clone()
                     })
                     .role(Role::Group)
-                    .aria_label(text.clone())
+                    .aria_label(format!("{name}. {found}"))
                     .flex_wrap()
                     .gap(px(8.))
                     .min_h(px(36.))
                     .child(glyph(ic::KEY).text_color(c.text_muted).text_size(px(16.)))
-                    .child(div().flex_1().min_w(px(180.)).text_size(t.metrics.text_sm).child(text))
-                    .children(use_button)
+                    .child(div().flex_1().min_w(px(160.)).truncate().font_family(t.fonts.mono.clone()).text_size(t.metrics.text_sm).child(name))
+                    .child(switch)
+                    .when(active, |l| l.child(Chip::new("In use").color(c.success)))
+                    .children(lead)
                     .children(test_button)
                     .child(tagged(
                         format!("keys:save-detected:{slug}:{}", d.var),
@@ -1304,6 +1427,20 @@ impl KeysPage {
                             .on_click(cx.listener(move |page, _: &ClickEvent, window, cx| page.import(provider.clone(), var.clone(), window, cx))),
                     )),
             )
+            .child(
+                div()
+                    .id(id_of(&["keys-detected-note", &slug, &d.var]))
+                    .debug_selector({
+                        let sel = format!("keys:detected-note:{slug}:{}", d.var);
+                        move || sel.clone()
+                    })
+                    .pl(px(24.))
+                    .min_w_0()
+                    .text_size(t.metrics.text_xs)
+                    .text_color(c.text_muted)
+                    .child(found),
+            )
+            .children(self.detect_msgs.get(&p.id).map(|m| self.msg_view(m, &format!("keys:detect-msg:{slug}"), cx)))
             .children(slot.and_then(|s| self.check_view(p, s, outcome, cx)))
     }
 

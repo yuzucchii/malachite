@@ -134,6 +134,7 @@ pub(crate) fn sanitize_tuning(mut t: AgentTuning) -> AgentTuning {
         c.model = clean(c.model.take());
     }
     t.key = clean(t.key.take());
+    t.soul = t.soul.as_deref().and_then(mlc_protocol::tuning::clean_soul);
     if let Some(r) = t.route.as_mut() {
         clean_list(&mut r.only);
         clean_list(&mut r.order);

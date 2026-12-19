@@ -6,7 +6,7 @@
 //! caller (a rejected key is shown next to the field, not toasted). The mock source (`mock/providers.rs`) serves a
 //! believable catalog so `malachite --mock` shows the whole feature.
 //!
-//! * Key actions (`set_key`, `remove_key`, `use_key`, `test_key`, `import_keys`, `set_provider_base_url`,
+//! * Key actions (`set_key`, `remove_key`, `use_key`, `use_detected_key`, `test_key`, `import_keys`, `set_provider_base_url`,
 //!   `refresh_catalog`, `refresh_providers`) are *quiet*: the refusal text is only returned, with the error code
 //!   stripped ("the key is empty", not "BadRequest: the key is empty"), because the caller shows it next to the
 //!   field. `fire_agent`, `rehire_agent` and `summarize_agent` are one-click buttons whose caller may not look at the
@@ -254,6 +254,13 @@ impl AppStore {
 
     pub fn use_key(&mut self, provider: ProviderId, slot: KeyId, cx: &mut Context<Self>) -> Task<Result<(), String>> {
         self.providers_call(Request::UseKey { provider, slot }, UPDATE_MLCD_KEYS, false, cx, ok_only, |_, _| {})
+    }
+
+    /// Switch the use of a key found in the environment or a shell file on or off for one provider. The daemon
+    /// answers `Ok` and pushes the new state as `ProviderChanged`; its refusal comes back as text. Quiet, like the
+    /// other key actions: the page shows the answer next to the switch.
+    pub fn use_detected_key(&mut self, provider: ProviderId, enabled: bool, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        self.providers_call(Request::UseDetectedKey { provider, enabled }, UPDATE_MLCD_KEYS, false, cx, ok_only, |_, _| {})
     }
 
     /// Ask the provider whether the key works. A key it accepts answers `Ok` with the message for the user

@@ -1,4 +1,4 @@
-//! The window's root view: titlebar, dock, terminal drawer, status bar, the
+//! The window's root view: titlebar, dock, status bar, the
 //! nav overlay (dialogs + palette), the system overlay, the settings dialog
 //! and context menus, plus layout / appearance persistence and the "reveal
 //! the right panel" glue.
@@ -15,8 +15,8 @@
 //! * `settings` (+ `usage`) — the settings dialog (Usage, Providers &
 //!   subscriptions, Layout & appearance); `accounts` — the model-account book.
 //! * `explorer` (kind `files`) — project files over `ListFiles` / `ReadFile`.
-//! * `terminal` (+ `session`, `shell`, `runner`) — the terminal drawer: the
-//!   simulated shell on the mock, real line-mode commands on the daemon.
+//! * `terminal` (+ `session`, `shell`, `runner`, `state`, `toolbar`; kind `terminal`) — the terminal
+//!   widget, several instances: the simulated shell on the mock, real line-mode commands on the daemon.
 //! * `status` (+ `system`) — the status bar and its telemetry entities.
 //! * `compat_banner` — the row under the titlebar that says when mlcd and this app do not fit (and its button);
 //!   `updates` — Settings → Updates & About and the status-bar chip (docs/specs/updates.md §9).
@@ -29,6 +29,7 @@ mod appearance;
 mod chrome;
 mod clone;
 mod compat_banner;
+mod corner_settings;
 mod explorer;
 mod history;
 mod orchestration;
@@ -46,7 +47,7 @@ use std::time::Duration;
 use gpui::{
     App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, ParentElement as _, Pixels, Point, Render, SharedString, StatefulInteractiveElement as _,
-    StyleRefinement, Styled as _, Subscription, Task, Window, div, px,
+    StyleRefinement, Styled as _, Subscription, Task, Window, div,
 };
 use mlc_protocol::{CategoryId, ChannelKind, Room};
 use mlc_ui_nav::NavOverlay;
@@ -74,10 +75,12 @@ gpui::actions!(
         ShowProcesses,
         /// Show sub-zero's Daemons widget.
         ShowDaemons,
-        /// Show or hide the terminal drawer (cmd-shift-t, ctrl-`).
+        /// Open or focus a terminal; from inside one, go back to the pane it came from (cmd-shift-t, ctrl-`).
         ToggleTerminal,
-        /// Open (or focus) the terminal drawer.
+        /// Open (or focus) a terminal widget.
         ShowTerminal,
+        /// Open another terminal widget (cmd-alt-t).
+        NewTerminal,
         /// Show the project files widget (cmd-shift-e).
         ShowFiles,
         /// Show the approvals inbox (cmd-shift-a).
@@ -111,8 +114,6 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(800);
 /// pinned rooms, …) is checked for changes: widgets have no "state changed"
 /// signal, so the dock snapshot is compared periodically.
 pub const LAYOUT_POLL: Duration = Duration::from_secs(2);
-/// Default height of the terminal drawer.
-const TERMINAL_HEIGHT: f32 = 224.;
 
 /// A widget kind the app registers: (kind, minimum size, hidden from the
 /// launcher, launcher keywords, tab icon). Every one is a tool view.
@@ -134,6 +135,7 @@ pub(crate) fn register_widgets(cx: &mut App) {
     explorer::register(cx);
     orchestration::register(cx);
     tools::register(cx);
+    terminal::register(cx);
     let registry = cx.default_global::<WidgetRegistry>();
     for (kind, min, hidden, keywords, icon) in APP_KINDS {
         registry
@@ -143,6 +145,12 @@ pub(crate) fn register_widgets(cx: &mut App) {
             )
             .set_icon(kind, icon);
     }
+    registry.set_traits(terminal::KIND, terminal::kind_traits()).set_icon(terminal::KIND, mlc_ui_kit::icons::TERMINAL);
+    // "New terminal": another instance next to the ones already open.
+    cx.on_action(|_: &NewTerminal, cx| {
+        crate::for_main_window(cx, |root, window, cx| root.when_idle(window, cx, |root, window, cx| root.new_terminal(window, cx)));
+    });
+    cx.bind_keys([gpui::KeyBinding::new(if cfg!(target_os = "macos") { "cmd-alt-t" } else { "ctrl-alt-t" }, NewTerminal, None)]);
 }
 
 /// The launcher's per-kind targets (installed as `WidgetTargets`).
@@ -164,15 +172,16 @@ pub struct MalachiteRoot {
     history: history::History,
     /// Status-bar sources beyond the store (telemetry, the active chat's usage).
     monitor: status::Monitor,
-    terminal: Entity<terminal::Terminal>,
-    terminal_visible: bool,
-    terminal_height: f32,
-    /// What the system overlay was last told about the bottom chrome.
-    bottom_inset: Option<Pixels>,
+    /// A terminal tab exists (refreshed on every layout change).
+    terminal_open: bool,
+    /// The terminal tab used last (`ShowTerminal` / `ToggleTerminal` go back to it).
+    last_terminal: Option<TabId>,
+    /// The pane that had focus before a terminal took it (what Escape in the terminal returns to).
+    terminal_return: Option<mlc_ui_workspace::PaneId>,
     settings: Option<settings::Settings>,
     popup: Option<chrome::Popup>,
     menu_focus: FocusHandle,
-    /// Bounds of the dock and the drawer, for keyboard-opened menus.
+    /// Bounds of the dock, for keyboard-opened menus.
     anchors: chrome::MenuAnchors,
     clone_dialog: Option<(Entity<clone::CloneProjectDialog>, Subscription)>,
     appearance: Appearance,
@@ -198,7 +207,6 @@ impl MalachiteRoot {
         let system_overlay = mlc_ui_system::overlay(cx);
         let dock = cx.new(|cx| Dock::from_snapshot(default_layout(), window, cx));
         let last_layout = dock.read(cx).snapshot(cx).to_json();
-        let terminal = cx.new(|cx| terminal::Terminal::new(store.clone(), cx));
         let root = cx.entity().downgrade();
         let titlebar = cx.new(|cx| titlebar::TitleBar::new(root, store.clone(), dock.clone(), overlay.clone(), cx));
         let monitor = status::Monitor::new(window, cx);
@@ -206,6 +214,7 @@ impl MalachiteRoot {
         let mut subs = Vec::new();
         subs.push(cx.subscribe_in(&dock, window, |this, _dock, ev: &DockEvent, window, cx| match ev {
             DockEvent::LayoutChanged => {
+                this.terminal_open = this.has_terminal(cx);
                 this.check_layout(cx);
                 this.sync_forum_selection(cx);
             }
@@ -246,11 +255,6 @@ impl MalachiteRoot {
                 this.focus_kind(panel.0, window, cx);
             }
         }));
-        subs.push(cx.subscribe_in(&terminal, window, |this, _, _: &terminal::Collapse, window, cx| {
-            if this.terminal_visible {
-                this.toggle_terminal(window, cx);
-            }
-        }));
         // Re-render only when the status bar's data changed; the dock, the
         // titlebar and the widgets observe the store themselves.
         subs.push(cx.observe(&store, |this, store, cx| {
@@ -282,10 +286,9 @@ impl MalachiteRoot {
             titlebar,
             history: history::History::default(),
             monitor,
-            terminal,
-            terminal_visible: false,
-            terminal_height: TERMINAL_HEIGHT,
-            bottom_inset: None,
+            terminal_open: false,
+            last_terminal: None,
+            terminal_return: None,
             settings: None,
             popup: None,
             menu_focus: cx.focus_handle(),
@@ -303,6 +306,8 @@ impl MalachiteRoot {
         };
         this.load_layout(window, cx);
         this.load_appearance(window, cx);
+        this.load_corners(window, cx);
+        chrome::blur_settings::load(cx);
         this
     }
 
@@ -417,10 +422,10 @@ impl MalachiteRoot {
         cx.notify();
     }
 
-    /// Replace the layout with [`default_layout`] and persist it (the
-    /// terminal drawer closes too).
+    /// Replace the layout with [`default_layout`] and persist it (open
+    /// terminals close with it, ending their commands).
     pub fn reset_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.terminal_visible = false;
+        self.last_terminal = None;
         self.apply_layout(default_layout(), window, cx);
         self.user_changed_layout = true;
         self.schedule_save(cx);
@@ -452,7 +457,7 @@ impl MalachiteRoot {
     /// App quit: save the layout and end what the window owns (terminal sessions).
     pub fn shutdown(&mut self, cx: &mut Context<Self>) {
         self.save_now(cx);
-        self.terminal.update(cx, |t, cx| t.shutdown(cx));
+        self.end_terminals(cx);
     }
 
     /// Save on window close / release / quit: only once the persisted layout
@@ -542,6 +547,11 @@ impl MalachiteRoot {
     }
 
     fn reveal(&mut self, kind: &str, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if kind == terminal::KIND {
+            // Terminals have several instances and their own placement.
+            self.open_terminal(None, window, cx);
+            return;
+        }
         let existing = widgets::matching_tab(self.dock.read(cx), kind, cx);
         if existing.is_none() && kind == "sidebar" {
             // Projects go back to the left edge, not into the chat's pane.
@@ -585,33 +595,19 @@ impl MalachiteRoot {
         self.store.update(cx, |s, cx| s.clear_error(cx));
     }
 
-    /// Whether the terminal drawer is shown.
+    /// Whether a terminal widget is open (shown or hidden behind another tab).
     pub fn is_terminal_open(&self) -> bool {
-        self.terminal_visible
+        self.terminal_open
     }
 
-    /// Show or hide the terminal drawer (`ToggleTerminal`).
+    /// `ToggleTerminal`: open or focus a terminal; from inside one, back to the previous pane.
     pub fn toggle_terminal_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.toggle_terminal(window, cx);
     }
 
-    /// Open the terminal drawer (or focus it when open; `ShowTerminal`).
+    /// Open (or focus) a terminal widget (`ShowTerminal`).
     pub fn show_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_terminal(None, window, cx);
-    }
-
-    /// Tell the system overlay how much bottom chrome (status bar + terminal
-    /// drawer) its cards must stay above. Deferred: called while rendering.
-    fn sync_bottom_inset(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let inset = self.terminal_visible.then(|| {
-            let drawer = terminal::drawer_height(f32::from(window.viewport_size().height), self.terminal_height);
-            mlc_ui_system::status_bar_height(cx.theme()) + px(drawer)
-        });
-        if inset != self.bottom_inset {
-            self.bottom_inset = inset;
-            let overlay = self.system_overlay.clone();
-            cx.defer(move |cx| overlay.update(cx, |o, cx| o.set_bottom_inset(inset, cx)));
-        }
     }
 
     /// Keys nobody else handled: Tab traversal and Shift+F10 / the Menu key
@@ -645,10 +641,8 @@ impl MalachiteRoot {
 
 impl Render for MalachiteRoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_bottom_inset(window, cx);
         let status_bar = self.render_status_bar(window, cx);
         let banner = self.render_compat_banner(cx);
-        let drawer = self.terminal_visible.then(|| self.terminal_drawer(window, cx));
         let settings = self.settings_view(window, cx);
         let menu = self.menu_view(cx);
         let clone = self.clone_dialog.as_ref().map(|(d, _)| d.clone());
@@ -699,7 +693,6 @@ impl Render for MalachiteRoot {
                     })
                     .child(self.dock.clone().cached(StyleRefinement::default().size_full())),
             )
-            .children(drawer)
             .child(status_bar)
             .child(self.overlay.clone())
             .child(self.system_overlay.clone())

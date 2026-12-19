@@ -73,7 +73,7 @@ pub use pending::{
     MergeCandidate, MergeChoice, MergeFile, MergePick, MergeQuestion, MergeResolution, MergeSide, MergeVersion, PendingMerge,
 };
 pub use refs::OpLogEntry;
-pub use repo::{MAX_IMPORT_FILE, MergeOutcome, Repo, RepoOptions};
+pub use repo::{FolderScan, MAX_IMPORT_FILE, MergeOutcome, Repo, RepoOptions};
 pub use store::{ObjectStore, StoreStats, WriteSession};
 pub use tree_ops::{FileMeta, FlatTree};
 pub use workspace::WorkspaceHandle;

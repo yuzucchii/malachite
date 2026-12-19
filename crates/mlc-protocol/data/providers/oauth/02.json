@@ -1,1 +1,14 @@
-{}
+{
+  "openai": {
+    "oauth": {
+      "flow": "pkce",
+      "authorize_url": "https://auth.openai.com/api/accounts/authorize",
+      "token_url": "https://auth.openai.com/api/accounts/oauth/token",
+      "client_id": null,
+      "scopes": ["openid", "profile", "email", "offline_access", "resource.invoke", "chatgpt.tokens.use.direct"],
+      "result": "bearer",
+      "docs_url": "https://developers.openai.com/siwc/token-sharing-open-source/sign-in",
+      "notes": "Sign in with ChatGPT, open-source client flow (preview). No pre-registered client id: the first authorization sends client_id=dynamic_agent_client plus agent_name_hint (the app name) and a persistent ext_agent_host_id, and the callback returns an issued client_id (oaiapp_...) that must be saved per ChatGPT account and used for later sign-ins and the token exchange (dynamic_agent_client is never the id to save). Public client, no secret. Loopback redirect http://127.0.0.1:<port>/auth/callback (not localhost); also send resource=https://api.openai.com/v1, state, nonce, S256 PKCE. Token exchange is a form-encoded authorization_code POST (client_id, code, code_verifier, redirect_uri, resource). Check the granted scopes include chatgpt.tokens.use.direct. The bearer is the user's ChatGPT plan usage on https://api.openai.com/v1 and is limited to the Responses API (store:false, stream:true, no max_output_tokens/temperature, no hosted tools such as file search or image generation): see https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations. Tokens expire (about 1 hour) and the refresh token rotates. The partner-only website flow at https://developers.openai.com/siwc/request-client-id requires registering a client; this open-source flow does not."
+    }
+  }
+}

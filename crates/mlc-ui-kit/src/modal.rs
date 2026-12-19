@@ -297,11 +297,6 @@ impl RenderOnce for Modal {
             .max_w((viewport.width - edge * 2.).max(px(0.)))
             .max_h((viewport.height - edge * 2.).max(px(0.)))
             .overflow_hidden()
-            .bg(c.surface)
-            .border_1()
-            .border_color(c.border_strong)
-            .rounded(t.metrics.radius_lg + px(4.))
-            .shadow_lg()
             .text_color(c.text)
             .text_size(t.metrics.text_base)
             .font_family(t.fonts.ui.clone())
@@ -457,13 +452,20 @@ impl RenderOnce for Modal {
                         .justify_end()
                         .px(pad)
                         .py(if compact { px(8.) } else { px(12.) })
-                        .bg(c.surface)
+                        // No background of its own: it equals the card's fill, and a square-cornered
+                        // box would poke out of the card's smooth corners.
                         .border_t_1()
                         .border_color(c.border)
                         .child(footer),
                 )
             })
             .child(end_marker);
+        // G2 / round / square card, by the active corner style.
+        let card = crate::corner::surface(card)
+            .fill(c.surface)
+            .stroke(c.border_strong)
+            .radius(t.metrics.radius_lg + px(4.))
+            .shadow(crate::corner::shadow_lg());
 
         let backdrop = div()
             .id("mlc-modal-backdrop")
@@ -684,7 +686,7 @@ impl RenderOnce for Menu {
                 .into_any_element(),
             MenuEntry::Separator => div().my(px(4.)).h(px(1.)).bg(c.border).into_any_element(),
         });
-        div()
+        let menu = div()
             .id(self.id)
             .role(gpui::Role::Menu)
             .occlude()
@@ -695,14 +697,14 @@ impl RenderOnce for Menu {
             .max_h((viewport.height - px(16.)).max(px(0.)))
             .overflow_y_scroll()
             .p(px(4.))
-            .bg(c.elevated)
-            .border_1()
-            .border_color(c.border_strong)
-            .rounded(t.metrics.radius)
-            .shadow_lg()
             .text_size(t.metrics.text_sm)
             .font_family(t.fonts.ui.clone())
             .when_some(dismiss, |d, f| d.on_mouse_down_out(move |_, window, cx| f(&(), window, cx)))
-            .children(rows)
+            .children(rows);
+        crate::corner::surface(menu)
+            .fill(c.elevated)
+            .stroke(c.border_strong)
+            .radius(t.metrics.radius)
+            .shadow(crate::corner::shadow_lg())
     }
 }

@@ -58,10 +58,59 @@ pub(crate) struct Sources<'a> {
 /// Registry without settings: no base-URL overrides. [`reload_backends`] is the full version; the daemon calls it
 /// right after start (`catalog::start`), so overrides apply from the first minute.
 pub(crate) fn build_backends(cfg: &DaemonConfig, auth: &AuthManager, custom: &[CustomProviderConfig]) -> HashMap<ProviderId, Backend> {
+    sandbox_env_keys(cfg, auth);
     build_backends_with(cfg, auth, custom, &Sources { rows: mlc_protocol::providers::catalog(), env: &env_var, home: auth.shell_home(), base_url: &|_| None })
 }
 
+/// Escape hatch for a test (or a person) that wants a sandbox daemon to read provider keys from the environment.
+pub const ENV_KEYS_VARIABLE: &str = "MLC_ENV_KEYS";
+
+/// A daemon whose data directory is not the user's own is a sandbox (tests, a scratch daemon): it ignores the provider
+/// keys of the process environment as it ignores the shell files, so the machine it runs on does not decide which
+/// provider is the default or whether the web tools exist. `MLC_ENV_KEYS=1` turns them back on. Called once at start.
+fn sandbox_env_keys(cfg: &DaemonConfig, auth: &AuthManager) {
+    let forced = std::env::var(ENV_KEYS_VARIABLE).is_ok_and(|v| v.trim() == "1");
+    auth.set_process_env_keys(forced || mlc_auth::keys::is_default_data_dir(&cfg.data_dir));
+}
+
+/// The person's switch for a detected key lives in the settings table (`providers.<slug>.use_shell_key`, a boolean).
+/// The auth manager asks through this function whenever it meets a key in the environment or a shell file.
+pub(crate) fn install_shell_key_policy(auth: &AuthManager, store: &mlc_store::Store) {
+    let store = store.clone();
+    auth.set_shell_key_policy(Arc::new(move |name| match store.get_setting(&mlc_protocol::tuning::settings::use_shell_key(name)) {
+        Ok(Some(serde_json::Value::Bool(b))) => Some(b),
+        Ok(Some(serde_json::Value::String(s))) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "on" | "yes" | "1" => Some(true),
+            "false" | "off" | "no" | "0" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }));
+}
+
+/// The key variable of a catalog row is registered with the auth manager, so credentials resolve for its backend and
+/// the provider is listed in the auth status.
+fn ensure_auth_config(auth: &AuthManager, provider: &ProviderId, row: &ProviderEntry) {
+    let env = row.key_env.first().map(String::as_str);
+    if auth.config(provider).is_none_or(|c| c.api_key_env.as_deref() != env) {
+        auth.add_config(ProviderAuthConfig::api_key_only(provider.clone(), env));
+    }
+}
+
+/// From the start of the daemon every catalog provider that has a usable key (a stored one, or a detected one that
+/// is switched on) has its auth config. A disabled detected key registers nothing.
+fn register_keyed_providers(auth: &AuthManager, src: &Sources<'_>) {
+    for row in src.rows {
+        let provider = ProviderId::from_slug(&row.slug);
+        if matches!(provider, ProviderId::Xai) || !has_usable_key(auth, &provider, row, src) {
+            continue;
+        }
+        ensure_auth_config(auth, &provider, row);
+    }
+}
+
 pub(crate) fn build_backends_with(cfg: &DaemonConfig, auth: &AuthManager, custom: &[CustomProviderConfig], src: &Sources<'_>) -> HashMap<ProviderId, Backend> {
+    register_keyed_providers(auth, src);
     let mut map = HashMap::new();
     for b in mlc_providers::registry_with_custom(auth, custom) {
         map.insert(b.provider(), b);
@@ -96,9 +145,7 @@ fn hosted_backends(auth: &AuthManager, src: &Sources<'_>) -> Vec<(ProviderId, Ba
         if !matches!(provider, ProviderId::Hosted(_)) || !has_usable_key(auth, &provider, row, src) {
             continue;
         }
-        if auth.config(&provider).is_none_or(|c| c.api_key_env.as_deref() != row.key_env.first().map(String::as_str)) {
-            auth.add_config(ProviderAuthConfig::api_key_only(provider.clone(), row.key_env.first().map(String::as_str)));
-        }
+        ensure_auth_config(auth, &provider, row);
         let entry = match (src.base_url)(&row.slug).and_then(|u| accepted_base_url(&u)) {
             Some(url) if url != direct.base_url => with_base_url(row, url),
             _ => row,
@@ -110,17 +157,18 @@ fn hosted_backends(auth: &AuthManager, src: &Sources<'_>) -> Vec<(ProviderId, Ba
     out
 }
 
-/// A key is usable when the auth manager lists a slot for the provider, or one of the variables the provider is
-/// known by is set, or the user's shell files export one.
+/// A key is usable when the auth manager lists a slot for the provider (a stored key, or one from the environment or a
+/// shell file that is switched on), or a detected key is switched on. A key that merely sits in the environment or in
+/// a shell file of a provider the person did not switch on is not usable.
 fn has_usable_key(auth: &AuthManager, provider: &ProviderId, row: &ProviderEntry, src: &Sources<'_>) -> bool {
     let keys = auth.key_slots(provider);
-    if keys.has_key() || !keys.detected.is_empty() {
+    if keys.has_key() || keys.detected.iter().any(|d| d.enabled) {
         return true;
     }
-    if row.key_env.iter().any(|v| (src.env)(v).is_some_and(|k| !k.trim().is_empty())) {
+    if auth.process_env_allowed(provider) && auth.detected_key_enabled(provider, true) && row.key_env.iter().any(|v| (src.env)(v).is_some_and(|k| !k.trim().is_empty())) {
         return true;
     }
-    src.home.as_deref().is_some_and(|h| !auth.detected_keys(provider, h).is_empty())
+    src.home.as_deref().is_some_and(|h| auth.detected_keys(provider, h).iter().any(|d| d.enabled))
 }
 
 /// `https` anywhere, plain `http` only to this machine (a local proxy): the key travels in every request.
@@ -166,6 +214,7 @@ pub(crate) fn load_custom(store: &mlc_store::Store) -> Vec<CustomProviderConfig>
 
 /// Rebuild the backend map (after `providers.custom`, a key or a base URL changed).
 pub(crate) fn reload_backends(core: &Core) {
+    install_shell_key_policy(&core.auth, &core.store);
     let custom = load_custom(&core.store);
     let base_url = |slug: &str| match core.store.get_setting(&base_url_setting(slug)) {
         Ok(Some(serde_json::Value::String(s))) => Some(s),
@@ -180,6 +229,13 @@ pub(crate) fn reload_backends(core: &Core) {
 
 pub(crate) fn auth_status(core: &Core) -> Vec<AuthStatus> {
     let mut out = core.auth.status();
+    // A catalog provider that has an auth config from the start says where its key comes from, never "signed out"
+    // while it is being used with a key found in the environment or a shell file.
+    for s in &mut out {
+        if matches!(s.provider, ProviderId::OpenRouter | ProviderId::Hosted(_)) {
+            s.state = keyed_state(core, &s.provider);
+        }
+    }
     let detail = match claude_backend(&core.cfg).binary() {
         Some(p) => format!("Uses your own `claude` login ({}). Run `claude` in a terminal to sign in.", p.display()),
         None => "The `claude` CLI was not found. Install Claude Code and sign in with `claude`.".to_string(),
@@ -198,12 +254,30 @@ pub(crate) fn auth_status(core: &Core) -> Vec<AuthStatus> {
         // shell file), never "no sign-in needed". OpenRouter's backend always exists, its key config only after a key
         // request of this daemon's lifetime, so without this a fresh or restarted daemon called it ready to use.
         let state = match &p {
-            ProviderId::OpenRouter | ProviderId::Hosted(_) => core.auth.status_of(&p).state,
+            ProviderId::OpenRouter | ProviderId::Hosted(_) => keyed_state(core, &p),
             _ => AuthState::External { detail: "Built-in backend: no sign-in needed.".into() },
         };
         out.push(AuthStatus { provider: p, state });
     }
     out
+}
+
+/// A stored key is a sign-in. A key that sits in the environment or a shell file and is switched on is used but is not
+/// one: say where it comes from instead of "signed in".
+fn keyed_state(core: &Core, p: &ProviderId) -> AuthState {
+    let state = core.auth.status_of(p).state;
+    if state != AuthState::SignedOut {
+        return state;
+    }
+    let found = core.auth.key_slots(p).slots.into_iter().find_map(|s| match s.source {
+        KeySource::Env { var } => Some(format!("${var}")),
+        KeySource::ShellRc { var, file } => Some(format!("${var} in {file}")),
+        KeySource::Stored => None,
+    });
+    match found {
+        Some(from) => AuthState::External { detail: format!("Uses the key found in {from} (a key found there is not a sign-in).") },
+        None => AuthState::SignedOut,
+    }
 }
 
 fn fallback_models(p: &ProviderId) -> Vec<ModelInfo> {
@@ -232,6 +306,23 @@ pub(crate) async fn list_models(core: &Core, provider: Option<ProviderId>) -> Ve
     merge_models(backends).await
 }
 
+/// What the guardrail resolver assumes for every Claude Code model (it has no table row of its own).
+const CLAUDE_CODE_INTELLIGENCE: f32 = 60.0;
+
+/// A model the provider lists without a score still gets the one the guardrails use, so `mlc models --detail`
+/// and the pickers show it instead of "?". A score the backend or the catalog already gave is kept.
+fn fill_intelligence(m: &mut ModelInfo) {
+    if m.caps.intelligence.is_some() {
+        return;
+    }
+    m.caps.intelligence = if m.provider == ProviderId::ClaudeCode {
+        Some(CLAUDE_CODE_INTELLIGENCE)
+    } else {
+        let price = m.caps.price.as_ref().and_then(|p| p.input);
+        mlc_providers::intelligence::of(&m.id, price, m.caps.open_weight)
+    };
+}
+
 async fn merge_models(mut backends: Vec<(ProviderId, Backend)>) -> Vec<ModelInfo> {
     backends.sort_by_key(|(p, _)| p.to_string());
     let futs = backends.into_iter().map(|(p, b)| async move {
@@ -249,6 +340,7 @@ async fn merge_models(mut backends: Vec<(ProviderId, Backend)>) -> Vec<ModelInfo
         }
     });
     let mut all: Vec<ModelInfo> = futures::future::join_all(futs).await.into_iter().flatten().collect();
+    all.iter_mut().for_each(fill_intelligence);
     all.sort_by_cached_key(|m| (m.provider.to_string(), m.display_name.to_lowercase(), m.id.clone()));
     all
 }
@@ -302,6 +394,8 @@ mod tests {
 
     fn build(env: &'static [(&'static str, &'static str)], base: Option<(&'static str, &'static str)>) -> (HashMap<ProviderId, Backend>, AuthManager) {
         let a = auth();
+        // The person switched every provider's key on: these tests are about what the registry does with a key.
+        a.set_shell_key_policy(Arc::new(|_| Some(true)));
         let cfg = DaemonConfig::with_data_dir(std::env::temp_dir().join("mlc-n2-unused"));
         let env_fn = |n: &str| env.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string());
         let base_fn = |slug: &str| base.filter(|(s, _)| *s == slug).map(|(_, u)| u.to_string());
@@ -324,6 +418,26 @@ mod tests {
         let cfg = a.config(&ProviderId::Hosted("keyed-oai".into())).expect("auth config");
         assert_eq!(cfg.api_key_env.as_deref(), Some("N2_KEYED_OAI_KEY"));
         assert!(a.config(&ProviderId::Hosted("no-key".into())).is_none());
+    }
+
+    #[test]
+    fn a_key_that_merely_sits_in_the_environment_is_not_used_unless_switched_on() {
+        let a = auth();
+        let cfg = DaemonConfig::with_data_dir(std::env::temp_dir().join("mlc-n2-unused"));
+        let env_fn = |n: &str| (n == "N2_KEYED_OAI_KEY" || n == "N2_OR_KEY").then(|| "k".to_string());
+        let src = Sources { rows: rows(), env: &env_fn, home: None, base_url: &|_| None };
+        let hosted = ProviderId::Hosted("keyed-oai".into());
+        // No switch: no backend and no auth config.
+        let map = build_backends_with(&cfg, &a, &[], &src);
+        assert!(!map.contains_key(&hosted));
+        assert!(a.config(&hosted).is_none(), "a disabled detected key registers nothing");
+        // The person switches it on.
+        a.set_shell_key_policy(Arc::new(|n| (n == "keyed-oai").then_some(true)));
+        assert!(build_backends_with(&cfg, &a, &[], &src).contains_key(&hosted));
+        assert!(a.config(&hosted).is_some());
+        // A sandbox daemon does not look at the environment at all, switched on or not.
+        a.set_process_env_keys(false);
+        assert!(!build_backends_with(&cfg, &a, &[], &src).contains_key(&hosted));
     }
 
     #[test]

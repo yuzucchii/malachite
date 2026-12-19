@@ -920,6 +920,12 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
+        // A masked field (an API key) must not hand its plaintext to input methods, dictation or other
+        // text services: they would see what the dots hide. Nothing is exposed and nothing is claimed.
+        if self.masked {
+            *actual_range = None;
+            return None;
+        }
         let range = self.buffer.range_from_utf16(&range_utf16);
         actual_range.replace(self.buffer.range_to_utf16(&range));
         Some(self.buffer.text()[range].to_string())
@@ -931,6 +937,11 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        // Only a caret (no span of the key is ever reported as selected) while masked.
+        if self.masked {
+            let end = self.buffer.len_utf16();
+            return Some(UTF16Selection { range: end..end, reversed: false });
+        }
         Some(UTF16Selection {
             range: self.buffer.range_to_utf16(&self.buffer.selection()),
             reversed: self.buffer.is_reversed(),
@@ -948,6 +959,10 @@ impl EntityInputHandler for TextInput {
     }
 
     fn marked_text_range(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Range<usize>> {
+        // Composition in a masked field still edits the buffer, but the system is not told where.
+        if self.masked {
+            return None;
+        }
         self.buffer.marked_range().map(|r| self.buffer.range_to_utf16(&r))
     }
 

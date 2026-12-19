@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Action, Anchor, AnchoredPositionMode, AnyElement, App, Bounds, ClipboardItem, Context, FocusHandle, Focusable as _,
+    Action, Anchor, AnchoredPositionMode, AnyElement, App, Bounds, ClipboardItem, Context, FocusHandle,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point, ScrollHandle,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, anchored, deferred, div, point, px, size,
 };
@@ -25,6 +25,11 @@ use mlc_ui_theme::{ActiveTheme as _, keys};
 use mlc_ui_workspace::{Axis, Direction, DropZone, Node, PaneId, TabId, WidgetSnapshot};
 
 use super::{MalachiteRoot, settings::Page};
+
+// Declared here (not in `app.rs`) so the transparency settings stay inside this package; the file is
+// `app/blur_settings.rs`. `app.rs` calls `chrome::blur_settings::load` once per root.
+#[path = "blur_settings.rs"]
+pub(super) mod blur_settings;
 
 /// Shift+F10 or the Menu key, without other modifiers: open the focused
 /// element's context menu (the same keys as `mlc-ui-nav`'s lists and
@@ -42,10 +47,8 @@ pub(super) fn context_key(ev: &KeyDownEvent) -> bool {
 /// menus (`on_children_prepainted`, like the chat composer's anchors).
 #[derive(Default)]
 pub(super) struct MenuAnchors {
-    /// The dock's area (between the titlebar and the drawer / status bar).
+    /// The dock's area (between the titlebar and the status bar).
     pub dock: Rc<Cell<Option<Bounds<Pixels>>>>,
-    /// The terminal drawer's content, while it is shown.
-    pub drawer: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 /// How far into the focused region a keyboard-opened root menu opens.
@@ -159,17 +162,11 @@ impl MalachiteRoot {
 
     /// Where a root menu opened from the keyboard goes (Shift+F10 / the Menu
     /// key that no widget took): just inside the focused region's top-left
-    /// corner. That is the terminal drawer when focus is in it, else the
-    /// dock's active pane (the whole dock before its first layout). Never the
+    /// corner, i.e. the dock's active pane (the whole dock before its first
+    /// layout; a focused terminal is a pane like any other). Never the
     /// pointer, which may be anywhere.
     pub(super) fn keyboard_anchor(&self, window: &Window, cx: &App) -> Point<Pixels> {
         let inset = |b: Bounds<Pixels>| point(b.left() + px(ANCHOR_INSET), b.top() + px(ANCHOR_INSET));
-        if self.terminal_visible
-            && self.terminal.focus_handle(cx).contains_focused(window, cx)
-            && let Some(drawer) = self.anchors.drawer.get()
-        {
-            return inset(drawer);
-        }
         if let Some(area) = self.anchors.dock.get() {
             let layout = self.dock.read(cx).layout();
             return inset(pane_bounds(layout.root(), area, layout.active_pane()).unwrap_or(area));

@@ -1,34 +1,40 @@
-//! The terminal drawer below the dock: one per window, with a session per
-//! project (folder, draft, transcript, history). The backend depends on the
-//! data source (G9):
+//! The terminal widget (kind `terminal`): a dock tab like any other, with several instances.
+//! Each instance has a session per project (folder, draft, transcript, history) and either
+//! follows the selected project or is pinned to one (`{"category": id}`). The backend depends
+//! on the data source (G9):
 //! * mock → the simulated shell ([`shell`]) over the project's files as the
 //!   store lists them; nothing reaches the host OS.
 //! * daemon → real commands, one line at a time ([`runner`]): `$SHELL -lc`,
 //!   starting in the project root, `cd` tracked per session, each command in
 //!   its own process group, tagged for and registered with sub-zero (Bounded,
 //!   30 minutes). Stop sends SIGINT → SIGTERM → SIGKILL to the group; ending a
-//!   session (its project removed, "End session", the window closing or the
-//!   app quitting) kills what is left and sends `ReleaseOwner`. No PTY.
+//!   session (its project removed, "End session", its tab closed or the app
+//!   quitting) kills what is left and sends `ReleaseOwner`. No PTY.
 //!   Sessions owned by an app process that died without ending them are
-//!   released once, when the terminal first sees the daemon connected.
+//!   released once, when a terminal first sees the daemon connected.
 //!
 //! The project root is touched only when the user acts: a submitted command
 //! checks its folder first and is refused (the line stays in the input) when
 //! the folder is missing or not readable. A command is never moved to another
-//! folder. Following the selection and rendering never touch the file system.
+//! folder. Following the selection, rendering and restoring never touch the file system.
+//!
+//! Lifetime: the kind is `keep_alive`, so the dock keeps a hidden terminal tab's widget (and
+//! the commands it runs); the widget is released when its tab closes or the layout is replaced,
+//! and that ends its sessions. What is saved with the layout is in [`state`]; the tab-strip
+//! controls are in [`toolbar`].
 //!
 //! Entry points (wired from `app.rs`):
-//! * [`Terminal::new`] — one entity per window, `MalachiteRoot::terminal`.
-//! * [`Terminal::show`] — `MalachiteRoot::open_terminal(target)` calls it
-//!   when the drawer opens: `target` is a project and folder to `cd` into
-//!   (from the files widget / "Open terminal" menu rows), `None` keeps the
-//!   current session; it focuses the command input.
+//! * [`register`] / [`kind_traits`] — the widget kind.
+//! * [`Terminal::show`] — `MalachiteRoot::open_terminal(target)` calls it: `target` is a
+//!   project and folder to `cd` into (from the files widget / "Open terminal" menu rows),
+//!   `None` keeps the current session; it focuses the command input.
 //! * [`Terminal::shutdown`] — `MalachiteRoot::shutdown` (app quit) calls it.
-//! * [`Collapse`] — emitted to hide the drawer (the root subscribes).
-//! * `MalachiteRoot::{open_terminal, toggle_terminal, terminal_drawer}` below.
+//! * `MalachiteRoot::{open_terminal, new_terminal, toggle_terminal}` below.
 mod runner;
 mod session;
 mod shell;
+mod state;
+mod toolbar;
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
@@ -37,24 +43,37 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use futures::StreamExt as _;
 use gpui::{
-    AnyElement, App, ClipboardItem, DragMoveEvent, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    ListHorizontalSizingBehavior, Role, SharedString, Subscription, Task, UniformListScrollHandle, Window, div, prelude::*, px,
-    uniform_list,
+    AnyElement, AnyView, App, Entity, FocusHandle, Focusable, KeyDownEvent, ListHorizontalSizingBehavior, Role, SharedString, Subscription,
+    Task, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 use mlc_protocol::files::FileEntry;
 use mlc_protocol::subzero::{LifetimeKind, ProcInfo, ProcOwner, ProcState, SzRequest, SzResponse};
 use mlc_protocol::{CategoryId, ChangesetId, Request, Response};
 use mlc_ui_chat::effective_category;
-use mlc_ui_kit::{ButtonSize, IconButton, InputEvent, TextInput, icons};
+use mlc_ui_kit::{ButtonSize, InputEvent, TextInput, icons};
 use mlc_ui_state::{AppStore, DataSource, StoreState};
 use mlc_ui_theme::{ActiveTheme as _, keys};
+use mlc_ui_workspace::{AnyWidget, Direction, KindTraits, PaneId, TabId, Widget, WidgetRegistry};
+use serde_json::{Value, json};
 
-use super::MalachiteRoot;
+use super::{MalachiteRoot, ToggleTerminal};
 use session::{Kind, Session};
 
-/// Hide the drawer (emitted by the terminal: Escape, the hide button).
-pub(super) struct Collapse;
-impl EventEmitter<Collapse> for Terminal {}
+/// The widget kind.
+pub(super) const KIND: &str = "terminal";
+
+/// Dock facts of the kind: it needs room for a few rows and an input, and its hidden tabs stay
+/// alive (a discarded terminal would kill the command it runs).
+pub(super) fn kind_traits() -> KindTraits {
+    KindTraits { min_size: Some((220., 96.)), tool: true, keep_alive: true, keywords: "shell console command line".into(), ..Default::default() }
+}
+
+pub(super) fn register(cx: &mut App) {
+    cx.default_global::<WidgetRegistry>().register(KIND, "Terminal", |state, _window, cx| {
+        let store = AppStore::global(cx);
+        AnyWidget::new(cx.new(|cx| Terminal::from_state(store, &state, cx)))
+    });
+}
 
 enum Mode {
     /// Mock source: the simulated shell.
@@ -95,6 +114,15 @@ impl Shell {
 pub(super) struct Terminal {
     store: Entity<AppStore>,
     mode: Mode,
+    /// Pinned to one project (`{"category": id}`); `None` follows the selection.
+    pinned: Option<CategoryId>,
+    /// Projects with a session, most recently used first (the order they are saved in).
+    recent: Vec<CategoryId>,
+    /// Saved sessions of projects not visited yet; each is used when its session is created
+    /// and kept in the saved state until then.
+    saved: Vec<state::Saved>,
+    /// Tab-strip controls (stop, copy, clear, end session, folder).
+    toolbar: Entity<toolbar::TerminalToolbar>,
     /// The shown project.
     active: Option<CategoryId>,
     /// A folder opened from a pinned files widget can belong to another
@@ -116,7 +144,11 @@ pub(super) struct Terminal {
 }
 
 impl Terminal {
-    pub(super) fn new(store: Entity<AppStore>, cx: &mut Context<Self>) -> Self {
+    #[cfg(test)]
+    pub(super) fn new(store: Entity<AppStore>, cx: &mut Context<Self>) -> Self { Self::from_state(store, &Value::Null, cx) }
+
+    /// A terminal from its saved state (`null` for a fresh one).
+    pub(super) fn from_state(store: Entity<AppStore>, saved: &Value, cx: &mut Context<Self>) -> Self {
         let mode = if store.read(cx).source_name() == "mock" { Mode::Simulated } else { Mode::Process { shell: runner::default_shell() } };
         let (field, placeholder) = match &mode {
             Mode::Simulated => ("Simulated terminal command", "Type a command or help"),
@@ -132,9 +164,16 @@ impl Terminal {
             cx.observe(&store, |this, _, cx| this.sync(cx)),
             cx.on_release(|this, cx| this.end_all(cx)),
         ];
+        let restored = state::parse(saved, matches!(mode, Mode::Process { .. }));
+        let owner = cx.entity();
+        let toolbar = cx.new(|cx| toolbar::TerminalToolbar::new(&owner, cx));
         let mut terminal = Terminal {
             store,
             mode,
+            pinned: restored.pinned,
+            recent: Vec::new(),
+            saved: restored.sessions,
+            toolbar,
             active: None,
             target: None,
             project: String::new(),
@@ -151,7 +190,7 @@ impl Terminal {
         terminal
     }
 
-    /// The drawer was opened: `cd` into `target` (project, project-relative
+    /// The terminal was opened or focused: `cd` into `target` (project, project-relative
     /// folder) when given, then focus the input.
     pub(super) fn show(&mut self, target: Option<(CategoryId, String)>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((id, folder)) = target {
@@ -178,7 +217,11 @@ impl Terminal {
         let (next, name, root, head, gone, source, connected) = {
             let store = self.store.read(cx);
             let state: &StoreState = store;
-            let current = effective_category(state, None);
+            // A pinned project that was removed turns the terminal into a follower.
+            if self.pinned.is_some_and(|id| state.category(id).is_none()) && !state.categories.is_empty() {
+                self.pinned = None;
+            }
+            let current = effective_category(state, self.pinned);
             self.target = self.target.filter(|(previous, id)| *previous == current && state.category(*id).is_some());
             let next = self.target.map(|(_, id)| id).or(current);
             let project = next.and_then(|id| state.category(id));
@@ -222,6 +265,9 @@ impl Terminal {
         self.active = next;
         self.project = name;
         self.root = root;
+        if let Some(id) = next {
+            self.touch(id);
+        }
         self.copied = false;
         self.list = UniformListScrollHandle::new();
         let draft = match next {
@@ -247,14 +293,62 @@ impl Terminal {
     /// submitted.
     fn shell(&mut self, id: CategoryId) -> &mut Shell {
         let root = self.root.clone();
+        let project = self.project.clone();
         let process = matches!(self.mode, Mode::Process { .. });
+        let saved = if self.shells.contains_key(&id) { None } else { self.saved.iter().position(|s| s.category == Some(id)).map(|ix| self.saved.remove(ix)) };
         self.shells.entry(id).or_insert_with(|| {
             let mut shell = Shell::default();
             if process {
                 shell.session.cwd = root.display().to_string();
             }
+            if let Some(saved) = saved {
+                restore(&mut shell, saved, process, &root, &project);
+            }
             shell
         })
+    }
+
+    /// `id` is now the most recently used session.
+    fn touch(&mut self, id: CategoryId) {
+        self.recent.retain(|r| *r != id);
+        self.recent.insert(0, id);
+    }
+
+    /// The sessions as saved: live ones (most recently used first), then saved ones not visited yet.
+    fn saved_sessions(&self, cx: &App) -> Vec<state::Saved> {
+        let active_draft = self.active.map(|id| (id, self.input.read(cx).text().to_owned()));
+        let live = self.recent.iter().filter_map(|id| {
+            let shell = self.shells.get(id)?;
+            let draft = match &active_draft {
+                Some((active, text)) if active == id => text.clone(),
+                _ => shell.session.draft.clone(),
+            };
+            Some(state::Saved {
+                category: Some(*id),
+                cwd: shell.session.cwd.clone(),
+                history: shell.session.history_entries().cloned().collect(),
+                draft,
+            })
+        });
+        live.chain(self.saved.iter().cloned()).take(state::MAX_SESSIONS).collect()
+    }
+
+    /// What the tab strip shows for the shown session's folder.
+    fn location(&self) -> Option<String> {
+        let shell = self.active.and_then(|id| self.shells.get(&id))?;
+        Some(match self.mode {
+            Mode::Simulated if shell.session.cwd.is_empty() => self.project.clone(),
+            Mode::Simulated => format!("{}/{}", self.project, shell.session.cwd),
+            Mode::Process { .. } => display_dir(&shell.session.cwd, &self.root, &self.project),
+        })
+    }
+
+    /// The mode's badge: "Simulated" on the mock, else the shell's file name.
+    fn badge(&self) -> SharedString {
+        match &self.mode {
+            Mode::Simulated => "Simulated".into(),
+            Mode::Process { shell } => shell.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().into(),
+        }
     }
 
     /// "Open in terminal" on a project-relative folder. Process mode: a folder
@@ -681,7 +775,7 @@ fn new_owner(project: &str) -> ProcOwner {
 
 fn home_dir() -> PathBuf { std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from("/")) }
 
-/// Commands the drawer answers itself in process mode.
+/// Commands the terminal answers itself in process mode.
 #[derive(Debug, PartialEq)]
 enum Builtin {
     Clear,
@@ -813,15 +907,59 @@ fn display_dir(cwd: &str, root: &Path, project: &str) -> String {
     cwd.to_owned()
 }
 
+/// Apply a saved session to a new one: its history and draft, and its folder (process mode: used
+/// as saved, probed only when a command is submitted; simulated: entered once the listing arrives).
+fn restore(shell: &mut Shell, saved: state::Saved, process: bool, root: &Path, project: &str) {
+    let worth = !saved.cwd.is_empty() || !saved.history.is_empty() || !saved.draft.is_empty();
+    shell.session.load_history(saved.history);
+    shell.session.draft = saved.draft;
+    let place = if process {
+        if !saved.cwd.is_empty() {
+            shell.session.cwd = saved.cwd;
+        }
+        display_dir(&shell.session.cwd, root, project)
+    } else {
+        let place = if saved.cwd.is_empty() { project.to_owned() } else { format!("{project}/{}", saved.cwd) };
+        if !saved.cwd.is_empty() {
+            shell.pending_folder = Some(saved.cwd);
+        }
+        place
+    };
+    if worth {
+        // The scrollback is not saved: say so instead of showing an empty terminal.
+        shell.session.push(Kind::Note, &format!("Restored in {place}"));
+    }
+}
+
 impl Focusable for Terminal {
     fn focus_handle(&self, cx: &App) -> FocusHandle { self.input.focus_handle(cx) }
 }
 
+impl Widget for Terminal {
+    fn kind(&self) -> SharedString { KIND.into() }
+
+    /// `Terminal`, with the project's name when pinned. The folder is in the toolbar, which is
+    /// reactive (the dock reads titles only when it renders).
+    fn title(&self, cx: &App) -> SharedString {
+        match self.pinned.and_then(|id| self.store.read(cx).category(id)) {
+            Some(project) => format!("Terminal · {}", project.name).into(),
+            None => "Terminal".into(),
+        }
+    }
+
+    fn icon(&self, _: &App) -> Option<SharedString> { Some(icons::TERMINAL.into()) }
+
+    fn save_state(&self, cx: &App) -> Value { state::encode(self.pinned, &self.saved_sessions(cx)) }
+
+    fn focus_handle(&self, cx: &App) -> Option<FocusHandle> { Some(self.input.focus_handle(cx)) }
+
+    fn toolbar(&self) -> Option<AnyView> { Some(self.toolbar.clone().into()) }
+}
+
 impl Render for Terminal {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.theme().clone();
         let c = &t.colors;
-        let process = matches!(self.mode, Mode::Process { .. });
         if let Some(id) = self.active
             && let Some(shell) = self.shells.get(&id)
             && self.widest.is_none_or(|(i, revision, _)| (i, revision) != (id, shell.session.revision))
@@ -829,73 +967,7 @@ impl Render for Terminal {
             self.widest = Some((id, shell.session.revision, shell.session.widest_row()));
         }
         let shell = self.active.and_then(|id| self.shells.get(&id));
-        let has_output = shell.is_some_and(|s| !s.session.is_empty());
         let running = shell.is_some_and(Shell::running);
-        let ended = shell.is_some_and(|s| s.owner.is_some());
-        let focused = self.input.read(cx).is_focused(window);
-        let location = shell.map(|s| match self.mode {
-            Mode::Simulated if s.session.cwd.is_empty() => self.project.clone(),
-            Mode::Simulated => format!("{}/{}", self.project, s.session.cwd),
-            Mode::Process { .. } => display_dir(&s.session.cwd, &self.root, &self.project),
-        });
-        let badge: SharedString = match &self.mode {
-            Mode::Simulated => "Simulated".into(),
-            Mode::Process { shell } => shell.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().into(),
-        };
-        let tool = |id: &'static str, icon: &'static str, tip: SharedString| IconButton::new(id, icon).size(ButtonSize::Sm).tooltip(tip);
-        let header = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.))
-            .h(px(40.))
-            .child(
-                div()
-                    .font_family(icons::FONT)
-                    .text_size(px(17.))
-                    .text_color(if focused { c.accent } else { c.text_muted })
-                    .child(icons::TERMINAL),
-            )
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Terminal"))
-            .child(div().flex_1().min_w_0().truncate().text_color(c.text_muted).child(location.unwrap_or_default()))
-            .child(div().flex_none().text_size(t.metrics.text_xs).text_color(c.text_faint).child(badge))
-            .when(running, |bar| {
-                bar.child(tool("stop-command", icons::STOP, format!("Stop · {}", keys::label("ctrl-c")).into()).on_click(cx.listener(
-                    |this, _, window, cx| {
-                        this.stop(cx);
-                        window.focus(&this.input.focus_handle(cx), cx);
-                    },
-                )))
-            })
-            .when(has_output, |bar| {
-                bar.child(
-                    tool("copy-output", if self.copied { icons::CHECK } else { icons::COPY }, if self.copied { "Copied".into() } else { "Copy transcript".into() })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(shell) = this.active.and_then(|id| this.shells.get(&id)) {
-                                cx.write_to_clipboard(ClipboardItem::new_string(shell.session.transcript()));
-                                this.copied = true;
-                                cx.notify();
-                            }
-                        })),
-                )
-                .child(tool("clear-output", icons::TRASH, format!("Clear output · {}", keys::label("ctrl-l")).into()).on_click(cx.listener(
-                    |this, _, window, cx| {
-                        this.clear_output(cx);
-                        window.focus(&this.input.focus_handle(cx), cx);
-                    },
-                )))
-            })
-            .when(process && ended, |bar| {
-                bar.child(tool("end-session", icons::CLOSE, "End session: stop its processes and start over".into()).on_click(cx.listener(
-                    |this, _, window, cx| {
-                        this.end_session(cx);
-                        window.focus(&this.input.focus_handle(cx), cx);
-                    },
-                )))
-            })
-            .child(tool("hide-terminal", icons::CARET_DOWN, format!("Hide terminal · {}", keys::label("escape")).into()).on_click(
-                cx.listener(|_, _, _, cx| cx.emit(Collapse)),
-            ));
         let panel = div()
             .id("terminal-panel")
             .role(Role::Group)
@@ -904,9 +976,8 @@ impl Render for Terminal {
             .flex()
             .flex_col()
             .px(px(mlc_ui_kit::panel::INSET))
-            .pb(px(8.))
+            .py(px(4.))
             .bg(c.background)
-            .rounded(t.metrics.radius)
             .text_color(c.text)
             .text_size(t.metrics.text_sm)
             .font_family(t.fonts.ui.clone())
@@ -915,31 +986,34 @@ impl Render for Terminal {
                 let key = ev.keystroke.key.as_str();
                 let m = ev.keystroke.modifiers;
                 let ctrl_only = m.control && !m.shift && !m.alt && !m.platform;
-                if key == "escape" {
-                    // Hiding the drawer keeps the draft and the running command.
-                    cx.emit(Collapse);
-                } else if this.input.read(cx).is_focused(window) {
-                    // The single-line input leaves Up / Down and these Ctrl keys unbound.
-                    match key {
-                        "up" | "down" if !m.modified() => this.recall(key == "up", cx),
-                        "l" if ctrl_only => this.clear_output(cx),
-                        "c" if ctrl_only && this.running() => this.stop(cx),
-                        _ => return,
-                    }
-                } else {
+                if !this.input.read(cx).is_focused(window) {
                     return;
                 }
+                // The single-line input leaves Up / Down and these Ctrl keys unbound.
+                match key {
+                    // Escape clears the unsent line; with none, focus goes back to the pane it came from.
+                    "escape" if !m.modified() => {
+                        if this.input.read(cx).is_empty() {
+                            window.dispatch_action(Box::new(ToggleTerminal), cx);
+                        } else {
+                            this.input.update(cx, |input, cx| input.clear(cx));
+                        }
+                    }
+                    "up" | "down" if !m.modified() => this.recall(key == "up", cx),
+                    "l" if ctrl_only => this.clear_output(cx),
+                    "c" if ctrl_only && this.running() => this.stop(cx),
+                    _ => return,
+                }
                 cx.stop_propagation();
-            }))
-            .child(header);
+            }));
         let Some(shell) = shell else {
-            // The input is not mounted: keep Escape reachable through the
-            // handle `show` focuses.
+            // The input is not mounted: keep Escape and focus reachable through its handle.
             return panel.track_focus(&self.input.focus_handle(cx)).child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(12.))
+                    .h(px(40.))
                     .text_color(c.text_muted)
                     .child("The terminal needs a project.")
                     .child(mlc_ui_kit::Button::subtle("terminal-add-project", "Add project").size(ButtonSize::Sm).on_click(|_, _, cx| {
@@ -971,68 +1045,136 @@ impl Render for Terminal {
     }
 }
 
-/// Drag payload of the drawer's resize handle.
-struct Resize;
-impl Render for Resize {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement { div() }
-}
-
-/// Drawer height for a window `window` px tall, given the preferred height.
-pub(super) fn drawer_height(window: f32, preferred: f32) -> f32 {
-    // Keep space for the title, status, composer and the dock's minimum height.
-    preferred.clamp(132., (window - 448.).clamp(132., window.max(264.) * 0.55))
+/// A terminal widget with its tab, in the order the dock lists them.
+struct TerminalTab {
+    id: TabId,
+    /// The project it is pinned to (`None`: follows the selection).
+    pinned: Option<CategoryId>,
 }
 
 impl MalachiteRoot {
-    /// Show the drawer (optionally in `target` = project + folder) and focus it.
+    /// Every terminal tab (shown, hidden or not built yet), in dock order.
+    fn terminal_tabs(&self, cx: &App) -> Vec<TerminalTab> {
+        let dock = self.dock.read(cx);
+        dock.tabs()
+            .into_iter()
+            .filter(|t| t.kind_str() == KIND)
+            .map(|t| TerminalTab { id: t.id(), pinned: t.save_state(cx).get("category").and_then(Value::as_str).and_then(|s| s.parse().ok()) })
+            .collect()
+    }
+
+    /// Whether a terminal tab exists.
+    pub(super) fn has_terminal(&self, cx: &App) -> bool { self.dock.read(cx).find_tab_by_kind(KIND).is_some() }
+
+    /// The terminal whose input has focus, if any.
+    fn focused_terminal(&self, window: &Window, cx: &App) -> Option<Entity<Terminal>> {
+        self.dock
+            .read(cx)
+            .widgets()
+            .into_iter()
+            .filter_map(|w| w.downcast::<Terminal>())
+            .find(|t| t.read(cx).input.focus_handle(cx).contains_focused(window, cx))
+    }
+
+    pub(super) fn terminal_has_focus(&self, window: &Window, cx: &App) -> bool { self.focused_terminal(window, cx).is_some() }
+
+    /// The tab a request for `project` should reuse: one pinned to it, or one that follows the
+    /// selection when `project` is the selected one; with no project, the last used terminal.
+    fn terminal_tab_for(&self, project: Option<CategoryId>, cx: &App) -> Option<TabId> {
+        let tabs = self.terminal_tabs(cx);
+        match project {
+            Some(id) => tabs.iter().find(|t| t.pinned == Some(id)).or_else(|| {
+                let selected = effective_category(self.store.read(cx), None);
+                tabs.iter().find(|t| t.pinned.is_none() && selected == Some(id))
+            }),
+            None => self.last_terminal.and_then(|last| tabs.iter().find(|t| t.id == last)).or(tabs.first()),
+        }
+        .map(|t| t.id)
+    }
+
+    /// Remember the pane to go back to when the terminal takes focus.
+    fn remember_return_pane(&mut self, window: &Window, cx: &App) {
+        if !self.terminal_has_focus(window, cx) {
+            self.terminal_return = Some(self.dock.read(cx).active_pane());
+        }
+    }
+
+    /// A new terminal in the chat's pane's lower part (a tab of that pane when a split would
+    /// not fit), focused.
+    fn spawn_terminal(&mut self, state: Value, w: &mut Window, cx: &mut Context<Self>) -> Option<(TabId, Entity<Terminal>)> {
+        let widget = WidgetRegistry::build(KIND, state, w, cx);
+        let pane: Option<PaneId> = self.content_pane(cx);
+        self.dock.update(cx, |dock, cx| dock.add_widget_split(widget.clone(), pane, Direction::Down, w, cx));
+        let id = self.dock.read(cx).tabs().into_iter().find(|t| t.entity_id() == Some(widget.entity_id())).map(|t| t.id())?;
+        Some((id, widget.downcast::<Terminal>()?))
+    }
+
+    /// Show a terminal and focus it: `target` = project and folder to open (the project's own
+    /// terminal, else one following the selection, else a new one pinned to it); `None` = the
+    /// last used terminal, else a new one that follows the selection.
     pub(super) fn open_terminal(&mut self, target: Option<(CategoryId, String)>, w: &mut Window, cx: &mut Context<Self>) {
-        self.terminal_visible = true;
-        self.terminal.update(cx, |terminal, cx| terminal.show(target, w, cx));
+        self.remember_return_pane(w, cx);
+        let project = target.as_ref().map(|(id, _)| *id);
+        let found = match self.terminal_tab_for(project, cx) {
+            Some(tab) => {
+                self.dock.update(cx, |dock, cx| dock.activate_tab(tab, w, cx));
+                self.dock.read(cx).tab(tab).and_then(|t| t.widget()).and_then(|widget| widget.downcast::<Terminal>()).map(|t| (tab, t))
+            }
+            None => self.spawn_terminal(project.map_or(Value::Null, |id| json!({ "category": id.to_string() })), w, cx),
+        };
+        if let Some((tab, terminal)) = found {
+            self.last_terminal = Some(tab);
+            terminal.update(cx, |terminal, cx| terminal.show(target, w, cx));
+        }
         cx.notify();
     }
 
-    /// Hide the drawer (focus returns to the dock) or show it.
+    /// "Open terminal" in `category`, in `folder` (project relative; `""` = the root).
+    pub fn open_terminal_in(&mut self, category: CategoryId, folder: String, w: &mut Window, cx: &mut Context<Self>) {
+        self.open_terminal(Some((category, folder)), w, cx);
+    }
+
+    /// "New terminal": another instance, following the selection (`NewTerminal`).
+    pub fn new_terminal(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.remember_return_pane(w, cx);
+        if let Some((tab, terminal)) = self.spawn_terminal(Value::Null, w, cx) {
+            self.last_terminal = Some(tab);
+            terminal.update(cx, |terminal, cx| terminal.show(None, w, cx));
+        }
+        cx.notify();
+    }
+
+    /// `ToggleTerminal`: no terminal opens one; focus elsewhere goes to the last used one; focus
+    /// inside one goes back to the pane it came from. Nothing is ever closed or hidden.
     pub(super) fn toggle_terminal(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.terminal_visible {
-            self.terminal_visible = false;
-            self.dock.update(cx, |dock, cx| dock.focus_active(w, cx));
-            cx.notify();
+        if self.terminal_has_focus(w, cx) {
+            self.focus_previous_pane(w, cx);
         } else {
             self.open_terminal(None, w, cx);
         }
     }
 
-    pub(super) fn terminal_drawer(&self, w: &Window, cx: &mut Context<Self>) -> gpui::Div {
-        let height = drawer_height(f32::from(w.viewport_size().height), self.terminal_height);
-        let accent = cx.theme().colors.accent;
-        div()
-            .w_full()
-            .flex_none()
-            .h(px(height))
-            .flex()
-            .flex_col()
-            .px(px(6.))
-            // The content's bounds anchor keyboard-opened menus (`keyboard_anchor`).
-            .on_children_prepainted({
-                let drawer = self.anchors.drawer.clone();
-                move |bounds, _, _| drawer.set(bounds.last().copied())
-            })
-            .on_drag_move(cx.listener(|this, ev: &DragMoveEvent<Resize>, w, cx| {
-                this.terminal_height =
-                    drawer_height(f32::from(w.viewport_size().height), f32::from(ev.bounds.bottom() - ev.event.position.y));
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .id("shell-resize")
-                    .flex_none()
-                    .w_full()
-                    .h(px(6.))
-                    .cursor_row_resize()
-                    .hover(move |s| s.bg(accent.opacity(0.45)))
-                    .on_drag(Resize, |_, _, _, cx| cx.new(|_| Resize)),
-            )
-            .child(div().flex_1().min_h_0().child(self.terminal.clone()))
+    /// Focus the pane the terminal was reached from, else the chat's, else any other one.
+    fn focus_previous_pane(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let dock = self.dock.read(cx);
+        let here = dock.active_pane();
+        let panes = dock.layout().pane_ids();
+        let target = self
+            .terminal_return
+            .filter(|p| *p != here && panes.contains(p))
+            .or_else(|| self.content_pane(cx).filter(|p| *p != here))
+            .or_else(|| panes.iter().copied().find(|p| *p != here));
+        if let Some(pane) = target {
+            self.dock.update(cx, |dock, cx| dock.focus_pane(pane, w, cx));
+        }
+    }
+
+    /// App quit: end every terminal's commands and release their sub-zero owners.
+    pub(super) fn end_terminals(&mut self, cx: &mut Context<Self>) {
+        let terminals: Vec<Entity<Terminal>> = self.dock.read(cx).widgets().into_iter().filter_map(|w| w.downcast::<Terminal>()).collect();
+        for terminal in terminals {
+            terminal.update(cx, |t, cx| t.shutdown(cx));
+        }
     }
 }
 

@@ -16,9 +16,9 @@ pub const SPAWN_TOOLS: &[&str] = &["spawn_agent", "list_children", "fire_child"]
 pub(crate) fn defs() -> Vec<ToolDef> {
     vec![
         def("spawn_agent",
-            "Create another agent to do a task in parallel or in a different way, and hand it the task. It gets its own room and branch and does not see your conversation: write a complete, self-contained instruction. Its summary arrives as a message when it finishes, so end your turn instead of waiting. Limits on depth and number apply; the result tells you if one is hit.",
+            "Create another agent and hand it ONE targeted task: a single role, a goal (what is true when it is done), acceptance criteria, and the files it alone may edit. It gets its own room and branch and does not see your conversation, so the instruction must be complete and self-contained (files, commands, constraints). Vague helpers (\"work on the backend\") are useless. For big work, plan phases: spawn every task of a phase that can run at once in one turn, then end your turn; each summary arrives as a message, and when the whole phase has reported, spawn the next one. Limits on depth and number apply; the result tells you if one is hit.",
             obj(json!({
-                "task": {"type": "string", "description": "The complete instruction for the new agent."},
+                "task": {"type": "string", "description": "The complete instruction for the new agent: its goal, acceptance criteria, the files it may edit, and everything it needs to know."},
                 "name": {"type": "string", "description": "A short lowercase name. Optional; one is made up if it is missing or taken."},
                 "model": {"type": "string", "description": "provider:model for the child, e.g. `z-ai:glm-5.2` or `openrouter:deepseek/deepseek-v4.1-flash`. Default: your own model. Pick a cheaper or smaller one for simple work."},
                 "effort": {"type": "string", "description": "Reasoning effort for the child: none, low, medium, high, xhigh or max, as its model supports. Default: the model's own."},

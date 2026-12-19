@@ -73,11 +73,8 @@ async fn connection(core: Arc<Core>, stream: UnixStream) {
     let mut shutdown = core.shutdown_tx.subscribe();
 
     let writer = tokio::spawn(async move {
-        while let Some(f) = out_rx.recv().await {
-            if let Err(e) = wire::write_frame(&mut wr, &f).await {
-                tracing::debug!("client write: {e}");
-                break;
-            }
+        if let Err(e) = write_frames(&mut wr, &mut out_rx).await {
+            tracing::debug!("client write: {e}");
         }
     });
 
@@ -191,6 +188,64 @@ async fn connection(core: Arc<Core>, stream: UnixStream) {
     let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
 }
 
+/// Most bytes / frames gathered into one socket write. A streaming turn queues hundreds of tiny delta frames
+/// faster than a client reads them: one write per frame cost one syscall (and one client wakeup) each.
+const BATCH_BYTES: usize = 256 * 1024;
+const BATCH_FRAMES: usize = 256;
+
+/// Append `value` as one frame (length prefix + JSON, the same bytes as `wire::encode`) to `buf`; `buf` is
+/// unchanged on error.
+fn append_frame<T: serde::Serialize>(buf: &mut Vec<u8>, value: &T) -> Result<(), wire::WireError> {
+    let start = buf.len();
+    buf.extend_from_slice(&[0; 4]);
+    if let Err(e) = serde_json::to_writer(&mut *buf, value) {
+        buf.truncate(start);
+        return Err(e.into());
+    }
+    let len = buf.len() - start - 4;
+    match u32::try_from(len) {
+        Ok(n) if len <= wire::MAX_FRAME => {
+            buf[start..start + 4].copy_from_slice(&n.to_be_bytes());
+            Ok(())
+        }
+        _ => {
+            buf.truncate(start);
+            Err(wire::WireError::TooLarge(len))
+        }
+    }
+}
+
+/// Send the queued frames of a connection: whatever is already waiting goes out in one write, so a burst costs
+/// one syscall per batch, and a lone frame is still written at once (nothing waits for company). The bytes on
+/// the wire are identical to writing the frames one by one. A frame that cannot be encoded ends the connection
+/// (as before) after the frames in front of it were sent.
+async fn write_frames<W: tokio::io::AsyncWrite + Unpin>(wr: &mut W, rx: &mut mpsc::Receiver<ServerFrame>) -> Result<(), wire::WireError> {
+    use tokio::io::AsyncWriteExt;
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    while let Some(first) = rx.recv().await {
+        buf.clear();
+        let mut failed = append_frame(&mut buf, &first).err();
+        let mut frames = 1;
+        while failed.is_none() && frames < BATCH_FRAMES && buf.len() < BATCH_BYTES {
+            let Ok(next) = rx.try_recv() else { break };
+            failed = append_frame(&mut buf, &next).err();
+            frames += 1;
+        }
+        if !buf.is_empty() {
+            wr.write_all(&buf).await?;
+            wr.flush().await?;
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        // A one-off huge frame must not pin its memory for the life of the connection.
+        if buf.capacity() > 4 * BATCH_BYTES {
+            buf = Vec::with_capacity(4096);
+        }
+    }
+    Ok(())
+}
+
 /// `Ok(())` if `socket` is free (removing a stale socket file); an error if
 /// another daemon (or process) is listening on it.
 pub(crate) async fn claim_socket(socket: &Path) -> anyhow::Result<()> {
@@ -237,5 +292,67 @@ mod tests {
         assert!(s.wants(&ev(a)), "still subscribed to all");
         s.unsubscribe(None);
         assert!(!s.wants(&ev(a)) && !s.wants(&global));
+    }
+
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    /// An `AsyncWrite` that records every `poll_write` as one syscall-sized write.
+    #[derive(Default)]
+    struct CountingWriter {
+        bytes: Vec<u8>,
+        writes: usize,
+    }
+    impl tokio::io::AsyncWrite for CountingWriter {
+        fn poll_write(mut self: Pin<&mut Self>, _: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+            self.writes += 1;
+            self.bytes.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> { Poll::Ready(Ok(())) }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> { Poll::Ready(Ok(())) }
+    }
+
+    fn lagged(n: u64) -> ServerFrame { ServerFrame::Event { event: Event::Lagged { skipped: n } } }
+
+    #[test]
+    fn append_frame_is_the_wire_encoding() {
+        let mut buf = vec![9, 9];
+        append_frame(&mut buf, &lagged(7)).unwrap();
+        assert_eq!(&buf[..2], &[9, 9]);
+        assert_eq!(buf[2..], wire::encode(&lagged(7)).unwrap()[..]);
+    }
+
+    /// A burst that is already queued goes out in few writes, byte for byte what one write per frame would send,
+    /// in order; a lone frame is not held back.
+    #[tokio::test]
+    async fn queued_frames_are_written_in_batches() {
+        let (tx, mut rx) = mpsc::channel::<ServerFrame>(1024);
+        for n in 0..600 {
+            tx.send(lagged(n)).await.unwrap();
+        }
+        drop(tx);
+        let mut out = CountingWriter::default();
+        write_frames(&mut out, &mut rx).await.unwrap();
+        let mut one_by_one = Vec::new();
+        for n in 0..600 {
+            one_by_one.extend(wire::encode(&lagged(n)).unwrap());
+        }
+        assert_eq!(out.bytes, one_by_one);
+        assert!(out.writes <= 600usize.div_ceil(BATCH_FRAMES), "{} writes for 600 queued frames", out.writes);
+
+        let (tx, mut rx) = mpsc::channel::<ServerFrame>(4);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut out = CountingWriter::default();
+            let r = write_frames(&mut out, &mut rx).await;
+            let _ = done_tx.send((r.is_ok(), out.writes, out.bytes.len()));
+        });
+        tx.send(lagged(1)).await.unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(tx);
+        let (ok, writes, len) = done_rx.await.unwrap();
+        assert!(ok && writes == 1 && len == wire::encode(&lagged(1)).unwrap().len());
     }
 }

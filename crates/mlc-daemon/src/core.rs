@@ -252,6 +252,19 @@ impl Core {
         }
     }
 
+    /// Whether a streaming message has changed since the last checkpoint: a cheap check (one short lock, no
+    /// clone) so the periodic checkpoint can skip its blocking-pool hop while the daemon is idle.
+    fn has_dirty_live(&self) -> bool { self.live.lock().values().any(|l| l.dirty) }
+
+    /// The periodic checkpoint: only hops to the blocking pool when something is dirty (an idle daemon did a
+    /// thread hand-off every tick for nothing). `lib.rs` calls this instead of `checkpoint_live` (contract request).
+    pub async fn checkpoint_if_dirty(self: &Arc<Self>) {
+        if self.has_dirty_live() {
+            let core = self.clone();
+            let _ = tokio::task::spawn_blocking(move || core.checkpoint_live()).await;
+        }
+    }
+
     /// Flush dirty streaming messages to the store (blocking).
     pub fn checkpoint_live(&self) {
         let mut live = self.live.lock();

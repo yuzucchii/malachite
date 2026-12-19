@@ -18,7 +18,8 @@
 //! * [`assets`] embeds the fonts and the brand marks (`include_bytes!`): sub-zero stages only the
 //!   binary, nothing is read from disk. [`init`] loads the fonts once per `App`.
 //! * [`keys::label`] spells shortcuts in the platform's notation ("⌘⇧P" on macOS).
-//! * [`frost`] dims (and, with the `frost-blur` feature, blurs) the window under a popup.
+//! * [`frost`] dims (and, with the `frost-blur` feature, blurs) the window under a popup; [`Translucency`]
+//!   makes the pane surfaces see-through over the window vibrancy (the module doc of `frost` has the why).
 //! * [`Theme::desktop_for`] applies zoom and high contrast; [`Theme::frame`] tints the window frame
 //!   over the OS blur.
 
@@ -37,9 +38,102 @@ pub fn dialog_bounds(viewport: gpui::Size<Pixels>) -> gpui::Size<Pixels> {
     )
 }
 mod frost;
-pub use frost::{ReduceEffects, frost};
+pub use frost::{Floors, ReduceEffects, Translucency, frost, refresh_surfaces, shade_for};
 
 use gpui::{App, Global, Hsla, Pixels, SharedString, px, rgb, rgba};
+use std::sync::atomic::{AtomicU8, Ordering};
+
+/// How rounded corners are drawn. The radius tokens in [`Metrics`] are the same for `Smooth` and
+/// `Round`; `Square` keeps corners to [`CornerStyle::SQUARE_MAX`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CornerStyle {
+    /// G2 continuous curvature (the iOS "squircle"): the curve eases into the straight edge.
+    /// GPUI quads only draw circular arcs, so `mlc_ui_kit::corner` paints these as paths.
+    #[default]
+    Smooth,
+    /// G1 circular arcs: what GPUI draws natively.
+    Round,
+    /// Square with barely rounded corners.
+    Square,
+}
+
+impl CornerStyle {
+    /// Largest radius `Square` allows, in logical pixels.
+    pub const SQUARE_MAX: f32 = 2.;
+    pub const ALL: [CornerStyle; 3] = [CornerStyle::Smooth, CornerStyle::Round, CornerStyle::Square];
+
+    /// Stable id used when persisting the choice.
+    pub fn id(self) -> &'static str {
+        match self {
+            CornerStyle::Smooth => "smooth",
+            CornerStyle::Round => "round",
+            CornerStyle::Square => "square",
+        }
+    }
+
+    /// Lenient inverse of [`CornerStyle::id`]; anything unknown is `None` (callers keep the default).
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.id() == id)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CornerStyle::Smooth => "Smooth",
+            CornerStyle::Round => "Round",
+            CornerStyle::Square => "Square",
+        }
+    }
+
+    /// Resolve a radius token for this style.
+    pub fn radius(self, token: Pixels) -> Pixels {
+        match self {
+            CornerStyle::Smooth | CornerStyle::Round => token,
+            CornerStyle::Square => token.min(px(Self::SQUARE_MAX)),
+        }
+    }
+
+    fn to_u8(self) -> u8 {
+        match self {
+            CornerStyle::Smooth => 0,
+            CornerStyle::Round => 1,
+            CornerStyle::Square => 2,
+        }
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => CornerStyle::Round,
+            2 => CornerStyle::Square,
+            _ => CornerStyle::Smooth,
+        }
+    }
+}
+
+/// The person's corner choice. A process-wide preference (the UI is one process with one theme
+/// global) so that every rebuild of the theme (zoom, contrast, light/dark) keeps it without the
+/// callers knowing: [`Theme::dark`] and [`Theme::light`] read it.
+static CORNER_STYLE: AtomicU8 = AtomicU8::new(0);
+
+/// The corner style new themes are built with.
+pub fn corner_style() -> CornerStyle {
+    CornerStyle::from_u8(CORNER_STYLE.load(Ordering::Relaxed))
+}
+
+/// Choose the corner style: remembered for later theme rebuilds and applied to the installed
+/// theme at once. Callers should `cx.refresh_windows()`.
+pub fn set_corner_style(style: CornerStyle, cx: &mut App) {
+    CORNER_STYLE.store(style.to_u8(), Ordering::Relaxed);
+    if cx.has_global::<Theme>() {
+        let mut t = cx.global::<Theme>().clone();
+        // Only the radii change; zoomed text sizes and row heights stay as they are.
+        let radii = Metrics::default().for_corner(style);
+        t.metrics.radius_sm = radii.radius_sm;
+        t.metrics.radius = radii.radius;
+        t.metrics.radius_lg = radii.radius_lg;
+        t.corner = style;
+        cx.set_global(t);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Appearance {
@@ -121,9 +215,20 @@ pub struct Theme {
     pub colors: Colors,
     pub metrics: Metrics,
     pub fonts: Fonts,
+    /// Corner style the radii in `metrics` were resolved with.
+    pub corner: CornerStyle,
+    /// What [`Theme::with_translucency`] applied (solid panes until it runs).
+    pub translucency: Translucency,
 }
 
 impl Global for Theme {}
+
+impl Theme {
+    /// Resolve a radius token (for example `t.metrics.radius_lg + px(4.)`) for the corner style.
+    pub fn radius(&self, token: Pixels) -> Pixels {
+        self.corner.radius(token)
+    }
+}
 
 fn c(hex: u32) -> Hsla {
     rgb(hex).into()
@@ -134,14 +239,15 @@ fn ca(hex: u32) -> Hsla {
 
 impl Theme {
     /// Window-frame fill. With a `Blurred` window background the OS composites its blur
-    /// (NSVisualEffectView on macOS) under the frame; a dark tint keeps labels legible even over a
-    /// white desktop. `opaque` (reduce transparency / high contrast) paints it solid. Content panes
-    /// always paint their own solid canvas.
+    /// (NSVisualEffectView on macOS) under the frame; the tint (`translucency.window`, 0.84 by default)
+    /// keeps labels legible even over a white desktop. `opaque` (reduce transparency / high contrast)
+    /// paints it solid. The panes on top are translucent by `translucency.widget`.
     pub fn frame(&self, opaque: bool) -> Hsla {
+        let base = Hsla { a: 1., ..self.colors.sidebar };
         if opaque {
-            self.colors.sidebar
+            base
         } else {
-            self.colors.sidebar.opacity(0.84)
+            base.opacity(self.translucency.window)
         }
     }
 
@@ -240,8 +346,10 @@ impl Theme {
                 status_waiting: c(0xf1be68),
                 status_error: c(0xf38485),
             },
-            metrics: Metrics::default(),
+            metrics: Metrics::default().for_corner(corner_style()),
             fonts: Fonts::default(),
+            corner: corner_style(),
+            translucency: Translucency::SOLID,
         }
     }
 
@@ -280,8 +388,10 @@ impl Theme {
                 status_waiting: c(0x9a6700),
                 status_error: c(0xcf222e),
             },
-            metrics: Metrics::default(),
+            metrics: Metrics::default().for_corner(corner_style()),
             fonts: Fonts::default(),
+            corner: corner_style(),
+            translucency: Translucency::SOLID,
         }
     }
 }
@@ -298,6 +408,14 @@ impl Metrics {
 }
 
 impl Metrics {
+    /// The radii resolved for `style`.
+    pub fn for_corner(mut self, style: CornerStyle) -> Self {
+        self.radius_sm = style.radius(self.radius_sm);
+        self.radius = style.radius(self.radius);
+        self.radius_lg = style.radius(self.radius_lg);
+        self
+    }
+
     /// Use this only for dense text controls. Document prose has its own rhythm.
     pub fn control_height(&self) -> Pixels {
         self.text_base + px(18.)
@@ -464,6 +582,18 @@ mod tests {
         };
         0.2126 * linear(rgb.r) + 0.7152 * linear(rgb.g) + 0.0722 * linear(rgb.b)
     }
+    #[test]
+    fn corner_style_defaults_to_smooth_and_square_clamps() {
+        assert_eq!(CornerStyle::default(), CornerStyle::Smooth);
+        assert_eq!(CornerStyle::Square.radius(px(18.)), px(2.));
+        assert_eq!(CornerStyle::Square.radius(px(1.)), px(1.));
+        assert_eq!(CornerStyle::Round.radius(px(18.)), px(18.));
+        let m = Metrics::default().for_corner(CornerStyle::Square);
+        assert!(m.radius_lg <= px(2.) && m.radius <= px(2.) && m.radius_sm <= px(2.));
+        assert_eq!(CornerStyle::from_id("round"), Some(CornerStyle::Round));
+        assert_eq!(CornerStyle::from_id("blob"), None);
+    }
+
     #[test]
     fn compact_and_large_text_have_a_stable_reading_scale() {
         for zoom in -1..=4 {

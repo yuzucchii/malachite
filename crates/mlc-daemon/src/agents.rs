@@ -17,6 +17,57 @@ use std::time::Duration;
 /// not restart an agent beside its old actor, or delete a record under it.
 const PAUSE_WAIT_FACTOR: u32 = 4;
 
+/// A stored model that is no model: empty, or the literal "default" that older builds stored when a model list
+/// could not be read.
+fn is_unresolved_model(model: &str) -> bool {
+    let m = model.trim();
+    m.is_empty() || m.eq_ignore_ascii_case("default")
+}
+
+/// Output price (USD per million tokens) above which a model is not picked as a default while anything cheaper
+/// qualifies: a coordinator created without a choice should not be the most expensive model on the shelf.
+const DEFAULT_MODEL_PRICE_CEILING: f64 = 20.0;
+
+/// The provider's best known model in `catalog` (OpenRouter's rows): the highest intelligence among the models that
+/// produce text, call tools and are not variants or on their way out, under the price ceiling when any is.
+/// For OpenRouter itself the id is the catalog's; for a provider with its own API it is the name the provider uses
+/// for its own models (the part after the vendor prefix). `None` when the catalog knows no model of the provider
+/// (a custom endpoint, an aggregator): a guess would be an id the API refuses.
+fn catalog_default_model(provider: &ProviderId, catalog: &mlc_providers::catalog::Catalog) -> Option<String> {
+    let vendors: Option<Vec<String>> = match provider {
+        ProviderId::OpenRouter => None,
+        ProviderId::Hosted(slug) => {
+            let entry = mlc_protocol::providers::find(slug)?;
+            let mut v = vec![entry.slug.to_lowercase()];
+            v.extend(entry.vendor_ids.iter().map(|x| x.to_lowercase()));
+            Some(v)
+        }
+        _ => return None,
+    };
+    let rows = catalog.models.iter().filter(|m| {
+        m.tools
+            && m.expires.is_none()
+            && !m.id.contains(':')
+            && m.output.iter().any(|o| o == "text")
+            && vendors.as_ref().is_none_or(|v| v.contains(&m.vendor.to_lowercase()))
+    });
+    let score = |m: &&mlc_providers::catalog::CatalogModel| -> f32 {
+        let price = m.price.as_ref().and_then(|p| p.input);
+        mlc_providers::intelligence::of(&m.id, price, m.open).unwrap_or(0.0)
+    };
+    let cheap_enough = |m: &&mlc_providers::catalog::CatalogModel| m.price.as_ref().and_then(|p| p.output).is_none_or(|o| o <= DEFAULT_MODEL_PRICE_CEILING);
+    let all: Vec<_> = rows.collect();
+    let pool: Vec<_> = if all.iter().any(cheap_enough) { all.iter().copied().filter(cheap_enough).collect() } else { all };
+    // Highest score; the newest, then the smallest id, make the choice stable between refreshes.
+    let best = pool.into_iter().max_by(|a, b| {
+        score(a).total_cmp(&score(b)).then(a.created.cmp(&b.created)).then_with(|| b.id.cmp(&a.id))
+    })?;
+    Some(match (provider, best.id.split_once('/')) {
+        (ProviderId::Hosted(_), Some((_, name))) => name.to_string(),
+        _ => best.id.clone(),
+    })
+}
+
 /// What [`Core::pause_actor`] left behind.
 pub(crate) struct Paused {
     /// The actor's final snapshot when one was running (`None`: nothing to restart).
@@ -115,23 +166,57 @@ impl Core {
         }
     }
 
-    /// Default model when the spec leaves it empty.
+    /// Default model when the spec leaves it empty. An empty string means none could be found (see
+    /// [`Core::try_default_model`], which says why): a caller that can refuse should use that one.
     pub(crate) async fn default_model(&self, provider: &ProviderId, backend: &Backend) -> String {
+        self.try_default_model(provider, backend).await.unwrap_or_default()
+    }
+
+    /// The provider's default model: the first of its own list, else its best known model from the catalog,
+    /// else an error that says the models could not be read. Never a made-up id: no API accepts "default".
+    pub(crate) async fn try_default_model(&self, provider: &ProviderId, backend: &Backend) -> RpcResult<String> {
         match provider {
-            ProviderId::OpenAi => mlc_providers::models::default_openai_model().to_string(),
-            ProviderId::Xai => mlc_providers::models::default_xai_model().to_string(),
-            ProviderId::ClaudeCode => "sonnet".to_string(),
+            ProviderId::OpenAi => Ok(mlc_providers::models::default_openai_model().to_string()),
+            ProviderId::Xai => Ok(mlc_providers::models::default_xai_model().to_string()),
+            ProviderId::ClaudeCode => Ok("sonnet".to_string()),
             ProviderId::Custom(_) | ProviderId::OpenRouter | ProviderId::Hosted(_) => {
                 let models = match backend {
                     Backend::Chat(b) => tokio::time::timeout(Duration::from_secs(3), b.models()).await,
                     Backend::Agent(b) => tokio::time::timeout(Duration::from_secs(3), b.models()).await,
                 };
-                match models {
-                    Ok(Ok(m)) if !m.is_empty() => m[0].id.clone(),
-                    _ => "default".to_string(),
+                if let Ok(Ok(m)) = models
+                    && let Some(first) = m.first()
+                {
+                    return Ok(first.id.clone());
                 }
+                catalog_default_model(provider, &mlc_providers::catalog::current()).ok_or_else(|| {
+                    RpcError::new(
+                        ErrorCode::Unavailable,
+                        format!("The models of {provider} could not be read (check its key and the connection), so no default model can be chosen. Pick a model, or try again."),
+                    )
+                })
             }
         }
+    }
+
+    /// An agent whose stored model is empty or the placeholder an older build wrote ("default") gets a real one
+    /// before it starts, and the record is corrected so it is not asked again.
+    async fn resolve_stored_model(&self, info: &mut AgentInfo, backend: &Backend) -> Result<(), String> {
+        if !is_unresolved_model(&info.spec.model) {
+            return Ok(());
+        }
+        let model = self.try_default_model(&info.spec.provider, backend).await.map_err(|e| e.message)?;
+        info.spec.model = model.clone();
+        crate::tuning::clamp_spec(self, &mut info.spec).await;
+        let (effort, tuning) = (info.spec.reasoning_effort.clone(), info.spec.tuning.clone());
+        if let Err(e) = self.store.update_agent(info.id, |a| {
+            a.spec.model = model.clone();
+            a.spec.reasoning_effort = effort.clone();
+            a.spec.tuning = tuning.clone();
+        }) {
+            tracing::warn!("agent {:?}: its model {model} could not be saved: {e}", info.id);
+        }
+        Ok(())
     }
 
     /// `SpawnAgent`. The name `chordinator` is reserved for the built-in agent.
@@ -189,7 +274,7 @@ impl Core {
             RpcError::bad_request(format!("provider `{}` is not available (available: {})", spec.provider, known.join(", ")))
         })?;
         if spec.model.trim().is_empty() {
-            spec.model = self.default_model(&spec.provider, &backend).await;
+            spec.model = self.try_default_model(&spec.provider, &backend).await?;
         }
         // Provider and model are final: the stored effort is one the model accepts (never a reason to refuse).
         crate::tuning::clamp_spec(self, &mut spec).await;
@@ -538,8 +623,9 @@ impl Core {
 
     /// Start the actor of a stored agent (restore, `/agent on`). Its working
     /// copy is opened, or materialized again from its branch if it is gone.
-    pub(crate) async fn restore_one(self: &Arc<Self>, info: AgentInfo) -> Result<(), String> {
+    pub(crate) async fn restore_one(self: &Arc<Self>, mut info: AgentInfo) -> Result<(), String> {
         let backend = self.backend(&info.spec.provider).ok_or_else(|| format!("provider {} is not available", info.spec.provider))?;
+        self.resolve_stored_model(&mut info, &backend).await?;
         let cat = self.cat_rt(info.category).map_err(|e| e.message)?;
         let w = info.workdir.clone();
         blocking(move || std::fs::create_dir_all(&w).map_err(|e| RpcError::internal(format!("create {}: {e}", w.display()))))

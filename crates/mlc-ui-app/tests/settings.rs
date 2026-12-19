@@ -176,37 +176,19 @@ fn daemon_sign_in_opens_the_browser(cx: &mut TestAppContext) {
     assert!(daemon.saw(&Request::Login { provider: ProviderId::OpenAi }));
     assert!(root.read_with(vcx, |r, _| r.is_settings_open()), "the dialog stays open while the browser signs in");
     // Signed-in providers sign out; delegated Claude Code has neither.
-    assert!(shown(vcx, "settings:sign-out:custom:mock"));
     assert!(!shown(vcx, "settings:sign-in:claude-code") && !shown(vcx, "settings:sign-out:claude-code"));
     assert!(store.read_with(vcx, |s, _| s.auth_for(&ProviderId::OpenAi).is_some_and(|a| a.state == AuthState::SignedOut)));
 }
 
 #[gpui::test]
-fn daemon_api_key_signs_in_providers_without_a_browser_sign_in(cx: &mut TestAppContext) {
-    let (store, daemon) = init_daemon(cx);
+fn api_key_providers_point_at_the_keys_page_instead_of_signing_in(cx: &mut TestAppContext) {
+    let (_store, _daemon) = init_daemon(cx);
     let (_root, vcx) = open(cx, SettingsPage::Providers);
     assert!(!shown(vcx, "settings:sign-in:xai"), "xAI has no browser sign-in");
-    click(vcx, "settings:api-key:xai");
-    assert!(shown(vcx, "settings:save"));
-    // Escape cancels the form first, then closes the dialog.
-    vcx.simulate_keystrokes("escape");
-    assert!(!shown(vcx, "settings:save") && shown(vcx, "settings-page:providers"));
-
-    click(vcx, "settings:api-key:xai");
-    vcx.simulate_input("xai-test-key");
-    vcx.simulate_keystrokes("enter");
-    pump(vcx, &store, |s| s.auth_for(&ProviderId::Xai).is_some_and(|a| matches!(a.state, AuthState::SignedIn { .. })));
-    assert!(daemon.saw(&Request::SetApiKey { provider: ProviderId::Xai, key: "xai-test-key".into() }));
-    assert!(!shown(vcx, "settings:save"), "the form closes once the key is stored");
-    assert!(shown(vcx, "settings:sign-out:xai"));
-    // The new account reaches the store's model accounts (chat picker).
-    let accounts = store.read_with(vcx, |s, _| s.prefs.model_accounts.iter().map(|a| a.provider.clone()).collect::<Vec<_>>());
-    assert!(accounts.contains(&ProviderId::Xai), "{accounts:?}");
-
-    click(vcx, "settings:sign-out:xai");
-    assert!(daemon.saw(&Request::Logout { provider: ProviderId::Xai }));
-    pump(vcx, &store, |s| s.auth_for(&ProviderId::Xai).is_some_and(|a| a.state == AuthState::SignedOut));
-    assert!(shown(vcx, "settings:api-key:xai"));
+    assert!(!shown(vcx, "settings:sign-out:xai"));
+    assert!(shown(vcx, "settings:api-key-line:xai"));
+    click(vcx, "settings:api-key-line:xai");
+    assert!(shown(vcx, "settings-page:keys"));
 }
 
 #[gpui::test]

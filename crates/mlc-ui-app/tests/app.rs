@@ -524,18 +524,15 @@ fn view_shortcuts_reveal_panels(cx: &mut TestAppContext) {
     assert_eq!(label.as_deref(), Some(mlc_ui_theme::keys::label("cmd-shift-e").as_str()));
 }
 
-/// The terminal drawer toggles (cmd-shift-t), and Reset Layout closes it.
+/// The terminal is a dock widget: the toggle opens or focuses one and never closes it; Reset Layout closes them.
 #[gpui::test]
-fn terminal_drawer_toggles(cx: &mut TestAppContext) {
+fn terminal_widget_toggles(cx: &mut TestAppContext) {
     init(cx);
     let (root, vcx) = open_root(cx);
     vcx.simulate_keystrokes("cmd-shift-t");
     vcx.run_until_parked();
     assert!(root.read_with(vcx, |r, _| r.is_terminal_open()));
     vcx.simulate_keystrokes("cmd-shift-t");
-    vcx.run_until_parked();
-    assert!(!root.read_with(vcx, |r, _| r.is_terminal_open()));
-    vcx.dispatch_action(mlc_ui_app::ShowTerminal);
     vcx.run_until_parked();
     assert!(root.read_with(vcx, |r, _| r.is_terminal_open()));
     vcx.dispatch_action(ResetLayout);

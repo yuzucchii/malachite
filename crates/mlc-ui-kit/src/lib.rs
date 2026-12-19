@@ -24,6 +24,7 @@ pub mod button;
 pub mod code_block;
 pub mod collapsible;
 pub mod copy_button;
+pub mod corner;
 pub mod display;
 pub mod form;
 pub mod fuzzy;

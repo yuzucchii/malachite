@@ -239,7 +239,7 @@ async fn compaction_persists_the_summary_and_a_restart_uses_it() {
     let env2 = SumEnv::new(h.env.clone());
     *env2.stored.lock() = saves.last().cloned();
     let model2 = Model::new(false);
-    let agent2 = spawn_agent_with(h.info.clone(), Backend::Chat(model2.clone()), env2.clone(), small_window());
+    let agent2 = spawn_agent_with(h.info.clone(), Backend::Chat(model2.clone()), env2.clone(), AgentOptions { context_window: Some(12_000), ..small_window() });
     agent2.user_message("and now?");
     assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
     let turns = model2.turns_requests()[0].turns.clone();

@@ -186,6 +186,10 @@ pub struct KindTraits {
     pub hidden_from_launcher: bool,
     /// Extra launcher search words.
     pub keywords: SharedString,
+    /// The dock keeps a hidden tab's live widget instead of discarding it (the terminal:
+    /// discarding it would kill a running command). Such a widget is released only when its
+    /// tab is closed or the layout replaced; it stays alive but is not rendered.
+    pub keep_alive: bool,
 }
 
 /// Global map from widget kind to factory. Install with [`crate::init`]; register with

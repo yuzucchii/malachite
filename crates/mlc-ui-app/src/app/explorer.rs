@@ -2,7 +2,7 @@
 //! the project's files as the daemon's VCS holds them (`main`, or a branch
 //! from the picker), G8. Tree with folders first, name filter and contents
 //! search (`Grep`, on `main`), a highlighted preview with the file's outline,
-//! and commands into the symbols / diff widgets and the terminal drawer.
+//! and commands into the symbols / diff widgets and the terminal widget.
 //!
 //! Data comes from `AppStore::list_files` / `read_file` / `outline` and a quiet
 //! `Grep`: errors show inline, an mlcd without `ListFiles` / `ReadFile` /
@@ -747,7 +747,7 @@ impl Explorer {
 }
 
 /// Run `f` on the window's root after the current update (the root owns the
-/// dock and the terminal drawer).
+/// dock and the terminal widget).
 fn with_root(window: &mut Window, cx: &mut App, f: impl FnOnce(&mut MalachiteRoot, &mut Window, &mut Context<MalachiteRoot>) + 'static) {
     if let Some(Some(root)) = window.root::<MalachiteRoot>() {
         window.defer(cx, move |window, cx| root.update(cx, |root, cx| f(root, window, cx)));

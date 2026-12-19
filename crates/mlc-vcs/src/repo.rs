@@ -14,7 +14,7 @@ use dashmap::DashMap;
 use mlc_protocol::{AgentId, Author, BranchInfo, ChangesetId, ChangesetInfo, FileChange, FileChangeKind};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -96,6 +96,53 @@ impl MergeOutcome {
     pub fn is_pending(&self) -> bool {
         self.pending.is_some()
     }
+}
+
+/// What a folder holds as [`Repo::import_dir`] would record it ([`Repo::scan_dir`]).
+#[derive(Clone, Debug, Default)]
+pub struct FolderScan {
+    /// `path → file`: contents' id, kind and mode of everything the import would record.
+    pub files: FlatTree,
+    /// Paths the import leaves out because they are too large ([`MAX_IMPORT_FILE`]) or cannot be read, sorted.
+    pub skipped: Vec<String>,
+}
+
+/// One file found in a folder.
+enum FolderFile {
+    File(String, FileMeta),
+    Skipped(String),
+    /// Vanished between the walk and the read.
+    Gone,
+}
+
+/// Read one walked file. With a `store` its contents are stored (an import); without, they are only hashed
+/// (a scan), which gives the same id. `quiet`: a skipped file is not worth a warning on every scan.
+fn read_folder_file(f: &fsutil::WalkedFile, store: Option<&ObjectStore>, quiet: bool) -> Result<FolderFile> {
+    let md = match std::fs::symlink_metadata(&f.abs) {
+        Ok(md) => md,
+        Err(_) => return Ok(FolderFile::Gone),
+    };
+    if md.len() > MAX_IMPORT_FILE && !f.is_symlink {
+        if !quiet {
+            tracing::warn!("import: skipping huge file {}", f.rel);
+        }
+        return Ok(FolderFile::Skipped(f.rel.clone()));
+    }
+    let data = match fsutil::read_content(&f.abs, f.is_symlink) {
+        Ok(d) => d,
+        Err(e) => {
+            if !quiet {
+                tracing::warn!("import: cannot read {}: {e}", f.rel);
+            }
+            return Ok(FolderFile::Skipped(f.rel.clone()));
+        }
+    };
+    let hash = match store {
+        Some(store) => store.put(ObjectKind::Blob, &data)?,
+        None => ObjectId::compute(ObjectKind::Blob, &data),
+    };
+    let kind = if f.is_symlink { EntryKind::Symlink } else { EntryKind::File };
+    Ok(FolderFile::File(f.rel.clone(), FileMeta::new(kind, hash, !f.is_symlink && fsutil::is_exec(&md))))
 }
 
 /// The header of a changeset about to be written: everything but its tree.
@@ -722,37 +769,62 @@ impl Repo {
     /// Snapshot `root` (honoring .gitignore, skipping `.git`) as a new changeset on
     /// `branch` (created if missing). If nothing changed, returns the current head.
     pub fn import_dir(&self, root: &Path, branch: &str, author: Author, msg: &str) -> Result<ChangesetInfo> {
+        self.import_dir_inner(root, branch, author, msg, None)
+    }
+
+    /// [`Repo::import_dir`] for the files named in `only` (paths relative to `root`) and nothing else: the
+    /// other files of the branch stay as they are, whatever `root` holds. A named path `root` no longer has
+    /// is removed; a named file that is too large or unreadable is left as it is (never read as a deletion).
+    /// This is how a person's commit records just the files they chose.
+    pub fn import_dir_paths(&self, root: &Path, branch: &str, author: Author, msg: &str, only: &BTreeSet<String>) -> Result<ChangesetInfo> {
+        self.import_dir_inner(root, branch, author, msg, Some(only))
+    }
+
+    /// What [`Repo::import_dir`] would record for `root`, without storing anything or touching any branch:
+    /// every file with its contents' id, kind and mode, plus the paths it would leave out. The caller compares
+    /// it with a changeset's [`Repo::flat_tree`] to see what a snapshot would change. Same walk, same limits.
+    pub fn scan_dir(&self, root: &Path) -> Result<FolderScan> {
+        let files = fsutil::walk(root)?;
+        let found: Vec<FolderFile> = files.par_iter().map(|f| read_folder_file(f, None, true)).collect::<Result<_>>()?;
+        let mut scan = FolderScan::default();
+        for f in found {
+            match f {
+                FolderFile::File(path, meta) => {
+                    scan.files.insert(path, meta);
+                }
+                FolderFile::Skipped(path) => scan.skipped.push(path),
+                FolderFile::Gone => {}
+            }
+        }
+        scan.skipped.sort();
+        Ok(scan)
+    }
+
+    fn import_dir_inner(&self, root: &Path, branch: &str, author: Author, msg: &str, only: Option<&BTreeSet<String>>) -> Result<ChangesetInfo> {
         // Blobs go through pooled writers (sealed by the next GC cycle) and may
         // take minutes before the head moves: keep GC from condemning them.
         let _busy = self.porcelain_op();
         let _ticket = self.inner.store.write_ticket();
-        let files = fsutil::walk(root)?;
+        let mut files = fsutil::walk(root)?;
+        if let Some(only) = only {
+            files.retain(|f| only.contains(&f.rel));
+        }
         let store = &self.inner.store;
-        let metas: Vec<Option<(String, FileMeta)>> = files
-            .par_iter()
-            .map(|f| -> Result<Option<(String, FileMeta)>> {
-                let md = match std::fs::symlink_metadata(&f.abs) {
-                    Ok(md) => md,
-                    Err(_) => return Ok(None),
-                };
-                if md.len() > MAX_IMPORT_FILE && !f.is_symlink {
-                    tracing::warn!("import: skipping huge file {}", f.rel);
-                    return Ok(None);
-                }
-                let data = match fsutil::read_content(&f.abs, f.is_symlink) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        tracing::warn!("import: cannot read {}: {e}", f.rel);
-                        return Ok(None);
-                    }
-                };
-                let hash = store.put(ObjectKind::Blob, &data)?;
-                let kind = if f.is_symlink { EntryKind::Symlink } else { EntryKind::File };
-                Ok(Some((f.rel.clone(), FileMeta::new(kind, hash, !f.is_symlink && fsutil::is_exec(&md)))))
-            })
-            .collect::<Result<_>>()?;
+        let found: Vec<FolderFile> = files.par_iter().map(|f| read_folder_file(f, Some(store), false)).collect::<Result<_>>()?;
         self.test_point("import:stored");
-        let flat: FlatTree = metas.into_iter().flatten().collect();
+        let mut flat = FlatTree::new();
+        let mut skipped: HashSet<String> = HashSet::new();
+        for f in found {
+            match f {
+                FolderFile::File(path, meta) => {
+                    flat.insert(path, meta);
+                }
+                FolderFile::Skipped(path) => {
+                    skipped.insert(path);
+                }
+                FolderFile::Gone => {}
+            }
+        }
         let mut w = store.writer();
         // Apply the difference to the head's tree: unchanged files keep
         // their versions (and subtrees their ids), changed files derive new ones.
@@ -770,7 +842,10 @@ impl Repo {
         }
         let mut deleted = Vec::new();
         for (p, b) in &base_flat {
-            if !flat.contains_key(p) {
+            // With a selection, only the named paths can change, and one that exists but was left out of the
+            // scan (too large, unreadable) is not a deletion. The whole-folder import keeps its old behaviour.
+            let in_scope = only.is_none_or(|o| o.contains(p) && !skipped.contains(p));
+            if in_scope && !flat.contains_key(p) {
                 changes.insert(p.clone(), None);
                 deleted.push(*b);
             }
@@ -973,6 +1048,14 @@ impl Repo {
     pub fn merge_as(&self, branch: &str, into: &str, author: Author) -> Result<MergeOutcome> {
         let src = self.head(branch)?;
         self.merge_changeset_from(&src, Some(branch), into, author, &format!("merge {branch} into {into}"))
+    }
+
+    /// [`Repo::merge_as`] with the words of the change it makes chosen by the caller instead of
+    /// "merge X into Y". A person's commit uses it: when `into` has moved meanwhile, the merge is the commit, and
+    /// it carries the person's message. (A fast-forward keeps the source's own message.)
+    pub fn merge_branch_with(&self, branch: &str, into: &str, author: Author, message: &str) -> Result<MergeOutcome> {
+        let src = self.head(branch)?;
+        self.merge_changeset_from(&src, Some(branch), into, author, message)
     }
 
     /// Merge changeset `src` into branch `into`; fast-forwards when possible.

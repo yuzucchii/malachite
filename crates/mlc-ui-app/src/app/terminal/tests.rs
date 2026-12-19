@@ -7,14 +7,6 @@ use super::*;
 use crate::app::explorer::tests::{TestSource, init_store, project};
 
 #[test]
-fn drawer_fits_short_windows_and_limits_dragging() {
-    assert_eq!(drawer_height(600., 230.), 152.);
-    assert_eq!(drawer_height(900., 20.), 132.);
-    assert_eq!(drawer_height(900., 280.), 280.);
-    assert_eq!(drawer_height(900., 1200.), 452.);
-}
-
-#[test]
 fn builtins_quoting_and_folders() {
     assert_eq!(builtin("clear"), Some(Builtin::Clear));
     assert_eq!(builtin("history"), Some(Builtin::History));
@@ -487,4 +479,99 @@ fn opening_a_folder_missing_from_the_checkout_says_so(cx: &mut TestAppContext) {
     // The project itself never needs a check.
     cx.update(|window, cx| terminal.update(cx, |t, cx| t.show(Some((id, String::new())), window, cx)));
     assert_eq!(cwd(&terminal, id, cx), root.display().to_string());
+}
+
+/// The widget kind is `keep_alive`: looking at another tab of its pane does not end its running
+/// command, and closing its tab does (the entity's release ends its sessions).
+#[gpui::test]
+fn a_hidden_terminal_tab_keeps_its_running_command_until_it_is_closed(cx: &mut TestAppContext) {
+    use mlc_ui_workspace::{Dock, PlaceholderWidget};
+
+    cx.executor().allow_parking();
+    let source = TestSource::new("daemon", |r| matches!(r, Request::Subzero { .. }).then(|| Ok(Response::Subzero(SzResponse::Ok))));
+    let temp = TempDir::new("mlc-terminal-hidden");
+    let root = temp.0.join("scratch");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    source.mock.handle(Request::CreateCategory { name: "scratch".into(), root }).unwrap();
+    let store = init_store(source.clone(), cx);
+    let id = project(&store, "scratch", cx);
+    cx.update(|cx| {
+        register(cx);
+        cx.default_global::<WidgetRegistry>().set_traits(KIND, kind_traits());
+    });
+    let (dock, cx) = cx.add_window_view(Dock::new);
+    cx.update(|window, cx| {
+        dock.update(cx, |dock, cx| dock.open_kind(KIND, json!({ "category": id.to_string() }), None, window, cx));
+    });
+    cx.run_until_parked();
+    let (tab, terminal) = cx.update(|_, cx| {
+        let dock = dock.read(cx);
+        let tab = dock.find_tab_by_kind(KIND).expect("terminal tab");
+        (tab, dock.find_widget_by_kind(KIND, cx).and_then(|w| w.downcast::<Terminal>()).expect("live terminal"))
+    });
+    terminal.update(cx, |t, _| t.mode = Mode::Process { shell: "/bin/sh".into() });
+    run(&terminal, "sleep 30", cx);
+    assert!(terminal.read_with(cx, |t, _| t.running()));
+    let sleep = registered(&source).last().unwrap().0;
+    drop(terminal);
+
+    // Another view in the same pane hides the terminal.
+    let pane = cx.update(|_, cx| dock.read(cx).locate_tab(tab).unwrap().0);
+    cx.update(|window, cx| {
+        dock.update(cx, |dock, cx| {
+            let other = PlaceholderWidget::build("elsewhere", Value::Null, cx);
+            dock.add_widget(other, Some(pane), window, cx)
+        });
+    });
+    cx.run_until_parked();
+    assert!(!cx.update(|_, cx| dock.read(cx).is_tab_visible(tab)), "the terminal is hidden");
+    assert!(cx.update(|_, cx| dock.read(cx).tab(tab).unwrap().is_live()), "but alive");
+    std::thread::sleep(Duration::from_millis(300));
+    cx.run_until_parked();
+    assert!(!group_gone(sleep), "the hidden terminal's command keeps running");
+    assert!(source.requests(|r| matches!(r, Request::Subzero { request: SzRequest::ReleaseOwner { .. } })).is_empty());
+
+    // Closing the tab releases the widget, which ends its commands and releases the owner.
+    cx.update(|window, cx| dock.update(cx, |dock, cx| dock.close_tab(tab, window, cx)));
+    cx.run_until_parked();
+    pump(cx, "the command is ended", |_| group_gone(sleep));
+    assert_eq!(source.requests(|r| matches!(r, Request::Subzero { request: SzRequest::ReleaseOwner { .. } })).len(), 1);
+}
+
+/// A restored terminal brings back its history, draft and folder, says that the scrollback is
+/// gone, and does not touch the file system before the person submits something.
+#[gpui::test]
+fn a_restored_terminal_has_its_history_and_touches_nothing_until_submit(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let source = TestSource::new("daemon", |r| matches!(r, Request::Subzero { .. }).then(|| Ok(Response::Subzero(SzResponse::Ok))));
+    let temp = TempDir::new("mlc-terminal-restore");
+    let root = temp.0.join("proj");
+    std::fs::create_dir_all(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    source.mock.handle(Request::CreateCategory { name: "proj".into(), root: root.clone() }).unwrap();
+    let store = init_store(source.clone(), cx);
+    let id = project(&store, "proj", cx);
+    let gone = root.join("deleted-since");
+    let saved = json!({ "v": 1, "category": id.to_string(), "sessions": [
+        { "category": id.to_string(), "cwd": gone.display().to_string(), "history": ["cargo test", "ls"], "draft": "git sta" } ] });
+    let (terminal, cx) = {
+        let store = store.clone();
+        cx.add_window_view(move |_, cx| Terminal::from_state(store, &saved, cx))
+    };
+    cx.run_until_parked();
+    terminal.update(cx, |t, _| t.mode = Mode::Process { shell: "/bin/sh".into() });
+    assert_eq!(input_text(&terminal, cx), "git sta");
+    assert_eq!(transcript(&terminal, id, cx), "Restored in proj/deleted-since");
+    assert_eq!(cwd(&terminal, id, cx), gone.display().to_string(), "no probe: the missing folder is accepted as saved");
+    terminal.update(cx, |t, cx| t.recall(true, cx));
+    assert_eq!(input_text(&terminal, cx), "ls");
+    // The first submit finds the folder missing: refused, the line stays.
+    terminal.update(cx, |t, cx| t.submit("echo hi", cx));
+    assert!(transcript(&terminal, id, cx).ends_with("no longer exists. Use cd to pick a folder (bare cd = project root)."), "{}", transcript(&terminal, id, cx));
+    assert!(registered(&source).is_empty(), "nothing ran");
+    // Saved again: the folder and history survive, the draft is what is in the input.
+    let now = cx.update(|_, cx| terminal.read(cx).save_state(cx));
+    assert_eq!(now["sessions"][0]["history"], json!(["cargo test", "ls"]));
+    assert_eq!(now["sessions"][0]["cwd"], json!(gone.display().to_string()));
 }

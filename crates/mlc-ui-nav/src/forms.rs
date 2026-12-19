@@ -4,7 +4,7 @@
 use crate::status::fallback_model;
 use mlc_protocol::keys::valid_key_id;
 use mlc_protocol::reasoning::{FastCaps, effort_label};
-use mlc_protocol::tuning::{AgentTuning, CompactTuning, CompactionPolicy, GuardrailPreset, Speed};
+use mlc_protocol::tuning::{AgentTuning, CompactTuning, CompactionPolicy, GuardrailPreset, SOUL_MAX_CHARS, Speed, clean_soul};
 use mlc_protocol::*;
 use mlc_ui_kit::{fuzzy_match, icons};
 use mlc_ui_state::Surface;
@@ -567,6 +567,27 @@ pub struct TuningForm {
     /// Key slot to pin; `None`: the active key.
     pub key: Option<String>,
     pub spawn: Tri,
+    /// The soul as typed (raw: trimming and control characters are `clean_soul`'s job when it is stored). Empty by
+    /// default; Malachite ships no default soul.
+    pub soul: String,
+}
+
+/// The soul field's placeholder. Shown in the empty field only; it is never inserted as a value.
+pub const SOUL_PLACEHOLDER: &str = "Optional. A few lines that shape this agent's personality, e.g. \"Dry, terse, allergic to hype. Asks one sharp question when something is unclear.\"";
+
+/// The note under the soul field.
+pub const SOUL_NOTE: &str = "No default soul: this is yours.";
+
+/// The live counter under the soul field: `412 / 800`.
+pub fn soul_counter(text: &str) -> String {
+    format!("{} / {SOUL_MAX_CHARS}", text.chars().count())
+}
+
+/// The text cut to the soul limit, when it is over it (`None`: it fits). The field applies it as people type or
+/// paste, so what they see is what is stored.
+pub fn soul_cap(text: &str) -> Option<String> {
+    let end = text.char_indices().nth(SOUL_MAX_CHARS).map(|(i, _)| i)?;
+    Some(text[..end].to_owned())
 }
 
 impl TuningForm {
@@ -582,6 +603,7 @@ impl TuningForm {
             threshold: t.compact.as_ref().and_then(|c| c.threshold_pct),
             key: t.key.clone(),
             spawn: Tri::from_option(t.spawn),
+            soul: t.soul.clone().unwrap_or_default(),
         }
     }
 
@@ -664,6 +686,10 @@ impl TuningForm {
         t.compact = (compact != CompactTuning::default()).then_some(compact);
         t.key = self.key.clone().filter(|k| !k.is_empty());
         t.spawn = self.spawn.option();
+        // Same text as the agent has (after cleaning): keep what is stored byte for byte, so opening the editor and
+        // saving never counts as a change.
+        let soul = clean_soul(&self.soul);
+        t.soul = if soul == base.soul_text() { base.soul.clone() } else { soul };
         t
     }
 
@@ -880,6 +906,76 @@ mod tests {
         f.category = Some(cat);
         f.prompt.clear();
         assert_eq!(build_spawn(&f).unwrap().initial_prompt, None);
+    }
+
+    // ───────────────────────────── soul ─────────────────────────────
+
+    fn soul_spec(soul: Option<&str>) -> AgentSpec {
+        AgentSpec {
+            name: "Edith".into(),
+            provider: ProviderId::OpenRouter,
+            model: "m".into(),
+            system_prompt: None,
+            permission_mode: PermissionMode::WorkspaceWrite,
+            reasoning_effort: Some("high".into()),
+            tuning: AgentTuning { guardrails: Some(GuardrailPreset::Moderate), spawn: Some(false), soul: soul.map(str::to_owned), ..Default::default() },
+        }
+    }
+
+    fn soul_patch_for(original: &AgentSpec, text: &str) -> AgentPatch {
+        let mut tuning = TuningForm::from_spec(original);
+        tuning.soul = text.to_owned();
+        build_patch(original, &EditForm { provider: original.provider.to_string(), model: original.model.clone(), tuning, caps: None }).unwrap()
+    }
+
+    #[test]
+    fn spawn_carries_no_soul_unless_one_is_typed() {
+        let spawn = |soul: &str| {
+            let form = SpawnForm {
+                category: Some(CategoryId::new()),
+                name: "a".into(),
+                provider: "openai".into(),
+                model: "m".into(),
+                tuning: TuningForm { soul: soul.into(), ..Default::default() },
+                ..Default::default()
+            };
+            build_spawn(&form).unwrap().spec.tuning
+        };
+        assert_eq!(spawn(""), AgentTuning::default(), "nothing is pre-filled and nothing is invented");
+        assert_eq!(spawn("  \n\t "), AgentTuning::default(), "blank is no soul");
+        assert_eq!(spawn("  Dry and terse.\r\nNo hype.  ").soul.as_deref(), Some("Dry and terse.\nNo hype."));
+        assert!(TuningForm::default().soul.is_empty());
+    }
+
+    #[test]
+    fn editing_sends_a_soul_patch_only_when_the_text_changed_and_keeps_the_rest() {
+        // No soul and none typed, a soul left alone (even one stored with stray blanks): nothing to send.
+        assert!(soul_patch_for(&soul_spec(None), "").is_empty());
+        assert!(soul_patch_for(&soul_spec(Some("Dry.")), "Dry.").is_empty());
+        assert!(soul_patch_for(&soul_spec(Some("  Dry.\n")), "  Dry.\n").is_empty());
+        assert!(soul_patch_for(&soul_spec(Some("Dry.")), " Dry.\r\n").is_empty(), "only blanks differ");
+
+        // A typed soul: the whole tuning goes, with the agent's other choices intact.
+        let typed = soul_patch_for(&soul_spec(None), "Warm. Curious.");
+        let t = typed.tuning.expect("a tuning patch");
+        assert_eq!(t.soul.as_deref(), Some("Warm. Curious."));
+        assert_eq!((t.guardrails, t.spawn), (Some(GuardrailPreset::Moderate), Some(false)));
+        assert!(typed.model.is_none() && typed.provider.is_none() && typed.reasoning_effort.is_none());
+
+        // Cleared: the soul is gone, the rest stays.
+        let cleared = soul_patch_for(&soul_spec(Some("Dry.")), "  ").tuning.expect("a tuning patch");
+        assert_eq!(cleared.soul, None);
+        assert_eq!(cleared.guardrails, Some(GuardrailPreset::Moderate));
+    }
+
+    #[test]
+    fn the_counter_counts_characters_and_the_cap_cuts_at_the_limit() {
+        assert_eq!(soul_counter(""), "0 / 800");
+        assert_eq!(soul_counter("héllo ✨"), "7 / 800", "characters, not bytes");
+        assert_eq!(soul_cap(&"é".repeat(SOUL_MAX_CHARS)), None);
+        let cut = soul_cap(&"é".repeat(SOUL_MAX_CHARS + 100)).unwrap();
+        assert_eq!(cut.chars().count(), SOUL_MAX_CHARS, "cut on a character boundary");
+        assert_eq!(soul_counter(&cut), "800 / 800");
     }
 
     // ───────────────────────────── tuning ─────────────────────────────

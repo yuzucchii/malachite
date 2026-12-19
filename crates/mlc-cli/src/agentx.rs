@@ -137,7 +137,38 @@ fn plan_tuning(caps: &ModelCaps, a: &AgentSetArgs, cur: &AgentTuning) -> Result<
     if let Some(s) = &a.spawn {
         t.spawn = on_off_default("spawn", s)?;
     }
+    if let Some(raw) = &a.soul {
+        t.soul = soul_arg(raw).map_err(|e| usage(format!("cannot read the soul: {e}")))?;
+    }
     Ok((t != *cur).then_some(t))
+}
+
+/// Longest soul text read from stdin: far above the cap, so the daemon (not a pipe) decides what is cut.
+const SOUL_STDIN_MAX: u64 = 64 * 1024;
+
+/// What `--soul` asked for: `None` clears the soul, `Some` is the cleaned text. "-" reads stdin.
+pub fn soul_arg(raw: &str) -> Result<Option<String>> {
+    let text = if raw == "-" {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        std::io::stdin().take(SOUL_STDIN_MAX).read_to_end(&mut buf)?;
+        String::from_utf8_lossy(&buf).into_owned()
+    } else {
+        raw.to_string()
+    };
+    if text.trim().eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    Ok(mlc_protocol::tuning::clean_soul(&text))
+}
+
+/// The first 60 characters of a soul on one line, for listings.
+pub fn soul_snippet(t: &AgentTuning) -> Option<String> {
+    let s = t.soul_text()?;
+    let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut it = flat.chars();
+    let head: String = it.by_ref().take(60).collect();
+    Some(if it.next().is_some() { format!("{head}…") } else { head })
 }
 
 pub async fn set(ctx: &Ctx, c: &Client, a: AgentSetArgs) -> Result<i32> {
@@ -159,9 +190,10 @@ async fn set_inner(ctx: &Ctx, c: &Client, a: &AgentSetArgs) -> Result<Result<(),
         && a.summaries.is_none()
         && a.summarize_at.is_none()
         && a.key.is_none()
-        && a.spawn.is_none();
+        && a.spawn.is_none()
+        && a.soul.is_none();
     if nothing {
-        return Ok(Err(usage("nothing to change: give --model, --effort, --thinking, --fast, --guardrails, --summaries, --summarize-at, --key or --spawn")));
+        return Ok(Err(usage("nothing to change: give --model, --effort, --thinking, --fast, --guardrails, --summaries, --summarize-at, --key, --spawn or --soul")));
     }
     let agent = resolve_agent(c, &a.agent).await?;
     let switch = match a.model.as_deref().map(split_model).transpose() {
@@ -275,8 +307,13 @@ async fn set_inner(ctx: &Ctx, c: &Client, a: &AgentSetArgs) -> Result<Result<(),
     if was.spawn != now.spawn {
         line("spawn", word(now.spawn).into());
     }
+    if was.soul != now.soul {
+        line("soul", snippet_or_none(now));
+    }
     Ok(Ok(()))
 }
+
+fn snippet_or_none(t: &AgentTuning) -> String { soul_snippet(t).unwrap_or_else(|| "none".into()) }
 
 // ─────────────────────────── fire / rehire / summarize ───────────────────────
 

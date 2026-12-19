@@ -287,6 +287,9 @@ impl MockInner {
             | Request::FireAgent { .. }
             | Request::RehireAgent { .. }
             | Request::SummarizeAgent { .. }) => self.handle_providers(db, req)?,
+            // Workflows: not in the mock yet (the GUI package adds a believable fake run).
+            Request::StartWorkflow { .. } | Request::CancelWorkflow { .. } => return Err("workflows are not implemented in the mock yet".into()),
+            Request::ListWorkflows { .. } => Response::Workflows(Vec::new()),
             // Updates: a believable fake release flow (`mock/updates.rs`).
             req @ (Request::UpdateStatus
             | Request::UpdateCheck
@@ -584,6 +587,8 @@ impl MockInner {
                 db.branches.entry(category).or_default().push(info.clone());
                 Response::BranchRecovered(info)
             }
+            Request::VcsStatus { branch, .. } => Response::FolderChanges(FolderChanges { branch: branch.unwrap_or_else(|| "main".into()), ..Default::default() }),
+            Request::VcsCommit { branch, .. } => Response::PersonCommitted(PersonCommit { branch: branch.unwrap_or_else(|| "main".into()), ..Default::default() }),
             Request::ExportGit { branch, .. } => {
                 let branch = branch.unwrap_or_else(|| "main".into());
                 Response::Exported { sha: "0".repeat(40), git_ref: format!("refs/heads/malachite/{branch}") }

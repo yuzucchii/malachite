@@ -21,6 +21,7 @@ use crate::build::BuildInfo;
 use crate::keys::{CatalogStatus, ImportReport, KeyCheck, KeyId, ProviderState};
 use crate::mention::PostResult;
 use crate::update::{ApplyWhen, UpdateStatus};
+use crate::workflow::{WorkflowId, WorkflowSpec, WorkflowStatus};
 use crate::merge::*;
 use crate::model::*;
 use serde::{Deserialize, Serialize};
@@ -123,6 +124,16 @@ pub enum Request {
     DeletedBranches { category: CategoryId },
     /// Recreate a deleted branch at its last change. Answers [`Response::BranchRecovered`].
     RecoverBranch { category: CategoryId, name: String },
+    /// What a commit by the person would contain: the files of the project folder that differ from what the
+    /// person last committed, as added, modified and deleted. `branch` (default "main") is the branch it would
+    /// go on. Reads the folder, never writes it. Answers [`Response::FolderChanges`].
+    VcsStatus { category: CategoryId, branch: Option<String> },
+    /// Commit the person's own changes in the project folder onto `branch` (default "main"), authored by the
+    /// person, with `message`. `paths` (relative to the project folder, a folder stands for the files under it)
+    /// limit what is committed; empty means every change. Only the person's own changes are recorded: what agents
+    /// merged meanwhile is kept, and a file both sides changed waits for a decision instead of being overwritten.
+    /// Reads the folder, never writes it. Answers [`Response::PersonCommitted`]; publishes [`Event::Committed`].
+    VcsCommit { category: CategoryId, branch: Option<String>, message: String, paths: Vec<String> },
 
     // ── auth / models ──
     AuthStatus,
@@ -201,6 +212,25 @@ pub enum Request {
     /// Summarize this agent's earlier conversation now (the same as automatic compaction at its threshold; the
     /// conversation itself is never deleted). Named for what it does to the model's view, not for storage upkeep.
     SummarizeAgent { agent: AgentId },
+
+    // ── workflows: phases of focused tasks ──
+    /// Start a workflow in a project: the spec is validated (`WorkflowSpec::validate`, a vague one is refused with a
+    /// message that says what a good one looks like), the first phase's agents start, the next phase starts when
+    /// every task of the previous one has finished. `owner` is the agent that asked (`None`: a person). Answers
+    /// [`Response::Workflow`]; progress is pushed as [`Event::WorkflowChanged`].
+    StartWorkflow {
+        category: CategoryId,
+        spec: WorkflowSpec,
+        #[serde(default)]
+        owner: Option<AgentId>,
+    },
+    /// Workflows of one project, or of all. Answers [`Response::Workflows`].
+    ListWorkflows {
+        #[serde(default)]
+        category: Option<CategoryId>,
+    },
+    /// Stop a running workflow: its running tasks are cancelled and later phases never start. Answers `Ok`.
+    CancelWorkflow { id: WorkflowId },
 
     // ── sub-zero (proxied by mlcd to the init system) ──
     /// Forwarded verbatim to sub-zero. Answers [`Response::Subzero`].
@@ -433,6 +463,8 @@ pub enum Response {
     AuthUrl { url: String },
     Models(Vec<ModelInfo>),
     Providers(Vec<ProviderState>),
+    Workflow(WorkflowStatus),
+    Workflows(Vec<WorkflowStatus>),
     KeyChecked(KeyCheck),
     Imported(ImportReport),
     Catalog(CatalogStatus),
@@ -441,6 +473,10 @@ pub enum Response {
     Undone { head: ChangesetInfo },
     DeletedBranches(Vec<DeletedBranch>),
     BranchRecovered(BranchInfo),
+    /// Answer to `VcsStatus`.
+    FolderChanges(FolderChanges),
+    /// Answer to `VcsCommit`.
+    PersonCommitted(PersonCommit),
     Subzero(crate::subzero::SzResponse),
 
     // ── memory (additive) ──
@@ -501,6 +537,9 @@ pub enum Event {
     /// Forwarded from sub-zero (process lifecycle, enforcement, budget, UI builds).
     Subzero(crate::subzero::SzEvent),
 
+    /// A workflow started, moved to its next phase, had a task change or finished (the whole new status).
+    WorkflowChanged(WorkflowStatus),
+
     /// The update service changed (check, download, staged, applying, outcome). Global, not per category.
     UpdateChanged(UpdateStatus),
 
@@ -549,6 +588,7 @@ impl Event {
             Event::ThreadDeleted { category, .. }
             | Event::MessageDeleted { category, .. }
             | Event::RoomCleared { category, .. } => *category,
+            Event::WorkflowChanged(w) => w.category,
             Event::AuthChanged(_) | Event::ProviderChanged(_) | Event::CatalogChanged(_) | Event::Subzero(_) | Event::Lagged { .. } | Event::UpdateChanged(_) => return None,
         })
     }
@@ -591,6 +631,68 @@ pub struct ClientFrame {
 pub enum ServerFrame {
     Response { id: u64, result: Result<Response, RpcError> },
     Event { event: Event },
+}
+
+/// Most paths `FolderChanges` lists per kind; the counts are always exact.
+pub const FOLDER_CHANGES_LISTED: usize = 1000;
+/// Longest commit message `VcsCommit` accepts, in bytes.
+pub const COMMIT_MESSAGE_MAX: usize = 20_000;
+
+/// What a commit by the person would contain (`Request::VcsStatus`): the project folder against what the person
+/// last committed. The lists hold at most [`FOLDER_CHANGES_LISTED`] sorted paths each, the counts are exact.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FolderChanges {
+    /// The branch a commit would go on.
+    pub branch: String,
+    pub added: Vec<String>,
+    pub modified: Vec<String>,
+    pub deleted: Vec<String>,
+    pub added_count: u32,
+    pub modified_count: u32,
+    pub deleted_count: u32,
+    /// A list was cut at [`FOLDER_CHANGES_LISTED`].
+    #[serde(default)]
+    pub truncated: bool,
+    /// Changed in the folder, and also changed on the branch since the person's last commit: the two sides are
+    /// combined where they can be, and wait for a decision otherwise. Cut like the other lists.
+    #[serde(default)]
+    pub shared: Vec<String>,
+    /// Files left out of the comparison because they are too large or cannot be read.
+    #[serde(default)]
+    pub skipped: u32,
+    /// An earlier commit of the person is not on the branch (it waits for a decision, or was undone).
+    #[serde(default)]
+    pub earlier_missing: bool,
+    /// The merge that holds that earlier commit back, when one waits (`mlc vcs conflicts`).
+    #[serde(default)]
+    pub waiting_merge: Option<String>,
+}
+
+impl FolderChanges {
+    pub fn total(&self) -> u32 {
+        self.added_count.saturating_add(self.modified_count).saturating_add(self.deleted_count)
+    }
+}
+
+/// The outcome of `Request::VcsCommit`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PersonCommit {
+    pub branch: String,
+    /// The person's changes were recorded. `false`: the folder had nothing new to commit.
+    pub committed: bool,
+    /// The change now at the head of `branch`. `None` when nothing was committed, or when files wait for a decision.
+    #[serde(default)]
+    pub landed: Option<ChangesetInfo>,
+    /// What the person committed, by kind of change.
+    pub added: u32,
+    pub modified: u32,
+    pub deleted: u32,
+    /// Files the person and someone else both changed that need a decision; while any waits, nothing reached `branch`.
+    #[serde(default)]
+    pub waiting: Vec<String>,
+    /// The waiting merge (`mlc vcs conflicts`).
+    #[serde(default)]
+    pub merge: Option<String>,
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ use mlc_ui_workspace::{Dock, TabId, WidgetTarget};
 use serde_json::{Value, json};
 
 /// Kinds pinned to a project with `{"category": id}`.
-const PROJECT_KINDS: [&str; 5] = ["diff", "symbols", "agents", "files", "orchestration"];
+const PROJECT_KINDS: [&str; 6] = ["diff", "symbols", "agents", "files", "orchestration", "terminal"];
 
 /// Launcher targets (`WidgetTargets`): "Follow selection" plus one entry per
 /// pinnable scope, using the keys the widgets save (`room` for chat, `forum`
@@ -30,6 +30,18 @@ pub(super) fn targets(kind: &str, cx: &App) -> Vec<WidgetTarget> {
     }];
     if kind == "agents" {
         result.push(WidgetTarget { label: "All projects".into(), detail: String::new(), state: json!({"scope": "all"}) });
+    }
+    if kind == "terminal" {
+        // Listed by the launcher (after the open ones and the projects) when other terminals exist;
+        // `new` is not saved: the instance opens like "Follow selection" and has its own sessions.
+        let new = WidgetTarget { label: "New terminal".into(), detail: String::new(), state: json!({"new": true}) };
+        result.extend(s.categories.iter().map(|project| WidgetTarget {
+            label: project.name.clone(),
+            detail: String::new(),
+            state: json!({"category": project.id.to_string()}),
+        }));
+        result.push(new);
+        return result;
     }
     for project in &s.categories {
         if PROJECT_KINDS.contains(&kind) {
@@ -70,7 +82,7 @@ pub(super) fn matching_tab(dock: &Dock, kind: &str, cx: &App) -> Option<TabId> {
         let s = store.read(cx);
         match kind {
             "forum" => mlc_ui_nav::focused_forum(cx).map(|id| ("forum", id.to_string())),
-            "diff" | "symbols" | "files" | "orchestration" => {
+            "diff" | "symbols" | "files" | "orchestration" | "terminal" => {
                 mlc_ui_chat::effective_category(s, None).map(|id| ("category", id.to_string()))
             }
             "agents" => s

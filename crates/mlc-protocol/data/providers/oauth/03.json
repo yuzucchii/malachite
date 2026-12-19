@@ -1,1 +1,29 @@
-{}
+{
+  "openrouter": {
+    "oauth": {
+      "flow": "open_router_key",
+      "authorize_url": "https://openrouter.ai/auth",
+      "token_url": "https://openrouter.ai/api/v1/auth/keys",
+      "client_id": null,
+      "scopes": [],
+      "result": "api_key",
+      "docs_url": "https://openrouter.ai/docs/guides/overview/auth/oauth",
+      "notes": "No registration and no client id. Send the user to /auth?callback_url=...&code_challenge=...&code_challenge_method=S256 (PKCE S256 is mandatory; key_label prefills the key's name). Any localhost port is accepted as callback; with no callback_url the page shows the code for the user to paste (single use, 10 minutes). Then POST {code, code_verifier, code_challenge_method: S256} to /api/v1/auth/keys; the JSON answer's `key` is an API key on the user's own account."
+    }
+  },
+  "firecrawl": {
+    "oauth": {
+      "flow": "pkce",
+      "authorize_url": "https://www.firecrawl.dev/api/oauth/authorize",
+      "token_url": "https://www.firecrawl.dev/api/oauth/token",
+      "client_id": null,
+      "scopes": [
+        "firecrawl:global",
+        "offline_access"
+      ],
+      "result": "bearer",
+      "docs_url": "https://docs.firecrawl.dev/oauth",
+      "notes": "Registration required but automatic and without approval: the docs have each app obtain its own client_id by Dynamic Client Registration (POST https://www.firecrawl.dev/api/oauth/register, RFC 7591, public client, token_endpoint_auth_method none) or by hosting a Client ID Metadata Document at an https URL used as client_id; the owner decides which. PKCE S256 only; pass resource=https://api.firecrawl.dev/ and a loopback http://localhost redirect is allowed. Result: access token `fco_` (1 hour) usable as `Authorization: Bearer` on the REST API like an API key, plus a single-use rotating refresh token `fcr_` (90 days); revoke at https://www.firecrawl.dev/api/oauth/revoke. The MCP sign-in (mcp.firecrawl.dev/v2/mcp-oauth) is a different flow whose tokens do not work on the REST API."
+    }
+  }
+}

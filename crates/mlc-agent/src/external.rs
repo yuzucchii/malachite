@@ -51,9 +51,9 @@ impl ExternalState {
     async fn ensure_session(&mut self, core: &Core) -> Result<(), String> {
         if self.session.is_some() { return Ok(()); }
         let ctx = core.ctx();
-        let (model, effort, spec_prompt) = {
+        let (model, effort, spec_prompt, soul) = {
             let info = core.shared.info.lock();
-            (info.spec.model.clone(), info.spec.reasoning_effort.clone(), info.spec.system_prompt.clone())
+            (info.spec.model.clone(), info.spec.reasoning_effort.clone(), info.spec.system_prompt.clone(), info.spec.tuning.soul_text())
         };
         let opts = PromptOptions { delegates: vec![] };
         // What the daemon resolved for this agent (guardrail preset, speed, compaction, spawning).
@@ -67,6 +67,11 @@ impl ExternalState {
         if let Some(p) = spec_prompt.filter(|p| !p.trim().is_empty()) {
             append.push_str("\n\n## Your role (from the user who created you)\n");
             append.push_str(p.trim());
+        }
+        // The prompt is fixed when the session starts, so an edited soul applies when the session next starts (the
+        // daemon restarts a session on a spec change).
+        if let Some(section) = crate::inject::soul_section(soul.as_deref()) {
+            append.push_str(&section);
         }
         let resume = core.env.load_backend_session(&ctx).await.unwrap_or(None);
         if resume.is_some() { self.context_sent = true; }

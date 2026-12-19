@@ -120,13 +120,18 @@ impl TokenStore for FileTokenStore {
 
     fn save(&self, provider: &ProviderId, tokens: &TokenSet) -> Result<(), AuthError> {
         use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        // One temp name per call (pid + counter): two saves of one provider in one process must not
+        // share a file, or one would truncate what the other is still writing and rename a torn file.
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
         self.ensure_dir().map_err(|e| AuthError::Store(e.to_string()))?;
         let path = self.path_for(provider);
-        let tmp = path.with_extension(format!("json.tmp{}", std::process::id()));
+        let tmp = path.with_extension(format!("json.tmp{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed)));
         let body = serde_json::to_vec_pretty(tokens).map_err(|e| AuthError::Store(e.to_string()))?;
         let write = || -> std::io::Result<()> {
             let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
+            // create_new: never write through a leftover or planted file of the same name.
+            opts.write(true).create_new(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
@@ -140,7 +145,9 @@ impl TokenStore for FileTokenStore {
             }
             f.write_all(&body)?;
             f.sync_all()?;
-            std::fs::rename(&tmp, &path)
+            std::fs::rename(&tmp, &path)?;
+            // The rename is only durable once the directory entry is: fsync the directory.
+            std::fs::File::open(&self.dir)?.sync_all()
         };
         write().map_err(|e| {
             let _ = std::fs::remove_file(&tmp);

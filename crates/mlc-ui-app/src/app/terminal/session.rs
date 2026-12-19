@@ -144,6 +144,16 @@ impl Session {
         }
     }
 
+    /// The history, oldest first (what the widget saves with the layout).
+    pub fn history_entries(&self) -> impl Iterator<Item = &String> { self.history.iter() }
+
+    /// Replace the history with saved entries (already bounded by the caller; cut again here).
+    pub fn load_history(&mut self, entries: Vec<String>) {
+        let skip = entries.len().saturating_sub(HISTORY_LIMIT);
+        self.history = entries.into_iter().skip(skip).collect();
+        self.cursor = None;
+    }
+
     /// The `history` command's output.
     pub fn history_text(&self) -> String {
         self.history.iter().enumerate().map(|(i, s)| format!("{:>3}  {s}", i + 1)).collect::<Vec<_>>().join("\n")

@@ -143,6 +143,9 @@ enum Act {
     DefaultProvider(ProviderId),
     SignIn(ProviderId),
     SignOut(ProviderId),
+    /// The old inline key form. Keys are managed on the API keys page now (an API key is not an account); the form
+    /// stays reachable by this action only.
+    #[allow(dead_code)]
     ApiKey(ProviderId),
     Manage(ProviderId),
     Edit(ProviderId, Option<usize>),
@@ -918,19 +921,19 @@ impl MalachiteRoot {
                 .text_color(t.colors.text_muted)
                 .child(if *p == ProviderId::ClaudeCode || demo { "External sign-in" } else { "Built-in" })
                 .tooltip(Tooltip::text(detail.clone())),
-            AuthState::SignedIn { .. } => button(("auth", i), "Sign out", ic::USER, false, Act::SignOut(p.clone()), cx)
-                .debug_selector(move || format!("settings:sign-out:{key}"))
-                .when(demo, |b| b.tooltip(Tooltip::text("Simulated sign-out for this preview"))),
+            // Only a provider that really signs in has an account to sign out of. A key that sits in a shell file makes
+            // the daemon report "signed in", which is not an account: those get no button (see `account_row`).
+            AuthState::SignedIn { .. } if demo || browser_sign_in(p).is_some() => {
+                button(("auth", i), "Sign out", ic::USER, false, Act::SignOut(p.clone()), cx)
+                    .debug_selector(move || format!("settings:sign-out:{key}"))
+                    .when(demo, |b| b.tooltip(Tooltip::text("Simulated sign-out for this preview")))
+            }
             AuthState::SignedOut | AuthState::Error { .. } if demo || browser_sign_in(p).is_some() => {
                 button(("auth", i), "Sign in", ic::USER, false, Act::SignIn(p.clone()), cx)
                     .debug_selector(move || format!("settings:sign-in:{key}"))
                     .tooltip(Tooltip::text(if demo { "Simulated sign-in for this preview" } else { "Opens your browser to sign in" }))
             }
-            AuthState::SignedOut | AuthState::Error { .. } => {
-                button(("auth", i), "Add API key", ic::USER, false, Act::ApiKey(p.clone()), cx)
-                    .debug_selector(move || format!("settings:api-key:{key}"))
-                    .tooltip(Tooltip::text("Stored by the daemon, never shown again"))
-            }
+            AuthState::SignedIn { .. } | AuthState::SignedOut | AuthState::Error { .. } => return None,
         };
         Some(control.into_any_element())
     }
@@ -1125,7 +1128,8 @@ impl MalachiteRoot {
                 false,
                 Act::Contrast,
                 cx,
-            ));
+            ))
+            .child(super::corner_settings::row(cx));
         let fonts = mlc_ui_theme::assets::LICENSES.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(", ");
         let about = table(c)
             .child(
@@ -1183,6 +1187,7 @@ impl MalachiteRoot {
             .child(page_heading("Layout", "Drag tabs between panes to rearrange your workspace.", cx))
             .child(actions)
             .child(section("Appearance", appearance))
+            .child(super::chrome::blur_settings::section(cx))
             .child(section("About", about))
             .into_any_element()
     }
@@ -1193,11 +1198,12 @@ fn account_row(p: &ProviderId, auth: Option<&AuthStatus>, book: &Accounts, pendi
     let t = cx.theme();
     let c = &t.colors;
     let account = book.group(p, None).first().map(|plan| plan.name.clone());
+    let signs_in = browser_sign_in(p).is_some() || book.is_demo();
     let (title, detail, tone) = match auth.map(|a| &a.state) {
-        Some(AuthState::SignedIn { .. }) => (account.unwrap_or_else(|| "Signed in".into()), "Signed in".to_string(), c.text_muted),
+        Some(AuthState::SignedIn { .. }) if signs_in => (account.unwrap_or_else(|| "Signed in".into()), "Signed in".to_string(), c.text_muted),
         Some(AuthState::External { detail }) => (account.unwrap_or_else(|| "External sign-in".into()), detail.clone(), c.text_muted),
-        Some(AuthState::Error { message }) => ("Sign-in failed".into(), message.clone(), c.danger),
-        Some(AuthState::SignedOut) | None => (
+        Some(AuthState::Error { message }) if signs_in => ("Sign-in failed".into(), message.clone(), c.danger),
+        Some(AuthState::SignedOut) | None if signs_in => (
             "Not signed in".into(),
             match browser_sign_in(p) {
                 Some(account) => format!("Sign in with your {account} account."),
@@ -1205,6 +1211,8 @@ fn account_row(p: &ProviderId, auth: Option<&AuthStatus>, book: &Accounts, pendi
             },
             c.text_muted,
         ),
+        // An API-key provider is not an account: one muted line that leads to where keys live.
+        _ => return api_key_line(p, cx),
     };
     let detail = if pending { "Finish signing in in your browser.".to_string() } else { detail };
     let agents = s.agents.values().filter(|a| a.spec.provider == *p).count();
@@ -1223,6 +1231,27 @@ fn account_row(p: &ProviderId, auth: Option<&AuthStatus>, book: &Accounts, pendi
             1 => "1 agent".to_string(),
             n => format!("{n} agents"),
         }))
+}
+
+/// "API key: manage it under API keys & search", a link to that page, for a provider that has no sign-in.
+fn api_key_line(p: &ProviderId, cx: &Context<MalachiteRoot>) -> Div {
+    let t = cx.theme();
+    let c = &t.colors;
+    line().min_h(px(ROW_HEIGHT)).px(px(ROW_INSET)).py(px(10.)).child(
+        control(ElementId::Name(format!("api-key-line:{p}").into()), "API key: manage it under API keys & search".into(), false, false, cx)
+            .debug_selector({
+                let key = p.to_string();
+                move || format!("settings:api-key-line:{key}")
+            })
+            .text_size(t.metrics.text_sm)
+            .text_color(c.text_muted)
+            .child(glyph(ic::KEY).text_size(px(15.)))
+            .child("API key: manage it under API keys & search")
+            .on_click(cx.listener(|root, _, w, cx| {
+                cx.stop_propagation();
+                root.settings_action(Act::Page(Page::Keys), w, cx)
+            })),
+    )
 }
 
 /// The models of `p` with favorite toggles (favorites lead the chat's model

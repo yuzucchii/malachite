@@ -242,6 +242,8 @@ pub struct StoreState {
     pub(crate) update_events: u64,
     /// Providers, their keys and the catalog (see `providers.rs`).
     pub providers: crate::providers::ProvidersState,
+    /// Workflows: phases of focused agents (see `workflows.rs`).
+    pub workflows: crate::workflows::WorkflowsState,
     /// Requests the source answered as not implemented (see [`Self::can`]); only consulted for an mlcd that
     /// sent no `BuildInfo`.
     unsupported: HashSet<ManageAction>,
@@ -1094,6 +1096,9 @@ impl StoreState {
             }
             Event::CatalogChanged(c) => {
                 self.set_catalog(c.clone());
+            }
+            Event::WorkflowChanged(w) => {
+                self.upsert_workflow(w.clone());
             }
 
             // ── merges waiting for decisions ──

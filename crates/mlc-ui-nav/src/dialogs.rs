@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use gpui::{App, Context, Entity, FocusHandle, Focusable, PathPromptOptions, Subscription, Window, div, px};
+use mlc_protocol::tuning::SOUL_MAX_CHARS;
 use mlc_protocol::*;
 use mlc_ui_kit::{
     Button, ButtonSize, Collapsible, Field, InputEvent, Modal, Select, SelectEvent, SelectOption, Slider, Switch, Tabs, TabsVariant,
@@ -912,6 +913,11 @@ struct TuningPanel {
     caps: Option<ModelCaps>,
     effort: Entity<Select>,
     key: Entity<Select>,
+    /// The soul, free text of the person's own.
+    soul: Entity<TextArea>,
+    /// The soul text the form and the field last agreed on. Store updates re-sync the panel often; a keystroke whose
+    /// `Changed` has not arrived yet must not be taken for a change of the form and written back over.
+    soul_seen: String,
     advanced_open: bool,
     _subs: Vec<Subscription>,
 }
@@ -920,8 +926,33 @@ impl TuningPanel {
     fn new(form: TuningForm, provider: Option<ProviderId>, caps: Option<ModelCaps>, cx: &mut Context<Self>) -> Self {
         let effort = cx.new(|cx| Select::new(Vec::new(), cx).field("Effort").placeholder("Not available"));
         let key = cx.new(|cx| Select::new(Vec::new(), cx).field("API key").placeholder("No keys"));
+        // Empty unless the agent has a soul; the placeholder is a hint and never a value.
+        let soul_text = form.soul.clone();
+        let soul = cx.new(|cx| {
+            TextArea::multi_line(cx)
+                .field("Soul")
+                .placeholder(SOUL_PLACEHOLDER)
+                .with_text(soul_text)
+                .bordered(true)
+                .rows(3, 6)
+                .submit_on_enter(false)
+        });
         let store = AppStore::global(cx);
         let subs = vec![
+            cx.subscribe(&soul, |this, input, ev: &InputEvent, cx| {
+                if *ev != InputEvent::Changed {
+                    return;
+                }
+                let text = input.read(cx).text().to_owned();
+                // Over the limit (typed or pasted): cut it, which comes back here as one more change.
+                if let Some(capped) = soul_cap(&text) {
+                    input.update(cx, |i, cx| i.set_text(capped, cx));
+                    return;
+                }
+                this.soul_seen.clone_from(&text);
+                this.form.soul = text;
+                cx.notify();
+            }),
             cx.subscribe(&effort, |this, _, ev: &SelectEvent, cx| {
                 let SelectEvent::Changed(_, value) = ev;
                 this.form.set_effort(value);
@@ -935,7 +966,8 @@ impl TuningPanel {
             // Keys and the model list arrive and change after the dialog opens.
             cx.observe(&store, |this, _, cx| this.sync(cx)),
         ];
-        let mut panel = Self { form, provider, caps, effort, key, advanced_open: false, _subs: subs };
+        let soul_seen = form.soul.clone();
+        let mut panel = Self { form, provider, caps, effort, key, soul, soul_seen, advanced_open: false, _subs: subs };
         panel.sync(cx);
         panel
     }
@@ -967,6 +999,13 @@ impl TuningPanel {
         };
         let options = choices.map(key_options).unwrap_or_default();
         changed |= sync_select(&self.key, options, self.form.key.as_deref().unwrap_or(""), cx);
+        // The form was changed from outside the field (tests, callers that drive the dialog without a pointer).
+        if self.form.soul != self.soul_seen {
+            let text = self.form.soul.clone();
+            self.soul_seen.clone_from(&text);
+            self.soul.update(cx, |i, cx| i.set_text(text, cx));
+            changed = true;
+        }
         if changed {
             cx.notify();
         }
@@ -1081,6 +1120,37 @@ impl Render for TuningPanel {
         );
         let guardrails = guardrails.child(note_line(default_preset_hint(caps), cx));
 
+        // Soul: the agent's personality, in the person's own words.
+        let soul_len = self.form.soul.chars().count();
+        let soul_full = soul_len >= SOUL_MAX_CHARS;
+        let soul = Field::new("Soul").optional().child(self.soul.clone()).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .min_w_0()
+                .child(div().flex_1().min_w_0().child(note_line(SOUL_NOTE, cx)))
+                .child(
+                    div()
+                        .id("nav-soul-counter")
+                        .flex_none()
+                        .text_size(t.metrics.text_xs)
+                        .text_color(if soul_full { t.colors.warning } else { t.colors.text_muted })
+                        .child(soul_counter(&self.form.soul)),
+                )
+                .child(
+                    Button::ghost("nav-soul-clear", "Clear")
+                        .size(ButtonSize::Sm)
+                        .disabled(soul_len == 0)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.form.soul.clear();
+                            this.soul_seen.clear();
+                            this.soul.update(cx, |i, cx| i.clear(cx));
+                            cx.notify();
+                        })),
+                ),
+        );
+
         // Tuning: summaries, key, spawning.
         let automatic = self.form.automatic_threshold(caps);
         let summaries_off = self.form.summaries == Tri::No;
@@ -1190,6 +1260,7 @@ impl Render for TuningPanel {
             .min_w_0()
             .child(reasoning)
             .child(guardrails)
+            .child(soul)
             .child(tuning)
     }
 }
@@ -1394,6 +1465,10 @@ impl SpawnAgentDialog {
     }
     pub fn post_title_input(&self) -> &Entity<TextInput> {
         &self.post_title
+    }
+    /// The soul field.
+    pub fn soul_input(&self, cx: &App) -> Entity<TextArea> {
+        self.tuning.read(cx).soul.clone()
     }
     pub fn prompt_input(&self) -> &Entity<TextArea> {
         &self.prompt
@@ -1691,6 +1766,10 @@ impl AgentEditDialog {
     }
     pub fn model_input(&self) -> &Entity<TextInput> {
         &self.fields.model
+    }
+    /// The soul field.
+    pub fn soul_input(&self, cx: &App) -> Entity<TextArea> {
+        self.tuning.read(cx).soul.clone()
     }
     pub fn error(&self) -> Option<&str> {
         self.error.message.as_deref()
@@ -2477,6 +2556,68 @@ mod tuning_dialogs {
         let a = store.read_with(cx, |s, _| s.agents.get(&agent).unwrap().spec.clone());
         assert_eq!(a.reasoning_effort.as_deref(), Some("high"));
         assert!(!dlg.read_with(cx, |d, cx| d.form(cx).tuning.fast), "haiku has no fast tier");
+    }
+
+    #[gpui::test]
+    fn the_spawn_dialog_starts_without_a_soul_counts_it_and_caps_it(cx: &mut TestAppContext) {
+        let (store, cx) = setup(cx);
+        let before = store.read_with(cx, |s, _| s.agents.len());
+        let dlg = spawn_dialog(cx, &store);
+        let soul = dlg.read_with(cx, |d, cx| d.soul_input(cx));
+        assert_eq!(soul.read_with(cx, |i, _| i.text().to_owned()), "", "nothing is pre-filled; the hint is only a placeholder");
+        assert_eq!(dlg.read_with(cx, |d, cx| d.tuning_form(cx).soul), "");
+
+        soul.update(cx, |i, cx| i.set_text("Dry, terse. Allergic to hype.", cx));
+        cx.run_until_parked();
+        assert_eq!(dlg.read_with(cx, |d, cx| d.tuning_form(cx).soul), "Dry, terse. Allergic to hype.");
+
+        // A paste past the limit is cut where the counter stops.
+        soul.update(cx, |i, cx| i.set_text("x".repeat(SOUL_MAX_CHARS + 100), cx));
+        cx.run_until_parked();
+        assert_eq!(soul.read_with(cx, |i, _| i.text().chars().count()), SOUL_MAX_CHARS);
+        assert_eq!(dlg.read_with(cx, |d, cx| d.tuning_form(cx).soul.chars().count()), SOUL_MAX_CHARS);
+
+        soul.update(cx, |i, cx| i.set_text("  Dry, terse.  ", cx));
+        cx.run_until_parked();
+        dlg.update(cx, |d, cx| {
+            d.name_input().update(cx, |n, cx| n.set_text("Souled", cx));
+            d.submit(cx);
+        });
+        pump(cx, &store, |s| s.agents.len() == before + 1);
+        let a = store.read_with(cx, |s, _| s.agents.values().find(|a| a.spec.name == "Souled").unwrap().spec.clone());
+        assert_eq!(a.tuning.soul.as_deref(), Some("Dry, terse."));
+    }
+
+    #[gpui::test]
+    fn the_editor_shows_the_soul_and_sends_a_patch_only_for_a_changed_one(cx: &mut TestAppContext) {
+        let (store, cx) = setup(cx);
+        let cat = store.read_with(cx, |s, _| s.categories[0].id);
+        let spec = AgentSpec {
+            name: "Edith".into(),
+            provider: ProviderId::OpenRouter,
+            model: "anthropic/claude-sonnet-5".into(),
+            system_prompt: None,
+            permission_mode: PermissionMode::WorkspaceWrite,
+            reasoning_effort: Some("high".into()),
+            tuning: AgentTuning { guardrails: Some(GuardrailPreset::Moderate), soul: Some("Calm. Exact.".into()), ..Default::default() },
+        };
+        store.update(cx, |s, cx| s.spawn_agent(cat, spec.clone(), AgentPlacement::NewChannel, None, cx).detach());
+        pump_visual(cx, &store, |s| s.agents.values().any(|a| a.spec.name == "Edith"));
+        let agent = store.read_with(cx, |s, _| s.agents.values().find(|a| a.spec.name == "Edith").unwrap().id);
+        let (dlg, cx) = cx.add_window_view(|_, cx| AgentEditDialog::new(agent, cx));
+        cx.run_until_parked();
+        let soul = dlg.read_with(cx, |d, cx| d.soul_input(cx));
+        assert_eq!(soul.read_with(cx, |i, _| i.text().to_owned()), "Calm. Exact.");
+        let current = store.read_with(cx, |s, _| s.agents[&agent].spec.clone());
+        assert_eq!(build_patch(&current, &dlg.read_with(cx, |d, cx| d.form(cx))).map(|p| p.is_empty()), Ok(true), "opening and saving changes nothing");
+
+        // Cleared: the soul goes, the guardrails stay.
+        soul.update(cx, |i, cx| i.clear(cx));
+        cx.run_until_parked();
+        dlg.update(cx, |d, cx| d.submit(cx));
+        pump_visual(cx, &store, |s| s.agents.get(&agent).is_some_and(|a| a.spec.tuning.soul.is_none()));
+        let a = store.read_with(cx, |s, _| s.agents[&agent].spec.clone());
+        assert_eq!(a.tuning.guardrails, Some(GuardrailPreset::Moderate));
     }
 
     fn pump_visual(cx: &mut VisualTestContext, store: &Entity<AppStore>, mut done: impl FnMut(&AppStore) -> bool) {

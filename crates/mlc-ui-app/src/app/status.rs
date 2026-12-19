@@ -1,6 +1,6 @@
 //! The status bar under the dock, left to right: connection, the active chat's
 //! provider and usage, then (or an error in their place) queued deliveries,
-//! pending approvals, online agents, sub-zero processes, the terminal toggle
+//! pending approvals, online agents, sub-zero processes, the terminal chip
 //! and the system telemetry (memory, disk, process tree, clock).
 //!
 //! Entry points (wired from `app.rs`):
@@ -603,12 +603,12 @@ impl MalachiteRoot {
         })
         .child(divider(t))
         .child(
-            clickable("terminal", format!("Toggle terminal · {}", keys::label("secondary-shift-t")), tight, tips, t)
-                .aria_expanded(self.terminal_visible)
-                .when(self.terminal_visible, |d| d.text_color(c.accent).bg(c.accent_subtle))
+            // Open or focus a terminal widget; accent while one has focus.
+            clickable("terminal", format!("Open terminal · {}", keys::label("secondary-shift-t")), tight, tips, t)
+                .when(self.terminal_has_focus(window, cx), |d| d.text_color(c.accent).bg(c.accent_subtle))
                 .child(glyph(icons::TERMINAL))
                 .when(!tight, |d| d.child("Terminal"))
-                .on_click(cx.listener(|this, _, w, cx| this.toggle_terminal(w, cx))),
+                .on_click(cx.listener(|this, _, w, cx| this.show_terminal(w, cx))),
         )
         .child(divider(t))
         .child(self.monitor.telemetry.clone())

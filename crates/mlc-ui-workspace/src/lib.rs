@@ -23,6 +23,12 @@
 //!   are a [`Tab`] with just `{kind, saved state, title/icon}`; the widget is rebuilt
 //!   through the registry when shown. Shown widgets render via `AnyView::cached`.
 //! * [`LayoutSnapshot`] (serde) save/restore through the registry.
+//! * Arrangement ([`Arrangement`], `Dock::set_arrangement`): the whole dock as free `Tiles`, an
+//!   equal `Grid`, a single `List` or a wall of `Cards`; saved in [`LayoutSnapshot`] (old layouts
+//!   load as tiles). The empty part of every pane header is a drag handle for the whole pane
+//!   (`WidgetDrag::Pane`; strips along the dock's edge dock it as a full-length strip), a double
+//!   click on it maximizes, four hover arrows pull the widget one step (`Layout::pull`), and
+//!   every divider has a 12 px grab area, keyboard resizing and double-click equalize.
 //! * [`layout`]: the pure tree logic (no GPUI), unit-tested.
 //!
 //! ```ignore
@@ -51,7 +57,9 @@ use serde_json::Value;
 pub use dock::{
     Dock, DockEvent, DropZone, LauncherCommand, LauncherCommands, TabGhost, WidgetDrag, WidgetTarget, WidgetTargets, matches_target,
 };
-pub use layout::{Axis, Direction, Layout, Node, PaneId, SplitId, SplitNode, TabsNode, TreeSnapshot};
+pub use layout::{
+    ArrangeOpts, Arrangement, Axis, Direction, Layout, Node, PaneId, Pull, SplitId, SplitNode, TabsNode, TreeSnapshot,
+};
 pub use tab::{Tab, TabId, TabMeta};
 pub use widget::{
     AnyWidget, KindTraits, PlaceholderWidget, Widget, WidgetFactory, WidgetKindInfo, WidgetRegistry, register_widget,
@@ -85,8 +93,21 @@ pub mod actions {
             MoveTabRight,
             MoveTabUp,
             MoveTabDown,
+            /// Like `MoveTab*`, but the widget becomes a tab of the neighbouring pane.
+            JoinTabLeft,
+            JoinTabRight,
+            JoinTabUp,
+            JoinTabDown,
             /// Open the view launcher for the active pane (or close it).
             OpenWidgetPicker,
+            /// Arrange the whole dock as free tiles, an equal grid, a single list or a wall
+            /// of cards (the palette's "Arrange: ..." entries).
+            ArrangeTiles,
+            ArrangeGrid,
+            ArrangeList,
+            ArrangeCards,
+            /// Fill the dock with the active pane, or put it back.
+            ToggleMaximizePane,
         ]
     );
 }
@@ -114,6 +135,15 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("cmd-ctrl-alt-right", MoveTabRight, ctx),
         KeyBinding::new("cmd-ctrl-alt-up", MoveTabUp, ctx),
         KeyBinding::new("cmd-ctrl-alt-down", MoveTabDown, ctx),
+        KeyBinding::new("cmd-ctrl-alt-shift-left", JoinTabLeft, ctx),
+        KeyBinding::new("cmd-ctrl-alt-shift-right", JoinTabRight, ctx),
+        KeyBinding::new("cmd-ctrl-alt-shift-up", JoinTabUp, ctx),
+        KeyBinding::new("cmd-ctrl-alt-shift-down", JoinTabDown, ctx),
+        KeyBinding::new("cmd-alt-1", ArrangeTiles, ctx),
+        KeyBinding::new("cmd-alt-2", ArrangeGrid, ctx),
+        KeyBinding::new("cmd-alt-3", ArrangeList, ctx),
+        KeyBinding::new("cmd-alt-4", ArrangeCards, ctx),
+        KeyBinding::new("cmd-alt-m", ToggleMaximizePane, ctx),
     ]);
     let picker = if cfg!(target_os = "macos") { "cmd-t" } else { "ctrl-t" };
     cx.bind_keys([KeyBinding::new(picker, OpenWidgetPicker, ctx)]);
@@ -154,6 +184,14 @@ pub struct LayoutSnapshot {
     /// Depth-first index of the active pane.
     #[serde(default)]
     pub active_pane: usize,
+    /// How the dock arranges its panes. Layouts saved before arrangements existed have none
+    /// and load as `Tiles`; `Tiles` is not written, so an older build reads what this writes.
+    #[serde(default, skip_serializing_if = "is_tiles")]
+    pub arrangement: Arrangement,
+}
+
+fn is_tiles(a: &Arrangement) -> bool {
+    *a == Arrangement::Tiles
 }
 
 impl Default for LayoutSnapshot {
@@ -170,11 +208,16 @@ impl LayoutSnapshot {
     }
 
     pub fn new(root: TreeSnapshot<WidgetSnapshot>) -> Self {
-        Self { version: Self::VERSION, root, active_pane: 0 }
+        Self { version: Self::VERSION, root, active_pane: 0, arrangement: Arrangement::Tiles }
     }
 
     pub fn with_active_pane(mut self, index: usize) -> Self {
         self.active_pane = index;
+        self
+    }
+
+    pub fn with_arrangement(mut self, arrangement: Arrangement) -> Self {
+        self.arrangement = arrangement;
         self
     }
 
@@ -207,7 +250,7 @@ impl LayoutSnapshot {
     /// Normalized copy (sizes summing to 1, degenerate splits collapsed, …).
     pub fn normalized(&self) -> Self {
         let (root, active_pane) = self.to_layout().to_snapshot(|w| w.clone());
-        Self { version: Self::VERSION, root, active_pane }
+        Self { version: Self::VERSION, root, active_pane, arrangement: self.arrangement }
     }
 }
 

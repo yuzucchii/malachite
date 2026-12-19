@@ -31,6 +31,7 @@ pub mod style;
 pub mod subzero;
 pub mod update;
 pub mod version;
+pub mod workflow;
 
 pub use cli::Cli;
 pub use commands::{Ctx, run};

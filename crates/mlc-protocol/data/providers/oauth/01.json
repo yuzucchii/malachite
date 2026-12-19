@@ -1,1 +1,14 @@
-{}
+{
+  "chutes": {
+    "oauth": {
+      "flow": "pkce",
+      "authorize_url": "https://api.chutes.ai/idp/authorize",
+      "token_url": "https://api.chutes.ai/idp/token",
+      "client_id": null,
+      "scopes": ["openid", "profile", "chutes:invoke"],
+      "result": "bearer",
+      "docs_url": "https://chutes.ai/docs/sign-in-with-chutes/overview",
+      "notes": "Sign in with Chutes: authorization code with PKCE (S256 only). Registration required: an app is created with POST /idp/apps (name, exact redirect_uris) and yields a client_id (and a secret, shown once); Malachite has none, the owner decides. Token with chutes:invoke is sent as Authorization: Bearer to https://llm.chutes.ai/v1 and spends the signed-in user's balance; refresh_token grant supported (rotating). Privileged scopes need the registering account's unlimited_dev role. No device flow documented."
+    }
+  }
+}

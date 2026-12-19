@@ -52,6 +52,8 @@
 //!   `latest_delivery`), session only, posted like `post_message` and
 //!   followed through events; [`AppStore::queue_revision`] /
 //!   [`StoreEvent::QueueChanged`] signal changes.
+//! * Workflows — [`StoreState::workflows`] ([`WorkflowsState`]): phases of focused agents, fed by
+//!   `Event::WorkflowChanged`; actions `start_workflow`, `cancel_workflow`, `refresh_workflows`.
 //! * [`UiPrefs`] — client-side preferences in [`StoreState::prefs`] with
 //!   `AppStore` setters; [`show_menu`] / [`ContextMenu`] — context menus
 //!   raised by nav and chat, handled by the app.
@@ -77,6 +79,7 @@ mod source;
 mod state;
 mod store;
 mod updates;
+mod workflows;
 
 pub use compat::{Banner, BannerAction, BannerSeverity, banner_for};
 pub use updates::{MLCD, ReleaseRollbackNotice, StaleNotice, UiFallbackNotice};
@@ -85,6 +88,7 @@ pub use menu::{ContextMenu, MenuHandler, Surface, show_menu};
 pub use mock::{MockOptions, MockSeed, MockSource};
 pub use queue::{Delivery, MAX_RECENT_DELIVERIES, QueueJob, QueueJobId, QueueMode, QueueSnapshot};
 pub use providers::ProvidersState;
+pub use workflows::WorkflowsState;
 pub use prefs::{FAVORITE_MODELS_SETTING, ModelAccount, PREFERRED_PROVIDER_SETTING, UiPrefs};
 pub use source::{BoxFuture, ConnectionState, DataSource, SourceEvent};
 pub use state::{

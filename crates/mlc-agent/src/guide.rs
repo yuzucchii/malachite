@@ -14,6 +14,7 @@ pub const GUIDE_FILES: &[(&str, &str)] = &[
     ("05-build-and-stage.md", include_str!("../prompts/high/05-build-and-stage.md")),
     ("06-checking-layout.md", include_str!("../prompts/high/06-checking-layout.md")),
     ("07-pitfalls.md", include_str!("../prompts/high/07-pitfalls.md")),
+    ("08-orchestration.md", include_str!("../prompts/high/08-orchestration.md")),
 ];
 
 const HEADER: &str = "# Harness guide: building Malachite's widgets and GUI\n\
@@ -72,7 +73,7 @@ mod tests {
         let guide = harness_guide();
         assert_eq!(guide, harness_guide(), "the guide is one cacheable block: no clocks, no environment");
         let tokens = mlc_llm::estimate_tokens(&guide);
-        assert!((4000..=9000).contains(&tokens), "the guide is {tokens} estimated tokens; keep it within 4000..=9000");
+        assert!((4000..=10000).contains(&tokens), "the guide is {tokens} estimated tokens; keep it within 4000..=10000");
         // Every file is present, in order, once.
         let mut from = 0;
         for (name, text) in GUIDE_FILES {

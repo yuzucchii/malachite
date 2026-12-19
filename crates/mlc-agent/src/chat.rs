@@ -123,9 +123,10 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         delegates: if tools.iter().any(|t| t.name == "delegate") { core.env.delegates() } else { vec![] },
     };
     let tools_tokens = estimate_tokens(&serde_json::to_string(&tools).unwrap_or_default()) as u64;
-    let (model, effort, spec_prompt) = {
+    // Read once per turn, so a soul the owner edits between turns takes effect on the next one.
+    let (model, effort, spec_prompt, soul) = {
         let info = core.shared.info.lock();
-        (info.spec.model.clone(), info.spec.reasoning_effort.clone(), info.spec.system_prompt.clone())
+        (info.spec.model.clone(), info.spec.reasoning_effort.clone(), info.spec.system_prompt.clone(), info.spec.tuning.soul_text())
     };
     let session_key = Some(ctx0.agent.to_string());
     let mut usage = Usage::default();
@@ -146,7 +147,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
             break;
         }
         let ctx = core.ctx();
-        let system = inject::system(st.repo_map.as_deref(), &mut st.inject, &ctx, spec_prompt.as_deref(), &prompt_opts, role.as_deref(), &eff);
+        let system = inject::system(st.repo_map.as_deref(), &mut st.inject, &ctx, inject::SpecTexts { role: spec_prompt.as_deref(), soul: soul.as_deref() }, &prompt_opts, role.as_deref(), &eff);
 
         // Compaction at the threshold.
         let est = estimate_tokens(&system) as u64 + compaction::estimate_turns(&st.transcript) + tools_tokens;

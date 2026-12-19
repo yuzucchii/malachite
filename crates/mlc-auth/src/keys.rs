@@ -12,6 +12,13 @@
 //! removal deletes the file first (a key never comes back after being removed). A missing or damaged index is
 //! rebuilt from the files.
 //!
+//! A key that merely sits in the environment or in a shell file is not a sign-in and is not used behind the person's
+//! back: it is listed (`DetectedKey`, `enabled` false) and used only when it is switched on, by the setting
+//! `providers.<slug>.use_shell_key` (see [`AuthManager::set_shell_key_policy`]) or because the provider is one of
+//! [`AUTO_SHELL_KEYS`]. A custom endpoint's own `api_key_env` and xAI's environment variable are named by the person
+//! or by the built-in provider itself and keep working without a switch. A stored key or an OAuth sign-in is the only
+//! thing [`AuthManager::status_of`] calls signed in.
+//!
 //! Shell files are read from `$HOME`. They are not read for ephemeral stores ([`crate::MemoryTokenStore`]) nor when
 //! `MLC_HOME` is set to anything but the user's own data directory (tests and sandboxes), unless a home is given with [`AuthManager::set_shell_home`] or
 //! `MLC_SHELL_HOME`.
@@ -20,18 +27,18 @@ use crate::manager::{AuthManager, Credential, CredentialKind};
 use crate::shellenv::{self, Found};
 use crate::store::TokenSet;
 use crate::{AuthError, ProviderAuthConfig};
-use mlc_protocol::keys::{DEFAULT_KEY, key_id_from_label, mask_hint, valid_key_id};
+use mlc_protocol::keys::{AUTO_SHELL_KEYS, DEFAULT_KEY, key_id_from_label, mask_hint, valid_key_id};
 use mlc_protocol::providers::{catalog, entry_of};
 use mlc_protocol::{DetectedKey, KeyId, KeySlot, KeySource, ProviderId, ProviderKeys, now_ms};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Is `dir` the data directory Malachite uses when `MLC_HOME` is not set (macOS: `~/Library/Application Support/malachite`)?
-fn is_default_data_dir(dir: &Path) -> bool {
+pub fn is_default_data_dir(dir: &Path) -> bool {
     let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from) else { return false };
     let default = if cfg!(target_os = "macos") {
         home.join("Library/Application Support/malachite")
@@ -132,7 +139,14 @@ pub(crate) struct KeyBook {
     shell_home: Mutex<Option<Option<PathBuf>>>,
     shell_cache: Mutex<Option<ShellCache>>,
     tmp_counter: AtomicU64,
+    /// The person's switch for a detected key, by provider name (`None`: no setting, the default applies).
+    policy: Mutex<Option<ShellKeyPolicy>>,
+    /// Keys of catalog providers in the process environment are looked at (a sandbox daemon turns this off).
+    env_keys: AtomicBool,
 }
+
+/// `name -> Some(true | false)` when the person switched the use of a detected key of provider `name` on or off.
+pub type ShellKeyPolicy = Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 
@@ -147,6 +161,8 @@ impl KeyBook {
             shell_home: Mutex::new(None),
             shell_cache: Mutex::new(None),
             tmp_counter: AtomicU64::new(0),
+            policy: Mutex::new(None),
+            env_keys: AtomicBool::new(true),
         }
     }
 
@@ -444,7 +460,15 @@ impl AuthManager {
         names
     }
 
-    pub(crate) fn env_key(&self, provider: &ProviderId) -> Option<(String, String)> {
+    /// Is the process environment a place keys of `provider` are read from? A custom endpoint's own variable and
+    /// xAI's are; those of the catalog providers only unless a sandbox daemon turned the environment off.
+    pub fn process_env_allowed(&self, provider: &ProviderId) -> bool { matches!(provider, ProviderId::Custom(_) | ProviderId::Xai) || self.inner.keys.env_keys.load(Ordering::Relaxed) }
+
+    /// The first variable of `provider` set in the process environment, whether or not it is switched on.
+    fn env_found(&self, provider: &ProviderId) -> Option<(String, String)> {
+        if !self.process_env_allowed(provider) {
+            return None;
+        }
         self.env_names(provider).into_iter().find_map(|var| {
             let v = std::env::var(&var).ok()?;
             let v = v.trim().to_string();
@@ -452,13 +476,52 @@ impl AuthManager {
         })
     }
 
-    fn shell_key(&self, provider: &ProviderId) -> Option<(String, String, String)> {
+    /// The environment key requests may use: found and switched on.
+    pub(crate) fn env_key(&self, provider: &ProviderId) -> Option<(String, String)> {
+        if !self.detected_key_enabled(provider, true) {
+            return None;
+        }
+        self.env_found(provider)
+    }
+
+    fn shell_found_key(&self, provider: &ProviderId) -> Option<(String, String, String)> {
         let names = self.env_names(provider);
         if names.is_empty() {
             return None;
         }
         let home = self.inner.keys.effective_shell_home()?;
         self.inner.keys.shell_lookup(&home, &names)
+    }
+
+    /// The shell-file key requests may use: found and switched on.
+    fn shell_key(&self, provider: &ProviderId) -> Option<(String, String, String)> {
+        if !self.detected_key_enabled(provider, false) {
+            return None;
+        }
+        self.shell_found_key(provider)
+    }
+
+    /// Install how the person's switch for detected keys is read (the daemon reads its settings table:
+    /// `providers.<slug>.use_shell_key`). The function gets the provider's name (`openrouter`, `deepseek`,
+    /// `custom:mine`) and answers `None` when nothing was set. Without one, only the defaults apply.
+    pub fn set_shell_key_policy(&self, policy: ShellKeyPolicy) { *lock(&self.inner.keys.policy) = Some(policy); }
+
+    /// Look at keys of catalog providers in the process environment (default), or not (a sandbox daemon).
+    pub fn set_process_env_keys(&self, allowed: bool) { self.inner.keys.env_keys.store(allowed, Ordering::Relaxed); }
+
+    /// Is a key of `provider` found in the process environment (`from_env`) or in a shell file in use? The person's
+    /// setting decides; without one only [`AUTO_SHELL_KEYS`], custom endpoints and xAI's environment variable are.
+    pub fn detected_key_enabled(&self, provider: &ProviderId, from_env: bool) -> bool {
+        let name = provider.catalog_slug().map_or_else(|| provider.to_string(), str::to_string);
+        let policy = lock(&self.inner.keys.policy).clone();
+        if let Some(on) = policy.and_then(|f| f(&name)) {
+            return on;
+        }
+        match provider {
+            ProviderId::Custom(_) => true,
+            ProviderId::Xai => from_env,
+            other => other.catalog_slug().is_some_and(|s| AUTO_SHELL_KEYS.contains(&s)),
+        }
     }
 
     /// The directory whose shell files are read for keys, by the rule detection itself uses (`None`: detection is off).
@@ -717,16 +780,11 @@ impl AuthManager {
 
     fn clear_error(&self, provider: &ProviderId) { self.inner.errors.lock().unwrap_or_else(|e| e.into_inner()).remove(provider); }
 
-    /// Account line for `status_of` when the legacy file holds nothing: named slots, environment, shell files.
+    /// Account line for `status_of` when the legacy file holds nothing: a stored named slot. A key in the environment
+    /// or in a shell file is not a sign-in, switched on or not.
     pub(crate) fn key_status(&self, provider: &ProviderId) -> Option<String> {
         let index = self.inner.keys.read_index(provider);
-        if !self.stored_ids(provider, &index).unwrap_or_default().is_empty() {
-            return Some("API key".into());
-        }
-        if let Some((var, _)) = self.env_key(provider) {
-            return Some(format!("API key (${var})"));
-        }
-        self.shell_key(provider).map(|(var, file, _)| format!("API key (${var} in {file})"))
+        (!self.stored_ids(provider, &index).unwrap_or_default().is_empty()).then(|| "API key".into())
     }
 
     /// Keys of `provider` found in the process environment and in the shell files under `home`. A key whose value
@@ -747,11 +805,15 @@ impl AuthManager {
             .map(|t| t.access_token)
             .collect();
         let mut out = Vec::new();
-        for var in &names {
-            if let Some(v) = std::env::var(var).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
-                out.push(DetectedKey { var: var.clone(), provider: provider.clone(), source: KeySource::Env { var: var.clone() }, hint: mask_hint(&v), saved: stored.contains(&v), enabled: true });
+        if self.process_env_allowed(provider) {
+            let enabled = self.detected_key_enabled(provider, true);
+            for var in &names {
+                if let Some(v) = std::env::var(var).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+                    out.push(DetectedKey { var: var.clone(), provider: provider.clone(), source: KeySource::Env { var: var.clone() }, hint: mask_hint(&v), saved: stored.contains(&v), enabled });
+                }
             }
         }
+        let shell_enabled = self.detected_key_enabled(provider, false);
         if let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) {
             let found = self.inner.keys.shell_found(home, &names);
             for var in &names {
@@ -766,7 +828,7 @@ impl AuthManager {
                     source: KeySource::ShellRc { var: var.clone(), file: f.file.clone() },
                     hint: mask_hint(v),
                     saved: stored.iter().any(|s| s == v),
-                    enabled: true,
+                    enabled: shell_enabled,
                 });
             }
         }

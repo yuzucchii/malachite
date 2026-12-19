@@ -464,14 +464,16 @@ fn a_key_from_the_shell_is_used_or_saved_and_the_environment_cannot_be_removed(c
     let (_opened, vcx) = open(cx);
     let or = ProviderId::OpenRouter;
     let var = openrouter_var();
-    // With a stored key in use, the key found in ~/.zshrc offers "Use it".
-    store.update(vcx, |s, cx| s.set_key(ProviderId::OpenRouter, None, None, "sk-or-v1-0123456789abcdef".into(), false, cx)).detach();
-    wait_store(vcx, &store, "key stored", |s| s.provider(&ProviderId::OpenRouter).is_some_and(|p| p.keys.slots.iter().any(|x| x.source == KeySource::Stored)));
+    // OpenRouter is one of the providers whose shell key starts on; the switch shows it and turns it off and on.
     let use_it = format!("keys:use-detected:{}:{var}", slug(&or));
     assert!(shown(vcx, &use_it));
+    assert!(provider(&store, vcx, &or).keys.detected.iter().all(|d| d.enabled));
     click(vcx, &use_it);
-    wait_store(vcx, &store, "shell key in use", |s| s.provider(&ProviderId::OpenRouter).is_some_and(|p| p.keys.active_slot().is_some_and(|a| a.source != KeySource::Stored)));
-    assert!(!shown(vcx, &use_it), "in use now: the button gives way to a chip");
+    wait_store(vcx, &store, "switched off", |s| s.provider(&ProviderId::OpenRouter).is_some_and(|p| p.keys.detected.iter().all(|d| !d.enabled)));
+    assert_eq!(fake.count(|r| matches!(r, Request::UseDetectedKey { enabled: false, .. })), 1);
+    assert!(provider(&store, vcx, &or).keys.slots.iter().all(|s| s.source == KeySource::Stored), "a key that is off is not a slot");
+    click(vcx, &use_it);
+    wait_store(vcx, &store, "switched on", |s| s.provider(&ProviderId::OpenRouter).is_some_and(|p| p.keys.detected.iter().all(|d| d.enabled)));
 
     // Save to Malachite: the detected row goes, the key becomes a stored slot.
     click(vcx, &format!("keys:save-detected:{}:{var}", slug(&or)));
@@ -480,7 +482,7 @@ fn a_key_from_the_shell_is_used_or_saved_and_the_environment_cannot_be_removed(c
     assert!(!shown(vcx, &format!("keys:detected:{}:{var}", slug(&or))));
     let p = provider(&store, vcx, &or);
     assert!(p.keys.slots.iter().all(|s| s.source == KeySource::Stored), "{p:?}");
-    assert_eq!(p.keys.slots.len(), 2);
+    assert_eq!(p.keys.slots.len(), 1);
 
     // A key of the environment is listed with where it comes from and has no Remove.
     let together = ProviderId::from_slug("together");

@@ -27,7 +27,7 @@ use mlc_ui_theme::{ActiveTheme as _, Control, ControlMenu};
 pub use app::{
     APPEARANCE_SETTING, Appearance, DismissError, LAYOUT_POLL, MalachiteRoot, NavigateBack, NavigateForward, OpenCommands,
     OpenSettings, OpenViewPicker, QuickCreate, Quit, ResetLayout, SettingsPage, ShowApprovals, ShowDaemons, ShowDeliveryQueue,
-    ShowFiles, ShowProcesses, ShowTerminal, ToggleTerminal, ZoomIn, ZoomOut, ZoomReset,
+    ShowFiles, ShowProcesses, NewTerminal, ShowTerminal, ToggleTerminal, ZoomIn, ZoomOut, ZoomReset,
 };
 pub use layout::{LAYOUT_SETTING, default_layout, parse_saved_layout};
 
@@ -81,10 +81,10 @@ fn install_globals(cx: &mut App) {
     use mlc_ui_kit::icons;
     cx.set_global(mlc_ui_workspace::LauncherCommands(vec![
         mlc_ui_workspace::LauncherCommand {
-            label: "Terminal".into(),
+            label: "New terminal".into(),
             icon: icons::TERMINAL.into(),
-            keywords: "shell console".into(),
-            action: Box::new(ShowTerminal),
+            keywords: "shell console another".into(),
+            action: Box::new(NewTerminal),
         },
         mlc_ui_workspace::LauncherCommand {
             label: "Commands".into(),
@@ -185,7 +185,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new(sec!("+"), ZoomIn, None),
         KeyBinding::new(sec!("-"), ZoomOut, None),
         KeyBinding::new(sec!("0"), ZoomReset, None),
-        // Outside the dock (which binds it itself), e.g. in the terminal drawer.
+        // Outside the dock (which binds it itself), e.g. in the terminal widget.
         KeyBinding::new(sec!("t"), OpenViewPicker, Some("Malachite")),
     ];
     if mac {

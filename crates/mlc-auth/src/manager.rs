@@ -34,9 +34,10 @@ pub enum CredentialKind {
     OAuth,
     /// API key stored with `set_api_key`.
     ApiKey,
-    /// API key from the provider's env var.
+    /// API key from the provider's env var (only when that detected key is switched on, see [`crate::keys`]).
     EnvApiKey,
-    /// API key found as a literal `export` line in one of the user's shell files (never stored by Malachite).
+    /// API key found as a literal `export` line in one of the user's shell files (never stored by Malachite; only
+    /// when that detected key is switched on).
     ShellKey,
 }
 
@@ -163,6 +164,8 @@ impl AuthManager {
     /// Status of every configured provider, in configuration order.
     pub fn status(&self) -> Vec<AuthStatus> { self.providers().iter().map(|p| self.status_of(p)).collect() }
 
+    /// Signed in means a stored key or an OAuth sign-in. A key in the environment or in a shell file is not a
+    /// sign-in, switched on or not: the provider stays signed out, with no account text.
     pub fn status_of(&self, provider: &ProviderId) -> AuthStatus {
         let state = (|| {
             if let Some(msg) = self.inner.errors.lock().unwrap().get(provider) {
