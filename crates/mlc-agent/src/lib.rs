@@ -68,6 +68,7 @@ mod compaction;
 mod env;
 mod external;
 pub mod guard;
+mod guide;
 mod inject;
 pub mod preset;
 pub mod prompt;

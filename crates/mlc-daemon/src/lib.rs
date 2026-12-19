@@ -147,6 +147,7 @@ impl Daemon {
         // Updates (docs/specs/updates.md §8) and managed defaults (§11): background services.
         updates::start(&core);
         defaults::start(&core);
+        catalog::start(&core); // providers §4: the OpenRouter catalog refresh
         let gc_sched = gc::start(&core);
 
         // ── background tasks ──

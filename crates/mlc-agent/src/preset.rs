@@ -13,7 +13,10 @@ use crate::prompt::{external_system_prompt_with, harness_system_prompt_with, Pro
 use mlc_protocol::GuardrailPreset;
 
 /// System prompt of a chat-loop agent.
-pub fn system_prompt(_preset: GuardrailPreset, ctx: &AgentCtx, opts: &PromptOptions) -> String { harness_system_prompt_with(ctx, opts) }
+pub fn system_prompt(_preset: GuardrailPreset, ctx: &AgentCtx, opts: &PromptOptions) -> String {
+    let _ = crate::guide::harness_guide; // High appends it (GR1)
+    harness_system_prompt_with(ctx, opts)
+}
 
 /// Text appended to the system prompt of an external (Claude Code) agent.
 pub fn external_prompt(_preset: GuardrailPreset, ctx: &AgentCtx, opts: &PromptOptions) -> String { external_system_prompt_with(ctx, opts) }
