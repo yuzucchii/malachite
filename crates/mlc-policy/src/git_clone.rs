@@ -420,7 +420,7 @@ mod tests {
         std::fs::create_dir_all(f.staging.join("repo")).unwrap();
         assert!(req(&f.staging, &f.skills).is_err(), "already cloned");
         if let Some(h) = home() {
-            assert!(req(&h, &h.parent().unwrap().to_path_buf()).is_err(), "$HOME");
+            assert!(req(&h, h.parent().unwrap()).is_err(), "$HOME");
         }
     }
 

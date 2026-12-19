@@ -50,8 +50,7 @@ fn is_decoder(cmd: &SimpleCommand) -> bool {
 /// Control, bidi and tag characters as `\u{..}`; cut at [`EXCERPT_CHARS`].
 pub fn sanitize_excerpt(s: &str) -> String {
     let mut out = String::new();
-    let mut n = 0;
-    for c in s.chars() {
+    for (n, c) in s.chars().enumerate() {
         if n >= EXCERPT_CHARS {
             out.push('…');
             break;
@@ -62,7 +61,6 @@ pub fn sanitize_excerpt(s: &str) -> String {
         } else {
             out.push(c);
         }
-        n += 1;
     }
     out
 }

@@ -9,6 +9,11 @@
 //!   profile, a timeout that kills the whole process group, and tail-truncated
 //!   output.
 //!
+//! Skills and media (docs/specs/skills.md): [`skill_scan::scan_shell`] (static analysis of skill shell text),
+//! [`git_clone`] (the daemon's hardened clone plan and the check of an agent's own `git clone`),
+//! [`skill_run`] (check and sandbox request for a skill script, shelf read-only) and [`media`] (the
+//! `convert_media` planner for ImageMagick, sips and ffmpeg, tool detection, argv audit).
+//!
 //! Mode semantics: `ReadOnly` allows only read-only commands; `WorkspaceWrite`
 //! allows read-only tools, common dev tools and writes inside the workdir (temp
 //! dirs included); `FullAuto` turns every non-strict `Ask` into `Allow`. `Deny`
