@@ -152,11 +152,20 @@ pub(crate) fn default_provider(core: &Core) -> ProviderId {
     if let Some(p) = provider_setting(core) {
         return p;
     }
-    if let Some(s) = core.auth.status().into_iter().find(|s| matches!(s.state, AuthState::SignedIn { .. }) && core.backend(&s.provider).is_some()) {
-        return s.provider;
+    // Order: a sign-in or a key of the built-in providers, the claude CLI, and only then a provider that is used through
+    // an API key found in the environment or a shell file (OpenRouter, DeepSeek, ...): a key someone exported years ago must
+    // not silently become the default model of every new project's coordinator.
+    let keyed = |p: &ProviderId| matches!(p, ProviderId::Hosted(_) | ProviderId::OpenRouter);
+    let signed_in = |s: &AuthStatus| matches!(s.state, AuthState::SignedIn { .. }) && core.backend(&s.provider).is_some();
+    let status = core.auth.status();
+    if let Some(s) = status.iter().find(|s| signed_in(s) && !keyed(&s.provider)) {
+        return s.provider.clone();
     }
     if crate::backends::claude_backend(&core.cfg).binary().is_some_and(|b| b.is_file()) {
         return ProviderId::ClaudeCode;
+    }
+    if let Some(s) = status.iter().find(|s| signed_in(s)) {
+        return s.provider.clone();
     }
     crate::backends::mock_provider()
 }
