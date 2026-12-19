@@ -10,6 +10,7 @@ use mlc_protocol::{
     PermissionMode, PermissionRequest, PermissionResolution, PermissionSubject, PolicyDecision, Room, SymbolHit,
 };
 use mlc_protocol::{MemoryId, MemoryRecord, MemorySearchResult, MessageId, NewMemory};
+use mlc_protocol::{AgentStats, ChildInfo, EffectiveTuning, FetchRequest, FetchedPage, SearchQuery, SearchResults, SpawnChild, StoredSummary, WebAvail};
 use mlc_protocol::subzero::UiBuild;
 use mlc_protocol::{CandidateRef, ConflictChoice, PendingMerge, VersionContents};
 use std::path::{Path, PathBuf};
@@ -347,6 +348,40 @@ pub trait AgentEnv: Send + Sync + 'static {
     async fn coordinate(&self, _ctx: &AgentCtx, _action: CoordinatorAction) -> Result<String> {
         Err(anyhow::anyhow!("coordination is not available here"))
     }
+
+    // ── tuning, spawning, web, summaries (docs/specs/providers.md) ──
+
+    /// What the daemon resolved for this agent's next turn: guardrail preset, speed, compaction policy, spawn
+    /// limits, web tools, the model's window. Called once per turn. The default is a free agent with nothing
+    /// extra, which is what the tests of this crate expect.
+    async fn effective(&self, _ctx: &AgentCtx) -> EffectiveTuning { EffectiveTuning::default() }
+
+    /// Can agents spawn agents at all here? (Lists `spawn_agent` and friends.)
+    fn spawn_enabled(&self) -> bool { false }
+
+    /// Create a child of `ctx.agent` (docs/specs/providers.md §8). Limits are the daemon's to enforce.
+    async fn spawn_child(&self, _ctx: &AgentCtx, _req: SpawnChild) -> Result<ChildInfo> { Err(anyhow::anyhow!("spawning agents is not available here")) }
+
+    /// The agents `ctx.agent` spawned.
+    async fn children(&self, _ctx: &AgentCtx) -> Result<Vec<ChildInfo>> { Ok(Vec::new()) }
+
+    /// Let go of a child (`child` is `@name`). Only the parent may.
+    async fn fire_child(&self, _ctx: &AgentCtx, _child: &str, _reason: &str) -> Result<ChildInfo> { Err(anyhow::anyhow!("firing agents is not available here")) }
+
+    /// Which web tools are configured (a search key and/or a page reader).
+    fn web_tools(&self) -> WebAvail { WebAvail::default() }
+
+    async fn web_search(&self, _ctx: &AgentCtx, _query: SearchQuery) -> Result<SearchResults> { Err(anyhow::anyhow!("web search is not configured")) }
+
+    async fn web_fetch(&self, _ctx: &AgentCtx, _req: FetchRequest) -> Result<FetchedPage> { Err(anyhow::anyhow!("web fetch is not available")) }
+
+    /// The persisted rolling summary of this agent's earlier conversation, if any.
+    async fn load_summary(&self, _ctx: &AgentCtx) -> Result<Option<StoredSummary>> { Ok(None) }
+
+    async fn save_summary(&self, _ctx: &AgentCtx, _summary: StoredSummary) -> Result<()> { Ok(()) }
+
+    /// Add one turn's numbers to the agent's statistics (the Fire button's evidence).
+    async fn record_stats(&self, _ctx: &AgentCtx, _delta: AgentStats) {}
 }
 
 /// What the Chordinator asks of the harness ([`AgentEnv::coordinate`]).

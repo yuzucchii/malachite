@@ -826,6 +826,7 @@ mod tests {
                 system_prompt: None,
                 permission_mode: PermissionMode::WorkspaceWrite,
                 reasoning_effort: None,
+                tuning: Default::default(),
             },
             state: AgentState::Idle,
             branch: "agent/alpha-0001".into(),
@@ -833,6 +834,7 @@ mod tests {
             input_tokens: 0,
             output_tokens: 0,
             created_ms: 1,
+            meta: Default::default(),
         };
         store.insert_agent(&info).unwrap();
         let auth = mlc_auth::AuthManager::new(vec![], Arc::new(mlc_auth::MemoryTokenStore::new()));

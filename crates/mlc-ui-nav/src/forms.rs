@@ -259,6 +259,7 @@ pub fn build_spawn(form: &SpawnForm) -> Result<SpawnRequest, String> {
             system_prompt: None,
             permission_mode: form.mode,
             reasoning_effort: None,
+            tuning: Default::default(),
         },
         placement,
         initial_prompt: (!prompt.is_empty()).then(|| prompt.to_string()),
@@ -358,6 +359,7 @@ mod tests {
             display_name: "Grok X".into(),
             context_window: 1,
             supports_reasoning: false,
+            caps: Default::default(),
         }];
         assert_eq!(default_model_for(&ProviderId::Xai, &models), "grok-x");
         assert_eq!(

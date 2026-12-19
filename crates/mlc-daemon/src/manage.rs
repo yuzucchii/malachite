@@ -463,6 +463,7 @@ mod tests {
             system_prompt: None,
             permission_mode: PermissionMode::WorkspaceWrite,
             reasoning_effort: None,
+            tuning: Default::default(),
         }
     }
 

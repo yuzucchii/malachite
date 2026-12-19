@@ -331,6 +331,19 @@ impl AgentEnv for DaemonEnv {
 
     fn has_memory(&self) -> bool { true }
 
+    // ── tuning, spawning, web, summaries (docs/specs/providers.md): each in its own module ──
+    async fn effective(&self, ctx: &AgentCtx) -> EffectiveTuning { crate::tuning::effective(&self.core, ctx).await }
+    fn spawn_enabled(&self) -> bool { crate::spawn::enabled(&self.core) }
+    async fn spawn_child(&self, ctx: &AgentCtx, req: SpawnChild) -> Result<ChildInfo> { crate::spawn::spawn_child(&self.core, ctx, req).await }
+    async fn children(&self, ctx: &AgentCtx) -> Result<Vec<ChildInfo>> { crate::spawn::children(&self.core, ctx).await }
+    async fn fire_child(&self, ctx: &AgentCtx, child: &str, reason: &str) -> Result<ChildInfo> { crate::fire::fire_child(&self.core, ctx, child, reason).await }
+    fn web_tools(&self) -> WebAvail { crate::search::avail(&self.core) }
+    async fn web_search(&self, ctx: &AgentCtx, query: SearchQuery) -> Result<SearchResults> { crate::search::web_search(&self.core, ctx, query).await }
+    async fn web_fetch(&self, ctx: &AgentCtx, req: FetchRequest) -> Result<FetchedPage> { crate::search::web_fetch(&self.core, ctx, req).await }
+    async fn load_summary(&self, ctx: &AgentCtx) -> Result<Option<StoredSummary>> { crate::compaction::load_summary(&self.core, ctx).await }
+    async fn save_summary(&self, ctx: &AgentCtx, summary: StoredSummary) -> Result<()> { crate::compaction::save_summary(&self.core, ctx, summary).await }
+    async fn record_stats(&self, ctx: &AgentCtx, delta: AgentStats) { crate::tuning::record_stats(&self.core, ctx, delta).await }
+
     async fn memory_search(
         &self,
         ctx: &AgentCtx,

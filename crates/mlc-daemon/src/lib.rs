@@ -25,12 +25,16 @@ mod agents;
 mod attachments; // C4: docs/specs/agentic-ui.md Part 5
 pub mod authorize;
 mod backends;
+mod catalog; // providers §4: the OpenRouter catalog at run time
+mod compaction; // providers §9
 mod config;
 mod core;
 mod delegate;
 mod env;
 mod files; // GUI port: read-only project files (ListFiles, ReadFile, Outline)
+mod fire; // providers §11: letting agents go
 mod fork; // GUI port: ForkRoom
+mod guardrails; // providers §7: which preset an agent runs with
 /// Automatic storage upkeep. Public only so its schedule can be tested (`tests/gc.rs`).
 #[doc(hidden)]
 pub mod gc;
@@ -43,12 +47,16 @@ mod manage; // GUI port: posts, messages, clearing, editing and removing agents
 mod memory;
 mod merges;
 mod ops;
+mod providers; // providers §3-§6: provider keys
 mod quiesce; // updates §7.3
 mod routing;
+mod spawn; // providers §8: agents that spawn agents
 mod schedules;
+mod search; // providers §10: web search and fetch
 mod server;
 mod subzero;
 mod system;
+mod tuning; // providers §5, §7: effort, presets, per-agent tuning
 mod updates; // updates §8: the update service
 
 pub use backends::{API_KEY_SETTING_PREFIX, CUSTOM_PROVIDERS_SETTING};

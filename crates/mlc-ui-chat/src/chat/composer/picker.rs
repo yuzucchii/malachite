@@ -789,7 +789,7 @@ mod tests {
 
     #[test]
     fn search_uses_name_and_id_and_only_expands_favorites_for_nonempty_queries() {
-        let model = ModelInfo { provider: ProviderId::OpenAi, id: "gpt-6.3".into(), display_name: "6.3 Astra".into(), context_window: 100_000, supports_reasoning: true };
+        let model = ModelInfo { provider: ProviderId::OpenAi, id: "gpt-6.3".into(), display_name: "6.3 Astra".into(), context_window: 100_000, supports_reasoning: true, caps: Default::default() };
         let other = ModelInfo { provider: ProviderId::ClaudeCode, id: "opus".into(), display_name: "Claude Opus".into(), ..model.clone() };
         let models = [model, other];
         let favorites = ["opus".to_owned()];

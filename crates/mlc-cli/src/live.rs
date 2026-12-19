@@ -557,6 +557,7 @@ mod tests {
                 system_prompt: None,
                 permission_mode: PermissionMode::WorkspaceWrite,
                 reasoning_effort: None,
+                tuning: Default::default(),
             },
             state: AgentState::Idle,
             branch: "agent/coder".into(),
@@ -564,6 +565,7 @@ mod tests {
             input_tokens: 0,
             output_tokens: 0,
             created_ms: 0,
+            meta: Default::default(),
         };
         Fx { cat, room, agent }
     }

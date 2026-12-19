@@ -25,6 +25,7 @@
 pub mod assets;
 pub mod icons;
 pub mod keys;
+pub mod provider_logos;
 /// Reference geometry for the command palette, widget browser and forms.
 pub const DIALOG_WIDTH: f32 = 640.;
 pub const DIALOG_HEIGHT: f32 = 512.;

@@ -3,7 +3,8 @@
 
 use crate::actor::{ActorUi, Core, UserInput};
 use crate::env::AgentCtx;
-use crate::prompt::{coordinator_system_prompt, harness_system_prompt_with, is_coordinator, PromptOptions, COMPACTION_PROMPT};
+use crate::prompt::{is_coordinator, PromptOptions};
+use crate::{compaction, guard, inject};
 use crate::tools::{agent_tool_defs_for, first_line, run_tool};
 use crate::writer::{CancelToken, MessageWriter};
 use futures::StreamExt;
@@ -14,18 +15,34 @@ use std::sync::Arc;
 const DEFAULT_WINDOW: u32 = 128_000;
 
 pub(crate) struct ChatState {
-    backend: Arc<dyn ChatBackend>,
+    pub(crate) backend: Arc<dyn ChatBackend>,
     pub transcript: Vec<Turn>,
     loaded: bool,
     repo_map: Option<String>,
     window: Option<u32>,
     /// Prompt size reported by the provider for the last request.
-    last_prompt_tokens: u64,
+    pub(crate) last_prompt_tokens: u64,
+    /// Guardrails of this agent (docs/specs/providers.md §7).
+    pub(crate) guard: guard::GuardState,
+    /// What compaction remembers (docs/specs/providers.md §9).
+    pub(crate) compaction: compaction::CompactState,
+    /// The assembled static prompt (docs/specs/providers.md §9.1).
+    pub(crate) inject: inject::InjectCache,
 }
 
 impl ChatState {
     pub fn new(backend: Arc<dyn ChatBackend>) -> Self {
-        Self { backend, transcript: vec![], loaded: false, repo_map: None, window: None, last_prompt_tokens: 0 }
+        Self {
+            backend,
+            transcript: vec![],
+            loaded: false,
+            repo_map: None,
+            window: None,
+            last_prompt_tokens: 0,
+            guard: Default::default(),
+            compaction: Default::default(),
+            inject: Default::default(),
+        }
     }
 
     async fn window(&mut self, core: &Core) -> u32 {
@@ -39,23 +56,6 @@ impl ChatState {
         let w = if w == 0 { DEFAULT_WINDOW } else { w };
         self.window = Some(w);
         w
-    }
-
-    /// `role`: the Chordinator's role prompt (it replaces the worker prompt).
-    fn system(&self, ctx: &AgentCtx, spec_prompt: Option<&str>, opts: &PromptOptions, role: Option<&str>) -> String {
-        let mut s = match role {
-            Some(role) => coordinator_system_prompt(ctx, role),
-            None => harness_system_prompt_with(ctx, opts),
-        };
-        if let Some(p) = spec_prompt.filter(|p| !p.trim().is_empty()) {
-            s.push_str("\n\n## Your role (from the user who created you)\n");
-            s.push_str(p.trim());
-        }
-        if let Some(map) = &self.repo_map {
-            s.push_str("\n\n## Repository map (snapshot of the project index; may be slightly stale)\n");
-            s.push_str(map);
-        }
-        s
     }
 }
 
@@ -73,17 +73,24 @@ fn push_text(content: &mut Vec<Content>, t: &str) {
     }
 }
 
-fn estimate_turns(turns: &[Turn]) -> u64 {
-    turns.iter().map(|t| estimate_tokens(&serde_json::to_string(t).unwrap_or_default()) as u64).sum()
-}
-
 pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, cancel: CancelToken, queued: &[MessageId]) {
     let ctx0 = core.ctx();
+    let window = st.window(core).await;
+    // What the daemon resolved for this turn (guardrail preset, speed, compaction, ...), once. A threshold set
+    // through `AgentOptions` (tests, embedders) still wins over the policy default.
+    let mut eff = core.env.effective(&ctx0).await;
+    eff.window = window;
+    if (core.opts.compact_threshold - 0.7).abs() > f32::EPSILON {
+        eff.compaction.threshold_pct = (core.opts.compact_threshold * 100.0).round().clamp(1.0, 99.0) as u8;
+    }
+    st.guard.begin_turn();
+    st.compaction.this_turn = 0;
     if !st.loaded {
         st.loaded = true;
-        load_history(core, st, &ctx0, &input, queued).await;
+        if !compaction::restore(core, st, &ctx0).await {
+            load_history(core, st, &ctx0, &input, queued, &eff).await;
+        }
     }
-    let window = st.window(core).await;
     let mut w = MessageWriter::create(core.env.clone(), &ctx0);
     *core.shared.current.lock() = Some(w.id());
     core.set_state(AgentState::Thinking);
@@ -92,8 +99,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
     // the Chordinator: it acts without any upfront scan of the project.
     let coordinator = is_coordinator(&ctx0);
     if st.repo_map.is_none() && !coordinator {
-        let budget = core.opts.repo_map_budget.unwrap_or_else(|| (window / 32).clamp(500, 4000));
-        if budget > 0 {
+        if let Some(budget) = inject::repo_map_budget(&eff, core.opts.repo_map_budget, window) {
             match core.env.repo_map(&ctx0, budget, Some(&input.text)).await {
                 Ok((text, tokens)) if !text.trim().is_empty() => {
                     let tokens = if tokens == 0 { estimate_tokens(&text) } else { tokens };
@@ -109,7 +115,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
 
     st.transcript.push(Turn::user(input.turn_text(ctx0.agent, ctx0.room)));
 
-    let tools = agent_tool_defs_for(&*core.env, &ctx0, false);
+    let tools = guard::tools_for(&eff, agent_tool_defs_for(&*core.env, &ctx0, false));
     let role = if coordinator { Some(core.env.coordinator_prompt(&ctx0).await) } else { None };
     let prompt_opts = PromptOptions {
         delegates: if tools.iter().any(|t| t.name == "delegate") { core.env.delegates() } else { vec![] },
@@ -132,18 +138,18 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
             outcome = Outcome::Cancelled;
             break;
         }
-        if step >= core.opts.max_steps {
-            w.text(&format!("\n\n_(Stopped after {} steps. Send a message to continue.)_", core.opts.max_steps));
+        let max_steps = guard::max_steps(&eff, core.opts.max_steps);
+        if step >= max_steps {
+            w.text(&format!("\n\n_(Stopped after {max_steps} steps. Send a message to continue.)_"));
             break;
         }
         let ctx = core.ctx();
-        let system = st.system(&ctx, spec_prompt.as_deref(), &prompt_opts, role.as_deref());
+        let system = inject::system(st.repo_map.as_deref(), &mut st.inject, &ctx, spec_prompt.as_deref(), &prompt_opts, role.as_deref(), &eff);
 
         // Compaction at the threshold.
-        let est = estimate_tokens(&system) as u64 + estimate_turns(&st.transcript) + tools_tokens;
-        let limit = (window as f64 * core.opts.compact_threshold as f64) as u64;
-        if est.max(st.last_prompt_tokens) > limit
-            && let Err(()) = compact(core, st, &mut w, window, &cancel).await {
+        let est = estimate_tokens(&system) as u64 + compaction::estimate_turns(&st.transcript) + tools_tokens;
+        if compaction::due(&eff, est, st.last_prompt_tokens, window)
+            && let Err(()) = compaction::compact(core, st, &mut w, window, &cancel, &eff).await {
                 outcome = Outcome::Cancelled;
                 break;
             }
@@ -156,6 +162,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
             reasoning_effort: effort.clone(),
             max_output_tokens: None,
             session_key: session_key.clone(),
+            extras: mlc_llm::ChatExtras { speed: eff.speed, key: eff.key.clone(), route: eff.route.clone(), cache: true },
         };
         let started = tokio::select! {
             r = st.backend.stream(req) => r,
@@ -252,13 +259,26 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
                 results.push(Content::ToolResult { call_id: call_id.clone(), output, is_error: true });
                 continue;
             }
-            let parsed: Result<serde_json::Value, _> =
+            let mut parsed: Result<serde_json::Value, _> =
                 if args.trim().is_empty() { Ok(serde_json::json!({})) } else { serde_json::from_str(args) };
+            if parsed.is_err()
+                && let Some(fixed) = guard::repair_arguments(&eff, name, args) {
+                    parsed = Ok(fixed);
+                }
             let shown = parsed.as_ref().map(Clone::clone).unwrap_or_else(|_| serde_json::Value::String(args.clone()));
             w.push(Part::ToolCall { call_id: call_id.clone(), name: name.clone(), input: shown });
-            let (output, is_error, commit) = match parsed {
-                Err(e) => (format!("invalid JSON arguments: {e}"), true, None),
-                Ok(input) => {
+            let verdict = match &parsed {
+                Ok(input) => guard::before_call(&mut st.guard, &eff, name, input),
+                Err(_) => guard::Verdict::Allow,
+            };
+            let (output, is_error, commit) = match (parsed, verdict) {
+                (Err(e), _) => (guard::invalid_arguments_message(&eff, name, &e.to_string()), true, None),
+                (Ok(_), guard::Verdict::Deny(message)) => (message, true, None),
+                (Ok(input), verdict) => {
+                    let input = match verdict {
+                        guard::Verdict::Rewrite(v) => v,
+                        _ => input,
+                    };
                     core.set_state(AgentState::RunningTool { name: name.clone() });
                     let ctx = core.ctx();
                     let run = {
@@ -281,6 +301,11 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
                         }
                     }
                 }
+            };
+            let output = guard::clip_result(&eff, output);
+            let output = match guard::after_call(&mut st.guard, &eff, name, is_error, &output) {
+                Some(nudge) => format!("{output}\n\n{nudge}"),
+                None => output,
             };
             w.push(Part::ToolResult { call_id: call_id.clone(), output: output.clone(), is_error });
             if let Some(cs) = commit {
@@ -310,6 +335,12 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
     if !matches!(outcome, Outcome::Cancelled) && core.opts.auto_commit {
         auto_commit(core, &mut w, &input.text).await;
     }
+    // After the turn: mask old tool results, persist the rolling summary, and report what the agent did.
+    let failed = matches!(outcome, Outcome::Failed(_));
+    compaction::end_of_turn(core, st, &eff).await;
+    let mut stats = guard::take_stats(&mut st.guard, failed);
+    stats.compactions = st.compaction.this_turn;
+    core.env.record_stats(&ctx0, stats).await;
     finish_turn(core, &mut w, usage, outcome);
     if let Some(summary) = finish {
         *core.shared.finish.lock() = Some(summary);
@@ -374,9 +405,10 @@ pub(crate) async fn auto_commit(core: &Core, w: &mut MessageWriter, request: &st
 
 // ─────────────────────────────── history ─────────────────────────────────────
 
-async fn load_history(core: &Core, st: &mut ChatState, ctx: &AgentCtx, input: &UserInput, queued: &[MessageId]) {
-    if core.opts.history_limit == 0 { return; }
-    let mut msgs = match core.env.history(ctx, ctx.room, core.opts.history_limit).await {
+async fn load_history(core: &Core, st: &mut ChatState, ctx: &AgentCtx, input: &UserInput, queued: &[MessageId], eff: &mlc_protocol::EffectiveTuning) {
+    let limit = inject::history_limit(eff, core.opts.history_limit);
+    if limit == 0 { return; }
+    let mut msgs = match core.env.history(ctx, ctx.room, limit).await {
         Ok(m) => m,
         Err(e) => {
             tracing::warn!("loading history failed: {e:#}");
@@ -466,99 +498,6 @@ fn own_message_turns(m: &Message, turns: &mut Vec<Turn>) {
     }
     flush_asst(turns, &mut asst);
     flush_results(turns, &mut results, &mut pending);
-}
-
-// ─────────────────────────────── compaction ──────────────────────────────────
-
-fn render_turns(turns: &[Turn]) -> String {
-    let mut out = String::new();
-    for t in turns {
-        let who = match t.role {
-            Role::User => "USER",
-            Role::Assistant => "ASSISTANT",
-        };
-        for c in &t.content {
-            match c {
-                Content::Text { text } => out.push_str(&format!("{who}: {text}\n\n")),
-                Content::Reasoning { .. } => {}
-                Content::ToolCall { name, arguments, .. } => {
-                    out.push_str(&format!("{who} called {name}({})\n\n", clip(arguments, 1500)));
-                }
-                Content::ToolResult { output, is_error, .. } => {
-                    out.push_str(&format!("TOOL RESULT{}: {}\n\n", if *is_error { " (error)" } else { "" }, clip(output, 2000)));
-                }
-            }
-        }
-    }
-    out
-}
-
-fn clip(s: &str, max: usize) -> String {
-    if s.len() <= max { return s.to_string(); }
-    let mut cut = max;
-    while !s.is_char_boundary(cut) { cut -= 1; }
-    format!("{}… [{} bytes clipped]", &s[..cut], s.len() - cut)
-}
-
-/// Summarize the older half of the transcript into one turn.
-/// `Err(())` = cancelled. `Ok(false)` = nothing to compact.
-async fn compact(core: &Core, st: &mut ChatState, w: &mut MessageWriter, window: u32, cancel: &CancelToken) -> Result<bool, ()> {
-    let n = st.transcript.len();
-    if n < 3 { return Ok(false); }
-    let mid = n / 2;
-    // A split point must not separate tool calls from their results.
-    let valid = |s: usize| s >= 1 && s < n && !st.transcript[s].content.iter().any(|c| matches!(c, Content::ToolResult { .. }));
-    let split = (0..n).flat_map(|d| [mid.checked_sub(d), Some(mid + d)]).flatten().find(|&s| valid(s));
-    let Some(split) = split else { return Ok(false) };
-    let older = estimate_turns(&st.transcript[..split]);
-    if older < (window as u64 / 20).max(1) { return Ok(false); }
-
-    let rendered = crate::tools::truncate(render_turns(&st.transcript[..split]));
-    let max_bytes = (window as usize).saturating_mul(2).max(4000);
-    let rendered = clip(&rendered, max_bytes);
-    let model = core.shared.info.lock().spec.model.clone();
-    let req = ChatRequest {
-        model,
-        system: COMPACTION_PROMPT.to_string(),
-        turns: vec![Turn::user(format!("Summarize this conversation so far:\n\n{rendered}"))],
-        tools: vec![],
-        reasoning_effort: None,
-        max_output_tokens: Some(4096),
-        session_key: None,
-    };
-    let summary = tokio::select! {
-        r = summarize(&*st.backend, req, core) => r,
-        _ = cancel.cancelled() => return Err(()),
-    };
-    let summary = match summary {
-        Ok(s) if !s.trim().is_empty() => s,
-        Ok(_) | Err(_) => "(The earlier part of the conversation was dropped to fit the context window.)".to_string(),
-    };
-    let text = format!("[Summary of the earlier conversation, compacted to fit the context window]\n{}", summary.trim());
-    let tokens = estimate_tokens(&text);
-    let mut rest: Vec<Turn> = st.transcript.split_off(split);
-    match rest.first_mut() {
-        Some(first) if first.role == Role::User => first.content.insert(0, Content::Text { text: format!("{text}\n\n") }),
-        _ => rest.insert(0, Turn::user(text)),
-    }
-    st.transcript = rest;
-    st.last_prompt_tokens = 0;
-    w.push(Part::ContextInjected { summary: format!("Compacted {split} earlier turns into a summary"), tokens });
-    Ok(true)
-}
-
-async fn summarize(backend: &dyn ChatBackend, req: ChatRequest, core: &Core) -> Result<String, LlmError> {
-    let mut stream = backend.stream(req).await?;
-    let mut out = String::new();
-    while let Some(ev) = stream.next().await {
-        match ev? {
-            ChatEvent::TextDelta { text } => out.push_str(&text),
-            ChatEvent::Usage(u) => core.add_usage(u.input_tokens, u.output_tokens),
-            ChatEvent::Done { .. } => break,
-            _ => {}
-        }
-    }
-    Ok(out)
 }
 
 #[cfg(test)]

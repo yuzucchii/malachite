@@ -33,6 +33,7 @@ pub mod markdown;
 pub mod markdown_view;
 pub mod modal;
 pub mod panel;
+pub mod provider_mark;
 mod scrollbar;
 pub mod tabs;
 pub mod tooltip;

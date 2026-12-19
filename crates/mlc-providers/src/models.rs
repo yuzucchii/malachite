@@ -38,7 +38,7 @@ pub const XAI_MODELS: &[ModelRow] = &[
 
 pub fn to_infos(provider: &ProviderId, rows: &[ModelRow]) -> Vec<ModelInfo> {
     rows.iter()
-        .map(|(id, name, ctx, r)| ModelInfo { provider: provider.clone(), id: id.to_string(), display_name: name.to_string(), context_window: *ctx, supports_reasoning: *r })
+        .map(|(id, name, ctx, r)| ModelInfo { provider: provider.clone(), id: id.to_string(), display_name: name.to_string(), context_window: *ctx, supports_reasoning: *r, caps: Default::default() })
         .collect()
 }
 
@@ -46,8 +46,8 @@ pub fn to_infos(provider: &ProviderId, rows: &[ModelRow]) -> Vec<ModelInfo> {
 pub fn lookup(provider: &ProviderId, rows: &[ModelRow], id: &str) -> ModelInfo {
     rows.iter()
         .find(|r| r.0 == id)
-        .map(|(id, name, ctx, r)| ModelInfo { provider: provider.clone(), id: id.to_string(), display_name: name.to_string(), context_window: *ctx, supports_reasoning: *r })
-        .unwrap_or_else(|| ModelInfo { provider: provider.clone(), id: id.to_string(), display_name: id.to_string(), context_window: DEFAULT_CONTEXT_WINDOW, supports_reasoning: false })
+        .map(|(id, name, ctx, r)| ModelInfo { provider: provider.clone(), id: id.to_string(), display_name: name.to_string(), context_window: *ctx, supports_reasoning: *r, caps: Default::default() })
+        .unwrap_or_else(|| ModelInfo { provider: provider.clone(), id: id.to_string(), display_name: id.to_string(), context_window: DEFAULT_CONTEXT_WINDOW, supports_reasoning: false, caps: Default::default() })
 }
 
 pub fn openai_models() -> Vec<ModelInfo> { to_infos(&ProviderId::OpenAi, OPENAI_MODELS) }

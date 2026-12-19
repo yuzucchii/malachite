@@ -213,6 +213,7 @@ async fn start_with(fx: &Fixture, claude: Option<PathBuf>, sandbox: bool) -> Env
         system_prompt: None,
         permission_mode: PermissionMode::FullAuto,
         reasoning_effort: None,
+        tuning: Default::default(),
     };
     let Response::Agent(agent) = daemon
         .request(Request::SpawnAgent { category: cat.id, spec, placement: AgentPlacement::NewChannel, initial_prompt: None })

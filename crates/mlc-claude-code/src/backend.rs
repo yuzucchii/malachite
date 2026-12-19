@@ -242,6 +242,7 @@ impl ClaudeCodeBackend {
                 display_name: name.into(),
                 context_window: 200_000,
                 supports_reasoning: true,
+                caps: Default::default(),
             })
             .collect()
     }

@@ -99,6 +99,7 @@ fn spec(name: &str, provider: &str) -> AgentSpec {
         system_prompt: None,
         permission_mode: PermissionMode::WorkspaceWrite,
         reasoning_effort: None,
+        tuning: Default::default(),
     }
 }
 
@@ -237,9 +238,9 @@ async fn category_channels_index_policy_and_mock_agent() {
 
     // tools for the MCP bridge
     let Response::Tools(tools) = c.call(Request::ListTools { agent: agent.id }).await.unwrap() else { panic!() };
-    // Everything except `delegate`, which is offered only when a subscription
-    // CLI is installed (none in tests).
-    assert_eq!(tools.len(), mlc_agent::ALL_TOOLS.len() - 1);
+    // Everything except `delegate` (offered only when a subscription CLI is installed: none in tests) and the two
+    // web tools (offered only when a search or page-reader key is configured: none in tests).
+    assert_eq!(tools.len(), mlc_agent::ALL_TOOLS.len() - 1 - 2);
     assert!(!tools.iter().any(|t| t.name == "delegate"));
     assert!(tools.iter().any(|t| t.name == "finish_task"));
     let Response::ToolOutput(out) = c

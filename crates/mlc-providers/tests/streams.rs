@@ -140,6 +140,7 @@ fn sample_request() -> ChatRequest {
         reasoning_effort: Some("high".into()),
         max_output_tokens: Some(1000),
         session_key: Some("sess-1".into()),
+        extras: Default::default(),
     }
 }
 

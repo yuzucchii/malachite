@@ -28,6 +28,7 @@ fn agent(category: CategoryId, name: &str, state: AgentState, created_ms: u64) -
             system_prompt: None,
             permission_mode: PermissionMode::WorkspaceWrite,
             reasoning_effort: None,
+            tuning: Default::default(),
         },
         state,
         branch: "agent/x".into(),
@@ -35,6 +36,7 @@ fn agent(category: CategoryId, name: &str, state: AgentState, created_ms: u64) -
         input_tokens: 0,
         output_tokens: 0,
         created_ms,
+        meta: Default::default(),
     }
 }
 

@@ -31,6 +31,7 @@ mod compat_banner;
 mod explorer;
 mod history;
 mod orchestration;
+mod providers;
 mod settings;
 mod status;
 mod terminal;

@@ -120,6 +120,7 @@ fn info(name: &str) -> AgentInfo {
             system_prompt: None,
             permission_mode: PermissionMode::ReadOnly,
             reasoning_effort: None,
+            tuning: Default::default(),
         },
         state: AgentState::Idle,
         branch: format!("agent/{name}"),
@@ -127,6 +128,7 @@ fn info(name: &str) -> AgentInfo {
         input_tokens: 0,
         output_tokens: 0,
         created_ms: now_ms(),
+        meta: Default::default(),
     }
 }
 

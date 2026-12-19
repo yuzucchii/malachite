@@ -426,7 +426,7 @@ impl Render for Usage {
             ProviderId::OpenAi => (icons::ATLAS, c.accent),
             ProviderId::ClaudeCode => (icons::QUILL, mlc_ui_theme::color_for("Quill")),
             ProviderId::Xai => (icons::BOLT, mlc_ui_theme::color_for("Bolt")),
-            ProviderId::Custom(_) => (icons::IRIS, c.info),
+            ProviderId::Custom(_) | ProviderId::OpenRouter | ProviderId::Hosted(_) => (icons::IRIS, c.info),
         };
         let open_usage = {
             let root = self.root.clone();

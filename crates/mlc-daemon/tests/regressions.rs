@@ -100,6 +100,7 @@ fn spec(name: &str, provider: &str) -> AgentSpec {
         system_prompt: None,
         permission_mode: PermissionMode::WorkspaceWrite,
         reasoning_effort: None,
+        tuning: Default::default(),
     }
 }
 

@@ -19,6 +19,8 @@ pub const ALL_TOOLS: &[&str] = &[
     "memory_search", "memory_get", "memory_write",
     // merges waiting for decisions (`merge::MERGE_TOOLS`)
     "merge_conflicts", "show_version", "resolve_conflict", "ask_about_conflict", "finish_merge",
+    // agents that spawn agents (`spawn::SPAWN_TOOLS`) and the web (`web::WEB_TOOLS`)
+    "spawn_agent", "list_children", "fire_child", "web_search", "web_fetch",
 ];
 
 /// The memory tools, offered only when [`AgentEnv::has_memory`].
@@ -32,10 +34,16 @@ pub const EXTERNAL_TOOLS: &[&str] = &[
     "commit", "vcs_status", "vcs_diff", "stage_ui_build", "finish_task",
     "memory_search", "memory_get", "memory_write",
     "merge_conflicts", "show_version", "resolve_conflict", "ask_about_conflict", "finish_merge",
+    "spawn_agent", "list_children", "fire_child", "web_search", "web_fetch",
 ];
 
 /// Merge-decision tools (`docs/VCS_FINGERPRINT_PLAN.md` §6).
 mod merge;
+
+/// Agents that spawn agents (docs/specs/providers.md §8).
+mod spawn;
+/// Web search and page reading (docs/specs/providers.md §10).
+mod web;
 
 /// The Chordinator's tools (docs/specs/agentic-ui.md, Part 2).
 mod coordinator;
@@ -196,6 +204,8 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
     ];
     let mut all = all;
     all.extend(merge::defs());
+    all.extend(spawn::defs());
+    all.extend(web::defs());
     if for_external {
         all.into_iter().filter(|d| EXTERNAL_TOOLS.contains(&d.name.as_str())).collect()
     } else {
@@ -210,6 +220,8 @@ pub fn agent_tool_defs(env: &dyn AgentEnv, for_external: bool) -> Vec<ToolDef> {
     tool_defs(for_external)
         .into_iter()
         .filter(|d| env.has_memory() || !MEMORY_TOOLS.contains(&d.name.as_str()))
+        .filter(|d| env.spawn_enabled() || !spawn::SPAWN_TOOLS.contains(&d.name.as_str()))
+        .filter(|d| web_offered(env, &d.name))
         .filter_map(|mut d| {
             if d.name != "delegate" {
                 return Some(d);
@@ -239,6 +251,16 @@ pub fn agent_tool_defs_for(env: &dyn AgentEnv, ctx: &AgentCtx, for_external: boo
         .collect();
     defs.extend(coordinator::defs());
     defs
+}
+
+/// `web_search` / `web_fetch` are listed only when the env has something to answer them.
+fn web_offered(env: &dyn AgentEnv, name: &str) -> bool {
+    let w = env.web_tools();
+    match name {
+        "web_search" => w.search,
+        "web_fetch" => w.fetch,
+        _ => true,
+    }
 }
 
 /// Hooks so the agent actor can show permission prompts inside its message.
@@ -335,6 +357,8 @@ pub(crate) async fn run_tool(
         "memory_get" => memory_get(env, ctx, &input).await,
         "memory_write" => memory_write(env, ctx, &input).await,
         other if COORDINATOR_TOOLS.contains(&other) => coordinator::run(env, ctx, other, &input, ui).await,
+        other if spawn::SPAWN_TOOLS.contains(&other) => spawn::run(env, ctx, other, &input).await,
+        other if web::WEB_TOOLS.contains(&other) => web::run(env, ctx, other, &input).await,
         other if merge::MERGE_TOOLS.contains(&other) => match merge::run(env, ctx, other, &input).await {
             Some(r) => r,
             None => Err(format!("unknown tool `{other}`")),

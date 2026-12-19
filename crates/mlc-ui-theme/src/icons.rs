@@ -99,6 +99,23 @@ pub const WAVEFORM: &str = "\u{e802}";
 pub const SHAPES: &str = "\u{ec5e}"; // "Change icon…"
 pub const PROHIBIT: &str = "\u{e3de}"; // the "no color" swatch
 
+// Providers and agent tuning (docs/specs/providers.md). Brand marks are Phosphor's own logo glyphs (2.1.2).
+pub const X_LOGO: &str = "\u{e4bc}"; // x-logo: xAI (Grok)
+pub const OPENAI_LOGO: &str = "\u{e7d2}"; // open-ai-logo (the same glyph as ATLAS)
+pub const GOOGLE_LOGO: &str = "\u{e292}"; // google-logo
+pub const META_LOGO: &str = "\u{ed02}"; // meta-logo
+pub const AMAZON_LOGO: &str = "\u{e96c}"; // amazon-logo
+pub const KEY: &str = "\u{e2d6}"; // key
+pub const FIRE_AGENT: &str = "\u{e4ce}"; // user-minus: let an agent go
+pub const PRESET_BASIC: &str = "\u{e3fc}"; // rocket: the agent roams free
+pub const PRESET_MODERATE: &str = "\u{e40c}"; // shield-check: guarded
+pub const PRESET_HIGH: &str = "\u{ec34}"; // shield-star: guarded, with the full harness guide
+pub const COMPACT: &str = "\u{e532}"; // arrows-in-line-vertical: compaction
+pub const SPAWN: &str = "\u{e27e}"; // git-fork: spawned agents
+pub const WEB: &str = "\u{e288}"; // globe: web search and fetch
+pub const FAST: &str = "\u{e2de}"; // lightning: fast mode (BOLT is the same glyph; it is not a provider mark any more)
+pub const SLIDERS: &str = "\u{e434}"; // sliders-horizontal: per-agent tuning
+
 // Attachment kinds (HEAD C4/C5: mlc-ui-chat attachment.rs / chat/attachments.rs).
 pub const IMAGE: &str = "\u{e2ca}"; // image (alt: file-image ea24)
 pub const DOCUMENT: &str = "\u{eb1e}"; // file-doc (FILE is file-text e23a; alt: file-pdf e702)

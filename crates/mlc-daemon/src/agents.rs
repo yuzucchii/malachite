@@ -114,7 +114,7 @@ impl Core {
             ProviderId::OpenAi => mlc_providers::models::default_openai_model().to_string(),
             ProviderId::Xai => mlc_providers::models::default_xai_model().to_string(),
             ProviderId::ClaudeCode => "sonnet".to_string(),
-            ProviderId::Custom(_) => {
+            ProviderId::Custom(_) | ProviderId::OpenRouter | ProviderId::Hosted(_) => {
                 let models = match backend {
                     Backend::Chat(b) => tokio::time::timeout(Duration::from_secs(3), b.models()).await,
                     Backend::Agent(b) => tokio::time::timeout(Duration::from_secs(3), b.models()).await,
@@ -272,6 +272,7 @@ impl Core {
             input_tokens: 0,
             output_tokens: 0,
             created_ms: now_ms(),
+            meta: Default::default(),
         };
         self.store.insert_agent(&info)?;
         undo.disarm();

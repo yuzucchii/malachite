@@ -55,6 +55,7 @@ fn agent(cat: CategoryId, room: Room, name: &str) -> AgentInfo {
             system_prompt: Some("be nice".into()),
             permission_mode: PermissionMode::WorkspaceWrite,
             reasoning_effort: None,
+            tuning: Default::default(),
         },
         state: AgentState::Idle,
         branch: format!("agent/{name}"),
@@ -62,6 +63,7 @@ fn agent(cat: CategoryId, room: Room, name: &str) -> AgentInfo {
         input_tokens: 0,
         output_tokens: 0,
         created_ms: now_ms(),
+        meta: Default::default(),
     }
 }
 

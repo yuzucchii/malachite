@@ -274,6 +274,18 @@ impl MockInner {
             Request::Hello { .. } => Response::Hello { protocol_version: PROTOCOL_VERSION, daemon_version: "mock".into(), build: Some(self.build()) },
             Request::Quiesce { .. } => Response::Quiesced { busy_agents: 0, waited_ms: 0 },
             Request::Resume => Response::Ok,
+            // Providers and keys: the mock serves a believable catalog (`mock/providers.rs`, package U1).
+            Request::ListProviders { .. } => Response::Providers(Vec::new()),
+            Request::SetKey { .. }
+            | Request::RemoveKey { .. }
+            | Request::UseKey { .. }
+            | Request::TestKey { .. }
+            | Request::SetProviderConfig { .. }
+            | Request::ImportDetectedKeys { .. }
+            | Request::RefreshCatalog
+            | Request::FireAgent { .. }
+            | Request::RehireAgent { .. }
+            | Request::SummarizeAgent { .. } => return Err("not implemented in the mock yet".into()),
             // Updates: a believable fake release flow (`mock/updates.rs`).
             req @ (Request::UpdateStatus
             | Request::UpdateCheck
@@ -857,6 +869,7 @@ impl MockInner {
             input_tokens: 0,
             output_tokens: 0,
             created_ms: now_ms(),
+            meta: Default::default(),
         };
         let main_head = db.branches.get(&category).and_then(|b| b.iter().find(|b| b.name == "main")).map(|b| b.head).unwrap_or(ChangesetId::NULL);
         db.branches.entry(category).or_default().push(BranchInfo { name: info.branch.clone(), head: main_head, owner: Some(id) });

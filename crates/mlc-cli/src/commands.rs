@@ -198,11 +198,16 @@ async fn dispatch(ctx: &Ctx, c: &Client, cmd: Cmd) -> Result<i32> {
             }
             Ok(0)
         }
-        Cmd::Models { provider } => {
+        Cmd::Keys { cmd } => crate::keys::run(ctx, c, cmd).await,
+        Cmd::Providers { cmd } => crate::providers::run(ctx, c, cmd).await,
+        Cmd::Models { provider, search, detail } => {
             let provider = provider
                 .map(|p| parse_provider(&p))
                 .transpose()
                 .map_err(|e| anyhow!(e))?;
+            if search.is_some() || detail {
+                return crate::agentx::models(ctx, c, provider, search, detail).await;
+            }
             let models = models(c, provider).await?;
             if ctx.json {
                 out_json(&models);
@@ -1284,11 +1289,17 @@ fn default_agent_name(p: &ProviderId) -> String {
         ProviderId::Xai => "grok".into(),
         ProviderId::ClaudeCode => "claude".into(),
         ProviderId::Custom(n) => n.clone(),
+        ProviderId::OpenRouter => "router".into(),
+        ProviderId::Hosted(s) => s.clone(),
     }
 }
 
 async fn cmd_agent(ctx: &Ctx, c: &Client, cmd: AgentCmd) -> Result<i32> {
     match cmd {
+        AgentCmd::Set(a) => return crate::agentx::set(ctx, c, *a).await,
+        AgentCmd::Fire { agent, reason } => return crate::agentx::fire(ctx, c, &agent, reason).await,
+        AgentCmd::Rehire { agent } => return crate::agentx::rehire(ctx, c, &agent).await,
+        AgentCmd::Summarize { agent } => return crate::agentx::summarize(ctx, c, &agent).await,
         AgentCmd::Spawn(a) => {
             let cat = resolve_category(c, &a.project).await?;
             let provider = parse_provider(&a.provider).map_err(|e| anyhow!(e))?;
@@ -1336,6 +1347,7 @@ async fn cmd_agent(ctx: &Ctx, c: &Client, cmd: AgentCmd) -> Result<i32> {
                 system_prompt: a.system,
                 permission_mode: mode,
                 reasoning_effort: a.effort,
+                tuning: Default::default(),
             };
             let info = match c
                 .call(Request::SpawnAgent {

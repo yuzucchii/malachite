@@ -51,14 +51,17 @@ use super::updates;
 pub enum Page {
     Usage,
     Providers,
+    /// API keys of every provider, web search keys (`providers.rs`).
+    Keys,
     Layout,
     /// Versions, signed releases, update controls and the custom-UI line (`updates.rs`).
     Updates,
 }
 
-const PAGES: [(Page, &str, &str, &str); 4] = [
+const PAGES: [(Page, &str, &str, &str); 5] = [
     (Page::Usage, "Usage", ic::USAGE, "usage"),
     (Page::Providers, "Providers & subscriptions", ic::PLUG, "providers"),
+    (Page::Keys, "API keys & search", ic::KEY, "keys"),
     (Page::Layout, "Layout & appearance", ic::LAYOUT, "layout"),
     (Page::Updates, "Updates & About", ic::DOWNLOAD, "updates"),
 ];
@@ -459,6 +462,7 @@ impl MalachiteRoot {
             "2" if secondary => Act::Page(Page::Providers),
             "3" if secondary => Act::Page(Page::Layout),
             "4" if secondary => Act::Page(Page::Updates),
+            "5" if secondary => Act::Page(Page::Keys),
             _ => return,
         };
         self.settings_action(action, w, cx);
@@ -683,7 +687,7 @@ fn brand(p: &ProviderId, c: &Colors) -> (&'static str, Hsla) {
         ProviderId::OpenAi => (ic::ATLAS, c.text),
         ProviderId::ClaudeCode => (ic::QUILL, mlc_ui_theme::color_for("Quill")),
         ProviderId::Xai => (ic::BOLT, mlc_ui_theme::color_for("Bolt")),
-        ProviderId::Custom(_) => (ic::IRIS, c.info),
+        ProviderId::Custom(_) | ProviderId::OpenRouter | ProviderId::Hosted(_) => (ic::IRIS, c.info),
     }
 }
 
@@ -734,6 +738,7 @@ impl MalachiteRoot {
         let content = match d.page {
             Page::Usage => self.usage_view(d, book, compact, inset, cx),
             Page::Providers => self.providers_view(d, book, inset, cx),
+            Page::Keys => self.keys_view(d, inset, cx),
             Page::Layout => self.layout_view(d, inset, cx),
             Page::Updates => self.updates_view(d, inset, cx),
         };

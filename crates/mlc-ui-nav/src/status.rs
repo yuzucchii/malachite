@@ -87,7 +87,8 @@ pub fn fallback_model(provider: &ProviderId) -> &'static str {
         ProviderId::Xai => "grok-4.7",
         ProviderId::ClaudeCode => "opus",
         ProviderId::Custom(name) if name == "mock" => "echo",
-        ProviderId::Custom(_) => "default",
+        ProviderId::Custom(_) | ProviderId::Hosted(_) => "default",
+        ProviderId::OpenRouter => "openrouter/auto",
     }
 }
 
@@ -98,6 +99,7 @@ pub fn provider_label(provider: &ProviderId) -> String {
         ProviderId::Xai => "xAI".into(),
         ProviderId::ClaudeCode => "Claude Code".into(),
         ProviderId::Custom(n) => n.clone(),
+        other => other.display_name(),
     }
 }
 

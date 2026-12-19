@@ -90,7 +90,7 @@ fn fallback_models(p: &ProviderId) -> Vec<ModelInfo> {
         ProviderId::OpenAi => mlc_providers::models::openai_models(),
         ProviderId::Xai => mlc_providers::models::xai_models(),
         ProviderId::ClaudeCode => ClaudeCodeBackend::model_list(),
-        ProviderId::Custom(_) => Vec::new(),
+        ProviderId::Custom(_) | ProviderId::OpenRouter | ProviderId::Hosted(_) => Vec::new(),
     }
 }
 

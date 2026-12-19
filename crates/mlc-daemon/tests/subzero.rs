@@ -200,6 +200,7 @@ fn spec(provider: ProviderId) -> AgentSpec {
         system_prompt: None,
         permission_mode: PermissionMode::FullAuto,
         reasoning_effort: None,
+        tuning: Default::default(),
     }
 }
 

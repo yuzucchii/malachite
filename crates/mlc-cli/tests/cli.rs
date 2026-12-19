@@ -88,6 +88,7 @@ fn world() -> World {
             system_prompt: None,
             permission_mode: PermissionMode::WorkspaceWrite,
             reasoning_effort: None,
+            tuning: Default::default(),
         },
         state: AgentState::Idle,
         branch: "agent/coder-abcd".into(),
@@ -95,6 +96,7 @@ fn world() -> World {
         input_tokens: 10,
         output_tokens: 5,
         created_ms: now_ms(),
+        meta: Default::default(),
     };
     let history = vec![Message {
         id: MessageId::new(),

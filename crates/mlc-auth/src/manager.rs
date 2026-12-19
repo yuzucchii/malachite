@@ -62,23 +62,23 @@ pub struct PendingLogin {
     pub cancel: CancelHandle,
 }
 
-struct Inner {
-    configs: Mutex<HashMap<ProviderId, ProviderAuthConfig>>,
-    order: Mutex<Vec<ProviderId>>,
-    store: Arc<dyn TokenStore>,
-    http: reqwest::Client,
-    skew_ms: u64,
+pub(crate) struct Inner {
+    pub(crate) configs: Mutex<HashMap<ProviderId, ProviderAuthConfig>>,
+    pub(crate) order: Mutex<Vec<ProviderId>>,
+    pub(crate) store: Arc<dyn TokenStore>,
+    pub(crate) http: reqwest::Client,
+    pub(crate) skew_ms: u64,
     /// `None` = known absent; missing key = not loaded yet.
-    cache: Mutex<HashMap<ProviderId, Option<TokenSet>>>,
-    flights: Mutex<HashMap<ProviderId, Arc<tokio::sync::Mutex<()>>>>,
-    logins: Mutex<HashMap<ProviderId, CancelHandle>>,
-    errors: Mutex<HashMap<ProviderId, String>>,
+    pub(crate) cache: Mutex<HashMap<ProviderId, Option<TokenSet>>>,
+    pub(crate) flights: Mutex<HashMap<ProviderId, Arc<tokio::sync::Mutex<()>>>>,
+    pub(crate) logins: Mutex<HashMap<ProviderId, CancelHandle>>,
+    pub(crate) errors: Mutex<HashMap<ProviderId, String>>,
 }
 
 /// Cheap to clone; share one per process.
 #[derive(Clone)]
 pub struct AuthManager {
-    inner: Arc<Inner>,
+    pub(crate) inner: Arc<Inner>,
 }
 
 impl AuthManager {

@@ -69,6 +69,7 @@ mod daemon;
 mod menu;
 mod mock;
 mod prefs;
+mod providers;
 mod queue;
 mod replicate;
 mod source;

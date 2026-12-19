@@ -81,7 +81,25 @@ pub enum Cmd {
     /// Read or write a daemon setting (value is JSON, or a plain string).
     Setting { key: String, value: Option<String> },
     /// List models (of one provider, or all).
-    Models { provider: Option<String> },
+    Models {
+        provider: Option<String>,
+        /// Only models whose id, name or provider contains this text.
+        #[arg(long)]
+        search: Option<String>,
+        /// Show what each model offers: effort levels, thinking switch, tools, price, intelligence, fast mode.
+        #[arg(long)]
+        detail: bool,
+    },
+    /// API keys per provider: list, set, choose the active one, test, import from your shell files.
+    Keys {
+        #[command(subcommand)]
+        cmd: KeysCmd,
+    },
+    /// Providers Malachite can use: every OpenRouter provider, the gateway itself and the search providers.
+    Providers {
+        #[command(subcommand)]
+        cmd: ProvidersCmd,
+    },
     /// Show projects with their channels, posts and agents.
     Ls { project: Option<String> },
     /// Projects (categories).
@@ -232,6 +250,53 @@ pub enum SubzeroCmd {
     },
     /// Is the LaunchAgent installed and sub-zero answering?
     Status,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum KeysCmd {
+    /// Keys of every provider that has one (or of one provider). Values are never shown, only their last four characters.
+    Ls { provider: Option<String> },
+    /// Store a key for a provider. "-" reads it from stdin (so it stays out of your shell history).
+    Set {
+        provider: String,
+        key: String,
+        /// A name for this key ("work"); the first key of a provider is called "default".
+        #[arg(long)]
+        label: Option<String>,
+        /// Replace this slot instead of adding one.
+        #[arg(long)]
+        slot: Option<String>,
+        /// Make it the active key.
+        #[arg(long)]
+        activate: bool,
+    },
+    /// Delete a stored key.
+    Rm { provider: String, slot: String },
+    /// Choose which key requests to a provider use.
+    Use { provider: String, slot: String },
+    /// Ask the provider whether a key works (OpenRouter also reports credit).
+    Test { provider: String, slot: Option<String> },
+    /// Copy keys found in the environment and in your shell files (~/.zshrc, ~/.zprofile, ...) into Malachite.
+    Import {
+        /// Only these variables (OPEN_ROUTER_API_KEY, ...); none: every key found.
+        vars: Vec<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ProvidersCmd {
+    /// Providers with how they are reached (own key, through OpenRouter, sign-in) and whether a key is set.
+    Ls {
+        /// Include providers that only make images, audio or video.
+        #[arg(long)]
+        all: bool,
+        /// Only providers whose name or slug contains this text.
+        search: Option<String>,
+    },
+    /// One provider: links, key variable names, models, routing.
+    Show { provider: String },
+    /// Fetch OpenRouter's provider and model lists now.
+    Refresh,
 }
 
 #[derive(Subcommand, Debug)]
@@ -436,6 +501,51 @@ pub enum AgentCmd {
         /// read-only | workspace-write | full-auto
         mode: String,
     },
+    /// Change how an agent runs: model, effort, thinking, fast mode, guardrails, compaction, key, spawning.
+    Set(Box<AgentSetArgs>),
+    /// Let an agent go: it stops, its room, history and branch stay, and it is not started again until rehired.
+    Fire {
+        agent: String,
+        #[arg(short, long)]
+        reason: Option<String>,
+    },
+    /// Take a fired agent back.
+    Rehire { agent: String },
+    /// Summarize an agent's earlier conversation now (the conversation itself is never deleted).
+    Summarize { agent: String },
+}
+
+#[derive(Args, Debug)]
+pub struct AgentSetArgs {
+    /// @name or id.
+    pub agent: String,
+    /// provider:model, e.g. z-ai:glm-5.2 or openrouter:deepseek/deepseek-v4.1-flash.
+    #[arg(long)]
+    pub model: Option<String>,
+    /// none | on | minimal | low | medium | high | xhigh | max, as the model offers (see `mlc models --detail`); "default" clears it.
+    #[arg(long)]
+    pub effort: Option<String>,
+    /// on | off | default.
+    #[arg(long)]
+    pub thinking: Option<String>,
+    /// Fast mode: on | off | default.
+    #[arg(long)]
+    pub fast: Option<String>,
+    /// basic | moderate | high | default.
+    #[arg(long)]
+    pub guardrails: Option<String>,
+    /// Automatic summaries of the earlier conversation: on | off | default.
+    #[arg(long)]
+    pub summaries: Option<String>,
+    /// Summarize when the prompt reaches this percentage of the window (10-95).
+    #[arg(long, value_name = "PERCENT")]
+    pub summarize_at: Option<u8>,
+    /// Key slot of the agent's provider to use ("default" clears the pin).
+    #[arg(long)]
+    pub key: Option<String>,
+    /// May this agent spawn agents: on | off | default.
+    #[arg(long)]
+    pub spawn: Option<String>,
 }
 
 #[derive(Args, Debug)]
