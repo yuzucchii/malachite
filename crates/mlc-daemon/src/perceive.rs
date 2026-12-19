@@ -16,11 +16,16 @@
 //! narrower profile of its own: no network, no Apple Events or LaunchServices, no other programs, no forks, writes
 //! only to its scratch folder, credentials unreadable. Each call works in its own scratch folder (mode 0700) under
 //! [`Runner::scratch`] and removes it when it ends. Text read from a file is untrusted content: callers fence it.
+//!
+//! On top of them, `service` answers the agents' media-in requests (the native route, the vision and audio helpers,
+//! PDF and document text) and `cache` keeps its answers under `<data>/perceive/cache`.
 
 pub mod audio;
+pub(crate) mod cache;
 pub mod image;
 pub mod office;
 pub mod pdf;
+pub(crate) mod service;
 
 use mlc_policy::ExecRequest;
 use mlc_protocol::attachment as att;
@@ -31,16 +36,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 // ─────────────────────────────────── limits ──────────────────────────────────
-// The values of capabilities.md §5. `mlc_protocol::media` gains the same constants in this wave; these mirror them.
+// The values of capabilities.md §5 live in `mlc_protocol::media`; the names are kept here for the primitives.
 
-/// Longest image edge a model is sent.
-pub const MAX_INPUT_IMAGE_EDGE: u32 = 1568;
-/// Most pixels of an image a model is sent.
-pub const MAX_INPUT_IMAGE_PIXELS: u64 = 1_150_000;
-/// Largest image file a model is sent (Anthropic's 5 MB limit after base64).
-pub const MAX_INPUT_IMAGE_BYTES: usize = 3_750_000;
-/// Longest audio a model is sent.
-pub const MAX_AUDIO_SECONDS: u32 = 420;
+pub use mlc_protocol::media::{MAX_AUDIO_SECONDS, MAX_INPUT_IMAGE_BYTES, MAX_INPUT_IMAGE_EDGE, MAX_INPUT_IMAGE_PIXELS};
 /// WAV and MP3 up to this size go as they are; larger ones are re-encoded as 16 kHz mono WAV.
 pub const MAX_AUDIO_BYTES: usize = 20 * 1024 * 1024;
 
@@ -56,6 +54,17 @@ pub(crate) const OSASCRIPT: &str = "/usr/bin/osascript";
 pub(crate) const AFCONVERT: &str = "/usr/bin/afconvert";
 pub(crate) const AFINFO: &str = "/usr/bin/afinfo";
 pub(crate) const TEXTUTIL: &str = "/usr/bin/textutil";
+
+// ─────────────────────────────────── tests ───────────────────────────────────
+
+/// The daemon's `AgentEnv` and an agent's context, so `tests/perceive.rs` can call the media-in methods
+/// (`attachment_media`, `prepare_media`, `perceive`, `attachment_by_handle`, `attachment_file`, `read_dirs`) the way
+/// the agent loop does.
+#[doc(hidden)]
+pub fn agent_env(daemon: &crate::DaemonHandle, agent: mlc_protocol::AgentId) -> anyhow::Result<(std::sync::Arc<dyn mlc_agent::AgentEnv>, mlc_agent::AgentCtx)> {
+    let info = daemon.core.agent_info(agent).map_err(|e| anyhow::anyhow!(e.message))?;
+    Ok((std::sync::Arc::new(crate::env::DaemonEnv { core: daemon.core.clone() }), mlc_agent::AgentCtx::from_info(&info)))
+}
 
 // ─────────────────────────────────── errors ──────────────────────────────────
 

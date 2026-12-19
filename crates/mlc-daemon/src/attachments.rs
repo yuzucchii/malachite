@@ -20,6 +20,15 @@
 //!   and the daemon's own database are refused.
 //! * The kind comes from the content's first bytes, the file name and its
 //!   extension (`attachment::describe`); HTML by any signal is download-only.
+//!
+//! Agents (docs/specs/capabilities.md §5) reach an attachment by its handle
+//! (`attachment:att_<12 hex>`, [`by_handle`]), only when it was attached or
+//! posted in their own category: `<dir>/categories/<category>/<id>` notes
+//! where an id was attached, and a category's messages are searched for the
+//! ones noted nowhere (files the agents made themselves). [`materialize`]
+//! copies an attachment into the agent's inbox
+//! (`<category>/inbox/<agent>/<12 hex>-<name>`), outside its working copy, so
+//! it is never committed.
 
 use crate::core::{Core, RpcResult, blocking};
 use mlc_protocol::attachment::{self as att, Attachment, AttachmentId, AttachmentSource};
@@ -39,7 +48,15 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
                 return Err(RpcError::new(ErrorCode::PermissionDenied, format!("{} can't be attached", path.display())));
             }
             let dir = dir(core);
-            Ok(Response::Attachment(blocking(move || add(&dir, source, max)).await?))
+            Ok(Response::Attachment(
+                blocking(move || {
+                    let a = add(&dir, source, max)?;
+                    // Its handle works for the agents of this category (capabilities §5).
+                    remember(&dir, category, &a.id);
+                    Ok(a)
+                })
+                .await?,
+            ))
         }
         Request::ReadAttachment { id } => {
             let dir = dir(core);
@@ -223,6 +240,204 @@ fn uniq() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
     N.fetch_add(1, Ordering::Relaxed)
+}
+
+// ───────────────────── handles, categories and inboxes (capabilities §5) ─────────────────────
+
+/// Messages of a category searched for an attachment noted nowhere, newest first.
+const SCAN_MESSAGES: usize = 20_000;
+/// Messages read per page while searching.
+const SCAN_PAGE: u32 = 500;
+/// A file in an inbox unused for this long is removed (it is copied again when it is needed).
+const INBOX_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 3600);
+
+/// The note that `id` was attached or posted in `category`.
+fn category_mark(dir: &Path, category: CategoryId, id: &AttachmentId) -> PathBuf {
+    dir.join("categories").join(category.to_string()).join(id.as_str())
+}
+
+/// Note that `id` was attached or posted in `category`, so its handle works for the category's agents. Best effort:
+/// without the note, the category's messages are searched instead.
+pub(crate) fn remember(dir: &Path, category: CategoryId, id: &AttachmentId) {
+    let mark = category_mark(dir, category, id);
+    if mark.exists() {
+        return;
+    }
+    let res = mark.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&mark).map(drop));
+    if let Err(e) = res {
+        tracing::debug!("attachment {:?} not noted for its category: {e}", id);
+    }
+}
+
+/// The stored attachments whose id starts with `hex` (lowercase hex, at least two digits).
+fn with_prefix(dir: &Path, hex: &str) -> Vec<AttachmentId> {
+    let Ok(entries) = std::fs::read_dir(dir.join(&hex[..2])) else { return Vec::new() };
+    let mut out: Vec<AttachmentId> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            (name.len() == 64 && name.starts_with(hex)).then(|| AttachmentId::parse(&name)).flatten()
+        })
+        .collect();
+    out.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    out
+}
+
+/// The hex digits of a handle: `attachment:att_3f9a12bc45de`, `att_3f9a12bc45de` or the bare digits (6 to 64).
+fn handle_hex(handle: &str) -> RpcResult<String> {
+    let lower = handle.trim().to_ascii_lowercase();
+    let h = lower.strip_prefix("attachment:").unwrap_or(&lower).trim();
+    let hex = h.strip_prefix("att_").unwrap_or(h);
+    if (6..=64).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(hex.to_string());
+    }
+    let shown: String = att::sanitize_text(handle.trim()).chars().take(80).collect();
+    Err(RpcError::bad_request(format!("`{shown}` is not an attachment handle; handles look like attachment:att_3f9a12bc45de (the note of the message names it)")))
+}
+
+/// The attachment behind a handle, with its bytes: only one attached or posted in `category` (another category's
+/// is not found, the same as one that does not exist). Blocking.
+pub(crate) fn by_handle(core: &Core, category: CategoryId, handle: &str) -> RpcResult<(Attachment, Vec<u8>)> {
+    let hex = handle_hex(handle)?;
+    let dir = dir(core);
+    let found = with_prefix(&dir, &hex);
+    let mut mine: Vec<AttachmentId> = found.iter().filter(|id| category_mark(&dir, category, id).exists()).cloned().collect();
+    let unnoted: Vec<AttachmentId> = found.iter().filter(|id| !mine.contains(id)).cloned().collect();
+    if mine.is_empty() && !unnoted.is_empty() {
+        for id in posted_in(core, category, &unnoted) {
+            remember(&dir, category, &id);
+            mine.push(id);
+        }
+    }
+    match mine.len() {
+        0 => Err(RpcError::new(ErrorCode::NotFound, format!("there is no attachment att_{hex} in this category"))),
+        1 => read(&dir, &mine[0]),
+        n => Err(RpcError::bad_request(format!("att_{hex} matches {n} attachments of this category; give more of its id"))),
+    }
+}
+
+/// Which of `ids` the messages of `category` carry (its channels and forum threads, the newest [`SCAN_MESSAGES`]
+/// messages at most).
+fn posted_in(core: &Core, category: CategoryId, ids: &[AttachmentId]) -> Vec<AttachmentId> {
+    let mut rooms: Vec<Room> = Vec::new();
+    for ch in core.store.list_channels(category).unwrap_or_default() {
+        if ch.kind == ChannelKind::Forum {
+            rooms.extend(core.store.list_threads(ch.id).unwrap_or_default().into_iter().map(|t| Room::thread(ch.id, t.id)));
+        } else {
+            rooms.push(Room::channel(ch.id));
+        }
+    }
+    let mut found: Vec<AttachmentId> = Vec::new();
+    let mut budget = SCAN_MESSAGES;
+    for room in rooms {
+        let mut before: Option<MessageId> = None;
+        while budget > 0 {
+            let limit = SCAN_PAGE.min(budget as u32);
+            let Ok(page) = core.history(room, before, limit) else { break };
+            budget = budget.saturating_sub(page.len());
+            for m in &page {
+                for p in &m.parts {
+                    if let Part::Attachment { attachment } = p
+                        && ids.contains(&attachment.id)
+                        && !found.contains(&attachment.id)
+                    {
+                        found.push(attachment.id.clone());
+                    }
+                }
+            }
+            if found.len() == ids.len() {
+                return found;
+            }
+            if (page.len() as u32) < limit {
+                break;
+            }
+            before = page.first().map(|m| m.id);
+        }
+    }
+    found
+}
+
+/// An agent's inbox: the files it was sent, where its backend can open them, outside its working copy.
+pub(crate) fn inbox(core: &Core, category: CategoryId, agent: AgentId) -> PathBuf {
+    core.cfg.category_dir(category).join("inbox").join(agent.to_string())
+}
+
+/// Make the inbox (private to the owner's user) and answer it.
+pub(crate) fn ensure_inbox(core: &Core, category: CategoryId, agent: AgentId) -> RpcResult<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = inbox(core, category, agent);
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).map_err(|e| io_err("can't create the agent's inbox", e))?;
+    Ok(dir)
+}
+
+/// The name of an attachment's copy in an inbox: `<12 hex>-<name>`, the name made safe for a file system and a
+/// command line, with the extension of its content when the name has another (so Read knows what it opens).
+pub(crate) fn inbox_name(a: &Attachment) -> String {
+    let clean = att::clean_name(&a.name, "file");
+    let mut name: String = clean.chars().map(|c| if c.is_alphanumeric() || matches!(c, ' ' | '.' | '-' | '_' | '(' | ')' | '+' | ',') { c } else { '_' }).collect();
+    name = name.trim().trim_start_matches(['.', '-']).to_string();
+    if name.is_empty() {
+        name = "file".into();
+    }
+    let class = mlc_protocol::media::classify(&a.mime, "");
+    if matches!(class, MediaClass::Image | MediaClass::Pdf | MediaClass::Audio)
+        && mlc_protocol::media::classify("", &name) != class
+        && let Some(ext) = mlc_protocol::media::extension_for_mime(&a.mime)
+    {
+        name = format!("{name}.{ext}");
+    }
+    // At most 120 characters, the extension kept.
+    if name.chars().count() > 120 {
+        let (stem, ext) = match name.rsplit_once('.') {
+            Some((s, e)) if e.len() <= 8 && !s.is_empty() => (s.to_string(), format!(".{e}")),
+            _ => (name.clone(), String::new()),
+        };
+        name = stem.chars().take(120 - ext.chars().count()).collect::<String>() + &ext;
+    }
+    format!("{}-{name}", &a.id.as_str()[..12])
+}
+
+/// A copy of the attachment in the agent's inbox (checked against its id first), for a backend that opens files
+/// itself (Claude Code's Read). The same attachment is copied once. Blocking.
+pub(crate) fn materialize(core: &Core, category: CategoryId, agent: AgentId, a: &Attachment) -> RpcResult<PathBuf> {
+    let dir = dir(core);
+    let inbox = ensure_inbox(core, category, agent)?;
+    sweep_inbox(&inbox);
+    let file = inbox.join(inbox_name(a));
+    let (stored, data) = read(&dir, &a.id)?;
+    let same = std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_file() && m.len() == stored.size) && std::fs::read(&file).is_ok_and(|d| d == data);
+    if same {
+        // Used now: the sweep keeps it.
+        if let Ok(f) = std::fs::File::options().write(true).open(&file) {
+            let _ = f.set_modified(std::time::SystemTime::now());
+        }
+    } else {
+        if std::fs::symlink_metadata(&file).is_ok_and(|m| !m.file_type().is_file()) {
+            return Err(RpcError::internal(format!("{} is in the way in the agent's inbox", file.display())));
+        }
+        write_atomic(&inbox, &file, &data)?;
+    }
+    remember(&dir, category, &a.id);
+    Ok(file)
+}
+
+/// Remove inbox files unused for [`INBOX_MAX_AGE`] (once per inbox and process).
+fn sweep_inbox(inbox: &Path) {
+    static SWEPT: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    {
+        let mut done = SWEPT.lock().unwrap_or_else(|e| e.into_inner());
+        if done.iter().any(|d| d == inbox) {
+            return;
+        }
+        done.push(inbox.to_path_buf());
+    }
+    let Ok(entries) = std::fs::read_dir(inbox) else { return };
+    for e in entries.flatten() {
+        let old = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > INBOX_MAX_AGE);
+        if old && e.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
 }
 
 #[cfg(test)]

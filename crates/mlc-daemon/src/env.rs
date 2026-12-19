@@ -395,6 +395,42 @@ impl AgentEnv for DaemonEnv {
     // ── media out (crate::media; docs/specs/skills.md section 11) ──
 
     fn media_enabled(&self) -> bool { true }
+
+    // perception (docs/specs/capabilities.md section 5)
+
+    async fn attachment_media(&self, ctx: &AgentCtx, attachment: &Attachment) -> Result<mlc_llm::MediaInput> {
+        crate::perceive::service::attachment_media(&self.core, ctx, attachment).await
+    }
+
+    async fn prepare_media(&self, ctx: &AgentCtx, name: &str, data: Vec<u8>) -> Result<mlc_llm::MediaInput> {
+        crate::perceive::service::prepare(&self.core, ctx, name, None, data).await
+    }
+
+    async fn perceive(&self, ctx: &AgentCtx, req: mlc_agent::PerceiveRequest) -> Result<mlc_agent::Perceived> {
+        crate::perceive::service::perceive(&self.core, ctx, req).await
+    }
+
+    async fn attachment_by_handle(&self, ctx: &AgentCtx, handle: &str) -> Result<(Attachment, Vec<u8>)> {
+        let (core, category, handle) = (self.core.clone(), ctx.category, handle.to_string());
+        blocking(move || crate::attachments::by_handle(&core, category, &handle)).await.map_err(rpc)
+    }
+
+    async fn attachment_file(&self, ctx: &AgentCtx, attachment: &Attachment) -> Result<PathBuf> {
+        let (core, category, agent, a) = (self.core.clone(), ctx.category, ctx.agent, attachment.clone());
+        blocking(move || crate::attachments::materialize(&core, category, agent, &a)).await.map_err(rpc)
+    }
+
+    async fn read_dirs(&self, ctx: &AgentCtx) -> Vec<PathBuf> {
+        let (core, category, agent) = (self.core.clone(), ctx.category, ctx.agent);
+        match blocking(move || crate::attachments::ensure_inbox(&core, category, agent)).await {
+            Ok(dir) => vec![dir],
+            Err(e) => {
+                tracing::warn!(agent = %ctx.agent, "the agent's inbox is not readable: {}", e.message);
+                Vec::new()
+            }
+        }
+    }
+
     async fn send_media(&self, ctx: &AgentCtx, req: SendMediaInput) -> Result<mlc_agent::ToolReply> { Ok(crate::media::send_media(&self.core, ctx, req).await) }
     async fn convert_media(&self, ctx: &AgentCtx, req: ConvertInput) -> Result<mlc_agent::ToolReply> { Ok(crate::media::convert_media(&self.core, ctx, req).await) }
     async fn media_tools(&self) -> MediaTools { crate::media::media_tools().await }
