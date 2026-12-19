@@ -165,6 +165,21 @@ pub(crate) async fn authorize_tool(core: &Arc<Core>, agent: AgentId, name: &str,
         }
         _ => classify(&core.policy, &ctx, name, &input),
     };
+    // The skill shelf is reachable only through skill_run, and a tool a HELD skill asked a grant for answers HELD at
+    // once: its card is already waiting for the owner, no second one, no waiting (docs/specs/skills.md 7.3, 12).
+    let verdict = if name == "Bash" {
+        match str_arg(&input, &["command"]).and_then(|c| crate::skills::bash_touches_shelf(core, agent, c)) {
+            Some(m) => Verdict::Deny(m),
+            None => verdict,
+        }
+    } else if matches!(verdict, Verdict::Ask { .. }) {
+        match crate::skills::held_for_tool(core, agent, name) {
+            Some(m) => Verdict::Deny(m),
+            None => verdict,
+        }
+    } else {
+        verdict
+    };
     let (allow, message) = match verdict {
         Verdict::Allow => (true, None),
         Verdict::Deny(m) => (false, Some(m)),
@@ -179,16 +194,19 @@ pub(crate) async fn authorize_tool(core: &Arc<Core>, agent: AgentId, name: &str,
                 resolution: PermissionResolution::Pending,
                 created_ms: now_ms(),
             };
-            match core.request_permission(req).await {
-                PermissionResolution::Allowed { .. } => (true, None),
-                PermissionResolution::Denied { reason } => (
+            let shown = req.signature.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect::<String>();
+            match core.request_permission_ex(req).await {
+                (PermissionResolution::Allowed { .. }, _) => (true, None),
+                // The owner already said no to this exact request: answered at once, no card (anti-loop, spec section 7).
+                (PermissionResolution::Denied { reason }, true) => (false, Some(mlc_protocol::skills::hold::denied_message(&format!("`{shown}`"), reason.as_deref()))),
+                (PermissionResolution::Denied { reason }, false) => (
                     false,
                     Some(match reason {
                         Some(r) if !r.trim().is_empty() => format!("The user denied this action: {r}"),
                         _ => "The user denied this action. Do not retry it; choose another approach or ask the user.".into(),
                     }),
                 ),
-                PermissionResolution::Pending => (false, Some("The permission request was not answered.".into())),
+                (PermissionResolution::Pending, _) => (false, Some("The permission request was not answered.".into())),
             }
         }
     };

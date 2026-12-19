@@ -240,6 +240,8 @@ pub(crate) async fn clear_room(core: &Arc<Core>, room: Room) -> RpcResult<()> {
         }
     }
     core.deny_pending_of(category, &ids, reason);
+    // A load that was half done is not carried over a cleared conversation (docs/specs/skills.md section 4).
+    crate::skills::conversation_cleared(core, &ids);
     if !visitors.is_empty() {
         cancel_and_settle(core, &visitors, &visiting).await;
     }

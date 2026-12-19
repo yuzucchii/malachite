@@ -1,0 +1,432 @@
+//! The permission gate: the one choke point every permission request passes (docs/specs/skills.md section 7).
+//!
+//! It applies to ALL agents and BOTH routes (the chat loop's `AgentEnv::request_permission` and the Claude Code
+//! `AuthorizeTool` bridge), because both end in [`Core::request_permission`]:
+//!
+//! * a request whose `(agent, signature)` is already waiting on a card **joins** it: no second card, no second event,
+//!   every waiter gets the one answer;
+//! * a signature the owner denied is **remembered** (30 minutes, or until the owner speaks to the agent, brings it
+//!   online again, allows the same signature, or it is removed) and answered at once, with no card;
+//! * the third repeat of the same held or denied request **stops the turn**: a system message says the agent is
+//!   waiting for the owner and the actor is cancelled;
+//! * a card whose last waiter is gone (turn cancelled, MCP call aborted) is denied as `cancelled:` and never
+//!   remembered, so an expired request cannot poison the next try.
+//!
+//! The memo and the counters live in memory only: a restart denies every pending permission anyway and every
+//! agent turn starts again from nothing.
+
+use crate::core::{Core, RpcResult};
+use mlc_agent::PermissionPeek;
+use mlc_protocol::skills::hold;
+use mlc_protocol::*;
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use tokio::sync::oneshot;
+
+type Key = (AgentId, String);
+
+struct Pending {
+    id: PermissionId,
+    waiters: Vec<(u64, oneshot::Sender<PermissionResolution>)>,
+    next_waiter: u64,
+}
+
+struct DenyMemo {
+    reason: Option<String>,
+    at_ms: Millis,
+}
+
+#[derive(Default)]
+struct Inner {
+    pending: HashMap<Key, Pending>,
+    by_id: HashMap<PermissionId, Key>,
+    denied: HashMap<Key, DenyMemo>,
+    repeats: HashMap<Key, u32>,
+    /// Keys whose turn was already stopped (once per key until it resolves).
+    stopped: HashSet<Key>,
+}
+
+#[derive(Default)]
+pub(crate) struct Gate {
+    inner: Mutex<Inner>,
+}
+
+/// What a request found at the gate.
+pub(crate) enum Entry {
+    /// The owner denied this signature earlier: answer at once.
+    Memo(Option<String>),
+    /// Already waiting on a card: wait for its answer.
+    Join { id: PermissionId, waiter: u64, rx: oneshot::Receiver<PermissionResolution> },
+    /// First request: the caller persists and announces the card, then waits.
+    Create { waiter: u64, rx: oneshot::Receiver<PermissionResolution> },
+}
+
+pub(crate) struct Entered {
+    pub entry: Entry,
+    /// The retry limit was just reached: end the agent's turn.
+    pub stop: bool,
+}
+
+impl Inner {
+    fn fresh_memo(&mut self, key: &Key, now: Millis) -> Option<Option<String>> {
+        let expired = match self.denied.get(key) {
+            Some(m) => now.saturating_sub(m.at_ms) >= hold::DENY_MEMO_TTL_MS,
+            None => return None,
+        };
+        if expired {
+            self.denied.remove(key);
+            self.repeats.remove(key);
+            self.stopped.remove(key);
+            return None;
+        }
+        self.denied.get(key).map(|m| m.reason.clone())
+    }
+
+    /// Count one more repeat of `key`; true exactly once when the limit is reached.
+    fn repeat(&mut self, key: &Key) -> bool {
+        let n = self.repeats.entry(key.clone()).or_insert(0);
+        *n += 1;
+        *n >= hold::STOP_AFTER_REPEATS && self.stopped.insert(key.clone())
+    }
+}
+
+impl Gate {
+    /// A request arrives. `new_id` is the id of the card to create when none is waiting.
+    pub fn enter(&self, agent: AgentId, signature: &str, new_id: PermissionId) -> Entered {
+        let key = (agent, signature.to_string());
+        let now = now_ms();
+        let mut g = self.inner.lock();
+        if let Some(reason) = g.fresh_memo(&key, now) {
+            let stop = g.repeat(&key);
+            return Entered { entry: Entry::Memo(reason), stop };
+        }
+        let (tx, rx) = oneshot::channel();
+        if g.pending.contains_key(&key) {
+            let stop = g.repeat(&key);
+            let p = g.pending.get_mut(&key).expect("checked");
+            let waiter = p.next_waiter;
+            p.next_waiter += 1;
+            p.waiters.push((waiter, tx));
+            return Entered { entry: Entry::Join { id: p.id, waiter, rx }, stop };
+        }
+        g.pending.insert(key.clone(), Pending { id: new_id, waiters: vec![(0, tx)], next_waiter: 1 });
+        g.by_id.insert(new_id, key);
+        Entered { entry: Entry::Create { waiter: 0, rx }, stop: false }
+    }
+
+    /// Before a card is pushed into a message: denied (counted as a repeat) or already pending, else fresh.
+    pub fn peek(&self, agent: AgentId, signature: &str) -> (PermissionPeek, bool) {
+        let key = (agent, signature.to_string());
+        let mut g = self.inner.lock();
+        if let Some(reason) = g.fresh_memo(&key, now_ms()) {
+            let stop = g.repeat(&key);
+            return (PermissionPeek::Denied(reason), stop);
+        }
+        match g.pending.get(&key) {
+            Some(p) => (PermissionPeek::Pending(p.id), false),
+            None => (PermissionPeek::Fresh, false),
+        }
+    }
+
+    /// A card was answered. Every waiter gets the resolution. `memo`: an owner's denial is remembered (the owner,
+    /// not the system, said it). Returns whether the gate knew the card.
+    pub fn resolve(&self, id: PermissionId, resolution: &PermissionResolution, memo: bool) -> bool {
+        let mut g = self.inner.lock();
+        let Some(key) = g.by_id.remove(&id) else { return false };
+        let waiters = g.pending.remove(&key).map(|p| p.waiters).unwrap_or_default();
+        g.repeats.remove(&key);
+        g.stopped.remove(&key);
+        match resolution {
+            PermissionResolution::Allowed { .. } => {
+                g.denied.remove(&key);
+            }
+            PermissionResolution::Denied { reason } if memo && hold::is_owner_denial(reason.as_deref()) => {
+                g.denied.insert(key, DenyMemo { reason: reason.clone(), at_ms: now_ms() });
+            }
+            _ => {}
+        }
+        drop(g);
+        for (_, tx) in waiters {
+            let _ = tx.send(resolution.clone());
+        }
+        true
+    }
+
+    /// Forget a card without an answer (cancelled, expired, restart): never a memo.
+    pub fn expire(&self, id: PermissionId) {
+        let mut g = self.inner.lock();
+        if let Some(key) = g.by_id.remove(&id) {
+            g.pending.remove(&key);
+            g.repeats.remove(&key);
+            g.stopped.remove(&key);
+        }
+    }
+
+    /// One waiter stopped waiting. True when it was the last: the caller denies the card as cancelled.
+    pub fn leave(&self, id: PermissionId, waiter: u64) -> bool {
+        let mut g = self.inner.lock();
+        let Some(key) = g.by_id.get(&id).cloned() else { return false };
+        let empty = match g.pending.get_mut(&key) {
+            Some(p) => {
+                p.waiters.retain(|(w, _)| *w != waiter);
+                p.waiters.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            g.pending.remove(&key);
+            g.by_id.remove(&id);
+            g.repeats.remove(&key);
+            g.stopped.remove(&key);
+        }
+        empty
+    }
+
+    /// The owner spoke to the agent, brought it online, or it is gone: its denials are forgotten.
+    pub fn clear_agent(&self, agent: AgentId) {
+        let mut g = self.inner.lock();
+        g.denied.retain(|k, _| k.0 != agent);
+        g.repeats.retain(|k, _| k.0 != agent);
+        g.stopped.retain(|k| k.0 != agent);
+    }
+
+    /// Shutdown: drop every sender, waiters read "the daemon is shutting down".
+    pub fn clear_all(&self) { *self.inner.lock() = Inner::default(); }
+
+    #[cfg(test)]
+    pub fn counts(&self) -> (usize, usize) {
+        let g = self.inner.lock();
+        (g.pending.len(), g.denied.len())
+    }
+}
+
+/// Armed while a request waits: if the future is dropped (the turn was cancelled, the MCP call aborted) the waiter
+/// leaves, and the last one out denies the card as `cancelled:`.
+struct WaiterGuard {
+    core: Arc<Core>,
+    id: PermissionId,
+    waiter: u64,
+    armed: bool,
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        if self.armed && self.core.gate.leave(self.id, self.waiter) {
+            self.core.expire_permission(self.id, "cancelled: the agent's turn ended before an answer");
+        }
+    }
+}
+
+impl Core {
+    /// Persist + announce a permission request and wait for the human, with dedupe, deny memo and the retry stop.
+    pub async fn request_permission(self: &Arc<Self>, req: PermissionRequest) -> PermissionResolution { self.request_permission_ex(req).await.0 }
+
+    /// [`Core::request_permission`], also saying whether the answer came from the deny memo (instantly, no card):
+    /// the Claude Code route words that one with `hold::denied_message`.
+    pub async fn request_permission_ex(self: &Arc<Self>, req: PermissionRequest) -> (PermissionResolution, bool) {
+        let Entered { entry, stop } = self.gate.enter(req.agent, &req.signature, req.id);
+        if stop {
+            self.stop_turn(req.agent);
+        }
+        let (id, waiter, rx) = match entry {
+            Entry::Memo(reason) => return (PermissionResolution::Denied { reason }, true),
+            Entry::Join { id, waiter, rx } => (id, waiter, rx),
+            Entry::Create { waiter, rx } => {
+                if let Err(e) = self.store.upsert_permission(&req) {
+                    tracing::warn!("persist permission request: {e}");
+                }
+                self.publish(Event::PermissionRequested(req.clone()));
+                (req.id, waiter, rx)
+            }
+        };
+        let mut guard = WaiterGuard { core: self.clone(), id, waiter, armed: true };
+        let res = rx.await.unwrap_or(PermissionResolution::Denied { reason: Some("the daemon is shutting down".into()) });
+        guard.armed = false;
+        (res, false)
+    }
+
+    /// Resolve a permission (a person's answer). Records approvals for the scope; an owner's denial is remembered.
+    pub fn resolve_permission(&self, id: PermissionId, resolution: PermissionResolution) -> RpcResult<PermissionRequest> {
+        self.resolve_permission_as(id, resolution, true)
+    }
+
+    /// Resolve without a person: the work was cancelled, cleared or removed. Never remembered as a denial.
+    pub(crate) fn resolve_permission_quiet(&self, id: PermissionId, resolution: PermissionResolution) -> RpcResult<PermissionRequest> {
+        self.resolve_permission_as(id, resolution, false)
+    }
+
+    fn resolve_permission_as(&self, id: PermissionId, resolution: PermissionResolution, memo: bool) -> RpcResult<PermissionRequest> {
+        let p = self.store.get_permission(id)?.ok_or_else(|| RpcError::not_found(format!("permission {id}")))?;
+        if p.resolution != PermissionResolution::Pending {
+            return Err(RpcError::new(ErrorCode::Conflict, "permission request is already resolved"));
+        }
+        if let PermissionResolution::Allowed { scope } = &resolution {
+            self.record_approval(*scope, p.agent, p.category, &p.signature);
+        }
+        let updated = self.store.resolve_permission(id, resolution.clone())?;
+        self.publish(Event::PermissionResolved(updated.clone()));
+        self.gate.resolve(id, &resolution, memo);
+        Ok(updated)
+    }
+
+    /// Mark a pending request as denied without a human (cancel / expiry). Never remembered.
+    pub(crate) fn expire_permission(&self, id: PermissionId, reason: &str) {
+        self.gate.expire(id);
+        match self.store.get_permission(id) {
+            Ok(Some(p)) if p.resolution == PermissionResolution::Pending => {
+                match self.store.resolve_permission(id, PermissionResolution::Denied { reason: Some(reason.to_string()) }) {
+                    Ok(updated) => self.publish(Event::PermissionResolved(updated)),
+                    Err(e) => tracing::warn!("expire permission {id:?}: {e}"),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `AgentEnv::peek_permission`: denied (remembered) or already pending, without raising a card.
+    pub(crate) fn peek_permission(&self, agent: AgentId, signature: &str) -> PermissionPeek {
+        let (peek, stop) = self.gate.peek(agent, signature);
+        if stop {
+            self.stop_turn(agent);
+        }
+        peek
+    }
+
+    /// The agent kept asking for the same held or denied thing: say so in its room and end its turn.
+    pub(crate) fn stop_turn(&self, agent: AgentId) {
+        if let Ok(info) = self.agent_info(agent) {
+            self.publish(Event::MessageCreated(crate::agents::text_message(info.category, info.room, Author::System, hold::WAITING_NOTICE)));
+        }
+        if let Some(rt) = self.agent_rt(agent) {
+            rt.handle.cancel();
+        }
+    }
+
+    /// Forget what the owner denied for `agent` (the owner spoke to it, brought it online, or it was removed).
+    pub(crate) fn clear_denials(&self, agent: AgentId) { self.gate.clear_agent(agent); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gate_enter(g: &Gate, a: AgentId, sig: &str) -> (Entered, PermissionId) {
+        let id = PermissionId::new();
+        (g.enter(a, sig, id), id)
+    }
+
+    #[test]
+    fn identical_requests_share_one_card() {
+        let g = Gate::default();
+        let a = AgentId::new();
+        let (first, id) = gate_enter(&g, a, "cargo publish");
+        assert!(matches!(first.entry, Entry::Create { .. }) && !first.stop);
+        let (second, _) = gate_enter(&g, a, "cargo publish");
+        assert!(matches!(&second.entry, Entry::Join { id: j, .. } if *j == id));
+        let (other_agent, _) = gate_enter(&g, AgentId::new(), "cargo publish");
+        assert!(matches!(other_agent.entry, Entry::Create { .. }), "another agent has its own card");
+        let (other_sig, _) = gate_enter(&g, a, "cargo yank");
+        assert!(matches!(other_sig.entry, Entry::Create { .. }));
+        assert_eq!(g.counts().0, 3);
+    }
+
+    #[test]
+    fn an_owner_denial_is_remembered_and_answered_at_once() {
+        let g = Gate::default();
+        let a = AgentId::new();
+        let (first, id) = gate_enter(&g, a, "x");
+        let Entry::Create { mut rx, .. } = first.entry else { panic!() };
+        let (second, _) = gate_enter(&g, a, "x");
+        let Entry::Join { rx: mut rx2, .. } = second.entry else { panic!() };
+        assert!(g.resolve(id, &PermissionResolution::Denied { reason: Some("no".into()) }, true));
+        assert!(matches!(rx.try_recv(), Ok(PermissionResolution::Denied { .. })));
+        assert!(matches!(rx2.try_recv(), Ok(PermissionResolution::Denied { .. })), "every waiter is answered");
+        let (third, _) = gate_enter(&g, a, "x");
+        assert!(matches!(third.entry, Entry::Memo(Some(ref r)) if r == "no"), "no card the second time");
+        assert_eq!(g.counts(), (0, 1));
+        assert!(matches!(g.peek(a, "x").0, PermissionPeek::Denied(Some(_))));
+        g.clear_agent(a);
+        let (again, _) = gate_enter(&g, a, "x");
+        assert!(matches!(again.entry, Entry::Create { .. }), "the memo is cleared when the owner speaks");
+    }
+
+    #[test]
+    fn cancelled_and_expired_denials_are_never_remembered() {
+        let g = Gate::default();
+        let a = AgentId::new();
+        for reason in ["cancelled: the agent's turn ended before an answer", "expired: the daemon restarted"] {
+            let (e, id) = gate_enter(&g, a, "y");
+            assert!(matches!(e.entry, Entry::Create { .. }));
+            g.resolve(id, &PermissionResolution::Denied { reason: Some(reason.into()) }, true);
+            assert_eq!(g.counts().1, 0, "{reason}");
+        }
+        // a system denial (cleared conversation) is not the owner's either
+        let (_, id) = gate_enter(&g, a, "y");
+        g.resolve(id, &PermissionResolution::Denied { reason: Some("the conversation was cleared".into()) }, false);
+        assert_eq!(g.counts().1, 0);
+    }
+
+    #[test]
+    fn allowing_clears_the_memo_and_the_counter() {
+        let g = Gate::default();
+        let a = AgentId::new();
+        let (_, id) = gate_enter(&g, a, "z");
+        g.resolve(id, &PermissionResolution::Denied { reason: None }, true);
+        assert!(matches!(gate_enter(&g, a, "z").0.entry, Entry::Memo(None)));
+        g.clear_agent(a);
+        let (_, id2) = gate_enter(&g, a, "z");
+        g.resolve(id2, &PermissionResolution::Allowed { scope: PermissionScope::Once }, true);
+        assert_eq!(g.counts(), (0, 0));
+    }
+
+    #[test]
+    fn the_third_repeat_stops_the_turn_once() {
+        let g = Gate::default();
+        let a = AgentId::new();
+        let (_, id) = gate_enter(&g, a, "w");
+        g.resolve(id, &PermissionResolution::Denied { reason: None }, true);
+        let stops: Vec<bool> = (0..5).map(|_| gate_enter(&g, a, "w").0.stop).collect();
+        assert_eq!(stops, [false, false, true, false, false], "stop at STOP_AFTER_REPEATS, once");
+        // peek counts denied repeats too
+        let b = AgentId::new();
+        let (_, idb) = gate_enter(&g, b, "w");
+        g.resolve(idb, &PermissionResolution::Denied { reason: None }, true);
+        let peeks: Vec<bool> = (0..4).map(|_| g.peek(b, "w").1).collect();
+        assert_eq!(peeks, [false, false, true, false]);
+    }
+
+    #[test]
+    fn joiners_while_pending_also_count() {
+        let g = Gate::default();
+        let a = AgentId::new();
+        let _first = gate_enter(&g, a, "p");
+        let stops: Vec<bool> = (0..4).map(|_| gate_enter(&g, a, "p").0.stop).collect();
+        assert_eq!(stops, [false, false, true, false]);
+    }
+
+    #[test]
+    fn the_last_waiter_leaving_cancels_the_card() {
+        let g = Gate::default();
+        let a = AgentId::new();
+        let (first, id) = gate_enter(&g, a, "q");
+        let Entry::Create { waiter: w0, .. } = first.entry else { panic!() };
+        let (second, _) = gate_enter(&g, a, "q");
+        let Entry::Join { waiter: w1, .. } = second.entry else { panic!() };
+        assert!(!g.leave(id, w0), "a joiner still waits: the card stays");
+        assert_eq!(g.counts().0, 1);
+        assert!(g.leave(id, w1), "the last one out cancels it");
+        assert_eq!(g.counts(), (0, 0));
+        assert!(matches!(gate_enter(&g, a, "q").0.entry, Entry::Create { .. }));
+    }
+
+    #[test]
+    fn the_memo_expires_after_its_ttl() {
+        let g = Gate::default();
+        let a = AgentId::new();
+        let (_, id) = gate_enter(&g, a, "t");
+        g.resolve(id, &PermissionResolution::Denied { reason: None }, true);
+        g.inner.lock().denied.get_mut(&(a, "t".to_string())).unwrap().at_ms = now_ms() - hold::DENY_MEMO_TTL_MS - 1;
+        assert!(matches!(gate_enter(&g, a, "t").0.entry, Entry::Create { .. }));
+    }
+}

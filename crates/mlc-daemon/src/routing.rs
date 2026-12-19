@@ -185,6 +185,15 @@ impl Core {
         message.parts.extend(attachments);
         self.publish(Event::MessageCreated(message.clone()));
         let (mentions, route) = self.route_message(&message);
+        // The owner speaks to these agents: what they were told no to is forgotten (skills spec §7.2).
+        for o in &mentions {
+            if let MentionOutcome::Routed { agent, .. } = o {
+                self.clear_denials(*agent);
+            }
+        }
+        if let RouteOutcome::DefaultAgent { agent, .. } | RouteOutcome::Chordinator { agent } = &route {
+            self.clear_denials(*agent);
+        }
         if notices {
             let mut lines: Vec<String> = mentions
                 .iter()
@@ -416,6 +425,8 @@ impl Core {
         if crate::quiesce::is_quiesced(self) {
             return false;
         }
+        // `/skill:command args` of a loaded skill becomes the instruction to run it (skills spec §9.2).
+        let text = &crate::skills::expand_invocation(self, info, msg, text);
         let mentioned_by = MentionedBy { author: msg.author, message: msg.id, room: msg.room, mentioned, role, memory };
         let attachments = msg
             .parts

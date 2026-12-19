@@ -1,0 +1,304 @@
+//! `skill_install`: get a source onto the agent's shelf, scanned and pinned, running nothing (spec section 3.2).
+//!
+//! * a git URL (or `owner/repo`) is cloned by the DAEMON (never `bash` of the agent) through `mlc_policy::exec`:
+//!   sandboxed, the staging directory the only writable root, network for that one process, hardened flags from
+//!   `mlc_policy::git_clone::plan_git_clone`, 90 s, and a watchdog that kills the process group when the staging
+//!   directory grows past 50 MiB,
+//! * a folder of the agent's working copy is read in place (it must really lie inside the working copy),
+//! * either way every skill found is COPIED into staging with the copy limits, scanned there, pinned, and only the
+//!   copy goes to the shelf. The staging directory is deleted at the end, also on error.
+
+use super::{State, move_to, publish_shelf, with_state};
+use crate::core::{Core, RpcResult, blocking};
+use mlc_policy::git_clone::{CloneRequest, plan_git_clone};
+use mlc_protocol::skills::*;
+use mlc_protocol::*;
+use mlc_skills::{PrepareOptions, ShellAnalyzer, shelf};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+/// The daemon's shell analysis for the scanner: the command policy's parser and lists (`mlc_policy::scan_shell`).
+pub(crate) struct PolicyAnalyzer;
+
+impl ShellAnalyzer for PolicyAnalyzer {
+    fn analyze(&self, script: &str) -> Vec<SkillFinding> { mlc_policy::scan_shell(script) }
+}
+
+pub(crate) struct Outcome {
+    pub installed: Vec<SkillEntry>,
+    /// Skills that could not be installed, one sentence each.
+    pub failures: Vec<String>,
+    /// Other things worth telling (a name mismatch, a command that was left out).
+    pub notes: Vec<String>,
+}
+
+/// Deletes the staging directory when the call ends, however it ends.
+struct Staging(PathBuf);
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if let Err(e) = shelf::remove_tree(&self.0) {
+            tracing::warn!("remove staging {}: {e}", self.0.display());
+        }
+    }
+}
+
+fn staging_id() -> String {
+    static N: AtomicU64 = AtomicU64::new(0);
+    format!("s{:x}x{:x}", now_ms(), N.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Install from `source` for `agent`. `by` is `agent` or `owner` (for the history of each record).
+pub(crate) async fn install(core: &Arc<Core>, agent: AgentId, source: &str, subdir: Option<&str>, by: &str) -> RpcResult<Outcome> {
+    let info = core.agent_info(agent)?;
+    let workdir = info.workdir.clone();
+    let exists = |p: &str| clean_rel_path(p).map(|c| !c.is_empty() && workdir.join(c).is_dir()).unwrap_or(false);
+    let src = SkillSource::parse(source, &exists).map_err(RpcError::bad_request)?;
+    if super::read_shelf(core, agent)?.len() >= MAX_SKILLS_PER_AGENT {
+        return Err(RpcError::new(ErrorCode::Conflict, format!("the shelf is full ({MAX_SKILLS_PER_AGENT} skills): remove one first")));
+    }
+    let id = staging_id();
+    let stage_dir = {
+        let (data, id) = (core.cfg.data_dir.clone(), id.clone());
+        blocking(move || shelf::new_staging_dir(&data, agent, &id).map_err(|e| RpcError::internal(format!("create staging: {e}")))).await?
+    };
+    let _staging = Staging(stage_dir.clone());
+
+    // 1. Where the skills are.
+    let mut origin = SkillOrigin::default();
+    let (root, label, repo_name): (PathBuf, String, String) = match &src {
+        SkillSource::Git { url, rev } => {
+            let (repo, commit) = clone(core, &stage_dir, url, rev.as_deref()).await.map_err(RpcError::bad_request)?;
+            origin.url = Some(url.clone());
+            origin.rev = rev.clone();
+            origin.commit = commit;
+            let name = url.trim_end_matches('/').rsplit('/').next().unwrap_or("repo").trim_end_matches(".git").to_string();
+            (repo, url.clone(), name)
+        }
+        SkillSource::Path { path } => {
+            let wd = mlc_agent::fs::real_path(&workdir);
+            let abs = mlc_agent::fs::real_path(&workdir.join(path));
+            if abs != wd && !abs.starts_with(&wd) {
+                return Err(RpcError::bad_request("that folder is outside your working copy"));
+            }
+            if core.is_secret(&abs) || abs.components().any(|c| c.as_os_str() == ".git") {
+                return Err(RpcError::bad_request("that folder is not available as a skill source"));
+            }
+            origin.path = Some(path.clone());
+            let name = abs.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "skill".into());
+            (abs, if path.is_empty() { "your working copy".to_string() } else { path.clone() }, name)
+        }
+    };
+    let (root2, sub2, label2) = (root.clone(), subdir.map(str::to_string), label.clone());
+    let found = blocking(move || mlc_skills::find_skills(&root2, sub2.as_deref(), &label2).map_err(RpcError::bad_request)).await?;
+    if found.is_empty() {
+        return Err(RpcError::bad_request(format!("no SKILL.md found in {label} (looked 3 levels deep)")));
+    }
+
+    // 2. Copy, scan and pin each skill.
+    let out_dir = stage_dir.join("out");
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut prepared = Vec::new();
+    let mut failures = Vec::new();
+    for f in found {
+        let dir_name = f.rel_dir.rsplit('/').next().filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| repo_name.clone());
+        let (src_dir, out, home, now) = (f.dir.clone(), out_dir.clone(), home.clone(), now_ms());
+        let res = blocking(move || {
+            std::fs::create_dir_all(&out).map_err(|e| RpcError::internal(format!("create staging: {e}")))?;
+            let opts = PrepareOptions { analyzer: Some(&PolicyAnalyzer), now_ms: now, home: home.as_deref(), dir_name: Some(&dir_name), ..Default::default() };
+            Ok(mlc_skills::prepare_skill(&src_dir, &out, &opts).map_err(|e| e.to_string()))
+        })
+        .await?;
+        match res {
+            Ok(p) => prepared.push((p, f.rel_dir)),
+            Err(e) => failures.push(format!("{}: {e}", if f.rel_dir.is_empty() { "the root".to_string() } else { f.rel_dir.clone() })),
+        }
+    }
+
+    // 3. Place them on the shelf and write the records.
+    let data_dir = core.cfg.data_dir.clone();
+    let mut notes = Vec::new();
+    let by = by.to_string();
+    let (installed, mut more_failures) = blocking({
+        let (core, origin) = (core.clone(), origin.clone());
+        move || {
+            with_state(&core, agent, |shelf_recs, _| {
+                let mut installed = Vec::new();
+                let mut failed = Vec::new();
+                for (p, rel_dir) in prepared {
+                    let name = p.name.clone();
+                    if let Some(old) = shelf_recs.iter().find(|r| r.entry.name == name) {
+                        let same = !p.scan.hash.is_empty() && old.scan.hash == p.scan.hash;
+                        if same || matches!(old.entry.state, SkillState::Loaded | SkillState::Held | SkillState::Proposed) {
+                            if same {
+                                installed.push(old.entry.clone());
+                            } else {
+                                failed.push(format!("skill `{name}` is {} on this shelf and cannot be replaced{}", old.entry.state.label(), if old.entry.state == SkillState::Loaded { ". A loaded skill is permanent: make a new agent to use another version" } else { "" }));
+                            }
+                            if let Some(d) = &p.dir {
+                                let _ = shelf::remove_tree(d);
+                            }
+                            continue;
+                        }
+                    } else if shelf_recs.len() >= MAX_SKILLS_PER_AGENT {
+                        failed.push(format!("skill `{name}`: the shelf is full ({MAX_SKILLS_PER_AGENT} skills)"));
+                        if let Some(d) = &p.dir {
+                            let _ = shelf::remove_tree(d);
+                        }
+                        continue;
+                    }
+                    let to = shelf::skill_dir(&data_dir, agent, &name).map_err(RpcError::bad_request)?;
+                    match &p.dir {
+                        Some(staged) => shelf::install_dir(staged, &to).map_err(|e| RpcError::internal(format!("place skill `{name}`: {e}")))?,
+                        None => shelf::remove_tree(&to).map_err(|e| RpcError::internal(format!("clear skill `{name}`: {e}")))?,
+                    }
+                    let blocked = p.blocked();
+                    let reason = p.block_reason();
+                    let mut rec_origin = origin.clone();
+                    rec_origin.subdir = rel_dir;
+                    let mut rec = SkillRecord {
+                        entry: SkillEntry {
+                            name: name.clone(),
+                            description: p.meta.description.clone(),
+                            state: SkillState::Installed,
+                            risk: p.scan.risk,
+                            findings: p.scan.total_findings,
+                            hash: mlc_skills::short_pin(&p.scan.hash),
+                            origin: rec_origin,
+                            commands: p.commands.clone(),
+                            requested: p.requested.grants.clone(),
+                            granted: SkillGrants::default(),
+                            installed_ms: now_ms(),
+                            loaded_ms: None,
+                            decision: None,
+                            tampered: false,
+                            reason: reason.clone(),
+                        },
+                        scan: p.scan.clone(),
+                        plan: None,
+                        overrides: Vec::new(),
+                        history: Vec::new(),
+                    };
+                    let (to_state, note) = if blocked { (SkillState::Blocked, reason.unwrap_or_default()) } else { (SkillState::Scanned, "scanned".to_string()) };
+                    move_to(&mut rec, to_state, &by, note)?;
+                    shelf_recs.retain(|r| r.entry.name != name);
+                    installed.push(rec.entry.clone());
+                    for n in &p.notes {
+                        failed.push(format!("note for `{name}`: {n}"));
+                    }
+                    shelf_recs.push(rec);
+                }
+                Ok((installed, failed))
+            })
+        }
+    })
+    .await?;
+    // `note for` lines are not failures.
+    let (kept, real): (Vec<String>, Vec<String>) = more_failures.drain(..).partition(|s| s.starts_with("note for "));
+    notes.extend(kept);
+    failures.extend(real);
+    if !installed.is_empty() {
+        publish_shelf(core, agent);
+    }
+    Ok(Outcome { installed, failures, notes })
+}
+
+// ───────────────────────────── cloning ─────────────────────────────
+
+/// Clone `url` into `<staging>/repo` through the sandbox. Returns the checkout and its commit.
+async fn clone(core: &Arc<Core>, stage: &Path, url: &str, rev: Option<&str>) -> Result<(PathBuf, Option<String>), String> {
+    let skills_root = core.cfg.skills_dir();
+    let plan = plan_git_clone(&CloneRequest { url, rev, staging: stage, allowed_root: &skills_root, git: None })?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut commit = None;
+    let cap = mlc_skills::git::CLONE_MAX_BYTES;
+    for step in &plan.steps {
+        let mut req = step.exec_request(stage);
+        req.sandboxed = core.cfg.sandbox;
+        req.state_dir = Some(core.cfg.sandbox_state_dir());
+        req.secret_paths = vec![core.cfg.auth_dir(), core.cfg.db_path()];
+        req.deny_unix_sockets = vec![core.cfg.socket.clone()];
+        let out = {
+            let watch = overgrown(stage.to_path_buf(), cap);
+            tokio::select! {
+                r = run_step(&core.skills, req) => r,
+                _ = watch => Err(format!("{url} is larger than {} MiB: not cloned", cap / (1024 * 1024))),
+            }
+        }
+        .map_err(|e| if e.contains("larger than") { e } else { mlc_skills::clone_error(url, &e, home.as_deref()) })?;
+        if out.timed_out {
+            return Err(format!("could not clone {url}: no answer after {} s", mlc_skills::git::CLONE_TIMEOUT_SECS));
+        }
+        if out.exit_code != 0 {
+            return Err(mlc_skills::clone_error(url, &out.stderr, home.as_deref()));
+        }
+        commit = mlc_skills::git::parse_commit(&out.stdout).or(commit);
+    }
+    Ok((plan.dest, commit))
+}
+
+async fn run_step(state: &State, req: mlc_policy::ExecRequest) -> Result<mlc_policy::ExecOutput, String> {
+    let runner = state.runner.read().clone();
+    match runner {
+        Some(r) => r(req).await,
+        None => mlc_policy::exec(req).await.map_err(|e| e.to_string()),
+    }
+}
+
+/// Resolves when `dir` holds more than `cap` bytes (never otherwise).
+async fn overgrown(dir: PathBuf, cap: u64) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let d = dir.clone();
+        if tokio::task::spawn_blocking(move || tree_bytes(&d, cap)).await.unwrap_or(0) > cap {
+            return;
+        }
+    }
+}
+
+/// Bytes under `dir` (no symlink followed), counting stops past `cap`.
+pub(crate) fn tree_bytes(dir: &Path, cap: u64) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let Ok(md) = e.metadata() else { continue };
+            if md.is_dir() {
+                stack.push(e.path());
+            } else {
+                total += md.len();
+                if total > cap {
+                    return total;
+                }
+            }
+        }
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_bytes_counts_and_stops() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("a/b")).unwrap();
+        std::fs::write(t.path().join("a/b/f"), vec![0u8; 1000]).unwrap();
+        std::fs::write(t.path().join("g"), vec![0u8; 500]).unwrap();
+        assert_eq!(tree_bytes(t.path(), u64::MAX), 1500);
+        assert!(tree_bytes(t.path(), 600) > 600, "stops once past the cap");
+        std::os::unix::fs::symlink("/etc", t.path().join("l")).unwrap();
+        assert_eq!(tree_bytes(t.path(), u64::MAX), 1500, "a symlink is not followed");
+    }
+
+    #[test]
+    fn staging_ids_are_valid_and_unique() {
+        let a = staging_id();
+        assert!(a.bytes().all(|b| b.is_ascii_alphanumeric()) && a.len() <= 40, "{a}");
+        assert_ne!(a, staging_id());
+    }
+}

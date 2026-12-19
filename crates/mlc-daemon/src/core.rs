@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{broadcast, watch};
 
 pub(crate) type RpcResult<T> = Result<T, RpcError>;
 
@@ -60,7 +60,10 @@ pub(crate) struct Core {
     live: Mutex<HashMap<MessageId, LiveMsg>>,
     pub cats: RwLock<HashMap<CategoryId, Arc<CatRt>>>,
     pub agents: RwLock<HashMap<AgentId, Arc<AgentRt>>>,
-    pub pending: Mutex<HashMap<PermissionId, oneshot::Sender<PermissionResolution>>>,
+    /// The permission gate: dedupe, deny memo, retry stop (`crate::gate`).
+    pub gate: crate::gate::Gate,
+    /// Skills, plans and cards (`crate::skills`, `crate::plans`).
+    pub skills: crate::skills::State,
     /// Set while shutting down: agent state changes are no longer persisted,
     /// so agents come back on the next start.
     pub shutting_down: AtomicBool,
@@ -108,6 +111,8 @@ impl Core {
         }
         let mut dirs = mlc_policy::secret_dirs();
         dirs.push(self.cfg.auth_dir());
+        // The skill shelves: an agent reaches a skill only through skill_list, skill_load and skill_run.
+        dirs.push(self.cfg.skills_dir());
         if dirs.iter().any(|d| real.starts_with(real_path(d))) {
             return true;
         }
@@ -129,7 +134,8 @@ impl Core {
             live: Mutex::new(HashMap::new()),
             cats: RwLock::new(HashMap::new()),
             agents: RwLock::new(HashMap::new()),
-            pending: Mutex::new(HashMap::new()),
+            gate: Default::default(),
+            skills: Default::default(),
             shutting_down: AtomicBool::new(false),
             shutdown_tx,
             forwards: Mutex::new(HashMap::new()),
@@ -408,38 +414,6 @@ impl Core {
 
     // ──────────────────────────── permissions ────────────────────────────
 
-    /// Persist + announce a permission request and wait for the human.
-    /// Dropping the future marks the request denied ("cancelled").
-    pub async fn request_permission(self: &Arc<Self>, req: PermissionRequest) -> PermissionResolution {
-        if let Err(e) = self.store.upsert_permission(&req) {
-            tracing::warn!("persist permission request: {e}");
-        }
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().insert(req.id, tx);
-        self.publish(Event::PermissionRequested(req.clone()));
-        let mut guard = PendingGuard { core: self.clone(), id: req.id, armed: true };
-        let res = rx.await.unwrap_or(PermissionResolution::Denied { reason: Some("the daemon is shutting down".into()) });
-        guard.armed = false;
-        res
-    }
-
-    /// Resolve a permission (human answer). Records approvals for the scope.
-    pub fn resolve_permission(&self, id: PermissionId, resolution: PermissionResolution) -> RpcResult<PermissionRequest> {
-        let p = self.store.get_permission(id)?.ok_or_else(|| RpcError::not_found(format!("permission {id}")))?;
-        if p.resolution != PermissionResolution::Pending {
-            return Err(RpcError::new(ErrorCode::Conflict, "permission request is already resolved"));
-        }
-        if let PermissionResolution::Allowed { scope } = &resolution {
-            self.record_approval(*scope, p.agent, p.category, &p.signature);
-        }
-        let updated = self.store.resolve_permission(id, resolution.clone())?;
-        self.publish(Event::PermissionResolved(updated.clone()));
-        if let Some(tx) = self.pending.lock().remove(&id) {
-            let _ = tx.send(resolution);
-        }
-        Ok(updated)
-    }
-
     /// Deny the pending permission requests of `agents` in `category` without
     /// a human (`reason` shows on the card): their work was cancelled, cleared
     /// or removed. A turn waiting on one gets the denial at once. Returns how
@@ -457,7 +431,7 @@ impl Core {
         };
         let mut denied = 0;
         for p in pending.into_iter().filter(|p| agents.contains(&p.agent)) {
-            match self.resolve_permission(p.id, PermissionResolution::Denied { reason: Some(reason.to_string()) }) {
+            match self.resolve_permission_quiet(p.id, PermissionResolution::Denied { reason: Some(reason.to_string()) }) {
                 Ok(_) => denied += 1,
                 // Answered (or expired) meanwhile.
                 Err(e) => tracing::debug!("deny permission {:?}: {}", p.id, e.message),
@@ -472,7 +446,7 @@ impl Core {
         let mut denied = 0;
         for id in ids {
             let pending = matches!(self.store.get_permission(*id), Ok(Some(p)) if p.resolution == PermissionResolution::Pending);
-            if pending && self.resolve_permission(*id, PermissionResolution::Denied { reason: Some(reason.to_string()) }).is_ok() {
+            if pending && self.resolve_permission_quiet(*id, PermissionResolution::Denied { reason: Some(reason.to_string()) }).is_ok() {
                 denied += 1;
             }
         }
@@ -499,20 +473,6 @@ impl Core {
         }
     }
 
-    /// Mark a pending request as denied without a human (cancel / expiry).
-    fn expire_permission(&self, id: PermissionId, reason: &str) {
-        self.pending.lock().remove(&id);
-        match self.store.get_permission(id) {
-            Ok(Some(p)) if p.resolution == PermissionResolution::Pending => {
-                match self.store.resolve_permission(id, PermissionResolution::Denied { reason: Some(reason.to_string()) }) {
-                    Ok(updated) => self.publish(Event::PermissionResolved(updated)),
-                    Err(e) => tracing::warn!("expire permission {id:?}: {e}"),
-                }
-            }
-            _ => {}
-        }
-    }
-
     // ───────────────────────────── forwarding ─────────────────────────────
 
     /// Rate limit agent → agent message forwards (avoids ping-pong loops).
@@ -528,20 +488,6 @@ impl Core {
         }
         q.push_back(now);
         true
-    }
-}
-
-struct PendingGuard {
-    core: Arc<Core>,
-    id: PermissionId,
-    armed: bool,
-}
-
-impl Drop for PendingGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            self.core.expire_permission(self.id, "cancelled: the agent's turn ended before an answer");
-        }
     }
 }
 

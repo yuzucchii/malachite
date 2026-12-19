@@ -324,6 +324,7 @@ impl Core {
         };
         let state = self.effective_state(&info);
         if state.lifecycle().is_online() {
+            self.clear_denials(info.id);
             if let Some(m) = &message {
                 self.deliver_existing(&info, m);
             }
@@ -357,6 +358,9 @@ impl Core {
         }
         self.activity.touch(&self.store, info.id);
         let info = self.agent_info(info.id)?;
+        // A person bringing it online clears what it was told no to, and hands it the answers it was owed (skills spec §7, §8.4).
+        self.clear_denials(info.id);
+        crate::plans::deliver_pending(self, info.id);
         if let Some(m) = &message {
             self.deliver_existing(&info, m);
         }

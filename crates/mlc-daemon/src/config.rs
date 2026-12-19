@@ -107,6 +107,8 @@ impl DaemonConfig {
 
     pub fn db_path(&self) -> PathBuf { self.data_dir.join("malachite.db") }
     pub fn auth_dir(&self) -> PathBuf { self.data_dir.join("auth") }
+    /// The per-agent skill shelves (`<data>/skills/<agent-id>/<name>`), never writable or readable by an agent's tools.
+    pub fn skills_dir(&self) -> PathBuf { self.data_dir.join(mlc_protocol::skills::SHELF_DIR) }
     pub fn policy_path(&self) -> PathBuf { self.data_dir.join("policy.toml") }
     pub fn category_dir(&self, id: mlc_protocol::CategoryId) -> PathBuf {
         self.data_dir.join("categories").join(id.to_string())
