@@ -402,6 +402,8 @@ impl ChatWidget {
                 let msgs = s.messages(r);
                 self.reindex_finished_parts(msgs);
                 let top = s.history(r).filter(|h| h.load == LoadState::Loaded && !msgs.is_empty()).map(|h| (h.has_more, h.loading_older));
+                crate::perf::ROW_REBUILDS.bump();
+                crate::perf::MESSAGES_SCANNED.add(msgs.len() as u64);
                 (model::build_rows(msgs, top), model::extract_trajectory(msgs))
             }
             None => (Vec::new(), Vec::new()),
@@ -1017,6 +1019,7 @@ fn pinned_room_absent(s: &StoreState, pin: Room) -> bool {
 
 impl Render for ChatWidget {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::perf::CHAT_RENDERS.bump();
         // Cheap no-op when nothing changed; covers renders before the first observe.
         self.sync(cx);
         if self.list.is_following_tail() {

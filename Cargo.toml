@@ -158,6 +158,26 @@ opt-level = 2
 [profile.dev.package.mlc-ui-theme]
 opt-level = 2
 
+# The desktop client is the one thing run from a dev build: transcript rebuilds, layout and the store's event
+# batches ran 3-10x slower at opt-level 0 (numbers in docs/perf.md). Only the UI crates are raised; the
+# daemon, the CLI and the other core crates stay unoptimized so their rebuilds stay fast.
+[profile.dev.package.mlc-ui-state]
+opt-level = 2
+[profile.dev.package.mlc-ui-kit]
+opt-level = 2
+[profile.dev.package.mlc-ui-chat]
+opt-level = 2
+[profile.dev.package.mlc-ui-nav]
+opt-level = 2
+[profile.dev.package.mlc-ui-workspace]
+opt-level = 2
+[profile.dev.package.mlc-ui-kdl]
+opt-level = 2
+[profile.dev.package.mlc-ui-system]
+opt-level = 2
+[profile.dev.package.mlc-ui-app]
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

@@ -23,6 +23,7 @@ mod inspector;
 pub mod merge;
 pub mod model;
 mod parts;
+pub mod perf;
 pub mod symbols;
 
 pub use chat::{ChatTab, ChatWidget};

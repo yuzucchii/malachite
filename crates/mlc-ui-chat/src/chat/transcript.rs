@@ -41,6 +41,7 @@ impl ChatWidget {
     }
 
     pub(super) fn render_row(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        crate::perf::ROW_RENDERS.bump();
         let (Some(row), Some(room)) = (self.rows.get(ix).cloned(), self.room) else {
             return div().into_any_element();
         };
