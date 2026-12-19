@@ -244,8 +244,15 @@ impl ChatWidget {
                 let resolving = self.resolving.contains(&request.id);
                 let id = request.id;
                 let weak = entity.clone();
-                parts::permission(
+                // The same thing asked again while the first card is open: one card, this row is a pointer to it.
+                let twin = actionable && is_pending_twin(&request, s.permissions.values());
+                let note = self.permission_note(&request, 0, cx);
+                if twin {
+                    return parts::permission_twin(&request, cx);
+                }
+                parts::permission_with(
                     &request,
+                    &note,
                     resolving,
                     actionable,
                     Rc::new(move |allow, scope, _, cx| {
@@ -271,6 +278,10 @@ impl ChatWidget {
                     .filter(|t| !t.is_empty())
                     .map(|t| (part_id("copy-msg", msg_id, part_ix), SharedString::from(t)));
                 self.render_attachment(attachment, key, copy, cx)
+            }
+            (Part::Decision { decision, title, .. }, _) => {
+                let (decision, title) = (*decision, SharedString::from(title.clone()));
+                self.render_decision_part(decision, title, cx)
             }
             _ => div().into_any_element(),
         }

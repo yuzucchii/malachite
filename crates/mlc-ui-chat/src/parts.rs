@@ -589,10 +589,32 @@ pub fn usage(input: u64, output: u64, cached: u64, cx: &App) -> AnyElement {
     .into_any_element()
 }
 
+/// What the permission card says beyond the request itself (docs/specs/skills.md section 7).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PermissionNote {
+    /// The agent asked the same thing again while this card was open (the daemon joins repeats to one card).
+    pub repeats: usize,
+    /// The agent is paused on this request (its state is `AwaitingPermission` for it): what is held is the turn.
+    pub holding: bool,
+}
+
 /// Permission card. `resolving` = a resolution request is in flight;
 /// `actionable` = false for stale pending requests (buttons hidden).
 pub fn permission(
     request: &PermissionRequest,
+    resolving: bool,
+    actionable: bool,
+    on_resolve: ResolveHandler,
+    cx: &App,
+) -> AnyElement {
+    permission_with(request, &PermissionNote::default(), resolving, actionable, on_resolve, cx)
+}
+
+/// [`permission`] with the held state and the repeat count: "The agent is waiting on this", "Asked 3 times, one
+/// card", and for an owner denial "Remembered: the agent will not ask again until you write to it".
+pub fn permission_with(
+    request: &PermissionRequest,
+    note: &PermissionNote,
     resolving: bool,
     actionable: bool,
     on_resolve: ResolveHandler,
@@ -705,7 +727,14 @@ pub fn permission(
             ),
             PermissionResolution::Pending => (String::new(), LabelColor::Muted),
         };
-        Label::new(text).color(color).small().into_any_element()
+        let remembered = crate::chat::remembered_denial(&request.resolution);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(Label::new(text).color(color).small())
+            .children(remembered.map(|r| Label::faint(r).small()))
+            .into_any_element()
     };
     let (title, icon, accent) = match request.resolution {
         PermissionResolution::Pending if !actionable => ("Permission expired", icons::INFO, c.text_muted),
@@ -753,6 +782,29 @@ pub fn permission(
                                 .child(request.reason.clone()),
                         )
                     })
+                    .when(pending && actionable && (note.holding || note.repeats > 0), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.))
+                                .when(note.holding, |d| {
+                                    d.child(
+                                        Chip::new("Held: the agent waits for your answer")
+                                            .icon(icons::PAUSE)
+                                            .color(c.warning)
+                                            .tooltip("It does nothing else on this request until you decide"),
+                                    )
+                                })
+                                .when(note.repeats > 0, |d| {
+                                    d.child(
+                                        Chip::new(format!("Asked {} more times, one card", note.repeats))
+                                            .tooltip("Identical requests join this card instead of creating new ones"),
+                                    )
+                                }),
+                        )
+                    })
                     .child(subject)
                     .when(!request.signature.is_empty(), |d| {
                         d.child(metadata("scope", icons::LOCK, format!("Rule · {}", request.signature)))
@@ -767,6 +819,33 @@ pub fn permission(
                     .border_t_1()
                     .border_color(c.border)
                     .child(footer),
+            ),
+    )
+    .into_any_element()
+}
+
+/// A one-line row for a pending request that repeats an older pending one: the answer is given on the first card.
+pub fn permission_twin(request: &PermissionRequest, cx: &App) -> AnyElement {
+    let t = cx.theme();
+    let c = &t.colors;
+    content_row(
+        div()
+            .id(SharedString::from(format!("perm-twin-{}", request.id)))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .min_w_0()
+            .px(px(10.))
+            .py(px(6.))
+            .rounded(t.metrics.radius)
+            .border_1()
+            .border_color(c.border)
+            .child(glyph(icons::SHIELD).text_color(c.text_faint))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .child(Label::muted(format!("Same request again: {}. Answer the first card.", model::truncate_chars(&request.signature, 80))).small().truncate()),
             ),
     )
     .into_any_element()

@@ -39,6 +39,7 @@ mod picker;
 mod queue;
 // `/skill:command` completion (package U2, docs/specs/skills.md section 9).
 mod skills;
+pub use skills::{MAX_SKILL_SUGGESTIONS, SkillSuggestion};
 mod suggestions;
 
 use std::cell::Cell;
@@ -109,6 +110,9 @@ pub enum Suggestions {
     /// Saved prompts, next steps and templates for the `/` token at `start..end`
     /// (typed mid-line, or a line-start `/word` that names no command).
     Prompt { start: usize, end: usize, query: String, items: Vec<PromptChoice> },
+    /// `/skill:command` of the room agent's loaded skills for the first token `start..end` (the query is what follows
+    /// the slash). Built-in commands win while they match.
+    SkillCommand { start: usize, end: usize, query: String, items: Vec<SkillSuggestion> },
 }
 
 impl Suggestions {
@@ -118,6 +122,7 @@ impl Suggestions {
             Suggestions::Mention { items, .. } => items.len(),
             Suggestions::Reference { items, .. } => items.len(),
             Suggestions::Prompt { items, .. } => items.len(),
+            Suggestions::SkillCommand { items, .. } => items.len(),
         }
     }
     pub fn is_empty(&self) -> bool { self.len() == 0 }
@@ -599,10 +604,22 @@ impl ChatWidget {
             }
             None => {}
         }
+        if let Some(s) = self.skill_suggestions(text, cursor, cx) {
+            return Some(s);
+        }
         if !c.buffer().selection().is_empty() {
             return None;
         }
         self.token_suggestions(text, cursor, cx)
+    }
+
+    /// `/skill:command` of the room agent's loaded skills for a line-start `/` token that names no built-in command.
+    fn skill_suggestions(&self, text: &str, cursor: usize, cx: &App) -> Option<Suggestions> {
+        let (start, end, query) = skills::slash_token(text, cursor)?;
+        let agent = self.agent(cx)?;
+        let all = self.store.read(cx).skill_commands_for(agent.id);
+        let items = skills::rank(&all, query);
+        (!items.is_empty()).then(|| Suggestions::SkillCommand { start, end, query: query.to_string(), items })
     }
 
     /// Index of the highlighted suggestion.
@@ -660,6 +677,9 @@ impl ChatWidget {
             Suggestions::Reference { start, end, items, .. } if text.get(*start..*end) == Some(items[ix].insert.as_str()) => return false,
             Suggestions::Reference { start, end, items, .. } => return self.insert_completion(*start..*end, &items[ix].insert, cx),
             Suggestions::Prompt { start, end, items, .. } => return self.insert_completion(*start..*end, &items[ix].text, cx),
+            // Typed in full and no arguments to give: enter sends. Otherwise complete (with the space arguments need).
+            Suggestions::SkillCommand { query, items, .. } if skills::typed_in_full(&items[ix].info, query) => return false,
+            Suggestions::SkillCommand { start, end, items, .. } => return self.insert_completion(*start..*end, &skills::completion(&items[ix].info), cx),
         };
         self.composer.update(cx, |c, cx| {
             c.set_text(new_text, cx);
@@ -1534,6 +1554,7 @@ impl ChatWidget {
             Suggestions::Mention { .. } => ("Mention an agent", ic::AGENT),
             Suggestions::Reference { .. } => ("Reference a conversation", ic::HASH),
             Suggestions::Prompt { .. } => ("Prompts", ic::SPARK),
+            Suggestions::SkillCommand { .. } => ("Skill commands", ic::SPARK),
         };
         match &s {
             Suggestions::Slash(items) => {
@@ -1583,6 +1604,22 @@ impl ChatWidget {
                     );
                 }
             }
+            Suggestions::SkillCommand { items, .. } => {
+                for (ix, item) in items.iter().enumerate() {
+                    // Positions are in `skill:command`; the label has the slash in front.
+                    let positions: Vec<usize> = item.positions.iter().map(|p| p + 1).collect();
+                    list = list.child(
+                        line(ix)
+                            .child(glyph(ic::SPARK, ix))
+                            .child(mlc_ui_kit::HighlightedLabel::new(format!("/{}", item.label()), positions))
+                            .when_some(item.info.args_hint.clone().filter(|h| !h.trim().is_empty()), |d, h| d.child(Label::faint(h).mono().small()))
+                            .child(div().flex_1().min_w_0().child(Label::faint(item.info.description.clone()).small().truncate()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.accept_suggestion(Some(ix), cx);
+                            })),
+                    );
+                }
+            }
             Suggestions::Prompt { items, .. } => {
                 for (ix, item) in items.iter().enumerate() {
                     list = list.child(
@@ -1597,8 +1634,18 @@ impl ChatWidget {
                 }
             }
         }
+        let skill_commands = match &s {
+            Suggestions::Slash(_) => self.agent(cx).map_or(0, |a| self.store.read(cx).skill_commands_for(a.id).len()),
+            _ => 0,
+        };
         let detail = match &s {
             Suggestions::Prompt { items, .. } => items.get(selected).map(|p| p.text.clone()),
+            Suggestions::SkillCommand { items, .. } => items.get(selected).map(|s| match s.info.args_hint.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+                Some(h) => format!("{}  ·  {h}", s.info.description),
+                None => s.info.description.clone(),
+            }),
+            // The built-in list does not show skill commands: say how to find them.
+            Suggestions::Slash(_) if skill_commands > 0 => Some(format!("{skill_commands} skill commands: type / and a skill name, like /{}", self.agent(cx).and_then(|a| self.store.read(cx).skill_commands_for(a.id).first().map(|c| format!("{}:{}", c.skill, c.command))).unwrap_or_default())),
             _ => None,
         };
         let head = row()

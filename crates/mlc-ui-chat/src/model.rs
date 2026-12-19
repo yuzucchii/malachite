@@ -47,6 +47,9 @@ pub enum PartRow {
     Usage,
     /// A file: image preview, highlighted text or a download link (`attachment`).
     Attachment,
+    /// A plan, question or skill-grant card. The part is a pointer (`Part::Decision`): the card itself is read
+    /// from the store by id when the row is drawn, so it survives restarts and shows its live state.
+    Decision,
 }
 
 /// Status line after a message.
@@ -166,8 +169,7 @@ pub fn part_row(
         Part::Permission { .. } => PartRow::Permission,
         Part::Usage { .. } => PartRow::Usage,
         Part::Attachment { .. } => PartRow::Attachment,
-        // TODO(U2, docs/specs/skills.md): a `PartRow::Decision` that draws the card from the store.
-        Part::Decision { .. } => return None,
+        Part::Decision { .. } => PartRow::Decision,
     })
 }
 
@@ -188,6 +190,8 @@ fn part_version(messages: &[Message], msg_ix: usize, part_ix: usize, row: &PartR
             Part::Permission { request } => resolution_tag(&request.resolution).hash(h),
             Part::ToolResult { output, .. } => output.len().hash(h),
             Part::Attachment { attachment } => attachment.id.hash(h),
+            // The card's own state lives in the store; the widget re-measures this row when it moves.
+            Part::Decision { decision, class, .. } => (decision, class).hash(h),
             _ => {}
         }
         if let PartRow::ToolCall { running, .. } | PartRow::Reasoning { streaming: running } = row {
