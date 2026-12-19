@@ -30,14 +30,22 @@
 //!   `thinking-binding-controls-2026-08-01`), and a 400 about a thinking block is retried once without any.
 //! * Fast mode is the top-level `speed: "fast"`, on the models that have it; a refused fast request (429, 529)
 //!   is retried at standard speed because fast mode must never be the reason a request fails.
+//! * Input files (docs/specs/capabilities.md §5): images are `image` blocks (JPEG, PNG, GIF, WebP), PDFs and plain
+//!   text `document` blocks, all base64. Files a tool returned go inside that call's `tool_result` (its content
+//!   becomes an array); a text-only result stays a plain string, so text-only requests are unchanged. Anything the
+//!   API does not take (audio, video, a file over the limits) is left out with a short note the model can read.
+//! * The model list's `capabilities` give the facts `image_input`, `pdf_input` and `structured_outputs` (source
+//!   `ProviderApi`, docs/specs/capabilities.md §3).
 
-use crate::catalog::Catalog;
+use crate::catalog;
 use crate::errors;
 use crate::sse::{EventMapper, STREAM_IDLE_TIMEOUT, SseEvent, event_stream};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use mlc_auth::AuthManager;
-use mlc_llm::{Backend, ChatBackend, ChatEvent, ChatRequest, Content, LlmError, LlmResult, Role, StopReason, Usage};
+use mlc_llm::{Backend, ChatBackend, ChatEvent, ChatRequest, Content, LlmError, LlmResult, MediaData, MediaInput, Role, StopReason, Usage};
+use mlc_protocol::capability::{Capability, FactSource, NativeFact, model_facts};
+use mlc_protocol::media::{MAX_INPUT_IMAGE_BYTES, MAX_INPUT_MEDIA_BYTES_PER_REQUEST, MAX_INPUT_MEDIA_PER_REQUEST, MAX_NATIVE_PDF_BYTES};
 use mlc_protocol::providers::{ApiStyle, AuthStyle, DirectApi, ProviderEntry};
 use mlc_protocol::reasoning::{EffortResolved, FastCaps, FastKind};
 use mlc_protocol::{ModelCaps, ModelInfo, ProviderId, ReasoningCaps, Speed};
@@ -434,11 +442,11 @@ struct ModelFacts {
     max_output: Option<u32>,
 }
 
-/// Capabilities as OpenRouter reports them for the same model, corrected where the Anthropic documentation is
-/// more exact.
+/// Capabilities as OpenRouter reports them for the same model (the catalog in use: refreshed, else the snapshot),
+/// corrected where the Anthropic documentation is more exact.
 fn facts_from_catalog(id: &str) -> ModelFacts {
     let modes = modes_from_id(id);
-    let mut caps = Catalog::embedded().get(&openrouter_id(id)).map(|m| m.caps()).unwrap_or_default();
+    let mut caps = catalog::current().get(&openrouter_id(id)).map(|m| m.caps()).unwrap_or_default();
     finish_caps(&mut caps, id, &modes);
     let max_output = caps.max_output;
     ModelFacts { caps, modes, max_output }
@@ -463,22 +471,40 @@ struct ModelPage {
     last_id: Option<String>,
 }
 
-/// `v.<path>.supported`, when the API says.
+/// `v.<path>.supported`, when the API says. A bare `true` / `false` in its place is read too; anything else
+/// (`null`, a missing key, another type) is unknown.
 fn supported(v: &Value, path: &[&str]) -> Option<bool> {
     let mut cur = v;
     for p in path {
         cur = cur.get(*p)?;
     }
-    cur.get("supported").and_then(Value::as_bool)
+    match cur {
+        Value::Bool(b) => Some(*b),
+        _ => cur.get("supported").and_then(Value::as_bool),
+    }
 }
 
 fn positive_u32(v: Option<&Value>) -> Option<u32> { v.and_then(Value::as_u64).filter(|n| *n > 0).map(|n| u32::try_from(n).unwrap_or(u32::MAX)) }
+
+/// Puts `kind` into an input modality list or takes it out, so the list says what the API said. A list that was
+/// empty (unknown) gets `text` with it.
+fn set_input(list: &mut Vec<String>, kind: &str, has: bool) {
+    let listed = list.iter().any(|m| m.eq_ignore_ascii_case(kind));
+    if has && !listed {
+        if list.is_empty() {
+            list.push("text".into());
+        }
+        list.push(kind.into());
+    } else if !has && listed {
+        list.retain(|m| !m.eq_ignore_ascii_case(kind));
+    }
+}
 
 /// The facts of one entry of `GET /models`: the OpenRouter row first, then what the API itself says
 /// (`capabilities`, `max_input_tokens`, `max_tokens`), which wins. Also the context window.
 fn facts_from_api(item: &Value, id: &str) -> (ModelFacts, u32) {
     let mut facts = facts_from_catalog(id);
-    let or_context = Catalog::embedded().get(&openrouter_id(id)).map(|m| m.context).filter(|c| *c > 0);
+    let or_context = catalog::current().get(&openrouter_id(id)).map(|m| m.context).filter(|c| *c > 0);
     let context = positive_u32(item.get("max_input_tokens")).or(or_context).unwrap_or(DEFAULT_CONTEXT);
     if let Some(n) = positive_u32(item.get("max_tokens")) {
         facts.caps.max_output = Some(n);
@@ -487,8 +513,20 @@ fn facts_from_api(item: &Value, id: &str) -> (ModelFacts, u32) {
     let Some(cap) = item.get("capabilities").filter(|c| c.is_object()) else {
         return (facts, context);
     };
+    // What the model reads and whether it keeps to a schema (docs/specs/capabilities.md §3). The modality list says
+    // the same as the facts, so a reader of either never sees two answers.
+    let api = |has: bool| NativeFact::new(has, FactSource::ProviderApi);
     if let Some(v) = supported(cap, &["image_input"]) {
         facts.caps.vision = v;
+        set_input(&mut facts.caps.input_modalities, "image", v);
+        facts.caps.native.set(Capability::ImageIn, api(v));
+    }
+    if let Some(v) = supported(cap, &["pdf_input"]) {
+        set_input(&mut facts.caps.input_modalities, "file", v);
+        facts.caps.native.set(Capability::FileIn, api(v));
+    }
+    if let Some(v) = supported(cap, &["structured_outputs"]) {
+        facts.caps.native.set(Capability::StructuredOutput, api(v));
     }
     if let Some(thinking) = supported(cap, &["thinking"]) {
         let t = |k: &str, fallback: bool| supported(cap, &["thinking", "types", k]).unwrap_or(fallback);
@@ -522,6 +560,7 @@ fn parse_models(provider: &ProviderId, text: &str) -> ModelPage {
     let Some(items) = v.get("data").and_then(Value::as_array) else { return empty };
     let mut seen = HashSet::new();
     let mut models = Vec::new();
+    let rows = catalog::current();
     for item in items.iter().take(MAX_MODELS) {
         let Some(id) = item.get("id").and_then(Value::as_str).map(str::trim) else { continue };
         if id.is_empty() || id.len() > 256 || !id.starts_with("claude") || !seen.insert(id.to_string()) {
@@ -529,7 +568,7 @@ fn parse_models(provider: &ProviderId, text: &str) -> ModelPage {
         }
         let (facts, context_window) = facts_from_api(item, id);
         let mut caps = facts.caps.clone();
-        let or_row = Catalog::embedded().get(&openrouter_id(id));
+        let or_row = rows.get(&openrouter_id(id));
         let price_in = caps.price.as_ref().and_then(|p| p.input);
         caps.intelligence = crate::intelligence::of(or_row.map(|c| c.id.as_str()).unwrap_or(id), price_in, false);
         let display_name = item.get("display_name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).unwrap_or(id).to_string();
@@ -664,7 +703,15 @@ fn apply_layout(layout: &[Slot], blocks: &[Blk]) -> Option<Vec<Blk>> {
 enum Blk {
     Text(String),
     Use { id: String, name: String, input: Value },
-    Result { id: String, output: String, is_error: bool },
+    /// `files`: what the tool returned besides its text (image and document blocks, or notes about files left out),
+    /// sent inside the result. Empty for a text-only result, which then stays a plain string.
+    Result { id: String, output: String, is_error: bool, files: Vec<Blk> },
+    /// `{"type":"image","source":{"type":"base64","media_type","data"}}`.
+    Image { media_type: &'static str, data: MediaData },
+    /// `{"type":"document","source":{"type":"base64","media_type":"application/pdf","data"},"title"}`.
+    Pdf { data: MediaData, title: Option<String> },
+    /// A plain-text document: `{"type":"document","source":{"type":"text","media_type":"text/plain","data"}}`.
+    TextDoc { text: String, title: Option<String> },
     /// Sent as it is (a replayed thinking block).
     Raw(Value),
 }
@@ -693,22 +740,41 @@ fn parse_input(arguments: &str) -> Value {
     }
 }
 
-fn to_messages(turns: &[mlc_llm::Turn]) -> Vec<Msg> {
+/// Turns as messages. A file right after a tool result (only other files in between) is what that tool returned:
+/// it goes inside the result. Any other file is a block of its own where it stands.
+fn to_messages(turns: &[mlc_llm::Turn], takes: Takes) -> Vec<Msg> {
+    let mut files = encode_files(turns, takes);
     let mut msgs: Vec<Msg> = Vec::new();
-    for turn in turns {
+    for (t, turn) in turns.iter().enumerate() {
         let mut blocks = Vec::new();
-        for c in &turn.content {
+        // The result that files coming next belong to.
+        let mut open: Option<usize> = None;
+        for (i, c) in turn.content.iter().enumerate() {
             match (c, turn.role) {
-                (Content::Text { text }, _) if !is_blank(text) => blocks.push(Blk::Text(text.clone())),
+                (Content::Text { text }, _) if !is_blank(text) => {
+                    open = None;
+                    blocks.push(Blk::Text(text.clone()));
+                }
                 (Content::Text { .. }, _) => {}
                 // Reasoning is never kept by the chat loop; this backend remembers its own thinking blocks.
                 (Content::Reasoning { .. }, _) => {}
                 // A call belongs in an assistant turn and a result in a user turn; anything else is dropped.
                 (Content::ToolCall { call_id, name, arguments }, Role::Assistant) => blocks.push(Blk::Use { id: clean_id(call_id), name: name.clone(), input: parse_input(arguments) }),
-                (Content::ToolResult { call_id, output, is_error }, Role::User) => blocks.push(Blk::Result { id: clean_id(call_id), output: output.clone(), is_error: *is_error }),
+                (Content::ToolResult { call_id, output, is_error }, Role::User) => {
+                    blocks.push(Blk::Result { id: clean_id(call_id), output: output.clone(), is_error: *is_error, files: Vec::new() });
+                    // Files of a failed call follow the results as blocks of their own: an error result stays text.
+                    open = (!*is_error).then(|| blocks.len() - 1);
+                }
                 (Content::ToolCall { .. } | Content::ToolResult { .. }, _) => {}
-                // Input media is not encoded for this API yet (docs/specs/capabilities.md §5): left out.
-                (Content::Media(_), _) => {}
+                (Content::Media(m), Role::User) => {
+                    let b = files.remove(&(t, i)).unwrap_or_else(|| left_out(m, "too many files in one request; read it again if you still need it"));
+                    match open.and_then(|j| blocks.get_mut(j)) {
+                        Some(Blk::Result { files, .. }) => files.push(b),
+                        _ => blocks.push(b),
+                    }
+                }
+                // The API takes files from the user only.
+                (Content::Media(_), Role::Assistant) => {}
             }
         }
         if !blocks.is_empty() {
@@ -716,6 +782,138 @@ fn to_messages(turns: &[mlc_llm::Turn]) -> Vec<Msg> {
         }
     }
     merge_adjacent(msgs)
+}
+
+// ───────────────────────────────── input files ─────────────────────────────────
+
+/// What the model reads, as far as its facts say (docs/specs/capabilities.md §2.1). Unknown counts as yes: the agent
+/// chose to send the file, and the API answers for itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Takes {
+    image: bool,
+    pdf: bool,
+}
+
+impl Takes {
+    fn of(caps: &ModelCaps) -> Self {
+        let f = model_facts(&ProviderId::Hosted("anthropic".into()), caps);
+        Self { image: f.has(Capability::ImageIn) != Some(false), pdf: f.has(Capability::FileIn) != Some(false) }
+    }
+}
+
+/// The files of a request by position `(turn, content)`, each as what goes out for it: the newest first, at most
+/// `MAX_INPUT_MEDIA_PER_REQUEST` of them and `MAX_INPUT_MEDIA_BYTES_PER_REQUEST` in all (the newest always goes). A
+/// file that becomes a note costs nothing. A position not in the map is a file over the limits. The chat loop keeps
+/// to them already; here they keep an old file from making every later request fail.
+fn encode_files(turns: &[mlc_llm::Turn], takes: Takes) -> HashMap<(usize, usize), Blk> {
+    let mut out = HashMap::new();
+    let (mut sent, mut bytes) = (0usize, 0usize);
+    for (t, turn) in turns.iter().enumerate().rev().filter(|(_, turn)| turn.role == Role::User) {
+        for (i, c) in turn.content.iter().enumerate().rev() {
+            let Content::Media(m) = c else { continue };
+            let encoded = media_blk(m, takes);
+            if !matches!(encoded, Blk::Text(_)) {
+                if sent >= MAX_INPUT_MEDIA_PER_REQUEST || (sent > 0 && bytes.saturating_add(m.data.len()) > MAX_INPUT_MEDIA_BYTES_PER_REQUEST) {
+                    continue;
+                }
+                sent += 1;
+                bytes = bytes.saturating_add(m.data.len());
+            }
+            out.insert((t, i), encoded);
+        }
+    }
+    out
+}
+
+/// What the first bytes of a file say it is, when that is an image or a PDF.
+fn sniffed(m: &MediaInput) -> Option<&'static str> {
+    let bytes = m.data.as_bytes();
+    mlc_protocol::attachment::sniff_mime(bytes.get(..64).unwrap_or(bytes)).filter(|s| s.starts_with("image/") || *s == "application/pdf")
+}
+
+/// The stated type of a file: lower case, without parameters, `image/jpg` read as `image/jpeg`.
+fn stated_mime(m: &MediaInput) -> String {
+    let stated = m.mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    match stated.as_str() {
+        "image/jpg" | "image/pjpeg" => "image/jpeg".into(),
+        _ => stated,
+    }
+}
+
+/// The image types an `image` block takes.
+fn image_type(mime: &str) -> Option<&'static str> {
+    match mime {
+        "image/jpeg" => Some("image/jpeg"),
+        "image/png" => Some("image/png"),
+        "image/gif" => Some("image/gif"),
+        "image/webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// The file's name as a note shows it (one line, not too long).
+fn file_label(m: &MediaInput) -> String {
+    let name: String = m.name.chars().filter(|c| !c.is_control()).take(120).collect();
+    match name.trim() {
+        "" if m.mime.trim().is_empty() => "a file".into(),
+        "" => format!("a {} file", m.mime.trim()),
+        n => n.to_string(),
+    }
+}
+
+/// A document's `title`: the file name, within the API's 1 to 500 characters.
+fn doc_title(m: &MediaInput) -> Option<String> {
+    let t: String = m.name.chars().filter(|c| !c.is_control()).take(500).collect();
+    (!is_blank(&t)).then(|| t.trim().to_string())
+}
+
+fn megabytes(n: usize) -> String {
+    let mb = format!("{:.2}", n as f64 / 1_000_000.0);
+    format!("{} MB", mb.trim_end_matches('0').trim_end_matches('.'))
+}
+
+/// A note in place of a file the request does not carry, so the model knows it exists and why it cannot see it.
+fn left_out(m: &MediaInput, why: &str) -> Blk { Blk::Text(format!("[{} left out: {why}]", file_label(m))) }
+
+/// One input file as the block the API takes for it, or a note saying why it was left out. The bytes decide for
+/// images and PDFs (the API refuses a PNG sent as a JPEG); the stated type for anything else.
+fn media_blk(m: &MediaInput, takes: Takes) -> Blk {
+    if m.data.is_empty() {
+        return left_out(m, "the file is empty");
+    }
+    let sniffed = sniffed(m);
+    let stated = stated_mime(m);
+    if sniffed.is_none() && image_type(&stated).is_some() {
+        return left_out(m, "its bytes are not a PNG, JPEG, GIF or WebP image");
+    }
+    let mime = sniffed.map(str::to_string).unwrap_or(stated);
+    if let Some(media_type) = image_type(&mime) {
+        if !takes.image {
+            return left_out(m, "this model does not read images");
+        }
+        if m.data.len() > MAX_INPUT_IMAGE_BYTES {
+            return left_out(m, &format!("{} is over the {} an image may have", megabytes(m.data.len()), megabytes(MAX_INPUT_IMAGE_BYTES)));
+        }
+        return Blk::Image { media_type, data: m.data.clone() };
+    }
+    if mime == "application/pdf" {
+        if !takes.pdf {
+            return left_out(m, "this model does not read PDFs");
+        }
+        if m.data.len() > MAX_NATIVE_PDF_BYTES {
+            return left_out(m, &format!("{} is over the {} a PDF may have", megabytes(m.data.len()), megabytes(MAX_NATIVE_PDF_BYTES)));
+        }
+        return Blk::Pdf { data: m.data.clone(), title: doc_title(m) };
+    }
+    if mime.starts_with("text/") {
+        return match std::str::from_utf8(m.data.as_bytes()) {
+            Ok(text) if !is_blank(text) => Blk::TextDoc { text: text.to_string(), title: doc_title(m) },
+            Ok(_) => left_out(m, "the file has no text"),
+            Err(_) => left_out(m, "it is not UTF-8 text"),
+        };
+    }
+    let kind = if mime.is_empty() { "files without a type".to_string() } else { format!("{mime} files") };
+    left_out(m, &format!("the Anthropic API does not take {kind}"))
 }
 
 fn merge_adjacent(msgs: Vec<Msg>) -> Vec<Msg> {
@@ -758,7 +956,7 @@ fn repair_tool_pairs(msgs: Vec<Msg>) -> Vec<Msg> {
             _ => Vec::new(),
         };
         if !missing.is_empty() {
-            let synthetic: Vec<Blk> = missing.into_iter().map(|id| Blk::Result { id, output: "The tool call was interrupted before it returned a result.".into(), is_error: true }).collect();
+            let synthetic: Vec<Blk> = missing.into_iter().map(|id| Blk::Result { id, output: "The tool call was interrupted before it returned a result.".into(), is_error: true, files: Vec::new() }).collect();
             match out.get_mut(i + 1).filter(|n| n.role == Role::User) {
                 Some(next) => next.blocks.extend(synthetic),
                 None => out.insert(i + 1, Msg { role: Role::User, blocks: synthetic }),
@@ -781,13 +979,38 @@ fn blk_json(b: &Blk, cache: bool) -> Value {
     let mut v = match b {
         Blk::Text(t) => json!({"type": "text", "text": t}),
         Blk::Use { id, name, input } => json!({"type": "tool_use", "id": id, "name": name, "input": input}),
-        Blk::Result { id, output, is_error } => {
-            let content = if output.is_empty() { "(no output)" } else { output.as_str() };
+        Blk::Result { id, output, is_error, files } => {
+            let content = if files.is_empty() {
+                json!(if output.is_empty() { "(no output)" } else { output.as_str() })
+            } else {
+                // The text first, then what the tool returned; a blank text block would be refused.
+                let mut items: Vec<Value> = Vec::with_capacity(files.len() + 1);
+                if !is_blank(output) {
+                    items.push(json!({"type": "text", "text": output}));
+                }
+                items.extend(files.iter().map(|f| blk_json(f, false)));
+                Value::Array(items)
+            };
             let mut r = json!({"type": "tool_result", "tool_use_id": id, "content": content});
             if *is_error {
                 r["is_error"] = json!(true);
             }
             r
+        }
+        Blk::Image { media_type, data } => json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data.base64()}}),
+        Blk::Pdf { data, title } => {
+            let mut d = json!({"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": data.base64()}});
+            if let Some(t) = title {
+                d["title"] = json!(t);
+            }
+            d
+        }
+        Blk::TextDoc { text, title } => {
+            let mut d = json!({"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": text}});
+            if let Some(t) = title {
+                d["title"] = json!(t);
+            }
+            d
         }
         // A thinking block cannot carry a cache marker.
         Blk::Raw(v) => return v.clone(),
@@ -913,7 +1136,7 @@ fn tool_loop(msgs: &[Msg]) -> Vec<usize> {
 }
 
 fn build_request(req: &ChatRequest, facts: &ModelFacts, store: &ReplayStore, opts: BuildOpts) -> Built {
-    let mut msgs = repair_tool_pairs(to_messages(&req.turns));
+    let mut msgs = repair_tool_pairs(to_messages(&req.turns, Takes::of(&facts.caps)));
     let session = req.session_key.as_deref().unwrap_or("");
 
     // Which assistant turns of the current tool-use loop get their thinking back?
@@ -1348,6 +1571,7 @@ impl EventMapper for AnthropicMapper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::Catalog;
     use crate::sse::map_all;
     use mlc_auth::MemoryTokenStore;
     use mlc_llm::Turn;
@@ -1606,6 +1830,214 @@ mod tests {
         assert!(on.fast);
         assert!(build(&r).body.get("speed").is_none());
         assert!(facts.caps.fast.is_some() && facts_from_catalog("claude-sonnet-5-5").caps.fast.is_none());
+    }
+
+    // ── input files ──
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR made-up image";
+    const PDF: &[u8] = b"%PDF-1.7\n1 0 obj << >> endobj\n%%EOF";
+    const WAV: &[u8] = b"RIFF\x24\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0";
+
+    fn file(mime: &str, name: &str, bytes: &[u8]) -> Content { Content::Media(MediaInput::new(mime, name, bytes)) }
+
+    fn b64(bytes: &[u8]) -> String { MediaData::from(bytes).base64() }
+
+    #[test]
+    fn files_become_image_and_document_blocks_after_the_text() {
+        let r = req(
+            "claude-opus-5-5",
+            None,
+            vec![turn(
+                Role::User,
+                vec![
+                    Content::Text { text: "What do these say?".into() },
+                    file("image/png", "shot.png", PNG),
+                    file("application/pdf", "spec.pdf", PDF),
+                    file("text/markdown", "notes.md", b"# Notes\nship it"),
+                ],
+            )],
+        );
+        let mut cached = r.clone();
+        cached.extras.cache = true;
+        for (r, cache) in [(r, false), (cached, true)] {
+            let b = build(&r).body;
+            let mut last = json!({"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "# Notes\nship it"}, "title": "notes.md"});
+            if cache {
+                last["cache_control"] = json!({"type": "ephemeral"});
+            }
+            assert_eq!(
+                b["messages"],
+                json!([{"role": "user", "content": [
+                    {"type": "text", "text": "What do these say?"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64(PNG)}},
+                    {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": b64(PDF)}, "title": "spec.pdf"},
+                    last
+                ]}]),
+                "the cache marker stays on the last block only"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tool_result_carries_the_image_its_tool_returned() {
+        let mut r = req(
+            "claude-opus-5-5",
+            None,
+            vec![
+                Turn::user("look at the screenshot"),
+                turn(Role::Assistant, vec![call("toolu_1", r#"{"path":"shot.png"}"#), call("toolu_2", "{}"), call("toolu_3", "{}")]),
+                turn(
+                    Role::User,
+                    vec![
+                        result("toolu_1", "shot.png (PNG 1280x800), shown below", false),
+                        file("image/png", "shot.png", PNG),
+                        result("toolu_2", "", false),
+                        file("application/pdf", "", PDF),
+                        result("toolu_3", "could not render", true),
+                        file("image/png", "broken.png", PNG),
+                    ],
+                ),
+            ],
+        );
+        r.extras.cache = true;
+        let b = build(&r).body;
+        let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64(PNG)}});
+        assert_eq!(
+            b["messages"][2]["content"],
+            json!([
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": [{"type": "text", "text": "shot.png (PNG 1280x800), shown below"}, image.clone()]},
+                {"type": "tool_result", "tool_use_id": "toolu_2", "content": [{"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": b64(PDF)}}]},
+                {"type": "tool_result", "tool_use_id": "toolu_3", "content": "could not render", "is_error": true},
+                {"type": "image", "source": image["source"].clone(), "cache_control": {"type": "ephemeral"}}
+            ]),
+            "a blank text and an untitled document are left out; an error result stays text and its file follows the results"
+        );
+        // When the result is the last block, the marker goes on the result, never inside it.
+        r.turns[1].content.truncate(1);
+        r.turns[2].content.truncate(2);
+        let b = build(&r).body;
+        assert_eq!(b["messages"][2]["content"].as_array().map(Vec::len), Some(1));
+        let last = &b["messages"][2]["content"][0];
+        assert_eq!(last["cache_control"], json!({"type": "ephemeral"}));
+        assert!(last["content"][1].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn repair_keeps_results_first_and_their_files_with_them() {
+        let r = req(
+            "claude-opus-5-5",
+            None,
+            vec![
+                Turn::user("go"),
+                turn(Role::Assistant, vec![call("toolu_a", "{}"), call("toolu_b", "{}")]),
+                turn(
+                    Role::User,
+                    vec![
+                        Content::Text { text: "and this one".into() },
+                        file("image/png", "mine.png", PNG),
+                        result("toolu_a", "a", false),
+                        file("image/png", "a.png", PNG),
+                        result("orphan", "gone", false),
+                        file("image/png", "orphan.png", PNG),
+                    ],
+                ),
+            ],
+        );
+        let b = build(&r).body;
+        let c = b["messages"][2]["content"].as_array().unwrap();
+        let kinds: Vec<&str> = c.iter().map(|x| x["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["tool_result", "tool_result", "text", "image"], "{c:?}");
+        assert_eq!(c[0]["tool_use_id"], "toolu_a");
+        assert_eq!(c[0]["content"][1]["type"], "image", "a.png stays inside its result");
+        assert_eq!((c[1]["tool_use_id"].as_str(), c[1]["is_error"].as_bool()), (Some("toolu_b"), Some(true)), "the unanswered call gets an error result");
+        assert_eq!(c[2]["text"], "and this one");
+        assert!(!b.to_string().contains("orphan"), "the orphan result goes with its file");
+    }
+
+    #[test]
+    fn a_tool_loop_whose_result_carries_a_file_still_gets_its_thinking_back() {
+        let (_, store) = run_response("toolu_A");
+        let mut turns = loop_turns("toolu_A");
+        turns[2].content.push(file("image/png", "shot.png", PNG));
+        let r = req("claude-opus-5", Some("high"), turns);
+        let b = build_request(&r, &facts_from_catalog(&r.model), &store, plain());
+        assert!(b.replayed);
+        assert_eq!(b.body["messages"][2]["content"][0]["content"][1]["type"], "image");
+    }
+
+    #[test]
+    fn files_the_api_or_the_model_cannot_take_become_notes() {
+        let gif = b"GIF89a\x01\0\x01\0made-up";
+        let r = req(
+            "claude-opus-5-5",
+            None,
+            vec![turn(
+                Role::User,
+                vec![
+                    file("audio/wav", "memo.wav", WAV),
+                    file("video/mp4", "clip.mp4", b"\0\0\0\x18ftypmp42"),
+                    file("image/png", "empty.png", b""),
+                    file("image/jpeg", "really-a-gif.jpg", gif),
+                    file("image/png", "not-an-image.png", b"hello"),
+                    file("image/png", "huge.png", &[PNG, &vec![0u8; MAX_INPUT_IMAGE_BYTES]].concat()),
+                    file("", "", b"\x00\x01\x02"),
+                    file("text/plain", "latin1.txt", b"caf\xe9"),
+                ],
+            )],
+        );
+        let b = build(&r).body;
+        let c = b["messages"][0]["content"].as_array().unwrap();
+        let shown: Vec<String> = c.iter().map(|x| if x["type"] == "text" { x["text"].as_str().unwrap().to_string() } else { format!("<{}>", x["source"]["media_type"].as_str().unwrap()) }).collect();
+        assert_eq!(
+            shown,
+            [
+                "[memo.wav left out: the Anthropic API does not take audio/wav files]",
+                "[clip.mp4 left out: the Anthropic API does not take video/mp4 files]",
+                "[empty.png left out: the file is empty]",
+                "<image/gif>",
+                "[not-an-image.png left out: its bytes are not a PNG, JPEG, GIF or WebP image]",
+                "[huge.png left out: 3.75 MB is over the 3.75 MB an image may have]",
+                "[a file left out: the Anthropic API does not take files without a type]",
+                "[latin1.txt left out: it is not UTF-8 text]",
+            ]
+        );
+
+        // A model whose facts say it reads no PDFs (and no images) gets notes, not a request the API refuses.
+        let mut facts = facts_from_catalog("claude-opus-5-5");
+        facts.caps.native.set(Capability::FileIn, NativeFact::no(FactSource::ProviderApi));
+        facts.caps.native.set(Capability::ImageIn, NativeFact::no(FactSource::ProviderApi));
+        let r = req("claude-opus-5-5", None, vec![turn(Role::User, vec![file("application/pdf", "spec.pdf", PDF), file("image/png", "a.png", PNG)])]);
+        let b = build_request(&r, &facts, &ReplayStore::default(), plain()).body;
+        assert_eq!(
+            b["messages"][0]["content"],
+            json!([{"type": "text", "text": "[spec.pdf left out: this model does not read PDFs]"}, {"type": "text", "text": "[a.png left out: this model does not read images]"}])
+        );
+        // Files in an assistant turn are never sent.
+        let r = req("claude-opus-5-5", None, vec![Turn::user("hi"), turn(Role::Assistant, vec![Content::Text { text: "ok".into() }, file("image/png", "a.png", PNG)])]);
+        assert!(!build(&r).body.to_string().contains("image/png"));
+    }
+
+    #[test]
+    fn a_request_carries_the_newest_files_within_the_limits() {
+        // One file per turn, more than a request may carry: the oldest become notes.
+        let n = MAX_INPUT_MEDIA_PER_REQUEST + 2;
+        let mut turns = Vec::new();
+        for i in 0..n {
+            turns.push(turn(Role::User, vec![Content::Text { text: format!("file {i}") }, file("image/png", &format!("f{i}.png"), PNG)]));
+            turns.push(Turn::assistant("seen"));
+        }
+        let b = build(&req("claude-opus-5-5", None, turns)).body;
+        let images = b.to_string().matches("\"type\":\"image\"").count();
+        assert_eq!(images, MAX_INPUT_MEDIA_PER_REQUEST);
+        assert_eq!(b["messages"][0]["content"][1]["text"], "[f0.png left out: too many files in one request; read it again if you still need it]");
+        assert_eq!(b["messages"][2]["content"][1]["text"], "[f1.png left out: too many files in one request; read it again if you still need it]");
+        assert_eq!(b["messages"][4]["content"][1]["type"], "image");
+        // Bytes count too, but the newest file always goes.
+        let big = [PDF, &vec![b' '; MAX_INPUT_MEDIA_BYTES_PER_REQUEST]].concat();
+        let turns = vec![turn(Role::User, vec![file("application/pdf", "old.pdf", PDF)]), Turn::assistant("ok"), turn(Role::User, vec![file("application/pdf", "big.pdf", &big)])];
+        let b = build(&req("claude-opus-5-5", None, turns)).body;
+        assert_eq!(b["messages"][0]["content"][0]["type"], "text");
+        assert_eq!(b["messages"][2]["content"][0]["type"], "document");
     }
 
     // ── thinking replay ──
@@ -2181,6 +2613,67 @@ mod tests {
 
         let bad = AnthropicChat::new(row(&url), auth_with_key("sk-wrong-key-0000"));
         assert!(bad.models().await.unwrap().is_empty(), "a rejected key is an empty list, not an error");
+    }
+
+    #[test]
+    fn the_model_list_says_what_a_model_reads_and_whether_it_keeps_to_a_schema() {
+        let api = |has: bool| Some(NativeFact::new(has, FactSource::ProviderApi));
+        let fact = |caps: &ModelCaps, c: Capability| caps.native.get(c).cloned();
+        let item = json!({"id": "claude-opus-5-5", "capabilities": {
+            "image_input": {"supported": true},
+            "pdf_input": {"supported": true},
+            "structured_outputs": {"supported": true},
+            "citations": {"supported": true},
+            "server_tools": {"supported": true, "web_search": {"supported": true}}
+        }});
+        let (facts, _) = facts_from_api(&item, "claude-opus-5-5");
+        let caps = &facts.caps;
+        assert_eq!(fact(caps, Capability::ImageIn), api(true));
+        assert_eq!(fact(caps, Capability::FileIn), api(true));
+        assert_eq!(fact(caps, Capability::StructuredOutput), api(true));
+        assert_eq!(fact(caps, Capability::WebSearch), None, "provider search is not wired, so it is not claimed");
+        assert!(caps.vision);
+        for kind in ["text", "image", "file"] {
+            assert_eq!(caps.input_modalities.iter().filter(|m| *m == kind).count(), 1, "{kind} in {:?}", caps.input_modalities);
+        }
+        let f = model_facts(&ProviderId::Hosted("anthropic".into()), caps);
+        assert_eq!((f.has(Capability::FileIn), f.has(Capability::StructuredOutput)), (Some(true), Some(true)));
+
+        // A "no" takes the kind out of the list as well; bare booleans are read too.
+        let item = json!({"id": "claude-opus-5-5", "capabilities": {"image_input": false, "pdf_input": {"supported": false}, "structured_outputs": false}});
+        let (facts, _) = facts_from_api(&item, "claude-opus-5-5");
+        let caps = &facts.caps;
+        assert_eq!(fact(caps, Capability::ImageIn), api(false));
+        assert_eq!(fact(caps, Capability::FileIn), api(false));
+        assert_eq!(fact(caps, Capability::StructuredOutput), api(false));
+        assert!(!caps.vision);
+        assert!(!caps.input_modalities.iter().any(|m| m == "image" || m == "file"), "{:?}", caps.input_modalities);
+        assert_eq!(Takes::of(caps), Takes { image: false, pdf: false });
+
+        // Nulls, odd types, missing keys and a null `capabilities` say nothing: the catalog's facts stay.
+        let catalog_only = facts_from_catalog("claude-opus-5-5").caps;
+        for cap in [json!(null), json!({}), json!({"pdf_input": null, "structured_outputs": "yes", "image_input": {"supported": null}}), json!([1])] {
+            let (facts, _) = facts_from_api(&json!({"id": "claude-opus-5-5", "capabilities": cap}), "claude-opus-5-5");
+            assert_eq!(facts.caps.input_modalities, catalog_only.input_modalities, "{cap}");
+            assert_eq!(facts.caps.vision, catalog_only.vision);
+            for c in [Capability::ImageIn, Capability::FileIn, Capability::StructuredOutput] {
+                assert_ne!(facts.caps.native.get(c).map(|f| f.source), Some(FactSource::ProviderApi), "{cap} {c:?}");
+            }
+        }
+
+        // An id the catalog does not know starts from an empty list: it gets text first.
+        let (facts, _) = facts_from_api(&json!({"id": "claude-zz-9", "capabilities": {"pdf_input": {"supported": true}}}), "claude-zz-9");
+        assert_eq!(facts.caps.input_modalities.first().map(String::as_str), Some("text"));
+        assert!(facts.caps.input_modalities.iter().any(|m| m == "file"));
+
+        // The listed models carry the facts.
+        let page = parse_models(
+            &ProviderId::Hosted("anthropic".into()),
+            r#"{"data":[{"id":"claude-opus-5-5","capabilities":{"pdf_input":{"supported":true},"structured_outputs":{"supported":false}}}]}"#,
+        );
+        let caps = &page.models[0].0.caps;
+        assert_eq!(fact(caps, Capability::FileIn), api(true));
+        assert_eq!(fact(caps, Capability::StructuredOutput), api(false));
     }
 
     #[test]

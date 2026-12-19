@@ -27,6 +27,13 @@
 //!   capped; the claimed mime type is never believed). Images inside thoughts (drafts) are skipped.
 //! * Errors: 400 "API key not valid" and 401 are `Unauthorized`; 404 says the model id is not available to this key;
 //!   429 is `RateLimited` with Google's `RetryInfo`; a project number in a message is masked.
+//! * Input files (docs/specs/capabilities.md §5) are `inlineData` parts (`{"mimeType","data"}`, base64): images
+//!   (PNG, JPEG, WebP, HEIC, HEIF), PDFs, audio (WAV, MP3, AIFF, AAC, OGG, FLAC, M4A, Opus, WebM) and plain text.
+//!   GIF and anything else Gemini refuses is left out with a short note the model can read. Files a tool returned
+//!   follow all the `functionResponse` parts of their turn ([`tool_file_parts`]). An image model gets its input
+//!   images too (that is how it edits one).
+//! * Models: `vision` and `input_modalities` always agree; a Gemini 2+ model the catalog does not know reads text,
+//!   images, PDFs and audio, an image model text and images.
 
 use crate::catalog::CatalogModel;
 use crate::errors;
@@ -36,7 +43,9 @@ use crate::sse::{EventMapper, STREAM_IDLE_TIMEOUT, SseEvent, event_stream};
 use futures::StreamExt;
 use futures::stream::BoxStream;
 use mlc_auth::AuthManager;
-use mlc_llm::{Backend, ChatBackend, ChatEvent, ChatRequest, Content, LlmError, LlmResult, Role, StopReason, Usage};
+use mlc_llm::{Backend, ChatBackend, ChatEvent, ChatRequest, Content, LlmError, LlmResult, MediaData, MediaInput, Role, StopReason, Usage};
+use mlc_protocol::capability::{Capability, model_facts};
+use mlc_protocol::media::{MAX_INPUT_MEDIA_BYTES_PER_REQUEST, MAX_INPUT_MEDIA_PER_REQUEST};
 use mlc_protocol::providers::{ApiStyle, AuthStyle, DirectApi, ProviderEntry};
 use mlc_protocol::{ModelCaps, ModelInfo, ProviderId};
 use serde_json::{Map, Value, json};
@@ -74,6 +83,8 @@ const SIG_TOTAL_BYTES: usize = 32 * 1024 * 1024;
 const PLACEHOLDER_SIGNATURE: &str = "skip_thought_signature_validator";
 /// Prefix of call ids Malachite makes up when the model gives none (never sent back as an id).
 const OWN_ID_PREFIX: &str = "mlc_gm_";
+/// One inline file at most: 20 MB once base64-encoded, Google's limit for a whole inline request on AI Studio.
+const INLINE_FILE_CAP: usize = 15_000_000;
 
 pub struct GeminiChat {
     entry: &'static ProviderEntry,
@@ -300,6 +311,8 @@ struct Facts {
     /// It makes images: no tools, image output asked for.
     image: bool,
     version: Option<(u32, u32)>,
+    /// The kinds of file it reads (all, when nothing is known).
+    takes: Takes,
 }
 
 impl Facts {
@@ -321,11 +334,14 @@ fn catalog_row(entry: &ProviderEntry, id: &str) -> Option<CatalogModel> {
 fn facts_for(entry: &ProviderEntry, id: &str) -> Facts {
     let mut caps = catalog_row(entry, id).map(|m| m.caps()).unwrap_or_default();
     let image = caps.output_modalities.iter().any(|m| m == "image") || image_id(id);
-    finish_caps(&mut caps, image);
-    Facts { caps, image, version: generation(id) }
+    finish_caps(&mut caps, image, id);
+    let takes = Takes::of(&ProviderId::from_slug(&entry.slug), &caps);
+    Facts { caps, image, version: generation(id), takes }
 }
 
-fn finish_caps(caps: &mut ModelCaps, image: bool) {
+fn lists(list: &[String], kind: &str) -> bool { list.iter().any(|m| m.trim().eq_ignore_ascii_case(kind)) }
+
+fn finish_caps(caps: &mut ModelCaps, image: bool, id: &str) {
     caps.vendor = Some("google".into());
     if image {
         // Agents use an image model to make images from a prompt, never as a coding agent: no tools are sent to it.
@@ -339,8 +355,18 @@ fn finish_caps(caps: &mut ModelCaps, image: bool) {
         caps.tools = Some(true);
     }
     if caps.input_modalities.is_empty() {
-        caps.input_modalities = vec!["text".into(), "image".into()];
+        // Not in the catalog: Gemini 2 and later read images, PDFs and audio (Google's model pages); an image model
+        // reads text and images.
+        let full = !image && generation(id).is_some_and(|g| g.0 >= 2);
+        let kinds: &[&str] = if full { &["text", "image", "file", "audio"] } else { &["text", "image"] };
+        caps.input_modalities = kinds.iter().map(|k| k.to_string()).collect();
     }
+    // `vision` and the input list say the same thing. An image model takes the image it is asked to edit.
+    let sees = caps.vision || image || lists(&caps.input_modalities, "image");
+    if sees && !lists(&caps.input_modalities, "image") {
+        caps.input_modalities.push("image".into());
+    }
+    caps.vision = sees;
 }
 
 /// A `ModelInfo` for `id`: the OpenRouter catalog's facts, then what the API itself says (`item`: an entry of
@@ -359,7 +385,7 @@ fn model_info(entry: &ProviderEntry, id: &str, item: Option<&Value>) -> ModelInf
     {
         caps.reasoning = mlc_protocol::ReasoningCaps::from_levels(true, false, Some(true), &[], None, generation(id).is_some_and(|g| g.0 < 3));
     }
-    finish_caps(&mut caps, image);
+    finish_caps(&mut caps, image, id);
     let price_in = caps.price.as_ref().and_then(|p| p.input);
     caps.intelligence = crate::intelligence::of(row.as_ref().map(|c| c.id.as_str()).unwrap_or(id), price_in, caps.open_weight);
     let context_window = pos("inputTokenLimit").or_else(|| row.as_ref().map(|c| c.context).filter(|c| *c > 0)).unwrap_or(DEFAULT_CONTEXT);
@@ -484,7 +510,10 @@ impl SigStore {
 enum P {
     Text(String),
     Call { id: String, name: String, args: Value },
-    Result { id: String, output: String, is_error: bool },
+    /// `files`: what the tool returned besides its text ([`P::File`] parts, or notes about files left out).
+    Result { id: String, output: String, is_error: bool, files: Vec<P> },
+    /// An input file as an `inlineData` part (user turns only); `mime` is one Gemini takes.
+    File { mime: &'static str, name: String, data: MediaData },
 }
 
 #[derive(Clone, Debug)]
@@ -504,21 +533,39 @@ fn parse_args(arguments: &str) -> Value {
     }
 }
 
-fn to_messages(turns: &[mlc_llm::Turn]) -> Vec<Msg> {
+/// Turns as messages. A file right after a tool result (only other files in between) is what that tool returned and
+/// travels with the result; any other file is a part of its own where it stands.
+fn to_messages(turns: &[mlc_llm::Turn], takes: Takes) -> Vec<Msg> {
+    let mut files = encode_files(turns, takes);
     let mut msgs: Vec<Msg> = Vec::new();
-    for turn in turns {
+    for (t, turn) in turns.iter().enumerate() {
         let mut parts = Vec::new();
-        for c in &turn.content {
+        // The result that files coming next belong to.
+        let mut open: Option<usize> = None;
+        for (i, c) in turn.content.iter().enumerate() {
             match (c, turn.role) {
-                (Content::Text { text }, _) if !is_blank(text) => parts.push(P::Text(text.clone())),
+                (Content::Text { text }, _) if !is_blank(text) => {
+                    open = None;
+                    parts.push(P::Text(text.clone()));
+                }
                 (Content::Text { .. }, _) => {}
                 // The chat loop keeps no reasoning; this backend keeps its own signatures.
                 (Content::Reasoning { .. }, _) => {}
                 (Content::ToolCall { call_id, name, arguments }, Role::Assistant) => parts.push(P::Call { id: call_id.clone(), name: name.clone(), args: parse_args(arguments) }),
-                (Content::ToolResult { call_id, output, is_error }, Role::User) => parts.push(P::Result { id: call_id.clone(), output: output.clone(), is_error: *is_error }),
+                (Content::ToolResult { call_id, output, is_error }, Role::User) => {
+                    parts.push(P::Result { id: call_id.clone(), output: output.clone(), is_error: *is_error, files: Vec::new() });
+                    open = Some(parts.len() - 1);
+                }
                 (Content::ToolCall { .. } | Content::ToolResult { .. }, _) => {}
-                // Input media is not encoded for this API yet (docs/specs/capabilities.md §5): left out.
-                (Content::Media(_), _) => {}
+                (Content::Media(m), Role::User) => {
+                    let p = files.remove(&(t, i)).unwrap_or_else(|| left_out(m, "too many files in one request; read it again if you still need it"));
+                    match open.and_then(|j| parts.get_mut(j)) {
+                        Some(P::Result { files, .. }) => files.push(p),
+                        _ => parts.push(p),
+                    }
+                }
+                // The API takes files from the user only.
+                (Content::Media(_), Role::Assistant) => {}
             }
         }
         if !parts.is_empty() {
@@ -526,6 +573,167 @@ fn to_messages(turns: &[mlc_llm::Turn]) -> Vec<Msg> {
         }
     }
     merge_adjacent(msgs)
+}
+
+// ───────────────────────────────── input files ─────────────────────────────────
+
+/// What the model reads, as far as its facts say (docs/specs/capabilities.md §2.1). Unknown counts as yes: the agent
+/// chose to send the file, and the API answers for itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Takes {
+    image: bool,
+    pdf: bool,
+    audio: bool,
+}
+
+impl Default for Takes {
+    fn default() -> Self { Self { image: true, pdf: true, audio: true } }
+}
+
+impl Takes {
+    fn of(provider: &ProviderId, caps: &ModelCaps) -> Self {
+        let f = model_facts(provider, caps);
+        let reads = |c: Capability| f.has(c) != Some(false);
+        Self { image: reads(Capability::ImageIn), pdf: reads(Capability::FileIn), audio: reads(Capability::AudioIn) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FileKind {
+    Image,
+    Pdf,
+    Audio,
+    Text,
+}
+
+/// The files of a request by position `(turn, content)`, each as what goes out for it: the newest first, at most
+/// `MAX_INPUT_MEDIA_PER_REQUEST` of them and `MAX_INPUT_MEDIA_BYTES_PER_REQUEST` in all (the newest always goes). A
+/// file that becomes a note costs nothing. A position not in the map is a file over the limits. The chat loop keeps
+/// to them already; here they keep an old file from making every later request fail.
+fn encode_files(turns: &[mlc_llm::Turn], takes: Takes) -> HashMap<(usize, usize), P> {
+    let mut out = HashMap::new();
+    let (mut sent, mut bytes) = (0usize, 0usize);
+    for (t, turn) in turns.iter().enumerate().rev().filter(|(_, turn)| turn.role == Role::User) {
+        for (i, c) in turn.content.iter().enumerate().rev() {
+            let Content::Media(m) = c else { continue };
+            let encoded = file_part(m, takes);
+            if !matches!(encoded, P::Text(_)) {
+                if sent >= MAX_INPUT_MEDIA_PER_REQUEST || (sent > 0 && bytes.saturating_add(m.data.len()) > MAX_INPUT_MEDIA_BYTES_PER_REQUEST) {
+                    continue;
+                }
+                sent += 1;
+                bytes = bytes.saturating_add(m.data.len());
+            }
+            out.insert((t, i), encoded);
+        }
+    }
+    out
+}
+
+/// The `mimeType` Gemini takes for a file and its kind, else `Err(why it cannot go)`. The bytes decide for PNG, JPEG,
+/// WebP, GIF and PDF (a GIF sent as a PNG is still a GIF); the stated type, with its common aliases, for the rest.
+fn gemini_type(m: &MediaInput) -> Result<(&'static str, FileKind), String> {
+    let bytes = m.data.as_bytes();
+    let head = bytes.get(..64).unwrap_or(bytes);
+    let sniffed = mlc_protocol::attachment::sniff_mime(head).filter(|s| s.starts_with("image/") || *s == "application/pdf");
+    let mut stated = m.mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if matches!(stated.as_str(), "" | "application/octet-stream")
+        && let Some(audio) = mlc_protocol::media::sniff_media(head).filter(|s| s.starts_with("audio/"))
+    {
+        stated = audio.to_string();
+    }
+    if sniffed.is_none() && matches!(stated.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/pjpeg" | "image/webp" | "image/gif") {
+        return Err("its bytes are not the image its type says".into());
+    }
+    let mime = sniffed.map(str::to_string).unwrap_or(stated);
+    use FileKind::*;
+    Ok(match mime.as_str() {
+        "image/png" => ("image/png", Image),
+        "image/jpeg" | "image/jpg" | "image/pjpeg" => ("image/jpeg", Image),
+        "image/webp" => ("image/webp", Image),
+        "image/heic" => ("image/heic", Image),
+        "image/heif" => ("image/heif", Image),
+        "application/pdf" => ("application/pdf", Pdf),
+        "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => ("audio/wav", Audio),
+        "audio/mp3" | "audio/x-mp3" | "audio/mpeg3" => ("audio/mp3", Audio),
+        "audio/mpeg" => ("audio/mpeg", Audio),
+        "audio/aiff" | "audio/x-aiff" => ("audio/aiff", Audio),
+        "audio/aac" | "audio/x-aac" => ("audio/aac", Audio),
+        "audio/ogg" => ("audio/ogg", Audio),
+        "audio/flac" | "audio/x-flac" => ("audio/flac", Audio),
+        "audio/m4a" | "audio/x-m4a" | "audio/mp4" => ("audio/m4a", Audio),
+        "audio/opus" => ("audio/opus", Audio),
+        "audio/webm" => ("audio/webm", Audio),
+        t if t.starts_with("text/") => ("text/plain", Text),
+        "" => return Err("Gemini does not take files without a type".into()),
+        other => return Err(format!("Gemini does not take {other} files")),
+    })
+}
+
+/// The file's name as a note shows it (one line, not too long).
+fn file_label(name: &str, mime: &str) -> String {
+    let name: String = name.chars().filter(|c| !c.is_control()).take(120).collect();
+    match name.trim() {
+        "" if mime.trim().is_empty() => "a file".into(),
+        "" => format!("a {} file", mime.trim()),
+        n => n.to_string(),
+    }
+}
+
+fn megabytes(n: usize) -> String {
+    let mb = format!("{:.2}", n as f64 / 1_000_000.0);
+    format!("{} MB", mb.trim_end_matches('0').trim_end_matches('.'))
+}
+
+/// A note in place of a file the request does not carry, so the model knows it exists and why it cannot see it.
+fn left_out(m: &MediaInput, why: &str) -> P { P::Text(format!("[{} left out: {why}]", file_label(&m.name, &m.mime))) }
+
+/// One input file as an `inlineData` part, or a note saying why it was left out.
+fn file_part(m: &MediaInput, takes: Takes) -> P {
+    if m.data.is_empty() {
+        return left_out(m, "the file is empty");
+    }
+    let (mime, kind) = match gemini_type(m) {
+        Ok(t) => t,
+        Err(why) => return left_out(m, &why),
+    };
+    let refused = match kind {
+        FileKind::Image => (!takes.image).then_some("images"),
+        FileKind::Pdf => (!takes.pdf).then_some("PDFs"),
+        FileKind::Audio => (!takes.audio).then_some("audio"),
+        FileKind::Text => None,
+    };
+    if let Some(what) = refused {
+        return left_out(m, &format!("this model does not read {what}"));
+    }
+    if kind == FileKind::Text && std::str::from_utf8(m.data.as_bytes()).is_err() {
+        return left_out(m, "it is not UTF-8 text");
+    }
+    if m.data.len() > INLINE_FILE_CAP {
+        return left_out(m, &format!("{} is over the {} one inline file may have", megabytes(m.data.len()), megabytes(INLINE_FILE_CAP)));
+    }
+    P::File { mime, name: m.name.clone(), data: m.data.clone() }
+}
+
+fn inline_part(mime: &str, data: &MediaData) -> Value { json!({"inlineData": {"mimeType": mime, "data": data.base64()}}) }
+
+/// Where the files a tool returned go: after all the `functionResponse` parts of the turn, each `inlineData` part
+/// behind a short text that names the call it came from (Gemini 2.5 and 3 read that). Gemini 3 also takes files
+/// inside `functionResponse.parts`; that is not checked live yet. Should it turn out better, the change is here and
+/// only here: put them into `fr["parts"]` and return nothing.
+fn tool_file_parts(_fr: &mut Value, tool: &str, files: &[P]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for f in files {
+        match f {
+            P::File { mime, name, data } => {
+                out.push(json!({"text": format!("[{}, returned by {tool}]", file_label(name, mime))}));
+                out.push(inline_part(mime, data));
+            }
+            P::Text(t) => out.push(json!({"text": t})),
+            P::Call { .. } | P::Result { .. } => {}
+        }
+    }
+    out
 }
 
 fn merge_adjacent(msgs: Vec<Msg>) -> Vec<Msg> {
@@ -569,7 +777,7 @@ fn repair_tool_pairs(msgs: Vec<Msg>) -> Vec<Msg> {
             _ => Vec::new(),
         };
         if !missing.is_empty() {
-            let synthetic: Vec<P> = missing.into_iter().map(|id| P::Result { id, output: "The tool call was interrupted before it returned a result.".into(), is_error: true }).collect();
+            let synthetic: Vec<P> = missing.into_iter().map(|id| P::Result { id, output: "The tool call was interrupted before it returned a result.".into(), is_error: true, files: Vec::new() }).collect();
             match out.get_mut(i + 1).filter(|n| n.role == Role::User) {
                 Some(next) => next.parts.extend(synthetic),
                 None => out.insert(i + 1, Msg { role: Role::User, parts: synthetic }),
@@ -588,6 +796,7 @@ fn repair_tool_pairs(msgs: Vec<Msg>) -> Vec<Msg> {
 }
 
 /// For a model that gets no tools: earlier calls and results as plain text (it cannot take `functionCall` parts).
+/// The files a tool returned stay, after the text of its result.
 fn flatten_tools(msgs: Vec<Msg>) -> Vec<Msg> {
     let msgs = msgs
         .into_iter()
@@ -596,10 +805,14 @@ fn flatten_tools(msgs: Vec<Msg>) -> Vec<Msg> {
             parts: m
                 .parts
                 .into_iter()
-                .map(|p| match p {
-                    P::Call { name, args, .. } => P::Text(format!("(called the tool {name} with {})", truncate_chars(&args.to_string(), 2000))),
-                    P::Result { output, is_error, .. } => P::Text(format!("({}: {})", if is_error { "tool error" } else { "tool result" }, truncate_chars(&output, 4000))),
-                    t => t,
+                .flat_map(|p| match p {
+                    P::Call { name, args, .. } => vec![P::Text(format!("(called the tool {name} with {})", truncate_chars(&args.to_string(), 2000)))],
+                    P::Result { output, is_error, files, .. } => {
+                        let mut v = vec![P::Text(format!("({}: {})", if is_error { "tool error" } else { "tool result" }, truncate_chars(&output, 4000)))];
+                        v.extend(files);
+                        v
+                    }
+                    t => vec![t],
                 })
                 .collect(),
         })
@@ -673,7 +886,7 @@ fn thinking_config(facts: &Facts, requested: Option<&str>, max_output: Option<u3
 /// The request body (`GenerateContentRequest`).
 fn build_body(req: &ChatRequest, facts: &Facts, store: &SigStore) -> Value {
     let session = req.session_key.as_deref().unwrap_or("");
-    let mut msgs = repair_tool_pairs(to_messages(&req.turns));
+    let mut msgs = repair_tool_pairs(to_messages(&req.turns, facts.takes));
     if facts.image {
         msgs = flatten_tools(msgs);
     }
@@ -706,7 +919,7 @@ fn build_body(req: &ChatRequest, facts: &Facts, store: &SigStore) -> Value {
                         first_call = false;
                         parts.push(part);
                     }
-                    P::Result { .. } => {}
+                    P::Result { .. } | P::File { .. } => {}
                 }
             }
             // A turn without calls carries its signature on its last part.
@@ -718,10 +931,15 @@ fn build_body(req: &ChatRequest, facts: &Facts, store: &SigStore) -> Value {
                 }
             }
         } else {
+            // Results come first in a user turn (repair_tool_pairs); the files the tools returned follow them all.
+            let mut tool_files: Vec<Value> = Vec::new();
             for p in &m.parts {
+                if !matches!(p, P::Result { .. }) {
+                    parts.append(&mut tool_files);
+                }
                 match p {
                     P::Text(t) => parts.push(json!({"text": t})),
-                    P::Result { id, output, is_error } => {
+                    P::Result { id, output, is_error, files } => {
                         let output = if output.is_empty() { "(no output)" } else { output.as_str() };
                         let response = if *is_error { json!({"error": output}) } else { json!({"output": output}) };
                         let name = names.get(id).cloned().unwrap_or_else(|| "unknown_tool".into());
@@ -729,11 +947,14 @@ fn build_body(req: &ChatRequest, facts: &Facts, store: &SigStore) -> Value {
                         if let Some(gid) = google_id(id) {
                             fr["id"] = json!(gid);
                         }
+                        tool_files.extend(tool_file_parts(&mut fr, &name, files));
                         parts.push(json!({"functionResponse": fr}));
                     }
+                    P::File { mime, data, .. } => parts.push(inline_part(mime, data)),
                     P::Call { .. } => {}
                 }
             }
+            parts.append(&mut tool_files);
         }
         if !parts.is_empty() {
             contents.push(json!({"role": if m.role == Role::User { "user" } else { "model" }, "parts": parts}));

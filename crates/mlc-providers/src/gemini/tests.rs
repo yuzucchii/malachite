@@ -414,6 +414,212 @@ fn signatures_are_bounded_per_session_and_in_all() {
     assert!(s.call("big", "b").is_none(), "an oversized signature is not kept");
 }
 
+// ── input files ──
+
+const PDF: &[u8] = b"%PDF-1.7\n1 0 obj << >> endobj\n%%EOF";
+const WAV: &[u8] = b"RIFF\x24\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0";
+
+fn file(mime: &str, name: &str, bytes: &[u8]) -> Content { Content::Media(MediaInput::new(mime, name, bytes)) }
+
+fn inline(mime: &str, bytes: &[u8]) -> Value { json!({"inlineData": {"mimeType": mime, "data": base64::engine::general_purpose::STANDARD.encode(bytes)}}) }
+
+fn body_for(model: &str, turns: Vec<Turn>) -> Value { build_body(&req(model, turns), &facts_for(row("google-vertex", "https://x.test", None), model), &SigStore::default()) }
+
+fn user(content: Vec<Content>) -> Turn { Turn { role: Role::User, content } }
+
+fn calls(ids: &[&str]) -> Turn { Turn { role: Role::Assistant, content: ids.iter().map(|id| Content::ToolCall { call_id: (*id).into(), name: "read_file".into(), arguments: "{}".into() }).collect() } }
+
+fn result(id: &str, out: &str, is_error: bool) -> Content { Content::ToolResult { call_id: id.into(), output: out.into(), is_error } }
+
+#[test]
+fn input_files_become_inline_data_parts_where_they_stand() {
+    let b = body_for(
+        "gemini-3.5-flash",
+        vec![user(vec![
+            Content::Text { text: "What is in these?".into() },
+            file("image/png", "shot.png", &png()),
+            file("application/pdf", "spec.pdf", PDF),
+            file("audio/x-wav", "memo.wav", WAV),
+            file("application/octet-stream", "memo2", WAV),
+            file("text/markdown; charset=utf-8", "notes.md", b"# Notes"),
+        ])],
+    );
+    assert_eq!(
+        b["contents"],
+        json!([{"role": "user", "parts": [
+            {"text": "What is in these?"},
+            inline("image/png", &png()),
+            inline("application/pdf", PDF),
+            inline("audio/wav", WAV),
+            inline("audio/wav", WAV),
+            inline("text/plain", b"# Notes")
+        ]}])
+    );
+    // A text-only request is what it was before files existed.
+    let b = body_for("gemini-3.5-flash", vec![Turn::user("hi")]);
+    assert_eq!(b["contents"], json!([{"role": "user", "parts": [{"text": "hi"}]}]));
+}
+
+#[test]
+fn files_gemini_refuses_become_notes() {
+    let gif = b"GIF89a\x01\0\x01\0made-up";
+    let b = body_for(
+        "gemini-3.5-flash",
+        vec![
+            user(vec![
+                file("image/gif", "anim.gif", gif),
+                file("image/png", "really-a-gif.png", gif),
+                file("image/png", "not-an-image.png", b"hello"),
+                file("application/zip", "src.zip", b"PK\x03\x04"),
+                file("", "", b"\x00\x01"),
+                file("image/png", "empty.png", b""),
+                file("text/plain", "latin1.txt", b"caf\xe9"),
+                file("application/pdf", "huge.pdf", &[PDF, &vec![b' '; INLINE_FILE_CAP]].concat()),
+            ]),
+            Turn::assistant("ok"),
+            Turn { role: Role::Assistant, content: vec![file("image/png", "mine.png", &png())] },
+        ],
+    );
+    let parts: Vec<&str> = b["contents"][0]["parts"].as_array().unwrap().iter().map(|p| p["text"].as_str().unwrap_or("<file>")).collect();
+    assert_eq!(
+        parts,
+        [
+            "[anim.gif left out: Gemini does not take image/gif files]",
+            "[really-a-gif.png left out: Gemini does not take image/gif files]",
+            "[not-an-image.png left out: its bytes are not the image its type says]",
+            "[src.zip left out: Gemini does not take application/zip files]",
+            "[a file left out: Gemini does not take files without a type]",
+            "[empty.png left out: the file is empty]",
+            "[latin1.txt left out: it is not UTF-8 text]",
+            "[huge.pdf left out: 15 MB is over the 15 MB one inline file may have]",
+        ]
+    );
+    assert!(!b["contents"].to_string().contains("inlineData"), "files in a model turn are never sent");
+}
+
+#[test]
+fn files_a_tool_returned_follow_all_the_function_responses_of_the_turn() {
+    let b = body_for(
+        "gemini-3.5-flash",
+        vec![
+            Turn::user("look"),
+            calls(&["a", "b", "c"]),
+            user(vec![
+                Content::Text { text: "and mine".into() },
+                file("audio/wav", "mine.wav", WAV),
+                result("a", "shot.png, shown below", false),
+                file("image/png", "shot.png", &png()),
+                result("b", "", false),
+                file("application/pdf", "", PDF),
+                file("image/gif", "anim.gif", b"GIF89a"),
+                result("c", "could not render", true),
+                file("image/png", "broken.png", &png()),
+            ]),
+        ],
+    );
+    let parts = b["contents"][2]["parts"].as_array().unwrap();
+    let fr: Vec<&str> = parts.iter().take(3).map(|p| p["functionResponse"]["name"].as_str().unwrap()).collect();
+    assert_eq!(fr, ["read_file"; 3], "{parts:?}");
+    assert_eq!(parts[2]["functionResponse"]["response"], json!({"error": "could not render"}));
+    assert_eq!(
+        parts[3..].to_vec(),
+        vec![
+            json!({"text": "[shot.png, returned by read_file]"}),
+            inline("image/png", &png()),
+            json!({"text": "[a application/pdf file, returned by read_file]"}),
+            inline("application/pdf", PDF),
+            json!({"text": "[anim.gif left out: Gemini does not take image/gif files]"}),
+            json!({"text": "[broken.png, returned by read_file]"}),
+            inline("image/png", &png()),
+            json!({"text": "and mine"}),
+            inline("audio/wav", WAV),
+        ]
+    );
+    // A turn of results alone ends with their files.
+    let b = body_for("gemini-3.5-flash", vec![Turn::user("look"), calls(&["a"]), user(vec![result("a", "ok", false), file("image/png", "shot.png", &png())])]);
+    let parts = b["contents"][2]["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 3);
+    assert!(parts[0].get("functionResponse").is_some() && parts[2] == inline("image/png", &png()));
+    // A call left without its result still gets one, and the orphan result goes with its file.
+    let b = body_for("gemini-3.5-flash", vec![Turn::user("look"), calls(&["a"]), user(vec![result("zzz", "orphan", false), file("image/png", "orphan.png", &png())])]);
+    let parts = b["contents"][2]["parts"].as_array().unwrap();
+    assert_eq!(parts.len(), 1);
+    assert!(parts[0]["functionResponse"]["response"]["error"].as_str().unwrap().contains("interrupted"));
+}
+
+#[test]
+fn an_image_model_gets_the_images_it_is_asked_to_edit() {
+    let b = body_for(
+        "gemini-3.1-flash-image",
+        vec![
+            Turn::user("hi"),
+            calls(&["c"]),
+            user(vec![result("c", "the logo", false), file("image/png", "logo.png", &png()), Content::Text { text: "make it blue".into() }, file("image/png", "ref.png", &png()), file("application/pdf", "brief.pdf", PDF)]),
+        ],
+    );
+    assert!(b.get("tools").is_none());
+    assert_eq!(
+        b["contents"][2]["parts"],
+        json!([
+            {"text": "(tool result: the logo)"},
+            inline("image/png", &png()),
+            {"text": "make it blue"},
+            inline("image/png", &png()),
+            {"text": "[brief.pdf left out: this model does not read PDFs]"}
+        ])
+    );
+}
+
+#[test]
+fn a_request_carries_the_newest_files_within_the_limits() {
+    let n = MAX_INPUT_MEDIA_PER_REQUEST + 1;
+    let mut turns = Vec::new();
+    for i in 0..n {
+        turns.push(user(vec![file("image/png", &format!("f{i}.png"), &png())]));
+        turns.push(Turn::assistant("seen"));
+    }
+    let b = body_for("gemini-3.5-flash", turns);
+    assert_eq!(b.to_string().matches("inlineData").count(), MAX_INPUT_MEDIA_PER_REQUEST);
+    assert_eq!(b["contents"][0]["parts"][0]["text"], "[f0.png left out: too many files in one request; read it again if you still need it]");
+    assert!(b["contents"][2]["parts"][0].get("inlineData").is_some());
+}
+
+#[test]
+fn vision_and_the_input_list_always_agree() {
+    let f = |id: &str| facts_for(row("google-vertex", "https://x.test", None), id).caps;
+    let sees = |c: &ModelCaps| c.input_modalities.iter().any(|m| m == "image");
+    for id in ["gemini-3.5-flash", "gemini-3.1-flash-image", "gemini-9.9-flash-unknown", "gemini-9.9-flash-image", "gemma-3", "gemini-1.0-pro"] {
+        let c = f(id);
+        assert_eq!(c.vision, sees(&c), "{id}: {c:?}");
+    }
+    let c = f("gemini-9.9-flash-unknown");
+    assert!(c.vision);
+    assert_eq!(c.input_modalities, ["text", "image", "file", "audio"]);
+    let c = f("gemini-9.9-flash-image");
+    assert!(c.vision && c.tools == Some(false));
+    assert_eq!(c.input_modalities, ["text", "image"]);
+    assert_eq!(f("gemma-3").input_modalities, ["text", "image"]);
+    // An image model reads images even when its row says it does not.
+    let mut caps = ModelCaps { input_modalities: vec!["text".into()], ..Default::default() };
+    finish_caps(&mut caps, true, "gemini-3.1-flash-image");
+    assert!(caps.vision && sees(&caps));
+    // A text model whose row says "text" only stays blind, and says so twice.
+    let mut caps = ModelCaps { input_modalities: vec!["text".into()], ..Default::default() };
+    finish_caps(&mut caps, false, "gemini-3.5-flash");
+    assert!(!caps.vision && !sees(&caps));
+    // A `vision` flag with no image in the list gets the list fixed.
+    let mut caps = ModelCaps { vision: true, input_modalities: vec!["text".into()], ..Default::default() };
+    finish_caps(&mut caps, false, "gemini-3.5-flash");
+    assert!(sees(&caps));
+    // The listed models too.
+    for m in VERTEX_EXPRESS_MODELS {
+        let info = model_info(row("google-vertex", "https://x.test", None), m, None);
+        assert_eq!(info.caps.vision, sees(&info.caps), "{m}");
+    }
+    let info = model_info(row("google-ai-studio", "https://x.test", Some("/models")), "gemini-2.5-flash-image", Some(&json!({"name": "models/gemini-2.5-flash-image"})));
+    assert!(info.caps.vision && sees(&info.caps));
+}
+
 #[test]
 fn model_ids_cannot_change_the_url() {
     assert_eq!(clean_model_id("models/gemini-3.5-flash").as_deref(), Some("gemini-3.5-flash"));
