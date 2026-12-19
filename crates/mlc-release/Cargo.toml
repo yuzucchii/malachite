@@ -9,7 +9,7 @@ description = "Signed releases: manifests, verification, the releases directory,
 [features]
 default = []
 # Network feed and the updater (mlcd and the CLI). sub-zero uses the crate without it: no network code there.
-fetch = ["dep:reqwest", "dep:tokio", "dep:async-trait", "dep:futures"]
+fetch = ["dep:reqwest", "dep:tokio", "dep:async-trait", "dep:url"]
 # Maintainer tooling: key generation, manifest building, signing (the `mlc-release` binary).
 sign = []
 
@@ -24,10 +24,11 @@ ring.workspace = true
 semver.workspace = true
 libc.workspace = true
 diffy.workspace = true
+toml.workspace = true
 reqwest = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
-futures = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

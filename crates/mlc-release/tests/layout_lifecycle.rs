@@ -393,3 +393,64 @@ fn child_holds_the_lock() {
     let mut sink = Vec::new();
     let _ = std::io::stdin().read_to_end(&mut sink);
 }
+
+#[test]
+fn committing_an_installed_release_again_repairs_a_damaged_copy_but_refuses_a_real_conflict() {
+    let fx = Fx::new();
+    let first = commit_ok(&fx, "0.1.0", "aaaaaaaaaaaa", "a");
+    let rid = id(&first.id);
+    force_write(&fx.rel.dir(&rid).join("bin/mlcd"), b"rotten");
+    assert!(fx.rel.reverify(&rid).is_err());
+    commit_ok(&fx, "0.1.0", "aaaaaaaaaaaa", "a");
+    fx.rel.reverify(&rid).expect("replaced by the verified copy");
+
+    // Same id, different (intact) content is a maintainer mistake, not damage.
+    let files = Files::new("other", &[("assets/defaults/widgets/hello.kdl", b"widget { }\n")]);
+    let (staging, m, bytes) = stage(&fx, &files, "0.1.0", "aaaaaaaaaaaa");
+    let err = staging.commit(&fx.rel, &m, &bytes, SIG, Source::Signed { keyids: vec!["0123456789abcdef".into()] }).expect_err("conflict");
+    assert!(err.to_string().contains("different content"), "{err}");
+    fx.rel.reverify(&rid).expect("untouched");
+}
+
+#[test]
+fn remove_deletes_a_release_but_never_current_or_previous() {
+    let fx = Fx::new();
+    let (a, b, c) = (commit_ok(&fx, "0.1.0", "aaaaaaaaaaaa", "a"), commit_ok(&fx, "0.2.0", "bbbbbbbbbbbb", "b"), commit_ok(&fx, "0.3.0", "cccccccccccc", "c"));
+    fx.rel.switch_current(&id(&a.id)).expect("switch");
+    fx.rel.switch_current(&id(&b.id)).expect("switch");
+    assert!(fx.rel.remove(&id(&a.id)).is_err(), "previous");
+    assert!(fx.rel.remove(&id(&b.id)).is_err(), "current");
+    fx.rel.remove(&id(&c.id)).expect("remove");
+    fx.rel.remove(&id(&c.id)).expect("removing what is gone is fine");
+    assert!(!fx.rel.dir(&id(&c.id)).exists());
+    assert!(!names(fx.rel.root()).iter().any(|n| n.starts_with(".removing-")));
+}
+
+#[test]
+fn prune_staging_removes_only_old_unlocked_staging_directories() {
+    let fx = Fx::new();
+    commit_ok(&fx, "0.1.0", "aaaaaaaaaaaa", "a");
+    let root = fx.rel.root().to_path_buf();
+    let old = root.join(".staging-0.2.0+bbbbbbbbbbbb-424242");
+    let fresh = root.join(".staging-0.3.0+cccccccccccc-424243");
+    for d in [&old, &fresh] {
+        fs::create_dir_all(d.join("bin")).expect("mkdir");
+        fs::write(d.join("bin/mlcd"), b"half").expect("write");
+        fs::write(d.join(".staging.lock"), b"").expect("lock file");
+    }
+    let leftover = root.join(".removing-0.0.1+dddddddddddd-1");
+    fs::create_dir_all(&leftover).expect("mkdir");
+    make_old(&old, 3 * 3600);
+    assert_eq!(fx.rel.prune_staging().expect("prune"), 1);
+    assert!(!old.exists() && fresh.exists() && !leftover.exists());
+    assert_eq!(fx.rel.list().expect("list").len(), 1, "installed releases are not touched");
+}
+
+fn make_old(path: &std::path::Path, secs_ago: i64) {
+    use std::os::unix::ffi::OsStrExt;
+    let when = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").as_secs() as i64 - secs_ago;
+    let times = [libc::timeval { tv_sec: when, tv_usec: 0 }, libc::timeval { tv_sec: when, tv_usec: 0 }];
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("path");
+    // SAFETY: `c` is a valid NUL-terminated path and `times` holds the two timevals utimes reads.
+    assert_eq!(unsafe { libc::utimes(c.as_ptr(), times.as_ptr()) }, 0);
+}

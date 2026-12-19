@@ -1,6 +1,13 @@
 use clap::Parser;
 
+// The identity `mlc_protocol::build::read_embedded` finds in this file without running it.
+mlc_protocol::embed_build_info!("mlc");
+
 fn main() {
+    // `--version` and `--build-info` answer before anything is parsed, started or connected.
+    if let Some(code) = mlc_cli::version::early() {
+        std::process::exit(code);
+    }
     let cli = mlc_cli::Cli::parse();
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

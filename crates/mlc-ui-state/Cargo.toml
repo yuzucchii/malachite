@@ -19,4 +19,5 @@ regex.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+mlc-store.workspace = true
 gpui = { workspace = true, features = ["test-support"] }

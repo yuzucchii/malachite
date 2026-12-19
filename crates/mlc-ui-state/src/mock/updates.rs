@@ -10,9 +10,20 @@
 //! newer request or a cancel makes an older thread give up (`generation`). Nothing is downloaded or run.
 //!
 //! The feed is "configured" unless the setting `updates.url` was set to an empty value, so the
-//! `no update feed is configured` path can be shown too.
+//! `no update feed is configured` path can be shown too. It answers like mlcd does (the codes are pinned by
+//! `mlc-daemon`'s tests): nothing to download and nothing staged are `NotFound`, a busy or draining mlcd keeps
+//! an `Apply { WhenIdle }` waiting until no agent is busy, and a rollback leaves the release that was left
+//! as `previous`, marked bad (which `Rollback` then refuses).
+//!
+//! Defaults and switches. A fresh mock is an *installed*, *signed-release-capable* mlcd with one trusted key
+//! (so the whole flow can be walked); two settings change that, for showing the other states (the mock has
+//! no other way to reach them): `mock.dev_build = true` makes it a development build (no installed release:
+//! every update request is refused as mlcd does) and `mock.trusted_keys = 0` a build that ships no key.
+//! Differences that remain on purpose: a rollback is instant (the real one restarts mlcd, so the connection
+//! drops and the phase is `Applying` in between), and there is no `applying.json` or health check.
 
 use super::{Db, MockInner, rpc_err};
+use mlc_protocol::lifecycle::Lifecycle;
 use mlc_protocol::subzero::{ReleaseInfo, ReleaseStatus, SzEvent};
 use mlc_protocol::update::{ApplyPolicy, CheckEvery};
 use mlc_protocol::*;
@@ -22,6 +33,9 @@ use std::time::Duration;
 
 /// The feed the mock pretends to have until the setting says otherwise.
 const FEED_URL: &str = "https://updates.malachite.example/feed";
+/// The database schema the mock's releases claim. A test pins it to `mlc_store::SCHEMA_VERSION` (this crate
+/// does not depend on the store).
+const STORE_SCHEMA: u32 = 4;
 /// What the one newer release weighs.
 const DOWNLOAD_BYTES: u64 = 41_943_040;
 /// Progress events of a download.
@@ -42,6 +56,8 @@ pub(super) struct MockUpdates {
     releases: Vec<ReleaseInfo>,
     /// Bumped by every new operation and by a cancel: a thread of an older one stops.
     generation: u64,
+    /// `Apply { WhenIdle }` is waiting for the agents to go idle.
+    armed: bool,
 }
 
 fn summary_of(build: &BuildInfo, notes: &str, changes: &[&str], signed: bool, published_ms: Millis) -> ReleaseSummary {
@@ -54,7 +70,7 @@ fn summary_of(build: &BuildInfo, notes: &str, changes: &[&str], signed: bool, pu
         published_ms,
         download_bytes: 0,
         api: build.api,
-        store_schema: 4,
+        store_schema: STORE_SCHEMA,
         changes: changes.iter().map(|c| c.to_string()).collect(),
         signed,
         signed_by: if signed { vec!["a1b2c3d4e5f60718".into()] } else { Vec::new() },
@@ -97,6 +113,7 @@ impl Default for MockUpdates {
             last_outcome: None,
             releases,
             generation: 0,
+            armed: false,
         }
     }
 }
@@ -132,14 +149,40 @@ fn settings(db: &Db) -> UpdateSettings {
     }
 }
 
+/// `mock.dev_build`: the mock plays a development build (see the module docs).
+fn dev_build(db: &Db) -> bool { db.settings.get("mock.dev_build").and_then(Value::as_bool).unwrap_or(false) }
+
+fn trusted_keys(db: &Db) -> u32 { db.settings.get("mock.trusted_keys").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(1) }
+
+/// The refusal of mlcd's `require_installed`.
+fn require_installed(db: &Db) -> Result<(), String> {
+    if dev_build(db) {
+        return Err(rpc_err(
+            ErrorCode::Unavailable,
+            "this mlcd runs from a development build, not from an installed release, so updates do not apply to it (import a build with `mlc update install-local <bin-dir>`)",
+        ));
+    }
+    Ok(())
+}
+
+fn require_feed(db: &Db) -> Result<(), String> {
+    if settings(db).url.is_none() {
+        return Err(rpc_err(ErrorCode::Unavailable, "no update feed is configured: set updates.url"));
+    }
+    Ok(())
+}
+
+fn any_agent_busy(db: &Db) -> bool { db.agents.iter().any(|a| a.state.lifecycle() == Lifecycle::Busy) }
+
 fn status(db: &Db) -> UpdateStatus {
     let u = &db.updates;
     let settings = settings(db);
+    let dev = dev_build(db);
     UpdateStatus {
-        installed: Some(u.installed.clone()),
-        installed_mode: true,
+        installed: (!dev).then(|| u.installed.clone()),
+        installed_mode: !dev,
         feed_configured: settings.url.is_some(),
-        trusted_keys: 1,
+        trusted_keys: trusted_keys(db),
         phase: u.phase.clone(),
         available: u.available.clone(),
         staged: u.staged.clone(),
@@ -179,9 +222,8 @@ impl MockInner {
         match request {
             Request::UpdateStatus => {}
             Request::UpdateCheck => {
-                if settings(db).url.is_none() {
-                    return Err(rpc_err(ErrorCode::Unavailable, "no update feed is configured: set updates.url"));
-                }
+                require_feed(db)?;
+                require_installed(db)?;
                 if busy(db) {
                     return Err(rpc_err(ErrorCode::Conflict, "an update operation is already running"));
                 }
@@ -202,11 +244,17 @@ impl MockInner {
                 });
             }
             Request::UpdateDownload => {
+                require_feed(db)?;
+                require_installed(db)?;
                 if busy(db) {
                     return Err(rpc_err(ErrorCode::Conflict, "an update operation is already running"));
                 }
                 let Some(release) = db.updates.available.clone() else {
-                    return Err(rpc_err(ErrorCode::Conflict, "no update is available: check for updates first"));
+                    // Like mlcd: with a release staged already there is nothing to do, with none it is NotFound.
+                    if db.updates.staged.is_some() {
+                        return Ok(Response::Update(status(db)));
+                    }
+                    return Err(rpc_err(ErrorCode::NotFound, "no release is available to download: check for updates first"));
                 };
                 db.updates.generation += 1;
                 let generation = db.updates.generation;
@@ -231,6 +279,8 @@ impl MockInner {
                             db.updates.phase = UpdatePhase::Staged;
                             db.updates.available = None;
                             db.updates.staged = Some(release.clone());
+                            // A "when idle" request was for the release the person saw.
+                            db.updates.armed = false;
                         }
                         inner.announce_update(&db);
                     }
@@ -239,20 +289,35 @@ impl MockInner {
                     tracing::warn!("mock: cannot start a download: {e}");
                 }
             }
-            Request::UpdateApply { .. } => {
+            Request::UpdateApply { when } => {
+                require_installed(db)?;
+                if db.updates.staged.is_none() {
+                    return Err(rpc_err(ErrorCode::NotFound, "no release is staged: check for updates first"));
+                }
                 if busy(db) {
                     return Err(rpc_err(ErrorCode::Conflict, "an update operation is already running"));
                 }
-                if db.updates.staged.is_none() {
-                    return Err(rpc_err(ErrorCode::Conflict, "no update is staged: download one first"));
-                }
                 db.updates.generation += 1;
                 let generation = db.updates.generation;
-                db.updates.phase = UpdatePhase::Applying;
-                self.announce_update(db);
-                Self::later(this, generation, pace(self) * 6, |inner, db| inner.finish_apply(db));
+                if when == ApplyWhen::WhenIdle && any_agent_busy(db) {
+                    // Like mlcd: nothing changes in the status; the apply starts once no agent is busy.
+                    db.updates.armed = true;
+                    Self::wait_for_idle(this, generation);
+                } else {
+                    db.updates.armed = false;
+                    db.updates.phase = UpdatePhase::Applying;
+                    self.announce_update(db);
+                    Self::later(this, generation, pace(self) * 6, |inner, db| inner.finish_apply(db));
+                }
             }
             Request::UpdateRollback => {
+                require_installed(db)?;
+                if db.updates.releases.iter().any(|r| r.previous && r.status == ReleaseStatus::Bad) {
+                    return Err(rpc_err(
+                        ErrorCode::Conflict,
+                        "the previous release failed an earlier activation and is marked bad, so there is nothing to go back to; install another release instead",
+                    ));
+                }
                 if busy(db) {
                     return Err(rpc_err(ErrorCode::Conflict, "an update operation is already running"));
                 }
@@ -270,8 +335,10 @@ impl MockInner {
                 });
                 for r in db.updates.releases.iter_mut() {
                     if r.id == from.id {
+                        // What sub-zero does: the release that was left is `previous` again, and bad.
                         r.status = ReleaseStatus::Bad;
                         r.active = false;
+                        r.previous = true;
                     } else if r.id == previous.id {
                         r.active = true;
                         r.previous = false;
@@ -281,9 +348,17 @@ impl MockInner {
                 if let Some(r) = db.updates.releases.iter().find(|r| r.id == previous.id) {
                     self.sz_emit(SzEvent::ReleaseChanged(r.clone()));
                 }
+                let left = db.updates.releases.iter().find(|r| r.id == from.id).cloned();
+                if let Some(r) = left {
+                    self.sz_emit(SzEvent::ReleaseChanged(r));
+                }
                 self.sz_emit(SzEvent::ReleaseRolledBack { from: from.id, to: previous.id, reason: "rolled back on request".into() });
             }
             Request::UpdateCancel => {
+                if db.updates.armed {
+                    db.updates.armed = false;
+                    db.updates.generation += 1;
+                }
                 if matches!(db.updates.phase, UpdatePhase::Checking | UpdatePhase::Downloading { .. }) {
                     db.updates.generation += 1;
                     db.updates.phase = if db.updates.staged.is_some() { UpdatePhase::Staged } else { UpdatePhase::Idle };
@@ -293,6 +368,38 @@ impl MockInner {
             other => return Err(rpc_err(ErrorCode::BadRequest, format!("not an update request: {other:?}"))),
         }
         Ok(Response::Update(status(db)))
+    }
+
+    /// Poll until no agent is busy, then apply (a cancel, a download or another apply ends the wait).
+    fn wait_for_idle(this: &Arc<MockInner>, generation: u64) {
+        let weak = Arc::downgrade(this);
+        let poll = Duration::from_millis(50).max(pace(this));
+        let spawned = std::thread::Builder::new().name("mock-update".into()).spawn(move || {
+            loop {
+                std::thread::sleep(poll);
+                let Some(inner) = weak.upgrade() else { return };
+                let mut db = inner.db.lock();
+                if db.updates.generation != generation || !db.updates.armed {
+                    return;
+                }
+                if any_agent_busy(&db) {
+                    continue;
+                }
+                db.updates.armed = false;
+                db.updates.phase = UpdatePhase::Applying;
+                inner.announce_update(&db);
+                drop(db);
+                std::thread::sleep(pace(&inner) * 6);
+                let mut db = inner.db.lock();
+                if db.updates.generation == generation {
+                    inner.finish_apply(&mut db);
+                }
+                return;
+            }
+        });
+        if let Err(e) = spawned {
+            tracing::warn!("mock: cannot wait for idle agents: {e}");
+        }
     }
 
     /// The end of an apply: the staged release becomes the installed one.

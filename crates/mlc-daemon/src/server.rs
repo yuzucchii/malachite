@@ -136,7 +136,9 @@ async fn connection(core: Arc<Core>, stream: UnixStream) {
             }
         };
         let immediate = match &request {
-            Request::Hello { .. } => {
+            Request::Hello { client, build, .. } => {
+                // Only logged (debug): a client is never refused for its build (docs/specs/updates.md §3.4).
+                crate::hello::note_client(client, build.as_ref());
                 hello = true;
                 Some(Ok(Response::Hello {
                     protocol_version: PROTOCOL_VERSION,

@@ -58,6 +58,13 @@ pub enum Cmd {
     },
     /// Daemon, projects, agents, permissions and sign-in at a glance.
     Status,
+    /// Versions of this mlc, the running mlcd and sub-zero, and whether they fit together.
+    Version,
+    /// Releases: status, check, download, apply, rollback, install-local, verify, keys.
+    Update {
+        #[command(subcommand)]
+        cmd: crate::update::UpdateCmd,
+    },
     /// Sign in to a provider (opens the browser for OAuth).
     Login {
         /// openai | xai | claude-code | custom:<name>

@@ -339,6 +339,10 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
                 if key == lifecycle::MAX_ONLINE_SETTING {
                     core.apply_online_cap().await;
                 }
+                if key.starts_with("updates.") {
+                    // The update status embeds these settings: an open Updates page must see the change.
+                    crate::updates::publish(core);
+                }
             }
             Response::Ok
         }

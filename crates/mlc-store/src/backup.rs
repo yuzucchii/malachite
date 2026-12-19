@@ -8,8 +8,15 @@
 //! * If the snapshot cannot be taken the open fails with an error that names the cause, and the
 //!   database file has not been written to (the caller runs this before it changes any pragma).
 //! * The newest [`KEEP`] snapshots are kept. Only files named exactly like a snapshot are pruned.
-//! * `last-migration.json` is written atomically AFTER the migration committed, so its presence means
-//!   "this database was migrated from `from` and `backup` holds the previous state".
+//! * `last-migration.json` is written atomically right after the snapshot and BEFORE the first step
+//!   (marked `pending`), and again when the whole migration committed. So its presence means "this
+//!   database was, or was being, migrated from `from` and `backup` holds the previous state": a
+//!   migration that fails after its first step has left the database at an intermediate version that no
+//!   older release can open, and the rollback in sub-zero still finds the snapshot to restore.
+//! * A migration that keeps failing takes ONE snapshot, not one per attempt: while a recent `pending`
+//!   marker covers the database's version and its snapshot still exists, the next attempt reuses it (a
+//!   new snapshot would be of a half-migrated database and would replace the good one in the marker).
+//!   Old snapshots are pruned before a new one is added, so repeated failures cannot fill the disk.
 //! * Concurrent openers (threads or processes) serialise on an advisory lock file in `backups/`, and
 //!   re-read the version under it: exactly one of them snapshots and migrates, the others find the
 //!   work done. The lock is taken only when a migration is pending.
@@ -40,6 +47,8 @@ const LOCK_FILE: &str = ".migrate.lock";
 const TMP_SNAPSHOT: &str = ".snapshot.tmp";
 const TMP_MARKER: &str = ".last-migration.json.tmp";
 const LOCK_TIMEOUT: Duration = Duration::from_secs(120);
+/// A `pending` marker older than this is not resumed: the database may have been used since.
+const RESUME_WINDOW_MS: u64 = 60 * 60 * 1000;
 
 /// Content of `<db dir>/backups/last-migration.json`.
 ///
@@ -61,6 +70,27 @@ pub struct LastMigration {
 pub fn read_last_migration(dir: &Path) -> Option<LastMigration> {
     let path = dir.join(BACKUPS_DIR).join(LAST_MIGRATION_FILE);
     let meta = std::fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > 64 * 1024 {
+        return None;
+    }
+    serde_json::from_slice(&std::fs::read(&path).ok()?).ok()
+}
+
+/// What is on disk: [`LastMigration`] plus `pending`. Readers that only know the four stable fields ignore it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct MarkerFile {
+    from: u32,
+    to: u32,
+    backup: String,
+    ms: u64,
+    /// The migration was started and has not committed completely (yet).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pending: bool,
+}
+
+fn read_marker_file(dir: &Path) -> Option<MarkerFile> {
+    let path = dir.join(LAST_MIGRATION_FILE);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
     if !meta.is_file() || meta.len() > 64 * 1024 {
         return None;
     }
@@ -95,14 +125,41 @@ pub(crate) fn prepare(conn: &Connection, db_path: &Path) -> Result<Option<Pendin
     let lock = take_lock(&dir).map_err(|e| failure(&ctx(&format!("locking {}", dir.display())), e))?;
 
     // Someone else may have migrated while we waited for the lock.
-    let from = schema::user_version(conn)?;
-    if !needs_backup(from) {
+    let seen = schema::user_version(conn)?;
+    if !needs_backup(seen) {
         return Ok(None);
     }
-    let ms = now_ms();
-    let backup = dir.join(format!("malachite-v{from}-{ms}.db"));
+    let now = now_ms();
+
+    // An earlier attempt started this very migration and did not finish it (a step failed, mlcd was killed
+    // while it migrated a big database): its snapshot is the state before ANY step ran. Keep it.
+    if let Some(m) = read_marker_file(&dir)
+        && m.pending
+        && m.from <= seen
+        && seen < m.to
+        && now.saturating_sub(m.ms) <= RESUME_WINDOW_MS
+        && std::fs::symlink_metadata(&m.backup).is_ok_and(|md| md.is_file() && md.len() > 0)
+    {
+        let backup = PathBuf::from(&m.backup);
+        tracing::info!(from = m.from, seen, backup = %backup.display(), "resuming an unfinished migration with its earlier snapshot");
+        let marker = MarkerFile { to: SCHEMA_VERSION, ms: now, pending: true, ..m.clone() };
+        write_marker(&dir, &marker).map_err(|e| failure(&ctx("writing the migration marker"), e))?;
+        return Ok(Some(Pending { from: m.from, backup, dir, _lock: lock }));
+    }
+
+    // Make room first: a snapshot is a full copy of the database.
+    let referenced = read_marker_file(&dir).map(|m| PathBuf::from(m.backup));
+    prune(&dir, referenced.as_deref(), KEEP.saturating_sub(1));
+    let from = seen;
+    let backup = dir.join(format!("malachite-v{from}-{now}.db"));
     snapshot(conn, &dir, &backup).map_err(|e| failure(&ctx(&format!("writing {}", backup.display())), e))?;
     tracing::info!(from, backup = %backup.display(), "took a database snapshot before migrating");
+    // Before the first step: whatever the steps do from here, rollback knows which snapshot belongs to them.
+    let marker = MarkerFile { from, to: SCHEMA_VERSION, backup: backup.to_string_lossy().into_owned(), ms: now, pending: true };
+    if let Err(e) = write_marker(&dir, &marker) {
+        let _ = std::fs::remove_file(&backup);
+        return Err(failure(&ctx("writing the migration marker"), e));
+    }
     Ok(Some(Pending { from, backup, dir, _lock: lock }))
 }
 
@@ -110,16 +167,17 @@ impl Pending {
     /// The migration committed: write `last-migration.json` and prune old snapshots. Failures only
     /// warn: the database is already migrated and a daemon that refuses to start would be worse.
     pub(crate) fn finish(self) {
-        let marker = LastMigration {
+        let marker = MarkerFile {
             from: self.from,
             to: SCHEMA_VERSION,
             backup: self.backup.to_string_lossy().into_owned(),
             ms: now_ms(),
+            pending: false,
         };
         if let Err(e) = write_marker(&self.dir, &marker) {
             tracing::warn!(error = %e, dir = %self.dir.display(), "could not write {LAST_MIGRATION_FILE}");
         }
-        prune(&self.dir, &self.backup);
+        prune(&self.dir, Some(&self.backup), KEEP);
     }
 }
 
@@ -195,7 +253,7 @@ fn snapshot(conn: &Connection, dir: &Path, target: &Path) -> io::Result<()> {
     result
 }
 
-fn write_marker(dir: &Path, marker: &LastMigration) -> io::Result<()> {
+fn write_marker(dir: &Path, marker: &MarkerFile) -> io::Result<()> {
     let tmp = dir.join(TMP_MARKER);
     let _ = std::fs::remove_file(&tmp);
     let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
@@ -222,9 +280,9 @@ fn parse_snapshot_name(name: &str) -> Option<(u32, u64)> {
     Some((v.parse().ok()?, ms.parse().ok()?))
 }
 
-/// Keep the newest [`KEEP`] snapshots (and always `keep_always`); delete the other files whose name
+/// Keep the newest `keep` snapshots (and always `keep_always`); delete the other files whose name
 /// matches the snapshot pattern. Anything else in the directory is not ours and stays.
-fn prune(dir: &Path, keep_always: &Path) {
+fn prune(dir: &Path, keep_always: Option<&Path>, keep: usize) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut found: Vec<((u64, u32), PathBuf)> = entries
         .flatten()
@@ -235,8 +293,8 @@ fn prune(dir: &Path, keep_always: &Path) {
         })
         .collect();
     found.sort_by_key(|f| std::cmp::Reverse(f.0)); // newest first
-    for (_, path) in found.into_iter().skip(KEEP) {
-        if path != keep_always
+    for (_, path) in found.into_iter().skip(keep) {
+        if Some(path.as_path()) != keep_always
             && let Err(e) = std::fs::remove_file(&path)
         {
             tracing::warn!(error = %e, path = %path.display(), "could not prune an old database snapshot");

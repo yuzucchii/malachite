@@ -1,6 +1,7 @@
 //! Updates in the app (docs/specs/updates.md §9): Settings → *Updates & About* and the status-bar chip.
 //!
-//! * [`Chip`] is the status-bar indicator: "Update ready" (a verified release waits to be applied), "Update
+//! * [`Chip`] is the status-bar indicator: "Updating…" (a release is being switched in, which can take the whole
+//!   drain of busy agents), "Update ready" (a verified release waits to be applied), "Update
 //!   available" (a newer release was found, not downloaded yet) or "mlcd needs restart" (the running daemon
 //!   was started from a binary that has been replaced). It opens the page. The root renders it from its
 //!   `StatusSnapshot`, so deriving it must stay cheap ([`Chip::of`] reads flags and clones one version string).
@@ -26,7 +27,7 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Task, Window, div, px, relative,
 };
 use mlc_protocol::build::Compat;
-use mlc_protocol::subzero::{ReleaseInfo, SUBZERO_PROTOCOL_VERSION, SzRequest, SzResponse, UiBuild, UiOrigin};
+use mlc_protocol::subzero::{ReleaseInfo, ReleaseStatus, SUBZERO_PROTOCOL_VERSION, SzRequest, SzResponse, UiBuild, UiOrigin};
 use mlc_protocol::{ApplyWhen, BuildInfo, Millis, ReleaseSummary, Request, Response, UpdateOutcome, UpdatePhase, UpdateStatus, now_ms};
 use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, Markdown, icons as ic};
 use mlc_ui_state::{AppStore, StoreState};
@@ -43,6 +44,8 @@ pub(super) const NOTES_LIMIT: usize = 16_000;
 /// The status-bar indicator for updates. At most one is shown; the order is the order of what a person can act on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Chip {
+    /// A release is being switched in (carries its version). mlcd restarts and the app may reload.
+    Applying(String),
     /// A verified release waits for [Apply] (carries its version).
     Ready(String),
     /// A newer release exists (carries its version).
@@ -57,6 +60,10 @@ impl Chip {
         if !s.connection.is_connected() {
             return None;
         }
+        if s.update.phase == UpdatePhase::Applying {
+            let version = s.update.staged.as_ref().map(|r| r.version.clone()).unwrap_or_default();
+            return Some(Chip::Applying(version));
+        }
         if s.update_ready()
             && let Some(staged) = &s.update.staged
         {
@@ -70,6 +77,7 @@ impl Chip {
 
     pub(super) fn label(&self) -> &'static str {
         match self {
+            Chip::Applying(_) => "Updating…",
             Chip::Ready(_) => "Update ready",
             Chip::Available(_) => "Update available",
             Chip::DaemonStale => "mlcd needs restart",
@@ -78,6 +86,7 @@ impl Chip {
 
     pub(super) fn icon(&self) -> &'static str {
         match self {
+            Chip::Applying(_) => ic::REFRESH,
             Chip::Ready(_) => ic::CHECK,
             Chip::Available(_) => ic::DOWNLOAD,
             Chip::DaemonStale => ic::REFRESH,
@@ -90,6 +99,8 @@ impl Chip {
     /// Tooltip and accessible label.
     pub(super) fn tip(&self) -> String {
         match self {
+            Chip::Applying(v) if v.is_empty() => "A release is being applied · mlcd restarts and the app may reload · Open Updates & About".into(),
+            Chip::Applying(v) => format!("Applying {v} · mlcd restarts and the app may reload · Open Updates & About"),
             Chip::Ready(v) => format!("Update ready · {v} is downloaded and verified · Open Updates & About"),
             Chip::Available(v) => format!("Update available · {v} · Open Updates & About"),
             Chip::DaemonStale => "mlcd is running an older build than the one installed · Open Updates & About to restart it".into(),
@@ -322,6 +333,40 @@ fn signature_label(release: Option<(&str, bool)>) -> String {
     }
 }
 
+/// Most key ids named in a line (a release is signed by one key, rarely by a few).
+const MAX_KEYS_SHOWN: usize = 4;
+
+/// [`signature_label`] naming the keys that signed it, so that it can be compared with the fingerprint the
+/// maintainer publishes (`mlc update status` prints the same ids).
+fn signature_text(signed: bool, signed_by: &[String], id: &str) -> String {
+    let label = signature_label(Some((id, signed)));
+    if !signed || signed_by.is_empty() {
+        return label;
+    }
+    let shown: Vec<&str> = signed_by.iter().take(MAX_KEYS_SHOWN).map(String::as_str).collect();
+    let more = signed_by.len().saturating_sub(MAX_KEYS_SHOWN);
+    let mut text = format!("{label} (key {}", shown.join(", "));
+    if more > 0 {
+        text.push_str(&format!(" and {more} more"));
+    }
+    text.push(')');
+    text
+}
+
+/// A build of the UI in words: what it is based on, its note, or (for an id sub-zero no longer lists) a short
+/// tail of the id. Build ids are ULIDs, which say nothing to a person.
+fn ui_build_label(builds: &[UiBuild], id: &str) -> String {
+    let short = |id: &str| if id.chars().count() > 12 { format!("…{}", id.chars().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<String>()) } else { id.to_string() };
+    let Some(b) = builds.iter().find(|b| b.id == id) else { return short(id) };
+    if let Some(built) = &b.built_against {
+        return format!("based on {}", built.version);
+    }
+    match b.note.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+        Some(note) => note.chars().take(60).collect(),
+        None => short(id),
+    }
+}
+
 /// The custom-UI line (spec §10.3): which UI is current and, for a custom one, what it is based on and
 /// whether the default has moved on. `None` while sub-zero has told us of no current build.
 fn ui_line(builds: &[UiBuild], release_version: Option<&str>) -> Option<String> {
@@ -383,6 +428,14 @@ fn headline(connected: bool, can_update: bool, st: &UpdateStatus) -> Headline {
             Tone::Warn,
             "This mlcd has no update service",
             "It predates updates. Restart mlcd so it runs the build that is installed.".into(),
+        );
+    }
+    if !st.installed_mode {
+        return h(
+            ic::INFO,
+            Tone::Neutral,
+            "This is a development build",
+            "Remote updates apply to installed releases only. To try them, import a build with: mlc update install-local <bin-dir>".into(),
         );
     }
     let restarts = |r: &ReleaseSummary| {
@@ -447,7 +500,8 @@ struct Controls {
 }
 
 fn controls(connected: bool, can_update: bool, st: &UpdateStatus) -> Controls {
-    let ready = connected && can_update;
+    // A development build (no installed release) is refused every update request by mlcd.
+    let ready = connected && can_update && st.installed_mode;
     let at_rest = matches!(st.phase, UpdatePhase::Idle | UpdatePhase::Staged | UpdatePhase::Failed { .. });
     Controls {
         check: ready && st.feed_configured && at_rest,
@@ -584,7 +638,8 @@ impl MalachiteRoot {
             body = body.child(self.notice_row(("updates:rollback-notice", "updates:rollback-notice-dismiss"), ic::WARNING, Tone::Warn, text, Do::DismissRollbackNotice, cx));
         }
         if let Some(n) = &s.subzero.ui_fallback {
-            let text = format!("Your custom UI {} no longer fits this release, so the default UI {} runs instead {}: {}", n.from, n.to, ago(n.at_ms, now), n.reason);
+            let (from, to) = (ui_build_label(&s.subzero.ui_builds, &n.from), ui_build_label(&s.subzero.ui_builds, &n.to));
+            let text = format!("Your custom UI ({from}) no longer fits this release, so the default UI ({to}) runs instead {}: {}", ago(n.at_ms, now), n.reason);
             body = body.child(self.notice_row(("updates:fallback-notice", "updates:fallback-notice-dismiss"), ic::INFO, Tone::Neutral, text, Do::DismissFallbackNotice, cx));
         }
 
@@ -593,7 +648,7 @@ impl MalachiteRoot {
             line()
                 .id("updates-headline")
                 .debug_selector(|| "updates:headline".into())
-                .role(Role::Group)
+                .role(Role::Status)
                 .aria_label(format!("{}. {}", head.title, head.detail))
                 .min_h(px(ROW_HEIGHT))
                 .px(px(ROW_INSET))
@@ -617,9 +672,8 @@ impl MalachiteRoot {
                         .debug_selector(|| "updates:progress".into())
                         .role(Role::ProgressIndicator)
                         .aria_label("Download progress")
-                        .aria_numeric_value(f64::from(p.unwrap_or(0)))
-                        .aria_min_numeric_value(0.)
-                        .aria_max_numeric_value(100.)
+                        // No number while the total is unknown: the bar is indeterminate, not at 0 %.
+                        .when_some(p, |d, p| d.aria_numeric_value(f64::from(p)).aria_min_numeric_value(0.).aria_max_numeric_value(100.))
                         .w_full()
                         .h(px(6.))
                         .rounded_full()
@@ -656,11 +710,13 @@ impl MalachiteRoot {
                 ))
             })
             .when(ctl.cancel, |r| r.child(self.update_button(Btn::new("updates:cancel", "Cancel", ic::STOP, Do::Cancel, "Stop the running check or download"), cx)))
-            .when(!connected || !can_update || !st.feed_configured, |r| {
+            .when(!connected || !can_update || !st.installed_mode || !st.feed_configured, |r| {
                 let why = if !connected {
                     "Not connected to mlcd"
                 } else if !can_update {
                     "This mlcd has no update service"
+                } else if !st.installed_mode {
+                    "A development build does not take remote updates (mlc update install-local)"
                 } else {
                     "No update feed is configured: set updates.url"
                 };
@@ -713,8 +769,19 @@ impl MalachiteRoot {
         }
         // Rolling back: to the release before the active one.
         let previous = s.subzero.previous_release();
-        let rollback_ok = connected && can_update && previous.is_some() && !busy && matches!(st.phase, UpdatePhase::Idle | UpdatePhase::Staged | UpdatePhase::Failed { .. });
+        // sub-zero never goes back to a release that failed an earlier activation (it is `previous` after every
+        // rollback, marked bad): offering it could only fail.
+        let previous_is_bad = previous.is_some_and(|p| p.status == ReleaseStatus::Bad);
+        let rollback_ok = connected
+            && can_update
+            && previous.is_some_and(|p| p.status != ReleaseStatus::Bad)
+            && !busy
+            && matches!(st.phase, UpdatePhase::Idle | UpdatePhase::Staged | UpdatePhase::Failed { .. });
         let rollback_text = match previous {
+            Some(p) if previous_is_bad => format!(
+                "The earlier release {} failed when it was last tried and is marked bad, so there is nothing safe to go back to. Install another release instead.",
+                p.id
+            ),
             Some(p) => format!("Go back to {}. mlcd restarts and the database is restored if the last update changed it.", p.id),
             None => "There is no earlier release to go back to.".into(),
         };
@@ -732,7 +799,15 @@ impl MalachiteRoot {
                 .child(if confirming {
                     line()
                         .gap(px(8.))
-                        .child(div().text_size(t.metrics.text_sm).font_weight(FontWeight::MEDIUM).child("Roll back now?"))
+                        .child(
+                            div()
+                                .id("updates-rollback-question")
+                                .role(Role::Alert)
+                                .aria_label("Roll back now? mlcd restarts and agents are interrupted.")
+                                .text_size(t.metrics.text_sm)
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Roll back now?"),
+                        )
                         .child(tagged(
                             "updates:rollback-no",
                             Button::new("updates-rollback-no", "Keep this release")
@@ -754,8 +829,8 @@ impl MalachiteRoot {
 
         // ── what is running ──
         let app = s.self_build();
-        let release = st.installed.as_ref().map(|r| (r.id.clone(), r.signed, r.channel.clone())).or_else(|| {
-            s.subzero.active_release().map(|r: &ReleaseInfo| (r.id.clone(), r.signed, r.channel.clone()))
+        let release = st.installed.as_ref().map(|r| (r.id.clone(), r.signed, r.channel.clone(), r.signed_by.clone())).or_else(|| {
+            s.subzero.active_release().map(|r: &ReleaseInfo| (r.id.clone(), r.signed, r.channel.clone(), r.signed_by.clone()))
         });
         let stale = s.daemon_is_stale();
         let (daemon_text, daemon_tone) = match (&s.daemon_build, connected) {
@@ -781,7 +856,14 @@ impl MalachiteRoot {
             .child(
                 fact(false, "mlcd", daemon_text, daemon_tone, false, cx).when(stale || matches!(compat, Compat::PeerUnknown | Compat::PeerTooOld { .. } | Compat::Degraded { .. }), |r| {
                     r.child(self.update_button(
-                        Btn::new("updates:restart-mlcd", "Restart mlcd", ic::REFRESH, Do::RestartDaemon, "Restart mlcd so it runs the build on disk").enabled(connected && !busy),
+                        Btn::new(
+                            "updates:restart-mlcd",
+                            "Restart mlcd",
+                            ic::REFRESH,
+                            Do::RestartDaemon,
+                            if s.update_busy() { super::compat_banner::RESTART_BLOCKED } else { "Restart mlcd so it runs the build on disk" },
+                        )
+                        .enabled(connected && !busy && !s.update_busy()),
                         cx,
                     ))
                 }),
@@ -789,7 +871,7 @@ impl MalachiteRoot {
             .child(fact(false, "sub-zero", subzero_text, Tone::Neutral, false, cx))
             .child(fact(false, "Compatibility", compat_text, compat_tone, false, cx));
         let (release_text, signed_tone) = match &release {
-            Some((id, signed, channel)) => (format!("{id} · {channel} channel · {}", signature_label(Some((id, *signed)))), if *signed { Tone::Good } else { Tone::Neutral }),
+            Some((id, signed, channel, keys)) => (format!("{id} · {channel} channel · {}", signature_text(*signed, keys, id)), if *signed { Tone::Good } else { Tone::Neutral }),
             None => (format!("No installed release · {}", signature_label(None)), Tone::Neutral),
         };
         versions = versions.child(fact(false, "Active release", release_text, signed_tone, false, cx));
@@ -884,7 +966,11 @@ impl MalachiteRoot {
         if !release.changes.is_empty() {
             meta.push(format!("restarts {}", release.changes.join(", ")));
         }
-        meta.push(if release.signed { "signed".into() } else { "not signed".to_string() });
+        meta.push(match (release.signed, release.signed_by.is_empty()) {
+            (true, false) => format!("signed by key {}", release.signed_by.iter().take(MAX_KEYS_SHOWN).cloned().collect::<Vec<_>>().join(", ")),
+            (true, true) => "signed".into(),
+            (false, _) => "not signed".to_string(),
+        });
         table(c)
             .child(
                 stack()
@@ -995,6 +1081,38 @@ mod tests {
         assert!(signature_label(None).starts_with("Local dev build"));
     }
 
+    #[test]
+    fn the_signature_names_the_keys_that_made_it() {
+        let keys = vec!["a1b2c3d4e5f60718".to_string()];
+        assert_eq!(signature_text(true, &keys, "0.2.0+abc"), "Signed by a trusted release key (key a1b2c3d4e5f60718)");
+        assert_eq!(signature_text(true, &[], "0.2.0+abc"), "Signed by a trusted release key");
+        assert!(signature_text(false, &keys, "0.2.0+abc").starts_with("Local dev build"), "an unsigned build names no key");
+        let many: Vec<String> = (0..7).map(|i| format!("k{i}")).collect();
+        let text = signature_text(true, &many, "x");
+        assert!(text.contains("k0, k1, k2, k3") && text.ends_with("and 3 more)"), "{text}");
+    }
+
+    #[test]
+    fn ui_builds_are_named_for_people_not_by_their_ulid() {
+        let mut based = ui(UiOrigin::Staged, false, Some("0.2.0"), None);
+        based.id = "01J9ZK3Q8W5X7R2T4V6Y8A0BCD".into();
+        let mut noted = ui(UiOrigin::Staged, false, None, None);
+        noted.id = "01J9ZK3Q8W5X7R2T4V6Y8A0XYZ".into();
+        noted.note = Some("  my tweaks ".into());
+        let builds = [based, noted];
+        assert_eq!(ui_build_label(&builds, "01J9ZK3Q8W5X7R2T4V6Y8A0BCD"), "based on 0.2.0");
+        assert_eq!(ui_build_label(&builds, "01J9ZK3Q8W5X7R2T4V6Y8A0XYZ"), "my tweaks");
+        assert_eq!(ui_build_label(&builds, "01J9ZK3Q8W5X7R2T4V6Y8A0QQQ"), "…8A0QQQ", "a build that is gone: the tail of its id");
+        assert_eq!(ui_build_label(&builds, "default"), "default", "a short id stays as it is");
+    }
+
+    #[test]
+    fn the_chip_shows_a_release_being_applied() {
+        assert_eq!(Chip::Applying("0.2.0".into()).label(), "Updating…");
+        assert!(Chip::Applying("0.2.0".into()).tip().contains("0.2.0"));
+        assert!(!Chip::Applying(String::new()).urgent());
+    }
+
     fn ui(origin: UiOrigin, current: bool, base: Option<&str>, behind: Option<&str>) -> UiBuild {
         let mut built = mlc_protocol::build::current("malachite-ui");
         if let Some(v) = base {
@@ -1032,11 +1150,17 @@ mod tests {
 
     #[test]
     fn the_headline_follows_the_state_of_the_service() {
-        let idle = UpdateStatus { feed_configured: true, trusted_keys: 1, ..Default::default() };
+        let idle = UpdateStatus { installed_mode: true, feed_configured: true, trusted_keys: 1, ..Default::default() };
         assert_eq!(headline(false, true, &idle).tone, Tone::Warn);
         assert_eq!(headline(true, false, &idle).title, "This mlcd has no update service");
-        assert_eq!(headline(true, true, &UpdateStatus::default()).title, "Remote updates are off");
-        assert_eq!(headline(true, true, &UpdateStatus { feed_configured: true, ..Default::default() }).title, "Updates cannot be verified");
+        let installed = UpdateStatus { installed_mode: true, ..Default::default() };
+        assert_eq!(headline(true, true, &installed).title, "Remote updates are off");
+        assert_eq!(headline(true, true, &UpdateStatus { feed_configured: true, ..installed }).title, "Updates cannot be verified");
+        // A development build says so, and points to install-local, whatever else is configured.
+        let dev = UpdateStatus { installed_mode: false, feed_configured: true, trusted_keys: 1, ..Default::default() };
+        let h = headline(true, true, &dev);
+        assert_eq!(h.title, "This is a development build");
+        assert!(h.detail.contains("mlc update install-local"), "{}", h.detail);
         assert_eq!(headline(true, true, &idle).title, "Not checked yet");
         assert_eq!(headline(true, true, &UpdateStatus { last_check_ms: Some(1), ..idle.clone() }).title, "Malachite is up to date");
         let found = UpdateStatus { available: Some(ReleaseSummary { download_bytes: 41_943_040, changes: vec!["mlcd".into()], ..release("0.2.0") }), ..idle.clone() };
@@ -1057,8 +1181,10 @@ mod tests {
 
     #[test]
     fn the_controls_follow_the_phase() {
-        let base = UpdateStatus { feed_configured: true, trusted_keys: 1, ..Default::default() };
+        let base = UpdateStatus { installed_mode: true, feed_configured: true, trusted_keys: 1, ..Default::default() };
         assert_eq!(controls(true, true, &base), Controls { check: true, download: false, apply: false, cancel: false });
+        let dev = UpdateStatus { installed_mode: false, available: Some(release("0.2.0")), staged: Some(release("0.2.0")), ..base.clone() };
+        assert_eq!(controls(true, true, &dev), Controls { check: false, download: false, apply: false, cancel: false }, "mlcd refuses all of them in a dev build");
         assert!(!controls(false, true, &base).check && !controls(true, false, &base).check, "no connection / no service");
         assert!(!controls(true, true, &UpdateStatus::default()).check, "no feed");
         let available = UpdateStatus { available: Some(release("0.2.0")), ..base.clone() };

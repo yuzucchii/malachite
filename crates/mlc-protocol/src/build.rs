@@ -360,7 +360,7 @@ mod tests {
     fn the_text_constants_match_the_numbers() {
         assert_eq!(API_LEVEL.to_string(), API_LEVEL_STR);
         assert_eq!(MIN_PEER_API.to_string(), MIN_PEER_API_STR);
-        assert!(MIN_PEER_API <= API_LEVEL);
+        const { assert!(MIN_PEER_API <= API_LEVEL) };
     }
 
     #[test]

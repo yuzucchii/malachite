@@ -26,6 +26,8 @@ pub mod room;
 pub mod schedule; // C3
 pub mod style;
 pub mod subzero;
+pub mod update;
+pub mod version;
 
 pub use cli::Cli;
 pub use commands::{Ctx, run};

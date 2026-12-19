@@ -65,6 +65,9 @@ pub(super) struct StatusSnapshot {
     pub(super) banner: Option<mlc_ui_state::Banner>,
     /// The "Update ready" / "Update available" / "mlcd needs restart" chip (`updates.rs`).
     pub(super) update: Option<super::updates::Chip>,
+    /// A check, download or activation is running: mlcd and the UI are being restarted by it or may be, so the
+    /// buttons that restart them are disabled (`MalachiteRoot::restart_blocked`; the snapshot makes the root re-draw them).
+    pub(super) update_busy: bool,
 }
 
 impl StatusSnapshot {
@@ -82,6 +85,7 @@ impl StatusSnapshot {
             subzero: store.subzero.is_connected().then(|| (store.subzero.procs.len(), store.subzero.attention().len())),
             banner: store.compat_banner(),
             update: super::updates::Chip::of(store),
+            update_busy: store.update_busy(),
         }
     }
 }

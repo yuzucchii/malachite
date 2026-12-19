@@ -5,8 +5,8 @@
 //! * What to say and which button to offer come from `StoreState::compat_banner`
 //!   ([`mlc_ui_state::Banner`]); this module only draws it and wires the button:
 //!   [`BannerAction::RestartDaemon`] → `AppStore::restart_daemon` (sub-zero restarts mlcd from the binary on
-//!   disk), [`BannerAction::RelaunchUi`] → sub-zero restarts the UI (`AppStore::ui_apply` of the build that is
-//!   current, which also re-runs the UI policy of §10.2), [`BannerAction::OpenUpdates`] → Settings → Updates &
+//!   disk), [`BannerAction::RelaunchUi`] → sub-zero restarts the UI (`AppStore::restart_ui`, `SzRequest::RestartUi`,
+//!   which re-runs the custom-versus-default policy of §10.2 and records no acceptance of a build), [`BannerAction::OpenUpdates`] → Settings → Updates &
 //!   About.
 //! * The root re-renders only when its [`super::status::StatusSnapshot`] changes, so the banner is part of it.
 //! * Dismissal lasts for the session and for that very condition: it is forgotten when the connection comes
@@ -22,7 +22,6 @@ use gpui::{
     AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, Task, div, px,
 };
-use mlc_protocol::subzero::{UiBuild, UiOrigin};
 use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, IconButton, icons};
 use mlc_ui_state::{Banner, BannerAction, BannerSeverity, ConnectionState};
 use mlc_ui_theme::{ActiveTheme as _, Theme};
@@ -96,20 +95,8 @@ fn action_label(action: BannerAction) -> Option<(&'static str, &'static str)> {
     })
 }
 
-/// The UI build to hand to sub-zero's `ApplyUiBuild`, which restarts the UI onto it (the existing way to ask
-/// for a restart). A shipped build restarts as it is. A custom build that is current is left alone only when
-/// there is no default build to go to: otherwise the restart goes to the newest default UI, because a custom
-/// build that is too old for mlcd cannot be fixed by running it again (and applying it would record it as
-/// explicitly accepted, which pins it against the release policy of §10.2). Custom builds are never deleted:
-/// the one that was current becomes `previous` and can be applied again.
-fn relaunch_target(builds: &[UiBuild]) -> Option<String> {
-    let current = builds.iter().find(|b| b.current)?;
-    if current.origin == UiOrigin::Shipped {
-        return Some(current.id.clone());
-    }
-    let newest_default = builds.iter().filter(|b| b.origin == UiOrigin::Shipped).max_by_key(|b| b.created_ms);
-    Some(newest_default.unwrap_or(current).id.clone())
-}
+/// Why "Restart mlcd" is disabled while an update runs.
+pub(super) const RESTART_BLOCKED: &str = "A release is being applied: mlcd is restarted by it. A second restart now could make it fail its health check.";
 
 /// What the button says while its request runs.
 fn working_label(action: BannerAction) -> &'static str {
@@ -142,6 +129,7 @@ impl MalachiteRoot {
         let c = &t.colors;
         let (bg, border, ink, icon) = tint(banner.severity, t);
         let working = self.banner.working;
+        let blocked = self.restart_blocked(cx);
         let mut message: SharedString = banner.message.clone().into();
         if let Some(failed) = &self.banner.failed {
             message = format!("{} It did not work: {failed}", banner.message).into();
@@ -153,8 +141,8 @@ impl MalachiteRoot {
                 Button::new("compat-banner-action", if busy { working_label(action) } else { label })
                     .variant(ButtonVariant::Outline)
                     .size(ButtonSize::Sm)
-                    .disabled(working.is_some())
-                    .tooltip(description)
+                    .disabled(working.is_some() || (action == BannerAction::RestartDaemon && blocked))
+                    .tooltip(if action == BannerAction::RestartDaemon && blocked { RESTART_BLOCKED } else { description })
                     .on_click(cx.listener(move |root, _, window, cx| root.compat_action(action, window, cx))),
             )
         });
@@ -192,6 +180,10 @@ impl MalachiteRoot {
         )
     }
 
+    /// A check, download or activation is running. sub-zero restarts mlcd (and health-checks it) by itself in the
+    /// middle of an activation; a restart asked for now would race it (spec §7).
+    pub(super) fn restart_blocked(&self, cx: &gpui::App) -> bool { self.store.read(cx).update_busy() }
+
     /// Close the banner for this session (it returns on the next connect while the condition holds).
     pub(super) fn dismiss_compat_banner(&mut self, cx: &mut Context<Self>) {
         if let Some(banner) = self.status.banner.clone() {
@@ -211,18 +203,9 @@ impl MalachiteRoot {
                 return;
             }
             BannerAction::None => return,
+            BannerAction::RestartDaemon if self.restart_blocked(cx) => return,
             BannerAction::RestartDaemon => self.store.update(cx, |s, cx| s.restart_daemon(cx)),
-            BannerAction::RelaunchUi => {
-                let current = relaunch_target(&self.store.read(cx).subzero.ui_builds);
-                match current {
-                    Some(id) => self.store.update(cx, |s, cx| s.ui_apply(id, cx)),
-                    None => {
-                        self.banner.failed = Some("sub-zero has no UI build to restart; quit and open Malachite again.".into());
-                        cx.notify();
-                        return;
-                    }
-                }
-            }
+            BannerAction::RelaunchUi => self.store.update(cx, |s, cx| s.restart_ui(cx)),
         };
         self.banner.working = Some(action);
         self.banner.failed = None;
@@ -274,33 +257,6 @@ mod tests {
         assert!(ui.connection(&ConnectionState::Disconnected { error: "gone".into() }), "a dismissal was forgotten");
         assert!(ui.dismissed.is_none() && ui.failed.is_none() && ui.working.is_none());
         assert!(!ui.connection(&ConnectionState::Connected), "nothing left to forget");
-    }
-
-    fn build(id: &str, origin: UiOrigin, created_ms: u64, current: bool) -> UiBuild {
-        UiBuild {
-            id: id.into(),
-            path: std::path::PathBuf::from("/b").join(id),
-            created_ms,
-            status: mlc_protocol::subzero::UiBuildStatus::Good,
-            current,
-            previous: false,
-            note: None,
-            origin,
-            built_against: None,
-            release: None,
-            behind_release: None,
-        }
-    }
-
-    #[test]
-    fn a_relaunch_restarts_the_shipped_ui_and_leaves_a_custom_one_for_the_default() {
-        assert_eq!(relaunch_target(&[]), None);
-        assert_eq!(relaunch_target(&[build("a", UiOrigin::Shipped, 1, false)]), None, "nothing is current");
-        let shipped = [build("old", UiOrigin::Shipped, 1, false), build("new", UiOrigin::Shipped, 5, true)];
-        assert_eq!(relaunch_target(&shipped).as_deref(), Some("new"), "a shipped build restarts as it is");
-        let custom = [build("mine", UiOrigin::Staged, 9, true), build("old", UiOrigin::Shipped, 1, false), build("new", UiOrigin::Shipped, 5, false)];
-        assert_eq!(relaunch_target(&custom).as_deref(), Some("new"));
-        assert_eq!(relaunch_target(&custom[..1]).as_deref(), Some("mine"), "no default to go to: restart the custom one");
     }
 
     #[test]

@@ -4498,7 +4498,6 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "diffy",
- "futures",
  "libc",
  "mlc-protocol",
  "reqwest",
@@ -4509,7 +4508,9 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "toml 0.9.12+spec-1.1.0",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -4649,6 +4650,7 @@ dependencies = [
  "gpui",
  "mlc-client",
  "mlc-protocol",
+ "mlc-store",
  "parking_lot",
  "regex",
  "serde_json",

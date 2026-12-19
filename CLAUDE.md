@@ -17,6 +17,8 @@ cargo test -p mlc-policy parse::        # tests matching a filter
 cargo test -p mlc-daemon --test e2e -- --nocapture
 cargo run -p mlc-subzero --bin subzero -- install  # LaunchAgent (the user runs this; Malachite refuses to run without it)
 cargo run -p mlc-cli --bin mlc -- status
+cargo run -p mlc-cli --bin mlc -- version          # also: <binary> --build-info; mlc update status|check|apply|…
+cargo build --release -p mlc-release --features sign  # the maintainer's `mlc-release` tool (keygen/manifest/sign/verify)
 cargo run -p mlc-ui-app --bin malachite            # launcher: asks sub-zero to run malachite-ui
 cargo run -p mlc-ui-app --bin malachite-ui         # the GUI itself, unsupervised
 cargo run -p mlc-ui-app --bin malachite -- --mock  # desktop app on in-memory mock data
@@ -42,7 +44,12 @@ cargo run -p mlc-vcs --bin mlc-vcs-dev -- fsck <repo-dir>  # dev-only storage di
   contracts. Change them only additively; every other crate builds against them.
 * Core library crates don't depend on each other (exceptions: `providers → auth`,
   `claude-code → client`, `memory → index`). Only `mlc-daemon` wires them. `mlc-agent` reaches the outside
-  world only through its `AgentEnv` trait.
+  world only through its `AgentEnv` trait. `mlc-release` (signed releases, `docs/specs/updates.md`) depends only on
+  `mlc-protocol`; `mlc-daemon`, `mlc-cli` (feature `fetch`) and `mlc-subzero` (no `fetch`: no network code in the
+  supervisor) depend on it.
+* Build identity: the commit comes only from `MLC_GIT_COMMIT` at compile time (no build script), else `dev`. Bump
+  `API_LEVEL` only for a breaking wire change; an additive feature adds a `caps` string instead. Only sub-zero
+  switches `releases/current`; mlcd and `mlc` fetch, verify and stage.
 * UI layering: `theme ← kit ← {nav, chat}`. `workspace` depends only on theme. `state` holds entities
   (no views). `nav` and `chat` never import each other. `mlc-ui-app` is the only crate that knows them all.
   Widgets communicate only through `mlc-ui-state`'s `AppStore`.

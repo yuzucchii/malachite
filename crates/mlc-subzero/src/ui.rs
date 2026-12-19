@@ -467,6 +467,14 @@ impl UiBuilds {
         if let Some(id) = self.current_id() {
             let meta = self.read_meta(&id)?;
             let outdated_import = matches!((meta.shipped_mtime_ms, shipped_mtime), (Some(a), Some(b)) if a != b);
+            // Back in dev mode (no release is active any more, e.g. after a rollback of a first activation): a
+            // build that was imported for a release belongs to that release, not to `target/release`. Take the
+            // shipped binary again, so the dev workflow (rebuild, restart) works as before.
+            let left_release = shipped.is_some()
+                && self.release.lock().is_none()
+                && meta.origin() == UiOrigin::Shipped
+                && meta.release.is_some();
+            let outdated_import = outdated_import || left_release;
             if !outdated_import {
                 return Ok((id.clone(), self.binary_path(&id)));
             }

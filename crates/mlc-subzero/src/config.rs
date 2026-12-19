@@ -47,6 +47,9 @@ pub struct Config {
     pub schedule_run_timeout: Duration,
     /// Working directory of fired commands (`None` = the user's home).
     pub schedule_cwd: Option<PathBuf>,
+    /// Timings of release activation (health check, probation, ...). The defaults are the spec's; tests that start
+    /// sub-zero with an activation to take over ([`crate::releases::reconcile`]) set them here, before the start.
+    pub release_tuning: crate::releases::ReleaseTuning,
 }
 
 impl Config {
@@ -72,6 +75,7 @@ impl Config {
             schedule_tick: Duration::from_millis(500),
             schedule_run_timeout: Duration::from_millis(mlc_protocol::schedule::DEFAULT_RUN_TIMEOUT_MS),
             schedule_cwd: None,
+            release_tuning: crate::releases::ReleaseTuning::default(),
         }
     }
 

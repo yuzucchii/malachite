@@ -39,6 +39,10 @@ pub struct UpdateState {
     /// Highest manifest version ever accepted, per channel (anti-rollback).
     #[serde(default)]
     pub highest_seen: BTreeMap<String, String>,
+    /// `published_ms` of the latest publication seen of the version in `highest_seen`, per channel: two
+    /// publications of one version (a re-issue, or a replay of an earlier one) are ordered by it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub highest_published_ms: BTreeMap<String, u64>,
     /// Serial of the rotated key set stored in `trusted-keys.json`.
     #[serde(default)]
     pub keys_serial: u64,
@@ -200,12 +204,7 @@ impl UpdateState {
         out.format = STATE_FORMAT;
         check_state(&path, &out)?;
         if let Some(on_disk) = read_state(&path)? {
-            for (channel, version) in &on_disk.highest_seen {
-                if let Ok(version) = semver::Version::parse(version) {
-                    out.record_seen(channel, &version);
-                }
-            }
-            out.keys_serial = out.keys_serial.max(on_disk.keys_serial);
+            out.merge_floor(&on_disk);
         }
         let mut bytes = serde_json::to_vec_pretty(&out)?;
         bytes.push(b'\n');
@@ -221,6 +220,37 @@ impl UpdateState {
         let higher = self.highest_seen(channel).is_none_or(|h| version.cmp_precedence(&h) == std::cmp::Ordering::Greater);
         if higher {
             self.highest_seen.insert(channel.to_owned(), version.to_string());
+            // The publication date belonged to the version that was just overtaken.
+            self.highest_published_ms.remove(channel);
         }
+    }
+
+    /// Remember when the publication of `version` was made (never lowers it). Call after [`UpdateState::record_seen`];
+    /// ignored unless `version` is the highest seen of the channel.
+    pub fn record_published(&mut self, channel: &str, version: &semver::Version, published_ms: u64) {
+        if self.highest_seen(channel).is_some_and(|h| h.cmp_precedence(version) == std::cmp::Ordering::Equal) {
+            let slot = self.highest_published_ms.entry(channel.to_owned()).or_insert(0);
+            *slot = (*slot).max(published_ms);
+        }
+    }
+
+    /// The `published_ms` already seen for exactly this version (the highest seen of its channel), if any.
+    pub fn published_floor(&self, channel: &str, version: &semver::Version) -> Option<u64> {
+        let same = self.highest_seen(channel).is_some_and(|h| h.cmp_precedence(version) == std::cmp::Ordering::Equal);
+        if same { self.highest_published_ms.get(channel).copied() } else { None }
+    }
+
+    /// Fold what another copy of the state (the file, or a concurrent check) learned into this one: every memory
+    /// only moves forward (highest version and its publication date per channel, the key serial).
+    pub fn merge_floor(&mut self, other: &UpdateState) {
+        for (channel, version) in &other.highest_seen {
+            if let Ok(version) = semver::Version::parse(version) {
+                self.record_seen(channel, &version);
+                if let Some(published) = other.highest_published_ms.get(channel) {
+                    self.record_published(channel, &version, *published);
+                }
+            }
+        }
+        self.keys_serial = self.keys_serial.max(other.keys_serial);
     }
 }

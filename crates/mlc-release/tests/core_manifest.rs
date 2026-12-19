@@ -408,7 +408,6 @@ fn urls_must_be_absolute_https_without_credentials() {
         "https://example.com/a",
         "https://example.com",
         "https://cdn.example.com:8443/f/g?x=1&y=2#frag",
-        "https://127.0.0.1/x",
         "https://a-b.example.com/x",
         "https://example.com:65535/x",
         "https://example.com/%E2%9C%93",
@@ -437,6 +436,9 @@ fn urls_must_be_absolute_https_without_credentials() {
         "https://user@example.com/a",
         "https://user:pw@example.com/a",
         "https://trusted.com@evil.com/a",
+        // Addresses of any spelling and internal names (adversarial review 6): a signed url names a public host.
+        "https://127.0.0.1/x",
+        "https://localhost/x",
         "https://example.com\\@evil.com/",
         "https://example.com\\a",
         "https://exa mple.com/a",

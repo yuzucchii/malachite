@@ -1432,6 +1432,13 @@ impl AppStore {
         self.sz_request(SzRequest::ApplyUiBuild { id }, cx, |_| Ok(()), |_, _| false)
     }
 
+    /// Ask sub-zero to restart the UI (the compatibility banner's Relaunch): it re-runs the custom-versus-default
+    /// policy for the release that runs now and records no acceptance of a build, unlike `ui_apply`, which pins
+    /// the build it names.
+    pub fn restart_ui(&mut self, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        self.sz_request(SzRequest::RestartUi, cx, |_| Ok(()), |_, _| false)
+    }
+
     /// Switch back to the previous UI build.
     pub fn ui_rollback(&mut self, cx: &mut Context<Self>) -> Task<Result<(), String>> {
         self.sz_request(SzRequest::RollbackUi, cx, |_| Ok(()), |_, _| false)

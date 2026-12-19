@@ -166,6 +166,11 @@ impl From<ReleaseId> for String {
     }
 }
 
+/// Semver precedence of two version strings (build metadata ignored), `None` if either is not a version.
+pub fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    Some(semver::Version::parse(a).ok()?.cmp_precedence(&semver::Version::parse(b).ok()?))
+}
+
 /// `macos-aarch64`, `macos-x86_64`, or `unsupported-<os>-<arch>`.
 pub fn current_platform() -> String {
     match (std::env::consts::OS, std::env::consts::ARCH) {
@@ -202,8 +207,8 @@ pub fn check_artifact_path(p: &str) -> Result<()> {
     Ok(())
 }
 
-/// Is `url` an absolute `https` URL fit to fetch an artifact from? Only plain host names and IPv4 addresses
-/// (no IPv6 literals), an optional port, no credentials (`https://trusted@evil` shows the wrong host), only
+/// Is `url` an absolute `https` URL fit to fetch an artifact from? Only plain host names (no IP addresses of any
+/// spelling, no `localhost`/`.local`/`.internal`), an optional port, no credentials (`https://trusted@evil` shows the wrong host), only
 /// printable ASCII (anything else must be percent-encoded) and no backslash (some parsers read it as `/`).
 fn check_https_url(url: &str) -> std::result::Result<(), String> {
     if url.len() > MAX_URL_BYTES {
@@ -246,6 +251,18 @@ fn check_https_url(url: &str) -> std::result::Result<(), String> {
         if !ok {
             return Err(format!("{} is not a valid host name", show(host)));
         }
+    }
+    // A signed artifact comes from a named host on the public internet, never from an address: a URL parser reads a
+    // host whose last label is a number (`2130706433`, `0x7f.1`, `0177.0.0.1`) as an IPv4 address, and loopback,
+    // private and link-local addresses would make the updater probe the user's own machine and network.
+    let last = host.rsplit('.').next().unwrap_or(host).to_ascii_lowercase();
+    let numeric = last.bytes().all(|b| b.is_ascii_digit()) || last.strip_prefix("0x").is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    if numeric {
+        return Err(format!("{} is an IP address; an artifact url must name a host", show(host)));
+    }
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || ["localhost", "local", "internal"].iter().any(|tld| lower.ends_with(&format!(".{tld}"))) {
+        return Err(format!("{} names this machine or an internal network", show(host)));
     }
     Ok(())
 }

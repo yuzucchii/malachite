@@ -5,7 +5,7 @@ use crate::format::*;
 use crate::lifetime::{self, Clock};
 use crate::room::*;
 use crate::style::*;
-use crate::{chat, daemon, mcp, out, out_json, outln, subzero};
+use crate::{chat, daemon, mcp, out, out_json, outln, subzero, update, version};
 use anyhow::{Context, Result, anyhow, bail};
 use mlc_client::subzero::SzClient;
 use mlc_client::{Client, ClientError};
@@ -50,8 +50,11 @@ impl Ctx {
     /// sub-zero to enable or restart the `mlcd` daemon and wait for it. The
     /// sub-zero connection is released as soon as mlcd answers.
     pub async fn client(&self, sz: SzClient) -> Result<Client> {
-        match Client::connect(&self.socket, daemon::CLIENT_NAME).await {
-            Ok(c) => Ok(c),
+        match Client::connect_as(&self.socket, daemon::CLIENT_NAME, Some(version::this_build())).await {
+            Ok(c) => {
+                version::warn_compat(&c);
+                Ok(c)
+            }
             Err(e @ ClientError::Connect { .. }) => {
                 if !self.autostart {
                     return Err(e.into());
@@ -63,6 +66,7 @@ impl Ctx {
                 let (c, how) = daemon::ensure_mlcd(&sz, &self.socket).await?;
                 drop(sz);
                 eprintln!("{}", dim(&format!("mlcd {}", how.describe())));
+                version::warn_compat(&c);
                 Ok(c)
             }
             Err(e) => Err(e.into()),
@@ -83,7 +87,11 @@ impl Ctx {
 pub async fn run(cli: Cli) -> Result<i32> {
     set_color(!cli.json && detect_color(cli.no_color));
     let ctx = Ctx::from_cli(&cli);
-    let kind = lifetime::kind_of(&cli.cmd);
+    let kind = match &cli.cmd {
+        // Downloading a release or waiting for a probation takes longer than a one-shot command may.
+        Cmd::Update { cmd } => update::kind(cmd),
+        other => lifetime::kind_of(other),
+    };
     ctx.clock.arm(kind);
     if let Cmd::Mcp { agent } = &cli.cmd {
         let id: AgentId = agent
@@ -103,6 +111,9 @@ pub async fn run(cli: Cli) -> Result<i32> {
 async fn run_cmd(ctx: &Ctx, cmd: Cmd) -> Result<i32> {
     match cmd {
         Cmd::Subzero { cmd } => subzero::cmd_subzero(ctx, cmd).await,
+        // Neither needs mlcd or sub-zero to be up: they say what they can reach.
+        Cmd::Version => version::cmd_version(ctx).await,
+        Cmd::Update { cmd } => update::cmd_update(ctx, cmd).await,
         // Names only: nothing to ask mlcd.
         Cmd::Ch {
             cmd: ChCmd::Icon { list: true, .. },
@@ -392,7 +403,13 @@ async fn dispatch(ctx: &Ctx, c: &Client, cmd: Cmd) -> Result<i32> {
         Cmd::Vcs { cmd } => cmd_vcs(ctx, c, cmd).await,
         Cmd::Memory { cmd } => crate::memory::run(ctx, c, cmd).await,
         Cmd::Schedule { cmd } => crate::schedule::run(ctx, c, cmd).await, // C3
-        Cmd::Daemon(_) | Cmd::Status | Cmd::Mcp { .. } | Cmd::Subzero { .. } | Cmd::Sz { .. } => {
+        Cmd::Daemon(_)
+        | Cmd::Status
+        | Cmd::Mcp { .. }
+        | Cmd::Subzero { .. }
+        | Cmd::Sz { .. }
+        | Cmd::Version
+        | Cmd::Update { .. } => {
             unreachable!("handled in run")
         }
     }
@@ -562,6 +579,8 @@ async fn cmd_daemon(ctx: &Ctx, sz: &SzClient, a: DaemonArgs) -> Result<i32> {
         (c, Some(how))
     };
     let v = daemon::daemon_version(&c).await;
+    // A restarted mlcd that still does not fit this build is worth a line.
+    version::warn_compat(&c);
     let started = how.is_none_or(|h| h.started());
     let what = match how {
         None => "restarted by sub-zero",
@@ -573,6 +592,7 @@ async fn cmd_daemon(ctx: &Ctx, sz: &SzClient, a: DaemonArgs) -> Result<i32> {
             "started": started,
             "how": what,
             "version": v,
+            "build": c.daemon_build(),
             "socket": ctx.socket,
             "log": paths::log_path(),
         }));
@@ -620,6 +640,7 @@ async fn cmd_status(ctx: &Ctx, sz: SzClient) -> Result<i32> {
         return Ok(1);
     };
     let version = daemon::daemon_version(&c).await;
+    version::warn_compat(&c);
     let cats = c.categories().await?;
     let agents = c.agents(None).await?;
     let perms: Vec<PermissionRequest> = permissions(&c, None)

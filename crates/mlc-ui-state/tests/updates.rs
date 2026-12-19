@@ -282,7 +282,7 @@ fn a_rollback_goes_back_and_says_so(cx: &mut TestAppContext) {
             }
             _ => {
                 pump(cx, &store, |s| s.update_ready());
-                store.update(cx, |s, cx| s.update_apply(ApplyWhen::WhenIdle, cx))
+                store.update(cx, |s, cx| s.update_apply(ApplyWhen::Now, cx))
             }
         };
         run(cx, t).unwrap();
@@ -298,11 +298,16 @@ fn a_rollback_goes_back_and_says_so(cx: &mut TestAppContext) {
         assert_eq!(s.subzero.release_rollback.as_ref().unwrap().to, old.id);
     });
 
-    // Nothing left to go back to: an error, reported.
+    // What sub-zero does: the release that was left is `previous` again, and marked bad, so there is nothing
+    // safe to go back to: an error, reported (and `Roll back` is not offered, see the app's tests).
+    store.read_with(cx, |s, _| {
+        let previous = s.subzero.previous_release().expect("the release that was left");
+        assert_eq!((previous.version.as_str(), previous.status), ("0.2.0", ReleaseStatus::Bad));
+    });
     let t = store.update(cx, |s, cx| s.update_rollback(cx));
     let err = run(cx, t).unwrap_err();
-    assert!(err.contains("no previous release"), "{err}");
-    assert!(store.read_with(cx, |s, _| s.last_error.as_deref().is_some_and(|e| e.contains("no previous release"))));
+    assert!(err.contains("marked bad"), "{err}");
+    assert!(store.read_with(cx, |s, _| s.last_error.as_deref().is_some_and(|e| e.contains("marked bad"))));
 }
 
 #[gpui::test]
@@ -310,11 +315,11 @@ fn the_wrong_step_is_refused_and_reported(cx: &mut TestAppContext) {
     let store = ready(cx, mock());
     let t = store.update(cx, |s, cx| s.update_download(cx));
     let err = run(cx, t).unwrap_err();
-    assert!(err.contains("no update is available"), "{err}");
+    assert!(err.contains("no release is available to download"), "{err}");
     assert!(store.read_with(cx, |s, _| s.last_error.is_some()), "a download that cannot start is a toast");
     store.update(cx, |s, cx| s.clear_error(cx));
     let t = store.update(cx, |s, cx| s.update_apply(ApplyWhen::Now, cx));
-    assert!(run(cx, t).unwrap_err().contains("no update is staged"));
+    assert!(run(cx, t).unwrap_err().contains("no release is staged"));
     assert_eq!(store.read_with(cx, |s, _| s.update.phase.clone()), UpdatePhase::Idle);
 }
 
@@ -469,4 +474,106 @@ fn notices_can_be_dismissed_through_the_store(cx: &mut TestAppContext) {
         s.dismiss_release_rollback(cx);
     });
     store.read_with(cx, |s, _| assert!(s.subzero.ui_fallback.is_none() && s.subzero.release_rollback.is_none()));
+}
+
+// ───────────────────────────── the mock answers like mlcd ─────────────────────────────
+
+fn mock_without_agents() -> Arc<MockSource> {
+    Arc::new(MockSource::with_options(MockOptions { word_delay: Duration::ZERO, seed_demo: false, permission_every: 0 }))
+}
+
+fn refusal(src: &MockSource, request: Request) -> String {
+    match futures::executor::block_on(src.call(request)) {
+        Err(e) => e,
+        Ok(r) => panic!("expected a refusal, got {r:?}"),
+    }
+}
+
+/// mlcd (tests `download_without_anything_available_is_not_found` and `apply_needs_a_staged_release_and_sub_zero`
+/// in mlc-daemon): nothing to download and nothing staged are `NotFound`, the code the store's `is_not_found`
+/// looks for.
+#[test]
+fn nothing_to_download_and_nothing_staged_are_not_found_like_in_the_daemon() {
+    let src = mock();
+    for request in [Request::UpdateDownload, Request::UpdateApply { when: ApplyWhen::Now }, Request::UpdateApply { when: ApplyWhen::WhenIdle }] {
+        let e = refusal(&src, request.clone());
+        assert!(is_not_found(&e), "the daemon answers NotFound to {request:?}, the mock answered: {e}");
+    }
+}
+
+/// The schema the mock's releases claim is the real one (the mock cannot depend on the store itself).
+#[test]
+fn the_mock_claims_the_schema_of_the_real_store() {
+    let src = mock();
+    let Ok(Response::Update(st)) = futures::executor::block_on(src.call(Request::UpdateStatus)) else { panic!() };
+    assert_eq!(st.installed.unwrap().store_schema, mlc_store::SCHEMA_VERSION);
+}
+
+/// The states a fresh mock cannot show are reachable through two settings.
+#[test]
+fn a_development_build_and_a_build_without_keys_can_be_shown_on_the_mock() {
+    let src = mock();
+    let status = |src: &MockSource| match futures::executor::block_on(src.call(Request::UpdateStatus)) {
+        Ok(Response::Update(st)) => st,
+        other => panic!("{other:?}"),
+    };
+    let fresh = status(&src);
+    assert!(fresh.installed_mode && fresh.trusted_keys == 1 && fresh.feed_configured, "documented defaults: {fresh:?}");
+    let set = |key: &str, value: serde_json::Value| futures::executor::block_on(src.call(Request::SetSetting { key: key.into(), value })).unwrap();
+    set("mock.trusted_keys", serde_json::json!(0));
+    assert_eq!(status(&src).trusted_keys, 0);
+    set("mock.dev_build", serde_json::json!(true));
+    let dev = status(&src);
+    assert!(!dev.installed_mode && dev.installed.is_none(), "{dev:?}");
+    for request in [Request::UpdateCheck, Request::UpdateDownload, Request::UpdateApply { when: ApplyWhen::Now }, Request::UpdateRollback] {
+        let e = refusal(&src, request.clone());
+        assert!(e.starts_with("Unavailable:") && e.contains("development build"), "{request:?}: {e}");
+    }
+}
+
+/// `Apply { WhenIdle }` honours the agents: with a busy one nothing happens (like mlcd), `Cancel` withdraws the
+/// request, and with none busy it applies at once.
+#[gpui::test]
+fn apply_when_idle_waits_for_busy_agents_and_cancel_withdraws_it(cx: &mut TestAppContext) {
+    let src = mock();
+    let store = ready(cx, src);
+    assert!(store.read_with(cx, |s, _| s.agents.values().any(|a| a.state.lifecycle() == mlc_protocol::lifecycle::Lifecycle::Busy)), "the demo has a busy agent");
+    for step in 0..2 {
+        let t = if step == 0 {
+            store.update(cx, |s, cx| s.update_check(cx))
+        } else {
+            pump(cx, &store, |s| s.update.available.is_some());
+            store.update(cx, |s, cx| s.update_download(cx))
+        };
+        run(cx, t).unwrap();
+    }
+    pump(cx, &store, |s| s.update_ready());
+    let t = store.update(cx, |s, cx| s.update_apply(ApplyWhen::WhenIdle, cx));
+    run(cx, t).unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    cx.run_until_parked();
+    assert_eq!(store.read_with(cx, |s, _| s.update.phase.clone()), UpdatePhase::Staged, "a busy agent keeps it waiting");
+    let t = store.update(cx, |s, cx| s.update_cancel(cx));
+    run(cx, t).unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+    cx.run_until_parked();
+    assert!(store.read_with(cx, |s, _| s.update.installed.as_ref().is_some_and(|i| i.version != "0.2.0")), "withdrawn: nothing was applied");
+}
+
+#[gpui::test]
+fn apply_when_idle_applies_at_once_when_no_agent_is_busy(cx: &mut TestAppContext) {
+    let store = ready(cx, mock_without_agents());
+    for step in 0..2 {
+        let t = if step == 0 {
+            store.update(cx, |s, cx| s.update_check(cx))
+        } else {
+            pump(cx, &store, |s| s.update.available.is_some());
+            store.update(cx, |s, cx| s.update_download(cx))
+        };
+        run(cx, t).unwrap();
+    }
+    pump(cx, &store, |s| s.update_ready());
+    let t = store.update(cx, |s, cx| s.update_apply(ApplyWhen::WhenIdle, cx));
+    run(cx, t).unwrap();
+    pump(cx, &store, |s| s.update.installed.as_ref().is_some_and(|i| i.version == "0.2.0") && s.update.phase == UpdatePhase::Idle);
 }

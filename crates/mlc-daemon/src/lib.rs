@@ -132,7 +132,7 @@ impl Daemon {
         }
 
         core.restore_agents().await;
-        // C2: default routing.toml / agents/chordinator.md (written once), then every project's @chordinator.
+        // C2: default routing.toml / agents/chordinator.md (written if missing, kept current), then every project's @chordinator.
         chordinator::write_defaults(&core.cfg);
         chordinator::ensure_all(&core).await;
         subzero::start(&core);

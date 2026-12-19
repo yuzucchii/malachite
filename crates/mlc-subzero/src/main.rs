@@ -159,6 +159,10 @@ fn install(home: Option<PathBuf>) -> anyhow::Result<i32> {
     let exe = std::env::current_exe()
         .and_then(|p| p.canonicalize())
         .context("cannot locate the subzero binary")?;
+    // Run from inside a release (`releases/<id>/bin/subzero`, what §7.9 tells the user to do after an update),
+    // the LaunchAgent must name the stable `releases/current/bin/subzero`: a versioned directory goes away when
+    // old releases are pruned, and sub-zero would then never move on to a newer release.
+    let exe = mlc_subzero::releases::launch_agent_binary(&data_dir, &exe);
     let bin_dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
 
     let set = mlc_subzero::daemons::DaemonSet::new(data_dir.join("daemons"));

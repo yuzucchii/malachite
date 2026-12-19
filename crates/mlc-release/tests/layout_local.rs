@@ -202,3 +202,41 @@ fn only_the_local_source_can_be_unsigned() {
     let meta: mlc_release::layout::ReleaseMeta = serde_json::from_slice(&fs::read(fx.rel.dir(&id(&local.id)).join("meta.json")).expect("read")).expect("json");
     assert!(matches!(meta.source, Source::Local { .. }));
 }
+
+#[test]
+fn importing_the_same_build_again_repairs_a_damaged_release() {
+    let fx = Fx::new();
+    let src = tempfile::tempdir().expect("tempdir");
+    build_dir(src.path(), "0.7.3", "abcdef123456", "s1");
+    let info = fx.rel.import_local(src.path()).expect("import");
+    let id = id(&info.id);
+    fx.rel.reverify(&id).expect("clean");
+
+    // Bit rot (or anything else with the user's rights): one installed binary no longer matches.
+    force_write(&fx.rel.dir(&id).join("bin/mlcd"), b"rotten");
+    assert!(fx.rel.reverify(&id).is_err(), "precondition: the installed copy is damaged");
+
+    // The source build is intact: installing it again must leave an intact, activatable release.
+    let again = fx.rel.import_local(src.path()).expect("re-import");
+    assert_eq!(again.id, info.id);
+    fx.rel.reverify(&id).expect("the re-import replaced the damaged files");
+    assert!(!names(fx.rel.root()).iter().any(|n| n.starts_with('.') && n != ".lock"), "no leftovers: {:?}", names(fx.rel.root()));
+
+    // An intact release is simply handed back (and keeps its history).
+    fx.rel.set_status(&id, ReleaseStatus::Good).expect("status");
+    assert_eq!(fx.rel.import_local(src.path()).expect("again").status, ReleaseStatus::Good);
+}
+
+#[test]
+fn a_damaged_release_that_is_current_is_not_replaced_under_its_processes() {
+    let fx = Fx::new();
+    let src = tempfile::tempdir().expect("tempdir");
+    build_dir(src.path(), "0.7.3", "abcdef123456", "s1");
+    let info = fx.rel.import_local(src.path()).expect("import");
+    let id = id(&info.id);
+    fx.rel.switch_current(&id).expect("switch");
+    force_write(&fx.rel.dir(&id).join("bin/mlcd"), b"rotten");
+    assert!(fx.rel.import_local(src.path()).is_err());
+    assert!(fx.rel.remove(&id).is_err());
+    assert_eq!(fs::read(fx.rel.dir(&id).join("bin/mlcd")).expect("read"), b"rotten");
+}

@@ -58,8 +58,10 @@ pub(crate) fn prompt_file(cfg: &DaemonConfig) -> PathBuf { cfg.data_dir.join("ag
 pub(crate) fn default_routing_toml() -> String {
     let list = |v: &[&str]| v.iter().map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(", ");
     format!(
-        r##"# Where a message that names no agent goes (Malachite wrote this file once and never
-# changes it; it is read on every message, so edits apply at once).
+        r##"# Where a message that names no agent goes (it is read on every message, so edits apply at once).
+# Malachite keeps this file up to date: your edits are merged with a new default, and when
+# they cannot be merged yours stays untouched and the new default is left beside it as
+# routing.toml.new.
 #
 #   1. its channel has a default agent below -> that agent
 #   2. agents live in the room                -> them
@@ -384,6 +386,11 @@ impl Core {
         if !self.may_forward(me, target.id) {
             unclaim();
             return Err(RpcError::new(ErrorCode::Conflict, format!("too many hand-offs to {at} in a short time; wait for it to answer")));
+        }
+        // While quiesced for an update no turn may start; refuse before the hand-off is shown in the room.
+        if let Err(e) = crate::quiesce::refuse_if_quiesced(self) {
+            unclaim();
+            return Err(e);
         }
         let ids: Vec<String> = memory.iter().map(|m| format!("{m:?}")).collect();
         let shown = if ids.is_empty() { task.to_string() } else { format!("{task}\n\nMemory: {}", ids.join(", ")) };

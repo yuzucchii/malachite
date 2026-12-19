@@ -95,6 +95,42 @@ pub fn key_id(public: &[u8; 32]) -> String {
     id
 }
 
+/// The `y` coordinates (little endian, sign bit cleared) of the eight points of order dividing 8 on the Ed25519
+/// curve: the identity (`y = 1`), `y = -1`, the two of `y = 0` and the four of order 8. Under any of them the
+/// verification equation `[S]B = R + [k]A` can be met without the secret key (for the identity, `R = identity,
+/// S = 0` verifies for every message), so such a key must never be trusted.
+const SMALL_ORDER_Y: [[u8; 32]; 5] = [
+    [0; 32],
+    {
+        let mut y = [0u8; 32];
+        y[0] = 1;
+        y
+    },
+    [
+        0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98, 0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53,
+        0xfc, 0x05,
+    ],
+    [
+        0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67, 0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac,
+        0x03, 0x7a,
+    ],
+    {
+        let mut y = [0xffu8; 32];
+        y[0] = 0xec;
+        y[31] = 0x7f;
+        y
+    },
+];
+
+/// A public key that must not be trusted: a small-order point, or an encoding whose `y` is not below the field
+/// prime `2^255 - 19` (a non-canonical spelling of another point).
+fn is_degenerate_point(public: &[u8; 32]) -> bool {
+    let mut y = *public;
+    y[31] &= 0x7f;
+    let non_canonical = y[31] == 0x7f && y[1..31].iter().all(|&b| b == 0xff) && y[0] >= 0xed;
+    non_canonical || SMALL_ORDER_Y.contains(&y)
+}
+
 impl TrustedKey {
     /// The raw public key if this entry is well formed: a supported `alg`, canonical base64 of exactly 32
     /// bytes, and a `keyid` equal to [`key_id`] of those bytes. Says nothing about the validity window.
@@ -108,6 +144,9 @@ impl TrustedKey {
         }
         let raw = B64.decode(self.public.as_bytes()).ok()?;
         let public: [u8; 32] = raw.try_into().ok()?;
+        if is_degenerate_point(&public) {
+            return None;
+        }
         (key_id(&public) == self.keyid).then_some(public)
     }
 
@@ -202,6 +241,23 @@ impl KeyStatement {
         let threshold = usize::try_from(self.threshold).unwrap_or(usize::MAX);
         if threshold == 0 || threshold > self.keys.len() {
             return Err(bad(format!("threshold {} does not fit {} keys", self.threshold, self.keys.len())));
+        }
+        Ok(())
+    }
+
+    /// A set nobody can sign with is a trap: once stored it would replace the old keys, every manifest would fail
+    /// and no corrective statement could ever be signed. So a statement is only acceptable when at least
+    /// `threshold` distinct keys of the new set are usable at `now_ms` (inside their window, well formed).
+    /// Run after [`KeyStatement::check_shape`].
+    pub fn check_can_sign(&self, now_ms: u64) -> Result<()> {
+        let set = TrustedKeys { format: 1, serial: self.serial, threshold: self.threshold, keys: self.keys.clone() };
+        let usable = set.usable(now_ms).len();
+        if usable < set.required() {
+            return Err(ReleaseError::BadKeys(format!(
+                "the new key set needs {} signing key(s) but only {usable} of its {} keys can sign right now (check their validity windows)",
+                set.required(),
+                self.keys.len()
+            )));
         }
         Ok(())
     }

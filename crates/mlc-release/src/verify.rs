@@ -189,7 +189,8 @@ pub fn verify_manifest(trusted: &TrustedKeys, manifest_bytes: &[u8], sig_bytes: 
 /// §5.5: verify a rotation statement against the currently effective set.
 ///
 /// The statement is returned only after its signature checks out against `effective`, its shape is valid
-/// ([`KeyStatement::check_shape`]) and `issued_ms` is not in the future beyond [`DEFAULT_CLOCK_SKEW_MS`].
+/// ([`KeyStatement::check_shape`]), `issued_ms` is not in the future beyond [`DEFAULT_CLOCK_SKEW_MS`], and the new
+/// set can sign right now ([`KeyStatement::check_can_sign`]: a set nobody could sign with is never accepted).
 /// The caller must still require `statement.serial > effective.serial` (a replayed old statement is
 /// authentic but must not be applied).
 pub fn verify_key_statement(effective: &TrustedKeys, bytes: &[u8], sig_bytes: &[u8], now_ms: u64) -> Result<KeyStatement> {
@@ -212,6 +213,7 @@ pub fn verify_key_statement(effective: &TrustedKeys, bytes: &[u8], sig_bytes: &[
     if statement.issued_ms > now_ms.saturating_add(DEFAULT_CLOCK_SKEW_MS) {
         return Err(ReleaseError::FromTheFuture);
     }
+    statement.check_can_sign(now_ms)?;
     Ok(statement)
 }
 

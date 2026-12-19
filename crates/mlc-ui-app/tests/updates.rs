@@ -238,11 +238,11 @@ fn a_daemon_that_is_too_old_gets_a_restart_button(cx: &mut TestAppContext) {
     banner_case(cx, Some(daemon(0, 0, caps::DAEMON)), restart_mlcd());
 }
 
-/// The app is the old side: the button restarts the UI through sub-zero (the mock's current UI build).
+/// The app is the old side: the button restarts the UI through sub-zero's `RestartUi` (re-runs the custom-versus-
+/// default policy, records no acceptance of a build; `ApplyUiBuild` would pin the build it names).
 #[gpui::test]
 fn an_app_that_is_too_old_gets_a_relaunch_button(cx: &mut TestAppContext) {
-    let apply_current = Request::Subzero { request: SzRequest::ApplyUiBuild { id: "2026-12-15-7c1e".into() } };
-    banner_case(cx, Some(daemon(1, 99, caps::DAEMON)), apply_current);
+    banner_case(cx, Some(daemon(1, 99, caps::DAEMON)), Request::Subzero { request: SzRequest::RestartUi });
 }
 
 #[gpui::test]
@@ -322,9 +322,9 @@ fn the_chip_follows_the_update_state_and_opens_the_page(cx: &mut TestAppContext)
     assert!(shown(vcx, "status:update"), "update available");
     push(vcx, &store, &fake, UpdateStatus { staged: Some(release("0.2.0")), phase: UpdatePhase::Staged, ..status() });
     assert!(shown(vcx, "status:update"), "update ready");
-    // While sub-zero switches releases there is nothing left to offer.
+    // While sub-zero switches releases (which can last the whole drain) the chip says so; there is nothing to offer.
     push(vcx, &store, &fake, UpdateStatus { staged: Some(release("0.2.0")), phase: UpdatePhase::Applying, ..status() });
-    assert!(!shown(vcx, "status:update"));
+    assert!(shown(vcx, "status:update"), "the chip says that a release is being applied");
     push(vcx, &store, &fake, status());
     assert!(!shown(vcx, "status:update"), "nothing to do");
 
@@ -642,4 +642,141 @@ fn the_showcase_mock_has_a_working_updates_page(cx: &mut TestAppContext) {
     click(vcx, "updates:check");
     pump(vcx, &store, |s| s.update.available.is_some() && s.update.phase == UpdatePhase::Idle);
     assert!(shown(vcx, "updates:download") && shown(vcx, "updates:notes"));
+}
+
+// ───────────────────────────── regressions of the integration review ─────────────────────────────
+
+/// A daemon that has the update service but lacks `channel-icons`: the banner offers "Restart mlcd" and so does
+/// the page.
+fn degraded_daemon() -> Arc<Fake> {
+    Fake::new(Some(daemon(1, 1, &[caps::MANAGE_V1, caps::UPDATES_V1, caps::BUILD_INFO, caps::QUIESCE])))
+}
+
+fn applying() -> UpdateStatus { UpdateStatus { staged: Some(release("0.2.0")), phase: UpdatePhase::Applying, ..status() } }
+
+/// While sub-zero switches releases it restarts mlcd itself and health-checks the new one (§7 steps 4 and 5).
+/// A second restart from the page races that and can fail the health check (a spurious rollback).
+#[gpui::test]
+fn the_page_does_not_offer_a_daemon_restart_while_a_release_is_being_applied(cx: &mut TestAppContext) {
+    let fake = degraded_daemon();
+    let store = init(cx, &fake);
+    let (root, vcx) = open_page(cx);
+    // Control: at rest the very same click sends the restart (so the click below does reach the button).
+    push(vcx, &store, &fake, UpdateStatus { staged: Some(release("0.2.0")), phase: UpdatePhase::Staged, ..status() });
+    let at = reveal(vcx, "updates:restart-mlcd");
+    vcx.simulate_click(at, Modifiers::none());
+    vcx.run_until_parked();
+    assert!(fake.saw(&restart_mlcd()), "control: the restart button works at rest");
+    fake.seen.lock().unwrap().clear();
+    pump(vcx, &store, |_| true);
+
+    push(vcx, &store, &fake, applying());
+    assert!(root.read_with(vcx, |r, _| r.is_settings_open()));
+    let at = reveal(vcx, "updates:restart-mlcd");
+    vcx.simulate_click(at, Modifiers::none());
+    vcx.run_until_parked();
+    assert!(root.read_with(vcx, |r, _| r.is_settings_open()), "the click landed on the page, not on the backdrop");
+    assert!(
+        !fake.saw(&restart_mlcd()),
+        "`Restart mlcd` went to sub-zero in the middle of an activation (phase Applying); the buttons that would race it are disabled, this one is not"
+    );
+}
+
+#[gpui::test]
+fn the_banner_does_not_restart_mlcd_while_a_release_is_being_applied(cx: &mut TestAppContext) {
+    let fake = degraded_daemon();
+    let store = init(cx, &fake);
+    let (_root, vcx) = open_root(cx);
+    push(vcx, &store, &fake, applying());
+    assert!(shown(vcx, "compat-banner:action"));
+    click(vcx, "compat-banner:action");
+    assert!(!fake.saw(&restart_mlcd()), "the banner's Restart mlcd raced the activation that is restarting mlcd");
+}
+
+/// The protocol says `SzRequest::RestartUi` is "what the compatibility banner's Relaunch uses": it re-runs the
+/// custom-versus-default policy and records no acceptance of a build. `ApplyUiBuild` (what the banner sends) pins
+/// the build it names against the release policy, which is what `RestartUi` was added to avoid.
+#[gpui::test]
+fn the_relaunch_button_restarts_the_ui_through_restart_ui(cx: &mut TestAppContext) {
+    let fake = Fake::new(Some(daemon(1, 99, caps::DAEMON)));
+    init(cx, &fake);
+    let (_root, vcx) = open_root(cx);
+    assert!(shown(vcx, "compat-banner:action"));
+    click(vcx, "compat-banner:action");
+    let sent: Vec<Request> = fake.seen.lock().unwrap().iter().filter(|r| matches!(r, Request::Subzero { .. })).cloned().collect();
+    assert!(
+        sent.contains(&Request::Subzero { request: SzRequest::RestartUi }),
+        "the banner did not send RestartUi; sub-zero saw {sent:?}"
+    );
+}
+
+/// `installed_mode` is false for a developer's build: mlcd refuses `UpdateCheck` there ("this mlcd runs from a
+/// development build ..."). The page enables Check now (it never reads `installed_mode`), so the first thing a
+/// developer who sets `updates.url` sees is an error.
+#[gpui::test]
+fn check_now_is_not_offered_to_a_dev_build(cx: &mut TestAppContext) {
+    let fake = Fake::fitting();
+    let store = init(cx, &fake);
+    let (_root, vcx) = open_page(cx);
+    push(vcx, &store, &fake, UpdateStatus { installed_mode: false, feed_configured: true, trusted_keys: 1, ..Default::default() });
+    click(vcx, "updates:check");
+    assert!(
+        !fake.saw(&Request::UpdateCheck),
+        "Check now sent a request that a dev-mode mlcd always refuses (spec §4.2: remote updates are not applied to a dev setup)"
+    );
+}
+
+fn press(cx: &mut VisualTestContext, selector: &str) {
+    let at = reveal(cx, selector);
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn rel(id: &str, status: subzero_release::ReleaseStatus, active: bool, previous: bool, installed_ms: u64) -> subzero_release::ReleaseInfo {
+    subzero_release::ReleaseInfo {
+        id: id.into(),
+        version: id.split('+').next().unwrap().into(),
+        commit: "c".into(),
+        channel: "stable".into(),
+        status,
+        active,
+        previous,
+        installed_ms,
+        ..Default::default()
+    }
+}
+
+mod subzero_release {
+    pub use mlc_protocol::subzero::{ReleaseInfo, ReleaseStatus};
+}
+
+/// After every rollback (by hand or automatic) sub-zero's `previous` link names the release that was just left,
+/// which is marked `Bad`, and sub-zero refuses to go back to a `Bad` release ("will not go back to it"). The
+/// page keeps offering "Go back to <that release>"; the only thing that button can do is fail (and leave mlcd's
+/// status in `Failed`).
+#[gpui::test]
+fn roll_back_is_not_offered_when_the_previous_release_is_marked_bad(cx: &mut TestAppContext) {
+    use subzero_release::ReleaseStatus::{Bad, Good};
+    let fake = Fake::fitting();
+    let store = init(cx, &fake);
+    let (_root, vcx) = open_page(cx);
+    push(vcx, &store, &fake, status());
+    fake.emit(Event::Subzero(SzEvent::ReleaseChanged(rel("0.3.0+aaa", Good, true, false, 30))));
+    fake.emit(Event::Subzero(SzEvent::ReleaseChanged(rel("0.2.0+bbb", Good, false, true, 20))));
+    pump(vcx, &store, |s| s.subzero.previous_release().is_some_and(|p| p.id == "0.2.0+bbb"));
+
+    // Control: a healthy previous release can be gone back to (the page asks first).
+    press(vcx, "updates:rollback");
+    assert!(shown(vcx, "updates:rollback-yes"), "control: the question is asked for a good previous release");
+    press(vcx, "updates:rollback-no");
+    assert!(!shown(vcx, "updates:rollback-yes"));
+
+    // The release that was left after a rollback: `previous`, and `Bad`.
+    fake.emit(Event::Subzero(SzEvent::ReleaseChanged(rel("0.2.0+bbb", Bad, false, true, 20))));
+    pump(vcx, &store, |s| s.subzero.previous_release().is_some_and(|p| p.status == Bad));
+    press(vcx, "updates:rollback");
+    assert!(
+        !shown(vcx, "updates:rollback-yes"),
+        "the page asks \"Roll back now?\" for a release that sub-zero marked Bad and will refuse"
+    );
 }

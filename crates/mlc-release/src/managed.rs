@@ -43,9 +43,15 @@ pub struct Managed {
     base_dir: PathBuf,
 }
 
-/// Read a regular file without following a symlink. `None` when it does not exist.
+/// Largest input (each of the base, the user's file and the new default) that is merged line by line.
+const MAX_MERGE_BYTES: usize = 256 << 10;
+/// Most lines in one merge input; bounds the worst case of the diff.
+const MAX_MERGE_LINES: usize = 8_000;
+
+/// Read a regular file without following a symlink or blocking on a FIFO planted in its place (`O_NONBLOCK`).
+/// `None` when it does not exist.
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
-    let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path) {
+    let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) if e.raw_os_error() == Some(libc::ELOOP) => return Err(ReleaseError::Other(format!("{} is a symlink; managed files must be regular files", path.display()))),
@@ -155,8 +161,20 @@ impl Managed {
         let (Ok(b), Ok(o), Ok(t)) = (std::str::from_utf8(base_bytes), std::str::from_utf8(&current), std::str::from_utf8(new_default)) else {
             return conflict();
         };
+        // The line diff is O(N*D): a file that shares nothing with the base (pasted over, generated) makes it run for
+        // minutes on a large input, and mlcd syncs these files while it starts. Managed files are small settings
+        // and prompts; anything beyond the bound is kept as a conflict, which is always safe.
+        if [b, o, t].iter().any(|text| text.len() > MAX_MERGE_BYTES || text.lines().count() > MAX_MERGE_LINES) {
+            return conflict();
+        }
         match diffy::merge(b, o, t) {
             Ok(merged) => {
+                // A clean line merge can still be a broken file (a key listed twice by two hunks that do not
+                // overlap). For a TOML file that the user's copy parsed as, the result must parse too; otherwise the
+                // user's file stays untouched and the new default goes next to it.
+                if rel_name.ends_with(".toml") && toml::from_str::<toml::Table>(o).is_ok() && toml::from_str::<toml::Table>(&merged).is_err() {
+                    return conflict();
+                }
                 if merged.as_bytes() != current {
                     write_atomic(target, merged.as_bytes(), mode)?;
                 }

@@ -51,6 +51,13 @@ pub struct ReleaseMeta {
     #[serde(default)]
     pub activated_ms: Option<u64>,
     pub source: Source,
+    /// SHA-256 of the `release.json` that was verified at install time (signed releases). `reverify` compares the
+    /// stored file with it, so a manifest rewritten after the fact cannot keep the "signed" label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
+    /// SHA-256 of the `release.json.sig` kept with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_sha256: Option<String>,
 }
 
 /// `<home>/releases`.
@@ -94,6 +101,8 @@ pub struct Staging {
 const MAX_META_BYTES: u64 = 64 << 10;
 /// A staging directory untouched for this long, and not locked, is abandoned.
 const STALE_STAGING: Duration = Duration::from_secs(10 * 60);
+/// How many of the newest installed releases [`Releases::prune`] keeps, besides `current` and `previous`.
+pub const KEEP_RELEASES: usize = 3;
 const STAGING_LOCK: &str = ".staging.lock";
 /// File names that belong to the release itself; an artifact may not use them.
 const RESERVED: [&str; 3] = ["release.json", "release.json.sig", "meta.json"];
@@ -113,9 +122,10 @@ fn mkdir_private(path: &Path) -> std::io::Result<()> {
     fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
 }
 
-/// Read a regular file without following a symlink, refusing anything larger than `max`.
+/// Read a regular file without following a symlink or blocking on a FIFO planted in its place (`O_NONBLOCK`:
+/// `open(2)` of a FIFO with no writer would otherwise hang forever), refusing anything larger than `max`.
 fn read_bounded(path: &Path, max: u64) -> Result<Vec<u8>> {
-    let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path)?;
+    let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
     let md = file.metadata()?;
     if !md.is_file() {
         return other(format!("{} is not a regular file", path.display()));
@@ -406,6 +416,10 @@ impl Staging {
                 if sig_bytes.is_empty() || keyids.is_empty() {
                     return other("a signed release needs its signature file and the key ids that verified it");
                 }
+                // "Signed" is a label for bytes that were verified: the signature file must at least be one.
+                if serde_json::from_slice::<crate::keys::SignatureFile>(sig_bytes).is_err() {
+                    return other("a signed release needs a signature file in the release.json.sig format; this one is not");
+                }
                 if self.id != manifest.id()? {
                     return other(format!("staging {} does not match the manifest's release {}", self.id, manifest.id()?));
                 }
@@ -446,7 +460,16 @@ impl Staging {
 
         // The audit trail.
         let installed_ms = now_ms();
-        let meta = ReleaseMeta { id: self.id.to_string(), status: ReleaseStatus::Staged, installed_ms, activated_ms: None, source: source.clone() };
+        let signed = matches!(source, Source::Signed { .. });
+        let meta = ReleaseMeta {
+            id: self.id.to_string(),
+            status: ReleaseStatus::Staged,
+            installed_ms,
+            activated_ms: None,
+            source: source.clone(),
+            manifest_sha256: signed.then(|| crate::verify::sha256_hex(manifest_bytes)),
+            signature_sha256: signed.then(|| crate::verify::sha256_hex(sig_bytes)),
+        };
         write_new(&self.dir.join("release.json"), manifest_bytes, 0o444)?;
         if !sig_bytes.is_empty() {
             write_new(&self.dir.join("release.json.sig"), sig_bytes, 0o444)?;
@@ -471,14 +494,22 @@ impl Staging {
         let final_dir = releases.dir(&self.id);
         match fs::symlink_metadata(&final_dir) {
             Ok(_) => {
-                let (existing_meta, existing) = releases.load_release(&self.id).map_err(|_| ReleaseError::Other(format!("release {} already exists and cannot be read; remove it first", self.id)))?;
-                let same = existing.artifacts == manifest.artifacts && existing.version == manifest.version && existing.commit == manifest.commit;
-                if !same {
-                    return other(format!("release {} is already installed with different content; refusing to replace it", self.id));
+                // An installed copy that is intact is kept (re-staging is idempotent). One that is damaged or
+                // unreadable can never be activated, and installing the same release again must repair it: it is
+                // replaced by the verified copy staged here. Different content under the same id is refused only
+                // when the installed copy is itself intact (a real conflict, not bit rot).
+                let intact = releases.load_release(&self.id).ok().filter(|_| releases.reverify(&self.id).is_ok());
+                if let Some((existing_meta, existing)) = intact {
+                    let same = existing.artifacts == manifest.artifacts && existing.version == manifest.version && existing.commit == manifest.commit;
+                    if !same {
+                        return other(format!("release {} is already installed with different content; refusing to replace it", self.id));
+                    }
+                    // Same bytes: keep what is installed (its status and history), drop the staging copy.
+                    let (cur, prev) = (releases.current(), releases.previous());
+                    return Ok(releases.info(&existing_meta, &existing, cur.as_ref(), prev.as_ref()));
                 }
-                // Same bytes: keep what is installed (its status and history), drop the staging copy.
-                let (cur, prev) = (releases.current(), releases.previous());
-                return Ok(releases.info(&existing_meta, &existing, cur.as_ref(), prev.as_ref()));
+                tracing::warn!(release = %self.id, "the installed copy does not match its manifest; replacing it with the verified one");
+                releases.remove(&self.id)?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
@@ -717,9 +748,11 @@ impl Releases {
         m.validate()?;
         let id = ReleaseId::parse(&format!("{version}+dev{digest12}"))?;
 
-        // Already imported with the very same bytes: nothing to do.
+        // Already imported with the very same bytes *and still intact*: nothing to do. A damaged copy falls through:
+        // `commit` replaces it with the fresh, verified one, so importing again repairs a release.
         if let Ok((_, existing)) = self.load_release(&id)
             && existing.artifacts == m.artifacts
+            && self.reverify(&id).is_ok()
         {
             return self.get(&id);
         }
@@ -740,11 +773,55 @@ impl Releases {
     /// Re-hash every file of release `id` against its own `release.json` (size + SHA-256, no symlinks).
     pub fn reverify(&self, id: &ReleaseId) -> Result<()> {
         let dir = self.dir_checked(id)?;
-        let manifest = Manifest::parse(&read_bounded(&dir.join("release.json"), manifest::MAX_MANIFEST_BYTES as u64)?)?;
+        let manifest_bytes = read_bounded(&dir.join("release.json"), manifest::MAX_MANIFEST_BYTES as u64)?;
+        let manifest = Manifest::parse(&manifest_bytes)?;
+        // A release that claims a signature must still hold the manifest and signature file that were verified
+        // when it was installed: otherwise a binary could be swapped, `release.json` rewritten to match, and the
+        // release would keep reading "signed by <key>".
+        let meta: ReleaseMeta = serde_json::from_slice(&read_bounded(&dir.join("meta.json"), MAX_META_BYTES)?)?;
+        if matches!(meta.source, Source::Signed { .. }) {
+            if let Some(expected) = &meta.manifest_sha256
+                && crate::verify::sha256_hex(&manifest_bytes) != *expected
+            {
+                return other(format!("release {id}: release.json is not the manifest that was signed and installed; the release is no longer trusted"));
+            }
+            if let Some(expected) = &meta.signature_sha256 {
+                let sig = read_bounded(&dir.join("release.json.sig"), manifest::MAX_SIGNATURE_BYTES as u64)?;
+                if crate::verify::sha256_hex(&sig) != *expected {
+                    return other(format!("release {id}: release.json.sig is not the signature file that was verified and installed; the release is no longer trusted"));
+                }
+            }
+        }
         for a in &manifest.artifacts {
             let path = checked_join(&dir, &a.path)?;
             verify_artifact_file(&path, a, &manifest)?;
         }
+        Ok(())
+    }
+
+    /// `id` is what `current` or `previous` names: running, or the way back. Such a release is never removed.
+    pub fn in_use(&self, id: &ReleaseId) -> bool {
+        self.current().as_ref() == Some(id) || self.previous().as_ref() == Some(id)
+    }
+
+    /// Delete the installed release `id` (a damaged one, or one nobody wants): renamed to `.removing-*` first, so a
+    /// half-deleted tree is never listed as a release. Refused for `current` and `previous`. A release that is
+    /// not there is not an error. The caller holds [`Releases::lock`].
+    pub fn remove(&self, id: &ReleaseId) -> Result<()> {
+        if self.in_use(id) {
+            return other(format!("release {id} is the current or the previous release; it is not removed while it may be in use"));
+        }
+        let dir = self.dir(id);
+        match fs::symlink_metadata(&dir) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+        let gone = self.root.join(format!(".removing-{id}-{}", std::process::id()));
+        let _ = remove_tree(&gone);
+        fs::rename(&dir, &gone)?;
+        fsync_dir(&self.root);
+        remove_tree(&gone)?;
         Ok(())
     }
 
@@ -779,6 +856,25 @@ impl Releases {
         }
         self.set_link("current", id)?;
         Ok(old)
+    }
+
+    /// Put `current` and `previous` back exactly as they were (`None`: no such link). For undoing a switch whose
+    /// follow-up failed: [`Releases::switch_current`] would move `previous` again. The caller holds
+    /// [`Releases::lock`]. `previous` goes first, like in `switch_current`.
+    pub fn restore_links(&self, current: Option<&ReleaseId>, previous: Option<&ReleaseId>) -> Result<()> {
+        for (name, id) in [("previous", previous), ("current", current)] {
+            match id {
+                Some(id) => self.set_link(name, id)?,
+                None => {
+                    let link = self.root.join(name);
+                    if fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()) {
+                        fs::remove_file(&link)?;
+                        fsync_dir(&self.root);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Point `current` back at `previous`; returns `(from, to)`. The two links swap, so a second rollback goes
@@ -843,14 +939,19 @@ impl Releases {
             if i < keep || Some(id) == cur.as_ref() || Some(id) == prev.as_ref() {
                 continue;
             }
-            // Rename first so a half-deleted tree is never listed as a release.
-            let gone = self.root.join(format!(".removing-{id}-{}", std::process::id()));
-            let _ = remove_tree(&gone);
-            fs::rename(self.dir(id), &gone)?;
-            remove_tree(&gone)?;
+            self.remove(id)?;
             removed = removed.saturating_add(1);
         }
 
+        Ok(removed.saturating_add(self.prune_staging()?))
+    }
+
+    /// The staging half of [`Releases::prune`]: temporary links of an interrupted switch, `.staging-*` directories older than 10 minutes that nobody holds
+    /// the lock of (a killed daemon's half download: the name carries its pid, so no later process ever reuses
+    /// it), and `.removing-*` leftovers of a crash mid-removal. Returns how many were removed. The caller holds
+    /// [`Releases::lock`].
+    pub fn prune_staging(&self) -> Result<u32> {
+        let mut removed = 0u32;
         let rd = match fs::read_dir(&self.root) {
             Ok(rd) => rd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(removed),
@@ -864,6 +965,15 @@ impl Releases {
             if name.starts_with(".removing-") {
                 // Left behind by a crash mid-prune; we hold the lock, so nobody else is removing it.
                 let _ = remove_tree(&path);
+                continue;
+            }
+            if is_switch_leftover(name) {
+                // `.current.tmp-<pid>-<n>` / `.previous.tmp-<pid>-<n>`: a switch killed between the temporary
+                // symlink and its rename. Links are only created under the lock, which we hold.
+                if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+                    let _ = fs::remove_file(&path);
+                    removed = removed.saturating_add(1);
+                }
                 continue;
             }
             if !name.starts_with(".staging-") {
@@ -890,3 +1000,6 @@ impl Releases {
         Ok(removed)
     }
 }
+
+/// A temporary link of [`Releases::set_link`] that a crash left behind.
+fn is_switch_leftover(name: &str) -> bool { name.starts_with(".current.tmp-") || name.starts_with(".previous.tmp-") }
