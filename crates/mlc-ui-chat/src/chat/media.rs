@@ -270,8 +270,9 @@ pub fn csv_table(id: impl Into<gpui::ElementId>, t: &CsvTable, cx: &App) -> AnyE
     });
     div()
         .id(id)
-        .max_h(px(320.))
-        .overflow_scroll()
+        // Horizontal scroll only for wide tables; the vertical wheel belongs to the chat list.
+        .overflow_x_scroll()
+        .restrict_scroll_to_axis()
         .rounded(th.metrics.radius_sm)
         .border_1()
         .border_color(c.border)

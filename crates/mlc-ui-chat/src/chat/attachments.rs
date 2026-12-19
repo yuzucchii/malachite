@@ -859,9 +859,7 @@ impl ChatWidget {
                     .spans(spans)
                     .copy_text(preview.copy.clone())
                     .header_end(save_button);
-                if !collapsed {
-                    block = block.max_height(px(TEXT_EXPANDED_MAX_H));
-                }
+                // Expanded previews grow in place: the chat list is the only vertical scroller (a nested one makes the wheel scroll both).
                 div()
                     .id(part_id("att-text-box", msg, part))
                     .debug_selector(|| TEXT_SELECTOR.to_string())
@@ -1048,9 +1046,7 @@ impl ChatWidget {
                     .spans(spans)
                     .copy_text(pretty.copy.clone())
                     .header_end(save);
-                if !collapsed {
-                    block = block.max_height(px(TEXT_EXPANDED_MAX_H));
-                }
+                // Expanded previews grow in place: the chat list is the only vertical scroller (a nested one makes the wheel scroll both).
                 div()
                     .id(part_id("att-text-box", msg, part))
                     .debug_selector(|| RICH_SELECTOR.to_string())
@@ -1106,9 +1102,7 @@ impl ChatWidget {
                                     .id(part_id("att-md", msg, part))
                                     .px(px(12.))
                                     .py(px(8.))
-                                    .max_h(px(max_h))
-                                    .when(clipped, |d| d.overflow_hidden())
-                                    .when(!clipped, |d| d.overflow_y_scroll())
+                                    .when(clipped, |d| d.max_h(px(max_h)).overflow_hidden())
                                     .child(
                                         mlc_ui_kit::Markdown::from_doc(part_id("att-mdv", msg, part), doc)
                                             .code_copy_buttons(false)

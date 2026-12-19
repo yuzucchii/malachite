@@ -36,7 +36,7 @@ fn shell(s: Shell, body: AnyElement, footer: Option<AnyElement>, cx: &App) -> An
     let t = cx.theme();
     let c = &t.colors;
     // A waiting card is bounded: its body scrolls and the answer buttons stay in view.
-    let bound = s.pending;
+    let bound = s.pending && BOUND_CARDS.load(std::sync::atomic::Ordering::Relaxed);
     content_row(
         div()
             .id(eid("decision-card", s.id, 0))
@@ -85,6 +85,9 @@ fn short_hash(h: &str) -> String { h.chars().take(12).collect() }
 const CARD_MAX_HEIGHT: f32 = 460.;
 
 static CARD_MAX_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(CARD_MAX_HEIGHT.to_bits());
+
+/// One waiting card scrolls its own body (buttons pinned); with several the column scrolls instead, so only one thing ever scrolls.
+static BOUND_CARDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 fn card_max_height() -> f32 { f32::from_bits(CARD_MAX_BITS.load(std::sync::atomic::Ordering::Relaxed)) }
 
@@ -224,8 +227,10 @@ impl ChatWidget {
             .max_w(column_width)
             .min_h_0()
             .max_h(gpui::relative(0.40))
-            .overflow_y_scroll()
+            .when(cards.len() > 1, |d| d.overflow_y_scroll())
+            .when(cards.len() <= 1, |d| d.overflow_hidden())
             .pt(px(4.));
+        BOUND_CARDS.store(cards.len() <= 1, std::sync::atomic::Ordering::Relaxed);
         for d in &cards {
             let rev = self.store.read(cx).decision_revision(d.id);
             self.cards.seen.insert(d.id, rev);
