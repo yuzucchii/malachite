@@ -50,12 +50,62 @@ fn staging_id() -> String {
     format!("s{:x}x{:x}", now_ms(), N.fetch_add(1, Ordering::Relaxed))
 }
 
+/// `~` and `~/x` to the home directory (anything else unchanged).
+fn expand_home(p: &str) -> PathBuf {
+    match (p, std::env::var_os("HOME")) {
+        ("~", Some(h)) => PathBuf::from(h),
+        (p, Some(h)) if p.starts_with("~/") => PathBuf::from(h).join(&p[2..]),
+        (p, _) => PathBuf::from(p),
+    }
+}
+
+/// Skills are per agent and loaded for good; the Chordinator has no skill tools and no skill prompt, so a skill put on
+/// its shelf could never be planned or used. Say that, and where to go instead.
+pub(crate) fn refuse_coordinator(name: &str) -> RpcResult<()> {
+    if mlc_protocol::mention::matches(name, mlc_protocol::lifecycle::CHORDINATOR) {
+        return Err(RpcError::new(
+            ErrorCode::Conflict,
+            "The Chordinator does not run skills (it only coordinates). Add the skill to a worker agent: open that agent's room, then the Skills panel, or `mlc skills add @<worker> <folder or git url>`.",
+        ));
+    }
+    Ok(())
+}
+
 /// Install from `source` for `agent`. `by` is `agent` or `owner` (for the history of each record).
 pub(crate) async fn install(core: &Arc<Core>, agent: AgentId, source: &str, subdir: Option<&str>, by: &str) -> RpcResult<Outcome> {
     let info = core.agent_info(agent)?;
+    refuse_coordinator(&info.spec.name)?;
     let workdir = info.workdir.clone();
     let exists = |p: &str| clean_rel_path(p).map(|c| !c.is_empty() && workdir.join(c).is_dir()).unwrap_or(false);
-    let src = SkillSource::parse(source, &exists).map_err(RpcError::bad_request)?;
+    let mut src = SkillSource::parse(source, &exists).map_err(RpcError::bad_request)?;
+    // An absolute folder. The owner may point at any folder of the disk (a skill in their own project, in
+    // `~/.claude/skills`, ...): the copy is still scanned and pinned. An agent may only name a folder of the project it
+    // works in, which is turned into the same folder of its working copy.
+    if let SkillSource::Local { path } = &src {
+        let abs = expand_home(path);
+        if by == "owner" {
+            if !abs.is_dir() {
+                return Err(RpcError::bad_request(format!("{} is not a folder", abs.display())));
+            }
+        } else {
+            let root = core.category(info.category)?.root;
+            let rel = abs.strip_prefix(&root).ok().or_else(|| abs.strip_prefix(mlc_agent::fs::real_path(&root)).ok()).map(|r| r.to_string_lossy().into_owned());
+            let Some(rel) = rel else {
+                return Err(RpcError::bad_request(format!(
+                    "{} is outside your project. You may install a folder of your workspace (a relative path such as .agents/skills/<name>) or a git URL. For a folder elsewhere on the disk, tell the owner to add it from the Skills panel or with `mlc skills add @{} {}`.",
+                    abs.display(), info.spec.name, abs.display()
+                )));
+            };
+            let rel = clean_rel_path(&rel).map_err(RpcError::bad_request)?;
+            if !workdir.join(&rel).is_dir() {
+                return Err(RpcError::bad_request(format!(
+                    "{} is in the project but not in your working copy ({rel} is missing there). Ask the owner to import the project again, or to add the skill from the Skills panel.",
+                    abs.display()
+                )));
+            }
+            src = SkillSource::Path { path: rel };
+        }
+    }
     if super::read_shelf(core, agent)?.len() >= MAX_SKILLS_PER_AGENT {
         return Err(RpcError::new(ErrorCode::Conflict, format!("the shelf is full ({MAX_SKILLS_PER_AGENT} skills): remove one first")));
     }
@@ -76,6 +126,15 @@ pub(crate) async fn install(core: &Arc<Core>, agent: AgentId, source: &str, subd
             origin.commit = commit;
             let name = url.trim_end_matches('/').rsplit('/').next().unwrap_or("repo").trim_end_matches(".git").to_string();
             (repo, url.clone(), name)
+        }
+        SkillSource::Local { path } => {
+            let abs = mlc_agent::fs::real_path(&expand_home(path));
+            if core.is_secret(&abs) || abs.components().any(|c| c.as_os_str() == ".git") {
+                return Err(RpcError::bad_request("that folder is not available as a skill source"));
+            }
+            origin.path = Some(abs.display().to_string());
+            let name = abs.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "skill".into());
+            (abs.clone(), abs.display().to_string(), name)
         }
         SkillSource::Path { path } => {
             let wd = mlc_agent::fs::real_path(&workdir);

@@ -41,7 +41,8 @@ fn assemble(preset: GuardrailPreset, external: bool, ctx: &AgentCtx, opts: &Prom
     let extra = tools_extra(preset, external, opts);
     let workdir = ctx.workdir.display().to_string();
     let mode = mode_text(preset, ctx.mode);
-    let vars: [(&str, &str); 7] = [
+    let note = workspace_note(&workdir, opts.project_root.as_deref());
+    let vars: [(&str, &str); 8] = [
         ("name", &ctx.name),
         ("workdir", &workdir),
         ("branch", &ctx.branch),
@@ -49,6 +50,7 @@ fn assemble(preset: GuardrailPreset, external: bool, ctx: &AgentCtx, opts: &Prom
         ("p", p),
         ("merge_guideline", MERGE_GUIDELINE),
         ("tools_extra", &extra),
+        ("workspace_note", &note),
     ];
     let pick = |name: &str| render(segment(file, name), &vars);
     let sfx = if external { "_external" } else { "" };
@@ -96,6 +98,12 @@ fn tools_extra(preset: GuardrailPreset, external: bool, opts: &PromptOptions) ->
         let (open, close) = if external { ("`mcp__malachite__stage_ui_build`", "") } else { ("`stage_ui_build`", "") };
         s.push_str(&format!("\n- {open}: hand a built Malachite UI binary to the human for review (when asked to change Malachite's own UI).{close}"));
     }
+    if preset == GuardrailPreset::Basic && opts.skills {
+        let p = if external { "mcp__malachite__" } else { "" };
+        s.push_str(&format!(
+            "\n- Skills: when asked to load one, call `{p}skill_install` (source: a workspace folder such as `.agents/skills/<name>`, or a git URL), then `{p}skill_load`, then `{p}submit_plan` with skill=<name>; the owner approves on a card (HELD: end your turn). `{p}skill_run` runs a loaded skill's commands."
+        ));
+    }
     // Claude Code has its own sub-agents and is not offered `delegate`.
     if !external && !opts.delegates.is_empty() && preset != GuardrailPreset::Moderate {
         s.push_str(&format!(
@@ -103,6 +111,17 @@ fn tools_extra(preset: GuardrailPreset, external: bool, opts: &PromptOptions) ->
             opts.delegates.join(", ")
         ));
     }
+    s
+}
+
+/// Where the agent is, where the project is, and how the shell behaves: the things agents were seen hunting for
+/// (their own workspace, `node`, a place to `git clone` into).
+fn workspace_note(workdir: &str, root: Option<&str>) -> String {
+    let mut s = match root {
+        Some(root) => format!("- Your workspace `{workdir}` is a private copy of the owner's project (`{root}`): a path under `{root}/` is the same relative path here. Use relative paths; do not look for the project elsewhere on the disk.\n"),
+        None => format!("- Your workspace is `{workdir}`; your shell starts there.\n"),
+    };
+    s.push_str("- Shell: `bash -lc` with the owner's login PATH (`node`, `bun`, `cargo` are found; if not, `command -v <name>` once, never search `~/.nvm`; `source ~/.zshrc` does nothing). Writes go in the workspace only; the network works. `git clone https://host/o/r [dir]` must be alone on its line (no `&&`, pipes, `2>&1`). If the sandbox refuses something, say so; do not work around it.\n- If a task or skill step needs a model run (an LLM or image-model call, a script with an API key), prefer an agent: spawn one on that model with a complete task and end your turn; do not run it yourself or ask for the key.");
     s
 }
 
@@ -242,7 +261,7 @@ mod tests {
                 system_prompt(GuardrailPreset::Moderate, &c, &PromptOptions::default())
             };
             let tokens = estimate_tokens(without_tools(&p));
-            assert!(tokens < 950, "Moderate (external: {external}) is {tokens} tokens without the tool list");
+            assert!(tokens < 1180, "Moderate (external: {external}) is {tokens} tokens without the tool list");
         }
     }
 
@@ -261,7 +280,7 @@ mod tests {
         }
         let tokens = estimate_tokens(without_tools(&text));
         // The merge guideline alone is ~270 tokens (the harness needs it in the prompt); the spawning paragraph ~170 more; the rest stays small.
-        assert!(tokens <= 950, "Basic is {tokens} tokens without the tool list");
+        assert!(tokens <= 1180, "Basic is {tokens} tokens without the tool list");
         // Moderate is where the process lives.
         let m = system_prompt(GuardrailPreset::Moderate, &c, &PromptOptions::default());
         assert!(m.contains("1. ") && m.contains("Read a file before you edit it"));

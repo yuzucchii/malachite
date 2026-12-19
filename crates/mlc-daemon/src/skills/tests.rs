@@ -158,7 +158,7 @@ async fn a_harmful_skill_is_blocked_and_only_a_typed_override_moves_it() {
 #[tokio::test]
 async fn a_source_outside_the_working_copy_or_without_a_skill_is_refused() {
     let f = fx();
-    for bad in ["../x", "/etc", "./../../x"] {
+    for bad in ["../x", "/etc", "./../../x", "/a/../etc"] {
         assert!(install::install(&f.core, f.ctx.agent, bad, None, "agent").await.is_err(), "{bad}");
     }
     // a symlink out of the working copy is not followed
@@ -172,6 +172,47 @@ async fn a_source_outside_the_working_copy_or_without_a_skill_is_refused() {
     let e = install::install(&f.core, f.ctx.agent, "empty", None, "agent").await.err().expect("no skill");
     assert!(e.message.contains("no SKILL.md"), "{}", e.message);
     assert!(read_shelf(&f.core, f.ctx.agent).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_owner_installs_from_any_folder_and_an_agent_from_a_folder_of_its_project() {
+    let f = fx();
+    // The owner: a skill in a folder far from the agent's working copy.
+    let other = tempfile::tempdir().unwrap();
+    let dir = other.path().canonicalize().unwrap().join(".agents/skills/hello");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("SKILL.md"), GOOD).unwrap();
+    let abs = dir.display().to_string();
+    // An agent may not read it ...
+    let e = install::install(&f.core, f.ctx.agent, &abs, None, "agent").await.err().expect("refused");
+    assert!(e.message.contains("outside your project") && e.message.contains("mlc skills add"), "{}", e.message);
+    // ... the owner may.
+    let out = install::install(&f.core, f.ctx.agent, &abs, None, "owner").await.unwrap();
+    assert_eq!(out.installed.len(), 1, "{:?}", out.failures);
+    assert_eq!(f.entry("hello-skill").state, SkillState::Scanned);
+    assert_eq!(f.entry("hello-skill").origin.path.as_deref(), Some(abs.as_str()));
+    // Not a folder: said plainly.
+    let e = install::install(&f.core, f.ctx.agent, "/no/such/folder", None, "owner").await.err().expect("refused");
+    assert!(e.message.contains("not a folder"), "{}", e.message);
+    // An agent: the project root is the category root; the same folder in its working copy is what is installed.
+    let g = fx();
+    let root = g.core.category(g.info.category).unwrap().root;
+    let in_root = root.join(".agents/skills/hello");
+    std::fs::create_dir_all(&in_root).unwrap();
+    std::fs::write(in_root.join("SKILL.md"), GOOD).unwrap();
+    let e = install::install(&g.core, g.ctx.agent, &in_root.display().to_string(), None, "agent").await.err().expect("not imported");
+    assert!(e.message.contains("not in your working copy"), "{}", e.message);
+    g.src(".agents/skills/hello", &[("SKILL.md", GOOD)]);
+    let out = install::install(&g.core, g.ctx.agent, &in_root.display().to_string(), None, "agent").await.unwrap();
+    assert_eq!(out.installed.len(), 1, "{:?}", out.failures);
+}
+
+#[tokio::test]
+async fn the_chordinator_is_told_where_skills_go_instead_of_getting_a_dead_shelf() {
+    let f = fx();
+    let e = install::refuse_coordinator("chordinator").unwrap_err();
+    assert!(e.message.contains("worker agent") && e.message.contains("mlc skills add"), "{}", e.message);
+    assert!(install::refuse_coordinator(&f.info.spec.name).is_ok());
 }
 
 #[tokio::test]

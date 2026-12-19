@@ -78,6 +78,7 @@ pub(super) fn origin_text(o: &SkillOrigin) -> String {
             let url = url.trim_start_matches("https://");
             if o.subdir.is_empty() { format!("{url}{rev}") } else { format!("{url}{rev} / {}", o.subdir) }
         }
+        (None, Some(p)) if p.starts_with('/') => format!("from the folder {p}"),
         (None, Some(p)) => format!("from the working copy: {p}"),
         (None, None) => "unknown source".into(),
     }
@@ -139,7 +140,7 @@ pub(super) fn shelf_view_of(e: &SkillEntry, detail: Option<&SkillDetail>) -> Ski
 /// The text a Folder tab hands the daemon: always a path, never read as `owner/repo`.
 pub(super) fn folder_source(text: &str) -> String {
     let t = text.trim();
-    if t.starts_with("./") || t.starts_with('/') || t.starts_with("../") || t == "." { t.to_string() } else { format!("./{t}") }
+    if t.starts_with("./") || t.starts_with('/') || t.starts_with("~/") || t.starts_with("../") || t == "." { t.to_string() } else { format!("./{t}") }
 }
 
 fn tone_color(tone: ChipTone, cx: &App) -> Option<gpui::Hsla> {

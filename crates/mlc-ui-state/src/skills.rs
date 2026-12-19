@@ -422,7 +422,7 @@ pub fn source_hint(input: &str) -> SourceHint {
     }
     match SkillSource::parse(input, &|_| false) {
         Ok(SkillSource::Git { url, .. }) => SourceHint::Git(url),
-        Ok(SkillSource::Path { path }) => SourceHint::Folder(path),
+        Ok(SkillSource::Path { path } | SkillSource::Local { path }) => SourceHint::Folder(path),
         Err(e) => SourceHint::Invalid(e),
     }
 }
@@ -810,7 +810,10 @@ mod tests {
         assert_eq!(source_hint("acme/pdf-skill"), SourceHint::Git("https://github.com/acme/pdf-skill".into()));
         assert!(matches!(source_hint("https://example.com/a/b.git#v1"), SourceHint::Git(_)));
         assert!(matches!(source_hint("./skills/mine"), SourceHint::Folder(p) if p == "skills/mine"));
-        for bad in ["http://example.com/a/b", "https://localhost/a/b", "https://user@example.com/a/b", "../x", "/etc", "a b c"] {
+        // The owner may name any folder of the disk (the daemon refuses it for an agent outside its project).
+        assert!(matches!(source_hint("/Users/me/p/.agents/skills/x"), SourceHint::Folder(p) if p == "/Users/me/p/.agents/skills/x"));
+        assert!(matches!(source_hint("~/skills/x"), SourceHint::Folder(_)));
+        for bad in ["http://example.com/a/b", "https://localhost/a/b", "https://user@example.com/a/b", "../x", "/a/../etc", "a b c"] {
             assert!(matches!(source_hint(bad), SourceHint::Invalid(_)), "{bad}");
         }
     }

@@ -438,6 +438,11 @@ mod tests {
                 model("big", 200_000, Some(60.0), reasoning(&["none", "low", "medium", "high"], false), true),
                 model("small", 32_000, Some(8.0), reasoning(&["low", "medium", "high"], true), false),
                 model("plain", 16_000, Some(5.0), ReasoningCaps::none(), false),
+                {
+                    let mut pic = model("pic", 32_000, None, ReasoningCaps::none(), false);
+                    pic.caps.output_modalities = vec!["image".into(), "text".into()];
+                    pic
+                },
                 old,
             ])
         }
@@ -563,6 +568,16 @@ mod tests {
         spec.reasoning_effort = Some("max".into());
         clamp_spec(&f.core, &mut spec).await;
         assert_eq!(spec.reasoning_effort.as_deref(), Some("max"));
+    }
+
+    #[tokio::test]
+    async fn the_coordinator_is_told_which_agents_are_media_models() {
+        let f = fx();
+        let p = ProviderId::Custom("tuned".into());
+        let note = f.core.capability_note(&p, "pic").await;
+        assert!(note.contains("image MODEL") && note.contains("never give it coding"), "{note}");
+        assert_eq!(f.core.capability_note(&p, "big").await, "");
+        assert_eq!(f.core.capability_note(&p, "unlisted").await, "");
     }
 
     #[tokio::test]

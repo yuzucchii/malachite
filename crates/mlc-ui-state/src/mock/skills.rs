@@ -179,7 +179,7 @@ fn name_from_source(source: &SkillSource, subdir: Option<&str>) -> Result<String
     let raw = match (subdir, source) {
         (Some(s), _) if !s.trim().is_empty() => s.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string(),
         (_, SkillSource::Git { url, .. }) => url.trim_end_matches('/').trim_end_matches(".git").rsplit('/').next().unwrap_or("").to_string(),
-        (_, SkillSource::Path { path }) => path.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string(),
+        (_, SkillSource::Path { path } | SkillSource::Local { path }) => path.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string(),
     };
     let mut name = String::new();
     for c in raw.to_ascii_lowercase().chars() {

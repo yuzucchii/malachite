@@ -460,6 +460,10 @@ pub trait AgentEnv: Send + Sync + 'static {
 
     // ── skills, plans, forms and media (docs/specs/skills.md; all default to "not available") ──
 
+    /// Where the project lives on the owner's disk (the category root). The agent works in a private copy of it and is
+    /// told so, so a path the owner names resolves to its workspace instead of a hunt through the disk.
+    async fn project_root(&self, _ctx: &AgentCtx) -> Option<std::path::PathBuf> { None }
+
     /// Offer the skill tools (`skill_install`, `skill_list`, `skill_load`, `skill_run`)?
     fn skills_enabled(&self) -> bool { false }
     /// Offer `submit_plan` and `ask_user`?

@@ -81,6 +81,7 @@ impl ExternalState {
             decisions: !coordinator && core.env.decisions_enabled(),
             skills: !coordinator && core.env.skills_enabled(),
             media: !coordinator && core.env.media_enabled(),
+            project_root: core.env.project_root(&ctx).await.map(|p| p.display().to_string()),
         };
         // What the daemon resolved for this agent (guardrail preset, speed, compaction, spawning).
         let eff = core.env.effective(&ctx).await;

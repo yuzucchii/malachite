@@ -330,6 +330,8 @@ impl AgentEnv for DaemonEnv {
 
     // ── skills, plans and forms (crate::skills, crate::plans; docs/specs/skills.md) ──
 
+    async fn project_root(&self, ctx: &AgentCtx) -> Option<PathBuf> { self.core.category(ctx.category).ok().map(|c| c.root) }
+
     fn skills_enabled(&self) -> bool { true }
     fn decisions_enabled(&self) -> bool { true }
     async fn skill_install(&self, ctx: &AgentCtx, source: &str, subdir: Option<&str>) -> Result<mlc_agent::ToolReply> {

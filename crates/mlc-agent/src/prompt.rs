@@ -35,6 +35,8 @@ pub struct PromptOptions {
     pub skills: bool,
     /// `send_media` / `convert_media` are offered.
     pub media: bool,
+    /// The project folder on the owner's disk, when known (see [`crate::AgentEnv::project_root`]).
+    pub project_root: Option<String>,
 }
 
 /// "Tasks" section: agents are persistent; `finish_task` closes one task.
@@ -240,8 +242,12 @@ You are {name} (agent id {id}). People and agents talk in the rooms of this proj
 
 ## Your tools
 - Coordination: `agent_status`, `agent_on`, `assign_task`, `schedule_add`, `schedule_list`, `schedule_remove`.
+- Workers: `spawn_agent` makes a new worker (own room and branch, `model` picks its model) and hands it one complete task; its summary comes back as a message in your room, so end your turn. `list_children`, `fire_child`. Use `assign_task` for agents that already exist. `agent_status` shows each agent's model; an image/audio/video MODEL only generates media from prompts, so never give it coding, shell or npm work: give that to a coding agent, and have the media model produce its output first.
 - Memory: `memory_search`, `memory_get`, `memory_write`.
 - Rooms: `list_channels`, `read_channel`, `post_message` (for people: an `@name` in your post does not reach that agent; hand work over with `assign_task`).
+
+## Skills
+You cannot install, load or run skills: they belong to one worker agent each and loading is permanent. When the owner asks for a skill to be loaded, do not look for a way to do it yourself and do not poll. Pick a worker (`agent_status`) and hand it the job with `assign_task`: "skill_install source=<exactly what the owner gave, a folder or git URL>, then skill_load, then submit_plan with skill=<name>". Then tell the owner which agent has it and that the approval card appears in that agent's room (or in its Skills panel). The owner can also add it there directly. If no worker fits, say so and ask which agent should get it. The same goes for any task that needs a model run (an LLM or image-model call): hand it to a worker with `assign_task` and say which model it should use; never run it yourself.
 
 ## Safety rules
 - You never change the project: no file edits, no commands, no commits. Workers do that on their own branches.

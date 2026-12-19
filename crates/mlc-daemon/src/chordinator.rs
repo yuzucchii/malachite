@@ -415,13 +415,32 @@ impl Core {
         Ok(format!("Handed to {at} (in {room}) with {} memory record(s).", ids.len()))
     }
 
+    /// What kind of work the agent's model can do, when that is not "text and code": an image model makes images
+    /// from prompts and must not be given coding, shell or npm work; a model without tool calling cannot run
+    /// commands or edit files. Empty for an ordinary coding model.
+    pub(crate) async fn capability_note(&self, provider: &ProviderId, model: &str) -> String {
+        let Some(m) = crate::tuning::model_info(self, provider, model).await else { return String::new() };
+        let makes = |k: &str| m.caps.output_modalities.iter().any(|o| o == k);
+        if makes("image") || makes("audio") || makes("video") {
+            let kinds: Vec<&str> = ["image", "audio", "video"].into_iter().filter(|k| makes(k)).collect();
+            format!(" - a {} MODEL: it generates {} from prompts and saves nothing but media; never give it coding, shell, npm or file-editing work", kinds.join("/"), kinds.join("/"))
+        } else if m.caps.tools == Some(false) {
+            " - no tool calling: it cannot run commands or edit files, only answer in text".to_string()
+        } else {
+            String::new()
+        }
+    }
+
     /// `/agent status` as text for the Chordinator.
-    fn status_text(&self, category: CategoryId) -> RpcResult<String> {
+    async fn status_text(&self, category: CategoryId) -> RpcResult<String> {
         let rows = self.agent_status(Some(category))?;
         let mut out = String::new();
         for e in rows {
             let name = at_name(&e.agent.spec.name);
             let mut line = format!("- {name}: {}", e.lifecycle.label());
+            if !e.builtin {
+                line.push_str(&format!(" [{}:{}{}]", e.agent.spec.provider, e.agent.spec.model, self.capability_note(&e.agent.spec.provider, &e.agent.spec.model).await));
+            }
             if let Some(t) = &e.current_task {
                 line.push_str(&format!(", working on \"{t}\""));
             }
@@ -451,7 +470,7 @@ pub(crate) async fn coordinate(core: &Arc<Core>, ctx: &AgentCtx, action: Coordin
     }
     let cat = ctx.category;
     match action {
-        CoordinatorAction::Status => core.status_text(cat).map_err(|e| e.message),
+        CoordinatorAction::Status => core.status_text(cat).await.map_err(|e| e.message),
         CoordinatorAction::AgentOn { agent, deliver } => {
             let r = AgentRef::Name { category: cat, name: agent.trim().trim_start_matches('@').to_string() };
             let target = core.resolve_agent(&r).map_err(|e| e.message)?;

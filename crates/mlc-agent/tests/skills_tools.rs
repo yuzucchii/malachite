@@ -59,8 +59,8 @@ fn definitions_are_stable_lean_and_named() {
     for n in &group {
         assert!(ALL_TOOLS.contains(n) && EXTERNAL_TOOLS.contains(n), "{n} is in both lists");
         let d = all.iter().find(|d| d.name == *n).unwrap();
-        // Token-lean: the description of each is a sentence or two.
-        assert!(estimate_tokens(&d.description) <= 40, "{n}: {} tokens", estimate_tokens(&d.description));
+        // Token-lean: the description of each is a sentence or two (skill_install and skill_load carry the steps).
+        assert!(estimate_tokens(&d.description) <= 90, "{n}: {} tokens", estimate_tokens(&d.description));
         assert_eq!(d.input_schema["additionalProperties"], json!(false));
     }
     // Claude Code gets them over MCP.
@@ -598,11 +598,13 @@ fn prompt_additions_stay_inside_their_budgets() {
             if external { preset::external_prompt(p, &ctx, o) } else { preset::system_prompt(p, &ctx, o) }
         };
         let extra = |p| estimate_tokens(&build(p, &all)) as i64 - estimate_tokens(&build(p, &none)) as i64;
-        assert_eq!(build(GuardrailPreset::Basic, &all), build(GuardrailPreset::Basic, &none), "Basic gains nothing (external: {external})");
+        // Basic gets one line on the three steps of a skill load (agents were seen not knowing how), nothing else.
+        let basic = estimate_tokens(&build(GuardrailPreset::Basic, &all)) as i64 - estimate_tokens(&build(GuardrailPreset::Basic, &none)) as i64;
+        assert!(basic > 0 && basic <= 110, "Basic +{basic} (external: {external})");
         // The Claude Code names carry the `mcp__malachite__` prefix five times over; allow for it.
         let slack = if external { 25 } else { 0 };
-        assert!(extra(GuardrailPreset::Moderate) <= 120 + slack, "Moderate +{} (external: {external})", extra(GuardrailPreset::Moderate));
-        assert!(extra(GuardrailPreset::High) <= 400, "High +{} (external: {external})", extra(GuardrailPreset::High));
+        assert!(extra(GuardrailPreset::Moderate) <= 360 + slack, "Moderate +{} (external: {external})", extra(GuardrailPreset::Moderate));
+        assert!(extra(GuardrailPreset::High) <= 450, "High +{} (external: {external})", extra(GuardrailPreset::High));
         assert!(extra(GuardrailPreset::Moderate) > 0);
     }
     // Each paragraph is there only when its tools are offered.

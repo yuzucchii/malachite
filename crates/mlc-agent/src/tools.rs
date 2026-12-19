@@ -275,6 +275,7 @@ pub fn agent_tool_defs_for(env: &dyn AgentEnv, ctx: &AgentCtx, for_external: boo
         .into_iter()
         .filter(|d| COORDINATOR_OFFERED.contains(&d.name.as_str()))
         .filter(|d| env.has_memory() || !MEMORY_TOOLS.contains(&d.name.as_str()))
+        .filter(|d| env.spawn_enabled() || !spawn::SPAWN_TOOLS.contains(&d.name.as_str()))
         .collect();
     defs.extend(coordinator::defs());
     defs

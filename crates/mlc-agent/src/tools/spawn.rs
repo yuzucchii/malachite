@@ -20,7 +20,7 @@ pub(crate) fn defs() -> Vec<ToolDef> {
             obj(json!({
                 "task": {"type": "string", "description": "The complete instruction for the new agent: its goal, acceptance criteria, the files it may edit, and everything it needs to know."},
                 "name": {"type": "string", "description": "A short lowercase name. Optional; one is made up if it is missing or taken."},
-                "model": {"type": "string", "description": "provider:model for the child, e.g. `z-ai:glm-5.2` or `openrouter:deepseek/deepseek-v4.1-flash`. Default: your own model. Pick a cheaper or smaller one for simple work."},
+                "model": {"type": "string", "description": "provider:model for the child, e.g. `z-ai:glm-5.2` or `openrouter:deepseek/deepseek-v4.1-flash`. Default: your own model. Pick a cheaper or smaller one for simple work. A model that generates images (google/gemini-nano-banana-*, *-image) only makes images from prompts: use it for that and never for coding, shell or npm work."},
                 "effort": {"type": "string", "description": "Reasoning effort for the child: none, low, medium, high, xhigh or max, as its model supports. Default: the model's own."},
                 "guardrails": {"type": "string", "enum": ["basic", "moderate", "high"], "description": "How guided the child is. Default: chosen from its model."},
                 "memory": {"type": "array", "items": {"type": "string"}, "maxItems": 16, "description": "Ids (mem_…) of memory records the child should read first."}

@@ -367,8 +367,14 @@ pub(crate) async fn spawn_child(core: &Arc<Core>, ctx: &AgentCtx, req: SpawnChil
         provider: provider.clone(),
         model: model.clone(),
         system_prompt: None,
-        // A child never has more rights than the agent that made it.
-        permission_mode: parent.spec.permission_mode,
+        // A child never has more rights than the agent that made it, except under the Chordinator: it is read-only
+        // because it never touches the project itself, and workers made for it must be able to work (on their own
+        // branches; nothing reaches `main` without the owner's merge).
+        permission_mode: if mlc_protocol::mention::matches(&parent.spec.name, mlc_protocol::lifecycle::CHORDINATOR) && parent.spec.permission_mode == PermissionMode::ReadOnly {
+            PermissionMode::WorkspaceWrite
+        } else {
+            parent.spec.permission_mode
+        },
         // Clamped to what the child's model offers by the tuning hook.
         reasoning_effort: effort.or_else(|| parent.spec.reasoning_effort.clone()),
         tuning,

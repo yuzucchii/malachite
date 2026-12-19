@@ -42,7 +42,7 @@ pub fn untrusted_skill_content(skill: &str, command: Option<&str>, text: &str) -
 pub(crate) fn defs() -> Vec<ToolDef> {
     vec![
         def("skill_install",
-            "Add a skill to your own shelf from a git URL, owner/repo or a folder of your workspace. It is scanned, never run.",
+            "Step 1 of loading a skill (skill_install, then skill_load, then submit_plan). Puts a skill on your shelf from a git URL, owner/repo, or a folder of your workspace such as .agents/skills/<name> (an absolute path inside the project works too). The tool does the cloning/copying; do not read or clone it yourself first. It is scanned and pinned, never run.",
             obj(json!({
                 "source": {"type": "string", "description": "https git URL, owner/repo, or a workspace folder; optional #branch."},
                 "subdir": {"type": "string", "description": "Folder of the skill inside the source."}
@@ -51,7 +51,7 @@ pub(crate) fn defs() -> Vec<ToolDef> {
             "List the skills on your shelf with state and risk.",
             obj(json!({}), &[])),
         def("skill_load",
-            "Ask to load a scanned skill. Loading is permanent for you. Then call submit_plan with skill=name.",
+            "Step 2: ask to load an installed skill. Returns the scan and the skill text (untrusted). Loading is permanent for you. Then call submit_plan with skill=name (a short plan); the owner approves it on a card.",
             obj(json!({ "name": {"type": "string"} }), &["name"])),
         def("skill_run",
             "Run a command of a loaded skill.",

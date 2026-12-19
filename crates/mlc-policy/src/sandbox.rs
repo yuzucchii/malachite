@@ -33,6 +33,57 @@ pub const DEFAULT_MAX_OUTPUT: usize = 64 * 1024;
 /// whatever is left in its process group.
 const PIPE_GRACE: Duration = Duration::from_millis(300);
 
+/// The PATH of the owner's own login shell (`$SHELL -lic`), merged in front of the one this process inherited, computed
+/// once. The daemon runs under a LaunchAgent with a bare PATH and commands run with `bash -lc`, which never reads
+/// `~/.zshrc`: without this `node` (nvm, bun, fnm, volta), `cargo` and homebrew tools are "not found" and agents
+/// go hunting through `~/.nvm`. Only absolute directories are taken. `None` in tests (`MLC_HOME` set) unless
+/// `MLC_SHELL_HOME` asks for it, and when the shell does not answer within a few seconds.
+pub fn login_path() -> Option<String> {
+    static PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        if std::env::var_os("MLC_HOME").is_some() && std::env::var_os("MLC_SHELL_HOME").is_none() {
+            return None;
+        }
+        let shell = std::env::var("SHELL").ok().filter(|s| s.starts_with('/')).unwrap_or_else(|| "/bin/zsh".into());
+        const MARK: &str = "__MLC_PATH__";
+        let mut child = std::process::Command::new(&shell)
+            .args(["-lic", &format!("printf '{MARK}%s{MARK}' \"$PATH\"")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let mut out = child.stdout.take()?;
+        let reader = std::thread::spawn(move || {
+            let mut buf = String::new();
+            let _ = std::io::Read::read_to_string(&mut out, &mut buf);
+            buf
+        });
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+        let text = reader.join().ok()?;
+        let mine = text.split(MARK).nth(1)?;
+        Some(merge_paths(mine, &std::env::var("PATH").unwrap_or_default()))
+    })
+    .clone()
+}
+
+/// `first` then the entries of `then` it does not have; absolute directories only, no duplicates.
+fn merge_paths(first: &str, then: &str) -> String {
+    let mut seen = std::collections::HashSet::new();
+    first.split(':').chain(then.split(':')).filter(|d| d.starts_with('/') && seen.insert(*d)).collect::<Vec<_>>().join(":")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExecRequest {
     /// Shell source, run with `/bin/bash -lc`.
@@ -602,6 +653,11 @@ pub async fn exec_guarded(req: ExecRequest, read_only: &[PathBuf]) -> Result<Exe
             cmd.env_remove(k.as_ref());
         }
     }
+    if !req.env.iter().any(|(k, _)| k == "PATH")
+        && let Some(path) = tokio::task::spawn_blocking(login_path).await.ok().flatten()
+    {
+        cmd.env("PATH", path);
+    }
     for (k, v) in &req.env {
         cmd.env(k, v);
     }
@@ -730,6 +786,11 @@ mod tests {
         assert!(p.contains("(path-literal \"/opt/x/mlcd.sock\")"));
         assert!(p.contains("(subpath \"/opt/x/auth\")"));
         assert!(p.contains("(literal \"/opt/x/m.db-wal\")"));
+    }
+
+    #[test]
+    fn merged_paths_keep_order_and_drop_relative_entries() {
+        assert_eq!(merge_paths("/a:/b:.:bin:/c", "/b:/d:/a"), "/a:/b:/c:/d");
     }
 
     #[test]

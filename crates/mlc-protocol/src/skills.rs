@@ -226,6 +226,10 @@ pub enum SkillSource {
     Git { url: String, rev: Option<String> },
     /// A directory inside the agent's working copy (relative, `/`-separated, no `..`).
     Path { path: String },
+    /// An absolute directory (`/Users/me/project/.agents/skills/x`, or `~/…` which is expanded by the daemon). The
+    /// daemon decides who may use it: the owner reads any folder (but never a secret one), an agent only a folder of
+    /// the project it works in (which the daemon turns into a working-copy path).
+    Local { path: String },
 }
 
 impl SkillSource {
@@ -249,7 +253,13 @@ impl SkillSource {
         if let Some(rest) = body.strip_prefix("gh:").or_else(|| body.strip_prefix("github:")) {
             return Ok(SkillSource::Git { url: shorthand_url(rest)?, rev });
         }
-        let looks_path = body.starts_with("./") || body.starts_with("../") || body.starts_with('/') || body == ".";
+        if body.starts_with('/') || body == "~" || body.starts_with("~/") {
+            if rev.is_some() {
+                return Err("a folder takes no #rev".into());
+            }
+            return Ok(SkillSource::Local { path: clean_abs_path(body)? });
+        }
+        let looks_path = body.starts_with("./") || body.starts_with("../") || body == ".";
         if rev.is_none() && (looks_path || local_exists(body)) {
             return Ok(SkillSource::Path { path: clean_rel_path(body)? });
         }
@@ -276,6 +286,18 @@ fn shorthand_url(s: &str) -> Result<String, String> {
         return Err(format!("`{s}` is not owner/repo"));
     }
     Ok(format!("https://github.com/{owner}/{}", repo.trim_end_matches(".git")))
+}
+
+/// An absolute (or `~/`) folder: no `..`, no control or backslash characters, trailing slashes dropped.
+pub fn clean_abs_path(p: &str) -> Result<String, String> {
+    if p.split('/').any(|seg| seg == "..") {
+        return Err("`..` is not allowed in a skill path".into());
+    }
+    if p.contains('\0') || p.contains('\\') {
+        return Err("bad character in path".into());
+    }
+    let t = p.trim_end_matches('/');
+    Ok(if t.is_empty() { "/".to_string() } else { t.to_string() })
 }
 
 /// Normalize a working-copy-relative path: `./a//b` -> `a/b`. Refuses absolute paths and `..` (the daemon still
@@ -712,7 +734,10 @@ mod tests {
         assert_eq!(SkillSource::parse("vendor/skill", &exists).unwrap(), SkillSource::Path { path: "vendor/skill".into() });
         assert_eq!(SkillSource::parse("./a//b", &never).unwrap(), SkillSource::Path { path: "a/b".into() });
         assert!(SkillSource::parse("../x", &never).is_err());
-        assert!(SkillSource::parse("/etc", &never).is_err());
+        assert_eq!(SkillSource::parse("/Users/me/p/.agents/skills/x/", &never).unwrap(), SkillSource::Local { path: "/Users/me/p/.agents/skills/x".into() });
+        assert_eq!(SkillSource::parse("~/skills/x", &never).unwrap(), SkillSource::Local { path: "~/skills/x".into() });
+        assert!(SkillSource::parse("/a/../etc", &never).is_err());
+        assert!(SkillSource::parse("/a/b#main", &never).is_err());
         assert!(SkillSource::parse("owner/repo#--upload-pack=x", &never).is_err());
         assert!(SkillSource::parse("", &never).is_err());
         assert!(SkillSource::parse("a", &never).is_err());

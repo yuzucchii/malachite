@@ -166,6 +166,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         decisions: offered("submit_plan"),
         skills: offered("skill_load"),
         media: offered("send_media"),
+        project_root: core.env.project_root(&ctx0).await.map(|p| p.display().to_string()),
     };
     let skills_on = prompt_opts.skills && !coordinator;
     let mut skills_text = refresh_skills(core, st, &mut w, &ctx0, skills_on).await;
