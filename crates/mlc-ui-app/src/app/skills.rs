@@ -581,6 +581,7 @@ impl Render for SkillsPanel {
         };
         let mut root = mlc_ui_kit::panel::body(cx)
             .id("skills-panel")
+            .debug_selector(|| "skills-panel".into())
             .key_context("SkillsPanel")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
@@ -1325,5 +1326,60 @@ mod tests {
             assert_eq!(p.view, ItemView::Cards, "the saved view mode is restored");
         });
         assert!(vcx.debug_bounds("skill-card:pdf-tools").is_none(), "the detail replaces the list");
+    }
+
+    #[gpui::test]
+    fn the_bookcase_fills_the_panel_and_shows_the_agents_books(cx: &mut TestAppContext) {
+        let (store, src) = mock_store(cx);
+        let a: AgentId = store.read_with(cx, |s, _| s.agents_sorted(None)[0].id);
+        let window = cx.add_window(|window, cx| SkillsPanel::new(json!({"agent": a.to_string()}), window, cx));
+        let panel = window.root(cx).unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        vcx.run_until_parked();
+        let mut held = entry("db-migrate", SkillState::Held, SkillRisk::Caution);
+        held.decision = Some(DecisionId::new());
+        src.emit(Event::SkillsChanged {
+            agent: a,
+            category: CategoryId::nil(),
+            skills: vec![entry("pdf-tools", SkillState::Loaded, SkillRisk::Harmless), held, entry("sketchy", SkillState::Blocked, SkillRisk::Harmful)],
+        });
+        pump(&mut vcx, &store, |s| s.skills_for(a).len() == 3);
+        for _ in 0..4 {
+            vcx.run_until_parked();
+            vcx.simulate_resize(gpui::size(gpui::px(600.), gpui::px(700.)));
+        }
+        let outer = vcx.debug_bounds("skills-panel").expect("the panel is laid out");
+        vcx.update(|_, cx| {
+            let p = panel.read(cx);
+            assert!(p.shelf_mode, "the bookcase is the default look");
+            assert_eq!(p.save_state(cx).get("shelf"), None, "the default is not written");
+            let shelf = p.shelf.read(cx);
+            assert_eq!(shelf.skills.len(), 3, "one book per skill");
+            let want = f32::from(outer.size.width) - 32.;
+            assert!((shelf.width - want).abs() < 2., "the case is as wide as the panel's content: {} vs {want}", shelf.width);
+            assert!(shelf.height > 150. && shelf.height < f32::from(outer.size.height), "and fits the height: {}", shelf.height);
+            assert_eq!(shelf.skills.iter().filter(|v| v.sorts_last()).count(), 1, "the blocked one is shelved last");
+        });
+    }
+
+    #[test]
+    fn the_bookcase_gets_states_findings_and_an_unambiguous_folder() {
+        let mut e = entry("sketchy", SkillState::Blocked, SkillRisk::Harmful);
+        let v = shelf_view_of(&e, None);
+        assert_eq!((v.state, v.risk), (ShelfState::Blocked, ShelfRisk::Harmful));
+        assert!(v.sorts_last() && !v.can_load() && v.can_override(), "a blocked book is chained: only the typed override moves it");
+        assert_eq!(v.findings[0].text.as_ref(), "curl | sh in scripts/setup.sh", "the block reason comes first");
+        assert_eq!(v.commands[0].as_ref(), "/sketchy:run");
+        e = entry("held", SkillState::Held, SkillRisk::Caution);
+        let v = shelf_view_of(&e, None);
+        assert!(v.can_approve() && v.can_deny());
+        assert_eq!(v.findings.len(), 1, "a count of findings reads as one note until the detail arrives");
+        e.tampered = true;
+        e.state = SkillState::Loaded;
+        assert_eq!(shelf_view_of(&e, None).findings[0].severity, ShelfRisk::Harmful, "a loaded skill changed on disk is flagged");
+        assert_eq!(folder_source("skills/x"), "./skills/x");
+        assert_eq!(folder_source(" ./skills/x "), "./skills/x");
+        assert_eq!(folder_source("/abs"), "/abs");
+        assert!(matches!(mlc_ui_state::source_hint(&folder_source("acme/pdf")), SourceHint::Folder(_)), "a Folder tab never turns into owner/repo");
     }
 }
