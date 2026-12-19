@@ -276,7 +276,7 @@ impl MockInner {
         Ok(PostResult { message, mentions, route })
     }
 
-    fn add_attachment(db: &mut Db, source: AttachmentSource) -> Result<Attachment, String> {
+    pub(super) fn add_attachment(db: &mut Db, source: AttachmentSource) -> Result<Attachment, String> {
         let max = db.settings.get(att::MAX_BYTES_SETTING).and_then(|v| v.as_u64()).filter(|n| *n > 0).unwrap_or(att::DEFAULT_MAX_BYTES);
         let too_large = |name: &str, size: u64| rpc_err(ErrorCode::BadRequest, att::too_large(name, size, max));
         let (name, data, from) = match source {
@@ -301,7 +301,11 @@ impl MockInner {
             }
         };
         let id = content_id(&name, &data);
-        let (mime, kind, language) = att::describe(&name, &data);
+        let (mut mime, kind, language) = att::describe(&name, &data);
+        // Audio, video and archives: the content wins, like on the daemon (`media::sniff_media`).
+        if let Some(m) = mlc_protocol::media::sniff_media(&data[..data.len().min(att::SNIFF_BYTES)]) {
+            mime = m.to_string();
+        }
         let attachment = Attachment { id: id.clone(), name, size: data.len() as u64, mime, kind, language };
         let source = match from {
             Some(p) => Ok(p),

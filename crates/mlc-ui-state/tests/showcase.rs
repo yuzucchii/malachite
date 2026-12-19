@@ -34,13 +34,14 @@ fn showcase_loads_into_the_store(cx: &mut TestAppContext) {
     let started = Instant::now();
     let src = source(MockSeed::Showcase);
     let store = cx.update(|cx| AppStore::init(src.clone(), cx));
-    pump(cx, &store, |s| s.categories.len() == 226 && s.agents.len() == 284 && !s.models.is_empty() && !s.prefs.favorite_models.is_empty());
+    pump(cx, &store, |s| s.categories.len() == 226 && s.agents.len() == 285 && !s.models.is_empty() && !s.prefs.favorite_models.is_empty());
     eprintln!("showcase seeded and loaded in {:?}", started.elapsed());
     store.read_with(cx, |s, _| {
-        assert_eq!(s.channels.values().map(Vec::len).sum::<usize>(), 679);
+        assert_eq!(s.channels.values().map(Vec::len).sum::<usize>(), 680);
         assert_eq!(s.categories[0].name, "malachite");
         assert!(s.channels_of(s.categories[0].id).iter().any(|c| c.name == "code-review"));
-        assert_eq!(s.pending_permissions(None).len(), 1);
+        // Bolt's, plus Sage's command asked three times (one card in the chat).
+        assert_eq!(s.pending_permissions(None).len(), 4);
         assert_eq!(s.agents.values().filter(|a| a.state.lifecycle().is_online()).count(), DEFAULT_MAX_ONLINE as usize);
         assert_eq!(s.prefs.favorite_models, ["opus-5.5", "gpt-6.3-astra"]);
         assert!(s.prefs.favorite_models.iter().all(|f| s.models.iter().any(|m| &m.id == f)), "favorites resolve to listed models");

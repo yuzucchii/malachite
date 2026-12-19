@@ -54,8 +54,9 @@ pub enum MockSeed {
     /// The demo plus the archive's preview data (`malachite --mock`):
     /// `#code-review`, 224 library projects with agents, commits and
     /// history, the symbol catalog in `SearchSymbols`, two extra models and
-    /// favorite models. 226 projects, 679 channels, 732 posts, 284 agents
-    /// (8 online), 1805 messages; no agent thread starts until a turn runs.
+    /// favorite models. 226 projects, 680 channels, 732 posts, 285 agents
+    /// (8 online), 1815 messages; no agent thread starts until a turn runs.
+    /// `#skills-lab` (agent Sage: skills, cards, files) comes from `mock/skills.rs`.
     Showcase,
 }
 
@@ -131,6 +132,8 @@ struct Db {
     agentic: agentic::MockAgentic,
     /// The update service and the releases (`mock/updates.rs`).
     updates: updates::MockUpdates,
+    /// Skill shelves and owner cards (`mock/skills.rs`).
+    skills: skills::MockSkills,
 }
 
 /// Fake sub-zero state.
@@ -274,17 +277,17 @@ impl MockInner {
             Request::Hello { .. } => Response::Hello { protocol_version: PROTOCOL_VERSION, daemon_version: "mock".into(), build: Some(self.build()) },
             Request::Quiesce { .. } => Response::Quiesced { busy_agents: 0, waited_ms: 0 },
             Request::Resume => Response::Ok,
-            // TODO(U4, docs/specs/skills.md): skills, decisions and media on mock data (stubs keep the mock compiling).
-            Request::SkillList { .. } => Response::Skills(Vec::new()),
-            Request::SkillCommands { .. } => Response::SkillCommands(Vec::new()),
-            Request::ListDecisions { .. } => Response::OwnerDecisions(Vec::new()),
-            Request::MediaTools => Response::MediaTools(Default::default()),
-            Request::SkillShow { name, .. } | Request::SkillLoad { name, .. } | Request::SkillOverride { name, .. } => {
-                return Err(format!("skill {name} not found (the mock has no skills yet)"));
-            }
-            Request::SkillInstall { .. } => return Err("the mock cannot install skills yet".into()),
-            Request::SkillRemove { .. } => Response::Ok,
-            Request::AnswerDecision { .. } => return Err("the mock has no cards yet".into()),
+            // Skills, plan and question cards, media tools (`mock/skills.rs`).
+            req @ (Request::SkillList { .. }
+            | Request::SkillShow { .. }
+            | Request::SkillInstall { .. }
+            | Request::SkillLoad { .. }
+            | Request::SkillOverride { .. }
+            | Request::SkillRemove { .. }
+            | Request::SkillCommands { .. }
+            | Request::ListDecisions { .. }
+            | Request::AnswerDecision { .. }
+            | Request::MediaTools) => return self.handle_skills(this, db, req),
             // Providers and keys: a believable catalog and state (`mock/providers.rs`).
             req @ (Request::ListProviders { .. }
             | Request::SetKey { .. }
@@ -1175,6 +1178,10 @@ fn run_turn(weak: &Weak<MockInner>, agent: AgentId, prompt: Option<(Room, Messag
 }
 
 fn turn_body(t: &Turn<'_>, info: &AgentInfo, turn_no: u32, every: u32, user_text: &str) -> Result<(), Halt> {
+    // Prompts about a skill, a plan, a question or a kind of file have their own scripted turn.
+    if let Some(done) = skills::scripted_turn(t, info, user_text) {
+        return done;
+    }
     let kw = keyword(user_text);
     t.set_state(AgentState::Thinking)?;
     t.push(Part::ContextInjected { summary: "Repo map (214 files, focus: request) + channel digest".into(), tokens: 1834 })?;
@@ -1793,4 +1800,5 @@ mod merges;
 mod providers;
 mod schedules;
 mod seed;
+mod skills;
 mod updates;

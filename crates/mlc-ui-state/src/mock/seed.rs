@@ -19,7 +19,7 @@ mod library;
 
 const MIN: u64 = 60_000;
 
-fn agent_spec(name: &str, provider: ProviderId, model: &str) -> AgentSpec {
+pub(in crate::mock) fn agent_spec(name: &str, provider: ProviderId, model: &str) -> AgentSpec {
     AgentSpec {
         name: name.into(),
         provider,
@@ -65,6 +65,7 @@ pub(super) fn showcase(inner: &Arc<MockInner>) {
             thread.updated_ms = last.created_ms;
         }
     }
+    super::skills::seed_lab(inner, db, demo.malachite);
     library::populate(inner, db);
     db.settings.insert(crate::FAVORITE_MODELS_SETTING.into(), json!(["opus-5.5", "gpt-6.3-astra"]));
 }
@@ -324,7 +325,7 @@ fn seed_processes(db: &mut Db, agents: &[&AgentInfo]) {
 
 /// The agent-backend process (a lease) of an online agent; `i` staggers start
 /// times and load.
-fn backend_lease(db: &mut Db, a: &AgentInfo, i: usize) {
+pub(in crate::mock) fn backend_lease(db: &mut Db, a: &AgentInfo, i: usize) {
     let backend: &[&str] = if a.spec.provider == ProviderId::ClaudeCode {
         &["claude", "-p", "--output-format", "stream-json", "--input-format", "stream-json", "--permission-prompt-tool", "mcp__mlc__authorize"]
     } else {

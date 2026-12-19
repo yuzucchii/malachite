@@ -472,9 +472,9 @@ mod tests {
         let db = source.inner.db.lock();
         assert!(db.workers.is_empty());
         // The demo's 2 projects / 6 channels / 4 posts / 4 agents / 63 messages,
-        // #code-review (2 messages) and the library (224 / 672 / 728 / 280 / 1740).
-        assert_eq!((db.categories.len(), db.channels.len(), db.threads.len(), db.agents.len()), (226, 679, 732, 284));
-        assert_eq!(db.messages.values().map(Vec::len).sum::<usize>(), 1805);
+        // #code-review (2 messages), #skills-lab (1 channel, Sage, 10 messages) and the library (224 / 672 / 728 / 280 / 1740).
+        assert_eq!((db.categories.len(), db.channels.len(), db.threads.len(), db.agents.len()), (226, 680, 732, 285));
+        assert_eq!(db.messages.values().map(Vec::len).sum::<usize>(), 1815);
         assert_eq!(db.categories[0].name, "malachite");
         assert_eq!(db.categories[1].name, "website");
         let names: HashSet<_> = db.categories.iter().map(|c| &c.name).collect();
@@ -513,7 +513,7 @@ mod tests {
         // The online cap holds; online agents (only) have their backend process.
         let online: Vec<&AgentInfo> = db.agents.iter().filter(|a| a.state.lifecycle().is_online()).collect();
         assert_eq!(online.len(), DEFAULT_MAX_ONLINE as usize);
-        assert_eq!(db.permissions.len(), 1, "the demo's pending permission");
+        assert_eq!(db.permissions.len(), 4, "the demo's pending permission and the three asks of Sage");
         for a in &db.agents[4..] {
             let lease = db.sz.procs.iter().any(|p| p.owner == ProcOwner::Agent(a.id));
             assert_eq!(lease, a.state.lifecycle().is_online(), "{}", a.spec.name);
