@@ -522,13 +522,15 @@ impl Render for Shelf {
         }
         let _ = HAND_FONT;
         let cell = self.measured.clone();
+        let view_id = cx.entity_id();
         div().relative().size_full().min_h_0().min_w_0().overflow_hidden().child(
             canvas(
-                move |b, window, _| {
+                move |b, _, cx| {
                     let now = (f32::from(b.size.width), f32::from(b.size.height));
                     if (cell.get().0 - now.0).abs() > 0.5 || (cell.get().1 - now.1).abs() > 0.5 {
                         cell.set(now);
-                        window.refresh();
+                        // `Window::refresh` is a no-op while drawing: notify the view, the next frame lays out to it.
+                        cx.notify(view_id);
                     }
                 },
                 |_, _, _, _| {},
