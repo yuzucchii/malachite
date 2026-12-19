@@ -1,8 +1,13 @@
 //! `OpenAiChat`: ChatGPT-subscription Responses API (`/backend-api/codex/responses`) over SSE.
+//!
+//! The account's limit windows (the response's `x-codex-*` headers, first in the stream, and any `codex.rate_limits`
+//! event) become `ChatEvent::Meter` ([`crate::limits`]); a 429 for a used-up window waits for the window's reset.
 
 use crate::errors;
+use crate::limits;
 use crate::models;
 use crate::sse::{EventMapper, STREAM_IDLE_TIMEOUT, SseEvent, event_stream};
+use futures::StreamExt;
 use futures::stream::BoxStream;
 use mlc_auth::{AuthManager, Credential, consts};
 use mlc_llm::{ChatBackend, ChatEvent, ChatRequest, Content, LlmError, LlmResult, MediaInput, Role, StopReason, Turn, Usage};
@@ -355,7 +360,9 @@ fn error_of(err: Option<&Value>) -> LlmError {
     };
     let code = err.get("code").and_then(Value::as_str).or_else(|| err.get("type").and_then(Value::as_str));
     let message = err.get("message").and_then(Value::as_str).unwrap_or("");
-    let resets = err.get("resets_in_seconds").and_then(Value::as_f64).map(|s| (s * 1000.0) as u64);
+    // A used-up window says when it resets (`resets_in_seconds`, or `resets_at`): the agent waits for that.
+    let now = mlc_protocol::now_ms();
+    let resets = limits::codex_error_reset_at_ms(err, now).and_then(|t| limits::wait_until_ms(t, now));
     errors::from_api_error(code, message, resets)
 }
 
@@ -465,6 +472,12 @@ impl EventMapper for ResponsesMapper {
                 out.push(Err(error_of(Some(err))));
                 self.done = true;
             }
+            // The account's limit windows (docs/specs/usage.md §2); not content.
+            "codex.rate_limits" => {
+                if let Some(m) = limits::codex_from_event(&v, mlc_protocol::now_ms()).meter() {
+                    out.push(Ok(ChatEvent::Meter(m)));
+                }
+            }
             _ => {}
         }
     }
@@ -496,10 +509,21 @@ impl ChatBackend for OpenAiChat {
         let status = resp.status();
         if !status.is_success() {
             let retry = resp.headers().get("retry-after").and_then(|h| h.to_str().ok()).map(str::to_string);
+            let headers = resp.headers().clone();
             let text = resp.text().await.unwrap_or_default();
-            return Err(errors::from_http(status.as_u16(), retry.as_deref(), &text));
+            let mut err = errors::from_http(status.as_u16(), retry.as_deref(), &text);
+            if let LlmError::RateLimited { retry_after_ms, .. } = &mut err {
+                *retry_after_ms = limits::codex_retry_after_ms(*retry_after_ms, &text, &headers, mlc_protocol::now_ms());
+            }
+            return Err(err);
         }
-        Ok(event_stream(resp.bytes_stream(), ResponsesMapper::new(), self.idle_timeout))
+        // The account's windows from the headers go first (a meter is not content: the answer has not started).
+        let meter = limits::codex_from_headers(resp.headers(), mlc_protocol::now_ms()).meter();
+        let events = event_stream(resp.bytes_stream(), ResponsesMapper::new(), self.idle_timeout);
+        Ok(match meter {
+            Some(m) => futures::stream::once(futures::future::ready(Ok(ChatEvent::Meter(m)))).chain(events).boxed(),
+            None => events,
+        })
     }
 }
 

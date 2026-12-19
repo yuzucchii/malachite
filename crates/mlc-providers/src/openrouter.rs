@@ -12,14 +12,18 @@
 //! as a top-level `error` object inside a `200` stream. Cache markers go on a text block of the system message.
 //! Input images, PDFs and audio are the Chat Completions parts of [`crate::compat`]; a request with a PDF names the
 //! `file-parser` plugin's `native` engine, so OpenRouter never falls back to its paid OCR.
+//! The request's `usage.cost` becomes a `ChatEvent::Meter` in micro-dollars ([`crate::limits`]); a 429 waits for
+//! `X-RateLimit-Reset` when that is later than `Retry-After`.
 
 use crate::compat::{ChatCompletionsMapper, build_request_body};
 use crate::errors;
+use crate::limits;
 use crate::sse::{EventMapper, STREAM_IDLE_TIMEOUT, SseEvent, event_stream};
 use futures::stream::BoxStream;
 use mlc_auth::AuthManager;
 use mlc_llm::{ChatBackend, ChatEvent, ChatRequest, LlmError, LlmResult};
 use mlc_protocol::media::wants_modality;
+use mlc_protocol::usage::UsageMeter;
 use mlc_protocol::{FastKind, ModelCaps, ModelInfo, ProviderId, Speed};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -296,10 +300,30 @@ fn reasoning_from_details(details: &[Value]) -> String {
 struct OpenRouterMapper {
     inner: ChatCompletionsMapper,
     done: bool,
+    /// What the request cost (`usage.cost` of the last chunk; docs/specs/usage.md §2). It goes out once, just before
+    /// the stream's `Usage`, `Done` or error, so a gateway that repeats `usage` on every chunk is not counted twice.
+    cost: Option<UsageMeter>,
 }
 
 impl OpenRouterMapper {
-    fn new() -> Self { Self { inner: ChatCompletionsMapper::new(), done: false } }
+    fn new() -> Self { Self { inner: ChatCompletionsMapper::new(), done: false, cost: None } }
+
+    /// Runs `ev` through the Chat Completions mapper.
+    fn forward(&mut self, ev: &SseEvent, out: &mut Vec<LlmResult<ChatEvent>>) {
+        let mut evs = Vec::new();
+        self.inner.on_event(ev, &mut evs);
+        self.emit(evs, out);
+    }
+
+    /// `evs` with the cost in front of the first `Usage`, `Done` or error among them.
+    fn emit(&mut self, mut evs: Vec<LlmResult<ChatEvent>>, out: &mut Vec<LlmResult<ChatEvent>>) {
+        if let Some(i) = evs.iter().position(|e| matches!(e, Ok(ChatEvent::Usage(_) | ChatEvent::Done { .. }) | Err(_)))
+            && let Some(m) = self.cost.take()
+        {
+            evs.insert(i, Ok(ChatEvent::Meter(m)));
+        }
+        out.extend(evs);
+    }
 }
 
 impl EventMapper for OpenRouterMapper {
@@ -309,7 +333,7 @@ impl EventMapper for OpenRouterMapper {
         }
         let data = ev.data.trim();
         if data == "[DONE]" {
-            self.inner.on_event(ev, out);
+            self.forward(ev, out);
             return;
         }
         // Comment lines (`: OPENROUTER PROCESSING`) never get here, the parser drops them; anything that is not a
@@ -318,8 +342,12 @@ impl EventMapper for OpenRouterMapper {
             return;
         }
         let Ok(mut v) = serde_json::from_str::<Value>(data) else { return };
+        if let Some(cost) = v.get("usage").and_then(limits::openrouter_cost) {
+            self.cost = Some(cost);
+        }
         if let Some(err) = v.get("error").filter(|e| e.is_object()) {
-            out.push(Err(stream_error(err)));
+            // A request that was charged before it failed is still booked.
+            self.emit(vec![Err(stream_error(err))], out);
             self.done = true;
             return;
         }
@@ -341,15 +369,17 @@ impl EventMapper for OpenRouterMapper {
             }
         }
         if changed {
-            self.inner.on_event(&SseEvent { event: ev.event.clone(), data: v.to_string() }, out);
+            self.forward(&SseEvent { event: ev.event.clone(), data: v.to_string() }, out);
         } else {
-            self.inner.on_event(ev, out);
+            self.forward(ev, out);
         }
     }
 
     fn on_eof(&mut self, out: &mut Vec<LlmResult<ChatEvent>>) {
         if !self.done {
-            self.inner.on_eof(out);
+            let mut evs = Vec::new();
+            self.inner.on_eof(&mut evs);
+            self.emit(evs, out);
         }
     }
 }
@@ -390,9 +420,16 @@ impl ChatBackend for OpenRouterChat {
         let status = resp.status();
         if !status.is_success() {
             let retry = resp.headers().get("retry-after").and_then(|h| h.to_str().ok()).map(str::to_string);
+            let now = mlc_protocol::now_ms();
+            let rate = limits::openrouter_rate_limit(resp.headers(), now);
             // A gateway or proxy can echo the key it rejected; the error ends up in the room and its history.
             let text = crate::hosted::scrub(&read_capped(resp).await, &cred.token);
-            return Err(http_error(status.as_u16(), retry.as_deref(), &text));
+            let mut err = http_error(status.as_u16(), retry.as_deref(), &text);
+            // A 429 waits for `X-RateLimit-Reset` when that is later than what `Retry-After` said (a daily limit).
+            if let LlmError::RateLimited { retry_after_ms, .. } = &mut err {
+                *retry_after_ms = rate.retry_after_ms(*retry_after_ms, now);
+            }
+            return Err(err);
         }
         Ok(event_stream(resp.bytes_stream(), OpenRouterMapper::new(), self.idle_timeout))
     }
@@ -1071,5 +1108,91 @@ mod upstream_tests {
             other => panic!("{other:?}"),
         }
         assert!(upstream_detail(&json!({"metadata": {"raw": "Invalid key sk-or-abc"}})).is_none());
+    }
+}
+
+#[cfg(test)]
+mod meter_tests {
+    use super::*;
+    use crate::sse::map_all;
+    use mlc_llm::{StopReason, Usage};
+    use mlc_protocol::usage::CostSource;
+
+    fn run(sse: &str) -> Vec<LlmResult<ChatEvent>> { map_all(OpenRouterMapper::new(), sse.as_bytes()) }
+
+    fn metered(input: u64, output: u64, cached: u64, micro: u64) -> ChatEvent {
+        ChatEvent::Meter(UsageMeter::Metered {
+            input_tokens: input,
+            output_tokens: output,
+            cached_tokens: cached,
+            spent_micro_usd: Some(micro),
+            cost_source: CostSource::Provider,
+            credits_left_micro_usd: None,
+            credit_limit_micro_usd: None,
+        })
+    }
+
+    #[test]
+    fn the_cost_of_the_last_chunk_goes_out_once_before_usage_and_done() {
+        let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\n\
+data: {\"choices\":[],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":8,\"prompt_tokens_details\":{\"cached_tokens\":100},\"cost\":0.0004215,\"is_byok\":false}}\n\n\
+data: [DONE]\n\n";
+        let evs: Vec<ChatEvent> = run(sse).into_iter().map(|e| e.expect("no error")).collect();
+        assert_eq!(
+            evs,
+            vec![
+                ChatEvent::TextDelta { text: "Hi".into() },
+                metered(120, 8, 100, 422),
+                ChatEvent::Usage(Usage { input_tokens: 120, output_tokens: 8, cached_tokens: 100 }),
+                ChatEvent::Done { stop: StopReason::EndTurn },
+            ]
+        );
+    }
+
+    #[test]
+    fn usage_repeated_on_every_chunk_is_booked_once_with_the_last_figure() {
+        let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":1,\"cost\":0.001}}\n\n\
+data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"b\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"cost\":0.002}}\n\n\
+data: [DONE]\n\n";
+        let evs: Vec<ChatEvent> = run(sse).into_iter().map(|e| e.expect("no error")).collect();
+        let meters: Vec<&ChatEvent> = evs.iter().filter(|e| matches!(e, ChatEvent::Meter(_))).collect();
+        assert_eq!(meters, [&metered(5, 2, 0, 2000)]);
+        assert!(matches!(evs.last(), Some(ChatEvent::Done { .. })));
+    }
+
+    #[test]
+    fn a_charged_request_that_then_fails_is_still_booked_before_the_error() {
+        let sse = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":0,\"cost\":0.25}}\n\n\
+data: {\"error\":{\"code\":502,\"message\":\"upstream\"}}\n\n";
+        let evs = run(sse);
+        assert_eq!(evs.len(), 2, "{evs:?}");
+        assert_eq!(evs[0].as_ref().expect("meter"), &metered(3, 0, 0, 250_000));
+        assert!(matches!(&evs[1], Err(LlmError::Other(m)) if m == "upstream"));
+        // A stream cut after the cost but before a finish: the cost, then the protocol error.
+        let evs = run("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}],\"usage\":{\"cost\":0.5}}\n\n");
+        assert!(matches!(evs[1], Ok(ChatEvent::Meter(_))) && matches!(evs[2], Err(LlmError::Protocol(_))), "{evs:?}");
+        // Finished at EOF without [DONE]: the cost before Usage and Done.
+        let evs = run("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"cost\":0.000001}}\n\n");
+        let kinds: Vec<&str> = evs
+            .iter()
+            .map(|e| match e {
+                Ok(ChatEvent::TextDelta { .. }) => "text",
+                Ok(ChatEvent::Meter(_)) => "meter",
+                Ok(ChatEvent::Usage(_)) => "usage",
+                Ok(ChatEvent::Done { .. }) => "done",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["text", "meter", "usage", "done"]);
+    }
+
+    #[test]
+    fn no_cost_no_meter_and_junk_costs_are_skipped() {
+        for usage in ["{\"prompt_tokens\":5,\"completion_tokens\":2}", "{\"cost\":null}", "{\"cost\":\"lots\"}", "{\"cost\":-1}", "{\"cost\":{}}"] {
+            let sse = format!("data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"x\"}},\"finish_reason\":\"stop\"}}],\"usage\":{usage}}}\n\ndata: [DONE]\n\n");
+            let evs = run(&sse);
+            assert!(evs.iter().all(|e| !matches!(e, Ok(ChatEvent::Meter(_)))), "{usage}: {evs:?}");
+            assert!(matches!(evs.last(), Some(Ok(ChatEvent::Done { .. }))), "{usage}");
+        }
     }
 }

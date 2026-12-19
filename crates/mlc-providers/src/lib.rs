@@ -15,6 +15,7 @@ pub mod errors;
 pub mod gemini;
 pub mod hosted;
 pub mod intelligence;
+pub mod limits;
 pub mod media_out;
 pub mod models;
 pub mod openai;
