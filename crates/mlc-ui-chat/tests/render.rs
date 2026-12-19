@@ -268,13 +268,19 @@ fn attachments_render_by_kind(cx: &mut TestAppContext) {
     want.sort();
     assert_eq!(read, want);
 
-    // Image: inline, shaped like the image, click to expand.
+    // Image: inline, shaped like the image; a click opens the viewer, Esc closes it.
     let AttachmentRender::Image { size, expanded: false, .. } = render(vcx, 0) else { panic!("{:?}", render(vcx, 0)) };
     assert_eq!(size, (320., 240.));
     assert_eq!(vcx.debug_bounds(IMAGE_SELECTOR).unwrap().size.width, px(320.));
+    assert_eq!(chat.read_with(vcx, |c, _| c.lightbox_state()), None);
     click(vcx, &chat, IMAGE_SELECTOR);
-    let AttachmentRender::Image { size, expanded: true, .. } = render(vcx, 0) else { panic!("{:?}", render(vcx, 0)) };
-    assert_eq!(size, (640., 480.));
+    draw(vcx, &chat);
+    assert_eq!(chat.read_with(vcx, |c, _| c.lightbox_state()), Some((0, 1, 1.0)), "the viewer is open on the only image");
+    assert!(vcx.debug_bounds(mlc_ui_chat::chat::LIGHTBOX_SELECTOR).is_some(), "drawn over the window");
+    vcx.simulate_keystrokes("escape");
+    draw(vcx, &chat);
+    assert_eq!(chat.read_with(vcx, |c, _| c.lightbox_state()), None, "Esc closes it");
+    assert!(vcx.debug_bounds(mlc_ui_chat::chat::LIGHTBOX_SELECTOR).is_none());
 
     // Code: highlighted, sanitized, collapsed past the threshold; "Show all" expands.
     let r = render(vcx, 1);

@@ -20,7 +20,8 @@ pub fn media_class(a: &Attachment) -> MediaClass {
         MediaClass::Pdf => kind == AttachmentKind::Pdf,
         MediaClass::Markdown | MediaClass::Csv | MediaClass::Json | MediaClass::Code | MediaClass::Text => kind == AttachmentKind::Text,
         MediaClass::Audio | MediaClass::Video | MediaClass::Archive | MediaClass::Document => kind == AttachmentKind::Binary,
-        MediaClass::Html | MediaClass::Other => true,
+        MediaClass::Html => true,
+        MediaClass::Other => kind == AttachmentKind::Binary,
     };
     if ok {
         return class;
@@ -46,13 +47,13 @@ pub fn reads_content(class: MediaClass) -> bool {
 pub fn wants_meta(class: MediaClass, name: &str) -> bool {
     match class {
         MediaClass::Audio | MediaClass::Video | MediaClass::Pdf => true,
-        MediaClass::Archive => extension(name) == "zip",
+        MediaClass::Archive => file_extension(name) == "zip",
         _ => false,
     }
 }
 
 /// Lowercase extension without the dot (`""` when none).
-pub fn extension(name: &str) -> String {
+pub fn file_extension(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
     match base.rsplit_once('.') {
         Some((stem, e)) if !stem.is_empty() => e.to_ascii_lowercase(),
@@ -72,14 +73,15 @@ const RUNNABLE: &[&str] = &[
 /// Whether "Open" (the default app of the file) is offered. Never for HTML, scripts, installers, bundles and
 /// macro documents; never for a name that is a directory bundle in disguise (trailing dot or space).
 pub fn can_open(class: MediaClass, name: &str) -> bool {
-    if matches!(class, MediaClass::Html | MediaClass::Other) {
+    // An archive is saved, not opened: the system would unpack it next to the copy.
+    if matches!(class, MediaClass::Html | MediaClass::Other | MediaClass::Archive) {
         return false;
     }
     if name.ends_with('.') || name.ends_with(' ') {
         return false;
     }
     // Every dotted part counts: `a.app.zip` is fine, `a.sh.txt` opens as text, but `x.command` never.
-    let ext = extension(name);
+    let ext = file_extension(name);
     !RUNNABLE.contains(&ext.as_str())
 }
 
@@ -156,7 +158,7 @@ pub struct CsvTable {
 /// The delimiter of `text`: the one of `, ; tab |` that is most frequent in the first line outside quotes
 /// (a `.tsv` name prefers tab). Comma wins ties.
 pub fn detect_delimiter(text: &str, name: &str) -> char {
-    if extension(name) == "tsv" {
+    if file_extension(name) == "tsv" {
         return '\t';
     }
     let mut counts = [(',', 0usize), (';', 0), ('\t', 0), ('|', 0)];
@@ -186,7 +188,7 @@ fn records(text: &str, delim: char, limit: usize) -> (Vec<Vec<String>>, usize) {
     let mut quoted = false;
     let mut cell_started = false;
     let mut chars = text.chars().peekable();
-    let mut push_row = |row: &mut Vec<String>, cell: &mut String, started: &mut bool, out: &mut Vec<Vec<String>>, rest: &mut usize| {
+    let push_row = |row: &mut Vec<String>, cell: &mut String, started: &mut bool, out: &mut Vec<Vec<String>>, rest: &mut usize| {
         if *started || !row.is_empty() || !cell.is_empty() {
             row.push(std::mem::take(cell));
             let r = std::mem::take(row);
@@ -399,6 +401,7 @@ mod tests {
         assert!(!can_open(MediaClass::Code, "run.command"));
         assert!(!can_open(MediaClass::Code, "setup.sh"));
         assert!(!can_open(MediaClass::Archive, "evil.app"));
+        assert!(!can_open(MediaClass::Archive, "ok.zip"), "archives are saved, not unpacked by the system");
         assert!(!can_open(MediaClass::Document, "macro.docm"));
         assert!(!can_open(MediaClass::Image, "pic.svg"), "svg can carry scripts in a browser");
         assert!(!can_open(MediaClass::Pdf, "x.pdf."), "a trailing dot hides the real type");

@@ -1,39 +1,51 @@
 //! Attachment rows of the timeline and saving attachments (docs/specs/agentic-ui.md
-//! Part 5). What to draw is decided by [`crate::attachment`]; this file fetches
-//! what that needs and draws it.
+//! Part 5, docs/specs/skills.md section 15.4). What to draw is decided by
+//! [`crate::attachment`] (class by mime and name, previews of text); this file
+//! fetches what that needs and draws it.
 //!
 //! * The stored file's path is asked from mlcd (`ReadAttachment`) only for
-//!   kinds that render content (images, text) or when the person saves one;
-//!   download-only kinds (PDF, HTML, everything else) are never read to render.
+//!   classes that render content (images, text, markdown, CSV, JSON), for
+//!   audio, video, PDF and zip cards when a media backend is installed
+//!   ([`super::media::install_media_backend`]; posters, durations), or when
+//!   the person saves, opens or reveals one. HTML and unknown files are never
+//!   read to render.
 //! * Images are decoded here, in the background, from the stored file's bytes
-//!   ([`decode_image`]), and drawn from the decoded image. The stored file's
-//!   path is never handed to GPUI's image loader: for bytes it can't decode it
-//!   falls back to SVG and reads the files the SVG references (any path), and
-//!   it keeps every image decoded for the life of the app. An SVG is drawn from
-//!   its own bytes only. The decoded images belong to the widget and are
-//!   released when it shows another room or goes away.
-//! * Images: a preview box with the image's shape, click to expand. Text:
-//!   sanitized, highlighted, collapsed past [`COLLAPSE_LINES`] lines (or
-//!   [`crate::attachment::COLLAPSE_BYTES`]) with "Show all". Others: a
-//!   download link with a file-type icon. Every kind can be saved ("Save…"
-//!   asks where).
+//!   ([`decode_image`]), shrunk to a thumbnail ([`super::media::shrink_image`])
+//!   and drawn from the decoded image. The full image is decoded only for the
+//!   lightbox (`chat/lightbox.rs`). The stored file's path is never handed to
+//!   GPUI's image loader: for bytes it can't decode it falls back to SVG and
+//!   reads the files the SVG references (any path), and it keeps every image
+//!   decoded for the life of the app. An SVG is drawn from its own bytes
+//!   only. Thumbnails belong to the widget; the least recently drawn go when
+//!   [`super::media::THUMB_BUDGET`] is passed, and all when the widget shows
+//!   another room or goes away.
+//! * Text: sanitized, highlighted, collapsed past [`COLLAPSE_LINES`] lines (or
+//!   [`crate::attachment::COLLAPSE_BYTES`]) with "Show all". Markdown is
+//!   rendered, CSV is a table, JSON is re-indented. Audio has a player bar,
+//!   video and the rest are cards. Every kind can be saved ("Save…" asks
+//!   where); Open and Reveal go through a named copy (the store has no
+//!   extensions) and are never offered for anything the system would run.
 
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, Context, ElementId, ImageDecodeLimits, ImageDecoder, ImageSource, ObjectFit, RenderImage, SvgRenderer, div, img,
-    prelude::*, px,
+    AnyElement, App, ClipboardItem, Context, ElementId, ImageDecodeLimits, ImageDecoder, ImageSource, ObjectFit, RenderImage, SvgRenderer,
+    WeakEntity, Window, div, img, prelude::*, px,
 };
 use mlc_protocol::attachment::{Attachment, AttachmentId, AttachmentKind, human_size};
+use mlc_protocol::media::MediaClass;
 use mlc_protocol::*;
-use mlc_ui_kit::{Button, ButtonSize, CodeBlock, Label, LabelColor, Spinner, icons};
+use mlc_ui_kit::{AudioBar, Button, ButtonSize, CodeBlock, Label, LabelColor, MediaCard, Spinner, icons};
 use mlc_ui_state::agentic::error_text;
 use mlc_ui_theme::ActiveTheme;
 
 use super::ChatWidget;
+use super::lightbox::Lightbox;
+use super::media::{self, MediaMeta, MetaState, RichBody};
 use crate::attachment::{self as view, COLLAPSE_LINES, FileType, TextPreview};
 use crate::model::{PartRow, RowKind};
 use crate::parts::{content_row, part_id, with_copy};
@@ -42,6 +54,10 @@ use crate::parts::{content_row, part_id, with_copy};
 pub const IMAGE_SELECTOR: &str = "attachment-image";
 pub const TEXT_SELECTOR: &str = "attachment-text";
 pub const TEXT_TOGGLE_SELECTOR: &str = "attachment-text-toggle";
+/// Rendered markdown, a CSV table or pretty JSON.
+pub const RICH_SELECTOR: &str = "attachment-rich";
+pub const AUDIO_SELECTOR: &str = "attachment-audio";
+pub const VIDEO_SELECTOR: &str = "attachment-video";
 
 /// Debug selector of the download link of a download-only kind.
 pub fn download_selector(kind: AttachmentKind) -> &'static str {
@@ -54,11 +70,18 @@ pub fn download_selector(kind: AttachmentKind) -> &'static str {
     }
 }
 
-/// Preview box of an image, collapsed and expanded (logical px).
+/// Preview box of an image (logical px).
 const IMAGE_BOX: (f32, f32) = (360., 240.);
-const IMAGE_BOX_EXPANDED: (f32, f32) = (900., 640.);
+/// Height of an expanded markdown preview before it scrolls; collapsed it is clipped to the first part.
+const MARKDOWN_COLLAPSED_H: f32 = 320.;
+const MARKDOWN_EXPANDED_H: f32 = 640.;
+/// The decoded-size limit of a poster.
+const POSTER_LIMITS: ImageDecodeLimits = ImageDecodeLimits { max_image_bytes: 32 << 20, max_frame_bytes: 32 << 20 };
 /// Height of an expanded text attachment before it scrolls.
 const TEXT_EXPANDED_MAX_H: f32 = 560.;
+
+/// "Copy" of an image reads at most this much.
+const MAX_COPY_IMAGE_BYTES: u64 = 32 << 20;
 
 /// Stored images larger than this are not decoded for a preview.
 pub const MAX_IMAGE_FILE_BYTES: u64 = 64 << 20;
@@ -72,10 +95,14 @@ pub enum FileState {
     Loading,
     Ready {
         path: PathBuf,
-        /// The decoded image (images only); owned by the widget, released with it.
+        /// The decoded thumbnail (images only); owned by the widget, released with it.
         image: Option<Arc<RenderImage>>,
         /// The rendered part of a text attachment.
         preview: Option<Arc<TextPreview>>,
+        /// Markdown, a CSV table or pretty JSON, for the text files that have one.
+        rich: Option<RichBody>,
+        /// The image's pixel size before it was shrunk to a thumbnail.
+        dims: Option<(u32, u32)>,
     },
     Failed(String),
 }
@@ -96,10 +123,17 @@ pub enum AttachmentRender {
     Loading,
     /// It could not be fetched; the row offers the download instead.
     Failed(String),
-    /// Inline preview of the decoded image; `expanded` after a click.
+    /// Inline thumbnail of the decoded image; a click opens the lightbox.
+    /// `expanded` is always false (kept for callers of the old inline expansion).
     Image { image: Arc<RenderImage>, size: (f32, f32), expanded: bool },
     /// Highlighted text; `collapsed` while only the first lines show.
     Text { preview: Arc<TextPreview>, collapsed: bool },
+    /// Rendered markdown, a CSV table or pretty JSON (`class` says which); `collapsed` while it is cut short.
+    Rich { class: MediaClass, body: RichBody, preview: Arc<TextPreview>, collapsed: bool },
+    /// A player bar.
+    Audio { playing: bool },
+    /// A poster card with Open.
+    Video,
     /// A download link with a file-type icon (PDF, HTML, everything else).
     Download { kind: AttachmentKind, file_type: FileType },
 }
@@ -114,19 +148,84 @@ impl AttachmentRender {
     }
 }
 
+/// A line under a row about the last Open / Reveal / Copy.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActionNote {
+    pub text: String,
+    pub problem: bool,
+}
+
+/// The audio being played by this widget.
+#[derive(Clone, Debug)]
+pub(super) struct Playing {
+    pub id: AttachmentId,
+    pub token: u64,
+    pub started: Instant,
+    pub offset: f64,
+}
+
 /// Per-widget attachment state.
 #[derive(Default)]
 pub(super) struct AttachmentUi {
-    files: HashMap<AttachmentId, FileState>,
+    pub(super) files: HashMap<AttachmentId, FileState>,
     saves: HashMap<AttachmentId, SaveState>,
+    /// Durations, posters and entry counts of media cards.
+    meta: HashMap<AttachmentId, MetaState>,
+    /// The last Open / Reveal / Copy of each file.
+    notes: HashMap<AttachmentId, ActionNote>,
+    /// Bytes of the decoded thumbnails in `files`.
+    thumb_bytes: usize,
+    /// When each file was last drawn (a counter), for dropping the least recently drawn thumbnails.
+    seen: HashMap<AttachmentId, u64>,
+    tick: u64,
+    pub(super) play: Option<Playing>,
+    play_token: u64,
+    pub(super) lightbox: Option<Lightbox>,
 }
 
 impl AttachmentUi {
     /// Forget every file, and release the decoded images (also from the
-    /// windows' sprite atlases).
+    /// windows' sprite atlases). Stops the audio this widget plays and
+    /// closes the lightbox.
     pub(super) fn clear(&mut self, cx: &mut App) {
-        for state in std::mem::take(self).files.into_values() {
+        let was_playing = self.play.is_some();
+        let mut old = std::mem::take(self);
+        if was_playing && let Some(b) = media::media_backend(cx) {
+            b.stop();
+        }
+        if let Some(lb) = old.lightbox.take() {
+            lb.release(cx);
+        }
+        for state in old.files.into_values() {
             if let FileState::Ready { image: Some(image), .. } = state {
+                cx.drop_image(image, None);
+            }
+        }
+        for state in old.meta.into_values() {
+            if let MetaState::Ready(m) = state && let Some(p) = m.poster.clone() {
+                cx.drop_image(p, None);
+            }
+        }
+    }
+
+    /// Drop the thumbnails drawn least recently until the rest fit the budget. `keep` is never dropped.
+    fn evict(&mut self, keep: &AttachmentId, cx: &mut App) {
+        if self.thumb_bytes <= media::THUMB_BUDGET {
+            return;
+        }
+        let mut ids: Vec<(u64, AttachmentId)> = self
+            .files
+            .iter()
+            .filter(|(id, st)| *id != keep && matches!(st, FileState::Ready { image: Some(_), .. }))
+            .map(|(id, _)| (self.seen.get(id).copied().unwrap_or(0), id.clone()))
+            .collect();
+        ids.sort();
+        for (_, id) in ids {
+            if self.thumb_bytes <= media::THUMB_BUDGET {
+                break;
+            }
+            if let Some(FileState::Ready { image: Some(image), .. }) = self.files.remove(&id) {
+                self.thumb_bytes = self.thumb_bytes.saturating_sub(media::image_bytes(&image));
                 cx.drop_image(image, None);
             }
         }
@@ -192,36 +291,59 @@ impl ChatWidget {
     /// The state of saving an attachment.
     pub fn attachment_save(&self, id: &AttachmentId) -> Option<&SaveState> { self.attachments.saves.get(id) }
 
+    /// What probing a media card found (`None` = not asked).
+    pub fn attachment_meta(&self, id: &AttachmentId) -> Option<&MetaState> { self.attachments.meta.get(id) }
+
+    /// The note under an attachment row (the last Open, Reveal or Copy).
+    pub fn attachment_note(&self, id: &AttachmentId) -> Option<&ActionNote> { self.attachments.notes.get(id) }
+
+    /// The audio this widget is playing.
+    pub fn playing_attachment(&self) -> Option<&AttachmentId> { self.attachments.play.as_ref().map(|p| &p.id) }
+
     fn render_state(&self, a: &Attachment, open: bool) -> AttachmentRender {
+        let class = view::media_class(a);
         let kind = view::effective_kind(a);
-        if !view::renders_content(kind) {
-            return AttachmentRender::Download { kind, file_type: view::file_type(a) };
+        match class {
+            MediaClass::Audio => return AttachmentRender::Audio { playing: self.attachments.play.as_ref().is_some_and(|p| p.id == a.id) },
+            MediaClass::Video => return AttachmentRender::Video,
+            c if !view::reads_content(c) => return AttachmentRender::Download { kind, file_type: view::file_type(a) },
+            _ => {}
         }
         match self.attachments.files.get(&a.id) {
             None | Some(FileState::Loading) => AttachmentRender::Loading,
             Some(FileState::Failed(e)) => AttachmentRender::Failed(e.clone()),
-            Some(FileState::Ready { image, preview, .. }) => match (kind, preview, image) {
-                (AttachmentKind::Text, Some(p), _) => AttachmentRender::Text { preview: p.clone(), collapsed: !open },
-                (AttachmentKind::Image, _, Some(image)) => {
-                    let max = if open { IMAGE_BOX_EXPANDED } else { IMAGE_BOX };
+            Some(FileState::Ready { image, preview, rich, .. }) => match (class, preview, image) {
+                (MediaClass::Image, _, Some(image)) => {
                     let px = image.size(0);
                     let natural = (px.width.0 > 0 && px.height.0 > 0).then_some((px.width.0 as u32, px.height.0 as u32));
-                    AttachmentRender::Image { image: image.clone(), size: view::fit_image(natural, max), expanded: open }
+                    AttachmentRender::Image { image: image.clone(), size: view::fit_image(natural, IMAGE_BOX), expanded: false }
                 }
+                (_, Some(p), _) => match rich {
+                    Some(body) => AttachmentRender::Rich { class, body: body.clone(), preview: p.clone(), collapsed: !open },
+                    None => AttachmentRender::Text { preview: p.clone(), collapsed: !open },
+                },
                 _ => AttachmentRender::Failed("can't read this file".into()),
             },
         }
     }
 
-    /// Fetch what an image or text attachment needs to render (once).
+    /// Fetch what an image or text attachment needs to render (once), and probe media cards.
     fn ensure_attachment(&mut self, a: &Attachment, cx: &mut Context<Self>) {
-        let kind = view::effective_kind(a);
-        if !view::renders_content(kind) || self.attachments.files.contains_key(&a.id) {
+        let class = view::media_class(a);
+        self.attachments.tick += 1;
+        let tick = self.attachments.tick;
+        self.attachments.seen.insert(a.id.clone(), tick);
+        if view::wants_meta(class, &a.name) {
+            self.ensure_meta(a, class, cx);
+        }
+        if !view::reads_content(class) || self.attachments.files.contains_key(&a.id) {
             return;
         }
         self.attachments.files.insert(a.id.clone(), FileState::Loading);
         let id = a.id.clone();
         let language = a.language.clone();
+        let name = a.name.clone();
+        let is_image = class == MediaClass::Image;
         let task = self.store.update(cx, |s, cx| s.read_attachment(id.clone(), cx));
         let decoder = cx.image_decoder().clone();
         let svg = cx.svg_renderer();
@@ -232,17 +354,23 @@ impl ChatWidget {
                     let p = path.clone();
                     let read = cx
                         .background_spawn(async move {
-                            if kind == AttachmentKind::Text {
-                                view::read_text_preview(&p, language.as_deref())
-                                    .map(|t| (None, Some(Arc::new(t))))
-                                    .map_err(|e| format!("can't read the file: {e}"))
+                            if is_image {
+                                decode_image(&p, &*decoder, &svg).map(|image| {
+                                    let (thumb, dims) = media::shrink_image(image);
+                                    (Some(thumb), None, None, Some(dims))
+                                })
                             } else {
-                                decode_image(&p, &*decoder, &svg).map(|image| (Some(image), None))
+                                view::read_text_preview(&p, language.as_deref())
+                                    .map(|t| {
+                                        let rich = media::build_rich(class, &name, &t);
+                                        (None, Some(Arc::new(t)), rich, None)
+                                    })
+                                    .map_err(|e| format!("can't read the file: {e}"))
                             }
                         })
                         .await;
                     match read {
-                        Ok((image, preview)) => FileState::Ready { path, image, preview },
+                        Ok((image, preview, rich, dims)) => FileState::Ready { path, image, preview, rich, dims },
                         Err(e) => FileState::Failed(e),
                     }
                 }
@@ -255,7 +383,63 @@ impl ChatWidget {
                     }
                     return;
                 }
-                this.attachments.files.insert(id, state);
+                if let FileState::Ready { image: Some(image), .. } = &state {
+                    this.attachments.thumb_bytes += media::image_bytes(image);
+                }
+                this.attachments.files.insert(id.clone(), state);
+                this.attachments.evict(&id, cx);
+                this.remeasure_attachment_rows();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Probe an audio, video, PDF or zip card once (a duration, a poster, entry count) when a backend is installed.
+    fn ensure_meta(&mut self, a: &Attachment, class: MediaClass, cx: &mut Context<Self>) {
+        if self.attachments.meta.contains_key(&a.id) {
+            return;
+        }
+        let Some(backend) = media::media_backend(cx) else { return };
+        self.attachments.meta.insert(a.id.clone(), MetaState::Loading);
+        let id = a.id.clone();
+        let name = a.name.clone();
+        let task = self.store.update(cx, |s, cx| s.read_attachment(id.clone(), cx));
+        let decoder = cx.image_decoder().clone();
+        let svg = cx.svg_renderer();
+        cx.spawn(async move |this, cx| {
+            let state = match task.await {
+                Err(e) => MetaState::Failed(error_text(&e).to_string()),
+                Ok((path, _)) => {
+                    let id2 = id.clone();
+                    let result = cx
+                        .background_spawn(async move {
+                            let named = media::named_copy(&path, &id2, &name).map_err(|e| format!("can't prepare the file: {e}"))?;
+                            let mut meta = if class == MediaClass::Archive {
+                                MediaMeta { path: named.clone(), probe: Default::default(), poster: None, entries: zip_entries(&path) }
+                            } else {
+                                let probe = backend.probe(&named, class);
+                                let poster = probe.poster.as_ref().and_then(|p| decode_poster(p, &*decoder, &svg));
+                                MediaMeta { path: named.clone(), probe, poster, entries: None }
+                            };
+                            meta.path = named;
+                            Ok::<_, String>(meta)
+                        })
+                        .await;
+                    match result {
+                        Ok(meta) => MetaState::Ready(Arc::new(meta)),
+                        Err(e) => MetaState::Failed(e),
+                    }
+                }
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.attachments.meta.get(&id) != Some(&MetaState::Loading) {
+                    if let MetaState::Ready(m) = state && let Some(p) = m.poster.clone() {
+                        cx.drop_image(p, None);
+                    }
+                    return;
+                }
+                this.attachments.meta.insert(id, state);
                 this.remeasure_attachment_rows();
                 cx.notify();
             });
@@ -271,6 +455,42 @@ impl ChatWidget {
         }
     }
 
+    /// Try again after "Could not open this file".
+    pub fn retry_attachment(&mut self, id: &AttachmentId, cx: &mut Context<Self>) {
+        if let Some(FileState::Ready { image: Some(image), .. }) = self.attachments.files.remove(id) {
+            self.attachments.thumb_bytes = self.attachments.thumb_bytes.saturating_sub(media::image_bytes(&image));
+            cx.drop_image(image, None);
+        }
+        if let Some(MetaState::Ready(m)) = self.attachments.meta.remove(id) && let Some(p) = m.poster.clone() {
+            cx.drop_image(p, None);
+        }
+        self.attachments.meta.remove(id);
+        self.attachments.notes.remove(id);
+        self.remeasure_attachment_rows();
+        cx.notify();
+    }
+
+    fn set_note(&mut self, id: &AttachmentId, text: impl Into<String>, problem: bool, cx: &mut Context<Self>) {
+        self.attachments.notes.insert(id.clone(), ActionNote { text: text.into(), problem });
+        self.remeasure_attachment_rows();
+        cx.notify();
+        if !problem {
+            // A confirmation fades; a problem stays until the next try.
+            let id = id.clone();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.attachments.notes.get(&id).is_some_and(|n| !n.problem) {
+                        this.attachments.notes.remove(&id);
+                        this.remeasure_attachment_rows();
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
     /// "Save…": ask where, then copy the stored file there.
     pub fn save_attachment(&mut self, a: Attachment, cx: &mut Context<Self>) {
         if self.attachments.saves.get(&a.id) == Some(&SaveState::Saving) {
@@ -280,7 +500,7 @@ impl ChatWidget {
         self.attachments.saves.insert(id.clone(), SaveState::Saving);
         self.remeasure_attachment_rows();
         cx.notify();
-        let name = view::display_name(&a);
+        let name = media::safe_name(&view::display_name(&a));
         let task = self.store.update(cx, |s, cx| s.read_attachment(id.clone(), cx));
         cx.spawn(async move |this, cx| {
             let result: Result<Option<PathBuf>, String> = async {
@@ -318,6 +538,190 @@ impl ChatWidget {
         .detach();
     }
 
+    /// "Open" (the system's default app) or "Reveal" (Finder), from a named copy of the stored file.
+    /// Open is refused for anything the system would run ([`view::can_open`]).
+    pub fn open_attachment(&mut self, a: Attachment, reveal: bool, cx: &mut Context<Self>) {
+        let class = view::media_class(&a);
+        if !reveal && !view::can_open(class, &a.name) {
+            self.set_note(&a.id, "This kind of file is never opened from the chat; save it or show it in Finder", true, cx);
+            return;
+        }
+        let id = a.id.clone();
+        let name = a.name.clone();
+        let task = self.store.update(cx, |s, cx| s.read_attachment(id.clone(), cx));
+        cx.spawn(async move |this, cx| {
+            let result: Result<PathBuf, String> = async {
+                let (src, _) = task.await.map_err(|e| error_text(&e).to_string())?;
+                let id2 = id.clone();
+                cx.background_spawn(async move { media::named_copy(&src, &id2, &name) }).await.map_err(|e| format!("can't prepare the file: {e}"))
+            }
+            .await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(path) => {
+                    if reveal {
+                        cx.reveal_path(&path);
+                    } else {
+                        cx.open_with_system(&path);
+                    }
+                    this.attachments.notes.remove(&id);
+                    cx.notify();
+                }
+                Err(e) => this.set_note(&id, format!("Could not {}: {e}", if reveal { "show it" } else { "open it" }), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Copy text to the clipboard with a short "Copied" note.
+    pub fn copy_attachment_text(&mut self, id: &AttachmentId, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.set_note(id, "Copied", false, cx);
+    }
+
+    /// Copy an image attachment's pixels (as the file's own encoded bytes) to the clipboard.
+    pub fn copy_attachment_image(&mut self, a: Attachment, cx: &mut Context<Self>) {
+        let Some(format) = media::clipboard_format(&a) else {
+            self.set_note(&a.id, "This image format can't be copied; save it instead", true, cx);
+            return;
+        };
+        let id = a.id.clone();
+        let task = self.store.update(cx, |s, cx| s.read_attachment(id.clone(), cx));
+        cx.spawn(async move |this, cx| {
+            let result: Result<Vec<u8>, String> = async {
+                let (src, _) = task.await.map_err(|e| error_text(&e).to_string())?;
+                cx.background_spawn(async move {
+                    let f = std::fs::File::open(&src).map_err(|e| e.to_string())?;
+                    let mut bytes = Vec::new();
+                    f.take(MAX_COPY_IMAGE_BYTES + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+                    if bytes.len() as u64 > MAX_COPY_IMAGE_BYTES {
+                        return Err("too large to copy; save it instead".to_string());
+                    }
+                    Ok(bytes)
+                })
+                .await
+            }
+            .await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(bytes) => {
+                    cx.write_to_clipboard(ClipboardItem::new_image(&gpui::Image::from_bytes(format, bytes)));
+                    this.set_note(&id, "Copied", false, cx);
+                }
+                Err(e) => this.set_note(&id, format!("Could not copy: {e}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Copy the text of a text-like attachment (its whole preview text) to the clipboard.
+    fn copy_attachment_content(&mut self, a: Attachment, cx: &mut Context<Self>) {
+        let text = match self.attachments.files.get(&a.id) {
+            Some(FileState::Ready { preview: Some(p), .. }) => p.copy.to_string(),
+            _ => return,
+        };
+        self.copy_attachment_text(&a.id, text, cx);
+    }
+
+    // ───────────────────────────── audio ─────────────────────────────
+
+    /// Play or pause the audio of `a` (from `start` seconds), through the installed backend.
+    pub fn toggle_audio(&mut self, a: Attachment, start: Option<f64>, cx: &mut Context<Self>) {
+        let Some(backend) = media::media_backend(cx) else { return };
+        if start.is_none() && self.attachments.play.as_ref().is_some_and(|p| p.id == a.id) {
+            backend.stop();
+            self.attachments.play = None;
+            cx.notify();
+            return;
+        }
+        self.attachments.play_token += 1;
+        let token = self.attachments.play_token;
+        let id = a.id.clone();
+        let name = a.name.clone();
+        let offset = start.unwrap_or(0.).max(0.);
+        let known = match self.attachments.meta.get(&a.id) {
+            Some(MetaState::Ready(m)) => Some(m.path.clone()),
+            _ => None,
+        };
+        let task = self.store.update(cx, |s, cx| s.read_attachment(id.clone(), cx));
+        cx.spawn(async move |this, cx| {
+            let started: Result<futures::channel::oneshot::Receiver<bool>, String> = async {
+                let path = match known {
+                    Some(p) => p,
+                    None => {
+                        let (src, _) = task.await.map_err(|e| error_text(&e).to_string())?;
+                        let id2 = id.clone();
+                        cx.background_spawn(async move { media::named_copy(&src, &id2, &name) })
+                            .await
+                            .map_err(|e| format!("can't prepare the file: {e}"))?
+                    }
+                };
+                // A newer click took over while the file was being prepared.
+                let current = this.update(cx, |this, _| this.attachments.play_token == token).unwrap_or(false);
+                if !current {
+                    return Err(String::new());
+                }
+                let (tx, rx) = futures::channel::oneshot::channel::<bool>();
+                let b = backend.clone();
+                cx.background_spawn(async move {
+                    b.play(&path, offset, Box::new(move |ok| {
+                        let _ = tx.send(ok);
+                    }))
+                })
+                .await?;
+                Ok(rx)
+            }
+            .await;
+            match started {
+                Err(e) => {
+                    if !e.is_empty() {
+                        let _ = this.update(cx, |this, cx| this.set_note(&id, format!("Could not play it: {e}"), true, cx));
+                    }
+                }
+                Ok(rx) => {
+                    let ok = this.update(cx, |this, cx| {
+                        if this.attachments.play_token != token {
+                            return false;
+                        }
+                        this.attachments.play = Some(Playing { id: id.clone(), token, started: Instant::now(), offset });
+                        this.attachments.notes.remove(&id);
+                        cx.notify();
+                        true
+                    });
+                    if !ok.unwrap_or(false) {
+                        return;
+                    }
+                    // The clock: redraw while this play is the current one.
+                    let ticker = this.clone();
+                    cx.spawn(async move |cx| {
+                        loop {
+                            cx.background_executor().timer(Duration::from_millis(250)).await;
+                            let live = ticker
+                                .update(cx, |this, cx| {
+                                    let live = this.attachments.play.as_ref().is_some_and(|p| p.token == token);
+                                    if live {
+                                        cx.notify();
+                                    }
+                                    live
+                                })
+                                .unwrap_or(false);
+                            if !live {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                    let _ = rx.await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.attachments.play.as_ref().is_some_and(|p| p.token == token) {
+                            this.attachments.play = None;
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
     // ───────────────────────────── drawing ─────────────────────────────
 
     /// The row of one attachment part (same path for agents' and people's).
@@ -330,38 +734,29 @@ impl ChatWidget {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.ensure_attachment(&a, cx);
+        let class = view::media_class(&a);
         let state = self.render_state(&a, self.open_parts.contains(&key));
         let save = self.attachments.saves.get(&a.id).cloned();
+        let note = self.attachments.notes.get(&a.id).cloned();
+        let meta = match self.attachments.meta.get(&a.id) {
+            Some(MetaState::Ready(m)) => Some(m.clone()),
+            _ => None,
+        };
+        let playing = self.attachments.play.clone().filter(|p| p.id == a.id);
+        let can_seek = media::media_backend(cx).is_some_and(|b| b.can_seek());
+        let has_backend = media::media_backend(cx).is_some();
         let (msg, part) = key;
         let name = view::display_name(&a);
         let size = human_size(a.size);
         let weak = cx.entity().downgrade();
-        let save_button = {
-            let a = a.clone();
-            let weak = weak.clone();
-            Button::ghost(part_id("att-save", msg, part), "Save…")
-                .size(ButtonSize::Xs)
-                .icon(icons::DOWNLOAD)
-                .tooltip(format!("Save {name}"))
-                .disabled(save == Some(SaveState::Saving))
-                .on_click(move |_, _, cx| {
-                    let a = a.clone();
-                    let _ = weak.update(cx, |this, cx| this.save_attachment(a, cx));
-                })
-        };
-        let on_save = {
-            let a = a.clone();
-            let weak = weak.clone();
-            move |_: &gpui::ClickEvent, _: &mut gpui::Window, cx: &mut App| {
-                let a = a.clone();
-                let _ = weak.update(cx, |this, cx| this.save_attachment(a, cx));
-            }
-        };
+        let ctx = Ctx { weak: weak.clone(), a: a.clone(), msg, part, save_busy: save == Some(SaveState::Saving) };
+        let save_button = ctx.button("att-save", "Save…", Some(icons::DOWNLOAD), format!("Save {name}"), |this, a, _, cx| this.save_attachment(a, cx));
+        let on_save = ctx.handler(|this, a, _, cx| this.save_attachment(a, cx));
         let toggle = {
             let weak = weak.clone();
             move |open: bool| {
                 let weak = weak.clone();
-                move |_: &gpui::ClickEvent, _: &mut gpui::Window, cx: &mut App| {
+                move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
                     let _ = weak.update(cx, |this, cx| this.toggle_part(key, open, cx));
                 }
             }
@@ -375,8 +770,13 @@ impl ChatWidget {
                 .gap(px(8.))
                 .child(Spinner::new(part_id("att-spin", msg, part)).label(format!("Loading {name}…")))
                 .into_any_element(),
-            AttachmentRender::Image { image, size: (w, h), expanded } => {
+            AttachmentRender::Image { image, size: (w, h), .. } => {
                 let fallback_name = name.clone();
+                let dims = match self.attachments.files.get(&a.id) {
+                    Some(FileState::Ready { dims: Some((dw, dh)), .. }) => format!(" · {dw}×{dh}"),
+                    _ => String::new(),
+                };
+                let open_box = ctx.handler(|this, a, window, cx| this.open_lightbox(a, window, cx));
                 div()
                     .flex()
                     .flex_col()
@@ -394,7 +794,8 @@ impl ChatWidget {
                             .bg(c.code_bg)
                             .overflow_hidden()
                             .cursor_pointer()
-                            .on_click(toggle(!expanded))
+                            .hover(|s| s.border_color(c.border_strong))
+                            .on_click(open_box)
                             .child(
                                 img(ImageSource::Render(image))
                                     .size_full()
@@ -404,14 +805,22 @@ impl ChatWidget {
                                     }),
                             ),
                     )
+                    .child(div().flex().flex_wrap().items_center().gap(px(4.)).child(
+                        Label::faint(format!("{} {} · {size}{dims}", icons::IMAGE, view::truncate_middle(&name, 40))).small().truncate(),
+                    ))
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .gap(px(8.))
-                            .child(Label::faint(format!("{} {name} · {size}", icons::IMAGE)).small().truncate())
-                            .child(Label::faint(if expanded { "Click to shrink" } else { "Click to expand" }).small())
-                            .child(save_button),
+                            .gap(px(2.))
+                            .child(ctx.button("att-view", "View", Some(icons::EXTERNAL), "Open in the viewer", |this, a, w, cx| this.open_lightbox(a, w, cx)))
+                            .child(ctx.button("att-open", "Open", None, "Open with the default app", |this, a, _, cx| this.open_attachment(a, false, cx)))
+                            .child(ctx.button("att-reveal-f", "Reveal", Some(icons::FOLDER_OPEN), "Show in Finder", |this, a, _, cx| this.open_attachment(a, true, cx)))
+                            .child(save_button)
+                            .when(media::clipboard_format(&a).is_some(), |d| {
+                                d.child(ctx.button("att-copy-img", "Copy", Some(icons::COPY), "Copy the image", |this, a, _, cx| this.copy_attachment_image(a, cx)))
+                            }),
                     )
                     .into_any_element()
             }
@@ -465,8 +874,80 @@ impl ChatWidget {
                     })
                     .into_any_element()
             }
-            AttachmentRender::Failed(e) => download_link(&a, &name, &size, Some(e), save_button, on_save, cx),
-            AttachmentRender::Download { .. } => download_link(&a, &name, &size, None, save_button, on_save, cx),
+            AttachmentRender::Rich { class, body, preview, collapsed } => {
+                self.render_rich(&a, class, body, preview, collapsed, &ctx, save_button, toggle(collapsed), cx)
+            }
+            AttachmentRender::Audio { .. } => {
+                let total = meta.as_ref().and_then(|m| m.probe.duration);
+                let elapsed = playing.as_ref().map(|p| p.offset + p.started.elapsed().as_secs_f64()).unwrap_or(0.);
+                let mut bar = AudioBar::new(part_id("att-audio", msg, part), view::truncate_middle(&name, 48))
+                    .detail(format!("{size} · {}", view::sanitize(&a.mime).chars().take(40).collect::<String>()))
+                    .playing(playing.is_some())
+                    .progress(elapsed, total);
+                if has_backend {
+                    let a2 = a.clone();
+                    let w2 = weak.clone();
+                    bar = bar.on_toggle(move |_, _, cx| {
+                        let a = a2.clone();
+                        let _ = w2.update(cx, |this, cx| this.toggle_audio(a, None, cx));
+                    });
+                    if can_seek && total.is_some() {
+                        let a2 = a.clone();
+                        let w2 = weak.clone();
+                        bar = bar.on_seek(move |secs, _, cx| {
+                            let a = a2.clone();
+                            let _ = w2.update(cx, |this, cx| this.toggle_audio(a, Some(secs), cx));
+                        });
+                    }
+                } else {
+                    bar = bar.note("Playing needs the desktop app's audio support; Open plays it in your default player");
+                }
+                if view::can_open(class, &a.name) {
+                    bar = bar.action(ctx.button("att-open", "Open", None, "Open with the default app", |this, a, _, cx| this.open_attachment(a, false, cx)));
+                }
+                bar = bar
+                    .action(ctx.button("att-reveal-f", "Reveal", Some(icons::FOLDER_OPEN), "Show in Finder", |this, a, _, cx| this.open_attachment(a, true, cx)))
+                    .action(save_button);
+                div().debug_selector(|| AUDIO_SELECTOR.to_string()).child(bar).into_any_element()
+            }
+            AttachmentRender::Video => {
+                let mut lines = Vec::new();
+                if let Some(m) = &meta {
+                    let mut l = Vec::new();
+                    if let Some(d) = m.probe.duration {
+                        l.push(view::format_clock(d));
+                    }
+                    if let Some((w, h)) = m.probe.dims {
+                        l.push(format!("{w}×{h}"));
+                    }
+                    l.push(size.clone());
+                    lines.push(l.join(" · "));
+                } else {
+                    lines.push(size.clone());
+                }
+                lines.push(view::sanitize(&a.mime).chars().take(60).collect());
+                let mut card = MediaCard::new(part_id("att-video", msg, part), view::truncate_middle(&name, 48))
+                    .glyph(icons::VIDEO, view::file_type(&a).label)
+                    .poster(meta.as_ref().and_then(|m| m.poster.clone()))
+                    .selector(VIDEO_SELECTOR);
+                for l in lines {
+                    card = card.line(l);
+                }
+                card = card.on_click(ctx.handler(|this, a, _, cx| this.open_attachment(a, false, cx)));
+                card = card.action(ctx.button("att-open", "Open", Some(icons::PLAY), "Open in the default player", |this, a, _, cx| this.open_attachment(a, false, cx)));
+                card = card
+                    .action(ctx.button("att-reveal-f", "Reveal", Some(icons::FOLDER_OPEN), "Show in Finder", |this, a, _, cx| this.open_attachment(a, true, cx)))
+                    .action(save_button);
+                card.into_any_element()
+            }
+            AttachmentRender::Failed(e) => {
+                let retry = ctx.button("att-retry", "Retry", Some(icons::REFRESH), "Try reading it again", |this, a, _, cx| this.retry_attachment(&a.id, cx));
+                file_card(&a, class, &name, &size, Some(e), None, None, save_button, retry, on_save, true, &ctx, cx)
+            }
+            AttachmentRender::Download { .. } => {
+                let reveal = ctx.button("att-reveal-f", "Reveal", Some(icons::FOLDER_OPEN), "Show in Finder", |this, a, _, cx| this.open_attachment(a, true, cx));
+                file_card(&a, class, &name, &size, None, meta.as_deref(), Some(&weak), save_button, reveal, on_save, false, &ctx, cx)
+            }
         };
         let save_line: Option<AnyElement> = match save {
             Some(SaveState::Saved(dest)) => {
@@ -485,67 +966,246 @@ impl ChatWidget {
             Some(SaveState::Saving) => Some(Spinner::new(part_id("att-saving", msg, part)).label("Saving…").into_any_element()),
             None => None,
         };
-        let row = content_row(div().flex().flex_col().gap(px(4.)).child(body).children(save_line));
+        let note_line: Option<AnyElement> = note.map(|n| {
+            Label::new(format!("{} {}", if n.problem { icons::ERROR } else { icons::CHECK }, n.text))
+                .color(if n.problem { LabelColor::Danger } else { LabelColor::Success })
+                .small()
+                .into_any_element()
+        });
+        let row = content_row(div().flex().flex_col().gap(px(4.)).child(body).children(note_line).children(save_line));
         with_copy(row, part_id("att-row", msg, part), copy, cx)
+    }
+
+    /// Markdown, a CSV table or pretty JSON in a frame with a header (name, size, class), Copy and Save.
+    #[allow(clippy::too_many_arguments)]
+    fn render_rich(
+        &self,
+        a: &Attachment,
+        class: MediaClass,
+        body: RichBody,
+        preview: Arc<TextPreview>,
+        collapsed: bool,
+        ctx: &Ctx,
+        save: Button,
+        toggle: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (msg, part) = (ctx.msg, ctx.part);
+        let name = view::display_name(a);
+        let size = human_size(a.size);
+        let t = cx.theme();
+        let c = &t.colors;
+        let long = preview.collapsible();
+        let toggle_label = if collapsed { "Show all" } else { "Show less" };
+        let toggle_btn = |lines: bool| {
+            Button::ghost(part_id("att-more", msg, part), toggle_label)
+                .size(ButtonSize::Xs)
+                .icon(if collapsed { icons::CHEVRON_DOWN } else { icons::CHEVRON_RIGHT })
+                .tooltip(if lines { "Show or hide the rest of the file" } else { "Show or hide the rest" })
+                .on_click(toggle)
+        };
+        let head = |save: Button, extra: &str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(10.))
+                .py(px(4.))
+                .border_b_1()
+                .border_color(c.border)
+                .child(div().flex_1().min_w_0().truncate().text_size(t.metrics.text_xs).text_color(c.text_muted).child(format!(
+                    "{} · {size}{extra}",
+                    view::truncate_middle(&name, 40)
+                )))
+                .child(ctx.button("att-copy-c", "Copy", Some(icons::COPY), "Copy the file's text", |this, a, _, cx| this.copy_attachment_content(a, cx)))
+                .child(save)
+        };
+        match body {
+            RichBody::Json(pretty) => {
+                let (text, spans) = pretty.shown_shared(collapsed);
+                let mut block = CodeBlock::new(part_id("att-json", msg, part), text)
+                    .lang(format!("{} · {size} · JSON", view::truncate_middle(&name, 40)).replace('/', "\u{2215}"))
+                    .spans(spans)
+                    .copy_text(pretty.copy.clone())
+                    .header_end(save);
+                if !collapsed {
+                    block = block.max_height(px(TEXT_EXPANDED_MAX_H));
+                }
+                div()
+                    .id(part_id("att-text-box", msg, part))
+                    .debug_selector(|| RICH_SELECTOR.to_string())
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(block)
+                    .when(pretty.collapsible(), |d| d.child(div().flex().items_center().gap(px(8.)).child(toggle_btn(true)).when(collapsed, |d| d.child(Label::faint(pretty.hidden()).small()))))
+                    .into_any_element()
+            }
+            RichBody::Csv(table) => {
+                let footer = media::csv_footer(&table, preview.truncated);
+                div()
+                    .id(part_id("att-text-box", msg, part))
+                    .debug_selector(|| RICH_SELECTOR.to_string())
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .max_w(px(760.))
+                    .child(
+                        div()
+                            .rounded(t.metrics.radius)
+                            .border_1()
+                            .border_color(c.border)
+                            .bg(c.surface)
+                            .overflow_hidden()
+                            .child(head(save, &format!(" · CSV · {} columns", table.cols)))
+                            .child(div().p(px(6.)).child(media::csv_table(part_id("att-csv", msg, part), &table, cx))),
+                    )
+                    .children(footer.map(media::faint))
+                    .into_any_element()
+            }
+            RichBody::Markdown(doc) => {
+                let max_h = if collapsed { MARKDOWN_COLLAPSED_H } else { MARKDOWN_EXPANDED_H };
+                let clipped = long && collapsed;
+                div()
+                    .id(part_id("att-text-box", msg, part))
+                    .debug_selector(|| RICH_SELECTOR.to_string())
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .max_w(px(760.))
+                    .child(
+                        div()
+                            .rounded(t.metrics.radius)
+                            .border_1()
+                            .border_color(c.border)
+                            .bg(c.surface)
+                            .overflow_hidden()
+                            .child(head(save, " · Markdown"))
+                            .child(
+                                div()
+                                    .id(part_id("att-md", msg, part))
+                                    .px(px(12.))
+                                    .py(px(8.))
+                                    .max_h(px(max_h))
+                                    .when(clipped, |d| d.overflow_hidden())
+                                    .when(!clipped, |d| d.overflow_y_scroll())
+                                    .child(mlc_ui_kit::Markdown::from_doc(part_id("att-mdv", msg, part), doc).code_copy_buttons(false)),
+                            ),
+                    )
+                    .when(long, |d| d.child(div().flex().items_center().gap(px(8.)).child(toggle_btn(false)).when(collapsed, |d| d.child(Label::faint(preview.hidden()).small()))))
+                    .when(preview.truncated, |d| d.child(Label::faint("The file continues past the preview; save it to see all of it.").small()))
+                    .into_any_element()
+            }
+        }
     }
 }
 
-/// A download link with a file-type icon; the whole card saves the file.
-fn download_link(
+/// Click handlers and buttons bound to one attachment row.
+struct Ctx {
+    weak: WeakEntity<ChatWidget>,
+    a: Attachment,
+    msg: MessageId,
+    part: usize,
+    save_busy: bool,
+}
+
+type Act = fn(&mut ChatWidget, Attachment, &mut Window, &mut Context<ChatWidget>);
+
+impl Ctx {
+    fn handler(&self, f: Act) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {
+        let weak = self.weak.clone();
+        let a = self.a.clone();
+        move |_, window, cx| {
+            let a = a.clone();
+            let _ = weak.update(cx, |this, cx| f(this, a, window, cx));
+        }
+    }
+
+    fn button(&self, prefix: &'static str, label: &'static str, icon: Option<&'static str>, tip: impl Into<gpui::SharedString>, f: Act) -> Button {
+        let mut b = Button::ghost(part_id(prefix, self.msg, self.part), label).size(ButtonSize::Xs).tooltip(tip).on_click(self.handler(f));
+        if let Some(i) = icon {
+            b = b.icon(i);
+        }
+        if prefix == "att-save" {
+            b = b.disabled(self.save_busy);
+        }
+        b
+    }
+}
+
+/// Number of entries of a zip file (from its last bytes); `None` when it isn't one or can't be read.
+fn zip_entries(path: &std::path::Path) -> Option<u32> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let take = len.min(66 * 1024);
+    f.seek(SeekFrom::Start(len - take)).ok()?;
+    let mut tail = Vec::with_capacity(take as usize);
+    f.take(take).read_to_end(&mut tail).ok()?;
+    view::zip_entry_count(&tail)
+}
+
+/// Decode a poster the backend wrote (bounded; anything that isn't a plain raster image is ignored).
+fn decode_poster(path: &std::path::Path, decoder: &dyn ImageDecoder, _svg: &SvgRenderer) -> Option<Arc<RenderImage>> {
+    let len = std::fs::metadata(path).ok()?.len();
+    if len == 0 || len > media::POSTER_MAX_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let image = decoder.decode(&bytes, None, POSTER_LIMITS).ok()??;
+    (image.frame_count() > 0).then(|| media::shrink_image(Arc::new(image)).0)
+}
+
+/// A file card: type glyph (or poster), name, size, mime, an optional note and the actions. The whole card
+/// opens the file when the system may (PDF, documents) and saves it otherwise.
+#[allow(clippy::too_many_arguments)]
+fn file_card(
     a: &Attachment,
+    class: MediaClass,
     name: &str,
     size: &str,
     problem: Option<String>,
+    meta: Option<&MediaMeta>,
+    _weak: Option<&WeakEntity<ChatWidget>>,
     save: Button,
-    on_save: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
-    cx: &App,
+    extra: Button,
+    on_save: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    failed: bool,
+    ctx: &Ctx,
+    _cx: &App,
 ) -> AnyElement {
-    let t = cx.theme();
-    let c = &t.colors;
     let kind = view::effective_kind(a);
     let ft = view::file_type(a);
-    let note = match (&problem, kind) {
+    let openable = view::can_open(class, &a.name);
+    let note = match (&problem, class) {
         (Some(e), _) => Some(e.clone()),
-        (None, AttachmentKind::Html) => Some("HTML is never shown here; save it to open it".to_string()),
-        (None, AttachmentKind::Pdf) => Some("No PDF preview here; save it to open it".to_string()),
+        (None, MediaClass::Html) => Some("HTML is never shown here; save it to open it".to_string()),
+        (None, MediaClass::Pdf) if meta.is_none_or(|m| m.poster.is_none()) => None,
         _ => None,
     };
-    div()
-        .id(ElementId::Name(format!("att-link-{}", a.id).into()))
-        .debug_selector(move || download_selector(kind).to_string())
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .max_w(px(520.))
-        .px(px(10.))
-        .py(px(8.))
-        .rounded(t.metrics.radius)
-        .border_1()
-        .border_color(c.border)
-        .bg(c.surface)
-        .cursor_pointer()
-        .hover(|s| s.border_color(c.border_strong))
-        .on_click(on_save)
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .items_center()
-                .w(px(40.))
-                .child(div().text_size(t.metrics.text_lg).text_color(c.accent).child(ft.glyph))
-                .child(div().text_size(t.metrics.text_xs).text_color(c.text_faint).child(ft.label.clone())),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(div().truncate().text_color(c.accent_hover).text_size(t.metrics.text_sm).child(name.to_string()))
-                .child(Label::faint(format!("{size} · {}", view::sanitize(&a.mime).chars().take(80).collect::<String>())).small().truncate())
-                .when_some(note, |d, n| d.child(Label::new(n).color(if problem.is_some() { LabelColor::Danger } else { LabelColor::Faint }).small())),
-        )
-        .child(save)
-        .into_any_element()
+    let mut detail = vec![size.to_string()];
+    if let Some(m) = meta {
+        if let Some(p) = m.probe.pages {
+            detail.insert(0, format!("{p} page{}", if p == 1 { "" } else { "s" }));
+        }
+        if let Some(n) = m.entries {
+            detail.insert(0, format!("{n} file{}", if n == 1 { "" } else { "s" }));
+        }
+    }
+    let mut card = MediaCard::new(ElementId::Name(format!("att-link-{}", a.id).into()), view::truncate_middle(name, 48))
+        .glyph(ft.glyph, ft.label.clone())
+        .poster(meta.and_then(|m| m.poster.clone()))
+        .line(detail.join(" · "))
+        .line(format!("{} · {}", class.label(), view::sanitize(&a.mime).chars().take(80).collect::<String>()))
+        .selector(download_selector(kind));
+    if let Some(n) = note {
+        card = card.note(n, problem.is_some());
+    }
+    if openable && !failed {
+        card = card.on_click(ctx.handler(|this, a, _, cx| this.open_attachment(a, false, cx)));
+        card = card.action(ctx.button("att-open", "Open", None, "Open with the default app", |this, a, _, cx| this.open_attachment(a, false, cx)));
+    } else {
+        card = card.on_click(on_save);
+    }
+    card.action(extra).action(save).into_any_element()
 }
