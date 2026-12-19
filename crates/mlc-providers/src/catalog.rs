@@ -7,7 +7,7 @@
 use mlc_protocol::{ModelCaps, ModelInfo, ModelPrice, ProviderId, ReasoningCaps};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock, RwLock};
 
@@ -34,6 +34,16 @@ pub struct RawPrice {
     pub input: Option<f64>,
     pub output: Option<f64>,
     pub cache_read: Option<f64>,
+    /// Every other price key of the row (`request`, `image`, `image_output`, `audio`, `audio_output`, `web_search`,
+    /// per-second video SKUs, ...), as the number OpenRouter gives (per unit, not per million). A negative value
+    /// means "present but unknown or malformed" and is never free. Empty on rows written before this field existed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, f64>,
+}
+
+impl RawPrice {
+    /// Free only if input and output are exactly zero and every other price key present is exactly zero.
+    pub fn is_free(&self) -> bool { self.input == Some(0.0) && self.output == Some(0.0) && self.extra.values().all(|v| *v == 0.0) }
 }
 
 /// One row of the catalog.
@@ -93,6 +103,15 @@ impl Catalog {
 }
 
 impl CatalogModel {
+    /// Whether using this model costs nothing: every price key present is exactly zero (see [`RawPrice::is_free`]).
+    /// A model that produces something other than text and has no recorded media price keys (a snapshot older than
+    /// the `extra` field) is not known to be free: `google/lyria-*` shows 0 / 0 for tokens and charges per request.
+    pub fn is_free(&self) -> bool {
+        let Some(p) = &self.price else { return false };
+        let media = self.output.iter().any(|o| !o.eq_ignore_ascii_case("text"));
+        p.is_free() && !(media && p.extra.is_empty())
+    }
+
     /// Capabilities of this row.
     pub fn caps(&self) -> ModelCaps {
         let r = &self.reasoning;
@@ -101,7 +120,12 @@ impl CatalogModel {
             tools: Some(self.tools),
             vision: self.input.iter().any(|m| m == "image"),
             max_output: self.max_out,
-            price: self.price.as_ref().map(|p| ModelPrice { input: p.input, output: p.output, cache_read: p.cache_read }),
+            price: self.price.as_ref().map(|p| {
+                // `ModelPrice::is_free` only looks at the two token prices. A model that is not free by the full
+                // rule must not say "free" there, so its output price is left unknown instead of a false zero.
+                let output = if p.output == Some(0.0) && !self.is_free() { None } else { p.output };
+                ModelPrice { input: p.input, output, cache_read: p.cache_read }
+            }),
             vendor: Some(self.vendor.clone()),
             intelligence: None,
             fast: None,
@@ -211,6 +235,14 @@ fn sanitize(mut m: CatalogModel) -> Option<CatalogModel> {
     };
     bound(&mut m.input);
     bound(&mut m.output);
+    if let Some(p) = m.price.as_mut() {
+        // An oversized table must not turn into a smaller one that happens to be all zeros.
+        let bad = p.extra.len() > MAX_LIST || p.extra.keys().any(|k| k.len() > MAX_ITEM_LEN) || p.extra.values().any(|v| !v.is_finite());
+        if bad {
+            p.extra = p.extra.iter().filter(|(k, v)| k.len() <= MAX_ITEM_LEN && v.is_finite()).take(MAX_LIST - 1).map(|(k, v)| (k.clone(), *v)).collect();
+            p.extra.insert("_overflow".into(), -1.0);
+        }
+    }
     bound(&mut m.reasoning.efforts);
     if m.reasoning.default_effort.as_ref().is_some_and(|e| e.len() > MAX_ITEM_LEN) {
         m.reasoning.default_effort = None;
@@ -319,6 +351,28 @@ fn per_million(v: Option<&Value>) -> Option<f64> {
     (f.is_finite() && f >= 0.0).then(|| (f * 1_000_000.0 * 1e6).round() / 1e6)
 }
 
+/// Every price key other than the three kept as per-million fields. Values stay per unit. Anything that is not a
+/// finite non-negative number is recorded as `-1`, which is "not free".
+fn extra_prices(pr: Option<&Value>) -> BTreeMap<String, f64> {
+    const KEPT: [&str; 3] = ["prompt", "completion", "input_cache_read"];
+    let Some(o) = pr.and_then(Value::as_object) else { return BTreeMap::new() };
+    let mut out = BTreeMap::new();
+    for (k, v) in o.iter().filter(|(k, _)| !KEPT.contains(&k.as_str())) {
+        if out.len() >= MAX_LIST - 1 || k.len() > MAX_ITEM_LEN {
+            out.insert("_overflow".to_string(), -1.0);
+            continue;
+        }
+        let f = match v {
+            Value::String(s) => s.trim().parse::<f64>().ok(),
+            Value::Number(n) => n.as_f64(),
+            Value::Null => continue,
+            _ => None,
+        };
+        out.insert(k.clone(), f.filter(|f| f.is_finite() && *f >= 0.0).unwrap_or(-1.0));
+    }
+    out
+}
+
 fn row_from_answer(m: &Value) -> Option<CatalogModel> {
     let id = m.get("id")?.as_str()?.to_string();
     let sp: HashSet<&str> = m.get("supported_parameters").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
@@ -351,6 +405,7 @@ fn row_from_answer(m: &Value) -> Option<CatalogModel> {
             input: per_million(pr.and_then(|p| p.get("prompt"))),
             output: per_million(pr.and_then(|p| p.get("completion"))),
             cache_read: per_million(pr.and_then(|p| p.get("input_cache_read"))),
+            extra: extra_prices(pr),
         }),
         open: truthy(m.get("is_open_weight")),
         created: m.get("created").and_then(Value::as_u64),
@@ -1028,5 +1083,78 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{wrong:?}");
         assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+    }
+
+    // ───────────── "free" is over every price key ─────────────
+
+    fn priced(prompt: &str, completion: &str, extra: &[(&str, &str)], out: &[&str]) -> String {
+        let mut pricing = format!(r#""prompt":"{prompt}","completion":"{completion}""#);
+        for (k, v) in extra {
+            pricing.push_str(&format!(r#","{k}":"{v}""#));
+        }
+        let out: Vec<String> = out.iter().map(|o| format!("\"{o}\"")).collect();
+        format!(r#"{{"id":"x/m","name":"M","context_length":8192,"architecture":{{"input_modalities":["text"],"output_modalities":[{}]}},"pricing":{{{pricing}}}}}"#, out.join(","))
+    }
+
+    fn row(json: &str) -> CatalogModel { row_from_answer(&serde_json::from_str(json).unwrap()).unwrap() }
+
+    #[test]
+    fn zero_tokens_with_a_media_price_is_not_free() {
+        let muse = row(&priced("0", "0", &[("image_output", "0.04")], &["text", "image"]));
+        assert_eq!(muse.price.as_ref().unwrap().extra.get("image_output"), Some(&0.04), "kept per unit, not per million");
+        assert!(!muse.is_free());
+        let caps = muse.caps();
+        assert!(!caps.price.as_ref().unwrap().is_free(), "the protocol-level check must not say free either");
+        assert_eq!(caps.price.as_ref().unwrap().input, Some(0.0));
+        for key in ["request", "image", "audio", "audio_output", "web_search", "internal_reasoning", "video_second_1080p"] {
+            assert!(!row(&priced("0", "0", &[(key, "0.000001")], &["text"])).is_free(), "{key}");
+        }
+    }
+
+    #[test]
+    fn every_key_zero_is_free_and_roundtrips() {
+        let free = row(&priced("0", "0", &[("request", "0"), ("image", "0"), ("image_output", "0")], &["text", "image"]));
+        assert!(free.is_free() && free.caps().price.unwrap().is_free());
+        let back: CatalogModel = serde_json::from_str(&serde_json::to_string(&free).unwrap()).unwrap();
+        assert!(back.is_free());
+        assert_eq!(back.price.unwrap().extra.len(), 3);
+        // A plain text row with no extra keys is free when both token prices are zero.
+        assert!(row(&priced("0", "0", &[], &["text"])).is_free());
+        assert!(!row(&priced("0", "0.000001", &[], &["text"])).is_free());
+    }
+
+    #[test]
+    fn unknown_or_malformed_prices_are_never_free() {
+        assert!(!row(&priced("0", "0", &[("image_output", "abc")], &["text"])).is_free());
+        assert!(!row(&priced("0", "0", &[("request", "-1")], &["text"])).is_free());
+        assert!(!row(&priced("-1", "-1", &[], &["text"])).is_free(), "a router with no fixed price");
+        let nan: CatalogModel = serde_json::from_str(r#"{"id":"a/b","name":"B","vendor":"a","price":{"input":0.0,"output":0.0,"extra":{"image":-1.0}}}"#).unwrap();
+        assert!(!nan.is_free());
+    }
+
+    #[test]
+    fn a_snapshot_row_that_makes_media_and_has_no_media_prices_is_not_known_free() {
+        // The embedded snapshot predates the extra keys; google/lyria shows 0 / 0 and charges per request.
+        let c = Catalog::embedded();
+        let media_rows: Vec<&CatalogModel> = c.models.iter().filter(|m| m.output.iter().any(|o| o != "text")).collect();
+        assert!(!media_rows.is_empty());
+        for m in media_rows.iter().filter(|m| m.price.as_ref().is_some_and(|p| p.extra.is_empty())) {
+            assert!(!m.is_free(), "{}", m.id);
+            assert!(!m.caps().price.is_some_and(|p| p.is_free()), "{}", m.id);
+        }
+        assert!(!c.get("google/lyria-4").is_some_and(CatalogModel::is_free));
+        // Plain text rows keep their free flag.
+        assert!(c.models.iter().any(|m| m.output == ["text"] && m.is_free()), "the snapshot has free text models");
+    }
+
+    #[test]
+    fn an_oversized_price_table_cannot_shrink_into_free() {
+        let mut m = row(&priced("0", "0", &[], &["text"]));
+        let mut extra: BTreeMap<String, f64> = (0..40).map(|i| (format!("k{i:02}"), 0.0)).collect();
+        extra.insert("zz_expensive".into(), 5.0);
+        m.price.as_mut().unwrap().extra = extra;
+        let m = sanitize(m).unwrap();
+        assert!(!m.is_free());
+        assert!(m.price.unwrap().extra.len() <= MAX_LIST);
     }
 }

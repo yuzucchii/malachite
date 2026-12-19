@@ -18,6 +18,7 @@ serde_json.workspace = true
 async-trait.workspace = true
 tracing.workspace = true
 bytes.workspace = true
+base64.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

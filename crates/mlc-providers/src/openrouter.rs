@@ -17,6 +17,7 @@ use crate::sse::{EventMapper, STREAM_IDLE_TIMEOUT, SseEvent, event_stream};
 use futures::stream::BoxStream;
 use mlc_auth::AuthManager;
 use mlc_llm::{ChatBackend, ChatEvent, ChatRequest, LlmError, LlmResult};
+use mlc_protocol::media::wants_modality;
 use mlc_protocol::{FastKind, ModelCaps, ModelInfo, ProviderId, Speed};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -129,13 +130,41 @@ fn needs_cache_marker(model: &str) -> bool {
     matches!(vendor, "anthropic" | "google")
 }
 
+/// The `modalities` to request: `["text", "image"?, "audio"?]`, or `None` when the model does not list `text` plus at
+/// least one of them as outputs (an image-only model is served on a different endpoint and is not offered to agents;
+/// a text-only model rejects the field).
+fn output_modalities(caps: &ModelCaps) -> Option<Vec<&'static str>> {
+    let out = &caps.output_modalities;
+    if !wants_modality(out, "text") {
+        return None;
+    }
+    let mut m = vec!["text"];
+    for kind in ["image", "audio"] {
+        if wants_modality(out, kind) {
+            m.push(kind);
+        }
+    }
+    (m.len() > 1).then_some(m)
+}
+
 /// The request body for `req` with the capabilities of the model from the catalog.
 pub fn build_body(req: &ChatRequest) -> Value { build_body_with(req, lookup_caps(&req.model).as_ref()) }
 
 /// As [`build_body`], with the model's capabilities given (`None`: unknown model).
 pub fn build_body_with(req: &ChatRequest, caps: Option<&ModelCaps>) -> Value {
     let mut body = build_request_body(req, false);
-    if let Some(caps) = caps
+    // A model that lists image or audio among its outputs must be asked for them; one that does not would answer
+    // 404 to the field, so it is never sent otherwise. Such models also get no reasoning field.
+    let modalities = caps.and_then(output_modalities);
+    if let Some(m) = &modalities {
+        body["modalities"] = json!(m);
+        if m.contains(&"audio") {
+            // Streamed audio comes as raw 16-bit PCM chunks (a WAV container is built on the receiving side).
+            body["audio"] = json!({"voice": "alloy", "format": "pcm16"});
+        }
+    }
+    if modalities.is_none()
+        && let Some(caps) = caps
         && let Some(r) = reasoning_field(caps, req.reasoning_effort.as_deref())
     {
         body["reasoning"] = r;
@@ -488,6 +517,220 @@ mod tests {
     }
 
     fn run(sse: &str) -> Vec<LlmResult<ChatEvent>> { map_all(OpenRouterMapper::new(), sse.as_bytes()) }
+
+    // ───────────── media output (docs/specs/skills.md section 11.3) ─────────────
+
+    fn media_caps(out: &[&str]) -> ModelCaps {
+        ModelCaps { output_modalities: out.iter().map(|s| s.to_string()).collect(), reasoning: ReasoningCaps::from_levels(true, false, None, &["high".to_string(), "low".to_string()], Some("high"), false), ..Default::default() }
+    }
+
+    #[test]
+    fn modalities_are_asked_only_of_models_that_list_them() {
+        let r = request("google/gemini-x-image", Some("high"));
+        // Text only, nothing known, and image-only (not served on chat): the field is not sent.
+        for caps in [Some(media_caps(&["text"])), Some(media_caps(&[])), None, Some(media_caps(&["image"]))] {
+            let body = build_body_with(&r, caps.as_ref());
+            assert!(body.get("modalities").is_none() && body.get("audio").is_none(), "{caps:?}");
+        }
+        let body = build_body_with(&r, Some(&media_caps(&["image", "text"])));
+        assert_eq!(body["modalities"], json!(["text", "image"]));
+        assert!(body.get("audio").is_none());
+        assert!(body.get("reasoning").is_none(), "no reasoning field for a model that produces media");
+        assert_eq!(body["stream"], true);
+        let body = build_body_with(&r, Some(&media_caps(&["text", "audio"])));
+        assert_eq!(body["modalities"], json!(["text", "audio"]));
+        assert_eq!(body["audio"], json!({"voice": "alloy", "format": "pcm16"}));
+        let body = build_body_with(&r, Some(&media_caps(&["TEXT", "Image", "audio"])));
+        assert_eq!(body["modalities"], json!(["text", "image", "audio"]));
+        // A text-only reasoning model still gets its reasoning field.
+        let body = build_body_with(&r, Some(&media_caps(&["text"])));
+        assert_eq!(body["reasoning"], json!({"effort": "high"}));
+    }
+
+    #[test]
+    fn the_catalog_rows_drive_modalities_for_real_models() {
+        let c = crate::catalog::Catalog::embedded();
+        let img = c.models.iter().find(|m| m.output.iter().any(|o| o == "image") && m.output.iter().any(|o| o == "text")).expect("a text+image model in the snapshot");
+        let body = build_body_with(&request(&img.id, None), Some(&img.caps()));
+        assert_eq!(body["modalities"], json!(["text", "image"]), "{}", img.id);
+        let plain = c.models.iter().find(|m| m.output == ["text"]).expect("a text model");
+        assert!(build_body_with(&request(&plain.id, None), Some(&plain.caps())).get("modalities").is_none());
+    }
+
+    fn b64(b: &[u8]) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(b)
+    }
+
+    const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 1, 2, 3];
+
+    fn sse_json(v: Value) -> String { format!("data: {v}\n\n") }
+
+    fn kinds(evs: &[LlmResult<ChatEvent>]) -> Vec<String> {
+        evs.iter()
+            .map(|e| match e {
+                Ok(ChatEvent::Media { mime, .. }) => format!("media:{mime}"),
+                Ok(ChatEvent::TextDelta { text }) => format!("text:{}", text.trim()),
+                Ok(ChatEvent::Usage(_)) => "usage".into(),
+                Ok(ChatEvent::Done { .. }) => "done".into(),
+                Ok(other) => format!("{other:?}"),
+                Err(e) => format!("err:{e}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_image_in_delta_images_arrives_before_usage_and_done() {
+        let url = format!("data:image/png;base64,{}", b64(PNG));
+        let sse = [
+            sse_json(json!({"choices":[{"index":0,"delta":{"role":"assistant","content":"Here you go."}}]})),
+            sse_json(json!({"choices":[{"index":0,"delta":{"images":[{"type":"image_url","image_url":{"url": url}}]},"finish_reason":"stop"}]})),
+            sse_json(json!({"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":1290}})),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        let evs = run(&sse);
+        assert_eq!(kinds(&evs), ["text:Here you go.", "media:image/png", "usage", "done"]);
+        let Some(Ok(ChatEvent::Media { name, data, .. })) = evs.get(1) else { panic!() };
+        assert_eq!((name.as_deref(), data.as_slice()), (Some("image-1.png"), PNG));
+        assert_eq!(evs.last().unwrap().as_ref().unwrap(), &ChatEvent::Done { stop: StopReason::EndTurn });
+    }
+
+    #[test]
+    fn an_image_in_the_final_message_object_and_only_there() {
+        let url = format!("data:image/png;base64,{}", b64(PNG));
+        let sse = [
+            sse_json(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"done","images":[{"image_url":{"url": url}}]},"finish_reason":"stop"}]})),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        assert_eq!(kinds(&run(&sse)), ["text:done", "media:image/png", "done"], "a message-only gateway still gets its text and image");
+    }
+
+    #[test]
+    fn delta_and_final_message_copies_of_one_image_are_one_attachment() {
+        let url = format!("data:image/png;base64,{}", b64(PNG));
+        let sse = [
+            sse_json(json!({"choices":[{"index":0,"delta":{"content":"hi","images":[{"image_url": url}]}}]})),
+            sse_json(json!({"choices":[{"index":0,"message":{"content":"hi","images":[{"image_url":{"url": url}}]},"finish_reason":"stop"}]})),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        assert_eq!(kinds(&run(&sse)), ["text:hi", "media:image/png", "done"], "string image_url, then the message: text once, image once");
+    }
+
+    #[test]
+    fn bad_base64_and_oversize_images_are_notes_and_the_turn_still_ends() {
+        let huge = format!("data:image/png;base64,{}", "A".repeat(30 * 1024 * 1024));
+        let sse = [
+            sse_json(json!({"choices":[{"index":0,"delta":{"images":[{"image_url":{"url":"data:image/png;base64,%%%%"}}]}}]})),
+            sse_json(json!({"choices":[{"index":0,"delta":{"images":[{"image_url":{"url": huge}}]},"finish_reason":"stop"}]})),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        let k = kinds(&run(&sse));
+        assert_eq!(k.len(), 3, "{k:?}");
+        assert!(k[0].contains("not valid base64") && k[1].contains("larger than 20 MiB") && k[2] == "done", "{k:?}");
+    }
+
+    #[test]
+    fn nine_images_keep_eight() {
+        let items: Vec<Value> = (0..9u8)
+            .map(|i| {
+                let mut p = PNG.to_vec();
+                p.push(i);
+                json!({"image_url":{"url": format!("data:image/png;base64,{}", b64(&p))}})
+            })
+            .collect();
+        let sse = [sse_json(json!({"choices":[{"index":0,"delta":{"images": items},"finish_reason":"stop"}]})), "data: [DONE]\n\n".to_string()].concat();
+        let k = kinds(&run(&sse));
+        assert_eq!(k.iter().filter(|s| *s == "media:image/png").count(), 8);
+        assert!(k.iter().any(|s| s.contains("1 more media item dropped")), "{k:?}");
+        assert_eq!(k.last().unwrap(), "done");
+    }
+
+    #[test]
+    fn a_truncated_stream_is_an_error_and_never_half_an_image() {
+        let url = format!("data:image/png;base64,{}", b64(PNG));
+        let full = sse_json(json!({"choices":[{"index":0,"delta":{"images":[{"image_url":{"url": url}}]}}]}));
+        // Cut in the middle of the JSON of the only event: no media, an error.
+        let cut = &full[..full.len() / 2];
+        let k = kinds(&run(cut));
+        assert_eq!(k.len(), 1, "{k:?}");
+        assert!(k[0].starts_with("err:"), "{k:?}");
+        // A complete image event and then the stream stops before the finish: the image stands, the stream is an error.
+        let k = kinds(&run(&full));
+        assert_eq!(k[0], "media:image/png");
+        assert!(k[1].starts_with("err:"), "{k:?}");
+    }
+
+    #[test]
+    fn a_line_longer_than_the_limit_ends_the_stream_with_an_error() {
+        let mut huge = String::from("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"");
+        huge.push_str(&"x".repeat(crate::sse::MAX_SSE_BYTES + 10));
+        let k = kinds(&run(&huge));
+        assert_eq!(k.len(), 1);
+        assert!(k[0].starts_with("err:") && k[0].contains("larger than 32 MiB"), "{k:?}");
+    }
+
+    #[test]
+    fn a_multi_megabyte_image_line_passes_the_parser() {
+        let mut png = PNG.to_vec();
+        png.resize(12 * 1024 * 1024, 7);
+        let url = format!("data:image/png;base64,{}", b64(&png));
+        let sse = [sse_json(json!({"choices":[{"index":0,"delta":{"images":[{"image_url":{"url": url}}]},"finish_reason":"stop"}]})), "data: [DONE]\n\n".to_string()].concat();
+        let evs = run(&sse);
+        assert_eq!(kinds(&evs), ["media:image/png", "done"]);
+        let Some(Ok(ChatEvent::Media { data, .. })) = evs.first() else { panic!() };
+        assert_eq!(data.len(), png.len());
+    }
+
+    #[test]
+    fn audio_chunks_and_transcript_become_text_and_one_wav_before_usage() {
+        let pcm: Vec<u8> = (0..600u32).flat_map(|i| (i as i16).to_le_bytes()).collect();
+        let enc = b64(&pcm);
+        let (a, b) = enc.split_at(40);
+        let sse = [
+            sse_json(json!({"choices":[{"index":0,"delta":{"audio":{"id":"a1","data": a,"transcript":"Good "}}}]})),
+            sse_json(json!({"choices":[{"index":0,"delta":{"audio":{"data": b,"transcript":"day."}}}]})),
+            sse_json(json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})),
+            sse_json(json!({"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":50}})),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        let evs = run(&sse);
+        assert_eq!(kinds(&evs), ["text:Good", "text:day.", "media:audio/wav", "usage", "done"]);
+        let Some(Ok(ChatEvent::Media { data, name, .. })) = evs.get(2) else { panic!() };
+        assert_eq!(name.as_deref(), Some("audio.wav"));
+        assert_eq!(&data[44..], &pcm[..]);
+    }
+
+    #[test]
+    fn corrupt_audio_never_becomes_a_clip() {
+        let sse = [
+            sse_json(json!({"choices":[{"index":0,"delta":{"audio":{"data":"@@@@@@@@","transcript":"hm"}},"finish_reason":"stop"}]})),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        let k = kinds(&run(&sse));
+        assert_eq!(k[0], "text:hm");
+        assert!(k[1].contains("audio skipped") && k[2] == "done", "{k:?}");
+    }
+
+    #[test]
+    fn media_shapes_on_hostile_input_never_panic() {
+        for images in [json!(null), json!(7), json!([null, [], {}, {"image_url":null}, {"image_url":{"url":5}}, ""]), json!("data:"), json!("data:image/png;base64"), json!({"b64_json": 5})] {
+            for audio in [json!(null), json!("x"), json!({"data": 5}), json!({"data": ""}), json!({"data": "=", "transcript": 3}), json!({"data":"AAAA=AAA"})] {
+                let sse = [
+                    sse_json(json!({"choices":[{"index":0,"delta":{"images": images, "audio": audio},"message":{"images": images, "audio": audio},"finish_reason":"stop"}]})),
+                    "data: [DONE]\n\n".to_string(),
+                ]
+                .concat();
+                let evs = run(&sse);
+                assert!(matches!(evs.last(), Some(Ok(ChatEvent::Done { .. }))), "{images} {audio}: {evs:?}");
+            }
+        }
+    }
 
     #[test]
     fn stream_maps_text_reasoning_tools_usage_and_ignores_comments() {

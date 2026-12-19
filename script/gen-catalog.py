@@ -37,6 +37,21 @@ def per_million(v):
         return None
 
 
+def extra_prices(pr):
+    """Every price key besides the three per-million ones, per unit; -1 when not a finite non-negative number."""
+    kept = {"prompt", "completion", "input_cache_read"}
+    out = {}
+    for k, v in sorted(pr.items()):
+        if k in kept or v is None:
+            continue
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            f = -1.0
+        out[k] = f if f == f and f not in (float("inf"), float("-inf")) and f >= 0 else -1.0
+    return out
+
+
 def provider_rows(data):
     rows = []
     for p in sorted(data, key=lambda p: p["slug"]):
@@ -88,6 +103,9 @@ def model_rows(data):
             "created": m.get("created"),
             "expires": m.get("expiration_date"),
         }
+        extra = extra_prices(pr)
+        if extra:
+            row["price"]["extra"] = extra
         out.append(row)
     out.sort(key=lambda r: r["id"])
     return out

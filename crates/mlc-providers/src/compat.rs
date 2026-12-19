@@ -1,6 +1,7 @@
 //! `OpenAiCompatChat`: generic `/chat/completions` streaming (xAI, custom endpoints).
 
 use crate::errors;
+use crate::media_out::MediaCollector;
 use crate::models;
 use crate::sse::{EventMapper, STREAM_IDLE_TIMEOUT, SseEvent, event_stream};
 use futures::stream::BoxStream;
@@ -252,6 +253,8 @@ pub struct ChatCompletionsMapper {
     finish_reason: Option<String>,
     usage: Option<Usage>,
     done: bool,
+    /// Images and audio the model produced (docs/specs/skills.md section 11.3).
+    media: MediaCollector,
 }
 
 impl ChatCompletionsMapper {
@@ -264,6 +267,8 @@ impl ChatCompletionsMapper {
             let arguments = if c.arguments.trim().is_empty() { "{}".to_string() } else { c.arguments };
             out.push(Ok(ChatEvent::ToolCall { call_id, name: c.name, arguments }));
         }
+        // Media comes before Usage and Done; the audio clip is complete only now.
+        self.media.finish(out);
         if let Some(u) = self.usage.take() {
             out.push(Ok(ChatEvent::Usage(u)));
         }
@@ -325,7 +330,14 @@ impl EventMapper for ChatCompletionsMapper {
                 if let Some(t) = delta.get("content").and_then(Value::as_str)
                     && !t.is_empty()
                 {
+                    self.media.note_text();
                     out.push(Ok(ChatEvent::TextDelta { text: t.to_string() }));
+                }
+                if let Some(images) = delta.get("images") {
+                    self.media.images(images, out);
+                }
+                if let Some(audio) = delta.get("audio") {
+                    self.media.audio(audio, true, out);
                 }
                 if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
                     for (pos, tc) in calls.iter().enumerate() {
@@ -349,6 +361,22 @@ impl EventMapper for ChatCompletionsMapper {
                             }
                         }
                     }
+                }
+            }
+            // Some gateways close with a whole `message` object, repeating (or only carrying) what was streamed.
+            if let Some(msg) = ch.get("message").filter(|m| m.is_object()) {
+                if !self.media.saw_text()
+                    && let Some(t) = msg.get("content").and_then(Value::as_str)
+                    && !t.is_empty()
+                {
+                    self.media.note_text();
+                    out.push(Ok(ChatEvent::TextDelta { text: t.to_string() }));
+                }
+                if let Some(images) = msg.get("images") {
+                    self.media.images(images, out);
+                }
+                if let Some(audio) = msg.get("audio") {
+                    self.media.audio(audio, false, out);
                 }
             }
             if let Some(fr) = ch.get("finish_reason").and_then(Value::as_str) {

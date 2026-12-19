@@ -13,6 +13,7 @@ pub mod compat;
 pub mod errors;
 pub mod hosted;
 pub mod intelligence;
+pub mod media_out;
 pub mod models;
 pub mod openai;
 pub mod openrouter;
