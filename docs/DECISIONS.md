@@ -1150,3 +1150,16 @@ first design. Numbers 200 and up are reserved for the providers work.
      dock widget, arrangement modes.** Details: the module docs of `vcs_human.rs`, `corner.rs`, `frost.rs`,
      `docs/perf.md`. Not built: OAuth sign-in engine, workflow engine, the iOS Simulator widget (specs in
      `docs/specs/`), palette entries for the arrangement modes, the owner decision on key-rotation takeover (184).
+
+### Dock drag fix (taken without the owner, 2026-12-18)
+
+219. **Dragging a widget: four drop sides, the whole header is the handle, the ghost is the whole widget.** A drag
+     over a pane has exactly four targets (the nearest edge: left, right, above, below; no merge-as-tab target, which
+     stays reachable only through the tab-strip gaps of a real multi-tab strip and through the API). One translucent
+     accent preview with a label ("Left of Chat") covers that half; the ghost shows the same label. The ghost is a
+     card of the widget's size (capped to 60 % of the window, 0.8 opacity, header with grip, icon and title, frosted
+     body) and not the live widget: rendering a live entity a second time would duplicate focus handles and could
+     reset a terminal. The original pane is dimmed to 0.35. Escape, or a release outside the dock, ends the drag and
+     changes nothing; a release over a divider drops where the preview was. The direction arrows are always visible
+     24 px buttons (hidden in panes narrower than 300 px). No Reduce Motion setting exists in the repo, so the preview
+     is not animated at all.

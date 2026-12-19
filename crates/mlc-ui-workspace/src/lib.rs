@@ -25,9 +25,11 @@
 //! * [`LayoutSnapshot`] (serde) save/restore through the registry.
 //! * Arrangement ([`Arrangement`], `Dock::set_arrangement`): the whole dock as free `Tiles`, an
 //!   equal `Grid`, a single `List` or a wall of `Cards`; saved in [`LayoutSnapshot`] (old layouts
-//!   load as tiles). The empty part of every pane header is a drag handle for the whole pane
-//!   (`WidgetDrag::Pane`; strips along the dock's edge dock it as a full-length strip), a double
-//!   click on it maximizes, four hover arrows pull the widget one step (`Layout::pull`), and
+//!   load as tiles). The whole pane header (grip, title, empty part) is a drag handle for the
+//!   widget (`WidgetDrag::Pane`; a ghost of its real size follows the cursor, the original stays
+//!   dimmed). A drag over a pane has exactly four targets, its left, right, upper and lower half;
+//!   strips along the dock's edge dock it as a full-length strip. A double click on the empty
+//!   header maximizes, four always-visible arrows pull the widget one step (`Layout::pull`), and
 //!   every divider has a 12 px grab area, keyboard resizing and double-click equalize.
 //! * [`layout`]: the pure tree logic (no GPUI), unit-tested.
 //!

@@ -14,7 +14,11 @@ use crate::sizing::{self, Minimum};
 use crate::tab::Tab;
 
 /// Width of the strips along the dock's edges that accept a dragged widget.
-const EDGE_STRIP: f32 = 24.;
+const EDGE_STRIP: f32 = 32.;
+/// Size of a direction arrow button in a header.
+const ARROW_SIZE: f32 = 24.;
+/// Panes narrower than this show no arrows (they would crowd out the title).
+const ARROWS_MIN_PANE: f32 = 300.;
 /// The divider's grab area, across it (the gutter itself is `DIVIDER` wide).
 const DIVIDER_HIT: f32 = 12.;
 /// Keyboard step of a focused divider, as a share of the split: about 16 px of an 800 px split.
@@ -247,7 +251,7 @@ impl Dock {
             return Vec::new();
         }
         let dock_id = cx.entity_id();
-        let (fill, line) = (t.colors.accent_subtle, t.colors.accent);
+        let (fill, line) = (t.colors.accent.opacity(0.35), t.colors.accent);
         [Direction::Left, Direction::Right, Direction::Up, Direction::Down]
             .into_iter()
             .enumerate()
@@ -270,16 +274,28 @@ impl Dock {
             .collect()
     }
 
-    /// The four arrows at the right end of a header: invisible until the header is hovered or
-    /// an arrow has the keyboard focus. Dimmed when the move is not possible.
+    /// The four arrows at the right end of a header: always visible 24 px buttons with
+    /// tooltips, dimmed when the move is not possible. Hidden while a drag is out and in panes
+    /// too narrow to show them next to the title.
     pub(super) fn render_arrows(&self, pane: PaneId, title: &SharedString, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
         if cx.has_active_drag() {
+            return gpui::Empty.into_any_element();
+        }
+        let narrow = self.pane_sizes.borrow().get(&pane.0).is_some_and(|s| s.width < px(ARROWS_MIN_PANE));
+        if narrow {
             return gpui::Empty.into_any_element();
         }
         let c = &t.colors;
         let (hover, accent, text) = (c.hover, c.accent, c.text);
         let flat = self.arrangement.is_flat();
-        let mut row = div().flex().flex_none().items_center().gap(px(1.)).mr(px(4.));
+        let mut row = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.))
+            .mr(px(4.))
+            // Pressing an arrow is a click, never the start of a header drag.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         for (i, (d, icon, name)) in ARROWS.into_iter().enumerate() {
             let enabled = self.can_pull(pane, d);
             let tip = SharedString::from(match (flat, enabled) {
@@ -290,6 +306,7 @@ impl Dock {
             row = row.child(
                 div()
                     .id(("pull", pane.0 * 4 + i as u64))
+                    .debug_selector(move || format!("dock-arrow:{}:{name}", pane.0))
                     .role(gpui::Role::Button)
                     .aria_label(format!("Move {title} {name}"))
                     .aria_disabled(!enabled)
@@ -298,14 +315,13 @@ impl Dock {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(20.))
+                    .size(px(ARROW_SIZE))
                     .rounded(t.metrics.radius_sm)
-                    .opacity(0.)
                     .text_color(if enabled { c.text_muted } else { c.text_faint })
-                    .group_hover("pane-header", move |s| s.opacity(if enabled { 1. } else { 0.4 }))
-                    .focus_visible(move |s| s.opacity(1.).bg(hover).text_color(accent))
+                    .when(!enabled, |d| d.opacity(0.45))
+                    .focus_visible(move |s| s.bg(hover).text_color(accent))
                     .when(enabled, |d| d.cursor_pointer().hover(move |s| s.bg(hover).text_color(text)))
-                    .child(glyph(icon, 14.))
+                    .child(glyph(icon, 16.))
                     .tooltip(move |_, cx| cx.new(|_| DockTip(tip.clone())).into())
                     .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                         cx.stop_propagation();
@@ -441,6 +457,8 @@ impl Dock {
             .when(!horizontal, |d| d.left_0().right_0().top(px(-(DIVIDER_HIT - crate::sizing::DIVIDER) / 2.)).h(px(DIVIDER_HIT)).cursor_row_resize())
             .focus_visible(move |s| s.bg(selected))
             .on_drag(DraggedDivider { dock, split, handle }, |_, _, _, cx| cx.new(|_| NoPreview))
+            // A widget released over a divider lands where its preview is.
+            .on_drop(cx.listener(|this, drag: &WidgetDrag, window, cx| this.drop_current(drag, None, window, cx)))
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 if ev.click_count() >= 2 && this.layout.equalize_split(split) {
                     this.changed(cx);

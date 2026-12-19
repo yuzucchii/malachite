@@ -21,6 +21,7 @@ use crate::widget::{AnyWidget, WidgetRegistry};
 use crate::{LayoutSnapshot, WidgetSnapshot};
 
 mod arrange_ui;
+mod drag;
 mod launcher;
 pub use launcher::{LauncherCommand, LauncherCommands, WidgetTarget, WidgetTargets, matches_target};
 
@@ -50,12 +51,16 @@ pub enum DropZone {
 }
 
 impl DropZone {
-    /// Zone for a point given as fractions (0..1) of the pane's width/height.
+    /// Zone for a point given as fractions (0..1) of the pane's width/height: the nearest of
+    /// the four edges, so a drag over a pane always has exactly one of four targets (left,
+    /// right, above, below). There is no centre zone: the outer third of every side is a
+    /// target and so is the rest, split along the diagonals. Never returns `Center`.
     pub fn from_fractions(x: f32, y: f32) -> DropZone {
-        const EDGE: f32 = 0.25;
+        let (x, y) = (x.clamp(0., 1.), y.clamp(0., 1.));
+        // Ties (the exact centre) prefer the horizontal axis: left, then right.
         let candidates = [(x, Direction::Left), (1.0 - x, Direction::Right), (y, Direction::Up), (1.0 - y, Direction::Down)];
-        let (dist, dir) = candidates.into_iter().fold((f32::MAX, Direction::Left), |best, c| if c.0 < best.0 { c } else { best });
-        if dist < EDGE { DropZone::Edge(dir) } else { DropZone::Center }
+        let (_, dir) = candidates.into_iter().fold((f32::MAX, Direction::Left), |best, c| if c.0 < best.0 { c } else { best });
+        DropZone::Edge(dir)
     }
 }
 
@@ -284,8 +289,12 @@ pub struct Dock {
     maximized: Option<PaneId>,
     /// The arrangement menu is open.
     arrange_menu: bool,
-    /// The drag over `drop_target` is a whole pane (the overlay says "swap", not "open as tab").
+    /// The drag over `drop_target` is a whole pane (flat arrangements say "before/after").
     drop_is_pane: bool,
+    /// The pane whose header is being dragged (it is drawn dimmed while the ghost is out).
+    dragging: Option<PaneId>,
+    /// Last painted size of every pane (the drag ghost is as big as the widget it carries).
+    pane_sizes: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<u64, gpui::Size<Pixels>>>>,
 }
 
 impl EventEmitter<DockEvent> for Dock {}
@@ -314,6 +323,8 @@ impl Dock {
             maximized: None,
             arrange_menu: false,
             drop_is_pane: false,
+            dragging: None,
+            pane_sizes: Default::default(),
         }
     }
 
@@ -1057,10 +1068,20 @@ impl Dock {
             .min_w_0()
             .h_full()
             .items_center()
-            .pl(px(8.))
+            .pl(px(4.))
             .gap(px(2.))
             .track_scroll(&strip.scroll)
             .overflow_x_scroll();
+        // The grip says "this bar moves the widget".
+        tabs_row = tabs_row.child(
+            drag::grip(c.text_faint)
+                .id(("grip", pane_id.0))
+                .mr(px(2.))
+                .h(px(28.))
+                .cursor_grab()
+                .hover(move |s| s.opacity(0.7))
+                .tooltip(move |_, cx| cx.new(|_| DockTip("Drag the header to move this widget".into())).into()),
+        );
         for (ix, tab) in pane.items.iter().enumerate() {
             if compact && ix != pane.active {
                 continue;
@@ -1068,7 +1089,6 @@ impl Dock {
             let focus = (ix == pane.active).then_some(&selection);
             tabs_row = tabs_row.child(self.render_tab(pane_id, ix, tab, focus, is_active_pane, pane.items.len() == 1, compact, t, cx));
         }
-        let end = pane.items.len();
         let (drop_bg, accent) = (c.accent_subtle, c.accent);
         let active_title = pane.active_item().map(|tab| tab.title(cx));
         let drop_area = div()
@@ -1081,22 +1101,14 @@ impl Dock {
             .overflow_hidden()
             .h_full()
             .min_w(px(2.))
-            // The empty part of the header is the handle of the whole pane (like the empty
-            // part of a browser's tab strip): drag it to move the widget, double-click it to
-            // fill the dock or put it back.
-            .when_some(active_title.clone(), |d, title| {
-                d.on_drag(WidgetDrag::Pane { dock: dock_id, pane: pane_id, title }, WidgetDrag::preview)
-            })
+            // The whole header is the handle of the pane (see `tab_bar`); a double-click on
+            // its empty part fills the dock or puts the widget back.
             .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
                 if ev.click_count() >= 2 {
                     this.toggle_maximize(pane_id, cx);
                 }
             }))
-            .child(self.render_arrows(pane_id, &active_title.unwrap_or_default(), t, cx))
-            .drag_over::<WidgetDrag>(move |s, drag, _, _| if drag.allowed(dock_id, false) { s.bg(drop_bg).border_l_2().border_color(accent) } else { s })
-            .on_drop(cx.listener(move |this, drag: &WidgetDrag, window, cx| {
-                this.drop_drag(drag, pane_id, DropZone::Center, Some(end), window, cx);
-            }));
+            .child(self.render_arrows(pane_id, &active_title.clone().unwrap_or_default(), t, cx));
 
         let menu_open = self.add_menu.as_ref().is_some_and(|m| m.pane == pane_id);
         let (text, selected) = (c.text, c.selected);
@@ -1138,6 +1150,11 @@ impl Dock {
         // A single view or a collapsed tab group uses the title as a switcher.
         // Keep its close target outside that switcher and the scrolling strip.
         let header_close = pane.active_item().filter(|tab| (compact || pane.items.len() == 1) && tab.closable(cx));
+        // Controls inside the header must not start a drag of the header.
+        fn control(el: impl IntoElement) -> gpui::Div {
+            div().flex().flex_none().items_center().h_full().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(el)
+        }
+        let header_hover = c.hover.opacity(0.5);
         let tab_bar = div()
             .id(("tab-bar", pane_id.0))
             .group("pane-header")
@@ -1148,18 +1165,27 @@ impl Dock {
             .items_center()
             .h(px(TAB_BAR_HEIGHT))
             .w_full()
+            // The whole header is the handle: the widget follows the cursor as a ghost.
+            .cursor_grab()
+            .hover(move |s| s.bg(header_hover))
+            .when_some(active_title.clone(), |d, title| {
+                let icon = pane.active_item().and_then(|tab| tab.icon(cx));
+                let ghost = self.ghost_constructor(pane_id, title.clone(), icon, true, cx);
+                d.on_drag(WidgetDrag::Pane { dock: dock_id, pane: pane_id, title }, ghost)
+            })
             .child(tabs_row.child(drop_area))
             // Fetched from the live widget every frame: the dock never keeps it.
-            .children(pane.active_item().and_then(|tab| tab.toolbar(cx)))
-            .children(self.render_arrange_control(pane_id, t, cx))
-            .when_some(header_close, |d, tab| d.child(self.close_button(tab.id(), &tab.title(cx), t, cx).mr(px(10.))))
-            .when(!compact && pane.items.len() == 2, |d| d.child(add_button))
+            .children(pane.active_item().and_then(|tab| tab.toolbar(cx)).map(control))
+            .children(self.render_arrange_control(pane_id, t, cx).map(control))
+            .when_some(header_close, |d, tab| d.child(control(self.close_button(tab.id(), &tab.title(cx), t, cx)).mr(px(10.))))
+            .when(!compact && pane.items.len() == 2, |d| d.child(control(add_button)))
             .when(menu_open, |d| d.child(self.render_add_menu(pane_id, t, window, cx)));
 
         // ── content ──
         let frameless = self.frameless(pane, cx);
-        let dragging_tab = cx.has_active_drag() && self.drop_target.is_some_and(|(p, _)| p == pane_id);
-        let flat = self.arrangement.is_flat();
+        let dimmed = cx.has_active_drag() && self.dragging == Some(pane_id);
+        let sizes = self.pane_sizes.clone();
+        let preview = self.drop_target.filter(|(p, _)| *p == pane_id && cx.has_active_drag()).map(|(_, zone)| zone);
         let content = div()
             .id(("content", pane_id.0))
             .relative()
@@ -1176,95 +1202,6 @@ impl Dock {
                     None => d,
                 },
                 None => d.child(self.render_empty_pane(pane_id, t, cx)),
-            })
-            .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<WidgetDrag>, _window, cx| {
-                if !e.drag(cx).allowed(dock_id, frameless) {
-                    return;
-                }
-                let pos = e.event.position;
-                // The strips along the dock's edge take the drop (window edge zones).
-                if !matches!(e.drag(cx), WidgetDrag::View { .. }) && this.near_window_edge(pos) {
-                    if this.drop_target.take().is_some() {
-                        cx.notify();
-                    }
-                    return;
-                }
-                let is_pane = matches!(e.drag(cx), WidgetDrag::Pane { .. });
-                if is_pane && matches!(e.drag(cx), WidgetDrag::Pane { pane: source, .. } if *source == pane_id) {
-                    // Over its own pane: nothing to drop on.
-                    if this.drop_target.take().is_some() {
-                        cx.notify();
-                    }
-                    return;
-                }
-                this.drop_is_pane = is_pane;
-                let b = e.bounds;
-                let inside = b.contains(&pos);
-                let target = if inside {
-                    let x = f32::from(pos.x - b.origin.x) / f32::from(b.size.width).max(1.0);
-                    let y = f32::from(pos.y - b.origin.y) / f32::from(b.size.height).max(1.0);
-                    let zone = match DropZone::from_fractions(x, y) {
-                        DropZone::Edge(dir) if !this.can_drop_beside(e.drag(cx), pane_id, dir, dock_id, cx) => DropZone::Center,
-                        zone => zone,
-                    };
-                    Some((pane_id, zone))
-                } else if this.drop_target.is_some_and(|(p, _)| p == pane_id) {
-                    None
-                } else {
-                    return;
-                };
-                if this.drop_target != target {
-                    this.drop_target = target;
-                    cx.notify();
-                }
-            }))
-            .on_drop(cx.listener(move |this, drag: &WidgetDrag, window, cx| {
-                let zone = match this.drop_target {
-                    Some((p, z)) if p == pane_id => z,
-                    _ => DropZone::Center,
-                };
-                this.drop_drag(drag, pane_id, zone, None, window, cx);
-            }))
-            .when(dragging_tab, |d| {
-                let zone = self.drop_target.map(|(_, z)| z).unwrap_or(DropZone::Center);
-                let overlay = div()
-                    .absolute()
-                    .bg(c.accent_subtle)
-                    .flex()
-                    .justify_center()
-                    .items_start()
-                    .pt(t.metrics.gap_lg)
-                    .child(
-                        div()
-                            .bg(c.elevated)
-                            .shadow_md()
-                            .font_weight(FontWeight::MEDIUM)
-                            .rounded(t.metrics.radius)
-                            .px(px(11.))
-                            .py(px(6.))
-                            .text_color(c.accent)
-                            .text_size(t.metrics.text_sm)
-                            .child(match zone {
-                                DropZone::Center if self.drop_is_pane => "Swap places",
-                                DropZone::Edge(Direction::Left | Direction::Up) if self.drop_is_pane && flat => "Move before",
-                                DropZone::Edge(Direction::Right | Direction::Down) if self.drop_is_pane && flat => "Move after",
-                                DropZone::Center => "Open as tab",
-                                DropZone::Edge(Direction::Left) => "Place left",
-                                DropZone::Edge(Direction::Right) => "Place right",
-                                DropZone::Edge(Direction::Up) => "Place above",
-                                DropZone::Edge(Direction::Down) => "Place below",
-                            }),
-                    )
-                    .border_2()
-                    .border_color(c.accent);
-                let overlay = match zone {
-                    DropZone::Center => overlay.inset_0(),
-                    DropZone::Edge(Direction::Left) => overlay.left_0().top_0().bottom_0().w(relative(0.5)),
-                    DropZone::Edge(Direction::Right) => overlay.right_0().top_0().bottom_0().w(relative(0.5)),
-                    DropZone::Edge(Direction::Up) => overlay.left_0().right_0().top_0().h(relative(0.5)),
-                    DropZone::Edge(Direction::Down) => overlay.left_0().right_0().bottom_0().h(relative(0.5)),
-                };
-                d.child(overlay)
             });
 
         div()
@@ -1281,10 +1218,13 @@ impl Dock {
                     Arrangement::Cards => d.rounded(t.metrics.radius_lg).border_1().border_color(c.border_strong).shadow_md(),
                 }
             })
+            .relative()
             .flex()
             .flex_col()
             .size_full()
             .overflow_hidden()
+            // The widget being moved stays in place, dimmed, until it is dropped or released.
+            .when(dimmed, |d| d.opacity(drag::DRAGGED_OPACITY))
             .capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
                 if menu_open {
                     return;
@@ -1297,6 +1237,22 @@ impl Dock {
             }))
             .child(tab_bar)
             .child(content)
+            .child(
+                gpui::canvas(
+                    move |bounds, _, _| {
+                        sizes.borrow_mut().insert(pane_id.0, bounds.size);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
+            // Everything over the pane (header included) is one drop area with four targets.
+            .on_drag_move(cx.listener(move |this, e: &DragMoveEvent<WidgetDrag>, window, cx| {
+                this.drag_over_pane(e, pane_id, frameless, window, cx);
+            }))
+            .on_drop(cx.listener(move |this, drag: &WidgetDrag, window, cx| this.drop_current(drag, Some(pane_id), window, cx)))
+            .children(preview.map(|zone| self.render_drop_preview(zone, &active_title.clone().unwrap_or_default(), t)))
             .into_any_element()
     }
 
@@ -1466,29 +1422,36 @@ impl Dock {
                     }
                 }),
             )
-            .on_drag(WidgetDrag::Tab { dock, tab: tab_id, title }, WidgetDrag::preview)
-            // Use the same hit regions for the preview and the actual drop.
-            // Absolute children avoid shifting tabs when the marker appears.
-            .children([false, true].map(|after| {
-                let gap = ix + usize::from(after);
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .w(relative(0.5))
-                    .when(after, |d| d.right_0())
-                    .when(!after, |d| d.left_0())
-                    .drag_over::<WidgetDrag>(move |s, drag, _, _| {
-                        if !drag.allowed(dock, false) {
-                            return s;
-                        }
-                        let marker = if after { s.border_r_2() } else { s.border_l_2() };
-                        marker.border_color(accent)
-                    })
-                    .on_drop(cx.listener(move |this, drag: &WidgetDrag, window, cx| {
-                        this.drop_drag(drag, pane, DropZone::Center, Some(gap), window, cx);
-                    }))
-            }))
+            // A tab of a real tab strip can be dragged out on its own; the title of a single
+            // widget (or of a collapsed group) is part of the header and drags the whole pane.
+            // The gaps are the insertion points for reordering inside the strip.
+            .when(!heading, |d| {
+                let ghost = self.ghost_constructor(pane, title.clone(), tab.icon(cx), false, cx);
+                d.on_drag(WidgetDrag::Tab { dock, tab: tab_id, title }, ghost).children([false, true].map(|after| {
+                    let gap = ix + usize::from(after);
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .w(relative(0.5))
+                        .when(after, |d| d.right_0())
+                        .when(!after, |d| d.left_0())
+                        .drag_over::<WidgetDrag>(move |s, drag, _, _| {
+                            if !drag.allowed(dock, false) || matches!(drag, WidgetDrag::Pane { .. }) {
+                                return s;
+                            }
+                            let marker = if after { s.border_r_2() } else { s.border_l_2() };
+                            marker.border_color(accent)
+                        })
+                        .on_drop(cx.listener(move |this, drag: &WidgetDrag, window, cx| {
+                            if matches!(drag, WidgetDrag::Pane { .. }) {
+                                this.drop_current(drag, Some(pane), window, cx);
+                            } else {
+                                this.drop_drag(drag, pane, DropZone::Center, Some(gap), window, cx);
+                            }
+                        }))
+                }))
+            })
             .into_any_element()
     }
 
@@ -1542,6 +1505,7 @@ impl Render for Dock {
         self.labels = ShortcutLabels::new(window, &self.focus_handle, cx);
         if !cx.has_active_drag() {
             self.drop_target = None;
+            self.dragging = None;
         }
         let shown = self.maximized.and_then(|p| self.layout.pane(p));
         let min = match shown {
@@ -1615,9 +1579,28 @@ impl Render for Dock {
                 this.toggle_maximize(pane, cx);
             }))
             .on_drop(cx.listener(|this, _: &DraggedDivider, _, cx| this.end_resize(cx)))
-            // A divider drag released outside the dock (status bar, overlay,
-            // outside the window) never reaches `on_drop`: end it here too.
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _: &MouseUpEvent, _, cx| this.end_resize(cx)))
+            // Anything dropped on the dock where no pane takes it (a divider, the gap between
+            // cards) still lands where its preview was.
+            .on_drop(cx.listener(|this, drag: &WidgetDrag, window, cx| this.drop_current(drag, None, window, cx)))
+            // A drag released outside the dock (status bar, overlay, outside the window)
+            // never reaches `on_drop`: end it here too, and leave the layout as it was.
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                    this.end_resize(cx);
+                    // A divider's grab area (and anything else that occludes the dock) also
+                    // counts as "out" here, but a drop on it is a drop: only cancel outside.
+                    if !this.viewport.bounds().contains(&ev.position) {
+                        this.cancel_drag(cx);
+                    }
+                }),
+            )
+            // Escape puts a dragged widget back.
+            .capture_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" && this.escape_drag(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 div()
                     .relative()

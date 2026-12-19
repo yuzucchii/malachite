@@ -180,7 +180,7 @@ fn strip_drops_reorder_with_the_gap_before_removal(cx: &mut gpui::TestAppContext
 }
 
 #[gpui::test]
-fn mouse_drags_move_tabs_and_a_no_op_drop_only_clears_the_overlay(cx: &mut gpui::TestAppContext) {
+fn mouse_drags_move_the_widget_and_a_no_op_drop_only_clears_the_overlay(cx: &mut gpui::TestAppContext) {
     let snapshot = LayoutSnapshot::new(TreeSnapshot::split(
         Axis::Horizontal,
         vec![(0.5, TreeSnapshot::tabs(vec![snap("counted", "a")])), (0.5, TreeSnapshot::tabs(vec![snap("counted", "d")]))],
@@ -196,7 +196,9 @@ fn mouse_drags_move_tabs_and_a_no_op_drop_only_clears_the_overlay(cx: &mut gpui:
     assert!(events.borrow().is_empty(), "nothing moves before the drop");
     f.vcx.simulate_mouse_up(point(px(601.), px(300.)), MouseButton::Left, none);
     f.vcx.run_until_parked();
-    assert_eq!(f.panes(), vec![vec!["d #0", "a #0"]], "dropped into the right pane's center");
+    // The title of a single widget is part of the header: dragging it moves the whole pane. There
+    // is no "merge as tab" target: the nearest side of the pane under the pointer takes it.
+    assert_eq!(f.panes(), vec![vec!["d #0"], vec!["a #0"]], "dropped below the right pane");
     assert_eq!(*events.borrow(), vec![DockEvent::LayoutChanged]);
 
     // Drag a's tab and drop it back onto its own pane: nothing changes, the overlay goes.
@@ -209,7 +211,7 @@ fn mouse_drags_move_tabs_and_a_no_op_drop_only_clears_the_overlay(cx: &mut gpui:
     let (notifies, _obs) = f.count_notifies();
     f.vcx.simulate_mouse_up(point(px(401.), px(300.)), MouseButton::Left, none);
     f.vcx.run_until_parked();
-    assert_eq!(f.panes(), vec![vec!["d #0", "a #0"]]);
+    assert_eq!(f.panes(), vec![vec!["d #0"], vec!["a #0"]]);
     assert!(events.borrow().is_empty(), "{:?}", events.borrow());
     assert!(notifies.get() >= 1, "the drop overlay is cleared");
 }
