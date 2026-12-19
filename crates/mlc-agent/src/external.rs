@@ -110,15 +110,18 @@ impl ExternalState {
             (info.spec.model.clone(), info.spec.reasoning_effort.clone(), info.spec.system_prompt.clone(), info.spec.tuning.soul_text())
         };
         let coordinator = is_coordinator(&ctx);
+        // What the daemon resolved for this agent (guardrail preset, speed, compaction, spawning, capabilities).
+        let eff = core.env.effective(&ctx).await;
         let opts = PromptOptions {
             delegates: vec![],
             decisions: !coordinator && core.env.decisions_enabled(),
             skills: !coordinator && core.env.skills_enabled(),
             media: !coordinator && core.env.media_enabled(),
             project_root: core.env.project_root(&ctx).await.map(|p| p.display().to_string()),
+            // One line on what the model can do with its own tools (Read, WebSearch, WebFetch) and Malachite's. Fixed
+            // with the rest of the prompt when the session starts.
+            capabilities: eff.capabilities.clone(),
         };
-        // What the daemon resolved for this agent (guardrail preset, speed, compaction, spawning).
-        let eff = core.env.effective(&ctx).await;
         let mut append = if is_coordinator(&ctx) {
             // The Chordinator's role prompt (user-editable file) replaces the worker prompt.
             coordinator_system_prompt(&ctx, &core.env.coordinator_prompt(&ctx).await)

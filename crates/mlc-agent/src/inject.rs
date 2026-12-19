@@ -12,7 +12,7 @@
 use crate::env::AgentCtx;
 use crate::prompt::{coordinator_system_prompt, PromptOptions};
 use mlc_protocol::tuning::clean_soul;
-use mlc_protocol::{EffectiveTuning, GuardrailPreset};
+use mlc_protocol::{EffectiveTuning, GuardrailPreset, ResolvedCapabilities};
 
 /// Moderate models get this many raw messages at most; the rolling summary carries the rest.
 const MODERATE_HISTORY: u32 = 24;
@@ -54,11 +54,14 @@ struct Key {
     skills: Option<String>,
     opts: PromptOptions,
     role: Option<String>,
+    /// The capabilities the prompt's capability line is rendered from (the line is a pure function of them, so it
+    /// cannot change without a rebuild; comparing them costs less than rendering the line on every step).
+    capabilities: Option<ResolvedCapabilities>,
 }
 
 /// Cache of the assembled static part of the system prompt: identity, preset prompt and the creator's role text.
 /// It is rebuilt only when one of [`Key`]'s inputs changes (a `SetMode`, a renamed agent, an edited role prompt or
-/// soul),
+/// soul, what the model can do),
 /// so the bytes a provider sees in front of the repository map are the same on every step and turn and its prefix
 /// cache keeps hitting. Not watched: the system-category marker file (written once when the category is created).
 #[derive(Default)]
@@ -73,12 +76,15 @@ impl InjectCache {
         texts: SpecTexts<'_>,
         opts: &PromptOptions,
         role: Option<&str>,
-        preset: GuardrailPreset,
+        eff: &EffectiveTuning,
     ) -> &str {
+        let preset = eff.preset;
         let spec_prompt = texts.role.map(str::trim).filter(|p| !p.is_empty());
         // The key holds the cleaned soul, so a soul that only differs in what cleaning removes keeps the prefix.
         let soul = texts.soul.and_then(clean_soul);
         let skills = texts.skills.map(str::trim).filter(|t| !t.is_empty());
+        // What the model can do: the caller's, else what the daemon resolved for this turn.
+        let capabilities = opts.capabilities.as_ref().or(eff.capabilities.as_ref());
         let fresh = match &self.built {
             Some((k, _)) => {
                 !(k.preset == preset
@@ -87,13 +93,19 @@ impl InjectCache {
                     && k.soul.as_deref() == soul.as_deref()
                     && k.skills.as_deref() == skills
                     && k.opts == *opts
-                    && k.role.as_deref() == role)
+                    && k.role.as_deref() == role
+                    && k.capabilities.as_ref() == capabilities)
             }
             None => true,
         };
         if fresh {
             let mut s = match role {
+                // The Chordinator's tools are its own: the capability line (reading files, the web) is not about it.
                 Some(role) => coordinator_system_prompt(ctx, role),
+                None if opts.capabilities.is_none() && capabilities.is_some() => {
+                    let opts = PromptOptions { capabilities: capabilities.cloned(), ..opts.clone() };
+                    crate::preset::system_prompt(preset, ctx, &opts)
+                }
                 None => crate::preset::system_prompt(preset, ctx, opts),
             };
             if let Some(p) = spec_prompt {
@@ -117,6 +129,7 @@ impl InjectCache {
                 skills: skills.map(str::to_string),
                 opts: opts.clone(),
                 role: role.map(str::to_string),
+                capabilities: capabilities.cloned(),
             };
             self.built = Some((key, s));
         }
@@ -135,7 +148,7 @@ pub(crate) fn system(
     role: Option<&str>,
     eff: &EffectiveTuning,
 ) -> String {
-    let base = cache.static_part(ctx, texts, opts, role, eff.preset);
+    let base = cache.static_part(ctx, texts, opts, role, eff);
     const MAP_HEADING: &str = "\n\n## Repository map (snapshot of the project index; may be slightly stale)\n";
     let mut s = String::with_capacity(base.len() + repo_map.map_or(0, |m| m.len() + MAP_HEADING.len()));
     s.push_str(base);
@@ -248,6 +261,40 @@ mod tests {
         assert!(system(None, &mut cache, &c, SpecTexts::default(), &PromptOptions::default(), Some("You are the other boss."), &basic)
             .starts_with("You are the other boss."));
         assert_eq!(worker, system(None, &mut cache, &c, SpecTexts::default(), &PromptOptions::default(), None, &basic));
+    }
+
+    /// The capability line comes from the turn's tuning, is part of the cached prefix and rebuilds it only when what
+    /// the model can do changes (docs/specs/capabilities.md §4).
+    #[test]
+    fn the_capability_line_follows_the_turn_and_keeps_the_prefix_stable() {
+        use crate::capabilities::fixtures::*;
+        use mlc_protocol::Capability;
+        let c = ctx();
+        let mut cache = InjectCache::default();
+        let with = |caps: Option<ResolvedCapabilities>| EffectiveTuning { capabilities: caps, ..eff(GuardrailPreset::Moderate) };
+        let opts = PromptOptions::default();
+        let step = |cache: &mut InjectCache, e: &EffectiveTuning| system(Some("MAP"), cache, &c, SpecTexts::default(), &opts, None, e);
+        let blind = with(Some(caps(&[(Capability::WebFetch, malachite("web_fetch", None))])));
+        let a = step(&mut cache, &blind);
+        assert_eq!(a.matches("- Can: read pages (web_fetch).").count(), 1, "{a}");
+        assert!(a.contains("Never describe an image nobody looked at."));
+        // Same capabilities: the same bytes, from the cache and from a cold build.
+        assert_eq!(a, step(&mut cache, &blind.clone()));
+        assert_eq!(a, step(&mut InjectCache::default(), &blind));
+        // A vision helper appears: the next step says so; it goes away again: the old prefix, byte for byte.
+        let helper = with(Some(caps(&[
+            (Capability::ImageIn, malachite("read_file", Some("Gemini 3.5 Flash (vision helper)"))),
+            (Capability::WebFetch, malachite("web_fetch", None)),
+        ])));
+        let b = step(&mut cache, &helper);
+        assert!(b.contains("- Can: see images (read_file); read pages (web_fetch).") && !b.contains("Never describe"), "{b}");
+        assert_eq!(a, step(&mut cache, &blind));
+        // Unknown: no line. A line the caller rendered for itself wins over the turn's.
+        assert!(!step(&mut cache, &with(None)).contains("- Can: "));
+        let own = PromptOptions { capabilities: helper.capabilities.clone(), ..Default::default() };
+        assert!(system(None, &mut cache, &c, SpecTexts::default(), &own, None, &blind).contains("- Can: see images (read_file)"));
+        // The Chordinator's prompt is its own: no line about reading files or the web.
+        assert!(!system(None, &mut cache, &c, SpecTexts::default(), &opts, Some("You are the boss."), &blind).contains("- Can: "));
     }
 
     #[test]

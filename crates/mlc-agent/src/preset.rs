@@ -8,6 +8,9 @@
 //!   list.
 //! * Moderate: terse and imperative, numbered rules a small model can follow without reasoning about them.
 //! * High: Moderate plus the harness guide for building widgets and the GUI, as one stable (cacheable) block.
+//! * Every preset, chat loop and Claude Code: one line on what the model can and cannot do (see images, read PDFs,
+//!   search the web, …) next to the workspace facts, from [`PromptOptions::capabilities`] (docs/specs/capabilities.md
+//!   §4). A model that cannot call tools gets no tool list.
 //!
 //! Every preset carries the orchestration guidance (clear purpose, phases, targeted tasks for spawned agents), sized
 //! to its audience: one paragraph for Basic, six numbered rules for Moderate, worked examples in the High guide.
@@ -18,7 +21,7 @@
 
 use crate::env::AgentCtx;
 use crate::prompt::{is_system_workspace, PromptOptions, MERGE_GUIDELINE, SYSTEM_CATEGORY_PROMPT};
-use mlc_protocol::{GuardrailPreset, PermissionMode};
+use mlc_protocol::{Capability, GuardrailPreset, PermissionMode, ResolvedCapabilities};
 
 const BASIC: &str = include_str!("../prompts/basic.md");
 const MODERATE: &str = include_str!("../prompts/moderate.md");
@@ -47,7 +50,10 @@ fn assemble(preset: GuardrailPreset, external: bool, ctx: &AgentCtx, opts: &Prom
     let extra = tools_extra(preset, external, opts);
     let workdir = ctx.workdir.display().to_string();
     let mode = mode_text(preset, ctx.mode);
-    let note = workspace_note(&workdir, opts.project_root.as_deref(), external);
+    let caps = opts.capabilities.as_ref();
+    let note = workspace_note(&workdir, opts.project_root.as_deref(), external, caps);
+    // A model that cannot call tools is offered none (`guard::tools_for`): no list of them either.
+    let tools = !caps.is_some_and(|c| c.no_tools());
     let vars: [(&str, &str); 8] = [
         ("name", &ctx.name),
         ("workdir", &workdir),
@@ -70,7 +76,7 @@ fn assemble(preset: GuardrailPreset, external: bool, ctx: &AgentCtx, opts: &Prom
     parts.push(pick("orchestration"));
     // Moderate and High: a few lines for the tools they are actually offered. Basic gets none (the tool
     // descriptions carry it), so its prompt does not grow.
-    if preset != GuardrailPreset::Basic {
+    if preset != GuardrailPreset::Basic && tools {
         let lines: Vec<String> = [(opts.decisions, "plan"), (opts.skills, "skills"), (opts.media, "media")]
             .into_iter()
             .filter(|(on, _)| *on)
@@ -79,7 +85,9 @@ fn assemble(preset: GuardrailPreset, external: bool, ctx: &AgentCtx, opts: &Prom
         parts.push(lines.join("\n"));
     }
     parts.push(pick("merges"));
-    parts.push(pick(&format!("tools{sfx}")));
+    if tools {
+        parts.push(pick(&format!("tools{sfx}")));
+    }
     if is_system_workspace(&ctx.workdir) {
         parts.push(SYSTEM_CATEGORY_PROMPT.to_string());
     }
@@ -121,19 +129,38 @@ fn tools_extra(preset: GuardrailPreset, external: bool, opts: &PromptOptions) ->
     s
 }
 
-/// Where the agent is, where the project is, and how the shell behaves: the things agents were seen hunting for
-/// (their own workspace, `node`, a place to `git clone` into, a browser). The browser line is about the harness's own
-/// `bash` (mlc-policy `browsers.rs`), so Claude Code agents, whose Bash runs elsewhere, do not get it.
-fn workspace_note(workdir: &str, root: Option<&str>, external: bool) -> String {
+/// Where the agent is, where the project is, how the shell behaves, and what the model can do: the things agents were
+/// seen hunting for (their own workspace, `node`, a place to `git clone` into, a browser) or guessing at (whether
+/// they can see an image).
+///
+/// The capability line (docs/specs/capabilities.md §4) comes from `caps`; `None` says nothing. The Browser line is
+/// about the harness's own `bash` (mlc-policy `browsers.rs`), so Claude Code agents, whose Bash runs elsewhere, do
+/// not get it, and neither does a chat-loop agent the resolved capabilities give no sandbox browser. When it is
+/// there, the capability line leaves the browser to it.
+fn workspace_note(workdir: &str, root: Option<&str>, external: bool, caps: Option<&ResolvedCapabilities>) -> String {
     let mut s = match root {
         Some(root) => format!("- Your workspace `{workdir}` is a private copy of the owner's project (`{root}`): a path under `{root}/` is the same relative path here. Use relative paths; do not look for the project elsewhere on the disk.\n"),
         None => format!("- Your workspace is `{workdir}`; your shell starts there.\n"),
     };
     s.push_str("- Shell: `bash -lc` with the owner's login PATH (`node`, `bun`, `cargo` are found; if not, `command -v <name>` once, never search `~/.nvm`; `source ~/.zshrc` does nothing). Writes go in the workspace only; the network works. `git clone https://host/o/r [dir]` must be alone on its line (no `&&`, pipes, `2>&1`).\n- A model run (an LLM, image or audio model, a script that needs an API key) is not yours to do: spawn an agent on that model with the complete prompt and end your turn. An image model's files land in your workspace under `generated/<its name>/` and its report gives the paths.");
-    if !external {
+    let browser = !external && caps.is_none_or(sandbox_browser);
+    if let Some(caps) = caps {
+        let line = crate::capabilities::prompt_line(caps, external, browser);
+        if !line.is_empty() {
+            s.push('\n');
+            s.push_str(&line);
+        }
+    }
+    if browser {
         s.push_str("\n- Browser: `chrome-headless-shell` (headless Chromium, GPU WebGL; `CHROME_PATH` for scripts and Playwright `executablePath`). Browser apps cannot start here. One command: `npx vite preview & sleep 2; chrome-headless-shell --screenshot=s.png http://localhost:4173`.");
     }
     s
+}
+
+/// The resolved Browser is the sandbox's headless Chrome (provided by Malachite through the shell). A set without a
+/// Browser row (a newer daemon's answer this build cannot read) keeps the line as before.
+fn sandbox_browser(caps: &ResolvedCapabilities) -> bool {
+    caps.get(Capability::Browser).is_none_or(|i| i.resolution.is_malachite())
 }
 
 fn mode_text(preset: GuardrailPreset, mode: PermissionMode) -> &'static str {
@@ -266,16 +293,116 @@ mod tests {
     }
 
     /// Prompt tokens before the tool list, the per-step cost a provider caches. The method made them larger on
-    /// purpose (the owner wants the sharpest agents a model allows); these ceilings keep them from creeping.
+    /// purpose (the owner wants the sharpest agents a model allows); these ceilings (DECISIONS 236) keep them from
+    /// creeping. They hold with the longest capability line any model can get, and with any line at all.
     #[test]
     fn every_preset_stays_inside_its_token_budget() {
         let c = long_ctx();
         let opts = PromptOptions { decisions: true, skills: true, media: true, ..Default::default() };
+        let sets = crate::capabilities::fixtures::every_line_set();
+        // Any line: at most PROMPT_LINE_MAX ASCII characters and its newline.
+        let any_line = (mlc_protocol::capability::PROMPT_LINE_MAX as u32 + 1).div_ceil(4);
         for (preset, ceiling) in [(GuardrailPreset::Basic, 2300), (GuardrailPreset::Moderate, 2600)] {
             for external in [false, true] {
+                let build = |opts: &PromptOptions| if external { external_prompt(preset, &c, opts) } else { system_prompt(preset, &c, opts) };
+                let unknown = estimate_tokens(without_tools(&build(&opts)));
+                assert!(unknown + any_line <= ceiling, "{preset:?} (external: {external}) is {unknown} tokens without a capability line");
+                let (mut most, mut worst) = (0, String::new());
+                for set in &sets {
+                    let p = build(&PromptOptions { capabilities: Some(set.clone()), ..opts.clone() });
+                    let tokens = estimate_tokens(without_tools(&p));
+                    if tokens > most {
+                        most = tokens;
+                        worst = p;
+                    }
+                }
+                assert!(most <= ceiling, "{preset:?} (external: {external}) is {most} tokens without the tool list:\n{worst}");
+            }
+        }
+    }
+
+    fn line_of(p: &str) -> Vec<&str> { p.lines().filter(|l| l.starts_with("- Can: ") || l.starts_with("- Cannot: ") || l.starts_with("- You have no tools")).collect() }
+
+    /// docs/specs/capabilities.md §4: one line, in the harness facts next to the workspace, in every preset and both
+    /// loops; nothing when nothing is known.
+    #[test]
+    fn the_capability_line_sits_with_the_workspace_facts_once() {
+        use crate::capabilities::fixtures::*;
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        let text_only = caps(&[
+            (Capability::FileIn, malachite("read_file", Some(mlc_protocol::capability::FILE_TEXT_VIA))),
+            (Capability::WebSearch, malachite("web_search", Some("Brave Search"))),
+            (Capability::WebFetch, malachite("web_fetch", None)),
+            (Capability::Browser, malachite("run_command", Some(mlc_protocol::capability::BROWSER_VIA))),
+        ]);
+        let opts = PromptOptions { capabilities: Some(text_only), ..Default::default() };
+        for preset in ALL {
+            let chat = system_prompt(preset, &c, &opts);
+            assert_eq!(
+                line_of(&chat),
+                ["- Can: read PDFs (read_file); search the web (web_search, Brave Search); read pages (web_fetch). Cannot: see images, hear audio, make images. Never describe an image nobody looked at."],
+                "{preset:?}"
+            );
+            let (facts, line, browser) = (chat.find("## The harness").unwrap(), chat.find("- Can: ").unwrap(), chat.find("- Browser: ").unwrap());
+            assert!(facts < line && line < browser, "{preset:?}: after the workspace facts, before the Browser line");
+            assert!(chat.find("## Spawning agents").is_some_and(|o| browser < o), "{preset:?}");
+            assert!(!chat.contains("You cannot see images"), "{preset:?}: the line says it now");
+            assert!(!system_prompt(preset, &c, &PromptOptions::default()).contains("- Can: "), "{preset:?}: unknown says nothing");
+        }
+    }
+
+    /// The Browser line follows the resolved Browser: there when the sandbox's headless Chrome is the route (and then
+    /// the capability line leaves the browser to it), gone when there is none.
+    #[test]
+    fn the_browser_line_follows_the_resolved_browser() {
+        use crate::capabilities::fixtures::*;
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        let with = |browser: mlc_protocol::capability::Resolution| PromptOptions {
+            capabilities: Some(caps(&[(Capability::ImageIn, native(None)), (Capability::Browser, browser)])),
+            ..Default::default()
+        };
+        for preset in ALL {
+            let sandbox = system_prompt(preset, &c, &with(malachite("run_command", Some(mlc_protocol::capability::BROWSER_VIA))));
+            assert!(sandbox.contains("- Browser: `chrome-headless-shell`") && !line_of(&sandbox)[0].contains("browser"), "{preset:?}\n{sandbox}");
+            let none = system_prompt(preset, &c, &with(unavailable()));
+            assert!(!none.contains("- Browser: ") && line_of(&none)[0].ends_with("Cannot: read PDFs, hear audio, make images, search the web, read pages, use a browser."), "{preset:?}\n{none}");
+            let own = system_prompt(preset, &c, &with(native(None)));
+            assert!(!own.contains("- Browser: ") && line_of(&own)[0].starts_with("- Can: see images, use a browser. Cannot: "), "{preset:?}\n{own}");
+            assert!(system_prompt(preset, &c, &PromptOptions::default()).contains("- Browser: "), "{preset:?}: unknown keeps the line");
+            // Claude Code's Bash runs elsewhere: never the sandbox's Browser line.
+            assert!(!external_prompt(preset, &c, &with(malachite("run_command", None))).contains("- Browser: "), "{preset:?}");
+        }
+    }
+
+    /// Claude Code is told about its own tools; a model without tools is told so and gets no tool list.
+    #[test]
+    fn claude_code_hears_its_own_tool_names_and_a_media_model_hears_it_has_none() {
+        use crate::capabilities::fixtures::*;
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        let claude = caps(&[
+            (Capability::ImageIn, native(Some("Read"))),
+            (Capability::FileIn, native(Some("Read"))),
+            (Capability::WebSearch, native(Some("WebSearch"))),
+            (Capability::WebFetch, native(Some("WebFetch"))),
+            (Capability::ImageOut, malachite("spawn_agent", Some("Nano Banana"))),
+        ]);
+        let media = caps(&[(Capability::Tools, unavailable()), (Capability::ImageIn, native(None)), (Capability::ImageOut, native(None))]);
+        for preset in ALL {
+            let p = external_prompt(preset, &c, &PromptOptions { capabilities: Some(claude.clone()), ..Default::default() });
+            assert_eq!(
+                line_of(&p),
+                ["- Can: see images, read PDFs (Read); make images (mcp__malachite__spawn_agent); search the web (WebSearch); read pages (WebFetch). Cannot: hear audio, use a browser."],
+                "{preset:?}"
+            );
+            for external in [false, true] {
+                let opts = PromptOptions { capabilities: Some(media.clone()), decisions: true, skills: true, media: true, ..Default::default() };
                 let p = if external { external_prompt(preset, &c, &opts) } else { system_prompt(preset, &c, &opts) };
-                let tokens = estimate_tokens(without_tools(&p));
-                assert!(tokens <= ceiling, "{preset:?} (external: {external}) is {tokens} tokens without the tool list");
+                assert_eq!(line_of(&p), ["- You have no tools: answer with text or the file you make."], "{preset:?} {external}");
+                assert!(!p.contains("\n## Tools\n") && !p.contains("## Malachite tools") && !p.contains("skill_install"), "{preset:?} {external}:\n{p}");
+                assert!(p.contains("## How you work") || p.contains("## Working in Malachite"), "{preset:?} {external}: the rest stays");
             }
         }
     }
@@ -309,8 +436,23 @@ mod tests {
     #[test]
     #[ignore]
     fn print_prompts() {
+        use crate::capabilities::fixtures::*;
         let c = long_ctx();
-        let opts = PromptOptions { decisions: true, skills: true, media: true, project_root: Some("/Users/someone/code/app".into()), ..Default::default() };
+        // A text-only model with Brave Search and PDF text, no vision helper.
+        let text_only = caps(&[
+            (Capability::FileIn, malachite("read_file", Some(mlc_protocol::capability::FILE_TEXT_VIA))),
+            (Capability::WebSearch, malachite("web_search", Some("Brave Search"))),
+            (Capability::WebFetch, malachite("web_fetch", None)),
+            (Capability::Browser, malachite("run_command", Some(mlc_protocol::capability::BROWSER_VIA))),
+        ]);
+        let opts = PromptOptions {
+            decisions: true,
+            skills: true,
+            media: true,
+            project_root: Some("/Users/someone/code/app".into()),
+            capabilities: Some(text_only),
+            ..Default::default()
+        };
         for preset in [GuardrailPreset::Basic, GuardrailPreset::Moderate] {
             for external in [false, true] {
                 let p = if external { external_prompt(preset, &c, &opts) } else { system_prompt(preset, &c, &opts) };

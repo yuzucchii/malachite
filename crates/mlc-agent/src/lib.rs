@@ -63,6 +63,7 @@
 //! `finish_merge` (merges into its own branch only).
 
 mod actor;
+mod capabilities;
 mod chat;
 mod compaction;
 mod env;

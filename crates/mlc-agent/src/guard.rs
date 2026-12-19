@@ -138,16 +138,22 @@ pub(crate) enum Verdict {
     Deny(String),
 }
 
-/// The tools offered this turn: `defs` filtered for the preset (core tools always stay).
+/// The tools offered this turn: `defs` filtered for the preset (core tools always stay), then for what the model can
+/// do (docs/specs/capabilities.md §8): no Malachite tool whose capability the model has natively (`web_search` /
+/// `web_fetch` next to its own search), and no tools at all for a model that cannot call them. Unknown capabilities
+/// ([`EffectiveTuning::capabilities`] `None`) filter nothing.
 ///
 /// Only tools the harness knows and the preset does not want are dropped. A name that is not in
-/// [`crate::tools::ALL_TOOLS`] (the Chordinator's tools, anything added later) is never filtered: the subset is
-/// about taking noise away from small models, and silently removing a capability nobody listed here would break
-/// agents in ways that are hard to see.
+/// [`crate::tools::ALL_TOOLS`] (the Chordinator's tools, anything added later) is never filtered by the preset: the
+/// subset is about taking noise away from small models, and silently removing a capability nobody listed here would
+/// break agents in ways that are hard to see.
 pub(crate) fn tools_for(eff: &EffectiveTuning, defs: Vec<ToolDef>) -> Vec<ToolDef> {
-    if !guided(eff) {
-        return defs;
-    }
+    let defs = if guided(eff) { preset_subset(eff, defs) } else { defs };
+    crate::capabilities::offered_tools(eff.capabilities.as_ref(), defs)
+}
+
+/// Moderate's and High's curated subset of `defs`.
+fn preset_subset(eff: &EffectiveTuning, defs: Vec<ToolDef>) -> Vec<ToolDef> {
     let high = eff.preset == GuardrailPreset::High;
     defs.into_iter()
         .filter(|d| {
@@ -795,6 +801,36 @@ mod tests {
         assert!(!names(&moderate).contains(&"delegate") && !names(&moderate).contains(&"stage_ui_build"));
         let high = tools_for(&eff(GuardrailPreset::High), defs);
         assert!(names(&high).contains(&"stage_ui_build"));
+    }
+
+    /// docs/specs/capabilities.md §8, in every preset: native wins, and a model that cannot call tools gets none.
+    #[test]
+    fn the_resolved_capabilities_trim_the_tools_in_every_preset() {
+        use mlc_protocol::capability::{Capability, Resolution, ResolvedCap, ResolvedCapabilities};
+        let defs = crate::tools::tool_defs(false);
+        let resolved = |web: Resolution, tools: Resolution| ResolvedCapabilities {
+            items: Capability::ALL
+                .into_iter()
+                .map(|cap| {
+                    let resolution = match cap {
+                        Capability::WebSearch | Capability::WebFetch => web.clone(),
+                        Capability::Tools => tools.clone(),
+                        _ => Resolution::Unavailable { fix: None },
+                    };
+                    ResolvedCap { cap, resolution, source: None, assumed: false }
+                })
+                .collect(),
+        };
+        let native_web = resolved(Resolution::Native { via: Some("WebSearch".into()) }, Resolution::Native { via: None });
+        let no_tools = resolved(Resolution::Unavailable { fix: None }, Resolution::Unavailable { fix: None });
+        for preset in GuardrailPreset::ALL {
+            let plain = tools_for(&eff(preset), defs.clone());
+            let with = |c: &ResolvedCapabilities| tools_for(&EffectiveTuning { capabilities: Some(c.clone()), ..eff(preset) }, defs.clone());
+            let native = with(&native_web);
+            assert!(!names(&native).contains(&"web_search") && !names(&native).contains(&"web_fetch"), "{preset:?}");
+            assert_eq!(native.len(), plain.len() - 2, "{preset:?}: only the web tools go");
+            assert!(with(&no_tools).is_empty(), "{preset:?}");
+        }
     }
 
     #[test]

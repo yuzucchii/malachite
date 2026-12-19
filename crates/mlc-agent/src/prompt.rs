@@ -1,7 +1,7 @@
 //! Harness system prompts.
 
 use crate::env::AgentCtx;
-use mlc_protocol::PermissionMode;
+use mlc_protocol::{PermissionMode, ResolvedCapabilities};
 use std::path::Path;
 
 /// Marker file at the root of the built-in "Malachite" system category (the
@@ -37,6 +37,10 @@ pub struct PromptOptions {
     pub media: bool,
     /// The project folder on the owner's disk, when known (see [`crate::AgentEnv::project_root`]).
     pub project_root: Option<String>,
+    /// What the agent's model can do ([`mlc_protocol::EffectiveTuning::capabilities`]): the preset prompts say it in
+    /// one line (docs/specs/capabilities.md §4) and leave out the tool list when the model cannot call tools. `None`:
+    /// unknown, nothing is said. The chat loop's prompt cache fills it from the turn's tuning when it is `None` here.
+    pub capabilities: Option<ResolvedCapabilities>,
 }
 
 /// "Tasks" section: agents are persistent; `finish_task` closes one task.
