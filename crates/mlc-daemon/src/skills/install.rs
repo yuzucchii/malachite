@@ -214,7 +214,9 @@ async fn clone(core: &Arc<Core>, stage: &Path, url: &str, rev: Option<&str>) -> 
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let mut commit = None;
     let cap = mlc_skills::git::CLONE_MAX_BYTES;
+    let local = local_override(core, url);
     for step in &plan.steps {
+        let step = &with_local_source(step, url, local.as_deref());
         let mut req = step.exec_request(stage);
         req.sandboxed = core.cfg.sandbox;
         req.state_dir = Some(core.cfg.sandbox_state_dir());
@@ -237,6 +239,32 @@ async fn clone(core: &Arc<Core>, stage: &Path, url: &str, rev: Option<&str>) -> 
         commit = mlc_skills::git::parse_commit(&out.stdout).or(commit);
     }
     Ok((plan.dest, commit))
+}
+
+/// The test hook of `DaemonConfig::skill_clone_overrides`: the local repository that stands in for `url`.
+fn local_override(core: &Core, url: &str) -> Option<PathBuf> {
+    std::env::var_os("MLC_HOME")?;
+    core.cfg.skill_clone_overrides.iter().find(|(u, _)| u == url).map(|(_, p)| p.clone())
+}
+
+/// `step` with the URL replaced by the local repository and the `file` transport allowed (test hook only; every
+/// other hardening flag stays).
+fn with_local_source(step: &mlc_policy::git_clone::GitStep, url: &str, local: Option<&Path>) -> mlc_policy::git_clone::GitStep {
+    let mut step = step.clone();
+    let Some(local) = local else { return step };
+    for a in step.argv.iter_mut() {
+        if a == url {
+            *a = format!("file://{}", local.display());
+        } else if a == "protocol.allow=never" {
+            *a = "protocol.allow=always".into();
+        }
+    }
+    for (k, v) in step.env.iter_mut() {
+        if k == "GIT_ALLOW_PROTOCOL" {
+            *v = "https:file".into();
+        }
+    }
+    step
 }
 
 async fn run_step(state: &State, req: mlc_policy::ExecRequest) -> Result<mlc_policy::ExecOutput, String> {

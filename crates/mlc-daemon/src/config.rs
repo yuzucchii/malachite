@@ -65,6 +65,10 @@ pub struct DaemonConfig {
     /// that restart or delete an agent (`UpdateAgent`, `ClearRoom`,
     /// `RemoveAgent`, a fork rolled back) wait up to four times as long.
     pub stop_timeout: Duration,
+    /// Test hook for the skill installer: `(https URL, local git repository)`. A source with that URL is cloned from
+    /// the local repository instead of the network. The URL still goes through the production rules first (an agent
+    /// can never name a local path), and the hook is honoured only when `MLC_HOME` is set (tests).
+    pub skill_clone_overrides: Vec<(String, PathBuf)>,
 }
 
 impl Default for DaemonConfig {
@@ -91,6 +95,7 @@ impl Default for DaemonConfig {
             lease_interval: Duration::from_secs(30),
             lease_ms: 120_000,
             stop_timeout: Duration::from_secs(15),
+            skill_clone_overrides: Vec::new(),
         }
     }
 }
