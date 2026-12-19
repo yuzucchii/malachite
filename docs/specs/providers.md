@@ -411,7 +411,8 @@ The `@chordinator` cannot be fired. `fire_child` is the same for the agent that 
 children. The GUI shows `AgentStats` and marks `underperforming()` agents (at least 5 turns with half failed, or at
 least 20 tool calls with half of them errors); the Fire button is on every agent row and in the inspector's Performance
 block, with a reason field and a confirmation ("Let @name go?"). Fired agents move to a "Fired" filter, where Rehire
-is.
+is. **Differs:** only the chat loop records `AgentStats`; a Claude Code agent's statistics stay at zero, so it is never
+marked underperforming (it can still be fired by hand).
 
 ## 12. Surfaces
 
@@ -529,7 +530,7 @@ Each item is corrected in its own section; this is the list in one place.
   nudge is for a call that failed twice); Moderate's step budget is 32 and High's is unchanged; "commit checkpoints"
   and "a final summary" are prompt rules, not checks.
 * **Claude Code agents** (§7.2) get the preset's prompt and the compaction threshold, not the guard, and no preset
-  tool exclusions.
+  tool exclusions; they record no `AgentStats` (§11).
 * **Spawning** (§8): `may_spawn` is not read by the agent crate; forbidden and depth-limited agents keep the tools and
   are refused at the call.
 * **`agents.compaction.model`** (§9.3) is read but not used: summaries are written by the agent's own model.

@@ -504,7 +504,8 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
   * `tuning.rs`: `effective(core, ctx) -> EffectiveTuning` once per turn (preset from `guardrails.rs`, fast only where
     the model has it, compaction policy from the preset + `agents.compaction.*` + the agent's override, spawn limits,
     `web` availability, the window, key slot, routing pin); effort normalization when a model is chosen (`clamp_spec`,
-    `UpdateAgent`); `AgentMeta` (parent, depth, fired, stats) under the setting `agent.<id>.meta`; `record_stats`.
+    `UpdateAgent`); `AgentMeta` (parent, depth, fired, stats) under the setting `agent.<id>.meta`; `record_stats`
+    (called by the chat loop only, so Claude Code agents keep zero statistics).
     `AgentTuning` is part of `AgentSpec`, so it is persisted with the agent.
   * `guardrails.rs`: `resolve` → the preset and where it came from (the agent, `agents.guardrails.default`, the system
     category, the model's intelligence from the table or the guess; Claude Code counts as 60).
