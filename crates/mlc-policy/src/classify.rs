@@ -299,6 +299,9 @@ pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String]) -> Class {
     if let Some(c) = classify_package_manager(cmd) {
         return c;
     }
+    if let Some(c) = crate::media::classify_media_command(cmd) {
+        return c;
+    }
     if is_read_only_tool(name) {
         return Class::ReadOnly;
     }
