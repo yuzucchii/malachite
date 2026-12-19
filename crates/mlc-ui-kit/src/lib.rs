@@ -35,6 +35,8 @@ pub mod input;
 pub mod items;
 pub mod markdown;
 pub mod markdown_view;
+pub mod media_card; pub use media_card::MediaCard;
+pub mod audio_bar; pub use audio_bar::AudioBar;
 pub mod modal;
 pub mod panel;
 pub mod provider_mark;

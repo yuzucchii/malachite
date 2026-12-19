@@ -21,6 +21,9 @@ use mlc_protocol::attachment::{self as att, Attachment, AttachmentKind};
 pub use mlc_protocol::attachment::COLLAPSE_LINES;
 use mlc_ui_kit::{SyntaxSpan, highlight, icons};
 
+mod rich;
+pub use rich::*;
+
 /// At most this much of a text attachment is read for its preview.
 pub const PREVIEW_MAX_BYTES: usize = 256 * 1024;
 /// At most this many lines of a text attachment are shown.
