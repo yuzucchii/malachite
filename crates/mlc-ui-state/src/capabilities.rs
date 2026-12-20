@@ -537,9 +537,29 @@ pub fn route_services<'a>(services: &'a HarnessServices, provider: &ProviderId, 
     Cow::Owned(HarnessServices { browser, spawn, ..services.clone() })
 }
 
-/// [`mlc_protocol::capability::resolve`] for one route ([`route_caps`], [`route_services`]).
+/// Of the Malachite tools the resolver names, the ones the Chordinator is offered (mlc-agent's coordinator set:
+/// rooms, memory, its own tools and spawning; spawning only when it may, which the services already say).
+const COORDINATOR_MALACHITE: [&str; 1] = ["spawn_agent"];
+
+/// The inputs a helper serves on delivery (described, transcribed or as text in the message itself): they reach an
+/// agent that cannot call `read_file`.
+const ON_DELIVERY: [Capability; 3] = [Capability::ImageIn, Capability::FileIn, Capability::AudioIn];
+
+/// [`mlc_protocol::capability::resolve`] for one route ([`route_caps`], [`route_services`]). The Chordinator is
+/// offered no web or file tools: a way through one of them is no way for it.
 pub fn resolve_route(provider: &ProviderId, caps: &ModelCaps, services: &HarnessServices, route: CapRoute) -> ResolvedCapabilities {
-    mlc_protocol::capability::resolve(provider, &route_caps(provider, caps, route), &route_services(services, provider, route))
+    let mut resolved = mlc_protocol::capability::resolve(provider, &route_caps(provider, caps, route), &route_services(services, provider, route));
+    if route.coordinator {
+        for item in &mut resolved.items {
+            if let Resolution::Malachite { tool, .. } = &item.resolution
+                && !ON_DELIVERY.contains(&item.cap)
+                && !COORDINATOR_MALACHITE.contains(&tool.as_str())
+            {
+                item.resolution = Resolution::Unavailable { fix: None };
+            }
+        }
+    }
+    resolved
 }
 
 // ───────────────────────────────── store slice ────────────────────────────────

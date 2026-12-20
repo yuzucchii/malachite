@@ -371,15 +371,24 @@ fn the_mock_chordinator_and_a_no_spawn_agent_resolve_like_mlcd(cx: &mut TestAppC
         Ok(Response::Capabilities(r)) => r,
         other => panic!("capabilities: {other:?}"),
     };
-    // The Chordinator's session lacks Claude Code's Read, WebSearch and WebFetch: a file goes to Malachite's
-    // read_file instead, search to Malachite's, and it has no browser. Images still arrive in the message.
+    // The Chordinator's session lacks Claude Code's Read, WebSearch and WebFetch, and it is offered no web tools or
+    // shell of Malachite's either. A PDF's text still comes with the message, images arrive in it, and it makes
+    // images through a worker.
     let chord = spawn("Chordinator", ProviderId::ClaudeCode, "sonnet", None);
     let r = resolve(ProviderId::ClaudeCode, "sonnet", chord);
     assert!(!r.is_native(Capability::FileIn), "{:?}", r.get(Capability::FileIn));
     assert_eq!(r.get(Capability::FileIn).and_then(|f| f.resolution.tool()), Some("read_file"));
-    assert!(!r.is_native(Capability::WebSearch) && !r.is_native(Capability::WebFetch));
-    assert!(r.get(Capability::Browser).is_some_and(|b| b.resolution.is_unavailable()));
-    assert!(r.suppressed_tools().is_empty(), "Malachite's own search tools stay: {:?}", r.suppressed_tools());
+    for cap in [Capability::WebSearch, Capability::WebFetch, Capability::Browser] {
+        assert_eq!(r.get(cap).map(|i| i.resolution.clone()), Some(Resolution::Unavailable { fix: None }), "{cap:?}");
+    }
+    assert!(r.suppressed_tools().is_empty(), "nothing native, nothing suppressed: {:?}", r.suppressed_tools());
+    assert!(r.is_native(Capability::ImageIn));
+    assert_eq!(r.get(Capability::ImageOut).and_then(|i| i.resolution.tool()), Some("spawn_agent"));
+    // A Chordinator on the chat loop is offered the same.
+    let chat = spawn("Chordinator", echo(), "echo", None);
+    let r = resolve(echo(), "echo", chat);
+    assert_eq!(r.get(Capability::WebSearch).map(|i| i.resolution.clone()), Some(Resolution::Unavailable { fix: None }));
+    assert_eq!(r.get(Capability::FileIn).and_then(|f| f.resolution.tool()), Some("read_file"));
     // An agent whose own switch is off cannot make images through a spawned image model.
     let quiet = spawn("Quiet", echo(), "echo", Some(false));
     let r = resolve(echo(), "echo", quiet);
