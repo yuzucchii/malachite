@@ -34,8 +34,10 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// The models listed when Vertex's own list cannot be read: the Express list (checked live 2026-12-19) plus
-/// `gemini-3.1-pro`. A signed-in provider never shows an empty list.
-pub const VERTEX_MODELS: &[&str] = &["gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.1-pro", "gemini-3.1-flash-image", "gemini-2.5-flash-image"];
+/// `gemini-3.1-pro` and `gemini-nano-banana-3` (checked live 2026-12-20: it answers on `global` with an image). A
+/// signed-in provider never shows an empty list.
+pub const VERTEX_MODELS: &[&str] =
+    &["gemini-3.8-flash", "gemini-3.5-flash", "gemini-3.1-pro", "gemini-nano-banana-3", "gemini-3.1-flash-image", "gemini-2.5-flash-image"];
 
 /// The location used when nothing else is set (G8).
 pub const DEFAULT_LOCATION: &str = "global";
