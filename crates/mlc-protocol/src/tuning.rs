@@ -528,15 +528,114 @@ pub mod settings {
     pub fn use_shell_key(slug: &str) -> String { format!("providers.{slug}.use_shell_key") }
     /// Per-agent tuning: `agent.<id>.tuning` (JSON of [`super::AgentTuning`]).
     pub fn agent_tuning(agent: &impl std::fmt::Display) -> String { format!("agent.{agent}.tuning") }
+    /// The model that makes images for agents that can't: `"auto"` (default when unset: the direct Google route, then
+    /// OpenRouter, then price) | `"off"` | `{"provider": <ProviderId>, "model": "<id>"}`; validated like
+    /// [`VISION_HELPER`] and the model must make images (docs/specs/autonomy.md §8.4).
+    pub const IMAGE_MAKER: &str = "helpers.image_maker";
+    /// How long a prompt waits before the harness takes its recommended option (autonomy.md §5.1): a duration
+    /// ("30 minutes", at least 5 minutes) or `"none"` (default when unset: wait forever). See [`super::TimeoutSetting`].
+    pub const APPROVALS_TIMEOUT: &str = "approvals.timeout";
+    /// Per kind of prompt: a duration, `"none"` or `"default"` (= [`APPROVALS_TIMEOUT`]; default when unset).
+    pub const APPROVALS_TIMEOUT_COMMAND: &str = "approvals.timeout.command";
+    pub const APPROVALS_TIMEOUT_PLAN: &str = "approvals.timeout.plan";
+    pub const APPROVALS_TIMEOUT_QUESTION: &str = "approvals.timeout.question";
+    /// How long a blocked tool call waits before the agent is told to carry on (default 2 minutes; §5.4).
+    pub const APPROVALS_DETACH_AFTER: &str = "approvals.detach_after";
+    /// Per-agent pre-approval of plans: `agent.<id>.plans` = `"ask" | "next" | "always"`
+    /// (`crate::decision::PlanApproval`; §5.6).
+    pub fn agent_plans(agent: &impl std::fmt::Display) -> String { format!("agent.{agent}.plans") }
     /// Per-agent bookkeeping: `agent.<id>.meta` (JSON of [`super::AgentMeta`]).
     pub fn agent_meta(agent: &impl std::fmt::Display) -> String { format!("agent.{agent}.meta") }
     /// The agent's rolling summary: `agent.<id>.summary` (JSON of [`super::StoredSummary`]).
     pub fn agent_summary(agent: &impl std::fmt::Display) -> String { format!("agent.{agent}.summary") }
 }
 
+/// The value of an `approvals.timeout*` setting (docs/specs/autonomy.md §5.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimeoutSetting {
+    /// Wait forever.
+    None,
+    /// Use `approvals.timeout` (per-kind keys only).
+    Default,
+    /// Wait this many minutes.
+    Minutes(u32),
+}
+
+/// The suggested timeout when the owner turns it on in the UI.
+pub const SUGGESTED_TIMEOUT_MINUTES: u32 = 30;
+/// The smallest timeout.
+pub const MIN_TIMEOUT_MINUTES: u32 = 5;
+/// `approvals.detach_after` when unset.
+pub const DEFAULT_DETACH_AFTER_MS: u64 = 2 * 60_000;
+
+impl TimeoutSetting {
+    /// Read a setting value: a JSON string ("30 minutes", "none", "default") or a number of minutes. `per_kind`:
+    /// `"default"` is allowed. Errors are sentences.
+    pub fn parse(value: &serde_json::Value, per_kind: bool) -> Result<TimeoutSetting, String> {
+        let text = match value {
+            serde_json::Value::Null => return Ok(if per_kind { TimeoutSetting::Default } else { TimeoutSetting::None }),
+            serde_json::Value::Number(n) => format!("{} minutes", n.as_u64().ok_or("the timeout must be a whole number of minutes")?),
+            serde_json::Value::String(s) => s.trim().to_lowercase(),
+            _ => return Err("the timeout is a length of time like \"30 minutes\", or \"none\"".into()),
+        };
+        match text.as_str() {
+            "none" | "off" | "never" | "forever" => return Ok(TimeoutSetting::None),
+            "default" if per_kind => return Ok(TimeoutSetting::Default),
+            _ => {}
+        }
+        let span = crate::when::parse_duration(&text).map_err(|e| e.0)?;
+        let mins = span
+            .total(crate::when::jiff::SpanTotal::from(crate::when::jiff::Unit::Minute).days_are_24_hours())
+            .map_err(|_| "use minutes, hours or days for a timeout".to_string())?;
+        let mins = mins.round() as u32;
+        if mins < MIN_TIMEOUT_MINUTES {
+            return Err(format!("the shortest timeout is {MIN_TIMEOUT_MINUTES} minutes"));
+        }
+        Ok(TimeoutSetting::Minutes(mins))
+    }
+
+    /// The effective wait in ms, given the general setting for [`TimeoutSetting::Default`]. `None`: wait forever.
+    pub fn ms(self, general: TimeoutSetting) -> Option<u64> {
+        match self {
+            TimeoutSetting::None => None,
+            TimeoutSetting::Minutes(m) => Some(u64::from(m) * 60_000),
+            TimeoutSetting::Default => match general {
+                TimeoutSetting::Minutes(m) => Some(u64::from(m) * 60_000),
+                _ => None,
+            },
+        }
+    }
+
+    /// "30 minutes", "1 hour", "no timeout".
+    pub fn describe(self) -> String {
+        match self {
+            TimeoutSetting::None => "no timeout".into(),
+            TimeoutSetting::Default => "the general timeout".into(),
+            TimeoutSetting::Minutes(m) => crate::when::describe_span(crate::when::jiff::Span::new().minutes(i64::from(m))),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timeout_settings_parse() {
+        use serde_json::json;
+        assert_eq!(TimeoutSetting::parse(&json!("30 minutes"), false), Ok(TimeoutSetting::Minutes(30)));
+        assert_eq!(TimeoutSetting::parse(&json!("1h"), false), Ok(TimeoutSetting::Minutes(60)));
+        assert_eq!(TimeoutSetting::parse(&json!(45), false), Ok(TimeoutSetting::Minutes(45)));
+        assert_eq!(TimeoutSetting::parse(&json!("none"), false), Ok(TimeoutSetting::None));
+        assert_eq!(TimeoutSetting::parse(&serde_json::Value::Null, false), Ok(TimeoutSetting::None));
+        assert_eq!(TimeoutSetting::parse(&json!("default"), true), Ok(TimeoutSetting::Default));
+        assert!(TimeoutSetting::parse(&json!("default"), false).is_err());
+        assert!(TimeoutSetting::parse(&json!("2 minutes"), false).unwrap_err().contains("5 minutes"));
+        assert_eq!(TimeoutSetting::Default.ms(TimeoutSetting::Minutes(30)), Some(30 * 60_000));
+        assert_eq!(TimeoutSetting::Default.ms(TimeoutSetting::None), None);
+        assert_eq!(TimeoutSetting::Minutes(90).describe(), "1 hour 30 minutes");
+        assert_eq!(settings::agent_plans(&"x"), "agent.x.plans");
+    }
 
     #[test]
     fn a_soul_is_cleaned_and_capped_and_empty_is_none() {

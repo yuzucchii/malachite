@@ -46,6 +46,8 @@ impl MockInner {
                     created_ms: now_ms(),
                     last_run_ms: None,
                     last_status: None,
+                    once_at_ms: None,
+                    when_text: None,
                 };
                 book.list.push(s.clone());
                 self.sz_emit(SzEvent::ScheduleChanged(s.clone()));

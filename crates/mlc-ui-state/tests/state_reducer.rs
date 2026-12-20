@@ -190,6 +190,9 @@ fn permissions_patch_cards() {
         signature: "curl".into(),
         resolution: PermissionResolution::Pending,
         created_ms: 1,
+        deadline_ms: None,
+        decided_by_timeout: false,
+        recommended: None,
     };
     let mut m = msg(c.id, room, Author::Agent(a.id), 1, "");
     m.parts = vec![Part::Permission { request: req.clone() }];
@@ -934,6 +937,9 @@ fn question(c: &Category, a: &AgentInfo) -> PermissionRequest {
         signature: "curl".into(),
         resolution: PermissionResolution::Pending,
         created_ms: 1,
+        deadline_ms: None,
+        decided_by_timeout: false,
+        recommended: None,
     }
 }
 

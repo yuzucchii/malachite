@@ -685,6 +685,9 @@ mod tests {
             signature: sig.into(),
             resolution: res,
             created_ms: ms,
+            deadline_ms: None,
+            decided_by_timeout: false,
+            recommended: None,
         }
     }
 
@@ -748,6 +751,9 @@ mod tests {
             kind: DecisionKind::Plan { plan: plan() },
             state,
             delivered: false,
+            deadline_ms: None,
+            decided_by_timeout: false,
+            recommended: None,
         }
     }
 

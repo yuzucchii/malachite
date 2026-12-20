@@ -370,6 +370,9 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
                         signature: "./deploy.sh".into(),
                         resolution: PermissionResolution::Pending,
                         created_ms: now_ms(),
+                        deadline_ms: None,
+                        decided_by_timeout: false,
+                        recommended: None,
                     };
                     *w.perm.lock().unwrap() = Some(req.clone());
                     after.push(Event::PermissionRequested(req));
@@ -635,6 +638,8 @@ fn fake_schedule_answer(w: &World, req: SzRequest) -> Result<SzResponse, RpcErro
                 last_run_ms: Some(now_ms() - 120_000),
                 last_status: Some(RunStatus { exit_code: Some(2), signal: None, duration_ms: 1500, ok: false, error: None }),
                 next_run_ms: Some(now_ms() + 60_000),
+                once_at_ms: None,
+                when_text: None,
             };
             list.push(s.clone());
             Ok(SzResponse::Schedule(s))

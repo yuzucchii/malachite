@@ -80,7 +80,7 @@ fn check_identity(bin: &str, component: &str, extra: impl FnOnce(&BuildInfo)) {
 fn subzero_says_who_it_is() {
     check_identity(env!("CARGO_BIN_EXE_subzero"), "subzero", |info| {
         assert_eq!(info.store_schema, 0);
-        assert!(info.caps.is_empty());
+        assert_eq!(info.caps, mlc_protocol::build::caps::SUBZERO, "sub-zero advertises what it provides (schedule.once.v1)");
     });
 }
 

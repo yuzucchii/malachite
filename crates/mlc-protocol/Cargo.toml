@@ -11,6 +11,8 @@ default = ["tokio"]
 tokio = ["dep:tokio"]
 
 [dependencies]
+# plain-English times (docs/specs/autonomy.md §1.1): a leaf crate under the contract, like serde
+mlc-when.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

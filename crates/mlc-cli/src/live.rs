@@ -709,6 +709,9 @@ mod tests {
             signature: "docker ps".into(),
             resolution: PermissionResolution::Pending,
             created_ms: 0,
+            deadline_ms: None,
+            decided_by_timeout: false,
+            recommended: None,
         };
         let s = r.on_event(&Event::PermissionRequested(req.clone()));
         assert!(s.contains("? coder wants to run `docker ps`"), "{s}");

@@ -70,7 +70,7 @@ fn entry(name: &str, state: SkillState, risk: SkillRisk) -> SkillEntry {
 fn grants() -> SkillGrants { SkillGrants { network: true, tools: vec!["write_file".into(), "web_fetch".into()], paths: vec![] } }
 
 fn card(w: &AgentInfo, kind: DecisionKind) -> Decision {
-    Decision { id: DecisionId::new(), agent: w.id, category: w.category, room: w.room, created_ms: now_ms(), resolved_ms: None, kind, state: DecisionState::Pending, delivered: false }
+    Decision { id: DecisionId::new(), agent: w.id, category: w.category, room: w.room, created_ms: now_ms(), resolved_ms: None, kind, state: DecisionState::Pending, delivered: false, deadline_ms: None, decided_by_timeout: false, recommended: None }
 }
 
 fn plan() -> PlanInput { PlanInput { skill: None, goal: "tidy the repo".into(), steps: vec![PlanStep { what: "list files".into(), tools: vec!["list_dir".into()], files: vec![] }], network: false } }

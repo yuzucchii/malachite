@@ -77,11 +77,25 @@ pub mod caps {
     /// `remove_background`: cutouts with Apple Vision, run by mlcd.
     pub const MEDIA_CUTOUT: &str = "media.cutout";
 
+    /// Watches, goals and nudges (docs/specs/autonomy.md §2.2): the `Watch*`, `Goal*` and `Nudge*` requests, and
+    /// `Event::WatchChanged` / `WatchRemoved` / `WatchFired`, which are sent only to clients whose `Hello` lists it.
+    pub const WATCH_V1: &str = "watch.v1";
+    /// Blocked commands and pre-approvals (autonomy.md §4.4): `GetPolicy`, `SetBlocks`, `ListApprovals`,
+    /// `AddApproval`, `RevokeApproval`.
+    pub const POLICY_EDIT_V1: &str = "policy.edit.v1";
+    /// Approval timeouts (autonomy.md §5): `deadline_ms` / `recommended` / `decided_by_timeout` on prompts,
+    /// `Request::WaitForMe`, the `approvals.*` settings.
+    pub const APPROVALS_TIMEOUT_V1: &str = "approvals.timeout.v1";
+    /// Sub-zero runs one-time schedules (`NewSchedule::once_at_ms`) once and removes them (autonomy.md §1.6).
+    pub const SCHEDULE_ONCE_V1: &str = "schedule.once.v1";
+
     /// Everything mlcd provides.
     pub const DAEMON: &[&str] = &[
         BUILD_INFO, MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, QUIESCE, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1, SKILLS_V1, PLAN_V1, MEDIA_V1,
-        CAPABILITIES_V1, USAGE_V1, CHILDREN_ASK_V1, MEDIA_CUTOUT,
+        CAPABILITIES_V1, USAGE_V1, CHILDREN_ASK_V1, MEDIA_CUTOUT, WATCH_V1, POLICY_EDIT_V1, APPROVALS_TIMEOUT_V1,
     ];
+    /// Everything sub-zero provides (in its `Hello`).
+    pub const SUBZERO: &[&str] = &[SCHEDULE_ONCE_V1];
     /// What the GUI uses (it hides a feature when the daemon lacks the capability).
     pub const UI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, CAPABILITIES_V1, USAGE_V1];
     /// What the CLI uses.
@@ -107,6 +121,10 @@ pub mod caps {
             USAGE_V1 => "usage limits, spend and caps",
             CHILDREN_ASK_V1 => "asking helper agents again, with files",
             MEDIA_CUTOUT => "background removal",
+            WATCH_V1 => "goals, nudges and watches",
+            POLICY_EDIT_V1 => "editing blocked commands and pre-approvals",
+            APPROVALS_TIMEOUT_V1 => "approval timeouts",
+            SCHEDULE_ONCE_V1 => "one-time schedules",
             _ => return None,
         })
     }
@@ -157,6 +175,7 @@ pub fn current(component: &str) -> BuildInfo {
         "mlcd" => (caps::DAEMON, &[]),
         "malachite-ui" | "malachite" => (&[], caps::UI_WANTS),
         "mlc" => (&[], caps::CLI_WANTS),
+        "subzero" => (caps::SUBZERO, &[]),
         _ => (&[], &[]),
     };
     BuildInfo {

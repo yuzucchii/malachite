@@ -193,6 +193,9 @@ fn loose_permission_requests_get_a_card(cx: &mut TestAppContext) {
         signature: "WebFetch".into(),
         resolution: PermissionResolution::Pending,
         created_ms: 1,
+        deadline_ms: None,
+        decided_by_timeout: false,
+        recommended: None,
     };
     src.emit(Event::PermissionRequested(request.clone()));
     vcx.run_until_parked();

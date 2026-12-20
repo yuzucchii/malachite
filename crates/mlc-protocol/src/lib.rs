@@ -33,6 +33,8 @@
 //! * Workflows: [`workflow`] (phases of focused tasks, one agent each, validated for clarity).
 //! * Capabilities per model (docs/specs/capabilities.md): [`capability`] (what a model reads, makes and does, where
 //!   each fact came from, what Malachite provides, and how each capability resolves for an agent).
+//! * Autonomy (docs/specs/autonomy.md): [`when`] (plain-English times, re-exporting `mlc-when`), [`watch`] (goals,
+//!   nudges, watches and the coordinator's subscriptions) and [`locks`] (blocked commands and what to do instead).
 //! * Usage (docs/specs/usage.md): [`usage`] (limit windows, tokens and dollars per provider account, spend per agent,
 //!   holds until a limit resets, dollar caps).
 //!
@@ -47,6 +49,7 @@ pub mod decision;
 pub mod files;
 pub mod ids;
 pub mod keys;
+pub mod locks;
 pub mod lifecycle;
 pub mod manage;
 pub mod media;
@@ -66,7 +69,9 @@ pub mod subzero;
 pub mod tuning;
 pub mod update;
 pub mod usage;
+pub mod watch;
 pub mod web;
+pub mod when;
 pub mod wire;
 pub mod workflow;
 

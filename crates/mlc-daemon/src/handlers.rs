@@ -42,6 +42,20 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         | Request::ListDecisions { .. }
         | Request::AnswerDecision { .. }) => return crate::skills::handle(core, req).await,
         Request::MediaTools => Response::MediaTools(crate::media::media_tools().await),
+        // ── autonomy (docs/specs/autonomy.md): watches, goals and nudges; blocked commands; approval timeouts ──
+        req @ (Request::WatchAdd { .. }
+        | Request::WatchList { .. }
+        | Request::WatchRemove { .. }
+        | Request::WatchPause { .. }
+        | Request::WatchResume { .. }
+        | Request::GoalSet { .. }
+        | Request::GoalClear { .. }
+        | Request::NudgeSet { .. }
+        | Request::NudgeOff { .. }) => return crate::watch::handle(core, req).await,
+        req @ (Request::GetPolicy | Request::SetBlocks { .. } | Request::ListApprovals | Request::AddApproval { .. } | Request::RevokeApproval { .. }) => {
+            return crate::policy_edit::handle(core, req).await;
+        }
+        req @ Request::WaitForMe { .. } => return crate::approvals::handle(core, req).await,
         // ── usage (docs/specs/usage.md §5) ──
         req @ (Request::UsageStatus { .. }
         | Request::RefreshUsage { .. }

@@ -623,6 +623,9 @@ mod family_tests {
             signature: "s".into(),
             resolution: PermissionResolution::Pending,
             created_ms: 1,
+            deadline_ms: None,
+            decided_by_timeout: false,
+            recommended: None,
         };
         fam.f.state.set_permissions(None, vec![perm]);
         let pending = requests(&fam.f.state);

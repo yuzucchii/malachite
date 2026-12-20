@@ -192,6 +192,9 @@ fn demo(inner: &Arc<MockInner>, db: &mut Db) -> Demo {
         signature: "cargo test --test-threads".into(),
         resolution: PermissionResolution::Pending,
         created_ms: now_ms().saturating_sub(28 * MIN),
+        deadline_ms: None,
+        decided_by_timeout: false,
+        recommended: None,
     };
     push(
         db,

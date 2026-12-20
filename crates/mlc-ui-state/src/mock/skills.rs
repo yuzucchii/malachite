@@ -298,6 +298,9 @@ impl MockInner {
             kind,
             state: DecisionState::Pending,
             delivered: false,
+            deadline_ms: None,
+            decided_by_timeout: false,
+            recommended: None,
         };
         db.skills.decisions.push(d.clone());
         self.emit_decision(&d);

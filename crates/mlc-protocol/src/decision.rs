@@ -161,7 +161,8 @@ pub struct Question {
     /// For `choice` and `multi`: 2 to 12 short strings (the value is the string).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The recommended answer (autonomy.md §5.2 calls it `recommended`; both names are read). A timeout takes it.
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "recommended")]
     pub default: Option<AnswerValue>,
     /// `number` bounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -427,6 +428,122 @@ pub struct Decision {
     /// The outcome was delivered to the agent as an input (the daemon sets it; an offline agent gets it on `agent on`).
     #[serde(default)]
     pub delivered: bool,
+    /// When the harness takes [`Decision::recommended`] if the owner has not answered (autonomy.md §5; `None`: never).
+    /// Never set for a skill grant.
+    #[serde(default)]
+    pub deadline_ms: Option<Millis>,
+    /// The option the card highlights and a timeout takes (`None` for a skill grant).
+    #[serde(default)]
+    pub recommended: Option<Recommended>,
+    /// The state was set by the timeout, not by the owner.
+    #[serde(default)]
+    pub decided_by_timeout: bool,
+}
+
+// ─────────────────────────── approval timeouts (docs/specs/autonomy.md §5) ───────────────────────────
+
+/// The option a card recommends, and the one a timeout takes (§5.2).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "type")]
+pub enum Recommended {
+    /// A command asked in Workspace-write.
+    AllowOnce,
+    /// Strict commands, `schedule_add`, writes outside the workspace, network, unknown tools. `instead`: the "Instead"
+    /// line when there is one.
+    Deny {
+        #[serde(default)]
+        instead: Option<String>,
+    },
+    /// A plan: approve as written.
+    Approve,
+    /// A plan whose agent set `if_no_answer: "reject"`.
+    Reject,
+    /// A form: each question's recommended answer, or the first option, or "No answer: decide yourself …".
+    Answers { answers: Vec<FormAnswer> },
+}
+
+impl Recommended {
+    /// The button's words: "Allow once", "Deny", "Approve as written", "Reject", "Recommended answers".
+    pub fn label(&self) -> &'static str {
+        match self {
+            Recommended::AllowOnce => "Allow once",
+            Recommended::Deny { .. } => "Deny",
+            Recommended::Approve => "Approve as written",
+            Recommended::Reject => "Reject",
+            Recommended::Answers { .. } => "Recommended answers",
+        }
+    }
+}
+
+/// The text of a free-text question with no recommended answer when it times out.
+pub const NO_ANSWER_TEXT: &str = "No answer: decide yourself and say what you assumed.";
+
+/// A plan's `if_no_answer` (the `submit_plan` input; the daemon turns it into [`Decision::recommended`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IfNoAnswer {
+    #[default]
+    Approve,
+    Reject,
+}
+
+/// Which prompt a request is about (`Request::WaitForMe`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "type", content = "id")]
+pub enum PromptRef {
+    Permission(crate::ids::PermissionId),
+    Decision(DecisionId),
+}
+
+/// Pre-approval of an agent's plans (setting `agent.<id>.plans`, §5.6).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanApproval {
+    /// Make a card and wait (the default).
+    #[default]
+    Ask,
+    /// Approve the next plan, then go back to Ask.
+    Next,
+    /// Approve every plan (each is still posted as a card marked "pre-approved").
+    Always,
+}
+
+impl std::str::FromStr for PlanApproval {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s.trim().to_lowercase().as_str() {
+            "ask" => Ok(PlanApproval::Ask),
+            "next" => Ok(PlanApproval::Next),
+            "always" => Ok(PlanApproval::Always),
+            other => Err(format!("`{other}` is not ask, next or always")),
+        }
+    }
+}
+
+/// Words for the approval texts.
+pub mod timeout_text {
+    /// "The owner didn't answer within 30 minutes, so the harness chose: **Allow once**."
+    pub fn decided(waited: &str, label: &str) -> String { format!("The owner didn't answer within {waited}, so the harness chose: **{label}**.") }
+    /// What a tool call still waiting after `approvals.detach_after` returns (§5.4).
+    pub fn held(what: &str, card: &str) -> String {
+        format!("HELD: waiting for the owner to approve `{what}` (card {card}). Don't ask again; you'll get a message when it is answered. Keep working on other parts.")
+    }
+    /// Delivered when the owner allows a held call later.
+    pub fn allowed_later(what: &str) -> String { format!("The owner allowed `{what}`; run it now.") }
+    /// The card chip with a deadline: "If you don't answer by 4:12 pm (27 min): **Allow once**".
+    pub fn chip(by: &str, left: &str, label: &str) -> String { format!("If you don't answer by {by} ({left}): **{label}**") }
+    /// The card chip without a deadline.
+    pub fn recommended(label: &str) -> String { format!("Recommended: {label}") }
+    /// The time left on a chip: "27 min" (once a minute), "59 s" in the last minute, "now" at 0.
+    pub fn left(ms: u64) -> String {
+        if ms == 0 {
+            "now".into()
+        } else if ms < 60_000 {
+            format!("{} s", ms.div_ceil(1000))
+        } else {
+            format!("{} min", ms.div_ceil(60_000))
+        }
+    }
 }
 
 impl Decision {
@@ -571,6 +688,38 @@ mod tests {
     }
 
     #[test]
+    fn timeout_fields_default_and_question_recommended_alias() {
+        let d = Decision {
+            id: DecisionId::new(),
+            agent: AgentId::new(),
+            category: CategoryId::new(),
+            room: Room::channel(crate::ChannelId::new()),
+            created_ms: 1,
+            resolved_ms: None,
+            kind: DecisionKind::Plan { plan: PlanInput { goal: "g".into(), steps: vec![PlanStep { what: "w".into(), ..Default::default() }], ..Default::default() } },
+            state: DecisionState::Pending,
+            delivered: false,
+            deadline_ms: Some(5),
+            recommended: Some(Recommended::Approve),
+            decided_by_timeout: true,
+        };
+        let mut v = serde_json::to_value(&d).unwrap();
+        for k in ["deadline_ms", "recommended", "decided_by_timeout"] {
+            v.as_object_mut().unwrap().remove(k);
+        }
+        let old: Decision = serde_json::from_value(v).unwrap();
+        assert_eq!((old.deadline_ms, old.recommended, old.decided_by_timeout), (None, None, false));
+        let q: Question = serde_json::from_str(r#"{"id":"a","type":"text","label":"L","recommended":"x"}"#).unwrap();
+        assert_eq!(q.default, Some(AnswerValue::Text("x".into())));
+        assert_eq!(timeout_text::decided("30 minutes", Recommended::AllowOnce.label()), "The owner didn't answer within 30 minutes, so the harness chose: **Allow once**.");
+        assert_eq!(timeout_text::left(27 * 60_000), "27 min");
+        assert_eq!(timeout_text::left(59_000), "59 s");
+        assert_eq!(timeout_text::left(0), "now");
+        assert_eq!("Next".parse::<PlanApproval>(), Ok(PlanApproval::Next));
+        assert_eq!(serde_json::to_string(&PromptRef::Decision(d.id)).unwrap(), format!(r#"{{"type":"decision","id":"{}"}}"#, d.id));
+    }
+
+    #[test]
     fn answer_value_wire_shape() {
         assert_eq!(serde_json::to_string(&AnswerValue::Bool(true)).unwrap(), "true");
         assert_eq!(serde_json::from_str::<AnswerValue>("[\"a\"]").unwrap(), AnswerValue::Many(vec!["a".into()]));
@@ -591,6 +740,9 @@ mod tests {
             kind: DecisionKind::Plan { plan },
             state: DecisionState::Pending,
             delivered: false,
+            deadline_ms: None,
+            recommended: Some(Recommended::Approve),
+            decided_by_timeout: false,
         };
         assert_eq!(outcome_text(&d), "");
         d.state = DecisionState::Rejected { reason: Some("too broad".into()) };

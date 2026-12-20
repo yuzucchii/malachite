@@ -130,7 +130,7 @@ fn atlas(rec: &Recorder) -> AgentInfo {
 }
 
 fn decision(agent: &AgentInfo, kind: DecisionKind, ms: u64) -> Decision {
-    Decision { id: DecisionId::new(), agent: agent.id, category: agent.category, room: agent.room, created_ms: ms, resolved_ms: None, kind, state: DecisionState::Pending, delivered: false }
+    Decision { id: DecisionId::new(), agent: agent.id, category: agent.category, room: agent.room, created_ms: ms, resolved_ms: None, kind, state: DecisionState::Pending, delivered: false, deadline_ms: None, decided_by_timeout: false, recommended: None }
 }
 
 fn plan() -> PlanInput {
@@ -550,6 +550,9 @@ fn waiting_state_and_permission_dedupe(cx: &mut TestAppContext) {
         signature: "cargo build".into(),
         resolution: PermissionResolution::Pending,
         created_ms: ms,
+        deadline_ms: None,
+        decided_by_timeout: false,
+        recommended: None,
     };
     for ms in [20, 21, 22] {
         rec.mock.emit(Event::PermissionRequested(ask(ms)));

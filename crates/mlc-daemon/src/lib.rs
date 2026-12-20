@@ -67,6 +67,9 @@ mod tuning; // providers §5, §7: effort, presets, per-agent tuning
 mod updates; // updates §8: the update service
 #[doc(hidden)] pub mod usage; // usage §3-§5: the book, spend, holds, caps (public for the tests' clock and hold hooks)
 mod workflow; // phases of focused tasks: workflows
+mod watch; // autonomy §2-§3, §8.1: watches, goals, nudges, the coordinator's subscriptions
+mod policy_edit; // autonomy §4.4: blocked commands and pre-approvals, edited from the UI and the CLI
+mod approvals; // autonomy §5: approval timeouts (the sweeper)
 
 pub use backends::{API_KEY_SETTING_PREFIX, CUSTOM_PROVIDERS_SETTING};
 pub use config::DaemonConfig;
@@ -80,7 +83,7 @@ use mlc_store::Store;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use tokio::sync::{broadcast, watch};
+use tokio::sync::broadcast;
 
 /// Version reported in `Response::Hello`.
 pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -170,10 +173,12 @@ impl Daemon {
         catalog::start(&core); // providers §4: the OpenRouter catalog refresh
         workflow::start(&core); // workflows: picks up what a restart left
         skills::start(&core); // skills: staging cleanup, held-card recovery, owed deliveries
+        watch::start(&core); // autonomy §2.3: the event loop and tick of watches, goals and nudges
+        approvals::start(&core); // autonomy §5.3: prompts past their deadline take the recommended option
         let gc_sched = gc::start(&core);
 
         // ── background tasks ──
-        let (done_tx, done_rx) = watch::channel(false);
+        let (done_tx, done_rx) = tokio::sync::watch::channel(false);
         let ck_core = core.clone();
         let checkpoint = tokio::spawn(async move {
             let mut tick = tokio::time::interval(ck_core.cfg.checkpoint_interval.max(std::time::Duration::from_millis(50)));
@@ -257,7 +262,7 @@ async fn teardown(core: &Arc<Core>) {
 #[derive(Clone)]
 pub struct DaemonHandle {
     core: Arc<Core>,
-    done: watch::Receiver<bool>,
+    done: tokio::sync::watch::Receiver<bool>,
 }
 
 impl DaemonHandle {

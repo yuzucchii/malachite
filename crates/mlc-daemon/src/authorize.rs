@@ -327,6 +327,9 @@ pub(crate) async fn authorize_tool(core: &Arc<Core>, agent: AgentId, name: &str,
                 signature,
                 resolution: PermissionResolution::Pending,
                 created_ms: now_ms(),
+                deadline_ms: None,
+                decided_by_timeout: false,
+                recommended: None,
             };
             let shown = req.signature.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect::<String>();
             match core.request_permission_ex(req).await {

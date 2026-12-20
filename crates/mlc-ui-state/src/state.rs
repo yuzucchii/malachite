@@ -1132,6 +1132,8 @@ impl StoreState {
             Event::UsageChanged(report) => {
                 self.apply_usage_report(report.clone());
             }
+            // Watches (docs/specs/autonomy.md §2.2): the store learns them in wave 3 (P7).
+            Event::WatchChanged(_) | Event::WatchRemoved { .. } | Event::WatchFired { .. } => {}
         }
         Followup::None
     }

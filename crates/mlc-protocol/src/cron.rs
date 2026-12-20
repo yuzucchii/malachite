@@ -268,6 +268,102 @@ impl CronExpr {
     pub fn missed(&self, last: &CivilTime, now: &CivilTime) -> bool { self.next_after(last).is_some_and(|n| n <= *now) }
 }
 
+// ─────────────────────── next fire time in a real time zone ───────────────────────
+//
+// Moved from sub-zero's `ScheduleClock::next_fire` (autonomy.md §1.1) so mlcd evaluates nudge timetables with the same
+// tested, daylight-saving-safe code. Sub-zero keeps a thin wrapper that passes its clock's offsets.
+
+/// Largest daylight-saving shift handled exactly (Vixie cron's bound too).
+const MAX_SHIFT_SECS: i64 = 3 * 3600;
+
+/// The instants (Unix seconds) at which local time reads a given minute.
+#[derive(Debug, PartialEq, Eq)]
+enum LocalMinute {
+    /// Once, or twice (in the hour repeated when clocks go back), earliest first.
+    At(Vec<i64>),
+    /// Never: skipped when clocks went forward. The moment of the change.
+    Skipped(i64),
+}
+
+/// When local time reads `l`, given the UTC offset (seconds) at a Unix second.
+fn local_minute(off: &dyn Fn(i64) -> i64, l: &CivilTime) -> LocalMinute {
+    let base = l.to_unix(0);
+    // The offsets a day either side cover any change near `l`.
+    let (before, after) = (off(base - 86_400), off(base + 86_400));
+    let mut at: Vec<i64> = [before, after].into_iter().map(|o| base - o).filter(|u| base - off(*u) == *u).collect();
+    at.sort_unstable();
+    at.dedup();
+    if !at.is_empty() {
+        return LocalMinute::At(at);
+    }
+    // Skipped: the change lies between the two readings; find it.
+    let (mut lo, mut hi) = (base - before.max(after), base - before.min(after));
+    let off_lo = off(lo);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if off(mid) == off_lo { lo = mid } else { hi = mid }
+    }
+    LocalMinute::Skipped(hi + (60 - hi.rem_euclid(60)) % 60)
+}
+
+/// The UTC offset (seconds) of `tz` at a Unix second.
+fn tz_offset(tz: &mlc_when::jiff::tz::TimeZone, secs: i64) -> i64 {
+    mlc_when::jiff::Timestamp::from_second(secs).map(|t| i64::from(tz.to_offset(t).seconds())).unwrap_or(0)
+}
+
+impl CronExpr {
+    /// First fire time (epoch ms) strictly after the minute of `after_ms`, in the Mac's local time zone
+    /// (`TimeZone::system()`, the zone `localtime_r` gives). See [`CronExpr::next_fire_with`] for daylight saving.
+    pub fn next_fire_local(&self, after_ms: crate::Millis) -> Option<crate::Millis> {
+        self.next_fire_in(&mlc_when::jiff::tz::TimeZone::system(), after_ms)
+    }
+
+    /// [`CronExpr::next_fire_local`] in a given zone.
+    pub fn next_fire_in(&self, tz: &mlc_when::jiff::tz::TimeZone, after_ms: crate::Millis) -> Option<crate::Millis> {
+        self.next_fire_with(after_ms, |ms| tz_offset(tz, (ms / 1000) as i64))
+    }
+
+    /// First fire time (epoch ms) strictly after the minute of `after_ms`, where `utc_offset_secs(at_ms)` is the UTC
+    /// offset of local time at an instant. Daylight saving is handled as Vixie cron does:
+    /// * Clocks go forward (a local hour is skipped): a fixed-time job ([`CronExpr::wildcard_time`] false) due in the
+    ///   skipped hour runs once at the change; a wildcard job (`*` minute or hour) skips those times.
+    /// * Clocks go back (a local hour repeats): a fixed-time job runs at the first occurrence only; a wildcard job runs
+    ///   at both.
+    pub fn next_fire_with(&self, after_ms: crate::Millis, utc_offset_secs: impl Fn(crate::Millis) -> i64) -> Option<crate::Millis> {
+        let off = |secs: i64| utc_offset_secs(secs.max(0) as u64 * 1000);
+        let after = (after_ms / 1000) as i64;
+        let after = after - after.rem_euclid(60);
+        let fixed = !self.wildcard_time();
+        let now_off = off(after);
+        // Clocks going back soon: local times before now's come round again.
+        let lookback = if off(after + MAX_SHIFT_SECS) < now_off { MAX_SHIFT_SECS } else { 0 };
+        let mut local = CivilTime::from_unix(after - lookback, now_off);
+        let mut best: Option<i64> = None;
+        for _ in 0..10_000 {
+            let Some(l) = self.next_after(&local) else { break };
+            local = l;
+            if let Some(b) = best {
+                // A later local minute can only be earlier in time if clocks
+                // went back shortly before `b`, and then by at most the shift.
+                let back_before_b = off(b - MAX_SHIFT_SECS) > off(b);
+                if !back_before_b || l.to_unix(0) - off(b) - MAX_SHIFT_SECS >= b {
+                    break;
+                }
+            }
+            let candidates = match local_minute(&off, &l) {
+                LocalMinute::At(at) if fixed => at.into_iter().take(1).collect(),
+                LocalMinute::At(at) => at,
+                LocalMinute::Skipped(change) if fixed => vec![change],
+                LocalMinute::Skipped(_) => Vec::new(),
+            };
+            if let Some(u) = candidates.into_iter().find(|u| *u > after) {
+                best = Some(best.map_or(u, |b| b.min(u)));
+            }
+        }
+        best.map(|u| u.max(0) as u64 * 1000)
+    }
+}
+
 /// A local wall-clock minute. Ordered chronologically.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct CivilTime {
@@ -483,6 +579,71 @@ mod tests {
         assert!(hourly.missed(&t(2026, 12, 17, 8, 0), &t(2026, 12, 17, 12, 30)));
         assert!(!hourly.missed(&t(2026, 12, 17, 8, 0), &t(2026, 12, 17, 8, 59)));
         assert!(hourly.missed(&t(2026, 12, 17, 8, 0), &t(2026, 12, 17, 9, 0)));
+    }
+
+    const EST: i64 = -5 * 3600;
+    const EDT: i64 = -4 * 3600;
+
+    fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> crate::Millis { CivilTime::new(y, mo, d, h, mi).to_unix(0) as u64 * 1000 }
+
+    /// The DST rules (moved from sub-zero's schedule tests), checked against any `next` in New York's zone.
+    fn check_new_york(next_fire: &dyn Fn(&CronExpr, crate::Millis) -> Option<crate::Millis>) {
+        let next = |cron: &str, at: crate::Millis| next_fire(&e(cron), at).unwrap();
+        // Spring forward, 2027-03-14 07:00Z: 02:00 EST → 03:00 EDT.
+        // Never at or before the time it is asked from.
+        for cron in ["0 * * * *", "0 2 * * *", "30 2 * * *", "*/5 * * * *", "* * * * *", "45 1 * * *", "59 2 * * *"] {
+            for m in 0..60 {
+                let now = utc(2027, 3, 14, 6, m) + 30_000;
+                assert!(next(cron, now) > now, "{cron} from 06:{m:02}:30Z");
+            }
+        }
+        // Fixed times in the skipped hour run once, at the change.
+        assert_eq!(next("30 2 * * *", utc(2027, 3, 13, 12, 0)), utc(2027, 3, 14, 7, 0));
+        assert_eq!(next("30 2 * * *", utc(2027, 3, 14, 6, 59)), utc(2027, 3, 14, 7, 0));
+        assert_eq!(next("30 2 * * *", utc(2027, 3, 14, 7, 0)), utc(2027, 3, 15, 6, 30));
+        // Wildcard times follow the clock: 01:00 EST, then 03:00 EDT.
+        assert_eq!(next("0 * * * *", utc(2027, 3, 14, 5, 30)), utc(2027, 3, 14, 6, 0));
+        assert_eq!(next("0 * * * *", utc(2027, 3, 14, 6, 0)), utc(2027, 3, 14, 7, 0));
+        assert_eq!(next("0 * * * *", utc(2027, 3, 14, 7, 0)), utc(2027, 3, 14, 8, 0));
+        assert_eq!(next("*/5 * * * *", utc(2027, 3, 14, 6, 55)), utc(2027, 3, 14, 7, 0));
+        assert_eq!(next("*/5 * * * *", utc(2027, 3, 14, 7, 0)), utc(2027, 3, 14, 7, 5));
+        assert_eq!(next("* 2 * * *", utc(2027, 3, 14, 6, 59)), utc(2027, 3, 15, 6, 0));
+        // Fall back, 2026-11-01 06:00Z: 02:00 EDT → 01:00 EST. A fixed time in the repeated hour runs once.
+        assert_eq!(next("30 1 * * *", utc(2026, 10, 31, 12, 0)), utc(2026, 11, 1, 5, 30));
+        assert_eq!(next("30 1 * * *", utc(2026, 11, 1, 5, 30)), utc(2026, 11, 2, 6, 30));
+        assert_eq!(next("30 1 * * *", utc(2026, 11, 1, 6, 0)), utc(2026, 11, 2, 6, 30), "not again at 01:30 EST");
+        assert_eq!(next("30 1 * * *", utc(2026, 11, 1, 6, 15)), utc(2026, 11, 2, 6, 30));
+        // Wildcard times run in both.
+        assert_eq!(next("*/30 * * * *", utc(2026, 11, 1, 5, 0)), utc(2026, 11, 1, 5, 30));
+        assert_eq!(next("*/30 * * * *", utc(2026, 11, 1, 5, 30)), utc(2026, 11, 1, 6, 0));
+        assert_eq!(next("*/30 * * * *", utc(2026, 11, 1, 6, 0)), utc(2026, 11, 1, 6, 30));
+        assert_eq!(next("*/30 * * * *", utc(2026, 11, 1, 6, 30)), utc(2026, 11, 1, 7, 0));
+        assert_eq!(next("0 * * * *", utc(2026, 11, 1, 5, 0)), utc(2026, 11, 1, 6, 0));
+        assert_eq!(next("* * * * *", utc(2026, 11, 1, 5, 59)), utc(2026, 11, 1, 6, 0));
+        // Ordinary days are untouched.
+        assert_eq!(next("0 9 * * *", utc(2026, 12, 17, 10, 0)), utc(2026, 12, 17, 14, 0));
+        assert_eq!(next("0 9 * * *", utc(2026, 7, 1, 10, 0)), utc(2026, 7, 1, 13, 0));
+    }
+
+    #[test]
+    fn next_fire_handles_daylight_saving_with_given_offsets() {
+        // The table of sub-zero's ManualClock: offsets that change at the 2026/2027 transitions.
+        let zone = [(0, EST), (utc(2026, 3, 8, 7, 0), EDT), (utc(2026, 11, 1, 6, 0), EST), (utc(2027, 3, 14, 7, 0), EDT)];
+        let off = move |ms: crate::Millis| zone.iter().take_while(|(from, _)| *from <= ms).last().map_or(0, |(_, o)| *o);
+        check_new_york(&|e, at| e.next_fire_with(at, off));
+    }
+
+    #[test]
+    fn next_fire_handles_daylight_saving_in_new_york() {
+        let tz = mlc_when::jiff::tz::TimeZone::get("America/New_York").unwrap();
+        check_new_york(&|e, at| e.next_fire_in(&tz, at));
+    }
+
+    #[test]
+    fn next_fire_local_is_in_the_future() {
+        let now = crate::now_ms();
+        let n = e("*/5 * * * *").next_fire_local(now).unwrap();
+        assert!(n > now && n - now <= 5 * 60_000);
     }
 
     #[test]

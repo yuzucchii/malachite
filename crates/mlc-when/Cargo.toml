@@ -1,0 +1,12 @@
+[package]
+name = "mlc-when"
+description = "Plain-English times for Malachite: 'every weekday at 9:30', 'in 2 hours', 'tomorrow at 3pm' (docs/specs/autonomy.md §1)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+hron.workspace = true
+interim.workspace = true
+jiff.workspace = true

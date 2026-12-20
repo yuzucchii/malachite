@@ -674,7 +674,7 @@ mod tests {
         use crate::schedule::*;
         assert_eq!(ProcOwner::parse_tag(&schedule_owner(ScheduleId(3)).tag()), Some(schedule_owner(ScheduleId(3))));
         let add = SzRequest::ScheduleAdd {
-            schedule: NewSchedule { cron: "*/5 * * * *".into(), command: "date".into(), target: ScheduleTarget::None, label: "d".into() },
+            schedule: NewSchedule { cron: "*/5 * * * *".into(), command: "date".into(), target: ScheduleTarget::None, label: "d".into(), ..Default::default() },
         };
         for request in [add, SzRequest::ScheduleList, SzRequest::SchedulePause { id: ScheduleId(1) }, SzRequest::ScheduleUndelivered] {
             let f = SzClientFrame { id: 2, request };

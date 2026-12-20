@@ -45,7 +45,7 @@ impl Sz {
     }
 
     async fn add(&self, cron: &str, command: &str, target: ScheduleTarget, label: &str) -> Result<Schedule, ClientError> {
-        self.client.schedule_add(NewSchedule { cron: cron.into(), command: command.into(), target, label: label.into() }).await
+        self.client.schedule_add(NewSchedule { cron: cron.into(), command: command.into(), target, label: label.into(), once_at_ms: None, when_text: None }).await
     }
 
     async fn list(&self) -> Vec<Schedule> { self.client.schedule_list().await.expect("list") }

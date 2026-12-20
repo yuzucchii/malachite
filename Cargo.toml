@@ -5,6 +5,7 @@ exclude = ["gpui"]
 members = [
     # ── shared contract ──────────────────────────────────────────────
     "crates/mlc-protocol",
+    "crates/mlc-when",
     "crates/mlc-llm",
     # ── headless core ────────────────────────────────────────────────
     "crates/mlc-store",
@@ -45,6 +46,7 @@ publish = false
 [workspace.dependencies]
 # internal
 mlc-protocol = { path = "crates/mlc-protocol" }
+mlc-when = { path = "crates/mlc-when" }
 mlc-llm = { path = "crates/mlc-llm" }
 mlc-store = { path = "crates/mlc-store" }
 mlc-auth = { path = "crates/mlc-auth" }
@@ -78,6 +80,11 @@ gpui_platform = { path = "gpui/crates/gpui_platform", features = ["runtime_shade
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"
 async-trait = "0.1"
+
+# plain-English times (docs/specs/autonomy.md §1): only mlc-when uses these three
+hron = "2.2.1"
+interim = { version = "0.2.3", features = ["jiff_0_2"] }
+jiff = "0.2"
 
 # serialization
 serde = { version = "1", features = ["derive", "rc"] }

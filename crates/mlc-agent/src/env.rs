@@ -467,6 +467,15 @@ pub trait AgentEnv: Send + Sync + 'static {
         Err(anyhow::anyhow!("coordination is not available here"))
     }
 
+    // ── goals (docs/specs/autonomy.md §3) ──
+
+    /// The agent's active goal, if it has one. `goal_done` is offered only then.
+    async fn active_goal(&self, _ctx: &AgentCtx) -> Option<String> { None }
+
+    /// `goal_done{evidence}`: mark the agent's goal Met, post "**Goal met.** {evidence}" and tell the owner. Answers the
+    /// text the tool returns. `finish_task` never ends a goal; only this, the owner, `until` or a pause does.
+    async fn goal_done(&self, _ctx: &AgentCtx, _evidence: &str) -> Result<String> { Err(anyhow::anyhow!("goals are not available here")) }
+
     // ── tuning, spawning, web, summaries (docs/specs/providers.md) ──
 
     /// What the daemon resolved for this agent's next turn: guardrail preset, speed, compaction policy, spawn
@@ -631,6 +640,25 @@ pub enum CoordinatorAction {
     ScheduleAdd { cron: String, command: String, target: Option<String>, label: String },
     ScheduleList,
     ScheduleRemove { id: u64 },
+    // ── goals, nudges and subscriptions (docs/specs/autonomy.md §3.3, §8.1). No owner approval: they only send
+    // messages, and the daemon rate-limits them (5-minute floor for coordinator-made watches). ──
+    /// `goal_set{agent, goal, until?}`: give an agent a goal (turns it on); `until` in English.
+    GoalSet { agent: String, goal: String, until: Option<String> },
+    /// `goal_clear{agent}`.
+    GoalClear { agent: String },
+    /// `nudge_set{agent, every, message?}`: a check-in on a timetable (`every` in English, at least 5 minutes apart).
+    NudgeSet { agent: String, every: String, message: Option<String> },
+    /// `nudge_off{agent}`.
+    NudgeOff { agent: String },
+    /// `watch_list{agent?}`: goals, nudges and the coordinator's own subscriptions, in English.
+    WatchList { agent: Option<String> },
+    /// `nudge_agent{agent, text}`: a one-off tailored nudge, posted in the agent's room as @chordinator.
+    NudgeAgent { agent: String, text: String },
+    /// `watch_add{agent, on, note?}`: subscribe the coordinator itself to an event of an agent of its project
+    /// (`WatchDo::TellCoordinator`).
+    WatchAdd { agent: String, on: mlc_protocol::watch::WatchOn, note: Option<String> },
+    /// `watch_rm{id}`.
+    WatchRemove { id: u64 },
 }
 
 /// Result of [`AgentEnv::finish_merge`].
@@ -660,6 +688,9 @@ pub(crate) fn new_permission_request(
         signature,
         resolution: PermissionResolution::Pending,
         created_ms: mlc_protocol::now_ms(),
+        deadline_ms: None,
+        recommended: None,
+        decided_by_timeout: false,
     }
 }
 

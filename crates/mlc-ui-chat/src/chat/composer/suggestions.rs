@@ -348,6 +348,9 @@ mod tests {
             signature: String::new(),
             resolution: PermissionResolution::Pending,
             created_ms: 1,
+            deadline_ms: None,
+            decided_by_timeout: false,
+            recommended: None,
         };
         m.parts.push(Part::Permission { request });
         assert!(next_steps(&m).is_empty());

@@ -282,6 +282,9 @@ pub(in crate::mock) fn seed_lab(inner: &Arc<MockInner>, db: &mut Db, mal: Catego
             signature: "curl api.example.com".into(),
             resolution: PermissionResolution::Pending,
             created_ms: ago(12 - i as u64),
+            deadline_ms: None,
+            decided_by_timeout: false,
+            recommended: None,
         };
         db.permissions.push(r.clone());
         asks.push(r);

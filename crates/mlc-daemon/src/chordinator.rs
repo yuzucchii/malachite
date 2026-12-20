@@ -526,7 +526,7 @@ pub(crate) async fn coordinate(core: &Arc<Core>, ctx: &AgentCtx, action: Coordin
         CoordinatorAction::Assign { agent, task, memory } => core.assign(ctx, &agent, &task, memory).await.map_err(|e| e.message),
         CoordinatorAction::ScheduleAdd { cron, command, target, label } => {
             let target = core.schedule_target(cat, target.as_deref()).map_err(|e| e.message)?;
-            let schedule = NewSchedule { cron, command, target, label };
+            let schedule = NewSchedule { cron, command, target, label, once_at_ms: None, when_text: None };
             let expr = schedule.validate().map_err(|e| e.to_string())?;
             if let Some(gap) = shortest_gap_minutes(&expr).filter(|g| *g < AGENT_MIN_INTERVAL_MINUTES) {
                 return Err(format!(
@@ -567,6 +567,15 @@ pub(crate) async fn coordinate(core: &Arc<Core>, ctx: &AgentCtx, action: Coordin
             sz(core, SzRequest::ScheduleRemove { id: ScheduleId(id) }).await?;
             Ok(format!("Schedule #{id} removed."))
         }
+        // Goals, nudges and subscriptions (docs/specs/autonomy.md §3.3, §8.1): the watch service.
+        action @ (CoordinatorAction::GoalSet { .. }
+        | CoordinatorAction::GoalClear { .. }
+        | CoordinatorAction::NudgeSet { .. }
+        | CoordinatorAction::NudgeOff { .. }
+        | CoordinatorAction::WatchList { .. }
+        | CoordinatorAction::NudgeAgent { .. }
+        | CoordinatorAction::WatchAdd { .. }
+        | CoordinatorAction::WatchRemove { .. }) => crate::watch::coordinate(core, ctx, action).await,
     }
 }
 

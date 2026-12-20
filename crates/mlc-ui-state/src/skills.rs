@@ -648,6 +648,9 @@ mod tests {
             kind: DecisionKind::Plan { plan: PlanInput { goal: "g".into(), steps: vec![], ..Default::default() } },
             state,
             delivered: false,
+            deadline_ms: None,
+            decided_by_timeout: false,
+            recommended: None,
         }
     }
 

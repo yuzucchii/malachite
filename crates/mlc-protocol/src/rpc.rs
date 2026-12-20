@@ -509,6 +509,76 @@ pub enum Request {
         #[serde(default)]
         at_pct: Option<u8>,
     },
+
+    // ── watches, goals and nudges (docs/specs/autonomy.md §2.2, §3; capability `watch.v1`; additive) ──
+    /// Add a watch. `until`: when it ends, in English ("tomorrow at 6pm"). A Goal or Nudge replaces the agent's old
+    /// one. Answers `Watch`.
+    WatchAdd {
+        agent: AgentRef,
+        on: crate::watch::WatchOn,
+        action: crate::watch::WatchDo,
+        kind: crate::watch::WatchKind,
+        #[serde(default)]
+        goal: Option<String>,
+        #[serde(default)]
+        until: Option<String>,
+    },
+    /// Watches of a project or of one agent (both `None`: every watch). Answers `Watches`.
+    WatchList {
+        #[serde(default)]
+        category: Option<CategoryId>,
+        #[serde(default)]
+        agent: Option<AgentRef>,
+    },
+    /// Answers `Ok`.
+    WatchRemove { id: crate::watch::WatchId },
+    /// Answers `Watch`.
+    WatchPause { id: crate::watch::WatchId },
+    /// Answers `Watch` (a goal paused for no progress starts again with its stall count at 0).
+    WatchResume { id: crate::watch::WatchId },
+    /// `/goal @agent <text> [until <when>]`: store the goal, deliver it at once, turn the agent on. Answers `Watch`.
+    GoalSet {
+        agent: AgentRef,
+        text: String,
+        #[serde(default)]
+        until: Option<String>,
+    },
+    /// `/goal clear @agent`. Answers `Ok` (also when there was none).
+    GoalClear { agent: AgentRef },
+    /// `/nudge @agent <when> ["message"]`: `every` in English (`None`: every 10 minutes). Answers `Watch`.
+    NudgeSet {
+        agent: AgentRef,
+        #[serde(default)]
+        every: Option<String>,
+        #[serde(default)]
+        message: Option<String>,
+    },
+    /// `/nudge @agent off`. Answers `Ok`.
+    NudgeOff { agent: AgentRef },
+
+    // ── blocked commands and pre-approvals (autonomy.md §4.4; capability `policy.edit.v1`; additive) ──
+    /// Answers `Policy`.
+    GetPolicy,
+    /// Replace the owner's `[[block]]` tables and `[defaults] unblocked` (validated; written to `policy.toml` with
+    /// comments kept; takes effect at once). Answers `Policy`.
+    SetBlocks { blocks: Vec<crate::locks::Block>, unblocked: Vec<String> },
+    /// Answers `Approvals`.
+    ListApprovals,
+    /// Approve a command signature ahead of time. Answers `Approvals`.
+    AddApproval {
+        scope: PermissionScope,
+        #[serde(default)]
+        agent: Option<AgentRef>,
+        #[serde(default)]
+        category: Option<CategoryId>,
+        signature: String,
+    },
+    /// Answers `Approvals`.
+    RevokeApproval { approval: crate::locks::ApprovalEntry },
+
+    // ── approval timeouts (autonomy.md §5; capability `approvals.timeout.v1`; additive) ──
+    /// "Wait for me": remove the deadline of one prompt. Answers `Ok`.
+    WaitForMe { prompt: crate::decision::PromptRef },
 }
 
 fn default_true() -> bool {
@@ -624,6 +694,11 @@ pub enum Response {
     Capabilities(ResolvedCapabilities),
     /// Answer to `UsageStatus` and `RefreshUsage` (docs/specs/usage.md §3).
     Usage(UsageStatus),
+    // ── autonomy (docs/specs/autonomy.md; additive) ──
+    Watch(crate::watch::Watch),
+    Watches(Vec<crate::watch::Watch>),
+    Policy(crate::locks::PolicyView),
+    Approvals(Vec<crate::locks::ApprovalEntry>),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -697,6 +772,14 @@ pub enum Event {
     /// A provider account's meter changed. Global (no category). Sent only to clients whose `Hello` lists `usage.v1`:
     /// an older client would drop the connection on a variant it does not know.
     UsageChanged(UsageReport),
+
+    // ── watches (docs/specs/autonomy.md §2.2; additive) ──
+    // Sent only to clients whose `Hello` lists `watch.v1`.
+    /// A watch was added or changed (the whole watch).
+    WatchChanged(crate::watch::Watch),
+    WatchRemoved { id: crate::watch::WatchId, category: CategoryId },
+    /// A watch fired: `what` says what it did, in English ("nudged @kitsune: Step done…").
+    WatchFired { id: crate::watch::WatchId, agent: AgentId, category: CategoryId, what: String },
 }
 
 impl Event {
@@ -727,6 +810,8 @@ impl Event {
             Event::DecisionChanged(d) => d.category,
             Event::AuthChanged(_) | Event::ProviderChanged(_) | Event::CatalogChanged(_) | Event::Subzero(_) | Event::Lagged { .. } | Event::UpdateChanged(_) => return None,
             Event::UsageChanged(_) => return None,
+            Event::WatchChanged(w) => w.category,
+            Event::WatchRemoved { category, .. } | Event::WatchFired { category, .. } => *category,
         })
     }
 }

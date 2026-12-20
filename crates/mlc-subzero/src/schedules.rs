@@ -312,6 +312,8 @@ fn parse_store(text: &str, next_id: u64) -> Result<Parsed, String> {
             last_run_ms: r.last_run_ms,
             last_status: r.last_status,
             next_run_ms: if r.enabled { r.next_run_ms } else { None },
+            once_at_ms: None,
+            when_text: None,
         };
         match r.id {
             Some(id) => {
@@ -630,7 +632,7 @@ impl Scheduler {
         // Duplicates written by hand are allowed (the file stays valid), but said.
         let all: Vec<&Schedule> = fresh.values().map(|e| &e.s).collect();
         for (i, a) in all.iter().enumerate() {
-            for d in all[i + 1..].iter().filter(|d| d.same_job(&NewSchedule { cron: a.cron.clone(), command: a.command.clone(), target: a.target.clone(), label: String::new() })) {
+            for d in all[i + 1..].iter().filter(|d| d.same_job(&NewSchedule { cron: a.cron.clone(), command: a.command.clone(), target: a.target.clone(), label: String::new(), once_at_ms: None, when_text: None })) {
                 tracing::warn!("{SCHEDULES_FILE}: schedules {} and {} run the same command at the same times for the same target", a.id, d.id);
             }
         }
@@ -733,6 +735,8 @@ impl Scheduler {
                     last_run_ms: None,
                     last_status: None,
                     next_run_ms: self.clock.next_fire(&expr, now),
+                    once_at_ms: new.once_at_ms,
+                    when_text: new.when_text,
                 };
                 b.schedules.insert(id, Entry { s: s.clone(), expr });
                 self.save(&mut b);

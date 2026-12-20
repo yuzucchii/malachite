@@ -65,15 +65,59 @@ pub enum ScheduleTarget {
 }
 
 /// What `SzRequest::ScheduleAdd` takes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewSchedule {
-    /// 5-field cron expression ([`CronExpr`]).
+    /// 5-field cron expression ([`CronExpr`]): the source of truth for repeating timetables. A one-time schedule holds
+    /// the matching yearly cron (`M H D Mo *`) so an older sub-zero can still parse the file. Never shown to a person:
+    /// see [`describe_when`].
     pub cron: String,
     /// Bash command line (`/bin/bash -c`).
     pub command: String,
     #[serde(default)]
     pub target: ScheduleTarget,
     pub label: String,
+    /// What the person typed ("every weekday at 9:30"), kept for reference only; the shown text is always derived
+    /// from `cron` / `once_at_ms`, so it can't drift (autonomy.md §1.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when_text: Option<String>,
+    /// A one-time schedule: runs once at this instant, then sub-zero removes it (caps
+    /// [`crate::build::caps::SCHEDULE_ONCE_V1`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub once_at_ms: Option<Millis>,
+}
+
+/// Said when a one-time schedule is asked of a sub-zero without [`crate::build::caps::SCHEDULE_ONCE_V1`].
+pub const ONCE_NEEDS_UPDATE: &str = "Update Malachite to use one-time schedules.";
+/// The last line of a one-time schedule's run post.
+pub const ONCE_REMOVED_NOTE: &str = "This was a one-time schedule; it is now removed.";
+
+/// The words for a schedule's timetable: "every weekday at 9:30 am", or "once, tomorrow at 3:00 pm". Never the cron.
+pub fn describe_when(cron: &str, once_at_ms: Option<Millis>, now_ms: Millis) -> String {
+    match once_at_ms {
+        Some(at) => format!("once, {}", crate::when::describe_at(at as i64, &crate::when::local(now_ms))),
+        None => crate::when::describe_cron_local(cron, now_ms),
+    }
+}
+
+/// Is this a valid timetable for a schedule? A gap that doesn't divide an hour or a day is refused (§1.4).
+fn schedule_when(text: &str, now_ms: Millis) -> Result<(String, Option<Millis>), CronError> {
+    let now = crate::when::local(now_ms);
+    let w = crate::when::parse_at(text, &now).map_err(|e| CronError(e.0))?;
+    let cron = w.to_cron(&now).map_err(|e| CronError(e.0))?;
+    let once = w.once_at_ms().map(|ms| ms.max(0) as Millis);
+    Ok((cron, once))
+}
+
+impl NewSchedule {
+    /// A schedule from English (or cron) as a person typed it: `cron`, `when_text` and `once_at_ms` are filled
+    /// (autonomy.md §1.6). Errors are sentences.
+    pub fn from_when(when: &str, command: impl Into<String>, target: ScheduleTarget, label: impl Into<String>, now_ms: Millis) -> Result<NewSchedule, CronError> {
+        let (cron, once_at_ms) = schedule_when(when, now_ms)?;
+        Ok(NewSchedule { cron, command: command.into(), target, label: label.into(), when_text: Some(when.trim().to_string()), once_at_ms })
+    }
+
+    /// The words for this schedule's timetable ([`describe_when`]).
+    pub fn describe(&self, now_ms: Millis) -> String { describe_when(&self.cron, self.once_at_ms, now_ms) }
 }
 
 impl NewSchedule {
@@ -142,10 +186,24 @@ pub struct Schedule {
     /// When it fires next (computed by sub-zero; `None` while paused).
     #[serde(default)]
     pub next_run_ms: Option<Millis>,
+    /// What the person typed (reference only; see [`NewSchedule::when_text`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when_text: Option<String>,
+    /// A one-time schedule's instant (see [`NewSchedule::once_at_ms`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub once_at_ms: Option<Millis>,
 }
 
 impl Schedule {
     pub fn same_job(&self, other: &NewSchedule) -> bool { other.same_job(&self.cron, &self.command, &self.target) }
+
+    /// The words for this schedule's timetable ([`describe_when`]).
+    pub fn describe(&self, now_ms: Millis) -> String { describe_when(&self.cron, self.once_at_ms, now_ms) }
+
+    /// "next: tomorrow at 9:30 am (in 7h 40m) · last: 12 min ago, ok" (§1.5).
+    pub fn next_line(&self, now_ms: Millis) -> String {
+        crate::when::next_line(self.next_run_ms, self.last_run_ms, self.last_status.as_ref().map(|s| s.ok), &crate::when::local(now_ms))
+    }
 }
 
 /// One fired run, published as `SzEvent::ScheduleFired`.
@@ -264,7 +322,7 @@ mod tests {
 
     #[test]
     fn validates_and_detects_duplicates() {
-        let n = NewSchedule { cron: "*/5 * * * *".into(), command: "echo hi".into(), target: ScheduleTarget::None, label: "hi".into() };
+        let n = NewSchedule { cron: "*/5 * * * *".into(), command: "echo hi".into(), target: ScheduleTarget::None, label: "hi".into(), ..Default::default() };
         assert!(n.validate().is_ok());
         assert!(NewSchedule { cron: "* * *".into(), ..n.clone() }.validate().unwrap_err().0.contains("5 fields"));
         assert_eq!(NewSchedule { command: "  ".into(), ..n.clone() }.validate().unwrap_err().0, "the command is empty");
@@ -278,6 +336,24 @@ mod tests {
         assert!(weekdays.same_job("0 9 * * mon-fri", "echo hi", &ScheduleTarget::None));
         let every = NewSchedule { cron: "*/1 * * * *".into(), ..n.clone() };
         assert!(every.same_job("* * * * *", "echo hi", &ScheduleTarget::None));
+    }
+
+    #[test]
+    fn english_schedules() {
+        let now = crate::now_ms();
+        let n = NewSchedule::from_when("every weekday at 9:30", "echo hi", ScheduleTarget::None, "hi", now).unwrap();
+        assert_eq!((n.cron.as_str(), n.when_text.as_deref(), n.once_at_ms), ("30 9 * * 1-5", Some("every weekday at 9:30"), None));
+        assert!(n.validate().is_ok());
+        assert_eq!(n.describe(now), "every weekday at 9:30 am");
+        let once = NewSchedule::from_when("in 2 hours", "echo hi", ScheduleTarget::None, "hi", now).unwrap();
+        assert!(once.once_at_ms.is_some_and(|at| at >= now + 2 * 3_600_000 - 1000));
+        assert!(once.validate().is_ok(), "the yearly cron parses");
+        assert!(once.describe(now).starts_with("once, "));
+        let e = NewSchedule::from_when("every 90 minutes", "x", ScheduleTarget::None, "y", now).unwrap_err().0;
+        assert!(e.contains("every 1–30 min that divides an hour"), "{e}");
+        // Old JSON (no when_text / once_at_ms) still loads.
+        let old: NewSchedule = serde_json::from_str(r#"{"cron":"0 9 * * *","command":"x","label":"y"}"#).unwrap();
+        assert_eq!((old.when_text, old.once_at_ms), (None, None));
     }
 
     #[test]
@@ -337,6 +413,8 @@ mod tests {
             last_run_ms: Some(6),
             last_status: Some(RunStatus { exit_code: Some(0), signal: None, duration_ms: 3, ok: true, error: None }),
             next_run_ms: None,
+            when_text: Some("every weekday at 9".into()),
+            once_at_ms: None,
         };
         let j = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<Schedule>(&j).unwrap(), s);

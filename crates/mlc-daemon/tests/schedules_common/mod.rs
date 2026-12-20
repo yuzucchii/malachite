@@ -129,7 +129,7 @@ pub async fn channels(c: &Client, category: CategoryId) -> Vec<Channel> {
 }
 
 pub fn new_schedule(cron: &str, command: &str, target: ScheduleTarget, label: &str) -> NewSchedule {
-    NewSchedule { cron: cron.into(), command: command.into(), target, label: label.into() }
+    NewSchedule { cron: cron.into(), command: command.into(), target, label: label.into(), once_at_ms: None, when_text: None }
 }
 
 /// Next System message whose text contains `needle`.

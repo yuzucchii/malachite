@@ -476,7 +476,7 @@ async fn mock_schedules_add_list_pause_resume_remove() {
     let src = fast(3, false);
     let mut rx = src.events();
     let sz = |request: SzRequest| src.call(Request::Subzero { request });
-    let new = NewSchedule { cron: "0  9 * * 1-5".into(), command: "cargo test".into(), target: ScheduleTarget::None, label: "tests".into() };
+    let new = NewSchedule { cron: "0  9 * * 1-5".into(), command: "cargo test".into(), target: ScheduleTarget::None, label: "tests".into(), once_at_ms: None, when_text: None };
     let Ok(Response::Subzero(SzResponse::Schedule(s))) = sz(SzRequest::ScheduleAdd { schedule: new.clone() }).await else { panic!() };
     assert_eq!((s.id, s.cron.as_str(), s.enabled), (ScheduleId(1), "0 9 * * 1-5", true));
     assert!(s.next_run_ms.is_some_and(|n| n > now_ms()));

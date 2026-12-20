@@ -406,6 +406,16 @@ pub struct PermissionRequest {
     pub signature: String,
     pub resolution: PermissionResolution,
     pub created_ms: Millis,
+    /// When the harness takes [`PermissionRequest::recommended`] if the owner has not answered (autonomy.md §5;
+    /// `None`: it waits forever). Set from the `approvals.timeout*` settings, measured from when the setting changed.
+    #[serde(default)]
+    pub deadline_ms: Option<Millis>,
+    /// The option the card highlights and a timeout takes (filled even when no timeout is set).
+    #[serde(default)]
+    pub recommended: Option<crate::decision::Recommended>,
+    /// The resolution was taken by the timeout, not by the owner.
+    #[serde(default)]
+    pub decided_by_timeout: bool,
 }
 
 /// Result of evaluating a policy without user interaction.

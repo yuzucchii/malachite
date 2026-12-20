@@ -1156,6 +1156,9 @@ mod tests {
             signature: String::new(),
             resolution: PermissionResolution::Pending,
             created_ms: 1,
+            deadline_ms: None,
+            decided_by_timeout: false,
+            recommended: None,
         };
         w.state.apply(&Event::PermissionRequested(perm.clone()));
         assert!(q.plan(&w.state, 2).0.is_empty());

@@ -883,7 +883,7 @@ mod tests {
     }
 
     fn decision(kind: DecisionKind) -> Decision {
-        Decision { id: DecisionId::new(), agent: AgentId::new(), category: CategoryId::new(), room: Room::channel(ChannelId::new()), created_ms: 1, resolved_ms: None, kind, state: DecisionState::Pending, delivered: false }
+        Decision { id: DecisionId::new(), agent: AgentId::new(), category: CategoryId::new(), room: Room::channel(ChannelId::new()), created_ms: 1, resolved_ms: None, kind, state: DecisionState::Pending, delivered: false, deadline_ms: None, decided_by_timeout: false, recommended: None }
     }
 
     #[test]

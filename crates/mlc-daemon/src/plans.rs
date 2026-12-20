@@ -18,7 +18,7 @@ use std::sync::Arc;
 const MAX_REASON: usize = 300;
 
 fn new_decision(ctx: &AgentCtx, kind: DecisionKind) -> Decision {
-    Decision { id: DecisionId::new(), agent: ctx.agent, category: ctx.category, room: ctx.room, created_ms: now_ms(), resolved_ms: None, kind, state: DecisionState::Pending, delivered: false }
+    Decision { id: DecisionId::new(), agent: ctx.agent, category: ctx.category, room: ctx.room, created_ms: now_ms(), resolved_ms: None, kind, state: DecisionState::Pending, delivered: false, deadline_ms: None, decided_by_timeout: false, recommended: None }
 }
 
 fn card_part(d: &Decision) -> Part { Part::Decision { decision: d.id, class: d.kind.class(), title: d.title() } }

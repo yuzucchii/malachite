@@ -52,6 +52,9 @@ fn ordering_and_scope() {
         signature: "cargo publish".into(),
         resolution: PermissionResolution::Pending,
         created_ms: 9,
+        deadline_ms: None,
+        decided_by_timeout: false,
+        recommended: None,
     };
     f.state.set_permissions(None, vec![perm]);
     assert_eq!(names(agents_for_panel(&f.state, AgentScope::Project))[0], "Idle");

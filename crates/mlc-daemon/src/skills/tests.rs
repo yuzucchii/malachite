@@ -730,6 +730,9 @@ fn perm(f: &Fx, signature: &str) -> PermissionRequest {
         signature: signature.into(),
         resolution: PermissionResolution::Pending,
         created_ms: now_ms(),
+        deadline_ms: None,
+        decided_by_timeout: false,
+        recommended: None,
     }
 }
 

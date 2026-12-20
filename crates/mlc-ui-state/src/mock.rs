@@ -287,6 +287,22 @@ impl MockInner {
             | Request::CancelHold { .. }
             | Request::SetSpendCap { .. }
             | Request::SetPauseOnWarning { .. }) => return self.handle_usage(this, db, req),
+            // Autonomy (docs/specs/autonomy.md): the mock learns these in wave 3 (P7, P8).
+            Request::WatchAdd { .. }
+            | Request::WatchList { .. }
+            | Request::WatchRemove { .. }
+            | Request::WatchPause { .. }
+            | Request::WatchResume { .. }
+            | Request::GoalSet { .. }
+            | Request::GoalClear { .. }
+            | Request::NudgeSet { .. }
+            | Request::NudgeOff { .. }
+            | Request::GetPolicy
+            | Request::SetBlocks { .. }
+            | Request::ListApprovals
+            | Request::AddApproval { .. }
+            | Request::RevokeApproval { .. }
+            | Request::WaitForMe { .. } => return Err(rpc_err(ErrorCode::Unavailable, "not in the mock yet")),
             // Capabilities per model (docs/specs/capabilities.md §7; `mock/capabilities.rs`).
             req @ (Request::HarnessServices | Request::ResolveCapabilities { .. }) => self.handle_capabilities(db, req)?,
             // Skills, plan and question cards, media tools (`mock/skills.rs`).
@@ -1239,6 +1255,9 @@ fn turn_body(t: &Turn<'_>, info: &AgentInfo, turn_no: u32, every: u32, user_text
             signature: "cargo test --nocapture --workspace".into(),
             resolution: PermissionResolution::Pending,
             created_ms: now_ms(),
+            deadline_ms: None,
+            decided_by_timeout: false,
+            recommended: None,
         };
         {
             let mut db = inner.db.lock();

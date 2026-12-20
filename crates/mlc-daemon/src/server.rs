@@ -21,6 +21,8 @@ pub(crate) struct Subs {
     cats: HashSet<CategoryId>,
     /// The client's `Hello` lists `usage.v1`: it is sent `Event::UsageChanged` (an older client could not read it).
     usage: bool,
+    /// The client's `Hello` lists `watch.v1`: it is sent `Event::WatchChanged` / `WatchRemoved` / `WatchFired`.
+    watch: bool,
 }
 
 impl Subs {
@@ -48,6 +50,9 @@ impl Subs {
         if matches!(ev, Event::UsageChanged(_)) && !self.usage {
             return false;
         }
+        if matches!(ev, Event::WatchChanged(_) | Event::WatchRemoved { .. } | Event::WatchFired { .. }) && !self.watch {
+            return false;
+        }
         match ev.category() {
             None => self.any(),
             Some(c) => self.all || self.cats.contains(&c),
@@ -56,9 +61,10 @@ impl Subs {
 }
 
 /// The client announced `usage.v1` (clients list it among what they want; a peer daemon among what it provides).
-fn speaks_usage(build: Option<&BuildInfo>) -> bool {
-    build.is_some_and(|b| b.caps.iter().chain(&b.wants).any(|c| c == mlc_protocol::build::caps::USAGE_V1))
-}
+fn speaks_usage(build: Option<&BuildInfo>) -> bool { speaks(build, mlc_protocol::build::caps::USAGE_V1) }
+
+/// The client announced a capability (among what it wants, or a peer daemon among what it provides).
+fn speaks(build: Option<&BuildInfo>, cap: &str) -> bool { build.is_some_and(|b| b.caps.iter().chain(&b.wants).any(|c| c == cap)) }
 
 pub(crate) async fn accept_loop(core: Arc<Core>, listener: UnixListener) {
     // Usage holds: re-armed from the store, the ones whose reset passed while mlcd was down resume now.
@@ -149,6 +155,7 @@ async fn connection(core: Arc<Core>, stream: UnixStream) {
                 // Only logged (debug): a client is never refused for its build (docs/specs/updates.md §3.4).
                 crate::hello::note_client(client, build.as_ref());
                 subs.lock().usage = speaks_usage(build.as_ref());
+                subs.lock().watch = speaks(build.as_ref(), mlc_protocol::build::caps::WATCH_V1);
                 hello = true;
                 Some(Ok(Response::Hello {
                     protocol_version: PROTOCOL_VERSION,

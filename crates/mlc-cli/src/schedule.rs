@@ -66,7 +66,7 @@ pub async fn run(ctx: &Ctx, c: &Client, cmd: ScheduleCmd) -> Result<i32> {
         ScheduleCmd::Add { cron, command, to, label } => {
             let target = target(c, to.as_deref()).await?;
             let label = label.filter(|l| !l.trim().is_empty()).unwrap_or_else(|| command.trim().to_string());
-            let new = NewSchedule { cron, command, target, label };
+            let new = NewSchedule { cron, command, target, label, once_at_ms: None, when_text: None };
             // Check here too, so a typo is explained before anything is sent.
             new.validate().map_err(|e| anyhow!("invalid schedule: {e}"))?;
             c.schedule_add(new).await?
