@@ -210,6 +210,44 @@ async fn one_request_carries_at_most_eight_files_and_a_failed_one_goes_to_the_he
 }
 
 #[tokio::test]
+async fn a_file_the_request_has_no_bytes_left_for_goes_to_the_helper() {
+    let mut h = harness();
+    on_model(&mut h, "mock-vision");
+    *h.env.media.helper.lock() = Some(VISION.into());
+    // Three 5 MB images: two fit into one request's bytes, the third does not.
+    let big = |i: u32| {
+        let mut v = png(100 + i, 100);
+        v.resize(5 * 1024 * 1024, 0);
+        v
+    };
+    let shots: Vec<Attachment> = (0..3).map(|i| h.env.media.attach(&format!("big{i}.png"), "image/png", &big(i))).collect();
+    let chat = Arc::new(ScriptedChat::echo());
+    let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
+    deliver(&agent, &h.info, "three", shots);
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    let turn = requests(&chat)[0].turns.last().unwrap().clone();
+    assert_eq!(media_of(&turn).iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["big0.png", "big1.png"]);
+    let t = text_of(&turn);
+    let third = &t[t.find("[Attached: big2.png").expect("a note for the third")..];
+    assert!(third.contains("Described by Gemini 3.5 Flash (vision helper)") && third.contains("It was not shown because this request already carries"), "{third}");
+    assert!(third.contains("A red Save button"), "{third}");
+    assert_eq!(h.env.media.count("perceive:"), 1, "only the one without room");
+    assert_eq!(h.env.media.count("perceive:big2.png"), 1);
+
+    // Without a helper the note says how to look at it in a later turn.
+    *h.env.media.helper.lock() = None;
+    let shots: Vec<Attachment> = (3..6).map(|i| h.env.media.attach(&format!("big{i}.png"), "image/png", &big(i))).collect();
+    let handle = format!("attachment:{:?}", shots[2].id);
+    deliver(&agent, &h.info, "three more", shots);
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    let turn = requests(&chat)[1].turns.last().unwrap().clone();
+    assert_eq!(media_of(&turn).len(), 2);
+    let t = text_of(&turn);
+    assert!(t.contains(&format!("handle {handle}. It was not shown because this request already carries as many files as one request can; read_file {handle} to look at it.]")), "{t}");
+    agent.stop().await;
+}
+
+#[tokio::test]
 async fn helpers_look_at_the_same_time_and_stop_with_the_turn() {
     let mut h = harness();
     *h.env.media.helper.lock() = Some(VISION.into());

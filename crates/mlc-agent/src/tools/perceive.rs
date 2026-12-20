@@ -437,18 +437,34 @@ pub(crate) async fn attachments_for_turn(env: &dyn AgentEnv, ctx: &AgentCtx, att
         }
         one(env, ctx, a, kind, route, fits, external, text_cap)
     });
-    let done = futures::future::join_all(jobs).await;
+    let mut done = futures::future::join_all(jobs).await;
+    // The bytes are known once the copies are made (an image shrinks): the first that fit go inline.
     let mut bytes_left = room.1;
     let mut out = TurnFiles::default();
-    for (a, mut one) in atts.iter().zip(done) {
+    let mut no_room = Vec::new();
+    for (i, (a, one)) in atts.iter().zip(done.iter_mut()).enumerate() {
         if let Some(m) = one.media.take() {
             if m.data.len() <= bytes_left {
                 bytes_left -= m.data.len();
                 out.media.push((m, format!("read_file {}", handle_path(a))));
             } else {
-                one.note = std::mem::take(&mut one.instead);
+                no_room.push(i);
             }
         }
+    }
+    // A file the request has no bytes left for goes to a helper after all, all of them at the same time. Without one,
+    // the note says how to look at it in a later turn.
+    let helped = futures::future::join_all(no_room.iter().map(|&i| {
+        let a = &atts[i];
+        let kind = input_kind(&a.mime, &a.name);
+        one(env, ctx, a, kind, routes.for_kind(kind), false, external, text_cap)
+    }))
+    .await;
+    for (i, h) in no_room.into_iter().zip(helped) {
+        let full = &mut done[i];
+        *full = if h.chip.is_some() { h } else { One::note(std::mem::take(&mut full.instead)) };
+    }
+    for one in done {
         out.notes.push(one.note);
         out.chips.extend(one.chip);
     }
