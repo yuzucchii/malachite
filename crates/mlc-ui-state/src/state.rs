@@ -246,6 +246,8 @@ pub struct StoreState {
     pub workflows: crate::workflows::WorkflowsState,
     /// Skills shelves and plan / question / grant cards (see `skills.rs`).
     pub skills: crate::skills::SkillsState,
+    /// Usage meters, caps and the pause setting (see `usage.rs`); holds and spend ride on the agents' `meta`.
+    pub usage: crate::usage::UsageState,
     /// Requests the source answered as not implemented (see [`Self::can`]); only consulted for an mlcd that
     /// sent no `BuildInfo`.
     unsupported: HashSet<ManageAction>,
@@ -1121,7 +1123,9 @@ impl StoreState {
             Event::DecisionChanged(d) => {
                 self.upsert_decision(d.clone());
             }
-            Event::UsageChanged(_) => {} // Usage meters (docs/specs/usage.md): not kept yet.
+            Event::UsageChanged(report) => {
+                self.apply_usage_report(report.clone());
+            }
         }
         Followup::None
     }

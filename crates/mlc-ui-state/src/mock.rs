@@ -134,6 +134,8 @@ struct Db {
     updates: updates::MockUpdates,
     /// Skill shelves and owner cards (`mock/skills.rs`).
     skills: skills::MockSkills,
+    /// Usage meters, caps and the turns parked on holds (`mock/usage.rs`).
+    usage: usage::MockUsage,
 }
 
 /// Fake sub-zero state.
@@ -229,6 +231,7 @@ impl MockSource {
             MockSeed::Demo => seed::seed(&inner),
             MockSeed::Showcase => seed::showcase(&inner),
         }
+        usage::seed(&inner, seed);
         MockSource { inner }
     }
 
@@ -277,7 +280,13 @@ impl MockInner {
             Request::Hello { .. } => Response::Hello { protocol_version: PROTOCOL_VERSION, daemon_version: "mock".into(), build: Some(self.build()) },
             Request::Quiesce { .. } => Response::Quiesced { busy_agents: 0, waited_ms: 0 },
             Request::Resume => Response::Ok,
-            Request::UsageStatus { .. } | Request::RefreshUsage { .. } | Request::ResumeHold { .. } | Request::CancelHold { .. } | Request::SetSpendCap { .. } | Request::SetPauseOnWarning { .. } => return Err(rpc_err(ErrorCode::BadRequest, "not available yet in the mock")),
+            // Usage: meters, holds and caps (docs/specs/usage.md; `mock/usage.rs`).
+            req @ (Request::UsageStatus { .. }
+            | Request::RefreshUsage { .. }
+            | Request::ResumeHold { .. }
+            | Request::CancelHold { .. }
+            | Request::SetSpendCap { .. }
+            | Request::SetPauseOnWarning { .. }) => return self.handle_usage(this, db, req),
             // Capabilities per model (docs/specs/capabilities.md §7; `mock/capabilities.rs`).
             req @ (Request::HarnessServices | Request::ResolveCapabilities { .. }) => self.handle_capabilities(db, req)?,
             // Skills, plan and question cards, media tools (`mock/skills.rs`).
@@ -911,6 +920,8 @@ impl MockInner {
     /// demand and retires (atomically with respect to new sends, which hold
     /// the db lock too) once its queue is empty.
     fn queue_turn(&self, this: &Arc<MockInner>, db: &mut Db, agent: AgentId, prompt: Option<(Room, MessageId)>, text: String) {
+        // A held agent keeps the message for its resume (`mock/usage.rs`).
+        let Some((prompt, text)) = self.park_if_held(db, agent, prompt, text) else { return };
         if !db.workers.contains_key(&agent) {
             db.worker_generation += 1;
             let generation = db.worker_generation;
@@ -1177,9 +1188,12 @@ fn run_turn(weak: &Weak<MockInner>, agent: AgentId, prompt: Option<(Room, Messag
         }
         a.input_tokens += 1834 + 40 * user_text.len() as u64;
         a.output_tokens += 220;
+        usage::charge_turn(a, 1834 + 40 * user_text.len() as u64, 220);
         let a = a.clone();
         inner.emit(Event::AgentUpserted(a));
     }
+    // The provider's meter moves (`mock/usage.rs`).
+    inner.usage_after_turn(&mut db, &info, 1834 + 40 * user_text.len() as u64, 220);
 }
 
 fn turn_body(t: &Turn<'_>, info: &AgentInfo, turn_no: u32, every: u32, user_text: &str) -> Result<(), Halt> {
@@ -1808,3 +1822,4 @@ mod schedules;
 mod seed;
 mod skills;
 mod updates;
+mod usage;

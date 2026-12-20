@@ -58,6 +58,12 @@
 //!   skill grants (`Event::DecisionChanged`), `skills_for`, `skill_commands_for`, `pending_decisions*`, `decision_revision`;
 //!   actions `refresh_skills`, `skill_install`, `skill_load`, `skill_override`, `skill_remove`, `skill_show`,
 //!   `answer_decision`, `fresh_agent_without_skills` (`skills.rs`, docs/specs/skills.md).
+//! * Usage — [`StoreState::usage`] ([`UsageState`]): provider meters (`Event::UsageChanged`), caps and the pause
+//!   setting, fetched on (re)connect from an mlcd with `usage.v1`; holds and spend are read from `AgentInfo.meta`
+//!   (`hold_of`, `held_agents`, `spend_of`); words for the surfaces (`meter_text`, `meter_lines`, `hold_text`,
+//!   `hold_status`, `hold_label`, `spend_text`, `next_usage_change`); actions `refresh_usage_status`,
+//!   `refresh_usage`, `resume_hold`, `cancel_hold`, `set_spend_cap`, `set_pause_on_warning` (`usage.rs`,
+//!   docs/specs/usage.md).
 //! * [`UiPrefs`] — client-side preferences in [`StoreState::prefs`] with
 //!   `AppStore` setters; [`show_menu`] / [`ContextMenu`] — context menus
 //!   raised by nav and chat, handled by the app.
@@ -89,10 +95,12 @@ mod source;
 mod state;
 mod store;
 mod updates;
+mod usage;
 mod workflows;
 
 pub use compat::{Banner, BannerAction, BannerSeverity, banner_for};
 pub use updates::{MLCD, ReleaseRollbackNotice, StaleNotice, UiFallbackNotice};
+pub use usage::{UsageState, Zone, clock_text, countdown_text, payer_name};
 pub use daemon::{DaemonOptions, DaemonSource, find_mlcd};
 pub use menu::{ContextMenu, MenuHandler, Surface, show_menu};
 pub use mock::{MockOptions, MockSeed, MockSource};
