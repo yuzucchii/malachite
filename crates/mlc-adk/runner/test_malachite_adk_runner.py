@@ -37,7 +37,8 @@ STUBS = {
                 gc = kw["generate_content_config"]
                 with open(os.environ["STUB_OUT"], "w") as f:
                     json.dump({
-                        "name": kw["name"], "model": kw["model"],
+                        "name": kw["name"], "model": getattr(kw["model"], "model", kw["model"]),
+                        "retry": getattr(kw["model"], "retry_options", None) and kw["model"].retry_options.kw,
                         "instruction": kw["instruction"](None),
                         "instruction_is_callable": callable(kw["instruction"]),
                         "kept_tools": kept,
@@ -77,9 +78,23 @@ STUBS = {
                     await asyncio.sleep(3600)
                 if "BOOM" in text:
                     raise ValueError("model said no")
+                if "QUOTA" in text:
+                    from google.adk.models.google_llm import _ResourceExhaustedError
+                    raise _ResourceExhaustedError("429 RESOURCE_EXHAUSTED. Resource exhausted, please try again later.")
                 media = [p.inline_data.mime_type for p in new_message.parts[1:]]
                 yield Ev({"partial": True, "content": {"parts": [{"text": "echo "}]}})
                 yield Ev({"content": {"parts": [{"text": "echo " + text}]}, "customMetadata": {"session": session_id, "media": media}})
+        """
+    ),
+    "google/adk/models/__init__.py": "",
+    "google/adk/models/google_llm.py": textwrap.dedent(
+        """
+        class Gemini:
+            def __init__(self, *, model, retry_options=None):
+                self.model = model
+                self.retry_options = retry_options
+        class _ResourceExhaustedError(Exception):
+            code = 429
         """
     ),
     "google/adk/sessions/__init__.py": "",
@@ -132,6 +147,7 @@ STUBS = {
         class Content(_K): pass
         class GenerateContentConfig(_K): pass
         class ThinkingConfig(_K): pass
+        class HttpRetryOptions(_K): pass
         """
     ),
     "mcp/__init__.py": textwrap.dedent(
@@ -242,6 +258,15 @@ class RunnerTest(unittest.TestCase):
         done = [m for m in out if m["type"] == "turn_done"]
         self.assertEqual(done[0]["error"], "ValueError: model said no")
         self.assertIsNone(done[1]["error"])
+
+    def test_a_429_is_retried_by_genai_then_said_plainly(self):
+        _, out = self.run_runner([{"type": "user", "text": "QUOTA"}])
+        done = [m for m in out if m["type"] == "turn_done"]
+        self.assertEqual(done[0]["error"], "Google is rate-limiting this project (429); it will retry on the next message.")
+        with open(self.out) as f:
+            agent = json.load(f)
+        self.assertEqual(agent["model"], "gemini-3.5-flash")
+        self.assertEqual(agent["retry"], {"attempts": 4, "initial_delay": 2, "max_delay": 20, "exp_base": 2, "http_status_codes": [429, 503]})
 
     def test_interrupt_uses_the_abort_signal_then_cancels(self):
         env = dict(self.env)

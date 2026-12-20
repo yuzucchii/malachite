@@ -113,7 +113,7 @@ impl StreamMapper {
                 if let Some(u) = self.usage.take() {
                     events.push(AgentEvent::Usage(u));
                 }
-                let error = error.filter(|e| !e.trim().is_empty()).or_else(|| self.error.take());
+                let error = error.filter(|e| !e.trim().is_empty()).or_else(|| self.error.take()).map(plain_error);
                 events.push(AgentEvent::TurnDone { error });
                 self.reset();
                 Mapped { events, ..Default::default() }
@@ -198,6 +198,19 @@ impl StreamMapper {
                 format!("adk-call-{}", self.unnamed)
             }
         }
+    }
+}
+
+/// What the owner reads when Google rate-limits the project and google-genai's retries in the runner ran out.
+pub const RATE_LIMITED: &str = "Google is rate-limiting this project (429); it will retry on the next message.";
+
+/// A turn's error in plain words: a 429 / `RESOURCE_EXHAUSTED` (an `errorCode`, or the raw Python exception of an
+/// older runner) becomes [`RATE_LIMITED`]; anything else is kept.
+pub fn plain_error(error: String) -> String {
+    if error.contains("RESOURCE_EXHAUSTED") || error.contains("_ResourceExhaustedError") || error.starts_with("ClientError: 429") {
+        RATE_LIMITED.to_string()
+    } else {
+        error
     }
 }
 
@@ -343,7 +356,7 @@ mod tests {
             json!({"type":"turn_done","error":"runner said so"}),
         ]);
         assert_eq!(got, vec![
-            AgentEvent::TurnDone { error: Some("Resource exhausted, please try again later. (RESOURCE_EXHAUSTED)".into()) },
+            AgentEvent::TurnDone { error: Some(RATE_LIMITED.into()) },
             AgentEvent::TurnDone { error: Some("runner said so".into()) },
         ]);
         let got = map_all(&[ev(json!({"errorCode":"SAFETY"})), json!({"type":"turn_done"})]);

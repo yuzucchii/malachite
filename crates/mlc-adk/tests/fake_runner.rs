@@ -57,6 +57,9 @@ while IFS= read -r line; do
       echo '{"type":"event","event":{"author":"malachite","errorCode":"RESOURCE_EXHAUSTED","errorMessage":"Resource exhausted, please try again later."}}'
       echo '{"type":"turn_done","error":null}'
       ;;
+    *RAWQUOTA*)
+      echo '{"type":"turn_done","error":"_ResourceExhaustedError: On how to mitigate this issue, please refer to the docs. 429 RESOURCE_EXHAUSTED. Resource exhausted, please try again later."}'
+      ;;
     *SPAWNBG*)
       sh -c 'sleep 60' >/dev/null 2>&1 </dev/null &
       echo $! > bg.pid
@@ -198,7 +201,10 @@ async fn tool_calls_results_and_errors_map() {
         AgentEvent::TurnDone { error: None },
     ]);
     let ev = collect(session.send("QUOTA".into()).await.unwrap()).await;
-    assert_eq!(ev, vec![AgentEvent::TurnDone { error: Some("Resource exhausted, please try again later. (RESOURCE_EXHAUSTED)".into()) }]);
+    assert_eq!(ev, vec![AgentEvent::TurnDone { error: Some(mlc_adk::stream::RATE_LIMITED.into()) }]);
+    // An older runner's raw Python 429 reads the same.
+    let ev = collect(session.send("RAWQUOTA".into()).await.unwrap()).await;
+    assert_eq!(ev, vec![AgentEvent::TurnDone { error: Some("Google is rate-limiting this project (429); it will retry on the next message.".into()) }]);
     session.shutdown().await.unwrap();
 }
 

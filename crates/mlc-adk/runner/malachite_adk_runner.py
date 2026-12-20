@@ -84,6 +84,33 @@ def thinking_kwargs(model, effort):
     return {"thinking_level": LEVELS[effort], "include_thoughts": True}
 
 
+# Google's 429s and 503s are retried by google-genai before a turn fails (like the direct Vertex route, G9):
+# 4 attempts, 2 s doubling to at most 20 s.
+RETRY = {"attempts": 4, "initial_delay": 2, "max_delay": 20, "exp_base": 2, "http_status_codes": [429, 503]}
+
+RATE_LIMITED = "Google is rate-limiting this project (429); it will retry on the next message."
+
+
+def gemini_model(types, model):
+    """The Gemini model with retries on 429/503; the bare model name when this ADK has no `Gemini.retry_options`."""
+    try:
+        from google.adk.models.google_llm import Gemini
+
+        return Gemini(model=model, retry_options=types.HttpRetryOptions(**RETRY))
+    except Exception as e:
+        log("no retry options for the model (%s); Google's 429s end the turn" % type(e).__name__)
+        return model
+
+
+def turn_error(e):
+    """One sentence for a failed turn: a 429 in plain words, anything else as `Type: message`."""
+    code = getattr(e, "code", None)
+    text = str(e)
+    if code == 429 or "RESOURCE_EXHAUSTED" in text or type(e).__name__ in ("_ResourceExhaustedError", "ResourceExhausted"):
+        return RATE_LIMITED
+    return "%s: %s" % (type(e).__name__, text)
+
+
 def keep_tool(tool, readonly_context=None):
     return getattr(tool, "name", "") not in HIDDEN_TOOLS
 
@@ -162,7 +189,7 @@ def build(env):
     )
     agent = LlmAgent(
         name=AGENT_NAME,
-        model=model,
+        model=gemini_model(types, model),
         instruction=instruction,
         tools=[toolset],
         generate_content_config=types.GenerateContentConfig(
@@ -237,7 +264,7 @@ class Turns:
         except asyncio.CancelledError:
             error = "interrupted"
         except Exception as e:  # the turn fails, the runner stays
-            error = "%s: %s" % (type(e).__name__, e)
+            error = turn_error(e)
             log("turn failed: " + error)
         emit({"type": "turn_done", "error": error})
 
