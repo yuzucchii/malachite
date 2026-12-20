@@ -15,7 +15,13 @@
 //! * **A media child** (a model that makes images, audio or video and drives no tools, such as
 //!   `google-vertex:gemini-3.1-flash-image`) cannot call `finish_task`: each answer it finishes (or fails) is the
 //!   report. Its files are written into the parent's working copy under `generated/<child>/` and the parent is told
-//!   the paths (the files are attached too; a model only ever reads their names), DECISIONS 224.
+//!   the paths and the prompt (the files are attached too, so a parent that sees images sees them), DECISIONS 224.
+//! * **Requests** (`ask_child`, and `spawn_agent` on an image model): the parent's words and working-copy files go to
+//!   a child of its own as a message in the child's room, handed over with `deliver` (an offline child is brought
+//!   online). An image child's requests are kept in a ledger and answered one version at a time; the files are named
+//!   `save_as` or `generated/<child>/<NNN>[-vK].<ext>`, and one report per request goes back (the tool's result when
+//!   the parent waits). A second `spawn_agent` on the same image model asks the child the parent already has. See
+//!   "requests to a child" below.
 
 use crate::core::Core;
 use crate::lifecycle::{is_builtin, is_builtin_name};
@@ -23,7 +29,7 @@ use crate::routing::at_name;
 use anyhow::{Result, anyhow, bail};
 use mlc_agent::AgentCtx;
 use mlc_protocol::mention::{self, MentionRole, MentionedAgent};
-use mlc_protocol::tuning::settings;
+use mlc_protocol::tuning::{settings, ASK_WAIT_DEFAULT_S, MAX_REQUEST_FILES, MAX_VARIANTS};
 use mlc_protocol::*;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -235,7 +241,7 @@ fn closest_models<'a>(models: &'a [ModelInfo], wanted: &str, n: usize) -> Vec<&'
 /// Does `model` make media (images, audio, video) instead of driving tools? Its capability facts say so (media
 /// output and no tools, capabilities §3); a model the provider does not list is judged by its id. Such a child cannot
 /// call `finish_task`.
-async fn makes_media(core: &Core, provider: &ProviderId, model: &str) -> bool {
+pub(crate) async fn makes_media(core: &Core, provider: &ProviderId, model: &str) -> bool {
     match crate::tuning::model_info(core, provider, model).await {
         Some(m) => crate::capabilities::tools_fact(&m) != Some(true) && !crate::capabilities::media_out(&m).is_empty(),
         None => {
@@ -349,8 +355,13 @@ pub(crate) async fn spawn_child(core: &Arc<Core>, ctx: &AgentCtx, req: SpawnChil
     for m in &req.memory {
         memory.push(m.trim().parse::<MemoryId>().map_err(|_| anyhow!("`{}` is not a memory record id (mem_...)", clip(m.trim(), 40)))?);
     }
+    let variants = variant_count(req.variants)?;
+    if req.files.len() > MAX_REQUEST_FILES {
+        bail!("at most {MAX_REQUEST_FILES} files can go with one request ({} given)", req.files.len());
+    }
+    let save_as = req.save_as.as_deref().map(check_save_as).transpose()?;
 
-    let _one_at_a_time = SPAWN_LOCK.lock().await;
+    let one_at_a_time = SPAWN_LOCK.lock().await;
     let parent = core.agent_info(ctx.agent).map_err(|e| anyhow!("{}", e.message))?;
     let parent_meta = meta_of(core, parent.id);
     let me = at_name(&parent.spec.name);
@@ -369,17 +380,6 @@ pub(crate) async fn spawn_child(core: &Arc<Core>, ctx: &AgentCtx, req: SpawnChil
         );
     }
     let family = spawned_in(core, parent.category);
-    let mine = family.iter().filter(|(a, m)| m.parent == Some(parent.id) && is_live(core, a, m)).count();
-    if mine >= usize::from(lim.max_children) {
-        bail!(
-            "{me} already has {mine} live children (limit {}): wait for their summaries, or let one go with fire_child; list_children shows them",
-            lim.max_children
-        );
-    }
-    let live = family.iter().filter(|(a, m)| is_live(core, a, m)).count();
-    if live >= usize::from(lim.max_live) {
-        bail!("this project already has {live} live spawned agents (limit {}, agents.spawn.max_live): wait for some to finish", lim.max_live);
-    }
 
     // Provider, model, effort: the parent's unless told otherwise.
     let (provider, wanted) = parse_model(req.model.as_deref().unwrap_or(""), &parent.spec)?;
@@ -394,6 +394,38 @@ pub(crate) async fn spawn_child(core: &Arc<Core>, ctx: &AgentCtx, req: SpawnChil
     let same_provider = provider == parent.spec.provider;
     let model = if same_provider && wanted == parent.spec.model { wanted } else { resolve_model(core, &provider, &wanted).await? };
     let same_model = same_provider && model == parent.spec.model;
+    let media = makes_media(core, &provider, &model).await;
+    if !media && (save_as.is_some() || variants > 1 || req.remove_background == Some(true)) {
+        bail!("save_as, variants and remove_background are for agents on a model that makes images; {provider}:{model} is not one");
+    }
+    let files = store_files(core, ctx, &req.files).await?;
+    let opts = RequestOpts { text: task.to_string(), files, save_as, variants, cut: req.remove_background == Some(true), memory: memory.clone() };
+    let wait = req.wait.unwrap_or(media);
+
+    // One image agent per model is enough: a second spawn on the same model (with no other name) is the next request
+    // to the one the parent already has, so its references, names and history stay in one place.
+    if media && let Some((kid, _)) = family
+        .iter()
+        .filter(|(a, m)| m.parent == Some(parent.id) && m.fired.is_none() && a.spec.provider == provider && a.spec.model == model)
+        .filter(|(a, _)| req.name.as_deref().is_none_or(|n| mention::matches(&a.spec.name, n)))
+        .max_by_key(|(a, m)| (is_live(core, a, m), a.created_ms))
+    {
+        let kid = kid.clone();
+        drop(one_at_a_time);
+        tracing::info!("agent {} ({:?}) asked its image agent {} again instead of spawning another", parent.spec.name, parent.id, kid.spec.name);
+        return Ok(ask_media(core, &parent, &kid, opts, false, wait.then_some(ASK_WAIT_DEFAULT_S)).await.info);
+    }
+    let mine = family.iter().filter(|(a, m)| m.parent == Some(parent.id) && is_live(core, a, m)).count();
+    if mine >= usize::from(lim.max_children) {
+        bail!(
+            "{me} already has {mine} live children (limit {}): wait for their summaries, or let one go with fire_child; list_children shows them",
+            lim.max_children
+        );
+    }
+    let live = family.iter().filter(|(a, m)| is_live(core, a, m)).count();
+    if live >= usize::from(lim.max_live) {
+        bail!("this project already has {live} live spawned agents (limit {}, agents.spawn.max_live): wait for some to finish", lim.max_live);
+    }
     // The key and routing belong to the provider they were chosen for; speed to the model.
     let tuning = AgentTuning {
         guardrails: req.guardrails,
@@ -450,27 +482,743 @@ pub(crate) async fn spawn_child(core: &Arc<Core>, ctx: &AgentCtx, req: SpawnChil
     child.meta = meta;
     core.publish(Event::AgentUpserted(child.clone()));
 
-    let text = if makes_media(core, &provider, &model).await {
-        format!(
-            "Task from {me}: {task}\n\nYou have no tools: answer with the file itself (the image, or the audio or video asked for) and one short line about it. Every file in your answer is saved into {me}'s working copy and {me} is told where."
-        )
-    } else {
-        format!(
-            "Task from {me}: {task}\n\nYou were started by {me} from its branch `{}` (its last commit; uncommitted work is not in your copy). When you are done, call finish_task: your summary goes to {me}.",
-            parent.branch
-        )
-    };
-    let msg = crate::agents::text_message(child.category, child.room, Author::Agent(parent.id), &text);
+    tracing::info!("agent {} ({:?}) spawned {} ({:?}) as {provider}:{model}", parent.spec.name, parent.id, child.spec.name, child.id);
+    if media {
+        // Its task is its first request: references, names, versions and the wait work as for ask_child.
+        drop(one_at_a_time);
+        return Ok(ask_media(core, &parent, &child, opts, true, wait.then_some(ASK_WAIT_DEFAULT_S)).await.info);
+    }
+    let text = format!(
+        "Task from {me}: {task}{}\n\nYou were started by {me} from its branch `{}` (its last commit; uncommitted work is not in your copy). When you are done, call finish_task: your summary goes to {me}.",
+        attached_line(&opts.files),
+        parent.branch
+    );
+    let mut msg = crate::agents::text_message(child.category, child.room, Author::Agent(parent.id), &text);
+    msg.parts.extend(opts.files.iter().cloned().map(|attachment| Part::Attachment { attachment }));
+    let n = next_request_number(core, child.id);
+    let rx = wait.then(|| finish_waiter(child.id, n));
     core.publish(Event::MessageCreated(msg.clone()));
     let named = vec![MentionedAgent { id: child.id, name: child.spec.name.clone() }];
     if !core.deliver(&child, &msg, &text, MentionRole::Delegated { by: parent.id }, named, memory) {
+        FINISH_WAITERS.lock().remove(&child.id);
         bail!(
             "{} was created but could not take its task (it stopped, or the daemon is about to restart); look at its room and send the task again",
             at_name(&child.spec.name)
         );
     }
-    tracing::info!("agent {} ({:?}) spawned {} ({:?}) as {provider}:{model}", parent.spec.name, parent.id, child.spec.name, child.id);
-    Ok(ChildInfo { agent: child.id, name: child.spec.name, provider: provider.to_string(), model, status: "working".into(), summary: None })
+    drop(one_at_a_time);
+    let info = ChildInfo { agent: child.id, name: child.spec.name.clone(), provider: provider.to_string(), model, status: "working".into(), summary: None };
+    let Some(rx) = rx else { return Ok(info) };
+    let report = wait_for_worker(core, &child, n, rx, ASK_WAIT_DEFAULT_S).await;
+    let text = report.words.clone();
+    Ok(waited_info(info, &report, text))
+}
+
+// ──────────────────────────────── requests to a child ───────────────────────────
+//
+// `ask_child` (and `spawn_agent` on a model that makes images) sends a child a request: a message in the child's room,
+// authored by the parent, with the parent's files attached, handed over by `deliver` (so the files reach the model)
+// and the child brought online first when it was turned off. An image child's requests wait in a per-child ledger
+// and are handed over one at a time, one version (variant) at a time: the child's answer to the request in hand is
+// recognised when it is created (the actor's current input), its files are saved under the request's names, and when
+// every version is in, one report goes to the parent: as the tool's result when it waits (the report is then only
+// shown in its room), else as a message that wakes it. A report that answers the parent's own request is not counted
+// against the forward limit (it cannot loop). The ledger lives in memory: a restart ends pending waits, and answers
+// that come after it are relayed as answers nobody asked for (the old names).
+
+/// The start of what an image child is told after each request; the prompt shown to people leaves it out.
+const MEDIA_SUFFIX_START: &str = "You have no tools: answer with the file itself";
+/// Longest prompt repeated with a report.
+const PROMPT_CHARS: usize = 500;
+
+fn media_suffix(me: &str) -> String {
+    format!(
+        "{MEDIA_SUFFIX_START} (the image, or the audio or video asked for) and one short line about it. Every file in your answer is saved into {me}'s working copy and {me} is told where."
+    )
+}
+
+/// A request, checked: the words, the stored files, where results go, how many versions.
+struct RequestOpts {
+    text: String,
+    files: Vec<Attachment>,
+    save_as: Option<String>,
+    variants: u8,
+    cut: bool,
+    memory: Vec<MemoryId>,
+}
+
+/// One request to an image child in the ledger.
+struct Pending {
+    n: u32,
+    parent: AgentId,
+    parent_name: String,
+    category: CategoryId,
+    room: Room,
+    /// `spawn_agent`'s task ("Task from"), else "Request N from".
+    first: bool,
+    opts: RequestOpts,
+    /// Versions handed over so far.
+    sent: u8,
+    /// The request message of the version in hand, and the child's answer to it once it was created.
+    asked: Option<MessageId>,
+    reply: Option<MessageId>,
+    /// Being handed over (the child may be coming online): a stop seen meanwhile is not a failure.
+    delivering: bool,
+    /// The child was let go: report what there is.
+    abandoned: bool,
+    saved: Vec<SavedFile>,
+    attachments: Vec<Attachment>,
+    failed: Vec<String>,
+    words: Vec<String>,
+    notes: Vec<String>,
+    waiter: Option<tokio::sync::oneshot::Sender<(ChildReport, String)>>,
+}
+
+impl Pending {
+    fn label(&self, k: u8) -> String { if self.opts.variants > 1 { format!("version {k}: ") } else { String::new() } }
+}
+
+type Ledger = HashMap<AgentId, std::collections::VecDeque<Pending>>;
+static LEDGER: std::sync::LazyLock<Mutex<Ledger>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Parents waiting for a worker child's next finish summary: (request, where it goes).
+type FinishWaiters = HashMap<AgentId, Vec<(u32, tokio::sync::oneshot::Sender<String>)>>;
+static FINISH_WAITERS: std::sync::LazyLock<Mutex<FinishWaiters>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Request numbers are read and written as one step.
+static SEQ_LOCK: Mutex<()> = Mutex::new(());
+
+fn requests_key(id: AgentId) -> String { format!("agent.{id}.requests") }
+
+/// The next request number of `child` (from 1; kept across restarts, so names never repeat).
+fn next_request_number(core: &Core, child: AgentId) -> u32 {
+    let _one = SEQ_LOCK.lock();
+    let n = core.store.get_setting(&requests_key(child)).ok().flatten().and_then(|v| v.as_u64()).unwrap_or(0).min(u32::MAX as u64 - 1) as u32 + 1;
+    if let Err(e) = core.store.set_setting(&requests_key(child), &serde_json::json!(n)) {
+        tracing::warn!("record the request count of {child:?}: {e}");
+    }
+    n
+}
+
+fn variant_count(v: Option<u8>) -> Result<u8> {
+    match v {
+        None => Ok(1),
+        Some(n) if (1..=MAX_VARIANTS).contains(&n) => Ok(n),
+        Some(n) => bail!("variants must be 1 to {MAX_VARIANTS} (got {n})"),
+    }
+}
+
+/// `save_as`, checked: a path inside the working copy (relative, no `..`, no hidden folders such as `.git`), its file
+/// name made safe. Returned with `/` between the parts.
+fn check_save_as(p: &str) -> Result<String> {
+    let p = p.trim();
+    if p.is_empty() {
+        bail!("save_as is empty: give a path in your working copy, like art/eye.png");
+    }
+    if p.starts_with('/') || p.starts_with('~') {
+        bail!("save_as must be a path inside your working copy, relative like art/eye.png (got {})", clip(p, 80));
+    }
+    if p.chars().count() > 300 || p.chars().any(char::is_control) || p.contains('\\') {
+        bail!("save_as is not a usable path: write it like art/eye.png");
+    }
+    let parts: Vec<&str> = p.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
+    let Some((file, dirs)) = parts.split_last() else { bail!("save_as names no file: write it like art/eye.png") };
+    if parts.contains(&"..") || dirs.iter().any(|d| d.starts_with('.')) {
+        bail!("save_as may not use `..` or hidden folders such as .git: {}", clip(p, 80));
+    }
+    let name = safe_file_name(file);
+    Ok(dirs.iter().copied().chain(std::iter::once(name.as_str())).collect::<Vec<_>>().join("/"))
+}
+
+/// Store the parent's files (working-copy paths) as attachments, with every check `send_media` makes.
+async fn store_files(core: &Arc<Core>, ctx: &AgentCtx, paths: &[String]) -> Result<Vec<Attachment>> {
+    if paths.len() > MAX_REQUEST_FILES {
+        bail!("at most {MAX_REQUEST_FILES} files can go with one request ({} given)", paths.len());
+    }
+    let (c, x, paths) = (core.clone(), ctx.clone(), paths.to_vec());
+    tokio::task::spawn_blocking(move || {
+        paths.iter().map(|p| crate::media::store_workspace_file(&c, &x, p, None).map(|(a, _)| a).map_err(|e| anyhow!("files: {e}"))).collect::<Result<Vec<_>>>()
+    })
+    .await
+    .map_err(|e| anyhow!("files could not be read: {e}"))?
+}
+
+/// "Attached: a.png, b.png (...)" after a request's words, or nothing.
+fn attached_line(files: &[Attachment]) -> String {
+    if files.is_empty() {
+        return String::new();
+    }
+    format!("\n\nAttached: {} (references to work from).", files.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", "))
+}
+
+/// The message version `k` of request `p` is.
+fn request_text(p: &Pending, k: u8) -> String {
+    let me = at_name(&p.parent_name);
+    let head = if p.first { format!("Task from {me}: ") } else { format!("Request {} from {me}: ", p.n) };
+    let version = if p.opts.variants > 1 { format!("\n\nVersion {k} of {}: make it differ from the earlier versions.", p.opts.variants) } else { String::new() };
+    format!("{head}{}{version}{}\n\n{}", p.opts.text, attached_line(&p.opts.files), media_suffix(&me))
+}
+
+/// The parent's words of a request or task message, on one line (the daemon's framing taken off), for "Prompt: ".
+fn prompt_of(text: &str) -> String {
+    let mut t = text;
+    for cut in [MEDIA_SUFFIX_START, "You were started by ", "\n\nVersion ", "\n\nAttached: "] {
+        if let Some(i) = t.find(cut) {
+            t = &t[..i];
+        }
+    }
+    let t = t.trim();
+    let t = match t.split_once(" from @") {
+        Some((head, rest)) if (head == "Task" || head.strip_prefix("Request ").is_some_and(|n| n.parse::<u32>().is_ok())) => {
+            rest.split_once(": ").map_or(rest, |(_, words)| words)
+        }
+        _ => t,
+    };
+    clip(&t.split_whitespace().collect::<Vec<_>>().join(" "), PROMPT_CHARS)
+}
+
+/// The prompt an answer nobody tracked replies to: the latest message before it in the child's room that is not the
+/// child's own.
+fn prompt_before(core: &Core, room: Room, reply: MessageId, child: AgentId) -> Option<String> {
+    let msgs = core.history(room, Some(reply), 20).ok()?;
+    msgs.iter().rev().find(|m| m.author != Author::Agent(child) && !matches!(m.author, Author::System)).map(|m| prompt_of(&m.text())).filter(|p| !p.is_empty())
+}
+
+/// One line of a report for a saved file: `- path (image/png, 864×1184, no transparency, 1.1 MB)`.
+fn file_line(f: &SavedFile) -> String {
+    let mut parts = vec![f.mime.clone()];
+    if f.width > 0 && f.height > 0 {
+        parts.push(format!("{}×{}", f.width, f.height));
+    }
+    match f.alpha {
+        Some(true) => parts.push("has transparency".into()),
+        Some(false) => parts.push("no transparency".into()),
+        None => {}
+    }
+    parts.push(mlc_protocol::attachment::human_size(f.size));
+    let mut s = format!("- {} ({})", f.path, parts.join(", "));
+    if let Some(raw) = &f.raw_path {
+        s.push_str(&format!("; the uncut original is {raw}"));
+    }
+    s
+}
+
+/// What an image child's request gave: the report, and the child as `spawn_agent` shows it.
+struct Asked {
+    info: ChildInfo,
+    report: ChildReport,
+}
+
+/// The child as a caller that waited sees it: finished with the report as its summary, or still working.
+fn waited_info(info: ChildInfo, report: &ChildReport, text: String) -> ChildInfo {
+    ChildInfo { status: if report.complete { "finished".into() } else { "working".into() }, summary: Some(text), ..info }
+}
+
+fn empty_report(info: ChildInfo, n: u32) -> ChildReport {
+    ChildReport { child: info, request: n, complete: false, files: Vec::new(), failed: Vec::new(), words: String::new(), attachments: Vec::new() }
+}
+
+/// The child as `list_children` shows it, read now.
+fn fresh_info(core: &Core, child: &AgentInfo) -> ChildInfo {
+    let info = core.agent_info(child.id).unwrap_or_else(|_| child.clone());
+    child_info(core, &info, &meta_of(core, child.id))
+}
+
+/// Queue a request to an image child, hand it over when it is its turn, and wait for the report when `wait` (seconds).
+async fn ask_media(core: &Arc<Core>, parent: &AgentInfo, child: &AgentInfo, opts: RequestOpts, first: bool, wait: Option<u32>) -> Asked {
+    let n = next_request_number(core, child.id);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let pending = Pending {
+        n,
+        parent: parent.id,
+        parent_name: parent.spec.name.clone(),
+        category: child.category,
+        room: child.room,
+        first,
+        opts,
+        sent: 0,
+        asked: None,
+        reply: None,
+        delivering: false,
+        abandoned: false,
+        saved: Vec::new(),
+        attachments: Vec::new(),
+        failed: Vec::new(),
+        words: Vec::new(),
+        notes: Vec::new(),
+        waiter: wait.map(|_| tx),
+    };
+    LEDGER.lock().entry(child.id).or_default().push_back(pending);
+    advance(core, child.id).await;
+    let Some(secs) = wait else {
+        let info = ChildInfo { status: "working".into(), summary: None, ..fresh_info(core, child) };
+        return Asked { report: empty_report(info.clone(), n), info };
+    };
+    let mut rx = rx;
+    let got = match tokio::time::timeout(std::time::Duration::from_secs(secs.into()), &mut rx).await {
+        Ok(Ok(r)) => Some(r),
+        Ok(Err(_)) => None,
+        Err(_) => {
+            // Closed first: a report sent from now on falls back to a message that wakes the parent.
+            rx.close();
+            rx.try_recv().ok()
+        }
+    };
+    match got {
+        Some((report, text)) => Asked { info: waited_info(report.child.clone(), &report, text), report },
+        None => {
+            let mut report = empty_report(fresh_info(core, child), n);
+            if let Some(p) = LEDGER.lock().get(&child.id).and_then(|q| q.iter().find(|p| p.n == n)) {
+                report.files = p.saved.clone();
+                report.attachments = p.attachments.clone();
+                report.failed = p.failed.clone();
+                report.words = p.words.join("\n");
+            }
+            let text = format!(
+                "Not finished after {secs} s: {} is still on request {n}; its report will come as a message.",
+                at_name(&child.spec.name)
+            );
+            Asked { info: ChildInfo { status: "working".into(), summary: Some(text), ..report.child.clone() }, report }
+        }
+    }
+}
+
+/// Hand `msg` to the child as its parent's request, bringing it online first when it is not.
+async fn deliver_to_child(core: &Arc<Core>, child: AgentId, parent: AgentId, msg: &Message, memory: Vec<MemoryId>) -> std::result::Result<(), String> {
+    let info = core.agent_info(child).map_err(|e| e.message)?;
+    if meta_of(core, child).fired.is_some() {
+        return Err("it was let go".into());
+    }
+    if !core.can_take(&info, &core.effective_state(&info)) {
+        match core.agent_on(&AgentRef::Id { id: child }, None).await {
+            Ok(AgentSwitch { outcome: SwitchOutcome::Refused { reason }, .. }) => return Err(reason),
+            Ok(_) => {}
+            Err(e) => return Err(e.message),
+        }
+    }
+    let info = core.agent_info(child).map_err(|e| e.message)?;
+    let named = vec![MentionedAgent { id: info.id, name: info.spec.name.clone() }];
+    if core.deliver(&info, msg, &msg.text(), MentionRole::Delegated { by: parent }, named, memory) {
+        Ok(())
+    } else {
+        Err("it stopped, or the daemon is about to restart".into())
+    }
+}
+
+/// Move the child's ledger on: hand over the next version, or report a request whose versions are all in.
+async fn advance(core: &Arc<Core>, child: AgentId) {
+    enum Step {
+        Wait,
+        Send(Box<Message>, AgentId, Vec<MemoryId>),
+        Report(Box<Pending>),
+    }
+    loop {
+        let step = {
+            let mut l = LEDGER.lock();
+            let Some(q) = l.get_mut(&child) else { return };
+            match q.front_mut() {
+                None => {
+                    l.remove(&child);
+                    return;
+                }
+                Some(p) if p.abandoned => Step::Report(Box::new(q.pop_front().expect("a front"))),
+                Some(p) if p.asked.is_some() => Step::Wait,
+                Some(p) if p.sent < p.opts.variants => {
+                    p.sent += 1;
+                    let text = request_text(p, p.sent);
+                    let mut msg = crate::agents::text_message(p.category, p.room, Author::Agent(p.parent), &text);
+                    msg.parts.extend(p.opts.files.iter().cloned().map(|attachment| Part::Attachment { attachment }));
+                    p.asked = Some(msg.id);
+                    p.reply = None;
+                    p.delivering = true;
+                    let memory = if p.sent == 1 { std::mem::take(&mut p.opts.memory) } else { Vec::new() };
+                    Step::Send(Box::new(msg), p.parent, memory)
+                }
+                Some(_) => Step::Report(Box::new(q.pop_front().expect("a front"))),
+            }
+        };
+        match step {
+            Step::Wait => return,
+            Step::Report(p) => report(core, child, *p).await,
+            Step::Send(msg, parent, memory) => {
+                let msg = *msg;
+                core.publish(Event::MessageCreated(msg.clone()));
+                let handed = deliver_to_child(core, child, parent, &msg, memory).await;
+                let name = core.agent_info(child).map(|i| at_name(&i.spec.name)).unwrap_or_else(|_| "the helper".into());
+                let mut l = LEDGER.lock();
+                let Some(p) = l.get_mut(&child).and_then(|q| q.front_mut()).filter(|p| p.asked == Some(msg.id)) else { return };
+                p.delivering = false;
+                match handed {
+                    Ok(()) => return,
+                    Err(why) => {
+                        let label = p.label(p.sent);
+                        p.failed.push(format!("{label}{name} could not take the request: {why}"));
+                        p.asked = None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The watcher saw a message created: if it is the answer of an image child to the request in hand, note it.
+fn note_reply(core: &Core, m: &Message) {
+    let Author::Agent(child) = m.author else { return };
+    if !LEDGER.lock().contains_key(&child) {
+        return;
+    }
+    // The turn that wrote it answers the actor's current input; none means the turn already ended (a fast model):
+    // requests are handed over one at a time, so it was the one in hand.
+    let current = core.agent_rt(child).and_then(|rt| rt.handle.current_input());
+    let mut l = LEDGER.lock();
+    let Some(p) = l.get_mut(&child).and_then(|q| q.front_mut()) else { return };
+    if p.room != m.room || p.reply.is_some() || m.text().starts_with(FINISH_PREFIX) {
+        return;
+    }
+    if let Some(asked) = p.asked
+        && (current.is_none() || current == Some(asked))
+    {
+        p.reply = Some(m.id);
+    }
+}
+
+/// The child whose request in hand `id` answers.
+fn answering(id: MessageId) -> Option<AgentId> { LEDGER.lock().iter().find(|(_, q)| q.front().is_some_and(|p| p.reply == Some(id))).map(|(c, _)| *c) }
+
+/// The watcher saw an agent change: a child let go gives up its requests; one that stopped or failed before
+/// answering the version in hand fails that version.
+fn stalled(core: &Arc<Core>, info: &AgentInfo) {
+    if !LEDGER.lock().contains_key(&info.id) {
+        return;
+    }
+    let fired = meta_of(core, info.id).fired.is_some();
+    let state = core.effective_state(info);
+    let stopped = matches!(state, AgentState::Failed { .. }) || state.lifecycle() == Lifecycle::Offline;
+    let mut moved = false;
+    {
+        let mut l = LEDGER.lock();
+        let Some(q) = l.get_mut(&info.id) else { return };
+        let kid = at_name(&info.spec.name);
+        if fired {
+            for p in q.iter_mut() {
+                p.abandoned = true;
+                p.asked = None;
+                p.failed.push(format!("{kid} was let go before it answered"));
+            }
+            moved = true;
+        } else if let Some(p) = q.front_mut()
+            && stopped
+            && p.asked.is_some()
+            && p.reply.is_none()
+            && !p.delivering
+        {
+            let why = match &state {
+                AgentState::Failed { error } => format!("it failed: {}", clip(error.trim(), 500)),
+                _ => "it was turned off".to_string(),
+            };
+            let label = p.label(p.sent);
+            p.failed.push(format!("{label}{kid} stopped before answering ({why})"));
+            p.asked = None;
+            moved = true;
+        }
+    }
+    if moved {
+        tokio::spawn({
+            let (core, id) = (core.clone(), info.id);
+            async move { advance(&core, id).await }
+        });
+    }
+}
+
+/// A version is answered (complete, failed or cancelled): save its files under the request's names, note the
+/// words and failures, and move on.
+async fn complete_version(core: Arc<Core>, child: AgentId, reply: MessageId, status: MessageStatus) {
+    let msg = core.store.get_message(reply).ok().flatten();
+    let Some((parent, n, k, variants, save_as, cut)) = LEDGER
+        .lock()
+        .get(&child)
+        .and_then(|q| q.front())
+        .filter(|p| p.reply == Some(reply))
+        .map(|p| (p.parent, p.n, p.sent, p.opts.variants, p.opts.save_as.clone(), p.opts.cut))
+    else {
+        return;
+    };
+    let files: Vec<Attachment> = msg
+        .as_ref()
+        .map(|m| m.parts.iter().filter_map(|p| if let Part::Attachment { attachment } = p { Some(attachment.clone()) } else { None }).collect())
+        .unwrap_or_default();
+    let words = msg.as_ref().map(|m| clip(m.text().trim(), MAX_RELAY_CHARS)).unwrap_or_default();
+    let mut saved = Vec::new();
+    let mut notes = Vec::new();
+    if let (Ok(parent), Ok(kid)) = (core.agent_info(parent), core.agent_info(child)) {
+        let (dir, root, folder, read_only) = (crate::attachments::dir(&core), parent.workdir.clone(), mention::handle(&kid.spec.name), parent.spec.permission_mode == PermissionMode::ReadOnly);
+        let to_save = files.clone();
+        let names = Naming { save_as, n, k, variants };
+        saved = tokio::task::spawn_blocking(move || save_named(&dir, &root, &folder, &names, &to_save, read_only)).await.unwrap_or_default();
+        if saved.iter().any(|(_, r)| r.is_ok()) {
+            core.touch_agent_index(parent.id);
+        }
+        if cut {
+            for (_, r) in saved.iter_mut() {
+                if let Ok(f) = r
+                    && f.mime.starts_with("image/")
+                    && let Err(why) = remove_background_of_saved(&core, &parent, f).await
+                {
+                    notes.push(format!("{}: the background was not removed ({why})", f.path));
+                }
+            }
+        }
+    }
+    {
+        let mut l = LEDGER.lock();
+        let Some(p) = l.get_mut(&child).and_then(|q| q.front_mut()).filter(|p| p.reply == Some(reply)) else { return };
+        let label = p.label(k);
+        match &status {
+            MessageStatus::Failed { error } => p.failed.push(format!("{label}the model failed: {}", clip(error.trim(), 2000))),
+            MessageStatus::Cancelled => p.failed.push(format!("{label}it was stopped before it finished")),
+            _ if files.is_empty() => p.failed.push(format!("{label}it answered without a file")),
+            _ => {}
+        }
+        for (a, r) in saved {
+            match r {
+                Ok(f) => p.saved.push(f),
+                Err(why) => p.failed.push(format!("{label}{} was not saved ({why}); it is attached to the report", a.name)),
+            }
+            p.attachments.push(a);
+        }
+        if !words.is_empty() {
+            p.words.push(if variants > 1 { format!("v{k}: {words}") } else { words });
+        }
+        p.notes.extend(notes);
+        p.asked = None;
+        p.reply = None;
+    }
+    advance(&core, child).await;
+}
+
+/// Where the files of one answer go: `save_as` (`<stem>[-vK].<ext of the bytes>`) or `generated/<child>/<NNN>[-vK].<ext>`.
+struct Naming {
+    save_as: Option<String>,
+    n: u32,
+    k: u8,
+    variants: u8,
+}
+
+impl Naming {
+    /// The folders below the working copy, and the stem of the file name.
+    fn place(&self, folder: &str) -> (Vec<String>, String) {
+        let version = if self.variants > 1 { format!("-v{}", self.k) } else { String::new() };
+        match &self.save_as {
+            Some(p) => {
+                let mut parts: Vec<String> = p.split('/').map(str::to_string).collect();
+                let file = parts.pop().unwrap_or_default();
+                let stem = match file.rsplit_once('.') {
+                    Some((s, _)) if !s.is_empty() => s.to_string(),
+                    _ => file,
+                };
+                (parts, format!("{stem}{version}"))
+            }
+            None => (vec![GENERATED_DIR.to_string(), safe_file_name(folder)], format!("{:03}{version}", self.n)),
+        }
+    }
+}
+
+/// The extension a file is saved with: what its bytes are (a JPEG is `.jpg` whatever was asked for).
+fn real_ext(a: &Attachment) -> String {
+    mlc_protocol::media::extension_for_mime(&a.mime)
+        .map(str::to_string)
+        .or_else(|| a.name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).filter(|e| !e.is_empty() && e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric())))
+        .unwrap_or_else(|| "bin".into())
+}
+
+/// The facts of a file written into a working copy.
+fn saved_file(path: String, a: &Attachment, data: &[u8]) -> SavedFile {
+    let (width, height, alpha) = crate::media::image_facts(data).unwrap_or((0, 0, None));
+    SavedFile { path, mime: a.mime.clone(), size: data.len() as u64, width, height, alpha, raw_path: None }
+}
+
+/// Each file of one answer written under its request's name (never over an existing file: `-2`, `-3` ...).
+fn save_named(dir: &std::path::Path, root: &std::path::Path, folder: &str, names: &Naming, files: &[Attachment], read_only: bool) -> Vec<(Attachment, std::result::Result<SavedFile, String>)> {
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let (parts, stem) = names.place(folder);
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    let target = if read_only { Err("you are read-only".to_string()) } else { plain_dir(root, &refs).map_err(|e| e.to_string()) };
+    files
+        .iter()
+        .map(|a| {
+            let r = target.clone().and_then(|t| {
+                let (_, data) = crate::attachments::read(dir, &a.id).map_err(|e| e.message)?;
+                let name = write_new(&t, &format!("{stem}.{}", real_ext(a)), &data).map_err(|e| e.to_string())?;
+                let rel = if parts.is_empty() { name } else { format!("{}/{name}", parts.join("/")) };
+                Ok(saved_file(rel, a, &data))
+            });
+            if let Err(why) = &r {
+                tracing::warn!("a file of {folder} was not saved into the parent's working copy: {why}");
+            }
+            (a.clone(), r)
+        })
+        .collect()
+}
+
+/// `remove_background` on a saved output of an image child (`ask_child` / `spawn_agent` with `remove_background`).
+/// **Hook for the cutout package:** it keeps the original as `<stem>-raw.<ext>`, writes the cut as `<stem>.png` and
+/// updates `file` (path, mime, size, alpha, `raw_path`). Until it is filled in, the image stays as it came and the
+/// report says why.
+pub(crate) async fn remove_background_of_saved(core: &Arc<Core>, parent: &AgentInfo, file: &mut SavedFile) -> std::result::Result<(), String> {
+    let _ = (core, parent, file);
+    Err("background removal is not available in this build".into())
+}
+
+/// Every version of a request is in: one report to the parent.
+async fn report(core: &Arc<Core>, child: AgentId, mut p: Pending) {
+    let Ok(kid_info) = core.agent_info(child) else { return };
+    let Ok(parent) = core.agent_info(p.parent) else { return };
+    if meta_of(core, parent.id).fired.is_some() {
+        return;
+    }
+    let (who, kid) = (at_name(&parent.spec.name), at_name(&kid_info.spec.name));
+    let words = p.words.join("\n");
+    let mut text = if p.attachments.is_empty() && !p.failed.is_empty() {
+        format!("{who} your helper {kid} failed: {}", p.failed.join("; "))
+    } else if p.attachments.is_empty() {
+        format!("{who} your helper {kid} finished without a file: {}", if words.is_empty() { "(no answer)" } else { words.as_str() })
+    } else {
+        format!("{who} your helper {kid} finished: {}", if words.is_empty() { "(no text)" } else { words.as_str() })
+    };
+    let prompt = prompt_of(&p.opts.text);
+    if !prompt.is_empty() {
+        text.push_str(&format!("\nPrompt: {prompt}"));
+    }
+    if !p.saved.is_empty() {
+        text.push_str("\n\nFiles in your working copy:");
+        for f in &p.saved {
+            text.push('\n');
+            text.push_str(&file_line(f));
+        }
+    }
+    if !p.attachments.is_empty() && !p.failed.is_empty() {
+        text.push_str("\n\nDid not work:");
+        for f in &p.failed {
+            text.push_str(&format!("\n- {f}"));
+        }
+    }
+    for note in &p.notes {
+        text.push_str(&format!("\nNote: {note}"));
+    }
+    save_outcome(core, child, &Outcome { summary: text.clone(), done: true, ms: now_ms() });
+    let report = ChildReport {
+        child: child_info(core, &kid_info, &meta_of(core, child)),
+        request: p.n,
+        complete: p.failed.is_empty(),
+        files: p.saved.clone(),
+        failed: p.failed.clone(),
+        words,
+        attachments: p.attachments.clone(),
+    };
+    let mut out = crate::agents::text_message(parent.category, parent.room, Author::Agent(child), &text);
+    out.parts.extend(p.attachments.iter().cloned().map(|attachment| Part::Attachment { attachment }));
+    // A parent that waits gets it as its tool's result: shown in its room, no new turn.
+    if let Some(tx) = p.waiter.take()
+        && tx.send((report, text)).is_ok()
+    {
+        core.publish(Event::MessageCreated(out));
+        return;
+    }
+    post_and_wake(core, &kid_info, &parent, out, true).await;
+}
+
+/// `ask_child`: a new request, with files, to a live child of the caller; waits for the report when asked to (image
+/// children by default).
+pub(crate) async fn ask_child(core: &Arc<Core>, ctx: &AgentCtx, req: AskChild) -> Result<ChildReport> {
+    watch(core);
+    crate::quiesce::refuse_if_quiesced(core).map_err(|e| anyhow!("{}", e.message))?;
+    let parent = core.agent_info(ctx.agent).map_err(|e| anyhow!("{}", e.message))?;
+    let me = at_name(&parent.spec.name);
+    if meta_of(core, parent.id).fired.is_some() {
+        bail!("{me} was let go and may not ask helpers");
+    }
+    let token = req.agent.trim().trim_start_matches('@');
+    if token.is_empty() {
+        bail!("say which of your helpers to ask, as @name (list_children shows them)");
+    }
+    let text = req.text.trim();
+    if text.is_empty() {
+        bail!("text is empty: write the request");
+    }
+    if text.chars().count() > MAX_TASK_CHARS {
+        bail!("text is too long ({} characters, at most {MAX_TASK_CHARS})", text.chars().count());
+    }
+    let variants = variant_count(req.variants)?;
+    if req.files.len() > MAX_REQUEST_FILES {
+        bail!("at most {MAX_REQUEST_FILES} files can go with one request ({} given)", req.files.len());
+    }
+    let save_as = req.save_as.as_deref().map(check_save_as).transpose()?;
+    let mine: Vec<(AgentInfo, AgentMeta)> = spawned_in(core, parent.category).into_iter().filter(|(_, m)| m.parent == Some(parent.id)).collect();
+    let Some((child, meta)) = mine.into_iter().find(|(a, _)| mention::matches(&a.spec.name, token)) else {
+        if core.list_agents(Some(parent.category)).unwrap_or_default().iter().any(|a| mention::matches(&a.spec.name, token)) {
+            bail!("@{token} is not your helper: ask_child reaches only agents you spawned (list_children shows them); write to others with post_message");
+        }
+        bail!("you have no helper @{token} (list_children shows yours)");
+    };
+    let kid = at_name(&child.spec.name);
+    if meta.fired.is_some() {
+        bail!("{kid} was let go (fire_child) and takes no more requests: spawn a new one");
+    }
+    let media = makes_media(core, &child.spec.provider, &child.spec.model).await;
+    let cut = req.remove_background == Some(true);
+    if !media && (save_as.is_some() || variants > 1 || cut) {
+        bail!("{kid} is not an image agent: save_as, variants and remove_background are only for agents that make images");
+    }
+    let files = store_files(core, ctx, &req.files).await?;
+    let opts = RequestOpts { text: text.to_string(), files, save_as, variants, cut, memory: Vec::new() };
+    if media {
+        let wait = req.wait.unwrap_or(true).then(|| req.wait_seconds());
+        return Ok(ask_media(core, &parent, &child, opts, false, wait).await.report);
+    }
+
+    // A worker: its finish_task summary is the answer.
+    let n = next_request_number(core, child.id);
+    let rx = req.wait.unwrap_or(false).then(|| finish_waiter(child.id, n));
+    let body = format!("Request {n} from {me}: {text}{}\n\nWhen you are done, call finish_task: your summary goes to {me}.", attached_line(&opts.files));
+    let mut msg = crate::agents::text_message(child.category, child.room, Author::Agent(parent.id), &body);
+    msg.parts.extend(opts.files.iter().cloned().map(|attachment| Part::Attachment { attachment }));
+    core.publish(Event::MessageCreated(msg.clone()));
+    if let Err(why) = deliver_to_child(core, child.id, parent.id, &msg, Vec::new()).await {
+        if let Some(v) = FINISH_WAITERS.lock().get_mut(&child.id) {
+            v.retain(|(m, _)| *m != n);
+        }
+        bail!("{kid} could not take the request: {why}");
+    }
+    match rx {
+        None => Ok(empty_report(fresh_info(core, &child), n)),
+        Some(rx) => Ok(wait_for_worker(core, &child, n, rx, req.wait_seconds()).await),
+    }
+}
+
+/// Wait for a worker child's next finish summary as the answer to request `n`.
+fn finish_waiter(child: AgentId, n: u32) -> tokio::sync::oneshot::Receiver<String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    FINISH_WAITERS.lock().entry(child).or_default().push((n, tx));
+    rx
+}
+
+async fn wait_for_worker(core: &Arc<Core>, child: &AgentInfo, n: u32, mut rx: tokio::sync::oneshot::Receiver<String>, secs: u32) -> ChildReport {
+    let got = match tokio::time::timeout(std::time::Duration::from_secs(secs.into()), &mut rx).await {
+        Ok(r) => r.ok(),
+        Err(_) => {
+            rx.close();
+            rx.try_recv().ok()
+        }
+    };
+    let mut report = empty_report(fresh_info(core, child), n);
+    match got {
+        Some(summary) => {
+            report.complete = true;
+            report.words = summary;
+        }
+        None => report.words = format!("Not finished after {secs} s: its summary will come as a message."),
+    }
+    report
 }
 
 // ─────────────────────────────────── children ────────────────────────────────
@@ -558,8 +1306,16 @@ async fn watcher(core: Weak<Core>, mut rx: tokio::sync::broadcast::Receiver<Even
                 if let Some((child, parent, summary)) = finish_of(&core, m) {
                     done.insert(child.id, true);
                     save_outcome(&core, child.id, &Outcome { summary: summary.clone(), done: true, ms: now_ms() });
-                    tokio::spawn(relay(core.clone(), child, parent, summary));
+                    let waiter = FINISH_WAITERS.lock().get_mut(&child.id).and_then(|v| (!v.is_empty()).then(|| v.remove(0)));
+                    tokio::spawn(relay(core.clone(), child, parent, summary, waiter.map(|(_, tx)| tx)));
+                } else {
+                    note_reply(&core, m);
                 }
+            }
+            Event::MessageFinished { id, status, .. } if let Some(child) = answering(*id) => {
+                // The answer to a request of the ledger: saved under the request's names, reported with the rest.
+                done.remove(&child);
+                tokio::spawn(complete_version(core.clone(), child, *id, status.clone()));
             }
             Event::MessageFinished { id, room, status: MessageStatus::Complete | MessageStatus::Failed { .. }, .. } => {
                 // A media child's answer is its report (it has no finish_task); whether it is one is decided off the
@@ -570,7 +1326,8 @@ async fn watcher(core: Weak<Core>, mut rx: tokio::sync::broadcast::Receiver<Even
                     tokio::spawn(relay_media(core.clone(), child, parent, *id));
                 }
             }
-            Event::AgentUpserted(info) if info.state.lifecycle() == Lifecycle::Busy => {
+            Event::AgentUpserted(info) if info.state.lifecycle() != Lifecycle::Busy => stalled(&core, info),
+            Event::AgentUpserted(info) => {
                 // A turn began: whatever it said last is no longer the end of the story.
                 let was_done = *done.entry(info.id).or_insert_with(|| outcome_of(&core, info.id).is_some_and(|o| o.done));
                 if was_done && let Some(mut o) = outcome_of(&core, info.id) {
@@ -598,7 +1355,9 @@ fn finish_of(core: &Core, m: &Message) -> Option<(AgentInfo, AgentId, String)> {
 }
 
 /// Post "`@parent` your helper `@child` finished: ..." in the parent's room and wake the parent with it.
-async fn relay(core: Arc<Core>, child: AgentInfo, parent: AgentId, summary: String) {
+/// With `waiter` (the parent waits in `ask_child` for this summary), the summary is its tool's result and the
+/// message is only shown.
+async fn relay(core: Arc<Core>, child: AgentInfo, parent: AgentId, summary: String, waiter: Option<tokio::sync::oneshot::Sender<String>>) {
     let Ok(parent) = core.agent_info(parent) else { return };
     if meta_of(&core, parent.id).fired.is_some() {
         return;
@@ -607,7 +1366,14 @@ async fn relay(core: Arc<Core>, child: AgentInfo, parent: AgentId, summary: Stri
     // parent reads, and "@child finished" is the part it needs.
     let text = format!("{} your helper {} finished: {summary}", at_name(&parent.spec.name), at_name(&child.spec.name));
     let msg = crate::agents::text_message(parent.category, parent.room, Author::Agent(child.id), &text);
-    post_and_wake(&core, &child, &parent, msg).await;
+    let asked = waiter.is_some();
+    if let Some(tx) = waiter
+        && tx.send(summary).is_ok()
+    {
+        core.publish(Event::MessageCreated(msg));
+        return;
+    }
+    post_and_wake(&core, &child, &parent, msg, asked).await;
 }
 
 /// A finished (or failed) answer of a spawned child in its own room: `(child, parent)`.
@@ -648,11 +1414,18 @@ async fn relay_media(core: Arc<Core>, child: AgentInfo, parent: AgentId, message
         (_, true) => format!("{who} your helper {kid} finished without a file: {}", if words.is_empty() { "(no answer)" } else { words.as_str() }),
         (_, false) => format!("{who} your helper {kid} finished: {}", if words.is_empty() { "(no text)" } else { words.as_str() }),
     };
+    // The owner sees what was asked next to what came back.
+    if let Some(prompt) = prompt_before(&core, child.room, message, child.id) {
+        text.push_str(&format!("\nPrompt: {prompt}"));
+    }
     if !saved.is_empty() {
         text.push_str("\n\nFiles in your working copy:");
         for (a, r) in &saved {
             match r {
-                Ok(path) => text.push_str(&format!("\n- {path} ({}, {})", a.mime, mlc_protocol::attachment::human_size(a.size))),
+                Ok(f) => {
+                    text.push('\n');
+                    text.push_str(&file_line(f));
+                }
                 Err(why) => text.push_str(&format!("\n- {}: not saved ({why}); it is attached to this message", a.name)),
             }
         }
@@ -660,7 +1433,7 @@ async fn relay_media(core: Arc<Core>, child: AgentInfo, parent: AgentId, message
     save_outcome(&core, child.id, &Outcome { summary: text.clone(), done: true, ms: now_ms() });
     let mut out = crate::agents::text_message(parent.category, parent.room, Author::Agent(child.id), &text);
     out.parts.extend(files.into_iter().map(|attachment| Part::Attachment { attachment }));
-    post_and_wake(&core, &child, &parent, out).await;
+    post_and_wake(&core, &child, &parent, out, false).await;
 }
 
 /// A file name that is safe to create: letters, digits, `.`, `-`, `_`; no leading dot; a short stem, the extension
@@ -724,8 +1497,9 @@ fn write_new(dir: &std::path::Path, name: &str, data: &[u8]) -> std::io::Result<
     Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "too many files of that name"))
 }
 
-/// Each attachment written into `root/generated/<folder>/`: the path relative to `root`, or why not.
-fn save_files(dir: &std::path::Path, root: &std::path::Path, folder: &str, files: &[Attachment], read_only: bool) -> Vec<(Attachment, std::result::Result<String, String>)> {
+/// Each attachment written into `root/generated/<folder>/` under its own name: the file (path relative to `root`),
+/// or why not. For answers no request of the ledger asked for.
+fn save_files(dir: &std::path::Path, root: &std::path::Path, folder: &str, files: &[Attachment], read_only: bool) -> Vec<(Attachment, std::result::Result<SavedFile, String>)> {
     if files.is_empty() {
         return Vec::new();
     }
@@ -737,7 +1511,7 @@ fn save_files(dir: &std::path::Path, root: &std::path::Path, folder: &str, files
             let r = target.clone().and_then(|t| {
                 let (_, data) = crate::attachments::read(dir, &a.id).map_err(|e| e.message)?;
                 let name = write_new(&t, &safe_file_name(&a.name), &data).map_err(|e| e.to_string())?;
-                Ok(format!("{GENERATED_DIR}/{folder}/{name}"))
+                Ok(saved_file(format!("{GENERATED_DIR}/{folder}/{name}"), a, &data))
             });
             if let Err(why) = &r {
                 tracing::warn!("a file of {folder} was not saved into the parent's working copy: {why}");
@@ -747,8 +1521,9 @@ fn save_files(dir: &std::path::Path, root: &std::path::Path, folder: &str, files
         .collect()
 }
 
-/// Show `msg` (posted in the parent's room as the child) and wake the parent with it.
-async fn post_and_wake(core: &Arc<Core>, child: &AgentInfo, parent: &AgentInfo, msg: Message) {
+/// Show `msg` (posted in the parent's room as the child) and wake the parent with it. `asked`: it answers the
+/// parent's own request, so it cannot be part of a loop and is not counted against the forward limit.
+async fn post_and_wake(core: &Arc<Core>, child: &AgentInfo, parent: &AgentInfo, msg: Message, asked: bool) {
     core.publish(Event::MessageCreated(msg.clone()));
     // While quiesced for an update no turn may start. Like an agent's hand-off (`quiesce::hold_forward`), the summary
     // is shown now and the parent is woken at `Resume`; a restart ends the wait with the process.
@@ -759,7 +1534,7 @@ async fn post_and_wake(core: &Arc<Core>, child: &AgentInfo, parent: &AgentInfo, 
         tokio::time::sleep(QUIESCED_POLL).await;
     }
     // The same guard as agent-to-agent forwards: a child that finishes in a loop cannot wake its parent in one.
-    if !core.may_forward(child.id, parent.id) {
+    if !asked && !core.may_forward(child.id, parent.id) {
         return;
     }
     let Ok(parent) = core.agent_info(parent.id) else { return };
@@ -1130,11 +1905,16 @@ mod tests {
         f.daemon.shutdown().await;
     }
 
-    /// `custom:painter` lists one model, `pic`, that makes images and drives no tools; every answer is a PNG and a
-    /// line of text.
+    /// `custom:painter` lists one model, `pic`, that makes images, takes images in and drives no tools; every answer
+    /// is a file and a line of text. The line says what it was shown ("saw 2 images: a.png, b.png") when its last
+    /// user turn carried files; "jpeg" in the prompt gets a JPEG, "slowly" an answer after 1.5 s, "break" a failure.
     struct Painter;
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x02\0\0\0\x90wS\xde";
+    /// 32 x 16, with an alpha channel (colour type 6).
+    const PNG_ALPHA: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x20\0\0\0\x10\x08\x06\0\0\0\0\0\0\0";
+    /// The start of a 32 x 16 JPEG (SOF0).
+    const JPEG: &[u8] = b"\xff\xd8\xff\xe0\0\x10JFIF\0\x01\x01\0\0\x01\0\x01\0\0\xff\xc0\0\x11\x08\0\x10\0\x20\x03\x01\x22\0\x02\x11\x01\x03\x11\x01\xff\xd9";
 
     #[async_trait::async_trait]
     impl mlc_llm::ChatBackend for Painter {
@@ -1142,27 +1922,60 @@ mod tests {
         async fn models(&self) -> mlc_llm::LlmResult<Vec<ModelInfo>> {
             let mut pic = ModelInfo { provider: self.provider(), id: "pic".into(), display_name: "Pic".into(), context_window: 32_000, supports_reasoning: false, caps: Default::default() };
             pic.caps.tools = Some(false);
+            pic.caps.vision = true;
+            pic.caps.input_modalities = vec!["text".into(), "image".into()];
             pic.caps.output_modalities = vec!["image".into(), "text".into()];
             Ok(vec![pic])
         }
         async fn stream(&self, req: mlc_llm::ChatRequest) -> mlc_llm::LlmResult<futures::stream::BoxStream<'static, mlc_llm::LlmResult<mlc_llm::ChatEvent>>> {
             use mlc_llm::ChatEvent as E;
-            let asked = req.turns.iter().any(|m| m.content.iter().any(|c| matches!(c, mlc_llm::Content::Text { text } if text.contains("banana"))));
-            let events = vec![
-                Ok(E::TextDelta { text: if asked { "A ripe banana on a plate.".into() } else { "Nothing to draw.".into() } }),
-                Ok(E::Media { mime: "image/png".into(), name: None, data: PNG.to_vec() }),
-                Ok(E::Done { stop: mlc_llm::StopReason::EndTurn }),
-            ];
+            let last = req.turns.iter().rev().find(|t| t.content.iter().any(|c| matches!(c, mlc_llm::Content::Text { .. } | mlc_llm::Content::Media(_))));
+            let said = |w: &str| last.is_some_and(|t| t.content.iter().any(|c| matches!(c, mlc_llm::Content::Text { text } if text.contains(w))));
+            let media: Vec<String> = last.map(|t| t.content.iter().filter_map(|c| if let mlc_llm::Content::Media(m) = c { Some(format!("{} ({})", m.name, m.mime)) } else { None }).collect()).unwrap_or_default();
+            if said("slowly") {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+            }
+            if said("break") {
+                return Err(mlc_llm::LlmError::Http { status: 400, body: "the painter broke".into() });
+            }
+            let text = if !media.is_empty() {
+                format!("saw {} images: {}", media.len(), media.join(", "))
+            } else if said("banana") {
+                "A ripe banana on a plate.".into()
+            } else {
+                "Nothing to draw.".into()
+            };
+            let (mime, data) = if said("jpeg") { ("image/jpeg", JPEG) } else if said("alpha") { ("image/png", PNG_ALPHA) } else { ("image/png", PNG) };
+            let events = vec![Ok(E::TextDelta { text }), Ok(E::Media { mime: mime.into(), name: None, data: data.to_vec() }), Ok(E::Done { stop: mlc_llm::StopReason::EndTurn })];
             Ok(Box::pin(futures::stream::iter(events)))
         }
+    }
+
+    fn with_painter(f: &Fixture) { f.core.backends.write().insert(ProviderId::Custom("painter".into()), mlc_llm::Backend::Chat(Arc::new(Painter))); }
+
+    fn pic(task: &str) -> SpawnChild { SpawnChild { name: Some("pix".into()), model: Some("custom:painter:pic".into()), wait: Some(false), ..ask(task) } }
+
+    fn req(agent: &str, text: &str) -> AskChild { AskChild { agent: agent.into(), text: text.into(), ..Default::default() } }
+
+    /// Messages of `author` in `room` whose text contains `what`.
+    fn count(f: &Fixture, room: Room, author: AgentId, what: &str) -> usize { f.history(room).iter().filter(|m| m.author == Author::Agent(author) && m.text().contains(what)).count() }
+
+    /// The parent and its image child `@pix`, after the child's first answer was reported.
+    async fn painter_family(f: &Fixture) -> (AgentInfo, AgentInfo) {
+        with_painter(f);
+        let parent = f.agent("cook").await;
+        let child = spawn_child(&f.core, &ctx(&parent), pic("Draw a banana.")).await.unwrap();
+        let info = f.core.agent_info(child.agent).unwrap();
+        f.until("the first report", |f| count(f, parent.room, info.id, "your helper @pix") == 1).await;
+        (parent, info)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn an_image_childs_files_land_in_the_parents_working_copy_and_the_parent_is_told_where() {
         let f = fixture().await;
-        f.core.backends.write().insert(ProviderId::Custom("painter".into()), mlc_llm::Backend::Chat(Arc::new(Painter)));
+        with_painter(&f);
         let parent = f.agent("cook").await;
-        let req = SpawnChild { name: Some("banana".into()), model: Some("custom:painter:pic".into()), ..ask("Draw a banana for the menu page.") };
+        let req = SpawnChild { name: Some("banana".into()), model: Some("custom:painter:pic".into()), wait: Some(false), ..ask("Draw a banana for the menu page.") };
         let child = spawn_child(&f.core, &ctx(&parent), req).await.unwrap();
         let info = f.core.agent_info(child.agent).unwrap();
         // The child is told it has no tools and that its files go to the parent (not to call finish_task).
@@ -1174,13 +1987,15 @@ mod tests {
         let report = report(&f).unwrap();
         let text = report.text();
         assert!(text.starts_with("@cook your helper @banana finished: A ripe banana on a plate."), "{text}");
+        assert!(text.contains("\nPrompt: Draw a banana for the menu page.\n") && !text.contains("You have no tools"), "{text}");
         let line = text.lines().find(|l| l.starts_with("- generated/banana/")).unwrap_or_else(|| panic!("no path in {text}"));
         let rel = line.trim_start_matches("- ").split(' ').next().unwrap();
-        assert!(rel.ends_with(".png") && line.contains("(image/png, "), "{line}");
+        assert_eq!(rel, "generated/banana/001.png", "the request's number names the file");
+        assert!(line.contains("(image/png, 1×1, no transparency, "), "{line}");
         assert_eq!(std::fs::read(parent.workdir.join(rel)).unwrap(), PNG, "the bytes the model sent, as a file in the parent's copy");
         assert!(report.parts.iter().any(|p| matches!(p, Part::Attachment { attachment } if attachment.mime == "image/png")), "the file is attached too");
         // No bytes in the words a model reads.
-        assert!(!text.contains("PNG\r\n") && text.len() < 600, "{text}");
+        assert!(!text.contains("PNG\r\n") && text.len() < 700, "{text}");
         // The parent was woken with the report (the mock echoes what it got).
         f.until("the parent's turn on the report", |f| f.history(parent.room).iter().any(|m| m.author == Author::Agent(parent.id) && m.text().contains("generated/banana/"))).await;
         let listed = children(&f.core, &ctx(&parent)).await.unwrap();
@@ -1191,7 +2006,7 @@ mod tests {
         let before: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
         let stored = crate::attachments::add_as(&crate::attachments::dir(&f.core), AttachmentSource::Bytes { name: before[0].to_string_lossy().into_owned(), data: PNG.to_vec() }, 1 << 20, Some("image/png")).unwrap();
         let again = save_files(&crate::attachments::dir(&f.core), &parent.workdir, "banana", std::slice::from_ref(&stored), false);
-        let path = again[0].1.clone().unwrap();
+        let path = again[0].1.clone().unwrap().path;
         assert_ne!(std::path::Path::new(&path).file_name().unwrap(), before[0].as_os_str(), "a new name: {path}");
         let elsewhere = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(elsewhere.path(), parent.workdir.join("generated/evil")).unwrap();
@@ -1199,5 +2014,254 @@ mod tests {
         assert!(refused[0].1.as_ref().is_err_and(|e| e.contains("not a plain folder")), "{refused:?}");
         assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
         f.daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ask_child_reaches_the_same_child_with_its_references_and_waits_for_the_report() {
+        let f = fixture().await;
+        let (parent, kid) = painter_family(&f).await;
+        std::fs::create_dir_all(parent.workdir.join("art")).unwrap();
+        std::fs::write(parent.workdir.join("art/master.png"), PNG_ALPHA).unwrap();
+        let c = ctx(&parent);
+
+        // Waits by default for an image child; the reference reaches the model as an image.
+        let r = ask_child(&f.core, &c, AskChild { files: vec!["art/master.png".into()], ..req("@pix", "Redraw it in blue.") }).await.unwrap();
+        assert!(r.complete && r.request == 2, "{r:?}");
+        assert_eq!(r.child.agent, kid.id);
+        assert!(r.words.contains("saw 1 images: master.png (image/png)"), "{}", r.words);
+        assert_eq!(r.files.len(), 1);
+        assert_eq!(r.files[0].path, "generated/pix/002.png");
+        assert_eq!((r.files[0].width, r.files[0].height, r.files[0].alpha), (1, 1, Some(false)));
+        assert_eq!(r.attachments.len(), 1);
+        assert_eq!(std::fs::read(parent.workdir.join("generated/pix/002.png")).unwrap(), PNG);
+        // The request is in the child's thread, from the parent, with the file attached.
+        let asked = f.history(kid.room).into_iter().find(|m| m.author == Author::Agent(parent.id) && m.text().starts_with("Request 2 from @cook: Redraw it in blue.")).expect("the request");
+        assert!(asked.parts.iter().any(|p| matches!(p, Part::Attachment { attachment } if attachment.name == "master.png")));
+        // The report is shown in the parent's room with the prompt, but the parent is not woken by it.
+        f.until("the report shown", |f| count(f, parent.room, kid.id, "Prompt: Redraw it in blue.") == 1).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(count(&f, parent.room, parent.id, "002.png"), 0, "a waited report starts no turn");
+
+        // A second spawn on the image model is the next request to the same child.
+        let again = spawn_child(&f.core, &c, SpawnChild { model: Some("custom:painter:pic".into()), wait: Some(true), ..ask("A pear, please.") }).await.unwrap();
+        assert_eq!((again.agent, again.status.as_str()), (kid.id, "finished"));
+        assert!(again.summary.as_deref().is_some_and(|s| s.contains("generated/pix/003.png") && s.contains("Prompt: A pear, please.")), "{again:?}");
+        assert_eq!(children(&f.core, &c).await.unwrap().len(), 1, "still one child");
+        f.daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn files_outside_the_working_copy_are_refused_and_nothing_is_asked() {
+        let f = fixture().await;
+        let (parent, kid) = painter_family(&f).await;
+        let c = ctx(&parent);
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.png"), PNG).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("secret.png"), parent.workdir.join("link.png")).unwrap();
+        let before = f.history(kid.room).len();
+        for path in [outside.path().join("secret.png").to_string_lossy().into_owned(), "../secret.png".into(), ".git/HEAD".into(), "link.png".into(), "nope.png".into()] {
+            let e = ask_child(&f.core, &c, AskChild { files: vec![path.clone()], ..req("pix", "Use this.") }).await.unwrap_err().to_string();
+            assert!(e.starts_with("files: "), "{path}: {e}");
+        }
+        let nine = AskChild { files: vec!["a.png".into(); 9], ..req("pix", "x") };
+        assert!(ask_child(&f.core, &c, nine).await.unwrap_err().to_string().contains("at most 8 files"));
+        for (bad, says) in [(Some(0u8), "variants must be 1 to 4"), (Some(5), "variants must be 1 to 4")] {
+            assert!(ask_child(&f.core, &c, AskChild { variants: bad, ..req("pix", "x") }).await.unwrap_err().to_string().contains(says));
+        }
+        for bad in ["/etc/x.png", "../x.png", "a/../../x.png", ".git/x.png", "  "] {
+            assert!(ask_child(&f.core, &c, AskChild { save_as: Some(bad.into()), ..req("pix", "x") }).await.unwrap_err().to_string().contains("save_as"), "{bad}");
+        }
+        assert_eq!(f.history(kid.room).len(), before, "no request was posted");
+        f.daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn save_as_names_the_file_never_overwrites_and_takes_the_real_extension() {
+        let f = fixture().await;
+        let (parent, _kid) = painter_family(&f).await;
+        let c = ctx(&parent);
+        let save = |text: &str| AskChild { save_as: Some("out/split/eye.png".into()), ..req("@pix", text) };
+        let r = ask_child(&f.core, &c, save("An eye with alpha.")).await.unwrap();
+        assert_eq!(r.files[0].path, "out/split/eye.png");
+        assert_eq!(std::fs::read(parent.workdir.join("out/split/eye.png")).unwrap(), PNG_ALPHA, "the bytes the model sent");
+        assert_eq!((r.files[0].width, r.files[0].height, r.files[0].alpha), (32, 16, Some(true)));
+        let r = ask_child(&f.core, &c, save("Again.")).await.unwrap();
+        assert_eq!(r.files[0].path, "out/split/eye-2.png");
+        let r = ask_child(&f.core, &c, save("As a jpeg.")).await.unwrap();
+        assert_eq!(r.files[0].path, "out/split/eye.jpg");
+        assert_eq!((r.files[0].mime.as_str(), r.files[0].width, r.files[0].height, r.files[0].alpha), ("image/jpeg", 32, 16, Some(false)));
+        f.until("the report shown with the file's facts", |f| count(f, parent.room, _kid.id, "- out/split/eye.jpg (image/jpeg, 32×16, no transparency, ") == 1).await;
+        // A planted link in the way is not followed.
+        let elsewhere = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), parent.workdir.join("trap")).unwrap();
+        let r = ask_child(&f.core, &c, AskChild { save_as: Some("trap/x.png".into()), ..req("pix", "x") }).await.unwrap();
+        assert!(!r.complete && r.files.is_empty() && r.failed[0].contains("not saved"), "{r:?}");
+        assert_eq!(r.attachments.len(), 1, "still attached");
+        assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+        f.daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn variants_are_separate_turns_with_one_report() {
+        let f = fixture().await;
+        let (parent, kid) = painter_family(&f).await;
+        let turns = |f: &Fixture| f.history(kid.room).iter().filter(|m| m.author == Author::Agent(kid.id)).count();
+        let before = turns(&f);
+        let r = ask_child(&f.core, &ctx(&parent), AskChild { variants: Some(3), wait: Some(false), ..req("pix", "Three hats.") }).await.unwrap();
+        assert!(!r.complete && r.files.is_empty(), "not waited");
+        f.until("one combined report", |f| count(f, parent.room, kid.id, "Prompt: Three hats.") == 1).await;
+        assert_eq!(turns(&f), before + 3);
+        for k in 1..=3 {
+            assert!(parent.workdir.join(format!("generated/pix/002-v{k}.png")).is_file(), "v{k}");
+            assert_eq!(count(&f, kid.room, parent.id, &format!("Version {k} of 3: make it differ")), 1);
+        }
+        let report = f.history(parent.room).into_iter().find(|m| m.author == Author::Agent(kid.id) && m.text().contains("Three hats")).unwrap();
+        assert_eq!(report.parts.iter().filter(|p| matches!(p, Part::Attachment { .. })).count(), 3);
+        assert!(report.text().contains("v3: Nothing to draw."), "{}", report.text());
+        // Not waited: the report wakes the parent (the mock echoes it).
+        f.until("the parent's turn on the report", |f| count(f, parent.room, parent.id, "002-v3.png") == 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(count(&f, parent.room, kid.id, "Prompt: Three hats."), 1, "one report, not three");
+        f.daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_wait_that_times_out_gives_a_partial_report_and_the_rest_wakes_the_parent() {
+        let f = fixture().await;
+        let (parent, _kid) = painter_family(&f).await;
+        let r = ask_child(&f.core, &ctx(&parent), AskChild { timeout_s: Some(1), ..req("pix", "Paint slowly.") }).await.unwrap();
+        assert!(!r.complete && r.files.is_empty() && r.request == 2, "{r:?}");
+        f.until("the late report wakes the parent", |f| count(f, parent.room, parent.id, "generated/pix/002.png") == 1).await;
+        f.daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn reports_to_requests_all_wake_the_parent_past_the_forward_limit() {
+        let f = fixture().await;
+        let (parent, kid) = painter_family(&f).await;
+        let c = ctx(&parent);
+        for i in 0..8 {
+            ask_child(&f.core, &c, AskChild { wait: Some(false), ..req("pix", &format!("Quick sketch {i}.")) }).await.unwrap();
+        }
+        f.until("eight reports", |f| count(f, parent.room, kid.id, "Prompt: Quick sketch") == 8).await;
+        f.until("eight parent turns on them", |f| (0..8).all(|i| count(f, parent.room, parent.id, &format!("Prompt: Quick sketch {i}.")) >= 1)).await;
+        f.daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_child_that_was_turned_off_is_brought_back_for_a_request() {
+        let f = fixture().await;
+        let (parent, kid) = painter_family(&f).await;
+        f.core.turn_off(kid.id, None).await.unwrap();
+        assert!(!f.core.effective_state(&f.core.agent_info(kid.id).unwrap()).lifecycle().is_online());
+        let r = ask_child(&f.core, &ctx(&parent), req("pix", "Back to work.")).await.unwrap();
+        assert!(r.complete && r.files[0].path == "generated/pix/002.png", "{r:?}");
+        f.daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn only_ones_own_live_children_can_be_asked() {
+        let f = fixture().await;
+        let (parent, kid) = painter_family(&f).await;
+        let stranger = f.agent("stranger").await;
+        let e = ask_child(&f.core, &ctx(&stranger), req("pix", "x")).await.unwrap_err().to_string();
+        assert!(e.contains("@pix is not your helper"), "{e}");
+        let e = ask_child(&f.core, &ctx(&parent), req("@stranger", "x")).await.unwrap_err().to_string();
+        assert!(e.contains("not your helper"), "{e}");
+        let e = ask_child(&f.core, &ctx(&parent), req("@ghost", "x")).await.unwrap_err().to_string();
+        assert!(e.contains("no helper @ghost"), "{e}");
+        assert!(ask_child(&f.core, &ctx(&parent), req("pix", "  ")).await.unwrap_err().to_string().contains("text is empty"));
+        crate::tuning::update_meta(&f.core, kid.id, |m| m.fired = Some(Fired { reason: "done".into(), by: None, ms: now_ms() }));
+        let e = ask_child(&f.core, &ctx(&parent), req("pix", "x")).await.unwrap_err().to_string();
+        assert!(e.contains("was let go"), "{e}");
+        f.daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_worker_child_answers_a_request_with_its_finish_summary() {
+        let f = fixture().await;
+        let parent = f.agent("boss").await;
+        let kid = spawn_child(&f.core, &ctx(&parent), SpawnChild { name: Some("scout".into()), ..ask("Look around.") }).await.unwrap();
+        let kid_info = f.core.agent_info(kid.agent).unwrap();
+        f.until("the child's first turn", |f| said_by(f, kid_info.room, kid_info.id)).await;
+        let e = ask_child(&f.core, &ctx(&parent), AskChild { save_as: Some("x.png".into()), ..req("scout", "x") }).await.unwrap_err().to_string();
+        assert!(e.contains("not an image agent"), "{e}");
+        let (core, kctx) = (f.core.clone(), ctx(&kid_info));
+        let room = kid_info.room;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            core.post_agent_message(&kctx, room, &format!("{FINISH_PREFIX}Found 3 crates."));
+        });
+        let r = ask_child(&f.core, &ctx(&parent), AskChild { wait: Some(true), timeout_s: Some(20), ..req("scout", "Count the crates.") }).await.unwrap();
+        assert!(r.complete && r.words == "Found 3 crates." && r.request == 2, "{r:?}");
+        assert_eq!(count(&f, kid_info.room, parent.id, "Request 2 from @boss: Count the crates."), 1);
+        f.until("the summary shown", |f| count(f, parent.room, kid_info.id, "Found 3 crates.") == 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(count(&f, parent.room, parent.id, "Found 3 crates."), 0, "a waited summary starts no turn");
+        f.daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_answer_nobody_asked_for_is_relayed_with_the_prompt_before_it() {
+        let f = fixture().await;
+        let (parent, kid) = painter_family(&f).await;
+        // The owner writes in the child's thread: the answer is relayed with the owner's words as the prompt.
+        f.core.post_human(kid.room, "Make a lemon now.", Vec::new(), false).unwrap();
+        f.until("the relay of the owner's request", |f| count(f, parent.room, kid.id, "Prompt: Make a lemon now.") == 1).await;
+        let long = format!("Paint {} and break", "a very long prompt ".repeat(60));
+        f.core.post_human(kid.room, &long, Vec::new(), false).unwrap();
+        f.until("the relay of a failure", |f| count(f, parent.room, kid.id, "failed:") == 1).await;
+        let failed = f.history(parent.room).into_iter().find(|m| m.author == Author::Agent(kid.id) && m.text().contains("failed:")).unwrap().text();
+        let prompt = failed.lines().find_map(|l| l.strip_prefix("Prompt: ")).expect("the prompt line");
+        assert!(prompt.starts_with("Paint a very long prompt") && prompt.chars().count() == PROMPT_CHARS + 1 && prompt.ends_with('…'), "{prompt}");
+        f.daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_model_that_makes_images_gets_larger_input_images() {
+        let f = fixture().await;
+        let (parent, kid) = painter_family(&f).await;
+        assert_eq!(crate::perceive::image_limits(&f.core, &ctx(&kid)).await, (2048, 4_000_000));
+        assert_eq!(crate::perceive::image_limits(&f.core, &ctx(&parent)).await, (crate::perceive::MAX_INPUT_IMAGE_EDGE, crate::perceive::MAX_INPUT_IMAGE_PIXELS));
+        f.daemon.shutdown().await;
+    }
+
+    #[test]
+    fn save_as_and_prompts_are_cleaned() {
+        assert_eq!(check_save_as(" out//split/./eye.png ").unwrap(), "out/split/eye.png");
+        assert_eq!(check_save_as("my eye?.png").unwrap(), "my-eye-.png");
+        for bad in ["", "/a.png", "~/a.png", "a/../b.png", "..", ".git/a.png", "a\\b.png", "a/.hidden/b.png"] {
+            assert!(check_save_as(bad).is_err(), "{bad:?}");
+        }
+        let me = "@kit";
+        let p = Pending {
+            n: 4,
+            parent: AgentId::new(),
+            parent_name: "kit".into(),
+            category: CategoryId::new(),
+            room: Room { channel: ChannelId::new(), thread: None },
+            first: false,
+            opts: RequestOpts { text: "Blue hair.".into(), files: Vec::new(), save_as: None, variants: 2, cut: false, memory: Vec::new() },
+            sent: 0,
+            asked: None,
+            reply: None,
+            delivering: false,
+            abandoned: false,
+            saved: Vec::new(),
+            attachments: Vec::new(),
+            failed: Vec::new(),
+            words: Vec::new(),
+            notes: Vec::new(),
+            waiter: None,
+        };
+        let t = request_text(&p, 2);
+        assert!(t.starts_with("Request 4 from @kit: Blue hair.\n\nVersion 2 of 2:") && t.ends_with(&format!("{me} is told where.")), "{t}");
+        assert_eq!(prompt_of(&t), "Blue hair.");
+        assert_eq!(prompt_of(&format!("Task from @kit: Draw\na fox.\n\n{MEDIA_SUFFIX_START}.")), "Draw a fox.");
+        assert_eq!(prompt_of("just words"), "just words");
+        let n = Naming { save_as: Some("a/b/eye.webp".into()), n: 7, k: 2, variants: 3 };
+        assert_eq!(n.place("pix"), (vec!["a".to_string(), "b".to_string()], "eye-v2".to_string()));
+        let n = Naming { save_as: None, n: 7, k: 1, variants: 1 };
+        assert_eq!(n.place("pix"), (vec!["generated".to_string(), "pix".to_string()], "007".to_string()));
     }
 }

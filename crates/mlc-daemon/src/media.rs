@@ -230,44 +230,74 @@ pub(crate) async fn send_media(core: &Arc<Core>, ctx: &AgentCtx, req: SendMediaI
 }
 
 pub(crate) fn send_media_blocking(core: &Core, ctx: &AgentCtx, req: &SendMediaInput) -> ToolReply {
-    let path = req.path.trim();
-    if path.is_empty() || path.contains('\0') {
-        return ToolReply::error("`path` must be a file of your workspace");
-    }
-    let wreal = match work_root(ctx) {
-        Ok(w) => w,
+    let (a, renamed) = match store_workspace_file(core, ctx, &req.path, req.name.as_deref()) {
+        Ok(r) => r,
         Err(e) => return ToolReply::error(e),
     };
-    let cand = if Path::new(path).is_absolute() { PathBuf::from(path) } else { ctx.workdir.join(path) };
-    // Symlinks are resolved first, then the resolved path is judged (a `..` after a link is applied physically).
-    let real = real_path(&cand);
-    if let Some(why) = refuse_location(core, &wreal, &real).or_else(|| core.is_secret(&cand).then_some("a credential location")) {
-        return ToolReply::error(format!("{path} is {why}; only files of your own working copy can be sent"));
-    }
-    let max = size_cap(core);
-    let data = match read_regular(core, &wreal, &real, path, max) {
-        Ok(d) => d,
-        Err(e) => return ToolReply::error(e),
-    };
-    if data.is_empty() {
-        return ToolReply::error(format!("{path} is empty"));
-    }
-    let want = req.name.as_deref().map(|n| att::clean_name(n, "")).filter(|n| !n.is_empty());
-    let own = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let name = att::clean_name(want.as_deref().unwrap_or(&own), "file");
-    let (mime, name, renamed) = decide(&name, &data[..data.len().min(att::SNIFF_BYTES)]);
-    let size = data.len() as u64;
-    let a = match attachments::add_as(&attachments::dir(core), AttachmentSource::Bytes { name, data }, max, Some(&mime)) {
-        Ok(a) => a,
-        Err(e) => return ToolReply::error(e.message),
-    };
-    // Its handle works for the category's agents at once, without a search of the messages.
-    attachments::remember(&attachments::dir(core), ctx.category, &a.id);
-    let mut text = format!("Sent {} ({}, {}) to the chat.", a.name, a.mime, att::human_size(size));
+    let mut text = format!("Sent {} ({}, {}) to the chat.", a.name, a.mime, att::human_size(a.size));
     if let Some(from) = renamed {
         text.push_str(&format!(" Note: the content of {from} is {}, not what its extension says; it is shown as {}.", a.mime, a.name));
     }
     ToolReply::done(text).with_attachments(vec![a])
+}
+
+/// Read a file of the agent's working copy with every check of `send_media` (links resolved first, `.git`, the
+/// skill shelves and credential locations refused, `O_NOFOLLOW` and a descriptor re-check, the size cap, the mime
+/// type from the bytes) and store it as an attachment of the agent's category. `name` overrides the shown name.
+/// Returns the attachment and, when the extension lied about the content, the name it had. Errors are sentences for
+/// the agent. Blocking.
+pub(crate) fn store_workspace_file(core: &Core, ctx: &AgentCtx, path: &str, name: Option<&str>) -> Result<(Attachment, Option<String>), String> {
+    let path = path.trim();
+    if path.is_empty() || path.contains('\0') {
+        return Err("`path` must be a file of your workspace".into());
+    }
+    let wreal = work_root(ctx)?;
+    let cand = if Path::new(path).is_absolute() { PathBuf::from(path) } else { ctx.workdir.join(path) };
+    // Symlinks are resolved first, then the resolved path is judged (a `..` after a link is applied physically).
+    let real = real_path(&cand);
+    if let Some(why) = refuse_location(core, &wreal, &real).or_else(|| core.is_secret(&cand).then_some("a credential location")) {
+        return Err(format!("{path} is {why}; only files of your own working copy can be sent"));
+    }
+    let max = size_cap(core);
+    let data = read_regular(core, &wreal, &real, path, max)?;
+    if data.is_empty() {
+        return Err(format!("{path} is empty"));
+    }
+    let want = name.map(|n| att::clean_name(n, "")).filter(|n| !n.is_empty());
+    let own = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = att::clean_name(want.as_deref().unwrap_or(&own), "file");
+    let (mime, name, renamed) = decide(&name, &data[..data.len().min(att::SNIFF_BYTES)]);
+    let a = attachments::add_as(&attachments::dir(core), AttachmentSource::Bytes { name, data }, max, Some(&mime)).map_err(|e| e.message)?;
+    // Its handle works for the category's agents at once, without a search of the messages.
+    attachments::remember(&attachments::dir(core), ctx.category, &a.id);
+    Ok((a, renamed))
+}
+
+/// Width, height and transparency of a PNG or JPEG (other formats: their size when known, transparency unknown).
+/// `alpha` is `Some(true)` when a PNG can hold transparent pixels (an alpha channel or a `tRNS` chunk), `Some(false)`
+/// for a PNG that cannot and for every JPEG. `None` when the bytes are not an image this can read.
+pub(crate) fn image_facts(data: &[u8]) -> Option<(u32, u32, Option<bool>)> {
+    let (w, h) = crate::perceive::image::dims(data)?;
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        // IHDR colour type: 4 grey + alpha, 6 RGBA; a palette or grey/RGB image is transparent only with tRNS.
+        let color = *data.get(25)?;
+        let mut alpha = matches!(color, 4 | 6);
+        let mut i = 8usize;
+        while !alpha && i + 8 <= data.len() {
+            let len = u32::from_be_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize;
+            match &data[i + 4..i + 8] {
+                b"tRNS" => alpha = true,
+                b"IDAT" | b"IEND" => break,
+                _ => {}
+            }
+            i = i.saturating_add(12).saturating_add(len);
+        }
+        return Some((w, h, Some(alpha)));
+    }
+    if data.starts_with(&[0xFF, 0xD8]) {
+        return Some((w, h, Some(false)));
+    }
+    Some((w, h, None))
 }
 
 // ──────────────────────────────── store_media ────────────────────────────────
@@ -567,6 +597,26 @@ mod tests {
     use mlc_protocol::media::{MediaEngine, MediaTool};
     use mlc_protocol::{CategoryId, ChannelId, Room};
     use std::os::unix::fs::{symlink, PermissionsExt};
+
+    #[test]
+    fn image_facts_read_size_and_transparency_from_the_header() {
+        let png = |color: u8, extra: &[u8]| {
+            let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x03\x60\0\0\x04\x80\x08".to_vec();
+            b.extend([color, 0, 0, 0, 0, 0, 0, 0]);
+            b.extend_from_slice(extra);
+            b
+        };
+        assert_eq!(image_facts(&png(2, b"")), Some((864, 1152, Some(false))));
+        assert_eq!(image_facts(&png(6, b"")), Some((864, 1152, Some(true))));
+        assert_eq!(image_facts(&png(4, b"")), Some((864, 1152, Some(true))));
+        // A palette image is transparent only with a tRNS chunk before the pixels.
+        assert_eq!(image_facts(&png(3, b"\0\0\0\x01tRNS\0\0\0\0\0")), Some((864, 1152, Some(true))));
+        assert_eq!(image_facts(&png(3, b"\0\0\0\x01IDAT\0\0\0\0\0\0\0\0\x01tRNS\0")), Some((864, 1152, Some(false))));
+        let jpeg = b"\xff\xd8\xff\xc0\0\x11\x08\0\x10\0\x20\x03\x01\x22\0\x02\x11\x01\x03\x11\x01\xff\xd9";
+        assert_eq!(image_facts(jpeg), Some((32, 16, Some(false))));
+        assert_eq!(image_facts(b"not an image at all"), None);
+        assert_eq!(image_facts(&png(6, b"")[..20]), None, "a cut header");
+    }
 
     // ── fixtures ──
 

@@ -40,6 +40,16 @@ use std::time::{Duration, SystemTime};
 // The values of capabilities.md §5 live in `mlc_protocol::media`; the names are kept here for the primitives.
 
 pub use mlc_protocol::media::{MAX_AUDIO_SECONDS, MAX_INPUT_IMAGE_BYTES, MAX_INPUT_IMAGE_EDGE, MAX_INPUT_IMAGE_PIXELS};
+/// The (edge, pixels) limits of an image given to `ctx`'s model: larger for a model that makes images (it edits what
+/// it is given, so it gets more detail: `mlc_protocol::media::input_image_limits`), the usual ones for every other.
+pub(crate) async fn image_limits(core: &crate::core::Core, ctx: &mlc_agent::AgentCtx) -> (u32, u64) {
+    let makes_media = match core.agent_info(ctx.agent) {
+        Ok(info) => crate::spawn::makes_media(core, &info.spec.provider, &info.spec.model).await,
+        Err(_) => false,
+    };
+    mlc_protocol::media::input_image_limits(makes_media)
+}
+
 /// WAV and MP3 up to this size go as they are; larger ones are re-encoded as 16 kHz mono WAV.
 pub const MAX_AUDIO_BYTES: usize = 20 * 1024 * 1024;
 

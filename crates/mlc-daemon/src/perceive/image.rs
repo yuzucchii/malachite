@@ -211,21 +211,30 @@ fn gif_animated(b: &[u8]) -> bool {
 /// An animated WebP (the `VP8X` animation flag).
 fn webp_animated(b: &[u8]) -> bool { b.get(12..16) == Some(b"VP8X") && b.get(20).is_some_and(|f| f & 0x02 != 0) }
 
+/// The default (edge, pixels) limits of an input image; models that make images get [`super::image_limits`]'s larger ones.
+pub const DEFAULT_LIMITS: (u32, u64) = (MAX_INPUT_IMAGE_EDGE, MAX_INPUT_IMAGE_PIXELS);
+
 /// Inside every model input limit.
-pub fn within_limits(width: u32, height: u32, bytes: usize) -> bool {
-    width > 0 && height > 0 && width <= MAX_INPUT_IMAGE_EDGE && height <= MAX_INPUT_IMAGE_EDGE && width as u64 * height as u64 <= MAX_INPUT_IMAGE_PIXELS && bytes <= MAX_INPUT_IMAGE_BYTES
+pub fn within_limits(width: u32, height: u32, bytes: usize) -> bool { within(width, height, bytes, DEFAULT_LIMITS) }
+
+/// Inside the (edge, pixels) limits and the byte limit.
+pub fn within(width: u32, height: u32, bytes: usize, (edge, pixels): (u32, u64)) -> bool {
+    width > 0 && height > 0 && width <= edge && height <= edge && width as u64 * height as u64 <= pixels && bytes <= MAX_INPUT_IMAGE_BYTES
 }
 
 /// The largest size with the same shape inside the edge and pixel limits (and never larger than the image).
-pub fn fit(width: u32, height: u32) -> (u32, u32) { fit_scaled(width, height, 1.0) }
+pub fn fit(width: u32, height: u32) -> (u32, u32) { fit_scaled(width, height, 1.0, DEFAULT_LIMITS) }
 
-fn fit_scaled(width: u32, height: u32, extra: f64) -> (u32, u32) {
+/// [`fit`] inside other (edge, pixels) limits.
+pub fn fit_within(width: u32, height: u32, limits: (u32, u64)) -> (u32, u32) { fit_scaled(width, height, 1.0, limits) }
+
+fn fit_scaled(width: u32, height: u32, extra: f64, (edge, pixels): (u32, u64)) -> (u32, u32) {
     let (w, h) = (width.max(1) as f64, height.max(1) as f64);
-    let s = (MAX_INPUT_IMAGE_EDGE as f64 / w.max(h)).min((MAX_INPUT_IMAGE_PIXELS as f64 / (w * h)).sqrt()).min(1.0) * extra;
+    let s = (edge as f64 / w.max(h)).min((pixels as f64 / (w * h)).sqrt()).min(1.0) * extra;
     // The epsilon keeps an edge-limited side at the limit exactly (1568/3000*3000 is 1567.999… in floating point).
     let mut tw = ((w * s + 1e-6).floor() as u32).max(1);
     let mut th = ((h * s + 1e-6).floor() as u32).max(1);
-    while tw as u64 * th as u64 > MAX_INPUT_IMAGE_PIXELS {
+    while tw as u64 * th as u64 > pixels {
         // Floating point at the edge of the limit.
         if tw >= th { tw -= 1 } else { th -= 1 }
     }
@@ -246,6 +255,11 @@ fn not_an_image(shown: &str, head: &[u8]) -> PerceiveError {
 /// Make `bytes` (an image named `name`, for messages) fit for a model: unchanged when it is a PNG or JPEG inside the
 /// limits, else converted and shrunk by `sips` (see the module documentation).
 pub async fn prepare_image(run: &Runner, bytes: Vec<u8>, name: &str) -> Result<PreparedImage, PerceiveError> {
+    prepare_image_within(run, bytes, name, DEFAULT_LIMITS).await
+}
+
+/// [`prepare_image`] for a model with other (edge, pixels) limits (a model that makes images takes larger ones).
+pub async fn prepare_image_within(run: &Runner, bytes: Vec<u8>, name: &str, limits: (u32, u64)) -> Result<PreparedImage, PerceiveError> {
     let shown = att::clean_name(name, "the image");
     if bytes.is_empty() {
         return Err(PerceiveError::Input(format!("{shown} is empty")));
@@ -262,7 +276,7 @@ pub async fn prepare_image(run: &Runner, bytes: Vec<u8>, name: &str) -> Result<P
     let known = dims(&bytes);
     if let Some((w, h)) = known
         && matches!(src, Src::Png | Src::Jpeg)
-        && within_limits(w, h, bytes.len())
+        && within(w, h, bytes.len(), limits)
     {
         let mime = if src == Src::Png { "image/png" } else { "image/jpeg" };
         return Ok(PreparedImage { mime: mime.into(), data: bytes, width: w, height: h, note: None });
@@ -288,7 +302,7 @@ pub async fn prepare_image(run: &Runner, bytes: Vec<u8>, name: &str) -> Result<P
     tries.extend([(false, 85, 1.0), (false, 70, 0.75), (false, 60, 0.5)]);
     let mut last_size = 0usize;
     for (png, quality, extra) in tries {
-        let (tw, th) = fit_scaled(w, h, extra);
+        let (tw, th) = fit_scaled(w, h, extra, limits);
         let out_name = if png { "out.png" } else { "out.jpg" };
         let mut args: Vec<String> = vec!["-s".into(), "format".into(), if png { "png" } else { "jpeg" }.into()];
         if !png {
@@ -308,7 +322,7 @@ pub async fn prepare_image(run: &Runner, bytes: Vec<u8>, name: &str) -> Result<P
         let Some((ow, oh)) = dims(&data) else {
             return Err(PerceiveError::Failed { tool: "sips", message: "its output has no readable size".into() });
         };
-        if within_limits(ow, oh, data.len()) {
+        if within(ow, oh, data.len(), limits) {
             return Ok(PreparedImage { mime: want.into(), width: ow, height: oh, note: Some(note(src, &bytes, png, (w, h), (ow, oh))), data });
         }
         last_size = data.len();
@@ -381,6 +395,14 @@ mod tests {
         // A wide strip is held by the edge, exactly.
         assert_eq!(fit(30000, 10).0, 1568);
         assert_eq!(fit(3000, 40), (1568, 20));
+        // A model that makes images takes the 1888x1248 character sheet as it is, and more pixels of a big one.
+        let media = mlc_protocol::media::input_image_limits(true);
+        assert!(within(1888, 1248, 1_000_000, media) && !within_limits(1888, 1248, 1_000_000));
+        assert_eq!(fit_within(1888, 1248, media), (1888, 1248));
+        assert_eq!(fit_within(4000, 3000, media), (2048, 1536), "held by the edge");
+        let (tw, th) = fit_within(3000, 3000, media);
+        assert!(tw == th && tw < 2048 && tw as u64 * th as u64 <= 4_000_000 && tw as u64 * th as u64 > 3_900_000, "held by the pixels: {tw}x{th}");
+        assert_eq!(fit_within(30000, 10, media).0, 2048);
         assert_eq!(mb(3_750_000), "3.75 MB");
         assert_eq!(mb(4_000_000), "4 MB");
     }

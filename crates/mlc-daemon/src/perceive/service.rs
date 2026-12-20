@@ -104,7 +104,7 @@ pub(crate) async fn prepare(core: &Arc<Core>, ctx: &AgentCtx, name: &str, mime: 
     let run = runner(core, ctx);
     match kind {
         InputKind::Image => {
-            let img = image::prepare_image(&run, data, &name).await.map_err(pe)?;
+            let img = image::prepare_image_within(&run, data, &name, super::image_limits(core, ctx).await).await.map_err(pe)?;
             let tokens = estimate_input_tokens(InputKind::Image, Some((img.width, img.height)), None, None);
             Ok(MediaInput::new(img.mime.clone(), renamed(&name, &img.mime), img.data).with_tokens(tokens))
         }

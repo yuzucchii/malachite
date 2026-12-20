@@ -355,6 +355,7 @@ impl AgentEnv for DaemonEnv {
     async fn effective(&self, ctx: &AgentCtx) -> EffectiveTuning { crate::tuning::effective(&self.core, ctx).await }
     fn spawn_enabled(&self) -> bool { crate::spawn::enabled(&self.core) }
     async fn spawn_child(&self, ctx: &AgentCtx, req: SpawnChild) -> Result<ChildInfo> { crate::spawn::spawn_child(&self.core, ctx, req).await }
+    async fn ask_child(&self, ctx: &AgentCtx, req: mlc_protocol::AskChild) -> Result<mlc_protocol::ChildReport> { crate::spawn::ask_child(&self.core, ctx, req).await }
     async fn children(&self, ctx: &AgentCtx) -> Result<Vec<ChildInfo>> { crate::spawn::children(&self.core, ctx).await }
     async fn fire_child(&self, ctx: &AgentCtx, child: &str, reason: &str) -> Result<ChildInfo> { crate::fire::fire_child(&self.core, ctx, child, reason).await }
     async fn start_workflow(&self, ctx: &AgentCtx, spec: WorkflowSpec) -> Result<WorkflowStatus> { crate::workflow::start_workflow(&self.core, ctx, spec).await }
