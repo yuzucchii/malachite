@@ -3,6 +3,7 @@
 
 use crate::actor::{Core, UserInput};
 use crate::chat::{auto_commit, finish_turn_status};
+use crate::limits;
 use crate::prompt::{coordinator_system_prompt, is_coordinator, PromptOptions, COORDINATOR_DISALLOWED_CLAUDE_TOOLS};
 use crate::tools::perceive::{self, Routes};
 use crate::tools::EXTERNAL_FINISH_TASK;
@@ -181,6 +182,15 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ExternalState, input: UserInp
     *core.shared.current.lock() = Some(w.id());
     core.set_state(AgentState::Thinking);
     let mut usage = Usage::default();
+    let provider = st.backend.provider();
+
+    // Over its dollar cap (an API-key session reports its cost), or while its account waits for a limit: the turn ends
+    // with the daemon's notice before the backend is started or asked (docs/specs/usage.md §4).
+    if let Some(notice) = core.env.spend_check(&ctx).await {
+        w.text(&limits::notice_text("", &notice));
+        finish_turn_status(core, &mut w, usage, MessageStatus::Complete);
+        return;
+    }
 
     // A skill was loaded since the session started: its prompt is fixed at start, so restart it (resumed).
     if st.session.is_some()
@@ -255,6 +265,13 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ExternalState, input: UserInp
         Some(Err(e)) => {
             // The process is probably gone; restart (with resume) next turn.
             st.session = None;
+            // Refused for a limit that lasts longer than a retry: a hold, not a failure.
+            if let Some(req) = limits::Limits::default().hold_for(&provider, &e, mlc_protocol::now_ms()) {
+                w.text(&limits::notice_text("", &limits::notice(&req, mlc_protocol::now_ms())));
+                core.env.limit_reached(&ctx, req).await;
+                finish_turn_status(core, &mut w, usage, MessageStatus::Complete);
+                return;
+            }
             let error = e.to_string();
             finish_turn_status(core, &mut w, usage, MessageStatus::Failed { error });
             return;
@@ -271,6 +288,9 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ExternalState, input: UserInp
     let mut waiting = false;
     let mut blocked_streak = 0u32;
     let mut session_broken = false;
+    // What Claude said about its limits this turn; a turn that fails after a window said it is at its limit is a hold.
+    let mut limits = limits::Limits::default();
+    let mut held: Option<crate::env::HoldRequest> = None;
     loop {
         let ev = if cancelled {
             match tokio::time::timeout(INTERRUPT_GRACE, stream.next()).await {
@@ -301,7 +321,10 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ExternalState, input: UserInp
             Some(Err(e)) => {
                 if !cancelled {
                     session_broken = true;
-                    status = MessageStatus::Failed { error: e.to_string() };
+                    match limits.hold_for(&provider, &e, mlc_protocol::now_ms()) {
+                        Some(req) => held = Some(req),
+                        None => status = MessageStatus::Failed { error: e.to_string() },
+                    }
                 }
                 break;
             }
@@ -345,11 +368,19 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ExternalState, input: UserInp
                     usage.output_tokens += u.output_tokens;
                     usage.cached_tokens += u.cached_tokens;
                 }
-                AgentEvent::Meter(_) => {} // A usage meter (docs/specs/usage.md): not content; not booked yet.
+                // What Claude says about the account's usage (docs/specs/usage.md §4): not content; the daemon books it.
+                AgentEvent::Meter(meter) => {
+                    limits.observe(&provider, &meter);
+                    core.env.record_meter(&ctx, meter).await;
+                }
                 AgentEvent::TurnDone { error } => {
                     if !cancelled
                         && let Some(error) = error {
-                            status = MessageStatus::Failed { error };
+                            // Refused after Claude said a window is at its limit: wait for the reset, not Failed.
+                            match limits.rejected() {
+                                Some(req) => held = Some(req),
+                                None => status = MessageStatus::Failed { error },
+                            }
                         }
                     break;
                 }
@@ -362,8 +393,15 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ExternalState, input: UserInp
             let _ = s.shutdown().await;
         }
 
+    if let Some(req) = &held {
+        w.text(&limits::notice_text(&w.msg.text(), &limits::notice(req, mlc_protocol::now_ms())));
+    }
     if (!cancelled || waiting) && core.opts.auto_commit {
         auto_commit(core, &mut w, &input.text).await;
+    }
+    // Before the turn ends, so the hold is in place when the agent goes idle.
+    if let Some(req) = held {
+        core.env.limit_reached(&ctx, req).await;
     }
     finish_turn_status(core, &mut w, usage, status);
     if let Some(summary) = finish {

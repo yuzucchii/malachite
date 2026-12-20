@@ -4,7 +4,7 @@
 use crate::actor::{ActorUi, Core, UserInput};
 use crate::env::AgentCtx;
 use crate::prompt::{is_coordinator, PromptOptions};
-use crate::{compaction, guard, inject};
+use crate::{compaction, guard, inject, limits};
 use crate::tools::perceive::{self, Routes};
 use crate::tools::{agent_tool_defs_for, first_line, run_tool};
 use crate::writer::{CancelToken, MessageWriter};
@@ -41,6 +41,8 @@ pub(crate) struct ChatState {
     /// The media routes from the model's own facts (`ModelCaps`), read once per model, for when the daemon resolved
     /// none.
     fallback: Option<(String, Routes)>,
+    /// What the provider said about its limits (docs/specs/usage.md §4).
+    limits: limits::Limits,
 }
 
 impl ChatState {
@@ -58,6 +60,7 @@ impl ChatState {
             skills_seen: None,
             media_refs: HashMap::new(),
             fallback: None,
+            limits: Default::default(),
         }
     }
 
@@ -103,6 +106,9 @@ enum Outcome {
     Done,
     /// Ended because the agent kept hitting things that wait for the owner (`HELD:` / `DENIED:` results in a row).
     Waiting,
+    /// Ended with a notice before a step the provider's limit or the agent's dollar cap would not let run
+    /// (docs/specs/usage.md §4).
+    Held,
     Cancelled,
     Failed(String),
 }
@@ -182,6 +188,8 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
     st.guard.begin_turn();
     st.compaction.this_turn = 0;
     st.media_refs.clear();
+    st.limits.begin_turn();
+    let provider = st.backend.provider();
     let routes = st.routes(core, &eff).await;
     if !st.loaded {
         st.loaded = true;
@@ -246,6 +254,8 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
     let mut generated = 0usize;
     // Set when the blocked-result counter says the owner has to act: nothing more runs, the turn ends.
     let mut waiting = false;
+    // A provider's limit ended the turn: the daemon holds the agent until the reset (docs/specs/usage.md §4).
+    let mut held: Option<crate::env::HoldRequest> = None;
 
     'steps: loop {
         if cancel.is_cancelled() {
@@ -255,6 +265,13 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         let max_steps = guard::max_steps(&eff, core.opts.max_steps);
         if step >= max_steps {
             w.text(&format!("\n\n_(Stopped after {max_steps} steps. Send a message to continue.)_"));
+            break;
+        }
+        // Asked before every model step (compaction's summary included): over its dollar cap, or while its account
+        // waits for a limit, nothing more runs and the turn ends with the daemon's notice.
+        if let Some(notice) = core.env.spend_check(&ctx0).await {
+            w.text(&limits::notice_text(&w.msg.text(), &notice));
+            outcome = Outcome::Held;
             break;
         }
         let ctx = core.ctx();
@@ -289,6 +306,13 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
             r = st.backend.stream(req) => r,
             _ = cancel.cancelled() => { outcome = Outcome::Cancelled; break; }
         };
+        // A limit that lasts longer than a retry: no retries are spent on it.
+        if let Err(e) = &started
+            && let Some(req) = st.limits.hold_for(&provider, e, mlc_protocol::now_ms())
+        {
+            held = Some(req);
+            break;
+        }
         let mut stream = match started {
             Ok(s) => s,
             Err(LlmError::ContextOverflow(_)) if !overflow_retried => {
@@ -353,7 +377,12 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
                         st.last_prompt_tokens = u.input_tokens + u.output_tokens;
                     }
                     ChatEvent::Done { .. } => break,
-                    ChatEvent::Meter(_) => {} // A usage meter (docs/specs/usage.md): not content; not booked yet.
+                    // What the provider says about the account's usage (docs/specs/usage.md §4): not content. The
+                    // daemon books it; a window at its limit makes a refused request a hold.
+                    ChatEvent::Meter(meter) => {
+                        st.limits.observe(&provider, &meter);
+                        core.env.record_meter(&ctx0, meter).await;
+                    }
                     // A file the model produced: stored and shown as an attachment of this message. It never enters the
                     // conversation text or the turns (the model cannot read it back, and it would not survive masking).
                     ChatEvent::Media { mime, name, data } => {
@@ -376,6 +405,16 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         }
         drop(stream);
 
+        if !was_cancelled
+            && let Some(e) = &stream_err
+            && let Some(req) = st.limits.hold_for(&provider, e, mlc_protocol::now_ms())
+        {
+            // Stopped by a limit: the text so far is kept, half-finished tool calls are dropped.
+            content.retain(|c| matches!(c, Content::Text { .. }));
+            if !content.is_empty() { st.transcript.push(Turn { role: Role::Assistant, content }); }
+            held = Some(req);
+            break;
+        }
         if let Some(LlmError::RateLimited { retry_after_ms, .. }) = &stream_err
             && !was_cancelled
             && content.is_empty()
@@ -563,6 +602,10 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         }
         core.set_state(AgentState::Thinking);
     }
+    if let Some(req) = &held {
+        w.text(&limits::notice_text(&w.msg.text(), &limits::notice(req, mlc_protocol::now_ms())));
+        outcome = Outcome::Held;
+    }
 
     if !matches!(outcome, Outcome::Cancelled) && core.opts.auto_commit {
         auto_commit(core, &mut w, &input.text).await;
@@ -574,6 +617,10 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
     stats.compactions = st.compaction.this_turn;
     stats.saved_tokens = compaction::saved(&st.compaction);
     core.env.record_stats(&ctx0, stats).await;
+    // Before the turn ends, so the hold is in place when the agent goes idle.
+    if let Some(req) = held {
+        core.env.limit_reached(&ctx0, req).await;
+    }
     finish_turn(core, &mut w, usage, outcome);
     if let Some(summary) = finish {
         *core.shared.finish.lock() = Some(summary);
@@ -664,7 +711,7 @@ pub(crate) fn finish_turn_status(core: &Core, w: &mut MessageWriter, usage: Usag
 
 fn finish_turn(core: &Core, w: &mut MessageWriter, usage: Usage, outcome: Outcome) {
     let status = match outcome {
-        Outcome::Done | Outcome::Waiting => MessageStatus::Complete,
+        Outcome::Done | Outcome::Waiting | Outcome::Held => MessageStatus::Complete,
         Outcome::Cancelled => MessageStatus::Cancelled,
         Outcome::Failed(error) => MessageStatus::Failed { error },
     };
