@@ -656,6 +656,20 @@ fn attach_hint(kinds: &[(InputKind, usize)], caps: &ResolvedCapabilities, servic
     (!said.is_empty()).then(|| AttachHint { text: said.join(" · "), unavailable, page })
 }
 
+/// The attach hint on an older mlcd (no capabilities requests): the UI's estimate knows no helpers, and the Settings
+/// that would add them are off there.
+const ATTACH_ESTIMATED: &str = "This model may not open these files itself: update mlcd to see how they reach it";
+
+/// [`attach_hint`] for the answer about an agent. An estimate (`estimated`, or the store's) names no helper and no
+/// fix: only that the model may not open some files itself.
+fn agent_attach_hint(kinds: &[(InputKind, usize)], caps: &AgentCapabilities, services: Option<&HarnessServices>, estimated: bool) -> Option<AttachHint> {
+    if caps.estimated || estimated {
+        let all_native = kinds.iter().all(|&(kind, _)| matches!(file_way(kind, caps, services), FileWay::Native));
+        return (!all_native).then(|| AttachHint { text: ATTACH_ESTIMATED.into(), unavailable: false, page: None });
+    }
+    attach_hint(kinds, caps, services)
+}
+
 fn squeeze(s: &str) -> String { s.trim_start().to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ") }
 
 fn dot(l: Lifecycle) -> DotStatus {
@@ -1663,7 +1677,8 @@ impl ChatWidget {
         }
         // Meanwhile the last answer for the same model stands (only a setting moved); another model's would mislead.
         let caps = known.filter(|(k, _)| k.0 == key.0 && k.1 == key.1).and_then(|(_, caps)| caps.as_ref())?;
-        attach_hint(&kinds, caps, self.store.read(cx).harness_services())
+        let s = self.store.read(cx);
+        agent_attach_hint(&kinds, caps, s.harness_services(), s.capabilities_estimated())
     }
 
     /// What the attach hint says now (`None`: no hint, or the agent's capabilities are not known yet).
@@ -1675,7 +1690,7 @@ impl ChatWidget {
         if key.0 != agent.spec.provider || key.1 != agent.spec.model {
             return None;
         }
-        attach_hint(&kinds, caps.as_ref()?, s.harness_services()).map(|h| h.text)
+        agent_attach_hint(&kinds, caps.as_ref()?, s.harness_services(), s.capabilities_estimated()).map(|h| h.text)
     }
 
     fn render_attach_hint(&self, hint: AttachHint, cx: &Context<Self>) -> AnyElement {
@@ -2671,6 +2686,22 @@ mod hold_and_hint_tests {
     fn services(vision: bool, audio: bool, file_text: bool) -> HarnessServices {
         let helper = HelperModel::new(ProviderId::Custom("vertex".into()), "gemini-3.5-flash").with_label("Gemini 3.5 Flash (Google Vertex)");
         HarnessServices { vision_helper: vision.then(|| helper.clone()), audio_helper: audio.then_some(helper), file_text, ..Default::default() }
+    }
+
+    #[test]
+    fn an_older_mlcd_gets_no_fix_it_cannot_make() {
+        let text_only = caps(&[(Capability::ImageIn, Resolution::Unavailable { fix: Some(fixes::VISION_HELPER.into()) }), (Capability::FileIn, native())]);
+        let estimate = AgentCapabilities { caps: text_only.clone(), estimated: true };
+        // Not "choose a vision helper in Settings → Models": that page cannot set one on an older mlcd.
+        let h = agent_attach_hint(&[(InputKind::Image, 1)], &estimate, None, false).unwrap();
+        assert_eq!((h.text.as_str(), h.unavailable, h.page), (ATTACH_ESTIMATED, false, None));
+        // What the model opens itself needs no hint, estimate or not.
+        assert_eq!(agent_attach_hint(&[(InputKind::Pdf, 1)], &estimate, None, false), None);
+        // The store's estimate counts too; mlcd's own answer keeps its fix.
+        let answered = AgentCapabilities { caps: text_only, estimated: false };
+        assert_eq!(agent_attach_hint(&[(InputKind::Image, 1)], &answered, None, true).map(|h| h.text).as_deref(), Some(ATTACH_ESTIMATED));
+        let h = agent_attach_hint(&[(InputKind::Image, 1)], &answered, None, false).unwrap();
+        assert!(h.unavailable && h.page.as_deref() == Some("Models"), "{h:?}");
     }
 
     #[test]
