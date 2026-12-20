@@ -64,6 +64,11 @@
 //!   `hold_status`, `hold_label`, `spend_text`, `next_usage_change`); actions `refresh_usage_status`,
 //!   `refresh_usage`, `resume_hold`, `cancel_hold`, `set_spend_cap`, `set_pause_on_warning` (`usage.rs`,
 //!   docs/specs/usage.md).
+//! * Image feed — [`StoreState::media_items`] ([`MediaItem`]): every image of a project's rooms, loaded or not,
+//!   newest first, one item per attachment (a relayed copy is the same item), captioned with its prompt; capped at
+//!   [`MAX_MEDIA_PER_CATEGORY`], [`StoreState::media_revision`]. Actions `load_media` (bounded history backfill),
+//!   `send_verdict` (a reject goes at once to the owning agent with the image and the note; approvals wait),
+//!   `send_approvals`, `mark_media_seen` (`media_feed.rs`).
 //! * [`UiPrefs`] — client-side preferences in [`StoreState::prefs`] with
 //!   `AppStore` setters; [`show_menu`] / [`ContextMenu`] — context menus
 //!   raised by nav and chat, handled by the app.
@@ -84,6 +89,7 @@ pub use capabilities::{
 };
 mod compat;
 mod daemon;
+mod media_feed;
 mod menu;
 mod mock;
 mod prefs;
@@ -102,6 +108,9 @@ pub use compat::{Banner, BannerAction, BannerSeverity, banner_for};
 pub use updates::{MLCD, ReleaseRollbackNotice, StaleNotice, UiFallbackNotice};
 pub use usage::{UsageState, Zone, clock_text, countdown_text, payer_name};
 pub use daemon::{DaemonOptions, DaemonSource, find_mlcd};
+pub use media_feed::{
+    MAX_CAPTION_CHARS, MAX_MEDIA_PER_CATEGORY, MEDIA_BACKFILL_PAGES, MEDIA_BACKFILL_ROOMS, MediaCopy, MediaItem, Verdict, VerdictPost, caption_of,
+};
 pub use menu::{ContextMenu, MenuHandler, Surface, show_menu};
 pub use mock::{MockOptions, MockSeed, MockSource};
 pub use queue::{Delivery, MAX_RECENT_DELIVERIES, QueueJob, QueueJobId, QueueMode, QueueSnapshot};

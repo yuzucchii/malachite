@@ -248,6 +248,8 @@ pub struct StoreState {
     pub skills: crate::skills::SkillsState,
     /// Usage meters, caps and the pause setting (see `usage.rs`); holds and spend ride on the agents' `meta`.
     pub usage: crate::usage::UsageState,
+    /// Every project's image feed and the owner's verdicts (see `media_feed.rs`).
+    pub(crate) media: crate::media_feed::MediaFeed,
     /// Requests the source answered as not implemented (see [`Self::can`]); only consulted for an mlcd that
     /// sent no `BuildInfo`.
     unsupported: HashSet<ManageAction>,
@@ -979,6 +981,10 @@ impl StoreState {
 
     /// Apply a pushed event.
     pub fn apply(&mut self, ev: &Event) -> Followup {
+        // Images of every room, shown or not (`media_feed.rs`).
+        if self.media.observe(ev) {
+            self.touch();
+        }
         match ev {
             Event::CategoryUpserted(c) => self.upsert_category(c.clone()),
             Event::CategoryDeleted { id } => {
