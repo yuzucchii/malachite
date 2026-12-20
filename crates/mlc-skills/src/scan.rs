@@ -24,6 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 
+#[derive(Default)]
 pub struct ScanOptions<'a> {
     /// The daemon's shell analysis (over `mlc_policy`); the built-in shell rules always run too.
     pub analyzer: Option<&'a dyn ShellAnalyzer>,
@@ -34,9 +35,6 @@ pub struct ScanOptions<'a> {
     pub prior: Vec<SkillFinding>,
 }
 
-impl Default for ScanOptions<'_> {
-    fn default() -> Self { ScanOptions { analyzer: None, now_ms: 0, home: None, prior: Vec::new() } }
-}
 
 pub struct Scanned {
     pub scan: SkillScan,
@@ -228,8 +226,8 @@ fn scan_text(rel: &str, text: &str, analyzer: Option<&dyn ShellAnalyzer>) -> Vec
     let mut dyn_exec_calls = false;
     for seg in segments(class, text) {
         let script_like = matches!(seg.kind, SegKind::Shell | SegKind::Code);
-        if seg.kind == SegKind::Shell {
-            if let Some(a) = analyzer {
+        if seg.kind == SegKind::Shell
+            && let Some(a) = analyzer {
                 let script = seg.raw.join("\n");
                 for mut f in a.analyze(&script) {
                     let rel_line = f.line.map(|l| l as usize).filter(|l| *l >= 1).unwrap_or(1);
@@ -241,7 +239,6 @@ fn scan_text(rel: &str, text: &str, analyzer: Option<&dyn ShellAnalyzer>) -> Vec
                     }
                 }
             }
-        }
         for (no, line) in logical_lines(&seg) {
             if line.len() > 20_000 {
                 // a line this long is not a script: skip the regexes (they are linear but there is no point)
@@ -253,11 +250,10 @@ fn scan_text(rel: &str, text: &str, analyzer: Option<&dyn ShellAnalyzer>) -> Vec
             }
             if let Some(p) = rules::eval_decode(&line).or_else(|| rules::eval_decode(&unquoted).map(|_| 0)) {
                 s.add_text("shell.eval-decode", SkillRisk::Harmful, no, &line, p, "decodes hidden text and runs it");
-            } else if script_like && decode_line.is_none() {
-                if let Some(p) = rules::has_decode(&line) {
+            } else if script_like && decode_line.is_none()
+                && let Some(p) = rules::has_decode(&line) {
                     decode_line = Some((no, p));
                 }
-            }
             for h in rules::hosts_in(&line) {
                 let class = rules::host_class(&h.0);
                 let key = h.0.to_ascii_lowercase();
@@ -283,11 +279,10 @@ fn scan_text(rel: &str, text: &str, analyzer: Option<&dyn ShellAnalyzer>) -> Vec
                 facts.secrets_hit = true;
                 s.add_text("secrets.env", SkillRisk::Caution, no, &line, p, "reads secrets from the environment");
             }
-            if facts.send.is_none() {
-                if let Some(p) = rules::net_send(&line) {
+            if facts.send.is_none()
+                && let Some(p) = rules::net_send(&line) {
                     facts.send = Some((no, line.clone(), p));
                 }
-            }
             if let Some(p) = rules::persistence(&line) {
                 s.add_text("persist.autorun", SkillRisk::Harmful, no, &line, p, "sets something up to run later (launch agents, cron, shell startup files, git hooks)");
             }
@@ -304,17 +299,15 @@ fn scan_text(rel: &str, text: &str, analyzer: Option<&dyn ShellAnalyzer>) -> Vec
         }
     }
     // a decode somewhere in a script that also executes dynamic code (the two may be on different lines)
-    if let Some((no, p)) = decode_line {
-        if dyn_exec_calls && class == Class::Code {
+    if let Some((no, p)) = decode_line
+        && dyn_exec_calls && class == Class::Code {
             let line = s.lines.get(no - 1).copied().unwrap_or("").to_string();
             s.add_text("shell.eval-decode", SkillRisk::Harmful, no, &line, p, "decodes hidden text in a script that also executes dynamic code");
         }
-    }
-    if facts.secrets_hit {
-        if let Some((no, line, p)) = facts.send {
+    if facts.secrets_hit
+        && let Some((no, line, p)) = facts.send {
             s.add_text("exfil.network", SkillRisk::Harmful, no, &line, p, "reads secrets and sends data over the network in the same file");
         }
-    }
     s.out
 }
 

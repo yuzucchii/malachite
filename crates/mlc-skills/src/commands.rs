@@ -93,16 +93,14 @@ pub fn first_comment(text: &str) -> Option<String> {
             }
         }
         let body = l.strip_prefix("//").or_else(|| l.strip_prefix("--")).or_else(|| l.strip_prefix('#'));
-        match body {
-            Some(b) => {
-                let b = b.trim().trim_start_matches(['#', '/', '-']).trim();
-                let lower = b.to_ascii_lowercase();
-                if b.is_empty() || lower.starts_with("usage:") || lower.starts_with("args:") || lower.starts_with("arguments:") {
-                    continue;
-                }
-                return Some(clean_line(b, MAX_COMMAND_DESC));
+        {
+            let b = body?;
+            let b = b.trim().trim_start_matches(['#', '/', '-']).trim();
+            let lower = b.to_ascii_lowercase();
+            if b.is_empty() || lower.starts_with("usage:") || lower.starts_with("args:") || lower.starts_with("arguments:") {
+                continue;
             }
-            None => return None, // code before any comment
+            return Some(clean_line(b, MAX_COMMAND_DESC));
         }
     }
     None

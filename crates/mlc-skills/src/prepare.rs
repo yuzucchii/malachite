@@ -16,6 +16,7 @@ use mlc_protocol::{Millis, SkillCommand, SkillFile, SkillRisk, SkillScan};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+#[derive(Default)]
 pub struct PrepareOptions<'a> {
     pub analyzer: Option<&'a dyn ShellAnalyzer>,
     pub now_ms: Millis,
@@ -25,9 +26,6 @@ pub struct PrepareOptions<'a> {
     pub dir_name: Option<&'a str>,
 }
 
-impl Default for PrepareOptions<'_> {
-    fn default() -> Self { PrepareOptions { analyzer: None, now_ms: 0, home: None, limits: Limits::default(), dir_name: None } }
-}
 
 #[derive(Debug)]
 pub struct Prepared {
@@ -81,11 +79,10 @@ pub fn inspect_tree(dir: &Path, opts: &PrepareOptions, prior: Vec<mlc_protocol::
     let requested = requested_grants(&meta, opts.home);
     let summary: Option<TreeSummary> = hash_tree(dir).ok();
     let mut notes = requested.notes.clone();
-    if let Some(d) = opts.dir_name {
-        if d != meta.name {
+    if let Some(d) = opts.dir_name
+        && d != meta.name {
             notes.push(format!("SKILL.md says `{}` but the directory is `{}`: using `{}`", meta.name, clean_line(d, 64), meta.name));
         }
-    }
     if derived.dropped > 0 {
         notes.push(format!("{} more commands were left out (at most {})", derived.dropped, mlc_protocol::skills::MAX_COMMANDS));
     }

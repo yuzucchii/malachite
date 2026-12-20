@@ -32,11 +32,10 @@ fn cut(s: &str, max: usize) -> (&str, bool) {
         end -= 1;
     }
     // prefer the end of a line
-    if let Some(nl) = s[..end].rfind('\n') {
-        if nl > end / 2 {
+    if let Some(nl) = s[..end].rfind('\n')
+        && nl > end / 2 {
             end = nl;
         }
-    }
     (&s[..end], true)
 }
 

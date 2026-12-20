@@ -449,11 +449,10 @@ pub fn host_class(host: &str) -> HostClass {
     if let Some((_, after)) = h.rsplit_once('@') {
         h = after.to_string();
     }
-    if !h.starts_with('[') {
-        if let Some((a, _port)) = h.split_once(':') {
+    if !h.starts_with('[')
+        && let Some((a, _port)) = h.split_once(':') {
             h = a.to_string();
         }
-    }
     let h = h.trim_end_matches('.');
     if h.is_empty() || h.starts_with('$') || h.starts_with('{') || h.starts_with('%') || h.starts_with('<') {
         return HostClass::Fine; // a placeholder, not a host
@@ -483,11 +482,10 @@ pub fn persistence(line: &str) -> Option<usize> {
         return Some(m.start());
     }
     for r in [&*RC_FILE, &*GIT_HOOKS] {
-        if let Some(m) = r.find(line) {
-            if WRITE_VERB.is_match(line) {
+        if let Some(m) = r.find(line)
+            && WRITE_VERB.is_match(line) {
                 return Some(m.start());
             }
-        }
     }
     None
 }
