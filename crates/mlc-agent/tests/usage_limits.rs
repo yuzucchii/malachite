@@ -509,3 +509,23 @@ async fn claude_over_its_cap_is_not_started() {
     assert_eq!(claude.starts.load(Ordering::SeqCst), 1);
     agent.stop().await;
 }
+
+#[tokio::test]
+async fn a_rate_limit_that_outlasts_the_retries_pauses_the_agent_instead_of_failing_the_turn() {
+    let env = Arc::new(UsageEnv::default());
+    let chat = Arc::new(LimitChat::new((0..6).map(|_| Reply::Refuse(rate_limited(Some(1_000)))).collect()));
+    let agent = spawn_chat(&chat, &env);
+    let before = now_ms();
+    agent.user_message("build it");
+    assert_eq!(finished(&env, 1).await, MessageStatus::Complete, "paused, not failed");
+    assert_eq!(chat.calls(), 6, "the retries came first");
+    let holds = env.holds.lock().clone();
+    assert_eq!(holds.len(), 1, "{holds:?}");
+    let h = &holds[0];
+    assert_eq!((h.reason, h.window.as_deref()), (HoldReason::Other, Some("rate")));
+    let until = h.until_ms.unwrap();
+    assert!(until >= before + 60_000 && until <= now_ms() + 60_000, "a minute: {until}");
+    assert!(env.last_text().starts_with("_(Paused: mock's rate limit. Resumes "), "{}", env.last_text());
+    assert_eq!(agent.info().state, AgentState::Idle);
+    agent.stop().await;
+}

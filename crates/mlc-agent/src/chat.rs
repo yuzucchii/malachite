@@ -29,6 +29,8 @@ pub(crate) struct ChatState {
     pub(crate) last_prompt_tokens: u64,
     /// Guardrails of this agent (docs/specs/providers.md §7).
     pub(crate) guard: guard::GuardState,
+    /// Turns in a row that ended on a rate limit the retries did not outlast (see [`RATE_PAUSES_MS`]).
+    pub(crate) rate_pauses: usize,
     /// What compaction remembers (docs/specs/providers.md §9).
     pub(crate) compaction: compaction::CompactState,
     /// The assembled static prompt (docs/specs/providers.md §9.1).
@@ -55,6 +57,7 @@ impl ChatState {
             window: None,
             last_prompt_tokens: 0,
             guard: Default::default(),
+            rate_pauses: 0,
             compaction: Default::default(),
             inject: Default::default(),
             skills_seen: None,
@@ -115,6 +118,25 @@ enum Outcome {
 
 /// How many times a turn waits and asks again when the provider says it is rate limiting (the free models do it a lot).
 const RATE_RETRIES: u32 = 5;
+
+/// A rate limit that outlasts the retries pauses the agent this long and the daemon continues it (1, 2, then 4
+/// minutes in a row), instead of failing the turn for nobody to resume. Then the turn fails as before.
+const RATE_PAUSES_MS: [u64; 3] = [60_000, 120_000, 240_000];
+
+/// The pause a rate limit the retries did not outlast asks for, if any are left.
+fn rate_pause(st: &mut ChatState, provider: &mlc_protocol::ProviderId, err: &LlmError) -> Option<crate::env::HoldRequest> {
+    if !matches!(err, LlmError::RateLimited { .. } | LlmError::Http { status: 429, .. }) {
+        return None;
+    }
+    let ms = *RATE_PAUSES_MS.get(st.rate_pauses)?;
+    st.rate_pauses += 1;
+    Some(crate::env::HoldRequest {
+        provider: provider.clone(),
+        until_ms: Some(mlc_protocol::now_ms() + ms),
+        window: Some("rate".into()),
+        reason: mlc_protocol::usage::HoldReason::Other,
+    })
+}
 
 /// Waits as long as the provider asked (else 2, 4, 8 ... seconds), at most 30 s; false when the turn was cancelled.
 async fn rate_wait(attempt: u32, hint_ms: Option<u64>, cancel: &CancelToken) -> bool {
@@ -329,6 +351,10 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
                 continue;
             }
             Err(e) => {
+                if let Some(req) = rate_pause(st, &provider, &e) {
+                    held = Some(req);
+                    break;
+                }
                 outcome = Outcome::Failed(e.to_string());
                 break;
             }
@@ -432,6 +458,13 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
             // Keep whatever text was produced; drop half-finished tool calls.
             content.retain(|c| matches!(c, Content::Text { .. }));
             if !content.is_empty() { st.transcript.push(Turn { role: Role::Assistant, content }); }
+            if !was_cancelled
+                && let Some(e) = &stream_err
+                && let Some(req) = rate_pause(st, &provider, e)
+            {
+                held = Some(req);
+                break;
+            }
             outcome = match stream_err {
                 Some(e) => Outcome::Failed(e.to_string()),
                 None => Outcome::Cancelled,
@@ -601,6 +634,9 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
             break;
         }
         core.set_state(AgentState::Thinking);
+    }
+    if matches!(outcome, Outcome::Done) && held.is_none() {
+        st.rate_pauses = 0;
     }
     if let Some(req) = &held {
         w.text(&limits::notice_text(&w.msg.text(), &limits::notice(req, mlc_protocol::now_ms())));
