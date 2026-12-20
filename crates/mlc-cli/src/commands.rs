@@ -274,28 +274,10 @@ async fn dispatch(ctx: &Ctx, c: &Client, cmd: Cmd) -> Result<i32> {
         }
         Cmd::Agent { cmd } => cmd_agent(ctx, c, cmd).await,
         Cmd::Perm { cmd } => cmd_perm(ctx, c, cmd).await,
-        Cmd::Policy {
-            cmd: PolicyCmd::Check { project, command },
-        } => {
-            let cat = resolve_category(c, &project).await?;
-            let command = command.join(" ");
-            let d = match c
-                .call(Request::CheckCommand {
-                    category: cat.id,
-                    command,
-                })
-                .await?
-            {
-                Response::Decision(d) => d,
-                other => return Err(unexpected(&other)),
-            };
-            if ctx.json {
-                out_json(&d)
-            } else {
-                outln(&decision(&d))
-            }
-            Ok(0)
-        }
+        Cmd::Policy { cmd } => crate::policy::run(ctx, c, cmd).await,
+        Cmd::Goal { cmd } => crate::goal::run(ctx, c, cmd).await,
+        Cmd::Nudge { cmd } => crate::nudge::run(ctx, c, cmd).await,
+        Cmd::Watch { cmd } => crate::watch::run(ctx, c, cmd).await,
         Cmd::Search {
             project,
             query,

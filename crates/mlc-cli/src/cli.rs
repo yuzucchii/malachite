@@ -205,10 +205,25 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: PermCmd,
     },
-    /// Command policy.
+    /// Command policy: blocked commands and what agents are told instead, approvals ahead of time, approval timeouts.
     Policy {
         #[command(subcommand)]
         cmd: PolicyCmd,
+    },
+    /// Goals: what an agent keeps working toward; @chordinator nudges it each time it stops before the goal is met.
+    Goal {
+        #[command(subcommand)]
+        cmd: crate::goal::GoalCmd,
+    },
+    /// Nudges: a check-in with an agent on a timetable in plain English ("every 10 minutes").
+    Nudge {
+        #[command(subcommand)]
+        cmd: crate::nudge::NudgeCmd,
+    },
+    /// Watches: when something happens to an agent (idle, quiet, waiting, failed, …), nudge it or tell someone.
+    Watch {
+        #[command(subcommand)]
+        cmd: crate::watch::WatchCmd,
     },
     /// Fuzzy symbol search in a project's code index.
     Search {
@@ -810,6 +825,88 @@ pub enum PolicyCmd {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+    /// The commands agents can't run, and what each agent is told to do instead.
+    Blocks,
+    /// Stop agents from running a command (a program name, or a pattern like "git push --force*").
+    Block {
+        #[arg(required = true, num_args = 1.., value_name = "COMMAND")]
+        pattern: Vec<String>,
+        /// What agents are told to do instead.
+        #[arg(long)]
+        instead: Option<String>,
+    },
+    /// Let agents run a command again (critical ones, like rm or sudo, can't be unblocked).
+    Unblock { name: String },
+    /// Change what agents are told when they try a blocked command.
+    Instead {
+        name: String,
+        #[arg(required = true, num_args = 1.., value_name = "TEXT")]
+        text: Vec<String>,
+    },
+    /// Put a blocked command back to its built-in setting (or remove your own block).
+    Reset { name: String },
+    /// Commands agents may run without asking: list, add, revoke.
+    Approvals {
+        #[command(subcommand)]
+        cmd: ApprovalsCmd,
+    },
+    /// How long a prompt waits for you before the harness takes its recommended option.
+    #[command(after_help = "\
+Without a value: the current timeouts. Examples:
+  mlc policy timeout 30 minutes              every prompt
+  mlc policy timeout 2 hours --kind plan     plans only
+  mlc policy timeout none                    wait for you (the default)
+  mlc policy timeout default --kind question questions follow the general timeout
+The shortest timeout is 5 minutes. Skill permission requests and merges never time out.")]
+    Timeout {
+        /// A length of time ("30 minutes", "1 hour"), "none", or (with --kind) "default".
+        #[arg(num_args = 0.., value_name = "DURATION")]
+        value: Vec<String>,
+        /// Set it for one kind of prompt only.
+        #[arg(long, value_enum)]
+        kind: Option<PromptKind>,
+    },
+    /// Approve an agent's plans ahead of time: ask (the default), next (the next one only) or always.
+    Plans {
+        agent: String,
+        #[arg(value_parser = ["ask", "next", "always"])]
+        mode: Option<String>,
+    },
+}
+
+/// `mlc policy approvals …`.
+#[derive(Subcommand, Debug)]
+pub enum ApprovalsCmd {
+    /// What agents may run without asking, numbered.
+    #[command(alias = "list")]
+    Ls,
+    /// Approve a command ahead of time, for a project, one agent, or everywhere.
+    #[command(group(ArgGroup::new("where").required(true).args(["project", "agent", "everywhere"])))]
+    Add {
+        #[arg(required = true, num_args = 1.., value_name = "COMMAND")]
+        command: Vec<String>,
+        #[arg(long)]
+        project: Option<String>,
+        /// @name or id.
+        #[arg(long)]
+        agent: Option<String>,
+        #[arg(long)]
+        everywhere: bool,
+    },
+    /// Take an approval back: its number from `ls`, or the command.
+    #[command(alias = "rm")]
+    Revoke {
+        #[arg(required = true, num_args = 1.., value_name = "NUMBER|COMMAND")]
+        which: Vec<String>,
+    },
+}
+
+/// The kinds of prompt with their own timeout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum PromptKind {
+    Command,
+    Plan,
+    Question,
 }
 
 #[derive(Subcommand, Debug)]
