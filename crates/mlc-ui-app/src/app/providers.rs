@@ -107,7 +107,7 @@ enum Op {
     Detect(ProviderId),
     /// "Test sign-in" of a Google sign-in row.
     SignIn(ProviderId),
-    /// "Turn it on": the Vertex AI API, with the owner's Google sign-in (gemini.md §13).
+    /// "Turn it on": the Vertex AI API, with the owner's Google sign-in (gemini.md §17).
     EnableApi(ProviderId),
 }
 

@@ -864,7 +864,7 @@ fn the_signin_words_follow_the_daemon(cx: &mut TestAppContext) {
 }
 
 /// "Turn it on" appears next to "the Vertex AI API is off", sends `EnableProviderApi` only when clicked, and the
-/// answer replaces the error (gemini.md §13).
+/// answer replaces the error (gemini.md §17).
 #[gpui::test]
 fn an_api_that_is_off_can_be_turned_on_from_the_row(cx: &mut TestAppContext) {
     let fake = Fake::new(Behavior { api_off: AtomicBool::new(true), ..Default::default() });

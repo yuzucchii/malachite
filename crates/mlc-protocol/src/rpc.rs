@@ -580,7 +580,7 @@ pub enum Request {
     /// "Wait for me": remove the deadline of one prompt. Answers `Ok`.
     WaitForMe { prompt: crate::decision::PromptRef },
 
-    // ── Google: turning an API on (docs/specs/gemini.md §13; capability `google-enable-api.v1`; additive) ──
+    // ── Google: turning an API on (docs/specs/gemini.md §17; capability `google-enable-api.v1`; additive) ──
     /// The owner asks to turn the Vertex AI API on in the signed-in row's project, with their own Google sign-in
     /// (Service Usage `services.enable`, then the operation is followed for up to about 2 minutes). Only
     /// `hosted:google-cloud` (and `hosted:google-adk`, which uses its sign-in). Never sent for an agent. Answers

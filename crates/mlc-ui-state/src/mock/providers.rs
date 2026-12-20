@@ -345,7 +345,7 @@ impl MockInner {
                 p.keys.active = Some(slot_id);
                 Response::Ok
             }
-            // "Turn on the Vertex AI API" (gemini.md §13): on at once when signed in.
+            // "Turn on the Vertex AI API" (gemini.md §17): on at once when signed in.
             Request::EnableProviderApi { provider } => {
                 let i = find(&stored, &provider)?;
                 let p = &stored.providers[i];

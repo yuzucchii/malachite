@@ -4,7 +4,7 @@
 //! only images, audio or video; a search term filters), `show` (one provider: links, key variable names, models
 //! known, routing), `refresh` (OpenRouter's lists), `set` (one provider setting: `base_url` for any provider,
 //! `project` / `location` / `fallback_location` for the Google sign-in, docs/specs/gemini.md §5), `enable-api` (turn
-//! the Vertex AI API on with the owner's sign-in, after a confirmation, gemini.md §13). Built on
+//! the Vertex AI API on with the owner's sign-in, after a confirmation, gemini.md §17). Built on
 //! `Request::{ListProviders, RefreshCatalog, SetProviderConfig, SetSetting, GetSetting}`.
 //!
 //! Rows that sign in with Google (`ProviderEntry::credentials == "google_adc"`: `google-cloud`, `google-adk`) have no

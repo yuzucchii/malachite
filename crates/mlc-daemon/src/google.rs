@@ -8,7 +8,7 @@
 //! * whether the backend should exist (signed in, no network), and the re-check: on every registry rebuild (a
 //!   `ProviderChanged`), on `ListProviders`, and every 5 minutes, since the ADC file can appear after a login;
 //! * the words shown for the row (status line, refusal of keys);
-//! * "Turn on the Vertex AI API for me" (`EnableProviderApi`, gemini.md §13), run only when the owner asks.
+//! * "Turn on the Vertex AI API for me" (`EnableProviderApi`, gemini.md §17), run only when the owner asks.
 
 use crate::core::Core;
 use mlc_auth::AuthManager;
@@ -134,7 +134,7 @@ fn plain(e: &mlc_llm::LlmError) -> String {
     }
 }
 
-/// `EnableProviderApi`: the owner asked to turn the Vertex AI API on with their own sign-in (gemini.md §13). Not a
+/// `EnableProviderApi`: the owner asked to turn the Vertex AI API on with their own sign-in (gemini.md §17). Not a
 /// tool: no agent can reach it (the CLI refuses inside an agent and `mlc-policy` denies the command). When the API is
 /// on, the row is rebuilt and announced so its model list and status follow.
 pub(crate) async fn enable_api(core: &Arc<Core>, which: ProviderId) -> crate::core::RpcResult<mlc_protocol::Response> {

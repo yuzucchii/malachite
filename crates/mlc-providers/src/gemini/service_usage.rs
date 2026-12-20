@@ -1,4 +1,4 @@
-//! "Turn on the Vertex AI API for me" (docs/specs/gemini.md §13): the owner's one-step fix of the API-disabled 403,
+//! "Turn on the Vertex AI API for me" (docs/specs/gemini.md §17): the owner's one-step fix of the API-disabled 403,
 //! with their own Google sign-in. Run only when the owner asks (`Request::EnableProviderApi`); never by an agent.
 //!
 //! 1. `GET {root}/projects/{project}/services/aiplatform.googleapis.com`: already `ENABLED` means nothing to do (when

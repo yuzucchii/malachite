@@ -467,7 +467,7 @@ async fn an_image_child_on_the_google_sign_in_posts_its_picture() {
     env.daemon.shutdown().await;
 }
 
-/// "Turn on the Vertex AI API for me" (gemini.md §13): only for the Google rows, with the owner's sign-in, against a
+/// "Turn on the Vertex AI API for me" (gemini.md §17): only for the Google rows, with the owner's sign-in, against a
 /// fake Service Usage; the answer is a sentence with no secret, and the row is announced again once it is on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_owner_turns_the_vertex_api_on() {
