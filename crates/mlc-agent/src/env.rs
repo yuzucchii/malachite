@@ -247,6 +247,10 @@ pub trait AgentEnv: Send + Sync + 'static {
     // ── files (local defaults) ──
 
     async fn fs_read(&self, _ctx: &AgentCtx, path: &Path) -> Result<Vec<u8>> { fs::read(path).await }
+    /// The size of the file `path` resolves to, without reading it (`None`: not a file, or unknown). `read_file`
+    /// refuses a file over `mlc_protocol::media::HARD_MAX_BYTES` before reading it; reading still goes through
+    /// [`Self::fs_read`].
+    async fn fs_size(&self, _ctx: &AgentCtx, path: &Path) -> Option<u64> { fs::size(path).await }
     async fn fs_write(&self, _ctx: &AgentCtx, path: &Path, data: &[u8]) -> Result<()> { fs::write(path, data).await }
     async fn fs_list(&self, _ctx: &AgentCtx, path: &Path) -> Result<Vec<DirEntry>> { fs::list(path).await }
 
@@ -759,6 +763,12 @@ pub mod fs {
         .await?
     }
 
+    /// The size of the regular file `path` resolves to; `None` when there is none or it cannot be looked at.
+    pub async fn size(path: &Path) -> Option<u64> {
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || std::fs::metadata(real_path(&path)).ok().filter(|m| m.is_file()).map(|m| m.len())).await.ok().flatten()
+    }
+
     /// Write (create or truncate) the file `path` resolves to, creating parent
     /// dirs first. Fails instead of following a symlink swapped in between
     /// resolution and open.
@@ -814,6 +824,20 @@ mod tests {
         let names: Vec<_> = entries.iter().map(|e| (e.name.as_str(), e.is_dir)).collect();
         assert_eq!(names, [("a", true), ("z.txt", false)]);
         assert!(super::fs::read(&dir.path().join("missing")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_size_of_a_file_is_known_without_reading_it() {
+        use super::fs::size;
+        let dir = tempfile::tempdir().unwrap();
+        // A sparse file: big on paper, nothing on the disk.
+        let big = dir.path().join("take1.mov");
+        std::fs::File::create(&big).unwrap().set_len(350 * 1024 * 1024).unwrap();
+        assert_eq!(size(&big).await, Some(350 * 1024 * 1024));
+        std::os::unix::fs::symlink(&big, dir.path().join("link.mov")).unwrap();
+        assert_eq!(size(&dir.path().join("link.mov")).await, Some(350 * 1024 * 1024), "through a link");
+        assert_eq!(size(dir.path()).await, None, "a directory is not a file");
+        assert_eq!(size(&dir.path().join("missing")).await, None);
     }
 
     #[test]

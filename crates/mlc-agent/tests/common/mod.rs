@@ -59,6 +59,8 @@ pub struct FakeMedia {
     pub caps: Mutex<Option<ResolvedCapabilities>>,
     /// How long a helper takes.
     pub delay: Mutex<Option<Duration>>,
+    /// What `fs_size` says of a path that is not in `files` (a file too big to keep here).
+    pub sizes: Mutex<BTreeMap<PathBuf, u64>>,
     /// Preparing a file for the model fails (a broken image, a PDF over the limits).
     pub prepare_fails: std::sync::atomic::AtomicBool,
     /// Calls in order: `attachment_media:shot.png`, `prepare_media:shot.png`, `perceive:shot.png?question#pages`,
@@ -282,6 +284,9 @@ impl AgentEnv for FakeEnv {
 
     async fn fs_read(&self, _ctx: &AgentCtx, path: &Path) -> Result<Vec<u8>> {
         self.files.lock().get(path).cloned().ok_or_else(|| anyhow!("{}: no such file", path.display()))
+    }
+    async fn fs_size(&self, _ctx: &AgentCtx, path: &Path) -> Option<u64> {
+        self.files.lock().get(path).map(|b| b.len() as u64).or_else(|| self.media.sizes.lock().get(path).copied())
     }
     async fn fs_write(&self, _ctx: &AgentCtx, path: &Path, data: &[u8]) -> Result<()> {
         self.files.lock().insert(path.to_path_buf(), data.to_vec());

@@ -17,7 +17,10 @@ use crate::env::{AgentCtx, AgentEnv, PerceiveRequest, Perceived};
 use mlc_llm::{estimate_tokens, Content, MediaData, MediaInput, Turn};
 use mlc_protocol::attachment::{human_size, mime_from_name, sniff_mime};
 use mlc_protocol::capability::{carries, fixes, model_facts, Capability, Resolution, ResolvedCap, ResolvedCapabilities};
-use mlc_protocol::media::{image_dims, input_kind, sniff_media, InputKind, MAX_INPUT_MEDIA_BYTES_PER_REQUEST, MAX_INPUT_MEDIA_PER_REQUEST, PDF_TEXT_INLINE_CHARS};
+use mlc_protocol::media::{
+    image_dims, input_kind, sniff_media, InputKind, HARD_MAX_BYTES, MAX_INPUT_MEDIA_BYTES_PER_REQUEST, MAX_INPUT_MEDIA_PER_REQUEST, MAX_NATIVE_PDF_BYTES,
+    PDF_TEXT_INLINE_CHARS,
+};
 use mlc_protocol::{Attachment, ModelCaps, ProviderId};
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -123,6 +126,12 @@ impl MediaScope {
     }
 
     fn has_room(&self) -> bool { self.left.lock().0 > 0 }
+
+    /// A file of exactly `bytes` would fit (nothing taken).
+    fn room_for(&self, bytes: usize) -> bool {
+        let left = self.left.lock();
+        left.0 > 0 && left.1 >= bytes
+    }
 
     /// Take room for one file of `bytes`; false (and nothing taken) when it does not fit.
     fn take(&self, bytes: usize) -> bool {
@@ -303,9 +312,19 @@ fn media_of(bytes: &[u8], name: &str, given: Option<&str>) -> Option<(String, In
     matches!(kind, InputKind::Image | InputKind::Pdf | InputKind::Audio | InputKind::Office).then_some((mime, kind))
 }
 
+/// The answer for a file over [`HARD_MAX_BYTES`], which nothing here reads whole. `None`: it is not over.
+pub(super) fn too_big(shown: &str, size: u64) -> Option<String> {
+    (size > HARD_MAX_BYTES).then(|| {
+        format!("{shown} is {}; read_file reads files of up to {}. Look at a part of it with the shell or a script instead.", human_size(size), human_size(HARD_MAX_BYTES))
+    })
+}
+
 /// `read_file` of a file's bytes: an image, PDF, audio or office file through its route, text as numbered lines,
 /// anything else as a short note. `shown`: the path as the agent wrote it.
 pub(super) async fn read_bytes(env: &dyn AgentEnv, ctx: &AgentCtx, shown: &str, name: &str, mime: Option<&str>, bytes: Vec<u8>, input: &Value) -> TResult {
+    if let Some(why) = too_big(shown, bytes.len() as u64) {
+        return Ok(err(why));
+    }
     if let Some((mime, kind)) = media_of(&bytes, name, mime) {
         return read_media(env, ctx, shown, name, &mime, kind, bytes, input).await;
     }
@@ -347,7 +366,14 @@ async fn read_media(env: &dyn AgentEnv, ctx: &AgentCtx, shown: &str, name: &str,
     let mut why_not: Option<String> = None;
     // A PDF read by pages goes to text extraction: those pages, not the whole document.
     if route == Route::Native && !(kind == InputKind::Pdf && pages.is_some()) {
+        // A PDF goes as it is: one too big for a model, or for what the request has left, is not copied to be tried (an
+        // image or a recording may shrink when it is prepared).
+        let pdf_max = MAX_NATIVE_PDF_BYTES.min(MAX_INPUT_MEDIA_BYTES_PER_REQUEST);
         match scope.as_ref() {
+            Some(s) if s.has_room() && kind == InputKind::Pdf && bytes.len() > pdf_max => {
+                why_not = Some(format!("not shown because a model reads PDFs of up to {} directly", human_size(pdf_max as u64)))
+            }
+            Some(s) if kind == InputKind::Pdf && !s.room_for(bytes.len()) => why_not = Some(FULL.into()),
             Some(s) if s.has_room() => match env.prepare_media(ctx, name, bytes.clone()).await {
                 Ok(m) if s.take(m.data.len()) => {
                     let mut run = ok(format!("({name}: {label}{SHOWN_BELOW}"));

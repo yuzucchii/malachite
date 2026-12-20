@@ -392,6 +392,56 @@ async fn claude_code_hears_audio_through_read_file_over_mcp() {
 }
 
 #[tokio::test]
+async fn a_file_over_the_hard_limit_is_refused_before_it_is_read() {
+    let h = harness();
+    *h.env.media.helper.lock() = Some(VISION.into());
+    let ctx = AgentCtx::from_info(&h.info);
+    // Only its size is known here: reading it would fail with "no such file".
+    let max = mlc_protocol::media::HARD_MAX_BYTES;
+    h.env.media.sizes.lock().insert(h.info.workdir.join("take1.mov"), max / 4 * 7);
+    let out = invoke_tool(&*h.env, &ctx, "read_file", json!({"path": "take1.mov"})).await;
+    assert!(out.is_error, "{}", out.output);
+    assert_eq!(out.output, "take1.mov is 350 MB; read_file reads files of up to 200 MB. Look at a part of it with the shell or a script instead.");
+    h.env.media.sizes.lock().insert(h.info.workdir.join("one.bin"), max + 1);
+    let out = invoke_tool(&*h.env, &ctx, "read_file", json!({"path": "one.bin"})).await;
+    assert!(out.is_error && out.output.starts_with("one.bin is "), "one byte over: {}", out.output);
+    assert_eq!(h.env.media.count("perceive:"), 0);
+    // At the limit it is read as usual.
+    h.env.media.sizes.lock().insert(h.info.workdir.join("big.log"), max);
+    let out = invoke_tool(&*h.env, &ctx, "read_file", json!({"path": "big.log"})).await;
+    assert!(out.output.contains("no such file"), "{}", out.output);
+}
+
+#[tokio::test]
+async fn a_pdf_too_big_for_the_model_goes_to_the_helper_without_being_prepared() {
+    let mut h = harness();
+    // A model that reads PDFs itself, with a helper that extracts text.
+    let reads_pdfs = ModelCaps { tools: Some(true), input_modalities: vec!["text".into(), "image".into(), "file".into()], vision: true, ..Default::default() };
+    *h.env.media.caps.lock() = Some(resolve(&ProviderId::Custom("mock".into()), &reads_pdfs, &HarnessServices { file_text: true, ..Default::default() }));
+    *h.env.media.helper.lock() = Some("Text extracted by Malachite (macOS PDFKit)".into());
+    on_model(&mut h, "mock-vision");
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    pdf.resize(13 * 1024 * 1024, b' ');
+    h.env.files.lock().insert(h.info.workdir.join("spec.pdf"), pdf);
+    h.env.files.lock().insert(h.info.workdir.join("small.pdf"), b"%PDF-1.7\n%%EOF\n".to_vec());
+    let chat = Arc::new(ScriptedChat::new(vec![
+        vec![tool_call("c1", "read_file", json!({"path": "spec.pdf"})), tool_call("c2", "read_file", json!({"path": "small.pdf"})), done(StopReason::ToolUse)],
+        vec![text("Read."), done(StopReason::EndTurn)],
+    ]));
+    let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
+    agent.user_message("read the spec");
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    let last = requests(&chat)[1].turns.last().unwrap().clone();
+    let t = text_of(&last);
+    assert!(t.contains("(spec.pdf: PDF, 13 MB. Text extracted by Malachite (macOS PDFKit). It was not shown because a model reads PDFs of up to 12 MB directly.)"), "{t}");
+    assert_eq!(h.env.media.count("prepare_media:spec.pdf"), 0, "not copied to be tried");
+    // A small one is still shown to the model.
+    assert_eq!(h.env.media.count("prepare_media:small.pdf"), 1);
+    assert_eq!(media_of(&last).len(), 1);
+    agent.stop().await;
+}
+
+#[tokio::test]
 async fn a_chat_agent_without_routes_refuses_read_file_of_an_image_with_the_fix() {
     let mut h = harness();
     *h.env.media.caps.lock() = Some(text_model_caps(false, false));

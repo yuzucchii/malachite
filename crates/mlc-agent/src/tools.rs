@@ -641,6 +641,12 @@ async fn read_file(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult
     }
     let r = resolve_path(&ctx.workdir, path)?;
     if is_secret_path(&r.abs) { return Err(format!("reading {} is not allowed", r.abs.display())); }
+    // A file nothing here reads whole is refused before its bytes are read.
+    if let Some(size) = env.fs_size(ctx, &r.abs).await
+        && let Some(why) = perceive::too_big(path, size)
+    {
+        return Err(why);
+    }
     let bytes = env.fs_read(ctx, &r.abs).await.map_err(|e| format!("{e:#}"))?;
     let name = r.abs.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
     perceive::read_bytes(env, ctx, path, &name, None, bytes, input).await
