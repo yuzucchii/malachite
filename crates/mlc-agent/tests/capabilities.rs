@@ -255,7 +255,7 @@ fn claude_code_caps() -> ModelCaps {
 #[tokio::test]
 async fn claude_code_is_told_about_its_own_read_websearch_and_webfetch() {
     // As the daemon resolves it: no sandbox browser for Claude Code's Bash; an audio helper behind `read_file`, which
-    // Claude Code is not given over MCP.
+    // Claude Code reaches over MCP.
     let services = HarnessServices {
         audio_helper: Some(helper("Gemini 3.5 Flash")),
         image_maker: Some(helper("Nano Banana")),
@@ -274,10 +274,10 @@ async fn claude_code_is_told_about_its_own_read_websearch_and_webfetch() {
     let append = &cfg.system_prompt_append;
     assert_eq!(
         lines(append),
-        ["- Can: see images, read PDFs (Read); make images (mcp__malachite__spawn_agent); search the web (WebSearch); read pages (WebFetch). Cannot: hear audio, use a browser."],
+        ["- Can: see images, read PDFs (Read); hear audio (mcp__malachite__read_file); make images (mcp__malachite__spawn_agent); search the web (WebSearch); read pages (WebFetch). Cannot: use a browser."],
         "{append}"
     );
-    assert!(!append.contains("mcp__malachite__read_file"), "never a tool it does not have");
+    assert!(!append.contains("(read_file)") && !append.contains("`read_file`"), "Malachite's tools under their MCP names");
     assert!(!append.contains("- Browser: "), "Claude Code's Bash runs elsewhere");
     assert_eq!(cfg.tuning.capabilities.as_ref(), Some(&resolved), "the session gets the same capabilities");
     // The same inputs give the same appended prompt (it is fixed for the session).

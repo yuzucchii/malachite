@@ -173,9 +173,12 @@ mod tests {
         let line = prompt_line(&chat, false, true);
         assert!(!line.contains("browser") && line.ends_with("Cannot: hear audio, make images."), "{line}");
 
-        // Claude Code: its own tools; a helper behind a tool it is not given over MCP is no route for it.
+        // Claude Code: its own tools, and Malachite's under their MCP names (the audio helper behind `read_file`).
         let line = prompt_line(&claude_code(), true, false);
-        assert_eq!(line, "- Can: see images, read PDFs (Read); search the web (WebSearch); read pages (WebFetch). Cannot: hear audio, make images, use a browser.");
+        assert_eq!(line, "- Can: see images, read PDFs (Read); hear audio (mcp__malachite__read_file); search the web (WebSearch); read pages (WebFetch). Cannot: make images, use a browser.");
+        // A helper behind a tool it is not given over MCP is no route for it.
+        let shell_only = caps(&[(Capability::ImageIn, native(Some("Read"))), (Capability::AudioIn, malachite("bash", Some("whisper")))]);
+        assert!(prompt_line(&shell_only, true, false).contains("Cannot: read PDFs, hear audio,"), "{}", prompt_line(&shell_only, true, false));
         let maker = caps(&[(Capability::ImageIn, native(Some("Read"))), (Capability::ImageOut, malachite("spawn_agent", Some("Nano Banana")))]);
         assert!(prompt_line(&maker, true, false).contains("make images (mcp__malachite__spawn_agent)"));
         assert!(prompt_line(&maker, false, false).contains("make images (spawn_agent)"));

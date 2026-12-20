@@ -501,9 +501,14 @@ async fn external_agent_loop() {
 
 #[test]
 fn external_tool_subset() {
-    let names: Vec<String> = tool_defs(true).into_iter().map(|d| d.name).collect();
+    let defs = tool_defs(true);
+    let names: Vec<String> = defs.iter().map(|d| d.name.clone()).collect();
     assert!(names.contains(&"delete_file".to_string()) && names.contains(&"read_channel".to_string()));
     assert!(!names.contains(&"bash".to_string()) && !names.contains(&"write_file".to_string()));
+    // `read_file` reaches what Claude Code's own Read cannot open (attachment handles, audio); it says so.
+    let read = defs.iter().find(|d| d.name == "read_file").expect("read_file over MCP");
+    assert!(read.description.contains("attachment:att_") && read.description.contains("use your own Read"), "{}", read.description);
+    assert_eq!(read.input_schema, tool_defs(false).into_iter().find(|d| d.name == "read_file").unwrap().input_schema);
 }
 
 // ───────────────────────────── stage_ui_build ────────────────────────────────

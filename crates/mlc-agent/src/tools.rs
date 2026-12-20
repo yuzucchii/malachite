@@ -33,9 +33,11 @@ pub const MEMORY_TOOLS: &[&str] = &["memory_search", "memory_get", "memory_write
 
 /// Tools offered to external agents (Claude Code has its own file/shell tools,
 /// but `rm` is locked so `delete_file` is included). `delegate` is not
-/// offered: Claude Code has its own sub-agents.
+/// offered: Claude Code has its own sub-agents. `read_file` is there for what
+/// its own Read cannot open (attachment handles, audio, office files): a helper
+/// reads those ([`EXTERNAL_READ_FILE`]).
 pub const EXTERNAL_TOOLS: &[&str] = &[
-    "delete_file", "search_symbols", "grep", "repo_map", "outline", "list_channels", "read_channel", "post_message",
+    "read_file", "delete_file", "search_symbols", "grep", "repo_map", "outline", "list_channels", "read_channel", "post_message",
     "commit", "vcs_status", "vcs_diff", "stage_ui_build", "finish_task",
     "memory_search", "memory_get", "memory_write",
     "merge_conflicts", "show_version", "resolve_conflict", "ask_about_conflict", "finish_merge",
@@ -71,6 +73,9 @@ use coordinator::COORDINATOR_OFFERED;
 
 /// The name Claude Code gives `finish_task` (MCP server `malachite`).
 pub(crate) const EXTERNAL_FINISH_TASK: &str = "mcp__malachite__finish_task";
+
+/// `read_file` as Claude Code is told about it: its own Read opens text, images and PDFs, so this one is for the rest.
+const EXTERNAL_READ_FILE: &str = "Read an attachment by its handle (attachment:att_…), or a file your own Read cannot open (audio, office documents): a helper describes, extracts or transcribes it and says so. Text comes back as numbered lines. For text, images and PDFs in your workspace, use your own Read.";
 
 /// Max characters of a single tool result fed back to the model.
 pub const MAX_TOOL_OUTPUT: usize = 30_000;
@@ -232,7 +237,15 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
     all.extend(plan::defs());
     all.extend(media::defs());
     if for_external {
-        all.into_iter().filter(|d| EXTERNAL_TOOLS.contains(&d.name.as_str())).collect()
+        all.into_iter()
+            .filter(|d| EXTERNAL_TOOLS.contains(&d.name.as_str()))
+            .map(|mut d| {
+                if d.name == "read_file" {
+                    d.description = EXTERNAL_READ_FILE.into();
+                }
+                d
+            })
+            .collect()
     } else {
         all
     }

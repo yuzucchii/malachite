@@ -337,6 +337,23 @@ async fn read_file_without_any_route_refuses_with_the_fix() {
 }
 
 #[tokio::test]
+async fn claude_code_hears_audio_through_read_file_over_mcp() {
+    // Claude Code's own Read cannot open audio: `read_file` is offered over MCP, and the audio helper listens.
+    let h = harness();
+    *h.env.media.helper.lock() = Some("Gemini 3.5 Flash (audio helper)".into());
+    let mut wav = b"RIFF\x24\x00\x00\x00WAVEfmt ".to_vec();
+    wav.extend([0u8; 24]);
+    h.env.files.lock().insert(h.info.workdir.join("memo.wav"), wav);
+    assert!(tool_defs(true).iter().any(|d| d.name == "read_file"));
+    let ctx = AgentCtx::from_info(&h.info);
+    let out = invoke_tool(&*h.env, &ctx, "read_file", json!({"path": "memo.wav", "question": "who speaks?"})).await;
+    assert!(!out.is_error && out.output.starts_with("(memo.wav: ") && out.output.contains("Gemini 3.5 Flash (audio helper)"), "{}", out.output);
+    assert!(out.output.contains("A red Save button"), "the helper's words: {}", out.output);
+    assert_eq!(h.env.media.count("prepare_media:"), 0, "nothing is shown natively over MCP");
+    assert!(h.env.media.calls().contains(&"perceive:memo.wav?who speaks?#".to_string()), "{:?}", h.env.media.calls());
+}
+
+#[tokio::test]
 async fn a_chat_agent_without_routes_refuses_read_file_of_an_image_with_the_fix() {
     let mut h = harness();
     *h.env.media.caps.lock() = Some(text_model_caps(false, false));
