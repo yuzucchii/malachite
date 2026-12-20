@@ -19,7 +19,7 @@
 
 use crate::core::{Core, RpcResult};
 use mlc_agent::AgentCtx;
-use mlc_protocol::capability::{self, Capability, FactSource, HarnessServices, HelperChoice, HelperModel, NativeFact, NativeFacts, ResolvedCapabilities};
+use mlc_protocol::capability::{self, Capability, FactSource, HarnessServices, HelperChoice, HelperModel, NativeFact, NativeFacts, Resolution, ResolvedCapabilities};
 use mlc_protocol::tuning::settings;
 use mlc_protocol::*;
 use serde::Deserialize;
@@ -420,9 +420,29 @@ fn route_services(mut s: HarnessServices, provider: &ProviderId, route: &Route) 
     s
 }
 
+/// Of the Malachite tools the resolver names, the ones the Chordinator is offered (`mlc_agent`'s coordinator set:
+/// rooms, memory, its own tools and spawning; spawning only when it may, which the services already say).
+const COORDINATOR_MALACHITE: [&str; 1] = ["spawn_agent"];
+
+/// The inputs a helper serves on delivery: an attachment is described, transcribed or turned into text in the message
+/// itself, so they work for an agent that cannot call `read_file`.
+const ON_DELIVERY: [Capability; 3] = [Capability::ImageIn, Capability::FileIn, Capability::AudioIn];
+
 fn resolve_route(services: &HarnessServices, provider: &ProviderId, model_id: &str, model: Option<&ModelInfo>, route: &Route) -> ResolvedCapabilities {
     let caps = route_caps(provider, model_id, model, route);
-    capability::resolve(provider, &caps, &route_services(services.clone(), provider, route))
+    let mut resolved = capability::resolve(provider, &caps, &route_services(services.clone(), provider, route));
+    if route.coordinator {
+        // The Chordinator is offered no web or file tools: a route through one it does not have is no route.
+        for item in &mut resolved.items {
+            if let Resolution::Malachite { tool, .. } = &item.resolution
+                && !ON_DELIVERY.contains(&item.cap)
+                && !COORDINATOR_MALACHITE.contains(&tool.as_str())
+            {
+                item.resolution = Resolution::Unavailable { fix: None };
+            }
+        }
+    }
+    resolved
 }
 
 /// One agent's capabilities (§2.4 with the adjustments of §7).
@@ -727,12 +747,23 @@ mod tests {
     #[test]
     fn the_chordinator_loses_the_tools_its_session_is_started_without() {
         let coordinator = Route { coordinator: true, may_spawn: Some(true) };
-        let r = resolve_route(&web(), &ProviderId::ClaudeCode, "opus", None, &coordinator);
+        let s = HarnessServices { image_maker: Some(HelperModel::new(hosted("google-vertex"), "gemini-3.1-flash-image")), ..web() };
+        let r = resolve_route(&s, &ProviderId::ClaudeCode, "opus", None, &coordinator);
         assert!(!r.is_native(Capability::WebSearch) && !r.is_native(Capability::WebFetch) && !r.is_native(Capability::FileIn));
         assert!(suppressed_of(&r).is_empty(), "nothing it has natively, nothing suppressed");
-        assert_eq!(r.get(Capability::Browser).unwrap().resolution, Resolution::Unavailable { fix: None });
-        // Images still reach it in the message.
+        // Nor through Malachite: it is offered no web_search, web_fetch or shell.
+        for cap in [Capability::WebSearch, Capability::WebFetch, Capability::Browser] {
+            assert_eq!(r.get(cap).unwrap().resolution, Resolution::Unavailable { fix: None }, "{cap:?}");
+        }
+        // Images still reach it in the message, PDFs as their text on delivery, and it makes images through a worker.
         assert!(r.is_native(Capability::ImageIn));
+        assert_eq!(r.get(Capability::FileIn).unwrap().resolution.tool(), Some("read_file"));
+        assert_eq!(r.get(Capability::ImageOut).unwrap().resolution.tool(), Some("spawn_agent"));
+        // A chat-loop Chordinator is offered the same tools.
+        let model = m(ProviderId::Custom("x".into()), "plain", TEXT, TEXT, None);
+        let r = resolve_route(&s, &model.provider, &model.id, Some(&model), &coordinator);
+        assert_eq!(r.get(Capability::WebSearch).unwrap().resolution, Resolution::Unavailable { fix: None });
+        assert_eq!(r.get(Capability::FileIn).unwrap().resolution.tool(), Some("read_file"), "a PDF's text comes with the message");
         let mut facts = NativeFacts::new();
         facts.set(Capability::WebSearch, NativeFact::yes(FactSource::Backend).with_via("WebSearch"));
         facts.set(Capability::ImageIn, NativeFact::yes(FactSource::Backend).with_via("Read"));

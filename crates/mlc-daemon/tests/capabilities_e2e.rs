@@ -36,7 +36,9 @@ struct Env {
     category: CategoryId,
 }
 
-async fn start(extra: Vec<Backend>) -> Env {
+async fn start(extra: Vec<Backend>) -> Env { start_with(extra, false).await }
+
+async fn start_with(extra: Vec<Backend>, chordinator: bool) -> Env {
     let dir = tempfile::Builder::new().prefix("t").tempdir_in(home()).unwrap();
     let project = dir.path().join("proj");
     std::fs::create_dir_all(project.join("src")).unwrap();
@@ -49,7 +51,7 @@ async fn start(extra: Vec<Backend>) -> Env {
     cfg.allow_network = false;
     cfg.checkpoint_interval = Duration::from_millis(200);
     cfg.claude_binary = Some(dir.path().join("no-claude-here"));
-    cfg.chordinator = false;
+    cfg.chordinator = chordinator;
     let daemon = Daemon::start(cfg).await.expect("daemon starts");
     let c = Client::connect(daemon.socket_path(), "caps").await.unwrap();
     let Response::Category(cat) = c.call(Request::CreateCategory { name: "demo".into(), root: project }).await.unwrap() else { panic!() };
@@ -214,6 +216,49 @@ async fn the_helper_settings_are_checked_and_honoured() {
     assert!(!env.services().await.file_text);
     let caps = env.resolve(mock(), "mock", None).await;
     assert_eq!(resolution(&caps, Capability::FileIn), Resolution::Unavailable { fix: Some(fixes::FILE_TEXT.into()) });
+    env.daemon.shutdown().await;
+}
+
+/// Every Malachite route an agent is shown goes through a tool it is offered; an input a helper serves on delivery
+/// needs none, so the Chordinator keeps those.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_malachite_route_goes_through_a_tool_the_agent_is_offered() {
+    let env = start_with(vec![], true).await;
+    env.set("providers.firecrawl.base_url", json!(LOCAL_FIRECRAWL)).await.unwrap();
+    for key in [settings::VISION_HELPER, settings::AUDIO_HELPER] {
+        env.set(key, json!({"provider": "custom:mock", "model": "mock-vision"})).await.unwrap();
+    }
+    let Response::Agents(all) = env.c.call(Request::ListAgents { category: Some(env.category) }).await.unwrap() else { panic!() };
+    let chord = all.into_iter().find(|a| a.spec.name.eq_ignore_ascii_case("chordinator")).expect("every project has one");
+    let cc = env.agent("cc", ProviderId::ClaudeCode, "").await;
+    let chat = env.agent("chat", mock(), "mock").await;
+    for (a, coordinator) in [(&chord, true), (&cc, false), (&chat, false)] {
+        let caps = env.resolve(a.spec.provider.clone(), "", Some(a.id)).await;
+        let tools = env.tools(a.id).await;
+        let mut routes = 0;
+        for item in &caps.items {
+            let Resolution::Malachite { tool, .. } = &item.resolution else { continue };
+            routes += 1;
+            if coordinator && matches!(item.cap, Capability::ImageIn | Capability::FileIn | Capability::AudioIn) {
+                continue;
+            }
+            // The resolver's `run_command` is Claude Code's own Bash, and the chat loop's `bash`.
+            let tool = match tool.as_str() {
+                "run_command" if a.spec.provider == ProviderId::ClaudeCode => continue,
+                "run_command" => "bash",
+                t => t,
+            };
+            assert!(tools.iter().any(|t| t == tool), "{}: {:?} goes through {tool}, which it is not offered: {tools:?}", a.spec.name, item.cap);
+        }
+        assert!(routes > 0, "{}: nothing went through Malachite", a.spec.name);
+    }
+    // The Chordinator is offered no web tools: the web is out of its reach, with nothing to fix.
+    let caps = env.resolve(chord.spec.provider.clone(), "", Some(chord.id)).await;
+    for cap in [Capability::WebSearch, Capability::WebFetch] {
+        assert_eq!(resolution(&caps, cap), Resolution::Unavailable { fix: None }, "{cap:?}");
+    }
+    let caps = env.resolve(mock(), "mock", Some(chat.id)).await;
+    assert_eq!(resolution(&caps, Capability::WebSearch).tool(), Some("web_search"));
     env.daemon.shutdown().await;
 }
 
