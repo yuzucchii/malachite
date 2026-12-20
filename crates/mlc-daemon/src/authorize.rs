@@ -340,6 +340,11 @@ pub(crate) async fn authorize_tool(core: &Arc<Core>, agent: AgentId, name: &str,
                 (PermissionResolution::Allowed { .. }, _) => (true, None),
                 // The owner already said no to this exact request: answered at once, no card (anti-loop, spec section 7).
                 (PermissionResolution::Denied { reason }, true) => (false, Some(mlc_protocol::skills::hold::denied_message(&format!("`{shown}`"), reason.as_deref()))),
+                // Still waiting after `approvals.detach_after`: HELD, the card stays open (autonomy.md §5.4); or the
+                // approval timeout chose Deny: the daemon's text is the whole answer.
+                (PermissionResolution::Denied { reason: Some(r) }, false) if crate::gate::is_held(Some(&r)) || r.starts_with("The owner didn't answer within ") => {
+                    (false, Some(mlc_protocol::locks::for_claude_code(&r)))
+                }
                 (PermissionResolution::Denied { reason }, false) => (
                     false,
                     Some(match reason {
