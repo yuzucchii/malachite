@@ -14,6 +14,9 @@ use std::sync::Arc;
 /// Steps followed up a spawn tree (a parent loop in damaged data must not hang the check).
 const MAX_DEPTH: usize = 64;
 
+/// The refusal of a cap of nothing.
+pub(crate) const ZERO_CAP: &str = "A $0.00 cap would stop the agent before its first step: give an amount, or remove the cap.";
+
 /// The caps (read once; `SetSpendCap` replaces them).
 pub(super) fn caps(core: &Core) -> SpendCaps {
     if let Some(c) = &inner(core).caps {
@@ -101,6 +104,10 @@ pub(super) async fn enforce(core: &Arc<Core>, agent: AgentId) -> Option<String> 
 /// `SetSpendCap`. A swarm cap is kept under the tree's root (naming any agent of the tree sets it). A cap below what
 /// is already spent stops those agents now; raising a cap does not resume anyone (Resume does).
 pub(super) async fn set(core: &Arc<Core>, scope: CapScope, micro_usd: Option<u64>) -> RpcResult<()> {
+    if micro_usd == Some(0) {
+        // `mlc usage cap set` and Settings → Usage refuse it too; a client that sends it anyway gets the same answer.
+        return Err(RpcError::bad_request(ZERO_CAP));
+    }
     let scope = match scope {
         CapScope::Default => CapScope::Default,
         CapScope::Agent(a) => {

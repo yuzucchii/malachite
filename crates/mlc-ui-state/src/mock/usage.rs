@@ -336,6 +336,10 @@ impl MockInner {
                 Response::Ok
             }
             Request::SetSpendCap { scope, micro_usd } => {
+                if micro_usd == Some(0) {
+                    // As mlcd answers.
+                    return Err(rpc_err(ErrorCode::BadRequest, "A $0.00 cap would stop the agent before its first step: give an amount, or remove the cap."));
+                }
                 if let CapScope::Agent(id) | CapScope::Swarm(id) = scope
                     && !db.agents.iter().any(|a| a.id == id)
                 {
@@ -547,6 +551,7 @@ mod tests {
         assert!(src.handle(Request::ResumeHold { agent: None, provider: None }).unwrap_err().starts_with("BadRequest"));
         assert!(src.handle(Request::CancelHold { agent: Some(nobody), provider: None }).unwrap_err().starts_with("NotFound"));
         assert!(src.handle(Request::SetSpendCap { scope: CapScope::Swarm(nobody), micro_usd: Some(1) }).unwrap_err().starts_with("NotFound"));
+        assert!(src.handle(Request::SetSpendCap { scope: CapScope::Default, micro_usd: Some(0) }).unwrap_err().starts_with("BadRequest"));
         assert!(src.handle(Request::SetPauseOnWarning { on: true, at_pct: Some(0) }).unwrap_err().starts_with("BadRequest"));
         assert!(src.handle(Request::SetPauseOnWarning { on: true, at_pct: Some(101) }).unwrap_err().starts_with("BadRequest"));
         // Nothing to resume is not an error.

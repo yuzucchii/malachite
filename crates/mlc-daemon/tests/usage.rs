@@ -134,6 +134,14 @@ async fn the_status_shows_the_book_spend_caps_and_pause_on_warning() {
     assert_eq!(status(&h).await.caps.swarms.get(&alice.id), Some(&9_000_000), "a swarm cap is kept under the tree's root");
     let stored = h.ok(Request::GetSetting { key: usage::settings::CAPS.into() }).await;
     assert!(format!("{stored:?}").contains("5000000"), "{stored:?}");
+    // A cap of nothing would stop the agent before its first step: refused, and the caps stay as they were.
+    for scope in [CapScope::Default, CapScope::Agent(alice.id), CapScope::Swarm(alice.id)] {
+        let e = h.err(Request::SetSpendCap { scope, micro_usd: Some(0) }).await;
+        assert_eq!(e.code, ErrorCode::BadRequest);
+        assert!(e.message.starts_with("A $0.00 cap would stop the agent before its first step"), "{}", e.message);
+    }
+    let st = status(&h).await;
+    assert_eq!((st.caps.default_micro_usd, st.caps.agents.get(&alice.id), st.caps.swarms.get(&alice.id)), (Some(5_000_000), None, Some(&9_000_000)));
 
     // Pause on warning: off by default, validated, kept.
     let e = h.err(Request::SetPauseOnWarning { on: true, at_pct: Some(0) }).await;
