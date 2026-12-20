@@ -362,7 +362,9 @@ pub(crate) async fn merge(core: &Arc<Core>, category: CategoryId, branch: String
     let rt = core.cat_rt(category)?;
     let into = into.filter(|b| !b.trim().is_empty()).unwrap_or_else(|| MAIN_BRANCH.to_string());
     let target = into.clone();
-    let (outcome, info, waiting) = blocking(move || {
+    let from = branch.clone();
+    let (outcome, info, waiting, before) = blocking(move || {
+        let before = rt.repo.head(&into).ok();
         let o = rt.repo.merge_as(&branch, &into, Author::Human).map_err(vcs_err)?;
         // A merge waiting for decisions did not move `into`
         // (`conflicts` lists the files; docs/VCS_FINGERPRINT_PLAN.md §5.1).
@@ -372,9 +374,10 @@ pub(crate) async fn merge(core: &Arc<Core>, category: CategoryId, branch: String
             Some(id) => Some(get_blocking(&rt.repo, id)?),
             None => None,
         };
-        Ok((o, info, waiting))
+        Ok((o, info, waiting, before))
     })
     .await?;
+    let landed = info.as_ref().map(|c| c.id);
     if let Some(changeset) = info {
         core.publish(Event::Committed { category, changeset });
     }
@@ -382,7 +385,93 @@ pub(crate) async fn merge(core: &Arc<Core>, category: CategoryId, branch: String
     if let Some(m) = waiting {
         opened(core, category, m);
     }
+    if let (Some(before), Some(after)) = (before, landed) {
+        arrived(core, category, &from, &target, before, after).await;
+    }
     Ok(Response::Merged { head: outcome.head, conflicts: outcome.conflicts, merge: outcome.pending })
+}
+
+/// Most file names listed in the "files arrived" notice.
+const ARRIVED_NAMES: usize = 8;
+
+/// The files that differ between two changesets: (added or changed, removed).
+fn changed_paths(repo: &Repo, before: &ChangesetId, after: &ChangesetId) -> RpcResult<(Vec<String>, Vec<String>)> {
+    let old = repo.flat_tree(before).map_err(vcs_err)?;
+    let new = repo.flat_tree(after).map_err(vcs_err)?;
+    let came: Vec<String> = new
+        .iter()
+        .filter(|(p, m)| old.get(*p).is_none_or(|o| (o.kind, o.hash, o.exec) != (m.kind, m.hash, m.exec)))
+        .map(|(p, _)| p.clone())
+        .collect();
+    let gone = old.keys().filter(|p| !new.contains_key(*p)).cloned().collect();
+    Ok((came, gone))
+}
+
+/// The one-line notice an agent gets when a person merged `from` into its branch.
+fn arrived_notice(from: &str, came: &[String], gone: &[String], followed: bool) -> String {
+    let mut names: Vec<String> = came.iter().take(ARRIVED_NAMES).map(|p| format!("`{p}`")).collect();
+    if came.len() > ARRIVED_NAMES {
+        names.push("…".to_string());
+    }
+    let mut text = format!("`{from}` was merged into your branch: {} file(s) arrived", came.len());
+    if !names.is_empty() {
+        text.push_str(&format!(" ({})", names.join(", ")));
+    }
+    if !gone.is_empty() {
+        text.push_str(&format!(", {} removed", gone.len()));
+    }
+    text.push_str(if followed {
+        ". Your working copy has them now."
+    } else {
+        ". They reach your working copy at your next commit (your edits are kept)."
+    });
+    text
+}
+
+/// A merge by a person landed in `into`: the working copy of each online
+/// agent on that branch follows it now (an idle agent's only; a busy one
+/// follows at its next VCS step, as does a copy with uncommitted edits), and
+/// the agent is told what arrived.
+async fn arrived(core: &Arc<Core>, category: CategoryId, from: &str, into: &str, before: ChangesetId, after: ChangesetId) {
+    let agents = match core.list_agents(Some(category)) {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::debug!("list agents: {e}");
+            return;
+        }
+    };
+    let mut on_branch = agents.into_iter().filter(|a| a.branch == into).filter_map(|a| core.agent_rt(a.id).filter(|rt| rt.handle.is_alive()).map(|rt| (a, rt))).peekable();
+    if on_branch.peek().is_none() {
+        return;
+    }
+    let Ok(cat) = core.cat_rt(category) else { return };
+    let (came, gone) = match blocking(move || changed_paths(&cat.repo, &before, &after)).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::debug!("files of a merge: {e}");
+            return;
+        }
+    };
+    if came.is_empty() && gone.is_empty() {
+        return;
+    }
+    for (a, rt) in on_branch {
+        let busy = rt.handle.has_pending_input() || rt.handle.info().state.lifecycle() == mlc_protocol::lifecycle::Lifecycle::Busy;
+        if !busy && !rt.ws.is_closed() {
+            // `status` reconciles: a clean working copy moves to the branch head (the actor works on the blocking pool).
+            if let Err(e) = rt.ws.status().await {
+                tracing::debug!("working copy of {} after a merge: {e}", a.spec.name);
+            }
+        }
+        let followed = !rt.ws.is_closed() && rt.ws.head().await.ok() == Some(after);
+        let text = arrived_notice(from, &came, &gone, followed);
+        let msg = text_message(category, a.room, Author::System, &text);
+        core.publish(Event::MessageCreated(msg.clone()));
+        // Telling it starts a turn: not while quiesced for an update (the notice stays in the room).
+        if !crate::quiesce::is_quiesced(core) {
+            rt.handle.send(AgentCommand::UserMessage { text, author: Author::System, message: Some(msg.id) });
+        }
+    }
 }
 
 /// The merge-decision requests (`Request::PendingMerges` … `AbortMerge`), made by a person.
@@ -489,5 +578,114 @@ pub(crate) async fn after_commit(core: &Arc<Core>, ctx: &AgentCtx, info: &Change
         Ok(Some(m)) => opened(core, ctx.category, m),
         Ok(None) => {}
         Err(e) => tracing::debug!("check for a waiting merge after a commit: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Daemon, DaemonConfig, DaemonHandle};
+    use std::path::PathBuf;
+    use std::sync::Once;
+    use std::time::Duration;
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        daemon: DaemonHandle,
+        core: Arc<Core>,
+        category: CategoryId,
+    }
+
+    async fn fixture() -> Fixture {
+        static HOME: Once = Once::new();
+        let dir = tempfile::Builder::new().prefix("mlc-merges").tempdir().unwrap();
+        HOME.call_once(|| {
+            let home = tempfile::Builder::new().prefix("mlc-merges-home").tempdir().unwrap().keep();
+            // SAFETY: set once; nothing in this crate's unit tests reads another value.
+            unsafe { std::env::set_var("MLC_HOME", home) };
+        });
+        let project: PathBuf = dir.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("readme.md"), "hello\n").unwrap();
+        let mut cfg = DaemonConfig::with_data_dir(dir.path().join("h"));
+        cfg.token_store = Some(Arc::new(mlc_auth::MemoryTokenStore::new()));
+        cfg.index_watch = false;
+        cfg.sandbox = false;
+        cfg.allow_network = false;
+        cfg.subzero = false;
+        cfg.claude_binary = Some(dir.path().join("no-claude-here"));
+        let daemon = Daemon::start(cfg).await.expect("daemon starts");
+        let core = daemon.core.clone();
+        core.auth.set_shell_home(Some(dir.path().join("home")));
+        let category = match daemon.request(Request::CreateCategory { name: "demo".into(), root: project }).await.unwrap() {
+            Response::Category(c) => c.id,
+            other => panic!("{other:?}"),
+        };
+        Fixture { _dir: dir, daemon, core, category }
+    }
+
+    impl Fixture {
+        async fn agent(&self, name: &str) -> AgentInfo {
+            let spec = AgentSpec {
+                name: name.into(),
+                provider: ProviderId::Custom("mock".into()),
+                model: "mock".into(),
+                system_prompt: None,
+                permission_mode: PermissionMode::WorkspaceWrite,
+                reasoning_effort: None,
+                tuning: Default::default(),
+            };
+            let req = Request::SpawnAgent { category: self.category, spec, placement: AgentPlacement::NewChannel, initial_prompt: None };
+            match self.daemon.request(req).await.unwrap() {
+                Response::Agent(a) => a,
+                other => panic!("{other:?}"),
+            }
+        }
+
+        fn system_lines(&self, room: Room) -> Vec<String> {
+            self.core.history(room, None, 100).unwrap().into_iter().filter(|m| m.author == Author::System).map(|m| m.text()).collect()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_into_an_idle_agents_branch_reaches_its_working_copy_at_once_and_it_is_told() {
+        let f = fixture().await;
+        let worker = f.agent("worker").await;
+        let other = f.agent("other").await;
+        // Main moves on: another agent's work is merged into it.
+        std::fs::create_dir_all(other.workdir.join("art")).unwrap();
+        std::fs::write(other.workdir.join("art/face.png"), b"png bytes").unwrap();
+        std::fs::write(other.workdir.join("notes.txt"), "new\n").unwrap();
+        let ws = f.core.workspace_for(&AgentCtx::from_info(&other)).await.unwrap();
+        ws.commit(Author::Agent(other.id), "art").await.unwrap().expect("a commit");
+        merge(&f.core, f.category, other.branch.clone(), None).await.unwrap();
+        assert!(!worker.workdir.join("notes.txt").exists(), "nothing reaches the worker before main is merged into it");
+
+        // The owner merges main into the idle worker's branch.
+        let r = merge(&f.core, f.category, MAIN_BRANCH.into(), Some(worker.branch.clone())).await.unwrap();
+        assert!(matches!(r, Response::Merged { merge: None, .. }), "{r:?}");
+        assert_eq!(std::fs::read_to_string(worker.workdir.join("notes.txt")).unwrap(), "new\n", "the working copy followed at once");
+        assert!(worker.workdir.join("art/face.png").is_file());
+
+        let lines = f.system_lines(worker.room);
+        let notice = lines.iter().find(|l| l.contains("was merged into your branch")).unwrap_or_else(|| panic!("no notice in {lines:?}"));
+        assert_eq!(notice, "`main` was merged into your branch: 2 file(s) arrived (`art/face.png`, `notes.txt`). Your working copy has them now.");
+        // The other agent's branch was not the target: it is told nothing.
+        assert!(!f.system_lines(other.room).iter().any(|l| l.contains("was merged into your branch")));
+        // The worker got it as a message (the mock answers it).
+        let started = std::time::Instant::now();
+        while !f.core.history(worker.room, None, 100).unwrap().iter().any(|m| m.author == Author::Agent(worker.id)) {
+            assert!(started.elapsed() < Duration::from_secs(30), "the worker never took the notice");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[test]
+    fn the_notice_names_a_few_files_and_says_where_they_are() {
+        let many: Vec<String> = (1..=10).map(|i| format!("f{i}")).collect();
+        let t = arrived_notice("main", &many, &["old".into()], false);
+        assert!(t.starts_with("`main` was merged into your branch: 10 file(s) arrived (`f1`, "), "{t}");
+        assert!(t.contains("`f8`, …), 1 removed. They reach your working copy at your next commit"), "{t}");
+        assert!(!t.contains("`f9`"));
     }
 }
