@@ -327,11 +327,12 @@ pub(super) fn permission_label(mode: PermissionMode) -> &'static str {
     }
 }
 
+/// What an agent's dot says: waiting while it asks for a permission or is on hold.
 fn presence(agent: &AgentInfo, pending: &Requests<'_>) -> AgentActivity {
     if pending.contains_key(&agent.id) {
         AgentActivity::Waiting
     } else {
-        AgentActivity::of(&agent.state)
+        AgentActivity::of_agent(agent)
     }
 }
 
@@ -355,6 +356,8 @@ pub(super) struct PanelRow {
     pub depth: usize,
     /// The activity the group heading is about: for a top-level row, the most urgent of its family.
     pub group: AgentActivity,
+    /// Someone in the family asks for an approval (a Waiting family may only be on hold, for a limit or a cap).
+    pub asks: bool,
     pub descendants: Descendants,
     /// The children of this row exist but are folded away.
     pub collapsed: bool,
@@ -387,10 +390,20 @@ impl PanelRow {
         let mut depth = vec![0usize; n];
         let mut group = best.clone();
         let mut hidden = vec![false; n];
+        // A family asks for approval when any of its members does: the rest of the Waiting group is on hold.
+        let mut asks: Vec<bool> = agents.iter().map(|a| pending.contains_key(&a.id) || matches!(a.state, AgentState::AwaitingPermission { .. })).collect();
+        for i in 0..n {
+            if asks[i] {
+                for p in ancestors(&parent, i) {
+                    asks[p] = true;
+                }
+            }
+        }
         for i in 0..n {
             if let Some(p) = parent[i].filter(|p| *p < i) {
                 depth[i] = depth[p] + 1;
                 group[i] = group[p];
+                asks[i] = asks[p];
                 hidden[i] = hidden[p] || collapsed.contains(&agents[p].id);
             }
         }
@@ -405,6 +418,7 @@ impl PanelRow {
                     section: None,
                     depth: depth[i],
                     group: group[i],
+                    asks: asks[i],
                     descendants: below[i],
                     collapsed: below[i].total > 0 && collapsed.contains(&a.id),
                 }
@@ -421,7 +435,9 @@ impl PanelRow {
         // Children stay with their parent, so the groups are those of the top-level agents.
         for group in rows.chunk_by_mut(|a, b| a.group == b.group) {
             let title = match group[0].group {
-                AgentActivity::Waiting => "Needs approval",
+                AgentActivity::Waiting if group.iter().any(|r| r.asks) => "Needs approval",
+                // On hold only: for a limit's reset, the owner or a raised cap.
+                AgentActivity::Waiting => "Waiting",
                 AgentActivity::Error => "Failed",
                 AgentActivity::Busy => "Working",
                 AgentActivity::Idle => "Available",
@@ -618,6 +634,34 @@ mod family_tests {
         assert_eq!(rows[0].section, Some(("Needs approval", 1)));
         assert_eq!(rows[0].descendants.attention, 1);
         assert_eq!(rows[1].section, Some(("Available", 1)));
+    }
+
+    #[test]
+    fn a_held_agent_waits_under_its_own_heading() {
+        let mut fam = Family::new();
+        let held = fam.add("Held", None, AgentState::Idle, 8);
+        fam.add("Free", None, AgentState::Idle, 9);
+        fam.f.state.agents.get_mut(&held).unwrap().meta.hold = Some(mlc_protocol::usage::UsageHold::new(
+            ProviderId::ClaudeCode,
+            mlc_protocol::usage::SUBSCRIPTION,
+            mlc_protocol::usage::HoldReason::LimitReached,
+            1,
+        ));
+        let pending = requests(&fam.f.state);
+        let agents = panel_agents(&fam.f.state, AgentScope::All, "", AgentFilter::All, AgentSort::Activity, &pending);
+        let rows = PanelRow::collect_with(&agents, &pending, AgentSort::Activity, &HashSet::new());
+        // Not "Available" (it does not take work now) and not "Needs approval" (nobody asks for one).
+        assert_eq!(rows[0].id, held);
+        assert_eq!((rows[0].activity, rows[0].section), (AgentActivity::Waiting, Some(("Waiting", 1))));
+        assert_eq!(rows[1].section, Some(("Available", 2)), "Atlas and Free");
+        assert_eq!(fam.names("", AgentFilter::Review, AgentSort::Name), vec!["Held"], "it needs a look");
+        // Next to an agent asking for approval, the group says what is most urgent.
+        let kid = fam.add("Asker", None, AgentState::AwaitingPermission { request: PermissionId::new() }, 10);
+        let pending = requests(&fam.f.state);
+        let agents = panel_agents(&fam.f.state, AgentScope::All, "", AgentFilter::All, AgentSort::Activity, &pending);
+        let rows = PanelRow::collect_with(&agents, &pending, AgentSort::Activity, &HashSet::new());
+        assert!(rows.iter().take(2).any(|r| r.id == kid));
+        assert_eq!(rows[0].section, Some(("Needs approval", 2)));
     }
 
     #[test]

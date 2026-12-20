@@ -48,8 +48,9 @@ impl AgentBrief {
         Self {
             id: a.id,
             name: a.spec.name.clone(),
-            activity: AgentActivity::of(&a.state),
-            state_label: crate::status::agent_state_short(&a.state),
+            // An agent on hold waits (for a limit's reset, the owner or a raised cap): never idle, failed or stopped.
+            activity: AgentActivity::of_agent(a),
+            state_label: crate::status::agent_label_short(a),
         }
     }
 }
@@ -590,6 +591,33 @@ pub(crate) mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(rows[1].room(), Some(Room::channel(f.general)));
+    }
+
+    #[test]
+    fn a_held_agent_shows_waiting_in_its_row() {
+        let mut f = fixture();
+        let mut atlas = f.state.agents[&f.agent].clone();
+        atlas.state = AgentState::Idle;
+        atlas.meta.hold = Some(mlc_protocol::usage::UsageHold::new(
+            ProviderId::ClaudeCode,
+            mlc_protocol::usage::SUBSCRIPTION,
+            mlc_protocol::usage::HoldReason::LimitReached,
+            1,
+        ));
+        f.state.upsert_agent(atlas.clone());
+        let rows = flatten_tree(&f.state, &TreeOptions::default());
+        let brief = |rows: &[NavRow]| match &rows[1] {
+            NavRow::Channel { flags, .. } => flags.agent.clone().unwrap(),
+            other => panic!("{other:?}"),
+        };
+        let a = brief(&rows);
+        assert_eq!((a.activity, a.state_label.as_str()), (AgentActivity::Waiting, "waiting"), "not idle: it waits for its limit");
+        // A failed one on hold waits too; at its cap it says so.
+        atlas.state = AgentState::Failed { error: "x".into() };
+        atlas.meta.hold.as_mut().unwrap().reason = mlc_protocol::usage::HoldReason::SpendCap;
+        f.state.upsert_agent(atlas);
+        let a = brief(&flatten_tree(&f.state, &TreeOptions::default()));
+        assert_eq!((a.activity, a.state_label.as_str()), (AgentActivity::Waiting, "at its cap"));
     }
 
     #[test]

@@ -10,7 +10,7 @@ use crate::keys;
 use crate::overlay::{focused_forum, open_dialog, overlay_entity};
 use crate::palette::list_nav::{Page, context_key, filter_key, glyph, open_room, options_menu, scroll_anchor, search};
 use crate::sidebar::tick;
-use crate::status::{AgentActivity, agent_state_short};
+use crate::status::{AgentActivity, agent_label_short};
 use crate::time::{format_relative, format_relative_long};
 use gpui::prelude::*;
 use gpui::{
@@ -460,11 +460,11 @@ impl ForumWidget {
                     .text_color(c.text_faint)
                     .map(|d| match agent {
                         Some(a) => {
-                            let act = AgentActivity::of(&a.state);
+                            let act = AgentActivity::of_agent(a);
                             d.child(Avatar::new(a.spec.name.clone()).size(px(18.)))
                                 .child(div().min_w_0().truncate().text_color(c.text_muted).child(a.spec.name.clone()))
                                 .child(StatusDot::new(act.dot()).pulse(act.animated()))
-                                .child(agent_state_short(&a.state))
+                                .child(agent_label_short(a))
                         }
                         None => d.child("No agent"),
                     })
