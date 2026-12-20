@@ -13,7 +13,7 @@ use mlc_llm::{AgentBackend, AgentEvent, AgentSession, AgentSessionConfig, Usage}
 use mlc_protocol::media::{MAX_INPUT_MEDIA_BYTES_PER_REQUEST, MAX_INPUT_MEDIA_PER_REQUEST};
 use mlc_protocol::ResolvedCapabilities;
 use mlc_protocol::skills::hold;
-use mlc_protocol::{AgentState, MessageStatus, Part};
+use mlc_protocol::{AgentState, EffectiveTuning, MessageStatus, Part};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,7 +33,8 @@ pub(crate) struct ExternalState {
     /// The loaded-skills block the last session was started with (outer `None`: no session was ever started here).
     /// The block is part of the session's fixed prompt, so a different block means a restart.
     skills_started: Option<Option<String>>,
-    /// What the daemon resolved for the agent when its session started (how attachments reach the model).
+    /// What the daemon resolved for the agent, as of this turn (how attachments reach the model). Its capability line
+    /// is part of the session's fixed prompt, so a different line means a restart.
     caps: Option<ResolvedCapabilities>,
     /// The media routes from the model's own facts (`ModelCaps`), read once per model, for when the daemon resolved
     /// none.
@@ -100,19 +101,18 @@ impl ExternalState {
         core.env.loaded_skills_prompt(ctx).await.map(|b| b.trim().to_string()).filter(|b| !b.is_empty())
     }
 
-    /// Start the session if there is none. `Ok(Some(block))`: it was started with `--resume` after the skills changed,
-    /// so the block should also go in front of the first message (not verified that `--append-system-prompt` is
-    /// honoured on resume: the block in the message makes it work either way).
-    async fn ensure_session(&mut self, core: &Core) -> Result<Option<String>, String> {
-        if self.session.is_some() { return Ok(None); }
+    /// Start the session if there is none, with `eff` (what the daemon resolved for this agent: guardrail preset,
+    /// speed, compaction, spawning, capabilities). When it is started with `--resume` after its prompt changed, the
+    /// [`Resumed`] parts should also go in front of the first message (not verified that `--append-system-prompt` is
+    /// honoured on resume: the message makes it work either way).
+    async fn ensure_session(&mut self, core: &Core, eff: EffectiveTuning) -> Result<Resumed, String> {
+        if self.session.is_some() { return Ok(Resumed::default()); }
         let ctx = core.ctx();
         let (model, effort, spec_prompt, soul) = {
             let info = core.shared.info.lock();
             (info.spec.model.clone(), info.spec.reasoning_effort.clone(), info.spec.system_prompt.clone(), info.spec.tuning.soul_text())
         };
         let coordinator = is_coordinator(&ctx);
-        // What the daemon resolved for this agent (guardrail preset, speed, compaction, spawning, capabilities).
-        let eff = core.env.effective(&ctx).await;
         let opts = PromptOptions {
             delegates: vec![],
             decisions: !coordinator && core.env.decisions_enabled(),
@@ -147,6 +147,8 @@ impl ExternalState {
         let resume = core.env.load_backend_session(&ctx).await.unwrap_or(None);
         if resume.is_some() { self.context_sent = true; }
         let changed_on_resume = resume.is_some() && matches!(&self.skills_started, Some(prev) if *prev != skills);
+        let line = caps_line(&ctx, eff.capabilities.as_ref());
+        let line_changed = resume.is_some() && self.skills_started.is_some() && caps_line(&ctx, self.caps.as_ref()) != line;
         let (env, extra_write_paths) = core.env.session_env(&ctx).await;
         self.caps = eff.capabilities.clone();
         let cfg = AgentSessionConfig {
@@ -172,7 +174,24 @@ impl ExternalState {
         let session = self.backend.start(cfg).await.map_err(|e| format!("failed to start agent backend: {e}"))?;
         self.session = Some(session);
         self.skills_started = Some(skills.clone());
-        Ok(if changed_on_resume { skills } else { None })
+        Ok(Resumed { skills: if changed_on_resume { skills } else { None }, caps_line: Some(line).filter(|l| line_changed && !l.is_empty()) })
+    }
+}
+
+/// What changed in the fixed prompt of a session that was started again with `--resume`.
+#[derive(Debug, Default)]
+struct Resumed {
+    /// The loaded-skills block.
+    skills: Option<String>,
+    /// The capability line ("- Can: …. Cannot: ….").
+    caps_line: Option<String>,
+}
+
+/// The capability line the session's prompt carries for `caps` (empty: none; the Chordinator's prompt has none).
+fn caps_line(ctx: &crate::env::AgentCtx, caps: Option<&ResolvedCapabilities>) -> String {
+    match caps {
+        Some(c) if !is_coordinator(ctx) => crate::capabilities::prompt_line(c, true, false),
+        _ => String::new(),
     }
 }
 
@@ -192,6 +211,13 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ExternalState, input: UserInp
         return;
     }
 
+    // What the daemon resolves now: a helper set up or removed, or the model's facts learned, changes what the agent
+    // can do. Its line is fixed with the prompt when the session starts, so a new line restarts it (resumed); the
+    // routes of this turn's attachments follow the new capabilities either way.
+    let eff = core.env.effective(&ctx).await;
+    if st.session.is_some() && caps_line(&ctx, st.caps.as_ref()) != caps_line(&ctx, eff.capabilities.as_ref()) {
+        st.shutdown().await;
+    }
     // A skill was loaded since the session started: its prompt is fixed at start, so restart it (resumed).
     if st.session.is_some()
         && let Some(started) = &st.skills_started
@@ -199,16 +225,22 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ExternalState, input: UserInp
     {
         st.shutdown().await;
     }
-    let skills_changed = match st.ensure_session(core).await {
-        Ok(changed) => changed,
+    if st.session.is_some() {
+        st.caps = eff.capabilities.clone();
+    }
+    let resumed = match st.ensure_session(core, eff).await {
+        Ok(r) => r,
         Err(e) => {
             w.text(&e);
             finish_turn_status(core, &mut w, usage, MessageStatus::Failed { error: e });
             return;
         }
     };
-    if let Some(block) = &skills_changed {
+    if let Some(block) = &resumed.skills {
         w.push(Part::ContextInjected { summary: "Skills updated".into(), tokens: mlc_llm::estimate_tokens(block) });
+    }
+    if let Some(line) = &resumed.caps_line {
+        w.push(Part::ContextInjected { summary: "Capabilities updated".into(), tokens: mlc_llm::estimate_tokens(line) });
     }
 
     let mut text = input.turn_text(ctx.agent, ctx.room);
@@ -231,8 +263,11 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ExternalState, input: UserInp
         text = perceive::with_notes(text, &files.notes);
         media = files.media.into_iter().map(|(m, _)| m).collect();
     }
-    if let Some(block) = skills_changed {
+    if let Some(block) = resumed.skills {
         text = format!("<malachite-context>\n{block}\n</malachite-context>\n\n{text}");
+    }
+    if let Some(line) = resumed.caps_line {
+        text = format!("<malachite-context>\nWhat you can do changed:\n{line}\n</malachite-context>\n\n{text}");
     }
     // No repo map for the Chordinator: it acts without an upfront scan.
     if is_coordinator(&ctx) {

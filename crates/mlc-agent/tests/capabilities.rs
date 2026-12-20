@@ -16,9 +16,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-/// An env that offers the web tools, counts their calls and answers `effective()` with `caps`.
+/// An env that offers the web tools, counts their calls and answers `effective()` with `caps` (which a test may
+/// change between turns), and Claude Code's saved session with `resume`.
 struct CapsEnv {
-    caps: Option<ResolvedCapabilities>,
+    caps: Mutex<Option<ResolvedCapabilities>>,
+    resume: Mutex<Option<String>>,
     events: mpsc::UnboundedSender<Event>,
     web_calls: Mutex<Vec<String>>,
 }
@@ -41,7 +43,8 @@ impl AgentEnv for CapsEnv {
     async fn commit(&self, _: &AgentCtx, _: &str) -> anyhow::Result<Option<ChangesetInfo>> { Ok(None) }
     async fn delete_file(&self, _: &AgentCtx, _: &str) -> anyhow::Result<()> { Ok(()) }
 
-    async fn effective(&self, _: &AgentCtx) -> EffectiveTuning { EffectiveTuning { capabilities: self.caps.clone(), ..Default::default() } }
+    async fn effective(&self, _: &AgentCtx) -> EffectiveTuning { EffectiveTuning { capabilities: self.caps.lock().clone(), ..Default::default() } }
+    async fn load_backend_session(&self, _: &AgentCtx) -> anyhow::Result<Option<String>> { Ok(self.resume.lock().clone()) }
     fn web_tools(&self) -> WebAvail { WebAvail { search: true, fetch: true } }
     async fn web_search(&self, _: &AgentCtx, q: SearchQuery) -> anyhow::Result<SearchResults> {
         self.web_calls.lock().push(format!("search:{}", q.query));
@@ -55,7 +58,7 @@ impl AgentEnv for CapsEnv {
 
 fn env(caps: Option<ResolvedCapabilities>) -> (Arc<CapsEnv>, mpsc::UnboundedReceiver<Event>) {
     let (events, rx) = mpsc::unbounded_channel();
-    (Arc::new(CapsEnv { caps, events, web_calls: Mutex::new(vec![]) }), rx)
+    (Arc::new(CapsEnv { caps: Mutex::new(caps), resume: Mutex::new(None), events, web_calls: Mutex::new(vec![]) }), rx)
 }
 
 fn info(provider: ProviderId, model: &str) -> AgentInfo {
@@ -215,11 +218,14 @@ async fn the_line_is_said_once_with_the_workspace_facts_and_the_prompt_is_byte_s
 
 // ───────────────────────────── Claude Code ─────────────────────────────
 
-struct Session;
+struct Session {
+    sent: Arc<Mutex<Vec<String>>>,
+}
 
 #[async_trait::async_trait]
 impl AgentSession for Session {
-    async fn send(&self, _text: String) -> LlmResult<BoxStream<'static, LlmResult<AgentEvent>>> {
+    async fn send(&self, text: String) -> LlmResult<BoxStream<'static, LlmResult<AgentEvent>>> {
+        self.sent.lock().push(text);
         let evs = vec![AgentEvent::TextDelta { text: "ok".into() }, AgentEvent::TurnDone { error: None }];
         Ok(futures::stream::iter(evs.into_iter().map(Ok)).boxed())
     }
@@ -230,6 +236,8 @@ impl AgentSession for Session {
 #[derive(Default)]
 struct Claude {
     cfgs: Mutex<Vec<AgentSessionConfig>>,
+    /// The messages every session was sent, in order.
+    sent: Arc<Mutex<Vec<String>>>,
 }
 
 #[async_trait::async_trait]
@@ -238,7 +246,7 @@ impl AgentBackend for Claude {
     async fn models(&self) -> LlmResult<Vec<ModelInfo>> { Ok(vec![]) }
     async fn start(&self, cfg: AgentSessionConfig) -> LlmResult<Box<dyn AgentSession>> {
         self.cfgs.lock().push(cfg);
-        Ok(Box::new(Session))
+        Ok(Box::new(Session { sent: self.sent.clone() }))
     }
 }
 
@@ -282,6 +290,51 @@ async fn claude_code_is_told_about_its_own_read_websearch_and_webfetch() {
     assert_eq!(cfg.tuning.capabilities.as_ref(), Some(&resolved), "the session gets the same capabilities");
     // The same inputs give the same appended prompt (it is fixed for the session).
     assert_eq!(*append, mlc_agent::preset::external_prompt(GuardrailPreset::Basic, &ctx_of(&info(ProviderId::ClaudeCode, "opus")), &prompt_opts(Some(resolved.clone()))));
+}
+
+#[tokio::test]
+async fn claude_code_starts_again_when_what_it_can_do_changes() {
+    // No audio helper yet: Claude Code cannot hear audio.
+    let deaf = capability::resolve(&ProviderId::ClaudeCode, &claude_code_caps(), &HarnessServices { browser: false, ..services() });
+    let (env, mut rx) = env(Some(deaf.clone()));
+    let backend = Arc::new(Claude::default());
+    let agent = spawn_agent(info(ProviderId::ClaudeCode, "opus"), Backend::Agent(backend.clone()), env.clone());
+    assert!(agent.user_message("first"));
+    assert_eq!(finished(&mut rx).await, MessageStatus::Complete);
+    assert_eq!(backend.cfgs.lock().len(), 1);
+    assert!(lines(&backend.cfgs.lock()[0].system_prompt_append)[0].contains("Cannot: hear audio,"));
+
+    // The same capabilities: the session goes on.
+    assert!(agent.user_message("second"));
+    assert_eq!(finished(&mut rx).await, MessageStatus::Complete);
+    assert_eq!(backend.cfgs.lock().len(), 1, "nothing changed, nothing restarted");
+
+    // The owner sets up an audio helper: the next turn starts the session again (resumed) with the new line, and the
+    // first message says what changed.
+    let hears = capability::resolve(&ProviderId::ClaudeCode, &claude_code_caps(), &HarnessServices { audio_helper: Some(helper("Gemini 3.5 Flash")), browser: false, ..services() });
+    *env.caps.lock() = Some(hears.clone());
+    *env.resume.lock() = Some("sess-1".into());
+    assert!(agent.user_message("third"));
+    assert_eq!(finished(&mut rx).await, MessageStatus::Complete);
+    let cfgs = backend.cfgs.lock().clone();
+    assert_eq!(cfgs.len(), 2, "the prompt is fixed at start, so the session starts again");
+    assert_eq!(cfgs[1].resume_session.as_deref(), Some("sess-1"));
+    let line = lines(&cfgs[1].system_prompt_append)[0].to_string();
+    assert!(line.contains("hear audio (mcp__malachite__read_file)"), "{line}");
+    assert_eq!(cfgs[1].tuning.capabilities.as_ref(), Some(&hears));
+    let sent = backend.sent.lock().clone();
+    assert_eq!(sent.len(), 3);
+    assert!(sent[2].starts_with(&format!("<malachite-context>\nWhat you can do changed:\n{line}\n</malachite-context>")), "{}", sent[2]);
+    assert!(sent[2].contains("third") && !sent[1].contains("What you can do"));
+
+    // The daemon resolves none any more: the line goes, and the session starts again without it.
+    *env.caps.lock() = None;
+    assert!(agent.user_message("fourth"));
+    assert_eq!(finished(&mut rx).await, MessageStatus::Complete);
+    assert_eq!(backend.cfgs.lock().len(), 3);
+    assert!(lines(&backend.cfgs.lock()[2].system_prompt_append).is_empty());
+    assert!(!backend.sent.lock()[3].contains("What you can do"), "nothing to say about an empty line");
+    agent.stop().await;
 }
 
 fn ctx_of(info: &AgentInfo) -> AgentCtx {
