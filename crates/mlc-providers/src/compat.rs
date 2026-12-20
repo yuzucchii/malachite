@@ -31,6 +31,59 @@ pub struct OpenAiCompatChat {
     extra_headers: Vec<(String, String)>,
     fetch_models: bool,
     idle_timeout: Duration,
+    /// Models whose listing says they write images (asked for them with `modalities`), from the last `/models`.
+    image_writers: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+}
+
+/// What a richer `/models` entry says (Vercel AI Gateway; fields other endpoints leave out stay as they were): the
+/// name, context window, output limit, what it reads and writes, tool use, reasoning and the per-token prices.
+fn listed_facts(mut info: ModelInfo, entry: &Value) -> ModelInfo {
+    let strs = |v: Option<&Value>| -> Vec<String> { v.and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default() };
+    if let Some(name) = entry.get("name").and_then(Value::as_str).filter(|n| !n.trim().is_empty()) {
+        info.display_name = name.trim().to_string();
+    }
+    if let Some(n) = entry.get("context_window").and_then(Value::as_u64).filter(|n| *n > 0) {
+        info.context_window = u32::try_from(n).unwrap_or(u32::MAX);
+    }
+    if let Some(n) = entry.get("max_tokens").and_then(Value::as_u64).filter(|n| *n > 0) {
+        info.caps.max_output = Some(u32::try_from(n).unwrap_or(u32::MAX));
+    }
+    let input = strs(entry.get("modalities").and_then(|m| m.get("input")));
+    let output = strs(entry.get("modalities").and_then(|m| m.get("output")));
+    let tags = strs(entry.get("tags"));
+    let tag = |t: &str| tags.iter().any(|x| x == t);
+    if !input.is_empty() {
+        info.caps.vision = input.iter().any(|i| i == "image");
+        info.caps.input_modalities = input;
+    } else if tag("vision") {
+        info.caps.vision = true;
+    }
+    if !output.is_empty() {
+        info.caps.output_modalities = output;
+    }
+    if !tags.is_empty() || entry.get("supported_parameters").is_some() {
+        let params = strs(entry.get("supported_parameters"));
+        info.caps.tools = Some(tag("tool-use") || params.iter().any(|p| p == "tools"));
+    }
+    if tag("reasoning") {
+        info.supports_reasoning = true;
+        info.caps.reasoning.supported = true;
+    }
+    if let Some(p) = entry.get("pricing") {
+        let per_m = |k: &str| -> Option<f64> {
+            let f = match p.get(k)? {
+                Value::String(s) => s.trim().parse::<f64>().ok()?,
+                Value::Number(n) => n.as_f64()?,
+                _ => return None,
+            };
+            (f.is_finite() && f >= 0.0).then(|| (f * 1_000_000.0 * 1e6).round() / 1e6)
+        };
+        let price = mlc_protocol::reasoning::ModelPrice { input: per_m("input"), output: per_m("output"), cache_read: per_m("input_cache_read") };
+        if price.input.is_some() || price.output.is_some() {
+            info.caps.price = Some(price);
+        }
+    }
+    info
 }
 
 impl OpenAiCompatChat {
@@ -48,6 +101,7 @@ impl OpenAiCompatChat {
             extra_headers: vec![],
             fetch_models: true,
             idle_timeout: STREAM_IDLE_TIMEOUT,
+            image_writers: Default::default(),
         }
     }
 
@@ -92,7 +146,16 @@ impl OpenAiCompatChat {
     pub fn base_url(&self) -> &str { &self.base_url }
 
     /// The request body as this backend sends it.
-    fn request_body(&self, req: &ChatRequest) -> Value { build_request_body_with_effort(req, self.effort_to_send(req).as_deref()) }
+    fn request_body(&self, req: &ChatRequest) -> Value {
+        let mut body = build_request_body_with_effort(req, self.effort_to_send(req).as_deref());
+        let listed = self.image_writers.lock().unwrap().contains(&req.model);
+        let known = self.models.iter().any(|m| m.id == req.model && mlc_protocol::media::wants_modality(&m.caps.output_modalities, "image"));
+        if listed || known {
+            // A model that writes images does so only when asked (Vercel AI Gateway, OpenRouter-style endpoints).
+            body["modalities"] = json!(["text", "image"]);
+        }
+        body
+    }
 
     /// The `reasoning_effort` value for this request, if any.
     fn effort_to_send(&self, req: &ChatRequest) -> Option<String> {
@@ -141,11 +204,18 @@ impl OpenAiCompatChat {
             .and_then(Value::as_array)
             .map(|a| {
                 a.iter()
-                    .filter_map(|m| m.get("id").and_then(Value::as_str))
-                    .map(|id| self.models.iter().find(|m| m.id == id).cloned().unwrap_or_else(|| models::lookup(&self.provider, &[], id)))
+                    // Only chat models: a listing that types its entries (Vercel: `language`, `image`, `embedding`, …).
+                    .filter(|m| m.get("type").and_then(Value::as_str).is_none_or(|t| t == "language" || t == "chat"))
+                    .filter_map(|m| Some((m.get("id").and_then(Value::as_str)?, m)))
+                    .map(|(id, entry)| match self.models.iter().find(|m| m.id == id) {
+                        Some(known) => known.clone(),
+                        None => listed_facts(models::lookup(&self.provider, &[], id), entry),
+                    })
                     .collect()
             })
             .unwrap_or_default();
+        *self.image_writers.lock().unwrap() =
+            out.iter().filter(|m| mlc_protocol::media::wants_modality(&m.caps.output_modalities, "image")).map(|m| m.id.clone()).collect();
         // Known models first, in table order.
         out.sort_by_key(|m| self.models.iter().position(|k| k.id == m.id).unwrap_or(usize::MAX));
         Ok(out)

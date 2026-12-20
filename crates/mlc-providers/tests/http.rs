@@ -192,6 +192,46 @@ async fn compat_stream_and_models() {
     assert!(body.get("reasoning_effort").is_none());
 }
 
+#[tokio::test]
+async fn a_gateway_listing_gives_names_context_vision_prices_and_image_output() {
+    // A Vercel AI Gateway style `/models`: typed entries, modalities, tags and per-token prices.
+    let listing = r#"{"data":[
+        {"id":"google/gemini-nano-banana-3","name":"Gemini Nano Banana 3","context_window":131072,"max_tokens":65536,"type":"language",
+         "tags":["image-generation","reasoning","vision"],"modalities":{"input":["text","image"],"output":["text","image"]},
+         "supported_parameters":["max_tokens","reasoning"],"pricing":{"input":"0.0000015","output":"0.0000075"}},
+        {"id":"anthropic/claude-opus-5","name":"Claude Opus 5","context_window":1000000,"type":"language","tags":["tool-use","vision"],
+         "modalities":{"input":["text","image","pdf"],"output":["text"]},"supported_parameters":["tools"]},
+        {"id":"openai/text-embedding-3","type":"embedding"}
+    ]}"#;
+    let (url, seen) = serve(Arc::new(move |r: &Req, _| match r.path.as_str() {
+        "/v1/chat/completions" => (200, "text/event-stream", "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string()),
+        "/v1/models" => (200, "application/json", listing.to_string()),
+        _ => (404, "text/plain", String::new()),
+    }))
+    .await;
+    let gw = ProviderId::Custom("gw".into());
+    let auth = AuthManager::with_options(vec![ProviderAuthConfig::api_key_only(gw.clone(), None)], Arc::new(MemoryTokenStore::new()), reqwest::Client::new(), 120_000);
+    auth.set_api_key(&gw, "gw-key").unwrap();
+    let chat = OpenAiCompatChat::new(gw, format!("{url}/v1"), auth);
+    let models = chat.models().await.unwrap();
+    assert_eq!(models.len(), 2, "no embedding model: {models:?}");
+    let nb = &models[0];
+    assert_eq!((nb.display_name.as_str(), nb.context_window, nb.caps.max_output), ("Gemini Nano Banana 3", 131_072, Some(65_536)));
+    assert!(nb.caps.vision && nb.supports_reasoning);
+    assert_eq!(nb.caps.output_modalities, ["text", "image"]);
+    assert_eq!(nb.caps.tools, Some(false));
+    assert_eq!(nb.caps.price.as_ref().and_then(|p| p.input), Some(1.5));
+    assert_eq!(models[1].caps.tools, Some(true));
+
+    // An image writer is asked for images; a text model is not.
+    for (model, wants) in [("google/gemini-nano-banana-3", true), ("anthropic/claude-opus-5", false)] {
+        let _: Vec<_> = chat.stream(req(model)).await.unwrap().collect().await;
+        let seen = seen.lock().unwrap();
+        let body: serde_json::Value = serde_json::from_str(&seen.iter().rev().find(|r| r.path == "/v1/chat/completions").unwrap().body).unwrap();
+        assert_eq!(body.get("modalities").is_some(), wants, "{model}: {body}");
+    }
+}
+
 #[test]
 fn registry_lists_openai_xai_and_openrouter() {
     let auth = AuthManager::with_options(vec![ProviderAuthConfig::openai(), ProviderAuthConfig::xai()], Arc::new(MemoryTokenStore::new()), reqwest::Client::new(), 120_000);
