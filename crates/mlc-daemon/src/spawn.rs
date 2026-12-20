@@ -2487,4 +2487,57 @@ mod tests {
         let n = Naming { save_as: None, n: 7, k: 1, variants: 1 };
         assert_eq!(n.place("pix"), (vec!["generated".to_string(), "pix".to_string()], "007".to_string()));
     }
+
+    /// A child on `hosted:google-adk` is judged by the Google sign-in and the installed runtime (`adk::auth_state`),
+    /// in spawn and in the capability lists alike, never by a key (gemini.md §9, DECISIONS 346).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_adk_child_needs_the_sign_in_and_the_runtime_not_a_key() {
+        let f = fixture().await;
+        let parent = f.agent("boss").await;
+        let adk = crate::adk::provider();
+        let home = std::env::var("MLC_HOME").unwrap();
+        let adc = f._dir.path().join("fake-adc.json");
+        std::fs::write(
+            &adc,
+            json!({"type": "authorized_user", "client_id": "fake.apps.googleusercontent.com", "client_secret": "fake-secret-SPAWN",
+                   "refresh_token": "1//fake-refresh-SPAWN", "quota_project_id": "demo-project-1"})
+            .to_string(),
+        )
+        .unwrap();
+        let sign_in = |adc: Option<PathBuf>| {
+            let home = home.clone();
+            f.core.auth.google_adc().set_env(Some(Arc::new(move |k: &str| match k {
+                "MLC_HOME" => Some(home.clone()),
+                // Nothing listens there: a token refresh fails at once, nothing goes to Google.
+                "MLC_GOOGLE_TOKEN_URL" => Some("http://127.0.0.1:9/token".into()),
+                "MLC_GOOGLE_ADC" => adc.as_ref().map(|p| p.display().to_string()),
+                _ => None,
+            })));
+        };
+        let judged = |f: &Fixture| (has_usable_key(&f.core, &adk), crate::capabilities::usable(&f.core, &adk));
+        let mut req = ask("Draw the rig.");
+        req.model = Some("hosted:google-adk:gemini-3.5-flash".into());
+
+        // Signed out: refused with the sign-in line.
+        sign_in(None);
+        assert_eq!(judged(&f), (false, false));
+        let why = refusal(spawn_child(&f.core, &ctx(&parent), req.clone()).await);
+        assert!(why.contains("cannot run yet") && why.contains("agents-cli login"), "{why}");
+
+        // Signed in, runtime not installed: refused with the install line.
+        sign_in(Some(adc.clone()));
+        assert!(matches!(crate::adk::auth_state(&f.core.cfg, &f.core.auth), AuthState::External { .. }));
+        assert_eq!(judged(&f), (false, false));
+        let why = refusal(spawn_child(&f.core, &ctx(&parent), req.clone()).await);
+        assert!(why.contains("cannot run yet") && why.contains(mlc_adk::INSTALL_HINT), "{why}");
+
+        // Signed in and installed: allowed, with no key anywhere.
+        let python = crate::adk::paths(&f.core.cfg).python();
+        std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+        std::fs::write(&python, "#!/bin/sh\n").unwrap();
+        assert!(matches!(crate::adk::auth_state(&f.core.cfg, &f.core.auth), AuthState::SignedIn { .. }));
+        assert!(!f.core.auth.key_slots(&adk).has_key());
+        assert_eq!(judged(&f), (true, true));
+        sign_in(None);
+    }
 }

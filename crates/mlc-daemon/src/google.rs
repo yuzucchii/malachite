@@ -197,4 +197,80 @@ mod tests {
         assert!(ok("project", serde_json::Value::Null).is_ok() && ok("project", json!("")).is_ok(), "clearing is fine");
         assert!(check_setting("providers.google-vertex.project", &json!("NOPE")).is_ok(), "not ours");
     }
+
+    /// The watcher (every 5 minutes in mlcd; a short interval here) registers the backend when a sign-in appears,
+    /// drops it when it goes away, and announces the row each time; nothing is announced while nothing changes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_watcher_follows_the_sign_in_and_announces_the_row() {
+        use crate::{Daemon, DaemonConfig};
+        use mlc_protocol::Event;
+        let dir = tempfile::Builder::new().prefix("mlc-gwatch").tempdir().unwrap();
+        let mut cfg = DaemonConfig::with_data_dir(dir.path().join("h"));
+        cfg.token_store = Some(Arc::new(mlc_auth::MemoryTokenStore::new()));
+        cfg.index_watch = false;
+        cfg.sandbox = false;
+        cfg.allow_network = false;
+        cfg.subzero = false;
+        cfg.claude_binary = Some(dir.path().join("no-claude-here"));
+        let daemon = Daemon::start(cfg).await.expect("daemon starts");
+        let core = daemon.core.clone();
+        let adc = dir.path().join("fake-adc.json");
+        std::fs::write(
+            &adc,
+            json!({"type": "authorized_user", "client_id": "fake.apps.googleusercontent.com", "client_secret": "fake-secret-WATCH",
+                   "refresh_token": "1//fake-refresh-WATCH", "quota_project_id": "demo-project-1"})
+            .to_string(),
+        )
+        .unwrap();
+        let home = dir.path().join("mlc-home").display().to_string();
+        let sign_in = |file: Option<std::path::PathBuf>| {
+            let home = home.clone();
+            core.auth.google_adc().set_env(Some(Arc::new(move |k: &str| match k {
+                "MLC_HOME" => Some(home.clone()),
+                // Nothing listens there: a token refresh fails at once, nothing goes to Google.
+                "MLC_GOOGLE_TOKEN_URL" => Some("http://127.0.0.1:9/token".into()),
+                "MLC_GOOGLE_ADC" => file.as_ref().map(|p| p.display().to_string()),
+                _ => None,
+            })));
+        };
+        sign_in(None);
+        crate::backends::reload_backends(&core);
+        assert!(!core.backends.read().contains_key(&provider()) && !out_of_date(&core));
+
+        let mut events = core.bus.subscribe();
+        tokio::spawn(watch(Arc::downgrade(&core), Duration::from_millis(40)));
+        // The row's ProviderChanged events within `wait` (building the row's state may take a moment).
+        async fn announced(events: &mut tokio::sync::broadcast::Receiver<Event>, wait: Duration) -> usize {
+            let mut n = 0;
+            let end = tokio::time::Instant::now() + wait;
+            while let Ok(Ok(e)) = tokio::time::timeout_at(end, events.recv()).await {
+                if matches!(&e, Event::ProviderChanged(st) if is_google_cloud(&st.id)) {
+                    n += 1;
+                }
+            }
+            n
+        }
+        let until = |want: bool| {
+            let core = core.clone();
+            async move {
+                let started = std::time::Instant::now();
+                while core.backends.read().contains_key(&provider()) != want {
+                    assert!(started.elapsed() < Duration::from_secs(10), "the watcher did not follow the sign-in (want {want})");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        };
+
+        // Nothing changes: nothing is announced.
+        assert_eq!(announced(&mut events, Duration::from_millis(200)).await, 0);
+        // A sign-in appears (`agents-cli login` wrote the file): registered and announced.
+        sign_in(Some(adc.clone()));
+        until(true).await;
+        assert_eq!(announced(&mut events, Duration::from_secs(4)).await, 1, "announced once");
+        // It goes away: dropped and announced again.
+        sign_in(None);
+        until(false).await;
+        assert_eq!(announced(&mut events, Duration::from_secs(4)).await, 1);
+        drop(daemon);
+    }
 }

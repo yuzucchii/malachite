@@ -165,7 +165,7 @@ fn usable_providers(core: &Core) -> Vec<ProviderId> {
 /// Malachite can use `p` now (a key or a sign-in, the `claude` CLI installed).
 pub(crate) fn usable_provider(core: &Core, p: &ProviderId) -> bool { core.backends.read().contains_key(p) && usable(core, p) }
 
-fn usable(core: &Core, p: &ProviderId) -> bool {
+pub(crate) fn usable(core: &Core, p: &ProviderId) -> bool {
     match p {
         ProviderId::ClaudeCode => core.cfg.claude_binary.clone().or_else(mlc_claude_code::backend::locate_claude).is_some_and(|b| b.is_file()),
         // A custom endpoint is set up by the person (some need no key); the mock is always there.
