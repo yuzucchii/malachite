@@ -60,6 +60,10 @@ while IFS= read -r line; do
     *RAWQUOTA*)
       echo '{"type":"turn_done","error":"_ResourceExhaustedError: On how to mitigate this issue, please refer to the docs. 429 RESOURCE_EXHAUSTED. Resource exhausted, please try again later."}'
       ;;
+    *'rate-limited the last step'*)
+      echo '{"type":"event","event":{"author":"malachite","content":{"role":"model","parts":[{"text":"resumed"}]}}}'
+      echo '{"type":"turn_done","error":null}'
+      ;;
     *SPAWNBG*)
       sh -c 'sleep 60' >/dev/null 2>&1 </dev/null &
       echo $! > bg.pid
@@ -112,6 +116,7 @@ fn backend(env: &Env) -> AdkBackend {
         .python(&env.bin)
         .interrupt_grace(Duration::from_millis(300))
         .stop_grace(Duration::from_millis(500), Duration::from_millis(500))
+        .rate_waits(vec![])
 }
 
 fn cfg(work: &Path, resume: Option<&str>) -> AgentSessionConfig {
@@ -459,4 +464,36 @@ async fn shutdown_and_drop_end_the_whole_group() {
         }
         assert!(wait_dead(bg.0, Duration::from_secs(5)).await, "grandchild survived (drop: {drop_it})");
     }
+}
+
+#[tokio::test]
+async fn a_rate_limited_turn_waits_and_continues_by_itself() {
+    let env = setup();
+    let session = backend(&env).rate_waits(vec![Duration::from_millis(50)]).start_session(cfg(&env.work, None)).await.unwrap();
+    let ev = collect(session.send("QUOTA".into()).await.unwrap()).await;
+    let text: String = ev.iter().filter_map(|e| if let AgentEvent::TextDelta { text } = e { Some(text.as_str()) } else { None }).collect();
+    assert!(text.contains("continuing in 1 s by itself"), "{ev:?}");
+    assert!(text.contains("resumed"), "{ev:?}");
+    assert_eq!(ev.last(), Some(&AgentEvent::TurnDone { error: None }));
+    assert!(stdin_lines(&env.work).iter().any(|l| l.to_string().contains("rate-limited the last step")));
+    session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_interrupt_while_waiting_out_a_rate_limit_ends_the_turn_at_once() {
+    let env = setup();
+    let session = backend(&env).rate_waits(vec![Duration::from_secs(30)]).start_session(cfg(&env.work, None)).await.unwrap();
+    let mut s = session.send("QUOTA".into()).await.unwrap();
+    loop {
+        match s.next().await.unwrap().unwrap() {
+            AgentEvent::TextDelta { text } if text.contains("continuing in") => break,
+            _ => {}
+        }
+    }
+    let t0 = std::time::Instant::now();
+    session.interrupt().await.unwrap();
+    assert_eq!(collect(s).await, vec![AgentEvent::TurnDone { error: Some("interrupted".into()) }]);
+    assert!(t0.elapsed() < Duration::from_secs(2));
+    assert!(!session.is_busy());
+    session.shutdown().await.unwrap();
 }

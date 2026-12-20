@@ -83,6 +83,7 @@ pub struct AdkBackend {
     wrapper: Option<SandboxWrapper>,
     state_dir: Option<StateDirFn>,
     interrupt_grace: Duration,
+    rate_waits: Vec<Duration>,
     stop_grace: Duration,
     kill_grace: Duration,
 }
@@ -104,6 +105,7 @@ impl AdkBackend {
             wrapper: None,
             state_dir: None,
             interrupt_grace: Duration::from_secs(3),
+            rate_waits: RATE_WAITS.to_vec(),
             stop_grace: Duration::from_secs(5),
             kill_grace: Duration::from_secs(10),
         }
@@ -131,6 +133,12 @@ impl AdkBackend {
     }
 
     /// How long `interrupt` waits for `turn_done` before SIGINT (default 3 s).
+    /// The waits of a rate-limited turn before it continues by itself ([`RATE_WAITS`]; empty ends it at once).
+    pub fn rate_waits(mut self, waits: Vec<Duration>) -> Self {
+        self.rate_waits = waits;
+        self
+    }
+
     pub fn interrupt_grace(mut self, d: Duration) -> Self {
         self.interrupt_grace = d;
         self
@@ -207,6 +215,7 @@ impl AdkBackend {
             runner,
             google: self.google.clone(),
             interrupt_grace: self.interrupt_grace,
+            rate_waits: self.rate_waits.clone(),
             stop_grace: self.stop_grace,
             kill_grace: self.kill_grace,
             proc: tokio::sync::Mutex::new(None),
@@ -334,7 +343,17 @@ struct ActiveTurn {
     generation: u64,
     tx: UnboundedSender<LlmResult<AgentEvent>>,
     interrupted: bool,
+    /// Rate-limit waits taken in this turn (see [`RATE_WAITS`]).
+    rate_waits: usize,
+    /// Waiting out a rate limit: the runner is idle, the turn is not over.
+    rate_waiting: bool,
 }
+
+/// When Google still rate-limits after the runner's own retries, the turn is not ended: it waits this long and
+/// continues by itself, at most this many times. Then the turn ends with the plain sentence.
+pub const RATE_WAITS: [Duration; 3] = [Duration::from_secs(60), Duration::from_secs(120), Duration::from_secs(240)];
+/// What the runner is sent to continue a rate-limited turn.
+pub const RATE_CONTINUE: &str = "(Malachite: Google rate-limited the last step and the wait is over. Continue exactly where you stopped; do not repeat finished steps.)";
 
 struct Proc {
     stdin: ChildStdin,
@@ -353,6 +372,7 @@ struct Shared {
     runner: PathBuf,
     google: GoogleEnvSource,
     interrupt_grace: Duration,
+    rate_waits: Vec<Duration>,
     stop_grace: Duration,
     kill_grace: Duration,
     proc: tokio::sync::Mutex<Option<Proc>>,
@@ -615,7 +635,7 @@ impl Shared {
     }
 
     /// Route one mapped event to the active turn of `generation`.
-    fn dispatch(&self, ev: AgentEvent, generation: u64) {
+    fn dispatch(self: &Arc<Self>, ev: AgentEvent, generation: u64) {
         if let AgentEvent::SessionStarted { session_id } = &ev {
             *self.session_id.lock().unwrap() = Some(session_id.clone());
         }
@@ -633,6 +653,43 @@ impl Shared {
                 AgentEvent::SessionStarted { session_id }
             }
             AgentEvent::TurnDone { .. } if t.interrupted => AgentEvent::TurnDone { error: Some("interrupted".into()) },
+            AgentEvent::TurnDone { error: Some(e) } if e == crate::stream::RATE_LIMITED && t.rate_waits < self.rate_waits.len() => {
+                // Wait the rate limit out and continue the same turn, instead of ending it for nobody to resume.
+                let wait = self.rate_waits[t.rate_waits];
+                t.rate_waits += 1;
+                t.rate_waiting = true;
+                let secs = wait.as_secs();
+                let after = if secs >= 60 { format!("{} min", secs.div_ceil(60)) } else { format!("{} s", secs.max(1)) };
+                let note = format!("\n\n_Google is rate-limiting this project; continuing in {after} by itself._\n\n");
+                let _ = t.tx.unbounded_send(Ok(AgentEvent::TextDelta { text: note }));
+                let seq = t.seq;
+                let this = self.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(wait).await;
+                    let go = {
+                        let mut turn = this.turn.lock().unwrap();
+                        match turn.as_mut().filter(|t| t.seq == seq && t.rate_waiting && !t.interrupted) {
+                            Some(t) => {
+                                t.rate_waiting = false;
+                                true
+                            }
+                            None => false,
+                        }
+                    };
+                    if !go || this.shut_down.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    if let Err(e) = this.write_line(&user_line(RATE_CONTINUE, &[])).await {
+                        let mut turn = this.turn.lock().unwrap();
+                        if let Some(t) = turn.take_if(|t| t.seq == seq) {
+                            let _ = t.tx.unbounded_send(Ok(AgentEvent::TurnDone { error: Some(e.to_string()) }));
+                        }
+                        drop(turn);
+                        this.turn_ended.notify_waiters();
+                    }
+                });
+                return;
+            }
             other => other,
         };
         let done = matches!(ev, AgentEvent::TurnDone { .. });
@@ -676,6 +733,15 @@ impl Shared {
         let seq = {
             let mut t = self.turn.lock().unwrap();
             match t.as_mut() {
+                // Waiting out a rate limit: the runner is idle, so the turn just ends here.
+                Some(w) if w.rate_waiting => {
+                    if let Some(w) = t.take() {
+                        let _ = w.tx.unbounded_send(Ok(AgentEvent::TurnDone { error: Some("interrupted".into()) }));
+                    }
+                    drop(t);
+                    self.turn_ended.notify_waiters();
+                    return Ok(());
+                }
                 Some(t) => {
                     t.interrupted = true;
                     t.seq
@@ -747,7 +813,7 @@ impl Shared {
                     let _ = tx.unbounded_send(Ok(AgentEvent::SessionStarted { session_id: sid }));
                 }
             }
-            *turn = Some(ActiveTurn { seq, generation, tx, interrupted: false });
+            *turn = Some(ActiveTurn { seq, generation, tx, interrupted: false, rate_waits: 0, rate_waiting: false });
         }
         if let Err(e) = self.write_line(&line).await {
             let mut turn = self.turn.lock().unwrap();
