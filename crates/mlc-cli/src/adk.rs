@@ -163,7 +163,7 @@ pub fn find_uv() -> Option<PathBuf> {
 }
 
 /// Inside an agent (its `claude` process or the ADK runner sets `MLC_AGENT_ID`).
-fn in_agent() -> bool { std::env::var_os("MLC_AGENT_ID").is_some_and(|v| !v.is_empty()) }
+pub(crate) fn in_agent() -> bool { std::env::var_os("MLC_AGENT_ID").is_some_and(|v| !v.is_empty()) }
 
 #[derive(Serialize)]
 struct StepRun {

@@ -505,6 +505,15 @@ pub enum ProvidersCmd {
         #[arg(long, conflicts_with = "value")]
         clear: bool,
     },
+    /// Turn the Vertex AI API on in the signed-in project with your own Google sign-in (the fix for "the Vertex AI
+    /// API is off"). Only google-cloud (and google-adk, which uses it). For a person: refused inside an agent.
+    #[command(name = "enable-api")]
+    EnableApi {
+        provider: String,
+        /// Don't ask for confirmation.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]

@@ -109,6 +109,13 @@ impl Fake {
                 fetched_ms: Some(now_ms()),
                 error: self.refresh_error.then(|| "network unreachable".into()),
             }),
+            Request::EnableProviderApi { provider } => Response::ApiEnabled(ApiEnable {
+                outcome: if provider == ProviderId::Hosted("google-cloud".into()) { ApiEnableOutcome::PermissionDenied } else { ApiEnableOutcome::Done },
+                message: "Your Google account may not turn APIs on in project p-1. It needs the Service Usage Admin role (roles/serviceusage.serviceUsageAdmin).".into(),
+                service: "aiplatform.googleapis.com".into(),
+                project: "p-1".into(),
+                link: Some("https://console.cloud.google.com/apis/library/aiplatform.googleapis.com?project=p-1".into()),
+            }),
             other => return Err(RpcError::bad_request(format!("fake does not know {other:?}"))),
         })
     }
@@ -313,4 +320,56 @@ async fn providers_list_filter_show_and_refresh() {
     let o = mlc(&dir.path().join("b"), &sock2, None, &["providers", "refresh"]).await;
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("network unreachable"), "{}", o.stderr);
+}
+
+#[tokio::test]
+async fn enable_api_asks_first_and_says_what_google_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sock, fake) = start(dir.path(), false).await;
+    let sent = |f: &Fake| f.requests.lock().unwrap().iter().filter(|r| r.starts_with("EnableProviderApi")).count();
+
+    // Without a terminal and without --yes: refused, nothing sent.
+    let o = mlc(dir.path(), &sock, None, &["providers", "enable-api", "google-cloud"]).await;
+    assert_ne!(o.code, 0);
+    assert!(o.stderr.contains("without --yes"), "{}", o.stderr);
+    assert_eq!(sent(&fake), 0);
+
+    // Only the Google rows.
+    let o = mlc(dir.path(), &sock, None, &["providers", "enable-api", "openrouter", "--yes"]).await;
+    assert_ne!(o.code, 0);
+    assert!(o.stderr.contains("only google-cloud"), "{}", o.stderr);
+    assert_eq!(sent(&fake), 0);
+
+    // With --yes: sent once; a refusal exits 1 with Google's sentence and the page.
+    let o = mlc(dir.path(), &sock, None, &["providers", "enable-api", "google-cloud", "--yes"]).await;
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    assert!(o.stdout.contains("not done:") && o.stdout.contains("roles/serviceusage.serviceUsageAdmin"), "{}", o.stdout);
+    assert!(o.stdout.contains("https://console.cloud.google.com/apis/library/aiplatform.googleapis.com?project=p-1"), "{}", o.stdout);
+    assert_eq!(sent(&fake), 1);
+    let o = mlc(dir.path(), &sock, None, &["providers", "enable-api", "google-adk", "-y"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.starts_with("done:"), "{}", o.stdout);
+}
+
+#[tokio::test]
+async fn agents_cannot_enable_an_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sock, fake) = start(dir.path(), false).await;
+    let o = tokio::process::Command::new(env!("CARGO_BIN_EXE_mlc"))
+        .env("MLC_HOME", dir.path())
+        .env("HOME", dir.path())
+        .env("MLC_SUBZERO", "inproc")
+        .env("MLC_SUBZERO_SOCKET", dir.path().join("sz.sock"))
+        .env("MLC_AGENT_ID", "01ARZ3NDEKTSV4RRFFQ69G5FAV")
+        .env("NO_COLOR", "1")
+        .arg("--socket")
+        .arg(&sock)
+        .arg("--no-autostart")
+        .args(["providers", "enable-api", "google-cloud", "--yes"])
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("for a person to run"));
+    assert!(fake.requests.lock().unwrap().is_empty(), "nothing asked of mlcd");
 }

@@ -3,7 +3,8 @@
 //! `ls` (every provider with how it is reached and whether it has a key; `--all` includes providers that make
 //! only images, audio or video; a search term filters), `show` (one provider: links, key variable names, models
 //! known, routing), `refresh` (OpenRouter's lists), `set` (one provider setting: `base_url` for any provider,
-//! `project` / `location` / `fallback_location` for the Google sign-in, docs/specs/gemini.md §5). Built on
+//! `project` / `location` / `fallback_location` for the Google sign-in, docs/specs/gemini.md §5), `enable-api` (turn
+//! the Vertex AI API on with the owner's sign-in, after a confirmation, gemini.md §13). Built on
 //! `Request::{ListProviders, RefreshCatalog, SetProviderConfig, SetSetting, GetSetting}`.
 //!
 //! Rows that sign in with Google (`ProviderEntry::credentials == "google_adc"`: `google-cloud`, `google-adk`) have no
@@ -28,6 +29,7 @@ pub async fn run(ctx: &Ctx, c: &Client, cmd: ProvidersCmd) -> Result<i32> {
         ProvidersCmd::Show { provider } => show(ctx, c, &provider).await,
         ProvidersCmd::Refresh => refresh(ctx, c).await,
         ProvidersCmd::Set { provider, key, value, clear } => set(ctx, c, &provider, &key, value.as_deref(), clear).await,
+        ProvidersCmd::EnableApi { provider, yes } => enable_api(ctx, c, &provider, yes).await,
     }
 }
 
@@ -374,6 +376,37 @@ async fn set(ctx: &Ctx, c: &Client, provider: &str, key: &str, value: Option<&st
         }
     }
     Ok(0)
+}
+
+/// `mlc providers enable-api google-cloud`: asks first (unless `--yes`), then the daemon turns the Vertex AI API on
+/// with the owner's Google sign-in. Exit 0 when it is on, 1 otherwise.
+async fn enable_api(ctx: &Ctx, c: &Client, provider: &str, yes: bool) -> Result<i32> {
+    let id = parse_arg(provider)?;
+    if !matches!(&id, ProviderId::Hosted(s) if s == GOOGLE_CLOUD || s == mlc_protocol::providers::GOOGLE_ADK) {
+        bail!("only google-cloud (the Google sign-in) has an API to turn on; got {}", slug_of(&id));
+    }
+    let question = "turn the Vertex AI API on in your Google Cloud project, with your Google sign-in (Google may bill the project for what agents use)";
+    if !crate::commands::confirm(ctx, question, yes).await? {
+        eprintln!("Nothing changed.");
+        return Ok(1);
+    }
+    if !ctx.json {
+        eprintln!("Asking Google (this can take up to 2 minutes)…");
+    }
+    let a = match c.call(Request::EnableProviderApi { provider: id }).await? {
+        Response::ApiEnabled(a) => a,
+        other => return Err(unexpected(&other)),
+    };
+    if ctx.json {
+        out_json(&a);
+    } else {
+        let mark = if a.is_on() { green("done:") } else { yellow("not done:") };
+        outln(&format!("{mark} {}", clean(&a.message)));
+        if let Some(link) = &a.link {
+            outln(&format!("  {}", clean(link)));
+        }
+    }
+    Ok(if a.is_on() { 0 } else { 1 })
 }
 
 fn indent(t: &str) -> String { t.lines().map(|l| format!("  {l}\n")).collect() }

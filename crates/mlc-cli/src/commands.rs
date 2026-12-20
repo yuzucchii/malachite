@@ -129,6 +129,16 @@ async fn run_cmd(ctx: &Ctx, cmd: Cmd) -> Result<i32> {
             cmd: ChCmd::Icon { list: true, .. },
         } => Ok(list_channel_looks(ctx)),
         Cmd::Daemon(a) if a.foreground => cmd_daemon_foreground(ctx, a).await,
+        // The owner's command: refused inside an agent before anything is asked of mlcd.
+        Cmd::Providers {
+            cmd: ProvidersCmd::EnableApi { .. },
+        } if crate::adk::in_agent() => {
+            eprintln!(
+                "{} `mlc providers enable-api` is for a person to run, not an agent. Tell the person the Vertex AI API is off.",
+                red("error:")
+            );
+            Ok(2)
+        }
         cmd => {
             let sz = match subzero::require().await {
                 Ok(sz) => sz,
@@ -502,7 +512,7 @@ fn symbols_table(hits: &[SymbolHit]) -> String {
 
 /// Ask on the terminal. The one-shot deadline is paused while we wait for the
 /// answer, which itself waits at most the idle limit.
-async fn confirm(ctx: &Ctx, question: &str, yes: bool) -> Result<bool> {
+pub(crate) async fn confirm(ctx: &Ctx, question: &str, yes: bool) -> Result<bool> {
     if yes {
         return Ok(true);
     }

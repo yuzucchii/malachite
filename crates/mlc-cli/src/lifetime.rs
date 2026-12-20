@@ -133,9 +133,16 @@ pub fn kind_of(cmd: &Cmd) -> Kind {
         Cmd::Subzero {
             cmd: SubzeroCmd::Install { .. } | SubzeroCmd::Uninstall { .. },
         } => Kind::OneShot(SUBZERO_CMD_TIMEOUT + SUBZERO_HEADROOM),
+        // Google may take up to about 2 minutes to turn an API on; the confirmation waits on top.
+        Cmd::Providers {
+            cmd: crate::cli::ProvidersCmd::EnableApi { .. },
+        } => Kind::OneShot(ENABLE_API_TIMEOUT),
         _ => Kind::OneShot(one_shot_deadline()),
     }
 }
+
+/// `mlc providers enable-api`: the daemon follows Google's operation for up to 2 minutes.
+pub const ENABLE_API_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// A command ran out of time.
 #[derive(Clone, Debug)]
