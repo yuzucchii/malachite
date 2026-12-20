@@ -61,6 +61,24 @@ fn listed_facts(mut info: ModelInfo, entry: &Value) -> ModelInfo {
     if !output.is_empty() {
         info.caps.output_modalities = output;
     }
+    // Requesty: `supports_*` flags, flat per-token prices and `max_output_tokens`.
+    let flag = |k: &str| entry.get(k).and_then(Value::as_bool);
+    if let Some(v) = flag("supports_vision") {
+        info.caps.vision = v;
+    }
+    if flag("supports_image_generation") == Some(true) && info.caps.output_modalities.is_empty() {
+        info.caps.output_modalities = vec!["text".into(), "image".into()];
+    }
+    if let Some(t) = flag("supports_tool_calling") {
+        info.caps.tools = Some(t);
+    }
+    if flag("supports_reasoning") == Some(true) {
+        info.supports_reasoning = true;
+        info.caps.reasoning.supported = true;
+    }
+    if let Some(n) = entry.get("max_output_tokens").and_then(Value::as_u64).filter(|n| *n > 0) {
+        info.caps.max_output = Some(u32::try_from(n).unwrap_or(u32::MAX));
+    }
     if !tags.is_empty() || entry.get("supported_parameters").is_some() {
         let params = strs(entry.get("supported_parameters"));
         info.caps.tools = Some(tag("tool-use") || params.iter().any(|p| p == "tools"));
@@ -69,7 +87,11 @@ fn listed_facts(mut info: ModelInfo, entry: &Value) -> ModelInfo {
         info.supports_reasoning = true;
         info.caps.reasoning.supported = true;
     }
-    if let Some(p) = entry.get("pricing") {
+    let flat = |k: &str| entry.get(k).and_then(Value::as_f64).filter(|f| f.is_finite() && *f >= 0.0).map(|f| (f * 1_000_000.0 * 1e6).round() / 1e6);
+    if flat("input_price").is_some() || flat("output_price").is_some() {
+        info.caps.price = Some(mlc_protocol::reasoning::ModelPrice { input: flat("input_price"), output: flat("output_price"), cache_read: None });
+    }
+    if let Some(p) = entry.get("pricing").filter(|p| p.is_object()) {
         let per_m = |k: &str| -> Option<f64> {
             let f = match p.get(k)? {
                 Value::String(s) => s.trim().parse::<f64>().ok()?,
@@ -218,6 +240,7 @@ impl OpenAiCompatChat {
                 a.iter()
                     // Only chat models: a listing that types its entries (Vercel: `language`, `image`, `embedding`, …).
                     .filter(|m| m.get("type").and_then(Value::as_str).is_none_or(|t| t == "language" || t == "chat"))
+                    .filter(|m| m.get("api").and_then(Value::as_str).is_none_or(|a| a == "chat"))
                     .filter_map(|m| Some((m.get("id").and_then(Value::as_str)?, m)))
                     .map(|(id, entry)| match self.models.iter().find(|m| m.id == id) {
                         Some(known) => known.clone(),

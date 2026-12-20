@@ -201,7 +201,10 @@ async fn a_gateway_listing_gives_names_context_vision_prices_and_image_output() 
          "supported_parameters":["max_tokens","reasoning"],"pricing":{"input":"0.0000015","output":"0.0000075"}},
         {"id":"anthropic/claude-opus-5","name":"Claude Opus 5","context_window":1000000,"type":"language","tags":["tool-use","vision"],
          "modalities":{"input":["text","image","pdf"],"output":["text"]},"supported_parameters":["tools"]},
-        {"id":"openai/text-embedding-3","type":"embedding"}
+        {"id":"openai/text-embedding-3","type":"embedding"},
+        {"api":"chat","id":"rq/banana","context_window":131072,"max_output_tokens":65536,"supports_vision":true,"supports_image_generation":true,
+         "supports_tool_calling":false,"supports_reasoning":true,"input_price":1.5e-06,"output_price":7.5e-06,"pricing":[{"input_price":1.5e-06}]},
+        {"api":"embeddings","id":"rq/embed"}
     ]}"#;
     let (url, seen) = serve(Arc::new(move |r: &Req, _| match r.path.as_str() {
         "/v1/chat/completions" => (200, "text/event-stream", "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string()),
@@ -214,7 +217,13 @@ async fn a_gateway_listing_gives_names_context_vision_prices_and_image_output() 
     auth.set_api_key(&gw, "gw-key").unwrap();
     let chat = OpenAiCompatChat::new(gw, format!("{url}/v1"), auth);
     let models = chat.models().await.unwrap();
-    assert_eq!(models.len(), 2, "no embedding model: {models:?}");
+    assert_eq!(models.len(), 3, "no embedding model: {models:?}");
+    // A Requesty-style entry: flags and flat prices.
+    let rq = models.iter().find(|m| m.id == "rq/banana").unwrap();
+    assert!(rq.caps.vision && rq.supports_reasoning);
+    assert_eq!((rq.caps.tools, rq.caps.max_output), (Some(false), Some(65_536)));
+    assert_eq!(rq.caps.output_modalities, ["text", "image"]);
+    assert_eq!(rq.caps.price.as_ref().and_then(|p| p.output), Some(7.5));
     let nb = &models[0];
     assert_eq!((nb.display_name.as_str(), nb.context_window, nb.caps.max_output), ("Gemini Nano Banana 3", 131_072, Some(65_536)));
     assert!(nb.caps.vision && nb.supports_reasoning);
