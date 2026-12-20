@@ -434,6 +434,7 @@ impl AgentEnv for DaemonEnv {
 
     async fn send_media(&self, ctx: &AgentCtx, req: SendMediaInput) -> Result<mlc_agent::ToolReply> { Ok(crate::media::send_media(&self.core, ctx, req).await) }
     async fn convert_media(&self, ctx: &AgentCtx, req: ConvertInput) -> Result<mlc_agent::ToolReply> { Ok(crate::media::convert_media(&self.core, ctx, req).await) }
+    async fn remove_background(&self, ctx: &AgentCtx, req: RemoveBackgroundInput) -> Result<RemoveBackgroundReport> { crate::cutout_tool::remove_background(&self.core, ctx, req).await }
     async fn media_tools(&self) -> MediaTools { crate::media::media_tools().await }
     async fn store_media(&self, ctx: &AgentCtx, media: mlc_agent::GeneratedMedia) -> Result<Attachment> { crate::media::store_media(&self.core, ctx, media).await }
 

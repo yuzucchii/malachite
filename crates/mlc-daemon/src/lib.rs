@@ -30,6 +30,7 @@ mod catalog; // providers §4: the OpenRouter catalog at run time
 mod compaction; // providers §9
 mod config;
 mod core;
+mod cutout_tool; // remove_background: Apple Vision cutouts written into working copies
 mod delegate;
 mod env;
 mod files; // GUI port: read-only project files (ListFiles, ReadFile, Outline)

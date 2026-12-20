@@ -1061,12 +1061,10 @@ fn save_named(dir: &std::path::Path, root: &std::path::Path, folder: &str, names
 }
 
 /// `remove_background` on a saved output of an image child (`ask_child` / `spawn_agent` with `remove_background`).
-/// **Hook for the cutout package:** it keeps the original as `<stem>-raw.<ext>`, writes the cut as `<stem>.png` and
-/// updates `file` (path, mime, size, alpha, `raw_path`). Until it is filled in, the image stays as it came and the
-/// report says why.
+/// It keeps the original as `<stem>-raw.<ext>`, writes the cut as `<stem>.png` and updates `file` (path, mime, size,
+/// alpha, `raw_path`); on an error the image stays as it came and the report says why.
 pub(crate) async fn remove_background_of_saved(core: &Arc<Core>, parent: &AgentInfo, file: &mut SavedFile) -> std::result::Result<(), String> {
-    let _ = (core, parent, file);
-    Err("background removal is not available in this build".into())
+    crate::cutout_tool::cut_saved(core, parent, file).await
 }
 
 /// Every version of a request is in: one report to the parent.

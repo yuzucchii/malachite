@@ -411,3 +411,200 @@ async fn cuts_run_one_at_a_time_and_all_finish() {
         assert_eq!(r.unwrap().subjects.len(), 1);
     }
 }
+
+// ──────────────────────────── the tool, through the daemon ───────────────────
+
+use mlc_client::Client;
+use mlc_daemon::{Daemon, DaemonConfig, DaemonHandle};
+use mlc_protocol::*;
+use serde_json::json;
+
+/// `custom:painter` lists `pic-image`, a model that makes images: every answer is a line of text and [`disc`] (opaque).
+struct Painter;
+
+#[async_trait::async_trait]
+impl mlc_llm::ChatBackend for Painter {
+    fn provider(&self) -> ProviderId { ProviderId::Custom("painter".into()) }
+    async fn models(&self) -> mlc_llm::LlmResult<Vec<ModelInfo>> {
+        let mut pic = ModelInfo { provider: self.provider(), id: "pic-image".into(), display_name: "Pic".into(), context_window: 32_000, supports_reasoning: false, caps: Default::default() };
+        pic.caps.tools = Some(false);
+        pic.caps.input_modalities = vec!["text".into()];
+        pic.caps.output_modalities = vec!["image".into(), "text".into()];
+        Ok(vec![pic])
+    }
+    async fn stream(&self, _r: mlc_llm::ChatRequest) -> mlc_llm::LlmResult<futures::stream::BoxStream<'static, mlc_llm::LlmResult<mlc_llm::ChatEvent>>> {
+        use mlc_llm::ChatEvent as E;
+        let events = vec![
+            Ok(E::TextDelta { text: "A red disc on white.".into() }),
+            Ok(E::Media { mime: "image/png".into(), name: None, data: disc() }),
+            Ok(E::Done { stop: mlc_llm::StopReason::EndTurn }),
+        ];
+        Ok(Box::pin(futures::stream::iter(events)))
+    }
+}
+
+struct Env {
+    _dir: tempfile::TempDir,
+    daemon: DaemonHandle,
+    c: Client,
+    category: CategoryId,
+}
+
+async fn daemon() -> Env {
+    let dir = tempfile::Builder::new().prefix("d").tempdir_in(home()).unwrap();
+    let project = dir.path().join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("notes.txt"), "base\n").unwrap();
+    let mut cfg = DaemonConfig::with_data_dir(dir.path().join("h"));
+    cfg.extra_backends = vec![mlc_llm::Backend::Chat(Arc::new(Painter))];
+    cfg.token_store = Some(Arc::new(mlc_auth::MemoryTokenStore::new()));
+    cfg.index_watch = false;
+    cfg.allow_network = false;
+    // No link to sub-zero: its spawn reporter would replace this binary's (it_also_runs_with_the_sandbox_off...).
+    cfg.subzero = false;
+    cfg.sandbox = Path::new("/usr/bin/sandbox-exec").exists();
+    cfg.claude_binary = Some(dir.path().join("no-claude-here"));
+    let daemon = Daemon::start(cfg).await.expect("daemon starts");
+    let c = Client::connect(daemon.socket_path(), "cutout").await.unwrap();
+    let Response::Category(cat) = c.call(Request::CreateCategory { name: "cut".into(), root: project }).await.unwrap() else { panic!() };
+    Env { _dir: dir, daemon, c, category: cat.id }
+}
+
+impl Env {
+    async fn agent(&self, name: &str, mode: PermissionMode) -> AgentInfo {
+        let spec = AgentSpec { name: name.into(), provider: ProviderId::Custom("mock".into()), model: String::new(), system_prompt: None, permission_mode: mode, reasoning_effort: None, tuning: Default::default() };
+        let r = self.c.call(Request::SpawnAgent { category: self.category, spec, placement: AgentPlacement::NewChannel, initial_prompt: None }).await.unwrap();
+        let Response::Agent(a) = r else { panic!("{r:?}") };
+        a
+    }
+
+    /// The tool's answer; a refusal before the tool runs is an `Err`.
+    async fn tool(&self, agent: AgentId, name: &str, input: serde_json::Value) -> Result<ToolOutput, String> {
+        match self.c.call(Request::InvokeTool { agent, name: name.into(), input }).await {
+            Ok(Response::ToolOutput(o)) => Ok(o),
+            Ok(other) => panic!("{other:?}"),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// Refused one way or another, with `has` in the words.
+fn refused(r: &Result<ToolOutput, String>, has: &str) {
+    match r {
+        Ok(o) => assert!(o.is_error && o.output.contains(has), "{has:?}: {o:?}"),
+        Err(e) => assert!(e.contains(has), "{has:?}: {e}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unsafe_inputs_and_outputs_are_refused_before_vision_runs() {
+    home();
+    let env = daemon().await;
+    let ann = env.agent("Ann", PermissionMode::WorkspaceWrite).await;
+    let work = env.daemon.workdir(env.category, ann.id);
+    std::fs::write(work.join("disc.png"), disc()).unwrap();
+    let outside = tempfile::Builder::new().prefix("out").tempdir_in(home()).unwrap();
+    std::fs::write(outside.path().join("o.png"), disc()).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("o.png"), work.join("link.png")).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("target.png"), work.join("out-link.png")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), work.join("away")).unwrap();
+    // A link to the daemon's credential folder.
+    let auth = env._dir.path().join("h/auth");
+    std::fs::create_dir_all(&auth).unwrap();
+    std::fs::write(auth.join("k.png"), disc()).unwrap();
+    std::os::unix::fs::symlink(auth.join("k.png"), work.join("key.png")).unwrap();
+
+    let cut = |input: &str, output: &str| json!({"input": input, "output": output});
+    for (args, has) in [
+        (cut("link.png", "a.png"), "outside your working copy"),
+        (cut("../x.png", "a.png"), "outside your workspace"),
+        (cut(outside.path().join("o.png").to_str().unwrap(), "a.png"), "outside your workspace"),
+        (cut("key.png", "a.png"), "key.png is"),
+        (cut("disc.png", "out-link.png"), "symbolic link"),
+        (cut("disc.png", "away/a.png"), "outside your working copy"),
+        (cut("missing.png", "a.png"), "does not exist"),
+        (cut("notes.txt", "a.png"), "notes.txt"),
+    ] {
+        let r = env.tool(ann.id, "remove_background", args.clone()).await;
+        refused(&r, has);
+    }
+    assert!(!outside.path().join("target.png").exists() && !outside.path().join("a.png").exists());
+    assert!(!work.join("a.png").exists());
+
+    // Read-only agents write nothing.
+    let ro = env.agent("Reader", PermissionMode::ReadOnly).await;
+    let rwork = env.daemon.workdir(env.category, ro.id);
+    std::fs::write(rwork.join("disc.png"), disc()).unwrap();
+    let r = env.tool(ro.id, "remove_background", cut("disc.png", "cut.png")).await;
+    match &r {
+        Ok(o) => assert!(o.is_error && o.output.contains("read-only"), "{o:?}"),
+        Err(e) => assert!(e.contains("not available"), "{e}"),
+    }
+    assert!(!rwork.join("cut.png").exists());
+    env.daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_cut_lands_in_the_working_copy_and_in_the_chat() {
+    if !vision().await {
+        return;
+    }
+    let env = daemon().await;
+    let ann = env.agent("Ann", PermissionMode::WorkspaceWrite).await;
+    let work = env.daemon.workdir(env.category, ann.id);
+    std::fs::create_dir_all(work.join("art")).unwrap();
+    std::fs::write(work.join("art/sheet.png"), two()).unwrap();
+    let mut events = env.daemon.subscribe();
+
+    let o = env.tool(ann.id, "remove_background", json!({"input": "art/sheet.png", "output": "cut/disc.png", "subjects": "1", "crop": true})).await.unwrap();
+    assert!(!o.is_error, "{o:?}");
+    assert!(o.output.contains("Cut out of art/sheet.png (transparent PNG):\n- cut/disc.png (kept subjects, "), "{}", o.output);
+    assert!(o.output.contains("place its top-left at") && o.output.contains("Subjects found, in reading order: 1: "), "{}", o.output);
+    let png = std::fs::read(work.join("cut/disc.png")).unwrap();
+    let (w, h, a) = alpha_at(&png, &[(0, 0), (60, 60)]).await;
+    assert!(near(w, 122, 20) && near(h, 122, 20), "cropped to the disc: {w}x{h}");
+    assert_eq!(a, vec![0, 255], "corner, centre");
+    let msg = loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(10), events.recv()).await.expect("the cut is posted").unwrap() {
+            Event::MessageCreated(m) if m.author == Author::Agent(ann.id) && m.parts.iter().any(|p| matches!(p, Part::Attachment { .. })) => break m,
+            _ => {}
+        }
+    };
+    assert!(msg.parts.iter().any(|p| matches!(p, Part::Attachment { attachment } if attachment.mime == "image/png" && attachment.name == "disc.png")), "{:?}", msg.parts);
+
+    // `each`: one file per subject, named after it; the input PNG may be replaced by its own cut.
+    let o = env.tool(ann.id, "remove_background", json!({"input": "art/sheet.png", "output": "art/sheet.png", "subjects": "each"})).await.unwrap();
+    assert!(!o.is_error, "{o:?}");
+    for n in [1, 2] {
+        assert!(std::fs::read(work.join(format!("art/sheet-{n}.png"))).unwrap().starts_with(b"\x89PNG"), "{n}");
+    }
+    assert_eq!(std::fs::read(work.join("art/sheet.png")).unwrap(), two(), "each leaves the input as it was");
+    let o = env.tool(ann.id, "remove_background", json!({"input": "art/sheet.png", "output": "art/sheet.png", "subjects": "largest"})).await.unwrap();
+    assert!(!o.is_error, "{o:?}");
+    assert_ne!(std::fs::read(work.join("art/sheet.png")).unwrap(), two(), "replaced by its cut");
+    env.daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_image_childs_answer_is_cut_and_the_original_kept() {
+    if !vision().await {
+        return;
+    }
+    let env = daemon().await;
+    let ann = env.agent("Ann", PermissionMode::WorkspaceWrite).await;
+    let work = env.daemon.workdir(env.category, ann.id);
+    let args = json!({"task": "A red disc.", "name": "pix", "model": "custom:painter:pic-image", "save_as": "art/disc.png", "remove_background": true, "wait": true});
+    let o = env.tool(ann.id, "spawn_agent", args).await.unwrap();
+    assert!(!o.is_error, "{o:?}");
+    assert!(o.output.contains("art/disc.png") && o.output.contains("has transparency") && o.output.contains("the uncut original is art/disc-raw.png"), "{}", o.output);
+    assert_eq!(std::fs::read(work.join("art/disc-raw.png")).unwrap(), disc(), "the model's bytes, kept");
+    let (w, h, a) = alpha_at(&std::fs::read(work.join("art/disc.png")).unwrap(), &[(5, 5), (200, 150)]).await;
+    assert_eq!((w, h, a), (400, 300, vec![0, 255]));
+
+    // The next request to the same child is cut too, under its own names.
+    let o = env.tool(ann.id, "ask_child", json!({"agent": "@pix", "text": "Again.", "save_as": "art/disc.png", "remove_background": true})).await.unwrap();
+    assert!(!o.is_error, "{o:?}");
+    assert!(o.output.contains("- art/disc-2.png (PNG 400x300, transparent, ") && o.output.contains("uncut: art/disc-2-raw.png"), "{}", o.output);
+    assert!(work.join("art/disc-2.png").exists());
+    env.daemon.shutdown().await;
+}

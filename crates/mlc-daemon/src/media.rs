@@ -135,7 +135,7 @@ fn fd_path(file: &std::fs::File) -> Option<PathBuf> {
 fn home_dir() -> Option<PathBuf> { std::env::var_os("HOME").map(PathBuf::from).map(|h| real_path(&h)) }
 
 /// The real working copy root, or why it can not be used.
-fn work_root(ctx: &AgentCtx) -> Result<PathBuf, String> {
+pub(crate) fn work_root(ctx: &AgentCtx) -> Result<PathBuf, String> {
     if !ctx.workdir.is_absolute() {
         return Err("your working copy path is not absolute".into());
     }
@@ -152,7 +152,7 @@ fn in_shelves(core: &Core, p: &Path) -> bool {
 }
 
 /// Why `real` (already symlink-resolved, absolute) may not be read, if so.
-fn refuse_location(core: &Core, wreal: &Path, real: &Path) -> Option<&'static str> {
+pub(crate) fn refuse_location(core: &Core, wreal: &Path, real: &Path) -> Option<&'static str> {
     let Ok(rel) = real.strip_prefix(wreal) else { return Some("outside your working copy (links that leave it are refused)") };
     if rel.as_os_str().is_empty() {
         return Some("the working copy itself is not a file");
@@ -171,7 +171,7 @@ fn refuse_location(core: &Core, wreal: &Path, real: &Path) -> Option<&'static st
 
 /// Open the regular file at `real` for reading without following a link at the end, then check what the descriptor
 /// really is: a regular file whose own path is still inside the working copy. Reads at most `max` bytes.
-fn read_regular(core: &Core, wreal: &Path, real: &Path, shown: &str, max: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn read_regular(core: &Core, wreal: &Path, real: &Path, shown: &str, max: u64) -> Result<Vec<u8>, String> {
     use std::os::unix::fs::OpenOptionsExt;
     // O_NONBLOCK keeps a fifo from hanging the open; it is a no-op for a regular file.
     let f = std::fs::OpenOptions::new()
