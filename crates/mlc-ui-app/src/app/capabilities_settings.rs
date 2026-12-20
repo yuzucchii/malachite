@@ -1,8 +1,11 @@
 //! Settings → *Models* (cmd-7): what every model can do and who does it (docs/specs/capabilities.md §1, §6).
 //!
-//! * **Helpers**: the vision helper and the audio helper (Automatic, which says what it picked; Off; or one of the
-//!   models that see or hear natively on their own route, cheapest first, searchable because OpenRouter alone lists
-//!   hundreds) and PDF text (Extract text | Off). Each says in one sentence what it does and where the files go.
+//! * **Helpers**: the vision helper, the image maker and the audio helper (Automatic, which says what it picked; Off;
+//!   or one of the models that see, make images or hear natively on their own route, cheapest first, searchable
+//!   because OpenRouter alone lists hundreds) and PDF text (Extract text | Off). Each says in one sentence what it
+//!   does and where the files go. The image maker is `helpers.image_maker` (docs/specs/autonomy.md §8.4): the page
+//!   reads and writes it itself (the store keeps only the vision and audio helpers) and asks for the services again
+//!   after a write, so "Automatic: …" names the model the daemon uses.
 //! * **Web search**: which search provider agents without their own search use, or that a key is missing, with a
 //!   button to the API keys page.
 //! * **Every model**: the store's models, favorites first, with the picker's capability filters, a search and one
@@ -25,7 +28,8 @@ use gpui::{
 };
 use mlc_protocol::capability::{Capability, HelperChoice, HelperModel, ResolvedCapabilities};
 use mlc_protocol::reasoning::ModelPrice;
-use mlc_protocol::{ModelInfo, ProviderId};
+use mlc_protocol::tuning::settings::IMAGE_MAKER;
+use mlc_protocol::{ModelInfo, ProviderId, Request, Response};
 use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, CapBadge, CapLegend, InputEvent, ListScrollbar, TabItem, Tabs, TabsVariant, TextInput, Tooltip, cap_glyph, icons as ic};
 use mlc_ui_nav::provider_label;
 use mlc_ui_state::{AppStore, CapChip, CapFilter, CapabilitySettings, matches_capability_word};
@@ -47,20 +51,24 @@ const TRIGGER_W: f32 = 340.;
 /// Space between two capability columns.
 const BADGE_GAP: f32 = 4.;
 
-/// One of the two helper models.
+/// One of the three helper models.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Helper {
     Vision,
     Audio,
+    /// `helpers.image_maker`: makes images for agents that can't (§8.4).
+    Image,
 }
 
 impl Helper {
-    const ALL: [Helper; 2] = [Helper::Vision, Helper::Audio];
+    /// In the order shown: the image maker sits next to the vision helper.
+    const ALL: [Helper; 3] = [Helper::Vision, Helper::Image, Helper::Audio];
 
     fn index(self) -> usize {
         match self {
             Helper::Vision => 0,
             Helper::Audio => 1,
+            Helper::Image => 2,
         }
     }
 
@@ -69,6 +77,7 @@ impl Helper {
         match self {
             Helper::Vision => "vision",
             Helper::Audio => "audio",
+            Helper::Image => "image-maker",
         }
     }
 
@@ -77,6 +86,7 @@ impl Helper {
         match self {
             Helper::Vision => Capability::ImageIn,
             Helper::Audio => Capability::AudioIn,
+            Helper::Image => Capability::ImageOut,
         }
     }
 
@@ -84,6 +94,7 @@ impl Helper {
         match self {
             Helper::Vision => "Vision helper",
             Helper::Audio => "Audio helper",
+            Helper::Image => "Image maker",
         }
     }
 
@@ -91,6 +102,7 @@ impl Helper {
         match self {
             Helper::Vision => ic::IMAGE,
             Helper::Audio => ic::EAR,
+            Helper::Image => ic::PAINT_BRUSH,
         }
     }
 
@@ -99,6 +111,7 @@ impl Helper {
         match self {
             Helper::Vision => "Describes images in words for agents whose model cannot see them. The images are sent to this model's provider.",
             Helper::Audio => "Writes down what is said in audio for agents whose model cannot hear it. The audio is sent to this model's provider.",
+            Helper::Image => "Makes the images agents ask for when their own model cannot. The prompt and any reference images are sent to this model's provider.",
         }
     }
 
@@ -107,6 +120,7 @@ impl Helper {
         match self {
             Helper::Vision => "see images",
             Helper::Audio => "hear audio",
+            Helper::Image => "make images",
         }
     }
 
@@ -114,32 +128,34 @@ impl Helper {
         match self {
             Helper::Vision => "Agents that cannot see an image are told nobody can look at it",
             Helper::Audio => "Agents that cannot hear audio are told nobody can listen to it",
+            Helper::Image => "Agents whose model cannot make images are told nobody can",
         }
     }
 
+    /// The store's helpers (not the image maker, which the page keeps itself: [`ImageMaker`]).
     fn choice(self, s: &CapabilitySettings) -> &HelperChoice {
         match self {
             Helper::Vision => &s.vision,
-            Helper::Audio => &s.audio,
+            Helper::Audio | Helper::Image => &s.audio,
         }
     }
 
     fn choice_mut(self, s: &mut CapabilitySettings) -> &mut HelperChoice {
         match self {
             Helper::Vision => &mut s.vision,
-            Helper::Audio => &mut s.audio,
+            Helper::Audio | Helper::Image => &mut s.audio,
         }
     }
 
-    /// What Automatic picked, as the store last heard it.
+    /// What Automatic picked, as the store last heard it (vision and audio).
     fn auto_pick(self, s: &CapabilitySettings) -> Option<&HelperModel> {
         match self {
             Helper::Vision => s.auto_vision.as_ref(),
-            Helper::Audio => s.auto_audio.as_ref(),
+            Helper::Audio | Helper::Image => s.auto_audio.as_ref(),
         }
     }
 
-    /// Automatic was just chosen and mlcd has not said yet what it picks.
+    /// Automatic was just chosen and mlcd has not said yet what it picks (vision and audio).
     fn auto_pending(self, s: &CapabilitySettings) -> bool { s.auto_pick_pending(self == Helper::Vision) }
 
     /// The helper the daemon uses now (`HarnessServices`).
@@ -147,12 +163,24 @@ impl Helper {
         match self {
             Helper::Vision => h.vision_helper.as_ref(),
             Helper::Audio => h.audio_helper.as_ref(),
+            Helper::Image => h.image_maker.as_ref(),
         }
     }
 }
 
-/// The write slot of PDF text (the helpers use 0 and 1).
-const FILE_TEXT_SLOT: usize = 2;
+/// The write slot of PDF text (the helpers use 0, 1 and 2).
+const FILE_TEXT_SLOT: usize = 3;
+
+/// `helpers.image_maker` as the page holds it (the store does not keep it).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ImageMaker {
+    shown: HelperChoice,
+    saved: HelperChoice,
+    /// The daemon answered (`GetSetting`).
+    known: bool,
+    /// Automatic was just written and the services on hand still name the model used before.
+    pending: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Load {
@@ -223,8 +251,10 @@ pub(super) struct ModelsPage {
     shown: CapabilitySettings,
     /// What the daemon holds (what a control goes back to when a write is refused).
     saved: CapabilitySettings,
-    /// Writes per control (vision, audio, PDF text): only the latest write's refusal puts a control back.
-    writes: [u64; 3],
+    /// `helpers.image_maker`.
+    image: ImageMaker,
+    /// Writes per control (vision, audio, image maker, PDF text): only the latest write's refusal puts a control back.
+    writes: [u64; 4],
     /// Writes not answered yet (the page does not follow the store meanwhile).
     in_flight: u32,
     /// One line under the helpers: why a value is shown unchanged.
@@ -233,7 +263,7 @@ pub(super) struct ModelsPage {
     open: Option<Helper>,
     /// The highlighted entry of the open list.
     cursor: usize,
-    triggers: [FocusHandle; 2],
+    triggers: [FocusHandle; 3],
     /// The open list's search.
     search: Entity<TextInput>,
     entries: Rc<Vec<Entry>>,
@@ -327,12 +357,13 @@ impl ModelsPage {
             loads: 0,
             shown: known.clone().unwrap_or_default(),
             saved: known.unwrap_or_default(),
-            writes: [0; 3],
+            image: ImageMaker::default(),
+            writes: [0; 4],
             in_flight: 0,
             note: None,
             open: None,
             cursor: 0,
-            triggers: [cx.focus_handle().tab_stop(true), cx.focus_handle().tab_stop(true)],
+            triggers: [cx.focus_handle().tab_stop(true), cx.focus_handle().tab_stop(true), cx.focus_handle().tab_stop(true)],
             search,
             entries: Rc::default(),
             entries_key: None,
@@ -355,8 +386,22 @@ impl ModelsPage {
         let load = self.loads;
         self.note = None;
         let task = self.store.update(cx, |s, cx| s.capability_settings(cx));
+        let image = self.store.read(cx).source().call(Request::GetSetting { key: IMAGE_MAKER.into() });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let (result, image) = futures::join!(task, image);
+            let _ = this.update(cx, |p, _| {
+                // An mlcd that does not know the key answers nothing (Automatic); an error leaves what is shown.
+                if p.loads == load
+                    && let Ok(Response::Setting(v)) = image
+                {
+                    let choice = HelperChoice::from_setting(v.as_ref());
+                    if p.writes[Helper::Image.index()] == 0 || p.in_flight == 0 {
+                        p.image.shown = choice.clone();
+                    }
+                    p.image.saved = choice;
+                    p.image.known = true;
+                }
+            });
             let _ = this.update(cx, |p, cx| {
                 if p.loads != load {
                     return;
@@ -395,6 +440,9 @@ impl ModelsPage {
         if seen == self.seen {
             return;
         }
+        if seen.0 != self.seen.0 {
+            self.image.pending = false;
+        }
         self.seen = seen;
         if self.in_flight == 0
             && self.load == Load::Ready
@@ -415,17 +463,20 @@ impl ModelsPage {
     // ── writes ──
 
     fn write_helper(&mut self, h: Helper, choice: HelperChoice, cx: &mut Context<Self>) {
-        if *h.choice(&self.shown) == choice {
+        if *self.shown_choice(h) == choice {
             return;
+        }
+        if h == Helper::Image {
+            return self.write_image_maker(choice, cx);
         }
         *h.choice_mut(&mut self.shown) = choice.clone();
         let task = self.store.update(cx, |s, cx| match h {
             Helper::Vision => s.set_vision_helper(choice.clone(), cx),
-            Helper::Audio => s.set_audio_helper(choice.clone(), cx),
+            Helper::Audio | Helper::Image => s.set_audio_helper(choice.clone(), cx),
         });
         let what = match h {
             Helper::Vision => "The vision helper was not changed.",
-            Helper::Audio => "The audio helper was not changed.",
+            Helper::Audio | Helper::Image => "The audio helper was not changed.",
         };
         self.track(h.index(), task, what, cx, move |p, ok| {
             if ok {
@@ -434,6 +485,63 @@ impl ModelsPage {
                 *h.choice_mut(&mut p.shown) = h.choice(&p.saved).clone();
             }
         });
+    }
+
+    /// Write `helpers.image_maker` (quietly: a refusal is the page's note), then ask for the services again so
+    /// "Automatic: …" and the warnings follow what the daemon uses.
+    fn write_image_maker(&mut self, choice: HelperChoice, cx: &mut Context<Self>) {
+        self.image.shown = choice.clone();
+        let value = serde_json::to_value(&choice).unwrap_or(serde_json::Value::Null);
+        let call = self.store.read(cx).source().call(Request::SetSetting { key: IMAGE_MAKER.into(), value });
+        let store = self.store.clone();
+        let task = cx.spawn(async move |_, cx| {
+            let result = call.await.map(|_| ());
+            if result.is_ok() {
+                store.update(cx, |s, cx| s.refresh_harness_services(cx));
+            }
+            result
+        });
+        self.track(Helper::Image.index(), task, "The image maker was not changed.", cx, move |p, ok| {
+            if ok {
+                p.image.pending = choice.is_auto();
+                p.image.saved = choice;
+                p.image.known = true;
+            } else {
+                p.image.shown = p.image.saved.clone();
+            }
+        });
+    }
+
+    // ── what a helper shows (the image maker is kept by the page, the others by the store) ──
+
+    fn shown_choice(&self, h: Helper) -> &HelperChoice { if h == Helper::Image { &self.image.shown } else { h.choice(&self.shown) } }
+
+    /// The choice the daemon holds as last heard (`None`: not known yet).
+    fn known_choice(&self, h: Helper, cx: &App) -> Option<HelperChoice> {
+        if h == Helper::Image {
+            return self.image.known.then(|| self.image.saved.clone());
+        }
+        self.store.read(cx).known_capability_settings().map(|k| h.choice(k).clone())
+    }
+
+    /// What Automatic picked while the known choice is Automatic.
+    fn auto_pick_of(&self, h: Helper, cx: &App) -> Option<HelperModel> {
+        let s = self.store.read(cx);
+        if h == Helper::Image {
+            if !self.image.known || !self.image.saved.is_auto() || self.image.pending || !self.services_known(cx) {
+                return None;
+            }
+            return s.harness_services().and_then(|sv| sv.image_maker.clone());
+        }
+        s.known_capability_settings().filter(|k| h.choice(k).is_auto()).and_then(|k| h.auto_pick(k)).cloned()
+    }
+
+    /// Automatic was just chosen and mlcd has not said yet what it picks.
+    fn auto_pending_of(&self, h: Helper, cx: &App) -> bool {
+        if h == Helper::Image {
+            return self.image.pending;
+        }
+        self.store.read(cx).known_capability_settings().is_some_and(|k| h.auto_pending(k))
     }
 
     fn write_file_text(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -490,8 +598,8 @@ impl ModelsPage {
         self.search.update(cx, |i, cx| i.clear(cx));
         self.entries_key = None;
         self.refresh_entries(cx);
-        let current = h.choice(&self.shown);
-        self.cursor = self.entries.iter().position(|e| e.is(current)).unwrap_or(0);
+        let current = self.shown_choice(h).clone();
+        self.cursor = self.entries.iter().position(|e| e.is(&current)).unwrap_or(0);
         self.list_scroll.scroll_to_item(self.cursor, ScrollStrategy::Center);
         let focus = self.search.read(cx).focus_handle(cx);
         w.focus(&focus, cx);
@@ -665,13 +773,13 @@ impl ModelsPage {
     /// What a helper's button says.
     fn choice_label(&self, h: Helper, cx: &App) -> String {
         let s = self.store.read(cx);
-        match h.choice(&self.shown) {
+        match self.shown_choice(h) {
             HelperChoice::Auto => {
-                let known = s.known_capability_settings().filter(|k| h.choice(k).is_auto());
-                match known.and_then(|k| h.auto_pick(k)) {
+                let known_auto = self.known_choice(h, cx).is_some_and(|k| k.is_auto());
+                match self.auto_pick_of(h, cx) {
                     Some(m) => format!("Automatic: {}", m.name()),
                     // Plain "Automatic" until mlcd says what it picks (not the model chosen before, nor "none").
-                    None if self.services_known(cx) && known.is_some_and(|k| !h.auto_pending(k)) => "Automatic: no model can do it now".into(),
+                    None if self.services_known(cx) && known_auto && !self.auto_pending_of(h, cx) => "Automatic: no model can do it now".into(),
                     None => "Automatic".into(),
                 }
             }
@@ -692,14 +800,14 @@ impl ModelsPage {
             return None;
         }
         let s = self.store.read(cx);
-        let known = s.known_capability_settings()?;
-        let choice = h.choice(&self.shown);
-        if choice != h.choice(known) {
+        let known = self.known_choice(h, cx)?;
+        let choice = self.shown_choice(h);
+        if *choice != known {
             return None;
         }
         let services = s.harness_services()?;
         match choice {
-            HelperChoice::Auto if h.auto_pick(known).is_none() && !h.auto_pending(known) => {
+            HelperChoice::Auto if self.auto_pick_of(h, cx).is_none() && !self.auto_pending_of(h, cx) => {
                 Some(format!("No model you can use now can {} itself. Add a key for one under API keys & search, or choose Off.", h.can()))
             }
             HelperChoice::Model(m) if h.in_use(services).is_none() => {
@@ -840,11 +948,10 @@ impl ModelsPage {
         let entry = self.entries.get(ix)?;
         let t = cx.theme();
         let c = &t.colors;
-        let selected = entry.is(h.choice(&self.shown));
+        let selected = entry.is(self.shown_choice(h));
         let (label, detail): (SharedString, Option<SharedString>) = match entry {
             Entry::Auto => {
-                let s = self.store.read(cx);
-                let pick = s.known_capability_settings().filter(|k| h.choice(k).is_auto()).and_then(|k| h.auto_pick(k)).map(|m| m.name().to_string());
+                let pick = self.auto_pick_of(h, cx).map(|m| m.name().to_string());
                 ("Automatic".into(), Some(pick.unwrap_or_else(|| format!("The cheapest model you can use that can {}", h.can())).into()))
             }
             Entry::Off => ("Off".into(), Some(h.off_detail().into())),
@@ -1280,7 +1387,7 @@ fn helper_models(models: &[ModelInfo], cap: Capability, resolve: impl Fn(&ModelI
     let mut seen = std::collections::HashSet::new();
     let mut list: Vec<&ModelInfo> = models
         .iter()
-        .filter(|m| m.caps.output_modalities.is_empty() || m.caps.output_modalities.iter().any(|o| o == "text"))
+        .filter(|m| cap == Capability::ImageOut || m.caps.output_modalities.is_empty() || m.caps.output_modalities.iter().any(|o| o == "text"))
         .filter(|m| resolve(m).is_native(cap))
         .filter(|m| seen.insert((m.provider.clone(), m.id.clone())))
         .collect();

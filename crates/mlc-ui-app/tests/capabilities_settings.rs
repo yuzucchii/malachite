@@ -2,7 +2,7 @@
 //! list only the models that see or hear on their own route, choosing one (or Off, or Automatic) writes the setting
 //! the daemon reads, a refused write says why and puts the control back, PDF text writes "extract"/"off", the
 //! filters narrow the model table, favorites come first, an mlcd without helpers gets the controls switched off, and
-//! the dialog's header fits seven pages. "The daemon" is the mock behind a wrapper that records every `SetSetting`
+//! the dialog's header fits eight pages. "The daemon" is the mock behind a wrapper that records every `SetSetting`
 //! of the capability keys and can refuse them.
 //!
 //! The header is measured with the real advances of the embedded Geist and Phosphor fonts ([`geist::Fonts`]): the
@@ -15,7 +15,7 @@ use std::time::Duration;
 use futures::channel::mpsc;
 use gpui::{Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, TouchPhase, VisualTestContext, point, px, size};
 use mlc_protocol::capability::{HelperChoice, HelperModel};
-use mlc_protocol::tuning::settings::{AUDIO_HELPER, FILE_TEXT, VISION_HELPER};
+use mlc_protocol::tuning::settings::{AUDIO_HELPER, FILE_TEXT, IMAGE_MAKER, VISION_HELPER};
 use mlc_protocol::{BuildInfo, ProviderId, Request, Response};
 use mlc_ui_app::{MalachiteRoot, SettingsPage};
 use mlc_ui_state::{AppStore, BoxFuture, ConnectionState, DataSource, MockSource, SourceEvent};
@@ -234,6 +234,34 @@ fn choosing_a_helper_writes_the_setting(cx: &mut TestAppContext) {
     assert_eq!(daemon.writes(VISION_HELPER).len(), 2);
 }
 
+/// The image maker sits next to the vision helper (autonomy.md §8.4): Automatic names what the daemon uses, the
+/// list offers only models that make images, and choosing one writes `helpers.image_maker`.
+#[gpui::test]
+fn the_image_maker_is_chosen_next_to_the_vision_helper(cx: &mut TestAppContext) {
+    let daemon = Daemon::new();
+    let (_root, _store, vcx) = open(cx, &daemon, SettingsPage::Models);
+    let vision = vcx.debug_bounds("models:vision").expect("vision helper");
+    let maker = vcx.debug_bounds("models:image-maker").expect("image maker");
+    let audio = vcx.debug_bounds("models:audio").expect("audio helper");
+    assert!(vision.top() < maker.top() && maker.top() < audio.top(), "vision, then the image maker, then audio");
+
+    click(vcx, "models:image-maker");
+    assert!(shown(vcx, "models:image-maker:list"));
+    assert!(shown(vcx, "models:image-maker:auto") && shown(vcx, "models:image-maker:off"));
+    assert!(shown(vcx, "models:image-maker:hosted:google-vertex/gemini-3.1-flash-image"));
+    assert!(!shown(vcx, "models:image-maker:openai/gpt-5"), "GPT-5 doesn't make images");
+    click(vcx, "models:image-maker:hosted:google-vertex/gemini-3.1-flash-image");
+    let flash = model(ProviderId::Hosted("google-vertex".into()), "gemini-3.1-flash-image");
+    assert_eq!(daemon.stored(IMAGE_MAKER), Some(flash));
+    assert!(!shown(vcx, "models:image-maker:list"));
+    assert!(!shown(vcx, "models:note"));
+
+    click(vcx, "models:image-maker");
+    click(vcx, "models:image-maker:off");
+    assert_eq!(daemon.stored(IMAGE_MAKER), Some(json!("off")));
+    assert!(daemon.writes.lock().unwrap().is_empty(), "the vision and audio helpers are untouched");
+}
+
 #[gpui::test]
 fn off_writes_off(cx: &mut TestAppContext) {
     let daemon = Daemon::new();
@@ -360,11 +388,11 @@ fn an_older_mlcd_gets_the_helpers_switched_off(cx: &mut TestAppContext) {
 }
 
 /// The dialog's width where every tab shows its name (`NAMED_FROM` in `settings.rs`, zoom 0).
-const NAMED_FROM: f32 = 1290.;
+const NAMED_FROM: f32 = 1420.;
 /// The window is the dialog plus 32 px on each side.
 const MARGIN: f32 = 64.;
 
-const TABS: [&str; 7] = [
+const TABS: [&str; 8] = [
     "settings-tab:usage",
     "settings-tab:providers",
     "settings-tab:keys",
@@ -372,6 +400,7 @@ const TABS: [&str; 7] = [
     "settings-tab:layout",
     "settings-tab:updates",
     "settings-tab:agents",
+    "settings-tab:permissions",
 ];
 
 /// The header's tabs, refresh and close in a row, all inside the dialog; returns the tabs' widths.
@@ -395,7 +424,7 @@ fn header_fits(cx: &mut VisualTestContext, what: &str) -> Vec<f32> {
 }
 
 #[gpui::test]
-fn the_header_fits_seven_pages(cx: &mut TestAppContext) {
+fn the_header_fits_eight_pages(cx: &mut TestAppContext) {
     // Real glyph widths: a second app on the same dispatcher, with the embedded fonts' advances.
     let mut cx = TestAppContext::build_with_text_system(cx.dispatcher.clone(), None, Arc::new(geist::Fonts::new()));
     let daemon = Daemon::new();
@@ -415,7 +444,7 @@ fn the_header_fits_seven_pages(cx: &mut TestAppContext) {
         vcx.simulate_resize(size(px(NAMED_FROM + MARGIN - 1.), px(900.)));
         let icons = header_fits(vcx, "icons");
         assert!(icons[3] > 60., "the open page (Models) keeps its name: {icons:?}");
-        assert_eq!(icons.iter().filter(|w| **w < 45.).count(), 6, "the others are icons: {icons:?}");
+        assert_eq!(icons.iter().filter(|w| **w < 45.).count(), 7, "the others are icons: {icons:?}");
 
         // The longest name open in a small window.
         root.update_in(vcx, |r, w, cx| r.open_settings(SettingsPage::Providers, w, cx));
@@ -427,7 +456,7 @@ fn the_header_fits_seven_pages(cx: &mut TestAppContext) {
         assert_eq!(root.read_with(vcx, |r, _| r.appearance().zoom), 4);
         vcx.simulate_resize(size(px(1600.), px(900.)));
         let icons = header_fits(vcx, "largest text, widest dialog");
-        assert_eq!(icons.iter().filter(|w| **w < 45.).count(), 6, "{icons:?}");
+        assert_eq!(icons.iter().filter(|w| **w < 45.).count(), 7, "{icons:?}");
         vcx.simulate_resize(size(px(900.), px(700.)));
         header_fits(vcx, "largest text, small window");
         root.update_in(vcx, |r, w, cx| r.zoom(0, w, cx));

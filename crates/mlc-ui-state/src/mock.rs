@@ -300,12 +300,12 @@ impl MockInner {
             | Request::NudgeSet { .. }
             | Request::NudgeOff { .. }
             | Request::WaitForMe { .. }) => return self.handle_watches(db, req),
-            // Blocked commands and pre-approvals: the mock learns these with Settings → Permissions (P8).
-            Request::GetPolicy
+            // Blocked commands and approvals ahead of time (Settings → Permissions; `mock/policy.rs`).
+            req @ (Request::GetPolicy
             | Request::SetBlocks { .. }
             | Request::ListApprovals
             | Request::AddApproval { .. }
-            | Request::RevokeApproval { .. } => return Err(rpc_err(ErrorCode::Unavailable, "not in the mock yet")),
+            | Request::RevokeApproval { .. }) => return policy::handle(db, req),
             // Capabilities per model (docs/specs/capabilities.md §7; `mock/capabilities.rs`).
             req @ (Request::HarnessServices | Request::ResolveCapabilities { .. }) => self.handle_capabilities(db, req)?,
             // Skills, plan and question cards, media tools (`mock/skills.rs`).
@@ -1842,6 +1842,7 @@ mod merges;
 mod providers;
 mod schedules;
 mod seed;
+mod policy;
 mod skills;
 mod updates;
 mod usage;

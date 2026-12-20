@@ -11,11 +11,19 @@
 //! Both re-render only when what they show can have changed: approvals on
 //! the store's `meta_revision` (permissions, agents, selection), the outbox
 //! also on `queue_revision`. Streamed message text never re-renders them.
+//!
+//! Approval timeouts (docs/specs/autonomy.md §5.5): a request with a deadline
+//! says "If you don't answer by 4:12 pm (27 min): **Allow once**" and offers
+//! **Wait for me** (`Request::WaitForMe`, which removes that one deadline);
+//! without a deadline it says "Recommended: Allow once". The recommended
+//! button is the highlighted one. While a deadline is pending the list
+//! re-renders once a minute, and once a second in the last minute.
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle, FontWeight, IntoElement, Render, SharedString, Subscription, Window,
-    div, prelude::*, px,
+    AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle, FontWeight, IntoElement, Render, SharedString, Subscription, Task,
+    Window, div, prelude::*, px,
 };
-use mlc_protocol::{PermissionId, PermissionScope, PermissionSubject, Room};
+use mlc_protocol::decision::{PromptRef, Recommended, timeout_text};
+use mlc_protocol::{Millis, PermissionId, PermissionScope, PermissionSubject, Request, Room};
 use mlc_ui_kit::{Button, ButtonSize, IconButton, icons};
 use mlc_ui_state::{AppStore, QueueJobId, QueueMode, StoreEvent};
 use mlc_ui_theme::{ActiveTheme as _, keys};
@@ -46,6 +54,8 @@ struct Inbox {
     scroll: gpui::ScrollHandle,
     seen: (u64, u64),
     _sub: Subscription,
+    /// Re-renders the deadline chips while one is pending (approvals only).
+    _tick: Option<Task<()>>,
 }
 
 impl Widget for Inbox {
@@ -73,6 +83,25 @@ fn subject(s: &PermissionSubject) -> String {
     }
 }
 
+/// The deadline line of a request: ("If you don't answer by 4:12 pm (27 min):", "Allow once"), or without a
+/// deadline ("Recommended:", "Allow once"). `None` when nothing is recommended and nothing will be decided.
+pub(crate) fn deadline_text(deadline: Option<Millis>, recommended: Option<&Recommended>, now_ms: Millis, now: &mlc_protocol::when::jiff::Zoned) -> Option<(String, String)> {
+    let label = recommended.map(Recommended::label);
+    match deadline {
+        Some(at) => {
+            let label = label.unwrap_or("Deny");
+            let by = mlc_protocol::when::describe_at(at as i64, now);
+            let by = by.strip_prefix("today at ").map(str::to_string).unwrap_or(by);
+            let left = timeout_text::left(at.saturating_sub(now_ms));
+            let chip = timeout_text::chip(&by, &left, label);
+            // The label is drawn bold on its own.
+            let lead = chip.strip_suffix(&format!("**{label}**")).unwrap_or(&chip).trim_end().to_string();
+            Some((lead, label.to_string()))
+        }
+        None => label.map(|l| ("Recommended:".to_string(), l.to_string())),
+    }
+}
+
 fn mode_label(mode: QueueMode) -> &'static str {
     match mode {
         QueueMode::Serial => "One by one",
@@ -93,7 +122,40 @@ impl Inbox {
                 cx.notify();
             }
         });
-        Inbox { store, kind, title, glyph, project_only: false, focus: cx.focus_handle(), scroll: gpui::ScrollHandle::new(), seen, _sub: sub }
+        let tick = (kind == "approvals").then(|| {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    let Ok(wait) = this.update(cx, |inbox, cx| {
+                        let deadlines: Vec<Millis> = inbox.store.read(cx).pending_permissions(None).iter().filter_map(|p| p.deadline_ms).collect();
+                        let wait = crate::app::status::deadline_tick(&deadlines, mlc_protocol::now_ms());
+                        if !deadlines.is_empty() {
+                            cx.notify();
+                        }
+                        wait
+                    }) else {
+                        return;
+                    };
+                    cx.background_executor().timer(wait).await;
+                }
+            })
+        });
+        Inbox {
+            store,
+            kind,
+            title,
+            glyph,
+            project_only: false,
+            focus: cx.focus_handle(),
+            scroll: gpui::ScrollHandle::new(),
+            seen,
+            _sub: sub,
+            _tick: tick,
+        }
+    }
+
+    /// "Wait for me": remove this request's deadline.
+    fn wait_for_me(&mut self, id: PermissionId, cx: &mut Context<Self>) {
+        self.store.update(cx, |s, cx| s.call(Request::WaitForMe { prompt: PromptRef::Permission(id) }, cx)).detach();
     }
 
     fn change_scope(&mut self, project_only: bool, cx: &mut Context<Self>) {
@@ -260,8 +322,31 @@ impl Inbox {
                             ),
                     )
                 })
+                .when_some(deadline_text(p.deadline_ms, p.recommended.as_ref(), mlc_protocol::now_ms(), &mlc_protocol::when::local(mlc_protocol::now_ms())), |d, (lead, label)| {
+                    let timed = p.deadline_ms.is_some();
+                    d.child(
+                        row()
+                            .flex_wrap()
+                            .debug_selector(move || format!("deadline-{id}"))
+                            .text_size(t.metrics.text_sm)
+                            .text_color(if timed { c.warning } else { c.text_muted })
+                            .child(div().font_family(icons::FONT).child(if timed { icons::CLOCK } else { icons::CHECK }))
+                            .child(div().child(lead))
+                            .child(div().font_weight(FontWeight::SEMIBOLD).child(label))
+                            .when(timed, |d| {
+                                d.child(div().debug_selector(move || format!("wait-for-me-{id}")).child(
+                                    Button::ghost("wait-for-me", "Wait for me")
+                                        .size(ButtonSize::Sm)
+                                        .tooltip("Keep this request open until you answer it")
+                                        .on_click(cx.listener(move |this, _, _, cx| this.wait_for_me(id, cx))),
+                                ))
+                            }),
+                    )
+                })
                 .child(row().flex_wrap().children([(true, "Allow once"), (false, "Deny")].into_iter().map(|(allow, label)| {
-                    let button = if allow { Button::primary("allow", label) } else { Button::subtle("deny", label) };
+                    // The recommended answer is the highlighted one (Allow once when nothing is recommended).
+                    let deny_recommended = matches!(p.recommended, Some(Recommended::Deny { .. }));
+                    let button = if allow != deny_recommended { Button::primary(if allow { "allow" } else { "deny" }, label) } else { Button::subtle(if allow { "allow" } else { "deny" }, label) };
                     div().debug_selector(move || format!("{}-{id}", if allow { "allow" } else { "deny" })).child(button.size(ButtonSize::Sm).on_click(
                         cx.listener(move |this, _, window, cx| {
                             // The card goes away: keep the focus in the list.
@@ -484,6 +569,44 @@ mod tests {
         let bounds = vcx.debug_bounds(Box::leak(selector.clone().into_boxed_str())).unwrap_or_else(|| panic!("{selector} not rendered"));
         vcx.simulate_click(bounds.center(), Modifiers::none());
         vcx.run_until_parked();
+    }
+
+    /// The chip at 27 minutes, 59 seconds and 0 for a fixed clock, and the line without a deadline.
+    #[test]
+    fn deadline_lines() {
+        use mlc_protocol::when::{in_zone, jiff::tz::TimeZone};
+        // 2026-12-20 15:45:00 UTC.
+        let now_ms: Millis = 1_797_781_500_000;
+        let now = in_zone(now_ms, TimeZone::UTC);
+        let at = now_ms + 27 * 60_000;
+        let (lead, label) = deadline_text(Some(at), Some(&Recommended::AllowOnce), now_ms, &now).unwrap();
+        assert_eq!((lead.as_str(), label.as_str()), ("If you don't answer by 4:12 pm (27 min):", "Allow once"));
+        let (lead, _) = deadline_text(Some(at), Some(&Recommended::AllowOnce), at - 59_000, &now).unwrap();
+        assert_eq!(lead, "If you don't answer by 4:12 pm (59 s):");
+        let (lead, label) = deadline_text(Some(at), Some(&Recommended::Deny { instead: None }), at, &now).unwrap();
+        assert_eq!((lead.as_str(), label.as_str()), ("If you don't answer by 4:12 pm (now):", "Deny"));
+        // Tomorrow's deadline names the day.
+        let (lead, _) = deadline_text(Some(now_ms + 12 * 3_600_000), Some(&Recommended::AllowOnce), now_ms, &now).unwrap();
+        assert!(lead.starts_with("If you don't answer by tomorrow at 3:45 am"), "{lead}");
+        assert_eq!(deadline_text(None, Some(&Recommended::AllowOnce), now_ms, &now), Some(("Recommended:".into(), "Allow once".into())));
+        assert_eq!(deadline_text(None, None, now_ms, &now), None);
+    }
+
+    /// A request with a deadline shows the chip and "Wait for me".
+    #[gpui::test]
+    fn approvals_show_the_deadline(cx: &mut TestAppContext) {
+        let (store, mock) = mock_store(cx);
+        let (_inbox, vcx) = open("approvals", cx);
+        let mut p = store.read_with(vcx, |s, _| s.pending_permissions(None)[0].clone());
+        let id = p.id;
+        assert!(vcx.debug_bounds(Box::leak(format!("wait-for-me-{id}").into_boxed_str())).is_none());
+        p.deadline_ms = Some(mlc_protocol::now_ms() + 27 * 60_000);
+        p.recommended = Some(Recommended::AllowOnce);
+        mock.emit(Event::PermissionRequested(p));
+        pump(vcx, &store, |s| s.pending_permissions(None).iter().any(|p| p.deadline_ms.is_some()));
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds(Box::leak(format!("deadline-{id}").into_boxed_str())).is_some(), "the chip is shown");
+        assert!(vcx.debug_bounds(Box::leak(format!("wait-for-me-{id}").into_boxed_str())).is_some(), "Wait for me is offered");
     }
 
     #[test]

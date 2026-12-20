@@ -35,6 +35,8 @@
 //! capabilities; it watches the store itself.
 #[path = "capabilities_settings.rs"]
 mod capabilities_settings;
+#[path = "permissions_settings.rs"]
+mod permissions_settings;
 mod usage;
 
 use std::time::{Duration, Instant};
@@ -66,10 +68,13 @@ pub enum Page {
     Agents,
     /// The vision and audio helpers, PDF text, web search and what every model can do (`capabilities_settings.rs`).
     Models,
+    /// Blocked commands with what agents do instead, approvals ahead of time, the approval timeout
+    /// (`permissions_settings.rs`).
+    Permissions,
 }
 
 /// The tabs in order: (page, name, icon, selector slug `settings-tab:<slug>`).
-const PAGES: [(Page, &str, &str, &str); 7] = [
+const PAGES: [(Page, &str, &str, &str); 8] = [
     (Page::Usage, "Usage", ic::USAGE, "usage"),
     (Page::Providers, "Providers & subscriptions", ic::PLUG, "providers"),
     (Page::Keys, "API keys & search", ic::KEY, "keys"),
@@ -77,6 +82,7 @@ const PAGES: [(Page, &str, &str, &str); 7] = [
     (Page::Layout, "Layout & appearance", ic::LAYOUT, "layout"),
     (Page::Updates, "Updates & About", ic::DOWNLOAD, "updates"),
     (Page::Agents, "Agents & context", ic::COMPACT, "agents"),
+    (Page::Permissions, "Permissions", ic::SHIELD, "permissions"),
 ];
 
 impl Page {
@@ -89,12 +95,12 @@ impl Page {
 }
 
 /// The widest the dialog gets.
-const DIALOG_MAX_WIDTH: f32 = 1300.;
+const DIALOG_MAX_WIDTH: f32 = 1440.;
 /// From this dialog width (plus [`NAMED_PER_ZOOM`] per zoom step) every tab shows its name; below it the tabs you
-/// are not on show only their icon (the name is in the tooltip). The seven names with their icons, the gaps, the
-/// "Local preview" note and the two buttons need about 1,280 px at the default text size and about 55 px more per
+/// are not on show only their icon (the name is in the tooltip). The eight names with their icons, the gaps, the
+/// "Local preview" note and the two buttons need about 1,410 px at the default text size and about 55 px more per
 /// step; `tests/capabilities_settings.rs` measures the header with the embedded fonts.
-const NAMED_FROM: f32 = 1290.;
+const NAMED_FROM: f32 = 1420.;
 const NAMED_PER_ZOOM: f32 = 60.;
 
 /// The digit of a page's shortcut (`secondary-<digit>`), as the key handler maps it: the pages keep the order of
@@ -108,6 +114,7 @@ fn page_shortcut(page: Page) -> u8 {
         Page::Keys => 5,
         Page::Agents => 6,
         Page::Models => 7,
+        Page::Permissions => 8,
     }
 }
 
@@ -159,6 +166,8 @@ pub(super) struct Settings {
     pub(super) agents: super::agents_settings::PageState,
     /// The Models page, made when it first opens (`capabilities_settings.rs`).
     models: Option<capabilities_settings::Models>,
+    /// The Permissions page, made when it first opens (`permissions_settings.rs`).
+    permissions: Option<permissions_settings::Permissions>,
     _watch: [Subscription; 2],
     _refreshed: Option<Task<()>>,
     _tick: Option<Task<()>>,
@@ -219,6 +228,7 @@ impl MalachiteRoot {
             updates: updates::PageState::default(),
             agents: Default::default(),
             models: None,
+            permissions: None,
             _watch: self.watch_settings(cx),
             _refreshed: None,
             _tick: demo.then(|| tick_countdowns(cx)),
@@ -233,6 +243,9 @@ impl MalachiteRoot {
         }
         if page == Page::Models {
             self.models_opened(w, cx);
+        }
+        if page == Page::Permissions {
+            self.permissions_opened(w, cx);
         }
         cx.notify();
     }
@@ -330,6 +343,9 @@ impl MalachiteRoot {
                 if page == Page::Models {
                     self.models_opened(w, cx);
                 }
+                if page == Page::Permissions {
+                    self.permissions_opened(w, cx);
+                }
             }
             Act::Manage(provider) => {
                 d.page = Page::Providers;
@@ -352,8 +368,12 @@ impl MalachiteRoot {
                     s.refresh_auth(cx).detach();
                     s.list_models(None, cx).detach();
                 });
-                if d.page == Page::Models {
+                let page = d.page;
+                if page == Page::Models {
                     self.models_opened(w, cx);
+                }
+                if page == Page::Permissions {
+                    self.permissions_opened(w, cx);
                 }
                 // The status bar's memory / disk / process readings too.
                 self.monitor.refresh(cx);
@@ -534,6 +554,7 @@ impl MalachiteRoot {
             "5" if secondary => Act::Page(Page::Keys),
             "6" if secondary => Act::Page(Page::Agents),
             "7" if secondary => Act::Page(Page::Models),
+            "8" if secondary => Act::Page(Page::Permissions),
             _ => return,
         };
         self.settings_action(action, w, cx);
@@ -822,6 +843,7 @@ impl MalachiteRoot {
             Page::Updates => self.updates_view(d, inset, cx),
             Page::Agents => self.agents_view(d, inset, cx),
             Page::Models => self.models_view(d, inset, cx),
+            Page::Permissions => self.permissions_view(d, inset, cx),
         };
         let card = stack()
             .id("settings-dialog")

@@ -61,6 +61,9 @@ pub(super) struct StatusSnapshot {
     pub(super) pending: usize,
     /// Room of the agent whose request has waited longest.
     pub(super) oldest_pending: Option<Room>,
+    /// The soonest deadline of a pending permission or card (approval timeouts, autonomy.md §5.5). The text
+    /// counting down to it is made when the bar renders; [`Monitor`] re-renders the root while there is one.
+    pub(super) soonest_deadline: Option<Millis>,
     /// Agents that are online (busy or idle).
     pub(super) agents_online: usize,
     pub(super) agents: usize,
@@ -91,6 +94,7 @@ impl StatusSnapshot {
             error: store.last_error.clone(),
             pending: store.pending_attention_count(None),
             oldest_pending: oldest,
+            soonest_deadline: pending.iter().filter_map(|p| p.deadline_ms).chain(cards.iter().filter_map(|d| d.deadline_ms)).min(),
             agents_online: store.agents.values().filter(|a| a.state.lifecycle().is_online()).count(),
             agents: store.agents.len(),
             queued: store.queue_count(),
@@ -102,6 +106,32 @@ impl StatusSnapshot {
     }
 }
 
+/// How long until the soonest deadline's text changes: a second in its last minute, else at its next whole minute
+/// (at most 30 s, so a deadline that arrives later is picked up).
+pub(in crate::app) fn deadline_tick(deadlines: &[Millis], now_ms: Millis) -> Duration {
+    let soonest = deadlines.iter().map(|d| d.saturating_sub(now_ms)).min();
+    let ms = match soonest {
+        None => 30_000,
+        Some(0) => 30_000,
+        Some(left) if left <= 60_000 => 1_000,
+        Some(left) => match left % 60_000 {
+            0 => 60_000,
+            rest => rest,
+        }
+        .min(30_000),
+    };
+    Duration::from_millis(ms.max(250))
+}
+
+/// "2 waiting" or "2 waiting · next decides in 4 min" (autonomy.md §5.5): the soonest deadline of a pending prompt.
+pub(super) fn waiting_text(count: usize, soonest: Option<Millis>, now_ms: Millis) -> String {
+    match soonest {
+        Some(at) if at <= now_ms => format!("{count} waiting · next decides now"),
+        Some(at) => format!("{count} waiting · next decides in {}", mlc_protocol::decision::timeout_text::left(at - now_ms)),
+        None => format!("{count} waiting"),
+    }
+}
+
 /// Status-bar sources beyond the store, each its own entity (see the module docs).
 pub(super) struct Monitor {
     telemetry: Entity<Telemetry>,
@@ -109,6 +139,8 @@ pub(super) struct Monitor {
     /// Settings → Usage on a daemon that keeps usage (`settings/usage.rs`): one per window, kept here so its
     /// inputs and open editor outlive the dialog's pages.
     pub(super) usage_page: AnyView,
+    /// Re-renders the root while a prompt has a deadline, so "next decides in …" counts down.
+    _deadlines: Task<()>,
 }
 
 impl Monitor {
@@ -124,7 +156,21 @@ impl Monitor {
             let dock = root.dock.clone();
             root.monitor.usage.update(cx, |usage, cx| usage.attach_dock(dock, cx));
         });
-        Monitor { telemetry, usage, usage_page }
+        let deadlines = cx.spawn(async move |root, cx| {
+            loop {
+                let Ok(wait) = root.update(cx, |root, cx| {
+                    let soonest = root.status.soonest_deadline;
+                    if soonest.is_some() {
+                        cx.notify();
+                    }
+                    deadline_tick(&soonest.into_iter().collect::<Vec<_>>(), now_ms())
+                }) else {
+                    return;
+                };
+                cx.background_executor().timer(wait).await;
+            }
+        });
+        Monitor { telemetry, usage, usage_page, _deadlines: deadlines }
     }
 
     /// Read the system telemetry now (Settings' "Refresh status"), and mlcd's
@@ -749,13 +795,17 @@ impl MalachiteRoot {
             d.child(
                 clickable(
                     "permissions",
-                    format!("{} pending · Open the request waiting longest · Approvals {}", s.pending, keys::label("secondary-shift-a")),
+                    format!("{} · Open the request waiting longest · Approvals {}", waiting_text(s.pending, s.soonest_deadline, now_ms()), keys::label("secondary-shift-a")),
                     tight,
                     tips,
                     t,
                 )
                 .child(glyph(icons::SHIELD).text_color(c.warning))
-                .child(div().text_color(c.warning).child(count(s.pending, "pending")))
+                .child(div().debug_selector(|| "status:waiting".into()).text_color(c.warning).child(if compact {
+                    s.pending.to_string()
+                } else {
+                    waiting_text(s.pending, s.soonest_deadline, now_ms())
+                }))
                 .on_click(cx.listener(|this, _, w, cx| match this.status.oldest_pending {
                     Some(room) => this.open_room(room, w, cx),
                     None => this.reveal_kind("approvals", w, cx),
@@ -820,6 +870,19 @@ mod tests {
     use gpui::TestAppContext;
     use std::cell::Cell;
     use std::rc::Rc;
+
+    #[test]
+    fn the_waiting_count_says_when_the_next_one_decides() {
+        assert_eq!(waiting_text(2, None, 1_000), "2 waiting");
+        assert_eq!(waiting_text(2, Some(1_000 + 4 * 60_000), 1_000), "2 waiting · next decides in 4 min");
+        assert_eq!(waiting_text(1, Some(1_000 + 59_000), 1_000), "1 waiting · next decides in 59 s");
+        assert_eq!(waiting_text(1, Some(1_000), 1_000), "1 waiting · next decides now");
+        // The tick: once a second in the last minute, else at the next whole minute (at most 30 s).
+        assert_eq!(deadline_tick(&[], 0), Duration::from_secs(30));
+        assert_eq!(deadline_tick(&[59_000], 0), Duration::from_secs(1));
+        assert_eq!(deadline_tick(&[4 * 60_000 + 10_000], 0), Duration::from_secs(10));
+        assert_eq!(deadline_tick(&[4 * 60_000 + 50_000, 30 * 60_000], 0), Duration::from_secs(30));
+    }
 
     #[test]
     fn unavailable_does_not_look_like_zero() {
