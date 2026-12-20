@@ -21,6 +21,10 @@ use std::time::Duration;
 #[path = "vcs.rs"]
 mod vcs;
 
+// `mlc usage`, and the waiting state in `mlc agent ls|status` and `mlc status`. A path attribute for the same reason.
+#[path = "usage.rs"]
+pub mod usage;
+
 /// Global options shared by all commands.
 #[derive(Clone, Debug)]
 pub struct Ctx {
@@ -253,6 +257,7 @@ async fn dispatch(ctx: &Ctx, c: &Client, cmd: Cmd) -> Result<i32> {
         }
         Cmd::Capabilities { model, agent } => crate::agentx::caps::capabilities(ctx, c, model, agent).await,
         Cmd::Helpers { cmd } => crate::agentx::caps::helpers(ctx, c, cmd).await,
+        Cmd::Usage { cmd } => usage::run(ctx, c, cmd).await,
         Cmd::Ls { project } => cmd_tree(ctx, c, project.as_deref()).await,
         Cmd::Cat { cmd } => cmd_cat(ctx, c, cmd).await,
         Cmd::Ch { cmd } => cmd_ch(ctx, c, cmd).await,
@@ -664,6 +669,8 @@ async fn cmd_status(ctx: &Ctx, sz: SzClient) -> Result<i32> {
         .filter(|p| p.resolution == PermissionResolution::Pending)
         .collect();
     let auth = auth_status(&c).await.unwrap_or_default();
+    // Usage is extra here: an mlcd without it, or one that fails to answer, still gets a status.
+    let usage_status = if c.provides_usage() { c.usage_status(None).await.ok() } else { None };
     if ctx.json {
         out_json(&json!({
             "running": true,
@@ -673,6 +680,7 @@ async fn cmd_status(ctx: &Ctx, sz: SzClient) -> Result<i32> {
             "agents": agents,
             "pending_permissions": perms,
             "auth": auth,
+            "usage": usage_status,
             "subzero": sz_status,
         }));
         return Ok(0);
@@ -718,6 +726,10 @@ async fn cmd_status(ctx: &Ctx, sz: SzClient) -> Result<i32> {
     ));
     for a in &auth {
         s.push_str(&auth_line(a));
+        s.push('\n');
+    }
+    for l in usage::status_lines(usage_status.as_ref(), &agents, now_ms(), usage::Zone::Local) {
+        s.push_str(&l);
         s.push('\n');
     }
     out(&s);
@@ -1447,14 +1459,16 @@ async fn cmd_agent(ctx: &Ctx, c: &Client, cmd: AgentCmd) -> Result<i32> {
             let labels = room_labels(c, &agents).await?;
             // A SOUL column only when some agent has one: no soul, nothing printed about souls.
             let souls = agents.iter().any(|a| a.spec.tuning.soul_text().is_some());
+            let now = now_ms();
             let rows: Vec<Vec<String>> = agents
                 .iter()
                 .map(|a| {
+                    // An agent waiting for a limit's reset shows when it goes on ("waiting until 14:00").
                     let mut row = vec![
-                        format!("{} {}", state_dot(&a.state), name_color(&a.spec.name)),
+                        format!("{} {}", usage::agent_dot(a), name_color(&a.spec.name)),
                         dim(&format!("ag_{}", a.id)),
                         format!("{} {}", a.spec.provider, a.spec.model),
-                        state_colored(&a.state),
+                        usage::agent_state(a, now, usage::Zone::Local),
                         mode_name(a.spec.permission_mode).to_string(),
                         labels.get(&a.room).cloned().unwrap_or_default(),
                         dim(&format!(
@@ -1521,11 +1535,14 @@ async fn cmd_agent(ctx: &Ctx, c: &Client, cmd: AgentCmd) -> Result<i32> {
                     } else {
                         name_color(&e.agent.spec.name)
                     };
+                    let state = lifecycle_colored(e);
+                    let state = usage::lifecycle_state(e, &state, now, usage::Zone::Local).unwrap_or(state);
+                    let task = usage::hold_task(e, now, usage::Zone::Local).map(|t| yellow(&t)).unwrap_or_else(|| status_task(e));
                     vec![
                         name,
                         dim(&format!("ag_{}", e.agent.id)),
-                        lifecycle_colored(e),
-                        status_task(e),
+                        state,
+                        task,
                         dim(&ago(e.last_active_ms, now)),
                         labels.get(&e.agent.room).cloned().unwrap_or_default(),
                     ]

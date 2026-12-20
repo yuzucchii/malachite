@@ -1,6 +1,6 @@
 //! Command line definition (clap derive).
 
-use clap::{Args, Parser, Subcommand};
+use clap::{ArgGroup, Args, Parser, Subcommand};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -120,6 +120,15 @@ pub enum Cmd {
     Helpers {
         #[command(subcommand)]
         cmd: Option<HelpersCmd>,
+    },
+    /// Usage limits, spend and dollar caps: how full each subscription window is, what agents on API keys spent, and
+    /// which agents wait for a limit to reset.
+    ///
+    /// Without a subcommand: every provider account (its windows with use and reset time, or its dollars and credits),
+    /// the agents that spent something, wait or have a cap, the caps, and pause-on-warning.
+    Usage {
+        #[command(subcommand)]
+        cmd: Option<UsageCmd>,
     },
     /// API keys per provider: list, set, choose the active one, test, import from your shell files.
     Keys {
@@ -354,6 +363,83 @@ pub enum HelpersCmd {
         /// on | off.
         state: String,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum UsageCmd {
+    /// Continue now: an agent waiting for a limit to reset or stopped at its cap, or every agent waiting on a provider.
+    ///
+    /// Without an agent or --provider: whatever waits, when that is one agent or one provider's agents. A provider that
+    /// still refuses puts the agent back to waiting.
+    Resume(HoldTarget),
+    /// Stop waiting without continuing: the messages sent meanwhile stay in the room but are not delivered.
+    Cancel(HoldTarget),
+    /// Dollar caps for agents on API keys. Without a subcommand: the caps that are set.
+    Cap {
+        #[command(subcommand)]
+        cmd: Option<CapCmd>,
+    },
+    /// Ask the providers that can be asked for fresh numbers now (OpenRouter's credits); the rest report with each
+    /// turn.
+    Refresh {
+        /// Only this provider (claude-code, openai, openrouter, ...).
+        provider: Option<String>,
+    },
+    /// Pause subscription agents when a window nears its limit, until it resets (off unless you turn it on).
+    /// Without a subcommand: whether it is on.
+    Pause {
+        #[command(subcommand)]
+        cmd: Option<PauseCmd>,
+    },
+}
+
+/// Which hold `mlc usage resume|cancel` ends.
+#[derive(Args, Debug)]
+pub struct HoldTarget {
+    /// The agent (@name or id).
+    #[arg(conflicts_with = "provider")]
+    pub agent: Option<String>,
+    /// Every agent waiting on this provider's account (claude-code, openai, openrouter, ...).
+    #[arg(long, value_name = "PROVIDER")]
+    pub provider: Option<String>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CapCmd {
+    /// Set a cap in dollars, or remove it with `none`: mlc usage cap set --agent @coder 5.
+    ///
+    /// An agent that reaches its cap stops with a notice saying why; raise the cap and `mlc usage resume` continues
+    /// it. Agents on a subscription (Claude Code, the ChatGPT sign-in) spend no dollars and never reach one.
+    Set(CapSetArgs),
+}
+
+#[derive(Args, Debug)]
+#[command(group(ArgGroup::new("scope").required(true).args(["default", "agent", "swarm"])))]
+pub struct CapSetArgs {
+    /// The cap of every agent on an API key that has none of its own.
+    #[arg(long)]
+    pub default: bool,
+    /// One agent's own cap (@name or id).
+    #[arg(long, value_name = "AGENT")]
+    pub agent: Option<String>,
+    /// One cap for an agent and every agent it spawned, together (@name or id of any of them).
+    #[arg(long, value_name = "AGENT")]
+    pub swarm: Option<String>,
+    /// Dollars (5, 12.50, 1,000) or none. Quote a leading $ ('$5'): the shell reads $5 as a variable.
+    #[arg(allow_hyphen_values = true, value_name = "DOLLARS|none")]
+    pub amount: String,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PauseCmd {
+    /// Pause at the provider's own warning, or at --at percent of a window.
+    On {
+        /// Pause when a window is this full (1-100) instead of at the provider's warning.
+        #[arg(long, value_name = "PERCENT", value_parser = clap::value_parser!(u8).range(1..=100))]
+        at: Option<u8>,
+    },
+    /// Keep working up to the limit.
+    Off,
 }
 
 #[derive(Subcommand, Debug)]
@@ -884,6 +970,37 @@ mod tests {
         let c = Cli::parse_from(["mlc", "helpers", "pdf-text", "off"]);
         assert!(matches!(c.cmd, Cmd::Helpers { cmd: Some(HelpersCmd::PdfText { ref state }) } if state == "off"));
         assert!(Cli::try_parse_from(["mlc", "helpers", "audio"]).is_err(), "a choice is needed");
+    }
+
+    #[test]
+    fn usage_commands() {
+        assert!(matches!(Cli::parse_from(["mlc", "usage"]).cmd, Cmd::Usage { cmd: None }));
+        let c = Cli::parse_from(["mlc", "usage", "resume", "@coder"]);
+        assert!(matches!(c.cmd, Cmd::Usage { cmd: Some(UsageCmd::Resume(HoldTarget { agent: Some(ref a), provider: None })) } if a == "@coder"));
+        let c = Cli::parse_from(["mlc", "usage", "cancel", "--provider", "claude-code"]);
+        assert!(matches!(c.cmd, Cmd::Usage { cmd: Some(UsageCmd::Cancel(HoldTarget { agent: None, provider: Some(ref p) })) } if p == "claude-code"));
+        assert!(matches!(Cli::parse_from(["mlc", "usage", "resume"]).cmd, Cmd::Usage { cmd: Some(UsageCmd::Resume(HoldTarget { agent: None, provider: None })) }));
+        assert!(Cli::try_parse_from(["mlc", "usage", "resume", "@coder", "--provider", "openai"]).is_err(), "one or the other");
+
+        let c = Cli::parse_from(["mlc", "usage", "cap", "set", "--agent", "@coder", "5"]);
+        assert!(matches!(c.cmd, Cmd::Usage { cmd: Some(UsageCmd::Cap { cmd: Some(CapCmd::Set(ref a)) }) } if a.agent.as_deref() == Some("@coder") && a.amount == "5" && !a.default));
+        let c = Cli::parse_from(["mlc", "usage", "cap", "set", "--default", "none"]);
+        assert!(matches!(c.cmd, Cmd::Usage { cmd: Some(UsageCmd::Cap { cmd: Some(CapCmd::Set(ref a)) }) } if a.default && a.amount == "none"));
+        let c = Cli::parse_from(["mlc", "usage", "cap", "set", "--swarm", "lead", "-5"]);
+        assert!(matches!(c.cmd, Cmd::Usage { cmd: Some(UsageCmd::Cap { cmd: Some(CapCmd::Set(ref a)) }) } if a.amount == "-5"), "a negative amount reaches the check that explains it");
+        assert!(Cli::try_parse_from(["mlc", "usage", "cap", "set", "5"]).is_err(), "a scope is needed");
+        assert!(Cli::try_parse_from(["mlc", "usage", "cap", "set", "--default", "--agent", "a", "5"]).is_err(), "only one scope");
+        assert!(Cli::try_parse_from(["mlc", "usage", "cap", "set", "--default"]).is_err(), "an amount is needed");
+        assert!(matches!(Cli::parse_from(["mlc", "usage", "cap"]).cmd, Cmd::Usage { cmd: Some(UsageCmd::Cap { cmd: None }) }));
+
+        let c = Cli::parse_from(["mlc", "usage", "refresh", "openrouter"]);
+        assert!(matches!(c.cmd, Cmd::Usage { cmd: Some(UsageCmd::Refresh { provider: Some(ref p) }) } if p == "openrouter"));
+        assert!(matches!(Cli::parse_from(["mlc", "usage", "pause", "on", "--at", "90"]).cmd, Cmd::Usage { cmd: Some(UsageCmd::Pause { cmd: Some(PauseCmd::On { at: Some(90) }) }) }));
+        assert!(matches!(Cli::parse_from(["mlc", "usage", "pause", "off"]).cmd, Cmd::Usage { cmd: Some(UsageCmd::Pause { cmd: Some(PauseCmd::Off) }) }));
+        for bad in ["0", "101", "ninety"] {
+            assert!(Cli::try_parse_from(["mlc", "usage", "pause", "on", "--at", bad]).is_err(), "{bad}");
+        }
+        assert!(Cli::try_parse_from(["mlc", "usage", "pause", "off", "--at", "90"]).is_err(), "--at goes with on");
     }
 
     #[test]
