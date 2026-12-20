@@ -1702,3 +1702,6 @@ first design. Numbers 200 and up are reserved for the providers work.
      entries are dropped. An image writer is asked for one whole (non-streamed) answer with `modalities`, and its
      `message.images` become media (Requesty returns images only outside a stream). Vercel and Requesty are
      configured as `custom:vercel` and `custom:requesty` with keys from the owner's shell (`api_key_env`).
+361. **A transient provider failure pauses and continues like a rate limit** (a dropped connection, a stream that
+     stopped, 500/502/503/504/520-524/529): "Paused: the provider broke off (…). Resumes at …", 1, 2, then 4 minutes,
+     then the turn fails as before. Refusals (401/402/403/404) and other errors still fail at once.

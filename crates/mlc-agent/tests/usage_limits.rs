@@ -529,3 +529,25 @@ async fn a_rate_limit_that_outlasts_the_retries_pauses_the_agent_instead_of_fail
     assert_eq!(agent.info().state, AgentState::Idle);
     agent.stop().await;
 }
+
+#[tokio::test]
+async fn a_dropped_connection_pauses_the_agent_and_names_it_instead_of_failing() {
+    let env = Arc::new(UsageEnv::default());
+    let chat = Arc::new(LimitChat::new(vec![Reply::Refuse(LlmError::Transport("connection reset by peer".into()))]));
+    let agent = spawn_chat(&chat, &env);
+    agent.user_message("build it");
+    assert_eq!(finished(&env, 1).await, MessageStatus::Complete, "paused, not failed");
+    assert_eq!(env.holds.lock().len(), 1);
+    let text = env.last_text();
+    assert!(text.starts_with("_(Paused: the provider broke off (transport: connection reset by peer). Resumes "), "{text}");
+    assert_eq!(agent.info().state, AgentState::Idle);
+    // A refusal that will not pass by itself still fails the turn.
+    let env2 = Arc::new(UsageEnv::default());
+    let chat2 = Arc::new(LimitChat::new(vec![Reply::Refuse(LlmError::Http { status: 403, body: "no".into() })]));
+    let agent2 = spawn_chat(&chat2, &env2);
+    agent2.user_message("build it");
+    assert!(matches!(finished(&env2, 1).await, MessageStatus::Failed { .. }));
+    assert!(env2.holds.lock().is_empty());
+    agent.stop().await;
+    agent2.stop().await;
+}

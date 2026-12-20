@@ -31,6 +31,8 @@ pub(crate) struct ChatState {
     pub(crate) guard: guard::GuardState,
     /// Turns in a row that ended on a rate limit the retries did not outlast (see [`RATE_PAUSES_MS`]).
     pub(crate) rate_pauses: usize,
+    /// Why the last pause was not a rate limit (a transient failure), for its notice.
+    pub(crate) pause_note: Option<String>,
     /// What compaction remembers (docs/specs/providers.md §9).
     pub(crate) compaction: compaction::CompactState,
     /// The assembled static prompt (docs/specs/providers.md §9.1).
@@ -58,6 +60,7 @@ impl ChatState {
             last_prompt_tokens: 0,
             guard: Default::default(),
             rate_pauses: 0,
+            pause_note: None,
             compaction: Default::default(),
             inject: Default::default(),
             skills_seen: None,
@@ -123,13 +126,29 @@ const RATE_RETRIES: u32 = 5;
 /// minutes in a row), instead of failing the turn for nobody to resume. Then the turn fails as before.
 const RATE_PAUSES_MS: [u64; 3] = [60_000, 120_000, 240_000];
 
-/// The pause a rate limit the retries did not outlast asks for, if any are left.
+/// A failure that passes by itself: the provider or the network broke off (a dropped connection, a stream that
+/// stopped, a 5xx or 529 "overloaded"). Such a turn pauses and continues like a rate limit instead of failing.
+fn transient(err: &LlmError) -> bool {
+    match err {
+        LlmError::Transport(_) | LlmError::Protocol(_) => true,
+        LlmError::Http { status, .. } => matches!(status, 500 | 502 | 503 | 504 | 520..=524 | 529),
+        _ => false,
+    }
+}
+
+/// The pause a rate limit (or a transient failure) the retries did not outlast asks for, if any are left. A transient
+/// failure is named in `st.pause_note` for the notice.
 fn rate_pause(st: &mut ChatState, provider: &mlc_protocol::ProviderId, err: &LlmError) -> Option<crate::env::HoldRequest> {
-    if !matches!(err, LlmError::RateLimited { .. } | LlmError::Http { status: 429, .. }) {
+    let rate = matches!(err, LlmError::RateLimited { .. } | LlmError::Http { status: 429, .. });
+    if !rate && !transient(err) {
         return None;
     }
     let ms = *RATE_PAUSES_MS.get(st.rate_pauses)?;
     st.rate_pauses += 1;
+    st.pause_note = (!rate).then(|| {
+        let what: String = err.to_string().split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
+        format!("the provider broke off ({what})")
+    });
     Some(crate::env::HoldRequest {
         provider: provider.clone(),
         until_ms: Some(mlc_protocol::now_ms() + ms),
@@ -639,7 +658,13 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         st.rate_pauses = 0;
     }
     if let Some(req) = &held {
-        w.text(&limits::notice_text(&w.msg.text(), &limits::notice(req, mlc_protocol::now_ms())));
+        let mut notice = limits::notice(req, mlc_protocol::now_ms());
+        if let Some(note) = st.pause_note.take()
+            && let Some((_, when)) = notice.split_once(". ")
+        {
+            notice = format!("Paused: {note}. {when}");
+        }
+        w.text(&limits::notice_text(&w.msg.text(), &notice));
         outcome = Outcome::Held;
     }
 
