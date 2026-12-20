@@ -1920,7 +1920,15 @@ mod tests {
             f.history(parent.room).iter().any(|m| m.author == Author::Agent(parent.id) && m.text().contains("Counted 7 files"))
         })
         .await;
-        let listed = children(&f.core, &ctx(&parent)).await.unwrap();
+        // The child's state settles after the relay (its actor ends the turn): wait for it rather than race it.
+        let started = std::time::Instant::now();
+        let listed = loop {
+            let listed = children(&f.core, &ctx(&parent)).await.unwrap();
+            if listed[0].status == "finished" || started.elapsed() > WAIT {
+                break listed;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
         assert_eq!(listed[0].status, "finished");
         assert_eq!(listed[0].summary.as_deref(), Some("Counted 7 files; none are generated."));
 
