@@ -107,6 +107,8 @@ enum Op {
     Detect(ProviderId),
     /// "Test sign-in" of a Google sign-in row.
     SignIn(ProviderId),
+    /// "Turn it on": the Vertex AI API, with the owner's Google sign-in (gemini.md §13).
+    EnableApi(ProviderId),
 }
 
 /// A line next to a field: what an action answered.
@@ -491,6 +493,44 @@ impl KeysPage {
                 page.busy.remove(&op);
                 match result {
                     Ok(text) => page.say(&id, true, text),
+                    Err(e) => page.say(&id, false, e),
+                }
+                page.remeasure(&id);
+                cx.notify();
+            });
+        })
+        .detach();
+        self.remeasure(&id);
+        cx.notify();
+    }
+
+    /// "Turn it on" next to "the Vertex AI API is off": the daemon turns it on with the owner's own sign-in (it can
+    /// take up to 2 minutes) and the answer replaces the error. Only the owner's click sends it.
+    fn enable_api(&mut self, id: ProviderId, cx: &mut Context<Self>) {
+        let op = Op::EnableApi(id.clone());
+        if self.busy.contains(&op) {
+            return;
+        }
+        self.busy.insert(op.clone());
+        let call = self.store.read(cx).source().call(mlc_protocol::Request::EnableProviderApi { provider: id.clone() });
+        let provider = id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = call.await;
+            let _ = this.update(cx, |page, cx| {
+                let id = provider;
+                page.busy.remove(&op);
+                match result {
+                    Ok(mlc_protocol::Response::ApiEnabled(a)) => {
+                        let text = match (&a.link, a.is_on()) {
+                            (Some(link), false) => format!("{} {link}", a.message),
+                            _ => a.message.clone(),
+                        };
+                        page.say(&id, a.is_on(), text);
+                    }
+                    Ok(other) => page.say(&id, false, format!("The daemon answered something unexpected ({other:?}).")),
+                    Err(e) if mlc_ui_state::is_unsupported(&e) || e.contains("unknown variant") => {
+                        page.say(&id, false, "This mlcd can't turn the API on yet. Update Malachite, or turn it on from the link above.")
+                    }
                     Err(e) => page.say(&id, false, e),
                 }
                 page.remeasure(&id);
@@ -1491,7 +1531,24 @@ impl KeysPage {
                     .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| page.test_signin(provider.clone(), cx))),
             ));
         }
-        body.child(status).child(buttons).children(self.msg_line(&p.id, &format!("keys:msg:{slug}"), cx))
+        // The last answer said the Vertex AI API is off: offer to turn it on (the owner's click only).
+        let off = self.msgs.get(&p.id).filter(|m| !m.ok).and_then(|m| mlc_protocol::keys::disabled_api_in(&m.text));
+        let fix = off.map(|(_, project)| {
+            let busy = self.busy.contains(&Op::EnableApi(p.id.clone()));
+            let provider = p.id.clone();
+            tagged(
+                format!("keys:enable-api:{slug}"),
+                Button::new(id_of(&["keys-enable-api", &slug]), if busy { "Turning it on…" } else { "Turn it on" })
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Sm)
+                    .disabled(busy)
+                    .tooltip(format!(
+                        "Turns the Vertex AI API on in project {project} with your Google sign-in. Your account needs the Service Usage Admin role; Google may bill the project for what agents use."
+                    ))
+                    .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| page.enable_api(provider.clone(), cx))),
+            )
+        });
+        body.child(status).child(buttons).children(self.msg_line(&p.id, &format!("keys:msg:{slug}"), cx)).children(fix)
     }
 
     fn msg_line(&self, id: &ProviderId, selector: &str, cx: &Context<Self>) -> Option<AnyElement> {

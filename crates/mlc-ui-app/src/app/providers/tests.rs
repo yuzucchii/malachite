@@ -33,6 +33,8 @@ struct Behavior {
     synthetic: Option<usize>,
     unsupported: AtomicBool,
     fail_tests: AtomicBool,
+    /// "Test sign-in" answers that the Vertex AI API is off.
+    api_off: AtomicBool,
 }
 
 struct Fake {
@@ -81,6 +83,11 @@ impl DataSource for Fake {
             Request::ListProviders { .. } if self.behavior.synthetic.is_some() => {
                 let list = synthetic(self.behavior.synthetic.unwrap_or(0));
                 return Box::pin(async move { Ok(Response::Providers(list)) });
+            }
+            Request::TestKey { .. } if self.behavior.api_off.load(Ordering::SeqCst) => {
+                let message = "The Vertex AI API is off in project demo-project. Turn it on: https://console.cloud.google.com/apis/library/aiplatform.googleapis.com?project=demo-project";
+                let check = mlc_protocol::keys::KeyCheck { ok: false, message: message.into(), checked_ms: 1, detail: None };
+                return Box::pin(async move { Ok(Response::KeyChecked(check)) });
             }
             Request::TestKey { .. } if self.behavior.fail_tests.load(Ordering::SeqCst) => {
                 return Box::pin(async { Err("Unavailable: could not reach the provider".to_string()) });
@@ -854,4 +861,29 @@ fn the_signin_words_follow_the_daemon(cx: &mut TestAppContext) {
     for text in [signin_line(&out).unwrap().1, count_text(&out)] {
         assert!(!text.to_lowercase().contains("key"), "{text}");
     }
+}
+
+/// "Turn it on" appears next to "the Vertex AI API is off", sends `EnableProviderApi` only when clicked, and the
+/// answer replaces the error (gemini.md §13).
+#[gpui::test]
+fn an_api_that_is_off_can_be_turned_on_from_the_row(cx: &mut TestAppContext) {
+    let fake = Fake::new(Behavior { api_off: AtomicBool::new(true), ..Default::default() });
+    let _store = init(cx, &fake);
+    let (opened, vcx) = open(cx);
+    let cloud = ProviderId::from_slug("google-cloud");
+    search(vcx, "google-cloud");
+    click(vcx, &format!("keys:row:{}", slug(&cloud)));
+    assert!(!shown(vcx, &format!("keys:enable-api:{}", slug(&cloud))), "nothing to fix before a test");
+
+    click(vcx, &format!("keys:test-signin:{}", slug(&cloud)));
+    wait(vcx, "the API-off answer", |cx| opened.page.read_with(cx, |p, _| p.msgs.get(&cloud).is_some_and(|m| !m.ok && m.text.contains("is off in project"))));
+    vcx.run_until_parked();
+    assert!(shown(vcx, &format!("keys:enable-api:{}", slug(&cloud))), "Turn it on is offered");
+    assert_eq!(fake.count(|r| matches!(r, Request::EnableProviderApi { .. })), 0, "never sent by itself");
+
+    click(vcx, &format!("keys:enable-api:{}", slug(&cloud)));
+    wait(vcx, "the API was turned on", |cx| opened.page.read_with(cx, |p, _| p.msgs.get(&cloud).is_some_and(|m| m.ok && m.text.contains("is on in project"))));
+    assert_eq!(fake.count(|r| matches!(r, Request::EnableProviderApi { provider } if *provider == cloud)), 1);
+    vcx.run_until_parked();
+    assert!(!shown(vcx, &format!("keys:enable-api:{}", slug(&cloud))), "the button goes once it is on");
 }
