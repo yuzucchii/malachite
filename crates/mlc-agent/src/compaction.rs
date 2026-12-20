@@ -234,7 +234,7 @@ pub(crate) async fn restore(core: &Core, st: &mut ChatState, ctx: &AgentCtx) -> 
     let mut turns: Vec<Turn> = Vec::new();
     let mut ends: Vec<(usize, MessageId)> = Vec::new();
     for m in &after[skip..] {
-        turns.extend(crate::chat::transcript_from_history(std::slice::from_ref(*m), ctx.agent));
+        turns.extend(crate::chat::transcript_from_history(std::slice::from_ref(*m), ctx.agent, crate::prompt::is_coordinator(ctx)));
         ends.push((turns.len(), m.id));
     }
     let added = prepend_summary(&mut turns, summary.text.clone());

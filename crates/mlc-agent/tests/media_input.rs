@@ -637,3 +637,53 @@ async fn claude_code_gets_images_inline_and_other_files_as_paths() {
     assert_eq!(backend.sent.lock()[1], ("thanks".to_string(), vec![]));
     agent.stop().await;
 }
+
+// ──────────────────────────────── the Chordinator ────────────────────────────────
+
+#[tokio::test]
+async fn the_chordinator_on_claude_code_is_never_sent_to_a_tool_it_lacks() {
+    // Started without Read and not offered read_file: images still go with the message, a PDF arrives as the helper's
+    // text, nothing is saved for a Read it does not have, and the way to look again goes through a worker.
+    let mut h = harness();
+    h.info.spec.name = "chordinator".into();
+    *h.env.media.helper.lock() = Some("text extracted by Malachite (macOS PDFKit)".into());
+    let shot = h.env.media.attach("shot.png", "image/png", &png(1280, 800));
+    let pdf = h.env.media.attach("spec.pdf", "application/pdf", b"%PDF-1.7\n\xff");
+    let handle = format!("attachment:{:?}", pdf.id);
+    let backend = Arc::new(ClaudeLike { cfgs: Default::default(), sent: Default::default() });
+    let agent = spawn_agent_with(h.info.clone(), Backend::Agent(backend.clone()), h.env.clone(), AgentOptions { repo_map_budget: Some(0), ..Default::default() });
+    deliver(&agent, &h.info, "who should take these?", vec![shot, pdf]);
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+
+    let (text, media) = backend.sent.lock()[0].clone();
+    assert_eq!(media.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["shot.png"], "the image still goes inline");
+    assert!(text.contains("[Attached: shot.png (PNG 1280x800, 32 B), shown below; handle attachment:"), "{text}");
+    assert!(text.contains("Text extracted by Malachite (macOS PDFKit)"), "the PDF is read for it: {text}");
+    assert!(text.contains(&format!("for more, a worker can read_file {handle} with `pages`")), "{text}");
+    assert!(!text.contains("Read at") && !text.contains("/fake/inbox") && !text.contains("; read_file"), "no tool it lacks: {text}");
+    assert_eq!(h.env.media.count("file:"), 0, "nothing is saved for a Read it does not have");
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn the_chordinator_in_the_chat_loop_is_told_a_worker_can_look_again() {
+    let mut h = harness();
+    h.info.spec.name = "chordinator".into();
+    on_model(&mut h, "mock-vision");
+    let shot = h.env.media.attach("shot.png", "image/png", &png(1280, 800));
+    let handle = format!("attachment:{:?}", shot.id);
+    let chat = Arc::new(ScriptedChat::echo());
+    let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
+    deliver(&agent, &h.info, "what is this?", vec![shot]);
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    assert_eq!(media_of(requests(&chat)[0].turns.last().unwrap()).len(), 1, "it sees the image itself");
+
+    agent.user_message("and now?");
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    let first = text_of(&requests(&chat)[1].turns[0]);
+    assert!(
+        first.contains(&format!("[image shot.png was shown in an earlier turn and is not sent again; a worker can read_file {handle} to look at it again]")),
+        "{first}"
+    );
+    agent.stop().await;
+}

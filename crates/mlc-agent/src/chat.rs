@@ -639,7 +639,8 @@ async fn user_turn(core: &Core, st: &mut ChatState, w: &mut MessageWriter, ctx: 
         f = perceive::attachments_for_turn(&*core.env, ctx, &input.attachments, routes, false, room) => f,
         // Stopped while helpers looked: the notes alone (the turn ends right away).
         _ = cancel.cancelled() => {
-            let notes: Vec<String> = input.attachments.iter().map(perceive::history_note).collect();
+            let coordinator = is_coordinator(ctx);
+            let notes: Vec<String> = input.attachments.iter().map(|a| perceive::history_note(a, coordinator)).collect();
             return Turn::user(perceive::with_notes(text, &notes));
         }
     };
@@ -763,21 +764,22 @@ async fn load_history(core: &Core, st: &mut ChatState, ctx: &AgentCtx, input: &U
             && last.author == input.author && last.text().trim() == input.text.trim() {
                 msgs.pop();
             }
-    st.transcript = transcript_from_history(&msgs, ctx.agent);
+    st.transcript = transcript_from_history(&msgs, ctx.agent, is_coordinator(ctx));
 }
 
-/// Rebuild model turns from persisted messages of the agent's room.
-pub(crate) fn transcript_from_history(msgs: &[Message], me: AgentId) -> Vec<Turn> {
+/// Rebuild model turns from persisted messages of the agent's room. `coordinator`: the Chordinator's notes name a
+/// worker for opening a file again, not a tool it lacks.
+pub(crate) fn transcript_from_history(msgs: &[Message], me: AgentId, coordinator: bool) -> Vec<Turn> {
     let mut turns = Vec::new();
     for m in msgs {
         match m.author {
             Author::Human => {
-                let t = perceive::with_notes(m.text(), &attachment_notes(m));
+                let t = perceive::with_notes(m.text(), &attachment_notes(m, coordinator));
                 if !t.trim().is_empty() { turns.push(Turn::user(t)); }
             }
             Author::System => {}
             Author::Agent(id) if id != me => {
-                let t = perceive::with_notes(m.text(), &attachment_notes(m));
+                let t = perceive::with_notes(m.text(), &attachment_notes(m, coordinator));
                 if !t.trim().is_empty() { turns.push(Turn::user(format!("[Message from agent {id}]\n{t}"))); }
             }
             Author::Agent(_) => own_message_turns(m, &mut turns),
@@ -787,11 +789,11 @@ pub(crate) fn transcript_from_history(msgs: &[Message], me: AgentId) -> Vec<Turn
 }
 
 /// The files of a message in a reloaded conversation: a note with each handle; the files themselves are not sent again.
-fn attachment_notes(m: &Message) -> Vec<String> {
+fn attachment_notes(m: &Message, coordinator: bool) -> Vec<String> {
     m.parts
         .iter()
         .filter_map(|p| match p {
-            Part::Attachment { attachment } => Some(perceive::history_note(attachment)),
+            Part::Attachment { attachment } => Some(perceive::history_note(attachment, coordinator)),
             _ => None,
         })
         .collect()
@@ -898,7 +900,7 @@ mod tests {
                 ],
             ),
         ];
-        let t = transcript_from_history(&msgs, me);
+        let t = transcript_from_history(&msgs, me, false);
         assert_eq!(t.len(), 6, "{t:#?}");
         assert_eq!(t[0], Turn::user("hi"));
         assert_eq!(t[1].role, Role::Assistant);
@@ -925,7 +927,7 @@ mod tests {
                 Part::Text { text: "It is a dialog.".into() },
             ],
         )];
-        let t = transcript_from_history(&msgs, me);
+        let t = transcript_from_history(&msgs, me, false);
         let outputs: Vec<&str> = t[1]
             .content
             .iter()
@@ -985,7 +987,7 @@ mod tests {
             msg(Author::Agent(other), vec![Part::Text { text: "mine".into() }, Part::Attachment { attachment: att.clone() }]),
             msg(Author::Agent(me), vec![Part::Text { text: "made it".into() }, Part::Attachment { attachment: att }]),
         ];
-        let t = transcript_from_history(&msgs, me);
+        let t = transcript_from_history(&msgs, me, false);
         let note = "[Attached: shot.png (PNG, 2.0 KB), handle attachment:att_3f9a12bc45de; not shown again, read_file it to look at it]";
         assert_eq!(t[0], Turn::user(note));
         assert_eq!(t[1], Turn::user(format!("[Message from agent {other}]\nmine\n\n{note}")));

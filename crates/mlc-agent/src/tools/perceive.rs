@@ -445,10 +445,18 @@ impl One {
     fn note(note: String) -> One { One { note, media: None, instead: String::new(), chip: None } }
 }
 
+/// How the agent can open a file again by its handle: `read_file <handle>`, or, for the Chordinator (offered neither
+/// read_file nor Claude Code's Read in either loop), through a worker of its category, where the handle works too.
+fn reopen(coordinator: bool, h: &str) -> String {
+    if coordinator { format!("a worker can read_file {h}") } else { format!("read_file {h}") }
+}
+
 /// Turn the attachments of a message into notes, native media and helper text, every helper call at the same time.
-/// `external`: the Claude Code route (every file is also saved where its Read opens it; only images go inline).
+/// `external`: the Claude Code route (every file is also saved where its Read opens it; only images go inline). The
+/// Chordinator's files are not saved for a Read it is started without, and its notes name a worker, not a tool.
 /// `room`: files and bytes the request can still carry ([`room_left`]).
 pub(crate) async fn attachments_for_turn(env: &dyn AgentEnv, ctx: &AgentCtx, atts: &[Attachment], routes: &Routes, external: bool, room: (usize, usize)) -> TurnFiles {
+    let coordinator = crate::prompt::is_coordinator(ctx);
     let texts = atts.iter().filter(|a| input_kind(&a.mime, &a.name) == InputKind::Text).count().max(1);
     let text_cap = (TURN_TEXT_CHARS / texts).max(MIN_TEXT_CHARS);
     // The first files that may go inline, in order; the rest go to a helper.
@@ -472,7 +480,7 @@ pub(crate) async fn attachments_for_turn(env: &dyn AgentEnv, ctx: &AgentCtx, att
         if let Some(m) = one.media.take() {
             if m.data.len() <= bytes_left {
                 bytes_left -= m.data.len();
-                out.media.push((m, format!("read_file {}", handle_path(a))));
+                out.media.push((m, reopen(coordinator, &handle_path(a))));
             } else {
                 no_room.push(i);
             }
@@ -500,7 +508,8 @@ pub(crate) async fn attachments_for_turn(env: &dyn AgentEnv, ctx: &AgentCtx, att
 #[allow(clippy::too_many_arguments)]
 async fn one(env: &dyn AgentEnv, ctx: &AgentCtx, a: &Attachment, kind: InputKind, route: Route, inline: bool, external: bool, text_cap: usize) -> One {
     let h = handle_path(a);
-    let path = if external {
+    let coordinator = crate::prompt::is_coordinator(ctx);
+    let path = if external && !coordinator {
         match env.attachment_file(ctx, a).await {
             Ok(p) => Some(p),
             Err(e) => {
@@ -515,12 +524,12 @@ async fn one(env: &dyn AgentEnv, ctx: &AgentCtx, a: &Attachment, kind: InputKind
     // How to look at it again: Claude Code opens the saved file with Read; a chat agent reads the handle.
     let again = match &path {
         Some(p) => format!("open it with Read at {}", p.display()),
-        None => format!("read_file {h} to look at it"),
+        None => format!("{} to look at it", reopen(coordinator, &h)),
     };
     let name = a.name.as_str();
     match kind {
         InputKind::Image | InputKind::Pdf | InputKind::Audio | InputKind::Office => {}
-        InputKind::Text => return text_one(env, ctx, a, &file, path.is_some(), text_cap).await,
+        InputKind::Text => return text_one(env, ctx, a, &file, path.is_some(), coordinator, text_cap).await,
         InputKind::Other => {
             let plain = label(name, &a.mime, None, a.size);
             return One::note(match &path {
@@ -567,8 +576,8 @@ async fn one(env: &dyn AgentEnv, ctx: &AgentCtx, a: &Attachment, kind: InputKind
             let phrase = route_phrase(kind, &p.route);
             let ask = match (&path, kind) {
                 (Some(p), _) => format!("the file is at {}", p.display()),
-                (None, InputKind::Pdf) => format!("for more, read_file {h} with `pages`"),
-                (None, _) => format!("for details, read_file {h} with a `question`"),
+                (None, InputKind::Pdf) => format!("for more, {} with `pages`", reopen(coordinator, &h)),
+                (None, _) => format!("for details, {} with a `question`", reopen(coordinator, &h)),
             };
             let why = why_not.map(|w| format!(" It was {w}.")).unwrap_or_default();
             let tokens = if p.tokens > 0 { p.tokens } else { estimate_tokens(&p.text) };
@@ -601,7 +610,7 @@ fn unavailable_words(kind: InputKind, why: &str) -> String {
 }
 
 /// A text attachment inline (capped), or a note when its bytes cannot be read.
-async fn text_one(env: &dyn AgentEnv, ctx: &AgentCtx, a: &Attachment, file: &str, saved: bool, cap: usize) -> One {
+async fn text_one(env: &dyn AgentEnv, ctx: &AgentCtx, a: &Attachment, file: &str, saved: bool, coordinator: bool, cap: usize) -> One {
     let h = handle_path(a);
     let name = a.name.as_str();
     let plain = label(name, &a.mime, None, a.size);
@@ -615,7 +624,7 @@ async fn text_one(env: &dyn AgentEnv, ctx: &AgentCtx, a: &Attachment, file: &str
     let mut body = escape_named(body, TEXT_TAG);
     if cut {
         let line = body.lines().count().max(1);
-        let rest = if saved { "Read the saved file for the rest".to_string() } else { format!("read_file {h} with offset={line} for the rest") };
+        let rest = if saved { "Read the saved file for the rest".to_string() } else { format!("{} with offset={line} for the rest", reopen(coordinator, &h)) };
         body.push_str(&format!("\n… (cut at {cap} characters; {rest})"));
     }
     let attr: String = name.chars().filter(|c| !matches!(c, '"' | '<' | '>' | '&') && !c.is_control()).take(120).collect();
@@ -634,8 +643,10 @@ pub(crate) fn with_notes(text: String, notes: &[String]) -> String {
 // ─────────────────────────────────── old media ───────────────────────────────
 
 /// What a person's attachment is in a reloaded conversation: a note with its handle, never the file again.
-pub(crate) fn history_note(a: &Attachment) -> String {
-    format!("[Attached: {} ({}), handle {}; not shown again, read_file it to look at it]", a.name, label(&a.name, &a.mime, None, a.size), handle_path(a))
+/// `coordinator`: the Chordinator, which cannot read_file it itself ([`reopen`]).
+pub(crate) fn history_note(a: &Attachment, coordinator: bool) -> String {
+    let who = if coordinator { "a worker can read_file it" } else { "read_file it" };
+    format!("[Attached: {} ({}), handle {}; not shown again, {who} to look at it]", a.name, label(&a.name, &a.mime, None, a.size), handle_path(a))
 }
 
 /// What a file the model saw in an earlier turn becomes (`reopen`: "read_file attachment:att_…").
@@ -712,7 +723,12 @@ mod tests {
         assert_eq!(format_word("voice", "audio/mpeg"), "MP3");
         assert_eq!(format_word("blob", "application/octet-stream"), "file");
         assert_eq!(format_word("Report.Final.pdf", "application/pdf"), "PDF");
-        assert_eq!(history_note(&a), "[Attached: shot.png (PNG, 120 KB), handle attachment:att_3f9a12bc45de; not shown again, read_file it to look at it]");
+        assert_eq!(history_note(&a, false), "[Attached: shot.png (PNG, 120 KB), handle attachment:att_3f9a12bc45de; not shown again, read_file it to look at it]");
+        assert_eq!(
+            history_note(&a, true),
+            "[Attached: shot.png (PNG, 120 KB), handle attachment:att_3f9a12bc45de; not shown again, a worker can read_file it to look at it]"
+        );
+        assert_eq!(reopen(true, "attachment:att_3f9a12bc45de"), "a worker can read_file attachment:att_3f9a12bc45de");
         assert_eq!(parse_handle(" att_3f9a12bc45de "), Ok("att_3f9a12bc45de"));
         assert!(parse_handle("att_XYZ").unwrap_err().contains("attachment:att_3f9a12bc45de"));
         assert!(parse_handle("../../etc/passwd").is_err());
