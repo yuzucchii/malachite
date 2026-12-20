@@ -45,6 +45,8 @@ use mlc_ui_theme::Theme;
 const TICK_MAX: Duration = Duration::from_secs(60);
 const CAP_HINT: &str = "Dollars, like 5 or 12.50. Leave it empty to remove the cap.";
 const CAP_UNREADABLE: &str = "Type an amount in dollars, like 5 or 12.50, or leave it empty to remove the cap.";
+/// A cap of nothing (`0`, `$0.00`) would stop the agent before its first step.
+const CAP_ZERO: &str = "A $0.00 cap would stop the agent before its first step: give an amount, or leave it empty to remove the cap.";
 const PCT_UNREADABLE: &str = "Type a percentage from 1 to 100, or leave it empty to pause when the provider warns.";
 
 /// Which half of the page shows.
@@ -257,6 +259,11 @@ impl UsagePage {
             None
         } else {
             match parse_usd(&typed) {
+                Some(0) => {
+                    edit.error = Some(CAP_ZERO.into());
+                    cx.notify();
+                    return;
+                }
                 Some(micro) => Some(micro),
                 None => {
                     edit.error = Some(CAP_UNREADABLE.into());

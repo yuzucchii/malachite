@@ -278,6 +278,15 @@ fn usage_cap_edits_and_pause_on_warning_reach_mlcd(cx: &mut TestAppContext) {
     // Escape leaves the editor, not the dialog.
     vcx.simulate_keystrokes("escape");
     assert!(!shown(vcx, "settings:cap-input") && shown(vcx, "settings-page:usage"));
+    // Nothing at all is not a cap either: it would stop Bolt before its first step.
+    for zero in ["0", "0.00", "$0", "0.000000"] {
+        click(vcx, &format!("settings:cap-edit:{key}"));
+        vcx.simulate_input(zero);
+        vcx.simulate_keystrokes("enter");
+        assert!(shown(vcx, "settings:cap-error"), "{zero} is refused");
+        assert!(!mlcd.saw(&Request::SetSpendCap { scope: CapScope::Agent(bolt), micro_usd: Some(0) }), "{zero}: nothing is sent");
+        vcx.simulate_keystrokes("escape");
+    }
 
     // Remove: Bolt has the default's cap again.
     click(vcx, &format!("settings:cap-clear:{key}"));
