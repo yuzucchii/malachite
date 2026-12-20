@@ -19,6 +19,7 @@ pub(crate) mod logic;
 use std::collections::{HashMap, HashSet};
 
 use super::*;
+use mlc_protocol::decision::PromptRef;
 pub(crate) use logic::{FormDraft, GrantDraft, PlanDraft};
 pub use cards::option_selector;
 
@@ -139,6 +140,30 @@ impl ChatWidget {
 
     /// The loose permission requests of this room, repeats folded into one card each.
     pub fn loose_permission_groups(&self, cx: &App) -> Vec<logic::PermissionGroup> { logic::dedupe_permissions(self.loose_permissions(cx)) }
+
+    /// "Wait for me" on a prompt (docs/specs/autonomy.md §5.5): its deadline is removed; the change comes back as an
+    /// event. `None` with an mlcd that has no approval timeouts.
+    pub(in crate::chat) fn wait_handler(&self, prompt: PromptRef, cx: &Context<Self>) -> Option<parts::ClickHandler> {
+        if !self.store.read(cx).can_wait_for_me() {
+            return None;
+        }
+        let weak = cx.entity().downgrade();
+        Some(std::rc::Rc::new(move |_, _, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.store.update(cx, |s, cx| s.wait_for_me(prompt, cx)).detach();
+            });
+        }))
+    }
+
+    /// When the soonest deadline chip of this room changes its words next (a minute, or a second in the last minute).
+    pub(in crate::chat) fn next_deadline_redraw(&self, now: Millis, cx: &App) -> Option<u64> {
+        let room = self.room?;
+        let s = self.store.read(cx);
+        let agents: Vec<AgentId> = s.agents.values().filter(|a| a.room == room).map(|a| a.id).collect();
+        let perms = s.permissions.values().filter(|p| p.resolution == PermissionResolution::Pending && agents.contains(&p.agent)).map(|p| p.deadline_ms);
+        let cards = s.pending_decisions_in(room).into_iter().map(|d| d.deadline_ms);
+        perms.chain(cards).flatten().filter_map(|d| mlc_ui_state::redraw_in(d.saturating_sub(now))).min()
+    }
 
     /// Cards waiting in this room (all of them), for tests and badges.
     pub fn pending_card_count(&self, cx: &App) -> usize {

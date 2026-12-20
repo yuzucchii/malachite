@@ -5,7 +5,14 @@
 //! An agent that waits on a usage hold (docs/specs/usage.md §5) reads "<name> · waiting for Claude's 5-hour limit ·
 //! resumes at 2:00 pm" with the Waiting dot, its short state ("Waiting until 2:00 pm") and a small meter chip
 //! ("5-hour 100%", "$5.03 of $5.00").
+//!
+//! An agent with a goal or a timed nudge (docs/specs/autonomy.md §3.7) shows a chip for each: "Goal: finish the rig ·
+//! 4 nudges · last 2 min ago", "Nudged every 10 min · next in 4 min". Clicking one opens its card: the goal in full,
+//! the last nudges, Pause or Resume, and Clear goal or Stop nudging.
 use super::*;
+use gpui::{Anchor, AnchoredPositionMode, ClickEvent, Point, Task, anchored, deferred};
+use mlc_protocol::watch::{WatchId, WatchKind};
+use mlc_ui_state::AutonomyChip;
 use mlc_protocol::usage::{HoldReason, UsageHold};
 use mlc_ui_kit::{Button, ButtonSize};
 
@@ -15,6 +22,16 @@ pub const ROOM_INFO_SELECTOR: &str = "chat-room-info";
 pub const HELD_STATUS_SELECTOR: &str = "chat-status-held";
 /// Debug selector of the meter chip next to a held agent's status (tests only).
 pub const HOLD_METER_SELECTOR: &str = "chat-hold-meter";
+/// Debug selector of the goal chip of the room's agent.
+pub const GOAL_CHIP_SELECTOR: &str = "chat-goal-chip";
+/// Debug selector of the nudge chip of the room's agent.
+pub const NUDGE_CHIP_SELECTOR: &str = "chat-nudge-chip";
+/// Debug selector of the card a goal or nudge chip opens.
+pub const AUTONOMY_CARD_SELECTOR: &str = "chat-autonomy-card";
+/// Debug selector of the card's Pause / Resume button.
+pub const AUTONOMY_PAUSE_SELECTOR: &str = "chat-autonomy-pause";
+/// Longest a header chip gets before it is cut (its tooltip has the whole text).
+const AUTONOMY_CHIP_MAX_W: f32 = 260.;
 
 /// Lives in the tab strip and observes only its own conversation. The chat
 /// notifies for many reasons (streaming, scrolling); the toolbar re-renders
@@ -22,6 +39,10 @@ pub const HOLD_METER_SELECTOR: &str = "chat-hold-meter";
 pub(super) struct ChatToolbar {
     chat: gpui::WeakEntity<ChatWidget>,
     shown: Option<ToolbarKey>,
+    /// The goal or nudge whose card is open, and where it was clicked.
+    open: Option<(WatchId, Point<Pixels>)>,
+    /// The last Pause, Resume or Clear that failed, shown on the card.
+    error: Option<String>,
     _watch: Subscription,
 }
 
@@ -40,6 +61,8 @@ struct ToolbarKey {
     hold: Option<HeldStatus>,
     topic: Option<String>,
     branch: Option<String>,
+    /// The goal and nudge chips, in the words shown (they change with the clock).
+    autonomy: Vec<AutonomyChip>,
 }
 
 /// How the header shows an agent that waits on a usage hold.
@@ -117,11 +140,19 @@ impl ToolbarKey {
             hold: chat.held_status(now_ms(), cx),
             topic,
             branch,
+            autonomy: chat.autonomy_chips(now_ms(), cx),
         }
     }
 }
 
 impl ChatWidget {
+    /// The goal and nudge chips of the room's agent (goal first; none in a room without an agent).
+    pub fn autonomy_chips(&self, now: Millis, cx: &App) -> Vec<AutonomyChip> {
+        let Some(room) = self.room else { return Vec::new() };
+        let s = self.store.read(cx);
+        s.agent_in_room(room).map(|a| s.autonomy_chips(a.id, now)).unwrap_or_default()
+    }
+
     /// The room agent's usage hold as the header shows it (`None` when it does not wait on one).
     pub(super) fn held_status(&self, now: Millis, cx: &App) -> Option<HeldStatus> {
         let room = self.room?;
@@ -157,8 +188,189 @@ impl ChatToolbar {
                 cx.notify();
             }
         });
-        Self { chat: owner.downgrade(), shown: None, _watch: watch }
+        Self { chat: owner.downgrade(), shown: None, open: None, error: None, _watch: watch }
     }
+
+    /// Pause, Resume, or Clear goal / Stop nudging from a chip's card.
+    fn act(&mut self, chip: &AutonomyChip, action: CardAction, cx: &mut Context<Self>) {
+        let Some(chat) = self.chat.upgrade() else { return };
+        let store = chat.read(cx).store.clone();
+        let id = chip.watch;
+        let agent = store.read(cx).watch(id).map(|w| w.agent);
+        let kind = chip.kind;
+        let task: Task<Result<(), String>> = store.update(cx, |s, cx| match action {
+            CardAction::Pause => {
+                let t = s.watch_pause(id, cx);
+                cx.background_spawn(async move { t.await.map(|_| ()) })
+            }
+            CardAction::Resume => {
+                let t = s.watch_resume(id, cx);
+                cx.background_spawn(async move { t.await.map(|_| ()) })
+            }
+            CardAction::Clear => match (kind, agent) {
+                (WatchKind::Goal, Some(a)) => s.goal_clear(a, cx),
+                (WatchKind::Nudge, Some(a)) => s.nudge_off(a, cx),
+                _ => s.watch_remove(id, cx),
+            },
+        });
+        self.error = None;
+        if matches!(action, CardAction::Clear) {
+            self.open = None;
+        }
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = task.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.error = Some(e);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The card of an open chip: the goal or message in full, its state, the last nudges and its buttons.
+    fn autonomy_card(&self, chip: &AutonomyChip, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let t = &theme;
+        let c = &t.colors;
+        let now = now_ms();
+        let (fires, title) = {
+            let Some(chat) = self.chat.upgrade() else { return div().into_any_element() };
+            let s = chat.read(cx).store.read(cx);
+            let fires: Vec<String> = s
+                .watch_fires(chip.watch)
+                .iter()
+                .rev()
+                .take(5)
+                .map(|f| format!("{} · {}", mlc_protocol::when::relative_local(f.at_ms, now), model::first_line(&f.what)))
+                .collect();
+            let title = match chip.kind {
+                WatchKind::Goal => "Goal",
+                WatchKind::Nudge => "Timed nudge",
+                _ => "Watch",
+            };
+            (fires, title)
+        };
+        let state = match &chip.why {
+            Some(why) => format!("{}: {why}", chip.state),
+            None => chip.state.to_string(),
+        };
+        let clear = if chip.kind == WatchKind::Goal { "Clear goal" } else { "Stop nudging" };
+        let paused = chip.is_paused();
+        let (a, b) = (chip.clone(), chip.clone());
+        div()
+            .id("chat-autonomy-card")
+            .debug_selector(|| AUTONOMY_CARD_SELECTOR.into())
+            .occlude()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .w(px(340.))
+            .p(px(12.))
+            .rounded(t.metrics.radius_lg)
+            .border_1()
+            .border_color(c.border)
+            .bg(c.elevated)
+            .shadow_lg()
+            .text_size(t.metrics.text_sm)
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.open = None;
+                cx.notify();
+            }))
+            .child(Label::new(title).small().bold())
+            .when_some(chip.detail.clone(), |d, detail| d.child(div().min_w_0().text_color(c.text).child(detail)))
+            .child(Label::muted(state).small())
+            .child(Label::muted(chip.text.clone()).small())
+            .when(!fires.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(Label::muted("Last nudges").small().bold())
+                        .children(fires.into_iter().map(|f| div().min_w_0().truncate().text_color(c.text_muted).child(f))),
+                )
+            })
+            .when_some(self.error.clone(), |d, e| d.child(div().text_color(c.danger).child(e)))
+            .when(chip.is_live(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().debug_selector(|| AUTONOMY_PAUSE_SELECTOR.into()).child(
+                            Button::new("autonomy-pause", if paused { "Resume" } else { "Pause" })
+                                .variant(mlc_ui_kit::ButtonVariant::Outline)
+                                .size(ButtonSize::Sm)
+                                .icon(if paused { icons::PLAY } else { icons::PAUSE })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.act(&a, if paused { CardAction::Resume } else { CardAction::Pause }, cx)
+                                })),
+                        ))
+                        .child(div().flex_1())
+                        .child(
+                            Button::ghost("autonomy-clear", clear)
+                                .size(ButtonSize::Sm)
+                                .on_click(cx.listener(move |this, _, _, cx| this.act(&b, CardAction::Clear, cx))),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CardAction {
+    Pause,
+    Resume,
+    Clear,
+}
+
+/// One goal or nudge chip of the header (paused ones are muted, a met goal is green).
+fn autonomy_chip(chip: &AutonomyChip, compact: bool, cx: &mut Context<ChatToolbar>) -> AnyElement {
+    let c = &cx.theme().colors;
+    let (selector, icon) = match chip.kind {
+        WatchKind::Goal => (GOAL_CHIP_SELECTOR, icons::STAR),
+        _ => (NUDGE_CHIP_SELECTOR, icons::BELL),
+    };
+    let color = match chip.state {
+        "Met" => c.success,
+        "Paused" | "Ended" => c.text_faint,
+        _ => c.text_muted,
+    };
+    let text = if compact {
+        match chip.kind {
+            WatchKind::Goal => "Goal".to_string(),
+            _ => "Nudge".to_string(),
+        }
+    } else {
+        chip.text.clone()
+    };
+    let tip = match (&chip.detail, &chip.why) {
+        (Some(d), Some(w)) => format!("{}\n{d}\n{}: {w}", chip.text, chip.state),
+        (Some(d), None) => format!("{}\n{d}", chip.text),
+        (None, Some(w)) => format!("{}\n{}: {w}", chip.text, chip.state),
+        (None, None) => chip.text.clone(),
+    };
+    let id = chip.watch;
+    div()
+        .id(SharedString::from(format!("{selector}-{}", id.0)))
+        .debug_selector(move || selector.into())
+        .flex_none()
+        .min_w_0()
+        .max_w(px(AUTONOMY_CHIP_MAX_W))
+        .overflow_hidden()
+        .cursor_pointer()
+        .aria_label(chip.text.clone())
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+            this.open = if this.open.is_some_and(|(w, _)| w == id) { None } else { Some((id, ev.position())) };
+            this.error = None;
+            cx.notify();
+        }))
+        .child(Chip::new(text).icon(icon).color(color).tooltip(tip))
+        .into_any_element()
 }
 
 impl Render for ChatToolbar {
@@ -184,6 +396,16 @@ impl Render for ChatToolbar {
         let held = chat.held_status(now_ms(), cx);
         let held_shown = held.is_some();
         let meter = held.as_ref().and_then(|h| h.meter.clone());
+        let chips = chat.autonomy_chips(now_ms(), cx);
+        if self.open.is_some_and(|(id, _)| !chips.iter().any(|c| c.watch == id)) {
+            self.open = None;
+        }
+        let card = self.open.and_then(|(id, at)| chips.iter().find(|c| c.watch == id).map(|c| (c.clone(), at)));
+        let chip_els: Vec<AnyElement> = chips.iter().map(|c| autonomy_chip(c, compact, cx)).collect();
+        let card = card.map(|(chip, at)| {
+            deferred(anchored().position_mode(AnchoredPositionMode::Window).anchor(Anchor::TopRight).position(at).snap_to_window_with_margin(px(10.)).child(self.autonomy_card(&chip, cx)))
+                .priority(8)
+        });
         let status = agent.filter(|a| held_shown || waiting || !matches!(a.state, AgentState::Idle)).map(|a| {
             if let Some(h) = held {
                 return (DotStatus::Waiting, format!("{} · {}", a.spec.name, h.status), SharedString::from(h.short), HELD_STATUS_SELECTOR.to_string());
@@ -250,6 +472,8 @@ impl Render for ChatToolbar {
                         .when(!compact, |d| d.child(div().min_w_0().max_w(px(200.)).child(Label::muted(short).small().truncate()))),
                 )
             })
+            .children(chip_els)
+            .children(card)
             .when_some(meter.filter(|_| !compact), |d, (text, tip)| {
                 d.child(
                     div()

@@ -18,6 +18,14 @@ fn eid(prefix: &'static str, id: DecisionId, n: usize) -> ElementId {
 
 fn glyph(icon: &'static str) -> gpui::Div { div().flex_none().font_family(icons::FONT).text_size(px(16.)).child(icon) }
 
+/// The card's deadline chip and "Wait for me" (docs/specs/autonomy.md §5.5), or nothing for a card without a deadline
+/// or a recommendation.
+fn deadline(this: &ChatWidget, d: &Decision, cx: &Context<ChatWidget>) -> Option<AnyElement> {
+    let chip = mlc_ui_state::deadline_chip(d.deadline_ms, d.recommended.as_ref(), now_ms())?;
+    let on_wait = this.wait_handler(mlc_protocol::decision::PromptRef::Decision(d.id), cx);
+    Some(crate::parts::deadline_row(d.id.0.0, &chip, on_wait, cx))
+}
+
 /// Cut for a one-line header, on a character boundary.
 fn short(s: &str, max: usize) -> String { crate::model::truncate_chars(crate::model::first_line(&sanitize(s)), max) }
 
@@ -397,6 +405,7 @@ impl ChatWidget {
         let t = cx.theme();
         let c = &t.colors;
         let line = logic::resolved_line(d).unwrap_or_default();
+        let line = if d.decided_by_timeout { format!("{line} (decided by timeout)") } else { line };
         let (accent, icon) = match &d.state {
             DecisionState::Approved { .. } | DecisionState::Answered { .. } => (c.success, icons::CHECK),
             DecisionState::Rejected { .. } => (c.danger, icons::CLOSE),
@@ -453,9 +462,13 @@ impl ChatWidget {
         let busy = self.cards.is_busy(id);
         let error = self.cards.error(id).map(str::to_string);
         let body = if editing { self.plan_editor(id, plan, cx) } else { steps_view(id, plan, cx) };
+        let reject_first = matches!(d.recommended, Some(mlc_protocol::decision::Recommended::Reject));
         let mut foot = div().flex().flex_col().gap(px(8.)).min_w_0();
         if let Some(e) = &error {
             foot = foot.child(error_line(e, cx));
+        }
+        if !busy && !editing {
+            foot = foot.children(deadline(self, d, cx));
         }
         if busy {
             foot = foot.child(sending(id));
@@ -501,7 +514,8 @@ impl ChatWidget {
                     .items_center()
                     .gap(px(8.))
                     .child(with_selector(
-                        Button::primary(eid("decision-approve", id, 0), "Approve")
+                        Button::new(eid("decision-approve", id, 0), "Approve")
+                            .variant(if reject_first { ButtonVariant::Outline } else { ButtonVariant::Primary })
                             .size(ButtonSize::Sm)
                             .icon(icons::CHECK)
                             .on_click(cx.listener(move |this, _, _, cx| this.approve_plan(id, cx))),
@@ -517,7 +531,8 @@ impl ChatWidget {
                     ))
                     .child(div().flex_1())
                     .child(with_selector(
-                        Button::ghost(eid("decision-reject", id, 0), "Reject")
+                        Button::new(eid("decision-reject", id, 0), "Reject")
+                            .variant(if reject_first && !rejecting { ButtonVariant::Danger } else { ButtonVariant::Ghost })
                             .size(ButtonSize::Sm)
                             .selected(rejecting)
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle_rejecting(id, cx))),
@@ -736,6 +751,9 @@ impl ChatWidget {
             foot = foot.child(error_line(e, cx));
         } else if let Some(p) = &problem {
             foot = foot.child(Label::muted(sanitize(p)).small());
+        }
+        if !busy {
+            foot = foot.children(deadline(self, d, cx));
         }
         foot = foot.child(if busy {
             sending(id)

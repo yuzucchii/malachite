@@ -66,9 +66,16 @@ impl ChatWidget {
                 let topic = super::toolbar::room_info(self, cx).0;
                 parts::empty(loading && error.is_none(), error.as_deref(), topic.as_deref(), cx)
             }
-            RowKind::Header { author, created_ms, .. } => {
+            RowKind::Header { msg_ix, author, created_ms } => {
                 if matches!(author, Author::Human) {
                     return div().h(px(10.)).into_any_element();
+                }
+                // A nudge is one compact row that names its author itself (autonomy.md §3.7).
+                {
+                    let s = self.store.read(cx);
+                    if s.messages(room).get(msg_ix).is_some_and(|m| s.is_nudge_message(m)) {
+                        return div().h(px(4.)).into_any_element();
+                    }
                 }
                 let store = self.store.read(cx);
                 let name = store.author_name(author);
@@ -148,6 +155,13 @@ impl ChatWidget {
             })
         };
         match (part, row) {
+            (Part::Text { text }, _) if s.is_nudge_message(m) => {
+                let author = match m.author {
+                    Author::Agent(_) => format!("@{}", mlc_protocol::mention::handle(&s.author_name(m.author))),
+                    _ => "Malachite".to_string(),
+                };
+                parts::nudge_row(part_id("nudge", msg_id, part_ix), &author, text, cx)
+            }
             (Part::Text { text }, _) => {
                 let human = matches!(m.author, Author::Human);
                 let doc = self.markdown(msg_id, part_ix, text);
@@ -244,7 +258,8 @@ impl ChatWidget {
                 if twin {
                     return parts::permission_twin(&request, cx);
                 }
-                parts::permission_with(
+                let on_wait = self.wait_handler(mlc_protocol::decision::PromptRef::Permission(id), cx);
+                parts::permission_card(
                     &request,
                     &note,
                     resolving,
@@ -252,6 +267,7 @@ impl ChatWidget {
                     Rc::new(move |allow, scope, _, cx| {
                         let _ = weak.update(cx, |this, cx| this.resolve_permission(id, allow, scope, cx));
                     }),
+                    on_wait,
                     cx,
                 )
             }

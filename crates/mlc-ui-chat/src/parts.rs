@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{AnyElement, App, ClickEvent, ElementId, FontWeight, Hsla, Role, SharedString, Window, div, prelude::*, px};
+use mlc_protocol::decision::Recommended;
 use mlc_protocol::usage::HoldReason;
 use mlc_protocol::*;
 use mlc_ui_kit::{
@@ -599,15 +600,88 @@ pub struct PermissionNote {
     pub holding: bool,
 }
 
+/// Debug selector of a card's deadline chip ("If you don't answer by 4:12 pm (27 min): Allow once").
+pub const DEADLINE_SELECTOR: &str = "card-deadline";
+/// Debug selector of a card's "Wait for me" link.
+pub const WAIT_FOR_ME_SELECTOR: &str = "card-wait-for-me";
+/// Debug selector of a nudge row (a message the harness sent to keep an agent going).
+pub const NUDGE_ROW_SELECTOR: &str = "chat-nudge-row";
+
+/// The chip of a card waiting for the owner (docs/specs/autonomy.md §5.5): "If you don't answer by 4:12 pm (27 min):
+/// Allow once" with a clock (warning colored in the last minute) and, while there is a deadline, a small "Wait for me"
+/// that removes it. Without a deadline: "Recommended: Allow once".
+pub fn deadline_row(key: impl std::fmt::Display, chip: &mlc_ui_state::DeadlineChip, on_wait: Option<ClickHandler>, cx: &App) -> AnyElement {
+    let c = &cx.theme().colors;
+    let tip = match &chip.instead {
+        Some(i) => format!("{}\nThe agent is told: {i}", chip.text),
+        None if chip.left_ms.is_some() => format!("{}\nThe harness takes the highlighted option when the time runs out.", chip.text),
+        None => format!("{}\nThe highlighted option is the one the harness would take.", chip.text),
+    };
+    let color = if chip.urgent { c.warning } else { c.text_muted };
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.))
+        .min_w_0()
+        .child(
+            div()
+                .min_w_0()
+                .debug_selector(|| DEADLINE_SELECTOR.into())
+                .child(Chip::new(chip.text.clone()).id(SharedString::from(format!("deadline-{key}"))).icon(icons::CLOCK).color(color).tooltip(tip)),
+        )
+        .when_some(on_wait.filter(|_| chip.left_ms.is_some()), |d, on_wait| {
+            d.child(
+                div().debug_selector(|| WAIT_FOR_ME_SELECTOR.into()).child(
+                    Button::ghost(SharedString::from(format!("wait-for-me-{key}")), "Wait for me")
+                        .size(ButtonSize::Sm)
+                        .tooltip("Remove the deadline of this one prompt: it waits until you answer")
+                        .on_click(move |ev, w, cx| on_wait(ev, w, cx)),
+                ),
+            )
+        })
+        .into_any_element()
+}
+
+/// A nudge (docs/specs/autonomy.md §3.7): one compact system row with a "nudge" badge, its author and the text on one
+/// line (the whole text in the tooltip), so check-ins don't crowd the room.
+pub fn nudge_row(id: ElementId, author: &str, text: &str, cx: &App) -> AnyElement {
+    let t = cx.theme();
+    let c = &t.colors;
+    let line = model::truncate_chars(text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ").replace("**", "").replace('*', "").as_str(), 240);
+    content_row(
+        div()
+            .id(id)
+            .debug_selector(|| NUDGE_ROW_SELECTOR.into())
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .min_w_0()
+            .py(px(3.))
+            .text_size(t.metrics.text_sm)
+            .text_color(c.text_muted)
+            .tooltip(Tooltip::text(text.to_string()))
+            .aria_label(format!("Nudge from {author}: {text}"))
+            .child(Chip::new("nudge").icon(icons::BELL))
+            .child(div().flex_none().text_color(c.text_faint).child(author.to_string()))
+            .child(div().flex_1().min_w_0().truncate().child(line)),
+    )
+    .into_any_element()
+}
+
 /// Permission card with the held state and the repeat count. `resolving` = a resolution request is in flight;
 /// `actionable` = false for stale pending requests (buttons hidden). "The agent is waiting on this", "Asked 3 times, one
 /// card", and for an owner denial "Remembered: the agent will not ask again until you write to it".
-pub fn permission_with(
+///
+/// A pending card shows its deadline chip with "Wait for me" (`on_wait`; autonomy.md §5.5), and the recommended option
+/// is the highlighted button: "Allow once" for an asked command, "Deny" for a strict one.
+pub fn permission_card(
     request: &PermissionRequest,
     note: &PermissionNote,
     resolving: bool,
     actionable: bool,
     on_resolve: ResolveHandler,
+    on_wait: Option<ClickHandler>,
     cx: &App,
 ) -> AnyElement {
     let t = cx.theme();
@@ -672,13 +746,25 @@ pub fn permission_with(
             .into_any_element()
     } else if pending {
         let (a, b, d) = (on_resolve.clone(), on_resolve.clone(), on_resolve);
-        div()
+        let deny_first = matches!(request.recommended, Some(Recommended::Deny { .. }));
+        let deadline = mlc_ui_state::deadline_chip(request.deadline_ms, request.recommended.as_ref(), now_ms());
+        let allow = if deny_first {
+            Button::new(SharedString::from(format!("perm-once-{id}")), "Allow once").variant(ButtonVariant::Outline)
+        } else {
+            Button::primary(SharedString::from(format!("perm-once-{id}")), "Allow once")
+        };
+        let deny = if deny_first {
+            Button::danger(SharedString::from(format!("perm-deny-{id}")), "Deny").icon(icons::CLOSE)
+        } else {
+            Button::ghost(SharedString::from(format!("perm-deny-{id}")), "Deny")
+        };
+        let buttons = div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap(px(8.))
             .child(
-                Button::primary(SharedString::from(format!("perm-once-{id}")), "Allow once")
+                allow
                     .size(ButtonSize::Sm)
                     .icon(icons::CHECK)
                     .on_click(move |_, w, cx| a(true, PermissionScope::Once, w, cx)),
@@ -692,10 +778,17 @@ pub fn permission_with(
             )
             .child(div().flex_1())
             .child(
-                Button::ghost(SharedString::from(format!("perm-deny-{id}")), "Deny")
+                deny
                     .size(ButtonSize::Sm)
                     .on_click(move |_, w, cx| d(false, PermissionScope::Once, w, cx)),
-            )
+            );
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .min_w_0()
+            .when_some(deadline, |d, chip| d.child(deadline_row(id, &chip, on_wait, cx)))
+            .child(buttons)
             .into_any_element()
     } else {
         let (text, color) = match &request.resolution {
@@ -717,6 +810,7 @@ pub fn permission_with(
             ),
             PermissionResolution::Pending => (String::new(), LabelColor::Muted),
         };
+        let text = if request.decided_by_timeout { format!("{text} (decided by timeout)") } else { text };
         let remembered = crate::chat::remembered_denial(&request.resolution);
         div()
             .flex()

@@ -337,6 +337,9 @@ pub(super) struct Compose {
     hold: HoldUi,
     /// What the recipient's model does with attached images, PDFs and audio.
     attach_caps: AttachCaps,
+    /// When the room's card deadlines or nudge chip change their words next, and the timer that redraws then.
+    deadline_wake: Cell<Option<Millis>>,
+    deadline_timer: RefCell<Option<Task<()>>>,
 }
 
 impl Compose {
@@ -408,6 +411,8 @@ impl Compose {
                 status_asked: Cell::new(None),
             },
             attach_caps: AttachCaps::default(),
+            deadline_wake: Cell::new(None),
+            deadline_timer: RefCell::new(None),
         }
     }
 
@@ -1575,6 +1580,35 @@ impl ChatWidget {
         *hold.timer.borrow_mut() = Some(task);
     }
 
+    /// Redraw when a card's countdown ("27 min", then "59 s", then "now") or the nudge chip's "next in" changes its words
+    /// (docs/specs/autonomy.md §5.5): one timer for the room, at the soonest change.
+    fn keep_deadlines_fresh(&self, agent: Option<&AgentInfo>, now: Millis, cx: &mut Context<Self>) {
+        let nudge = agent.and_then(|a| {
+            let s = self.store.read(cx);
+            s.nudge_of(a.id).and_then(|w| w.next_ms).and_then(|n| mlc_ui_state::redraw_in(n.saturating_sub(now)))
+        });
+        let delay = [self.next_deadline_redraw(now, cx), nudge].into_iter().flatten().min();
+        let Some(delay) = delay else {
+            if self.compose.deadline_wake.take().is_some() {
+                self.compose.deadline_timer.borrow_mut().take();
+            }
+            return;
+        };
+        let at = now + delay.max(250);
+        if self.compose.deadline_wake.get().is_some_and(|w| w <= at) {
+            return;
+        }
+        self.compose.deadline_wake.set(Some(at));
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(delay.max(250))).await;
+            let _ = this.update(cx, |this, cx| {
+                this.compose.deadline_wake.set(None);
+                cx.notify();
+            });
+        });
+        *self.compose.deadline_timer.borrow_mut() = Some(task);
+    }
+
     /// The hold bar with its handlers and, while open, the Raise cap… editor.
     fn render_hold_bar(&self, bar: &HoldBar, cx: &mut Context<Self>) -> AnyElement {
         let on_primary: parts::ClickHandler = match bar.offer {
@@ -2062,6 +2096,7 @@ impl ChatWidget {
         // The hold bar takes the busy line's place: never both (`busy` hides it).
         let now = now_ms();
         self.keep_hold_fresh(agent, now, cx);
+        self.keep_deadlines_fresh(agent, now, cx);
         let hold = self.hold_view(agent, busy, now, cx).map(|bar| self.render_hold_bar(&bar, cx));
         let attach_hint = self.attach_hint_view(cx).map(|h| self.render_attach_hint(h, cx));
         let cards = self.render_assist_cards(cx);

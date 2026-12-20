@@ -65,7 +65,7 @@ pub use decisions::logic::{
     FormDraft, GrantDraft, PermissionGroup, PlanDraft, badge_label, dedupe_permissions, grantable_tool, is_pending_twin, pending_badge, remembered_denial,
     typed_matches,
 };
-pub use toolbar::ROOM_INFO_SELECTOR;
+pub use toolbar::{AUTONOMY_CARD_SELECTOR, AUTONOMY_PAUSE_SELECTOR, GOAL_CHIP_SELECTOR, NUDGE_CHIP_SELECTOR, ROOM_INFO_SELECTOR};
 
 /// Debug selector of the "Jump to latest" pill.
 pub const JUMP_SELECTOR: &str = "chat-jump-to-latest";
@@ -712,7 +712,8 @@ impl ChatWidget {
             let weak = entity.clone();
             let resolving = self.resolving.contains(&id);
             let note = self.permission_note(&request, group.repeats, cx);
-            col = col.child(parts::permission_with(
+            let on_wait = self.wait_handler(mlc_protocol::decision::PromptRef::Permission(id), cx);
+            col = col.child(parts::permission_card(
                 &request,
                 &note,
                 resolving,
@@ -720,6 +721,7 @@ impl ChatWidget {
                 Rc::new(move |allow, scope, _, cx| {
                     let _ = weak.update(cx, |this, cx| this.resolve_permission(id, allow, scope, cx));
                 }),
+                on_wait,
                 cx,
             ));
         }

@@ -31,7 +31,7 @@ pub mod symbols;
 
 pub use chat::{ChatTab, ChatWidget};
 pub use inspector::{CapabilitiesPanel, PerformancePanel};
-pub use parts::MESSAGE_COPY_SELECTOR;
+pub use parts::{DEADLINE_SELECTOR, MESSAGE_COPY_SELECTOR, NUDGE_ROW_SELECTOR, WAIT_FOR_ME_SELECTOR};
 pub use diff::DiffWidget;
 pub use gallery::{GALLERY_KIND, GalleryWidget};
 pub use symbols::SymbolSearchWidget;
