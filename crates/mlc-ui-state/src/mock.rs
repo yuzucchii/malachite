@@ -1018,13 +1018,14 @@ impl MockInner {
 fn check_command(command: &str) -> PolicyDecision {
     let argv0 = command.split_whitespace().next().unwrap_or("");
     let argv0 = argv0.rsplit('/').next().unwrap_or(argv0);
-    const DENY: &[&str] = &["rm", "unlink", "shred", "rmdir", "sudo", "su", "kill", "killall", "pkill", "xkill", "dd", "shutdown", "reboot", "chown"];
     const ALLOW: &[&str] = &["ls", "cat", "rg", "grep", "cargo", "git", "npm", "pnpm", "node", "python", "make", "go", "sed", "head", "tail", "wc"];
     if command.contains("| sh") || command.contains("| bash") {
-        return PolicyDecision::Deny { reason: "piping into a shell interpreter is hard-locked".into() };
+        return PolicyDecision::Deny {
+            reason: "running code from a pipe is blocked here. Instead: save the script to a file in your workspace, read it, then run that file.".into(),
+        };
     }
-    if DENY.contains(&argv0) {
-        PolicyDecision::Deny { reason: format!("`{argv0}` is hard-locked; delete files with the VCS `delete_file` tool") }
+    if let Some(lock) = mlc_protocol::locks::default_lock(argv0) {
+        PolicyDecision::Deny { reason: mlc_protocol::locks::deny_line(argv0, lock.instead) }
     } else if ALLOW.contains(&argv0) {
         PolicyDecision::Allow
     } else {

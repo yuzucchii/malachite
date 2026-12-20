@@ -74,7 +74,7 @@ fn mode_line(mode: PermissionMode) -> &'static str {
             "workspace-write: you may edit files in your workspace and run common dev commands; risky commands pause for the user's approval."
         }
         PermissionMode::FullAuto => {
-            "full-auto: everything that is not hard-locked runs without asking (still sandboxed). Be careful."
+            "full-auto: everything that is not blocked runs without asking (still sandboxed). Be careful."
         }
     }
 }
@@ -98,7 +98,7 @@ const COMMON: &str = r#"## How Malachite is organized
 - On a rate limit, wait and retry one at a time.
 
 ## Safety rules
-- `rm`, `rmdir`, `unlink`, `sudo`, `kill`, `dd` and similar commands are **hard-locked**: they are always refused and cannot be approved. To delete a file use the `delete_file` tool (it goes through the VCS, so it can be undone).
+- `rm`, `rmdir`, `unlink`, `sudo`, `kill`, `dd` and similar commands are **blocked**: they are always refused and cannot be approved; the refusal says what to do instead. To delete a file use the `delete_file` tool (it goes through the VCS, so it can be undone).
 - If a command or write is denied by the user, do not retry it in another form; pick a different approach or ask.
 - Never try to escape the sandbox or read credentials (~/.ssh, ~/.aws, keychains)."#;
 

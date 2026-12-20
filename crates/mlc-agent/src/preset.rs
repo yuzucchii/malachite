@@ -171,7 +171,7 @@ fn mode_text(preset: GuardrailPreset, mode: PermissionMode) -> &'static str {
     match (preset == GuardrailPreset::Basic, mode) {
         (true, PermissionMode::ReadOnly) => "read-only: read, search and talk in channels; any write or command needs the user's approval, so propose changes unless asked.",
         (true, PermissionMode::WorkspaceWrite) => "workspace-write: edit files in your workspace and run common dev commands; risky commands wait for the user's approval.",
-        (true, PermissionMode::FullAuto) => "full-auto: everything not hard-locked runs without asking (still sandboxed). Be careful.",
+        (true, PermissionMode::FullAuto) => "full-auto: everything not blocked runs without asking (still sandboxed). Be careful.",
         (false, PermissionMode::ReadOnly) => "read-only. Read and search only; propose changes, do not make them unless asked.",
         (false, PermissionMode::WorkspaceWrite) => "workspace-write. Edit files here; risky commands wait for approval.",
         (false, PermissionMode::FullAuto) => "full-auto. Everything that is not locked runs without asking. Be careful.",

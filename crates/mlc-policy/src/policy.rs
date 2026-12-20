@@ -883,7 +883,7 @@ pub(crate) fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, comma
         }
 
         // Built-in classification, then user rules (which never relax a critical or the owner's own block).
-        let mut class = classify(cmd, &parsed.functions, &rules);
+        let mut class = classify(cmd, &parsed.functions, rules);
         if let Class::Locked(reason) = class {
             return Analysis::Deny { reason: format!("{reason}{}", via_note(cmd)) };
         }

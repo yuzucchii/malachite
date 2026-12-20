@@ -132,13 +132,13 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
                 "replace_all": {"type": "boolean", "description": "Replace every occurrence. Default false."}
             }), &["path", "old_string", "new_string"])),
         def("delete_file",
-            "Delete a file from your workspace through the VCS (undoable). This is the only way to delete files: rm and similar commands are hard-locked.",
+            "Delete a file from your workspace through the VCS (undoable). This is the only way to delete files: rm and similar commands are blocked.",
             obj(json!({ "path": {"type": "string", "description": "Path relative to your workspace root."} }), &["path"])),
         def("list_dir",
             "List a directory of your workspace (non-recursive). Directories end with '/'. Use repo_map for a project overview.",
             obj(json!({ "path": {"type": "string", "description": "Directory relative to the workspace root. Default '.'."} }), &[])),
         def("bash",
-            "Run a shell command (bash -lc) in your workspace, sandboxed and checked by policy. Risky commands may wait for human approval; hard-locked commands (rm, sudo, kill, …) are always refused. Returns stdout, stderr and the exit code; long output is cut, so filter it (`| tail -n 40`, `grep`). A background process whose output is not redirected to a file stops when the command ends: start a dev server and use it in the same command.",
+            "Run a shell command (bash -lc) in your workspace, sandboxed and checked by policy. Risky commands may wait for human approval; blocked commands (rm, sudo, kill, …) are always refused, with what to do instead. Returns stdout, stderr and the exit code; long output is cut, so filter it (`| tail -n 40`, `grep`). A background process whose output is not redirected to a file stops when the command ends: start a dev server and use it in the same command.",
             obj(json!({
                 "command": {"type": "string", "description": "The command line."},
                 "cwd": {"type": "string", "description": "Working directory relative to the workspace root. Default '.'."},

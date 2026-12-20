@@ -203,11 +203,11 @@ impl RuleSet {
         if name.is_empty() {
             return None;
         }
-        if let Some(lock) = locks::default_lock(name) {
-            if !self.is_unblocked(lock, name) {
-                let instead = self.override_text(lock, name).unwrap_or(lock.instead);
-                return Some(Blocked { program: name.to_string(), instead: instead.to_string(), critical: lock.critical, custom: false });
-            }
+        if let Some(lock) = locks::default_lock(name)
+            && !self.is_unblocked(lock, name)
+        {
+            let instead = self.override_text(lock, name).unwrap_or(lock.instead);
+            return Some(Blocked { program: name.to_string(), instead: instead.to_string(), critical: lock.critical, custom: false });
         }
         self.blocks
             .iter()
