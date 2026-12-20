@@ -74,8 +74,9 @@ use coordinator::COORDINATOR_OFFERED;
 /// The name Claude Code gives `finish_task` (MCP server `malachite`).
 pub(crate) const EXTERNAL_FINISH_TASK: &str = "mcp__malachite__finish_task";
 
-/// `read_file` as Claude Code is told about it: its own Read opens text, images and PDFs, so this one is for the rest.
-const EXTERNAL_READ_FILE: &str = "Read an attachment by its handle (attachment:att_…), or a file your own Read cannot open (audio, office documents): a helper describes, extracts or transcribes it and says so. Text comes back as numbered lines. For text, images and PDFs in your workspace, use your own Read.";
+/// `read_file` as Claude Code is told about it: its own Read opens text (and images and PDFs when its model takes
+/// them), so this one is for the rest.
+const EXTERNAL_READ_FILE: &str = "Read an attachment by its handle (attachment:att_…), or a file your own Read cannot open for you (audio, office documents; images or PDFs when your Can line names this tool for them): a helper describes, extracts or transcribes it and says so. For text files, use your own Read.";
 
 /// Max characters of a single tool result fed back to the model.
 pub const MAX_TOOL_OUTPUT: usize = 30_000;
