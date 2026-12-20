@@ -377,8 +377,10 @@ mod tests {
         assert!(matches!(classify(&p, &c, "Read", &json!({"file_path": format!("{home}/.ssh/id_rsa")})), Verdict::Deny(_)));
         assert_eq!(classify(&p, &c, "mcp__malachite__grep", &json!({})), Verdict::Allow);
         assert_eq!(classify(&p, &c, "mcp__malachite__authorize", &json!({})), Verdict::Allow);
+        // read_file is offered over MCP for what Claude Code's own Read cannot open (attachments, audio, office files).
+        assert_eq!(classify(&p, &c, "mcp__malachite__read_file", &json!({"path": "src/a.rs"})), Verdict::Allow);
         // Internal tools are not offered over MCP: no blanket allow for the prefix.
-        for t in ["mcp__malachite__bash", "mcp__malachite__write_file", "mcp__malachite__read_file", "mcp__malachite__x"] {
+        for t in ["mcp__malachite__bash", "mcp__malachite__write_file", "mcp__malachite__edit_file", "mcp__malachite__x"] {
             assert!(matches!(classify(&p, &c, t, &json!({"command": "rm -rf ~"})), Verdict::Deny(_)), "{t}");
         }
         // Workspace files that configure code run later need a human, even in FullAuto.
