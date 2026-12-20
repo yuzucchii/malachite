@@ -385,7 +385,7 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
                     return Err(RpcError::bad_request(format!("{} must be a whole number of at least 1", lifecycle::MAX_ONLINE_SETTING)));
                 }
                 // Capabilities §6: a helper or PDF setting that would not be read as meant.
-                crate::capabilities::check_setting(&key, &value).map_err(RpcError::bad_request)?;
+                crate::capabilities::check_setting(core, &key, &value).await.map_err(RpcError::bad_request)?;
                 core.store.set_setting(&key, &value)?;
                 // A base URL set through the generic request must take effect like the dedicated one does:
                 // backends hold the URL they were built with.

@@ -161,17 +161,35 @@ async fn a_chat_model_searches_through_malachite_and_is_told_the_fix_when_nobody
     env.daemon.shutdown().await;
 }
 
+/// A provider that lists one model that makes images and reads only text.
+struct Painters;
+
+#[async_trait::async_trait]
+impl ChatBackend for Painters {
+    fn provider(&self) -> ProviderId { ProviderId::Custom("painters".into()) }
+    async fn models(&self) -> LlmResult<Vec<ModelInfo>> {
+        let caps = ModelCaps { input_modalities: vec!["text".into()], output_modalities: vec!["image".into()], ..Default::default() };
+        Ok(vec![ModelInfo { provider: self.provider(), id: "pic".into(), display_name: "Pic".into(), context_window: 8_000, supports_reasoning: false, caps }])
+    }
+    async fn stream(&self, _r: ChatRequest) -> LlmResult<BoxStream<'static, LlmResult<ChatEvent>>> { Err(LlmError::Other("unused".into())) }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_helper_settings_are_checked_and_honoured() {
-    let env = start(vec![]).await;
+    let env = start(vec![Backend::Chat(Arc::new(Painters))]).await;
     for bad in [json!("sometimes"), json!(7), json!({"provider": "custom:mock"}), json!({"provider": "custom:mock", "model": " "})] {
         let e = env.set(settings::VISION_HELPER, bad.clone()).await.unwrap_err();
         assert!(e.contains("auto") && e.contains("off"), "{bad}: {e}");
     }
+    // A model its list says cannot read the input itself is no helper.
+    for (key, can) in [(settings::VISION_HELPER, "see images"), (settings::AUDIO_HELPER, "hear audio")] {
+        let e = env.set(key, json!({"provider": "custom:painters", "model": "pic"})).await.unwrap_err();
+        assert!(e.contains(&format!("Pic cannot {can} itself: choose a model that can")), "{e}");
+    }
     assert!(env.set(settings::FILE_TEXT, json!("maybe")).await.is_err());
-    // Only the mock is signed in here, and Auto never picks the mock.
+    // Only the mock and the painters are here, Auto never picks the mock, and the painters' model only paints.
     let s = env.services().await;
-    assert_eq!((s.vision_helper, s.audio_helper, s.image_maker), (None, None, None));
+    assert_eq!((s.vision_helper, s.audio_helper, s.image_maker.map(|m| m.model)), (None, None, Some("pic".into())));
     let caps = env.resolve(mock(), "mock", None).await;
     assert_eq!(resolution(&caps, Capability::ImageIn), Resolution::Unavailable { fix: Some(fixes::VISION_HELPER.into()) });
 

@@ -178,12 +178,12 @@ impl Service<'_> {
     async fn helper(&self, kind: HelperKind) -> Result<HelperModel> {
         match capabilities::helper(self.core, kind).await {
             Some(h) => Ok(h),
-            None => Err(anyhow!(self.no_helper(kind))),
+            None => Err(anyhow!(self.no_helper(kind).await)),
         }
     }
 
     /// Why there is no helper of `kind`, and what to do about it.
-    fn no_helper(&self, kind: HelperKind) -> String {
+    async fn no_helper(&self, kind: HelperKind) -> String {
         let key = match kind {
             HelperKind::Vision => settings::VISION_HELPER,
             HelperKind::Audio => settings::AUDIO_HELPER,
@@ -195,6 +195,12 @@ impl Service<'_> {
         let label = kind.label();
         match HelperChoice::from_setting(self.core.store.get_setting(key).ok().flatten().as_ref()) {
             HelperChoice::Off => format!("the {label} is turned off; turn it on in Settings → Models"),
+            HelperChoice::Model(m)
+                if capabilities::usable_provider(self.core, &m.provider)
+                    && let Some(why) = capabilities::chosen_unfit(self.core, kind).await =>
+            {
+                format!("the {label} cannot do it: {why}; choose another {label} in Settings → Models")
+            }
             HelperChoice::Model(m) => format!(
                 "the {label} ({} on {}) cannot be used now: sign in to {} or add its key, or choose another {label} in Settings → Models",
                 m.model.trim(),
@@ -460,8 +466,8 @@ impl Service<'_> {
                     let answer = self.scanned(&h, name, &path, &read, count, question).await?;
                     return Ok(self.keep(&key, answer).await);
                 }
-                None if !visible => bail!("{name} is a scan (its pages are pictures without text), and {}", self.no_helper(HelperKind::Vision)),
-                None => notes.push(format!("[The pages hold almost no text: they look scanned, and {}.]", self.no_helper(HelperKind::Vision))),
+                None if !visible => bail!("{name} is a scan (its pages are pictures without text), and {}", self.no_helper(HelperKind::Vision).await),
+                None => notes.push(format!("[The pages hold almost no text: they look scanned, and {}.]", self.no_helper(HelperKind::Vision).await)),
             }
         }
         let mut text = pdf::PdfText { page_count: count, pages: read, truncated: false }.joined();

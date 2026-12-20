@@ -11,7 +11,8 @@
 //! * [`suppressed`]: the Malachite tools an agent is not offered because its model or backend does that itself
 //!   (native wins, §8). `ListTools` and `InvokeTool` follow it.
 //! * [`media_out`], [`tools_fact`]: what the Chordinator's status and spawning read about a model.
-//! * [`check_setting`]: a value of one of the settings of §6 that would not be read as meant is refused.
+//! * [`check_setting`]: a value of one of the settings of §6 that would not be read as meant is refused, and so is a
+//!   helper its provider's list says cannot do the job ([`helper`] does not use a stored one either).
 //!
 //! Model lists come from the cache of `crate::tuning`. Nothing here waits on a slow provider for longer than
 //! [`WAIT`]: what is known by then is the answer, and the fetch goes on in the background for the next one.
@@ -73,11 +74,26 @@ impl HelperKind {
     }
 
     /// "vision helper" / "audio helper".
-    #[allow(dead_code)] // for the perception service (§5) to name who looked or listened
     pub(crate) fn label(self) -> &'static str {
         match self {
             HelperKind::Vision => "vision helper",
             HelperKind::Audio => "audio helper",
+        }
+    }
+
+    /// What the helper must do itself: "see images" / "hear audio".
+    fn can(self) -> &'static str {
+        match self {
+            HelperKind::Vision => "see images",
+            HelperKind::Audio => "hear audio",
+        }
+    }
+
+    /// What it does for the agents: "describe images" / "transcribe audio".
+    fn job(self) -> &'static str {
+        match self {
+            HelperKind::Vision => "describe images",
+            HelperKind::Audio => "transcribe audio",
         }
     }
 }
@@ -85,8 +101,8 @@ impl HelperKind {
 fn helper_choice(core: &Core, kind: HelperKind) -> HelperChoice { HelperChoice::from_setting(setting(core, kind.setting()).as_ref()) }
 
 /// The `vision` (or audio) helper the perception service asks: the model of the setting when its provider can be
-/// used now, nothing when it is off, else the automatic choice of §6. `None`: there is none.
-#[allow(dead_code)] // for the perception service (§5)
+/// used now and its list does not say it cannot do the job, nothing when it is off, else the automatic choice of §6.
+/// `None`: there is none.
 pub(crate) async fn helper(core: &Arc<Core>, kind: HelperKind) -> Option<HelperModel> {
     match helper_choice(core, kind) {
         HelperChoice::Off => None,
@@ -95,7 +111,7 @@ pub(crate) async fn helper(core: &Arc<Core>, kind: HelperKind) -> Option<HelperM
                 return None;
             }
             let list = crate::tuning::models_within(core, &m.provider, WAIT).await;
-            Some(labelled(m, list.iter().flat_map(|l| l.iter())))
+            chosen(m, list.iter().flat_map(|l| l.iter()), kind)
         }
         HelperChoice::Auto => auto_helper(Known::gather(core).await.models(), kind),
     }
@@ -119,7 +135,8 @@ impl Known {
     fn helper(&self, core: &Core, kind: HelperKind) -> Option<HelperModel> {
         match helper_choice(core, kind) {
             HelperChoice::Off => None,
-            HelperChoice::Model(m) => self.usable.contains(&m.provider).then(|| labelled(m, self.models())),
+            HelperChoice::Model(m) if self.usable.contains(&m.provider) => chosen(m, self.models(), kind),
+            HelperChoice::Model(_) => None,
             HelperChoice::Auto => auto_helper(self.models(), kind),
         }
     }
@@ -133,7 +150,8 @@ fn usable_providers(core: &Core) -> Vec<ProviderId> {
     v
 }
 
-fn usable_provider(core: &Core, p: &ProviderId) -> bool { core.backends.read().contains_key(p) && usable(core, p) }
+/// Malachite can use `p` now (a key or a sign-in, the `claude` CLI installed).
+pub(crate) fn usable_provider(core: &Core, p: &ProviderId) -> bool { core.backends.read().contains_key(p) && usable(core, p) }
 
 fn usable(core: &Core, p: &ProviderId) -> bool {
     match p {
@@ -144,15 +162,47 @@ fn usable(core: &Core, p: &ProviderId) -> bool {
     }
 }
 
-/// The chosen model, named for people when its provider's list has it.
-fn labelled<'a>(m: HelperModel, models: impl Iterator<Item = &'a ModelInfo>) -> HelperModel {
-    let mut own = models.filter(|x| x.provider == m.provider);
-    let found = own.find(|x| x.id == m.model.trim() || x.id.eq_ignore_ascii_case(m.model.trim()));
+/// The entry of its provider's list a chosen model names (the id, in any case).
+fn listed<'a>(m: &HelperModel, models: impl Iterator<Item = &'a ModelInfo>) -> Option<&'a ModelInfo> {
+    let id = m.model.trim();
+    models.filter(|x| x.provider == m.provider).find(|x| x.id == id || x.id.eq_ignore_ascii_case(id))
+}
+
+/// Why a listed model cannot be the helper of `kind` ("Gemini Image cannot hear audio itself"): its facts say it
+/// cannot read that input itself on its own route (the model, or what its provider's requests carry), or it does not
+/// answer in text. `None`: nothing says so (a list without modalities is unknown, and the owner's choice stands).
+fn unfit(m: &ModelInfo, kind: HelperKind) -> Option<String> {
+    let cap = kind.capability();
+    let name = if m.display_name.trim().is_empty() { m.id.as_str() } else { m.display_name.trim() };
+    if capability::model_facts(&m.provider, &m.caps).has(cap) == Some(false) || !capability::carries(&m.provider).takes(cap) {
+        return Some(format!("{name} cannot {} itself", kind.can()));
+    }
+    if !writes_text(m) {
+        return Some(format!("{name} does not answer in text, so it cannot {}", kind.job()));
+    }
+    None
+}
+
+/// The chosen model, named for people when its provider's list has it. `None` when the list says it cannot do the
+/// job (a choice stored before its facts changed): it is no helper, as if its provider could not be used.
+fn chosen<'a>(m: HelperModel, models: impl Iterator<Item = &'a ModelInfo>, kind: HelperKind) -> Option<HelperModel> {
+    let found = listed(&m, models);
+    if let Some(why) = found.and_then(|x| unfit(x, kind)) {
+        tracing::debug!("the chosen {} is not used: {why}", kind.label());
+        return None;
+    }
     let label = match found {
         Some(x) => label_of(x),
         None => format!("{} ({})", m.model.trim(), m.provider.display_name()),
     };
-    HelperModel { model: m.model.trim().to_string(), ..m }.with_label(label)
+    Some(HelperModel { model: m.model.trim().to_string(), ..m }.with_label(label))
+}
+
+/// Why the chosen helper of `kind` is no helper while its provider can be used: its list says it cannot do the job.
+pub(crate) async fn chosen_unfit(core: &Arc<Core>, kind: HelperKind) -> Option<String> {
+    let HelperChoice::Model(m) = helper_choice(core, kind) else { return None };
+    let list = crate::tuning::models_within(core, &m.provider, WAIT).await;
+    listed(&m, list.iter().flat_map(|l| l.iter())).and_then(|x| unfit(x, kind))
 }
 
 /// "Gemini 3.5 Flash (Google Vertex)".
@@ -466,9 +516,26 @@ pub(crate) async fn suppressed(core: &Arc<Core>, info: &AgentInfo) -> Vec<Suppre
 
 // ───────────────────────────── settings ─────────────────────────────
 
-/// Refuse a value of a setting of §6 that would not be read as meant (it would silently become the default).
-/// Every other key is `Ok`.
-pub(crate) fn check_setting(key: &str, value: &Value) -> Result<(), String> {
+/// Refuse a value of a setting of §6 that would not be read as meant (it would silently become the default), and a
+/// helper its provider's list says cannot do the job ("Gemini Image cannot hear audio itself: choose a model that
+/// can"). A model the list does not have, or a provider not known yet, is the owner's choice. Every other key is `Ok`.
+pub(crate) async fn check_setting(core: &Arc<Core>, key: &str, value: &Value) -> Result<(), String> {
+    check_shape(key, value)?;
+    let kind = match key {
+        settings::VISION_HELPER => HelperKind::Vision,
+        settings::AUDIO_HELPER => HelperKind::Audio,
+        _ => return Ok(()),
+    };
+    let Ok(HelperChoice::Model(m)) = HelperChoice::deserialize(value) else { return Ok(()) };
+    let list = crate::tuning::models_within(core, &m.provider, WAIT).await;
+    match listed(&m, list.iter().flat_map(|l| l.iter())).and_then(|x| unfit(x, kind)) {
+        Some(why) => Err(format!("{why}: choose a model that can")),
+        None => Ok(()),
+    }
+}
+
+/// The shape of a value of a setting of §6.
+fn check_shape(key: &str, value: &Value) -> Result<(), String> {
     match key {
         settings::VISION_HELPER | settings::AUDIO_HELPER => {
             let ok = match HelperChoice::deserialize(value) {
@@ -706,20 +773,20 @@ mod tests {
     #[test]
     fn helper_and_pdf_settings_are_checked() {
         for v in [json!("auto"), json!("off"), json!("none"), json!(""), Value::Null, json!({"provider": "hosted:google-vertex", "model": "gemini-3.5-flash"}), json!({"provider": "custom:mock", "model": "mock-vision"})] {
-            assert_eq!(check_setting(settings::VISION_HELPER, &v), Ok(()), "{v}");
-            assert_eq!(check_setting(settings::AUDIO_HELPER, &v), Ok(()), "{v}");
+            assert_eq!(check_shape(settings::VISION_HELPER, &v), Ok(()), "{v}");
+            assert_eq!(check_shape(settings::AUDIO_HELPER, &v), Ok(()), "{v}");
         }
         for v in [json!("sometimes"), json!(3), json!(true), json!({"provider": "hosted:google-vertex"}), json!({"provider": "hosted:google-vertex", "model": "  "}), json!({"provider": "", "model": "x"}), json!({"provider": "custom:mock", "model": "x".repeat(MAX_MODEL_ID + 1)})] {
-            let e = check_setting(settings::VISION_HELPER, &v).unwrap_err();
+            let e = check_shape(settings::VISION_HELPER, &v).unwrap_err();
             assert!(e.contains("auto") && e.contains("off"), "{v}: {e}");
         }
         for v in [json!("extract"), json!("off"), json!("OFF"), json!(true), json!(false), Value::Null] {
-            assert_eq!(check_setting(settings::FILE_TEXT, &v), Ok(()), "{v}");
+            assert_eq!(check_shape(settings::FILE_TEXT, &v), Ok(()), "{v}");
         }
         for v in [json!("maybe"), json!(1), json!({})] {
-            assert!(check_setting(settings::FILE_TEXT, &v).is_err(), "{v}");
+            assert!(check_shape(settings::FILE_TEXT, &v).is_err(), "{v}");
         }
-        assert_eq!(check_setting("some.other.key", &json!("anything")), Ok(()));
+        assert_eq!(check_shape("some.other.key", &json!("anything")), Ok(()));
     }
 
     // ── with a daemon core ──
@@ -778,8 +845,8 @@ mod tests {
     #[tokio::test]
     async fn the_helper_settings_are_honoured() {
         let f = fx(vec![
-            lister("cheap", &[("eyes", SEES_HEARS, TEXT, Some(0.5)), ("painter", TEXT, &["image"], Some(0.3))], Duration::ZERO),
-            lister("dear", &[("eyes-pro", SEES, TEXT, Some(9.0))], Duration::ZERO),
+            lister("cheap", &[("eyes", SEES_HEARS, TEXT, Some(0.5)), ("painter", TEXT, &["image"], Some(0.3)), ("drawer", SEES, &["image"], Some(0.4))], Duration::ZERO),
+            lister("dear", &[("eyes-pro", SEES, TEXT, Some(9.0)), ("unsaid", &[], &[], Some(1.0))], Duration::ZERO),
         ]);
         let auto = helper(&f.core, HelperKind::Vision).await.unwrap();
         assert_eq!((auto.provider.to_string(), auto.model.as_str()), ("custom:cheap".into(), "eyes"));
@@ -788,9 +855,28 @@ mod tests {
         f.set(settings::VISION_HELPER, json!({"provider": "custom:dear", "model": "eyes-pro"}));
         let chosen = helper(&f.core, HelperKind::Vision).await.unwrap();
         assert_eq!((chosen.model.as_str(), chosen.label.as_str()), ("eyes-pro", "Name of eyes-pro (dear)"));
-        // A model the list does not have is still the owner's choice.
+        // A model the list does not have is still the owner's choice, and so is one whose list says nothing.
         f.set(settings::VISION_HELPER, json!({"provider": "custom:dear", "model": "typed-by-hand"}));
         assert_eq!(helper(&f.core, HelperKind::Vision).await.unwrap().model, "typed-by-hand");
+        for (key, model) in [(settings::VISION_HELPER, "typed-by-hand"), (settings::AUDIO_HELPER, "unsaid")] {
+            assert_eq!(check_setting(&f.core, key, &json!({"provider": "custom:dear", "model": model})).await, Ok(()), "{model}");
+        }
+        // A model its list says cannot do the job is refused…
+        let refused = |key: &'static str, model: &'static str| {
+            let core = f.core.clone();
+            async move { check_setting(&core, key, &json!({"provider": model.split('/').next().unwrap(), "model": model.split('/').nth(1).unwrap()})).await.unwrap_err() }
+        };
+        assert_eq!(refused(settings::VISION_HELPER, "custom:cheap/painter").await, "Name of painter cannot see images itself: choose a model that can");
+        assert_eq!(refused(settings::AUDIO_HELPER, "custom:dear/EYES-PRO").await, "Name of eyes-pro cannot hear audio itself: choose a model that can");
+        assert_eq!(refused(settings::VISION_HELPER, "custom:cheap/drawer").await, "Name of drawer does not answer in text, so it cannot describe images: choose a model that can");
+        // …and one stored before its facts changed is no helper: nothing offers it to the agents.
+        f.set(settings::VISION_HELPER, json!({"provider": "custom:cheap", "model": "drawer"}));
+        assert_eq!(helper(&f.core, HelperKind::Vision).await, None);
+        assert_eq!(services(&f.core).await.vision_helper, None);
+        assert_eq!(chosen_unfit(&f.core, HelperKind::Vision).await.as_deref(), Some("Name of drawer does not answer in text, so it cannot describe images"));
+        f.set(settings::AUDIO_HELPER, json!({"provider": "custom:dear", "model": "eyes-pro"}));
+        assert_eq!(helper(&f.core, HelperKind::Audio).await, None);
+        assert_eq!(services(&f.core).await.audio_helper, None);
         // A provider Malachite cannot use is no helper at all.
         f.set(settings::VISION_HELPER, json!({"provider": "openrouter", "model": "google/gemini-3.5-flash"}));
         assert_eq!(helper(&f.core, HelperKind::Vision).await, None);
