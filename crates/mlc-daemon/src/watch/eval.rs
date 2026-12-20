@@ -147,16 +147,7 @@ fn on_event(core: &Core, ev: &Event) {
                 t.output_ms = now;
             }
         }
-        Event::MessageFinished { id, room, status, .. } => {
-            if let mlc_protocol::MessageStatus::Failed { error } = status
-                && let Some(why) = refused_for_good(error)
-            {
-                turn_refused(core, *room, why);
-            } else if matches!(status, mlc_protocol::MessageStatus::Complete) {
-                turn_answered(core, *id, *room);
-            }
-            long_message(core, *id, *room)
-        }
+        Event::MessageFinished { id, room, .. } => long_message(core, *id, *room),
         Event::Committed { changeset, .. } if changeset.files_changed > 0 => {
             let s = svc(core);
             let now = now(core);
@@ -286,45 +277,6 @@ fn message(core: &Core, m: &Message) {
 }
 
 /// A streamed message that ended: long enough to count as progress?
-/// A failed turn the provider will refuse again however often the agent is nudged (a key, account, credit or access
-/// refusal: HTTP 401, 402, 403, 404), named in a short line. Rate limits, timeouts and the rest are not: those pass.
-fn refused_for_good(error: &str) -> Option<String> {
-    let e = error.trim();
-    let refused = ["http 401", "http 402", "http 403", "http 404", "Unauthorized", "out of credits"].iter().any(|k| e.contains(k));
-    (refused && !e.contains("rate") && !e.contains("429")).then(|| clip(e, 160))
-}
-
-/// The agent's turn was refused for good: the same as the agent failing (`agent_failed`): its goal and check-ins
-/// pause instead of nudging into the same refusal, and the coordinator hears why.
-fn turn_refused(core: &Core, room: Room, why: String) {
-    let s = svc(core);
-    let now = now(core);
-    let mut effects = Vec::new();
-    {
-        let mut g = inner(core, &s);
-        let Some(agent) = g.track.iter().find(|(_, t)| t.room == room).map(|(a, _)| *a) else { return };
-        emit(core, &mut g, agent, &AgentEvent::Failed { why: Some(why) }, now, &mut effects);
-    }
-    apply(core, effects);
-}
-
-/// A turn of the agent's own answered again (the owner changed its model or key, the provider let it through): what a
-/// refusal paused picks up again.
-fn turn_answered(core: &Core, id: MessageId, room: Room) {
-    let s = svc(core);
-    let mut effects = Vec::new();
-    {
-        let mut g = inner(core, &s);
-        let Some(agent) = g.track.iter().find(|(_, t)| t.room == room).map(|(a, _)| *a) else { return };
-        let Some(m) = core.live_message(id).or_else(|| core.store.get_message(id).ok().flatten()) else { return };
-        if m.author != Author::Agent(agent) {
-            return;
-        }
-        resume_paused(&mut g, agent, FAILED_WHY, &mut effects);
-    }
-    apply(core, effects);
-}
-
 fn long_message(core: &Core, id: MessageId, room: Room) {
     let s = svc(core);
     let agent = {
@@ -842,17 +794,3 @@ pub(super) fn one_off(core: &Core, agent: &AgentInfo, text_: &str) -> Result<Str
     }
 }
 
-#[cfg(test)]
-mod refusal_tests {
-    use super::refused_for_good;
-
-    #[test]
-    fn only_refusals_that_repeat_pause_the_goal() {
-        for e in ["http 403: OpenRouter has restricted this account", "http 402: out of credits", "http 404: no endpoint", "Unauthorized: bad key"] {
-            assert!(refused_for_good(e).is_some(), "{e}");
-        }
-        for e in ["rate limited (retry after Some(1000) ms): Google (429)", "stream idle for 120 s", "http 500: upstream", "interrupted"] {
-            assert!(refused_for_good(e).is_none(), "{e}");
-        }
-    }
-}

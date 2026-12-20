@@ -1694,8 +1694,9 @@ first design. Numbers 200 and up are reserved for the providers work.
 358. **Provider refusals read as one plain line**: OpenRouter's privacy/ZDR 404, its closed-weight account
      restriction, and a gateway's free-tier or card-check refusal (Vercel). After OpenRouter refuses closed-weight
      models, `openrouter.closed_weight_refused` makes automatic helper picks skip its Anthropic/Google/OpenAI models.
-359. **A turn refused for good (401/402/403/404) pauses the goal like a failure**, and a failure-paused goal resumes
-     however the agent comes back online (a `failed` flag on the track; Error → Offline → Idle used to miss it).
+359. **A failure-paused goal resumes however the agent comes back online** (a `failed` flag on the watch track):
+     turning a failed agent back on passes Error → Offline → Idle, which the old Error → online check missed, so the
+     goal stayed paused for good. A refused turn already fails the agent (chat and external loops alike).
 360. **OpenAI-compatible gateways give real model facts**: Vercel's `modalities`/`tags`/`pricing` and Requesty's
      `supports_*`/flat prices fill names, context, vision, tools, reasoning, prices and image output; non-chat
      entries are dropped. An image writer is asked for one whole (non-streamed) answer with `modalities`, and its

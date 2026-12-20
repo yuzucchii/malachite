@@ -73,6 +73,23 @@ impl AgentBackend for Ext {
     async fn start(&self, _cfg: AgentSessionConfig) -> LlmResult<Box<dyn AgentSession>> { Ok(Box::new(ExtSession(self.0.clone()))) }
 }
 
+/// A chat-loop worker (`custom:chat`): answers "ok", or refuses every request while `fail` is set.
+struct RefusingChat(Worker);
+
+#[async_trait::async_trait]
+impl mlc_llm::ChatBackend for RefusingChat {
+    fn provider(&self) -> ProviderId { ProviderId::Custom("chat".into()) }
+    async fn models(&self) -> LlmResult<Vec<ModelInfo>> { Ok(mlc_llm::mock::mock_models(&self.provider())) }
+    async fn stream(&self, req: mlc_llm::ChatRequest) -> LlmResult<BoxStream<'static, LlmResult<mlc_llm::ChatEvent>>> {
+        self.0.sent.lock().push(format!("{:?}", req.turns.last()));
+        if let Some(e) = self.0.fail.lock().clone() {
+            return Err(mlc_llm::LlmError::Http { status: 403, body: e });
+        }
+        let evs = vec![Ok(mlc_llm::ChatEvent::TextDelta { text: "ok".into() }), Ok(mlc_llm::ChatEvent::Done { stop: mlc_llm::StopReason::EndTurn })];
+        Ok(futures::stream::iter(evs).boxed())
+    }
+}
+
 struct TestEnv {
     dir: PathBuf,
     project: PathBuf,
@@ -97,7 +114,7 @@ impl TestEnv {
         cfg.chordinator = chordinator;
         cfg.checkpoint_interval = Duration::from_millis(200);
         cfg.claude_binary = Some(self.dir.join("no-claude-here"));
-        cfg.extra_backends = vec![Backend::Agent(Arc::new(Ext(w.clone())))];
+        cfg.extra_backends = vec![Backend::Agent(Arc::new(Ext(w.clone()))), Backend::Chat(Arc::new(RefusingChat(w.clone())))];
         let d = Daemon::start(cfg).await.expect("daemon starts");
         let c = Client::connect(d.socket_path(), "watch-test").await.expect("client connects");
         c.call(Request::Subscribe { category: None }).await.unwrap();
@@ -116,11 +133,13 @@ impl Drop for TestEnv {
     fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); }
 }
 
-async fn spawn(c: &Client, category: CategoryId, name: &str) -> AgentInfo {
+async fn spawn(c: &Client, category: CategoryId, name: &str) -> AgentInfo { spawn_on(c, category, name, "ext", "ext").await }
+
+async fn spawn_on(c: &Client, category: CategoryId, name: &str, provider: &str, model: &str) -> AgentInfo {
     let spec = AgentSpec {
         name: name.into(),
-        provider: ProviderId::Custom("ext".into()),
-        model: "ext".into(),
+        provider: ProviderId::Custom(provider.into()),
+        model: model.into(),
         system_prompt: None,
         permission_mode: PermissionMode::WorkspaceWrite,
         reasoning_effort: None,
@@ -536,6 +555,44 @@ async fn a_turn_refused_for_good_pauses_the_goal_until_the_agent_runs_again() {
     let end = Instant::now() + WAIT;
     while goal_of(&c, kit.id).await.state != WatchState::Active {
         assert!(Instant::now() < end, "the goal never resumed: {:?} agent {:?}", goal_of(&c, kit.id).await.state, agents(&c).await.iter().find(|a| a.id == kit.id).map(|a| a.state.clone()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(c);
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_chat_agent_is_not_nudged_and_turning_it_back_on_resumes_the_goal() {
+    let env = TestEnv::new();
+    let w = Worker::default();
+    let (d, c) = env.start(&w, false).await;
+    let cat = env.category(&c).await;
+    let model = match c.call(Request::ListModels { provider: Some(ProviderId::Custom("chat".into())) }).await {
+        Ok(Response::Models(m)) => m.first().map(|m| m.id.clone()).unwrap_or_else(|| "mock-1".into()),
+        _ => "mock-1".into(),
+    };
+    let kit = spawn_on(&c, cat, "kitsune", "chat", &model).await;
+    *w.fail.lock() = Some("OpenRouter has restricted this account from closed-weight models".into());
+    set_goal(&c, kit.id, "ship the rig").await;
+    let end = Instant::now() + WAIT;
+    while !matches!(goal_of(&c, kit.id).await.state, WatchState::Paused { .. }) {
+        assert!(Instant::now() < end, "the goal never paused: {:?}", goal_of(&c, kit.id).await.state);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Failed, it is not nudged into the same refusal.
+    let n = w.count();
+    for _ in 0..3 {
+        clock::advance_clock(&d, MIN + 1_000);
+        watches::tick(&d).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(w.count(), n, "not nudged: {:#?}", w.sent());
+    // The refusal is gone (another key, credit) and the owner turns it back on: the goal resumes.
+    *w.fail.lock() = None;
+    c.call(Request::AgentOn { agent: kit.id.into(), deliver: None }).await.unwrap();
+    let end = Instant::now() + WAIT;
+    while goal_of(&c, kit.id).await.state != WatchState::Active {
+        assert!(Instant::now() < end, "the goal never resumed: {:?}", goal_of(&c, kit.id).await.state);
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     drop(c);
