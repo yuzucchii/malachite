@@ -350,7 +350,7 @@ async fn read_media(env: &dyn AgentEnv, ctx: &AgentCtx, shown: &str, name: &str,
         match scope.as_ref() {
             Some(s) if s.has_room() => match env.prepare_media(ctx, name, bytes.clone()).await {
                 Ok(m) if s.take(m.data.len()) => {
-                    let mut run = ok(format!("({name}: {label}, shown below.)"));
+                    let mut run = ok(format!("({name}: {label}{SHOWN_BELOW}"));
                     run.media = vec![m];
                     return Ok(run);
                 }
@@ -597,11 +597,29 @@ pub(crate) fn history_note(a: &Attachment) -> String {
 }
 
 /// What a file the model saw in an earlier turn becomes (`reopen`: "read_file attachment:att_…").
-pub(crate) fn stub(m: &MediaInput, reopen: Option<&str>) -> String {
+pub(crate) fn stub(m: &MediaInput, reopen: Option<&str>) -> String { stub_of(kind_word(&m.mime, &m.name), &m.name, reopen) }
+
+fn stub_of(kind: &str, name: &str, reopen: Option<&str>) -> String {
     match reopen {
-        Some(r) => format!("[{} {} was shown in an earlier turn and is not sent again; {r} to look at it again]", kind_word(&m.mime, &m.name), m.name),
-        None => format!("[{} {} was shown in an earlier turn and is not sent again]", kind_word(&m.mime, &m.name), m.name),
+        Some(r) => format!("[{kind} {name} was shown in an earlier turn and is not sent again; {r} to look at it again]"),
+        None => format!("[{kind} {name} was shown in an earlier turn and is not sent again]"),
     }
+}
+
+/// How a `read_file` result ends when the file itself went to the model after it.
+const SHOWN_BELOW: &str = ", shown below.)";
+
+/// A stored `read_file` result whose file was shown to the model, as a reloaded conversation replays it: the file is
+/// not there any more, so the note that ends the turn follows it, with how to look again (`reopen`: "read_file
+/// shots/shot.png"). `None`: any other result.
+pub(crate) fn replayed_result(output: &str, reopen: Option<&str>) -> Option<String> {
+    let inner = output.strip_prefix('(')?.strip_suffix(SHOWN_BELOW)?;
+    // The label ("PNG 1280x800, 32 B") has no ": ", the name may.
+    let (name, _label) = inner.rsplit_once(": ")?;
+    if name.is_empty() || inner.contains('\n') {
+        return None;
+    }
+    Some(format!("{output}\n{}", stub_of(kind_word("", name), name, reopen)))
 }
 
 /// Identity of a media item while its bytes are alive (the transcript holds them), for [`stub`]'s `reopen`.
@@ -621,6 +639,26 @@ mod tests {
             kind: mlc_protocol::AttachmentKind::Image,
             language: None,
         }
+    }
+
+    #[test]
+    fn a_replayed_result_says_the_file_is_not_there_any_more() {
+        let out = "(shot.png: PNG 1280x800, 32 B, shown below.)";
+        assert_eq!(
+            replayed_result(out, Some("read_file shots/shot.png")).as_deref(),
+            Some("(shot.png: PNG 1280x800, 32 B, shown below.)\n[image shot.png was shown in an earlier turn and is not sent again; read_file shots/shot.png to look at it again]")
+        );
+        assert_eq!(
+            replayed_result("(a: b.pdf: PDF, 2 MB, shown below.)", None).as_deref(),
+            Some("(a: b.pdf: PDF, 2 MB, shown below.)\n[PDF a: b.pdf was shown in an earlier turn and is not sent again]")
+        );
+        // Anything else is left as it is.
+        assert_eq!(replayed_result("     1\tfn main() {}\n", Some("read_file a.rs")), None);
+        assert_eq!(replayed_result("(memo.wav: WAV, 1 MB. Transcribed by Gemini.)\n<x>…</x>", None), None);
+        assert_eq!(replayed_result("(x\ny: PNG, shown below.)", None), None);
+        // The same words as the note that ends a live turn.
+        let m = MediaInput::new("image/png", "shot.png", vec![1u8, 2, 3]);
+        assert_eq!(replayed_result(out, Some("read_file shots/shot.png")).unwrap(), format!("{out}\n{}", stub(&m, Some("read_file shots/shot.png"))));
     }
 
     #[test]

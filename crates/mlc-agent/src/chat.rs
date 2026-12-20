@@ -802,6 +802,8 @@ fn own_message_turns(m: &Message, turns: &mut Vec<Turn>) {
     let mut results: Vec<Content> = vec![];
     let mut pending: Vec<String> = vec![];
     let mut in_results = false;
+    // The path of each `read_file` call, for the note on a file it showed the model (which is not sent again).
+    let mut read_paths: HashMap<String, String> = HashMap::new();
 
     fn flush_asst(turns: &mut Vec<Turn>, asst: &mut Vec<Content>) {
         if !asst.is_empty() { turns.push(Turn { role: Role::Assistant, content: std::mem::take(asst) }); }
@@ -833,6 +835,11 @@ fn own_message_turns(m: &Message, turns: &mut Vec<Turn>) {
                     serde_json::Value::String(s) => s.clone(),
                     v => v.to_string(),
                 };
+                if name == "read_file"
+                    && let Some(path) = serde_json::from_str::<serde_json::Value>(&arguments).ok().and_then(|v| v.get("path")?.as_str().map(str::to_string))
+                {
+                    read_paths.insert(call_id.clone(), path);
+                }
                 asst.push(Content::ToolCall { call_id: call_id.clone(), name: name.clone(), arguments });
                 pending.push(call_id.clone());
             }
@@ -843,7 +850,12 @@ fn own_message_turns(m: &Message, turns: &mut Vec<Turn>) {
                     flush_asst(turns, &mut asst);
                     in_results = true;
                 }
-                results.push(Content::ToolResult { call_id: call_id.clone(), output: output.clone(), is_error: *is_error });
+                // A file `read_file` showed the model went with that request only: say so, as the live turn did.
+                let output = match read_paths.get(call_id) {
+                    Some(path) if !*is_error => perceive::replayed_result(output, Some(&format!("read_file {path}"))).unwrap_or_else(|| output.clone()),
+                    _ => output.clone(),
+                };
+                results.push(Content::ToolResult { call_id: call_id.clone(), output, is_error: *is_error });
             }
             _ => {}
         }
@@ -894,6 +906,43 @@ mod tests {
         assert!(matches!(&t[3].content[0], Content::ToolCall { call_id, .. } if call_id == "b"));
         assert!(matches!(&t[4].content[0], Content::ToolResult { call_id, is_error: true, .. } if call_id == "b"));
         assert_eq!(t[5], Turn::assistant("done"));
+    }
+
+    #[test]
+    fn a_reloaded_read_file_result_says_its_file_is_not_sent_again() {
+        let me = AgentId::new();
+        let shown = "(shot.png: PNG 1280x800, 32 B, shown below.)";
+        let msgs = vec![msg(
+            Author::Agent(me),
+            vec![
+                Part::ToolCall { call_id: "a".into(), name: "read_file".into(), input: serde_json::json!({"path": "shots/shot.png"}) },
+                // An older store kept the arguments as JSON text.
+                Part::ToolCall { call_id: "b".into(), name: "read_file".into(), input: serde_json::Value::String("{\"path\":\"attachment:att_3f9a12bc45de\"}".into()) },
+                Part::ToolCall { call_id: "c".into(), name: "read_file".into(), input: serde_json::json!({"path": "notes.txt"}) },
+                Part::ToolResult { call_id: "a".into(), output: shown.into(), is_error: false },
+                Part::ToolResult { call_id: "b".into(), output: "(doc.pdf: PDF, 2.0 MB, shown below.)".into(), is_error: false },
+                Part::ToolResult { call_id: "c".into(), output: "     1\t(x: y, shown below.)".into(), is_error: false },
+                Part::Text { text: "It is a dialog.".into() },
+            ],
+        )];
+        let t = transcript_from_history(&msgs, me);
+        let outputs: Vec<&str> = t[1]
+            .content
+            .iter()
+            .filter_map(|c| match c {
+                Content::ToolResult { output, .. } => Some(output.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            outputs,
+            [
+                "(shot.png: PNG 1280x800, 32 B, shown below.)\n[image shot.png was shown in an earlier turn and is not sent again; read_file shots/shot.png to look at it again]",
+                "(doc.pdf: PDF, 2.0 MB, shown below.)\n[PDF doc.pdf was shown in an earlier turn and is not sent again; read_file attachment:att_3f9a12bc45de to look at it again]",
+                "     1\t(x: y, shown below.)",
+            ]
+        );
+        assert!(t.iter().all(|turn| !turn.content.iter().any(|c| matches!(c, Content::Media(_)))));
     }
 
     #[test]
