@@ -794,6 +794,27 @@ pub(crate) async fn terminate_group(pgid: u32, grace: Duration) {
     }
 }
 
+/// What an event is, for the log: never its text, input or session id.
+fn event_kind(ev: &AgentEvent) -> &'static str {
+    match ev {
+        AgentEvent::SessionStarted { .. } => "session started",
+        AgentEvent::TextDelta { .. } => "text",
+        AgentEvent::ReasoningDelta { .. } => "reasoning",
+        AgentEvent::ToolCall { .. } => "tool call",
+        AgentEvent::ToolResult { .. } => "tool result",
+        AgentEvent::Usage(_) => "token usage",
+        AgentEvent::TurnDone { .. } => "turn done",
+        AgentEvent::Meter(_) => "usage meter",
+    }
+}
+
+/// `line` with each known session id replaced by `<session>`, so the CLI's own messages can be logged and shown.
+fn without_session_ids<'a>(line: String, ids: impl IntoIterator<Item = Option<&'a str>>) -> String {
+    ids.into_iter().flatten().filter(|id| !id.is_empty()).fold(line, |line, id| {
+        if line.contains(id) { line.replace(id, "<session>") } else { line }
+    })
+}
+
 /// sub-zero owner of an agent's `claude` process tree.
 fn agent_owner(agent_id: &str) -> ProcOwner {
     match agent_id.parse::<AgentId>() {
@@ -806,7 +827,8 @@ impl Shared {
     async fn spawn(this: &Arc<Shared>) -> LlmResult<Proc> {
         let resume = this.session_id.lock().unwrap().clone();
         let args = claude_args(&this.cfg, resume.as_deref(), &this.extra_args);
-        tracing::info!(target: "mlc_claude_code", agent = %this.cfg.agent_id, binary = %this.binary.display(), resume = ?resume, "starting claude");
+        // Whether it resumes, never which session (docs/specs/usage.md §2).
+        tracing::info!(target: "mlc_claude_code", agent = %this.cfg.agent_id, binary = %this.binary.display(), resumed = resume.is_some(), "starting claude");
         let mut cmd = match &this.sandbox {
             Some(sb) => {
                 let mut c = Command::new(SANDBOX_EXEC);
@@ -871,11 +893,16 @@ impl Shared {
 
         let stderr_task = stderr.map(|stderr| {
             let sh = Arc::downgrade(this);
+            let resume = resume.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    tracing::debug!(target: "mlc_claude_code", "claude stderr: {line}");
                     let Some(sh) = sh.upgrade() else { continue };
+                    // A failed resume says "No conversation found with session ID: <id>": the tail is logged and
+                    // shown, so the id is taken out first.
+                    let current = sh.session_id.lock().unwrap().clone();
+                    let line = without_session_ids(line, [resume.as_deref(), current.as_deref()]);
+                    tracing::debug!(target: "mlc_claude_code", agent = %sh.cfg.agent_id, "claude stderr: {line}");
                     let mut t = sh.stderr_tail.lock().unwrap();
                     if t.len() >= STDERR_TAIL {
                         t.pop_front();
@@ -970,7 +997,8 @@ impl Shared {
                 keep_meter(&mut self.kept_meters.lock().unwrap(), meter);
                 return;
             }
-            tracing::debug!(target: "mlc_claude_code", "event outside of a turn: {ev:?}");
+            // Only its kind: the event may hold a session id or what the model wrote (docs/specs/usage.md §2).
+            tracing::debug!(target: "mlc_claude_code", agent = %self.cfg.agent_id, "event outside of a turn: {}", event_kind(&ev));
             return;
         };
         let ev = match ev {
@@ -1595,5 +1623,33 @@ done
         assert!(env.contains("MAX_THINKING_TOKENS=0\n") && env.contains("DISABLE_AUTO_COMPACT=1\n"), "{env}");
         assert!(env.contains("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=UNSET\n"), "{env}");
         assert!(!args.iter().any(|a| a.contains("dangerously")));
+    }
+
+    #[test]
+    fn a_log_line_names_an_event_by_its_kind_and_never_a_session_id() {
+        let sid = "5e55c0de-7f3a-4b1e-9c2d-00000000beef";
+        let events = [
+            AgentEvent::SessionStarted { session_id: sid.into() },
+            AgentEvent::TextDelta { text: "private words".into() },
+            AgentEvent::ReasoningDelta { text: "private words".into() },
+            AgentEvent::ToolCall { call_id: sid.into(), name: "Bash".into(), input: serde_json::json!({"command": "private words"}) },
+            AgentEvent::ToolResult { call_id: sid.into(), output: "private words".into(), is_error: false },
+            AgentEvent::TurnDone { error: Some(format!("private words {sid}")) },
+        ];
+        for ev in &events {
+            let kind = event_kind(ev);
+            assert!(!kind.is_empty() && !kind.contains(sid) && !kind.contains("private"), "{kind}");
+        }
+        assert_eq!(event_kind(&events[0]), "session started");
+
+        let line = format!("No conversation found with session ID: {sid} ({sid})");
+        assert_eq!(
+            without_session_ids(line.clone(), [Some(sid), None]),
+            "No conversation found with session ID: <session> (<session>)"
+        );
+        // Whichever id is known (the resumed one or the one the CLI reported) is taken out.
+        assert_eq!(without_session_ids(line.clone(), [Some("other"), Some(sid)]), without_session_ids(line.clone(), [Some(sid), None]));
+        // No id known, or an empty one: the line is left as it is.
+        assert_eq!(without_session_ids(line.clone(), [None, Some("")]), line);
     }
 }
