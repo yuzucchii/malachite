@@ -1289,6 +1289,12 @@ impl Render for TuningPanel {
     }
 }
 
+/// Hand the form's "May spawn agents" to the Capabilities block: making images needs a spawned image model.
+fn follow_spawn_choice(tuning: &Entity<TuningPanel>, block: &Entity<CapabilitiesBlock>, cx: &mut App) {
+    let choice = tuning.read(cx).form.spawn.option();
+    block.update(cx, |b, cx| b.set_spawn(choice, cx));
+}
+
 // ───────────────────────────── spawn agent ─────────────────────────────
 
 /// Spawn an agent: project, name, provider, model, effort and the other tuning choices, placement (new channel or
@@ -1429,6 +1435,7 @@ impl SpawnAgentDialog {
         let (target_provider, caps) = fields.target(cx);
         let capabilities = fields.capabilities_block(None, target_provider.clone(), caps.clone(), cx);
         let tuning = cx.new(|cx| TuningPanel::new(TuningForm::default(), target_provider, caps, cx));
+        follow_spawn_choice(&tuning, &capabilities, cx);
 
         let mut subs = vec![
             wire_input(&fields.model, cx, |t| t.error.clear(), Self::submit),
@@ -1457,6 +1464,7 @@ impl SpawnAgentDialog {
             this.fields.sync_options(cx);
             this.on_model_changed(cx);
         }));
+        subs.push(cx.observe(&tuning, |this, tuning, cx| follow_spawn_choice(&tuning, &this.capabilities, cx)));
 
         Self {
             category: category_sel,
@@ -1781,6 +1789,7 @@ impl AgentEditDialog {
         let (provider, caps) = fields.target(cx);
         let capabilities = fields.capabilities_block(original.as_ref().map(|_| agent), provider.clone(), caps.clone(), cx);
         let tuning = cx.new(|cx| TuningPanel::new(TuningForm::from_spec(&spec), provider, caps, cx));
+        follow_spawn_choice(&tuning, &capabilities, cx);
         let mut subs = vec![wire_input(&fields.model, cx, |t| t.error.clear(), Self::submit)];
         subs.push(cx.subscribe(&fields.model, |this, _, ev: &InputEvent, cx| {
             if *ev == InputEvent::Changed {
@@ -1795,6 +1804,7 @@ impl AgentEditDialog {
             this.fields.sync_options(cx);
             this.on_model_changed(cx);
         }));
+        subs.push(cx.observe(&tuning, |this, tuning, cx| follow_spawn_choice(&tuning, &this.capabilities, cx)));
         Self { agent, original, fields, tuning, capabilities, error: Feedback::default(), busy: false, _subs: subs }
     }
 

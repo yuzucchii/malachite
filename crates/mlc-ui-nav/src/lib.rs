@@ -47,7 +47,7 @@ pub use agents::{
     AgentScope, AgentsWidget, FireAgentRequested, FireDialog, activity_rank, agents_for_panel, fire_button, fired_note, permission_summary,
     rehire,
 };
-pub use capabilities::{AgentCaps, AgentCapsLine, CapabilitiesBlock, row_reason};
+pub use capabilities::{AgentCaps, AgentCapsLine, CapabilitiesBlock, SPAWN_CHOICE_FIX, row_reason};
 pub use dialogs::{AgentEditDialog, CategoryDialog, ChannelDialog, ConfirmDialog, PostDialog, RenameDialog, SpawnAgentDialog, default_provider};
 pub use forms::{
     AGENT_NAMES, DialogRequest, EditForm, SpawnForm, Tri, TuningForm, build_patch, effort_view, key_choices, provider_choices,

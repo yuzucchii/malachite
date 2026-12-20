@@ -206,6 +206,48 @@ fn the_edit_dialog_shows_the_block(cx: &mut TestAppContext) {
     assert!(caps.read_with(cx, |b, _| b.summary().is_some()));
 }
 
+/// Making images goes through a spawned image model: the block follows the dialog's "May spawn agents" before it is
+/// saved, both ways.
+#[gpui::test]
+fn image_making_follows_the_may_spawn_choice(cx: &mut TestAppContext) {
+    let (_root, store, src, cx) = setup(cx);
+    let dlg = spawn_dialog(cx, &store);
+    let caps = block(cx, &dlg);
+    choose(cx, &dlg, "custom:mock", "echo");
+    settled_on(cx, &caps);
+    let (state, reason) = row(cx, &caps, Capability::ImageOut).unwrap();
+    assert_eq!(state, CapState::Provided, "spawning is on and an image model is set up: {reason}");
+    dlg.update(cx, |d, cx| d.edit_tuning(|t, _| t.spawn = Tri::No, cx));
+    cx.run_until_parked();
+    assert_eq!(row(cx, &caps, Capability::ImageOut), Some((CapState::Unavailable, SPAWN_CHOICE_FIX.to_string())));
+    dlg.update(cx, |d, cx| d.edit_tuning(|t, _| t.spawn = Tri::Yes, cx));
+    cx.run_until_parked();
+    assert_eq!(row(cx, &caps, Capability::ImageOut).unwrap().0, CapState::Provided);
+
+    // An agent saved with spawning off: mlcd answers for it, and the editor's choice is the fix.
+    let cat = store.read_with(cx, |s, _| s.categories[0].id);
+    let mut spec = store.read_with(cx, |s, _| s.agents.values().find(|a| a.spec.provider == ProviderId::Custom("mock".into())).unwrap().spec.clone());
+    spec.name = "Quiet".into();
+    spec.model = "echo".into();
+    spec.tuning.spawn = Some(false);
+    let Ok(Response::Agent(quiet)) = src.handle(Request::SpawnAgent { category: cat, spec, placement: AgentPlacement::NewChannel, initial_prompt: None })
+    else {
+        panic!("Quiet spawned")
+    };
+    pump_v(cx, &store, |s| s.agents.contains_key(&quiet.id));
+    cx.update(|_, cx| open_dialog(DialogRequest::EditAgent(quiet.id), cx));
+    cx.run_until_parked();
+    let Some(ActiveDialog::EditAgent(edit)) = cx.update(|_, cx| active_dialog(cx)) else { panic!("edit dialog") };
+    let caps = edit.read_with(cx, |d, _| d.capabilities().clone());
+    settled_on(cx, &caps);
+    assert_eq!(row(cx, &caps, Capability::ImageOut), Some((CapState::Unavailable, SPAWN_CHOICE_FIX.to_string())), "not Settings: the choice above");
+    edit.update(cx, |d, cx| d.edit_tuning(|t, _| t.spawn = Tri::Auto, cx));
+    cx.run_until_parked();
+    let (state, reason) = row(cx, &caps, Capability::ImageOut).unwrap();
+    assert_eq!(state, CapState::Provided, "Automatic lets it spawn the image model: {reason}");
+    assert!(reason.starts_with("spawn_agent"), "{reason}");
+}
+
 #[gpui::test]
 fn the_footer_stays_on_a_short_window(cx: &mut TestAppContext) {
     let (_root, store, _src, cx) = setup(cx);

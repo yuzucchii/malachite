@@ -12,6 +12,7 @@
 //! Both are asked again when what Malachite provides changes ([`AppStore::capability_revision`]) and after a
 //! reconnect. An mlcd without `capabilities.v1` gets the store's estimate, captioned "estimated".
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Duration;
@@ -20,7 +21,7 @@ use gpui::{
     AnyElement, App, Context, FontWeight, HighlightStyle, Hsla, IntoElement, Role, SharedString, StyledText, Subscription, Window,
     div, prelude::*, px,
 };
-use mlc_protocol::capability::{Capability, Resolution, ResolvedCap, ResolvedCapabilities};
+use mlc_protocol::capability::{Capability, HelperModel, Resolution, ResolvedCap, ResolvedCapabilities, fixes};
 use mlc_protocol::reasoning::ModelCaps;
 use mlc_protocol::{AgentId, AgentInfo, ModelInfo, ProviderId};
 use mlc_ui_kit::{Button, ButtonSize, CapBadge, Tooltip, icons};
@@ -153,6 +154,9 @@ struct Shown {
 /// Answers kept per model while the services do not change, so going back to a model shows it at once.
 const CACHE_MAX: usize = 32;
 
+/// What makes images through a spawned image model when the dialog's "May spawn agents" says No.
+pub const SPAWN_CHOICE_FIX: &str = "Set May spawn agents under Tuning to Automatic or Yes";
+
 /// The Capabilities block of the spawn and edit dialogs. The dialogs hand it the chosen model
 /// ([`Self::set_target`]); it keeps the answer.
 pub struct CapabilitiesBlock {
@@ -173,6 +177,13 @@ pub struct CapabilitiesBlock {
     /// mlcd is away: what is shown stays, and the question is asked again once it is back.
     offline: bool,
     open: bool,
+    /// The dialog's "May spawn agents" (`None`: Automatic). mlcd answers for the saved agent; this is the choice
+    /// that will be saved.
+    spawn: Option<bool>,
+    /// The edited agent is saved with spawning off, at the top level (its children's depth limits do not apply).
+    saved_no_spawn: bool,
+    /// The image model a spawned agent would use, while spawning is on in Settings.
+    spawn_maker: Option<HelperModel>,
     _watch: Subscription,
 }
 
@@ -197,8 +208,45 @@ impl CapabilitiesBlock {
             cache_for: (u64::MAX, false),
             offline: false,
             open: false,
+            spawn: None,
+            saved_no_spawn: false,
+            spawn_maker: None,
             _watch: watch,
         }
+    }
+
+    /// The dialog's "May spawn agents" choice (`None`: Automatic). Making images goes through a spawned image model,
+    /// so the answer follows it before it is saved.
+    pub fn set_spawn(&mut self, choice: Option<bool>, cx: &mut Context<Self>) {
+        if self.spawn != choice {
+            self.spawn = choice;
+            cx.notify();
+        }
+    }
+
+    /// `caps` as the dialog's spawn choice would make them: mlcd resolved image making for the saved agent (or a
+    /// new one with Automatic). Nothing else depends on the choice.
+    fn with_spawn_choice<'a>(&self, caps: &'a AgentCapabilities) -> Cow<'a, AgentCapabilities> {
+        let Some(item) = caps.get(Capability::ImageOut) else { return Cow::Borrowed(caps) };
+        let no = self.spawn == Some(false);
+        let resolution = match &item.resolution {
+            // "No" stops it, or is what stops it while Settings allows spawning: the choice above is the fix.
+            Resolution::Malachite { tool, .. } if tool == "spawn_agent" && no => Resolution::Unavailable { fix: Some(SPAWN_CHOICE_FIX.into()) },
+            Resolution::Unavailable { fix: Some(fix) } if fix == fixes::ALLOW_SPAWNING && no && self.spawn_maker.is_some() => {
+                Resolution::Unavailable { fix: Some(SPAWN_CHOICE_FIX.into()) }
+            }
+            // Saved with spawning off, now Automatic or Yes: as a top-level agent with spawning on would.
+            Resolution::Unavailable { fix: Some(fix) } if fix == fixes::ALLOW_SPAWNING && !no && self.saved_no_spawn => match &self.spawn_maker {
+                Some(m) => Resolution::Malachite { tool: "spawn_agent".into(), via: Some(m.name().to_string()) },
+                None => return Cow::Borrowed(caps),
+            },
+            _ => return Cow::Borrowed(caps),
+        };
+        let mut caps = caps.clone();
+        if let Some(item) = caps.caps.items.iter_mut().find(|i| i.cap == Capability::ImageOut) {
+            item.resolution = resolution;
+        }
+        Cow::Owned(caps)
     }
 
     /// The chosen provider and model, and what the store lists about it. Cheap when nothing changed (the dialogs
@@ -220,8 +268,9 @@ impl CapabilitiesBlock {
         cx.notify();
     }
 
-    /// The answer for the chosen model: mlcd's, the store's estimate on its way to it, or `None` before either.
-    pub fn answer(&self) -> Option<&AgentCapabilities> { self.current().map(|s| &s.caps) }
+    /// The answer for the chosen model: mlcd's, the store's estimate on its way to it, or `None` before either; with
+    /// the dialog's spawn choice applied ([`Self::set_spawn`]).
+    pub fn answer(&self) -> Option<Cow<'_, AgentCapabilities>> { self.current().map(|s| self.with_spawn_choice(&s.caps)) }
 
     /// mlcd answered for the chosen model (or cannot, and the estimate is final).
     pub fn is_settled(&self) -> bool { self.current().is_some_and(|s| s.settled) }
@@ -240,7 +289,7 @@ impl CapabilitiesBlock {
     }
 
     /// The summary line as shown; `None` without an answer.
-    pub fn summary(&self) -> Option<String> { self.answer().map(|a| summary(a)) }
+    pub fn summary(&self) -> Option<String> { self.answer().map(|a| summary(&a)) }
 
     /// One capability as the open block shows it: its state and its one line of reason.
     pub fn row(&self, cap: Capability) -> Option<(CapState, String)> {
@@ -253,6 +302,7 @@ impl CapabilitiesBlock {
     /// Show what is known now and ask mlcd when what the answer depends on changed. Cheap when nothing did (the
     /// store notifies often).
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.follow_spawning(cx);
         let Some(target) = self.target.as_ref() else {
             if self.shown.take().is_some() || self.loading {
                 self.loading = false;
@@ -335,6 +385,18 @@ impl CapabilitiesBlock {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Keep what the spawn choice depends on: the edited agent's saved switch, and Settings' spawning and image model.
+    fn follow_spawning(&mut self, cx: &mut Context<Self>) {
+        let s = AppStore::global(cx).read(cx);
+        let saved_no_spawn = self.agent.and_then(|id| s.agents.get(&id)).is_some_and(|a| a.spec.tuning.spawn == Some(false) && a.meta.depth == 0);
+        let spawn_maker = s.harness_services().filter(|h| h.spawn).and_then(|h| h.image_maker.clone());
+        if (saved_no_spawn, &spawn_maker) != (self.saved_no_spawn, &self.spawn_maker) {
+            self.saved_no_spawn = saved_no_spawn;
+            self.spawn_maker = spawn_maker;
+            cx.notify();
+        }
     }
 
     fn answered(&mut self, ask: u64, target: Target, answer: Option<AgentCapabilities>, cx: &mut Context<Self>) {
@@ -475,7 +537,7 @@ impl Render for CapabilitiesBlock {
         let t = cx.theme();
         let c = &t.colors;
         let daemon_cannot = AppStore::global(cx).read(cx).capabilities_estimated();
-        let current = self.current().cloned();
+        let current = self.current().map(|s| Shown { target: s.target.clone(), caps: self.with_spawn_choice(&s.caps).into_owned(), settled: s.settled });
         let has_items = current.as_ref().is_some_and(|s| !s.caps.items.is_empty());
         let open = self.open && has_items;
         let estimated = current
