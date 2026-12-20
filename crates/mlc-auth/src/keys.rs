@@ -558,6 +558,14 @@ impl AuthManager {
 
     /// The slots of `provider` (stored and from the environment), the active one marked.
     pub fn key_slots(&self, provider: &ProviderId) -> ProviderKeys {
+        if crate::google_adc::is_google_cloud(provider) {
+            // A Google sign-in, never a key (docs/specs/gemini.md §2).
+            let signed_in = match self.google_adc().status() {
+                mlc_protocol::AuthState::SignedIn { account, expires_ms } => Some(mlc_protocol::keys::SignIn { account, expires_ms }),
+                _ => None,
+            };
+            return ProviderKeys { signin_available: true, signed_in, ..ProviderKeys::default() };
+        }
         let index = self.inner.keys.read_index(provider);
         let ids = self.stored_ids(provider, &index).unwrap_or_default();
         let mut slots = Vec::new();
@@ -750,6 +758,9 @@ impl AuthManager {
 
     /// The credential to use for a request, honouring a pinned slot (`None`: the active one).
     pub async fn credential_slot(&self, provider: &ProviderId, slot: Option<&str>) -> Result<Credential, AuthError> {
+        if crate::google_adc::is_google_cloud(provider) {
+            return self.google_adc().credential().await.map(Self::google_credential);
+        }
         match self.resolve(provider, slot)? {
             Some(Resolved::OAuth) => self.oauth_credential(provider).await,
             Some(Resolved::Key(p)) => {

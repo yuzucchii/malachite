@@ -78,6 +78,8 @@ pub(crate) struct Inner {
     pub(crate) errors: Mutex<HashMap<ProviderId, String>>,
     /// Named key slots, the active slot and the shell-file detection (see [`crate::keys`]).
     pub(crate) keys: crate::keys::KeyBook,
+    /// The Google ADC sign-in of `hosted:google-cloud` (see [`crate::google_adc`]).
+    pub(crate) google: crate::google_adc::Shared,
 }
 
 /// Cheap to clone; share one per process.
@@ -108,6 +110,7 @@ impl AuthManager {
                 logins: Mutex::new(HashMap::new()),
                 errors: Mutex::new(HashMap::new()),
                 keys,
+                google: crate::google_adc::Shared::new(),
             }),
         }
     }
@@ -167,6 +170,9 @@ impl AuthManager {
     /// Signed in means a stored key or an OAuth sign-in. A key in the environment or in a shell file is not a
     /// sign-in, switched on or not: the provider stays signed out, with no account text.
     pub fn status_of(&self, provider: &ProviderId) -> AuthStatus {
+        if crate::google_adc::is_google_cloud(provider) {
+            return AuthStatus { provider: provider.clone(), state: self.google_adc().status() };
+        }
         let state = (|| {
             if let Some(msg) = self.inner.errors.lock().unwrap().get(provider) {
                 return AuthState::Error { message: msg.clone() };
@@ -264,6 +270,9 @@ impl AuthManager {
 
     /// Providers with a subscription sign-in take no API keys.
     pub(crate) fn reject_oauth(&self, provider: &ProviderId) -> Result<(), AuthError> {
+        if crate::google_adc::is_google_cloud(provider) {
+            return Err(AuthError::Config(crate::google_adc::SET_KEY_REFUSED.into()));
+        }
         match self.config(provider) {
             Some(cfg) if cfg.oauth.is_some() => Err(AuthError::Config(format!("{provider} uses subscription sign-in; API keys are not accepted"))),
             _ => Ok(()),
@@ -275,6 +284,11 @@ impl AuthManager {
 
     fn flight(&self, provider: &ProviderId) -> Arc<tokio::sync::Mutex<()>> {
         self.inner.flights.lock().unwrap().entry(provider.clone()).or_default().clone()
+    }
+
+    /// `hosted:google-cloud` as a plain [`Credential`]: the access token, the project as the account id.
+    pub(crate) fn google_credential(g: crate::google_adc::GoogleCredential) -> Credential {
+        Credential { token: g.token, account_id: Some(g.project), kind: CredentialKind::OAuth }
     }
 
     fn to_credential(t: &TokenSet) -> Credential {
@@ -302,6 +316,9 @@ impl AuthManager {
     /// caller already replaced that token, the current one is returned without a
     /// new refresh.
     pub async fn force_refresh(&self, provider: &ProviderId, rejected_token: &str) -> Result<Credential, AuthError> {
+        if crate::google_adc::is_google_cloud(provider) {
+            return self.google_adc().force_refresh(rejected_token).await.map(Self::google_credential);
+        }
         // Keys (stored in any slot, from the environment or the shell files) cannot be refreshed.
         if self.config(provider).is_none_or(|c| c.oauth.is_none()) {
             return Err(AuthError::Unauthorized(format!("{provider} rejected the API key")));

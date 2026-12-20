@@ -7,9 +7,11 @@
 //!   (macOS, opt-in with `MLC_TOKEN_STORE=keychain`) and [`MemoryTokenStore`].
 //! * [`manager`]: [`AuthManager`]: status / login / logout / set_api_key /
 //!   access_token with automatic single-flight refresh 120s before expiry.
+//! * [`google_adc`]: Google sign-in from Application Default Credentials (`hosted:google-cloud`).
 //! * [`consts`]: provider endpoints and client ids in one table.
 
 pub mod consts;
+pub mod google_adc;
 pub mod keys;
 pub mod manager;
 pub mod oauth;
@@ -17,6 +19,7 @@ pub mod pkce;
 pub mod shellenv;
 pub mod store;
 
+pub use google_adc::{AccessToken, AdcFile, AdcOrigin, AdcSource, GoogleAdc, GoogleCredential};
 pub use manager::{AuthManager, Credential, CredentialKind, PendingLogin, ProviderAuthConfig};
 pub use oauth::{
     AccountClaim, CallbackParams, CancelHandle, LoginFlow, OAuthConfig, TokenEncoding, begin_login, begin_login_with, exchange_code,
