@@ -207,6 +207,11 @@ async fn a_gateway_listing_gives_names_context_vision_prices_and_image_output() 
         {"api":"embeddings","id":"rq/embed"}
     ]}"#;
     let (url, seen) = serve(Arc::new(move |r: &Req, _| match r.path.as_str() {
+        // Asked for one whole answer (an image writer): JSON with the image in `message.images`, as Requesty answers.
+        "/v1/chat/completions" if r.body.contains("\"stream\":false") => (200, "application/json", format!(
+            r#"{{"choices":[{{"index":0,"message":{{"role":"assistant","content":"Here.","images":[{{"type":"image_url","image_url":{{"url":"data:image/png;base64,{}"}}}}]}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":5,"completion_tokens":7}}}}"#,
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"\x89PNG\r\n\x1a\nfake")
+        )),
         "/v1/chat/completions" => (200, "text/event-stream", "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_string()),
         "/v1/models" => (200, "application/json", listing.to_string()),
         _ => (404, "text/plain", String::new()),
@@ -234,7 +239,11 @@ async fn a_gateway_listing_gives_names_context_vision_prices_and_image_output() 
 
     // An image writer is asked for images; a text model is not.
     for (model, wants) in [("google/gemini-nano-banana-3", true), ("anthropic/claude-opus-5", false)] {
-        let _: Vec<_> = chat.stream(req(model)).await.unwrap().collect().await;
+        let evs: Vec<ChatEvent> = chat.stream(req(model)).await.unwrap().map(Result::unwrap).collect().await;
+        if wants {
+            assert!(evs.iter().any(|e| matches!(e, ChatEvent::Media { mime, data, .. } if mime == "image/png" && data.starts_with(b"\x89PNG"))), "{evs:?}");
+            assert!(evs.contains(&ChatEvent::TextDelta { text: "Here.".into() }), "{evs:?}");
+        }
         let seen = seen.lock().unwrap();
         let body: serde_json::Value = serde_json::from_str(&seen.iter().rev().find(|r| r.path == "/v1/chat/completions").unwrap().body).unwrap();
         assert_eq!(body.get("modalities").is_some(), wants, "{model}: {body}");

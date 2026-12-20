@@ -749,7 +749,15 @@ impl ChatBackend for OpenAiCompatChat {
     }
 
     async fn stream(&self, req: ChatRequest) -> LlmResult<BoxStream<'static, LlmResult<ChatEvent>>> {
-        let body = self.request_body(&req);
+        let mut body = self.request_body(&req);
+        // An image writer is asked for one whole answer: some gateways (Requesty) return images only outside a stream.
+        let whole = body.get("modalities").is_some();
+        if whole {
+            body["stream"] = json!(false);
+            if let Some(o) = body.as_object_mut() {
+                o.remove("stream_options");
+            }
+        }
         let mut cred = self.auth.credential(&self.provider).await.map_err(errors::from_auth)?;
         let mut resp = self.send(&cred, &body).await?;
         if resp.status().as_u16() == 401 && cred.kind == mlc_auth::CredentialKind::OAuth {
@@ -765,6 +773,15 @@ impl ChatBackend for OpenAiCompatChat {
                 return Err(LlmError::Http { status: status.as_u16(), body: plain });
             }
             return Err(errors::from_http(status.as_u16(), retry.as_deref(), &text));
+        }
+        let sse = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|t| t.contains("event-stream"));
+        if whole && !sse {
+            // One JSON answer: read it as a stream of one event (the mapper takes a whole `message` and its images).
+            let text = resp.text().await.map_err(|e| LlmError::Transport(e.to_string()))?;
+            let one: Value = serde_json::from_str(&text).map_err(|e| LlmError::Protocol(format!("the answer is not JSON: {e}")))?;
+            let framed = format!("data: {}\n\ndata: [DONE]\n\n", one);
+            let bytes = futures::stream::once(async move { Ok::<_, std::convert::Infallible>(bytes::Bytes::from(framed)) });
+            return Ok(event_stream(bytes, ChatCompletionsMapper::new(), self.idle_timeout));
         }
         Ok(event_stream(resp.bytes_stream(), ChatCompletionsMapper::new(), self.idle_timeout))
     }
