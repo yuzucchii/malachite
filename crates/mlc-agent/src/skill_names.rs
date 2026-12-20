@@ -7,4 +7,4 @@ pub const SKILL_TOOLS: &[&str] = &["skill_install", "skill_list", "skill_load", 
 /// Offered when `AgentEnv::decisions_enabled()`.
 pub const DECISION_TOOLS: &[&str] = &["submit_plan", "ask_user"];
 /// Offered when `AgentEnv::media_enabled()`.
-pub const MEDIA_TOOLS: &[&str] = &["send_media", "convert_media"];
+pub const MEDIA_TOOLS: &[&str] = &["send_media", "convert_media", "remove_background"];

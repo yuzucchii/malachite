@@ -1,11 +1,13 @@
 //! `spawn_agent`, `list_children`, `fire_child` (docs/specs/providers.md §8): arguments become a `SpawnChild`,
-//! bad arguments never reach the daemon, and results and refusals read well to a model.
+//! bad arguments never reach the daemon, and results and refusals read well to a model. `ask_child` sends a child its
+//! next request with files, and its report names every saved file with its size and transparency.
 
 use anyhow::Result;
 use mlc_agent::*;
 use mlc_protocol::*;
 use parking_lot::Mutex;
 use serde_json::{json, Value};
+use mlc_llm::estimate_tokens;
 use std::path::PathBuf;
 
 #[derive(Default)]
@@ -15,6 +17,11 @@ struct ParentEnv {
     /// When set, every spawn / fire is refused with this text.
     refuse: Mutex<Option<String>>,
     children: Mutex<Vec<ChildInfo>>,
+    asked: Mutex<Vec<AskChild>>,
+    /// What `ask_child` answers (default: a finished one-file report).
+    report: Mutex<Option<ChildReport>>,
+    /// The model of the next spawned child.
+    spawn_model: Mutex<Option<(String, Option<String>)>>,
 }
 
 fn child(name: &str, model: &str, status: &str, summary: Option<&str>) -> ChildInfo {
@@ -42,11 +49,17 @@ impl AgentEnv for ParentEnv {
     fn spawn_enabled(&self) -> bool { true }
     async fn spawn_child(&self, _: &AgentCtx, req: SpawnChild) -> Result<ChildInfo> {
         if let Some(r) = self.refuse.lock().clone() { anyhow::bail!(r); }
-        let c = child(req.name.as_deref().unwrap_or("worker-1"), "glm-5.2", "working", None);
+        let (model, summary) = self.spawn_model.lock().clone().unwrap_or(("glm-5.2".into(), None));
+        let c = child(req.name.as_deref().unwrap_or("worker-1"), &model, "working", summary.as_deref());
         self.spawned.lock().push(req);
         Ok(c)
     }
     async fn children(&self, _: &AgentCtx) -> Result<Vec<ChildInfo>> { Ok(self.children.lock().clone()) }
+    async fn ask_child(&self, _: &AgentCtx, req: AskChild) -> Result<ChildReport> {
+        if let Some(r) = self.refuse.lock().clone() { anyhow::bail!(r); }
+        self.asked.lock().push(req);
+        Ok(self.report.lock().clone().unwrap_or_else(|| report(true, vec![png("generated/painter/001.png", Some(false))], vec![], "")))
+    }
     async fn fire_child(&self, _: &AgentCtx, who: &str, reason: &str) -> Result<ChildInfo> {
         if let Some(r) = self.refuse.lock().clone() { anyhow::bail!(r); }
         self.fired.lock().push((who.into(), reason.into()));
@@ -209,4 +222,195 @@ async fn fire_child_needs_a_reason_and_echoes_child_and_reason() {
     *env.refuse.lock() = Some("@tests was not spawned by you".into());
     let (is_err, text) = call(&env, "fire_child", json!({"agent": "@tests", "reason": "x"})).await;
     assert!(is_err && text.starts_with("@tests was not spawned by you\n"), "{text}");
+}
+
+// ───────────────────────────────── ask_child ──────────────────────────────────
+
+fn png(path: &str, alpha: Option<bool>) -> SavedFile {
+    SavedFile { path: path.into(), mime: "image/png".into(), size: 1_153_434, width: 864, height: 1184, alpha, raw_path: None }
+}
+
+fn report(complete: bool, files: Vec<SavedFile>, failed: Vec<&str>, words: &str) -> ChildReport {
+    let mut c = child("painter", "gemini-3.1-flash-image", "idle", None);
+    c.provider = "google-vertex".into();
+    ChildReport { child: c, request: 3, complete, files, failed: failed.into_iter().map(str::to_string).collect(), words: words.into(), attachments: vec![] }
+}
+
+#[tokio::test]
+async fn ask_child_passes_normalized_arguments() {
+    let env = ParentEnv::default();
+    let (is_err, text) = call(&env, "ask_child", json!({
+        "agent": "Painter",
+        "text": "  Same eye, but half closed.  ",
+        "files": ["./refs/master.png", "/w/out/eye.png", "refs/master.png"],
+        "save_as": "/w/out/split/eye_half.png",
+        "variants": "3",
+        "wait": "true",
+        "timeout_s": 99_999,
+        "remove_background": true,
+    })).await;
+    assert!(!is_err, "{text}");
+    let asked = env.asked.lock()[0].clone();
+    assert_eq!(asked.agent, "@painter");
+    assert_eq!(asked.text, "Same eye, but half closed.");
+    assert_eq!(asked.files, vec!["refs/master.png".to_string(), "out/eye.png".to_string()], "relative, duplicates dropped");
+    assert_eq!(asked.save_as.as_deref(), Some("out/split/eye_half.png"));
+    assert_eq!((asked.variants, asked.wait, asked.timeout_s, asked.remove_background), (Some(3), Some(true), Some(1800), Some(true)));
+
+    // Only the two required ones: everything else is the daemon's default.
+    call(&env, "ask_child", json!({"agent": "@painter", "text": "a fox", "files": [], "save_as": ""})).await;
+    let min = env.asked.lock()[1].clone();
+    assert_eq!(min, AskChild { agent: "@painter".into(), text: "a fox".into(), ..Default::default() });
+    // A single file as a plain string is taken too.
+    call(&env, "ask_child", json!({"agent": "@painter", "text": "a fox", "files": "refs/a.png"})).await;
+    assert_eq!(env.asked.lock()[2].files, vec!["refs/a.png".to_string()]);
+}
+
+#[tokio::test]
+async fn ask_child_bad_arguments_never_reach_the_daemon() {
+    let env = ParentEnv::default();
+    let nine: Vec<String> = (0..9).map(|i| format!("refs/{i}.png")).collect();
+    let cases = [
+        (json!({"text": "x"}), "agent"),
+        (json!({"agent": "@", "text": "x"}), "agent"),
+        (json!({"agent": "two words", "text": "x"}), "agent"),
+        (json!({"agent": "@painter"}), "text"),
+        (json!({"agent": "@painter", "text": "   "}), "text"),
+        (json!({"agent": "@painter", "text": "x".repeat(20_001)}), "text"),
+        (json!({"agent": "@painter", "text": "x", "files": nine}), "at most 8"),
+        (json!({"agent": "@painter", "text": "x", "files": 3}), "files"),
+        (json!({"agent": "@painter", "text": "x", "files": [3]}), "files"),
+        (json!({"agent": "@painter", "text": "x", "files": ["/etc/passwd"]}), "outside your workspace"),
+        (json!({"agent": "@painter", "text": "x", "files": ["../other/a.png"]}), "outside your workspace"),
+        (json!({"agent": "@painter", "text": "x", "files": ["attachment:att_3f9a12bc45de"]}), "attachment"),
+        (json!({"agent": "@painter", "text": "x", "save_as": "art/"}), "folder"),
+        (json!({"agent": "@painter", "text": "x", "save_as": "../a.png"}), "outside"),
+        (json!({"agent": "@painter", "text": "x", "variants": 0}), "variants"),
+        (json!({"agent": "@painter", "text": "x", "variants": 5}), "variants"),
+        (json!({"agent": "@painter", "text": "x", "variants": 1.5}), "variants"),
+        (json!({"agent": "@painter", "text": "x", "variants": "many"}), "variants"),
+        (json!({"agent": "@painter", "text": "x", "wait": "maybe"}), "wait"),
+    ];
+    for (input, needle) in cases {
+        let (is_err, text) = call(&env, "ask_child", input.clone()).await;
+        assert!(is_err && text.contains(needle), "{input}: {text}");
+    }
+    assert!(env.asked.lock().is_empty());
+}
+
+#[tokio::test]
+async fn a_finished_report_lists_each_file_with_size_and_transparency_and_says_how_to_pick() {
+    let env = ParentEnv::default();
+    let mut cut = png("out/eye-v1.png", Some(true));
+    cut.raw_path = Some("out/eye-v1-raw.png".into());
+    let jpg = SavedFile { path: "out/eye-v2.jpg".into(), mime: "image/jpeg".into(), size: 900, width: 1024, height: 1024, alpha: None, raw_path: None };
+    *env.report.lock() = Some(report(true, vec![cut, png("out/eye-v3.png", Some(false)), jpg], vec![], "Here are three."));
+    let (is_err, text) = call(&env, "ask_child", json!({"agent": "@painter", "text": "eyes", "variants": 3})).await;
+    assert!(!is_err, "{text}");
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines[0].contains("@painter") && lines[0].contains("request 3") && lines[0].contains("3 files"), "{text}");
+    assert_eq!(lines[1], "- out/eye-v1.png (PNG 864x1184, transparent, 1.1 MB; uncut: out/eye-v1-raw.png)");
+    assert_eq!(lines[2], "- out/eye-v3.png (PNG 864x1184, no transparency, 1.1 MB)");
+    assert_eq!(lines[3], "- out/eye-v2.jpg (JPEG 1024x1024, 900 B)");
+    assert!(text.contains("@painter said: Here are three."), "{text}");
+    // invoke_tool has no model turn to show images in: the parent is told to read_file them.
+    assert!(text.contains("read_file") && text.contains("Pick one by copying it to its final name"), "{text}");
+    assert!(!text.contains("End your turn"), "{text}");
+}
+
+#[tokio::test]
+async fn an_unfinished_report_tells_the_parent_to_end_its_turn() {
+    let env = ParentEnv::default();
+    // Nothing yet (no wait, or the wait ran out).
+    *env.report.lock() = Some(report(false, vec![], vec![], ""));
+    let (is_err, text) = call(&env, "ask_child", json!({"agent": "@painter", "text": "eyes", "wait": false})).await;
+    assert!(!is_err && text.contains("Request 3 went to @painter") && text.contains("End your turn now"), "{text}");
+    // One of three in, two still coming.
+    *env.report.lock() = Some(report(false, vec![png("out/a-v1.png", Some(false))], vec![], ""));
+    let (_, text) = call(&env, "ask_child", json!({"agent": "@painter", "text": "eyes", "variants": 3})).await;
+    assert!(text.contains("out/a-v1.png") && text.contains("Not finished") && text.contains("End your turn now"), "{text}");
+    // The only variant failed: nothing is coming, so no "end your turn".
+    *env.report.lock() = Some(report(false, vec![], vec!["variant 1: the model refused (safety)"], ""));
+    let (_, text) = call(&env, "ask_child", json!({"agent": "@painter", "text": "eyes"})).await;
+    assert!(text.contains("Failed: variant 1: the model refused (safety)") && !text.contains("End your turn"), "{text}");
+    // Words but no image.
+    *env.report.lock() = Some(report(true, vec![], vec![], "I can describe it instead."));
+    let (_, text) = call(&env, "ask_child", json!({"agent": "@painter", "text": "eyes"})).await;
+    assert!(text.contains("without a file") && text.contains("you want an image"), "{text}");
+}
+
+#[tokio::test]
+async fn ask_child_refusals_say_what_to_do() {
+    let env = ParentEnv::default();
+    for (refusal, advice) in [
+        ("@painter was let go (fired): it will not be started again", "spawn a new one"),
+        ("@stranger is not your child", "list_children"),
+        ("refs/a.png is not a file of your working copy", "files"),
+    ] {
+        *env.refuse.lock() = Some(refusal.into());
+        let (is_err, text) = call(&env, "ask_child", json!({"agent": "@painter", "text": "x"})).await;
+        let (first, rest) = text.split_once('\n').expect("a second line");
+        assert!(is_err && first == refusal && rest.contains(advice), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn spawn_carries_the_request_options_and_an_image_child_is_handed_more_work_with_ask_child() {
+    let env = ParentEnv::default();
+    *env.spawn_model.lock() = Some(("gemini-3.1-flash-image".into(), None));
+    let (is_err, text) = call(&env, "spawn_agent", json!({
+        "task": "Draw the master sheet.",
+        "name": "painter",
+        "model": "google-vertex:gemini-3.1-flash-image",
+        "files": ["refs/front.png"],
+        "save_as": "art/master.png",
+        "variants": 2,
+        "wait": false,
+        "remove_background": "yes",
+    })).await;
+    assert!(!is_err, "{text}");
+    let req = env.spawned.lock()[0].clone();
+    assert_eq!(req.files, vec!["refs/front.png".to_string()]);
+    assert_eq!((req.save_as.as_deref(), req.variants, req.wait, req.remove_background), (Some("art/master.png"), Some(2), Some(false), Some(true)));
+    assert!(text.contains("ask_child") && text.contains("agent=\"@painter\"") && text.contains("end your turn"), "{text}");
+    assert!(!text.contains("finish_task"), "an image model never calls finish_task: {text}");
+
+    // It waited: the answer is the result.
+    *env.spawn_model.lock() = Some(("gemini-3.1-flash-image".into(), Some("Saved art/master.png (PNG 1024x1024).".into())));
+    let (_, text) = call(&env, "spawn_agent", json!({"task": "Draw it.", "name": "painter", "model": "google-vertex:gemini-3.1-flash-image"})).await;
+    assert!(text.contains("answered") && text.contains("art/master.png") && text.contains("ask_child") && !text.contains("end your turn"), "{text}");
+
+    for (input, needle) in [
+        (json!({"task": "t", "variants": 9}), "variants"),
+        (json!({"task": "t", "files": ["/tmp/x.png"]}), "outside your workspace"),
+        (json!({"task": "t", "save_as": "../x.png"}), "save_as"),
+    ] {
+        let (is_err, text) = call(&env, "spawn_agent", input.clone()).await;
+        assert!(is_err && text.contains(needle), "{input}: {text}");
+    }
+    assert_eq!(env.spawned.lock().len(), 2);
+}
+
+#[tokio::test]
+async fn list_children_marks_image_children() {
+    let env = ParentEnv::default();
+    *env.children.lock() = vec![child("tests", "glm-5.2", "working", None), child("painter", "gemini-3.1-flash-image", "idle", None)];
+    let (_, text) = call(&env, "list_children", json!({})).await;
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(!lines[1].contains("ask_child"), "{text}");
+    assert!(lines[2].starts_with("@painter") && lines[2].contains("image: use ask_child"), "{text}");
+}
+
+#[test]
+fn ask_child_is_offered_wherever_spawning_is() {
+    assert!(ALL_TOOLS.contains(&"ask_child") && EXTERNAL_TOOLS.contains(&"ask_child"));
+    assert!(mlc_agent::guard::CORE_TOOLS.contains(&"ask_child"), "every preset keeps it");
+    let defs = tool_defs(false);
+    let d = defs.iter().find(|d| d.name == "ask_child").unwrap();
+    assert_eq!(d.input_schema["required"], json!(["agent", "text"]));
+    assert!(estimate_tokens(&d.description) <= 90, "{} tokens", estimate_tokens(&d.description));
+    let spawn = defs.iter().find(|d| d.name == "spawn_agent").unwrap();
+    for k in ["files", "save_as", "variants", "wait", "remove_background"] {
+        assert!(spawn.input_schema["properties"].get(k).is_some(), "{k}");
+    }
 }

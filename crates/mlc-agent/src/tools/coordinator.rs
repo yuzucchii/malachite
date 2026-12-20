@@ -18,7 +18,7 @@ pub(crate) const COORDINATOR_OFFERED: &[&str] = &[
     "list_channels", "read_channel", "post_message", "memory_search", "memory_get", "memory_write",
     "agent_status", "agent_on", "assign_task", "schedule_add", "schedule_list", "schedule_remove",
     // Making workers (when spawning is on): the Chordinator may hand work to agents that do not exist yet.
-    "spawn_agent", "list_children", "fire_child",
+    "spawn_agent", "ask_child", "list_children", "fire_child",
 ];
 
 pub(crate) fn defs() -> Vec<ToolDef> {

@@ -134,7 +134,7 @@ impl MediaScope {
     }
 
     /// Take room for one file of `bytes`; false (and nothing taken) when it does not fit.
-    fn take(&self, bytes: usize) -> bool {
+    pub(crate) fn take(&self, bytes: usize) -> bool {
         let mut left = self.left.lock();
         if left.0 == 0 || left.1 < bytes {
             return false;
@@ -165,7 +165,7 @@ tokio::task_local! {
 /// Run a tool call with the turn's routes and request room in reach of `read_file`.
 pub(crate) async fn scoped<F: std::future::Future>(scope: Arc<MediaScope>, f: F) -> F::Output { SCOPE.scope(scope, f).await }
 
-fn current_scope() -> Option<Arc<MediaScope>> { SCOPE.try_with(Arc::clone).ok() }
+pub(crate) fn current_scope() -> Option<Arc<MediaScope>> { SCOPE.try_with(Arc::clone).ok() }
 
 // ─────────────────────────────────── handles ─────────────────────────────────
 

@@ -22,12 +22,13 @@ pub const CORE_TOOLS: &[&str] = &[
     "vcs_status", "vcs_diff", "commit",
     "merge_conflicts", "show_version", "resolve_conflict", "ask_about_conflict", "finish_merge",
     "finish_task",
-    "spawn_agent", "list_children", "fire_child",
+    "spawn_agent", "ask_child", "list_children", "fire_child",
     "run_workflow", "workflow_status", "cancel_workflow",
     "list_channels", "read_channel", "post_message",
     "memory_search", "memory_get", "memory_write",
     // skills, plans and questions, media out: they only talk to the owner and the chat (docs/specs/skills.md)
     "skill_install", "skill_list", "skill_load", "skill_run", "submit_plan", "ask_user", "send_media", "convert_media",
+    "remove_background",
 ];
 
 const EXPLORE_TOOLS: &[&str] = &["read_file", "list_dir", "grep", "search_symbols", "outline", "repo_map"];
@@ -51,7 +52,7 @@ const MAX_REMEMBERED_CALLS: usize = 1024;
 /// This many held or denied results in a row end the turn (docs/specs/skills.md section 7.4: the first request and
 /// `STOP_AFTER_REPEATS` repeats).
 const STOP_AFTER_BLOCKED: u32 = hold::STOP_AFTER_REPEATS + 1;
-/// Files `send_media` / `convert_media` may put into the chat in one turn.
+/// Files `send_media` / `convert_media` / `remove_background` may put into the chat in one turn.
 const MAX_MEDIA_PER_TURN: u32 = mlc_protocol::media::MAX_ITEMS_PER_REPLY as u32;
 
 fn guided(eff: &EffectiveTuning) -> bool { eff.preset != GuardrailPreset::Basic }
@@ -622,7 +623,7 @@ fn feature_gate(st: &GuardState, tool: &str, input: &Value) -> Option<String> {
                 format!("Skill `{skill}` is not loaded yet: call submit_plan with skill=\"{skill}\" (a short plan) first. skill_run works on a loaded skill only.")
             })
         }
-        "send_media" | "convert_media" if st.media_sent >= MAX_MEDIA_PER_TURN => {
+        "send_media" | "convert_media" | "remove_background" if st.media_sent >= MAX_MEDIA_PER_TURN => {
             Some(format!("At most {MAX_MEDIA_PER_TURN} files per turn go into the chat. Say what is left in your reply, or send the rest next turn."))
         }
         _ => None,
@@ -671,7 +672,7 @@ pub(crate) fn observe(st: &mut GuardState, tool: &str, input: &Value, state: Rep
                 st.awaiting_plan.remove(&name);
             }
         }
-        "send_media" | "convert_media" if state == ReplyState::Done => st.media_sent = st.media_sent.saturating_add(1),
+        "send_media" | "convert_media" | "remove_background" if state == ReplyState::Done => st.media_sent = st.media_sent.saturating_add(1),
         _ => {}
     }
     st.blocked_streak >= STOP_AFTER_BLOCKED
@@ -779,6 +780,22 @@ mod tests {
             }
             _ => (None, after_call(st, e, tool, result.1, result.0)),
         }
+    }
+
+    #[test]
+    fn remove_background_counts_toward_the_files_per_turn() {
+        let mut st = GuardState::default();
+        let args = json!({"input": "a.png", "output": "b.png"});
+        assert!(feature_gate(&st, "remove_background", &args).is_none());
+        for _ in 0..MAX_MEDIA_PER_TURN {
+            observe(&mut st, "remove_background", &args, ReplyState::Done, "Cut out of a.png", false);
+        }
+        assert!(feature_gate(&st, "remove_background", &args).is_some_and(|m| m.contains("At most")));
+        assert!(feature_gate(&st, "send_media", &json!({"path": "c.png"})).is_some(), "one cap for all three");
+        // A failed cut puts nothing in the chat.
+        let mut st = GuardState::default();
+        observe(&mut st, "remove_background", &args, ReplyState::Error, "not available", false);
+        assert_eq!(st.media_sent, 0);
     }
 
     #[test]

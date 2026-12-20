@@ -21,11 +21,12 @@ pub const ALL_TOOLS: &[&str] = &[
     // merges waiting for decisions (`merge::MERGE_TOOLS`)
     "merge_conflicts", "show_version", "resolve_conflict", "ask_about_conflict", "finish_merge",
     // agents that spawn agents (`spawn::SPAWN_TOOLS`) and the web (`web::WEB_TOOLS`)
-    "spawn_agent", "list_children", "fire_child", "web_search", "web_fetch",
+    "spawn_agent", "ask_child", "list_children", "fire_child", "web_search", "web_fetch",
     // workflows: phases of focused agents (`workflow::WORKFLOW_TOOLS`)
     "run_workflow", "workflow_status", "cancel_workflow",
     // skills, plans and questions, media out (docs/specs/skills.md; `crate::SKILL_TOOLS` / `DECISION_TOOLS` / `MEDIA_TOOLS`)
     "skill_install", "skill_list", "skill_load", "skill_run", "submit_plan", "ask_user", "send_media", "convert_media",
+    "remove_background",
 ];
 
 /// The memory tools, offered only when [`AgentEnv::has_memory`].
@@ -41,9 +42,10 @@ pub const EXTERNAL_TOOLS: &[&str] = &[
     "commit", "vcs_status", "vcs_diff", "stage_ui_build", "finish_task",
     "memory_search", "memory_get", "memory_write",
     "merge_conflicts", "show_version", "resolve_conflict", "ask_about_conflict", "finish_merge",
-    "spawn_agent", "list_children", "fire_child", "web_search", "web_fetch",
+    "spawn_agent", "ask_child", "list_children", "fire_child", "web_search", "web_fetch",
     "run_workflow", "workflow_status", "cancel_workflow",
     "skill_install", "skill_list", "skill_load", "skill_run", "submit_plan", "ask_user", "send_media", "convert_media",
+    "remove_background",
 ];
 
 /// Merge-decision tools (`docs/VCS_FINGERPRINT_PLAN.md` §6).
@@ -60,7 +62,7 @@ mod skills;
 pub use skills::untrusted_skill_content;
 /// `submit_plan` and `ask_user`: plans and questions for the owner (docs/specs/skills.md section 8).
 mod plan;
-/// `send_media` and `convert_media` (docs/specs/skills.md section 11).
+/// `send_media`, `convert_media` (docs/specs/skills.md section 11) and `remove_background`.
 mod media;
 /// Images, PDFs, audio and attachments for the model: native, through a helper, or plainly not
 /// (docs/specs/capabilities.md section 5).

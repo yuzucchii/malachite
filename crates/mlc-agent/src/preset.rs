@@ -142,7 +142,9 @@ fn workspace_note(workdir: &str, root: Option<&str>, external: bool, caps: Optio
         Some(root) => format!("- Your workspace `{workdir}` is a private copy of the owner's project (`{root}`): a path under `{root}/` is the same relative path here. Use relative paths; do not look for the project elsewhere on the disk.\n"),
         None => format!("- Your workspace is `{workdir}`; your shell starts there.\n"),
     };
-    s.push_str("- Shell: `bash -lc` with the owner's login PATH (`node`, `bun`, `cargo` are found; if not, `command -v <name>` once, never search `~/.nvm`; `source ~/.zshrc` does nothing). Writes go in the workspace only; the network works. `git clone https://host/o/r [dir]` must be alone on its line (no `&&`, pipes, `2>&1`).\n- A model run (an LLM, image or audio model, a script that needs an API key) is not yours to do: spawn an agent on that model with the complete prompt and end your turn. An image model's files land in your workspace under `generated/<its name>/` and its report gives the paths.");
+    s.push_str("- Shell: `bash -lc` with the owner's login PATH (`node`, `bun`, `cargo` are found; if not, `command -v <name>` once, never search `~/.nvm`; `source ~/.zshrc` does nothing). Writes go in the workspace only; the network works. `git clone https://host/o/r [dir]` must be alone on its line (no `&&`, pipes, `2>&1`).\n- A model run (an LLM, image or audio model, a script that needs an API key) is not yours to do: never call model APIs or read keys from the shell; spawn an agent on that model with the complete prompt.");
+    let p = if external { MCP_PREFIX } else { "" };
+    s.push_str(&format!("\n- Images: spawn ONE image agent, then send every further request to it with `{p}ask_child` (references in `files` each time, the name in `save_as`). Ask it for a plain flat light background (not green) and cut that out with `{p}remove_background`; never regenerate an image to get transparency."));
     let browser = !external && caps.is_none_or(sandbox_browser);
     if let Some(caps) = caps {
         let line = crate::capabilities::prompt_line(caps, external, browser);
@@ -261,8 +263,12 @@ mod tests {
                 let what = format!("{preset:?} {kind}\n{p}");
                 assert!(p.contains("ui-bot") && p.contains("agent/ui-bot"), "{what}");
                 assert!(p.contains(MERGE_GUIDELINE), "{what}");
-                for t in ["delete_file", "spawn_agent", "fire_child", "finish_task", "resolve_conflict"] {
+                for t in ["delete_file", "spawn_agent", "fire_child", "finish_task", "resolve_conflict", "ask_child", "remove_background"] {
                     assert!(p.contains(t), "{t} missing: {what}");
+                }
+                // Image work: one image agent, references with every request, cut out instead of regenerating.
+                for needle in ["spawn ONE image agent", "`files`", "`save_as`", "plain flat light background (not green)", "never regenerate an image", "never call model APIs or read keys"] {
+                    assert!(p.contains(needle), "{needle} missing: {what}");
                 }
                 assert!(!p.contains("{{") && !p.contains("}}"), "unfilled placeholder: {what}");
             }
@@ -277,7 +283,7 @@ mod tests {
         let c = ctx(dir.path());
         for preset in ALL {
             let p = external_prompt(preset, &c, &PromptOptions::default());
-            for t in ["mcp__malachite__finish_task", "mcp__malachite__commit", "mcp__malachite__delete_file", "mcp__malachite__spawn_agent"] {
+            for t in ["mcp__malachite__finish_task", "mcp__malachite__commit", "mcp__malachite__delete_file", "mcp__malachite__spawn_agent", "mcp__malachite__ask_child", "mcp__malachite__remove_background"] {
                 assert!(p.contains(t), "{preset:?}: {t}\n{p}");
             }
             // Claude Code edits with its own tools: the chat loop's tool names must not leak into its prompt as instructions.

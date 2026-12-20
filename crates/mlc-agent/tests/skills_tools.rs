@@ -55,7 +55,7 @@ fn definitions_are_stable_lean_and_named() {
     let all = tool_defs(false);
     assert_eq!(all.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ALL_TOOLS.to_vec(), "defs_are_stable");
     let group: Vec<&str> = SKILL_TOOLS.iter().chain(DECISION_TOOLS).chain(MEDIA_TOOLS).copied().collect();
-    assert_eq!(group.len(), 8);
+    assert_eq!(group.len(), 9);
     for n in &group {
         assert!(ALL_TOOLS.contains(n) && EXTERNAL_TOOLS.contains(n), "{n} is in both lists");
         let d = all.iter().find(|d| d.name == *n).unwrap();
@@ -152,6 +152,10 @@ async fn bad_arguments_get_corrective_texts_and_never_reach_the_env() {
         ("convert_media", json!({"input": "msl:a.png", "output": "b.jpg"}), ":"),
         ("convert_media", json!({"input": "a.png", "output": "../b.jpg"}), "output"),
         ("convert_media", json!({"input": "a.png", "output": "b.exe"}), "not an output format"),
+        ("remove_background", json!({"input": "a.jpg", "output": "b.jpg"}), ".png"),
+        ("remove_background", json!({"input": "../a.png", "output": "b.png"}), "outside your workspace"),
+        ("remove_background", json!({"input": "a.png", "output": "b.png", "subjects": "biggest"}), "subjects"),
+        ("remove_background", json!({"input": "a.png", "output": "b.png", "region": {"x": 0, "y": 0, "w": 4, "h": 4}}), "16"),
     ];
     for (tool, args, needle) in cases {
         let out = invoke_tool(&*h.env, &ctx, tool, args.clone()).await;
@@ -732,4 +736,15 @@ async fn four_held_results_end_a_claude_code_turn() {
     let m = last_message(&h.env);
     assert!(m.text().contains("Waiting for you"), "{:?}", m.parts);
     agent.stop().await;
+}
+
+#[tokio::test]
+async fn remove_background_where_nothing_can_cut_says_so_and_is_hidden_with_media_off() {
+    let h = harness();
+    let ctx = AgentCtx::from_info(&h.info);
+    let out = invoke_tool(&*h.env, &ctx, "remove_background", json!({"input": "a.png", "output": "b.png"})).await;
+    assert!(out.is_error && out.output.contains("not available"), "media off: {}", out.output);
+    h.env.fake.enable(false, false, true);
+    let out = invoke_tool(&*h.env, &ctx, "remove_background", json!({"input": "a.png", "output": "b.png"})).await;
+    assert!(out.is_error && out.output.contains("background removal is not available here") && out.output.contains("no regenerating"), "{}", out.output);
 }
