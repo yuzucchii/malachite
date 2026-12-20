@@ -30,6 +30,15 @@ fn effort_text(effort: Option<&str>) -> Option<String> {
     })
 }
 
+/// "waiting for Claude's 5-hour limit" → "Waiting for Claude's 5-hour limit".
+fn sentence_case(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 fn line() -> gpui::Div {
     div().flex().items_center().min_w_0()
 }
@@ -103,7 +112,10 @@ impl AgentsWidget {
             AgentActivity::Busy => c.accent,
             _ => c.text_muted,
         };
-        let heading_color = tone(row.activity);
+        // An agent on hold waits (for a limit's reset, the owner or a raised cap): never Idle, Error or Offline.
+        let activity = row.activity.held(a);
+        let held = row.requests.is_empty() && crate::status::shown_hold(a).is_some();
+        let heading_color = tone(activity);
         // The heading above a family describes its most urgent member, not the parent alone.
         let section_color = tone(row.group);
         let id = a.id;
@@ -113,9 +125,12 @@ impl AgentsWidget {
             .iter()
             .filter_map(|id| state.permissions.get(id))
             .map(|p| self.approval(p, cx));
-        let show_status = self.sort != AgentSort::Activity || matches!(row.activity, AgentActivity::Busy | AgentActivity::Error);
+        let show_status = self.sort != AgentSort::Activity || held || matches!(activity, AgentActivity::Busy | AgentActivity::Error);
         let state_text = if !row.requests.is_empty() {
             "Needs approval".into()
+        } else if held {
+            // "Waiting for Claude's 5-hour limit · resumes at 2:00 pm"; without usage.v1, what the meta says.
+            state.hold_status(id, mlc_protocol::now_ms()).map_or_else(|| crate::status::agent_label_long(a), |s| sentence_case(&s))
         } else {
             agent_state_long(&a.state)
         };
@@ -161,20 +176,22 @@ impl AgentsWidget {
             .child(
                 line()
                     .gap(px(3.))
-                    .child(self.identity(a, row.activity, &state_text, cx))
+                    .child(self.identity(a, activity, &state_text, cx))
                     .when(!compact, |d| {
                         d.child(
-                            IconButton::new(
-                                SharedString::from(format!("agent-details-{id}")),
-                                if expanded { icons::CARET_UP } else { icons::CARET_DOWN },
-                            )
-                            .selected(expanded)
-                            .tooltip(if expanded {
-                                "Hide details".to_string()
-                            } else {
-                                format!("Model, usage and permissions · {}", keys::label("alt-d"))
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_details(id, cx))),
+                            div().flex_none().debug_selector(move || format!("agent-details-{id}")).child(
+                                IconButton::new(
+                                    SharedString::from(format!("agent-details-{id}")),
+                                    if expanded { icons::CARET_UP } else { icons::CARET_DOWN },
+                                )
+                                .selected(expanded)
+                                .tooltip(if expanded {
+                                    "Hide details".to_string()
+                                } else {
+                                    format!("Model, capabilities, usage and permissions · {}", keys::label("alt-d"))
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| this.toggle_details(id, cx))),
+                            ),
                         )
                     })
                     // Stop stays one click away even without the app's context menu.
@@ -211,14 +228,20 @@ impl AgentsWidget {
                         .text_size(cx.theme().metrics.text_xs)
                         .text_color(heading_color)
                         .child(glyph(
-                            match row.activity {
+                            match activity {
                                 AgentActivity::Error => icons::WARNING,
+                                AgentActivity::Waiting if held => icons::CLOCK,
                                 AgentActivity::Waiting => icons::SHIELD,
                                 _ => icons::PULSE,
                             },
                             14.,
                         ))
-                        .child(div().min_w_0().child(state_text)),
+                        .child(
+                            div()
+                                .debug_selector(move || format!("agent-status-{id}"))
+                                .min_w_0()
+                                .child(state_text),
+                        ),
                 )
             })
             .when(!compact, |d| d.child(self.badges(row, a, expanded, cx)))
@@ -448,6 +471,8 @@ impl AgentsWidget {
                     .child(div().flex_1().min_w_0().truncate().child(model_label(store, a).to_owned()))
                     .when_some(a.spec.reasoning_effort.clone(), |d, effort| d.child(effort)),
             )
+            // What it can do and who does each part, as one line of badges (each with its sentence).
+            .child(line().gap(px(8.)).child(glyph(icons::CAPABILITY, 16.)).child(crate::capabilities::AgentCaps::new(id)))
             .when(!a.branch.is_empty(), |d| {
                 d.child(
                     line()

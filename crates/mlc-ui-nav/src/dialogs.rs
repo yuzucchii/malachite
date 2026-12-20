@@ -1,6 +1,7 @@
 //! Create and manage dialogs opened through [`crate::open_dialog`] and
 //! rendered by the [`crate::NavOverlay`].
 
+use crate::capabilities::CapabilitiesBlock;
 use crate::forms::*;
 use crate::keys;
 use crate::overlay::close_dialog;
@@ -141,6 +142,7 @@ pub(crate) fn footer<T: 'static>(
     };
     let t = cx.theme();
     div()
+        .debug_selector(|| "nav-dialog-footer".into())
         .flex()
         .w_full()
         .items_center()
@@ -751,6 +753,28 @@ impl ModelFields {
         (provider, caps)
     }
 
+    /// A Capabilities block that starts on the chosen model. `agent`: the agent being edited (its route).
+    fn capabilities_block<T>(
+        &self,
+        agent: Option<AgentId>,
+        provider: Option<ProviderId>,
+        caps: Option<ModelCaps>,
+        cx: &mut Context<T>,
+    ) -> Entity<CapabilitiesBlock> {
+        let model = self.model.read(cx).text().to_string();
+        cx.new(|cx| {
+            let mut block = CapabilitiesBlock::new(agent, cx);
+            block.set_target(provider, &model, caps, cx);
+            block
+        })
+    }
+
+    /// Hand the chosen model to the Capabilities block (nothing happens when it did not change).
+    fn follow(&self, block: &Entity<CapabilitiesBlock>, provider: Option<ProviderId>, caps: Option<ModelCaps>, cx: &mut App) {
+        let model = self.model.read(cx).text().to_string();
+        block.update(cx, |b, cx| b.set_target(provider, &model, caps, cx));
+    }
+
     /// The provider select was changed: an untouched model follows the provider's default.
     fn provider_changed(&mut self, cx: &mut App) {
         let Some(provider) = self.selected_provider(cx) else { return };
@@ -1276,6 +1300,8 @@ pub struct SpawnAgentDialog {
     suggested_name: String,
     fields: ModelFields,
     tuning: Entity<TuningPanel>,
+    /// What the chosen model can do, right after the tuning controls.
+    capabilities: Entity<CapabilitiesBlock>,
     in_forum: bool,
     forum: Entity<Select>,
     post_title: Entity<TextInput>,
@@ -1401,6 +1427,7 @@ impl SpawnAgentDialog {
         });
         fields.fetch(Self::on_model_changed, cx);
         let (target_provider, caps) = fields.target(cx);
+        let capabilities = fields.capabilities_block(None, target_provider.clone(), caps.clone(), cx);
         let tuning = cx.new(|cx| TuningPanel::new(TuningForm::default(), target_provider, caps, cx));
 
         let mut subs = vec![
@@ -1437,6 +1464,7 @@ impl SpawnAgentDialog {
             suggested_name: name_text,
             fields,
             tuning,
+            capabilities,
             in_forum: forum.is_some(),
             forum: forum_sel,
             post_title,
@@ -1472,6 +1500,10 @@ impl SpawnAgentDialog {
     }
     pub fn prompt_input(&self) -> &Entity<TextArea> {
         &self.prompt
+    }
+    /// The Capabilities block (what the chosen model can do).
+    pub fn capabilities(&self) -> &Entity<CapabilitiesBlock> {
+        &self.capabilities
     }
     pub fn error(&self) -> Option<&str> {
         self.error.message.as_deref()
@@ -1510,6 +1542,7 @@ impl SpawnAgentDialog {
     /// The model text or provider changed: the effort levels, the Fast switch and the key list follow the model.
     fn on_model_changed(&mut self, cx: &mut Context<Self>) {
         let (provider, caps) = self.fields.target(cx);
+        self.fields.follow(&self.capabilities, provider.clone(), caps.clone(), cx);
         self.tuning.update(cx, |p, cx| p.set_target(provider, caps, cx));
         cx.notify();
     }
@@ -1657,6 +1690,7 @@ impl Render for SpawnAgentDialog {
             .child(Field::new("First prompt").optional().child(self.prompt.clone()))
             .children(model_fields)
             .child(self.tuning.clone())
+            .child(self.capabilities.clone())
             .child(
                 Field::new("Open in").child(
                     Tabs::new("nav-spawn-placement")
@@ -1722,6 +1756,8 @@ pub struct AgentEditDialog {
     original: Option<AgentSpec>,
     fields: ModelFields,
     tuning: Entity<TuningPanel>,
+    /// What the chosen model can do on this agent's route, right after the tuning controls.
+    capabilities: Entity<CapabilitiesBlock>,
     error: Feedback,
     busy: bool,
     _subs: Vec<Subscription>,
@@ -1743,6 +1779,7 @@ impl AgentEditDialog {
         let fields = ModelFields::new(&spec.provider, spec.model.clone(), cx);
         fields.fetch(Self::on_model_changed, cx);
         let (provider, caps) = fields.target(cx);
+        let capabilities = fields.capabilities_block(original.as_ref().map(|_| agent), provider.clone(), caps.clone(), cx);
         let tuning = cx.new(|cx| TuningPanel::new(TuningForm::from_spec(&spec), provider, caps, cx));
         let mut subs = vec![wire_input(&fields.model, cx, |t| t.error.clear(), Self::submit)];
         subs.push(cx.subscribe(&fields.model, |this, _, ev: &InputEvent, cx| {
@@ -1758,7 +1795,7 @@ impl AgentEditDialog {
             this.fields.sync_options(cx);
             this.on_model_changed(cx);
         }));
-        Self { agent, original, fields, tuning, error: Feedback::default(), busy: false, _subs: subs }
+        Self { agent, original, fields, tuning, capabilities, error: Feedback::default(), busy: false, _subs: subs }
     }
 
     pub fn provider_select(&self) -> &Entity<Select> {
@@ -1770,6 +1807,10 @@ impl AgentEditDialog {
     /// The soul field.
     pub fn soul_input(&self, cx: &App) -> Entity<TextArea> {
         self.tuning.read(cx).soul.clone()
+    }
+    /// The Capabilities block (what the chosen model can do on this agent's route).
+    pub fn capabilities(&self) -> &Entity<CapabilitiesBlock> {
+        &self.capabilities
     }
     pub fn error(&self) -> Option<&str> {
         self.error.message.as_deref()
@@ -1791,6 +1832,7 @@ impl AgentEditDialog {
 
     fn on_model_changed(&mut self, cx: &mut Context<Self>) {
         let (provider, caps) = self.fields.target(cx);
+        self.fields.follow(&self.capabilities, provider.clone(), caps.clone(), cx);
         self.tuning.update(cx, |p, cx| p.set_target(provider, caps, cx));
         cx.notify();
     }
@@ -1896,6 +1938,7 @@ impl Render for AgentEditDialog {
             })
             .children(model_fields)
             .child(self.tuning.clone())
+            .child(self.capabilities.clone())
             .error(self.error.banner())
             .footer(footer("Save changes", self.busy, false, window, cx, Self::submit))
     }

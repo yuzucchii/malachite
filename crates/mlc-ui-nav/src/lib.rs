@@ -13,6 +13,8 @@
 //!   panels.
 //! * Dialogs (new project, channel/forum, post, spawn agent, rename, channel
 //!   icon and color, confirms) opened with [`open_dialog`] and drawn by the global [`NavOverlay`].
+//!   The spawn and edit dialogs say what the chosen model can do ([`CapabilitiesBlock`]); an agent's
+//!   card details carry the same as a line of badges ([`AgentCaps`]).
 //! * Context menus are raised with [`mlc_ui_state::show_menu`] and drawn by
 //!   the app's handler.
 //!
@@ -27,6 +29,7 @@
 //! ```
 
 mod agents;
+mod capabilities;
 mod dialogs;
 mod forms;
 mod forum;
@@ -44,6 +47,7 @@ pub use agents::{
     AgentScope, AgentsWidget, FireAgentRequested, FireDialog, activity_rank, agents_for_panel, fire_button, fired_note, permission_summary,
     rehire,
 };
+pub use capabilities::{AgentCaps, AgentCapsLine, CapabilitiesBlock, row_reason};
 pub use dialogs::{AgentEditDialog, CategoryDialog, ChannelDialog, ConfirmDialog, PostDialog, RenameDialog, SpawnAgentDialog, default_provider};
 pub use forms::{
     AGENT_NAMES, DialogRequest, EditForm, SpawnForm, Tri, TuningForm, build_patch, effort_view, key_choices, provider_choices,
@@ -61,8 +65,8 @@ pub use palette::{CommandPalette, ExternalPanels, PALETTE_CONTEXT, PanelShortcut
 pub use palette_model::{PaletteAction, PaletteGroup, PaletteItem, Ranked, match_item, palette_items, rank_items};
 pub use sidebar::{ProjectScrollbar, SidebarWidget, tree_options_from_state, tree_options_to_state};
 pub use status::{
-    AgentActivity, PERMISSION_MODES, PROVIDERS, agent_state_long, agent_state_short, fallback_model, permission_mode_index,
-    permission_mode_label, provider_label,
+    AgentActivity, PERMISSION_MODES, PROVIDERS, agent_label_long, agent_label_short, agent_state_long, agent_state_short, fallback_model,
+    permission_mode_index, permission_mode_label, provider_label,
 };
 pub use time::{format_count, format_relative, format_relative_long};
 pub use tree::{AgentBrief, DEFAULT_THREAD_LIMIT, NavRow, RoomFlags, TreeOptions, flatten_tree, sorted_threads};
