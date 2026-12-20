@@ -10,7 +10,8 @@
 //!   a command ahead of time everywhere or in the open project (`AddApproval`; the daemon refuses a blocked command).
 //! * **Advanced rules**: the `[[rule]]` tables in English, read-only, with "Edit policy.toml".
 //! * **Approval timeout**: off by default; switching it on suggests 30 minutes (`approvals.timeout`, at least 5).
-//!   When it runs out the harness takes each card's recommended option.
+//!   When it runs out the harness takes each card's recommended option. Commands, plans and questions can each have
+//!   their own (`approvals.timeout.command|plan|question`: a duration, "never", or empty for the general one; §5.1).
 //!
 //! The page is its own entity ([`PermissionsPage`]), like Models. It talks to the source quietly (an error is one
 //! line under the section, not the status bar), and an mlcd without `policy.edit.v1` gets the controls off and a
@@ -24,7 +25,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px, relative,
 };
 use mlc_protocol::locks::{self, ApprovalEntry, Block, LockRow, PolicyView};
-use mlc_protocol::tuning::settings::APPROVALS_TIMEOUT;
+use mlc_protocol::tuning::settings::{APPROVALS_TIMEOUT, APPROVALS_TIMEOUT_COMMAND, APPROVALS_TIMEOUT_PLAN, APPROVALS_TIMEOUT_QUESTION};
 use mlc_protocol::tuning::{MIN_TIMEOUT_MINUTES, SUGGESTED_TIMEOUT_MINUTES, TimeoutSetting};
 use mlc_protocol::{CategoryId, PermissionScope, Request, Response};
 use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, InputEvent, Switch, TabItem, Tabs, TabsVariant, TextInput, icons as ic};
@@ -51,6 +52,23 @@ enum Load {
 enum Reach {
     Everywhere,
     Project,
+}
+
+/// The kinds of prompt with their own timeout: setting key, the row's words, its element id.
+const KINDS: [(&str, &str, &str); 3] = [
+    (APPROVALS_TIMEOUT_COMMAND, "Commands", "permissions-timeout-command"),
+    (APPROVALS_TIMEOUT_PLAN, "Plans", "permissions-timeout-plan"),
+    (APPROVALS_TIMEOUT_QUESTION, "Questions", "permissions-timeout-question"),
+];
+
+/// One kind's timeout box (`approvals.timeout.<kind>`).
+struct KindBox {
+    key: &'static str,
+    label: &'static str,
+    id: &'static str,
+    /// What the daemon holds.
+    saved: TimeoutSetting,
+    input: Entity<TextInput>,
 }
 
 /// The open Permissions page (kept in the dialog's `Settings`).
@@ -91,6 +109,8 @@ pub(super) struct PermissionsPage {
     timeout: TimeoutSetting,
     timeout_on: bool,
     timeout_input: Entity<TextInput>,
+    /// Commands, plans, questions.
+    kinds: Vec<KindBox>,
     _subs: Vec<Subscription>,
 }
 
@@ -132,7 +152,17 @@ impl PermissionsPage {
         let add_instead = cx.new(|cx| TextInput::single_line(cx).field("What agents do instead").placeholder("Push normally; ask the owner with ask_user if history must change."));
         let approve = cx.new(|cx| TextInput::single_line(cx).field("Command to approve ahead of time").placeholder("cargo publish").mono(true));
         let timeout_input = cx.new(|cx| TextInput::single_line(cx).field("Approval timeout").placeholder(suggested()).with_text(suggested()));
-        let subs = vec![
+        let kinds: Vec<KindBox> = KINDS
+            .iter()
+            .map(|&(key, label, id)| KindBox {
+                key,
+                label,
+                id,
+                saved: TimeoutSetting::Default,
+                input: cx.new(|cx| TextInput::single_line(cx).field(format!("Timeout for {}", label.to_lowercase())).placeholder("Same as above")),
+            })
+            .collect();
+        let mut subs = vec![
             cx.subscribe_in(&add_pattern, w, |p, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Submit(_)) {
                     p.add_block(cx)
@@ -153,6 +183,13 @@ impl PermissionsPage {
                 InputEvent::Changed => cx.notify(),
             }),
         ];
+        for k in &kinds {
+            let key = k.key;
+            subs.push(cx.subscribe_in(&k.input, w, move |p, _, ev: &InputEvent, _, cx| match ev {
+                InputEvent::Submit(_) => p.save_kind(key, cx),
+                InputEvent::Changed => cx.notify(),
+            }));
+        }
         let mut page = Self {
             store,
             load: Load::Loading,
@@ -172,6 +209,7 @@ impl PermissionsPage {
             timeout: TimeoutSetting::None,
             timeout_on: false,
             timeout_input,
+            kinds,
             _subs: subs,
         };
         page.reload(cx);
@@ -188,8 +226,9 @@ impl PermissionsPage {
         let source = self.store.read(cx).source().clone();
         let policy = source.call(Request::GetPolicy);
         let timeout = source.call(Request::GetSetting { key: APPROVALS_TIMEOUT.into() });
+        let kinds = futures::future::join_all(KINDS.iter().map(|(key, _, _)| source.call(Request::GetSetting { key: (*key).into() })));
         cx.spawn(async move |this, cx| {
-            let (policy, timeout) = futures::join!(policy, timeout);
+            let (policy, timeout, kinds) = futures::join!(policy, timeout, kinds);
             let _ = this.update(cx, |p, cx| {
                 if p.loads != load {
                     return;
@@ -216,6 +255,11 @@ impl PermissionsPage {
                     Ok(Response::Setting(v)) => p.show_timeout(v.as_ref(), cx),
                     Ok(_) => {}
                     Err(e) => p.timeout_note = Some(format!("Could not read the approval timeout: {}", plain(&e)).into()),
+                }
+                for (i, answer) in kinds.into_iter().enumerate() {
+                    if let Ok(Response::Setting(v)) = answer {
+                        p.show_kind(i, v.as_ref(), cx);
+                    }
                 }
                 cx.notify();
             });
@@ -270,6 +314,13 @@ impl PermissionsPage {
         self.timeout_on = matches!(setting, TimeoutSetting::Minutes(_));
         let text = if self.timeout_on { setting.describe() } else { suggested() };
         self.timeout_input.update(cx, |i, cx| i.set_text(text, cx));
+    }
+
+    fn show_kind(&mut self, i: usize, value: Option<&Value>, cx: &mut Context<Self>) {
+        let Some(k) = self.kinds.get_mut(i) else { return };
+        k.saved = TimeoutSetting::parse(value.unwrap_or(&Value::Null), true).unwrap_or(TimeoutSetting::Default);
+        let text = kind_text(k.saved);
+        k.input.update(cx, |i, cx| i.set_text(text, cx));
     }
 
     fn disabled(&self) -> bool { self.load != Load::Ready || self.busy > 0 }
@@ -511,6 +562,47 @@ impl PermissionsPage {
             });
         })
         .detach();
+    }
+
+    /// Save one kind's box: empty is the general timeout, "never" waits forever, else a duration.
+    fn save_kind(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        let Some(i) = self.kinds.iter().position(|k| k.key == key) else { return };
+        self.timeout_note = None;
+        let text = self.kinds[i].input.read(cx).text().to_string();
+        let setting = match kind_timeout(&text) {
+            Ok(s) => s,
+            Err(e) => {
+                self.timeout_note = Some(format!("{}: {e}", self.kinds[i].label).into());
+                cx.notify();
+                return;
+            }
+        };
+        if setting == self.kinds[i].saved {
+            let text = kind_text(setting);
+            self.kinds[i].input.update(cx, |inp, cx| inp.set_text(text, cx));
+            cx.notify();
+            return;
+        }
+        self.busy += 1;
+        let call = self.store.read(cx).source().call(Request::SetSetting { key: key.into(), value: kind_value(setting) });
+        cx.spawn(async move |this, cx| {
+            let result = call.await;
+            let _ = this.update(cx, |p, cx| {
+                p.busy = p.busy.saturating_sub(1);
+                let Some(k) = p.kinds.get_mut(i) else { return };
+                match result {
+                    Ok(_) => {
+                        k.saved = setting;
+                        let text = kind_text(setting);
+                        k.input.update(cx, |inp, cx| inp.set_text(text, cx));
+                    }
+                    Err(e) => p.timeout_note = Some(format!("{} not changed: {}", k.label, plain(&e)).into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn edit_file(&self, cx: &mut Context<Self>) {
@@ -858,6 +950,49 @@ impl PermissionsPage {
                         .on_change(cx.listener(|p, on: &bool, _, cx| p.switch_timeout(*on, cx))),
                 ),
             );
+        let general = match self.timeout {
+            TimeoutSetting::Minutes(_) => self.timeout.describe(),
+            _ => "wait forever".to_string(),
+        };
+        let kinds = self.kinds.iter().map(|k| {
+            let typed = k.input.read(cx).text().trim().to_string();
+            let dirty = kind_timeout(&typed).ok() != Some(k.saved);
+            let key = k.key;
+            let effective = match k.saved {
+                TimeoutSetting::Default => format!("Same as above ({general})"),
+                TimeoutSetting::None => "Waits for you as long as it takes".to_string(),
+                TimeoutSetting::Minutes(_) => format!("Decided after {}", k.saved.describe()),
+            };
+            line()
+                .gap(px(12.))
+                .py(px(8.))
+                .px(px(ROW_INSET))
+                .border_t_1()
+                .border_color(c.border)
+                .child(div().w(px(80.)).flex_none().text_size(t.metrics.text_sm).child(k.label))
+                .child(div().w(px(200.)).max_w(relative(0.5)).debug_selector(move || format!("permissions:timeout-{key}")).child(k.input.clone()))
+                .child(div().flex_1().min_w_0().truncate().text_size(t.metrics.text_sm).text_color(c.text_muted).child(effective))
+                .when(dirty, |d| {
+                    d.child(
+                        div().flex_none().child(
+                            Button::new(SharedString::from(format!("{}-save", k.id)), "Save")
+                                .variant(ButtonVariant::Outline)
+                                .size(ButtonSize::Sm)
+                                .icon(ic::CHECK)
+                                .disabled(waiting)
+                                .on_click(cx.listener(move |p, _, _, cx| p.save_kind(key, cx))),
+                        ),
+                    )
+                })
+        });
+        let kinds_head = line()
+            .py(px(8.))
+            .px(px(ROW_INSET))
+            .border_t_1()
+            .border_color(c.border)
+            .text_size(t.metrics.text_sm)
+            .text_color(c.text_muted)
+            .child("Per kind of card: a length like 2 hours, \"never\", or empty for the setting above.");
         table(c).child(switch).when(on, |card| {
             card.child(
                 line()
@@ -883,6 +1018,8 @@ impl PermissionsPage {
                     }),
             )
         })
+        .child(kinds_head)
+        .children(kinds)
     }
 
     fn rules_card(&self, cx: &Context<Self>) -> Div {
@@ -1063,6 +1200,33 @@ pub(crate) fn timeout_minutes(text: &str) -> Result<TimeoutSetting, String> {
     }
 }
 
+/// What a kind's box holds, read like the daemon reads it: empty or "default" is the general timeout.
+pub(crate) fn kind_timeout(text: &str) -> Result<TimeoutSetting, String> {
+    let text = text.trim();
+    if text.is_empty() || text.eq_ignore_ascii_case("same") || text.eq_ignore_ascii_case("same as above") {
+        return Ok(TimeoutSetting::Default);
+    }
+    TimeoutSetting::parse(&Value::String(text.to_string()), true).map_err(|e| sentence(&e))
+}
+
+/// The box's text for a kind's setting.
+fn kind_text(s: TimeoutSetting) -> String {
+    match s {
+        TimeoutSetting::Default => String::new(),
+        TimeoutSetting::None => "never".into(),
+        TimeoutSetting::Minutes(_) => s.describe(),
+    }
+}
+
+/// The value written for a kind's setting.
+fn kind_value(s: TimeoutSetting) -> Value {
+    Value::String(match s {
+        TimeoutSetting::Default => "default".into(),
+        TimeoutSetting::None => "none".into(),
+        TimeoutSetting::Minutes(_) => s.describe(),
+    })
+}
+
 fn kind_of(r: &Response) -> String {
     serde_json::to_value(r).ok().and_then(|v| v.get("type").and_then(Value::as_str).map(str::to_string)).unwrap_or_else(|| "?".into())
 }
@@ -1168,6 +1332,16 @@ mod tests {
         assert!(timeout_minutes("2 minutes").unwrap_err().contains("5 minutes"));
         assert!(timeout_minutes("none").unwrap_err().contains("switch it off"));
         assert_eq!(one_line("  a\n b  "), "a b");
+        // Per kind: empty is the general one, "never" waits forever, else a duration of at least 5 minutes.
+        assert_eq!(kind_timeout(""), Ok(TimeoutSetting::Default));
+        assert_eq!(kind_timeout("default"), Ok(TimeoutSetting::Default));
+        assert_eq!(kind_timeout("never"), Ok(TimeoutSetting::None));
+        assert_eq!(kind_timeout("2 hours"), Ok(TimeoutSetting::Minutes(120)));
+        assert!(kind_timeout("1 minute").unwrap_err().contains("5 minutes"));
+        for s in [TimeoutSetting::Default, TimeoutSetting::None, TimeoutSetting::Minutes(45)] {
+            assert_eq!(kind_timeout(&kind_text(s)), Ok(s));
+            assert_eq!(TimeoutSetting::parse(&kind_value(s), true), Ok(s));
+        }
         assert_eq!(plain("BadRequest: `rm` can't"), "`rm` can't.");
     }
 }
