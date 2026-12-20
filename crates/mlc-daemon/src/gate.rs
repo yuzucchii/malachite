@@ -12,11 +12,17 @@
 //! * a card whose last waiter is gone (turn cancelled, MCP call aborted) is denied as `cancelled:` and never
 //!   remembered, so an expired request cannot poison the next try.
 //!
+//! * a request still waiting after `approvals.detach_after` (2 minutes) **detaches**: the tool call answers `HELD:`
+//!   and the card stays open; when the owner answers later the agent is told ("run it now" plus a one-use ticket for
+//!   the same signature within the hour, or the denial) (docs/specs/autonomy.md §5.4);
+//! * every new card carries its recommended option and, when a timeout is set, its deadline (`crate::approvals`).
+//!
 //! The memo and the counters live in memory only: a restart denies every pending permission anyway and every
 //! agent turn starts again from nothing.
 
 use crate::core::{Core, RpcResult};
 use mlc_agent::PermissionPeek;
+use mlc_protocol::decision::timeout_text;
 use mlc_protocol::skills::hold;
 use mlc_protocol::*;
 use parking_lot::Mutex;
@@ -30,7 +36,13 @@ struct Pending {
     id: PermissionId,
     waiters: Vec<(u64, oneshot::Sender<PermissionResolution>)>,
     next_waiter: u64,
+    /// A waiter detached (autonomy.md §5.4): the card stays open with no waiter, and its answer is delivered to the
+    /// agent as a message.
+    held: bool,
 }
+
+/// How long the one-use ticket of a held call the owner allowed later stays valid (autonomy.md §5.4).
+pub(crate) const TICKET_TTL_MS: u64 = 60 * 60 * 1000;
 
 struct DenyMemo {
     reason: Option<String>,
@@ -45,6 +57,8 @@ struct Inner {
     repeats: HashMap<Key, u32>,
     /// Keys whose turn was already stopped (once per key until it resolves).
     stopped: HashSet<Key>,
+    /// One-use tickets: a held call the owner allowed later passes once, without asking, until the expiry.
+    tickets: HashMap<Key, Millis>,
 }
 
 #[derive(Default)]
@@ -60,6 +74,14 @@ pub(crate) enum Entry {
     Join { id: PermissionId, waiter: u64, rx: oneshot::Receiver<PermissionResolution> },
     /// First request: the caller persists and announces the card, then waits.
     Create { waiter: u64, rx: oneshot::Receiver<PermissionResolution> },
+    /// The owner allowed this held call after it detached: it passes once, no card.
+    Ticket,
+}
+
+/// What [`Gate::resolve_ex`] found.
+pub(crate) struct Settled {
+    /// A waiter had detached: nobody waits for the answer, the agent must be told.
+    pub held: bool,
 }
 
 pub(crate) struct Entered {
@@ -94,6 +116,11 @@ impl Gate {
         let key = (agent, signature.to_string());
         let now = now_ms();
         let mut g = self.inner.lock();
+        if let Some(until) = g.tickets.remove(&key)
+            && now < until
+        {
+            return Entered { entry: Entry::Ticket, stop: false };
+        }
         if let Some(reason) = g.fresh_memo(&key, now) {
             let stop = g.repeat(&key);
             return Entered { entry: Entry::Memo(reason), stop };
@@ -107,7 +134,7 @@ impl Gate {
             p.waiters.push((waiter, tx));
             return Entered { entry: Entry::Join { id: p.id, waiter, rx }, stop };
         }
-        g.pending.insert(key.clone(), Pending { id: new_id, waiters: vec![(0, tx)], next_waiter: 1 });
+        g.pending.insert(key.clone(), Pending { id: new_id, waiters: vec![(0, tx)], next_waiter: 1, held: false });
         g.by_id.insert(new_id, key);
         Entered { entry: Entry::Create { waiter: 0, rx }, stop: false }
     }
@@ -128,15 +155,23 @@ impl Gate {
 
     /// A card was answered. Every waiter gets the resolution. `memo`: an owner's denial is remembered (the owner,
     /// not the system, said it). Returns whether the gate knew the card.
-    pub fn resolve(&self, id: PermissionId, resolution: &PermissionResolution, memo: bool) -> bool {
+    #[cfg(test)]
+    pub fn resolve(&self, id: PermissionId, resolution: &PermissionResolution, memo: bool) -> bool { self.resolve_ex(id, resolution, memo).is_some() }
+
+    /// [`Gate::resolve`], saying whether the card was held (a waiter detached). An allowed held card leaves a one-use
+    /// ticket for the same agent and signature.
+    pub fn resolve_ex(&self, id: PermissionId, resolution: &PermissionResolution, memo: bool) -> Option<Settled> {
         let mut g = self.inner.lock();
-        let Some(key) = g.by_id.remove(&id) else { return false };
-        let waiters = g.pending.remove(&key).map(|p| p.waiters).unwrap_or_default();
+        let key = g.by_id.remove(&id)?;
+        let (waiters, held) = g.pending.remove(&key).map(|p| (p.waiters, p.held)).unwrap_or_default();
         g.repeats.remove(&key);
         g.stopped.remove(&key);
         match resolution {
             PermissionResolution::Allowed { .. } => {
                 g.denied.remove(&key);
+                if held {
+                    g.tickets.insert(key, now_ms() + TICKET_TTL_MS);
+                }
             }
             PermissionResolution::Denied { reason } if memo && hold::is_owner_denial(reason.as_deref()) => {
                 g.denied.insert(key, DenyMemo { reason: reason.clone(), at_ms: now_ms() });
@@ -147,7 +182,17 @@ impl Gate {
         for (_, tx) in waiters {
             let _ = tx.send(resolution.clone());
         }
-        true
+        Some(Settled { held })
+    }
+
+    /// A waiter stopped waiting after `approvals.detach_after`: the card stays open with no waiter (held).
+    pub fn detach(&self, id: PermissionId, waiter: u64) {
+        let mut g = self.inner.lock();
+        let Some(key) = g.by_id.get(&id).cloned() else { return };
+        if let Some(p) = g.pending.get_mut(&key) {
+            p.waiters.retain(|(w, _)| *w != waiter);
+            p.held = true;
+        }
     }
 
     /// Forget a card without an answer (cancelled, expired, restart): never a memo.
@@ -167,7 +212,8 @@ impl Gate {
         let empty = match g.pending.get_mut(&key) {
             Some(p) => {
                 p.waiters.retain(|(w, _)| *w != waiter);
-                p.waiters.is_empty()
+                // A held card stays open for the owner with nobody waiting.
+                p.waiters.is_empty() && !p.held
             }
             None => false,
         };
@@ -198,6 +244,19 @@ impl Gate {
     }
 }
 
+/// The signature as shown to people and agents: one line, at most 80 characters.
+pub(crate) fn shown(signature: &str) -> String { signature.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect() }
+
+/// The `HELD:` answer of a detached call: "HELD: waiting for the owner to approve `cargo publish` (card #1a2b3c). …".
+fn timeout_text_held(signature: &str, id: PermissionId) -> String {
+    let card = id.to_string();
+    let short: String = card.chars().filter(|c| c.is_ascii_alphanumeric()).take(6).collect();
+    timeout_text::held(&shown(signature), &format!("#{short}"))
+}
+
+/// Is this denial reason the `HELD:` answer of a detached call (not a denial)?
+pub(crate) fn is_held(reason: Option<&str>) -> bool { reason.is_some_and(|r| r.trim_start().starts_with(hold::HELD_PREFIX)) }
+
 /// Armed while a request waits: if the future is dropped (the turn was cancelled, the MCP call aborted) the waiter
 /// leaves, and the last one out denies the card as `cancelled:`.
 struct WaiterGuard {
@@ -221,15 +280,20 @@ impl Core {
 
     /// [`Core::request_permission`], also saying whether the answer came from the deny memo (instantly, no card):
     /// the Claude Code route words that one with `hold::denied_message`.
-    pub async fn request_permission_ex(self: &Arc<Self>, req: PermissionRequest) -> (PermissionResolution, bool) {
+    ///
+    /// A call still waiting after `approvals.detach_after` answers `Denied` with a reason starting `HELD:` (see
+    /// [`is_held`]); the card stays open and its answer reaches the agent as a message (autonomy.md §5.4).
+    pub async fn request_permission_ex(self: &Arc<Self>, mut req: PermissionRequest) -> (PermissionResolution, bool) {
         let Entered { entry, stop } = self.gate.enter(req.agent, &req.signature, req.id);
         if stop {
             self.stop_turn(req.agent);
         }
         let (id, waiter, rx) = match entry {
             Entry::Memo(reason) => return (PermissionResolution::Denied { reason }, true),
+            Entry::Ticket => return (PermissionResolution::Allowed { scope: PermissionScope::Once }, false),
             Entry::Join { id, waiter, rx } => (id, waiter, rx),
             Entry::Create { waiter, rx } => {
+                crate::approvals::prepare_permission(self, &mut req);
                 if let Err(e) = self.store.upsert_permission(&req) {
                     tracing::warn!("persist permission request: {e}");
                 }
@@ -238,7 +302,19 @@ impl Core {
             }
         };
         let mut guard = WaiterGuard { core: self.clone(), id, waiter, armed: true };
-        let res = rx.await.unwrap_or(PermissionResolution::Denied { reason: Some("the daemon is shutting down".into()) });
+        let shutdown = || PermissionResolution::Denied { reason: Some("the daemon is shutting down".into()) };
+        let res = match crate::approvals::detach_after(self) {
+            None => rx.await.unwrap_or_else(|_| shutdown()),
+            Some(after) => match tokio::time::timeout(after, rx).await {
+                Ok(r) => r.unwrap_or_else(|_| shutdown()),
+                Err(_) => {
+                    // Still waiting: the agent carries on, the card stays open (autonomy.md §5.4).
+                    self.gate.detach(id, waiter);
+                    guard.armed = false;
+                    return (PermissionResolution::Denied { reason: Some(timeout_text_held(&req.signature, id)) }, false);
+                }
+            },
+        };
         guard.armed = false;
         (res, false)
     }
@@ -254,6 +330,16 @@ impl Core {
     }
 
     fn resolve_permission_as(&self, id: PermissionId, resolution: PermissionResolution, memo: bool) -> RpcResult<PermissionRequest> {
+        self.settle_permission(id, resolution, memo, None)
+    }
+
+    /// The timeout took the recommended option (autonomy.md §5.3): marked `decided_by_timeout`, never remembered as a
+    /// denial. `preface`: "The owner didn't answer within 30 minutes, so the harness chose: **Allow once**."
+    pub(crate) fn resolve_permission_by_timeout(&self, id: PermissionId, resolution: PermissionResolution, preface: &str) -> RpcResult<PermissionRequest> {
+        self.settle_permission(id, resolution, false, Some(preface))
+    }
+
+    fn settle_permission(&self, id: PermissionId, resolution: PermissionResolution, memo: bool, by_timeout: Option<&str>) -> RpcResult<PermissionRequest> {
         let p = self.store.get_permission(id)?.ok_or_else(|| RpcError::not_found(format!("permission {id}")))?;
         if p.resolution != PermissionResolution::Pending {
             return Err(RpcError::new(ErrorCode::Conflict, "permission request is already resolved"));
@@ -261,10 +347,32 @@ impl Core {
         if let PermissionResolution::Allowed { scope } = &resolution {
             self.record_approval(*scope, p.agent, p.category, &p.signature);
         }
-        let updated = self.store.resolve_permission(id, resolution.clone())?;
+        let mut updated = p;
+        updated.resolution = resolution.clone();
+        updated.decided_by_timeout = by_timeout.is_some();
+        self.store.upsert_permission(&updated)?;
         self.publish(Event::PermissionResolved(updated.clone()));
-        self.gate.resolve(id, &resolution, memo);
+        if let Some(Settled { held: true }) = self.gate.resolve_ex(id, &resolution, memo) {
+            self.tell_held_outcome(&updated, by_timeout);
+        }
         Ok(updated)
+    }
+
+    /// A held call was answered: nobody waits for it any more, so the agent is told in a message (autonomy.md §5.4).
+    fn tell_held_outcome(&self, p: &PermissionRequest, preface: Option<&str>) {
+        let Ok(info) = self.agent_info(p.agent) else { return };
+        let what = shown(&p.signature);
+        let text = match &p.resolution {
+            PermissionResolution::Allowed { .. } => timeout_text::allowed_later(&what),
+            PermissionResolution::Denied { reason } if preface.is_some() => reason.clone().unwrap_or_default(),
+            PermissionResolution::Denied { reason } => hold::denied_message(&format!("`{what}`"), reason.as_deref()),
+            PermissionResolution::Pending => return,
+        };
+        let text = match preface {
+            Some(pre) if !text.starts_with(pre) => format!("{pre} {text}"),
+            _ => text,
+        };
+        crate::plans::tell_agent(self, &info, &text, &text);
     }
 
     /// Mark a pending request as denied without a human (cancel / expiry). Never remembered.

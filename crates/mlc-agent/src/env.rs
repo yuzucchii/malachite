@@ -557,6 +557,11 @@ pub trait AgentEnv: Send + Sync + 'static {
     /// pending skill load (auto-approved for a harmless skill with no grants, else a card and `Held`). Without it, a
     /// general plan card. Never blocks: a pending card answers `Held`.
     async fn submit_plan(&self, _ctx: &AgentCtx, _plan: PlanInput) -> Result<ToolReply> { Ok(ToolReply::error("plans are not available here")) }
+    /// [`AgentEnv::submit_plan`] with the agent's `if_no_answer` (what an approval timeout takes for a general plan,
+    /// docs/specs/autonomy.md §5.2). The default ignores it.
+    async fn submit_plan_with(&self, ctx: &AgentCtx, plan: PlanInput, _if_no_answer: mlc_protocol::decision::IfNoAnswer) -> Result<ToolReply> {
+        self.submit_plan(ctx, plan).await
+    }
     /// `ask_user`: a validated [`Form`]; posts the card and answers `Held` at once. The answers arrive later as a
     /// system input.
     async fn ask_user(&self, _ctx: &AgentCtx, _form: Form) -> Result<ToolReply> { Ok(ToolReply::error("questions are not available here")) }

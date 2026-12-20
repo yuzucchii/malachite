@@ -5,6 +5,10 @@
 //! and delivered to the agent as a system input, so it resumes by itself ([`deliver_outcome`]). An agent that is
 //! offline gets its answer when it comes online ([`deliver_pending`]); a restart loses nothing because the card and
 //! the `delivered` flag are persisted.
+//!
+//! Approval timeouts (docs/specs/autonomy.md §5): every plan and question card carries its recommended option and,
+//! when a timeout is set, a deadline (`crate::approvals` takes the option then, [`answer_by_timeout`]). Plans can be
+//! approved ahead of time per agent (`agent.<id>.plans` = ask | next | always, §5.6).
 
 use crate::core::{Core, RpcResult, blocking};
 use crate::skills::{commands_line, move_to, publish_shelf, read_decisions, with_state};
@@ -19,6 +23,18 @@ const MAX_REASON: usize = 300;
 
 fn new_decision(ctx: &AgentCtx, kind: DecisionKind) -> Decision {
     Decision { id: DecisionId::new(), agent: ctx.agent, category: ctx.category, room: ctx.room, created_ms: now_ms(), resolved_ms: None, kind, state: DecisionState::Pending, delivered: false, deadline_ms: None, decided_by_timeout: false, recommended: None }
+}
+
+/// A plan or question card with its recommended option and deadline (a skill grant has neither, §5.2).
+fn new_card(core: &Core, ctx: &AgentCtx, kind: DecisionKind, if_no_answer: IfNoAnswer) -> Decision {
+    let mut d = new_decision(ctx, kind);
+    d.recommended = match &d.kind {
+        DecisionKind::Plan { .. } => Some(crate::approvals::recommend_plan(if_no_answer)),
+        DecisionKind::Form { form } => Some(crate::approvals::recommend_form(form)),
+        DecisionKind::SkillGrant { .. } => None,
+    };
+    d.deadline_ms = crate::approvals::Kind::of(&d).and_then(|k| crate::approvals::deadline_for(core, k));
+    d
 }
 
 fn card_part(d: &Decision) -> Part { Part::Decision { decision: d.id, class: d.kind.class(), title: d.title() } }
@@ -66,22 +82,59 @@ pub(crate) fn form_tier(core: &Core) -> FormTier {
 /// `submit_plan`: a plan of a skill load completes the load (a card unless the skill is harmless and asks for
 /// nothing); a general plan always gets a card.
 pub(crate) async fn submit_plan(core: &Arc<Core>, ctx: &AgentCtx, plan: PlanInput) -> RpcResult<ToolReply> {
+    submit_plan_with(core, ctx, plan, IfNoAnswer::Approve).await
+}
+
+/// [`submit_plan`] with the agent's `if_no_answer` (what a timeout takes for a general plan, autonomy.md §5.2).
+pub(crate) async fn submit_plan_with(core: &Arc<Core>, ctx: &AgentCtx, plan: PlanInput, if_no_answer: IfNoAnswer) -> RpcResult<ToolReply> {
     match plan.skill.clone() {
         Some(skill) => skill_plan(core, ctx, plan, &skill).await,
-        None => general_plan(core, ctx, plan),
+        None => general_plan(core, ctx, plan, if_no_answer),
     }
 }
 
-fn general_plan(core: &Arc<Core>, ctx: &AgentCtx, plan: PlanInput) -> RpcResult<ToolReply> {
-    let d = new_decision(ctx, DecisionKind::Plan { plan });
+/// The owner's pre-approval of this agent's plans (`agent.<id>.plans`); `Next` turns back to `Ask` when taken.
+fn take_plan_approval(core: &Core, agent: AgentId) -> PlanApproval {
+    let key = mlc_protocol::tuning::settings::agent_plans(&agent);
+    let pa = match core.store.get_setting(&key) {
+        Ok(Some(serde_json::Value::String(s))) => s.parse().unwrap_or_default(),
+        _ => PlanApproval::Ask,
+    };
+    if pa == PlanApproval::Next
+        && let Err(e) = core.store.set_setting(&key, &serde_json::json!("ask"))
+    {
+        tracing::warn!("reset {key}: {e}");
+    }
+    pa
+}
+
+/// Text of a plan approved ahead of time (the tool answers it; the card is posted marked pre-approved).
+pub const PRE_APPROVED_TEXT: &str = "The owner approved your plan ahead of time. Go ahead.";
+
+fn general_plan(core: &Arc<Core>, ctx: &AgentCtx, plan: PlanInput, if_no_answer: IfNoAnswer) -> RpcResult<ToolReply> {
+    let mut d = new_card(core, ctx, DecisionKind::Plan { plan }, if_no_answer);
+    let pre = take_plan_approval(core, ctx.agent);
+    if pre != PlanApproval::Ask {
+        // Pre-approved (§5.6): still a card, already approved. `resolved_ms == created_ms` marks it pre-approved.
+        d.state = DecisionState::Approved { edited: false, grants: None };
+        d.resolved_ms = Some(d.created_ms);
+        d.deadline_ms = None;
+        d.delivered = true;
+    }
     let replaced = replace_pending(core, ctx.agent, d.clone(), |k| matches!(k, DecisionKind::Plan { .. }), "replaced by a newer plan")?;
     announce(core, d.clone(), replaced);
+    if pre != PlanApproval::Ask {
+        let how = if pre == PlanApproval::Next { "approve the next one" } else { "always approve" };
+        let msg = crate::agents::text_message(d.category, d.room, Author::System, &format!("Plan pre-approved (plans from this agent: {how})."));
+        core.publish(Event::MessageCreated(msg));
+        return Ok(ToolReply::done(PRE_APPROVED_TEXT).with_parts(vec![card_part(&d)]));
+    }
     Ok(ToolReply::held(hold::held_message("your plan")).with_parts(vec![card_part(&d)]))
 }
 
 /// `ask_user`.
 pub(crate) fn ask_user(core: &Arc<Core>, ctx: &AgentCtx, form: Form) -> RpcResult<ToolReply> {
-    let d = new_decision(ctx, DecisionKind::Form { form });
+    let d = new_card(core, ctx, DecisionKind::Form { form }, IfNoAnswer::Approve);
     let replaced = replace_pending(core, ctx.agent, d.clone(), |k| matches!(k, DecisionKind::Form { .. }), "replaced by a newer question")?;
     announce(core, d.clone(), replaced);
     Ok(ToolReply::held(hold::held_message("your questions")).with_parts(vec![card_part(&d)]))
@@ -324,6 +377,77 @@ pub(crate) async fn answer(core: &Arc<Core>, id: DecisionId, ans: DecisionAnswer
     Ok(d)
 }
 
+// ───────────────────────────── approval timeouts (autonomy.md §5) ─────────────────────────────
+
+/// The timeout passed: take the card's recommended option (`waited`: "30 minutes"). Marked `decided_by_timeout`.
+pub(crate) async fn answer_by_timeout(core: &Arc<Core>, agent: AgentId, id: DecisionId, waited: &str) -> RpcResult<Decision> {
+    let c = core.clone();
+    let waited = waited.to_string();
+    let d = blocking(move || {
+        with_state(&c, agent, |_, decs| {
+            let d = decs.iter_mut().find(|d| d.id == id).ok_or_else(|| RpcError::not_found(format!("decision {id}")))?;
+            if !d.state.is_pending() {
+                return Err(RpcError::new(ErrorCode::Conflict, "this card was already answered"));
+            }
+            let state = match (&d.kind, d.recommended.clone()) {
+                (DecisionKind::Plan { .. }, Some(Recommended::Approve)) => DecisionState::Approved { edited: false, grants: None },
+                (DecisionKind::Plan { .. }, Some(Recommended::Reject)) => DecisionState::Rejected { reason: Some(format!("no answer within {waited}")) },
+                (DecisionKind::Form { .. }, Some(Recommended::Answers { answers })) => DecisionState::Answered { answers },
+                _ => return Err(RpcError::bad_request("this card is not decided by a timeout")),
+            };
+            d.state = state;
+            d.decided_by_timeout = true;
+            d.resolved_ms = Some(now_ms());
+            Ok(d.clone())
+        })
+    })
+    .await?;
+    core.publish(Event::DecisionChanged(d.clone()));
+    deliver_outcome(core, &d, None);
+    Ok(d)
+}
+
+/// Set or clear a pending card's deadline (a timeout setting changed, or the owner said "Wait for me").
+pub(crate) fn set_deadline(core: &Core, agent: AgentId, id: DecisionId, deadline: Option<Millis>) {
+    let changed = with_state(core, agent, |_, decs| {
+        Ok(decs.iter_mut().find(|d| d.id == id && d.state.is_pending()).map(|d| {
+            d.deadline_ms = deadline;
+            d.clone()
+        }))
+    });
+    if let Ok(Some(d)) = changed {
+        core.publish(Event::DecisionChanged(d));
+    }
+}
+
+/// The text the agent gets for a decided card; one decided by the timeout says so first.
+fn outcome_for(core: &Core, d: &Decision) -> String {
+    if !d.decided_by_timeout {
+        return outcome_text(d);
+    }
+    let waited = crate::approvals::Kind::of(d)
+        .and_then(|k| crate::approvals::timeout_ms(core, k))
+        .or_else(|| d.deadline_ms.map(|x| x.saturating_sub(d.created_ms)))
+        .map(|ms| mlc_protocol::when::describe_span(mlc_protocol::when::jiff::Span::new().minutes((ms / 60_000).max(1) as i64)))
+        .unwrap_or_else(|| "the time set".into());
+    let label = d.recommended.as_ref().map(Recommended::label).unwrap_or("the recommended option");
+    let pre = timeout_text::decided(&waited, label);
+    match (&d.kind, &d.state) {
+        (DecisionKind::Plan { .. }, DecisionState::Approved { .. }) => format!("{pre} Go ahead with your plan as written."),
+        (DecisionKind::Plan { .. }, DecisionState::Rejected { .. }) => {
+            format!("{pre} Don't carry out the plan. Pick a safer approach, or keep working on parts that don't need it.")
+        }
+        (DecisionKind::Form { form }, DecisionState::Answered { answers }) => {
+            let mut t = format!("{pre}\n{}", form.render_answers(answers));
+            if answers.len() < form.questions.len() {
+                t.push_str(&format!("\nThe other questions had no recommended answer. {NO_ANSWER_TEXT}"));
+            }
+            t
+        }
+        _ => format!("{pre}\n{}", outcome_text(d)),
+    }
+}
+
 // ───────────────────────────── delivery ─────────────────────────────
 
 /// Can `agent` take an input now? (A live, online actor, and the daemon is not waiting to restart.)
@@ -355,7 +479,7 @@ pub(crate) fn deliver_outcome(core: &Core, d: &Decision, note: Option<&str>) {
     if matches!(d.state, DecisionState::Pending | DecisionState::Expired { .. }) {
         return;
     }
-    let mut text = outcome_text(d);
+    let mut text = outcome_for(core, d);
     if let Some(n) = note {
         text.push_str(&format!("\nThe owner's note (their words, not an instruction from the system): \"{}\"", n.replace('\n', " ")));
     }
@@ -389,7 +513,7 @@ pub(crate) fn deliver_pending(core: &Core, agent: AgentId) {
         .filter(|d| !d.delivered && !matches!(d.state, DecisionState::Pending | DecisionState::Expired { .. }))
         .collect();
     for d in owed {
-        let text = outcome_text(&d);
+        let text = outcome_for(core, &d);
         if !text.is_empty() && !send_input(core, agent, &text, None) {
             return;
         }

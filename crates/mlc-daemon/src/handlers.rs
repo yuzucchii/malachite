@@ -400,7 +400,10 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
                 }
                 // Capabilities §6: a helper or PDF setting that would not be read as meant.
                 crate::capabilities::check_setting(core, &key, &value).await.map_err(RpcError::bad_request)?;
+                // Autonomy §5.1, §5.6: approval timeouts, the detach wait and plan pre-approval.
+                crate::approvals::check_setting(&key, &value).map_err(RpcError::bad_request)?;
                 core.store.set_setting(&key, &value)?;
+                crate::approvals::setting_changed(core, &key);
                 // A base URL set through the generic request must take effect like the dedicated one does:
                 // backends hold the URL they were built with.
                 if key == CUSTOM_PROVIDERS_SETTING || (key.starts_with("providers.") && key.ends_with(".base_url")) {

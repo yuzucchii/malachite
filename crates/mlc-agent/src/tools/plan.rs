@@ -8,6 +8,7 @@
 
 use super::{def, obj, ToolRun, TResult};
 use crate::env::{AgentCtx, AgentEnv};
+use mlc_protocol::decision::IfNoAnswer;
 use mlc_protocol::{Form, FormTier, PlanInput, ToolDef};
 use serde_json::{json, Value};
 
@@ -23,10 +24,11 @@ pub(crate) fn defs() -> Vec<ToolDef> {
                     "files": {"type": "array", "items": {"type": "string"}, "maxItems": 8}
                 }, "required": ["what"]}},
                 "skill": {"type": "string", "description": "The skill this plan is for."},
-                "network": {"type": "boolean"}
+                "network": {"type": "boolean"},
+                "if_no_answer": {"type": "string", "enum": ["approve", "reject"], "description": "What happens if the owner doesn't answer in time (default approve). Use reject for a risky plan."}
             }), &["goal", "steps"])),
         def("ask_user",
-            "Ask the owner a few short questions as a card. Returns HELD at once; the answers arrive as a message.",
+            "Ask the owner a few short questions as a card. Returns HELD at once; the answers arrive as a message. Give a question a `recommended` answer when you have one: it is taken if the owner doesn't answer in time.",
             obj(json!({
                 "title": {"type": "string"},
                 "questions": {"type": "array", "minItems": 1, "maxItems": 6, "items": {"type": "object", "properties": {
@@ -63,8 +65,18 @@ pub(crate) fn narrow_ask_user(d: &mut ToolDef, tier: FormTier) {
 pub(crate) async fn run(env: &dyn AgentEnv, ctx: &AgentCtx, name: &str, input: &Value) -> TResult {
     match name {
         "submit_plan" => {
-            let plan = PlanInput::from_tool_input(input)?;
-            let r = env.submit_plan(ctx, plan).await.map_err(|e| format!("{e:#}"))?;
+            let if_no_answer = match input.get("if_no_answer").and_then(Value::as_str).map(|s| s.trim().to_lowercase()) {
+                None => IfNoAnswer::Approve,
+                Some(s) if s == "approve" => IfNoAnswer::Approve,
+                Some(s) if s == "reject" => IfNoAnswer::Reject,
+                Some(other) => return Err(format!("if_no_answer is \"approve\" or \"reject\", not \"{other}\"")),
+            };
+            let mut input = input.clone();
+            if let Some(o) = input.as_object_mut() {
+                o.remove("if_no_answer");
+            }
+            let plan = PlanInput::from_tool_input(&input)?;
+            let r = env.submit_plan_with(ctx, plan, if_no_answer).await.map_err(|e| format!("{e:#}"))?;
             Ok(ToolRun::from_reply(r))
         }
         "ask_user" => {
