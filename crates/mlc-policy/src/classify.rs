@@ -253,6 +253,11 @@ pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String], rules: &RuleSe
         "sysctl" if has("-w") || args.iter().any(|a| a.contains('=')) => return Class::Ask("changes kernel state".into()),
         "ifconfig" if args.len() > 1 => return Class::Ask("changes network configuration".into()),
         "git" => return classify_git(cmd),
+        "mlc" => {
+            if let Some(c) = classify_mlc(cmd) {
+                return c;
+            }
+        }
         "rsync" => {
             if has("-e") || has_prefix("--rsh") || has_prefix("--rsync-path") || args.iter().any(|a| a.starts_with("-e") && !a.starts_with("--")) {
                 return Class::Ask("`rsync -e/--rsync-path` runs a command".into());
@@ -318,6 +323,26 @@ pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String], rules: &RuleSe
         return Class::Ask(format!("runs a local program `{}`", cmd.program));
     }
     Class::Ask(format!("unknown command `{name}`"))
+}
+
+/// `mlc` commands that are the owner's alone (docs/specs/gemini.md G16, `mlc providers enable-api`): installing the
+/// ADK runtime and turning a Google Cloud API on. The CLI refuses them inside an agent too; this says what to do
+/// instead before they run. Other `mlc` commands fall through to the usual rules.
+fn classify_mlc(cmd: &SimpleCommand) -> Option<Class> {
+    let words: Vec<&str> = cmd.args().iter().map(String::as_str).filter(|a| !a.starts_with('-')).collect();
+    // A global option's value (`--socket <path>`) may sit before the subcommand: look for the pair anywhere.
+    let has = |a: &str, b: &str| words.windows(2).any(|w| w == [a, b]);
+    if has("adk", "install") {
+        return Some(Class::Deny(
+            "`mlc adk install` is the owner's command. Instead: tell the owner it is needed (ask_user); they run it in a terminal.".into(),
+        ));
+    }
+    if has("providers", "enable-api") {
+        return Some(Class::Deny(
+            "`mlc providers enable-api` is the owner's command. Instead: tell the owner the Vertex AI API is off; they turn it on from the provider page or a terminal.".into(),
+        ));
+    }
+    None
 }
 
 fn is_remote_spec(a: &str) -> bool {

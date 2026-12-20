@@ -212,3 +212,18 @@ fn round_trips_through_toml() {
     let plain = RuleSet::from_toml_str("[[rule]]\nmatch = \"x\"\ndecision = \"deny\"\n").unwrap();
     assert!(!plain.to_toml_string().contains("block") && !plain.to_toml_string().contains("defaults"));
 }
+
+#[test]
+fn the_owners_mlc_commands_are_refused_with_an_instead_line() {
+    let p = Policy::new();
+    for mode in [PermissionMode::WorkspaceWrite, PermissionMode::FullAuto] {
+        let c = ctx(mode);
+        for cmd in ["mlc adk install", "mlc --socket /tmp/x.sock adk install --force", "env FOO=1 mlc adk install", "mlc providers enable-api google-cloud --yes"] {
+            let why = deny_reason(p.check_command(&c, cmd));
+            assert!(why.contains("is the owner's command. Instead: "), "{cmd}: {why}");
+        }
+    }
+    // Reading the ADK status is not refused outright.
+    let ws = ctx(PermissionMode::FullAuto);
+    assert!(!matches!(p.check_command(&ws, "mlc adk status"), PolicyDecision::Deny { .. }));
+}
