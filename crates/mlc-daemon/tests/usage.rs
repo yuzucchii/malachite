@@ -1,7 +1,8 @@
 //! Usage requests and events end to end (docs/specs/usage.md §3, §5): `Event::UsageChanged` goes only to clients
 //! that announced `usage.v1` (an older client stays connected and never sees it), the status shows the book, each
 //! agent's spend and the caps, pause on warning is validated and kept, and `RefreshUsage` reads OpenRouter's credit
-//! from its `/key` endpoint (a local fake server here) without ever saying the key.
+//! from its `/key` endpoint (a local fake server here) without ever saying the key. Claude Code on an API key books
+//! the dollars its CLI reports and can be capped.
 
 mod provider_common;
 
@@ -16,13 +17,15 @@ const OR_KEY: &str = "sk-or-v1-0123456789abcdef0123456789ab-usag";
 
 fn mock() -> ProviderId { "custom:mock".parse().unwrap() }
 
-async fn agent(h: &Harness) -> AgentInfo {
+async fn agent(h: &Harness) -> AgentInfo { spawn(h, "Alice", mock(), "mock").await }
+
+async fn spawn(h: &Harness, name: &str, provider: ProviderId, model: &str) -> AgentInfo {
     let root = tempfile::Builder::new().prefix("proj").tempdir_in(isolate(None)).unwrap().keep();
     let Response::Category(cat) = h.ok(Request::CreateCategory { name: "demo".into(), root }).await else { panic!("no category") };
     let spec = AgentSpec {
-        name: "Alice".into(),
-        provider: mock(),
-        model: "mock".into(),
+        name: name.into(),
+        provider,
+        model: model.into(),
         system_prompt: None,
         permission_mode: PermissionMode::WorkspaceWrite,
         reasoning_effort: None,
@@ -147,6 +150,47 @@ async fn the_status_shows_the_book_spend_caps_and_pause_on_warning() {
     h.ok(Request::SetPauseOnWarning { on: false, at_pct: None }).await;
     let st = status(&h).await;
     assert_eq!((st.pause_on_warning, st.pause_at_pct), (false, None));
+    h.daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claude_code_on_an_api_key_books_dollars_and_can_be_capped() {
+    isolate(None);
+    let h = Harness::start().await;
+    let cody = spawn(&h, "Cody", ProviderId::ClaudeCode, "").await;
+    let metered = |spent: Option<u64>, source: CostSource| UsageMeter::Metered {
+        input_tokens: 1_000,
+        output_tokens: 200,
+        cached_tokens: 0,
+        spent_micro_usd: spent,
+        cost_source: source,
+        credits_left_micro_usd: None,
+        credit_limit_micro_usd: None,
+    };
+    let mine = |st: &UsageStatus| st.agents.iter().find(|a| a.agent == cody.id).cloned().unwrap();
+
+    // On the sign-in: no dollars, no cap.
+    h.ok(Request::SetSpendCap { scope: CapScope::Default, micro_usd: Some(5_000_000) }).await;
+    testing::record_meter(&h.daemon, cody.id, metered(None, CostSource::None)).await;
+    let st = status(&h).await;
+    assert!(mine(&st).spend.is_zero() && mine(&st).cap_micro_usd.is_none(), "{:?}", mine(&st));
+    assert!(st.providers.iter().all(|r| r.account != "api-key"), "{:?}", st.providers);
+
+    // A session on an API key reports what it cost: those are dollars, on the key's account, and the default cap
+    // applies from then on.
+    testing::record_meter(&h.daemon, cody.id, metered(Some(1_250_000), CostSource::Provider)).await;
+    let st = status(&h).await;
+    assert_eq!((mine(&st).spend.micro_usd, mine(&st).spend.estimated, mine(&st).cap_micro_usd), (1_250_000, false, Some(5_000_000)));
+    let book = st.providers.iter().find(|r| r.provider == ProviderId::ClaudeCode && r.account == "api-key").expect("the key's dollars are booked");
+    let UsageMeter::Metered { input_tokens, spent_micro_usd, cost_source, .. } = &book.meter else { panic!("{book:?}") };
+    assert_eq!((*input_tokens, *spent_micro_usd, *cost_source), (1_000, Some(1_250_000), CostSource::Provider));
+    assert!(mine(&st).hold.is_none());
+
+    // A cap below what it spent stops it.
+    h.ok(Request::SetSpendCap { scope: CapScope::Agent(cody.id), micro_usd: Some(1_000_000) }).await;
+    let hold = mine(&status(&h).await).hold.expect("stopped at its cap");
+    assert_eq!((hold.reason, hold.account.as_str()), (usage::HoldReason::SpendCap, "api-key"));
+    assert_eq!(hold.note.as_deref(), Some("Stopped at its $1.00 cap: $1.25 spent"));
     h.daemon.shutdown().await;
 }
 

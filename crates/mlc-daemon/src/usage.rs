@@ -3,7 +3,8 @@
 //! * **The book** (`book`): the latest [`UsageReport`] of each provider account (a subscription's windows, a key's
 //!   tokens and dollars), and a ring of turn times per account for "N turns in the last 5 h (estimate)".
 //! * **Spend** per agent, on `AgentMeta.spend`: the provider's cost when it reports one, else the catalog price ×
-//!   tokens (marked estimated). Subscriptions record no dollars.
+//!   tokens (marked estimated). Subscriptions record no dollars, except a session that ran on an API key (the `claude`
+//!   CLI reports dollars only then): its dollars go on [`API_KEY_ACCOUNT`] and the agent pays per token from then on.
 //! * **Holds** (`holds`): a provider's limit holds the whole account (every agent on that login), kept in the setting
 //!   `usage.hold.<provider>.<account>` and mirrored on each agent's `AgentMeta.hold`; a dollar cap holds one agent.
 //!   A held agent's deliveries are parked ([`park`], asked by `send_delivery`) and handed over in order at the resume.
@@ -130,6 +131,14 @@ fn wake(core: &Core) { core.usage.wake.notify_one(); }
 /// Subscriptions (the ChatGPT sign-in, the claude CLI) are paid per window, not per token: no dollars, no caps.
 pub(crate) fn is_subscription(p: &ProviderId) -> bool { !p.uses_api_keys() }
 
+/// The account of a subscription provider's sessions that ran on an API key (the `claude` CLI with an Anthropic key):
+/// their dollars are booked there, not on the subscription.
+pub(crate) const API_KEY_ACCOUNT: &str = "api-key";
+
+/// It pays per token, so its dollars and caps mean something: an API-key provider, or a subscription provider whose
+/// sessions ran on an API key and booked dollars (decided by what its meters said, per agent).
+fn pays_per_token(info: &AgentInfo) -> bool { !is_subscription(&info.spec.provider) || info.meta.spend.micro_usd > 0 }
+
 /// The account an agent's requests count against: the subscription, else its pinned key slot, else the provider's
 /// active one. Reads the key store once per provider (blocking); callers on the runtime use [`account_of`].
 fn account_now(core: &Core, provider: &ProviderId, pinned: Option<&str>) -> String {
@@ -228,12 +237,14 @@ async fn book_pending(core: &Arc<Core>) {
     for p in work {
         match p {
             Pending::Turn { agent, provider, key, at } => {
-                let account = account_of(core, &provider, key.as_deref()).await;
+                // A subscription provider's agent that booked dollars runs on an API key: its turns count there.
+                let on_key = is_subscription(&provider) && crate::tuning::load_meta(core, agent).spend.micro_usd > 0;
+                let account = if on_key { API_KEY_ACCOUNT.to_string() } else { account_of(core, &provider, key.as_deref()).await };
                 let report = book::count_turn(&mut inner(core), (provider.clone(), account), at, now(core));
                 if let Some(r) = report {
                     core.publish(Event::UsageChanged(r));
                 }
-                if !is_subscription(&provider) && agent_exists(core, agent) {
+                if (on_key || !is_subscription(&provider)) && agent_exists(core, agent) {
                     crate::tuning::update_meta(core, agent, |m| m.spend.turns = m.spend.turns.saturating_add(1));
                     publish_agent(core, agent);
                 }
@@ -300,8 +311,13 @@ pub(crate) async fn record_meter(core: &Arc<Core>, agent: AgentId, meter: UsageM
     match meter {
         UsageMeter::Metered { input_tokens, output_tokens, cached_tokens, spent_micro_usd, cost_source, credits_left_micro_usd, credit_limit_micro_usd } => {
             let tokens = book::Tokens { input: input_tokens, output: output_tokens, cached: cached_tokens };
-            let cost = if is_subscription(&provider) {
-                // The CLI's `total_cost_usd` is a list price, not what the owner pays.
+            // A subscription's session that ran on an API key: the `claude` CLI reports its own dollars only then.
+            let on_key = is_subscription(&provider) && cost_source == CostSource::Provider && spent_micro_usd.is_some();
+            let key: Key = if on_key { (provider.clone(), API_KEY_ACCOUNT.to_string()) } else { key };
+            let cost = if on_key {
+                spent_micro_usd.map(|s| (s, CostSource::Provider))
+            } else if is_subscription(&provider) {
+                // Without a key, the CLI's `total_cost_usd` is a list price, not what the owner pays.
                 None
             } else {
                 match spent_micro_usd {
@@ -529,7 +545,7 @@ fn status(core: &Arc<Core>, agent: Option<AgentId>) -> RpcResult<UsageStatus> {
         .map(|i| AgentUsage {
             agent: i.id,
             spend: i.meta.spend,
-            cap_micro_usd: if is_subscription(&i.spec.provider) { None } else { caps.agent_cap(&i.id) },
+            cap_micro_usd: if pays_per_token(&i) { caps.agent_cap(&i.id) } else { None },
             hold: i.meta.hold,
         })
         .collect();
@@ -691,5 +707,36 @@ mod tests {
     fn subscriptions_are_the_sign_in_and_the_cli() {
         assert!(is_subscription(&ProviderId::ClaudeCode) && is_subscription(&ProviderId::OpenAi));
         assert!(!is_subscription(&ProviderId::OpenRouter) && !is_subscription(&ProviderId::Custom("mock".into())));
+    }
+
+    #[test]
+    fn a_subscription_agent_pays_per_token_once_its_sessions_spent_dollars() {
+        let spec = |provider: ProviderId| AgentSpec {
+            name: "a".into(),
+            provider,
+            model: String::new(),
+            system_prompt: None,
+            permission_mode: PermissionMode::WorkspaceWrite,
+            reasoning_effort: None,
+            tuning: Default::default(),
+        };
+        let info = |provider: ProviderId| AgentInfo {
+            id: AgentId::new(),
+            category: CategoryId::new(),
+            room: Room::channel(ChannelId::new()),
+            spec: spec(provider),
+            state: AgentState::Idle,
+            branch: String::new(),
+            workdir: Default::default(),
+            input_tokens: 0,
+            output_tokens: 0,
+            created_ms: 0,
+            meta: Default::default(),
+        };
+        let mut cli = info(ProviderId::ClaudeCode);
+        assert!(!pays_per_token(&cli), "a sign-in pays per window");
+        cli.meta.spend.micro_usd = 1;
+        assert!(pays_per_token(&cli), "a session on an API key booked dollars");
+        assert!(pays_per_token(&info(ProviderId::OpenRouter)));
     }
 }

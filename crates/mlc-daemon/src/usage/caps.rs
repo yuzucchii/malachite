@@ -1,9 +1,10 @@
 //! Dollar caps (docs/specs/usage.md §1, §4): per agent, per swarm (a spawn tree: its root and everything the root
 //! spawned, together), and a default for every API-metered agent without its own. Reaching one stops the agent with a
 //! cap hold and no reset time ("Stopped at its $5.00 cap: $5.03 spent"); raising the cap and resuming continues.
-//! Subscriptions have no dollars and no caps.
+//! Subscriptions have no dollars and no caps, unless their sessions ran on an API key and booked dollars (Claude Code
+//! with an Anthropic key).
 
-use super::{account_of, holds, inner, is_subscription, now};
+use super::{API_KEY_ACCOUNT, account_of, holds, inner, is_subscription, now, pays_per_token};
 use crate::core::{Core, RpcResult};
 use mlc_protocol::usage::{self, CapScope, HoldReason, SpendCaps, UsageHold};
 use mlc_protocol::*;
@@ -47,7 +48,7 @@ fn breach(core: &Core, agent: AgentId) -> Option<(String, Vec<AgentId>)> {
     }
     let infos = core.list_agents(None).ok()?;
     let me = infos.iter().find(|i| i.id == agent)?;
-    if is_subscription(&me.spec.provider) {
+    if !pays_per_token(me) {
         return None;
     }
     let spent = me.meta.spend.micro_usd;
@@ -64,7 +65,7 @@ fn breach(core: &Core, agent: AgentId) -> Option<(String, Vec<AgentId>)> {
     let cap = *caps.swarms.get(&root)?;
     let members: Vec<&AgentInfo> = infos.iter().filter(|i| root_of(&parents, i.id) == root).collect();
     let spent = members.iter().map(|i| i.meta.spend.micro_usd).fold(0u64, u64::saturating_add);
-    (spent >= cap).then(|| (swarm_notice(cap, spent), members.iter().filter(|i| !is_subscription(&i.spec.provider)).map(|i| i.id).collect()))
+    (spent >= cap).then(|| (swarm_notice(cap, spent), members.iter().filter(|i| pays_per_token(i)).map(|i| i.id).collect()))
 }
 
 /// The cap `agent` is still over ("Stopped at its $5.00 cap: $5.03 spent"), if any.
@@ -81,7 +82,12 @@ pub(super) async fn enforce(core: &Arc<Core>, agent: AgentId) -> Option<String> 
             continue;
         }
         let Ok(info) = core.agent_info(id) else { continue };
-        let account = account_of(core, &info.spec.provider, info.spec.tuning.key.as_deref()).await;
+        // A subscription provider's agent pays per token only on an API key.
+        let account = if is_subscription(&info.spec.provider) {
+            API_KEY_ACCOUNT.to_string()
+        } else {
+            account_of(core, &info.spec.provider, info.spec.tuning.key.as_deref()).await
+        };
         let mut hold = UsageHold::new(info.spec.provider.clone(), account, HoldReason::SpendCap, now);
         hold.note = Some(note.clone());
         let line = holds::describe(&info.spec.name, &hold, now);
@@ -115,7 +121,7 @@ pub(super) async fn set(core: &Arc<Core>, scope: CapScope, micro_usd: Option<u64
     inner(core).caps = Some(caps);
     // Removing a cap can bring a lower one into force (the default, the swarm's).
     let agents = core.list_agents(None)?;
-    for a in agents.iter().filter(|a| !is_subscription(&a.spec.provider) && a.meta.hold.is_none()) {
+    for a in agents.iter().filter(|a| pays_per_token(a) && a.meta.hold.is_none()) {
         enforce(core, a.id).await;
     }
     Ok(())
