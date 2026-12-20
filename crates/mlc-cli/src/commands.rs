@@ -98,6 +98,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
     let kind = match &cli.cmd {
         // Downloading a release or waiting for a probation takes longer than a one-shot command may.
         Cmd::Update { cmd } => update::kind(cmd),
+        Cmd::Adk { cmd } => crate::adk::kind(cmd),
         other => lifetime::kind_of(other),
     };
     ctx.clock.arm(kind);
@@ -122,6 +123,7 @@ async fn run_cmd(ctx: &Ctx, cmd: Cmd) -> Result<i32> {
         // Neither needs mlcd or sub-zero to be up: they say what they can reach.
         Cmd::Version => version::cmd_version(ctx).await,
         Cmd::Update { cmd } => update::cmd_update(ctx, cmd).await,
+        Cmd::Adk { cmd } => crate::adk::run(ctx, cmd).await,
         // Names only: nothing to ask mlcd.
         Cmd::Ch {
             cmd: ChCmd::Icon { list: true, .. },
@@ -411,7 +413,8 @@ async fn dispatch(ctx: &Ctx, c: &Client, cmd: Cmd) -> Result<i32> {
         | Cmd::Subzero { .. }
         | Cmd::Sz { .. }
         | Cmd::Version
-        | Cmd::Update { .. } => {
+        | Cmd::Update { .. }
+        | Cmd::Adk { .. } => {
             unreachable!("handled in run")
         }
     }

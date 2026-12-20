@@ -65,6 +65,11 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: crate::update::UpdateCmd,
     },
+    /// Google's ADK runtime for agents on hosted:google-adk: install (a person's command) and status.
+    Adk {
+        #[command(subcommand)]
+        cmd: crate::adk::AdkCmd,
+    },
     /// Sign in to a provider (opens the browser for OAuth).
     Login {
         /// openai | xai | claude-code | custom:<name>

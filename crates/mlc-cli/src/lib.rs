@@ -12,6 +12,7 @@
 //! 10 minutes without activity, `--for` overrides both, and `mlc mcp` ends with
 //! its stdin, its parent or its mlcd connection.
 
+pub mod adk;
 pub mod agentx;
 pub mod chat;
 pub mod cli;
