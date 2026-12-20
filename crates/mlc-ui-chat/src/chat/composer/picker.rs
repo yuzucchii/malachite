@@ -8,18 +8,29 @@
 //! §4, §5, §12): the effort rows are `ReasoningCaps::choices()`, the Thinking
 //! switch exists where a model can be switched off and has no levels, the Fast
 //! switch where `caps.fast` is set. Nothing here lists levels per provider.
+//!
+//! What a model can do (docs/specs/capabilities.md §1, §7): each row shows compact capability badges from
+//! `AppStore::resolve_local` (cached, and only for the rows in view): what the model does itself in full colour, what
+//! Malachite provides dimmer. A row shows as many as fit beside its words (at most four in the narrow layout), the
+//! native ones first, and counts the rest ("+3"); its tooltip lists every capability. Filter chips under the search field (Vision, Files, …, Free) keep the models that do all of them
+//! natively; like a query they look through every model and open every section. Search terms also match what a model
+//! does ("vision", "pdf", "web", "free").
 use super::*;
-use gpui::{ClickEvent, Hsla, MouseButton, ScrollStrategy, UniformListScrollHandle, relative, uniform_list};
+use gpui::{AnyView, ClickEvent, Hsla, MouseButton, ScrollStrategy, UniformListScrollHandle, relative, uniform_list};
+use mlc_protocol::capability::{Capability, ResolvedCapabilities};
 use mlc_protocol::providers as providers_catalog;
 use mlc_protocol::reasoning::{ReasoningCaps, effort_label};
 use mlc_protocol::{ModelInfo, ModelPrice, PermissionMode, ProviderState};
-use mlc_ui_kit::Switch;
-use mlc_ui_state::{ManageAction, ModelAccount, StoreState, is_unsupported};
+use mlc_ui_kit::{CapBadge, Chip, Switch, cap_glyph};
+use mlc_ui_state::{CapChip, CapFilter, CapState, ManageAction, ModelAccount, StoreState, capability_words, is_unsupported, matches_capability_word, picker_chips, summary};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 /// Height of every row of the list (a uniform list lays out only the visible ones).
 const ROW_H: f32 = 42.;
+
+/// Capability badges a row shows in the narrow layout; the rest are counted ("+2").
+const NARROW_CAPS: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Group {
@@ -45,8 +56,12 @@ impl ListScroll {
 struct ListKey {
     query: String,
     group: Group,
+    /// The capability filters that are on, in `CapFilter::ALL` order.
+    filters: Vec<CapFilter>,
     /// `StoreState::meta_revision`: models, favorites, accounts.
     meta: u64,
+    /// `AppStore::capability_revision`: what Malachite provides (filters and capability words look at it).
+    caps: u64,
     /// Bumped when a vendor section is opened or closed.
     sections: u64,
 }
@@ -65,6 +80,8 @@ pub(super) struct Picker {
     /// Vendor sections that are open (`vendor:<slug>`); the rest are collapsed.
     expanded: HashSet<String>,
     sections: u64,
+    /// Capability filters that are on, in `CapFilter::ALL` order (all must match). Each opening starts without.
+    filters: Vec<CapFilter>,
     /// The last listing: filtering 477 models happens once per query, not once per frame.
     cache: RefCell<Option<(ListKey, Rc<Listing>)>>,
 }
@@ -82,8 +99,13 @@ pub(super) enum Entry {
 #[derive(Debug)]
 pub(super) struct Listing {
     pub(super) entries: Vec<Entry>,
-    /// A query is typed: every section is open and the headers are labels, not stops.
+    /// A query is typed or a filter is on: every section is open and the headers are labels, not stops.
     pub(super) searching: bool,
+    /// Models listed (those of closed sections too).
+    pub(super) models: usize,
+    /// Per `CapFilter::ALL`: how many models would be listed with that filter on too (with the query and the filters
+    /// on now; a filter that is on counts what is listed).
+    pub(super) filter_counts: [usize; CapFilter::ALL.len()],
 }
 
 impl Listing {
@@ -163,32 +185,56 @@ fn vendor_mark_key(slug: &str) -> String {
 
 fn vendor_key(slug: &str) -> String { format!("vendor:{slug}") }
 
-/// Build the list from the store's models (in their own order). One pass over the models per query.
+/// The search word for models that cost nothing.
+const FREE_WORD: &str = "free";
+
+/// A search term that names something a model can do ("vision", "pdf", "web", "free"): it also matches the models that
+/// do it themselves. Terms shorter than three letters never do (they would match every model).
+fn names_a_capability(term: &str) -> bool {
+    term.chars().count() >= 3
+        && (FREE_WORD.starts_with(term) || Capability::ALL.into_iter().any(|c| capability_words(c).iter().any(|w| w.starts_with(term))))
+}
+
+/// One lowercase search term against a model: its names (`hay`), else (for a capability word) what it does natively,
+/// else "free" for a model that costs nothing.
+fn term_matches(term: &str, by_capability: bool, hay: &str, m: &ModelInfo, caps: &ResolvedCapabilities) -> bool {
+    hay.contains(term) || (by_capability && (matches_capability_word(caps, term) || (FREE_WORD.starts_with(term) && CapFilter::Free.matches(m, caps))))
+}
+
+/// Build the list from the store's models (in their own order). One pass over the models per query: `resolve` says
+/// what each model can do (`AppStore::resolve_local`, cached) for the filters, the capability words and the counts.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_listing(
     models: &[ModelInfo],
     accounts: &[ModelAccount],
     favorites: &[String],
     group: &Group,
     query: &str,
+    filters: &[CapFilter],
     expanded: &HashSet<String>,
+    resolve: &dyn Fn(&ModelInfo) -> ResolvedCapabilities,
 ) -> Listing {
     let q = query.trim().to_lowercase();
-    let searching = !q.is_empty();
     let terms: Vec<&str> = q.split_whitespace().collect();
+    let by_capability: Vec<bool> = terms.iter().map(|t| names_a_capability(t)).collect();
+    // A query or a filter looks through every model: past the favorites, into every section.
+    let searching = !terms.is_empty() || !filters.is_empty();
     let mut provider_names: Vec<(&ProviderId, String)> = Vec::new();
     let mut vendor_names: HashMap<String, String> = HashMap::new();
     let mut favs: Vec<(usize, &ModelInfo)> = Vec::new();
     let mut rest: Vec<&ModelInfo> = Vec::new();
+    let mut filter_counts = [0; CapFilter::ALL.len()];
     for m in models {
+        // Favorites count every model: turning a filter on looks past them.
         let visible = match group {
-            Group::Favorites => searching || favorites.contains(&m.id),
+            Group::Favorites | Group::All => true,
             Group::Account(id) => accounts.iter().any(|a| a.id == *id && a.provider == m.provider),
             Group::Provider(p) => m.provider == *p,
-            Group::All => true,
         };
         if !visible {
             continue;
         }
+        let caps = resolve(m);
         if !terms.is_empty() {
             let name = match provider_names.iter().find(|(p, _)| **p == m.provider) {
                 Some((_, n)) => n.clone(),
@@ -201,9 +247,20 @@ pub(super) fn build_listing(
             let slug = vendor_slug(m);
             let vendor = vendor_names.entry(slug.clone()).or_insert_with(|| vendor_label(&slug));
             let hay = format!("{name} {} {} {} {slug} {vendor}", m.provider, m.display_name, m.id).to_lowercase();
-            if !terms.iter().all(|t| hay.contains(t)) {
+            if !terms.iter().zip(&by_capability).all(|(t, by)| term_matches(t, *by, &hay, m, &caps)) {
                 continue;
             }
+        }
+        if !CapFilter::matches_all(filters, m, &caps) {
+            continue;
+        }
+        for (n, f) in filter_counts.iter_mut().zip(CapFilter::ALL) {
+            if f.matches(m, &caps) {
+                *n += 1;
+            }
+        }
+        if *group == Group::Favorites && !searching && !favorites.contains(&m.id) {
+            continue;
         }
         match favorites.iter().position(|id| id == &m.id) {
             Some(n) => favs.push((n, m)),
@@ -211,6 +268,7 @@ pub(super) fn build_listing(
         }
     }
     favs.sort_by_key(|(n, _)| *n);
+    let listed = favs.len() + rest.len();
     let mut entries: Vec<Entry> = favs.into_iter().map(|(_, m)| Entry::Model(m.clone())).collect();
     let mut by_vendor: Vec<(String, Vec<&ModelInfo>)> = Vec::new();
     let mut vendor_at: HashMap<String, usize> = HashMap::new();
@@ -239,7 +297,30 @@ pub(super) fn build_listing(
             entries.extend(list.into_iter().map(|m| Entry::Model(m.clone())));
         }
     }
-    Listing { entries, searching }
+    Listing { entries, searching, models: listed, filter_counts }
+}
+
+/// "1 model", "12 models".
+fn plural(n: usize, word: &str) -> String { if n == 1 { format!("1 {word}") } else { format!("{n} {word}s") } }
+
+/// "Vision", "Vision and Tools", "Vision, Tools and Free".
+fn and_list(words: &[&str]) -> String {
+    match words {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    }
+}
+
+/// What an empty list says when filters are on.
+fn no_match_text(query: &str, filters: &[CapFilter]) -> String {
+    let names: Vec<&str> = filters.iter().map(|f| f.label()).collect();
+    let query = query.trim();
+    if query.is_empty() {
+        format!("No models match {}.", and_list(&names))
+    } else {
+        format!("No models match “{query}” with {}.", and_list(&names))
+    }
 }
 
 // ───────────────────────────── reasoning and fast ─────────────────────────────
@@ -396,15 +477,18 @@ fn usd(v: f64) -> String {
     format!("${text}")
 }
 
-fn fmt_price(p: &ModelPrice) -> Option<(String, Tone)> {
+/// "$3 / $15 per M" for a million tokens in and out; `short`: "$3/$15" (the narrow picker's rows).
+fn fmt_price(p: &ModelPrice, short: bool) -> Option<(String, Tone)> {
     if p.is_free() {
         return Some(("Free".into(), Tone::Accent));
     }
-    Some((format!("{} / {} per M", usd(p.input?), usd(p.output?)), Tone::Muted))
+    let (input, output) = (usd(p.input?), usd(p.output?));
+    Some((if short { format!("{input}/{output}") } else { format!("{input} / {output} per M") }, Tone::Muted))
 }
 
-/// The line under a model's name.
-pub(super) fn badges(m: &ModelInfo) -> Vec<(String, Tone)> {
+/// The words on the line under a model's name: context, price and IQ (what it can do are badges, [`row_caps`]).
+/// `narrow`: the short price, leaving room for the badges.
+pub(super) fn badges(m: &ModelInfo, narrow: bool) -> Vec<(String, Tone)> {
     let mut out = Vec::new();
     if m.caps.tools == Some(false) {
         out.push(("Cannot run agents".to_owned(), Tone::Warn));
@@ -412,30 +496,151 @@ pub(super) fn badges(m: &ModelInfo) -> Vec<(String, Tone)> {
     if m.context_window > 0 {
         out.push((fmt_context(m.context_window), Tone::Muted));
     }
-    out.extend(m.caps.price.as_ref().and_then(fmt_price));
-    if m.caps.tools == Some(true) {
-        out.push(("Tools".into(), Tone::Muted));
-    }
-    if m.caps.vision {
-        out.push(("Vision".into(), Tone::Muted));
-    }
-    let reasoning = reasoning_of(m);
-    match reasoning.efforts.len() {
-        _ if !reasoning.supported => {}
-        0 => out.push(("Thinking".into(), Tone::Muted)),
-        1 => out.push(("1 level".into(), Tone::Muted)),
-        n => out.push((format!("{n} levels"), Tone::Muted)),
-    }
+    out.extend(m.caps.price.as_ref().and_then(|p| fmt_price(p, narrow)));
     if let Some(i) = m.caps.intelligence.filter(|i| i.is_finite()) {
         out.push((format!("IQ {i:.0}"), Tone::Muted));
     }
     out
 }
 
-fn model_tip(m: &ModelInfo) -> String {
-    let mut parts = vec![format!("{} · {}", m.display_name, m.id)];
-    parts.extend(badges(m).into_iter().map(|(t, _)| t));
-    parts.join(" · ")
+/// The capability badges of a row with room for `room` of them, and how many more there are: what the model does
+/// itself and what Malachite provides (reads, makes, web, does). When some do not fit, the native ones go first.
+pub(super) fn row_caps(mut chips: Vec<CapChip>, room: usize) -> (Vec<CapChip>, usize) {
+    if chips.len() <= room {
+        return (chips, 0);
+    }
+    chips.sort_by_key(|c| c.state != CapState::Native);
+    let more = chips.len() - room;
+    chips.truncate(room);
+    (chips, more)
+}
+
+/// How many of a row's `total` badges it has room for: at most `cap`, and no more than fit in `room` (the second
+/// line's width left after the words), beside the "+n" (`more_w` wide) that counts the rest. Each badge is `side`
+/// wide with `gap` before the next. `None`: the list has no width yet (its first row is measured), so only `cap`.
+pub(super) fn badges_shown(total: usize, cap: usize, room: Option<Pixels>, side: Pixels, gap: Pixels, more_w: Pixels) -> usize {
+    let Some(room) = room else { return total.min(cap) };
+    if total <= cap && (side + gap) * total as f32 <= room + gap {
+        return total;
+    }
+    let fit = ((room - more_w) / (side + gap)).floor().max(0.) as usize;
+    fit.min(cap).min(total)
+}
+
+/// The kit's look for a state of the store's view-model (the same three).
+fn badge_state(s: CapState) -> mlc_ui_kit::CapState {
+    match s {
+        CapState::Native => mlc_ui_kit::CapState::Native,
+        CapState::Provided => mlc_ui_kit::CapState::Provided,
+        CapState::Unavailable => mlc_ui_kit::CapState::Unavailable,
+    }
+}
+
+/// One compact badge of row `row`, `side` pixels square; what Malachite provides is dimmer than what the model does
+/// itself. Selector `model-cap-<row>-<slug>-<native|provided>` (tests).
+fn cap_icon(row: usize, chip: CapChip, side: Pixels) -> Div {
+    let (slug, state) = (chip.slug, chip.state);
+    let mut badge = CapBadge::new(slug, badge_state(state)).label(chip.label).compact(true).size(side);
+    if let Some(tool) = chip.tool {
+        badge = badge.tool(tool);
+    }
+    if let Some(note) = chip.note {
+        badge = badge.note(note);
+    }
+    div()
+        .flex_none()
+        .flex()
+        .debug_selector(move || format!("model-cap-{row}-{slug}-{}", state.slug()))
+        .when(state == CapState::Provided, |d| d.opacity(0.7))
+        .child(badge)
+}
+
+/// What a row's tooltip says: the model, its numbers, then every capability by who does it.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct ModelTip {
+    pub(super) title: String,
+    /// "1M context · $3 / $15 per M · IQ 55 · 3 reasoning levels".
+    pub(super) facts: Option<String>,
+    /// "Native: images, tools", "Malachite: web search (Brave Search)", "Unavailable: audio".
+    pub(super) caps: Vec<String>,
+    /// Muted lines at the end (an estimate, a model that cannot be changed).
+    pub(super) notes: Vec<String>,
+}
+
+pub(super) fn model_tip(m: &ModelInfo, r: &ResolvedCapabilities) -> ModelTip {
+    let mut facts = Vec::new();
+    if m.caps.tools == Some(false) {
+        facts.push("Cannot run agents".to_owned());
+    }
+    if m.context_window > 0 {
+        facts.push(format!("{} context", fmt_context(m.context_window)));
+    }
+    facts.extend(m.caps.price.as_ref().and_then(|p| fmt_price(p, false)).map(|(t, _)| t));
+    if let Some(i) = m.caps.intelligence.filter(|i| i.is_finite()) {
+        facts.push(format!("IQ {i:.0}"));
+    }
+    let reasoning = reasoning_of(m);
+    match reasoning.efforts.len() {
+        _ if !reasoning.supported => {}
+        0 => {}
+        n => facts.push(plural(n, "reasoning level")),
+    }
+    ModelTip {
+        title: format!("{} · {}", m.display_name, m.id),
+        facts: (!facts.is_empty()).then(|| facts.join(" · ")),
+        caps: summary(r).split(" · ").map(str::to_owned).collect(),
+        notes: Vec::new(),
+    }
+}
+
+impl ModelTip {
+    fn build(self) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+        move |_, cx| {
+            let tip = self.clone();
+            cx.new(|_| tip).into()
+        }
+    }
+}
+
+impl Render for ModelTip {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A delayed hover tip must not cover menu actions (as in the kit's `Tooltip`).
+        if window.context_stack().iter().any(|key| key.contains("ContextMenu")) {
+            return div();
+        }
+        let t = cx.theme();
+        let c = &t.colors;
+        let line = |text: &str| -> Div {
+            match text.split_once(": ") {
+                Some((state, list)) => row()
+                    .items_start()
+                    .gap(px(4.))
+                    .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(c.text).child(format!("{state}:")))
+                    .child(div().min_w_0().text_color(c.text_muted).child(list.to_owned())),
+                None => div().text_color(c.text_muted).child(text.to_owned()),
+            }
+        };
+        div().pl(px(8.)).pt(px(6.)).child(
+            column()
+                .debug_selector(|| "model-tip".into())
+                .max_w(px(420.))
+                .gap(px(2.))
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(t.metrics.radius_sm + px(2.))
+                .bg(c.elevated)
+                .border_1()
+                .border_color(c.border_strong)
+                .shadow_md()
+                .text_size(t.metrics.text_sm)
+                .text_color(c.text)
+                .font(t.ui_font())
+                .child(div().font_weight(FontWeight::MEDIUM).child(self.title.clone()))
+                .when_some(self.facts.clone(), |d, f| d.child(div().text_size(t.metrics.text_xs).text_color(c.text_muted).child(f)))
+                .child(column().pt(px(3.)).gap(px(1.)).text_size(t.metrics.text_xs).children(self.caps.iter().map(|l| line(l))))
+                .children(self.notes.iter().map(|n| div().pt(px(3.)).text_size(t.metrics.text_xs).text_color(c.text_faint).child(n.clone()))),
+        )
+    }
 }
 
 // ───────────────────────────── accounts and providers ─────────────────────────────
@@ -469,7 +674,7 @@ fn mark(p: &ProviderId, size: f32, cx: &App) -> AnyElement { mlc_ui_kit::provide
 /// The provider's mark; with several accounts of it (mock only) a badge names the selected one.
 pub(super) fn account_icon(provider: &ProviderId, selected: Option<&ModelAccount>, accounts: &[ModelAccount], mock: bool, cx: &App) -> Div {
     let c = &cx.theme().colors;
-    let multi = mock && accounts.iter().filter(|acc| &acc.provider == provider).nth(1).is_some();
+    let multi = multi_account(provider, accounts, mock);
     row()
         .relative()
         .flex_none()
@@ -497,6 +702,11 @@ pub(super) fn account_icon(provider: &ProviderId, selected: Option<&ModelAccount
                     .child(badge(provider, &acc.label)),
             )
         })
+}
+
+/// Several accounts of `provider` (mock only): its mark is wider and carries a badge.
+fn multi_account(provider: &ProviderId, accounts: &[ModelAccount], mock: bool) -> bool {
+    mock && accounts.iter().filter(|acc| &acc.provider == provider).nth(1).is_some()
 }
 
 fn badge(provider: &ProviderId, label: &str) -> String {
@@ -532,20 +742,60 @@ fn update_error(e: &str) -> String {
 }
 
 impl ChatWidget {
-    /// The rows of the open picker, rebuilt only when the query, the group, the store's models, favorites
-    /// and accounts or an opened section changed.
+    /// The rows of the open picker, rebuilt only when the query, the group, the filters, the store's models,
+    /// favorites and accounts, what Malachite provides or an opened section changed.
     pub(super) fn listing(&self, cx: &App) -> Option<Rc<Listing>> {
         let p = self.compose.picker.as_ref()?;
         let s = self.store.read(cx);
         let query = self.compose.search.read(cx).text().trim().to_owned();
-        let key = ListKey { query, group: p.group.clone(), meta: s.meta_revision, sections: p.sections };
+        let key = ListKey {
+            query,
+            group: p.group.clone(),
+            filters: p.filters.clone(),
+            meta: s.meta_revision,
+            caps: s.capability_revision(),
+            sections: p.sections,
+        };
         let hit = p.cache.borrow().as_ref().filter(|(k, _)| *k == key).map(|(_, l)| l.clone());
         if hit.is_some() {
             return hit;
         }
-        let listing = Rc::new(build_listing(&s.models, &accounts(s), &s.prefs.favorite_models, &key.group, &key.query, &p.expanded));
+        let resolve = |m: &ModelInfo| s.resolve_local(m);
+        let listing =
+            Rc::new(build_listing(&s.models, &accounts(s), &s.prefs.favorite_models, &key.group, &key.query, &key.filters, &p.expanded, &resolve));
         *p.cache.borrow_mut() = Some((key, listing.clone()));
         Some(listing)
+    }
+
+    /// Turn capability filter `f` on or off. The list starts over at the top; a click (not the keyboard) gives the
+    /// search field its focus back.
+    fn toggle_filter(&mut self, f: CapFilter, keyboard: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &mut self.compose.picker else { return };
+        match p.filters.iter().position(|x| *x == f) {
+            Some(i) => {
+                p.filters.remove(i);
+            }
+            None => {
+                p.filters.push(f);
+                p.filters.sort();
+            }
+        }
+        p.cursor = 0;
+        p.scroll.scroll_to_item(0);
+        if !keyboard {
+            w.focus(&self.compose.search.focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    /// Turn every capability filter off.
+    fn clear_filters(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &mut self.compose.picker else { return };
+        p.filters.clear();
+        p.cursor = 0;
+        p.scroll.scroll_to_item(0);
+        w.focus(&self.compose.search.focus_handle(cx), cx);
+        cx.notify();
     }
 
     /// Open the model picker (or close it). Focus goes to its search field.
@@ -579,8 +829,17 @@ impl ChatWidget {
             .into_iter()
             .collect();
         self.compose.search.update(cx, |input, cx| input.clear(cx));
-        self.compose.picker =
-            Some(Picker { pos: pointer, scroll: ListScroll::new(), group, cursor: 0, permissions: false, expanded, sections: 0, cache: RefCell::new(None) });
+        self.compose.picker = Some(Picker {
+            pos: pointer,
+            scroll: ListScroll::new(),
+            group,
+            cursor: 0,
+            permissions: false,
+            expanded,
+            sections: 0,
+            filters: Vec::new(),
+            cache: RefCell::new(None),
+        });
         let cursor = self
             .listing(cx)
             .map(|l| l.position(&a.spec.provider, &a.spec.model).map_or_else(|| l.first(), |i| l.settle(i)))
@@ -835,7 +1094,8 @@ impl ChatWidget {
         let query = self.compose.search.read(cx).text();
         let browsing = list.iter().find(|acc| p.group == Group::Account(acc.id));
         let browsing_provider = keyed.iter().find(|k| p.group == Group::Provider(k.id.clone()));
-        let favorites_only = p.group == Group::Favorites && query.trim().is_empty();
+        // A query or a filter looks past the favorites.
+        let favorites_only = p.group == Group::Favorites && query.trim().is_empty() && p.filters.is_empty();
         let mut rail = column().flex_none().w(px(46.)).border_r_1().border_color(c.border).py(px(6.)).items_center().gap(px(3.));
         let choose_group = |g: Group| {
             cx.listener(move |this, _: &ClickEvent, w, cx| {
@@ -907,16 +1167,44 @@ impl ChatWidget {
         );
         let listing = self.listing(cx)?;
         let rows = if listing.entries.is_empty() {
-            column().flex_1().min_h_0().pt(px(6.)).child(div().p(px(9.)).text_color(c.text_faint).child(if favorites_only {
-                "Select a provider or search all models."
+            let message = if favorites_only {
+                "Select a provider or search all models.".to_owned()
+            } else if !p.filters.is_empty() {
+                no_match_text(query, &p.filters)
             } else {
-                "No matching models"
-            }))
+                "No matching models".to_owned()
+            };
+            column().flex_1().min_h_0().pt(px(6.)).child(div().p(px(9.)).text_color(c.text_faint).child(message)).when(!p.filters.is_empty(), |d| {
+                d.child(
+                    row().px(px(9.)).child(
+                        div().flex_none().debug_selector(|| "no-match-clear".into()).child(
+                            Button::subtle("no-match-clear", "Clear filters")
+                                .size(ButtonSize::Sm)
+                                .icon(ic::CLOSE)
+                                .on_click(cx.listener(|this, _, w, cx| this.clear_filters(w, cx))),
+                        ),
+                    ),
+                )
+            })
         } else {
-            let list = uniform_list("model-rows", listing.entries.len(), cx.processor(move |this, range, _w, cx| this.model_rows(range, narrow, cx)))
+            let list = uniform_list("model-rows", listing.entries.len(), cx.processor(move |this, range, w, cx| this.model_rows(range, narrow, w, cx)))
                 .track_scroll(&p.scroll.0)
                 .h_full();
-            column().flex_1().min_h_0().pt(px(6.)).child(list)
+            column().flex_1().min_h_0().pt(px(4.)).child(list)
+        };
+        let scope = match (browsing, browsing_provider) {
+            (Some(acc), _) => acc.label.clone(),
+            (_, Some(k)) => k.name.clone(),
+            _ if favorites_only => "Favorites".into(),
+            _ => "All models".into(),
+        };
+        // With filters on, the label counts what they leave.
+        let (scope, scope_tip) = if p.filters.is_empty() {
+            (scope, None)
+        } else {
+            let names: Vec<&str> = p.filters.iter().map(|f| f.label()).collect();
+            let tip = format!("{} {} {}", plural(listing.models, "model"), if listing.models == 1 { "matches" } else { "match" }, and_list(&names));
+            (format!("{scope} · {}", plural(listing.models, "model")), Some(tip))
         };
         let center = column()
             .flex_1()
@@ -936,18 +1224,17 @@ impl ChatWidget {
                     .child(space().child(self.compose.search.clone()))
                     .child(
                         div()
+                            .id("picker-scope")
+                            .debug_selector(|| "picker-scope".into())
                             .max_w(relative(0.4))
                             .truncate()
-                            .text_color(if browsing.is_some() || browsing_provider.is_some() { c.accent } else { c.text_muted })
+                            .text_color(if browsing.is_some() || browsing_provider.is_some() || !p.filters.is_empty() { c.accent } else { c.text_muted })
                             .text_size(t.metrics.text_xs)
-                            .child(match (browsing, browsing_provider) {
-                                (Some(acc), _) => acc.label.clone(),
-                                (_, Some(k)) => k.name.clone(),
-                                _ if favorites_only => "Favorites".into(),
-                                _ => "All models".into(),
-                            }),
+                            .when_some(scope_tip, |d, tip| d.tooltip(Tooltip::text(tip)))
+                            .child(scope),
                     ),
             )
+            .child(self.filter_strip(p, &listing, cx))
             .child(rows);
         let footer = row().flex_none().h(t.metrics.control_height() + px(10.)).px(px(10.)).border_t_1().border_color(c.border).bg(c.code_bg).child(space()).child(
             control("access", "Change permissions", cx)
@@ -993,8 +1280,73 @@ impl ChatWidget {
         Some(popover(origin, corner, None, panel))
     }
 
+    /// The filter chips under the search field: one per `CapFilter`, the glyph alone until it is on (the row badges
+    /// use the same glyphs; the tooltip names it and counts what it would leave), then "Clear" while any is on. A
+    /// filter that would leave nothing is dimmed. Wraps to a second line rather than hiding a chip.
+    fn filter_strip(&self, p: &Picker, listing: &Listing, cx: &Context<Self>) -> Stateful<Div> {
+        let t = cx.theme();
+        let c = &t.colors;
+        let chip_h = t.metrics.text_xs + px(10.);
+        let (ring, focus) = (c.border_strong, c.accent);
+        let chips = CapFilter::ALL.into_iter().zip(listing.filter_counts).map(|(f, count)| {
+            let on = p.filters.contains(&f);
+            let chip = match f.capability().map(|cap| cap_glyph(cap.slug())) {
+                Some(glyph) if on => Chip::new(f.label()).icon(glyph),
+                Some(glyph) => Chip::new(glyph),
+                None => Chip::new(f.label()),
+            };
+            let models = plural(count, "model");
+            let id = format!("cap-filter-{}", f.slug());
+            let selector = id.clone();
+            div()
+                .debug_selector(move || selector)
+                .id(SharedString::from(id))
+                .flex_none()
+                .role(Role::Button)
+                .aria_label(f.label())
+                .aria_toggled(on.into())
+                .aria_description(format!("{} · {models}", f.hint()))
+                .focusable()
+                .tab_stop(true)
+                .cursor_pointer()
+                .rounded(t.metrics.radius_sm + px(1.))
+                .border_1()
+                .border_color(transparent_black())
+                .hover(move |s| s.border_color(ring))
+                .focus_visible(move |s| s.border_color(focus))
+                .when(count == 0 && !on, |d| d.opacity(0.5))
+                .tooltip(Tooltip::with_meta(f.hint(), if on { format!("On · {models}") } else { models }))
+                .child(chip.selected(on))
+                .on_click(cx.listener(move |this, ev: &ClickEvent, w, cx| this.toggle_filter(f, matches!(ev, ClickEvent::Keyboard(_)), w, cx)))
+        });
+        row()
+            .id("cap-filters")
+            .flex_none()
+            .flex_wrap()
+            .gap(px(3.))
+            .px(px(2.))
+            .pt(px(6.))
+            .role(Role::Group)
+            .aria_label("Filter models by what they can do")
+            .children(chips)
+            .when(!p.filters.is_empty(), |d| {
+                d.child(
+                    control("clear-filters", "Clear filters", cx)
+                        .h(chip_h + px(2.))
+                        .px(px(6.))
+                        .gap(px(3.))
+                        .rounded(t.metrics.radius_sm + px(1.))
+                        .text_size(t.metrics.text_xs)
+                        .child(div().font_family(icons::FONT).child(ic::CLOSE))
+                        .child("Clear")
+                        .tooltip(Tooltip::text("Turn every filter off"))
+                        .on_click(cx.listener(|this, _, w, cx| this.clear_filters(w, cx))),
+                )
+            })
+    }
+
     /// The rows `range` of the list. Called by the uniform list for the rows in view only.
-    fn model_rows(&self, range: Range<usize>, narrow: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn model_rows(&self, range: Range<usize>, narrow: bool, w: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let (Some(a), Some(p), Some(listing)) = (self.delivery_agent(cx).cloned(), self.compose.picker.as_ref(), self.listing(cx)) else {
             return Vec::new();
         };
@@ -1013,10 +1365,24 @@ impl ChatWidget {
         let cursor = listing.settle(p.cursor);
         let height = px(ROW_H);
         let bg = c.hover;
+        let estimated = s.capabilities_estimated();
+        // The badges fit the second line's text height: the row does not grow.
+        let cap_side = t.metrics.text_xs + px(4.);
+        let (cap_gap, word_gap, xs) = (px(3.), px(7.), t.metrics.text_xs);
+        // The list's width this frame: set before the rows in view are built (unknown while the first is measured).
+        let list_w = p.scroll.0.0.borrow().last_item_size.map(|size| size.item.width);
+        let style = w.text_style();
+        let width_of = |text: &str, size: Pixels, family: Option<&'static str>| -> Pixels {
+            let mut run = style.to_run(text.len());
+            if let Some(family) = family {
+                run.font.family = family.into();
+            }
+            w.text_system().shape_line(SharedString::from(text.to_owned()), size, &[run], None).width
+        };
         let mut out = Vec::new();
         for i in range {
             let Some(entry) = listing.entries.get(i) else { break };
-            let frame = row().id(("model-row", i)).flex_none().h(height).gap(px(2.)).rounded(px(7.)).when(i == cursor, |d| d.bg(c.elevated)).hover(move |s| s.bg(bg));
+            let frame = row().id(("model-row", i)).flex_none().w_full().h(height).gap(px(2.)).rounded(px(7.)).when(i == cursor, |d| d.bg(c.elevated)).hover(move |s| s.bg(bg));
             out.push(match entry {
                 Entry::Header { key, slug, label, count, open } => {
                     let key = key.clone();
@@ -1064,14 +1430,55 @@ impl ChatWidget {
                             Tone::Accent => c.accent,
                         }
                     };
-                    let chips = badges(m).into_iter().map(|(text, t)| div().flex_none().text_color(tone(t)).child(text));
+                    let words = badges(m, narrow);
+                    let marked = !browsing && target.is_some();
+                    let hint = fav.filter(|n| !narrow && *n < 9).map(|n| keys::label(&format!("secondary-{}", n + 1)));
+                    // The second line's room: the row less what sits beside it (the same numbers draw it below) and
+                    // the words before the badges.
+                    let room = list_w.map(|list_w| {
+                        let mark_w = px(if marked && multi_account(&m.provider, &list, mock) { 28. } else { 22. });
+                        let check_w = if active { width_of(ic::CHECK, px(14.), Some(icons::FONT)) + px(8.) } else { px(0.) };
+                        let hint_w = hint.as_deref().map_or(px(0.), |h| width_of(h, xs, None) + px(10. + 2.));
+                        let beside = px(7. + 2. + 28. + 10. + 8.) + mark_w + check_w + hint_w;
+                        let words_w: Pixels = words.iter().map(|(text, _)| width_of(text, xs, None) + word_gap).sum();
+                        list_w - beside - words_w
+                    });
+                    // Resolved once per services revision (cached); only rows in view get here.
+                    let caps = s.resolve_local(m);
+                    let chips = picker_chips(&caps);
+                    let more_w = width_of(&format!("+{}", chips.len()), xs, None);
+                    let room = badges_shown(chips.len(), if narrow { NARROW_CAPS } else { usize::MAX }, room, cap_side, cap_gap, more_w);
+                    let (shown, more) = row_caps(chips, room);
+                    let words = words.into_iter().map(|(text, t)| div().flex_none().text_color(tone(t)).child(text));
+                    let mut tip = model_tip(m, &caps);
+                    if estimated {
+                        tip.notes.push("Estimated: this mlcd cannot say what Malachite provides".into());
+                    }
+                    if !can {
+                        tip.notes.push("Changing the model isn't available yet".into());
+                    }
+                    let described = summary(&caps);
+                    let badges_line = row()
+                        .flex_none()
+                        .gap(cap_gap)
+                        .children(shown.into_iter().map(|chip| cap_icon(i, chip, cap_side)))
+                        .when(more > 0, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .debug_selector(move || format!("model-caps-more-{i}"))
+                                    .text_color(c.text_faint)
+                                    .child(format!("+{more}")),
+                            )
+                        });
                     frame
                         .pr(px(7.))
                         .child(
                             control(("choose-model", i), label.clone(), cx)
                                 .h(height - px(4.))
                                 .px(px(5.))
-                                .tooltip(Tooltip::text(if can { model_tip(m) } else { "Changing the model isn't available yet".into() }))
+                                .aria_description(described)
+                                .tooltip(tip.build())
                                 .flex_1()
                                 .min_w_0()
                                 .justify_start()
@@ -1090,7 +1497,7 @@ impl ChatWidget {
                                         .min_w_0()
                                         .gap(px(1.))
                                         .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(m.display_name.clone()))
-                                        .child(row().min_w_0().overflow_hidden().gap(px(7.)).text_size(t.metrics.text_xs).children(chips)),
+                                        .child(row().min_w_0().overflow_hidden().gap(word_gap).text_size(xs).children(words).child(badges_line)),
                                 )
                                 .when(active, |d| d.child(icon(ic::CHECK).text_size(px(14.)).text_color(c.accent)))
                                 .on_click(cx.listener(move |this, _, w, cx| {
@@ -1115,18 +1522,8 @@ impl ChatWidget {
                                     cx.notify();
                                 })),
                         )
-                        .when_some(fav.filter(|n| !narrow && *n < 9), |d, n| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .text_size(t.metrics.text_xs)
-                                    .px(px(5.))
-                                    .py(px(2.))
-                                    .bg(c.selected)
-                                    .rounded(px(4.))
-                                    .text_color(c.text_muted)
-                                    .child(keys::label(&format!("secondary-{}", n + 1))),
-                            )
+                        .when_some(hint, |d, hint| {
+                            d.child(div().flex_none().text_size(xs).px(px(5.)).py(px(2.)).bg(c.selected).rounded(px(4.)).text_color(c.text_muted).child(hint))
                         })
                         .into_any_element()
                 }
@@ -1307,6 +1704,7 @@ impl ChatWidget {
 mod tests {
     use super::*;
     use gpui::{Anchor, Bounds, point, px, size};
+    use mlc_protocol::capability::{FactSource, HarnessServices, HelperModel, NativeFact, resolve};
     use mlc_protocol::reasoning::FastKind;
     use mlc_protocol::{FastCaps, ModelCaps};
 
@@ -1346,6 +1744,111 @@ mod tests {
             .collect()
     }
 
+    /// What Malachite provides in these tests: Brave Search, reading pages, a vision helper and PDF text.
+    fn services() -> HarnessServices {
+        HarnessServices {
+            web_search: Some("Brave Search".into()),
+            web_fetch: true,
+            vision_helper: Some(HelperModel::new(ProviderId::Hosted("google-vertex".into()), "gemini-3.5-flash").with_label("Gemini 3.5 Flash (Google Vertex)")),
+            file_text: true,
+            ..HarnessServices::default()
+        }
+    }
+
+    fn resolved(m: &ModelInfo) -> ResolvedCapabilities { resolve(&m.provider, &m.caps, &services()) }
+
+    /// `build_listing` with the test services.
+    fn listing(models: &[ModelInfo], accounts: &[ModelAccount], favorites: &[String], group: &Group, query: &str, filters: &[CapFilter], expanded: &HashSet<String>) -> Listing {
+        build_listing(models, accounts, favorites, group, query, filters, expanded, &resolved)
+    }
+
+    fn counts(l: &Listing) -> HashMap<CapFilter, usize> { CapFilter::ALL.into_iter().zip(l.filter_counts).collect() }
+
+    /// Filters keep what the models do natively, all of them together; like a query they open every section, turn
+    /// headers into labels and look past the favorites, which still come first. The counts say what each would leave.
+    #[test]
+    fn build_listing_filters_by_capability() {
+        let mut eye = model(ProviderId::OpenAi, "eye", "Eye");
+        (eye.caps.vision, eye.caps.tools) = (true, Some(true));
+        let mut blind = model(ProviderId::OpenAi, "blind", "Blind");
+        blind.caps.tools = Some(true);
+        let mut painter = model(ProviderId::OpenAi, "painter", "Painter");
+        (painter.caps.vision, painter.caps.tools) = (true, Some(false));
+        painter.caps.output_modalities = vec!["text".into(), "image".into()];
+        let mut free_eye = gateway("v/free-eye:free", "Free Eye", Some("v"));
+        (free_eye.caps.vision, free_eye.caps.tools) = (true, Some(true));
+        let mut cheap = gateway("w/cheap", "Cheap", Some("w"));
+        cheap.caps.price = Some(ModelPrice { input: Some(0.0), output: Some(0.0), cache_read: None });
+        let models = [eye, blind, painter, free_eye, cheap];
+        let none = HashSet::new();
+        let run = |group: &Group, filters: &[CapFilter], favorites: &[String]| listing(&models, &[], favorites, group, "", filters, &none);
+
+        let all = run(&Group::All, &[], &[]);
+        assert_eq!(ids(&all), ["eye", "blind", "painter", "[vendor:v closed]", "[vendor:w closed]"]);
+        assert!(!all.searching && all.models == 5);
+        let c = counts(&all);
+        assert_eq!(
+            (c[&CapFilter::Vision], c[&CapFilter::Tools], c[&CapFilter::Free], c[&CapFilter::Images], c[&CapFilter::Audio], c[&CapFilter::Search]),
+            (3, 4, 2, 1, 0, 0),
+            "unknown tools count as tools (assumed); a helper or Brave is not the model's own"
+        );
+
+        let vision = run(&Group::All, &[CapFilter::Vision], &[]);
+        assert_eq!(ids(&vision), ["eye", "painter", "[vendor:v]", "v/free-eye:free"], "sections open");
+        assert_eq!(vision.models, 3);
+        assert!(vision.searching && !vision.selectable(2), "a header is a label while a filter is on");
+        assert_eq!((vision.step(1, true), vision.step(3, false), vision.first(), vision.last()), (3, 1, 0, 3), "the keyboard skips it");
+        let c = counts(&vision);
+        assert_eq!((c[&CapFilter::Vision], c[&CapFilter::Tools], c[&CapFilter::Free]), (3, 2, 1), "what each would leave with Vision on");
+
+        assert_eq!(ids(&run(&Group::All, &[CapFilter::Vision, CapFilter::Tools], &[])), ["eye", "[vendor:v]", "v/free-eye:free"], "filters AND together");
+        assert_eq!(ids(&run(&Group::All, &[CapFilter::Free], &[])), ["[vendor:v]", "v/free-eye:free", "[vendor:w]", "w/cheap"], "by price or the :free id");
+        assert_eq!(ids(&run(&Group::All, &[CapFilter::Images], &[])), ["painter"]);
+        assert_eq!(ids(&run(&Group::Provider(ProviderId::OpenRouter), &[CapFilter::Vision], &[])), ["[vendor:v]", "v/free-eye:free"], "within the group");
+
+        // Favorites first; a filter looks past them, as a query does.
+        let favorites = ["v/free-eye:free".to_owned(), "blind".to_owned()];
+        assert_eq!(ids(&run(&Group::Favorites, &[CapFilter::Vision], &favorites)), ["v/free-eye:free", "eye", "painter"]);
+        let only = run(&Group::Favorites, &[], &favorites);
+        assert_eq!(ids(&only), ["v/free-eye:free", "blind"]);
+        assert_eq!(counts(&only)[&CapFilter::Vision], 3, "turning Vision on would look past the favorites");
+
+        // Nothing left: an empty list, the picker says so and offers to clear the filters.
+        let empty = run(&Group::All, &[CapFilter::Audio, CapFilter::Vision], &[]);
+        assert!(empty.entries.is_empty() && empty.models == 0);
+        assert_eq!((empty.first(), empty.settle(3), empty.step(0, true)), (0, 0, 0));
+        assert_eq!(no_match_text("", &[CapFilter::Vision, CapFilter::Audio, CapFilter::Free]), "No models match Vision, Audio and Free.");
+        assert_eq!(no_match_text(" glm ", &[CapFilter::Images]), "No models match “glm” with Makes images.");
+        assert_eq!((plural(1, "model"), plural(0, "model"), and_list(&["A", "B"])), ("1 model".into(), "0 models".into(), "A and B".into()));
+    }
+
+    /// A search term that names a capability ("vision", "pdf", "search", "free") also finds the models that have it
+    /// natively; every term must still match, by name or by capability.
+    #[test]
+    fn search_matches_capability_words() {
+        let mut eye = model(ProviderId::OpenAi, "gpt-eye", "Eye");
+        (eye.caps.vision, eye.caps.tools) = (true, Some(true));
+        let mut opus = model(ProviderId::ClaudeCode, "opus", "Opus");
+        opus.caps.vision = true;
+        opus.caps.input_modalities = vec!["text".into(), "image".into(), "file".into()];
+        opus.caps.native.set(Capability::WebSearch, NativeFact::yes(FactSource::Backend).with_via("WebSearch"));
+        let mut plain = model(ProviderId::Custom("lab".into()), "plain", "Plain");
+        plain.caps.input_modalities = vec!["text".into()];
+        plain.caps.price = Some(ModelPrice { input: Some(0.0), output: Some(0.0), cache_read: None });
+        let qwen = gateway("q/qwen:free", "Qwen", Some("q"));
+        let models = [eye, opus, plain, qwen];
+        let none = HashSet::new();
+        let found = |q: &str| ids(&listing(&models, &[], &[], &Group::All, q, &[], &none));
+        assert_eq!(found("vision"), ["gpt-eye", "opus"], "a vision helper does not make a model see");
+        assert_eq!(found("ima"), ["gpt-eye", "opus"], "a word's start is enough");
+        assert_eq!(found("pdf"), ["opus"]);
+        assert_eq!(found("search"), ["opus"], "Brave through Malachite is not the model's own search");
+        assert_eq!(found("Vision gpt"), ["gpt-eye"], "every term matches, by name or by capability");
+        assert_eq!(found("free"), ["plain", "[vendor:q]", "q/qwen:free"], "a zero price or the :free id");
+        assert!(found("im").is_empty(), "two letters name no capability");
+        assert!(names_a_capability("json") && names_a_capability("fre") && !names_a_capability("gpt") && !names_a_capability("we"));
+    }
+
     #[test]
     fn search_uses_name_id_vendor_and_provider_and_only_expands_favorites_for_nonempty_queries() {
         let models = [
@@ -1357,7 +1860,7 @@ mod tests {
         let favorites = ["opus".to_owned()];
         let plans = [ModelAccount { id: 7, provider: ProviderId::ClaudeCode, label: "Work".into() }];
         let none = HashSet::new();
-        let results = |group: Group, query: &str| ids(&build_listing(&models, &plans, &favorites, &group, query, &none));
+        let results = |group: Group, query: &str| ids(&listing(&models, &plans, &favorites, &group, query, &[], &none));
         assert_eq!(results(Group::All, "")[..2], ["opus", "gpt-6.3"], "favorites first, then the source order");
         assert_eq!(results(Group::Favorites, "  "), ["opus"]);
         assert_eq!(results(Group::Favorites, "Astra  GPT"), ["gpt-6.3"]);
@@ -1382,7 +1885,7 @@ mod tests {
             gateway("z-ai/glm-5.2-air", "GLM 5.2 Air", None),
         ];
         let build = |query: &str, open: &[&str], favorites: &[String]| {
-            build_listing(&models, &[], favorites, &Group::All, query, &open.iter().map(|k| k.to_string()).collect())
+            listing(&models, &[], favorites, &Group::All, query, &[], &open.iter().map(|k| k.to_string()).collect())
         };
         // Direct models stay flat; the gateway's vendors are sections in name order, closed by default.
         assert_eq!(ids(&build("", &[], &[])), ["grok-4", "[vendor:anthropic closed]", "[vendor:z-ai closed]"]);
@@ -1414,13 +1917,13 @@ mod tests {
     #[test]
     fn the_cursor_stops_on_headers_unless_a_query_is_typed() {
         let models = [gateway("a/x", "X", None), gateway("b/y", "Y", None)];
-        let closed = build_listing(&models, &[], &[], &Group::All, "", &HashSet::new());
+        let closed = listing(&models, &[], &[], &Group::All, "", &[], &HashSet::new());
         assert_eq!(ids(&closed), ["[vendor:a closed]", "[vendor:b closed]"]);
         assert_eq!((closed.first(), closed.last(), closed.step(0, true), closed.step(1, true), closed.step(0, false)), (0, 1, 1, 0, 1));
-        let found = build_listing(&models, &[], &[], &Group::All, "x", &HashSet::new());
+        let found = listing(&models, &[], &[], &Group::All, "x", &[], &HashSet::new());
         assert_eq!(ids(&found), ["[vendor:a]", "a/x"]);
         assert_eq!((found.settle(0), found.first(), found.last(), found.step(1, true), found.settle(9)), (1, 1, 1, 1, 1));
-        let empty = build_listing(&models, &[], &[], &Group::All, "nothing", &HashSet::new());
+        let empty = listing(&models, &[], &[], &Group::All, "nothing", &[], &HashSet::new());
         assert_eq!((empty.settle(5), empty.step(0, true), empty.first(), empty.last()), (0, 0, 0, 0));
     }
 
@@ -1497,13 +2000,68 @@ mod tests {
         m.caps.vision = true;
         m.caps.intelligence = Some(54.6);
         m.caps.price = Some(ModelPrice { input: Some(3.0), output: Some(15.0), cache_read: None });
-        let texts = |m: &ModelInfo| badges(m).into_iter().map(|(t, _)| t).collect::<Vec<_>>();
-        assert_eq!(texts(&m), ["1M", "$3 / $15 per M", "Tools", "Vision", "3 levels", "IQ 55"]);
+        m.caps.input_modalities = vec!["text".into(), "image".into()];
+        let texts = |m: &ModelInfo| badges(m, false).into_iter().map(|(t, _)| t).collect::<Vec<_>>();
+        // Words for the numbers; what it can do is badges.
+        assert_eq!(texts(&m), ["1M", "$3 / $15 per M", "IQ 55"]);
+        assert_eq!(badges(&m, true)[1].0, "$3/$15", "narrow: the short price");
+        let r = resolved(&m);
+        let (wide, more) = row_caps(picker_chips(&r), usize::MAX);
+        let shown = |chips: &[CapChip]| chips.iter().map(|c| (c.slug, c.state)).collect::<Vec<_>>();
+        assert_eq!(
+            (shown(&wide), more),
+            (
+                vec![
+                    ("image_in", CapState::Native),
+                    ("file_in", CapState::Provided),
+                    ("web_search", CapState::Provided),
+                    ("web_fetch", CapState::Provided),
+                    ("tools", CapState::Native),
+                    ("reasoning", CapState::Native),
+                ],
+                0
+            ),
+            "reads, makes, web, does; nothing nobody can do"
+        );
+        let (narrow, more) = row_caps(picker_chips(&r), NARROW_CAPS);
+        assert_eq!(
+            (narrow.iter().map(|c| c.slug).collect::<Vec<_>>(), more),
+            (vec!["image_in", "tools", "reasoning", "file_in"], 2),
+            "narrow: what the model does itself first, four at most"
+        );
+        assert_eq!(row_caps(picker_chips(&r), 6).1, 0, "all of them fit: the usual order");
+        // Room on the second line: 16 px badges, 3 px apart, "+n" 14 px wide.
+        let fits = |total, cap, room: Option<f32>| badges_shown(total, cap, room.map(px), px(16.), px(3.), px(14.));
+        assert_eq!(fits(6, usize::MAX, None), 6, "no width yet: all of them");
+        assert_eq!(fits(6, NARROW_CAPS, None), 4);
+        assert_eq!(fits(6, usize::MAX, Some(111.)), 6, "6 × 16 + 5 × 3");
+        assert_eq!(fits(6, usize::MAX, Some(110.)), 5, "five and the +1: 5 × 19 + 14");
+        assert_eq!(fits(6, NARROW_CAPS, Some(400.)), 4);
+        assert_eq!(fits(3, NARROW_CAPS, Some(55.)), 3);
+        assert_eq!(fits(6, usize::MAX, Some(20.)), 0, "only the count");
+        assert_eq!(fits(6, usize::MAX, Some(-40.)), 0, "words that overflow already");
+        assert_eq!(fits(0, usize::MAX, Some(0.)), 0);
+        // The tooltip lists every capability in full.
+        let tip = model_tip(&m, &r);
+        assert_eq!(tip.title, "M · v/m");
+        assert_eq!(tip.facts.as_deref(), Some("1M context · $3 / $15 per M · IQ 55 · 3 reasoning levels"));
+        assert_eq!(
+            tip.caps,
+            [
+                "Native: images, tools, reasoning",
+                "Malachite: PDFs, web search (Brave Search), web pages",
+                "Unavailable: audio, making images, making audio, structured output, browser"
+            ]
+        );
         m.caps.tools = Some(false);
         m.caps.price = Some(ModelPrice { input: Some(0.0), output: Some(0.0), cache_read: None });
         m.caps.reasoning = ReasoningCaps::from_levels(true, false, None, &[], None, false);
-        assert_eq!(badges(&m)[0], ("Cannot run agents".to_owned(), Tone::Warn));
-        assert_eq!(texts(&m), ["Cannot run agents", "1M", "Free", "Vision", "Thinking", "IQ 55"]);
+        assert_eq!(badges(&m, false)[0], ("Cannot run agents".to_owned(), Tone::Warn));
+        assert_eq!(texts(&m), ["Cannot run agents", "1M", "Free", "IQ 55"]);
+        // A model without tools gets nothing from Malachite: only what it does itself is shown.
+        let (wide, _) = row_caps(picker_chips(&resolved(&m)), usize::MAX);
+        assert_eq!(shown(&wide), [("image_in", CapState::Native), ("reasoning", CapState::Native)]);
+        assert_eq!(model_tip(&m, &resolved(&m)).facts.as_deref(), Some("Cannot run agents · 1M context · Free · IQ 55"));
         // Odd numbers from a daemon never panic or print nonsense.
         m.caps.price = Some(ModelPrice { input: Some(f64::NAN), output: Some(-1.0), cache_read: None });
         m.caps.intelligence = Some(f32::INFINITY);

@@ -6,11 +6,14 @@
 //! The model list and the providers come from a fixture behind the seeded mock (a recorder), so the picker sees
 //! the models a daemon would send. Atlas (OpenAI, `gpt-5-codex`, effort medium) is the agent of `#general`; its
 //! model is the one whose caps each test replaces. The picker is `deferred`: controls are found by element id.
+//!
+//! Capabilities (docs/specs/capabilities.md §1): rows show badges for what a model does itself and what Malachite
+//! provides (the mock's daemon has a vision helper), filter chips narrow the list, tooltips say it all.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gpui::{Entity, Focusable as _, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui::{Bounds, Entity, Focusable as _, Modifiers, Pixels, Point, TestAppContext, VisualTestContext, point, px, size};
 use mlc_protocol::reasoning::FastKind;
 use mlc_protocol::*;
 use mlc_ui_chat::ChatWidget;
@@ -41,6 +44,8 @@ impl DataSource for Recorder {
     fn events(&self) -> futures::channel::mpsc::UnboundedReceiver<SourceEvent> { self.mock.events() }
     fn connection_state(&self) -> ConnectionState { self.mock.connection_state() }
     fn name(&self) -> &'static str { "recorder" }
+    // The mock's daemon: it says what Malachite provides (`capabilities.v1`), so the chips are not estimates.
+    fn daemon_build(&self) -> Option<BuildInfo> { self.mock.daemon_build() }
 }
 
 impl Recorder {
@@ -391,4 +396,228 @@ fn providers_with_a_key_are_groups_and_openrouter_lists_vendors(cx: &mut TestApp
     assert_eq!((drawn(vcx, "choose-model", 8), drawn(vcx, "model-group", 8)), (vec![1], vec![0, 2]));
     click(vcx, "model-provider-1");
     assert_eq!(drawn(vcx, "choose-model", 8), vec![0], "Together's own models, flat");
+}
+
+/// A model that sees images and uses tools.
+fn seeing(mut m: ModelInfo) -> ModelInfo {
+    m.caps.vision = true;
+    m.caps.tools = Some(true);
+    m
+}
+
+fn redraw(cx: &mut VisualTestContext) {
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+}
+
+fn bounds(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
+    cx.run_until_parked();
+    cx.debug_bounds(selector).unwrap_or_else(|| panic!("`{selector}` is not drawn"))
+}
+
+fn leak(s: String) -> &'static str { Box::leak(s.into_boxed_str()) }
+
+/// The badge of capability `slug` in row `row`, in state `state` (`native`, `provided`).
+fn cap(row: usize, slug: &str, state: &str) -> &'static str { leak(format!("model-cap-{row}-{slug}-{state}")) }
+
+/// The badges row `row` shows (`slug-state`).
+fn caps_of(cx: &mut VisualTestContext, row: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for slug in mlc_ui_kit::CAP_SLUGS {
+        for state in ["native", "provided"] {
+            if shown(cx, cap(row, slug, state)) {
+                out.push(format!("{slug}-{state}"));
+            }
+        }
+    }
+    out
+}
+
+fn hover(cx: &mut VisualTestContext, at: Point<Pixels>) {
+    cx.simulate_mouse_move(at, None, Modifiers::none());
+    cx.executor().advance_clock(Duration::from_secs(1));
+    redraw(cx);
+}
+
+/// Atlas sees, a lab model does not (Malachite's vision helper reads for it, a dimmer badge), and OpenRouter has one
+/// model that sees per vendor.
+fn mixed_models() -> Vec<ModelInfo> {
+    let lab = ProviderId::Custom("lab".into());
+    vec![
+        atlas_model(ModelCaps { vision: true, tools: Some(true), ..Default::default() }),
+        model(lab.clone(), "lab-text", "Lab Text"),
+        seeing(model(lab, "lab-eye", "Lab Eye")),
+        seeing(gateway("anthropic/claude-sonnet-5", "Claude Sonnet 5", &["low", "high"])),
+        gateway("z-ai/glm-5.2", "GLM 5.2", &[]),
+        seeing(gateway("z-ai/glm-5.2v", "GLM 5.2V", &[])),
+    ]
+}
+
+/// The Vision chip keeps the models that see images themselves: fewer rows, every one with its native image badge.
+/// Like a query it opens the vendor sections, and the keyboard skips their headers. Each opening starts without
+/// filters; a filter that leaves nothing says so and clears.
+#[gpui::test]
+fn the_vision_filter_keeps_models_that_see_and_the_keyboard_skips_headers(cx: &mut TestAppContext) {
+    let (store, rec) = setup(cx, mixed_models(), Vec::new());
+    let atlas = atlas(&store, cx);
+    let (chat, vcx) = open(cx, &store);
+    assert!(store.read_with(vcx, |s, _| s.harness_services().is_some_and(|h| h.vision_helper.is_some()) && !s.capabilities_estimated()));
+    picker(vcx);
+    click(vcx, "favorites");
+    click(vcx, "favorites");
+    // Every model: Atlas, the two lab models, then OpenRouter's vendors, closed.
+    assert_eq!((drawn(vcx, "choose-model", 8), drawn(vcx, "model-group", 8)), (vec![0, 1, 2], vec![3, 4]));
+    assert!(shown(vcx, cap(0, "image_in", "native")) && shown(vcx, cap(2, "image_in", "native")));
+    assert!(shown(vcx, cap(1, "image_in", "provided")) && !shown(vcx, cap(1, "image_in", "native")), "the helper reads images for it");
+    assert!(shown(vcx, cap(0, "tools", "native")));
+    // The badges sit inside the row, which keeps its height.
+    let row = bounds(vcx, "choose-model-0");
+    assert_eq!(row.size.height, px(38.), "ROW_H 42 less the frame's 4");
+    let badge = bounds(vcx, cap(0, "image_in", "native"));
+    assert!(badge.top() >= row.top() && badge.bottom() <= row.bottom(), "{badge:?} spills out of {row:?}");
+    assert!(!shown(vcx, "clear-filters"));
+
+    click(vcx, "cap-filter-vision");
+    // Atlas, Lab Eye, and one model under each (open, unclickable) vendor header.
+    let rows = drawn(vcx, "choose-model", 8);
+    assert_eq!((rows.clone(), drawn(vcx, "model-group", 8)), (vec![0, 1, 3, 5], vec![2, 4]));
+    for i in rows {
+        assert!(shown(vcx, cap(i, "image_in", "native")), "row {i} does not see natively: {:?}", caps_of(vcx, i));
+    }
+    assert!(shown(vcx, "clear-filters") && shown(vcx, "picker-scope"));
+    assert!(chat.read_with(vcx, |c, _| c.is_model_picker_open()));
+    // Down from Atlas: Lab Eye, Claude Sonnet 5 (past the Anthropic header), GLM 5.2V (past Z.AI's).
+    vcx.simulate_keystrokes("down down down");
+    vcx.simulate_keystrokes("enter");
+    let [(id, patch)] = &rec.updates()[..] else { panic!("one UpdateAgent") };
+    assert_eq!(*id, atlas.id);
+    assert_eq!((patch.provider.clone(), patch.model.as_deref()), (Some(ProviderId::OpenRouter), Some("z-ai/glm-5.2v")));
+    assert!(!chat.read_with(vcx, |c, _| c.is_model_picker_open()));
+
+    // A new opening has no filter on (Z.AI, the vendor of the agent's model now, starts open).
+    picker(vcx);
+    assert!(!shown(vcx, "clear-filters"));
+    click(vcx, "favorites");
+    click(vcx, "favorites");
+    let every = vec![0, 1, 2, 5];
+    assert_eq!(drawn(vcx, "choose-model", 8), every);
+    // Nobody hears audio: the list says so, and the button clears the filters.
+    click(vcx, "cap-filter-audio");
+    assert!(drawn(vcx, "choose-model", 8).is_empty() && shown(vcx, "no-match-clear"));
+    click(vcx, "no-match-clear");
+    assert!(!shown(vcx, "no-match-clear") && !shown(vcx, "clear-filters"));
+    assert_eq!(drawn(vcx, "choose-model", 8), every, "every model again");
+    // The strip's Clear turns two filters off at once.
+    click(vcx, "cap-filter-vision");
+    click(vcx, "cap-filter-tools");
+    assert_eq!(drawn(vcx, "choose-model", 8), vec![0, 1, 3, 5]);
+    click(vcx, "clear-filters");
+    assert_eq!(drawn(vcx, "choose-model", 8), every);
+}
+
+/// A badge explains itself on hover; the rest of the row lists every capability of the model.
+#[gpui::test]
+fn badges_and_rows_have_tooltips(cx: &mut TestAppContext) {
+    let (store, _rec) = setup(cx, mixed_models(), Vec::new());
+    let (_chat, vcx) = open(cx, &store);
+    picker(vcx);
+    click(vcx, "favorites");
+    click(vcx, "favorites");
+    redraw(vcx);
+    assert!(vcx.debug_bounds("cap-tip").is_none() && vcx.debug_bounds("model-tip").is_none());
+    let badge = bounds(vcx, cap(1, "image_in", "provided"));
+    hover(vcx, badge.center());
+    assert!(vcx.debug_bounds("cap-tip").is_some(), "the badge's own tooltip");
+    assert!(vcx.debug_bounds("model-tip").is_none(), "one tooltip at a time");
+    // The provider mark at the row's start has no tooltip of its own: the row's shows.
+    let row = bounds(vcx, "choose-model-1");
+    hover(vcx, point(row.left() + px(14.), row.center().y));
+    let tip = vcx.debug_bounds("model-tip").expect("the row's tooltip");
+    assert!(vcx.debug_bounds("cap-tip").is_none());
+    assert!(tip.size.height > row.size.height, "a title, the numbers and a line per state: {:?}", tip.size);
+    hover(vcx, point(px(5.), px(5.)));
+    assert!(vcx.debug_bounds("model-tip").is_none(), "gone when the pointer leaves");
+}
+
+/// The badges row `row` shows, left to right; each lies inside the row, the "+n" too.
+fn assert_inside(cx: &mut VisualTestContext, row: usize) -> Vec<String> {
+    let frame = bounds(cx, leak(format!("choose-model-{row}")));
+    let mut shown = Vec::new();
+    for slug in mlc_ui_kit::CAP_SLUGS {
+        for state in ["native", "provided"] {
+            if let Some(b) = cx.debug_bounds(cap(row, slug, state)) {
+                assert!(b.left() >= frame.left() && b.right() <= frame.right(), "row {row}: {slug} at {b:?} spills out of {frame:?}");
+                shown.push((b.left(), format!("{slug}-{state}")));
+            }
+        }
+    }
+    if let Some(b) = cx.debug_bounds(leak(format!("model-caps-more-{row}"))) {
+        assert!(b.right() <= frame.right(), "row {row}: +n at {b:?} spills out of {frame:?}");
+    }
+    shown.sort_by(|a, b| f32::from(a.0).total_cmp(&f32::from(b.0)));
+    shown.into_iter().map(|(_, c)| c).collect()
+}
+
+/// In a narrow picker a row shows at most four badges, what the model does itself first, and counts the rest; the
+/// filter chips wrap instead of hiding.
+#[gpui::test]
+fn a_narrow_picker_shows_four_badges_and_counts_the_rest(cx: &mut TestAppContext) {
+    let (store, _rec) = setup(cx, mixed_models(), Vec::new());
+    let (_chat, vcx) = open(cx, &store);
+    vcx.simulate_resize(size(px(560.), px(900.)));
+    vcx.run_until_parked();
+    picker(vcx);
+    click(vcx, "favorites");
+    click(vcx, "favorites");
+    redraw(vcx);
+    let lab = assert_inside(vcx, 1);
+    assert_eq!(lab.len(), 4, "{lab:?}");
+    assert!(lab.iter().any(|c| c == "tools-native"), "what the model does itself comes first: {lab:?}");
+    assert!(shown(vcx, "model-caps-more-1"), "Lab Text has more than four: {lab:?}");
+    assert_eq!(bounds(vcx, "choose-model-1").size.height, px(38.));
+    // Every filter chip is on screen, inside the list's column.
+    let right = bounds(vcx, "picker-scope").right() + px(4.);
+    for slug in ["vision", "files", "audio", "tools", "search", "reasoning", "images", "free"] {
+        let chip = bounds(vcx, leak(format!("cap-filter-{slug}")));
+        assert!(chip.size.width > px(0.) && chip.right() <= right, "{slug}: {chip:?} past {right:?}");
+    }
+}
+
+/// Rows fill the list (the stars line up) and their badges never spill out, however long the words before them: the
+/// ones that do not fit are counted, what the model does itself kept first.
+#[gpui::test]
+fn badges_that_do_not_fit_are_counted(cx: &mut TestAppContext) {
+    let pricey = |id: &str, name: &str| {
+        let mut m = seeing(gateway(id, name, &["low", "medium", "high"]));
+        m.context_window = 1_000_000;
+        m.caps.price = Some(ModelPrice { input: Some(15.), output: Some(75.), cache_read: None });
+        m.caps.intelligence = Some(71.);
+        m.caps.native.set(capability::Capability::StructuredOutput, capability::NativeFact::yes(capability::FactSource::Backend));
+        m
+    };
+    let models = vec![
+        atlas_model(ModelCaps { vision: true, tools: Some(true), ..Default::default() }),
+        pricey("anthropic/claude-opus-5", "Claude Opus 5"),
+        pricey("anthropic/claude-opus-5-fast", "Claude Opus 5 Fast"),
+    ];
+    for wide in [1100., 560.] {
+        let (store, _rec) = setup(cx, models.clone(), Vec::new());
+        let (_chat, vcx) = open(cx, &store);
+        vcx.simulate_resize(size(px(wide), px(900.)));
+        vcx.run_until_parked();
+        picker(vcx);
+        click(vcx, "favorites");
+        click(vcx, "favorites");
+        click(vcx, "cap-filter-vision");
+        // Atlas, then the Anthropic header and its two models.
+        assert_eq!(drawn(vcx, "choose-model", 4), vec![0, 2, 3], "{wide}");
+        let stars: Vec<_> = [0, 2, 3].into_iter().map(|i| bounds(vcx, leak(format!("star-{i}"))).right()).collect();
+        assert!(stars.iter().all(|r| *r == stars[0]), "{wide}: the stars line up: {stars:?}");
+        let opus = assert_inside(vcx, 2);
+        assert!(shown(vcx, "model-caps-more-2"), "{wide}: Opus has more badges than room: {opus:?}");
+        assert!(opus.len() >= 3, "{wide}: {opus:?}");
+        assert!(opus.iter().take(3).all(|c| c.ends_with("-native")), "{wide}: natives first: {opus:?}");
+        assert_inside(vcx, 0);
+        assert_inside(vcx, 3);
+    }
 }
