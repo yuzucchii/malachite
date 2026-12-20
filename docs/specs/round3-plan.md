@@ -1,14 +1,22 @@
-# Round 3 plan (drafted 2026-12-18 with the owner; NOT executed)
+# Round 3 plan (drafted 2026-12-18 with the owner; U and C built 2026-12-19)
 
 Six workstreams (U, V, P, B, C, W), from the owner's dictation. Each is one self-contained package that commits on its own, so a run
 that has to stop (usage cap) never leaves half-done work. Order and budget are at the end.
 
 Rule for every package: no Opus unless a package says so; Sonnet, medium/high effort; no full-suite reruns inside a
 package (the integrator runs the suite once); tests use a temp `MLC_HOME`, never the owner's data, keys or sockets.
+(U and C ran on Opus instead: the owner asked for that round to be perfect. DECISIONS 262.)
+
+**Status (2026-12-19).** U and C are built: specs `a6065b5`, then 60 build commits, `b871ccb` through `96392ef`
+(`git log a6065b5..96392ef`). The contracts and what the code does are in `docs/specs/usage.md` and
+`docs/specs/capabilities.md` (each has "As built" notes per section and a "Verified / not verified" list); the
+decisions are DECISIONS 238–262. This note does not track the other workstreams.
 
 ---
 
 ## U. Usage that matches how the owner pays (subscription windows, not tokens)
+
+**Built 2026-12-19** (`docs/specs/usage.md`).
 
 **Problem.** The app shows tokens in/out and dollar estimates. That fits API keys. A subscription (Claude Code through
 the `claude` CLI, the ChatGPT sign-in) has no per-token bill; it has **windows** (a short session limit and a weekly
@@ -21,6 +29,8 @@ limit) that reset at a time. The owner cannot see the thing that actually runs o
 * Does the ChatGPT sign-in backend return usage headers or a usage endpoint we may call with our own sign-in?
 * Hard rule: we never read Claude subscription OAuth tokens, so Anthropic's usage endpoints are out. If the CLI gives
   only `allowed / warning / rejected` + reset time, that is what we show; we do not invent a percentage.
+  (Answered by the spike: the CLI's `rate_limit_event` carries `unifiedWindows.<window>.utilization`, a real fraction,
+  so the windows show a real percentage. Where a provider gives none, the status alone is shown.)
 
 **Design.**
 * Protocol (additive, cap `usage.v1`): `UsageMeter` = `Metered {tokens, est_cost}` (API keys) | `Windows [{label,
@@ -96,6 +106,8 @@ the chat; the owner's answers come back as a structured tool result.
   verifier role can run the same loop. A dock "Browser" widget showing what the agent sees comes later.
 
 ## C. Capabilities, listed and resolved (native first, harness second)
+
+**Built 2026-12-19** (`docs/specs/capabilities.md`).
 
 * Capability list per model: input (text, image, PDF/file, audio), output (text, image, audio), tools, reasoning,
   structured output, web search, browser. Source: the catalog (modalities already stored; add `file` and audio) plus
@@ -185,7 +197,8 @@ The owner has about 8% of the weekly cap left and the reset is at 2 pm. Referenc
 agents, about 1.6 M subagent tokens, 39 minutes. I cannot convert that into a percentage of the owner's plan.
 
 1. **Wave 0 (tiny, read-only spikes):** U0, V0, B0, W0. They decide the unknowns before anything is built.
-2. **Wave 1 (cheapest, most valuable):** U (meters + wait-for-reset), C (capability chips and the resolver).
+2. **Wave 1 (cheapest, most valuable):** U (meters + wait-for-reset), C (capability chips and the resolver). Built
+   2026-12-19 (`a6065b5..96392ef`).
 3. **Wave 2:** P (forms, plan, meta-prompt path), then V.
    Voice calls (W) start after V: stage 1 (1:1 push-to-talk) first, the rest in later rounds.
 4. **After the reset:** B (largest), then the dock Browser widget.

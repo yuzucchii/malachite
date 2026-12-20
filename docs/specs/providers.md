@@ -133,8 +133,8 @@ OAuth) is not supported. The backend (`GeminiChat`):
   with 400.
 * image models (`*-image`): no tools (tool calls and results in the history become text), no `thinkingConfig`,
   `responseModalities: ["TEXT", "IMAGE"]`. `inlineData` images in the answer become `ChatEvent::Media` through the
-  checks of `media_out.rs` (size, real type); audio likewise. Images sent TO a model are not supported yet:
-  `mlc_llm::Content` has no image part (see DECISIONS 225).
+  checks of `media_out.rs` (size, real type); audio likewise. Images sent TO a model were not supported here
+  (DECISIONS 225); round 3 added `Content::Media`, sent as `inlineData` (docs/specs/capabilities.md §5).
 * errors: 400 with `API_KEY_INVALID` and 401 are a rejected key; 403 is "the key works but may not use this"; 404 names
   the model as not available to this key; 429 is a rate limit (with `Retry-After` or Google's `RetryInfo`); a prompt
   that is too long is a context overflow; a blocked prompt or a safety stop says so. Project numbers in Google's

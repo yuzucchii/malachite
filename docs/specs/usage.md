@@ -1,6 +1,8 @@
 # Usage that matches how the owner pays (round 3, workstream U)
 
-Status: being built (2026-12-19). Contract for every package. Section numbers are stable.
+Status: built (2026-12-19), commits `a6065b5..96392ef`. This was the contract every package built against; where the
+code does something else, the section says so ("As built"). Section numbers are stable. §6 lists what was checked live
+and what is still owed. Decisions taken without the owner: DECISIONS 251–262.
 
 ## 1. What the owner gets
 
@@ -27,6 +29,23 @@ Status: being built (2026-12-19). Contract for every package. Section numbers ar
   headers, and a `codex.rate_limits` SSE event (window 300 min = 5-hour, 10080 = weekly). Undocumented: lenient.
 * OpenRouter: `usage.cost` in the final chunk (dollars, provider-reported); `X-RateLimit-Reset` (epoch ms) on 429.
 * Never parse, keep or log session ids, `uuid`, `credential_expires_at`, OAuth tokens, or key values.
+
+As built (the Claude items come from the CLI SDK documentation read while building, not from a live run):
+* Only the top-level `status` means requests are refused. A window that says `rejected` while the top level allows
+  is covered by extra usage and reads as Warning. `overageStatus` is not read.
+* `utilization` can pass 1; the percentage is clamped to 100.
+* `unifiedWindows` is absent for an API key, Bedrock and Vertex.
+* `rate_limit_event` is sent only when a window moves, so the mapper keeps the latest windows and sends them again
+  before an error `result` while they still say "limit reached".
+* `total_cost_usd` and `modelUsage` are running totals per process; `model_usage_since_last_result` is the share of
+  one result. Dollars are taken only from a session on an API key (`apiKeySource` other than `none`).
+* A refusal's text is never parsed for a limit: only the meters and the error kinds decide.
+* ChatGPT: the backend sends no status, so a window at 90 % or more is Warning (`CODEX_WARNING_PCT`) and a served
+  response is never Rejected (bought credits carry on past 100 %; a refusal is a 429 with the reset). Only the
+  account's own `x-codex-*` header family is read: a model with a limit of its own sends a second family that would
+  otherwise pause every ChatGPT agent. A reset more than 8 days ahead is not believed.
+* OpenRouter: on a BYOK request `usage.cost` is only OpenRouter's fee, so `cost_details.upstream_inference_cost` is
+  added.
 
 ## 3. Contract: `mlc_protocol::usage` (new module, additive; no API_LEVEL bump)
 
@@ -92,6 +111,20 @@ pub fn parse_usd(s: &str) -> Option<u64>;  // "$5", "5.00", "0.5" → micro-doll
 * `mlc-agent` `AgentEnv` gains defaults: `record_meter(ctx, UsageMeter)`, `limit_reached(ctx, HoldRequest{provider,
   until_ms, window, reason}) `, `spend_check(ctx) -> Option<String>`.
 
+As built:
+* Constants in `mlc_protocol::usage`: `SUBSCRIPTION` ("subscription"), `HOLD_AFTER_MS` 120 s, `RESUME_SLACK_MS` 60 s,
+  `RESUME_STAGGER_MS` 2 s, `CLOCK_POLL_MS` 30 s, `MAX_AUTO_REHOLDS` 3, `MAX_QUEUED` 64, `TURNS_WINDOW_MS` 5 h,
+  `RESUMED_NOTICE`. Helpers: `window_label`, `pct_from_fraction` / `pct_from_percent`, `LimitStatus::from_provider`
+  (lenient words), `severity` and `label`, `UsageMeter::windows` / `binding_window` / `rejected_until_ms`,
+  `AgentSpend::label`, `UsageHold::new` / `queue` / `auto_resumes` / `resume_at_ms` / `is_due`, `cap_notice`,
+  `SpendCaps::from_setting` / `get` / `set` / `agent_cap`.
+* Decoding is lenient: an unknown hold reason is `Other`, an unknown cost source `None`, an unknown status `Unknown`.
+* `Event::UsageChanged` goes to a connection whose Hello lists `usage.v1` in its caps or its wants.
+* `mlc-client`: `provides_usage()`, `USAGE_TOO_OLD` (the "daemon too old" text) and `usage_status`,
+  `refresh_usage`, `resume_hold`, `cancel_hold`, `set_spend_cap`, `set_pause_on_warning`.
+* Daemon-internal settings: `usage.parked.<agent>` (the parked deliveries) and `usage.continue.<agent>` (a turn
+  owed at the resume). The account of a Claude Code session on an API key is `api-key`; its dollars count there.
+
 ## 4. Behaviour
 
 * **Long limit = hold.** In the chat loop a `RateLimited` whose `retry_after_ms` is over 120 s, or a `Rejected` meter
@@ -115,6 +148,29 @@ pub fn parse_usd(s: &str) -> Option<u64>;  // "$5", "5.00", "0.5" → micro-doll
 * No calls to undocumented usage endpoints (`/wham/usage`, CLI control requests); meters come only from what turns
   already return, plus OpenRouter `/key` on RefreshUsage.
 
+As built:
+* A `Rejected` meter alone does not end a turn: it makes the next refusal of a request (a `RateLimited` with any hint,
+  or an HTTP 429) a hold until the latest reset of the windows at their limit. A hint of exactly 120 s is still
+  retried; only a longer one holds. Claude Code: an error `TurnDone` after a `Rejected` meter becomes the hold.
+* Claude Code's `spend_check` runs once per turn, before the session is started (the CLI's steps are its own).
+* A re-hold is a limit hold placed within 30 minutes of a hold resuming by itself; the count resets after that.
+* An agent that is offline at the resume keeps its owed turn and parked messages and continues when it comes online
+  ("Back online; continuing where the limit stopped it.").
+* `ResumeHold` naming an agent whose hold is the account's acts on the whole account. Resuming an agent that is still
+  over its cap is refused ("… is still over its cap (…): raise the cap first, then resume it"). The owner's resume posts
+  "Resumed; continuing.".
+* Turns for the estimate are counted when an agent goes from not busy to busy.
+* The book of reports is in memory (rebuilt from the next turns); holds, caps, spend and parked messages are stored.
+* Spend: pricing waits at most 3 s for the model's price; tokens × price is used only when no `Metered` meter came
+  that turn.
+* The timer task starts with the socket server (`server::accept_loop`).
+* Pause on warning: for subscription accounts, a window whose reset is ahead pauses new work when it reaches the set
+  percentage (when the window has one) or else its Warning status. A pause the owner resumed is not placed again
+  before that window's reset. Turning the setting off resumes the paused accounts. `SetPauseOnWarning` refuses a
+  threshold outside 1..=100.
+* `SetSpendCap` in mlcd accepts $0; the UI and the CLI refuse it before sending. Setting or removing a cap checks
+  every agent that pays per token at once (removing one can bring a lower default or swarm cap into force).
+
 ## 5. Surfaces
 
 * Status bar: the active chat's provider meter (binding window, held state, dollars, or the estimate); click opens
@@ -126,3 +182,33 @@ pub fn parse_usd(s: &str) -> Option<u64>;  // "$5", "5.00", "0.5" → micro-doll
 * CLI: `mlc usage`, `mlc usage resume|cancel [<agent>|--provider P]`, `mlc usage cap set (--default|--agent A|--swarm
   A) <$|none>`, `mlc usage refresh [P]`, `mlc usage pause (on [--at N]|off)`; `mlc agent ls` shows "waiting until
   14:00". A daemon without `usage.v1` gets a clear "daemon too old" message.
+
+As built:
+* Status bar: the active chat's provider and agent, first a hold ("Claude: limit reached · resumes 2:00 pm"), then the
+  binding window with a small bar ("Claude · weekly 90% · resets Fri 2:00 pm"), dollars ("xAI · $1.24 of $5.00
+  (est.)"), else the estimate; every meter and the tokens in its tooltip. Without `usage.v1` it shows tokens as before.
+* Hold bar: "Waiting for Claude's 5-hour limit · resumes at 2:00 pm (in 1 h 12 m)" with Resume now / Cancel; at a cap
+  Raise cap… / Cancel, with a small editor whose suggestion is the largest of 2 × the cap, spent + $1 and $5. Its
+  words redraw when they change (a countdown's minute), not every frame. Held agents show as Waiting in the sidebar
+  and on forum posts.
+* Settings → Usage has two halves: Limits (agents that wait, each account's meter with bars and local reset times,
+  pause on warning) and Cost & caps (dollars per provider and per agent, provider figure or estimate; the default,
+  agent and swarm caps typed in dollars, empty removes). A click on the status bar's usage item opens it.
+* CLI times are 24-hour local times. `mlc status` has one usage line per subscription account ("● Claude: 5-hour 42%
+  (resets 14:00), weekly 90% near the limit (resets Fri 09:00)") with the agents waiting on it, and one for the other
+  waiting agents; `mlc agent status` shows a hold as the agent's task.
+
+## 6. Verified / not verified
+
+Verified live: the spike U0 above (claude 2.1.353, `rate_limit_event` with `status: allowed` and `unifiedWindows`).
+
+Not verified (unit tests against canned lines and headers only):
+* Claude's `allowed_warning` and `rejected` events, and the error text of the `result` at a real limit.
+* ChatGPT's `x-codex-*` headers and `codex.rate_limits` event against the live backend this round.
+* OpenRouter's `is_byok` / `upstream_inference_cost` on a real BYOK request.
+* A 7-day hold resuming by itself across a Mac sleep (the timer is tested with a moved clock).
+
+Open:
+* A Claude Code agent on an API key that hits a limit is held on the subscription account, which also holds the
+  subscription's agents; its dollars already go to `api-key`.
+* mlcd accepts a $0 cap (§4).

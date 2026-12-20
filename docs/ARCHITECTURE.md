@@ -199,10 +199,30 @@ Provider data: `auth/` holds tokens and API keys (`<provider>.json` is key slot 
   with `includeThoughts`. Image models get no tools and `responseModalities` text+image; `inlineData` answers become
   `ChatEvent::Media` through `media_out.rs`. `models()`: AI Studio's `GET /models`, Vertex's curated
   `VERTEX_EXPRESS_MODELS` (Vertex refuses a key for its list; any id may still be used). docs/specs/providers.md §3.
-* `catalog.rs`: `Catalog` parses `data/openrouter-models.json` (477 models, `script/gen-catalog.py`); `current()` /
+* `catalog.rs`: `Catalog` parses `data/openrouter-models.json` (479 models, `script/gen-catalog.py`); `current()` /
   `set_current()` is the catalog in use (the embedded snapshot until a validated cache or refresh replaces it);
-  `load_cache`, `refresh` (anonymous `GET /api/v1/models`, validated, written atomically) and `Matcher` (maps a
-  provider's own model id to a catalog row for capabilities). `CatalogModel::caps()` turns a row into `ModelCaps`.
+  `load_cache`, `refresh` (anonymous `GET /api/v1/models`, validated, written atomically; pages through
+  `links.next` / `offset` and fails rather than keep a short list) and `Matcher` (maps a provider's own model id to a
+  catalog row for capabilities). `CatalogModel::caps()` turns a row into `ModelCaps`, with `params` (the
+  `KEPT_PARAMS` of `supported_parameters`) and the StructuredOutput fact they give (docs/specs/capabilities.md §3).
+* **Input media** (docs/specs/capabilities.md §5): every encoder turns `Content::Media` of user turns into its own
+  parts, newest first within `mlc_protocol::media`'s per-request limits (`compat::plan_media`; older media becomes a
+  note), with the type taken from the bytes. Chat Completions: `image_url` / `file` / `input_audio` parts (a text-only
+  message stays a string); OpenRouter adds the `file-parser` plugin with the `native` PDF engine only when a file part
+  is sent. Responses (ChatGPT): `input_image` / `input_file`, never audio. Anthropic: `image` / `document` blocks
+  (`text/*` as a text document). Gemini: `inlineData`, at most 15 MB per file, no GIF.
+* `capabilities.rs`: the override table `data/capabilities.json` (`{"about", "rows"}`; each row a match on provider,
+  vendor and id / id_prefix / id_contains, the facts it sets, `docs_url` and `checked`). `apply_overrides` lays the
+  matching rows over `caps.native` with source Override (never over ProviderApi or Backend); the daemon applies it
+  once in `merge_models`. `table_problems()` names rows left out; `matching_rows()` says which rows touched a model.
+  Provider APIs add their own facts: the Anthropic Models API `capabilities` (ProviderApi), Gemini's modalities, the
+  ChatGPT and xAI tables.
+* `limits.rs` (docs/specs/usage.md §2): usage meters from what responses already carry, and the one place units are
+  normalised (percent, epoch ms, waits, micro-dollars). ChatGPT: the `x-codex-*` headers of the account's own family,
+  the `codex.rate_limits` event and the reset of a `usage_limit_reached` 429 (90 % is Warning; a served response is
+  never Rejected; a reset over 8 days ahead is ignored). OpenRouter: `usage.cost` of the last chunk (plus
+  `upstream_inference_cost` on BYOK), the `X-RateLimit-*` headers of a 429, and `GET /key` on `RefreshUsage`. The
+  backends send them as `ChatEvent::Meter`; nothing reads, keeps or logs account ids or keys.
 * `intelligence.rs`: `data/intelligence.json` (Artificial Analysis Intelligence Index, 38 models under 80 ids,
   snapshot 2026-12-18) and `guess(name, price, open weights)`, which is conservative: one sign of "small" keeps a model
   under 27, nothing at all is unknown.
@@ -247,6 +267,16 @@ key-carrying request follows a redirect.
   `tools/call` (`authorize` → `Request::AuthorizeTool` → returns a text content
   `{"behavior":"allow","updatedInput":…}` or `{"behavior":"deny","message":…}`; anything else →
   `Request::InvokeTool`), and `ping`.
+* Capabilities and media (docs/specs/capabilities.md §3, §5): `NATIVE_TOOLS` / `native_facts` give the Backend
+  facts (Read for images and PDFs, WebSearch, WebFetch; output text only). `send_with_media` sends images as
+  stream-json image blocks (media type sniffed; over 8000 px on a side refused) in the user line
+  (`user_message_line_with_media`); attachment folders go to `--add-dir` (`read_dirs`: absolute, existing) with
+  `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD` removed. Verified live with claude 2.1.353 (`tests/live_claude.rs`).
+* Usage (docs/specs/usage.md §2): `rate_limit_event` becomes `AgentEvent::Meter` with the windows (`limits_meter`:
+  `unifiedWindows` utilization as a percentage, only the top-level `rejected` refuses); the latest windows are sent
+  again before an error `result` while they still say "limit reached". Dollars only for a session on an API key
+  (`apiKeySource` not `none`), from `model_usage_since_last_result`, else the growth of the running `total_cost_usd`.
+  Session ids, `uuid` and `credential_expires_at` are never kept or logged (nor written to its logs).
 * Tuning (DECISIONS 204–208): `model_list()` carries the caps of `opus`, `sonnet`, `haiku` and `fable` (efforts low to
   max; thinking off only for ids that accept it, not the aliases; fast mode only for Opus 5 and 5.5). From the agent's
   `AgentSessionConfig` (`reasoning_effort`, `tuning: EffectiveTuning`): `--effort <level>`; thinking off is
@@ -393,7 +423,10 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
 * Defines `AgentEnv` (async trait, implemented by the daemon). It covers: emitting `Event`s and
   persisting messages, file ops inside the workdir, `exec` through policy and sandbox,
   `check_permission` → may raise a `PermissionRequest` and await the human, index queries,
-  channel listing/reading/posting within the category, and VCS commit/status/diff/delete.
+  channel listing/reading/posting within the category, and VCS commit/status/diff/delete. Methods with defaults
+  (an env without them behaves as before) carry media (`attachment_media`, `prepare_media`, `perceive`,
+  `attachment_by_handle`, `attachment_file`, `read_dirs`, `fs_size`) and usage (`record_meter`, `limit_reached`
+  with a `HoldRequest`, `spend_check`).
 * `spawn_agent(info, backend: mlc_llm::Backend, env) -> AgentHandle` (mailbox:
   `UserMessage`, `Deliver { delivery, room_label }`, `Cancel`, `Stop`, `SetMode`). One tokio task per agent.
   A `Deliver` (mention, routed message, hand-off) becomes a `UserInput` with `mentioned_by`.
@@ -423,19 +456,41 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
     stored messages are never touched.
   * `tools/spawn.rs` (`spawn_agent`, `list_children`, `fire_child` → `AgentEnv::spawn_child`, `children`,
     `fire_child`) and `tools/web.rs` (`web_search`, `web_fetch` → `AgentEnv::web_search`, `web_fetch`; results wrapped in
-    `<untrusted_web_content>`). Both are in `EXTERNAL_TOOLS` too, so Claude Code gets them over MCP; the Chordinator
-    gets neither.
+    `<untrusted_web_content>`). Both are in `EXTERNAL_TOOLS` too, so Claude Code gets them over MCP unless its own
+    WebSearch / WebFetch make them redundant (below); the Chordinator gets neither.
+  * `capabilities.rs` (docs/specs/capabilities.md §4, §8): follows `EffectiveTuning::capabilities` (None filters
+    nothing). `offered_tools` drops `suppressed_tools()` (native wins) and offers nothing to a model that cannot call
+    tools; a call to a tool not offered this step is refused with the route to use ("Not run: `web_search` is not
+    offered to you. …"). `prompt_line(caps, external, browser_note)` is the one capability line in "## The harness"
+    (`bash` for the sandbox browser in the chat loop, Malachite routes through tools the loop lacks as "Cannot", the
+    browser left to its own line). No line for the Chordinator.
+  * `tools/perceive.rs` (§5): `read_file` of an image, PDF, audio or office file, or of `attachment:att_<12hex>`,
+    goes native first (`ToolRun::media`, put right after the tool result as `Content::Media`), else through the
+    helper (`AgentEnv::perceive`: a description, extracted text or a transcript, naming who made it), else says that
+    nobody can look at it. `question` and `pages` parameters; over 200 MB refused by size (`fs_size`). A delivered
+    message's attachments go the same way for both loops (`attachments_for_turn`); text attachments share 24,000
+    characters; files the request has no bytes left for go to the helper. Old media becomes a note
+    (`history_note`) and is never re-sent; compaction counts media by its `tokens`.
+  * `limits.rs` (docs/specs/usage.md §4): meters (`ChatEvent::Meter`) go to `AgentEnv::record_meter`. A rate limit
+    with a hint over 120 s, or any refusal after this turn's windows said `rejected`, ends the turn Complete with
+    a notice ("Paused: Claude's 5-hour limit. Resumes at 2:00 pm.") and calls `AgentEnv::limit_reached`; no retries
+    are spent. `AgentEnv::spend_check` runs before each model step and stops the turn with the daemon's notice.
   * Claude Code agents (`external.rs`) get `preset::external_prompt` and the policy (the CLI's own compaction
     threshold); the guard does not run for them.
-* **Agent loop** (Claude Code): forward the user text to `AgentSession::send` and map events to parts.
-  Auto-commit after `TurnDone`.
+* **Agent loop** (Claude Code): forward the user text to `AgentSession::send` (`send_with_media` when attachments go
+  natively, with their folders in `extra_read_dirs`) and map events to parts. Auto-commit after `TurnDone`. Its
+  capability line is in `external_prompt`; when the line changes the session restarts with `--resume` and the next
+  message opens with "What you can do changed: …" (chip "Capabilities updated"). `AgentEvent::Meter` goes to
+  `record_meter`; an error `TurnDone` after a `rejected` meter is a hold, not Failed; `spend_check` runs once per
+  turn before the session starts.
 * Tools (names are stable because they are exported over MCP): `read_file, write_file,
   edit_file, delete_file, list_dir, bash, search_symbols, grep, repo_map, outline,
   list_channels, read_channel, post_message, commit, vcs_status, vcs_diff`, and `memory_search,
   memory_get, memory_write` (offered only when `AgentEnv::has_memory()`; `memory_get` shows the room
   messages a record points at, through `AgentEnv::memory_messages`).
   `tool_defs(for_external: bool)`: external (Claude Code) agents get only the collaboration,
-  index and VCS tools, because they have their own file and shell tools.
+  index and VCS tools (`EXTERNAL_TOOLS`), because they have their own file and shell tools; `read_file` is among
+  them for attachments, audio and office files its own Read cannot open (with a description that says so).
   `invoke_tool(name, input) -> ToolOutput` is also used by the daemon for `Request::InvokeTool`.
   `finish_task { summary }` is always offered: it ends the task (not the agent) and frees its build dir and temp
   files through `AgentEnv::release_task`.
@@ -493,8 +548,12 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
   with its backend. SendMessage to a room with a live agent forwards to it. `AuthorizeTool` maps
   Claude Code tool names: `Bash` → `check_command`; `Edit|Write|MultiEdit|NotebookEdit` → path
   inside workdir; `Read|Grep|Glob|LS` → allow except secret dirs; `mcp__malachite__*` (external and
-  coordinator tools; `InvokeTool` checks the agent's own offer) → allow;
-  others → Ask. For `@chordinator` every Claude Code tool but the todo list is denied. Approvals and pending permissions are persisted through the store and reloaded on start.
+  coordinator tools; `InvokeTool` checks the agent's own offer) → allow, any other `mcp__malachite__*` → deny;
+  `WebSearch` → allow; `WebFetch` → allow for a public `https` address (a strict reading of the text, `example.*`
+  asks, then a 2 s lookup that asks when the name points at a private or local address), else Ask with the signature
+  `WebFetch` (no card in Full auto or once approved); others → Ask (docs/specs/capabilities.md §8). For
+  `@chordinator` every Claude Code tool but the todo list is denied, WebSearch and WebFetch included. Approvals and
+  pending permissions are persisted through the store and reloaded on start.
 * Lifecycle (`lifecycle.rs`): `AgentOn` / `AgentOff` / `AgentStatus`, `StopAgent` (= off with confirm), the
   online cap and LRU eviction (`Activity`, persisted as `agents.last_active_ms`), and restore of online agents on
   start. Spawn, on and off are serialized by `core.lifecycle`. Setting `agents.max_online` applies at once (idle
@@ -551,7 +610,35 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
   (setting `attachments.max_bytes`)", folders, special files and secret paths. A stored copy whose bytes differ is
   replaced on upload. `ReadAttachment` answers the stored path after checking size and hash (a damaged copy is
   refused). `attachments::resolve(ids)` gives the `Part::Attachment`s for `PostMessage` (C1), with the same check.
-  Nothing is deleted yet.
+  Nothing is deleted yet. For agents (docs/specs/capabilities.md §5): an attachment is marked for its category
+  (`<data>/attachments/categories/<cat>/<64hex>`), so an agent reaches only its category's by handle
+  (`attachment:att_<12hex>`); Claude Code gets copies `<12hex>-<name>` in
+  `<data>/categories/<cat>/inbox/<agent>/` (mode 0700, swept after 30 days), passed with `--add-dir`.
+* Capabilities (`capabilities.rs`, docs/specs/capabilities.md §2, §6, §7): `services()` (`HarnessServices`: search
+  and fetch from `search::avail`, `file_text` from the setting and `osascript`, the helpers, the image maker,
+  spawning; model lists waited on at most 2 s), the Auto helper choice (tiers, then price), `chosen_unfit` and the
+  `SetSetting` check that refuses an unfit helper, `for_agent` / `resolve_request` with the route adjustments
+  (Claude Code Backend facts filled where its list is silent, disallowed backend tools dropped, browser off for
+  Claude Code and the Chordinator, spawning per agent, the Chordinator's Malachite rows unavailable but its input
+  rows). `tuning::effective` fills `EffectiveTuning::capabilities`. `providers.rs` applies the override table once in
+  `merge_models`.
+* Perception (`perceive.rs` + `perceive/`, docs/specs/capabilities.md §5): the `AgentEnv` media methods.
+  `image` (`sips`: resize to the input limits, convert), `pdf` (PDFKit through `osascript -l JavaScript` under its
+  own narrow Seatbelt profile: page count, text per page, page images for scanned pages), `office` (`textutil`),
+  `audio` (`afconvert`; `ffmpeg` only when installed and afconvert cannot read it). Every tool goes through
+  `mlc_policy::exec`: tagged, its own process group, reported to sub-zero, 30 s, fixed `PATH`, no network,
+  arguments quoted. `service` answers native preparation and the helpers (describe 700 tokens, transcribe 4,000; a
+  helper times out after 45 s, the `claude` CLI after 90 s). `cache`: `<data>/perceive/cache`, keyed by the bytes,
+  route, model, question and pages; answer text only; 256 MB (least recently used go first), 30 days.
+* Usage (`usage.rs` + `usage/`, docs/specs/usage.md §3–§5): the book (each provider account's latest
+  `UsageReport`, turn times for the estimate; in memory), spend per agent on `AgentMeta.spend` (provider cost, else
+  catalog price × tokens, estimated; a Claude Code session on an API key books on account `api-key`), holds
+  (`holds.rs`: an account's limit hold in `usage.hold.<provider>.<account>`, mirrored on each agent's
+  `AgentMeta.hold`; parked deliveries in `usage.parked.<agent>`, the owed turn in `usage.continue.<agent>`), caps
+  (`caps.rs`: default, agent, swarm in `usage.caps`) and pause on warning. One timer task (started with the socket
+  server) looks at the wall clock every 30 s and resumes at `until + 60 s`, 2 s apart; quiesce defers it. Requests:
+  `UsageStatus`, `RefreshUsage`, `ResumeHold`, `CancelHold`, `SetSpendCap`, `SetPauseOnWarning`.
+  `Event::UsageChanged` goes only to connections whose Hello names `usage.v1` (`server.rs`).
 * Room and agent management (`manage.rs`, DECISIONS 122–125): `RenameThread`; `DeleteThread` (stops the post's
   agents, commits their working copies to their branches, removes records and working copies, keeps branches;
   `AgentRemoved` before `ThreadDeleted`); `DeleteMessage` (a streaming message's turn is cancelled first and the
@@ -626,7 +713,8 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
     one log line per call with the host only) and `avail` for `WebAvail`.
   * Settings the daemon reads: `agents.guardrails.default`, `agents.compaction.{enabled,threshold,model}`,
     `agents.spawn.{enabled,max_depth,max_children,max_live}`, `catalog.refresh`, `search.provider`, `search.fetch`,
-    `providers.<slug>.base_url`.
+    `providers.<slug>.base_url`, `capabilities.{vision_helper,audio_helper,file_text}`,
+    `usage.{caps,pause_on_warning,pause_at_pct}`.
 
 ### mlc-cli — `mlc`
 `mlc subzero install|uninstall|status` (the LaunchAgent; the user runs it), `mlc sz …` (processes, budget,
@@ -642,7 +730,15 @@ streamed output), `agent spawn|ls|stop|on|off|status|mode` (`off` asks for `--co
 [--guardrails basic|moderate|high|default] [--summaries on|off|default] [--summarize-at PERCENT] [--key slot]
 [--spawn on|off|default]` (checks the effort against the model's own levels from `ListModels`),
 `agent fire <agent> [-r reason]|rehire|summarize <agent>`, `models [provider] [--search text] [--detail]` (effort
-levels, thinking switch, tools, price, intelligence, fast mode),
+levels, thinking switch, a CAPS column resolved with what Malachite provides now (TOOLS and VISION from an older
+mlcd), price, intelligence, fast mode),
+`capabilities|caps <provider:model> | --agent @a [-v]` (`caps.rs`: every capability, how it is served, the fix and
+the command that makes it; `-v` adds the fact sources and the agent's prompt line), `helpers [vision|audio
+<auto|off|provider:model> | pdf-text <on|off>]`, `usage` (`usage.rs`: windows, dollars, holds, caps, pause on
+warning) with `usage resume|cancel [<agent>|--provider P]`, `usage cap [set (--default|--agent A|--swarm A)
+<$|none>]` (a $0 or negative cap is refused), `usage refresh [P]`, `usage pause [on [--at N]|off]` (24-hour local
+times; an mlcd without `usage.v1` gets "too old" before anything is sent; `agent ls` shows "waiting until 14:00" and
+`status` a usage line per subscription account),
 `keys ls [provider]|set <provider> <key|-> [--label name] [--slot id] [--activate]|rm|use <provider> <slot>|test
 <provider> [slot]|import [VAR...]` (a key value is never printed; `-` reads stdin; `import` copies keys found in the
 environment and the shell files into slots), `providers ls [--all] [text]|show <provider>|refresh`,
@@ -759,6 +855,32 @@ Additive modules of `mlc-protocol`: `providers` (the catalog: `ProviderEntry`, `
 `UseKey`, `TestKey`, `SetProviderConfig`, `ImportDetectedKeys`, `RefreshCatalog`, `FireAgent`, `RehireAgent`,
 `SummarizeAgent`; events `ProviderChanged`, `CatalogChanged`. `mlc-llm`: `ChatExtras` (speed, key slot, routing pin,
 cache markers) on `ChatRequest`.
+
+### mlc-protocol / mlc-llm / mlc-client — capabilities, usage and media input (docs/specs/capabilities.md, usage.md)
+All additive; no `API_LEVEL` bump. Caps strings `capabilities.v1` and `usage.v1` (in `DAEMON`, `UI_WANTS`,
+`CLI_WANTS`).
+* `capability`: `Capability` (11, `ALL` is the display order; slugs `image_in` … `browser`), `CapGroup`,
+  `FactSource` (Backend > ProviderApi > Override > Catalog > Heuristic), `NativeFact(s)` (`ModelCaps.native`),
+  `model_facts`, `HarnessServices` / `HelperModel` / `HelperChoice`, `carries` (what each route's encoder sends),
+  `resolve` (pure, 11 rules) → `ResolvedCapabilities` (`Native | Malachite{tool, via} | Unavailable{fix}`,
+  `suppressed_tools`, `prompt_line` of at most 200 characters), the `fixes` texts. Unknown slugs and kinds are
+  skipped when decoding. Requests `HarnessServices`, `ResolveCapabilities { provider, model, agent }`;
+  `EffectiveTuning.capabilities`; settings `capabilities.{vision_helper,audio_helper,file_text}`.
+* `media`: per-request input limits (image edge 1568 and 1.15 MP, 3.75 MB per image, 8 items and 12 MiB per
+  request, 100 PDF pages, 420 s of audio, 30,000 characters of PDF text inline; `HARD_MAX_BYTES` 200 MiB),
+  `input_kind` (SVG is text), `image_dims`, `estimate_input_tokens`.
+* `usage`: `UsageMeter` (`Metered` tokens and micro-dollars | `Windows` | `Unknown` turns in 5 h), `UsageWindow`,
+  `LimitStatus`, `UsageReport`, `AgentSpend` and `UsageHold` on `AgentMeta` (`spend`, `hold`), `HoldReason`,
+  `SpendCaps` / `CapScope`, `UsageStatus`, `format_usd` / `parse_usd`, the timing constants (hold after 120 s,
+  resume at reset + 60 s, 2 s stagger, 30 s clock, 3 re-holds, 64 parked). Requests `UsageStatus`, `RefreshUsage`,
+  `ResumeHold`, `CancelHold`, `SetSpendCap`, `SetPauseOnWarning`; `Event::UsageChanged` (only to clients that name
+  `usage.v1`); settings `usage.{caps,pause_on_warning,pause_at_pct,hold.<provider>.<account>}`.
+* `mlc-llm`: `Content::Media(MediaInput { mime, name, data: MediaData, tokens })` (user turns; base64 on the wire,
+  `Debug` shows only the size; 1,600 tokens when unknown), `Turn::user_with_media`, `ChatEvent::Meter` and
+  `AgentEvent::Meter(UsageMeter)` (not content), `AgentSession::send_with_media` (default: `send`),
+  `AgentSessionConfig.extra_read_dirs`. The mock echoes media as `[media: <mime> <name>]`.
+* `mlc-client`: `harness_services()`, `resolve_capabilities()`, `provides_usage()`, `usage_status`,
+  `refresh_usage`, `resume_hold`, `cancel_hold`, `set_spend_cap`, `set_pause_on_warning`, `USAGE_TOO_OLD`.
 
 ### mlc-protocol / mlc-client — agentic-UI contracts
 The contracts for persistent agents, mentions, routing, schedules, attachments and slash commands
@@ -895,6 +1017,25 @@ when `store.source_name() == "mock"` (106). ("Fast" is no longer one of them: th
   model picker driven by `ModelInfo::caps`, `/compact`, the summary notice and the inspector's Performance block;
   `mlc-ui-nav` has the shared model and tuning form of the spawn and edit dialogs, children under parents, the Fire
   dialog and the Fired filter.
+* **Capabilities and usage in the UI** (docs/specs/capabilities.md §10, usage.md §5):
+  * kit: `CapBadge` by slug (no protocol dependency; Native filled, Malachite an info-coloured outline, Unavailable
+    dashed and struck through; word, tooltip and accessible sentence so the state never rests on colour) and
+    `CapLegend`; Phosphor glyphs per capability, a puzzle piece for an unknown slug.
+  * state: `capabilities.rs` (`AppStore::resolve_local` for picker rows, with `CapRoute` mirroring mlcd's route
+    adjustments; `resolve_for_agent` / `resolve_model` ask mlcd; `AgentCapabilities.estimated` when the answer is the
+    store's own; `capability_revision` bumps on provider, catalog and helper-setting changes) and `usage.rs`
+    (`UsageState` from `UsageStatus` plus `UsageChanged`; holds and spend ride on `AgentInfo.meta`; the words for the
+    status bar, hold bar, agent header and Settings; `next_usage_change` for countdowns; nothing is asked of an mlcd
+    without `usage.v1`). The mock implements both (`mock/capabilities.rs`, `mock/usage.rs`). `Surface::Settings(page)`
+    opens a Settings page by name.
+  * chat: picker badges and capability filter chips (Vision, Files, …, Free); the inspector's Capabilities block
+    (badges by group; open, one row per capability with a link to the page that closes a gap, and the line the agent
+    is told); the composer's attach hint (who will open a file the model cannot); the hold bar in the busy line's
+    place (Resume now / Cancel, or Raise cap… / Cancel with a small editor).
+  * nav: the dialogs' Capabilities block (follows "May spawn agents" before saving), an agent card's badge line, and
+    held agents shown as Waiting in the sidebar, the agents list and forum posts.
+  * app: Settings → Models (cmd-7: helpers, PDF text, web search, every model's badges) and Settings → Usage (Limits;
+    Cost & caps), the status bar's usage item.
 * **mlc-ui-kit**: Button (primary/ghost/subtle/danger), IconButton, Chip, Badge, Avatar (initials, colored by
   `color_for`), StatusDot, Kbd, Spinner, Label, SectionHeader, HighlightedLabel, TextInput (single-line, based on
   examples/input.rs; `field(label)`, context menu and Shift+F10 through `ControlMenu`), TextArea composer
@@ -1087,13 +1228,17 @@ when `store.source_name() == "mock"` (106). ("Fast" is no longer one of them: th
     group; `ControlMenu` handles editor, tab and code menus; keyboard menus open at the focus (153, 169, 170).
     "Clone project…" / "Fork project with history…" ask for a folder (154).
   * Appearance (`ui.appearance`: zoom, contrast, reduce transparency) is applied with `Theme::desktop_for`,
-    `ReduceEffects` and the window background (155). Settings (Usage, Providers & subscriptions, Layout &
-    appearance, licenses) is the only sign-in surface (OpenAI in the browser, API keys for providers without one,
+    `ReduceEffects` and the window background (155). Settings (Usage, Providers & subscriptions, API keys &
+    search, Models, Layout & appearance, Updates & About, Agents & context; ⌘1–⌘7 in the order the pages came;
+    `Page::named` opens one by slug or name; below about 1,290 px the tabs not shown keep only their icon) is the
+    only sign-in surface (OpenAI in the browser, API keys for providers without one,
     Claude Code external) and follows 106 (160, 161, 171). The account book (`app::accounts`) feeds
     `prefs.model_accounts` (159).
-  * Status bar: connection, usage of the active chat, queue count, pending approvals (opens the oldest), agents
-    online, sub-zero processes, the terminal toggle, and a telemetry entity (memory, disk, process tree, clock;
-    sampled every 5 s on macOS) that never re-renders the root (164).
+  * Status bar: connection, usage of the active chat (with `usage.v1`: a hold, else the binding window with a small
+    bar, dollars, or the turn estimate; every meter in the tooltip; a click opens Settings → Usage; otherwise
+    tokens), queue count, pending approvals (opens the oldest), agents online, sub-zero processes, the terminal
+    toggle, and a telemetry entity (memory, disk, process tree, clock; sampled every 5 s on macOS) that never
+    re-renders the root (164).
   * Terminal drawer (`app/terminal`, 107, 162, 163): the simulated shell on the mock; on mlcd `$SHELL -lc <line>` in
     the project root, no PTY, its own process group, `tag_env_here`, registered with sub-zero (Bounded, 30 minutes)
     under one owner per session; Stop is SIGINT → SIGTERM → SIGKILL; End session, removing the project, closing the

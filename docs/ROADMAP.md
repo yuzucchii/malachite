@@ -22,6 +22,11 @@ starts (contract-first, as for sub-zero).
 Workstreams C and D form the "different agent" line. Each part is still split into short single-task agents, each
 owning disjoint files.
 
+Since then (2026-12-19): round 3 (`specs/round3-plan.md`, drafted with the owner 2026-12-18) built usage
+(`specs/usage.md`: limit windows, holds until the reset, dollar caps, usage events) and capabilities per model
+(`specs/capabilities.md`). That covers the usage-event and budget part of D. For subscriptions it shows limit windows
+and offers pause on warning, not the token budgets of owner decision 3 below; tokens stay in a tooltip.
+
 ## Cross-cutting rules
 
 - **No embeddings and no pre-scan, anywhere** (B, C, D). Each spec has a "no-index guard" test.

@@ -1322,3 +1322,138 @@ first design. Numbers 200 and up are reserved for the providers work.
      the words of its task: "make this photo brighter" or "use this logo" cannot work yet. When `Content::Image`
      exists, `GeminiChat` sends it as `inlineData`. Not done either: full Vertex AI (project, region, OAuth or a
      service account), video output, and the Live API.
+
+### Capabilities per model (taken without the owner, 2026-12-19; docs/specs/capabilities.md)
+
+238. **"Native" means native on the route Malachite uses**, not "the vendor can do it somewhere". A capability is
+     Native only when the model's fact says yes and Malachite's request encoder for that provider carries the input
+     (`capability::carries`): a model that reads audio behind the ChatGPT sign-in is not Native for audio, because the
+     Responses route never sends audio. Every capability resolves to exactly one of Native, Malachite (tool X) or
+     Unavailable (with the fix when one exists), and native wins: `web_search` / `web_fetch` are not offered to a
+     model that searches and reads pages itself (fewer tools, less context, no double billing). A call to a tool that
+     was not offered is refused with the route to use ("Not run: `web_search` is not offered to you. Your model
+     searches the web by itself (always on): use that.").
+239. **Web search is two capabilities**, searching and reading pages (WebSearch, WebFetch), because they come apart:
+     a key-less agent can still read pages with the guarded fetch, and Claude Code may search freely while its page
+     reads are checked (245). The UI may still show them side by side under Web.
+240. **Provider server-side search is not wired this round**: Anthropic's web_search, OpenAI Responses' web_search,
+     Gemini's google_search and OpenRouter's web plugin cost per call and need citation plumbing. The catalog's
+     `web_search_options` and the Anthropic Models API's `server_tools.web_search` are therefore not WebSearch facts;
+     those models use Brave or Firecrawl through Malachite. The one exception is a model that always searches
+     (Perplexity Sonar, an override row): it is Native, "always on".
+241. **The vision and audio helpers default to Auto; the owner can set Off or a model.** Auto takes the cheapest
+     signed-in model that reads the kind natively on its own route, answers in text and makes no media (never the
+     mock or a `:free` variant), in tiers: Google Flash direct (Vertex, AI Studio), Google Flash on OpenRouter, other
+     OpenRouter models, other providers, the `claude` CLI; then price, family, provider and id, so the pick is
+     deterministic. Settings → Models and `mlc helpers` say what Auto picked. A helper whose own provider's list says
+     it cannot do the job is refused when set ("Pic cannot see images itself: choose a model that can"). A `null` or
+     unreadable setting is Auto; `"none"` is Off.
+242. **PDF and document text use macOS tools: PDFKit through `osascript`, `textutil`, `sips`, `afconvert`.** No new
+     dependency, nothing to install (`ffmpeg` is used only when present and afconvert cannot read a file). The
+     agents' Seatbelt profile refuses `osascript`, so PDFKit runs under a narrower profile of its own (no network,
+     no Apple Events, no other programs, writes only to its scratch folder); every tool runs through
+     `mlc_policy::exec` with `PATH=/usr/bin:/bin:/usr/sbin:/sbin` and 30 s. Answers are cached by content, route,
+     model, question and pages under `<data>/perceive/cache` (text only, 256 MB, 30 days). Extracted text is
+     untrusted: the daemon cleans it and mlc-agent fences it.
+243. **Structured output is shown (Native or Unavailable) but drives no tool or request field.** Malachite does not
+     send `response_format` yet; the fact only tells the owner. Gemini on Vertex and AI Studio is Native by an
+     override row; catalog rows say yes or no from `supported_parameters`.
+244. **One capability line in the prompt, at most 200 characters, the same bytes for the same input.** It sits in
+     "## The harness" and says what the agent can and cannot do, naming the tool for each Malachite route the way
+     that loop calls it (`bash` in the chat loop, `mcp__malachite__<tool>` and `Bash` for Claude Code). When it
+     would be too long it drops detail in a fixed order (the search provider, then the self-evident tool names,
+     then every tool) rather than drop a capability. The fixed "You cannot see images" line of `method.md` became
+     "Never describe an image nobody looked at.", added only when images are Unavailable. The Chordinator gets no
+     line. A Claude Code session whose line changes (a helper set, a key added) restarts with `--resume` and is told
+     "What you can do changed: …", so its system prompt is never stale.
+245. **Claude Code's own WebSearch is allowed without a card; its WebFetch is allowed for a public https page and
+     asks for anything else.** Search reads results and nothing local. A page read could reach the owner's network,
+     so the address is read strictly (https, a dotted public name with a real top-level domain, or a public IP; no
+     `.local`, `.internal`, `.home.arpa`, `.test`), `example.com` / `.net` / `.org` ask, and a name that passes is
+     looked up for at most 2 s and asks when it points at a private or local address (`127.0.0.1.nip.io`). A lookup
+     that fails leaves it allowed, since the fetch would fail the same way; DNS rebinding after the check is not
+     stopped. Full auto or an earlier approval skips the card; the signature is `WebFetch`, so one approval covers
+     every address. The Chordinator is still refused both.
+246. **Claude Code is offered `read_file` over MCP.** It only reads, and it opens what Claude Code's own Read cannot:
+     attachments by handle, audio (through the helper) and office files (as text); its MCP description says so.
+     `bash`, `write_file` and `edit_file` over MCP stay refused: it has its own, under the permission bridge.
+247. **The Chordinator's capabilities say only what it can do.** It is offered no web, file or browser tools, so its
+     web search and page reading show as Unavailable (no fix) instead of "through Malachite". Its input rows stay
+     Malachite: an attachment is described, transcribed or turned into text when it is delivered, with no tool call.
+     It still makes images through a spawned worker. A Backend fact its session disallows becomes an explicit "no",
+     except images, which reach it inline. The sandbox browser is off for Claude Code (its Bash runs outside the
+     sandbox) and for the Chordinator.
+248. **Capability data is read leniently and fixes are constants.** An unknown capability, fact source or resolution
+     kind from a newer peer is skipped, never an error; empty `via` / `fix` / `label` are left off the wire. The fix
+     texts live in `capability::fixes` so the UI and the CLI recognise them and add their own way to the fix (a
+     Settings link, a command). Token estimates: 4 tokens of framing per turn and 1,600 per media item without a
+     count. SVG is classed as text (it is XML), video as not carried.
+249. **Input media are sent newest first, typed from their bytes, within one set of per-request limits**
+     (`mlc_protocol::media`: 8 items, 12 MiB, 1568 px and 1.15 MP per image). Older media becomes a short note and is
+     never re-sent; a file the request has no room left for goes to the helper. OpenRouter PDFs name the
+     `file-parser` plugin's free `native` engine, and only when a file part is sent. Gemini takes at most 15 MB inline
+     per file and no GIF. The ChatGPT route sends no audio. Claude Code gets images as stream-json image blocks (over
+     8000 px on a side refused before sending) and attachment folders with `--add-dir`, with
+     `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD` removed so no `CLAUDE.md` is loaded from them. This amends 225:
+     images are now sent to a model.
+250. **Capability badges have three looks that do not rest on colour**: Native filled, Malachite an outline in the
+     info colour, Unavailable dashed and struck through, each with its word, a tooltip and an accessible sentence.
+     Glyphs are Phosphor names checked against the font's GSUB table; an unknown slug gets a puzzle piece. The
+     picker's filter chips keep models that do all the chosen things natively. An older mlcd gets the store's own
+     estimate everywhere, captioned "estimated".
+
+### Usage, holds and caps (taken without the owner, 2026-12-19; docs/specs/usage.md)
+
+251. **A provider's limit holds the provider account, not one agent.** Every subscription agent on that login waits
+     together, since the next one would hit the same wall. The hold is kept in `usage.hold.<provider>.<account>` and
+     mirrored on each agent's `AgentMeta.hold`; messages sent meanwhile are parked (at most 64) with one notice and
+     handed over in order at the resume. A dollar cap holds one agent. Resuming an agent whose hold is the account's
+     resumes the account.
+252. **A cap is a hold with no reset time.** "Stopped at its $5.00 cap: $5.03 spent"; only raising the cap and Resume
+     (or Cancel) continue it, and resuming while still over the cap is refused. Caps are per agent, per swarm (the
+     spawn-tree root and its descendants) and a default, for agents that pay per token only. mlcd itself does not
+     refuse a $0 cap yet; the UI and the CLI do.
+253. **Pause on warning is off by default.** When on, new work for a subscription account waits for the window's reset
+     once a window reaches the set percentage (when it has one) or else the provider's warning status. A pause the
+     owner resumes is not placed again before that window's reset, and turning the setting off resumes the paused
+     accounts. Thresholds outside 1–100 are refused.
+254. **Resume at the reset plus 60 s, 2 s apart per agent, from a clock read every 30 s.** The slack covers clock skew
+     and a provider that opens a little late; the stagger keeps a dozen agents from hitting it in one second; the
+     monotonic clock stops while the Mac sleeps, so one long sleep until the reset would wake late. A 7-day reset
+     still resumes by itself (owner decision 3 of the round 3 plan). Quiesce wins over resume. Holds are re-armed at
+     mlcd start and resume at once if the reset passed.
+255. **After 3 automatic re-holds the agent waits for the owner.** A re-hold is a hold placed within 30 minutes of a
+     hold resuming by itself; after the third, the agent stops resuming on its own so a provider that keeps refusing
+     does not loop forever.
+256. **No undocumented usage endpoints.** Meters come only from what turns already return (Claude's
+     `rate_limit_event`, ChatGPT's `x-codex-*` headers and `codex.rate_limits` event, OpenRouter's `usage.cost`), plus
+     OpenRouter's documented `GET /key` on refresh. No `/wham/usage`, no CLI control requests, and no text parsing of
+     refusals.
+257. **A subscription shows windows, never dollars.** The CLI's `total_cost_usd` is a list price nobody pays on a
+     subscription, so it is not shown or counted. A Claude Code session that ran on an API key (`apiKeySource` other
+     than `none`) books its dollars on the account `api-key`, and that agent pays per token from then on. Open: a
+     limit hit by such a session is still held on the subscription account.
+258. **`UsageChanged` goes only to clients that name `usage.v1`** in their Hello caps or wants, because an older
+     client would disconnect on an unknown event. Everything else is additive (`AgentMeta.hold` / `spend`, new
+     requests); no `API_LEVEL` bump.
+259. **When a limit becomes a hold.** A rate limit whose hint is over 120 s becomes a hold (exactly 120 s is still
+     retried), and so does any refusal after this turn's meter said a window is at its limit; a `rejected` meter on
+     its own ends nothing. Only Claude's top-level status means refused: a window at its limit while the top level
+     allows is covered by extra usage and reads as Warning. ChatGPT sends no status, so 90 % is Warning and a served
+     response is never Rejected; only the account's own `x-codex-*` family is read, since a model with its own limit
+     would otherwise pause every ChatGPT agent; a reset more than 8 days ahead is not believed. OpenRouter BYOK adds
+     `upstream_inference_cost` to OpenRouter's fee.
+260. **Claude Code meters are rebuilt from what the CLI sends, and nothing identifying is logged.** The CLI sends
+     `rate_limit_event` only when a window moves, so the latest windows are sent again before an error `result` while
+     they still say "limit reached". Dollars come from `model_usage_since_last_result`, else the growth of the running
+     `total_cost_usd`. Session ids, `uuid`, `credential_expires_at` and `usageScopes` ids are never kept, and the
+     daemon log never names a Claude session. `spend_check` runs once per Claude Code turn, before the session starts.
+261. **The usage book lives in memory; holds, caps, spend and parked messages are stored.** The latest report per
+     account is rebuilt by the next turn, so it needs no table. Without any meter the estimate counts turns (an agent
+     going from idle to busy) in the last 5 hours. Spend uses the provider's cost when given, else the catalog price
+     × tokens (marked estimated), waiting at most 3 s for the price.
+
+### Round 3 process (taken without the owner, 2026-12-19; docs/specs/round3-plan.md)
+
+262. **This round's builders ran on Opus, not the plan's Sonnet.** The round 3 plan says "no Opus unless a package says
+     so"; the owner asked for this round to be perfect, so every C and U package inherited the session's model.
