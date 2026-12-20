@@ -27,6 +27,15 @@
 //!   Enter goes to the queue only when it is engaged ([`ChatWidget::queue_engaged`]);
 //!   a busy room agent alone doesn't engage it (mlcd queues that delivery).
 //!
+//! * The hold bar (docs/specs/usage.md §5): while the room's agent waits on a usage hold and no turn runs, the busy
+//!   line's place above the box says why ("Waiting for Claude's 5-hour limit · resumes at 2:00 pm (in 1 h 12 m)")
+//!   with Resume now / Cancel, or Raise cap… / Cancel at a dollar cap (a small editor under the words). Its words
+//!   are redrawn when they change (a countdown's minute), not every frame.
+//! * The attach hint (docs/specs/capabilities.md §1): an image, PDF, document or audio file the recipient's model
+//!   cannot open itself gets one line above the box saying who will ("The image will be described by Gemini 3.5
+//!   Flash, the vision helper") or the fix. The agent's capabilities are asked once per agent, model and
+//!   capability revision ([`AppStore::resolve_for_agent`]).
+//!
 //! Keyboard: while suggestions are shown, up / down move, enter or tab
 //! accept and escape hides them (captured before the text area sees them).
 //! ⌘⇧M opens the model picker, ⌘/ the prompt library, ⌘⇧D the delivery
@@ -42,8 +51,8 @@ mod skills;
 pub use skills::SkillSuggestion;
 mod suggestions;
 
-use std::cell::Cell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -52,10 +61,13 @@ use std::sync::Arc;
 use gpui::{
     Anchor, AnchoredPositionMode, AnyElement, App, Bounds, ClipboardEntry, Context, CursorStyle, Div, ElementId, Entity, ExternalPaths,
     Focusable, FontWeight, ImageSource, IntoElement, KeyDownEvent, Modifiers, MouseDownEvent, ObjectFit, PathPromptOptions, Pixels, Point, RenderImage,
-    Role, ScrollHandle, SharedString, Stateful, Subscription, Window, anchored, black, deferred, div, img, point, prelude::*, px, transparent_black,
-    white,
+    Role, ScrollHandle, SharedString, Stateful, Subscription, Task, Window, anchored, black, deferred, div, img, point, prelude::*, px,
+    transparent_black, white,
 };
 use mlc_protocol::attachment::{self as att, Attachment, AttachmentKind, AttachmentSource};
+use mlc_protocol::capability::{Capability, HarnessServices, Resolution, ResolvedCapabilities, fixes};
+use mlc_protocol::media::{InputKind, input_kind};
+use mlc_protocol::usage::{CapScope, HoldReason, format_usd, parse_usd};
 use mlc_protocol::lifecycle::Lifecycle;
 use mlc_protocol::slash::{self, SlashCommand, SlashError};
 use mlc_protocol::*;
@@ -65,11 +77,12 @@ use mlc_ui_state::agentic::{
     self as agentic, CommandReply, ComposerToken, MentionCandidate, PostNotice, SlashSuggestion, complete_mention, composer_token,
     error_text, post_notices, slash_suggestions,
 };
-use mlc_ui_state::{AppStore, Delivery, QueueMode, QueueSnapshot, Surface, show_menu};
+use mlc_ui_state::{AgentCapabilities, AppStore, Delivery, QueueMode, QueueSnapshot, StoreState, Surface, show_menu};
 use mlc_ui_theme::{ActiveTheme, keys};
 use serde_json::{Value, json};
 
 use super::{ChatTab, ChatWidget};
+use crate::parts::{self, HoldAction, HoldBar, HoldOffer};
 
 /// Pasted content larger than this goes to mlcd as a temporary file rather
 /// than inline bytes (requests are JSON frames; bytes inflate ~3.5×).
@@ -320,6 +333,10 @@ pub(super) struct Compose {
     /// The store was connected at the last sync (a reconnect retries reading
     /// the prompt library).
     pub(super) connected: bool,
+    /// The hold bar: answers on their way, the Raise cap… editor and the clock that redraws its words.
+    hold: HoldUi,
+    /// What the recipient's model does with attached images, PDFs and audio.
+    attach_caps: AttachCaps,
 }
 
 impl Compose {
@@ -337,6 +354,38 @@ impl Compose {
         }));
         // Saved prompts and "show next steps" change only on a person's action.
         subs.push(cx.observe_global::<assist::Library>(|_, cx| cx.notify()));
+        // Usage and capabilities move revisions the chat's own sync does not follow (a window's label, a cap, the
+        // helpers): redraw when something shown depends on them.
+        if let Some(store) = AppStore::try_global(cx) {
+            subs.push(cx.observe(&store, |this: &mut ChatWidget, store, cx| {
+                let s = store.read(cx);
+                let agent = this.room.and_then(|r| s.agent_in_room(r)).map(|a| a.id);
+                let held = agent.is_some_and(|a| s.is_held(a));
+                let seen = (s.usage.revision, s.capability_revision());
+                let was_held = std::mem::replace(&mut this.compose.hold.held, held);
+                if this.compose.hold.seen == Some(seen) && was_held == held {
+                    return;
+                }
+                this.compose.hold.seen = Some(seen);
+                // The editor goes with the hold it was opened for.
+                if this.compose.hold.editor.as_ref().is_some_and(|e| !s.is_held(e.agent)) {
+                    this.compose.hold.editor = None;
+                }
+                if held || was_held || !this.assist.attachments.is_empty() {
+                    cx.notify();
+                }
+            }));
+        }
+        let cap_input = cx.new(|cx| TextInput::single_line(cx).field("New dollar cap").placeholder("10.00"));
+        subs.push(cx.subscribe(&cap_input, |this: &mut ChatWidget, _, ev: &InputEvent, cx| match ev {
+            InputEvent::Submit(_) => this.save_cap(cx),
+            InputEvent::Changed => {
+                if let Some(e) = this.compose.hold.editor.as_mut().filter(|e| e.error.is_some()) {
+                    e.error = None;
+                    cx.notify();
+                }
+            }
+        }));
         Self {
             drafts: HashMap::new(),
             search,
@@ -348,11 +397,263 @@ impl Compose {
             queue: Default::default(),
             queued_files: HashMap::new(),
             connected: false,
+            hold: HoldUi {
+                pending: None,
+                editor: None,
+                cap_input,
+                wake: Cell::new(None),
+                timer: RefCell::new(None),
+                seen: None,
+                held: false,
+                status_asked: Cell::new(None),
+            },
+            attach_caps: AttachCaps::default(),
         }
     }
 
     /// The delivery route of `room` (Serial by default).
     fn route(&self, room: Room) -> queue::Route { self.routes.get(&room).cloned().unwrap_or_default() }
+}
+
+// ───────────────────────────── hold bar ─────────────────────────────
+
+/// The hold bar's state beyond what the store says.
+pub(super) struct HoldUi {
+    /// Resume now or Cancel pressed for this agent and not answered yet.
+    pending: Option<(AgentId, HoldAction)>,
+    /// The Raise cap… editor.
+    editor: Option<CapEditor>,
+    /// Its field.
+    cap_input: Entity<TextInput>,
+    /// When the words shown change next (a countdown's minute, a reset, midnight) and the timer that redraws then.
+    wake: Cell<Option<Millis>>,
+    timer: RefCell<Option<Task<()>>>,
+    /// The store's usage and capability revisions last looked at, and whether the room's agent was held then.
+    seen: Option<(u64, u64)>,
+    held: bool,
+    /// The hold (agent, since) the usage status was asked for: caps are read with it, once per hold.
+    status_asked: Cell<Option<(AgentId, Millis)>>,
+}
+
+/// The Raise cap… editor of a hold bar.
+#[derive(Clone, Debug, PartialEq)]
+struct CapEditor {
+    agent: AgentId,
+    /// The cap that stopped it: its own (or the default, which its own then replaces), or its swarm's.
+    scope: CapScope,
+    /// What the cap stands at (`None`: not read yet) and what was spent against it.
+    cap: Option<u64>,
+    spent: u64,
+    error: Option<String>,
+    saving: bool,
+}
+
+/// The redraws of the hold's words: at least this far apart, and at most this far (a Mac that slept wakes its
+/// timers late; the words are then right again within this).
+const HOLD_REDRAW_MIN_MS: u64 = 250;
+const HOLD_REDRAW_MAX_MS: u64 = 5 * 60_000;
+
+/// Debug selectors of the Raise cap… editor (tests only).
+pub const CAP_EDITOR_SELECTOR: &str = "chat-cap-editor";
+pub const CAP_SAVE_SELECTOR: &str = "chat-cap-save";
+/// Debug selector of the attach hint (tests only).
+pub const ATTACH_HINT_SELECTOR: &str = "chat-attach-hint";
+
+/// The dollar cap that holds `agent` now: its own (or the default) when its spend reached it, else its swarm's
+/// when the tree's spend did. `(scope, cap, spent)`.
+fn cap_reached(s: &StoreState, agent: AgentId) -> Option<(CapScope, u64, u64)> {
+    let spent = s.spend_of(agent).micro_usd;
+    if let Some(cap) = s.cap_of(agent)
+        && spent >= cap
+    {
+        return Some((CapScope::Agent(agent), cap, spent));
+    }
+    let root = s.swarm_root(agent);
+    let cap = s.usage.status.caps.swarms.get(&root).copied()?;
+    let spent = s.swarm_spend(root).micro_usd;
+    (spent >= cap).then_some((CapScope::Swarm(root), cap, spent))
+}
+
+/// A new cap to offer: twice the old one, and at least a dollar above what was spent, in whole dollars.
+fn suggested_cap(cap: Option<u64>, spent: u64) -> u64 {
+    const DOLLAR: u64 = 1_000_000;
+    let want = cap.unwrap_or(0).saturating_mul(2).max(spent.saturating_add(DOLLAR)).max(5 * DOLLAR);
+    want.div_ceil(DOLLAR).saturating_mul(DOLLAR)
+}
+
+/// Dollars as typed into the field: "10.00", "1,250.00".
+fn usd_field(micro: u64) -> String {
+    let text = format_usd(micro);
+    text.strip_prefix('$').map(str::to_string).unwrap_or(text)
+}
+
+// ───────────────────────────── attach hint ─────────────────────────────
+
+/// Capabilities of agents, asked of mlcd once per agent, model and capability revision.
+#[derive(Default)]
+pub(super) struct AttachCaps {
+    known: HashMap<AgentId, (CapsKey, Option<AgentCapabilities>)>,
+    /// Asked and not answered yet (drawing does not ask twice).
+    asking: RefCell<HashSet<(AgentId, CapsKey)>>,
+}
+
+/// What an agent's capabilities were resolved for: its provider and model, and the store's capability revision.
+type CapsKey = (ProviderId, String, u64);
+
+/// Agents remembered at most; past it the cache starts over.
+const ATTACH_CAPS_MAX: usize = 64;
+
+/// What the line above the composer says about attached files.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct AttachHint {
+    pub text: String,
+    /// Some file cannot be opened by anyone.
+    pub unavailable: bool,
+    /// The Settings page that closes the gap ("Models"), when one does.
+    pub page: Option<String>,
+}
+
+/// The kinds of attached file a model may not open itself, with how many of each, in the order the hint names them.
+/// A chip still uploading is judged by its name; a failed one is not sent.
+fn attach_kinds(chips: &[PendingAttachment]) -> Vec<(InputKind, usize)> {
+    let mut out: Vec<(InputKind, usize)> = Vec::new();
+    for chip in chips {
+        let kind = match &chip.state {
+            AttachmentState::Ready(a) => input_kind(&a.mime, &a.name),
+            AttachmentState::Uploading => input_kind("", &chip.name),
+            AttachmentState::Failed(_) => continue,
+        };
+        if !matches!(kind, InputKind::Image | InputKind::Pdf | InputKind::Office | InputKind::Audio) {
+            continue;
+        }
+        match out.iter_mut().find(|(k, _)| *k == kind) {
+            Some((_, n)) => *n += 1,
+            None => out.push((kind, 1)),
+        }
+    }
+    let rank = |k: &InputKind| match k {
+        InputKind::Image => 0,
+        InputKind::Pdf => 1,
+        InputKind::Office => 2,
+        _ => 3,
+    };
+    out.sort_by_key(|(k, _)| rank(k));
+    out
+}
+
+/// How a kind of file reaches the model.
+#[derive(Clone, Debug, PartialEq)]
+enum FileWay {
+    Native,
+    /// A helper model describes or transcribes it (`via`: "Gemini 3.5 Flash (Google Vertex) (vision helper)").
+    Helper(Option<String>),
+    /// Malachite extracts its text.
+    Extract,
+    /// Nobody can open it; the fix when there is one.
+    Cannot(Option<String>),
+}
+
+fn helper_via(h: &mlc_protocol::capability::HelperModel, role: &str) -> String {
+    let name = if h.label.trim().is_empty() { h.model.as_str() } else { h.label.trim() };
+    format!("{name} ({role})")
+}
+
+/// How `kind` reaches a model with `caps` (the agent's turn does the same, mlc-agent `perceive.rs`): a model that
+/// cannot call tools still gets a helper's description or the extracted text; office documents are never native,
+/// their text is extracted when PDF text is on.
+fn file_way(kind: InputKind, caps: &ResolvedCapabilities, services: Option<&HarnessServices>) -> FileWay {
+    let cap = match kind {
+        InputKind::Image => Capability::ImageIn,
+        InputKind::Pdf | InputKind::Office => Capability::FileIn,
+        InputKind::Audio => Capability::AudioIn,
+        _ => return FileWay::Native,
+    };
+    let fallback = || match kind {
+        InputKind::Image => match services.map(|s| s.vision_helper.as_ref()) {
+            Some(Some(h)) => FileWay::Helper(Some(helper_via(h, "vision helper"))),
+            Some(None) => FileWay::Cannot(Some(fixes::VISION_HELPER.into())),
+            None => FileWay::Helper(None),
+        },
+        InputKind::Audio => match services.map(|s| s.audio_helper.as_ref()) {
+            Some(Some(h)) => FileWay::Helper(Some(helper_via(h, "audio helper"))),
+            Some(None) => FileWay::Cannot(Some(fixes::AUDIO_HELPER.into())),
+            None => FileWay::Helper(None),
+        },
+        _ if services.is_none_or(|s| s.file_text) => FileWay::Extract,
+        _ => FileWay::Cannot(Some(fixes::FILE_TEXT.into())),
+    };
+    match caps.get(cap).map(|i| &i.resolution) {
+        Some(Resolution::Native { .. }) if kind == InputKind::Office => fallback(),
+        Some(Resolution::Native { .. }) => FileWay::Native,
+        Some(Resolution::Malachite { .. }) if matches!(kind, InputKind::Pdf | InputKind::Office) => FileWay::Extract,
+        Some(Resolution::Malachite { via, .. }) => FileWay::Helper(via.clone()),
+        Some(Resolution::Unavailable { fix }) if fix.as_deref() != Some(fixes::NO_TOOLS) => FileWay::Cannot(fix.clone()),
+        _ => fallback(),
+    }
+}
+
+/// "Gemini 3.5 Flash (Google Vertex), the vision helper" from "Gemini 3.5 Flash (Google Vertex) (vision helper)".
+fn helper_words(via: Option<&str>, role: &str) -> String {
+    let Some(via) = via.map(str::trim).filter(|v| !v.is_empty()) else { return format!("the {role}") };
+    match via.strip_suffix(&format!("({role})")).map(str::trim) {
+        Some(name) if !name.is_empty() => format!("{name}, the {role}"),
+        _ => via.to_string(),
+    }
+}
+
+/// The Settings page a fix names: the words after "Settings → " ("Models").
+fn settings_page(fix: &str) -> Option<String> {
+    let (_, rest) = fix.split_once("Settings →")?;
+    let page = rest.split(['.', ',', ';', ':', '(', '\n']).next().unwrap_or_default().trim();
+    (!page.is_empty()).then(|| page.to_string())
+}
+
+/// The line above the composer for attached files of `kinds` going to a model with `caps`; `None` when the model
+/// opens all of them itself.
+fn attach_hint(kinds: &[(InputKind, usize)], caps: &ResolvedCapabilities, services: Option<&HarnessServices>) -> Option<AttachHint> {
+    let mut said = Vec::new();
+    let mut unavailable = false;
+    let mut page = None;
+    for &(kind, n) in kinds {
+        let many = n > 1;
+        let phrase = match (kind, file_way(kind, caps, services)) {
+            (_, FileWay::Native) => continue,
+            (InputKind::Image, FileWay::Helper(via)) => {
+                format!("{} will be described by {}", if many { "The images" } else { "The image" }, helper_words(via.as_deref(), "vision helper"))
+            }
+            (InputKind::Audio, FileWay::Helper(via)) => {
+                format!("{} will be transcribed by {}", if many { "The audio files" } else { "The audio" }, helper_words(via.as_deref(), "audio helper"))
+            }
+            (InputKind::Pdf, FileWay::Helper(_) | FileWay::Extract) => format!("Text will be extracted from the {}", if many { "PDFs" } else { "PDF" }),
+            (_, FileWay::Helper(_) | FileWay::Extract) => format!("Text will be extracted from the {}", if many { "documents" } else { "document" }),
+            (kind, FileWay::Cannot(fix)) => {
+                unavailable = true;
+                let what = match kind {
+                    InputKind::Image => "see images",
+                    InputKind::Pdf => "read PDFs",
+                    InputKind::Audio => "open audio",
+                    _ => "read documents",
+                };
+                if page.is_none() {
+                    page = fix.as_deref().and_then(settings_page);
+                }
+                match fix.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
+                    Some(f) => {
+                        let mut f = f.trim_end_matches('.').to_string();
+                        if let Some(first) = f.get_mut(0..1) {
+                            first.make_ascii_lowercase();
+                        }
+                        format!("This agent cannot {what}: {f}")
+                    }
+                    None => format!("This agent cannot {what}"),
+                }
+            }
+        };
+        if !said.contains(&phrase) {
+            said.push(phrase);
+        }
+    }
+    (!said.is_empty()).then(|| AttachHint { text: said.join(" · "), unavailable, page })
 }
 
 fn squeeze(s: &str) -> String { s.trim_start().to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ") }
@@ -1075,6 +1376,346 @@ impl ChatWidget {
         .detach();
     }
 
+    // ───────────────────────────── hold bar ─────────────────────────────
+
+    /// The hold bar of the room's agent as drawn at `now`: while it waits on a usage hold and no turn runs (the busy
+    /// line has the place then), with an mlcd that keeps usage (usage.v1).
+    fn hold_view(&self, agent: Option<&AgentInfo>, busy: bool, now: Millis, cx: &App) -> Option<HoldBar> {
+        let agent = agent?;
+        if busy {
+            return None;
+        }
+        let s = self.store.read(cx);
+        let hold = s.hold_of(agent.id)?;
+        let text = s.hold_text(agent.id, now)?;
+        // At a dollar cap: Raise cap… until the cap is known to be raised (Resume now then goes on).
+        let raised = hold.reason == HoldReason::SpendCap && s.usage.loaded && cap_reached(s, agent.id).is_none();
+        let offer = if hold.reason == HoldReason::SpendCap && !raised { HoldOffer::RaiseCap } else { HoldOffer::Resume };
+        let pending = self.compose.hold.pending.filter(|(a, _)| *a == agent.id).map(|(_, p)| p);
+        let editing = self.compose.hold.editor.as_ref().is_some_and(|e| e.agent == agent.id) && offer == HoldOffer::RaiseCap;
+        Some(HoldBar { text, reason: hold.reason, offer, queued: hold.queued.len(), pending, editing, compact: self.compact_header, short: self.compact_height })
+    }
+
+    /// What the hold bar above the composer says now (`None`: no bar).
+    pub fn hold_bar_text(&self, cx: &App) -> Option<String> {
+        let agent = self.agent(cx);
+        self.hold_view(agent.as_ref(), self.is_busy(cx), now_ms(), cx).map(|b| b.text)
+    }
+
+    /// Resume now: the room's agent goes on (mlcd holds it again when the limit still holds).
+    pub fn resume_hold(&mut self, cx: &mut Context<Self>) { self.hold_action(HoldAction::Resume, cx) }
+
+    /// Cancel: the room's agent stops waiting and does not go on by itself; messages it had queued stay posted.
+    pub fn cancel_hold(&mut self, cx: &mut Context<Self>) { self.hold_action(HoldAction::Cancel, cx) }
+
+    fn hold_action(&mut self, action: HoldAction, cx: &mut Context<Self>) {
+        let Some(agent) = self.agent(cx) else { return };
+        let id = agent.id;
+        if self.compose.hold.pending.is_some_and(|(a, _)| a == id) {
+            return;
+        }
+        self.compose.hold.pending = Some((id, action));
+        if action == HoldAction::Cancel && self.compose.hold.editor.as_ref().is_some_and(|e| e.agent == id) {
+            self.compose.hold.editor = None;
+        }
+        // A refusal is toasted by the store; the bar stays as mlcd says.
+        let task = self.store.update(cx, |s, cx| match action {
+            HoldAction::Resume => s.resume_hold(Some(id), None, cx),
+            HoldAction::Cancel => s.cancel_hold(Some(id), None, cx),
+        });
+        cx.spawn(async move |this, cx| {
+            let _ = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.compose.hold.pending == Some((id, action)) {
+                    this.compose.hold.pending = None;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Raise cap…: open the editor under the hold bar with a suggested cap, selected for typing over.
+    pub fn open_cap_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(agent) = self.agent(cx) else { return };
+        let (scope, cap, spent) = {
+            let s = self.store.read(cx);
+            if s.hold_of(agent.id).is_none_or(|h| h.reason != HoldReason::SpendCap) {
+                return;
+            }
+            match cap_reached(s, agent.id) {
+                Some((scope, cap, spent)) => (scope, Some(cap), spent),
+                None => (CapScope::Agent(agent.id), s.cap_of(agent.id), s.spend_of(agent.id).micro_usd),
+            }
+        };
+        self.compose.hold.editor = Some(CapEditor { agent: agent.id, scope, cap, spent, error: None, saving: false });
+        let input = self.compose.hold.cap_input.clone();
+        input.update(cx, |i, cx| {
+            i.set_text(usd_field(suggested_cap(cap, spent)), cx);
+            i.select_all_text(cx);
+            i.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// The Raise cap… editor's field.
+    pub fn cap_input(&self) -> Entity<TextInput> { self.compose.hold.cap_input.clone() }
+
+    /// What the Raise cap… editor refused (`None`: nothing, or the editor is closed).
+    pub fn cap_error(&self) -> Option<String> { self.compose.hold.editor.as_ref().and_then(|e| e.error.clone()) }
+
+    /// Close the Raise cap… editor without changing anything.
+    pub fn close_cap_editor(&mut self, cx: &mut Context<Self>) {
+        if self.compose.hold.editor.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Save the cap typed into the editor, then let the agent go on. A cap that is not above what was spent, or
+    /// is not an amount, is refused next to the field.
+    pub fn save_cap(&mut self, cx: &mut Context<Self>) {
+        let text = self.compose.hold.cap_input.read(cx).text().to_string();
+        let Some(e) = self.compose.hold.editor.as_mut().filter(|e| !e.saving) else { return };
+        let Some(value) = parse_usd(&text) else {
+            e.error = Some("Type an amount in dollars, like 10 or 12.50.".into());
+            cx.notify();
+            return;
+        };
+        if value <= e.spent {
+            e.error = Some(format!("Pick more than the {} already spent.", format_usd(e.spent)));
+            cx.notify();
+            return;
+        }
+        e.saving = true;
+        e.error = None;
+        let (agent, scope) = (e.agent, e.scope);
+        let task = self.store.update(cx, |s, cx| s.set_spend_cap(scope, Some(value), cx));
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(()) => {
+                        if this.compose.hold.editor.as_ref().is_some_and(|e| e.agent == agent) {
+                            this.compose.hold.editor = None;
+                        }
+                        // Raising does not resume by itself; the owner asked for both.
+                        if this.agent(cx).is_some_and(|a| a.id == agent) {
+                            this.resume_hold(cx);
+                        } else {
+                            let task = this.store.update(cx, |s, cx| s.resume_hold(Some(agent), None, cx));
+                            task.detach();
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(e) = this.compose.hold.editor.as_mut().filter(|e| e.agent == agent) {
+                            e.saving = false;
+                            e.error = Some(err);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Redraw when the hold's words change next (a countdown's minute, a reset, midnight): one timer, replaced when
+    /// that time moves, dropped when nothing waits. Also reads the caps once per hold when mlcd was not asked yet.
+    fn keep_hold_fresh(&self, agent: Option<&AgentInfo>, now: Millis, cx: &mut Context<Self>) {
+        let hold = &self.compose.hold;
+        let (next, ask_status) = {
+            let s = self.store.read(cx);
+            let held = agent.and_then(|a| s.hold_of(a.id).map(|h| (a.id, h.since_ms)));
+            let ask = held.filter(|h| s.can_usage() && !s.usage.loaded && hold.status_asked.get() != Some(*h));
+            (held.and_then(|_| s.next_usage_change(now)), ask)
+        };
+        if let Some(h) = ask_status {
+            hold.status_asked.set(Some(h));
+            let store = self.store.clone();
+            cx.spawn(async move |_, cx| {
+                let task = store.update(cx, |s, cx| s.refresh_usage_status(cx));
+                let _ = task.await;
+            })
+            .detach();
+        }
+        let Some(next) = next else {
+            if hold.wake.take().is_some() {
+                hold.timer.borrow_mut().take();
+            }
+            return;
+        };
+        if hold.wake.get() == Some(next) {
+            return;
+        }
+        hold.wake.set(Some(next));
+        let delay = next.saturating_sub(now).clamp(HOLD_REDRAW_MIN_MS, HOLD_REDRAW_MAX_MS);
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(delay)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.compose.hold.wake.set(None);
+                cx.notify();
+            });
+        });
+        *hold.timer.borrow_mut() = Some(task);
+    }
+
+    /// The hold bar with its handlers and, while open, the Raise cap… editor.
+    fn render_hold_bar(&self, bar: &HoldBar, cx: &mut Context<Self>) -> AnyElement {
+        let on_primary: parts::ClickHandler = match bar.offer {
+            HoldOffer::Resume => Rc::new(cx.listener(|this, _, _, cx| this.resume_hold(cx))),
+            HoldOffer::RaiseCap => Rc::new(cx.listener(|this, _, w, cx| this.open_cap_editor(w, cx))),
+        };
+        let on_cancel: parts::ClickHandler = Rc::new(cx.listener(|this, _, _, cx| this.cancel_hold(cx)));
+        let editor = bar.editing.then(|| self.render_cap_editor(cx)).flatten();
+        parts::hold_bar(bar, editor, on_primary, on_cancel, cx)
+    }
+
+    fn render_cap_editor(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let e = self.compose.hold.editor.as_ref()?;
+        let t = cx.theme();
+        let c = &t.colors;
+        let whose = match e.scope {
+            CapScope::Swarm(_) => "its swarm's cap",
+            _ => "its cap",
+        };
+        let now = match e.cap {
+            Some(cap) => format!("Spent {} against {whose} of {}.", format_usd(e.spent), format_usd(cap)),
+            None => format!("Spent {}.", format_usd(e.spent)),
+        };
+        let saving = e.saving;
+        Some(
+            column()
+                .id(CAP_EDITOR_SELECTOR)
+                .debug_selector(|| CAP_EDITOR_SELECTOR.into())
+                .role(Role::Group)
+                .aria_label("Raise the dollar cap")
+                .gap(px(4.))
+                .pl(px(24.))
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    if ev.keystroke.key == "escape" && ev.keystroke.modifiers == Modifiers::default() {
+                        this.close_cap_editor(cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .min_w_0()
+                        .child(Label::muted("New cap").small())
+                        .child(Label::muted("$").small())
+                        .child(div().w(px(110.)).flex_none().child(self.compose.hold.cap_input.clone()))
+                        .child(
+                            div().flex_none().debug_selector(|| CAP_SAVE_SELECTOR.into()).child(
+                                Button::primary("chat-cap-save", if saving { "Saving…" } else { "Raise and resume" })
+                                    .size(ButtonSize::Sm)
+                                    .disabled(saving)
+                                    .on_click(cx.listener(|this, _, _, cx| this.save_cap(cx))),
+                            ),
+                        )
+                        .child(
+                            IconButton::new("chat-cap-close", icons::CLOSE)
+                                .tooltip(format!("Keep the cap as it is · {}", keys::label("escape")))
+                                .on_click(cx.listener(|this, _, _, cx| this.close_cap_editor(cx))),
+                        ),
+                )
+                .child(match &e.error {
+                    Some(err) => Label::new(err.clone()).color(LabelColor::Danger).small().into_any_element(),
+                    None => div().text_color(c.text_faint).text_size(t.metrics.text_xs).child(now).into_any_element(),
+                })
+                .into_any_element(),
+        )
+    }
+
+    // ───────────────────────────── attach hint ─────────────────────────────
+
+    /// The line above the composer about attached files the recipient's model cannot open itself. Asks mlcd for the
+    /// agent's capabilities the first time they are needed (per agent, model and capability revision) and shows
+    /// the last answer meanwhile.
+    fn attach_hint_view(&self, cx: &mut Context<Self>) -> Option<AttachHint> {
+        let kinds = attach_kinds(&self.assist.attachments);
+        if kinds.is_empty() {
+            return None;
+        }
+        let (id, key) = {
+            let agent = self.delivery_agent(cx)?;
+            let s = self.store.read(cx);
+            (agent.id, (agent.spec.provider.clone(), agent.spec.model.clone(), s.capability_revision()))
+        };
+        let known = self.compose.attach_caps.known.get(&id);
+        if known.is_none_or(|(k, _)| *k != key) && self.compose.attach_caps.asking.borrow_mut().insert((id, key.clone())) {
+            let key = key.clone();
+            cx.spawn(async move |this, cx| {
+                let Ok(task) = this.update(cx, |this, cx| this.store.update(cx, |s, cx| s.resolve_for_agent(id, cx))) else { return };
+                let caps = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    let a = &mut this.compose.attach_caps;
+                    a.asking.get_mut().remove(&(id, key.clone()));
+                    if a.known.len() >= ATTACH_CAPS_MAX && !a.known.contains_key(&id) {
+                        a.known.clear();
+                    }
+                    a.known.insert(id, (key, caps));
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        // Meanwhile the last answer for the same model stands (only a setting moved); another model's would mislead.
+        let caps = known.filter(|(k, _)| k.0 == key.0 && k.1 == key.1).and_then(|(_, caps)| caps.as_ref())?;
+        attach_hint(&kinds, caps, self.store.read(cx).harness_services())
+    }
+
+    /// What the attach hint says now (`None`: no hint, or the agent's capabilities are not known yet).
+    pub fn attachment_hint(&self, cx: &App) -> Option<String> {
+        let kinds = attach_kinds(&self.assist.attachments);
+        let agent = self.delivery_agent(cx)?;
+        let (key, caps) = self.compose.attach_caps.known.get(&agent.id)?;
+        let s = self.store.read(cx);
+        if key.0 != agent.spec.provider || key.1 != agent.spec.model {
+            return None;
+        }
+        attach_hint(&kinds, caps.as_ref()?, s.harness_services()).map(|h| h.text)
+    }
+
+    fn render_attach_hint(&self, hint: AttachHint, cx: &Context<Self>) -> AnyElement {
+        let t = cx.theme();
+        let c = &t.colors;
+        let text = SharedString::from(hint.text);
+        row()
+            .id(ATTACH_HINT_SELECTOR)
+            .debug_selector(|| ATTACH_HINT_SELECTOR.into())
+            .role(Role::Status)
+            .aria_label(text.clone())
+            .w_full()
+            .min_w_0()
+            .gap(px(6.))
+            .mb(px(6.))
+            .px(px(10.))
+            .child(icon(if hint.unavailable { ic::WARNING } else { ic::INFO }).text_size(px(15.)).text_color(if hint.unavailable { c.warning } else { c.text_faint }))
+            .child(
+                div()
+                    .id("chat-attach-hint-text")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(t.metrics.text_sm)
+                    .text_color(c.text_muted)
+                    .tooltip(Tooltip::text(text.clone()))
+                    .child(text),
+            )
+            .when_some(hint.page, |d, page| {
+                d.child(
+                    Button::ghost("chat-attach-hint-settings", "Open Settings")
+                        .size(ButtonSize::Xs)
+                        .icon(icons::GEAR)
+                        .tooltip(format!("Open Settings, then {page}"))
+                        .on_click(|ev, w, cx| show_menu(Surface::Providers, ev.position(), w, cx)),
+                )
+            })
+            .into_any_element()
+    }
+
     // ───────────────────────────── attachments ─────────────────────────────
 
     /// Files and pastes waiting to go out with the next message.
@@ -1401,6 +2042,11 @@ impl ChatWidget {
             .detach();
         }
         let mode_chip = agent.map(|a| self.mode_chip(a, "chat-mode-chip-composer", cx));
+        // The hold bar takes the busy line's place: never both (`busy` hides it).
+        let now = now_ms();
+        self.keep_hold_fresh(agent, now, cx);
+        let hold = self.hold_view(agent, busy, now, cx).map(|bar| self.render_hold_bar(&bar, cx));
+        let attach_hint = self.attach_hint_view(cx).map(|h| self.render_attach_hint(h, cx));
         let cards = self.render_assist_cards(cx);
         let attachments = self.render_attachments(cx);
         let suggestions = self.render_suggestions(window, cx);
@@ -1513,6 +2159,7 @@ impl ChatWidget {
             .min_w_0()
             .pt(px(if short { 4. } else { 12. }))
             .pb(px(if short { 8. } else { 20. }))
+            .children(hold)
             .when_some(self.error.clone(), |d, e| {
                 d.child(
                     row()
@@ -1534,6 +2181,7 @@ impl ChatWidget {
             })
             .children(cards)
             .children(self.assist_strip(next, cx))
+            .children(attach_hint)
             .child(
                 column()
                     .w_full()
@@ -2000,5 +2648,132 @@ mod sweep_tests {
         assert_eq!(shown_for(&mut slot, Some(&b), t0 + Duration::from_secs(14)), Some(Duration::ZERO));
         assert_eq!(shown_for(&mut slot, None, t0 + Duration::from_secs(15)), None);
         assert!(slot.is_none() || slot.as_ref().is_some_and(|(s, _)| s == "Another"));
+    }
+}
+
+#[cfg(test)]
+mod hold_and_hint_tests {
+    use super::*;
+    use mlc_protocol::capability::{FILE_TEXT_VIA, HelperModel, ResolvedCap};
+
+    fn caps(items: &[(Capability, Resolution)]) -> ResolvedCapabilities {
+        ResolvedCapabilities { items: items.iter().map(|(cap, resolution)| ResolvedCap { cap: *cap, resolution: resolution.clone(), source: None, assumed: false }).collect() }
+    }
+
+    fn native() -> Resolution { Resolution::Native { via: None } }
+
+    fn gemini(role: &str) -> Resolution {
+        Resolution::Malachite { tool: "perceive".into(), via: Some(format!("Gemini 3.5 Flash (Google Vertex) ({role})")) }
+    }
+
+    fn services(vision: bool, audio: bool, file_text: bool) -> HarnessServices {
+        let helper = HelperModel::new(ProviderId::Custom("vertex".into()), "gemini-3.5-flash").with_label("Gemini 3.5 Flash (Google Vertex)");
+        HarnessServices { vision_helper: vision.then(|| helper.clone()), audio_helper: audio.then_some(helper), file_text, ..Default::default() }
+    }
+
+    #[test]
+    fn a_text_only_model_hears_who_opens_each_kind() {
+        let c = caps(&[(Capability::ImageIn, gemini("vision helper")), (Capability::FileIn, Resolution::Malachite { tool: "perceive".into(), via: Some(FILE_TEXT_VIA.into()) }), (Capability::AudioIn, gemini("audio helper"))]);
+        let s = services(true, true, true);
+        let hint = |kinds: &[(InputKind, usize)]| attach_hint(kinds, &c, Some(&s)).map(|h| h.text);
+        assert_eq!(hint(&[(InputKind::Image, 1)]).as_deref(), Some("The image will be described by Gemini 3.5 Flash (Google Vertex), the vision helper"));
+        assert_eq!(hint(&[(InputKind::Image, 3)]).as_deref(), Some("The images will be described by Gemini 3.5 Flash (Google Vertex), the vision helper"));
+        assert_eq!(hint(&[(InputKind::Pdf, 1)]).as_deref(), Some("Text will be extracted from the PDF"));
+        assert_eq!(hint(&[(InputKind::Pdf, 2), (InputKind::Office, 1)]).as_deref(), Some("Text will be extracted from the PDFs · Text will be extracted from the document"));
+        assert_eq!(hint(&[(InputKind::Audio, 2)]).as_deref(), Some("The audio files will be transcribed by Gemini 3.5 Flash (Google Vertex), the audio helper"));
+        assert_eq!(hint(&[]), None);
+    }
+
+    #[test]
+    fn a_model_that_opens_files_itself_gets_no_hint_but_documents_are_never_native() {
+        let c = caps(&[(Capability::ImageIn, native()), (Capability::FileIn, native()), (Capability::AudioIn, native())]);
+        let s = services(true, true, true);
+        assert_eq!(attach_hint(&[(InputKind::Image, 1), (InputKind::Pdf, 1), (InputKind::Audio, 1)], &c, Some(&s)), None);
+        // Word and Pages files reach every model as extracted text, or not at all.
+        assert_eq!(attach_hint(&[(InputKind::Office, 1)], &c, Some(&s)).map(|h| h.text).as_deref(), Some("Text will be extracted from the document"));
+        let off = services(true, true, false);
+        let h = attach_hint(&[(InputKind::Office, 1)], &c, Some(&off)).unwrap();
+        assert_eq!(h.text, "This agent cannot read documents: turn on PDF text in Settings → Models");
+        assert!(h.unavailable);
+        assert_eq!(h.page.as_deref(), Some("Models"));
+    }
+
+    #[test]
+    fn nobody_to_open_it_says_the_fix() {
+        let c = caps(&[
+            (Capability::ImageIn, Resolution::Unavailable { fix: Some(fixes::VISION_HELPER.into()) }),
+            (Capability::FileIn, Resolution::Unavailable { fix: Some(fixes::FILE_TEXT.into()) }),
+            (Capability::AudioIn, Resolution::Unavailable { fix: Some(fixes::AUDIO_HELPER.into()) }),
+        ]);
+        let h = attach_hint(&[(InputKind::Audio, 1)], &c, None).unwrap();
+        assert_eq!(h.text, "This agent cannot open audio: choose an audio helper in Settings → Models");
+        assert!(h.unavailable);
+        assert_eq!(h.page.as_deref(), Some("Models"));
+        let h = attach_hint(&[(InputKind::Image, 1), (InputKind::Pdf, 1)], &c, None).unwrap();
+        assert_eq!(h.text, "This agent cannot see images: choose a vision helper in Settings → Models · This agent cannot read PDFs: turn on PDF text in Settings → Models");
+        // No fix at all: just what it cannot do.
+        let c = caps(&[(Capability::ImageIn, Resolution::Unavailable { fix: None })]);
+        let h = attach_hint(&[(InputKind::Image, 1)], &c, None).unwrap();
+        assert_eq!((h.text.as_str(), h.page), ("This agent cannot see images", None));
+    }
+
+    #[test]
+    fn a_model_without_tools_still_gets_the_helpers_work() {
+        // "This model cannot use tools" is about the tools: the turn still hands it a helper's description.
+        let c = caps(&[
+            (Capability::ImageIn, Resolution::Unavailable { fix: Some(fixes::NO_TOOLS.into()) }),
+            (Capability::FileIn, Resolution::Unavailable { fix: Some(fixes::NO_TOOLS.into()) }),
+            (Capability::AudioIn, Resolution::Unavailable { fix: Some(fixes::NO_TOOLS.into()) }),
+        ]);
+        let s = services(true, false, true);
+        let h = attach_hint(&[(InputKind::Image, 1), (InputKind::Pdf, 1), (InputKind::Audio, 1)], &c, Some(&s)).unwrap();
+        assert_eq!(
+            h.text,
+            "The image will be described by Gemini 3.5 Flash (Google Vertex), the vision helper · Text will be extracted from the PDF · This agent cannot open audio: choose an audio helper in Settings → Models"
+        );
+        // Services unknown (an older mlcd): a helper is assumed, not promised by name.
+        let h = attach_hint(&[(InputKind::Image, 1)], &c, None).unwrap();
+        assert_eq!(h.text, "The image will be described by the vision helper");
+    }
+
+    #[test]
+    fn helper_names_read_as_people_say_them() {
+        assert_eq!(helper_words(Some("Gemini 3.5 Flash (Google Vertex) (vision helper)"), "vision helper"), "Gemini 3.5 Flash (Google Vertex), the vision helper");
+        assert_eq!(helper_words(Some("whisper-1"), "audio helper"), "whisper-1");
+        assert_eq!(helper_words(None, "audio helper"), "the audio helper");
+        assert_eq!(helper_words(Some("  "), "audio helper"), "the audio helper");
+        let bare = HelperModel::new(ProviderId::OpenAi, "gpt-5-mini");
+        assert_eq!(helper_via(&bare, "vision helper"), "gpt-5-mini (vision helper)");
+        assert_eq!(settings_page("Choose a vision helper in Settings → Models"), Some("Models".into()));
+        assert_eq!(settings_page("Add a key in Settings → Providers."), Some("Providers".into()));
+        assert_eq!(settings_page("This model cannot use tools"), None);
+    }
+
+    #[test]
+    fn attached_files_are_counted_by_kind_in_a_fixed_order() {
+        let chip = |name: &str, state: AttachmentState| PendingAttachment { key: 0, name: name.into(), size: Some(1), state, local: None, thumbnail: None };
+        let chips = vec![
+            chip("memo.m4a", AttachmentState::Uploading),
+            chip("notes.txt", AttachmentState::Uploading),
+            chip("b.png", AttachmentState::Uploading),
+            chip("spec.pdf", AttachmentState::Uploading),
+            chip("gone.png", AttachmentState::Failed("too big".into())),
+            chip("a.jpg", AttachmentState::Uploading),
+            chip("plan.docx", AttachmentState::Uploading),
+        ];
+        assert_eq!(attach_kinds(&chips), [(InputKind::Image, 2), (InputKind::Pdf, 1), (InputKind::Office, 1), (InputKind::Audio, 1)]);
+    }
+
+    #[test]
+    fn a_raised_cap_is_suggested_in_whole_dollars_above_the_spend() {
+        const D: u64 = 1_000_000;
+        assert_eq!(suggested_cap(Some(5 * D), 5_030_000), 10 * D);
+        assert_eq!(suggested_cap(Some(4 * D), 4_620_000), 8 * D);
+        // Spent far past a small cap (a turn that ran over): a dollar above the spend.
+        assert_eq!(suggested_cap(Some(D), 9_400_000), 11 * D);
+        assert_eq!(suggested_cap(None, 0), 5 * D);
+        assert_eq!(usd_field(12_500_000), "12.50");
+        assert_eq!(usd_field(1_250 * D), "1,250.00");
+        assert_eq!(parse_usd(&usd_field(1_250 * D)), Some(1_250 * D), "what the field shows reads back");
     }
 }

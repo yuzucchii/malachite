@@ -1,11 +1,20 @@
 //! The chat's tab-strip toolbar (`Widget::toolbar`): the channel's topic and the room
 //! agent's branch, the agent's status and the Chat / Trajectory toggle. Right-click
 //! opens the room menu.
+//!
+//! An agent that waits on a usage hold (docs/specs/usage.md §5) reads "<name> · waiting for Claude's 5-hour limit ·
+//! resumes at 2:00 pm" with the Waiting dot, its short state ("Waiting until 2:00 pm") and a small meter chip
+//! ("5-hour 100%", "$5.03 of $5.00").
 use super::*;
+use mlc_protocol::usage::{HoldReason, UsageHold};
 use mlc_ui_kit::{Button, ButtonSize};
 
 /// Debug selector of the topic / branch element (tests only).
 pub const ROOM_INFO_SELECTOR: &str = "chat-room-info";
+/// Debug selector of the agent's status while it waits on a usage hold (tests only).
+pub const HELD_STATUS_SELECTOR: &str = "chat-status-held";
+/// Debug selector of the meter chip next to a held agent's status (tests only).
+pub const HOLD_METER_SELECTOR: &str = "chat-hold-meter";
 
 /// Lives in the tab strip and observes only its own conversation. The chat
 /// notifies for many reasons (streaming, scrolling); the toolbar re-renders
@@ -27,8 +36,60 @@ struct ToolbarKey {
     agent: Option<(String, AgentState)>,
     /// Cards of the room's agent waiting for the owner (a held agent shows "Waiting for you", never "Thinking").
     waiting: usize,
+    /// The usage hold the agent waits on, in the words shown (they change with the clock).
+    hold: Option<HeldStatus>,
     topic: Option<String>,
     branch: Option<String>,
+}
+
+/// How the header shows an agent that waits on a usage hold.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct HeldStatus {
+    /// After the name: "waiting for Claude's 5-hour limit · resumes at 2:00 pm".
+    pub status: String,
+    /// Next to the dot: "Waiting until 2:00 pm", "Paused until Fri 2:00 pm", "Stopped at its cap".
+    pub short: String,
+    /// The meter chip ("5-hour 100%", "$5.03 of $5.00 (est.)") and its tooltip (every meter of the provider).
+    pub meter: Option<(String, String)>,
+}
+
+/// The hold `agent` waits on, as the header shows it at `now`; `None` while it is not held, while it works (a turn
+/// that is still running wins), or with an mlcd without usage.v1.
+pub(super) fn held_status(s: &StoreState, agent: &AgentInfo, now: Millis) -> Option<HeldStatus> {
+    if matches!(agent.state, AgentState::Thinking | AgentState::RunningTool { .. }) {
+        return None;
+    }
+    let hold = s.hold_of(agent.id)?;
+    let status = s.hold_status(agent.id, now)?;
+    let label = s.hold_label(agent.id, now).unwrap_or_else(|| "waiting".into());
+    let mut short = label;
+    if let Some(first) = short.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    Some(HeldStatus { status, short, meter: hold_meter(s, agent.id, hold, now) })
+}
+
+/// The small meter chip of a held agent: the window it waits for ("5-hour 100%"), or its dollars against the cap
+/// ("$5.03 of $5.00"). The tooltip lists every meter of the provider.
+fn hold_meter(s: &StoreState, agent: AgentId, h: &UsageHold, now: Millis) -> Option<(String, String)> {
+    let text = match h.reason {
+        HoldReason::SpendCap => s.spend_text(agent)?,
+        HoldReason::LimitReached | HoldReason::PauseOnWarning | HoldReason::Other => {
+            let report = s.usage_report(&h.provider, &h.account).or_else(|| s.report_for(&h.provider))?;
+            let windows = report.meter.windows();
+            let named = h.window.as_deref().map(str::trim).filter(|w| !w.is_empty());
+            let w = windows
+                .iter()
+                .find(|w| named.is_some_and(|n| n == w.label || n == w.id))
+                .or_else(|| windows.iter().find(|w| w.status.is_rejected()))
+                .or_else(|| report.meter.binding_window())?;
+            let pct = w.used_pct?.clamp(0.0, 100.0).round() as u32;
+            format!("{} {pct}%", w.label)
+        }
+    };
+    let lines = s.meter_lines(&h.provider, now);
+    let tip = if lines.is_empty() { text.clone() } else { lines.join("\n") };
+    Some((text, tip))
 }
 
 /// The channel's topic (channels only; posts have their title) and the room
@@ -53,9 +114,37 @@ impl ToolbarKey {
             busy: chat.is_busy(cx),
             agent: chat.agent(cx).map(|a| (a.spec.name, a.state)),
             waiting: chat.agent_waiting(cx),
+            hold: chat.held_status(now_ms(), cx),
             topic,
             branch,
         }
+    }
+}
+
+impl ChatWidget {
+    /// The room agent's usage hold as the header shows it (`None` when it does not wait on one).
+    pub(super) fn held_status(&self, now: Millis, cx: &App) -> Option<HeldStatus> {
+        let room = self.room?;
+        let s = self.store.read(cx);
+        held_status(s, s.agent_in_room(room)?, now)
+    }
+
+    /// What the header says about the room's agent after its name, as its tooltip and screen readers read it:
+    /// "Atlas · waiting for Claude's 5-hour limit · resumes at 2:00 pm", "Quill · Thinking"; `None` for an idle agent
+    /// (no status is shown) or a room without one.
+    pub fn header_status(&self, cx: &App) -> Option<String> {
+        let agent = self.agent(cx)?;
+        if let Some(h) = self.held_status(now_ms(), cx) {
+            return Some(format!("{} · {}", agent.spec.name, h.status));
+        }
+        let waiting = self.agent_waiting(cx) > 0;
+        if waiting && matches!(agent.state, AgentState::Idle | AgentState::Thinking) {
+            return Some(format!("{} · waiting for your answer on a card", agent.spec.name));
+        }
+        if !waiting && matches!(agent.state, AgentState::Idle) {
+            return None;
+        }
+        Some(format!("{} · {}", agent.spec.name, agent_status(&agent.state).1))
     }
 }
 
@@ -91,13 +180,21 @@ impl Render for ChatToolbar {
         let showing_steps = chat.tab == ChatTab::Trajectory;
         let steps = chat.activity.step_count();
         let waiting = chat.agent_waiting(cx) > 0;
-        let status = agent.filter(|a| waiting || !matches!(a.state, AgentState::Idle)).map(|a| {
+        // Waiting on a usage hold wins over the agent's own state: it is idle until the limit resets.
+        let held = chat.held_status(now_ms(), cx);
+        let held_shown = held.is_some();
+        let meter = held.as_ref().and_then(|h| h.meter.clone());
+        let status = agent.filter(|a| held_shown || waiting || !matches!(a.state, AgentState::Idle)).map(|a| {
+            if let Some(h) = held {
+                return (DotStatus::Waiting, format!("{} · {}", a.spec.name, h.status), SharedString::from(h.short), HELD_STATUS_SELECTOR.to_string());
+            }
             // Held on a card: the agent is idle and waits for the owner, which is not "Thinking".
             if waiting && matches!(a.state, AgentState::Idle | AgentState::Thinking) {
-                return (DotStatus::Waiting, format!("{} · waiting for your answer on a card", a.spec.name), "Waiting");
+                return (DotStatus::Waiting, format!("{} · waiting for your answer on a card", a.spec.name), "Waiting".into(), "chat-status-waiting".into());
             }
             let (status, detail) = agent_status(&a.state);
-            (status, format!("{} · {detail}", a.spec.name), status_label(&a.state, busy))
+            let short = status_label(&a.state, busy);
+            (status, format!("{} · {detail}", a.spec.name), short.into(), format!("chat-status-{}", short.to_lowercase()))
         });
 
         div()
@@ -135,21 +232,30 @@ impl Render for ChatToolbar {
                         }),
                 )
             })
-            .when_some(status, |d, (st, label, short)| {
+            .when_some(status, |d, (st, label, short, selector)| {
                 let hint = label;
                 d.child(
                     div()
                         .id("chat-status")
-                        // `chat-status-finished`, `chat-status-working`, … (tests only).
-                        .debug_selector(|| format!("chat-status-{}", short.to_lowercase()))
+                        // `chat-status-finished`, `chat-status-working`, `chat-status-held`, … (tests only).
+                        .debug_selector(move || selector)
                         .flex()
                         .items_center()
                         .gap(px(6.))
+                        .min_w_0()
                         .h(px(30.))
                         .aria_label(hint.clone())
                         .tooltip(mlc_ui_kit::Tooltip::text(hint))
-                        .child(StatusDot::new(st).pulse(busy && !waiting && !matches!(st, DotStatus::Waiting)))
-                        .when(!compact, |d| d.child(Label::muted(short).small())),
+                        .child(StatusDot::new(st).pulse(busy && !waiting && !held_shown && !matches!(st, DotStatus::Waiting)))
+                        .when(!compact, |d| d.child(div().min_w_0().max_w(px(200.)).child(Label::muted(short).small().truncate()))),
+                )
+            })
+            .when_some(meter.filter(|_| !compact), |d, (text, tip)| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .debug_selector(|| HOLD_METER_SELECTOR.into())
+                        .child(Chip::new(text).id("chat-hold-meter").icon(icons::GAUGE).tooltip(tip)),
                 )
             })
             .when(showing_steps || steps > 0, |bar| {

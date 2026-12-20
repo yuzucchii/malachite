@@ -5,7 +5,8 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{AnyElement, App, ClickEvent, ElementId, FontWeight, Hsla, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, ClickEvent, ElementId, FontWeight, Hsla, Role, SharedString, Window, div, prelude::*, px};
+use mlc_protocol::usage::HoldReason;
 use mlc_protocol::*;
 use mlc_ui_kit::{
     Avatar, BusyLine, Button, ButtonSize, ButtonVariant, Chip, CodeBlock, Collapsible, CopyButton, IconButton, Label, LabelColor, Markdown,
@@ -921,6 +922,140 @@ pub fn status(id: ElementId, status: &StatusRow, busy: &Busy, cx: &App) -> AnyEl
         )
         .into_any_element(),
     }
+}
+
+/// Debug selector of the hold bar above the composer (tests only).
+pub const HOLD_BAR_SELECTOR: &str = "chat-hold-bar";
+/// Debug selectors of the hold bar's buttons (tests only).
+pub const HOLD_RESUME_SELECTOR: &str = "chat-hold-resume";
+pub const HOLD_RAISE_SELECTOR: &str = "chat-hold-raise";
+pub const HOLD_CANCEL_SELECTOR: &str = "chat-hold-cancel";
+
+/// What the hold bar's first button does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoldOffer {
+    /// Resume now: a limit's wait, a pause near the limit, or a cap that was raised since.
+    Resume,
+    /// Raise cap…: the agent stands at its dollar cap.
+    RaiseCap,
+}
+
+/// A button of the hold bar that was pressed and is not answered yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoldAction {
+    Resume,
+    Cancel,
+}
+
+/// The hold bar (docs/specs/usage.md §5): in the busy line's place above the composer, never with it. Why the room's
+/// agent waits and what the owner can do: "Waiting for Claude's 5-hour limit · resumes at 2:00 pm (in 1 h 12 m) ·
+/// 2 messages queued [Resume now] [Cancel]", "Stopped at its $5.00 cap ($5.03 spent) [Raise cap…] [Cancel]".
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoldBar {
+    /// `StoreState::hold_text`.
+    pub text: String,
+    pub reason: HoldReason,
+    pub offer: HoldOffer,
+    /// Messages parked until it continues.
+    pub queued: usize,
+    /// A Resume or Cancel is on its way: both buttons wait for the answer.
+    pub pending: Option<HoldAction>,
+    /// The Raise cap… editor is open (its button is shown pressed).
+    pub editing: bool,
+    /// A narrow pane: the buttons go under the words.
+    pub compact: bool,
+    /// A short pane: one line, the words cut with an ellipsis (all of them in the tooltip).
+    pub short: bool,
+}
+
+impl HoldBar {
+    fn glyph(&self) -> &'static str {
+        match self.reason {
+            HoldReason::PauseOnWarning => icons::PAUSE,
+            HoldReason::SpendCap => icons::GAUGE,
+            HoldReason::LimitReached | HoldReason::Other => icons::CLOCK,
+        }
+    }
+
+    /// What Cancel does, in words.
+    pub fn cancel_tip(&self) -> String {
+        match self.queued {
+            0 => "Stop waiting: it does not go on by itself".into(),
+            1 => "Stop waiting: it does not go on by itself, and the queued message stays in the chat undelivered".into(),
+            n => format!("Stop waiting: it does not go on by itself, and the {n} queued messages stay in the chat undelivered"),
+        }
+    }
+
+    /// What Resume now does, in words.
+    pub fn resume_tip(&self) -> &'static str {
+        match self.reason {
+            HoldReason::LimitReached => "Try now; it waits again if the limit still holds",
+            HoldReason::PauseOnWarning => "Go on now, past the warning",
+            HoldReason::SpendCap => "Go on with the cap as it is now",
+            HoldReason::Other => "Go on now",
+        }
+    }
+}
+
+/// The hold bar; `editor` (the Raise cap… field) goes under its words. `on_primary` is Resume now or Raise cap….
+pub fn hold_bar(bar: &HoldBar, editor: Option<AnyElement>, on_primary: ClickHandler, on_cancel: ClickHandler, cx: &App) -> AnyElement {
+    let t = cx.theme();
+    let c = &t.colors;
+    let tint = if bar.reason == HoldReason::SpendCap { c.warning } else { c.status_waiting };
+    let waiting = bar.pending.is_some();
+    let primary = match bar.offer {
+        HoldOffer::Resume => {
+            let label = if bar.pending == Some(HoldAction::Resume) { "Resuming…" } else { "Resume now" };
+            // Against a limit, Resume now mostly finds it still reached: a quieter button.
+            let button = if bar.reason == HoldReason::LimitReached { Button::new("chat-hold-resume", label).variant(ButtonVariant::Subtle) } else { Button::primary("chat-hold-resume", label) };
+            div().flex_none().debug_selector(|| HOLD_RESUME_SELECTOR.into()).child(
+                button.size(ButtonSize::Sm).icon(icons::PLAY).disabled(waiting).tooltip(bar.resume_tip()).on_click(move |e, w, cx| on_primary(e, w, cx)),
+            )
+        }
+        HoldOffer::RaiseCap => div().flex_none().debug_selector(|| HOLD_RAISE_SELECTOR.into()).child(
+            Button::primary("chat-hold-raise", "Raise cap…")
+                .size(ButtonSize::Sm)
+                .selected(bar.editing)
+                .disabled(waiting || bar.editing)
+                .tooltip("Give it a higher dollar cap and let it go on")
+                .on_click(move |e, w, cx| on_primary(e, w, cx)),
+        ),
+    };
+    let cancel = div().flex_none().debug_selector(|| HOLD_CANCEL_SELECTOR.into()).child(
+        Button::ghost("chat-hold-cancel", if bar.pending == Some(HoldAction::Cancel) { "Cancelling…" } else { "Cancel" })
+            .size(ButtonSize::Sm)
+            .disabled(waiting)
+            .tooltip(bar.cancel_tip())
+            .on_click(move |e, w, cx| on_cancel(e, w, cx)),
+    );
+    let buttons = div().flex().flex_none().items_center().gap(px(6.)).child(primary).child(cancel);
+    let text = SharedString::from(bar.text.clone());
+    let words = if bar.short {
+        div().id("chat-hold-words").flex_1().min_w_0().tooltip(Tooltip::text(text.clone())).child(Label::new(text.clone()).small().truncate())
+    } else {
+        div().id("chat-hold-words").flex_1().min_w_0().child(Label::new(text.clone()).small())
+    };
+    let line = div().flex().items_center().gap(px(8.)).min_w_0().child(glyph(bar.glyph()).text_color(tint)).child(words);
+    div()
+        .id("chat-hold-bar")
+        .debug_selector(|| HOLD_BAR_SELECTOR.into())
+        .role(Role::Status)
+        .aria_label(text)
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .w_full()
+        .min_w_0()
+        .mb(px(if bar.short { 4. } else { 6. }))
+        .px(px(10.))
+        .py(px(if bar.short { 3. } else { 6. }))
+        .rounded(t.metrics.radius)
+        .border_1()
+        .border_color(tint.opacity(0.45))
+        .bg(tint.opacity(0.07))
+        .map(|d| if bar.compact && !bar.short { d.child(line).child(div().flex().justify_end().child(buttons)) } else { d.child(line.child(buttons)) })
+        .children(editor)
+        .into_any_element()
 }
 
 pub fn top(has_more: bool, loading: bool, _title: &str, on_load: ClickHandler, cx: &App) -> AnyElement {
