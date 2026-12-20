@@ -284,6 +284,10 @@ As built:
 * Limits in `mlc_protocol::media`: `MAX_INPUT_IMAGE_EDGE` 1568, `MAX_INPUT_IMAGE_PIXELS` 1,150,000,
   `MAX_INPUT_IMAGE_BYTES` 3,750,000, `MAX_INPUT_MEDIA_PER_REQUEST` 8, `MAX_INPUT_MEDIA_BYTES_PER_REQUEST` 12 MiB,
   `MAX_NATIVE_PDF_PAGES` 100, `MAX_NATIVE_PDF_BYTES` 20 MiB, `MAX_AUDIO_SECONDS` 420, `PDF_TEXT_INLINE_CHARS` 30,000.
+* Image-making (media) models take larger input images (DECISIONS 270): `MAX_INPUT_IMAGE_EDGE_MEDIA` 2048 and
+  `MAX_INPUT_IMAGE_PIXELS_MEDIA` 4,000,000, chosen by `media::input_image_limits(makes_media)`. The daemon applies them
+  in `perceive::image_limits` (used by `service::prepare`, `perceive/image.rs` `prepare_image_within`); every other
+  model keeps 1568 px / 1.15 MP.
 * Encoders: Chat Completions (`image_url` / `file` / `input_audio` parts; a text-only request stays a plain string),
   Responses (`input_image` / `input_file`), Anthropic (`image` / `document` blocks), Gemini (`inlineData`), Claude
   Code (stream-json image blocks; PDFs as a path Read opens). OpenRouter PDFs always name the `file-parser` engine
@@ -465,3 +469,38 @@ Open:
 * The WebFetch name check cannot stop DNS rebinding between the check and Claude Code's own fetch.
 * No event tells the UI that a setting changed; it refreshes on its own writes and on reconnect.
 * CLAUDE.md's command list does not name `mlc capabilities`, `mlc helpers` or `mlc usage` yet.
+
+## 12. Background removal: `remove_background` (DECISIONS 271–273, 281)
+
+Image models return opaque pictures (Gemini cannot make transparency), and an agent's sandbox refuses `osascript`, so
+the daemon cuts subjects out for it with Apple Vision. Cap `media.cutout`.
+
+* **Tool.** `remove_background {input, output, subjects?, crop?, region?}` (`mlc_protocol::media::RemoveBackgroundInput`,
+  checked by `validate()`): `output` must end in `.png`; `output == input` is refused when the input is not a PNG;
+  `subjects` is `all` (default), `largest`, `each` or numbers like `"1,3"`; `crop` (default false) trims to the kept
+  subjects; `region {x, y, w, h}` (each side at least 16 px) limits the search. It is in `MEDIA_TOOLS` and counts
+  toward the 8 files per turn. The description tells models never to regenerate an image to get transparency and to
+  ask image models for a plain flat light background (not green).
+* **Where it runs.** `crates/mlc-daemon/src/perceive/cutout.rs` runs a JXA script (`VNGenerateForegroundInstanceMaskRequest`,
+  macOS 14+) through `Runner::run_narrow("osascript", ...)` like `perceive/pdf.rs`, never in the agent sandbox. The
+  bytes are copied into a scratch folder first, so the script never touches a working copy. One cut at a time per
+  daemon, 180 s (`CUTOUT_TIMEOUT`), 100 MP at most (`CUTOUT_MAX_PIXELS`), results up to 200 MB in all
+  (`MAX_PNG_BYTES`); past a limit the agent gets a sentence saying to crop, give a region, pick fewer subjects or
+  shrink the image. Subjects are numbered in reading order (rows top to bottom, then left to right).
+* **The tool side** (`crates/mlc-daemon/src/cutout_tool.rs`). Read-only agents are refused. The input must be a regular
+  file in the working copy (not `.git`, the skill shelves or a credential location; `O_NOFOLLOW`, checked again after
+  opening). The output and, for `each`, every `<stem>-<n>.png` are checked before Vision runs and before anything is
+  written; the cut is written through a temporary file and a rename, so a link is replaced, never followed. It may
+  replace an existing file (VCS keeps history) and the report says so; for `each` it also names leftover pieces of an
+  earlier cut.
+* **Reply.** Each file with its box and its offset in the input, every subject in reading order with its share, how
+  much was kept (a warning above 90 % or below 0.5 %), warnings. The cut PNGs (up to 8) are attached to the chat; up to
+  2 are shown inline to a model that sees images.
+* **Errors.** "Background removal is not available on this Mac" when `osascript` or the Vision request is missing (the
+  tool then adds: do not script around it or regenerate); "Vision could not analyse X: ..." when Vision itself failed;
+  "no subject" only when Vision ran and found nothing.
+* **Image children.** `ask_child` / `spawn_agent` with `remove_background: true` cut each saved image
+  (`spawn::remove_background_of_saved` → `cutout_tool::cut_saved`): the original is renamed to `<stem>-raw.<ext>`, the
+  cut is written as `<stem>.png`, and the `SavedFile`, the report's attachment, the chat and the Gallery show the cut.
+* **Not verified.** Vision under launchd / sub-zero from a release mlcd; a real 100 MP `each` cut against 180 s; an
+  over-200 MB result.

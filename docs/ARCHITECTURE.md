@@ -454,8 +454,10 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
     call from its results, persist a `StoredSummary` through `AgentEnv::save_summary`), `mask_old_tool_results` (stubs,
     no model call), `restore` (a stored summary plus the turns after it instead of the raw history), `end_of_turn`. The
     stored messages are never touched.
-  * `tools/spawn.rs` (`spawn_agent`, `list_children`, `fire_child` → `AgentEnv::spawn_child`, `children`,
-    `fire_child`) and `tools/web.rs` (`web_search`, `web_fetch` → `AgentEnv::web_search`, `web_fetch`; results wrapped in
+  * `tools/spawn.rs` (`spawn_agent`, `ask_child`, `list_children`, `fire_child` → `AgentEnv::spawn_child`,
+    `ask_child`, `children`, `fire_child`; `ask_child` and `spawn_agent` take files, save_as, variants, wait and
+    remove_background, and show up to 4 saved images inline, docs/specs/providers.md §8.1), `tools/media.rs`
+    `remove_background` (→ `AgentEnv::remove_background`, capabilities.md §12) and `tools/web.rs` (`web_search`, `web_fetch` → `AgentEnv::web_search`, `web_fetch`; results wrapped in
     `<untrusted_web_content>`). Both are in `EXTERNAL_TOOLS` too, so Claude Code gets them over MCP unless its own
     WebSearch / WebFetch make them redundant (below); the Chordinator gets neither.
   * `capabilities.rs` (docs/specs/capabilities.md §4, §8): follows `EffectiveTuning::capabilities` (None filters
@@ -625,7 +627,9 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
 * Perception (`perceive.rs` + `perceive/`, docs/specs/capabilities.md §5): the `AgentEnv` media methods.
   `image` (`sips`: resize to the input limits, convert), `pdf` (PDFKit through `osascript -l JavaScript` under its
   own narrow Seatbelt profile: page count, text per page, page images for scanned pages), `office` (`textutil`),
-  `audio` (`afconvert`; `ffmpeg` only when installed and afconvert cannot read it). Every tool goes through
+  `audio` (`afconvert`; `ffmpeg` only when installed and afconvert cannot read it), `cutout` (Apple Vision subject
+  masks through JXA under the narrow profile, one at a time, 180 s, 100 MP; capabilities.md §12). Image-making models
+  get 2048 px / 4 MP input images (`image_limits`), others 1568 px / 1.15 MP. Every tool goes through
   `mlc_policy::exec`: tagged, its own process group, reported to sub-zero, 30 s, fixed `PATH`, no network,
   arguments quoted. `service` answers native preparation and the helpers (describe 700 tokens, transcribe 4,000; a
   helper times out after 45 s, the `claude` CLI after 90 s). `cache`: `<data>/perceive/cache`, keyed by the bytes,
@@ -706,7 +710,15 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
     consumes; refused for Claude Code and offline agents), `load_summary` / `save_summary` (`agent.<id>.summary`, at
     most 64 KiB).
   * `spawn.rs`: `spawn_child` (limits, parent and depth, the `spawned` forum, the child's inheritance, the task hand-off)
-    and `children`; a watcher relays a child's `finish_task` summary to its parent's room. `fire.rs`: `FireAgent`,
+    and `children`; a watcher relays a child's `finish_task` summary to its parent's room. `ask_child` and the
+    request ledger of image children (queue per child, request numbers stored, `generated/<child>/<NNN>[-vK].<ext>`
+    or `save_as`, never overwritten, variants as sequential turns with one `ChildReport`, waits up to 1800 s,
+    "Prompt: " on relays, reports to unwaited requests capped at 10 wakes per child and parent in 10 minutes, a
+    second same-model spawn reusing the live image child; providers.md §8.1). `cutout_tool.rs`: the
+    `remove_background` tool on `perceive::cutout` and `cut_saved` for `remove_background: true` (`<stem>-raw.<ext>`
+    kept, the cut as `<stem>.png`; capabilities.md §12). `merges.rs`: when a person's `Merge` lands in an agent's
+    branch, each idle online agent on it has its clean working copy follow at once (a busy one or one with edits
+    follows at its next VCS step) and gets one line naming up to 8 arrived files (DECISIONS 275). `fire.rs`: `FireAgent`,
     `RehireAgent`, `fire_child`, `refuse_if_fired` (checked in `Core::agent_on`).
   * `search.rs`: `web_search` and `web_fetch` on `mlc-search` (Brave, else Firecrawl; Firecrawl, else the guarded plain
     fetch; one move to the other backend on Quota or Unauthorized; 20 calls a minute per agent, 120 an hour per project;
@@ -1036,7 +1048,8 @@ when `store.source_name() == "mock"` (106). ("Fast" is no longer one of them: th
     held agents shown as Waiting in the sidebar, the agents list and forum posts.
   * app: Settings → Models (cmd-7: helpers, PDF text, web search, every model's badges) and Settings → Usage (Limits;
     Cost & caps), the status bar's usage item.
-* **mlc-ui-kit**: Button (primary/ghost/subtle/danger), IconButton, Chip, Badge, Avatar (initials, colored by
+* **mlc-ui-kit**: `checker.rs`: `Backdrop` (Checker / Black / White) and the `Checkerboard` element put behind images
+  so transparency shows (squares grow on huge areas, at most 12,000 per paint). Button (primary/ghost/subtle/danger), IconButton, Chip, Badge, Avatar (initials, colored by
   `color_for`), StatusDot, Kbd, Spinner, Label, SectionHeader, HighlightedLabel, TextInput (single-line, based on
   examples/input.rs; `field(label)`, context menu and Shift+F10 through `ControlMenu`), TextArea composer
   (multi-line, Enter submits, Shift-Enter adds a newline), Collapsible (`embedded`), Tabs bar, Field / Checkbox /
@@ -1110,6 +1123,13 @@ when `store.source_name() == "mock"` (106). ("Fast" is no longer one of them: th
     session-only (`enqueue`, `pause_queue`, `move_job`, `remove_job`, `take_job`, `queue`, `active_queues`,
     `latest_delivery`), sent with `post_message` and followed through events; `queue_revision()` /
     `StoreEvent::QueueChanged` signal changes.
+  * Image feed (`media_feed.rs`, DECISIONS 274): a hook at the top of `StoreState::apply` indexes image attachments of
+    every room of a project, loaded or not, newest first, 500 per project; a relayed copy shares the attachment id
+    and is one `MediaItem`; the caption is a `Prompt: ` line, else the message text (500 characters).
+    `AppStore::load_media(category)` backfills up to 3 history pages of the 48 most recent rooms. `media_owner` picks
+    the agent of the room it was relayed into, else the image child's parent, else the room's agent. `send_verdict`:
+    a reject goes at once (`QueueMode::ByAgent`, the image attached, the note); approvals wait for the next reject or
+    `send_approvals`. Verdicts are session-only.
   * `UiPrefs` in `StoreState::prefs` (preferred provider `ui.spawn.default_provider`, favourite models
     `ui.models.favorites`, model accounts, per-agent accounts, fast flags), changed only through setters (118).
   * `Surface` + `show_menu(target, position)`: nav, chat and the kit raise context menus through the app's
@@ -1188,7 +1208,15 @@ when `store.source_name() == "mock"` (106). ("Fast" is no longer one of them: th
   sanitized (ANSI sequences, control and bidi characters removed), highlighted, collapsed past
   `COLLAPSE_LINES` (40) or `COLLAPSE_BYTES` (6 KiB) with "Show all"; PDFs (GPUI has no PDF renderer), HTML and
   everything else are download links with a file-type icon and are never read to render. "Save…" asks where
-  (`prompt_for_new_path`, Downloads first) and copies the stored file there.
+  (`prompt_for_new_path`, Downloads first) and copies the stored file there. A transparent image gets the kit's
+  checkerboard behind its preview and in the lightbox and a "Transparent · N%" / "Opaque" badge (`Alpha::label`);
+  two or more consecutive images of one message are one `PartRow::ImageGrid` (wrapped 168 px cells with View, Save
+  and Copy).
+  `GalleryWidget` (kind `gallery`, `gallery/`, project-scoped, DECISIONS 274): a live grid of the project's images
+  from the ui-state feed, newest first, tab "Gallery · N new", filters by verdict and agent (and an owner filter for
+  "Show images" on an agent); thumbnails decoded in the background, 384 px, 48 MB budget; a viewer with fit / 100 %,
+  checkerboard / black / white backdrop (`B`), the badge, the prompt caption, arrows, `A` approve and `R` reject with
+  a note, "Send N approvals", "Open in <room>". Saved state `{category, backdrop, status}`.
 * **mlc-ui-kdl**: live KDL widgets (kind `kdl:<stem>`) from `paths::ui_widgets_dir()`.
   * Nodes: `col`, `row`, `text`, `badge`, `dot`, `button`, `list`, `if`, `divider`, `spacer`.
   * `bind="path"` reads from an AppStore snapshot (`rooms`, `agents`, `procs`, `budget`, `selection`, …).
@@ -1210,7 +1238,10 @@ when `store.source_name() == "mock"` (106). ("Fast" is no longer one of them: th
 * **mlc-ui-app** (`malachite` launcher, `malachite-ui` GUI): `malachite-ui --mock` (or `MLC_UI_MOCK=1`) runs on the
   showcase seed, `--mock --empty` on no projects (`mlc_ui_app::mock_source(empty)`, 158); `malachite --mock` runs the
   GUI in-process without sub-zero. `init` wires theme, kit, workspace, `AppStore`, nav, chat, system, the app kinds,
-  the menu and launcher globals, KDL, actions, bindings and menus. SIGTERM and SIGHUP quit like Quit
+  the menu and launcher globals, KDL, actions, bindings and menus. The Gallery: `gallery` is in `PROJECT_KINDS`, the
+  palette has "Review generated images", project and agent menus have "Show images"
+  (`MalachiteRoot::show_images`), and a project's first new image offers "Open Gallery" once in the titlebar when
+  no gallery shows that project. SIGTERM and SIGHUP quit like Quit
   (`quit_on_termination_signals`: the layout is saved and terminal sessions end; a second signal kills).
   * Window: 1440×900, minimum 1050×630, blurred background (opaque with contrast or reduce transparency), native
     traffic lights over a transparent titlebar. `TitleBar` is its own cached entity (brand, breadcrumb, Search pill,

@@ -1457,3 +1457,64 @@ first design. Numbers 200 and up are reserved for the providers work.
 
 262. **This round's builders ran on Opus, not the plan's Sonnet.** The round 3 plan says "no Opus unless a package says
      so"; the owner asked for this round to be perfect, so every C and U package inherited the session's model.
+
+### Image children, background removal and the Gallery (owner, 2026-12-20; providers.md §8.1, capabilities.md §12)
+
+263. **An image child is a conversation: `ask_child`.** `ask_child {agent, text, files (≤ 8 working-copy paths),
+     save_as, variants 1–4, wait, timeout_s, remove_background}` sends a live child its next request with reference
+     files attached; `spawn_agent` takes the same `files`, `save_as`, `variants`, `wait` and `remove_background`. Cap
+     `children.ask.v1`; additive, no `API_LEVEL` bump.
+264. **A second `spawn_agent` on the same image model with no new name reuses the live, unfired image child**: it
+     becomes that child's next request, not a new child.
+265. **Variants are K sequential requests with one combined report; names are predictable and never overwrite.**
+     Default `generated/<child>/<NNN>[-vK].<real ext>`; `save_as` gets `<stem>-2` etc. when taken, and the report
+     states the real path.
+266. **Waiting is the default for image children: 600 s, at most 1800.** The `ask_child` result shows up to 4 saved
+     images inline to the parent (ToolRun media) plus one line per file with W×H, alpha yes/no and size.
+267. **Reports that answer the parent's own request skip the forward rate cap; a waited report is posted in the
+     parent's room without waking it.**
+268. **Relays carry "Prompt: …" (≤ 500 characters)** so the owner sees the prompt next to the image.
+269. **Tool descriptions and prompts steer image work:** spawn one image agent and send every further request with
+     `ask_child`; ask image models for a plain flat light background (not green); never regenerate an image to get
+     transparency; cut it out with `remove_background`.
+270. **Image-output models get larger input images: 2048 px edge / 4 MP**; every other model keeps 1568 px / 1.15 MP.
+271. **`remove_background {input, output (.png), subjects: all|largest|each|"1,3" (default all), crop (default false),
+     region {x,y,w,h}}` is its own agent tool.** It may overwrite `output` (the VCS keeps history) but refuses
+     `output == input` when the input is not a PNG. Subjects are numbered in reading order (rows, then columns). The
+     reply attaches the cut PNG to the chat and gives each subject's box and offset.
+272. **The daemon runs the Apple Vision JXA script through `perceive`'s `Runner::run_narrow`, never in the agent
+     sandbox**: 100 MP cap, one cutout at a time per daemon, "not available on this Mac" when Vision or `osascript`
+     is missing.
+273. **`remove_background: true` on `ask_child` / `spawn_agent` keeps the raw as `<stem>-raw.<ext>` and writes the
+     cut as `<stem>.png`.**
+274. **The Gallery is a project-scoped dock widget, kind `gallery`.** A live grid newest first, tab "Gallery · N new",
+     a viewer with checkerboard / black / white backdrop, a transparent / opaque badge, the prompt caption, arrows and
+     A / R keys. Reject (with an optional note) goes at once to the owning agent with the image attached; approvals
+     collect and go as one message with the next reject or "Send N approvals". Verdicts are session-only. Chat
+     previews and the lightbox get a checkerboard behind images, and consecutive images of one message lay out as a
+     wrapped grid.
+275. **When the owner merges into an agent's branch, the agent's working copy follows at once and the agent gets a
+     one-line notice of what arrived.** (Before, it followed only at the agent's next VCS operation.)
+
+### Image children and the Gallery (taken without the owner, 2026-12-20)
+
+276. **Reports to requests the parent did not wait for have their own cap: 10 wakes per child and parent in 10
+     minutes.** 267 exempts them from the forward cap; without any limit a parent and child could wake each other
+     forever. Past the cap the report is still posted, saying it was not passed on. Waited reports are never counted.
+277. **A worker's finish answers a waited request only if it is the finish of that request**, matched by the request
+     message id recorded when the summary is posted (the watcher runs after the actor cleared its input). A request
+     that reaches a worker mid-turn and is answered by that turn's finish is not seen by the wait; the summary still
+     wakes the parent as a message.
+278. **Turning an image child off or stopping it mid-request gives up the rest of that request and the queue behind
+     it, and the child stays off**; a model error fails only that version. The request ledger is in memory: a restart
+     ends pending waits.
+279. **Only a person's direct `Merge` makes the working copy follow at once.** A merge finished through `FinishMerge`
+     still follows at the agent's next VCS step and sends no notice. An idle agent told of a merge takes a turn on it
+     (there is no way to deliver without waking), as with the abandoned-commit notice.
+280. **Verdicts are sent with `QueueMode::ByAgent` to the owner `media_owner` picks**, so they start with "@agent".
+     The owner is the agent of the room the image was relayed into, else the image child's parent, else the room's
+     agent. Images people post (reference sheets) appear in the feed too.
+281. **Background-removal output may be up to 200 MB in all and take 180 s**; past that the agent is told to crop,
+     give a region, pick fewer subjects or shrink the image. A PNG with an alpha channel or `tRNS` counts as
+     transparent in reports even if every pixel is opaque (the daemon has no PNG decoder); the UI measures the real
+     share.

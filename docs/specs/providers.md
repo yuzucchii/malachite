@@ -383,10 +383,60 @@ Its task says so, and each answer it finishes or fails is its report (DECISIONS 
 answer's files into the **parent's working copy** as `generated/<child>/<file>` (never over an existing file: `-2`,
 `-3`; every folder must be a plain directory inside the working copy, the file is created with `O_NOFOLLOW`; nothing
 is written for a read-only parent), then posts "`@parent` your helper `@child` finished: <its words>" with a list
-"Files in your working copy: generated/<child>/image-1.png (image/png, 1.0 MB)" and the files attached, and wakes the
+"Files in your working copy: generated/<child>/001.png (image/png 1024x1024, opaque, 1.0 MB)" (names and the request ledger in §8.1) and the files attached, and wakes the
 parent as for a summary. A model only ever reads the names, sizes and paths, never the bytes. Example:
 `spawn_agent {model: "google-vertex:gemini-3.1-flash-image", task: "a flat illustration of a pineapple cake"}`, then
-the parent uses `generated/<child>/image-1.png` in its npm work.
+the parent uses `generated/<child>/001.png` in its npm work.
+
+### 8.1 Talking to a child again: `ask_child` (DECISIONS 263–270, 276–278)
+
+An image child is a conversation, not a one-shot. Tool `ask_child {agent, text, files?, save_as?, variants?, wait?,
+timeout_s?, remove_background?}` (`mlc_protocol::AskChild`, cap `children.ask.v1`) sends a live child its next
+request; `spawn_agent` takes the same `files`, `save_as`, `variants`, `wait` and `remove_background`.
+
+* **The request.** The daemon posts "Request N from @parent: <text>" in the child's thread, written as the parent,
+  with the `files` attached, and hands it over with `core.deliver`, so an image model gets the references as
+  `Content::Media`. `files` are at most 8 (`MAX_REQUEST_FILES`) working-copy paths, read through
+  `media::store_workspace_file` (`send_media`'s reader: no `..`, no `.git`, no links, no missing files; the tool
+  normalises absolute paths inside the workspace and refuses `attachment:` handles and folders before anything is
+  sent). A child that was turned off is brought back online first. Refused, each with its own sentence and nothing
+  posted: not the caller's child, unknown, fired, empty text, more than 8 files, variants outside 1–4, a bad
+  `save_as`, and `save_as` / `variants` / `remove_background` to a child that does not make images.
+* **Reuse.** A second `spawn_agent` on the same image model with no new `name` becomes the next request to the
+  parent's live, unfired image child instead of a new child. The first task of a new image child goes through the
+  same request path ("Task from @parent: ...").
+* **Ledger.** Per image child, an in-memory queue; the request number is stored across restarts. Requests and their
+  versions go to the child one at a time; an answer is matched to the request in hand when it is created. A child
+  that fails, is turned off or fired before answering ends that request with a report. Turning the child off or
+  stopping it while a version is in hand gives up the rest of that request and everything queued behind it ("the
+  other N versions were not made"), and the child stays off; a model error fails only that version. The ledger is in
+  memory: a restart ends pending waits.
+* **Names.** Results go to `save_as` or `generated/<child>/<NNN>[-vK].<ext>` (NNN the request number). The extension
+  comes from the bytes (a JPEG becomes `.jpg`). Nothing is overwritten: `<stem>-2`, `-3`; the report states the real
+  path. The plain-folder and `O_NOFOLLOW` rules above still apply.
+* **Variants.** `variants: K` (1–4) is K sequential turns of the child and one combined report.
+* **Wait.** `wait` defaults to true for image children; `timeout_s` defaults to 600 s, at most 1800
+  (`AskChild::wait_seconds`). A waited call returns the `ChildReport` as the tool result, and the report posted in the
+  parent's room does not start a parent turn. On timeout the call returns what it has (`complete = false`,
+  `pending` = versions not yet answered) and the late report wakes the parent. A worker child can be asked too: the
+  finish that answers that request (matched by the request message id recorded when its summary is posted) resolves
+  the wait, and its summary reads as the answer with no image advice.
+* **Reports.** The relay and report posts carry "Prompt: <the parent's words>" (500 characters at most, daemon
+  framing removed; an answer nobody asked for, such as the owner typing in the child's thread, uses the message before
+  it). Each file is one line: path, mime, W×H, transparent or not (`media::image_facts`: PNG alpha or `tRNS`, JPEG
+  SOF), size. The tool shows up to 4 saved images inline to a parent that sees images (`ToolRun` media), otherwise it
+  says to `read_file` them, and ends with "Pick one by copying it to its final name. To change one, ask_child again
+  with it in files."
+* **Wake limits.** A report that answers the parent's own waited request never counts. Reports to requests the
+  parent did not wait for skip the general forward limit but have their own: 10 wakes per child and parent in 10
+  minutes; past that they are posted with "(Not passed on to @x ...)" and do not wake it.
+* **Background.** `remove_background: true` cuts each saved image (capabilities.md §12): the original stays as
+  `<stem>-raw.<ext>`, the cut becomes `<stem>.png`, and the report, the attachment, the chat and the Gallery show the
+  cut. A cut that kept almost all or almost nothing adds a note naming both files.
+* **Prompts.** Every preset says: spawn one image agent per job and send every further request with `ask_child`
+  (files each time, `save_as`); ask for a plain flat light background (not green); cut it out with
+  `remove_background`; never regenerate an image to get transparency; never call model APIs or read keys from the
+  shell. `list_children` marks image children "(image: use ask_child)".
 
 ## 9. Context injection and compaction
 
