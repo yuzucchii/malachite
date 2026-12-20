@@ -16,7 +16,8 @@
 //!   call [`report_spawn`] and this link forwards it as `SzRequest::Register`.
 //! * Stopping/removing an agent (and `Finished`) sends `ReleaseOwner`.
 //! * Schedules (`crate::schedules`): `ScheduleAdd` through the proxy has its
-//!   target checked first; fired runs are posted to their room and
+//!   English read and its target checked first, and a one-time schedule is sent only to a sub-zero whose `Hello`
+//!   advertises `schedule.once.v1`; fired runs are posted to their room and
 //!   acknowledged, and after every (re)connection the undelivered ones are
 //!   posted before any new event is handled.
 //!
@@ -149,6 +150,14 @@ fn client_err(e: ClientError) -> RpcError {
 pub(crate) async fn proxy(core: &Arc<Core>, request: SzRequest) -> RpcResult<Response> {
     let client = link(core).and_then(|l| l.client()).ok_or_else(not_connected)?;
     let request = crate::schedules::check_add(core, request)?;
+    if crate::schedules::is_once(&request) {
+        let hello = SzRequest::Hello { protocol_version: SUBZERO_PROTOCOL_VERSION, client: CLIENT_NAME.into() };
+        let build = match tokio::time::timeout(CONTROL_TIMEOUT, client.call(hello)).await {
+            Ok(Ok(SzResponse::Hello { build, .. })) => build,
+            _ => None,
+        };
+        crate::schedules::check_once(build.as_ref())?;
+    }
     match tokio::time::timeout(PROXY_TIMEOUT, client.call(request)).await {
         Ok(Ok(r)) => Ok(Response::Subzero(r)),
         Ok(Err(e)) => Err(client_err(e)),

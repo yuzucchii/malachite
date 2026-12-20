@@ -68,8 +68,10 @@ async fn fired_runs_reach_channel_agent_and_system_channel() {
     assert!(e.to_string().contains("no agent @nobody"), "{e}");
     let e = c.schedule_add(new_schedule("* * * * *", "true", ScheduleTarget::Channel { channel: forum.id }, "x")).await.unwrap_err();
     assert!(e.to_string().contains("forum"), "{e}");
-    let e = c.schedule_add(new_schedule("every minute", "true", ScheduleTarget::None, "x")).await.unwrap_err();
+    let e = c.schedule_add(new_schedule("* * *", "true", ScheduleTarget::None, "x")).await.unwrap_err();
     assert!(e.to_string().contains("needs 5 fields"), "{e}");
+    let e = c.schedule_add(new_schedule("whenever", "true", ScheduleTarget::None, "x")).await.unwrap_err();
+    assert!(e.to_string().contains("I couldn't read 'whenever'"), "{e}");
     assert_eq!(c.schedule_list().await.unwrap().len(), 3);
 
     env.clock.set(at(10, 1));
@@ -186,6 +188,41 @@ async fn an_offline_agent_gets_the_run_posted_with_a_note() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!history(&c, agent.room).await.iter().any(|r| r.author == Author::Agent(agent.id) && r.text().contains("for-sleeper")));
     env.wait_acknowledged().await;
+    drop(c);
+    d.shutdown().await;
+    env.shutdown_subzero().await;
+}
+
+/// A one-time schedule through mlcd (autonomy.md §1.6): its post says it was one-time, and once mlcd has posted
+/// it sub-zero removes it. English sent as `cron` is stored as the five fields.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_one_shot_is_posted_once_and_removed() {
+    let mut env = Env::new(home()).await;
+    let (d, c, mut events) = env.start_daemon().await;
+    let cat = env.project(&c, "once").await;
+    let ops = channel(&c, cat.id, "ops", ChannelKind::Text).await;
+    let target = ScheduleTarget::Channel { channel: ops.id };
+    let english = c.schedule_add(new_schedule("every weekday at 9:30", "echo weekdays", target.clone(), "weekdays")).await.unwrap();
+    assert_eq!((english.cron.as_str(), english.when_text.as_deref()), ("30 9 * * 1-5", Some("every weekday at 9:30")));
+    // The sub-zero clock is fixed; the instant is set by hand (2 minutes after it).
+    let once = NewSchedule { once_at_ms: Some(at(10, 2)), when_text: Some("at 10:02".into()), ..new_schedule("2 10 17 12 *", "echo just-once", target, "once") };
+    let one = c.schedule_add(once).await.unwrap();
+    assert_eq!(one.next_run_ms, Some(at(10, 2)));
+    env.clock.set(at(10, 2));
+    let m = system_message(&mut events, "echo just-once").await;
+    assert_eq!(m.room, Room::channel(ops.id));
+    assert!(m.text().ends_with(ONCE_REMOVED_NOTE), "{}", m.text());
+    env.wait_acknowledged().await;
+    let end = tokio::time::Instant::now() + WAIT;
+    loop {
+        let list = c.schedule_list().await.unwrap();
+        if list.iter().all(|s| s.id != one.id) {
+            assert!(list.iter().any(|s| s.id == english.id));
+            break;
+        }
+        assert!(tokio::time::Instant::now() < end, "the one-time schedule was never removed: {list:#?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     drop(c);
     d.shutdown().await;
     env.shutdown_subzero().await;

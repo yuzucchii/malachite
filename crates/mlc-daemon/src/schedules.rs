@@ -26,6 +26,12 @@
 //! * **Adding** (through mlcd's proxy, i.e. the CLI and the composer): the
 //!   target is checked here because sub-zero knows no rooms. A channel must
 //!   exist and be a text channel. An agent named in a project is resolved to its id.
+//!   English in `cron` ("every weekday at 9:30", "tomorrow at 3pm") is read here, in the Mac's time zone, and
+//!   sent as the five fields with `when_text` and `once_at_ms` (docs/specs/autonomy.md §1.6), so even an older
+//!   sub-zero stores a repeating timetable. A one-time schedule needs a sub-zero that advertises
+//!   `schedule.once.v1` ([`check_once`]); an older one would run it every year.
+//! * A one-time schedule's run post ends with "This was a one-time schedule; it is now removed." ([`ScheduleRun::render`]);
+//!   sub-zero removes it once the run is acknowledged.
 //!
 //! Nothing here reads files: the run carries its output.
 
@@ -33,6 +39,7 @@ use crate::agents::text_message;
 use crate::core::{Core, RpcResult};
 use crate::ops;
 use mlc_client::subzero::SzClient;
+use mlc_protocol::build::{BuildInfo, caps};
 use mlc_protocol::mention;
 use mlc_protocol::schedule::*;
 use mlc_protocol::subzero::*;
@@ -47,9 +54,10 @@ const TOPIC: &str = "Output of scheduled commands without a target (/schedule li
 /// Deadline of the outbox fetch / acknowledgement.
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// `ScheduleAdd` through the proxy: check the target, name → id.
+/// `ScheduleAdd` through the proxy: English → cron, check the target, name → id.
 pub(crate) fn check_add(core: &Arc<Core>, request: SzRequest) -> RpcResult<SzRequest> {
     let SzRequest::ScheduleAdd { schedule: mut new } = request else { return Ok(request) };
+    english(&mut new, now_ms());
     new.target = match new.target {
         ScheduleTarget::None => ScheduleTarget::None,
         ScheduleTarget::Channel { channel } => {
@@ -68,6 +76,32 @@ pub(crate) fn check_add(core: &Arc<Core>, request: SzRequest) -> RpcResult<SzReq
         }
     };
     Ok(SzRequest::ScheduleAdd { schedule: new })
+}
+
+/// English in `cron` becomes the five fields (and a one-time instant), keeping what was typed in `when_text`. Text
+/// that is neither cron nor English is left for sub-zero, whose answer says what is wrong with it.
+fn english(new: &mut NewSchedule, now: Millis) {
+    if mlc_protocol::cron::CronExpr::parse(&new.cron).is_ok() {
+        return;
+    }
+    if let Ok(n) = NewSchedule::from_when(&new.cron, "", ScheduleTarget::None, "", now) {
+        new.when_text = new.when_text.take().or(n.when_text);
+        new.once_at_ms = new.once_at_ms.or(n.once_at_ms);
+        new.cron = n.cron;
+    }
+}
+
+/// Is this a one-time schedule? Then sub-zero must say it runs those ([`check_once`]).
+pub(crate) fn is_once(request: &SzRequest) -> bool { matches!(request, SzRequest::ScheduleAdd { schedule } if schedule.once_at_ms.is_some()) }
+
+/// A one-time schedule goes only to a sub-zero that advertises `schedule.once.v1` (from its `Hello`). An older one
+/// would keep the yearly cron and run it every year.
+pub(crate) fn check_once(subzero: Option<&BuildInfo>) -> RpcResult<()> {
+    if subzero.is_some_and(|b| b.provides(caps::SCHEDULE_ONCE_V1)) {
+        Ok(())
+    } else {
+        Err(RpcError::bad_request(ONCE_NEEDS_UPDATE))
+    }
 }
 
 /// An agent by id, or by name within a project (a live one first).
@@ -283,5 +317,37 @@ mod tests {
         assert_eq!(next_step(6, 5), Next::Skip);
         assert_eq!(next_step(4, 6), Next::DrainFirst, "5 was never seen");
         assert_eq!(next_step(0, 57), Next::DrainFirst, "first run of a connection");
+    }
+
+    /// A one-time schedule is refused unless sub-zero advertises `schedule.once.v1`.
+    #[test]
+    fn a_one_shot_needs_a_subzero_that_runs_them() {
+        let mut old = mlc_protocol::build::current("subzero");
+        assert!(check_once(Some(&old)).is_ok());
+        old.caps.clear();
+        assert_eq!(check_once(Some(&old)).unwrap_err().message, ONCE_NEEDS_UPDATE);
+        assert_eq!(check_once(None).unwrap_err().message, "Update Malachite to use one-time schedules.");
+        let once = SzRequest::ScheduleAdd { schedule: NewSchedule { once_at_ms: Some(1), ..Default::default() } };
+        assert!(is_once(&once));
+        assert!(!is_once(&SzRequest::ScheduleAdd { schedule: NewSchedule::default() }));
+        assert!(!is_once(&SzRequest::ScheduleList));
+    }
+
+    /// English is turned into cron here, so even an older sub-zero stores it; text that is neither is left alone.
+    #[test]
+    fn english_becomes_cron_before_it_is_sent() {
+        let now = now_ms();
+        let mut n = NewSchedule { cron: "every weekday at 9:30".into(), command: "x".into(), label: "x".into(), ..Default::default() };
+        english(&mut n, now);
+        assert_eq!((n.cron.as_str(), n.when_text.as_deref(), n.once_at_ms), ("30 9 * * 1-5", Some("every weekday at 9:30"), None));
+        let mut n = NewSchedule { cron: "in 2 hours".into(), ..Default::default() };
+        english(&mut n, now);
+        assert!(n.once_at_ms.is_some_and(|at| at >= now + 7_190_000), "{n:?}");
+        let mut n = NewSchedule { cron: "0  9 * * *".into(), ..Default::default() };
+        english(&mut n, now);
+        assert_eq!((n.cron.as_str(), n.when_text), ("0  9 * * *", None), "cron is passed as typed");
+        let mut n = NewSchedule { cron: "whenever".into(), ..Default::default() };
+        english(&mut n, now);
+        assert_eq!(n.cron, "whenever");
     }
 }
