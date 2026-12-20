@@ -272,11 +272,13 @@ fn auto_helper<'a>(models: impl Iterator<Item = &'a ModelInfo>, kind: HelperKind
         .map(helper_model)
 }
 
-/// The cheapest model that makes images (reached by spawning an agent on it), Google Flash first at the same price.
+/// The model that makes images (reached by spawning an agent on it): the route of [`helper_tier`] first (a Google
+/// model on the owner's own Google key before the same model through OpenRouter, which may refuse Google models on
+/// the owner's account), then the cheapest.
 fn image_maker<'a>(models: impl Iterator<Item = &'a ModelInfo>) -> Option<HelperModel> {
     models
         .filter(|m| automatic(m) && capability::model_facts(&m.provider, &m.caps).has(Capability::ImageOut) == Some(true))
-        .min_by(|a, b| cost(a).total_cmp(&cost(b)).then_with(|| helper_tier(a).cmp(&helper_tier(b))).then_with(|| tie_break(a, b)))
+        .min_by(|a, b| helper_tier(a).cmp(&helper_tier(b)).then_with(|| cost(a).total_cmp(&cost(b))).then_with(|| tie_break(a, b)))
         .map(helper_model)
 }
 
@@ -689,12 +691,16 @@ mod tests {
     }
 
     #[test]
-    fn the_image_maker_is_the_cheapest_model_that_makes_images() {
+    fn the_image_maker_prefers_the_direct_google_route_then_the_cheapest() {
         let all = market();
         let h = image_maker(all.iter()).unwrap();
         assert_eq!((h.provider.clone(), h.model.as_str()), (hosted("google-vertex"), "gemini-3.1-flash-image"));
         assert_eq!(image_maker(without(&all, |x| x.provider == hosted("google-vertex")).iter()).unwrap().model, "google/gemini-3.5-flash-image");
         assert_eq!(image_maker(without(&all, |x| x.caps.output_modalities.iter().any(|o| o == "image")).iter()), None);
+        // A cheaper Google image model through OpenRouter (a batch "Lite") still loses to the owner's own Google key.
+        let mut cheap_router = all.clone();
+        cheap_router.push(m(ProviderId::OpenRouter, "google/gemini-3.1-flash-image-lite-batch", SEES, &["text", "image"], Some(0.01)));
+        assert_eq!(image_maker(cheap_router.iter()).unwrap().provider, hosted("google-vertex"));
         // The mock makes nothing for real.
         let mock = [m(crate::backends::mock_provider(), "mock-image", TEXT, &["image"], Some(0.0))];
         assert_eq!(image_maker(mock.iter()), None);
