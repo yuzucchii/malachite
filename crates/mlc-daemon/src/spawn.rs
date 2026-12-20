@@ -960,9 +960,12 @@ async fn complete_version(core: Arc<Core>, child: AgentId, reply: MessageId, sta
             for (_, r) in saved.iter_mut() {
                 if let Ok(f) = r
                     && f.mime.starts_with("image/")
-                    && let Err(why) = remove_background_of_saved(&core, &parent, f).await
                 {
-                    notes.push(format!("{}: the background was not removed ({why})", f.path));
+                    match remove_background_of_saved(&core, &parent, f).await {
+                        Ok(Some(note)) => notes.push(note),
+                        Ok(None) => {}
+                        Err(why) => notes.push(format!("{}: the background was not removed ({why})", f.path)),
+                    }
                 }
             }
         }
@@ -1062,8 +1065,9 @@ fn save_named(dir: &std::path::Path, root: &std::path::Path, folder: &str, names
 
 /// `remove_background` on a saved output of an image child (`ask_child` / `spawn_agent` with `remove_background`).
 /// It keeps the original as `<stem>-raw.<ext>`, writes the cut as `<stem>.png` and updates `file` (path, mime, size,
-/// alpha, `raw_path`); on an error the image stays as it came and the report says why.
-pub(crate) async fn remove_background_of_saved(core: &Arc<Core>, parent: &AgentInfo, file: &mut SavedFile) -> std::result::Result<(), String> {
+/// alpha, `raw_path`); on an error the image stays as it came and the report says why. `Some(note)`: the cut kept
+/// almost all or almost nothing, which the report says.
+pub(crate) async fn remove_background_of_saved(core: &Arc<Core>, parent: &AgentInfo, file: &mut SavedFile) -> std::result::Result<Option<String>, String> {
     crate::cutout_tool::cut_saved(core, parent, file).await
 }
 

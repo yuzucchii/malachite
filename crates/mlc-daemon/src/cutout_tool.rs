@@ -8,13 +8,14 @@
 //! 3. The bytes are cut from memory: `cutout::cut` copies them into its own scratch folder, so the script never
 //!    opens the working copy and the file cannot change between the checks and the cut.
 //! 4. Each PNG is written into the working copy under the write rule of any other write (`check_write_resolved`),
-//!    never through a link; it may replace an existing file (the VCS keeps the old one). `each` writes
-//!    `<stem>-<n>.png` per subject.
+//!    never through a link; it may replace an existing file (the VCS keeps the old one), and the report says so.
+//!    `each` writes `<stem>-<n>.png` per subject; every place is checked before the first is written, and files of
+//!    an earlier `each` this run did not write are named in the report.
 //! 5. The PNGs are stored as attachments (at most [`MAX_ITEMS_PER_REPLY`]) for the chat and the model to see.
 //!
 //! [`cut_saved`] is the same cut for a file an image child just saved into its parent's working copy
 //! (`ask_child` / `spawn_agent` with `remove_background`): the original stays as `<stem>-raw.<ext>`, the cut is
-//! `<stem>.png`.
+//! `<stem>.png`; a cut that kept almost all or almost nothing comes back as a note for the parent's report.
 
 use crate::attachments;
 use crate::core::Core;
@@ -164,7 +165,51 @@ fn held(cut: &Cutout, piece: &CutPiece) -> Region {
     Region { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
 }
 
-/// Write the pieces, store them as attachments and say what was done. Blocking.
+/// What a piece's place held before the cut wrote it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Before {
+    Nothing,
+    AFile,
+}
+
+/// Every piece's place, checked before anything is written: one refusal and nothing is written at all.
+fn places(core: &Core, ctx: &AgentCtx, wreal: &Path, out_rel: &str, pick: &SubjectPick, pieces: &[CutPiece]) -> Result<Vec<(String, PathBuf, Before)>, String> {
+    pieces
+        .iter()
+        .map(|piece| {
+            let rel = piece_path(out_rel, pick, piece);
+            let (cand, _) = locate(core, ctx, wreal, &rel, "output")?;
+            writable(core, ctx, &cand, &rel)?;
+            let before = if std::fs::symlink_metadata(&cand).is_ok() { Before::AFile } else { Before::Nothing };
+            Ok((rel, cand, before))
+        })
+        .collect()
+}
+
+/// `<stem>-<n>.png` files next to an `each` output that this run did not write (left from an earlier cut), sorted.
+fn stale_pieces(out_rel: &str, out_path: &Path, written: &[String]) -> Vec<String> {
+    let (Some(dir), Some(name)) = (out_path.parent(), Path::new(out_rel).file_name()) else { return Vec::new() };
+    let name = name.to_string_lossy();
+    let Some(stem) = name.get(..name.len().saturating_sub(4)).filter(|s| !s.is_empty()) else { return Vec::new() };
+    let folder = out_rel.rsplit_once('/').map(|(f, _)| format!("{f}/")).unwrap_or_default();
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut found: Vec<(u64, String)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let file = e.file_name().to_string_lossy().into_owned();
+            let rest = file.strip_prefix(stem)?.strip_prefix('-')?;
+            let num = rest.strip_suffix(".png").or_else(|| rest.strip_suffix(".PNG"))?;
+            let n: u64 = num.parse().ok().filter(|_| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()))?;
+            let rel = format!("{folder}{file}");
+            (!written.contains(&rel)).then_some((n, rel))
+        })
+        .collect();
+    found.sort();
+    found.into_iter().map(|(_, r)| r).collect()
+}
+
+/// Write the pieces, store them as attachments and say what was done. Blocking. Each piece's bytes are dropped once
+/// written and stored, so a large `each` never holds two copies of all of them.
 fn store(core: &Core, ctx: &AgentCtx, out_rel: &str, pick: &SubjectPick, region: Option<Region>, cut: Cutout) -> Result<RemoveBackgroundReport, String> {
     let wreal = work_root(ctx)?;
     let mut files = Vec::new();
@@ -172,16 +217,26 @@ fn store(core: &Core, ctx: &AgentCtx, out_rel: &str, pick: &SubjectPick, region:
     let mut warnings = Vec::new();
     let max = attachments::max_bytes(core).min(HARD_MAX_BYTES);
     let kept = cut.kept(region);
-    for piece in &cut.pieces {
-        let rel = piece_path(out_rel, pick, piece);
-        let (cand, _) = locate(core, ctx, &wreal, &rel, "output")?;
-        writable(core, ctx, &cand, &rel)?;
-        put(&wreal, &cand, &piece.png)?;
-        let h = held(&cut, piece);
+    let places = places(core, ctx, &wreal, out_rel, pick, &cut.pieces)?;
+    let holds: Vec<Region> = cut.pieces.iter().map(|p| held(&cut, p)).collect();
+    let Cutout { subjects, pieces, .. } = cut;
+    let mut replaced = Vec::new();
+    for ((piece, (rel, cand, before)), h) in pieces.into_iter().zip(places).zip(holds) {
+        if let Err(e) = put(&wreal, &cand, &piece.png) {
+            if files.is_empty() {
+                return Err(e);
+            }
+            let done: Vec<&str> = files.iter().map(|f: &CutFile| f.path.as_str()).collect();
+            warnings.push(format!("{rel} could not be written ({e}); stopped there. Already written: {}.", done.join(", ")));
+            break;
+        }
+        if before == Before::AFile {
+            replaced.push(rel.clone());
+        }
         files.push(CutFile { path: rel.clone(), subject: piece.subject, x: h.x, y: h.y, w: h.w, h: h.h, offset_x: piece.x, offset_y: piece.y });
         if attachments_out.len() < MAX_ITEMS_PER_REPLY {
             let name = att::clean_name(&rel, "cutout.png");
-            match attachments::add_as(&attachments::dir(core), AttachmentSource::Bytes { name, data: piece.png.clone() }, max, Some("image/png")) {
+            match attachments::add_as(&attachments::dir(core), AttachmentSource::Bytes { name, data: piece.png }, max, Some("image/png")) {
                 Ok(a) => {
                     attachments::remember(&attachments::dir(core), ctx.category, &a.id);
                     attachments_out.push(a);
@@ -190,25 +245,49 @@ fn store(core: &Core, ctx: &AgentCtx, out_rel: &str, pick: &SubjectPick, region:
             }
         }
     }
+    match replaced.len() {
+        0 => {}
+        1 => warnings.push(format!("{} replaced an existing file (the old one is in your history).", replaced[0])),
+        _ => warnings.push(format!("{} replaced existing files (the old ones are in your history).", replaced.join(", "))),
+    }
+    if matches!(pick, SubjectPick::Each)
+        && let Ok((out_path, _)) = locate(core, ctx, &wreal, out_rel, "output")
+    {
+        let written: Vec<String> = files.iter().map(|f| f.path.clone()).collect();
+        let stale = stale_pieces(out_rel, &out_path, &written);
+        if !stale.is_empty() {
+            warnings.push(format!("left from an earlier cut, not written now: {}. Delete them if they are out of date.", stale.join(", ")));
+        }
+    }
     if files.len() > MAX_ITEMS_PER_REPLY {
         warnings.push(format!("{} files were written; only the first {MAX_ITEMS_PER_REPLY} are shown in the chat.", files.len()));
     }
-    if kept > KEPT_HIGH {
-        warnings.push("almost the whole picture was kept: it may have been taken as one subject. Give a region around the figure.".into());
-    } else if kept < KEPT_LOW {
-        warnings.push("very little was kept; look at the result, and try a region or other subjects if parts are missing.".into());
+    if let Some(w) = kept_warning(kept) {
+        warnings.push(w.into());
     }
-    Ok(RemoveBackgroundReport { files, subjects: cut.subjects, kept, warnings, attachments: attachments_out })
+    Ok(RemoveBackgroundReport { files, subjects, kept, warnings, attachments: attachments_out })
+}
+
+/// A warning when a cut kept almost the whole picture or almost nothing.
+fn kept_warning(kept: f32) -> Option<&'static str> {
+    if kept > KEPT_HIGH {
+        Some("almost the whole picture was kept: it may have been taken as one subject. Give a region around the figure.")
+    } else if kept < KEPT_LOW {
+        Some("very little was kept; look at the result, and try a region or other subjects if parts are missing.")
+    } else {
+        None
+    }
 }
 
 /// The background of a file an image child just saved into `parent`'s working copy, removed: the original is kept as
 /// `<stem>-raw.<ext>` (a free name), the cut written as `<stem>.png` (never over another file: `<stem>-2.png` ...), and
-/// `file` updated (path, mime, size, pixels, transparency, `raw_path`). On an error nothing has changed.
-pub(crate) async fn cut_saved(core: &Arc<Core>, parent: &AgentInfo, file: &mut SavedFile) -> Result<(), String> {
+/// `file` updated (path, mime, size, pixels, transparency, `raw_path`). On an error nothing has changed. A note comes
+/// back when the cut kept almost the whole picture or almost nothing, so the parent knows to look.
+pub(crate) async fn cut_saved(core: &Arc<Core>, parent: &AgentInfo, file: &mut SavedFile) -> Result<Option<String>, String> {
     cut_saved_with(core, parent, file, &runner(core, ProcOwner::Agent(parent.id))).await
 }
 
-pub(crate) async fn cut_saved_with(core: &Arc<Core>, parent: &AgentInfo, file: &mut SavedFile, run: &Runner) -> Result<(), String> {
+pub(crate) async fn cut_saved_with(core: &Arc<Core>, parent: &AgentInfo, file: &mut SavedFile, run: &Runner) -> Result<Option<String>, String> {
     if parent.spec.permission_mode == PermissionMode::ReadOnly {
         return Err("you are read-only".into());
     }
@@ -223,6 +302,7 @@ pub(crate) async fn cut_saved_with(core: &Arc<Core>, parent: &AgentInfo, file: &
     .await
     .map_err(|e| e.to_string())??;
     let cut = cutout::cut(run, &bytes, &file.path, &CutOptions::default()).await.map_err(|e| e.to_string())?;
+    let kept = cut.kept(None);
     let png = cut.pieces.into_iter().next().ok_or("Vision wrote no cut PNG")?.png;
     let rel = file.path.clone();
     let (raw_rel, cut_rel) = tokio::task::spawn_blocking(move || -> Result<(String, String), String> {
@@ -247,9 +327,22 @@ pub(crate) async fn cut_saved_with(core: &Arc<Core>, parent: &AgentInfo, file: &
     .map_err(|e| e.to_string())??;
     let data = std::fs::read(ctx.workdir.join(&cut_rel)).map_err(|e| e.to_string())?;
     let (width, height, alpha) = crate::media::image_facts(&data).unwrap_or((file.width, file.height, Some(true)));
+    let note = saved_note(kept, &cut_rel, &raw_rel);
     *file = SavedFile { path: cut_rel, mime: "image/png".into(), size: data.len() as u64, width, height, alpha, raw_path: Some(raw_rel) };
     core.touch_agent_index(parent.id);
-    Ok(())
+    Ok(note)
+}
+
+/// The parent's note on a cut of a saved file that kept almost all or almost nothing.
+fn saved_note(kept: f32, cut_rel: &str, raw_rel: &str) -> Option<String> {
+    let what = if kept > KEPT_HIGH {
+        "kept almost the whole picture, so the background is probably still there"
+    } else if kept < KEPT_LOW {
+        "kept almost nothing"
+    } else {
+        return None;
+    };
+    Some(format!("{cut_rel}: the background cut {what}; look at it before using it. The original is {raw_rel}."))
 }
 
 /// `<stem><ext>` in `dir`, or `<stem>-2<ext>`, `-3` ... when taken (by anything, links included).
@@ -282,6 +375,27 @@ mod tests {
         assert_eq!(held(&cut, &piece(2)), Region { x: 50, y: 60, w: 20, h: 30 });
         let none = Cutout { subjects: vec![], ..cut };
         assert_eq!(held(&none, &piece(0)), Region { x: 10, y: 20, w: 30, h: 40 });
+    }
+
+    #[test]
+    fn kept_shares_far_from_the_middle_warn() {
+        assert!(kept_warning(0.95).unwrap().starts_with("almost the whole picture"));
+        assert!(kept_warning(0.001).unwrap().starts_with("very little was kept"));
+        assert_eq!(kept_warning(0.3), None);
+        assert_eq!(saved_note(0.97, "art/a.png", "art/a-raw.png").unwrap(), "art/a.png: the background cut kept almost the whole picture, so the background is probably still there; look at it before using it. The original is art/a-raw.png.");
+        assert!(saved_note(0.0, "a.png", "a-raw.png").unwrap().contains("kept almost nothing"));
+        assert_eq!(saved_note(0.4, "a.png", "a-raw.png"), None);
+    }
+
+    #[test]
+    fn stale_pieces_are_the_numbered_files_this_run_did_not_write() {
+        let d = tempfile::tempdir().unwrap();
+        for f in ["fox.png", "fox-1.png", "fox-2.png", "fox-3.png", "fox-12.png", "fox-raw.png", "fox-2b.png", "foxy-4.png", "fox-.png"] {
+            std::fs::write(d.path().join(f), b"x").unwrap();
+        }
+        let written = vec!["art/fox-1.png".to_string(), "art/fox-2.png".to_string()];
+        assert_eq!(stale_pieces("art/fox.png", &d.path().join("fox.png"), &written), vec!["art/fox-3.png", "art/fox-12.png"]);
+        assert_eq!(stale_pieces("fox.png", &d.path().join("fox.png"), &[]), vec!["fox-1.png", "fox-2.png", "fox-3.png", "fox-12.png"]);
     }
 
     #[test]

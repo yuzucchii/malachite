@@ -401,6 +401,19 @@ async fn it_also_runs_with_the_sandbox_off_and_is_reported() {
 }
 
 #[tokio::test]
+async fn a_cut_that_runs_too_long_says_how_to_make_it_smaller() {
+    if !vision().await {
+        return;
+    }
+    let mut run = runner();
+    run.timeout = std::time::Duration::from_millis(30);
+    let e = cutout::cut(&run, &disc(), "disc.png", &CutOptions::default()).await.unwrap_err();
+    input_error(&e, "Background removal of disc.png took longer than 30 ms and was stopped.");
+    input_error(&e, "Give a region");
+    assert!(cutout::CUTOUT_TIMEOUT.as_secs() >= 120 && cutout::MAX_PNG_BYTES >= 200 * 1024 * 1024);
+}
+
+#[tokio::test]
 async fn cuts_run_one_at_a_time_and_all_finish() {
     if !vision().await {
         return;
@@ -606,5 +619,41 @@ async fn an_image_childs_answer_is_cut_and_the_original_kept() {
     assert!(!o.is_error, "{o:?}");
     assert!(o.output.contains("- art/disc-2.png (PNG 400x300, transparent, ") && o.output.contains("uncut: art/disc-2-raw.png"), "{}", o.output);
     assert!(work.join("art/disc-2.png").exists());
+    env.daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_checks_every_file_first_and_names_what_it_replaced_or_left() {
+    if !vision().await {
+        return;
+    }
+    let env = daemon().await;
+    let ann = env.agent("Ann", PermissionMode::WorkspaceWrite).await;
+    let work = env.daemon.workdir(env.category, ann.id);
+    std::fs::create_dir_all(work.join("art/out-2.png")).unwrap();
+    std::fs::write(work.join("art/sheet.png"), two()).unwrap();
+    let each = json!({"input": "art/sheet.png", "output": "art/out.png", "subjects": "each"});
+
+    // The second subject's place is a folder: nothing at all is written.
+    let r = env.tool(ann.id, "remove_background", each.clone()).await;
+    refused(&r, "art/out-2.png exists and is not a file");
+    assert!(!work.join("art/out-1.png").exists(), "the first piece was not written either");
+
+    // An old piece is replaced and said so; a piece of an earlier cut this one did not make is named.
+    std::fs::remove_dir(work.join("art/out-2.png")).unwrap();
+    std::fs::write(work.join("art/out-1.png"), b"old").unwrap();
+    std::fs::write(work.join("art/out-7.png"), b"old").unwrap();
+    let o = env.tool(ann.id, "remove_background", each).await.unwrap();
+    assert!(!o.is_error, "{o:?}");
+    assert!(o.output.contains("art/out-1.png replaced an existing file"), "{}", o.output);
+    assert!(!o.output.contains("art/out-2.png replaced"), "{}", o.output);
+    assert!(o.output.contains("left from an earlier cut, not written now: art/out-7.png."), "{}", o.output);
+    assert!(std::fs::read(work.join("art/out-1.png")).unwrap().starts_with(b"\x89PNG"));
+
+    // A single output over another file says so too.
+    let o = env.tool(ann.id, "remove_background", json!({"input": "art/sheet.png", "output": "art/out-7.png", "subjects": "1"})).await.unwrap();
+    assert!(!o.is_error && o.output.contains("art/out-7.png replaced an existing file"), "{}", o.output);
+    let o = env.tool(ann.id, "remove_background", json!({"input": "art/sheet.png", "output": "art/new.png", "subjects": "1"})).await.unwrap();
+    assert!(!o.is_error && !o.output.contains("replaced"), "{}", o.output);
     env.daemon.shutdown().await;
 }

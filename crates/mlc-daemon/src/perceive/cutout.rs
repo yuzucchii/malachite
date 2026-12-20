@@ -10,8 +10,10 @@
 //!
 //! Vision (`VNGenerateForegroundInstanceMaskRequest`, macOS 14+) misses parts of a figure when a few pixels change,
 //! so it runs three times: on the image and on it grown by 6% and 12% with stretched edges, and the passes are joined.
-//! Subjects are numbered in reading order (rows, then columns). Only one cutout runs at a time per daemon (about
-//! 300 MB of memory at 66 MP), and images over [`CUTOUT_MAX_PIXELS`] are refused.
+//! Subjects are numbered in reading order (rows, then columns). Only one cutout runs at a time per daemon (measured:
+//! about 560 MB of memory at 64 MP and 900 MB at 90 MP, 1.5 to 2 s more per subject for `each` at that size), with its
+//! own [`CUTOUT_TIMEOUT`], and images over [`CUTOUT_MAX_PIXELS`] are refused. Cut PNGs are read back up to
+//! [`MAX_PNG_BYTES`] in all; a bigger result is refused with a sentence that says how to make it smaller.
 
 use super::{PerceiveError, Runner, OSASCRIPT};
 use mlc_protocol::attachment as att;
@@ -24,8 +26,13 @@ use tokio::sync::Semaphore;
 const PASSES: &str = "6,12";
 /// Largest answer file read back.
 const MAX_ANSWER_BYTES: u64 = 1024 * 1024;
-/// Largest cut PNG read back.
-const MAX_PNG_BYTES: u64 = mlc_policy::media::IMAGE_OUTPUT_CAP;
+/// Largest cut PNG read back, and the most all the pieces of one cut may hold together (a full-size RGBA PNG of a
+/// detailed 100 MP photo is well over the 64 MB the other image tools write).
+pub const MAX_PNG_BYTES: u64 = mlc_protocol::media::HARD_MAX_BYTES;
+/// How long one cut may run when the runner has the usual perceive limit (a runner given its own limit keeps it): three Vision passes and a full-size mask
+/// and PNG per subject take far longer than the other perceive tools at 100 MP. Cuts run one at a time, so a long one
+/// holds up no other work than the next cut.
+pub const CUTOUT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 /// Largest input image, in bytes.
 pub const MAX_CUTOUT_BYTES: u64 = mlc_protocol::media::HARD_MAX_BYTES;
 
@@ -52,7 +59,8 @@ ObjC.import('CoreGraphics');
 //   {width, height, subjects: [{n, x, y, w, h, share}], kept: [n...], files: [{n, x, y, w, h, kept}]}
 // (share: the subject's part of all subjects' area; files: each output's place in the input and the part of the
 // input it keeps; n = 0 for one combined output; width and height are the whole image's, also with a region) or
-// {error: unavailable | unreadable | too_large | region | no_subject | subject | write}.
+// {error: unavailable | unreadable | too_large | region | no_subject | subject | write} or {error: vision, message}
+// (Vision itself failed on the image: its own words).
 // Vision's model works on a small copy of the image and can miss part of a figure (a head, a hole in dark clothes)
 // when a few pixels change. Each extra pass runs it on the image grown by that margin (edges stretched outwards); an
 // instance found there joins the subject that holds most of its box, or becomes a subject of its own.
@@ -80,6 +88,11 @@ function bytesOf(img, w, h) {
 function area(b) { return Math.max(0, b.x1 - b.x0) * Math.max(0, b.y1 - b.y0); }
 function meet(a, b) { return {x0: Math.max(a.x0, b.x0), y0: Math.max(a.y0, b.y0), x1: Math.min(a.x1, b.x1), y1: Math.min(a.y1, b.y1)}; }
 function join(a, b) { return {x0: Math.min(a.x0, b.x0), y0: Math.min(a.y0, b.y0), x1: Math.max(a.x1, b.x1), y1: Math.max(a.y1, b.y1)}; }
+// The text of an NSError left in a Ref, at most 200 characters.
+function why(ref) {
+  try { var e = ref[0]; if (e && !e.isNil()) return String(ObjC.unwrap(e.localizedDescription)).slice(0, 200); } catch (x) {}
+  return 'no reason given';
+}
 function run(argv) {
   var input = argv[0], output = argv[1], out = argv[2], which = argv[3] || 'all', crop = argv[4] === 'crop';
   if (typeof $.VNGenerateForegroundInstanceMaskRequest !== 'function') return done(out, {error: 'unavailable'});
@@ -104,13 +117,17 @@ function run(argv) {
   }
   // The passes: Vision on the image, then on it grown by each margin. Each instance: its pass, id, box and area in
   // the input's pixels (from the instance mask: one byte per pixel, 0 background, k instance k).
-  var passes = [], margins = [0].concat((argv[6] ? argv[6].split(',') : []).map(function (p) { return parseInt(p, 10); }).filter(function (p) { return p > 0 && p <= 50; }));
+  var passes = [], failed = null, margins = [0].concat((argv[6] ? argv[6].split(',') : []).map(function (p) { return parseInt(p, 10); }).filter(function (p) { return p > 0 && p <= 50; }));
   margins.forEach(function (pct) {
+    if (failed !== null) return;
     var dx = Math.round(W * pct / 100), dy = Math.round(H * pct / 100), PW = W + 2 * dx, PH = H + 2 * dy;
     var img = pct ? move(src.imageByClampingToExtent, dx, dy).imageByCroppingToRect(rect(0, 0, PW, PH)) : src;
     var handler = $.VNImageRequestHandler.alloc.initWithCIImageOptions(img, $());
     var req = $.VNGenerateForegroundInstanceMaskRequest.alloc.init;
-    if (!handler.performRequestsError($([req]), $()) || req.results.isNil() || Number(req.results.count) === 0) return;
+    var err = Ref();
+    // Vision failing on the image itself (its model, the GPU, the pixel format) is not the same as finding nothing.
+    if (!handler.performRequestsError($([req]), err)) { if (!pct) failed = why(err); return; }
+    if (req.results.isNil() || Number(req.results.count) === 0) return;
     var obs = req.results.objectAtIndex(0), n = Number(obs.allInstances.count);
     if (n === 0) return;
     var im = $.CIImage.imageWithCVPixelBufferOptions(obs.instanceMask, RAW);
@@ -140,6 +157,7 @@ function run(argv) {
     if (pct && !passes.length) return;
     passes.push(pass);
   });
+  if (failed !== null) return done(out, {error: 'vision', message: failed});
   // Subjects: the first pass's instances, then every other instance joins the subject holding most of its box, or
   // starts its own. A subject is its parts [pass, instance id].
   var subs = [];
@@ -384,6 +402,8 @@ struct RawAnswer {
     kept: Vec<f64>,
     #[serde(default)]
     files: Vec<RawFile>,
+    #[serde(default)]
+    message: Option<String>,
 }
 
 /// The script's answer.
@@ -397,6 +417,8 @@ enum Answer {
     NoSubject,
     Subject { subjects: Vec<Subject> },
     Write,
+    /// Vision failed on the image (its words).
+    Vision(String),
     Other(String),
 }
 
@@ -424,6 +446,7 @@ impl Answer {
             Some("no_subject") => Answer::NoSubject,
             Some("subject") => Answer::Subject { subjects: subjects() },
             Some("write") => Answer::Write,
+            Some("vision") => Answer::Vision(raw.message.as_deref().unwrap_or("").chars().filter(|c| !c.is_control()).take(200).collect::<String>().trim().to_string()),
             Some(e) => Answer::Other(e.chars().take(40).collect()),
         })
     }
@@ -479,7 +502,19 @@ pub async fn cut(run: &Runner, image: &[u8], shown: &str, opts: &CutOptions) -> 
         PASSES.into(),
         max.to_string(),
     ];
-    run.run_narrow("osascript", Path::new(OSASCRIPT), &args, &dir).await?;
+    let mut run = run.clone();
+    if run.timeout == super::TIMEOUT {
+        run.timeout = CUTOUT_TIMEOUT;
+    }
+    if let Err(e) = run.run_narrow("osascript", Path::new(OSASCRIPT), &args, &dir).await {
+        return Err(match e {
+            PerceiveError::Failed { message, .. } if message.contains("did not finish within") => CutoutError::Input(format!(
+                "Background removal of {shown} took longer than {} and was stopped. Give a region around the figure, pick fewer subjects (each makes one full-size file per subject), or make the image smaller first.",
+                if run.timeout.as_secs() >= 1 { format!("{} seconds", run.timeout.as_secs()) } else { format!("{} ms", run.timeout.as_millis()) }
+            )),
+            e => e.into(),
+        });
+    }
     let bytes = dir.read("osascript", "answer.json", MAX_ANSWER_BYTES).await?;
     let (width, height, subjects, kept, files) = match Answer::parse(&bytes)? {
         Answer::Cut { width, height, subjects, kept, files } => (width, height, subjects, kept, files),
@@ -513,12 +548,29 @@ pub async fn cut(run: &Runner, image: &[u8], shown: &str, opts: &CutOptions) -> 
             return Err(CutoutError::Input(format!("{shown} has {n} subject{s} ({}). Pick numbers from 1 to {n}, or all, largest or each.", subject_list(&subjects))));
         }
         Answer::Write => return Err(CutoutError::Failed("Vision could not write the cut PNG.".into())),
+        Answer::Vision(why) => {
+            let why = if why.is_empty() { "no reason given".to_string() } else { why };
+            return Err(CutoutError::Failed(format!("Vision could not analyse {shown}: {}.", why.trim_end_matches('.'))));
+        }
         Answer::Other(e) => return Err(CutoutError::Failed(format!("Vision answered `{e}`."))),
     };
     let (dx, dy) = opts.region.map(|r| (r.x, r.y)).unwrap_or((0, 0));
+    let names: Vec<String> = files.iter().map(|(n, _, _)| if matches!(opts.pick, SubjectPick::Each) { format!("out-{n}.png") } else { "out.png".to_string() }).collect();
+    // The sizes first, so a result too big to take costs no reading, and the agent learns how to make it smaller.
+    let mut total = 0u64;
+    for name in &names {
+        total = total.saturating_add(tokio::fs::symlink_metadata(dir.file(name)).await.map(|m| m.len()).unwrap_or(0));
+    }
+    if total > MAX_PNG_BYTES {
+        let hint = if opts.crop || matches!(opts.pick, SubjectPick::Each) { "Give a region, pick fewer subjects, or make the image smaller first." } else { "Use crop=true, give a region, or make the image smaller first." };
+        return Err(CutoutError::Input(format!(
+            "The cut of {shown} would be {} of PNG, over the {} background removal can hand back. {hint}",
+            att::human_size(total),
+            att::human_size(MAX_PNG_BYTES)
+        )));
+    }
     let mut pieces = Vec::with_capacity(files.len());
-    for (n, r, part) in files {
-        let name = if matches!(opts.pick, SubjectPick::Each) { format!("out-{n}.png") } else { "out.png".to_string() };
+    for ((n, r, part), name) in files.into_iter().zip(names) {
         let png = dir.read("osascript", &name, MAX_PNG_BYTES).await?;
         if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
             return Err(CutoutError::Failed("Vision wrote something that is not a PNG.".into()));
@@ -561,6 +613,9 @@ mod tests {
         assert!(!SCRIPT.contains("writeToFileAtomically(path, true"));
         assert!(SCRIPT.contains("error: 'unavailable'"));
         assert!(SCRIPT.contains("reading order"));
+        // Vision's own error is kept, not taken for "no subject".
+        assert!(SCRIPT.contains("performRequestsError($([req]), err)") && SCRIPT.contains("error: 'vision'"));
+        assert!(!SCRIPT.contains("performRequestsError($([req]), $())"));
     }
 
     #[test]
@@ -575,6 +630,8 @@ mod tests {
         assert_eq!(Answer::parse(br#"{"error":"region","width":10,"height":20}"#).unwrap(), Answer::Region { width: 10, height: 20 });
         assert_eq!(Answer::parse(br#"{"error":"unavailable"}"#).unwrap(), Answer::Unavailable);
         assert_eq!(Answer::parse(br#"{"error":"zzz"}"#).unwrap(), Answer::Other("zzz".into()));
+        assert_eq!(Answer::parse(br#"{"error":"vision","message":"The model could not be loaded.\n"}"#).unwrap(), Answer::Vision("The model could not be loaded.".into()));
+        assert_eq!(Answer::parse(br#"{"error":"vision"}"#).unwrap(), Answer::Vision(String::new()));
         assert!(matches!(Answer::parse(br#"{"error":"subject","subjects":[{"n":1,"x":0,"y":0,"w":5,"h":5,"share":0.5}]}"#).unwrap(), Answer::Subject { subjects } if subjects.len() == 1));
         assert!(Answer::parse(b"not json").is_err());
         assert_eq!(px(-3.0), 0);
