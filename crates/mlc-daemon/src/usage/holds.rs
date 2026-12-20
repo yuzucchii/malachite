@@ -7,8 +7,9 @@
 //!   `usage.parked.<agent>` so a restart loses nothing, and one notice in the room. The dispatch claim stays, so
 //!   nothing else hands the message over meanwhile.
 //! * At the **resume** (the reset passed, or the owner's `ResumeHold`) an agent whose work the hold stopped is told
-//!   to continue (`usage.continue.<agent>` remembers it), then its parked messages are delivered in order.
-//!   **Cancel** ends the hold without either: the parked messages stay in the room.
+//!   to continue (`usage.continue.<agent>` remembers it), then its parked messages are delivered in order. An agent
+//!   that is offline then (the online cap turned it off while it waited) gets both when it comes online
+//!   ([`came_online`]). **Cancel** ends the hold without either: the parked messages stay in the room.
 //! * A hold that comes back within 30 minutes of resuming by itself is a re-hold; after
 //!   [`usage::MAX_AUTO_REHOLDS`] the account waits for the owner.
 
@@ -52,6 +53,9 @@ pub(super) struct Parked {
 struct ParkedSetting {
     agent: AgentId,
     items: Vec<Parked>,
+    /// The messages of a hold that ended while the agent was offline, in order: handed over when it comes online.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    later: Vec<MessageId>,
 }
 
 /// A hold of a whole account (a provider's limit, a pause near it), as opposed to one agent's.
@@ -78,6 +82,9 @@ pub(super) fn load(core: &Core, g: &mut Inner) {
     for (key, v) in rows(PARKED_PREFIX) {
         match serde_json::from_value::<ParkedSetting>(v) {
             Ok(p) => {
+                if !p.later.is_empty() {
+                    g.later.insert(p.agent, p.later);
+                }
                 g.parked.insert(p.agent, p.items);
             }
             Err(e) => tracing::warn!("usage: {key} is unreadable; those messages are handed over as they were posted: {e}"),
@@ -100,22 +107,24 @@ pub(super) fn load(core: &Core, g: &mut Inner) {
     }
 }
 
-/// Write what memory says about `agent`: its hold (on `AgentMeta`), its parked messages, its owed continue.
+/// Write what memory says about `agent`: its hold (on `AgentMeta`), its parked messages (and those kept for when
+/// it comes online), its owed continue.
 fn persist(core: &Core, agent: AgentId) {
     let _io = core.usage.io.lock();
     let exists = agent_exists(core, agent);
     if exists {
         crate::tuning::update_meta(core, agent, |m| m.hold = core.usage.inner.lock().agents.get(&agent).cloned());
     }
-    let (parked, owed) = {
+    let (items, later, owed) = {
         let g = core.usage.inner.lock();
-        (g.parked.get(&agent).filter(|p| !p.is_empty()).cloned(), g.owed.contains(&agent))
+        (g.parked.get(&agent).cloned().unwrap_or_default(), g.later.get(&agent).cloned().unwrap_or_default(), g.owed.contains(&agent))
     };
-    let parked = match parked {
-        Some(items) if exists => serde_json::to_value(ParkedSetting { agent, items })
+    let parked = if exists && !(items.is_empty() && later.is_empty()) {
+        serde_json::to_value(ParkedSetting { agent, items, later })
             .map_err(mlc_store::StoreError::from)
-            .and_then(|v| core.store.set_setting(&parked_key(agent), &v)),
-        _ => core.store.delete_setting(&parked_key(agent)).map(|_| ()),
+            .and_then(|v| core.store.set_setting(&parked_key(agent), &v))
+    } else {
+        core.store.delete_setting(&parked_key(agent)).map(|_| ())
     };
     let owed = if owed && exists {
         core.store.set_setting(&owed_key(agent), &serde_json::json!(agent))
@@ -180,7 +189,7 @@ pub(super) fn forget(core: &Core, agent: AgentId) {
         g.seen.remove(&agent);
         g.resuming.remove(&agent);
         let held = g.agents.remove(&agent).is_some();
-        let parked = g.parked.remove(&agent).is_some();
+        let parked = g.parked.remove(&agent).is_some() | g.later.remove(&agent).is_some();
         held | parked | g.owed.remove(&agent)
     };
     if had {
@@ -425,31 +434,113 @@ pub(super) fn spawn_resumes(core: &Arc<Core>, agents: Vec<AgentId>, owner: bool)
     });
 }
 
+/// The agent's actor runs and may start a turn now (not while mlcd is quiesced).
+fn takes(core: &Core, agent: AgentId) -> Option<Arc<crate::core::AgentRt>> {
+    let rt = core.agent_rt(agent).filter(|rt| rt.handle.is_alive())?;
+    (!crate::quiesce::is_quiesced(core) && rt.handle.info().state.lifecycle().is_online()).then_some(rt)
+}
+
 /// Clear the agent's hold; tell it to continue when its work stopped there; deliver what was parked, in order.
-/// While quiesced (or shutting down) nothing happens: the hold stays and the timer comes back to it.
+/// While quiesced (or shutting down) nothing happens: the hold stays and the timer comes back to it. An agent that is
+/// offline keeps both for when it comes online ([`came_online`]), and the room is told so.
 fn resume_agent(core: &Core, agent: AgentId, owner: bool) {
     if core.is_shutting_down() || crate::quiesce::is_quiesced(core) {
         return;
     }
-    let (hold, parked, owed) = {
+    let rt = takes(core, agent);
+    let (hold, parked, later, owed) = {
         let mut g = inner(core);
         let Some(h) = g.agents.remove(&agent) else { return };
-        (h, g.parked.remove(&agent).unwrap_or_default(), g.owed.remove(&agent))
+        let owed = g.owed.contains(&agent);
+        if rt.is_some() {
+            g.owed.remove(&agent);
+            // Older than this hold's: what an earlier hold kept while the agent was offline.
+            let later = g.later.remove(&agent).unwrap_or_default();
+            (h, g.parked.remove(&agent).unwrap_or_default(), later, owed)
+        } else {
+            if !h.queued.is_empty() {
+                let kept = g.later.entry(agent).or_default();
+                kept.retain(|m| !h.queued.contains(m));
+                kept.extend(h.queued.iter().copied());
+            }
+            (h, Vec::new(), Vec::new(), owed)
+        }
     };
     persist(core, agent);
     let Ok(info) = core.agent_info(agent) else { return };
     core.publish(Event::AgentUpserted(info.clone()));
-    if owed || !hold.queued.is_empty() {
+    let Some(rt) = rt else {
+        if owed || !hold.queued.is_empty() {
+            post(core, info.category, info.room, &offline_notice(&info.spec.name, owner, owed, hold.queued.len()));
+            tracing::info!(agent = %agent, queued = hold.queued.len(), owed, "usage: hold ended while the agent is offline; kept for when it comes online");
+        }
+        return;
+    };
+    if owed || !hold.queued.is_empty() || !later.is_empty() {
         let text = if owner { RESUMED_BY_OWNER } else { usage::RESUMED_NOTICE };
         let notice = post(core, info.category, info.room, text);
-        if owed && let Some(rt) = core.agent_rt(agent).filter(|rt| rt.handle.is_alive()) {
-            core.send_with_fork_context(&rt, text.to_string(), |text| AgentCommand::UserMessage { text, author: Author::System, message: Some(notice.id) });
+        if owed && !core.send_with_fork_context(&rt, text.to_string(), |text| AgentCommand::UserMessage { text, author: Author::System, message: Some(notice.id) }) {
+            // It stopped meanwhile: it continues when it comes online.
+            set_owed(core, agent);
         }
     }
-    for id in &hold.queued {
+    for id in later.iter().chain(hold.queued.iter().filter(|m| !later.contains(m))) {
         redeliver(core, &info, *id, parked.iter().find(|p| p.message == *id));
     }
     tracing::info!(agent = %agent, queued = hold.queued.len(), owed, "usage: hold ended, the agent continues");
+}
+
+/// What the room is told when a hold ends while its agent is offline.
+fn offline_notice(name: &str, owner: bool, owed: bool, queued: usize) -> String {
+    let head = if owner { "Resumed" } else { "The limit reset" };
+    let messages = match queued {
+        0 => String::new(),
+        1 => "the message that came meanwhile".to_string(),
+        n => format!("the {n} messages that came meanwhile"),
+    };
+    let then = match (owed, queued) {
+        (true, 0) => "it continues when it is brought online.".to_string(),
+        (true, _) => format!("it continues, and gets {messages}, when it is brought online."),
+        (false, 1) => format!("{messages} is handed over when it is brought online."),
+        (false, _) => format!("{messages} are handed over when it is brought online."),
+    };
+    format!("{head}, but {} is offline: {then}", at_name(name))
+}
+
+/// What the room is told when an agent that was offline at its hold's end comes online and continues.
+const CONTINUED_ONLINE: &str = "Back online; continuing where the limit stopped it.";
+
+/// An agent came online (the owner's or the Chordinator's "on", a restart, mlcd's start): the continue and the
+/// messages a hold kept for it while it was offline are handed over now, the continue first. Nothing while it is
+/// still held (the resume does it).
+pub(crate) fn came_online(core: &Core, agent: AgentId) {
+    {
+        let g = inner(core);
+        let waiting = g.owed.contains(&agent) || g.later.contains_key(&agent);
+        if !waiting || g.agents.contains_key(&agent) || g.resuming.contains(&agent) {
+            return;
+        }
+    }
+    let Some(rt) = takes(core, agent) else { return };
+    let Ok(info) = core.agent_info(agent) else { return };
+    let (owed, later, parked) = {
+        let mut g = inner(core);
+        if g.agents.contains_key(&agent) {
+            return;
+        }
+        (g.owed.remove(&agent), g.later.remove(&agent).unwrap_or_default(), g.parked.remove(&agent).unwrap_or_default())
+    };
+    persist(core, agent);
+    if owed {
+        let notice = post(core, info.category, info.room, CONTINUED_ONLINE);
+        if !core.send_with_fork_context(&rt, CONTINUED_ONLINE.to_string(), |text| AgentCommand::UserMessage { text, author: Author::System, message: Some(notice.id) }) {
+            set_owed(core, agent);
+        }
+    }
+    for id in &later {
+        redeliver(core, &info, *id, parked.iter().find(|p| p.message == *id));
+    }
+    tracing::info!(agent = %agent, queued = later.len(), owed, "usage: the agent came online and continues after its hold");
 }
 
 /// Hand a parked message over again, the way it first came.
@@ -473,22 +564,25 @@ fn redeliver(core: &Core, info: &AgentInfo, id: MessageId, parked: Option<&Parke
     }
 }
 
-/// End the agent's hold without continuing: its parked messages stay in the room, undelivered.
+/// End the agent's hold without continuing: its parked messages (and those an earlier hold kept for when it comes
+/// online) stay in the room, undelivered.
 fn cancel_agent(core: &Core, agent: AgentId) {
-    let hold = {
+    let (hold, mut dropped) = {
         let mut g = inner(core);
         let Some(h) = g.agents.remove(&agent) else { return };
         g.owed.remove(&agent);
         g.parked.remove(&agent);
-        h
+        (h, g.later.remove(&agent).unwrap_or_default())
     };
     persist(core, agent);
-    for m in &hold.queued {
+    dropped.retain(|m| !hold.queued.contains(m));
+    dropped.extend(hold.queued.iter().copied());
+    for m in &dropped {
         core.dispatched.release(*m, agent);
     }
     let Ok(info) = core.agent_info(agent) else { return };
     core.publish(Event::AgentUpserted(info.clone()));
-    let text = match hold.queued.len() {
+    let text = match dropped.len() {
         0 => return,
         1 => "Hold ended without continuing: the message that came meanwhile was not handed over (it stays here).".to_string(),
         n => format!("Hold ended without continuing: the {n} messages that came meanwhile were not handed over (they stay here)."),

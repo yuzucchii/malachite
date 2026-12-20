@@ -636,6 +636,8 @@ impl Core {
         let ws = cat.repo.workspace(&info.branch, &info.workdir).await.map_err(|e| vcs_err(e).message)?;
         let info = self.start_actor(info, backend, ws);
         tracing::info!("agent {} ({:?}) is online", info.spec.name, info.id);
+        // A hold that ended while it was offline left it a continue and messages (docs/specs/usage.md §4).
+        crate::usage::came_online(self, info.id);
         Ok(())
     }
 }

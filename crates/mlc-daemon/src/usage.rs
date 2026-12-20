@@ -34,7 +34,7 @@ mod book;
 mod caps;
 mod holds;
 
-pub(crate) use holds::park;
+pub(crate) use holds::{came_online, park};
 
 /// A provider account: the provider and [`SUBSCRIPTION`] or the key slot.
 type Key = (ProviderId, String);
@@ -70,8 +70,12 @@ struct Inner {
     agents: HashMap<AgentId, UsageHold>,
     /// How each parked message is handed over again, per agent, in order.
     parked: HashMap<AgentId, Vec<holds::Parked>>,
-    /// Agents whose work a hold stopped: they are told to continue at the resume.
+    /// Agents whose work a hold stopped: they are told to continue at the resume (or, offline then, when they come
+    /// online).
     owed: HashSet<AgentId>,
+    /// The parked messages of agents whose hold ended while they were offline, in order: handed over when they come
+    /// online ([`came_online`]).
+    later: HashMap<AgentId, Vec<MessageId>>,
     /// Agents whose resume is under way (the 2 s stagger).
     resuming: HashSet<AgentId>,
     /// When an account last resumed by itself, and that hold's re-hold count.

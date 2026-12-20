@@ -387,6 +387,52 @@ async fn holds_come_back_after_a_restart_and_a_reset_that_passed_meanwhile_resum
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_offline_at_the_reset_continues_when_it_is_brought_online() {
+    let env = TestEnv::new();
+    let (d, c) = env.start().await;
+    let cat = env.category(&c).await;
+    let alice = spawn(&c, cat, "Alice").await;
+    testing::limit_reached(&d, alice.id, Some(testing::now(&d) + 10 * MIN), Some("5-hour"), HoldReason::LimitReached).await;
+    send(&c, alice.room, "first").await;
+    wait_room(&c, alice.room, "the hold notice", |m| notices(m).iter().any(|t| t.contains("is waiting for"))).await;
+    // It is turned off while it waits (by the owner, or the online cap).
+    let off = c.call(Request::AgentOff { agent: AgentRef::Id { id: alice.id }, confirm_busy: true }).await.unwrap();
+    assert!(matches!(off, Response::AgentSwitched(AgentSwitch { outcome: SwitchOutcome::Done { .. }, .. })), "{off:?}");
+
+    // The reset passes while it is offline: the room says so, and nothing is lost.
+    testing::advance_clock(&d, (12 * MIN) as i64);
+    let msgs = wait_room(&c, alice.room, "the offline notice", |m| notices(m).iter().any(|t| t.contains("is offline"))).await;
+    let said: Vec<String> = notices(&msgs).into_iter().filter(|t| t.contains("is offline")).collect();
+    assert_eq!(said, ["The limit reset, but @alice is offline: it continues, and gets the message that came meanwhile, when it is brought online."]);
+    assert!(!notices(&msgs).iter().any(|t| t == usage::RESUMED_NOTICE), "it did not continue: {:?}", notices(&msgs));
+    assert_eq!(hold_of(&c, alice.id).await, None);
+    settle().await;
+    assert!(replies(&history(&c, alice.room).await, alice.id).is_empty());
+
+    // What it was kept survives a restart.
+    drop(c);
+    d.shutdown().await;
+    drop(d);
+    let (d, c) = env.start().await;
+    settle().await;
+    assert!(replies(&history(&c, alice.room).await, alice.id).is_empty(), "it stays offline after the restart");
+
+    // Brought online: told to continue first, then the message that waited.
+    let on = c.call(Request::AgentOn { agent: AgentRef::Id { id: alice.id }, deliver: None }).await.unwrap();
+    assert!(matches!(on, Response::AgentSwitched(AgentSwitch { outcome: SwitchOutcome::Done { .. }, .. })), "{on:?}");
+    let msgs = wait_room(&c, alice.room, "the continue and the answer", |m| replies(m, alice.id).len() >= 2).await;
+    let r = replies(&msgs, alice.id);
+    assert!(r[0].contains("Back online; continuing") && r[1].contains("echo: first"), "{r:?}");
+    // Once only: off and on again hands nothing over twice.
+    c.call(Request::AgentOff { agent: AgentRef::Id { id: alice.id }, confirm_busy: true }).await.unwrap();
+    c.call(Request::AgentOn { agent: AgentRef::Id { id: alice.id }, deliver: None }).await.unwrap();
+    settle().await;
+    assert_eq!(replies(&history(&c, alice.room).await, alice.id).len(), 2);
+    drop(c);
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_limit_holds_every_agent_on_the_same_account() {
     let env = TestEnv::new();
     let (d, c) = env.start().await;
