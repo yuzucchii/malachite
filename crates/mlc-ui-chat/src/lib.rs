@@ -10,6 +10,8 @@
 //!   the selected changeset.
 //! * [`SymbolSearchWidget`] (kind `"symbols"`): fuzzy symbol search over the
 //!   category's code index.
+//! * [`GalleryWidget`] (kind `"gallery"`): every image of the project as it
+//!   arrives, with a viewer and approve / reject ([`gallery`]).
 //!
 //! All widgets talk only to [`mlc_ui_state::AppStore`] (global) and render
 //! with `mlc-ui-kit` + `mlc-ui-theme`. Call [`register`] once after
@@ -19,6 +21,7 @@
 pub mod attachment;
 pub mod chat;
 pub mod diff;
+pub mod gallery;
 mod inspector;
 pub mod merge;
 pub mod model;
@@ -30,6 +33,7 @@ pub use chat::{ChatTab, ChatWidget};
 pub use inspector::{CapabilitiesPanel, PerformancePanel};
 pub use parts::MESSAGE_COPY_SELECTOR;
 pub use diff::DiffWidget;
+pub use gallery::{GALLERY_KIND, GalleryWidget};
 pub use symbols::SymbolSearchWidget;
 
 use gpui::{App, AppContext as _};
@@ -64,6 +68,12 @@ pub fn register(cx: &mut App) {
         }
         AnyWidget::new(cx.new(|cx| SymbolSearchWidget::new(state, window, cx)))
     });
+    register_widget(cx, GALLERY_KIND, "Gallery", |state, window, cx| {
+        if AppStore::try_global(cx).is_none() {
+            return PlaceholderWidget::build(GALLERY_KIND, state, cx);
+        }
+        AnyWidget::new(cx.new(|cx| GalleryWidget::new(state, window, cx)))
+    });
     cx.default_global::<mlc_ui_workspace::WidgetRegistry>()
         .set_traits(CHAT_KIND, mlc_ui_workspace::KindTraits {
             min_size: Some((352., 320.)),
@@ -74,7 +84,9 @@ pub fn register(cx: &mut App) {
         .set_traits(DIFF_KIND, diff::kind_traits())
         .set_icon(DIFF_KIND, mlc_ui_kit::icons::DIFF)
         .set_traits(SYMBOLS_KIND, symbols::kind_traits())
-        .set_icon(SYMBOLS_KIND, mlc_ui_kit::icons::SYMBOL);
+        .set_icon(SYMBOLS_KIND, mlc_ui_kit::icons::SYMBOL)
+        .set_traits(GALLERY_KIND, gallery::kind_traits())
+        .set_icon(GALLERY_KIND, mlc_ui_kit::icons::IMAGE);
 }
 
 /// The category a category-scoped widget should show: the pinned one if it
