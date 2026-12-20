@@ -25,6 +25,7 @@
 
 pub mod buffer;
 pub mod button;
+pub mod checker; pub use checker::{Backdrop, Checkerboard};
 pub mod cap_badge; pub use cap_badge::{CAP_SLUGS, CapBadge, CapLegend, CapState, cap_glyph, cap_label, cap_selector};
 pub mod code_block;
 pub mod collapsible;
