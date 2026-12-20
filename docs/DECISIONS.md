@@ -1657,3 +1657,31 @@ first design. Numbers 200 and up are reserved for the providers work.
 346. **mlcd provides `google-signin.v1` and `adk-agents.v1`; neither the GUI nor the CLI requires them** (both read the
      rows when the daemon sends them), so an older mlcd shows no "too old" banner for them. A spawned child on
      `hosted:google-adk` is allowed when the sign-in and the runtime are both there, not by a key check.
+
+### Gemini and autonomy open items (taken without the owner, 2026-12-20)
+
+347. **Turning the Vertex AI API on is an owner-only RPC**, `Request::EnableProviderApi { provider }` →
+     `Response::ApiEnabled(keys::ApiEnable)`, caps `google-enable-api.v1` (additive). mlcd uses the owner's own
+     sign-in (Service Usage `:enable` with `x-goog-user-project`, then the operation every 3 s for up to 2 minutes)
+     and answers one of done / already on / permission denied (Service Usage Admin role) / billing needed (link) / not
+     signed in / still working / failed in plain words (gemini.md §17).
+348. **It is not a tool, and nothing sends it on its own**: `mlc providers enable-api` asks first unless `--yes` and
+     refuses (exit 2) when `MLC_AGENT_ID` is set; the UI sends it only on the "Turn it on" click. The daemon cannot
+     tell an agent's connection from the owner's, so `mlc-policy` also denies `mlc providers enable-api` and
+     `mlc adk install` for agents in every mode with an Instead line.
+349. **The UI finds the case from the error text** (`keys::disabled_api_in` reads the console link of the "is off in
+     project" sentence) instead of a new error field, so older checks and stored messages work too.
+350. **`MLC_GOOGLE_SERVICE_USAGE_URL` is honoured only under `MLC_HOME`**, https or loopback http, like the token URL.
+351. **Per-kind prompt timeouts in Settings → Permissions** write `approvals.timeout.{command,plan,question}`: empty =
+     follow the general timeout ("default"), "never" = wait forever ("none"), else a duration. The inbox and the chat
+     chips share one helper (`DeadlineChip::lead`); the inbox's own `deadline_text` is gone.
+352. **`DaemonOptions::inproc_subzero`** (default: `MLC_SUBZERO=inproc` under `MLC_HOME`) decides whether the UI
+     skips the sub-zero check, so the "refuses without sub-zero" test no longer depends on the environment.
+353. **The ADK runner's Gemini model retries 429 and 503** with google-genai `HttpRetryOptions` (4 attempts, 2 s
+     doubling to 20 s), passed as `Gemini(model=…, retry_options=…)` (ADK 2.11.0 has the field); a 429 that is left
+     ends the turn with "Google is rate-limiting this project (429); it will retry on the next message", in the
+     runner and again in the stream mapper for older runners.
+354. **`gemini-nano-banana-3` is in the Vertex fallback model list** (checked live 2026-12-20).
+355. **Tests for G-items that had none**: a `hosted:google-adk` child is judged by the sign-in and the runtime (spawn
+     and capabilities, no key), and the 5-minute sign-in watcher registers, drops and announces the row (run with a
+     40 ms interval and a dead-port token URL).

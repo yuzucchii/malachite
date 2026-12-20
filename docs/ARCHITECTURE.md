@@ -718,7 +718,10 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
   `hosted:google-cloud` backend is registered only while `google_adc().status()` is SignedIn (no network), re-checked
   on `ListProviders`, on a settings change and every 5 minutes (`ProviderChanged` when it flips); reach Subscription;
   `SetKey` refused; `TestKey` is "test sign-in" (`countTokens`, 40 s, shown, not stored). `adk.rs` is the
-  `hosted:google-adk` side (see mlc-adk); its state dir goes when the agent is deleted.
+  `hosted:google-adk` side (see mlc-adk); its state dir goes when the agent is deleted. `google::enable_api` answers
+  `EnableProviderApi` (gemini.md §17, DECISIONS 347–350): turns the Vertex AI API on with the owner's sign-in
+  (`mlc_providers::gemini::service_usage`; `MLC_GOOGLE_SERVICE_USAGE_URL` only under `MLC_HOME`), only when the owner
+  asks (`mlc providers enable-api`, the "Turn it on" button); agents are refused by the CLI and by `mlc-policy`.
 * Capabilities (`capabilities.rs`, docs/specs/capabilities.md §2, §6, §7): `services()` (`HarnessServices`: search
   and fetch from `search::avail`, `file_text` from the setting and `osascript`, the helpers, the image maker,
   spawning; model lists waited on at most 2 s), the Auto helper choice (tiers, then price; Google Flash on the

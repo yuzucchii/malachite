@@ -1,6 +1,7 @@
 # Autonomy: goals, nudges, plain-English schedules, blocked commands, approval timeouts
 
-Status: design (2026-12-20). Nothing is built yet. Code and reports cite sections as `autonomy.md §N`. Decisions are in
+Status: built 2026-12-20 (DECISIONS 282–317); per-kind timeouts in Settings → Permissions, the shared deadline text and
+the sub-zero test fix followed (DECISIONS 351–352). Code and reports cite sections as `autonomy.md §N`. Decisions are in
 §7. They get the numbers 282 to 305 when they are copied to `docs/DECISIONS.md`.
 
 ## 0. What the owner gets

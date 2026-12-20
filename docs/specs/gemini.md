@@ -1,6 +1,6 @@
 # Gemini without API keys: Google sign-in and ADK agents
 
-Status: built 2026-12-20 (DECISIONS 318–346); the live checks of waves 3 and 6 are still to run.
+Status: built 2026-12-20 (DECISIONS 318–346; §17 and the open items closed with 347–355); the live checks of waves 3 and 6 are still to run.
 Decisions are numbered G1–G24 here; they get DECISIONS numbers when they ship.
 
 ## 0. Why
@@ -448,3 +448,23 @@ providers.md §3 "Google".
 * Check `adk api_server --help`, `DatabaseSessionService` and `McpToolset` signatures against the pinned ADK version
   before coding the runner; the references above are for ADK 2.11.
 * A fix is real only when the running binaries have it (release build, mlcd restart, relaunch).
+
+## 17. Turning the Vertex AI API on for the owner (added 2026-12-20, DECISIONS 347–352)
+
+When a `hosted:google-cloud` call fails with the API-disabled 403 ("The Vertex AI API is off in project p. Turn it on:
+<console link>"), the owner can fix it in one step with their own signed-in credential:
+
+* `Request::EnableProviderApi { provider }` (caps `google-enable-api.v1`, additive) answers `Response::ApiEnabled`
+  (`keys::ApiEnable`: outcome `done | already_on | permission_denied | billing_needed | not_signed_in | still_working |
+  failed`, a sentence, the service and project, and a page link when there is a next step). Only `google-cloud` and
+  `google-adk`.
+* mlcd (`google::enable_api`, built on `mlc_providers::gemini::service_usage`): `GET …/services/aiplatform.googleapis.com`
+  (already `ENABLED` → done), else `POST …:enable` with `x-goog-user-project`, then the operation is read again every
+  3 s for up to 2 minutes. 403 → "needs the Service Usage Admin role (`roles/serviceusage.serviceUsageAdmin`)"; billing
+  → the billing page. When it is on, the row is rebuilt and announced.
+* The Service Usage root is `https://serviceusage.googleapis.com/v1`; `MLC_GOOGLE_SERVICE_USAGE_URL` overrides it
+  only under `MLC_HOME` and only to https or loopback http (tests), like the token URL (G6).
+* Surfaces: `mlc providers enable-api google-cloud` (asks for confirmation unless `--yes`; 3-minute deadline) and a
+  "Turn it on" button under the error on the Google sign-in row (shown when `keys::disabled_api_in` reads the error).
+* Only the owner: it is not a tool; `mlc` refuses it when `MLC_AGENT_ID` is set, and `mlc-policy` denies
+  `mlc providers enable-api` and `mlc adk install` for agents with an Instead line.
