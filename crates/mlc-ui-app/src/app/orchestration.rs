@@ -25,11 +25,11 @@ use gpui::{
     App, AppContext as _, Bounds, Context, Div, Entity, FocusHandle, Focusable as _, FontWeight, IntoElement, Pixels, Render, Role,
     SharedString, Subscription, Window, div, point, prelude::*, px,
 };
-use mlc_protocol::{AgentId, AgentInfo, AgentState, CategoryId, Lifecycle, Room};
+use mlc_protocol::{AgentId, AgentInfo, CategoryId, Lifecycle, Room};
 use mlc_ui_kit::{
     Button, ButtonSize, IconButton, InputEvent, Select, SelectEvent, SelectOption, TabItem, Tabs, TabsVariant, TextInput, Tooltip, icons,
 };
-use mlc_ui_nav::{DialogRequest, agent_state_long, open_dialog};
+use mlc_ui_nav::{AgentActivity, DialogRequest, agent_label_long, open_dialog};
 use mlc_ui_state::{AppStore, QueueMode, QueueSnapshot, StoreEvent, StoreState, Surface, show_menu};
 use mlc_ui_theme::{ActiveTheme as _, keys};
 use mlc_ui_workspace::{AnyWidget, Widget, WidgetRegistry};
@@ -273,16 +273,16 @@ impl Orchestration {
         let name = &a.spec.name;
         let pos = self.plan.targets.iter().position(|&i| i == id);
         let selected = pos.is_some();
-        let status = agent_state_long(&a.state);
-        let tint = match a.state {
-            AgentState::AwaitingPermission { .. } => c.warning,
-            AgentState::Failed { .. } => c.danger,
-            AgentState::RunningTool { .. } | AgentState::Thinking => c.accent,
-            AgentState::Stopped | AgentState::Finished { .. } => c.text_faint,
-            AgentState::Idle => c.text_muted,
+        let (activity, status) = row_status(a);
+        let tint = match activity {
+            AgentActivity::Waiting => c.warning,
+            AgentActivity::Error => c.danger,
+            AgentActivity::Busy => c.accent,
+            AgentActivity::Stopped => c.text_faint,
+            AgentActivity::Idle => c.text_muted,
         };
         let title = self.store.read(cx).room_title(room);
-        let info = if matches!(a.state, AgentState::Idle) { title.clone() } else { format!("{status} · {title}") };
+        let info = if activity == AgentActivity::Idle { title.clone() } else { format!("{status} · {title}") };
         let tip = if a.state.lifecycle() == Lifecycle::Offline {
             format!("{name} · {status} · {title} · Brought online with the task")
         } else {
@@ -336,7 +336,7 @@ impl Orchestration {
                         this.error = None;
                         cx.notify();
                     }))
-                    .child(mlc_ui_kit::Avatar::new(name.clone()).size(px(36.)).status(Some(mlc_ui_nav::AgentActivity::of(&a.state).dot())))
+                    .child(mlc_ui_kit::Avatar::new(name.clone()).size(px(36.)).status(Some(activity.dot())))
                     .child(
                         column()
                             .flex_1()
@@ -371,12 +371,15 @@ impl Orchestration {
                         }),
                 )
             })
-            .when(matches!(a.state, AgentState::AwaitingPermission { .. } | AgentState::Failed { .. }), |d| {
+            // Asking, failed or on hold: its chat says what it needs (an approval, an error, Resume now).
+            .when(matches!(activity, AgentActivity::Waiting | AgentActivity::Error), |d| {
                 d.child(
-                    IconButton::new(key("chat"), icons::CHAT)
-                        .size(ButtonSize::Sm)
-                        .tooltip(format!("Review {name} in {title}"))
-                        .on_click(cx.listener(move |this, _, _, cx| this.open(room, cx))),
+                    div().debug_selector(move || format!("route-chat-{id}")).child(
+                        IconButton::new(key("chat"), icons::CHAT)
+                            .size(ButtonSize::Sm)
+                            .tooltip(format!("Review {name} in {title}"))
+                            .on_click(cx.listener(move |this, _, _, cx| this.open(room, cx))),
+                    ),
                 )
             })
     }
@@ -590,11 +593,17 @@ impl Render for Orchestration {
     }
 }
 
+/// An agent's activity and what its row says it does. An agent on hold waits (for a limit's reset, the owner or a
+/// raised cap): never Idle, Failed or Stopped.
+fn row_status(a: &AgentInfo) -> (AgentActivity, String) { (AgentActivity::of_agent(a), agent_label_long(a)) }
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::app::tools::testing::mock_store;
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
+    use mlc_protocol::ProviderId;
+    use mlc_protocol::usage::{HoldReason, SUBSCRIPTION, UsageHold};
 
     fn click(vcx: &mut VisualTestContext, selector: String) {
         vcx.run_until_parked();
@@ -675,6 +684,24 @@ mod tests {
             widget.update(vcx, |w, cx| w.send(cx));
             assert_eq!(widget.read_with(vcx, |w, _| w.error.clone()).as_deref(), Some("Choose agents from this project."));
         }
+    }
+
+    /// An agent on hold says what it waits for, with the Waiting dot, and offers its chat (where Resume now is).
+    #[gpui::test]
+    fn a_held_agent_waits_in_its_row(cx: &mut TestAppContext) {
+        let (store, mock) = mock_store(cx);
+        let quill = store.read_with(cx, |s, _| s.agents.values().find(|a| a.spec.name == "Quill").unwrap().clone());
+        assert_eq!(row_status(&quill).0, AgentActivity::Idle);
+        let mut hold = UsageHold::new(ProviderId::ClaudeCode, SUBSCRIPTION, HoldReason::LimitReached, 1);
+        hold.until_ms = Some(u64::MAX / 2);
+        mock.set_hold(quill.id, Some(hold));
+        cx.run_until_parked();
+        let held = store.read_with(cx, |s, _| s.agents[&quill.id].clone());
+        assert_eq!(row_status(&held), (AgentActivity::Waiting, "Waiting for its usage limit to reset".to_string()));
+        let pinned = json!({"category": quill.category.to_string()});
+        let (_widget, vcx) = cx.add_window_view(|_, cx| Orchestration::new(pinned, cx));
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds(Box::leak(format!("route-chat-{}", quill.id).into_boxed_str())).is_some(), "its chat is one click away");
     }
 
     #[test]
