@@ -38,13 +38,23 @@
 //!   however many times were missed; then it continues from the next time after
 //!   now. Paused schedules don't catch up, and resuming one doesn't either.
 //! * A failing command keeps its schedule: only `ScheduleRemove` deletes one.
+//! * **English** (docs/specs/autonomy.md §1.6): `cron` may be written in English, in the file or in
+//!   `ScheduleAdd` ("every weekday at 9:30", "tomorrow at 3pm"). It is read with [`mlc_protocol::when`] and
+//!   stored as the 5-field cron, with what was typed kept in `when_text`. The cron stays the only thing evaluated.
+//! * **One-time schedules** (`once_at_ms`, caps `schedule.once.v1`): `cron` holds the matching yearly cron so an
+//!   older sub-zero can still read the file, but the run is at `once_at_ms`, once (missed while asleep: at
+//!   wake-up, marked catch-up). The run says so ([`ScheduleRun::once`]), and once mlcd has acknowledged it the
+//!   schedule is removed.
 //! * Nothing here reads or indexes files beyond the two files above.
 
 use crate::config::Config;
 use crate::supervisor::Shared;
-use mlc_protocol::cron::{CivilTime, CronExpr};
+use mlc_protocol::cron::CronExpr;
+#[cfg(test)]
+use mlc_protocol::cron::CivilTime;
 use mlc_protocol::schedule::*;
 use mlc_protocol::subzero::*;
+use mlc_protocol::when::{self, jiff};
 use mlc_protocol::{now_ms, ErrorCode, Millis, RpcError};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -74,7 +84,10 @@ const POLL: Duration = Duration::from_millis(20);
 const FILE_HEADER: &str = "\
 # Malachite schedules, owned by sub-zero (docs/specs/agentic-ui.md, Part 4).
 # Each [[schedule]] runs `command` with /bin/bash -c when `cron` matches local time
-# (minute hour day-of-month month day-of-week). Edits are picked up while sub-zero runs.
+# (minute hour day-of-month month day-of-week). `cron` may also be written in English
+# (\"every weekday at 9:30\", \"tomorrow at 3pm\"); sub-zero turns it into the five fields and
+# keeps what you wrote in `when_text`. `once_at_ms` marks a one-time schedule: it runs once
+# at that instant and is then removed. Edits are picked up while sub-zero runs.
 # target: omitted = the system channel; { type = \"channel\", channel = \"<channel id>\" };
 #         { type = \"agent\", agent = { type = \"id\", id = \"<agent id>\" } }.
 # Missed times (sub-zero was not running) are made up with a single run.
@@ -125,18 +138,6 @@ pub enum ScheduleClock {
     Manual(Arc<ManualClock>),
 }
 
-/// Largest daylight-saving shift handled exactly (Vixie cron's bound too).
-const MAX_SHIFT_SECS: i64 = 3 * 3600;
-
-/// The instants (Unix seconds) at which local time reads a given minute.
-#[derive(Debug, PartialEq, Eq)]
-enum LocalMinute {
-    /// Once, or twice (in the hour repeated when clocks go back), earliest first.
-    At(Vec<i64>),
-    /// Never: skipped when clocks went forward. The moment of the change.
-    Skipped(i64),
-}
-
 impl ScheduleClock {
     pub fn now_ms(&self) -> Millis {
         match self {
@@ -153,68 +154,53 @@ impl ScheduleClock {
         }
     }
 
-    fn off(&self, secs: i64) -> i64 { self.utc_offset_secs(secs.max(0) as u64 * 1000) }
-
-    /// When local time reads `l`.
-    fn local_minute(&self, l: &CivilTime) -> LocalMinute {
-        let base = l.to_unix(0);
-        // The offsets a day either side cover any change near `l`.
-        let (before, after) = (self.off(base - 86_400), self.off(base + 86_400));
-        let mut at: Vec<i64> = [before, after].into_iter().map(|o| base - o).filter(|u| base - self.off(*u) == *u).collect();
-        at.sort_unstable();
-        at.dedup();
-        if !at.is_empty() {
-            return LocalMinute::At(at);
+    /// `at_ms` as a time in this clock's zone, for reading English times (the Mac's zone; a fixed offset for a
+    /// test clock).
+    pub fn zoned(&self, at_ms: Millis) -> jiff::Zoned {
+        match self {
+            ScheduleClock::System => when::local(at_ms),
+            ScheduleClock::Manual(c) => {
+                let off = jiff::tz::Offset::from_seconds(c.offset_at(at_ms) as i32).unwrap_or(jiff::tz::Offset::UTC);
+                when::in_zone(at_ms, jiff::tz::TimeZone::fixed(off))
+            }
         }
-        // Skipped: the change lies between the two readings; find it.
-        let (mut lo, mut hi) = (base - before.max(after), base - before.min(after));
-        let off_lo = self.off(lo);
-        while hi - lo > 1 {
-            let mid = lo + (hi - lo) / 2;
-            if self.off(mid) == off_lo { lo = mid } else { hi = mid }
-        }
-        LocalMinute::Skipped(hi + (60 - hi.rem_euclid(60)) % 60)
     }
 
-    /// First fire time (epoch ms) of `expr` strictly after the minute of
-    /// `after_ms`, in local time with daylight saving handled as Vixie cron
-    /// does:
-    /// * Clocks go forward (a local hour is skipped): a fixed-time job
-    ///   ([`CronExpr::wildcard_time`] false) due in the skipped hour runs once
-    ///   at the change; a wildcard job (`*` minute or hour) skips those times.
-    /// * Clocks go back (a local hour repeats): a fixed-time job runs at the
-    ///   first occurrence only; a wildcard job runs at both.
+    /// First fire time (epoch ms) of `expr` strictly after the minute of `after_ms`, in local time with daylight
+    /// saving handled as Vixie cron does ([`CronExpr::next_fire_with`], the one evaluator mlcd uses too):
+    /// * Clocks go forward (a local hour is skipped): a fixed-time job ([`CronExpr::wildcard_time`] false) due in
+    ///   the skipped hour runs once at the change; a wildcard job (`*` minute or hour) skips those times.
+    /// * Clocks go back (a local hour repeats): a fixed-time job runs at the first occurrence only; a wildcard job
+    ///   runs at both.
     pub fn next_fire(&self, expr: &CronExpr, after_ms: Millis) -> Option<Millis> {
-        let after = (after_ms / 1000) as i64;
-        let after = after - after.rem_euclid(60);
-        let fixed = !expr.wildcard_time();
-        let off = self.off(after);
-        // Clocks going back soon: local times before now's come round again.
-        let lookback = if self.off(after + MAX_SHIFT_SECS) < off { MAX_SHIFT_SECS } else { 0 };
-        let mut local = CivilTime::from_unix(after - lookback, off);
-        let mut best: Option<i64> = None;
-        for _ in 0..10_000 {
-            let Some(l) = expr.next_after(&local) else { break };
-            local = l;
-            if let Some(b) = best {
-                // A later local minute can only be earlier in time if clocks
-                // went back shortly before `b`, and then by at most the shift.
-                let back_before_b = self.off(b - MAX_SHIFT_SECS) > self.off(b);
-                if !back_before_b || l.to_unix(0) - self.off(b) - MAX_SHIFT_SECS >= b {
-                    break;
-                }
-            }
-            let candidates = match self.local_minute(&l) {
-                LocalMinute::At(at) if fixed => at.into_iter().take(1).collect(),
-                LocalMinute::At(at) => at,
-                LocalMinute::Skipped(change) if fixed => vec![change],
-                LocalMinute::Skipped(_) => Vec::new(),
-            };
-            if let Some(u) = candidates.into_iter().find(|u| *u > after) {
-                best = Some(best.map_or(u, |b| b.min(u)));
-            }
+        expr.next_fire_with(after_ms, |ms| self.utc_offset_secs(ms))
+    }
+}
+
+/// When a schedule runs next, after `after_ms`: a one-time schedule at its instant until it has run, then never.
+fn next_time(clock: &ScheduleClock, e: &Entry, after_ms: Millis) -> Option<Millis> {
+    match e.s.once_at_ms {
+        Some(at) => e.s.last_run_ms.is_none().then_some(at),
+        None => clock.next_fire(&e.expr, after_ms),
+    }
+}
+
+/// A timetable as written: a 5-field cron, or English read in the zone of `now` ([`when::parse_at`]). Gives the
+/// cron, the instant of a one-time schedule, and whether it was English. The error is a sentence.
+fn read_when(text: &str, now: &jiff::Zoned) -> Result<(CronExpr, Option<Millis>, bool), String> {
+    let cron_err = match CronExpr::parse(text) {
+        Ok(e) => return Ok((e, None, false)),
+        Err(e) => e.0,
+    };
+    let english = when::parse_at(text, now).and_then(|w| Ok((w.to_cron(now)?, w.once_at_ms())));
+    match english {
+        Ok((cron, once)) => {
+            let e = CronExpr::parse(&cron).map_err(|e| e.0)?;
+            Ok((e, once.map(|at| at.max(0) as Millis), true))
         }
-        best.map(|u| u.max(0) as u64 * 1000)
+        // Five fields, or a `*`: it was meant as cron, so the cron sentence says what is wrong.
+        Err(_) if text.split_whitespace().count() == 5 || text.contains('*') => Err(cron_err),
+        Err(e) => Err(e.0),
     }
 }
 
@@ -251,6 +237,10 @@ struct RawSchedule {
     last_status: Option<RunStatus>,
     #[serde(default)]
     next_run_ms: Option<Millis>,
+    #[serde(default)]
+    when_text: Option<String>,
+    #[serde(default)]
+    once_at_ms: Option<Millis>,
 }
 
 fn yes() -> bool { true }
@@ -286,21 +276,35 @@ struct Parsed {
     schedules: BTreeMap<ScheduleId, Entry>,
     /// Ids given to entries written without one, in file order.
     assigned: Vec<ScheduleId>,
+    /// Some `cron` was written in English: the file is written back with the five fields.
+    rewritten: bool,
 }
 
-/// Parse the store. Every cron must be valid and ids unique; the error is a
-/// sentence. New ids start at `next_id` or above (ids are never reused).
-fn parse_store(text: &str, next_id: u64) -> Result<Parsed, String> {
+/// Parse the store. Every timetable must be valid and ids unique; the error is a
+/// sentence. New ids start at `next_id` or above (ids are never reused). English
+/// timetables are read in the zone of `now`.
+fn parse_store(text: &str, next_id: u64, now: &jiff::Zoned) -> Result<Parsed, String> {
     let f: RawFile = toml::from_str(text).map_err(|e| format!("{SCHEDULES_FILE} is not valid: {e}"))?;
     let mut next_id = f.next_id.max(next_id).max(1);
     let mut out = BTreeMap::new();
     let mut later = Vec::new();
+    let mut rewritten = false;
     for r in f.schedule {
-        let expr = CronExpr::parse(&r.cron).map_err(|e| format!("{SCHEDULES_FILE}: schedule `{}`: {e}", r.cron))?;
         if r.command.trim().is_empty() {
             return Err(format!("{SCHEDULES_FILE}: a schedule has an empty command"));
         }
         let label = if r.label.trim().is_empty() { r.command.trim().to_string() } else { r.label.trim().to_string() };
+        let name = match r.id {
+            Some(id) => format!("{id} ({label})"),
+            None => format!("\"{label}\""),
+        };
+        let (expr, once, english) = read_when(&r.cron, now).map_err(|e| format!("{SCHEDULES_FILE}: schedule {name}: {e}"))?;
+        let when_text = if english {
+            rewritten = true;
+            r.when_text.or_else(|| Some(r.cron.trim().to_string()))
+        } else {
+            r.when_text
+        };
         let s = Schedule {
             id: r.id.unwrap_or(ScheduleId(0)),
             cron: expr.as_str().to_string(),
@@ -312,8 +316,8 @@ fn parse_store(text: &str, next_id: u64) -> Result<Parsed, String> {
             last_run_ms: r.last_run_ms,
             last_status: r.last_status,
             next_run_ms: if r.enabled { r.next_run_ms } else { None },
-            once_at_ms: None,
-            when_text: None,
+            once_at_ms: r.once_at_ms.or(once),
+            when_text,
         };
         match r.id {
             Some(id) => {
@@ -334,12 +338,24 @@ fn parse_store(text: &str, next_id: u64) -> Result<Parsed, String> {
         assigned.push(e.s.id);
         out.insert(e.s.id, e);
     }
-    Ok(Parsed { next_id, schedules: out, assigned })
+    Ok(Parsed { next_id, schedules: out, assigned, rewritten })
 }
 
 /// Keys of a `[[schedule]]` that sub-zero writes. Others are left alone.
-const SCHEDULE_KEYS: [&str; 10] =
-    ["id", "cron", "command", "target", "label", "enabled", "created_ms", "last_run_ms", "last_status", "next_run_ms"];
+const SCHEDULE_KEYS: [&str; 12] = [
+    "id",
+    "cron",
+    "command",
+    "target",
+    "label",
+    "enabled",
+    "created_ms",
+    "last_run_ms",
+    "last_status",
+    "next_run_ms",
+    "when_text",
+    "once_at_ms",
+];
 
 /// The store as TOML. With the previous text it is updated in place, so
 /// comments, key order and unknown keys people wrote survive: an entry is
@@ -486,6 +502,8 @@ pub(crate) struct Job {
     /// Schedule-clock time it fired.
     fired_ms: Millis,
     catch_up: bool,
+    /// A one-time schedule's run.
+    once: bool,
 }
 
 #[derive(Default)]
@@ -573,7 +591,8 @@ impl Scheduler {
                 return Vec::new();
             }
         };
-        let Parsed { next_id, schedules: mut fresh, assigned } = match parse_store(&text, b.next_id) {
+        let now = self.clock.now_ms();
+        let Parsed { next_id, schedules: mut fresh, assigned, rewritten } = match parse_store(&text, b.next_id, &self.clock.zoned(now)) {
             Ok(v) => v,
             Err(msg) => {
                 tracing::warn!("{msg}; keeping the schedules loaded before, and not writing the file until it is fixed");
@@ -584,8 +603,7 @@ impl Scheduler {
         if b.broken.take().is_some() {
             tracing::info!("{} is valid again", self.file.display());
         }
-        let now = self.clock.now_ms();
-        let mut dirty = !assigned.is_empty();
+        let mut dirty = !assigned.is_empty() || rewritten;
         let mut events = Vec::new();
         for (id, e) in fresh.iter_mut() {
             let old = b.schedules.get(id);
@@ -593,7 +611,7 @@ impl Scheduler {
                 e.s.created_ms = old.map_or(now, |o| o.s.created_ms);
                 dirty = true;
             }
-            let edited = old.is_some_and(|o| o.s.cron != e.s.cron || (e.s.enabled && !o.s.enabled));
+            let edited = old.is_some_and(|o| o.s.cron != e.s.cron || o.s.once_at_ms != e.s.once_at_ms || (e.s.enabled && !o.s.enabled));
             if let Some(o) = old.filter(|_| !initial) {
                 // Run state is sub-zero's: what it recorded wins over the file's
                 // (which is stale after a broken spell, when nothing was written).
@@ -612,12 +630,13 @@ impl Scheduler {
                     // Written by hand while sub-zero was down: the next time after
                     // its last run, so a time missed meanwhile is still caught up.
                     let from = e.s.last_run_ms.unwrap_or(e.s.created_ms).max(e.s.created_ms);
-                    e.s.next_run_ms = self.clock.next_fire(&e.expr, from);
+                    e.s.next_run_ms = next_time(&self.clock, e, from);
                     dirty = true;
                 } else if !initial && (old.is_none() || edited || e.s.next_run_ms.is_none()) {
                     // Added or changed by hand while running: from now on (no catch-up for an edit).
-                    e.s.next_run_ms = self.clock.next_fire(&e.expr, now);
-                    dirty = true;
+                    let next = next_time(&self.clock, e, now);
+                    dirty |= next != e.s.next_run_ms;
+                    e.s.next_run_ms = next;
                 }
             }
             if !initial && old.is_none_or(|o| o.s != e.s) {
@@ -632,7 +651,8 @@ impl Scheduler {
         // Duplicates written by hand are allowed (the file stays valid), but said.
         let all: Vec<&Schedule> = fresh.values().map(|e| &e.s).collect();
         for (i, a) in all.iter().enumerate() {
-            for d in all[i + 1..].iter().filter(|d| d.same_job(&NewSchedule { cron: a.cron.clone(), command: a.command.clone(), target: a.target.clone(), label: String::new(), once_at_ms: None, when_text: None })) {
+            let job = NewSchedule { cron: a.cron.clone(), command: a.command.clone(), target: a.target.clone(), ..Default::default() };
+            for d in all[i + 1..].iter().filter(|d| d.same_job(&job)) {
                 tracing::warn!("{SCHEDULES_FILE}: schedules {} and {} run the same command at the same times for the same target", a.id, d.id);
             }
         }
@@ -694,6 +714,17 @@ impl Scheduler {
         }
     }
 
+    /// One-time schedules that ran and whose run is no longer waiting for delivery (or was dropped from a full
+    /// outbox): they are done.
+    fn finished_once(b: &Book) -> Vec<ScheduleId> {
+        b.schedules
+            .values()
+            .filter(|e| e.s.once_at_ms.is_some() && e.s.last_run_ms.is_some() && !b.running.contains(&e.s.id))
+            .filter(|e| !b.outbox.iter().any(|r| r.schedule == e.s.id))
+            .map(|e| e.s.id)
+            .collect()
+    }
+
     fn get(b: &mut Book, id: ScheduleId) -> Result<&mut Entry, RpcError> {
         b.schedules.get_mut(&id).ok_or_else(|| RpcError::not_found(format!("schedule {id}")))
     }
@@ -713,9 +744,21 @@ impl Scheduler {
         match req {
             SzRequest::ScheduleAdd { schedule: mut new } => {
                 Self::writable(&b)?;
-                let expr = new.validate().map_err(|e| RpcError::bad_request(format!("invalid schedule: {e}")))?;
+                let invalid = |e: String| RpcError::bad_request(format!("invalid schedule: {e}"));
+                // English in `cron` ("every weekday at 9:30") becomes the five fields; what was typed is kept.
+                if CronExpr::parse(&new.cron).is_err() {
+                    let (expr, once, _) = read_when(&new.cron, &self.clock.zoned(now)).map_err(invalid)?;
+                    new.when_text = new.when_text.or_else(|| Some(new.cron.trim().to_string()));
+                    new.once_at_ms = new.once_at_ms.or(once);
+                    new.cron = expr.as_str().to_string();
+                }
+                let expr = new.validate().map_err(|e| invalid(e.0))?;
+                if new.once_at_ms.is_some_and(|at| at.saturating_add(60_000) <= now) {
+                    return Err(invalid("That time has passed.".into()));
+                }
                 new.cron = expr.as_str().to_string();
                 new.label = new.label.trim().to_string();
+                new.when_text = new.when_text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
                 if let Some(dup) = b.schedules.values().find(|e| e.s.same_job(&new)) {
                     return Err(RpcError::new(
                         ErrorCode::Conflict,
@@ -724,6 +767,10 @@ impl Scheduler {
                 }
                 let id = ScheduleId(b.next_id);
                 b.next_id += 1;
+                let next_run_ms = match new.once_at_ms {
+                    Some(at) => Some(at),
+                    None => self.clock.next_fire(&expr, now),
+                };
                 let s = Schedule {
                     id,
                     cron: new.cron,
@@ -734,13 +781,13 @@ impl Scheduler {
                     created_ms: now,
                     last_run_ms: None,
                     last_status: None,
-                    next_run_ms: self.clock.next_fire(&expr, now),
+                    next_run_ms,
                     once_at_ms: new.once_at_ms,
                     when_text: new.when_text,
                 };
                 b.schedules.insert(id, Entry { s: s.clone(), expr });
                 self.save(&mut b);
-                tracing::info!(schedule = %id, cron = %s.cron, "schedule added: {}", s.label);
+                tracing::info!(schedule = %id, "schedule added: {} ({})", s.label, s.describe(now_ms()));
                 emit(SzEvent::ScheduleChanged(s.clone()));
                 Ok(SzResponse::Schedule(s))
             }
@@ -775,7 +822,8 @@ impl Scheduler {
                 let e = Self::get(&mut b, id)?;
                 if !e.s.enabled {
                     e.s.enabled = true;
-                    e.s.next_run_ms = clock.next_fire(&e.expr, now);
+                    // A one-time schedule whose time passed while it was paused runs at once.
+                    e.s.next_run_ms = next_time(&clock, e, now);
                 }
                 let s = e.s.clone();
                 self.save(&mut b);
@@ -787,7 +835,19 @@ impl Scheduler {
                 let before = b.outbox.len();
                 b.outbox.retain(|r| r.seq > upto);
                 if b.outbox.len() != before {
-                    self.save_state(&b);
+                    let gone = Self::finished_once(&b);
+                    if gone.is_empty() {
+                        self.save_state(&b);
+                    } else {
+                        for id in &gone {
+                            b.schedules.remove(id);
+                            tracing::info!(schedule = %id, "one-time schedule ran and was delivered; removed");
+                        }
+                        self.save(&mut b);
+                        for id in gone {
+                            emit(SzEvent::ScheduleRemoved { id });
+                        }
+                    }
                 }
                 Ok(SzResponse::Ok)
             }
@@ -815,15 +875,23 @@ impl Scheduler {
                 // change they come out the same: next_fire knows the zone's rules.)
                 Some(n) if n <= now || !shifted => n,
                 _ => {
-                    e.s.next_run_ms = self.clock.next_fire(&e.expr, now);
-                    changed.push(e.s.clone());
+                    let next = next_time(&self.clock, e, now);
+                    if next != e.s.next_run_ms {
+                        e.s.next_run_ms = next;
+                        changed.push(e.s.clone());
+                    }
                     continue;
                 }
             };
             if next > now {
                 continue;
             }
-            e.s.next_run_ms = self.clock.next_fire(&e.expr, now);
+            let once = e.s.once_at_ms.is_some();
+            if once {
+                // Ran: never again, even if sub-zero stops before the run is recorded.
+                e.s.last_run_ms = Some(now);
+            }
+            e.s.next_run_ms = next_time(&self.clock, e, now);
             changed.push(e.s.clone());
             if running.contains(&e.s.id) {
                 tracing::info!(schedule = %e.s.id, "previous run still going; skipping this time");
@@ -838,6 +906,7 @@ impl Scheduler {
                 fired_ms: now,
                 // Late by a minute or more: times were missed (down, asleep). One run stands for all.
                 catch_up: now.saturating_sub(next) >= 60_000,
+                once,
             });
         }
         if !changed.is_empty() {
@@ -871,6 +940,7 @@ impl Scheduler {
             stdout_truncated: out.stdout.1,
             stderr_truncated: out.stderr.1,
             catch_up: job.catch_up,
+            once: job.once,
         };
         b.outbox.push_back(run.clone());
         while b.outbox.len() > OUTBOX_LIMIT {
@@ -1142,6 +1212,12 @@ fn execute(shared: &Arc<Shared>, job: &Job) -> RunOutput {
 mod tests {
     use super::*;
 
+    /// 2026-12-17 10:00 in a UTC+0 test zone.
+    fn z() -> jiff::Zoned {
+        let t = CivilTime::new(2026, 12, 17, 10, 0).to_unix(0) as u64 * 1000;
+        ScheduleClock::Manual(ManualClock::new(t, 0)).zoned(t)
+    }
+
     #[test]
     fn store_parses_hand_written_entries() {
         let text = r#"
@@ -1157,7 +1233,7 @@ label = "morning"
 enabled = false
 target = { type = "channel", channel = "01JF0000000000000000000000" }
 "#;
-        let Parsed { next_id: next, schedules: m, assigned } = parse_store(text, 1).unwrap();
+        let Parsed { next_id: next, schedules: m, assigned, .. } = parse_store(text, 1, &z()).unwrap();
         assert_eq!(next, 9);
         assert_eq!(assigned, [ScheduleId(8)]);
         assert_eq!(m.len(), 2);
@@ -1171,17 +1247,33 @@ target = { type = "channel", channel = "01JF0000000000000000000000" }
     }
 
     #[test]
+    fn store_reads_english_and_one_time_entries() {
+        let text = "[[schedule]]\nid = 1\ncron = \"every weekday at 9:30\"\ncommand = \"x\"\n\
+                    [[schedule]]\nid = 2\ncron = \"10 10 17 12 *\"\nonce_at_ms = 5\nwhen_text = \"in 10 minutes\"\ncommand = \"y\"\n";
+        let p = parse_store(text, 1, &z()).unwrap();
+        assert!(p.rewritten, "English is written back as cron");
+        let a = &p.schedules[&ScheduleId(1)].s;
+        assert_eq!((a.cron.as_str(), a.when_text.as_deref(), a.once_at_ms), ("30 9 * * 1-5", Some("every weekday at 9:30"), None));
+        let b = &p.schedules[&ScheduleId(2)].s;
+        assert_eq!((b.cron.as_str(), b.when_text.as_deref(), b.once_at_ms), ("10 10 17 12 *", Some("in 10 minutes"), Some(5)));
+        assert!(!parse_store("[[schedule]]\ncron = \"0 9 * * *\"\ncommand = \"x\"\n", 1, &z()).unwrap().rewritten);
+        // The error names the schedule, not its cron.
+        let e = parse_store("[[schedule]]\nid = 4\ncron = \"whenever\"\ncommand = \"x\"\nlabel = \"nightly\"\n", 1, &z()).unwrap_err();
+        assert!(e.contains("schedule 4 (nightly)") && e.contains("I couldn't read 'whenever'"), "{e}");
+    }
+
+    #[test]
     fn store_rejects_bad_entries_with_sentences() {
-        let e = parse_store("[[schedule]]\ncron = \"* * *\"\ncommand = \"x\"\n", 1).unwrap_err();
+        let e = parse_store("[[schedule]]\ncron = \"* * *\"\ncommand = \"x\"\n", 1, &z()).unwrap_err();
         assert!(e.contains("needs 5 fields"), "{e}");
-        let e = parse_store("[[schedule]]\nid = 1\ncron = \"* * * * *\"\ncommand = \"x\"\n[[schedule]]\nid = 1\ncron = \"* * * * *\"\ncommand = \"y\"\n", 1).unwrap_err();
+        let e = parse_store("[[schedule]]\nid = 1\ncron = \"* * * * *\"\ncommand = \"x\"\n[[schedule]]\nid = 1\ncron = \"* * * * *\"\ncommand = \"y\"\n", 1, &z()).unwrap_err();
         assert!(e.contains("two schedules have id 1"), "{e}");
-        assert!(parse_store("not toml [", 1).unwrap_err().contains("not valid"));
+        assert!(parse_store("not toml [", 1, &z()).unwrap_err().contains("not valid"));
     }
 
     #[test]
     fn store_roundtrips_through_render() {
-        let mut m = parse_store("[[schedule]]\nid = 3\ncron = \"0 * * * *\"\ncommand = \"uptime\"\nlabel = \"up\"\n", 1).unwrap().schedules;
+        let mut m = parse_store("[[schedule]]\nid = 3\ncron = \"0 * * * *\"\ncommand = \"uptime\"\nlabel = \"up\"\n", 1, &z()).unwrap().schedules;
         let e = m.get_mut(&ScheduleId(3)).unwrap();
         e.s.last_run_ms = Some(5);
         e.s.last_status = Some(RunStatus { exit_code: Some(2), signal: None, duration_ms: 9, ok: false, error: None });
@@ -1189,7 +1281,7 @@ target = { type = "channel", channel = "01JF0000000000000000000000" }
         let text = render_store(None, &[], 4, &m).unwrap();
         assert!(text.starts_with("# Malachite schedules"));
         assert!(text.contains("last_status = {"), "nested tables are inline: {text}");
-        let again = parse_store(&text, 1).unwrap();
+        let again = parse_store(&text, 1, &z()).unwrap();
         assert_eq!(again.next_id, 4);
         assert_eq!(again.schedules[&ScheduleId(3)].s, m[&ScheduleId(3)].s);
         // Rendering over its own output changes nothing.
@@ -1220,7 +1312,7 @@ cron = "*/5 * * * *"
 command = "echo by hand"
 target = { type = "none" }
 "#;
-        let mut m = parse_store(prev, 1).unwrap();
+        let mut m = parse_store(prev, 1, &z()).unwrap();
         assert_eq!(m.assigned, [ScheduleId(5)]);
         m.schedules.remove(&ScheduleId(4));
         let e = m.schedules.get_mut(&ScheduleId(3)).unwrap();
@@ -1228,7 +1320,7 @@ target = { type = "none" }
         e.s.last_run_ms = Some(60_000);
         e.s.last_status = Some(RunStatus { exit_code: Some(0), signal: None, duration_ms: 9, ok: true, error: None });
         let (_, extra) = {
-            let p = parse_store("[[schedule]]\nid = 7\ncron = \"0 0 * * *\"\ncommand = \"new\"\n", 1).unwrap();
+            let p = parse_store("[[schedule]]\nid = 7\ncron = \"0 0 * * *\"\ncommand = \"new\"\n", 1, &z()).unwrap();
             p.schedules.into_iter().next().unwrap()
         };
         m.schedules.insert(ScheduleId(7), extra);
@@ -1239,7 +1331,7 @@ target = { type = "none" }
         assert!(!text.contains("gone"), "{text}");
         assert!(text.contains("next_id = 8"), "{text}");
         assert!(text.contains("next_run_ms = 120000") && text.contains("last_run_ms = 60000"), "{text}");
-        let again = parse_store(&text, 1).unwrap();
+        let again = parse_store(&text, 1, &z()).unwrap();
         assert!(again.assigned.is_empty(), "the hand-written entry got its id: {text}");
         let ids: Vec<u64> = again.schedules.keys().map(|i| i.0).collect();
         assert_eq!(ids, [3, 5, 7]);

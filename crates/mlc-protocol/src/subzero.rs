@@ -694,6 +694,7 @@ mod tests {
             stdout_truncated: false,
             stderr_truncated: false,
             catch_up: true,
+            once: false,
         };
         let e = SzServerFrame::Event { event: SzEvent::ScheduleFired(run) };
         let j = serde_json::to_string(&e).unwrap();

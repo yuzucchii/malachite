@@ -344,7 +344,7 @@ async fn hand_edits_are_picked_up_and_a_broken_file_is_never_overwritten() {
     let file = home.join("subzero/schedules.toml");
 
     // Broken edit: changes are refused and the file is left as it is.
-    std::fs::write(&file, "[[schedule]]\ncron = \"every day\"\ncommand = \"x\"\n").unwrap();
+    std::fs::write(&file, "[[schedule]]\ncron = \"now and then\"\ncommand = \"x\"\n").unwrap();
     let end = Instant::now() + WAIT;
     let m = loop {
         match s.client.schedule_list().await {
@@ -355,11 +355,11 @@ async fn hand_edits_are_picked_up_and_a_broken_file_is_never_overwritten() {
             }
         }
     };
-    assert!(m.contains("needs fixing") && m.contains("schedules.toml") && m.contains("5 fields"), "{m}");
+    assert!(m.contains("needs fixing") && m.contains("schedules.toml") && m.contains("I couldn't read 'now and then'"), "{m}");
     let (c, m) = code(s.add("* * * * *", "echo", ScheduleTarget::None, "x").await.unwrap_err());
     assert_eq!(c, ErrorCode::Unavailable);
     assert!(m.contains("fixed"), "{m}");
-    assert!(std::fs::read_to_string(&file).unwrap().contains("every day"));
+    assert!(std::fs::read_to_string(&file).unwrap().contains("now and then"));
 
     // A fixed file (hand-written, no id) is taken as is and fires.
     std::fs::write(&file, "[[schedule]]\ncron = \"* * * * *\"\ncommand = \"echo by hand\"\n").unwrap();
@@ -609,4 +609,127 @@ fn schedule_path_does_no_file_prescan() {
     for dep in ["mlc-index", "mlc-memory", "walkdir", "ignore"] {
         assert!(!manifest.contains(&format!("\n{dep}")), "sub-zero depends on {dep}");
     }
+}
+
+// ───────────────────── English and one-time schedules (autonomy.md §1.6) ─────────────────────
+
+/// A store written before English times existed loads as it is: nothing is rewritten, comments stay, and a later
+/// write keeps them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_store_loads_unchanged_and_keeps_its_comments() {
+    let (_tmp, home) = home();
+    let file = home.join("subzero/schedules.toml");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let old = format!(
+        "# my schedules\nnext_id = 2\n\n# the nightly build\n[[schedule]]\nid = 1\ncron = \"0 2 * * *\"   # at two\ncommand = \"make nightly\"\nlabel = \"nightly\"\nenabled = true\ncreated_ms = {}\nnext_run_ms = {}\n",
+        t0() - 86_400_000,
+        at(2, 0) + 86_400_000,
+    );
+    std::fs::write(&file, &old).unwrap();
+    let clock = ManualClock::new(t0(), 0);
+    let s = Sz::start(&home, clock.clone(), |_| {}).await;
+    let l = s.list().await;
+    assert_eq!(l.len(), 1);
+    assert_eq!((l[0].cron.as_str(), l[0].when_text.as_deref(), l[0].once_at_ms), ("0 2 * * *", None, None));
+    assert_eq!(l[0].describe(t0()), "every day at 2:00 am");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), old, "nothing rewrites an old entry");
+    // A write for another schedule keeps the old one as it was written.
+    s.add("every hour", "uptime", ScheduleTarget::None, "up").await.unwrap();
+    let on_disk = std::fs::read_to_string(&file).unwrap();
+    for kept in ["# my schedules", "# the nightly build", "cron = \"0 2 * * *\"   # at two", "command = \"make nightly\""] {
+        assert!(on_disk.contains(kept), "lost {kept:?}:\n{on_disk}");
+    }
+    drop(s);
+}
+
+/// English goes in (through `ScheduleAdd` or written in the file), the five fields are stored, what was typed is
+/// kept beside them, and all of it survives a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn english_round_trips_through_the_file() {
+    let (_tmp, home) = home();
+    let clock = ManualClock::new(t0(), 0);
+    let s = Sz::start(&home, clock.clone(), |_| {}).await;
+    let a = s.add("every weekday at 9:30", "echo standup", ScheduleTarget::None, "standup").await.unwrap();
+    assert_eq!((a.cron.as_str(), a.when_text.as_deref(), a.once_at_ms), ("30 9 * * 1-5", Some("every weekday at 9:30"), None));
+    // 2026-12-17 is a Thursday: next is Friday 9:30.
+    assert_eq!(a.next_run_ms, Some(at(9, 30) + 86_400_000));
+    let (_, m) = code(s.add("every 90 minutes", "x", ScheduleTarget::None, "x").await.unwrap_err());
+    assert!(m.contains("invalid schedule") && m.contains("every 1–30 min that divides an hour"), "{m}");
+    let (_, m) = code(s.add("whenever", "x", ScheduleTarget::None, "x").await.unwrap_err());
+    assert!(m.contains("I couldn't read 'whenever'"), "{m}");
+
+    let file = home.join("subzero/schedules.toml");
+    let on_disk = std::fs::read_to_string(&file).unwrap();
+    assert!(has_line(&on_disk, "cron = \"30 9 * * 1-5\"") && has_line(&on_disk, "when_text = \"every weekday at 9:30\""), "{on_disk}");
+
+    // Written in English by hand: read, turned into the five fields in place, the comment kept.
+    std::fs::write(&file, on_disk + "\n[[schedule]]\ncron = \"every day at 6pm\"   # evening\ncommand = \"echo evening\"\n").unwrap();
+    let l = list_until(&s, "the English entry loaded", |l| l.iter().any(|x| x.command == "echo evening")).await;
+    let ev = l.iter().find(|x| x.command == "echo evening").unwrap();
+    assert_eq!((ev.cron.as_str(), ev.when_text.as_deref(), ev.next_run_ms), ("0 18 * * *", Some("every day at 6pm"), Some(at(18, 0))));
+    let on_disk = std::fs::read_to_string(&file).unwrap();
+    assert!(on_disk.contains("cron = \"0 18 * * *\"   # evening"), "{on_disk}");
+    assert!(has_line(&on_disk, "when_text = \"every day at 6pm\""), "{on_disk}");
+
+    let mut s = s;
+    s.shutdown().await;
+    let mut s = Sz::start(&home, clock.clone(), |_| {}).await;
+    let again = s.list().await;
+    assert_eq!(again, l, "the same after a restart");
+    s.shutdown().await;
+}
+
+/// A one-time schedule runs once at its instant, says so in its post, and is removed once mlcd has the run. One
+/// missed while the Mac slept runs at wake-up, marked catch-up. A time already passed is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_one_shot_fires_once_and_is_removed() {
+    let (_tmp, home) = home();
+    let clock = ManualClock::new(t0(), 0);
+    let mut s = Sz::start(&home, clock.clone(), |_| {}).await;
+    let one = s.add("in 10 minutes", "echo once", ScheduleTarget::None, "once").await.unwrap();
+    assert_eq!(one.once_at_ms, Some(t0() + 600_000));
+    assert_eq!(one.cron, "10 10 17 12 *", "the yearly cron, for an older sub-zero");
+    assert_eq!(one.next_run_ms, one.once_at_ms);
+    let late = s.add("in 20 minutes", "echo late", ScheduleTarget::None, "late").await.unwrap();
+    let passed = NewSchedule {
+        cron: "0 9 17 12 *".into(),
+        command: "echo past".into(),
+        target: ScheduleTarget::None,
+        label: "past".into(),
+        once_at_ms: Some(at(9, 0)),
+        when_text: None,
+    };
+    let (c, m) = code(s.client.schedule_add(passed).await.unwrap_err());
+    assert_eq!(c, ErrorCode::BadRequest);
+    assert!(m.contains("That time has passed"), "{m}");
+
+    clock.set(at(10, 10));
+    s.quiet_for(Duration::from_millis(300)).await;
+    clock.set(at(10, 10) + 40_000);
+    let run = s.fired().await;
+    assert_eq!(run.schedule, one.id);
+    assert!(run.once && !run.catch_up, "{run:?}");
+    assert!(run.render().ends_with(ONCE_REMOVED_NOTE), "{}", run.render());
+    // Ran: still listed (the run waits for mlcd), never runs again.
+    let l = list_until(&s, "the run recorded", |l| l.iter().any(|x| x.id == one.id && x.last_status.is_some())).await;
+    assert_eq!(l.iter().find(|x| x.id == one.id).unwrap().next_run_ms, None);
+    clock.set(at(10, 15));
+    s.quiet_for(Duration::from_millis(300)).await;
+
+    // Delivered: removed, from the list and from the file.
+    s.client.schedule_delivered(run.seq).await.unwrap();
+    let l = s.list().await;
+    assert_eq!(l.iter().map(|x| x.id).collect::<Vec<_>>(), [late.id]);
+    assert!(!std::fs::read_to_string(home.join("subzero/schedules.toml")).unwrap().contains("echo once"));
+
+    // Asleep past its time: runs once at wake-up, as a catch-up.
+    clock.set(at(11, 0));
+    let run = s.fired().await;
+    assert_eq!(run.schedule, late.id);
+    assert!(run.once && run.catch_up, "{run:?}");
+    clock.set(at(11, 5));
+    s.quiet_for(Duration::from_millis(300)).await;
+    s.client.schedule_delivered(run.seq).await.unwrap();
+    assert!(s.list().await.is_empty());
+    s.shutdown().await;
 }

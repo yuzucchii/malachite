@@ -227,6 +227,9 @@ pub struct ScheduleRun {
     /// The run that made up for runs missed while sub-zero was down.
     #[serde(default)]
     pub catch_up: bool,
+    /// The run of a one-time schedule, which sub-zero removes once the run is delivered ([`ONCE_REMOVED_NOTE`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub once: bool,
 }
 
 /// Keep the last `limit` bytes of a stream (on a character boundary), lossily
@@ -295,6 +298,9 @@ impl ScheduleRun {
         if self.stdout.is_empty() && self.stderr.is_empty() {
             out.push_str("\n(no output)");
         }
+        if self.once {
+            out.push_str(&format!("\n\n{ONCE_REMOVED_NOTE}"));
+        }
         out
     }
 }
@@ -317,6 +323,7 @@ mod tests {
             stdout_truncated: false,
             stderr_truncated: false,
             catch_up: false,
+            once: false,
         }
     }
 
@@ -398,6 +405,12 @@ mod tests {
         c.catch_up = true;
         c.stdout.clear();
         assert!(c.render().contains("catch-up run") && c.render().ends_with("(no output)"));
+        c.once = true;
+        assert!(c.render().ends_with(&format!("(no output)\n\n{ONCE_REMOVED_NOTE}")), "{}", c.render());
+        // Old JSON (no `once`) still loads, and a repeating run doesn't write it.
+        let j = serde_json::to_string(&run(true, Some(0))).unwrap();
+        assert!(!j.contains("once"), "{j}");
+        assert!(!serde_json::from_str::<ScheduleRun>(&j).unwrap().once);
     }
 
     #[test]

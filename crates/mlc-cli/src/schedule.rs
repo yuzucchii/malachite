@@ -1,6 +1,9 @@
 //! `mlc schedule …`: commands that run on a timetable (docs/specs/agentic-ui.md
 //! Part 4). sub-zero keeps the list and runs them; mlcd posts what each run
 //! printed to its target. Everything goes through mlcd, which checks targets.
+//!
+//! Times are typed and shown in English (docs/specs/autonomy.md §1.6): "every weekday at 9:30", "in 2 hours",
+//! "tomorrow at 3pm". Cron is still accepted, but only `mlc schedule ls --cron` shows it back.
 
 use crate::commands::Ctx;
 use crate::format::ago;
@@ -11,23 +14,25 @@ use anyhow::{Result, anyhow};
 use clap::Subcommand;
 use mlc_client::Client;
 use mlc_protocol::schedule::*;
+use mlc_protocol::when;
 use mlc_protocol::*;
 
 #[derive(Subcommand, Debug)]
 pub enum ScheduleCmd {
     /// Run a shell command on a timetable; what it prints is posted to a channel or agent.
     #[command(after_help = "\
-Times use the usual five fields, in local time: minute hour day-of-month month day-of-week.
-  \"*/15 * * * *\"   every 15 minutes
-  \"0 9 * * 1-5\"    09:00 on weekdays
-  \"30 2 1 * *\"     02:30 on the 1st of each month
+Say when in plain English, in your Mac's time zone, then the command in quotes:
+  mlc schedule add every 15 minutes \"uptime\"
+  mlc schedule add every weekday at 9:30 \"cargo test\"
+  mlc schedule add every month on the 1st at 2am \"backup.sh\"
+  mlc schedule add in 2 hours \"echo done\"            (runs once, then is removed)
+  mlc schedule add tomorrow at 3pm \"make release\"    (runs once, then is removed)
 The command runs with bash in your home folder, at most 30 minutes per run.
 If the computer was off or asleep at a time it should have run, it runs once when it is back.")]
     Add {
-        /// When to run, e.g. "0 9 * * 1-5" (quote it).
-        cron: String,
-        /// The shell command (quote it).
-        command: String,
+        /// When to run, in English ("every weekday at 9:30", "in 2 hours"), then the shell command (quote it).
+        #[arg(required = true, num_args = 2.., value_name = "WHEN… COMMAND")]
+        words: Vec<String>,
         /// Where its output goes: project/#channel, a channel id, @agent or an
         /// agent id. Without it: the #schedules channel of the system project.
         #[arg(long)]
@@ -38,7 +43,11 @@ If the computer was off or asleep at a time it should have run, it runs once whe
     },
     /// List schedules: when each runs next and how its last run went.
     #[command(alias = "ls")]
-    List,
+    List {
+        /// Also show each timetable as cron.
+        #[arg(long)]
+        cron: bool,
+    },
     /// Delete a schedule.
     #[command(alias = "rm")]
     Remove { id: String },
@@ -63,27 +72,29 @@ async fn target(c: &Client, to: Option<&str>) -> Result<ScheduleTarget> {
 
 pub async fn run(ctx: &Ctx, c: &Client, cmd: ScheduleCmd) -> Result<i32> {
     let one = match cmd {
-        ScheduleCmd::Add { cron, command, to, label } => {
-            let target = target(c, to.as_deref()).await?;
-            let label = label.filter(|l| !l.trim().is_empty()).unwrap_or_else(|| command.trim().to_string());
-            let new = NewSchedule { cron, command, target, label, once_at_ms: None, when_text: None };
-            // Check here too, so a typo is explained before anything is sent.
+        ScheduleCmd::Add { mut words, to, label } => {
+            let command = words.pop().unwrap_or_default();
+            let when = words.join(" ");
+            // Read the time here, so a typo is explained before anything is sent.
+            let mut new = NewSchedule::from_when(&when, command, ScheduleTarget::None, "", now_ms()).map_err(|e| anyhow!("invalid schedule: {e}"))?;
+            new.label = label.filter(|l| !l.trim().is_empty()).unwrap_or_else(|| new.command.trim().to_string());
             new.validate().map_err(|e| anyhow!("invalid schedule: {e}"))?;
+            new.target = target(c, to.as_deref()).await?;
             c.schedule_add(new).await?
         }
-        ScheduleCmd::List => {
+        ScheduleCmd::List { cron } => {
             let list = c.schedule_list().await?;
             if ctx.json {
                 out_json(&list);
                 return Ok(0);
             }
             if list.is_empty() {
-                out("No schedules. Add one with `mlc schedule add \"<when>\" \"<command>\"`.\n");
+                out("No schedules. Add one with `mlc schedule add every weekday at 9:30 \"<command>\"`.\n");
                 return Ok(0);
             }
             let mut s = String::new();
             for sch in &list {
-                s.push_str(&render(c, sch).await);
+                s.push_str(&render(c, sch, cron).await);
             }
             out(&s);
             return Ok(0);
@@ -104,7 +115,7 @@ pub async fn run(ctx: &Ctx, c: &Client, cmd: ScheduleCmd) -> Result<i32> {
     if ctx.json {
         out_json(&one);
     } else {
-        out(&render(c, &one).await);
+        out(&render(c, &one, false).await);
     }
     Ok(0)
 }
@@ -128,49 +139,86 @@ async fn target_label<D: Directory>(d: &D, t: &ScheduleTarget) -> String {
     }
 }
 
-/// Local date and time: `12-18 09:00`.
-fn when(ms: Millis) -> String {
-    let secs = (ms / 1000) as libc::time_t;
-    // SAFETY: localtime_r only writes into `tm`, which we own.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    if unsafe { libc::localtime_r(&secs, &mut tm).is_null() } {
-        return "?".into();
-    }
-    format!("{:02}-{:02} {:02}:{:02}", tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
-}
-
 fn took(ms: u64) -> String {
     if ms < 1000 { format!("{ms} ms") } else if ms < 60_000 { format!("{:.1} s", ms as f64 / 1000.0) } else { format!("{}m {}s", ms / 60_000, ms / 1000 % 60) }
 }
 
-fn last(s: &Schedule) -> String {
+fn last(s: &Schedule, now: Millis) -> String {
     let (Some(at), Some(st)) = (s.last_run_ms, &s.last_status) else { return dim("never ran") };
     let how = match (st.exit_code, st.signal) {
         (Some(code), _) => format!("exit {code}"),
         (None, Some(sig)) => format!("stopped by signal {sig}"),
         (None, None) => "did not run".into(),
     };
-    let mut line = format!("{how}, {}, {}", took(st.duration_ms), ago(at, now_ms()));
+    let mut line = format!("{how}, {}, {}", took(st.duration_ms), ago(at, now));
     if let Some(e) = &st.error {
         line.push_str(&format!(" ({e})"));
     }
     if st.ok { green(&line) } else { red(&line) }
 }
 
-/// `3  0 9 * * 1-5  nightly  → demo/#ops` + the command + next/last lines.
-async fn render(c: &Client, s: &Schedule) -> String {
+/// `3  every weekday at 9:00 am  nightly  → demo/#ops` + the command + next/last lines. The timetable is always in
+/// English; `show_cron` adds the cron after it (`mlc schedule ls --cron`).
+fn render_with(s: &Schedule, target: &str, show_cron: bool, now: Millis) -> String {
     let state = if s.enabled { String::new() } else { format!("  {}", yellow("paused")) };
     let next = match s.next_run_ms {
-        Some(n) if s.enabled => format!("next {}", when(n)),
+        Some(n) if s.enabled => format!("next: {}", when::at_local(n, now)),
+        _ if s.enabled && s.once_at_ms.is_some() && s.last_run_ms.is_some() => "ran once; removed once its output is posted".into(),
         _ => "not running".into(),
     };
+    let mut timetable = cyan(&s.describe(now));
+    if show_cron {
+        timetable.push_str(&dim(&format!("  [{}]", s.cron)));
+    }
     format!(
-        "{}  {}  {}  → {}{state}\n    {}\n    {next} · last: {}\n",
+        "{}  {timetable}  {}  → {target}{state}\n    {}\n    {next} · last: {}\n",
         bold(&s.id.to_string()),
-        cyan(&s.cron),
         s.label,
-        target_label(c, &s.target).await,
         dim(&format!("$ {}", s.command)),
-        last(s),
+        last(s, now),
     )
+}
+
+async fn render(c: &Client, s: &Schedule, show_cron: bool) -> String { render_with(s, &target_label(c, &s.target).await, show_cron, now_ms()) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sched(cron: &str, once_at_ms: Option<Millis>) -> Schedule {
+        Schedule {
+            id: ScheduleId(3),
+            cron: cron.into(),
+            command: "cargo test".into(),
+            target: ScheduleTarget::None,
+            label: "tests".into(),
+            enabled: true,
+            created_ms: 1,
+            last_run_ms: None,
+            last_status: None,
+            next_run_ms: Some(now_ms() + 3_600_000),
+            when_text: None,
+            once_at_ms,
+        }
+    }
+
+    /// `mlc schedule ls` shows no cron, whatever the timetable; `--cron` adds it.
+    #[test]
+    fn listing_shows_english_not_cron() {
+        let now = now_ms();
+        for cron in ["*/5 * * * *", "0 9 * * 1-5", "30 2 1 * *", "0 */2 * * *", "0 9-17/2 * * *", "0 9 */2 1-11/2 *", "* * * * *"] {
+            let line = render_with(&sched(cron, None), "#schedules", false, now);
+            assert!(!line.contains(cron) && !line.contains('*'), "{cron}: {line}");
+            assert!(line.contains("next: ") && line.contains("(in "), "{line}");
+            assert!(render_with(&sched(cron, None), "#schedules", true, now).contains(&format!("[{cron}]")));
+        }
+        let line = render_with(&sched("0 9 * * 1-5", None), "#schedules", false, now);
+        assert!(line.starts_with("3  every weekday at 9:00 am  tests  → #schedules\n    $ cargo test\n    next: "), "{line}");
+        let once = sched("10 10 17 12 *", Some(now + 3_600_000));
+        let line = render_with(&once, "#schedules", false, now);
+        assert!(line.starts_with("3  once, "), "{line}");
+        let mut ran = once.clone();
+        (ran.next_run_ms, ran.last_run_ms) = (None, Some(now));
+        assert!(render_with(&ran, "#schedules", false, now).contains("ran once; removed once its output is posted"));
+    }
 }

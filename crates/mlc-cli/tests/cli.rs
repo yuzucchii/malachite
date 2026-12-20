@@ -2175,7 +2175,7 @@ async fn schedule_commands() {
     // A channel target by address, an agent by @name, none.
     let o = mlc(dir.path(), &sock, &["schedule", "add", "0 9 * * 1-5", "cargo test", "--to", "demo/#general", "--label", "tests"]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(o.stdout.starts_with("1  0 9 * * 1-5  tests  → demo/#general\n    $ cargo test\n    next "), "{}", o.stdout);
+    assert!(o.stdout.starts_with("1  every weekday at 9:00 am  tests  → demo/#general\n    $ cargo test\n    next: "), "{}", o.stdout);
     assert!(o.stdout.contains("last: exit 2, 1.5 s, 2m ago"), "{}", o.stdout);
     let o = mlc(dir.path(), &sock, &["--json", "schedule", "add", "*/5 * * * *", "uptime", "--to", "@coder"]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
@@ -2196,15 +2196,19 @@ async fn schedule_commands() {
 
     let o = mlc(dir.path(), &sock, &["schedule", "ls"]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(o.stdout.contains("2  */5 * * * *  uptime  → @coder\n"), "{}", o.stdout);
-    assert!(o.stdout.contains("3  0 * * * *  date  → #schedules\n"), "{}", o.stdout);
+    assert!(o.stdout.contains("2  every 5 minutes  uptime  → @coder\n"), "{}", o.stdout);
+    assert!(o.stdout.contains("3  every hour  date  → #schedules\n"), "{}", o.stdout);
+    // English only: no cron reaches a person, unless asked for with --cron.
+    assert!(!o.stdout.contains('*'), "{}", o.stdout);
+    let o = mlc(dir.path(), &sock, &["schedule", "ls", "--cron"]).await;
+    assert!(o.stdout.contains("every 5 minutes  [*/5 * * * *]  uptime"), "{}", o.stdout);
 
     let o = mlc(dir.path(), &sock, &["schedule", "pause", "#2"]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert!(o.stdout.contains("→ @coder  paused\n") && o.stdout.contains("not running"), "{}", o.stdout);
     let o = mlc(dir.path(), &sock, &["schedule", "resume", "2"]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(!o.stdout.contains("paused") && o.stdout.contains("next "), "{}", o.stdout);
+    assert!(!o.stdout.contains("paused") && o.stdout.contains("next: "), "{}", o.stdout);
     let o = mlc(dir.path(), &sock, &["schedule", "rm", "1"]).await;
     assert_eq!((o.code, o.stdout.as_str()), (0, "removed schedule 1\n"), "{}", o.stderr);
     let o = mlc(dir.path(), &sock, &["schedule", "remove", "1"]).await;
@@ -2213,5 +2217,13 @@ async fn schedule_commands() {
     let o = mlc(dir.path(), &sock, &["schedule", "pause", "one"]).await;
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("not a schedule number"), "{}", o.stderr);
-    assert_eq!(w.schedules.lock().unwrap().len(), 2);
+    // English without quotes: the words before the last argument are the time.
+    let o = mlc(dir.path(), &sock, &["--json", "schedule", "add", "every", "weekday", "at", "9:30", "echo standup"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let s: Schedule = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!((s.cron.as_str(), s.command.as_str()), ("30 9 * * 1-5", "echo standup"));
+    let o = mlc(dir.path(), &sock, &["schedule", "add", "whenever", "date"]).await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(o.stderr.contains("I couldn't read 'whenever'"), "{}", o.stderr);
+    assert_eq!(w.schedules.lock().unwrap().len(), 3);
 }
