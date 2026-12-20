@@ -381,14 +381,17 @@ impl AppStore {
 
     // ───────────────────────────── (re)fetching ─────────────────────────────
 
-    /// Refetch categories, channels, threads, agents, permissions, auth and
-    /// models, then reload every room whose history had been requested.
+    /// Refetch categories, channels, threads, agents, permissions, auth,
+    /// models and usage, then reload every room whose history had been requested.
     /// Called automatically on (re)connect and on `Event::Lagged`.
     pub fn refetch_all(&mut self, cx: &mut Context<Self>) {
         self.refresh_subzero(cx).detach();
         if self.state.can_update() {
             self.update_status(cx).detach();
         }
+        // Quiet: only an mlcd with usage.v1 is asked (for an older one what the store kept is cleared). After a lag
+        // the `UsageChanged` events that were dropped are read again this way.
+        self.refresh_usage_status(cx).detach();
         // Quiet: an mlcd without keys answers "unsupported" and `can_manage_keys` turns false.
         let providers = self.refresh_providers(self.state.providers.include_non_chat, cx);
         // Quiet too. An mlcd without `capabilities.v1` is not asked: its services are estimated from the keys, so

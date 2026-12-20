@@ -27,6 +27,7 @@ use mlc_protocol::usage::{
     AgentSpend, CapScope, CostSource, HoldReason, LimitStatus, MAX_AUTO_REHOLDS, SUBSCRIPTION, UsageHold, UsageMeter, UsageReport,
     UsageStatus, UsageWindow, format_usd,
 };
+use mlc_protocol::keys::DEFAULT_KEY;
 use mlc_protocol::{AgentId, AgentInfo, Millis, ProviderId, Request, Response};
 use std::collections::HashMap;
 
@@ -156,12 +157,33 @@ impl StoreState {
     }
 
     /// The limit a provider's agents wait for (the latest reset of its `LimitReached` holds), for the status bar.
-    fn limit_hold(&self, provider: &ProviderId) -> Option<&UsageHold> {
+    /// `account`: only holds on that login or key (another key's limit does not stop an agent).
+    fn limit_hold(&self, provider: &ProviderId, account: Option<&str>) -> Option<&UsageHold> {
         self.agents
             .values()
             .filter_map(|a| a.meta.hold.as_ref())
             .filter(|h| &h.provider == provider && h.reason == HoldReason::LimitReached)
+            .filter(|h| account.is_none_or(|acc| h.account == acc))
             .max_by_key(|h| (h.until_ms.unwrap_or(0), h.since_ms))
+    }
+
+    /// The provider account an agent's requests count against, as mlcd books it: the subscription, else its pinned key
+    /// slot, else the provider's active one. `None` while the provider's keys are not known.
+    pub fn account_of(&self, agent: AgentId) -> Option<String> {
+        let a = self.agents.get(&agent)?;
+        let provider = &a.spec.provider;
+        if !provider.uses_api_keys() {
+            return Some(SUBSCRIPTION.to_string());
+        }
+        if let Some(key) = a.spec.tuning.key.as_deref().filter(|k| !k.is_empty()) {
+            return Some(key.to_string());
+        }
+        if matches!(provider, ProviderId::Custom(c) if c == "mock") {
+            // The built-in mock has no key store.
+            return Some(DEFAULT_KEY.to_string());
+        }
+        let keys = &self.provider(provider)?.keys;
+        Some(keys.active_slot().map_or_else(|| DEFAULT_KEY.to_string(), |s| s.id.clone()))
     }
 
     /// What an agent has spent (`AgentInfo.meta.spend`).
@@ -232,7 +254,17 @@ impl StoreState {
         }
         let name = payer_name(provider);
         let agent = agent.filter(|id| self.agents.get(id).is_some_and(|a| &a.spec.provider == provider));
-        if let Some(h) = agent.and_then(|id| self.hold_of(id)).or_else(|| self.limit_hold(provider)) {
+        // The agent's own hold, else a limit its account waits for (holds are per login or key: another key's limit
+        // is not this agent's). Without an agent, any of the provider's.
+        let account = agent.and_then(|id| self.account_of(id));
+        let own = agent.and_then(|id| self.hold_of(id));
+        let shared = match (agent, account.as_deref()) {
+            (None, _) => self.limit_hold(provider, None),
+            (Some(_), Some(account)) => self.limit_hold(provider, Some(account)),
+            // The agent's account is not known yet (the keys are loading): its report decides.
+            (Some(id), None) => self.report_for_agent(id).and_then(|r| self.limit_hold(provider, Some(&r.account))),
+        };
+        if let Some(h) = own.or(shared) {
             return Some(format!("{name}: {}", self.held_phrase(h, agent, now)));
         }
         let report = match agent {

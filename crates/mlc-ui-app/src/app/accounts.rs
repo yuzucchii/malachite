@@ -18,8 +18,8 @@
 //! [`Plan::quota`] is built from mlcd's report for the plan's provider (its
 //! shortest window and its fullest longest one, see [`live_windows`]) and the
 //! demo windows are never shown, not even beside it. A provider without such a
-//! report has none. The book also asks mlcd for its usage status on every
-//! connection ([`install`]): the store does not ask by itself.
+//! report has none. The store asks mlcd for its usage status on every
+//! connection and after a lag (`AppStore::refetch_all`): the book only reads it.
 //!
 //! Either way `store.prefs.model_accounts` follows the book (the chat model
 //! picker and the agents inspector read it), and an account's tokens are the
@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use gpui::{App, AppContext as _, Entity, Global, Subscription};
 use mlc_protocol::usage::LimitStatus;
 use mlc_protocol::{AuthState, AuthStatus, Millis, ProviderId, Room, now_ms};
-use mlc_ui_state::{AppStore, ConnectionState, ModelAccount, StoreEvent, StoreState};
+use mlc_ui_state::{AppStore, ModelAccount, StoreState};
 
 /// Demo environments (labels only).
 pub(super) const ENVIRONMENTS: [&str; 2] = ["Local", "Remote"];
@@ -183,8 +183,6 @@ pub(super) struct Accounts {
     next: usize,
     /// Daemon: the auth list the plans were built from.
     auth: Vec<AuthStatus>,
-    /// The usage status was asked of the current connection ([`install`]).
-    asked: bool,
     _watch: Vec<Subscription>,
 }
 
@@ -199,12 +197,12 @@ impl Accounts {
             Plan::demo(3, Xai, "Pro", 0, [(24, 76), (36, 4560)], (0, 0)),
             Plan::demo(4, Custom("mock".into()), "Sandbox", 0, [(0, 300), (0, 10080)], (0, 0)),
         ];
-        Accounts { next: plans.len(), plans, pinned: None, demo: true, auth: Vec::new(), asked: false, _watch: Vec::new() }
+        Accounts { next: plans.len(), plans, pinned: None, demo: true, auth: Vec::new(), _watch: Vec::new() }
     }
 
     /// One account per signed-in or delegated provider (daemon).
     pub fn from_auth(auth: &[AuthStatus]) -> Self {
-        let mut accounts = Accounts { plans: Vec::new(), pinned: None, demo: false, next: 0, auth: Vec::new(), asked: false, _watch: Vec::new() };
+        let mut accounts = Accounts { plans: Vec::new(), pinned: None, demo: false, next: 0, auth: Vec::new(), _watch: Vec::new() };
         accounts.set_auth(auth);
         accounts
     }
@@ -397,9 +395,8 @@ pub(super) fn book(cx: &mut App) -> Entity<Accounts> {
 
 /// Create the book for the global store's source and point the store's
 /// model accounts at it. On the daemon the book follows the auth state; on
-/// any source that keeps usage it follows mlcd's reports, and it asks for the
-/// usage status on every connection (and once the daemon turns out to keep
-/// usage, when that is learnt later).
+/// any source that keeps usage it follows mlcd's reports (the store asks for
+/// them on every connection).
 pub(super) fn install(cx: &mut App) -> Entity<Accounts> {
     if let Some(book) = cx.try_global::<Book>() {
         return book.0.clone();
@@ -427,36 +424,12 @@ pub(super) fn install(cx: &mut App) -> Entity<Accounts> {
             if auth || usage {
                 cx.notify();
             }
-            accounts.ask_usage(&store, cx);
-        }));
-        // Every (re)connection: the daemon may have changed, and its status with it.
-        accounts._watch.push(cx.subscribe(&store, |accounts: &mut Accounts, store, ev: &StoreEvent, cx| {
-            if let StoreEvent::Connection(state) = ev {
-                accounts.asked = false;
-                if matches!(state, ConnectionState::Connected) {
-                    accounts.ask_usage(&store, cx);
-                }
-            }
         }));
         accounts
     });
     cx.set_global(Book(entity.clone()));
     sync(&entity, cx);
-    entity.update(cx, |accounts, cx| accounts.ask_usage(&store, cx));
     entity
-}
-
-impl Accounts {
-    /// Ask mlcd for its usage status once per connection, when it keeps usage (`AppStore::refresh_usage_status`
-    /// sends nothing otherwise). Quiet: the status bar keeps its tokens until an answer comes.
-    fn ask_usage(&mut self, store: &Entity<AppStore>, cx: &mut App) {
-        let s = store.read(cx);
-        if self.asked || !s.connection.is_connected() || !s.can_usage() {
-            return;
-        }
-        self.asked = true;
-        store.update(cx, |s, cx| s.refresh_usage_status(cx).detach());
-    }
 }
 
 /// Point the store's model accounts at the book.

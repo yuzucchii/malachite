@@ -433,6 +433,37 @@ fn without_usage_v1_nothing_but_tokens_is_said() {
     assert!(!s.can_usage());
 }
 
+#[test]
+fn an_agent_waits_only_for_a_limit_of_its_own_account() {
+    let mut s = state(true);
+    let bolt = id_of(&s, "Bolt");
+    // A second xAI agent on the "work" key hits that key's limit; Bolt runs on "personal".
+    let mut pinned = s.agents[&bolt].clone();
+    pinned.spec.tuning.key = Some("personal".into());
+    s.apply(&Event::AgentUpserted(pinned));
+    let mut other = s.agents[&bolt].clone();
+    other.id = AgentId::new();
+    other.spec.name = "Bolt Work".into();
+    other.spec.tuning.key = Some("work".into());
+    s.apply(&Event::AgentUpserted(other.clone()));
+    let mut h = UsageHold::new(ProviderId::Xai, "work", HoldReason::LimitReached, NOW - 20 * MIN);
+    h.until_ms = Some(NOW + 2 * HOUR);
+    set_hold(&mut s, other.id, Some(h));
+    let reached = format!("{}: limit reached · resumes 2:00 pm", xai());
+    assert_eq!(s.meter_text(&ProviderId::Xai, Some(other.id), NOW), Some(reached.clone()), "its own hold");
+    assert_eq!(s.meter_text(&ProviderId::Xai, None, NOW), Some(reached.clone()), "the provider as a whole");
+    assert_ne!(s.meter_text(&ProviderId::Xai, Some(bolt), NOW), Some(reached.clone()), "another key's limit does not stop Bolt");
+    // An agent on the same key waits for it too.
+    let mut same = s.agents[&bolt].clone();
+    same.spec.tuning.key = Some("work".into());
+    s.apply(&Event::AgentUpserted(same));
+    assert_eq!(s.account_of(bolt).as_deref(), Some("work"));
+    assert_eq!(s.meter_text(&ProviderId::Xai, Some(bolt), NOW), Some(reached));
+    // A subscription is one account.
+    let quill = id_of(&s, "Quill");
+    assert_eq!(s.account_of(quill).as_deref(), Some(SUBSCRIPTION));
+}
+
 // ───────────────────────────── the store ─────────────────────────────
 
 fn pump(cx: &mut TestAppContext, store: &Entity<AppStore>, mut done: impl FnMut(&AppStore) -> bool) {
@@ -778,4 +809,23 @@ fn a_finished_turn_moves_its_providers_meter(cx: &mut TestAppContext) {
     send(&src, iris.room, "hello");
     pump(cx, &store, |s| s.meter_text(&mock, Some(iris.id), now_ms()).as_deref() == Some("mock · 4 turns in the last 5 h (estimate)"));
     assert!(store.read_with(cx, |s, _| s.spend_of(iris.id).is_zero()), "the mock provider is free");
+}
+
+#[gpui::test]
+fn a_lagged_event_reads_the_usage_again(cx: &mut TestAppContext) {
+    let src = demo_mock();
+    let daemon = Daemon::new(src.clone(), true);
+    let store = connect(cx, daemon.clone());
+    pump(cx, &store, |s| s.usage.loaded);
+    let before = daemon.asked().iter().filter(|r| matches!(r, Request::UsageStatus { .. })).count();
+    // Events were dropped (a `UsageChanged` among them, perhaps): the store asks again, like for everything else.
+    src.emit(Event::Lagged { skipped: 12 });
+    pump(cx, &store, |_| daemon.asked().iter().filter(|r| matches!(r, Request::UsageStatus { .. })).count() > before);
+    // An older mlcd is still never asked.
+    let old = Daemon::new(demo_mock(), false);
+    let store = connect(cx, old.clone());
+    old.mock.emit(Event::Lagged { skipped: 3 });
+    cx.run_until_parked();
+    assert!(old.asked().is_empty(), "{:?}", old.asked());
+    assert!(store.read_with(cx, |s, _| !s.usage_known()));
 }
