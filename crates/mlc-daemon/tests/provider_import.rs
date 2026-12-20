@@ -58,7 +58,7 @@ async fn a_key_exported_in_a_shell_file_is_listed_as_detected_and_counts_as_a_ke
     assert!(fc.keys.detected.is_empty() && fc.reach == Reach::Unavailable, "{:?}", fc.keys.detected);
 
     // Providers reached through OpenRouter see the detected key too.
-    let quiet = h.providers(false).await.into_iter().find(|p| matches!(p.id, ProviderId::Hosted(_)) && p.entry.as_ref().is_some_and(|e| e.kind == ProviderKind::Chat && e.direct.is_none())).unwrap();
+    let quiet = h.providers(false).await.into_iter().find(|p| matches!(p.id, ProviderId::Hosted(_)) && p.entry.as_ref().is_some_and(|e| e.kind == ProviderKind::Chat && e.direct.is_none() && !e.uses_google_adc())).unwrap();
     assert_eq!(quiet.reach, Reach::Gateway);
 
     // Shell-backed keys are not Malachite's to delete.

@@ -21,6 +21,7 @@
 //!   without subscription OAuth (e.g. `auth.api_key.xai`); `""` removes it.
 //!   Same effect as `Request::SetApiKey { provider, key }`, which is preferred.
 
+mod adk; // gemini.md Part 2: hosted:google-adk, agents run by Google's ADK
 mod agents;
 mod attachments; // C4: docs/specs/agentic-ui.md Part 5
 pub mod authorize;

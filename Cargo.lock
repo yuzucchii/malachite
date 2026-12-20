@@ -4441,6 +4441,7 @@ dependencies = [
  "clap",
  "futures",
  "libc",
+ "mlc-adk",
  "mlc-agent",
  "mlc-auth",
  "mlc-claude-code",

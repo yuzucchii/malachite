@@ -197,6 +197,8 @@ fn build_state(core: &Core, ctx: &Ctx, spec: &Spec) -> ProviderState {
         ProviderId::Custom(_) => Reach::Custom,
         // The Google sign-in (gemini.md §2, G2): a sign-in, never a key.
         id if crate::google::is_google_cloud(id) => Reach::Subscription,
+        // ADK agents run as a local process, like the `claude` CLI (gemini.md §11).
+        id if crate::adk::is_adk(id) => Reach::Cli,
         _ if has_direct && (usable_key || self_hosted) => Reach::Direct,
         _ if spec.kind.has_agent_models() && ctx.openrouter_key => Reach::Gateway,
         _ => Reach::Unavailable,
@@ -218,6 +220,7 @@ fn note_for(core: &Core, spec: &Spec, reach: Reach, keys: &ProviderKeys, has_dir
         (ProviderId::ClaudeCode, _) => "Runs through the official `claude` CLI and your own `claude` login. An Anthropic API key is a separate provider (hosted:anthropic).".into(),
         (ProviderId::Custom(_), _) => "A custom OpenAI-compatible endpoint.".into(),
         (id, _) if crate::google::is_google_cloud(id) => crate::google::note(&core.auth),
+        (id, _) if crate::adk::is_adk(id) => crate::adk::note(core),
         _ if matches!(spec.kind, ProviderKind::Media | ProviderKind::Embedding | ProviderKind::Other) => {
             "Keys can be kept here; agents do not run on this provider's models.".into()
         }
@@ -491,6 +494,9 @@ fn clean_base_url(raw: &str) -> Result<String, String> {
 async fn set_key(core: &Arc<Core>, provider: ProviderId, slot: Option<KeyId>, label: Option<String>, key: String, activate: bool) -> RpcResult<Response> {
     if crate::google::is_google_cloud(&provider) {
         return Err(RpcError::bad_request(mlc_auth::google_adc::SET_KEY_REFUSED));
+    }
+    if crate::adk::is_adk(&provider) {
+        return Err(RpcError::bad_request(crate::adk::SET_KEY_REFUSED));
     }
     let spec = keyed_spec(core, &provider)?;
     let key = clean_key(&key)?.to_string();

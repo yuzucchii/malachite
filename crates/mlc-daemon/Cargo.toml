@@ -19,6 +19,7 @@ mlc-store.workspace = true
 mlc-auth.workspace = true
 mlc-providers.workspace = true
 mlc-claude-code.workspace = true
+mlc-adk.workspace = true
 mlc-policy.workspace = true
 mlc-vcs.workspace = true
 mlc-index.workspace = true

@@ -123,6 +123,9 @@ pub(crate) fn build_backends_with(cfg: &DaemonConfig, auth: &AuthManager, custom
         map.insert(provider, b);
     }
     map.insert(ProviderId::ClaudeCode, Backend::Agent(Arc::new(claude_backend(cfg))));
+    // ADK agents (gemini.md Part 2): always registered; a start says what is missing (sign-in, runtime).
+    let adk = crate::adk::backend(cfg, auth, map.get(&crate::google::provider()));
+    map.insert(crate::adk::provider(), adk);
     map.insert(mock_provider(), Backend::Chat(Arc::new(ScriptedChat::echo())));
     for b in &cfg.extra_backends {
         map.insert(b.provider(), b.clone());
@@ -258,6 +261,10 @@ pub(crate) fn auth_status(core: &Core) -> Vec<AuthStatus> {
     let google = crate::google::provider();
     out.retain(|s| s.provider != google);
     out.push(core.auth.status_of(&google));
+    // The ADK agent row: signed in once the sign-in and the runtime are both there, else what to do (gemini.md §9).
+    let adk = crate::adk::provider();
+    out.retain(|s| s.provider != adk);
+    out.push(AuthStatus { provider: adk, state: crate::adk::auth_state(&core.cfg, &core.auth) });
     let mut extra: Vec<ProviderId> = core
         .backends
         .read()
@@ -487,7 +494,7 @@ mod tests {
         assert!(crate::google::signed_in(&signed_in));
         let map = src(&signed_in);
         assert!(matches!(map.get(&cloud), Some(Backend::Chat(_))), "signed in: Gemini on Vertex AI");
-        assert!(!map.contains_key(&adk), "the ADK agent row is not a chat backend");
+        assert!(matches!(map.get(&adk), Some(Backend::Agent(_))), "the ADK agent row is an agent backend, not a chat one");
         assert!(signed_in.config(&cloud).is_none(), "no key config for a sign-in");
 
         // No file at all (a sandbox without the override): signed out, no backend.
