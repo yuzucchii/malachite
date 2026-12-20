@@ -181,6 +181,7 @@ pub fn palette_items(state: &StoreState) -> Vec<PaletteItem> {
         ("outbox", "Delivery queue", "", icons::REPLY),
         ("diff", "Review changes", "Diff", icons::DIFF),
         ("symbols", "Find symbols", "", icons::SYMBOL),
+        ("gallery", "Review generated images", "Gallery", icons::IMAGE),
         ("processes", "Show processes", "", icons::PROCESS_TREE),
         ("daemons", "Show daemons", "", icons::GEAR),
     ] {
@@ -359,6 +360,7 @@ mod tests {
             "orchestration",
             "diff",
             "symbols",
+            "gallery",
             "processes",
             "daemons",
         ] {
@@ -410,6 +412,8 @@ mod tests {
         assert_eq!(items2[ranked[0].index].label, "task 6");
 
         assert!(rank_items("zzzz", &items, None).is_empty());
+        let ranked = rank_items("review images", &items, None);
+        assert_eq!(items[ranked[0].index].action, PaletteAction::Panel("gallery"));
         let ranked = rank_items("new agent", &items, None);
         assert_eq!(items[ranked[0].index].label, "New agent…");
     }

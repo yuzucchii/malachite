@@ -100,6 +100,8 @@ pub(super) enum Command {
     Inspect(&'static str, CategoryId),
     /// Open the terminal in a project.
     Terminal(CategoryId),
+    /// Show a project's gallery, filtered to one agent's images when given.
+    Images(CategoryId, Option<AgentId>),
     /// Show an agent's skills shelf.
     Skills(mlc_protocol::AgentId),
     Select(Room),
@@ -236,6 +238,7 @@ impl MalachiteRoot {
                 rows.push(Entry::new(ic::TERMINAL, "Open terminal", Terminal(*id)));
                 rows.push(Entry::new(ic::PROCESS_TREE, "Orchestrate agents", Inspect("orchestration", *id)));
                 rows.push(Entry::new(ic::SYMBOL, "Browse symbols", Inspect("symbols", *id)));
+                rows.push(Entry::new(ic::IMAGE, "Show images", Images(*id, None)));
                 rows.push(Entry::new(ic::ROBOT, "Project agents", Inspect("agents", *id)));
                 if let Some(sidebar) =
                     self.dock.read(cx).find_widget_by_kind("sidebar", cx).and_then(|v| v.downcast::<mlc_ui_nav::SidebarWidget>())
@@ -283,6 +286,7 @@ impl MalachiteRoot {
                 if store.skills_available() {
                     rows.push(Entry::new(super::skills::ICON, "Skills…", Skills(*id)));
                 }
+                rows.push(Entry::new(ic::IMAGE, "Show images", Images(a.category, Some(*id))));
                 if a.meta.fired.is_some() {
                     rows.push(Entry::new(ic::UNDO, "Rehire", Rehire(*id)));
                 } else {
@@ -521,6 +525,7 @@ impl MalachiteRoot {
             Terminal(category) => self.open_terminal(Some((category, String::new())), window, cx),
             Skills(agent) => self.open_skills(agent, window, cx),
             Inspect(kind, category) => self.inspect(kind, category, window, cx),
+            Images(category, agent) => self.show_images(category, agent, window, cx),
             Catalog => self.dock.update(cx, |d, cx| d.open_launcher(window, cx)),
             Navigate(forward) => self.navigate(forward, window, cx),
             Show(kind) => self.focus_kind(kind, window, cx),

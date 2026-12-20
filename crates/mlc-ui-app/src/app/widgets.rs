@@ -7,7 +7,7 @@ use mlc_ui_workspace::{Dock, TabId, WidgetTarget};
 use serde_json::{Value, json};
 
 /// Kinds pinned to a project with `{"category": id}`.
-const PROJECT_KINDS: [&str; 6] = ["diff", "symbols", "agents", "files", "orchestration", "terminal"];
+const PROJECT_KINDS: [&str; 7] = ["diff", "symbols", "agents", "files", "orchestration", "terminal", "gallery"];
 
 /// Launcher targets (`WidgetTargets`): "Follow selection" plus one entry per
 /// pinnable scope, using the keys the widgets save (`room` for chat, `forum`
@@ -92,7 +92,7 @@ pub(super) fn matching_tab(dock: &Dock, kind: &str, cx: &App) -> Option<TabId> {
         let s = store.read(cx);
         match kind {
             "forum" => mlc_ui_nav::focused_forum(cx).map(|id| ("forum", id.to_string())),
-            "diff" | "symbols" | "files" | "orchestration" | "terminal" => {
+            "diff" | "symbols" | "files" | "orchestration" | "terminal" | "gallery" => {
                 mlc_ui_chat::effective_category(s, None).map(|id| ("category", id.to_string()))
             }
             "skills" => s.selected_room.and_then(|room| s.agent_in_room(room)).map(|a| ("agent", a.id.to_string())),
