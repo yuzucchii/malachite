@@ -488,6 +488,18 @@ pub enum ProvidersCmd {
     Show { provider: String },
     /// Fetch OpenRouter's provider and model lists now.
     Refresh,
+    /// Set one provider setting: `base_url` for any provider; `project`, `location`, `fallback_location` for
+    /// google-cloud (the Google sign-in). Example: `mlc providers set google-cloud project my-project`.
+    Set {
+        provider: String,
+        /// base_url | project | location | fallback_location.
+        key: String,
+        /// The new value. Leave it out and pass --clear to go back to the default.
+        value: Option<String>,
+        /// Remove the setting (the default applies again).
+        #[arg(long, conflicts_with = "value")]
+        clear: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]

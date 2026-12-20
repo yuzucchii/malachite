@@ -19,11 +19,16 @@
 //!   open row (or cancels a pending "Remove?") before it closes the dialog.
 //! * Failures of an action are shown next to the field they belong to (the store returns the daemon's text); a
 //!   test of a key shows the provider's answer next to that key.
+//! * The Google sign-in rows (`ProviderEntry::credentials == "google_adc"`: `google-cloud`, `google-adk`;
+//!   docs/specs/gemini.md §6) have their own section above the keyed providers. They take no key: an open one shows
+//!   the sign-in line, "Copy sign-in command" (`agents-cli login -i`; Malachite runs no Google login itself, G21),
+//!   "Test sign-in" while signed in, and for the ADK row a copy button for `mlc adk install` when the daemon asks
+//!   for it.
 
 use std::collections::{HashMap, HashSet};
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, ElementId, Entity, FocusHandle, Focusable, FontWeight, Hsla, KeyDownEvent, ListAlignment, ListState,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle, Focusable, FontWeight, Hsla, KeyDownEvent, ListAlignment, ListState,
     Render, Role, SharedString, Subscription, Window, div, list, prelude::*, px,
 };
 use mlc_protocol::keys::KeyCheck;
@@ -47,6 +52,10 @@ const OVERDRAW: f32 = 240.;
 const BYOK_URL: &str = "openrouter.ai/settings/integrations";
 /// A pasted key is a short token; this keeps a pasted file out of a field and a request.
 const MAX_KEY_CHARS: usize = 1024;
+/// What signs in to Google for the sign-in rows (gemini.md §6, G21). Copied, never run by the page.
+pub(super) const GOOGLE_SIGNIN_COMMAND: &str = "agents-cli login -i";
+/// What installs the ADK runtime (gemini.md §9). Copied, never run by the page.
+pub(super) const ADK_INSTALL_COMMAND: &str = "mlc adk install";
 
 impl MalachiteRoot {
     pub(super) fn keys_view(&self, _d: &Settings, inset: f32, _cx: &Context<Self>) -> AnyElement {
@@ -96,6 +105,8 @@ enum Op {
     Url(ProviderId),
     /// The switch of a key found in the environment or a shell file.
     Detect(ProviderId),
+    /// "Test sign-in" of a Google sign-in row.
+    SignIn(ProviderId),
 }
 
 /// A line next to a field: what an action answered.
@@ -283,11 +294,13 @@ impl KeysPage {
             return vec![Item::Note(text.into())];
         }
         let mut gateway = None;
-        let (mut search, mut keyed, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut search, mut google, mut keyed, mut rest) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for p in s.providers.list.iter().filter(|p| matches_query(p, query)) {
             match (&p.id, p.kind) {
                 (ProviderId::OpenRouter, _) => gateway = Some(Item::Card(p.id.clone())),
                 (_, ProviderKind::Search) => search.push(Item::Card(p.id.clone())),
+                // Above the two Google key rows, which stay where their keys put them (gemini.md §6).
+                _ if google_signin(p) => google.push(Item::Row(p.id.clone())),
                 _ if p.keys.has_key() => keyed.push(Item::Row(p.id.clone())),
                 _ => rest.push(Item::Row(p.id.clone())),
             }
@@ -300,6 +313,9 @@ impl KeysPage {
             }
         };
         section(&mut items, "Web search".into(), Some("Agents search and read the web with these."), search);
+        // The sign-in itself first, the ADK agents that use it after.
+        google.sort_by_key(|i| !matches!(i, Item::Row(id) if s.provider(id).is_some_and(|p| p.entry.as_ref().is_some_and(|e| !e.is_adk_backend()))));
+        section(&mut items, "Google sign-in".into(), Some("Gemini with your Google account, no key needed."), google);
         let n = keyed.len();
         section(&mut items, format!("With a key ({n})"), None, keyed);
         let n = rest.len();
@@ -448,6 +464,42 @@ impl KeysPage {
 
     fn say(&mut self, id: &ProviderId, ok: bool, text: impl Into<SharedString>) {
         self.msgs.insert(id.clone(), Msg { ok, text: text.into() });
+    }
+
+    /// Put a command on the clipboard for the person to run (the page runs nothing itself).
+    fn copy_command(&mut self, id: &ProviderId, command: &'static str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(command.to_string()));
+        self.say(id, true, format!("Copied `{command}`. Run it in a terminal."));
+        self.remeasure(id);
+        cx.notify();
+    }
+
+    /// "Test sign-in": the daemon refreshes the sign-in and makes one free call. The answer is shown, not stored.
+    fn test_signin(&mut self, id: ProviderId, cx: &mut Context<Self>) {
+        let op = Op::SignIn(id.clone());
+        if self.busy.contains(&op) {
+            return;
+        }
+        self.busy.insert(op.clone());
+        self.msgs.remove(&id);
+        let task = self.store.update(cx, |s, cx| s.test_key(id.clone(), None, cx));
+        let provider = id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |page, cx| {
+                let id = provider;
+                page.busy.remove(&op);
+                match result {
+                    Ok(text) => page.say(&id, true, text),
+                    Err(e) => page.say(&id, false, e),
+                }
+                page.remeasure(&id);
+                cx.notify();
+            });
+        })
+        .detach();
+        self.remeasure(&id);
+        cx.notify();
     }
 
     // ───────────────────────────── actions ─────────────────────────────
@@ -780,7 +832,49 @@ fn matches_query(p: &ProviderState, query: &str) -> bool {
 /// A key can be added where it would be used: a provider with an API of its own, the gateway, search and the
 /// providers that only make media. Providers reached through OpenRouter only take their key there.
 fn can_add_key(p: &ProviderState) -> bool {
-    p.id.uses_api_keys() && p.entry.as_ref().is_some_and(|e| e.is_direct() || e.kind != ProviderKind::Chat)
+    p.id.uses_api_keys() && !google_signin(p) && p.entry.as_ref().is_some_and(|e| e.is_direct() || e.kind != ProviderKind::Chat)
+}
+
+/// A row that signs in with Google (Application Default Credentials) instead of a key (gemini.md §2).
+pub(super) fn google_signin(p: &ProviderState) -> bool { p.entry.as_ref().is_some_and(|e| e.uses_google_adc()) }
+
+/// What a Google sign-in row says about itself: `(signed in, text)`. Signed in: "Signed in as you@x · project p".
+/// Otherwise the daemon's note (signed out with the command to run, no project, an expired sign-in).
+pub(super) fn signin_line(p: &ProviderState) -> Option<(bool, String)> {
+    if !google_signin(p) {
+        return None;
+    }
+    if let Some(si) = &p.keys.signed_in {
+        return Some((true, match si.account.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+            Some(a) => format!("Signed in as {a}"),
+            None => "Signed in".to_string(),
+        }));
+    }
+    let note = p.note.as_deref().map(str::trim).filter(|n| !n.is_empty());
+    // A daemon that says it only in the note: "Signed in as you@x · project p. Requests go to Vertex AI …".
+    if let Some(n) = note.filter(|n| n.starts_with("Signed in")) {
+        return Some((true, n.split(". ").next().unwrap_or(n).trim_end_matches('.').to_string()));
+    }
+    Some((false, note.map_or_else(|| format!("Not signed in. Run `{GOOGLE_SIGNIN_COMMAND}` in a terminal, then come back."), str::to_string)))
+}
+
+/// The commands an open Google sign-in row offers to copy. The `google-cloud` row always offers the sign-in (to sign
+/// in, or again as someone else); the ADK row offers `mlc adk install` when its note asks for it, else the sign-in
+/// while it is not signed in.
+pub(super) fn copy_commands(p: &ProviderState) -> Vec<&'static str> {
+    if !google_signin(p) {
+        return Vec::new();
+    }
+    if !p.entry.as_ref().is_some_and(|e| e.is_adk_backend()) {
+        return vec![GOOGLE_SIGNIN_COMMAND];
+    }
+    if p.note.as_deref().is_some_and(|n| n.contains(ADK_INSTALL_COMMAND)) {
+        vec![ADK_INSTALL_COMMAND]
+    } else if p.keys.signed_in.is_none() {
+        vec![GOOGLE_SIGNIN_COMMAND]
+    } else {
+        Vec::new()
+    }
 }
 
 /// Providers without an API of ours: chat models reached through OpenRouter.
@@ -824,6 +918,15 @@ fn reach_color(r: Reach, c: &Colors) -> Option<Hsla> {
         Reach::Gateway => Some(c.info),
         Reach::Subscription | Reach::Cli | Reach::Custom => Some(c.accent),
         Reach::Unavailable => None,
+    }
+}
+
+/// The right-hand count of a row: its keys, or for a Google sign-in row whether it is signed in.
+fn count_text(p: &ProviderState) -> String {
+    match signin_line(p) {
+        Some((true, _)) => "Signed in".into(),
+        Some((false, _)) => "Signed out".into(),
+        None => key_count(p.keys.slots.len()),
     }
 }
 
@@ -1101,6 +1204,8 @@ impl KeysPage {
                 Some(n) => format!("One key for {} from every provider it lists.", count(n, "model")).into(),
                 None => "One key for every provider it lists.".into(),
             }
+        } else if let Some((_, text)) = signin_line(p) {
+            text.into()
         } else {
             match (&p.note, p.models) {
                 (Some(n), _) => n.clone().into(),
@@ -1140,8 +1245,8 @@ impl KeysPage {
                     .child(div().min_w_0().truncate().text_size(t.metrics.text_xs).text_color(c.text_muted).child(sub)),
             )
             .child(chip)
-            .child(div().flex_none().w(px(58.)).text_size(t.metrics.text_sm).text_color(c.text_muted).child(key_count(p.keys.slots.len())));
-        let label = format!("{}, {}, {}", p.name, reach_chip(p), key_count(p.keys.slots.len()));
+            .child(div().flex_none().w(px(58.)).text_size(t.metrics.text_sm).text_color(c.text_muted).child(count_text(p)));
+        let label = format!("{}, {}, {}", p.name, reach_chip(p), count_text(p));
         let (accent, selected) = (c.accent, c.selected);
         let header: AnyElement = if card {
             div()
@@ -1214,6 +1319,9 @@ impl KeysPage {
         let mut body = stack().w_full().gap(px(10.)).px(px(14.)).pb(px(14.)).pt(px(10.)).border_t_1().border_color(c.border);
         let muted = |text: SharedString| div().min_w_0().text_size(t.metrics.text_sm).text_color(c.text_muted).child(text);
 
+        if google_signin(p) {
+            return self.signin_body(p, body, cx);
+        }
         if !p.id.uses_api_keys() || p.entry.is_none() {
             let text = p.note.clone().unwrap_or_default();
             return body
@@ -1327,6 +1435,63 @@ impl KeysPage {
             body = body.child(self.msg_view(m, &format!("keys:msg:{slug}"), cx));
         }
         body
+    }
+
+    /// An open Google sign-in row: the sign-in line, the commands to copy, "Test sign-in" and its answer. No key
+    /// field and no key words: this row signs in (gemini.md §6).
+    fn signin_body(&self, p: &ProviderState, body: Div, cx: &Context<Self>) -> Div {
+        let t = cx.theme();
+        let c = &t.colors;
+        let slug = p.id.to_string();
+        let Some((signed_in, text)) = signin_line(p) else { return body };
+        let status = line()
+            .id(id_of(&["keys-signin", &slug]))
+            .debug_selector({
+                let slug = slug.clone();
+                move || format!("keys:signin:{slug}")
+            })
+            .role(Role::Status)
+            .aria_label(SharedString::from(text.clone()))
+            .items_start()
+            .gap(px(6.))
+            .text_size(t.metrics.text_sm)
+            .text_color(if signed_in { c.success } else { c.text_muted })
+            .child(glyph(if signed_in { ic::CHECK } else { ic::INFO }).text_size(px(15.)))
+            .child(div().min_w_0().child(text));
+        let mut buttons = line().flex_wrap().gap(px(8.));
+        for command in copy_commands(p) {
+            let (label, tip) = if command == GOOGLE_SIGNIN_COMMAND {
+                ("Copy sign-in command", "Copies `agents-cli login -i`. Run it in a terminal; this page updates when the sign-in is there.")
+            } else {
+                ("Copy install command", "Copies `mlc adk install`. Run it in a terminal to install Google's ADK for these agents.")
+            };
+            let provider = p.id.clone();
+            let what = if command == GOOGLE_SIGNIN_COMMAND { "signin" } else { "install" };
+            buttons = buttons.child(tagged(
+                format!("keys:copy-{what}:{slug}"),
+                Button::new(id_of(&["keys-copy", what, &slug]), label)
+                    .variant(ButtonVariant::Outline)
+                    .size(ButtonSize::Sm)
+                    .icon(ic::COPY)
+                    .tooltip(tip)
+                    .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| page.copy_command(&provider, command, cx))),
+            ));
+        }
+        let testable = signed_in && p.entry.as_ref().is_some_and(|e| !e.is_adk_backend());
+        if testable {
+            let busy = self.busy.contains(&Op::SignIn(p.id.clone()));
+            let provider = p.id.clone();
+            buttons = buttons.child(tagged(
+                format!("keys:test-signin:{slug}"),
+                Button::new(id_of(&["keys-test-signin", &slug]), if busy { "Testing…" } else { "Test sign-in" })
+                    .variant(ButtonVariant::Ghost)
+                    .size(ButtonSize::Sm)
+                    .disabled(busy)
+                    .tooltip("Asks Google whether the sign-in works for this project (a free call)")
+                    .on_click(cx.listener(move |page, _: &ClickEvent, _, cx| page.test_signin(provider.clone(), cx))),
+            ));
+        }
+        body.child(status).child(buttons).children(self.msg_line(&p.id, &format!("keys:msg:{slug}"), cx))
     }
 
     fn msg_line(&self, id: &ProviderId, selector: &str, cx: &Context<Self>) -> Option<AnyElement> {

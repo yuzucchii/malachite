@@ -448,3 +448,43 @@ fn the_mock_lists_openrouter_models_with_every_kind_of_capability(cx: &mut TestA
     let t = store.update(cx, |s, cx| s.list_models(Some(hosted("deepseek")), cx));
     assert!(!run(cx, t).unwrap().is_empty());
 }
+
+#[gpui::test]
+fn the_google_signin_row_is_signed_in_and_takes_no_key(cx: &mut TestAppContext) {
+    let (src, store) = connected(cx);
+    let cloud = hosted("google-cloud");
+    store.read_with(cx, |s, _| {
+        let p = s.provider(&cloud).expect("the Google sign-in row is listed");
+        assert_eq!(p.name, "Google Cloud (signed in)");
+        assert!(p.entry.as_ref().is_some_and(|e| e.uses_google_adc()));
+        assert_eq!(p.reach, Reach::Subscription, "a sign-in, so old UIs still parse it");
+        assert!(p.keys.slots.is_empty() && p.keys.signin_available);
+        assert_eq!(p.keys.signed_in.as_ref().and_then(|si| si.account.as_deref()), Some("you@example.com · project demo-project"));
+        let adk = s.provider(&hosted("google-adk")).expect("the ADK row is listed");
+        assert!(adk.keys.signed_in.is_none() && adk.note.as_deref().is_some_and(|n| n.contains("mlc adk install")));
+        // The key rows stay what they were.
+        assert!(s.provider(&hosted("google-vertex")).is_some_and(|p| p.keys.signed_in.is_none()));
+    });
+
+    // A key is refused with the daemon's sentence, quietly.
+    let t = store.update(cx, |s, cx| s.set_key(cloud.clone(), None, None, "AQ.not-a-sign-in-0123456789".into(), false, cx));
+    let err = run(cx, t).unwrap_err();
+    assert_eq!(err, "Google Cloud uses your Google sign-in, not a key. Run `agents-cli login -i` or `gcloud auth application-default login`.");
+    assert!(!err.contains("AQ."), "the key is never echoed");
+
+    // "Test sign-in" answers with who is signed in and records nothing on a slot.
+    let t = store.update(cx, |s, cx| s.test_key(cloud.clone(), None, cx));
+    assert_eq!(run(cx, t).unwrap(), "Signed in · you@example.com · project demo-project");
+    store.read_with(cx, |s, _| {
+        assert!(s.provider(&cloud).unwrap().keys.slots.is_empty());
+        assert!(s.last_error.is_none(), "{:?}", s.last_error);
+    });
+
+    // Its models come from the sign-in (image models included for image children).
+    let t = cx.foreground_executor().spawn(src.call(Request::ListModels { provider: Some(cloud.clone()) }));
+    let models = match run(cx, t).unwrap() {
+        Response::Models(m) => m,
+        other => panic!("{other:?}"),
+    };
+    assert!(models.iter().any(|m| m.id == "gemini-3.5-flash") && models.iter().any(|m| m.id.contains("-image")), "{models:?}");
+}

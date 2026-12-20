@@ -9,11 +9,15 @@
 //! `CatalogChanged`, `AgentUpserted`). Nothing leaves the process and no key value is kept: only its hint. A key
 //! that contains "invalid" or "bad-key" is the one the mock's provider will reject when tested.
 //!
+//! The Google sign-in (`google-cloud`, docs/specs/gemini.md §2, §6) starts signed in as `you@example.com · project
+//! demo-project`; it takes no key (`SetKey` is refused with the daemon's sentence) and its test is "test sign-in".
+//! The ADK agent row (`google-adk`) waits for its runtime ("Install the ADK runtime: `mlc adk install`").
+//!
 //! The state lives in the mock's settings table under [`STATE_KEY`] (the table is the one place a source module
 //! may keep data without touching `Db`), as JSON of [`Stored`].
 
 use super::{Db, MockInner, not_found, rpc_err};
-use mlc_protocol::keys::{AUTO_SHELL_KEYS, DEFAULT_KEY, key_id_from_label, mask_hint, valid_key_id};
+use mlc_protocol::keys::{AUTO_SHELL_KEYS, DEFAULT_KEY, SignIn, key_id_from_label, mask_hint, valid_key_id};
 use mlc_protocol::providers::{self, ProviderEntry, ProviderKind};
 use mlc_protocol::reasoning::{FastCaps, FastKind, ModelCaps, ModelPrice, ReasoningCaps};
 use mlc_protocol::*;
@@ -29,6 +33,15 @@ const MAX_KEY_LEN: usize = 1024;
 const DAY_MS: u64 = 86_400_000;
 /// Models OpenRouter's snapshot holds (the daemon's catalog says the same).
 const OPENROUTER_MODELS: u32 = 477;
+/// Who the mock's Google sign-in is (the daemon's `SignIn::account`: "<email> · project <p>").
+pub(super) const GOOGLE_ACCOUNT: &str = "you@example.com · project demo-project";
+/// The daemon's refusal of a key on a Google sign-in row (gemini.md §2).
+const GOOGLE_NO_KEY: &str = "uses your Google sign-in, not a key. Run `agents-cli login -i` or `gcloud auth application-default login`.";
+/// What the ADK row says until its runtime is installed (gemini.md §9).
+const ADK_INSTALL: &str = "Install the ADK runtime: `mlc adk install`";
+
+/// Does this row sign in with Google instead of a key?
+fn google_signin(p: &ProviderState) -> bool { p.entry.as_ref().is_some_and(ProviderEntry::uses_google_adc) }
 
 struct Stored {
     providers: Vec<ProviderState>,
@@ -168,6 +181,18 @@ fn seed() -> Stored {
     for p in list.iter_mut().filter(|p| p.entry.as_ref().is_some_and(|e| e.oauth.is_some())) {
         p.keys.signin_available = true;
     }
+    // The Google sign-in: signed in, no key slots (gemini.md §2). The ADK row needs its runtime first.
+    for p in list.iter_mut().filter(|p| google_signin(p)) {
+        p.keys.signin_available = true;
+        if p.entry.as_ref().is_some_and(ProviderEntry::is_adk_backend) {
+            p.reach = Reach::Cli;
+            p.note = Some(ADK_INSTALL.into());
+        } else {
+            p.reach = Reach::Subscription;
+            p.keys.signed_in = Some(SignIn { account: Some(GOOGLE_ACCOUNT.into()), expires_ms: None });
+            p.models = Some(direct_models("google-cloud").len() as u32);
+        }
+    }
     recompute(&mut list);
     let catalog = CatalogStatus { providers: providers::catalog().len() as u32, models: OPENROUTER_MODELS, source: CatalogSource::Snapshot, fetched_ms: None, error: None };
     Stored { providers: list, rejected, catalog }
@@ -182,6 +207,8 @@ fn recompute(list: &mut [ProviderState]) {
         let agent_models = p.kind.has_agent_models();
         match &p.id {
             ProviderId::ClaudeCode | ProviderId::OpenAi | ProviderId::Custom(_) => continue,
+            // Reached by the sign-in, not by keys: set once in the seed.
+            _ if google_signin(p) => continue,
             _ => {}
         }
         let (reach, note) = if has_key && (direct || p.kind == ProviderKind::Search || p.id == ProviderId::OpenRouter) {
@@ -247,6 +274,10 @@ impl MockInner {
             Request::SetKey { provider, slot: slot_id, label, key, activate } => {
                 let i = find(&stored, &provider)?;
                 let p = &mut stored.providers[i];
+                if google_signin(p) {
+                    let name = p.name.trim_end_matches(" (signed in)");
+                    return Err(rpc_err(ErrorCode::BadRequest, format!("{name} {GOOGLE_NO_KEY}")));
+                }
                 if !p.id.uses_api_keys() {
                     return Err(rpc_err(ErrorCode::BadRequest, format!("{} signs in with its own app, not with an API key", p.name)));
                 }
@@ -318,6 +349,14 @@ impl MockInner {
                 let i = find(&stored, &provider)?;
                 let rejected = stored.rejected.clone();
                 let p = &mut stored.providers[i];
+                // "Test sign-in" (gemini.md §4): one refresh and a free countTokens. Shown, not stored on a slot.
+                if google_signin(p) {
+                    let result = match &p.keys.signed_in {
+                        Some(si) => check(true, "Signed in", si.account.as_deref(), now_ms()),
+                        None => check(false, "Not signed in", p.note.as_deref(), now_ms()),
+                    };
+                    return Ok(Response::KeyChecked(result));
+                }
                 let Some(id) = slot_id.or_else(|| p.keys.active_slot().map(|s| s.id.clone())) else {
                     return Err(rpc_err(ErrorCode::BadRequest, format!("{} has no key to test: add one first", p.name)));
                 };
@@ -627,19 +666,24 @@ fn direct_models(slug: &str) -> Vec<M> {
             M { id: "glm-5.2", name: "GLM 5.2", ctx: 202_752, reasoning: Some((false, NO_LEVELS, true)), tools: true, vision: false, price: Some((0.6, 2.2)), intelligence: Some(45.0), fast: None, input: TEXT, output: TEXT },
             M { id: "glm-5.2-air", name: "GLM 5.2 Air", ctx: 131_072, reasoning: Some((false, NO_LEVELS, true)), tools: true, vision: false, price: Some((0.2, 1.1)), intelligence: Some(31.0), fast: None, input: TEXT, output: TEXT },
         ],
+        "google-cloud" => vec![
+            M { id: "gemini-3.5-flash", name: "Gemini 3.5 Flash", ctx: 1_048_576, reasoning: Some((false, THREE, true)), tools: true, vision: true, price: Some((0.3, 2.5)), intelligence: Some(44.0), fast: None, input: EVERYTHING_IN, output: TEXT },
+            M { id: "gemini-3.1-pro", name: "Gemini 3.1 Pro", ctx: 1_048_576, reasoning: Some((false, THREE, false)), tools: true, vision: true, price: Some((2.0, 12.0)), intelligence: Some(57.0), fast: None, input: EVERYTHING_IN, output: TEXT },
+            M { id: "gemini-3.1-flash-image", name: "Gemini 3.1 Flash Image", ctx: 65_536, reasoning: None, tools: false, vision: true, price: Some((0.3, 30.0)), intelligence: None, fast: None, input: TEXT_IMAGE, output: TEXT_IMAGE },
+        ],
         _ => Vec::new(),
     }
 }
 
-/// `ListModels { provider: Some(p) }` for the providers this module knows: OpenRouter's models and two direct
-/// providers' (DeepSeek, Z.AI). Anything else, and `None` (all), is empty: the caller adds the seed's own models.
+/// `ListModels { provider: Some(p) }` for the providers this module knows: OpenRouter's models and three direct
+/// providers' (DeepSeek, Z.AI, the Google sign-in). Anything else, and `None` (all), is empty: the caller adds the seed's own models.
 pub(super) fn models(provider: Option<&ProviderId>) -> Vec<ModelInfo> {
     let mut out = Vec::new();
     let Some(want) = provider else { return out };
     if *want == ProviderId::OpenRouter {
         out.extend(openrouter_models().iter().map(|m| model(&ProviderId::OpenRouter, m)));
     }
-    for slug in ["deepseek", "z-ai"] {
+    for slug in ["deepseek", "z-ai", "google-cloud"] {
         let id = ProviderId::Hosted(slug.into());
         if *want == id {
             out.extend(direct_models(slug).iter().map(|m| model(&id, m)));

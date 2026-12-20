@@ -3,11 +3,14 @@
 //! `ls` (every provider that has a key, with slots and hints; `--json`), `set` (the key is read from stdin with
 //! `-`; it is never echoed and never printed), `rm`, `use`, `test`, `import` (keys found in the environment and
 //! the shell files). Built on `Request::{ListProviders, SetKey, RemoveKey, UseKey, TestKey, ImportDetectedKeys}`.
+//!
+//! The Google sign-in rows (`google-cloud`, `google-adk`; docs/specs/gemini.md §2) take no key: `set` refuses before
+//! the daemon is asked, `ls` prints their sign-in line, and `test` on them is "test sign-in".
 
 use crate::cli::KeysCmd;
 use crate::commands::{Ctx, read_stdin};
 use crate::format::{ago, table, truncate};
-use crate::providers::{clean, list, parse_arg, slug_of};
+use crate::providers::{clean, list, parse_arg, signin_lines, slug_of, uses_google_signin};
 use crate::room::unexpected;
 use crate::style::*;
 use crate::{out, out_json, outln};
@@ -97,7 +100,7 @@ async fn ls(ctx: &Ctx, c: &Client, provider: Option<&str>) -> Result<i32> {
     let mut states = list(c, true).await?;
     match &want {
         Some(id) => states.retain(|s| &s.id == id),
-        None => states.retain(|s| s.keys.has_key() || !s.keys.detected.is_empty()),
+        None => states.retain(|s| s.keys.has_key() || !s.keys.detected.is_empty() || uses_google_signin(s)),
     }
     if want.is_some() && states.is_empty() {
         bail!("the daemon does not list that provider: try `mlc providers ls --all`");
@@ -109,6 +112,12 @@ async fn ls(ctx: &Ctx, c: &Client, provider: Option<&str>) -> Result<i32> {
     let mut rows = Vec::new();
     for s in states.iter().filter(|s| s.keys.has_key()) {
         rows.extend(slot_rows(&s.keys, &clean(&slug_of(&s.id))));
+    }
+    let signins = signin_lines(&states);
+    if rows.is_empty() && !signins.is_empty() && want.is_some() {
+        // One Google sign-in row asked for: its sign-in is the whole answer.
+        out(signins.trim_start_matches('\n'));
+        return Ok(0);
     }
     if rows.is_empty() {
         outln(&dim(&match &want {
@@ -128,7 +137,21 @@ async fn ls(ctx: &Ctx, c: &Client, provider: Option<&str>) -> Result<i32> {
         outln(&format!("\n{}", bold("Detected, not saved (usable now; `mlc keys import` saves them):")));
         out(&table(&["PROVIDER", "VARIABLE", "FOUND IN", "KEY"], &detected));
     }
+    out(&signins);
     Ok(0)
+}
+
+/// Why a key is refused for this provider before the daemon is asked (`None`: send it).
+pub(crate) fn key_refusal(p: &ProviderId) -> Option<String> {
+    if mlc_protocol::providers::entry_of(p).is_some_and(|e| e.uses_google_adc()) {
+        let name = p.display_name();
+        let name = name.trim_end_matches(" (signed in)");
+        return Some(format!("{name} uses your Google sign-in, not a key. Run `agents-cli login -i` or `gcloud auth application-default login`."));
+    }
+    if !p.uses_api_keys() {
+        return Some(format!("{} signs in instead of using an API key: use `mlc login {}`", slug_of(p), slug_of(p)));
+    }
+    None
 }
 
 fn source_text_file(s: &KeySource) -> String {
@@ -141,8 +164,8 @@ fn source_text_file(s: &KeySource) -> String {
 
 async fn set(ctx: &Ctx, c: &Client, provider: &str, key: &str, label: Option<String>, slot: Option<String>, activate: bool) -> Result<i32> {
     let p = parse_arg(provider)?;
-    if !p.uses_api_keys() {
-        bail!("{} signs in instead of using an API key: use `mlc login {}`", slug_of(&p), slug_of(&p));
+    if let Some(why) = key_refusal(&p) {
+        bail!(why);
     }
     let slot = slot.as_deref().map(slot_arg).transpose()?;
     let key = if key == "-" { read_stdin(ctx).await? } else { key.to_string() };
@@ -232,5 +255,20 @@ mod tests {
         assert!(slot_arg("work-2").is_ok());
         assert!(slot_arg("Work").is_err());
         assert!(slot_arg("a\u{1b}[2J").is_err());
+    }
+
+    #[test]
+    fn google_signin_rows_refuse_a_key_before_the_daemon_is_asked() {
+        let cloud = ProviderId::Hosted("google-cloud".into());
+        assert_eq!(
+            key_refusal(&cloud).as_deref(),
+            Some("Google Cloud uses your Google sign-in, not a key. Run `agents-cli login -i` or `gcloud auth application-default login`.")
+        );
+        let adk = key_refusal(&ProviderId::Hosted("google-adk".into())).unwrap();
+        assert!(adk.starts_with("Google ADK agent uses your Google sign-in"), "{adk}");
+        assert!(!key_refusal(&cloud).unwrap().to_lowercase().contains("api key"), "no key words on the sign-in row");
+        assert_eq!(key_refusal(&ProviderId::Hosted("google-vertex".into())), None, "the key rows stay");
+        assert_eq!(key_refusal(&ProviderId::Hosted("groq".into())), None);
+        assert!(key_refusal(&ProviderId::ClaudeCode).unwrap().contains("mlc login"));
     }
 }

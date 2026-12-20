@@ -55,7 +55,8 @@ impl Fake {
 fn synthetic(n: usize) -> Vec<ProviderState> {
     providers::catalog()
         .iter()
-        .filter(|e| e.kind == ProviderKind::Chat && e.is_direct())
+        // Key providers only: the Google sign-in has a section of its own.
+        .filter(|e| e.kind == ProviderKind::Chat && e.is_direct() && !e.uses_google_adc())
         .take(n)
         .map(|e| ProviderState {
             id: ProviderId::from_slug(&e.slug),
@@ -768,4 +769,89 @@ fn only_https_addresses_are_opened() {
 fn the_reach_chips_use_the_words_of_the_spec() {
     let words: Vec<&str> = [Reach::Direct, Reach::Gateway, Reach::Subscription, Reach::Cli, Reach::Unavailable].into_iter().map(reach_label).collect();
     assert_eq!(words, ["Own key", "Via OpenRouter", "Sign-in", "CLI", "Not configured"]);
+}
+
+// ───────────────────────────── the Google sign-in (docs/specs/gemini.md §6) ─────────────────────────────
+
+#[gpui::test]
+fn the_google_signin_row_has_its_own_section_a_copy_button_and_no_key_field(cx: &mut TestAppContext) {
+    let fake = Fake::mock();
+    let store = init(cx, &fake);
+    let (opened, vcx) = open(cx);
+    let cloud = ProviderId::from_slug("google-cloud");
+    let adk = ProviderId::from_slug("google-adk");
+    let vertex = ProviderId::from_slug("google-vertex");
+
+    // Its section comes before the keyed providers and the two Google key rows; the sign-in leads, ADK follows.
+    let items = opened.page.read_with(vcx, |p, _| p.items.clone());
+    let at = |want: &Item| items.iter().position(|i| i == want).unwrap_or_else(|| panic!("{want:?} not listed"));
+    let heading = items.iter().position(|i| matches!(i, Item::Heading { title, .. } if title.as_ref() == "Google sign-in")).expect("a Google sign-in heading");
+    assert_eq!(at(&Item::Row(cloud.clone())), heading + 1);
+    assert_eq!(at(&Item::Row(adk.clone())), heading + 2);
+    assert!(at(&Item::Row(cloud.clone())) < at(&Item::Row(vertex.clone())), "above the key rows");
+    let keyed = items.iter().position(|i| matches!(i, Item::Heading { title, .. } if title.starts_with("With a key"))).expect("keyed section");
+    assert!(heading < keyed);
+
+    let p = provider(&store, vcx, &cloud);
+    assert_eq!(signin_line(&p), Some((true, "Signed in as you@example.com · project demo-project".to_string())));
+    assert_eq!(count_text(&p), "Signed in");
+    assert!(!can_add_key(&p), "no key field on this row");
+
+    search(vcx, "google-cloud");
+    click(vcx, &format!("keys:row:{}", slug(&cloud)));
+    assert_eq!(open_rows(&opened.page, vcx), vec![cloud.clone()]);
+    assert!(shown(vcx, &format!("keys:signin:{}", slug(&cloud))), "the sign-in line");
+    assert!(!shown(vcx, &format!("keys:key-input:{}", slug(&cloud))), "no key input");
+    assert!(!shown(vcx, &format!("keys:save:{}", slug(&cloud))));
+
+    // Copy puts the command on the clipboard; nothing is sent to the daemon.
+    let before = fake.seen.lock().unwrap().len();
+    click(vcx, &format!("keys:copy-signin:{}", slug(&cloud)));
+    let clip = vcx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+    assert_eq!(clip, "agents-cli login -i");
+    assert_eq!(fake.seen.lock().unwrap().len(), before, "copying asks the daemon nothing");
+    assert!(shown(vcx, &format!("keys:msg:{}", slug(&cloud))));
+
+    // Test sign-in answers next to the row and stores nothing on a slot.
+    click(vcx, &format!("keys:test-signin:{}", slug(&cloud)));
+    wait(vcx, "the sign-in was tested", |cx| {
+        opened.page.read_with(cx, |p, _| p.msgs.get(&cloud).is_some_and(|m| m.ok && m.text.starts_with("Signed in")))
+    });
+    assert_eq!(fake.count(|r| matches!(r, Request::TestKey { provider, slot: None } if *provider == cloud)), 1);
+    assert!(provider(&store, vcx, &cloud).keys.slots.is_empty());
+}
+
+#[gpui::test]
+fn the_signin_words_follow_the_daemon(cx: &mut TestAppContext) {
+    let _ = cx;
+    let row = |slug: &str| {
+        let e = providers::find(slug).unwrap().clone();
+        ProviderState { id: ProviderId::from_slug(slug), name: e.name.clone(), kind: e.kind, entry: Some(e), keys: ProviderKeys::default(), reach: Reach::Unavailable, models: None, note: None }
+    };
+    // Signed out: the daemon's sentence; without one, the command to run.
+    let mut out = row("google-cloud");
+    assert_eq!(signin_line(&out).unwrap(), (false, "Not signed in. Run `agents-cli login -i` in a terminal, then come back.".to_string()));
+    out.note = Some("Signed out: your Google sign-in expired.".into());
+    assert_eq!(signin_line(&out).unwrap(), (false, "Signed out: your Google sign-in expired.".to_string()));
+    assert_eq!(count_text(&out), "Signed out");
+    // A daemon that says "signed in" only in its note.
+    let mut noted = row("google-cloud");
+    noted.note = Some("Signed in as you@x.com · project p. Requests go to Vertex AI with your Google sign-in, no key.".into());
+    assert_eq!(signin_line(&noted).unwrap(), (true, "Signed in as you@x.com · project p".to_string()));
+    assert_eq!(copy_commands(&out), vec![GOOGLE_SIGNIN_COMMAND]);
+    // The ADK row: install first, then the sign-in.
+    let mut adk = row("google-adk");
+    adk.note = Some("Install the ADK runtime: `mlc adk install`".into());
+    assert_eq!(copy_commands(&adk), vec![ADK_INSTALL_COMMAND]);
+    adk.note = None;
+    assert_eq!(copy_commands(&adk), vec![GOOGLE_SIGNIN_COMMAND]);
+    // Key rows are untouched.
+    let vertex = row("google-vertex");
+    assert_eq!(signin_line(&vertex), None);
+    assert!(copy_commands(&vertex).is_empty());
+    assert_eq!(count_text(&vertex), "No key");
+    // No key words on the sign-in rows.
+    for text in [signin_line(&out).unwrap().1, count_text(&out)] {
+        assert!(!text.to_lowercase().contains("key"), "{text}");
+    }
 }
