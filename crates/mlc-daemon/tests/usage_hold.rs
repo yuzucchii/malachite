@@ -246,7 +246,7 @@ async fn a_held_agent_parks_its_messages_and_continues_in_order_after_the_reset(
     assert_eq!((hold.provider.clone(), hold.account.as_str()), (mock(), "default"));
     // The agent loop asks before every step: refused, with when it resumes.
     let refusal = testing::spend_check(&d, alice.id).await.expect("a held agent's step is refused");
-    assert!(refusal.starts_with("Paused: ") && refusal.contains("5-hour limit. Resumes at "), "{refusal}");
+    assert!(refusal.starts_with("Paused: ") && refusal.contains("5-hour limit. Resumes "), "{refusal}");
 
     send(&c, alice.room, "first").await;
     send(&c, alice.room, "second").await;
@@ -255,7 +255,7 @@ async fn a_held_agent_parks_its_messages_and_continues_in_order_after_the_reset(
     let msgs = history(&c, alice.room).await;
     let waiting: Vec<String> = notices(&msgs).into_iter().filter(|t| t.contains("is waiting for")).collect();
     assert_eq!(waiting.len(), 1, "one notice per hold, not per message: {waiting:?}");
-    assert!(waiting[0].starts_with("@alice is waiting for ") && waiting[0].contains("it resumes by itself at "), "{}", waiting[0]);
+    assert!(waiting[0].starts_with("@alice is waiting for ") && waiting[0].contains("; it resumes by itself "), "{}", waiting[0]);
     assert!(replies(&msgs, alice.id).is_empty(), "a held agent does not answer");
     let st = status(&c).await;
     let mine = st.agents.iter().find(|a| a.agent == alice.id).unwrap();

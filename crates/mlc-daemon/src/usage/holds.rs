@@ -28,8 +28,6 @@ use std::time::Duration;
 const REHOLD_WINDOW_MS: u64 = 30 * 60 * 1000;
 /// What the room is told when the owner resumes.
 const RESUMED_BY_OWNER: &str = "Resumed; continuing.";
-/// A reset further away than this is shown with its weekday.
-const SAME_DAY_MS: u64 = 20 * 60 * 60 * 1000;
 
 const PARKED_PREFIX: &str = "usage.parked.";
 const OWED_PREFIX: &str = "usage.continue.";
@@ -595,76 +593,121 @@ pub(super) fn post(core: &Core, category: CategoryId, room: Room, text: &str) ->
     msg
 }
 
-/// "Claude Code's 5-hour limit".
-fn limit_name(h: &UsageHold) -> String {
-    let p = h.provider.display_name();
-    match &h.window {
-        Some(w) => format!("{p}'s {w} limit"),
-        None => format!("{p}'s limit"),
+/// Who a person pays for a provider, in usage words (as the agent's own notice and the app say it): "Claude" (Claude
+/// Code), "ChatGPT" (the ChatGPT sign-in), else the provider's own name.
+fn payer_name(provider: &ProviderId) -> String {
+    match provider {
+        ProviderId::ClaudeCode => "Claude".into(),
+        ProviderId::OpenAi => "ChatGPT".into(),
+        other => other.display_name(),
     }
 }
 
-/// "; it resumes by itself at 14:01." or what the owner has to do.
-fn when(h: &UsageHold, now: u64) -> String {
-    match (h.resume_at_ms(), &h.note) {
-        (Some(t), _) => format!("; it resumes by itself at {}.", clock(t, now)),
+/// "Claude's", "Fireworks'".
+fn possessive(name: &str) -> String { if name.ends_with('s') { format!("{name}'") } else { format!("{name}'s") } }
+
+/// "Claude's 5-hour limit", "ChatGPT's limit".
+fn limit_name(h: &UsageHold) -> String {
+    let who = possessive(&payer_name(&h.provider));
+    match h.window.as_deref().map(str::trim).filter(|w| !w.is_empty()) {
+        Some(w) => format!("{who} {w} limit"),
+        None => format!("{who} limit"),
+    }
+}
+
+/// When it resumes by itself: "at 2:00 pm" today, "Fri 2:00 pm" within six days, "Dec 26, 2:00 pm" later (the
+/// reset's local time, as the agent's notice and the app show it), "in about a minute" once the reset passed (mlcd
+/// resumes a minute after it). `None`: it does not resume by itself.
+fn resumes(h: &UsageHold, now: u64, offset: &impl Fn(u64) -> i64) -> Option<String> {
+    let t = h.until_ms.filter(|_| h.auto_resumes())?;
+    if t <= now {
+        return Some("in about a minute".into());
+    }
+    let clock = clock_text(t, now, offset);
+    Some(if day(t, offset(t)) == day(now, offset(now)) { format!("at {clock}") } else { clock })
+}
+
+/// "; it resumes by itself at 2:00 pm." or what the owner has to do.
+fn when(h: &UsageHold, now: u64, offset: &impl Fn(u64) -> i64) -> String {
+    match (resumes(h, now, offset), &h.note) {
+        (Some(r), _) => format!("; it resumes by itself {r}."),
         (None, Some(note)) => format!(". {note}"),
         (None, None) => "; resume it when the limit has room.".into(),
     }
 }
 
 /// One line for the room about a held agent.
-pub(super) fn describe(name: &str, h: &UsageHold, now: u64) -> String {
+pub(super) fn describe(name: &str, h: &UsageHold, now: u64) -> String { describe_in(name, h, now, &local_offset_secs) }
+
+fn describe_in(name: &str, h: &UsageHold, now: u64, offset: &impl Fn(u64) -> i64) -> String {
     let who = at_name(name);
     match h.reason {
         HoldReason::SpendCap => format!("{who}: {}. Raise its cap, then resume it.", h.note.as_deref().unwrap_or("Stopped at its spending cap")),
-        HoldReason::PauseOnWarning => format!("{who} is paused near {} (pause on warning){}", limit_name(h), when(h, now)),
-        HoldReason::LimitReached => format!("{who} is waiting for {}{}", limit_name(h), when(h, now)),
-        HoldReason::Other => format!("{who} is on hold{}", when(h, now)),
+        HoldReason::PauseOnWarning => format!("{who} is paused near {} (pause on warning){}", limit_name(h), when(h, now, offset)),
+        HoldReason::LimitReached => format!("{who} is waiting for {}{}", limit_name(h), when(h, now, offset)),
+        HoldReason::Other => format!("{who} is on hold{}", when(h, now, offset)),
     }
 }
 
-/// What a turn of a held agent ends with ("Paused: Claude Code's 5-hour limit. Resumes at 14:01.").
-pub(super) fn refusal(h: &UsageHold, now: u64) -> String {
+/// What a turn of a held agent ends with ("Paused: Claude's 5-hour limit. Resumes at 2:00 pm.").
+pub(super) fn refusal(h: &UsageHold, now: u64) -> String { refusal_in(h, now, &local_offset_secs) }
+
+fn refusal_in(h: &UsageHold, now: u64, offset: &impl Fn(u64) -> i64) -> String {
     let head = match h.reason {
         HoldReason::SpendCap => return h.note.clone().unwrap_or_else(|| "Stopped at its spending cap".into()),
         HoldReason::PauseOnWarning => format!("Paused near {} (pause on warning)", limit_name(h)),
         HoldReason::LimitReached => format!("Paused: {}", limit_name(h)),
         HoldReason::Other => "Paused".to_string(),
     };
-    match h.resume_at_ms() {
-        Some(t) => format!("{head}. Resumes at {}.", clock(t, now)),
+    match resumes(h, now, offset) {
+        Some(r) => format!("{head}. Resumes {r}."),
         None => format!("{head}. It waits for you to resume it."),
     }
 }
 
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
-/// Local `HH:MM` of `ms`, with the weekday when it is not within the day ("Fri 14:00"); UTC if the zone is unknown.
-fn clock(ms: u64, now: u64) -> String {
-    let secs = i64::try_from(ms / 1000).unwrap_or(i64::MAX);
-    let (wday, hour, min) = local_time(secs).unwrap_or_else(|| {
-        let day = secs.rem_euclid(86_400);
-        let wday = (secs.div_euclid(86_400) + 4).rem_euclid(7); // 1970-01-01 was a Thursday
-        (wday as usize, (day / 3600) as i32, ((day % 3600) / 60) as i32)
-    });
-    let hm = format!("{hour:02}:{min:02}");
-    if ms.saturating_sub(now) > SAME_DAY_MS { format!("{} {hm}", WEEKDAYS[wday % 7]) } else { hm }
+fn secs(ms: u64) -> i64 { i64::try_from(ms / 1000).unwrap_or(i64::MAX / 2) }
+
+fn day(ms: u64, offset: i64) -> i64 { secs(ms).saturating_add(offset).div_euclid(86_400) }
+
+/// "2:00 pm" today, "Fri 2:00 pm" within six days, else "Dec 26, 2:00 pm".
+fn clock_text(at: u64, now: u64, offset: &impl Fn(u64) -> i64) -> String {
+    let off = offset(at);
+    let t = mlc_protocol::cron::CivilTime::from_unix(secs(at), off);
+    let (hour, half) = match t.hour {
+        0 => (12, "am"),
+        h @ 1..=11 => (h, "am"),
+        12 => (12, "pm"),
+        h => (h - 12, "pm"),
+    };
+    let time = format!("{hour}:{:02} {half}", t.minute);
+    match day(at, off) - day(now, offset(now)) {
+        0 => time,
+        -6..=6 => format!("{} {time}", WEEKDAYS[t.weekday as usize % 7]),
+        _ => format!("{} {}, {time}", MONTHS[(t.month as usize + 11) % 12], t.day),
+    }
 }
 
-fn local_time(secs: i64) -> Option<(usize, i32, i32)> {
-    let t = libc::time_t::try_from(secs).ok()?;
+/// Seconds east of UTC on this Mac at `at_ms` (0, UTC, when the zone cannot be read).
+fn local_offset_secs(at_ms: u64) -> i64 {
+    let t = secs(at_ms) as libc::time_t;
     // SAFETY: a zeroed `tm` is a valid value; `localtime_r` writes only into it and both pointers outlive the call.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
-    ok.then(|| (usize::try_from(tm.tm_wday).unwrap_or(0), tm.tm_hour, tm.tm_min))
+    if ok { tm.tm_gmtoff as i64 } else { 0 }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const NOW: u64 = 1_800_000_000_000;
+    const H: u64 = 3_600_000;
+    /// Thu 2026-12-17 10:00 UTC.
+    const NOW: u64 = 1_797_501_600_000;
+
+    fn utc(_: u64) -> i64 { 0 }
 
     fn hold(reason: HoldReason, until: Option<u64>) -> UsageHold {
         let mut h = UsageHold::new(ProviderId::ClaudeCode, usage::SUBSCRIPTION, reason, NOW);
@@ -674,27 +717,42 @@ mod tests {
 
     #[test]
     fn a_held_agent_is_described_with_the_limit_and_when_it_resumes() {
-        let mut h = hold(HoldReason::LimitReached, Some(NOW + 3_600_000));
+        let mut h = hold(HoldReason::LimitReached, Some(NOW + 4 * H));
         h.window = Some("5-hour".into());
-        let at = clock(NOW + 3_600_000 + usage::RESUME_SLACK_MS, NOW);
-        assert_eq!(describe("Alice", &h, NOW), format!("@alice is waiting for Claude Code's 5-hour limit; it resumes by itself at {at}."));
-        assert_eq!(refusal(&h, NOW), format!("Paused: Claude Code's 5-hour limit. Resumes at {at}."));
+        assert_eq!(describe_in("Alice", &h, NOW, &utc), "@alice is waiting for Claude's 5-hour limit; it resumes by itself at 2:00 pm.");
+        assert_eq!(refusal_in(&h, NOW, &utc), "Paused: Claude's 5-hour limit. Resumes at 2:00 pm.");
         h.rehold_count = usage::MAX_AUTO_REHOLDS;
         h.note = Some("It was held again 3 times right after the reset, so it waits for you.".into());
-        assert!(describe("Alice", &h, NOW).ends_with("limit. It was held again 3 times right after the reset, so it waits for you."));
-        assert_eq!(refusal(&h, NOW), "Paused: Claude Code's 5-hour limit. It waits for you to resume it.");
+        assert!(describe_in("Alice", &h, NOW, &utc).ends_with("limit. It was held again 3 times right after the reset, so it waits for you."));
+        assert_eq!(refusal_in(&h, NOW, &utc), "Paused: Claude's 5-hour limit. It waits for you to resume it.");
         let mut cap = hold(HoldReason::SpendCap, None);
         cap.note = Some(usage::cap_notice(5_000_000, 5_030_000));
         assert_eq!(describe("Bob", &cap, NOW), "@bob: Stopped at its $5.00 cap: $5.03 spent. Raise its cap, then resume it.");
         assert_eq!(refusal(&cap, NOW), "Stopped at its $5.00 cap: $5.03 spent");
+        // Who is paid, as the agent's notice and the app name them.
+        let mut gpt = hold(HoldReason::PauseOnWarning, Some(NOW + 2 * H + 90_000));
+        gpt.provider = ProviderId::OpenAi;
+        gpt.window = Some("weekly".into());
+        assert_eq!(refusal_in(&gpt, NOW, &utc), "Paused near ChatGPT's weekly limit (pause on warning). Resumes at 12:01 pm.");
+        let mut other = hold(HoldReason::LimitReached, Some(NOW + 3 * H));
+        other.provider = ProviderId::Custom("Fireworks".into());
+        other.window = Some("  ".into());
+        assert_eq!(refusal_in(&other, NOW, &utc), "Paused: Fireworks' limit. Resumes at 1:00 pm.");
     }
 
     #[test]
-    fn a_reset_days_away_names_its_weekday() {
-        let near = clock(NOW + 60_000, NOW);
-        assert_eq!(near.len(), 5, "{near}");
-        assert!(near.as_bytes()[2] == b':');
-        let far = clock(NOW + 3 * 24 * 3_600_000, NOW);
-        assert!(WEEKDAYS.iter().any(|d| far.starts_with(d)) && far.ends_with(&far[far.len() - 5..]), "{far}");
+    fn a_reset_on_another_day_names_the_day() {
+        let at = |until: u64| refusal_in(&hold(HoldReason::LimitReached, Some(until)), NOW, &utc);
+        assert_eq!(at(NOW + 24 * H), "Paused: Claude's limit. Resumes Fri 10:00 am.");
+        assert_eq!(at(NOW + 14 * H), "Paused: Claude's limit. Resumes Fri 12:00 am.");
+        assert_eq!(at(NOW + 9 * 24 * H), "Paused: Claude's limit. Resumes Dec 26, 10:00 am.");
+        // The reset passed: mlcd resumes it within the minute.
+        assert_eq!(at(NOW - 1_000), "Paused: Claude's limit. Resumes in about a minute.");
+        let mut h = hold(HoldReason::LimitReached, Some(NOW + 24 * H));
+        h.window = Some("weekly".into());
+        assert_eq!(describe_in("Alice", &h, NOW, &utc), "@alice is waiting for Claude's weekly limit; it resumes by itself Fri 10:00 am.");
+        // The local zone is the Mac's: west of UTC the same reset is earlier in the day.
+        let new_york = |_: u64| -5 * 3600;
+        assert_eq!(refusal_in(&hold(HoldReason::LimitReached, Some(NOW + 4 * H)), NOW, &new_york), "Paused: Claude's limit. Resumes at 9:00 am.");
     }
 }
