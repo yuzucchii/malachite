@@ -405,3 +405,37 @@ async fn restart_brings_online_agents_back_within_the_cap() {
     assert_eq!(st[0].agent.id, a.id, "online first: {st:?}");
     daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn an_agent_a_restart_cut_off_mid_turn_continues_by_itself() {
+    let env = TestEnv::new();
+    let (daemon, c) = env.start(vec![]).await;
+    let cat = create_category(&c, &env).await;
+    let a = spawn(&c, cat.id, spec("alpha", "custom:mock")).await;
+    let b = spawn(&c, cat.id, spec("bravo", "custom:mock")).await;
+    daemon.shutdown().await;
+    drop(c);
+    // As the stop notes it: alpha was mid-turn, bravo idle.
+    {
+        let store = mlc_store::Store::open(env.dir.join("h").join("malachite.db")).unwrap();
+        store.set_setting("restart.cut_short", &serde_json::json!([a.id])).unwrap();
+    }
+    let (daemon, c) = env.start(vec![]).await;
+    // The continue line goes out while the daemon starts, before this client listens: poll the room.
+    let mut h = Vec::new();
+    for _ in 0..100 {
+        h = history(&c, a.room).await;
+        if h.iter().any(|m| m.text().contains("Malachite restarted") && m.author == Author::Agent(a.id)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(h.iter().any(|m| m.text().contains("Malachite restarted") && m.author == Author::Agent(a.id)), "alpha answered the continue line: {h:?}");
+    assert!(h.iter().any(|m| m.author == Author::System && m.text().contains("Malachite restarted while you were working")), "{h:?}");
+    assert!(!history(&c, b.room).await.iter().any(|m| m.text().contains("Malachite restarted")));
+    daemon.shutdown().await;
+    drop(c);
+    // Once only: the note is gone after it was acted on.
+    let store = mlc_store::Store::open(env.dir.join("h").join("malachite.db")).unwrap();
+    assert_eq!(store.get_setting("restart.cut_short").unwrap(), None);
+}

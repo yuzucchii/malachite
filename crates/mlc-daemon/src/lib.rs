@@ -38,6 +38,7 @@ mod files; // GUI port: read-only project files (ListFiles, ReadFile, Outline)
 mod fire; // providers §11: letting agents go
 mod fork; // GUI port: ForkRoom
 mod google; // gemini.md §5: hosted:google-cloud, the Google sign-in
+mod resume; // turns a daemon restart cut short continue by themselves
 mod gate; // skills spec §7: the permission gate (dedupe, deny memo, retry stop)
 mod guardrails; // providers §7: which preset an agent runs with
 /// Automatic storage upkeep. Public only so its schedule can be tested (`tests/gc.rs`).
@@ -175,6 +176,7 @@ impl Daemon {
         catalog::start(&core); // providers §4: the OpenRouter catalog refresh
         workflow::start(&core); // workflows: picks up what a restart left
         skills::start(&core); // skills: staging cleanup, held-card recovery, owed deliveries
+        resume::continue_cut_short(&core, &interrupted);
         watch::start(&core); // autonomy §2.3: the event loop and tick of watches, goals and nudges
         approvals::start(&core); // autonomy §5.3: prompts past their deadline take the recommended option
         let gc_sched = gc::start(&core);
@@ -241,6 +243,7 @@ fn acquire_data_lock(data_dir: &Path) -> anyhow::Result<std::fs::File> {
 async fn teardown(core: &Arc<Core>) {
     tracing::info!("mlcd shutting down");
     core.shutting_down.store(true, Ordering::SeqCst);
+    resume::note(core);
     core.stop_agents_where(|_| true).await;
     subzero::stop(core);
     let c = core.clone();
