@@ -257,6 +257,37 @@ impl Inbox {
         let c = &t.colors;
         let project = self.project(cx);
         let mut cards = Vec::new();
+        // Notices, not cards (autonomy.md §3.7): a goal that paused (no progress, out of credit, the hourly cap).
+        let mut paused: Vec<_> = s
+            .agents
+            .values()
+            .filter(|a| !self.project_only || project == s.category_of_room(a.room))
+            .filter_map(|a| s.goal_of(a.id).filter(|w| matches!(w.state, mlc_protocol::watch::WatchState::Paused { .. })).map(|w| (a.room, a.spec.name.clone(), w.id, w.state.clone())))
+            .collect();
+        paused.sort_by_key(|(_, _, id, _)| *id);
+        for (room, name, watch, state) in paused {
+            let why = match &state {
+                mlc_protocol::watch::WatchState::Paused { why } => why.clone(),
+                _ => String::new(),
+            };
+            let card = self
+                .card(room, cards.len(), cx)
+                .child(
+                    row()
+                        .child(div().font_family(icons::FONT).text_color(c.warning).child(icons::CLOCK))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .debug_selector(move || format!("goal-paused-{}", watch.0))
+                                .child(format!("@{name}'s goal is paused: {why}.")),
+                        ),
+                )
+                .child(row().child(Button::subtle("goal-resume", "Resume goal").size(ButtonSize::Sm).on_click(cx.listener(move |this, _, _, cx| {
+                    this.store.update(cx, |s, cx| s.watch_resume(watch, cx)).detach();
+                }))));
+            cards.push(card.id(SharedString::from(format!("goal-notice-{}", watch.0))).into_any_element());
+        }
         // The same request asked again by one agent is one card (the gate joins them).
         let mut seen = std::collections::HashSet::new();
         for p in s.pending_permissions(None) {
@@ -607,6 +638,47 @@ mod tests {
         vcx.run_until_parked();
         assert!(vcx.debug_bounds(Box::leak(format!("deadline-{id}").into_boxed_str())).is_some(), "the chip is shown");
         assert!(vcx.debug_bounds(Box::leak(format!("wait-for-me-{id}").into_boxed_str())).is_some(), "Wait for me is offered");
+    }
+
+    /// A goal that paused is a notice in the inbox (autonomy.md §3.7), with Resume.
+    #[gpui::test]
+    fn a_paused_goal_is_a_notice(cx: &mut TestAppContext) {
+        use mlc_protocol::watch::{Watch, WatchDo, WatchId, WatchKind, WatchOn, WatchState};
+        let (store, mock) = mock_store(cx);
+        let (_inbox, vcx) = open("approvals", cx);
+        let (agent, category) = store.read_with(vcx, |s, _| {
+            let p = s.pending_permissions(None)[0];
+            (p.agent, p.category)
+        });
+        let mut goal = Watch {
+            id: WatchId(41),
+            kind: WatchKind::Goal,
+            agent,
+            category,
+            on: WatchOn::AgentIdle,
+            action: WatchDo::Nudge { text: None },
+            goal: Some("finish the rig".into()),
+            until_ms: None,
+            made_by: mlc_protocol::Author::Human,
+            created_ms: mlc_protocol::now_ms(),
+            fires: 6,
+            last_fired_ms: None,
+            next_ms: None,
+            stalls: 6,
+            state: WatchState::Active,
+            by_coordinator: false,
+            tied_to: None,
+            waited_on: vec![],
+        };
+        mock.emit(Event::WatchChanged(goal.clone()));
+        pump(vcx, &store, |s| s.goal_of(agent).is_some());
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("goal-paused-41").is_none(), "an active goal is no notice");
+        goal.state = WatchState::Paused { why: "no progress after 6 nudges".into() };
+        mock.emit(Event::WatchChanged(goal));
+        pump(vcx, &store, |s| s.goal_of(agent).is_some_and(|w| matches!(w.state, WatchState::Paused { .. })));
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("goal-paused-41").is_some(), "the notice is shown");
     }
 
     #[test]

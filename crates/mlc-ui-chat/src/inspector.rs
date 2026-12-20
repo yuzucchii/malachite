@@ -12,7 +12,9 @@ use mlc_ui_kit::{Button, ButtonSize, InputEvent, TextInput, icons};
 use mlc_ui_state::{AppStore, Surface};
 use mlc_ui_theme::ActiveTheme;
 
+mod autonomy;
 mod capabilities;
+pub use autonomy::AutonomyPanel;
 pub use capabilities::CapabilitiesPanel;
 
 pub(crate) fn row() -> Div {
@@ -379,6 +381,8 @@ pub struct PerformancePanel {
     soul: Entity<SoulPanel>,
     /// What the agent's model can do, between the Soul and the numbers.
     capabilities: Entity<CapabilitiesPanel>,
+    /// Goal, nudge, other watches and plan pre-approval (autonomy.md §3.7, §5.6).
+    autonomy: Entity<AutonomyPanel>,
 }
 
 impl PerformancePanel {
@@ -394,7 +398,8 @@ impl PerformancePanel {
         .detach();
         let soul = cx.new(|cx| SoulPanel::new(agent, cx));
         let capabilities = cx.new(|cx| CapabilitiesPanel::new(agent, cx));
-        Self { agent, reason, confirming: false, busy: false, error: None, soul, capabilities }
+        let autonomy = cx.new(|cx| AutonomyPanel::new(agent, cx));
+        Self { agent, reason, confirming: false, busy: false, error: None, soul, capabilities, autonomy }
     }
 
     /// Show the reason field and the "Fire" / "Keep" buttons.
@@ -566,7 +571,13 @@ impl Render for PerformancePanel {
             .child(Self::lines(&a, cx))
             .child(tail)
             .when_some(self.error.clone(), |d, e| d.child(warning(e.into())));
-        column().gap(px(16.)).child(self.soul.clone()).child(self.capabilities.clone()).child(performance).into_any_element()
+        column()
+            .gap(px(16.))
+            .child(self.soul.clone())
+            .child(self.capabilities.clone())
+            .child(self.autonomy.clone())
+            .child(performance)
+            .into_any_element()
     }
 }
 
@@ -605,14 +616,28 @@ mod tests {
             mlc_ui_kit::init(cx);
             AppStore::init(src.clone(), cx)
         });
+        // Wait for the whole seed (the agent list stops growing), so the pick below doesn't depend on load order.
+        let (mut last, mut steady) = (0, 0);
         for _ in 0..2000 {
             cx.run_until_parked();
-            if store.read_with(cx, |s, _| s.agents.len() >= 2) {
+            let n = store.read_with(cx, |s, _| s.agents.len());
+            steady = if n >= 2 && n == last { steady + 1 } else { 0 };
+            last = n;
+            if steady >= 20 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        let agent = store.read_with(cx, |s, _| s.agents.values().min_by_key(|a| (a.created_ms, a.id)).map(|a| a.id).unwrap());
+        // An idle agent with no pending request: a busy one refuses edits.
+        let agent = store.read_with(cx, |s, _| {
+            let waiting: Vec<AgentId> = s.pending_permissions(None).iter().map(|p| p.agent).collect();
+            s.agents
+                .values()
+                .filter(|a| a.state.lifecycle() != mlc_protocol::Lifecycle::Busy && !waiting.contains(&a.id) && a.spec.tuning.soul.is_none())
+                .min_by_key(|a| (a.created_ms, a.id))
+                .map(|a| a.id)
+                .unwrap()
+        });
         (store, src, agent)
     }
 
@@ -723,6 +748,18 @@ mod tests {
 
         panel.update(cx, |p, cx| p.rehire(cx));
         wait(cx, |cx| store.read_with(cx, |s, _| s.agents[&agent].meta.fired.is_none()));
+    }
+
+    /// "Plans from this agent" writes `agent.<id>.plans`, and a new panel reads it back.
+    #[gpui::test]
+    fn the_autonomy_block_sets_plan_approval_ahead(cx: &mut TestAppContext) {
+        let (_store, agent) = connected(cx);
+        let panel = cx.new(|cx| AutonomyPanel::new(agent, cx));
+        cx.run_until_parked();
+        panel.update(cx, |p, cx| p.set_plans("always", cx));
+        cx.run_until_parked();
+        let again = cx.new(|cx| AutonomyPanel::new(agent, cx));
+        wait(cx, |cx| again.read_with(cx, |p, _| p.plans() == "always"));
     }
 
     #[gpui::test]
