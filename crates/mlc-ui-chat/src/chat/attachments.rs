@@ -388,8 +388,9 @@ impl ChatWidget {
                         .background_spawn(async move {
                             if is_image {
                                 decode_image(&p, &*decoder, &svg).map(|image| {
+                                    // On the full decode, as the gallery does, so both say the same share.
+                                    let alpha = image.as_bytes(0).map(alpha_of);
                                     let (thumb, dims) = media::shrink_image(image);
-                                    let alpha = thumb.as_bytes(0).map(alpha_of);
                                     (Some(thumb), None, None, Some(dims), alpha)
                                 })
                             } else {
@@ -1278,7 +1279,6 @@ impl Ctx {
     }
 }
 
-/// Number of entries of a zip file (from its last bytes); `None` when it isn't one or can't be read.
 /// The picture of an image preview, sized `size` (the image fitted), with a checkerboard behind it when the image
 /// has transparent pixels. A click opens the viewer.
 fn image_box(
@@ -1326,12 +1326,13 @@ fn image_box(
 fn alpha_badge(alpha: Alpha, cx: &App) -> AnyElement {
     let c = &cx.theme().colors;
     let (text, color) = match alpha {
-        Alpha::Transparent { percent } => (format!("Transparent · {percent}%"), c.info),
-        Alpha::Opaque => ("Opaque".to_string(), c.text_faint),
+        Alpha::Transparent { .. } => (alpha.label(), c.info),
+        Alpha::Opaque => (alpha.label(), c.text_faint),
     };
     div().debug_selector(move || format!("{IMAGE_ALPHA_SELECTOR}-{}", alpha.word())).child(Badge::new(text).color(color)).into_any_element()
 }
 
+/// Number of entries of a zip file (from its last bytes); `None` when it isn't one or can't be read.
 fn zip_entries(path: &std::path::Path) -> Option<u32> {
     use std::io::{Seek, SeekFrom};
     let mut f = std::fs::File::open(path).ok()?;

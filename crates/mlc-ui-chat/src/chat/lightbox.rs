@@ -332,8 +332,7 @@ impl ChatWidget {
         let alpha = self.attachment_alpha(&a.id);
         let see_through = matches!(alpha, Some(crate::gallery::Alpha::Transparent { .. }));
         let alpha_word = match alpha {
-            Some(crate::gallery::Alpha::Transparent { percent }) => format!(" · transparent ({percent}%)"),
-            Some(crate::gallery::Alpha::Opaque) => " · opaque".to_string(),
+            Some(a) => format!(" · {}", a.label()),
             None => String::new(),
         };
         let meta = format!(

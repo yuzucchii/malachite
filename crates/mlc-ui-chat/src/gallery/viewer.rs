@@ -177,8 +177,8 @@ impl GalleryWidget {
 
         let alpha_badge = facts.map(|(_, a)| {
             let (text, color) = match a {
-                Alpha::Transparent { percent } => (format!("Transparent · {percent}%"), c.success),
-                Alpha::Opaque => ("Opaque".to_string(), c.warning),
+                Alpha::Transparent { .. } => (a.label(), c.success),
+                Alpha::Opaque => (a.label(), c.warning),
             };
             div().debug_selector(move || format!("{ALPHA_SELECTOR}-{}", a.word())).child(Badge::new(text).color(color))
         });
@@ -188,7 +188,7 @@ impl GalleryWidget {
             Some(Verdict::Rejected { note: None }) => Some(("Rejected".to_string(), c.danger)),
             None => None,
         };
-        let approved_and_sent = matches!(item.verdict, Some(Verdict::Approved)) && self.approvals_waiting(cx) == 0;
+        let approved_and_sent = matches!(item.verdict, Some(Verdict::Approved)) && !self.approval_waiting(&item.attachment.id, cx);
         let verdict_word = if approved_and_sent { Some(("Approved".to_string(), c.success)) } else { verdict_word };
 
         let bar = div()
@@ -391,9 +391,9 @@ impl GalleryWidget {
                     div().debug_selector(|| REJECT_SEND_SELECTOR.to_string()).child(
                         Button::danger("gallery-reject-send", "Send reject")
                             .size(ButtonSize::Sm)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 let note = this.note.read(cx).text().to_string();
-                                this.reject_current(Some(note), cx);
+                                this.reject_current(Some(note), window, cx);
                             })),
                     ),
                 )

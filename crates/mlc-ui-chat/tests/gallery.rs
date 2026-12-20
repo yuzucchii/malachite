@@ -312,7 +312,7 @@ fn approvals_wait_a_reject_goes_at_once_with_its_note_and_open_in_room_selects_t
     pump_until(vcx, |_| rec.posts().len() > posts_before);
     let (room, text, attachments) = rec.posts().pop().unwrap();
     assert_eq!(room, atlas.room);
-    assert!(text.starts_with("Approved 1 image:"), "{text}");
+    assert!(text.starts_with("@atlas Approved 1 image:"), "{text}");
     assert!(text.contains("b.png") && text.contains("a blue square"), "{text}");
     assert!(attachments.is_empty());
     assert_eq!(g.read_with(vcx, |g, cx| g.approvals_waiting(cx)), 0);
@@ -331,9 +331,14 @@ fn approvals_wait_a_reject_goes_at_once_with_its_note_and_open_in_room_selects_t
     let (room, text, attachments) = rec.posts().pop().unwrap();
     assert_eq!(room, atlas.room);
     assert_eq!(attachments, vec![first.clone()]);
-    assert!(text.starts_with("Rejected: a.png"), "{text}");
+    assert!(text.starts_with("@atlas Rejected: a.png"), "addressed to the owner: {text}");
     assert!(text.contains("Note: too dark"), "{text}");
     assert!(!g.read_with(vcx, |g, _| g.note_open()));
+    // The keys are the gallery's again without a click: Esc leaves the viewer.
+    draw(vcx);
+    assert!(g.read_with(vcx, |g, _| g.viewer_image().is_some()));
+    vcx.simulate_keystrokes("escape");
+    assert!(g.read_with(vcx, |g, _| g.viewer_image().is_none()), "focus went back to the gallery after the reject");
 
     // The verdict filters list them.
     g.update(vcx, |g, cx| g.set_status_filter(StatusFilter::Rejected, cx));

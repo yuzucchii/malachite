@@ -115,7 +115,8 @@ fn an_image_shows_up_while_its_message_streams_and_a_reject_reaches_its_agent(cx
     let (room, text, attachments) = rec.posts().pop().unwrap();
     assert_eq!(room, atlas.room);
     assert_eq!(attachments, vec![item.id().clone()]);
-    assert!(text.starts_with("Rejected: poster-0.png"), "{text}");
+    // Addressed to the owner, so the room's routing gives it to exactly that agent.
+    assert!(text.starts_with(&format!("@{} Rejected: poster-0.png", atlas.spec.name.to_lowercase())), "{text}");
     assert!(text.contains("Note: Too dark."), "{text}");
     assert!(!text.contains(&format!("@{}", quill.spec.name)), "mentions in the note are defused: {text}");
     assert_eq!(store.read_with(cx, |s, _| s.media_items(cat)[0].verdict.clone()), Some(Verdict::Rejected { note: Some(format!("Too dark. Ask @{} for help.", quill.spec.name)) }));
@@ -278,6 +279,29 @@ fn approvals_wait_and_go_with_the_next_reject_or_on_their_own() {
     assert!(posts[0].text.starts_with("Approved 2 images:"), "{}", posts[0].text);
     assert_eq!(w.s.media_item(w.cat, &imgs[2].id).unwrap().verdict, Some(Verdict::Approved));
     assert!(w.s.media_flush_approvals(w.cat).is_empty());
+}
+
+#[test]
+fn each_approval_says_whether_it_still_waits_and_a_gone_owners_approvals_stay() {
+    let mut w = world();
+    // Two owners: Kitsune (via its image child) and the chordinator's own image.
+    let chord = w.s.agents.values().find(|a| a.spec.name == "chordinator").cloned().unwrap();
+    let (a, b, c) = (image("a.png", 1), image("b.png", 2), image("c.png", 3));
+    post(&mut w.s, w.cat, w.nb.room, Author::Agent(w.nb.id), 10, "a", &a);
+    post(&mut w.s, w.cat, chord.room, Author::Agent(chord.id), 11, "b", &b);
+    post(&mut w.s, w.cat, w.nb.room, Author::Agent(w.nb.id), 12, "c", &c);
+    w.s.media_verdict(w.cat, &a.id, Verdict::Approved).unwrap();
+    w.s.media_verdict(w.cat, &b.id, Verdict::Approved).unwrap();
+    assert!(w.s.media_approval_waiting(w.cat, &a.id) && w.s.media_approval_waiting(w.cat, &b.id));
+    // A reject for Kitsune takes A along; B (the chordinator's) still waits.
+    w.s.media_verdict(w.cat, &c.id, Verdict::Rejected { note: None }).unwrap();
+    assert!(!w.s.media_approval_waiting(w.cat, &a.id));
+    assert!(w.s.media_approval_waiting(w.cat, &b.id));
+    // The chordinator is removed: its approval cannot be sent and keeps waiting.
+    w.s.apply(&Event::AgentRemoved { id: chord.id, category: w.cat });
+    assert!(w.s.media_flush_approvals(w.cat).is_empty());
+    assert!(w.s.media_approval_waiting(w.cat, &b.id));
+    assert_eq!(w.s.media_approvals_waiting(w.cat), 1);
 }
 
 #[test]

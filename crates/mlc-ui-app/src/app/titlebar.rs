@@ -19,7 +19,7 @@ use gpui::{
     ParentElement as _, Pixels, Point, Render, SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window,
     WindowControlArea, div, point, px, svg,
 };
-use mlc_protocol::{AgentId, Author, CategoryId};
+use mlc_protocol::{AgentId, CategoryId};
 use mlc_ui_kit::{Kbd, Tooltip, icons as ic};
 use mlc_ui_nav::{NavOverlay, open_palette};
 use mlc_ui_state::{AppStore, Surface};
@@ -522,7 +522,8 @@ impl MalachiteRoot {
                 .and_then(|w| w.downcast::<mlc_ui_chat::GalleryWidget>())
         };
         if let Some(gallery) = gallery {
-            gallery.update(cx, |g, cx| g.set_author_filter(agent.map(Author::Agent), cx));
+            // The agent's work: what it posted and what its image children made for it.
+            gallery.update(cx, |g, cx| g.set_owner_filter(agent, cx));
         }
     }
 

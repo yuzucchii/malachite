@@ -152,13 +152,60 @@ fn show_images_in_the_agent_menu_filters_to_the_agent(cx: &mut TestAppContext) {
     let all = galleries(&root, cx);
     assert_eq!(all.len(), 1);
     let g = gallery_widget(&root, all[0].0, cx);
-    assert_eq!(g.read_with(cx, |g, _| (g.category(), g.author_filter())), (Some(agent.category), Some(Author::Agent(agent.id))));
+    assert_eq!(g.read_with(cx, |g, _| (g.category(), g.owner_filter())), (Some(agent.category), Some(agent.id)));
 
     // The project's entry shows everyone again in the same tab.
     menu(&root, Surface::Project(agent.category), cx);
     activate(&root, "Show images", cx);
     assert_eq!(galleries(&root, cx).len(), 1);
-    assert_eq!(g.read_with(cx, |g, _| g.author_filter()), None);
+    assert_eq!(g.read_with(cx, |g, _| (g.owner_filter(), g.author_filter())), (None, None));
+}
+
+#[gpui::test]
+fn show_images_of_a_parent_lists_what_its_image_child_made(cx: &mut TestAppContext) {
+    let (root, store, src, cx) = open_root(cx);
+    let parent = store.read_with(cx, |s, _| s.agents.values().find(|a| a.meta.fired.is_none()).cloned().unwrap());
+    let cat = parent.category;
+    // An image child in a room of its own; it posts the picture, the daemon relays it into the parent's room.
+    let mut child = parent.clone();
+    child.id = AgentId::new();
+    child.room = Room::channel(ChannelId::new());
+    child.spec.name = "nb".into();
+    child.spec.model = "gemini-3.1-flash-image".into();
+    child.created_ms += 1;
+    child.meta.parent = Some(parent.id);
+    child.meta.depth = parent.meta.depth + 1;
+    src.emit(Event::AgentUpserted(child.clone()));
+    let Ok(Response::Attachment(a)) =
+        src.handle(Request::AddAttachment { category: cat, source: AttachmentSource::Bytes { name: "fox.png".into(), data: png(7) } })
+    else {
+        panic!("no attachment")
+    };
+    let msg = |room, author, at, text: &str| Message {
+        id: MessageId::new(),
+        category: cat,
+        room,
+        author,
+        created_ms: at,
+        parts: vec![Part::Text { text: text.into() }, Part::Attachment { attachment: a.clone() }],
+        status: MessageStatus::Complete,
+    };
+    src.emit(Event::MessageCreated(msg(child.room, Author::Agent(child.id), 10, "Here.")));
+    src.emit(Event::MessageCreated(msg(parent.room, Author::System, 20, "your helper finished: Here.\nPrompt: a fox")));
+    for _ in 0..400 {
+        cx.run_until_parked();
+        if store.read_with(cx, |s, _| s.media_item(cat, &a.id).is_some_and(|i| i.copies.len() == 2)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(store.read_with(cx, |s, _| s.media_item(cat, &a.id).and_then(|i| i.author().copied())), Some(Author::Agent(child.id)));
+
+    menu(&root, Surface::Agent(parent.id), cx);
+    activate(&root, "Show images", cx);
+    let all = galleries(&root, cx);
+    let g = gallery_widget(&root, all[0].0, cx);
+    assert!(g.read_with(cx, |g, _| g.visible().contains(&a.id)), "the parent's gallery lists its image child's picture");
 }
 
 #[gpui::test]

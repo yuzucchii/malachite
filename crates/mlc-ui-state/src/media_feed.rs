@@ -86,7 +86,7 @@ impl MediaItem {
     pub fn seen_in(&self, room: Room) -> bool { self.copies.iter().any(|c| c.room == room) }
 }
 
-/// A message to send for verdicts ([`StoreState::media_verdict`]): Serial, in `room` (the owning agent's).
+/// A message to send for verdicts ([`StoreState::media_verdict`]): to `agent` (the owner), in `room` (its room).
 #[derive(Clone, Debug, PartialEq)]
 pub struct VerdictPost {
     pub agent: AgentId,
@@ -128,7 +128,8 @@ pub fn caption_of(text: &str) -> (String, bool) {
     };
     for line in text.lines() {
         let l = line.trim_start();
-        if l.len() >= 7 && l[..7].eq_ignore_ascii_case("prompt:") {
+        // `get` instead of slicing: byte 7 can fall inside a multi-byte character ("Here — …").
+        if l.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("prompt:")) {
             return (clip(&l[7..]), true);
         }
     }
@@ -174,6 +175,11 @@ impl MediaFeed {
     /// Approvals of `category` waiting to be sent.
     pub fn approvals_waiting(&self, category: CategoryId) -> usize { self.approvals.get(&category).map_or(0, Vec::len) }
 
+    /// Whether the approval of image `id` of `category` waits to be sent.
+    pub fn approval_waiting(&self, category: CategoryId, id: &AttachmentId) -> bool {
+        self.approvals.get(&category).is_some_and(|w| w.iter().any(|(_, a)| a == id))
+    }
+
     /// Apply a pushed event. Returns whether the feed changed.
     pub fn observe(&mut self, ev: &Event) -> bool {
         match ev {
@@ -189,7 +195,11 @@ impl MediaFeed {
                     if l.text.len() < MAX_LIVE_TEXT {
                         l.text.push_str(text);
                     }
-                    let text = l.text.clone();
+                    // Only messages with an image have a caption to follow; skip the clone for every other delta.
+                    if !self.items.get(category).is_some_and(|list| list.iter().any(|i| i.copies.iter().any(|c| c.message == *id))) {
+                        return false;
+                    }
+                    let text = self.live.get(id).map(|l| l.text.clone()).unwrap_or_default();
                     self.recaption(*category, *id, &text)
                 }
                 PartDelta::Push { part } | PartDelta::Replace { part, .. } => {
@@ -384,6 +394,9 @@ impl StoreState {
     /// Approvals of `category` that wait to be sent.
     pub fn media_approvals_waiting(&self, category: CategoryId) -> usize { self.media.approvals_waiting(category) }
 
+    /// Whether the approval of image `id` of `category` waits to be sent (it goes with its owner's next reject).
+    pub fn media_approval_waiting(&self, category: CategoryId, id: &AttachmentId) -> bool { self.media.approval_waiting(category, id) }
+
     /// Whether `a` is a spawned child on a model that makes media instead of driving tools (an image child).
     pub fn is_media_child(&self, a: &AgentInfo) -> bool {
         if a.meta.parent.is_none() {
@@ -454,7 +467,8 @@ impl StoreState {
         Ok(posts)
     }
 
-    /// Every waiting approval of `category`, as one message per owning agent.
+    /// Every waiting approval of `category`, as one message per owning agent. Approvals of an agent that is gone
+    /// stay waiting (they are not reported as sent).
     pub fn media_flush_approvals(&mut self, category: CategoryId) -> Vec<VerdictPost> {
         let Some(waiting) = self.media.approvals.remove(&category).filter(|w| !w.is_empty()) else { return Vec::new() };
         let mut owners: Vec<AgentId> = Vec::new();
@@ -464,10 +478,18 @@ impl StoreState {
             }
         }
         let mut posts = Vec::new();
+        let mut kept = Vec::new();
         for owner in owners {
-            let Some(room) = self.agents.get(&owner).map(|a| a.room) else { continue };
-            let ids: Vec<AttachmentId> = waiting.iter().filter(|(a, _)| *a == owner).map(|(_, i)| i.clone()).collect();
+            let mine = waiting.iter().filter(|(a, _)| *a == owner);
+            let Some(room) = self.agents.get(&owner).map(|a| a.room) else {
+                kept.extend(mine.cloned());
+                continue;
+            };
+            let ids: Vec<AttachmentId> = mine.map(|(_, i)| i.clone()).collect();
             posts.push(VerdictPost { agent: owner, room, text: defuse_mentions(&self.approvals_text(category, &ids)), attachments: Vec::new() });
+        }
+        if !kept.is_empty() {
+            self.media.approvals.insert(category, kept);
         }
         self.media.touch();
         self.touch();
@@ -595,7 +617,8 @@ impl AppStore {
     fn post_verdicts(&mut self, posts: Vec<VerdictPost>, cx: &mut Context<Self>) -> Result<(), String> {
         let mut first_err = None;
         for p in posts {
-            if let Err(e) = self.enqueue(p.room, p.text, p.attachments, QueueMode::Serial, Vec::new(), cx) {
+            // Addressed to the chosen owner: Serial would go to whichever agent the room picks.
+            if let Err(e) = self.enqueue(p.room, p.text, p.attachments, QueueMode::ByAgent, vec![p.agent], cx) {
                 first_err.get_or_insert(e);
             }
         }
@@ -707,5 +730,24 @@ mod tests {
         let (c, p) = caption_of(&"y".repeat(900));
         assert!(!p);
         assert_eq!(c.chars().count(), MAX_CAPTION_CHARS);
+    }
+
+    #[test]
+    fn captions_of_multi_byte_text_do_not_panic() {
+        assert_eq!(caption_of("Here — the fox"), ("Here — the fox".into(), false));
+        assert_eq!(caption_of("Voilà la photo"), ("Voilà la photo".into(), false));
+        assert_eq!(caption_of("狐の画像です、どうぞ"), ("狐の画像です、どうぞ".into(), false));
+        assert_eq!(caption_of("ありがとう\nPrompt: 狐"), ("狐".into(), true));
+    }
+
+    #[test]
+    fn a_streaming_reply_in_a_project_with_images_does_not_panic() {
+        let (c, room, _) = setup();
+        let mut f = MediaFeed::default();
+        let img = msg(c, room, Author::System, 5, vec![Part::Attachment { attachment: att("a.png", 1) }], MessageStatus::Complete);
+        assert!(f.observe(&Event::MessageCreated(img)));
+        let m = msg(c, room, Author::System, 10, vec![], MessageStatus::Streaming);
+        f.observe(&Event::MessageCreated(m.clone()));
+        assert!(!f.observe(&Event::MessageDelta { id: m.id, category: c, room, delta: PartDelta::Text { index: 0, text: "Here — the fox".into() } }));
     }
 }

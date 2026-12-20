@@ -206,11 +206,18 @@ impl GalleryWidget {
                 .on_click(cx.listener(move |this, _, _, cx| this.set_status_filter(f, cx)))
                 .into_any_element()
         });
-        let authors: Vec<AnyElement> = if self.authors.len() > 1 || self.author.is_some() {
+        let owner_chip = self.owner.map(|o| {
+            Chip::new(format!("Work of {}", s.author_name(Author::Agent(o))))
+                .id("gallery-owner")
+                .selected(true)
+                .on_click(cx.listener(|this, _, _, cx| this.set_owner_filter(None, cx)))
+                .into_any_element()
+        });
+        let authors: Vec<AnyElement> = if self.authors.len() > 1 || self.author.is_some() || self.owner.is_some() {
             std::iter::once(
                 Chip::new("Everyone")
                     .id("gallery-author-all")
-                    .selected(self.author.is_none())
+                    .selected(self.author.is_none() && self.owner.is_none())
                     .on_click(cx.listener(|this, _, _, cx| this.set_author_filter(None, cx)))
                     .into_any_element(),
             )
@@ -222,6 +229,7 @@ impl GalleryWidget {
                     .on_click(cx.listener(move |this, _, _, cx| this.set_author_filter(Some(a), cx)))
                     .into_any_element()
             }))
+            .chain(owner_chip)
             .collect()
         } else {
             Vec::new()
@@ -296,11 +304,7 @@ impl GalleryWidget {
                 .items_center()
                 .gap(px(8.))
                 .child(empty(icons::IMAGE, "Nothing matches these filters", "", cx))
-                .child(Button::subtle("gallery-show-all", "Show all").size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| {
-                    this.author = None;
-                    this.status = StatusFilter::All;
-                    this.rebuild(cx);
-                })))
+                .child(Button::subtle("gallery-show-all", "Show all").size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| this.show_all(cx))))
                 .into_any_element()
         } else {
             let cols = self.columns();
@@ -403,8 +407,8 @@ impl GalleryWidget {
                                 .child(word),
                         )
                     })
-                    .when_some(alpha.filter(|a| *a != Alpha::Opaque), |d, _| {
-                        d.child(div().absolute().bottom(px(4.)).left(px(4.)).child(Badge::new("transparent").color(c.info)))
+                    .when_some(alpha.filter(|a| *a != Alpha::Opaque), |d, a| {
+                        d.child(div().absolute().bottom(px(4.)).left(px(4.)).child(Badge::new(a.label()).color(c.info)))
                     }),
             )
             .child(Label::new(format!("{author} · {ago} ago")).small().truncate())

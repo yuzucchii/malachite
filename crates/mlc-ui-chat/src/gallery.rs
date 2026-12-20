@@ -135,6 +135,14 @@ impl Alpha {
             Alpha::Transparent { .. } => "transparent",
         }
     }
+
+    /// What badges and captions say: "Transparent · N%" or "Opaque", the same everywhere.
+    pub fn label(self) -> String {
+        match self {
+            Alpha::Opaque => "Opaque".into(),
+            Alpha::Transparent { percent } => format!("Transparent · {percent}%"),
+        }
+    }
 }
 
 /// A tile's thumbnail.
@@ -168,6 +176,9 @@ pub struct GalleryWidget {
     pub(crate) status: StatusFilter,
     /// Only this author's images.
     pub(crate) author: Option<Author>,
+    /// Only the images of this agent's work: it posted a copy, or verdicts on the image go to it
+    /// ([`mlc_ui_state::StoreState::media_owner`]), so an image child's pictures count for its parent.
+    pub(crate) owner: Option<AgentId>,
     /// The filtered images, newest first.
     pub(crate) visible: Vec<AttachmentId>,
     /// Authors in the feed with their image counts (for the filter), most images first.
@@ -203,15 +214,15 @@ pub struct GalleryWidget {
 impl GalleryWidget {
     /// State: `{"category": "<id>", "backdrop": "black", "status": "pending"}` (all optional; no category follows
     /// the selected project).
-    pub fn new(state: Value, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(state: Value, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = AppStore::global(cx);
         let note = cx.new(|cx| TextInput::single_line(cx).field("Reject note").placeholder("What is wrong (optional), then Enter"));
         let subs = vec![
             cx.observe(&store, |this, _, cx| this.sync(cx)),
-            cx.subscribe(&note, |this, _, ev: &InputEvent, cx| {
+            cx.subscribe_in(&note, window, |this, _, ev: &InputEvent, window, cx| {
                 if let InputEvent::Submit(text) = ev {
                     let text = text.clone();
-                    this.reject_current(Some(text), cx);
+                    this.reject_current(Some(text), window, cx);
                 }
             }),
         ];
@@ -221,6 +232,7 @@ impl GalleryWidget {
             category: None,
             status: state.get("status").and_then(Value::as_str).and_then(StatusFilter::parse).unwrap_or_default(),
             author: None,
+            owner: None,
             visible: Vec::new(),
             authors: Vec::new(),
             counts: [0; 4],
@@ -271,6 +283,9 @@ impl GalleryWidget {
 
     pub fn author_filter(&self) -> Option<Author> { self.author }
 
+    /// The agent whose work is shown ([`Self::set_owner_filter`]).
+    pub fn owner_filter(&self) -> Option<AgentId> { self.owner }
+
     /// The thumbnail of `id` (`None` = never asked).
     pub fn thumb(&self, id: &AttachmentId) -> Option<&ThumbState> { self.thumbs.get(id) }
 
@@ -301,11 +316,31 @@ impl GalleryWidget {
         }
     }
 
+    /// Only `author`'s images (clears the owner filter).
     pub fn set_author_filter(&mut self, author: Option<Author>, cx: &mut Context<Self>) {
-        if self.author != author {
+        if self.author != author || self.owner.is_some() {
             self.author = author;
+            self.owner = None;
             self.rebuild(cx);
         }
+    }
+
+    /// Only the images of `agent`'s work: those it posted and those whose verdicts go to it (an image child's
+    /// pictures relayed to it). Clears the author filter.
+    pub fn set_owner_filter(&mut self, agent: Option<AgentId>, cx: &mut Context<Self>) {
+        if self.owner != agent || self.author.is_some() {
+            self.owner = agent;
+            self.author = None;
+            self.rebuild(cx);
+        }
+    }
+
+    /// Clear every filter.
+    pub(crate) fn show_all(&mut self, cx: &mut Context<Self>) {
+        self.author = None;
+        self.owner = None;
+        self.status = StatusFilter::All;
+        self.rebuild(cx);
     }
 
     pub fn set_backdrop(&mut self, backdrop: Backdrop, cx: &mut Context<Self>) {
@@ -328,6 +363,7 @@ impl GalleryWidget {
             self.note_open = false;
             self.cursor = None;
             self.author = None;
+            self.owner = None;
             self.error = None;
             self.fresh.clear();
             if let Some(c) = cat {
@@ -368,7 +404,11 @@ impl GalleryWidget {
         authors.sort_by_key(|a| std::cmp::Reverse(a.1));
         let visible: Vec<AttachmentId> = items
             .iter()
-            .filter(|i| self.status.keeps(i.verdict.as_ref()) && self.author.is_none_or(|a| i.author() == Some(&a)))
+            .filter(|i| {
+                self.status.keeps(i.verdict.as_ref())
+                    && self.author.is_none_or(|a| i.author() == Some(&a))
+                    && self.owner.is_none_or(|o| i.copies.iter().any(|c| c.author == Some(Author::Agent(o))) || s.media_owner(i).is_some_and(|a| a.id == o))
+            })
             .map(|i| i.id().clone())
             .collect();
         // Thumbnails of images that left the feed go.
@@ -441,6 +481,11 @@ impl GalleryWidget {
     /// Approvals waiting to be sent.
     pub fn approvals_waiting(&self, cx: &App) -> usize { self.category.map_or(0, |c| self.store.read(cx).media_approvals_waiting(c)) }
 
+    /// Whether the approval of image `id` still waits to be sent.
+    pub fn approval_waiting(&self, id: &AttachmentId, cx: &App) -> bool {
+        self.category.is_some_and(|c| self.store.read(cx).media_approval_waiting(c, id))
+    }
+
     /// Open the reject note for the image in the viewer (or the cursor's tile).
     pub fn start_reject(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.current().is_none() {
@@ -459,9 +504,11 @@ impl GalleryWidget {
     }
 
     /// Reject the current image with `note` (from the note field).
-    pub fn reject_current(&mut self, note: Option<String>, cx: &mut Context<Self>) {
+    /// The keys go back to the gallery, so the review goes on (A, R, arrows) without a click.
+    pub fn reject_current(&mut self, note: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.current() else { return };
         self.note_open = false;
+        window.focus(&self.focus, cx);
         self.reject(&id, note, cx);
     }
 
