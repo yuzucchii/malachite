@@ -139,6 +139,9 @@ impl Helper {
         }
     }
 
+    /// Automatic was just chosen and mlcd has not said yet what it picks.
+    fn auto_pending(self, s: &CapabilitySettings) -> bool { s.auto_pick_pending(self == Helper::Vision) }
+
     /// The helper the daemon uses now (`HarnessServices`).
     fn in_use(self, h: &mlc_protocol::capability::HarnessServices) -> Option<&HelperModel> {
         match self {
@@ -667,7 +670,8 @@ impl ModelsPage {
                 let known = s.known_capability_settings().filter(|k| h.choice(k).is_auto());
                 match known.and_then(|k| h.auto_pick(k)) {
                     Some(m) => format!("Automatic: {}", m.name()),
-                    None if self.services_known(cx) && known.is_some() => "Automatic: no model can do it now".into(),
+                    // Plain "Automatic" until mlcd says what it picks (not the model chosen before, nor "none").
+                    None if self.services_known(cx) && known.is_some_and(|k| !h.auto_pending(k)) => "Automatic: no model can do it now".into(),
                     None => "Automatic".into(),
                 }
             }
@@ -695,7 +699,7 @@ impl ModelsPage {
         }
         let services = s.harness_services()?;
         match choice {
-            HelperChoice::Auto if h.auto_pick(known).is_none() => {
+            HelperChoice::Auto if h.auto_pick(known).is_none() && !h.auto_pending(known) => {
                 Some(format!("No model you can use now can {} itself. Add a key for one under API keys & search, or choose Off.", h.can()))
             }
             HelperChoice::Model(m) if h.in_use(services).is_none() => {

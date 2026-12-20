@@ -319,3 +319,136 @@ fn capability_settings_parse_unset_garbage_and_valid_values() {
     assert_eq!(valid.vision.model(), Some(&flash));
     assert_eq!((valid.audio.clone(), valid.file_text, valid.auto_vision.clone()), (HelperChoice::Off, false, None));
 }
+
+#[gpui::test]
+fn claude_code_has_no_sandbox_browser_in_the_estimate_or_the_mock(cx: &mut TestAppContext) {
+    let (src, store) = connected(cx);
+    assert!(store.read_with(cx, |s, _| s.harness_services().is_some_and(|h| h.browser)), "the browser is on for the chat loop");
+    let sonnet = model(&store, cx, ProviderId::ClaudeCode, "sonnet");
+    // mlcd routes Claude Code without the sandbox browser (its Bash runs elsewhere): the UI's own answer agrees.
+    let local = store.read_with(cx, |s, _| s.resolve_local(&sonnet));
+    let browser = local.get(Capability::Browser).expect("a browser row");
+    assert!(browser.resolution.is_unavailable(), "{browser:?}");
+    let Ok(Response::Capabilities(mocked)) = src.handle(Request::ResolveCapabilities { provider: ProviderId::ClaudeCode, model: "sonnet".into(), agent: None })
+    else {
+        panic!("capabilities")
+    };
+    assert_eq!(mocked, local, "the mock answers what the store estimates");
+    // Another provider keeps the browser, and a model id typed by hand on Claude Code still has its own tools.
+    let codex = model(&store, cx, ProviderId::OpenAi, "gpt-5-codex");
+    assert!(store.read_with(cx, |s, _| s.resolve_local(&codex)).get(Capability::Browser).is_some_and(|b| b.resolution.tool().is_some()));
+    let Ok(Response::Capabilities(typed)) = src.handle(Request::ResolveCapabilities { provider: ProviderId::ClaudeCode, model: "claude-typed-1".into(), agent: None })
+    else {
+        panic!("capabilities")
+    };
+    assert!(typed.is_native(Capability::WebSearch) && typed.is_native(Capability::FileIn));
+    assert!(typed.get(Capability::Browser).is_some_and(|b| b.resolution.is_unavailable()));
+}
+
+#[gpui::test]
+fn the_mock_chordinator_and_a_no_spawn_agent_resolve_like_mlcd(cx: &mut TestAppContext) {
+    let _ = cx;
+    let src = mock();
+    let Ok(Response::Category(cat)) = src.handle(Request::CreateCategory { name: "proj".into(), root: "/tmp/proj".into() }) else { panic!("category") };
+    let spawn = |name: &str, provider: ProviderId, model: &str, may_spawn: Option<bool>| {
+        let mut spec = AgentSpec {
+            name: name.into(),
+            provider,
+            model: model.into(),
+            system_prompt: None,
+            permission_mode: PermissionMode::WorkspaceWrite,
+            reasoning_effort: None,
+            tuning: Default::default(),
+        };
+        spec.tuning.spawn = may_spawn;
+        let Ok(Response::Agent(a)) = src.handle(Request::SpawnAgent { category: cat.id, spec, placement: AgentPlacement::NewChannel, initial_prompt: None })
+        else {
+            panic!("{name} spawned")
+        };
+        a.id
+    };
+    let resolve = |provider: ProviderId, model: &str, agent: AgentId| match src.handle(Request::ResolveCapabilities { provider, model: model.into(), agent: Some(agent) }) {
+        Ok(Response::Capabilities(r)) => r,
+        other => panic!("capabilities: {other:?}"),
+    };
+    // The Chordinator's session lacks Claude Code's Read, WebSearch and WebFetch: a file goes to Malachite's
+    // read_file instead, search to Malachite's, and it has no browser. Images still arrive in the message.
+    let chord = spawn("Chordinator", ProviderId::ClaudeCode, "sonnet", None);
+    let r = resolve(ProviderId::ClaudeCode, "sonnet", chord);
+    assert!(!r.is_native(Capability::FileIn), "{:?}", r.get(Capability::FileIn));
+    assert_eq!(r.get(Capability::FileIn).and_then(|f| f.resolution.tool()), Some("read_file"));
+    assert!(!r.is_native(Capability::WebSearch) && !r.is_native(Capability::WebFetch));
+    assert!(r.get(Capability::Browser).is_some_and(|b| b.resolution.is_unavailable()));
+    assert!(r.suppressed_tools().is_empty(), "Malachite's own search tools stay: {:?}", r.suppressed_tools());
+    // An agent whose own switch is off cannot make images through a spawned image model.
+    let quiet = spawn("Quiet", echo(), "echo", Some(false));
+    let r = resolve(echo(), "echo", quiet);
+    assert_eq!(r.get(Capability::ImageOut).and_then(|i| i.resolution.fix()), Some(fixes::ALLOW_SPAWNING));
+    let open = spawn("Open", echo(), "echo", None);
+    assert_eq!(resolve(echo(), "echo", open).get(Capability::ImageOut).and_then(|i| i.resolution.tool()), Some("spawn_agent"));
+}
+
+/// The mock, holding back its answers to `HarnessServices` while `held` (each answer is what the mock said when it
+/// was asked, so a held answer is as old as its request).
+struct Gate {
+    mock: MockSource,
+    held: Mutex<bool>,
+    waiting: Mutex<Vec<futures::channel::oneshot::Sender<()>>>,
+}
+
+impl Gate {
+    fn release(&self) {
+        *self.held.lock() = false;
+        for tx in self.waiting.lock().drain(..) {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl DataSource for Gate {
+    fn call(&self, request: Request) -> BoxFuture<Result<Response, String>> {
+        let is_services = matches!(request, Request::HarnessServices);
+        let answer = self.mock.call(request);
+        if !is_services || !*self.held.lock() {
+            return answer;
+        }
+        let (tx, rx) = futures::channel::oneshot::channel();
+        self.waiting.lock().push(tx);
+        async move {
+            let _ = rx.await;
+            answer.await
+        }
+        .boxed()
+    }
+    fn events(&self) -> futures::channel::mpsc::UnboundedReceiver<SourceEvent> { self.mock.events() }
+    fn connection_state(&self) -> ConnectionState { ConnectionState::Connected }
+    fn name(&self) -> &'static str { "gate" }
+    fn daemon_build(&self) -> Option<BuildInfo> { self.mock.daemon_build() }
+}
+
+#[gpui::test]
+fn switching_a_helper_back_to_auto_shows_no_stale_pick(cx: &mut TestAppContext) {
+    let gate = Arc::new(Gate { mock: mock(), held: Mutex::new(false), waiting: Mutex::new(Vec::new()) });
+    let store = connect(cx, gate.clone());
+    ask(cx, &store, |s, cx| s.capability_settings(cx)).expect("settings");
+    let gpt = HelperModel::new(ProviderId::OpenAi, "gpt-5-codex");
+    ask(cx, &store, |s, cx| s.set_vision_helper(HelperChoice::Model(gpt.clone()), cx)).expect("written");
+    pump(cx, &store, |s| s.harness_services().and_then(|h| h.vision_helper.as_ref()).is_some_and(|m| m.model == gpt.model));
+
+    // A services request is out (asked before the write, so it names GPT-5 Codex), then Auto is chosen again.
+    *gate.held.lock() = true;
+    store.update(cx, |s, cx| s.refresh_harness_services(cx));
+    ask(cx, &store, |s, cx| s.set_vision_helper(HelperChoice::Auto, cx)).expect("written");
+    let settings = store.read_with(cx, |s, _| s.known_capability_settings().cloned()).expect("known");
+    assert_eq!(settings.vision, HelperChoice::Auto);
+    assert!(settings.auto_pick_pending(true) && !settings.auto_pick_pending(false), "{settings:?}");
+    assert_eq!(settings.vision_in_use(), None, "not the model chosen before");
+
+    // The old answer arrives: it still names GPT-5 Codex, which is not Auto's pick. The one asked after the write
+    // settles it.
+    gate.release();
+    pump(cx, &store, |s| s.known_capability_settings().is_some_and(|k| !k.auto_pick_pending(true)));
+    let settings = store.read_with(cx, |s, _| s.known_capability_settings().cloned()).expect("known");
+    assert_eq!(settings.vision_in_use().map(|m| m.model.as_str()), Some("gemini-3.5-flash"), "Auto's pick once mlcd answered");
+    assert!(store.read_with(cx, |s, _| s.harness_services().and_then(|h| h.vision_helper.clone())).is_some_and(|m| m.model == "gemini-3.5-flash"));
+}

@@ -6,14 +6,17 @@
 //!   is off, the vision and audio helpers from their settings (Auto picks the seed's Gemini Flash), PDF text unless
 //!   `capabilities.file_text` is "off", the seed's Flash Image model as the image maker, the sandbox browser, and
 //!   spawning unless `agents.spawn.enabled` is false.
-//! * `ResolveCapabilities` through the protocol's resolver with those services; with an agent, the agent must exist
-//!   and its route drops the backend tools it is not allowed (the coordinator's Read, WebSearch and WebFetch).
+//! * `ResolveCapabilities` through the protocol's resolver with those services, on the route mlcd would use
+//!   (`crate::capabilities::resolve_route`): Claude Code has its own Read, WebSearch and WebFetch and no sandbox
+//!   browser; with an agent, the agent must exist, the coordinator's session lacks those tools (a "no", except images
+//!   that arrive in the message) and spawning follows the agent's switch and depth.
 //! * `SetSetting` of the three helper keys refuses what the daemon would: a value of the wrong shape, or a helper
 //!   model that cannot do the job itself.
 
 use super::{Db, MockInner, MockSeed, not_found, providers, rpc_err, seed};
+use crate::capabilities::{CapRoute, resolve_route};
 use mlc_protocol::capability::{self, file_text_from_setting};
-use mlc_protocol::tuning::settings::{AUDIO_HELPER, FILE_TEXT, SEARCH_PROVIDER, SPAWN_ENABLED, VISION_HELPER};
+use mlc_protocol::tuning::settings::{AUDIO_HELPER, FILE_TEXT, SEARCH_PROVIDER, SPAWN_ENABLED, SPAWN_MAX_DEPTH, VISION_HELPER};
 use mlc_protocol::*;
 use serde_json::Value;
 
@@ -40,15 +43,17 @@ impl MockInner {
         Ok(match request {
             Request::HarnessServices => Response::HarnessServices(self.harness_services(db)),
             Request::ResolveCapabilities { provider, model, agent } => {
-                let mut caps = self.model_info(&provider, &model).map(|m| m.caps).unwrap_or_default();
-                if let Some(id) = agent {
-                    let a = db.agents.iter().find(|a| a.id == id).ok_or_else(|| not_found(format!("agent {id}")))?;
-                    if mention::handle(&a.spec.name) == lifecycle::CHORDINATOR {
-                        // The coordinator's session disallows these backend tools: what they gave is not native.
-                        caps.native.retain(|_, f| !(f.source == FactSource::Backend && matches!(f.via.as_deref(), Some("Read" | "WebSearch" | "WebFetch"))));
+                let caps = self.model_info(&provider, &model).map(|m| m.caps).unwrap_or_default();
+                // The agent's route the way mlcd adjusts it: the coordinator lacks Claude Code's own tools and the
+                // shell, Claude Code has no sandbox browser, spawning follows the agent's switch and depth.
+                let route = match agent {
+                    Some(id) => {
+                        let a = db.agents.iter().find(|a| a.id == id).ok_or_else(|| not_found(format!("agent {id}")))?;
+                        CapRoute { coordinator: CapRoute::of_agent(a).coordinator, may_spawn: Some(self.may_spawn(db, a)) }
                     }
-                }
-                Response::Capabilities(capability::resolve(&provider, &caps, &self.harness_services(db)))
+                    None => CapRoute::default(),
+                };
+                Response::Capabilities(resolve_route(&provider, &caps, &self.harness_services(db), route))
             }
             other => return Err(rpc_err(ErrorCode::Internal, format!("not a capabilities request: {other:?}"))),
         })
@@ -85,6 +90,13 @@ impl MockInner {
         }
         db.settings.insert(key, value);
         Ok(Response::Ok)
+    }
+
+    /// `a` may spawn agents now: spawning is on, its own switch is not off and it is above the deepest level (mlcd's
+    /// `may_spawn`).
+    fn may_spawn(&self, db: &Db, a: &AgentInfo) -> bool {
+        let max_depth = db.settings.get(SPAWN_MAX_DEPTH).and_then(Value::as_u64).map_or(SpawnLimits::default().max_depth, |d| u8::try_from(d).unwrap_or(u8::MAX));
+        switched_on(db.settings.get(SPAWN_ENABLED)) && a.spec.tuning.spawn != Some(false) && a.meta.depth < max_depth
     }
 
     /// What the mock's Malachite provides now.

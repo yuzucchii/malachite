@@ -21,11 +21,15 @@ use crate::state::StoreState;
 use crate::store::{AppStore, is_not_found, is_unsupported, unexpected};
 use gpui::{Context, Task};
 use mlc_protocol::build::caps;
-use mlc_protocol::capability::{CapGroup, Capability, HarnessServices, HelperChoice, HelperModel, Resolution, ResolvedCap, ResolvedCapabilities, file_text_from_setting};
+use mlc_protocol::capability::{
+    CapGroup, Capability, FactSource, HarnessServices, HelperChoice, HelperModel, NativeFact, Resolution, ResolvedCap, ResolvedCapabilities,
+    file_text_from_setting,
+};
 use mlc_protocol::reasoning::ModelCaps;
 use mlc_protocol::tuning::settings::{AUDIO_HELPER, FILE_TEXT, VISION_HELPER};
-use mlc_protocol::{AgentId, Event, ModelInfo, ProviderId, Request, Response};
+use mlc_protocol::{AgentId, AgentInfo, Event, ModelInfo, ProviderId, Request, Response};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Deref;
@@ -354,10 +358,25 @@ pub struct CapabilitySettings {
     pub auto_vision: Option<HelperModel>,
     /// The model Auto chose to transcribe audio (known only while `audio` is Auto).
     pub auto_audio: Option<HelperModel>,
+    /// Auto was just chosen for images and mlcd has not said yet what it picks: `auto_vision` is not known (it is
+    /// not "nothing available" either).
+    pub auto_vision_pending: bool,
+    /// The same for audio and `auto_audio`.
+    pub auto_audio_pending: bool,
 }
 
 impl Default for CapabilitySettings {
-    fn default() -> Self { Self { vision: HelperChoice::Auto, audio: HelperChoice::Auto, file_text: true, auto_vision: None, auto_audio: None } }
+    fn default() -> Self {
+        Self {
+            vision: HelperChoice::Auto,
+            audio: HelperChoice::Auto,
+            file_text: true,
+            auto_vision: None,
+            auto_audio: None,
+            auto_vision_pending: false,
+            auto_audio_pending: false,
+        }
+    }
 }
 
 impl CapabilitySettings {
@@ -369,11 +388,27 @@ impl CapabilitySettings {
         s
     }
 
-    /// Take Auto's picks from `services` (the daemon's helpers are Auto's picks while the choice is Auto).
+    /// Take Auto's picks from `services` (the daemon's helpers are Auto's picks while the choice is Auto), from an
+    /// answer given after the last choice was written: no pick is pending any more.
     pub fn follow(&mut self, services: Option<&HarnessServices>) {
-        self.auto_vision = services.filter(|_| self.vision.is_auto()).and_then(|s| s.vision_helper.clone());
-        self.auto_audio = services.filter(|_| self.audio.is_auto()).and_then(|s| s.audio_helper.clone());
+        self.auto_vision_pending = false;
+        self.auto_audio_pending = false;
+        self.follow_settled(services);
     }
+
+    /// [`Self::follow`] for an answer that may predate the last choice written: a pick still pending stays unknown
+    /// (that answer names the model chosen before, not Auto's pick).
+    fn follow_settled(&mut self, services: Option<&HarnessServices>) {
+        if !self.auto_vision_pending {
+            self.auto_vision = services.filter(|_| self.vision.is_auto()).and_then(|s| s.vision_helper.clone());
+        }
+        if !self.auto_audio_pending {
+            self.auto_audio = services.filter(|_| self.audio.is_auto()).and_then(|s| s.audio_helper.clone());
+        }
+    }
+
+    /// Auto's pick for images (`vision: true`) or audio is not known yet: say plain "Automatic" meanwhile.
+    pub fn auto_pick_pending(&self, vision: bool) -> bool { if vision { self.auto_vision_pending } else { self.auto_audio_pending } }
 
     /// The model that describes images now: the chosen one or Auto's pick; `None` when off or nothing is available.
     pub fn vision_in_use(&self) -> Option<&HelperModel> {
@@ -393,11 +428,26 @@ impl CapabilitySettings {
         }
     }
 
-    /// Apply one written setting (a value of the wrong shape reads as the default, like the daemon reads it).
+    /// Apply one written setting (a value of the wrong shape reads as the default, like the daemon reads it). A
+    /// helper switched to Auto has its pick unknown until mlcd answers again; one switched away has none.
     fn apply(&mut self, key: &str, value: &Value) -> bool {
         match key {
-            VISION_HELPER => self.vision = HelperChoice::from_setting(Some(value)),
-            AUDIO_HELPER => self.audio = HelperChoice::from_setting(Some(value)),
+            VISION_HELPER => {
+                let choice = HelperChoice::from_setting(Some(value));
+                if choice != self.vision {
+                    self.auto_vision = None;
+                    self.auto_vision_pending = choice.is_auto();
+                }
+                self.vision = choice;
+            }
+            AUDIO_HELPER => {
+                let choice = HelperChoice::from_setting(Some(value));
+                if choice != self.audio {
+                    self.auto_audio = None;
+                    self.auto_audio_pending = choice.is_auto();
+                }
+                self.audio = choice;
+            }
             FILE_TEXT => self.file_text = file_text_from_setting(Some(value)),
             _ => return false,
         }
@@ -413,6 +463,84 @@ pub fn setting_changes_services(key: &str) -> bool { key.starts_with("capabiliti
 
 /// Events after which the daemon's [`HarnessServices`] may differ (a key, a sign-in or the catalog changed).
 pub fn event_changes_services(ev: &Event) -> bool { matches!(ev, Event::ProviderChanged(_) | Event::CatalogChanged(_) | Event::AuthChanged(_)) }
+
+// ───────────────────────────────── routes ─────────────────────────────────────
+
+/// What the `claude` CLI does itself with its own tools, whatever the model (§3, source Backend; mlc-claude-code
+/// `NATIVE_TOOLS`): Read opens images and PDFs, WebSearch searches, WebFetch reads pages.
+const CLAUDE_CODE_TOOLS: [(Capability, &str); 4] =
+    [(Capability::ImageIn, "Read"), (Capability::FileIn, "Read"), (Capability::WebSearch, "WebSearch"), (Capability::WebFetch, "WebFetch")];
+
+/// The Chordinator's Claude Code session is started without these of Claude Code's own tools (they are in mlc-agent's
+/// `COORDINATOR_DISALLOWED_CLAUDE_TOOLS`, with others no capability names).
+const COORDINATOR_WITHOUT: [&str; 3] = ["Read", "WebSearch", "WebFetch"];
+
+/// How one agent's route changes what a model can do (§7), as mlcd applies it before resolving: the UI's own
+/// answers ([`AppStore::resolve_local`], the mock) then agree with `ResolveCapabilities`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CapRoute {
+    /// The built-in Chordinator: its Claude Code session has none of Claude Code's own tools, and it has no shell.
+    pub coordinator: bool,
+    /// The agent may spawn agents now (`None`: no agent yet, the global switch decides).
+    pub may_spawn: Option<bool>,
+}
+
+impl CapRoute {
+    /// An agent's route as far as the UI can tell: the Chordinator by its name; spawning off when its own switch is
+    /// off, else the global switch (mlcd also counts the spawn depth).
+    pub fn of_agent(a: &AgentInfo) -> CapRoute {
+        CapRoute {
+            coordinator: mlc_protocol::mention::matches(&a.spec.name, mlc_protocol::lifecycle::CHORDINATOR),
+            may_spawn: (a.spec.tuning.spawn == Some(false)).then_some(false),
+        }
+    }
+}
+
+/// The model's facts as `route` sees them: Claude Code's own tools where its list entry says nothing (any id may be
+/// typed), and for the Chordinator a "no" for each one its session lacks (images still arrive in the message, so
+/// that fact is only dropped). Other providers' facts are unchanged.
+pub fn route_caps<'a>(provider: &ProviderId, caps: &'a ModelCaps, route: CapRoute) -> Cow<'a, ModelCaps> {
+    if *provider != ProviderId::ClaudeCode {
+        return Cow::Borrowed(caps);
+    }
+    let mut caps = caps.clone();
+    for (cap, tool) in CLAUDE_CODE_TOOLS {
+        if caps.native.get(cap).is_none() {
+            caps.native.set(cap, NativeFact::yes(FactSource::Backend).with_via(tool));
+        }
+    }
+    if route.coordinator {
+        let gone: Vec<Capability> = caps
+            .native
+            .iter()
+            .filter(|(_, f)| f.source == FactSource::Backend && f.via.as_deref().is_some_and(|v| COORDINATOR_WITHOUT.contains(&v)))
+            .map(|(c, _)| c)
+            .collect();
+        for c in gone {
+            caps.native.remove(c);
+            if c != Capability::ImageIn {
+                caps.native.set(c, NativeFact::no(FactSource::Backend));
+            }
+        }
+    }
+    Cow::Owned(caps)
+}
+
+/// What Malachite provides on `route` of `provider`: the sandbox browser only where the chat loop's shell runs
+/// (Claude Code's Bash runs elsewhere, the Chordinator has no shell); spawning only when the agent may.
+pub fn route_services<'a>(services: &'a HarnessServices, provider: &ProviderId, route: CapRoute) -> Cow<'a, HarnessServices> {
+    let browser = services.browser && *provider != ProviderId::ClaudeCode && !route.coordinator;
+    let spawn = route.may_spawn.unwrap_or(services.spawn);
+    if browser == services.browser && spawn == services.spawn {
+        return Cow::Borrowed(services);
+    }
+    Cow::Owned(HarnessServices { browser, spawn, ..services.clone() })
+}
+
+/// [`mlc_protocol::capability::resolve`] for one route ([`route_caps`], [`route_services`]).
+pub fn resolve_route(provider: &ProviderId, caps: &ModelCaps, services: &HarnessServices, route: CapRoute) -> ResolvedCapabilities {
+    mlc_protocol::capability::resolve(provider, &route_caps(provider, caps, route), &route_services(services, provider, route))
+}
 
 // ───────────────────────────────── store slice ────────────────────────────────
 
@@ -453,6 +581,9 @@ pub(crate) struct CapsState {
     /// A `HarnessServices` request is out; `again`: something changed meanwhile, ask once more when it answers.
     asking: bool,
     again: bool,
+    /// Helper settings written through the store so far: an answer to a request sent before the last one names the
+    /// helpers chosen before (see [`CapabilitySettings::follow_settled`]).
+    writes: u64,
     /// The connection whose daemon answered "unsupported request" to a capabilities request.
     unsupported_epoch: Option<u64>,
     cache: RefCell<LocalCache>,
@@ -512,11 +643,13 @@ impl AppStore {
         cx.notify();
     }
 
-    /// Resolve `m` with the current services: pure, cached per model until the services change.
+    /// Resolve `m` with the current services on a new agent's route (as mlcd adjusts it: no sandbox browser for
+    /// Claude Code, its own Read, WebSearch and WebFetch where the list says nothing): pure, cached per model until
+    /// the services change.
     pub fn resolve_local(&self, m: &ModelInfo) -> ResolvedCapabilities {
         let Some(services) = self.caps.services.as_ref() else {
             // Before the first answer: an estimate, not kept (the answer is on its way).
-            return mlc_protocol::capability::resolve(&m.provider, &m.caps, &estimate_services(&self.state));
+            return resolve_route(&m.provider, &m.caps, &estimate_services(&self.state), CapRoute::default());
         };
         let mut cache = self.caps.cache.borrow_mut();
         if cache.revision != self.caps.revision || cache.len >= LOCAL_CACHE_MAX {
@@ -527,12 +660,24 @@ impl AppStore {
         {
             return r.clone();
         }
-        let r = mlc_protocol::capability::resolve(&m.provider, &m.caps, services);
+        // The route of a new agent on this model, as mlcd resolves it (no sandbox browser for Claude Code, …).
+        let r = resolve_route(&m.provider, &m.caps, services, CapRoute::default());
         let fresh = cache.models.entry(m.provider.clone()).or_default().insert(m.id.clone(), (m.caps.clone(), r.clone())).is_none();
         if fresh {
             cache.len += 1;
         }
         r
+    }
+
+    /// [`Self::resolve_local`] on an agent's route (not cached: the picker and the tables use a new agent's route).
+    fn resolve_local_on(&self, m: &ModelInfo, route: CapRoute) -> ResolvedCapabilities {
+        if route == CapRoute::default() {
+            return self.resolve_local(m);
+        }
+        match self.caps.services.as_ref() {
+            Some(services) => resolve_route(&m.provider, &m.caps, services, route),
+            None => resolve_route(&m.provider, &m.caps, &estimate_services(&self.state), route),
+        }
     }
 
     /// [`chips`] of [`Self::resolve_local`].
@@ -552,12 +697,13 @@ impl AppStore {
         }
         self.caps.asking = true;
         let epoch = self.state.connection_epoch();
+        let writes = self.caps.writes;
         let call = self.source.call(Request::HarnessServices);
         cx.spawn(async move |this, cx| {
             let answer = call.await;
             let _ = this.update(cx, |s, cx| {
                 s.caps.asking = false;
-                s.services_answered(epoch, answer, cx);
+                s.services_answered(epoch, writes, answer, cx);
                 if std::mem::take(&mut s.caps.again) {
                     s.refresh_harness_services(cx);
                 }
@@ -566,14 +712,17 @@ impl AppStore {
         .detach();
     }
 
-    /// Apply an answer to `HarnessServices` sent on connection `epoch` (an older connection's answer is dropped; a
-    /// failure keeps the last value).
-    fn services_answered(&mut self, epoch: u64, answer: Result<Response, String>, cx: &mut Context<Self>) {
+    /// Apply an answer to `HarnessServices` sent on connection `epoch` after `writes` helper settings were written (an
+    /// older connection's answer is dropped; a failure keeps the last value).
+    fn services_answered(&mut self, epoch: u64, writes: u64, answer: Result<Response, String>, cx: &mut Context<Self>) {
         if epoch != self.state.connection_epoch() {
             return;
         }
         match answer {
-            Ok(Response::HarnessServices(h)) => self.apply_services(h, false, cx),
+            Ok(Response::HarnessServices(h)) => {
+                let fresh = writes == self.caps.writes;
+                self.apply_services_after(h, false, fresh, cx)
+            }
             Err(e) if is_unsupported(&e) => self.mark_capabilities_unsupported(epoch, cx),
             Err(e) => tracing::debug!("mlc-ui-state: harness services: {e}"),
             Ok(other) => tracing::debug!("mlc-ui-state: harness services: {}", unexpected(other)),
@@ -590,13 +739,26 @@ impl AppStore {
         self.apply_services(estimate, true, cx);
     }
 
-    fn apply_services(&mut self, services: HarnessServices, estimated: bool, cx: &mut Context<Self>) {
-        if self.caps.services.as_ref() == Some(&services) && self.caps.estimated == estimated {
-            return;
-        }
+    fn apply_services(&mut self, services: HarnessServices, estimated: bool, cx: &mut Context<Self>) { self.apply_services_after(services, estimated, true, cx) }
+
+    /// `fresh`: asked after the last helper setting was written, so its helpers are Auto's picks where Auto is
+    /// chosen. An older answer still updates the services but leaves a pending pick unknown.
+    fn apply_services_after(&mut self, services: HarnessServices, estimated: bool, fresh: bool, cx: &mut Context<Self>) {
+        let same = self.caps.services.as_ref() == Some(&services) && self.caps.estimated == estimated;
+        let mut picks_moved = false;
         if let Some(settings) = &mut self.caps.settings {
+            let before = settings.clone();
             // An estimate knows no helpers: Auto's pick is unknown then, not "none".
-            settings.follow((!estimated).then_some(&services));
+            let known = (!estimated).then_some(&services);
+            if fresh { settings.follow(known) } else { settings.follow_settled(known) }
+            picks_moved = *settings != before;
+        }
+        if same {
+            // The same services: only a pending pick may have become known.
+            if picks_moved {
+                self.bump_capabilities(cx);
+            }
+            return;
         }
         self.caps.services = Some(services);
         self.caps.estimated = estimated;
@@ -608,11 +770,12 @@ impl AppStore {
         if !setting_changes_services(key) {
             return;
         }
-        let services = self.caps.services.clone().filter(|_| !self.caps.estimated);
         if let Some(settings) = &mut self.caps.settings
             && settings.apply(key, value)
         {
-            settings.follow(services.as_ref());
+            // The services on hand name the helpers chosen before this write: a helper switched to Auto keeps its
+            // pick unknown until mlcd answers what it picks now (asked below).
+            self.caps.writes = self.caps.writes.wrapping_add(1);
             self.bump_capabilities(cx);
         }
         self.refresh_harness_services(cx);
@@ -658,7 +821,11 @@ impl AppStore {
                 }
                 .unwrap_or_else(|| bare_model(provider, model)),
             };
-            this.update(cx, |s, _| AgentCapabilities { caps: s.resolve_local(&info), estimated: true }).ok()
+            this.update(cx, |s, _| {
+                let route = agent.and_then(|id| s.state.agents.get(&id)).map(CapRoute::of_agent).unwrap_or_default();
+                AgentCapabilities { caps: s.resolve_local_on(&info, route), estimated: true }
+            })
+            .ok()
         })
     }
 
@@ -669,6 +836,7 @@ impl AppStore {
         let (vision, audio, file_text) = (get(self, VISION_HELPER), get(self, AUDIO_HELPER), get(self, FILE_TEXT));
         let services = self.daemon_resolves().then(|| self.source.call(Request::HarnessServices));
         let epoch = self.state.connection_epoch();
+        let writes = self.caps.writes;
         cx.spawn(async move |this, cx| {
             let (vision, audio, file_text) = futures::join!(vision, audio, file_text);
             let read = |r: Result<Response, String>| r.and_then(setting).map_err(|e| for_people(&e));
@@ -679,10 +847,16 @@ impl AppStore {
             };
             this.update(cx, |s, cx| {
                 if let Some(answer) = answer {
-                    s.services_answered(epoch, answer, cx);
+                    s.services_answered(epoch, writes, answer, cx);
                 }
                 if !s.daemon_resolves() && !s.caps.estimated {
                     s.refresh_harness_services(cx);
+                }
+                if writes != s.caps.writes
+                    && let Some(known) = &s.caps.settings
+                {
+                    // A helper was written while these were read: the store's settings are newer.
+                    return known.clone();
                 }
                 let services = s.caps.services.as_ref().filter(|_| !s.caps.estimated);
                 let settings = CapabilitySettings::from_values(vision.as_ref(), audio.as_ref(), file_text.as_ref(), services);
