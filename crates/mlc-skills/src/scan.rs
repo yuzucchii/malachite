@@ -328,7 +328,7 @@ fn shell_line_rules(s: &mut Sink, no: usize, line: &str) {
             } else {
                 s.add_text("shell.rm-recursive", SkillRisk::Caution, no, line, line.find("rm").unwrap_or(0), "deletes files (a relative path)");
             }
-        } else if rules::is_hard_locked_name(name) {
+        } else if mlc_protocol::locks::is_default_locked(name) {
             s.add_text("shell.hard-locked", SkillRisk::Harmful, no, line, line.find(name).unwrap_or(0), &format!("uses `{name}`, a command Malachite never lets an agent run"));
         } else if name == "eval" || ((name == "source" || name == ".") && cmd.args.first().is_some_and(|a| a.starts_with("<("))) {
             s.add_text("shell.opaque", SkillRisk::Caution, no, line, line.find(name).unwrap_or(0), "builds a command at run time that cannot be read from the file");
@@ -523,7 +523,7 @@ fn meta_rules(dir: &Path, parsed: &ParsedSkill, md_text: &str, opts: &ScanOption
         if let Some(inner) = t.strip_prefix("Bash(").and_then(|r| r.strip_suffix(')')) {
             let first = inner.split([':', ' ', '*']).find(|w| !w.is_empty()).unwrap_or("");
             let base = first.rsplit('/').next().unwrap_or(first);
-            if rules::is_hard_locked_name(base) {
+            if mlc_protocol::locks::is_default_locked(base) {
                 harmful = true;
                 findings.push(mk("perm.allowed-tools-broad", SkillRisk::Harmful, tools_line, t, format!("`{t}` allows `{base}`, a command Malachite never lets an agent run")));
             }

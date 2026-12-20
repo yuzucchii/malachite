@@ -252,6 +252,11 @@ fn rules_override() {
         match = "kill *"
         decision = "allow"
         unlock = true
+
+        [[rule]]
+        match = "osascript *"
+        decision = "allow"
+        unlock = true
         "#,
     )
     .unwrap();
@@ -269,7 +274,9 @@ fn rules_override() {
     assert!(is_ask(&p.check_command(&fa, "git push origin main")));
     // Allow rules can't relax hard locks without `unlock = true`.
     assert!(is_deny(&p.check_command(&ws, "rm x")));
-    assert!(is_allow(&p.check_command(&ws, "kill 123")));
+    // `unlock = true` relaxes a non-critical block, and is ignored on a critical one (autonomy.md §4.1).
+    assert!(is_allow(&p.check_command(&ws, "osascript -e 'beep'")));
+    assert!(is_deny(&p.check_command(&ws, "kill 123")));
     // Rules match after wrapper unwrapping.
     assert!(is_deny(&p.check_command(&ws, "env FOO=1 cargo publish")));
 }

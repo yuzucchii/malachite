@@ -188,18 +188,6 @@ pub fn has_decode(line: &str) -> Option<usize> { DECODE.find(line).map(|m| m.sta
 static DYN_EXEC_FILE: LazyLock<Regex> = LazyLock::new(|| re(r"(?:^|[^\w.])(?:exec|eval)\s*\(|\bFunction\s*\(|\bnew Function\b|\bcompile\s*\("));
 pub fn has_dynamic_exec_call(text: &str) -> bool { DYN_EXEC_FILE.is_match(text) }
 
-/// The hard-locked command list of `mlc_policy::is_hard_locked`, kept here because this crate may not depend on the
-/// policy crate. The daemon's `ShellAnalyzer` (over the policy) adds to this; it never replaces it.
-pub fn is_hard_locked_name(name: &str) -> bool {
-    matches!(
-        name,
-        "rm" | "unlink" | "shred" | "srm" | "rmdir" | "xkill" | "kill" | "killall" | "pkill" | "sudo" | "su" | "doas" | "shutdown" | "reboot"
-            | "halt" | "poweroff" | "dd" | "fdisk" | "diskutil" | "launchctl" | "csrutil" | "nvram" | "spctl" | "tccutil" | "security"
-            | "osascript" | "defaults" | "chflags" | "crontab" | "systemsetup" | "networksetup" | "scutil" | "pfctl" | "mount" | "umount" | "chown"
-    ) || name.starts_with("mkfs")
-        || name.starts_with("newfs")
-}
-
 /// Split one logical shell line into command pieces, respecting quotes: separators `; && || | & ( ) { } $( ` and
 /// backticks outside single quotes (inside double quotes only command substitutions start a new piece).
 pub fn shell_pieces(line: &str) -> Vec<String> {
@@ -355,7 +343,7 @@ pub fn shell_commands(line: &str) -> Vec<Cmd> {
                 continue;
             }
             let base = w.rsplit('/').next().unwrap_or(w).trim_start_matches('\\').to_string();
-            if is_hard_locked_name(&base) || base == "eval" || base == "source" || base == "." {
+            if mlc_protocol::locks::is_default_locked(&base) || base == "eval" || base == "source" || base == "." {
                 // a command we report on; sudo / doas / su also run what follows
                 out.push(Cmd { name: base.clone(), args: words[i + 1..].to_vec(), via: via.clone() });
                 if matches!(base.as_str(), "sudo" | "doas" | "su") {

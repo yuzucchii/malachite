@@ -2,6 +2,7 @@
 //! destructive subcommands and write targets.
 
 use crate::parse::{RedirectKind, SimpleCommand};
+use crate::rules::RuleSet;
 use crate::signature::subcommand_index;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -14,20 +15,16 @@ pub(crate) enum Class {
     Ask(String),
     /// Needs a human in every mode (cannot be analyzed statically).
     Strict(String),
-    /// Hard-locked.
+    /// Denied; a `[[rule]]` with `unlock = true` may relax it.
     Deny(String),
+    /// Denied, and no rule relaxes it: a critical default, or one of the owner's own `[[block]]`s.
+    Locked(String),
 }
 
-/// Commands that are denied outright and can't be approved from chat.
+/// Commands blocked by default (`mlc_protocol::locks::DEFAULT_LOCKS`, before the owner's `policy.toml`): denied
+/// outright, never approvable from chat. The effective set is [`RuleSet::blocked`] / `Policy::is_blocked`.
 pub fn is_hard_locked(name: &str) -> bool {
-    matches!(
-        name,
-        "rm" | "unlink" | "shred" | "srm" | "rmdir" | "xkill" | "kill" | "killall" | "pkill" | "sudo" | "su"
-            | "doas" | "shutdown" | "reboot" | "halt" | "poweroff" | "dd" | "fdisk" | "diskutil" | "launchctl"
-            | "csrutil" | "nvram" | "spctl" | "tccutil" | "security" | "osascript" | "defaults" | "chflags"
-            | "crontab" | "systemsetup" | "networksetup" | "scutil" | "pfctl" | "mount" | "umount" | "chown"
-    ) || name.starts_with("mkfs")
-        || name.starts_with("newfs")
+    mlc_protocol::locks::is_default_locked(name)
 }
 
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "csh", "tcsh", "ash"];
@@ -116,7 +113,7 @@ fn is_network_tool(name: &str) -> bool {
 }
 
 /// Classify one command (ignoring write targets, which are checked separately).
-pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String]) -> Class {
+pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String], rules: &RuleSet) -> Class {
     if let Some(reason) = &cmd.opaque {
         return Class::Strict(format!("cannot analyze `{}`: {reason}", cmd.source));
     }
@@ -124,8 +121,8 @@ pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String]) -> Class {
     if name.is_empty() {
         return Class::Strict("empty command".into());
     }
-    if is_hard_locked(name) {
-        return Class::Deny(deny_reason(name));
+    if let Some(b) = rules.blocked(name) {
+        return if b.hard() { Class::Locked(b.deny_line()) } else { Class::Deny(b.deny_line()) };
     }
     if functions.iter().any(|f| f == name) {
         return Class::ReadOnly; // body already analyzed
@@ -151,7 +148,7 @@ pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String]) -> Class {
     match name {
         "find" => {
             if has("-delete") {
-                return Class::Deny("`find -delete` deletes files; use the VCS `delete_file` tool instead".into());
+                return Class::Locked(mlc_protocol::locks::deny_line("find -delete", &rules.find_delete_instead()));
             }
             if args.iter().any(|a| matches!(a.as_str(), "-fprint" | "-fprint0" | "-fprintf" | "-fls")) {
                 return Class::Dev;
@@ -290,10 +287,14 @@ pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String]) -> Class {
 
     if matches!(name, "cp" | "gcp" | "ln" | "gln" | "install" | "ginstall" | "ditto" | "mv" | "rsync") {
         for (i, a) in positionals(cmd, &["-S", "--suffix", "-t", "--target-directory", "-m", "-o", "-g", "--mode", "--owner", "--group"]) {
-            if !cmd.arg_is_dynamic(i) && copies_locked_binary(a) {
-                return Class::Deny(format!(
-                    "`{name} {a}` copies or links a hard-locked program under another name, which would bypass the lock"
-                ));
+            if !cmd.arg_is_dynamic(i)
+                && let Some(b) = copies_locked_binary(a, rules)
+            {
+                let why = format!(
+                    "`{name} {a}` copies or links a blocked program under another name, which would get around the block. {}",
+                    b.deny_line()
+                );
+                return if b.hard() { Class::Locked(why) } else { Class::Deny(why) };
             }
         }
     }
@@ -317,17 +318,6 @@ pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String]) -> Class {
         return Class::Ask(format!("runs a local program `{}`", cmd.program));
     }
     Class::Ask(format!("unknown command `{name}`"))
-}
-
-fn deny_reason(name: &str) -> String {
-    match name {
-        "rm" | "unlink" | "rmdir" | "shred" | "srm" => {
-            format!("`{name}` is hard-locked: delete files with the VCS `delete_file` tool (it can be undone)")
-        }
-        "kill" | "killall" | "pkill" | "xkill" => format!("`{name}` is hard-locked: agents may not signal processes"),
-        "sudo" | "su" | "doas" => format!("`{name}` is hard-locked: no privilege escalation"),
-        _ => format!("`{name}` is hard-locked (system-level command)"),
-    }
 }
 
 fn is_remote_spec(a: &str) -> bool {
@@ -376,10 +366,10 @@ fn classify_shell(cmd: &SimpleCommand) -> Class {
         Some((i, s)) => {
             let procsub = cmd.arg_is_dynamic(i) && s.starts_with("<(");
             if procsub || s == "/dev/stdin" || (s == "-" && stdin_from_pipe) || (s == "/dev/fd/0") {
-                return Class::Deny(format!("`{name}` would run code from a pipe or process substitution (e.g. `curl … | sh`)"));
+                return Class::Deny(format!("`{name}` would run code from a pipe or process substitution (e.g. `curl … | sh`).{PIPE_INSTEAD}"));
             }
             if (name == "source" || name == ".") && stdin_from_pipe && s.starts_with("/dev/") {
-                return Class::Deny("sourcing code from a pipe".into());
+                return Class::Deny(format!("sourcing code from a pipe is blocked here.{PIPE_INSTEAD}"));
             }
             if cmd.arg_is_dynamic(i) {
                 return Class::Strict(format!("`{name}` runs a script whose path cannot be resolved"));
@@ -388,7 +378,7 @@ fn classify_shell(cmd: &SimpleCommand) -> Class {
         }
         None => {
             if stdin_from_pipe || (reads_stdin_flag && cmd.stdin_piped) {
-                Class::Deny(format!("piping into a shell interpreter (`… | {name}`) is hard-locked"))
+                Class::Deny(format!("piping into a shell interpreter (`… | {name}`) is blocked here.{PIPE_INSTEAD}"))
             } else if name == "source" || name == "." {
                 Class::Strict("`source` without a file".into())
             } else {
@@ -397,6 +387,9 @@ fn classify_shell(cmd: &SimpleCommand) -> Class {
         }
     }
 }
+
+/// What an agent is told instead of running code from a pipe.
+const PIPE_INSTEAD: &str = " Instead: save the script to a file in your workspace, read it, then run that file.";
 
 /// Inline code (`python -c`, `node -e`) gets a quick scan; code read from a pipe is denied.
 fn classify_interpreter(cmd: &SimpleCommand) -> Option<Class> {
@@ -457,7 +450,7 @@ fn classify_interpreter(cmd: &SimpleCommand) -> Option<Class> {
         if matches!(name, "deno" | "bun") {
             return None; // `bun`/`deno` without a script just prints help
         }
-        return Some(Class::Deny(format!("piping code into `{name}` is hard-locked (like `curl … | sh`)")));
+        return Some(Class::Deny(format!("piping code into `{name}` is blocked here (like `curl … | sh`).{PIPE_INSTEAD}")));
     }
     None
 }
@@ -983,21 +976,21 @@ pub(crate) fn scan_awk(prog: &str) -> AwkScan {
     scan
 }
 
-/// Does a `cp`/`ln` source name a hard-locked program (`/bin/rm`, a link to it)?
-fn copies_locked_binary(src: &str) -> bool {
+/// Does a `cp`/`ln` source name a blocked program (`/bin/rm`, a link to it)?
+fn copies_locked_binary(src: &str, rules: &RuleSet) -> Option<crate::rules::Blocked> {
     let base = crate::parse::basename(src);
-    if is_hard_locked(base) && (src.starts_with('/') || src.contains('/')) {
-        return true;
+    if src.contains('/')
+        && let Some(b) = rules.blocked(base)
+    {
+        return Some(b);
     }
     if src.starts_with('/') {
         let real = crate::pathutil::real_path(std::path::Path::new(src));
-        if let Some(name) = real.file_name().and_then(|n| n.to_str())
-            && is_hard_locked(name)
-        {
-            return true;
+        if let Some(name) = real.file_name().and_then(|n| n.to_str()) {
+            return rules.blocked(name);
         }
     }
-    false
+    None
 }
 
 /// Positional (non-flag) arguments, skipping values of options in `with_value`.

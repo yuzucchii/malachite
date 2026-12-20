@@ -434,7 +434,8 @@ async fn authorize_tool_bridge() {
     let Response::Authorization { allow, message, .. } = c.call(auth("Bash", json!({"command": "rm -rf src"}))).await.unwrap() else {
         panic!()
     };
-    assert!(!allow && message.unwrap().contains("hard-locked"));
+    let message = message.unwrap();
+    assert!(!allow && message.starts_with("`rm` is blocked here. Instead:") && message.contains("mcp__malachite__delete_file"), "{message}");
     let Response::Authorization { allow, updated_input, .. } =
         c.call(auth("Bash", json!({"command": "cargo build"}))).await.unwrap()
     else {

@@ -73,9 +73,13 @@ pub fn classify(policy: &Policy, ctx: &AgentCtx, name: &str, input: &Value) -> V
             };
             match policy.check_command(&cctx, command) {
                 PolicyDecision::Allow => Verdict::Allow,
-                PolicyDecision::Deny { reason } => Verdict::Deny(format!(
-                    "Blocked by Malachite policy (hard-locked, cannot be approved): {reason}. To delete files use the mcp__malachite__delete_file tool; otherwise find another approach."
-                )),
+                // The same one line as the chat-loop route (autonomy.md §4.3), with this route's tool names.
+                PolicyDecision::Deny { reason } if reason.contains(" is blocked here") => {
+                    Verdict::Deny(mlc_protocol::locks::for_claude_code(&reason))
+                }
+                PolicyDecision::Deny { reason } => {
+                    Verdict::Deny(mlc_protocol::locks::for_claude_code(&format!("Blocked by Malachite policy: {reason}")))
+                }
                 PolicyDecision::Ask { reason, signature } => Verdict::Ask {
                     reason,
                     signature,
@@ -373,6 +377,15 @@ mod tests {
         let c = ctx(PermissionMode::WorkspaceWrite);
         assert!(matches!(classify(&p, &c, "Bash", &json!({"command": "rm -rf /"})), Verdict::Deny(_)));
         assert_eq!(classify(&p, &c, "Bash", &json!({"command": "cargo test"})), Verdict::Allow);
+        // One line saying what to do instead, with this route's tool names (autonomy.md §4.3).
+        assert_eq!(
+            classify(&p, &c, "Bash", &json!({"command": "rm -rf build"})),
+            Verdict::Deny("`rm` is blocked here. Instead: Use mcp__malachite__delete_file: it removes the file and can be undone.".into())
+        );
+        match classify(&p, &ctx(PermissionMode::FullAuto), "Bash", &json!({"command": "pkill node"})) {
+            Verdict::Deny(m) => assert!(m.starts_with("`pkill` is blocked here. Instead:") && m.contains("mcp__malachite__fire_child"), "{m}"),
+            v => panic!("{v:?}"),
+        }
         assert_eq!(classify(&p, &c, "Write", &json!({"file_path": "src/a.rs", "content": "x"})), Verdict::Allow);
         assert!(matches!(classify(&p, &c, "Write", &json!({"file_path": "/etc/hosts"})), Verdict::Ask { .. } | Verdict::Deny(_)));
         assert_eq!(classify(&p, &c, "Read", &json!({"file_path": "src/a.rs"})), Verdict::Allow);

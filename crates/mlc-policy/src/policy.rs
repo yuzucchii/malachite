@@ -237,6 +237,12 @@ impl Policy {
         (**self.inner.rules.read()).clone()
     }
 
+    /// Is the program `argv0` blocked (the defaults, minus `[defaults] unblocked`, plus the owner's `[[block]]`s), and
+    /// what is the agent told instead? Blocked commands are a hard deny: never approvable, FullAuto doesn't change it.
+    pub fn is_blocked(&self, argv0: &str) -> Option<crate::rules::Blocked> {
+        self.inner.rules.read().blocked(argv0)
+    }
+
     pub fn clear_cache(&self) {
         self.inner.generation.fetch_add(1, Ordering::SeqCst);
         self.inner.cache.clear();
@@ -841,7 +847,11 @@ pub(crate) fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, comma
                 _ => a.as_str(),
             };
             if looks_like_path(val) && zones.is_secret(&normalize(&cur, val)) {
-                return Analysis::Deny { reason: format!("`{name}` accesses {val}, a credential location") };
+                return Analysis::Deny {
+                    reason: format!(
+                        "`{name}` accesses {val}, a credential location. Instead: if you need a key, ask the owner to add it in Settings → Keys."
+                    ),
+                };
             }
         }
         for r in &cmd.redirects {
@@ -850,21 +860,33 @@ pub(crate) fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, comma
             }
         }
 
-        // A program given by path that is (a link to) a hard-locked binary.
+        // A program given by path that is (a link to) a blocked binary.
         if cmd.opaque.is_none() && cmd.program.contains('/') && !cmd.arg_is_dynamic(0) {
             let real = zones.real(&normalize(&cur, &cmd.program));
             if let Some(base) = real.file_name().and_then(|n| n.to_str())
-                && crate::classify::is_hard_locked(base)
+                && let Some(b) = rules.blocked(base)
+                && (b.hard() || !rules.find(&cmd.line(), mode).is_some_and(|r| r.unlock && r.decision != RuleDecision::Deny))
             {
-                return Analysis::Deny {
-                    reason: format!("`{}` is `{}`, which is hard-locked", cmd.program, real.display()),
+                let reason = if crate::parse::basename(&cmd.program) == base {
+                    b.deny_line()
+                } else {
+                    format!("`{}` is `{}`. {}", cmd.program, real.display(), b.deny_line())
                 };
+                return Analysis::Deny { reason };
             }
         }
 
-        // Built-in classification, then user rules.
-        let mut class = classify(cmd, &parsed.functions);
+        // The owner's blocks with spaces (`git push --force*`): a hard deny in every mode.
         let line = if cmd.opaque.is_some() { cmd.source.clone() } else { cmd.line() };
+        if let Some(b) = rules.blocked_line(&line) {
+            return Analysis::Deny { reason: format!("{}{}", b.deny_line(), via_note(cmd)) };
+        }
+
+        // Built-in classification, then user rules (which never relax a critical or the owner's own block).
+        let mut class = classify(cmd, &parsed.functions, &rules);
+        if let Class::Locked(reason) = class {
+            return Analysis::Deny { reason: format!("{reason}{}", via_note(cmd)) };
+        }
         if let Some(rule) = rules.find(&line, mode) {
             let hard = matches!(class, Class::Deny(_));
             class = match rule.decision {
@@ -881,7 +903,7 @@ pub(crate) fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, comma
         }
         let is_dev = class == Class::Dev;
         match class {
-            Class::Deny(reason) => return Analysis::Deny { reason: format!("{reason}{}", via_note(cmd)) },
+            Class::Deny(reason) | Class::Locked(reason) => return Analysis::Deny { reason: format!("{reason}{}", via_note(cmd)) },
             Class::ReadOnly => {}
             Class::Dev => {
                 if mode == PermissionMode::ReadOnly {
