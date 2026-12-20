@@ -12,6 +12,9 @@ use mlc_ui_kit::{Button, ButtonSize, InputEvent, TextInput, icons};
 use mlc_ui_state::{AppStore, Surface};
 use mlc_ui_theme::ActiveTheme;
 
+mod capabilities;
+pub use capabilities::CapabilitiesPanel;
+
 pub(crate) fn row() -> Div {
     div().flex().items_center().min_w_0()
 }
@@ -374,6 +377,8 @@ pub struct PerformancePanel {
     error: Option<String>,
     /// The Soul block above the numbers: the inspector's one agent panel (the chat view only knows this entity).
     soul: Entity<SoulPanel>,
+    /// What the agent's model can do, between the Soul and the numbers.
+    capabilities: Entity<CapabilitiesPanel>,
 }
 
 impl PerformancePanel {
@@ -388,7 +393,8 @@ impl PerformancePanel {
         })
         .detach();
         let soul = cx.new(|cx| SoulPanel::new(agent, cx));
-        Self { agent, reason, confirming: false, busy: false, error: None, soul }
+        let capabilities = cx.new(|cx| CapabilitiesPanel::new(agent, cx));
+        Self { agent, reason, confirming: false, busy: false, error: None, soul, capabilities }
     }
 
     /// Show the reason field and the "Fire" / "Keep" buttons.
@@ -560,7 +566,7 @@ impl Render for PerformancePanel {
             .child(Self::lines(&a, cx))
             .child(tail)
             .when_some(self.error.clone(), |d, e| d.child(warning(e.into())));
-        column().gap(px(16.)).child(self.soul.clone()).child(performance).into_any_element()
+        column().gap(px(16.)).child(self.soul.clone()).child(self.capabilities.clone()).child(performance).into_any_element()
     }
 }
 
