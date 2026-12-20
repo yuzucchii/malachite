@@ -22,7 +22,7 @@ use gpui::{
     AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle, FontWeight, IntoElement, Render, SharedString, Subscription, Task,
     Window, div, prelude::*, px,
 };
-use mlc_protocol::decision::{PromptRef, Recommended, timeout_text};
+use mlc_protocol::decision::{PromptRef, Recommended};
 use mlc_protocol::{Millis, PermissionId, PermissionScope, PermissionSubject, Request, Room};
 use mlc_ui_kit::{Button, ButtonSize, IconButton, icons};
 use mlc_ui_state::{AppStore, QueueJobId, QueueMode, StoreEvent};
@@ -80,25 +80,6 @@ fn subject(s: &PermissionSubject) -> String {
         PermissionSubject::Network { host } => format!("Connect to {host}"),
         PermissionSubject::WriteOutside { path } => format!("Write to {}", path.display()),
         PermissionSubject::Tool { name, input } => format!("{name}  {input}"),
-    }
-}
-
-/// The deadline line of a request: ("If you don't answer by 4:12 pm (27 min):", "Allow once"), or without a
-/// deadline ("Recommended:", "Allow once"). `None` when nothing is recommended and nothing will be decided.
-pub(crate) fn deadline_text(deadline: Option<Millis>, recommended: Option<&Recommended>, now_ms: Millis, now: &mlc_protocol::when::jiff::Zoned) -> Option<(String, String)> {
-    let label = recommended.map(Recommended::label);
-    match deadline {
-        Some(at) => {
-            let label = label.unwrap_or("Deny");
-            let by = mlc_protocol::when::describe_at(at as i64, now);
-            let by = by.strip_prefix("today at ").map(str::to_string).unwrap_or(by);
-            let left = timeout_text::left(at.saturating_sub(now_ms));
-            let chip = timeout_text::chip(&by, &left, label);
-            // The label is drawn bold on its own.
-            let lead = chip.strip_suffix(&format!("**{label}**")).unwrap_or(&chip).trim_end().to_string();
-            Some((lead, label.to_string()))
-        }
-        None => label.map(|l| ("Recommended:".to_string(), l.to_string())),
     }
 }
 
@@ -353,7 +334,8 @@ impl Inbox {
                             ),
                     )
                 })
-                .when_some(deadline_text(p.deadline_ms, p.recommended.as_ref(), mlc_protocol::now_ms(), &mlc_protocol::when::local(mlc_protocol::now_ms())), |d, (lead, label)| {
+                .when_some(mlc_ui_state::deadline_chip(p.deadline_ms, p.recommended.as_ref(), mlc_protocol::now_ms()), |d, chip| {
+                    let (lead, label) = (chip.lead().to_string(), chip.label);
                     let timed = p.deadline_ms.is_some();
                     d.child(
                         row()
@@ -600,27 +582,6 @@ mod tests {
         let bounds = vcx.debug_bounds(Box::leak(selector.clone().into_boxed_str())).unwrap_or_else(|| panic!("{selector} not rendered"));
         vcx.simulate_click(bounds.center(), Modifiers::none());
         vcx.run_until_parked();
-    }
-
-    /// The chip at 27 minutes, 59 seconds and 0 for a fixed clock, and the line without a deadline.
-    #[test]
-    fn deadline_lines() {
-        use mlc_protocol::when::{in_zone, jiff::tz::TimeZone};
-        // 2026-12-20 15:45:00 UTC.
-        let now_ms: Millis = 1_797_781_500_000;
-        let now = in_zone(now_ms, TimeZone::UTC);
-        let at = now_ms + 27 * 60_000;
-        let (lead, label) = deadline_text(Some(at), Some(&Recommended::AllowOnce), now_ms, &now).unwrap();
-        assert_eq!((lead.as_str(), label.as_str()), ("If you don't answer by 4:12 pm (27 min):", "Allow once"));
-        let (lead, _) = deadline_text(Some(at), Some(&Recommended::AllowOnce), at - 59_000, &now).unwrap();
-        assert_eq!(lead, "If you don't answer by 4:12 pm (59 s):");
-        let (lead, label) = deadline_text(Some(at), Some(&Recommended::Deny { instead: None }), at, &now).unwrap();
-        assert_eq!((lead.as_str(), label.as_str()), ("If you don't answer by 4:12 pm (now):", "Deny"));
-        // Tomorrow's deadline names the day.
-        let (lead, _) = deadline_text(Some(now_ms + 12 * 3_600_000), Some(&Recommended::AllowOnce), now_ms, &now).unwrap();
-        assert!(lead.starts_with("If you don't answer by tomorrow at 3:45 am"), "{lead}");
-        assert_eq!(deadline_text(None, Some(&Recommended::AllowOnce), now_ms, &now), Some(("Recommended:".into(), "Allow once".into())));
-        assert_eq!(deadline_text(None, None, now_ms, &now), None);
     }
 
     /// A request with a deadline shows the chip and "Wait for me".

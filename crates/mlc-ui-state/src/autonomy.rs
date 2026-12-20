@@ -279,6 +279,12 @@ pub struct DeadlineChip {
     pub instead: Option<String>,
 }
 
+impl DeadlineChip {
+    /// The text before the option's words ("If you don't answer by 4:12 pm (27 min):", "Recommended:"), for a
+    /// surface that draws the option in bold on its own (the approvals inbox).
+    pub fn lead(&self) -> &str { self.text.strip_suffix(self.label).unwrap_or(&self.text).trim_end() }
+}
+
 /// The chip for a prompt with `deadline` and `recommended` at `now` in the Mac's time zone. `None`: nothing to show
 /// (no recommended option, e.g. a skill grant).
 pub fn deadline_chip(deadline: Option<Millis>, recommended: Option<&Recommended>, now: Millis) -> Option<DeadlineChip> {
@@ -443,6 +449,7 @@ mod tests {
         let c = deadline_chip_in(Some(now + 27 * 60_000), Some(&allow), now, &ny()).unwrap();
         assert_eq!(c.text, "If you don't answer by 4:12 pm (27 min): Allow once");
         assert_eq!((c.label, c.urgent, c.redraw_in_ms), ("Allow once", false, Some(60_000)));
+        assert_eq!(c.lead(), "If you don't answer by 4:12 pm (27 min):");
         let c = deadline_chip_in(Some(now + 59_000), Some(&allow), now, &ny()).unwrap();
         assert_eq!(c.text, "If you don't answer by 3:45 pm (59 s): Allow once");
         assert_eq!((c.urgent, c.redraw_in_ms), (true, Some(1_000)));
@@ -455,6 +462,7 @@ mod tests {
         let deny = Recommended::Deny { instead: Some("Use delete_file.".into()) };
         let c = deadline_chip_in(None, Some(&deny), now, &ny()).unwrap();
         assert_eq!(c.text, "Recommended: Deny");
+        assert_eq!(c.lead(), "Recommended:");
         assert_eq!(c.instead.as_deref(), Some("Use delete_file."));
         // A skill grant recommends nothing.
         assert_eq!(deadline_chip_in(Some(now + 1), None, now, &ny()), None);
