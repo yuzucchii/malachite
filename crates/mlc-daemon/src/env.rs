@@ -343,6 +343,9 @@ impl AgentEnv for DaemonEnv {
     async fn skill_load(&self, ctx: &AgentCtx, name: &str) -> Result<mlc_agent::ToolReply> { crate::skills::tool_load(&self.core, ctx, name).await.map_err(rpc) }
     async fn skill_run(&self, ctx: &AgentCtx, run: SkillInvocation) -> Result<mlc_agent::ToolReply> { crate::skills::tool_run(&self.core, ctx, run).await.map_err(rpc) }
     async fn submit_plan(&self, ctx: &AgentCtx, plan: PlanInput) -> Result<mlc_agent::ToolReply> { crate::plans::submit_plan(&self.core, ctx, plan).await.map_err(rpc) }
+    async fn submit_plan_with(&self, ctx: &AgentCtx, plan: PlanInput, if_no_answer: mlc_protocol::decision::IfNoAnswer) -> Result<mlc_agent::ToolReply> {
+        crate::plans::submit_plan_with(&self.core, ctx, plan, if_no_answer).await.map_err(rpc)
+    }
     async fn ask_user(&self, ctx: &AgentCtx, form: Form) -> Result<mlc_agent::ToolReply> { crate::plans::ask_user(&self.core, ctx, form).map_err(rpc) }
     fn form_tier(&self) -> FormTier { crate::plans::form_tier(&self.core) }
     async fn loaded_skills_prompt(&self, ctx: &AgentCtx) -> Option<String> { crate::skills::loaded_prompt(&self.core, ctx).await }

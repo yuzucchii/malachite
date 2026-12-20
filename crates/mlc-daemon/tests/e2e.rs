@@ -244,7 +244,9 @@ async fn category_channels_index_policy_and_mock_agent() {
     // follows what the daemon says instead of assuming a clean environment.
     assert!(tools.iter().any(|t| t.name == "web_fetch"));
     let search = tools.iter().any(|t| t.name == "web_search");
-    assert_eq!(tools.len(), mlc_agent::ALL_TOOLS.len() - 1 - usize::from(!search));
+    // `goal_done` only while the agent has a goal (autonomy.md §3.3): none here.
+    assert_eq!(tools.len(), mlc_agent::ALL_TOOLS.len() - 1 - usize::from(!search) - 1);
+    assert!(!tools.iter().any(|t| t.name == "goal_done"));
     assert!(!tools.iter().any(|t| t.name == "delegate"));
     assert!(tools.iter().any(|t| t.name == "finish_task"));
     let Response::ToolOutput(out) = c

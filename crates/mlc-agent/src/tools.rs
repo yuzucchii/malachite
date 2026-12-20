@@ -27,6 +27,8 @@ pub const ALL_TOOLS: &[&str] = &[
     // skills, plans and questions, media out (docs/specs/skills.md; `crate::SKILL_TOOLS` / `DECISION_TOOLS` / `MEDIA_TOOLS`)
     "skill_install", "skill_list", "skill_load", "skill_run", "submit_plan", "ask_user", "send_media", "convert_media",
     "remove_background",
+    // goals (docs/specs/autonomy.md §3.3; `goal::GOAL_TOOLS`), offered only to an agent with an active goal
+    "goal_done",
 ];
 
 /// The memory tools, offered only when [`AgentEnv::has_memory`].
@@ -46,6 +48,7 @@ pub const EXTERNAL_TOOLS: &[&str] = &[
     "run_workflow", "workflow_status", "cancel_workflow",
     "skill_install", "skill_list", "skill_load", "skill_run", "submit_plan", "ask_user", "send_media", "convert_media",
     "remove_background",
+    "goal_done",
 ];
 
 /// Merge-decision tools (`docs/VCS_FINGERPRINT_PLAN.md` §6).
@@ -64,6 +67,9 @@ pub use skills::untrusted_skill_content;
 mod plan;
 /// `send_media`, `convert_media` (docs/specs/skills.md section 11) and `remove_background`.
 mod media;
+/// `goal_done`: the worker closes its goal (docs/specs/autonomy.md §3.3).
+mod goal;
+pub use goal::GOAL_TOOLS;
 /// Images, PDFs, audio and attachments for the model: native, through a helper, or plainly not
 /// (docs/specs/capabilities.md section 5).
 pub(crate) mod perceive;
@@ -239,6 +245,7 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
     all.extend(skills::defs());
     all.extend(plan::defs());
     all.extend(media::defs());
+    all.extend(goal::defs());
     if for_external {
         all.into_iter()
             .filter(|d| EXTERNAL_TOOLS.contains(&d.name.as_str()))
@@ -290,7 +297,10 @@ pub fn agent_tool_defs(env: &dyn AgentEnv, for_external: bool) -> Vec<ToolDef> {
 /// loop and over MCP).
 pub fn agent_tool_defs_for(env: &dyn AgentEnv, ctx: &AgentCtx, for_external: bool) -> Vec<ToolDef> {
     if !crate::prompt::is_coordinator(ctx) {
-        return agent_tool_defs(env, for_external);
+        // `goal_done` only while the agent has an active goal (docs/specs/autonomy.md §3.3). The env answers that
+        // without waiting; one that would wait is taken as "has a goal" (running it without one says so).
+        let has_goal = futures::FutureExt::now_or_never(goal::offered(env, ctx)).unwrap_or(true);
+        return agent_tool_defs(env, for_external).into_iter().filter(|d| has_goal || !GOAL_TOOLS.contains(&d.name.as_str())).collect();
     }
     let mut defs: Vec<ToolDef> = tool_defs(false)
         .into_iter()
@@ -469,6 +479,7 @@ pub(crate) async fn run_tool(
         other if crate::SKILL_TOOLS.contains(&other) => skills::run(env, ctx, other, &input).await,
         other if crate::DECISION_TOOLS.contains(&other) => plan::run(env, ctx, other, &input).await,
         other if crate::MEDIA_TOOLS.contains(&other) => media::run(env, ctx, other, &input).await,
+        other if GOAL_TOOLS.contains(&other) => goal::run(env, ctx, other, &input).await,
         other if merge::MERGE_TOOLS.contains(&other) => match merge::run(env, ctx, other, &input).await {
             Some(r) => r,
             None => Err(format!("unknown tool `{other}`")),
@@ -542,9 +553,7 @@ async fn authorize(
 ) -> Result<(), String> {
     match decision {
         PolicyDecision::Allow => Ok(()),
-        PolicyDecision::Deny { reason } => Err(format!(
-            "Blocked by policy (hard-locked, cannot be approved): {reason}. To delete files use the delete_file tool; otherwise find another approach."
-        )),
+        PolicyDecision::Deny { reason } => Err(deny_text(&subject, &reason)),
         PolicyDecision::Ask { reason, signature } => {
             // The owner already said no to this exact request: answer at once, no second card (anti-loop,
             // docs/specs/skills.md section 7). The same request already waiting on a card is joined, not repeated.
@@ -562,6 +571,9 @@ async fn authorize(
             match resolution {
                 PermissionResolution::Allowed { .. } => Ok(()),
                 PermissionResolution::Denied { reason } => Err(match reason {
+                    // Still waiting after `approvals.detach_after` (HELD), or decided by the approval timeout: the
+                    // daemon's text is the whole answer (docs/specs/autonomy.md §5.3, §5.4).
+                    Some(r) if r.trim_start().starts_with(hold::HELD_PREFIX) || r.starts_with(TIMEOUT_PREFIX) => r,
                     Some(r) if !r.trim().is_empty() => format!("The user denied this action: {r}"),
                     _ => "The user denied this action. Do not retry it; choose another approach or ask the user.".to_string(),
                 }),
@@ -569,6 +581,25 @@ async fn authorize(
             }
         }
     }
+}
+
+/// How an approval decided by the timeout starts (`mlc_protocol::decision::timeout_text::decided`).
+const TIMEOUT_PREFIX: &str = "The owner didn't answer within ";
+
+/// What the agent is told for a hard deny: one line, "`kill` is blocked here. Instead: …" (docs/specs/autonomy.md
+/// §4.3). The policy folds that line into the reason; a reason without it about a default-blocked program gets it
+/// here from the shared table; any other reason is said as it is.
+fn deny_text(subject: &PermissionSubject, reason: &str) -> String {
+    if reason.contains(" is blocked here") {
+        return reason.to_string();
+    }
+    if let PermissionSubject::Command { command, .. } = subject
+        && let Some(program) = command.split_whitespace().find(|w| !w.contains('='))
+        && let Some(lock) = mlc_protocol::locks::default_lock(mlc_protocol::locks::program_name(program))
+    {
+        return mlc_protocol::locks::deny_line(program, lock.instead);
+    }
+    format!("Blocked by policy (this can't be approved): {reason}")
 }
 
 /// A short phrase for what a permission request is about, for the `DENIED:` text.
