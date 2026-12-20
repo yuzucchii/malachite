@@ -29,6 +29,11 @@
 //! The root re-renders only for status-bar changes, so the open dialog
 //! watches the store's `meta_revision` (auth, agents, prefs, models) and the
 //! account book; nothing is watched while it is closed.
+//!
+//! Models (cmd-7, `capabilities_settings.rs`) is its own entity: the helpers, web search and every model's
+//! capabilities; it watches the store itself.
+#[path = "capabilities_settings.rs"]
+mod capabilities_settings;
 mod usage;
 
 use std::time::{Duration, Instant};
@@ -58,16 +63,29 @@ pub enum Page {
     Updates,
     /// When agents summarize their earlier turns (`agents_settings.rs`).
     Agents,
+    /// The vision and audio helpers, PDF text, web search and what every model can do (`capabilities_settings.rs`).
+    Models,
 }
 
-const PAGES: [(Page, &str, &str, &str); 6] = [
+/// The tabs in order: (page, name, icon, selector slug `settings-tab:<slug>`).
+const PAGES: [(Page, &str, &str, &str); 7] = [
     (Page::Usage, "Usage", ic::USAGE, "usage"),
     (Page::Providers, "Providers & subscriptions", ic::PLUG, "providers"),
     (Page::Keys, "API keys & search", ic::KEY, "keys"),
+    (Page::Models, "Models", ic::CAPABILITY, "models"),
     (Page::Layout, "Layout & appearance", ic::LAYOUT, "layout"),
     (Page::Updates, "Updates & About", ic::DOWNLOAD, "updates"),
     (Page::Agents, "Agents & context", ic::COMPACT, "agents"),
 ];
+
+/// The widest the dialog gets.
+const DIALOG_MAX_WIDTH: f32 = 1300.;
+/// From this dialog width (plus [`NAMED_PER_ZOOM`] per zoom step) every tab shows its name; below it the tabs you
+/// are not on show only their icon (the name is in the tooltip). The seven names with their icons, the gaps, the
+/// "Local preview" note and the two buttons need about 1,280 px at the default text size and about 55 px more per
+/// step; `tests/capabilities_settings.rs` measures the header with the embedded fonts.
+const NAMED_FROM: f32 = 1290.;
+const NAMED_PER_ZOOM: f32 = 60.;
 
 /// The digit of a page's shortcut (`secondary-<digit>`), as the key handler maps it: the pages keep the order of
 /// the shortcuts they got, which is not the order of the tabs.
@@ -79,6 +97,7 @@ fn page_shortcut(page: Page) -> u8 {
         Page::Updates => 4,
         Page::Keys => 5,
         Page::Agents => 6,
+        Page::Models => 7,
     }
 }
 
@@ -128,6 +147,8 @@ pub(super) struct Settings {
     pub(super) updates: updates::PageState,
     /// What only the Agents & context page needs (`agents_settings.rs`).
     pub(super) agents: super::agents_settings::PageState,
+    /// The Models page, made when it first opens (`capabilities_settings.rs`).
+    models: Option<capabilities_settings::Models>,
     _watch: [Subscription; 2],
     _refreshed: Option<Task<()>>,
     _tick: Option<Task<()>>,
@@ -187,6 +208,7 @@ impl MalachiteRoot {
             refreshed: None,
             updates: updates::PageState::default(),
             agents: Default::default(),
+            models: None,
             _watch: self.watch_settings(cx),
             _refreshed: None,
             _tick: demo.then(|| tick_countdowns(cx)),
@@ -198,6 +220,9 @@ impl MalachiteRoot {
         }
         if page == Page::Agents {
             self.agents_opened(cx);
+        }
+        if page == Page::Models {
+            self.models_opened(w, cx);
         }
         cx.notify();
     }
@@ -292,6 +317,9 @@ impl MalachiteRoot {
                 if page == Page::Agents {
                     self.agents_opened(cx);
                 }
+                if page == Page::Models {
+                    self.models_opened(w, cx);
+                }
             }
             Act::Manage(provider) => {
                 d.page = Page::Providers;
@@ -314,6 +342,9 @@ impl MalachiteRoot {
                     s.refresh_auth(cx).detach();
                     s.list_models(None, cx).detach();
                 });
+                if d.page == Page::Models {
+                    self.models_opened(w, cx);
+                }
                 // The status bar's memory / disk / process readings too.
                 self.monitor.refresh(cx);
             }
@@ -492,6 +523,7 @@ impl MalachiteRoot {
             "4" if secondary => Act::Page(Page::Updates),
             "5" if secondary => Act::Page(Page::Keys),
             "6" if secondary => Act::Page(Page::Agents),
+            "7" if secondary => Act::Page(Page::Models),
             _ => return,
         };
         self.settings_action(action, w, cx);
@@ -737,20 +769,20 @@ impl MalachiteRoot {
         let t = cx.theme();
         let c = &t.colors;
         let viewport = w.viewport_size();
-        // Six pages with their names need about 1,170 px; below that the pages you are not on show only their icon.
-        let width = (viewport.width - px(64.)).min(px(1200.));
-        let named = width >= px(1180. + zoom.max(0) as f32 * 60.);
+        let width = (viewport.width - px(64.)).min(px(DIALOG_MAX_WIDTH));
+        let named = width >= px(NAMED_FROM + zoom.max(0) as f32 * NAMED_PER_ZOOM);
         let compact = width < px(1020. + zoom.max(0) as f32 * 40.);
         let inset = if compact { 18. } else { PAGE_INSET };
         let height = (viewport.height - px(64.)).min(px(704.));
         let mut header = line().flex_none().gap(px(4.)).h(px(68.)).px(px(inset - 10.));
-        for (i, (page, label, icon, _)) in PAGES.into_iter().enumerate() {
+        for (i, (page, label, icon, slug)) in PAGES.into_iter().enumerate() {
             let selected = d.page == page;
             let tab = if named || selected {
                 button(("section", i), label, icon, selected, Act::Page(page), cx)
             } else {
                 button(("section", i), "", icon, false, Act::Page(page), cx).aria_label(label).px(px(9.)).gap_0()
             };
+            let tab = tab.debug_selector(move || format!("settings-tab:{slug}"));
             header = header.child(tab.tooltip(Tooltip::with_meta(label, keys::label(&format!("secondary-{}", page_shortcut(page))))));
         }
         let recent = d.refreshed.is_some_and(|start| start.elapsed() < REFRESHED_FOR);
@@ -763,11 +795,13 @@ impl MalachiteRoot {
             .when(!matches!(d.page, Page::Layout | Page::Updates), |h| {
                 h.child(
                     symbol("refresh-data", "Refresh status", if recent { ic::CHECK } else { ic::REFRESH }, Act::Refresh, cx)
+                        .debug_selector(|| "settings:refresh".into())
                         .tooltip(Tooltip::text("Refresh status")),
                 )
             })
             .child(
                 symbol("close-settings", "Close settings", ic::CLOSE, Act::Close, cx)
+                    .debug_selector(|| "settings:close".into())
                     .tooltip(Tooltip::with_meta("Close settings", keys::label("escape"))),
             );
         let content = match d.page {
@@ -777,9 +811,11 @@ impl MalachiteRoot {
             Page::Layout => self.layout_view(d, inset, cx),
             Page::Updates => self.updates_view(d, inset, cx),
             Page::Agents => self.agents_view(d, inset, cx),
+            Page::Models => self.models_view(d, inset, cx),
         };
         let card = stack()
             .id("settings-dialog")
+            .debug_selector(|| "settings-dialog".into())
             .role(Role::Dialog)
             .aria_label("Malachite settings")
             .track_focus(&d.focus)
