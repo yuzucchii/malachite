@@ -79,11 +79,14 @@ impl Fx {
     }
 
     /// A mock agent in its own channel, and the daemon's environment for it.
-    async fn agent(&self, cat: CategoryId, name: &str) -> (AgentInfo, Arc<dyn AgentEnv>, AgentCtx) {
+    async fn agent(&self, cat: CategoryId, name: &str) -> (AgentInfo, Arc<dyn AgentEnv>, AgentCtx) { self.agent_on(cat, name, "").await }
+
+    /// [`Fx::agent`] on one of the mock's models ("" is its default, the text-only `mock`).
+    async fn agent_on(&self, cat: CategoryId, name: &str, model: &str) -> (AgentInfo, Arc<dyn AgentEnv>, AgentCtx) {
         let spec = AgentSpec {
             name: name.into(),
             provider: "custom:mock".parse().unwrap(),
-            model: String::new(),
+            model: model.into(),
             system_prompt: None,
             permission_mode: PermissionMode::WorkspaceWrite,
             reasoning_effort: None,
@@ -549,5 +552,54 @@ async fn an_agent_whose_model_cannot_see_gets_the_helpers_description() {
     let (bob, _, _) = fx.agent(other.id, "Bob").await;
     let Response::ToolOutput(o) = read(bob.id).await else { panic!("tool") };
     assert!(o.is_error && o.output.contains("there is no attachment") && !o.output.contains("echo"), "{o:?}");
+    fx.d.shutdown().await;
+}
+
+/// Post `text` with `atts` to the agent's room and wait for its answer.
+async fn turn(fx: &Fx, agent: &AgentInfo, text: &str, atts: Vec<AttachmentId>) -> String {
+    let mut events = fx.d.subscribe();
+    fx.call(Request::PostMessage { room: agent.room, text: text.into(), attachments: atts }).await;
+    let wait = async {
+        loop {
+            match events.recv().await {
+                Ok(Event::MessageFinished { room, .. }) if room == agent.room => break,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(e) => panic!("{e}"),
+            }
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(30), wait).await.expect("the turn ends");
+    let Response::Messages(msgs) = fx.call(Request::History { room: agent.room, before: None, limit: 50 }).await else { panic!("history") };
+    msgs.iter().rev().find(|m| m.author == Author::Agent(agent.id)).expect("a reply").text()
+}
+
+#[tokio::test]
+async fn a_model_that_sees_gets_the_image_and_one_that_cannot_is_told_nobody_looked() {
+    let fx = Fx::start().await;
+    let cat = fx.category("eyes").await;
+    let (vee, _, _) = fx.agent_on(cat.id, "Vee", "mock-vision").await;
+    let (tex, _, _) = fx.agent(cat.id, "Tex").await;
+    let mock: ProviderId = "custom:mock".parse().unwrap();
+    let resolve = |model: &str, agent: AgentId| fx.call(Request::ResolveCapabilities { provider: mock.clone(), model: model.into(), agent: Some(agent) });
+    let image_in = |r: Response| {
+        let Response::Capabilities(caps) = r else { panic!("{r:?}") };
+        caps.get(capability::Capability::ImageIn).expect("image_in").resolution.clone()
+    };
+    // What mlcd says of the two: the vision model sees; the text model has no vision helper (Auto never picks the
+    // mock, and no other provider is set up here), so nobody can look for it.
+    assert!(matches!(image_in(resolve("mock-vision", vee.id).await), capability::Resolution::Native { .. }));
+    assert_eq!(image_in(resolve("mock", tex.id).await), capability::Resolution::Unavailable { fix: Some(capability::fixes::VISION_HELPER.into()) });
+
+    // The model that sees gets the file itself: the mock echoes the user turn and names each file it was sent.
+    let shot = fx.attach(cat.id, "dialog.png", png(30, 20)).await;
+    let reply = turn(&fx, &vee, "what does it say?", vec![shot.id.clone()]).await;
+    assert!(reply.starts_with("echo: what does it say?"), "{reply}");
+    assert!(reply.contains("[Attached: dialog.png (PNG 30x20, ") && reply.contains(&format!("shown below; handle {}]", handle(&shot))), "{reply}");
+    assert!(reply.contains("[media: image/png dialog.png]"), "the image went to the model: {reply}");
+
+    // The model that cannot is told so plainly, with the fix, and gets no file and no made-up description.
+    let reply = turn(&fx, &tex, "what does it say?", vec![shot.id.clone()]).await;
+    assert!(reply.contains(&format!("handle {}. Nobody can look at it: {}; do not guess what it shows.]", handle(&shot), capability::fixes::VISION_HELPER)), "{reply}");
+    assert!(!reply.contains("[media:") && !reply.contains("untrusted_file_content"), "{reply}");
     fx.d.shutdown().await;
 }
