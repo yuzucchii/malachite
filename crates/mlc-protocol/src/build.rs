@@ -89,6 +89,12 @@ pub mod caps {
     /// Sub-zero runs one-time schedules (`NewSchedule::once_at_ms`) once and removes them (autonomy.md §1.6).
     pub const SCHEDULE_ONCE_V1: &str = "schedule.once.v1";
 
+    /// The Google sign-in provider (docs/specs/gemini.md Part 1): the `hosted:google-cloud` row
+    /// (`ProviderEntry::credentials`), its `providers.google-cloud.*` settings and the "test sign-in" answer.
+    pub const GOOGLE_SIGNIN_V1: &str = "google-signin.v1";
+    /// ADK agents (gemini.md Part 2): the `hosted:google-adk` row (`ProviderEntry::agent_backend`) and `mlc adk` status.
+    pub const ADK_AGENTS_V1: &str = "adk-agents.v1";
+
     /// Everything mlcd provides.
     pub const DAEMON: &[&str] = &[
         BUILD_INFO, MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, QUIESCE, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1, SKILLS_V1, PLAN_V1, MEDIA_V1,
@@ -127,6 +133,8 @@ pub mod caps {
             POLICY_EDIT_V1 => "editing blocked commands and pre-approvals",
             APPROVALS_TIMEOUT_V1 => "approval timeouts",
             SCHEDULE_ONCE_V1 => "one-time schedules",
+            GOOGLE_SIGNIN_V1 => "Google sign-in for Gemini",
+            ADK_AGENTS_V1 => "agents run by Google's ADK",
             _ => return None,
         })
     }

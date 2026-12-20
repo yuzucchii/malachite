@@ -186,7 +186,7 @@
     "kind": "chat",
     "key_url": "https://console.cloud.google.com/agent-platform/api-keys",
     "key_env": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-    "aliases": ["vertex", "vertex-ai", "google-cloud", "vertex-express"],
+    "aliases": ["vertex", "vertex-ai", "vertex-express"],
     "vendor_ids": ["google"],
     "direct": {
       "base_url": "https://aiplatform.googleapis.com/v1/publishers/google",

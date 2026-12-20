@@ -47,5 +47,44 @@
    "docs_url": "https://docs.firecrawl.dev/api-reference/introduction"
   },
   "notes": "Search, page scraping and crawling for agents (web_search, web_fetch). A self-hosted Firecrawl works with a base URL override."
+ },
+ {
+  "slug": "google-cloud",
+  "name": "Google Cloud (signed in)",
+  "kind": "chat",
+  "headquarters": "US",
+  "logo": "google",
+  "vendor_ids": ["google"],
+  "key_env": [],
+  "credentials": "google_adc",
+  "privacy_policy_url": "https://cloud.google.com/terms/cloud-privacy-notice",
+  "terms_of_service_url": "https://cloud.google.com/terms/",
+  "status_page_url": "https://status.cloud.google.com/products/sdXM79fz1FS6ekNpu37K/history",
+  "direct": {
+   "base_url": "https://aiplatform.googleapis.com/v1",
+   "api": "gemini_generate_content",
+   "auth": {"type": "bearer"},
+   "chat_path": "/projects/{project}/locations/{location}/publishers/google/models/{model}:streamGenerateContent?alt=sse",
+   "dialect": "gemini_thinking",
+   "docs_url": "https://docs.cloud.google.com/vertex-ai/generative-ai/docs/learn/locations",
+   "notes": "Standard Vertex AI with the user's Google sign-in (Application Default Credentials, authorized_user), a project and a location (docs/specs/gemini.md Part 1). The location defaults to global (host aiplatform.googleapis.com); a region r uses r-aiplatform.googleapis.com. x-goog-user-project carries the quota project. Models: GET /v1beta1/publishers/google/models."
+  },
+  "aliases": ["gcloud", "google-signin"],
+  "notes": "Gemini on Vertex AI with your Google sign-in, no API key. Sign in with `agents-cli login -i` or `gcloud auth application-default login`."
+ },
+ {
+  "slug": "google-adk",
+  "name": "Google ADK agent",
+  "kind": "chat",
+  "headquarters": "US",
+  "logo": "google",
+  "vendor_ids": ["google"],
+  "key_env": [],
+  "credentials": "google_adc",
+  "agent_backend": "adk",
+  "privacy_policy_url": "https://cloud.google.com/terms/cloud-privacy-notice",
+  "terms_of_service_url": "https://cloud.google.com/terms/",
+  "aliases": ["adk"],
+  "notes": "An agent run by Google's Agent Development Kit on the Gemini models of Google Cloud (signed in), with Malachite's tools only (docs/specs/gemini.md Part 2). Install the runtime with `mlc adk install`."
  }
 ]

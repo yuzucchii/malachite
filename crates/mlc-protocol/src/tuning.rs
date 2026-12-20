@@ -526,6 +526,19 @@ pub mod settings {
     /// Per provider: use the key found in the environment or a shell file (`true`/`false`). Unset: only the providers of
     /// [`crate::keys::AUTO_SHELL_KEYS`] do.
     pub fn use_shell_key(slug: &str) -> String { format!("providers.{slug}.use_shell_key") }
+    /// Per-provider configuration value: `providers.<slug>.<key>` (`mlc providers set <slug> <key> <value>`).
+    pub fn provider_config(slug: &str, key: &str) -> String { format!("providers.{slug}.{key}") }
+    /// The Google Cloud project of the sign-in provider (a string id). Unset: `GOOGLE_CLOUD_PROJECT`, then the ADC
+    /// file's `quota_project_id` (docs/specs/gemini.md §3).
+    pub const GOOGLE_CLOUD_PROJECT: &str = "providers.google-cloud.project";
+    /// Its location: `"global"` or a region (`"us-central1"`). Unset: `GOOGLE_CLOUD_LOCATION`, else `global` (§4).
+    pub const GOOGLE_CLOUD_LOCATION: &str = "providers.google-cloud.location";
+    /// The region tried once when a model is not served in `global`. Unset: `us-central1` (§4).
+    pub const GOOGLE_CLOUD_FALLBACK_LOCATION: &str = "providers.google-cloud.fallback_location";
+    /// API root override (https, or http to this machine). Unset: the catalog row's `base_url` (§4).
+    pub const GOOGLE_CLOUD_BASE_URL: &str = "providers.google-cloud.base_url";
+    /// The keys `mlc providers set google-cloud <key> <value>` accepts.
+    pub const GOOGLE_CLOUD_KEYS: [&str; 4] = ["project", "location", "fallback_location", "base_url"];
     /// Per-agent tuning: `agent.<id>.tuning` (JSON of [`super::AgentTuning`]).
     pub fn agent_tuning(agent: &impl std::fmt::Display) -> String { format!("agent.{agent}.tuning") }
     /// The model that makes images for agents that can't: `"auto"` (default when unset: the direct Google route, then
@@ -635,6 +648,14 @@ mod tests {
         assert_eq!(TimeoutSetting::Default.ms(TimeoutSetting::None), None);
         assert_eq!(TimeoutSetting::Minutes(90).describe(), "1 hour 30 minutes");
         assert_eq!(settings::agent_plans(&"x"), "agent.x.plans");
+        for key in settings::GOOGLE_CLOUD_KEYS {
+            let full = settings::provider_config("google-cloud", key);
+            assert!(
+                [settings::GOOGLE_CLOUD_PROJECT, settings::GOOGLE_CLOUD_LOCATION, settings::GOOGLE_CLOUD_FALLBACK_LOCATION, settings::GOOGLE_CLOUD_BASE_URL]
+                    .contains(&full.as_str()),
+                "{full}"
+            );
+        }
     }
 
     #[test]
