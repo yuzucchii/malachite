@@ -392,6 +392,8 @@ impl AppStore {
         // Quiet: only an mlcd with usage.v1 is asked (for an older one what the store kept is cleared). After a lag
         // the `UsageChanged` events that were dropped are read again this way.
         self.refresh_usage_status(cx).detach();
+        // Quiet too: goals, nudges and watches (an mlcd without watch.v1 is not asked).
+        self.refresh_watches(cx).detach();
         // Quiet: an mlcd without keys answers "unsupported" and `can_manage_keys` turns false.
         let providers = self.refresh_providers(self.state.providers.include_non_chat, cx);
         // Quiet too. An mlcd without `capabilities.v1` is not asked: its services are estimated from the keys, so

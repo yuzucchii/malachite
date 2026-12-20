@@ -35,7 +35,7 @@ use std::time::Duration;
 pub(super) struct MockSkills {
     shelves: HashMap<AgentId, Vec<SkillDetail>>,
     /// Oldest first.
-    decisions: Vec<Decision>,
+    pub(super) decisions: Vec<Decision>,
 }
 
 impl MockSkills {

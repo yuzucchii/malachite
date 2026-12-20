@@ -20,6 +20,7 @@ use mlc_protocol::mention::handle;
 use mlc_protocol::schedule::{Schedule, ScheduleTarget};
 use mlc_protocol::slash::{COMMANDS, SlashCommand, SlashHelp};
 use mlc_protocol::subzero::SzResponse;
+use mlc_protocol::watch::{Watch, WatchDo, WatchKind, WatchState};
 use mlc_protocol::*;
 
 /// One entry of the `@` autocomplete list.
@@ -199,27 +200,76 @@ fn first_line(s: &str) -> String {
     if l.chars().count() > 80 { format!("{}…", l.chars().take(79).collect::<String>()) } else { l.to_string() }
 }
 
+/// One schedule in English (autonomy.md §1.5; never the cron): `#3 tests · every weekday at 9:30 am · "cargo test" →
+/// #general · next: tomorrow at 9:30 am (in 7h 40m) · last: 12 min ago, ok`.
 fn schedule_line(state: &StoreState, s: &Schedule, now_ms: Millis) -> String {
-    let mut line = format!("#{} {} · \"{}\" · {} → {}", s.id, s.label, s.cron, first_line(&s.command), state.schedule_target_label(&s.target));
+    let mut line = format!("#{} {} · {} · \"{}\" → {}", s.id, s.label, s.describe(now_ms), first_line(&s.command), state.schedule_target_label(&s.target));
     if !s.enabled {
         line.push_str(" · paused");
     }
-    match (&s.last_status, s.last_run_ms) {
-        (Some(st), Some(at)) => {
-            let how = if st.ok {
-                "ok".to_string()
-            } else if let Some(e) = &st.error {
-                first_line(e)
-            } else if let Some(code) = st.exit_code {
-                format!("failed (exit {code})")
-            } else {
-                "failed".to_string()
-            };
-            line.push_str(&format!(" · last run {} {how}", ago(at, now_ms)));
-        }
-        _ => line.push_str(" · not run yet"),
+    let failed = s.last_status.as_ref().filter(|st| !st.ok).map(|st| match (&st.error, st.exit_code) {
+        (Some(e), _) => first_line(e),
+        (None, Some(code)) => format!("failed (exit {code})"),
+        (None, None) => "failed".to_string(),
+    });
+    let next = if s.enabled { s.next_line(now_ms) } else { mlc_protocol::when::next_line(None, s.last_run_ms, s.last_status.as_ref().map(|st| st.ok), &mlc_protocol::when::local(now_ms)) };
+    if !next.is_empty() {
+        line.push_str(&format!(" · {next}"));
+    }
+    if let Some(f) = failed {
+        line.push_str(&format!(" ({f})"));
+    }
+    if s.last_run_ms.is_none() {
+        line.push_str(" · not run yet");
     }
     line
+}
+
+/// One goal, nudge or watch for `/goal @a`, `/goals` and `/nudges`: "@kitsune · Goal: finish the rig · 4 nudges · last
+/// 2 min ago", with "until …" and why it is paused or how it ended.
+fn watch_line(state: &StoreState, w: &Watch, now_ms: Millis) -> String {
+    let busy = state.agents.get(&w.agent).is_some_and(|a| a.state.lifecycle() == Lifecycle::Busy);
+    let mut line = format!("{} · {}", state.at_agent(w.agent), w.chip(now_ms, busy));
+    if let (Some(u), true) = (w.until_ms, w.state.is_live()) {
+        line.push_str(&format!(" · until {}", mlc_protocol::when::at_local(u, now_ms)));
+    }
+    if let WatchState::Met { evidence } = &w.state
+        && !evidence.trim().is_empty()
+    {
+        line.push_str(&format!(": {}", first_line(evidence)));
+    }
+    if w.kind == WatchKind::Nudge
+        && let WatchDo::Nudge { text: Some(t) } = &w.action
+        && !t.trim().is_empty()
+    {
+        line.push_str(&format!(" · \"{}\"", first_line(t)));
+    }
+    line
+}
+
+/// The `/goal @a` answer: its goal in full, the nudges so far and the last one.
+fn goal_detail(state: &StoreState, w: &Watch, now_ms: Millis) -> Vec<String> {
+    let mut lines = vec![format!("Goal: {}", w.goal.as_deref().unwrap_or("").trim())];
+    let state_line = match &w.state {
+        WatchState::Active => "Active".to_string(),
+        WatchState::Paused { why } => format!("Paused: {why}"),
+        WatchState::Met { evidence } if evidence.trim().is_empty() => "Met".to_string(),
+        WatchState::Met { evidence } => format!("Met: {}", first_line(evidence)),
+        WatchState::Ended { why } => format!("Ended: {why}"),
+    };
+    lines.push(state_line);
+    let nudges = if w.fires == 1 { "1 nudge so far".to_string() } else { format!("{} nudges so far", w.fires) };
+    lines.push(match w.last_fired_ms {
+        Some(l) => format!("{nudges} · last {}", mlc_protocol::when::relative_local(l, now_ms)),
+        None => nudges,
+    });
+    if let Some(u) = w.until_ms {
+        lines.push(format!("Until {}", mlc_protocol::when::at_local(u, now_ms)));
+    }
+    if let Some(last) = state.watch_fires(w.id).last() {
+        lines.push(format!("Last: {}", first_line(&last.what)));
+    }
+    lines
 }
 
 fn agent_name(e: &AgentStatusEntry) -> String { format!("@{}", handle(&e.agent.spec.name)) }
@@ -271,8 +321,45 @@ pub fn describe_reply(state: &StoreState, command: &SlashCommand, response: &Res
             info(format!("Resumed schedule #{} \"{}\"", s.id, s.label), vec![])
         }
         (SlashCommand::ScheduleRemove { id }, Response::Subzero(SzResponse::Ok)) => info(format!("Removed schedule #{id}"), vec![]),
+        // Goals and nudges (docs/specs/autonomy.md §3.1).
+        (SlashCommand::GoalSet { .. }, Response::Watch(w)) => {
+            let mut lines = vec![watch_line(state, w, now_ms)];
+            lines.push("It has the goal now and is nudged each time it stops before the goal is met.".into());
+            info(format!("Goal set for {}", state.at_agent(w.agent)), lines)
+        }
+        (SlashCommand::GoalShow { name }, Response::Watches(v)) => {
+            let goal = v.iter().filter(|w| w.kind == WatchKind::Goal).max_by_key(|w| (w.state.is_live(), w.id));
+            match goal {
+                Some(w) => info(format!("{}'s goal", state.at_agent(w.agent)), goal_detail(state, w, now_ms)),
+                None => info(format!("@{} has no goal", handle(name)), vec![format!("Set one with /goal @{} <goal>", handle(name))]),
+            }
+        }
+        (SlashCommand::GoalClear { name }, Response::Ok) => info(format!("Cleared @{}'s goal", handle(name)), vec![]),
+        (SlashCommand::Goals, Response::Watches(v)) => {
+            let goals: Vec<&Watch> = sorted(state, v, WatchKind::Goal);
+            let live = goals.iter().filter(|w| w.state.is_live()).count();
+            let title = if goals.is_empty() { "No goals in this project".to_string() } else { format!("Goals: {live} open of {}", goals.len()) };
+            info(title, goals.iter().map(|w| watch_line(state, w, now_ms)).collect())
+        }
+        (SlashCommand::NudgeSet { .. }, Response::Watch(w)) => {
+            let when = w.on.describe();
+            info(format!("Nudging {} {when}", state.at_agent(w.agent)), vec![watch_line(state, w, now_ms)])
+        }
+        (SlashCommand::NudgeOff { name }, Response::Ok) => info(format!("Stopped nudging @{}", handle(name)), vec![]),
+        (SlashCommand::Nudges, Response::Watches(v)) => {
+            let nudges: Vec<&Watch> = sorted(state, v, WatchKind::Nudge).into_iter().filter(|w| w.state.is_live()).collect();
+            let title = if nudges.is_empty() { "No nudges in this project".to_string() } else { format!("Nudges ({})", nudges.len()) };
+            info(title, nudges.iter().map(|w| watch_line(state, w, now_ms)).collect())
+        }
         (_, other) => Err(format!("unexpected answer: {other:?}")),
     }
+}
+
+/// Watches of `kind`, live ones first, then by agent.
+fn sorted<'a>(state: &StoreState, v: &'a [Watch], kind: WatchKind) -> Vec<&'a Watch> {
+    let mut out: Vec<&Watch> = v.iter().filter(|w| w.kind == kind).collect();
+    out.sort_by_key(|w| (!w.state.is_live(), state.at_agent(w.agent), w.id));
+    out
 }
 
 // ───────────────────────────── posting ─────────────────────────────
@@ -478,6 +565,19 @@ impl AppStore {
                         s.upsert_agent(e.agent.clone());
                     }
                 }
+                Response::Watch(w) => {
+                    s.apply_watch(w.clone());
+                }
+                Response::Watches(v) => match &command {
+                    SlashCommand::Goals | SlashCommand::Nudges => {
+                        s.set_watches(Some(category), None, v.clone());
+                    }
+                    _ => {
+                        for w in v {
+                            s.apply_watch(w.clone());
+                        }
+                    }
+                },
                 _ => {}
             }
             describe_reply(s, &command, &r, now_ms())

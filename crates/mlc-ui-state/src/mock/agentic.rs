@@ -115,7 +115,7 @@ impl MockInner {
         }
     }
 
-    fn find_agent(db: &Db, agent: &AgentRef) -> Result<AgentId, String> {
+    pub(super) fn find_agent(db: &Db, agent: &AgentRef) -> Result<AgentId, String> {
         match agent {
             AgentRef::Id { id } => db.agents.iter().find(|a| a.id == *id).map(|a| a.id).ok_or_else(|| not_found("agent")),
             AgentRef::Name { category, name } => db

@@ -68,6 +68,7 @@ pub(super) fn showcase(inner: &Arc<MockInner>) {
     }
     super::skills::seed_lab(inner, db, demo.malachite);
     library::populate(inner, db);
+    super::watches::seed_showcase(db, demo.quill, demo.atlas, demo.bolt);
     db.settings.insert(crate::FAVORITE_MODELS_SETTING.into(), json!(["opus-5.5", "gpt-6.3-astra"]));
 }
 
@@ -75,6 +76,8 @@ pub(super) fn showcase(inner: &Arc<MockInner>) {
 struct Demo {
     malachite: CategoryId,
     atlas: AgentId,
+    quill: AgentId,
+    bolt: AgentId,
 }
 
 fn demo(inner: &Arc<MockInner>, db: &mut Db) -> Demo {
@@ -258,7 +261,7 @@ fn demo(inner: &Arc<MockInner>, db: &mut Db) -> Demo {
     super::merges::seed_merge(inner, db, mal.id, &quill, &atlas);
 
     seed_processes(db, &[&atlas, &quill, &bolt, &iris]);
-    Demo { malachite: mal.id, atlas: atlas.id }
+    Demo { malachite: mal.id, atlas: atlas.id, quill: quill.id, bolt: bolt.id }
 }
 
 /// The archive's `#code-review` channel in `malachite` (showcase only).

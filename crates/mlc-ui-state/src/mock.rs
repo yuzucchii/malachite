@@ -136,6 +136,8 @@ struct Db {
     skills: skills::MockSkills,
     /// Usage meters, caps and the turns parked on holds (`mock/usage.rs`).
     usage: usage::MockUsage,
+    /// Goals, nudges and watches (`mock/watches.rs`).
+    watches: watches::MockWatches,
 }
 
 /// Fake sub-zero state.
@@ -287,8 +289,8 @@ impl MockInner {
             | Request::CancelHold { .. }
             | Request::SetSpendCap { .. }
             | Request::SetPauseOnWarning { .. }) => return self.handle_usage(this, db, req),
-            // Autonomy (docs/specs/autonomy.md): the mock learns these in wave 3 (P7, P8).
-            Request::WatchAdd { .. }
+            // Goals, nudges, watches and "Wait for me" (docs/specs/autonomy.md; `mock/watches.rs`).
+            req @ (Request::WatchAdd { .. }
             | Request::WatchList { .. }
             | Request::WatchRemove { .. }
             | Request::WatchPause { .. }
@@ -297,12 +299,13 @@ impl MockInner {
             | Request::GoalClear { .. }
             | Request::NudgeSet { .. }
             | Request::NudgeOff { .. }
-            | Request::GetPolicy
+            | Request::WaitForMe { .. }) => return self.handle_watches(db, req),
+            // Blocked commands and pre-approvals: the mock learns these with Settings → Permissions (P8).
+            Request::GetPolicy
             | Request::SetBlocks { .. }
             | Request::ListApprovals
             | Request::AddApproval { .. }
-            | Request::RevokeApproval { .. }
-            | Request::WaitForMe { .. } => return Err(rpc_err(ErrorCode::Unavailable, "not in the mock yet")),
+            | Request::RevokeApproval { .. } => return Err(rpc_err(ErrorCode::Unavailable, "not in the mock yet")),
             // Capabilities per model (docs/specs/capabilities.md §7; `mock/capabilities.rs`).
             req @ (Request::HarnessServices | Request::ResolveCapabilities { .. }) => self.handle_capabilities(db, req)?,
             // Skills, plan and question cards, media tools (`mock/skills.rs`).
@@ -1842,3 +1845,4 @@ mod seed;
 mod skills;
 mod updates;
 mod usage;
+mod watches;

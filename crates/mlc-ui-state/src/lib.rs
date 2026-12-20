@@ -81,6 +81,8 @@
 //! ```
 
 pub mod agentic;
+mod autonomy;
+pub use autonomy::{AutonomyChip, AutonomyState, DeadlineChip, MAX_FIRES_KEPT, WatchFire, deadline_chip, deadline_chip_in, redraw_in};
 mod agent_settings; pub use agent_settings::{COMPACT_THRESHOLD_RANGE, CompactionSettings};
 mod capabilities;
 pub use capabilities::{

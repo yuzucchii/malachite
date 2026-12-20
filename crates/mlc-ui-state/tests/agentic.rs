@@ -7,6 +7,7 @@ use gpui::TestAppContext;
 use mlc_protocol::attachment::{AttachmentKind, AttachmentSource, MAX_BYTES_SETTING};
 use mlc_protocol::lifecycle::MAX_ONLINE_SETTING;
 use mlc_protocol::slash::{self, SlashCommand};
+use mlc_protocol::watch;
 use mlc_protocol::*;
 use mlc_ui_state::agentic::*;
 use mlc_ui_state::*;
@@ -113,6 +114,10 @@ fn slash_suggestions_follow_what_is_typed() {
     assert_eq!(cmds("/agent on @at"), ["/agent on"], "arguments being typed keep the command's help");
     assert_eq!(cmds("/sch"), ["/schedule add", "/schedule list", "/schedule remove", "/schedule pause", "/schedule resume"]);
     assert_eq!(cmds("/schedule add \"*/5 * * * *\""), ["/schedule add"]);
+    assert_eq!(cmds("/go"), ["/goal", "/goal clear", "/goals"]);
+    assert_eq!(cmds("/goal @kit finish"), ["/goal"]);
+    assert_eq!(cmds("/goals"), ["/goals"]);
+    assert_eq!(cmds("/nudge"), ["/nudge", "/nudge", "/nudges"], "set and off share the words, each with its own help");
     assert!(cmds("/usr/bin").is_empty());
     assert!(cmds("hello /agent").is_empty());
     assert!(cmds("/agent on\nmore").is_empty());
@@ -375,4 +380,160 @@ fn slash_commands_become_requests_and_replies(cx: &mut TestAppContext) {
     assert!(run("/agent on @nobody", cx).unwrap_err().contains("no agent named @nobody"));
     assert!(run("/schedule add \"*/5 * * * *\" \"true\" #nowhere \"x\"", cx).unwrap_err().contains("no channel #nowhere"));
     assert_eq!(store.read_with(cx, |s, _| s.last_error.clone()), None, "inline errors are not raised as the store's error");
+}
+
+// ───────────────────────────── goals and nudges (autonomy.md §3) ─────────────────────────────
+
+fn watch(id: u64, kind: watch::WatchKind, a: &AgentInfo) -> watch::Watch {
+    use mlc_protocol::watch::*;
+    Watch {
+        id: WatchId(id),
+        kind,
+        agent: a.id,
+        category: a.category,
+        on: if kind == WatchKind::Goal { WatchOn::AgentIdle } else { WatchOn::Timetable { when: "every 10 minutes".into() } },
+        action: WatchDo::Nudge { text: None },
+        goal: (kind == WatchKind::Goal).then(|| "finish the Live2D rig".to_string()),
+        until_ms: None,
+        made_by: Author::Human,
+        created_ms: 1,
+        fires: 0,
+        last_fired_ms: None,
+        next_ms: None,
+        stalls: 0,
+        state: WatchState::Active,
+        by_coordinator: false,
+        tied_to: None,
+        waited_on: vec![],
+    }
+}
+
+#[test]
+fn goal_and_nudge_replies_are_english() {
+    use mlc_protocol::watch::{WatchDo, WatchKind, WatchState};
+    let mut s = StoreState::new();
+    let cat = CategoryId::new();
+    let kit = agent(cat, "Kitsune", AgentState::Idle, 1);
+    let bolt = agent(cat, "Bolt", AgentState::Thinking, 2);
+    s.upsert_agent(kit.clone());
+    s.upsert_agent(bolt.clone());
+    let now = 10 * 60_000;
+    let reply = |cmd: SlashCommand, r: Response| match describe_reply(&s, &cmd, &r, now).unwrap() {
+        CommandReply::Info { title, lines } => (title, lines),
+        other => panic!("{other:?}"),
+    };
+    let set = SlashCommand::GoalSet { name: "kitsune".into(), text: "finish the Live2D rig".into(), until: None };
+    let g = watch(1, WatchKind::Goal, &kit);
+    let (title, lines) = reply(set, Response::Watch(g.clone()));
+    assert_eq!(title, "Goal set for @kitsune");
+    assert_eq!(lines[0], "@kitsune · Goal: finish the Live2D rig · 0 nudges");
+
+    let fired = watch::Watch { fires: 4, last_fired_ms: Some(now - 2 * 60_000), ..g.clone() };
+    let (title, lines) = reply(SlashCommand::GoalShow { name: "kitsune".into() }, Response::Watches(vec![fired.clone()]));
+    assert_eq!(title, "@kitsune's goal");
+    assert_eq!(lines, ["Goal: finish the Live2D rig", "Active", "4 nudges so far · last 2 min ago"]);
+    let (title, lines) = reply(SlashCommand::GoalShow { name: "bolt".into() }, Response::Watches(vec![]));
+    assert_eq!((title.as_str(), lines[0].as_str()), ("@bolt has no goal", "Set one with /goal @bolt <goal>"));
+    assert_eq!(reply(SlashCommand::GoalClear { name: "kitsune".into() }, Response::Ok).0, "Cleared @kitsune's goal");
+
+    let paused = watch::Watch { id: watch::WatchId(2), agent: bolt.id, state: WatchState::Paused { why: "no progress after 6 nudges".into() }, fires: 6, ..g.clone() };
+    let nudge = watch(3, WatchKind::Nudge, &kit);
+    let (title, lines) = reply(SlashCommand::Goals, Response::Watches(vec![fired.clone(), paused, nudge.clone()]));
+    assert_eq!(title, "Goals: 2 open of 2");
+    assert_eq!(lines, [
+        "@bolt · Goal: finish the Live2D rig · 6 nudges · Paused: no progress after 6 nudges",
+        "@kitsune · Goal: finish the Live2D rig · 4 nudges · last 2 min ago",
+    ]);
+    let met = watch::Watch { state: WatchState::Met { evidence: "exported model.json".into() }, ..fired };
+    assert_eq!(reply(SlashCommand::Goals, Response::Watches(vec![met])).1, ["@kitsune · Goal: finish the Live2D rig · 4 nudges · last 2 min ago · Met: exported model.json"]);
+    assert_eq!(reply(SlashCommand::Goals, Response::Watches(vec![])).0, "No goals in this project");
+
+    let set = SlashCommand::NudgeSet { name: "kitsune".into(), every: Some("every 10 minutes".into()), message: Some("check CI and report".into()) };
+    let n = watch::Watch { action: WatchDo::Nudge { text: Some("check CI and report".into()) }, next_ms: Some(now + 4 * 60_000), ..nudge.clone() };
+    let (title, lines) = reply(set, Response::Watch(n.clone()));
+    assert_eq!(title, "Nudging @kitsune every 10 minutes");
+    assert_eq!(lines, ["@kitsune · Nudged every 10 min · next in 4 min · \"check CI and report\""]);
+    let calendar = watch::Watch { on: watch::WatchOn::Timetable { when: "30 9 * * 1-5".into() }, next_ms: None, agent: bolt.id, ..nudge };
+    let (title, lines) = reply(SlashCommand::Nudges, Response::Watches(vec![n, calendar]));
+    assert_eq!(title, "Nudges (2)");
+    assert_eq!(lines[0], "@bolt · Nudged every weekday at 9:30 am · next when idle", "busy agents are nudged when idle; never cron");
+    assert_eq!(reply(SlashCommand::NudgeOff { name: "kitsune".into() }, Response::Ok).0, "Stopped nudging @kitsune");
+    assert_eq!(reply(SlashCommand::Nudges, Response::Watches(vec![])).0, "No nudges in this project");
+    assert!(describe_reply(&s, &SlashCommand::Goals, &Response::Ok, now).is_err());
+}
+
+#[gpui::test]
+fn goal_and_nudge_commands_reach_the_store(cx: &mut TestAppContext) {
+    use mlc_protocol::decision::PromptRef;
+    let src = Arc::new(mock());
+    let store = cx.update(|cx| AppStore::init(src.clone(), cx));
+    pump(cx, &store, |s| s.categories.len() == 2 && s.agents.len() >= 4);
+    let cat = store.read_with(cx, |s, _| s.categories.iter().find(|c| c.name == "malachite").unwrap().id);
+    let run = |line: &str, cx: &mut TestAppContext| {
+        let cmd = slash::parse(line).expect("a command").expect("valid");
+        let t = store.update(cx, |s, cx| s.run_slash(cmd, cat, cx));
+        cx.run_until_parked();
+        cx.foreground_executor().block_test(t)
+    };
+    let CommandReply::Info { title, .. } = run("/goal @atlas finish the json flag until tomorrow at 6pm", cx).unwrap() else { panic!() };
+    assert_eq!(title, "Goal set for @atlas");
+    let atlas = store.read_with(cx, |s, _| s.agent_by_handle(cat, "atlas").unwrap().id);
+    let chips = store.read_with(cx, |s, _| s.autonomy_chips(atlas, now_ms()));
+    assert_eq!(chips.len(), 1);
+    assert_eq!(chips[0].text, "Goal: finish the json flag · 0 nudges");
+    let CommandReply::Info { lines, .. } = run("/goal @atlas", cx).unwrap() else { panic!() };
+    assert!(lines.iter().any(|l| l.starts_with("Until tomorrow at 6:00 pm")), "{lines:?}");
+
+    assert!(slash::parse("/nudge @atlas every 2 minutes").unwrap().unwrap_err().0.contains("5 minutes"), "refused before it is sent");
+    let CommandReply::Info { title, .. } = run("/nudge @atlas", cx).unwrap() else { panic!() };
+    assert_eq!(title, "Nudging @atlas every 10 minutes");
+    let CommandReply::Info { title, lines } = run("/nudges", cx).unwrap() else { panic!() };
+    assert_eq!((title.as_str(), lines.len()), ("Nudges (1)", 1));
+    assert!(!lines[0].contains('*'), "never cron: {lines:?}");
+
+    // A fired goal shows in the chip and its history; the nudge renders as one.
+    let goal = store.read_with(cx, |s, _| s.goal_of(atlas).unwrap().id);
+    assert!(src.fire_watch(goal));
+    pump(cx, &store, |s| s.watch(goal).is_some_and(|w| w.fires == 1) && !s.watch_fires(goal).is_empty());
+    let chips = store.read_with(cx, |s, _| s.autonomy_chips(atlas, now_ms()));
+    assert!(chips[0].text.starts_with("Goal: finish the json flag · 1 nudge · last"), "{chips:?}");
+
+    let CommandReply::Info { title, .. } = run("/goal clear @atlas", cx).unwrap() else { panic!() };
+    assert_eq!(title, "Cleared @atlas's goal");
+    pump(cx, &store, |s| s.goal_of(atlas).is_none());
+    let CommandReply::Info { title, .. } = run("/nudge @atlas off", cx).unwrap() else { panic!() };
+    assert_eq!(title, "Stopped nudging @atlas");
+    pump(cx, &store, |s| s.nudge_of(atlas).is_none());
+    let CommandReply::Info { title, .. } = run("/goals", cx).unwrap() else { panic!() };
+    assert_eq!(title, "Goals: 0 open of 1", "the cleared goal stays in the history");
+
+    // "Wait for me" on Bolt's card (the demo's has no deadline: still Ok, nothing changes).
+    let perm = store.read_with(cx, |s, _| *s.permissions.keys().next().unwrap());
+    let t = store.update(cx, |s, cx| s.wait_for_me(PromptRef::Permission(perm), cx));
+    cx.run_until_parked();
+    assert_eq!(cx.foreground_executor().block_test(t), Ok(()));
+    assert_eq!(store.read_with(cx, |s, _| s.soonest_deadline(None)), None);
+}
+
+#[gpui::test]
+fn the_showcase_has_chips_and_a_countdown(cx: &mut TestAppContext) {
+    let store = cx.update(|cx| AppStore::init(Arc::new(MockSource::showcase()), cx));
+    pump(cx, &store, |s| s.autonomy.loaded && !s.permissions.is_empty());
+    let (quill, atlas, soonest) = store.read_with(cx, |s, _| {
+        let cat = s.categories.iter().find(|c| c.name == "malachite").unwrap().id;
+        (s.agent_by_handle(cat, "quill").unwrap().id, s.agent_by_handle(cat, "atlas").unwrap().id, s.soonest_deadline(Some(cat)))
+    });
+    let now = now_ms();
+    let chips = store.read_with(cx, |s, _| s.autonomy_chips(quill, now));
+    assert!(chips[0].text.starts_with("Goal: finish the xargs-aware parser") && chips[0].text.contains("4 nudges · last 2 min ago"), "{chips:?}");
+    let chips = store.read_with(cx, |s, _| s.autonomy_chips(atlas, now));
+    assert!(chips[0].text.starts_with("Nudged every 10 min · next"), "{chips:?}");
+    let left = soonest.unwrap() - now;
+    assert!((26 * 60_000..=27 * 60_000).contains(&left), "{left}");
+    // Quill's room shows the nudge as one.
+    let nudged = store.read_with(cx, |s, _| {
+        let room = s.agents[&quill].room;
+        s.rooms.get(&room).map(|h| h.messages.iter().any(|m| s.is_nudge_message(m)))
+    });
+    assert_ne!(nudged, Some(false));
 }

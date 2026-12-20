@@ -250,6 +250,8 @@ pub struct StoreState {
     pub usage: crate::usage::UsageState,
     /// Every project's image feed and the owner's verdicts (see `media_feed.rs`).
     pub(crate) media: crate::media_feed::MediaFeed,
+    /// Goals, nudges and watches, and what they did (see `autonomy.rs`, docs/specs/autonomy.md §3.7).
+    pub autonomy: crate::autonomy::AutonomyState,
     /// Requests the source answered as not implemented (see [`Self::can`]); only consulted for an mlcd that
     /// sent no `BuildInfo`.
     unsupported: HashSet<ManageAction>,
@@ -1132,8 +1134,14 @@ impl StoreState {
             Event::UsageChanged(report) => {
                 self.apply_usage_report(report.clone());
             }
-            // Watches (docs/specs/autonomy.md §2.2): the store learns them in wave 3 (P7).
-            Event::WatchChanged(_) | Event::WatchRemoved { .. } | Event::WatchFired { .. } => {}
+            // Watches (docs/specs/autonomy.md §2.2; `autonomy.rs`).
+            Event::WatchChanged(w) => {
+                self.apply_watch(w.clone());
+            }
+            Event::WatchRemoved { id, .. } => {
+                self.remove_watch(*id);
+            }
+            Event::WatchFired { id, what, .. } => self.note_watch_fired(*id, what, now_ms()),
         }
         Followup::None
     }
