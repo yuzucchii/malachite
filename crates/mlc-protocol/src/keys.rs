@@ -73,6 +73,59 @@ pub struct KeyCheck {
     pub detail: Option<String>,
 }
 
+/// How "Turn on the Vertex AI API" ended (`Request::EnableProviderApi`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiEnableOutcome {
+    /// Turned on now.
+    Done,
+    /// It was on already.
+    AlreadyOn,
+    /// The account may not turn APIs on in the project (it needs `roles/serviceusage.serviceUsageAdmin`).
+    PermissionDenied,
+    /// The project has no billing account; `link` opens the billing page.
+    BillingNeeded,
+    /// No Google sign-in (or it was refused).
+    NotSignedIn,
+    /// Google was still working on it when Malachite stopped waiting.
+    StillWorking,
+    /// Anything else, in `message`.
+    Failed,
+}
+
+/// The answer to `Request::EnableProviderApi`: a sentence for the owner and, when there is a next step on Google's
+/// side, the page that takes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiEnable {
+    pub outcome: ApiEnableOutcome,
+    pub message: String,
+    /// The service (`aiplatform.googleapis.com`) and the project it was asked for.
+    pub service: String,
+    pub project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+}
+
+impl ApiEnable {
+    /// The API is on (now or already).
+    pub fn is_on(&self) -> bool { matches!(self.outcome, ApiEnableOutcome::Done | ApiEnableOutcome::AlreadyOn) }
+}
+
+/// The service and project of an "API is off" sentence (the providers' 403 text carries the console link
+/// `https://console.cloud.google.com/apis/library/<service>?project=<project>`), so a surface can offer "Turn it on".
+/// `None` for any other text.
+pub fn disabled_api_in(message: &str) -> Option<(String, String)> {
+    if !message.contains(" is off in project ") {
+        return None;
+    }
+    let rest = message.split("https://console.cloud.google.com/apis/library/").nth(1)?;
+    let (service, query) = rest.split_once("?project=")?;
+    let project: String = query.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':' | '%')).collect();
+    let project = project.replace("%3A", ":").replace("%3a", ":");
+    let ok = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':'));
+    (ok(service) && ok(&project)).then(|| (service.to_string(), project.trim_end_matches('.').to_string()))
+}
+
 /// One stored or detected key, without its value.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeySlot {
@@ -257,6 +310,21 @@ mod tests {
         assert_eq!(mask_hint("sk-or-v1-0123456789abcdef"), "…cdef");
         assert_eq!(mask_hint("short"), "…");
         assert_eq!(mask_hint("  sk-or-v1-0123456789abcdef \n"), "…cdef");
+    }
+
+    #[test]
+    fn an_api_is_off_sentence_names_its_service_and_project() {
+        let m = "The Vertex AI API is off in project my-proj-1. Turn it on: https://console.cloud.google.com/apis/library/aiplatform.googleapis.com?project=my-proj-1";
+        assert_eq!(disabled_api_in(m), Some(("aiplatform.googleapis.com".into(), "my-proj-1".into())));
+        let scoped = "The Vertex AI API is off in project example.com:p. Turn it on: https://console.cloud.google.com/apis/library/aiplatform.googleapis.com?project=example.com%3Ap";
+        assert_eq!(disabled_api_in(scoped), Some(("aiplatform.googleapis.com".into(), "example.com:p".into())));
+        assert_eq!(disabled_api_in("Billing is off for project p."), None);
+        assert_eq!(disabled_api_in("x is off in project p. https://console.cloud.google.com/apis/library/a b?project=p"), None);
+        let e = ApiEnable { outcome: ApiEnableOutcome::AlreadyOn, message: "on".into(), service: "s".into(), project: "p".into(), link: None };
+        assert!(e.is_on());
+        let v = serde_json::to_value(&e).unwrap();
+        assert_eq!(v["outcome"], "already_on");
+        assert!(v.get("link").is_none());
     }
 
     #[test]

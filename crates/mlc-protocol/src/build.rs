@@ -94,12 +94,15 @@ pub mod caps {
     pub const GOOGLE_SIGNIN_V1: &str = "google-signin.v1";
     /// ADK agents (gemini.md Part 2): the `hosted:google-adk` row (`ProviderEntry::agent_backend`) and `mlc adk` status.
     pub const ADK_AGENTS_V1: &str = "adk-agents.v1";
+    /// "Turn on the Vertex AI API for me" (`Request::EnableProviderApi`, `Response::ApiEnabled`): the owner's one-step
+    /// fix of the API-disabled 403 with their own Google sign-in.
+    pub const GOOGLE_ENABLE_API_V1: &str = "google-enable-api.v1";
 
     /// Everything mlcd provides.
     pub const DAEMON: &[&str] = &[
         BUILD_INFO, MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, QUIESCE, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1, SKILLS_V1, PLAN_V1, MEDIA_V1,
         CAPABILITIES_V1, USAGE_V1, CHILDREN_ASK_V1, MEDIA_CUTOUT, WATCH_V1, POLICY_EDIT_V1, APPROVALS_TIMEOUT_V1, GOOGLE_SIGNIN_V1,
-        ADK_AGENTS_V1,
+        ADK_AGENTS_V1, GOOGLE_ENABLE_API_V1,
     ];
     /// Everything sub-zero provides (in its `Hello`).
     pub const SUBZERO: &[&str] = &[SCHEDULE_ONCE_V1];
@@ -136,6 +139,7 @@ pub mod caps {
             SCHEDULE_ONCE_V1 => "one-time schedules",
             GOOGLE_SIGNIN_V1 => "Google sign-in for Gemini",
             ADK_AGENTS_V1 => "agents run by Google's ADK",
+            GOOGLE_ENABLE_API_V1 => "turning the Vertex AI API on",
             _ => return None,
         })
     }

@@ -345,6 +345,19 @@ impl MockInner {
                 p.keys.active = Some(slot_id);
                 Response::Ok
             }
+            // "Turn on the Vertex AI API" (gemini.md §13): on at once when signed in.
+            Request::EnableProviderApi { provider } => {
+                let i = find(&stored, &provider)?;
+                let p = &stored.providers[i];
+                if !google_signin(p) {
+                    return Err(rpc_err(ErrorCode::BadRequest, format!("{provider} has no Google API to turn on")));
+                }
+                let (outcome, message) = match &p.keys.signed_in {
+                    Some(_) => (keys::ApiEnableOutcome::Done, "The Vertex AI API is on in project demo-project. Gemini requests work now.".to_string()),
+                    None => (keys::ApiEnableOutcome::NotSignedIn, "You are not signed in with Google. Run `agents-cli login -i`, then try again.".to_string()),
+                };
+                return Ok(Response::ApiEnabled(keys::ApiEnable { outcome, message, service: "aiplatform.googleapis.com".into(), project: "demo-project".into(), link: None }));
+            }
             Request::TestKey { provider, slot: slot_id } => {
                 let i = find(&stored, &provider)?;
                 let rejected = stored.rejected.clone();

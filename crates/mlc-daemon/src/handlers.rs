@@ -103,6 +103,7 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         | Request::SetProviderConfig { .. }
         | Request::ImportDetectedKeys { .. }
         | Request::UseDetectedKey { .. }) => return crate::providers::handle(core, req).await,
+        Request::EnableProviderApi { provider } => return crate::google::enable_api(core, provider).await,
         Request::RefreshCatalog => return crate::catalog::refresh(core).await,
         // ── letting agents go, summary on request ──
         req @ (Request::FireAgent { .. } | Request::RehireAgent { .. }) => return crate::fire::handle(core, req).await,

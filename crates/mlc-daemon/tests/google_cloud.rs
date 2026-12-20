@@ -37,7 +37,7 @@ fn home() -> &'static Path {
         // SAFETY: set once before any daemon starts; the tests take turns (`serial`).
         unsafe {
             std::env::set_var("MLC_HOME", dir.join("mlc"));
-            for v in ["MLC_SHELL_HOME", "MLC_GOOGLE_ADC", "MLC_GOOGLE_TOKEN_URL", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"] {
+            for v in ["MLC_SHELL_HOME", "MLC_GOOGLE_ADC", "MLC_GOOGLE_TOKEN_URL", "MLC_GOOGLE_SERVICE_USAGE_URL", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION"] {
                 std::env::remove_var(v);
             }
         }
@@ -197,6 +197,16 @@ fn answer(req: &Seen) -> (&'static str, &'static str, String) {
     if req.path.starts_with("/v1beta1/publishers/google/models") {
         let models: Vec<Value> = ["gemini-3.5-flash", IMAGE_MODEL, "gemini-embedding-9"].iter().map(|m| json!({"name": format!("publishers/google/models/{m}")})).collect();
         return ("200 OK", "application/json", json!({"publisherModels": models}).to_string());
+    }
+    // Service Usage (`MLC_GOOGLE_SERVICE_USAGE_URL` = `{base}/su/v1`): the API is off, turning it on takes one poll.
+    if req.path == format!("/su/v1/projects/{PROJECT}/services/aiplatform.googleapis.com") {
+        return ("200 OK", "application/json", json!({"state": "DISABLED"}).to_string());
+    }
+    if req.path == format!("/su/v1/projects/{PROJECT}/services/aiplatform.googleapis.com:enable") && req.method == "POST" {
+        return ("200 OK", "application/json", json!({"name": "operations/acf.enable-1", "done": false}).to_string());
+    }
+    if req.path == "/su/v1/operations/acf.enable-1" {
+        return ("200 OK", "application/json", json!({"name": "operations/acf.enable-1", "done": true, "response": {}}).to_string());
     }
     if req.path.contains(":countTokens") {
         return ("200 OK", "application/json", json!({"totalTokens": 2}).to_string());
@@ -455,4 +465,46 @@ async fn an_image_child_on_the_google_sign_in_posts_its_picture() {
     set_env("MLC_GOOGLE_ADC", None);
     set_env("MLC_GOOGLE_TOKEN_URL", None);
     env.daemon.shutdown().await;
+}
+
+/// "Turn on the Vertex AI API for me" (gemini.md §13): only for the Google rows, with the owner's sign-in, against a
+/// fake Service Usage; the answer is a sentence with no secret, and the row is announced again once it is on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_owner_turns_the_vertex_api_on() {
+    home();
+    let _turn = serial().lock().await;
+    let g = Google::start().await;
+    set_env("MLC_GOOGLE_TOKEN_URL", Some(&g.token_url()));
+    set_env("MLC_GOOGLE_SERVICE_USAGE_URL", Some(&format!("{}/su/v1", g.base)));
+    set_env("MLC_GOOGLE_ADC", None);
+    let env = daemon().await;
+
+    // Signed out: a sentence, nothing called.
+    let Response::ApiEnabled(a) = env.c.call(Request::EnableProviderApi { provider: cloud() }).await.unwrap() else { panic!() };
+    assert_eq!(a.outcome, keys::ApiEnableOutcome::NotSignedIn, "{a:?}");
+    assert!(g.calls("/su/").is_empty());
+    // Not a Google row: refused.
+    let e = env.c.call(Request::EnableProviderApi { provider: ProviderId::OpenRouter }).await.unwrap_err().to_string();
+    assert!(e.contains("no Google API to turn on"), "{e}");
+
+    env.sign_in(&adc(Some(PROJECT)));
+    let announced_before = env.events.lock().unwrap().iter().filter(|e| e.contains("provider_changed") && e.contains("google-cloud")).count();
+    let Response::ApiEnabled(a) = env.c.call(Request::EnableProviderApi { provider: cloud() }).await.unwrap() else { panic!() };
+    assert_eq!(a.outcome, keys::ApiEnableOutcome::Done, "{a:?}");
+    assert_eq!((a.service.as_str(), a.project.as_str()), ("aiplatform.googleapis.com", PROJECT));
+    let enable = g.calls(":enable");
+    assert_eq!(enable.len(), 1);
+    assert_eq!(enable[0].header("authorization"), Some(format!("Bearer {ACCESS}").as_str()));
+    assert_eq!(enable[0].header("x-goog-user-project"), Some(PROJECT));
+    assert_eq!(g.calls("/su/v1/operations/acf.enable-1").len(), 1);
+    // The row is announced again.
+    let started = std::time::Instant::now();
+    while env.events.lock().unwrap().iter().filter(|e| e.contains("provider_changed") && e.contains("google-cloud")).count() <= announced_before {
+        assert!(started.elapsed() < Duration::from_secs(10), "the row was not announced");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    env.assert_no_secret(&[serde_json::to_string(&a).unwrap()]);
+    set_env("MLC_GOOGLE_SERVICE_USAGE_URL", None);
+    set_env("MLC_GOOGLE_ADC", None);
+    drop(env.daemon);
 }

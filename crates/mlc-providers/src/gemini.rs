@@ -1383,6 +1383,7 @@ impl EventMapper for GeminiMapper {
 
 // ───────────────────────────────── tests ─────────────────────────────────
 
+pub mod service_usage;
 pub mod vertex;
 pub use vertex::{VERTEX_MODELS, test_sign_in};
 

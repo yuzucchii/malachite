@@ -328,6 +328,7 @@ impl MockInner {
             | Request::SetProviderConfig { .. }
             | Request::ImportDetectedKeys { .. }
             | Request::UseDetectedKey { .. }
+            | Request::EnableProviderApi { .. }
             | Request::RefreshCatalog
             | Request::FireAgent { .. }
             | Request::RehireAgent { .. }

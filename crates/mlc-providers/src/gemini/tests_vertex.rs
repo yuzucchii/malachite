@@ -164,6 +164,7 @@ fn signed_in(fake: &Fake) -> Signed {
         ("HOME", dir.path().display().to_string()),
         ("MLC_GOOGLE_ADC", adc.display().to_string()),
         ("MLC_GOOGLE_TOKEN_URL", format!("{}/token", fake.url)),
+        ("MLC_GOOGLE_SERVICE_USAGE_URL", format!("{}/su/v1", fake.url)),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
@@ -490,10 +491,10 @@ async fn google_403s_become_sentences_that_say_what_to_do() {
         LlmError::Http { status: 403, body } => body,
         other => panic!("{other:?}"),
     };
-    assert_eq!(
-        body(err(&chat, req("m-disabled")).await),
-        "The Vertex AI API is off in project my-proj. Turn it on: https://console.cloud.google.com/apis/library/aiplatform.googleapis.com?project=my-proj"
-    );
+    let off = body(err(&chat, req("m-disabled")).await);
+    assert_eq!(off, "The Vertex AI API is off in project my-proj. Turn it on: https://console.cloud.google.com/apis/library/aiplatform.googleapis.com?project=my-proj");
+    // The provider page reads the service and project from it to offer "Turn it on".
+    assert_eq!(mlc_protocol::keys::disabled_api_in(&off), Some(("aiplatform.googleapis.com".into(), "my-proj".into())));
     assert_eq!(body(err(&chat, req("m-quota")).await), "Your account may not bill project my-proj. Ask for the Service Usage Consumer role, or pick another project.");
     assert_eq!(body(err(&chat, req("m-iam")).await), "Your account lacks the Vertex AI User role (roles/aiplatform.user) in project my-proj.");
     assert_eq!(body(err(&chat, req("m-billing")).await), "Billing is off for project my-proj.");
@@ -591,4 +592,139 @@ async fn test_sign_in_counts_tokens_and_says_who() {
     let s = signed_in(&f);
     let e = test_sign_in(&s.auth, cloud_row(&format!("{}/v1", f.url))).await.unwrap_err();
     assert!(matches!(&e, LlmError::Http { body, .. } if body == "Billing is off for project my-proj."));
+}
+
+// ───────────────────────────── turning the Vertex AI API on ─────────────────────────────
+
+mod enable_api {
+    use super::*;
+    use crate::gemini::service_usage::{EnableOptions, enable_vertex_api};
+    use mlc_protocol::keys::ApiEnableOutcome as O;
+
+    const SERVICE: &str = "/su/v1/projects/my-proj/services/aiplatform.googleapis.com";
+
+    fn quick() -> EnableOptions { EnableOptions { poll_every: Duration::from_millis(20), give_up_after: Duration::from_millis(400) } }
+
+    fn json_answer(status: u16, v: Value) -> Answer { Answer { status, headers: vec![], ctype: "application/json", body: v.to_string() } }
+
+    #[tokio::test]
+    async fn already_on_asks_nothing_more() {
+        let f = fake(|r, _| if r.path == SERVICE { json_answer(200, json!({"state":"ENABLED"})) } else { google_error(500, "INTERNAL", "unexpected", json!([])) }).await;
+        let s = signed_in(&f);
+        let a = enable_vertex_api(&s.auth, quick()).await;
+        assert_eq!(a.outcome, O::AlreadyOn, "{a:?}");
+        assert_eq!((a.service.as_str(), a.project.as_str()), ("aiplatform.googleapis.com", "my-proj"));
+        assert_eq!(f.paths(), [SERVICE]);
+    }
+
+    #[tokio::test]
+    async fn enable_then_follow_the_operation_until_done() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let p2 = polls.clone();
+        let f = fake(move |r, _| match r.path.as_str() {
+            SERVICE => json_answer(200, json!({"state":"DISABLED"})),
+            p if p == format!("{SERVICE}:enable") => json_answer(200, json!({"name":"operations/acf.p2-123","done":false})),
+            "/su/v1/operations/acf.p2-123" => {
+                let n = p2.fetch_add(1, Ordering::SeqCst) + 1;
+                json_answer(200, json!({"name":"operations/acf.p2-123","done": n >= 2, "response": {"service": {"state":"ENABLED"}}}))
+            }
+            _ => google_error(500, "INTERNAL", "unexpected", json!([])),
+        })
+        .await;
+        let s = signed_in(&f);
+        let a = enable_vertex_api(&s.auth, quick()).await;
+        assert_eq!(a.outcome, O::Done, "{a:?}");
+        assert!(a.is_on() && a.message.contains("is on in project my-proj"), "{}", a.message);
+        assert_clean(&a.message);
+        let seen = f.seen();
+        assert_eq!(seen.iter().map(|s| s.path.as_str()).collect::<Vec<_>>(), [
+            SERVICE,
+            &format!("{SERVICE}:enable"),
+            "/su/v1/operations/acf.p2-123",
+            "/su/v1/operations/acf.p2-123"
+        ]);
+        let post = &seen[1];
+        assert_eq!(post.headers.get("x-goog-user-project").map(String::as_str), Some(QUOTA));
+        assert!(post.headers.get("authorization").is_some_and(|h| h.starts_with(&format!("Bearer {ACCESS}"))));
+    }
+
+    #[tokio::test]
+    async fn permission_denied_names_the_role() {
+        let f = fake(|_, _| google_error(403, "PERMISSION_DENIED", "Permission denied to enable service [aiplatform.googleapis.com]", json!([{"reason":"AUTH_PERMISSION_DENIED"}]))).await;
+        let s = signed_in(&f);
+        let a = enable_vertex_api(&s.auth, quick()).await;
+        assert_eq!(a.outcome, O::PermissionDenied, "{a:?}");
+        assert!(a.message.contains("roles/serviceusage.serviceUsageAdmin") && a.message.contains("my-proj"), "{}", a.message);
+        assert!(a.link.as_deref().is_some_and(|l| l.contains("apis/library/aiplatform.googleapis.com?project=my-proj")));
+    }
+
+    #[tokio::test]
+    async fn billing_needed_links_the_billing_page() {
+        let f = fake(|r, _| match r.path.as_str() {
+            SERVICE => json_answer(200, json!({"state":"DISABLED"})),
+            _ => google_error(400, "FAILED_PRECONDITION", "Billing must be enabled for activation of service 'aiplatform.googleapis.com'.", json!([])),
+        })
+        .await;
+        let s = signed_in(&f);
+        let a = enable_vertex_api(&s.auth, quick()).await;
+        assert_eq!(a.outcome, O::BillingNeeded, "{a:?}");
+        assert_eq!(a.link.as_deref(), Some("https://console.cloud.google.com/billing/linkedaccount?project=my-proj"));
+
+        // The same said by a finished operation.
+        let f = fake(|r, _| match r.path.as_str() {
+            SERVICE => json_answer(200, json!({"state":"DISABLED"})),
+            _ => json_answer(200, json!({"name":"operations/x","done":true,"error":{"code":9,"message":"Billing account for project is not found."}})),
+        })
+        .await;
+        let s = signed_in(&f);
+        assert_eq!(enable_vertex_api(&s.auth, quick()).await.outcome, O::BillingNeeded);
+    }
+
+    #[tokio::test]
+    async fn a_slow_operation_is_left_with_a_sentence() {
+        let f = fake(|r, _| match r.path.as_str() {
+            SERVICE => json_answer(200, json!({"state":"DISABLED"})),
+            _ => json_answer(200, json!({"name":"operations/slow","done":false})),
+        })
+        .await;
+        let s = signed_in(&f);
+        let started = Instant::now();
+        let a = enable_vertex_api(&s.auth, quick()).await;
+        assert_eq!(a.outcome, O::StillWorking, "{a:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(a.message.contains("Try again in a minute"), "{}", a.message);
+    }
+
+    #[tokio::test]
+    async fn signed_out_asks_google_nothing() {
+        let f = fake(|_, _| google_error(500, "INTERNAL", "unexpected", json!([]))).await;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().display().to_string();
+        let auth = AuthManager::new(vec![], Arc::new(MemoryTokenStore::new()));
+        auth.google_adc().set_env(Some(Arc::new(move |k: &str| (k == "MLC_HOME").then(|| home.clone()))));
+        let a = enable_vertex_api(&auth, quick()).await;
+        assert_eq!(a.outcome, O::NotSignedIn, "{a:?}");
+        assert!(a.message.contains("agents-cli login -i"));
+        assert!(f.paths().is_empty() && f.tokens.load(Ordering::SeqCst) == 0);
+    }
+
+    #[test]
+    fn the_service_usage_url_is_overridden_only_under_mlc_home() {
+        let auth = AuthManager::new(vec![], Arc::new(MemoryTokenStore::new()));
+        let g = auth.google_adc();
+        g.set_env(Some(Arc::new(|k: &str| (k == "MLC_GOOGLE_SERVICE_USAGE_URL").then(|| "http://127.0.0.1:9/su".to_string()))));
+        assert_eq!(g.service_usage_url(), "https://serviceusage.googleapis.com/v1");
+        g.set_env(Some(Arc::new(|k: &str| match k {
+            "MLC_HOME" => Some("/tmp/x".into()),
+            "MLC_GOOGLE_SERVICE_USAGE_URL" => Some("http://example.com/su".into()),
+            _ => None,
+        })));
+        assert_eq!(g.service_usage_url(), "https://serviceusage.googleapis.com/v1", "plain http elsewhere is refused");
+        g.set_env(Some(Arc::new(|k: &str| match k {
+            "MLC_HOME" => Some("/tmp/x".into()),
+            "MLC_GOOGLE_SERVICE_USAGE_URL" => Some("http://127.0.0.1:9/su/".into()),
+            _ => None,
+        })));
+        assert_eq!(g.service_usage_url(), "http://127.0.0.1:9/su");
+    }
 }

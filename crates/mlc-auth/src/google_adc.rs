@@ -32,6 +32,10 @@ pub const WELL_KNOWN_FILE: &str = ".config/gcloud/application_default_credential
 pub const ENV_ADC_OVERRIDE: &str = "MLC_GOOGLE_ADC";
 /// Token endpoint override (only under `MLC_HOME`).
 pub const ENV_TOKEN_URL: &str = "MLC_GOOGLE_TOKEN_URL";
+/// Google's Service Usage API (turning the Vertex AI API on for the owner).
+pub const DEFAULT_SERVICE_USAGE_URL: &str = "https://serviceusage.googleapis.com/v1";
+/// Test override of the Service Usage root, honoured only under `MLC_HOME` (like [`ENV_TOKEN_URL`]).
+pub const ENV_SERVICE_USAGE_URL: &str = "MLC_GOOGLE_SERVICE_USAGE_URL";
 pub const ENV_CREDENTIALS: &str = "GOOGLE_APPLICATION_CREDENTIALS";
 pub const ENV_PROJECT: &str = "GOOGLE_CLOUD_PROJECT";
 pub const ENV_LOCATION: &str = "GOOGLE_CLOUD_LOCATION";
@@ -533,9 +537,15 @@ impl GoogleAdc {
 
     /// The token endpoint: Google's, or `MLC_GOOGLE_TOKEN_URL` under `MLC_HOME` when it is https or http to this
     /// machine (G6).
-    pub fn token_url(&self) -> String {
+    pub fn token_url(&self) -> String { self.url_override(ENV_TOKEN_URL, DEFAULT_TOKEN_URL) }
+
+    /// The Service Usage root: Google's, or `MLC_GOOGLE_SERVICE_USAGE_URL` under `MLC_HOME` when it is https or http
+    /// to this machine (tests).
+    pub fn service_usage_url(&self) -> String { self.url_override(ENV_SERVICE_USAGE_URL, DEFAULT_SERVICE_USAGE_URL).trim_end_matches('/').to_string() }
+
+    fn url_override(&self, var: &str, default: &str) -> String {
         if self.env_var("MLC_HOME").is_some()
-            && let Some(u) = self.env_var(ENV_TOKEN_URL)
+            && let Some(u) = self.env_var(var)
         {
             if let Ok(url) = url::Url::parse(&u) {
                 let local = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
@@ -543,9 +553,9 @@ impl GoogleAdc {
                     return u;
                 }
             }
-            tracing::warn!("{ENV_TOKEN_URL} ignored: only https or http to this machine");
+            tracing::warn!("{var} ignored: only https or http to this machine");
         }
-        DEFAULT_TOKEN_URL.to_string()
+        default.to_string()
     }
 
     /// The project for the URL and the quota project, by the order of §3.

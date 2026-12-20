@@ -7,7 +7,8 @@
 //!   manager, and their shape checked when they are set;
 //! * whether the backend should exist (signed in, no network), and the re-check: on every registry rebuild (a
 //!   `ProviderChanged`), on `ListProviders`, and every 5 minutes, since the ADC file can appear after a login;
-//! * the words shown for the row (status line, refusal of keys).
+//! * the words shown for the row (status line, refusal of keys);
+//! * "Turn on the Vertex AI API for me" (`EnableProviderApi`, gemini.md §13), run only when the owner asks.
 
 use crate::core::Core;
 use mlc_auth::AuthManager;
@@ -131,6 +132,23 @@ fn plain(e: &mlc_llm::LlmError) -> String {
         E::Unauthorized(m) | E::Other(m) | E::RateLimited { message: m, .. } => m.clone(),
         other => other.to_string(),
     }
+}
+
+/// `EnableProviderApi`: the owner asked to turn the Vertex AI API on with their own sign-in (gemini.md §13). Not a
+/// tool: no agent can reach it (the CLI refuses inside an agent and `mlc-policy` denies the command). When the API is
+/// on, the row is rebuilt and announced so its model list and status follow.
+pub(crate) async fn enable_api(core: &Arc<Core>, which: ProviderId) -> crate::core::RpcResult<mlc_protocol::Response> {
+    if !is_google_cloud(&which) && !crate::adk::is_adk(&which) {
+        return Err(mlc_protocol::RpcError::bad_request(format!(
+            "{which} has no Google API to turn on: only {SLUG} (the Google sign-in) and the ADK agents that use it do."
+        )));
+    }
+    let answer = mlc_providers::gemini::service_usage::enable_vertex_api(&core.auth, Default::default()).await;
+    tracing::info!(outcome = ?answer.outcome, project = %answer.project, "the owner asked to turn the Vertex AI API on");
+    if answer.is_on() {
+        crate::providers::changed(core, &provider()).await;
+    }
+    Ok(mlc_protocol::Response::ApiEnabled(answer))
 }
 
 /// Does the registry disagree with the sign-in (a backend while signed out, or none while signed in)?
