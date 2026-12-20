@@ -210,6 +210,13 @@ impl Core {
                 }
             }
             Event::MessageFinished { id, status, .. } => {
+                if let MessageStatus::Failed { error } = status
+                    && error.contains(crate::capabilities::CLOSED_WEIGHT_MARK)
+                    && self.store.get_setting(crate::capabilities::CLOSED_WEIGHT_REFUSED).ok().flatten().is_none_or(|v| v.is_null())
+                {
+                    tracing::info!("OpenRouter refuses this account closed-weight models: automatic helpers skip them now");
+                    let _ = self.store.set_setting(crate::capabilities::CLOSED_WEIGHT_REFUSED, &serde_json::json!(mlc_protocol::now_ms()));
+                }
                 let mut live = self.live.lock();
                 match live.remove(id) {
                     Some(mut l) => {

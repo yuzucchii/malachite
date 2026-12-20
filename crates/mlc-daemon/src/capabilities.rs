@@ -122,16 +122,34 @@ pub(crate) async fn helper(core: &Arc<Core>, kind: HelperKind) -> Option<HelperM
 struct Known {
     usable: Vec<ProviderId>,
     lists: Vec<Arc<Vec<ModelInfo>>>,
+    /// OpenRouter said this account may not use closed-weight models ([`CLOSED_WEIGHT_REFUSED`]).
+    closed_refused: bool,
+}
+
+/// Set (to the time it was seen) when OpenRouter refused the account every closed-weight model: automatic helper
+/// choices then skip OpenRouter's Anthropic, Google and OpenAI models instead of picking one that always fails.
+/// Removing the setting (`mlc setting openrouter.closed_weight_refused null`) tries them again.
+pub(crate) const CLOSED_WEIGHT_REFUSED: &str = "openrouter.closed_weight_refused";
+
+/// What OpenRouter's refusal reads like in a failed turn (mlc-providers' plain sentence).
+pub(crate) const CLOSED_WEIGHT_MARK: &str = "restricted this account from closed-weight models";
+
+/// An OpenRouter model of a closed-weight lab.
+fn closed_weight_on_openrouter(m: &ModelInfo) -> bool {
+    m.provider == ProviderId::OpenRouter && ["anthropic/", "google/", "openai/"].iter().any(|p| m.id.starts_with(p))
 }
 
 impl Known {
     async fn gather(core: &Arc<Core>) -> Known {
         let usable = usable_providers(core);
         let lists = futures::future::join_all(usable.iter().map(|p| crate::tuning::models_within(core, p, WAIT))).await;
-        Known { usable, lists: lists.into_iter().flatten().collect() }
+        let closed_refused = setting(core, CLOSED_WEIGHT_REFUSED).is_some_and(|v| !v.is_null());
+        Known { usable, lists: lists.into_iter().flatten().collect(), closed_refused }
     }
 
-    fn models(&self) -> impl Iterator<Item = &ModelInfo> { self.lists.iter().flat_map(|l| l.iter()) }
+    fn models(&self) -> impl Iterator<Item = &ModelInfo> {
+        self.lists.iter().flat_map(|l| l.iter()).filter(|m| !(self.closed_refused && closed_weight_on_openrouter(m)))
+    }
 
     /// The image maker of the setting `helpers.image_maker` (autonomy.md §8.4): the chosen model when its provider can
     /// be used now and its list does not say it makes no images, nothing when it is off, else the automatic choice.
@@ -749,6 +767,17 @@ mod tests {
         // The mock makes nothing for real.
         let mock = [m(crate::backends::mock_provider(), "mock-image", TEXT, &["image"], Some(0.0))];
         assert_eq!(image_maker(mock.iter()), None);
+    }
+
+    #[test]
+    fn an_account_refused_closed_weight_models_gets_no_openrouter_google_image_maker() {
+        let all = without(&market(), |x| x.provider == hosted("google-vertex"));
+        let k = |closed_refused| Known { usable: vec![], lists: vec![Arc::new(all.clone())], closed_refused };
+        assert_eq!(image_maker(k(false).models()).unwrap().model, "google/gemini-3.5-flash-image");
+        let refused = k(true);
+        assert!(image_maker(refused.models()).is_none_or(|h| !h.model.starts_with("google/")));
+        assert!(refused.models().all(|m| !closed_weight_on_openrouter(m)));
+        assert!(refused.models().count() > 0, "open-weight models stay");
     }
 
     #[test]
