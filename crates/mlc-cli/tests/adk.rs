@@ -161,3 +161,11 @@ fn status_without_a_venv() {
     assert!(text.contains("sign-in  unknown: mlcd is not running"), "{text}");
     assert!(text.trim_end().ends_with("Install the ADK runtime: `mlc adk install`"), "{text}");
 }
+
+/// `mlc adk` keeps its own copy of the pin (mlc-cli does not depend on mlc-adk); the two must never drift.
+#[test]
+fn the_cli_pin_and_runner_name_match_mlc_adk() {
+    assert_eq!(mlc_cli::adk::ADK_PIN, mlc_adk::ADK_VERSION);
+    assert_eq!(mlc_cli::adk::RUNNER_FILE, mlc_adk::RUNNER_FILE);
+    assert_eq!(mlc_cli::adk::ADK_PYTHON, mlc_adk::install::PYTHON_REQUEST);
+}

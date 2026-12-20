@@ -170,6 +170,8 @@ fn usable(core: &Core, p: &ProviderId) -> bool {
         ProviderId::ClaudeCode => core.cfg.claude_binary.clone().or_else(mlc_claude_code::backend::locate_claude).is_some_and(|b| b.is_file()),
         // A custom endpoint is set up by the person (some need no key); the mock is always there.
         ProviderId::Custom(_) => true,
+        // The ADK row: the Google sign-in and the installed runtime (gemini.md §9).
+        p if crate::adk::is_adk(p) => matches!(crate::adk::auth_state(&core.cfg, &core.auth), AuthState::SignedIn { .. }),
         _ => matches!(core.auth.status_of(p).state, AuthState::SignedIn { .. }) || core.auth.key_slots(p).has_key(),
     }
 }

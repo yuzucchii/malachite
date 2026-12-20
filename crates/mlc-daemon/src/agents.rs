@@ -496,6 +496,17 @@ impl Core {
             }
         };
         self.release_task_dirs(&AgentCtx::from_info(info)).await;
+        // An ADK agent's session store (gemini.md §9) goes with the agent; nothing there is the person's work.
+        let adk_state = crate::adk::paths(&self.cfg).agent_state(&info.id.to_string());
+        let _ = blocking(move || {
+            if let Err(e) = std::fs::remove_dir_all(&adk_state)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                tracing::warn!("remove {}: {e}", adk_state.display());
+            }
+            Ok(())
+        })
+        .await;
         if let Some(error) = unsaved {
             let path = self.keep_workdir(info).await;
             tracing::warn!(

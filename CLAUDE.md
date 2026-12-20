@@ -20,6 +20,7 @@ cargo run -p mlc-cli --bin mlc -- status
 cargo run -p mlc-cli --bin mlc -- version          # also: <binary> --build-info; mlc update status|check|apply|…
 cargo build --release -p mlc-release --features sign  # the maintainer's `mlc-release` tool (keygen/manifest/sign/verify)
 cargo run -p mlc-cli --bin mlc -- keys ls          # API keys per provider (`keys set <provider> -` reads stdin); `providers ls`, `models --detail`
+cargo run -p mlc-cli --bin mlc -- adk status       # ADK runtime for hosted:google-adk agents; `adk install` (uv, pinned google-adk) is the user's to run
 cargo run -p mlc-ui-app --bin malachite            # launcher: asks sub-zero to run malachite-ui
 cargo run -p mlc-ui-app --bin malachite-ui         # the GUI itself, unsupervised
 cargo run -p mlc-ui-app --bin malachite -- --mock  # desktop app on in-memory mock data
@@ -32,6 +33,8 @@ cargo run -p mlc-vcs --bin mlc-vcs-dev -- fsck <repo-dir>  # dev-only storage di
 * Sub-zero has an in-process test mode (`MLC_SUBZERO=inproc`), honoured only when `MLC_HOME` is set. Every
   spawned process must have an end: tag it (`mlc_protocol::subzero::tag_env_here`), give it its own process
   group, and report it (`report_spawn`).
+* Google sign-in (`hosted:google-cloud`, ADK agents): tests use a fake ADC file (`MLC_GOOGLE_ADC`) and fake token
+  and Vertex servers (`MLC_GOOGLE_TOKEN_URL`, under `MLC_HOME` only); never open the real `~/.config/gcloud`.
 * The `custom:mock` provider (`ProviderId::Custom("mock")`) is always available. Use it to
   exercise agents end-to-end without accounts or network.
 
@@ -46,7 +49,7 @@ cargo run -p mlc-vcs --bin mlc-vcs-dev -- fsck <repo-dir>  # dev-only storage di
   contracts. Change them only additively; every other crate builds against them.
 * Core library crates don't depend on each other (exceptions: `providers → auth`,
   `claude-code → client`, `memory → index`). Only `mlc-daemon` wires them (`mlc-search`, the web search and guarded
-  fetch, depends only on `mlc-protocol`). `mlc-agent` reaches the outside world only through its `AgentEnv` trait. `mlc-release` (signed releases, `docs/specs/updates.md`) depends only on
+  fetch, depends only on `mlc-protocol`). `mlc-adk` (ADK agents) depends only on `mlc-protocol` and `mlc-llm`. `mlc-agent` reaches the outside world only through its `AgentEnv` trait. `mlc-release` (signed releases, `docs/specs/updates.md`) depends only on
   `mlc-protocol`; `mlc-daemon`, `mlc-cli` (feature `fetch`) and `mlc-subzero` (no `fetch`: no network code in the
   supervisor) depend on it.
 * Build identity: the commit comes only from `MLC_GIT_COMMIT` at compile time (no build script), else `dev`. Bump

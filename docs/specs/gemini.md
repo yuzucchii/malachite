@@ -1,6 +1,6 @@
 # Gemini without API keys: Google sign-in and ADK agents
 
-Status: design, 2026-12-20. Not built yet. Part 1 is built first; Part 2 follows.
+Status: built 2026-12-20 (DECISIONS 318–346); the live checks of waves 3 and 6 are still to run.
 Decisions are numbered G1–G24 here; they get DECISIONS numbers when they ship.
 
 ## 0. Why

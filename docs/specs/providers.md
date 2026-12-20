@@ -119,7 +119,11 @@ refuses an API key for its model list (401), so `google-vertex` has no `models_p
 `mlc_providers::gemini::VERTEX_EXPRESS_MODELS` (the ids that answered an Express key: `gemini-3.8-flash`,
 `gemini-3.5-flash`, `gemini-3.1-flash-image`, `gemini-2.5-flash-image`), and any other id can still be typed or
 spawned (Google's 404 then says "not available to this key", with the list). Full Vertex AI (a project, a region,
-OAuth) is not supported. The backend (`GeminiChat`):
+OAuth) is the third row, `google-cloud` ("Google Cloud (signed in)", `credentials: google_adc`): the person's
+Application Default Credentials from `agents-cli login -i` or `gcloud auth application-default login`, no key
+(docs/specs/gemini.md Part 1, DECISIONS 318–328). Agents can also be run by Google's ADK on that sign-in
+(`google-adk`, gemini.md Part 2). All three rows share the backend and its 429 retries (up to 3 before the first
+byte, within 45 s). The backend (`GeminiChat`):
 
 * request: `systemInstruction`; `contents` with roles `user` and `model`; tools as one `functionDeclarations` list with
   `parametersJsonSchema` (the JSON Schema as is); a tool result is a `functionResponse` `{name, response: {output} or

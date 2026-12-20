@@ -181,6 +181,8 @@ fn parse_model(spec: &str, parent: &AgentSpec) -> Result<(ProviderId, String)> {
 fn has_usable_key(core: &Core, provider: &ProviderId) -> bool {
     match provider {
         ProviderId::ClaudeCode | ProviderId::Custom(_) => true,
+        // ADK agents run on the Google sign-in and the local runtime, never a key (gemini.md §9).
+        p if crate::adk::is_adk(p) => matches!(crate::adk::auth_state(&core.cfg, &core.auth), AuthState::SignedIn { .. }),
         _ => {
             if matches!(core.auth.status_of(provider).state, AuthState::SignedIn { .. }) {
                 return true;
@@ -389,6 +391,9 @@ pub(crate) async fn spawn_child(core: &Arc<Core>, ctx: &AgentCtx, req: SpawnChil
         bail!("provider `{provider}` is not available (it has no key, or there is no such provider); available: {}", known.join(", "));
     }
     if !has_usable_key(core, &provider) {
+        if crate::adk::is_adk(&provider) {
+            bail!("provider `{provider}` cannot run yet: {}", crate::adk::note(core));
+        }
         bail!("provider `{provider}` has no usable API key: add one under Settings > API keys, or pick another provider");
     }
     let same_provider = provider == parent.spec.provider;

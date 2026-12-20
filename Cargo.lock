@@ -4410,6 +4410,7 @@ dependencies = [
  "anyhow",
  "clap",
  "libc",
+ "mlc-adk",
  "mlc-claude-code",
  "mlc-client",
  "mlc-protocol",

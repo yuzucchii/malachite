@@ -43,9 +43,10 @@ things (`mlc-release` without `fetch`: no network code in the supervisor):
 Hard rules:
 * **`mlc-protocol` is the contract.** Only the orchestrator edits it, and only additively.
 * `mlc-llm` holds the backend traits. `mlc-client` holds the socket client. Both are fixed contracts.
-* Core library crates (store, auth, providers, claude-code, policy, vcs, index, memory, search, agent) **do not
+* Core library crates (store, auth, providers, claude-code, adk, policy, vcs, index, memory, search, agent) **do not
   depend on each other**, except `providers → auth`, `claude-code → client` and `memory → index`
-  (DECISIONS 48). `mlc-search` depends only on `mlc-protocol`. `mlc-when` (times in English: hron, interim, jiff) is a leaf crate
+  (DECISIONS 48). `mlc-search` depends only on `mlc-protocol`. `mlc-adk` depends only on `mlc-protocol` and `mlc-llm`
+  (DECISIONS 337); `mlc-cli` has it as a dev-dependency only (a test pins `mlc adk`'s copy of the ADK version to it). `mlc-when` (times in English: hron, interim, jiff) is a leaf crate
   that only `mlc-protocol` depends on; it is re-exported as `mlc_protocol::when`. Only
   `mlc-daemon` wires them together (it is the one crate that depends on `mlc-search`). `mlc-release` (signed releases) is not one of them and depends only on
   `mlc-protocol`; the exceptions are that `mlc-daemon`, `mlc-cli` and `mlc-subzero` depend on it, the first two with
@@ -149,6 +150,19 @@ Provider data: `auth/` holds tokens and API keys (`<provider>.json` is key slot 
   drops whole; nothing is executed. `AuthManager::shell_home()` says whose files are read: `$HOME`, `MLC_SHELL_HOME`,
   nothing for an in-memory store or when `MLC_HOME` is set (the daemon also turns it off for a data directory that is
   not the real one).
+* **Google sign-in** (`google_adc.rs`, docs/specs/gemini.md §3, DECISIONS 318–323): `hosted:google-cloud` uses the
+  person's Application Default Credentials, never a key. `AdcSource::resolve` is the one place that finds the file:
+  `MLC_GOOGLE_ADC`; then, unless in a sandbox (`MLC_HOME` set to something other than the real data dir and no
+  `MLC_SHELL_HOME`), `GOOGLE_APPLICATION_CREDENTIALS` (environment, then shell files) and
+  `<shell home>/.config/gcloud/application_default_credentials.json`. Only `authorized_user` files (regular, ≤ 64 KiB,
+  UTF-8 JSON, `universe_domain` googleapis.com, a symlink only inside home). `AuthManager::google_adc() -> GoogleAdc`:
+  `credential()` (refresh against `oauth2.googleapis.com/token`, 15 s, no redirects; in memory only, 120 s margin,
+  single-flight; a changed file (mtime, size, inode) is re-read; `invalid_grant` on an unchanged file is "Signed out:
+  your Google sign-in expired." without further calls), `force_refresh`, `status()` (no network; "you@x · project p"),
+  `source_path()` (for the ADK child), `setting(name)` (the daemon's `providers.google-cloud.*` lookup). Project: setting,
+  `GOOGLE_CLOUD_PROJECT`, the file's `quota_project_id`; the quota project (`x-goog-user-project`) is
+  `quota_project_id`, else the project. `MLC_GOOGLE_TOKEN_URL` only under `MLC_HOME` (https or loopback http).
+  `key_slots` gives no slots, `signin_available`, `signed_in`; `SetKey` is refused. Malachite never writes the file.
 * The OpenAI (ChatGPT subscription, "Sign in with ChatGPT") config mirrors the open-source
   `openai/codex` CLI login. Issuer `https://auth.openai.com`, public client id
   `app_EMoamEEZ73f0CkXaXp7hrann`, redirect `http://localhost:1455/auth/callback`,
@@ -200,6 +214,17 @@ Provider data: `auth/` holds tokens and API keys (`<provider>.json` is key slot 
   with `includeThoughts`. Image models get no tools and `responseModalities` text+image; `inlineData` answers become
   `ChatEvent::Media` through `media_out.rs`. `models()`: AI Studio's `GET /models`, Vertex's curated
   `VERTEX_EXPRESS_MODELS` (Vertex refuses a key for its list; any id may still be used). docs/specs/providers.md §3.
+  **Full Vertex AI with the Google sign-in** (`gemini/vertex.rs`, `hosted:google-cloud`, docs/specs/gemini.md §4,
+  DECISIONS 324–328): `Target::Vertex` when the row has `credentials: google_adc`; same encoding and decoding.
+  URL `{base}/projects/{p}/locations/{loc}/publishers/google/models/{m}:streamGenerateContent?alt=sse`, host
+  `aiplatform.googleapis.com` for `global`, `{r}-aiplatform.googleapis.com` for a region; bearer,
+  `x-goog-user-project`. Location: setting, `GOOGLE_CLOUD_LOCATION`, `global`; a 404 in `global` retries once at the
+  fallback region (`us-central1`) and remembers the model for an hour. 401: refresh and one retry. 403/404 bodies become
+  sentences (`map_vertex_error`: API off, billing off, may not bill the project, missing Vertex AI User role, model not
+  available). Model list: `v1beta1/publishers/google/models` (≤ 10 pages, `gemini-*` only, no tts/embedding/live/
+  imagen/veo), else the curated `VERTEX_MODELS`; cached 5 min. `test_sign_in` is one `countTokens`. **429 retries for
+  every Gemini row**: up to 3 before the first byte, Google's `Retry-After`/`RetryInfo` or 2/4/8 s ±25 %, never past
+  45 s in all, then `RateLimited`.
 * `catalog.rs`: `Catalog` parses `data/openrouter-models.json` (479 models, `script/gen-catalog.py`); `current()` /
   `set_current()` is the catalog in use (the embedded snapshot until a validated cache or refresh replaces it);
   `load_cache`, `refresh` (anonymous `GET /api/v1/models`, validated, written atomically; pages through
@@ -289,6 +314,35 @@ key-carrying request follows a redirect.
   (`hosted:anthropic`) or OpenRouter may run it too, subscription tokens are never read.
 * Tests use a fake `claude` script that emits canned stream-json, plus an MCP round-trip test
   over an in-memory pipe.
+
+### mlc-adk — agents run by Google's ADK (docs/specs/gemini.md Part 2)
+* `AdkBackend: AgentBackend` for `hosted:google-adk` (catalog row with `agent_backend: adk`). One long-lived process per
+  agent: `[sandbox prefix] <data>/adk/venv/bin/python -I <data>/adk/runner/malachite_adk_runner.py`, cwd = the working
+  copy, own process group, sub-zero lease tag (signature `adk`), `report_spawn`. The runner is embedded
+  (`include_str!`) and written atomically when its hash changes.
+* Wire: one JSON line per message over stdin/stdout. In: `{"type":"user","text","media"}`, `{"type":"interrupt"}`. Out:
+  `ready{session_id, adk_version}`, `event{<ADK Event as /run_sse sends it>}`, `turn_done{error}`, `fatal{message}`.
+  `stream.rs` maps them: partial text and thoughts as deltas (the final event's repeat dropped), `functionCall` /
+  `functionResponse` as tool call/result, `usageMetadata` summed into one `Usage`. Not JSON or over 8 MiB ends the
+  turn and kills the process. stderr is kept as a 16 KiB tail.
+* Environment cleared to `PATH`, `HOME`, `LANG`, `TMPDIR`, plus `MLC_AGENT_ID`, `MLC_DAEMON_SOCKET`, `MLC_BIN`,
+  `MLC_ADK_{MODEL,SESSION,DB,THINKING,INSTRUCTION}`, `GOOGLE_GENAI_USE_ENTERPRISE`/`_VERTEXAI`, `GOOGLE_CLOUD_PROJECT`,
+  `GOOGLE_CLOUD_LOCATION`, `GOOGLE_APPLICATION_CREDENTIALS` (the ADC path). No key variable ever. The child refreshes
+  its own tokens through google-auth.
+* The runner (google-adk 2.11.0, `ADK_VERSION`): one `LlmAgent`, `SqliteSessionService` at
+  `<data>/adk/agents/<agent id>/`, `McpToolset` over stdio to `mlc mcp --agent … --socket …` with `authorize` filtered
+  out, a callable instruction (no `{key}` templating), `thinking_level` (Gemini 3+) or `thinking_budget` (2.x).
+  No native ADK tools, no code executor.
+* Lifecycle: interrupt line, SIGINT to the group after 3 s; shutdown closes stdin, SIGTERM after 5 s, SIGKILL after
+  10 s; the next start resumes with `MLC_ADK_SESSION`. A crash ends the turn with "The ADK runner stopped: …"; three in
+  10 minutes stop the session.
+* `install.rs`: `install_plan` (`uv venv --python 3.12`, `uv pip install google-adk[mcp]==<pin>`), `locate_uv`,
+  `run_step` (Bounded, tagged, own group, killed at the deadline), `adk_status` (no process started).
+  `mlc adk install|status` (mlc-cli `adk.rs`) runs the same plan with its own copy of the pin.
+* The daemon (`mlc-daemon/src/adk.rs`) supplies the Google env (ADC path, project, location; no network), the Seatbelt
+  wrapper (the `claude` profile with the ADK state dir writable and only the ADC file readable among the secrets, and a
+  `BridgeProxy` socket), and the model list (google-cloud's chat models, image models dropped). Row state: SignedIn when
+  signed in and installed, else External with the install or sign-in line; reach `Cli`.
 
 ### mlc-policy — permissions without the nagging
 * `parse(command) -> Vec<SimpleCommand { argv, redirects, env }>` uses **tree-sitter-bash**.
@@ -659,9 +713,17 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
   (`<data>/attachments/categories/<cat>/<64hex>`), so an agent reaches only its category's by handle
   (`attachment:att_<12hex>`); Claude Code gets copies `<12hex>-<name>` in
   `<data>/categories/<cat>/inbox/<agent>/` (mode 0700, swept after 30 days), passed with `--add-dir`.
+* Google sign-in (`google.rs`, docs/specs/gemini.md §5): hands the `providers.google-cloud.{project,location,
+  fallback_location,base_url}` settings to `GoogleAdc::set_settings` and checks them on `SetSetting`; the
+  `hosted:google-cloud` backend is registered only while `google_adc().status()` is SignedIn (no network), re-checked
+  on `ListProviders`, on a settings change and every 5 minutes (`ProviderChanged` when it flips); reach Subscription;
+  `SetKey` refused; `TestKey` is "test sign-in" (`countTokens`, 40 s, shown, not stored). `adk.rs` is the
+  `hosted:google-adk` side (see mlc-adk); its state dir goes when the agent is deleted.
 * Capabilities (`capabilities.rs`, docs/specs/capabilities.md §2, §6, §7): `services()` (`HarnessServices`: search
   and fetch from `search::avail`, `file_text` from the setting and `osascript`, the helpers, the image maker,
-  spawning; model lists waited on at most 2 s), the Auto helper choice (tiers, then price), `chosen_unfit` and the
+  spawning; model lists waited on at most 2 s), the Auto helper choice (tiers, then price; Google Flash on the
+  Google sign-in, then on the two Google key rows, then through OpenRouter, DECISIONS 328; the image maker in the same
+  order; `hosted:google-adk` is never picked), `chosen_unfit` and the
   `SetSetting` check that refuses an unfit helper, `for_agent` / `resolve_request` with the route adjustments
   (Claude Code Backend facts filled where its list is silent, disallowed backend tools dropped, browser off for
   Claude Code and the Chordinator, spawning per agent, the Chordinator's Malachite rows unavailable but its input
@@ -796,7 +858,10 @@ times; an mlcd without `usage.v1` gets "too old" before anything is sent; `agent
 `status` a usage line per subscription account),
 `keys ls [provider]|set <provider> <key|-> [--label name] [--slot id] [--activate]|rm|use <provider> <slot>|test
 <provider> [slot]|import [VAR...]` (a key value is never printed; `-` reads stdin; `import` copies keys found in the
-environment and the shell files into slots), `providers ls [--all] [text]|show <provider>|refresh`,
+environment and the shell files into slots; `keys set` is refused on the Google sign-in rows), `providers ls [--all]
+[text]|show <provider>|refresh|set <provider> <key> <value>|--clear` (`base_url` for any row; `project`, `location`,
+`fallback_location` for `google-cloud`; sign-in lines for the Google rows), `adk install [--reinstall]|status` (`adk.rs`:
+uv venv and `google-adk[mcp]==<pin>` into `<data>/adk/venv`, Bounded and tagged, refused inside an agent; no mlcd needed),
 `setting <key> [value]` (reads or writes a daemon setting, for example `agents.guardrails.default`),
 `perm ls|allow|deny`, `policy check <cat> <cmd>|blocks|block "<match>" [--instead …]|unblock|instead|reset <name>|
 approvals ls|add|revoke|timeout [<duration>|none|default] [--kind …]|plans @agent [ask|next|always]`,

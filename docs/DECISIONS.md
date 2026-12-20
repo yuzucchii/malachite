@@ -1592,3 +1592,68 @@ first design. Numbers 200 and up are reserved for the providers work.
      prompt a deadline again.
 317. **The agent inspector has an Autonomy block**: goal and nudge chips in English, the agent's other watches, and
      "Plans from this agent: Ask me / Approve the next one / Always approve".
+
+### Gemini without API keys: the Google sign-in (owner, 2026-12-20; docs/specs/gemini.md Part 1)
+
+318. **The sign-in provider is `Hosted("google-cloud")`, shown "Google Cloud (signed in)"**; no new `ProviderId`
+     variant, so the wire stays compatible (G1). Its catalog row carries the new optional `credentials: "google_adc"`.
+319. **Its reach is the existing `Reach::Subscription`** ("a sign-in"), so old UIs keep parsing it (G2).
+320. **The ADC file is found by `AdcSource::resolve` only**: `MLC_GOOGLE_ADC`, then (not in a test sandbox)
+     `GOOGLE_APPLICATION_CREDENTIALS` from the environment or the shell files, then the gcloud well-known file under
+     the shell home (G3).
+321. **v1 reads `authorized_user` files only**; service-account, external and impersonated files are refused with a
+     sentence that says how to sign in (G4).
+322. **Tokens live in memory only**; Malachite never writes or copies the ADC file and never logs or returns a secret
+     from it (G5).
+323. **The token URL can be overridden (`MLC_GOOGLE_TOKEN_URL`) only under `MLC_HOME`**, and only to https or
+     loopback http, for tests (G6).
+324. **One `GeminiChat` serves the key rows and the sign-in**; only the URL, headers and error wording differ (G7).
+325. **Location defaults to `global`**, with one regional fallback (`us-central1`, setting `fallback_location`) for a
+     model `global` does not serve, remembered for an hour; a region the person chose is never swapped (G8).
+326. **Gemini 429s are retried up to 3 times within 45 s before the first byte**, on all three Google rows, honouring
+     Google's delay; anything longer goes to the agent loop's existing rate-limit handling (G9).
+327. **The model list is Vertex's `v1beta1` publisher list, filtered to `gemini-*` generateContent models**, with the
+     curated `VERTEX_MODELS` when it can't be read; a signed-in provider never shows an empty list (G10).
+328. **Google models prefer the signed-in provider, then the key rows, then OpenRouter**, for helpers and the image
+     maker (G11).
+
+### Gemini without API keys: ADK agents (owner, 2026-12-20; docs/specs/gemini.md Part 2)
+
+329. **ADK v1 is Malachite's own ADK app**: one `LlmAgent` on a Gemini model of `google-cloud`, Malachite's tools only,
+     no native ADK tools, no code executor, no sub-agents, no Live (G12).
+330. **Transport is ADK's `/run_sse` event format over the runner's stdin/stdout**; no TCP `adk api_server` (it has no
+     authentication) and no A2A (it hides tool steps) (G13).
+331. **The ADK process runs in the same `sandbox-exec` profile as `claude`**, built by the daemon; the agent's ADK state
+     dir is writable and the ADC file is the only readable secret (G14).
+332. **The ADK child gets the ADC path and the Google project variables, never an API key variable**; `GEMINI_API_KEY`
+     and `GOOGLE_API_KEY` are removed (G15).
+333. **ADK is installed by the person with `mlc adk install`** into `<data>/adk/venv`, at a pinned version (2.11.0),
+     with uv, as a Bounded tagged process; agents are refused (G16).
+334. **Tools reach ADK through the existing `mlc mcp` bridge**, with `authorize` filtered out, so `mlc-policy` decides
+     every command and write as for any agent (G17).
+335. **The instruction is a callable**, so Malachite prompts with braces are not templated by ADK (G18).
+336. **New caps strings `google-signin.v1` and `adk-agents.v1`**; no `API_LEVEL` bump (G19).
+337. **`mlc-adk` depends only on `mlc-protocol` and `mlc-llm`**; the daemon passes it the sandbox wrapper, the ADC
+     path, project, location and model list (G20).
+338. **No Malachite-run Google login in v1**; the provider page shows `agents-cli login -i` with a copy button (G21).
+339. **The runner's session store is SQLite in the data dir**, so an idle stop resumes the conversation (G22).
+340. **The Express (`google-vertex`) and AI Studio rows stay**; nothing migrates automatically (G23).
+341. **Bring-your-own ADK projects and A2A wait for an owner decision**, because their own tools would bypass
+     `mlc-policy` (G24).
+
+### Gemini build (taken without the owner, 2026-12-20)
+
+342. **"A test sandbox" for the ADC lookup means `MLC_HOME` set to something other than the real data dir, with no
+     `MLC_SHELL_HOME`** (the rule of DECISIONS 202), not "`MLC_HOME` set": the LaunchAgent sets `MLC_HOME` to the real
+     data dir, and the literal rule would have signed the real mlcd out.
+343. **The ADK session store is `SqliteSessionService` (aiosqlite only) at `<data>/adk/agents/<agent id>/`**, not
+     `DatabaseSessionService` under the agent dir (it needs SQLAlchemy); the directory is removed when the agent is
+     deleted. The system prompt reaches the runner as a file (`MLC_ADK_INSTRUCTION`), not an environment variable.
+344. **`mlc adk install` keeps its own install plan and copy of the pin** (mlc-cli does not depend on mlc-adk); a test
+     with mlc-adk as a dev-dependency fails if the two ever differ.
+345. **`project`, `location` and `fallback_location` are written with `SetSetting`** (`providers.google-cloud.<key>`)
+     and `base_url` with `SetProviderConfig`; `SetProviderConfig` was not widened. The old `google-cloud` alias of the
+     `google-vertex` row was dropped so the name means the sign-in row.
+346. **mlcd provides `google-signin.v1` and `adk-agents.v1`; neither the GUI nor the CLI requires them** (both read the
+     rows when the daemon sends them), so an older mlcd shows no "too old" banner for them. A spawned child on
+     `hosted:google-adk` is allowed when the sign-in and the runtime are both there, not by a key check.

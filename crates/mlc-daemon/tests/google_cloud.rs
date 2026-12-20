@@ -321,7 +321,7 @@ async fn the_backend_follows_the_sign_in_and_the_row_says_where_it_stands() {
     assert_eq!(env.status().await, AuthState::SignedOut);
     let row = env.row().await;
     assert_eq!(row.reach, Reach::Subscription, "a sign-in, never a key");
-    assert!(row.keys.slots.is_empty() && row.keys.signin_available);
+    assert!(row.keys.slots.is_empty() && row.keys.signin_available && row.keys.signed_in.is_none());
     assert!(row.note.as_deref().unwrap().contains("agents-cli login -i"), "{:?}", row.note);
     assert!(env.models().await.is_empty(), "no backend while signed out");
 
@@ -331,6 +331,8 @@ async fn the_backend_follows_the_sign_in_and_the_row_says_where_it_stands() {
     assert_eq!(row.reach, Reach::Subscription);
     let note = row.note.clone().unwrap();
     assert!(note.contains(&format!("project {PROJECT}")) && note.starts_with("Signed in as"), "{note}");
+    let who = row.keys.signed_in.as_ref().and_then(|s| s.account.clone()).expect("keys.signed_in is set for the UI");
+    assert!(who.contains(&format!("project {PROJECT}")), "{who}");
     let models = env.models().await;
     assert!(models.contains(&"gemini-3.5-flash".to_string()) && models.contains(&IMAGE_MODEL.to_string()), "{models:?}");
     assert!(!models.iter().any(|m| m.contains("embedding")), "{models:?}");
