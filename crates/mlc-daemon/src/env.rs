@@ -451,6 +451,12 @@ impl AgentEnv for DaemonEnv {
         crate::chordinator::coordinate(&self.core, ctx, action).await.map_err(|e| anyhow!(e))
     }
 
+    // ── goals (docs/specs/autonomy.md §3.3; crate::watch) ──
+
+    async fn active_goal(&self, ctx: &AgentCtx) -> Option<String> { crate::watch::active_goal(&self.core, ctx.agent) }
+
+    async fn goal_done(&self, ctx: &AgentCtx, evidence: &str) -> Result<String> { crate::watch::goal_done(&self.core, ctx, evidence).map_err(|e| anyhow!(e)) }
+
     // ── merges waiting for decisions (crate::merges) ──
 
     async fn pending_merges(&self, ctx: &AgentCtx) -> Result<Vec<PendingMerge>> {
