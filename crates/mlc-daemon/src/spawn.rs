@@ -496,11 +496,11 @@ pub(crate) async fn spawn_child(core: &Arc<Core>, ctx: &AgentCtx, req: SpawnChil
     let mut msg = crate::agents::text_message(child.category, child.room, Author::Agent(parent.id), &text);
     msg.parts.extend(opts.files.iter().cloned().map(|attachment| Part::Attachment { attachment }));
     let n = next_request_number(core, child.id);
-    let rx = wait.then(|| finish_waiter(child.id, n));
+    let rx = wait.then(|| finish_waiter(child.id, n, msg.id));
     core.publish(Event::MessageCreated(msg.clone()));
     let named = vec![MentionedAgent { id: child.id, name: child.spec.name.clone() }];
     if !core.deliver(&child, &msg, &text, MentionRole::Delegated { by: parent.id }, named, memory) {
-        FINISH_WAITERS.lock().remove(&child.id);
+        drop_finish_waiter(child.id, n);
         bail!(
             "{} was created but could not take its task (it stopped, or the daemon is about to restart); look at its room and send the task again",
             at_name(&child.spec.name)
@@ -510,7 +510,11 @@ pub(crate) async fn spawn_child(core: &Arc<Core>, ctx: &AgentCtx, req: SpawnChil
     let info = ChildInfo { agent: child.id, name: child.spec.name.clone(), provider: provider.to_string(), model, status: "working".into(), summary: None };
     let Some(rx) = rx else { return Ok(info) };
     let report = wait_for_worker(core, &child, n, rx, ASK_WAIT_DEFAULT_S).await;
-    let text = report.words.clone();
+    let text = if report.complete {
+        report.words.clone()
+    } else {
+        format!("Not finished after {ASK_WAIT_DEFAULT_S} s: its summary will come as a message.")
+    };
     Ok(waited_info(info, &report, text))
 }
 
@@ -580,9 +584,21 @@ impl Pending {
 
 type Ledger = HashMap<AgentId, std::collections::VecDeque<Pending>>;
 static LEDGER: std::sync::LazyLock<Mutex<Ledger>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-/// Parents waiting for a worker child's next finish summary: (request, where it goes).
-type FinishWaiters = HashMap<AgentId, Vec<(u32, tokio::sync::oneshot::Sender<String>)>>;
+/// Parents waiting for a worker child's finish summary: (request number, the request message, where it goes). Only
+/// the finish of the turn that answered that request message resolves it.
+type FinishWaiters = HashMap<AgentId, Vec<(u32, MessageId, tokio::sync::oneshot::Sender<String>)>>;
 static FINISH_WAITERS: std::sync::LazyLock<Mutex<FinishWaiters>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+/// For each worker with a waiter: the input of the turn each finish summary was posted in (its text, the message the
+/// turn answered), noted when the summary is posted, while the turn's input is still set.
+type FinishInputs = HashMap<AgentId, std::collections::VecDeque<(String, Option<MessageId>)>>;
+static FINISH_INPUTS: std::sync::LazyLock<Mutex<FinishInputs>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Wakes of a parent by reports to its own requests it did not wait for, per (child, parent): at most
+/// [`REQUEST_WAKE_MAX`] within [`REQUEST_WAKE_WINDOW`], so that a parent that asks again on every report cannot loop
+/// forever on paid generations.
+type RequestWakes = HashMap<(AgentId, AgentId), std::collections::VecDeque<std::time::Instant>>;
+static REQUEST_WAKES: std::sync::LazyLock<Mutex<RequestWakes>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+const REQUEST_WAKE_MAX: usize = 10;
+const REQUEST_WAKE_WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
 /// Request numbers are read and written as one step.
 static SEQ_LOCK: Mutex<()> = Mutex::new(());
 
@@ -713,7 +729,7 @@ fn waited_info(info: ChildInfo, report: &ChildReport, text: String) -> ChildInfo
 }
 
 fn empty_report(info: ChildInfo, n: u32) -> ChildReport {
-    ChildReport { child: info, request: n, complete: false, files: Vec::new(), failed: Vec::new(), words: String::new(), attachments: Vec::new() }
+    ChildReport { child: info, request: n, complete: false, files: Vec::new(), failed: Vec::new(), words: String::new(), attachments: Vec::new(), pending: 0, worker: false }
 }
 
 /// The child as `list_children` shows it, read now.
@@ -771,6 +787,9 @@ async fn ask_media(core: &Arc<Core>, parent: &AgentInfo, child: &AgentInfo, opts
                 report.attachments = p.attachments.clone();
                 report.failed = p.failed.clone();
                 report.words = p.words.join("\n");
+                // Versions not answered yet: the one in hand (if any) and those not handed over.
+                let answered = p.sent.saturating_sub(u8::from(p.asked.is_some()));
+                report.pending = p.opts.variants.saturating_sub(answered).max(1);
             }
             let text = format!(
                 "Not finished after {secs} s: {} is still on request {n}; its report will come as a message.",
@@ -910,13 +929,15 @@ fn stalled(core: &Arc<Core>, info: &AgentInfo) {
             && p.reply.is_none()
             && !p.delivering
         {
-            let why = match &state {
-                AgentState::Failed { error } => format!("it failed: {}", clip(error.trim(), 500)),
-                _ => "it was turned off".to_string(),
-            };
-            let label = p.label(p.sent);
-            p.failed.push(format!("{label}{kid} stopped before answering ({why})"));
             p.asked = None;
+            match &state {
+                AgentState::Failed { error } => {
+                    let label = p.label(p.sent);
+                    p.failed.push(format!("{label}{kid} stopped before answering (it failed: {})", clip(error.trim(), 500)));
+                }
+                // Turned off mid-request: that holds; the child is not brought back for the rest.
+                _ => give_up(q, &format!("{kid} was turned off")),
+            }
             moved = true;
         }
     }
@@ -957,13 +978,19 @@ async fn complete_version(core: Arc<Core>, child: AgentId, reply: MessageId, sta
             core.touch_agent_index(parent.id);
         }
         if cut {
-            for (_, r) in saved.iter_mut() {
+            for (a, r) in saved.iter_mut() {
                 if let Ok(f) = r
                     && f.mime.starts_with("image/")
                 {
                     match remove_background_of_saved(&core, &parent, f).await {
-                        Ok(Some(note)) => notes.push(note),
-                        Ok(None) => {}
+                        Ok(note) => {
+                            notes.extend(note);
+                            // The parent, the chat and the Gallery see the cut, not the opaque original.
+                            match cut_attachment(&core, &parent, f) {
+                                Ok(c) => *a = c,
+                                Err(why) => tracing::warn!("the cut {} could not be attached: {why}", f.path),
+                            }
+                        }
                         Err(why) => notes.push(format!("{}: the background was not removed ({why})", f.path)),
                     }
                 }
@@ -972,11 +999,17 @@ async fn complete_version(core: Arc<Core>, child: AgentId, reply: MessageId, sta
     }
     {
         let mut l = LEDGER.lock();
-        let Some(p) = l.get_mut(&child).and_then(|q| q.front_mut()).filter(|p| p.reply == Some(reply)) else { return };
+        let Some(q) = l.get_mut(&child) else { return };
+        if matches!(status, MessageStatus::Cancelled) && q.front().is_some_and(|p| p.reply == Some(reply)) {
+            // The owner stopped it: no more versions, nothing queued after it is handed over.
+            let kid = core.agent_info(child).map(|i| at_name(&i.spec.name)).unwrap_or_else(|_| "the helper".into());
+            give_up(q, &format!("{kid} was stopped by the owner"));
+        }
+        let Some(p) = q.front_mut().filter(|p| p.reply == Some(reply)) else { return };
         let label = p.label(k);
         match &status {
             MessageStatus::Failed { error } => p.failed.push(format!("{label}the model failed: {}", clip(error.trim(), 2000))),
-            MessageStatus::Cancelled => p.failed.push(format!("{label}it was stopped before it finished")),
+            MessageStatus::Cancelled => {}
             _ if files.is_empty() => p.failed.push(format!("{label}it answered without a file")),
             _ => {}
         }
@@ -995,6 +1028,32 @@ async fn complete_version(core: Arc<Core>, child: AgentId, reply: MessageId, sta
         p.reply = None;
     }
     advance(&core, child).await;
+}
+
+/// The owner stopped the child or turned it off mid-request: the version in hand fails, the versions not made and
+/// every request queued after it are given up and reported, so that nothing brings the child back on its own.
+fn give_up(q: &mut std::collections::VecDeque<Pending>, why: &str) {
+    for (i, p) in q.iter_mut().enumerate() {
+        if i == 0 {
+            let left = p.opts.variants.saturating_sub(p.sent);
+            let label = p.label(p.sent);
+            let rest = if left > 0 { format!("; the other {left} versions were not made") } else { String::new() };
+            p.failed.push(format!("{label}{why} before it finished{rest}"));
+        } else {
+            p.failed.push(format!("{why}: this request was not handed over"));
+        }
+        p.abandoned = true;
+    }
+}
+
+/// The cut PNG of `file` (in `parent`'s working copy) stored as an attachment of `parent`'s project.
+fn cut_attachment(core: &Core, parent: &AgentInfo, file: &SavedFile) -> std::result::Result<Attachment, String> {
+    let data = std::fs::read(parent.workdir.join(&file.path)).map_err(|e| e.to_string())?;
+    let name = file.path.rsplit('/').next().unwrap_or(&file.path).to_string();
+    let dir = crate::attachments::dir(core);
+    let a = crate::attachments::add_as(&dir, AttachmentSource::Bytes { name, data }, crate::attachments::max_bytes(core), Some("image/png")).map_err(|e| e.message)?;
+    crate::attachments::remember(&dir, parent.category, &a.id);
+    Ok(a)
 }
 
 /// Where the files of one answer go: `save_as` (`<stem>[-vK].<ext of the bytes>`) or `generated/<child>/<NNN>[-vK].<ext>`.
@@ -1116,17 +1175,45 @@ async fn report(core: &Arc<Core>, child: AgentId, mut p: Pending) {
         failed: p.failed.clone(),
         words,
         attachments: p.attachments.clone(),
+        pending: 0,
+        worker: false,
     };
     let mut out = crate::agents::text_message(parent.category, parent.room, Author::Agent(child), &text);
     out.parts.extend(p.attachments.iter().cloned().map(|attachment| Part::Attachment { attachment }));
     // A parent that waits gets it as its tool's result: shown in its room, no new turn.
     if let Some(tx) = p.waiter.take()
-        && tx.send((report, text)).is_ok()
+        && tx.send((report, text.clone())).is_ok()
     {
         core.publish(Event::MessageCreated(out));
         return;
     }
+    // Not waited for: it wakes the parent, which may ask again. Past the cap the owner sees it and the parent sleeps.
+    if !may_wake_for_request(child, parent.id) {
+        let note = format!(
+            "\n\n(Not passed on to {who}: {kid} already woke it {REQUEST_WAKE_MAX} times in {} minutes. Write to {who} to go on.)",
+            REQUEST_WAKE_WINDOW.as_secs() / 60
+        );
+        let mut shown = crate::agents::text_message(parent.category, parent.room, Author::Agent(child), &format!("{text}{note}"));
+        shown.parts.extend(p.attachments.iter().cloned().map(|attachment| Part::Attachment { attachment }));
+        core.publish(Event::MessageCreated(shown));
+        return;
+    }
     post_and_wake(core, &kid_info, &parent, out, true).await;
+}
+
+/// May a report to a request `parent` did not wait for wake it? Counted per (child, parent).
+fn may_wake_for_request(child: AgentId, parent: AgentId) -> bool {
+    let now = std::time::Instant::now();
+    let mut all = REQUEST_WAKES.lock();
+    let q = all.entry((child, parent)).or_default();
+    while q.front().is_some_and(|t| now.duration_since(*t) > REQUEST_WAKE_WINDOW) {
+        q.pop_front();
+    }
+    if q.len() >= REQUEST_WAKE_MAX {
+        return false;
+    }
+    q.push_back(now);
+    true
 }
 
 /// `ask_child`: a new request, with files, to a live child of the caller; waits for the report when asked to (image
@@ -1180,34 +1267,92 @@ pub(crate) async fn ask_child(core: &Arc<Core>, ctx: &AgentCtx, req: AskChild) -
 
     // A worker: its finish_task summary is the answer.
     let n = next_request_number(core, child.id);
-    let rx = req.wait.unwrap_or(false).then(|| finish_waiter(child.id, n));
     let body = format!("Request {n} from {me}: {text}{}\n\nWhen you are done, call finish_task: your summary goes to {me}.", attached_line(&opts.files));
     let mut msg = crate::agents::text_message(child.category, child.room, Author::Agent(parent.id), &body);
     msg.parts.extend(opts.files.iter().cloned().map(|attachment| Part::Attachment { attachment }));
+    let rx = req.wait.unwrap_or(false).then(|| finish_waiter(child.id, n, msg.id));
     core.publish(Event::MessageCreated(msg.clone()));
     if let Err(why) = deliver_to_child(core, child.id, parent.id, &msg, Vec::new()).await {
-        if let Some(v) = FINISH_WAITERS.lock().get_mut(&child.id) {
-            v.retain(|(m, _)| *m != n);
-        }
+        drop_finish_waiter(child.id, n);
         bail!("{kid} could not take the request: {why}");
     }
-    match rx {
-        None => Ok(empty_report(fresh_info(core, &child), n)),
-        Some(rx) => Ok(wait_for_worker(core, &child, n, rx, req.wait_seconds()).await),
+    let mut report = match rx {
+        None => ChildReport { pending: 1, ..empty_report(fresh_info(core, &child), n) },
+        Some(rx) => wait_for_worker(core, &child, n, rx, req.wait_seconds()).await,
+    };
+    report.worker = true;
+    Ok(report)
+}
+
+/// Wait for the finish summary of the worker's turn on request message `request` (request number `n`).
+fn finish_waiter(child: AgentId, n: u32, request: MessageId) -> tokio::sync::oneshot::Receiver<String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    FINISH_WAITERS.lock().entry(child).or_default().push((n, request, tx));
+    rx
+}
+
+fn drop_finish_waiter(child: AgentId, n: u32) {
+    let mut w = FINISH_WAITERS.lock();
+    if let Some(v) = w.get_mut(&child) {
+        v.retain(|(m, _, _)| *m != n);
+        if v.is_empty() {
+            w.remove(&child);
+        }
     }
 }
 
-/// Wait for a worker child's next finish summary as the answer to request `n`.
-fn finish_waiter(child: AgentId, n: u32) -> tokio::sync::oneshot::Receiver<String> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    FINISH_WAITERS.lock().entry(child).or_default().push((n, tx));
-    rx
+/// The finish summary `text` of `agent` is being posted (from its actor's `finish_task`, its turn's input still
+/// set): note which request it answers, for a parent that waits on one.
+pub(crate) fn note_finish(core: &Core, agent: AgentId, text: &str) {
+    if !text.starts_with(FINISH_PREFIX) || !FINISH_WAITERS.lock().contains_key(&agent) {
+        return;
+    }
+    let input = core.agent_rt(agent).and_then(|rt| rt.handle.current_input());
+    let mut all = FINISH_INPUTS.lock();
+    let q = all.entry(agent).or_default();
+    q.push_back((text.to_string(), input));
+    while q.len() > 16 {
+        q.pop_front();
+    }
+}
+
+/// The request message the finish `text` of `agent` answers: as noted when it was posted, else the turn's input now.
+fn finish_input(core: &Core, agent: AgentId, text: &str) -> Option<MessageId> {
+    {
+        let mut all = FINISH_INPUTS.lock();
+        if let Some(q) = all.get_mut(&agent)
+            && let Some(i) = q.iter().position(|(t, _)| t == text)
+        {
+            let (_, input) = q.remove(i).expect("found");
+            q.drain(..i);
+            if q.is_empty() {
+                all.remove(&agent);
+            }
+            return input;
+        }
+    }
+    core.agent_rt(agent).and_then(|rt| rt.handle.current_input())
+}
+
+/// The waiter of the request a finish answers, taken out; none when it answers something else.
+fn take_finish_waiter(child: AgentId, input: Option<MessageId>) -> Option<tokio::sync::oneshot::Sender<String>> {
+    let input = input?;
+    let mut w = FINISH_WAITERS.lock();
+    let v = w.get_mut(&child)?;
+    let i = v.iter().position(|(_, m, _)| *m == input)?;
+    let (_, _, tx) = v.remove(i);
+    if v.is_empty() {
+        w.remove(&child);
+    }
+    Some(tx)
 }
 
 async fn wait_for_worker(core: &Arc<Core>, child: &AgentInfo, n: u32, mut rx: tokio::sync::oneshot::Receiver<String>, secs: u32) -> ChildReport {
     let got = match tokio::time::timeout(std::time::Duration::from_secs(secs.into()), &mut rx).await {
         Ok(r) => r.ok(),
         Err(_) => {
+            // No longer waited for: the summary comes as a message that wakes the parent.
+            drop_finish_waiter(child.id, n);
             rx.close();
             rx.try_recv().ok()
         }
@@ -1218,7 +1363,8 @@ async fn wait_for_worker(core: &Arc<Core>, child: &AgentInfo, n: u32, mut rx: to
             report.complete = true;
             report.words = summary;
         }
-        None => report.words = format!("Not finished after {secs} s: its summary will come as a message."),
+        // Words left empty: the parent is told the answer is not here yet and comes as a message.
+        None => report.pending = 1,
     }
     report
 }
@@ -1308,8 +1454,8 @@ async fn watcher(core: Weak<Core>, mut rx: tokio::sync::broadcast::Receiver<Even
                 if let Some((child, parent, summary)) = finish_of(&core, m) {
                     done.insert(child.id, true);
                     save_outcome(&core, child.id, &Outcome { summary: summary.clone(), done: true, ms: now_ms() });
-                    let waiter = FINISH_WAITERS.lock().get_mut(&child.id).and_then(|v| (!v.is_empty()).then(|| v.remove(0)));
-                    tokio::spawn(relay(core.clone(), child, parent, summary, waiter.map(|(_, tx)| tx)));
+                    let waiter = if FINISH_WAITERS.lock().contains_key(&child.id) { take_finish_waiter(child.id, finish_input(&core, child.id, &m.text())) } else { None };
+                    tokio::spawn(relay(core.clone(), child, parent, summary, waiter));
                 } else {
                     note_reply(&core, m);
                 }
@@ -1368,14 +1514,14 @@ async fn relay(core: Arc<Core>, child: AgentInfo, parent: AgentId, summary: Stri
     // parent reads, and "@child finished" is the part it needs.
     let text = format!("{} your helper {} finished: {summary}", at_name(&parent.spec.name), at_name(&child.spec.name));
     let msg = crate::agents::text_message(parent.category, parent.room, Author::Agent(child.id), &text);
-    let asked = waiter.is_some();
     if let Some(tx) = waiter
         && tx.send(summary).is_ok()
     {
         core.publish(Event::MessageCreated(msg));
         return;
     }
-    post_and_wake(&core, &child, &parent, msg, asked).await;
+    // Nobody waits for it (any more): a wake like any other, under the forward limit.
+    post_and_wake(&core, &child, &parent, msg, false).await;
 }
 
 /// A finished (or failed) answer of a spawned child in its own room: `(child, parent)`.
@@ -1524,7 +1670,7 @@ fn save_files(dir: &std::path::Path, root: &std::path::Path, folder: &str, files
 }
 
 /// Show `msg` (posted in the parent's room as the child) and wake the parent with it. `asked`: it answers the
-/// parent's own request, so it cannot be part of a loop and is not counted against the forward limit.
+/// parent's own request and was already counted by [`may_wake_for_request`], not by the forward limit.
 async fn post_and_wake(core: &Arc<Core>, child: &AgentInfo, parent: &AgentInfo, msg: Message, asked: bool) {
     core.publish(Event::MessageCreated(msg.clone()));
     // While quiesced for an update no turn may start. Like an agent's hand-off (`quiesce::hold_forward`), the summary
@@ -2132,21 +2278,50 @@ mod tests {
         let f = fixture().await;
         let (parent, _kid) = painter_family(&f).await;
         let r = ask_child(&f.core, &ctx(&parent), AskChild { timeout_s: Some(1), ..req("pix", "Paint slowly.") }).await.unwrap();
-        assert!(!r.complete && r.files.is_empty() && r.request == 2, "{r:?}");
+        assert!(!r.complete && r.files.is_empty() && r.request == 2 && r.pending == 1 && !r.worker, "{r:?}");
         f.until("the late report wakes the parent", |f| count(f, parent.room, parent.id, "generated/pix/002.png") == 1).await;
         f.daemon.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn reports_to_requests_all_wake_the_parent_past_the_forward_limit() {
+    async fn reports_to_requests_wake_the_parent_past_the_forward_limit_up_to_their_own_cap() {
         let f = fixture().await;
         let (parent, kid) = painter_family(&f).await;
         let c = ctx(&parent);
-        for i in 0..8 {
+        // The spawn's own report (not waited) was the first wake.
+        let (total, woken) = (REQUEST_WAKE_MAX + 1, REQUEST_WAKE_MAX - 1);
+        for i in 0..total {
             ask_child(&f.core, &c, AskChild { wait: Some(false), ..req("pix", &format!("Quick sketch {i}.")) }).await.unwrap();
         }
-        f.until("eight reports", |f| count(f, parent.room, kid.id, "Prompt: Quick sketch") == 8).await;
-        f.until("eight parent turns on them", |f| (0..8).all(|i| count(f, parent.room, parent.id, &format!("Prompt: Quick sketch {i}.")) >= 1)).await;
+        // Past the forward limit (6), up to the cap of reports to requests: each wakes the parent.
+        f.until("every report", |f| count(f, parent.room, kid.id, "Prompt: Quick sketch") == total).await;
+        f.until("a parent turn on each report under the cap", |f| (0..woken).all(|i| count(f, parent.room, parent.id, &format!("Prompt: Quick sketch {i}.")) >= 1)).await;
+        // The rest are shown to the owner but wake nobody: a parent that asks again on every report cannot loop.
+        assert_eq!(count(&f, parent.room, kid.id, "Not passed on to @cook"), 2);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        for i in woken..total {
+            assert_eq!(count(&f, parent.room, parent.id, &format!("Prompt: Quick sketch {i}.")), 0, "{i}");
+        }
+        f.daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn turning_the_child_off_mid_request_stops_the_rest_and_keeps_it_off() {
+        let f = fixture().await;
+        let (parent, kid) = painter_family(&f).await;
+        let c = ctx(&parent);
+        let first = ask_child(&f.core, &c, AskChild { variants: Some(3), wait: Some(false), ..req("pix", "Paint slowly, three ways.") }).await.unwrap();
+        // Queued behind it.
+        ask_child(&f.core, &c, AskChild { wait: Some(false), ..req("pix", "Then a pear.") }).await.unwrap();
+        assert_eq!(first.pending, 0, "not waited: nothing said about versions");
+        f.until("version 1 in hand", |f| f.core.effective_state(&f.core.agent_info(kid.id).unwrap()).lifecycle() == Lifecycle::Busy).await;
+        f.core.turn_off(kid.id, None).await.unwrap();
+        f.until("the request reported as given up", |f| count(f, parent.room, kid.id, "the other 2 versions were not made") == 1).await;
+        f.until("the queued one too", |f| count(f, parent.room, kid.id, "this request was not handed over") == 1).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(!f.core.effective_state(&f.core.agent_info(kid.id).unwrap()).lifecycle().is_online(), "the owner's off holds");
+        assert!(!parent.workdir.join("generated/pix/002-v2.png").exists() && !parent.workdir.join("generated/pix/003.png").exists());
+        assert!(!LEDGER.lock().contains_key(&kid.id), "nothing left in hand");
         f.daemon.shutdown().await;
     }
 
@@ -2192,14 +2367,55 @@ mod tests {
         let room = kid_info.room;
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(300)).await;
-            core.post_agent_message(&kctx, room, &format!("{FINISH_PREFIX}Found 3 crates."));
+            let request = request_message(&core, room, "Request 2 from @boss");
+            finish(&core, &kctx, Some(request), "Found 3 crates.");
         });
         let r = ask_child(&f.core, &ctx(&parent), AskChild { wait: Some(true), timeout_s: Some(20), ..req("scout", "Count the crates.") }).await.unwrap();
-        assert!(r.complete && r.words == "Found 3 crates." && r.request == 2, "{r:?}");
+        assert!(r.complete && r.words == "Found 3 crates." && r.request == 2 && r.worker && r.pending == 0, "{r:?}");
         assert_eq!(count(&f, kid_info.room, parent.id, "Request 2 from @boss: Count the crates."), 1);
         f.until("the summary shown", |f| count(f, parent.room, kid_info.id, "Found 3 crates.") == 1).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(count(&f, parent.room, parent.id, "Found 3 crates."), 0, "a waited summary starts no turn");
+        f.daemon.shutdown().await;
+    }
+
+    /// The id of the first message in `room` whose text starts with `head`.
+    fn request_message(core: &Core, room: Room, head: &str) -> MessageId {
+        core.history(room, None, 100).unwrap().into_iter().find(|m| m.text().starts_with(head)).unwrap_or_else(|| panic!("no {head}")).id
+    }
+
+    /// A worker's finish summary, posted as its actor does from the turn on `input`.
+    fn finish(core: &Core, kctx: &AgentCtx, input: Option<MessageId>, summary: &str) {
+        let text = format!("{FINISH_PREFIX}{summary}");
+        FINISH_INPUTS.lock().entry(kctx.agent).or_default().push_back((text.clone(), input));
+        core.post_agent_message(kctx, kctx.room, &text);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_waited_request_takes_only_the_finish_that_answers_it() {
+        let f = fixture().await;
+        let parent = f.agent("boss").await;
+        let kid = spawn_child(&f.core, &ctx(&parent), SpawnChild { name: Some("scout".into()), ..ask("Look around.") }).await.unwrap();
+        let kid_info = f.core.agent_info(kid.agent).unwrap();
+        f.until("the child's first turn", |f| said_by(f, kid_info.room, kid_info.id)).await;
+        let task = request_message(&f.core, kid_info.room, "Task from @boss");
+        let (core, kctx, room) = (f.core.clone(), ctx(&kid_info), kid_info.room);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            // The finish of the first task comes first: it is not the answer to request 2.
+            finish(&core, &kctx, Some(task), "Looked around.");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            finish(&core, &kctx, Some(request_message(&core, room, "Request 2 from @boss")), "Counted 3.");
+        });
+        let r = ask_child(&f.core, &ctx(&parent), AskChild { wait: Some(true), timeout_s: Some(20), ..req("scout", "Count the crates.") }).await.unwrap();
+        assert!(r.complete && r.words == "Counted 3.", "{r:?}");
+        // The first finish woke the parent as a message of its own.
+        f.until("the first summary relayed", |f| count(f, parent.room, kid_info.id, "Looked around.") == 1).await;
+
+        // A wait that runs out leaves no waiter behind; the late summary wakes the parent like any other.
+        let r = ask_child(&f.core, &ctx(&parent), AskChild { wait: Some(true), timeout_s: Some(1), ..req("scout", "Count again.") }).await.unwrap();
+        assert!(!r.complete && r.words.is_empty() && r.pending == 1 && r.worker, "{r:?}");
+        assert!(!FINISH_WAITERS.lock().contains_key(&kid_info.id), "the timed-out waiter is gone");
         f.daemon.shutdown().await;
     }
 

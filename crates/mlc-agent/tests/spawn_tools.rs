@@ -233,7 +233,7 @@ fn png(path: &str, alpha: Option<bool>) -> SavedFile {
 fn report(complete: bool, files: Vec<SavedFile>, failed: Vec<&str>, words: &str) -> ChildReport {
     let mut c = child("painter", "gemini-3.1-flash-image", "idle", None);
     c.provider = "google-vertex".into();
-    ChildReport { child: c, request: 3, complete, files, failed: failed.into_iter().map(str::to_string).collect(), words: words.into(), attachments: vec![] }
+    ChildReport { child: c, request: 3, complete, files, failed: failed.into_iter().map(str::to_string).collect(), words: words.into(), attachments: vec![], pending: 0, worker: false }
 }
 
 #[tokio::test]
@@ -326,9 +326,13 @@ async fn an_unfinished_report_tells_the_parent_to_end_its_turn() {
     let (is_err, text) = call(&env, "ask_child", json!({"agent": "@painter", "text": "eyes", "wait": false})).await;
     assert!(!is_err && text.contains("Request 3 went to @painter") && text.contains("End your turn now"), "{text}");
     // One of three in, two still coming.
-    *env.report.lock() = Some(report(false, vec![png("out/a-v1.png", Some(false))], vec![], ""));
+    *env.report.lock() = Some(ChildReport { pending: 2, ..report(false, vec![png("out/a-v1.png", Some(false))], vec![], "") });
     let (_, text) = call(&env, "ask_child", json!({"agent": "@painter", "text": "eyes", "variants": 3})).await;
     assert!(text.contains("out/a-v1.png") && text.contains("Not finished") && text.contains("End your turn now"), "{text}");
+    // Two versions, one saved and one whose file could not be saved: final, nothing more is coming.
+    *env.report.lock() = Some(report(false, vec![png("out/a-v1.png", Some(false))], vec!["version 2: a.png was not saved (read-only)"], ""));
+    let (_, text) = call(&env, "ask_child", json!({"agent": "@painter", "text": "eyes", "variants": 2})).await;
+    assert!(text.contains("Failed: version 2") && !text.contains("Not finished") && !text.contains("End your turn"), "{text}");
     // The only variant failed: nothing is coming, so no "end your turn".
     *env.report.lock() = Some(report(false, vec![], vec!["variant 1: the model refused (safety)"], ""));
     let (_, text) = call(&env, "ask_child", json!({"agent": "@painter", "text": "eyes"})).await;
@@ -337,6 +341,22 @@ async fn an_unfinished_report_tells_the_parent_to_end_its_turn() {
     *env.report.lock() = Some(report(true, vec![], vec![], "I can describe it instead."));
     let (_, text) = call(&env, "ask_child", json!({"agent": "@painter", "text": "eyes"})).await;
     assert!(text.contains("without a file") && text.contains("you want an image"), "{text}");
+}
+
+#[tokio::test]
+async fn a_workers_answer_is_its_summary_without_image_advice() {
+    let env = ParentEnv::default();
+    let mut c = child("scout", "mock", "finished", None);
+    c.provider = "custom:mock".into();
+    let worker = |complete: bool, words: &str, pending: u8| ChildReport { child: c.clone(), request: 2, complete, files: vec![], failed: vec![], words: words.into(), attachments: vec![], pending, worker: true };
+    *env.report.lock() = Some(worker(true, "Found 3 crates.", 0));
+    let (is_err, text) = call(&env, "ask_child", json!({"agent": "@scout", "text": "count"})).await;
+    assert!(!is_err && text.starts_with("@scout answered request 2:\nFound 3 crates."), "{text}");
+    assert!(!text.contains("without a file") && !text.contains("image"), "{text}");
+    // The wait ran out: the summary comes later.
+    *env.report.lock() = Some(worker(false, "", 1));
+    let (_, text) = call(&env, "ask_child", json!({"agent": "@scout", "text": "count", "wait": true})).await;
+    assert!(text.contains("not here yet") && text.contains("End your turn now") && !text.contains("without a file"), "{text}");
 }
 
 #[tokio::test]

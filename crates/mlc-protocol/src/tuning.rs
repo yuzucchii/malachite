@@ -366,6 +366,12 @@ pub struct ChildReport {
     /// The saved files as chat attachments (shown to the parent).
     #[serde(default)]
     pub attachments: Vec<crate::Attachment>,
+    /// Versions (for a worker: its summary) not answered yet; they come later as a message. 0: this report is final.
+    #[serde(default)]
+    pub pending: u8,
+    /// The child is a worker (it answers with its finish summary), not an image agent.
+    #[serde(default)]
+    pub worker: bool,
 }
 
 /// A child as the parent sees it.
@@ -613,11 +619,13 @@ mod tests {
             failed: vec![],
             words: "Here it is.".into(),
             attachments: vec![],
+            pending: 0,
+            worker: false,
         };
         assert_eq!(serde_json::from_str::<ChildReport>(&serde_json::to_string(&r).unwrap()).unwrap(), r);
         let min = serde_json::json!({ "child": child, "request": 1, "complete": false });
         let m: ChildReport = serde_json::from_value(min).unwrap();
-        assert!(m.files.is_empty() && m.words.is_empty() && m.attachments.is_empty());
+        assert!(m.files.is_empty() && m.words.is_empty() && m.attachments.is_empty() && m.pending == 0 && !m.worker);
         let f: SavedFile = serde_json::from_str(r#"{"path":"a.txt","mime":"text/plain","size":3}"#).unwrap();
         assert_eq!((f.width, f.height, f.alpha), (0, 0, None));
     }

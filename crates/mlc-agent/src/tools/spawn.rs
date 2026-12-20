@@ -396,6 +396,17 @@ pub(crate) fn render_report(r: &ChildReport, asked: u8, shown: Option<usize>) ->
             n = r.request
         );
     }
+    if r.worker {
+        // A worker answers with its finish summary: no files are expected of it.
+        out.push(format!("{who} answered request {}:", r.request));
+        if !words.is_empty() {
+            out.push(clip(words, WORDS_CHARS));
+        }
+        for f in r.failed.iter().take(MAX_FILE_ROWS) {
+            out.push(format!("Failed: {}", clip(&one_line(f), 300)));
+        }
+        return out.join("\n");
+    }
     let head = match r.files.len() {
         0 => format!("{who} answered request {} without a file.", r.request),
         1 => format!("{who} answered request {}. Saved in your workspace:", r.request),
@@ -414,9 +425,8 @@ pub(crate) fn render_report(r: &ChildReport, asked: u8, shown: Option<usize>) ->
     if !words.is_empty() {
         out.push(format!("{who} said: {}", clip(words, WORDS_CHARS)));
     }
-    // Still waiting for some variants: they come as a message, so the turn must end.
-    let pending = !r.complete && r.failed.len() < usize::from(asked);
-    if pending {
+    // Still waiting for some versions (the daemon says how many): they come as a message, so the turn must end.
+    if r.pending > 0 {
         out.push("Not finished: the rest will arrive as a message in your room. End your turn now and you will be woken.".into());
     }
     let images = r.files.iter().filter(|f| f.mime.starts_with("image/")).count();
@@ -431,7 +441,7 @@ pub(crate) fn render_report(r: &ChildReport, asked: u8, shown: Option<usize>) ->
         } else {
             out.push("To change it, ask_child again with it in files.".into());
         }
-    } else if r.files.is_empty() && r.complete {
+    } else if r.files.is_empty() && r.complete && r.pending == 0 {
         out.push(format!("Ask {who} again and say plainly that you want an image."));
     }
     out.join("\n")
@@ -585,7 +595,7 @@ mod tests {
             let files = (1..=5)
                 .map(|i| SavedFile { path: format!("out/e-v{i}.png"), mime: "image/png".into(), size: 10, width: 8, height: 8, alpha: Some(false), raw_path: None })
                 .collect();
-            Ok(ChildReport { child, request: 1, complete: true, files, failed: vec![], words: String::new(), attachments: (1..=5).map(att).collect() })
+            Ok(ChildReport { child, request: 1, complete: true, files, failed: vec![], words: String::new(), attachments: (1..=5).map(att).collect(), pending: 0, worker: false })
         }
         async fn attachment_media(&self, _: &AgentCtx, a: &mlc_protocol::Attachment) -> anyhow::Result<mlc_llm::MediaInput> {
             Ok(mlc_llm::MediaInput::new("image/png", a.name.clone(), vec![0u8; 100]))

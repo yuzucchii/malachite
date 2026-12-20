@@ -619,6 +619,13 @@ async fn an_image_childs_answer_is_cut_and_the_original_kept() {
     assert!(!o.is_error, "{o:?}");
     assert!(o.output.contains("- art/disc-2.png (PNG 400x300, transparent, ") && o.output.contains("uncut: art/disc-2-raw.png"), "{}", o.output);
     assert!(work.join("art/disc-2.png").exists());
+    // The report shows the cut, not the opaque original: its attachment is the transparent PNG on disk.
+    let Response::Messages(msgs) = env.c.call(Request::History { room: ann.room, before: None, limit: 50 }).await.unwrap() else { panic!() };
+    let report = msgs.iter().rev().find(|m| m.text().contains("Prompt: Again.")).expect("the report in Ann's room");
+    let shown: Vec<&Attachment> = report.parts.iter().filter_map(|p| if let Part::Attachment { attachment } = p { Some(attachment) } else { None }).collect();
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert_eq!((shown[0].name.as_str(), shown[0].mime.as_str()), ("disc-2.png", "image/png"));
+    assert_eq!(shown[0].size, std::fs::metadata(work.join("art/disc-2.png")).unwrap().len(), "the cut's bytes");
     env.daemon.shutdown().await;
 }
 

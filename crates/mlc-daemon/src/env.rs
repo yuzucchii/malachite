@@ -242,6 +242,8 @@ impl AgentEnv for DaemonEnv {
 
     async fn post_message(&self, ctx: &AgentCtx, room: Room, text: &str) -> Result<Message> {
         self.check_category(ctx, room)?;
+        // A finish summary answers the turn's input: noted now, while the turn still has it.
+        crate::spawn::note_finish(&self.core, ctx.agent, text);
         Ok(self.core.post_agent_message(ctx, room, text))
     }
 
