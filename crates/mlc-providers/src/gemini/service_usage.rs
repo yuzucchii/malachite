@@ -197,6 +197,14 @@ impl Enabler {
         if status == 401 {
             return answer(ApiEnableOutcome::NotSignedIn, "Your Google sign-in was refused. Run `agents-cli login -i` again.".into(), p, None);
         }
+        if reason == Some("SERVICE_DISABLED") || lower.contains("service usage api has not been used") || lower.contains("serviceusage.googleapis.com") && lower.contains("disabled") {
+            return answer(
+                ApiEnableOutcome::Failed,
+                format!("Malachite can't turn APIs on in project {p}: the Service Usage API is off there. Turn the Vertex AI API on in the console instead."),
+                p,
+                Some(console_link(VERTEX_API, p)),
+            );
+        }
         if status == 403 || gstatus == Some("PERMISSION_DENIED") {
             return answer(
                 ApiEnableOutcome::PermissionDenied,

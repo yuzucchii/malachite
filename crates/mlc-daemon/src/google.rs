@@ -143,7 +143,21 @@ pub(crate) async fn enable_api(core: &Arc<Core>, which: ProviderId) -> crate::co
             "{which} has no Google API to turn on: only {SLUG} (the Google sign-in) and the ADK agents that use it do."
         )));
     }
-    let answer = mlc_providers::gemini::service_usage::enable_vertex_api(&core.auth, Default::default()).await;
+    // Vertex itself answers first: when it does, the API is on, whatever Service Usage would say (that API can be
+    // off, or not readable by the owner's account, in a project where Vertex AI is on).
+    let probe = test_sign_in(core).await;
+    let answer = if probe.ok {
+        let project = core.auth.google_adc().credential().await.map(|c| c.project).unwrap_or_default();
+        mlc_protocol::keys::ApiEnable {
+            outcome: mlc_protocol::keys::ApiEnableOutcome::AlreadyOn,
+            message: format!("The Vertex AI API is already on in project {project}: Vertex answered."),
+            service: "aiplatform.googleapis.com".into(),
+            project,
+            link: None,
+        }
+    } else {
+        mlc_providers::gemini::service_usage::enable_vertex_api(&core.auth, Default::default()).await
+    };
     tracing::info!(outcome = ?answer.outcome, project = %answer.project, "the owner asked to turn the Vertex AI API on");
     if answer.is_on() {
         crate::providers::changed(core, &provider()).await;

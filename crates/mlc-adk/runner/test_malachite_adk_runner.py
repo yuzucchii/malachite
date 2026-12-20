@@ -266,7 +266,7 @@ class RunnerTest(unittest.TestCase):
         with open(self.out) as f:
             agent = json.load(f)
         self.assertEqual(agent["model"], "gemini-3.5-flash")
-        self.assertEqual(agent["retry"], {"attempts": 4, "initial_delay": 2, "max_delay": 20, "exp_base": 2, "http_status_codes": [429, 503]})
+        self.assertEqual(agent["retry"], {"attempts": 8, "initial_delay": 4, "max_delay": 60, "exp_base": 2, "http_status_codes": [429, 503]})
 
     def test_interrupt_uses_the_abort_signal_then_cancels(self):
         env = dict(self.env)

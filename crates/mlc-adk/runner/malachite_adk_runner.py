@@ -85,8 +85,8 @@ def thinking_kwargs(model, effort):
 
 
 # Google's 429s and 503s are retried by google-genai before a turn fails (like the direct Vertex route, G9):
-# 4 attempts, 2 s doubling to at most 20 s.
-RETRY = {"attempts": 4, "initial_delay": 2, "max_delay": 20, "exp_base": 2, "http_status_codes": [429, 503]}
+# 8 attempts, 4 s doubling to at most 60 s (about 4 minutes): a new project's shared Vertex quota throws bursts of 429s.
+RETRY = {"attempts": 8, "initial_delay": 4, "max_delay": 60, "exp_base": 2, "http_status_codes": [429, 503]}
 
 RATE_LIMITED = "Google is rate-limiting this project (429); it will retry on the next message."
 
