@@ -37,6 +37,9 @@ const REJECTED_KEY: &str = "OpenRouter rejected the API key";
 
 /// What a 403 means here: not a bad key (401) and not credits (402). The model's provider refused the request: either
 /// its content, or the ACCOUNT (a trivial request to the same provider is refused too).
+/// OpenRouter restricted the whole account from closed-weight models: no prompt or setting changes that.
+const CLOSED_WEIGHT_RESTRICTED: &str = "OpenRouter has restricted this account from closed-weight models (Anthropic, Google, OpenAI); open-weight models (DeepSeek, Qwen, Kimi, GLM, …) still work. Pick one of those or another provider; only OpenRouter support can lift it.";
+
 fn content_refusal(detail: &str) -> String {
     let detail: String = detail.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect();
     format!(
@@ -223,6 +226,9 @@ fn http_error(status: u16, retry_after: Option<&str>, body: &str) -> LlmError {
             let err = v.as_ref().and_then(|v| v.get("error"));
             let message = err.and_then(|e| e.get("message")).and_then(Value::as_str).unwrap_or("the request was refused");
             let who = err.and_then(upstream_detail).unwrap_or_default();
+            if message.contains("restricted from using closed-weight models") {
+                return LlmError::Http { status: 403, body: CLOSED_WEIGHT_RESTRICTED.into() };
+            }
             LlmError::Http { status: 403, body: content_refusal(&format!("{message}{who}")) }
         }
         404 if body.contains("data policy") || body.contains("guardrail") => LlmError::Http { status: 404, body: privacy_refusal(body) },
@@ -1058,6 +1064,7 @@ data: [DONE]\n\n";
                 "e/402" => (402, "", "application/json", r#"{"error":{"code":402,"message":"Insufficient credits. Add more using https://openrouter.ai/settings/credits"}}"#.to_string()),
                 "e/403" => (403, "", "application/json", r#"{"error":{"code":403,"message":"The request is prohibited due to a violation of provider Terms Of Service","metadata":{"provider_name":"Google AI Studio","raw":"PROHIBITED_CONTENT"}}}"#.to_string()),
                 "e/429" => (429, "Retry-After: 7\r\n", "application/json", r#"{"error":{"code":429,"message":"Rate limit exceeded"}}"#.to_string()),
+                "e/closed" => (403, "", "application/json", r#"{"error":{"code":403,"message":"Your account has been restricted from using closed-weight models (Anthropic, Google, and OpenAI) to comply with provider access policies. If you believe this is a mistake, please contact support with your proof of identity and provide details on your intended use."}}"#.to_string()),
                 "e/zdr" => (404, "", "application/json", r#"{"error":{"message":"0 endpoints out of 1 requested are available matching your guardrail restrictions and data policy. We removed them for the following reasons (an endpoint may have matched multiple reasons):\nZDR violation (account settings): 1 endpoint excluded; configurable at https://openrouter.ai/settings/privacy","code":404}}"#.to_string()),
                 "e/400" => (400, "", "application/json", r#"{"error":{"code":400,"message":"This endpoint's maximum context length is 8192 tokens. However, you requested about 9000 tokens"}}"#.to_string()),
                 _ => (502, "", "text/plain", "bad gateway".to_string()),
@@ -1074,6 +1081,7 @@ data: [DONE]\n\n";
         assert!(matches!(err("e/403").await, LlmError::Http { status: 403, body } if body.contains("Refused by the provider") && body.contains("Google AI Studio") && body.contains("The key works")));
         assert!(matches!(err("e/429").await, LlmError::RateLimited { retry_after_ms: Some(7000), .. }));
         assert!(matches!(err("e/400").await, LlmError::ContextOverflow(_)));
+        assert!(matches!(err("e/closed").await, LlmError::Http { status: 403, body } if body.contains("open-weight models") && !body.contains("reword")));
         assert!(matches!(err("e/zdr").await, LlmError::Http { status: 404, body } if body.contains("Zero Data Retention") && body.contains("openrouter.ai/settings/privacy")));
         assert!(matches!(err("e/other").await, LlmError::Http { status: 502, .. }));
     }
