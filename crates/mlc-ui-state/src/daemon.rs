@@ -43,6 +43,9 @@ pub struct DaemonOptions {
     /// Default: `mlc_protocol::paths::launch_agent_plist()`. Not required in
     /// `MLC_SUBZERO=inproc` test mode (only honoured with `MLC_HOME` set).
     pub launch_agent_plist: PathBuf,
+    /// Use an in-process sub-zero: the plist is not required. Default: [`inproc_mode`] (`MLC_SUBZERO=inproc` with
+    /// `MLC_HOME` set). Tests that check the refusal set it to `false`, so they pass whatever the environment says.
+    pub inproc_subzero: bool,
     /// How long each attempt waits for sub-zero's socket (launchd may still be starting it).
     pub subzero_wait: Duration,
     /// How long a request waits for a connection before failing.
@@ -63,6 +66,7 @@ impl Default for DaemonOptions {
             autostart: true,
             subzero_socket: mlc_protocol::paths::subzero_socket(),
             launch_agent_plist: mlc_protocol::paths::launch_agent_plist(),
+            inproc_subzero: inproc_mode(),
             subzero_wait: Duration::from_secs(5),
             connect_wait: Duration::from_secs(15),
             ping_interval: Duration::from_secs(3),
@@ -229,7 +233,7 @@ fn refusal(e: &SubzeroMissing) -> String { format!("Malachite refuses to run wit
 
 /// Connect to sub-zero or explain why Malachite refuses to run.
 async fn require_subzero(opts: &DaemonOptions) -> Result<SzClient, SubzeroMissing> {
-    if !inproc_mode() && !opts.launch_agent_plist.is_file() {
+    if !opts.inproc_subzero && !opts.launch_agent_plist.is_file() {
         return Err(SubzeroMissing::NotInstalled { plist: opts.launch_agent_plist.clone() });
     }
     let deadline = tokio::time::Instant::now() + opts.subzero_wait;

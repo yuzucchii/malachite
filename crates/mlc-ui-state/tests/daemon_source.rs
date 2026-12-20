@@ -138,6 +138,8 @@ fn opts(dir: &Path) -> DaemonOptions {
         autostart: false,
         subzero_socket: dir.join("sz.sock"),
         launch_agent_plist: dir.join("dev.malachite.subzero.plist"),
+        // Never the in-process sub-zero, even when the environment has `MLC_SUBZERO=inproc`.
+        inproc_subzero: false,
         subzero_wait: Duration::from_millis(300),
         connect_wait: Duration::from_secs(10),
         ping_interval: Duration::from_millis(100),
