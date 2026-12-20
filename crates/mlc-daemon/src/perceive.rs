@@ -22,6 +22,7 @@
 
 pub mod audio;
 pub(crate) mod cache;
+pub mod cutout;
 pub mod image;
 pub mod office;
 pub mod pdf;
