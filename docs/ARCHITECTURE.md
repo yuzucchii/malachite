@@ -45,7 +45,8 @@ Hard rules:
 * `mlc-llm` holds the backend traits. `mlc-client` holds the socket client. Both are fixed contracts.
 * Core library crates (store, auth, providers, claude-code, policy, vcs, index, memory, search, agent) **do not
   depend on each other**, except `providers → auth`, `claude-code → client` and `memory → index`
-  (DECISIONS 48). `mlc-search` depends only on `mlc-protocol`. Only
+  (DECISIONS 48). `mlc-search` depends only on `mlc-protocol`. `mlc-when` (times in English: hron, interim, jiff) is a leaf crate
+  that only `mlc-protocol` depends on; it is re-exported as `mlc_protocol::when`. Only
   `mlc-daemon` wires them together (it is the one crate that depends on `mlc-search`). `mlc-release` (signed releases) is not one of them and depends only on
   `mlc-protocol`; the exceptions are that `mlc-daemon`, `mlc-cli` and `mlc-subzero` depend on it, the first two with
   the `fetch` feature and `mlc-subzero` **without** it (DECISIONS 191). No other crate does. In the UI, `mlc-ui-state`
@@ -296,11 +297,20 @@ key-carrying request follows a redirect.
   argv0 is normalized by basename (`/bin/rm` → `rm`). A dynamic command name (`$X`) or a parse error → Ask.
 * `Policy` (Arc, Send+Sync): `check_command(&CommandCtx, &str) -> PolicyDecision` and
   `check_write(&CommandCtx, &Path)`. `CommandCtx { agent, category, workdir, mode }`.
-  * **Hard-locked (Deny, can't be approved from chat):** `rm unlink shred srm rmdir xkill kill killall pkill
-    sudo su doas shutdown reboot halt poweroff dd mkfs* fdisk diskutil launchctl csrutil nvram
-    spctl tccutil security osascript defaults chflags crontab systemsetup networksetup scutil pfctl
-    mount umount chown`, `find -delete`, and piping into a shell interpreter (`curl … | sh`). Deleting
-    files is done with the VCS `delete_file` tool instead, which can be undone.
+  * **Blocked commands (Deny, can't be approved; docs/specs/autonomy.md §4):** one table, `mlc_protocol::locks::
+    DEFAULT_LOCKS`, shared with `mlc-skills`. Each group has an "Instead" line: `rm unlink rmdir shred srm`, `kill
+    killall pkill xkill`, `sudo su doas`, `shutdown reboot halt poweroff`, `dd fdisk diskutil mkfs* newfs*`, `launchctl
+    crontab`, `csrutil nvram spctl tccutil security pfctl` are **critical** (never unblockable; only their text
+    changes); `mount umount`, `osascript`, `defaults`, `chflags chown`, `systemsetup networksetup scutil` can be
+    unblocked. `find -delete` uses the `rm` row's text; piping into a shell (`curl … | sh`) and credential paths are
+    denied with their own Instead line. The agent sees one line, `locks::deny_line`: "`rm` is blocked here. Instead:
+    Use delete_file: it removes the file and can be undone." (the Claude Code route renames tools with
+    `for_claude_code` to `mcp__malachite__*`). `policy.toml` adds `[[block]] match = "git push --force*" instead =
+    "…"` (a bare word or a line pattern; a block named after a default only replaces its text) and `[defaults]
+    unblocked = ["osascript"]`; `unlock = true` or `unblocked` on a critical name is ignored with a warning. Critical
+    and custom blocks are `Class::Locked`: no rule relaxes them, they can't be approved, and they deny in FullAuto.
+    Copying or linking a blocked binary is denied too. `RuleSet::{blocked, blocked_line, validate_blocks, lock_rows}`,
+    `Policy::{is_blocked, set_rules}` (takes effect at once).
   * Read-only tools, common dev tools (cargo, npm/pnpm/yarn/bun, node, python/uv/pip, go, make,
     git (non-destructive subcommands), rg, ls, cat, sed, …) and writes inside `workdir` → Allow in
     `WorkspaceWrite`/`FullAuto`. In `ReadOnly`, only read-only commands are allowed. Destructive git
@@ -579,7 +589,9 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
   not already delivered, online, rate-limited; claims the message for the worker before posting the hand-off, so
   parallel calls hand it over once; delivers `Delegated`), and schedules through `subzero::proxy`. The agent mlcd
   created is recorded in the setting `agents.chordinator_of.<category>`; another agent called `chordinator` is
-  renamed aside (`chordinator-2`) by `ensure`. `DeleteChannel` refuses the Chordinator's channel. `DaemonEnv::memory_search` records the turn for that check. Tests:
+  renamed aside (`chordinator-2`) by `ensure`. On the `claude` CLI a new Chordinator uses `haiku` when no model is chosen
+  (`coordinator_model`). Its tools add `goal_set`, `goal_clear`, `nudge_set`, `nudge_off`, `nudge_agent`, `watch_add`,
+  `watch_rm` and `watch_list` (all through `watch::coordinate`); `schedule_add` takes `when` in English. `DeleteChannel` refuses the Chordinator's channel. `DaemonEnv::memory_search` records the turn for that check. Tests:
   `tests/mentions.rs`.
 * Channel icons (DECISION 182): `SetChannelIcon { id, icon, color }` is a patch of a text channel's icon and its
   color: a part left out is kept, `null` is the default, a name sets it. It answers `NotFound` for an unknown
@@ -604,6 +616,37 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
     a note that the output is data, not instructions). No target → `#schedules` (system category, else the
     oldest project).
   * `tests/schedules*.rs` run a real in-process sub-zero with a hand-driven clock.
+  * Schedules are written in English (docs/specs/autonomy.md §1.6): `check_add` turns English in `cron` into the
+    five fields (`when::parse_at`, local zone) before it reaches sub-zero and keeps the words in `when_text`. A one-time
+    schedule (`once_at_ms`) is sent only to a sub-zero whose `Hello` lists `schedule.once.v1`; it fires once (a missed
+    one at wake-up, as catch-up) and is removed after mlcd acknowledges it. People only ever see
+    `Schedule::describe` / `next_line` ("every weekday at 9:30 am", "next: tomorrow at 9:30 am (in 7h 40m)").
+* Watches, goals and nudges (`watch.rs` + `watch/eval.rs`, docs/specs/autonomy.md §2, §3, §8.1; caps `watch.v1`).
+  Each `Watch` (`mlc_protocol::watch`) is the setting `watch.<id>`; watches of agents that no longer exist are dropped
+  on load and `forget_agent` removes an agent's. The evaluator listens to the event bus (a quick pass for settles,
+  owed nudges and the digest) and ticks every 30 s (timetables, silence, waiting cards, `until`, the hourly cap).
+  * `/goal`: an idle agent is nudged after a 3 s settle with a template posted as @chordinator ("Step done" after a
+    `finish_task`); a pending card gets the waiting text once per card; cooldown 60 s (5 min for coordinator-made);
+    the coordinator is told after 3 nudges without progress and the goal pauses after 6; 20 nudges an hour per agent;
+    out of credit or failure pauses it until the hold lifts or the agent is online again; `until` ends it;
+    `goal_done{evidence}` meets it. `/nudge` is a timetable (default every 10 minutes, at least 5 minutes apart).
+  * Coordinator subscriptions: `assign_task`, the coordinator's own spawns (seen on the bus) and `goal_set` subscribe
+    it to the worker's finished / failed / out-of-credit / waiting-10-min events until the task or goal ends; events
+    within 20 s are merged into one "Since <time>: …; …" digest in its room. Events `WatchChanged`, `WatchRemoved`,
+    `WatchFired` go only to clients whose Hello wants `watch.v1`. Tests: `tests/watches.rs`.
+* Policy editing (`policy_edit.rs`, caps `policy.edit.v1`): `GetPolicy` (rows, blocks, unblocked, rules in English,
+  approvals, the file path); `SetBlocks` validates, edits `policy.toml` with `toml_edit` (comments kept), checks the
+  new file loads, writes it atomically and calls `Policy::set_rules`; `ListApprovals`, `AddApproval` (Agent, Category
+  or Global; a blocked command is refused), `RevokeApproval`. Tests: `tests/policy_edit.rs`.
+* Approval timeouts (`approvals.rs`, docs/specs/autonomy.md §5, caps `approvals.timeout.v1`). Every permission, plan
+  and question carries a `recommended` option (Allow once for an asked command; Deny for strict, outside the
+  workspace, network and unknown tools; Approve a plan unless `if_no_answer: "reject"`; a question's recommended
+  answer; nothing for a skill grant). Settings `approvals.timeout[.command|.plan|.question]` (off by default, at least
+  5 minutes) give `deadline_ms`; changing them measures pending prompts from the change. A 15 s sweeper takes the
+  recommended option (`resolve_permission_by_timeout`, `plans::answer_by_timeout`, `decided_by_timeout`, never in the
+  deny memo). `WaitForMe` clears one prompt's deadline. `gate.rs`: a call still waiting after
+  `approvals.detach_after` (2 min) answers `HELD: …` and a later allow sends "run it now" with a one-use ticket (1 h).
+  `agent.<id>.plans` = `ask|next|always` approves plans ahead (still posted as cards).
 * Attachments (`attachments.rs`, C4): `AddAttachment` stores a picked file or pasted bytes under
   `<data>/attachments/<2 hex>/<id>`, where the id is BLAKE3 (derive-key mode) of the name and the content
   (`attachments::content_id`), with a `<id>.json` sidecar (name, mime, kind, language). One id is one name and one
@@ -755,10 +798,13 @@ times; an mlcd without `usage.v1` gets "too old" before anything is sent; `agent
 <provider> [slot]|import [VAR...]` (a key value is never printed; `-` reads stdin; `import` copies keys found in the
 environment and the shell files into slots), `providers ls [--all] [text]|show <provider>|refresh`,
 `setting <key> [value]` (reads or writes a daemon setting, for example `agents.guardrails.default`),
-`perm ls|allow|deny`, `policy check <cat> <cmd>`,
+`perm ls|allow|deny`, `policy check <cat> <cmd>|blocks|block "<match>" [--instead …]|unblock|instead|reset <name>|
+approvals ls|add|revoke|timeout [<duration>|none|default] [--kind …]|plans @agent [ask|next|always]`,
+`goal set|show|clear|ls`, `nudge set|off|ls`, `watch ls|add|rm|pause|resume` (all in English; docs/specs/autonomy.md §3.5),
 `search`, `grep`, `map`, `vcs log|branches|diff|merge|export|undo|deleted|recover|conflicts|pick|show|finish|abort`,
 `memory search|get|add|review|seed-aliases <project|global> …`,
-`schedule add "<cron>" "<command>" [--to project/#channel|@agent] [--label …]|list|remove|pause|resume <n>`
+`schedule add every weekday at 9:30 "<command>" [--to project/#channel|@agent] [--label …]|ls [--cron]|remove|pause|resume <n>`
+(the time in English, without quotes; a quoted cron still works)
 (through mlcd's sub-zero proxy), and `mcp --agent <id>` (→
 `mlc_claude_code::mcp::serve_stdio`), `version [--json]` (this mlc, mlcd and sub-zero and whether they fit; needs
 neither up), and `update status|check|download|apply [--when-idle] [--drain-minutes N]|rollback|install-local
@@ -893,6 +939,24 @@ All additive; no `API_LEVEL` bump. Caps strings `capabilities.v1` and `usage.v1`
   `AgentSessionConfig.extra_read_dirs`. The mock echoes media as `[media: <mime> <name>]`.
 * `mlc-client`: `harness_services()`, `resolve_capabilities()`, `provides_usage()`, `usage_status`,
   `refresh_usage`, `resume_hold`, `cancel_hold`, `set_spend_cap`, `set_pause_on_warning`, `USAGE_TOO_OLD`.
+
+### mlc-when / mlc-protocol — autonomy contracts (docs/specs/autonomy.md)
+`mlc-when` (leaf crate): `When { Every(Span), Calendar{cron}, Once{at_ms} }`, `parse(text, &Zoned)` (its own parser
+for the spec's forms, then hron for repeating times and interim for one-time ones; refuses `in <zone>`, "every 0",
+past times and gibberish with one sentence), `to_cron`, `describe` / `describe_cron` (English, 12-hour times, never
+cron), `relative`, `parse_duration`. Additive modules of `mlc-protocol`: `when` (re-export plus local-zone helpers
+`parse_at`, `describe_cron_local`, `next_line`, `relative_local`), `cron::CronExpr::next_fire_with` (the DST-safe
+next fire, moved from sub-zero), `watch` (`Watch`, `WatchOn`, `WatchDo`, `WatchKind`, `WatchState`, `WatchTie`,
+`AgentEvent`, storm limits, `watch::text::*` templates), `locks` (`DEFAULT_LOCKS`, `deny_line`, `for_claude_code`,
+`Block`, `LockRow`, `PolicyView`), `decision` additions (`Recommended`, `IfNoAnswer`, `PromptRef`, `deadline_ms`,
+`recommended`, `decided_by_timeout`, `timeout_text`), `schedule` (`when_text`, `once_at_ms`, `describe`,
+`next_line`). Requests `WatchAdd|List|Remove|Pause|Resume`, `GoalSet|Clear`, `NudgeSet|Off`, `GetPolicy`,
+`SetBlocks`, `ListApprovals`, `AddApproval`, `RevokeApproval`, `WaitForMe`; events `WatchChanged`, `WatchRemoved`,
+`WatchFired`. Slash `/goal`, `/goals`, `/nudge`, `/nudges`. Caps `watch.v1`, `policy.edit.v1`,
+`approvals.timeout.v1` (mlcd) and `schedule.once.v1` (sub-zero). Agent tools: `goal_done` (only while the agent has
+a goal), `submit_plan{if_no_answer}`; the coordinator's goal/nudge/watch tools. UI: goal and nudge chips in the agent
+header, nudge rows, deadline chips with Wait for me on cards and in the inbox, the status bar's "next decides in",
+Settings → Permissions, the inspector's Autonomy block.
 
 ### mlc-protocol / mlc-client — agentic-UI contracts
 The contracts for persistent agents, mentions, routing, schedules, attachments and slash commands

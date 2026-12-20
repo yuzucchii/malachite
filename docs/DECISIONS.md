@@ -1518,3 +1518,77 @@ first design. Numbers 200 and up are reserved for the providers work.
      give a region, pick fewer subjects or shrink the image. A PNG with an alpha channel or `tRNS` counts as
      transparent in reports even if every pixel is opaque (the daemon has no PNG decoder); the UI measures the real
      share.
+
+### Autonomy: goals, nudges, English schedules, blocked commands, approval timeouts (taken without the owner, 2026-12-20; docs/specs/autonomy.md §7)
+
+282. **Times in English live in a new leaf crate, `mlc-when`** (hron, interim and jiff only), re-exported by
+     mlc-protocol as `when`. Slash parsing in the protocol needs it, and the three libraries stay behind one API.
+283. **`CronExpr` stays the only evaluator for repeating timetables.** hron only parses and describes, because its next
+     time is in UTC. The daylight-saving-safe next-fire code moved from sub-zero to `CronExpr::next_fire_with`.
+284. **Every time means the Mac's local zone.** An explicit `in <zone>` is refused, and one-shots are stored as
+     instants.
+285. **A raw cron string is never shown to a person.** The only exceptions are `mlc schedule ls --cron` and a tooltip.
+286. **Times of day are shown in the 12-hour form ("9:30 am").**
+287. **Schedules gain one-time runs** (`once_at_ms`, caps `schedule.once.v1`), which are removed after they run.
+     Existing `schedules.toml` files need no migration.
+288. **Watches and nudges run in mlcd, never in sub-zero.** They are stored as settings keys `watch.<id>`, with no new
+     table.
+289. **A goal nudge comes from a daemon template, posted as @chordinator, at once and without tokens.** The coordinator
+     LLM is woken only after 3 nudges without progress, or when asked.
+290. **Coordinator goal and nudge tools need no owner approval.** They only send messages and have a 5-minute floor.
+291. **`finish_task` never ends a goal.** Only `goal_done{evidence}`, the owner, `until`, or a pause does.
+292. **Storm limits:** a 1 min cooldown (5 min for watches the coordinator made), 20 nudges an hour per agent, the
+     coordinator told after 3 nudges without progress, and a pause after 6.
+293. **An agent waiting on the owner gets at most one "keep working on other parts" nudge per card**, and never a
+     retry prompt.
+294. **The slash table (DECISIONS 209) is unfrozen for `goal`, `goals`, `nudge` and `nudges`.** `/schedule add` takes
+     English without quotes.
+295. **The default blocked list moves to `mlc_protocol::locks`**, one table shared by policy and skills, each entry
+     with a replacement line.
+296. **Critical defaults (deleting, killing, admin, disks/boot, persistence, security) can't be unblocked**, and
+     `unlock = true` on them is now ignored. Only their replacement text can change.
+297. **The agent's deny line is folded into `PolicyDecision::Deny{reason}`**, with no new wire field. The delete_file
+     sentence is no longer added to every deny.
+298. **"Nudge" now means the autonomy feature.** The guard's after-call advice is called "tool hint" in docs; the code
+     names are unchanged.
+299. **The approval timeout is off by default.** The suggested value is 30 minutes and the minimum is 5. Turning it on
+     measures pending prompts from that moment.
+300. **The recommended option for an asked command is Allow once.** Strict, outside-the-workspace, network and
+     unknown-tool prompts recommend Deny. Plans recommend Approve unless the agent sets `if_no_answer: "reject"`.
+301. **Skill grants and merge prompts are never decided by timeout.**
+302. **A tool call still waiting after 2 minutes returns HELD to the agent**, so it keeps working. A later allow sends
+     "run it now" and a one-use ticket valid for 1 hour.
+303. **Plans can be pre-approved per agent (`ask|next|always`).** Pre-approved plans are still posted as cards.
+304. **Out of credit or failed agents are never nudged.** Their goals pause and resume when the hold lifts.
+305. **Setting a goal turns an offline agent on.**
+
+### Autonomy: the coordinator runs the swarm (owner, 2026-12-20; docs/specs/autonomy.md §8)
+
+306. **More agent events: `agent_online`, `agent_offline` and `agent_finished`** (a `finish_task` post; `agent_idle
+     {finished}` stays).
+307. **The coordinator subscribes itself** with `watch_add{agent, on, note?}` / `watch_rm{id}` (`WatchDo::TellCoordinator`,
+     the 5-minute floor and caps apply), and is subscribed automatically to `agent_finished`, `agent_failed`,
+     `agent_out_of_credit` and `agent_waiting_approval{10 min}` of an agent it hands work to (`assign_task`, its own
+     `spawn_agent`, `goal_set`) until that task or goal ends.
+308. **Events for the coordinator within 20 s are merged into one digest message** ("Since 1:40 pm: …; …"), built from
+     templates, so a busy swarm costs one turn per burst.
+309. **A new @chordinator on the `claude` CLI uses `haiku` when no model is chosen**; other providers keep their default.
+     Its prompt is rewritten for the digest loop, with the owner's fallback rule (a worker out of credit or failed
+     twice: `goal_set` on the named fallback agent with "merge <branch> first").
+310. **Every worker preset gets a short "Parallel work" block**: independent requests go out together (unwaited
+     `ask_child`, several helpers), and on a rate limit it waits and retries one at a time.
+311. **New setting `helpers.image_maker` = `auto` | `{provider, model}` | `off`**, checked like `helpers.vision` (must make
+     images), picked in Settings → Models next to the vision helper.
+
+### Autonomy build (taken without the owner, 2026-12-20)
+
+312. **`AgentEnv::submit_plan_with(ctx, plan, if_no_answer)` carries a plan's `if_no_answer`** instead of a new
+     `PlanInput` field, so struct literals in UI and CLI tests keep compiling.
+313. **Owner-facing goal notices ("paused", "stopped", "capped", "time ran out") are System messages in the agent's
+     room**; the approvals inbox shows a paused goal as a notice with "Resume goal", derived from the watch's state.
+314. **Nudge messages carry no marker**; the UI recognises them by the daemon's templates.
+315. **Resuming a paused one-time schedule whose time has passed runs it at once, marked catch-up.**
+316. **The Wait for me memory is in-process only**: after an mlcd restart a later timeout setting change gives that
+     prompt a deadline again.
+317. **The agent inspector has an Autonomy block**: goal and nudge chips in English, the agent's other watches, and
+     "Plans from this agent: Ask me / Approve the next one / Always approve".
