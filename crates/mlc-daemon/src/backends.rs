@@ -142,10 +142,19 @@ fn hosted_backends(auth: &AuthManager, src: &Sources<'_>) -> Vec<(ProviderId, Ba
         }
         // xAI and OpenRouter have their own backends, which a catalog row must not shadow.
         let provider = ProviderId::from_slug(&row.slug);
-        if !matches!(provider, ProviderId::Hosted(_)) || !has_usable_key(auth, &provider, row, src) {
+        if !matches!(provider, ProviderId::Hosted(_)) {
             continue;
         }
-        ensure_auth_config(auth, &provider, row);
+        if row.uses_google_adc() {
+            // The Google sign-in (gemini.md §5): registered while signed in, never because of a key. No network here.
+            if row.is_adk_backend() || !crate::google::signed_in(auth) {
+                continue;
+            }
+        } else if !has_usable_key(auth, &provider, row, src) {
+            continue;
+        } else {
+            ensure_auth_config(auth, &provider, row);
+        }
         let entry = match (src.base_url)(&row.slug).and_then(|u| accepted_base_url(&u)) {
             Some(url) if url != direct.base_url => with_base_url(row, url),
             _ => row,
@@ -217,6 +226,7 @@ pub(crate) fn load_custom(store: &mlc_store::Store) -> Vec<CustomProviderConfig>
 /// Rebuild the backend map (after `providers.custom`, a key or a base URL changed).
 pub(crate) fn reload_backends(core: &Core) {
     install_shell_key_policy(&core.auth, &core.store);
+    crate::google::install_settings(&core.auth, &core.store);
     let custom = load_custom(&core.store);
     let base_url = |slug: &str| match core.store.get_setting(&base_url_setting(slug)) {
         Ok(Some(serde_json::Value::String(s))) => Some(s),
@@ -243,6 +253,11 @@ pub(crate) fn auth_status(core: &Core) -> Vec<AuthStatus> {
         None => "The `claude` CLI was not found. Install Claude Code and sign in with `claude`.".to_string(),
     };
     out.push(AuthStatus { provider: ProviderId::ClaudeCode, state: AuthState::External { detail } });
+    // The Google sign-in is listed whether or not it is there: signed in as "you@x · project p", signed out, or what
+    // is wrong with the file or the project (gemini.md §5).
+    let google = crate::google::provider();
+    out.retain(|s| s.provider != google);
+    out.push(core.auth.status_of(&google));
     let mut extra: Vec<ProviderId> = core
         .backends
         .read()
@@ -444,6 +459,47 @@ mod tests {
         // A sandbox daemon does not look at the environment at all, switched on or not.
         a.set_process_env_keys(false);
         assert!(!build_backends_with(&cfg, &a, &[], &src).contains_key(&hosted));
+    }
+
+    /// An auth manager whose Google sign-in reads only `adc` (a fake file) and never the machine's own.
+    fn google_auth(adc: Option<&std::path::Path>) -> AuthManager {
+        let a = auth();
+        let adc = adc.map(|p| p.display().to_string());
+        a.google_adc().set_env(Some(Arc::new(move |k: &str| match k {
+            "MLC_HOME" => Some("/nonexistent/mlc-test-home".into()),
+            "MLC_GOOGLE_ADC" => adc.clone(),
+            _ => None,
+        })));
+        a
+    }
+
+    #[test]
+    fn the_google_sign_in_registers_its_backend_only_while_signed_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("adc.json");
+        std::fs::write(&file, r#"{"type":"authorized_user","client_id":"cid","client_secret":"fake-secret","refresh_token":"fake-refresh","quota_project_id":"fake-project-1"}"#).unwrap();
+        let cfg = DaemonConfig::with_data_dir(dir.path().join("h"));
+        let src = |a: &AuthManager| build_backends_with(&cfg, a, &[], &Sources { rows: mlc_protocol::providers::catalog(), env: &|_| None, home: None, base_url: &|_| None });
+        let cloud = crate::google::provider();
+        let adk = ProviderId::Hosted(mlc_protocol::providers::GOOGLE_ADK.into());
+
+        let signed_in = google_auth(Some(&file));
+        assert!(crate::google::signed_in(&signed_in));
+        let map = src(&signed_in);
+        assert!(matches!(map.get(&cloud), Some(Backend::Chat(_))), "signed in: Gemini on Vertex AI");
+        assert!(!map.contains_key(&adk), "the ADK agent row is not a chat backend");
+        assert!(signed_in.config(&cloud).is_none(), "no key config for a sign-in");
+
+        // No file at all (a sandbox without the override): signed out, no backend.
+        let out = google_auth(None);
+        assert_eq!(out.google_adc().status(), AuthState::SignedOut);
+        assert!(!src(&out).contains_key(&cloud));
+        // A file that is not a user sign-in: an error, no backend.
+        let sa = dir.path().join("sa.json");
+        std::fs::write(&sa, r#"{"type":"service_account","client_email":"x@y","private_key":"k"}"#).unwrap();
+        let bad = google_auth(Some(&sa));
+        assert!(matches!(bad.google_adc().status(), AuthState::Error { .. }));
+        assert!(!src(&bad).contains_key(&cloud));
     }
 
     #[test]

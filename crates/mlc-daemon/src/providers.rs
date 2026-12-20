@@ -195,6 +195,8 @@ fn build_state(core: &Core, ctx: &Ctx, spec: &Spec) -> ProviderState {
         ProviderId::OpenAi => Reach::Subscription,
         ProviderId::ClaudeCode => Reach::Cli,
         ProviderId::Custom(_) => Reach::Custom,
+        // The Google sign-in (gemini.md §2, G2): a sign-in, never a key.
+        id if crate::google::is_google_cloud(id) => Reach::Subscription,
         _ if has_direct && (usable_key || self_hosted) => Reach::Direct,
         _ if spec.kind.has_agent_models() && ctx.openrouter_key => Reach::Gateway,
         _ => Reach::Unavailable,
@@ -215,6 +217,7 @@ fn note_for(core: &Core, spec: &Spec, reach: Reach, keys: &ProviderKeys, has_dir
         },
         (ProviderId::ClaudeCode, _) => "Runs through the official `claude` CLI and your own `claude` login. An Anthropic API key is a separate provider (hosted:anthropic).".into(),
         (ProviderId::Custom(_), _) => "A custom OpenAI-compatible endpoint.".into(),
+        (id, _) if crate::google::is_google_cloud(id) => crate::google::note(&core.auth),
         _ if matches!(spec.kind, ProviderKind::Media | ProviderKind::Embedding | ProviderKind::Other) => {
             "Keys can be kept here; agents do not run on this provider's models.".into()
         }
@@ -285,6 +288,8 @@ fn is_configured(core: &Core, s: &ProviderState) -> bool {
 }
 
 async fn list(core: &Arc<Core>, include_non_chat: bool) -> RpcResult<Response> {
+    // A Google sign-in made since the last look registers its backend now (gemini.md §5).
+    crate::google::recheck(core);
     let c = core.clone();
     let mut states = blocking(move || {
         let ctx = Ctx::load(&c);
@@ -325,7 +330,7 @@ async fn state_of(core: &Arc<Core>, id: &ProviderId) -> RpcResult<ProviderState>
 }
 
 /// After a change: the backends see the new keys, and everybody is told.
-async fn changed(core: &Arc<Core>, id: &ProviderId) {
+pub(crate) async fn changed(core: &Arc<Core>, id: &ProviderId) {
     crate::backends::reload_backends(core);
     // Usage is booked per key: the active one may be another now.
     crate::usage::forget_accounts(core, id);
@@ -484,6 +489,9 @@ fn clean_base_url(raw: &str) -> Result<String, String> {
 // ───────────────────────────── key requests ─────────────────────────────
 
 async fn set_key(core: &Arc<Core>, provider: ProviderId, slot: Option<KeyId>, label: Option<String>, key: String, activate: bool) -> RpcResult<Response> {
+    if crate::google::is_google_cloud(&provider) {
+        return Err(RpcError::bad_request(mlc_auth::google_adc::SET_KEY_REFUSED));
+    }
     let spec = keyed_spec(core, &provider)?;
     let key = clean_key(&key)?.to_string();
     let label = clean_label(label)?;
@@ -749,6 +757,10 @@ fn search_outcome(r: Result<mlc_search::Result<String>, tokio::time::error::Elap
 }
 
 async fn test_key(core: &Arc<Core>, provider: ProviderId, slot: Option<KeyId>) -> RpcResult<Response> {
+    if crate::google::is_google_cloud(&provider) {
+        // "Test sign-in" (gemini.md §4): shown, not stored on a slot (the row has none).
+        return Ok(Response::KeyChecked(crate::google::test_sign_in(core).await));
+    }
     let spec = keyed_spec(core, &provider)?;
     let c = core.clone();
     let ctx = blocking(move || Ok(Ctx::load(&c))).await?;

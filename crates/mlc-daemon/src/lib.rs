@@ -36,6 +36,7 @@ mod env;
 mod files; // GUI port: read-only project files (ListFiles, ReadFile, Outline)
 mod fire; // providers §11: letting agents go
 mod fork; // GUI port: ForkRoom
+mod google; // gemini.md §5: hosted:google-cloud, the Google sign-in
 mod gate; // skills spec §7: the permission gate (dedupe, deny memo, retry stop)
 mod guardrails; // providers §7: which preset an agent runs with
 /// Automatic storage upkeep. Public only so its schedule can be tested (`tests/gc.rs`).

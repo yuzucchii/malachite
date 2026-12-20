@@ -66,6 +66,8 @@ fn refresh_is_off(core: &Core) -> bool { matches!(core.store.get_setting(REFRESH
 pub(crate) fn start(core: &Arc<Core>) {
     // Base-URL overrides live in the settings table, which the registry built in `Daemon::start` has not seen.
     crate::backends::reload_backends(core);
+    // The Google sign-in can appear after a login: looked at every 5 minutes (gemini.md §5).
+    crate::google::start(core);
     if refresh_is_off(core) {
         return;
     }

@@ -35,8 +35,9 @@ pub(crate) const WAIT: Duration = Duration::from_millis(2000);
 /// PDF text is extracted with macOS PDFKit through JavaScript for Automation (§5).
 const OSASCRIPT: &str = "/usr/bin/osascript";
 
-/// The direct Google providers whose Flash models the automatic helper prefers (fast, cheap, they see and hear).
-const GOOGLE_DIRECT: [&str; 2] = ["google-vertex", "google-ai-studio"];
+/// The direct Google providers whose Flash models the automatic helper prefers (fast, cheap, they see and hear), the
+/// Google sign-in first (gemini.md §5, G11), then the two key rows.
+const GOOGLE_DIRECT: [&str; 3] = ["google-cloud", "google-vertex", "google-ai-studio"];
 
 const BRAVE_SLUG: &str = "brave-search";
 const FIRECRAWL_SLUG: &str = "firecrawl";
@@ -224,8 +225,11 @@ fn label_of(m: &ModelInfo) -> String {
 
 fn helper_model(m: &ModelInfo) -> HelperModel { HelperModel::new(m.provider.clone(), m.id.clone()).with_label(label_of(m)) }
 
-/// A model the automatic choices may pick: not the mock, not a rate-limited `:free` variant.
-fn automatic(m: &ModelInfo) -> bool { m.provider != crate::backends::mock_provider() && !m.id.ends_with(":free") }
+/// A model the automatic choices may pick: not the mock, not a rate-limited `:free` variant, not an ADK agent (a whole
+/// agent process, not a helper; gemini.md §10).
+fn automatic(m: &ModelInfo) -> bool {
+    m.provider != crate::backends::mock_provider() && !m.id.ends_with(":free") && m.provider != ProviderId::Hosted(mlc_protocol::providers::GOOGLE_ADK.into())
+}
 
 /// Answers in text (an empty list is unknown, taken as text).
 fn writes_text(m: &ModelInfo) -> bool { m.caps.output_modalities.is_empty() || m.caps.output_modalities.iter().any(|o| o.trim().eq_ignore_ascii_case("text")) }
@@ -235,16 +239,17 @@ fn reads_natively(m: &ModelInfo, cap: Capability) -> bool {
     capability::model_facts(&m.provider, &m.caps).has(cap) == Some(true) && capability::carries(&m.provider).takes(cap)
 }
 
-/// Preference of §6: Google Flash models first (direct, then through OpenRouter), then OpenRouter, then the other
-/// providers, the `claude` CLI last.
+/// Preference of §6 and gemini.md §5 (G11): Google Flash models first (on the Google sign-in, then on a Google key,
+/// then through OpenRouter), then OpenRouter, then the other providers, the `claude` CLI last.
 fn helper_tier(m: &ModelInfo) -> u8 {
     let flash = m.id.to_ascii_lowercase().contains("flash");
     match &m.provider {
-        ProviderId::Hosted(slug) if flash && GOOGLE_DIRECT.contains(&slug.as_str()) => 0,
-        ProviderId::OpenRouter if flash && m.id.to_ascii_lowercase().starts_with("google/") => 1,
-        ProviderId::OpenRouter => 2,
-        ProviderId::ClaudeCode => 4,
-        _ => 3,
+        ProviderId::Hosted(slug) if flash && slug == GOOGLE_DIRECT[0] => 0,
+        ProviderId::Hosted(slug) if flash && GOOGLE_DIRECT.contains(&slug.as_str()) => 1,
+        ProviderId::OpenRouter if flash && m.id.to_ascii_lowercase().starts_with("google/") => 2,
+        ProviderId::OpenRouter => 3,
+        ProviderId::ClaudeCode => 5,
+        _ => 4,
     }
 }
 
@@ -284,8 +289,8 @@ fn auto_helper<'a>(models: impl Iterator<Item = &'a ModelInfo>, kind: HelperKind
 }
 
 /// The model that makes images (reached by spawning an agent on it): the route of [`helper_tier`] first (a Google
-/// model on the owner's own Google key before the same model through OpenRouter, which may refuse Google models on
-/// the owner's account), then the cheapest.
+/// model on the owner's Google sign-in, then on a Google key, before the same model through OpenRouter, which may
+/// refuse Google models on the owner's account), then the cheapest.
 fn image_maker<'a>(models: impl Iterator<Item = &'a ModelInfo>) -> Option<HelperModel> {
     models
         .filter(|m| automatic(m) && capability::model_facts(&m.provider, &m.caps).has(Capability::ImageOut) == Some(true))
@@ -742,6 +747,36 @@ mod tests {
         // The mock makes nothing for real.
         let mock = [m(crate::backends::mock_provider(), "mock-image", TEXT, &["image"], Some(0.0))];
         assert_eq!(image_maker(mock.iter()), None);
+    }
+
+    #[test]
+    fn the_google_sign_in_comes_before_the_google_keys_before_openrouter() {
+        // gemini.md §5 (G11): Flash helpers and image makers go to the signed-in provider first, even when dearer.
+        let mut all = market();
+        all.push(m(hosted("google-cloud"), "gemini-3.5-flash", SEES_HEARS, TEXT, Some(5.0)));
+        all.push(m(hosted("google-cloud"), "gemini-3.1-flash-image", SEES, &["text", "image"], Some(0.4)));
+        // An ADK agent is a whole agent process, never a helper.
+        all.push(m(hosted("google-adk"), "gemini-3.5-flash", SEES_HEARS, TEXT, Some(0.0)));
+        for kind in [HelperKind::Vision, HelperKind::Audio] {
+            assert_eq!(pick(&all, kind).as_deref(), Some("hosted:google-cloud/gemini-3.5-flash"), "{kind:?}");
+        }
+        let img = image_maker(all.iter()).unwrap();
+        assert_eq!((img.provider.to_string(), img.model.as_str()), ("hosted:google-cloud".to_string(), "gemini-3.1-flash-image"));
+        // Without the sign-in: the key rows, then OpenRouter.
+        let keys = without(&all, |x| x.provider == hosted("google-cloud"));
+        assert_eq!(pick(&keys, HelperKind::Vision).as_deref(), Some("hosted:google-vertex/gemini-3.5-flash"));
+        assert_eq!(image_maker(keys.iter()).unwrap().provider, hosted("google-vertex"));
+        let router = without(&keys, |x| matches!(&x.provider, ProviderId::Hosted(s) if s.starts_with("google-vertex") || s == "google-ai-studio"));
+        assert_eq!(pick(&router, HelperKind::Vision).as_deref(), Some("openrouter/google/gemini-3.5-flash"));
+        assert_eq!(image_maker(router.iter()).unwrap().model, "google/gemini-3.5-flash-image");
+        // The tiers themselves.
+        let tier = |p: ProviderId, id: &str| helper_tier(&m(p, id, SEES, TEXT, None));
+        assert!(tier(hosted("google-cloud"), "gemini-3.5-flash") < tier(hosted("google-vertex"), "gemini-3.5-flash"));
+        assert_eq!(tier(hosted("google-vertex"), "gemini-3.5-flash"), tier(hosted("google-ai-studio"), "gemini-3.5-flash"));
+        assert!(tier(hosted("google-ai-studio"), "gemini-3.5-flash") < tier(ProviderId::OpenRouter, "google/gemini-3.5-flash"));
+        assert!(tier(ProviderId::OpenRouter, "google/gemini-3.5-flash") < tier(ProviderId::OpenRouter, "openai/gpt-9"));
+        assert!(tier(ProviderId::OpenRouter, "openai/gpt-9") < tier(hosted("google-cloud"), "gemini-3.1-pro"), "only Flash is preferred");
+        assert!(tier(hosted("google-cloud"), "gemini-3.1-pro") < tier(ProviderId::ClaudeCode, "haiku"));
     }
 
     #[test]
