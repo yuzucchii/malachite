@@ -1,0 +1,23 @@
+[package]
+name = "mlc-adk"
+description = "AgentBackend that runs a Malachite agent with Google's Agent Development Kit (Python ADK) over a stdio runner."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mlc-protocol.workspace = true
+mlc-llm.workspace = true
+tokio.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+tracing.workspace = true
+libc.workspace = true
+sha2.workspace = true
+which.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

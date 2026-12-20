@@ -12,6 +12,7 @@ members = [
     "crates/mlc-auth",
     "crates/mlc-providers",
     "crates/mlc-claude-code",
+    "crates/mlc-adk",
     "crates/mlc-policy",
     "crates/mlc-vcs",
     "crates/mlc-index",
@@ -52,6 +53,7 @@ mlc-store = { path = "crates/mlc-store" }
 mlc-auth = { path = "crates/mlc-auth" }
 mlc-providers = { path = "crates/mlc-providers" }
 mlc-claude-code = { path = "crates/mlc-claude-code" }
+mlc-adk = { path = "crates/mlc-adk" }
 mlc-policy = { path = "crates/mlc-policy" }
 mlc-vcs = { path = "crates/mlc-vcs" }
 mlc-index = { path = "crates/mlc-index" }

@@ -4329,6 +4329,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "mlc-adk"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "libc",
+ "mlc-llm",
+ "mlc-protocol",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "which",
+]
+
+[[package]]
 name = "mlc-agent"
 version = "0.1.0"
 dependencies = [
