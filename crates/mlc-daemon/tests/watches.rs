@@ -37,6 +37,8 @@ fn home() -> &'static Path {
 struct Worker {
     sent: Arc<Mutex<Vec<String>>>,
     reply: Arc<Mutex<String>>,
+    /// Set: every turn ends with this error (a provider refusing the agent).
+    fail: Arc<Mutex<Option<String>>>,
 }
 
 impl Worker {
@@ -54,7 +56,10 @@ impl AgentSession for ExtSession {
         self.0.sent.lock().push(text);
         let reply = self.0.reply.lock().clone();
         let reply = if reply.is_empty() { "ok".to_string() } else { reply };
-        let evs = vec![AgentEvent::SessionStarted { session_id: "sess-w".into() }, AgentEvent::TextDelta { text: reply }, AgentEvent::TurnDone { error: None }];
+        let evs = match self.0.fail.lock().clone() {
+            Some(e) => vec![AgentEvent::SessionStarted { session_id: "sess-w".into() }, AgentEvent::TurnDone { error: Some(e) }],
+            None => vec![AgentEvent::SessionStarted { session_id: "sess-w".into() }, AgentEvent::TextDelta { text: reply }, AgentEvent::TurnDone { error: None }],
+        };
         Ok(futures::stream::iter(evs.into_iter().map(Ok)).boxed())
     }
     async fn interrupt(&self) -> LlmResult<()> { Ok(()) }
@@ -499,6 +504,40 @@ async fn assigning_subscribes_the_coordinator_and_events_merge_into_one_digest()
     let digests: Vec<String> = notices(&msgs).into_iter().filter(|t| t.starts_with("Since ")).collect();
     assert_eq!(digests.len(), 1, "{digests:#?}");
     assert!(digests[0].contains("@layers") && digests[0].contains("@rigger") && digests[0].contains("; "), "{}", digests[0]);
+    drop(c);
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_turn_refused_for_good_pauses_the_goal_until_the_agent_runs_again() {
+    let env = TestEnv::new();
+    let w = Worker::default();
+    let (d, c) = env.start(&w, false).await;
+    let cat = env.category(&c).await;
+    let kit = spawn(&c, cat, "kitsune").await;
+    *w.fail.lock() = Some("http 403: OpenRouter has restricted this account from closed-weight models".into());
+    set_goal(&c, kit.id, "ship the rig").await;
+    let end = Instant::now() + WAIT;
+    while !matches!(goal_of(&c, kit.id).await.state, WatchState::Paused { .. }) {
+        assert!(Instant::now() < end, "the goal never paused: {:?}", goal_of(&c, kit.id).await.state);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // No nudges into the same refusal.
+    let n = w.count();
+    for _ in 0..3 {
+        clock::advance_clock(&d, MIN + 1_000);
+        watches::tick(&d).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(w.count(), n, "a refused agent is not nudged: {:#?}", w.sent());
+    // The owner fixed it (another model, a key) and turns it back on: the goal resumes.
+    *w.fail.lock() = None;
+    c.call(Request::AgentOn { agent: kit.id.into(), deliver: None }).await.unwrap();
+    let end = Instant::now() + WAIT;
+    while goal_of(&c, kit.id).await.state != WatchState::Active {
+        assert!(Instant::now() < end, "the goal never resumed: {:?} agent {:?}", goal_of(&c, kit.id).await.state, agents(&c).await.iter().find(|a| a.id == kit.id).map(|a| a.state.clone()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     drop(c);
     d.shutdown().await;
 }
