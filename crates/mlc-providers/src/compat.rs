@@ -86,6 +86,18 @@ fn listed_facts(mut info: ModelInfo, entry: &Value) -> ModelInfo {
     info
 }
 
+/// A gateway's account refusal in one plain line (Vercel AI Gateway's free tier and card check), so the agent and the
+/// coordinator see what to do instead of a JSON body. `None`: the usual mapping.
+fn gateway_refusal(body: &str) -> Option<String> {
+    if body.contains("Free tier users do not have access to this model") {
+        return Some("The gateway's free credit does not cover this model: buy gateway credit (for Vercel: AI Gateway → Top up) or pick another model.".into());
+    }
+    if body.contains("customer_verification_required") {
+        return Some("The gateway wants a credit card on the account before its free credit can be used (for Vercel: AI Gateway → add a card).".into());
+    }
+    None
+}
+
 impl OpenAiCompatChat {
     /// `base_url` is the API root that contains `/chat/completions` (e.g. `https://api.x.ai/v1`).
     /// The bearer comes from `auth.credential(provider)` (OAuth token, stored key or env key).
@@ -726,6 +738,9 @@ impl ChatBackend for OpenAiCompatChat {
             let retry = resp.headers().get("retry-after").and_then(|h| h.to_str().ok()).map(str::to_string);
             // Some providers echo the key they rejected; the error ends up in the room and its history.
             let text = crate::hosted::scrub(&resp.text().await.unwrap_or_default(), &cred.token);
+            if let Some(plain) = gateway_refusal(&text) {
+                return Err(LlmError::Http { status: status.as_u16(), body: plain });
+            }
             return Err(errors::from_http(status.as_u16(), retry.as_deref(), &text));
         }
         Ok(event_stream(resp.bytes_stream(), ChatCompletionsMapper::new(), self.idle_timeout))
@@ -834,6 +849,15 @@ mod tests {
             }
         });
         format!("http://{addr}/v1")
+    }
+
+    #[test]
+    fn gateway_refusals_read_plainly() {
+        let free = r#"{"error":{"message":"Free tier users do not have access to this model. Buy AI Gateway Credit at https://vercel.com/...","type":"forbidden"}}"#;
+        assert!(gateway_refusal(free).unwrap().contains("free credit does not cover this model"));
+        let card = r#"{"error":{"message":"To use free AI Gateway credit, add a credit card","type":"customer_verification_required"}}"#;
+        assert!(gateway_refusal(card).unwrap().contains("credit card"));
+        assert_eq!(gateway_refusal(r#"{"error":{"message":"bad request"}}"#), None);
     }
 
     #[tokio::test]
