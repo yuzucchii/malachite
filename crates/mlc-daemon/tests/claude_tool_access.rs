@@ -1,6 +1,8 @@
 //! Claude Code agents reach only the tools offered to them over MCP: the
-//! internal `bash`/`write_file`/`read_file` tools would bypass Claude Code's
+//! internal `bash`/`write_file`/`edit_file` tools would bypass Claude Code's
 //! permission flow (and the per-command sandbox decisions made there).
+//! `read_file` is offered: it only reads, and it reads what Claude Code's own
+//! Read cannot (attachments, audio, office files).
 
 use mlc_client::Client;
 use mlc_daemon::{Daemon, DaemonConfig};
@@ -61,7 +63,7 @@ async fn invoke_tool_is_limited_to_the_offered_tools() {
     for (name, input) in [
         ("bash", json!({"command": format!("touch {}", marker.display())})),
         ("write_file", json!({"path": "x.txt", "content": "x"})),
-        ("read_file", json!({"path": "src/lib.rs"})),
+        ("edit_file", json!({"path": "src/lib.rs", "old_string": "f", "new_string": "g"})),
     ] {
         let r = c.call(Request::InvokeTool { agent: agent.id, name: name.into(), input }).await;
         match r {
@@ -70,6 +72,10 @@ async fn invoke_tool_is_limited_to_the_offered_tools() {
         }
     }
     assert!(!marker.exists());
+    // The working copy is as it was: read through the offered read_file.
+    let r = c.call(Request::InvokeTool { agent: agent.id, name: "read_file".into(), input: json!({"path": "src/lib.rs"}) }).await.unwrap();
+    let Response::ToolOutput(out) = r else { panic!("{r:?}") };
+    assert!(!out.is_error && out.output.contains("pub fn f() {}"), "{out:?}");
     let r = c.call(Request::InvokeTool { agent: agent.id, name: "vcs_status".into(), input: json!({}) }).await.unwrap();
     assert!(matches!(r, Response::ToolOutput(_)), "{r:?}");
     daemon.shutdown().await;
