@@ -1685,3 +1685,19 @@ first design. Numbers 200 and up are reserved for the providers work.
 355. **Tests for G-items that had none**: a `hosted:google-adk` child is judged by the sign-in and the runtime (spawn
      and capabilities, no key), and the 5-minute sign-in watcher registers, drops and announces the row (run with a
      40 ms interval and a dead-port token URL).
+356. **A rate limit that outlasts the retries pauses, it does not fail** (2026-12-20). ADK: the backend keeps the
+     turn and sends the runner a continue line after 1, 2, then 4 minutes (`RATE_WAITS`), an interrupt during a wait
+     ends it at once. Chat agents: `rate_pause` turns the exhausted 429 into an agent hold ("Paused: X's rate limit.
+     Resumes at …", 1, 2, then 4 minutes in a row, reset by a finished turn); the daemon's hold timer continues it.
+357. **Agents a restart cut off mid-turn are told to continue** (`resume.rs`): the stop notes busy agents in
+     `restart.cut_short`, a crash counts authors of messages left streaming; once restored each gets one system line.
+358. **Provider refusals read as one plain line**: OpenRouter's privacy/ZDR 404, its closed-weight account
+     restriction, and a gateway's free-tier or card-check refusal (Vercel). After OpenRouter refuses closed-weight
+     models, `openrouter.closed_weight_refused` makes automatic helper picks skip its Anthropic/Google/OpenAI models.
+359. **A turn refused for good (401/402/403/404) pauses the goal like a failure**, and a failure-paused goal resumes
+     however the agent comes back online (a `failed` flag on the track; Error → Offline → Idle used to miss it).
+360. **OpenAI-compatible gateways give real model facts**: Vercel's `modalities`/`tags`/`pricing` and Requesty's
+     `supports_*`/flat prices fill names, context, vision, tools, reasoning, prices and image output; non-chat
+     entries are dropped. An image writer is asked for one whole (non-streamed) answer with `modalities`, and its
+     `message.images` become media (Requesty returns images only outside a stream). Vercel and Requesty are
+     configured as `custom:vercel` and `custom:requesty` with keys from the owner's shell (`api_key_env`).
