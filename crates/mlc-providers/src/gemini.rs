@@ -34,6 +34,10 @@
 //!   images too (that is how it edits one).
 //! * Models: `vision` and `input_modalities` always agree; a Gemini 2+ model the catalog does not know reads text,
 //!   images, PDFs and audio, an image model text and images.
+//! * `google-cloud` (a row whose `credentials` is `google_adc`): standard Vertex AI with the Google sign-in, a
+//!   project and a location ([`vertex`], docs/specs/gemini.md §4). Only the URL, headers, model list and error
+//!   sentences differ; everything above is shared.
+//! * 429 before the first byte is retried up to 3 times within 45 s on every row ([`vertex::Retry`], G9).
 
 use crate::catalog::CatalogModel;
 use crate::errors;
@@ -93,6 +97,10 @@ pub struct GeminiChat {
     idle_timeout: Duration,
     models: Mutex<Option<(Instant, Vec<ModelInfo>)>>,
     sigs: Arc<Mutex<SigStore>>,
+    /// A key in a header, or the Google sign-in on Vertex AI.
+    target: vertex::Target,
+    /// Waits between 429 retries (recorded, not slept, in unit tests).
+    clock: Arc<vertex::Clock>,
 }
 
 /// The backend for a catalog row that speaks the Gemini API, else `None`.
@@ -110,7 +118,16 @@ impl GeminiChat {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_default();
-        Self { entry, auth, http, idle_timeout: STREAM_IDLE_TIMEOUT, models: Mutex::new(None), sigs: Arc::new(Mutex::new(SigStore::default())) }
+        Self {
+            entry,
+            auth,
+            http,
+            idle_timeout: STREAM_IDLE_TIMEOUT,
+            models: Mutex::new(None),
+            sigs: Arc::new(Mutex::new(SigStore::default())),
+            target: vertex::Target::of(entry),
+            clock: Arc::new(vertex::Clock::default()),
+        }
     }
 
     fn id(&self) -> ProviderId { ProviderId::from_slug(&self.entry.slug) }
@@ -184,6 +201,20 @@ impl ChatBackend for GeminiChat {
             return Ok(list.clone());
         }
         let direct = self.direct()?;
+        if let vertex::Target::Vertex(_) = &self.target {
+            // Signed in: Vertex's own list, else the curated one (never empty). Only a list Vertex sent is cached.
+            return Ok(match self.vertex_models(direct).await {
+                Ok(list) if !list.is_empty() => {
+                    *self.models.lock().unwrap_or_else(|p| p.into_inner()) = Some((Instant::now(), list.clone()));
+                    list
+                }
+                Ok(_) => vertex::curated(self.entry),
+                Err(e) => {
+                    tracing::debug!(provider = %self.entry.slug, error = %e, "Vertex AI model list unavailable; the curated list is shown");
+                    vertex::curated(self.entry)
+                }
+            });
+        }
         let list = match direct.models_path.as_deref() {
             // Vertex AI Express cannot list models with a key: the models known to answer.
             None => VERTEX_EXPRESS_MODELS.iter().map(|id| model_info(self.entry, id, None)).collect(),
@@ -205,28 +236,80 @@ impl ChatBackend for GeminiChat {
     async fn stream(&self, req: ChatRequest) -> LlmResult<BoxStream<'static, LlmResult<ChatEvent>>> {
         let direct = self.direct()?;
         let model = clean_model_id(&req.model).ok_or_else(|| LlmError::Other(format!("`{}` is not a Gemini model id", truncate_chars(&req.model, 80))))?;
-        let cred = self.auth.credential_slot(&self.id(), req.extras.key.as_deref()).await.map_err(errors::from_auth)?;
         let facts = facts_for(self.entry, &model);
         let body = {
             let store = self.sigs.lock().unwrap_or_else(|p| p.into_inner());
             build_body(&req, &facts, &store)
         };
-        let path = direct.chat_path.as_deref().unwrap_or("/models/{model}:streamGenerateContent?alt=sse").replace("{model}", &model);
-        let url = join_url(&direct.base_url, &path);
-        let resp = self
-            .request(reqwest::Method::POST, &url, direct, &cred.token)
-            .header("Accept", "text/event-stream")
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| LlmError::Transport(scrub(&e.to_string(), &cred.token)))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let retry = resp.headers().get("retry-after").and_then(|h| h.to_str().ok()).map(str::to_string);
-            let text = read_capped(resp, ERROR_BODY_CAP, &cred.token).await.unwrap_or_default();
-            let ctx = ErrCtx { slug: &self.entry.slug, name: &self.entry.name, model: &model, vertex_key: cred.token.starts_with("AQ.") };
-            return Err(map_http_error(status.as_u16(), retry.as_deref(), &text, &ctx));
-        }
+        let mut retry = vertex::Retry::new();
+        // Vertex: the token it refused (refreshed once), and whether the fallback region was tried.
+        let mut rejected: Option<String> = None;
+        let mut refreshed = false;
+        let mut at_fallback = false;
+        let resp = loop {
+            let (url, token, vcall) = match &self.target {
+                vertex::Target::ApiKey => {
+                    let cred = self.auth.credential_slot(&self.id(), req.extras.key.as_deref()).await.map_err(errors::from_auth)?;
+                    let path = direct.chat_path.as_deref().unwrap_or("/models/{model}:streamGenerateContent?alt=sse").replace("{model}", &model);
+                    (join_url(&direct.base_url, &path), cred.token, None)
+                }
+                vertex::Target::Vertex(v) => {
+                    let call = v.prepare(&self.auth, direct, &model, rejected.take().as_deref(), at_fallback).await?;
+                    (call.url.clone(), call.cred.token.clone(), Some(call))
+                }
+            };
+            let mut rb = match &vcall {
+                None => self.request(reqwest::Method::POST, &url, direct, &token),
+                Some(c) => self.http.post(&url).bearer_auth(&token).header("x-goog-user-project", c.cred.quota_project.as_str()),
+            };
+            rb = rb.header("Accept", "text/event-stream").json(&body);
+            let resp = rb.send().await.map_err(|e| LlmError::Transport(scrub(&e.to_string(), &token)))?;
+            let status = resp.status();
+            if status.is_success() {
+                break resp;
+            }
+            let retry_after = resp.headers().get("retry-after").and_then(|h| h.to_str().ok()).map(str::to_string);
+            let text = read_capped(resp, ERROR_BODY_CAP, &token).await.unwrap_or_default();
+            let code = status.as_u16();
+            let ctx = ErrCtx { slug: &self.entry.slug, name: &self.entry.name, model: &model, vertex_key: token.starts_with("AQ.") };
+            let shared = map_http_error(code, retry_after.as_deref(), &text, &ctx);
+            if let LlmError::RateLimited { message, retry_after_ms } = &shared {
+                match retry.next(retry_after_ms.map(Duration::from_millis)) {
+                    Ok(wait) => {
+                        tracing::debug!(provider = %self.entry.slug, model = %model, wait_ms = wait.as_millis() as u64, "Gemini answered 429; retrying");
+                        self.clock.sleep(wait).await;
+                        continue;
+                    }
+                    Err(wait) => {
+                        let after = Some(retry_after_ms.unwrap_or(wait.as_millis() as u64));
+                        return Err(match &vcall {
+                            Some(_) => vertex::rate_limited(retry.retries, after),
+                            None if retry.retries > 0 => {
+                                let times = if retry.retries == 1 { "once".to_string() } else { format!("{} times", retry.retries) };
+                                LlmError::RateLimited { message: format!("{message} Malachite retried {times}."), retry_after_ms: after }
+                            }
+                            None => shared,
+                        });
+                    }
+                }
+            }
+            let Some(call) = vcall else { return Err(shared) };
+            if code == 401 && !refreshed {
+                refreshed = true;
+                rejected = Some(token);
+                continue;
+            }
+            if code == 404 && !at_fallback && call.location == vertex::DEFAULT_LOCATION && call.configured == vertex::DEFAULT_LOCATION {
+                if let vertex::Target::Vertex(v) = &self.target {
+                    v.remember_regional(&model);
+                }
+                tracing::debug!(model = %model, fallback = %call.fallback, "model not served in global; trying the fallback region");
+                at_fallback = true;
+                continue;
+            }
+            let vctx = vertex::VertexCtx { name: &self.entry.name, model: &model, project: &call.cred.project, location: &call.location, retries: retry.retries };
+            return Err(vertex::map_vertex_error(code, retry_after.as_deref(), &text, &vctx));
+        };
         let mapper = GeminiMapper::new(self.sigs.clone(), req.session_key.clone().unwrap_or_default());
         Ok(event_stream(resp.bytes_stream(), mapper, self.idle_timeout))
     }
@@ -1300,5 +1383,10 @@ impl EventMapper for GeminiMapper {
 
 // ───────────────────────────────── tests ─────────────────────────────────
 
+pub mod vertex;
+pub use vertex::{VERTEX_MODELS, test_sign_in};
+
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_vertex;

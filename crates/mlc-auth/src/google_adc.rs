@@ -465,6 +465,12 @@ impl GoogleAdc {
     /// Install how the daemon's settings for the row are read (`project`, by short name).
     pub fn set_settings(&self, settings: Option<SettingLookup>) { *lock(&self.shared().settings) = settings; }
 
+    /// One of the row's settings by short name (`location`, `fallback_location`, `base_url`), trimmed; `None` when
+    /// unset or empty. Read by `mlc-providers` for the Vertex AI URL (docs/specs/gemini.md §4).
+    pub fn setting(&self, name: &str) -> Option<String> {
+        lock(&self.shared().settings).clone().and_then(|f| f(name)).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    }
+
     fn env_var(&self, key: &str) -> Option<String> {
         let custom = lock(&self.shared().env).clone();
         let v = match custom {
