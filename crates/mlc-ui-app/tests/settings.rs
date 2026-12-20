@@ -166,6 +166,26 @@ fn every_page_opens_from_its_shortcut(cx: &mut TestAppContext) {
     assert!(!shown(vcx, "settings-page:providers"));
 }
 
+/// Chat's "Open Settings" next to a fix names the page ("Models", "Keys", "Agents"): Settings opens there, and on its
+/// first page for a name it does not have.
+#[gpui::test]
+fn a_fix_opens_settings_on_the_page_it_names(cx: &mut TestAppContext) {
+    init(cx, Arc::new(mock()));
+    let (root, vcx) = cx.add_window_view(MalachiteRoot::new);
+    vcx.run_until_parked();
+    for (named, page) in [
+        ("Models", SettingsPage::Models),
+        ("Keys", SettingsPage::Keys),
+        ("agents", SettingsPage::Agents),
+        ("API keys & search", SettingsPage::Keys),
+        ("Nowhere", SettingsPage::Usage),
+    ] {
+        vcx.update(|w, cx| mlc_ui_state::show_menu(mlc_ui_state::Surface::Settings(named.into()), point(px(10.), px(10.)), w, cx));
+        vcx.run_until_parked();
+        assert_eq!(root.read_with(vcx, |r, _| r.settings_page()), Some(page), "{named}");
+    }
+}
+
 #[gpui::test]
 fn daemon_sign_in_opens_the_browser(cx: &mut TestAppContext) {
     let (store, daemon) = init_daemon(cx);

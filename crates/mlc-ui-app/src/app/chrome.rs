@@ -186,6 +186,7 @@ impl MalachiteRoot {
         match target {
             Surface::Providers => return self.open_settings(Page::Providers, window, cx),
             Surface::Layout => return self.open_settings(Page::Layout, window, cx),
+            Surface::Settings(page) => return self.open_settings(Page::named(&page), window, cx),
             _ => {}
         }
         let (title, rows) = self.menu_rows(&target, tab, cx);
@@ -354,7 +355,7 @@ impl MalachiteRoot {
             }
             Surface::Create => title = "Quick create".into(),
             Surface::Tab => title = "View".into(),
-            Surface::Providers | Surface::Layout => {}
+            Surface::Providers | Surface::Layout | Surface::Settings(_) => {}
             Surface::Workspace => {
                 rows.push(Entry::new(ic::SEARCH, "Jump to…", Jump).key("secondary-k"));
                 for (forward, icon, label, key) in

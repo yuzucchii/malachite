@@ -257,7 +257,7 @@ fn the_panel_follows_the_helper_and_the_model(cx: &mut TestAppContext) {
     assert!(drawn(vcx, "cap-fix-image_in"));
     click(vcx, "cap-fix-image_in");
     let opened = std::mem::take(&mut *menus.borrow_mut());
-    assert_eq!(opened.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>(), [Surface::Providers], "Settings opens");
+    assert_eq!(opened.iter().map(|(s, _)| s.clone()).collect::<Vec<_>>(), [Surface::Settings("Models".into())], "Settings opens on the page the fix names");
     // Nothing gives a model tools: that gap has no way to Settings.
     assert!(!drawn(vcx, "cap-fix-tools"));
 

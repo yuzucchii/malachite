@@ -17,6 +17,9 @@ pub enum Surface {
     Editor,
     Layout,
     Providers,
+    /// Settings, on the page named by its tab slug or name, any case ("models", "Keys", "agents"); a page the app
+    /// does not have opens the first one. Not a menu: chat and nav cannot name the app's pages otherwise.
+    Settings(gpui::SharedString),
     /// A code view: (the code or patch text, whether it is a unified diff).
     Code(gpui::SharedString, bool),
     Project(CategoryId),

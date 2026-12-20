@@ -8,7 +8,8 @@
 //!   (`None` = closed; the root treats `Some` as modal).
 //! * `MalachiteRoot::open_settings(page, window, cx)` — opens (or switches
 //!   page); called by the gear button, `Surface::Layout` / `Surface::Providers`
-//!   menus, the "Settings…" row. Closes any context menu first.
+//!   menus, `Surface::Settings(page)` (chat's "Open Settings" next to a fix), the
+//!   "Settings…" row. Closes any context menu first.
 //! * `MalachiteRoot::toggle_settings(window, cx)` — the `OpenSettings` action (cmd-,).
 //! * `MalachiteRoot::close_settings(window, cx)` — returns focus where it was.
 //! * `MalachiteRoot::settings_view(window, cx) -> Option<AnyElement>` —
@@ -77,6 +78,15 @@ const PAGES: [(Page, &str, &str, &str); 7] = [
     (Page::Updates, "Updates & About", ic::DOWNLOAD, "updates"),
     (Page::Agents, "Agents & context", ic::COMPACT, "agents"),
 ];
+
+impl Page {
+    /// The page whose tab slug or name is `page`, any case ("models", "Keys", "API keys & search"); else the first
+    /// tab's page (`Surface::Settings` from chat and nav, which cannot name the app's pages).
+    pub fn named(page: &str) -> Page {
+        let page = page.trim();
+        PAGES.iter().find(|(_, name, _, slug)| slug.eq_ignore_ascii_case(page) || name.eq_ignore_ascii_case(page)).map_or(PAGES[0].0, |p| p.0)
+    }
+}
 
 /// The widest the dialog gets.
 const DIALOG_MAX_WIDTH: f32 = 1300.;

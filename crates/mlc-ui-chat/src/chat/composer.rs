@@ -1705,12 +1705,14 @@ impl ChatWidget {
                     .child(text),
             )
             .when_some(hint.page, |d, page| {
+                let tip = format!("Open Settings → {page}");
                 d.child(
                     Button::ghost("chat-attach-hint-settings", "Open Settings")
                         .size(ButtonSize::Xs)
                         .icon(icons::GEAR)
-                        .tooltip(format!("Open Settings, then {page}"))
-                        .on_click(|ev, w, cx| show_menu(Surface::Providers, ev.position(), w, cx)),
+                        .tooltip(tip)
+                        // The page the fix names ("Models"): the app matches it to its tabs.
+                        .on_click(move |ev, w, cx| show_menu(Surface::Settings(page.clone().into()), ev.position(), w, cx)),
                 )
             })
             .into_any_element()

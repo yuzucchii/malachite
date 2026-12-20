@@ -289,12 +289,13 @@ impl CapabilitiesPanel {
             };
             let page = chip.fix.as_deref().and_then(fix_page);
             let fix = page.map(|page| {
+                let tip = format!("Open Settings → {page}");
                 div().flex_none().debug_selector(move || format!("cap-fix-{slug}")).child(
                     Button::ghost(ElementId::NamedInteger("cap-fix".into(), ix as u64), "Open Settings")
                         .size(ButtonSize::Xs)
                         .icon(icons::GEAR)
-                        .tooltip(format!("Open Settings, then {page}"))
-                        .on_click(|ev: &ClickEvent, w, cx| open_settings(ev, w, cx)),
+                        .tooltip(tip)
+                        .on_click(move |ev: &ClickEvent, w, cx| open_settings(&page, ev, w, cx)),
                 )
             });
             div()
@@ -343,9 +344,10 @@ impl CapabilitiesPanel {
     }
 }
 
-/// Open Settings where a fix is. Chat cannot name the app's pages: the store's one route into Settings is the
-/// Providers surface (Settings opens on Providers & subscriptions, a click away from the page the fix names).
-fn open_settings(ev: &ClickEvent, window: &mut Window, cx: &mut App) { show_menu(Surface::Providers, ev.position(), window, cx) }
+/// Open Settings on the page a fix names ("Models", "Keys", "Agents": the app matches it to its tabs).
+fn open_settings(page: &str, ev: &ClickEvent, window: &mut Window, cx: &mut App) {
+    show_menu(Surface::Settings(page.to_string().into()), ev.position(), window, cx)
+}
 
 impl Render for CapabilitiesPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
