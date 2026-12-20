@@ -42,7 +42,7 @@ pub(crate) struct ChatState {
     /// none.
     fallback: Option<(String, Routes)>,
     /// What the provider said about its limits (docs/specs/usage.md §4).
-    limits: limits::Limits,
+    pub(crate) limits: limits::Limits,
 }
 
 impl ChatState {

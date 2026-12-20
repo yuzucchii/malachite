@@ -10,6 +10,7 @@
 use crate::actor::Core;
 use crate::chat::ChatState;
 use crate::env::AgentCtx;
+use crate::limits::Limits;
 use crate::prompt::COMPACTION_PROMPT;
 use crate::writer::{CancelToken, MessageWriter};
 use futures::StreamExt;
@@ -398,7 +399,7 @@ pub(crate) async fn compact(core: &Core, st: &mut ChatState, w: &mut MessageWrit
         extras: Default::default(),
     };
     let summary = tokio::select! {
-        r = summarize(&*st.backend, req, core) => r,
+        r = summarize(&*st.backend, &mut st.limits, req, core) => r,
         _ = cancel.cancelled() => return Err(()),
     };
     let (summary, real) = match summary {
@@ -439,13 +440,20 @@ pub(crate) async fn compact(core: &Core, st: &mut ChatState, w: &mut MessageWrit
     Ok(true)
 }
 
-async fn summarize(backend: &dyn ChatBackend, req: ChatRequest, core: &Core) -> Result<String, LlmError> {
+async fn summarize(backend: &dyn ChatBackend, limits: &mut Limits, req: ChatRequest, core: &Core) -> Result<String, LlmError> {
+    let provider = backend.provider();
     let mut stream = backend.stream(req).await?;
     let mut out = String::new();
     while let Some(ev) = stream.next().await {
         match ev? {
             ChatEvent::TextDelta { text } => out.push_str(&text),
             ChatEvent::Usage(u) => core.add_usage(u.input_tokens, u.output_tokens),
+            // The summary is a request like any other: its cost and windows are booked, and a window at its limit
+            // turns the next refusal into a hold.
+            ChatEvent::Meter(meter) => {
+                limits.observe(&provider, &meter);
+                core.env.record_meter(&core.ctx(), meter).await;
+            }
             ChatEvent::Done { .. } => break,
             _ => {}
         }

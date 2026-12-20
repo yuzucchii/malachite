@@ -8,6 +8,7 @@ use common::*;
 use futures::stream::BoxStream;
 use mlc_agent::*;
 use mlc_llm::*;
+use mlc_protocol::usage::{CostSource, UsageMeter};
 use mlc_protocol::*;
 use parking_lot::Mutex;
 use serde_json::json;
@@ -20,11 +21,19 @@ struct SumEnv {
     stored: Mutex<Option<StoredSummary>>,
     saves: Mutex<Vec<StoredSummary>>,
     stats: Mutex<Vec<AgentStats>>,
+    meters: Mutex<Vec<UsageMeter>>,
 }
 
 impl SumEnv {
     fn new(inner: Arc<FakeEnv>) -> Arc<Self> {
-        Arc::new(Self { inner, eff: Mutex::new(EffectiveTuning::default()), stored: Mutex::new(None), saves: Mutex::new(vec![]), stats: Mutex::new(vec![]) })
+        Arc::new(Self {
+            inner,
+            eff: Mutex::new(EffectiveTuning::default()),
+            stored: Mutex::new(None),
+            saves: Mutex::new(vec![]),
+            stats: Mutex::new(vec![]),
+            meters: Mutex::new(vec![]),
+        })
     }
 }
 
@@ -54,17 +63,22 @@ impl AgentEnv for SumEnv {
         Ok(())
     }
     async fn record_stats(&self, _ctx: &AgentCtx, delta: AgentStats) { self.stats.lock().push(delta); }
+    async fn record_meter(&self, _ctx: &AgentCtx, meter: UsageMeter) { self.meters.lock().push(meter); }
 }
 
 /// Answers "ok" to turns and summary requests alike, or fails the summary request.
 struct Model {
     fail_summary: bool,
+    /// Sent before the summary's text.
+    summary_meter: Mutex<Option<UsageMeter>>,
     script: Mutex<Vec<Vec<ChatEvent>>>,
     requests: Mutex<Vec<ChatRequest>>,
 }
 
 impl Model {
-    fn new(fail_summary: bool) -> Arc<Self> { Arc::new(Self { fail_summary, script: Mutex::new(vec![]), requests: Mutex::new(vec![]) }) }
+    fn new(fail_summary: bool) -> Arc<Self> {
+        Arc::new(Self { fail_summary, summary_meter: Mutex::new(None), script: Mutex::new(vec![]), requests: Mutex::new(vec![]) })
+    }
     fn turns_requests(&self) -> Vec<ChatRequest> { self.requests.lock().iter().filter(|r| !is_summary(r)).cloned().collect() }
 }
 
@@ -79,10 +93,11 @@ impl ChatBackend for Model {
         self.requests.lock().push(req);
         if summary {
             if self.fail_summary { return Err(LlmError::Other("summary model is down".into())); }
-            return Ok(Box::pin(futures::stream::iter(vec![
+            let meter = self.summary_meter.lock().clone().map(|m| Ok(ChatEvent::Meter(m)));
+            return Ok(Box::pin(futures::stream::iter(meter.into_iter().chain([
                 Ok(ChatEvent::TextDelta { text: "SUMMARY: the user wants things done.".into() }),
                 Ok(ChatEvent::Done { stop: StopReason::EndTurn }),
-            ])));
+            ]))));
         }
         let events = {
             let mut s = self.script.lock();
@@ -251,6 +266,33 @@ async fn compaction_persists_the_summary_and_a_restart_uses_it() {
     assert_eq!(turns.len(), room_len - upto_pos, "the messages after upto, one turn each, and the new input");
     assert_eq!(h.env.messages.lock().len(), 12, "the room is untouched");
     agent2.stop().await;
+}
+
+#[tokio::test]
+async fn the_summary_requests_meter_is_booked() {
+    // What the provider says about the summary request (its cost, the account's windows) is booked like a turn's.
+    let mut h = harness();
+    let env = SumEnv::new(h.env.clone());
+    let model = Model::new(false);
+    let meter = UsageMeter::Metered {
+        input_tokens: 4_000,
+        output_tokens: 300,
+        cached_tokens: 0,
+        spent_micro_usd: Some(12_500),
+        cost_source: CostSource::Provider,
+        credits_left_micro_usd: None,
+        credit_limit_micro_usd: None,
+    };
+    *model.summary_meter.lock() = Some(meter.clone());
+    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(model.clone()), env.clone(), small_window());
+    for i in 0..6 {
+        agent.user_message(format!("{i}: {}", big()));
+        assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    }
+    let summaries = model.requests.lock().iter().filter(|r| is_summary(r)).count();
+    assert!(summaries > 0, "compaction ran");
+    assert_eq!(*env.meters.lock(), vec![meter; summaries], "one meter per summary request");
+    agent.stop().await;
 }
 
 #[tokio::test]
