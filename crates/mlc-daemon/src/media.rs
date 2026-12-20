@@ -20,7 +20,7 @@ use mlc_agent::{AgentCtx, GeneratedMedia, ToolInvocation, ToolReply};
 use mlc_policy::media as pm;
 use mlc_protocol::attachment::{self as att, Attachment, AttachmentSource};
 use mlc_protocol::media::{classify, extension_for_mime, sniff_media, ConvertInput, MediaClass, MediaTools, HARD_MAX_BYTES, MAX_ITEMS_PER_REPLY, MAX_ITEM_BYTES};
-use mlc_protocol::{AgentId, Author, Event, Message, MessageId, MessageStatus, Part, PermissionMode, PolicyDecision, SendMediaInput, ToolOutput};
+use mlc_protocol::{AgentId, Author, CategoryId, Event, Message, MessageId, MessageStatus, Part, PermissionMode, PolicyDecision, SendMediaInput, ToolOutput};
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -261,6 +261,8 @@ pub(crate) fn send_media_blocking(core: &Core, ctx: &AgentCtx, req: &SendMediaIn
         Ok(a) => a,
         Err(e) => return ToolReply::error(e.message),
     };
+    // Its handle works for the category's agents at once, without a search of the messages.
+    attachments::remember(&attachments::dir(core), ctx.category, &a.id);
     let mut text = format!("Sent {} ({}, {}) to the chat.", a.name, a.mime, att::human_size(size));
     if let Some(from) = renamed {
         text.push_str(&format!(" Note: the content of {from} is {}, not what its extension says; it is shown as {}.", a.mime, a.name));
@@ -272,9 +274,15 @@ pub(crate) fn send_media_blocking(core: &Core, ctx: &AgentCtx, req: &SendMediaIn
 
 /// Store a file a model produced. The mime type is read from the bytes again (the provider's claim is only used when
 /// the bytes say nothing and it names an image, audio or video type); SVG and anything else is stored as it sniffs.
-pub(crate) async fn store_media(core: &Arc<Core>, _ctx: &AgentCtx, media: GeneratedMedia) -> anyhow::Result<Attachment> {
-    let core = core.clone();
-    tokio::task::spawn_blocking(move || store_media_blocking(&core, media)).await.map_err(|e| anyhow::anyhow!("task failed: {e}"))?
+pub(crate) async fn store_media(core: &Arc<Core>, ctx: &AgentCtx, media: GeneratedMedia) -> anyhow::Result<Attachment> {
+    let (core, category) = (core.clone(), ctx.category);
+    tokio::task::spawn_blocking(move || {
+        let a = store_media_blocking(&core, media)?;
+        attachments::remember(&attachments::dir(&core), category, &a.id);
+        Ok(a)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("task failed: {e}"))?
 }
 
 pub(crate) fn store_media_blocking(core: &Core, media: GeneratedMedia) -> anyhow::Result<Attachment> {
@@ -331,7 +339,7 @@ pub(crate) async fn convert_with(core: &Arc<Core>, ctx: &AgentCtx, req: ConvertI
         match run_candidate(core, ctx, &prep, cmd).await {
             Ok(done) => {
                 core.touch_agent_index(ctx.agent);
-                return finish(core, &prep, cmd, done, &failures);
+                return finish(core, ctx.category, &prep, cmd, done, &failures);
             }
             Err(why) => failures.push(format!("{} failed: {why}", cmd.engine.label())),
         }
@@ -452,7 +460,7 @@ fn tail(stderr: &str) -> String {
     if clean.trim().is_empty() { String::new() } else { format!(": {}", clean.trim()) }
 }
 
-fn finish(core: &Core, prep: &Prep, cmd: &pm::Cmd, done: Done, failures: &[String]) -> ToolReply {
+fn finish(core: &Core, category: CategoryId, prep: &Prep, cmd: &pm::Cmd, done: Done, failures: &[String]) -> ToolReply {
     let max = size_cap(core);
     let size = done.data.len() as u64;
     let name = att::clean_name(&prep.output_rel, "converted");
@@ -470,6 +478,7 @@ fn finish(core: &Core, prep: &Prep, cmd: &pm::Cmd, done: Done, failures: &[Strin
         Ok(a) => a,
         Err(e) => return ToolReply::error(format!("converted, but storing the result failed: {}", e.message)),
     };
+    attachments::remember(&attachments::dir(core), category, &a.id);
     let mut text = format!(
         "Converted {} ({}, {}) to {} ({}, {}) with {} and showed it in the chat. Used {}.",
         prep.input_rel,

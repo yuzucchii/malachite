@@ -112,6 +112,9 @@ async fn agents_show_and_convert_files_and_the_chat_gets_them() {
     assert_eq!((text.as_str(), attachment.mime.as_str()), ("the shot", "image/png"));
     let (path, size) = c.read_attachment(attachment.id.clone()).await.unwrap();
     assert_eq!(std::fs::read(path).unwrap().len() as u64, size);
+    // Noted for its category at once, so its handle works for the category's agents without a search of the rooms.
+    let mark = |id: &mlc_protocol::attachment::AttachmentId| home.path().join("h/attachments/categories").join(cat.id.to_string()).join(id.as_str());
+    assert!(mark(&attachment.id).is_file(), "the category's note of {}", attachment.id.as_str());
 
     // Refusals are tool errors, never a post.
     for p in ["../notes.txt", "/etc/hosts", "missing.png"] {
@@ -138,6 +141,11 @@ async fn agents_show_and_convert_files_and_the_chat_gets_them() {
             }
         };
         assert_eq!(conv.author, Author::Agent(agent.id));
+        let converted = conv.parts.iter().find_map(|p| match p {
+            Part::Attachment { attachment } => Some(attachment.id.clone()),
+            _ => None,
+        });
+        assert!(mark(&converted.expect("the converted file")).is_file(), "the converted file is noted for its category too");
     }
     // A bad request never reaches a converter.
     let o = tool(&c, agent.id, "convert_media", json!({"input": "shot.png", "output": "../escape.jpg"})).await;
