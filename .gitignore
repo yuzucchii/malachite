@@ -2,3 +2,4 @@ target/
 malachite-gui.7z
 .DS_Store
 *.profraw
+__pycache__/
