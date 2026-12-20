@@ -410,6 +410,157 @@ pub const MAX_NATIVE_PDF_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_AUDIO_SECONDS: u32 = 420;
 /// Extracted text up to this many characters goes inline into the answer; longer text is paged.
 pub const PDF_TEXT_INLINE_CHARS: usize = 30_000;
+/// Longest edge of an image sent to a model that makes images (it edits what it is given, so it gets more detail).
+pub const MAX_INPUT_IMAGE_EDGE_MEDIA: u32 = 2048;
+/// Most pixels of an image sent to a model that makes images.
+pub const MAX_INPUT_IMAGE_PIXELS_MEDIA: u64 = 4_000_000;
+
+/// The (edge, pixels) limits of an input image for a model; `makes_media`: the model outputs images.
+pub fn input_image_limits(makes_media: bool) -> (u32, u64) {
+    if makes_media { (MAX_INPUT_IMAGE_EDGE_MEDIA, MAX_INPUT_IMAGE_PIXELS_MEDIA) } else { (MAX_INPUT_IMAGE_EDGE, MAX_INPUT_IMAGE_PIXELS) }
+}
+
+// ──────────────────────── background removal (`remove_background`, capability `media.cutout`) ────────────────────────
+
+/// Largest image `remove_background` takes, in pixels.
+pub const CUTOUT_MAX_PIXELS: u64 = 100_000_000;
+/// Smallest region side `remove_background` works on, in pixels.
+pub const CUTOUT_MIN_REGION: u32 = 16;
+
+/// A rectangle of an image in pixels, origin top left (EXIF orientation applied).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Region {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// `remove_background`: cut the subjects of an image out onto transparency (Apple Vision, run by the daemon).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveBackgroundInput {
+    /// Working-copy path of the image.
+    pub input: String,
+    /// Where the PNG goes (working-copy-relative, ends in `.png`). May overwrite; the VCS keeps the old one.
+    pub output: String,
+    /// `all` (default), `largest`, `each` (one file per subject) or subject numbers like `1,3` (reading order).
+    #[serde(default)]
+    pub subjects: Option<String>,
+    /// Cut the output down to what it keeps (default false: the input's size).
+    #[serde(default)]
+    pub crop: Option<bool>,
+    /// Work only on this part of the image (a panel of a sheet).
+    #[serde(default)]
+    pub region: Option<Region>,
+}
+
+/// Which subjects a cutout keeps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubjectPick {
+    All,
+    Largest,
+    Each,
+    /// Subject numbers, from 1, in the order given, without repeats.
+    Numbers(Vec<u32>),
+}
+
+impl SubjectPick {
+    /// `all`, `largest`, `each` or comma-separated numbers from 1.
+    pub fn parse(s: &str) -> Result<SubjectPick, String> {
+        let t = s.trim();
+        match t.to_ascii_lowercase().as_str() {
+            "" | "all" => return Ok(SubjectPick::All),
+            "largest" => return Ok(SubjectPick::Largest),
+            "each" => return Ok(SubjectPick::Each),
+            _ => {}
+        }
+        let mut out = Vec::new();
+        for part in t.split(',') {
+            let n: u32 = part.trim().parse().ok().filter(|n| *n >= 1).ok_or_else(|| {
+                format!("subjects must be all, largest, each or numbers like 1,3 (got \"{}\").", t.chars().take(40).collect::<String>())
+            })?;
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        }
+        Ok(SubjectPick::Numbers(out))
+    }
+    /// The form the cutout script takes (`all`, `largest`, `each`, `1,3`).
+    pub fn arg(&self) -> String {
+        match self {
+            SubjectPick::All => "all".into(),
+            SubjectPick::Largest => "largest".into(),
+            SubjectPick::Each => "each".into(),
+            SubjectPick::Numbers(v) => v.iter().map(u32::to_string).collect::<Vec<_>>().join(","),
+        }
+    }
+}
+
+impl RemoveBackgroundInput {
+    /// Checks what can be checked without the files. Answers in words for the agent.
+    pub fn validate(&self) -> Result<SubjectPick, String> {
+        let input = self.input.trim();
+        let output = self.output.trim();
+        if input.is_empty() {
+            return Err("Give the image to cut out as input.".into());
+        }
+        if !output.to_ascii_lowercase().ends_with(".png") || output.len() <= 4 {
+            return Err("output must be a .png file (only PNG keeps the transparency).".into());
+        }
+        if output == input && !input.to_ascii_lowercase().ends_with(".png") {
+            return Err("output cannot replace an input that is not a PNG: give a new .png name.".into());
+        }
+        if let Some(r) = self.region {
+            if r.w < CUTOUT_MIN_REGION || r.h < CUTOUT_MIN_REGION {
+                return Err(format!("region must be at least {CUTOUT_MIN_REGION} x {CUTOUT_MIN_REGION} pixels."));
+            }
+        }
+        SubjectPick::parse(self.subjects.as_deref().unwrap_or("all"))
+    }
+}
+
+/// One subject Vision found, numbered in reading order (rows, then columns), from 1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Subject {
+    pub n: u32,
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    /// Its part of all subjects' area, 0 to 1.
+    pub share: f32,
+}
+
+/// A PNG `remove_background` wrote.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CutFile {
+    /// Working-copy-relative.
+    pub path: String,
+    /// The subject it holds; 0 for one combined output.
+    pub subject: u32,
+    /// What it holds, in pixels of the input.
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+    /// Where its top-left corner sits in the input (non-zero when cropped or a region was given).
+    pub offset_x: u32,
+    pub offset_y: u32,
+}
+
+/// What `remove_background` did.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RemoveBackgroundReport {
+    pub files: Vec<CutFile>,
+    pub subjects: Vec<Subject>,
+    /// The part of the input's pixels kept, 0 to 1.
+    pub kept: f32,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// The cut PNGs as chat attachments.
+    #[serde(default)]
+    pub attachments: Vec<crate::Attachment>,
+}
 
 /// What kind of input a file is for a model: what decides the native route or the helper.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -698,5 +849,44 @@ mod tests {
         assert_eq!(estimate_input_tokens(InputKind::Office, None, None, None), 1600);
         const { assert!(MAX_INPUT_IMAGE_BYTES * 4 / 3 <= 5_000_000, "fits Anthropic's 5 MB after base64") };
         assert_eq!(MAX_INPUT_MEDIA_BYTES_PER_REQUEST, 12 * 1024 * 1024);
+    }
+
+    #[test]
+    fn media_models_get_larger_input_images() {
+        assert_eq!(input_image_limits(false), (MAX_INPUT_IMAGE_EDGE, MAX_INPUT_IMAGE_PIXELS));
+        assert_eq!(input_image_limits(true), (2048, 4_000_000));
+    }
+
+    #[test]
+    fn remove_background_input_is_checked() {
+        let ok = RemoveBackgroundInput { input: "art/fox.jpg".into(), output: "art/fox.png".into(), ..Default::default() };
+        assert_eq!(ok.validate(), Ok(SubjectPick::All));
+        let not_png = RemoveBackgroundInput { output: "art/fox.webp".into(), ..ok.clone() };
+        assert!(not_png.validate().unwrap_err().contains(".png"));
+        let same = RemoveBackgroundInput { input: "a.PNG".into(), output: "a.PNG".into(), ..Default::default() };
+        assert!(same.validate().is_ok(), "a PNG may be cut in place");
+        let same_jpg = RemoveBackgroundInput { input: "a.png.jpg".into(), output: "a.png.jpg".into(), ..Default::default() };
+        assert!(same_jpg.validate().is_err());
+        let tiny = RemoveBackgroundInput { region: Some(Region { x: 0, y: 0, w: 15, h: 100 }), ..ok.clone() };
+        assert!(tiny.validate().unwrap_err().contains("16"));
+        let region = RemoveBackgroundInput { region: Some(Region { x: 10, y: 10, w: 16, h: 16 }), ..ok.clone() };
+        assert!(region.validate().is_ok());
+        for (s, want) in [("largest", SubjectPick::Largest), ("Each", SubjectPick::Each), (" all ", SubjectPick::All), ("1, 3,1", SubjectPick::Numbers(vec![1, 3]))] {
+            assert_eq!(RemoveBackgroundInput { subjects: Some(s.into()), ..ok.clone() }.validate(), Ok(want));
+        }
+        for bad in ["0", "two", "1,,2", "-1", "biggest"] {
+            assert!(RemoveBackgroundInput { subjects: Some(bad.into()), ..ok.clone() }.validate().is_err(), "{bad}");
+        }
+        assert_eq!(SubjectPick::Numbers(vec![2, 5]).arg(), "2,5");
+        assert_eq!(SubjectPick::Each.arg(), "each");
+    }
+
+    #[test]
+    fn old_and_minimal_cutout_json_parses() {
+        let i: RemoveBackgroundInput = serde_json::from_str(r#"{"input":"a.jpg","output":"a.png"}"#).unwrap();
+        assert!(i.subjects.is_none() && i.crop.is_none() && i.region.is_none());
+        let r: RemoveBackgroundReport = serde_json::from_str(r#"{"files":[{"path":"a.png","subject":0,"x":0,"y":0,"w":10,"h":10,"offset_x":0,"offset_y":0}],"subjects":[{"n":1,"x":0,"y":0,"w":10,"h":10,"share":1.0}],"kept":0.4}"#).unwrap();
+        assert!(r.warnings.is_empty() && r.attachments.is_empty());
+        assert_eq!(serde_json::from_str::<RemoveBackgroundReport>(&serde_json::to_string(&r).unwrap()).unwrap(), r);
     }
 }

@@ -72,11 +72,15 @@ pub mod caps {
     /// `SetSpendCap`, `SetPauseOnWarning`), `AgentMeta::hold` / `spend`, and `Event::UsageChanged`, which is sent
     /// only to clients whose `Hello` lists this capability.
     pub const USAGE_V1: &str = "usage.v1";
+    /// Requests to a live child with files (`ask_child`; `spawn_agent` files, save_as, variants, wait), one report each.
+    pub const CHILDREN_ASK_V1: &str = "children.ask.v1";
+    /// `remove_background`: cutouts with Apple Vision, run by mlcd.
+    pub const MEDIA_CUTOUT: &str = "media.cutout";
 
     /// Everything mlcd provides.
     pub const DAEMON: &[&str] = &[
         BUILD_INFO, MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, QUIESCE, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1, SKILLS_V1, PLAN_V1, MEDIA_V1,
-        CAPABILITIES_V1, USAGE_V1,
+        CAPABILITIES_V1, USAGE_V1, CHILDREN_ASK_V1, MEDIA_CUTOUT,
     ];
     /// What the GUI uses (it hides a feature when the daemon lacks the capability).
     pub const UI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, CAPABILITIES_V1, USAGE_V1];
@@ -101,6 +105,8 @@ pub mod caps {
             MEDIA_V1 => "images, audio and video from agents",
             CAPABILITIES_V1 => "model capabilities and helpers",
             USAGE_V1 => "usage limits, spend and caps",
+            CHILDREN_ASK_V1 => "asking helper agents again, with files",
+            MEDIA_CUTOUT => "background removal",
             _ => return None,
         })
     }

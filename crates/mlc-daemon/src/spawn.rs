@@ -859,7 +859,7 @@ mod tests {
         }
     }
 
-    fn ask(task: &str) -> SpawnChild { SpawnChild { name: None, task: task.into(), model: None, effort: None, guardrails: None, memory: vec![] } }
+    fn ask(task: &str) -> SpawnChild { SpawnChild { task: task.into(), ..Default::default() } }
 
     fn ctx(info: &AgentInfo) -> AgentCtx { AgentCtx::from_info(info) }
 

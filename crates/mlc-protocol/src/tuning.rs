@@ -254,7 +254,7 @@ impl Default for SpawnLimits {
 }
 
 /// What `spawn_agent` asks for.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SpawnChild {
     /// The child's name; the daemon makes it unique when it is taken or missing.
     #[serde(default)]
@@ -271,6 +271,101 @@ pub struct SpawnChild {
     /// Ids (mem_…) of memory records the child should read.
     #[serde(default)]
     pub memory: Vec<String>,
+    /// Files of the parent's working copy sent with the task (reference images; at most [`MAX_REQUEST_FILES`]).
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// Image children: where the first result goes in the parent's working copy (never overwritten: `<stem>-2` …).
+    #[serde(default)]
+    pub save_as: Option<String>,
+    /// Image children: how many versions to make (1 to [`MAX_VARIANTS`]), one request each, one combined report.
+    #[serde(default)]
+    pub variants: Option<u8>,
+    /// Wait for the child's report and get it as the tool's result (default: true for image children).
+    #[serde(default)]
+    pub wait: Option<bool>,
+    /// Image children: cut the background out of each result (the raw stays as `<stem>-raw.<ext>`).
+    #[serde(default)]
+    pub remove_background: Option<bool>,
+}
+
+/// Most working-copy files sent with one request to a child.
+pub const MAX_REQUEST_FILES: usize = 8;
+/// Most variants of one image request.
+pub const MAX_VARIANTS: u8 = 4;
+/// How long `ask_child` waits for a report by default, in seconds.
+pub const ASK_WAIT_DEFAULT_S: u32 = 600;
+/// The longest `ask_child` may wait, in seconds.
+pub const ASK_WAIT_MAX_S: u32 = 1800;
+
+/// What `ask_child` asks for: a new request to a live child of the caller, with files.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskChild {
+    /// The child, `@name` or its name.
+    pub agent: String,
+    pub text: String,
+    /// Files of the parent's working copy sent with the request (at most [`MAX_REQUEST_FILES`]).
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub save_as: Option<String>,
+    #[serde(default)]
+    pub variants: Option<u8>,
+    #[serde(default)]
+    pub wait: Option<bool>,
+    /// How long to wait (default [`ASK_WAIT_DEFAULT_S`], at most [`ASK_WAIT_MAX_S`]).
+    #[serde(default)]
+    pub timeout_s: Option<u32>,
+    #[serde(default)]
+    pub remove_background: Option<bool>,
+}
+
+impl AskChild {
+    /// The wait in seconds, clamped to 1..=[`ASK_WAIT_MAX_S`].
+    pub fn wait_seconds(&self) -> u32 { self.timeout_s.unwrap_or(ASK_WAIT_DEFAULT_S).clamp(1, ASK_WAIT_MAX_S) }
+    /// The number of variants, clamped to 1..=[`MAX_VARIANTS`].
+    pub fn variant_count(&self) -> u8 { self.variants.unwrap_or(1).clamp(1, MAX_VARIANTS) }
+}
+
+/// A file a child's answer was saved as, in the parent's working copy.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedFile {
+    /// Working-copy-relative path, as actually written.
+    pub path: String,
+    pub mime: String,
+    /// Bytes.
+    pub size: u64,
+    /// Pixels; 0 when it is not an image or could not be read.
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    /// Has the image transparent pixels? `None`: not known.
+    #[serde(default)]
+    pub alpha: Option<bool>,
+    /// With `remove_background`: the uncut original (`<stem>-raw.<ext>`).
+    #[serde(default)]
+    pub raw_path: Option<String>,
+}
+
+/// What came back from one request to a child (`ask_child`, or `spawn_agent` that waited).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChildReport {
+    pub child: ChildInfo,
+    /// The request's number for this child, from 1.
+    pub request: u32,
+    /// Did every variant finish (false: timed out or some failed)?
+    pub complete: bool,
+    #[serde(default)]
+    pub files: Vec<SavedFile>,
+    /// One line per variant that failed, in words.
+    #[serde(default)]
+    pub failed: Vec<String>,
+    /// The child's text answer.
+    #[serde(default)]
+    pub words: String,
+    /// The saved files as chat attachments (shown to the parent).
+    #[serde(default)]
+    pub attachments: Vec<crate::Attachment>,
 }
 
 /// A child as the parent sees it.
@@ -478,5 +573,52 @@ mod tests {
         let flailing = AgentStats { turns: 3, failed_turns: 0, tool_calls: 30, tool_errors: 20, ..Default::default() };
         assert!(flailing.underperforming());
         assert!(!AgentStats { turns: 2, failed_turns: 2, ..Default::default() }.underperforming(), "too early to tell");
+    }
+
+    #[test]
+    fn old_spawn_json_still_parses_and_new_fields_round_trip() {
+        let old: SpawnChild = serde_json::from_str(r#"{"task":"Draw a fox.","model":"custom:mock:MOCK","memory":[]}"#).unwrap();
+        assert!(old.files.is_empty() && old.save_as.is_none() && old.variants.is_none() && old.wait.is_none() && old.remove_background.is_none());
+        let new = SpawnChild {
+            task: "Draw a fox.".into(),
+            files: vec!["ref/front.png".into()],
+            save_as: Some("art/fox.png".into()),
+            variants: Some(3),
+            wait: Some(true),
+            remove_background: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(serde_json::from_str::<SpawnChild>(&serde_json::to_string(&new).unwrap()).unwrap(), new);
+    }
+
+    #[test]
+    fn ask_child_defaults_and_clamps() {
+        let a: AskChild = serde_json::from_str(r#"{"agent":"@painter","text":"Same, but smiling."}"#).unwrap();
+        assert_eq!(a.wait_seconds(), ASK_WAIT_DEFAULT_S);
+        assert_eq!(a.variant_count(), 1);
+        let big = AskChild { timeout_s: Some(99_999), variants: Some(9), ..a.clone() };
+        assert_eq!(big.wait_seconds(), ASK_WAIT_MAX_S);
+        assert_eq!(big.variant_count(), MAX_VARIANTS);
+        assert_eq!(AskChild { variants: Some(0), timeout_s: Some(0), ..a }.variant_count(), 1);
+    }
+
+    #[test]
+    fn a_child_report_round_trips_and_minimal_json_parses() {
+        let child = ChildInfo { agent: AgentId::new(), name: "painter".into(), provider: "google-vertex".into(), model: "gemini-3.1-flash-image".into(), status: "idle".into(), summary: None };
+        let r = ChildReport {
+            child: child.clone(),
+            request: 2,
+            complete: true,
+            files: vec![SavedFile { path: "generated/painter/002.png".into(), mime: "image/png".into(), size: 1234, width: 1024, height: 1024, alpha: Some(false), raw_path: None }],
+            failed: vec![],
+            words: "Here it is.".into(),
+            attachments: vec![],
+        };
+        assert_eq!(serde_json::from_str::<ChildReport>(&serde_json::to_string(&r).unwrap()).unwrap(), r);
+        let min = serde_json::json!({ "child": child, "request": 1, "complete": false });
+        let m: ChildReport = serde_json::from_value(min).unwrap();
+        assert!(m.files.is_empty() && m.words.is_empty() && m.attachments.is_empty());
+        let f: SavedFile = serde_json::from_str(r#"{"path":"a.txt","mime":"text/plain","size":3}"#).unwrap();
+        assert_eq!((f.width, f.height, f.alpha), (0, 0, None));
     }
 }

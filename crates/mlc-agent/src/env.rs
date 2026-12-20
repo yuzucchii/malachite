@@ -11,6 +11,7 @@ use mlc_protocol::{
 };
 use mlc_protocol::{MemoryId, MemoryRecord, MemorySearchResult, MessageId, NewMemory};
 use mlc_protocol::{WorkflowSpec, WorkflowStatus};
+use mlc_protocol::{AskChild, ChildReport, RemoveBackgroundInput, RemoveBackgroundReport};
 use mlc_protocol::{AgentStats, ChildInfo, EffectiveTuning, FetchRequest, FetchedPage, SearchQuery, SearchResults, SpawnChild, StoredSummary, WebAvail};
 use mlc_protocol::subzero::UiBuild;
 use mlc_protocol::{Attachment, ConvertInput, MediaTools, PermissionId, PlanInput, SendMediaInput, SkillEntry, SkillInvocation};
@@ -478,6 +479,14 @@ pub trait AgentEnv: Send + Sync + 'static {
 
     /// Create a child of `ctx.agent` (docs/specs/providers.md §8). Limits are the daemon's to enforce.
     async fn spawn_child(&self, _ctx: &AgentCtx, _req: SpawnChild) -> Result<ChildInfo> { Err(anyhow::anyhow!("spawning agents is not available here")) }
+
+    /// Send a new request, with files, to a live child of `ctx.agent` (`ask_child`). Waits for the report when asked.
+    async fn ask_child(&self, _ctx: &AgentCtx, _req: AskChild) -> Result<ChildReport> { Err(anyhow::anyhow!("asking a helper agent is not available here")) }
+
+    /// Cut the subjects of an image in `ctx.agent`'s working copy out onto transparency (`remove_background`).
+    async fn remove_background(&self, _ctx: &AgentCtx, _req: RemoveBackgroundInput) -> Result<RemoveBackgroundReport> {
+        Err(anyhow::anyhow!("background removal is not available here"))
+    }
 
     /// The agents `ctx.agent` spawned.
     async fn children(&self, _ctx: &AgentCtx) -> Result<Vec<ChildInfo>> { Ok(Vec::new()) }

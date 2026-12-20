@@ -82,7 +82,10 @@ pub use decision::{
     AnswerValue, Decision, DecisionAnswer, DecisionClass, DecisionKind, DecisionState, Form, FormAnswer, FormTier, PlanInput, PlanStep, Question, QuestionKind,
     SkillGrantCard,
 };
-pub use media::{ConvertInput, MediaClass, MediaEngine, MediaTool, MediaTools, SendMediaInput};
+pub use media::{
+    ConvertInput, CutFile, MediaClass, MediaEngine, MediaTool, MediaTools, Region, RemoveBackgroundInput, RemoveBackgroundReport, SendMediaInput, Subject,
+    SubjectPick,
+};
 pub use skills::{
     SkillCommand, SkillCommandInfo, SkillCommandKind, SkillDetail, SkillEntry, SkillFile, SkillFinding, SkillGrants, SkillInvocation, SkillOrigin, SkillRecord,
     SkillRisk, SkillScan, SkillSource, SkillState, SkillTransition,
@@ -98,8 +101,8 @@ pub use keys::{CatalogSource, CatalogStatus, DetectedKey, ImportReport, KeyCheck
 pub use providers::{ProviderEntry, ProviderKind};
 pub use reasoning::{FastCaps, FastKind, ModelCaps, ModelPrice, ReasoningCaps};
 pub use tuning::{
-    AgentMeta, AgentStats, AgentTuning, ChildInfo, CompactTuning, CompactionPolicy, EffectiveTuning, Fired, GuardrailPreset, PresetSource,
-    RoutePin, SpawnChild, SpawnLimits, Speed, StoredSummary, WebAvail,
+    AgentMeta, AgentStats, AgentTuning, AskChild, ChildInfo, ChildReport, CompactTuning, CompactionPolicy, EffectiveTuning, Fired, GuardrailPreset, PresetSource,
+    RoutePin, SavedFile, SpawnChild, SpawnLimits, Speed, StoredSummary, WebAvail,
 };
 pub use workflow::{
     OnFailure, PhaseSpec, PhaseState, PhaseStatus, TaskSpec, TaskState, TaskStatus, WorkflowId, WorkflowSpec, WorkflowState, WorkflowStatus,

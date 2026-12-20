@@ -88,7 +88,7 @@ fn parse_spawn(input: &Value) -> Result<SpawnChild, String> {
     }
     // `{:?}` is the `mem_<ulid>` form the schema promises.
     let memory = memory.iter().map(|m| format!("{m:?}")).collect();
-    Ok(SpawnChild { name, task: task.to_string(), model, effort, guardrails, memory })
+    Ok(SpawnChild { name, task: task.to_string(), model, effort, guardrails, memory, ..Default::default() })
 }
 
 /// A short lowercase handle. A leading `@` is accepted (agents are written that way everywhere else) and case is
