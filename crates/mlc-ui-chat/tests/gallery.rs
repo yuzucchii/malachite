@@ -318,8 +318,11 @@ fn approvals_wait_a_reject_goes_at_once_with_its_note_and_open_in_room_selects_t
     assert_eq!(g.read_with(vcx, |g, cx| g.approvals_waiting(cx)), 0);
 
     // R opens the note, Enter sends the reject with the image.
+    // The mock Atlas answers a message that says "image" with a picture of its own; let it land so the tiles stay put.
+    pump_until(vcx, |cx| g.read_with(cx, |g, _| g.visible().len() >= 3));
     let n = rec.posts().len();
-    click(vcx, &format!("{TILE_SELECTOR}-1"));
+    let ix = g.read_with(vcx, |g, _| g.visible().iter().position(|i| *i == first)).expect("the first image is shown");
+    click(vcx, &format!("{TILE_SELECTOR}-{ix}"));
     assert_eq!(g.read_with(vcx, |g, _| g.viewer_image().cloned()), Some(first.clone()));
     vcx.simulate_keystrokes("r");
     assert!(g.read_with(vcx, |g, _| g.note_open()));

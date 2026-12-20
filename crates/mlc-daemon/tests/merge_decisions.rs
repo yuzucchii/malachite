@@ -55,6 +55,15 @@ async fn turn_done(rx: &mut broadcast::Receiver<Event>, room: Room) {
     wait_for(rx, "the agent's reply", |e| matches!(e, Event::MessageFinished { room: r, .. } if *r == room)).await;
 }
 
+/// `req` (a merge into `agent`'s branch) while the agent is offline: an online, idle agent's working copy would follow
+/// the merge at once and the agent would take a turn on the notice, so there would be no race to test.
+async fn behind_her_back(c: &Client, agent: &AgentInfo, req: Request) -> Response {
+    call(c, Request::AgentOff { agent: AgentRef::Id { id: agent.id }, confirm_busy: true }).await;
+    let r = call(c, req).await;
+    call(c, Request::AgentOn { agent: AgentRef::Id { id: agent.id }, deliver: None }).await;
+    r
+}
+
 fn plumbing_free(text: &str) {
     for w in ["object", "blob", "tree", "segment", "refs", "gc ", "fingerprint"] {
         assert!(!text.to_lowercase().contains(w), "`{w}` in {text}");
@@ -342,11 +351,11 @@ async fn an_agent_decides_and_finishes_a_merge_into_its_own_branch(c: &Client, p
     tool(&c, bob.id, "write_file", json!({"path": "notes.txt", "content": "bob\n"})).await;
     tool(&c, bob.id, "commit", json!({"message": "Bob's note"})).await;
     call(&c, Request::Merge { category: cat.id, branch: bob.branch.clone(), into: None }).await;
-    call(&c, Request::Merge { category: cat.id, branch: "main".into(), into: Some(ann.branch.clone()) }).await;
-
-    // Ann, still on the old base, writes her own note: her commit races her branch.
+    // Ann, still on the old base, writes her own note; she is offline while main lands on her branch, so her working
+    // copy does not follow it and nobody tells her: her commit races her branch.
     let o = tool(&c, ann.id, "write_file", json!({"path": "notes.txt", "content": "ann\n"})).await;
     assert!(!o.is_error, "{o:?}");
+    behind_her_back(&c, &ann, Request::Merge { category: cat.id, branch: "main".into(), into: Some(ann.branch.clone()) }).await;
     let o = tool(&c, ann.id, "commit", json!({"message": "Ann's note"})).await;
     assert!(!o.is_error, "{o:?}");
     let Event::MergePending { merge: m, .. } = wait_for(&mut ev, "MergePending", |e| matches!(e, Event::MergePending { .. })).await else {
@@ -394,13 +403,13 @@ async fn an_agent_decides_and_finishes_a_merge_into_its_own_branch(c: &Client, p
     tool(&c, bob.id, "write_file", json!({"path": "other.txt", "content": "bob's other\n"})).await;
     tool(&c, bob.id, "commit", json!({"message": "Bob's other note"})).await;
     call(&c, Request::Merge { category: cat.id, branch: bob.branch.clone(), into: None }).await;
+    let o = tool(&c, ann.id, "write_file", json!({"path": "other.txt", "content": "ann's other\n"})).await;
+    assert!(!o.is_error, "{o:?}");
     let Response::Merged { merge: None, head: branch_head, .. } =
-        call(&c, Request::Merge { category: cat.id, branch: "main".into(), into: Some(ann.branch.clone()) }).await
+        behind_her_back(&c, &ann, Request::Merge { category: cat.id, branch: "main".into(), into: Some(ann.branch.clone()) }).await
     else {
         panic!("main lands on Ann's branch")
     };
-    let o = tool(&c, ann.id, "write_file", json!({"path": "other.txt", "content": "ann's other\n"})).await;
-    assert!(!o.is_error, "{o:?}");
     let o = tool(&c, ann.id, "commit", json!({"message": "Ann's other note"})).await;
     assert!(!o.is_error, "{o:?}");
     let Event::MergePending { merge: m, .. } =

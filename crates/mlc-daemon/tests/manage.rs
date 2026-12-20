@@ -736,11 +736,13 @@ async fn work_that_cannot_be_saved_is_kept() {
     assert!(!tool(&c, bob.id, "commit", json!({"message": "Bob's note"})).await.is_error);
     c.call(Request::Merge { category: cat.id, branch: bob.branch.clone(), into: None }).await.unwrap();
     for x in [&ann, &cid] {
-        c.call(Request::Merge { category: cat.id, branch: "main".into(), into: Some(x.branch.clone()) }).await.unwrap();
-        // Its own note races its branch: the commit waits on a merge decision.
+        // Its own note is already written, so its working copy does not follow the merge at once.
         tool(&c, x.id, "write_file", json!({"path": "notes.txt", "content": format!("{}\n", x.spec.name)})).await;
+        c.call(Request::Merge { category: cat.id, branch: "main".into(), into: Some(x.branch.clone()) }).await.unwrap();
+        // Its note races its branch: the commit waits on a merge decision.
         let o = tool(&c, x.id, "commit", json!({"message": "my note"})).await;
-        assert!(!o.is_error, "{o:?}");
+        // Its turn on the merge notice may have reached the decision first; either way a merge waits.
+        assert!(!o.is_error || o.output.contains("waiting for a merge decision"), "{o:?}");
         wait_for(&mut events, "the merge that waits", |e| matches!(e, Event::MergePending { merge, .. } if merge.into == x.branch)).await;
         wait_for(&mut events, "its turn on the notice", turn_end(x.room)).await;
         // More work while it waits: commits are refused now.

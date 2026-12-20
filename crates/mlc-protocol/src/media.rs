@@ -510,10 +510,10 @@ impl RemoveBackgroundInput {
         if output == input && !input.to_ascii_lowercase().ends_with(".png") {
             return Err("output cannot replace an input that is not a PNG: give a new .png name.".into());
         }
-        if let Some(r) = self.region {
-            if r.w < CUTOUT_MIN_REGION || r.h < CUTOUT_MIN_REGION {
-                return Err(format!("region must be at least {CUTOUT_MIN_REGION} x {CUTOUT_MIN_REGION} pixels."));
-            }
+        if let Some(r) = self.region
+            && (r.w < CUTOUT_MIN_REGION || r.h < CUTOUT_MIN_REGION)
+        {
+            return Err(format!("region must be at least {CUTOUT_MIN_REGION} x {CUTOUT_MIN_REGION} pixels."));
         }
         SubjectPick::parse(self.subjects.as_deref().unwrap_or("all"))
     }
