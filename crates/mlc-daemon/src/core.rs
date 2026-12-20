@@ -93,6 +93,8 @@ pub(crate) struct Core {
     /// ... and the update service's state machine (§8; work package K).
     #[allow(dead_code)]
     pub updates: crate::updates::State,
+    /// Usage (docs/specs/usage.md): the book of meters, agents' spend, holds and their timer (`crate::usage`).
+    pub usage: crate::usage::State,
 }
 
 /// Agent → agent forwards allowed per pair within [`FORWARD_WINDOW`].
@@ -149,6 +151,7 @@ impl Core {
             fork_notes: Default::default(),
             quiesce: Default::default(),
             updates: Default::default(),
+            usage: Default::default(),
         }
     }
 
@@ -252,6 +255,8 @@ impl Core {
             }
             _ => {}
         }
+        // Turns and token counts for the usage book; a removed agent's hold goes with it.
+        crate::usage::observe(self, &ev);
         let _ = self.bus.send(ev);
         if let Some(f) = follow_up {
             let _ = self.bus.send(f);

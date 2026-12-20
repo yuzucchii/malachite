@@ -327,6 +327,8 @@ async fn state_of(core: &Arc<Core>, id: &ProviderId) -> RpcResult<ProviderState>
 /// After a change: the backends see the new keys, and everybody is told.
 async fn changed(core: &Arc<Core>, id: &ProviderId) {
     crate::backends::reload_backends(core);
+    // Usage is booked per key: the active one may be another now.
+    crate::usage::forget_accounts(core, id);
     match state_of(core, id).await {
         Ok(state) => core.publish(Event::ProviderChanged(state)),
         Err(e) => tracing::warn!("the state of provider {id} could not be built: {e}"),
@@ -770,6 +772,34 @@ async fn test_key(core: &Arc<Core>, provider: ProviderId, slot: Option<KeyId>) -
     }
     changed(core, &provider).await;
     Ok(Response::KeyChecked(check))
+}
+
+/// Usage (docs/specs/usage.md §3): OpenRouter's `GET /key` for its active key, the one usage endpoint Malachite asks.
+/// Answers the key slot and its meter (credits left, the limit, everything spent); `None` without a key.
+pub(crate) async fn openrouter_credits(core: &Arc<Core>) -> RpcResult<Option<(KeyId, mlc_protocol::usage::UsageMeter)>> {
+    let id = ProviderId::OpenRouter;
+    let c = core.clone();
+    let (ctx, active) = blocking(move || Ok((Ctx::load(&c), c.auth.key_slots(&ProviderId::OpenRouter).active_slot().map(|s| s.id.clone())))).await?;
+    let spec = spec_of(&id, &ctx.custom).ok_or_else(|| RpcError::internal("OpenRouter is missing from the provider list"))?;
+    let Probe::OpenRouter { base } = probe_for(&spec, &ctx)? else { return Err(RpcError::internal("OpenRouter has no /key endpoint")) };
+    ensure_config(core, &spec);
+    let credential = match core.auth.credential_slot(&id, active.as_deref()).await {
+        Ok(c) => c,
+        Err(AuthError::NotConfigured(_) | AuthError::NotSignedIn(_)) => return Ok(None),
+        Err(e) => return Err(auth_err(e, "")),
+    };
+    let key = credential.token.as_str();
+    let (status, body) = http_get(&format!("{}/key", base.trim_end_matches('/')), &AuthStyle::Bearer, &[], key)
+        .await
+        .map_err(|m| RpcError::new(ErrorCode::Unavailable, format!("OpenRouter's credit could not be read: {}", redact(&m, key))))?;
+    let (ok, message) = status_message(status);
+    if !ok {
+        return Err(RpcError::new(ErrorCode::Unavailable, format!("OpenRouter's credit could not be read: {message}")));
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(&body).map_err(|_| RpcError::new(ErrorCode::Unavailable, "OpenRouter's credit could not be read: its answer was not understood"))?;
+    let account = active.unwrap_or_else(|| mlc_protocol::keys::DEFAULT_KEY.to_string());
+    Ok(mlc_providers::limits::openrouter_key(&value).map(|m| (account, m)))
 }
 
 // ───────────────────────────── importing detected keys ─────────────────────────────

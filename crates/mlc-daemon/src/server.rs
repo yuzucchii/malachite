@@ -19,6 +19,8 @@ use tokio::task::AbortHandle;
 pub(crate) struct Subs {
     all: bool,
     cats: HashSet<CategoryId>,
+    /// The client's `Hello` lists `usage.v1`: it is sent `Event::UsageChanged` (an older client could not read it).
+    usage: bool,
 }
 
 impl Subs {
@@ -43,6 +45,9 @@ impl Subs {
     }
     pub fn any(&self) -> bool { self.all || !self.cats.is_empty() }
     pub fn wants(&self, ev: &Event) -> bool {
+        if matches!(ev, Event::UsageChanged(_)) && !self.usage {
+            return false;
+        }
         match ev.category() {
             None => self.any(),
             Some(c) => self.all || self.cats.contains(&c),
@@ -50,7 +55,14 @@ impl Subs {
     }
 }
 
+/// The client announced `usage.v1` (clients list it among what they want; a peer daemon among what it provides).
+fn speaks_usage(build: Option<&BuildInfo>) -> bool {
+    build.is_some_and(|b| b.caps.iter().chain(&b.wants).any(|c| c == mlc_protocol::build::caps::USAGE_V1))
+}
+
 pub(crate) async fn accept_loop(core: Arc<Core>, listener: UnixListener) {
+    // Usage holds: re-armed from the store, the ones whose reset passed while mlcd was down resume now.
+    crate::usage::start(&core);
     let mut shutdown = core.shutdown_tx.subscribe();
     loop {
         tokio::select! {
@@ -136,6 +148,7 @@ async fn connection(core: Arc<Core>, stream: UnixStream) {
             Request::Hello { client, build, .. } => {
                 // Only logged (debug): a client is never refused for its build (docs/specs/updates.md §3.4).
                 crate::hello::note_client(client, build.as_ref());
+                subs.lock().usage = speaks_usage(build.as_ref());
                 hello = true;
                 Some(Ok(Response::Hello {
                     protocol_version: PROTOCOL_VERSION,
@@ -292,6 +305,33 @@ mod tests {
         assert!(s.wants(&ev(a)), "still subscribed to all");
         s.unsubscribe(None);
         assert!(!s.wants(&ev(a)) && !s.wants(&global));
+    }
+
+    #[test]
+    fn usage_changed_goes_only_to_clients_that_speak_usage_v1() {
+        let report = Event::UsageChanged(mlc_protocol::usage::UsageReport {
+            provider: ProviderId::ClaudeCode,
+            account: mlc_protocol::usage::SUBSCRIPTION.into(),
+            meter: mlc_protocol::usage::UsageMeter::Windows { windows: Vec::new() },
+            source: mlc_protocol::usage::MeterSource::Stream,
+            observed_ms: 1,
+        });
+        let mut s = Subs::default();
+        s.subscribe(None);
+        assert!(!s.wants(&report) && s.wants(&Event::Lagged { skipped: 1 }));
+        s.usage = true;
+        assert!(s.wants(&report));
+
+        assert!(!speaks_usage(None));
+        let mut b = mlc_protocol::build::current("mlc");
+        b.caps.clear();
+        b.wants.clear();
+        assert!(!speaks_usage(Some(&b)));
+        b.wants.push(mlc_protocol::build::caps::USAGE_V1.into());
+        assert!(speaks_usage(Some(&b)));
+        b.wants.clear();
+        b.caps.push(mlc_protocol::build::caps::USAGE_V1.into());
+        assert!(speaks_usage(Some(&b)));
     }
 
     use std::pin::Pin;

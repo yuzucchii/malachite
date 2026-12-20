@@ -42,7 +42,13 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         | Request::ListDecisions { .. }
         | Request::AnswerDecision { .. }) => return crate::skills::handle(core, req).await,
         Request::MediaTools => Response::MediaTools(crate::media::media_tools().await),
-        Request::UsageStatus { .. } | Request::RefreshUsage { .. } | Request::ResumeHold { .. } | Request::CancelHold { .. } | Request::SetSpendCap { .. } | Request::SetPauseOnWarning { .. } => return Err(RpcError::bad_request("not available yet in this mlcd")),
+        // ── usage (docs/specs/usage.md §5) ──
+        req @ (Request::UsageStatus { .. }
+        | Request::RefreshUsage { .. }
+        | Request::ResumeHold { .. }
+        | Request::CancelHold { .. }
+        | Request::SetSpendCap { .. }
+        | Request::SetPauseOnWarning { .. }) => return crate::usage::handle(core, req).await,
         // ── capabilities per model (docs/specs/capabilities.md §7) ──
         Request::HarnessServices => Response::HarnessServices(crate::capabilities::services(core).await),
         Request::ResolveCapabilities { provider, model, agent } => Response::Capabilities(crate::capabilities::resolve_request(core, provider, model, agent).await?),

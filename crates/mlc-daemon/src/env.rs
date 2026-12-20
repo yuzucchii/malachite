@@ -469,6 +469,14 @@ impl AgentEnv for DaemonEnv {
         let (_, o) = crate::merges::agent_finish(&self.core, ctx, merge).await.map_err(rpc)?;
         Ok(mlc_agent::FinishedMerge { head: o.head, waiting: o.pending, conflicts: o.conflicts })
     }
+
+    // usage (docs/specs/usage.md)
+
+    async fn record_meter(&self, ctx: &AgentCtx, meter: mlc_protocol::usage::UsageMeter) { crate::usage::record_meter(&self.core, ctx.agent, meter).await }
+
+    async fn limit_reached(&self, ctx: &AgentCtx, req: mlc_agent::HoldRequest) { crate::usage::limit_reached(&self.core, ctx.agent, req).await }
+
+    async fn spend_check(&self, ctx: &AgentCtx) -> Option<String> { crate::usage::spend_check(&self.core, ctx.agent).await }
 }
 
 /// The agent's per-task cargo target dir (`paths::target_dir` under this daemon's data dir).

@@ -425,6 +425,11 @@ impl Core {
         if crate::quiesce::is_quiesced(self) {
             return false;
         }
+        // Then holds (docs/specs/usage.md §4): a held agent's delivery waits on its hold and is handed over, in order,
+        // when it resumes. `true`: the dispatch claim stays, so nothing else hands it over meanwhile.
+        if crate::usage::park(self, info, msg, text, &role, &mentioned, &memory) {
+            return true;
+        }
         // `/skill:command args` of a loaded skill becomes the instruction to run it (skills spec §9.2).
         let text = &crate::skills::expand_invocation(self, info, msg, text);
         let mentioned_by = MentionedBy { author: msg.author, message: msg.id, room: msg.room, mentioned, role, memory };

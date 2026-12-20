@@ -1,0 +1,700 @@
+//! Holds (docs/specs/usage.md §4): an agent waits for a limit's reset or for the owner, instead of failing.
+//!
+//! * A provider's limit holds the **account** (every agent on that login or key): the setting
+//!   `usage.hold.<provider>.<account>`, mirrored on each agent's `AgentMeta.hold`. A dollar cap (and `Other`) holds
+//!   one agent.
+//! * A held agent's deliveries are **parked** ([`park`]): queued on its hold (at most 64), with their routing kept in
+//!   `usage.parked.<agent>` so a restart loses nothing, and one notice in the room. The dispatch claim stays, so
+//!   nothing else hands the message over meanwhile.
+//! * At the **resume** (the reset passed, or the owner's `ResumeHold`) an agent whose work the hold stopped is told
+//!   to continue (`usage.continue.<agent>` remembers it), then its parked messages are delivered in order.
+//!   **Cancel** ends the hold without either: the parked messages stay in the room.
+//! * A hold that comes back within 30 minutes of resuming by itself is a re-hold; after
+//!   [`usage::MAX_AUTO_REHOLDS`] the account waits for the owner.
+
+use super::{Inner, Key, account_now, account_of, agent_exists, caps, inner, now, publish_agent, wake};
+use crate::agents::text_message;
+use crate::core::{Core, RpcResult};
+use crate::routing::at_name;
+use mlc_agent::AgentCommand;
+use mlc_protocol::mention::{MentionRole, MentionedAgent};
+use mlc_protocol::usage::{self, HoldReason, UsageHold};
+use mlc_protocol::*;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// A hold placed again this soon after its account resumed by itself is a re-hold.
+const REHOLD_WINDOW_MS: u64 = 30 * 60 * 1000;
+/// What the room is told when the owner resumes.
+const RESUMED_BY_OWNER: &str = "Resumed; continuing.";
+/// A reset further away than this is shown with its weekday.
+const SAME_DAY_MS: u64 = 20 * 60 * 60 * 1000;
+
+const PARKED_PREFIX: &str = "usage.parked.";
+const OWED_PREFIX: &str = "usage.continue.";
+
+fn parked_key(agent: AgentId) -> String { format!("{PARKED_PREFIX}{agent}") }
+fn owed_key(agent: AgentId) -> String { format!("{OWED_PREFIX}{agent}") }
+
+/// How a parked message is handed over at the resume: what `send_delivery` was given.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Parked {
+    pub message: MessageId,
+    pub text: String,
+    pub role: MentionRole,
+    #[serde(default)]
+    pub mentioned: Vec<MentionedAgent>,
+    #[serde(default)]
+    pub memory: Vec<MemoryId>,
+}
+
+/// The setting `usage.parked.<agent>`.
+#[derive(Serialize, Deserialize)]
+struct ParkedSetting {
+    agent: AgentId,
+    items: Vec<Parked>,
+}
+
+/// A hold of a whole account (a provider's limit, a pause near it), as opposed to one agent's.
+pub(super) fn is_account_hold(h: &UsageHold) -> bool { matches!(h.reason, HoldReason::LimitReached | HoldReason::PauseOnWarning) }
+
+// ───────────────────────────────── the store ─────────────────────────────────
+
+/// Read the holds, parked messages and owed continues back (once, at the first use).
+pub(super) fn load(core: &Core, g: &mut Inner) {
+    let rows = |prefix: &str| {
+        core.store.list_settings(prefix).unwrap_or_else(|e| {
+            tracing::warn!("usage: the settings {prefix}* could not be read: {e}");
+            Vec::new()
+        })
+    };
+    for (key, v) in rows(usage::settings::HOLD_PREFIX) {
+        match serde_json::from_value::<UsageHold>(v) {
+            Ok(h) => {
+                g.accounts.insert((h.provider.clone(), h.account.clone()), h);
+            }
+            Err(e) => tracing::warn!("usage: the hold {key} is unreadable and is ignored: {e}"),
+        }
+    }
+    for (key, v) in rows(PARKED_PREFIX) {
+        match serde_json::from_value::<ParkedSetting>(v) {
+            Ok(p) => {
+                g.parked.insert(p.agent, p.items);
+            }
+            Err(e) => tracing::warn!("usage: {key} is unreadable; those messages are handed over as they were posted: {e}"),
+        }
+    }
+    for (_, v) in rows(OWED_PREFIX) {
+        if let Ok(agent) = serde_json::from_value::<AgentId>(v) {
+            g.owed.insert(agent);
+        }
+    }
+    match core.store.list_agents(None) {
+        Ok(agents) => {
+            for a in agents {
+                if let Some(h) = crate::tuning::load_meta(core, a.id).hold {
+                    g.agents.insert(a.id, h);
+                }
+            }
+        }
+        Err(e) => tracing::warn!("usage: the agents' holds could not be read: {e}"),
+    }
+}
+
+/// Write what memory says about `agent`: its hold (on `AgentMeta`), its parked messages, its owed continue.
+fn persist(core: &Core, agent: AgentId) {
+    let _io = core.usage.io.lock();
+    let exists = agent_exists(core, agent);
+    if exists {
+        crate::tuning::update_meta(core, agent, |m| m.hold = core.usage.inner.lock().agents.get(&agent).cloned());
+    }
+    let (parked, owed) = {
+        let g = core.usage.inner.lock();
+        (g.parked.get(&agent).filter(|p| !p.is_empty()).cloned(), g.owed.contains(&agent))
+    };
+    let parked = match parked {
+        Some(items) if exists => serde_json::to_value(ParkedSetting { agent, items })
+            .map_err(mlc_store::StoreError::from)
+            .and_then(|v| core.store.set_setting(&parked_key(agent), &v)),
+        _ => core.store.delete_setting(&parked_key(agent)).map(|_| ()),
+    };
+    let owed = if owed && exists {
+        core.store.set_setting(&owed_key(agent), &serde_json::json!(agent))
+    } else {
+        core.store.delete_setting(&owed_key(agent)).map(|_| ())
+    };
+    if let Err(e) = parked.and(owed) {
+        tracing::warn!("usage: the hold of agent {agent} could not be stored: {e}");
+    }
+}
+
+/// The agent's work stopped at a hold: tell it to continue at the resume.
+pub(super) fn set_owed(core: &Core, agent: AgentId) {
+    if !inner(core).owed.insert(agent) {
+        return;
+    }
+    if let Err(e) = core.store.set_setting(&owed_key(agent), &serde_json::json!(agent)) {
+        tracing::warn!("usage: could not remember that agent {agent} is to continue: {e}");
+    }
+}
+
+/// A held agent's step was refused. A chat-loop agent keeps its input in its transcript and is told to continue at
+/// the resume. An external agent's session (the `claude` CLI) is refused before it is sent anything, so the message
+/// its turn was for is handed over again instead, ahead of what was parked after it.
+pub(super) fn refused(core: &Core, agent: AgentId) {
+    let input = core.agent_rt(agent).and_then(|rt| {
+        let external = matches!(core.backend(&rt.handle.info().spec.provider), Some(mlc_llm::Backend::Agent(_)));
+        external.then(|| rt.handle.current_input()).flatten()
+    });
+    let Some(message) = input else { return set_owed(core, agent) };
+    let queued = {
+        let mut g = inner(core);
+        match g.agents.get_mut(&agent) {
+            Some(h) if h.queued.contains(&message) => true,
+            Some(h) if h.queued.len() < usage::MAX_QUEUED => {
+                h.queued.insert(0, message);
+                true
+            }
+            _ => false,
+        }
+    };
+    if queued {
+        persist(core, agent);
+        publish_agent(core, agent);
+    } else {
+        set_owed(core, agent);
+    }
+}
+
+/// Nothing stopped after all: no continue at the resume.
+pub(super) fn clear_owed(core: &Core, agent: AgentId) {
+    let was = inner(core).owed.remove(&agent);
+    if was && let Err(e) = core.store.delete_setting(&owed_key(agent)) {
+        tracing::debug!("usage: forget that agent {agent} is to continue: {e}");
+    }
+}
+
+/// The agent was removed: nothing of it is kept.
+pub(super) fn forget(core: &Core, agent: AgentId) {
+    let had = {
+        let mut g = inner(core);
+        g.seen.remove(&agent);
+        g.resuming.remove(&agent);
+        let held = g.agents.remove(&agent).is_some();
+        let parked = g.parked.remove(&agent).is_some();
+        held | parked | g.owed.remove(&agent)
+    };
+    if had {
+        for key in [parked_key(agent), owed_key(agent)] {
+            if let Err(e) = core.store.delete_setting(&key) {
+                tracing::debug!("forget {key}: {e}");
+            }
+        }
+    }
+}
+
+// ───────────────────────────────── placing holds ─────────────────────────────────
+
+/// Hold a whole account until `until` (none: until the owner resumes it), and every agent on it. `also`: an agent
+/// that must be held with it whatever its account looks like (the one whose turn hit the limit).
+pub(super) async fn hold_account(core: &Arc<Core>, key: Key, reason: HoldReason, until: Option<u64>, window: Option<String>, also: Option<AgentId>) {
+    let now = now(core);
+    let hold = {
+        let mut g = inner(core);
+        let rehold = g.resumed.get(&key).filter(|(t, _)| now.saturating_sub(*t) < REHOLD_WINDOW_MS).map(|(_, n)| n.saturating_add(1));
+        let h = match g.accounts.get(&key) {
+            Some(old) => {
+                let mut h = old.clone();
+                // A limit is stronger than a pause near it, and the later reset wins.
+                if reason == HoldReason::LimitReached {
+                    h.reason = reason;
+                }
+                h.until_ms = match (old.until_ms, until) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => b.or(a),
+                };
+                if window.is_some() {
+                    h.window = window;
+                }
+                h
+            }
+            None => {
+                let mut h = UsageHold::new(key.0.clone(), key.1.clone(), reason, now);
+                h.until_ms = until;
+                h.window = window;
+                h.rehold_count = rehold.unwrap_or(0);
+                if h.until_ms.is_some() && !h.auto_resumes() {
+                    h.note = Some(format!(
+                        "It was held again {} times right after the reset, so it waits for you: resume it when the limit has room.",
+                        h.rehold_count
+                    ));
+                }
+                h
+            }
+        };
+        g.accounts.insert(key.clone(), h.clone());
+        h
+    };
+    match serde_json::to_value(&hold) {
+        Ok(v) => {
+            if let Err(e) = core.store.set_setting(&usage::settings::hold(&key.0, &key.1), &v) {
+                tracing::warn!("usage: the hold of {} could not be stored (it ends if mlcd restarts): {e}", key.0);
+            }
+        }
+        Err(e) => tracing::warn!("usage: the hold of {} could not be written: {e}", key.0),
+    }
+    let infos = core.list_agents(None).unwrap_or_default();
+    for info in infos {
+        let on_account = info.spec.provider == key.0 && account_of(core, &key.0, info.spec.tuning.key.as_deref()).await == key.1;
+        if on_account || also == Some(info.id) {
+            mirror(core, info.id, &hold);
+        }
+    }
+    wake(core);
+}
+
+/// Put an account's hold on one of its agents (keeping what is already parked). A cap hold stays: it needs the owner.
+pub(super) fn mirror(core: &Core, agent: AgentId, hold: &UsageHold) {
+    let changed = {
+        let mut g = inner(core);
+        match g.agents.get_mut(&agent) {
+            Some(h) if h.reason == HoldReason::SpendCap => false,
+            Some(h) => {
+                let new = UsageHold { queued: h.queued.clone(), ..hold.clone() };
+                let changed = *h != new;
+                *h = new;
+                changed
+            }
+            None => {
+                g.agents.insert(agent, UsageHold { queued: Vec::new(), ..hold.clone() });
+                true
+            }
+        }
+    };
+    if changed {
+        persist(core, agent);
+        publish_agent(core, agent);
+    }
+}
+
+/// Hold one agent (a cap, `Other`). False when it already had exactly this hold.
+pub(super) fn hold_agent(core: &Core, agent: AgentId, hold: UsageHold) -> bool {
+    {
+        let mut g = inner(core);
+        let old = g.agents.get(&agent);
+        if old.is_some_and(|h| h.reason == hold.reason && h.until_ms == hold.until_ms && h.note == hold.note) {
+            return false;
+        }
+        let queued = old.map(|h| h.queued.clone()).unwrap_or_default();
+        g.agents.insert(agent, UsageHold { queued, ..hold });
+    }
+    persist(core, agent);
+    publish_agent(core, agent);
+    wake(core);
+    true
+}
+
+// ───────────────────────────────── the gate ─────────────────────────────────
+
+enum Parking {
+    Queued(UsageHold, bool),
+    Already,
+    Full,
+}
+
+/// Asked by `send_delivery` (after the quiesce check): is `info` held? Then the delivery is parked for the resume and
+/// the answer is true (handed over, as far as the caller is concerned: the dispatch claim stays). The first parked
+/// message of a hold gets one notice in its room.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn park(core: &Core, info: &AgentInfo, msg: &Message, text: &str, role: &MentionRole, mentioned: &[MentionedAgent], memory: &[MemoryId]) -> bool {
+    let account_wide = {
+        let g = inner(core);
+        if g.agents.contains_key(&info.id) {
+            false
+        } else if g.accounts.keys().any(|(p, _)| *p == info.spec.provider) {
+            true
+        } else {
+            return false;
+        }
+    };
+    // Its account may be held while the hold has not reached it yet (a new agent).
+    let account = account_wide.then(|| account_now(core, &info.spec.provider, info.spec.tuning.key.as_deref()));
+    let parking = {
+        let mut g = inner(core);
+        let mut hold = match g.agents.get(&info.id) {
+            Some(h) => h.clone(),
+            None => match account.and_then(|a| g.accounts.get(&(info.spec.provider.clone(), a))) {
+                Some(h) => UsageHold { queued: Vec::new(), ..h.clone() },
+                None => return false,
+            },
+        };
+        if hold.queued.contains(&msg.id) {
+            Parking::Already
+        } else if !hold.queue(msg.id) {
+            Parking::Full
+        } else {
+            let first = hold.queued.len() == 1;
+            g.agents.insert(info.id, hold.clone());
+            let items = g.parked.entry(info.id).or_default();
+            items.retain(|p| p.message != msg.id);
+            items.push(Parked { message: msg.id, text: text.to_string(), role: role.clone(), mentioned: mentioned.to_vec(), memory: memory.to_vec() });
+            Parking::Queued(hold, first)
+        }
+    };
+    match parking {
+        Parking::Already => {}
+        Parking::Full => {
+            // Not queued: nothing claims it, so "Bring online" can still hand it over later.
+            core.dispatched.release(msg.id, info.id);
+            post(
+                core,
+                msg.category,
+                msg.room,
+                &format!(
+                    "{} already has {} messages waiting, the most it keeps: this one is not queued and will not reach it when it resumes (it stays here).",
+                    at_name(&info.spec.name),
+                    usage::MAX_QUEUED
+                ),
+            );
+        }
+        Parking::Queued(hold, first) => {
+            persist(core, info.id);
+            publish_agent(core, info.id);
+            if first {
+                let then = if hold.reason == HoldReason::SpendCap {
+                    "Messages to it wait until it is resumed."
+                } else {
+                    "Messages to it wait and are handed over in order when it resumes."
+                };
+                post(core, msg.category, msg.room, &format!("{} {then}", describe(&info.spec.name, &hold, now(core))));
+            }
+        }
+    }
+    true
+}
+
+// ───────────────────────────────── resuming and cancelling ─────────────────────────────────
+
+/// End an account's hold; answers the agents that carried it (to resume or cancel). `owner`: the owner ended it
+/// (no re-hold count; a pause near the limit is not placed again before the window resets).
+pub(super) fn end_account(core: &Core, key: &Key, owner: bool) -> Vec<AgentId> {
+    let now = now(core);
+    let agents = {
+        let mut g = inner(core);
+        if let Some(h) = g.accounts.remove(key) {
+            if owner {
+                g.resumed.remove(key);
+                if h.reason == HoldReason::PauseOnWarning
+                    && let Some(t) = h.until_ms
+                {
+                    g.dismissed.insert(key.clone(), t);
+                }
+            } else {
+                g.resumed.insert(key.clone(), (now, h.rehold_count));
+            }
+        }
+        let mut agents: Vec<(u64, AgentId)> =
+            g.agents.iter().filter(|(_, h)| is_account_hold(h) && h.provider == key.0 && h.account == key.1).map(|(a, h)| (h.since_ms, *a)).collect();
+        agents.sort();
+        agents.into_iter().map(|(_, a)| a).collect()
+    };
+    if let Err(e) = core.store.delete_setting(&usage::settings::hold(&key.0, &key.1)) {
+        tracing::warn!("usage: the ended hold of {} could not be removed from the store: {e}", key.0);
+    }
+    agents
+}
+
+/// Resume `agents` one after the other, [`usage::RESUME_STAGGER_MS`] apart: many agents waking at the reset at
+/// once would hit the limit again.
+pub(super) fn spawn_resumes(core: &Arc<Core>, agents: Vec<AgentId>, owner: bool) {
+    let agents: Vec<AgentId> = {
+        let mut g = inner(core);
+        agents.into_iter().filter(|a| g.resuming.insert(*a)).collect()
+    };
+    if agents.is_empty() {
+        return;
+    }
+    let core = core.clone();
+    tokio::spawn(async move {
+        for (i, agent) in agents.iter().enumerate() {
+            if i > 0 {
+                tokio::time::sleep(Duration::from_millis(usage::RESUME_STAGGER_MS)).await;
+            }
+            resume_agent(&core, *agent, owner);
+            inner(&core).resuming.remove(agent);
+        }
+    });
+}
+
+/// Clear the agent's hold; tell it to continue when its work stopped there; deliver what was parked, in order.
+/// While quiesced (or shutting down) nothing happens: the hold stays and the timer comes back to it.
+fn resume_agent(core: &Core, agent: AgentId, owner: bool) {
+    if core.is_shutting_down() || crate::quiesce::is_quiesced(core) {
+        return;
+    }
+    let (hold, parked, owed) = {
+        let mut g = inner(core);
+        let Some(h) = g.agents.remove(&agent) else { return };
+        (h, g.parked.remove(&agent).unwrap_or_default(), g.owed.remove(&agent))
+    };
+    persist(core, agent);
+    let Ok(info) = core.agent_info(agent) else { return };
+    core.publish(Event::AgentUpserted(info.clone()));
+    if owed || !hold.queued.is_empty() {
+        let text = if owner { RESUMED_BY_OWNER } else { usage::RESUMED_NOTICE };
+        let notice = post(core, info.category, info.room, text);
+        if owed && let Some(rt) = core.agent_rt(agent).filter(|rt| rt.handle.is_alive()) {
+            core.send_with_fork_context(&rt, text.to_string(), |text| AgentCommand::UserMessage { text, author: Author::System, message: Some(notice.id) });
+        }
+    }
+    for id in &hold.queued {
+        redeliver(core, &info, *id, parked.iter().find(|p| p.message == *id));
+    }
+    tracing::info!(agent = %agent, queued = hold.queued.len(), owed, "usage: hold ended, the agent continues");
+}
+
+/// Hand a parked message over again, the way it first came.
+fn redeliver(core: &Core, info: &AgentInfo, id: MessageId, parked: Option<&Parked>) {
+    let Some(msg) = core.live_message(id).or_else(|| core.store.get_message(id).ok().flatten()) else {
+        tracing::debug!("usage: parked message {id} is gone");
+        return;
+    };
+    core.dispatched.release(id, info.id);
+    let handed = match parked {
+        Some(p) => core.deliver(info, &msg, &p.text, p.role.clone(), p.mentioned.clone(), p.memory.clone()),
+        // Its routing was lost: as "Bring online" would hand it over (a scheduled run's output keeps its warning).
+        None if msg.author == Author::System => {
+            let text = format!("{}\n\n{}", crate::schedules::UNTRUSTED_NOTE, msg.text());
+            core.deliver(info, &msg, &text, MentionRole::Routed, Vec::new(), Vec::new())
+        }
+        None => core.deliver_existing(info, &msg),
+    };
+    if !handed {
+        tracing::info!(agent = %info.id, message = %id, "usage: a parked message was not handed over (the agent is offline); it stays in the room");
+    }
+}
+
+/// End the agent's hold without continuing: its parked messages stay in the room, undelivered.
+fn cancel_agent(core: &Core, agent: AgentId) {
+    let hold = {
+        let mut g = inner(core);
+        let Some(h) = g.agents.remove(&agent) else { return };
+        g.owed.remove(&agent);
+        g.parked.remove(&agent);
+        h
+    };
+    persist(core, agent);
+    for m in &hold.queued {
+        core.dispatched.release(*m, agent);
+    }
+    let Ok(info) = core.agent_info(agent) else { return };
+    core.publish(Event::AgentUpserted(info.clone()));
+    let text = match hold.queued.len() {
+        0 => return,
+        1 => "Hold ended without continuing: the message that came meanwhile was not handed over (it stays here).".to_string(),
+        n => format!("Hold ended without continuing: the {n} messages that came meanwhile were not handed over (they stay here)."),
+    };
+    post(core, info.category, info.room, &text);
+}
+
+/// `ResumeHold`: end the named holds now and continue. A provider that still refuses holds again.
+pub(super) async fn resume_request(core: &Arc<Core>, agent: Option<AgentId>, provider: Option<ProviderId>) -> RpcResult<()> {
+    // Quiesce wins: no turn may start while mlcd waits to restart.
+    crate::quiesce::refuse_if_quiesced(core)?;
+    let (accounts, agents) = targets(core, agent, provider, true).await?;
+    let mut list = Vec::new();
+    for key in &accounts {
+        list.extend(end_account(core, key, true));
+    }
+    for a in agents {
+        if !list.contains(&a) {
+            list.push(a);
+        }
+    }
+    spawn_resumes(core, list, true);
+    Ok(())
+}
+
+/// `CancelHold`: end the named holds without continuing.
+pub(super) async fn cancel_request(core: &Arc<Core>, agent: Option<AgentId>, provider: Option<ProviderId>) -> RpcResult<()> {
+    let (accounts, agents) = targets(core, agent, provider, false).await?;
+    let mut list = Vec::new();
+    for key in &accounts {
+        list.extend(end_account(core, key, true));
+    }
+    for a in agents {
+        if !list.contains(&a) {
+            list.push(a);
+        }
+    }
+    for a in list {
+        cancel_agent(core, a);
+    }
+    Ok(())
+}
+
+/// The holds a `ResumeHold` / `CancelHold` names: accounts (with every agent on them) and agents' own holds.
+/// * `agent`: its hold. An account's hold is the account's: it ends for every agent on it (the agent alone would be
+///   held again by its next message).
+/// * `provider`: every hold of that provider. Neither: every hold.
+///
+/// Resuming leaves out an agent still over its cap (named, it is an error that says to raise the cap first).
+async fn targets(core: &Arc<Core>, agent: Option<AgentId>, provider: Option<ProviderId>, resuming: bool) -> RpcResult<(Vec<Key>, Vec<AgentId>)> {
+    if let Some(a) = agent {
+        let info = core.agent_info(a)?;
+        let own = inner(core).agents.get(&a).cloned();
+        return match own {
+            Some(h) if is_account_hold(&h) => Ok((vec![(h.provider.clone(), h.account.clone())], vec![a])),
+            Some(h) => {
+                if resuming
+                    && h.reason == HoldReason::SpendCap
+                    && let Some(still) = caps::over(core, a)
+                {
+                    return Err(RpcError::bad_request(format!(
+                        "{} is still over its cap ({still}): raise the cap first, then resume it",
+                        at_name(&info.spec.name)
+                    )));
+                }
+                Ok((Vec::new(), vec![a]))
+            }
+            None => {
+                let account = account_of(core, &info.spec.provider, info.spec.tuning.key.as_deref()).await;
+                let key = (info.spec.provider.clone(), account);
+                let held = inner(core).accounts.contains_key(&key);
+                Ok((if held { vec![key] } else { Vec::new() }, Vec::new()))
+            }
+        };
+    }
+    let wanted = |p: &ProviderId| provider.as_ref().is_none_or(|q| q == p);
+    let (accounts, own) = {
+        let g = inner(core);
+        let accounts: Vec<Key> = g.accounts.keys().filter(|k| wanted(&k.0)).cloned().collect();
+        let own: Vec<(AgentId, UsageHold)> = g.agents.iter().filter(|(_, h)| wanted(&h.provider)).map(|(a, h)| (*a, h.clone())).collect();
+        (accounts, own)
+    };
+    let mut agents = Vec::new();
+    for (a, h) in own {
+        if is_account_hold(&h) && accounts.contains(&(h.provider.clone(), h.account.clone())) {
+            continue;
+        }
+        if resuming && h.reason == HoldReason::SpendCap && caps::over(core, a).is_some() {
+            continue;
+        }
+        agents.push(a);
+    }
+    Ok((accounts, agents))
+}
+
+// ───────────────────────────────── words ─────────────────────────────────
+
+/// A system notice in a room.
+pub(super) fn post(core: &Core, category: CategoryId, room: Room, text: &str) -> Message {
+    let msg = text_message(category, room, Author::System, text);
+    core.publish(Event::MessageCreated(msg.clone()));
+    msg
+}
+
+/// "Claude Code's 5-hour limit".
+fn limit_name(h: &UsageHold) -> String {
+    let p = h.provider.display_name();
+    match &h.window {
+        Some(w) => format!("{p}'s {w} limit"),
+        None => format!("{p}'s limit"),
+    }
+}
+
+/// "; it resumes by itself at 14:01." or what the owner has to do.
+fn when(h: &UsageHold, now: u64) -> String {
+    match (h.resume_at_ms(), &h.note) {
+        (Some(t), _) => format!("; it resumes by itself at {}.", clock(t, now)),
+        (None, Some(note)) => format!(". {note}"),
+        (None, None) => "; resume it when the limit has room.".into(),
+    }
+}
+
+/// One line for the room about a held agent.
+pub(super) fn describe(name: &str, h: &UsageHold, now: u64) -> String {
+    let who = at_name(name);
+    match h.reason {
+        HoldReason::SpendCap => format!("{who}: {}. Raise its cap, then resume it.", h.note.as_deref().unwrap_or("Stopped at its spending cap")),
+        HoldReason::PauseOnWarning => format!("{who} is paused near {} (pause on warning){}", limit_name(h), when(h, now)),
+        HoldReason::LimitReached => format!("{who} is waiting for {}{}", limit_name(h), when(h, now)),
+        HoldReason::Other => format!("{who} is on hold{}", when(h, now)),
+    }
+}
+
+/// What a turn of a held agent ends with ("Paused: Claude Code's 5-hour limit. Resumes at 14:01.").
+pub(super) fn refusal(h: &UsageHold, now: u64) -> String {
+    let head = match h.reason {
+        HoldReason::SpendCap => return h.note.clone().unwrap_or_else(|| "Stopped at its spending cap".into()),
+        HoldReason::PauseOnWarning => format!("Paused near {} (pause on warning)", limit_name(h)),
+        HoldReason::LimitReached => format!("Paused: {}", limit_name(h)),
+        HoldReason::Other => "Paused".to_string(),
+    };
+    match h.resume_at_ms() {
+        Some(t) => format!("{head}. Resumes at {}.", clock(t, now)),
+        None => format!("{head}. It waits for you to resume it."),
+    }
+}
+
+const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/// Local `HH:MM` of `ms`, with the weekday when it is not within the day ("Fri 14:00"); UTC if the zone is unknown.
+fn clock(ms: u64, now: u64) -> String {
+    let secs = i64::try_from(ms / 1000).unwrap_or(i64::MAX);
+    let (wday, hour, min) = local_time(secs).unwrap_or_else(|| {
+        let day = secs.rem_euclid(86_400);
+        let wday = (secs.div_euclid(86_400) + 4).rem_euclid(7); // 1970-01-01 was a Thursday
+        (wday as usize, (day / 3600) as i32, ((day % 3600) / 60) as i32)
+    });
+    let hm = format!("{hour:02}:{min:02}");
+    if ms.saturating_sub(now) > SAME_DAY_MS { format!("{} {hm}", WEEKDAYS[wday % 7]) } else { hm }
+}
+
+fn local_time(secs: i64) -> Option<(usize, i32, i32)> {
+    let t = libc::time_t::try_from(secs).ok()?;
+    // SAFETY: a zeroed `tm` is a valid value; `localtime_r` writes only into it and both pointers outlive the call.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
+    ok.then(|| (usize::try_from(tm.tm_wday).unwrap_or(0), tm.tm_hour, tm.tm_min))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: u64 = 1_800_000_000_000;
+
+    fn hold(reason: HoldReason, until: Option<u64>) -> UsageHold {
+        let mut h = UsageHold::new(ProviderId::ClaudeCode, usage::SUBSCRIPTION, reason, NOW);
+        h.until_ms = until;
+        h
+    }
+
+    #[test]
+    fn a_held_agent_is_described_with_the_limit_and_when_it_resumes() {
+        let mut h = hold(HoldReason::LimitReached, Some(NOW + 3_600_000));
+        h.window = Some("5-hour".into());
+        let at = clock(NOW + 3_600_000 + usage::RESUME_SLACK_MS, NOW);
+        assert_eq!(describe("Alice", &h, NOW), format!("@alice is waiting for Claude Code's 5-hour limit; it resumes by itself at {at}."));
+        assert_eq!(refusal(&h, NOW), format!("Paused: Claude Code's 5-hour limit. Resumes at {at}."));
+        h.rehold_count = usage::MAX_AUTO_REHOLDS;
+        h.note = Some("It was held again 3 times right after the reset, so it waits for you.".into());
+        assert!(describe("Alice", &h, NOW).ends_with("limit. It was held again 3 times right after the reset, so it waits for you."));
+        assert_eq!(refusal(&h, NOW), "Paused: Claude Code's 5-hour limit. It waits for you to resume it.");
+        let mut cap = hold(HoldReason::SpendCap, None);
+        cap.note = Some(usage::cap_notice(5_000_000, 5_030_000));
+        assert_eq!(describe("Bob", &cap, NOW), "@bob: Stopped at its $5.00 cap: $5.03 spent. Raise its cap, then resume it.");
+        assert_eq!(refusal(&cap, NOW), "Stopped at its $5.00 cap: $5.03 spent");
+    }
+
+    #[test]
+    fn a_reset_days_away_names_its_weekday() {
+        let near = clock(NOW + 60_000, NOW);
+        assert_eq!(near.len(), 5, "{near}");
+        assert!(near.as_bytes()[2] == b':');
+        let far = clock(NOW + 3 * 24 * 3_600_000, NOW);
+        assert!(WEEKDAYS.iter().any(|d| far.starts_with(d)) && far.ends_with(&far[far.len() - 5..]), "{far}");
+    }
+}
