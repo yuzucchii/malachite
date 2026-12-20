@@ -263,6 +263,21 @@ impl ChatWidget {
                 },
                 _,
             ) => parts::usage(*input_tokens, *output_tokens, *cached_tokens, cx),
+            (Part::Attachment { .. }, PartRow::ImageGrid { parts }) => {
+                let items: Vec<(usize, Attachment)> = parts
+                    .iter()
+                    .filter_map(|&p| match m.parts.get(p) {
+                        Some(Part::Attachment { attachment }) => Some((p, attachment.clone())),
+                        _ => None,
+                    })
+                    .collect();
+                let first = m.parts.iter().position(|p| matches!(p, Part::Attachment { .. })) == Some(part_ix);
+                let copy = first
+                    .then(|| crate::attachment::attachment_only_copy_text(m))
+                    .filter(|t| !t.is_empty())
+                    .map(|t| (part_id("copy-msg", msg_id, part_ix), SharedString::from(t)));
+                self.render_image_grid(items, msg_id, copy, cx)
+            }
             (Part::Attachment { attachment }, _) => {
                 let attachment = attachment.clone();
                 // A message of attachments only: its first one carries "Copy message".

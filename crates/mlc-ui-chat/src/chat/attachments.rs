@@ -39,7 +39,7 @@ use gpui::{
 use mlc_protocol::attachment::{Attachment, AttachmentId, AttachmentKind, human_size};
 use mlc_protocol::media::MediaClass;
 use mlc_protocol::*;
-use mlc_ui_kit::{AudioBar, Button, ButtonSize, CodeBlock, Label, LabelColor, MediaCard, Spinner, icons};
+use mlc_ui_kit::{AudioBar, Badge, Button, ButtonSize, Checkerboard, CodeBlock, Label, LabelColor, MediaCard, Spinner, icons};
 use mlc_ui_state::agentic::error_text;
 use mlc_ui_theme::ActiveTheme;
 
@@ -47,11 +47,18 @@ use super::ChatWidget;
 use super::lightbox::Lightbox;
 use super::media::{self, MediaMeta, MetaState, RichBody};
 use crate::attachment::{self as view, COLLAPSE_LINES, FileType, TextPreview};
+use crate::gallery::{Alpha, alpha_of};
 use crate::model::{PartRow, RowKind};
 use crate::parts::{content_row, part_id, with_copy};
 
 /// Debug selectors (`VisualTestContext::debug_bounds`; no-ops in release builds).
 pub const IMAGE_SELECTOR: &str = "attachment-image";
+/// The checkerboard behind a preview whose image has transparent pixels.
+pub const IMAGE_CHECKER_SELECTOR: &str = "attachment-checker";
+/// The alpha badge on a preview's caption line: `"{IMAGE_ALPHA_SELECTOR}-transparent"` or `-opaque`.
+pub const IMAGE_ALPHA_SELECTOR: &str = "attachment-alpha";
+/// A row of two or more images of one message, laid out as a wrapped grid; its cells are `"{IMAGE_GRID_SELECTOR}-{n}"`.
+pub const IMAGE_GRID_SELECTOR: &str = "attachment-grid";
 pub const TEXT_SELECTOR: &str = "attachment-text";
 pub const TEXT_TOGGLE_SELECTOR: &str = "attachment-text-toggle";
 /// Rendered markdown, a CSV table or pretty JSON.
@@ -72,6 +79,10 @@ pub fn download_selector(kind: AttachmentKind) -> &'static str {
 
 /// Preview box of an image (logical px).
 const IMAGE_BOX: (f32, f32) = (360., 240.);
+/// Picture area of one cell of an image grid (logical px).
+pub const GRID_TILE: f32 = 168.;
+/// Space between the cells of an image grid.
+const GRID_GAP: f32 = 8.;
 /// Height of an expanded markdown preview before it scrolls; collapsed it is clipped to the first part.
 const MARKDOWN_COLLAPSED_H: f32 = 320.;
 const MARKDOWN_EXPANDED_H: f32 = 640.;
@@ -187,6 +198,8 @@ pub(super) struct AttachmentUi {
     /// visible images than the budget would reload them forever). `None` = [`EVICT_GRACE`].
     grace: Option<Duration>,
     pub(super) lightbox: Option<Lightbox>,
+    /// Whether each decoded image has transparent pixels (scanned once, from the thumbnail).
+    alpha: HashMap<AttachmentId, Alpha>,
 }
 
 impl AttachmentUi {
@@ -304,6 +317,9 @@ impl ChatWidget {
     /// What probing a media card found (`None` = not asked).
     pub fn attachment_meta(&self, id: &AttachmentId) -> Option<&MetaState> { self.attachments.meta.get(id) }
 
+    /// Whether an image attachment has transparent pixels (`None` until it is decoded; scanned on the thumbnail).
+    pub fn attachment_alpha(&self, id: &AttachmentId) -> Option<Alpha> { self.attachments.alpha.get(id).copied() }
+
     /// The note under an attachment row (the last Open, Reveal or Copy).
     pub fn attachment_note(&self, id: &AttachmentId) -> Option<&ActionNote> { self.attachments.notes.get(id) }
 
@@ -364,8 +380,8 @@ impl ChatWidget {
         let decoder = cx.image_decoder().clone();
         let svg = cx.svg_renderer();
         cx.spawn(async move |this, cx| {
-            let state = match task.await {
-                Err(e) => FileState::Failed(error_text(&e).to_string()),
+            let (state, alpha) = match task.await {
+                Err(e) => (FileState::Failed(error_text(&e).to_string()), None),
                 Ok((path, _)) => {
                     let p = path.clone();
                     let read = cx
@@ -373,21 +389,22 @@ impl ChatWidget {
                             if is_image {
                                 decode_image(&p, &*decoder, &svg).map(|image| {
                                     let (thumb, dims) = media::shrink_image(image);
-                                    (Some(thumb), None, None, Some(dims))
+                                    let alpha = thumb.as_bytes(0).map(alpha_of);
+                                    (Some(thumb), None, None, Some(dims), alpha)
                                 })
                             } else {
                                 view::read_text_preview(&p, language.as_deref())
                                     .map(|t| {
                                         let rich = media::build_rich(class, &name, &t);
-                                        (None, Some(Arc::new(t)), rich, None)
+                                        (None, Some(Arc::new(t)), rich, None, None)
                                     })
                                     .map_err(|e| format!("can't read the file: {e}"))
                             }
                         })
                         .await;
                     match read {
-                        Ok((image, preview, rich, dims)) => FileState::Ready { path, image, preview, rich, dims },
-                        Err(e) => FileState::Failed(e),
+                        Ok((image, preview, rich, dims, alpha)) => (FileState::Ready { path, image, preview, rich, dims }, alpha),
+                        Err(e) => (FileState::Failed(e), None),
                     }
                 }
             };
@@ -401,6 +418,9 @@ impl ChatWidget {
                 }
                 if let FileState::Ready { image: Some(image), .. } = &state {
                     this.attachments.thumb_bytes += media::image_bytes(image);
+                }
+                if let Some(alpha) = alpha {
+                    this.attachments.alpha.insert(id.clone(), alpha);
                 }
                 this.attachments.files.insert(id.clone(), state);
                 this.attachments.evict(&id, cx);
@@ -465,7 +485,12 @@ impl ChatWidget {
 
     fn remeasure_attachment_rows(&mut self) {
         let ixs: Vec<usize> =
-            self.rows.iter().enumerate().filter(|(_, r)| matches!(r.kind, RowKind::Part { row: PartRow::Attachment, .. })).map(|(i, _)| i).collect();
+            self.rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| matches!(r.kind, RowKind::Part { row: PartRow::Attachment | PartRow::ImageGrid { .. }, .. }))
+                .map(|(i, _)| i)
+                .collect();
         for i in ixs {
             self.list.remeasure_items(i..i + 1);
         }
@@ -777,8 +802,6 @@ impl ChatWidget {
                 }
             }
         };
-        let t = cx.theme();
-        let c = &t.colors;
         let body: AnyElement = match state {
             AttachmentRender::Loading => div()
                 .flex()
@@ -787,43 +810,26 @@ impl ChatWidget {
                 .child(Spinner::new(part_id("att-spin", msg, part)).label(format!("Loading {name}…")))
                 .into_any_element(),
             AttachmentRender::Image { image, size: (w, h), .. } => {
-                let fallback_name = name.clone();
                 let dims = match self.attachments.files.get(&a.id) {
                     Some(FileState::Ready { dims: Some((dw, dh)), .. }) => format!(" · {dw}×{dh}"),
                     _ => String::new(),
                 };
+                let alpha = self.attachments.alpha.get(&a.id).copied();
                 let open_box = ctx.handler(|this, a, window, cx| this.open_lightbox(a, window, cx));
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(4.))
+                    .child(image_box(image, (w, h), alpha, &name, part_id("att-img", msg, part), open_box, cx))
                     .child(
                         div()
-                            .id(part_id("att-img", msg, part))
-                            .debug_selector(|| IMAGE_SELECTOR.to_string())
-                            .w(px(w))
-                            .h(px(h))
-                            .max_w_full()
-                            .rounded(t.metrics.radius)
-                            .border_1()
-                            .border_color(c.border)
-                            .bg(c.code_bg)
-                            .overflow_hidden()
-                            .cursor_pointer()
-                            .hover(|s| s.border_color(c.border_strong))
-                            .on_click(open_box)
-                            .child(
-                                img(ImageSource::Render(image))
-                                    .size_full()
-                                    .object_fit(ObjectFit::Contain)
-                                    .with_fallback(move || {
-                                        Label::faint(format!("Can't show {fallback_name}; save it to open it")).small().into_any_element()
-                                    }),
-                            ),
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(Label::faint(format!("{} {} · {size}{dims}", icons::IMAGE, view::truncate_middle(&name, 40))).small().truncate())
+                            .children(alpha.map(|al| alpha_badge(al, cx))),
                     )
-                    .child(div().flex().flex_wrap().items_center().gap(px(4.)).child(
-                        Label::faint(format!("{} {} · {size}{dims}", icons::IMAGE, view::truncate_middle(&name, 40))).small().truncate(),
-                    ))
                     .child(
                         div()
                             .flex()
@@ -992,6 +998,123 @@ impl ChatWidget {
         with_copy(row, part_id("att-row", msg, part), copy, cx)
     }
 
+    /// Two or more images of one message as one wrapped grid of cells: the picture (a click opens the viewer), the
+    /// name with size and pixel size, a transparency badge, and View / Save / Copy. A cell that can't be shown says
+    /// so and offers Retry. `copy`: the hover "Copy message" button of a message without text.
+    pub(super) fn render_image_grid(
+        &mut self,
+        items: Vec<(usize, Attachment)>,
+        msg: MessageId,
+        copy: Option<(ElementId, gpui::SharedString)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let first = items.first().map_or(0, |(p, _)| *p);
+        let mut cells = Vec::with_capacity(items.len());
+        let mut lines = Vec::new();
+        for (n, (part, a)) in items.into_iter().enumerate() {
+            self.ensure_attachment(&a, cx);
+            let state = self.render_state(&a, false);
+            let name = view::display_name(&a);
+            let save = self.attachments.saves.get(&a.id).cloned();
+            let ctx = Ctx { weak: cx.entity().downgrade(), a: a.clone(), msg, part, save_busy: save == Some(SaveState::Saving) };
+            let alpha = self.attachments.alpha.get(&a.id).copied();
+            let dims = match self.attachments.files.get(&a.id) {
+                Some(FileState::Ready { dims: Some((dw, dh)), .. }) => format!(" · {dw}×{dh}"),
+                _ => String::new(),
+            };
+            let t = cx.theme();
+            let c = &t.colors;
+            let picture: AnyElement = match state {
+                AttachmentRender::Image { image, .. } => {
+                    let px_size = image.size(0);
+                    let natural = (px_size.width.0 > 0 && px_size.height.0 > 0).then_some((px_size.width.0 as u32, px_size.height.0 as u32));
+                    let fit = view::fit_image(natural, (GRID_TILE, GRID_TILE));
+                    let open_box = ctx.handler(|this, a, window, cx| this.open_lightbox(a, window, cx));
+                    image_box(image, fit, alpha, &name, part_id("att-img", msg, part), open_box, cx)
+                }
+                AttachmentRender::Failed(e) => div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.))
+                    .p(px(6.))
+                    .child(Label::new(format!("{} Could not open this file", icons::ERROR)).color(LabelColor::Danger).small())
+                    .child(Label::faint(e).small().truncate())
+                    .child(ctx.button("att-retry", "Retry", Some(icons::REFRESH), "Try reading it again", |this, a, _, cx| this.retry_attachment(&a.id, cx)))
+                    .into_any_element(),
+                _ => div()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Spinner::new(part_id("att-spin", msg, part)).label("Loading…"))
+                    .into_any_element(),
+            };
+            let note = self.attachments.notes.get(&a.id).cloned();
+            match save {
+                Some(SaveState::Saved(dest)) => lines.push(
+                    Label::new(format!("{} Saved {name} to {}", icons::CHECK, dest.display())).color(LabelColor::Success).small().truncate().into_any_element(),
+                ),
+                Some(SaveState::Failed(e)) => lines.push(Label::new(format!("{} {name}: {e}", icons::ERROR)).color(LabelColor::Danger).small().into_any_element()),
+                _ => {}
+            }
+            if let Some(n) = note {
+                lines.push(
+                    Label::new(format!("{} {name}: {}", if n.problem { icons::ERROR } else { icons::CHECK }, n.text))
+                        .color(if n.problem { LabelColor::Danger } else { LabelColor::Success })
+                        .small()
+                        .into_any_element(),
+                );
+            }
+            let size = human_size(a.size);
+            cells.push(
+                div()
+                    .debug_selector(move || format!("{IMAGE_GRID_SELECTOR}-{n}"))
+                    .w(px(GRID_TILE))
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .w(px(GRID_TILE))
+                            .h(px(GRID_TILE))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(t.metrics.radius)
+                            .bg(c.code_bg)
+                            .child(picture),
+                    )
+                    .child(Label::faint(format!("{} · {size}{dims}", view::truncate_middle(&name, 22))).small().truncate())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .children(alpha.map(|al| alpha_badge(al, cx)))
+                            .child(ctx.button("att-view", "View", None, "Open in the viewer", |this, a, w, cx| this.open_lightbox(a, w, cx)))
+                            .child(ctx.button("att-save", "Save…", None, format!("Save {name}"), |this, a, _, cx| this.save_attachment(a, cx)))
+                            .when(media::clipboard_format(&a).is_some(), |d| {
+                                d.child(ctx.button("att-copy-img", "Copy", None, "Copy the image", |this, a, _, cx| this.copy_attachment_image(a, cx)))
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let grid = div()
+            .debug_selector(|| IMAGE_GRID_SELECTOR.to_string())
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap(px(GRID_GAP))
+            .children(cells);
+        let row = content_row(div().flex().flex_col().gap(px(4.)).child(grid).children(lines));
+        with_copy(row, part_id("att-row", msg, first), copy, cx)
+    }
+
     /// Markdown, a CSV table or pretty JSON in a frame with a header (name, size, class), Copy and Save.
     #[allow(clippy::too_many_arguments)]
     fn render_rich(
@@ -1156,6 +1279,59 @@ impl Ctx {
 }
 
 /// Number of entries of a zip file (from its last bytes); `None` when it isn't one or can't be read.
+/// The picture of an image preview, sized `size` (the image fitted), with a checkerboard behind it when the image
+/// has transparent pixels. A click opens the viewer.
+fn image_box(
+    image: Arc<RenderImage>,
+    (w, h): (f32, f32),
+    alpha: Option<Alpha>,
+    name: &str,
+    id: ElementId,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let t = cx.theme();
+    let c = &t.colors;
+    let fallback_name = name.to_string();
+    let see_through = matches!(alpha, Some(Alpha::Transparent { .. }));
+    div()
+        .id(id)
+        .debug_selector(|| IMAGE_SELECTOR.to_string())
+        .relative()
+        .flex_none()
+        .w(px(w))
+        .h(px(h))
+        .max_w_full()
+        .rounded(t.metrics.radius)
+        .border_1()
+        .border_color(c.border)
+        .bg(c.code_bg)
+        .overflow_hidden()
+        .cursor_pointer()
+        .hover(|s| s.border_color(c.border_strong))
+        .on_click(on_click)
+        .when(see_through, |d| {
+            d.child(div().absolute().top_0().left_0().size_full().debug_selector(|| IMAGE_CHECKER_SELECTOR.to_string()).child(Checkerboard::new()))
+        })
+        .child(
+            img(ImageSource::Render(image))
+                .size_full()
+                .object_fit(ObjectFit::Contain)
+                .with_fallback(move || Label::faint(format!("Can't show {fallback_name}; save it to open it")).small().into_any_element()),
+        )
+        .into_any_element()
+}
+
+/// "Transparent · N%" or "Opaque" for a preview's caption line.
+fn alpha_badge(alpha: Alpha, cx: &App) -> AnyElement {
+    let c = &cx.theme().colors;
+    let (text, color) = match alpha {
+        Alpha::Transparent { percent } => (format!("Transparent · {percent}%"), c.info),
+        Alpha::Opaque => ("Opaque".to_string(), c.text_faint),
+    };
+    div().debug_selector(move || format!("{IMAGE_ALPHA_SELECTOR}-{}", alpha.word())).child(Badge::new(text).color(color)).into_any_element()
+}
+
 fn zip_entries(path: &std::path::Path) -> Option<u32> {
     use std::io::{Seek, SeekFrom};
     let mut f = std::fs::File::open(path).ok()?;

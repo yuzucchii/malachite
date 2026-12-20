@@ -493,3 +493,121 @@ fn a_broken_image_shows_a_card_with_retry(cx: &mut TestAppContext) {
     vcx.run_until_parked();
     assert!(rec.take().iter().any(|r| matches!(r, Request::ReadAttachment { .. })), "retry reads the file again");
 }
+
+/// Draw until the decoded state of every attachment of `m` is in.
+fn settle(chat: &Entity<ChatWidget>, vcx: &mut VisualTestContext, m: &Message) {
+    let atts = attachments_of(m);
+    for _ in 0..100 {
+        draw(vcx, chat);
+        vcx.run_until_parked();
+        if atts.iter().all(|(_, a)| chat.read_with(vcx, |c, _| matches!(c.attachment_file(&a.id), Some(FileState::Ready { .. } | FileState::Failed(_))))) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    draw(vcx, chat);
+}
+
+fn inside(inner: gpui::Bounds<gpui::Pixels>, outer: gpui::Bounds<gpui::Pixels>) -> bool {
+    inner.origin.x >= outer.origin.x
+        && inner.origin.y >= outer.origin.y
+        && inner.origin.x + inner.size.width <= outer.origin.x + outer.size.width + px(0.5)
+        && inner.origin.y + inner.size.height <= outer.origin.y + outer.size.height + px(0.5)
+}
+
+#[gpui::test]
+fn a_transparent_image_shows_a_checkerboard_and_a_badge(cx: &mut TestAppContext) {
+    let (store, _rec, room) = setup(cx);
+    let (chat, vcx) = open(cx, &store, room);
+    attach(&chat, vcx, &[("cut.png", png(64, 48, [200, 0, 0, 100]))]);
+    send(&chat, vcx, "cutout");
+    let m = last_message(&store, vcx, room);
+    settle(&chat, vcx, &m);
+    let id = attachments_of(&m)[0].1.id.clone();
+    assert_eq!(chat.read_with(vcx, |c, _| c.attachment_alpha(&id)), Some(mlc_ui_chat::gallery::Alpha::Transparent { percent: 100 }));
+    let image = vcx.debug_bounds(IMAGE_SELECTOR).expect("the preview");
+    let checker = vcx.debug_bounds("attachment-checker").expect("a checkerboard behind a transparent image");
+    assert!(inside(checker, image) && checker.size.width > px(10.), "{checker:?} in {image:?}");
+    assert!(vcx.debug_bounds("attachment-alpha-transparent").is_some(), "the caption says it is transparent");
+    assert!(vcx.debug_bounds("attachment-alpha-opaque").is_none());
+
+    // The viewer draws the checkerboard under the picture too.
+    click(vcx, &chat, IMAGE_SELECTOR);
+    draw(vcx, &chat);
+    let pic = vcx.debug_bounds(mlc_ui_chat::chat::LIGHTBOX_IMAGE_SELECTOR).expect("the picture");
+    let under = vcx.debug_bounds("lightbox-checker").expect("a checkerboard in the viewer");
+    assert!(inside(under, pic), "{under:?} in {pic:?}");
+    vcx.simulate_keystrokes("escape");
+}
+
+#[gpui::test]
+fn an_opaque_image_has_no_checkerboard(cx: &mut TestAppContext) {
+    let (store, _rec, room) = setup(cx);
+    let (chat, vcx) = open(cx, &store, room);
+    attach(&chat, vcx, &[("photo.png", png(64, 48, [10, 200, 10, 255]))]);
+    send(&chat, vcx, "photo");
+    let m = last_message(&store, vcx, room);
+    settle(&chat, vcx, &m);
+    let id = attachments_of(&m)[0].1.id.clone();
+    assert_eq!(chat.read_with(vcx, |c, _| c.attachment_alpha(&id)), Some(mlc_ui_chat::gallery::Alpha::Opaque));
+    assert!(vcx.debug_bounds(IMAGE_SELECTOR).is_some());
+    assert!(vcx.debug_bounds("attachment-checker").is_none());
+    assert!(vcx.debug_bounds("attachment-alpha-opaque").is_some());
+    click(vcx, &chat, IMAGE_SELECTOR);
+    draw(vcx, &chat);
+    assert!(vcx.debug_bounds(mlc_ui_chat::chat::LIGHTBOX_IMAGE_SELECTOR).is_some());
+    assert!(vcx.debug_bounds("lightbox-checker").is_none());
+}
+
+#[gpui::test]
+fn images_of_one_message_lay_out_as_a_grid_and_the_viewer_steps_through_all(cx: &mut TestAppContext) {
+    let (store, _rec, room) = setup(cx);
+    let (chat, vcx) = open(cx, &store, room);
+    attach(
+        &chat,
+        vcx,
+        &[
+            ("a.png", png(64, 48, [200, 0, 0, 255])),
+            ("b.png", png(48, 64, [0, 200, 0, 255])),
+            ("c.png", png(30, 30, [0, 0, 200, 90])),
+            ("d.png", png(90, 40, [200, 200, 0, 255])),
+        ],
+    );
+    send(&chat, vcx, "four");
+    let m = last_message(&store, vcx, room);
+    settle(&chat, vcx, &m);
+    // One grid row for the four images.
+    let grids = chat.read_with(vcx, |c, _| {
+        c.rows().iter().filter(|r| matches!(&r.kind, mlc_ui_chat::model::RowKind::Part { row: mlc_ui_chat::model::PartRow::ImageGrid { parts }, .. } if parts.len() == 4)).count()
+    });
+    assert_eq!(grids, 1);
+    let grid = vcx.debug_bounds("attachment-grid").expect("the grid");
+    let cells: Vec<_> = ["attachment-grid-0", "attachment-grid-1", "attachment-grid-2", "attachment-grid-3"]
+        .into_iter()
+        .map(|n| vcx.debug_bounds(n).unwrap_or_else(|| panic!("{n}")))
+        .collect();
+    for w in cells.windows(2) {
+        assert_eq!(w[0].origin.y, w[1].origin.y, "one line: {cells:?}");
+        assert!(w[1].origin.x >= w[0].origin.x + w[0].size.width, "side by side: {cells:?}");
+    }
+    for c in &cells {
+        assert!(inside(*c, grid), "{c:?} in {grid:?}");
+    }
+    // Every image still renders as an image, and the see-through one has its checkerboard.
+    for (p, _) in attachments_of(&m) {
+        assert!(matches!(render_of(&chat, vcx, &m, p), AttachmentRender::Image { .. }));
+    }
+    let checker = vcx.debug_bounds("attachment-checker").expect("checkerboard behind c.png");
+    assert!(inside(checker, cells[2]), "{checker:?} in {:?}", cells[2]);
+
+    // The viewer steps through all of the room's images.
+    let state = |vcx: &mut VisualTestContext| chat.read_with(vcx, |c, _| c.lightbox_state());
+    click(vcx, &chat, IMAGE_SELECTOR);
+    let (_, n, _) = state(vcx).expect("open");
+    assert_eq!(n, 4);
+    vcx.simulate_keystrokes("left left left left");
+    assert_eq!(state(vcx).map(|s| s.0), Some(0));
+    vcx.simulate_keystrokes("right right right right");
+    assert_eq!(state(vcx).map(|s| s.0), Some(3));
+    vcx.simulate_keystrokes("escape");
+}

@@ -19,7 +19,7 @@ use gpui::{
 use mlc_protocol::attachment::{Attachment, AttachmentId, human_size};
 use mlc_protocol::media::MediaClass;
 use mlc_protocol::*;
-use mlc_ui_kit::{Button, ButtonSize, IconButton, Label, Spinner, icons};
+use mlc_ui_kit::{Button, ButtonSize, Checkerboard, IconButton, Label, Spinner, icons};
 use mlc_ui_state::agentic::error_text;
 use mlc_ui_theme::ActiveTheme;
 
@@ -31,6 +31,8 @@ use crate::attachment as view;
 /// Debug selectors of the viewer.
 pub const LIGHTBOX_SELECTOR: &str = "lightbox";
 pub const LIGHTBOX_IMAGE_SELECTOR: &str = "lightbox-image";
+/// The checkerboard behind the picture (drawn when the image has transparent pixels, so they show).
+pub const LIGHTBOX_CHECKER_SELECTOR: &str = "lightbox-checker";
 
 /// Height of the top bar and of the hint line (logical px).
 const BAR_H: f32 = 52.;
@@ -327,8 +329,15 @@ impl ChatWidget {
         let top = (area.1 - shown.1) / 2. + pan.1;
         let name = view::display_name(&a);
         let dims = natural.map(|(w, h)| format!(" · {}×{}", w as u32, h as u32)).unwrap_or_default();
+        let alpha = self.attachment_alpha(&a.id);
+        let see_through = matches!(alpha, Some(crate::gallery::Alpha::Transparent { .. }));
+        let alpha_word = match alpha {
+            Some(crate::gallery::Alpha::Transparent { percent }) => format!(" · transparent ({percent}%)"),
+            Some(crate::gallery::Alpha::Opaque) => " · opaque".to_string(),
+            None => String::new(),
+        };
         let meta = format!(
-            "{} · {}{dims} · {}%",
+            "{} · {}{dims}{alpha_word} · {}%",
             human_size(a.size),
             view::sanitize(&a.mime).chars().take(40).collect::<String>(),
             (scale * 100.).round() as u32
@@ -417,6 +426,11 @@ impl ChatWidget {
                 .w(px(shown.0))
                 .h(px(shown.1))
                 .debug_selector(|| LIGHTBOX_IMAGE_SELECTOR.to_string())
+                .when(see_through, |d| {
+                    d.child(
+                        div().absolute().top_0().left_0().size_full().debug_selector(|| LIGHTBOX_CHECKER_SELECTOR.to_string()).child(Checkerboard::new()),
+                    )
+                })
                 .child(img(ImageSource::Render(image.clone())).size_full().object_fit(ObjectFit::Fill))
                 .into_any_element(),
             _ => div()

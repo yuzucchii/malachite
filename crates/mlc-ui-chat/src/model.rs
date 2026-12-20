@@ -47,6 +47,9 @@ pub enum PartRow {
     Usage,
     /// A file: image preview, highlighted text or a download link (`attachment`).
     Attachment,
+    /// Two or more images that follow each other in one message, drawn as one wrapped grid. `parts` are their part
+    /// indices (the row's own `part_ix` is the first).
+    ImageGrid { parts: Vec<usize> },
     /// A plan, question or skill-grant card. The part is a pointer (`Part::Decision`): the card itself is read
     /// from the store by id when the row is drawn, so it survives restarts and shows its live state.
     Decision,
@@ -200,6 +203,14 @@ fn part_version(messages: &[Message], msg_ix: usize, part_ix: usize, row: &PartR
     })
 }
 
+/// Whether part `pi` of `m` is an image attachment.
+pub fn is_image_part(m: &Message, pi: usize) -> bool {
+    matches!(m.parts.get(pi), Some(Part::Attachment { attachment }) if crate::attachment::media_class(attachment) == mlc_protocol::media::MediaClass::Image)
+}
+
+/// How many image attachments follow each other in `m` from part `pi` on (0 when `pi` is not one).
+pub fn image_run(m: &Message, pi: usize) -> usize { (pi..m.parts.len()).take_while(|&p| is_image_part(m, p)).count() }
+
 /// Build the timeline rows of a room.
 ///
 /// * `history` = `(has_more, loading_older)` for the top row (`None` = no top row).
@@ -233,11 +244,31 @@ pub fn build_rows(messages: &[Message], history: Option<(bool, bool)>) -> Vec<Ro
                 kind: RowKind::Header { msg_ix: mi, author: m.author, created_ms: m.created_ms },
             });
         }
-        for pi in 0..m.parts.len() {
+        let mut pi = 0;
+        while pi < m.parts.len() {
+            let run = image_run(m, pi);
+            if run >= 2 {
+                let parts: Vec<usize> = (pi..pi + run).collect();
+                let version = fingerprint(|h| {
+                    for &p in &parts {
+                        if let Part::Attachment { attachment } = &m.parts[p] {
+                            attachment.id.hash(h);
+                        }
+                    }
+                });
+                rows.push(Row {
+                    key: RowKey::Part(m.id, pi),
+                    version,
+                    kind: RowKind::Part { msg_ix: mi, part_ix: pi, row: PartRow::ImageGrid { parts } },
+                });
+                pi += run;
+                continue;
+            }
             if let Some(row) = part_row(m, pi, &results, &calls) {
                 let version = part_version(messages, mi, pi, &row);
                 rows.push(Row { key: RowKey::Part(m.id, pi), version, kind: RowKind::Part { msg_ix: mi, part_ix: pi, row } });
             }
+            pi += 1;
         }
         let status = match &m.status {
             MessageStatus::Streaming => Some(StatusRow::Streaming),
@@ -644,6 +675,63 @@ mod tests {
     }
 
     fn agent() -> Author { Author::Agent(AgentId::nil()) }
+
+    fn file(c: char, name: &str, mime: &str, kind: attachment::AttachmentKind) -> Part {
+        Part::Attachment {
+            attachment: attachment::Attachment {
+                id: attachment::AttachmentId::parse(&c.to_string().repeat(64)).unwrap(),
+                name: name.into(),
+                size: 10,
+                mime: mime.into(),
+                kind,
+                language: None,
+            },
+        }
+    }
+
+    #[test]
+    fn consecutive_images_of_a_message_share_one_grid_row() {
+        use attachment::AttachmentKind::{Image, Text};
+        let png = |c| file(c, "a.png", "image/png", Image);
+        let parts = vec![
+            Part::Text { text: "look".into() },
+            png('a'),
+            png('b'),
+            png('c'),
+            png('d'),
+            file('e', "notes.txt", "text/plain", Text),
+            png('f'),
+        ];
+        let m = msg(agent(), 1_000, parts, MessageStatus::Complete);
+        let rows = build_rows(std::slice::from_ref(&m), None);
+        let parts: Vec<(usize, PartRow)> = rows
+            .iter()
+            .filter_map(|r| match &r.kind {
+                RowKind::Part { part_ix, row, .. } => Some((*part_ix, row.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            parts,
+            vec![
+                (0, PartRow::Text),
+                (1, PartRow::ImageGrid { parts: vec![1, 2, 3, 4] }),
+                (5, PartRow::Attachment),
+                (6, PartRow::Attachment),
+            ]
+        );
+        let grid = rows.iter().find(|r| matches!(r.kind, RowKind::Part { row: PartRow::ImageGrid { .. }, .. })).unwrap();
+        assert_eq!(grid.key, RowKey::Part(m.id, 1));
+        // One more image arriving into the run changes the row (it is measured again).
+        let mut m2 = m.clone();
+        m2.parts.insert(5, png('9'));
+        let rows2 = build_rows(std::slice::from_ref(&m2), None);
+        let grid2 = rows2.iter().find(|r| r.key == grid.key).unwrap();
+        assert_eq!(grid2.kind, RowKind::Part { msg_ix: 0, part_ix: 1, row: PartRow::ImageGrid { parts: vec![1, 2, 3, 4, 5] } });
+        assert_ne!(grid2.version, grid.version);
+        assert_eq!(image_run(&m, 1), 4);
+        assert_eq!(image_run(&m, 0), 0);
+    }
 
     #[test]
     fn rows_cover_every_part_kind() {
