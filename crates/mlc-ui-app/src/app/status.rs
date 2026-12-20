@@ -15,23 +15,30 @@
 //!   height is `mlc_ui_system::status_bar_height(theme)` (the system overlay
 //!   keeps its cards above it).
 //!
-//! Quotas (5 h / 7 d windows and their countdowns) are demo data and shown
-//! only with the mock source; in daemon mode the usage item shows the real
-//! token totals of the provider's agents.
+//! The usage item (docs/specs/usage.md §5): when mlcd keeps usage
+//! (`usage.v1`) it says what `StoreState::meter_text` says for the active
+//! chat's provider and agent ("Claude · weekly 90% · resets Fri 2:00 pm",
+//! "Claude: limit reached · resumes 2:00 pm", "xAI · $1.24 of $5.00 (est.)",
+//! "mock · 3 turns in the last 5 h (estimate)") with a small bar when the
+//! window has a number; every meter of the provider and the tokens are in its
+//! tooltip, and a click opens Settings → Usage. Without anything from mlcd it
+//! shows the tokens of the provider's agents; the made-up 5 h / 7 d quota
+//! windows only on a mock without `usage.v1`, never beside mlcd's meter.
 mod system;
 
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    AnyElement, AnyView, App, AppContext as _, Context, Div, ElementId, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     MouseButton, ParentElement as _, Render, Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
     Subscription, Task, WeakEntity, Window, div, px, relative,
 };
-use mlc_protocol::{ProviderId, Room};
+use mlc_protocol::usage::LimitStatus;
+use mlc_protocol::{AgentId, Millis, ProviderId, Room, now_ms};
 use mlc_ui_kit::{Tooltip, icons};
 use mlc_ui_nav::{format_count, provider_label};
-use mlc_ui_state::{AppStore, ConnectionState};
+use mlc_ui_state::{AppStore, ConnectionState, StoreState, payer_name};
 use mlc_ui_theme::{ActiveTheme as _, Theme, keys};
 use mlc_ui_workspace::Dock;
 
@@ -99,6 +106,9 @@ impl StatusSnapshot {
 pub(super) struct Monitor {
     telemetry: Entity<Telemetry>,
     usage: Entity<Usage>,
+    /// Settings → Usage on a daemon that keeps usage (`settings/usage.rs`): one per window, kept here so its
+    /// inputs and open editor outlive the dialog's pages.
+    pub(super) usage_page: AnyView,
 }
 
 impl Monitor {
@@ -107,18 +117,27 @@ impl Monitor {
         let telemetry = cx.new(Telemetry::new);
         let root = cx.entity().downgrade();
         let usage = cx.new(|cx| Usage::new(store, root, cx));
+        let usage_page = MalachiteRoot::new_usage_page(window, cx);
         // The dock exists already but is stored in the root after the monitor:
         // attach it once the root is built.
         cx.defer_in(window, |root, _, cx| {
             let dock = root.dock.clone();
             root.monitor.usage.update(cx, |usage, cx| usage.attach_dock(dock, cx));
         });
-        Monitor { telemetry, usage }
+        Monitor { telemetry, usage, usage_page }
     }
 
-    /// Read the system telemetry now (Settings' "Refresh status").
+    /// Read the system telemetry now (Settings' "Refresh status"), and mlcd's
+    /// usage with fresh numbers from the providers that can be asked
+    /// (OpenRouter's credits). Quiet: a failure leaves the last numbers, whose
+    /// "Updated" time says how old they are.
     pub(super) fn refresh(&self, cx: &mut App) {
         self.telemetry.update(cx, |t, cx| t.sample_now(cx));
+        AppStore::global(cx).update(cx, |s, cx| {
+            if s.can_usage() {
+                s.refresh_usage(None, cx).detach();
+            }
+        });
     }
 }
 
@@ -298,20 +317,127 @@ struct UsageView {
     /// The tokens sum only the agents that exist now (daemon: the protocol
     /// has no historical totals); the demo's include its seeded history.
     current_agents: bool,
-    /// 5 h and 7 d windows: demo subscriptions only (mock source, G6).
+    /// 5 h and 7 d windows: demo subscriptions of a mock without `usage.v1`
+    /// only (G6), never beside mlcd's meter.
     quotas: Option<[WindowUsage; 2]>,
+    /// mlcd's meter for the provider and the chat's agent (`usage.v1`).
+    meter: Option<Meter>,
 }
 
+/// The status bar's meter: `StoreState::meter_text` and how to draw it.
+#[derive(Clone, Debug, PartialEq)]
+struct Meter {
+    /// "Claude · weekly 90% · resets Fri 2:00 pm", "Claude: limit reached · resumes 2:00 pm",
+    /// "xAI · $1.24 of $5.00 (est.)", "mock · 3 turns in the last 5 h (estimate)".
+    text: String,
+    /// For a tight bar: a window's text without its reset time.
+    short: String,
+    tone: Tone,
+    /// Share of the shown window used (0–100), for the small bar; `None` when the provider gave no number.
+    used: Option<f32>,
+    /// Every meter of the provider, for the tooltip (`StoreState::meter_lines`).
+    lines: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tone {
+    Plain,
+    /// The window is near its limit.
+    Warning,
+    /// Agents wait (a limit, a pause, a cap), or the window is at its limit.
+    Held,
+}
+
+impl Meter {
+    fn of(s: &StoreState, provider: &ProviderId, agent: Option<AgentId>, now: Millis) -> Option<Self> {
+        let text = s.meter_text(provider, agent, now)?;
+        let name = payer_name(provider);
+        // `meter_text` writes "Claude: …" for a hold or a refused window, "Claude · …" for the rest.
+        let held = text.starts_with(&format!("{name}: "));
+        let window = s.binding_window(provider, now).filter(|w| !held && text == format!("{name} · {}", s.window_text(w, now)));
+        let tone = match window.map(|w| w.status) {
+            _ if held => Tone::Held,
+            Some(LimitStatus::Rejected) => Tone::Held,
+            Some(LimitStatus::Warning) => Tone::Warning,
+            _ => Tone::Plain,
+        };
+        // A window whose reset passed says so; its old number would make a wrong bar.
+        let used = window.filter(|w| w.resets_at_ms.is_none_or(|t| t > now)).and_then(|w| w.used_pct);
+        let short = match (window, text.rfind(" · resets ")) {
+            (Some(_), Some(at)) => text[..at].to_string(),
+            _ => text.clone(),
+        };
+        Some(Meter { text, short, tone, used, lines: s.meter_lines(provider, now) })
+    }
+}
+
+impl UsageView {
+    /// "Claude Code · Work" (the account's name alone when `tight`).
+    fn label(&self, tight: bool) -> String {
+        let name = provider_label(&self.provider);
+        match (&self.account, tight) {
+            (Some(account), true) => account.clone(),
+            (Some(account), false) => format!("{name} · {account}"),
+            (None, _) => name,
+        }
+    }
+
+    /// The tokens of the account's agents, for tooltips.
+    fn tokens_tip(&self) -> String {
+        let name = provider_label(&self.provider);
+        let billing = if self.provider == ProviderId::ClaudeCode && self.meter.is_none() { " · subscription" } else { "" };
+        let (input, output) = (format_count(self.tokens.0), format_count(self.tokens.1));
+        // Daemon totals cover only the agents that exist now: say so.
+        let whose = if self.current_agents { format!("{name} · current agents") } else { format!("{name} agents") };
+        format!("{whose} · {input} input · {output} output tokens{billing}")
+    }
+
+    /// What the item says on a wide bar: the meter, the demo windows or the tokens.
+    fn shown(&self) -> String {
+        if let Some(m) = &self.meter {
+            return m.text.clone();
+        }
+        match self.quotas {
+            Some([session, week]) => {
+                format!("5h {}% left {} · 7d {}% left {}", session.remaining(), session.countdown(), week.remaining(), week.countdown())
+            }
+            None => format!("{} in · {} out", format_count(self.tokens.0), format_count(self.tokens.1)),
+        }
+    }
+
+    /// The tooltip of the provider item (also its accessible label).
+    fn tip(&self) -> String {
+        let label = self.label(false);
+        match (&self.meter, &self.quotas) {
+            (Some(m), _) => {
+                let pinned = if self.pinned { " · pinned to the status bar" } else { "" };
+                let mut lines = vec![format!("{label}{pinned}")];
+                lines.extend(m.lines.iter().cloned());
+                lines.push(self.tokens_tip());
+                lines.push("Limits, costs and caps: Settings → Usage".into());
+                lines.join("\n")
+            }
+            (None, Some(_)) => format!("{label} · Usage and reset times"),
+            (None, None) => format!("{label} · {}", self.tokens_tip()),
+        }
+    }
+}
+
+/// The longest the usage item waits before it reads the clock again (a Mac
+/// that slept shows no old time for long).
+const USAGE_TICK_MAX: Duration = Duration::from_secs(60);
+
 /// The account of the active chat's agent (or the pinned one) with its usage.
-/// Its own entity: it follows the dock's active tab and the account book,
-/// which the root doesn't watch.
+/// Its own entity: it follows the dock's active tab, the account book and
+/// mlcd's usage, which the root doesn't watch, and the minute (reset and
+/// resume times, demo countdowns).
 pub(super) struct Usage {
     store: Entity<AppStore>,
     book: Entity<accounts::Accounts>,
     root: WeakEntity<MalachiteRoot>,
     dock: Option<Entity<Dock>>,
     view: UsageView,
-    /// Demo countdowns: wakes when the next one changes (none on the daemon).
+    /// Wakes when what the item says changes by the clock alone.
     ticker: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
@@ -319,18 +445,24 @@ pub(super) struct Usage {
 impl Usage {
     fn new(store: Entity<AppStore>, root: WeakEntity<MalachiteRoot>, cx: &mut Context<Self>) -> Self {
         let book = accounts::book(cx);
-        let mut seen = store.read(cx).meta_revision;
+        let s = store.read(cx);
+        let mut seen = (s.meta_revision, s.usage.revision, s.can_usage());
         let subs = vec![
-            // Agents, selection and auth are navigation metadata: no work per streamed token.
+            // Agents, selection, auth and usage: no work per streamed token.
             cx.observe(&store, move |this, store, cx| {
-                let rev = store.read(cx).meta_revision;
-                if rev != seen {
-                    seen = rev;
+                let s = store.read(cx);
+                let now = (s.meta_revision, s.usage.revision, s.can_usage());
+                if now != seen {
+                    seen = now;
                     this.refresh(cx);
+                    this.schedule_tick(cx);
                 }
             }),
             // Pins, renames, added or removed subscriptions.
-            cx.observe(&book, |this, _, cx| this.refresh(cx)),
+            cx.observe(&book, |this, _, cx| {
+                this.refresh(cx);
+                this.schedule_tick(cx);
+            }),
         ];
         let mut this = Usage {
             store,
@@ -344,6 +476,7 @@ impl Usage {
                 tokens: (0, 0),
                 current_agents: false,
                 quotas: None,
+                meter: None,
             },
             ticker: None,
             _subs: subs,
@@ -354,22 +487,38 @@ impl Usage {
     }
 
     fn attach_dock(&mut self, dock: Entity<Dock>, cx: &mut Context<Self>) {
-        self._subs.push(cx.observe(&dock, |this, _, cx| this.refresh(cx)));
+        // Another chat may show another provider, with or without a meter: its own clock.
+        self._subs.push(cx.observe(&dock, |this, _, cx| {
+            if this.refresh(cx) {
+                this.schedule_tick(cx);
+            }
+        }));
         self.dock = Some(dock);
-        self.refresh(cx);
-    }
-
-    fn refresh(&mut self, cx: &mut Context<Self>) {
-        let view = self.compute(cx);
-        if view != self.view {
-            self.view = view;
-            cx.notify();
+        if self.refresh(cx) {
+            self.schedule_tick(cx);
         }
     }
 
-    /// Demo countdowns tick once a minute: refresh then, and only then.
+    /// Recompute what the item says; true when that changed.
+    fn refresh(&mut self, cx: &mut Context<Self>) -> bool {
+        let view = self.compute(cx);
+        if view == self.view {
+            return false;
+        }
+        self.view = view;
+        cx.notify();
+        true
+    }
+
+    /// Wake when the clock alone changes what the item says: mlcd's reset and
+    /// resume times (`StoreState::next_usage_change`), demo countdowns; at
+    /// least once a minute while either shows.
     fn schedule_tick(&mut self, cx: &mut Context<Self>) {
-        let Some(wait) = self.book.read(cx).next_countdown_change() else {
+        let now = now_ms();
+        let usage = self.view.meter.as_ref().and(self.store.read(cx).next_usage_change(now));
+        let usage = usage.map(|at| Duration::from_millis(at.saturating_sub(now) + 20));
+        let demo = self.view.quotas.and(self.book.read(cx).next_countdown_change());
+        let Some(wait) = [usage, demo].into_iter().flatten().min().map(|wait| wait.min(USAGE_TICK_MAX)) else {
             self.ticker = None;
             return;
         };
@@ -382,45 +531,45 @@ impl Usage {
         }));
     }
 
+    /// The active chat tab's room (a pinned chat can be active without
+    /// changing the selection), else the selected room.
+    fn room(&self, cx: &App) -> Option<Room> {
+        let chat = self.dock.as_ref().and_then(|d| d.read(cx).active_widget()).and_then(|w| w.downcast::<mlc_ui_chat::ChatWidget>());
+        chat.and_then(|chat| chat.read(cx).pinned_room()).or(self.store.read(cx).selected_room)
+    }
+
     fn compute(&self, cx: &App) -> UsageView {
         let s = self.store.read(cx);
-        // The active chat tab's room (a pinned chat can be active without
-        // changing the selection), else the selected room.
-        let room = self
-            .dock
-            .as_ref()
-            .and_then(|d| d.read(cx).active_widget())
-            .and_then(|w| w.downcast::<mlc_ui_chat::ChatWidget>())
-            .and_then(|chat| chat.read(cx).room())
-            .or(s.selected_room);
+        let room = self.room(cx);
         let book = self.book.read(cx);
         let current_agents = !book.is_demo();
-        let plan = book.active(s.state(), room);
+        let agent = room.and_then(|r| s.agent_in_room(r));
         let wide = |n: u128| u64::try_from(n).unwrap_or(u64::MAX);
-        if let Some(plan) = plan {
-            let (input, output) = plan.tokens(s.state());
-            return UsageView {
-                provider: plan.provider.clone(),
-                account: Some(plan.name.clone()),
-                pinned: book.pinned.is_some(),
-                tokens: (wide(input), wide(output)),
-                current_agents,
-                quotas: plan.quota(),
-            };
-        }
-        // No account (signed out): the provider of the chat's agent, else the default one.
-        let provider = room
-            .and_then(|r| s.agent_in_room(r))
-            .map(|a| a.spec.provider.clone())
-            .or_else(|| s.prefs.preferred_provider.clone())
-            .or_else(|| mlc_ui_nav::default_provider(s, s.source_name()).parse().ok())
-            .unwrap_or_else(|| ProviderId::Custom("mock".into()));
-        let tokens = s
-            .agents
-            .values()
-            .filter(|a| a.spec.provider == provider)
-            .fold((0u64, 0u64), |(i, o), a| (i.saturating_add(a.input_tokens), o.saturating_add(a.output_tokens)));
-        UsageView { provider, account: None, pinned: false, tokens, current_agents, quotas: None }
+        // mlcd keeps usage: its meter, and never the demo windows beside it.
+        let live = s.can_usage();
+        let (provider, account, pinned, tokens, quotas) = match book.active(s.state(), room) {
+            Some(plan) => {
+                let (input, output) = plan.tokens(s.state());
+                let quotas = if live { None } else { plan.quota() };
+                (plan.provider.clone(), Some(plan.name.clone()), book.pinned.is_some(), (wide(input), wide(output)), quotas)
+            }
+            // No account (signed out): the provider of the chat's agent, else the default one.
+            None => {
+                let provider = agent
+                    .map(|a| a.spec.provider.clone())
+                    .or_else(|| s.prefs.preferred_provider.clone())
+                    .or_else(|| mlc_ui_nav::default_provider(s, s.source_name()).parse().ok())
+                    .unwrap_or_else(|| ProviderId::Custom("mock".into()));
+                let tokens = s
+                    .agents
+                    .values()
+                    .filter(|a| a.spec.provider == provider)
+                    .fold((0u64, 0u64), |(i, o), a| (i.saturating_add(a.input_tokens), o.saturating_add(a.output_tokens)));
+                (provider, None, false, tokens, None)
+            }
+        };
+        let meter = Meter::of(s.state(), &provider, agent.map(|a| a.id), now_ms());
+        UsageView { provider, account, pinned, tokens, current_agents, quotas, meter }
     }
 }
 
@@ -439,27 +588,52 @@ impl Render for Usage {
                 let _ = root.update(cx, |root, cx| root.open_settings(super::settings::Page::Usage, window, cx));
             }
         };
-        let label = match (&v.account, tight) {
-            (Some(account), true) => account.clone(),
-            (Some(account), false) => format!("{name} · {account}"),
-            (None, _) => name.clone(),
-        };
-        let billing = if v.provider == ProviderId::ClaudeCode { " · subscription" } else { "" };
-        let (input, output) = (format_count(v.tokens.0), format_count(v.tokens.1));
-        // Daemon totals cover only the agents that exist now: say so.
-        let whose = if v.current_agents { format!("{name} · current agents") } else { format!("{name} agents") };
-        let tokens_tip = format!("{whose} · {input} input · {output} output tokens{billing}");
-        let provider_tip = match &v.quotas {
-            Some(_) => format!("{label} · Usage and reset times"),
-            None => format!("{label} · {tokens_tip}"),
-        };
         let ink = c.text;
-        let mut row = div().flex().flex_none().items_center().gap(px(1.)).child(
-            clickable("provider", provider_tip, tight, true, t)
+        let caret = glyph(if v.pinned { icons::PIN } else { icons::CARET_UP }).text_size(px(11.));
+        let row = div().flex().flex_none().items_center().gap(px(1.));
+        // mlcd's meter: the provider's mark, what it says and, when the window has a number, a small bar.
+        if let Some(m) = &v.meter {
+            let fill = match m.tone {
+                Tone::Held => c.danger,
+                Tone::Warning => c.warning,
+                Tone::Plain => tint,
+            };
+            let text = if tight { m.short.clone() } else { m.text.clone() };
+            return row
+                .child(
+                    clickable("provider", v.tip(), tight, true, t)
+                        .debug_selector(|| "status:usage".into())
+                        .on_click(open_usage)
+                        .child(mark)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .max_w(px(if tight { 180. } else if compact { 280. } else { 360. }))
+                                .truncate()
+                                .text_color(if m.tone == Tone::Held { c.warning } else { ink })
+                                .child(text),
+                        )
+                        .when_some(m.used.filter(|_| !tight), |d, used| {
+                            d.child(
+                                div()
+                                    .debug_selector(|| "status:usage-bar".into())
+                                    .ml(px(3.))
+                                    .w(px(if compact { 46. } else { 62. }))
+                                    .child(meter(used.clamp(0., 100.).round() as u8, fill, c.border_strong)),
+                            )
+                        })
+                        .child(caret),
+                )
+                .into_any_element();
+        }
+        let label = v.label(tight);
+        let mut row = row.child(
+            clickable("provider", v.tip(), tight, true, t)
+                .debug_selector(|| "status:usage".into())
                 .on_click(open_usage.clone())
                 .child(mark)
                 .child(div().max_w(px(if tight { 88. } else { 164. })).truncate().text_color(ink).child(label))
-                .child(glyph(if v.pinned { icons::PIN } else { icons::CARET_UP }).text_size(px(11.)))
+                .child(caret)
                 .when_some(v.quotas.filter(|_| !tight), |d, [session, _]| {
                     d.child(div().ml(px(3.)).w(px(if compact { 46. } else { 62. })).child(meter(session.remaining(), tint, c.border_strong)))
                 }),
@@ -479,8 +653,9 @@ impl Render for Usage {
                     .child(quota("week-usage", "7d", week, "7 days"));
             }
             None if !tight => {
+                let (input, output) = (format_count(v.tokens.0), format_count(v.tokens.1));
                 row = row.child(
-                    clickable("tokens", tokens_tip, tight, true, t)
+                    clickable("tokens", v.tokens_tip(), tight, true, t)
                         .on_click(open_usage)
                         .child(div().text_color(ink).child(format!("{input} in")))
                         .child(div().text_color(c.text_faint).child("·"))
@@ -489,7 +664,16 @@ impl Render for Usage {
             }
             None => {}
         }
-        row
+        row.into_any_element()
+    }
+}
+
+impl MalachiteRoot {
+    /// What the status bar's usage item says on a wide bar and its tooltip
+    /// (which is also its accessible label). For tests.
+    pub fn status_usage(&self, cx: &App) -> (String, String) {
+        let usage = self.monitor.usage.read(cx);
+        (usage.view.shown(), usage.view.tip())
     }
 }
 

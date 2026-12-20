@@ -5,15 +5,21 @@
 //!
 //! * **Mock source (G6, design preview):** the archive's demo subscriptions
 //!   (OpenAI Pro, Claude Code Work / Personal, xAI Pro, mock Sandbox) with
-//!   environments (Local / Remote), 5-hour / 7-day quota windows and seed
-//!   token counts. They can be added, renamed, moved between environments,
-//!   removed (never the last one of a provider) and pinned to the status bar.
-//!   Nothing is persisted or billed.
+//!   environments (Local / Remote), seed token counts and, only for a mock
+//!   without `usage.v1`, made-up 5-hour / 7-day quota windows. They can be
+//!   added, renamed, moved between environments, removed (never the last one
+//!   of a provider) and pinned to the status bar. Nothing is persisted or billed.
 //! * **Daemon:** one account per provider that is signed in or delegated,
 //!   derived from `AuthStatus` (ids as in [`ModelAccount::from_auth`]) and
-//!   rebuilt whenever the auth state changes. No quotas, environments,
-//!   editing or pinning ([`Accounts::is_demo`] is false, [`Plan::quota`] is
-//!   `None`).
+//!   rebuilt whenever the auth state changes. No environments, editing or
+//!   pinning ([`Accounts::is_demo`] is false).
+//!
+//! **Windows.** When the source keeps usage (`usage.v1`, the mock included),
+//! [`Plan::quota`] is built from mlcd's report for the plan's provider (its
+//! shortest window and its fullest longest one, see [`live_windows`]) and the
+//! demo windows are never shown, not even beside it. A provider without such a
+//! report has none. The book also asks mlcd for its usage status on every
+//! connection ([`install`]): the store does not ask by itself.
 //!
 //! Either way `store.prefs.model_accounts` follows the book (the chat model
 //! picker and the agents inspector read it), and an account's tokens are the
@@ -22,13 +28,15 @@
 //!
 //! For the status bar: [`book`] → [`Accounts::active`] (the pinned account,
 //! else the active chat agent's account, else the first one), [`Plan::quota`]
-//! (demo only) with [`WindowUsage::remaining`] / [`WindowUsage::countdown`] /
-//! [`WindowUsage::label`]; observe the book entity to follow pin changes.
+//! with [`WindowUsage::remaining`] / [`WindowUsage::countdown`] /
+//! [`WindowUsage::label`]; observe the book entity to follow pin changes and
+//! new reports.
 use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext as _, Entity, Global, Subscription};
-use mlc_protocol::{AuthState, AuthStatus, ProviderId, Room};
-use mlc_ui_state::{AppStore, ModelAccount, StoreState};
+use mlc_protocol::usage::LimitStatus;
+use mlc_protocol::{AuthState, AuthStatus, Millis, ProviderId, Room, now_ms};
+use mlc_ui_state::{AppStore, ConnectionState, ModelAccount, StoreEvent, StoreState};
 
 /// Demo environments (labels only).
 pub(super) const ENVIRONMENTS: [&str; 2] = ["Local", "Remote"];
@@ -42,7 +50,7 @@ pub(super) fn demo_providers() -> [ProviderId; 4] {
     [OpenAi, ClaudeCode, Xai, Custom("mock".into())]
 }
 
-/// One quota window of a demo subscription.
+/// One quota window of an account: a demo one, or mlcd's at the time it is read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct WindowUsage {
     /// Share of the window used, 0–100.
@@ -60,6 +68,16 @@ impl WindowUsage {
             Self { percent, minutes: first - elapsed }
         } else {
             Self { percent: 0, minutes: period - (elapsed - first) % period }
+        }
+    }
+
+    /// A window of mlcd's report at `now`: `percent` used until it resets at `resets_at`. Once that passed a
+    /// fresh window started: nothing used that anyone knows of.
+    fn live(percent: u8, resets_at: Option<Millis>, now: Millis) -> Self {
+        match resets_at {
+            Some(at) if at > now => Self { percent, minutes: (at - now).div_ceil(60_000) },
+            Some(_) => Self { percent: 0, minutes: 0 },
+            None => Self { percent, minutes: 0 },
         }
     }
 
@@ -99,6 +117,17 @@ impl WindowUsage {
     }
 }
 
+/// Where an account's windows come from.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Live {
+    /// The source keeps no usage: demo windows (mock) or none (an older mlcd).
+    #[default]
+    Off,
+    /// mlcd keeps usage (`usage.v1`): the (percent used, reset time) of the provider's 5-hour and weekly
+    /// windows, or `None` while its report has no numbers for them. The demo windows are not shown.
+    On(Option<[(u8, Option<Millis>); 2]>),
+}
+
 /// An account a provider's agents run on.
 pub(super) struct Plan {
     pub id: usize,
@@ -109,6 +138,8 @@ pub(super) struct Plan {
     /// Demo quota windows (percent used, minutes to the first reset) for the
     /// 5-hour and 7-day periods. `None` for real accounts.
     windows: Option<[(u8, u64); 2]>,
+    /// mlcd's windows for the provider, which replace the demo ones.
+    live: Live,
     created: Instant,
     /// Demo usage recorded before this session (input, output).
     tokens: (u64, u64),
@@ -116,11 +147,16 @@ pub(super) struct Plan {
 
 impl Plan {
     fn demo(id: usize, provider: ProviderId, name: &str, env: usize, windows: [(u8, u64); 2], tokens: (u64, u64)) -> Self {
-        Plan { id, provider, name: name.into(), env, windows: Some(windows), created: Instant::now(), tokens }
+        Plan { id, provider, name: name.into(), env, windows: Some(windows), live: Live::Off, created: Instant::now(), tokens }
     }
 
-    /// The 5-hour and 7-day windows (demo subscriptions only).
+    /// The 5-hour and 7-day windows: mlcd's when the source keeps usage (`None` while its report has no
+    /// numbers), else the demo ones (mock source only).
     pub fn quota(&self) -> Option<[WindowUsage; 2]> {
+        if let Live::On(live) = self.live {
+            let now = now_ms();
+            return live.map(|windows| windows.map(|(percent, at)| WindowUsage::live(percent, at, now)));
+        }
         let windows = self.windows?;
         let elapsed = self.created.elapsed().as_secs() / 60;
         Some([WindowUsage::at(windows[0], SESSION_MINUTES, elapsed), WindowUsage::at(windows[1], WEEK_MINUTES, elapsed)])
@@ -147,7 +183,9 @@ pub(super) struct Accounts {
     next: usize,
     /// Daemon: the auth list the plans were built from.
     auth: Vec<AuthStatus>,
-    _watch: Option<Subscription>,
+    /// The usage status was asked of the current connection ([`install`]).
+    asked: bool,
+    _watch: Vec<Subscription>,
 }
 
 impl Accounts {
@@ -161,12 +199,12 @@ impl Accounts {
             Plan::demo(3, Xai, "Pro", 0, [(24, 76), (36, 4560)], (0, 0)),
             Plan::demo(4, Custom("mock".into()), "Sandbox", 0, [(0, 300), (0, 10080)], (0, 0)),
         ];
-        Accounts { next: plans.len(), plans, pinned: None, demo: true, auth: Vec::new(), _watch: None }
+        Accounts { next: plans.len(), plans, pinned: None, demo: true, auth: Vec::new(), asked: false, _watch: Vec::new() }
     }
 
     /// One account per signed-in or delegated provider (daemon).
     pub fn from_auth(auth: &[AuthStatus]) -> Self {
-        let mut accounts = Accounts { plans: Vec::new(), pinned: None, demo: false, next: 0, auth: Vec::new(), _watch: None };
+        let mut accounts = Accounts { plans: Vec::new(), pinned: None, demo: false, next: 0, auth: Vec::new(), asked: false, _watch: Vec::new() };
         accounts.set_auth(auth);
         accounts
     }
@@ -174,6 +212,21 @@ impl Accounts {
     /// Demo subscriptions (mock source), editable and with quotas.
     pub fn is_demo(&self) -> bool {
         self.demo
+    }
+
+    /// Take each account's windows from the store: mlcd's report for its provider when the source keeps usage,
+    /// else the demo ones. Returns whether anything changed.
+    fn set_usage(&mut self, s: &StoreState) -> bool {
+        let on = s.can_usage();
+        let mut changed = false;
+        for plan in &mut self.plans {
+            let live = if on { Live::On(live_windows(s, &plan.provider)) } else { Live::Off };
+            if plan.live != live {
+                plan.live = live;
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Daemon: rebuild the accounts from `auth`, keeping a pin on the same
@@ -187,7 +240,7 @@ impl Accounts {
             .into_iter()
             .map(|a| {
                 let name = auth.iter().find(|s| s.provider == a.provider).and_then(account_name).unwrap_or(a.label);
-                Plan { id: a.id, provider: a.provider, name, env: 0, windows: None, created: Instant::now(), tokens: (0, 0) }
+                Plan { id: a.id, provider: a.provider, name, env: 0, windows: None, live: Live::Off, created: Instant::now(), tokens: (0, 0) }
             })
             .collect();
         self.next = self.plans.len();
@@ -274,11 +327,11 @@ impl Accounts {
         self.plans.iter().map(|p| ModelAccount { id: p.id, provider: p.provider.clone(), label: p.name.clone() }).collect()
     }
 
-    /// How long until a demo countdown changes (they tick per minute).
+    /// How long until a demo countdown changes (they tick per minute). `None` once mlcd's windows replaced them.
     pub fn next_countdown_change(&self) -> Option<Duration> {
         self.plans
             .iter()
-            .filter(|p| p.windows.is_some())
+            .filter(|p| p.windows.is_some() && p.live == Live::Off)
             .map(|p| {
                 let into_minute = p.created.elapsed().as_millis() % 60_000;
                 Duration::from_millis((60_000 - into_minute) as u64 + 20)
@@ -299,6 +352,38 @@ fn account_name(status: &AuthStatus) -> Option<String> {
     }
 }
 
+/// The 5-hour and weekly windows of mlcd's report for `provider` (`StoreState::report_for`: its subscription's,
+/// else the account seen last) as (percent used, reset time): the shortest window and the fullest of the longest
+/// ones. `None` unless both have a number and their lengths differ. A window at 100% that is not refused reads 99%,
+/// as in the status bar.
+fn live_windows(s: &StoreState, provider: &ProviderId) -> Option<[(u8, Option<Millis>); 2]> {
+    let report = s.report_for(provider)?;
+    let known: Vec<(u32, u8, Option<Millis>)> = report
+        .meter
+        .windows()
+        .iter()
+        .filter_map(|w| {
+            let minutes = w.window_minutes.or_else(|| window_minutes(&w.id))?;
+            let percent = w.used_pct?.clamp(0.0, 100.0).round() as u8;
+            let percent = if percent >= 100 && w.status != LimitStatus::Rejected { 99 } else { percent };
+            Some((minutes, percent, w.resets_at_ms))
+        })
+        .collect();
+    let short = known.iter().min_by_key(|w| w.0)?;
+    let longest = known.iter().map(|w| w.0).max()?;
+    let long = known.iter().filter(|w| w.0 == longest).max_by_key(|w| w.1)?;
+    (short.0 < long.0).then_some([(short.1, short.2), (long.1, long.2)])
+}
+
+/// The length of a window that does not say it, from its id (Claude's names).
+fn window_minutes(id: &str) -> Option<u32> {
+    match id {
+        "five_hour" => Some(300),
+        id if id.starts_with("seven_day") => Some(10_080),
+        _ => None,
+    }
+}
+
 struct Book(Entity<Accounts>);
 impl Global for Book {}
 
@@ -311,7 +396,10 @@ pub(super) fn book(cx: &mut App) -> Entity<Accounts> {
 }
 
 /// Create the book for the global store's source and point the store's
-/// model accounts at it. On the daemon the book follows the auth state.
+/// model accounts at it. On the daemon the book follows the auth state; on
+/// any source that keeps usage it follows mlcd's reports, and it asks for the
+/// usage status on every connection (and once the daemon turns out to keep
+/// usage, when that is learnt later).
 pub(super) fn install(cx: &mut App) -> Entity<Accounts> {
     if let Some(book) = cx.try_global::<Book>() {
         return book.0.clone();
@@ -319,29 +407,56 @@ pub(super) fn install(cx: &mut App) -> Entity<Accounts> {
     let store = AppStore::global(cx);
     let entity = cx.new(|cx| {
         let s = store.read(cx);
-        if s.source_name() == "mock" {
-            return Accounts::demo();
-        }
-        let mut accounts = Accounts::from_auth(&s.auth);
-        // Metadata only (auth changes bump it): no work per streamed token.
-        let mut seen = s.meta_revision;
-        accounts._watch = Some(cx.observe(&store, move |accounts: &mut Accounts, store, cx| {
+        let mut accounts = if s.source_name() == "mock" { Accounts::demo() } else { Accounts::from_auth(&s.auth) };
+        accounts.set_usage(s);
+        // Metadata (auth changes bump it) and usage only: no work per streamed token.
+        let mut seen = (s.meta_revision, s.usage.revision, s.can_usage());
+        accounts._watch.push(cx.observe(&store, move |accounts: &mut Accounts, store, cx| {
             let s = store.read(cx);
-            if s.meta_revision == seen {
+            let now = (s.meta_revision, s.usage.revision, s.can_usage());
+            if now == seen {
                 return;
             }
-            seen = s.meta_revision;
-            if accounts.set_auth(&s.auth) {
+            seen = now;
+            let auth = accounts.set_auth(&s.auth);
+            let usage = accounts.set_usage(s);
+            if auth {
                 let list = accounts.model_accounts();
                 store.update(cx, |s, cx| s.set_model_accounts(list, cx));
+            }
+            if auth || usage {
                 cx.notify();
+            }
+            accounts.ask_usage(&store, cx);
+        }));
+        // Every (re)connection: the daemon may have changed, and its status with it.
+        accounts._watch.push(cx.subscribe(&store, |accounts: &mut Accounts, store, ev: &StoreEvent, cx| {
+            if let StoreEvent::Connection(state) = ev {
+                accounts.asked = false;
+                if matches!(state, ConnectionState::Connected) {
+                    accounts.ask_usage(&store, cx);
+                }
             }
         }));
         accounts
     });
     cx.set_global(Book(entity.clone()));
     sync(&entity, cx);
+    entity.update(cx, |accounts, cx| accounts.ask_usage(&store, cx));
     entity
+}
+
+impl Accounts {
+    /// Ask mlcd for its usage status once per connection, when it keeps usage (`AppStore::refresh_usage_status`
+    /// sends nothing otherwise). Quiet: the status bar keeps its tokens until an answer comes.
+    fn ask_usage(&mut self, store: &Entity<AppStore>, cx: &mut App) {
+        let s = store.read(cx);
+        if self.asked || !s.connection.is_connected() || !s.can_usage() {
+            return;
+        }
+        self.asked = true;
+        store.update(cx, |s, cx| s.refresh_usage_status(cx).detach());
+    }
 }
 
 /// Point the store's model accounts at the book.
@@ -354,9 +469,12 @@ fn sync(book: &Entity<Accounts>, cx: &mut App) {
 /// follow when the account list changed.
 pub(super) fn edit<R>(cx: &mut App, f: impl FnOnce(&mut Accounts) -> R) -> R {
     let book = book(cx);
+    let store = AppStore::global(cx);
     let (result, changed) = book.update(cx, |accounts, cx| {
         let before = accounts.model_accounts();
         let result = f(accounts);
+        // A new subscription gets its provider's windows at once.
+        accounts.set_usage(store.read(cx));
         cx.notify();
         (result, accounts.model_accounts() != before)
     });
@@ -439,6 +557,59 @@ mod tests {
         assert_eq!(window.reset_at(Some(23 * 60 + 20)), "08:20 +2d");
         assert_eq!(window.reset_at(None), "in 1d 9h");
         assert_eq!(window.label("7 days"), "7 days · 63% used · resets in 1d 9h");
+    }
+
+    #[test]
+    fn usage_windows_from_mlcd_replace_the_demo_ones() {
+        use mlc_protocol::usage::{MeterSource, SUBSCRIPTION, UsageMeter, UsageReport, UsageWindow};
+        let now = now_ms();
+        let window = |id: &str, minutes: Option<u32>, used: Option<f32>, status, reset: Millis| UsageWindow {
+            id: id.into(),
+            label: id.into(),
+            used_pct: used,
+            status,
+            resets_at_ms: Some(now + reset),
+            window_minutes: minutes,
+            binding: false,
+        };
+        let mut s = StoreState::default();
+        s.usage.status.providers.push(UsageReport {
+            provider: ProviderId::ClaudeCode,
+            account: SUBSCRIPTION.into(),
+            meter: UsageMeter::Windows {
+                windows: vec![
+                    // Claude's ids say how long they are; a full window that is not refused reads 99%.
+                    window("seven_day", None, Some(64.0), LimitStatus::Allowed, 3 * 86_400_000),
+                    window("five_hour", None, Some(100.0), LimitStatus::Warning, 72 * 60_000 + 30_000),
+                    window("seven_day_opus", None, Some(80.0), LimitStatus::Allowed, 86_400_000),
+                ],
+            },
+            source: MeterSource::Stream,
+            observed_ms: now,
+        });
+        let live = live_windows(&s, &ProviderId::ClaudeCode).expect("two windows");
+        assert_eq!(live, [(99, Some(now + 72 * 60_000 + 30_000)), (80, Some(now + 86_400_000))]);
+        let short = WindowUsage::live(live[0].0, live[0].1, now);
+        assert_eq!((short.percent, short.minutes), (99, 73));
+        // A reset that passed: nothing used until the next turn says otherwise.
+        assert_eq!(WindowUsage::live(90, Some(now - 1), now), WindowUsage { percent: 0, minutes: 0 });
+        // No numbers, or one window only: no quota rather than a made-up one.
+        assert_eq!(live_windows(&s, &ProviderId::OpenAi), None);
+        s.usage.status.providers[0].meter = UsageMeter::Windows {
+            windows: vec![window("five_hour", Some(300), None, LimitStatus::Allowed, 60_000), window("seven_day", None, Some(5.0), LimitStatus::Allowed, 60_000)],
+        };
+        assert_eq!(live_windows(&s, &ProviderId::ClaudeCode), None);
+
+        // In the book: live plans show mlcd's windows (or none), never the demo's, and need no countdown ticks.
+        let mut a = Accounts::demo();
+        for plan in &mut a.plans {
+            plan.live = Live::On(None);
+        }
+        assert!(a.plans.iter().all(|p| p.quota().is_none()));
+        assert_eq!(a.next_countdown_change(), None);
+        a.plans[0].live = Live::On(Some(live));
+        assert_eq!(a.plans[0].quota().map(|q| (q[0].percent, q[1].percent)), Some((99, 80)));
+        assert_eq!(a.next_countdown_change(), None);
     }
 
     #[test]
