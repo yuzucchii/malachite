@@ -170,6 +170,16 @@ pub(crate) fn default_provider(core: &Core) -> ProviderId {
     crate::backends::mock_provider()
 }
 
+/// The model a new `@chordinator` gets when nobody chose one (autonomy.md §8.2): on the `claude` CLI the small
+/// `haiku`, since coordinating is reading digests and handing work out; other providers keep their default (empty).
+/// The owner can pick any model afterwards.
+pub(crate) fn coordinator_model(provider: &ProviderId) -> &'static str {
+    match provider {
+        ProviderId::ClaudeCode => "haiku",
+        _ => "",
+    }
+}
+
 /// Every category has its `@chordinator` (boot).
 pub(crate) async fn ensure_all(core: &Arc<Core>) {
     if !core.cfg.chordinator {
@@ -193,7 +203,7 @@ pub(crate) async fn ensure_all(core: &Arc<Core>) {
 pub(crate) fn marker_key(category: CategoryId) -> String { format!("agents.chordinator_of.{category}") }
 
 /// The agent recorded as `category`'s `@chordinator`, if any.
-fn marked(core: &Core, category: CategoryId) -> Option<AgentId> {
+pub(crate) fn marked(core: &Core, category: CategoryId) -> Option<AgentId> {
     let v = core.store.get_setting(&marker_key(category)).ok().flatten()?;
     serde_json::from_value(v).ok()
 }
@@ -239,10 +249,11 @@ pub(crate) async fn ensure(core: &Arc<Core>, category: CategoryId) -> RpcResult<
         }
     }
     let Some(mut info) = existing else {
+        let provider = default_provider(core);
         let spec = AgentSpec {
             name: CHORDINATOR.to_string(),
-            provider: default_provider(core),
-            model: String::new(),
+            model: coordinator_model(&provider).to_string(),
+            provider,
             system_prompt: None,
             permission_mode: PermissionMode::ReadOnly,
             reasoning_effort: None,
@@ -258,6 +269,7 @@ pub(crate) async fn ensure(core: &Arc<Core>, category: CategoryId) -> RpcResult<
     let follow = provider_setting(core).is_some() || info.spec.provider == crate::backends::mock_provider() || core.backend(&info.spec.provider).is_none();
     if follow && want != info.spec.provider {
         let model = match core.backend(&want) {
+            _ if !coordinator_model(&want).is_empty() => coordinator_model(&want).to_string(),
             Some(b) => core.default_model(&want, &b).await,
             None => String::new(),
         };
@@ -440,8 +452,11 @@ impl Core {
             unclaim();
             return Err(RpcError::new(ErrorCode::Conflict, format!("{at} went offline before it got the hand-off; bring it online with agent_on and try again")));
         }
+        // The coordinator is told when the worker finishes, fails, runs out of credit or waits for the owner, until
+        // this task ends (docs/specs/autonomy.md §8.1).
+        crate::watch::auto_subscribe(self, me, &target, task);
         let room = self.room_label(target.room).unwrap_or_else(|| "its room".into());
-        Ok(format!("Handed to {at} (in {room}) with {} memory record(s).", ids.len()))
+        Ok(format!("Handed to {at} (in {room}) with {} memory record(s). You are told when it finishes or gets stuck.", ids.len()))
     }
 
     /// What kind of work the agent's model can do, when that is not "text and code": an image model makes images
@@ -524,24 +539,33 @@ pub(crate) async fn coordinate(core: &Arc<Core>, ctx: &AgentCtx, action: Coordin
             Ok(text)
         }
         CoordinatorAction::Assign { agent, task, memory } => core.assign(ctx, &agent, &task, memory).await.map_err(|e| e.message),
-        CoordinatorAction::ScheduleAdd { cron, command, target, label } => {
+        CoordinatorAction::ScheduleAdd { cron: when, command, target, label } => {
             let target = core.schedule_target(cat, target.as_deref()).map_err(|e| e.message)?;
-            let schedule = NewSchedule { cron, command, target, label, once_at_ms: None, when_text: None };
+            // `when` is English or a cron (autonomy.md §1.6); what the agent reads back is always English.
+            let now = mlc_protocol::when::local(now_ms());
+            let cron = match mlc_protocol::when::parse_at(&when, &now).map_err(|e| e.0)? {
+                mlc_protocol::when::When::Once { .. } => {
+                    return Err("a schedule repeats: say how often (\"every weekday at 9:30\"). To get something done once, hand it to an agent with assign_task.".into());
+                }
+                w => w.to_cron(&now).map_err(|e| e.0)?,
+            };
+            let when_text = (when.trim() != cron).then(|| when.trim().to_string());
+            let schedule = NewSchedule { cron, command, target, label, once_at_ms: None, when_text };
             let expr = schedule.validate().map_err(|e| e.to_string())?;
             if let Some(gap) = shortest_gap_minutes(&expr).filter(|g| *g < AGENT_MIN_INTERVAL_MINUTES) {
                 return Err(format!(
-                    "`{}` runs every {gap} minute{}: schedules made by an agent run at most every {AGENT_MIN_INTERVAL_MINUTES} minutes. A schedule is for a recurring job; it never runs a command once (that one would post every minute until someone removes it). To run something now, hand it to an agent with assign_task.",
-                    schedule.cron,
+                    "\"{}\" runs every {gap} minute{}: schedules made by an agent run at most every {AGENT_MIN_INTERVAL_MINUTES} minutes. A schedule is for a recurring job; it never runs a command once (that one would post every minute until someone removes it). To run something now, hand it to an agent with assign_task.",
+                    mlc_protocol::when::describe_cron_local(&schedule.cron, now_ms()),
                     if gap == 1 { "" } else { "s" }
                 ));
             }
             match sz(core, SzRequest::ScheduleAdd { schedule }).await? {
                 SzResponse::Schedule(s) => Ok(format!(
-                    "Schedule #{} \"{}\" added: `{}` runs `{}`, output to {}.",
+                    "Schedule #{} \"{}\" added: runs `{}` {}, output to {}.",
                     s.id,
                     s.label,
-                    s.cron,
                     s.command,
+                    mlc_protocol::when::describe_cron_local(&s.cron, now_ms()),
                     core.target_label(&s.target)
                 )),
                 other => Err(format!("unexpected answer from sub-zero: {other:?}")),
@@ -557,7 +581,14 @@ pub(crate) async fn coordinate(core: &Arc<Core>, ctx: &AgentCtx, action: Coordin
                         (Some(ms), Some(st)) => format!(", last run {} ({})", ago(*ms), if st.ok { "ok".to_string() } else { format!("exit {:?}", st.exit_code) }),
                         _ => String::new(),
                     };
-                    format!("- #{} \"{}\": `{}` runs `{}` → {} ({state}{last})", s.id, s.label, s.cron, s.command, core.target_label(&s.target))
+                    format!(
+                        "- #{} \"{}\": runs `{}` {} → {} ({state}{last})",
+                        s.id,
+                        s.label,
+                        s.command,
+                        mlc_protocol::when::describe_cron_local(&s.cron, now_ms()),
+                        core.target_label(&s.target)
+                    )
                 })
                 .collect::<Vec<_>>()
                 .join("\n")),

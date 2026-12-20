@@ -67,7 +67,7 @@ mod tuning; // providers §5, §7: effort, presets, per-agent tuning
 mod updates; // updates §8: the update service
 #[doc(hidden)] pub mod usage; // usage §3-§5: the book, spend, holds, caps (public for the tests' clock and hold hooks)
 mod workflow; // phases of focused tasks: workflows
-mod watch; // autonomy §2-§3, §8.1: watches, goals, nudges, the coordinator's subscriptions
+#[doc(hidden)] pub mod watch; // autonomy §2-§3, §8.1: watches, goals, nudges, the coordinator's subscriptions
 mod policy_edit; // autonomy §4.4: blocked commands and pre-approvals, edited from the UI and the CLI
 mod approvals; // autonomy §5: approval timeouts (the sweeper)
 

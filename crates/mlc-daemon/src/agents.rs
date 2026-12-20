@@ -552,6 +552,8 @@ impl Core {
         self.forget_fork_context(id);
         // Its skill shelf, cards and remembered denials (docs/specs/skills.md section 3.1).
         crate::skills::forget(self, id);
+        // Its goals, nudges and watches, and the coordinator's subscriptions to it (docs/specs/autonomy.md §2.3).
+        crate::watch::forget(self, id);
         // Its small per-agent settings (bookkeeping, summary, pending summary request) go with it.
         for key in [mlc_protocol::tuning::settings::agent_meta(&id), mlc_protocol::tuning::settings::agent_summary(&id), crate::compaction::summarize_next_key(id)] {
             if let Err(e) = self.store.delete_setting(&key) {

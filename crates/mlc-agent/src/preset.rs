@@ -74,6 +74,8 @@ fn assemble(preset: GuardrailPreset, external: bool, ctx: &AgentCtx, opts: &Prom
     }
     parts.push(pick("facts"));
     parts.push(pick("orchestration"));
+    // Workers fan out (docs/specs/autonomy.md §8.3).
+    parts.push(render(crate::prompt::FANOUT, &vars));
     // Moderate and High: a few lines for the tools they are actually offered. Basic gets none (the tool
     // descriptions carry it), so its prompt does not grow.
     if preset != GuardrailPreset::Basic && tools {

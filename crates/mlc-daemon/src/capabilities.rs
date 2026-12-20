@@ -132,6 +132,17 @@ impl Known {
 
     fn models(&self) -> impl Iterator<Item = &ModelInfo> { self.lists.iter().flat_map(|l| l.iter()) }
 
+    /// The image maker of the setting `helpers.image_maker` (autonomy.md §8.4): the chosen model when its provider can
+    /// be used now and its list does not say it makes no images, nothing when it is off, else the automatic choice.
+    fn image_maker(&self, core: &Core) -> Option<HelperModel> {
+        match HelperChoice::from_setting(setting(core, settings::IMAGE_MAKER).as_ref()) {
+            HelperChoice::Off => None,
+            HelperChoice::Model(m) if self.usable.contains(&m.provider) => chosen_image_maker(m, self.models()),
+            HelperChoice::Model(_) => None,
+            HelperChoice::Auto => image_maker(self.models()),
+        }
+    }
+
     fn helper(&self, core: &Core, kind: HelperKind) -> Option<HelperModel> {
         match helper_choice(core, kind) {
             HelperChoice::Off => None,
@@ -282,6 +293,27 @@ fn image_maker<'a>(models: impl Iterator<Item = &'a ModelInfo>) -> Option<Helper
         .map(helper_model)
 }
 
+/// Why a listed model cannot be the image maker: its facts say it makes no images. `None`: nothing says so.
+fn unfit_image_maker(m: &ModelInfo) -> Option<String> {
+    let name = if m.display_name.trim().is_empty() { m.id.as_str() } else { m.display_name.trim() };
+    (capability::model_facts(&m.provider, &m.caps).has(Capability::ImageOut) != Some(true)).then(|| format!("{name} does not make images"))
+}
+
+/// The owner's image maker, named for people when its provider's list has it; `None` when the list says it makes no
+/// images (a choice stored before its facts changed).
+fn chosen_image_maker<'a>(m: HelperModel, models: impl Iterator<Item = &'a ModelInfo>) -> Option<HelperModel> {
+    let found = listed(&m, models);
+    if let Some(why) = found.and_then(unfit_image_maker) {
+        tracing::debug!("the chosen image maker is not used: {why}");
+        return None;
+    }
+    let label = match found {
+        Some(x) => label_of(x),
+        None => format!("{} ({})", m.model.trim(), m.provider.display_name()),
+    };
+    Some(HelperModel { model: m.model.trim().to_string(), ..m }.with_label(label))
+}
+
 // ───────────────────────────── what a model is ─────────────────────────────
 
 /// The media a model makes (`"image"`, `"audio"`, `"video"`) from its facts; video from its output list, no
@@ -312,7 +344,7 @@ pub(crate) async fn services(core: &Arc<Core>) -> HarnessServices {
     let known = Known::gather(core).await;
     s.vision_helper = known.helper(core, HelperKind::Vision);
     s.audio_helper = known.helper(core, HelperKind::Audio);
-    s.image_maker = image_maker(known.models());
+    s.image_maker = known.image_maker(core);
     s
 }
 
@@ -544,13 +576,19 @@ pub(crate) async fn suppressed(core: &Arc<Core>, info: &AgentInfo) -> Vec<Suppre
 pub(crate) async fn check_setting(core: &Arc<Core>, key: &str, value: &Value) -> Result<(), String> {
     check_shape(key, value)?;
     let kind = match key {
-        settings::VISION_HELPER => HelperKind::Vision,
-        settings::AUDIO_HELPER => HelperKind::Audio,
+        settings::VISION_HELPER => Some(HelperKind::Vision),
+        settings::AUDIO_HELPER => Some(HelperKind::Audio),
+        settings::IMAGE_MAKER => None,
         _ => return Ok(()),
     };
     let Ok(HelperChoice::Model(m)) = HelperChoice::deserialize(value) else { return Ok(()) };
     let list = crate::tuning::models_within(core, &m.provider, WAIT).await;
-    match listed(&m, list.iter().flat_map(|l| l.iter())).and_then(|x| unfit(x, kind)) {
+    let found = listed(&m, list.iter().flat_map(|l| l.iter()));
+    let why = match kind {
+        Some(kind) => found.and_then(|x| unfit(x, kind)),
+        None => found.and_then(unfit_image_maker),
+    };
+    match why {
         Some(why) => Err(format!("{why}: choose a model that can")),
         None => Ok(()),
     }
@@ -559,7 +597,7 @@ pub(crate) async fn check_setting(core: &Arc<Core>, key: &str, value: &Value) ->
 /// The shape of a value of a setting of §6.
 fn check_shape(key: &str, value: &Value) -> Result<(), String> {
     match key {
-        settings::VISION_HELPER | settings::AUDIO_HELPER => {
+        settings::VISION_HELPER | settings::AUDIO_HELPER | settings::IMAGE_MAKER => {
             let ok = match HelperChoice::deserialize(value) {
                 Ok(HelperChoice::Model(m)) => !m.model.trim().is_empty() && m.model.len() <= MAX_MODEL_ID,
                 Ok(_) => true,
@@ -925,6 +963,32 @@ mod tests {
         assert_eq!(s.image_maker.map(|h| h.model), Some("painter".into()));
         f.set(settings::VISION_HELPER, json!("auto"));
         assert_eq!(services(&f.core).await.vision_helper.map(|h| h.model), Some("eyes".into()));
+    }
+
+    #[tokio::test]
+    async fn the_image_maker_setting_is_honoured() {
+        let f = fx(vec![
+            lister("cheap", &[("eyes", SEES_HEARS, TEXT, Some(0.5)), ("painter", TEXT, &["image"], Some(0.3))], Duration::ZERO),
+            lister("dear", &[("drawer", SEES, &["text", "image"], Some(9.0))], Duration::ZERO),
+        ]);
+        assert_eq!(services(&f.core).await.image_maker.map(|h| h.model), Some("painter".into()), "auto: the cheapest");
+        let v = json!({"provider": "custom:dear", "model": "drawer"});
+        assert_eq!(check_setting(&f.core, settings::IMAGE_MAKER, &v).await, Ok(()));
+        f.set(settings::IMAGE_MAKER, v);
+        let s = services(&f.core).await.image_maker.unwrap();
+        assert_eq!((s.model.as_str(), s.label.as_str()), ("drawer", "Name of drawer (dear)"));
+        // It must make images.
+        let eyes = json!({"provider": "custom:cheap", "model": "eyes"});
+        assert_eq!(check_setting(&f.core, settings::IMAGE_MAKER, &eyes).await.unwrap_err(), "Name of eyes does not make images: choose a model that can");
+        assert!(check_setting(&f.core, settings::IMAGE_MAKER, &json!(42)).await.is_err());
+        f.set(settings::IMAGE_MAKER, eyes);
+        assert_eq!(services(&f.core).await.image_maker, None);
+        f.set(settings::IMAGE_MAKER, json!({"provider": "openrouter", "model": "google/gemini-3.5-flash-image"}));
+        assert_eq!(services(&f.core).await.image_maker, None, "a provider Malachite cannot use");
+        f.set(settings::IMAGE_MAKER, json!("off"));
+        assert_eq!(services(&f.core).await.image_maker, None);
+        f.set(settings::IMAGE_MAKER, json!("auto"));
+        assert_eq!(services(&f.core).await.image_maker.map(|h| h.model), Some("painter".into()));
     }
 
     #[tokio::test]
