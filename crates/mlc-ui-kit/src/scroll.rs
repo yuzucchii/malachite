@@ -80,8 +80,10 @@
 //! The other half of latching: a flick of a page carries the content under a pointer that does not move, and an
 //! inner box that slides under it would take the rest of the flick away from the page. So a container that moves
 //! while another one owns the gesture **and the pointer is where it was** (within [`POINTER_SLACK`]) is *refused*:
-//! its own move is undone when the probe can undo it (a `ScrollHandle` or `UniformListScrollHandle`, or a custom
-//! probe given [`ScrollProbe::restoring`]), the event goes on to the owner, and the page keeps scrolling. Moving
+//! its own move is undone once the owner takes the event, when the probe can undo it (a `ScrollHandle` or
+//! `UniformListScrollHandle`, or a custom probe given [`ScrollProbe::restoring`]), the event goes on to the owner,
+//! and the page keeps scrolling. If the owner does not take it (it left the tree, or the pointer is not over it),
+//! nothing is undone. Moving
 //! the pointer, pausing for [`LATCH_GAP`] or starting a new gesture hands the next event to whatever is under the
 //! pointer.
 //!

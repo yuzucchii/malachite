@@ -106,10 +106,14 @@ take the rest of the flick away from the page. Browsers pick the target once, at
 result. For a touch pan GPUI already reports the position where the pan started, so a touch gesture is parked by
 construction.
 
-A refused container has already moved (its own listener ran before the guard). If the probe can put it back
-(`ScrollHandle`, `UniformListScrollHandle`, or `ScrollProbe::restoring(..)`), it does, within the same dispatch, so
-no frame ever shows the move. A `ListState` cannot be restored exactly, and a custom probe cannot unless given a
-restore: those containers scroll along with the page, as they would without a guard (§9).
+A refused container has already moved (its own listener ran before the guard). The refusal is **provisional**: the
+guard records the container, and when the owner then consumes the same event it puts the refused containers back
+(`ScrollHandle`, `UniformListScrollHandle`, or `ScrollProbe::restoring(..)`) within the same dispatch, so no frame
+ever shows the move. If nobody consumes the event (the owner left the tree, or the pointer is not over it any more)
+the move stands: an event is never lost to a latch whose owner is gone
+(`an_owner_that_left_the_tree_does_not_swallow_the_events_of_the_container_behind_it`; undoing at once lost them).
+A `ListState` cannot be restored exactly, and a custom probe cannot unless given a restore: those containers scroll
+along with the page, as they would without a guard (§9).
 
 An owner is alive while `now - last < LATCH_GAP`; every decision starts by dropping a dead one, so there is no timer
 and no other way for a latch to survive. **Invariant: a latch never outlives `LATCH_GAP` of silence.** Only the
@@ -376,7 +380,8 @@ Move a container by hand (`set_offset`) and redraw before the next event so the 
    innermost container that moves wins", lets a box that slides under the pointer during a flick steal the rest of
    the flick (found by `content_that_passes_under_a_parked_pointer_does_not_steal_the_gesture`, red before the
    change): the page would stall on every code block. Browsers avoid it by latching to the first target; GPUI gives
-   no way to keep an inner container's listener out of the event, so the guard undoes its move instead.
+   no way to keep an inner container's listener out of the event, so the guard undoes its move instead, and only
+   once the owner has taken the event (a first version undid it at once and lost events when the owner had left).
 
 ## 11. Tests
 

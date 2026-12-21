@@ -61,10 +61,11 @@ impl ScrollProbe {
     ///
     /// The guard uses it when a container scrolled only because the page moved under a parked pointer (a flick of
     /// the page carried an inner box under the pointer, and the inner box's own listener moved it): the move is
-    /// undone, so the box stays put and the page goes on scrolling. A `ScrollHandle` or `UniformListScrollHandle`
-    /// probe restores itself; a `ListState` cannot be restored exactly (its follow-tail state is not part of the
-    /// position), and a custom probe is restored only if given this. A container that cannot be restored is left
-    /// where its own listener put it: it scrolls along with the page, as it would without a guard.
+    /// undone (once the page, the owner of the gesture, takes the event), so the box stays put and the page goes on
+    /// scrolling. A `ScrollHandle` or `UniformListScrollHandle` probe restores itself; a `ListState` cannot be
+    /// restored exactly (its follow-tail state is not part of the position), and a custom probe is restored only if
+    /// given this. A container that cannot be restored is left where its own listener put it: it scrolls along with
+    /// the page, as it would without a guard.
     pub fn restoring(mut self, restore: impl Fn(Point<Pixels>, &mut App) + 'static) -> Self {
         self.restore = Some(Rc::new(restore));
         self
@@ -120,13 +121,28 @@ impl std::fmt::Debug for ScrollProbe {
 
 // ── The latch store: one latch per window ───────────────────────────────────────────────────────────────
 
+/// What one window keeps while a gesture is latched.
+#[derive(Default)]
+struct WindowLatch {
+    latch: ScrollLatch<GlobalElementId>,
+    /// Containers refused during the event being dispatched, to be put back if (and only if) the owner takes the
+    /// event. Cleared when the next event starts. Undoing at once would lose the event whenever the owner does not
+    /// take it after all: it left the tree, or the pointer is no longer over it.
+    refused: Vec<Refused>,
+}
+
+struct Refused {
+    probe: ScrollProbe,
+    before: Point<Pixels>,
+}
+
 /// Latch state of every window that has one right now. Windows with nothing latched have no entry, so the
 /// common case (nobody scrolling) costs a failed hash lookup per event.
 #[derive(Default)]
 struct Latches {
     /// The clock reading all latch times are measured from (set on first use).
     origin: Option<Instant>,
-    windows: HashMap<WindowId, ScrollLatch<GlobalElementId>>,
+    windows: HashMap<WindowId, WindowLatch>,
 }
 
 impl Global for Latches {}
@@ -148,12 +164,13 @@ fn gesture_phase(phase: TouchPhase) -> GesturePhase {
     }
 }
 
-/// The start of a scroll event (capture phase).
+/// The start of a scroll event (capture phase, which every guard sees before any bubble phase starts).
 fn begin_event(cx: &mut App, window: WindowId, now: Duration, phase: TouchPhase) {
     let latches = cx.default_global::<Latches>();
-    if let Some(latch) = latches.windows.get_mut(&window) {
-        latch.begin(now, gesture_phase(phase));
-        if latch.is_idle() {
+    if let Some(state) = latches.windows.get_mut(&window) {
+        state.refused.clear();
+        state.latch.begin(now, gesture_phase(phase));
+        if state.latch.is_idle() {
             latches.windows.remove(&window);
         }
     }
@@ -172,12 +189,31 @@ fn arbitrate(cx: &mut App, window: WindowId, now: Duration, key: &GlobalElementI
         cx.default_global::<Latches>().windows.retain(|id, _| open.contains(id));
     }
     let latches = cx.default_global::<Latches>();
-    let latch = latches.windows.entry(window).or_default();
-    let verdict = latch.arbitrate(now, key, moved, over, pointer);
-    if latch.is_idle() {
+    let state = latches.windows.entry(window).or_default();
+    let verdict = state.latch.arbitrate(now, key, moved, over, pointer);
+    if state.latch.is_idle() {
         latches.windows.remove(&window);
     }
     verdict
+}
+
+/// A container was refused (its own listener moved it, but the gesture is the owner's): remember it, and put it
+/// back if the owner takes this event.
+fn defer_refusal(cx: &mut App, window: WindowId, refused: Refused) {
+    if let Some(state) = cx.default_global::<Latches>().windows.get_mut(&window) {
+        state.refused.push(refused);
+    }
+}
+
+/// An event was consumed: the containers refused during it are put back where they were.
+fn undo_refusals(cx: &mut App, window: WindowId) {
+    let refused = match cx.default_global::<Latches>().windows.get_mut(&window) {
+        Some(state) => std::mem::take(&mut state.refused),
+        None => return,
+    };
+    for Refused { probe, before } in refused {
+        probe.restore(before, cx);
+    }
 }
 
 // ── The guard core: what both ScrollGuard and ScrollArea do around their element ────────────────────────
@@ -237,12 +273,14 @@ impl GuardCore {
                     None => Verdict::Pass,
                 };
                 match verdict {
-                    Verdict::Consume => cx.stop_propagation(),
-                    // The container's own listener moved it, but the gesture is another container's (the page moved
-                    // and this box slid under a pointer that did not): undo it and let the event go on.
-                    Verdict::Refuse => {
-                        probe.restore(before, cx);
+                    Verdict::Consume => {
+                        undo_refusals(cx, window_id);
+                        cx.stop_propagation();
                     }
+                    // The container's own listener moved it, but the gesture is another container's (the page moved
+                    // and this box slid under a pointer that did not). If the owner takes the event, this move is
+                    // undone; if nobody does, it stands.
+                    Verdict::Refuse => defer_refusal(cx, window_id, Refused { probe: probe.clone(), before }),
                     Verdict::Pass => {}
                 }
             }

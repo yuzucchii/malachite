@@ -679,6 +679,31 @@ fn after_a_pause_or_a_new_gesture_the_box_under_a_parked_pointer_takes_the_event
     }
 }
 
+/// The owner of a gesture can leave the tree in the middle of it (a popover that closes, a recycled row). The
+/// events that follow must not be lost: the container behind it scrolls.
+#[gpui::test]
+fn an_owner_that_left_the_tree_does_not_swallow_the_events_of_the_container_behind_it(cx: &mut TestAppContext) {
+    let page = ScrollHandle::new();
+    let with_box = Rc::new(Cell::new(true));
+    let (pg, wb) = (page.clone(), with_box.clone());
+    let (scene, cx) = open(cx, move |_, _| {
+        let boxed = wb.get().then(|| div().w_full().h(px(100.)).scroll_y("box").child(div().h(px(500.))));
+        div()
+            .size(px(300.))
+            .child(div().size(px(300.)).scroll_y("page").track_scroll(&pg).child(div().h(px(50.))).children(boxed).child(div().h(px(800.))))
+            .into_any_element()
+    });
+    // The box (y 50..150) owns a gesture...
+    cx.simulate_event(wheel(OVER_INNER.0, OVER_INNER.1, -30.));
+    assert_eq!(y(&page), 0.);
+    // ...and closes. The page now has the same pointer position to itself.
+    with_box.set(false);
+    redraw(cx, &scene);
+    sleep(cx, ms(10));
+    cx.simulate_event(wheel(OVER_INNER.0, OVER_INNER.1, -30.));
+    assert_eq!(y(&page), -30., "the page is not made to wait for a latch whose owner is gone");
+}
+
 // ── Occlusion (B4) ────────────────────────────────────────────────────────────────────────────────────────
 
 #[gpui::test]
