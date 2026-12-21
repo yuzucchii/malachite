@@ -47,6 +47,7 @@ pub mod provider_mark;
 pub mod radio; pub use radio::Radio;
 pub mod risk_badge; pub use risk_badge::{Risk, RiskBadge};
 pub mod shelf;
+pub mod scroll; pub use scroll::{LATCH_GAP, ListScrollExt, ScrollArea, ScrollExt, ScrollGuard, ScrollProbe, UniformListScrollExt};
 mod scrollbar;
 pub mod slider; pub use slider::Slider;
 pub mod tabs;

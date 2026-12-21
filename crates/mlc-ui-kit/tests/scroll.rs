@@ -1,10 +1,5 @@
 //! Scroll arbitration, end to end through GPUI's own input path: `simulate_event(ScrollEvent)` into real windows,
 //! with the virtual clock. The pure latch rules are unit-tested in `src/scroll/latch.rs`.
-#![allow(dead_code)] // scaffolding: the module is included by path until it is public (removed when it is)
-
-#[path = "../src/scroll.rs"]
-mod scroll;
-
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 use gpui::{
@@ -12,7 +7,7 @@ use gpui::{
     Pixels, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle, TestAppContext, TouchPhase, UniformListScrollHandle,
     VisualTestContext, Window, div, list, point, prelude::*, px, uniform_list,
 };
-use scroll::{LATCH_GAP, ListScrollExt, ScrollExt, ScrollGuard, ScrollProbe, UniformListScrollExt};
+use mlc_ui_kit::{LATCH_GAP, ListScrollExt, ScrollExt, ScrollGuard, ScrollProbe, UniformListScrollExt};
 
 // ── Harness ──────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -209,6 +204,30 @@ fn an_unwrapped_inner_scroller_is_not_arbitrated_the_documented_limit(cx: &mut T
     });
     cx.simulate_event(wheel(OVER_INNER.0, OVER_INNER.1, -30.));
     assert_eq!((y(&inner), y(&outer)), (-30., -30.), "only wrapped containers take part");
+}
+
+#[gpui::test]
+fn a_wrapped_inner_scroller_already_protects_an_unwrapped_outer_one(cx: &mut TestAppContext) {
+    // Migrating the inner containers first is enough to stop them from moving the page behind them.
+    let (outer, inner) = (ScrollHandle::new(), ScrollHandle::new());
+    let (o, i) = (outer.clone(), inner.clone());
+    let (_, cx) = open(cx, move |_, _| {
+        div()
+            .size(px(300.))
+            .child(
+                div()
+                    .id("outer")
+                    .size(px(300.))
+                    .overflow_y_scroll()
+                    .track_scroll(&o)
+                    .child(div().h(px(50.)))
+                    .child(div().w_full().h(px(100.)).scroll_y("inner").track_scroll(&i).child(div().h(px(500.))))
+                    .child(div().h(px(800.))),
+            )
+            .into_any_element()
+    });
+    cx.simulate_event(wheel(OVER_INNER.0, OVER_INNER.1, -30.));
+    assert_eq!((y(&inner), y(&outer)), (-30., 0.));
 }
 
 // ── Axes ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -821,10 +840,12 @@ fn list_y(handle: &UniformListScrollHandle) -> f32 {
 }
 
 fn uniform_rows(count: usize, row: f32, handle: &UniformListScrollHandle) -> impl IntoElement + use<> {
+    // `guard_scroll` stands where `track_scroll` stood: the rest of the chain is the list's own and plain styling.
     uniform_list("ul", count, move |range, _, _| range.map(|i| div().h(px(row)).child(format!("row {i}"))).collect::<Vec<_>>())
+        .guard_scroll(handle)
+        .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
         .h(px(200.))
         .w_full()
-        .guard_scroll(handle)
 }
 
 /// A page (300x300) with a 50 px spacer, then a uniform list (y 50..250, 30 rows of 40), then 800 px of page.
@@ -913,9 +934,10 @@ fn list_state(count: usize, alignment: ListAlignment) -> ListState {
 
 fn rows_list(state: &ListState, key: &'static str) -> impl IntoElement + use<> {
     list(state.clone(), |ix, _, _| div().h(px(40.)).child(format!("row {ix}")).into_any_element())
+        .guard_scroll(state, key)
+        .with_sizing_behavior(gpui::ListSizingBehavior::Auto)
         .h(px(200.))
         .w_full()
-        .guard_scroll(state, key)
 }
 
 fn list_top(state: &ListState) -> f32 {
@@ -1153,10 +1175,10 @@ fn the_scrollbar_of_a_uniform_list_works_through_the_guard(cx: &mut TestAppConte
     let u = ul.clone();
     let (_, cx) = open(cx, move |window, _| {
         let list = uniform_list("ul", 30, |range, _, _| range.map(|i| div().h(px(40.)).child(format!("row {i}"))).collect::<Vec<_>>())
+            .guard_scroll(&u)
             .h(px(200.))
             .w_full()
-            .with_decoration(mlc_ui_kit::ListScrollbar::new(window.current_view(), &u))
-            .guard_scroll(&u);
+            .with_decoration(mlc_ui_kit::ListScrollbar::new(window.current_view(), &u));
         div().size(px(300.)).child(list).into_any_element()
     });
     // The track sits at the right edge; a click there jumps the list (it never touches the wheel path).

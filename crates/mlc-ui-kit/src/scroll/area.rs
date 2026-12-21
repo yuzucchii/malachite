@@ -180,13 +180,26 @@ impl Element for ScrollArea {
 }
 
 /// Makes a scroll container out of a `Div`. The id moves from `.id(..)` into the call, because the area keeps
-/// its own scroll handle in element state under it.
+/// its own scroll handle in element state under it. (That is also why this is not offered on `Stateful<Div>`: a
+/// `.track_scroll(..)` applied before the area existed would be replaced by the area's own handle without a
+/// word. From a plain `Div` that cannot happen, and the compiler points at every site that has to move.)
 ///
-/// ```ignore
-/// // before                                                  // after
-/// div().id("list").flex_col().overflow_y_scroll()           div().flex_col().scroll_y("list")
-/// div().id("strip").overflow_x_scroll()                     div().scroll_x("strip").wheel_pans()
-/// div().id("viewport").overflow_x_scroll().overflow_y_scroll()   div().scroll_xy("viewport")
+/// ```text
+/// before                                                      after
+/// div().id("list").flex_col().overflow_y_scroll()             div().flex_col().scroll_y("list")
+/// div().id("strip").overflow_x_scroll()                       div().scroll_x("strip")
+/// div().id("tabs").track_scroll(&h).overflow_x_scroll()       div().scroll_x("tabs").wheel_pans().track_scroll(&h)
+/// div().id("v").overflow_x_scroll().overflow_y_scroll()       div().scroll_xy("v")
+/// div().id("b").when(c, |d| d.overflow_y_scroll())            div().scroll_axes("b", false, c)
+/// ```
+///
+/// ```
+/// use gpui::{ScrollHandle, div, prelude::*, px};
+/// use mlc_ui_kit::ScrollExt;
+///
+/// let handle = ScrollHandle::new();
+/// let _list = div().flex_col().gap(px(4.)).scroll_y("list").track_scroll(&handle).child(div().h(px(900.)));
+/// let _maybe = div().scroll_axes("body", false, true);
 /// ```
 pub trait ScrollExt: Sized {
     /// A container that scrolls vertically. Horizontal input passes on to the container behind it (see
