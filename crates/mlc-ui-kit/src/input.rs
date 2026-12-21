@@ -18,8 +18,8 @@ use std::rc::Rc;
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, Pixels, Point, ScrollEvent, SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle,
-    Window, WrappedLine, actions, div, fill, point, prelude::*, px, relative, size,
+    MouseUpEvent, OngoingScroll, PaintQuad, Pixels, Point, ScrollEvent, SharedString, Style, TextAlign, TextRun, UTF16Selection,
+    UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px, relative, size,
 };
 use mlc_ui_theme::ActiveTheme;
 
@@ -222,6 +222,8 @@ pub struct TextInput {
     /// A copy of `scroll` for the scroll guard of a multi-line input (see [`TextInput::set_scroll`]). The guard
     /// reads it while a wheel event is being dispatched, when this entity may be in the middle of an update.
     scroll_mirror: Rc<Cell<Point<Pixels>>>,
+    /// Which way the wheel gesture under way goes, for a multi-line input (see [`TextInput::on_scroll`]).
+    scroll_axis: OngoingScroll,
     scroll_to_cursor: bool,
     is_selecting: bool,
     goal_x: Option<Pixels>,
@@ -257,6 +259,7 @@ impl TextInput {
             layout: None,
             scroll: Point::default(),
             scroll_mirror: Rc::new(Cell::new(Point::default())),
+            scroll_axis: OngoingScroll::default(),
             scroll_to_cursor: true,
             is_selecting: false,
             goal_x: None,
@@ -911,25 +914,23 @@ impl TextInput {
     /// input does that, from whether the text really moved (see [`Self::scroll_probe`]), and it also decides when
     /// the text must *not* take the event (the page is being scrolled under a resting pointer). A handler that
     /// stopped the event itself would take that decision away from the guard.
+    ///
+    /// Up and down only, with the axis lock GPUI has for a `div` that scrolls one way (`scroll_y`): the vertical
+    /// jitter of a sideways swipe must not move the text, or the text would take the swipe from what pans behind it.
     fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(layout) = self.layout.as_ref() else {
-            cx.propagate();
-            return;
-        };
-        let delta = event.delta.pixel_delta(layout.line_height);
+        let Some(layout) = self.layout.as_ref() else { return };
+        let mut delta = event.delta.pixel_delta(layout.line_height);
+        if event.delta.precise() {
+            self.scroll_axis.filter(&mut delta, event.touch_phase);
+        }
         let total_h = layout
             .lines
             .last()
             .map(|l| l.y + layout.line_height * l.rows)
             .unwrap_or_default();
         let max = (total_h - layout.bounds.size.height).max(px(0.));
-        if max <= px(0.) {
-            cx.propagate();
-            return;
-        }
         let new_y = (self.scroll.y - delta.y).max(px(0.)).min(max);
-        if new_y == self.scroll.y {
-            cx.propagate();
+        if max <= px(0.) || new_y == self.scroll.y {
             return;
         }
         self.set_scroll(point(self.scroll.x, new_y));
@@ -1498,11 +1499,11 @@ impl Render for TextInput {
 /// a page of settings, the orchestration panel): one wheel event moves the text or the page, never both.
 #[cfg(test)]
 mod scroll_tests {
-    use gpui::{AnyElement, App, Entity, ScrollHandle, TestAppContext, VisualTestContext, Window, div, prelude::*, px};
+    use gpui::{AnyElement, App, Entity, ScrollHandle, TestAppContext, TouchPhase, VisualTestContext, Window, div, prelude::*, px};
 
     use super::TextInput;
     use crate::ScrollExt;
-    use crate::test_scene::{open, pause, wheel, y};
+    use crate::test_scene::{event, open, pause, wheel, y};
 
     fn lines(n: usize) -> String {
         (0..n).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n")
@@ -1604,6 +1605,35 @@ mod scroll_tests {
             assert_eq!(text_y(&input, cx), 0., "step {step}: the text under the pointer stays where it was");
         }
         input.read_with(cx, |i, _| assert_eq!(i.scroll_mirror.get(), i.scroll, "the restore keeps the mirror exact"));
+    }
+
+    /// A text area scrolls up and down only. A swipe to the side has the vertical jitter of a hand in it, and it belongs
+    /// to what pans sideways behind the text (the dock in a window that is too small for it).
+    #[gpui::test]
+    fn a_sideways_swipe_over_a_text_area_pans_what_is_behind_it(cx: &mut TestAppContext) {
+        let (canvas, input) = (ScrollHandle::new(), text_area(cx, 30));
+        let (cv, ta) = (canvas.clone(), input.clone());
+        let (_, cx) = open(cx, move |_, _| {
+            div()
+                .size(px(300.))
+                .scroll_xy("canvas")
+                .track_scroll(&cv)
+                .child(div().w(px(600.)).h(px(900.)).child(div().w(px(300.)).debug_selector(|| "ta".into()).child(ta.clone())))
+                .into_any_element()
+        });
+        let (px_, py) = over_text(cx);
+        for (dx, dy) in [(-20., -3.), (-30., 0.), (-25., -2.), (-25., 1.)] {
+            cx.simulate_event(event(px_, py, dx, dy, TouchPhase::Moved));
+        }
+        assert_eq!((f32::from(canvas.offset().x), y(&canvas)), (-100., 0.), "the swipe pans the canvas");
+        assert_eq!(text_y(&input, cx), 0., "and the text stays where it is");
+        // A vertical gesture is still the text's, sideways jitter and all.
+        pause(cx);
+        let (px_, py) = (px_ - 100., py);
+        for (dx, dy) in [(-1., -20.), (-2., -30.)] {
+            cx.simulate_event(event(px_, py, dx, dy, TouchPhase::Moved));
+        }
+        assert_eq!((text_y(&input, cx), f32::from(canvas.offset().x), y(&canvas)), (50., -100., 0.));
     }
 
     #[gpui::test]

@@ -106,7 +106,10 @@ pub struct Shelf {
     pub reduced_motion: bool,
     pub anim: Rc<RefCell<Anim>>,
     pub focus_handle: FocusHandle,
+    /// The rows of the wide layout.
     pub scroll: UniformListScrollHandle,
+    /// The single row of the narrow layout.
+    strip: ScrollHandle,
     /// Size of the area the shelf is given, written every frame by a canvas (the next frame lays out to it).
     measured: Rc<Cell<(f32, f32)>>,
     last_tick: Instant,
@@ -136,6 +139,7 @@ impl Shelf {
             anim: Rc::new(RefCell::new(Anim::default())),
             focus_handle: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
+            strip: ScrollHandle::new(),
             measured: Rc::new(Cell::new((0.0, 0.0))),
             last_tick: Instant::now(),
         };
@@ -311,12 +315,24 @@ impl Shelf {
             }
             _ => return,
         }
-        // keep the focused row in view
-        let (r, _) = pos_of(self.focus);
-        if !self.narrow() {
-            self.scroll.scroll_to_item(r, ScrollStrategy::Nearest);
+        // keep the focused row (or, in the narrow strip, the focused book) in view
+        if self.narrow() {
+            self.reveal_in_strip(&lay);
+        } else {
+            self.scroll.scroll_to_item(pos_of(self.focus).0, ScrollStrategy::Nearest);
         }
         cx.notify();
+    }
+
+    /// Moves the narrow strip as little as it takes to show the focused book, or the "+" tile, with some shelf around it.
+    fn reveal_in_strip(&self, lay: &Layout) {
+        let (x, w) = match lay.rows[0].iter().find(|p| p.idx == self.focus) {
+            Some(p) => (p.x, self.looks[self.order[p.idx]].w),
+            None => (lay.slot.1, SLOT_W),
+        };
+        let from = -f32::from(self.strip.offset().x);
+        let to = from.max(x + w + PAD - self.width).min(x - PAD).max(0.);
+        self.strip.set_offset(point(px(-to), px(0.)));
     }
 }
 
@@ -487,7 +503,7 @@ impl Render for Shelf {
             // books would overflow it unseen by the scroller, which then has nothing to scroll.)
             let rows = div().flex().flex_row().flex_none().w(px(content_w)).child(make_row(self, 0, cx));
             // A single row that scrolls sideways: a strip, so a vertical wheel pans it too and passes on at its ends.
-            div().w(px(w)).h(px(ROW_H)).scroll_x("shelf-scroll").wheel_pans().child(rows).into_any_element()
+            div().w(px(w)).h(px(ROW_H)).scroll_x("shelf-scroll").wheel_pans().track_scroll(&self.strip).child(rows).into_any_element()
         } else {
             uniform_list(
                 "shelf-rows",
@@ -605,7 +621,7 @@ mod scroll_tests {
     use crate::ScrollExt;
     use crate::shelf::detail::{CARD_BODY_SELECTOR, CARD_CONTENT_SELECTOR};
     use crate::shelf::model::{Finding, Risk, SkillState, SkillView};
-    use crate::test_scene::{a11y_pos, open, pause, scrolled, wheel, y};
+    use crate::test_scene::{a11y_on, a11y_pos, a11y_rect, open, pause, scrolled, wheel, y};
 
     fn skill(i: usize, findings: usize) -> SkillView {
         SkillView {
@@ -699,6 +715,35 @@ mod scroll_tests {
         pause(cx);
         cx.simulate_event(wheel(150., 120., -30.));
         assert_eq!((a11y_pos(cx, &first).map(|p| p.0), y(&pg)), (end, -30.), "at its end the strip passes the wheel to the page");
+    }
+
+    /// The arrow keys walk along the strip, and what they focus is on screen: the book or the "+" tile at the end.
+    #[gpui::test]
+    fn the_keyboard_brings_the_focused_book_of_a_narrow_shelf_into_view(cx: &mut TestAppContext) {
+        let (shelf, pg) = (new_shelf(cx, 21, 0), ScrollHandle::new());
+        let books: Vec<String> = (0..21).map(|i| skill(i, 0).aria()).collect();
+        let (_, cx) = open(cx, page(&shelf, &pg, 320., 174.));
+        settle(cx);
+        cx.update(|window, cx| {
+            let focus = shelf.read(cx).focus_handle.clone();
+            window.focus(&focus, cx);
+        });
+        let shown = |cx: &mut VisualTestContext, label: &str| {
+            let (left, _, right, _) = a11y_rect(cx, None, label).unwrap_or_else(|| panic!("{label} is not drawn"));
+            assert!(left >= 0. && right <= 320., "{label} is focused but not in view: x {left}..{right}");
+        };
+        a11y_on(cx);
+        for (step, book) in books.iter().enumerate() {
+            shown(cx, book);
+            assert_eq!(shelf.read_with(cx, |s, _| s.focus), step);
+            cx.simulate_keystrokes("right");
+        }
+        shown(cx, "Add a skill");
+        cx.simulate_keystrokes("home");
+        shown(cx, &books[0]);
+        cx.simulate_keystrokes("end");
+        shown(cx, "Add a skill");
+        assert_eq!(y(&pg), 0., "the page around the shelf stays");
     }
 
     /// Opens the card of book 0 and lets the shelf draw it.
