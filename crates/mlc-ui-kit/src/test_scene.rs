@@ -85,20 +85,35 @@ pub(crate) fn scrolled(cx: &mut VisualTestContext, viewport: &'static str, conte
     (f(c.origin.x - v.origin.x), f(c.origin.y - v.origin.y))
 }
 
-/// The top-left corner, in window pixels, of the accessibility node labelled `label`: for the things that have no
-/// debug selector (menu rows, books on a shelf). Turns accessibility on and draws once, so call it when the scene is
-/// at rest.
-pub(crate) fn a11y_pos(cx: &mut VisualTestContext, label: &str) -> Option<(f32, f32)> {
+/// Turns accessibility on for the window and draws it once: from now on every frame builds the accessibility tree.
+pub(crate) fn a11y_on(cx: &mut VisualTestContext) {
     cx.simulate_accessibility_activation();
     cx.update(|window, _| window.refresh());
     cx.run_until_parked();
+}
+
+/// The bounds, in window pixels, of the accessibility node labelled `label` (with `role`, if given) in the LAST frame
+/// drawn, without drawing another one (see [`a11y_on`]): for the things that have no debug selector (menu rows, books
+/// on a shelf, a popup). As (left, top, right, bottom).
+pub(crate) fn a11y_rect(cx: &mut VisualTestContext, role: Option<gpui::accesskit::Role>, label: &str) -> Option<(f32, f32, f32, f32)> {
     let scale = cx.update(|window, _| window.scale_factor());
     let update = cx.update(|window, _| window.last_a11y_tree_update().cloned())?;
     update
         .nodes
         .iter()
-        .find(|(_, node)| node.label() == Some(label))
-        .and_then(|(_, node)| node.bounds().map(|b| (b.x0 as f32 / scale, b.y0 as f32 / scale)))
+        .find(|(_, node)| node.label() == Some(label) && role.is_none_or(|r| node.role() == r))
+        .and_then(|(_, node)| node.bounds().map(|b| (b.x0 as f32 / scale, b.y0 as f32 / scale, b.x1 as f32 / scale, b.y1 as f32 / scale)))
+}
+
+/// The top-left corner of [`a11y_rect`].
+pub(crate) fn a11y_read(cx: &mut VisualTestContext, role: Option<gpui::accesskit::Role>, label: &str) -> Option<(f32, f32)> {
+    a11y_rect(cx, role, label).map(|(left, top, _, _)| (left, top))
+}
+
+/// [`a11y_on`] and then [`a11y_read`]: the position of a labelled node when the scene is at rest.
+pub(crate) fn a11y_pos(cx: &mut VisualTestContext, label: &str) -> Option<(f32, f32)> {
+    a11y_on(cx);
+    a11y_read(cx, None, label)
 }
 
 /// The top of the accessibility node labelled `label` (see [`a11y_pos`]).

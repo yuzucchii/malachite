@@ -774,6 +774,7 @@ impl Render for Select {
         let open = self.open;
         let bounds = self.trigger_bounds.clone();
         let me = cx.entity_id();
+        let trigger_height = if self.field_label.is_some() { (t.metrics.text_base * 1.45).round() + px(20.) } else { px(32.) };
         let trigger = div()
             .id("select-trigger")
             .role(gpui::Role::ComboBox)
@@ -798,11 +799,7 @@ impl Render for Select {
             .items_center()
             .justify_between()
             .gap(px(8.))
-            .h(if self.field_label.is_some() {
-                (t.metrics.text_base * 1.45).round() + px(20.)
-            } else {
-                px(32.)
-            })
+            .h(trigger_height)
             .px(px(11.))
             .when_some(self.width, |d, w| d.w(w))
             .when(self.width.is_none(), |d| d.w_full())
@@ -906,18 +903,19 @@ impl Render for Select {
             .guard_scroll(&self.scroll)
             .h(height)
             .w_full();
+            // The list is placed where this element sits in the frame being drawn (an absolute child, so its
+            // static position is the top-left corner of the trigger), not from the trigger's bounds measured on an
+            // earlier frame: after a window resize or while a page scrolls it is never a frame behind its trigger.
+            // Only the choices of side, height and width still come from the last measurement.
             let anchor = if above { Anchor::BottomLeft } else { Anchor::TopLeft };
-            let pos = if above {
-                rect.origin - gpui::point(px(0.), px(4.))
-            } else {
-                rect.bottom_left() + gpui::point(px(0.), px(4.))
-            };
+            let offset = if above { gpui::point(px(0.), px(-4.)) } else { gpui::point(px(0.), trigger_height + px(4.)) };
+            // Read when the click happens: where the trigger is on screen then.
+            let trigger_now = self.trigger_bounds.clone();
             div().absolute().child(mlc_ui_theme::frost(19, None)).child(
                 deferred(
                     anchored()
-                        .position_mode(gpui::AnchoredPositionMode::Window)
-                        .position(pos)
                         .anchor(anchor)
+                        .offset(offset)
                         .snap_to_window_with_margin(px(8.))
                         .child(
                             div()
@@ -938,7 +936,7 @@ impl Render for Select {
                                 .shadow_lg()
                                 .text_size(t.metrics.text_base)
                                 .on_mouse_down_out(cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                    if rect.contains(&ev.position) {
+                                    if trigger_now.get().is_some_and(|trigger| trigger.contains(&ev.position)) {
                                         return;
                                     }
                                     this.open = false;
@@ -1079,5 +1077,112 @@ mod scroll_tests {
         open_select(&select, cx);
         cx.simulate_event(wheel(OVER_LIST.0, 100., -50.));
         assert_eq!((list_y(&select, cx), y(&pg)), (0., 0.), "three options fit: the list has nothing to scroll");
+    }
+}
+
+/// The open list sits under (or over) its trigger in the very frame the trigger moves in (a window resize, a page that
+/// scrolls), not one frame later.
+#[cfg(test)]
+mod placement_tests {
+    use gpui::{AnyElement, App, Entity, ScrollHandle, TestAppContext, VisualTestContext, Window, accesskit, div, prelude::*, px, size};
+
+    use super::{Select, SelectOption};
+    use crate::ScrollExt;
+    use crate::test_scene::{a11y_on, a11y_rect, open, wheel};
+
+    /// A select in a 300 px column centred in the window, `above` px from the top: its trigger moves when the window
+    /// is resized.
+    fn centered(select: &Entity<Select>, above: f32) -> impl Fn(&mut Window, &mut App) -> AnyElement + use<> {
+        let select = select.clone();
+        move |_, _| {
+            div()
+                .size_full()
+                .flex()
+                .justify_center()
+                .child(div().w(px(300.)).pt(px(above)).child(div().debug_selector(|| "host".into()).child(select.clone())))
+                .into_any_element()
+        }
+    }
+
+    fn new_select(cx: &mut TestAppContext, options: usize) -> Entity<Select> {
+        cx.new(|cx| Select::new((0..options).map(|i| SelectOption::simple(format!("Option {i}"))).collect(), cx).field("Kind"))
+    }
+
+    /// Opens the select and draws until it has measured its trigger; then switches accessibility on.
+    fn open_and_settle(select: &Entity<Select>, cx: &mut VisualTestContext) {
+        select.update(cx, |s, cx| s.toggle(cx));
+        for _ in 0..4 {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+        }
+        cx.run_until_parked();
+        a11y_on(cx);
+    }
+
+    /// The open list's (left, top, right, bottom).
+    fn popup(cx: &mut VisualTestContext) -> (f32, f32, f32, f32) {
+        a11y_rect(cx, Some(accesskit::Role::ListBox), "Kind").expect("the list is drawn")
+    }
+
+    fn host(cx: &mut VisualTestContext) -> (f32, f32, f32, f32) {
+        let b = cx.debug_bounds("host").expect("the select is drawn");
+        (f32::from(b.left()), f32::from(b.top()), f32::from(b.right()), f32::from(b.bottom()))
+    }
+
+    #[gpui::test]
+    fn the_list_follows_its_trigger_in_the_frame_the_window_is_resized(cx: &mut TestAppContext) {
+        let select = new_select(cx, 5);
+        let (_, cx) = open(cx, centered(&select, 60.));
+        cx.simulate_resize(size(px(900.), px(700.)));
+        open_and_settle(&select, cx);
+        let (at, shown) = (host(cx), popup(cx));
+        assert_eq!((shown.0, shown.1), (at.0, at.3 + 4.), "at rest the list is 4 px under the trigger");
+
+        // The window gets narrower: the trigger moves 100 px to the left. Look at the first frame drawn after that.
+        cx.simulate_resize(size(px(700.), px(700.)));
+        let (at, shown) = (host(cx), popup(cx));
+        assert_eq!(at.0, 200., "the trigger moved");
+        assert_eq!((shown.0, shown.1), (200., at.3 + 4.), "the list moved with it, in the same frame");
+    }
+
+    #[gpui::test]
+    fn a_list_that_opens_upwards_sits_on_top_of_its_trigger_and_follows_it(cx: &mut TestAppContext) {
+        // Near the bottom of a 400 px window there is no room below: the list opens upwards.
+        let select = new_select(cx, 8);
+        let (_, cx) = open(cx, centered(&select, 320.));
+        cx.simulate_resize(size(px(900.), px(400.)));
+        open_and_settle(&select, cx);
+        let (at, shown) = (host(cx), popup(cx));
+        assert_eq!((shown.0, shown.3), (at.0, at.1 - 4.), "the list ends 4 px above the trigger");
+        assert!(shown.1 >= 0., "and it fits in the window");
+
+        cx.simulate_resize(size(px(700.), px(400.)));
+        let (at, shown) = (host(cx), popup(cx));
+        assert_eq!((shown.0, shown.3), (at.0, at.1 - 4.), "the list moved with its trigger in the same frame");
+    }
+
+    #[gpui::test]
+    fn the_list_follows_its_trigger_in_the_frame_the_page_scrolls(cx: &mut TestAppContext) {
+        let (select, page) = (new_select(cx, 5), ScrollHandle::new());
+        let (sel, pg) = (select.clone(), page.clone());
+        let (_, cx) = open(cx, move |_, _| {
+            div()
+                .size(px(700.))
+                .scroll_y("page")
+                .track_scroll(&pg)
+                .child(div().h(px(100.)))
+                .child(div().w(px(300.)).child(div().debug_selector(|| "host".into()).child(sel.clone())))
+                .child(div().h(px(1500.)))
+                .into_any_element()
+        });
+        cx.simulate_resize(size(px(700.), px(700.)));
+        open_and_settle(&select, cx);
+        let (at, shown) = (host(cx), popup(cx));
+        assert_eq!((shown.0, shown.1), (at.0, at.3 + 4.));
+        // The pointer is beside the list (it is 300 wide at the left edge of the page).
+        cx.simulate_event(wheel(600., 300., -40.));
+        let (now, shown) = (host(cx), popup(cx));
+        assert_eq!(now.1, at.1 - 40., "the page scrolled and the trigger with it");
+        assert_eq!((shown.0, shown.1), (now.0, now.3 + 4.), "the list moved with it, in the same frame");
     }
 }

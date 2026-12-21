@@ -58,6 +58,8 @@ mod scrollbar;
 pub mod slider; pub use slider::Slider;
 pub mod tabs;
 #[cfg(test)]
+mod scroll_lint;
+#[cfg(test)]
 mod test_scene;
 pub mod tooltip;
 
