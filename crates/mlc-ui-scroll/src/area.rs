@@ -4,7 +4,7 @@
 use std::panic::Location;
 
 use gpui::{
-    A11ySubtreeBuilder, AnyElement, App, Bounds, Div, Element, ElementId, GlobalElementId, Hitbox, InspectorElementId,
+    A11ySubtreeBuilder, AnyElement, App, Bounds, Div, Element, ElementId, GlobalElementId, InspectorElementId,
     InteractiveElement, Interactivity, LayoutId, Overflow, ParentElement, Pixels, ScrollHandle, StatefulInteractiveElement, Stateful,
     StyleRefinement, Styled, Window,
 };
@@ -90,7 +90,8 @@ impl ParentElement for ScrollArea {
 
 impl Element for ScrollArea {
     type RequestLayoutState = (<Stateful<Div> as Element>::RequestLayoutState, Option<GlobalElementId>);
-    type PrepaintState = (<Stateful<Div> as Element>::PrepaintState, Option<Hitbox>);
+    /// The div's own hitbox.
+    type PrepaintState = <Stateful<Div> as Element>::PrepaintState;
 
     fn id(&self) -> Option<ElementId> {
         self.div().id()
@@ -109,7 +110,7 @@ impl Element for ScrollArea {
     }
 
     fn a11y_synthetic_children(&mut self, prepaint: &mut Self::PrepaintState, builder: &mut A11ySubtreeBuilder) {
-        self.div_mut().a11y_synthetic_children(&mut prepaint.0, builder);
+        self.div_mut().a11y_synthetic_children(prepaint, builder);
     }
 
     fn request_layout(
@@ -157,9 +158,7 @@ impl Element for ScrollArea {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let hitbox = self.core.as_ref().map(|core| core.prepaint(bounds, window));
-        let prepaint = self.div_mut().prepaint(id, inspector_id, bounds, &mut state.0, window, cx);
-        (prepaint, hitbox)
+        self.div_mut().prepaint(id, inspector_id, bounds, &mut state.0, window, cx)
     }
 
     fn paint(
@@ -172,10 +171,12 @@ impl Element for ScrollArea {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if let (Some(core), Some(hitbox)) = (self.core.as_ref(), prepaint.1.as_ref()) {
+        // A div that scrolls always has a hitbox, and its scroll listener asks this very one, so "the pointer is over
+        // this container" means the same to GPUI and to the guard, also when the container occludes.
+        if let (Some(core), Some(hitbox)) = (self.core.as_ref(), prepaint.as_ref()) {
             core.paint(state.1.clone(), hitbox, window);
         }
-        self.div_mut().paint(id, inspector_id, bounds, &mut state.0, &mut prepaint.0, window, cx);
+        self.div_mut().paint(id, inspector_id, bounds, &mut state.0, prepaint, window, cx);
     }
 }
 

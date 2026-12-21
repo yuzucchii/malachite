@@ -49,8 +49,10 @@
 //!   *after* it has applied the delta.
 //! * `overflow_x_scroll()` / `overflow_y_scroll()` do **not** restrict input to their axis (only
 //!   `restrict_scroll_to_axis()` does). A vertical wheel over an X-only box pans it, a horizontal swipe over a
-//!   Y-only box scrolls it. [`ScrollExt::scroll_x`] and [`ScrollExt::scroll_y`] restrict, and
-//!   [`ScrollArea::wheel_pans`] opts back out, for tab strips.
+//!   Y-only box (and a `uniform_list`) scrolls it. [`ScrollExt::scroll_x`], [`ScrollExt::scroll_y`] and
+//!   [`UniformListScrollExt::guard_scroll`] restrict, and [`ScrollArea::wheel_pans`] opts back out, for tab strips.
+//!   `gpui::list` has no such switch: it applies the vertical part of every event, so the guard does not count what a
+//!   mostly sideways event does to it as a scroll of the list.
 //! * `ScrollHandle::scroll_to_item(..)` only acts on axes whose style overflow is `Scroll`, and the handle's
 //!   children are the scroller's direct children. A wrapper must neither change the overflow nor add or remove
 //!   children.
@@ -103,9 +105,11 @@
 //! The guard changes nothing about hit-testing. A hitbox that occludes (`.occlude()`,
 //! `HitboxBehavior::BlockMouse`) still hides everything behind it from the wheel: an occluding overlay without a
 //! scroller of its own still blocks the page behind it. A scroller in front (a popover list over a page) wins
-//! because it paints later and so hears the event first. The guard owns one `Normal` hitbox over its container's
-//! bounds, inserted before the container's own, so that it is hidden by exactly what hides the container; it blocks
-//! nothing and only answers "is the pointer over me" for the latch.
+//! because it paints later and so hears the event first. For the latch the guard needs to know whether the pointer is
+//! over its container, and asks the container's own hitbox, the one GPUI's scroll listener asks: a container that
+//! occludes owns its gestures like any other. (`gpui::list` and custom elements keep their hitbox to themselves. For
+//! those the guard inserts a `Normal` hitbox of its own before the element's: it blocks nothing, and what hides the
+//! element hides it.)
 //!
 //! ## Testing
 //!
@@ -124,7 +128,10 @@
 //! * A pointer that moves onto another scroller in the middle of a gesture hands the gesture over to it.
 //! * A `gpui::list` (or a custom scroller without [`ScrollProbe::restoring`]) that slides under a parked pointer
 //!   cannot be put back: the page keeps the gesture, and that container scrolls along with it, as it would
-//!   without a guard.
+//!   without a guard. For the same reason a `gpui::list` moves by the vertical jitter (a pixel or two) of a sideways
+//!   swipe that pans what is behind it.
+//! * A custom element that occludes itself never owns a gesture, unless its prepaint state is an `Option<Hitbox>` like a
+//!   `div`'s. Put `.occlude()` on a wrapper around it.
 //! * A wheel that never pauses for [`LATCH_GAP`] stays with the container that owns it, like a browser's.
 //! * `on_scroll` handlers of containers further out do not hear an event an inner container consumed. To observe
 //!   scrolling in a subtree, use a capture-phase `window.on_mouse_event`, which runs before any consumption. (GPUI's

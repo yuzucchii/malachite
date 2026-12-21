@@ -66,8 +66,10 @@ dock behind it are arbitrated by the same latch.
 (`id`, `source_location`, the a11y methods, ...) exactly like GPUI's own `Stateful<E>`, so it adds **no layout node and
 no id**. Its only additions:
 
-* **prepaint:** one `HitboxBehavior::Normal` hitbox over the container's bounds, inserted *before* the container's own
-  (so it is hidden by exactly what hides the container). It blocks nothing; it answers "is the pointer over me" (§3.3).
+* **prepaint:** nothing that shows. "Is the pointer over the container" (§3.3) is asked of the container's own hitbox, the
+  one GPUI's scroll listener asks; a `div` and a `uniform_list` hand it over in their prepaint state. For an element that
+  does not (`gpui::list`, custom elements) the guard inserts one `HitboxBehavior::Normal` hitbox *before* the element's
+  own: it blocks nothing and is hidden by what hides the element.
 * **paint:** one `window.on_mouse_event::<ScrollEvent>` listener, registered *before* the container paints. By fact 3 it
   therefore runs *after* the container's own listener and after every descendant's, and before every container
   further out.
@@ -176,6 +178,11 @@ not the block). `scroll_xy` does not. `ScrollArea::wheel_pans()` lifts the restr
 should pan (tab strips, shelves, chip rows): arbitration is the same either way, when the strip cannot move the event
 passes on. `scroll_axes(id, x, y)` scrolls on the axes that are true; with both false it is the plain container and
 takes no part (the replacement for `.when(cond, |d| d.overflow_y_scroll())`: `scroll_axes(id, false, cond)`).
+
+The two lists are vertical containers and follow the same rule, or a sideways swipe over the chat or the sidebar would
+never pan the dock behind them (B2, "wrong axis"). `guard_scroll` sets `restrict_scroll_to_axis` on a `uniform_list`.
+`gpui::list` has no such switch and applies the vertical part of every event, the jitter of a hand included, so the
+guard of a list does not count a move for an event that is more horizontal than vertical: it is not the list's input.
 
 ### 3.6 Alternatives considered
 
@@ -387,8 +394,10 @@ Move a container by hand (`set_offset`) and redraw before the next event so the 
 4. **`Cancelled` releases the latch** like `Started`: no momentum follows a cancelled gesture.
 5. **A container only consumes when the pointer is over it** (`over`): a position that changed for another reason does
    not steal an event from a scroller the pointer is on.
-6. **The guard's hitbox sits behind the container's own** (inserted before it), so an `.occlude()`d container does not
-   look "hovered" to its guard; nothing can scroll behind such a container anyway.
+6. **"Over" is asked of the container's own hitbox** where the guard can get at it. It first had a hitbox of its own
+   behind the container's, which an `.occlude()`d container hides: such a panel never owned its gesture, and a box in it
+   that slid under a parked pointer took the rest of the flick (`an_occluding_scroller_keeps_its_gesture_...`, red
+   before the change).
 7. **`LATCH_GAP` is 180 ms** (§3.3) and `Duration`-typed so tests move it with the virtual clock.
 8. **The owner keeps the gesture against a parked pointer** (the `Refuse` verdict, §3.3). The brief's rule, "the
    innermost container that moves wins", lets a box that slides under the pointer during a flick steal the rest of
@@ -399,6 +408,9 @@ Move a container by hand (`set_offset`) and redraw before the next event so the 
 9. **A leaf crate of its own** (§3.0), moved out of the kit. The dock has the outermost scroller, so it needs the same
    guard and the same latch, and it may not depend on the kit. The alternatives were to put it into `mlc-ui-theme` (which
    is colors, fonts and icons) or to let the dock depend on the kit.
+10. **Lists take vertical input only** (§3.5). Plain GPUI scrolls a `uniform_list` down for a swipe to the side and moves a
+   `gpui::list` by the jitter of one. Unguarded that was a blemish: the container behind panned all the same. With a
+   guard the list consumed the swipe and kept it (`a_sideways_swipe_over_...`, red before the change).
 
 ## 11. Tests
 
@@ -409,20 +421,21 @@ and its slack boundary, and two property tests over random event streams
 against a naive history model, asserting every verdict and that no latch outlives `LATCH_GAP`;
 `a_latch_is_dead_after_the_gap_whatever_happened_before`).
 
-Through GPUI's input path (`tests/scroll.rs`, 55): nested vertical (inner moves, outer does not), the end of the inner
+Through GPUI's input path (`tests/scroll.rs`, 60): nested vertical (inner moves, outer does not), the end of the inner
 chains (down and up), content that fits, wheel notches, X-only with a vertical wheel and with horizontal input,
-diagonal events, `wheel_pans`, both axes, inert `scroll_axes`, three levels, siblings, the latch (swallow at the limit,
-renewal by a long tail, the gap boundary, `Started`, `Ended` plus momentum, `Cancelled`, pointer elsewhere, a whole
-trackpad flick across re-renders), the parked pointer (a box sliding under a flick does not steal it: `div`,
+diagonal events, `wheel_pans`, both axes, inert `scroll_axes`, three levels, siblings, the latch (swallow at the
+limit, renewal by a long tail, the gap boundary, `Started`, `Ended` plus momentum, `Cancelled`, pointer elsewhere, a
+whole trackpad flick across re-renders), the parked pointer (a box sliding under a flick does not steal it: `div`,
 `uniform_list`, custom probe with and without a restore, `ListState` as the documented limit; handover by a moved
 pointer, by a pause and by a new gesture; an owner that left the tree does not swallow the events of the container
-behind it), occlusion (popover over page, occluding panel at its end, occluding overlay
-without a scroller, `block_mouse_except_scroll`, a deferred popover), handle persistence and the per-frame-handle
-control, `scroll_to_item`, `on_scroll` handlers, the builder chain, ids per call site, `uniform_list` and
-`gpui::list` as outer and inner (including a bottom-aligned, follow-tail transcript with its scroll handler), a custom
-probe, layout neutrality (bounds, children, a11y tree, focus and tab order, `scroll_to_item`), per-window latches, and
-a randomized run that asserts after any sequence plus one gap of silence the outer container scrolls. The guard with the
-kit's `ListScrollbar` is tested in the kit (`src/scrollbar.rs`).
+behind it), occlusion (popover over page, occluding panel at its end, a panel and a list that occlude and keep their
+own flick, occluding overlay without a scroller, `block_mouse_except_scroll`, a deferred popover), handle persistence
+and the per-frame-handle control, `scroll_to_item`, `on_scroll` handlers, the builder chain, ids per call site,
+`uniform_list` and `gpui::list` as outer and inner (including a bottom-aligned, follow-tail transcript with its scroll
+handler), sideways swipes over both (they pan what is behind, and a vertical flick with jitter stays with the list), a
+custom probe, layout neutrality (bounds, children, a11y tree, focus and tab order, `scroll_to_item`), per-window
+latches, and a randomized run that asserts after any sequence plus one gap of silence the outer container scrolls. The
+guard with the kit's `ListScrollbar` is tested in the kit (`src/scrollbar.rs`).
 
 Mutation check (each edit applied alone, the file restored byte for byte afterwards; failing tests, unit plus
 integration). It was run while the module was still part of the kit; the move into this crate changed doc comments only.
@@ -448,3 +461,12 @@ To repeat it: `cargo test -p mlc-ui-scroll --no-fail-fast --lib --test scroll`.
 | one-axis restriction removed | 2 |
 | a constant list probe | 2 |
 | a refusal undone at once instead of when the owner takes the event | 1 (`an_owner_that_left_the_tree...`) |
+
+Added with decisions 6 and 10, after the move:
+
+| edit | failing tests |
+|---|---|
+| a list's guard asks its own hitbox instead of the list's | 1 (`an_occluding_uniform_list...`) |
+| no axis restriction on a `uniform_list` | 1 (`a_sideways_swipe_over_a_uniform_list...`) |
+| a `gpui::list` takes sideways input | 1 (`a_sideways_swipe_over_a_list_state...`) |
+| a `gpui::list` takes only sideways input | 4 |

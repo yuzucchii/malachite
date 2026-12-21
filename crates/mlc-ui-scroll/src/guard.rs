@@ -3,6 +3,7 @@
 //!
 //! See the [crate] docs for the model and for why it is built this way.
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::panic::Location;
 use std::rc::Rc;
@@ -12,7 +13,7 @@ use gpui::{
     A11ySubtreeBuilder, App, Bounds, DispatchPhase, Element, ElementId, Global, GlobalElementId, Hitbox, HitboxBehavior,
     InspectorElementId, InteractiveElement, Instant, Interactivity, LayoutId, ListState, ParentElement, Pixels, Point,
     ScrollEvent, ScrollHandle, StatefulInteractiveElement, StyleRefinement, Styled, TouchPhase, UniformListScrollHandle, Window,
-    WindowId,
+    WindowId, px,
 };
 
 use super::latch::{GesturePhase, Pointer, ScrollLatch, Verdict};
@@ -77,6 +78,22 @@ impl ScrollProbe {
             Kind::Handle(handle) => handle.offset(),
             Kind::List(state) => state.scroll_px_offset_for_scrollbar(),
             Kind::Custom(read) => read(cx),
+        }
+    }
+
+    /// Whether `event` is input for this container at all, so that a move of it means "this is mine".
+    ///
+    /// A `div` and a `uniform_list` filter the axis themselves (`restrict_scroll_to_axis`), and so does anything that
+    /// scrolls itself: what moved them was theirs. `gpui::list` has no such filter. It applies the vertical part of
+    /// every event, and the jitter of a hand gives a sideways swipe one: the list moves by a pixel or two. That must
+    /// not make it the owner of a swipe that belongs to whatever pans sideways behind it.
+    fn takes(&self, event: &ScrollEvent) -> bool {
+        match self.kind {
+            Kind::List(_) => {
+                let delta = event.delta.pixel_delta(px(1.));
+                delta.y.abs() >= delta.x.abs()
+            }
+            Kind::Handle(_) | Kind::Custom(_) => true,
         }
     }
 
@@ -237,17 +254,13 @@ impl GuardCore {
         }
     }
 
-    /// Prepaint: a hitbox over the container's bounds, inserted before the container's own hitboxes (so it
-    /// sits behind them in hit-test order and is occluded by exactly what occludes the container's content).
-    /// It never blocks anything (`HitboxBehavior::Normal`); it only answers "is the pointer over me".
-    pub(super) fn prepaint(&self, bounds: Bounds<Pixels>, window: &mut Window) -> Hitbox {
-        window.insert_hitbox(bounds, HitboxBehavior::Normal)
-    }
-
     /// Paint: registers the one window listener of this guard. Must run **before** the guarded element paints, so
     /// the guard's listener is registered before the container's own scroll listener and before all of its
     /// descendants' listeners. Bubble-phase dispatch runs the listeners in reverse registration order, so the guard
     /// is the last to hear an event that every container inside it has already seen.
+    ///
+    /// `hitbox` answers "is the pointer over the container": the container's own hitbox where the guard can get at it,
+    /// which is what GPUI's scroll listener asks too (see [`own_hitbox`]).
     pub(super) fn paint(&self, identity: Option<GlobalElementId>, hitbox: &Hitbox, window: &mut Window) {
         let probe = self.probe.clone();
         let hitbox = hitbox.clone();
@@ -262,7 +275,7 @@ impl GuardCore {
             }
             DispatchPhase::Bubble => {
                 let Some(before) = before.take() else { return };
-                let moved = probe.position(cx) != before;
+                let moved = probe.position(cx) != before && probe.takes(event);
                 let over = hitbox.should_handle_scroll(window);
                 let now = clock(cx);
                 let pointer: Pointer = (f32::from(event.position.x), f32::from(event.position.y));
@@ -288,6 +301,16 @@ impl GuardCore {
     }
 }
 
+/// The hitbox an element scrolls with, if it keeps one in its prepaint state: a `div` and a `uniform_list` do. It is the
+/// one GPUI's scroll listener asks whether the pointer is over the container, so the guard gets the same answer.
+///
+/// A hitbox of the guard's own, inserted before the element's, is the fallback for everything else (`gpui::list` keeps
+/// its hitbox to itself). It is hidden by whatever hides the element, and by the element itself if that one occludes:
+/// such a container would never own its gestures. `gpui::list` cannot occlude, so for it the fallback is exact.
+fn own_hitbox<S: 'static>(prepaint: &S) -> Option<Hitbox> {
+    (prepaint as &dyn Any).downcast_ref::<Option<Hitbox>>().cloned().flatten()
+}
+
 // ── ScrollGuard ─────────────────────────────────────────────────────────────────────────────────────────
 
 /// A transparent wrapper that makes one scroll container arbitrate scroll events: the event that moves it does
@@ -297,8 +320,8 @@ impl GuardCore {
 /// its move is undone when the probe can undo it; see the [crate] docs.)
 ///
 /// It adds no layout node and no id: the wrapped element lays out, hit-tests, focuses, announces itself to
-/// assistive technology and paints exactly as it does alone. The only additions are one hitbox that blocks
-/// nothing and one window listener (see [`ScrollProbe`] and the [crate] docs).
+/// assistive technology and paints exactly as it does alone. The only additions are one window listener and one
+/// hitbox that blocks nothing (see [`ScrollProbe`] and the [crate] docs).
 ///
 /// You rarely build one by hand: `Div::scroll_y(id)` and friends ([`super::ScrollExt`]) and
 /// `.guard_scroll(..)` on lists ([`super::UniformListScrollExt`], [`super::ListScrollExt`]) do it. Use it
@@ -372,8 +395,10 @@ impl<E: Element> Element for ScrollGuard<E> {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let hitbox = self.core.prepaint(bounds, window);
+        // Inserted before the element's own hitboxes: behind them in the hit test, and hidden by what hides them.
+        let behind = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let prepaint = self.inner.prepaint(id, inspector_id, bounds, &mut state.0, window, cx);
+        let hitbox = own_hitbox(&prepaint).unwrap_or(behind);
         (prepaint, hitbox)
     }
 

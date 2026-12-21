@@ -5,7 +5,7 @@
 //! so `.guard_scroll(..)` takes the place of `.track_scroll(..)` in the chain and nothing after it changes.
 
 use gpui::{
-    ElementId, List, ListHorizontalSizingBehavior, ListSizingBehavior, ListState, UniformList, UniformListDecoration,
+    ElementId, List, ListHorizontalSizingBehavior, ListSizingBehavior, ListState, Styled, UniformList, UniformListDecoration,
     UniformListScrollHandle,
 };
 
@@ -16,6 +16,9 @@ pub trait UniformListScrollExt: Sized {
     /// Tracks the list with `handle` (what `.track_scroll(&handle)` does) and guards it. It replaces
     /// `.track_scroll(..)` in the chain: the list's own builder methods (`with_decoration`, `with_sizing_behavior`,
     /// `with_horizontal_sizing_behavior`, `with_width_from_item`, `y_flipped`) and styling keep working after it.
+    ///
+    /// The list takes input along its own axis only, like [`scroll_y`](crate::ScrollExt::scroll_y): GPUI would scroll it
+    /// up or down for a sideways swipe, which belongs to whatever pans sideways behind it.
     ///
     /// ```text
     /// before: uniform_list("rows", n, render).track_scroll(&self.scroll).with_decoration(scrollbar)
@@ -36,7 +39,9 @@ pub trait UniformListScrollExt: Sized {
 
 impl UniformListScrollExt for UniformList {
     fn guard_scroll(self, handle: &UniformListScrollHandle) -> ScrollGuard<UniformList> {
-        ScrollGuard::new(self.track_scroll(handle), handle)
+        let mut list = self.track_scroll(handle);
+        list.style().restrict_scroll_to_axis = Some(true);
+        ScrollGuard::new(list, handle)
     }
 }
 

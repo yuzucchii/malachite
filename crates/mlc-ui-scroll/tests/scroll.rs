@@ -768,6 +768,66 @@ fn an_occluding_scroller_in_front_blocks_the_page_even_at_its_own_end(cx: &mut T
     assert_eq!((y(&panel), y(&page)), (-40., 0.), "the panel hides the page from the wheel, at its end as well");
 }
 
+/// The panel that occludes is the scroller itself (a popover, a menu): it owns its gestures like any other container,
+/// so a box in it that slides under a parked pointer does not take the rest of the flick.
+#[gpui::test]
+fn an_occluding_scroller_keeps_its_gesture_when_a_box_in_it_slides_under_the_pointer(cx: &mut TestAppContext) {
+    let (panel, inner) = (ScrollHandle::new(), ScrollHandle::new());
+    let (pa, i) = (panel.clone(), inner.clone());
+    let (_, cx) = open(cx, move |_, _| {
+        div()
+            .size(px(300.))
+            .child(
+                div()
+                    .size(px(300.))
+                    .occlude()
+                    .scroll_y("panel")
+                    .track_scroll(&pa)
+                    .child(div().h(px(50.)))
+                    .child(div().w_full().h(px(100.)).scroll_y("inner").track_scroll(&i).child(div().h(px(500.))))
+                    .child(div().h(px(800.))),
+            )
+            .into_any_element()
+    });
+    for step in 1..=5 {
+        flick(cx, 1);
+        assert_eq!((y(&panel), y(&inner)), (-30. * step as f32, 0.), "step {step}: the panel keeps the gesture it started");
+    }
+}
+
+/// The same for a list that occludes: the guard asks the list's own hitbox, not one that the list hides.
+#[gpui::test]
+fn an_occluding_uniform_list_keeps_its_gesture_too(cx: &mut TestAppContext) {
+    let (ul, inner) = (UniformListScrollHandle::new(), ScrollHandle::new());
+    let (u, i) = (ul.clone(), inner.clone());
+    let (_, cx) = open(cx, move |_, _| {
+        let i = i.clone();
+        div()
+            .size(px(300.))
+            .child(
+                // Row 0 is empty; row 1 is a box that scrolls. Every row is 60 px tall.
+                uniform_list("rows", 30, move |range, _, _| {
+                    range
+                        .map(|ix| match ix {
+                            1 => div().h(px(60.)).child(div().w_full().h(px(60.)).scroll_y("inner").track_scroll(&i).child(div().h(px(500.)))),
+                            _ => div().h(px(60.)),
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .guard_scroll(&u)
+                .occlude()
+                .size_full(),
+            )
+            .into_any_element()
+    });
+    // The pointer rests at y 40: row 1 is under it from the second event to the third.
+    for step in 1..=3 {
+        cx.simulate_event(wheel(10., 40., -30.));
+        sleep(cx, ms(16));
+        assert_eq!((list_y(&ul), y(&inner)), (-30. * step as f32, 0.), "step {step}: the list keeps the gesture it started");
+    }
+}
+
 #[gpui::test]
 fn an_occluding_overlay_without_a_scroller_still_blocks_the_page_behind_it(cx: &mut TestAppContext) {
     let page = ScrollHandle::new();
@@ -1159,6 +1219,82 @@ fn a_list_state_outside_with_scrollers_in_its_rows(cx: &mut TestAppContext) {
     cx.simulate_event(wheel(10., 250., -30.));
     assert_eq!(y(&handles[2]), -300.);
     assert_eq!(list_top(&state), -30.);
+}
+
+/// A canvas that scrolls both ways (the dock's viewport in a window that is too small for it), 300x300 with 600x900 of
+/// content, and in it one vertical container (`inner`), 300 wide and 200 tall, at y 50..250.
+fn canvas_with<F: Fn() -> AnyElement + 'static>(canvas: &ScrollHandle, inner: F) -> impl Fn(&mut Window, &mut App) -> AnyElement + use<F> {
+    let canvas = canvas.clone();
+    move |_, _| {
+        div()
+            .size(px(300.))
+            .child(
+                div().size(px(300.)).scroll_xy("canvas").track_scroll(&canvas).child(
+                    div().w(px(600.)).h(px(900.)).child(div().h(px(50.))).child(div().w(px(300.)).h(px(200.)).child(inner())),
+                ),
+            )
+            .into_any_element()
+    }
+}
+
+/// Swipes sideways over a vertical container in `canvas_with`: the jitter of a hand gives most events a small vertical
+/// part, the first one included. Everything belongs to the canvas, which can pan; the container keeps its place.
+fn swipe_sideways(cx: &mut VisualTestContext) {
+    for (dx, dy) in [(-20., -3.), (-30., 0.), (-25., -2.), (-25., 1.)] {
+        cx.simulate_event(event(10., 100., dx, dy, TouchPhase::Moved));
+        sleep(cx, ms(16));
+    }
+}
+
+#[gpui::test]
+fn a_sideways_swipe_over_a_uniform_list_pans_what_is_behind_it(cx: &mut TestAppContext) {
+    let (canvas, ul) = (ScrollHandle::new(), UniformListScrollHandle::new());
+    let u = ul.clone();
+    let (_, cx) = open(cx, canvas_with(&canvas, move || uniform_rows(30, 40., &u).into_any_element()));
+    swipe_sideways(cx);
+    assert_eq!((x(&canvas), y(&canvas)), (-100., 0.), "the swipe pans the canvas");
+    assert_eq!(list_y(&ul), 0., "a sideways swipe does not scroll the list up or down");
+    // A vertical gesture is still the list's.
+    sleep(cx, LATCH_GAP);
+    cx.simulate_event(wheel(10., 100., -30.));
+    assert_eq!((list_y(&ul), y(&canvas)), (-30., 0.));
+}
+
+#[gpui::test]
+fn a_sideways_swipe_over_a_list_state_pans_what_is_behind_it(cx: &mut TestAppContext) {
+    let (canvas, state) = (ScrollHandle::new(), list_state(30, ListAlignment::Top));
+    let st = state.clone();
+    let (_, cx) = open(cx, canvas_with(&canvas, move || rows_list(&st, "transcript").into_any_element()));
+    swipe_sideways(cx);
+    assert_eq!((x(&canvas), y(&canvas)), (-100., 0.), "the swipe pans the canvas");
+    assert!(list_top(&state) > -10., "the list moves by no more than the jitter ({})", list_top(&state));
+    sleep(cx, LATCH_GAP);
+    let before = list_top(&state);
+    cx.simulate_event(wheel(10., 100., -30.));
+    assert_eq!((list_top(&state), y(&canvas)), (before - 30., 0.), "a vertical gesture is still the list's");
+}
+
+/// The other way round: a vertical flick over a list has sideways jitter, and it stays the list's.
+#[gpui::test]
+fn a_vertical_flick_with_sideways_jitter_stays_with_the_list(cx: &mut TestAppContext) {
+    let flick = [(-1., -20.), (-2., -30.), (-4., -3.), (0., -25.)];
+    let (canvas, ul) = (ScrollHandle::new(), UniformListScrollHandle::new());
+    let u = ul.clone();
+    let (_, vcx) = open(cx, canvas_with(&canvas, move || uniform_rows(30, 40., &u).into_any_element()));
+    for (dx, dy) in flick {
+        vcx.simulate_event(event(10., 100., dx, dy, TouchPhase::Moved));
+    }
+    assert!(list_y(&ul) <= -75., "the uniform list scrolled: {}", list_y(&ul));
+    assert_eq!((x(&canvas), y(&canvas)), (0., 0.));
+
+    let (canvas, state) = (ScrollHandle::new(), list_state(30, ListAlignment::Top));
+    let st = state.clone();
+    let (_, vcx) = open(cx, canvas_with(&canvas, move || rows_list(&st, "transcript").into_any_element()));
+    for (dx, dy) in flick {
+        vcx.simulate_event(event(10., 100., dx, dy, TouchPhase::Moved));
+    }
+    assert!(list_top(&state) <= -75., "the list scrolled: {}", list_top(&state));
+    assert_eq!((x(&canvas), y(&canvas)), (0., 0.));
 }
 
 // ── Anything else that scrolls itself ────────────────────────────────────────────────────────────────────
