@@ -392,13 +392,14 @@ and its slack boundary, and two property tests over random event streams
 against a naive history model, asserting every verdict and that no latch outlives `LATCH_GAP`;
 `a_latch_is_dead_after_the_gap_whatever_happened_before`).
 
-Through GPUI's input path (`tests/scroll.rs`, 55): nested vertical (inner moves, outer does not), the end of the inner
+Through GPUI's input path (`tests/scroll.rs`, 56): nested vertical (inner moves, outer does not), the end of the inner
 chains (down and up), content that fits, wheel notches, X-only with a vertical wheel and with horizontal input,
 diagonal events, `wheel_pans`, both axes, inert `scroll_axes`, three levels, siblings, the latch (swallow at the limit,
 renewal by a long tail, the gap boundary, `Started`, `Ended` plus momentum, `Cancelled`, pointer elsewhere, a whole
 trackpad flick across re-renders), the parked pointer (a box sliding under a flick does not steal it: `div`,
 `uniform_list`, custom probe with and without a restore, `ListState` as the documented limit; handover by a moved
-pointer, by a pause and by a new gesture), occlusion (popover over page, occluding panel at its end, occluding overlay
+pointer, by a pause and by a new gesture; an owner that left the tree does not swallow the events of the container
+behind it), occlusion (popover over page, occluding panel at its end, occluding overlay
 without a scroller, `block_mouse_except_scroll`, a deferred popover), handle persistence and the per-frame-handle
 control, `scroll_to_item`, `on_scroll` handlers, the builder chain, ids per call site, `uniform_list` and
 `gpui::list` as outer and inner (including a bottom-aligned, follow-tail transcript with its scroll handler), the
@@ -411,20 +412,21 @@ applied alone, the file restored byte for byte afterwards; failing tests, unit p
 
 | edit | failing tests |
 |---|---|
-| the guard neither consumes nor restores (no arbitration at all) | 31 |
-| a probe that never sees a move | 31 |
+| the guard neither consumes nor restores (no arbitration at all) | 32 |
+| a probe that never sees a move | 32 |
+| only `stop_propagation` removed | 28 |
 | no capture-phase snapshot | 18 |
 | the gap never expiring | 16 |
+| no latch swallow | 12 |
+| pointer never parked / always parked | 9 / 7 |
 | refusal turned into a plain pass | 8 |
-| no latch swallow | 8 |
 | `Started` not releasing | 6 |
 | `Ended` releasing | 5 |
-| a refusal that does not undo the move | 5 |
-| pointer never parked / always parked | 9 / 7 |
+| a refusal that never puts the container back | 5 |
 | pointer-left release removed | 3 |
 | the guard hitbox ignored | 3 |
-| only `stop_propagation` removed | 3 (the rest still pass because a refused container's move is undone: only containers that cannot be restored, lists and custom, need the consume) |
 | a container that moved without the pointer over it consuming | 2 |
 | the area's handle not persisted | 2 |
 | one-axis restriction removed | 2 |
 | a constant list probe | 2 |
+| a refusal undone at once instead of when the owner takes the event | 1 (`an_owner_that_left_the_tree...`) |
