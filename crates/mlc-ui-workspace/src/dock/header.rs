@@ -512,7 +512,7 @@ impl Dock {
                 .debug_selector(move || format!("dock-fullscreen:{}", pane.0))
                 .track_focus(focus)
                 .role(gpui::Role::Button)
-                .aria_label(format!("Fullscreen {title}"))
+                .aria_label(if title.is_empty() { "Fullscreen".to_string() } else { format!("Fullscreen {title}") })
                 .aria_toggled(maximized.into())
                 .aria_keyshortcuts(aria_shortcut("Alt+m"))
                 .flex_none()

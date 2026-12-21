@@ -1568,5 +1568,17 @@ mod tests {
         let labels = ShortcutLabels::default();
         assert_eq!(labels.open.as_ref(), mlc_ui_theme::keys::label("secondary-t"));
         assert!(!labels.close.is_empty());
+        // The fullscreen tooltip names the binding `init` installs (`cmd-alt-m`).
+        assert_eq!(labels.fullscreen.as_ref(), mlc_ui_theme::keys::label("cmd-alt-m"));
+    }
+
+    #[test]
+    fn a_chip_carries_its_own_close_only_in_a_strip_when_the_header_shows_close() {
+        // active, closable, heading, close shown
+        assert!(active_close(true, true, false, true));
+        assert!(!active_close(false, true, false, true), "only the active chip");
+        assert!(!active_close(true, false, false, true), "a widget that cannot be closed");
+        assert!(!active_close(true, true, true, true), "a single view or a collapsed group closes from the header");
+        assert!(!active_close(true, true, false, false), "the person hid the close buttons");
     }
 }

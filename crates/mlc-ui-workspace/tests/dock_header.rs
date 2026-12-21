@@ -673,3 +673,22 @@ fn the_editor_is_operable_from_the_keyboard(cx: &mut gpui::TestAppContext) {
     f.keys("escape");
     assert_eq!(f.read(|d, _| d.header_editor_pane()), None);
 }
+
+#[gpui::test]
+fn the_active_tab_of_a_long_strip_is_scrolled_into_view(cx: &mut gpui::TestAppContext) {
+    let mut f = setup(cx, &kinds(), one_pane(&["a", "b", "c", "d", "e"]), 320., 500.);
+    f.update(|d, _, cx| d.set_placement(PlacementStyle::Tabbed, cx));
+    let p = pane(&mut f, 0);
+    let region = bounds(&mut f, format!("dock-tabs:{p}")).expect("the strip");
+    for ix in 0..5 {
+        let tab = f.tab_ids()[ix];
+        f.update(|d, w, cx| d.activate_tab(tab, w, cx));
+        f.vcx.run_until_parked();
+        let title = f.read(|d, cx| d.tab(tab).unwrap().title(cx).to_string());
+        let chip = bounds(&mut f, format!("dock-tab:{title}")).unwrap_or_else(|| panic!("{title} is not drawn"));
+        assert!(
+            chip.left() >= region.left() - px(1.) && chip.right() <= region.right() + px(1.),
+            "tab {ix} ({title}) {chip:?} is outside the strip {region:?}"
+        );
+    }
+}
