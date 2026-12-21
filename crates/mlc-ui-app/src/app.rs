@@ -33,6 +33,7 @@ mod clone;
 mod compat_banner;
 mod corner_settings;
 mod explorer;
+mod header_settings;
 mod history;
 pub(crate) mod media_backend;
 mod orchestration;
@@ -200,6 +201,8 @@ pub struct MalachiteRoot {
     layout_loaded: bool,
     /// The user changed the layout before the persisted one arrived.
     user_changed_layout: bool,
+    /// The user changed the header buttons in this run (`ui.pane_header`): a connection must not undo it.
+    header_chosen: bool,
     save_task: Option<Task<()>>,
     /// Last layout written to (or read from) `ui.layout`.
     saved_layout: Option<Value>,
@@ -226,7 +229,8 @@ impl MalachiteRoot {
                 this.sync_forum_selection(cx);
             }
             DockEvent::TabMenu { tab, position } => this.open_tab_menu(*tab, *position, window, cx),
-            DockEvent::WidgetClosed(_) | DockEvent::TabClosed(_) | DockEvent::HeaderPrefsChanged(_) => {}
+            DockEvent::HeaderPrefsChanged(prefs) => this.header_prefs_changed(prefs, cx),
+            DockEvent::WidgetClosed(_) | DockEvent::TabClosed(_) => {}
         }));
         // Persist pending changes before the window goes away (closing the
         // last window quits the app, and by then this view is gone).
@@ -244,7 +248,15 @@ impl MalachiteRoot {
                 }
                 // A new connection is a new daemon: its compatibility banner is judged anew, even one that
                 // was dismissed.
-                StoreEvent::Connection(state) if this.banner.connection(state) => cx.notify(),
+                StoreEvent::Connection(state) => {
+                    // A (re)connection: the saved header buttons may have changed meanwhile (or never been saved).
+                    if state.is_connected() {
+                        this.load_header_prefs(window, cx);
+                    }
+                    if this.banner.connection(state) {
+                        cx.notify();
+                    }
+                }
                 StoreEvent::ShowSkills(agent) => this.open_skills(*agent, window, cx),
                 _ => {}
             }
@@ -307,6 +319,7 @@ impl MalachiteRoot {
             last_layout,
             layout_loaded: false,
             user_changed_layout: false,
+            header_chosen: false,
             save_task: None,
             saved_layout: None,
             _poll: poll,
@@ -316,6 +329,7 @@ impl MalachiteRoot {
         this.load_appearance(window, cx);
         this.load_corners(window, cx);
         this.load_placement(window, cx);
+        this.load_header_prefs(window, cx);
         chrome::blur_settings::load(cx);
         this
     }

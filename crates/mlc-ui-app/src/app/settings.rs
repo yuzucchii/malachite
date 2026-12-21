@@ -1243,6 +1243,7 @@ impl MalachiteRoot {
                 .child(line().h(px(32.)).font_weight(FontWeight::SEMIBOLD).text_size(t.metrics.text_lg).child(title))
                 .child(content)
         };
+        let header = self.dock.read(cx).header_prefs().clone();
         stack()
             .id("layout-options")
             .debug_selector(|| "settings-page:layout".into())
@@ -1257,6 +1258,7 @@ impl MalachiteRoot {
             .child(section("Appearance", appearance))
             .child(super::chrome::blur_settings::section(cx))
             .child(super::placement_settings::section(self.dock.read(cx).placement(), cx))
+            .child(super::header_settings::section(&header, cx))
             .child(section("About", about))
             .into_any_element()
     }

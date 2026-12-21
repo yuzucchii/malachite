@@ -114,6 +114,8 @@ pub(super) enum Command {
     /// Open a chat pinned to a room, split to the right.
     Pinned(Room),
     Reset,
+    /// Open the dock's header editor under the header of the tab's pane.
+    CustomizeHeader(TabId),
     CloseTab(TabId),
     CloseGroup(PaneId),
     Parallel,
@@ -442,6 +444,7 @@ impl MalachiteRoot {
             rows.push(Entry::new(ic::SPLIT_H, "Open beside", OpenBeside(tab)));
             rows.push(Entry::new(ic::LAYOUT, "Parallel chats", Parallel));
             rows.push(Entry::new(ic::REFRESH, "Reset layout", Reset));
+            rows.push(Entry::new(ic::SLIDERS, "Customize header…", CustomizeHeader(tab)));
             if dock.tab(tab).is_some_and(|t| t.closable(cx)) {
                 rows.push(Entry::new(ic::CLOSE, "Close view", CloseTab(tab)).key("secondary-w"));
             }
@@ -540,6 +543,7 @@ impl MalachiteRoot {
                 self.dock.update(cx, |d, cx| d.open_snapshot_placed(snapshot, None, Some(Direction::Right), window, cx));
             }
             Reset => self.reset_layout(window, cx),
+            CustomizeHeader(tab) => self.customize_header(tab, window, cx),
             CloseTab(tab) => {
                 self.dock.update(cx, |d, cx| d.close_tab(tab, window, cx));
             }

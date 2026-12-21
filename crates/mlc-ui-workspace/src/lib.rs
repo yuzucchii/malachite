@@ -29,9 +29,14 @@
 //!   the field is ignored.) The whole pane header (grip, title, empty part) is a drag handle for the
 //!   widget (`WidgetDrag::Pane`; a ghost of its real size follows the cursor, the original stays
 //!   dimmed). A drag over a pane has exactly four targets, its left, right, upper and lower half;
-//!   strips along the dock's edge dock it as a full-length strip. A double click on the empty
-//!   header maximizes, four always-visible arrows pull the widget one step (`Layout::pull`), and
-//!   every divider has a 12 px grab area, keyboard resizing and double-click equalize.
+//!   strips along the dock's edge dock it as a full-length strip. A fullscreen button in the header
+//!   fills the dock with a pane (a double click on the empty header does too, when the person asks
+//!   for it), four arrows pull the widget one step (`Layout::pull`), and every divider has a 12 px
+//!   grab area, keyboard resizing and double-click equalize.
+//! * The pane header is customizable ([`PaneHeaderPrefs`]: which buttons, in which order, what a
+//!   double click does; `Dock::set_header_prefs`, the "Customize header" editor and
+//!   [`DockEvent::HeaderPrefsChanged`]) and collapses by priority (arrows, widget tools, grip, open
+//!   view, fullscreen) so no control ever overlaps another or leaves the header at any width.
 //! * [`layout`]: the pure tree logic (no GPUI), unit-tested.
 //!
 //! ```ignore
