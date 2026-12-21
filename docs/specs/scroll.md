@@ -370,25 +370,46 @@ the handles of both containers.
 
 ## 11. Tests
 
-Pure (`src/scroll/latch.rs`, 11): every row of the §3.3 table, the gap boundary (`GAP - 1 ms` alive, `GAP` dead), the
-phases (`Started`/`Cancelled` release, `Ended`/`Moved` do not), a clock that steps back, and two property tests over
-random event streams (`no_latch_survives_a_silence_of_latch_gap`: ~240 000 steps against a naive history model;
+Pure (`src/scroll/latch.rs`, 15): every row of the §3.3 table, the gap boundary (`GAP - 1 ms` alive, `GAP` dead), the
+phases (`Started`/`Cancelled` release, `Ended`/`Moved` do not), a clock that steps back, refusal with a parked pointer
+and its slack boundary, and two property tests over random event streams
+(`no_latch_survives_a_silence_of_latch_gap`: 400 runs of 600 events with random pauses, jitter and jumps of the pointer
+against a naive history model, asserting every verdict and that no latch outlives `LATCH_GAP`;
 `a_latch_is_dead_after_the_gap_whatever_happened_before`).
 
-Through GPUI's input path (`tests/scroll.rs`, 48): nested vertical (inner moves, outer does not), the end of the inner
+Through GPUI's input path (`tests/scroll.rs`, 55): nested vertical (inner moves, outer does not), the end of the inner
 chains (down and up), content that fits, wheel notches, X-only with a vertical wheel and with horizontal input,
 diagonal events, `wheel_pans`, both axes, inert `scroll_axes`, three levels, siblings, the latch (swallow at the limit,
 renewal by a long tail, the gap boundary, `Started`, `Ended` plus momentum, `Cancelled`, pointer elsewhere, a whole
-trackpad flick across re-renders), occlusion (popover over page, occluding panel at its end, occluding overlay without
-a scroller, `block_mouse_except_scroll`, a deferred popover), handle persistence and the per-frame-handle control,
-`scroll_to_item`, `on_scroll` handlers, the builder chain, ids per call site, `uniform_list` and `gpui::list` as outer
-and inner (including a bottom-aligned, follow-tail transcript with its scroll handler), the `ListScrollbar`, a custom
-probe, layout neutrality (bounds, children, a11y tree, focus and tab order, `scroll_to_item`), per-window latches, and
-a randomized run that asserts after any sequence plus one gap of silence the outer container scrolls.
+trackpad flick across re-renders), the parked pointer (a box sliding under a flick does not steal it: `div`,
+`uniform_list`, custom probe with and without a restore, `ListState` as the documented limit; handover by a moved
+pointer, by a pause and by a new gesture), occlusion (popover over page, occluding panel at its end, occluding overlay
+without a scroller, `block_mouse_except_scroll`, a deferred popover), handle persistence and the per-frame-handle
+control, `scroll_to_item`, `on_scroll` handlers, the builder chain, ids per call site, `uniform_list` and
+`gpui::list` as outer and inner (including a bottom-aligned, follow-tail transcript with its scroll handler), the
+`ListScrollbar`, a custom probe, layout neutrality (bounds, children, a11y tree, focus and tab order,
+`scroll_to_item`), per-window latches, and a randomized run that asserts after any sequence plus one gap of silence
+the outer container scrolls.
 
 Mutation check, run on the final code with `cargo test -p mlc-ui-kit --no-fail-fast --lib --test scroll` (each edit
-applied alone, the file restored byte for byte afterwards; failing tests, unit plus integration): no `stop_propagation`
-(25), no latch swallow (12), `Started` not releasing (4), `Ended` releasing (5), the gap never expiring (12), the
-pointer-left release removed (3), a container that moved without the pointer over it consuming (2), the area's handle
-not persisted (2), one-axis restriction removed (2), a probe that never sees a move (25), a constant list probe (2),
-the guard hitbox ignored (3), no capture-phase snapshot (18).
+applied alone, the file restored byte for byte afterwards; failing tests, unit plus integration):
+
+| edit | failing tests |
+|---|---|
+| the guard neither consumes nor restores (no arbitration at all) | 31 |
+| a probe that never sees a move | 31 |
+| no capture-phase snapshot | 18 |
+| the gap never expiring | 16 |
+| refusal turned into a plain pass | 8 |
+| no latch swallow | 8 |
+| `Started` not releasing | 6 |
+| `Ended` releasing | 5 |
+| a refusal that does not undo the move | 5 |
+| pointer never parked / always parked | 9 / 7 |
+| pointer-left release removed | 3 |
+| the guard hitbox ignored | 3 |
+| only `stop_propagation` removed | 3 (the rest still pass because a refused container's move is undone: only containers that cannot be restored, lists and custom, need the consume) |
+| a container that moved without the pointer over it consuming | 2 |
+| the area's handle not persisted | 2 |
+| one-axis restriction removed | 2 |
+| a constant list probe | 2 |
