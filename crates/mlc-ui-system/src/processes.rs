@@ -1215,6 +1215,20 @@ mod tests {
     }
 
     #[test]
+    fn the_time_stays_at_the_docks_minimum_width_at_every_text_size() {
+        // The dock never makes this pane narrower than `processes_traits().min_size`, 6 px wider per
+        // px of text above 15 (`Minimum::of`); the time column must fit there at every zoom step
+        // (text_xs = 12 + zoom, text_base = 14 + zoom).
+        let base = crate::processes_traits().min_size.unwrap().0;
+        for zoom in 0..=4 {
+            let (text_xs, text_base) = (12. + zoom as f32, 14. + zoom as f32);
+            let dock_min = base + 6. * (text_base - 15.).max(0.);
+            let c = Columns::fit(dock_min, text_xs);
+            assert!(c.time, "zoom {zoom}: the time column is gone at the dock's minimum width {dock_min}: {c:?}");
+        }
+    }
+
+    #[test]
     fn columns_follow_the_width_monotonically() {
         // Growing the pane only ever adds columns, shrinking it only ever removes them: no
         // width flips a column back and forth, at any text size.
