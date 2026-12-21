@@ -3,58 +3,13 @@
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, FocusHandle, FollowMode, IntoElement, ListAlignment, ListOffset, ListState, Modifiers,
-    Pixels, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle, TestAppContext, TouchPhase, UniformListScrollHandle,
-    VisualTestContext, Window, div, list, point, prelude::*, px, uniform_list,
+    AnyElement, App, Bounds, Entity, FocusHandle, FollowMode, IntoElement, ListAlignment, ListOffset, ListState, Pixels, Point, ScrollHandle,
+    TestAppContext, TouchPhase, UniformListScrollHandle, VisualTestContext, Window, div, list, point, prelude::*, px, uniform_list,
 };
+use mlc_ui_scroll::scene::{Scene, event, notch, open, redraw, wheel};
 use mlc_ui_scroll::{LATCH_GAP, ListScrollExt, ScrollExt, ScrollGuard, ScrollProbe, UniformListScrollExt};
 
 // ── Harness ──────────────────────────────────────────────────────────────────────────────────────────────
-
-type Build = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
-
-/// A window whose content is whatever the closure builds each frame.
-struct Scene {
-    build: Build,
-}
-
-impl Render for Scene {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        (self.build)(window, cx)
-    }
-}
-
-fn open(cx: &mut TestAppContext, build: impl Fn(&mut Window, &mut App) -> AnyElement + 'static) -> (Entity<Scene>, &mut VisualTestContext) {
-    let (scene, cx) = cx.add_window_view(|_, _| Scene { build: Rc::new(build) });
-    cx.run_until_parked();
-    (scene, cx)
-}
-
-/// Draws the scene again (after handles were moved by hand, so hit-testing sees the new layout).
-fn redraw(cx: &mut VisualTestContext, scene: &Entity<Scene>) {
-    scene.update(cx, |_, cx| cx.notify());
-    cx.run_until_parked();
-}
-
-fn event(px_: f32, py: f32, dx: f32, dy: f32, phase: TouchPhase) -> ScrollEvent {
-    ScrollEvent {
-        position: point(px(px_), px(py)),
-        delta: ScrollDelta::Pixels(point(px(dx), px(dy))),
-        modifiers: Modifiers::none(),
-        touch_phase: phase,
-        ..Default::default()
-    }
-}
-
-/// A vertical trackpad / wheel step at (x, y).
-fn wheel(x: f32, y: f32, dy: f32) -> ScrollEvent {
-    event(x, y, 0., dy, TouchPhase::Moved)
-}
-
-/// One notch of a mouse wheel (line deltas, not precise).
-fn notch(x: f32, y: f32, lines: f32) -> ScrollEvent {
-    ScrollEvent { position: point(px(x), px(y)), delta: ScrollDelta::Lines(point(0., lines)), ..Default::default() }
-}
 
 fn y(handle: &ScrollHandle) -> f32 {
     f32::from(handle.offset().y)

@@ -320,9 +320,26 @@ Order rules: `Div`-only methods (`on_children_prepainted`, `image_cache`, `with_
 
 ## 7. Migration and enforcement
 
-Every call site of `overflow_*_scroll`, `uniform_list` and `list` in the app crates is migrated with §5 by a later
-stage. Two guards keep it that way:
+The kit is migrated: code blocks, markdown tables, the modal body, menus, the select list, item collections, the shelf and
+the multi-line text input. The call sites of `overflow_*_scroll`, `uniform_list` and `list` in the dock and the other UI
+crates are migrated with §5, crate by crate. Two guards keep it that way:
 
+* **a source scan**, one test per crate, added as soon as the crate is clean. It needs the feature `test-support` as a
+  dev-dependency (of `mlc-ui-kit`, or of `mlc-ui-scroll` for the dock):
+
+  ```rust
+  /// Every scroll container of this crate takes part in scroll arbitration (docs/specs/scroll.md).
+  #[test]
+  fn no_raw_scroll_containers() {
+      mlc_ui_kit::scroll::lint::assert_no_raw_scrollers(env!("CARGO_MANIFEST_DIR"));
+  }
+  ```
+
+  It reads `src/` and `examples/` and reports the three `overflow_*_scroll` methods, `Overflow::Scroll` set by hand, and
+  every `uniform_list(..)` or `list(..)` without a `.guard_scroll(..)` in its **own** chain: a guarded list in a row does
+  not speak for the list around it. Comments and string literals are skipped. For a crate that is not migrated yet the
+  message is its to-do list (`lint::raw_scrollers(dir)` returns it). A site that has to stay raw says why at the end of
+  its line: `// scroll-lint: allow(<reason>)`. The kit has no such site.
 * **clippy**, verified on a probe crate against this GPUI: a root `clippy.toml`
 
   ```toml
@@ -335,24 +352,25 @@ stage. Two guards keep it that way:
 
   flags every call (`use of a disallowed method ...`); make it an error with `[workspace.lints.clippy]
   disallowed_methods = "deny"` plus `[lints] workspace = true` in each crate, or `cargo clippy -- -D
-  clippy::disallowed_methods` in CI. The scroll crate and its tests never call these methods (it sets the style through
-  `Styled::style()`, and the controls in `tests/scroll.rs` and `tests/scroll_baseline.rs` that need plain GPUI
-  scrolling do the same), so nothing in it needs an exemption.
-* **a source scan** for the list kinds, which no method ban can see (a bare `uniform_list(` is a scroller): every
-  `uniform_list(` and `list(` expression statement in `crates/*/src` has to contain `.guard_scroll(`. A Rust test that
-  walks the sources is enough; it should start with an empty allowlist once the migration is done.
+  clippy::disallowed_methods` in CI. It says so while the code is written, but it cannot see a bare list. Not switched on:
+  it would flag every call site that is not migrated yet. The scroll crate and its tests never call these methods (it sets
+  the style through `Styled::style()`, and the controls in `tests/scroll.rs` and `tests/scroll_baseline.rs` that need plain
+  GPUI scrolling do the same), so nothing in it needs an exemption.
 
 ## 8. Testing a scroller
 
-`crates/mlc-ui-scroll/tests/scroll.rs` has the harness: a `Scene` view built from a closure, `open`, `redraw`, and
-`wheel(x, y, dy)` / `event(.., TouchPhase)` / `notch(..)`; `cx.executor().advance_clock(d)` moves the virtual clock the
-latch reads. To test a screen: build it in a `Scene`, `simulate_event(wheel(..))` over the inner container and assert
-the handles of both containers.
+The feature `test-support` has the harness: `mlc_ui_scroll::scene` with a `Scene` view built from a closure, `open`,
+`redraw`, the events `wheel(x, y, dy)`, `swipe(x, y, dx)`, `event(.., TouchPhase)` and `notch(..)`, and `pause`, which moves
+the virtual clock the latch reads. `mlc_ui_kit::test_scene` is the same with the kit's theme and key bindings installed,
+and reads back where things were drawn (`scrolled`, `a11y_rect`). To test a screen: build it in a `Scene`,
+`simulate_event(wheel(..))` over the inner container and assert the positions of both containers. The kit's own containers
+are tested like that next to their code (`scroll_tests` in `code_block.rs`, `markdown_view.rs`, `modal.rs`, `form.rs`,
+`items.rs`, `input.rs`, `shelf/shelf.rs`).
 
 **Tests that send several scroll events share one gesture.** The virtual clock does not move by itself, so events
 simulated back to back are events of one gesture: the container that took the first one keeps the next ones, and a
 container that merely sits under the same position is refused (§3.3). When a test scrolls one container and then
-another at the same position, separate them as a user does: `cx.executor().advance_clock(LATCH_GAP)` (a pause),
+another at the same position, separate them as a user does: `pause(cx)` (a gap of `LATCH_GAP`),
 or send the second event with `TouchPhase::Started` (a new gesture), or move the pointer more than `POINTER_SLACK`.
 Move a container by hand (`set_offset`) and redraw before the next event so the hit test sees the new layout.
 
@@ -368,7 +386,10 @@ Move a container by hand (`set_offset`) and redraw before the next event so the 
   count as moved.
 * A `gpui::list`, or a custom scroller without `restoring`, that slides under a parked pointer cannot be put back:
   the page keeps the gesture (it is not stolen) and that container scrolls along with it, as without a guard.
-  Inner `div` scrollers and `uniform_list`s, which is nearly every case, are restored exactly.
+  Inner `div` scrollers and `uniform_list`s, which is nearly every case, are restored exactly. For the same reason a
+  `gpui::list` moves by the vertical jitter (a pixel or two) of a sideways swipe that pans what is behind it.
+* A custom element that occludes itself never owns a gesture, unless its prepaint state is an `Option<Hitbox>` like a
+  `div`'s: put `.occlude()` on a wrapper around it.
 * A wheel that never pauses for `LATCH_GAP` stays with the container that owns it, as in a browser.
 * `on_scroll` handlers of containers further out do not hear an event that an inner container consumed. Use a
   capture-phase `window.on_mouse_event::<ScrollEvent>` to observe scrolling in a subtree. (GPUI's tooltip dismissal on
@@ -420,6 +441,9 @@ and its slack boundary, and two property tests over random event streams
 (`no_latch_survives_a_silence_of_latch_gap`: 400 runs of 600 events with random pauses, jitter and jumps of the pointer
 against a naive history model, asserting every verdict and that no latch outlives `LATCH_GAP`;
 `a_latch_is_dead_after_the_gap_whatever_happened_before`).
+
+The source scan (`src/lint.rs`, 6): what it reports and what it leaves alone, a guarded list in a row of an unguarded one,
+comments and literals, the allow marker, and a run over this crate.
 
 Through GPUI's input path (`tests/scroll.rs`, 60): nested vertical (inner moves, outer does not), the end of the inner
 chains (down and up), content that fits, wheel notches, X-only with a vertical wheel and with horizontal input,

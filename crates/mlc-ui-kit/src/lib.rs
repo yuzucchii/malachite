@@ -24,6 +24,8 @@
 //!   never a bare `uniform_list` / `list`.
 //! * Layout: [`layout`] (`row`, `column`, `section`: the flex constructors every view shares) and
 //!   [`layout::responsive`], the only sanctioned way to switch a layout by the size it is given.
+//! * For tests (feature `test-support`, a dev-dependency's): `sweep`, which resizes a view through many sizes and checks
+//!   that its parts stay ordered and inside each other, and `test_scene`, a window to scroll in.
 //!
 //! Icons use embedded Phosphor Regular, from `mlc_ui_theme::icons` (re-exported as
 //! [`icons`]). They render only where the font is loaded (`mlc_ui_theme::init`) and the
@@ -59,11 +61,11 @@ pub use mlc_ui_scroll as scroll;
 pub use mlc_ui_scroll::{LATCH_GAP, ListScrollExt, ScrollArea, ScrollExt, ScrollGuard, ScrollProbe, UniformListScrollExt};
 mod scrollbar;
 pub mod slider; pub use slider::Slider;
+#[cfg(any(test, feature = "test-support"))]
+pub mod sweep;
 pub mod tabs;
-#[cfg(test)]
-mod scroll_lint;
-#[cfg(test)]
-mod test_scene;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_scene;
 pub mod tooltip;
 
 pub use buffer::TextBuffer;
@@ -104,4 +106,13 @@ pub fn init(cx: &mut gpui::App) {
         // Give the modal shortcut precedence over the editor's multiline newline command.
         gpui::KeyBinding::new(confirm, Confirm, Some("MlcModal > MlcTextArea")),
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every scroll container of the kit takes part in scroll arbitration (docs/specs/scroll.md).
+    #[test]
+    fn no_raw_scroll_containers() {
+        crate::scroll::lint::assert_no_raw_scrollers(env!("CARGO_MANIFEST_DIR"));
+    }
 }

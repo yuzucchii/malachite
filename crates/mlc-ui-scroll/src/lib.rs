@@ -113,12 +113,14 @@
 //!
 //! ## Testing
 //!
+//! With the feature `test-support` (a dev-dependency's, never a normal build's) the crate has a `scene` module, a window
+//! to scroll in and the events to scroll it with, and a `lint` module, the source scan every UI crate runs on itself.
+//!
 //! Drive a window with `simulate_event(ScrollEvent)` and move the virtual clock with `cx.executor().advance_clock(..)`.
 //! Events simulated back to back are one gesture (the clock does not move by itself): the container that took the
 //! first one keeps the rest, and a container under the same position is refused. To aim two events at different
-//! containers from one position, separate them like a user does: advance the clock by [`LATCH_GAP`], send the second
-//! with `TouchPhase::Started`, or move the pointer more than [`POINTER_SLACK`]. The harness is in
-//! `crates/mlc-ui-scroll/tests/scroll.rs`.
+//! containers from one position, separate them like a user does: advance the clock by [`LATCH_GAP`] (`scene::pause`),
+//! send the second with `TouchPhase::Started`, or move the pointer more than [`POINTER_SLACK`].
 //!
 //! ## Known limits
 //!
@@ -145,7 +147,11 @@
 mod area;
 mod guard;
 mod latch;
+#[cfg(any(test, feature = "test-support"))]
+pub mod lint;
 mod lists;
+#[cfg(any(test, feature = "test-support"))]
+pub mod scene;
 
 pub use area::{ScrollArea, ScrollExt};
 pub use guard::{ScrollGuard, ScrollProbe};

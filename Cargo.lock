@@ -4736,6 +4736,7 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "gpui_platform",
+ "mlc-ui-kit",
  "mlc-ui-scroll",
  "mlc-ui-theme",
  "pulldown-cmark",
@@ -4764,6 +4765,7 @@ name = "mlc-ui-scroll"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "mlc-ui-scroll",
 ]
 
 [[package]]

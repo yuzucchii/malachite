@@ -298,7 +298,7 @@ fn settled(cx: &mut TestAppContext, s: Scenario, host: &str) -> Findings {
     let mut rig = match host {
         "pane" => support::mount_pane(cx, false, build(state)).0,
         "cached" => support::mount_pane(cx, true, build(state)).0,
-        _ => support::mount_dock(cx, "processes", state),
+        _ => support::mount_dock(cx, "processes", state).0,
     };
     sweep(&mut rig, &s.label(host), &mut found);
     found
@@ -343,13 +343,13 @@ fn larger_text_stays_ordered_at_every_size(cx: &mut TestAppContext) {
 fn dock_pane_stays_ordered_when_its_divider_moves(cx: &mut TestAppContext) {
     let (_store, state) = fixture(cx, Scenario::DEMO);
     let mut found = Findings::default();
-    let mut rig = support::mount_dock(cx, "processes", state);
+    let (mut rig, dock) = support::mount_dock(cx, "processes", state);
     for height in [800., 560., 420.] {
         rig.resize(1400., height);
         // Drag the divider left, then right again: the pane is resized by its neighbour.
         let drags = [1000., 800., 640., 520., 440., 400., 360., 330., 480., 760., 1100.];
         for x in drags {
-            rig.drag_divider(x);
+            support::drag_divider(&mut rig, &dock, x);
             let w = rig.region("sz-processes").map(|r| r.width()).unwrap_or(0.);
             check_frame(&mut rig, &format!("dock divider -> x {x} (pane {w:.0} wide) x {height}"), &mut found);
         }
@@ -394,7 +394,7 @@ fn the_wheel_scrolls_the_table_and_the_cards(cx: &mut TestAppContext) {
         let mut rig = match host {
             "pane" => support::mount_pane(cx, false, build(state.clone())).0,
             "cached" => support::mount_pane(cx, true, build(state.clone())).0,
-            _ => support::mount_dock(cx, "processes", state.clone()),
+            _ => support::mount_dock(cx, "processes", state.clone()).0,
         };
         // 600 px high: the cards need more than their half, the table more than its box.
         rig.resize(900., 600.);

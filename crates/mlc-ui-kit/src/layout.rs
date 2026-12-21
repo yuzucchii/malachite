@@ -1,6 +1,6 @@
 //! Layout constructors every view shares, and the one sanctioned way to switch a layout by size.
 //!
-//! * [`row`], [`column`] and [`section`] are the flex boxes that views used to define privately (seven copies, one of
+//! * [`row`], [`column()`] and [`section`] are the flex boxes that views used to define privately (seven copies, one of
 //!   them without `min_w_0`, which is how a long label pushes a row wider than its panel). Every one of them can
 //!   shrink below its content: a flex child's minimum size is its content unless it is told otherwise, and that is
 //!   the usual cause of a panel that overflows when the window gets narrower.
@@ -22,7 +22,7 @@ pub fn column() -> Div {
     div().flex().flex_col().min_w_0().min_h_0()
 }
 
-/// A [`column`] that clips whatever it holds: one section of a panel.
+/// A [`column()`] that clips whatever it holds: one section of a panel.
 pub fn section() -> Div {
     column().overflow_hidden()
 }

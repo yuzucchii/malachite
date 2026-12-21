@@ -96,7 +96,7 @@ fn daemons_stay_ordered_at_every_size(cx: &mut TestAppContext) {
         let mut rig = match host {
             "pane" => support::mount_pane(cx, false, |window, cx| cx.new(|cx| DaemonsWidget::new(Value::Null, window, cx))).0,
             "cached" => support::mount_pane(cx, true, |window, cx| cx.new(|cx| DaemonsWidget::new(Value::Null, window, cx))).0,
-            _ => support::mount_dock(cx, "daemons", Value::Null),
+            _ => support::mount_dock(cx, "daemons", Value::Null).0,
         };
         let sizes = support::sizes(&[1000., 700., 520., 440., 360., 300., 240., 180.], &[800., 420., 240.]);
         for (w, h) in sizes.iter().copied().chain(sizes.iter().rev().copied()) {

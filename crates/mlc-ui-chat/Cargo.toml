@@ -23,6 +23,7 @@ tempfile.workspace = true
 futures.workspace = true
 gpui_platform.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
+mlc-ui-kit = { workspace = true, features = ["test-support"] }
 
 [[example]]
 name = "chat_demo"

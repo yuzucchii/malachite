@@ -18,6 +18,7 @@ serde_json.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
+mlc-ui-kit = { workspace = true, features = ["test-support"] }
 gpui_platform.workspace = true
 
 [[example]]
