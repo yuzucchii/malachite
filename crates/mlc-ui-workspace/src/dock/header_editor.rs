@@ -231,7 +231,7 @@ impl Dock {
         let (can_up, can_down) = (prefs.can_move_up(button), prefs.can_move_down(button));
         div()
             .id(("header-row", ix))
-            .role(Role::Group)
+            .role(Role::ListItem)
             .aria_label(button.label())
             .flex()
             .items_center()

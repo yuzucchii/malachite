@@ -538,7 +538,7 @@ fn no_control_overlaps_or_leaves_the_header_at_any_width(cx: &mut gpui::TestAppC
         let mut f = setup(cx, &kinds(), one_pane(&titles), 900., 500.);
         f.update(|d, _, cx| d.set_placement(placement, cx));
         let p = pane(&mut f, 0);
-        for width in (120..=900).step_by(3).chain([299, 300, 301, 130, 129]) {
+        for width in 120..=900 {
             set_width(&mut f, width as f32);
             let shown = assert_clean(&mut f, p, &format!("{label} at {width} px"));
             assert!(shown.contains(&"title".to_string()), "{label} at {width} px: the title is always there");
@@ -562,7 +562,7 @@ fn wide_widget_tools_give_way_before_the_title_and_the_close_button(cx: &mut gpu
             d.open_kind("tooled", serde_json::Value::Null, None, w, cx);
         });
         let p = pane(&mut f, 0);
-        for width in (120..=900).step_by(3) {
+        for width in 120..=900 {
             set_width(&mut f, width as f32);
             let shown = assert_clean(&mut f, p, &format!("tools {tools} at {width} px"));
             assert!(shown.contains(&"close".to_string()), "tools {tools} at {width} px: close");
@@ -614,4 +614,62 @@ fn in_a_strip_the_caret_goes_after_the_grip_and_fullscreen_is_kept(cx: &mut gpui
     // The strip has no header close button, so fullscreen has room all the way down to 120 px.
     assert_eq!(collapse_order(&mut f, p, &["arrows", "grip", "open", "fullscreen"]), ["arrows", "grip", "open"]);
     assert!(drawn(&mut f, format!("dock-fullscreen:{p}")));
+}
+
+#[gpui::test]
+fn text_zoom_does_not_change_what_fits(cx: &mut gpui::TestAppContext) {
+    for zoom in [-2, 0, 4] {
+        let mut f = setup(cx, &kinds(), one_pane(&["a", "b"]), 900., 500.);
+        f.vcx.update(|_, cx| cx.set_global(mlc_ui_theme::Theme::desktop(zoom, false)));
+        let p = pane(&mut f, 0);
+        for width in (120..=900).step_by(7) {
+            set_width(&mut f, width as f32);
+            assert_clean(&mut f, p, &format!("zoom {zoom} at {width} px"));
+        }
+    }
+}
+
+#[gpui::test]
+fn arrows_leave_the_header_while_a_drag_is_out_and_come_back(cx: &mut gpui::TestAppContext) {
+    let mut f = setup(cx, &kinds(), one_pane(&["a"]), 1000., 600.);
+    let p = pane(&mut f, 0);
+    assert!(drawn(&mut f, arrow(p, "left")));
+    let at = centre(&mut f, format!("dock-header:{p}"));
+    let none = Modifiers::none();
+    f.vcx.simulate_mouse_down(at, MouseButton::Left, none);
+    f.vcx.simulate_mouse_move(at + point(px(12.), px(0.)), MouseButton::Left, none);
+    f.vcx.simulate_mouse_move(at + point(px(40.), px(40.)), MouseButton::Left, none);
+    f.vcx.run_until_parked();
+    assert!(f.read(|d, _| d.dragged_pane()).is_some(), "the header drag started");
+    assert!(!drawn(&mut f, arrow(p, "left")) && !drawn(&mut f, arrow(p, "right")), "no arrows while a drag is out");
+    assert!(drawn(&mut f, format!("dock-close:{p}")) && drawn(&mut f, format!("dock-fullscreen:{p}")));
+    assert_clean(&mut f, p, "during a drag");
+    f.vcx.simulate_mouse_up(at + point(px(40.), px(40.)), MouseButton::Left, none);
+    f.vcx.run_until_parked();
+    assert!(drawn(&mut f, arrow(p, "left")), "they are back");
+}
+
+#[gpui::test]
+fn the_editor_is_operable_from_the_keyboard(cx: &mut gpui::TestAppContext) {
+    let mut f = setup(cx, &kinds(), one_pane(&["a"]), 1000., 600.);
+    let p = pane(&mut f, 0);
+    let pane_id = f.pane_ids()[0];
+    f.update(|d, w, cx| d.open_header_editor(pane_id, w, cx));
+    let next = |f: &mut Fixture| {
+        f.vcx.update(|w, cx| w.focus_next(cx));
+        f.vcx.run_until_parked();
+    };
+    // Tab enters it: first the close button of the popover, then the first row's switch.
+    next(&mut f);
+    next(&mut f);
+    assert_eq!(f.read(|d, _| d.header_editor_pane()), Some(pane_id), "tabbing inside keeps it open");
+    assert!(drawn(&mut f, format!("dock-grip:{p}")));
+    press(&mut f, "space");
+    assert!(!prefs(&mut f).is_visible(HeaderButton::DragGrip), "Space on the focused switch toggles it");
+    assert!(!drawn(&mut f, format!("dock-grip:{p}")));
+    press(&mut f, "enter");
+    assert!(prefs(&mut f).is_visible(HeaderButton::DragGrip), "and Enter does too");
+    // Escape closes it from wherever focus is inside.
+    f.keys("escape");
+    assert_eq!(f.read(|d, _| d.header_editor_pane()), None);
 }

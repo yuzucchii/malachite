@@ -513,6 +513,10 @@ pub fn row_shapes(n: usize) -> Vec<Vec<usize>>;                                 
 
 #### 3.4.1 Slim header
 
+*Status (2026-12-21): the 28 px header below was not built. The header is still 50 px (`TAB_BAR_HEIGHT`); what changed
+is its content and how it collapses, described in §3.4.1.1 (as built). The plan that follows is kept as the intent for
+the density work.*
+
 28 px (`Metrics::pane_header_height() = text_base + 14`, grows with zoom). Contents, left to right: glyph (16 px),
 title (truncates; this is the **only** place the widget's title is shown), the widget's `toolbar` view, flexible space,
 arrows grip, `⋯` (the existing tab menu, `DockEvent::TabMenu`), `×` (close). A pane with one tab shows no chip; several
@@ -523,6 +527,87 @@ Tab mode is a pure function `tab_mode(widths: &[f32], icon_only_width: f32, avai
 title, the others are 28 px glyph chips with the title in a tooltip) when the titles do not fit but the chips do;
 **Switcher** (today's "Switch view" popup, `launcher.rs:246`) when even the chips do not fit. Today anything over two tabs
 or two long titles uses the switcher regardless of width (`dock.rs:984-991`).
+
+#### 3.4.1.1 The customizable header (as built, 2026-12-21)
+
+The owner: the header has "a lot of useless buttons, and they are good buttons"; a double-click fullscreening the widget
+surprised them and they want "a specific button to full screen that thing"; people should be able to remove buttons and
+have "a GUI that is a little bit more customizable". One global configuration serves the header of every widget (a
+per-widget-kind override is a follow-up, nothing in the model prevents it).
+
+**Row.** `dock/header.rs`. One row of 50 px: `[grip] [tab strip or title + empty part] [buttons in the person's order]`.
+The empty part (`dock-header:<pane>`) is part of the drag handle of the pane as before; the whole header is the handle.
+The row is laid out by a small custom element (`HeaderRow`): in `prepaint`, when its final width is known, it measures
+every control at its natural width (the widget's toolbar is whatever size the widget made it), decides what fits
+(`plan`, a pure function with unit tests) and places those; the title gets the rest. No frame is drawn with a stale
+decision and no measurement of the previous frame is involved.
+
+| Button (`HeaderButton`, saved id) | What | Shown when | Dropped when narrow |
+|---|---|---|---|
+| `drag_grip` | six dots, left edge; fixed place, not reorderable | always | 3rd |
+| `move_left`, `move_up`, `move_down`, `move_right` | the four arrows of §3.3 (24 px; dimmed when nothing can move) | no drag is out, pane >= 300 px | 1st, together |
+| `widget_tools` | the widget's own `toolbar` view | the active widget has one | 2nd |
+| `open_view` | the caret that opens the launcher | a real tab strip (two or more views not collapsed into the switcher; also in the tabbed placement style with any number) | 4th |
+| `fullscreen` | enter / exit fullscreen of this pane | the pane has a view, or is fullscreen | 5th |
+| `close` | closes the active view (the header's close button of a single view or a collapsed group; the close button inside the active chip of a strip) | the view can be closed | never |
+
+**Collapse order** (first to go first): the four arrows together, the widget tools, the grip, the caret, fullscreen.
+The title or tab strip keeps 96 px (`TITLE_MIN`) while anything but fullscreen and close can still be given up, then 56 px
+(`TITLE_FLOOR`) before fullscreen goes; the close button never goes. A single view's header at 120 px, the narrowest the
+dock allows, shows the title and close; fullscreen joins at 130 px (a strip has no header close button, so it keeps
+fullscreen down to 120). Row padding is 4 px left and 6 px right.
+Hiding Close in the preferences never removes the way to close a widget: the tab menu ("Close view"), middle click on a
+tab, Delete on a focused tab and the shortcut stay. Arrows are four ids, not one group, so somebody who wants only up and
+down (or none) has that and the editor is one uniform row per button; they collapse together so the pane never shows a
+partial d-pad.
+
+**Fullscreen.** `Dock::toggle_maximize` (unchanged). The button is 28 px with a `corners-out` / `corners-in`
+glyph (the enter and exit states), the tooltip "Fullscreen · ⌘⌥M" / "Exit fullscreen · ⌘⌥M" (the label is read from the live
+key binding), `aria_toggled` for the state, `aria_keyshortcuts`, and it is focusable and activates with Enter and Space.
+While a pane fills the dock its header still shows the exit button. A keyboard activation keeps focus on the button (its
+focus handle lives in the pane's tab-strip state, not in the element, because the pane is drawn in another place of the
+tree when it fills the dock); a mouse click hands focus back to the widget. There is **no** new Escape binding: terminals
+and editors need it. `cmd-alt-m` (`ToggleMaximizePane`) stays.
+
+**Double-click.** A double-click on the empty part of a header no longer fills the dock. The old behaviour is an option,
+"Double-click the header to toggle fullscreen", off by default.
+
+**Preferences** (`dock/header_prefs.rs`, pure, serde-friendly):
+
+```rust
+pub struct PaneHeaderPrefs { pub buttons: Vec<(HeaderButton, bool)>, pub double_click_fullscreen: bool }
+```
+
+Saved as JSON under the setting **`ui.pane_header`**:
+`{"buttons":[{"id":"drag_grip","visible":true},{"id":"move_left","visible":true},{"id":"move_up","visible":true},
+{"id":"move_down","visible":true},{"id":"move_right","visible":true},{"id":"widget_tools","visible":true},
+{"id":"open_view","visible":true},{"id":"fullscreen","visible":true},{"id":"close","visible":true}],
+"double_click_fullscreen":false}` (this is also the default: every button as it was before, plus fullscreen). The list
+is the order of the right-hand group; the grip is first and stays at the left edge. Parsing is lenient
+(`PaneHeaderPrefs::from_value`, never fails): an unknown id is ignored, a repeated id keeps its first entry, a visibility
+that is not a boolean means the default, ids the saved value does not list are appended with their default visibility
+(a button added by a newer build shows up for everybody), and anything that is not an object is the default. The entries
+may also be `["id", visible]` or a bare `"id"`. It is not part of a saved layout.
+
+**Wiring.** The dock cannot read the store (layering): the app pushes the value in (`Dock::set_header_prefs`, no event)
+and hears about the dock's own editor through `DockEvent::HeaderPrefsChanged(PaneHeaderPrefs)`. `mlc-ui-app`
+(`app/header_settings.rs`) loads `ui.pane_header` when a window opens and on every (re)connect, unless the person already
+changed the buttons in this run (then a connection writes their choice again, which heals a write that failed while mlcd
+was away), and saves on every change from either editor. The mock keeps arbitrary settings, so `--mock` works unchanged.
+
+**Editing.** Three entry points, one value, live: (1) a secondary click on a header (not on a tab chip) asks for the
+view's tab menu (`DockEvent::TabMenu`, as a click on a chip does; an empty pane opens the editor directly), and the tab
+menu has "Customize header…"; (2) the dock's editor (`dock/header_editor.rs`), a popover under that header: one row per
+button with a switch and move up / move down (the grip has no move buttons), the double-click switch, "Reset to default",
+Done, a preview strip, Escape or a click outside closes it and focus returns where it was; (3) Settings > Layout >
+"Widget header" (the same rows, with a sentence per button, the preview, the switch and the reset). The preview is
+`mlc_ui_workspace::header_preview`, shared by both. Every edit applies to all headers at once. All controls are labelled,
+operable by keyboard, and have a focus ring.
+
+**Not done / follow-ups.** Per-widget-kind overrides. The fullscreen, wrench, corners and dots glyphs are written in
+`dock/header.rs` because `mlc-ui-theme/src/icons.rs` does not have them yet (a test checks them against the bundled font);
+move them there. The editor's list is a plain scroll container (`header-editor-rows`), to convert with the kit's scroll
+primitive like the others.
 
 #### 3.4.2 Chrome numbers
 
