@@ -149,9 +149,11 @@ impl MalachiteRoot {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, _, cx| match result {
-                Ok(_) if this.header_chosen => {
+                Ok(saved) if this.header_chosen => {
                     let current = this.dock.read(cx).header_prefs().clone();
-                    this.persist_header_prefs(&current, cx);
+                    if saved.as_ref().map(saved_prefs).as_ref() != Some(&current) {
+                        this.persist_header_prefs(&current, cx);
+                    }
                 }
                 Ok(Some(value)) => {
                     let prefs = saved_prefs(&value);
@@ -423,6 +425,14 @@ mod tests {
         }
         assert_eq!(dock_prefs(&root, vcx), chosen, "a reconnect never undoes a change made in this run");
         assert_eq!(daemon.stored(), Some(chosen.to_value()), "the daemon has it again");
+        // And when it already has it, a reconnect writes nothing.
+        let writes = daemon.writes.lock().unwrap().len();
+        daemon.reconnect();
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(5));
+            vcx.run_until_parked();
+        }
+        assert_eq!(daemon.writes.lock().unwrap().len(), writes, "no write for a value the daemon already holds");
     }
 
     #[gpui::test]
