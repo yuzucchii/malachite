@@ -3,11 +3,12 @@
 //! [`crate::layout`]; this file wires it to the dock (fit checks, commit, rendering).
 
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point,
+    AnyElement, App, AppContext as _, ClickEvent, Context, InteractiveElement, IntoElement, ParentElement, Pixels, Point,
     SharedString, StatefulInteractiveElement, Styled, Window, deferred, div, prelude::FluentBuilder, px,
 };
 use mlc_ui_theme::{Theme, icons as ic};
 
+use super::header::control;
 use super::{Dock, DockTip, DraggedDivider, NoPreview, WidgetDrag, glyph};
 use crate::layout::{Direction, Layout, PaneId, SplitId};
 use crate::sizing::{self, Minimum};
@@ -16,9 +17,9 @@ use crate::tab::Tab;
 /// Width of the strips along the dock's edges that accept a dragged widget.
 const EDGE_STRIP: f32 = 32.;
 /// Size of a direction arrow button in a header.
-const ARROW_SIZE: f32 = 24.;
+pub(super) const ARROW_SIZE: f32 = 24.;
 /// Panes narrower than this show no arrows (they would crowd out the title).
-const ARROWS_MIN_PANE: f32 = 300.;
+pub(super) const ARROWS_MIN_PANE: f32 = 300.;
 /// The divider's grab area, across it (the gutter itself is `DIVIDER` wide).
 const DIVIDER_HIT: f32 = 12.;
 /// Keyboard step of a focused divider, as a share of the split: about 16 px of an 800 px split.
@@ -31,10 +32,14 @@ const ARROWS: [(Direction, &str, &str); 4] = [
 ];
 
 impl Dock {
-    /// After a structural change: forgets a maximized pane that is gone.
+    /// After a structural change: forgets a maximized pane that is gone, and the header editor of one.
+    /// (`commit` moves focus on right after, so an editor dropped with focus inside it costs nothing.)
     pub(super) fn retidy(&mut self) {
         if self.maximized.is_some_and(|p| self.layout.pane(p).is_none()) {
             self.maximized = None;
+        }
+        if self.header_editor.as_ref().is_some_and(|e| self.layout.pane(e.pane).is_none()) {
+            self.header_editor = None;
         }
     }
 
@@ -210,60 +215,47 @@ impl Dock {
             .collect()
     }
 
-    /// The four arrows at the right end of a header: always visible 24 px buttons with
-    /// tooltips, dimmed when the move is not possible. Hidden while a drag is out and in panes
-    /// too narrow to show them next to the title.
-    pub(super) fn render_arrows(&self, pane: PaneId, title: &SharedString, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        if cx.has_active_drag() {
-            return gpui::Empty.into_any_element();
-        }
-        let narrow = self.pane_sizes.borrow().get(&pane.0).is_some_and(|s| s.width < px(ARROWS_MIN_PANE));
-        if narrow {
-            return gpui::Empty.into_any_element();
-        }
+    /// One direction arrow of a header: a 24 px button with a tooltip, dimmed when the move is not
+    /// possible. The header decides whether the arrows are shown at all (not while a drag is out, not
+    /// in panes too narrow to show them next to the title).
+    pub(super) fn arrow_button(&self, pane: PaneId, d: Direction, title: &SharedString, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let (i, (_, icon, name)) =
+            ARROWS.into_iter().enumerate().find(|(_, (dir, _, _))| *dir == d).expect("every direction has an arrow");
         let c = &t.colors;
         let (hover, accent, text) = (c.hover, c.accent, c.text);
-        let mut row = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(2.))
-            .mr(px(4.))
-            // Pressing an arrow is a click, never the start of a header drag.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-        for (i, (d, icon, name)) in ARROWS.into_iter().enumerate() {
-            let enabled = self.can_pull(pane, d);
-            let tip = SharedString::from(match enabled {
-                true => format!("Move {name} (hold Shift to join the neighbour)"),
-                false => format!("Nothing to move {name}"),
-            });
-            row = row.child(
-                div()
-                    .id(("pull", pane.0 * 4 + i as u64))
-                    .debug_selector(move || format!("dock-arrow:{}:{name}", pane.0))
-                    .role(gpui::Role::Button)
-                    .aria_label(format!("Move {title} {name}"))
-                    .aria_disabled(!enabled)
-                    .focusable()
-                    .tab_stop(true)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(ARROW_SIZE))
-                    .rounded(t.metrics.radius_sm)
-                    .text_color(if enabled { c.text_muted } else { c.text_faint })
-                    .when(!enabled, |d| d.opacity(0.45))
-                    .focus_visible(move |s| s.bg(hover).text_color(accent))
-                    .when(enabled, |d| d.cursor_pointer().hover(move |s| s.bg(hover).text_color(text)))
-                    .child(glyph(icon, 16.))
-                    .tooltip(move |_, cx| cx.new(|_| DockTip(tip.clone())).into())
-                    .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                        cx.stop_propagation();
-                        this.pull_pane(pane, d, ev.modifiers().shift, window, cx);
-                    })),
-            );
-        }
-        row.into_any_element()
+        let enabled = self.can_pull(pane, d);
+        let tip = SharedString::from(match enabled {
+            true => format!("Move {name} (hold Shift to join the neighbour)"),
+            false => format!("Nothing to move {name}"),
+        });
+        // A press is a click, never the start of a header drag (`control`).
+        control(
+            div()
+                .id(("pull", pane.0 * 4 + i as u64))
+                .debug_selector(move || format!("dock-arrow:{}:{name}", pane.0))
+                .role(gpui::Role::Button)
+                .aria_label(format!("Move {title} {name}"))
+                .aria_disabled(!enabled)
+                .focusable()
+                .tab_stop(true)
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(ARROW_SIZE))
+                .rounded(t.metrics.radius_sm)
+                .text_color(if enabled { c.text_muted } else { c.text_faint })
+                .when(!enabled, |d| d.opacity(0.45))
+                .focus_visible(move |s| s.bg(hover).text_color(accent))
+                .when(enabled, |d| d.cursor_pointer().hover(move |s| s.bg(hover).text_color(text)))
+                .child(glyph(icon, 16.))
+                .tooltip(move |_, cx| cx.new(|_| DockTip(tip.clone())).into())
+                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.pull_pane(pane, d, ev.modifiers().shift, window, cx);
+                })),
+        )
+        .pr(px(super::header::ARROW_SLOT - ARROW_SIZE))
+        .into_any_element()
     }
 
     /// A divider: a gutter of `DIVIDER` px that shows the line, with a wider invisible grab

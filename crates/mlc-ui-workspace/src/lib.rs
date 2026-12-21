@@ -58,7 +58,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub use dock::{
-    Dock, DockEvent, DropZone, LauncherCommand, LauncherCommands, TabGhost, WidgetDrag, WidgetTarget, WidgetTargets, matches_target,
+    Dock, DockEvent, DropZone, HeaderButton, LauncherCommand, LauncherCommands, PaneHeaderPrefs, TabGhost, WidgetDrag, WidgetTarget,
+    WidgetTargets, header_preview, matches_target,
 };
 pub use layout::{
     Axis, Direction, Layout, Node, PaneId, PlacementStyle, Pull, SplitId, SplitNode, TabsNode, TreeSnapshot,

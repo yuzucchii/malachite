@@ -23,7 +23,12 @@ use crate::{LayoutSnapshot, WidgetSnapshot};
 mod arrange_ui;
 mod placement;
 mod drag;
+mod header;
+mod header_editor;
+mod header_prefs;
 mod launcher;
+pub use header_editor::header_preview;
+pub use header_prefs::{HeaderButton, PaneHeaderPrefs};
 pub use launcher::{LauncherCommand, LauncherCommands, WidgetTarget, WidgetTargets, matches_target};
 
 /// Events emitted by the [`Dock`].
@@ -37,9 +42,12 @@ pub enum DockEvent {
     WidgetClosed(EntityId),
     /// A tab (live or hidden) was removed from the dock.
     TabClosed(TabId),
-    /// Secondary click on a tab (the tab is already active): the app shows its tab menu at
-    /// `position` (window coordinates).
+    /// Secondary click on a tab, or on the rest of a pane's header (the pane's view is already
+    /// active): the app shows its tab menu at `position` (window coordinates).
     TabMenu { tab: TabId, position: Point<Pixels> },
+    /// The person changed the header buttons in the dock's own editor ("Customize header"): persist
+    /// them. Not emitted for [`Dock::set_header_prefs`], which the app calls itself.
+    HeaderPrefsChanged(PaneHeaderPrefs),
 }
 
 /// Where a dragged tab will land within a pane's content area.
@@ -196,6 +204,13 @@ fn tab_width_limit(minimum: Minimum) -> Pixels {
     px((minimum.width - PICKER_WIDTH - 2. * PICKER_GUTTER).min(240.))
 }
 
+/// Whether a tab chip carries its own close button: the active chip of a real tab strip (a single
+/// view or a collapsed group has its close button in the header), when the header shows close
+/// buttons and the widget can be closed.
+fn active_close(active: bool, closable: bool, heading: bool, close_shown: bool) -> bool {
+    active && closable && !heading && close_shown
+}
+
 /// Per-pane tab-strip state (keyed by pane id across frames).
 struct TabStrip {
     scroll: gpui::ScrollHandle,
@@ -204,6 +219,9 @@ struct TabStrip {
     previous: std::cell::Cell<Option<(usize, TabId, Pixels)>>,
     bar: FocusHandle,
     selection: FocusHandle,
+    /// The header's fullscreen button. Its handle lives here, not in the element: a pane that
+    /// fills the dock is drawn in another place of the tree, and a keyboard user must stay on the button.
+    fullscreen: FocusHandle,
     _focus: gpui::Subscription,
 }
 
@@ -224,11 +242,17 @@ fn aria_shortcut(key: &str) -> String {
 struct ShortcutLabels {
     open: SharedString,
     close: SharedString,
+    fullscreen: SharedString,
 }
 
 impl Default for ShortcutLabels {
     fn default() -> Self {
-        Self { open: mlc_ui_theme::keys::label("secondary-t").into(), close: mlc_ui_theme::keys::label("secondary-w").into() }
+        Self {
+            open: mlc_ui_theme::keys::label("secondary-t").into(),
+            close: mlc_ui_theme::keys::label("secondary-w").into(),
+            // Written like its binding in `init`.
+            fullscreen: mlc_ui_theme::keys::label("cmd-alt-m").into(),
+        }
     }
 }
 
@@ -246,7 +270,11 @@ impl ShortcutLabels {
                 .map(SharedString::from)
                 .unwrap_or(fallback)
         };
-        Self { open: label(&OpenWidgetPicker, fallback.open), close: label(&CloseActiveTab, fallback.close) }
+        Self {
+            open: label(&OpenWidgetPicker, fallback.open),
+            close: label(&CloseActiveTab, fallback.close),
+            fullscreen: label(&ToggleMaximizePane, fallback.fullscreen),
+        }
     }
 }
 
@@ -294,6 +322,11 @@ pub struct Dock {
     dragging: Option<PaneId>,
     /// Last painted size of every pane (the drag ghost is as big as the widget it carries).
     pane_sizes: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<u64, gpui::Size<Pixels>>>>,
+    /// Which buttons every pane header shows, in which order, and what a double-click does. Not part
+    /// of a saved layout: the app loads it (`ui.pane_header`) and calls [`Dock::set_header_prefs`].
+    header: PaneHeaderPrefs,
+    /// The "Customize header" popover (at most one per dock).
+    header_editor: Option<header_editor::HeaderEditor>,
 }
 
 impl EventEmitter<DockEvent> for Dock {}
@@ -323,6 +356,8 @@ impl Dock {
             drop_is_pane: false,
             dragging: None,
             pane_sizes: Default::default(),
+            header: PaneHeaderPrefs::default(),
+            header_editor: None,
         }
     }
 
@@ -397,6 +432,7 @@ impl Dock {
         let new = self.dormant_layout(snapshot);
         let old = std::mem::replace(&mut self.layout, new);
         self.drop_launcher(window, cx);
+        self.header_editor = None;
         self.drop_target = None;
         for (_, _, tab) in old.items() {
             Self::emit_closed(tab, cx);
@@ -1008,7 +1044,6 @@ impl Dock {
     fn render_pane(&self, pane: &TabsNode<Tab>, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let pane_id = pane.id;
         let is_active_pane = pane_id == self.layout.active_pane();
-        let dock_id = cx.entity_id();
         let c = &t.colors;
         // A pair of documents can sit side by side. Tool groups and larger sets use the same switcher.
         // The tabbed placement style always shows every tab, side by side along the top.
@@ -1041,6 +1076,7 @@ impl Dock {
                 previous: std::cell::Cell::new(None),
                 bar,
                 selection: cx.focus_handle().tab_stop(true),
+                fullscreen: cx.focus_handle().tab_stop(true),
                 _focus: focus,
             }
         });
@@ -1050,128 +1086,17 @@ impl Dock {
             strip.scroll.scroll_to_item(pane.active);
         }
 
-        let selection = strip.selection.clone();
-        let bar = strip.bar.clone();
-        let mut tabs_row = div()
-            .id(("tabs", pane_id.0))
-            .role(gpui::Role::TabList)
-            .aria_label("Views")
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .items_center()
-            .pl(px(4.))
-            .gap(px(2.))
-            .track_scroll(&strip.scroll)
-            .overflow_x_scroll();
-        // The grip says "this bar moves the widget".
-        tabs_row = tabs_row.child(
-            drag::grip(c.text_faint)
-                .id(("grip", pane_id.0))
-                .mr(px(2.))
-                .h(px(28.))
-                .cursor_grab()
-                .hover(move |s| s.opacity(0.7))
-                .tooltip(move |_, cx| cx.new(|_| DockTip("Drag the header to move this widget".into())).into()),
-        );
-        for (ix, tab) in pane.items.iter().enumerate() {
-            if compact && ix != pane.active {
-                continue;
-            }
-            let focus = (ix == pane.active).then_some(&selection);
-            tabs_row = tabs_row.child(self.render_tab(pane_id, ix, tab, focus, is_active_pane, pane.items.len() == 1, compact, t, cx));
-        }
-        let (drop_bg, accent) = (c.accent_subtle, c.accent);
-        let active_title = pane.active_item().map(|tab| tab.title(cx));
-        let drop_area = div()
-            .id(("tab-drop", pane_id.0))
-            .debug_selector(move || format!("dock-header:{}", pane_id.0))
-            .flex_1()
-            .flex()
-            .items_center()
-            .justify_end()
-            .overflow_hidden()
-            .h_full()
-            .min_w(px(2.))
-            // The whole header is the handle of the pane (see `tab_bar`); a double-click on
-            // its empty part fills the dock or puts the widget back.
-            .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
-                if ev.click_count() >= 2 {
-                    this.toggle_maximize(pane_id, cx);
-                }
-            }))
-            .child(self.render_arrows(pane_id, &active_title.clone().unwrap_or_default(), t, cx));
-
+        let handles = header::HeaderInput {
+            scroll: strip.scroll.clone(),
+            bar: strip.bar.clone(),
+            selection: strip.selection.clone(),
+            fullscreen: strip.fullscreen.clone(),
+            compact,
+            is_active_pane,
+        };
         let menu_open = self.add_menu.as_ref().is_some_and(|m| m.pane == pane_id);
-        let (text, selected) = (c.text, c.selected);
-        let open_tip = SharedString::from(format!("Open view · {}", self.labels.open));
-        let add_button = div().relative().flex_none().mx(px(PICKER_GUTTER)).child(
-            div()
-                // A press outside the menu dismisses it on mouse down.
-                // Keep that press from reopening it on mouse up.
-                .id(("add", pane_id.0))
-                .role(gpui::Role::Button)
-                .aria_label("Open view")
-                .aria_keyshortcuts(aria_shortcut("t"))
-                .aria_expanded(menu_open)
-                .focusable()
-                .tab_stop(true)
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(PICKER_WIDTH))
-                .h(px(32.))
-                .rounded_full()
-                .border_1()
-                .border_color(if menu_open { accent } else { gpui::transparent_black() })
-                .bg(if menu_open { drop_bg } else { gpui::transparent_black() })
-                .text_color(if menu_open { accent } else { c.text_muted })
-                .cursor_pointer()
-                .focus_visible(move |s| s.border_color(accent).text_color(accent))
-                .hover(move |s| s.bg(selected).text_color(text))
-                .active(move |s| s.bg(drop_bg))
-                .child(glyph(ic::CARET_DOWN, 16.))
-                .when(!menu_open, |d| {
-                    d.tooltip(move |_, cx| cx.new(|_| DockTip(open_tip.clone())).into()).on_click(cx.listener(move |this, _, w, cx| {
-                        cx.stop_propagation();
-                        this.launcher(pane_id, None, w, cx);
-                    }))
-                }),
-        );
-
-        // A single view or a collapsed tab group uses the title as a switcher.
-        // Keep its close target outside that switcher and the scrolling strip.
-        let header_close = pane.active_item().filter(|tab| (compact || pane.items.len() == 1) && tab.closable(cx));
-        // Controls inside the header must not start a drag of the header.
-        fn control(el: impl IntoElement) -> gpui::Div {
-            div().flex().flex_none().items_center().h_full().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(el)
-        }
-        let header_hover = c.hover.opacity(0.5);
-        let tab_bar = div()
-            .id(("tab-bar", pane_id.0))
-            .group("pane-header")
-            .relative()
-            .track_focus(&bar)
-            .flex()
-            .flex_none()
-            .items_center()
-            .h(px(TAB_BAR_HEIGHT))
-            .w_full()
-            // The whole header is the handle: the widget follows the cursor as a ghost.
-            .cursor_grab()
-            .hover(move |s| s.bg(header_hover))
-            .when_some(active_title.clone(), |d, title| {
-                let icon = pane.active_item().and_then(|tab| tab.icon(cx));
-                let ghost = self.ghost_constructor(pane_id, title.clone(), icon, true, cx);
-                d.on_drag(WidgetDrag::Pane { dock: dock_id, pane: pane_id, title }, ghost)
-            })
-            .child(tabs_row.child(drop_area))
-            // Fetched from the live widget every frame: the dock never keeps it.
-            .children(pane.active_item().and_then(|tab| tab.toolbar(cx)).map(control))
-            .when_some(header_close, |d, tab| d.child(control(self.close_button(tab.id(), &tab.title(cx), t, cx)).mr(px(10.))))
-            .when(!compact && pane.items.len() == 2, |d| d.child(control(add_button)))
-            .when(menu_open, |d| d.child(self.render_add_menu(pane_id, t, window, cx)));
+        let active_title = pane.active_item().map(|tab| tab.title(cx));
+        let tab_bar = self.render_header(pane, handles, t, window, cx);
 
         // ── content ──
         let frameless = self.frameless(pane, cx);
@@ -1281,6 +1206,9 @@ impl Dock {
         pane_active: bool,
         single: bool,
         compact: bool,
+        // The header shows close buttons (the person can hide them: see `PaneHeaderPrefs`). A hidden
+        // one changes nothing about closing: middle click, Delete, the menu and the shortcut stay.
+        close_shown: bool,
         t: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1289,6 +1217,7 @@ impl Dock {
         let icon = tab.icon(cx);
         let closable = tab.closable(cx);
         let heading = single || compact;
+        let inline_close = active_close(focus.is_some(), closable, heading, close_shown);
         let menu_open = self.add_menu.is_some();
         let active = focus.is_some();
         let dock = cx.entity_id();
@@ -1370,7 +1299,7 @@ impl Dock {
             .gap(px(8.))
             .h(px(36.))
             .pl(px(7.))
-            .pr(if !heading && active && closable { px(4.) } else { px(9.) })
+            .pr(if inline_close { px(4.) } else { px(9.) })
             .max_w(width_limit)
             .rounded(px(11.))
             .border_1()
@@ -1390,7 +1319,7 @@ impl Dock {
                     .aria_expanded(self.add_menu.as_ref().is_some_and(|menu| menu.pane == pane))
                     .child(glyph(ic::CARET_DOWN, 13.).text_color(c.text_muted))
             })
-            .when(active && closable && !heading, |d| d.child(self.close_button(tab_id, &title, t, cx)))
+            .when(inline_close, |d| d.child(self.close_button(tab_id, &title, t, cx).debug_selector(move || format!("dock-tab-close:{}", tab_id.0))))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if heading {
                     if !menu_open {

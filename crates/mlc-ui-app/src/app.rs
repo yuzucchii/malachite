@@ -226,7 +226,7 @@ impl MalachiteRoot {
                 this.sync_forum_selection(cx);
             }
             DockEvent::TabMenu { tab, position } => this.open_tab_menu(*tab, *position, window, cx),
-            DockEvent::WidgetClosed(_) | DockEvent::TabClosed(_) => {}
+            DockEvent::WidgetClosed(_) | DockEvent::TabClosed(_) | DockEvent::HeaderPrefsChanged(_) => {}
         }));
         // Persist pending changes before the window goes away (closing the
         // last window quits the app, and by then this view is gone).
