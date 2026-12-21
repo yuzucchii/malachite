@@ -608,6 +608,8 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
   It serves the Unix socket at `paths::socket_path()` (replacing a stale socket, and refusing to start if
   another daemon answers `Hello`). One task per connection with subscription filtering.
   It has a global `broadcast<Event>` bus, and a lagging client gets `Event::Lagged`.
+* `ImportT3` (`import_t3.rs`, DECISIONS 362): T3 Code history, read only, into a `#t3` forum per project, signed by
+  an offline `@t3` agent; ids derived from the T3 ids so a second run skips what it wrote.
 * Implements every `Request`. CreateCategory = store + `vcs import_dir(root)` into `main`
   + index open/refresh in the background (`IndexUpdated`). SpawnAgent = create a room per placement,
   create branch `agent/<slug>-<4 chars>` from `main`, materialize the workdir, and start the agent actor
@@ -841,6 +843,7 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
 daemons, UI builds), `mlc daemon` (enables sub-zero's `mlcd` daemon and waits for its socket; `--stop`
 disables it; `--foreground` execs mlcd unsupervised for debugging). Everything else refuses to run without
 sub-zero. Also:
+`import t3 <statev2.sqlite> [--map FROM=TO] [--create-projects] [--only TITLE] [--dry-run]` (DECISIONS 362),
 `status`, `login|logout <provider>`, `cat ls|new <name> <path>|rm`, `ch ls|new [--forum]|rm|rename`,
 `ch icon <project/#channel> [<icon>] [--color <color>] [--reset]` (a part left out stays, `default` clears it;
 `ch icon --list` prints the names and needs no daemon; `ls` notes a chosen look as `[icon · color]`),

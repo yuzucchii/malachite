@@ -329,6 +329,11 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
             Response::Diff(blocking(move || rt.repo.diff(&changeset).map_err(vcs_err)).await?)
         }
         Request::Merge { category, branch, into } => return crate::merges::merge(core, category, branch, into).await,
+        Request::ImportT3 { source, path_map, create_projects, only, dry_run } => {
+            let c = core.clone();
+            let opts = crate::import_t3::Opts { source, path_map, create_projects, only, dry_run };
+            Response::T3Imported(detached(async move { crate::import_t3::run(&c, opts).await }).await?)
+        }
         Request::ExportGit { category, branch } => {
             let cat = core.category(category)?;
             let rt = core.cat_rt(category)?;

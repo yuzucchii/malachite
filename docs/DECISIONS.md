@@ -1705,3 +1705,15 @@ first design. Numbers 200 and up are reserved for the providers work.
 361. **A transient provider failure pauses and continues like a rate limit** (a dropped connection, a stream that
      stopped, 500/502/503/504/520-524/529): "Paused: the provider broke off (…). Resumes at …", 1, 2, then 4 minutes,
      then the turn fails as before. Refusals (401/402/403/404) and other errors still fail at once.
+362. **T3 Code history comes in as a `#t3` forum per project** (`Request::ImportT3`, `mlc import t3`, capability
+     `import.t3`, `mlc_protocol::history`, `mlc-daemon/src/import_t3.rs`). The T3 database is only read. A T3 project
+     goes to the project with the same root (after `--map FROM=TO`, for T3 on Windows and mlcd on Linux), or with
+     `--create-projects` to a new one when the directory exists; otherwise it is reported as skipped. Each live T3
+     thread is a post (tags: `t3`, provider, model, `archived`, `subagent`); user messages stay a person's, the turn
+     items up to the next assistant text form one agent message (reasoning, tool call/result pairs for commands, file
+     changes, tools, web searches and sub-agents), compactions and notices are system messages, checkpoints are
+     dropped; tool output is kept to 8 KB and diffs to 16 KB (head and tail). The answers are signed by one offline
+     agent per project, `@t3` (`custom:mock`, `Stopped`, room = the forum, a branch that does not exist), so a restart
+     never brings it online and a post in an imported thread reaches no agent. Ids are T3-derived ULIDs (time = the T3
+     time, random part = blake3 of the T3 id): a second run skips the posts it wrote and history keeps its order.
+     `mlc import` gets a 2-hour one-shot deadline (`--for` still bounds it).

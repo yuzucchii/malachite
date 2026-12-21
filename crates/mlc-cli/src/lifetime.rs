@@ -137,9 +137,14 @@ pub fn kind_of(cmd: &Cmd) -> Kind {
         Cmd::Providers {
             cmd: crate::cli::ProvidersCmd::EnableApi { .. },
         } => Kind::OneShot(ENABLE_API_TIMEOUT),
+        // An import of a large history takes minutes; --for still bounds it.
+        Cmd::Import { .. } => Kind::OneShot(IMPORT_TIMEOUT),
         _ => Kind::OneShot(one_shot_deadline()),
     }
 }
+
+/// `mlc import`: copying a long history (T3 Code: about a thousand threads) runs for minutes.
+pub const IMPORT_TIMEOUT: Duration = Duration::from_secs(2 * 3600);
 
 /// `mlc providers enable-api`: the daemon follows Google's operation for up to 2 minutes.
 pub const ENABLE_API_TIMEOUT: Duration = Duration::from_secs(180);

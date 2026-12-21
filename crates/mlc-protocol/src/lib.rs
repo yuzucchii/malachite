@@ -47,6 +47,7 @@ pub mod capability;
 pub mod cron;
 pub mod decision;
 pub mod files;
+pub mod history;
 pub mod ids;
 pub mod keys;
 pub mod locks;

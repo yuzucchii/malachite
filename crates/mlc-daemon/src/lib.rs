@@ -41,6 +41,7 @@ mod google; // gemini.md §5: hosted:google-cloud, the Google sign-in
 mod resume; // turns a daemon restart cut short continue by themselves
 mod gate; // skills spec §7: the permission gate (dedupe, deny memo, retry stop)
 mod guardrails; // providers §7: which preset an agent runs with
+mod import_t3; // T3 Code history into a #t3 forum per project (mlc_protocol::history)
 /// Automatic storage upkeep. Public only so its schedule can be tested (`tests/gc.rs`).
 #[doc(hidden)]
 pub mod gc;

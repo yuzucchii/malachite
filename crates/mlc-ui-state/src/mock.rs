@@ -635,6 +635,8 @@ impl MockInner {
             }
             Request::VcsStatus { branch, .. } => Response::FolderChanges(FolderChanges { branch: branch.unwrap_or_else(|| "main".into()), ..Default::default() }),
             Request::VcsCommit { branch, .. } => Response::PersonCommitted(PersonCommit { branch: branch.unwrap_or_else(|| "main".into()), ..Default::default() }),
+            // The mock has no T3 database to read: it imports nothing.
+            Request::ImportT3 { dry_run, .. } => Response::T3Imported(mlc_protocol::history::T3ImportReport { dry_run, projects: Vec::new() }),
             Request::ExportGit { branch, .. } => {
                 let branch = branch.unwrap_or_else(|| "main".into());
                 Response::Exported { sha: "0".repeat(40), git_ref: format!("refs/heads/malachite/{branch}") }
