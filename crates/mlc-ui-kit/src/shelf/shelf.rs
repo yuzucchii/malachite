@@ -6,6 +6,7 @@ use super::detail;
 use super::look::BookLook;
 use super::model::{Risk, SkillView};
 use super::palette::{self, black, mix, white};
+use crate::scroll::{ScrollExt, UniformListScrollExt};
 use crate::tooltip::Tooltip;
 use gpui::prelude::*;
 use gpui::*;
@@ -482,14 +483,15 @@ impl Render for Shelf {
 
         let body: AnyElement = if narrow {
             let rows = div().flex().flex_row().child(make_row(self, 0, cx));
-            div().id("shelf-scroll").overflow_x_scroll().w(px(w)).h(px(ROW_H)).child(rows).into_any_element()
+            // A single row that scrolls sideways: a strip, so a vertical wheel pans it too and passes on at its ends.
+            div().w(px(w)).h(px(ROW_H)).scroll_x("shelf-scroll").wheel_pans().child(rows).into_any_element()
         } else {
             uniform_list(
                 "shelf-rows",
                 rows_total,
                 cx.processor(move |this, range: std::ops::Range<usize>, _w, cx| range.map(|r| make_row(this, r, cx)).collect::<Vec<_>>()),
             )
-            .track_scroll(&self.scroll)
+            .guard_scroll(&self.scroll)
             .w(px(w))
             .h(px(case_h - 2.0))
             .into_any_element()

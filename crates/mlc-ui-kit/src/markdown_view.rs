@@ -12,6 +12,7 @@ use crate::{
     code_block::CodeBlock,
     display::Divider,
     markdown::{Block, CodeHighlight, ListItem, MarkdownDoc, RichText},
+    scroll::ScrollExt,
 };
 
 type LinkHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
@@ -249,16 +250,17 @@ fn render_table(header: &[RichText], rows: &[Vec<RichText>], ctx: &Ctx) -> AnyEl
                     .children(cell.map(|rt| render_rich(rt, ctx)))
             }))
     };
-    // Give wide tables a local scroll viewport, keeping the message at its reading width.
+    // Give wide tables a local scroll viewport, keeping the message at its reading width. A sideways scroller
+    // inside a vertical page: a vertical wheel over it scrolls the page (docs/specs/scroll.md). The id is taken
+    // here, before the rows draw, so the counter hands out the same numbers it did before.
     div()
-        .id(ctx.next_id("md-table"))
         .flex()
         .w_full()
         .min_w_0()
         .border_1()
         .border_color(c.border)
         .rounded(ctx.theme.metrics.radius_sm)
-        .overflow_x_scroll()
+        .scroll_x(ctx.next_id("md-table"))
         .text_size(ctx.theme.metrics.text_sm)
         .line_height(ctx.theme.metrics.text_sm + px(7.))
         .child(

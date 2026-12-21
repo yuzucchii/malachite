@@ -11,6 +11,7 @@ use mlc_ui_theme::ActiveTheme;
 
 use crate::Tooltip;
 use crate::button::focus_ring;
+use crate::scroll::UniformListScrollExt;
 
 type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 type MouseDownHandler = Rc<dyn Fn(&MouseDownEvent, &mut Window, &mut App)>;
@@ -902,7 +903,7 @@ impl Render for Select {
                         .collect::<Vec<_>>()
                 }),
             )
-            .track_scroll(&self.scroll)
+            .guard_scroll(&self.scroll)
             .h(height)
             .w_full();
             let anchor = if above { Anchor::BottomLeft } else { Anchor::TopLeft };

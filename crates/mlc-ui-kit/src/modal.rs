@@ -11,6 +11,7 @@ use mlc_ui_theme::ActiveTheme;
 
 use crate::Tooltip;
 use crate::button::{IconButton, focus_ring};
+use crate::scroll::ScrollExt;
 
 actions!(mlc_kit, [Cancel, Confirm]);
 
@@ -390,9 +391,9 @@ impl RenderOnce for Modal {
                     .flex_1()
                     .min_h_0()
                     .child(
+                        // The body scrolls only under a header (the header-less command palette has lists of its
+                        // own and clips). A scroller in a scroller (a TextArea in a form) is arbitrated.
                         div()
-                            .id("modal-body")
-                            .track_scroll(&body_scroll)
                             .flex_1()
                             .flex()
                             .flex_col()
@@ -401,7 +402,8 @@ impl RenderOnce for Modal {
                             .gap(if compact { px(12.) } else { t.metrics.gap_lg })
                             .px(pad)
                             .py(if !has_header || compact { px(12.) } else { px(20.) })
-                            .overflow_y_scroll()
+                            .scroll_axes("modal-body", false, has_header)
+                            .track_scroll(&body_scroll)
                             .when(!has_header, |d| d.overflow_hidden())
                             .children(fields),
                     )
@@ -686,19 +688,20 @@ impl RenderOnce for Menu {
                 .into_any_element(),
             MenuEntry::Separator => div().my(px(4.)).h(px(1.)).bg(c.border).into_any_element(),
         });
+        // A popover: `.occlude()` keeps the page behind it from scrolling, and the menu scrolls alone when it is
+        // taller than the window (docs/specs/scroll.md).
         let menu = div()
-            .id(self.id)
-            .role(gpui::Role::Menu)
             .occlude()
             .flex()
             .flex_col()
             .min_w(self.min_width.min(available_width))
             .max_w(available_width)
             .max_h((viewport.height - px(16.)).max(px(0.)))
-            .overflow_y_scroll()
             .p(px(4.))
             .text_size(t.metrics.text_sm)
             .font_family(t.fonts.ui.clone())
+            .scroll_y(self.id)
+            .role(gpui::Role::Menu)
             .when_some(dismiss, |d, f| d.on_mouse_down_out(move |_, window, cx| f(&(), window, cx)))
             .children(rows);
         crate::corner::surface(menu)

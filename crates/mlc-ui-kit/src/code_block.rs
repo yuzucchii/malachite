@@ -10,6 +10,7 @@ use crate::{
     copy_button::CopyButton,
     highlight::{self, SyntaxSpan, SyntaxToken},
     icons,
+    scroll::ScrollExt,
     tooltip::Tooltip,
 };
 
@@ -446,12 +447,16 @@ impl RenderOnce for CodeBlock {
                 )
             })
             .child(
+                // The body scrolls sideways with `.nowrap()` and vertically with `.max_height(..)`. It is arbitrated
+                // (docs/specs/scroll.md): a block inside a page, a transcript or a card moves alone, and passes the
+                // wheel on at its end, and a vertical wheel over a nowrap block that has no height cap scrolls the
+                // page (`scroll_axes` restricts a one-axis box to its own axis).
                 div()
-                    .id(scroll_id)
                     .w_full()
                     .min_w_0()
-                    .when(!self.wrap, |d| d.flex().overflow_x_scroll())
-                    .when_some(self.max_height, |d, h| d.max_h(h).overflow_y_scroll())
+                    .when(!self.wrap, |d| d.flex())
+                    .when_some(self.max_height, |d, h| d.max_h(h))
+                    .scroll_axes(scroll_id, !self.wrap, self.max_height.is_some())
                     .child(div().when(!self.wrap, |d| d.flex_none().min_w(gpui::relative(1.))).child(body)),
             )
     }

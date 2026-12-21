@@ -10,6 +10,7 @@ use crate::button::{Button, ButtonSize, ButtonVariant, IconButton};
 use crate::copy_button::CopyButton;
 use crate::display::Chip;
 use crate::risk_badge::{Risk as BadgeRisk, RiskBadge};
+use crate::scroll::ScrollExt;
 use gpui::prelude::*;
 use gpui::*;
 use mlc_ui_theme::{Appearance, Theme, icons};
@@ -203,7 +204,7 @@ pub fn card_overlay(shelf: &Shelf, sel: usize, t: &Theme, cx: &mut Context<Shelf
                 .border_color(c.border_strong)
                 .shadow(vec![BoxShadow::new(px(0.), px(12.), black(if dark { 0.5 } else { 0.18 })).blur_radius(px(32.)), BoxShadow::new(px(0.), px(2.), black(if dark { 0.35 } else { 0.08 })).blur_radius(px(4.))])
                 .child(head)
-                .child(div().id("skill-card-body").flex_1().min_h_0().overflow_y_scroll().child(body))
+                .child(div().flex_1().min_h_0().scroll_y("skill-card-body").child(body))
                 .when(sk.can_approve() || sk.can_deny() || sk.can_load() || sk.can_override(), |d| d.child(actions)),
         )
 }

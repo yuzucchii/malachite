@@ -22,6 +22,8 @@ use gpui::{
 };
 use mlc_ui_theme::ActiveTheme as _;
 
+use crate::scroll::ScrollExt;
+
 /// Gap between tiles and cards, in px.
 pub const GAP: f32 = 8.;
 
@@ -231,14 +233,13 @@ impl RenderOnce for ItemCollection {
             _ => div().flex_basis(px(view.min_width())).flex_grow(1.).flex_shrink(1.).min_w(px(0.)).max_w_full().child(item),
         });
         div()
-            .id(self.id)
             .relative()
             .flex()
             .flex_1()
             .min_h_0()
             .w_full()
             .gap(px(if view.is_wrapped() { GAP } else { 4. }))
-            .overflow_y_scroll()
+            .scroll_y(self.id)
             .when_some(scroll, |d, handle| d.track_scroll(&handle))
             .when(view.is_wrapped(), |d| d.flex_row().flex_wrap().content_start().items_start().pb(px(GAP)))
             .when(!view.is_wrapped(), |d| d.flex_col())
