@@ -607,8 +607,9 @@ operable by keyboard, and have a focus ring.
 
 **Not done / follow-ups.** Per-widget-kind overrides. The fullscreen, wrench, corners and dots glyphs are written in
 `dock/header.rs` because `mlc-ui-theme/src/icons.rs` does not have them yet (a test checks them against the bundled font);
-move them there. The editor's list is a plain scroll container (`header-editor-rows`), to convert with the kit's scroll
-primitive like the others.
+move them there. Two plain scroll containers are left for the scroll work: the tab strip (`overflow_x_scroll`, moved
+into `dock/header.rs` unchanged) and the editor's list (`header-editor-rows`); the workspace crate cannot use the kit's
+scroll primitive (layering: it depends only on the theme), so whoever converts them decides where the primitive lives.
 
 #### 3.4.2 Chrome numbers
 
