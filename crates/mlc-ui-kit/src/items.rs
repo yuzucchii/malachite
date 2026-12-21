@@ -357,6 +357,39 @@ mod scroll_tests {
         }
     }
 
+    /// An agent card with a long command to approve, a skill card with a log: an item that scrolls inside the
+    /// collection, which scrolls inside the page.
+    #[gpui::test]
+    fn a_scroller_inside_an_item_moves_alone_and_the_collection_gets_the_wheel_at_its_end(cx: &mut TestAppContext) {
+        let (items, inner, pg) = (ScrollHandle::new(), ScrollHandle::new(), ScrollHandle::new());
+        let (it, inn, pgh) = (items.clone(), inner.clone(), pg.clone());
+        let (_, cx) = open(cx, move |_, _| {
+            let rows = (0..10)
+                .map(|i| match i {
+                    // The first item is 120 px tall: a 100 px viewport of 400 px of command text, and 20 px of margin.
+                    0 => div().h(px(120.)).child(div().h(px(100.)).w_full().scroll_y("command").track_scroll(&inn).child(div().h(px(400.)))).into_any_element(),
+                    _ => div().h(px(120.)).into_any_element(),
+                })
+                .collect();
+            div()
+                .size(px(300.))
+                .scroll_y("page")
+                .track_scroll(&pgh)
+                .child(div().h(px(50.)))
+                .child(div().h(px(200.)).flex().flex_col().child(ItemCollection::new("items", ItemView::List, rows).track_scroll(&it)))
+                .child(div().h(px(800.)))
+                .into_any_element()
+        });
+        // The command box is the first thing in the collection: y 50..150.
+        cx.simulate_event(wheel(100., 100., -40.));
+        assert_eq!((y(&inner), y(&items), y(&pg)), (-40., 0., 0.), "the command box moves alone");
+        cx.simulate_event(wheel(100., 100., -9000.));
+        assert_eq!((y(&inner), y(&items), y(&pg)), (-300., 0., 0.), "to its end, and still alone");
+        pause(cx);
+        cx.simulate_event(wheel(100., 100., -30.));
+        assert_eq!((y(&inner), y(&items), y(&pg)), (-300., -30., 0.), "at its end the collection gets the wheel, not the page");
+    }
+
     #[gpui::test]
     fn a_collection_keeps_its_scroll_when_it_is_redrawn_and_reveals_items_for_the_keyboard(cx: &mut TestAppContext) {
         let (items, pg) = (ScrollHandle::new(), ScrollHandle::new());
