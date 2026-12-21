@@ -692,3 +692,26 @@ fn the_active_tab_of_a_long_strip_is_scrolled_into_view(cx: &mut gpui::TestAppCo
         );
     }
 }
+
+#[gpui::test]
+fn shift_f10_on_the_focused_tab_asks_for_its_menu_under_the_header(cx: &mut gpui::TestAppContext) {
+    let mut f = setup(cx, &kinds(), one_pane(&["a", "b"]), 900., 600.);
+    let p = pane(&mut f, 0);
+    // Focus the active chip with a press that ends elsewhere (no click), then the menu key.
+    let chip = centre(&mut f, "dock-tab:a #0");
+    let none = Modifiers::none();
+    f.vcx.simulate_mouse_down(chip, MouseButton::Left, none);
+    f.vcx.simulate_mouse_move(point(px(500.), px(400.)), MouseButton::Left, none);
+    f.vcx.simulate_mouse_up(point(px(500.), px(400.)), MouseButton::Left, none);
+    f.vcx.run_until_parked();
+    let (seen, _sub) = events(&mut f);
+    press(&mut f, "shift-f10");
+    let bar = bounds(&mut f, format!("dock-bar:{p}")).unwrap();
+    let tab = f.read(|d, _| d.active_tab()).unwrap();
+    let position = seen.borrow().iter().find_map(|e| match e {
+        DockEvent::TabMenu { tab: t, position } if *t == tab => Some(*position),
+        _ => None,
+    });
+    let position = position.expect("the keyboard asked for the tab menu");
+    assert!(position.y >= bar.bottom() && position.x >= bar.left() && position.x <= bar.right(), "{position:?} is not under the header {bar:?}");
+}

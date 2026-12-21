@@ -207,6 +207,17 @@ impl Element for HeaderRow {
     }
 }
 
+/// Shift+F10 or the Menu key, without other modifiers: the context menu of the focused element (the
+/// same keys as the app's menus).
+pub(super) fn is_context_key(ev: &gpui::KeyDownEvent) -> bool {
+    let m = ev.keystroke.modifiers;
+    !m.alt
+        && !m.control
+        && !m.platform
+        && !m.function
+        && matches!((m.shift, ev.keystroke.key.as_str()), (true, "f10") | (false, "contextmenu" | "menu"))
+}
+
 /// A control inside the header: it must not start a drag of the header.
 pub(super) fn control(el: impl IntoElement) -> gpui::Div {
     div().flex().flex_none().items_center().h_full().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(el)
@@ -282,6 +293,14 @@ impl Dock {
                 self.open_header_editor(pane, window, cx);
             }
             None => {}
+        }
+    }
+
+    /// Where a menu opened from the keyboard on the header of `pane` goes: just under its left end.
+    pub(super) fn header_anchor(&self, pane: PaneId) -> Point<Pixels> {
+        match self.header_bounds.borrow().get(&pane.0) {
+            Some(b) => point(b.left() + px(16.), b.bottom() + px(2.)),
+            None => point(px(16.), px(TAB_BAR_HEIGHT)),
         }
     }
 
@@ -396,6 +415,7 @@ impl Dock {
         }
 
         let editor_here = self.header_editor.as_ref().is_some_and(|e| e.pane == pane_id);
+        let header_bounds = self.header_bounds.clone();
         let header_hover = c.hover.opacity(0.5);
         div()
             .id(("tab-bar", pane_id.0))
@@ -424,6 +444,16 @@ impl Dock {
                 d.on_drag(WidgetDrag::Pane { dock: dock_id, pane: pane_id, title }, ghost)
             })
             .child(HeaderRow::new(items, arrows_allowed))
+            .child(
+                gpui::canvas(
+                    move |bounds, _, _| {
+                        header_bounds.borrow_mut().insert(pane_id.0, bounds);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            )
             .when(menu_open, |d| d.child(self.render_add_menu(pane_id, t, window, cx)))
             .when(editor_here, |d| d.child(self.render_header_editor(pane_id, t, window, cx)))
     }

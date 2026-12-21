@@ -597,7 +597,7 @@ was away), and saves on every change from either editor. The mock keeps arbitrar
 
 **Editing.** Three entry points, one value, live: (1) a secondary click on a header (not on a tab chip) asks for the
 view's tab menu (`DockEvent::TabMenu`, as a click on a chip does; an empty pane opens the editor directly), and the tab
-menu has "Customize header…"; (2) the dock's editor (`dock/header_editor.rs`), a popover under that header: one row per
+menu has "Customize header…" (Shift+F10 or the Menu key on the focused tab opens the same menu under the header); (2) the dock's editor (`dock/header_editor.rs`), a popover under that header: one row per
 button with a switch and move up / move down (the grip has no move buttons), the double-click switch, "Reset to default",
 Done, a preview strip, Escape or a click outside closes it and focus returns where it was; (3) Settings > Layout >
 "Widget header" (the same rows, with a sentence per button, the preview, the switch and the reset). The preview is

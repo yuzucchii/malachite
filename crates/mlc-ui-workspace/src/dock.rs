@@ -42,8 +42,9 @@ pub enum DockEvent {
     WidgetClosed(EntityId),
     /// A tab (live or hidden) was removed from the dock.
     TabClosed(TabId),
-    /// Secondary click on a tab, or on the rest of a pane's header (the pane's view is already
-    /// active): the app shows its tab menu at `position` (window coordinates).
+    /// Secondary click on a tab, or on the rest of a pane's header, or Shift+F10 / the Menu key on the
+    /// focused tab (the pane's view is already active): the app shows its tab menu at `position`
+    /// (window coordinates; under the header for the keyboard).
     TabMenu { tab: TabId, position: Point<Pixels> },
     /// The person changed the header buttons in the dock's own editor ("Customize header"): persist
     /// them. Not emitted for [`Dock::set_header_prefs`], which the app calls itself.
@@ -322,6 +323,8 @@ pub struct Dock {
     dragging: Option<PaneId>,
     /// Last painted size of every pane (the drag ghost is as big as the widget it carries).
     pane_sizes: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<u64, gpui::Size<Pixels>>>>,
+    /// Last painted bounds of every pane's header (a menu opened from the keyboard anchors under it).
+    header_bounds: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<u64, gpui::Bounds<Pixels>>>>,
     /// Which buttons every pane header shows, in which order, and what a double-click does. Not part
     /// of a saved layout: the app loads it (`ui.pane_header`) and calls [`Dock::set_header_prefs`].
     header: PaneHeaderPrefs,
@@ -356,6 +359,7 @@ impl Dock {
             drop_is_pane: false,
             dragging: None,
             pane_sizes: Default::default(),
+            header_bounds: Default::default(),
             header: PaneHeaderPrefs::default(),
             header_editor: None,
         }
@@ -1246,6 +1250,13 @@ impl Dock {
                     .aria_description("Use Left and Right to switch tabs. Press Enter to focus the view.")
                     .focus_visible(move |s| s.bg(selected).border_color(accent).text_color(accent))
                     .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
+                        // Shift+F10 / the Menu key: the tab menu, under the header (never at the pointer).
+                        if header::is_context_key(ev) {
+                            cx.stop_propagation();
+                            let position = this.header_anchor(pane);
+                            cx.emit(DockEvent::TabMenu { tab: tab_id, position });
+                            return;
+                        }
                         if ev.keystroke.modifiers.modified() {
                             return;
                         }
