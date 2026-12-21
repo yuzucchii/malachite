@@ -372,6 +372,58 @@ fn make_daemon_editor_stays_ordered_at_every_size(cx: &mut TestAppContext) {
     found.assert_clean("the Processes widget with the Make daemon editor open");
 }
 
+// ───────────────────────────── scrolling still works ─────────────────────────────
+
+fn wheel(at: gpui::Point<gpui::Pixels>, dy: f32) -> gpui::ScrollEvent {
+    gpui::ScrollEvent {
+        position: at,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(dy))),
+        modifiers: gpui::Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+        ..Default::default()
+    }
+}
+
+/// The wheel moves the table's rows and the "Needs you" cards, each only when the pointer is over
+/// it, in a plain pane, a cached pane and a dock (the table is a container query's child, drawn
+/// through the dock's cached view).
+#[gpui::test]
+fn the_wheel_scrolls_the_table_and_the_cards(cx: &mut TestAppContext) {
+    let (_store, state) = fixture(cx, Scenario::DEMO);
+    for host in ["pane", "cached", "dock"] {
+        let mut rig = match host {
+            "pane" => support::mount_pane(cx, false, build(state.clone())).0,
+            "cached" => support::mount_pane(cx, true, build(state.clone())).0,
+            _ => support::mount_dock(cx, "processes", state.clone()),
+        };
+        // 600 px high: the cards need more than their half, the table more than its box.
+        rig.resize(900., 600.);
+        let list = rig.region("sz-list-box").unwrap();
+        let row = |rig: &mut Rig<'_>| {
+            let row = rig.region("sz-row-0").unwrap_or_else(|| panic!("{host}: row 0 is not drawn"));
+            row.top() - rig.region("sz-list-box").unwrap().top()
+        };
+        let card = |rig: &mut Rig<'_>| {
+            let card = rig.region("sz-att-card-0").unwrap_or_else(|| panic!("{host}: card 0 is not drawn"));
+            card.top() - rig.region("sz-attention").unwrap().top()
+        };
+        assert_eq!(row(&mut rig), 0., "{host}: the table starts at its first row");
+        let before_card = card(&mut rig);
+
+        // Less than a row (32 px): row 0 is still drawn (the list only draws the rows in view).
+        rig.cx.simulate_event(wheel(list.bounds.center(), -20.));
+        rig.cx.run_until_parked();
+        assert_eq!(row(&mut rig), -20., "{host}: the wheel over the table moved its rows");
+        assert_eq!(card(&mut rig), before_card, "{host}: ... and not the cards");
+
+        let att = rig.region("sz-attention").unwrap();
+        rig.cx.simulate_event(wheel(att.bounds.center(), -30.));
+        rig.cx.run_until_parked();
+        assert_eq!(card(&mut rig), before_card - 30., "{host}: the wheel over the cards moved the cards");
+        assert_eq!(row(&mut rig), -20., "{host}: ... and not the table");
+    }
+}
+
 // ───────────────────────────── the first frame after a resize ─────────────────────────────
 
 /// The first frame drawn at the new size must already be right: nothing may wait for a measurement

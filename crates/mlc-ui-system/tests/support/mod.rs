@@ -2,25 +2,32 @@
 //!
 //! A widget is mounted in a window the way the app mounts it ([`mount_pane`]: a clipping pane
 //! with a cached or plain view; [`mount_dock`]: a real `Dock` split with the widget in the left
-//! pane), the window or the divider is resized, and the regions the widget tagged with
-//! `debug_selector(..)` are read back and checked: stacked regions must be ordered and
-//! disjoint, a region must lie inside its parent, siblings in a row must not collide.
+//! pane), the window or the divider is resized ([`Rig::resize`], [`Rig::drag_divider`]), and the
+//! regions the widget tagged with `debug_selector(..)` are read back and checked: stacked regions
+//! must be ordered and disjoint, a region must lie inside its parent, siblings in a row must not
+//! collide.
 //!
-//! Nothing here knows the widget under test. Tag the regions in the widget, give the sweep their
-//! names, and call the checks; every check records a [`Findings`] entry instead of panicking at
-//! the first one, so a sweep over many sizes reports every violation at once.
+//! * [`Rig::resize_first_frame`] keeps only the FIRST frame drawn at the new size: it is the one
+//!   that shows a layout which waits for a measurement (the one-frame-late pattern) with the
+//!   layout of the old size. The test platform otherwise draws the follow-up frames inside the
+//!   same call, so a settled sweep cannot see it.
+//! * Every check records a [`Findings`] entry instead of panicking at the first one, so a sweep over
+//!   many sizes reports every violation at once (`SWEEP_PER_KIND=<n>` prints more of them).
+//!
+//! Nothing here knows the widget under test. Tag the regions in the widget (`debug_selector` costs
+//! nothing in release builds), give the sweep their names, and call the checks.
 //!
 //! ```ignore
-//! let mut rig = support::mount_dock(cx, "processes", Value::Null);
+//! let (mut rig, _widget) = support::mount_pane(cx, true, |window, cx| cx.new(|cx| MyWidget::new(window, cx)));
 //! let mut found = support::Findings::default();
 //! for (w, h) in support::sizes(&[1000., 360.], &[600., 300.]) {
 //!     rig.resize(w, h);
-//!     let root = rig.region("sz-processes").unwrap();
-//!     let parts = rig.regions(&["sz-header", "sz-attention", "sz-body"]);
+//!     let root = rig.region("my-root").unwrap();
+//!     let parts = rig.regions(&["my-header", "my-body"]);
 //!     found.stacked(&format!("{w}x{h}"), &parts);
 //!     for p in &parts { found.inside(&format!("{w}x{h}"), p, &root); }
 //! }
-//! found.assert_clean("processes layout");
+//! found.assert_clean("my widget");
 //! ```
 
 use gpui::{
