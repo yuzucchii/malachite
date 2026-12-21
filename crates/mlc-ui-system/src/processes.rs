@@ -19,8 +19,9 @@ use crate::format::{
 use crate::glyph;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, AnyView, App, ClipboardItem, Context, Entity, FocusHandle, FontWeight, Hsla, Pixels, SharedString,
-    StyleRefinement, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, div, px, relative, uniform_list,
+    AnyElement, AnyView, App, ClipboardItem, Context, Div, Entity, EntityId, FocusHandle, FontWeight, Hsla, Pixels, SharedString, Size,
+    Stateful, StyleRefinement, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, container_query, div, px, relative,
+    uniform_list,
 };
 use mlc_protocol::subzero::{BudgetUsage, LifetimeKind, ProcInfo, ProcKey, ProcOwner, ProcState};
 use mlc_protocol::{AgentId, now_ms};
@@ -146,6 +147,9 @@ fn owner_glyph(owner: &ProcOwner) -> &'static str {
 /// Row height at the theme's text size (never below [`ROW_HEIGHT`]).
 fn row_height(t: &Theme) -> Pixels { px(ROW_HEIGHT).max(t.metrics.text_sm + px(19.)) }
 
+/// Height of the table's column header at the theme's text size.
+fn colhead_height(t: &Theme) -> Pixels { px(24.).max(t.metrics.text_xs + px(10.)) }
+
 // ───────────────────────────── table columns ─────────────────────────────
 
 // Column widths in px at text size 12 (scaled up with larger text).
@@ -158,6 +162,8 @@ const W_STATE: f32 = 76.;
 const W_KILL: f32 = 24.;
 /// The command column never gets narrower than this to make room for optional columns.
 const MIN_COMMAND: f32 = 140.;
+/// Below this the time column gives way too (only a few characters of the command would show).
+const TINY_COMMAND: f32 = 64.;
 const COL_GAP: f32 = 8.;
 /// Left inset of the list rows (the right one is the scrollbar's [`INSET`]).
 const LIST_LEFT: f32 = 10.;
@@ -165,47 +171,55 @@ const LIST_LEFT: f32 = 10.;
 const ROW_PAD: f32 = 6.;
 
 /// Which optional columns the process table shows. They are dropped (lifetime first,
-/// CPU last) when the list is too narrow to show them beside a readable command; the
-/// row tooltip always has everything.
+/// CPU last, then the time) when the list is too narrow to show them beside a readable
+/// command; the row tooltip always has everything.
+///
+/// The set is a pure function of the width the layout gave the widget ([`Columns::fit`]),
+/// evaluated in the same frame by a `container_query`, so no frame ever draws rows with the
+/// columns of another width.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Columns {
     lifetime: bool,
     state: bool,
     mem: bool,
     cpu: bool,
+    /// The time column goes only when the command would be left with less than [`TINY_COMMAND`].
+    time: bool,
     /// Text-size scale of the fixed widths.
     scale: f32,
 }
 
 impl Columns {
-    const ALL: Columns = Columns { lifetime: true, state: true, mem: true, cpu: true, scale: 1. };
+    const ALL: Columns = Columns { lifetime: true, state: true, mem: true, cpu: true, time: true, scale: 1. };
 
-    /// The columns that fit a list `width` px wide at text size `text_xs`. Before the
-    /// first layout (`width` 0) everything is shown.
+    /// The columns that fit a list `width` px wide at text size `text_xs`.
     fn fit(width: f32, text_xs: f32) -> Self {
         let scale = (text_xs / 12.).max(1.);
         let all = Columns { scale, ..Self::ALL };
-        if width <= 0. {
-            return all;
-        }
         let candidates = [
             all,
             Columns { lifetime: false, ..all },
             Columns { lifetime: false, state: false, ..all },
             Columns { lifetime: false, state: false, mem: false, ..all },
         ];
-        candidates
-            .into_iter()
-            .find(|c| c.needed() <= width)
-            .unwrap_or(Columns { lifetime: false, state: false, mem: false, cpu: false, scale })
+        let narrowest = Columns { lifetime: false, state: false, mem: false, cpu: false, ..all };
+        candidates.into_iter().find(|c| c.needed() <= width).unwrap_or(Columns {
+            // Even the time alone leaves a command a few characters wide: the time goes too.
+            time: narrowest.needed_with(TINY_COMMAND) <= width,
+            ..narrowest
+        })
     }
 
     /// Width a row needs to show these columns with the minimum command width.
-    fn needed(&self) -> f32 {
-        let optional = [(self.lifetime, W_LIFETIME), (self.state, W_STATE), (self.mem, W_MEM), (self.cpu, W_CPU)];
+    fn needed(&self) -> f32 { self.needed_with(MIN_COMMAND) }
+
+    /// Width a row needs to show these columns beside a command `command` px wide.
+    fn needed_with(&self, command: f32) -> f32 {
+        let optional =
+            [(self.lifetime, W_LIFETIME), (self.state, W_STATE), (self.mem, W_MEM), (self.cpu, W_CPU), (self.time, W_TIME)];
         let shown = optional.iter().filter(|(on, _)| *on);
-        let n = 4 + shown.clone().count();
-        let widths = W_DOT + MIN_COMMAND + W_TIME + W_KILL + shown.map(|(_, w)| w).sum::<f32>();
+        let n = 3 + shown.clone().count();
+        let widths = W_DOT + command + W_KILL + shown.map(|(_, w)| w).sum::<f32>();
         LIST_LEFT + INSET + ROW_PAD * 2. + widths * self.scale + COL_GAP * (n - 1) as f32
     }
 
@@ -245,7 +259,7 @@ impl BudgetMeter {
     pub fn store(&self) -> &Entity<AppStore> { &self.store }
 }
 
-fn meter(label: &'static str, value: String, frac: Option<f32>, t: &Theme) -> impl IntoElement {
+fn meter(key: &'static str, label: &'static str, value: String, frac: Option<f32>, t: &Theme) -> impl IntoElement {
     let c = &t.colors;
     let color = match frac {
         Some(f) if f >= 0.95 => c.danger,
@@ -253,6 +267,7 @@ fn meter(label: &'static str, value: String, frac: Option<f32>, t: &Theme) -> im
         _ => c.accent,
     };
     div()
+        .debug_selector(move || format!("sz-meter-{key}"))
         .flex()
         .flex_col()
         .flex_1()
@@ -264,11 +279,30 @@ fn meter(label: &'static str, value: String, frac: Option<f32>, t: &Theme) -> im
                 .items_center()
                 .gap(px(6.))
                 .text_size(t.metrics.text_xs)
-                .child(div().flex_none().text_color(c.text_muted).font_weight(FontWeight::MEDIUM).child(label))
-                .child(div().flex_1().min_w_0().text_right().text_color(c.text_faint).truncate().child(value)),
+                .child(
+                    // Shrinks (and ends in an ellipsis) before it can spill out of its column.
+                    div()
+                        .debug_selector(move || format!("sz-meter-{key}-label"))
+                        .min_w_0()
+                        .truncate()
+                        .text_color(c.text_muted)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || format!("sz-meter-{key}-value"))
+                        .flex_1()
+                        .min_w_0()
+                        .text_right()
+                        .text_color(c.text_faint)
+                        .truncate()
+                        .child(value),
+                ),
         )
         .child(
             div()
+                .debug_selector(move || format!("sz-meter-{key}-bar"))
                 .h(px(5.))
                 .w_full()
                 .rounded_full()
@@ -283,6 +317,7 @@ impl Render for BudgetMeter {
         let (budget, cpu, mem) = &self.snapshot;
         let row = div()
             .id("sz-budget")
+            .debug_selector(|| "sz-budget".into())
             .role(gpui::Role::Group)
             .aria_label("Resource budget")
             .size_full()
@@ -296,18 +331,26 @@ impl Render for BudgetMeter {
         match budget {
             Some(b) => row
                 .child(meter(
+                    "cpu",
                     "CPU",
                     format!("{} / {} cores", format_cores(*cpu), format_cores(b.budget.cpu_cores)),
                     Some(fraction(*cpu as f64, b.budget.cpu_cores as f64)),
                     &t,
                 ))
                 .child(meter(
+                    "ram",
                     "RAM",
                     format!("{} / {}", format_bytes(*mem), format_bytes(b.budget.mem_bytes)),
                     Some(fraction(*mem as f64, b.budget.mem_bytes as f64)),
                     &t,
                 ))
-                .child(meter("GPU memory", format!("budget {} (counted in RAM)", format_bytes(b.budget.gpu_mem_bytes)), None, &t)),
+                .child(meter(
+                    "gpu",
+                    "GPU memory",
+                    format!("budget {} (counted in RAM)", format_bytes(b.budget.gpu_mem_bytes)),
+                    None,
+                    &t,
+                )),
             None => row.child(Label::faint("No budget reported yet.").small()),
         }
     }
@@ -334,8 +377,6 @@ pub struct ProcessesWidget {
     built_from: (u64, u64),
     epoch: u64,
     promote: Option<PromoteEditor>,
-    /// Optional table columns that fit the list's last measured width.
-    columns: Columns,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
@@ -370,7 +411,6 @@ impl ProcessesWidget {
             built_from: (u64::MAX, 0),
             epoch: 0,
             promote: None,
-            columns: Columns::ALL,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
             _subs: subs,
@@ -504,6 +544,7 @@ impl ProcessesWidget {
         Some(
             div()
                 .id("sz-link")
+                .debug_selector(|| "sz-banner".into())
                 .flex()
                 .flex_none()
                 .items_center()
@@ -539,7 +580,10 @@ impl ProcessesWidget {
         )
     }
 
-    fn render_attention(&self, t: &Theme, now: u64, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The "Needs you" section: title and one card per item. It is built without a height rule:
+    /// the page gives it one ([`Page::build`]), since how much room it may take depends on the
+    /// height of the whole widget.
+    fn render_attention(&self, t: &Theme, now: u64, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
         if self.attention.is_empty() {
             return None;
         }
@@ -549,18 +593,17 @@ impl ProcessesWidget {
         Some(
             div()
                 .id("sz-needs-you")
+                .debug_selector(|| "sz-attention".into())
                 .role(gpui::Role::Group)
                 .aria_label(format!("{} processes need you", self.attention.len()))
                 .flex()
-                .flex_none()
                 .flex_col()
                 .gap(px(12.))
                 .px(px(INSET))
                 .pb(px(GAP))
-                .max_h(relative(0.5))
-                .overflow_y_scroll()
                 .child(
                     div()
+                        .debug_selector(|| "sz-att-title".into())
                         .flex()
                         .flex_none()
                         .items_center()
@@ -571,8 +614,7 @@ impl ProcessesWidget {
                         .child(glyph(icons::WARNING, px(16.)))
                         .child(format!("Needs you ({})", self.attention.len())),
                 )
-                .children(cards)
-                .into_any_element(),
+                .children(cards),
         )
     }
 
@@ -594,6 +636,7 @@ impl ProcessesWidget {
         let shown = truncate(&command, ARGV_CHARS);
         div()
             .id(key_id("sz-att", key))
+            .debug_selector(move || format!("sz-att-card-{ix}"))
             .flex()
             .flex_none()
             .flex_col()
@@ -601,6 +644,7 @@ impl ProcessesWidget {
             .when(ix > 0, |d| d.pt(px(12.)).border_t_1().border_color(c.border))
             .child(
                 div()
+                    .debug_selector(move || format!("sz-att-head-{ix}"))
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -608,9 +652,10 @@ impl ProcessesWidget {
                     .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(item.owner_label.clone()))
                     .child(div().flex_none().text_size(t.metrics.text_xs).text_color(tone_color(&tone, t)).child(time.clone())),
             )
-            .child(div().text_size(t.metrics.text_sm).text_color(c.text_muted).child(why))
+            .child(div().debug_selector(move || format!("sz-att-why-{ix}")).text_size(t.metrics.text_sm).text_color(c.text_muted).child(why))
             .child(
                 div()
+                    .debug_selector(move || format!("sz-att-cmd-{ix}"))
                     .flex()
                     .items_center()
                     .gap(px(6.))
@@ -639,6 +684,7 @@ impl ProcessesWidget {
             .child(match editor {
                 Some(e) => self.render_promote_editor(e, t, cx),
                 None => div()
+                    .debug_selector(move || format!("sz-att-actions-{ix}"))
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -725,32 +771,36 @@ impl ProcessesWidget {
         let c = &t.colors;
         let head = |w: f32, selector: &'static str| div().flex_none().w(cols.w(w)).debug_selector(move || selector.into());
         div()
+            .debug_selector(|| "sz-colhead".into())
             .flex()
             .flex_none()
             .items_center()
             .gap(px(COL_GAP))
-            .h(px(24.).max(t.metrics.text_xs + px(10.)))
+            .h(colhead_height(t))
             .pl(px(LIST_LEFT + ROW_PAD))
             .pr(px(INSET + ROW_PAD))
             .text_size(t.metrics.text_xs)
             .font_weight(FontWeight::MEDIUM)
             .text_color(c.text_faint)
-            .child(div().flex_none().w(cols.w(W_DOT)))
-            .child(div().flex_1().min_w_0().truncate().child("Command"))
+            .child(div().debug_selector(|| "sz-col-dot".into()).flex_none().w(cols.w(W_DOT)))
+            .child(div().debug_selector(|| "sz-col-command".into()).flex_1().min_w_0().truncate().child("Command"))
             .when(cols.lifetime, |d| d.child(head(W_LIFETIME, "sz-col-lifetime").child("Lifetime")))
-            .child(head(W_TIME, "sz-col-time").child("Time"))
+            .when(cols.time, |d| d.child(head(W_TIME, "sz-col-time").child("Time")))
             .when(cols.mem, |d| d.child(head(W_MEM, "sz-col-mem").text_right().child("Memory")))
             .when(cols.cpu, |d| d.child(head(W_CPU, "sz-col-cpu").text_right().child("CPU")))
             .when(cols.state, |d| d.child(head(W_STATE, "sz-col-state").child("State")))
-            .child(div().flex_none().w(cols.w(W_KILL)))
+            .child(div().debug_selector(|| "sz-col-kill".into()).flex_none().w(cols.w(W_KILL)))
     }
 
     fn render_empty(t: &Theme) -> AnyElement {
         let c = &t.colors;
         div()
+            .debug_selector(|| "sz-empty".into())
             .flex()
-            .flex_none()
             .flex_col()
+            .flex_shrink(1.)
+            .min_h_0()
+            .overflow_hidden()
             .items_center()
             .gap(px(8.))
             .py(px(32.))
@@ -785,8 +835,14 @@ fn render_rows(
     let end = range.end.min(rows.len());
     // Every row: the list's left inset, the scrollbar's inset on the right, and a rounded
     // hover background inside.
-    let frame = || div().flex().items_center().w_full().h(height).pl(px(LIST_LEFT)).pr(px(INSET));
-    let cell = |w: f32| div().flex_none().w(cols.w(w)).text_size(t.metrics.text_xs);
+    let frame = |ix: usize| {
+        div().debug_selector(move || format!("sz-row-{ix}")).flex().items_center().w_full().h(height).pl(px(LIST_LEFT)).pr(px(INSET))
+    };
+    // A cell is one line of fixed width: text that does not fit ends in an ellipsis. It never wraps
+    // (a taller cell would spill into the next row: the list assumes every row is as tall as the first).
+    let cell = |w: f32, ix: usize, name: &'static str| {
+        div().debug_selector(move || format!("sz-cell-{ix}-{name}")).flex_none().w(cols.w(w)).text_size(t.metrics.text_xs).truncate()
+    };
     rows[start..end]
         .iter()
         .enumerate()
@@ -801,7 +857,7 @@ fn render_rows(
                         _ => c.text_muted,
                     };
                     let noun = if *procs == 1 { "process" } else { "processes" };
-                    frame()
+                    frame(ix)
                         .child(
                             div()
                                 .id(("sz-group", ix))
@@ -824,6 +880,7 @@ fn render_rows(
                                 })
                                 .child(
                                     div()
+                                        .debug_selector(move || format!("sz-cell-{ix}-dot"))
                                         .flex_none()
                                         .w(cols.w(W_DOT))
                                         .text_color(c.text_faint)
@@ -831,6 +888,7 @@ fn render_rows(
                                 )
                                 .child(
                                     div()
+                                        .debug_selector(move || format!("sz-cell-{ix}-command"))
                                         .flex()
                                         .flex_1()
                                         .min_w_0()
@@ -841,13 +899,13 @@ fn render_rows(
                                         .child(div().flex_none().text_size(t.metrics.text_xs).text_color(c.text_faint).child(format!("{procs}"))),
                                 )
                                 .when(cols.mem, |d| {
-                                    d.child(cell(W_MEM).text_right().text_color(c.text_muted).child(format_bytes(*mem_bytes)))
+                                    d.child(cell(W_MEM, ix, "mem").text_right().text_color(c.text_muted).child(format_bytes(*mem_bytes)))
                                 })
                                 .when(cols.cpu, |d| {
-                                    d.child(cell(W_CPU).text_right().text_color(c.text_muted).child(format_cores(*cpu_cores)))
+                                    d.child(cell(W_CPU, ix, "cpu").text_right().text_color(c.text_muted).child(format_cores(*cpu_cores)))
                                 })
-                                .when(cols.state, |d| d.child(cell(W_STATE)))
-                                .child(cell(W_KILL)),
+                                .when(cols.state, |d| d.child(cell(W_STATE, ix, "state")))
+                                .child(cell(W_KILL, ix, "kill")),
                         )
                         .into_any_element()
                 }
@@ -866,10 +924,11 @@ fn render_rows(
                         format_bytes(p.mem_bytes),
                         format_cores(p.cpu_cores)
                     );
-                    frame()
+                    frame(ix)
                         .child(
                             div()
                                 .id(key_id("sz-row", key))
+                                .debug_selector(move || format!("sz-rowbox-{ix}"))
                                 .flex()
                                 .flex_1()
                                 .min_w_0()
@@ -882,6 +941,7 @@ fn render_rows(
                                 .tooltip(Tooltip::text(details))
                                 .child(
                                     div()
+                                        .debug_selector(move || format!("sz-cell-{ix}-dot"))
                                         .flex_none()
                                         .w(cols.w(W_DOT))
                                         .flex()
@@ -890,6 +950,7 @@ fn render_rows(
                                 )
                                 .child(
                                     div()
+                                        .debug_selector(move || format!("sz-cell-{ix}-command"))
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
@@ -899,23 +960,23 @@ fn render_rows(
                                 )
                                 .when(cols.lifetime, |d| {
                                     d.child(
-                                        cell(W_LIFETIME)
+                                        cell(W_LIFETIME, ix, "lifetime")
                                             .text_color(if unbounded { c.warning } else { c.text_faint })
                                             .child(lifetime_label(p.lifetime)),
                                     )
                                 })
-                                .child(cell(W_TIME).text_color(tone_color(&tone, &t)).truncate().child(time))
+                                .when(cols.time, |d| d.child(cell(W_TIME, ix, "time").text_color(tone_color(&tone, &t)).child(time)))
                                 .when(cols.mem, |d| {
-                                    d.child(cell(W_MEM).text_right().text_color(c.text_muted).child(format_bytes(p.mem_bytes)))
+                                    d.child(cell(W_MEM, ix, "mem").text_right().text_color(c.text_muted).child(format_bytes(p.mem_bytes)))
                                 })
                                 .when(cols.cpu, |d| {
-                                    d.child(cell(W_CPU).text_right().text_color(c.text_muted).child(format_cores(p.cpu_cores)))
+                                    d.child(cell(W_CPU, ix, "cpu").text_right().text_color(c.text_muted).child(format_cores(p.cpu_cores)))
                                 })
                                 .when(cols.state, |d| {
-                                    d.child(cell(W_STATE).text_color(state_color(&p.state, &t)).truncate().child(state_label(&p.state)))
+                                    d.child(cell(W_STATE, ix, "state").text_color(state_color(&p.state, &t)).truncate().child(state_label(&p.state)))
                                 })
                                 .child(
-                                    div().flex_none().w(cols.w(W_KILL)).child(
+                                    div().debug_selector(move || format!("sz-cell-{ix}-kill")).flex_none().w(cols.w(W_KILL)).child(
                                         IconButton::new(key_id("sz-kill", key), icons::STOP)
                                             .variant(ButtonVariant::Ghost)
                                             .size(ButtonSize::Xs)
@@ -931,99 +992,150 @@ fn render_rows(
         .collect()
 }
 
-impl Render for ProcessesWidget {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = cx.theme().clone();
+/// Below this pane height the budget meter makes room for the table (the summary line stays):
+/// 116 (summary and meter) + 96 (the "Needs you" title and the top of its first card) + 88 (the
+/// table's header and two rows) = 300.
+const COMPACT_BELOW: f32 = 300.;
+/// "Needs you" keeps at least its title line however short the pane is (it scrolls).
+const ATTENTION_MIN: f32 = 32.;
+/// From this pane height the table keeps room for two rows, below it for one.
+const TWO_ROWS_FROM: f32 = 170.;
+
+/// What the widget draws that does not depend on the box it is given. `render` builds it (it
+/// needs the widget's state and its listeners); [`Page::build`] turns it into the element tree
+/// once layout has said how big the box is.
+struct Page {
+    rows: Rc<Vec<ProcRow>>,
+    /// Processes in the table (owner headers not counted).
+    total: usize,
+    now: u64,
+    summary: String,
+    store: Entity<AppStore>,
+    this: WeakEntity<ProcessesWidget>,
+    meter: Entity<BudgetMeter>,
+    scroll: UniformListScrollHandle,
+    /// The widget's entity (the scrollbar keeps drags of two panes apart by it).
+    owner: EntityId,
+    focus: FocusHandle,
+    banner: Option<AnyElement>,
+    attention: Option<Stateful<Div>>,
+    /// The theme `render` used (the same frame builds the page).
+    theme: Theme,
+}
+
+impl Page {
+    /// The tree for a box of `size`. Everything that depends on the size is decided here, in the
+    /// frame that has the size, so no frame is ever drawn for one size with the layout of another:
+    ///
+    /// * the table's columns ([`Columns::fit`]) follow the width;
+    /// * a short pane drops the budget meter, so the table keeps its rows;
+    /// * "Needs you" may take at most half the height and is the first to give way (it scrolls)
+    ///   when the table would have less than its minimum rows.
+    ///
+    /// Every section clips its own content, so none can paint over another.
+    fn build(self, size: Size<Pixels>, cx: &mut App) -> Stateful<Div> {
+        let t = self.theme;
         let c = &t.colors;
-        let now = now_ms();
-        let total: usize = self.rows.iter().map(|r| if let ProcRow::Owner { procs, .. } = r { *procs } else { 0 }).sum();
-        let banner = self.render_banner(&t);
-        let attention = self.render_attention(&t, now, cx);
-        let cols = self.columns;
-        let meter = AnyView::from(self.meter.clone()).cached(StyleRefinement::default().w_full().h(px(METER_HEIGHT)));
-        let summary = match total {
-            0 => "Nothing supervised".to_string(),
-            n => format!("{n} supervised"),
-        };
-        let body = if total == 0 {
-            Self::render_empty(&t)
+        let (width, height) = (f32::from(size.width), f32::from(size.height));
+        let compact = height < COMPACT_BELOW;
+        let cols = Columns::fit(width, f32::from(t.metrics.text_xs));
+
+        let store = self.store.clone();
+        let refresh = IconButton::new("sz-refresh", icons::REFRESH)
+            .variant(ButtonVariant::Ghost)
+            .size(ButtonSize::Sm)
+            .tooltip("Refresh from sub-zero")
+            .on_click(move |_, _, cx| store.update(cx, |s, cx| s.refresh_subzero(cx)).detach());
+        let meter = AnyView::from(self.meter).cached(StyleRefinement::default().w_full().h(px(METER_HEIGHT)));
+        let header = div()
+            .debug_selector(|| "sz-header".into())
+            .flex()
+            .flex_none()
+            .flex_col()
+            .gap(px(GAP))
+            .px(px(INSET))
+            .pt(px(4.))
+            .pb(px(GAP))
+            .child(panel::context(self.summary, cx).debug_selector(|| "sz-summary".into()).child(refresh))
+            .when(!compact, |d| d.child(div().debug_selector(|| "sz-meter".into()).flex_none().child(meter)))
+            .children(self.banner);
+
+        let attention = self
+            .attention
+            .map(|section| section.flex_shrink(1.).min_h(px(ATTENTION_MIN)).max_h(relative(0.5)).overflow_y_scroll());
+
+        let body = if self.total == 0 {
+            ProcessesWidget::render_empty(&t)
         } else {
-            let rows = self.rows.clone();
-            let store = self.store.clone();
-            let this = cx.entity().downgrade();
+            let rows_kept = if height >= TWO_ROWS_FROM { 2. } else { 1. };
+            let table_min = colhead_height(&t) + row_height(&t) * rows_kept;
+            let (rows, store, this, now) = (self.rows, self.store, self.this, self.now);
             let list = uniform_list("sz-procs", rows.len(), move |range, _window, cx| render_rows(&rows, range, cols, &store, &this, now, cx))
                 .track_scroll(&self.scroll)
-                .with_decoration(ListScrollbar::new(cx.entity_id(), &self.scroll))
+                .with_decoration(ListScrollbar::new(self.owner, &self.scroll))
+                .debug_selector(|| "sz-list".into())
                 .size_full();
-            // Measure the list after layout and pick the columns that fit (one extra frame,
-            // only when the set of columns changes).
-            let weak = cx.entity().downgrade();
-            let text_xs = f32::from(t.metrics.text_xs);
             div()
+                .debug_selector(|| "sz-body".into())
                 .flex()
                 .flex_col()
                 .flex_1()
-                .min_h_0()
-                .child(Self::render_column_header(cols, &t))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .on_children_prepainted(move |bounds, window, cx| {
-                            let Some(list) = bounds.first() else { return };
-                            let fit = Columns::fit(f32::from(list.size.width), text_xs);
-                            if fit != cols {
-                                let weak = weak.clone();
-                                window.defer(cx, move |_, cx| {
-                                    let _ = weak.update(cx, |w, cx| {
-                                        if w.columns != fit {
-                                            w.columns = fit;
-                                            cx.notify();
-                                        }
-                                    });
-                                });
-                            }
-                        })
-                        .child(list),
-                )
+                .flex_shrink_0()
+                .min_h(table_min)
+                .overflow_hidden()
+                .child(ProcessesWidget::render_column_header(cols, &t))
+                .child(div().debug_selector(|| "sz-list-box".into()).flex_1().min_h_0().child(list))
                 .into_any_element()
         };
+
         div()
             .id("sz-processes")
+            .debug_selector(|| "sz-processes".into())
             .track_focus(&self.focus)
             .size_full()
             .flex()
             .flex_col()
             .min_w_0()
             .min_h_0()
+            .overflow_hidden()
             .text_color(c.text)
             .font_family(t.fonts.ui.clone())
             .text_size(t.metrics.text_base)
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .flex_col()
-                    .gap(px(GAP))
-                    .px(px(INSET))
-                    .pt(px(4.))
-                    .pb(px(GAP))
-                    .child(
-                        panel::context(summary, cx).child(
-                            IconButton::new("sz-refresh", icons::REFRESH)
-                                .variant(ButtonVariant::Ghost)
-                                .size(ButtonSize::Sm)
-                                .tooltip("Refresh from sub-zero")
-                                .on_click(cx.listener(|w, _, _, cx| {
-                                    w.store.update(cx, |s, cx| s.refresh_subzero(cx)).detach();
-                                })),
-                        ),
-                    )
-                    .child(div().flex_none().child(meter))
-                    .children(banner),
-            )
+            .child(header)
             .children(attention)
             .child(body)
+    }
+}
+
+impl Render for ProcessesWidget {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.theme().clone();
+        let now = now_ms();
+        let total: usize = self.rows.iter().map(|r| if let ProcRow::Owner { procs, .. } = r { *procs } else { 0 }).sum();
+        let summary = match total {
+            0 => "Nothing supervised".to_string(),
+            n => format!("{n} supervised"),
+        };
+        let page = Page {
+            rows: self.rows.clone(),
+            total,
+            now,
+            summary,
+            store: self.store.clone(),
+            this: cx.entity().downgrade(),
+            meter: self.meter.clone(),
+            scroll: self.scroll.clone(),
+            owner: cx.entity_id(),
+            focus: self.focus.clone(),
+            banner: self.render_banner(&t),
+            attention: self.render_attention(&t, now, cx),
+            theme: t,
+        };
+        // The box this widget is given is known only after layout. Measuring it there and
+        // re-rendering on the next frame (`on_children_prepainted` + `defer` + `notify`) draws one
+        // frame with the layout of the old size on every resize. A container query hands the size
+        // to the builder in the same frame instead.
+        container_query(move |size, _window, cx| page.build(size, cx))
     }
 }
 
@@ -1058,12 +1170,10 @@ pub fn agents_with_processes(state: &StoreState) -> Vec<AgentId> {
 
 #[cfg(test)]
 mod tests {
-    use super::Columns;
+    use super::{Columns, MIN_COMMAND, TINY_COMMAND};
 
     #[test]
     fn columns_drop_lifetime_first_and_cpu_last() {
-        // Before the first layout: everything.
-        assert_eq!(Columns::fit(0., 12.), Columns::ALL);
         assert_eq!(Columns::fit(900., 12.), Columns::ALL);
         assert_eq!(Columns::fit(620., 12.), Columns::ALL);
         let c = Columns::fit(619., 12.);
@@ -1073,11 +1183,60 @@ mod tests {
         let c = Columns::fit(455., 12.);
         assert!(!c.lifetime && !c.state && !c.mem && c.cpu);
         let c = Columns::fit(383., 12.);
-        assert!(!c.lifetime && !c.state && !c.mem && !c.cpu);
+        assert!(!c.lifetime && !c.state && !c.mem && !c.cpu && c.time);
         // Whatever is shown fits beside the minimum command width.
         for w in [300., 400., 500., 600., 700.] {
             let c = Columns::fit(w, 12.);
             assert!(c.needed() <= w || !c.cpu, "{w}: {c:?}");
+        }
+    }
+
+    #[test]
+    fn the_time_goes_only_when_the_command_would_be_a_few_characters() {
+        // The dock never makes this widget narrower than 320: the time stays there.
+        assert!(Columns::fit(320., 12.).time);
+        let narrowest = Columns { lifetime: false, state: false, mem: false, cpu: false, ..Columns::ALL };
+        let edge = narrowest.needed_with(TINY_COMMAND);
+        assert!(Columns::fit(edge, 12.).time);
+        assert!(!Columns::fit(edge - 1., 12.).time);
+        assert!(edge < narrowest.needed_with(MIN_COMMAND));
+        // No width at all (a collapsed pane) shows no optional column.
+        let none = Columns::fit(0., 12.);
+        assert!(!none.lifetime && !none.state && !none.mem && !none.cpu && !none.time);
+    }
+
+    #[test]
+    fn columns_follow_the_width_monotonically() {
+        // Growing the pane only ever adds columns, shrinking it only ever removes them: no
+        // width flips a column back and forth, at any text size.
+        for text in [12., 13., 15., 16.] {
+            let mut last = Columns::fit(0., text);
+            for w in 1..1600 {
+                let c = Columns::fit(w as f32, text);
+                for (before, now, what) in [
+                    (last.lifetime, c.lifetime, "lifetime"),
+                    (last.state, c.state, "state"),
+                    (last.mem, c.mem, "memory"),
+                    (last.cpu, c.cpu, "cpu"),
+                    (last.time, c.time, "time"),
+                ] {
+                    assert!(now || !before, "text {text}: {what} disappears at {w}");
+                }
+                last = c;
+            }
+        }
+    }
+
+    #[test]
+    fn shown_columns_always_fit_beside_a_readable_command() {
+        for text in [12., 14., 16.] {
+            for w in 0..1600 {
+                let c = Columns::fit(w as f32, text);
+                let anything = c.lifetime || c.state || c.mem || c.cpu;
+                if anything {
+                    assert!(c.needed() <= w as f32, "text {text}, width {w}: {c:?} needs {}", c.needed());
+                }
+            }
         }
     }
 
