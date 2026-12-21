@@ -68,8 +68,8 @@ no id**. Its only additions:
 
 * **prepaint:** nothing that shows. "Is the pointer over the container" (§3.3) is asked of the container's own hitbox, the
   one GPUI's scroll listener asks; a `div` and a `uniform_list` hand it over in their prepaint state. For an element that
-  does not (`gpui::list`, custom elements) the guard inserts one `HitboxBehavior::Normal` hitbox *before* the element's
-  own: it blocks nothing and is hidden by what hides the element.
+  does not (`gpui::list`, custom elements) `ScrollGuard` has a `HitboxBehavior::Normal` hitbox of its own, inserted
+  *before* the element's: it blocks nothing and is hidden by what hides the element.
 * **paint:** one `window.on_mouse_event::<ScrollEvent>` listener, registered *before* the container paints. By fact 3 it
   therefore runs *after* the container's own listener and after every descendant's, and before every container
   further out.
@@ -84,7 +84,8 @@ The listener, per event:
    probe puts the container back where the snapshot says (if it can) and the event goes on to the owner.
 
 "Did it move" is **measured**: nothing predicts what GPUI will do with a delta (axis filters, concurrent scroll,
-clamping, list anchors), so the rule is exact for all of them.
+clamping, list anchors), so the rule is exact for all of them. (One kind of move does not count: that of a `gpui::list`
+for a mostly sideways event, §3.5.)
 
 ### 3.2 Probes
 
@@ -297,6 +298,10 @@ after:  ScrollGuard::new(text_div_with_id, ScrollProbe::custom(move |_| point(px
         // `restoring` is optional: it lets the guard put the text back when the page slid under a parked pointer.
 ```
 
+Its handler has to filter the axis itself, or the vertical jitter of a sideways swipe moves it by a pixel and the swipe is
+its own: keep a `gpui::OngoingScroll` and, for a precise delta, call `.filter(&mut delta, event.touch_phase)` before using
+`delta.y`. That is what GPUI does for `scroll_y`.
+
 **An overlay panel or popover with its own scroller**: `.occlude()` keeps the page behind it from scrolling even when
 the panel is at its end; the panel wins over the page either way.
 
@@ -445,7 +450,7 @@ against a naive history model, asserting every verdict and that no latch outlive
 The source scan (`src/lint.rs`, 6): what it reports and what it leaves alone, a guarded list in a row of an unguarded one,
 comments and literals, the allow marker, and a run over this crate.
 
-Through GPUI's input path (`tests/scroll.rs`, 60): nested vertical (inner moves, outer does not), the end of the inner
+Through GPUI's input path (`tests/scroll.rs`, 61): nested vertical (inner moves, outer does not), the end of the inner
 chains (down and up), content that fits, wheel notches, X-only with a vertical wheel and with horizontal input,
 diagonal events, `wheel_pans`, both axes, inert `scroll_axes`, three levels, siblings, the latch (swallow at the
 limit, renewal by a long tail, the gap boundary, `Started`, `Ended` plus momentum, `Cancelled`, pointer elsewhere, a
@@ -456,8 +461,8 @@ behind it), occlusion (popover over page, occluding panel at its end, a panel an
 own flick, occluding overlay without a scroller, `block_mouse_except_scroll`, a deferred popover), handle persistence
 and the per-frame-handle control, `scroll_to_item`, `on_scroll` handlers, the builder chain, ids per call site,
 `uniform_list` and `gpui::list` as outer and inner (including a bottom-aligned, follow-tail transcript with its scroll
-handler), sideways swipes over both (they pan what is behind, and a vertical flick with jitter stays with the list), a
-custom probe, layout neutrality (bounds, children, a11y tree, focus and tab order, `scroll_to_item`), per-window
+handler), sideways swipes over both (they pan what is behind, a vertical flick with jitter stays with the list, and a
+list that scrolls both ways keeps its swipe), a custom probe, layout neutrality (bounds, children, a11y tree, focus and tab order, `scroll_to_item`), per-window
 latches, and a randomized run that asserts after any sequence plus one gap of silence the outer container scrolls. The
 guard with the kit's `ListScrollbar` is tested in the kit (`src/scrollbar.rs`).
 

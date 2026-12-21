@@ -1229,6 +1229,28 @@ fn a_sideways_swipe_over_a_list_state_pans_what_is_behind_it(cx: &mut TestAppCon
     assert_eq!((list_top(&state), y(&canvas)), (before - 30., 0.), "a vertical gesture is still the list's");
 }
 
+/// A list of long lines (the terminal, a file) scrolls both ways: the swipe is its own, and it goes one way at a time.
+#[gpui::test]
+fn a_uniform_list_that_scrolls_both_ways_keeps_a_sideways_swipe(cx: &mut TestAppContext) {
+    let (canvas, ul) = (ScrollHandle::new(), UniformListScrollHandle::new());
+    let u = ul.clone();
+    let lines = move || {
+        uniform_list("lines", 30, |range, _, _| range.map(|i| div().h(px(40.)).w(px(900.)).child(format!("line {i}"))).collect::<Vec<_>>())
+            .guard_scroll(&u)
+            .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
+            .size_full()
+            .into_any_element()
+    };
+    let (_, cx) = open(cx, canvas_with(&canvas, lines));
+    let list_x = || f32::from(ul.0.borrow().base_handle.offset().x);
+    swipe_sideways(cx);
+    assert_eq!((list_x(), list_y(&ul)), (-100., 0.), "the lines pan, and do not go down with the jitter");
+    sleep(cx, LATCH_GAP);
+    cx.simulate_event(event(10., 100., -2., -30., TouchPhase::Started));
+    assert_eq!((list_x(), list_y(&ul)), (-100., -30.), "and a vertical flick does not pan them");
+    assert_eq!((x(&canvas), y(&canvas)), (0., 0.));
+}
+
 /// The other way round: a vertical flick over a list has sideways jitter, and it stays the list's.
 #[gpui::test]
 fn a_vertical_flick_with_sideways_jitter_stays_with_the_list(cx: &mut TestAppContext) {

@@ -54,6 +54,10 @@ impl ScrollProbe {
     /// A probe that calls `read` for the position. `read` runs twice per scroll event that reaches the guard,
     /// inside the window's event dispatch: keep it to a field read. It must not read an entity that can be in the
     /// middle of an update; mirror the offset into a `Rc<Cell<Point<Pixels>>>` the entity writes instead.
+    ///
+    /// Whatever moves the position owns the gesture, so a scroller that goes up and down only has to ignore the vertical
+    /// jitter of a sideways swipe: filter a precise delta with a `gpui::OngoingScroll` before using it, as GPUI does
+    /// for a container that is restricted to one axis.
     pub fn custom(read: impl Fn(&App) -> Point<Pixels> + 'static) -> Self {
         Self { kind: Kind::Custom(Rc::new(read)), restore: None }
     }

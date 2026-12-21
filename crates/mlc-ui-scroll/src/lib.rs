@@ -108,8 +108,8 @@
 //! because it paints later and so hears the event first. For the latch the guard needs to know whether the pointer is
 //! over its container, and asks the container's own hitbox, the one GPUI's scroll listener asks: a container that
 //! occludes owns its gestures like any other. (`gpui::list` and custom elements keep their hitbox to themselves. For
-//! those the guard inserts a `Normal` hitbox of its own before the element's: it blocks nothing, and what hides the
-//! element hides it.)
+//! those the guard has a `Normal` hitbox of its own, inserted before the element's: it blocks nothing, and what hides
+//! the element hides it.)
 //!
 //! ## Testing
 //!
