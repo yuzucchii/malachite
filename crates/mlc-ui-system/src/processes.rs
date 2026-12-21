@@ -11,6 +11,15 @@
 //! Rows are rebuilt only when the sub-zero slice (or an agent name) changed,
 //! and the widget re-renders on a clock tick only when a visible time value
 //! changes (seconds are shown only for values under 10 minutes).
+//!
+//! # Layout
+//!
+//! The widget is a `container_query`: what depends on the box it is given (the table's columns,
+//! whether there is room for the budget meter, how much height "Needs you" may take) is decided in
+//! [`Page::build`] from the size layout hands over, in the same frame. Nothing is measured after
+//! layout and fed back through `notify`, so no frame is drawn for one size with the layout of
+//! another (that was the overlap while a pane or the window was resized). Every section clips
+//! its own content, every table cell is one line, and `tests/layout.rs` sweeps all of it.
 
 use crate::format::{
     TimeTone, estimate_label, format_argv, format_bytes, format_cores, fraction, lifetime_label, state_label,
