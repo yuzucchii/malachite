@@ -322,6 +322,13 @@ stage. Two guards keep it that way:
 latch reads. To test a screen: build it in a `Scene`, `simulate_event(wheel(..))` over the inner container and assert
 the handles of both containers.
 
+**Tests that send several scroll events share one gesture.** The virtual clock does not move by itself, so events
+simulated back to back are events of one gesture: the container that took the first one keeps the next ones, and a
+container that merely sits under the same position is refused (§3.3). When a test scrolls one container and then
+another at the same position, separate them as a user does: `cx.executor().advance_clock(LATCH_GAP)` (a pause),
+or send the second event with `TouchPhase::Started` (a new gesture), or move the pointer more than `POINTER_SLACK`.
+Move a container by hand (`set_offset`) and redraw before the next event so the hit test sees the new layout.
+
 ## 9. Known limits
 
 * **A container that is not wrapped is not arbitrated.** A wrapped *inner* one protects an unwrapped outer one (the
@@ -337,7 +344,8 @@ the handles of both containers.
   Inner `div` scrollers and `uniform_list`s, which is nearly every case, are restored exactly.
 * A wheel that never pauses for `LATCH_GAP` stays with the container that owns it, as in a browser.
 * `on_scroll` handlers of containers further out do not hear an event that an inner container consumed. Use a
-  capture-phase `window.on_mouse_event::<ScrollEvent>` to observe scrolling in a subtree.
+  capture-phase `window.on_mouse_event::<ScrollEvent>` to observe scrolling in a subtree. (GPUI's tooltip dismissal on
+  scroll, `elements/interactivity/tooltip.rs`, listens in every phase and is unaffected.)
 * Programmatic scrolling is not a scroll event and never touches the latch.
 * Time is the executor clock at delivery (GPUI's `ScrollEvent` has no timestamp): a main thread that stalls longer than
   `LATCH_GAP` inside a gesture lets the latch lapse.

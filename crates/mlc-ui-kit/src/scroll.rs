@@ -98,6 +98,15 @@
 //! bounds, inserted before the container's own, so that it is hidden by exactly what hides the container; it blocks
 //! nothing and only answers "is the pointer over me" for the latch.
 //!
+//! ## Testing
+//!
+//! Drive a window with `simulate_event(ScrollEvent)` and move the virtual clock with `cx.executor().advance_clock(..)`.
+//! Events simulated back to back are one gesture (the clock does not move by itself): the container that took the
+//! first one keeps the rest, and a container under the same position is refused. To aim two events at different
+//! containers from one position, separate them like a user does: advance the clock by [`LATCH_GAP`], send the second
+//! with `TouchPhase::Started`, or move the pointer more than [`POINTER_SLACK`]. The harness is in
+//! `crates/mlc-ui-kit/tests/scroll.rs`.
+//!
 //! ## Known limits
 //!
 //! * **A container that is not wrapped is not arbitrated.** A wrapped inner container protects whatever is behind
@@ -109,7 +118,8 @@
 //!   without a guard.
 //! * A wheel that never pauses for [`LATCH_GAP`] stays with the container that owns it, like a browser's.
 //! * `on_scroll` handlers of containers further out do not hear an event an inner container consumed. To observe
-//!   scrolling in a subtree, use a capture-phase `window.on_mouse_event`, which runs before any consumption.
+//!   scrolling in a subtree, use a capture-phase `window.on_mouse_event`, which runs before any consumption. (GPUI's
+//!   own tooltip dismissal listens in every phase, so it still sees every event.)
 //! * Programmatic scrolling (`scroll_to_item`, `set_offset`) is not a scroll event and never touches the latch.
 //! * Time is the executor clock at delivery, because GPUI's `ScrollEvent` carries no timestamp. A main thread that
 //!   stalls for more than [`LATCH_GAP`] in the middle of a gesture lets the latch lapse.
