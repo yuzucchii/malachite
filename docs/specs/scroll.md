@@ -314,9 +314,9 @@ stage. Two guards keep it that way:
 
   flags every call (`use of a disallowed method ...`); make it an error with `[workspace.lints.clippy]
   disallowed_methods = "deny"` plus `[lints] workspace = true` in each crate, or `cargo clippy -- -D
-  clippy::disallowed_methods` in CI. The scroll module itself never calls these methods (it sets the style through
-  `Styled::style()`), so it needs no exemption. The kit's own tests use the plain GPUI methods on purpose, as
-  controls (`the_control_without_the_guard_scrolls_both`); a lint that covers tests must exempt `crates/mlc-ui-kit/tests`.
+  clippy::disallowed_methods` in CI. The scroll module and its tests never call these methods (the module sets the style through
+  `Styled::style()`, and the controls in `tests/scroll.rs` and `tests/scroll_baseline.rs` that need plain GPUI
+  scrolling do the same), so nothing in `mlc-ui-kit` needs an exemption.
 * **a source scan** for the list kinds, which no method ban can see (a bare `uniform_list(` is a scroller): every
   `uniform_list(` and `list(` expression statement in `crates/*/src` has to contain `.guard_scroll(`. A Rust test that
   walks the sources is enough; it should start with an empty allowlist once the migration is done.

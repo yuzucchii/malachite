@@ -1,8 +1,23 @@
-//! Scratch: documents the unguarded GPUI behaviour this package fixes (kept as a control test).
+//! Control: documents the unguarded GPUI behaviour that `src/scroll.rs` fixes (plain GPUI scrolling, no guard).
 use gpui::{
-    Context, IntoElement, Modifiers, Render, ScrollDelta, ScrollEvent, ScrollHandle, TestAppContext, TouchPhase, Window, div, point,
-    prelude::*, px,
+    Context, IntoElement, Modifiers, Overflow, Render, ScrollDelta, ScrollEvent, ScrollHandle, TestAppContext, TouchPhase, Window, div,
+    point, prelude::*, px,
 };
+
+/// GPUI's own scroll, set through the style (what `overflow_y_scroll()` / `overflow_x_scroll()` set): this file is
+/// the control that shows plain GPUI behaviour, and it must not name the methods the scroll lint bans.
+fn plain_scroll<E: Styled>(mut element: E, x: bool, y: bool, restrict: bool) -> E {
+    if x {
+        element.style().overflow.x = Some(Overflow::Scroll);
+    }
+    if y {
+        element.style().overflow.y = Some(Overflow::Scroll);
+    }
+    if restrict {
+        element.style().restrict_scroll_to_axis = Some(true);
+    }
+    element
+}
 
 struct V {
     outer: ScrollHandle,
@@ -13,19 +28,14 @@ struct V {
 impl Render for V {
     fn render(&mut self, _w: &mut Window, _c: &mut Context<Self>) -> impl IntoElement {
         div().size(px(300.)).child(
-            div().id("outer").size(px(300.)).overflow_y_scroll().track_scroll(&self.outer).child(
+            plain_scroll(div().id("outer").size(px(300.)), false, true, false).track_scroll(&self.outer).child(
                 div()
                     .flex()
                     .flex_col()
                     .child(div().h(px(50.)))
-                    .child(div().id("inner").h(px(100.)).w_full().overflow_y_scroll().track_scroll(&self.inner).child(div().h(px(500.))))
+                    .child(plain_scroll(div().id("inner").h(px(100.)).w_full(), false, true, false).track_scroll(&self.inner).child(div().h(px(500.))))
                     .child(
-                        div()
-                            .id("xonly")
-                            .h(px(40.))
-                            .w_full()
-                            .overflow_x_scroll()
-                            .restrict_scroll_to_axis()
+                        plain_scroll(div().id("xonly").h(px(40.)).w_full(), true, false, true)
                             .track_scroll(&self.xonly)
                             .child(div().w(px(900.)).h(px(40.))),
                     )

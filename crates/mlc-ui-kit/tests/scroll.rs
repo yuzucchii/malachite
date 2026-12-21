@@ -72,6 +72,13 @@ fn sleep(cx: &mut VisualTestContext, d: Duration) {
     cx.executor().advance_clock(d);
 }
 
+/// GPUI's own vertical scroll, set through the style: the controls below need the plain thing, and setting the style
+/// is what `overflow_y_scroll()` does (so the lint that bans the method has nothing to flag in this file).
+fn plain_scroll_y<E: Styled>(mut element: E) -> E {
+    element.style().overflow.y = Some(gpui::Overflow::Scroll);
+    element
+}
+
 fn at(handle: &ScrollHandle, dx: f32, dy: f32) {
     handle.set_offset(point(px(dx), px(dy)));
 }
@@ -169,13 +176,10 @@ fn the_control_without_the_guard_scrolls_both(cx: &mut TestAppContext) {
         div()
             .size(px(300.))
             .child(
-                div()
-                    .id("outer")
-                    .size(px(300.))
-                    .overflow_y_scroll()
+                plain_scroll_y(div().id("outer").size(px(300.)))
                     .track_scroll(&o)
                     .child(div().h(px(50.)))
-                    .child(div().id("inner").w_full().h(px(100.)).overflow_y_scroll().track_scroll(&i).child(div().h(px(500.))))
+                    .child(plain_scroll_y(div().id("inner").w_full().h(px(100.))).track_scroll(&i).child(div().h(px(500.))))
                     .child(div().h(px(800.))),
             )
             .into_any_element()
@@ -197,7 +201,7 @@ fn an_unwrapped_inner_scroller_is_not_arbitrated_the_documented_limit(cx: &mut T
                     .scroll_y("outer")
                     .track_scroll(&o)
                     .child(div().h(px(50.)))
-                    .child(div().id("inner").w_full().h(px(100.)).overflow_y_scroll().track_scroll(&i).child(div().h(px(500.))))
+                    .child(plain_scroll_y(div().id("inner").w_full().h(px(100.))).track_scroll(&i).child(div().h(px(500.))))
                     .child(div().h(px(800.))),
             )
             .into_any_element()
@@ -215,10 +219,7 @@ fn a_wrapped_inner_scroller_already_protects_an_unwrapped_outer_one(cx: &mut Tes
         div()
             .size(px(300.))
             .child(
-                div()
-                    .id("outer")
-                    .size(px(300.))
-                    .overflow_y_scroll()
+                plain_scroll_y(div().id("outer").size(px(300.)))
                     .track_scroll(&o)
                     .child(div().h(px(50.)))
                     .child(div().w_full().h(px(100.)).scroll_y("inner").track_scroll(&i).child(div().h(px(500.))))
@@ -844,11 +845,7 @@ fn a_handle_made_in_render_resets_every_frame_the_classic_bug_the_area_avoids(cx
         div()
             .size(px(300.))
             .child(
-                div()
-                    .id("fresh")
-                    .w(px(100.))
-                    .h(px(100.))
-                    .overflow_y_scroll()
+                plain_scroll_y(div().id("fresh").w(px(100.)).h(px(100.)))
                     .track_scroll(&per_frame)
                     .children((0..20).map(|i| div().h(px(30.)).debug_selector(move || format!("row-{i}")))),
             )
@@ -1233,17 +1230,16 @@ fn focusable_rows(guarded: bool, handle: &ScrollHandle, focus: &[FocusHandle]) -
             .children(rows)
             .into_any_element()
     } else {
-        sized
+        let mut plain = sized
             .id("sc")
             .debug_selector(|| "sc".into())
             .role(gpui::Role::List)
             .aria_label("rows")
-            .track_focus(&focus[ROWS])
-            .overflow_y_scroll()
-            .restrict_scroll_to_axis()
-            .track_scroll(handle)
-            .children(rows)
-            .into_any_element()
+            .track_focus(&focus[ROWS]);
+        // What `scroll_y` sets: vertical scroll, restricted to its axis.
+        plain.style().overflow.y = Some(gpui::Overflow::Scroll);
+        plain.style().restrict_scroll_to_axis = Some(true);
+        plain.track_scroll(handle).children(rows).into_any_element()
     };
     div().size(px(300.)).child(container).into_any_element()
 }
