@@ -24,7 +24,7 @@ pub trait UniformListScrollExt: Sized {
     ///
     /// ```
     /// use gpui::{UniformListScrollHandle, div, prelude::*, uniform_list};
-    /// use mlc_ui_kit::UniformListScrollExt;
+    /// use mlc_ui_scroll::UniformListScrollExt;
     ///
     /// let scroll = UniformListScrollHandle::new();
     /// let _rows = uniform_list("rows", 10, |range, _, _| range.map(|_| div()).collect::<Vec<_>>())
@@ -88,7 +88,7 @@ pub trait ListScrollExt: Sized {
     ///
     /// ```
     /// use gpui::{ListAlignment, ListState, div, list, prelude::*, px};
-    /// use mlc_ui_kit::ListScrollExt;
+    /// use mlc_ui_scroll::ListScrollExt;
     ///
     /// let state = ListState::new(0, ListAlignment::Bottom, px(600.));
     /// let _transcript = list(state.clone(), |_, _, _| div().into_any_element())

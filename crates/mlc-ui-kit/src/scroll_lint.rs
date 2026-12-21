@@ -3,8 +3,7 @@
 //! GPUI scrolls every container under the pointer for one wheel event, so a scroller in a scroller moves both. The
 //! kit's rule (`docs/specs/scroll.md`): scroll containers are made with `ScrollExt::scroll_y/scroll_x/scroll_xy/
 //! scroll_axes`, and a `uniform_list` or `list` is guarded with `guard_scroll`. This test reads every source of the kit
-//! (`src/` and `examples/`, but not the scroll module itself, which is where the raw calls are made, and not this file,
-//! which holds them as data) and fails on:
+//! (`src/` and `examples/`, but not this file, which holds the raw calls as data) and fails on:
 //!
 //! * a call of `overflow_x_scroll`, `overflow_y_scroll` or `overflow_scroll`;
 //! * a `uniform_list(..)` or `list(..)` expression that does not contain `.guard_scroll(`.
@@ -105,10 +104,8 @@ fn the_kit_makes_no_raw_scroll_container() {
     for dir in ["src", "examples"] {
         sources(&root.join(dir), &mut files);
     }
-    // The scroll module makes the raw calls, and this file holds them as data.
-    let scroll_module = root.join("src").join("scroll");
-    let skipped = [root.join("src").join("scroll.rs"), root.join("src").join("scroll_lint.rs")];
-    files.retain(|f| !f.starts_with(&scroll_module) && !skipped.contains(f));
+    let this_file = root.join("src").join("scroll_lint.rs");
+    files.retain(|f| *f != this_file);
     assert!(files.len() > 20, "the walk finds the kit's sources ({})", files.len());
     let mut all = Vec::new();
     for file in &files {

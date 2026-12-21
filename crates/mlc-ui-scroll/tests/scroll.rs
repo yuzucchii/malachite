@@ -1,5 +1,5 @@
 //! Scroll arbitration, end to end through GPUI's own input path: `simulate_event(ScrollEvent)` into real windows,
-//! with the virtual clock. The pure latch rules are unit-tested in `src/scroll/latch.rs`.
+//! with the virtual clock. The pure latch rules are unit-tested in `src/latch.rs`.
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 use gpui::{
@@ -7,7 +7,7 @@ use gpui::{
     Pixels, Point, Render, ScrollDelta, ScrollEvent, ScrollHandle, TestAppContext, TouchPhase, UniformListScrollHandle,
     VisualTestContext, Window, div, list, point, prelude::*, px, uniform_list,
 };
-use mlc_ui_kit::{LATCH_GAP, ListScrollExt, ScrollExt, ScrollGuard, ScrollProbe, UniformListScrollExt};
+use mlc_ui_scroll::{LATCH_GAP, ListScrollExt, ScrollExt, ScrollGuard, ScrollProbe, UniformListScrollExt};
 
 // ── Harness ──────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -169,7 +169,7 @@ fn a_mouse_wheel_notch_is_arbitrated_like_a_trackpad_step(cx: &mut TestAppContex
 
 #[gpui::test]
 fn the_control_without_the_guard_scrolls_both(cx: &mut TestAppContext) {
-    // The same scene with GPUI's own overflow: the bug this module exists for.
+    // The same scene with GPUI's own overflow: the bug this crate exists for.
     let (outer, inner) = (ScrollHandle::new(), ScrollHandle::new());
     let (o, i) = (outer.clone(), inner.clone());
     let (_, cx) = open(cx, move |_, _| {
@@ -1300,28 +1300,6 @@ fn wrapping_a_scroller_changes_nothing_but_the_arbitration(cx: &mut TestAppConte
     }
     assert_eq!(offsets[0], offsets[1]);
     assert!(offsets[0].y < px(0.), "item 6 is below the box and was scrolled into view");
-}
-
-#[gpui::test]
-fn the_scrollbar_of_a_uniform_list_works_through_the_guard(cx: &mut TestAppContext) {
-    cx.update(mlc_ui_kit::init);
-    let ul = UniformListScrollHandle::new();
-    let u = ul.clone();
-    let (_, cx) = open(cx, move |window, _| {
-        let list = uniform_list("ul", 30, |range, _, _| range.map(|i| div().h(px(40.)).child(format!("row {i}"))).collect::<Vec<_>>())
-            .guard_scroll(&u)
-            .h(px(200.))
-            .w_full()
-            .with_decoration(mlc_ui_kit::ListScrollbar::new(window.current_view(), &u));
-        div().size(px(300.)).child(list).into_any_element()
-    });
-    // The track sits at the right edge; a click there jumps the list (it never touches the wheel path).
-    cx.simulate_click(point(px(295.), px(60.)), Modifiers::none());
-    assert!(list_y(&ul) < 0. && list_y(&ul) > -1000., "the scrollbar track still takes mouse input: {}", list_y(&ul));
-    // And the wheel still arbitrates on the same list.
-    let before = list_y(&ul);
-    cx.simulate_event(wheel(10., 100., -30.));
-    assert_eq!(list_y(&ul), before - 30.);
 }
 
 #[gpui::test]

@@ -1,4 +1,4 @@
-//! Control: documents the unguarded GPUI behaviour that `src/scroll.rs` fixes (plain GPUI scrolling, no guard).
+//! Control: documents the unguarded GPUI behaviour that this crate fixes (plain GPUI scrolling, no guard).
 use gpui::{
     Context, IntoElement, Modifiers, Overflow, Render, ScrollDelta, ScrollEvent, ScrollHandle, TestAppContext, TouchPhase, Window, div,
     point, prelude::*, px,

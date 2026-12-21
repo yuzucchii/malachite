@@ -4736,6 +4736,7 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "gpui_platform",
+ "mlc-ui-scroll",
  "mlc-ui-theme",
  "pulldown-cmark",
  "serde_json",
@@ -4756,6 +4757,13 @@ dependencies = [
  "mlc-ui-workspace",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "mlc-ui-scroll"
+version = "0.1.0"
+dependencies = [
+ "gpui",
 ]
 
 [[package]]
@@ -4805,6 +4813,7 @@ version = "0.1.0"
 dependencies = [
  "gpui",
  "gpui_platform",
+ "mlc-ui-scroll",
  "mlc-ui-theme",
  "serde",
  "serde_json",

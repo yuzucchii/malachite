@@ -19,8 +19,9 @@
 //! * Markdown: [`MarkdownDoc`] (pure model, code highlighted once at parse) + [`Markdown`] element.
 //! * Fuzzy: [`fuzzy_match`], [`fuzzy_filter`].
 //! * Scrolling: [`ScrollExt`] (scroll_y/scroll_x/scroll_xy/scroll_axes), [`ScrollArea`], [`UniformListScrollExt`],
-//!   [`ListScrollExt`], [`ScrollGuard`], [`ScrollProbe`]: arbitrated scroll containers, see [`scroll`]. Never
-//!   `overflow_y_scroll()` and friends, never a bare `uniform_list` / `list`.
+//!   [`ListScrollExt`], [`ScrollGuard`], [`ScrollProbe`]: arbitrated scroll containers. They are the leaf crate
+//!   `mlc-ui-scroll` (the dock uses it too), re-exported here as [`scroll`]. Never `overflow_y_scroll()` and friends,
+//!   never a bare `uniform_list` / `list`.
 //! * Layout: [`layout`] (`row`, `column`, `section`: the flex constructors every view shares) and
 //!   [`layout::responsive`], the only sanctioned way to switch a layout by the size it is given.
 //!
@@ -53,7 +54,9 @@ pub mod provider_mark;
 pub mod radio; pub use radio::Radio;
 pub mod risk_badge; pub use risk_badge::{Risk, RiskBadge};
 pub mod shelf;
-pub mod scroll; pub use scroll::{LATCH_GAP, ListScrollExt, ScrollArea, ScrollExt, ScrollGuard, ScrollProbe, UniformListScrollExt};
+/// Scroll arbitration, one wheel event for one scroll container: the crate `mlc-ui-scroll` under its kit name.
+pub use mlc_ui_scroll as scroll;
+pub use mlc_ui_scroll::{LATCH_GAP, ListScrollExt, ScrollArea, ScrollExt, ScrollGuard, ScrollProbe, UniformListScrollExt};
 mod scrollbar;
 pub mod slider; pub use slider::Slider;
 pub mod tabs;

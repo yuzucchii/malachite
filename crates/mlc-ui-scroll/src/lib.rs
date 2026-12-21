@@ -1,13 +1,13 @@
-//! # Scroll arbitration: one wheel event moves one scroll container
+//! # mlc-ui-scroll — scroll arbitration: one wheel event moves one scroll container
 //!
 //! GPUI scrolls **every** scroll container under the pointer for one wheel or trackpad event. A scroller inside a
-//! scroller therefore moves both, and the page lurches under the user's hand. This module is the fix, and the only
+//! scroller therefore moves both, and the page lurches under the user's hand. This crate is the fix, and the only
 //! sanctioned way to make a scroll container in Malachite. Use it instead of `overflow_y_scroll()`,
 //! `overflow_x_scroll()`, `overflow_scroll()`, and instead of a bare `uniform_list` / `list`:
 //!
 //! ```
 //! use gpui::{ListAlignment, ListState, UniformListScrollHandle, div, list, prelude::*, px, uniform_list};
-//! use mlc_ui_kit::{ListScrollExt, ScrollExt, UniformListScrollExt};
+//! use mlc_ui_scroll::{ListScrollExt, ScrollExt, UniformListScrollExt};
 //!
 //! // A vertical scroller. The id moves from `.id(..)` into `scroll_y(..)`: the area keeps its scroll
 //! // position in element state under it, so it survives re-renders.
@@ -28,6 +28,13 @@
 //! let state = ListState::new(0, ListAlignment::Bottom, px(600.));
 //! let _transcript = list(state.clone(), |_, _, _| div().into_any_element()).guard_scroll(&state, "transcript").size_full();
 //! ```
+//!
+//! ## Where to import it from
+//!
+//! The crate depends on gpui only, so it sits under both halves of the UI. Widgets take it from the kit, which
+//! re-exports all of it (`mlc_ui_kit::ScrollExt` and friends at the root, everything as `mlc_ui_kit::scroll`). The
+//! dock (`mlc-ui-workspace`), which does not know the kit, takes it from here. It is one crate, so it is one latch per
+//! window: a pane's list and the dock's own viewport behind it are arbitrated together.
 //!
 //! ## What GPUI does (read from the vendored source: `elements/interactivity.rs`, `window.rs`, `elements/list.rs`)
 //!
@@ -107,7 +114,7 @@
 //! first one keeps the rest, and a container under the same position is refused. To aim two events at different
 //! containers from one position, separate them like a user does: advance the clock by [`LATCH_GAP`], send the second
 //! with `TouchPhase::Started`, or move the pointer more than [`POINTER_SLACK`]. The harness is in
-//! `crates/mlc-ui-kit/tests/scroll.rs`.
+//! `crates/mlc-ui-scroll/tests/scroll.rs`.
 //!
 //! ## Known limits
 //!

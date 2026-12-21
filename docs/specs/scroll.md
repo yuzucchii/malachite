@@ -1,9 +1,9 @@
 # Scroll arbitration: one wheel event moves one scroll container
 
-Status: **implemented in `mlc-ui-kit`** (`crates/mlc-ui-kit/src/scroll.rs` and `src/scroll/`), tests in
-`crates/mlc-ui-kit/tests/scroll.rs` plus the unit tests of `src/scroll/latch.rs`. This document describes what the code
-does. Call sites are migrated separately (§7); until they are, every container that still uses GPUI's own overflow is
-unarbitrated (§9). Where it says MUST, a test exists (§11).
+Status: **implemented in the leaf crate `mlc-ui-scroll`** (`crates/mlc-ui-scroll/src`), which the kit re-exports (§3.0),
+tests in `crates/mlc-ui-scroll/tests/scroll.rs` plus the unit tests of `src/latch.rs`. This document describes what the
+code does. Call sites are migrated separately (§7); until they are, every container that still uses GPUI's own overflow
+is unarbitrated (§9). Where it says MUST, a test exists (§11).
 
 The owner's report: *"when you have a scrollable inside another scrollable the harness completely breaks"*, and
 *"these GPUI problems repeat across my projects, the AI makes the same mistakes over and over"*. So this is not a patch
@@ -15,7 +15,7 @@ two list kinds with `guard_scroll`.
 
 ## 1. What GPUI does (facts, from the vendored source)
 
-All of this was read in `gpui/crates/gpui/src` and reproduced with `crates/mlc-ui-kit/tests/scroll_baseline.rs`
+All of this was read in `gpui/crates/gpui/src` and reproduced with `crates/mlc-ui-scroll/tests/scroll_baseline.rs`
 (plain GPUI, two nested scrollers, one wheel event of -30 px over the inner one: **outer -30 px and inner -30 px**).
 
 | # | Fact | Where |
@@ -44,7 +44,21 @@ All of this was read in `gpui/crates/gpui/src` and reproduced with `crates/mlc-u
 
 ## 3. Design
 
-`gpui/` is a pinned submodule, so nothing is patched there. The fix is a transparent wrapper element in `mlc-ui-kit`.
+`gpui/` is a pinned submodule, so nothing is patched there. The fix is a transparent wrapper element.
+
+### 3.0 Where it lives
+
+`mlc-ui-scroll` depends on gpui and nothing else. It has to sit under both halves of the UI: the widgets, which use the
+kit, and the dock (`mlc-ui-workspace`), which must not know the kit but owns the outermost scroller of all (the dock's
+own viewport), the tab strips and the launcher lists.
+
+| Crate | Imports it as |
+|---|---|
+| kit, nav, chat, system, kdl, app | `mlc_ui_kit::{ScrollExt, UniformListScrollExt, ListScrollExt, ScrollGuard, ScrollProbe, LATCH_GAP}`, everything else as `mlc_ui_kit::scroll::*` (the kit re-exports the crate) |
+| workspace | `mlc_ui_scroll::*` |
+
+It is one crate and not two copies on purpose: the latch store is an app global of this crate, so a chat list and the
+dock behind it are arbitrated by the same latch.
 
 ### 3.1 The guard
 
@@ -81,7 +95,7 @@ clamping, list anchors), so the rule is exact for all of them.
 | `gpui::list` | `ListState::scroll_px_offset_for_scrollbar()` |
 | anything that scrolls itself (a text area) | `ScrollProbe::custom(|cx| point)` |
 
-### 3.3 The latch (pure core: `scroll/latch.rs`)
+### 3.3 The latch (pure core: `src/latch.rs`)
 
 One `ScrollLatch<GlobalElementId>` per window (an app global keyed by `WindowId`; a window with nothing latched has no
 entry). Time is the executor clock (the virtual one in tests) as a `Duration` since the first reading.
@@ -178,7 +192,7 @@ takes no part (the replacement for `.when(cond, |d| d.overflow_y_scroll())`: `sc
   without any sign, and about half of the existing call sites have `track_scroll` before `overflow_*_scroll`. From a
   plain `Div` the trap cannot exist, and every site that has to change fails to compile.
 
-## 4. API (`mlc_ui_kit`)
+## 4. API (`mlc_ui_scroll`, re-exported by `mlc_ui_kit`)
 
 ```rust
 pub const LATCH_GAP: Duration;                              // 180 ms
@@ -196,7 +210,7 @@ impl ScrollGuard<E: Element> { pub fn new(inner: E, probe: impl Into<ScrollProbe
 impl ScrollProbe { pub fn custom(read: impl Fn(&App) -> Point<Pixels> + 'static) -> Self;
                    pub fn restoring(self, restore: impl Fn(Point<Pixels>, &mut App) + 'static) -> Self;
                    pub fn position(&self, cx: &App) -> Point<Pixels>; }   // From<&ScrollHandle | &UniformListScrollHandle | &ListState>
-// the pure core, mlc_ui_kit::scroll::{ScrollLatch, GesturePhase, Verdict, Pointer, POINTER_SLACK}
+// the pure core, not at the kit's root but in mlc_ui_kit::scroll: ScrollLatch, GesturePhase, Verdict, Pointer, POINTER_SLACK
 ```
 
 `ScrollGuard<UniformList>` forwards `with_decoration`, `with_sizing_behavior`, `with_horizontal_sizing_behavior`,
@@ -306,24 +320,24 @@ stage. Two guards keep it that way:
 
   ```toml
   disallowed-methods = [
-      { path = "gpui::StatefulInteractiveElement::overflow_scroll",   reason = "use mlc_ui_kit::ScrollExt::scroll_xy (docs/specs/scroll.md)" },
-      { path = "gpui::StatefulInteractiveElement::overflow_x_scroll", reason = "use mlc_ui_kit::ScrollExt::scroll_x (docs/specs/scroll.md)" },
-      { path = "gpui::StatefulInteractiveElement::overflow_y_scroll", reason = "use mlc_ui_kit::ScrollExt::scroll_y (docs/specs/scroll.md)" },
+      { path = "gpui::StatefulInteractiveElement::overflow_scroll",   reason = "use ScrollExt::scroll_xy (docs/specs/scroll.md)" },
+      { path = "gpui::StatefulInteractiveElement::overflow_x_scroll", reason = "use ScrollExt::scroll_x (docs/specs/scroll.md)" },
+      { path = "gpui::StatefulInteractiveElement::overflow_y_scroll", reason = "use ScrollExt::scroll_y (docs/specs/scroll.md)" },
   ]
   ```
 
   flags every call (`use of a disallowed method ...`); make it an error with `[workspace.lints.clippy]
   disallowed_methods = "deny"` plus `[lints] workspace = true` in each crate, or `cargo clippy -- -D
-  clippy::disallowed_methods` in CI. The scroll module and its tests never call these methods (the module sets the style through
+  clippy::disallowed_methods` in CI. The scroll crate and its tests never call these methods (it sets the style through
   `Styled::style()`, and the controls in `tests/scroll.rs` and `tests/scroll_baseline.rs` that need plain GPUI
-  scrolling do the same), so nothing in `mlc-ui-kit` needs an exemption.
+  scrolling do the same), so nothing in it needs an exemption.
 * **a source scan** for the list kinds, which no method ban can see (a bare `uniform_list(` is a scroller): every
   `uniform_list(` and `list(` expression statement in `crates/*/src` has to contain `.guard_scroll(`. A Rust test that
   walks the sources is enough; it should start with an empty allowlist once the migration is done.
 
 ## 8. Testing a scroller
 
-`crates/mlc-ui-kit/tests/scroll.rs` has the harness: a `Scene` view built from a closure, `open`, `redraw`, and
+`crates/mlc-ui-scroll/tests/scroll.rs` has the harness: a `Scene` view built from a closure, `open`, `redraw`, and
 `wheel(x, y, dy)` / `event(.., TouchPhase)` / `notch(..)`; `cx.executor().advance_clock(d)` moves the virtual clock the
 latch reads. To test a screen: build it in a `Scene`, `simulate_event(wheel(..))` over the inner container and assert
 the handles of both containers.
@@ -382,17 +396,20 @@ Move a container by hand (`set_offset`) and redraw before the next event so the 
    change): the page would stall on every code block. Browsers avoid it by latching to the first target; GPUI gives
    no way to keep an inner container's listener out of the event, so the guard undoes its move instead, and only
    once the owner has taken the event (a first version undid it at once and lost events when the owner had left).
+9. **A leaf crate of its own** (§3.0), moved out of the kit. The dock has the outermost scroller, so it needs the same
+   guard and the same latch, and it may not depend on the kit. The alternatives were to put it into `mlc-ui-theme` (which
+   is colors, fonts and icons) or to let the dock depend on the kit.
 
 ## 11. Tests
 
-Pure (`src/scroll/latch.rs`, 15): every row of the §3.3 table, the gap boundary (`GAP - 1 ms` alive, `GAP` dead), the
+Pure (`src/latch.rs`, 15): every row of the §3.3 table, the gap boundary (`GAP - 1 ms` alive, `GAP` dead), the
 phases (`Started`/`Cancelled` release, `Ended`/`Moved` do not), a clock that steps back, refusal with a parked pointer
 and its slack boundary, and two property tests over random event streams
 (`no_latch_survives_a_silence_of_latch_gap`: 400 runs of 600 events with random pauses, jitter and jumps of the pointer
 against a naive history model, asserting every verdict and that no latch outlives `LATCH_GAP`;
 `a_latch_is_dead_after_the_gap_whatever_happened_before`).
 
-Through GPUI's input path (`tests/scroll.rs`, 56): nested vertical (inner moves, outer does not), the end of the inner
+Through GPUI's input path (`tests/scroll.rs`, 55): nested vertical (inner moves, outer does not), the end of the inner
 chains (down and up), content that fits, wheel notches, X-only with a vertical wheel and with horizontal input,
 diagonal events, `wheel_pans`, both axes, inert `scroll_axes`, three levels, siblings, the latch (swallow at the limit,
 renewal by a long tail, the gap boundary, `Started`, `Ended` plus momentum, `Cancelled`, pointer elsewhere, a whole
@@ -402,13 +419,14 @@ pointer, by a pause and by a new gesture; an owner that left the tree does not s
 behind it), occlusion (popover over page, occluding panel at its end, occluding overlay
 without a scroller, `block_mouse_except_scroll`, a deferred popover), handle persistence and the per-frame-handle
 control, `scroll_to_item`, `on_scroll` handlers, the builder chain, ids per call site, `uniform_list` and
-`gpui::list` as outer and inner (including a bottom-aligned, follow-tail transcript with its scroll handler), the
-`ListScrollbar`, a custom probe, layout neutrality (bounds, children, a11y tree, focus and tab order,
-`scroll_to_item`), per-window latches, and a randomized run that asserts after any sequence plus one gap of silence
-the outer container scrolls.
+`gpui::list` as outer and inner (including a bottom-aligned, follow-tail transcript with its scroll handler), a custom
+probe, layout neutrality (bounds, children, a11y tree, focus and tab order, `scroll_to_item`), per-window latches, and
+a randomized run that asserts after any sequence plus one gap of silence the outer container scrolls. The guard with the
+kit's `ListScrollbar` is tested in the kit (`src/scrollbar.rs`).
 
-Mutation check, run on the final code with `cargo test -p mlc-ui-kit --no-fail-fast --lib --test scroll` (each edit
-applied alone, the file restored byte for byte afterwards; failing tests, unit plus integration):
+Mutation check (each edit applied alone, the file restored byte for byte afterwards; failing tests, unit plus
+integration). It was run while the module was still part of the kit; the move into this crate changed doc comments only.
+To repeat it: `cargo test -p mlc-ui-scroll --no-fail-fast --lib --test scroll`.
 
 | edit | failing tests |
 |---|---|

@@ -1,7 +1,7 @@
 //! The GPUI half of scroll arbitration: [`ScrollProbe`] (how to read where a container is scrolled to), the
 //! per-window latch store, and [`ScrollGuard`], the transparent element that arbitrates one container.
 //!
-//! See the module docs of [`crate::scroll`] for the model and for why it is built this way.
+//! See the [crate] docs for the model and for why it is built this way.
 
 use std::collections::HashMap;
 use std::panic::Location;
@@ -294,11 +294,11 @@ impl GuardCore {
 /// not move anything further out, and an event it cannot move passes on to the container behind it. Wrap
 /// **every** scroll container; the one that is not wrapped is not arbitrated. (One exception to "the event that
 /// moves it": while another container owns the gesture and the pointer has not moved, this one is *refused*, and
-/// its move is undone when the probe can undo it; see [`crate::scroll`].)
+/// its move is undone when the probe can undo it; see the [crate] docs.)
 ///
 /// It adds no layout node and no id: the wrapped element lays out, hit-tests, focuses, announces itself to
 /// assistive technology and paints exactly as it does alone. The only additions are one hitbox that blocks
-/// nothing and one window listener (see [`ScrollProbe`] and the [`crate::scroll`] docs).
+/// nothing and one window listener (see [`ScrollProbe`] and the [crate] docs).
 ///
 /// You rarely build one by hand: `Div::scroll_y(id)` and friends ([`super::ScrollExt`]) and
 /// `.guard_scroll(..)` on lists ([`super::UniformListScrollExt`], [`super::ListScrollExt`]) do it. Use it

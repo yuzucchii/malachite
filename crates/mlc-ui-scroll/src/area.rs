@@ -195,7 +195,7 @@ impl Element for ScrollArea {
 ///
 /// ```
 /// use gpui::{ScrollHandle, div, prelude::*, px};
-/// use mlc_ui_kit::ScrollExt;
+/// use mlc_ui_scroll::ScrollExt;
 ///
 /// let handle = ScrollHandle::new();
 /// let _list = div().flex_col().gap(px(4.)).scroll_y("list").track_scroll(&handle).child(div().h(px(900.)));

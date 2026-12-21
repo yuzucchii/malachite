@@ -1,0 +1,15 @@
+[package]
+name = "mlc-ui-scroll"
+description = "Scroll arbitration for GPUI: one wheel event moves one scroll container (the kit and the dock share it)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A leaf: gpui and nothing else, so that every UI crate can use it, the dock (mlc-ui-workspace, which does not know the
+# kit) included. The latch is per window and lives in this crate: one copy of it arbitrates the dock and the widgets.
+[dependencies]
+gpui.workspace = true
+
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }

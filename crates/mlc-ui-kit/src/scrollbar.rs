@@ -163,3 +163,36 @@ mod tests {
         assert_eq!(end.offset(px(600.)), px(-39600.));
     }
 }
+
+/// The scrollbar decorates a list that takes part in scroll arbitration (`guard_scroll`): it works through the guard, and
+/// the wheel is still the list's.
+#[cfg(test)]
+mod scroll_tests {
+    use gpui::{Modifiers, TestAppContext, UniformListScrollHandle, div, point, prelude::*, px, uniform_list};
+
+    use super::ListScrollbar;
+    use crate::UniformListScrollExt;
+    use crate::test_scene::{open, wheel};
+
+    #[gpui::test]
+    fn the_scrollbar_of_a_uniform_list_works_through_the_guard(cx: &mut TestAppContext) {
+        let ul = UniformListScrollHandle::new();
+        let u = ul.clone();
+        let (_, cx) = open(cx, move |window, _| {
+            let list = uniform_list("ul", 30, |range, _, _| range.map(|i| div().h(px(40.)).child(format!("row {i}"))).collect::<Vec<_>>())
+                .guard_scroll(&u)
+                .h(px(200.))
+                .w_full()
+                .with_decoration(ListScrollbar::new(window.current_view(), &u));
+            div().size(px(300.)).child(list).into_any_element()
+        });
+        let list_y = || f32::from(ul.0.borrow().base_handle.offset().y);
+        // The track sits at the right edge; a click there jumps the list (it never touches the wheel path).
+        cx.simulate_click(point(px(295.), px(60.)), Modifiers::none());
+        assert!(list_y() < 0. && list_y() > -1000., "the scrollbar track still takes mouse input: {}", list_y());
+        // And the wheel still arbitrates on the same list.
+        let before = list_y();
+        cx.simulate_event(wheel(10., 100., -30.));
+        assert_eq!(list_y(), before - 30.);
+    }
+}

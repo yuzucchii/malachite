@@ -27,6 +27,7 @@ members = [
     "crates/mlc-skills",
     # ── UI (gpui) ────────────────────────────────────────────────────
     "crates/mlc-ui-theme",
+    "crates/mlc-ui-scroll",
     "crates/mlc-ui-kit",
     "crates/mlc-ui-workspace",
     "crates/mlc-ui-state",
@@ -65,6 +66,7 @@ mlc-search = { path = "crates/mlc-search" }
 mlc-skills = { path = "crates/mlc-skills" }
 mlc-client = { path = "crates/mlc-client" }
 mlc-ui-theme = { path = "crates/mlc-ui-theme" }
+mlc-ui-scroll = { path = "crates/mlc-ui-scroll" }
 mlc-ui-kit = { path = "crates/mlc-ui-kit" }
 mlc-ui-workspace = { path = "crates/mlc-ui-workspace" }
 mlc-ui-state = { path = "crates/mlc-ui-state" }
@@ -184,6 +186,8 @@ opt-level = 2
 # batches ran 3-10x slower at opt-level 0 (numbers in docs/perf.md). Only the UI crates are raised; the
 # daemon, the CLI and the other core crates stay unoptimized so their rebuilds stay fast.
 [profile.dev.package.mlc-ui-state]
+opt-level = 2
+[profile.dev.package.mlc-ui-scroll]
 opt-level = 2
 [profile.dev.package.mlc-ui-kit]
 opt-level = 2
