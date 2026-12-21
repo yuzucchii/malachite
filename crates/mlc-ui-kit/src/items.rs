@@ -311,3 +311,63 @@ mod tests {
         assert_eq!(nav(ItemView::Grid, "down", false, 0, 0, 3), None);
     }
 }
+
+/// An item collection is a scroll container inside a dock pane or a page: one wheel event moves the collection or the
+/// container behind it, never both.
+#[cfg(test)]
+mod scroll_tests {
+    use gpui::{AnyElement, App, ScrollHandle, TestAppContext, Window, div, prelude::*, px};
+
+    use super::{ItemCollection, ItemView};
+    use crate::ScrollExt;
+    use crate::test_scene::{open, pause, redraw, wheel, y};
+
+    /// A 300 px page: 50 px of spacer, the 200 px tall collection of 40 rows (y 50..250), a long spacer.
+    fn page(view: ItemView, items: &ScrollHandle, page: &ScrollHandle) -> impl Fn(&mut Window, &mut App) -> AnyElement + use<> {
+        let (items, page) = (items.clone(), page.clone());
+        move |_, _| {
+            let rows = (0..40).map(|i| div().h(px(60.)).child(format!("item {i}")).into_any_element()).collect();
+            div()
+                .size(px(300.))
+                .scroll_y("page")
+                .track_scroll(&page)
+                .child(div().h(px(50.)))
+                .child(div().h(px(200.)).flex().flex_col().child(ItemCollection::new("items", view, rows).track_scroll(&items)))
+                .child(div().h(px(800.)))
+                .into_any_element()
+        }
+    }
+
+    #[gpui::test]
+    fn a_collection_in_a_page_scrolls_alone_and_hands_the_wheel_over_at_its_end(cx: &mut TestAppContext) {
+        for view in ItemView::ALL {
+            let (items, pg) = (ScrollHandle::new(), ScrollHandle::new());
+            let (_, cx) = open(cx, page(view, &items, &pg));
+            assert!(f32::from(items.max_offset().y) > 500., "{view:?}: the collection overflows");
+            cx.simulate_event(wheel(100., 150., -40.));
+            assert_eq!((y(&items), y(&pg)), (-40., 0.), "{view:?}: the collection moves and the page does not");
+            cx.simulate_event(wheel(100., 150., -90000.));
+            let end = y(&items);
+            assert_eq!(end, -f32::from(items.max_offset().y), "{view:?}: to its end");
+            cx.simulate_event(wheel(100., 150., -30.));
+            assert_eq!((y(&items), y(&pg)), (end, 0.), "{view:?}: the end holds the rest of the gesture");
+            pause(cx);
+            cx.simulate_event(wheel(100., 150., -30.));
+            assert_eq!((y(&items), y(&pg)), (end, -30.), "{view:?}: a new flick at the end scrolls the page");
+        }
+    }
+
+    #[gpui::test]
+    fn a_collection_keeps_its_scroll_when_it_is_redrawn_and_reveals_items_for_the_keyboard(cx: &mut TestAppContext) {
+        let (items, pg) = (ScrollHandle::new(), ScrollHandle::new());
+        let (scene, cx) = open(cx, page(ItemView::List, &items, &pg));
+        cx.simulate_event(wheel(100., 150., -100.));
+        redraw(cx, &scene);
+        assert_eq!(y(&items), -100., "a redraw does not reset the position");
+        // The cursor row is brought into view through the caller's handle (the children are the rows).
+        items.scroll_to_item(30);
+        redraw(cx, &scene);
+        // Row 30 spans 1800..1860 of the content; the viewport is 200 px: it is in view for offsets 1660..=1800.
+        assert!((1660.0..=1800.0).contains(&-y(&items)), "row 30 is in view now: {}", y(&items));
+    }
+}

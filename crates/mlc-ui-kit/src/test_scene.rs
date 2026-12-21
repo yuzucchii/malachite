@@ -84,3 +84,24 @@ pub(crate) fn scrolled(cx: &mut VisualTestContext, viewport: &'static str, conte
     let c = cx.debug_bounds(content).unwrap_or_else(|| panic!("`{content}` was not drawn"));
     (f(c.origin.x - v.origin.x), f(c.origin.y - v.origin.y))
 }
+
+/// The top-left corner, in window pixels, of the accessibility node labelled `label`: for the things that have no
+/// debug selector (menu rows, books on a shelf). Turns accessibility on and draws once, so call it when the scene is
+/// at rest.
+pub(crate) fn a11y_pos(cx: &mut VisualTestContext, label: &str) -> Option<(f32, f32)> {
+    cx.simulate_accessibility_activation();
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    let scale = cx.update(|window, _| window.scale_factor());
+    let update = cx.update(|window, _| window.last_a11y_tree_update().cloned())?;
+    update
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some(label))
+        .and_then(|(_, node)| node.bounds().map(|b| (b.x0 as f32 / scale, b.y0 as f32 / scale)))
+}
+
+/// The top of the accessibility node labelled `label` (see [`a11y_pos`]).
+pub(crate) fn a11y_top(cx: &mut VisualTestContext, label: &str) -> Option<f32> {
+    a11y_pos(cx, label).map(|(_, top)| top)
+}

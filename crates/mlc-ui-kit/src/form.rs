@@ -1002,3 +1002,82 @@ mod tests {
         assert_eq!(list_placement(px(0.), px(40.), px(900.), 400).1, px(288.));
     }
 }
+
+/// The open list of a select is a scroll container in an occluding popover over whatever page holds the select: one
+/// wheel event moves the list or the page beside the popover, never both.
+#[cfg(test)]
+mod scroll_tests {
+    use gpui::{AnyElement, App, Entity, ScrollHandle, TestAppContext, VisualTestContext, Window, div, prelude::*, px, size};
+
+    use super::{Select, SelectOption};
+    use crate::ScrollExt;
+    use crate::test_scene::{open, pause, wheel, y};
+
+    /// A 700 px page: 50 px of spacer, a select (y 50..82), a long spacer.
+    fn page(select: &Entity<Select>, handle: &ScrollHandle) -> impl Fn(&mut Window, &mut App) -> AnyElement + use<> {
+        let (select, handle) = (select.clone(), handle.clone());
+        move |_, _| {
+            div()
+                .size(px(700.))
+                .scroll_y("page")
+                .track_scroll(&handle)
+                .child(div().h(px(50.)))
+                .child(div().w(px(300.)).child(select.clone()))
+                .child(div().h(px(900.)))
+                .into_any_element()
+        }
+    }
+
+    fn new_select(cx: &mut TestAppContext, options: usize) -> Entity<Select> {
+        cx.new(|cx| Select::new((0..options).map(|i| SelectOption::simple(format!("Option {i}"))).collect(), cx))
+    }
+
+    /// Opens the select and lets it measure its trigger and place its list.
+    fn open_select(select: &Entity<Select>, cx: &mut VisualTestContext) {
+        cx.simulate_resize(size(px(700.), px(700.)));
+        select.update(cx, |s, cx| s.toggle(cx));
+        for _ in 0..4 {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+        }
+        cx.run_until_parked();
+    }
+
+    fn list_y(select: &Entity<Select>, cx: &mut VisualTestContext) -> f32 {
+        select.read_with(cx, |s, _| f32::from(s.scroll.0.borrow().base_handle.offset().y))
+    }
+
+    // The list opens below the trigger (y 82..) and is 8 rows of 36 px: (100, 150) is inside it.
+    const OVER_LIST: (f32, f32) = (100., 150.);
+
+    #[gpui::test]
+    fn the_open_list_scrolls_alone_and_the_page_beside_it_scrolls_on_its_own(cx: &mut TestAppContext) {
+        let (select, pg) = (new_select(cx, 30), ScrollHandle::new());
+        let (_, cx) = open(cx, page(&select, &pg));
+        open_select(&select, cx);
+        assert!(select.read_with(cx, |s, _| s.open), "the list is open");
+
+        cx.simulate_event(wheel(OVER_LIST.0, OVER_LIST.1, -50.));
+        assert_eq!((list_y(&select, cx), y(&pg)), (-50., 0.), "the list scrolls and the page does not");
+        cx.simulate_event(wheel(OVER_LIST.0, OVER_LIST.1, -9000.));
+        let end = list_y(&select, cx);
+        assert!(end < -500., "the list is at its end ({end})");
+        pause(cx);
+        cx.simulate_event(wheel(OVER_LIST.0, OVER_LIST.1, -30.));
+        assert_eq!((list_y(&select, cx), y(&pg)), (end, 0.), "the popover occludes the page: nothing behind it scrolls");
+        // Beside the popover (it is 248 px wide and starts at the select's left edge) the page scrolls as usual.
+        pause(cx);
+        cx.simulate_event(wheel(600., 150., -30.));
+        assert_eq!((list_y(&select, cx), y(&pg)), (end, -30.));
+        assert!(select.read_with(cx, |s, _| s.open), "scrolling the page does not close the list");
+    }
+
+    #[gpui::test]
+    fn a_short_list_does_not_scroll_and_still_blocks_the_page_behind_it(cx: &mut TestAppContext) {
+        let (select, pg) = (new_select(cx, 3), ScrollHandle::new());
+        let (_, cx) = open(cx, page(&select, &pg));
+        open_select(&select, cx);
+        cx.simulate_event(wheel(OVER_LIST.0, 100., -50.));
+        assert_eq!((list_y(&select, cx), y(&pg)), (0., 0.), "three options fit: the list has nothing to scroll");
+    }
+}

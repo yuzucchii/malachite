@@ -270,6 +270,12 @@ impl TextInput {
         self.scroll_mirror.set(scroll);
     }
 
+    /// How far the text is scrolled, for the tests of containers that hold a text area.
+    #[cfg(test)]
+    pub(crate) fn scroll_offset(&self) -> Point<Pixels> {
+        self.scroll
+    }
+
     /// Single-line input (bordered by default). Enter emits `Submit`.
     pub fn single_line(cx: &mut Context<Self>) -> Self {
         Self::new_inner(false, cx)

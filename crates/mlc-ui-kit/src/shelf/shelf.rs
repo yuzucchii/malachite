@@ -359,6 +359,7 @@ impl Render for Shelf {
             self.layout_cache = None;
         }
         let lay = self.layout();
+        let content_w = lay.content_w;
         let narrow = self.narrow();
         let w = self.width;
         let n = self.order.len();
@@ -482,7 +483,9 @@ impl Render for Shelf {
         };
 
         let body: AnyElement = if narrow {
-            let rows = div().flex().flex_row().child(make_row(self, 0, cx));
+            // The row is as wide as its books. (A flex row left at `auto` width would stretch to the strip and the
+            // books would overflow it unseen by the scroller, which then has nothing to scroll.)
+            let rows = div().flex().flex_row().flex_none().w(px(content_w)).child(make_row(self, 0, cx));
             // A single row that scrolls sideways: a strip, so a vertical wheel pans it too and passes on at its ends.
             div().w(px(w)).h(px(ROW_H)).scroll_x("shelf-scroll").wheel_pans().child(rows).into_any_element()
         } else {
@@ -589,5 +592,164 @@ mod tests {
         let b = layout(&foot, 760.0, false);
         assert_eq!(a.rows.len(), b.rows.len());
         assert!(a.rows[..a.rows.len() - 1].iter().all(|r| r.len() >= 15), "about 18 books fit in 760 px");
+    }
+}
+
+/// The shelf lives in a panel that scrolls (the dock, a settings page): its rows, its sideways strip and its card are
+/// scroll containers inside it. One wheel event moves one of them, and never what is behind the dimmed card.
+#[cfg(test)]
+mod scroll_tests {
+    use gpui::{AnyElement, App, Entity, Modifiers, ScrollHandle, TestAppContext, VisualTestContext, Window, div, point, prelude::*, px, size};
+
+    use super::Shelf;
+    use crate::ScrollExt;
+    use crate::shelf::detail::{CARD_BODY_SELECTOR, CARD_CONTENT_SELECTOR};
+    use crate::shelf::model::{Finding, Risk, SkillState, SkillView};
+    use crate::test_scene::{a11y_pos, open, pause, scrolled, wheel, y};
+
+    fn skill(i: usize, findings: usize) -> SkillView {
+        SkillView {
+            id: format!("skill-{i}").into(),
+            name: format!("skill-{i}").into(),
+            description: "does a thing".into(),
+            state: SkillState::Scanned,
+            risk: Risk::Harmless,
+            source: "acme/x".into(),
+            commands: vec![format!("/skill-{i}:run").into()],
+            findings: (0..findings)
+                .map(|n| Finding { severity: Risk::Harmless, text: format!("finding {n}: a sentence long enough to wrap inside the card").into() })
+                .collect(),
+        }
+    }
+
+    fn new_shelf(cx: &mut TestAppContext, books: usize, findings: usize) -> Entity<Shelf> {
+        cx.new(|cx| {
+            let mut shelf = Shelf::new(cx, (0..books).map(|i| skill(i, findings)).collect(), true);
+            shelf.reduced_motion = true;
+            shelf
+        })
+    }
+
+    /// A 700 px page: 50 px of spacer, the shelf in a `w` x `h` box (y 50..), a long spacer.
+    fn page(shelf: &Entity<Shelf>, page: &ScrollHandle, w: f32, h: f32) -> impl Fn(&mut Window, &mut App) -> AnyElement + use<> {
+        let (shelf, page) = (shelf.clone(), page.clone());
+        move |_, _| {
+            div()
+                .size(px(700.))
+                .scroll_y("page")
+                .track_scroll(&page)
+                .child(div().h(px(50.)))
+                .child(div().w(px(w)).h(px(h)).child(shelf.clone()))
+                .child(div().h(px(900.)))
+                .into_any_element()
+        }
+    }
+
+    /// The shelf lays out to the area it measured on the previous frame: draw a few.
+    fn settle(cx: &mut VisualTestContext) {
+        cx.simulate_resize(size(px(700.), px(700.)));
+        for _ in 0..4 {
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+        }
+        cx.run_until_parked();
+    }
+
+    fn rows_y(shelf: &Entity<Shelf>, cx: &mut VisualTestContext) -> f32 {
+        shelf.read_with(cx, |s, _| f32::from(s.scroll.0.borrow().base_handle.offset().y))
+    }
+
+    #[gpui::test]
+    fn the_rows_of_a_wide_shelf_scroll_alone_and_hand_the_wheel_over_at_their_end(cx: &mut TestAppContext) {
+        let (shelf, pg) = (new_shelf(cx, 21, 0), ScrollHandle::new());
+        let (_, cx) = open(cx, page(&shelf, &pg, 560., 220.));
+        settle(cx);
+        assert!(!shelf.read_with(cx, |s, _| s.narrow()));
+
+        cx.simulate_event(wheel(280., 200., -40.));
+        assert_eq!((rows_y(&shelf, cx), y(&pg)), (-40., 0.), "the rows scroll and the page does not");
+        cx.simulate_event(wheel(280., 200., -9000.));
+        let end = rows_y(&shelf, cx);
+        assert!(end < -100., "the rows are at their end ({end})");
+        cx.simulate_event(wheel(280., 200., -30.));
+        assert_eq!((rows_y(&shelf, cx), y(&pg)), (end, 0.), "the end holds the rest of the gesture");
+        pause(cx);
+        cx.simulate_event(wheel(280., 200., -30.));
+        assert_eq!((rows_y(&shelf, cx), y(&pg)), (end, -30.), "a new flick at the end scrolls the page");
+    }
+
+    #[gpui::test]
+    fn a_narrow_shelf_is_a_strip_a_vertical_wheel_pans_and_the_page_gets_the_wheel_at_its_end(cx: &mut TestAppContext) {
+        let (shelf, pg) = (new_shelf(cx, 21, 0), ScrollHandle::new());
+        let first = skill(0, 0).aria();
+        let (_, cx) = open(cx, page(&shelf, &pg, 320., 174.));
+        settle(cx);
+        assert!(shelf.read_with(cx, |s, _| s.narrow()), "320 px is a narrow shelf");
+        let (x0, _) = a11y_pos(cx, &first).expect("the first book is drawn");
+
+        // A strip: the vertical wheel pans it (and not the page).
+        cx.simulate_event(wheel(150., 120., -30.));
+        assert_eq!((a11y_pos(cx, &first).map(|p| p.0), y(&pg)), (Some(x0 - 30.), 0.), "the strip pans, the page does not");
+        pause(cx);
+        cx.simulate_event(wheel(150., 120., -90000.));
+        let end = a11y_pos(cx, &first).map(|p| p.0);
+        assert!(end.is_some_and(|x| x < x0 - 500.), "the strip is panned to its end ({end:?})");
+        cx.simulate_event(wheel(150., 120., -30.));
+        assert_eq!((a11y_pos(cx, &first).map(|p| p.0), y(&pg)), (end, 0.), "the end holds the rest of the gesture");
+        pause(cx);
+        cx.simulate_event(wheel(150., 120., -30.));
+        assert_eq!((a11y_pos(cx, &first).map(|p| p.0), y(&pg)), (end, -30.), "at its end the strip passes the wheel to the page");
+    }
+
+    /// Opens the card of book 0 and lets the shelf draw it.
+    fn open_card(shelf: &Entity<Shelf>, cx: &mut VisualTestContext) {
+        shelf.update(cx, |s, cx| s.select(Some(0), cx));
+        settle(cx);
+    }
+
+    #[gpui::test]
+    fn the_dimmed_shelf_behind_a_card_does_not_scroll_and_a_click_on_it_still_closes_the_card(cx: &mut TestAppContext) {
+        let (shelf, pg) = (new_shelf(cx, 21, 0), ScrollHandle::new());
+        let (_, cx) = open(cx, page(&shelf, &pg, 560., 300.));
+        settle(cx);
+        open_card(&shelf, cx);
+        assert_eq!(shelf.read_with(cx, |s, _| s.selected), Some(0), "the card is open");
+        // (20, 200) is on the scrim, left of the 440 px card.
+        cx.simulate_event(wheel(20., 200., -40.));
+        assert_eq!((rows_y(&shelf, cx), y(&pg)), (0., 0.), "the scrim blocks the rows and the page behind it");
+        cx.simulate_event(wheel(20., 200., -9000.));
+        pause(cx);
+        cx.simulate_event(wheel(20., 200., -40.));
+        assert_eq!((rows_y(&shelf, cx), y(&pg)), (0., 0.), "and so it does with every event of a flick");
+        // Hover and click on the scrim itself still work.
+        cx.simulate_mouse_move(point(px(20.), px(200.)), None, Modifiers::none());
+        cx.simulate_click(point(px(20.), px(200.)), Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(shelf.read_with(cx, |s, _| s.selected), None, "a click on the scrim closes the card");
+        // With the card closed the rows behind take the wheel again.
+        pause(cx);
+        cx.simulate_event(wheel(20., 200., -40.));
+        assert_eq!((rows_y(&shelf, cx), y(&pg)), (-40., 0.));
+    }
+
+    #[gpui::test]
+    fn the_body_of_a_tall_card_scrolls_alone_and_nothing_behind_the_card_moves(cx: &mut TestAppContext) {
+        let (shelf, pg) = (new_shelf(cx, 21, 40), ScrollHandle::new());
+        let (_, cx) = open(cx, page(&shelf, &pg, 560., 300.));
+        settle(cx);
+        open_card(&shelf, cx);
+        let offset = |cx: &mut VisualTestContext| scrolled(cx, CARD_BODY_SELECTOR, CARD_CONTENT_SELECTOR).1;
+        let body = cx.debug_bounds(CARD_BODY_SELECTOR).expect("the card body is drawn");
+        let over = (f32::from(body.origin.x + body.size.width / 2.), f32::from(body.origin.y + body.size.height / 2.));
+        let range = f32::from(cx.debug_bounds(CARD_CONTENT_SELECTOR).unwrap().size.height - body.size.height);
+        assert!(range > 200., "forty findings overflow the card ({range})");
+
+        cx.simulate_event(wheel(over.0, over.1, -40.));
+        assert_eq!((offset(cx), rows_y(&shelf, cx), y(&pg)), (-40., 0., 0.), "the card body scrolls alone");
+        cx.simulate_event(wheel(over.0, over.1, -90000.));
+        assert_eq!(offset(cx), -range);
+        pause(cx);
+        cx.simulate_event(wheel(over.0, over.1, -40.));
+        assert_eq!((offset(cx), rows_y(&shelf, cx), y(&pg)), (-range, 0., 0.), "at its end nothing behind the card scrolls");
     }
 }
