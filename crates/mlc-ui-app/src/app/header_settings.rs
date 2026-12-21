@@ -113,7 +113,7 @@ fn row(i: usize, button: HeaderButton, visible: bool, prefs: &PaneHeaderPrefs, c
             d.child(step("header-up", ic::UP, true, prefs.can_move_up(button))).child(step("header-down", ic::DOWN, false, prefs.can_move_down(button)))
         })
         // The grip stays at the left edge of the header: nothing to move, the row stays aligned.
-        .when(button.is_grip(), |d| d.child(div().flex_none().w(px(2. * 32. + 12.))))
+        .when(button.is_grip(), |d| d.child(div().flex_none().w(px(2. * 28. + 12.))))
 }
 
 impl MalachiteRoot {
