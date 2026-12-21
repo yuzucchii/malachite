@@ -34,9 +34,9 @@ All of this was read in `gpui/crates/gpui/src` and reproduced with `crates/mlc-u
 
 | | |
 |---|---|
-| B1 Ownership | One event moves at most one container of the chain under the pointer: the innermost one that actually moves wins; containers further out neither move nor hear it. |
+| B1 Ownership | One event moves at most one container of the chain under the pointer: the innermost one that actually moves wins; containers further out neither move nor hear it. (Refinement, B3: a container that would only move because the page slid under a parked pointer does not win against the owner of the gesture.) |
 | B2 Chaining | A container that cannot move for the event (content fits, wrong axis, at its limit) passes it outward. |
-| B3 Latch | The container that consumed an event of a gesture keeps swallowing the rest of the gesture, even at its limit, so momentum does not leak. Released after `LATCH_GAP` of silence, by `Started` (and `Cancelled`), and when the pointer is not over the owner. Never by `Ended`. A latch never outlives `LATCH_GAP` of silence. |
+| B3 Latch | The container that consumed an event of a gesture keeps swallowing the rest of the gesture, even at its limit, so momentum does not leak, and keeps it against containers that merely slide under a pointer that did not move. Released after `LATCH_GAP` of silence, by `Started` (and `Cancelled`), when the pointer is not over the owner, and handed over when the pointer moved. Never by `Ended`. A latch never outlives `LATCH_GAP` of silence. |
 | B4 Occlusion | An occluding hitbox still hides everything behind it from the wheel; a scroller in front wins. |
 | B5 Neutrality | A guarded container has the same bounds, children, ids, selectors, a11y nodes, focus, tab order, `scroll_to_item` and scrollbars as the same container unguarded. |
 | B6 Kinds | `div` scrollers (own or caller's `ScrollHandle`), `uniform_list`, `gpui::list`, and custom scrollers. |
@@ -64,7 +64,8 @@ The listener, per event:
    `Started` or `Cancelled` phase releases it).
 2. **Bubble:** compare the position with the snapshot. `moved` means the container's own listener moved it for this
    event. Ask the latch (§3.3). On `Consume`, `cx.stop_propagation()`: every listener registered earlier, i.e. every
-   container further out, is skipped. On `Pass` nothing happens and the next container out is asked.
+   container further out, is skipped. On `Pass` nothing happens and the next container out is asked. On `Refuse` the
+   probe puts the container back where the snapshot says (if it can) and the event goes on to the owner.
 
 "Did it move" is **measured**: nothing predicts what GPUI will do with a delta (axis filters, concurrent scroll,
 clamping, list anchors), so the rule is exact for all of them.
@@ -86,18 +87,33 @@ One `ScrollLatch<GlobalElementId>` per window (an app global keyed by `WindowId`
 entry). Time is the executor clock (the virtual one in tests) as a `Duration` since the first reading.
 
 `begin(now, phase)`: expire a stale owner; `Started` or `Cancelled` release it.
-`arbitrate(now, key, moved, over)`, called per container, innermost first:
+`arbitrate(now, key, moved, over, pointer)`, called per container, innermost first:
 
-| `over` | `moved` | is owner | result |
-|---|---|---|---|
-| no | - | yes | owner released (the pointer left it), **Pass** |
-| no | - | no | **Pass** (a container that "moved" without the pointer over it is not an owner either) |
-| yes | yes | - | owner := this one, **Consume** |
-| yes | no | yes | owner refreshed, **Consume** (the swallow at the limit that stops the leak) |
-| yes | no | no | **Pass** (chaining) |
+| `over` | `moved` | is owner | pointer parked | result |
+|---|---|---|---|---|
+| no | - | yes | - | owner released (the pointer left it), **Pass** |
+| no | - | no | - | **Pass** (a container that "moved" without the pointer over it is not an owner either) |
+| yes | - | yes | - | owner refreshed, **Consume** (the swallow at the limit that stops the leak) |
+| yes | no | no | - | **Pass** (chaining) |
+| yes | yes | no | yes, with a live owner | **Refuse** |
+| yes | yes | no | no, or no live owner | owner := this one, **Consume** |
+
+"Parked" means the pointer is within `POINTER_SLACK` (4 px, the jitter of a hand) of where it was at the owner's last
+event. It is what tells "the user pointed at another box" (hand over) from "the page moved under a pointer that did
+not" (refuse): flick a page with the pointer resting, and every box that slides under the pointer would otherwise
+take the rest of the flick away from the page. Browsers pick the target once, at the start of the gesture;
+`Refuse` is how a container that has no way to stay out of the event (its own listener runs first) gets the same
+result. For a touch pan GPUI already reports the position where the pan started, so a touch gesture is parked by
+construction.
+
+A refused container has already moved (its own listener ran before the guard). If the probe can put it back
+(`ScrollHandle`, `UniformListScrollHandle`, or `ScrollProbe::restoring(..)`), it does, within the same dispatch, so
+no frame ever shows the move. A `ListState` cannot be restored exactly, and a custom probe cannot unless given a
+restore: those containers scroll along with the page, as they would without a guard (§9).
 
 An owner is alive while `now - last < LATCH_GAP`; every decision starts by dropping a dead one, so there is no timer
-and no other way for a latch to survive. **Invariant: a latch never outlives `LATCH_GAP` of silence.**
+and no other way for a latch to survive. **Invariant: a latch never outlives `LATCH_GAP` of silence.** Only the
+owner's own events renew it: a refusal does not.
 
 `LATCH_GAP = 180 ms`:
 
@@ -172,8 +188,9 @@ pub trait ListScrollExt        { fn guard_scroll(self, &ListState, key: impl Int
 impl ScrollGuard<E: Element> { pub fn new(inner: E, probe: impl Into<ScrollProbe>) -> Self;   // inner has an id
                                pub fn keyed(inner: E, probe: impl Into<ScrollProbe>, key: impl Into<ElementId>) -> Self; }
 impl ScrollProbe { pub fn custom(read: impl Fn(&App) -> Point<Pixels> + 'static) -> Self;
+                   pub fn restoring(self, restore: impl Fn(Point<Pixels>, &mut App) + 'static) -> Self;
                    pub fn position(&self, cx: &App) -> Point<Pixels>; }   // From<&ScrollHandle | &UniformListScrollHandle | &ListState>
-// the pure core, mlc_ui_kit::scroll::{ScrollLatch, GesturePhase, Verdict}
+// the pure core, mlc_ui_kit::scroll::{ScrollLatch, GesturePhase, Verdict, Pointer, POINTER_SLACK}
 ```
 
 `ScrollGuard<UniformList>` forwards `with_decoration`, `with_sizing_behavior`, `with_horizontal_sizing_behavior`,
@@ -247,8 +264,10 @@ after:  div().scroll_y("pane").on_scroll(cx.listener(Self::on_scroll)).track_scr
 **Something that scrolls itself from `on_scroll`** (the multi-line `TextArea`): wrap its element and give it a probe.
 
 ```text
-after:  ScrollGuard::new(text_div_with_id, ScrollProbe::custom(move |_| point(px(0.), px(mirror.get()))))
-        // `mirror`: an Rc<Cell<f32>> the entity writes whenever it changes its scroll; do not read the entity in the probe
+after:  ScrollGuard::new(text_div_with_id, ScrollProbe::custom(move |_| point(px(0.), px(mirror.get())))
+            .restoring(move |to, cx| entity.update(cx, |t, cx| { t.scroll.y = to.y; cx.notify(); })))
+        // `mirror`: an Rc<Cell<f32>> the entity writes whenever it changes its scroll; do not read the entity in the probe.
+        // `restoring` is optional: it lets the guard put the text back when the page slid under a parked pointer.
 ```
 
 **An overlay panel or popover with its own scroller**: `.occlude()` keeps the page behind it from scrolling even when
@@ -311,7 +330,11 @@ the handles of both containers.
   inside-out if it has to be gradual.
 * A pointer that moves onto another scroller in the middle of a gesture hands the gesture over to it (the latch
   follows the pointer, §3.3). macOS delivers momentum events at the *current* pointer position, so the momentum of a
-  flick follows a pointer that moved.
+  flick follows a pointer that moved. A pointer that drifts by less than `POINTER_SLACK` between two events does not
+  count as moved.
+* A `gpui::list`, or a custom scroller without `restoring`, that slides under a parked pointer cannot be put back:
+  the page keeps the gesture (it is not stolen) and that container scrolls along with it, as without a guard.
+  Inner `div` scrollers and `uniform_list`s, which is nearly every case, are restored exactly.
 * A wheel that never pauses for `LATCH_GAP` stays with the container that owns it, as in a browser.
 * `on_scroll` handlers of containers further out do not hear an event that an inner container consumed. Use a
   capture-phase `window.on_mouse_event::<ScrollEvent>` to observe scrolling in a subtree.
@@ -339,6 +362,11 @@ the handles of both containers.
 6. **The guard's hitbox sits behind the container's own** (inserted before it), so an `.occlude()`d container does not
    look "hovered" to its guard; nothing can scroll behind such a container anyway.
 7. **`LATCH_GAP` is 180 ms** (§3.3) and `Duration`-typed so tests move it with the virtual clock.
+8. **The owner keeps the gesture against a parked pointer** (the `Refuse` verdict, §3.3). The brief's rule, "the
+   innermost container that moves wins", lets a box that slides under the pointer during a flick steal the rest of
+   the flick (found by `content_that_passes_under_a_parked_pointer_does_not_steal_the_gesture`, red before the
+   change): the page would stall on every code block. Browsers avoid it by latching to the first target; GPUI gives
+   no way to keep an inner container's listener out of the event, so the guard undoes its move instead.
 
 ## 11. Tests
 

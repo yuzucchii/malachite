@@ -77,6 +77,14 @@
 //! new gesture starts (`Started`) or is cancelled, and when an event arrives with the pointer elsewhere. It is
 //! **never** released by `Ended`, because the momentum follows `Ended`.
 //!
+//! The other half of latching: a flick of a page carries the content under a pointer that does not move, and an
+//! inner box that slides under it would take the rest of the flick away from the page. So a container that moves
+//! while another one owns the gesture **and the pointer is where it was** (within [`POINTER_SLACK`]) is *refused*:
+//! its own move is undone when the probe can undo it (a `ScrollHandle` or `UniformListScrollHandle`, or a custom
+//! probe given [`ScrollProbe::restoring`]), the event goes on to the owner, and the page keeps scrolling. Moving
+//! the pointer, pausing for [`LATCH_GAP`] or starting a new gesture hands the next event to whatever is under the
+//! pointer.
+//!
 //! The decision logic is the pure state machine [`ScrollLatch`], tested without a window. A latch that outlived
 //! [`LATCH_GAP`] of silence would be a scroll trap, the worst possible failure, so the machine checks the clock
 //! before it trusts any state (there is no timer to forget), and a property test holds it to that.
@@ -96,6 +104,9 @@
 //!   it (an unwrapped outer one is not moved), but an unwrapped inner one inside a wrapped outer one still scrolls
 //!   both. Wrap every one; the way to forget is closed by a lint (see `docs/specs/scroll.md`).
 //! * A pointer that moves onto another scroller in the middle of a gesture hands the gesture over to it.
+//! * A `gpui::list` (or a custom scroller without [`ScrollProbe::restoring`]) that slides under a parked pointer
+//!   cannot be put back: the page keeps the gesture, and that container scrolls along with it, as it would
+//!   without a guard.
 //! * A wheel that never pauses for [`LATCH_GAP`] stays with the container that owns it, like a browser's.
 //! * `on_scroll` handlers of containers further out do not hear an event an inner container consumed. To observe
 //!   scrolling in a subtree, use a capture-phase `window.on_mouse_event`, which runs before any consumption.
@@ -112,5 +123,5 @@ mod lists;
 
 pub use area::{ScrollArea, ScrollExt};
 pub use guard::{ScrollGuard, ScrollProbe};
-pub use latch::{GesturePhase, LATCH_GAP, ScrollLatch, Verdict};
+pub use latch::{GesturePhase, LATCH_GAP, POINTER_SLACK, Pointer, ScrollLatch, Verdict};
 pub use lists::{ListScrollExt, UniformListScrollExt};

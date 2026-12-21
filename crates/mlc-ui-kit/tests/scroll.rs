@@ -566,6 +566,119 @@ fn a_whole_trackpad_flick_never_leaks_into_the_page_and_the_next_swipe_chains(cx
     assert_eq!((y(&inner), y(&outer)), (-40., -20.));
 }
 
+// A flick on the page with the pointer parked: the page scrolls and boxes pass under the pointer.
+//
+// `PARKED` is above the inner box (y 50..150) of `nested(..)`; every event scrolls the page by 30, so from the
+// second event on the box is under the pointer. The page must keep the gesture it started.
+const PARKED: (f32, f32) = OVER_OUTER_ONLY;
+
+fn flick(cx: &mut VisualTestContext, steps: usize) {
+    for _ in 0..steps {
+        cx.simulate_event(wheel(PARKED.0, PARKED.1, -30.));
+        sleep(cx, ms(16));
+    }
+}
+
+#[gpui::test]
+fn content_that_passes_under_a_parked_pointer_does_not_steal_the_gesture(cx: &mut TestAppContext) {
+    let (outer, inner) = (ScrollHandle::new(), ScrollHandle::new());
+    let (_, cx) = open(cx, nested(&outer, &inner, 500.));
+    for step in 1..=8 {
+        flick(cx, 1);
+        assert_eq!(y(&outer), -30. * step as f32, "step {step}: the page keeps the gesture it started");
+        assert_eq!(y(&inner), 0., "step {step}: the inner box under the pointer does not move");
+    }
+}
+
+#[gpui::test]
+fn a_whole_flick_to_the_end_of_the_page_with_a_box_sliding_by_and_the_momentum_after_it(cx: &mut TestAppContext) {
+    let (outer, inner) = (ScrollHandle::new(), ScrollHandle::new());
+    let (_, cx) = open(cx, nested(&outer, &inner, 500.));
+    cx.simulate_event(event(PARKED.0, PARKED.1, 0., -2., TouchPhase::Started));
+    flick(cx, 40); // far past the end of the page (650 px)
+    assert_eq!((y(&outer), y(&inner)), (-650., 0.));
+    // The box is long gone from under the pointer and the page is at its end: the tail does not leak anywhere.
+    flick(cx, 5);
+    assert_eq!((y(&outer), y(&inner)), (-650., 0.));
+}
+
+#[gpui::test]
+fn a_uniform_list_that_slides_under_a_parked_pointer_does_not_steal_either(cx: &mut TestAppContext) {
+    let (page, ul) = (ScrollHandle::new(), UniformListScrollHandle::new());
+    let (_, cx) = open(cx, list_in_page(&page, &ul));
+    flick(cx, 6);
+    assert_eq!((y(&page), list_y(&ul)), (-180., 0.));
+}
+
+#[gpui::test]
+fn a_list_state_cannot_be_put_back_so_it_scrolls_along_with_the_page_the_documented_limit(cx: &mut TestAppContext) {
+    // A `ListState` has no exact restore (its follow-tail state is part of its position). The page keeps the gesture
+    // (it is not stolen), and the list moves with it, as it would without a guard.
+    let (page, state) = (ScrollHandle::new(), list_state(30, ListAlignment::Top));
+    let (_, cx) = open(cx, list_in_a_page(&page, &state));
+    flick(cx, 6);
+    assert_eq!(y(&page), -180., "the page keeps scrolling");
+    assert!(list_top(&state) < 0., "the list scrolled along (limit)");
+}
+
+#[gpui::test]
+fn a_custom_scroller_is_put_back_only_when_its_probe_knows_how(cx: &mut TestAppContext) {
+    for restoring in [false, true] {
+        let (page, offset) = (ScrollHandle::new(), Rc::new(Cell::new(0f32)));
+        let (p, o) = (page.clone(), offset.clone());
+        let (_, cx) = open(cx, move |_, _| {
+            let (read, set, handler) = (o.clone(), o.clone(), o.clone());
+            let custom = div().id("custom").w_full().h(px(100.)).on_scroll(move |event, _, _| {
+                let dy = f32::from(event.delta.pixel_delta(px(20.)).y);
+                handler.set((handler.get() - dy).clamp(0., 400.));
+            });
+            let mut probe = ScrollProbe::custom(move |_| point(px(0.), px(read.get())));
+            if restoring {
+                probe = probe.restoring(move |to, _| set.set(f32::from(to.y)));
+            }
+            div()
+                .size(px(300.))
+                .child(
+                    div()
+                        .size(px(300.))
+                        .scroll_y("page")
+                        .track_scroll(&p)
+                        .child(div().h(px(50.)))
+                        .child(ScrollGuard::new(custom, probe))
+                        .child(div().h(px(800.))),
+                )
+                .into_any_element()
+        });
+        flick(cx, 6);
+        assert_eq!(y(&page), -180., "restoring={restoring}: the page keeps the gesture");
+        assert_eq!(offset.get() == 0., restoring, "restoring={restoring}: offset {}", offset.get());
+    }
+}
+
+#[gpui::test]
+fn a_pointer_that_moves_onto_the_box_in_the_middle_of_a_flick_hands_the_gesture_over(cx: &mut TestAppContext) {
+    let (outer, inner) = (ScrollHandle::new(), ScrollHandle::new());
+    let (_, cx) = open(cx, nested(&outer, &inner, 500.));
+    flick(cx, 1);
+    assert_eq!((y(&outer), y(&inner)), (-30., 0.));
+    // The user moves the pointer onto the box (80 px down) and goes on: that is a new target.
+    cx.simulate_event(wheel(PARKED.0, PARKED.1 + 80., -30.));
+    assert_eq!((y(&outer), y(&inner)), (-30., -30.));
+}
+
+#[gpui::test]
+fn after_a_pause_or_a_new_gesture_the_box_under_a_parked_pointer_takes_the_event(cx: &mut TestAppContext) {
+    for new_gesture in [false, true] {
+        let (outer, inner) = (ScrollHandle::new(), ScrollHandle::new());
+        let (_, cx) = open(cx, nested(&outer, &inner, 500.));
+        flick(cx, 2);
+        assert_eq!((y(&outer), y(&inner)), (-60., 0.), "new_gesture={new_gesture}");
+        let phase = if new_gesture { TouchPhase::Started } else { sleep(cx, LATCH_GAP); TouchPhase::Moved };
+        cx.simulate_event(event(PARKED.0, PARKED.1, 0., -30., phase));
+        assert_eq!((y(&outer), y(&inner)), (-60., -30.), "new_gesture={new_gesture}: the box is the target now");
+    }
+}
+
 // ── Occlusion (B4) ────────────────────────────────────────────────────────────────────────────────────────
 
 #[gpui::test]

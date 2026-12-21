@@ -15,7 +15,7 @@ use gpui::{
     WindowId,
 };
 
-use super::latch::{GesturePhase, ScrollLatch, Verdict};
+use super::latch::{GesturePhase, Pointer, ScrollLatch, Verdict};
 
 // ── Probes ───────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -34,9 +34,13 @@ use super::latch::{GesturePhase, ScrollLatch, Verdict};
 ///   the same number whether the list is at its end by an explicit anchor or by being pinned to the bottom);
 /// * [`ScrollProbe::custom`]: anything else that scrolls its own content from an `on_scroll` handler.
 #[derive(Clone)]
-pub struct ScrollProbe(Kind);
+pub struct ScrollProbe {
+    kind: Kind,
+    restore: Option<RestorePosition>,
+}
 
 type ReadPosition = Rc<dyn Fn(&App) -> Point<Pixels>>;
+type RestorePosition = Rc<dyn Fn(Point<Pixels>, &mut App)>;
 
 #[derive(Clone)]
 enum Kind {
@@ -50,40 +54,63 @@ impl ScrollProbe {
     /// inside the window's event dispatch: keep it to a field read. It must not read an entity that can be in the
     /// middle of an update; mirror the offset into a `Rc<Cell<Point<Pixels>>>` the entity writes instead.
     pub fn custom(read: impl Fn(&App) -> Point<Pixels> + 'static) -> Self {
-        Self(Kind::Custom(Rc::new(read)))
+        Self { kind: Kind::Custom(Rc::new(read)), restore: None }
+    }
+
+    /// Teaches the probe to put the scroller back where it was, with `restore(position, cx)`.
+    ///
+    /// The guard uses it when a container scrolled only because the page moved under a parked pointer (a flick of
+    /// the page carried an inner box under the pointer, and the inner box's own listener moved it): the move is
+    /// undone, so the box stays put and the page goes on scrolling. A `ScrollHandle` or `UniformListScrollHandle`
+    /// probe restores itself; a `ListState` cannot be restored exactly (its follow-tail state is not part of the
+    /// position), and a custom probe is restored only if given this. A container that cannot be restored is left
+    /// where its own listener put it: it scrolls along with the page, as it would without a guard.
+    pub fn restoring(mut self, restore: impl Fn(Point<Pixels>, &mut App) + 'static) -> Self {
+        self.restore = Some(Rc::new(restore));
+        self
     }
 
     /// The current position. Equal readings mean "did not move".
     pub fn position(&self, cx: &App) -> Point<Pixels> {
-        match &self.0 {
+        match &self.kind {
             Kind::Handle(handle) => handle.offset(),
             Kind::List(state) => state.scroll_px_offset_for_scrollbar(),
             Kind::Custom(read) => read(cx),
         }
     }
+
+    /// Puts the container back at `to` if the probe knows how. Returns whether it did.
+    fn restore(&self, to: Point<Pixels>, cx: &mut App) -> bool {
+        match (&self.restore, &self.kind) {
+            (Some(restore), _) => restore(to, cx),
+            (None, Kind::Handle(handle)) => handle.set_offset(to),
+            (None, _) => return false,
+        }
+        true
+    }
 }
 
 impl From<&ScrollHandle> for ScrollProbe {
     fn from(handle: &ScrollHandle) -> Self {
-        Self(Kind::Handle(handle.clone()))
+        Self { kind: Kind::Handle(handle.clone()), restore: None }
     }
 }
 
 impl From<&UniformListScrollHandle> for ScrollProbe {
     fn from(handle: &UniformListScrollHandle) -> Self {
-        Self(Kind::Handle(handle.0.borrow().base_handle.clone()))
+        Self { kind: Kind::Handle(handle.0.borrow().base_handle.clone()), restore: None }
     }
 }
 
 impl From<&ListState> for ScrollProbe {
     fn from(state: &ListState) -> Self {
-        Self(Kind::List(state.clone()))
+        Self { kind: Kind::List(state.clone()), restore: None }
     }
 }
 
 impl std::fmt::Debug for ScrollProbe {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match &self.0 {
+        f.write_str(match &self.kind {
             Kind::Handle(_) => "ScrollProbe(handle)",
             Kind::List(_) => "ScrollProbe(list)",
             Kind::Custom(_) => "ScrollProbe(custom)",
@@ -133,7 +160,7 @@ fn begin_event(cx: &mut App, window: WindowId, now: Duration, phase: TouchPhase)
 }
 
 /// Asks one guard (bubble phase, innermost first) what it does with the event.
-fn arbitrate(cx: &mut App, window: WindowId, now: Duration, key: &GlobalElementId, moved: bool, over: bool) -> Verdict {
+fn arbitrate(cx: &mut App, window: WindowId, now: Duration, key: &GlobalElementId, moved: bool, over: bool, pointer: Pointer) -> Verdict {
     let has_entry = cx.default_global::<Latches>().windows.contains_key(&window);
     if !has_entry {
         // An idle latch only ever consumes what moved: no entry needed to say "pass".
@@ -146,7 +173,7 @@ fn arbitrate(cx: &mut App, window: WindowId, now: Duration, key: &GlobalElementI
     }
     let latches = cx.default_global::<Latches>();
     let latch = latches.windows.entry(window).or_default();
-    let verdict = latch.arbitrate(now, key, moved, over);
+    let verdict = latch.arbitrate(now, key, moved, over, pointer);
     if latch.is_idle() {
         latches.windows.remove(&window);
     }
@@ -202,14 +229,21 @@ impl GuardCore {
                 let moved = probe.position(cx) != before;
                 let over = hitbox.should_handle_scroll(window);
                 let now = clock(cx);
+                let pointer: Pointer = (f32::from(event.position.x), f32::from(event.position.y));
                 let verdict = match &identity {
-                    Some(key) => arbitrate(cx, window_id, now, key, moved, over),
+                    Some(key) => arbitrate(cx, window_id, now, key, moved, over, pointer),
                     // Without an identity there is no latch to keep: arbitrate by movement alone.
                     None if moved && over => Verdict::Consume,
                     None => Verdict::Pass,
                 };
-                if verdict == Verdict::Consume {
-                    cx.stop_propagation();
+                match verdict {
+                    Verdict::Consume => cx.stop_propagation(),
+                    // The container's own listener moved it, but the gesture is another container's (the page moved
+                    // and this box slid under a pointer that did not): undo it and let the event go on.
+                    Verdict::Refuse => {
+                        probe.restore(before, cx);
+                    }
+                    Verdict::Pass => {}
                 }
             }
         });
@@ -220,7 +254,9 @@ impl GuardCore {
 
 /// A transparent wrapper that makes one scroll container arbitrate scroll events: the event that moves it does
 /// not move anything further out, and an event it cannot move passes on to the container behind it. Wrap
-/// **every** scroll container; the one that is not wrapped is not arbitrated.
+/// **every** scroll container; the one that is not wrapped is not arbitrated. (One exception to "the event that
+/// moves it": while another container owns the gesture and the pointer has not moved, this one is *refused*, and
+/// its move is undone when the probe can undo it; see [`crate::scroll`].)
 ///
 /// It adds no layout node and no id: the wrapped element lays out, hit-tests, focuses, announces itself to
 /// assistive technology and paints exactly as it does alone. The only additions are one hitbox that blocks
