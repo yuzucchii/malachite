@@ -129,7 +129,12 @@ impl Element for ScrollArea {
                     let state = state.unwrap_or_else(|| AutoHandle(ScrollHandle::new()));
                     (state.0.clone(), state)
                 }),
-                (None, None) => unreachable!("a ScrollArea is built from a div that has an id"),
+                (None, None) => {
+                    // A ScrollArea is built from a div with an id, so this does not happen. Without an id there is no
+                    // element state to keep the handle in: scroll anyway, from the top on every frame.
+                    debug_assert!(false, "a ScrollArea needs an element id for its scroll handle");
+                    ScrollHandle::new()
+                }
             };
             let div = self.div.take().expect("a ScrollArea is only taken apart while it is being laid out");
             self.div = Some(div.track_scroll(&handle));

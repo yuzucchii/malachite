@@ -36,11 +36,13 @@ use super::latch::{GesturePhase, ScrollLatch, Verdict};
 #[derive(Clone)]
 pub struct ScrollProbe(Kind);
 
+type ReadPosition = Rc<dyn Fn(&App) -> Point<Pixels>>;
+
 #[derive(Clone)]
 enum Kind {
     Handle(ScrollHandle),
     List(ListState),
-    Custom(Rc<dyn Fn(&App) -> Point<Pixels>>),
+    Custom(ReadPosition),
 }
 
 impl ScrollProbe {
