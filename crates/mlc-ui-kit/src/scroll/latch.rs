@@ -45,7 +45,8 @@ use std::time::Duration;
 
 /// How long the owner of a scroll gesture keeps swallowing scroll events after the last one it handled.
 ///
-/// Why 180 ms:
+/// Why 180 ms (typical figures; nothing here could be measured on a real trackpad, so this is the constant to tune
+/// first if scrolling feels wrong):
 ///
 /// * Everything that belongs to one gesture arrives much faster. A trackpad (and its momentum) delivers an
 ///   event per display frame (8-17 ms), a freely spun wheel one every 5-30 ms, and macOS starts the momentum
@@ -53,9 +54,9 @@ use std::time::Duration;
 ///   frame that takes long (a busy layout) does not cut a gesture in two.
 /// * A deliberate wheel click, one notch at a time, comes 150-400 ms apart. Those are separate gestures and
 ///   must chain to the parent at the limit: the latch must not hold the parent hostage between two clicks.
-/// * Browsers latch for 500 ms (Chrome, wheel transactions) up to 1.5 s (Firefox) and are widely disliked for
-///   it ("the page stops scrolling when I reach an embedded box"). A short gap errs on the side of never
-///   trapping.
+/// * Browsers hold the target of a wheel gesture for much longer (several hundred milliseconds, up to over a
+///   second, from memory: not measured here) and get complaints for it ("the page stops scrolling when I reach an
+///   embedded box"). A short gap errs on the side of never trapping.
 ///
 /// A new trackpad gesture does not wait for the gap at all: its `Started` phase releases the latch at once.
 pub const LATCH_GAP: Duration = Duration::from_millis(180);

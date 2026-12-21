@@ -115,14 +115,16 @@ An owner is alive while `now - last < LATCH_GAP`; every decision starts by dropp
 and no other way for a latch to survive. **Invariant: a latch never outlives `LATCH_GAP` of silence.** Only the
 owner's own events renew it: a refusal does not.
 
-`LATCH_GAP = 180 ms`:
+`LATCH_GAP = 180 ms` (typical figures; the apps could not be run on a real trackpad in this environment, so this is the
+constant to tune first if scrolling feels wrong):
 
 * a gesture's events are far closer together (trackpad and momentum: one per display frame, 8-17 ms; a free-spinning
   wheel: 5-30 ms; macOS starts the momentum within tens of ms of the finger lifting). 180 ms is more than ten display
   frames, so one slow frame does not split a gesture;
 * a deliberate wheel click, one notch at a time, arrives 150-400 ms apart. Those are separate gestures and chain to
   the parent at the limit; the latch must not hold the parent hostage between two clicks;
-* browsers latch for 500 ms (Chrome) to 1.5 s (Firefox) and are widely disliked for the scroll trap. Short is safe.
+* browsers hold the target of a wheel gesture for much longer (several hundred milliseconds up to over a second, from
+  memory, not measured here) and get complaints for the scroll trap. Short is safe.
 
 A new trackpad gesture does not wait for the gap: `Started` releases at once. `Ended` never releases (momentum follows
 it). `Cancelled` does (no momentum follows a cancel).
