@@ -101,7 +101,7 @@ impl HeaderButton {
             HeaderButton::MoveRight => "Pulls the widget one step to the right in the layout. Hold Shift to join the neighbour.",
             HeaderButton::WidgetTools => "The buttons the widget itself puts in its header, such as the terminal's stop and copy.",
             HeaderButton::OpenView => "The caret next to a tab strip that opens or switches views.",
-            HeaderButton::Fullscreen => "Fills the whole dock with this widget. Press it again to put the layout back.",
+            HeaderButton::Fullscreen => "Fills the whole dock with this widget. The way back always shows while a widget is fullscreen.",
             HeaderButton::Close => "Closes the view. It stays in the tab menu and on the keyboard shortcut when hidden here.",
         }
     }

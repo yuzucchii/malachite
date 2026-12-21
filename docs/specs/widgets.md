@@ -564,7 +564,8 @@ partial d-pad.
 **Fullscreen.** `Dock::toggle_maximize` (unchanged). The button is 28 px with a `corners-out` / `corners-in`
 glyph (the enter and exit states), the tooltip "Fullscreen · ⌘⌥M" / "Exit fullscreen · ⌘⌥M" (the label is read from the live
 key binding), `aria_toggled` for the state, `aria_keyshortcuts`, and it is focusable and activates with Enter and Space.
-While a pane fills the dock its header still shows the exit button. A keyboard activation keeps focus on the button (its
+While a pane fills the dock its header always shows the exit button, even when the person hid the fullscreen button
+(the pane may have been entered by the shortcut, the palette or a double-click). A keyboard activation keeps focus on the button (its
 focus handle lives in the pane's tab-strip state, not in the element, because the pane is drawn in another place of the
 tree when it fills the dock); a mouse click hands focus back to the widget. There is **no** new Escape binding: terminals
 and editors need it. `cmd-alt-m` (`ToggleMaximizePane`) stays.

@@ -305,7 +305,7 @@ fn the_fullscreen_button_works_from_the_keyboard_and_keeps_focus(cx: &mut gpui::
 }
 
 #[gpui::test]
-fn a_hidden_fullscreen_button_does_not_hide_the_shortcut_and_a_fullscreen_pane_can_always_leave(cx: &mut gpui::TestAppContext) {
+fn a_hidden_fullscreen_button_leaves_the_shortcut_and_a_fullscreen_pane_always_shows_the_way_back(cx: &mut gpui::TestAppContext) {
     let mut f = setup(cx, &kinds(), one_pane(&["a"]), 1000., 600.);
     let p = pane(&mut f, 0);
     let mut hidden = PaneHeaderPrefs::default();
@@ -313,9 +313,13 @@ fn a_hidden_fullscreen_button_does_not_hide_the_shortcut_and_a_fullscreen_pane_c
     set_prefs(&mut f, hidden);
     assert!(!drawn(&mut f, format!("dock-fullscreen:{p}")));
     f.keys("cmd-alt-m");
-    assert!(f.read(|d, _| d.maximized_pane()).is_some(), "the shortcut and the menu stay");
-    f.keys("cmd-alt-m");
+    assert!(f.read(|d, _| d.maximized_pane()).is_some(), "the shortcut stays when the button is hidden");
+    // Fullscreen (entered some other way): the exit button is there although the person hid the button.
+    assert!(drawn(&mut f, format!("dock-fullscreen-glyph:{p}:exit")), "the way back is always shown");
+    click(&mut f, format!("dock-fullscreen:{p}"));
     assert_eq!(f.read(|d, _| d.maximized_pane()), None);
+    assert!(!drawn(&mut f, format!("dock-fullscreen:{p}")), "and hidden again once the pane is back");
+    assert!(!prefs(&mut f).is_visible(HeaderButton::Fullscreen), "the preference itself never changed");
 }
 
 // ── double-click ───────────────────────────────────────────────────────────────────────────────

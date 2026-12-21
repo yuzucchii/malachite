@@ -382,7 +382,9 @@ impl Dock {
         let arrows_allowed = !cx.has_active_drag();
         let header_close = pane.active_item().filter(|tab| heading && tab.closable(cx));
         for (button, visible) in prefs.right() {
-            if !visible {
+            // A pane that fills the dock always shows the way back, whatever was hidden: it may have been
+            // entered with the shortcut, the palette or a double-click.
+            if !visible && !(button == HeaderButton::Fullscreen && maximized) {
                 continue;
             }
             let slot = Slot::Button(button);
