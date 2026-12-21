@@ -18,6 +18,11 @@
 //! * Panels: [`panel`] helpers (body, context header, search field) shared by tool panes.
 //! * Markdown: [`MarkdownDoc`] (pure model, code highlighted once at parse) + [`Markdown`] element.
 //! * Fuzzy: [`fuzzy_match`], [`fuzzy_filter`].
+//! * Scrolling: [`ScrollExt`] (scroll_y/scroll_x/scroll_xy/scroll_axes), [`ScrollArea`], [`UniformListScrollExt`],
+//!   [`ListScrollExt`], [`ScrollGuard`], [`ScrollProbe`]: arbitrated scroll containers, see [`scroll`]. Never
+//!   `overflow_y_scroll()` and friends, never a bare `uniform_list` / `list`.
+//! * Layout: [`layout`] (`row`, `column`, `section`: the flex constructors every view shares) and
+//!   [`layout::responsive`], the only sanctioned way to switch a layout by the size it is given.
 //!
 //! Icons use embedded Phosphor Regular, from `mlc_ui_theme::icons` (re-exported as
 //! [`icons`]). They render only where the font is loaded (`mlc_ui_theme::init`) and the
@@ -37,6 +42,7 @@ pub mod fuzzy;
 pub mod highlight;
 pub mod input;
 pub mod items;
+pub mod layout;
 pub mod markdown;
 pub mod markdown_view;
 pub mod media_card; pub use media_card::MediaCard;
@@ -51,11 +57,13 @@ pub mod scroll; pub use scroll::{LATCH_GAP, ListScrollExt, ScrollArea, ScrollExt
 mod scrollbar;
 pub mod slider; pub use slider::Slider;
 pub mod tabs;
+#[cfg(test)]
+mod test_scene;
 pub mod tooltip;
 
 pub use buffer::TextBuffer;
 pub use button::{Button, ButtonSize, ButtonVariant, IconButton};
-pub use code_block::{CODE_COPY_SELECTOR, CodeBlock, DiffLineKind, diff_line_kind};
+pub use code_block::{CODE_CONTENT_SELECTOR, CODE_COPY_SELECTOR, CODE_VIEWPORT_SELECTOR, CodeBlock, DiffLineKind, diff_line_kind};
 pub use collapsible::Collapsible;
 pub use copy_button::CopyButton;
 pub use display::{
@@ -68,7 +76,7 @@ pub use highlight::{SyntaxSpan, SyntaxToken, fence_language, highlight};
 pub use items::{ItemCollection, ItemView, ItemViewSwitch};
 pub use input::{InputEvent, TEXT_AREA_CONTEXT, TEXT_INPUT_CONTEXT, TextArea, TextInput};
 pub use markdown::{Block, CodeHighlight, InlineStyle, ListItem, MarkdownDoc, RichText, Span, code_highlights, parse_markdown};
-pub use markdown_view::Markdown;
+pub use markdown_view::{MARKDOWN_TABLE_CONTENT_SELECTOR, MARKDOWN_TABLE_SELECTOR, Markdown};
 pub use modal::{Cancel, Confirm, MODAL_CONTEXT, Menu, Modal};
 pub use scrollbar::ListScrollbar;
 pub use tabs::{TabItem, Tabs, TabsVariant};

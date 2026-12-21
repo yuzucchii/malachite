@@ -17,6 +17,13 @@ use crate::{
 
 type LinkHandler = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 
+/// Debug selectors of a markdown table's scroll viewport and of the content inside it
+/// (`VisualTestContext::debug_bounds`): the content's left minus the viewport's is how far the table is scrolled.
+/// With several tables in one window these name the one drawn last.
+pub const MARKDOWN_TABLE_SELECTOR: &str = "markdown-table";
+/// See [`MARKDOWN_TABLE_SELECTOR`].
+pub const MARKDOWN_TABLE_CONTENT_SELECTOR: &str = "markdown-table-content";
+
 /// Markdown element. `Markdown::new("msg-42", &text)` parses on construction;
 /// prefer `Markdown::from_doc(id, cached_doc)` for long/static messages.
 #[derive(IntoElement)]
@@ -261,6 +268,7 @@ fn render_table(header: &[RichText], rows: &[Vec<RichText>], ctx: &Ctx) -> AnyEl
         .border_color(c.border)
         .rounded(ctx.theme.metrics.radius_sm)
         .scroll_x(ctx.next_id("md-table"))
+        .debug_selector(|| MARKDOWN_TABLE_SELECTOR.into())
         .text_size(ctx.theme.metrics.text_sm)
         .line_height(ctx.theme.metrics.text_sm + px(7.))
         .child(
@@ -270,6 +278,7 @@ fn render_table(header: &[RichText], rows: &[Vec<RichText>], ctx: &Ctx) -> AnyEl
                 .flex_col()
                 .w_full()
                 .min_w((ctx.theme.metrics.text_sm * (7.7 * ncols as f32)).round())
+                .debug_selector(|| MARKDOWN_TABLE_CONTENT_SELECTOR.into())
                 .when(!header.is_empty(), |d| d.child(render_row(header, true, false)))
                 .children(
                     rows.iter()
@@ -384,5 +393,97 @@ mod tests {
         assert!(numbered_fence("a\nb\nc\nd\n"));
         assert!(numbered_fence(&"x\n".repeat(200)));
         assert!(!numbered_fence(&"x\n".repeat(201)));
+    }
+}
+
+/// A wide table is a sideways scroll container inside whatever shows the markdown (a chat message, the release notes,
+/// an attachment preview): it moves for a sideways swipe only, and a vertical wheel over it scrolls what is behind it.
+#[cfg(test)]
+mod scroll_tests {
+    use gpui::{AnyElement, App, ListAlignment, ListState, ScrollHandle, TestAppContext, Window, div, list, prelude::*, px};
+
+    use super::{MARKDOWN_TABLE_CONTENT_SELECTOR, MARKDOWN_TABLE_SELECTOR, Markdown};
+    use crate::test_scene::{open, pause, scrolled, swipe, wheel, y};
+    use crate::{ListScrollExt, ScrollExt};
+
+    /// A table of `cols` columns: its minimum width is about `cols` * 100 px.
+    fn table(cols: usize) -> String {
+        let row = |cell: &str| format!("| {} |\n", (0..cols).map(|i| format!("{cell}{i}")).collect::<Vec<_>>().join(" | "));
+        format!("{}|{}\n{}", row("head"), "---|".repeat(cols), row("cell"))
+    }
+
+    /// How far the table is scrolled sideways. (Its content starts inside the 1 px border of the box.)
+    fn table_x(cx: &mut gpui::VisualTestContext) -> f32 {
+        scrolled(cx, MARKDOWN_TABLE_SELECTOR, MARKDOWN_TABLE_CONTENT_SELECTOR).0 - 1.
+    }
+
+    fn page(handle: &ScrollHandle, cols: usize) -> impl Fn(&mut Window, &mut App) -> AnyElement + use<> {
+        let handle = handle.clone();
+        move |_, _| {
+            div()
+                .size(px(400.))
+                .scroll_y("page")
+                .track_scroll(&handle)
+                .child(div().h(px(50.)))
+                .child(Markdown::new("md", &table(cols)))
+                .child(div().h(px(800.)))
+                .into_any_element()
+        }
+    }
+
+    // The table covers y 50..116 of the page: (50, 80) is over it.
+    const OVER_TABLE: (f32, f32) = (50., 80.);
+
+    #[gpui::test]
+    fn a_wide_table_pans_for_a_swipe_and_a_vertical_wheel_scrolls_the_page(cx: &mut TestAppContext) {
+        let pg = ScrollHandle::new();
+        let (_, cx) = open(cx, page(&pg, 12));
+        let (v, c) = (cx.debug_bounds(MARKDOWN_TABLE_SELECTOR).unwrap(), cx.debug_bounds(MARKDOWN_TABLE_CONTENT_SELECTOR).unwrap());
+        assert!(c.size.width > v.size.width + px(300.), "the table is much wider than its box: {:?} in {:?}", c.size, v.size);
+
+        cx.simulate_event(wheel(OVER_TABLE.0, OVER_TABLE.1, -30.));
+        assert_eq!((table_x(cx), y(&pg)), (0., -30.), "a vertical wheel over the table scrolls the page, not the table");
+        pause(cx);
+        // The page moved by 30: the table is at y 20..86 now.
+        cx.simulate_event(swipe(OVER_TABLE.0, 50., -40.));
+        assert_eq!((table_x(cx), y(&pg)), (-40., -30.), "a swipe pans the table and leaves the page alone");
+    }
+
+    #[gpui::test]
+    fn a_table_that_fits_scrolls_nothing(cx: &mut TestAppContext) {
+        let pg = ScrollHandle::new();
+        let (_, cx) = open(cx, page(&pg, 2));
+        cx.simulate_event(swipe(OVER_TABLE.0, OVER_TABLE.1, -40.));
+        assert_eq!(table_x(cx), 0.);
+        cx.simulate_event(wheel(OVER_TABLE.0, OVER_TABLE.1, -30.));
+        assert_eq!((table_x(cx), y(&pg)), (0., -30.));
+    }
+
+    /// The chat transcript is a `gpui::list` of message rows, and a message may hold a wide table.
+    #[gpui::test]
+    fn a_wide_table_in_a_transcript_list_lets_the_vertical_wheel_scroll_the_list(cx: &mut TestAppContext) {
+        let state = ListState::new(10, ListAlignment::Top, px(200.));
+        let st = state.clone();
+        let (_, cx) = open(cx, move |_, _| {
+            let rows = st.clone();
+            div()
+                .size(px(400.))
+                .child(
+                    list(st.clone(), move |ix, _, _| match ix {
+                        0 => div().w_full().child(Markdown::new("md", &table(12))).into_any_element(),
+                        _ => div().w_full().h(px(100.)).into_any_element(),
+                    })
+                    .guard_scroll(&rows, "transcript")
+                    .size_full(),
+                )
+                .into_any_element()
+        });
+        let list_y = |s: &ListState| f32::from(s.scroll_px_offset_for_scrollbar().y);
+        cx.simulate_event(wheel(50., 30., -30.));
+        assert_eq!(table_x(cx), 0., "the table does not move for a vertical wheel");
+        assert_ne!(list_y(&state), 0., "the list does");
+        pause(cx);
+        cx.simulate_event(swipe(50., 20., -40.));
+        assert_eq!(table_x(cx), -40., "a swipe pans the table");
     }
 }
