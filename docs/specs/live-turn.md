@@ -22,6 +22,9 @@ that is still open moves down with the turn. When the turn ends, its last block 
   shown where; the app, `mlc`, `read_channel` and the mock all use it. The result depends on the messages alone, so live
   events and a reload give the same picture.
 * **Running turns stand below everything that is finished**, several of them in the order they already had.
+* **What was shown is still shown, once and in the same order**, whatever arrives, ends or is deleted (only thinking goes
+  when its turn ends, and work that is still open moves down). It need not stay in the same segment: two segments of a turn
+  with nothing left between them are drawn as one, the upper one's content first.
 
 ## 3. Who cuts, and when
 
@@ -30,7 +33,9 @@ Only mlcd (`Core::publish`) and the mock, both through `timeline::sink`:
 * **A message lands** (also one that starts a turn): the turns running in that room go below it. The message, the moved
   turns and their cuts are saved in one transaction. Then `MessageCut` per moved turn, then `MessageCreated` with its
   `place`.
-* **A turn ends**: the turns still running above its last segment go below it. `MessageFinished`, then `MessageCut`s.
+* **A turn ends**: the turns still running above its last segment go below it. Running turns that stood below it already
+  make room, so that nobody changes places: only the position of their last cut moves. `MessageFinished`, then the
+  `MessageCut`s of both.
 
 A turn that has shown nothing new since its last cut gets no new one: its last cut moves down (`keep` in the event says
 how many cuts stay). Thinking, context chips and token counts do not count as shown. An agent's own post leaves the tool

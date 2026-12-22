@@ -369,6 +369,43 @@ fn several_running_turns_stay_at_the_bottom_in_one_order() {
 }
 
 #[test]
+fn a_turn_that_ends_between_two_others_lets_them_keep_their_order() {
+    let (a, b, who) = cast();
+    let c = AgentId::new();
+    let who = [&who[..], &[("c", Author::Agent(c))]].concat();
+    let mut s = Sim::new();
+    let [ta, tb, tc] = [a, b, c].map(|x| s.start(x));
+    s.say(Author::Human, "go");
+    for (t, text) in [(ta, "One."), (tb, "Two."), (tc, "Three.")] {
+        s.text(t, text);
+    }
+    assert_eq!(s.drawn(&who), ["you go", "c Three. ...", "b Two. ...", "a One. ..."]);
+    s.finish(tb, MessageStatus::Complete);
+    // The one above goes on below it, and the one that stood there already stays behind that one: no cut for it.
+    assert_eq!(s.drawn(&who), ["you go", "c Three.", "b Two.", "c+ ...", "a One. ..."]);
+    assert_eq!((s.get(tc).place.cuts.len(), s.get(ta).place.cuts.len()), (2, 1));
+    assert_eq!(s.client, s.messages, "the client moved it too");
+}
+
+/// The block below ends with work that began before what the block above ends with: becoming one block changes nothing.
+#[test]
+fn blocks_that_meet_keep_the_order_they_were_shown_in() {
+    let (a, b, who) = cast();
+    let mut s = Sim::new();
+    let t = s.start(a);
+    s.call(t, "c1", "bash");
+    s.text(t, "Meanwhile.");
+    let tb = s.start(b);
+    s.result(t, "c1");
+    assert_eq!(s.drawn(&who), ["a Meanwhile.", "b ...", "a+ <c1 ok> ..."]);
+    // The turn between them has shown nothing and goes on below.
+    s.say(Author::Human, "hm");
+    assert_eq!(s.drawn(&who), ["a Meanwhile. <c1 ok>", "you hm", "b ...", "a+ ..."]);
+    s.finish(tb, MessageStatus::Complete);
+    assert_eq!(project(&s.client, 0), project(&s.messages, 0));
+}
+
+#[test]
 fn a_deleted_message_leaves_no_seam() {
     let (a, _, who) = cast();
     let mut s = Sim::new();
@@ -381,6 +418,16 @@ fn a_deleted_message_leaves_no_seam() {
     assert_eq!(s.drawn(&who), ["a One. Two. Three. Four. ..."]);
     let whole = &project(&s.messages, 0)[0];
     assert_eq!(whole.slices().collect::<Vec<_>>(), [Slice::whole(0)]);
+    // Nor does the result of a tool that was called before the text and answers after it.
+    let mut s = Sim::new();
+    let t = s.start(a);
+    s.call(t, "media", "mcp__malachite__send_media");
+    s.text(t, "One. T");
+    let gone = s.say(Author::Agent(a), "[picture]");
+    s.text(t, "wo. Three.");
+    s.delete(gone);
+    s.result(t, "media");
+    assert_eq!(project(&s.messages, 0)[0].slices().collect::<Vec<_>>(), [Slice::whole(0), Slice::whole(2), Slice::whole(1)]);
 }
 
 /// The page a client opens a busy room with shows a turn that began hours ago, and nothing of it that belongs elsewhere.
@@ -400,10 +447,18 @@ fn a_long_turn_reaches_into_a_page() {
     let floor = page.floor();
     let messages = page.into_messages();
     assert_eq!(drawn(&messages, floor, &who), ["you note 27", "a+ Step 28.", "you note 28", "a+ Step 29.", "you note 29", "a+ Now this. ..."]);
-    // The page before: the same turn again, and the seam is where it was.
+    // The page before, put in front of it as a client does: the same turn again, and the seams are where they were.
     let older = RoomPage::of(&s.messages, Some(floor), 2);
     assert_eq!(older.reaching_in.len(), 1);
-    assert_eq!(drawn(&older.clone().into_messages(), older.floor(), &who)[..4], ["you note 25", "a+ Step 26.", "you note 26", "a+ Step 27."]);
+    let older_floor = older.floor();
+    let mut have = messages;
+    for m in older.into_messages() {
+        if !have.iter().any(|x| x.id == m.id) {
+            let at = slot(&have, &m);
+            have.insert(at, m);
+        }
+    }
+    assert_eq!(drawn(&have, older_floor, &who)[..6], ["you note 25", "a+ Step 26.", "you note 26", "a+ Step 27.", "you note 27", "a+ Step 28."]);
 }
 
 // ───────────────────────────── compatibility ─────────────────────────────
@@ -544,7 +599,9 @@ fn assert_complete(messages: &[Message], step: usize) {
     let mut texts: HashMap<(MessageId, usize), Vec<Slice>> = HashMap::new();
     let mut parts: HashMap<(MessageId, usize), usize> = HashMap::new();
     let mut keys = HashSet::new();
+    let mut lasts: HashMap<MessageId, usize> = HashMap::new();
     for (id, s) in views(messages, 0) {
+        *lasts.entry(id).or_default() += usize::from(s.last);
         assert!(keys.insert((id, s.n)), "step {step}: two segments with one identity");
         for sl in s.slices() {
             assert!(keys.insert((id, 1_000_000 + sl.part as u32 * 1000 + sl.piece)), "step {step}: two slices with one identity");
@@ -565,35 +622,56 @@ fn assert_complete(messages: &[Message], step: usize) {
                 _ => assert_eq!(parts.get(&(m.id, i)), Some(&1), "step {step}: part {i} {p:?} of {:?}", m.place),
             }
         }
-        assert_eq!(project(messages, 0).iter().filter(|s| messages[s.msg].id == m.id && s.last).count().max(1), 1);
+        assert!(lasts.get(&m.id).is_none_or(|n| *n == 1), "step {step}: one newest segment");
     }
 }
 
-/// What must stay in the segment it was shown in: text that is not blank, and finished work.
-fn settled(messages: &[Message]) -> HashMap<(MessageId, usize, usize), u32> {
-    let mut out = HashMap::new();
+/// What must stay where it was shown: text that is not blank, and finished work, from top to bottom.
+fn settled(messages: &[Message]) -> Vec<(MessageId, usize, usize)> {
+    let mut out = Vec::new();
     for (id, s) in views(messages, 0) {
         let parts = &messages[s.msg].parts;
         for sl in s.slices() {
+            // Named by its place among the parts that stay: when a turn ends its thinking is blanked or dropped, and what
+            // follows moves up. (Nothing else is an empty text.)
+            let thought = |p: &Part| matches!(p, Part::Reasoning { .. }) || matches!(p, Part::Text { text } if text.is_empty());
+            let part = parts[..sl.part].iter().filter(|p| !thought(p)).count();
             match &parts[sl.part] {
                 Part::Text { text } => {
                     let t = sl.text(text);
                     let from = sl.start + (t.len() - t.trim_start().len());
                     for at in from..from + t.trim().len() {
-                        out.insert((id, sl.part, at), s.n);
+                        out.push((id, part, at));
                     }
                 }
                 Part::ToolCall { call_id, .. } if parts.iter().any(|p| matches!(p, Part::ToolResult { call_id: c, .. } if c == call_id)) => {
-                    out.insert((id, sl.part, 0), s.n);
+                    out.push((id, part, 0));
                 }
-                Part::Commit { .. } => {
-                    out.insert((id, sl.part, 0), s.n);
-                }
+                Part::Commit { .. } => out.push((id, part, 0)),
+                Part::Permission { request } if request.resolution != PermissionResolution::Pending => out.push((id, part, 0)),
                 _ => {}
             }
         }
     }
     out
+}
+
+/// The room for a failed assertion.
+fn room(messages: &[Message]) -> String {
+    let line = |s: &Segment| {
+        let m = &messages[s.msg];
+        let cuts: Vec<String> = m.place.cuts.iter().map(|c| format!("{}.{}@{}+{}{:?}", c.at.seq, c.at.n, c.part, c.offset, c.open)).collect();
+        let slices: Vec<String> = s
+            .slices()
+            .map(|sl| match &m.parts[sl.part] {
+                Part::Text { text } => format!("{}:{:?}", sl.part, sl.text(text)),
+                p => format!("{}:{p:?}", sl.part).chars().take(60).collect(),
+            })
+            .collect();
+        let state = if s.live(messages) { " ..." } else { "" };
+        format!("#{}.{} at {}.{} [{}] {}{state}", m.place.seq, s.n, s.pos.seq, s.pos.n, cuts.join(" "), slices.join(" "))
+    };
+    project(messages, 0).iter().map(line).collect::<Vec<_>>().join("\n")
 }
 
 fn running(messages: &[Message]) -> Vec<MessageId> {
@@ -640,7 +718,8 @@ fn random_rooms_keep_every_promise() {
         let mut calls = 0;
         for step in 0..120 {
             let was = (settled(&s.messages), running(&s.messages));
-            let mut deleted = false;
+            let before = s.messages.clone();
+            let mut deleted = None;
             let agent = agents[r.below(agents.len())];
             match (r.below(20), turns.get(&agent).cloned()) {
                 (0, _) => drop(s.say(Author::Human, "A message of the owner.")),
@@ -650,7 +729,7 @@ fn random_rooms_keep_every_promise() {
                     let id = s.messages[r.below(s.messages.len())].id;
                     if s.get(id).status != MessageStatus::Streaming {
                         s.delete(id);
-                        deleted = true;
+                        deleted = Some(id);
                     }
                 }
                 (_, None) => {
@@ -707,12 +786,14 @@ fn random_rooms_keep_every_promise() {
             assert_complete(&s.messages, step);
             // A client that followed the events, and one that loads the room now, see the same.
             assert_eq!(s.client, s.messages, "seed {seed} step {step}");
-            // What was shown stays where it was shown, whatever arrives. (Only a deleted message joins two blocks.)
+            // What was shown is still shown, once and in the same order, whatever arrives, ends or is deleted. (Not: in the
+            // same segment. Two blocks of a turn become one when what stood between them is gone: deleted, or a turn that
+            // had shown nothing yet and went on below.)
             let now = (settled(&s.messages), running(&s.messages));
-            if !deleted {
-                for (k, n) in &was.0 {
-                    assert_eq!(now.0.get(k), Some(n), "seed {seed} step {step}: {k:?} moved");
-                }
+            let shown: HashSet<_> = was.0.iter().copied().collect();
+            let had = was.0.iter().filter(|k| Some(k.0) != deleted);
+            if !now.0.iter().filter(|k| shown.contains(k)).eq(had) {
+                panic!("seed {seed} step {step}: something that was shown moved or went\n{}\n--- now\n{}", room(&before), room(&s.messages));
             }
             let kept: Vec<MessageId> = now.1.iter().filter(|id| was.1.contains(id)).copied().collect();
             let had: Vec<MessageId> = was.1.iter().filter(|id| now.1.contains(id)).copied().collect();
