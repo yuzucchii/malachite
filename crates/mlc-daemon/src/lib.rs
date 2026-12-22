@@ -137,6 +137,9 @@ impl Daemon {
             category: a.category,
             signature: a.signature,
         }));
+        for a in store.list_agents(None)? {
+            spawn::act_for_orchestrator(&policy, &a);
+        }
 
         // ── auth + backends ──
         let token_store: Arc<dyn TokenStore> = match &cfg.token_store {

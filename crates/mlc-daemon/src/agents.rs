@@ -446,7 +446,7 @@ impl Core {
     }
 
     /// Stop one agent (live or not). Its record stays, state `Stopped`
-    /// (offline). Use [`Core::turn_off`] to also release its per-task dirs.
+    /// (offline), and what the owner always allows it stays allowed. Use [`Core::turn_off`] to also release its per-task dirs.
     pub async fn stop_agent(self: &Arc<Self>, id: AgentId) -> RpcResult<()> {
         let rt = self.agents.write().remove(&id);
         match rt {
@@ -459,7 +459,6 @@ impl Core {
         }
         // Whatever the agent's process tree left behind is sub-zero's to end.
         crate::subzero::release_owner(self, id).await;
-        self.policy.forget_agent(id);
         self.drop_agent_index(id);
         if !self.is_shutting_down()
             && let Some(info) = self.store.get_agent(id)?
@@ -474,8 +473,7 @@ impl Core {
     /// Stop a live actor for a restart on a changed record (`UpdateAgent`,
     /// `ClearRoom`) or before the agent is deleted (`RemoveAgent`, a fork
     /// rolled back): its turn is cancelled, its working copy closed and
-    /// sub-zero ends whatever its processes left. Unlike [`Core::stop_agent`]
-    /// the policy keeps its approvals (the agent goes on); the actor's last
+    /// sub-zero ends whatever its processes left. The actor's last
     /// state (`Stopped`) is what the store holds until the restart. Waits up
     /// to [`PAUSE_WAIT_FACTOR`] × `cfg.stop_timeout` for the actor to exit and
     /// says whether it did ([`Paused::exited`]): an actor still running must
@@ -639,7 +637,6 @@ impl Core {
         futures::future::join_all(rts.iter().map(|rt| stop_rt(rt, self.cfg.stop_timeout))).await;
         futures::future::join_all(ids.iter().map(|id| crate::subzero::release_owner(self, *id))).await;
         for id in &ids {
-            self.policy.forget_agent(*id);
             self.drop_agent_index(*id);
         }
         ids

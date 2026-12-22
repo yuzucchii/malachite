@@ -528,10 +528,6 @@ pub(super) fn hand(core: &Arc<Core>, live: &Live, owner: &AgentInfo, task: &str,
         core.dispatched.release(msg.id, info.id);
     }
     let named = vec![MentionedAgent { id: info.id, name: info.spec.name.clone() }];
-    // What the owner always allows its orchestrator, its agents may too: he is not asked once for each of forty.
-    for a in core.policy.approvals().into_iter().filter(|a| a.scope == PermissionScope::Agent && a.agent == Some(owner.id)) {
-        core.policy.approve(PermissionScope::Agent, info.id, info.category, &a.signature);
-    }
     let given = core.deliver(&info, &msg, &words, MentionRole::Delegated { by: owner.id }, named, Vec::new()) || core.dispatched.has(msg.id, info.id);
     if given && !run.delivered {
         live.change(core, |r| {

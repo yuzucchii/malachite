@@ -108,7 +108,7 @@ Claude Code and ADK sessions (`external.rs`):
 * A session started with `--resume` while Pragma is on and `pragma_started` is not known to be the same block also gets
   `preset::pragma_block` in front of the turn's first message (a `ContextInjected` part "Pragma"), once. After an idle stop
   of the same actor it is not repeated.
-* While Pragma is on, Claude Code is started with `Task`, `Agent` and `Workflow` added to `disallowed_tools` (const
+* While Pragma is on, and for every worker of a workflow, Claude Code is started with `Task`, `Agent` and `Workflow` added to `disallowed_tools` (const
   `PRAGMA_DISALLOWED_CLAUDE_TOOLS` in `prompt.rs`): a swarm the owner cannot see is not possible.
 
 Tools: `AgentEnv::workflows_offered(ctx)` gates `run_workflow`, `workflow_status`, `cancel_workflow` in

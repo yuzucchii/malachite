@@ -288,6 +288,8 @@ The record is written before each action that must not happen twice (agent, mess
 
 * `restore_agents` starts workflow agents without counting them; `resume::continue_cut_short` leaves them out, and the engine
   sends `GO_ON` one by one through `room()`: 64 CLIs never start at once.
+* What the owner always allows an orchestrator, its agents may too, for the `check` of a task as well. It is no copy
+  (`Policy::act_for`, set when the agent is made and when mlcd starts): taken back from the orchestrator, it is gone for them.
 * What an agent is told is in the record (`Helped::words`, with the id in `Run::after`) in the same write as what it follows from,
   and goes into its room after that: mlcd says it once, whenever it stops. A finish counts only after that message.
 * A `check` that ran is run again. A merge that had landed is "nothing to bring". A conflict round is found in the repository.
@@ -460,7 +462,7 @@ Files: `workflow/hands.rs`, `workflow/judge.rs`, `spawn.rs` from the watcher dow
    `NoReport`. The same call six times without an edit: cut, `looped`; again: `Looping`. Silent: cut, `GO_ON`; again: `Silent`. An error: `room::trouble` first; the agent's own: back after
    20 s once, then `Crashed`. A person's stop or turning it off: `Stopped`, only that task waits for him; his next message or Retry goes on.
 6. Before an agent is turned off for any reason but Done its uncommitted work is committed (`save_unfinished`). A worker's posts wake nobody, the 11th is refused with
-   `POSTS_OVER`. It gets the "always allow" approvals its orchestrator has.
+   `POSTS_OVER`. What its orchestrator is always allowed, it may too (`Policy::act_for`).
 
 Must be tested: 5 turns of 64 steps end Done; finish without a commit; red, fixed, green; red three times: a second agent one level up that reads why; then a question;
 "FAILED:" asks at once; 6 tasks with the same wrong check ask one question and start no more; the owner stops one of four, three go on; the clock jumps 8 hours;

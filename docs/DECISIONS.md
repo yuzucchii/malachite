@@ -1827,3 +1827,7 @@ Taken while the parts were put together:
      identity in Basic, Moderate and High, for chat agents and Claude Code alike. It names what counts as a hack, so a
      model can check itself, and what to do instead: say that the clean way is bigger or impossible, and ask. The
      prompt ceilings of 236 rise by 140 tokens for it.
+399. **An orchestrator's "always allow" is looked up for its agents, not copied** (2026-12-22). The copies were in memory
+     only: gone after a restart, and still there when the owner took the approval back. `Policy::act_for` says for whom
+     an agent works. Turning an agent off no longer makes the policy forget what the owner always allows it: a restart
+     brought that back anyway.

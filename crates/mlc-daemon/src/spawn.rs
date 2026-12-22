@@ -559,6 +559,13 @@ pub(crate) enum NoWorker {
     Failed(String),
 }
 
+/// What the owner always allows an orchestrator, the agents of its workflow may too: he is not asked once for each of forty.
+pub(crate) fn act_for_orchestrator(policy: &mlc_policy::Policy, agent: &AgentInfo) {
+    if let (Some(_), Some(orchestrator)) = (&agent.meta.workflow, agent.meta.parent) {
+        policy.act_for(agent.id, orchestrator);
+    }
+}
+
 /// Create the worker of a workflow task: a thread in the "spawned" forum and a branch made from the orchestrator's
 /// branch. It is recorded as that task's worker and gets no message here (the engine saves who it is first). It may
 /// not start agents, and no limit but the workflow's counts it (`workflow::room`, asked before this).
@@ -617,6 +624,7 @@ pub(crate) async fn spawn_worker(core: &Arc<Core>, owner: AgentId, w: WorkerSpec
         ErrorCode::Conflict => NoWorker::Room(e.message),
         _ => NoWorker::Failed(e.message),
     })?;
+    act_for_orchestrator(&core.policy, &worker);
     tracing::info!("workflow {}: {} ({:?}) is the worker of task {}, on {}:{}", w.workflow, worker.spec.name, worker.id, w.task, worker.spec.provider, worker.spec.model);
     Ok(worker)
 }

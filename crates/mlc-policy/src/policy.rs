@@ -139,20 +139,26 @@ struct Approvals {
     global: ApprovalSet,
     category: HashMap<CategoryId, ApprovalSet>,
     agent: HashMap<AgentId, ApprovalSet>,
+    /// Agents that work for another one ([`Policy::act_for`]).
+    acts_for: HashMap<AgentId, AgentId>,
 }
 
 impl Approvals {
+    /// What this agent is always allowed: its own, and that of the one it works for.
+    fn of_agent(&self, agent: AgentId) -> impl Iterator<Item = &ApprovalSet> {
+        [Some(agent), self.acts_for.get(&agent).copied()].into_iter().flatten().filter_map(|a| self.agent.get(&a))
+    }
     fn matches(&self, agent: AgentId, category: CategoryId, sig: &str) -> bool {
         self.global.matches(sig)
             || self.category.get(&category).is_some_and(|s| s.matches(sig))
-            || self.agent.get(&agent).is_some_and(|s| s.matches(sig))
+            || self.of_agent(agent).any(|s| s.matches(sig))
     }
     /// Strict needs are only satisfied by an approval of that exact signature
     /// (no `write <dir>` prefixes).
     fn matches_exact(&self, agent: AgentId, category: CategoryId, sig: &str) -> bool {
         self.global.exact.contains(sig)
             || self.category.get(&category).is_some_and(|s| s.exact.contains(sig))
-            || self.agent.get(&agent).is_some_and(|s| s.exact.contains(sig))
+            || self.of_agent(agent).any(|s| s.exact.contains(sig))
     }
     fn set_mut(&mut self, a: &Approval) -> Option<&mut ApprovalSet> {
         match a.scope {
@@ -441,9 +447,22 @@ impl Policy {
         }
     }
 
-    /// Drop all `Agent`-scope approvals of an agent (when it stops).
+    /// Drop all `Agent`-scope approvals of an agent (when it is removed).
     pub fn forget_agent(&self, agent: AgentId) {
-        self.inner.approvals.write().agent.remove(&agent);
+        let mut ap = self.inner.approvals.write();
+        ap.agent.remove(&agent);
+        ap.acts_for.remove(&agent);
+    }
+
+    /// `agent` works for `other` (an agent of a workflow for its orchestrator): what `other` is always allowed, it may too,
+    /// as long as `other` is allowed it.
+    pub fn act_for(&self, agent: AgentId, other: AgentId) {
+        self.inner.approvals.write().acts_for.insert(agent, other);
+    }
+
+    /// The approvals of [`Policy::approvals`] with `Agent` scope that count for `agent`.
+    pub fn is_for(&self, approval: &Approval, agent: AgentId) -> bool {
+        approval.agent.is_some_and(|a| a == agent || self.inner.approvals.read().acts_for.get(&agent) == Some(&a))
     }
 
     pub fn is_approved(&self, agent: AgentId, category: CategoryId, signature: &str) -> bool {
