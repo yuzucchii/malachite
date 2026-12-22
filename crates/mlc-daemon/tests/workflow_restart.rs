@@ -462,7 +462,9 @@ impl Rig {
             assert_eq!((told, finished), (1, 1), "@{t} got its task once and finished it once\n{picture}");
             // A crash may lose the last two seconds of a turn (`checkpoint_interval`), and a file that is there already is
             // refused once before it is written again.
-            assert!(self.calls(&format!("{t}.write")) <= 2 * self.starts, "@{t} did its work again and again\n{picture}");
+            // Many more: it was started while mlcd stopped, and works on in a process where every tool call fails.
+            let writes = self.calls(&format!("{t}.write"));
+            assert!(writes <= 2 * self.starts, "@{t} asked its model {writes} times for the same step\n{picture}");
             // Its own work, and that of the phases before it: nothing of its own phase's others.
             let phase = self.phases.iter().position(|p| p.contains(t)).unwrap();
             let mut on: Vec<String> = self.phases[..phase].iter().flatten().map(|n| file_of(n)).chain([file_of(t)]).collect();
