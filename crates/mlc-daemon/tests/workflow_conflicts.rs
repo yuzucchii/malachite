@@ -492,6 +492,29 @@ async fn nobody_decides_until_the_owner_does() {
     f.daemon.shutdown().await;
 }
 
+/// The orchestrator ignored both reminders, then the owner decides the last file. Nothing is left to decide: the
+/// orchestrator is told to finish, as it is after a question, and the workflow does not wait for another click.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_the_owner_decided_the_last_file_the_merge_is_finished() {
+    let team = Team::new(left_and_right(), vec![(NOTICE, vec![say("Later.")]), ("every file is decided", vec![land(), say("Landed.")]), (REMINDER, vec![say("Not now.")])]);
+    let f = project(team, &[]).await;
+    f.team.open("go");
+    f.start(plan(&[&["left", "right"]], OnFailure::StopAll)).await.unwrap();
+    f.waits(WaitKind::Owner).await;
+    let merge = f.merges().await.pop().unwrap().id;
+    let pick = ConflictChoice::Side { side: CandidateSide::Theirs };
+    f.c.call(Request::ResolveFile { category: f.cat, merge, path: "shared.txt".into(), pick, why: "right is right".into() }).await.unwrap();
+    // SETTLE is 3 s: three times that is more than enough to be told.
+    let started = Instant::now();
+    while !f.workflow().await.state.is_finished() {
+        assert!(started.elapsed() < Duration::from_secs(9), "everything is decided and it still waits: {:?}\n{:#?}", f.workflow().await.waiting, f.told().await);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (w, report) = f.ended().await;
+    assert_eq!((w.state, f.on("boss", "shared.txt").await.as_deref()), (WorkflowState::Done, Some("right\n")), "{report}");
+    f.daemon.shutdown().await;
+}
+
 /// The orchestrator asks the owner about a file: it is not reminded of it. The owner decides the file only; the
 /// orchestrator finishes the merge.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
