@@ -2023,6 +2023,8 @@ mod tests {
         let kid_info = f.core.agent_info(kid.agent).unwrap();
         f.until("the child's first turn", |f| said_by(f, kid_info.room, kid_info.id)).await;
         assert_eq!(children(&f.core, &ctx(&parent)).await.unwrap()[0].summary, None);
+        // (An answer that ended after the summary would be the newer word of the child.)
+        f.until("the end of that turn", |f| f.history(kid_info.room).iter().any(|m| m.author == Author::Agent(kid_info.id) && m.status == MessageStatus::Complete)).await;
 
         // What the actor posts when finish_task ended the child's turn.
         f.core.post_agent_message(&ctx(&kid_info), kid_info.room, &format!("{FINISH_PREFIX}Counted 7 files; none are generated."));
