@@ -18,7 +18,7 @@ use std::rc::Rc;
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, OngoingScroll, PaintQuad, Pixels, Point, ScrollEvent, SharedString, Style, TextAlign, TextRun, UTF16Selection,
+    MouseUpEvent, PaintQuad, Pixels, Point, ScrollEvent, SharedString, Style, TextAlign, TextRun, UTF16Selection,
     UnderlineStyle, Window, WrappedLine, actions, div, fill, point, prelude::*, px, relative, size,
 };
 use mlc_ui_theme::ActiveTheme;
@@ -222,8 +222,6 @@ pub struct TextInput {
     /// A copy of `scroll` for the scroll guard of a multi-line input (see [`TextInput::set_scroll`]). The guard
     /// reads it while a wheel event is being dispatched, when this entity may be in the middle of an update.
     scroll_mirror: Rc<Cell<Point<Pixels>>>,
-    /// Which way the wheel gesture under way goes, for a multi-line input (see [`TextInput::on_scroll`]).
-    scroll_axis: OngoingScroll,
     scroll_to_cursor: bool,
     is_selecting: bool,
     goal_x: Option<Pixels>,
@@ -259,7 +257,6 @@ impl TextInput {
             layout: None,
             scroll: Point::default(),
             scroll_mirror: Rc::new(Cell::new(Point::default())),
-            scroll_axis: OngoingScroll::default(),
             scroll_to_cursor: true,
             is_selecting: false,
             goal_x: None,
@@ -915,14 +912,11 @@ impl TextInput {
     /// the text must *not* take the event (the page is being scrolled under a resting pointer). A handler that
     /// stopped the event itself would take that decision away from the guard.
     ///
-    /// Up and down only, with the axis lock GPUI has for a `div` that scrolls one way (`scroll_y`): the vertical
-    /// jitter of a sideways swipe must not move the text, or the text would take the swipe from what pans behind it.
+    /// Up and down only. What the vertical jitter of a sideways swipe does to the text is put back by the guard, which
+    /// knows which way the gesture goes, and does not make the text its owner.
     fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let Some(layout) = self.layout.as_ref() else { return };
-        let mut delta = event.delta.pixel_delta(layout.line_height);
-        if event.delta.precise() {
-            self.scroll_axis.filter(&mut delta, event.touch_phase);
-        }
+        let delta = event.delta.pixel_delta(layout.line_height);
         let total_h = layout
             .lines
             .last()

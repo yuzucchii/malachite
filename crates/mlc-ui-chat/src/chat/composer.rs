@@ -2232,7 +2232,7 @@ impl ChatWidget {
             None => px(0.),
         };
         // What the row has left when everything that always shows has the width it needs.
-        let (named, with_tokens, effort_form) = {
+        let (named, with_tokens, offline_whole, effort_form) = {
             let (xs, sm) = (t.metrics.text_xs, t.metrics.text_sm);
             let mode = agent.map(|a| mode_widths(a.spec.permission_mode, xs, window));
             let offline = if connected { px(0.) } else { text_width("Not connected", sm, FontWeight::NORMAL, window) + gap };
@@ -2241,6 +2241,7 @@ impl ChatWidget {
             let tokens = tokens.as_ref().map_or(px(0.), |text| text_width(text, sm, FontWeight::NORMAL, window) + gap);
             let mode = mode.map_or(px(0.), |(_, name)| name);
             let mut room = pane.width - side * 2. - px(2.) - always;
+            let offline_whole = room >= px(0.);
             // The slider before the mode's name and the token count, which go first; else the chip with the level's name,
             // else its icon.
             let mut form = effort::EffortForm::Icon;
@@ -2255,7 +2256,7 @@ impl ChatWidget {
                 }
             }
             let (named, with_tokens) = optional_controls(room, mode, tokens);
-            (named, with_tokens, form)
+            (named, with_tokens, offline_whole, form)
         };
         let mode_chip = agent.map(|a| self.mode_chip(a, "chat-mode-chip-composer", named, cx));
 
@@ -2287,7 +2288,10 @@ impl ChatWidget {
                     .when(show_tips && !compact && has_room, |d| d.pl(px(4.)).child(Label::faint(hint()).small().truncate())),
             )
             .children(tokens.filter(|_| with_tokens).map(|text| div().flex_none().debug_selector(|| "chat-tokens".into()).child(Label::faint(text).small())))
-            .when(!connected, |d| d.child(Label::new("Not connected").color(LabelColor::Danger).small().truncate()));
+            .when(!connected, |d| {
+                let label = div().debug_selector(|| "chat-offline".into()).min_w_0().child(Label::new("Not connected").color(LabelColor::Danger).small().truncate());
+                d.child(label.when(offline_whole, |d| d.flex_none()))
+            });
         if let Some((view, widths)) = &effort {
             controls = controls.child(self.effort_control(view, effort_form, widths, show_tips, cx));
         }
@@ -2398,11 +2402,10 @@ impl ChatWidget {
             .child(controls);
         // The space above the box belongs to what is above it, when something is.
         let above = if shown.notes { 0. } else { m.above };
-        let files = shown.files.map_or(0., |gap| floors.files + gap);
+        // The floors of the other parts leave it what it needs.
         let card = column()
             .debug_selector(|| "chat-composer".into())
             .flex_shrink(1.)
-            .min_h(px(m.least() - m.above + above + files))
             .relative()
             .w_full()
             .max_w(pane.width)
@@ -2535,6 +2538,7 @@ impl ChatWidget {
         let t = cx.theme();
         let c = &t.colors;
         let mut list = column()
+            .debug_selector(|| "chat-suggestions-list".into())
             .max_h(px(240.))
             .scroll_y("chat-suggestions")
             .track_scroll(&self.compose.list_scroll)

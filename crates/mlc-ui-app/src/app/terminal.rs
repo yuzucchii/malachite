@@ -50,7 +50,7 @@ use mlc_protocol::files::FileEntry;
 use mlc_protocol::subzero::{LifetimeKind, ProcInfo, ProcOwner, ProcState, SzRequest, SzResponse};
 use mlc_protocol::{CategoryId, ChangesetId, Request, Response};
 use mlc_ui_chat::effective_category;
-use mlc_ui_kit::{ButtonSize, InputEvent, TextInput, icons};
+use mlc_ui_kit::{ButtonSize, InputEvent, TextInput, UniformListScrollExt as _, icons};
 use mlc_ui_state::{AppStore, DataSource, StoreState};
 use mlc_ui_theme::{ActiveTheme as _, keys};
 use mlc_ui_workspace::{AnyWidget, Direction, KindTraits, PaneId, TabId, Widget, WidgetRegistry};
@@ -1026,7 +1026,7 @@ impl Render for Terminal {
         let widest = self.widest.and_then(|(_, _, widest)| widest);
         let output = div().flex_1().min_h_0().min_w_0().font_family(t.fonts.mono.clone()).child(
             uniform_list("terminal-output", rows, cx.processor(|this, range: std::ops::Range<usize>, _, cx| range.map(|ix| this.render_row(ix, cx)).collect::<Vec<_>>()))
-                .track_scroll(&self.list)
+                .guard_scroll(&self.list)
                 .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
                 .with_width_from_item(widest)
                 .size_full(),

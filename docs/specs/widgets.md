@@ -605,11 +605,14 @@ Done, a preview strip, Escape or a click outside closes it and focus returns whe
 `mlc_ui_workspace::header_preview`, shared by both. Every edit applies to all headers at once. All controls are labelled,
 operable by keyboard, and have a focus ring.
 
-**Not done / follow-ups.** Per-widget-kind overrides. The fullscreen, wrench, corners and dots glyphs are written in
-`dock/header.rs` because `mlc-ui-theme/src/icons.rs` does not have them yet (a test checks them against the bundled font);
-move them there. Two plain scroll containers are left for the scroll work: the tab strip (`overflow_x_scroll`, moved
-into `dock/header.rs` unchanged) and the editor's list (`header-editor-rows`); the workspace crate cannot use the kit's
-scroll primitive (layering: it depends only on the theme), so whoever converts them decides where the primitive lives.
+The launcher, the view switcher and the header editor are modal over the window they dim: the wheel and the pointer do not
+reach it, and the press that closes a popup does nothing else.
+
+The glyphs are in `mlc-ui-theme` (`CORNERS_OUT`, `CORNERS_IN`, `WRENCH`, `DOTS_SIX_VERTICAL`). The tab strip and the
+editor's rows are arbitrated scrollers from `mlc-ui-scroll` (docs/specs/scroll.md); a vertical wheel pans a strip that does
+not fit.
+
+**Not done / follow-ups.** Per-widget-kind overrides.
 
 #### 3.4.2 Chrome numbers
 
@@ -628,8 +631,9 @@ scroll primitive (layering: it depends only on the theme), so whoever converts t
 minimum becomes `rail` instead of `min_size.0`), snaps a divider release below 120 px to the rail width, and adds a
 header button / `ToggleRail` action that toggles between the rail and the width it had (remembered in memory, not
 saved). The **widget** decides how to draw: `SidebarWidget` renders the rail (project initials/dots with attention
-badges, "+" and search icons, tooltips) when its width is below 140 px: it already measures its width after layout and
-flips a `compact` flag (`sidebar.rs:1415-1430`), so no new state is saved.
+badges, "+" and search icons, tooltips) when its width is below 140 px: the tree is built in a
+container query (`mlc_ui_kit::layout::responsive` in `SidebarWidget::render`), so the rail can be decided from the width in
+the same frame and no new state is saved.
 
 #### 3.4.4 Minimalism list: chrome to remove or merge
 

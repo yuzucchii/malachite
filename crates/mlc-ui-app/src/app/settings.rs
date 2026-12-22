@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{prelude::*, *};
 use mlc_protocol::{AuthState, AuthStatus, ProviderId, Request};
-use mlc_ui_kit::{InputEvent, TextInput, Tooltip, icons as ic};
+use mlc_ui_kit::{InputEvent, ScrollExt as _, TextInput, Tooltip, icons as ic};
 use mlc_ui_nav::provider_label;
 use mlc_ui_state::{AppStore, Surface};
 use mlc_ui_theme::{ActiveTheme as _, Colors, keys};
@@ -910,11 +910,10 @@ impl MalachiteRoot {
         let active_id = book.active(s, self.active_room(cx)).map(|p| p.id);
         let preferred = preferred_provider(s);
         let mut body = stack()
-            .id("providers-body")
             .debug_selector(|| "settings-page:providers".into())
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
+            .scroll_y("providers-body")
             .px(px(inset))
             .py(px(PAGE_VERTICAL))
             .gap(px(SECTION_GAP));
@@ -1225,10 +1224,9 @@ impl MalachiteRoot {
             .when(d.licenses, |v| {
                 v.child(
                     stack()
-                        .id("license-texts")
                         .debug_selector(|| "settings:license-texts".into())
                         .max_h(px(220.))
-                        .overflow_y_scroll()
+                        .scroll_y("license-texts")
                         .gap(px(12.))
                         .p(px(ROW_INSET))
                         .border_t_1()
@@ -1252,11 +1250,10 @@ impl MalachiteRoot {
         };
         let header = self.dock.read(cx).header_prefs().clone();
         stack()
-            .id("layout-options")
             .debug_selector(|| "settings-page:layout".into())
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
+            .scroll_y("layout-options")
             .px(px(inset))
             .py(px(PAGE_VERTICAL))
             .gap(px(SECTION_GAP))

@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{AnyElement, Context, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _, div, px};
-use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, Slider, Switch, icons as ic};
+use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, ScrollExt as _, Slider, Switch, icons as ic};
 use mlc_ui_state::{COMPACT_THRESHOLD_RANGE, CompactionSettings, is_unsupported};
 use mlc_ui_theme::ActiveTheme as _;
 
@@ -378,11 +378,10 @@ impl MalachiteRoot {
         });
 
         stack()
-            .id("agents-body")
             .debug_selector(|| "settings-page:agents".into())
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
+            .scroll_y("agents-body")
             .px(px(inset))
             .py(px(PAGE_VERTICAL))
             .gap(px(SECTION_GAP))

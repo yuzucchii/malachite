@@ -28,7 +28,10 @@
 //! * (b) when a new gesture starts ([`GesturePhase::Started`]) or one is cancelled
 //!   ([`GesturePhase::Cancelled`], no momentum follows a cancel);
 //! * (c) when an event arrives that is not over the owner any more (the owner is asked, finds the pointer
-//!   elsewhere and lets go).
+//!   elsewhere and lets go), or that the owner does not hear at all because it left the tree ([`ScrollLatch::release`]);
+//! * (d) when the gesture goes the other way than it did when the owner took it ([`ScrollLatch::along`]): a container owns
+//!   a gesture for the axis it moved along. A flick down whose first event is a pixel to the side belongs to the list,
+//!   not to the dock behind it that panned by that pixel. Which way a gesture goes is [`Travel`]'s to say, not one event's.
 //!
 //! It is **not** released by [`GesturePhase::Ended`]: macOS delivers the momentum events after the `Ended` of the
 //! finger, and those are exactly the events that must not leak.
@@ -81,6 +84,69 @@ pub enum GesturePhase {
     Cancelled,
 }
 
+/// The way a gesture goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GestureAxis {
+    Horizontal,
+    Vertical,
+}
+
+impl GestureAxis {
+    /// What counts of a container's move from `before` to `after` for an event of `delta`: the part along this axis, and
+    /// only when the event itself has one. The rest is the jitter of a hand, or GPUI scrolling a container that goes up
+    /// and down for input that goes sideways.
+    pub fn part_of(self, before: (f32, f32), after: (f32, f32), delta: (f32, f32)) -> (f32, f32) {
+        match self {
+            Self::Horizontal => (if delta.0 != 0. { after.0 } else { before.0 }, before.1),
+            Self::Vertical => (before.0, if delta.1 != 0. { after.1 } else { before.1 }),
+        }
+    }
+}
+
+/// Which way the gesture under way goes, as opposed to where one event of it points.
+///
+/// A hand is not a ruler: a scroll down often starts with a pixel to the side and has a few more of those in it. What such
+/// an event says must not decide who gets the gesture, so small events decide together: the axis is that of their sum, the
+/// older ones counting less. A long event that points clearly one way decides alone, so a deliberate turn is followed at
+/// once.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Travel {
+    way: (f32, f32),
+    last: Option<Duration>,
+}
+
+impl Travel {
+    /// How much of the way so far still counts when the next event arrives: about the last four events decide.
+    const KEEP: f32 = 0.75;
+    /// An event this long (in pixels) that goes this many times further along one axis than along the other says by itself
+    /// which way the gesture goes. The limits are those of GPUI's `OngoingScroll`.
+    const DECISIVE: f32 = 6.;
+    const CLEARLY: f32 = 1.9;
+
+    /// Adds one event of `delta` pixels and returns which way the gesture goes now (`None`: nothing travelled yet). Call it
+    /// once per event. A notch of a wheel is not `precise`: it has no jitter, so it decides alone however short it is.
+    pub fn add(&mut self, now: Duration, phase: GesturePhase, delta: (f32, f32), precise: bool) -> Option<GestureAxis> {
+        let (x, y) = (delta.0.abs(), delta.1.abs());
+        let (long, short) = (x.max(y), x.min(y));
+        let new = matches!(phase, GesturePhase::Started | GesturePhase::Cancelled)
+            || self.last.is_none_or(|last| now.saturating_sub(last) >= LATCH_GAP);
+        let keep = if new { 0. } else { Self::KEEP };
+        // A long event counts no more than a decisive one, or the slow ones after a fast flick would not be heard.
+        let weight = if long > Self::DECISIVE { Self::DECISIVE / long } else { 1. };
+        self.way = (self.way.0 * keep + x * weight, self.way.1 * keep + y * weight);
+        if long >= Self::DECISIVE && long >= short * Self::CLEARLY || !precise {
+            // It decides alone: what was travelled the other way before is forgotten.
+            if x > y { self.way.1 = y * weight } else { self.way.0 = x * weight }
+        }
+        self.last = Some(now);
+        match self.way {
+            (0., 0.) => None,
+            (x, y) if x > y => Some(GestureAxis::Horizontal),
+            _ => Some(GestureAxis::Vertical),
+        }
+    }
+}
+
 /// What a container does with the event it was asked about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -100,17 +166,20 @@ struct Owner<K> {
     last: Duration,
     /// Where the pointer was then.
     at: Pointer,
+    /// Which way the gesture went then, if the caller said ([`ScrollLatch::along`]).
+    axis: Option<GestureAxis>,
 }
 
 /// Who owns the scroll gesture that is under way. One per window.
 #[derive(Clone, Debug)]
 pub struct ScrollLatch<K> {
     owner: Option<Owner<K>>,
+    axis: Option<GestureAxis>,
 }
 
 impl<K> Default for ScrollLatch<K> {
     fn default() -> Self {
-        Self { owner: None }
+        Self { owner: None, axis: None }
     }
 }
 
@@ -127,6 +196,22 @@ impl<K: Clone + PartialEq> ScrollLatch<K> {
         if matches!(phase, GesturePhase::Started | GesturePhase::Cancelled) {
             self.owner = None;
         }
+    }
+
+    /// The event being decided belongs to a gesture that goes along `axis` ([`Travel::add`]). A container owns a gesture
+    /// for the way it goes: when the gesture turns (or its first event pointed the wrong way), the owner lets go, and
+    /// whatever moves along the new axis takes over. Idempotent.
+    pub fn along(&mut self, axis: Option<GestureAxis>) {
+        if axis.is_some() && self.owner.as_ref().is_some_and(|owner| owner.axis.is_some() && owner.axis != axis) {
+            self.owner = None;
+        }
+        self.axis = axis;
+    }
+
+    /// Lets go of the gesture: the owner cannot take the event being decided (it is not drawn any more, or not under the
+    /// pointer), so the first container that moved for it becomes the owner.
+    pub fn release(&mut self) {
+        self.owner = None;
     }
 
     /// Asks one container whether it takes the event. Containers are asked innermost first, and the first
@@ -147,7 +232,7 @@ impl<K: Clone + PartialEq> ScrollLatch<K> {
             return Verdict::Pass;
         }
         if owns {
-            self.owner = Some(Owner { key: key.clone(), last: now, at: pointer });
+            self.owner = Some(Owner { key: key.clone(), last: now, at: pointer, axis: self.axis });
             return Verdict::Consume;
         }
         if !moved {
@@ -157,7 +242,7 @@ impl<K: Clone + PartialEq> ScrollLatch<K> {
             // The page moved under a pointer that did not: not a new gesture, not this container's.
             return Verdict::Refuse;
         }
-        self.owner = Some(Owner { key: key.clone(), last: now, at: pointer });
+        self.owner = Some(Owner { key: key.clone(), last: now, at: pointer, axis: self.axis });
         Verdict::Consume
     }
 
@@ -368,6 +453,83 @@ mod tests {
         // Earlier than the last event: "just now", still alive; and the gap is counted from the new time.
         assert_eq!(ask(&mut l, MS(900), 1, false, true), Verdict::Consume);
         assert!(!l.is_owner(MS(900) + LATCH_GAP, &1));
+    }
+
+    // ── Which way a gesture goes ────────────────────────────────────────────────────────────────────────────
+
+    use GestureAxis::{Horizontal, Vertical};
+
+    /// The axis after each of `events` (dx, dy), 8 ms apart, in one gesture.
+    fn axes(events: &[(f32, f32)]) -> Vec<GestureAxis> {
+        let mut travel = Travel::default();
+        let phase = |i| if i == 0 { GesturePhase::Started } else { GesturePhase::Moved };
+        events.iter().enumerate().map(|(i, &delta)| travel.add(MS(8 * i as u64), phase(i), delta, true).expect("it moved")).collect()
+    }
+
+    #[test]
+    fn the_way_travelled_decides_the_axis_not_one_event() {
+        // A slow scroll down that starts with a pixel to the side is one down from its second event on.
+        assert_eq!(axes(&[(-1., 0.), (0., -2.), (0., -2.)]), [Horizontal, Vertical, Vertical]);
+        assert_eq!(axes(&[(-2., -1.), (0., -2.), (0., -2.)]), [Horizontal, Vertical, Vertical]);
+        // A pixel to the side in the middle of it changes nothing.
+        assert_eq!(axes(&[(0., -9.), (0., -9.), (-2., -1.), (3., 0.), (0., -9.)]), [Vertical; 5]);
+        // A deliberate turn is followed at once, a slow one within four events, however far the gesture went before it.
+        let turn = |step: f32| [[(0., -900.); 50].as_slice(), &[(step, 0.); 4]].concat();
+        assert_eq!(axes(&turn(-9.))[50..], [Horizontal; 4]);
+        assert_eq!(axes(&turn(-3.))[50..], [Vertical, Vertical, Vertical, Horizontal]);
+        // A long event that goes both ways is not a turn.
+        assert_eq!(axes(&[(0., -9.), (0., -9.), (-9., -7.)]), [Vertical; 3]);
+        assert_eq!(axes(&[(5., 5.)]), [Vertical], "a tie is a scroll down, like GPUI's");
+    }
+
+    #[test]
+    fn a_new_gesture_and_a_notch_of_a_wheel_start_from_nothing() {
+        let long = |travel: &mut Travel| (0..20).for_each(|t| assert_eq!(travel.add(MS(t), GesturePhase::Moved, (0., -20.), true), Some(Vertical)));
+        for (at, phase, precise, axis) in [
+            (MS(20), GesturePhase::Moved, true, Vertical),
+            (MS(20), GesturePhase::Started, true, Horizontal),
+            (MS(19) + LATCH_GAP, GesturePhase::Moved, true, Horizontal),
+            (MS(20), GesturePhase::Moved, false, Horizontal),
+        ] {
+            // A pixel or three to the side, after a long way down.
+            let mut travel = Travel::default();
+            long(&mut travel);
+            assert_eq!(travel.add(at, phase, (-3., 0.), precise), Some(axis), "{at:?} {phase:?} precise={precise}");
+        }
+        assert_eq!(Travel::default().add(MS(0), GesturePhase::Started, (0., 0.), true), None, "fingers down: no way yet");
+    }
+
+    #[test]
+    fn a_container_owns_a_gesture_for_the_way_it_goes() {
+        // The dock (2) pans by the first pixel of a flick down; the list (1) then takes it.
+        let mut l = latch();
+        l.along(Some(Horizontal));
+        assert_eq!(ask(&mut l, MS(0), 2, true, true), Verdict::Consume);
+        l.begin(MS(8), GesturePhase::Moved);
+        l.along(Some(Vertical));
+        assert_eq!(ask(&mut l, MS(8), 1, true, true), Verdict::Consume, "not refused: the gesture is not the dock's");
+        assert!(l.is_owner(MS(8), &1));
+        // While the way stays the same the owner keeps it, at its limit too.
+        l.begin(MS(16), GesturePhase::Moved);
+        l.along(Some(Vertical));
+        assert_eq!(ask(&mut l, MS(16), 1, false, true), Verdict::Consume);
+        // An event that says nothing about the way (no delta) takes nothing from anybody.
+        l.along(None);
+        assert!(l.is_owner(MS(16), &1));
+    }
+
+    #[test]
+    fn only_the_part_of_a_move_along_the_gesture_counts() {
+        let (before, after) = ((-10., -20.), (-13., -25.));
+        for (axis, delta, part) in [
+            (Vertical, (-3., -5.), (-10., -25.)),
+            (Horizontal, (-3., -5.), (-13., -20.)),
+            // GPUI moves a container that goes up and down by dx when there is no dy: that is not its input.
+            (Vertical, (-3., 0.), (-10., -20.)),
+            (Horizontal, (0., -5.), (-10., -20.)),
+        ] {
+            assert_eq!(axis.part_of(before, after, delta), part, "{axis:?} {delta:?}");
+        }
     }
 
     // ── The invariant, against a model, over random event streams ───────────────────────────────────────────

@@ -1705,3 +1705,50 @@ first design. Numbers 200 and up are reserved for the providers work.
 361. **A transient provider failure pauses and continues like a rate limit** (a dropped connection, a stream that
      stopped, 500/502/503/504/520-524/529): "Paused: the provider broke off (…). Resumes at …", 1, 2, then 4 minutes,
      then the turn fails as before. Refusals (401/402/403/404) and other errors still fail at once.
+
+### Scrolling, resizing and the widget header (branch feat/scroll-resize-widgets, taken without the owner, 2026-12-21)
+
+362. **One wheel event moves one scroll container** (docs/specs/scroll.md). GPUI moves every scroller under the pointer.
+     `ScrollGuard` wraps a container without a layout node, measures whether the event moved it and stops the event
+     there; a container that cannot move passes it outward. Nothing in `gpui/` is patched. Raw `overflow_*_scroll` and
+     bare lists are banned by a source scan, one test per UI crate (`// scroll-lint: allow(<reason>)` for exceptions).
+363. **The container that takes a gesture keeps it**, at its limit too, until 180 ms of silence (`LATCH_GAP`), a new
+     touch, or a pointer that left it or moved more than 4 px (`POINTER_SLACK`) onto another one. A box that only slides
+     under a resting pointer is put back. Both numbers are reasoned, not tried on a real trackpad: tune them first.
+364. **A gesture has one axis for the whole window**, that of its recent travel and not of its first event: a flick down
+     that starts one pixel sideways was swallowed by the dock or a code block. Lists take vertical input only, so a
+     sideways swipe over one pans the dock; tab strips and shelves opt into the vertical wheel with `wheel_pans()`.
+365. **`scroll_y(id)` and its siblings are methods of `Div`** and take the id: on a `Stateful<Div>` an earlier
+     `track_scroll` would be dropped without a sign.
+366. **Scroll arbitration is the leaf crate `mlc-ui-scroll`** (gpui only), re-exported by the kit: the dock owns the
+     outermost scroller, may not depend on the kit, and must share one latch with the widgets.
+367. **A `gpui::list` is put back like any other container**, through `ListState::set_offset_from_scrollbar`: the
+     transcript no longer moves along with the dock or loses its hold on the end from the jitter of a sideways swipe. The
+     guard does it now; the chat's `scroll_list` and the agents list's own probe came first and may shrink to
+     `guard_scroll`.
+368. **Layout that depends on size is built in a container query** (`mlc_ui_kit::layout::responsive`), never measured
+     after layout and applied with a notify, which drew one frame of every resize with the old layout (process cells up
+     to 278 px outside their row). Done in Processes, sidebar, chat, inspectors and gallery.
+369. **Every pane has a vertical budget**: the main content has a floor, the other sections shrink and scroll, sections
+     clip. Processes: the meter goes below 300 px, Needs you gets 32 px to 50 %, the table keeps its header and two rows
+     (one below 170 px); the time column goes last. Chat: the composer never leaves the pane. Gallery: the image keeps
+     120 px, or 40 % of a low pane.
+370. **Popups are modal over what they dim** (dock launcher, view switcher and header editor, nav menus, the chat's
+     prompt library, delivery panel and model picker): the wheel does not reach what is behind, and the click that closes
+     one does nothing else, so choosing another row takes two clicks. The composer's suggestions stay passive.
+371. **A divider takes presses, not the wheel**: the wheel over its 12 px grab area goes to what is under it.
+372. **The widget header is one global preference**, `ui.pane_header` (order and visibility of each button, read
+     leniently), edited in the dock (tab menu → "Customize header…") or in Settings > Layout with the same preview. It
+     is loaded on open and on reconnect; a choice made in this run wins. Closing never depends on the close button.
+373. **Fullscreen has its own button**, always drawn as the exit while a pane fills the dock; double-clicking the header
+     to fill the dock is an option, off by default. No Escape binding (terminals and editors need the key).
+374. **The header decides what fits in prepaint**, at its real width (`HeaderRow`, pure `plan()`). First to go: the four
+     arrows together, widget tools, grip, open-view caret, fullscreen; never close or the title (56 px).
+375. **A secondary click on a header opens the view's tab menu**, not the Workspace menu; Shift+F10 or the Menu key on a
+     focused tab does the same.
+376. **KDL widgets keep their scroll position when their data changes** (element ids come from the node's place in the
+     file, not a counter), and a box with `height` and `scroll=#true` keeps its height in a long widget.
+377. **Places are kept and wide content can be reached**: Daemons and Needs you hold their scroll handles in the widget, so
+     fullscreen does not reset them; a wide CSV preview pans to its last column and an image at 100 % to its edges.
+378. **Layout tests share helpers** (`mlc_ui_kit::sweep`, `test_scene`, feature `test-support`): they check the first frame
+     after a resize as well as the settled one. Everything here was checked headless only.

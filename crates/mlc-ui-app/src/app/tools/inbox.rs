@@ -24,7 +24,7 @@ use gpui::{
 };
 use mlc_protocol::decision::{PromptRef, Recommended};
 use mlc_protocol::{Millis, PermissionId, PermissionScope, PermissionSubject, Request, Room};
-use mlc_ui_kit::{Button, ButtonSize, IconButton, icons};
+use mlc_ui_kit::{Button, ButtonSize, IconButton, ScrollExt as _, icons};
 use mlc_ui_state::{AppStore, QueueJobId, QueueMode, StoreEvent};
 use mlc_ui_theme::{ActiveTheme as _, keys};
 use mlc_ui_workspace::{AnyWidget, Widget, WidgetRegistry};
@@ -303,11 +303,10 @@ impl Inbox {
                         .rounded(t.metrics.radius_sm)
                         .child(
                             div()
-                                .id("permission-body")
                                 .flex_1()
                                 .min_w_0()
                                 .pt(px(4.))
-                                .overflow_x_scroll()
+                                .scroll_x("permission-body")
                                 .font_family(t.fonts.mono.clone())
                                 .text_size(t.metrics.text_sm)
                                 .child(request.clone()),

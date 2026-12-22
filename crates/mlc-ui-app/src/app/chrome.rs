@@ -14,11 +14,11 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Action, Anchor, AnchoredPositionMode, AnyElement, App, Bounds, ClipboardItem, Context, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, anchored, deferred, div, point, px, size,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point, RenderOnce,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window, anchored, deferred, div, point, px, size,
 };
 use mlc_protocol::{AgentId, AgentState, CategoryId, ChannelKind, Room};
-use mlc_ui_kit::{icons as ic, input};
+use mlc_ui_kit::{ScrollExt as _, icons as ic, input};
 use mlc_ui_nav::{DialogRequest, open_dialog, open_palette};
 use mlc_ui_state::{ManageAction, Surface};
 use mlc_ui_theme::{ActiveTheme as _, keys};
@@ -30,6 +30,24 @@ use super::{MalachiteRoot, settings::Page};
 // `app/blur_settings.rs`. `app.rs` calls `chrome::blur_settings::load` once per root.
 #[path = "blur_settings.rs"]
 pub(super) mod blur_settings;
+
+/// A window-sized layer over the frost of the same `priority`: the frost only paints, this keeps the wheel, the hover and
+/// the presses beside a menu from what it dims. A press on it still closes the menu (`on_mouse_down_out`).
+pub(super) fn backdrop(priority: usize) -> AnyElement {
+    deferred(anchored().position_mode(AnchoredPositionMode::Window).position(point(px(0.), px(0.))).child(Backdrop))
+        .priority(priority)
+        .into_any_element()
+}
+
+#[derive(IntoElement)]
+struct Backdrop;
+
+impl RenderOnce for Backdrop {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let size = window.viewport_size();
+        div().occlude().w(size.width).h(size.height)
+    }
+}
 
 /// Shift+F10 or the Menu key, without other modifiers: open the focused
 /// element's context menu (the same keys as `mlc-ui-nav`'s lists and
@@ -672,11 +690,12 @@ impl MalachiteRoot {
             .text_size(metrics.text_sm)
             .text_color(c.text)
             .child(div().px(px(9.)).py(px(6.)).text_size(metrics.text_xs).text_color(c.text_faint).truncate().child(m.title.clone()))
-            .child(div().id("quick-rows").max_h(px(450.)).overflow_y_scroll().track_scroll(&m.scroll).children(rows));
+            .child(div().max_h(px(450.)).scroll_y("quick-rows").track_scroll(&m.scroll).children(rows));
         Some(
             div()
                 .absolute()
                 .child(mlc_ui_theme::frost(19, None))
+                .child(backdrop(19))
                 .child(
                     deferred(
                         anchored()

@@ -7,7 +7,8 @@
 //! of `approvals` / `outbox` live in `app::APP_KINDS`.
 mod inbox;
 
-use gpui::{App, Div, Stateful, div, prelude::*, px};
+use gpui::{App, Div, div, prelude::*, px};
+use mlc_ui_kit::{ScrollArea, ScrollExt as _};
 use mlc_ui_workspace::WidgetRegistry;
 
 /// Register the `approvals` and `outbox` widget kinds.
@@ -27,8 +28,8 @@ fn row() -> Div {
     div().flex().items_center().min_w_0().gap(px(6.))
 }
 
-fn panel(cx: &App) -> Stateful<Div> {
-    mlc_ui_kit::panel::body(cx).id("tool-panel").overflow_y_scroll()
+fn panel(cx: &App) -> ScrollArea {
+    mlc_ui_kit::panel::body(cx).scroll_y("tool-panel")
 }
 
 /// Shared set-up of the widget tests in `app`: theme, kit and an `AppStore`

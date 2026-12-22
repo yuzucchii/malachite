@@ -29,6 +29,8 @@ pub struct ScrollArea {
     handle: Option<ScrollHandle>,
     /// False when no axis scrolls (`scroll_axes(id, false, false)`): then this is the plain container.
     scrolls: bool,
+    /// See [`ScrollArea::wheel_pans`].
+    any_axis: bool,
     core: Option<GuardCore>,
 }
 
@@ -56,14 +58,14 @@ impl ScrollArea {
 
     /// For a container that scrolls along one axis only (a tab strip, a shelf row, a chip row): let input along the
     /// *other* axis pan it too. A vertical mouse wheel (or vertical trackpad movement) then scrolls a horizontal
-    /// strip, which is how people expect a row of tabs to behave. This is GPUI's unrestricted mapping.
+    /// strip, which is how people expect a row of tabs to behave. (GPUI maps it so; the guard lets it stand.)
     ///
     /// Without it (the default of [`ScrollExt::scroll_x`] and [`ScrollExt::scroll_y`]) only input along the
     /// container's own axis moves it and the rest passes on to the container behind it: a vertical wheel over a
     /// wide code block or table scrolls the page, not the block. Arbitration is unchanged either way: when the
     /// container cannot move for an event, the event passes on.
     pub fn wheel_pans(mut self) -> Self {
-        self.div_mut().style().restrict_scroll_to_axis = Some(false);
+        self.any_axis = true;
         self
     }
 }
@@ -140,7 +142,7 @@ impl Element for ScrollArea {
             let div = self.div.take().expect("a ScrollArea is only taken apart while it is being laid out");
             self.div = Some(div.track_scroll(&handle));
             if self.scrolls {
-                let core = GuardCore { probe: ScrollProbe::from(&handle), key: None };
+                let core = GuardCore { probe: ScrollProbe::from(&handle), key: None, any_axis: self.any_axis };
                 identity = core.identity(id, window);
                 self.core = Some(core);
             }
@@ -238,11 +240,8 @@ impl ScrollExt for Div {
         if y {
             style.overflow.y = Some(Overflow::Scroll);
         }
-        if x != y {
-            // A one-axis container only moves for input along its axis: otherwise a vertical wheel over a
-            // horizontal-only box would pan the box *and* stop the page from scrolling.
-            style.restrict_scroll_to_axis = Some(true);
-        }
-        ScrollArea { div: Some(div), handle: None, scrolls: x || y, core: None }
+        // Input along the other axis does not move it: the guard sees to that. Not `restrict_scroll_to_axis`, which lets the
+        // first event of a gesture choose the axis: a slow scroll that starts with a pixel to the side would not move it.
+        ScrollArea { div: Some(div), handle: None, scrolls: x || y, any_axis: false, core: None }
     }
 }
