@@ -40,6 +40,7 @@ impl ChatWidget {
             return div().into_any_element();
         };
         let entity = cx.entity().downgrade();
+        let key = select::unit_key(&row, self.store.read(cx).messages(room));
         let hit = match &row.kind {
             RowKind::Part { msg_ix, .. } | RowKind::Header { msg_ix, .. } | RowKind::Status { msg_ix, .. } => {
                 self.store.read(cx).messages(room).get(*msg_ix).map(|m| m.id)
@@ -117,7 +118,7 @@ impl ChatWidget {
                 row: part_row,
             } => self.render_part(room, ix, msg_ix, row.slice.unwrap_or(Slice::whole(part_ix)), part_row, entity, cx),
         };
-        div()
+        let element = div()
             .debug_selector(move || format!("{ROW_SELECTOR}-{ix}"))
             .w_full()
             .min_w_0()
@@ -127,8 +128,8 @@ impl ChatWidget {
                 });
                 mlc_ui_state::show_menu(target, ev.position, w, cx)
             })
-            .child(element)
-            .into_any_element()
+            .child(element);
+        mlc_ui_kit::select::unit(key, ix, element).into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]

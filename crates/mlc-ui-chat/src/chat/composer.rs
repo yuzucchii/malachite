@@ -1755,7 +1755,7 @@ impl ChatWidget {
                         ),
                 )
                 .child(match &e.error {
-                    Some(err) => Label::new(err.clone()).color(LabelColor::Danger).small().into_any_element(),
+                    Some(err) => Label::new(err.clone()).color(LabelColor::Danger).small().selectable("chat-cap-error").into_any_element(),
                     None => div().text_color(c.text_faint).text_size(t.metrics.text_xs).child(now).into_any_element(),
                 })
                 .into_any_element(),
@@ -2355,7 +2355,7 @@ impl ChatWidget {
                 .rounded(t.metrics.radius)
                 .text_color(c.danger)
                 .child(icon(ic::ERROR))
-                .child(div().flex_1().min_w_0().child(Label::new(e).color(LabelColor::Danger).small()))
+                .child(div().flex_1().min_w_0().child(Label::new(e).color(LabelColor::Danger).small().selectable("chat-error")))
                 .child(IconButton::new("chat-error-dismiss", icons::CLOSE).tooltip("Dismiss error").on_click(cx.listener(|this, _, _, cx| {
                     this.error = None;
                     cx.notify();
@@ -2849,7 +2849,7 @@ impl ChatWidget {
             let mut body = card().id("chat-command").debug_selector(|| "chat-command".into()).child(head);
             body = match &cmd.status {
                 CommandStatus::Running => body.child(Label::faint(if assist::is_compact_command(&cmd.line) { "Summarizing earlier turns…" } else { "Running…" }).small()),
-                CommandStatus::Failed(e) => body.child(Label::new(e.clone()).color(LabelColor::Danger).small()),
+                CommandStatus::Failed(e) => body.child(Label::new(e.clone()).color(LabelColor::Danger).small().selectable("error")),
                 CommandStatus::Done(CommandReply::Info { title, lines }) => {
                     body.child(Label::new(title.clone()).small().bold()).children(lines.iter().map(|l| Label::muted(l.clone()).small()))
                 }
@@ -2884,7 +2884,7 @@ impl ChatWidget {
                                 .on_click(cx.listener(move |this, _, _, cx| this.bring_online(ix, cx))),
                         )
                 }
-                PostNotice::Unknown { error, .. } => line.child(div().flex_1().min_w_0().child(Label::new(error.clone()).color(LabelColor::Danger).small())),
+                PostNotice::Unknown { error, .. } => line.child(div().flex_1().min_w_0().child(Label::new(error.clone()).color(LabelColor::Danger).small().selectable(("chat-notice-unknown", ix)))),
                 PostNotice::NotRouted { reason } => line.child(div().flex_1().min_w_0().child(Label::new(reason.clone()).color(LabelColor::Warning).small())),
             };
             let line = line.child(IconButton::new(("chat-notice-dismiss", ix), icons::CLOSE).on_click(cx.listener(move |this, _, _, cx| this.dismiss_notice(ix, cx))));
@@ -2893,7 +2893,7 @@ impl ChatWidget {
                     .id(("chat-notice", ix))
                     .debug_selector(move || format!("chat-notice-{ix}"))
                     .child(line)
-                    .when_some(n.error.clone(), |d, e| d.child(Label::new(e).color(LabelColor::Danger).small())),
+                    .when_some(n.error.clone(), |d, e| d.child(Label::new(e).color(LabelColor::Danger).small().selectable(("chat-notice-error", ix)))),
             );
         }
         Some(col.into_any_element())

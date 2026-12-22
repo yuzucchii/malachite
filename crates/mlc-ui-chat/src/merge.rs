@@ -307,7 +307,7 @@ fn render_file(card: &MergeCard, f: &FileRow, ui: &MergeUi, actions: &MergeActio
     if let Some(s) = shown {
         let el: AnyElement = match s {
             ShownCode::Loading(_) => Spinner::new(eid("code-spin", &kid, "")).label("Loading…").into_any_element(),
-            ShownCode::Failed(_, e) => Label::new(e.clone()).color(LabelColor::Danger).small().into_any_element(),
+            ShownCode::Failed(_, e) => Label::new(e.clone()).color(LabelColor::Danger).small().selectable(eid("code-error", &kid, "")).into_any_element(),
             ShownCode::Ready(_, v) => match (&v.kind, &v.text) {
                 (CandidateKind::Missing, _) => Label::faint("The file does not exist in this version.").small().into_any_element(),
                 (CandidateKind::Folder, _) => Label::faint("This version is a folder.").small().into_any_element(),

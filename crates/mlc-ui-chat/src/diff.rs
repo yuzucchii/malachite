@@ -10,7 +10,7 @@ use std::cell::OnceCell;
 
 use gpui::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, ElementId, Entity, Focusable, FontWeight, IntoElement,
-    ListAlignment, ListOffset, ListState, MouseButton, Render, SharedString, StyledText, Subscription, Task, Window, div, list,
+    ListAlignment, ListOffset, ListState, MouseButton, Render, SharedString, Subscription, Task, Window, div, list,
     prelude::*, px,
 };
 use mlc_protocol::*;
@@ -29,10 +29,13 @@ use crate::symbols::file_location;
 mod body;
 mod changes;
 mod history;
+mod select;
 #[cfg(test)]
 mod layout_tests;
 #[cfg(test)]
 mod scroll_tests;
+#[cfg(test)]
+mod select_tests;
 
 /// Number of changesets fetched per log request.
 pub const LOG_LIMIT: u32 = 100;

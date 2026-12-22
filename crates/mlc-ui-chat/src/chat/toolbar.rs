@@ -290,7 +290,7 @@ impl ChatToolbar {
                         .children(fires.into_iter().map(|f| div().min_w_0().truncate().text_color(c.text_muted).child(f))),
                 )
             })
-            .when_some(self.error.clone(), |d, e| d.child(div().text_color(c.danger).child(e)))
+            .when_some(self.error.clone(), |d, e| d.child(div().text_color(c.danger).child(mlc_ui_kit::select::words("autonomy-error", e))))
             .when(chip.is_live(), |d| {
                 d.child(
                     div()

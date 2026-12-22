@@ -33,7 +33,7 @@ pub(super) fn project(cx: &mut TestAppContext) -> std::sync::Arc<Stage> {
 }
 
 /// The inspector in a dock of this size, on [`project`].
-fn open(cx: &mut TestAppContext, width: f32, height: f32) -> Docked<'_, DiffWidget> {
+pub(super) fn open(cx: &mut TestAppContext, width: f32, height: f32) -> Docked<'_, DiffWidget> {
     project(cx);
     let pane = dock::<DiffWidget>(cx, crate::DIFF_KIND, Value::Null, width, height);
     let diff = pane.widget.clone();

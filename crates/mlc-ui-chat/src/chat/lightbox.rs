@@ -439,7 +439,7 @@ impl ChatWidget {
                 .items_center()
                 .justify_center()
                 .child(match &full_error {
-                    Some(e) => Label::new(format!("Could not open this image: {e}")).color(mlc_ui_kit::LabelColor::Danger).into_any_element(),
+                    Some(e) => Label::new(format!("Could not open this image: {e}")).color(mlc_ui_kit::LabelColor::Danger).selectable("lb-error").into_any_element(),
                     None => Spinner::new("lb-spin").label("Loading…").into_any_element(),
                 })
                 .into_any_element(),

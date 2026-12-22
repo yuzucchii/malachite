@@ -200,3 +200,54 @@ fn row_building_phases(cx: &mut TestAppContext) {
     let e = time(&mut || assert!(traj == traj.clone()));
     println!("PERF phases (2000 msgs, {} rows): build_rows {a:.3}ms, extract_trajectory {b:.3}ms, row_splice {c:.3}ms, changed_rows {d:.3}ms, trajectory clone+eq {e:.3}ms", rows.len());
 }
+
+/// A drag over the transcript draws the chat once for every character the end moves by, with the rows on screen, like a
+/// scroll does: it never builds the rows again and never looks at the rest of the room.
+#[gpui::test]
+fn selecting_in_a_long_room(cx: &mut TestAppContext) {
+    use mlc_ui_kit::select::probe;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (_store, _rig, _room, chat, vcx) = long_room(cx, MESSAGES);
+    let rows = chat.read_with(vcx, |c, _| c.rows().len());
+    let from = probe::before(vcx, "Message 1998");
+    let before = perf::snapshot();
+    let mut ms = Vec::new();
+    vcx.simulate_mouse_down(from, gpui::MouseButton::Left, gpui::Modifiers::none());
+    for i in 0..200 {
+        let to = from + gpui::point(px((i * 37 % 600) as f32), px((i * 11 % 90) as f32 + 4.));
+        let t = Instant::now();
+        vcx.simulate_mouse_move(to, gpui::MouseButton::Left, gpui::Modifiers::none());
+        vcx.run_until_parked();
+        ms.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let after = perf::snapshot();
+    report("selecting (200 moves, 2000-message room)", ms, before, after);
+    assert!(!probe::marked(vcx).is_empty());
+    let per_move = |i: usize| (after[i] - before[i]) as f64 / 200.;
+    assert_eq!((after[2] - before[2], after[3] - before[3]), (0, 0), "the rows are not built again, no message is looked at");
+    assert!(per_move(0) <= 1.1 && per_move(1) <= 30., "one frame of the {rows} rows for a move: {} {}", per_move(0), per_move(1));
+    // Moves that stay on the character draw nothing.
+    let at = from + gpui::point(px(300.), px(40.));
+    vcx.simulate_mouse_move(at, gpui::MouseButton::Left, gpui::Modifiers::none());
+    vcx.run_until_parked();
+    let before = perf::snapshot();
+    for _ in 0..50 {
+        vcx.simulate_mouse_move(at, gpui::MouseButton::Left, gpui::Modifiers::none());
+        vcx.run_until_parked();
+    }
+    assert_eq!(perf::snapshot(), before);
+    vcx.simulate_mouse_up(at, gpui::MouseButton::Left, gpui::Modifiers::none());
+
+    // Most of the room, from far above to its end.
+    let end = probe::before(vcx, "Message 1998");
+    vcx.simulate_click(end, gpui::Modifiers::none());
+    let place = vcx.debug_bounds("chat-transcript").unwrap().center();
+    for _ in 0..100 {
+        vcx.simulate_event(mlc_ui_kit::test_scene::wheel(f32::from(place.x), f32::from(place.y), 3000.));
+    }
+    vcx.simulate_click(place, gpui::Modifiers::shift());
+    let t = Instant::now();
+    let text = probe::copied(vcx);
+    println!("PERF copying {} KiB of a room, most of it not on screen: {:.1}ms", text.len() / 1024, t.elapsed().as_secs_f64() * 1000.0);
+    assert!(text.len() > 300_000, "{}", text.len());
+}

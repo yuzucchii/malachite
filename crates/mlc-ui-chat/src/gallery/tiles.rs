@@ -287,7 +287,7 @@ impl GalleryWidget {
                 .flex_shrink(1.)
                 .min_h(px(line))
                 .scroll_y("gallery-error")
-                .child(Label::new(e).small().color(mlc_ui_kit::LabelColor::Danger))
+                .child(Label::new(e).small().color(mlc_ui_kit::LabelColor::Danger).selectable("error"))
         });
         column()
             .debug_selector(|| "gallery-filters".into())
