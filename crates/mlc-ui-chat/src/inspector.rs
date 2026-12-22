@@ -8,6 +8,8 @@ use gpui::{
 };
 use mlc_protocol::tuning::{SOUL_MAX_CHARS, clean_soul};
 use mlc_protocol::{AgentId, AgentInfo, AgentPatch, AgentSpec, AgentStats, Millis};
+use mlc_ui_kit::layout::responsive;
+pub(crate) use mlc_ui_kit::layout::{column, row};
 use mlc_ui_kit::{Button, ButtonSize, InputEvent, TextInput, icons};
 use mlc_ui_state::{AppStore, Surface};
 use mlc_ui_theme::ActiveTheme;
@@ -17,12 +19,6 @@ mod capabilities;
 pub use autonomy::AutonomyPanel;
 pub use capabilities::CapabilitiesPanel;
 
-pub(crate) fn row() -> Div {
-    div().flex().items_center().min_w_0()
-}
-pub(crate) fn column() -> Div {
-    div().flex().flex_col().min_w_0().min_h_0()
-}
 pub(crate) fn glyph(icon: &'static str, color: Hsla) -> Div {
     div()
         .flex_none()
@@ -60,35 +56,27 @@ pub(crate) fn keyboard_menu_position(row: Option<(Bounds<Pixels>, Bounds<Pixels>
     }
 }
 
-/// Measure the actual widget rather than the window. A docked panel can be
-/// short even at fullscreen, and expanding detail should never hide its list.
-/// The panel's bounds go to `panel` (keyboard menus open inside it).
-pub(crate) fn frame<T: 'static>(compact: bool, set: fn(&mut T, bool), panel: &BoundsCell, cx: &Context<T>) -> Div {
+/// The box of an inspector, with what `build` makes for the height the box has in the frame being drawn: it is told whether
+/// that is low (the compact layout). A docked panel can be short even at fullscreen, so the widget counts and not the
+/// window. The panel's bounds go to `panel` (keyboard menus open inside it).
+pub(crate) fn frame<T: 'static, E: IntoElement>(
+    panel: &BoundsCell,
+    cx: &Context<T>,
+    build: impl FnOnce(&mut T, bool, &mut Window, &mut Context<T>) -> E + 'static,
+) -> Div {
     let panel_cell = panel.clone();
-    let weak = cx.entity().downgrade();
+    let view = cx.entity();
     let t = cx.theme();
     let cutoff = px(460.) + (t.metrics.text_base - px(14.)).max(px(0.)) * 9.;
     div()
+        .debug_selector(|| "inspector".into())
         .size_full()
         .overflow_hidden()
         .font_family(t.fonts.ui.clone())
         .text_color(t.colors.text)
         .text_size(t.metrics.text_base)
-        .on_children_prepainted(move |bounds, w, cx| {
-            panel_cell.set(bounds.first().copied());
-            if let Some(panel) = bounds.first() {
-                let short = panel.size.height < cutoff;
-                if short != compact {
-                    let weak = weak.clone();
-                    w.defer(cx, move |_, cx| {
-                        let _ = weak.update(cx, |this, cx| {
-                            set(this, short);
-                            cx.notify();
-                        });
-                    });
-                }
-            }
-        })
+        .on_children_prepainted(move |bounds, _, _| panel_cell.set(bounds.first().copied()))
+        .child(responsive(move |size, window, cx| view.update(cx, |this, cx| build(this, size.height < cutoff, window, cx))))
 }
 
 pub(crate) fn caption(text: impl Into<SharedString>, cx: &App) -> Div {

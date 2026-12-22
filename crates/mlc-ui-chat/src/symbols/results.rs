@@ -55,6 +55,6 @@ impl SymbolSearchWidget {
             .into_any_element()
         };
 
-        column().flex_1().scroll_axes("sym-body", false, self.visible.is_empty()).child(body).into_any_element()
+        column().debug_selector(|| "sym-body".into()).flex_1().scroll_axes("sym-body", false, self.visible.is_empty()).child(body).into_any_element()
     }
 }

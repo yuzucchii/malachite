@@ -12,6 +12,7 @@ use gpui::{
     VisualTestContext, Window, div, point, px, size,
 };
 use mlc_protocol::*;
+use mlc_ui_kit::sweep::{Findings, Region, Rig, TOL};
 use mlc_ui_kit::test_scene::{pause, wheel};
 use mlc_ui_state::{AppStore, BoxFuture, ConnectionState, DataSource, MockOptions, MockSource, SourceEvent};
 use mlc_ui_workspace::{Dock, LayoutSnapshot, TreeSnapshot, Widget, WidgetSnapshot};
@@ -262,4 +263,43 @@ pub(crate) fn assert_the_list_or_the_dock<W: 'static>(pane: &mut Docked<W>, (x, 
     pause(pane.cx);
     pane.cx.simulate_event(wheel(x, y, 8.));
     assert_eq!(read(pane), (end + 8., (0., -5.)), "then it is the list's turn again");
+}
+
+/// Every part of `first` is where it is in `settled`.
+pub(crate) fn compare_frames(case: &str, settled: &[Region], first: &[Region], found: &mut Findings) {
+    let find = |list: &[Region], name: &str| list.iter().find(|r| r.name == name).cloned();
+    for s in settled {
+        match find(first, &s.name) {
+            Some(f) => {
+                let off = [f.left() - s.left(), f.right() - s.right(), f.top() - s.top(), f.bottom() - s.bottom()].into_iter().map(f32::abs).fold(0., f32::max);
+                found.check("late", off <= TOL, || format!("{case}: {} settles at {} ({off:.1} px)", f.describe(), s.describe()));
+            }
+            None => found.push("late", format!("{case}: {} is not in the first frame", s.describe())),
+        }
+    }
+    for f in first {
+        if find(settled, &f.name).is_none() {
+            found.push("late", format!("{case}: {} goes away once settled", f.describe()));
+        }
+    }
+}
+
+/// `inner` is not wider than `outer` on either side. (What is higher than its part scrolls.)
+pub(crate) fn across(found: &mut Findings, case: &str, inner: &Region, outer: &Region) {
+    let by = (outer.left() - inner.left()).max(inner.right() - outer.right());
+    found.check("across", by <= TOL, || format!("{case}: {} sticks out of {} at the side by {by:.1} px", inner.describe(), outer.describe()));
+}
+
+/// Every control in the last frame, under its accessible name.
+pub(crate) fn controls(rig: &mut Rig) -> Vec<Region> {
+    use gpui::Role;
+    rig.cx.update(|window, _| {
+        let scale = window.scale_factor();
+        let nodes = window.last_a11y_tree_update().into_iter().flat_map(|tree| &tree.nodes);
+        let named = nodes.filter(|(_, n)| matches!(n.role(), Role::Button | Role::Switch | Role::TextInput)).filter_map(|(_, n)| {
+            let (b, at) = (n.bounds()?, |x: f64, y: f64| gpui::point(px(x as f32 / scale), px(y as f32 / scale)));
+            Some(Region { name: format!("[{}]", n.label()?), bounds: Bounds::from_corners(at(b.x0, b.y0), at(b.x1, b.y1)) })
+        });
+        named.collect()
+    })
 }

@@ -8,7 +8,7 @@ use mlc_ui_kit::test_scene::{a11y_on, pause, wheel};
 
 use super::scroll_tests::{Script, decision, lines, plan, request, row_in_view, text};
 use super::*;
-use crate::test_stage::{Stage, agent, leak, pump, start};
+use crate::test_stage::{Stage, across, agent, compare_frames, controls, leak, pump, start};
 
 const WIDTHS: [f32; 9] = [1400., 1000., 700., 540., 520., 440., 400., 352., 320.];
 const HEIGHTS: [f32; 9] = [900., 700., 500., 420., 400., 330., 270., 230., 200.];
@@ -197,26 +197,6 @@ fn parts(rig: &mut Rig) -> Vec<Region> {
     rig.regions(&names)
 }
 
-/// `inner` is not wider than `outer` on either side. (What is higher than its part scrolls.)
-fn across(found: &mut Findings, case: &str, inner: &Region, outer: &Region) {
-    let by = (outer.left() - inner.left()).max(inner.right() - outer.right());
-    found.check("across", by <= TOL, || format!("{case}: {} sticks out of {} at the side by {by:.1} px", inner.describe(), outer.describe()));
-}
-
-/// Every control in the last frame, under its accessible name.
-fn controls(rig: &mut Rig) -> Vec<Region> {
-    use gpui::Role;
-    rig.cx.update(|window, _| {
-        let scale = window.scale_factor();
-        let nodes = window.last_a11y_tree_update().into_iter().flat_map(|tree| &tree.nodes);
-        let named = nodes.filter(|(_, n)| matches!(n.role(), Role::Button | Role::Switch | Role::TextInput)).filter_map(|(_, n)| {
-            let (b, at) = (n.bounds()?, |x: f64, y: f64| gpui::point(px(x as f32 / scale), px(y as f32 / scale)));
-            Some(Region { name: format!("[{}]", n.label()?), bounds: Bounds::from_corners(at(b.x0, b.y0), at(b.x1, b.y1)) })
-        });
-        named.collect()
-    })
-}
-
 /// What has to hold in any frame of any size.
 fn check(rig: &mut Rig, case: &str, found: &mut Findings) {
     let Some(root) = rig.region("chat-root") else { return found.push("root", format!("{case}: the chat is not drawn")) };
@@ -353,7 +333,7 @@ fn the_first_frame_of_a_new_size_is_already_right(cx: &mut TestAppContext) {
             let (mut rig, _) = set.mount(cx);
             rig.resize_first_frame(w, h);
             check(&mut rig, &case, &mut found);
-            compare(&case, &settled, &parts(&mut rig), &mut found);
+            compare_frames(&case, &settled, &parts(&mut rig), &mut found);
         }
         // And back up again: from the smallest pane to a wide one.
         let case = format!("{name} 352x270 -> 1000x700");
@@ -365,28 +345,9 @@ fn the_first_frame_of_a_new_size_is_already_right(cx: &mut TestAppContext) {
         rig.resize(352., 270.);
         rig.resize_first_frame(1000., 700.);
         check(&mut rig, &case, &mut found);
-        compare(&case, &settled, &parts(&mut rig), &mut found);
+        compare_frames(&case, &settled, &parts(&mut rig), &mut found);
     }
     found.assert_clean("the chat, first frame");
-}
-
-/// Every part of `first` is where it is in `settled`.
-fn compare(case: &str, settled: &[Region], first: &[Region], found: &mut Findings) {
-    let find = |list: &[Region], name: &str| list.iter().find(|r| r.name == name).cloned();
-    for s in settled {
-        match find(first, &s.name) {
-            Some(f) => {
-                let off = [f.left() - s.left(), f.right() - s.right(), f.top() - s.top(), f.bottom() - s.bottom()].into_iter().map(f32::abs).fold(0., f32::max);
-                found.check("late", off <= TOL, || format!("{case}: {} settles at {} ({off:.1} px)", f.describe(), s.describe()));
-            }
-            None => found.push("late", format!("{case}: {} is not in the first frame", s.describe())),
-        }
-    }
-    for f in first {
-        if find(settled, &f.name).is_none() {
-            found.push("late", format!("{case}: {} goes away once settled", f.describe()));
-        }
-    }
 }
 
 /// A resize is not a reason for the chat to draw itself once more: what depends on the size is decided while drawing.
@@ -717,7 +678,7 @@ fn the_tools_in_the_header_follow_the_width_in_the_same_frame(cx: &mut TestAppCo
         let (mut rig, _) = mount_beside(cx, &set, 0.6);
         rig.resize(from, 700.);
         rig.resize_first_frame(to, 700.);
-        compare(&format!("{from} -> {to}"), &settled, &tools(&mut rig), &mut found);
+        compare_frames(&format!("{from} -> {to}"), &settled, &tools(&mut rig), &mut found);
     }
     found.assert_clean("the chat's tools");
 }

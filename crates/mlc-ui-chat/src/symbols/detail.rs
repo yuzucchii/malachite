@@ -153,6 +153,7 @@ impl SymbolSearchWidget {
         };
         let menu_text: SharedString = signature.into();
         let definition = column()
+            .debug_selector(|| "sym-definition".into())
             .scroll_y(ElementId::named_usize("sym-definition", self.visible[ix]))
             .px(px(2.))
             .py(px(8.))
@@ -182,6 +183,7 @@ impl SymbolSearchWidget {
             );
         Some(
             column()
+                .debug_selector(|| "sym-details".into())
                 .mt(px(5.))
                 .border_t_1()
                 .border_color(c.border)

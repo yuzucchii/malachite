@@ -31,6 +31,8 @@ mod body;
 mod changes;
 mod history;
 #[cfg(test)]
+mod layout_tests;
+#[cfg(test)]
 mod scroll_tests;
 
 /// Number of changesets fetched per log request.
@@ -106,6 +108,7 @@ pub struct DiffWidget {
     search: Entity<TextInput>,
     matching: Vec<usize>,
     history_open: bool,
+    /// The pane of the frame being drawn is low (see [`frame`]).
     compact: bool,
     changes_only: bool,
     log_list: ListState,

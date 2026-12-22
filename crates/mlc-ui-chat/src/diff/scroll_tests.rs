@@ -4,10 +4,10 @@ use gpui::{TestAppContext, VisualTestContext};
 use mlc_ui_kit::test_scene::{a11y_on, a11y_rect, pause, swipe, wheel};
 
 use super::*;
-use crate::test_stage::{Docked, assert_the_list_or_the_dock, dock, pump, refresh, start};
+use crate::test_stage::{Docked, Stage, assert_the_list_or_the_dock, dock, pump, refresh, start};
 
-/// The inspector in a dock of this size, on a project with 40 commits, the newest of which changed 120 lines.
-fn open(cx: &mut TestAppContext, width: f32, height: f32) -> Docked<'_, DiffWidget> {
+/// A project with 40 commits, the newest of which changed 120 lines.
+pub(super) fn project(cx: &mut TestAppContext) -> std::sync::Arc<Stage> {
     let (_, stage) = start(cx);
     stage.answer(|request| match request {
         Request::Log { .. } => {
@@ -29,6 +29,12 @@ fn open(cx: &mut TestAppContext, width: f32, height: f32) -> Docked<'_, DiffWidg
         }
         _ => None,
     });
+    stage
+}
+
+/// The inspector in a dock of this size, on [`project`].
+fn open(cx: &mut TestAppContext, width: f32, height: f32) -> Docked<'_, DiffWidget> {
+    project(cx);
     let pane = dock::<DiffWidget>(cx, crate::DIFF_KIND, Value::Null, width, height);
     let diff = pane.widget.clone();
     pump(pane.cx, |cx| diff.read_with(cx, |d, _| d.log().len() == 40 && !d.diff_rows().is_empty()));

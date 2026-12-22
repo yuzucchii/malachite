@@ -6,8 +6,8 @@ use mlc_ui_kit::test_scene::{a11y_on, a11y_rect, pause, swipe, wheel};
 use super::*;
 use crate::test_stage::{Docked, assert_the_list_or_the_dock, at, bounds, click, dock, refresh, start};
 
-/// The search in a dock of this size, with 40 functions whose signatures have many lines.
-fn open<'a>(cx: &'a mut TestAppContext, width: f32, height: f32, query: &str) -> Docked<'a, SymbolSearchWidget> {
+/// An index with 40 functions whose signatures have many lines, found with "parse".
+pub(super) fn index(cx: &mut TestAppContext) {
     let (_, stage) = start(cx);
     stage.answer(|request| match request {
         Request::SearchSymbols { query, .. } if query == "parse" => {
@@ -25,23 +25,34 @@ fn open<'a>(cx: &'a mut TestAppContext, width: f32, height: f32, query: &str) ->
         Request::SearchSymbols { .. } => Some(Ok(Response::Symbols(vec![]))),
         _ => None,
     });
-    let pane = dock::<SymbolSearchWidget>(cx, crate::SYMBOLS_KIND, Value::Null, width, height);
-    let symbols = pane.widget.clone();
-    symbols.update(pane.cx, |s, cx| s.set_query(query, cx));
+}
+
+/// Searches for `query` and waits for the answer; no symbol is open afterwards.
+pub(super) fn search_for(symbols: &gpui::WeakEntity<SymbolSearchWidget>, cx: &mut VisualTestContext, query: &str) {
+    symbols.update(cx, |s, cx| s.set_query(query, cx)).unwrap();
     // The search waits for a pause in the typing.
     for _ in 0..200 {
-        pane.cx.executor().advance_clock(Duration::from_millis(50));
-        pane.cx.run_until_parked();
-        if symbols.read_with(pane.cx, |s, _| s.shown_query == query && !s.loading) {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        if symbols.read_with(cx, |s, _| s.shown_query == query && !s.loading).unwrap() {
             break;
         }
     }
-    assert_eq!(symbols.read_with(pane.cx, |s, _| s.shown_query.clone()), query);
-    symbols.update(pane.cx, |s, cx| {
-        s.details_open = false;
-        cx.notify();
-    });
-    refresh(pane.cx);
+    assert_eq!(symbols.read_with(cx, |s, _| s.shown_query.clone()).unwrap(), query);
+    symbols
+        .update(cx, |s, cx| {
+            s.details_open = false;
+            cx.notify();
+        })
+        .unwrap();
+    refresh(cx);
+}
+
+/// The search in a dock of this size, on [`index`].
+fn open<'a>(cx: &'a mut TestAppContext, width: f32, height: f32, query: &str) -> Docked<'a, SymbolSearchWidget> {
+    index(cx);
+    let pane = dock::<SymbolSearchWidget>(cx, crate::SYMBOLS_KIND, Value::Null, width, height);
+    search_for(&pane.widget.downgrade(), pane.cx, query);
     pane
 }
 
