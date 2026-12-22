@@ -31,6 +31,9 @@ pub enum MockBeat {
     Fault(TaskFault, String),
 }
 
+/// Between two steps of the demo in `malachite --mock`: slow enough to read the card.
+const DEMO_STEP: Duration = Duration::from_secs(3);
+
 #[derive(Default)]
 pub(super) struct MockWorkflows {
     runs: Vec<Run>,
@@ -440,6 +443,26 @@ impl MockSource {
                 }
             }
         });
+    }
+
+    /// Atlas of the first project runs the demo.
+    pub(super) fn seed_workflow(&self) {
+        let atlas = {
+            let db = self.inner.db.lock();
+            let category = db.categories.iter().find(|c| c.name == "malachite").map(|c| c.id);
+            db.agents.iter().find(|a| Some(a.category) == category && a.spec.name == "Atlas").map(|a| a.id)
+        };
+        if let Err(e) = atlas.ok_or_else(|| not_found("agent")).and_then(|a| self.demo_workflow(a)) {
+            tracing::warn!("mock: no demo workflow: {e}");
+        }
+    }
+
+    /// Let the workflows that run now go on by themselves, a step every few seconds, up to their questions and budgets.
+    pub fn play_demo(&self) {
+        let running: Vec<WorkflowId> = self.inner.db.lock().workflows.runs.iter().filter(|r| !r.status.state.is_finished()).map(|r| r.status.id.clone()).collect();
+        for id in running {
+            self.play_workflow(&id, DEMO_STEP);
+        }
     }
 
     /// Put `owner` on Pragma and start [`demo_spec`] on it, with its script. Answers the workflow's id.

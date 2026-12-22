@@ -33,10 +33,15 @@ pub use layout::{LAYOUT_SETTING, default_layout, parse_saved_layout};
 
 /// The data source of `malachite-ui --mock`: the showcase seed (226 demo
 /// projects: the default demo's two plus a 224-project library), or no
-/// projects at all with `--empty`. Tests build their own `MockSource::new()` /
+/// projects at all with `--empty`. The showcase's demo workflow plays by itself. Tests build their own `MockSource::new()` /
 /// `with_options` instead.
 pub fn mock_source(empty: bool) -> MockSource {
-    if empty { MockSource::empty() } else { MockSource::showcase() }
+    if empty {
+        return MockSource::empty();
+    }
+    let showcase = MockSource::showcase();
+    showcase.play_demo();
+    showcase
 }
 
 /// Initialise all UI globals on `source`: theme, kit, workspace, the global

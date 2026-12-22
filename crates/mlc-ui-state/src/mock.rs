@@ -214,11 +214,13 @@ impl MockSource {
         Self::with_seed(opts, seed)
     }
 
-    /// The showcase ([`MockSeed::Showcase`]) with default timing (`malachite --mock`).
-    /// plus `#live-turn`, where one agent works while two others talk.
+    /// The showcase ([`MockSeed::Showcase`]) with default timing (`malachite --mock`), plus `#live-turn`, where one agent
+    /// works while two others talk, and the demo workflow of `mock/workflows.rs`, which stands still until
+    /// [`MockSource::play_demo`].
     pub fn showcase() -> MockSource {
         let source = Self::with_seed(MockOptions::default(), MockSeed::Showcase);
         live_turn::seed(&source.inner);
+        source.seed_workflow();
         source
     }
 

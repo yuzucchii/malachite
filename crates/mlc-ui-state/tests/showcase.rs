@@ -75,6 +75,27 @@ fn showcase_loads_into_the_store(cx: &mut TestAppContext) {
     store.read_with(cx, |s, _| assert!(s.last_error.is_none(), "{:?}", s.last_error));
 }
 
+/// `malachite --mock`: the card and the folded row of a big swarm are there without a daemon.
+#[gpui::test]
+fn the_mock_app_starts_with_the_demo_workflow_at_work(cx: &mut TestAppContext) {
+    let src = Arc::new(MockSource::showcase());
+    let store = cx.update(|cx| AppStore::init(src.clone(), cx));
+    pump(cx, &store, |s| s.workflows.loaded && !s.agents.is_empty());
+    let (id, owner) = store.read_with(cx, |s, _| {
+        let w = s.workflows.list.first().expect("a workflow");
+        assert!(!w.state.is_finished());
+        let owner = &s.agents[&w.owner.unwrap()];
+        assert!(mlc_protocol::pragma::is_pragma(owner.spec.reasoning_effort.as_deref()));
+        assert_eq!((owner.spec.name.as_str(), s.category(owner.category).unwrap().name.as_str()), ("Atlas", "malachite"), "in the first project");
+        (w.id.clone(), owner.id)
+    });
+    let workers = |s: &AppStore| s.agents.values().filter(|a| a.id != owner && a.meta.workflow.as_ref().is_some_and(|w| w.id == id)).count();
+    while store.read_with(cx, |s, _| s.workflow(&id).unwrap().current_phase == 0 || workers(s) < 2) {
+        assert!(src.step_workflow(&id), "the demo goes on");
+        cx.run_until_parked();
+    }
+}
+
 #[gpui::test]
 fn empty_seed_starts_blank_and_new_projects_have_files(cx: &mut TestAppContext) {
     let src = source(MockSeed::Empty);

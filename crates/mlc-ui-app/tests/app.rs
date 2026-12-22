@@ -313,6 +313,19 @@ fn activate(root: &Entity<MalachiteRoot>, label: &str, cx: &mut VisualTestContex
 fn mock_flags_choose_the_seed() {
     assert_eq!(mlc_ui_app::mock_source(false).seed(), MockSeed::Showcase);
     assert_eq!(mlc_ui_app::mock_source(true).seed(), MockSeed::Empty);
+    // The demo workflow is at work, and goes on without anybody stepping it.
+    let src = mlc_ui_app::mock_source(false);
+    let list = || {
+        let Ok(mlc_protocol::Response::Workflows(list)) = src.handle(mlc_protocol::Request::ListWorkflows { category: None }) else { panic!("no list") };
+        list
+    };
+    let first = list();
+    assert!(first.len() == 1 && !first[0].state.is_finished());
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while list() == first {
+        assert!(std::time::Instant::now() < deadline, "the demo stands still");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// A room's context menu acts through the store: "Clone channel" creates a
