@@ -74,7 +74,7 @@ impl Element for ScrollList {
         self.list.prepaint(id, inspector_id, bounds, layout, window, cx)
     }
 
-    /// Puts the list back after a swipe to the side that nothing in it and not the list itself took.
+    /// Puts the list back after a swipe to the side that neither something in it nor the list itself has taken.
     ///
     /// The listener is registered before those of the list and its guard, so in the bubble phase it is asked after them,
     /// and only if none of them kept the event: a table in a row that pans, or the list in a flick of its own that drifts to
