@@ -188,7 +188,7 @@ impl Render for TabGhost {
     }
 }
 
-// The workspace crate depends only on the theme, independently of the widget kit.
+// The workspace crate does not know the widget kit (only the theme and the scroll primitive).
 struct DockTip(SharedString);
 
 impl Render for DockTip {

@@ -13,10 +13,14 @@
 //!   [`DockEvent::TabMenu`] for the app's tab menu.
 //! * View launcher (Cmd+T, `actions::OpenWidgetPicker`): open or focus a view by kind, drill down
 //!   into its instances and the app's [`WidgetTargets`] (pinned scopes, "Follow selection"), plus
-//!   app-supplied [`LauncherCommands`].
+//!   app-supplied [`LauncherCommands`]. It is modal, like the view switcher and the header editor: what a popup of the
+//!   dock dims takes neither the wheel nor the pointer, and the press that closes the popup does nothing else.
 //! * Sizing: every kind has a minimum size (inactive tabs included); dividers stop at the
 //!   minimums, a split that wouldn't fit becomes a tab instead, and the dock scrolls when the
 //!   window is smaller than the whole tree's minimum.
+//! * Scrolling (`docs/specs/scroll.md`): the dock is then the outermost scroll container of every widget. It is made with
+//!   `mlc_ui_scroll`, the crate the widgets take from the kit, so one wheel event moves one container: the widget under the
+//!   pointer first, and the dock when that has nothing left to scroll. A row of tabs that does not fit pans.
 //! * [`WidgetDrag::View`] lets other widgets (the sidebar, forum posts, agent rows) drag a
 //!   destination into the dock: it focuses a matching tab or opens a new one there.
 //! * Resource discipline: only the active tab of each pane holds a live widget. Hidden tabs
