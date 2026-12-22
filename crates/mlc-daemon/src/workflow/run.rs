@@ -89,7 +89,6 @@ pub(super) struct Wait {
     pub account: bool,
 }
 
-
 /// What this process knows of the agents besides the record.
 #[derive(Default)]
 pub(super) struct Mem {
@@ -273,6 +272,10 @@ async fn look(core: &Arc<Core>, live: &Live, mem: &mut Mem) -> Next {
             continue;
         }
         soon = soon.min(left.unwrap_or(SAFETY));
+        // A key that is refused, or the owner, has paused it since: nothing is judged, merged or started.
+        if paused(live) {
+            continue;
+        }
         if judge::step(core, live, mem, &owner).await.again(&mut soon) || reviews::step(core, live).again(&mut soon) || land::step(core, live, mem, &owner).await.again(&mut soon) {
             continue;
         }
@@ -535,7 +538,7 @@ async fn start(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo, 
     }
     let (mut n, mut soon) = (0, SAFETY);
     for task in ready {
-        if closing(core) || n == STARTS {
+        if closing(core) || n == STARTS || paused(live) {
             break;
         }
         if working + n >= usize::from(at_once) {
@@ -598,6 +601,9 @@ fn not_started(core: &Core, live: &Live, mem: &mut Mem, task: &str, why: &str) -
     true
 }
 
+/// Nothing begins now, and what is seen of the agents is that their turns were cut.
+fn paused(live: &Live) -> bool { live.read(|r| r.status.paused.is_some()) }
+
 /// Start the agent of `task`: its branch, what it looks at, the record, then its first message.
 async fn start_one(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo, task: &str) -> Result<(), NoWorker> {
     let found = live.read(|r| {
@@ -656,8 +662,8 @@ async fn start_one(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentIn
         r.runs.insert(task.to_string(), run);
         true
     });
-    // mlcd stops: the agent is written down, and the next one hands it its task.
-    if wanted && !closing(core) && !live.read(|r| r.cancelling) {
+    // mlcd stops, or it was paused meanwhile: the agent is written down, and gets its task when it goes on.
+    if wanted && !closing(core) && !live.read(|r| r.cancelling || r.status.paused.is_some()) {
         hand(core, live, owner, task, false);
     }
     Ok(())
@@ -767,4 +773,3 @@ pub(super) async fn behind(core: &Arc<Core>, owner: &AgentInfo) -> Option<String
         n => Some(format!("Your working copy has {n} uncommitted file(s), so the merged files are not in it yet: commit first, then check.")),
     }
 }
-

@@ -37,8 +37,9 @@ const MAX_RETRIES: u8 = 1;
 const LOOP: usize = 6;
 /// Other calls there may be between those: more, and it is trying things.
 const LOOP_OTHERS: usize = 2;
-/// How often the calls of a busy agent are looked at.
+/// How often the calls of a busy agent are looked at, while no more than [`FEW`] work; more of them, and less often.
 const LOOK_AT_CALLS: Duration = Duration::from_secs(2);
+const FEW: usize = 8;
 /// Messages of its room in which an agent's calls are read.
 const CALLS_IN: u32 = 200;
 /// The most of a clock that passes between two looks: the rest of the time mlcd or the Mac was not awake.
@@ -167,7 +168,8 @@ pub(super) async fn watch(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &
 /// It failed because the owner stopped its agent or turned it off: a message of his to that agent, or `retry`, goes on.
 fn waits_for_owner(t: &TaskStatus) -> bool { t.ask.as_ref().is_some_and(|a| a.fault == TaskFault::Stopped) }
 
-fn resume(r: &mut Record, task: &str) {
+/// Its agent works again: the task runs.
+pub(super) fn resume(r: &mut Record, task: &str) {
     let Some(t) = r.task_mut(task).filter(|t| waits_for_owner(t)) else { return };
     (t.ask, t.state, t.step, t.finished_ms) = (None, TaskState::Running, TaskStep::Work, None);
     if let Some(x) = r.runs.get_mut(task) {
@@ -222,7 +224,7 @@ pub(super) fn reported(core: &Core, live: &Live, child: &AgentInfo, task: &str, 
             next_after(core, live, task, child, swarm::CONTINUE);
             false
         }
-        Some(Author::Human) if !run.helped.resumed && !input.is_some_and(|i| was_corrected(core, child, i)) => {
+        Some(Author::Human) if !input.is_some_and(|i| goes_on_by(core, child, &run, i)) => {
             next_after(core, live, task, child, swarm::NOT_YOUR_TASK);
             true
         }
@@ -234,7 +236,10 @@ pub(super) fn reported(core: &Core, live: &Live, child: &AgentInfo, task: &str, 
     }
 }
 
-/// The owner stopped it in the middle of its task, and `message` says how to go on: what it reports then is its task.
+/// `message`, of the owner, has it go on with its task after he had stopped it: what it reports then is its task.
+pub(super) fn goes_on_by(core: &Core, info: &AgentInfo, run: &Run, message: MessageId) -> bool { run.helped.resumed || was_corrected(core, info, message) }
+
+/// The owner stopped it in the middle of its task, and `message` says how to go on.
 fn was_corrected(core: &Core, info: &AgentInfo, message: MessageId) -> bool {
     let all = core.history(info.room, None, 100).unwrap_or_default();
     let before = all.iter().take_while(|m| m.id != message).filter(|m| m.author == Author::Agent(info.id)).last();
@@ -266,7 +271,9 @@ fn is_same(filed: &str, posted: &str) -> bool {
 fn take(core: &Core, live: &Live, task: &str, agent: AgentId, summary: &str) {
     let gave_up = live.change(core, |r| {
         let spec = r.task_spec(task).cloned()?;
-        let x = r.runs.get_mut(task).filter(|x| x.agent == agent)?;
+        // The watcher and the loop may both have seen this finish: the second one finds nothing filed any more.
+        let step = r.task(task).filter(|t| t.state == TaskState::Running)?.step;
+        let x = r.runs.get_mut(task).filter(|x| x.agent == agent && (step == TaskStep::Work || (step == TaskStep::Merge && x.combining.is_some())))?;
         let report = x.filed.take().filter(|f| is_same(&f.summary, summary)).unwrap_or_else(|| TaskReport::of_summary(summary));
         x.report = Some(report.clone());
         x.nudges = 0;
@@ -874,7 +881,9 @@ fn busy(core: &Core, live: &Live, mem: &mut Mem, info: &AgentInfo, task: &str, r
         return Seen::Soon(SETTLE);
     }
     let mut next = most.saturating_sub(Duration::from_millis(silent)).clamp(BRIEF, SAFETY);
-    let wait = mem.hands.calls.get(&info.id).map(|at| LOOK_AT_CALLS.saturating_sub(at.elapsed())).unwrap_or_default();
+    // Reading what each of forty agents has done costs more than what it finds: less often then.
+    let every = LOOK_AT_CALLS * mem.hands.quiet.len().div_ceil(FEW).max(1) as u32;
+    let wait = mem.hands.calls.get(&info.id).map(|at| every.saturating_sub(at.elapsed())).unwrap_or_default();
     if !wait.is_zero() {
         next = next.min(wait);
     } else {

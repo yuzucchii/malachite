@@ -8,7 +8,7 @@
 //!   check of what it gave. A refusal is the tool's answer, so the agent completes its report in the same turn.
 
 use super::run::{Step, closing};
-use super::{Live, Record, changes, hands, land, live};
+use super::{Live, Record, Run, changes, hands, land, live};
 use crate::core::{Core, blocking, vcs_err};
 use anyhow::{Result, bail};
 use mlc_agent::AgentCtx;
@@ -123,13 +123,15 @@ pub(crate) fn file(core: &Core, ctx: &AgentCtx, report: &TaskReport) -> Result<(
     let Some(role) = &info.meta.workflow else { return Ok(()) };
     let Some(live) = live(core, &role.id) else { return Ok(()) };
     let task = role.task.as_str();
-    let open = live.read(|r| {
-        let run = r.runs.get(task).filter(|x| x.agent == ctx.agent)?;
+    let open = live.change(core, |r| {
+        let run = r.runs.get(task).filter(|x| x.agent == ctx.agent)?.clone();
+        // The owner had stopped it, and a message of his has it go on.
+        hands::resume(r, task);
         let t = r.task(task).filter(|t| t.state == TaskState::Running && (t.step == TaskStep::Work || run.combining.is_some()))?;
-        Some((run.message, run.combining.as_ref().map(|c| c.merge.clone()), t.role))
+        Some((t.role.looks(), run.combining.as_ref().map(|c| c.merge.clone()), r.runs.get(task).cloned().unwrap_or(run)))
     });
-    let Some((brief, merge, looks)) = open.map(|(b, m, r)| (b, m, r.looks())) else { return Ok(()) };
-    if answers_somebody(core, ctx.agent, brief) {
+    let Some((looks, merge, run)) = open else { return Ok(()) };
+    if answers_somebody(core, &info, &run) {
         live.change(core, |r| {
             if let Some(x) = r.runs.get_mut(task) {
                 x.filed = None;
@@ -156,10 +158,14 @@ pub(crate) fn file(core: &Core, ctx: &AgentCtx, report: &TaskReport) -> Result<(
     checked.map_err(|e: String| anyhow::anyhow!("{e}"))
 }
 
-/// The turn that runs was started by a message of a person or of another agent, not by its task (`brief`) or the engine.
-fn answers_somebody(core: &Core, agent: AgentId, brief: MessageId) -> bool {
-    let Some(id) = core.agent_rt(agent).and_then(|rt| rt.handle.current_input()).filter(|id| *id != brief) else { return false };
-    matches!(core.store.get_message(id), Ok(Some(m)) if m.author != Author::System)
+/// The turn that runs was started by a message of a person or of another agent, not by its task or the engine.
+fn answers_somebody(core: &Core, info: &AgentInfo, run: &Run) -> bool {
+    let Some(id) = core.agent_rt(info.id).and_then(|rt| rt.handle.current_input()).filter(|id| *id != run.message) else { return false };
+    match core.store.get_message(id) {
+        Ok(Some(m)) if m.author == Author::Human => !hands::goes_on_by(core, info, run, id),
+        Ok(Some(m)) => m.author != Author::System,
+        _ => false,
+    }
 }
 
 /// It made a call that can show it something of the work.
