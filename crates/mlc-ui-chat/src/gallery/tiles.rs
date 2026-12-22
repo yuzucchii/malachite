@@ -4,18 +4,22 @@
 use std::io::Read as _;
 use std::path::Path;
 
-use gpui::{
-    AnyElement, ImageDecodeLimits, ImageDecoder, ImageFrame, ImageSource, ObjectFit, SvgRenderer, canvas, img, px, uniform_list,
-};
-use mlc_ui_kit::{Badge, Button, ButtonSize, Checkerboard, Chip, Label, Spinner, UniformListScrollExt};
+use gpui::{Div, FontWeight, ImageDecodeLimits, ImageDecoder, ImageFrame, ImageSource, ObjectFit, SvgRenderer, img, px, uniform_list};
+use mlc_ui_kit::layout::column;
+use mlc_ui_kit::{Badge, Button, ButtonSize, Checkerboard, Chip, Label, ScrollExt, Spinner, UniformListScrollExt};
 
 use super::*;
+use crate::attachment::truncate_middle;
+use crate::parts::text_width;
 
 /// Space between tiles and around the grid (logical px).
 pub(crate) const TILE_GAP: f32 = 10.;
 pub(crate) const GRID_PAD: f32 = 12.;
 /// Height of a grid row: the picture and two lines under it.
 const ROW_H: f32 = TILE + 46. + TILE_GAP;
+/// `flex_shrink` of what gives way to the tiles and to the viewer's stage in a low pane. Those have 1: in effect they shrink
+/// when nothing else can any more. (Not less than 1: factors that add up to less take up only that part of what is missing.)
+pub(crate) const GIVES_WAY: f32 = 1000.;
 /// Decoding limits: decoded (BGRA) bytes of a still image and of each frame of an animation.
 const LIMITS: ImageDecodeLimits = ImageDecodeLimits { max_image_bytes: 128 << 20, max_frame_bytes: 32 << 20 };
 /// Stored images larger than this are not decoded.
@@ -189,60 +193,71 @@ impl GalleryWidget {
         }
     }
 
-    pub(crate) fn columns(&self) -> usize { columns_for(self.grid_width.get().max(TILE + 2. * GRID_PAD)) }
-
     // ───────────────────────────── drawing ─────────────────────────────
 
-    fn filter_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The filters over the grid in a pane that is `width` wide, and the error of the last verdict. In a low pane they give way
+    /// to the grid: the filters scroll under their first row, and the error stays in view.
+    fn filter_bar(&self, width: Pixels, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = cx.theme();
         let c = &t.colors;
+        // The kit's chip is as wide as its text: a name that is too long for a line is cut in the middle.
+        let (room, text_xs) = (width - px(2. * GRID_PAD + 18.), t.metrics.text_xs);
+        let fit = |text: String| {
+            let wide = |text: &str| text_width(text, text_xs, FontWeight::MEDIUM, window);
+            let share = room / wide(&text).max(px(1.));
+            if share >= 1. {
+                return text;
+            }
+            let about = (text.chars().count() as f32 * share) as usize + 4;
+            (6..about).rev().map(|n| truncate_middle(&text, n)).find(|cut| wide(cut) <= room).unwrap_or_else(|| truncate_middle(&text, 5))
+        };
         let waiting = self.approvals_waiting(cx);
         let s = self.store.read(cx);
+        let chip = |ix: usize, chip: Chip| div().debug_selector(move || format!("gallery-chip-{ix}")).child(chip).into_any_element();
         let statuses = StatusFilter::ALL.iter().enumerate().map(|(n, f)| {
             let f = *f;
-            Chip::new(format!("{} {}", f.label(), self.counts[n]))
-                .id(("gallery-status", n))
-                .selected(self.status == f)
-                .on_click(cx.listener(move |this, _, _, cx| this.set_status_filter(f, cx)))
-                .into_any_element()
+            chip(
+                n,
+                Chip::new(format!("{} {}", f.label(), self.counts[n]))
+                    .id(("gallery-status", n))
+                    .selected(self.status == f)
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_status_filter(f, cx))),
+            )
         });
         let owner_chip = self.owner.map(|o| {
-            Chip::new(format!("Work of {}", s.author_name(Author::Agent(o))))
-                .id("gallery-owner")
-                .selected(true)
-                .on_click(cx.listener(|this, _, _, cx| this.set_owner_filter(None, cx)))
-                .into_any_element()
+            chip(
+                self.authors.len() + 5,
+                Chip::new(fit(format!("Work of {}", s.author_name(Author::Agent(o)))))
+                    .id("gallery-owner")
+                    .selected(true)
+                    .on_click(cx.listener(|this, _, _, cx| this.set_owner_filter(None, cx))),
+            )
         });
         let authors: Vec<AnyElement> = if self.authors.len() > 1 || self.author.is_some() || self.owner.is_some() {
-            std::iter::once(
+            std::iter::once(chip(
+                4,
                 Chip::new("Everyone")
                     .id("gallery-author-all")
                     .selected(self.author.is_none() && self.owner.is_none())
-                    .on_click(cx.listener(|this, _, _, cx| this.set_author_filter(None, cx)))
-                    .into_any_element(),
-            )
+                    .on_click(cx.listener(|this, _, _, cx| this.set_author_filter(None, cx))),
+            ))
             .chain(self.authors.iter().enumerate().map(|(n, (a, count))| {
                 let a = *a;
-                Chip::new(format!("{} {count}", s.author_name(a)))
-                    .id(("gallery-author", n))
-                    .selected(self.author == Some(a))
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_author_filter(Some(a), cx)))
-                    .into_any_element()
+                chip(
+                    n + 5,
+                    Chip::new(fit(format!("{} {count}", s.author_name(a))))
+                        .id(("gallery-author", n))
+                        .selected(self.author == Some(a))
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_author_filter(Some(a), cx))),
+                )
             }))
             .chain(owner_chip)
             .collect()
         } else {
             Vec::new()
         };
-        div()
-            .flex_none()
-            .flex()
-            .flex_col()
+        let chips = column()
             .gap(px(6.))
-            .px(px(GRID_PAD))
-            .py(px(8.))
-            .border_b_1()
-            .border_color(c.border)
             .child(
                 div()
                     .flex()
@@ -263,51 +278,50 @@ impl GalleryWidget {
                         )
                     }),
             )
-            .when(!authors.is_empty(), |d| d.child(div().flex().flex_wrap().items_center().gap(px(6.)).children(authors)))
-            .when_some(self.error.clone(), |d, e| d.child(Label::new(e).small().color(mlc_ui_kit::LabelColor::Danger)))
+            .when(!authors.is_empty(), |d| d.child(div().flex().flex_wrap().items_center().gap(px(6.)).children(authors)));
+        let row = f32::from(text_xs) + 10.;
+        let line = small_line(cx);
+        let error = self.error.clone().map(|e| {
+            div()
+                .debug_selector(|| "gallery-error".into())
+                .flex_shrink(1.)
+                .min_h(px(line))
+                .scroll_y("gallery-error")
+                .child(Label::new(e).small().color(mlc_ui_kit::LabelColor::Danger))
+        });
+        column()
+            .debug_selector(|| "gallery-filters".into())
+            .flex_shrink(GIVES_WAY)
+            .min_h(px(row + 17. + if error.is_some() { line + 6. } else { 0. }))
+            .gap(px(6.))
+            .px(px(GRID_PAD))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(c.border)
+            .child(div().flex_shrink(GIVES_WAY).min_h(px(row)).scroll_y("gallery-filters").child(chips))
+            .children(error)
             .into_any_element()
     }
 
-    pub(crate) fn render_grid(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let bar = self.filter_bar(cx);
-        let width = self.grid_width.clone();
-        let weak = cx.entity().downgrade();
-        let measure = canvas(
-            move |b, _, cx| {
-                let w = f32::from(b.size.width);
-                if (width.get() - w).abs() > 0.5 {
-                    let first = width.get() == 0.;
-                    let before = columns_for(width.get().max(TILE + 2. * GRID_PAD));
-                    width.set(w);
-                    if first || before != columns_for(w) {
-                        let weak = weak.clone();
-                        cx.defer(move |cx| {
-                            let _ = weak.update(cx, |_, cx| cx.notify());
-                        });
-                    }
-                }
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full();
+    /// The filters and the tiles in a pane of `size`.
+    pub(crate) fn render_grid(&mut self, size: Size<Pixels>, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let bar = self.filter_bar(size.width, window, cx);
         let body: AnyElement = if self.category.is_none() {
             empty(icons::FOLDER, "No project selected", "Choose a project to see its images.", cx)
         } else if self.visible.is_empty() && self.counts[0] == 0 {
             empty(icons::IMAGE, "No images yet", "Images that agents make or send in this project show up here as they arrive.", cx)
         } else if self.visible.is_empty() {
-            div()
+            let words = div()
+                .debug_selector(|| "gallery-words".into())
                 .flex()
                 .flex_col()
                 .items_center()
                 .gap(px(8.))
-                .child(empty(icons::IMAGE, "Nothing matches these filters", "", cx))
-                .child(Button::subtle("gallery-show-all", "Show all").size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| this.show_all(cx))))
-                .into_any_element()
+                .child(notice(icons::IMAGE, "Nothing matches these filters", "", cx))
+                .child(Button::subtle("gallery-show-all", "Show all").size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| this.show_all(cx))));
+            div().size_full().scroll_y("gallery-words").child(words).into_any_element()
         } else {
-            let cols = self.columns();
+            let cols = self.columns;
             uniform_list(
                 "gallery-rows",
                 rows_for(self.visible.len(), cols),
@@ -318,14 +332,10 @@ impl GalleryWidget {
             .size_full()
             .into_any_element()
         };
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .min_h_0()
-            .child(bar)
-            .child(div().relative().flex_1().min_h_0().child(measure).child(body))
-            .into_any_element()
+        // The grid takes what the filters leave. In a low pane it keeps a row, or half of the pane.
+        let least = ROW_H.min(f32::from(size.height) / 2.);
+        let grid = div().debug_selector(|| "gallery-grid".into()).relative().flex_grow_1().flex_basis(px(least)).flex_shrink(1.).min_h_0().child(body);
+        div().size_full().flex().flex_col().child(bar).child(grid).into_any_element()
     }
 
     fn render_row(&mut self, row: usize, cols: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -424,11 +434,13 @@ impl GalleryWidget {
     }
 }
 
-/// A centered notice: glyph, title, detail.
-pub(crate) fn empty(icon: &'static str, title: &str, detail: &str, cx: &App) -> AnyElement {
+/// The height of a line of small text ([`Label::small`]).
+pub(crate) fn small_line(cx: &App) -> f32 { (f32::from(cx.theme().metrics.text_sm) * std::f32::consts::GOLDEN_RATIO).floor() }
+
+/// A notice: glyph, title, detail.
+fn notice(icon: &'static str, title: &str, detail: &str, cx: &App) -> Div {
     let t = cx.theme();
     div()
-        .size_full()
         .flex()
         .flex_col()
         .items_center()
@@ -438,7 +450,12 @@ pub(crate) fn empty(icon: &'static str, title: &str, detail: &str, cx: &App) -> 
         .child(div().font_family(icons::FONT).text_size(px(28.)).text_color(t.colors.text_faint).child(icon))
         .child(Label::new(title.to_string()).bold())
         .when(!detail.is_empty(), |d| d.child(Label::faint(detail.to_string()).small()))
-        .into_any_element()
+}
+
+/// A [`notice`] in the middle of its place, which scrolls when it is too low for it.
+pub(crate) fn empty(icon: &'static str, title: &str, detail: &str, cx: &App) -> AnyElement {
+    let words = notice(icon, title, detail, cx).debug_selector(|| "gallery-empty".into()).min_h_full();
+    div().size_full().scroll_y("gallery-empty").child(words).into_any_element()
 }
 
 #[cfg(test)]

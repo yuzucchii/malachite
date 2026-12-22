@@ -86,7 +86,7 @@ use serde_json::{Value, json};
 
 use super::budget::{self, Floors};
 use super::{ChatTab, ChatWidget};
-use crate::parts::{self, HoldAction, HoldBar, HoldOffer};
+use crate::parts::{self, HoldAction, HoldBar, HoldOffer, text_width};
 
 /// Pasted content larger than this goes to mlcd as a temporary file rather
 /// than inline bytes (requests are JSON frames; bytes inflate ~3.5×).
@@ -788,13 +788,6 @@ impl Measures {
 
     /// What the box needs, with the space around it and its border, for one line of text and the controls.
     fn least(&self) -> f32 { self.above + 1. + self.top + self.field + self.controls + CONTROL_ROW + self.bottom + 1. + self.below }
-}
-
-/// How wide `text` is on one line, in the font of the chat.
-fn text_width(text: &str, size: Pixels, weight: FontWeight, w: &Window) -> Pixels {
-    let mut run = w.text_style().to_run(text.len());
-    run.font.weight = weight;
-    w.text_system().shape_line(SharedString::from(text.to_owned()), size, &[run], None).width
 }
 
 /// The permission mode chip: its width with the icon alone, and what the mode's name adds to it.

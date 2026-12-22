@@ -6,9 +6,9 @@ use mlc_protocol::usage::{HoldReason, SUBSCRIPTION, UsageHold};
 use mlc_ui_kit::sweep::{Findings, Region, Rig, TOL, mount_pane, sizes};
 use mlc_ui_kit::test_scene::{a11y_on, pause, wheel};
 
-use super::scroll_tests::{Script, decision, lines, plan, request, row_in_view, text};
+use super::scroll_tests::{decision, lines, plan, request, row_in_view};
 use super::*;
-use crate::test_stage::{Stage, across, agent, compare_frames, controls, leak, pump, start};
+use crate::test_stage::{Script, Stage, across, agent, compare_frames, controls, flick, leak, pump, start, text};
 
 const WIDTHS: [f32; 9] = [1400., 1000., 700., 540., 520., 440., 400., 352., 320.];
 const HEIGHTS: [f32; 9] = [900., 700., 500., 420., 400., 330., 270., 230., 200.];
@@ -438,12 +438,6 @@ fn what_gives_way_can_be_scrolled_to(cx: &mut TestAppContext) {
     let set = Set::new(cx, Look { cards: 3, asks: 1, said: true, ..PLAIN });
     let (mut rig, chat) = set.mount(cx);
     rig.resize(500., 420.);
-    let flick = |rig: &mut Rig, part: &str, dy: f32| {
-        let at = rig.region(part).expect("the part is drawn").bounds.center();
-        pause(rig.cx);
-        rig.cx.simulate_event(wheel(f32::from(at.x), f32::from(at.y), dy));
-        rig.cx.run_until_parked();
-    };
     let (transcript, composer) = (rig.region(TRANSCRIPT).unwrap(), rig.region("chat-composer").unwrap());
 
     // The answer lists thirty agents.

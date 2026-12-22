@@ -110,6 +110,34 @@ pub(crate) fn channel(store: &Entity<AppStore>, stage: &Stage, cx: &mut TestAppC
     (category, Room::channel(ch.id))
 }
 
+/// What a test transcript is made of: messages one minute apart, oldest first.
+pub(crate) struct Script {
+    room: Room,
+    pub category: CategoryId,
+    pub messages: Vec<Message>,
+}
+
+impl Script {
+    pub fn new(category: CategoryId, room: Room) -> Self { Self { room, category, messages: Vec::new() } }
+
+    pub fn say(&mut self, author: Author, parts: Vec<Part>) -> MessageId {
+        let created_ms = 1_700_000_000_000 + self.messages.len() as u64 * 60_000;
+        let m = Message { id: MessageId::new(), category: self.category, room: self.room, author, created_ms, parts, status: MessageStatus::Complete };
+        self.messages.push(m.clone());
+        m.id
+    }
+
+    /// `n` short messages of a person.
+    pub fn chatter(&mut self, n: usize) {
+        for i in 0..n {
+            self.say(Author::Human, vec![Part::Text { text: format!("note {i}\n\nwith a second paragraph") }]);
+        }
+    }
+}
+
+/// One part of plain text.
+pub(crate) fn text(text: impl Into<String>) -> Vec<Part> { vec![Part::Text { text: text.into() }] }
+
 struct DockHost(Entity<Dock>);
 
 impl Render for DockHost {
@@ -282,6 +310,15 @@ pub(crate) fn compare_frames(case: &str, settled: &[Region], first: &[Region], f
             found.push("late", format!("{case}: {} goes away once settled", f.describe()));
         }
     }
+}
+
+/// A flick of the wheel over the middle of `part`, once an earlier one is over.
+#[track_caller]
+pub(crate) fn flick(rig: &mut Rig, part: &str, dy: f32) {
+    let at = rig.region(part).unwrap_or_else(|| panic!("`{part}` is not drawn")).bounds.center();
+    pause(rig.cx);
+    rig.cx.simulate_event(wheel(f32::from(at.x), f32::from(at.y), dy));
+    rig.cx.run_until_parked();
 }
 
 /// `inner` is not wider than `outer` on either side. (What is higher than its part scrolls.)

@@ -7,41 +7,16 @@ use mlc_ui_kit::test_scene::{event, pause, scrolled, swipe, wheel};
 use mlc_ui_kit::{CODE_CONTENT_SELECTOR, CODE_VIEWPORT_SELECTOR, MARKDOWN_TABLE_CONTENT_SELECTOR, MARKDOWN_TABLE_SELECTOR, ScrollExt};
 
 use super::*;
-use crate::test_stage::{Docked, Stage, agent, assert_the_list_or_the_dock, at, bounds, channel, click, click_at, dock, leak, middle, png, pump, refresh, start};
+use crate::test_stage::{
+    Docked, Script, Stage, agent, assert_the_list_or_the_dock, at, bounds, channel, click, click_at, dock, leak, middle, png, pump, refresh, start, text,
+};
 
 const TRANSCRIPT: &str = "chat-transcript";
 
 // ── the stage ──
 
-/// What a test transcript is made of: messages one minute apart, oldest first.
-pub(super) struct Script {
-    room: Room,
-    category: CategoryId,
-    pub(super) messages: Vec<Message>,
-}
-
-impl Script {
-    pub(super) fn new(category: CategoryId, room: Room) -> Self { Self { room, category, messages: Vec::new() } }
-
-    pub(super) fn say(&mut self, author: Author, parts: Vec<Part>) -> MessageId {
-        let created_ms = 1_700_000_000_000 + self.messages.len() as u64 * 60_000;
-        let m = Message { id: MessageId::new(), category: self.category, room: self.room, author, created_ms, parts, status: MessageStatus::Complete };
-        self.messages.push(m.clone());
-        m.id
-    }
-
-    /// `n` short messages of a person.
-    pub(super) fn chatter(&mut self, n: usize) {
-        for i in 0..n {
-            self.say(Author::Human, vec![Part::Text { text: format!("note {i}\n\nwith a second paragraph") }]);
-        }
-    }
-}
-
 /// `n` lines nobody has to read.
 pub(super) fn lines(n: usize) -> String { (0..n).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n") }
-
-pub(super) fn text(text: impl Into<String>) -> Vec<Part> { vec![Part::Text { text: text.into() }] }
 
 /// A tool call with a long output, closed until a test opens it.
 fn tool(output: String) -> Vec<Part> {

@@ -5,7 +5,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui::{AnyElement, App, ClickEvent, ElementId, FontWeight, Hsla, Role, SharedString, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, ClickEvent, ElementId, FontWeight, Hsla, Pixels, Role, SharedString, Window, div, prelude::*, px};
 use mlc_protocol::decision::Recommended;
 use mlc_protocol::usage::HoldReason;
 use mlc_protocol::*;
@@ -28,6 +28,13 @@ const TEXT_ROW_GROUP: &str = "chat-text-row";
 
 fn glyph(icon: &'static str) -> gpui::Div {
     div().flex_none().font_family(icons::FONT).text_size(px(16.)).child(icon)
+}
+
+/// How wide `text` is on one line, in the font in effect where this is called (while a page is laid out).
+pub(crate) fn text_width(text: &str, size: Pixels, weight: FontWeight, w: &Window) -> Pixels {
+    let mut run = w.text_style().to_run(text.len());
+    run.font.weight = weight;
+    w.text_system().shape_line(SharedString::from(text.to_owned()), size, &[run], None).width
 }
 
 pub type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
