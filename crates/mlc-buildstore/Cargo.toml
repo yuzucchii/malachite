@@ -1,0 +1,24 @@
+[package]
+name = "mlc-buildstore"
+description = "Build folders nobody uses, packed: pieces cut by content, each kept once, compressed; unpacked exactly as they were."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mlc-protocol.workspace = true
+blake3.workspace = true
+zstd.workspace = true
+rusqlite.workspace = true
+rayon.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+rmp-serde.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -15,6 +15,7 @@ members = [
     "crates/mlc-adk",
     "crates/mlc-policy",
     "crates/mlc-vcs",
+    "crates/mlc-buildstore",
     "crates/mlc-index",
     "crates/mlc-memory",
     "crates/mlc-agent",
@@ -57,6 +58,7 @@ mlc-claude-code = { path = "crates/mlc-claude-code" }
 mlc-adk = { path = "crates/mlc-adk" }
 mlc-policy = { path = "crates/mlc-policy" }
 mlc-vcs = { path = "crates/mlc-vcs" }
+mlc-buildstore = { path = "crates/mlc-buildstore" }
 mlc-index = { path = "crates/mlc-index" }
 mlc-memory = { path = "crates/mlc-memory" }
 mlc-agent = { path = "crates/mlc-agent" }
@@ -202,6 +204,10 @@ opt-level = 2
 [profile.dev.package.mlc-ui-system]
 opt-level = 2
 [profile.dev.package.mlc-ui-app]
+opt-level = 2
+
+# Cutting and hashing run over every byte of a build: 20x slower unoptimized.
+[profile.dev.package.mlc-buildstore]
 opt-level = 2
 
 [profile.release]
