@@ -527,8 +527,18 @@ pub mod settings {
     /// The model Pragma's workers run on: `null` or unset = a copy of the orchestrator's own provider and model;
     /// else `{"provider": <ProviderId>, "model": "<id>"}` (docs/specs/pragma.md §2; `crate::pragma::worker_model`).
     pub const PRAGMA_MODEL: &str = "agents.pragma.model";
-    /// Workers of one workflow that run at once: 1..=16, default 8 (`crate::pragma::parallel`).
+    /// Workers of one workflow that run at once: 1..=64, default 40 (`crate::pragma::parallel`). Fewer run while memory,
+    /// disk or the provider do not allow more.
     pub const PRAGMA_MAX_PARALLEL: &str = "agents.pragma.max_parallel";
+    /// Agents one workflow may start in all, reviews, repairs and second tries included: 10..=1000, default 300.
+    pub const PRAGMA_MAX_AGENTS: &str = "agents.pragma.max_agents";
+    /// Dollars one workflow may cost on API keys before it pauses and asks: a number above 0, default 50; `null`: no limit
+    /// (`crate::pragma::budget`).
+    pub const PRAGMA_BUDGET_USD: &str = "agents.pragma.budget_usd";
+    /// Most looks of a review by fresh agents: 0..=5, default 3; 0: a workflow has no reviews.
+    pub const PRAGMA_REVIEW_ROUNDS: &str = "agents.pragma.review_rounds";
+    /// Builds and test runs of workflow agents at once: 1..=32; unset: from the cores and the memory of the Mac.
+    pub const PRAGMA_BUILDS: &str = "agents.pragma.builds";
     /// The GUI asks before an agent goes to Pragma: `true` (default when unset) or `false` ("Don't ask again").
     pub const PRAGMA_ASK: &str = "ui.pragma.ask";
     /// `"daily" | "off"`: refresh of the OpenRouter catalogs (public, anonymous).

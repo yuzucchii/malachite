@@ -10,7 +10,7 @@ use mlc_protocol::{
     PermissionMode, PermissionRequest, PermissionResolution, PermissionSubject, PolicyDecision, Room, SymbolHit,
 };
 use mlc_protocol::{MemoryId, MemoryRecord, MemorySearchResult, MessageId, NewMemory};
-use mlc_protocol::{WorkflowSpec, WorkflowStatus};
+use mlc_protocol::{Steer, TaskForm, TaskReport, WorkflowSpec, WorkflowStatus};
 use mlc_protocol::{AskChild, ChildReport, RemoveBackgroundInput, RemoveBackgroundReport};
 use mlc_protocol::{AgentStats, ChildInfo, EffectiveTuning, FetchRequest, FetchedPage, SearchQuery, SearchResults, SpawnChild, StoredSummary, WebAvail};
 use mlc_protocol::subzero::UiBuild;
@@ -531,7 +531,8 @@ pub trait AgentEnv: Send + Sync + 'static {
     fn workflows_offered(&self, _ctx: &AgentCtx) -> bool { false }
 
     /// Start a workflow in `ctx.agent`'s project (`run_workflow`): phases of focused tasks, one agent each. The daemon
-    /// validates the spec ([`WorkflowSpec::validate`]) and enforces the limits.
+    /// validates the spec ([`WorkflowSpec::validate`]) and enforces the limits. Lists (`each`) are expanded already
+    /// ([`WorkflowSpec::expand`]).
     async fn start_workflow(&self, _ctx: &AgentCtx, _spec: WorkflowSpec) -> Result<WorkflowStatus> { Err(anyhow::anyhow!("workflows are not available here")) }
 
     /// The workflows `ctx.agent` started.
@@ -539,6 +540,21 @@ pub trait AgentEnv: Send + Sync + 'static {
 
     /// Cancel a workflow `ctx.agent` started.
     async fn cancel_workflow(&self, _ctx: &AgentCtx, _id: &str) -> Result<()> { Err(anyhow::anyhow!("workflows are not available here")) }
+
+    /// Change a running workflow `ctx.agent` started (`steer_workflow`; `id` `None`: the one that runs): what becomes of
+    /// failed tasks, the phases from here on, words for later agents ([`Steer::apply`]). Answers the new status.
+    async fn steer_workflow(&self, _ctx: &AgentCtx, _id: Option<&str>, _steer: Steer) -> Result<WorkflowStatus> {
+        Err(anyhow::anyhow!("a running workflow cannot be changed here: wait for its report, or stop it with cancel_workflow"))
+    }
+
+    /// What `finish_task` asks of `ctx.agent` besides its summary: `Some` for the agents of a workflow. Answered without
+    /// waiting, and the same for the agent's whole life (a Claude Code session reads its tools once). Default: none.
+    fn task_form(&self, _ctx: &AgentCtx) -> Option<TaskForm> { None }
+
+    /// `finish_task` of a workflow's agent, before anything is committed: check the report ([`TaskForm::check`] with what
+    /// the agent was given) and keep it until its turn ends; a second one in the same turn replaces it. The error is for
+    /// the agent, which can still look and call again.
+    async fn task_report(&self, _ctx: &AgentCtx, _report: &TaskReport) -> Result<()> { Ok(()) }
 
     /// Which web tools are configured (a search key and/or a page reader).
     fn web_tools(&self) -> WebAvail { WebAvail::default() }

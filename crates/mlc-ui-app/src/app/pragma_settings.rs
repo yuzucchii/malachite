@@ -1,6 +1,6 @@
 //! Settings → *Agents & context* → "Pragma" (docs/specs/pragma.md §2, §9 E): the model a swarm's agents run on
 //! (`agents.pragma.model`: "Same as the agent", or a model that can call tools), how many run at once
-//! (`agents.pragma.max_parallel`, 1..=16) and whether turning Pragma on asks first (`ui.pragma.ask`).
+//! (`agents.pragma.max_parallel`, 1..=64) and whether turning Pragma on asks first (`ui.pragma.ask`).
 //!
 //! * The section is its own entity ([`PragmaSection`]): it watches the store and re-renders alone. The store holds the
 //!   values (`StoreState::pragma`); the section asks for them again when the page opens and follows them unless a write

@@ -28,6 +28,8 @@ pub fn example_spec() -> WorkflowSpec {
     WorkflowSpec {
         name: "audit-todos".into(),
         goal: "Every TODO in the project is listed with a verdict, and the ones worth doing are fixed.".into(),
+        requirements: vec!["List every TODO with a verdict.".into(), "Do the cheap ones, and say why the others stay.".into()],
+        context: "TODO and FIXME comments both count. The lists live in notes/, one file per source folder.".into(),
         phases: vec![
             PhaseSpec {
                 name: "survey".into(),
@@ -46,7 +48,7 @@ pub fn example_spec() -> WorkflowSpec {
                         "notes/todos-tests.md exists and has one line for each TODO or FIXME found under tests/.",
                     ),
                 ],
-                pass_results: true,
+                ..Default::default()
             },
             PhaseSpec {
                 name: "fix".into(),
@@ -57,11 +59,11 @@ pub fn example_spec() -> WorkflowSpec {
                     "Read notes/todos-src.md and notes/todos-tests.md. For each item marked cheap, make the change and remove the comment. For the others, add one line below the item saying why it was left alone.",
                     "Every cheap item is gone from the code, and the project's tests still pass.",
                 )],
-                pass_results: true,
+                ..Default::default()
             },
         ],
-        on_failure: OnFailure::StopAll,
-        max_parallel: None,
+        on_failure: OnFailure::Ask,
+        ..Default::default()
     }
 }
 

@@ -21,10 +21,24 @@ use serde_json::Value;
 /// The stored effort value.
 pub const PRAGMA: &str = "pragma";
 
-/// Workers of one workflow that run at once: default and bounds of [`settings::PRAGMA_MAX_PARALLEL`].
-pub const DEFAULT_MAX_PARALLEL: u8 = 8;
+/// Workers of one workflow that run at once: default and bounds of [`settings::PRAGMA_MAX_PARALLEL`]. A ceiling: how many
+/// really run follows the Mac's memory and disk and the provider's answers (docs/specs/pragma-engine.md §10), and
+/// [`crate::workflow::WorkflowStatus::pace`] says why it is fewer.
+pub const DEFAULT_MAX_PARALLEL: u8 = 40;
 pub const MIN_MAX_PARALLEL: u8 = 1;
-pub const MAX_MAX_PARALLEL: u8 = 16;
+pub const MAX_MAX_PARALLEL: u8 = 64;
+/// Agents one workflow may start in all, reviews, repairs and second tries included ([`settings::PRAGMA_MAX_AGENTS`]).
+pub const DEFAULT_MAX_AGENTS: u16 = 300;
+pub const MIN_MAX_AGENTS: u16 = 10;
+pub const MAX_MAX_AGENTS: u16 = 1_000;
+/// What one workflow may cost on API keys before it pauses, in dollars ([`settings::PRAGMA_BUDGET_USD`]). A plan the owner
+/// is signed in with costs nothing here.
+pub const DEFAULT_BUDGET_USD: u64 = 50;
+pub const MAX_BUDGET_USD: f64 = 100_000.0;
+/// Most looks of a review ([`settings::PRAGMA_REVIEW_ROUNDS`]); 0 turns the engine's reviews off.
+pub const DEFAULT_REVIEW_ROUNDS: u8 = 3;
+/// Builds and test runs of a workflow's agents at once ([`settings::PRAGMA_BUILDS`]); unset: from cores and memory.
+pub const MAX_BUILDS: u8 = 32;
 
 /// Is this stored effort Pragma? (Case and spaces around it do not matter, like for every effort.)
 pub fn is_pragma(effort: Option<&str>) -> bool { effort.is_some_and(|e| e.trim().eq_ignore_ascii_case(PRAGMA)) }
@@ -88,17 +102,78 @@ pub struct PragmaSettings {
     pub max_parallel: u8,
     /// Ask before an agent goes to Pragma ([`settings::PRAGMA_ASK`]; the GUI's own preference).
     pub ask: bool,
+    /// Agents one workflow may start in all ([`settings::PRAGMA_MAX_AGENTS`]).
+    pub max_agents: u16,
+    /// Micro-dollars after which a workflow pauses ([`settings::PRAGMA_BUDGET_USD`]); `None`: no limit.
+    pub budget_micro_usd: Option<u64>,
+    /// Most looks of a review ([`settings::PRAGMA_REVIEW_ROUNDS`]).
+    pub review_rounds: u8,
+    /// Builds at once ([`settings::PRAGMA_BUILDS`]); `None`: from cores and memory.
+    pub builds: Option<u8>,
 }
 
 impl Default for PragmaSettings {
-    fn default() -> Self { Self { model: None, max_parallel: DEFAULT_MAX_PARALLEL, ask: true } }
+    fn default() -> Self {
+        Self {
+            model: None,
+            max_parallel: DEFAULT_MAX_PARALLEL,
+            ask: true,
+            max_agents: DEFAULT_MAX_AGENTS,
+            budget_micro_usd: Some(DEFAULT_BUDGET_USD * 1_000_000),
+            review_rounds: DEFAULT_REVIEW_ROUNDS,
+            builds: None,
+        }
+    }
 }
 
 impl PragmaSettings {
-    /// Read the three stored values. An unreadable one is its default here; the daemon, which must never fall back to
-    /// another model silently, reads the model with [`worker_model`] instead.
+    /// The keys [`PragmaSettings::read`] asks for.
+    pub const KEYS: &[&str] = &[
+        settings::PRAGMA_MODEL,
+        settings::PRAGMA_MAX_PARALLEL,
+        settings::PRAGMA_ASK,
+        settings::PRAGMA_MAX_AGENTS,
+        settings::PRAGMA_BUDGET_USD,
+        settings::PRAGMA_REVIEW_ROUNDS,
+        settings::PRAGMA_BUILDS,
+    ];
+
+    /// Read every stored value; `get` answers what is stored under a key. An unreadable one is its default here; the
+    /// daemon, which must never fall back to another model silently, reads the model with [`worker_model`] instead.
+    pub fn read(get: impl Fn(&str) -> Option<Value>) -> Self {
+        let whole = |key: &str, min: u64, max: u64| get(key).and_then(|v| v.as_f64()).filter(|n| n.is_finite()).map(|n| n.round().clamp(min as f64, max as f64) as u64);
+        Self {
+            model: worker_model(get(settings::PRAGMA_MODEL).as_ref()).unwrap_or(None),
+            max_parallel: parallel(get(settings::PRAGMA_MAX_PARALLEL).as_ref()),
+            ask: get(settings::PRAGMA_ASK).and_then(|v| v.as_bool()).unwrap_or(true),
+            max_agents: whole(settings::PRAGMA_MAX_AGENTS, MIN_MAX_AGENTS.into(), MAX_MAX_AGENTS.into()).map_or(DEFAULT_MAX_AGENTS, |n| n as u16),
+            budget_micro_usd: budget(get(settings::PRAGMA_BUDGET_USD).as_ref()),
+            review_rounds: whole(settings::PRAGMA_REVIEW_ROUNDS, 0, crate::workflow::MAX_ROUNDS.into()).map_or(DEFAULT_REVIEW_ROUNDS, |n| n as u8),
+            builds: whole(settings::PRAGMA_BUILDS, 1, MAX_BUILDS.into()).map(|n| n as u8),
+        }
+    }
+
+    /// [`PragmaSettings::read`] of the first three values; the others are their defaults.
     pub fn from_values(model: Option<&Value>, max_parallel: Option<&Value>, ask: Option<&Value>) -> Self {
-        Self { model: worker_model(model).unwrap_or(None), max_parallel: parallel(max_parallel), ask: ask.and_then(Value::as_bool).unwrap_or(true) }
+        Self::read(|key| match key {
+            settings::PRAGMA_MODEL => model.cloned(),
+            settings::PRAGMA_MAX_PARALLEL => max_parallel.cloned(),
+            settings::PRAGMA_ASK => ask.cloned(),
+            _ => None,
+        })
+    }
+}
+
+/// The stored [`settings::PRAGMA_BUDGET_USD`] in micro-dollars. Unset or unreadable: the default, never "no limit"; `null`:
+/// no limit.
+pub fn budget(value: Option<&Value>) -> Option<u64> {
+    match value {
+        Some(Value::Null) => None,
+        Some(v) => match v.as_f64().filter(|n| n.is_finite() && *n > 0.0) {
+            Some(n) => Some((n.min(MAX_BUDGET_USD) * 1_000_000.0).round() as u64),
+            None => Some(DEFAULT_BUDGET_USD * 1_000_000),
+        },
+        None => Some(DEFAULT_BUDGET_USD * 1_000_000),
     }
 }
 
@@ -117,7 +192,7 @@ pub fn worker_model(value: Option<&Value>) -> Result<Option<HelperModel>, String
     }
 }
 
-/// The stored [`settings::PRAGMA_MAX_PARALLEL`]: clamped to 1..=16, the default when unset or not a number.
+/// The stored [`settings::PRAGMA_MAX_PARALLEL`]: clamped to its bounds, the default when unset or not a number.
 pub fn parallel(value: Option<&Value>) -> u8 {
     match value.and_then(Value::as_f64).filter(|n| n.is_finite()) {
         Some(n) => (n.round().clamp(f64::from(MIN_MAX_PARALLEL), f64::from(MAX_MAX_PARALLEL))) as u8,
@@ -127,12 +202,21 @@ pub fn parallel(value: Option<&Value>) -> u8 {
 
 /// `SetSetting` of a Pragma key: refuse a value that would not be read as meant. Every other key is `Ok`.
 pub fn check_setting(key: &str, value: &Value) -> Result<(), String> {
+    let whole = |min: u64, max: u64| match value {
+        Value::Null => Ok(()),
+        v if v.as_u64().is_some_and(|n| (min..=max).contains(&n)) => Ok(()),
+        _ => Err(format!("{key} must be a whole number from {min} to {max}")),
+    };
     match key {
         settings::PRAGMA_MODEL => worker_model(Some(value)).map(drop),
-        settings::PRAGMA_MAX_PARALLEL => match value {
+        settings::PRAGMA_MAX_PARALLEL => whole(MIN_MAX_PARALLEL.into(), MAX_MAX_PARALLEL.into()),
+        settings::PRAGMA_MAX_AGENTS => whole(MIN_MAX_AGENTS.into(), MAX_MAX_AGENTS.into()),
+        settings::PRAGMA_REVIEW_ROUNDS => whole(0, crate::workflow::MAX_ROUNDS.into()),
+        settings::PRAGMA_BUILDS => whole(1, MAX_BUILDS.into()),
+        settings::PRAGMA_BUDGET_USD => match value {
             Value::Null => Ok(()),
-            v if v.as_u64().is_some_and(|n| (u64::from(MIN_MAX_PARALLEL)..=u64::from(MAX_MAX_PARALLEL)).contains(&n)) => Ok(()),
-            _ => Err(format!("{key} must be a whole number from {MIN_MAX_PARALLEL} to {MAX_MAX_PARALLEL}")),
+            v if v.as_f64().is_some_and(|n| n.is_finite() && n > 0.0 && n <= MAX_BUDGET_USD) => Ok(()),
+            _ => Err(format!("{key} must be an amount in dollars above 0, like 25, or null for no limit")),
         },
         settings::PRAGMA_ASK => match value {
             Value::Null | Value::Bool(_) => Ok(()),
@@ -252,23 +336,54 @@ mod tests {
     #[test]
     fn settings_are_read_with_defaults_and_a_broken_model_is_an_error() {
         assert_eq!(PragmaSettings::from_values(None, None, None), PragmaSettings::default());
-        assert_eq!(PragmaSettings::default(), PragmaSettings { model: None, max_parallel: 8, ask: true });
-        let s = PragmaSettings::from_values(Some(&json!({"provider": "openrouter", "model": "z-ai/glm-5.2"})), Some(&json!(40)), Some(&json!(false)));
+        let d = PragmaSettings::default();
+        assert_eq!((d.model, d.max_parallel, d.ask), (None, 40, true));
+        assert_eq!((d.max_agents, d.budget_micro_usd, d.review_rounds, d.builds), (300, Some(50_000_000), 3, None));
+        let s = PragmaSettings::from_values(Some(&json!({"provider": "openrouter", "model": "z-ai/glm-5.2"})), Some(&json!(400)), Some(&json!(false)));
         assert_eq!(s.model, Some(HelperModel::new(ProviderId::OpenRouter, "z-ai/glm-5.2")));
-        assert_eq!((s.max_parallel, s.ask), (16, false));
-        assert_eq!((parallel(Some(&json!(0))), parallel(Some(&json!("x")))), (1, 8));
+        assert_eq!((s.max_parallel, s.ask), (64, false));
+        assert_eq!((parallel(Some(&json!(0))), parallel(Some(&json!("x")))), (1, 40));
         assert_eq!(worker_model(Some(&Value::Null)), Ok(None));
         assert!(worker_model(Some(&json!("gpt"))).unwrap_err().contains(settings::PRAGMA_MODEL));
         assert!(worker_model(Some(&json!({"provider": "openrouter", "model": " "}))).is_err());
     }
 
     #[test]
+    fn the_limits_of_a_workflow_are_settings() {
+        let stored = |pairs: &[(&'static str, Value)]| {
+            let pairs = pairs.to_vec();
+            PragmaSettings::read(move |k| pairs.iter().find(|(key, _)| *key == k).map(|(_, v)| v.clone()))
+        };
+        assert_eq!(stored(&[]), PragmaSettings::default());
+        let s = stored(&[
+            (settings::PRAGMA_MAX_AGENTS, json!(5_000)),
+            (settings::PRAGMA_BUDGET_USD, json!(12.5)),
+            (settings::PRAGMA_REVIEW_ROUNDS, json!(0)),
+            (settings::PRAGMA_BUILDS, json!(3)),
+        ]);
+        assert_eq!((s.max_agents, s.budget_micro_usd, s.review_rounds, s.builds), (1_000, Some(12_500_000), 0, Some(3)));
+        assert_eq!(budget(Some(&Value::Null)), None, "null is no limit");
+        assert_eq!((budget(Some(&json!("lots"))), budget(Some(&json!(0)))), (Some(50_000_000), Some(50_000_000)), "never \"no limit\" by mistake");
+        assert_eq!(PragmaSettings::KEYS.len(), 7);
+    }
+
+    #[test]
     fn a_setting_that_would_not_be_read_as_meant_is_refused() {
-        for ok in [json!(1), json!(16), Value::Null] {
+        for ok in [json!(1), json!(40), json!(64), Value::Null] {
             assert_eq!(check_setting(settings::PRAGMA_MAX_PARALLEL, &ok), Ok(()));
         }
-        for bad in [json!(0), json!(17), json!(2.5), json!("8")] {
-            assert!(check_setting(settings::PRAGMA_MAX_PARALLEL, &bad).unwrap_err().contains("1 to 16"), "{bad}");
+        for bad in [json!(0), json!(65), json!(2.5), json!("8")] {
+            assert!(check_setting(settings::PRAGMA_MAX_PARALLEL, &bad).unwrap_err().contains("1 to 64"), "{bad}");
+        }
+        for (key, ok, bad) in [
+            (settings::PRAGMA_MAX_AGENTS, json!(200), json!(5)),
+            (settings::PRAGMA_BUDGET_USD, json!(0.5), json!(0)),
+            (settings::PRAGMA_BUDGET_USD, Value::Null, json!(-3)),
+            (settings::PRAGMA_REVIEW_ROUNDS, json!(0), json!(6)),
+            (settings::PRAGMA_BUILDS, json!(2), json!(0)),
+        ] {
+            assert_eq!(check_setting(key, &ok), Ok(()), "{key} {ok}");
+            assert!(check_setting(key, &bad).unwrap_err().contains(key), "{key} {bad}");
         }
         assert!(check_setting(settings::PRAGMA_MODEL, &json!("auto")).is_err());
         assert!(check_setting(settings::PRAGMA_MODEL, &json!({"provider": "claude-code", "model": "opus"})).is_ok());

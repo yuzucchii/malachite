@@ -53,6 +53,13 @@
 //!   tool's text for a result). Unindexed records point at room messages,
 //!   which `memory_get` shows inline ([`AgentEnv::memory_messages`]).
 //!
+//! ## Workflows (docs/specs/pragma-engine.md)
+//! An agent on Pragma runs swarms with `run_workflow`, `steer_workflow`,
+//! `workflow_status` and `cancel_workflow`. The agents of a workflow report
+//! with `finish_task` in the form their place needs
+//! ([`AgentEnv::task_form`], [`AgentEnv::task_report`]); every word they and
+//! the orchestrator read from the engine is made in [`swarm`].
+//!
 //! ## Merges that wait for decisions
 //! The agent whose branch a pending merge involves proposes a decision per
 //! file (`docs/VCS_FINGERPRINT_PLAN.md` §6, [`prompt::MERGE_GUIDELINE`]):
@@ -75,6 +82,7 @@ mod limits;
 pub mod preset;
 pub mod prompt;
 mod skill_names;
+pub mod swarm;
 mod tools;
 mod writer;
 

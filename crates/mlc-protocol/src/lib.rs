@@ -114,8 +114,13 @@ pub use tuning::{
     AgentMeta, AgentStats, AgentTuning, AskChild, ChildInfo, ChildReport, CompactTuning, CompactionPolicy, EffectiveTuning, Fired, GuardrailPreset, PresetSource,
     RoutePin, SavedFile, SpawnChild, SpawnLimits, Speed, StoredSummary, WebAvail,
 };
+pub use workflow::faults::{TaskAsk, TaskFault, TaskTry};
+// (`Finding`, `Severity`, `Answer`, `Verdict` and `Act` stay in their modules: other crates have types of these names.)
+pub use workflow::review::{FindingLine, FindingState, Ledger, LedgerItem, RequirementLine, RequirementState, ReviewState, TaskForm, TaskReport, TaskReview};
+pub use workflow::steer::{PausedBy, Steer, TaskDecision, WorkflowAction, WorkflowPause};
 pub use workflow::{
-    OnFailure, PhaseSpec, PhaseState, PhaseStatus, TaskSpec, TaskState, TaskStatus, WaitKind, WorkflowId, WorkflowSpec, WorkflowState, WorkflowStatus, WorkflowWait,
+    OnFailure, PhaseSpec, PhaseState, PhaseStatus, ReviewSpec, TaskChange, TaskCheck, TaskRole, TaskSpec, TaskState, TaskStatus, TaskStep, WaitKind, WorkflowId, WorkflowSpec, WorkflowSpend,
+    WorkflowState, WorkflowStatus, WorkflowWait,
 };
 pub use web::{FetchRequest, FetchedPage, SearchHit, SearchQuery, SearchResults, WebSource};
 pub use mention::{MentionOutcome, MentionedBy, PostResult};

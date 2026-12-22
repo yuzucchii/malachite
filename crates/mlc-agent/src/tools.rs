@@ -23,7 +23,7 @@ pub const ALL_TOOLS: &[&str] = &[
     // agents that spawn agents (`spawn::SPAWN_TOOLS`) and the web (`web::WEB_TOOLS`)
     "spawn_agent", "ask_child", "list_children", "fire_child", "web_search", "web_fetch",
     // workflows: phases of focused agents (`workflow::WORKFLOW_TOOLS`)
-    "run_workflow", "workflow_status", "cancel_workflow",
+    "run_workflow", "steer_workflow", "workflow_status", "cancel_workflow",
     // skills, plans and questions, media out (docs/specs/skills.md; `crate::SKILL_TOOLS` / `DECISION_TOOLS` / `MEDIA_TOOLS`)
     "skill_install", "skill_list", "skill_load", "skill_run", "submit_plan", "ask_user", "send_media", "convert_media",
     "remove_background",
@@ -45,7 +45,7 @@ pub const EXTERNAL_TOOLS: &[&str] = &[
     "memory_search", "memory_get", "memory_write",
     "merge_conflicts", "show_version", "resolve_conflict", "ask_about_conflict", "finish_merge",
     "spawn_agent", "ask_child", "list_children", "fire_child", "web_search", "web_fetch",
-    "run_workflow", "workflow_status", "cancel_workflow",
+    "run_workflow", "steer_workflow", "workflow_status", "cancel_workflow",
     "skill_install", "skill_list", "skill_load", "skill_run", "submit_plan", "ask_user", "send_media", "convert_media",
     "remove_background",
     "goal_done",
@@ -60,6 +60,8 @@ mod spawn;
 mod web;
 /// Phases of focused agents (`mlc_protocol::workflow`).
 mod workflow;
+/// `finish_task` of a workflow's agent: findings, answers and lists as data.
+mod finish;
 /// Skills of the agent's own shelf (docs/specs/skills.md).
 mod skills;
 pub use skills::untrusted_skill_content;
@@ -302,10 +304,16 @@ pub fn agent_tool_defs_for(env: &dyn AgentEnv, ctx: &AgentCtx, for_external: boo
         let has_goal = futures::FutureExt::now_or_never(goal::offered(env, ctx)).unwrap_or(true);
         // The workflow tools only where they work: an agent on Pragma (docs/specs/pragma.md §3).
         let workflows = env.workflows_offered(ctx);
+        // An agent of a workflow reports findings, answers and lists as data.
+        let form = env.task_form(ctx);
         return agent_tool_defs(env, for_external)
             .into_iter()
             .filter(|d| has_goal || !GOAL_TOOLS.contains(&d.name.as_str()))
             .filter(|d| workflows || !workflow::WORKFLOW_TOOLS.contains(&d.name.as_str()))
+            .map(|d| match &form {
+                Some(f) if d.name == "finish_task" => finish::def_for(f),
+                _ => d,
+            })
             .collect();
     }
     let mut defs: Vec<ToolDef> = tool_defs(false)
@@ -1172,6 +1180,11 @@ pub(crate) fn finish_commit_message(summary: &str) -> String {
 async fn finish_task(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
     let summary = s_arg(input, "summary")?.trim();
     if summary.is_empty() { return Err("summary is empty: say what you did and how you verified it".into()); }
+    // Before anything is committed: an incomplete report is refused, and the agent can still look.
+    if let Some(form) = env.task_form(ctx) {
+        let report = finish::parse(&form, input)?;
+        env.task_report(ctx, &report).await.map_err(|e| format!("{e:#}"))?;
+    }
     let cs = do_commit(env, ctx, &finish_commit_message(summary)).await.map_err(|e| format!("commit failed, the task is not finished: {e:#}"))?;
     let committed = match &cs {
         Some(cs) => format!("Committed {} on {} ({} files changed).", cs.id.short(), cs.branch, cs.files_changed),

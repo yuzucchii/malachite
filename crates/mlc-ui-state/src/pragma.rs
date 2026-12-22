@@ -84,7 +84,7 @@ impl StoreState {
                 format!(
                     "For real work {at} plans in phases and starts a swarm of agents for each one: up to {} at a time and up to {} in one workflow. Every agent has a context of its own and uses tokens of its own.",
                     s.max_parallel,
-                    mlc_protocol::workflow::MAX_TASKS
+                    s.max_agents
                 ),
                 format!("The agents run on {} ({}), {whose}. {pays}", known.map_or(model, |m| m.display_name.as_str()), provider.display_name()),
                 "A swarm can use up a plan's limits or cost a lot. Your spend caps and usage limits still apply.".into(),
@@ -133,7 +133,7 @@ impl AppStore {
         self.write_pragma(PRAGMA_MODEL, value, move |s| s.model = model, cx)
     }
 
-    /// Workers at once (clamped to 1..=16).
+    /// Workers at once (clamped to what the daemon takes).
     pub fn set_pragma_parallel(&mut self, n: u8, cx: &mut Context<Self>) -> Task<Result<(), String>> {
         let n = n.clamp(pragma::MIN_MAX_PARALLEL, pragma::MAX_MAX_PARALLEL);
         self.write_pragma(PRAGMA_MAX_PARALLEL, Value::from(n), move |s| s.max_parallel = n, cx)

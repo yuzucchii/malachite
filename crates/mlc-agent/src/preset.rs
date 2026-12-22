@@ -198,7 +198,7 @@ fn mode_text(preset: GuardrailPreset, mode: PermissionMode) -> &'static str {
 
 /// The text of segment `name` of a prompt file (between its `@@name` line and the next `@@` line, trimmed);
 /// empty when there is no such segment.
-fn segment<'a>(file: &'a str, name: &str) -> &'a str {
+pub(crate) fn segment<'a>(file: &'a str, name: &str) -> &'a str {
     let mut found: Option<usize> = None;
     let mut at = 0usize;
     for line in file.split_inclusive('\n') {
@@ -218,7 +218,7 @@ fn segment<'a>(file: &'a str, name: &str) -> &'a str {
 
 /// Replace every `{{key}}` of `template` by its value in one pass. A value is never scanned again (an agent
 /// named `{{p}}` stays that), and an unknown key stays as written.
-fn render(template: &str, vars: &[(&str, &str)]) -> String {
+pub(crate) fn render(template: &str, vars: &[(&str, &str)]) -> String {
     let mut out = String::with_capacity(template.len() + 256);
     let mut rest = template;
     while let Some(open) = rest.find("{{") {
@@ -449,7 +449,9 @@ mod tests {
                 assert_eq!(block.contains("`mcp__malachite__run_workflow`"), external);
                 assert_eq!(block.contains("never your built-in sub-agents"), external);
                 assert!(!block.contains("{{") && !block.contains("@@"), "{block}");
-                assert!(estimate_tokens(block) <= 620, "{} tokens", estimate_tokens(block));
+                // Judgement only: how the tools behave is said by the tools. Paid once per request, in the cached prefix, and
+                // only by an agent on Pragma.
+                assert!(estimate_tokens(block) <= 1_250, "{} tokens", estimate_tokens(block));
             }
         }
     }

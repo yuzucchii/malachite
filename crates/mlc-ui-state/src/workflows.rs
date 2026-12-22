@@ -130,23 +130,7 @@ mod tests {
     use mlc_protocol::{WorkflowState, WorkflowStatus};
 
     fn wf(id: &str, created: u64, state: WorkflowState) -> WorkflowStatus {
-        WorkflowStatus {
-            id: id.into(),
-            name: id.into(),
-            goal: String::new(),
-            category: CategoryId::nil(),
-            owner: None,
-            state,
-            current_phase: 0,
-            phases: Vec::new(),
-            created_ms: created,
-            finished_ms: None,
-            report: None,
-            waiting: None,
-            worker_model: None,
-            max_parallel: None,
-            notes: Vec::new(),
-        }
+        WorkflowStatus { id: id.into(), name: id.into(), category: CategoryId::nil(), state, created_ms: created, ..Default::default() }
     }
 
     #[test]

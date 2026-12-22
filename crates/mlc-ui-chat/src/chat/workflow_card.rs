@@ -256,8 +256,8 @@ impl ChatWidget {
             let room = if wait.kind == WaitKind::Merge { None } else { self.other_room(wait.agent, cx) };
             let icon = match wait.kind {
                 WaitKind::Merge => icons::BRANCH,
-                WaitKind::Limit | WaitKind::Room => icons::CLOCK,
-                WaitKind::Owner | WaitKind::Other => icons::WARNING,
+                WaitKind::Limit | WaitKind::Room | WaitKind::Provider | WaitKind::Plan => icons::CLOCK,
+                WaitKind::Owner | WaitKind::Paused | WaitKind::Other => icons::WARNING,
             };
             card = card.child(
                 row()

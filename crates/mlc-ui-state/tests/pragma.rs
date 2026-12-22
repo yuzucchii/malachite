@@ -43,7 +43,7 @@ fn spec() -> WorkflowSpec {
         acceptance: format!("notes/{name}.md exists and lists each public function."),
         ..Default::default()
     };
-    let phase = |name: &str, tasks: Vec<TaskSpec>| PhaseSpec { name: name.into(), goal: "Everything in it is done.".into(), tasks, pass_results: true };
+    let phase = |name: &str, tasks: Vec<TaskSpec>| PhaseSpec { name: name.into(), goal: "Everything in it is done.".into(), tasks, ..Default::default() };
     WorkflowSpec {
         name: "survey".into(),
         goal: "The auth and billing code is documented.".into(),
@@ -59,15 +59,15 @@ fn settings_are_read_on_connect_and_written_through_the_daemon(cx: &mut TestAppC
     let model = HelperModel::new(ProviderId::OpenRouter, "z-ai/glm-5.2").with_label("GLM");
     let t = store.update(cx, |s, cx| s.set_pragma_model(Some(model.clone()), cx));
     run(cx, t).unwrap();
-    let t = store.update(cx, |s, cx| s.set_pragma_parallel(40, cx));
+    let t = store.update(cx, |s, cx| s.set_pragma_parallel(200, cx));
     run(cx, t).unwrap();
     let t = store.update(cx, |s, cx| s.set_pragma_ask(false, cx));
     run(cx, t).unwrap();
-    store.read_with(cx, |s, _| assert_eq!((s.pragma.settings.max_parallel, s.pragma.settings.ask), (16, false)));
+    store.read_with(cx, |s, _| assert_eq!((s.pragma.settings.max_parallel, s.pragma.settings.ask), (64, false)));
     // What the daemon holds is what comes back.
     let t = store.update(cx, |s, cx| s.refresh_pragma_settings(cx));
     let read = run(cx, t).unwrap();
-    assert_eq!(read, PragmaSettings { model: Some(HelperModel::new(ProviderId::OpenRouter, "z-ai/glm-5.2")), max_parallel: 16, ask: false });
+    assert_eq!(read, PragmaSettings { model: Some(HelperModel::new(ProviderId::OpenRouter, "z-ai/glm-5.2")), max_parallel: 64, ask: false, ..Default::default() });
     let t = store.update(cx, |s, cx| s.set_pragma_model(None, cx));
     run(cx, t).unwrap();
     store.read_with(cx, |s, _| assert_eq!(s.pragma.settings.model, None));
@@ -93,7 +93,7 @@ fn a_workflow_of_an_agent_on_pragma_is_followed_and_cancelled(cx: &mut TestAppCo
     pump(cx, &store, |s| s.running_workflow(atlas.id).is_some_and(|w| w.phases[0].state == PhaseState::Running));
     store.read_with(cx, |s, _| {
         let w = s.running_workflow(atlas.id).unwrap();
-        assert_eq!((w.max_parallel, w.worker_model.clone()), (Some(8), Some(format!("{}:{}", atlas.spec.provider, atlas.spec.model))));
+        assert_eq!((w.max_parallel, w.worker_model.clone()), (Some(40), Some(format!("{}:{}", atlas.spec.provider, atlas.spec.model))));
     });
 
     // Both tasks of the first phase, then the second one starts.
@@ -130,7 +130,7 @@ fn the_terms_name_the_limits_the_model_and_who_pays(cx: &mut TestAppContext) {
     let line = |state: &StoreState, p: &ProviderId, m: &str| state.pragma_terms("Atlas", p, m).lines[1].clone();
     let t = state.pragma_terms("Atlas", &ProviderId::OpenRouter, "glm");
     assert_eq!(t.title, "Turn on Pragma for @atlas?");
-    assert!(t.lines[0].contains("up to 8 at a time and up to 40 in one workflow"), "{}", t.lines[0]);
+    assert!(t.lines[0].contains("up to 40 at a time and up to 300 in one workflow"), "{}", t.lines[0]);
     assert!(t.lines[2].contains("spend caps") && t.lines[3].contains("Cancel"));
     assert_eq!(line(&state, &ProviderId::OpenRouter, "glm"), "The agents run on GLM (OpenRouter), a copy of @atlas's own model. It costs $0.6 in and $2.2 out per million tokens, billed to your API key.");
     assert!(line(&state, &ProviderId::OpenRouter, "free").ends_with("That model is free to use."));
