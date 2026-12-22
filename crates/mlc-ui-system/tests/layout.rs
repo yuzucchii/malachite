@@ -61,6 +61,31 @@ impl Scenario {
     }
 }
 
+/// A process with no predictable end (the `n`th): it needs attention.
+fn endless(n: u32) -> ProcInfo {
+    let started = now_ms() - (n as u64 + 1) * 90_000;
+    let pid = 50_000 + n;
+    ProcInfo {
+        key: ProcKey { pid, start_us: started * 1000 + pid as u64 },
+        ppid: 1,
+        pgid: pid,
+        owner: ProcOwner::Other(format!("tool-{n}")),
+        argv: ["tail", "-f", "/var/log/malachite/a-rather-long-path/that/keeps/going/on/and/on/service.log"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        signature: "tail -f".into(),
+        started_ms: started,
+        lifetime: LifetimeKind::Unbounded,
+        estimate: EstimateSource::Unknown,
+        deadline_ms: None,
+        mem_bytes: 48 * 1024 * 1024,
+        cpu_cores: 0.04,
+        state: ProcState::Running,
+        tracked_via: TrackedVia::Tag,
+    }
+}
+
 /// Sets up the store (and the theme zoom) for `s`; returns it with the widget's saved state.
 fn fixture(cx: &mut TestAppContext, s: Scenario) -> (Entity<AppStore>, Value) {
     let src = MockSource::with_options(MockOptions { word_delay: Duration::ZERO, seed_demo: s.demo, permission_every: 0 });
@@ -75,28 +100,7 @@ fn fixture(cx: &mut TestAppContext, s: Scenario) -> (Entity<AppStore>, Value) {
     });
     pump(cx, &store, |st| st.subzero.is_connected() && !st.subzero.procs.is_empty());
     for n in 0..s.extra {
-        let started = now_ms() - (n as u64 + 1) * 90_000;
-        let pid = 50_000 + n as u32;
-        let p = ProcInfo {
-            key: ProcKey { pid, start_us: started * 1000 + pid as u64 },
-            ppid: 1,
-            pgid: pid,
-            owner: ProcOwner::Other(format!("tool-{n}")),
-            argv: ["tail", "-f", "/var/log/malachite/a-rather-long-path/that/keeps/going/on/and/on/service.log"]
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-            signature: "tail -f".into(),
-            started_ms: started,
-            lifetime: LifetimeKind::Unbounded,
-            estimate: EstimateSource::Unknown,
-            deadline_ms: None,
-            mem_bytes: 48 * 1024 * 1024,
-            cpu_cores: 0.04,
-            state: ProcState::Running,
-            tracked_via: TrackedVia::Tag,
-        };
-        src.emit(Event::Subzero(SzEvent::ProcStarted(p)));
+        src.emit(Event::Subzero(SzEvent::ProcStarted(endless(n as u32))));
     }
     pump(cx, &store, |st| st.subzero.attention().len() >= s.extra);
     let state = if s.collapsed {

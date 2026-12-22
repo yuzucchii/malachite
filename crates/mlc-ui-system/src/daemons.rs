@@ -6,7 +6,9 @@
 use crate::format::{format_bytes, format_cores, state_label, truncate};
 use crate::glyph;
 use gpui::prelude::*;
-use gpui::{AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, FontWeight, SharedString, Subscription, Window, div, px};
+use gpui::{
+    AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, FontWeight, ScrollHandle, SharedString, Subscription, Window, div, px,
+};
 use mlc_protocol::subzero::{DaemonInfo, RestartPolicy};
 use mlc_ui_kit::panel;
 use mlc_ui_kit::{Button, ButtonSize, IconButton, ScrollExt, Switch, icons};
@@ -19,6 +21,8 @@ pub struct DaemonsWidget {
     store: Entity<AppStore>,
     daemons: Vec<DaemonInfo>,
     link: SubzeroLink,
+    /// Here and not in the element, so that the widget keeps its place when it fills the dock and comes back.
+    scroll: ScrollHandle,
     focus: FocusHandle,
     _sub: Subscription,
 }
@@ -39,7 +43,7 @@ impl DaemonsWidget {
                 cx.notify();
             }
         });
-        Self { store, daemons, link, focus: cx.focus_handle(), _sub: sub }
+        Self { store, daemons, link, scroll: ScrollHandle::new(), focus: cx.focus_handle(), _sub: sub }
     }
 
     /// Daemons currently listed (sorted by name).
@@ -195,6 +199,7 @@ impl Render for DaemonsWidget {
             .debug_selector(|| "sz-daemons".into())
             .track_focus(&self.focus)
             .scroll_y("sz-daemons")
+            .track_scroll(&self.scroll)
             .child(panel::context(summary, cx))
             .when_some(notice, |d, n| {
                 d.child(

@@ -3,7 +3,7 @@
 //! widgets in a real dock, the nested pair that made "the harness completely breaks" when the window got small.
 
 use super::support::{self, Rig};
-use super::{Scenario, fixture, pump};
+use super::{Scenario, endless, fixture, pump};
 use gpui::{Entity, TestAppContext};
 use mlc_protocol::subzero::*;
 use mlc_protocol::*;
@@ -18,6 +18,21 @@ use std::time::Duration;
 #[test]
 fn no_raw_scroll_containers() {
     mlc_ui_kit::scroll::lint::assert_no_raw_scrollers(env!("CARGO_MANIFEST_DIR"));
+}
+
+/// The demo data (two processes that need attention, two daemons), with the source it comes from to add to it.
+fn demo(cx: &mut TestAppContext) -> (MockSource, Entity<AppStore>) {
+    let src = MockSource::with_options(MockOptions { word_delay: Duration::ZERO, seed_demo: true, permission_every: 0 });
+    let store = cx.update(|cx| {
+        mlc_ui_theme::init(cx);
+        mlc_ui_kit::init(cx);
+        mlc_ui_workspace::init(cx);
+        let store = AppStore::init(Arc::new(src.clone()), cx);
+        mlc_ui_system::register(cx);
+        store
+    });
+    pump(cx, &store, |st| st.subzero.is_connected() && st.subzero.daemons.len() >= 2 && st.subzero.attention().len() == 2);
+    (src, store)
 }
 
 /// How far the dock is scrolled: where the header of its first pane is, which starts at the window's corner.
@@ -110,16 +125,7 @@ fn the_needs_you_cards_scroll_alone_in_a_dock_that_scrolls(cx: &mut TestAppConte
 
 #[gpui::test]
 fn the_daemon_cards_scroll_alone_in_a_dock_that_scrolls(cx: &mut TestAppContext) {
-    let src = MockSource::with_options(MockOptions { word_delay: Duration::ZERO, seed_demo: true, permission_every: 0 });
-    let store = cx.update(|cx| {
-        mlc_ui_theme::init(cx);
-        mlc_ui_kit::init(cx);
-        mlc_ui_workspace::init(cx);
-        let store = AppStore::init(Arc::new(src.clone()), cx);
-        mlc_ui_system::register(cx);
-        store
-    });
-    pump(cx, &store, |st| st.subzero.is_connected() && st.subzero.daemons.len() >= 2);
+    let (src, store) = demo(cx);
     src.emit(Event::Subzero(SzEvent::DaemonChanged(super::daemons::long_daemon())));
     pump(cx, &store, |st| st.subzero.daemons.len() >= 3);
     let (mut rig, dock) = support::mount_dock(cx, "daemons", Value::Null);
@@ -150,4 +156,67 @@ fn a_sideways_swipe_over_the_widgets_pans_the_dock(cx: &mut TestAppContext) {
         assert_eq!(dock_at(&mut rig, &dock), dock_before, "{inner}: back");
         pause(rig.cx);
     }
+}
+
+/// A widget that fills the dock, and one that comes back from it, is drawn in another place of the tree. It keeps its
+/// scroll position: the handles live in the widgets, not under the path of the element.
+#[gpui::test]
+fn a_widget_keeps_its_place_when_it_fills_the_dock_and_comes_back(cx: &mut TestAppContext) {
+    type At = fn(&mut Rig<'_>) -> f32;
+    let (_store, state) = fixture(cx, Scenario::DEMO);
+    let cases: [(&str, &str, At, f32); 3] = [
+        ("processes", "sz-list-box", table_at, 420.),
+        ("processes", "sz-attention", cards_at, 420.),
+        ("daemons", "sz-daemons", daemons_at, 240.),
+    ];
+    for (kind, inner, at, height) in cases {
+        let (mut rig, dock) = support::mount_dock(cx, kind, state.clone());
+        rig.resize(700., height);
+        let start = at(&mut rig);
+        let (x, y) = visible_centre(&mut rig, inner, (700., height));
+        rig.cx.simulate_event(wheel(x, y, -15.));
+        assert_eq!(at(&mut rig), start - 15., "{inner}: scrolled");
+        let pane = rig.cx.update(|_, cx| dock.read(cx).layout().pane_ids()[0]);
+        for place in ["fills the dock", "is back"] {
+            rig.cx.update(|_, cx| dock.update(cx, |d, cx| d.toggle_maximize(pane, cx)));
+            rig.cx.run_until_parked();
+            assert_eq!(at(&mut rig), start - 15., "{inner}: the widget {place}");
+        }
+    }
+}
+
+/// "Needs you" goes away with its last card. When something needs you again the section starts at its title, wherever the
+/// old one was scrolled to.
+#[gpui::test]
+fn new_cards_start_at_the_title(cx: &mut TestAppContext) {
+    let (src, store) = demo(cx);
+    let waiting = |st: &AppStore| st.subzero.attention().iter().map(|p| p.key).collect::<Vec<ProcKey>>();
+    let (mut rig, _dock) = support::mount_dock(cx, "processes", Value::Null);
+    rig.resize(700., 420.);
+    let (x, y) = visible_centre(&mut rig, "sz-attention", (700., 420.));
+    rig.cx.simulate_event(wheel(x, y, -60.));
+    assert_eq!(cards_at(&mut rig), -60., "scrolled away from its title");
+
+    let settle = |rig: &mut Rig<'_>, count: usize| {
+        for _ in 0..400 {
+            rig.cx.run_until_parked();
+            if rig.cx.update(|_, cx| waiting(store.read(cx)).len()) == count {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("never {count} processes that need attention");
+    };
+    rig.cx.update(|_, cx| {
+        for key in waiting(store.read(cx)) {
+            store.update(cx, |s, cx| s.sz_ack(key, cx)).detach();
+        }
+    });
+    settle(&mut rig, 0);
+    assert!(rig.region("sz-attention").is_none(), "nothing needs you: no section");
+    for n in 0..3 {
+        src.emit(Event::Subzero(SzEvent::ProcStarted(endless(n))));
+    }
+    settle(&mut rig, 3);
+    assert_eq!(cards_at(&mut rig), 0., "the new section starts at its title");
 }

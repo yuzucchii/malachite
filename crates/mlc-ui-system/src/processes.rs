@@ -28,9 +28,9 @@ use crate::format::{
 use crate::glyph;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, AnyView, App, ClipboardItem, Context, Div, Entity, EntityId, FocusHandle, FontWeight, Hsla, Pixels, SharedString, Size,
-    Stateful, StyleRefinement, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, container_query, div, px, relative,
-    uniform_list,
+    AnyElement, AnyView, App, ClipboardItem, Context, Div, Entity, EntityId, FocusHandle, FontWeight, Hsla, Pixels, Point, ScrollHandle,
+    SharedString, Size, Stateful, StyleRefinement, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, container_query, div,
+    px, relative, uniform_list,
 };
 use mlc_protocol::subzero::{BudgetUsage, LifetimeKind, ProcInfo, ProcKey, ProcOwner, ProcState};
 use mlc_protocol::{AgentId, now_ms};
@@ -390,6 +390,9 @@ pub struct ProcessesWidget {
     epoch: u64,
     promote: Option<PromoteEditor>,
     scroll: UniformListScrollHandle,
+    /// Of the "Needs you" cards. Both live here so that the widget keeps its place when the dock draws it somewhere else
+    /// in the tree (when it fills the dock, and back).
+    attention_scroll: ScrollHandle,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
     _tick: Task<()>,
@@ -424,6 +427,7 @@ impl ProcessesWidget {
             epoch: 0,
             promote: None,
             scroll: UniformListScrollHandle::new(),
+            attention_scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             _subs: subs,
             _tick: tick,
@@ -450,6 +454,10 @@ impl ProcessesWidget {
             self.promote = None;
         }
         if changed {
+            if attention.is_empty() {
+                // The section goes: the next one starts at its title.
+                self.attention_scroll.set_offset(Point::default());
+            }
             self.rows = Rc::new(rows);
             self.attention = attention;
             self.link = link;
@@ -611,6 +619,7 @@ impl ProcessesWidget {
                 .px(px(INSET))
                 .pb(px(GAP))
                 .scroll_y("sz-needs-you")
+                .track_scroll(&self.attention_scroll)
                 .role(gpui::Role::Group)
                 .aria_label(format!("{} processes need you", self.attention.len()))
                 .child(
