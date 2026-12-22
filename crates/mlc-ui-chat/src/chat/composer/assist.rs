@@ -411,6 +411,7 @@ impl ChatWidget {
         if !close {
             p.panel = Some(panel);
             self.compose.picker = None;
+            self.compose.effort.close();
         }
         w.focus(&self.composer.focus_handle(cx), cx);
         cx.notify();

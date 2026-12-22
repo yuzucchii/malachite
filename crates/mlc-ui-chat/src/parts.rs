@@ -949,7 +949,7 @@ pub struct Busy {
     pub started_ms: u64,
     /// Tokens written so far, estimated from the text while the turn runs.
     pub tokens: u64,
-    /// `thinking with high effort`, `running bash`, ...
+    /// `thinking with high effort`, `thinking on Pragma`, `running bash`, ...
     pub note: Option<String>,
 }
 
@@ -970,6 +970,7 @@ impl Busy {
             Some(AgentState::RunningTool { name }) => Some(format!("running {name}")),
             Some(AgentState::AwaitingPermission { .. }) => Some("waiting for permission".to_string()),
             Some(AgentState::Thinking) => Some(match effort.map(str::trim).filter(|e| !e.is_empty() && *e != "none") {
+                e if mlc_protocol::pragma::is_pragma(e) => "thinking on Pragma".to_string(),
                 Some(e) => format!("thinking with {e} effort"),
                 None => "thinking".to_string(),
             }),

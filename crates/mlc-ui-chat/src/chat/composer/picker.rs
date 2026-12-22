@@ -7,7 +7,8 @@
 //! What a model offers comes from its data (`ModelInfo::caps`, docs/specs/providers.md
 //! §4, §5, §12): the effort rows are `ReasoningCaps::choices()`, the Thinking
 //! switch exists where a model can be switched off and has no levels, the Fast
-//! switch where `caps.fast` is set. Nothing here lists levels per provider.
+//! switch where `caps.fast` is set. Nothing here lists levels per provider. Where an agent can go to Pragma, the rows are
+//! the stops of the composer's slider (`composer/effort.rs`), and choosing one is the same act.
 //!
 //! What a model can do (docs/specs/capabilities.md §1, §7): each row shows compact capability badges from
 //! `AppStore::resolve_local` (cached, and only for the rows in view): what the model does itself in full colour, what
@@ -18,6 +19,7 @@
 use super::*;
 use gpui::{AnyView, ClickEvent, Hsla, MouseButton, ScrollStrategy, UniformListScrollHandle, relative, uniform_list};
 use mlc_protocol::capability::{Capability, ResolvedCapabilities};
+use mlc_protocol::pragma::{PRAGMA, is_pragma};
 use mlc_protocol::providers as providers_catalog;
 use mlc_protocol::reasoning::{ReasoningCaps, effort_label};
 use mlc_protocol::{ModelInfo, ModelPrice, PermissionMode, ProviderState};
@@ -403,6 +405,10 @@ pub(super) fn effort_section(caps: &ReasoningCaps, requested: Option<&str>) -> E
 
 /// The effort an agent takes along to model `m`: what the new model resolves its current choice to.
 fn carried_effort(m: &ModelInfo, current: Option<&str>) -> Option<String> {
+    // Pragma is the agent's level, not the model's: it stays, unless the new model cannot run a swarm.
+    if is_pragma(current) {
+        return m.caps.can_drive_agent().then(|| PRAGMA.to_owned());
+    }
     let caps = reasoning_of(m);
     if !caps.supported {
         return None;
@@ -418,6 +424,9 @@ fn carried_effort(m: &ModelInfo, current: Option<&str>) -> Option<String> {
 /// The effort shown on the trigger; empty when the agent runs the model's default.
 fn effort_text(m: Option<&ModelInfo>, effort: Option<&str>) -> String {
     let Some(e) = effort else { return String::new() };
+    if is_pragma(effort) {
+        return effort_label(PRAGMA).to_owned();
+    }
     let value = match m {
         Some(m) => {
             let caps = reasoning_of(m);
@@ -811,6 +820,7 @@ impl ChatWidget {
         }
         let Some(a) = self.delivery_agent(cx).cloned() else { return };
         self.compose.popover.close();
+        self.compose.effort.close();
         self.assist.dismissed = true;
         let s = self.store.read(cx);
         let list = accounts(s);
@@ -897,7 +907,7 @@ impl ChatWidget {
         };
         let acc = account(&list, &m.provider, preferred).map(|a| a.id);
         let same = m.provider == agent.spec.provider && m.id == agent.spec.model;
-        let effort = if same { agent.spec.reasoning_effort.clone() } else { carried_effort(&m, agent.spec.reasoning_effort.as_deref()) };
+        let effort = if same { agent.spec.reasoning_effort.clone() } else { carried_effort(&m, self.effort_of(&agent)) };
         if same {
             // Only the account changes (a local preference).
             self.store.update(cx, |s, cx| s.assign_account(agent.id, acc, cx));
@@ -1023,9 +1033,10 @@ impl ChatWidget {
         cx.notify()
     }
 
-    /// The trigger in the card: provider mark, model, effort and account; and the least width that shows them, with the
-    /// start of the model's name. (Narrower, its end is cut off: it never covers what is beside it.)
-    pub(super) fn model_trigger(&self, a: &AgentInfo, show_tips: bool, w: &Window, cx: &Context<Self>) -> (Stateful<Div>, Pixels) {
+    /// The trigger in the card: provider mark, model, effort (`with_effort`: nothing beside it says it) and account; the
+    /// least width that shows them, with the start of the model's name (narrower, its end is cut off: it never covers what
+    /// is beside it); and what the rest of the name wants, up to a middling one.
+    pub(super) fn model_trigger(&self, a: &AgentInfo, with_effort: bool, show_tips: bool, w: &Window, cx: &Context<Self>) -> (Stateful<Div>, Pixels, Pixels) {
         let t = cx.theme();
         let c = &t.colors;
         let s = self.store.read(cx);
@@ -1035,7 +1046,7 @@ impl ChatWidget {
         let info = s.models.iter().find(|m| m.provider == a.spec.provider && m.id == a.spec.model);
         let name = info.map(|m| m.display_name.as_str()).unwrap_or(&a.spec.model);
         let account = account(&list, &a.spec.provider, s.prefs.agent_accounts.get(&a.id).copied());
-        let effort = effort_text(info, a.spec.reasoning_effort.as_deref());
+        let effort = effort_text(info, self.effort_of(a));
         let fast = fast_on(&a.spec.tuning, info);
         let mut detail = name.to_owned();
         if !effort.is_empty() {
@@ -1048,7 +1059,7 @@ impl ChatWidget {
             detail.push_str(&format!(" · {}", account.label));
         }
         let open = self.compose.picker.is_some();
-        let effort = (!effort.is_empty()).then(|| if compact && effort == "Extra high" { "XHigh".to_owned() } else { effort });
+        let effort = (with_effort && !effort.is_empty()).then(|| if compact && effort == "Extra high" { "XHigh".to_owned() } else { effort });
         let icon_of_account = account_icon(&a.spec.provider, account, &list, mock, cx);
         let account = account.filter(|_| !compact);
         let (side, gap) = (px(if compact { 3. } else { 7. }), px(5.));
@@ -1063,6 +1074,7 @@ impl ChatWidget {
             account.map(|_| gap + px(7.) + gap + t.metrics.text_sm),
         ];
         let least = least.into_iter().flatten().fold(px(0.), |sum, part| sum + part);
+        let more = (text_width(name, text_size, FontWeight::SEMIBOLD, w) - text_size * 2.).clamp(px(0.), px(110.));
         let button = control("model-picker", format!("Choose model and reasoning · {detail}"), cx)
             .min_w_0()
             .flex_shrink_1()
@@ -1096,7 +1108,7 @@ impl ChatWidget {
                 };
                 this.toggle_picker(pointer, w, cx)
             }));
-        (button, least)
+        (button, least, more)
     }
 
     pub(super) fn picker_view(&self, a: &AgentInfo, w: &Window, cx: &Context<Self>) -> Option<AnyElement> {
@@ -1550,6 +1562,38 @@ impl ChatWidget {
         out
     }
 
+    /// The effort rows: the stops of the slider, with Pragma apart from the model's own levels.
+    fn effort_rows(&self, id: AgentId, options: Vec<effort::EffortOption>, can: bool, narrow: bool, cx: &Context<Self>) -> Vec<AnyElement> {
+        let c = &cx.theme().colors;
+        let metrics = &cx.theme().metrics;
+        let mut rows = Vec::with_capacity(options.len() + 1);
+        for (i, o) in options.into_iter().enumerate() {
+            let (name, fire) = (o.label, o.is_pragma());
+            if fire {
+                rows.push(div().flex_none().h(px(1.)).mx(px(2.)).my(px(5.)).bg(c.border).into_any_element());
+            }
+            let refused = if can { o.blocked } else { Some("Changing the reasoning effort isn't available yet") };
+            rows.push(
+                control(("effort", i), if o.selected { format!("{name} · Selected") } else { name.to_owned() }, cx)
+                    .text_color(c.text)
+                    .h(metrics.control_height() - px(1.))
+                    .aria_selected(o.selected)
+                    .aria_disabled(refused.is_some())
+                    .when(fire, |v| v.child(effort::flame().text_size(px(15.)).text_color(c.warning)))
+                    .child(name)
+                    .child(space())
+                    .when(o.default && !o.selected && !narrow, |v| v.child(div().text_color(c.text_faint).text_size(metrics.text_xs).child("Default")))
+                    .when(o.selected, |v| v.bg(c.hover).font_weight(FontWeight::MEDIUM).child(icon(ic::CHECK).text_size(px(15.)).text_color(c.accent)))
+                    .when_some(refused, |v, why| v.opacity(0.6).tooltip(Tooltip::text(why)))
+                    .when(refused.is_none() && !o.selected, |v| {
+                        v.on_click(cx.listener(move |this, _, w, cx| this.choose_effort(id, o.stored.clone(), w, cx)))
+                    })
+                    .into_any_element(),
+            );
+        }
+        rows
+    }
+
     fn reasoning(&self, a: &AgentInfo, p: &Picker, current: Option<&ModelAccount>, narrow: bool, cx: &Context<Self>) -> AnyElement {
         let c = &cx.theme().colors;
         let s = self.store.read(cx);
@@ -1609,16 +1653,19 @@ impl ChatWidget {
         } else {
             let faint = |text: &'static str| div().p(px(8.)).text_color(c.text_muted).child(text);
             let note = |text: String| div().px(px(8.)).pb(px(6.)).text_size(metrics.text_xs).text_color(c.text_faint).child(text);
+            // With Pragma among them the choices are rows for every model, so that there is always a way back from it.
+            let options = self.effort_options(a, cx);
+            let pragma = options.iter().any(|o| o.is_pragma());
             match model {
+                None if pragma => {}
                 None => body = body.child(faint("No options for this model.")),
                 Some(m) => {
                     let id = a.id;
-                    let (provider, model_id) = (a.spec.provider.clone(), a.spec.model.clone());
-                    match effort_section(&reasoning_of(m), a.spec.reasoning_effort.as_deref()) {
+                    match effort_section(&reasoning_of(m), self.effort_of(a)) {
                         EffortSection::None => body = body.child(faint("This model doesn't reason.")),
                         EffortSection::Always => body = body.child(faint("Always thinking.")),
                         // A switch-only model: Off and On are one row.
-                        EffortSection::Thinking { on, stored } => {
+                        EffortSection::Thinking { on, stored } if !pragma => {
                             body = body.child(
                                 control("thinking", if on { "Thinking · On" } else { "Thinking · Off" }, cx)
                                     .role(Role::Switch)
@@ -1632,59 +1679,46 @@ impl ChatWidget {
                                     .child(space())
                                     .child(Switch::new("thinking-switch", on))
                                     .when(!can, |v| v.opacity(0.6).tooltip(Tooltip::text("Changing the reasoning effort isn't available yet")))
-                                    .when(can, |v| {
-                                        v.on_click(cx.listener(move |this, _, _, cx| {
-                                            this.configure(id, provider.clone(), model_id.clone(), stored.clone(), None, cx)
-                                        }))
-                                    }),
+                                    .when(can, |v| v.on_click(cx.listener(move |this, _, w, cx| this.choose_effort(id, stored.clone(), w, cx)))),
                             );
                         }
-                        EffortSection::Levels(rows) => {
-                            for (i, r) in rows.into_iter().enumerate() {
-                                let (provider, model_id, name) = (provider.clone(), model_id.clone(), r.label);
-                                body = body.child(
-                                    control(("effort", i), if r.selected { format!("{name} · Selected") } else { name.to_owned() }, cx)
-                                        .text_color(c.text)
-                                        .h(metrics.control_height() - px(1.))
-                                        .aria_selected(r.selected)
-                                        .aria_disabled(!can)
-                                        .child(name)
-                                        .child(space())
-                                        .when(r.default && !r.selected && !narrow, |v| v.child(div().text_color(c.text_faint).text_size(metrics.text_xs).child("Default")))
-                                        .when(r.selected, |v| v.bg(c.hover).font_weight(FontWeight::MEDIUM).child(icon(ic::CHECK).text_size(px(15.)).text_color(c.accent)))
-                                        .when(!can, |v| v.opacity(0.6).tooltip(Tooltip::text("Changing the reasoning effort isn't available yet")))
-                                        .when(can && !r.selected, |v| {
-                                            v.on_click(cx.listener(move |this, _, _, cx| {
-                                                this.configure(id, provider.clone(), model_id.clone(), r.stored.clone(), None, cx)
-                                            }))
-                                        }),
-                                );
-                            }
+                        EffortSection::Levels(rows) if !pragma => {
+                            let rows = rows
+                                .into_iter()
+                                .map(|r| effort::EffortOption { label: r.label, selected: r.selected, default: r.default, stored: r.stored, blocked: None })
+                                .collect();
+                            body = body.children(self.effort_rows(id, rows, can, narrow, cx));
                         }
-                    }
-                    if let Some(fast) = &m.caps.fast {
-                        let on = fast_on(&a.spec.tuning, Some(m));
-                        let agent = a.clone();
-                        body = body
-                            .child(div().flex_none().h(px(1.)).mx(px(2.)).my(px(5.)).bg(c.border))
-                            .child(
-                                control("fast", if on { "Fast · On" } else { "Fast · Off" }, cx)
-                                    .role(Role::Switch)
-                                    .aria_toggled(on.into())
-                                    .aria_disabled(!can)
-                                    .h(metrics.control_height())
-                                    .gap(px(8.))
-                                    .text_color(c.text)
-                                    .child(icon(ic::BOLT).text_size(px(15.)).text_color(if on { c.warning } else { c.text_muted }))
-                                    .child("Fast")
-                                    .child(space())
-                                    .child(Switch::new("fast-switch", on))
-                                    .when(!can, |v| v.opacity(0.6).tooltip(Tooltip::text("Changing the speed isn't available yet")))
-                                    .when(can, |v| v.on_click(cx.listener(move |this, _, _, cx| this.set_speed(&agent, !on, cx)))),
-                            )
-                            .when_some(fast.note.clone().filter(|n| !n.trim().is_empty()), |b, n| b.child(note(n)));
+                        EffortSection::Thinking { .. } | EffortSection::Levels(_) => {}
                     }
                 }
+            }
+            if pragma {
+                body = body.children(self.effort_rows(a.id, options, can, narrow, cx));
+            }
+            if let Some(m) = model
+                && let Some(fast) = &m.caps.fast
+            {
+                let on = fast_on(&a.spec.tuning, Some(m));
+                let agent = a.clone();
+                body = body
+                    .child(div().flex_none().h(px(1.)).mx(px(2.)).my(px(5.)).bg(c.border))
+                    .child(
+                        control("fast", if on { "Fast · On" } else { "Fast · Off" }, cx)
+                            .role(Role::Switch)
+                            .aria_toggled(on.into())
+                            .aria_disabled(!can)
+                            .h(metrics.control_height())
+                            .gap(px(8.))
+                            .text_color(c.text)
+                            .child(icon(ic::BOLT).text_size(px(15.)).text_color(if on { c.warning } else { c.text_muted }))
+                            .child("Fast")
+                            .child(space())
+                            .child(Switch::new("fast-switch", on))
+                            .when(!can, |v| v.opacity(0.6).tooltip(Tooltip::text("Changing the speed isn't available yet")))
+                            .when(can, |v| v.on_click(cx.listener(move |this, _, _, cx| this.set_speed(&agent, !on, cx)))),
+                    )
+                    .when_some(fast.note.clone().filter(|n| !n.trim().is_empty()), |b, n| b.child(note(n)));
             }
         }
         let summary = row()

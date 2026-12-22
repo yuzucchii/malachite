@@ -36,6 +36,9 @@
 //!   Flash, the vision helper") or the fix. The agent's capabilities are asked once per agent, model and
 //!   capability revision ([`AppStore::resolve_for_agent`]).
 //!
+//! * The effort slider in the control row, or the chip that opens it, and the question before an agent goes to Pragma
+//!   (`composer/effort.rs`).
+//!
 //! Keyboard: while suggestions are shown, up / down move, enter or tab
 //! accept and escape hides them (captured before the text area sees them).
 //! ⌘⇧M opens the model picker, ⌘/ the prompt library, ⌘⇧D the delivery
@@ -44,6 +47,8 @@
 //! [`StoreState::mention_candidates`]: mlc_ui_state::StoreState::mention_candidates
 
 mod assist;
+// The effort slider and the question before Pragma.
+mod effort;
 // Popups that hang from the box or from a button in it.
 mod hang;
 mod picker;
@@ -324,6 +329,7 @@ pub(super) struct Compose {
     search: Entity<TextInput>,
     picker: Option<picker::Picker>,
     popover: assist::Popover,
+    effort: effort::EffortUi,
     /// Delivery route per room (Serial when absent).
     routes: HashMap<Room, queue::Route>,
     /// Bounds of the model trigger (the picker hangs from it).
@@ -398,6 +404,7 @@ impl Compose {
             search,
             picker: None,
             popover: Default::default(),
+            effort: effort::EffortUi::new(cx),
             routes: HashMap::new(),
             anchor: Default::default(),
             list_scroll: ScrollHandle::new(),
@@ -899,6 +906,7 @@ impl ChatWidget {
     pub(super) fn switch_draft(&mut self, old: Option<Room>, new: Option<Room>, cx: &mut Context<Self>) {
         self.compose.picker = None;
         self.compose.popover.close();
+        self.compose.effort.close();
         if old == new {
             return;
         }
@@ -1019,7 +1027,7 @@ impl ChatWidget {
     /// (`None` when hidden). First match wins: an `@name` being typed, the
     /// line's `/` commands, then `#` references and `/` prompts.
     pub fn suggestions(&self, cx: &App) -> Option<Suggestions> {
-        if self.assist.dismissed || self.room.is_none() || self.compose.picker.is_some() || self.compose.popover.panel.is_some() {
+        if self.assist.dismissed || self.room.is_none() || self.compose.picker.is_some() || self.compose.popover.panel.is_some() || self.compose.effort.is_open() {
             return None;
         }
         let c = self.composer.read(cx);
@@ -2142,6 +2150,8 @@ impl ChatWidget {
             self.compose.picker = None;
         } else if self.compose.popover.panel.is_some() {
             self.compose.popover.close();
+        } else if self.compose.effort.is_open() {
+            self.compose.effort.close();
         } else {
             return false;
         }
@@ -2193,7 +2203,7 @@ impl ChatWidget {
         let enqueue = !disabled && self.room.is_some_and(|r| self.queue_engaged(r, text, cx));
         let stop = busy && empty && !attaching;
         let focused = self.composer.read(cx).is_focused(window);
-        let open = self.compose.picker.is_some() || self.compose.popover.panel.is_some() || suggestions.is_some();
+        let open = self.compose.picker.is_some() || self.compose.popover.panel.is_some() || self.compose.effort.is_open() || suggestions.is_some();
         let show_tips = !open;
         let compact = self.compact_header;
         let short = self.compact_height;
@@ -2207,21 +2217,45 @@ impl ChatWidget {
 
         let side = px(if compact { 8. } else { 14. });
         let gap = px(if compact { 2. } else { 5. });
-        let model = delivery.as_ref().map(|a| self.model_trigger(a, show_tips, window, cx));
+        let effort = delivery.as_ref().and_then(|a| self.effort_view(a, cx)).map(|view| {
+            let widths = view.widths(window, cx);
+            (view, widths)
+        });
+        // The effort is named once: on the model button only when it has no control of its own.
+        let model = delivery.as_ref().map(|a| self.model_trigger(a, effort.is_none(), show_tips, window, cx));
+        // What the model's name wants beyond its first letters.
+        let model_more = model.as_ref().map_or(px(0.), |(_, _, more)| *more);
         let model_least = match &model {
-            Some((_, least)) => *least,
+            Some((_, least, _)) => *least,
             // The recipients: an icon and the start of a word.
             None if has_room && route.mode != QueueMode::Serial => px(80.),
             None => px(0.),
         };
         // What the row has left when everything that always shows has the width it needs.
-        let (named, with_tokens) = {
+        let (named, with_tokens, effort_form) = {
             let (xs, sm) = (t.metrics.text_xs, t.metrics.text_sm);
             let mode = agent.map(|a| mode_widths(a.spec.permission_mode, xs, window));
             let offline = if connected { px(0.) } else { text_width("Not connected", sm, FontWeight::NORMAL, window) + gap };
-            let always = px(ATTACH_BUTTON + PROMPT_BUTTON + CONTROL_ROW) + mode.map_or(px(0.), |(icon, _)| icon + gap) + model_least + offline + gap * 4.;
+            let always = px(ATTACH_BUTTON + PROMPT_BUTTON + CONTROL_ROW) + mode.map_or(px(0.), |(icon, _)| icon + gap) + model_least + offline + gap * 4.
+                + effort.as_ref().map_or(px(0.), |(_, e)| e.icon + gap);
             let tokens = tokens.as_ref().map_or(px(0.), |text| text_width(text, sm, FontWeight::NORMAL, window) + gap);
-            optional_controls(pane.width - side * 2. - px(2.) - always, mode.map_or(px(0.), |(_, name)| name), tokens)
+            let mode = mode.map_or(px(0.), |(_, name)| name);
+            let mut room = pane.width - side * 2. - px(2.) - always;
+            // The slider when the names of the mode and the model still fit beside it, else the chip with the level's
+            // name, else its icon.
+            let mut form = effort::EffortForm::Icon;
+            if let Some((_, e)) = &effort {
+                if e.slider - e.icon + mode + model_more <= room {
+                    form = effort::EffortForm::Slider;
+                    // The model's name keeps its place too: the token count goes first.
+                    room -= e.slider - e.icon + model_more;
+                } else if e.word <= room {
+                    form = effort::EffortForm::Word;
+                    room -= e.word;
+                }
+            }
+            let (named, with_tokens) = optional_controls(room, mode, tokens);
+            (named, with_tokens, form)
         };
         let mode_chip = agent.map(|a| self.mode_chip(a, "chat-mode-chip-composer", named, cx));
 
@@ -2254,7 +2288,10 @@ impl ChatWidget {
             )
             .children(tokens.filter(|_| with_tokens).map(|text| div().flex_none().debug_selector(|| "chat-tokens".into()).child(Label::faint(text).small())))
             .when(!connected, |d| d.child(Label::new("Not connected").color(LabelColor::Danger).small().truncate()));
-        if let Some((button, _)) = model {
+        if let Some((view, widths)) = &effort {
+            controls = controls.child(self.effort_control(view, effort_form, widths, show_tips, cx));
+        }
+        if let Some((button, ..)) = model {
             let anchor = self.compose.anchor.clone();
             controls = controls.child(
                 div()
@@ -2387,15 +2424,16 @@ impl ChatWidget {
     }
 
     /// The popovers over the window: the prompt library and the delivery panel, which hang from the card, and the model
-    /// picker, which hangs from its button. Built once the card and the button have their places in this frame.
+    /// picker and the effort's popover, which hang from their buttons. Built once the card and the buttons have their places
+    /// in this frame.
     fn render_popups(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        if self.compose.picker.is_none() && self.compose.popover.panel.is_none() {
+        if self.compose.picker.is_none() && self.compose.popover.panel.is_none() && !self.compose.effort.is_open() {
             return None;
         }
         let chat = cx.entity();
         let popups = hang::once_laid_out(move |window, cx| {
             chat.update(cx, |this, cx| {
-                this.assist_panel(window, cx).or_else(|| {
+                this.assist_panel(window, cx).or_else(|| this.effort_panel(window, cx)).or_else(|| {
                     let agent = this.delivery_agent(cx).cloned()?;
                     this.picker_view(&agent, window, cx)
                 })
