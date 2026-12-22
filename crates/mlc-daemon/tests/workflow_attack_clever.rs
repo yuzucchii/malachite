@@ -287,8 +287,8 @@ async fn a_look_at_replaced_work_does_not_judge_the_new_work() {
     fx.team.open("new");
     let (w, report) = fx.ended().await;
     assert_eq!(fx.on("boss", "api.txt").await.as_deref(), Some("right\n"), "{report}");
-    assert_ne!(old, TaskState::Running, "the look at the old work went on");
     assert_eq!(w.spend.agents, 4, "a defect of the old work sent the new agent back: {report}");
+    assert_ne!(old, TaskState::Running, "the look at the old work went on");
     fx.daemon.shutdown().await;
 }
 
@@ -377,5 +377,85 @@ async fn a_list_whose_source_was_skipped_is_not_an_empty_list() {
     let (w, report) = fx.ended().await;
     assert_eq!(w.spend.agents, 1, "{report}");
     assert!(!report.contains("reported no items"), "`find` never reported a list: {report}");
+    fx.daemon.shutdown().await;
+}
+
+/// The orchestrator adds a phase while fresh agents look at the whole: what they prove is not forgotten over it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_plan_that_grows_during_the_last_review_forgets_no_finding() {
+    let team = Team::new(
+        vec![
+            ("api", vec![write("api.txt", "wrong\n"), finish("Wrote api.txt.")]),
+            ("break-it-in-every-way", vec![look(), bad("api.txt says wrong", "api.txt:1").after("grown")]),
+            ("more", vec![write("more.txt", "more\n"), finish("Wrote more.txt.")]),
+            ("break-it-in-every-way-2", vec![look(), rules(&[("F1", "open")])]),
+            ("fix-api", vec![put("api.txt", "right"), claims(&[("F1", "fixed")])]),
+            ("break-it-in-every-way-3", vec![look(), rules(&[("F1", "fixed")])]),
+        ],
+        vec![],
+    );
+    let fx = project(team, &[]).await;
+    fx.start(WorkflowSpec { review: one_angle(), ..plan(vec![phase("p1", vec![task("api")])]) }).await.unwrap();
+    fx.when("it looks", |t| !t.results("break-it-in-every-way").is_empty()).await;
+    let o = fx.tool("steer_workflow", json!({"phases": [phase("p2", vec![task("more")])]})).await;
+    assert!(!o.is_error, "{}", o.output);
+    fx.team.open("grown");
+    let (w, report) = fx.ended().await;
+    assert_eq!((w.state, w.spend.agents), (WorkflowState::Done, 6), "{:?}\n{report}", fx.workers().await);
+    assert_eq!((fx.on("boss", "api.txt").await.as_deref(), fx.on("boss", "more.txt").await.as_deref()), (Some("right\n"), Some("more\n")), "{report}");
+    assert!(!report.contains("OPEN"), "{report}");
+    fx.daemon.shutdown().await;
+}
+
+/// Who rules on the requirements only talks, the repairer gives up, and a worker changed what was not its own: the end
+/// comes, and the report says each of it and claims nothing else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_report_says_what_nobody_did() {
+    let team = Team::new(
+        vec![
+            ("api", vec![bash("echo wrong > api.txt; echo mine > shared.txt"), finish("Wrote api.txt and nothing else.")]),
+            ("break-it-in-every-way", vec![look(), bad("api.txt says wrong", "api.txt:1")]),
+            ("as-asked", talks()),
+            ("as-asked#2", talks()),
+            ("fix-api", vec![look(), finish("FAILED: nobody can know what is right.")]),
+        ],
+        vec![],
+    );
+    let fx = project(team, &[]).await;
+    let api = TaskSpec { writes: Some(vec!["api.txt".into()]), ..task("api") };
+    fx.start(WorkflowSpec { requirements: vec!["The api is right.".into()], review: one_angle(), ..plan(vec![phase("p1", vec![api])]) }).await.unwrap();
+    let (w, report) = fx.ended().await;
+    assert_eq!(w.spend.agents, 5, "{:?}\n{report}", fx.workers().await);
+    assert!(w.tasks().all(|t| t.ask.is_none()) && !fx.told().await.iter().any(|t| t.contains("needs you")), "nobody is asked about agents the engine added");
+    for words in ["1 proven defect is still OPEN", "R1 was checked by nobody", "also changed `shared.txt` outside its task", "nobody can know what is right", "0 of 1 shown to be met"] {
+        assert!(report.contains(words), "{words:?} is missing: {report}");
+    }
+    fx.daemon.shutdown().await;
+}
+
+/// An agent denies a real defect to the end: after the last look nothing is merged, and the orchestrator is asked once, with
+/// what stands. The next agent is told, does it right, and is looked at again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_that_denies_everything_is_replaced_by_decision() {
+    let open = || vec![look(), rules(&[("F1", "open")])];
+    let team = Team::new(
+        vec![
+            ("api", vec![write("api.txt", "wrong\n"), finish("Perfect."), claims(&[("F1", "refuted")]), claims(&[("F1", "refuted")]), claims(&[("F1", "fixed")])]),
+            ("check-api", vec![look(), bad("api.txt says wrong", "api.txt:1")]),
+            ("check-api-2", open()),
+            ("check-api-3", open()),
+            ("api#2", vec![write("api.txt", "right\n"), finish("Wrote it anew.")]),
+            ("check-api-4", vec![look(), rules(&[("F1", "fixed")])]),
+        ],
+        vec![("needs you", vec![call("steer_workflow", json!({"decide": [{"task": "api", "do": "retry", "note": "The file has to say right."}]}))])],
+    );
+    let fx = project(team, &[]).await;
+    fx.start(unseen(vec![looked_at(vec![task("api")])])).await.unwrap();
+    let (w, report) = fx.ended().await;
+    assert_eq!((w.state, w.spend.agents, fx.on("boss", "api.txt").await.as_deref()), (WorkflowState::Done, 6, Some("right\n")), "{report}");
+    let asked: Vec<String> = fx.told().await.into_iter().filter(|t| t.contains("needs you")).collect();
+    assert!(asked.len() == 1 && asked[0].contains("F1 [blocker]"), "{asked:#?}");
+    let brief = &fx.team.briefs("api")[1];
+    assert!(brief.contains("The file has to say right.") && brief.contains("F1 [blocker]") && brief.contains("Its work is not in your copy"), "{brief}");
     fx.daemon.shutdown().await;
 }
