@@ -4,8 +4,9 @@
 //!   nothing but a clock. Every tongue and ember is dealt anew from a hash each time it is reborn, and tongues are
 //!   reborn out of step, so there is no loop to notice.
 //! * A tongue is one outline: a foot on the track, a waist, a tip pulled about by noise that travels upwards. All tongues
-//!   are drawn once per shell of [`Shell`], from the wide, dim, red one to the small white-hot one; stacked they read
+//!   are drawn once per shell, from the wide, dim, red one to the small white-hot one; stacked they read
 //!   as a soft body of flame. A shell is a single path, so a frame costs [`SHELLS`] paths, two shadows and a few quads.
+//! * The track itself glows like a coal under the flames, which hides their feet and ties them into one fire.
 //! * The fire starts at the thumb and spreads to the start of the track as `intensity` rises, and dies back the same way.
 
 use std::f32::consts::TAU;
@@ -19,9 +20,9 @@ use gpui::{
 pub(crate) const FIRE_RISE: f32 = 34.;
 
 /// Distance between the feet of neighbouring tongues.
-const PITCH: f32 = 5.;
+const PITCH: f32 = 4.;
 /// Points along each side of a tongue.
-const STEPS: usize = 7;
+const STEPS: usize = 6;
 const SHELLS: usize = 7;
 const EMBERS: u32 = 16;
 
@@ -55,6 +56,7 @@ pub(crate) fn paint_fire(
     for shell in 0..SHELLS {
         paint_shell(&bed, &tongues, shell as f32 / (SHELLS - 1) as f32, dark, window);
     }
+    paint_coal(&bed, dark, window);
     paint_embers(&bed, dark, window);
 }
 
@@ -75,12 +77,15 @@ impl Bed {
         smooth((self.intensity * 1.7 - away * 0.9) / 0.8)
     }
 
+    /// The length of track, counted from the thumb, that is alight.
+    fn lit(&self) -> f32 { (self.right - self.left) * (self.intensity * 1.9 - 0.12).clamp(0., 1.) }
+
     /// How tall flames stand at `x` before chance: low at the start of the track, a blaze around the thumb.
     fn height(&self, x: f32) -> f32 {
         let along = ((x - self.left) / (self.right - self.left).max(60.)).clamp(0., 1.);
         let near = (-((x - self.right) / 17.).powi(2)).exp();
         let gust = 0.72 + 0.56 * noise(x * 0.035 - self.time * 0.5, self.time * 1.1);
-        (8. + 5. * along + 10. * near) * gust * self.heat(x)
+        (10. + 6. * along + 8. * near) * gust * self.heat(x)
     }
 }
 
@@ -107,7 +112,10 @@ fn tongues(bed: &Bed) -> Vec<Tongue> {
         let (turn, age) = (clock.floor() as i32 as u32, clock.fract());
         let deal = |n: u32| hash(slot.wrapping_mul(7919) ^ turn.wrapping_mul(104_729), n);
 
-        let x = (seat + (deal(3) - 0.5) * PITCH * 1.6).max(bed.left);
+        let x = seat + (deal(3) - 0.5) * PITCH * 1.6;
+        if x < bed.left + 3. {
+            continue;
+        }
         // Quick to leap up, slower to go; a third tear off at the end and burn out in the air.
         let grow = smooth(age / 0.38);
         let fade = 1. - smooth((age - 0.55) / 0.45);
@@ -163,7 +171,7 @@ fn outline(path: &mut PathBuilder, tongue: &Tongue, height: f32, girth: f32, tim
         let rise = s * height;
         let bend = noise(tongue.seed + tongue.x * 0.03, rise * 0.085 - time * 2.6) - 0.5;
         let middle = tongue.x + tongue.lean * rise + bend * 2. * sway * (rise / tongue.height).powf(1.25);
-        let width = girth * (0.72 + 1.1 * s) * (1. - s).powf(1.15) * 1.12;
+        let width = girth * (0.95 + 0.85 * s) * (1. - s).powf(1.15);
         let y = px(tongue.foot - rise);
         left[step] = point(px(middle - width), y);
         right[step] = point(px(middle + width), y);
@@ -185,7 +193,7 @@ fn outline(path: &mut PathBuilder, tongue: &Tongue, height: f32, girth: f32, tim
         path.curve_to(mid(right[step], right[step - 1]), right[step]);
     }
     path.line_to(right[0]);
-    let belly = point(px(tongue.x), px(tongue.foot + girth * 1.1));
+    let belly = point(px(tongue.x), px(tongue.foot + girth * 0.8));
     path.curve_to(left[0], belly);
     path.close();
 }
@@ -217,8 +225,7 @@ fn paint_glow(bed: &Bed, dark: bool, window: &mut Window) {
     let flicker = 0.78 + 0.44 * noise(bed.time * 5.3, 9.5);
     let power = bed.intensity * flicker;
     let strength = if dark { 1. } else { 0.6 };
-    // The lit part of the track grows with the fire.
-    let lit = (bed.right - bed.left) * smooth(bed.intensity * 1.6);
+    let lit = bed.lit();
     let glow = |r: f32, g: f32, b: f32, a: f32, blur: f32, rise: f32| BoxShadow {
         color: Rgba { r, g, b, a: (a * power * strength).min(1.) }.into(),
         offset: point(px(0.), px(-rise)),
@@ -230,6 +237,21 @@ fn paint_glow(bed: &Bed, dark: bool, window: &mut Window) {
     window.paint_drop_shadows(along, Corners::all(px(bed.half + 3.)), &[glow(0.98, 0.3, 0.04, 0.42, 9., 5.)]);
     let around = Bounds::new(point(px(bed.right - 11.), px(bed.base - 11.)), size(px(22.), px(22.)));
     window.paint_drop_shadows(around, Corners::all(px(11.)), &[glow(1., 0.48, 0.08, 0.6, 12., 6.)]);
+}
+
+/// The glowing track: deep red where the fire has just arrived, yellow by the thumb, breathing a little.
+fn paint_coal(bed: &Bed, dark: bool, window: &mut Window) {
+    let lit = bed.lit();
+    if lit < 1. {
+        return;
+    }
+    let breath = 0.85 + 0.15 * noise(bed.time * 2.1, 41.5);
+    let arrived = smooth((bed.intensity - 0.5) / 0.5);
+    let cool = Rgba { r: if dark { 0.85 } else { 0.92 }, g: 0.2 + 0.1 * breath, b: 0.03, a: arrived };
+    let hot = Rgba { r: 1., g: 0.72 * breath, b: 0.24 * breath, a: smooth(bed.intensity * 3.) };
+    let bar = Bounds::new(point(px(bed.right - lit), px(bed.base - bed.half)), size(px(lit), px(bed.half * 2.)));
+    let glow = linear_gradient(90., linear_color_stop(cool, 0.), linear_color_stop(hot, 1.));
+    window.paint_quad(fill(bar, glow).corner_radii(px(bed.half)));
 }
 
 /// Sparks torn off the flames: they rise, curl, cool from yellow to red and go out.
