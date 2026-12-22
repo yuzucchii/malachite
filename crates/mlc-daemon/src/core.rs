@@ -233,6 +233,13 @@ impl Core {
                         None => l.msg.apply(delta),
                     }
                     l.dirty |= !matches!(delta, PartDelta::Reasoning { .. }) || l.msg.parts.len() != parts;
+                    // What a tool did cannot wait for the next checkpoint: after a crash the agent would do it again.
+                    if matches!(delta, PartDelta::Push { part: Part::ToolResult { .. } }) {
+                        match self.store.upsert_message(&l.msg) {
+                            Ok(_) => l.dirty = false,
+                            Err(e) => tracing::warn!("store message {id:?} after a tool: {e}"),
+                        }
+                    }
                 }
             }
             Event::MessageFinished { id, status, .. } => {
@@ -320,6 +327,22 @@ impl Core {
             let _ = self.bus.send(e);
         }
         drop(order);
+    }
+
+    /// The bookkeeping of an agent (`AgentMeta`: spend, statistics, a hold) changed: tell the clients. Its record is not
+    /// written, because its state is the actor's to write: a copy of it read here can be older than the stop that was
+    /// recorded meanwhile, and the agent would be stored as online without an actor and brought back at the next start.
+    pub(crate) fn publish_meta(&self, agent: AgentId) {
+        let mut sent: Option<AgentState> = None;
+        // Its state changed while this went out: the last word is the true one.
+        for _ in 0..4 {
+            let Ok(info) = self.agent_info(agent) else { return };
+            if sent.as_ref() == Some(&info.state) {
+                return;
+            }
+            sent = Some(info.state.clone());
+            let _ = self.bus.send(Event::AgentUpserted(info));
+        }
     }
 
     /// The cards in `running` that still wait for the owner.
@@ -508,11 +531,15 @@ impl Core {
 
     /// Deny the pending permission requests of `agents` in `category` without
     /// a human (`reason` shows on the card): their work was cancelled, cleared
-    /// or removed. A turn waiting on one gets the denial at once. Returns how
-    /// many were denied.
+    /// or removed. A turn waiting on one gets the denial at once. Their turns
+    /// are cancelled first: a turn that gets a denial while it runs asks its
+    /// model what to do next. Returns how many were denied.
     pub fn deny_pending_of(&self, category: CategoryId, agents: &[AgentId], reason: &str) -> usize {
         if agents.is_empty() {
             return 0;
+        }
+        for rt in agents.iter().filter_map(|a| self.agent_rt(*a)) {
+            rt.handle.cancel();
         }
         let pending = match self.store.list_pending_permissions(Some(category)) {
             Ok(p) => p,

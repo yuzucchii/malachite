@@ -177,8 +177,9 @@ impl Daemon {
         defaults::start(&core);
         catalog::start(&core); // providers §4: the OpenRouter catalog refresh
         skills::start(&core); // skills: staging cleanup, held-card recovery, owed deliveries
+        let workflows = workflow::find(&core); // before anybody works again: a worker's finish belongs to its workflow
         resume::continue_cut_short(&core, &interrupted);
-        workflow::start(&core); // workflows: goes on where a restart cut them (after the cut-short workers were told to continue)
+        workflow::start(&core, workflows); // goes on where a restart cut them (after the cut-short workers were told to continue)
         watch::start(&core); // autonomy §2.3: the event loop and tick of watches, goals and nudges
         approvals::start(&core); // autonomy §5.3: prompts past their deadline take the recommended option
         let gc_sched = gc::start(&core);
@@ -245,8 +246,12 @@ fn acquire_data_lock(data_dir: &Path) -> anyhow::Result<std::fs::File> {
 async fn teardown(core: &Arc<Core>) {
     tracing::info!("mlcd shutting down");
     core.shutting_down.store(true, Ordering::SeqCst);
-    resume::note(core);
+    // From here on no agent starts and none is handed a message (`Core::start_actor`, `Core::deliver`). The workflows
+    // finish the step they are in first: a worker made now is written down, and starts with the next mlcd.
+    workflow::stopped(core).await;
+    let working = resume::note(core);
     core.stop_agents_where(|_| true).await;
+    resume::note_cut(core, &working);
     subzero::stop(core);
     let c = core.clone();
     let _ = tokio::task::spawn_blocking(move || c.checkpoint_live()).await;

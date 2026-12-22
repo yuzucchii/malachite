@@ -306,6 +306,20 @@ impl AgentEnv for DaemonEnv {
         tracing::info!("agent {} stopped with {} message(s) not yet taken; they can be delivered again", ctx.agent, messages.len());
     }
 
+    fn notice_taken(&self, ctx: &AgentCtx, message: MessageId, text: &str) { crate::resume::notice_taken(&self.core, ctx.agent, message, text) }
+
+    async fn notices_taken(&self, ctx: &AgentCtx) -> Vec<MessageId> { crate::resume::notices(&self.core, ctx.agent) }
+
+    async fn is_unrecorded(&self, ctx: &AgentCtx, rel: &str) -> bool {
+        let (root, path, cat, branch) = (ctx.workdir.clone(), rel.to_string(), self.core.cat_rt(ctx.category), ctx.branch.clone());
+        tokio::task::spawn_blocking(move || {
+            // A file the branch has already is recorded whatever the ignore files say.
+            mlc_vcs::is_ignored(&root, &path) && !cat.is_ok_and(|c| c.repo.head(&branch).and_then(|h| c.repo.list_files(&h)).is_ok_and(|all| all.contains(&path)))
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     fn delegates(&self) -> Vec<String> { crate::delegate::available(&self.core) }
 
     async fn session_env(&self, ctx: &AgentCtx) -> (Vec<(String, String)>, Vec<PathBuf>) {

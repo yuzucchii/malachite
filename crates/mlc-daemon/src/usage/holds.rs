@@ -424,14 +424,28 @@ pub(super) fn spawn_resumes(core: &Arc<Core>, agents: Vec<AgentId>, owner: bool)
     }
     let core = core.clone();
     tokio::spawn(async move {
-        for (i, agent) in agents.iter().enumerate() {
+        // Those with nothing to go on with (off, or idle when the hold came) ask no model: their holds end at once, and
+        // nobody waits for them.
+        let (wakes, rest): (Vec<AgentId>, Vec<AgentId>) = agents.into_iter().partition(|a| wakes(&core, *a));
+        let one = |agent: AgentId| {
+            resume_agent(&core, agent, owner);
+            inner(&core).resuming.remove(&agent);
+        };
+        rest.into_iter().for_each(one);
+        for (i, agent) in wakes.into_iter().enumerate() {
             if i > 0 {
                 tokio::time::sleep(Duration::from_millis(usage::RESUME_STAGGER_MS)).await;
             }
-            resume_agent(&core, *agent, owner);
-            inner(&core).resuming.remove(agent);
+            one(agent);
         }
     });
+}
+
+/// Ending the agent's hold starts a turn: it runs, and is owed a "continue" or has messages waiting.
+fn wakes(core: &Core, agent: AgentId) -> bool {
+    let on = takes(core, agent).is_some();
+    let g = inner(core);
+    on && (g.owed.contains(&agent) || g.later.contains_key(&agent) || g.agents.get(&agent).is_some_and(|h| !h.queued.is_empty()))
 }
 
 /// The agent's actor runs and may start a turn now (not while mlcd is quiesced).
@@ -468,7 +482,7 @@ fn resume_agent(core: &Core, agent: AgentId, owner: bool) {
     };
     persist(core, agent);
     let Ok(info) = core.agent_info(agent) else { return };
-    core.publish(Event::AgentUpserted(info.clone()));
+    core.publish_meta(agent);
     let Some(rt) = rt else {
         if owed || !hold.queued.is_empty() {
             post(core, info.category, info.room, &offline_notice(&info.spec.name, owner, owed, hold.queued.len()));
@@ -581,7 +595,7 @@ fn cancel_agent(core: &Core, agent: AgentId) {
         core.dispatched.release(*m, agent);
     }
     let Ok(info) = core.agent_info(agent) else { return };
-    core.publish(Event::AgentUpserted(info.clone()));
+    core.publish_meta(agent);
     let text = match dropped.len() {
         0 => return,
         1 => "Hold ended without continuing: the message that came meanwhile was not handed over (it stays here).".to_string(),
@@ -739,7 +753,10 @@ fn describe_in(name: &str, h: &UsageHold, now: u64, offset: &impl Fn(u64) -> i64
         HoldReason::SpendCap => format!("{who}: {}. Raise its cap, then resume it.", h.note.as_deref().unwrap_or("Stopped at its spending cap")),
         HoldReason::PauseOnWarning => format!("{who} is paused near {} (pause on warning){}", limit_name(h), when(h, now, offset)),
         HoldReason::LimitReached => format!("{who} is waiting for {}{}", limit_name(h), when(h, now, offset)),
-        HoldReason::Other => format!("{who} is on hold{}", when(h, now, offset)),
+        HoldReason::Other => match (&h.note, resumes(h, now, offset)) {
+            (Some(note), Some(r)) => format!("{who} is paused: {note}; it goes on by itself {r}."),
+            _ => format!("{who} is on hold{}", when(h, now, offset)),
+        },
     }
 }
 

@@ -13,7 +13,8 @@
 //! **The record** is the setting `workflow.<id>` ([`Record`]). It is written before every action that must not happen
 //! twice (a worker is recorded before it gets its task, the report before it is posted), so a restarted mlcd goes on
 //! where the last one stopped ([`start`]) and never runs a finished task again. Every write that changes the status
-//! publishes `Event::WorkflowChanged`.
+//! publishes `Event::WorkflowChanged`. The plan never changes and can be large, so it is stored once, as
+//! `workflow_spec.<id>`, and not with every step.
 //!
 //! Locks: [`Live::rec`] is held for a change and its write, never across an await.
 
@@ -29,9 +30,16 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 /// The settings key of a record is this and the workflow's id.
 const PREFIX: &str = "workflow.";
+/// The settings key of a workflow's plan is this and its id.
+const SPEC_PREFIX: &str = "workflow_spec.";
+/// `Record::cancelled_why` when a person stopped it.
+const BY_THE_OWNER: &str = "by the owner";
+/// How long a stop waits for the loops to finish the step they are in.
+const STOP_WAIT: Duration = Duration::from_secs(3);
 /// Finished records kept per project.
 const KEEP: usize = 50;
 /// A task that names no effort runs at this one.
@@ -46,9 +54,14 @@ const SUMMARY_CHARS: usize = 2_000;
 struct Record {
     v: u32,
     status: WorkflowStatus,
-    spec: WorkflowSpec,
+    /// Kept under a key of its own ([`spec_key`]).
+    #[serde(skip)]
+    spec: Arc<WorkflowSpec>,
     /// The orchestrator.
     owner: AgentId,
+    /// Its room: the report belongs there also when the agent is gone.
+    #[serde(default)]
+    room: Option<Room>,
     /// The model of every worker.
     provider: ProviderId,
     model: String,
@@ -64,12 +77,28 @@ struct Record {
     /// The merge of a worker's branch that waits for a decision.
     #[serde(default)]
     merge: Option<Merging>,
+    /// Merges that still wait although the workflow has ended or given them up. They keep the next one from starting.
+    #[serde(default)]
+    left_merges: Vec<LeftMerge>,
+    /// Tasks whose worker was asked for more and had not ended that (or not merged it) when the workflow ended.
+    #[serde(default)]
+    late: Vec<String>,
+    /// The note in `status.notes` that says why fewer workers run than may.
+    #[serde(default)]
+    room_note: Option<String>,
     /// The report's message: chosen before it is posted.
     #[serde(default)]
     report_message: Option<MessageId>,
-    /// The report was handed to the orchestrator.
+    /// A turn of the orchestrator took the report and has ended (or nobody is left to read it).
     #[serde(default)]
     reported: bool,
+}
+
+/// A merge the workflow no longer waits for.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct LeftMerge {
+    task: String,
+    id: String,
 }
 
 /// The worker of one task.
@@ -92,6 +121,12 @@ struct Run {
     /// Its branch is in the orchestrator's branch.
     #[serde(default)]
     merged: bool,
+    /// The head of its branch that was merged. The branch goes on when the worker is asked for more.
+    #[serde(default)]
+    merged_head: Option<ChangesetId>,
+    /// Files it wrote that no commit records, because the project ignores them.
+    #[serde(default)]
+    unrecorded: Vec<String>,
     /// Its task ended and it was turned off (or is gone).
     #[serde(default)]
     released: bool,
@@ -108,7 +143,16 @@ struct Merging {
     /// Times the orchestrator was reminded of it.
     #[serde(default)]
     nudges: u8,
+    /// It was told that every file is decided: said once more than the other reminders, when it became true.
+    #[serde(default)]
+    told_decided: bool,
     since_ms: Millis,
+    /// The head of the worker's branch it brings.
+    #[serde(default)]
+    head: Option<ChangesetId>,
+    /// The worker's task is merged already: this is what it did after it.
+    #[serde(default)]
+    again: bool,
 }
 
 impl Record {
@@ -158,6 +202,24 @@ impl Live {
 
 fn key(id: &str) -> String { format!("{PREFIX}{id}") }
 
+fn spec_key(id: &str) -> String { format!("{SPEC_PREFIX}{id}") }
+
+/// A stored record with its plan.
+fn read_record(core: &Core, v: serde_json::Value) -> Result<Record> {
+    let mut r: Record = serde_json::from_value(v)?;
+    let spec = core.store.get_setting(&spec_key(&r.status.id))?.ok_or_else(|| anyhow!("its plan is missing"))?;
+    r.spec = Arc::new(serde_json::from_value(spec)?);
+    Ok(r)
+}
+
+fn forget(core: &Core, id: &str) {
+    for k in [key(id), spec_key(id)] {
+        if let Err(e) = core.store.delete_setting(&k) {
+            tracing::debug!("workflows: forget {k}: {e}");
+        }
+    }
+}
+
 fn write(core: &Core, r: &Record) {
     let stored = serde_json::to_value(r).map_err(mlc_store::StoreError::from).and_then(|v| core.store.set_setting(&key(&r.status.id), &v));
     if let Err(e) = stored {
@@ -192,11 +254,8 @@ fn statuses(core: &Core, category: Option<CategoryId>) -> Vec<WorkflowStatus> {
 /// Forget the oldest finished records of a project past [`KEEP`].
 fn prune(core: &Core, category: CategoryId) {
     for s in statuses(core, Some(category)).into_iter().filter(|s| s.state.is_finished()).skip(KEEP) {
-        if live(core, &s.id).is_some() {
-            continue;
-        }
-        if let Err(e) = core.store.delete_setting(&key(&s.id)) {
-            tracing::debug!("workflows: forget {}: {e}", s.id);
+        if live(core, &s.id).is_none() {
+            forget(core, &s.id);
         }
     }
 }
@@ -228,10 +287,36 @@ fn running_of(core: &Core, agent: AgentId) -> Option<Arc<Live>> {
     all.into_iter().find(|l| l.read(|r| r.owner == agent && !r.status.state.is_finished()))
 }
 
-/// Start the loop of a stored workflow.
-fn launch(core: &Arc<Core>, service: &Arc<Service>, rec: Record, restarted: bool) {
+/// The agents online now whose workflow runs (`Core::max_online`).
+pub(crate) fn waiting_orchestrators(core: &Core) -> usize {
+    let Some(s) = service(core) else { return 0 };
+    let all: Vec<Arc<Live>> = s.live.lock().values().cloned().collect();
+    all.iter().filter_map(|l| l.read(|r| (!r.status.state.is_finished()).then_some(r.owner))).filter(|o| core.agent_rt(*o).is_some_and(|rt| rt.handle.is_alive())).count()
+}
+
+/// mlcd stops: wait until every loop has ended (each one does at the next step), so that nothing is started or handed
+/// out beside the stop of the agents.
+pub(crate) async fn stopped(core: &Core) {
+    let Some(s) = service(core) else { return };
+    let end = std::time::Instant::now() + STOP_WAIT;
+    while !s.live.lock().is_empty() {
+        if std::time::Instant::now() > end {
+            tracing::warn!("workflows: a step did not end within {STOP_WAIT:?}; mlcd stops all the same");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Register a stored workflow: from now on its workers report to it ([`takes`]).
+fn register(service: &Service, rec: Record) -> Arc<Live> {
     let live = Arc::new(Live { id: rec.status.id.clone(), rec: Mutex::new(rec), wake: tokio::sync::Notify::new() });
     service.live.lock().insert(live.id.clone(), live.clone());
+    live
+}
+
+/// Start the loop of a registered workflow.
+fn launch(core: &Arc<Core>, service: &Arc<Service>, live: Arc<Live>, restarted: bool) {
     let (core, service) = (core.clone(), service.clone());
     // Subscribed here: nothing that happens before the task first runs is missed.
     let events = core.bus.subscribe();
@@ -244,9 +329,13 @@ fn launch(core: &Arc<Core>, service: &Arc<Service>, rec: Record, restarted: bool
     });
 }
 
-/// Called once from the daemon's start sequence, after the agents are back and the cut-short ones were told to
-/// continue: goes on with every workflow that had not ended, and hands over a report that was not delivered.
-pub(crate) fn start(core: &Arc<Core>) {
+/// The workflows a restart found, registered and not started yet.
+pub(crate) struct Found(Vec<Arc<Live>>);
+
+/// Called once from the daemon's start sequence, before the cut-short agents are told to continue: finds every workflow
+/// that had not ended, whose report was not read, or that had workers still at something. A worker that finishes from
+/// here on reports to its workflow, and not to its orchestrator like any other child.
+pub(crate) fn find(core: &Arc<Core>) -> Found {
     let service = Arc::new(Service { core: Arc::downgrade(core), live: Default::default(), starting: Default::default() });
     {
         let mut all = SERVICES.lock();
@@ -255,20 +344,28 @@ pub(crate) fn start(core: &Arc<Core>) {
     }
     let mut open = Vec::new();
     for (k, v) in rows(core) {
-        match serde_json::from_value::<Record>(v) {
-            Ok(r) if !r.reported => open.push(r),
-            Ok(_) => {}
+        // Most are over: their plans are not read.
+        if serde_json::from_value::<Record>(v.clone()).is_ok_and(|r| r.reported && r.runs.values().all(|x| x.released)) {
+            continue;
+        }
+        match read_record(core, v) {
+            Ok(r) => open.push(r),
             Err(e) => tracing::warn!("workflows: {k} is unreadable and stays as it is: {e}"),
         }
     }
-    if open.is_empty() {
-        return;
+    if !open.is_empty() {
+        // The workers' finish summaries come through the spawn watcher.
+        crate::spawn::watch(core);
     }
-    // The workers' finish summaries come through the spawn watcher.
-    crate::spawn::watch(core);
-    for r in open {
-        tracing::info!("workflow {} goes on after the restart (phase {} of {})", r.status.id, r.status.current_phase + 1, r.status.phases.len());
-        launch(core, &service, r, true);
+    Found(open.into_iter().map(|r| register(&service, r)).collect())
+}
+
+/// Go on with them, once the cut-short agents have their "continue".
+pub(crate) fn start(core: &Arc<Core>, found: Found) {
+    let Some(service) = service(core) else { return };
+    for live in found.0 {
+        live.read(|r| tracing::info!("workflow {} goes on after the restart (phase {} of {})", r.status.id, r.status.current_phase + 1, r.status.phases.len()));
+        launch(core, &service, live, true);
     }
 }
 
@@ -360,23 +457,32 @@ async fn begin(core: &Arc<Core>, agent: AgentId, spec: WorkflowSpec) -> RpcResul
     let rec = Record {
         v: 1,
         status: status.clone(),
-        spec,
+        spec: Arc::new(spec),
         owner: owner.id,
+        room: Some(owner.room),
         provider,
         model,
         cancelling: false,
         cancelled_why: None,
         runs: BTreeMap::new(),
         merge: None,
+        left_merges: Vec::new(),
+        late: Vec::new(),
+        room_note: None,
         report_message: None,
         reported: false,
     };
-    let value = serde_json::to_value(&rec).map_err(|e| RpcError::internal(e.to_string()))?;
-    core.store.set_setting(&key(&id), &value)?;
+    let json = |v: serde_json::Result<serde_json::Value>| v.map_err(|e| RpcError::internal(e.to_string()));
+    let (plan, value) = (json(serde_json::to_value(&*rec.spec))?, json(serde_json::to_value(&rec))?);
+    // The plan first: a record is never without one.
+    if let Err(e) = core.store.set_setting(&spec_key(&id), &plan).and_then(|()| core.store.set_setting(&key(&id), &value)) {
+        forget(core, &id);
+        return Err(e.into());
+    }
     core.publish(Event::WorkflowChanged(status.clone()));
     tracing::info!("workflow {id} started by {:?}: {} tasks in {} phases on {worker_model}", owner.id, rec.spec.task_count(), rec.spec.phases.len());
     crate::spawn::watch(core);
-    launch(core, &service, rec, false);
+    launch(core, &service, register(&service, rec), false);
     Ok(status)
 }
 
@@ -393,7 +499,7 @@ fn cancel(core: &Core, id: &str, by: Option<AgentId>) -> RpcResult<()> {
             }
             if !r.cancelling {
                 r.cancelling = true;
-                r.cancelled_why = Some(if by.is_some() { "by you (cancel_workflow)" } else { "by the owner" }.to_string());
+                r.cancelled_why = Some(if by.is_some() { "by you (cancel_workflow)" } else { BY_THE_OWNER }.to_string());
             }
             true
         });

@@ -210,19 +210,24 @@ pub(crate) async fn delete_channel(core: &Arc<Core>, id: ChannelId) -> RpcResult
             format!("#{} can't be deleted: it is where {} lives, and every project keeps its coordinator", ch.name, crate::routing::at_name(&a.spec.name)),
         ));
     }
+    let _guard = core.lifecycle.lock().await;
+    let agents = || -> RpcResult<Vec<AgentInfo>> { Ok(core.store.list_agents(Some(ch.category))?.into_iter().filter(|a| a.room.channel == id).collect()) };
+    let ids: Vec<AgentId> = agents()?.iter().map(|a| a.id).collect();
+    core.deny_pending_of(ch.category, &ids, "the channel was deleted");
     core.stop_agents_where(|a| a.room.channel == id).await;
-    let removed: Vec<AgentInfo> = core.store.list_agents(Some(ch.category))?.into_iter().filter(|a| a.room.channel == id).collect();
+    let removed = agents()?;
+    // As for a removed agent or a deleted post: what they had not committed is saved on their branches first.
+    let kept = futures::future::join_all(removed.iter().map(|a| core.discard_agent_files(a))).await;
     core.store.delete_channel(id)?;
     for a in &removed {
-        core.policy.forget_agent(a.id);
-        core.forget_fork_context(a.id);
+        core.forget_agent(a.id);
         core.publish(Event::AgentRemoved { id: a.id, category: ch.category });
-        let dir = a.workdir.clone();
-        tokio::task::spawn_blocking(move || {
-            let _ = std::fs::remove_dir_all(dir);
-        });
     }
     core.publish(Event::ChannelDeleted { id, category: ch.category });
+    for (a, k) in removed.iter().zip(kept) {
+        let Some(k) = k else { continue };
+        crate::manage::tell_project(core, ch.category, &k.notice(&a.spec.name));
+    }
     Ok(())
 }
 

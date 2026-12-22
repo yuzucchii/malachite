@@ -425,6 +425,10 @@ impl Core {
         if crate::quiesce::is_quiesced(self) {
             return false;
         }
+        // Nor while mlcd stops: the turn would be cut, or start after the agents to be continued were noted.
+        if self.is_shutting_down() {
+            return false;
+        }
         // Then holds (docs/specs/usage.md §4): a held agent's delivery waits on its hold and is handed over, in order,
         // when it resumes. `true`: the dispatch claim stays, so nothing else hands it over meanwhile.
         if crate::usage::park(self, info, msg, text, &role, &mentioned, &memory) {

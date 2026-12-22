@@ -39,6 +39,9 @@ use tokio::sync::broadcast::error::RecvError;
 
 /// What the actor posts when `finish_task` ended a turn (`mlc-agent` `actor.rs`); the summary follows.
 const FINISH_PREFIX: &str = "**Task finished.** ";
+/// The message that ends a task, as the actor posts it.
+pub(crate) fn finish_text(summary: &str) -> String { format!("{FINISH_PREFIX}{summary}") }
+
 /// The forum every spawned agent's thread lives in.
 const FORUM: &str = "spawned";
 /// Longest task, in characters (a model's argument is untrusted input; the child's window is the real limit).
@@ -494,19 +497,11 @@ pub(crate) async fn spawn_child(core: &Arc<Core>, ctx: &AgentCtx, req: SpawnChil
         None => AgentPlacement::NewChannel,
     };
     // The child starts from the parent's last commit; the task is delivered below, from the parent.
-    let mut child = core
-        .spawn_agent_from(parent.category, spec, placement, None, false, Some(parent.branch.clone()))
+    let meta = AgentMeta { parent: Some(parent.id), depth: parent_meta.depth.saturating_add(1), ..Default::default() };
+    let child = core
+        .spawn_agent_for(parent.category, spec, placement, None, false, Some(parent.branch.clone()), meta)
         .await
         .map_err(|e| anyhow!("{}", e.message))?;
-
-    // Read-modify-write under the meta lock: statistics and firing write the same record.
-    let depth = parent_meta.depth.saturating_add(1);
-    let meta = crate::tuning::update_meta(core, child.id, |m| {
-        m.parent = Some(parent.id);
-        m.depth = depth;
-    });
-    child.meta = meta;
-    core.publish(Event::AgentUpserted(child.clone()));
 
     tracing::info!("agent {} ({:?}) spawned {} ({:?}) as {provider}:{model}", parent.spec.name, parent.id, child.spec.name, child.id);
     if media {
@@ -621,18 +616,18 @@ pub(crate) async fn spawn_worker(core: &Arc<Core>, owner: AgentId, w: WorkerSpec
         Some(forum) => AgentPlacement::NewForumThread { forum, title: name },
         None => AgentPlacement::NewChannel,
     };
-    let mut worker = core.spawn_agent_from(parent.category, spec, placement, None, false, Some(parent.branch.clone())).await.map_err(|e| match e.code {
+    // What it is for is stored with it: a crash leaves either no worker, or one the next mlcd finds and uses.
+    let meta = AgentMeta {
+        parent: Some(parent.id),
+        depth: parent_meta.depth.saturating_add(1),
+        workflow: Some(WorkflowRole { id: w.workflow.clone(), task: w.task.clone() }),
+        ..Default::default()
+    };
+    let worker = core.spawn_agent_for(parent.category, spec, placement, None, false, Some(parent.branch.clone()), meta).await.map_err(|e| match e.code {
         // The online cap: busy agents fill it.
         ErrorCode::Conflict => NoWorker::Room(e.message),
         _ => NoWorker::Failed(e.message),
     })?;
-    let depth = parent_meta.depth.saturating_add(1);
-    worker.meta = crate::tuning::update_meta(core, worker.id, |m| {
-        m.parent = Some(parent.id);
-        m.depth = depth;
-        m.workflow = Some(WorkflowRole { id: w.workflow.clone(), task: w.task.clone() });
-    });
-    core.publish(Event::AgentUpserted(worker.clone()));
     tracing::info!("workflow {}: {} ({:?}) is the worker of task {}, on {}:{}", w.workflow, worker.spec.name, worker.id, w.task, worker.spec.provider, worker.spec.model);
     Ok(worker)
 }

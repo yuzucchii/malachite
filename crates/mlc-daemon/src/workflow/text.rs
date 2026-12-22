@@ -11,8 +11,8 @@ const PASSED_CHARS: usize = 2_000;
 const PASSED_ALL_CHARS: usize = 16_000;
 /// A summary in the report.
 const REPORT_SUMMARY_CHARS: usize = 1_500;
-/// The whole report.
-const REPORT_CHARS: usize = 24_000;
+/// The whole report: 24,000 characters with the line about the orchestrator's working copy that may be added.
+const REPORT_CHARS: usize = 23_800;
 /// A worker that cannot do its task starts its summary with this.
 const FAILED_MARK: &str = "FAILED:";
 
@@ -59,8 +59,27 @@ fn passed(r: &Record, phase: usize) -> String {
             TaskState::Failed { error } => out.push_str(&format!("\n- {} FAILED: {}", t.name, clip(error, each))),
             _ => out.push_str(&format!("\n- {}: not done", t.name)),
         }
+        // It reads "wrote X" and would look for a file that is not there.
+        if let Some(x) = r.runs.get(&t.name).filter(|x| !x.unrecorded.is_empty()) {
+            out.push_str(&format!(" (You do not have {}: the project ignores it, so it was not committed.)", names(&x.unrecorded, 4)));
+        }
     }
     out
+}
+
+/// "`a`, `b` and 3 more".
+fn names(paths: &[String], max: usize) -> String {
+    let shown: Vec<String> = paths.iter().take(max).map(|p| format!("`{p}`")).collect();
+    match paths.len().saturating_sub(max) {
+        0 => shown.join(", "),
+        n => format!("{} and {n} more", shown.join(", ")),
+    }
+}
+
+/// A worker wrote files that no commit records.
+pub(super) fn unrecorded_note(worker: &str, paths: &[String], max: usize) -> String {
+    let who = at_name(worker);
+    format!("{who} wrote {}, which the project's ignore files leave out: that is on no branch, only in {who}'s working copy. If it is needed, ask {who} (ask_child) to write it to a path that is not ignored.", names(paths, max))
 }
 
 /// The task message of a worker.
@@ -152,12 +171,24 @@ fn report_with(r: &Record, each: usize) -> String {
     }
     let left: Vec<String> = r.runs.values().filter(|x| !x.merged).map(|x| format!("{} ({})", x.branch, at_name(&x.name))).collect();
     if !left.is_empty() {
-        out.push_str(&format!("\nNot merged into your branch: {}. What they committed is on these branches; the owner can merge them.", left.join(", ")));
+        out.push_str(&format!("\nNot merged into your branch: {}. What they did, finished or not, is on these branches; the owner can merge them.", left.join(", ")));
+    }
+    for m in &r.left_merges {
+        let who = r.runs.get(&m.task).map_or_else(|| format!("task {}", m.task), |x| at_name(&x.name));
+        out.push_str(&format!("\nMerging {who} into your branch (merge `{}`) still waits, and no new workflow can start before that is settled: decide it (merge_conflicts, then finish_merge), or the owner abandons it.", m.id));
+    }
+    for x in r.late.iter().filter_map(|t| r.runs.get(t)) {
+        out.push_str(&format!("\n{} was asked for more besides its task: what it does after its report is only on its own branch, {}.", at_name(&x.name), x.branch));
     }
     for n in &st.notes {
         out.push_str(&format!("\nNote: {}", one_line(n, 400)));
     }
-    out.push_str(match (st.state, left.is_empty()) {
+    // A person stopped it: that is not a problem to solve, and starting it again is the last thing they want.
+    if st.state == WorkflowState::Cancelled && r.cancelled_why.as_deref() == Some(super::BY_THE_OWNER) {
+        out.push_str("\nThe owner stopped it. Do not go on with it, neither with other agents nor by yourself: say in a few words what is there, and wait for the owner.");
+        return out;
+    }
+    out.push_str(match (st.state, left.is_empty() && r.late.is_empty()) {
         (WorkflowState::Done, true) => "\nEverything is on your branch. Check it, then tell the owner what each phase produced.",
         (WorkflowState::Done, false) => "\nThe rest is on your branch. Check it, decide what to do about what is missing, then tell the owner what each phase produced.",
         _ => "\nDecide what to do next: finish it yourself, start a new workflow for what is missing, or tell the owner.",

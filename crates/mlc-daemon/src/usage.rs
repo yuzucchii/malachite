@@ -177,11 +177,7 @@ fn pinned_key(info: &AgentInfo, provider: &ProviderId) -> Option<String> {
 }
 
 /// Tell clients about an agent's new meta (hold, spend).
-fn publish_agent(core: &Core, agent: AgentId) {
-    if let Ok(info) = core.agent_info(agent) {
-        core.publish(Event::AgentUpserted(info));
-    }
-}
+fn publish_agent(core: &Core, agent: AgentId) { core.publish_meta(agent) }
 
 fn agent_exists(core: &Core, agent: AgentId) -> bool { matches!(core.store.get_agent(agent), Ok(Some(_))) }
 
@@ -377,6 +373,7 @@ pub(crate) async fn limit_reached(core: &Arc<Core>, agent: AgentId, req: HoldReq
             let mut hold = UsageHold::new(req.provider, account, HoldReason::Other, now(core));
             hold.until_ms = req.until_ms;
             hold.window = req.window;
+            hold.note = req.note;
             holds::hold_agent(core, agent, hold);
         }
     }
@@ -672,7 +669,7 @@ pub mod testing {
     /// What `AgentEnv::limit_reached` does for `agent` (its own provider).
     pub async fn limit_reached(d: &DaemonHandle, agent: AgentId, until_ms: Option<u64>, window: Option<&str>, reason: HoldReason) {
         let Ok(info) = d.core.agent_info(agent) else { return };
-        let req = HoldRequest { provider: info.spec.provider, until_ms, window: window.map(str::to_string), reason };
+        let req = HoldRequest { provider: info.spec.provider, until_ms, window: window.map(str::to_string), reason, note: None };
         super::limit_reached(&d.core, agent, req).await;
     }
 

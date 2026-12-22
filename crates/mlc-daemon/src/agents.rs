@@ -263,11 +263,27 @@ impl Core {
     pub(crate) async fn spawn_agent_from(
         self: &Arc<Self>,
         category: CategoryId,
+        spec: AgentSpec,
+        placement: AgentPlacement,
+        initial_prompt: Option<String>,
+        builtin: bool,
+        from: Option<String>,
+    ) -> RpcResult<AgentInfo> {
+        self.spawn_agent_for(category, spec, placement, initial_prompt, builtin, from, AgentMeta::default()).await
+    }
+
+    /// [`Core::spawn_agent_from`] for somebody: `meta` (its parent, its task of a workflow) is stored before the agent
+    /// is. A crash in between leaves no agent that is online and belongs to nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn spawn_agent_for(
+        self: &Arc<Self>,
+        category: CategoryId,
         mut spec: AgentSpec,
         placement: AgentPlacement,
         initial_prompt: Option<String>,
         builtin: bool,
         from: Option<String>,
+        meta: AgentMeta,
     ) -> RpcResult<AgentInfo> {
         spec.name = spec.name.trim().to_string();
         if spec.name.is_empty() {
@@ -369,6 +385,10 @@ impl Core {
             self.make_room(None).await.map_err(|reason| RpcError::new(ErrorCode::Conflict, reason))?;
         }
 
+        let own_meta = meta != AgentMeta::default();
+        if own_meta {
+            crate::tuning::update_meta(self, id, |m| *m = meta.clone());
+        }
         let info = AgentInfo {
             id,
             category,
@@ -380,9 +400,14 @@ impl Core {
             input_tokens: 0,
             output_tokens: 0,
             created_ms: now_ms(),
-            meta: Default::default(),
+            meta,
         };
-        self.store.insert_agent(&info)?;
+        if let Err(e) = self.store.insert_agent(&info) {
+            if own_meta && let Err(e) = self.store.delete_setting(&mlc_protocol::tuning::settings::agent_meta(&id)) {
+                tracing::debug!("forget the meta of an agent that was not stored: {e}");
+            }
+            return Err(e.into());
+        }
         undo.disarm();
         let info = self.start_actor(info, backend, ws);
         self.activity.touch(&self.store, info.id);
@@ -397,11 +422,20 @@ impl Core {
         Ok(info)
     }
 
+    /// While mlcd stops, no actor stays: the agent is stored as online and comes back with the next start.
     pub(crate) fn start_actor(self: &Arc<Self>, info: AgentInfo, backend: Backend, ws: WorkspaceHandle) -> AgentInfo {
         let env = DaemonEnv::new(self.clone());
         let handle = spawn_agent_with(info, backend, env, self.cfg.agent_options.clone());
         let info = handle.info();
-        self.agents.write().insert(info.id, Arc::new(AgentRt { handle, ws }));
+        let mut agents = self.agents.write();
+        // Asked under the lock: the stop sets this first and then takes every agent out under the same lock, so this
+        // one is either among them or not started.
+        if self.is_shutting_down() {
+            drop(agents);
+            handle.send(AgentCommand::Stop);
+            return info;
+        }
+        agents.insert(info.id, Arc::new(AgentRt { handle, ws }));
         info
     }
 
@@ -577,6 +611,7 @@ impl Core {
         self.forget_fork_context(id);
         // Its skill shelf, cards and remembered denials (docs/specs/skills.md section 3.1).
         crate::skills::forget(self, id);
+        crate::resume::forget(self, id);
         // Its goals, nudges and watches, and the coordinator's subscriptions to it (docs/specs/autonomy.md §2.3).
         crate::watch::forget(self, id);
         // Its small per-agent settings (bookkeeping, summary, pending summary request) go with it.

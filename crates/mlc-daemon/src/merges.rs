@@ -440,6 +440,17 @@ struct WorkerMergeNote {
 /// How often a merge looks whether new work is accepted again (`crate::quiesce`).
 const QUIESCE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// While quiesced nothing is merged and nobody is asked. An error when mlcd stops instead of going on.
+async fn until_resumed(core: &Core) -> RpcResult<()> {
+    while crate::quiesce::is_quiesced(core) {
+        if core.is_shutting_down() || *core.shutdown_tx.borrow() {
+            return Err(crate::quiesce::refusal());
+        }
+        tokio::time::sleep(QUIESCE_POLL).await;
+    }
+    Ok(())
+}
+
 fn note_key(merge: &str) -> String { format!("merges.worker.{merge}") }
 
 /// The merge waiting to go into `into` that brings `change` (or something made from it).
@@ -458,9 +469,7 @@ fn holding(repo: &Repo, into: &str, change: &ChangesetId) -> RpcResult<Option<Pe
 /// uncommitted edits stay, and its next commit merges them with the branch.
 pub(crate) async fn merge_worker(core: &Arc<Core>, owner: &AgentInfo, branch: &str, message: String) -> RpcResult<WorkerMerge> {
     // mlcd is about to restart: the next one starts here again, or the update was called off and this goes on.
-    while crate::quiesce::is_quiesced(core) {
-        tokio::time::sleep(QUIESCE_POLL).await;
-    }
+    until_resumed(core).await?;
     let cat = core.cat_rt(owner.category)?;
     let (from, into) = (branch.to_string(), owner.branch.clone());
     let (change, held) = blocking(move || {
@@ -491,9 +500,7 @@ pub(crate) async fn merge_worker(core: &Arc<Core>, owner: &AgentInfo, branch: &s
     let note = serde_json::to_value(WorkerMergeNote { into: owner.branch.clone(), change }).map_err(|e| RpcError::internal(e.to_string()))?;
     core.store.set_setting(&note_key(&waiting.id), &note)?;
     // Asking the orchestrator starts a turn (`opened`), so it waits for the end of a quiesce too.
-    while crate::quiesce::is_quiesced(core) {
-        tokio::time::sleep(QUIESCE_POLL).await;
-    }
+    until_resumed(core).await?;
     let id = waiting.id.clone();
     if !was_asked(core, owner.room, &id) {
         opened(core, owner.category, waiting);

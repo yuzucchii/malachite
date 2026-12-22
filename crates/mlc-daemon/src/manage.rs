@@ -131,13 +131,18 @@ pub(crate) async fn delete_thread(core: &Arc<Core>, id: ThreadId) -> RpcResult<(
     // goes to the project's default text channel.
     for (a, k) in agents.iter().zip(kept) {
         let Some(k) = k else { continue };
-        match default_text_room(core, th.category) {
-            Some(r) => core.publish(Event::MessageCreated(text_message(th.category, r, Author::System, &k.notice(&a.spec.name)))),
-            None => tracing::warn!("no text channel in category {} to say where the work of {} was kept", th.category, a.spec.name),
-        }
+        tell_project(core, th.category, &k.notice(&a.spec.name));
     }
     tracing::info!("deleted post \"{}\" ({id}) with {} agent(s)", th.title, agents.len());
     Ok(())
+}
+
+/// Say something as the system in the project's default text channel (the room it is about is gone).
+pub(crate) fn tell_project(core: &Core, category: CategoryId, text: &str) {
+    match default_text_room(core, category) {
+        Some(r) => core.publish(Event::MessageCreated(text_message(category, r, Author::System, text))),
+        None => tracing::warn!("no text channel in category {category} to say: {text}"),
+    }
 }
 
 /// The project's default text channel: `#general`, else its first text channel.

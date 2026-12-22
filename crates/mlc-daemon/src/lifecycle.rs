@@ -39,7 +39,7 @@ use mlc_protocol::mention;
 use mlc_protocol::*;
 use mlc_store::Store;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Is this the built-in coordinator (never turned off, not counted by the cap)?
@@ -58,6 +58,8 @@ fn at(info: &AgentInfo) -> String { format!("@{}", mention::handle(&info.spec.na
 #[derive(Default)]
 pub(crate) struct Activity {
     inner: Mutex<HashMap<AgentId, (Millis, Lifecycle)>>,
+    /// Agents the online cap turned off and nobody has turned on, or off by hand, since.
+    evicted: Mutex<HashSet<AgentId>>,
 }
 
 impl Activity {
@@ -99,7 +101,23 @@ impl Activity {
     }
 
     /// The agent is gone (removed): drop its entry.
-    pub fn forget(&self, id: AgentId) { self.inner.lock().remove(&id); }
+    pub fn forget(&self, id: AgentId) {
+        self.inner.lock().remove(&id);
+        self.set_evicted(id, false);
+    }
+
+    fn set_evicted(&self, id: AgentId, evicted: bool) {
+        let mut all = self.evicted.lock();
+        if evicted {
+            all.insert(id);
+        } else {
+            all.remove(&id);
+        }
+    }
+
+    /// Is it off because the online cap needed its place, not because a person turned it off? (Asked with
+    /// `Core::lifecycle` free or held: the cap marks what it turns off before it lets go of that lock.)
+    pub fn was_evicted(&self, id: AgentId) -> bool { self.evicted.lock().contains(&id) }
 
     /// The agent was used (turned on, spawned) now.
     pub fn touch(&self, store: &Store, id: AgentId) {
@@ -118,17 +136,20 @@ fn persist(store: &Store, id: AgentId, ms: Millis) {
 }
 
 impl Core {
-    /// The online cap (`agents.max_online`, at least 1).
+    /// The online cap (`agents.max_online`, at least 1). A number the owner set counts everybody. The default leaves an
+    /// agent out that only waits for its workflow: it holds as many as a workflow runs at once by default, and one of
+    /// those places would go to the agent that has nothing to do until they are done.
     pub(crate) fn max_online(&self) -> usize {
+        let default = || DEFAULT_MAX_ONLINE as usize + crate::workflow::waiting_orchestrators(self);
         match self.store.get_setting(MAX_ONLINE_SETTING) {
-            Ok(Some(v)) => match v.as_u64().filter(|n| *n >= 1) {
+            Ok(Some(v)) if !v.is_null() => match v.as_u64().filter(|n| *n >= 1) {
                 Some(n) => n.min(10_000) as usize,
                 None => {
                     tracing::warn!("setting {MAX_ONLINE_SETTING} is not a whole number of at least 1: {v}");
-                    DEFAULT_MAX_ONLINE as usize
+                    default()
                 }
             },
-            _ => DEFAULT_MAX_ONLINE as usize,
+            _ => default(),
         }
     }
 
@@ -265,6 +286,7 @@ impl Core {
                 tracing::warn!("evict agent {:?}: {e}", info.id);
                 continue;
             }
+            self.activity.set_evicted(info.id, true);
             tracing::info!("agent {} ({:?}) evicted (online cap {cap})", info.spec.name, info.id);
             evicted.push(info.id);
         }
@@ -324,6 +346,7 @@ impl Core {
         };
         let state = self.effective_state(&info);
         if state.lifecycle().is_online() {
+            self.activity.set_evicted(info.id, false);
             self.clear_denials(info.id);
             if let Some(m) = &message {
                 self.deliver_existing(&info, m);
@@ -357,6 +380,7 @@ impl Core {
             return Err(RpcError::new(ErrorCode::Unavailable, format!("{} can't come online: {error}", stored.spec.name)));
         }
         self.activity.touch(&self.store, info.id);
+        self.activity.set_evicted(info.id, false);
         let info = self.agent_info(info.id)?;
         // A person bringing it online clears what it was told no to, and hands it the answers it was owed (skills spec §7, §8.4).
         self.clear_denials(info.id);
@@ -376,6 +400,10 @@ impl Core {
             return Ok(AgentSwitch { status: self.status_entry(&info), outcome: SwitchOutcome::Refused { reason } });
         }
         let entry = self.status_entry(&info);
+        // Off by hand from here on, also when the cap had turned it off before.
+        if entry.lifecycle != Lifecycle::Busy || confirm_busy {
+            self.activity.set_evicted(info.id, false);
+        }
         match entry.lifecycle {
             Lifecycle::Offline => return Ok(AgentSwitch { status: entry, outcome: SwitchOutcome::Unchanged }),
             Lifecycle::Busy if !confirm_busy => {
