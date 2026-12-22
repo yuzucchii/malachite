@@ -69,6 +69,7 @@ type Script = Box<dyn Fn(&Ask) -> Play + Send + Sync>;
 struct Team {
     script: Script,
     asks: Mutex<Vec<Ask>>,
+    disk: AtomicUsize,
     open: tokio::sync::watch::Sender<HashSet<&'static str>>,
 }
 
@@ -103,6 +104,16 @@ impl Team {
         self.asks.lock().unwrap().iter().filter(|a| a.who == "boss" && a.last.contains(&format!("Workflow \"{FLOW}\" ("))).count()
     }
     fn open(&self, name: &'static str) { self.open.send_modify(|o| { o.insert(name); }); }
+}
+
+/// A Mac with this many GB free on its disk.
+struct Full(Arc<Team>);
+
+impl mlc_daemon::mac::Mac for Full {
+    fn memory(&self) -> Option<mlc_daemon::mac::MemoryNow> { mlc_daemon::mac::RoomyMac.memory() }
+    fn disk_free(&self, _: &Path) -> Option<u64> { Some((self.0.disk.load(Ordering::SeqCst) as u64) << 30) }
+    fn cores(&self) -> usize { 10 }
+    fn ram(&self) -> u64 { 64 << 30 }
 }
 
 struct Mock(Arc<Team>);
@@ -196,6 +207,7 @@ fn phases(names: &[&[&str]]) -> WorkflowSpec {
 impl World {
     async fn daemon(dir: &Path, team: &Arc<Team>) -> (DaemonHandle, Client) {
         let mut cfg = DaemonConfig::with_data_dir(dir.join("h"));
+        cfg.mac = Arc::new(Full(team.clone()));
         cfg.swarm.gather = GATHER;
         cfg.swarm.apart = APART;
         cfg.swarm.crashed = Duration::from_millis(200);
@@ -228,7 +240,7 @@ impl World {
         let project = dir.join("proj");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(project.join("README.md"), "# demo\n").unwrap();
-        let team = Arc::new(Team { script: Box::new(script), asks: Mutex::default(), open: tokio::sync::watch::Sender::new(HashSet::new()) });
+        let team = Arc::new(Team { script: Box::new(script), asks: Mutex::default(), disk: AtomicUsize::new(500), open: tokio::sync::watch::Sender::new(HashSet::new()) });
         let (daemon, c) = Self::daemon(&dir, &team).await;
         let Response::Category(cat) = c.call(Request::CreateCategory { name: "demo".into(), root: project }).await.unwrap() else { panic!() };
         let spec = AgentSpec {
@@ -684,4 +696,44 @@ world_test!(the_budget_pauses_and_a_raised_one_goes_on, |a| match a.who.as_str()
     let f = w.flow().await;
     assert_eq!((f.spend.micro_usd, f.paused, f.budget_micro_usd), (1_400_000, None, None));
     assert_eq!(w.workers().await.len(), 2);
+});
+
+// ───────────────────────────────── the disk ─────────────────────────────────
+
+world_test!(a_full_disk_pauses_and_room_on_it_goes_on, hangs, |w| {
+    w.hangs().await;
+    w.team.disk.store(4, Ordering::SeqCst);
+    // Any word from outside makes it look.
+    w.act(WorkflowAction::Limits { max_parallel: Some(5), budget_micro_usd: None }).await.unwrap();
+    w.until("it is paused", async |w| w.flow().await.paused.is_some_and(|p| p.by == PausedBy::Disk && p.why.contains("4 GB"))).await;
+    w.stands().await;
+    let no = w.act(WorkflowAction::Resume).await.unwrap_err();
+    assert!(no.contains("make room first"), "{no}");
+    // Between the two marks it stays as it is.
+    w.team.disk.store(8, Ordering::SeqCst);
+    w.act(WorkflowAction::Limits { max_parallel: Some(6), budget_micro_usd: None }).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(w.flow().await.paused.is_some());
+    w.team.open("go");
+    w.team.disk.store(20, Ordering::SeqCst);
+    w.act(WorkflowAction::Limits { max_parallel: Some(7), budget_micro_usd: None }).await.unwrap();
+    w.all_done().await;
+});
+
+world_test!(a_pause_stops_a_check_and_runs_it_again, |a| if a.who == "boss" { boss(a) } else { works(a) }, |w| {
+    let mut s = phases(&[&["one"]]);
+    s.phases[0].tasks[0].check = Some("echo x >> ran.txt; test -f go.txt || sleep 30".into());
+    w.start(s).await;
+    let dir = async |w: &World| w.worker("one").await.map(|a| a.workdir.clone());
+    w.until("the check runs", async |w| dir(w).await.is_some_and(|d| d.join("ran.txt").exists())).await;
+    w.act(WorkflowAction::Pause).await.unwrap();
+    w.stands().await;
+    let d = dir(&w).await.unwrap();
+    std::fs::write(d.join("go.txt"), "go\n").unwrap();
+    w.act(WorkflowAction::Resume).await.unwrap();
+    let t = Instant::now();
+    w.ends(WorkflowState::Done).await;
+    assert!(t.elapsed() < Duration::from_secs(20), "the old check was waited for");
+    assert_eq!(std::fs::read_to_string(d.join("ran.txt")).unwrap().lines().count(), 2, "{}", w.dump().await);
+    assert_eq!(w.team.asked("one"), 2, "{}", w.dump().await);
 });

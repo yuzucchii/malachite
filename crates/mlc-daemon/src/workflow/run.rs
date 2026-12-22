@@ -173,14 +173,8 @@ pub(super) fn closing(core: &Core) -> bool { core.is_shutting_down() || *core.sh
 
 pub(super) async fn drive(core: &Arc<Core>, live: &Live, mut events: Receiver<Event>, restarted: bool) {
     let mut shutdown = core.shutdown_tx.subscribe();
-    if restarted {
-        // Their turns are cut: they go on one after the other and while there is room, as after a pause.
-        live.change(core, |r| {
-            let at_work: Vec<String> = r.status.tasks().filter(|t| t.state == TaskState::Running && t.step == TaskStep::Work && !r.cut.contains(&t.name)).map(|t| t.name.clone()).collect();
-            r.cut.extend(at_work);
-        });
-    }
-    let mut mem = Mem { since: now_ms(), ..Mem::default() };
+    let restart = if restarted { live.read(|r| r.status.tasks().filter(|t| t.state == TaskState::Running).map(|t| t.name.clone()).collect()) } else { HashSet::new() };
+    let mut mem = Mem { since: now_ms(), restart, ..Mem::default() };
     loop {
         if closing(core) {
             return;
@@ -257,6 +251,8 @@ async fn look(core: &Arc<Core>, live: &Live, mem: &mut Mem) -> Next {
         mem.waits.clear();
         let mut soon = SAFETY;
         if let Some(d) = pause::hold(core, live).await {
+            // Checks that run are stopped too: they run again after it.
+            mem.judge = judge::Memo::default();
             // Who is no longer needed (a decision during the pause) is turned off all the same.
             release(core, live).await;
             return Next::After(d);
@@ -321,6 +317,8 @@ async fn look(core: &Arc<Core>, live: &Live, mem: &mut Mem) -> Next {
                 return Next::After(SAFETY);
             }
             let pragma = crate::pragma::is_on(core, &owner);
+            // The report says what it cost.
+            pause::add_up(core, live, &mut mem.pause);
             live.change(core, |r| {
                 // The plan may have grown meanwhile.
                 if !r.cancelling && over(r) == Some(state) {
@@ -497,6 +495,7 @@ async fn stop(core: &Arc<Core>, live: &Live, pragma: bool) {
     let late = late(core, &live.read(Record::clone)).await;
     let name = core.agent_info(live.read(|r| r.owner)).map(|i| i.spec.name).unwrap_or_default();
     if !closing(core) {
+        pause::add_up(core, live, &mut pause::Mind::default());
         live.change(core, |r| finish(r, &name, WorkflowState::Cancelled, late, pragma));
     }
 }
