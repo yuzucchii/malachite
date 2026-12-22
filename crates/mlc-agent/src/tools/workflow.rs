@@ -26,7 +26,7 @@ pub(crate) fn defs() -> Vec<ToolDef> {
 Design it as phases. One phase is a set of tasks that can run at the same time. The next phase starts only when the WHOLE previous phase is done, and by default it is told what the previous phase produced (each task's summary), so put work that needs earlier results in a later phase. \
 Give EVERY task: ONE role (the task name says what the agent is, e.g. `map-routes`, `write-tests`); ONE goal (a sentence stating what is true when it is done); a self-contained `task` instruction (the agent sees nothing of your conversation or of its siblings: name the files to read and to change, the commands to run, what not to touch, the constraints); and `acceptance` (how anyone can tell it is done: files that exist, tests that pass, output to produce). \
 Never give two tasks of one phase the same files to edit: they would overwrite each other; split by file or module, or put one in a later phase. Prefer many targeted agents over a few vague ones: a task like \"work on the backend\" is rejected, \"in crates/api/src/routes.rs add a /health route returning 200 and a test for it\" is not. Do not use it for one small job (do it yourself, or use spawn_agent for a single helper). \
-Vague, thin or copy-pasted tasks are refused with a message saying what to fix; rewrite the spec and call again. Limits: 8 phases, 16 tasks per phase, 40 tasks. After it starts, END YOUR TURN: you do not wait or poll, the workflow's report arrives here as a message when every phase is done (`workflow_status` shows progress, `cancel_workflow` stops it).",
+Vague, thin or copy-pasted tasks are refused with a message saying what to fix; rewrite the spec and call again. Limits: 8 phases, 16 tasks per phase, 40 tasks. Workers start from your last commit, so commit first. When a phase is done its work is merged into your branch, and the next phase starts from there; a merge that needs a decision waits for you. After it starts, END YOUR TURN: you do not wait or poll, the workflow's report arrives here as a message when every phase is done (`workflow_status` shows progress, `cancel_workflow` stops it).",
             obj(json!({
                 "name": {"type": "string", "description": "Short handle for the workflow: lowercase letters, digits and `-`, at most 32 characters."},
                 "goal": {"type": "string", "description": "One sentence: what is true when the whole workflow is done."},
@@ -49,8 +49,8 @@ Vague, thin or copy-pasted tasks are refused with a message saying what to fix; 
                                         "goal": {"type": "string", "description": "One sentence (at least 12 characters): what is true when this agent is done."},
                                         "task": {"type": "string", "description": "The complete instruction (at least 60 characters): what to do, where, what to use and not to touch. The agent sees nothing else."},
                                         "acceptance": {"type": "string", "description": "How the agent and the next phase can tell it is done: files, tests, output."},
-                                        "model": {"type": "string", "description": "provider:model for this agent. Default: your own model."},
-                                        "effort": {"type": "string", "description": "Reasoning effort: none, low, medium, high, xhigh or max, as its model supports."},
+                                        "model": {"type": "string", "description": "Not used: the owner chooses the workers' model."},
+                                        "effort": {"type": "string", "description": "Set it for every task, by difficulty: low for mechanical work, medium for clear work, high or xhigh for hard parts, max for design and review. Default: high."},
                                         "guardrails": {"type": "string", "enum": ["basic", "moderate", "high"], "description": "How guided the agent is. Default: chosen from its model."}
                                     },
                                     "required": ["name", "goal", "task", "acceptance"],
@@ -106,10 +106,11 @@ async fn run_workflow(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TRes
     // The teaching message is the tool error as it is: the model reads it and rewrites the spec.
     spec.validate()?;
     let status = env.start_workflow(ctx, spec.clone()).await.map_err(|e| refusal(&e))?;
-    Ok(ok(render_started(&status.id, &spec)))
+    Ok(ok(render_started(&status, &spec)))
 }
 
-fn render_started(id: &str, spec: &WorkflowSpec) -> String {
+fn render_started(status: &WorkflowStatus, spec: &WorkflowSpec) -> String {
+    let id = &status.id;
     let mut out = format!(
         "Started workflow {id} \"{}\" with {} tasks in {} phases. Goal: {}\n",
         spec.name,
@@ -122,6 +123,13 @@ fn render_started(id: &str, spec: &WorkflowSpec) -> String {
         for t in &p.tasks {
             out.push_str(&format!("  - {}: {}\n", t.name, clip(&one_line(&t.goal), 200)));
         }
+    }
+    if let Some(m) = &status.worker_model {
+        let at_once = status.max_parallel.map(|n| format!(", at most {n} at once")).unwrap_or_default();
+        out.push_str(&format!("The agents run on {m}{at_once}.\n"));
+    }
+    for n in &status.notes {
+        out.push_str(&format!("Note: {}\n", clip(&one_line(n), 400)));
     }
     out.push_str("Its report will arrive here as a message when every phase is done; end your turn now instead of waiting or polling. `workflow_status` shows progress and `cancel_workflow` stops it.");
     cut(out, MAX_TEXT)
@@ -273,7 +281,7 @@ fn model_ref(raw: &str, at: &str) -> Result<String, String> {
         !p.is_empty() && !model.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') && !m.chars().any(char::is_whitespace)
     });
     if shaped { Ok(m.to_string()) } else if m.is_empty() {
-        Err(format!("{at}: `model` is empty: leave it out to use your own model"))
+        Err(format!("{at}: `model` is empty: leave it out, the owner chooses the workers' model"))
     } else {
         Err(format!("{at}: `model` must look like `provider:model` (e.g. `z-ai:glm-5.2`), got `{}`", clip(raw, 60)))
     }
@@ -336,6 +344,13 @@ fn render_status(all: &[WorkflowStatus]) -> String {
 fn render_one(w: &WorkflowStatus, tasks: bool) -> String {
     let (done, all) = w.progress();
     let mut out = format!("{} \"{}\" [{}] {done}/{all} tasks done: {}\n", w.id, one_line(&w.name), word_workflow(w.state), clip(&one_line(&w.goal), 160));
+    if let Some(wait) = &w.waiting {
+        let merge = wait.merge.as_deref().map(|m| format!(" (merge {m})")).unwrap_or_default();
+        out.push_str(&format!("  waiting: {}{merge}\n", clip(&one_line(&wait.text), 300)));
+    }
+    for n in &w.notes {
+        out.push_str(&format!("  note: {}\n", clip(&one_line(n), 400)));
+    }
     for (i, p) in w.phases.iter().enumerate() {
         let cur = if i == w.current_phase && w.state == WorkflowState::Running { " <- now" } else { "" };
         out.push_str(&format!("  phase {} \"{}\" [{}]{cur}: {}\n", i + 1, one_line(&p.name), word_phase(p.state), clip(&one_line(&p.goal), 120)));

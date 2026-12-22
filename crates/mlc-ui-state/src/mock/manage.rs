@@ -72,7 +72,11 @@ fn change_notice(before: &AgentSpec, after: &AgentSpec) -> Option<String> {
         out.push(format!("This agent is now called {} (it was {}).", at_name(&after.name), at_name(&before.name)));
     }
     if before.provider != after.provider || before.model != after.model || before.reasoning_effort != after.reasoning_effort {
-        let effort = after.reasoning_effort.as_ref().map(|e| format!(" with {e} reasoning effort")).unwrap_or_default();
+        let effort = match after.reasoning_effort.as_deref() {
+            None => String::new(),
+            e if is_pragma(e) => " with Pragma on".to_string(),
+            Some(e) => format!(" with {e} reasoning effort"),
+        };
         out.push(format!("It now uses {}/{}{effort}.", after.provider, after.model));
     }
     if before.provider != after.provider {
@@ -299,16 +303,34 @@ impl MockInner {
             None if provider_changed => spec.model = self.default_model(&spec.provider),
             None => {}
         }
+        let asks_pragma = patch.reasoning_effort.as_ref().is_some_and(|e| is_pragma(e.as_deref()));
         if let Some(effort) = patch.reasoning_effort {
             spec.reasoning_effort = effort.map(|e| e.trim().to_string()).filter(|e| !e.is_empty());
         }
         if let Some(t) = patch.tuning {
             spec.tuning = t;
         }
+        // Like mlcd: refused where the agent cannot be on Pragma, and a change that takes it away says so.
+        let mut pragma_off = None;
+        if is_pragma(spec.reasoning_effort.as_deref()) {
+            let models = super::seed::models(self.seed == MockSeed::Showcase);
+            let tools = models.iter().find(|m| m.provider == spec.provider && m.id == spec.model).and_then(|m| m.caps.tools);
+            match mlc_protocol::pragma::block(&spec, &a.meta, tools, None) {
+                None => {}
+                Some(why) if asks_pragma => return Err(rpc_err(ErrorCode::BadRequest, why.reason())),
+                Some(why) => {
+                    spec.reasoning_effort = None;
+                    pragma_off = Some(format!("Pragma is off: {}", why.reason()));
+                }
+            }
+        }
         if a.spec == spec {
             return Ok(a);
         }
-        let notice = change_notice(&a.spec, &spec);
+        let mut notice = change_notice(&a.spec, &spec);
+        if let Some(off) = pragma_off {
+            notice = Some(notice.map_or(off.clone(), |n| format!("{n} {off}")));
+        }
         let entry = db.agents.iter_mut().find(|x| x.id == id).expect("found");
         entry.spec = spec;
         let a = entry.clone();

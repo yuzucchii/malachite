@@ -308,10 +308,11 @@ fn render_spawned(c: &ChildInfo) -> String {
             ),
         };
     }
+    let note = c.note.as_deref().map(|n| format!("\nNote: {}", one_line(n))).unwrap_or_default();
     format!(
         "Spawned @{name}, a thread in the `spawned` forum of your project, running {provider}:{model}. It has started on the task and does not see your conversation. \
          Its finish_task summary will arrive as a message in your room mentioning you: end your turn now instead of waiting or polling, and you will be woken when it is done. \
-         Until then `list_children` shows its state and `fire_child` lets it go if it gets stuck.",
+         Until then `list_children` shows its state and `fire_child` lets it go if it gets stuck.{note}",
         name = c.name, provider = c.provider, model = c.model,
     )
 }

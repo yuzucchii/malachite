@@ -403,8 +403,18 @@ pub(crate) async fn spawn_child(core: &Arc<Core>, ctx: &AgentCtx, req: SpawnChil
     }
     let family = spawned_in(core, parent.category);
 
-    // Provider, model, effort: the parent's unless told otherwise.
-    let (provider, wanted) = parse_model(req.model.as_deref().unwrap_or(""), &parent.spec)?;
+    // Provider, model, effort: the parent's unless told otherwise. The agents of one on Pragma run on the model the owner
+    // chose in Settings; a named model that makes media is used as asked (docs/specs/pragma.md §2).
+    let asked = req.model.as_deref().map(str::trim).filter(|m| !m.is_empty());
+    let (mut provider, mut wanted) = parse_model(asked.unwrap_or(""), &parent.spec)?;
+    let mut note = None;
+    if crate::pragma::is_on(core, &parent) && (asked.is_none() || !makes_media(core, &provider, &wanted).await) {
+        let (p, m) = crate::pragma::worker_model(core, &parent).await.map_err(|e| anyhow!("{e}"))?;
+        if let Some(a) = asked.filter(|_| p != provider || !m.eq_ignore_ascii_case(&wanted)) {
+            note = Some(format!("The owner chose the model of your agents ({p}:{m}): {a} was not used."));
+        }
+        (provider, wanted) = (p, m);
+    }
     if core.backend(&provider).is_none() {
         let mut known: Vec<String> = core.backends.read().keys().map(|p| p.to_string()).collect();
         known.sort();
@@ -523,7 +533,7 @@ pub(crate) async fn spawn_child(core: &Arc<Core>, ctx: &AgentCtx, req: SpawnChil
         );
     }
     drop(one_at_a_time);
-    let info = ChildInfo { agent: child.id, name: child.spec.name.clone(), provider: provider.to_string(), model, status: "working".into(), summary: None, note: None };
+    let info = ChildInfo { agent: child.id, name: child.spec.name.clone(), provider: provider.to_string(), model, status: "working".into(), summary: None, note };
     let Some(rx) = rx else { return Ok(info) };
     let report = wait_for_worker(core, &child, n, rx, ASK_WAIT_DEFAULT_S).await;
     let text = if report.complete {

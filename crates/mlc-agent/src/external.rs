@@ -4,7 +4,7 @@
 use crate::actor::{Core, UserInput};
 use crate::chat::{auto_commit, finish_turn_status};
 use crate::limits;
-use crate::prompt::{coordinator_system_prompt, is_coordinator, PromptOptions, COORDINATOR_DISALLOWED_CLAUDE_TOOLS};
+use crate::prompt::{coordinator_system_prompt, is_coordinator, PromptOptions, COORDINATOR_DISALLOWED_CLAUDE_TOOLS, PRAGMA_DISALLOWED_CLAUDE_TOOLS};
 use crate::tools::perceive::{self, Routes};
 use crate::tools::EXTERNAL_FINISH_TASK;
 use crate::writer::{CancelToken, MessageWriter};
@@ -33,6 +33,9 @@ pub(crate) struct ExternalState {
     /// The loaded-skills block the last session was started with (outer `None`: no session was ever started here).
     /// The block is part of the session's fixed prompt, so a different block means a restart.
     skills_started: Option<Option<String>>,
+    /// The Pragma block the last session was started with (outer `None`: no session was ever started here). Fixed with
+    /// the prompt like the skills, so a different one means a restart (docs/specs/pragma.md §3).
+    pragma_started: Option<Option<String>>,
     /// What the daemon resolved for the agent, as of this turn (how attachments reach the model). Its capability line
     /// is part of the session's fixed prompt, so a different line means a restart.
     caps: Option<ResolvedCapabilities>,
@@ -43,7 +46,7 @@ pub(crate) struct ExternalState {
 
 impl ExternalState {
     pub fn new(backend: Arc<dyn AgentBackend>) -> Self {
-        Self { backend, session: None, context_sent: false, skills_started: None, caps: None, fallback: None }
+        Self { backend, session: None, context_sent: false, skills_started: None, pragma_started: None, caps: None, fallback: None }
     }
 
     /// How images, PDFs and audio reach the model: what the daemon resolved, else the model's own facts.
@@ -101,6 +104,9 @@ impl ExternalState {
         core.env.loaded_skills_prompt(ctx).await.map(|b| b.trim().to_string()).filter(|b| !b.is_empty())
     }
 
+    /// The swarming instructions of an agent on Pragma, as its session's prompt has them.
+    fn pragma_now(eff: &EffectiveTuning) -> Option<String> { eff.pragma.as_ref().map(|t| crate::preset::pragma_block(t, true)) }
+
     /// Start the session if there is none, with `eff` (what the daemon resolved for this agent: guardrail preset,
     /// speed, compaction, spawning, capabilities). When it is started with `--resume` after its prompt changed, the
     /// [`Resumed`] parts should also go in front of the first message (not verified that `--append-system-prompt` is
@@ -150,6 +156,14 @@ impl ExternalState {
         let changed_on_resume = resume.is_some() && matches!(&self.skills_started, Some(prev) if *prev != skills);
         let line = caps_line(&ctx, eff.capabilities.as_ref());
         let line_changed = resume.is_some() && self.skills_started.is_some() && caps_line(&ctx, self.caps.as_ref()) != line;
+        // A conversation that began without Pragma, or that this actor did not start (the slider starts a new one), is
+        // told in its next message too; after an idle stop of the same actor it is not repeated.
+        let pragma = Self::pragma_now(&eff);
+        let pragma_new = pragma.clone().filter(|_| resume.is_some() && self.pragma_started.as_ref() != Some(&pragma));
+        let mut disallowed: Vec<&str> = if coordinator { COORDINATOR_DISALLOWED_CLAUDE_TOOLS.to_vec() } else { CLAUDE_SKILL_TOOLS.to_vec() };
+        if pragma.is_some() && !coordinator {
+            disallowed.extend(PRAGMA_DISALLOWED_CLAUDE_TOOLS);
+        }
         let (env, extra_write_paths) = core.env.session_env(&ctx).await;
         self.caps = eff.capabilities.clone();
         let cfg = AgentSessionConfig {
@@ -163,11 +177,7 @@ impl ExternalState {
             reasoning_effort: mlc_protocol::reasoning::request_effort(effort.as_deref()).map(str::to_string),
             env,
             extra_write_paths,
-            disallowed_tools: if coordinator {
-                COORDINATOR_DISALLOWED_CLAUDE_TOOLS.iter().map(|t| t.to_string()).collect()
-            } else {
-                CLAUDE_SKILL_TOOLS.iter().map(|t| t.to_string()).collect()
-            },
+            disallowed_tools: disallowed.into_iter().map(str::to_string).collect(),
             tuning: eff,
             // The attachment inbox, outside the working copy: Read opens the files saved there.
             extra_read_dirs: core.env.read_dirs(&ctx).await,
@@ -175,7 +185,12 @@ impl ExternalState {
         let session = self.backend.start(cfg).await.map_err(|e| format!("failed to start agent backend: {e}"))?;
         self.session = Some(session);
         self.skills_started = Some(skills.clone());
-        Ok(Resumed { skills: if changed_on_resume { skills } else { None }, caps_line: Some(line).filter(|l| line_changed && !l.is_empty()) })
+        self.pragma_started = Some(pragma);
+        Ok(Resumed {
+            skills: if changed_on_resume { skills } else { None },
+            caps_line: Some(line).filter(|l| line_changed && !l.is_empty()),
+            pragma: pragma_new,
+        })
     }
 }
 
@@ -186,6 +201,8 @@ struct Resumed {
     skills: Option<String>,
     /// The capability line ("- Can: …. Cannot: ….").
     caps_line: Option<String>,
+    /// The Pragma block.
+    pragma: Option<String>,
 }
 
 /// The capability line the session's prompt carries for `caps` (empty: none; the Chordinator's prompt has none).
@@ -226,6 +243,10 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ExternalState, input: UserInp
     {
         st.shutdown().await;
     }
+    // Pragma was switched on or off, or its block changed: same.
+    if st.session.is_some() && st.pragma_started.as_ref() != Some(&ExternalState::pragma_now(&eff)) {
+        st.shutdown().await;
+    }
     if st.session.is_some() {
         st.caps = eff.capabilities.clone();
     }
@@ -242,6 +263,9 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ExternalState, input: UserInp
     }
     if let Some(line) = &resumed.caps_line {
         w.push(Part::ContextInjected { summary: "Capabilities updated".into(), tokens: mlc_llm::estimate_tokens(line) });
+    }
+    if let Some(block) = &resumed.pragma {
+        w.push(Part::ContextInjected { summary: "Pragma".into(), tokens: mlc_llm::estimate_tokens(block) });
     }
 
     let mut text = input.turn_text(ctx.agent, ctx.room);
@@ -269,6 +293,9 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ExternalState, input: UserInp
     }
     if let Some(line) = resumed.caps_line {
         text = format!("<malachite-context>\nWhat you can do changed:\n{line}\n</malachite-context>\n\n{text}");
+    }
+    if let Some(block) = resumed.pragma {
+        text = format!("<malachite-context>\n{block}\n</malachite-context>\n\n{text}");
     }
     // No repo map for the Chordinator: it acts without an upfront scan.
     if is_coordinator(&ctx) {

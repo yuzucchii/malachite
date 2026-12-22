@@ -220,6 +220,10 @@ pub const COORDINATOR_DISALLOWED_CLAUDE_TOOLS: &[&str] = &[
     "NotebookRead", "Task", "Agent", "WebFetch", "WebSearch", "Skill", "SlashCommand",
 ];
 
+/// Claude Code's own ways to start agents, switched off while an agent is on Pragma: the owner follows and stops the
+/// workers of Malachite's workflows, and cannot see a swarm inside a session (docs/specs/pragma.md §3).
+pub const PRAGMA_DISALLOWED_CLAUDE_TOOLS: &[&str] = &["Task", "Agent", "Workflow"];
+
 /// The Chordinator's role prompt as Malachite ships it. mlcd writes it to
 /// `$MLC_HOME/agents/chordinator.md` once if the file is missing and never
 /// overwrites it: people edit that file ([`crate::AgentEnv::coordinator_prompt`]).

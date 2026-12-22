@@ -25,6 +25,8 @@ pub(crate) struct Subs {
     watch: bool,
     /// The client's `Hello` lists `live-turn.v1`: it is sent `Event::MessageCut`.
     live_turn: bool,
+    /// The client's `Hello` lists `pragma.v1`: it is sent `Event::WorkflowChanged` (docs/specs/pragma.md §4.6).
+    pragma: bool,
 }
 
 impl Subs {
@@ -56,6 +58,9 @@ impl Subs {
             return false;
         }
         if matches!(ev, Event::MessageCut { .. }) && !self.live_turn {
+            return false;
+        }
+        if matches!(ev, Event::WorkflowChanged(_)) && !self.pragma {
             return false;
         }
         match ev.category() {
@@ -162,6 +167,7 @@ async fn connection(core: Arc<Core>, stream: UnixStream) {
                 subs.lock().usage = speaks_usage(build.as_ref());
                 subs.lock().watch = speaks(build.as_ref(), mlc_protocol::build::caps::WATCH_V1);
                 subs.lock().live_turn = speaks(build.as_ref(), mlc_protocol::build::caps::LIVE_TURN_V1);
+                subs.lock().pragma = speaks(build.as_ref(), mlc_protocol::build::caps::PRAGMA_V1);
                 hello = true;
                 Some(Ok(Response::Hello {
                     protocol_version: PROTOCOL_VERSION,
