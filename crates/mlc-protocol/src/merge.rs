@@ -324,6 +324,17 @@ pub struct VersionContents {
 /// Max bytes of text a `ShowVersion` answer carries.
 pub const MAX_VERSION_TEXT: usize = 1024 * 1024;
 
+/// A `merge_branch` call or its permission card in a few words: "agent/ann into main", or what the call names of it.
+pub fn merge_branch_line(input: &serde_json::Value) -> String {
+    let given = |k: &str| input.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    match (given("branch"), given("into")) {
+        (Some(b), Some(into)) => format!("{b} into {into}"),
+        (Some(b), None) => b.to_string(),
+        (None, Some(into)) => format!("into {into}"),
+        (None, None) => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,6 +350,15 @@ mod tests {
             created_ms: 1,
             files_changed: 1,
         }
+    }
+
+    #[test]
+    fn a_merge_reads_as_a_line() {
+        let line = |v| merge_branch_line(&v);
+        assert_eq!(line(serde_json::json!({"branch": "agent/ann", "into": "main", "files": ["a"]})), "agent/ann into main");
+        assert_eq!(line(serde_json::json!({"branch": "@ann"})), "@ann");
+        assert_eq!(line(serde_json::json!({"into": "main"})), "into main");
+        assert_eq!(line(serde_json::json!({})), "");
     }
 
     #[test]

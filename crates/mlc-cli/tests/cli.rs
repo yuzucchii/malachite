@@ -460,6 +460,10 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
                     _ => Err(RpcError::not_found("permission")),
                 }
             }
+            Request::UndoChange { branch, change, .. } => {
+                let branch = branch.unwrap_or_else(|| "main".into());
+                Ok(Response::Undone { head: fake_change(&branch, &format!("undo {change}")) })
+            }
             Request::VcsUndo { branch, .. } => {
                 let branch = branch.unwrap_or_else(|| "main".into());
                 if branch == "fresh" {
@@ -1169,6 +1173,8 @@ async fn vcs_undo_deleted_and_recover() {
         "{}",
         o.stdout
     );
+    let o = mlc(dir.path(), &sock, &["vcs", "undo", "demo", "--change", "4f2a"]).await;
+    assert_eq!((o.code, o.stdout.as_str()), (0, "undid change 4f2a on main → abababababab  undo 4f2a\n"), "{}", o.stderr);
     let o = mlc(dir.path(), &sock, &["vcs", "undo", "demo", "fresh"]).await;
     assert_eq!(o.code, 1);
     assert!(

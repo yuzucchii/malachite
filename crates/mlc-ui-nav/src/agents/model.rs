@@ -342,6 +342,7 @@ pub fn permission_summary(subject: &PermissionSubject) -> String {
         PermissionSubject::Command { command, .. } => format!("$ {command}"),
         PermissionSubject::WriteOutside { path } => format!("write {}", path.display()),
         PermissionSubject::Network { host } => format!("network access to {host}"),
+        PermissionSubject::Tool { name, input } if name == "merge_branch" => format!("merge {}", mlc_protocol::merge::merge_branch_line(input)),
         PermissionSubject::Tool { name, .. } => format!("use tool {name}"),
     }
 }

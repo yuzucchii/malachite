@@ -1103,14 +1103,7 @@ pub(crate) async fn do_commit(env: &dyn AgentEnv, ctx: &AgentCtx, message: &str)
 async fn commit(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResult {
     let message = s_arg(input, "message")?.trim();
     if message.is_empty() { return Err("commit message is empty".into()); }
-    let committed = do_commit(env, ctx, message).await.map_err(|e| {
-        let e = format!("{e:#}");
-        if e.contains("waiting for a merge decision") {
-            format!("{e}. Use merge_conflicts to see the files and decide them, then finish_merge.")
-        } else {
-            e
-        }
-    })?;
+    let committed = do_commit(env, ctx, message).await.map_err(|e| merge::hint(format!("{e:#}")))?;
     match committed {
         None => Ok(ok("Nothing to commit: the workspace has no changes.")),
         Some(cs) => {

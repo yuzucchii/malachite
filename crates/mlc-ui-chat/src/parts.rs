@@ -1263,6 +1263,15 @@ mod summary_tests {
         assert_eq!(summary_turns("Compacted 99999999999 earlier turns"), Some(None), "overflow does not panic");
     }
 
+    /// The card of a landing shows what would change, not the JSON of a call.
+    #[test]
+    fn a_landing_card_lists_its_files() {
+        let input = serde_json::json!({"branch": "agent/ann", "into": "main", "files": ["a.rs", "b.rs"], "removed": ["c.rs"]});
+        assert_eq!(tool_input("merge_branch", &input), ("Files".to_string(), "a.rs\nb.rs\nc.rs (removed)".to_string()));
+        assert_eq!(model::tool_input_summary("mcp__malachite__merge_branch", &input), "agent/ann into main");
+        assert_eq!(tool_input("merge_branch", &serde_json::json!({"branch": "@ann"})).0, "Input");
+    }
+
     #[test]
     fn the_summary_line_names_turns_and_tokens() {
         assert_eq!(summary_line(Some(12), 1834), "Earlier turns summarized: 12 turns -> ~1.8k tokens");

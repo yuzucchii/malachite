@@ -95,6 +95,11 @@ fn names(list: &[String]) -> String {
     out
 }
 
+/// `e`, and what to do when the agent's working copy still waits for a merge.
+pub(super) fn hint(e: String) -> String {
+    if e.contains("waiting for a merge decision") { format!("{e}. Use merge_conflicts to see the files and decide them, then finish_merge.") } else { e }
+}
+
 async fn merge_branch(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: Option<&mut dyn PermissionUi>) -> TResult {
     let given = |key: &str| opt_s(input, key).map(str::trim).filter(|s| !s.is_empty());
     match (given("branch"), given("into")) {
@@ -112,7 +117,7 @@ async fn merge_branch(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: Opt
 }
 
 async fn bring(env: &dyn AgentEnv, ctx: &AgentCtx, branch: &str) -> TResult {
-    let b = env.bring_branch(ctx, branch).await.map_err(|e| format!("{e:#}"))?;
+    let b = env.bring_branch(ctx, branch).await.map_err(|e| hint(format!("{e:#}")))?;
     let mut run = ok(brought(&b, ctx));
     run.commit = b.saved;
     Ok(run)
@@ -165,7 +170,7 @@ fn first(b: &BroughtIn, ctx: &AgentCtx, into: &str) -> String {
 }
 
 async fn land(env: &dyn AgentEnv, ctx: &AgentCtx, into: &str, ui: Option<&mut dyn PermissionUi>) -> TResult {
-    let plan = match env.plan_landing(ctx, into).await.map_err(|e| format!("{e:#}"))? {
+    let plan = match env.plan_landing(ctx, into).await.map_err(|e| hint(format!("{e:#}")))? {
         LandingPlan::Nothing => return Ok(ok(format!("{into} already has everything on your branch."))),
         LandingPlan::First(b) => return Ok(err(first(&b, ctx, into))),
         LandingPlan::Ready(plan) => plan,
@@ -563,5 +568,58 @@ mod tests {
         assert!(s.contains("asked by you: keep the pager?"), "{s}");
         assert!(s.contains("decided: combined by a person — both notes"), "{s}");
         assert!(s.contains("automatically: Cargo.toml"), "{s}");
+    }
+
+    fn conflict(ours: &str, theirs: &str, line: u32) -> ConflictPart {
+        ConflictPart::Conflict { ours: ours.into(), theirs: theirs.into(), ancestor: Some("old\n".into()), ours_line: line, theirs_line: line + 1 }
+    }
+
+    #[test]
+    fn a_file_is_shown_conflict_by_conflict_with_a_few_lines_around() {
+        let same = |t: &str| ConflictPart::Same { text: t.into() };
+        let p = ConflictParts {
+            path: "a.rs".into(),
+            parts: vec![same("1\n2\n3\n4\n"), conflict("mine\n", "", 5), same("6\n7\n8\n9\n"), conflict("x\n", "y\n", 10)],
+            whole: None,
+        };
+        let s = render_parts(&p, 1);
+        assert!(s.contains("a.rs: 2 conflict(s)") && s.contains("`conflicts` = 2 entries in this order"), "{s}");
+        assert!(s.contains("=== conflict 1 of 2: target line 5, incoming line 6\n  2\n  3\n  4\n--- target:\nmine\n--- incoming: (no lines)\n--- both started from:\nold\n---\n  6\n  7\n  8\n"), "{s}");
+        let s = render_parts(&p, 2);
+        assert!(!s.contains("conflict 1 of 2") && s.contains("conflict 2 of 2"), "{s}");
+        let whole = ConflictParts { path: "a.png".into(), parts: vec![], whole: Some("it is a binary file".into()) };
+        assert!(render_parts(&whole, 1).contains("as a whole: it is a binary file"));
+    }
+
+    /// Nothing is cut silently: what is left out is counted, and the answer says where it goes on.
+    #[test]
+    fn many_and_long_conflicts_come_in_pages() {
+        let long = "a line of the file\n".repeat(400);
+        let p = ConflictParts { path: "a.rs".into(), parts: (0..40).map(|i| conflict(&long, "short\n", i)).collect(), whole: None };
+        let first = render_parts(&p, 1);
+        assert!(first.len() < super::super::MAX_TOOL_OUTPUT, "{}", first.len());
+        assert!(first.contains("[250 more lines not shown; show_version has the whole file]"), "{first}");
+        let next: usize = first.rsplit_once("merge_conflicts with from = ").and_then(|(_, n)| n.trim().trim_end_matches(']').parse().ok()).expect("where it goes on");
+        assert!(first.contains(&format!("=== conflict {} of 40", next - 1)) && !first.contains(&format!("=== conflict {next} of 40")), "{next}");
+        assert!(render_parts(&p, next).contains(&format!("=== conflict {next} of 40")));
+    }
+
+    #[test]
+    fn picks_are_one_entry_per_conflict() {
+        let of = |v: Value| picks(&json!({ "conflicts": v }));
+        assert_eq!(picks(&json!({})).unwrap(), None);
+        assert_eq!(
+            of(json!([{"take": "target"}, {"take": "Incoming"}, {"take": "both"}, {"take": "text", "text": "a\n"}, {"text": ""}, "both"])).unwrap().unwrap(),
+            [PartPick::Ours, PartPick::Theirs, PartPick::Both, PartPick::Text { text: "a\n".into() }, PartPick::Text { text: String::new() }, PartPick::Both]
+        );
+        assert_eq!(of(json!([{"take": "both"}, {"take": "text"}])).unwrap_err(), "conflict 2: `text` is missing");
+        assert!(of(json!([{"take": "ancestor"}])).unwrap_err().contains("conflict 1: `take` is target, incoming, both or text"));
+        assert!(of(json!("both")).unwrap_err().contains("one entry per conflict"));
+    }
+
+    #[test]
+    fn a_waiting_merge_in_the_way_says_what_to_do() {
+        assert!(hint("files are waiting for a merge decision".into()).ends_with("then finish_merge."));
+        assert_eq!(hint("no such branch".into()), "no such branch");
     }
 }

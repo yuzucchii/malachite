@@ -384,6 +384,9 @@ pub fn tool_input_summary(name: &str, input: &serde_json::Value) -> String {
     {
         return tool_input_summary("", &serde_json::json!({ "text": t }));
     }
+    if name.strip_prefix("mcp__malachite__").unwrap_or(name) == "merge_branch" {
+        return truncate(&mlc_protocol::merge::merge_branch_line(input), 100);
+    }
     const KEYS: [&str; 11] = [
         "command",
         "path",
