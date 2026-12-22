@@ -311,7 +311,7 @@ pub(super) fn seed_showcase(db: &mut Db, quill: AgentId, atlas: AgentId, bolt: A
             status: MessageStatus::Complete,
             place: Default::default(),
         };
-        db.messages.entry(q.room).or_default().push(msg);
+        db.push_message(msg);
     }
     if let Some(a) = find(db, atlas) {
         let id = db.watches.next();

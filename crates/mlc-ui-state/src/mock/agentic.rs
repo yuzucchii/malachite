@@ -238,7 +238,8 @@ impl MockInner {
         }
         let message =
             Message { id: MessageId::new(), category, room, author: Author::Human, created_ms: now_ms(), parts, status: MessageStatus::Complete, place: Default::default() };
-        self.insert_message(db, message.clone());
+        let message = self.insert_message(db, message);
+        self.live_turn_posted(this, db, room);
         let parsed = mention::parse(&text);
         let mut mentions = Vec::new();
         for name in parsed.names() {

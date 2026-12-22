@@ -160,6 +160,29 @@ macro_rules! expect {
     };
 }
 
+/// An answered history request: the messages alone, or (`live-turn.v1`) with the turns that reach into the page.
+enum HistoryPage {
+    Flat(Vec<Message>),
+    Room(RoomPage),
+}
+
+impl HistoryPage {
+    fn of(r: Response) -> Result<Self, String> {
+        match r {
+            Response::Messages(m) => Ok(HistoryPage::Flat(m)),
+            Response::RoomPage(p) => Ok(HistoryPage::Room(p)),
+            other => Err(unexpected(other)),
+        }
+    }
+
+    fn into_messages(self) -> Vec<Message> {
+        match self {
+            HistoryPage::Flat(m) => m,
+            HistoryPage::Room(p) => p.into_messages(),
+        }
+    }
+}
+
 impl AppStore {
     /// Create the store entity and register it as [`GlobalAppStore`].
     pub fn init(source: Arc<dyn DataSource>, cx: &mut App) -> Entity<AppStore> {
@@ -624,13 +647,18 @@ impl AppStore {
             return;
         }
         cx.notify();
-        let fut = self.source.call(Request::History { room, before: None, limit: HISTORY_PAGE });
+        let fut = self.source.call(self.newest_page(room, self.state.reload_limit(room)));
+        let epoch = self.state.connection_epoch();
         cx.spawn(async move |this, cx| {
-            let res = fut.await.and_then(expect!(Response::Messages(m) => m));
+            let res = fut.await.and_then(HistoryPage::of);
             let _ = this.update(cx, |s, cx| {
                 if !s.is_room_kept(room) {
                     // Released while loading: drop the placeholder and the page.
                     s.state.evict_room(room);
+                    return;
+                }
+                if s.state.connection_epoch() != epoch {
+                    // Asked before this connection was made: every room is loaded again for it (`refetch_all`).
                     return;
                 }
                 if s.state.history(room).is_none_or(|h| h.load != crate::state::LoadState::Loading) {
@@ -639,7 +667,11 @@ impl AppStore {
                 }
                 match res {
                     Ok(page) => {
-                        for id in s.state.finish_history_load(room, page, HISTORY_PAGE) {
+                        let refetch = match page {
+                            HistoryPage::Flat(page) => s.state.finish_history_load(room, page, HISTORY_PAGE),
+                            HistoryPage::Room(page) => s.state.finish_page_load(room, page),
+                        };
+                        for id in refetch {
                             s.refetch_message(room, id, cx);
                         }
                     }
@@ -651,13 +683,30 @@ impl AppStore {
         .detach();
     }
 
+    /// The request for the newest messages of `room`, running turns that began earlier included when the daemon can.
+    fn newest_page(&self, room: Room, limit: u32) -> Request {
+        if self.state.live_turns() { Request::RoomPage { room, before: None, limit } } else { Request::History { room, before: None, limit: HISTORY_PAGE } }
+    }
+
+    /// The newest messages of `room`, read from the server without touching the state (the queue checks replies with it).
+    pub(crate) fn read_newest(&self, room: Room) -> impl Future<Output = Result<Vec<Message>, String>> + 'static {
+        let page = self.source.call(self.newest_page(room, HISTORY_PAGE));
+        async move { page.await.and_then(HistoryPage::of).map(HistoryPage::into_messages) }
+    }
+
     /// Replace message `id` of `room` with the server's copy (used for
     /// streamed messages whose live content may have raced a history load).
     pub fn refetch_message(&mut self, room: Room, id: MessageId, cx: &mut Context<Self>) {
-        let before = self.state.refetch_cursor(room, id);
-        let fut = self.source.call(Request::History { room, before, limit: REFRESH_PAGE });
+        let seq = self.state.message(room, id).map_or(0, |m| m.place.seq);
+        let request = if self.state.live_turns() && seq > 0 {
+            // Exactly this message, however far above the loaded page it began.
+            Request::RoomPage { room, before: Some(seq + 1), limit: 1 }
+        } else {
+            Request::History { room, before: self.state.refetch_cursor(room, id), limit: REFRESH_PAGE }
+        };
+        let fut = self.source.call(request);
         cx.spawn(async move |this, cx| {
-            match fut.await.and_then(expect!(Response::Messages(m) => m)) {
+            match fut.await.and_then(HistoryPage::of).map(HistoryPage::into_messages) {
                 Ok(page) => {
                     let _ = this.update(cx, |s, cx| {
                         let before = s.state.revision;
@@ -676,18 +725,26 @@ impl AppStore {
     /// Load the page before the oldest loaded message. Resolves to the number of
     /// messages added (0 when nothing more / already loading).
     pub fn load_older(&mut self, room: Room, cx: &mut Context<Self>) -> Task<Result<usize, String>> {
-        let Some(before) = self.state.begin_load_older(room) else { return Task::ready(Ok(0)) };
+        let floor = if self.state.live_turns() { self.state.begin_load_older_page(room) } else { None };
+        let request = match floor {
+            Some(floor) => Request::RoomPage { room, before: Some(floor), limit: HISTORY_PAGE },
+            None => match self.state.begin_load_older(room) {
+                Some(before) => Request::History { room, before: Some(before), limit: HISTORY_PAGE },
+                None => return Task::ready(Ok(0)),
+            },
+        };
         cx.notify();
-        let fut = self.source.call(Request::History { room, before: Some(before), limit: HISTORY_PAGE });
+        let fut = self.source.call(request);
         cx.spawn(async move |this, cx| {
-            let res = fut.await.and_then(expect!(Response::Messages(m) => m));
+            let res = fut.await.and_then(HistoryPage::of);
             this.update(cx, |s, cx| {
                 if s.state.history(room).is_none_or(|h| !h.loading_older) {
                     // Cleared, evicted or reloaded meanwhile: the page is outdated.
                     return Ok(0);
                 }
                 let out = match res {
-                    Ok(page) => Ok(s.state.finish_load_older(room, page, HISTORY_PAGE)),
+                    Ok(HistoryPage::Flat(page)) => Ok(s.state.finish_load_older(room, page, HISTORY_PAGE)),
+                    Ok(HistoryPage::Room(page)) => Ok(s.state.finish_load_older_page(room, floor.unwrap_or_default(), page)),
                     Err(e) => {
                         s.state.fail_load_older(room, e.clone());
                         Err(e)

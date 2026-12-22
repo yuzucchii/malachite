@@ -228,13 +228,8 @@ impl MockInner {
         let agent = db.agents.remove(index);
         db.turns.remove(&id);
         db.agentic.last_active.remove(&id);
-        if let Some((reply, _)) = db.running.remove(&id)
-            && let Some(m) = Self::find_message(db, agent.room, reply)
-            && m.status == MessageStatus::Streaming
-        {
-            m.status = MessageStatus::Cancelled;
-            m.parts.retain(|p| !matches!(p, Part::Reasoning { .. }));
-            self.emit(Event::MessageFinished { id: reply, category: agent.category, room: agent.room, status: MessageStatus::Cancelled });
+        if let Some((reply, _)) = db.running.remove(&id) {
+            self.end_turn(db, agent.room, reply, MessageStatus::Cancelled);
         }
         if let Some(branches) = db.branches.get_mut(&agent.category) {
             for b in branches.iter_mut().filter(|b| b.owner == Some(id)) {

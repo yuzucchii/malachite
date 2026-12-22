@@ -19,6 +19,10 @@
 //! project serves a fixture snapshot (`mock/files/fixture.rs`) chosen by its
 //! root folder.
 //!
+//! Running turns stand below everything newer, like mlcd's (docs/specs/live-turn.md): every message goes through
+//! `MockInner::insert_message` and every turn ends in `MockInner::end_turn`, which cut the turns still running with the
+//! protocol's `timeline::sink`. The app's `--mock` shows it in `#live-turn` (`mock/live_turn.rs`).
+//!
 //! It also fakes sub-zero (`Request::Subzero`): a few supervised processes
 //! per seeded agent (an agent-backend lease, a bounded `bash`), one unbounded
 //! `vite dev` and one overdue `cargo test` that need attention, a budget
@@ -105,7 +109,12 @@ struct Db {
     categories: Vec<Category>,
     channels: Vec<Channel>,
     threads: Vec<ForumThread>,
+    /// In the order of `Message::place` (see [`Db::push_message`]).
     messages: HashMap<Room, Vec<Message>>,
+    /// `Place::seq` of the newest message.
+    last_seq: u64,
+    /// The scripted room of `--mock` (`mock/live_turn.rs`).
+    live: live_turn::MockLive,
     agents: Vec<AgentInfo>,
     /// Agents with a worker thread (only while they have turns to run).
     workers: HashMap<AgentId, Worker>,
@@ -204,7 +213,12 @@ impl MockSource {
     }
 
     /// The showcase ([`MockSeed::Showcase`]) with default timing (`malachite --mock`).
-    pub fn showcase() -> MockSource { Self::with_seed(MockOptions::default(), MockSeed::Showcase) }
+    /// plus `#live-turn`, where one agent works while two others talk.
+    pub fn showcase() -> MockSource {
+        let source = Self::with_seed(MockOptions::default(), MockSeed::Showcase);
+        live_turn::seed(&source.inner);
+        source
+    }
 
     /// No data ([`MockSeed::Empty`]) with default timing (`malachite --mock --empty`).
     pub fn empty() -> MockSource { Self::with_seed(MockOptions::default(), MockSeed::Empty) }
@@ -461,6 +475,11 @@ impl MockInner {
                 let start = end.saturating_sub(limit as usize);
                 Response::Messages(msgs[start..end].to_vec())
             }
+            Request::RoomPage { room, before, limit } => {
+                let page = RoomPage::of(db.messages.get(&room).map(Vec::as_slice).unwrap_or(&[]), before, limit as usize);
+                self.live_turn_viewed(this, db, room);
+                Response::RoomPage(page)
+            }
             Request::SendMessage { room, text } => {
                 let category = Self::room_category(db, room).ok_or_else(|| not_found("room"))?;
                 let msg = Message {
@@ -473,14 +492,15 @@ impl MockInner {
                     status: MessageStatus::Complete,
                     place: Default::default(),
                 };
-                self.insert_message(db, msg.clone());
+                let msg = self.insert_message(db, msg);
+                self.live_turn_posted(this, db, room);
                 if let Some(agent) = db.agents.iter().find(|a| a.room == room && a.state != AgentState::Stopped).map(|a| a.id) {
                     self.queue_turn(this, db, agent, Some((room, msg.id)), text);
                 }
                 Response::Message(msg)
             }
             Request::CancelMessage { id } => {
-                for (mid, flag) in db.running.values() {
+                for (mid, flag) in db.running.values().chain(&db.live.running) {
                     if *mid == id {
                         flag.store(true, Ordering::SeqCst);
                     }
@@ -807,15 +827,41 @@ impl MockInner {
         t
     }
 
-    fn insert_message(&self, db: &mut Db, msg: Message) {
+    /// Post `msg`: it gets its place, running turns of the room go on below it. Returns it as stored.
+    fn insert_message(&self, db: &mut Db, msg: Message) -> Message {
         if let Some(tid) = msg.room.thread
             && let Some(t) = db.threads.iter_mut().find(|t| t.id == tid) {
                 t.updated_ms = msg.created_ms.max(t.updated_ms);
                 let t = t.clone();
                 self.emit(Event::ThreadUpserted(t));
             }
-        db.messages.entry(msg.room).or_default().push(msg.clone());
-        self.emit(Event::MessageCreated(msg));
+        let msg = db.push_message(msg);
+        self.sink_running(db, msg.room, msg.id, msg.live_pos(), Some(msg.author));
+        self.emit(Event::MessageCreated(msg.clone()));
+        msg
+    }
+
+    /// The turns running in `room`, except `landed`, go on below `below` (`mlc_protocol::timeline::sink`).
+    fn sink_running(&self, db: &mut Db, room: Room, landed: MessageId, below: Pos, by: Option<Author>) {
+        let Db { messages, skills, .. } = db;
+        let Some(list) = messages.get_mut(&room) else { return };
+        let Some(category) = list.first().map(|m| m.category) else { return };
+        let mut running: Vec<&mut Message> = list.iter_mut().filter(|m| m.status == MessageStatus::Streaming && m.id != landed).collect();
+        let pending = |id: DecisionId| skills.decisions.iter().any(|d| d.id == id && d.state.is_pending());
+        for moved in mlc_protocol::timeline::sink(&mut running, below, by, now_ms(), &pending) {
+            self.emit(Event::MessageCut { id: moved.id, category, room, keep: moved.keep, cut: moved.cut });
+        }
+    }
+
+    /// The turn `id` is over (nothing happens if it was already): its reasoning goes, turns still running go on below it.
+    fn end_turn(&self, db: &mut Db, room: Room, id: MessageId, status: MessageStatus) {
+        let Some(m) = Self::find_message(db, room, id).filter(|m| m.status == MessageStatus::Streaming) else { return };
+        m.status = status.clone();
+        // Like mlcd: reasoning is streamed, never persisted (decision 25).
+        m.drop_reasoning();
+        let (category, below) = (m.category, m.live_pos());
+        self.emit(Event::MessageFinished { id, category, room, status });
+        self.sink_running(db, room, id, below, None);
     }
 
     fn find_message(db: &mut Db, room: Room, id: MessageId) -> Option<&mut Message> {
@@ -1168,7 +1214,7 @@ fn run_turn(weak: &Weak<MockInner>, agent: AgentId, prompt: Option<(Room, Messag
             place: Default::default(),
         };
         db.running.insert(agent, (msg.id, cancel.clone()));
-        inner.insert_message(&mut db, msg.clone());
+        let msg = inner.insert_message(&mut db, msg);
         (turn_no, info, msg)
     };
     let delay = inner.opts.word_delay;
@@ -1192,14 +1238,7 @@ fn run_turn(weak: &Weak<MockInner>, agent: AgentId, prompt: Option<(Room, Messag
     {
         let _ = inner.resolve_permission(&mut db, id, PermissionResolution::Denied { reason: Some("turn cancelled".into()) });
     }
-    if let Some(m) = MockInner::find_message(&mut db, info.room, msg.id)
-        && m.status == MessageStatus::Streaming
-    {
-        m.status = status.clone();
-        // Like mlcd: reasoning is streamed, never persisted (decision 25).
-        m.parts.retain(|p| !matches!(p, Part::Reasoning { .. }));
-        inner.emit(Event::MessageFinished { id: msg.id, category: info.category, room: info.room, status });
-    }
+    inner.end_turn(&mut db, info.room, msg.id, status);
     // A newer turn may have started meanwhile (the agent was stopped and
     // restarted): it owns the running slot and the agent's state.
     let ours = db.running.get(&agent).is_some_and(|(id, _)| *id == msg.id);
@@ -1390,6 +1429,15 @@ impl ProcSpec {
 }
 
 impl Db {
+    /// Store `msg` at the end of its room, with the next place in the store's order. No events: see
+    /// [`MockInner::insert_message`].
+    fn push_message(&mut self, mut msg: Message) -> Message {
+        self.last_seq += 1;
+        msg.place = Place { seq: self.last_seq, cuts: Vec::new() };
+        self.messages.entry(msg.room).or_default().push(msg.clone());
+        msg
+    }
+
     fn sz_init(&mut self) {
         self.sz.next_pid = 40_100;
         self.sz.started_ms = now_ms().saturating_sub(3 * 3_600_000);
@@ -1842,6 +1890,7 @@ impl MockInner {
 mod agentic;
 mod capabilities;
 mod files;
+mod live_turn;
 mod manage;
 mod merges;
 mod providers;
