@@ -150,10 +150,10 @@ fn plan(phases: &[&[&str]], on_failure: OnFailure) -> WorkflowSpec {
         phases: phases
             .iter()
             .enumerate()
-            .map(|(i, names)| PhaseSpec { name: format!("p{}", i + 1), goal: "The parts of this phase are finished.".into(), tasks: names.iter().map(|n| task(n)).collect(), pass_results: true })
+            .map(|(i, names)| PhaseSpec { name: format!("p{}", i + 1), goal: "The parts of this phase are finished.".into(), tasks: names.iter().map(|n| task(n)).collect(), ..Default::default() })
             .collect(),
         on_failure,
-        max_parallel: None,
+        ..Default::default()
     }
 }
 
