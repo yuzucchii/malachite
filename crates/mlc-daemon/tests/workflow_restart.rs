@@ -710,8 +710,11 @@ async fn clashed(how: Stop) -> Rig {
 async fn decide(r: &Rig) {
     let m = r.pending().await;
     assert_eq!(m.len(), 1, "one merge waits: {m:#?}\n{}", r.picture().await);
-    assert_eq!(r.file(&r.boss().branch, "notes/shared.md").await.as_deref(), Some("clash-a\n"), "nothing moved without a decision");
-    r.tool("resolve_conflict", json!({"merge": m[0].id, "path": "notes/shared.md", "pick": "incoming", "why": "the later one is complete"})).await;
+    // Whoever reported first was merged first: the one that waits is the other.
+    let theirs = r.file(m[0].from.as_deref().unwrap(), "notes/shared.md").await;
+    let first = if theirs.as_deref() == Some("clash-a\n") { "clash-b\n" } else { "clash-a\n" };
+    assert_eq!(r.file(&r.boss().branch, "notes/shared.md").await.as_deref(), Some(first), "nothing moved without a decision");
+    r.tool("resolve_conflict", json!({"merge": m[0].id, "path": "notes/shared.md", "pick": if first == "clash-a\n" { "incoming" } else { "current" }, "why": "the second one is complete"})).await;
     r.tool("finish_merge", json!({"merge": m[0].id})).await;
 }
 

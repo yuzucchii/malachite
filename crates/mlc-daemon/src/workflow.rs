@@ -33,7 +33,6 @@ mod pause;
 pub(crate) mod reviews;
 pub(crate) mod room;
 mod run;
-mod text;
 
 pub(crate) use ask::waited_for;
 

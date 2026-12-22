@@ -157,7 +157,7 @@ async fn bring_in(core: &Arc<Core>, live: &Live, owner: &AgentInfo, r: &Record, 
     let missing = if open || run.merged { Vec::new() } else { unrecorded(core, &worker).await };
     if !missing.is_empty() {
         live.change(core, |r| {
-            r.status.notes.push(super::text::unrecorded_note(&run.name, &missing, 8));
+            r.status.notes.push(unrecorded_note(&run.name, &missing, 8));
             if let Some(x) = r.runs.get_mut(task) {
                 x.unrecorded = missing;
             }
@@ -631,6 +631,12 @@ async fn gone_on(core: &Arc<Core>, r: &Record) -> Vec<(String, bool)> {
 
 /// The tasks whose worker still does more than its task, or did and that is not merged, when the workflow ends.
 pub(super) async fn late(core: &Arc<Core>, r: &Record) -> Vec<String> { gone_on(core, r).await.into_iter().map(|(n, _)| n).collect() }
+
+/// A worker wrote files that no commit records.
+fn unrecorded_note(worker: &str, paths: &[String], max: usize) -> String {
+    let who = at_name(worker);
+    format!("{who} wrote {}, which the project's ignore files leave out: that is on no branch, only in {who}'s working copy. If it is needed, ask {who} (ask_child) to write it to a path that is not ignored.", swarm::ticked(paths, max))
+}
 
 /// Files the worker wrote with its file tools that are in its working copy and on no commit, because the project
 /// ignores them: its result says "done", and nobody gets them.
