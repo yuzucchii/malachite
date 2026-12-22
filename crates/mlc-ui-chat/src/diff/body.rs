@@ -27,7 +27,7 @@ impl DiffWidget {
         } else {
             notice(icons::COMMIT, "No commits yet", "The first commit will appear here.", cx)
         };
-        column().id("diff-empty").overflow_y_scroll().flex_1().child(content).into_any_element()
+        column().scroll_y("diff-empty").flex_1().child(content).into_any_element()
     }
 
     fn review(&self, cx: &Context<Self>) -> AnyElement {
@@ -40,7 +40,10 @@ impl DiffWidget {
             .child(self.review_controls(cx))
             .child(
                 column().flex_1().bg(c.code_bg).overflow_hidden().child(
-                    list(self.diff_list.clone(), cx.processor(|this, ix, _, cx| this.render_diff_row(ix, cx))).flex_1().min_h_0().w_full(),
+                    scroll_list(&self.diff_list, "diff-lines", cx.processor(|this, ix, _, cx| this.render_diff_row(ix, cx)))
+                        .flex_1()
+                        .min_h_0()
+                        .w_full(),
                 ),
             )
             .into_any_element()
@@ -68,9 +71,8 @@ impl Render for DiffWidget {
                     |d, e| {
                         d.child(
                             div()
-                                .id("diff-error")
                                 .max_h(px(66.))
-                                .overflow_y_scroll()
+                                .scroll_y("diff-error")
                                 .px(px(16.))
                                 .py(px(6.))
                                 .text_color(c.danger)

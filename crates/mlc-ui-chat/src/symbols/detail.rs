@@ -153,8 +153,7 @@ impl SymbolSearchWidget {
         };
         let menu_text: SharedString = signature.into();
         let definition = column()
-            .id(ElementId::named_usize("sym-definition", self.visible[ix]))
-            .overflow_y_scroll()
+            .scroll_y(ElementId::named_usize("sym-definition", self.visible[ix]))
             .px(px(2.))
             .py(px(8.))
             .gap(px(8.))

@@ -27,7 +27,10 @@ pub mod merge;
 pub mod model;
 mod parts;
 pub mod perf;
+mod scroll_list;
 pub mod symbols;
+#[cfg(test)]
+mod test_stage;
 
 pub use chat::{ChatTab, ChatWidget};
 pub use inspector::{CapabilitiesPanel, PerformancePanel};
@@ -115,6 +118,12 @@ pub(crate) fn parse_category(state: &serde_json::Value) -> Option<CategoryId> {
 mod tests {
     use super::*;
     use mlc_protocol::*;
+
+    /// Every scroll container of this crate takes part in scroll arbitration (docs/specs/scroll.md).
+    #[test]
+    fn no_raw_scroll_containers() {
+        mlc_ui_kit::scroll::lint::assert_no_raw_scrollers(env!("CARGO_MANIFEST_DIR"));
+    }
 
     #[test]
     fn state_parsing() {

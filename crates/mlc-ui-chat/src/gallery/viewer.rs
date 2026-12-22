@@ -2,7 +2,7 @@
 //! verdict buttons.
 
 use gpui::{AnyElement, ImageSource, ObjectFit, canvas, img, px};
-use mlc_ui_kit::{Badge, Button, ButtonSize, Checkerboard, IconButton, Label, LabelColor, Spinner};
+use mlc_ui_kit::{Badge, Button, ButtonSize, Checkerboard, IconButton, Label, LabelColor, ScrollExt, Spinner};
 
 use super::tiles::{decode_file, empty};
 use super::*;
@@ -284,9 +284,8 @@ impl GalleryWidget {
                     .child(img(ImageSource::Render(image.clone())).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Fill));
                 if actual {
                     div()
-                        .id("gallery-actual")
                         .size_full()
-                        .overflow_scroll()
+                        .scroll_xy("gallery-actual")
                         .child(div().p(px(FIT_MARGIN)).flex().min_w_full().min_h_full().items_center().justify_center().child(framed))
                         .into_any_element()
                 } else {
@@ -329,9 +328,8 @@ impl GalleryWidget {
         let c = &t.colors;
         let caption = (!item.caption.is_empty()).then(|| {
             div()
-                .id("gallery-caption")
                 .max_h(px(88.))
-                .overflow_y_scroll()
+                .scroll_y("gallery-caption")
                 .text_size(t.metrics.text_sm)
                 .child(
                     div()

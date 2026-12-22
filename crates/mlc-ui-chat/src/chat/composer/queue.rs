@@ -385,8 +385,7 @@ impl ChatWidget {
             );
         }
         let mut body = column()
-            .id("delivery-options")
-            .overflow_y_scroll()
+            .scroll_y("delivery-options")
             .max_h(height - px(61.))
             .px(px(12.))
             .pb(px(12.))

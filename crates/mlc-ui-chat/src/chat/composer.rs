@@ -72,7 +72,7 @@ use mlc_protocol::lifecycle::Lifecycle;
 use mlc_protocol::slash::{self, SlashCommand, SlashError};
 use mlc_protocol::*;
 use mlc_ui_kit::input::{Down, Paste, Submit, Up};
-use mlc_ui_kit::{Button, ButtonSize, DotStatus, IconButton, InputEvent, Label, LabelColor, StatusDot, TextInput, Tooltip, icons, icons as ic};
+use mlc_ui_kit::{Button, ButtonSize, DotStatus, IconButton, InputEvent, Label, LabelColor, ScrollExt, StatusDot, TextInput, Tooltip, icons, icons as ic};
 use mlc_ui_state::agentic::{
     self as agentic, CommandReply, ComposerToken, MentionCandidate, PostNotice, SlashSuggestion, complete_mention, composer_token,
     error_text, post_notices, slash_suggestions,
@@ -2326,9 +2326,8 @@ impl ChatWidget {
         let t = cx.theme();
         let c = &t.colors;
         let mut list = column()
-            .id("chat-suggestions")
             .max_h(px(240.))
-            .overflow_y_scroll()
+            .scroll_y("chat-suggestions")
             .track_scroll(&self.compose.list_scroll)
             .mx(px(7.))
             .gap(px(2.));

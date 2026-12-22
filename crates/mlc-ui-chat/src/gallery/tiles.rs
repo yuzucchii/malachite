@@ -7,7 +7,7 @@ use std::path::Path;
 use gpui::{
     AnyElement, ImageDecodeLimits, ImageDecoder, ImageFrame, ImageSource, ObjectFit, SvgRenderer, canvas, img, px, uniform_list,
 };
-use mlc_ui_kit::{Badge, Button, ButtonSize, Checkerboard, Chip, Label, Spinner};
+use mlc_ui_kit::{Badge, Button, ButtonSize, Checkerboard, Chip, Label, Spinner, UniformListScrollExt};
 
 use super::*;
 
@@ -313,7 +313,7 @@ impl GalleryWidget {
                 rows_for(self.visible.len(), cols),
                 cx.processor(move |this, range: std::ops::Range<usize>, _, cx| range.map(|row| this.render_row(row, cols, cx)).collect::<Vec<_>>()),
             )
-            .track_scroll(&self.list)
+            .guard_scroll(&self.list)
             .with_decoration(mlc_ui_kit::ListScrollbar::new(cx.entity_id(), &self.list))
             .size_full()
             .into_any_element()

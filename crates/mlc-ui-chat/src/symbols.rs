@@ -13,8 +13,8 @@ use gpui::{
 };
 use mlc_protocol::*;
 use mlc_ui_kit::{
-    Button, ButtonSize, HighlightedLabel, IconButton, InputEvent, Select, SelectEvent, SelectOption, Spinner, TextInput, Tooltip,
-    fuzzy_match, icons,
+    Button, ButtonSize, HighlightedLabel, IconButton, InputEvent, ScrollExt, Select, SelectEvent, SelectOption, Spinner, TextInput, Tooltip,
+    UniformListScrollExt, fuzzy_match, icons,
 };
 use mlc_ui_state::{AppStore, Surface, show_menu};
 use mlc_ui_theme::{ActiveTheme, keys};

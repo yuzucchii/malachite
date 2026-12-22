@@ -21,7 +21,7 @@ use mlc_protocol::capability::{Capability, ResolvedCapabilities};
 use mlc_protocol::providers as providers_catalog;
 use mlc_protocol::reasoning::{ReasoningCaps, effort_label};
 use mlc_protocol::{ModelInfo, ModelPrice, PermissionMode, ProviderState};
-use mlc_ui_kit::{CapBadge, Chip, Switch, cap_glyph};
+use mlc_ui_kit::{CapBadge, Chip, Switch, UniformListScrollExt, cap_glyph};
 use mlc_ui_state::{CapChip, CapFilter, CapState, ManageAction, ModelAccount, StoreState, capability_words, is_unsupported, matches_capability_word, picker_chips, summary};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -1121,7 +1121,7 @@ impl ChatWidget {
                 .tooltip(Tooltip::text("Favorites · click again for all models"))
                 .on_click(choose_group(Group::Favorites)),
         );
-        let mut rail_accounts = column().id("picker-accounts").flex_1().min_h_0().overflow_y_scroll().gap(px(3.));
+        let mut rail_accounts = column().flex_1().min_h_0().scroll_y("picker-accounts").gap(px(3.));
         for acc in &list {
             let g = Group::Account(acc.id);
             let selected = current.is_some_and(|selected| selected.id == acc.id);
@@ -1188,7 +1188,7 @@ impl ChatWidget {
             })
         } else {
             let list = uniform_list("model-rows", listing.entries.len(), cx.processor(move |this, range, w, cx| this.model_rows(range, narrow, w, cx)))
-                .track_scroll(&p.scroll.0)
+                .guard_scroll(&p.scroll.0)
                 .h_full();
             column().flex_1().min_h_0().pt(px(4.)).child(list)
         };
@@ -1553,7 +1553,7 @@ impl ChatWidget {
                 let context = fmt_context(m.context_window);
                 r.child(div().truncate().text_size(metrics.text_xs).text_color(c.text_faint).child(if narrow { context } else { format!("{context} context") }))
             });
-        let mut body = column().id("reasoning").flex_1().min_h_0().overflow_y_scroll().py(px(4.));
+        let mut body = column().flex_1().min_h_0().scroll_y("reasoning").py(px(4.));
         if p.permissions {
             for (i, mode) in [PermissionMode::ReadOnly, PermissionMode::WorkspaceWrite, PermissionMode::FullAuto].into_iter().enumerate() {
                 let label = crate::model::mode_label(mode);

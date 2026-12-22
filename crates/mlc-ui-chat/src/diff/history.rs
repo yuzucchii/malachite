@@ -215,7 +215,11 @@ impl DiffWidget {
     }
 
     pub(super) fn history(&self, cx: &Context<Self>) -> AnyElement {
-        list(self.log_list.clone(), cx.processor(|this, ix, _, cx| this.commit_row(ix, cx))).w_full().flex_1().min_h_0().into_any_element()
+        scroll_list(&self.log_list, "diff-log", cx.processor(|this, ix, _, cx| this.commit_row(ix, cx)))
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .into_any_element()
     }
 
     pub(super) fn current(&self, cx: &Context<Self>) -> Option<AnyElement> {

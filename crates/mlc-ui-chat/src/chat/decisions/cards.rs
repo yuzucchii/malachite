@@ -4,7 +4,7 @@
 //! [`crate::attachment::sanitize`]; never as markdown, links or HTML.
 
 use gpui::{ElementId, FontWeight, Hsla};
-use mlc_ui_kit::{ButtonSize, ButtonVariant, Checkbox, LabelColor, CodeBlock, Collapsible, IconButton, Radio, RiskBadge, Spinner, Switch};
+use mlc_ui_kit::{ButtonSize, ButtonVariant, Checkbox, LabelColor, CodeBlock, Collapsible, IconButton, Radio, RiskBadge, ScrollExt, Spinner, Switch};
 
 use super::*;
 use crate::attachment::sanitize;
@@ -61,12 +61,12 @@ fn shell(s: Shell, body: AnyElement, footer: Option<AnyElement>, cx: &App) -> An
             .overflow_hidden()
             .child(
                 div()
-                    .id(eid("decision-card-body", s.id, 0))
                     .flex()
                     .flex_col()
                     .min_w_0()
                     .min_h_0()
-                    .when(fill, |d| d.flex_1().overflow_y_scroll())
+                    .when(fill, |d| d.flex_1())
+                    .scroll_axes(eid("decision-card-body", s.id, 0), false, fill)
                     .gap(px(9.))
                     .p(px(12.))
                     .child(

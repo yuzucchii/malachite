@@ -11,11 +11,11 @@ use std::cell::OnceCell;
 use gpui::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, ElementId, Entity, Focusable, FontWeight, IntoElement,
     ListAlignment, ListOffset, ListState, MouseButton, Render, SharedString, StyledText, Subscription, Task, Window, div,
-    list, prelude::*, px,
+    prelude::*, px,
 };
 use mlc_protocol::*;
 use mlc_ui_kit::{
-    Button, ButtonSize, DiffLineKind, IconButton, InputEvent, Select, SelectEvent, SelectOption, Spinner, SyntaxSpan, TextInput,
+    Button, ButtonSize, DiffLineKind, IconButton, InputEvent, ScrollExt, Select, SelectEvent, SelectOption, Spinner, SyntaxSpan, TextInput,
     Tooltip, icons,
 };
 use mlc_ui_state::{AppStore, Surface, show_menu};
@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 
 use crate::inspector::*;
 use crate::model::{self, DiffRow};
+use crate::scroll_list::scroll_list;
 use crate::symbols::file_location;
 mod body;
 mod changes;

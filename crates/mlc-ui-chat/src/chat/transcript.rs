@@ -112,6 +112,7 @@ impl ChatWidget {
             } => self.render_part(room, ix, msg_ix, part_ix, part_row, entity, cx),
         };
         div()
+            .debug_selector(move || format!("{ROW_SELECTOR}-{ix}"))
             .w_full()
             .min_w_0()
             .on_mouse_down(gpui::MouseButton::Right, move |ev, w, cx| {

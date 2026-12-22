@@ -16,11 +16,11 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable, FollowMode, IntoElement,
-    ListAlignment, ListOffset, ListState, Pixels, Render, SharedString, Subscription, Window, div, list, prelude::*, px,
+    ListAlignment, ListOffset, ListState, Pixels, Render, SharedString, Subscription, Window, div, prelude::*, px,
 };
 use mlc_protocol::*;
 use mlc_ui_kit::{
-    Button, Chip, DotStatus, InputEvent, Label, MarkdownDoc, StatusDot, TextArea, TextInput, Tooltip, icons,
+    Button, Chip, DotStatus, InputEvent, Label, MarkdownDoc, ScrollExt, StatusDot, TextArea, TextInput, Tooltip, icons,
 };
 use mlc_ui_state::{AppStore, LoadState, RoomInterest, StoreState};
 use mlc_ui_theme::{ActiveTheme, keys};
@@ -30,6 +30,7 @@ use serde_json::{Value, json};
 use crate::merge::{self, FileKey, ShownCode};
 use crate::model::{self, PartRow, Row, RowKind, ToolStatus, TrajectoryEntry, TrajectoryKind};
 use crate::parts::{self, part_id};
+use crate::scroll_list::scroll_list;
 
 // Attachment rows and saving (C5).
 mod attachments;
@@ -41,6 +42,8 @@ mod lightbox;
 mod media;
 // Agentic composer: `/` commands, `@` autocomplete, mention notices, attachments (C4).
 mod composer;
+#[cfg(test)]
+mod scroll_tests;
 // Status and the Chat / Trajectory toggle, shown in the dock's tab strip.
 mod toolbar;
 // The activity view of the Trajectory tab.
@@ -69,6 +72,8 @@ pub use toolbar::{AUTONOMY_CARD_SELECTOR, AUTONOMY_PAUSE_SELECTOR, GOAL_CHIP_SEL
 
 /// Debug selector of the "Jump to latest" pill.
 pub const JUMP_SELECTOR: &str = "chat-jump-to-latest";
+/// Debug selector prefix of the transcript's rows: `"{ROW_SELECTOR}-{index}"`, for the rows in view (tests only).
+pub const ROW_SELECTOR: &str = "chat-row";
 /// Debug selector of the "Follow the selection" button of a deleted pinned room.
 pub const UNPIN_SELECTOR: &str = "chat-unpin";
 
@@ -693,7 +698,6 @@ impl ChatWidget {
         }
         let entity = cx.entity().downgrade();
         let mut col = div()
-            .id("pending-permissions")
             .debug_selector(|| "chat-loose".into())
             .flex_none()
             .flex()
@@ -704,7 +708,7 @@ impl ChatWidget {
             .max_w(column_width)
             .min_h_0()
             .max_h(gpui::relative(0.28))
-            .overflow_y_scroll()
+            .scroll_y("pending-permissions")
             .pt(px(4.));
         for group in dedupe_permissions(loose) {
             let request = group.request;
@@ -872,7 +876,7 @@ impl ChatWidget {
         let s = self.store.read(cx);
         let names = |a: Author| s.author_name(a);
         let cards: Vec<merge::MergeCard> = merges.iter().map(|m| merge::card(m, &names)).collect();
-        let mut col = div().id("chat-merge-cards").flex_none().flex().flex_col().gap(px(6.)).max_h(px(420.)).overflow_y_scroll();
+        let mut col = div().flex_none().flex().flex_col().gap(px(6.)).max_h(px(420.)).scroll_y("chat-merge-cards");
         for c in &cards {
             col = col.child(merge::render(c, &self.merge_ui, &actions, cx));
         }
@@ -1054,7 +1058,7 @@ impl Render for ChatWidget {
             self.render_no_room(cx)
         } else {
             match self.tab {
-                ChatTab::Chat => list(self.list.clone(), cx.processor(|this, ix, window, cx| this.render_row(ix, window, cx)))
+                ChatTab::Chat => scroll_list(&self.list, "chat-transcript", cx.processor(|this, ix, window, cx| this.render_row(ix, window, cx)))
                     .flex_1()
                     .w_full()
                     .into_any_element(),

@@ -632,9 +632,8 @@ impl ChatWidget {
                 );
             }
             let mut list = column()
-                .id("completions")
                 .max_h((height - px(134.)).max(px(58.)).min(px(235.)))
-                .overflow_y_scroll()
+                .scroll_y("completions")
                 .track_scroll(&p.scroll)
                 .mx(px(7.))
                 .gap(px(2.));
