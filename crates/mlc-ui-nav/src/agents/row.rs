@@ -2,6 +2,7 @@
 //! use extra height. GPUI's variable-height list creates the visible rows.
 use super::model::{spawned_by, toggle_collapsed};
 use super::*;
+use mlc_protocol::pragma::is_pragma;
 use mlc_ui_kit::layout::{column as stack, row as line};
 
 /// The trailing action of a row (package U6: fire). `None` leaves the row as it is. Rendered as the last child of
@@ -24,6 +25,9 @@ fn preset_icon(preset: GuardrailPreset) -> &'static str {
 
 /// Thinking as one short phrase; `None` when the model's default applies.
 fn effort_text(effort: Option<&str>) -> Option<String> {
+    if is_pragma(effort) {
+        return Some("Pragma".into());
+    }
     Some(match effort? {
         "none" => "thinking off".into(),
         "on" => "thinking on".into(),
@@ -315,7 +319,13 @@ impl AgentsWidget {
         let fast = (tuning.speed == Some(Speed::Fast)).then(|| {
             chip("fast", Some(icons::FAST), "Fast".into(), "Fast mode: the provider's quicker tier".into(), c.accent)
         });
-        let think = effort.map(|e| chip("think", Some(icons::BRAIN), e.clone(), format!("Reasoning: {e}"), c.text_muted));
+        let think = effort.map(|e| {
+            if is_pragma(a.spec.reasoning_effort.as_deref()) {
+                chip("think", Some(crate::dialogs::PRAGMA_ICON), e, "Pragma: plans in phases and runs a swarm of agents for each one".into(), c.warning)
+            } else {
+                chip("think", Some(icons::BRAIN), e.clone(), format!("Reasoning: {e}"), c.text_muted)
+            }
+        });
         let parent = spawned.map(|s| chip("spawned", Some(icons::ROBOT), s.clone(), s, c.text_muted));
         // "N skills" (with how many wait for the owner): opens the Skills panel pinned to this agent.
         let summary = state.shelf_summary(id);
@@ -463,7 +473,9 @@ impl AgentsWidget {
                     .gap(px(8.))
                     .child(glyph(icons::ROBOT, 16.))
                     .child(div().flex_1().min_w_0().truncate().child(model_label(store, a).to_owned()))
-                    .when_some(a.spec.reasoning_effort.clone(), |d, effort| d.child(effort)),
+                    .when_some(a.spec.reasoning_effort.clone(), |d, effort| {
+                        if is_pragma(Some(&effort)) { d.child(div().text_color(c.warning).child("Pragma")) } else { d.child(effort) }
+                    }),
             )
             // What it can do and who does each part, as one line of badges (each with its sentence).
             .child(line().gap(px(8.)).child(glyph(icons::CAPABILITY, 16.)).child(crate::capabilities::AgentCaps::new(id)))

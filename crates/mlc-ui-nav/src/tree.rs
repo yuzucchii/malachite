@@ -50,7 +50,11 @@ impl AgentBrief {
             name: a.spec.name.clone(),
             // An agent on hold waits (for a limit's reset, the owner or a raised cap): never idle, failed or stopped.
             activity: AgentActivity::of_agent(a),
-            state_label: crate::status::agent_label_short(a),
+            state_label: if mlc_protocol::is_pragma(a.spec.reasoning_effort.as_deref()) {
+                format!("{} · Pragma", crate::status::agent_label_short(a))
+            } else {
+                crate::status::agent_label_short(a)
+            },
         }
     }
 }
