@@ -124,6 +124,7 @@ pub(super) async fn hold(core: &Arc<Core>, live: &Live) -> Option<Duration> {
 }
 
 fn end(core: &Core, live: &Live) {
+    room::set_right(core, live);
     live.change(core, |r| {
         r.status.paused = None;
         if r.status.waiting.as_ref().is_some_and(|w| w.kind == WaitKind::Paused) {

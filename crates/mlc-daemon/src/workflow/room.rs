@@ -274,6 +274,15 @@ pub(super) fn trouble(core: &Core, live: &Live, mem: &mut Mem, task: &str, error
     }
 }
 
+/// A pause ends. Agents that were refused meanwhile were refused before the owner had set it right: they go on too, and
+/// their old error says nothing any more.
+pub(super) fn set_right(core: &Core, live: &Live) {
+    let refused = cut_off(core, live, Trouble::Setup);
+    if !refused.is_empty() {
+        live.change(core, |r| r.cut.extend(refused));
+    }
+}
+
 /// What the agent that tries the provider came to.
 enum Probe {
     Open,
@@ -316,13 +325,13 @@ fn probed(core: &Core, live: &Live, mem: &Mem, task: &str, since: Millis) -> Pro
     if core.history(info.room, None, 10).is_ok_and(|all| all.iter().any(said)) { Probe::Answered } else { Probe::Open }
 }
 
-/// Tasks whose agents stand still because the provider did not answer, in the plan's order.
-fn cut_off(core: &Core, live: &Live) -> Vec<String> {
+/// Tasks whose agents stand still because of this trouble, in the plan's order.
+fn cut_off(core: &Core, live: &Live, by: Trouble) -> Vec<String> {
     let runs: Vec<(String, AgentId)> = live.read(|r| {
         let stands = r.status.tasks().filter(|t| t.state == TaskState::Running && t.step == TaskStep::Work && !r.cut.contains(&t.name));
         stands.filter_map(|t| Some((t.name.clone(), r.runs.get(&t.name)?.agent))).collect()
     });
-    let failed = |a: AgentId| core.agent_info(a).is_ok_and(|i| matches!(core.effective_state(&i), AgentState::Failed { error } if trouble_of(&error) == Trouble::Provider));
+    let failed = |a: AgentId| core.agent_info(a).is_ok_and(|i| matches!(core.effective_state(&i), AgentState::Failed { error } if trouble_of(&error) == by));
     runs.into_iter().filter(|(_, a)| failed(*a)).map(|(t, _)| t).collect()
 }
 
@@ -350,7 +359,7 @@ pub(super) async fn outage(core: &Arc<Core>, live: &Live, mem: &mut Mem) -> Step
         return Step::Soon(Duration::from_millis(left));
     }
     // Nobody is left who was cut off: the next start tells.
-    let Some(task) = cut_off(core, live).into_iter().next() else { return over(core, live, mem) };
+    let Some(task) = cut_off(core, live, Trouble::Provider).into_iter().next() else { return over(core, live, mem) };
     tracing::info!("workflow {}: the agent of task {task} tries the provider again (try {})", live.id, o.tries + 1);
     mem.restart.insert(task.clone());
     set(&|x| (x.probe, x.next_ms) = (Some(task.clone()), now))
@@ -358,7 +367,7 @@ pub(super) async fn outage(core: &Arc<Core>, live: &Live, mem: &mut Mem) -> Step
 
 /// It answers: everybody goes on, one after the other, and more start as at the beginning.
 fn over(core: &Core, live: &Live, mem: &mut Mem) -> Step {
-    let back = cut_off(core, live);
+    let back = cut_off(core, live, Trouble::Provider);
     tracing::info!("workflow {}: its provider answers again; {} more agents go on", live.id, back.len());
     live.change(core, |r| {
         r.outage = None;

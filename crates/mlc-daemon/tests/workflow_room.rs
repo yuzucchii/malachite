@@ -258,7 +258,7 @@ async fn a_mac_without_memory_runs_one_at_a_time_and_says_so() {
     f.ends_done(4).await;
 }
 
-/// Little disk: one at a time. Hardly any: it pauses, and goes on by itself.
+/// Little disk: one at a time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_disk_holds_a_swarm_back() {
     let mac = FakeMac::new(64 * GB, 12 * GB);
@@ -315,7 +315,7 @@ async fn builds_take_turns_and_the_owners_agents_do_not_wait() {
 /// used up an agent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_outage_is_waited_out_by_one_probe_at_a_time() {
-    let swarm = Swarm { broken: Mutex::new(Some("API Error: 529 overloaded".into())), ..Swarm::default() };
+    let swarm = Swarm { broken: Mutex::new(Some("API Error: 529 overloaded".into())), command: Some(json!({"command": "echo $TASK"})), ..Swarm::default() };
     let f = Fx::start(swarm, |c| c.swarm.probe_after_ms = |_| 700).await;
     f.run(8).await;
     let w = f.until("it waits for the provider", |w| running(w) > 0 && w.waiting.as_ref().is_some_and(|w| w.kind == WaitKind::Provider)).await;
