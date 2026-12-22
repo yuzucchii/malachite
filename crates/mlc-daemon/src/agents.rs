@@ -224,10 +224,23 @@ impl Core {
     pub async fn spawn_agent(
         self: &Arc<Self>,
         category: CategoryId,
-        spec: AgentSpec,
+        mut spec: AgentSpec,
         placement: AgentPlacement,
         initial_prompt: Option<String>,
     ) -> RpcResult<AgentInfo> {
+        // Pragma asked for on an agent that cannot be on it (docs/specs/pragma.md §2). A fork is not asked: a copy keeps
+        // what is stored. (An unknown provider is refused below.)
+        if is_pragma(spec.reasoning_effort.as_deref())
+            && let Some(backend) = self.backend(&spec.provider)
+        {
+            if spec.model.trim().is_empty() {
+                spec.model = self.try_default_model(&spec.provider, &backend).await?;
+            }
+            let model = crate::tuning::model_info(self, &spec.provider, &spec.model).await;
+            if let Some(why) = crate::pragma::refusal(self, &spec, &AgentMeta::default(), model.as_ref()) {
+                return Err(RpcError::bad_request(why.reason()));
+            }
+        }
         self.spawn_agent_as(category, spec, placement, initial_prompt, false).await
     }
 
@@ -279,13 +292,6 @@ impl Core {
         }
         // Provider and model are final: the stored effort is one the model accepts (never a reason to refuse).
         crate::tuning::clamp_spec(self, &mut spec).await;
-        // Pragma on an agent that cannot be on it (docs/specs/pragma.md §2). A copy (`from`) keeps what is stored.
-        if from.is_none() && !builtin && is_pragma(spec.reasoning_effort.as_deref()) {
-            let model = crate::tuning::model_info(self, &spec.provider, &spec.model).await;
-            if let Some(why) = crate::pragma::refusal(self, &spec, &AgentMeta::default(), model.as_ref()) {
-                return Err(RpcError::bad_request(why.reason()));
-            }
-        }
 
         let _guard = self.lifecycle.lock().await;
         // 1. Validate the placement and check the online cap before creating
