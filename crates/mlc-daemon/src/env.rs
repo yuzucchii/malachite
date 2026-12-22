@@ -339,7 +339,12 @@ impl AgentEnv for DaemonEnv {
 
     async fn session_env(&self, ctx: &AgentCtx) -> (Vec<(String, String)>, Vec<PathBuf>) {
         let mut write_paths = Vec::new();
-        let env = build_env(&self.core, ctx, &mut write_paths).await;
+        let mut env = build_env(&self.core, ctx, &mut write_paths).await;
+        // Claude Code runs its commands itself. This process has the bare PATH of a LaunchAgent: with the owner's own, its
+        // shell finds `node`, `cargo` and the rest, as `bash` and `run_code` do.
+        if let Ok(Some(path)) = tokio::task::spawn_blocking(mlc_policy::sandbox::login_path).await {
+            env.push(("PATH".into(), path));
+        }
         (env, write_paths)
     }
 
