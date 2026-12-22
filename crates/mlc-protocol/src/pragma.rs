@@ -39,6 +39,16 @@ pub const MAX_BUDGET_USD: f64 = 100_000.0;
 pub const DEFAULT_REVIEW_ROUNDS: u8 = 3;
 /// Builds and test runs of a workflow's agents at once ([`settings::PRAGMA_BUILDS`]); unset: from cores and memory.
 pub const MAX_BUILDS: u8 = 32;
+/// "No limit" as a value of [`settings::PRAGMA_BUDGET_USD`], the same as `null`. The GUI writes this one: `GetSetting` cannot
+/// answer a stored `null` so that a client can tell it from an unset key.
+pub const NO_BUDGET: &str = "none";
+
+/// Builds at once when [`settings::PRAGMA_BUILDS`] is not set: what the cores and the memory of the Mac carry.
+pub fn automatic_builds(cores: u32, mem_bytes: u64) -> u8 {
+    const GB: u64 = 1 << 30;
+    let by_memory = mem_bytes.saturating_sub(4 * GB) / (5 * GB);
+    u64::from(cores / 4).min(by_memory).clamp(1, u64::from(MAX_BUILDS)) as u8
+}
 
 /// Is this stored effort Pragma? (Case and spaces around it do not matter, like for every effort.)
 pub fn is_pragma(effort: Option<&str>) -> bool { effort.is_some_and(|e| e.trim().eq_ignore_ascii_case(PRAGMA)) }
@@ -164,11 +174,12 @@ impl PragmaSettings {
     }
 }
 
-/// The stored [`settings::PRAGMA_BUDGET_USD`] in micro-dollars. Unset or unreadable: the default, never "no limit"; `null`:
-/// no limit.
+/// The stored [`settings::PRAGMA_BUDGET_USD`] in micro-dollars. Unset or unreadable: the default, never "no limit"; `null`
+/// or [`NO_BUDGET`]: no limit.
 pub fn budget(value: Option<&Value>) -> Option<u64> {
     match value {
         Some(Value::Null) => None,
+        Some(Value::String(s)) if s == NO_BUDGET => None,
         Some(v) => match v.as_f64().filter(|n| n.is_finite() && *n > 0.0) {
             Some(n) => Some((n.min(MAX_BUDGET_USD) * 1_000_000.0).round() as u64),
             None => Some(DEFAULT_BUDGET_USD * 1_000_000),
@@ -215,6 +226,7 @@ pub fn check_setting(key: &str, value: &Value) -> Result<(), String> {
         settings::PRAGMA_BUILDS => whole(1, MAX_BUILDS.into()),
         settings::PRAGMA_BUDGET_USD => match value {
             Value::Null => Ok(()),
+            Value::String(s) if s == NO_BUDGET => Ok(()),
             v if v.as_f64().is_some_and(|n| n.is_finite() && n > 0.0 && n <= MAX_BUDGET_USD) => Ok(()),
             _ => Err(format!("{key} must be an amount in dollars above 0, like 25, or null for no limit")),
         },
@@ -365,6 +377,29 @@ mod tests {
         assert_eq!(budget(Some(&Value::Null)), None, "null is no limit");
         assert_eq!((budget(Some(&json!("lots"))), budget(Some(&json!(0)))), (Some(50_000_000), Some(50_000_000)), "never \"no limit\" by mistake");
         assert_eq!(PragmaSettings::KEYS.len(), 7);
+    }
+
+    /// `GetSetting` answers an unset key and a stored `null` with the same JSON, so a client that writes `null` would read
+    /// back the default of $50 while the daemon has no limit.
+    #[test]
+    fn no_limit_has_a_value_that_survives_the_wire() {
+        use crate::Response;
+        let over = |v: Option<Value>| match serde_json::from_str(&serde_json::to_string(&Response::Setting(v)).unwrap()).unwrap() {
+            Response::Setting(v) => v,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(over(Some(Value::Null)), None);
+        let none = json!(NO_BUDGET);
+        assert_eq!(check_setting(settings::PRAGMA_BUDGET_USD, &none), Ok(()));
+        assert_eq!(budget(over(Some(none)).as_ref()), None);
+        assert!(check_setting(settings::PRAGMA_BUDGET_USD, &json!("lots")).is_err());
+    }
+
+    #[test]
+    fn builds_follow_the_cores_and_the_memory() {
+        let gb = |n: u64| n << 30;
+        assert_eq!((automatic_builds(10, gb(16)), automatic_builds(4, gb(64)), automatic_builds(16, gb(8))), (2, 1, 1));
+        assert_eq!((automatic_builds(1, 0), automatic_builds(24, gb(128)), automatic_builds(1_000, gb(4_000))), (1, 6, 32));
     }
 
     #[test]
