@@ -292,7 +292,7 @@ impl EffortFire {
         if !self.burns() {
             return;
         }
-        window.with_content_mask(Some(seat.mask.clone()), |window| {
+        window.with_content_mask(Some(seat.mask), |window| {
             self.paint(seat.band, window, cx);
             let round = |bounds: Bounds<Pixels>, color: Hsla, width: f32, line: Hsla| {
                 quad(bounds, bounds.size.width / 2., color, px(width), line, BorderStyle::Solid)
