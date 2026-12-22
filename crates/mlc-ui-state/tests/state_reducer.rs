@@ -145,6 +145,39 @@ fn older_pages_prepend() {
     assert_eq!(texts, ["0", "1", "2", "3", "4"]);
 }
 
+/// `MessageCut`: a running turn that only made room for others (docs/specs/live-turn.md §3) has as many cuts as before, at a
+/// lower place. That is news; what the client knows already is not.
+#[test]
+fn a_cut_that_only_moved_down_is_applied_and_an_old_one_is_not() {
+    let Fixture { mut s, c, general, .. } = fixture();
+    let room = Room::channel(general.id);
+    let cut = |n, part| Cut { at: Pos { seq: 3, n }, ms: 9, part, offset: 0, open: vec![] };
+    let turn = |seq, n| Message {
+        status: MessageStatus::Streaming,
+        place: Place { seq, cuts: vec![cut(n, 1)] },
+        ..msg(c.id, room, Author::Agent(AgentId::new()), seq, "One.")
+    };
+    let (a, b) = (turn(1, 1), turn(2, 2));
+    let said = Message { place: Place { seq: 3, cuts: vec![] }, ..msg(c.id, room, Author::Human, 3, "hey") };
+    let page = RoomPage { messages: vec![a.clone(), b.clone(), said], ..Default::default() };
+    let event = |m: &Message, keep, cut| Event::MessageCut { id: m.id, category: c.id, room, keep, cut };
+    let live = |s: &StoreState| s.segments(room).iter().filter(|x| x.last && x.pos.n > 0).map(|x| (s.messages(room)[x.msg].id, x.pos.n)).collect::<Vec<_>>();
+    // `a` goes below `b`, then `b` below `a` with the place of its last cut alone: first while the page is on its way ...
+    s.begin_history_load(room);
+    s.apply(&event(&a, 0, cut(3, 1)));
+    s.apply(&event(&b, 0, cut(4, 1)));
+    s.finish_page_load(room, page);
+    assert_eq!(live(&s), [(a.id, 3), (b.id, 4)]);
+    // ... then live.
+    s.apply(&event(&a, 0, cut(5, 1)));
+    s.apply(&event(&b, 0, cut(6, 1)));
+    assert_eq!(live(&s), [(a.id, 5), (b.id, 6)]);
+    let layout = s.history(room).unwrap().layout;
+    s.apply(&event(&b, 0, cut(6, 1)));
+    s.apply(&event(&b, 0, cut(4, 1)));
+    assert_eq!((live(&s), s.history(room).unwrap().layout), (vec![(a.id, 5), (b.id, 6)], layout), "nothing new");
+}
+
 #[test]
 fn unread_and_selection() {
     let Fixture { mut s, c, general, forum } = fixture();

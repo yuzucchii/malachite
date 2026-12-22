@@ -824,6 +824,77 @@ mod tests {
         assert_eq!(m.parts, vec![Part::Text { text: "hello world".into() }]);
     }
 
+    /// A turn that ends between two running ones moves both (docs/specs/live-turn.md §3): what clients hear, what is stored
+    /// and what a page shows are the same places, and the order of the running turns stays.
+    #[test]
+    fn every_turn_that_moves_is_stored_and_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::DaemonConfig::with_data_dir(dir.path());
+        let store = mlc_store::Store::open(cfg.db_path()).unwrap();
+        let auth = mlc_auth::AuthManager::new(vec![], std::sync::Arc::new(mlc_auth::MemoryTokenStore::new()));
+        let core = super::Core::new(cfg, store, mlc_policy::Policy::new(), auth, Default::default());
+        let category = Category { id: CategoryId::new(), name: "p".into(), root: "/tmp".into(), position: 0, created_ms: 1 };
+        let ch = Channel {
+            id: ChannelId::new(),
+            category: category.id,
+            name: "general".into(),
+            kind: ChannelKind::Text,
+            topic: None,
+            position: 0,
+            created_ms: 1,
+            icon: None,
+            icon_color: None,
+        };
+        core.store.insert_category(&category).unwrap();
+        core.store.insert_channel(&ch).unwrap();
+        let (category, room) = (category.id, Room::channel(ch.id));
+        let post = |author, status: MessageStatus, text: &str| {
+            let parts = if text.is_empty() { vec![] } else { vec![Part::Text { text: text.into() }] };
+            let m = Message { id: MessageId::new(), category, room, author, created_ms: 1, parts, status, place: Default::default() };
+            core.publish(Event::MessageCreated(m.clone()));
+            m.id
+        };
+        let mut events = core.bus.subscribe();
+        let turns = [(); 3].map(|_| post(Author::Agent(AgentId::new()), MessageStatus::Streaming, ""));
+        post(Author::Human, MessageStatus::Complete, "go");
+        for id in turns {
+            core.publish(Event::MessageDelta { id, category, room, delta: PartDelta::Text { index: 0, text: "Done this.".into() } });
+        }
+        let order = |all: &[Message]| -> Vec<MessageId> { timeline::project(all, 0).iter().filter(|s| s.live(all)).map(|s| all[s.msg].id).collect() };
+        let was = order(&core.room_page(room, None, 50).unwrap().into_messages());
+        assert_eq!(was.len(), 3);
+        core.publish(Event::MessageFinished { id: was[1], category, room, status: MessageStatus::Complete });
+
+        // A client that heard everything.
+        let (mut all, mut last) = (Vec::<Message>::new(), Vec::new());
+        while let Ok(ev) = events.try_recv() {
+            let find = |all: &mut Vec<Message>, id: MessageId| all.iter().position(|m| m.id == id).unwrap();
+            match ev {
+                Event::MessageCreated(m) => all.push(m),
+                Event::MessageDelta { id, delta, .. } => {
+                    let i = find(&mut all, id);
+                    all[i].apply(&delta);
+                }
+                Event::MessageCut { id, keep, cut, .. } => {
+                    let i = find(&mut all, id);
+                    assert!(cut.at > all[i].live_pos(), "a turn only moves down");
+                    all[i].place.apply_cut(keep, &cut);
+                    last.push((id, keep));
+                }
+                Event::MessageFinished { id, status, .. } => {
+                    let i = find(&mut all, id);
+                    all[i].status = status;
+                    last.clear();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(last, [(was[0], 1), (was[2], 0)], "after the end: one is cut, the other keeps its only cut and makes room");
+        assert_eq!(order(&all), [was[0], was[2]]);
+        assert_eq!(core.room_page(room, None, 50).unwrap().into_messages(), all);
+        assert_eq!(core.store.room_page(room, None, 50).unwrap().into_messages(), all);
+    }
+
     #[test]
     fn plumbing_terms_are_words() {
         use super::has_plumbing_term as t;
