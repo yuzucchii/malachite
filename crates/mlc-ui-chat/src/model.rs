@@ -420,16 +420,18 @@ pub struct TrajectoryEntry {
     pub kind: TrajectoryKind,
 }
 
-/// Chronological tool / commit timeline of a room.
-pub fn extract_trajectory(messages: &[Message]) -> Vec<TrajectoryEntry> {
+/// Tool / commit timeline of a room, in the order the chat draws it: `segments` are those of `messages`
+/// (`StoreState::segments`), so the steps of a turn that goes on below a newcomer stand below it here too.
+pub fn extract_trajectory(messages: &[Message], segments: &[Segment]) -> Vec<TrajectoryEntry> {
     let results = tool_results(messages);
     let mut out = Vec::new();
-    for m in messages {
+    for seg in segments {
+        let m = &messages[seg.msg];
         let streaming = m.status == MessageStatus::Streaming;
         let entry = |part_ix: Option<usize>, kind: TrajectoryKind| TrajectoryEntry {
             msg_id: m.id,
             part_ix,
-            created_ms: m.created_ms,
+            created_ms: seg.ms,
             author: m.author,
             kind,
         };
@@ -440,8 +442,8 @@ pub fn extract_trajectory(messages: &[Message]) -> Vec<TrajectoryEntry> {
             }
             continue;
         }
-        for (pi, p) in m.parts.iter().enumerate() {
-            let kind = match p {
+        for pi in seg.slices().map(|s| s.part) {
+            let kind = match &m.parts[pi] {
                 Part::ToolCall { call_id, name, input } => {
                     let (status, output_preview) = match results.get(call_id.as_str()) {
                         Some(&(rm, rp)) => match &messages[rm].parts[rp] {
@@ -475,6 +477,7 @@ pub fn extract_trajectory(messages: &[Message]) -> Vec<TrajectoryEntry> {
             out.push(entry(Some(pi), kind));
         }
         match &m.status {
+            _ if !seg.last => {}
             MessageStatus::Failed { error } => out.push(entry(None, TrajectoryKind::TurnEnded { failed: Some(error.clone()) })),
             MessageStatus::Cancelled => out.push(entry(None, TrajectoryKind::TurnEnded { failed: None })),
             _ => {}
@@ -956,7 +959,8 @@ mod tests {
             vec![Part::ToolCall { call_id: "3".into(), name: "grep".into(), input: json!({"pattern": "foo"}) }],
             MessageStatus::Streaming,
         );
-        let t = extract_trajectory(&[human, reply, running]);
+        let messages = [human, reply, running];
+        let t = extract_trajectory(&messages, &project(&messages, 0));
         let kinds: Vec<_> = t.iter().map(|e| e.kind.clone()).collect();
         assert_eq!(kinds[0], TrajectoryKind::Prompt { text: "fix the bug".into() });
         assert_eq!(kinds[1], TrajectoryKind::Context { summary: "map".into(), tokens: 5 });
@@ -968,6 +972,36 @@ mod tests {
         assert!(matches!(&kinds[7], TrajectoryKind::Tool { status: ToolStatus::Running, .. }));
         assert_eq!(t.len(), 8);
         assert_eq!(t[2].part_ix, Some(2));
+    }
+
+    /// A running turn's steps stand where the chat draws them: what it did before a newcomer above it, what is still
+    /// open and what came later below it, at the time it went on.
+    #[test]
+    fn a_running_turns_steps_stand_in_the_order_of_the_chat() {
+        let call = |id: &str| Part::ToolCall { call_id: id.into(), name: "bash".into(), input: json!({"command": id}) };
+        let done = |id: &str| Part::ToolResult { call_id: id.into(), output: "ok".into(), is_error: false };
+        let mut turn = msg(agent(), 1, vec![call("a"), done("a"), call("open")], MessageStatus::Streaming);
+        turn.place.seq = 1;
+        let mut human = msg(Author::Human, 2, vec![Part::Text { text: "and this?".into() }], MessageStatus::Complete);
+        human.place.seq = 2;
+        timeline::sink(&mut [&mut turn], human.place.last(), Some(Author::Human), 5, &|_| false);
+        turn.parts.push(call("b"));
+        let mut messages = [turn, human];
+        let steps = |messages: &[Message]| -> Vec<(String, Millis)> {
+            extract_trajectory(messages, &project(messages, 0))
+                .into_iter()
+                .map(|e| match e.kind {
+                    TrajectoryKind::Tool { summary, .. } => (summary, e.created_ms),
+                    TrajectoryKind::Prompt { text } => (text, e.created_ms),
+                    TrajectoryKind::TurnEnded { .. } => ("ended".into(), e.created_ms),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        let own = |v: &[(&str, Millis)]| v.iter().map(|(s, ms)| (s.to_string(), *ms)).collect::<Vec<_>>();
+        assert_eq!(steps(&messages), own(&[("a", 1), ("and this?", 2), ("open", 5), ("b", 5)]));
+        messages[0].status = MessageStatus::Cancelled;
+        assert_eq!(steps(&messages), own(&[("a", 1), ("and this?", 2), ("open", 5), ("b", 5), ("ended", 5)]), "it ends once");
     }
 
     #[test]

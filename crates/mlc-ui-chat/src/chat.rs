@@ -446,7 +446,7 @@ impl ChatWidget {
                 if room_changed || self.segments.0 != layout {
                     self.segments = (layout, s.segments(r));
                 }
-                (model::segment_rows(msgs, &self.segments.1, top), model::extract_trajectory(msgs))
+                (model::segment_rows(msgs, &self.segments.1, top), model::extract_trajectory(msgs, &self.segments.1))
             }
             None => {
                 self.segments = Default::default();

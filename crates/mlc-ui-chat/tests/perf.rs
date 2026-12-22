@@ -191,9 +191,10 @@ fn row_building_phases(cx: &mut TestAppContext) {
         t.elapsed().as_secs_f64() * 1000.0 / 50.0
     };
     let rows = mlc_ui_chat::model::build_rows(&msgs, Some((false, false)));
-    let traj = mlc_ui_chat::model::extract_trajectory(&msgs);
+    let segments = mlc_protocol::timeline::project(&msgs, 0);
+    let traj = mlc_ui_chat::model::extract_trajectory(&msgs, &segments);
     let a = time(&mut || drop(mlc_ui_chat::model::build_rows(&msgs, Some((false, false)))));
-    let b = time(&mut || drop(mlc_ui_chat::model::extract_trajectory(&msgs)));
+    let b = time(&mut || drop(mlc_ui_chat::model::extract_trajectory(&msgs, &segments)));
     let c = time(&mut || drop(mlc_ui_chat::model::row_splice(&rows, &rows)));
     let d = time(&mut || drop(mlc_ui_chat::model::changed_rows(&rows, &rows)));
     let e = time(&mut || assert!(traj == traj.clone()));
