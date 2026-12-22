@@ -44,6 +44,10 @@ const RECENT: usize = 60;
 /// again).
 static REFUSED: Mutex<Vec<(WorkflowId, String, usize, Instant)>> = Mutex::new(Vec::new());
 
+/// Tasks that need a decision of the orchestrator while it still decides another merge: the task, and that merge. One at a
+/// time is asked for, and their turn comes when that one is over. (After a restart they are found again.)
+static BEHIND: Mutex<Vec<(WorkflowId, String, String)>> = Mutex::new(Vec::new());
+
 /// What came of looking at one merge.
 enum Look {
     /// Something changed: look again.
@@ -78,8 +82,9 @@ pub(super) async fn step(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &A
         }
     }
     let waiting = r.merge.as_ref().map(|m| m.task.as_str());
+    let its_turn = |t: &str| waiting != Some(t) && !behind(&live.id, t, r.merge.as_ref());
     let mut next = None;
-    for t in r.status.tasks().filter(|t| in_merge(t) && waiting != Some(t.name.as_str())) {
+    for t in r.status.tasks().filter(|t| in_merge(t) && its_turn(&t.name)) {
         match r.runs.get(&t.name) {
             Some(x) if x.combining.is_some() => {}
             _ => match due_in(&live.id, &t.name) {
@@ -97,7 +102,7 @@ pub(super) async fn step(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &A
         }
     }
     // Then what older records ended before it was merged, and what workers did after their tasks, once they rest.
-    let done = |t: &&TaskStatus| t.is_done() && waiting != Some(t.name.as_str()) && r.runs.get(&t.name).is_some_and(|x| !x.merged && x.combining.is_none()) && !r.task_spec(&t.name).is_some_and(TaskSpec::reports_only);
+    let done = |t: &&TaskStatus| t.is_done() && its_turn(&t.name) && r.runs.get(&t.name).is_some_and(|x| !x.merged && x.combining.is_none()) && !r.task_spec(&t.name).is_some_and(TaskSpec::reports_only);
     if next.is_none() {
         next = r.status.tasks().find(done).map(|t| t.name.clone());
     }
@@ -170,7 +175,9 @@ async fn bring_in(core: &Arc<Core>, live: &Live, owner: &AgentInfo, r: &Record, 
         Some(i) => format!("{}: {task} (workflow {})", r.spec.phases[i].name, r.spec.name),
         None => format!("{task} (workflow {})", r.spec.name),
     };
-    match merges::merge_worker(core, owner, &worker.branch, message, !combines).await {
+    // It has one decision before it at a time.
+    let other = r.merge.as_ref().filter(|m| m.task != task);
+    match merges::merge_worker(core, owner, &worker.branch, message, !combines && other.is_none()).await {
         Ok(WorkerMerge::Landed | WorkerMerge::UpToDate) => {
             forgive(&live.id, task);
             live.change(core, |r| landed(r, task, head));
@@ -178,6 +185,14 @@ async fn bring_in(core: &Arc<Core>, live: &Live, owner: &AgentInfo, r: &Record, 
         Ok(WorkerMerge::Conflicts(merge)) => {
             // Given up at once: nobody was told of it. The worker gets the other direction.
             let combined = match merges::drop_quietly(core, owner.category, &merge, false).await {
+                Ok(()) if !combines => {
+                    if let Some(m) = other {
+                        let mut all = BEHIND.lock();
+                        all.retain(|(w, t, _)| *w != live.id || t != task);
+                        all.push((live.id.clone(), task.to_string(), m.id.clone()));
+                    }
+                    return;
+                }
                 Ok(()) => combine(core, live, owner, task, &worker).await,
                 Err(e) => Err(e),
             };
@@ -252,7 +267,13 @@ fn refused(core: &Core, live: &Live, r: &Record, task: &str, worker: &AgentInfo,
     not_merged(core, live, task, &why, head, r.runs.get(task).is_some_and(|x| x.merged));
 }
 
-fn forgive(id: &str, task: &str) { REFUSED.lock().retain(|(w, t, ..)| w != id || t != task); }
+fn forgive(id: &str, task: &str) {
+    REFUSED.lock().retain(|(w, t, ..)| w != id || t != task);
+    BEHIND.lock().retain(|(w, t, _)| w != id || t != task);
+}
+
+/// Its work needs a decision too, and the orchestrator decides `now` first.
+fn behind(id: &str, task: &str, now: Option<&Merging>) -> bool { now.is_some_and(|m| BEHIND.lock().iter().any(|(w, t, of)| w == id && t == task && *of == m.id)) }
 
 /// How long until a refused merge is tried again; `None`: now.
 fn due_in(id: &str, task: &str) -> Option<Duration> {
@@ -284,7 +305,8 @@ fn not_merged(core: &Core, live: &Live, task: &str, why: &str, head: Option<Chan
         true
     });
     if open {
-        hands::fault(core, live, task, TaskFault::NotMerged, why);
+        let said = live.read(|r| r.runs.get(task).and_then(|x| x.report.as_ref()).map(|x| format!(" It had reported: {}", x.summary.trim())));
+        hands::fault(core, live, task, TaskFault::NotMerged, &format!("{why}{}", said.unwrap_or_default()));
     }
 }
 

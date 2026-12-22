@@ -345,6 +345,7 @@ fn the_report_says_first_what_is_open_and_never_calls_a_claim_checked() {
     w.done("import", "Import works.\nDetails.");
     w.st.task_mut("import").unwrap().changed = Some(TaskChange { files: 1, added: 5, removed: 0, ..Default::default() });
     w.done("export", "Export works.");
+    w.st.task_mut("export").unwrap().changed = Some(TaskChange { unrecorded: vec!["dist/out.csv".into()], ..Default::default() });
     w.spec.phases.pop();
     graph::follow(&w.spec, &mut w.st);
     w.ledger.items[0].state = FindingState::Fixed;
@@ -361,7 +362,7 @@ fn the_report_says_first_what_is_open_and_never_calls_a_claim_checked() {
         "The owner's requirements: 1 of 2 shown to be met.\n- R2 NOT met: \"Show what went wrong in a file.\". A broken file says only \"error\".",
         "Phase 2 \"build\": done",
         "- import (@import-2; 1 file, +5 -0; `npm test -- import` passes): Import works.",
-        "- export (@export; NOT checked): Export works.",
+        "- export (@export; changed nothing; wrote `dist/out.csv`, which the project ignores: on no branch, only in its working copy; NOT checked): Export works.",
         "No fresh agent has looked at the whole result",
     ]);
     assert!(!m.contains("check-import"), "who looked is not a result: {m}");

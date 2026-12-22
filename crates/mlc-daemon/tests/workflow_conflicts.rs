@@ -2,7 +2,8 @@
 //! on scripted agents: the same lines changed twice, merges that are decided, never decided or abandoned, an orchestrator
 //! with uncommitted edits, workers without a commit or with files left lying around, deleted and binary files, and what
 //! the next phase finds. Every test states what a person must be able to rely on: which file is on which branch, how many
-//! agents were started, how many reports came and what they say, and that nothing runs or waits afterwards.
+//! agents were started, how many reports came and what they say, and that nothing runs or waits afterwards. Here every
+//! conflict goes to the orchestrator at once (`SwarmTimes::combines` is 0): `workflow_land.rs` has the way before that.
 
 use futures::stream::BoxStream;
 use mlc_client::Client;
@@ -175,6 +176,9 @@ fn config(dir: &std::path::Path, team: &Arc<Team>) -> DaemonConfig {
     cfg.sandbox = false;
     cfg.allow_network = false;
     cfg.subzero = false;
+    cfg.swarm.combines = 0;
+    cfg.swarm.gather = Duration::from_millis(300);
+    cfg.swarm.not_merged = [Duration::from_millis(200); 2];
     cfg.claude_binary = Some(dir.join("no-claude-here"));
     cfg
 }
@@ -208,6 +212,8 @@ async fn project(team: Arc<Team>, files: &[(&str, &[u8])]) -> Fx {
         tuning: Default::default(),
     };
     let Response::Agent(boss) = c.call(Request::SpawnAgent { category: cat.id, spec, placement: AgentPlacement::NewChannel, initial_prompt: None }).await.unwrap() else { panic!() };
+    // Nobody but the agents of the plan: these tests count them.
+    c.call(Request::SetSetting { key: tuning::settings::PRAGMA_REVIEW_ROUNDS.into(), value: json!(0) }).await.unwrap();
     Fx { team, daemon, c, cat: cat.id, boss, dir, _home: home }
 }
 
@@ -386,7 +392,7 @@ async fn the_orchestrator_combines_two_versions_and_the_next_phase_sees_them() {
     let told = f.told().await;
     assert_eq!((told.iter().filter(|t| t.contains(NOTICE)).count(), told.len(), f.team.turns("boss")), (1, 2, 2), "{told:#?}");
     assert_eq!(f.team.turns("right"), 1, "a worker whose task is over is not woken for the merge");
-    assert!(report.contains("is done: 3 of 3 tasks in 2 phases") && report.contains("Everything is on your branch") && !report.contains("Not merged"), "{report}");
+    assert!(report.contains("is done: 3 of 3 tasks done, 3 agents") && !report.contains("Not merged"), "{report}");
     assert!(f.merges().await.is_empty());
     f.daemon.shutdown().await;
 }
@@ -478,7 +484,7 @@ async fn nobody_decides_until_the_owner_does() {
     // Nothing moved, nothing of the next phase began, nobody but the orchestrator is on.
     assert_eq!(f.on("boss", "shared.txt").await.as_deref(), Some("left\n"));
     assert_eq!(f.workers().await, ["left", "right"]);
-    assert!(f.agents().await.iter().filter(|a| a.meta.workflow.is_some()).all(|a| a.state == AgentState::Stopped));
+    assert!(f.agents().await.iter().filter(|a| a.meta.workflow.is_some()).all(|a| if a.spec.name == "right" { a.state == AgentState::Idle } else { a.state == AgentState::Stopped }));
 
     let merge = f.merges().await.pop().unwrap().id;
     assert_eq!(wait.merge.as_deref(), Some(merge.as_str()));
@@ -538,10 +544,10 @@ async fn a_question_to_the_owner_is_not_nagged_about() {
     f.daemon.shutdown().await;
 }
 
-/// Nobody decides for 24 hours (over a restart of mlcd): the workflow gives up, says which branch has the work, and
-/// the merge can still be decided afterwards.
+/// Nobody decides for 24 hours (over a restart of mlcd): it still waits for the owner, without a further turn of anybody,
+/// and his decision lets it go on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_merge_nobody_decides_for_a_day_ends_the_workflow() {
+async fn a_merge_nobody_decides_for_a_day_still_waits_for_the_owner() {
     let f = project(Team::new(left_and_right(), vec![(NOTICE, vec![say("Later.")]), (REMINDER, vec![say("Not now.")])]), &[]).await;
     f.team.open("go");
     f.start(plan(&[&["left", "right"], &["check"]], OnFailure::StopAll)).await.unwrap();
@@ -553,19 +559,19 @@ async fn a_merge_nobody_decides_for_a_day_ends_the_workflow() {
             rec["merge"]["since_ms"] = json!(since - 25 * 60 * 60 * 1000);
         })
         .await;
-    let (w, report) = f.ended().await;
-    assert_eq!((w.state, f.team.turns("boss")), (WorkflowState::Failed, turns + 1), "the report and nothing else: {report}");
-    assert!(matches!(state(&w, "right"), TaskState::Failed { error } if error.contains("waited 24 hours for a decision") && error.contains("Wrote right into shared.txt.")), "{w:#?}");
-    assert_eq!((state(&w, "left"), state(&w, "check")), (&TaskState::Done { summary: "Wrote left into shared.txt.".into() }, &TaskState::Skipped));
-    assert_eq!(f.workers().await, ["left", "right"], "the next phase never began");
-    let right = f.branch("right").await;
-    assert!(report.contains("failed in phase 1") && report.contains(&format!("Not merged into your branch: {right} (@right)")), "{report}");
-    assert_eq!((f.on("boss", "shared.txt").await.as_deref(), f.on("right", "right.txt").await.as_deref()), (Some("left\n"), Some("only right\n")), "nothing is lost");
-    // The merge is still there for the owner, and the report says so: until it is decided no other workflow can start.
+    // The waiting is never given up: the work is finished and only its owner can say what becomes of it.
+    f.waits(WaitKind::Owner).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let w = f.workflow().await;
+    assert_eq!((w.state, f.team.turns("boss")), (WorkflowState::Running, turns), "{w:#?}");
+    assert_eq!(f.workers().await, ["left", "right"], "what needs it has not begun");
     let merge = f.merges().await.pop().expect("the merge still waits").id;
-    let refused = f.start(plan(&[&["left"]], OnFailure::StopAll)).await.unwrap_err();
-    assert!(refused.contains(&merge), "{refused}");
-    assert!(report.contains(&merge), "the orchestrator has to know that merge {merge} still waits and blocks its next workflow:\n{report}");
+    let pick = ConflictChoice::Side { side: CandidateSide::Theirs };
+    f.c.call(Request::ResolveFile { category: f.cat, merge: merge.clone(), path: "shared.txt".into(), pick, why: "right is right".into() }).await.unwrap();
+    f.c.call(Request::FinishMerge { category: f.cat, merge }).await.unwrap();
+    let (w, report) = f.ended().await;
+    assert_eq!((w.state, w.progress()), (WorkflowState::Done, (3, 3)), "{report}");
+    assert_eq!(f.on("boss", "shared.txt").await.as_deref(), Some("right\n"));
     f.daemon.shutdown().await;
 }
 
@@ -607,7 +613,7 @@ async fn an_abandoned_merge_fails_its_task_and_stops_the_workflow() {
     f.daemon.shutdown().await;
 }
 
-/// The same with `on_failure: continue`: the work after the abandoned merge is still merged, and the next phase starts
+/// The same with `on_failure: continue`: the others do not wait for the decision, and the next phase starts
 /// without the abandoned part and is told so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn after_an_abandoned_merge_a_workflow_that_continues_goes_on_without_it() {
@@ -617,7 +623,8 @@ async fn after_an_abandoned_merge_a_workflow_that_continues_goes_on_without_it()
     f.team.open("go");
     f.start(plan(&[&["left", "right", "third"], &["check"]], OnFailure::Continue)).await.unwrap();
     let merge = f.waits(WaitKind::Merge).await.merge.unwrap();
-    assert_eq!(f.on("boss", "third.txt").await, None, "merged in the order of the plan");
+    f.until("third does not wait for the decision", |w| w.task("third").unwrap().is_done()).await;
+    assert_eq!(f.on("boss", "third.txt").await.as_deref(), Some("third\n"));
     f.c.call(Request::AbortMerge { category: f.cat, merge }).await.unwrap();
     let (w, report) = f.ended().await;
     assert_eq!((w.state, w.progress().1), (WorkflowState::Done, 4), "{report}");
@@ -626,7 +633,7 @@ async fn after_an_abandoned_merge_a_workflow_that_continues_goes_on_without_it()
     let Response::Messages(m) = f.c.call(Request::History { room: f.agents().await.into_iter().find(|a| a.spec.name == "check").unwrap().room, before: None, limit: 50 }).await.unwrap() else { panic!() };
     let given = m[0].text();
     assert!(given.contains("- right FAILED: ") && given.contains("abandoned") && given.contains("- third: Wrote third.txt."), "{given}");
-    assert!(report.contains("Not merged into your branch: ") && report.contains("The rest is on your branch"), "{report}");
+    assert!(report.contains("Not merged into your branch: ") && report.contains("3 of 4 tasks done"), "{report}");
     f.daemon.shutdown().await;
 }
 
@@ -811,7 +818,7 @@ async fn a_worker_without_a_commit_is_done_and_merges_nothing() {
     let (w, report) = f.ended().await;
     assert_eq!((w.state, w.progress()), (WorkflowState::Done, (2, 2)), "{report}");
     assert_eq!(head(&f).await, before, "no empty merges in its history");
-    assert!(report.contains("- look (@look): It says base.") && !report.contains("Not merged"), "{report}");
+    assert!(report.contains("- look (@look; changed nothing; NOT checked): It says base.") && !report.contains("Not merged"), "{report}");
     f.daemon.shutdown().await;
 }
 
