@@ -440,6 +440,25 @@ async fn different_lines_of_one_file_need_no_decision() {
     f.daemon.shutdown().await;
 }
 
+/// The orchestrator commits to the disputed file before it decides, so its finish finds a moved branch and the merge
+/// waits again under another id. The workflow follows it to its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_that_waits_again_under_another_id_is_followed() {
+    // The second time the commit has nothing new, so the finish lands.
+    let decide = vec![put("shared.txt", "mine\n"), call("commit", json!({"message": "mine first"})), pick("shared.txt", "incoming"), land(), say("Tried.")];
+    let f = project(Team::new(left_and_right(), vec![(NOTICE, decide)]), &[]).await;
+    f.team.open("go");
+    f.start(plan(&[&["left", "right"], &["check"]], OnFailure::StopAll)).await.unwrap();
+    let (w, report) = f.ended().await;
+    assert_eq!((w.state, w.progress()), (WorkflowState::Done, (3, 3)), "{report}");
+    let told = f.told().await;
+    assert_eq!(told.iter().filter(|t| t.contains(NOTICE)).count(), 2, "{told:#?}");
+    assert_eq!(f.on("boss", "seen.txt").await.as_deref(), Some("right\nonly right\nREADME.md\nright.txt\nseen.txt\nshared.txt\n"), "{:#?}", f.team.results("boss"));
+    assert_eq!(f.disk("shared.txt").as_deref(), Some("right\n"));
+    assert!(f.merges().await.is_empty());
+    f.daemon.shutdown().await;
+}
+
 // ───────────────────────────── not decided ─────────────────────────────
 
 /// The orchestrator never decides: it is reminded twice, then the owner is asked and nothing burns money. The owner
@@ -524,6 +543,24 @@ async fn a_merge_nobody_decides_for_a_day_ends_the_workflow() {
     let refused = f.start(plan(&[&["left"]], OnFailure::StopAll)).await.unwrap_err();
     assert!(refused.contains(&merge), "{refused}");
     assert!(report.contains(&merge), "the orchestrator has to know that merge {merge} still waits and blocks its next workflow:\n{report}");
+    f.daemon.shutdown().await;
+}
+
+/// mlcd restarts while a merge waits: the orchestrator is reminded after the restart, decides, and the workflow goes on
+/// without starting anybody twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_that_waits_survives_a_restart() {
+    let f = project(Team::new(left_and_right(), vec![(NOTICE, vec![say("Later.")]), (REMINDER, vec![pick("shared.txt", "incoming"), land(), say("Decided.")])]), &[]).await;
+    f.team.open("go");
+    f.start(plan(&[&["left", "right"], &["check"]], OnFailure::StopAll)).await.unwrap();
+    f.waits(WaitKind::Merge).await;
+    let f = f.restart(|_| {}).await;
+    let (w, report) = f.ended().await;
+    assert_eq!((w.state, w.progress()), (WorkflowState::Done, (3, 3)), "{report}");
+    assert_eq!(f.workers().await, ["check", "left", "right"]);
+    assert_eq!((f.team.turns("left"), f.team.turns("right")), (1, 1), "finished tasks are not run again");
+    assert_eq!(f.on("boss", "seen.txt").await.as_deref(), Some("right\nonly right\nREADME.md\nright.txt\nseen.txt\nshared.txt\n"));
+    assert!(f.merges().await.is_empty());
     f.daemon.shutdown().await;
 }
 
@@ -683,6 +720,53 @@ async fn a_conflict_in_a_file_the_orchestrator_edits_too_keeps_all_three() {
     f.daemon.shutdown().await;
 }
 
+/// The owner writes to the orchestrator while the swarm runs, so its uncommitted edits are committed in the middle and
+/// wait for a decision while the next phase lands in the same file. Nobody's version is lost and nothing waits at the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_orchestrators_own_merge_and_the_workers_do_not_disturb_each_other() {
+    let workers = vec![
+        ("left", vec![put("shared.txt", "left\n").after("go"), finish("Wrote shared.txt.")]),
+        ("check", vec![put("shared.txt", "left, checked\n").after("go on"), finish("Checked shared.txt.")]),
+    ];
+    let combine = vec![put("shared.txt", "left, checked and mine\n").after("decide"), pick("shared.txt", "combined"), land(), say("Merged.")];
+    let f = project(Team::new(workers, vec![("How is it going", vec![say("Fine.")]), (NOTICE, combine)]), &[]).await;
+    f.start(plan(&[&["left"], &["check"]], OnFailure::StopAll)).await.unwrap();
+    assert!(!f.tool("write_file", json!({"path": "shared.txt", "content": "mine\n"})).await.is_error);
+    f.team.open("go");
+    f.until("the second phase runs", |w| w.current_phase == 1).await;
+    f.c.call(Request::SendMessage { room: f.boss.room, text: "How is it going?".into() }).await.unwrap();
+    let started = Instant::now();
+    while f.merges().await.is_empty() {
+        assert!(started.elapsed() < WAIT, "its commit raced the branch: {:#?}", f.told().await);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    f.team.open("go on");
+    let w = f.until("the workflow is not held up by it", |w| w.state.is_finished()).await;
+    assert_eq!((w.state, w.progress()), (WorkflowState::Done, (2, 2)));
+    f.team.open("decide");
+    let (_, report) = f.ended().await;
+    assert!(f.merges().await.is_empty(), "{report}\n{:#?}", f.team.results("boss"));
+    assert_eq!((f.on("boss", "shared.txt").await.as_deref(), f.disk("shared.txt").as_deref()), (Some("left, checked and mine\n"), Some("left, checked and mine\n")));
+    f.daemon.shutdown().await;
+}
+
+/// A worker deletes the file the orchestrator is editing: its edits stay on disk, it is asked, and what it keeps is on
+/// its branch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_deletes_the_file_the_orchestrator_edits() {
+    let workers = vec![("prune", vec![call("delete_file", json!({"path": "shared.txt"})).after("go"), call("delete_file", json!({"path": "gone.txt"})), finish("Deleted both.")])];
+    let f = project(Team::new(workers, vec![(NOTICE, vec![pick("shared.txt", "incoming"), land(), say("I keep mine.")])]), &[("gone.txt", b"old\n")]).await;
+    f.start(plan(&[&["prune"]], OnFailure::StopAll)).await.unwrap();
+    assert!(!f.tool("write_file", json!({"path": "shared.txt", "content": "mine\n"})).await.is_error);
+    f.team.open("go");
+    let (w, report) = f.ended().await;
+    assert_eq!((w.state, w.progress()), (WorkflowState::Done, (1, 1)), "{report}");
+    assert_eq!((f.on("boss", "shared.txt").await.as_deref(), f.disk("shared.txt").as_deref()), (Some("mine\n"), Some("mine\n")), "{:#?}", f.told().await);
+    assert_eq!((f.on("boss", "gone.txt").await, f.disk("gone.txt")), (None, None));
+    assert!(f.merges().await.is_empty());
+    f.daemon.shutdown().await;
+}
+
 // ───────────────────────────── what a worker leaves behind ─────────────────────────────
 
 /// A worker that only looked has no commit: that is no failure, nothing is merged, and its words reach the next phase.
@@ -811,5 +895,32 @@ async fn deleted_and_binary_files_arrive_as_decided() {
     assert_eq!(std::fs::read(f.boss.workdir.join("logo.bin")).unwrap(), b"P\x00\x01\xff");
     assert_eq!(std::fs::read(f.boss.workdir.join("new.bin")).unwrap(), b"N\x00\xfe");
     assert!(f.merges().await.is_empty());
+    f.daemon.shutdown().await;
+}
+
+/// One worker renames a file, the other edits it: the edit is in the renamed file, and the old one does not come back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edit_follows_a_file_another_worker_renamed() {
+    let lines: String = (1..=20).map(|i| format!("line {i}\n")).collect();
+    let workers = vec![("mover", vec![bash("mv list.txt moved.txt"), finish("Renamed it.")]), ("editor", vec![bash("sed 's/^line 9$/edited/' list.txt > list.new; mv list.new list.txt"), finish("Edited line 9.")])];
+    let f = project(Team::new(workers, vec![(NOTICE, vec![say("Not expected.")])]), &[("list.txt", lines.as_bytes())]).await;
+    f.start(plan(&[&["mover", "editor"]], OnFailure::StopAll)).await.unwrap();
+    let (w, report) = f.ended().await;
+    assert_eq!((w.state, w.progress()), (WorkflowState::Done, (2, 2)), "{report}");
+    assert_eq!(f.files("boss").await, ["README.md", "moved.txt", "shared.txt"], "{:#?}", f.told().await);
+    assert_eq!(f.on("boss", "moved.txt").await, Some(lines.replace("line 9\n", "edited\n")));
+    f.daemon.shutdown().await;
+}
+
+/// One worker makes a file where the other makes a folder: it is asked about, and the choice lands whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_where_another_worker_made_a_folder_is_decided() {
+    let workers = vec![("flat", vec![write("notes", "one file\n"), finish("Wrote notes.")]), ("tree", vec![write("notes/a.txt", "a\n"), write("notes/b.txt", "b\n"), write("tree.txt", "tree\n"), finish("Wrote notes/.")])];
+    let f = project(Team::new(workers, vec![(NOTICE, vec![pick("notes", "incoming"), land(), say("The folder.")])]), &[]).await;
+    f.start(plan(&[&["flat", "tree"]], OnFailure::StopAll)).await.unwrap();
+    let (w, report) = f.ended().await;
+    assert_eq!((w.state, w.progress()), (WorkflowState::Done, (2, 2)), "{report}\n{:#?}", f.team.results("boss"));
+    assert_eq!(f.files("boss").await, ["README.md", "notes/a.txt", "notes/b.txt", "shared.txt", "tree.txt"], "{:#?}", f.team.results("boss"));
+    assert_eq!((f.disk("notes/a.txt").as_deref(), f.disk("notes/b.txt").as_deref()), (Some("a\n"), Some("b\n")));
     f.daemon.shutdown().await;
 }
