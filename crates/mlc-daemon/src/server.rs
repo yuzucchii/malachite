@@ -23,6 +23,8 @@ pub(crate) struct Subs {
     usage: bool,
     /// The client's `Hello` lists `watch.v1`: it is sent `Event::WatchChanged` / `WatchRemoved` / `WatchFired`.
     watch: bool,
+    /// The client's `Hello` lists `live-turn.v1`: it is sent `Event::MessageCut`.
+    live_turn: bool,
 }
 
 impl Subs {
@@ -51,6 +53,9 @@ impl Subs {
             return false;
         }
         if matches!(ev, Event::WatchChanged(_) | Event::WatchRemoved { .. } | Event::WatchFired { .. }) && !self.watch {
+            return false;
+        }
+        if matches!(ev, Event::MessageCut { .. }) && !self.live_turn {
             return false;
         }
         match ev.category() {
@@ -156,6 +161,7 @@ async fn connection(core: Arc<Core>, stream: UnixStream) {
                 crate::hello::note_client(client, build.as_ref());
                 subs.lock().usage = speaks_usage(build.as_ref());
                 subs.lock().watch = speaks(build.as_ref(), mlc_protocol::build::caps::WATCH_V1);
+                subs.lock().live_turn = speaks(build.as_ref(), mlc_protocol::build::caps::LIVE_TURN_V1);
                 hello = true;
                 Some(Ok(Response::Hello {
                     protocol_version: PROTOCOL_VERSION,

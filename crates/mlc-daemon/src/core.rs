@@ -7,11 +7,12 @@ use mlc_auth::AuthManager;
 use mlc_index::{CodeIndex, IndexWatcher};
 use mlc_llm::Backend;
 use mlc_policy::Policy;
+use mlc_protocol::timeline::{Moved, sink};
 use mlc_protocol::*;
 use mlc_store::Store;
 use mlc_vcs::{Repo, VcsError, WorkspaceHandle};
 use parking_lot::{Mutex, RwLock};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -166,27 +167,52 @@ impl Core {
     ///
     /// Reasoning is broadcast live but never kept: the stored (and in-memory
     /// live) copy of a message carries no reasoning text (see [`scrub_reasoning`]).
+    ///
+    /// A message that lands in a room moves the turns running there below it, and so does a turn that ends
+    /// ([`mlc_protocol::timeline`]): the cuts are stored with it and sent right before (after) it.
     pub fn publish(&self, mut ev: Event) {
         // Parent, firing and statistics live in the settings table (`crate::tuning`), not in the actors' snapshots.
         if let Event::AgentUpserted(info) = &mut ev {
             crate::tuning::attach_meta(self, info);
         }
         let mut follow_up = None;
+        // Held from the change of a message until its events are on the bus: they reach every client in the order they
+        // were applied here, and no delta or page of the room gets between a message and the cuts that belong to it.
+        let mut order = None;
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        let mut place = None;
         match &ev {
             Event::MessageCreated(m) => {
                 {
                     let mut kept = m.clone();
                     scrub_reasoning(&mut kept);
-                    let mut live = self.live.lock();
-                    if let Err(e) = self.store.insert_message(&kept) {
-                        if e.is_constraint() && self.store.get_message(m.id).ok().flatten().is_some() {
-                            if let Err(e) = self.store.upsert_message(&kept) {
-                                tracing::warn!("upsert message {:?}: {e}", m.id);
-                            }
-                        } else {
-                            tracing::warn!("insert message {:?}: {e}", m.id);
+                    let live = order.insert(self.live.lock());
+                    let mut running = running_in(live, m.room, m.id);
+                    let cards = self.open_cards(&running);
+                    let mut moved = Vec::new();
+                    let stored = self.store.insert_message_moving(&kept, |seq| {
+                        let by = Some(kept.author);
+                        moved = sink(&mut running.iter_mut().collect::<Vec<_>>(), Pos { seq, n: 0 }, by, now_ms(), &|d| cards.contains(&d));
+                        running.retain(|r| moved.iter().any(|x| x.id == r.id));
+                        running
+                    });
+                    match stored {
+                        Ok((seq, turns)) => {
+                            kept.place.seq = seq;
+                            take_places(live, turns);
+                            before = cut_events(m.category, m.room, moved);
                         }
+                        Err(e) => match self.store.get_message(m.id).ok().flatten().filter(|_| e.is_constraint()) {
+                            Some(known) => {
+                                kept.place = known.place;
+                                if let Err(e) = self.store.upsert_message(&kept) {
+                                    tracing::warn!("upsert message {:?}: {e}", m.id);
+                                }
+                            }
+                            None => tracing::warn!("insert message {:?}: {e}", m.id),
+                        },
                     }
+                    place = Some(kept.place.clone());
                     if m.status == MessageStatus::Streaming {
                         live.insert(m.id, LiveMsg { msg: kept, dirty: false });
                     }
@@ -198,7 +224,7 @@ impl Core {
                 }
             }
             Event::MessageDelta { id, delta, .. } => {
-                let mut live = self.live.lock();
+                let live = order.insert(self.live.lock());
                 if let Some(l) = live.get_mut(id) {
                     let parts = l.msg.parts.len();
                     match blank_reasoning_delta(delta) {
@@ -217,24 +243,47 @@ impl Core {
                     tracing::info!("OpenRouter refuses this account closed-weight models: automatic helpers skip them now");
                     let _ = self.store.set_setting(crate::capabilities::CLOSED_WEIGHT_REFUSED, &serde_json::json!(mlc_protocol::now_ms()));
                 }
-                let mut live = self.live.lock();
-                match live.remove(id) {
+                let live = order.insert(self.live.lock());
+                let ended = match live.remove(id) {
                     Some(mut l) => {
                         l.msg.status = status.clone();
                         scrub_reasoning(&mut l.msg);
-                        if let Err(e) = self.store.upsert_message(&l.msg) {
-                            tracing::warn!("persist finished message {id:?}: {e}");
-                        }
+                        Some(l.msg)
                     }
                     None => {
                         let st = status.clone();
-                        if let Err(e) = self.store.update_message(*id, move |m| {
+                        match self.store.update_message(*id, move |m| {
                             m.status = st;
                             scrub_reasoning(m);
-                        }) && !e.is_not_found()
-                        {
-                            tracing::warn!("finish message {id:?}: {e}");
+                        }) {
+                            Ok(m) => Some(m),
+                            Err(e) => {
+                                if !e.is_not_found() {
+                                    tracing::warn!("finish message {id:?}: {e}");
+                                }
+                                None
+                            }
                         }
+                    }
+                };
+                if let Some(m) = ended {
+                    // What still runs stands below everything that is finished.
+                    let mut turns = running_in(live, m.room, m.id);
+                    let cards = self.open_cards(&turns);
+                    let moved = if m.place.seq == 0 {
+                        Vec::new()
+                    } else {
+                        sink(&mut turns.iter_mut().collect::<Vec<_>>(), m.live_pos(), None, now_ms(), &|d| cards.contains(&d))
+                    };
+                    turns.retain(|r| moved.iter().any(|x| x.id == r.id));
+                    let (category, room) = (m.category, m.room);
+                    turns.push(m);
+                    match self.store.upsert_messages(&turns) {
+                        Ok(()) => {
+                            take_places(live, turns);
+                            after = cut_events(category, room, moved);
+                        }
+                        Err(e) => tracing::warn!("persist finished message {id:?}: {e}"),
                     }
                 }
             }
@@ -264,10 +313,26 @@ impl Core {
         }
         // Turns and token counts for the usage book; a removed agent's hold goes with it.
         crate::usage::observe(self, &ev);
-        let _ = self.bus.send(ev);
-        if let Some(f) = follow_up {
-            let _ = self.bus.send(f);
+        if let (Event::MessageCreated(m), Some(p)) = (&mut ev, place) {
+            m.place = p;
         }
+        for e in before.into_iter().chain([ev]).chain(after).chain(follow_up) {
+            let _ = self.bus.send(e);
+        }
+        drop(order);
+    }
+
+    /// The cards in `running` that still wait for the owner.
+    fn open_cards(&self, running: &[Message]) -> HashSet<DecisionId> {
+        let mut open = HashSet::new();
+        for m in running {
+            if let Author::Agent(a) = m.author
+                && m.parts.iter().any(|p| matches!(p, Part::Decision { .. }))
+            {
+                open.extend(crate::skills::open_cards(self, a));
+            }
+        }
+        open
     }
 
     /// Whether a streaming message has changed since the last checkpoint: a cheap check (one short lock, no
@@ -314,6 +379,21 @@ impl Core {
             scrub_reasoning(m);
         }
         Ok(msgs)
+    }
+
+    /// A page of a room and the turns that reach into it, the running ones as they are now. Read under the lock that
+    /// orders message events, so it is the room between two of them.
+    pub fn room_page(&self, room: Room, before: Option<u64>, limit: u32) -> RpcResult<RoomPage> {
+        let live = self.live.lock();
+        let mut page = self.store.room_page(room, before, limit)?;
+        for m in page.messages.iter_mut().chain(&mut page.reaching_in) {
+            if let Some(l) = live.get(&m.id) {
+                *m = l.msg.clone();
+            }
+        }
+        drop(live);
+        page.messages.iter_mut().chain(&mut page.reaching_in).for_each(scrub_reasoning);
+        Ok(page)
     }
 
     /// Current in-memory version of a streaming message.
@@ -503,6 +583,27 @@ impl Core {
     }
 }
 
+// ───────────────────────────── running turns ─────────────────────────────
+
+/// Copies of the turns running in `room`, `but` left out.
+fn running_in(live: &HashMap<MessageId, LiveMsg>, room: Room, but: MessageId) -> Vec<Message> {
+    live.values().filter(|l| l.msg.room == room && l.msg.id != but).map(|l| l.msg.clone()).collect()
+}
+
+/// `turns` (from [`running_in`], under the same lock) were cut and stored: the live ones stand there now.
+fn take_places(live: &mut HashMap<MessageId, LiveMsg>, turns: Vec<Message>) {
+    for t in turns {
+        if let Some(l) = live.get_mut(&t.id) {
+            l.msg.place = t.place;
+            l.dirty = false;
+        }
+    }
+}
+
+fn cut_events(category: CategoryId, room: Room, moved: Vec<Moved>) -> Vec<Event> {
+    moved.into_iter().map(|m| Event::MessageCut { id: m.id, category, room, keep: m.keep, cut: m.cut }).collect()
+}
+
 // ───────────────────────────── reasoning ─────────────────────────────
 
 /// Reasoning is never kept. While a message streams its reasoning parts are
@@ -517,7 +618,7 @@ pub(crate) fn scrub_reasoning(m: &mut Message) {
             }
         }
     } else {
-        m.parts.retain(|p| !matches!(p, Part::Reasoning { .. }));
+        m.drop_reasoning();
     }
 }
 

@@ -239,6 +239,12 @@ pub trait AgentEnv: Send + Sync + 'static {
     /// Newest-last history of a room of `ctx.category` (at most `limit` messages).
     async fn history(&self, ctx: &AgentCtx, room: Room, limit: u32) -> Result<Vec<Message>>;
 
+    /// The same messages with the turns that began earlier and go on among them (the running ones too), to be shown in
+    /// the order people see them ([`mlc_protocol::timeline::project`]).
+    async fn room_page(&self, ctx: &AgentCtx, room: Room, limit: u32) -> Result<mlc_protocol::RoomPage> {
+        Ok(mlc_protocol::RoomPage { messages: self.history(ctx, room, limit).await?, ..Default::default() })
+    }
+
     /// Remember the external backend session id (Claude Code) so it can resume.
     async fn save_backend_session(&self, _ctx: &AgentCtx, _session: &str) -> Result<()> { Ok(()) }
 

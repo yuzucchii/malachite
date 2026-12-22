@@ -7,7 +7,8 @@
 //! * Every `Request` is implemented (store, VCS, index, policy, auth, agents).
 //! * Messages are persisted from events: insert on `MessageCreated`, deltas
 //!   applied in memory, upsert on `MessageFinished`, plus a throttled
-//!   checkpoint of streaming messages.
+//!   checkpoint of streaming messages. A message that lands in a room moves the
+//!   turns running there below it (`mlc_protocol::timeline`, `Event::MessageCut`).
 //! * Agents: one actor per agent (`mlc-agent`) with a [`env`] implementation
 //!   backed by store / policy / sandbox / VCS / index. Agents that were not
 //!   stopped are respawned (idle) when the daemon restarts.

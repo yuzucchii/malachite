@@ -200,6 +200,11 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
             let limit = if limit == 0 { 100 } else { limit.min(1000) };
             Response::Messages(core.history(room, before, limit)?)
         }
+        Request::RoomPage { room, before, limit } => {
+            core.room_category(room)?;
+            let limit = if limit == 0 { 100 } else { limit.min(1000) };
+            Response::RoomPage(core.room_page(room, before, limit)?)
+        }
         Request::SendMessage { room, text } => Response::Message(core.send_human_message(room, &text)?),
         Request::CancelMessage { id } => {
             let rts: Vec<_> = core.agents.read().values().cloned().collect();
