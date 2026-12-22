@@ -203,6 +203,8 @@ impl Daemon {
             teardown(&run_core).await;
             checkpoint.abort();
             gc_sched.abort();
+            // Said, not only dropped: a process that is being started right now has a copy of the file until it runs.
+            let _ = lock.unlock();
             drop(lock);
             let _ = done_tx.send(true);
         });

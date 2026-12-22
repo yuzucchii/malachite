@@ -968,6 +968,10 @@ pub(super) async fn release(core: &Arc<Core>, live: &Live) -> Option<Duration> {
                         later(SAFETY);
                         continue;
                     }
+                    // While mlcd stops nobody is written down as off: the next one brings it back, and turns it off.
+                    if closing(core) {
+                        return Some(SAFETY);
+                    }
                 }
                 if !done {
                     save_unfinished(core, live, &info, false).await;
