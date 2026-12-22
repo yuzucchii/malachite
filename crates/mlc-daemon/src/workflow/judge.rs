@@ -226,7 +226,7 @@ async fn commit_rest(core: &Arc<Core>, live: &Live, info: &AgentInfo, task: &str
 async fn changed(core: &Arc<Core>, live: &Live, run: &Run, spec: &TaskSpec, info: Option<&AgentInfo>) -> Option<TaskChange> {
     let category = live.read(|r| r.status.category);
     // Where the two branches part, also for one that goes on from another agent's work or combined it with newer work.
-    let base = land::fork(core, live, &run.branch).await.or_else(|| run.base.clone())?;
+    let base = land::fork(core, live, &run.branch).await.or(run.base)?;
     let head = land::heads(core, category, vec![run.branch.clone()]).await.remove(&run.branch)?;
     let all = match changes::between(core, category, base, head).await {
         Ok(c) => c,
