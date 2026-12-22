@@ -21,16 +21,6 @@ use super::arrange_ui::{ARROW_SIZE, ARROWS_MIN_PANE};
 use super::*;
 use crate::dock::header_prefs::{HeaderButton, PaneHeaderPrefs};
 
-/// Phosphor glyphs the shared icon table does not have yet (`mlc_ui_theme::icons`).
-/// `corners-out`: enter fullscreen.
-pub(super) const CORNERS_OUT: &str = "\u{e1d0}";
-/// `corners-in`: exit fullscreen.
-pub(super) const CORNERS_IN: &str = "\u{e1ce}";
-/// `wrench`: the widget's own tools.
-pub(super) const WRENCH: &str = "\u{e5d4}";
-/// `dots-six-vertical`: the drag grip, where it is written as an icon (the header draws its own dots).
-pub(super) const GRIP_GLYPH: &str = "\u{eae2}";
-
 /// Room kept free at the left and the right end of the row.
 pub(super) const ROW_PAD: (f32, f32) = (4., 6.);
 /// What the title or tab strip is given before the optional controls start to go.
@@ -227,14 +217,14 @@ impl HeaderButton {
     /// The glyph in editors and the preview. (The real header draws the grip's dots itself.)
     pub fn icon(self) -> &'static str {
         match self {
-            HeaderButton::DragGrip => GRIP_GLYPH,
+            HeaderButton::DragGrip => ic::DOTS_SIX_VERTICAL,
             HeaderButton::MoveLeft => ic::CHEVRON_LEFT,
             HeaderButton::MoveUp => ic::CARET_UP,
             HeaderButton::MoveDown => ic::CARET_DOWN,
             HeaderButton::MoveRight => ic::CHEVRON_RIGHT,
-            HeaderButton::WidgetTools => WRENCH,
+            HeaderButton::WidgetTools => ic::WRENCH,
             HeaderButton::OpenView => ic::CARET_DOWN,
-            HeaderButton::Fullscreen => CORNERS_OUT,
+            HeaderButton::Fullscreen => ic::CORNERS_OUT,
             HeaderButton::Close => ic::CLOSE,
         }
     }
@@ -560,7 +550,7 @@ impl Dock {
                 .focus_visible(move |s| s.bg(selected).text_color(accent).border_1().border_color(accent))
                 .hover(move |s| s.bg(selected).text_color(if maximized { accent } else { text }))
                 .child(
-                    glyph(if maximized { CORNERS_IN } else { CORNERS_OUT }, 16.)
+                    glyph(if maximized { ic::CORNERS_IN } else { ic::CORNERS_OUT }, 16.)
                         .debug_selector(move || format!("dock-fullscreen-glyph:{}:{}", pane.0, if maximized { "exit" } else { "enter" })),
                 )
                 .tooltip(move |_, cx| cx.new(|_| DockTip(tip.clone())).into())
@@ -704,56 +694,5 @@ mod tests {
         assert_eq!(plan(&items, 120., true), [true, false, false, true], "under 130 px the title keeps its floor instead");
         let tiny = plan(&items, 70., true);
         assert_eq!(tiny, [true, false, false, true]);
-    }
-
-    /// The glyphs written here are Phosphor's, as the comments say.
-    #[test]
-    fn local_glyphs_exist_in_the_bundled_font() {
-        let font = mlc_ui_theme::assets::PHOSPHOR;
-        let u16_at = |at: usize| u16::from_be_bytes([font[at], font[at + 1]]) as usize;
-        let u32_at = |at: usize| u32::from_be_bytes(font[at..at + 4].try_into().unwrap()) as usize;
-        let cmap = (0..u16_at(4)).map(|i| 12 + 16 * i).find(|&r| &font[r..r + 4] == b"cmap").map(|r| u32_at(r + 8)).unwrap();
-        // The glyph id of a code point (0: not in the font), from the `cmap` subtables of formats 4 and 12.
-        let glyph_of = |c: usize| -> usize {
-            (0..u16_at(cmap + 2))
-                .find_map(|i| {
-                    let sub = cmap + u32_at(cmap + 8 + 8 * i);
-                    match u16_at(sub) {
-                        4 => {
-                            let segs = u16_at(sub + 6) / 2;
-                            let (ends, starts) = (sub + 14, sub + 16 + 2 * segs);
-                            let (deltas, ranges) = (starts + 2 * segs, starts + 4 * segs);
-                            (0..segs).find_map(|s| {
-                                let (end, start) = (u16_at(ends + 2 * s), u16_at(starts + 2 * s));
-                                if c < start || c > end {
-                                    return None;
-                                }
-                                let (delta, range) = (u16_at(deltas + 2 * s), u16_at(ranges + 2 * s));
-                                Some(if range == 0 {
-                                    (c + delta) & 0xffff
-                                } else {
-                                    match u16_at(ranges + 2 * s + range + 2 * (c - start)) {
-                                        0 => 0,
-                                        g => (g + delta) & 0xffff,
-                                    }
-                                })
-                            })
-                        }
-                        12 => (0..u32_at(sub + 12)).find_map(|k| {
-                            let group = sub + 16 + 12 * k;
-                            let (first, last) = (u32_at(group), u32_at(group + 4));
-                            (first <= c && c <= last).then(|| u32_at(group + 8) + c - first)
-                        }),
-                        _ => None,
-                    }
-                })
-                .unwrap_or(0)
-        };
-        for glyph in [CORNERS_OUT, CORNERS_IN, WRENCH, GRIP_GLYPH] {
-            let mut chars = glyph.chars();
-            let c = chars.next().unwrap();
-            assert!(chars.next().is_none() && ('\u{e000}'..='\u{f8ff}').contains(&c), "{glyph:?} is one private-use character");
-            assert_ne!(glyph_of(c as usize), 0, "U+{:04X} is not in the font", c as u32);
-        }
     }
 }
