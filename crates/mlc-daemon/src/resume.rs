@@ -207,6 +207,10 @@ pub(crate) fn continue_cut_short(core: &Arc<Core>, interrupted: &[Message]) {
         if !matches!(info.state, AgentState::Idle) || core.agent_rt(id).is_none() {
             continue;
         }
+        // Its workflow has it go on, one after the other and while there is room.
+        if crate::workflow::room::works(core, &info) {
+            continue;
+        }
         let msg = crate::agents::text_message(info.category, info.room, Author::System, CONTINUE);
         core.publish(Event::MessageCreated(msg.clone()));
         let reached = core.deliver(&info, &msg, CONTINUE, mlc_protocol::mention::MentionRole::Routed, Vec::new(), Vec::new());

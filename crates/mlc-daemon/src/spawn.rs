@@ -39,6 +39,9 @@ use tokio::sync::broadcast::error::RecvError;
 
 /// What the actor posts when `finish_task` ended a turn (`mlc-agent` `actor.rs`); the summary follows.
 const FINISH_PREFIX: &str = "**Task finished.** ";
+/// Is this the message that says an agent finished its task?
+pub(crate) fn is_finish(text: &str) -> bool { text.starts_with(FINISH_PREFIX) }
+
 /// The message that ends a task, as the actor posts it.
 pub(crate) fn finish_text(summary: &str) -> String { format!("{FINISH_PREFIX}{summary}") }
 
@@ -298,17 +301,7 @@ fn parent_would_be_evicted(core: &Core, parent: &AgentInfo) -> bool {
     if is_builtin(parent) {
         return false;
     }
-    let rts: Vec<_> = core.agents.read().values().cloned().collect();
-    let counted: Vec<(AgentInfo, bool)> = rts
-        .iter()
-        .filter(|rt| rt.handle.is_alive())
-        .map(|rt| (rt.handle.info(), rt.handle.has_pending_input()))
-        .filter(|(i, _)| (i.state.lifecycle().is_online() || i.state.lifecycle() == Lifecycle::Error) && !is_builtin(i))
-        .map(|(i, pending)| {
-            let evictable = !pending && i.state.lifecycle() != Lifecycle::Busy;
-            (i, evictable)
-        })
-        .collect();
+    let counted = core.counted_online(None);
     let keep = core.max_online().saturating_sub(1);
     let Some(excess) = counted.len().checked_sub(keep).filter(|n| *n > 0) else { return false };
     let mut idle: Vec<&AgentInfo> = counted.iter().filter(|(_, e)| *e).map(|(i, _)| i).collect();
@@ -456,14 +449,16 @@ pub(crate) async fn spawn_child(core: &Arc<Core>, ctx: &AgentCtx, req: SpawnChil
         tracing::info!("agent {} ({:?}) asked its image agent {} again instead of spawning another", parent.spec.name, parent.id, kid.spec.name);
         return Ok(ask_media(core, &parent, &kid, opts, false, wait.then_some(ASK_WAIT_DEFAULT_S)).await.info);
     }
-    let mine = family.iter().filter(|(a, m)| m.parent == Some(parent.id) && is_live(core, a, m)).count();
+    // The agents of a running workflow have limits of their own (`workflow::room`).
+    let counts = |a: &AgentInfo, m: &AgentMeta| is_live(core, a, m) && !(m.workflow.is_some() && crate::workflow::room::employs(core, a.id));
+    let mine = family.iter().filter(|(a, m)| m.parent == Some(parent.id) && counts(a, m)).count();
     if mine >= usize::from(lim.max_children) {
         bail!(
             "{me} already has {mine} live children (limit {}): wait for their summaries, or let one go with fire_child; list_children shows them",
             lim.max_children
         );
     }
-    let live = family.iter().filter(|(a, m)| is_live(core, a, m)).count();
+    let live = family.iter().filter(|(a, m)| counts(a, m)).count();
     if live >= usize::from(lim.max_live) {
         bail!("this project already has {live} live spawned agents (limit {}, agents.spawn.max_live): wait for some to finish", lim.max_live);
     }
@@ -553,23 +548,20 @@ pub(crate) struct WorkerSpec {
     pub model: String,
     pub effort: Option<String>,
     pub guardrails: Option<GuardrailPreset>,
-    /// The orchestrator may be the idle agent that is turned off to make room (nothing else of its workflow runs, so
-    /// there is nothing to wait for; the report brings it back).
-    pub may_evict_owner: bool,
     /// The branch its own starts from; `None`: the orchestrator's.
     pub from: Option<String>,
 }
 
 /// Why there is no worker.
 pub(crate) enum NoWorker {
-    /// Not now: the limits, the online cap, a restart for an update, spawning turned off. Try again later.
+    /// Not now: a restart for an update, spawning turned off. Try again later.
     Room(String),
     Failed(String),
 }
 
 /// Create the worker of a workflow task: a thread in the "spawned" forum and a branch made from the orchestrator's
 /// branch. It is recorded as that task's worker and gets no message here (the engine saves who it is first). It may
-/// not start agents, and it is not counted against `agents.spawn.max_children` (the workflow has its own limit).
+/// not start agents, and no limit but the workflow's counts it (`workflow::room`, asked before this).
 pub(crate) async fn spawn_worker(core: &Arc<Core>, owner: AgentId, w: WorkerSpec) -> std::result::Result<AgentInfo, NoWorker> {
     let room = |why: String| Err(NoWorker::Room(why));
     let failed = |why: String| Err(NoWorker::Failed(why));
@@ -598,13 +590,6 @@ pub(crate) async fn spawn_worker(core: &Arc<Core>, owner: AgentId, w: WorkerSpec
     if !has_usable_key(core, &w.provider) {
         return failed(format!("provider `{}` has no usable API key or sign-in", w.provider));
     }
-    let live = spawned_in(core, parent.category).iter().filter(|(a, m)| is_live(core, a, m)).count();
-    if live >= usize::from(lim.max_live) {
-        return room(format!("this project already has {live} live spawned agents (limit {}, {})", lim.max_live, settings::SPAWN_MAX_LIVE));
-    }
-    if !w.may_evict_owner && parent_would_be_evicted(core, &parent) {
-        return room(format!("the limit of {} online agents is reached ({})", core.max_online(), mlc_protocol::lifecycle::MAX_ONLINE_SETTING));
-    }
     let same_provider = w.provider == parent.spec.provider;
     let same_model = same_provider && w.model == parent.spec.model;
     let name = unique_name(core, parent.category, Some(&w.task));
@@ -629,7 +614,6 @@ pub(crate) async fn spawn_worker(core: &Arc<Core>, owner: AgentId, w: WorkerSpec
         ..Default::default()
     };
     let worker = core.spawn_agent_for(parent.category, spec, placement, None, false, Some(w.from.clone().unwrap_or_else(|| parent.branch.clone())), meta).await.map_err(|e| match e.code {
-        // The online cap: busy agents fill it.
         ErrorCode::Conflict => NoWorker::Room(e.message),
         _ => NoWorker::Failed(e.message),
     })?;
@@ -1430,7 +1414,8 @@ fn drop_finish_waiter(child: AgentId, n: u32) {
 /// The finish summary `text` of `agent` is being posted (from its actor's `finish_task`, its turn's input still
 /// set): note which request it answers, for a parent that waits on one.
 pub(crate) fn note_finish(core: &Core, agent: AgentId, text: &str) {
-    if !text.starts_with(FINISH_PREFIX) || !FINISH_WAITERS.lock().contains_key(&agent) {
+    // An agent of a workflow may answer the owner, and that is not the end of its task.
+    if !is_finish(text) || !(FINISH_WAITERS.lock().contains_key(&agent) || core.agent_info(agent).is_ok_and(|i| i.meta.workflow.is_some())) {
         return;
     }
     let input = core.agent_rt(agent).and_then(|rt| rt.handle.current_input());
@@ -1582,10 +1567,13 @@ async fn watcher(core: Weak<Core>, mut rx: tokio::sync::broadcast::Receiver<Even
                     done.insert(child.id, true);
                     save_outcome(&core, child.id, &Outcome { summary: summary.clone(), done: true, ms: now_ms() });
                     // A workflow's worker reports to its workflow: the orchestrator gets one report at the end.
-                    if crate::workflow::takes(&core, &child, &summary) {
+                    // Except one it waits for itself (`ask_child`).
+                    let noted = child.meta.workflow.is_some() || FINISH_WAITERS.lock().contains_key(&child.id);
+                    let input = if noted { finish_input(&core, child.id, &m.text()) } else { None };
+                    let waiter = take_finish_waiter(child.id, input);
+                    if crate::workflow::takes(&core, &child, &summary, input, waiter.is_some()) && waiter.is_none() {
                         continue;
                     }
-                    let waiter = if FINISH_WAITERS.lock().contains_key(&child.id) { take_finish_waiter(child.id, finish_input(&core, child.id, &m.text())) } else { None };
                     tokio::spawn(relay(core.clone(), child, parent, summary, waiter));
                 } else {
                     note_reply(&core, m);

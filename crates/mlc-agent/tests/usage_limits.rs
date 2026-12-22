@@ -524,7 +524,7 @@ async fn a_rate_limit_that_outlasts_the_retries_pauses_the_agent_instead_of_fail
     let h = &holds[0];
     assert_eq!((h.reason, h.window.as_deref()), (HoldReason::Other, Some("rate")));
     let until = h.until_ms.unwrap();
-    assert!(until >= before + 60_000 && until <= now_ms() + 60_000, "a minute: {until}");
+    assert!(until >= before + 60_000 && until <= now_ms() + 78_000, "a minute and up to 30 % more: {until}");
     assert!(env.last_text().starts_with("_(Paused: mock's rate limit. Resumes "), "{}", env.last_text());
     assert_eq!(agent.info().state, AgentState::Idle);
     agent.stop().await;

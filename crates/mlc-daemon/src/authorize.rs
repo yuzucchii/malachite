@@ -356,6 +356,14 @@ pub(crate) async fn authorize_tool(core: &Arc<Core>, agent: AgentId, name: &str,
             }
         }
     };
+    // Claude Code runs it itself: the turn to build is waited for before it may begin, and comes back when it has ended.
+    if allow
+        && name == "Bash"
+        && let Some(command) = str_arg(&input, &["command"])
+        && let Some(slot) = crate::build_slots::turn(core, agent, command).await
+    {
+        crate::build_slots::lend(core, agent, slot);
+    }
     Ok(Response::Authorization { allow, message, updated_input: allow.then_some(input) })
 }
 

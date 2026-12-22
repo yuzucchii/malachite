@@ -337,7 +337,9 @@ impl Core {
                 NewRoom::Existing(room)
             }
         };
-        if !builtin {
+        // An agent a workflow makes has the workflow's limits (`workflow::room`), and turns nobody off.
+        let counted = !builtin && meta.workflow.is_none();
+        if counted {
             self.room_check(None).map_err(|reason| RpcError::new(ErrorCode::Conflict, reason))?;
         }
 
@@ -381,7 +383,7 @@ impl Core {
 
         // 3. Make room under the cap (evicting idle agents only); if busy
         //    agents filled it meanwhile, everything above is rolled back.
-        if !builtin {
+        if counted {
             self.make_room(None).await.map_err(|reason| RpcError::new(ErrorCode::Conflict, reason))?;
         }
 
@@ -656,9 +658,12 @@ impl Core {
         // Most recently active first: they are the ones kept under the cap.
         online.sort_by_key(|a| std::cmp::Reverse(self.activity.last_active(a)));
         let cap = self.max_online();
+        // The agents of a workflow that goes on come back beside the cap.
+        let workflows = crate::workflow::room::unfinished(self);
         let mut kept = 0usize;
         for info in online {
-            let builtin = crate::lifecycle::is_builtin(&info);
+            let works = !workflows.is_empty() && crate::tuning::load_meta(self, info.id).workflow.is_some_and(|w| workflows.contains(&w.id));
+            let builtin = works || crate::lifecycle::is_builtin(&info);
             let result = if !self.cfg.restore_agents {
                 Err(None)
             } else if !builtin && kept >= cap {

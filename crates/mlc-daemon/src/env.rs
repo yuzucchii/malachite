@@ -187,6 +187,8 @@ impl AgentEnv for DaemonEnv {
         let cwd = if req.cwd.as_os_str().is_empty() { ctx.workdir.clone() } else { req.cwd };
         let mut extra_write_paths = self.extra_write_paths(ctx);
         let build_env = build_env(&self.core, ctx, &mut extra_write_paths).await;
+        // Builds of a swarm take turns; the command's time begins after the wait.
+        let _turn = crate::build_slots::turn(&self.core, ctx.agent, &req.command).await;
         let preq = mlc_policy::ExecRequest {
             command: req.command,
             cwd,
@@ -249,6 +251,11 @@ impl AgentEnv for DaemonEnv {
         self.check_category(ctx, room)?;
         // A finish summary answers the turn's input: noted now, while the turn still has it.
         crate::spawn::note_finish(&self.core, ctx.agent, text);
+        if !crate::workflow::may_post(&self.core, ctx, text)? {
+            let msg = crate::agents::text_message(ctx.category, room, Author::Agent(ctx.agent), text);
+            self.core.publish(Event::MessageCreated(msg.clone()));
+            return Ok(msg);
+        }
         Ok(self.core.post_agent_message(ctx, room, text))
     }
 
@@ -289,7 +296,9 @@ impl AgentEnv for DaemonEnv {
     }
 
     async fn release_task(&self, ctx: &AgentCtx) -> Result<()> {
-        self.core.release_task_dirs(ctx).await;
+        if !crate::workflow::keeps_build(&self.core, ctx.agent) {
+            self.core.release_task_dirs(ctx).await;
+        }
         Ok(())
     }
 
@@ -557,6 +566,9 @@ async fn build_env(core: &Core, ctx: &AgentCtx, write_paths: &mut Vec<PathBuf>) 
     }
     let mut env = vec![("CARGO_TARGET_DIR".to_string(), target.to_string_lossy().into_owned())];
     write_paths.push(target);
+    if crate::workflow::room::employs(core, ctx.agent) {
+        env.extend(crate::build_slots::frugal_env(core));
+    }
     if let Some(sccache) = sccache() {
         // Same place `mlc_policy::sandbox::tool_env` points SCCACHE_DIR at.
         let dir = core.cfg.sandbox_state_dir().join("cache").join("sccache");

@@ -214,14 +214,14 @@ impl Core {
     }
 
     /// Agents with a running actor that count against the cap (not
-    /// built-in; online or in error), excluding `except`, each with whether
+    /// built-in, not at work for a workflow, whose own limits count; online or in error), excluding `except`, each with whether
     /// it may be evicted (idle or in error, nothing waiting in its mailbox).
-    fn counted_online(&self, except: Option<AgentId>) -> Vec<(AgentInfo, bool)> {
+    pub(crate) fn counted_online(&self, except: Option<AgentId>) -> Vec<(AgentInfo, bool)> {
         let rts: Vec<_> = self.agents.read().values().cloned().collect();
         rts.iter()
             .filter(|rt| rt.handle.is_alive() && Some(rt.handle.id()) != except)
             .map(|rt| (rt.handle.info(), rt.handle.has_pending_input()))
-            .filter(|(i, _)| (i.state.lifecycle().is_online() || i.state.lifecycle() == Lifecycle::Error) && !is_builtin(i))
+            .filter(|(i, _)| (i.state.lifecycle().is_online() || i.state.lifecycle() == Lifecycle::Error) && !is_builtin(i) && !crate::workflow::room::works(self, i))
             .map(|(i, pending)| {
                 let evictable = !pending && i.state.lifecycle() != Lifecycle::Busy;
                 (i, evictable)
@@ -358,7 +358,7 @@ impl Core {
             self.fail(&info, &error);
             return Err(RpcError::new(ErrorCode::Unavailable, format!("{} can't come online: {error}", info.spec.name)));
         }
-        let evicted = if is_builtin(&info) {
+        let evicted = if is_builtin(&info) || crate::workflow::room::works(self, &info) {
             Vec::new()
         } else {
             match self.make_room(Some(info.id)).await {

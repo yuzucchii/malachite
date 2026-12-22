@@ -136,6 +136,13 @@ fn transient(err: &LlmError) -> bool {
     }
 }
 
+/// `ms` and 0 to 30 % more: agents that hit one limit together do not come back at the same moment.
+fn apart(ms: u64) -> u64 {
+    // The last bits of a fresh id are random.
+    let r = mlc_protocol::MessageId::new().to_string().bytes().rev().take(8).fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b.into()));
+    ms + ms * 3 / 10 * (r % 101) / 100
+}
+
 /// The pause a rate limit (or a transient failure) the retries did not outlast asks for, if any are left. A transient
 /// failure is named in `st.pause_note` for the notice.
 fn rate_pause(st: &mut ChatState, provider: &mlc_protocol::ProviderId, err: &LlmError) -> Option<crate::env::HoldRequest> {
@@ -143,7 +150,7 @@ fn rate_pause(st: &mut ChatState, provider: &mlc_protocol::ProviderId, err: &Llm
     if !rate && !transient(err) {
         return None;
     }
-    let ms = *RATE_PAUSES_MS.get(st.rate_pauses)?;
+    let ms = apart(*RATE_PAUSES_MS.get(st.rate_pauses)?);
     st.rate_pauses += 1;
     st.pause_note = (!rate).then(|| {
         let what: String = err.to_string().split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect();
