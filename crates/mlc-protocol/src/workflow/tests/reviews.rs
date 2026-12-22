@@ -417,6 +417,51 @@ fn the_rounds_end_and_what_stands_is_said() {
 }
 
 #[test]
+fn a_repair_of_the_result_nobody_looked_at_is_looked_at_again() {
+    let fails = |r: &mut Run, all: &[&str]| {
+        for n in all {
+            r.st.task_mut(n).unwrap().state = TaskState::Failed { error: "crashed twice".into() };
+        }
+        settle(&r.spec, &mut r.st);
+    };
+    let mut r = built(&[]);
+    r.close();
+    r.looks("use-the-result-the-way", vec![found("Broken", "src/api.rs:3")], vec![]);
+    r.looks("break-it-malformed-empty", vec![], vec![]);
+    assert!(r.close());
+    r.works("fix-api", vec![says("F1", Verdict::Fixed)]);
+    assert!(r.close());
+    // Who had to rule on it fails, whether another one looks or not: the repair has only its author's word.
+    fails(&mut r, &["use-the-result-the-way-2"]);
+    r.looks("break-it-malformed-empty-2", vec![], vec![]);
+    assert!(r.close());
+    assert_eq!((r.st.phases.last().unwrap().name.as_str(), r.ledger.given("use-the-result-the-way-3").len()), ("review-3", 1));
+    assert_eq!(graph::ready(&r.spec, &r.st, None).len(), 2);
+    // It was the last look: the report says that nobody looked again.
+    fails(&mut r, &["use-the-result-the-way-3", "break-it-malformed-empty-3"]);
+    assert!(!r.close());
+    assert_eq!(r.state("F1"), FindingState::Claimed);
+
+    // All of them fail: the same, and what the orchestrator adds meanwhile does not wait for them for ever.
+    let mut r = built(&[]);
+    r.close();
+    r.looks("use-the-result-the-way", vec![found("Broken", "src/api.rs:3")], vec![]);
+    r.looks("break-it-malformed-empty", vec![], vec![]);
+    r.close();
+    r.works("fix-api", vec![says("F1", Verdict::Fixed)]);
+    r.close();
+    let mut late = r.spec.clone();
+    late.phases.push(phase("more", vec![task("more", "more")]));
+    fails(&mut r, &["use-the-result-the-way-2", "break-it-malformed-empty-2"]);
+    let mut st = r.st.clone();
+    graph::follow(&late, &mut st);
+    settle(&late, &mut st);
+    assert_eq!(graph::ready(&late, &st, None), ["more"], "a review that failed is nothing it needs");
+    assert!(r.close());
+    assert_eq!(graph::ready(&r.spec, &r.st, None), ["use-the-result-the-way-3", "break-it-malformed-empty-3"]);
+}
+
+#[test]
 fn a_result_is_reviewed_only_when_there_is_one() {
     // Nothing was merged: reports are for the orchestrator to judge.
     let mut r = built(&["Find the cause."]);

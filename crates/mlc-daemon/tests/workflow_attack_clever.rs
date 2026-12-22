@@ -453,3 +453,101 @@ async fn a_worker_that_denies_everything_is_replaced_by_decision() {
     assert!(brief.contains("The file has to say right.") && brief.contains("F1 [blocker]") && brief.contains("Its work is not in your copy"), "{brief}");
     fx.daemon.shutdown().await;
 }
+
+/// A repairer says "fixed" and changes nothing, three times. The one that follows it gets the same finding to repair, and
+/// not an empty list; and who looks next hears nothing of the claims of the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repairer_that_follows_another_has_the_same_to_repair() {
+    let fixed = || claims(&[("F1", "fixed")]);
+    let team = Team::new(
+        vec![
+            ("api", vec![write("api.txt", "wrong\n"), finish("Wrote api.txt.")]),
+            ("break-it-in-every-way", vec![look(), bad("api.txt says wrong", "api.txt:1")]),
+            ("fix-api", vec![look(), fixed(), fixed(), fixed()]),
+            ("fix-api#2", vec![put("api.txt", "right"), fixed()]),
+            ("break-it-in-every-way-2", vec![look(), rules(&[("F1", "fixed")])]),
+        ],
+        vec![],
+    );
+    let fx = project(team, &[]).await;
+    fx.start(WorkflowSpec { review: one_angle(), ..plan(vec![phase("p1", vec![task("api")])]) }).await.unwrap();
+    let (w, report) = fx.ended().await;
+    assert_eq!((w.state, w.spend.agents, fx.on("boss", "api.txt").await.as_deref()), (WorkflowState::Done, 5, Some("right\n")), "{report}");
+    let briefs = fx.team.briefs("fix-api");
+    assert!(briefs.len() == 2 && briefs[1].contains("F1 [blocker]") && briefs[1].contains("api.txt says wrong"), "{:#?}", briefs.last());
+    assert!(!report.contains("OPEN"), "{report}");
+    fx.daemon.shutdown().await;
+}
+
+/// The owner decides about one task while the orchestrator reads that the plan is wrong: that question is still open, and
+/// the workflow does not end under the answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_decision_of_the_owner_answers_no_other_question() {
+    let more = json!({"phases": [phase("p2", vec![task("more")])]});
+    let team = Team::new(
+        vec![
+            ("api", vec![write("api.txt", "api\n"), report(json!({"summary": "Wrote api.txt.", "replan": "Nobody writes more.txt, and api.txt is useless without it."}))]),
+            ("web", vec![finish("Wrote it.").after("never")]),
+            ("more", vec![write("more.txt", "more\n"), finish("Wrote more.txt.")]),
+        ],
+        vec![("needs you", vec![call("steer_workflow", more).after("answer")])],
+    );
+    let fx = project(team, &[]).await;
+    fx.start(unseen(vec![phase("p1", vec![task("api"), task("web")])])).await.unwrap();
+    fx.when("the orchestrator is asked", |t| t.turns("boss") == 1).await;
+    owner(&fx, decide("web", Act::Skip)).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let w = fx.workflow().await;
+    assert!(!w.state.is_finished() && w.task("api").unwrap().replan.is_some(), "{}", short(&w));
+    fx.team.open("answer");
+    let (w, report) = fx.ended().await;
+    assert_eq!((w.state, fx.on("boss", "more.txt").await.as_deref()), (WorkflowState::Done, Some("more\n")), "{report}");
+    fx.daemon.shutdown().await;
+}
+
+/// A phase that is written later starts its agents from the list of a task that is done and was never asked for one: that is
+/// refused with what to do, and not taken for a list without entries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_list_nobody_was_asked_for_is_refused() {
+    let team = Team::new(vec![("find", vec![finish("Two parts: orders and users.")]), ("slow", vec![finish("Done.").after("slow")])], vec![]);
+    let fx = project(team, &[]).await;
+    let reports = |n: &str| TaskSpec { writes: Some(vec![]), ..task(n) };
+    fx.start(unseen(vec![phase("p1", vec![reports("find"), reports("slow")])])).await.unwrap();
+    fx.until("it is found", |w| w.task("find").unwrap().is_done()).await;
+    let part = |from: Option<&str>, each: &[&str]| TaskSpec { each_from: from.map(str::to_string), each: each.iter().map(|x| x.to_string()).collect(), task: "Do the part called {item} of this project, exactly as your notes say it.".into(), ..reports("part") };
+    let o = fx.tool("steer_workflow", json!({"phases": [phase("p2", vec![part(Some("find"), &[])])]})).await;
+    assert!(o.is_error && o.output.contains("`find`, which is done and gave no list"), "{}", o.output);
+    let o = fx.tool("steer_workflow", json!({"phases": [phase("p2", vec![part(None, &["orders", "users"])])]})).await;
+    assert!(!o.is_error, "{}", o.output);
+    fx.team.open("slow");
+    let (w, report) = fx.ended().await;
+    assert_eq!((w.state, w.spend.agents), (WorkflowState::Done, 4), "{report}");
+    fx.daemon.shutdown().await;
+}
+
+/// Its work held against fresh agents, then it had to combine it with that of others and never got it done. Who takes it over
+/// may change anything: fresh agents look at that too before it is merged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_takes_over_after_a_review_is_looked_at_again() {
+    let mut right = vec![put("shared.txt", "right"), finish("Wrote right.").after("right")];
+    right.extend(talks());
+    let team = Team::new(
+        vec![
+            ("left", vec![put("shared.txt", "left"), finish("Wrote left.")]),
+            ("right", right),
+            ("right#2", vec![put("shared.txt", "left and right"), finish("Both are in it."), call("merge_conflicts", json!({})), put("shared.txt", "left and right"), pick("shared.txt", "combined"), land(), finish("Both are in it.")]),
+            ("check-right", vec![look(), found(vec![])]),
+            ("check-right-2", vec![look(), found(vec![])]),
+        ],
+        vec![],
+    );
+    let fx = project(team, &[]).await;
+    fx.start(unseen(vec![looked_at(vec![task("left"), task("right")])])).await.unwrap();
+    fx.until("left is merged", |w| w.task("left").unwrap().is_done()).await;
+    fx.team.open("right");
+    let (w, report) = fx.ended().await;
+    assert_eq!((w.state, fx.on("boss", "shared.txt").await.as_deref()), (WorkflowState::Done, Some("left and right\n")), "{report}");
+    assert_eq!(w.task("right").unwrap().tried.len(), 1, "{}", short(&w));
+    assert_eq!(fx.team.turns("check-right-2"), 1, "nobody looked at what the second agent did: {}", short(&w));
+    fx.daemon.shutdown().await;
+}

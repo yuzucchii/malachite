@@ -156,6 +156,7 @@ impl View<'_> {
                 part("The work you look at", self.subject(t, i));
                 part("Your angle", t.item.clone().unwrap_or_default());
                 part("Raised before", self.to_rule(task));
+                part("The agent before you", self.taken_over(task, false));
             }
             TaskRole::Reviewer => {
                 let critic = t.item.as_deref() == Some(CRITIC_ANGLE);
@@ -167,11 +168,13 @@ impl View<'_> {
                 part("Your angle", if critic { segment(SWARM, "critic").to_string() } else { t.item.clone().unwrap_or_default() });
                 part("Known already, do not report it again", self.known(task));
                 part(if critic { "The requirements to rule on" } else { "Raised before" }, self.to_rule(task));
+                part("The agent before you", self.taken_over(task, false));
             }
             TaskRole::Fixer => {
                 part("What the owner asked for", asked);
                 part("What every agent of this workflow knew", self.spec.context.clone());
                 part("What you repair", self.to_repair(t));
+                part("You take this task over", self.taken_over(task, takes_over));
             }
             _ => {
                 part("What the owner asked for (your task is one part of it)", asked);
@@ -222,7 +225,9 @@ impl View<'_> {
 
     fn taken_over(&self, task: &str, takes_over: bool) -> String {
         let Some(last) = self.status.task(task).and_then(|t| t.tried.last()) else { return String::new() };
-        let copy = if takes_over {
+        let copy = if self.spec.task(task).is_some_and(|t| t.role.looks()) {
+            "You start anew. Report with finish_task what you see, also when it is little."
+        } else if takes_over {
             "What it did is on your branch. Read it first, keep what is right, repair or remove the rest."
         } else {
             "Its work is not in your copy. Do not repeat its approach without knowing why it failed."
@@ -343,14 +348,7 @@ impl View<'_> {
         }
         for i in given {
             out.push_str(&finding(i));
-            if let Some(c) = &i.claim {
-                let says = match c.status {
-                    Verdict::Fixed => "fixed",
-                    Verdict::Refuted => "not real",
-                    Verdict::Open => "real, and not fixed",
-                };
-                out.push_str(&format!("  Its author says: {says}. {}\n", one_line(&c.evidence, EVIDENCE_CHARS)));
-            }
+            out.extend(claim(i).map(|c| format!("{c}\n")));
         }
         out
     }
@@ -534,8 +532,8 @@ Then check your whole task against its acceptance again, and call finish_task wi
             if let Some(c) = t.check.as_ref().filter(|c| !c.passed && !c.tail.trim().is_empty()) {
                 head.push_str(&format!("\n  Its check printed: {}", one_line(&c.tail, 600)));
             }
-            for i in self.ledger.blockers(Some(&t.name)) {
-                head.push_str(&format!("\n  {}", finding(i).trim()));
+            for i in self.ledger.unsettled(&t.name) {
+                head.push_str(&format!("\n  {}{}", finding(i).trim(), claim(i).map(|c| format!("\n{c} Nobody has looked since.")).unwrap_or_default()));
             }
             let needed: Vec<&str> = self.spec.tasks().filter(|x| x.needs.iter().flatten().any(|n| *n == t.name || Some(n.as_str()) == t.of.as_deref())).map(|x| x.name.as_str()).collect();
             if !needed.is_empty() {
@@ -730,6 +728,17 @@ fn finding(i: &LedgerItem) -> String {
     let severity = if i.severity == Severity::Blocker { "blocker" } else { "minor" };
     let evidence = if i.evidence.is_empty() { String::new() } else { format!("\n  Evidence: {}", clip(&i.evidence, EVIDENCE_CHARS).replace('\n', "\n  ")) };
     format!("- {} [{severity}]{}: {}{evidence}\n", i.id, if i.place.is_empty() { String::new() } else { format!(" {}", clip(&i.place, 200)) }, i.title.trim())
+}
+
+/// What its author, or who repaired it, says about a finding.
+fn claim(i: &LedgerItem) -> Option<String> {
+    let c = i.claim.as_ref()?;
+    let says = match c.status {
+        Verdict::Fixed => "fixed",
+        Verdict::Refuted => "not real",
+        Verdict::Open => "real, and not fixed",
+    };
+    Some(format!("  Its author says: {says}. {}", one_line(&c.evidence, EVIDENCE_CHARS)))
 }
 
 /// "`a`, `b` and 3 more".

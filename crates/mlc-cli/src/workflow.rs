@@ -459,7 +459,7 @@ fn entry_text(s: &mut String, e: &Entry, by: &str, checks: bool, pad: &str, now:
         _ if !e.checkers.is_empty() && !checks => more.push(if e.checkers.len() == 1 { "1 look".into() } else { format!("{} looks", e.checkers.len()) }),
         _ => {}
     }
-    s.push_str(&format!("{pad}{} {}  {word}{}\n", glyph(&t.state), bold(&t.name), dim(&more.iter().map(|m| format!(" · {m}")).collect::<String>())));
+    s.push_str(&format!("{pad}{} {}  {word}{}\n", if t.queued { dim("·") } else { glyph(&t.state) }, bold(&t.name), dim(&more.iter().map(|m| format!(" · {m}")).collect::<String>())));
     let about = truncate(&show::about(t), 160);
     s.push_str(&format!("{pad}    {}\n", if matches!(t.state, TaskState::Failed { .. }) && t.ask.is_none() { red(&about) } else { about }));
     if checks {

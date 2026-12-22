@@ -23,7 +23,8 @@ pub enum Need {
 /// How it stands with a [`Need`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NeedState {
-    /// All of it has ended, and at least one is done (or the workflow was told to do without it).
+    /// All of it has ended, and at least one is done (or the workflow was told to do without it, or it is a review or a
+    /// repair the engine added: what comes after those does not build on them).
     Met,
     Open,
     /// All of it has ended and nothing is done: it will never be met.
@@ -68,10 +69,11 @@ fn rows_of<'a>(status: &'a WorkflowStatus, need: &Need) -> Vec<&'a TaskStatus> {
 
 pub fn need_state(status: &WorkflowStatus, need: &Need) -> NeedState {
     let rows = rows_of(status, need);
+    let made = |t: &TaskStatus| matches!(t.role, TaskRole::Reviewer | TaskRole::Fixer);
     // No rows: a phase whose tasks are not written yet.
     if rows.is_empty() || rows.iter().any(|t| !t.is_settled()) {
         NeedState::Open
-    } else if rows.iter().any(|t| t.is_done()) || rows.iter().all(|t| t.waived) {
+    } else if rows.iter().any(|t| t.is_done()) || rows.iter().all(|t| t.waived || made(t)) {
         NeedState::Met
     } else {
         NeedState::Lost

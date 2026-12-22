@@ -367,8 +367,12 @@ impl Ledger {
     /// Proven defects that stand: of one task's work, or all of them (requirements shown not to be met included).
     pub fn blockers(&self, about: Option<&str>) -> Vec<&LedgerItem> { self.items.iter().filter(|i| i.blocks() && about.is_none_or(|a| i.about.as_deref() == Some(a))).collect() }
 
-    /// Proven defects of `task`'s work that its author calls gone, or not real, and nobody has looked at since.
-    fn only_claimed(&self, task: &str) -> Vec<String> { self.items.iter().filter(|i| i.is_only_claimed() && i.about.as_deref() == Some(task)).map(|i| i.id.clone()).collect() }
+    /// Proven defects of `task`'s work that nobody has seen to be gone: they stand, or its author says that they are settled
+    /// and nobody has looked since.
+    pub fn unsettled<'a>(&'a self, task: &'a str) -> impl Iterator<Item = &'a LedgerItem> { self.items.iter().filter(move |i| (i.blocks() || i.is_only_claimed()) && i.about.as_deref() == Some(task)) }
+
+    /// Those of them that its author calls settled.
+    fn only_claimed(&self, task: &str) -> Vec<String> { self.unsettled(task).filter(|i| i.is_only_claimed()).map(|i| i.id.clone()).collect() }
 
     /// Findings the next look has to rule on.
     fn unruled(&self, about: Option<&str>) -> Vec<String> {
@@ -493,7 +497,7 @@ impl Ledger {
             .collect();
         for t in status.phases.iter_mut().flat_map(|p| &mut p.tasks) {
             if let Some(r) = &mut t.review {
-                r.open = self.items.iter().filter(|i| i.blocks() && i.about.as_deref() == Some(&t.name)).count().min(u16::MAX.into()) as u16;
+                r.open = self.unsettled(&t.name).filter(|i| i.blocks() || r.state == ReviewState::Open).count().min(u16::MAX.into()) as u16;
             }
         }
     }
@@ -751,7 +755,7 @@ fn start_look(spec: &mut WorkflowSpec, status: &mut WorkflowStatus, ledger: &mut
     let phase = spec.phase_of(name)?;
     let review = spec.phases[phase].review.clone().unwrap_or_default();
     let asked = ledger.unruled(Some(name));
-    let proved: Vec<String> = ledger.blockers(Some(name)).iter().map(|i| i.id.clone()).chain(ledger.only_claimed(name)).collect();
+    let proved: Vec<String> = ledger.unsettled(name).map(|i| i.id.clone()).collect();
     let row = status.task_mut(name)?;
     let rv = row.review.as_mut()?;
     let (look, rounds) = (rv.look, rv.rounds);
@@ -820,12 +824,18 @@ pub fn close(spec: &mut WorkflowSpec, status: &mut WorkflowStatus, ledger: &mut 
         ledger.release(&t.name);
     }
     ledger.leave_out(status);
+    // Repaired, says who repaired it, and who had to look at that failed.
+    let unseen = round < rounds && ledger.items.iter().any(LedgerItem::is_only_claimed);
     let more = match role {
         TaskRole::Reviewer if !some_done => {
-            note(status, "Nobody could look at the whole result: the agents of the last review failed.".into());
-            false
+            let more = unseen && add_review(spec, status, ledger, limits, round + 1);
+            if !more {
+                note(status, "Nobody could look at the whole result: the agents of the last review failed.".into());
+            }
+            more
         }
-        TaskRole::Reviewer => round < rounds && ledger.blockers(None).iter().any(|i| i.reopened < STUCK) && add_repairs(spec, status, ledger, limits, round),
+        TaskRole::Reviewer if round < rounds && ledger.blockers(None).iter().any(|i| i.reopened < STUCK) => add_repairs(spec, status, ledger, limits, round),
+        TaskRole::Reviewer => unseen && add_review(spec, status, ledger, limits, round + 1),
         TaskRole::Fixer => some_done && add_review(spec, status, ledger, limits, round + 1),
         _ => {
             let changed = status.tasks().any(|t| t.is_done() && t.changed.as_ref().is_some_and(|c| c.files > 0));

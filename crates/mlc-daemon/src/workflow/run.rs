@@ -570,6 +570,11 @@ async fn start(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo, 
             set_pace(core, live, None);
             return if n > 0 { Started::Some } else { Started::Full(Full { why: None, after: soon }) };
         }
+        // It goes on from the work of an agent that is still being stopped: what that one had not committed comes first.
+        if i >= comes_back && live.read(|r| r.from.contains_key(&task) && r.past.iter().any(|(t, x)| *t == task && !x.released)) {
+            soon = soon.min(BRIEF);
+            continue;
+        }
         if let Some((_, due)) = mem.unstarted.get(&task).filter(|(_, due)| *due > Instant::now()) {
             soon = soon.min(due.duration_since(Instant::now()));
             mem.waits.push(Wait { kind: WaitKind::Room, text: format!("The agent of {task} could not be started: that is tried again."), agent: None, merge: None, account: false });

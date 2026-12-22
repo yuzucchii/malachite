@@ -928,6 +928,55 @@ async fn a_kill_before_the_output_of_a_red_check_is_told() {
     fx.daemon.shutdown().await;
 }
 
+/// The same for what fresh agents proved: it is told what stands, once, and it was one look and not two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kill_before_the_findings_are_told() {
+    use workflow_swarm::{answer, bash, finding, finish, found, phase, plan, project, put, report, task};
+    let api = vec![put("api.txt", "wrong"), finish("Wrote api.txt."), put("api.txt", "right").after("repair"), report(json!({"summary": "Repaired it.", "answers": [answer("F1", "fixed")]}))];
+    let again = report(json!({"summary": "Looked again.", "findings": [], "answers": [answer("F1", "fixed")]}));
+    let team = workflow_swarm::Team::new(vec![("api", api), ("check-api", vec![bash("cat api.txt"), found(vec![finding("api.txt says wrong", "api.txt:1", "blocker")])]), ("check-api-2", vec![bash("cat api.txt"), again])], vec![]);
+    let fx = project(team, &[]).await;
+    let looked_at = PhaseSpec { review: Some(workflow::ReviewSpec { rounds: 2, ..Default::default() }), ..phase("p1", vec![task("api")]) };
+    fx.start(WorkflowSpec { review: Some(workflow::ReviewSpec { rounds: 0, ..Default::default() }), ..plan(vec![looked_at]) }).await.unwrap();
+    fx.when("api is told", |t| t.turns("api") > 1).await;
+    let fx = killed_before(fx, "api", "tried to prove your work", |_| {}).await;
+    fx.when("api goes on", |t| t.turns("api") > 2).await;
+    let told = fx.told_to("api").await;
+    assert!(told.len() == 1 && told[0].contains("F1 [blocker]"), "{told:#?}");
+    fx.team.open("repair");
+    let (w, report) = fx.ended().await;
+    assert_eq!((w.state, w.spend.agents, w.task("api").unwrap().review.as_ref().unwrap().look), (WorkflowState::Done, 3, 2), "{report}");
+    assert_eq!(fx.on("boss", "api.txt").await.as_deref(), Some("right\n"));
+    fx.daemon.shutdown().await;
+}
+
+/// One at once: `api` has something to repair, and `other` has the place. mlcd restarts meanwhile: `api` waits on, and is told
+/// when the place is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_waits_for_a_place_waits_through_a_restart() {
+    use workflow_swarm::{finish, phase, plan, project, put, task};
+    let steps = vec![put("api.txt", "wrong"), finish("Wrote api.txt."), put("api.txt", "right"), finish("Now it is right.")];
+    let other = vec![finish("Looked.").after("other")];
+    let fx = project(workflow_swarm::Team::new(vec![("api", steps), ("other", other)], vec![]), &[]).await;
+    fx.set(tuning::settings::PRAGMA_REVIEW_ROUNDS, json!(0)).await;
+    fx.set(tuning::settings::PRAGMA_MAX_PARALLEL, json!(1)).await;
+    let tasks = vec![TaskSpec { check: Some("sleep 2 && grep -q right api.txt".into()), ..task("api") }, TaskSpec { writes: Some(vec![]), ..task("other") }];
+    fx.start(plan(vec![phase("p1", tasks)])).await.unwrap();
+    let waits = |w: &WorkflowStatus| w.task("api").is_some_and(|t| t.queued && t.note.as_deref() == Some("waits for a place, then repairs its work (1 of 2)"));
+    fx.until("api waits for a place", waits).await;
+    let fx = fx.restart(|_| {}).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let w = fx.workflow().await;
+    assert!(waits(&w) && w.task("other").unwrap().state == TaskState::Running && fx.told_to("api").await.is_empty(), "{}", workflow_swarm::short(&w));
+    assert_eq!(fx.team.turns("api"), 1, "it works although there is no place");
+    fx.team.open("other");
+    let (w, report) = fx.ended().await;
+    assert_eq!((w.state, fx.on("boss", "api.txt").await.as_deref()), (WorkflowState::Done, Some("right\n")), "{report}");
+    let told = fx.told_to("api").await;
+    assert!(told.len() == 1 && told[0].contains("repair 1 of 2"), "{told:#?}");
+    fx.daemon.shutdown().await;
+}
+
 /// The owner allows four at once. Forty workers report, every check is red, and all of them get their work back: they
 /// repair it four at a time too. (A slow machine or a small memory is what the number is for.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
