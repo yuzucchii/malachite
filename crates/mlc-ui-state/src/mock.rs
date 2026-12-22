@@ -1903,3 +1903,4 @@ mod updates;
 mod usage;
 mod watches;
 mod workflows;
+pub use workflows::{MockBeat, demo_spec};

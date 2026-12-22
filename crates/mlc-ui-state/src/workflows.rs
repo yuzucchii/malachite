@@ -1,13 +1,15 @@
-//! Workflows in the store: phases (waves) of focused agents (`mlc_protocol::workflow`, docs/specs/pragma.md §8).
-//! **Owner: package D (`chat`).**
+//! Workflows in the store: phases (waves) of focused agents (`mlc_protocol::workflow`, docs/specs/pragma-engine.md §12).
+//! **Owner: package U1.**
 //!
 //! `StoreState::workflows` holds what `Event::WorkflowChanged` pushed and what a `ListWorkflows` answer replaced (asked
-//! on every connect, so a strip survives a reconnect). Like the key actions, `start_workflow` and `cancel_workflow` are
-//! quiet: a refusal is returned as text for the caller to show where it asked.
+//! on every connect, so a card survives a reconnect). Like the key actions, `start_workflow`, `steer_workflow` and
+//! `cancel_workflow` are quiet: a refusal is returned as text for the caller to show where it asked.
 
 use crate::state::StoreState;
 use crate::store::{AppStore, unexpected};
 use gpui::{Context, Task};
+use mlc_protocol::workflow::TaskStatus;
+use mlc_protocol::workflow::steer::WorkflowAction;
 use mlc_protocol::{AgentId, CategoryId, Request, Response, WorkflowId, WorkflowSpec, WorkflowStatus};
 
 /// Workflows kept in the store; past this the oldest finished ones are dropped (the daemon still has them).
@@ -55,6 +57,11 @@ impl StoreState {
         self.workflows.list.iter().find(|w| w.owner == Some(agent) && !w.state.is_finished())
     }
 
+    /// The running workflow that `agent` works for, and its task there.
+    pub fn works_for(&self, agent: AgentId) -> Option<(&WorkflowStatus, &TaskStatus)> {
+        self.workflows.list.iter().filter(|w| !w.state.is_finished()).find_map(|w| w.tasks().find(|t| t.agent == Some(agent)).map(|t| (w, t)))
+    }
+
     /// The workflows of one project, newest first.
     pub fn workflows_of(&self, category: CategoryId) -> impl Iterator<Item = &WorkflowStatus> {
         self.workflows.list.iter().filter(move |w| w.category == category)
@@ -91,6 +98,15 @@ impl AppStore {
                 }
             });
             Ok(w)
+        })
+    }
+
+    /// Pause, resume or limit a running workflow, or say what becomes of its tasks. The new status is an event.
+    pub fn steer_workflow(&mut self, id: WorkflowId, action: WorkflowAction, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        let call = self.source.call(Request::SteerWorkflow { id, action });
+        cx.spawn(async move |_, _| match call.await? {
+            Response::Workflow(_) => Ok(()),
+            other => Err(unexpected(other)),
         })
     }
 

@@ -53,7 +53,7 @@
 //!   followed through events; [`AppStore::queue_revision`] /
 //!   [`StoreEvent::QueueChanged`] signal changes.
 //! * Workflows — [`StoreState::workflows`] ([`WorkflowsState`]): phases of focused agents, fed by
-//!   `Event::WorkflowChanged`; actions `start_workflow`, `cancel_workflow`, `refresh_workflows`.
+//!   `Event::WorkflowChanged`; actions `start_workflow`, `steer_workflow`, `cancel_workflow`, `refresh_workflows`.
 //! * Skills and cards — [`StoreState::skills`] ([`SkillsState`]): per-agent shelves (`Event::SkillsChanged`), plans / questions /
 //!   skill grants (`Event::DecisionChanged`), `skills_for`, `skill_commands_for`, `pending_decisions*`, `decision_revision`;
 //!   actions `refresh_skills`, `skill_install`, `skill_load`, `skill_override`, `skill_remove`, `skill_show`,
@@ -115,7 +115,7 @@ pub use media_feed::{
     MAX_CAPTION_CHARS, MAX_MEDIA_PER_CATEGORY, MEDIA_BACKFILL_PAGES, MEDIA_BACKFILL_ROOMS, MediaCopy, MediaItem, Verdict, VerdictPost, caption_of,
 };
 pub use menu::{ContextMenu, MenuHandler, Surface, show_menu};
-pub use mock::{MockOptions, MockSeed, MockSource};
+pub use mock::{MockBeat, MockOptions, MockSeed, MockSource, demo_spec};
 pub use queue::{Delivery, MAX_RECENT_DELIVERIES, QueueJob, QueueJobId, QueueMode, QueueSnapshot};
 pub use providers::ProvidersState;
 pub use workflows::WorkflowsState;
