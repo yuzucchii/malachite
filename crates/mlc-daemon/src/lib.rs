@@ -26,6 +26,7 @@ mod adk; // gemini.md Part 2: hosted:google-adk, agents run by Google's ADK
 mod agents;
 mod attachments; // C4: docs/specs/agentic-ui.md Part 5
 pub mod authorize;
+pub mod open_files; // the limit of open files, raised at the start (called by main)
 mod backends;
 mod capabilities; // capabilities §2.2, §7, §8: what Malachite provides, per-agent resolution, native wins
 mod catalog; // providers §4: the OpenRouter catalog at run time

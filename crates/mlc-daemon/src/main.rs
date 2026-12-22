@@ -87,6 +87,7 @@ fn main() -> anyhow::Result<()> {
         .with_ansi(false)
         .with_writer(std::io::stderr.and(std::sync::Mutex::new(file)))
         .init();
+    mlc_daemon::open_files::raise();
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     rt.block_on(async move {
