@@ -82,7 +82,7 @@ impl AgentsWidget {
         });
         let subs = vec![
             // Agent states, tokens and permissions are navigation metadata.
-            crate::observe_meta(&store, cx),
+            crate::observe_swarms_with(&store, cx, |_, cx| cx.notify()),
             cx.subscribe(&input, |this, _, ev: &InputEvent, cx| match ev {
                 InputEvent::Changed => {
                     this.cursor = 0;
@@ -94,6 +94,7 @@ impl AgentsWidget {
                     let room = this
                         .rows
                         .get(this.cursor)
+                        .filter(|row| row.swarm.is_none())
                         .and_then(|row| this.store.read(cx).agents.get(&row.id))
                         .map(|a| a.room);
                     if let Some(room) = room {
@@ -249,6 +250,14 @@ impl AgentsWidget {
         self.mode = Some((id, menu, sub));
     }
 
+    /// List the agents of a workflow, or fold them into its row. The cursor stays on that row.
+    fn toggle_swarm(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(swarm) = self.rows.get(ix).and_then(|row| row.swarm.as_ref()) else { return };
+        model::toggle_swarm(&swarm.id);
+        self.cursor = ix;
+        cx.notify();
+    }
+
     fn toggle_details(&mut self, id: AgentId, cx: &mut Context<Self>) {
         let previous = self.expanded;
         self.expanded = (previous != Some(id)).then_some(id);
@@ -256,7 +265,7 @@ impl AgentsWidget {
             if row.id == id || Some(row.id) == previous {
                 self.list.remeasure_items(i..i + 1)
             }
-            if row.id == id {
+            if row.id == id && row.swarm.is_none() {
                 self.cursor = i;
             }
         }
@@ -275,7 +284,7 @@ impl AgentsWidget {
         let active = project(state, self.scope);
         let pending = requests(state);
         let matches = self.filtered(state, &pending, cx);
-        let rows = PanelRow::collect(&matches, &pending, self.sort);
+        let rows = PanelRow::collect(state, &matches, &pending, self.sort, !self.input.read(cx).text().trim().is_empty());
         if self.reset || self.last_project != active {
             self.last_project = active;
             self.cursor = 0;
@@ -286,14 +295,14 @@ impl AgentsWidget {
             self.cursor = self
                 .rows
                 .get(self.cursor)
-                .and_then(|row| rows.iter().position(|r| r.id == row.id))
+                .and_then(|row| rows.iter().position(|r| r.is(row)))
                 .unwrap_or_else(|| self.cursor.min(rows.len().saturating_sub(1)));
             let same = self.rows.iter().zip(&rows).take_while(|(a, b)| a == b).count();
             self.list.splice(same..self.rows.len(), rows.len() - same);
         } else {
             return;
         }
-        if self.expanded.is_some_and(|id| !rows.iter().any(|r| r.id == id)) {
+        if self.expanded.is_some_and(|id| !rows.iter().any(|r| r.id == id && r.swarm.is_none())) {
             self.expanded = None;
         }
         self.rows = rows;

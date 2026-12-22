@@ -1,6 +1,6 @@
 //! Agent identities stay compact. Only attention requests and the chosen inspector
 //! use extra height. GPUI's variable-height list creates the visible rows.
-use super::model::{spawned_by, toggle_collapsed};
+use super::model::{SwarmRow, spawned_by, toggle_collapsed};
 use super::*;
 use mlc_protocol::pragma::is_pragma;
 use mlc_ui_kit::layout::{column as stack, row as line};
@@ -66,6 +66,9 @@ fn heading(title: &'static str, count: usize, first: bool, cx: &App) -> gpui::Di
 impl AgentsWidget {
     /// One agent as a tile of the grid or card view (no section headings, no indentation).
     pub(super) fn render_tile(&self, ix: usize, focused: bool, cx: &Context<Self>) -> AnyElement {
+        if let Some(swarm) = self.rows.get(ix).and_then(|row| row.swarm.as_ref()) {
+            return self.swarm_card(ix, swarm, focused, cx).border_color(cx.theme().colors.border).into_any_element();
+        }
         match self.build_card(ix, focused, Some(self.view), cx) {
             Some((card, ..)) => card.into_any_element(),
             None => div().into_any_element(),
@@ -73,6 +76,14 @@ impl AgentsWidget {
     }
 
     pub(super) fn render_row(&self, ix: usize, focused: bool, cx: &Context<Self>) -> AnyElement {
+        if let Some((row, swarm)) = self.rows.get(ix).and_then(|row| Some((row, row.swarm.as_ref()?))) {
+            return stack()
+                .w_full()
+                .pb(px(4.))
+                .when_some(row.section.filter(|_| self.sort == AgentSort::Activity), |d, (title, count)| d.child(heading(title, count, ix == 0, cx)))
+                .child(stack().w_full().pl(px(row.depth.min(MAX_INDENT) as f32 * 16.)).child(self.swarm_card(ix, swarm, focused, cx)))
+                .into_any_element();
+        }
         let Some((card, row, section_color)) = self.build_card(ix, focused, None, cx) else {
             return div().into_any_element();
         };
@@ -86,6 +97,38 @@ impl AgentsWidget {
             // Children sit under their parent; headings only ever belong to top-level rows.
             .child(stack().w_full().pl(px(row.depth.min(MAX_INDENT) as f32 * 16.)).child(card))
             .into_any_element()
+    }
+
+    /// The one row of a workflow's agents: "csv-reports: 23 agents, 18 at work"; a click lists them.
+    fn swarm_card(&self, ix: usize, swarm: &SwarmRow, focused: bool, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let t = cx.theme();
+        let c = &t.colors;
+        let (hover, accent) = (c.hover, c.accent);
+        let id = swarm.id.clone();
+        line()
+            .id(SharedString::from(format!("agents-swarm-{id}")))
+            .debug_selector(move || format!("agents-swarm-{id}"))
+            .role(gpui::Role::Button)
+            .aria_label(format!("{}, {}", swarm.label, if swarm.open { "expanded" } else { "collapsed" }))
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |s| s.border_color(accent))
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .gap(px(8.))
+            .px(px(8.))
+            .py(px(8.))
+            .rounded(t.metrics.radius)
+            .border_1()
+            .border_color(if focused && ix == self.cursor { accent } else { gpui::transparent_black() })
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .text_color(if swarm.working { c.text } else { c.text_muted })
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_swarm(ix, cx)))
+            .child(glyph(if swarm.open { icons::CARET_DOWN } else { icons::CARET_RIGHT }, 14.))
+            .child(glyph(icons::PROCESS_TREE, 16.))
+            .child(div().flex_1().min_w_0().truncate().child(swarm.label.clone()))
     }
 
     /// The agent's card. `tile`: `Some(Grid)` is the compact tile (identity, state and requests only),
@@ -358,7 +401,7 @@ impl AgentsWidget {
 
     /// Keeps the keyboard cursor on the row that was folded.
     fn reset_cursor_to(&mut self, id: AgentId) {
-        if let Some(i) = self.rows.iter().position(|r| r.id == id) {
+        if let Some(i) = self.rows.iter().position(|r| r.id == id && r.swarm.is_none()) {
             self.cursor = i;
         }
     }

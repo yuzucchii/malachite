@@ -371,6 +371,7 @@ pub fn tree_options_from_state(state: &Value) -> TreeOptions {
         collapsed_categories: ids(state, "collapsed"),
         collapsed_forums: ids(state, "collapsed_forums"),
         expanded_forums: ids(state, "expanded_forums"),
+        open_swarms: ids(state, "open_workflows"),
         order: state
             .get("order")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -386,6 +387,7 @@ pub fn tree_options_to_state(opts: &TreeOptions) -> Value {
         "collapsed": ids_json(&opts.collapsed_categories),
         "collapsed_forums": ids_json(&opts.collapsed_forums),
         "expanded_forums": ids_json(&opts.expanded_forums),
+        "open_workflows": ids_json(&opts.open_swarms),
     })
 }
 
@@ -429,7 +431,7 @@ impl SidebarWidget {
         let subs = vec![
             // Everything the tree shows is navigation metadata: message deltas
             // don't rebuild it.
-            crate::observe_meta_with(&store, cx, |this, cx| this.sync_selection(cx)),
+            crate::observe_swarms_with(&store, cx, |this, cx| this.sync_selection(cx)),
             cx.subscribe(&search, |this, _, ev: &InputEvent, cx| match ev {
                 InputEvent::Changed => this.scroll_to_top(cx),
                 InputEvent::Submit(_) => {
@@ -583,6 +585,14 @@ impl SidebarWidget {
         self.refresh_tree(cx);
     }
 
+    /// List the agents of a workflow, or fold them into its row.
+    pub fn toggle_swarm(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.opts.open_swarms.remove(id) {
+            self.opts.open_swarms.insert(id.to_string());
+        }
+        self.refresh_tree(cx);
+    }
+
     fn open_project(&mut self, id: CategoryId, cx: &mut Context<Self>) {
         self.opts.collapsed_categories.remove(&id);
         if let Some(room) = project_room(self.store.read(cx), id) {
@@ -627,6 +637,7 @@ impl SidebarWidget {
                 focus_forum(Some(id), cx);
                 self.refresh_tree(cx);
             }
+            NavRow::Swarm { id, .. } => self.toggle_swarm(id, cx),
             NavRow::MoreThreads { forum, .. } => {
                 self.opts.expanded_forums.insert(*forum);
                 self.refresh_tree(cx);
@@ -1144,6 +1155,7 @@ impl SidebarWidget {
                 flags,
                 id,
                 forum,
+                swarm,
                 ..
             } => tree_item(
                 key.clone().into(),
@@ -1154,12 +1166,25 @@ impl SidebarWidget {
                 (flags.selected && active_forum.is_none(), flags.attention, flags.unread),
                 cx,
             )
+            // An agent of a workflow is one step below the row of its workflow.
+            .when(swarm.is_some(), |d| d.pl(px(THREAD_INSET + 16.)))
             .children(Self::room_end(&key, &flags, Some(format_relative(now, updated_ms)), compact, cx))
             .on_click(click)
             .on_mouse_down(MouseButton::Right, move |ev, w, cx| {
                 show_menu(Surface::Room(Room::thread(forum, id)), ev.position, w, cx)
             })
             .into_any_element(),
+            NavRow::Swarm { id, label, working, collapsed, .. } => tree_item(key.into(), label.clone(), icons::PROCESS_TREE, None, true, (false, false, 0), cx)
+                .debug_selector(move || format!("nav-swarm-{id}"))
+                .aria_label(format!("{label}, {}", if collapsed { "collapsed" } else { "expanded" }))
+                .when(working, |d| d.text_color(t.colors.text))
+                .child(
+                    glyph(if collapsed { icons::CHEVRON_RIGHT } else { icons::CHEVRON_DOWN }, 16.)
+                        .size(px(ACTION_SIZE))
+                        .text_color(t.colors.text_faint),
+                )
+                .on_click(click)
+                .into_any_element(),
             NavRow::MoreThreads { hidden, .. } => ListRow::navigation(SharedString::from(key), format!("Show {hidden} more"))
                 .start(glyph(icons::MORE, 16.))
                 .indent(px(THREAD_INSET - 8.))
@@ -1602,6 +1627,10 @@ impl Widget for SidebarWidget {
         // Saved order of deleted projects, rooms and posts is not written back.
         let mut opts = self.opts.clone();
         opts.prune_order(self.store.read(cx));
+        let state = self.store.read(cx);
+        if state.workflows.loaded {
+            opts.open_swarms.retain(|id| state.workflow(id).is_some());
+        }
         let mut state = tree_options_to_state(&opts);
         state["pinned_projects"] = ids_json(&self.pinned);
         state["folds_initialized"] = json!(self.initialized);

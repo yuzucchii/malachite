@@ -55,13 +55,19 @@ impl AgentsWidget {
             return;
         } else if context_key(ev) {
             let Some(row) = self.rows.get(self.cursor) else { return };
+            // The row of a workflow has no menu: its chat is the orchestrator's.
+            if row.swarm.is_some() {
+                return;
+            }
             let position = menu_anchor(self.list.bounds_for_item(self.cursor), self.list.viewport_bounds());
             mlc_ui_state::show_menu(mlc_ui_state::Surface::Agent(row.id), position, w, cx);
         } else if mods.alt && !mods.shift && !command && key == "d" && !(editing && option_types_ascii(ev)) {
             // Consumed even without a row, so ⌥D never types "∂" into the search
             // (on a layout where ⌥D types an ASCII symbol, the search gets it).
-            if let Some(id) = self.rows.get(self.cursor).map(|row| row.id) {
-                self.toggle_details(id, cx);
+            match self.rows.get(self.cursor).map(|row| (row.id, row.swarm.is_some())) {
+                Some((_, true)) => self.toggle_swarm(self.cursor, cx),
+                Some((id, false)) => self.toggle_details(id, cx),
+                None => {}
             }
         } else if mods.alt && !mods.shift && !command && !mods.control && key == "5" && !(editing && option_types_ascii(ev)) {
             self.filter = FIRED.1;
@@ -81,7 +87,9 @@ impl AgentsWidget {
                 self.focus.focus(w, cx);
             } else if key == "enter" && self.focus.is_focused(w) && mods == Default::default() {
                 let Some(row) = self.rows.get(self.cursor) else { return };
-                if let Some(room) = self.store.read(cx).agents.get(&row.id).map(|agent| agent.room) {
+                if row.swarm.is_some() {
+                    self.toggle_swarm(self.cursor, cx);
+                } else if let Some(room) = self.store.read(cx).agents.get(&row.id).map(|agent| agent.room) {
                     open_room(&self.store, room, cx);
                 }
             } else if !mods.alt

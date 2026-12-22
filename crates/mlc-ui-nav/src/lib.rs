@@ -40,6 +40,7 @@ mod palette;
 mod palette_model;
 mod sidebar;
 mod status;
+mod swarms;
 mod time;
 mod tree;
 
@@ -95,9 +96,21 @@ pub(crate) fn observe_meta_with<T: 'static>(
     })
 }
 
-/// [`observe_meta_with`] that re-renders the view.
-pub(crate) fn observe_meta<T: 'static>(store: &Entity<AppStore>, cx: &mut Context<T>) -> Subscription {
-    observe_meta_with(store, cx, |_, cx| cx.notify())
+/// [`observe_meta_with`], and also when a workflow is new or ended: what folds the agents of a workflow
+/// (`swarms.rs`) shows that.
+pub(crate) fn observe_swarms_with<T: 'static>(
+    store: &Entity<AppStore>,
+    cx: &mut Context<T>,
+    mut f: impl FnMut(&mut T, &mut Context<T>) + 'static,
+) -> Subscription {
+    let mut seen = (store.read(cx).meta_revision, swarms::signal(store.read(cx)));
+    cx.observe(store, move |this, store, cx| {
+        let now = (store.read(cx).meta_revision, swarms::signal(store.read(cx)));
+        if now != seen {
+            seen = now;
+            f(this, cx);
+        }
+    })
 }
 
 actions!(
