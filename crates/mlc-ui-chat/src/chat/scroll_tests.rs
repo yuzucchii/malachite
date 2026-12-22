@@ -218,6 +218,80 @@ fn the_transcript_does_not_move_along_with_the_dock(cx: &mut TestAppContext) {
     assert_eq!((row_y(pane.cx, row) - top, list.is_following_tail()), (pane.dock_scroll().1, false), "the row moved with the dock and not by itself");
 }
 
+/// All three: an output in the transcript in a dock that scrolls. Flick by flick the wheel goes from the innermost out,
+/// and on the way back from the innermost out again. Never two at once.
+#[gpui::test]
+fn an_output_then_the_transcript_then_the_dock(cx: &mut TestAppContext) {
+    let mut msg = None;
+    let (mut pane, _) = open(cx, 800., 270., |s| {
+        s.chatter(12);
+        msg = Some(s.say(agent_author(), tool(lines(80))));
+        s.chatter(6);
+    });
+    let (chat, msg) = (pane.widget.clone(), msg.unwrap());
+    set_open(&chat, pane.cx, msg, 0, true);
+    let row = row_of(&chat, pane.cx, msg, 0);
+    let list = list_of(&chat, pane.cx);
+    // The output fills the transcript.
+    list.scroll_to(ListOffset { item_ix: row, offset_in_item: px(260.) });
+    refresh(pane.cx);
+    let (x, y) = middle(pane.cx, CODE_VIEWPORT_SELECTOR, TRANSCRIPT);
+    let range = block_range(pane.cx);
+    // The transcript's position in pixels: every row is measured once it has been to both ends.
+    let position = |_: &mut VisualTestContext| f32::from(list.scroll_px_offset_for_scrollbar().y);
+    let home = position(pane.cx);
+    let all = |pane: &mut Docked<ChatWidget>| (block_y(pane.cx), position(pane.cx) - home, pane.dock_scroll().1);
+
+    pane.cx.simulate_event(wheel(x, y, -30.));
+    assert_eq!(all(&mut pane), (-30., 0., 0.), "the output");
+    pane.cx.simulate_event(wheel(x, y, -5000.));
+    pane.cx.simulate_event(wheel(x, y, -30.));
+    assert_eq!(all(&mut pane), (-range, 0., 0.), "to its end");
+    pause(pane.cx);
+    pane.cx.simulate_event(wheel(x, y, -20.));
+    assert_eq!(all(&mut pane), (-range, -20., 0.), "the transcript");
+    while !list.is_following_tail() {
+        pane.cx.simulate_event(wheel(x, y, -5000.));
+        assert_eq!(pane.dock_scroll().1, 0., "to its end");
+    }
+    let end = position(pane.cx);
+    pane.cx.simulate_event(wheel(x, y, -20.));
+    assert_eq!((position(pane.cx), pane.dock_scroll().1), (end, 0.));
+    pause(pane.cx);
+    pane.cx.simulate_event(wheel(x, y, -20.));
+    assert_eq!((position(pane.cx), pane.dock_scroll().1), (end, -20.), "the dock");
+    pane.cx.simulate_event(wheel(x, y, 10.));
+    assert_eq!((position(pane.cx), pane.dock_scroll().1), (end, -10.), "and back, in the same gesture");
+    pause(pane.cx);
+    pane.cx.simulate_event(wheel(x, y, 30.));
+    assert_eq!((position(pane.cx), pane.dock_scroll().1), (end + 30., -10.), "and then what is under the pointer: the transcript");
+}
+
+/// A draft longer than the box (10 rows) scrolls in it, and only then the dock.
+#[gpui::test]
+fn a_long_draft_scrolls_before_the_dock_does(cx: &mut TestAppContext) {
+    let (mut pane, _) = open(cx, 700., 300., |s| s.chatter(3));
+    let draft = pane.widget.read_with(pane.cx, |c, _| c.composer.clone());
+    draft.update(pane.cx, |c, cx| {
+        c.set_text(lines(40), cx);
+        c.set_cursor(0, cx);
+    });
+    refresh(pane.cx);
+    let home = first_character(&draft, pane.cx);
+    let (x, y) = (300., home + 10.);
+    assert!(y < 295., "the first line of the draft is in the window ({home})");
+    let all = |pane: &mut Docked<ChatWidget>| (first_character(&draft, pane.cx) - home, pane.dock_scroll().1);
+    pane.cx.simulate_event(wheel(x, y, -30.));
+    assert_eq!(all(&mut pane), (-30., 0.));
+    pane.cx.simulate_event(wheel(x, y, -5000.));
+    pane.cx.simulate_event(wheel(x, y, -5.));
+    let (end, dock) = all(&mut pane);
+    assert!(end < -300. && dock == 0., "to the end of the draft ({end}), the dock stays ({dock})");
+    pause(pane.cx);
+    pane.cx.simulate_event(wheel(x, y, -5.));
+    assert_eq!(all(&mut pane), (end - 5., -5.), "then the dock, with the draft in it");
+}
+
 /// The window is narrower than the chat's minimum: a swipe to the side is the dock's, the transcript goes up and down only.
 #[gpui::test]
 fn a_sideways_swipe_over_the_transcript_pans_the_dock(cx: &mut TestAppContext) {
@@ -741,6 +815,8 @@ fn assert_the_block_moves_alone_then_the_panel(pane: &mut Docked<ChatWidget>, pa
     let all = |pane: &mut Docked<ChatWidget>| {
         (block_y(pane.cx), at(pane.cx, CODE_VIEWPORT_SELECTOR).1 - home.0, row_y(pane.cx, row) - home.1, pane.dock_scroll())
     };
+    pane.cx.simulate_event(swipe(x, y, -20.));
+    assert_eq!(all(pane), (0., 0., 0., (0., 0.)), "a swipe to the side scrolls neither of them down");
     pane.cx.simulate_event(wheel(x, y, -30.));
     assert_eq!(all(pane), (-30., 0., 0., (0., 0.)), "the block takes the wheel, its panel and the transcript stay");
     pane.cx.simulate_event(wheel(x, y, -5000.));
@@ -949,6 +1025,8 @@ fn the_review_panel_scrolls_its_card_and_an_excerpt_in_it_alone(cx: &mut TestApp
     let (x, y) = (f32::from(body.left()) + 60., f32::from(body.top()) + 20.);
     let block_top = |cx: &mut VisualTestContext| at(cx, CODE_VIEWPORT_SELECTOR).1;
     let home = block_top(pane.cx);
+    pane.cx.simulate_event(swipe(x, y, -20.));
+    assert_eq!(block_top(pane.cx), home, "a swipe to the side does not scroll the card down");
     pane.cx.simulate_event(wheel(x, y, -40.));
     assert_eq!((block_top(pane.cx) - home, block_y(pane.cx), row_y(pane.cx, row) - top), (-40., 0., 0.), "the body of the card scrolls, the chat behind does not");
     let to_block = f32::from(body.center().y) - 40. - block_top(pane.cx);
@@ -1065,6 +1143,8 @@ fn assert_the_list_scrolls_in_its_panel(pane: &mut Docked<ChatWidget>, behind: &
     let b = bounds(pane.cx, leak(format!("{prefix}-{first}")));
     let (x, y, home) = (f32::from(b.center().x), f32::from(b.center().y), f32::from(b.top()));
     let top = |cx: &mut VisualTestContext| items(cx, prefix)[0].1 - home;
+    pane.cx.simulate_event(swipe(x, y, -20.));
+    assert_eq!((top(pane.cx), behind.moved(pane)), (0., STILL), "a swipe to the side does not scroll it down");
     pane.cx.simulate_event(wheel(x, y, -10.));
     assert_eq!((top(pane.cx), behind.moved(pane)), (-10., STILL), "`{prefix}-{first}` moves with its list, the transcript stays");
     pane.cx.simulate_event(wheel(x, y, 40.));
@@ -1144,7 +1224,11 @@ fn the_prompt_library_scrolls_alone_over_a_window_out_of_reach(cx: &mut TestAppC
     let clicked = pane.widget.read_with(pane.cx, |c, cx| c.composer.read(cx).text().to_string());
     assert!(!hovered.is_empty() && hovered == clicked, "{hovered:?} {clicked:?}");
 
+    // The composer is not dimmed and stays in use: its button puts the library away.
     type_text(&mut pane, "");
+    pane.cx.simulate_keystrokes("secondary-/");
+    click(pane.cx, "prompt-button");
+    assert!(!pane.widget.read_with(pane.cx, |c, _| c.is_prompt_library_open()));
     pane.cx.simulate_keystrokes("secondary-/");
     assert_the_window_behind_is_out_of_reach(&mut pane, &behind, ChatWidget::is_prompt_library_open);
 }

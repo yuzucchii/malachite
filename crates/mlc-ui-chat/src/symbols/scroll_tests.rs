@@ -81,6 +81,8 @@ fn the_definition_scrolls_alone(cx: &mut TestAppContext) {
     let file = |cx: &mut VisualTestContext| a11y_rect(cx, None, "Copy file and line").map(|r| r.1);
     let (back, row) = (a11y_rect(pane.cx, None, "Copy signature").expect("the head of the definition"), at(pane.cx, "symbol-hit-1"));
     let (x, y) = (100., back.3 + 40.);
+    pane.cx.simulate_event(swipe(x, y, -5000.));
+    assert_eq!(file(pane.cx).filter(|y| *y < 700.), None, "a swipe to the side does not scroll it down");
     pane.cx.simulate_event(wheel(x, y, -60.));
     let results = position(&pane.widget);
     let before = file(pane.cx);

@@ -93,6 +93,25 @@ fn an_image_at_full_size_scrolls_both_ways(cx: &mut TestAppContext) {
     assert_eq!((moved(&mut pane).0.0, pane.dock_scroll()), (sideways, (0., 0.)));
 }
 
+/// In a dock that is narrower than the gallery needs: the image pans, to its edge, and then the dock.
+#[gpui::test]
+fn an_image_at_full_size_scrolls_before_the_dock_does(cx: &mut TestAppContext) {
+    let mut pane = open(cx, (280., 560.), 1, (900, 700));
+    show_actual(&mut pane, 900.);
+    let image = |cx: &mut VisualTestContext| at(cx, VIEWER_IMAGE_SELECTOR).0;
+    let home = image(pane.cx);
+    let (x, y) = (140., at(pane.cx, VIEWER_IMAGE_SELECTOR).1 + 40.);
+    pane.cx.simulate_event(swipe(x, y, -10.));
+    assert_eq!((image(pane.cx) - home, pane.dock_scroll()), (-10., (0., 0.)), "the image moves, the dock does not");
+    pane.cx.simulate_event(swipe(x, y, -5000.));
+    pane.cx.simulate_event(swipe(x, y, -10.));
+    let end = image(pane.cx) - home;
+    assert_eq!(pane.dock_scroll(), (0., 0.));
+    pause(pane.cx);
+    pane.cx.simulate_event(swipe(x, y, -10.));
+    assert_eq!((image(pane.cx) - home, pane.dock_scroll()), (end - 10., (-10., 0.)), "then the dock, with the image in it");
+}
+
 /// One that is smaller than the pane is in the middle of the stage, as when it is fitted.
 #[gpui::test]
 fn a_small_image_at_full_size_is_centered(cx: &mut TestAppContext) {
