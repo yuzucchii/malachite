@@ -12,6 +12,7 @@ use gpui::{
     VisualTestContext, Window, div, point, px, size,
 };
 use mlc_protocol::*;
+use mlc_ui_kit::test_scene::{pause, wheel};
 use mlc_ui_state::{AppStore, BoxFuture, ConnectionState, DataSource, MockOptions, MockSource, SourceEvent};
 use mlc_ui_workspace::{Dock, LayoutSnapshot, TreeSnapshot, Widget, WidgetSnapshot};
 use serde_json::Value;
@@ -203,4 +204,62 @@ pub(crate) fn click(cx: &mut VisualTestContext, selector: &'static str) {
 pub(crate) fn click_at(cx: &mut VisualTestContext, x: f32, y: f32) {
     cx.simulate_click(point(px(x), px(y)), Modifiers::none());
     cx.run_until_parked();
+}
+
+/// A `width` by `height` PNG of one color (stored, not compressed).
+pub(crate) fn png(width: u32, height: u32) -> Vec<u8> {
+    fn crc(data: &[u8]) -> u32 {
+        !data.iter().fold(!0u32, |c, &b| (0..8).fold(c ^ b as u32, |c, _| if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 }))
+    }
+    let raw: Vec<u8> = (0..height).flat_map(|_| std::iter::once(0).chain((0..width).flat_map(|_| [200, 30, 30]))).collect();
+    let mut stream = vec![0x78, 0x01];
+    let blocks = raw.len().div_ceil(65_535);
+    for (i, block) in raw.chunks(65_535).enumerate() {
+        stream.push((i + 1 == blocks) as u8);
+        stream.extend((block.len() as u16).to_le_bytes());
+        stream.extend((!(block.len() as u16)).to_le_bytes());
+        stream.extend(block);
+    }
+    let (a, b) = raw.iter().fold((1u32, 0u32), |(a, b), &x| ((a + x as u32) % 65_521, (b + (a + x as u32) % 65_521) % 65_521));
+    stream.extend(((b << 16) | a).to_be_bytes());
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = [width.to_be_bytes(), height.to_be_bytes()].concat();
+    header.extend([8, 2, 0, 0, 0]);
+    for (kind, data) in [(b"IHDR", &header), (b"IDAT", &stream), (b"IEND", &Vec::new())] {
+        let body = [kind.as_slice(), data].concat();
+        out.extend((data.len() as u32).to_be_bytes());
+        out.extend(&body);
+        out.extend(crc(&body).to_be_bytes());
+    }
+    out
+}
+
+/// What every list of a widget has to do in a dock that is lower than the widget needs, so that both can scroll. The wheel
+/// is at (x, y), over the list, which is at its start; `position` reads how far it is scrolled.
+///
+/// The list goes down alone, also when a flick runs into its end; the next flick there scrolls the dock; back up in the
+/// same breath it is the dock's still, and the list does not move along; the flick after that is the list's again.
+#[track_caller]
+pub(crate) fn assert_the_list_or_the_dock<W: 'static>(pane: &mut Docked<W>, (x, y): (f32, f32), position: impl Fn(&mut VisualTestContext) -> f32) {
+    let read = |pane: &mut Docked<W>| (position(pane.cx), pane.dock_scroll());
+    assert_eq!(read(pane), (0., (0., 0.)), "both start at their start");
+    pane.cx.simulate_event(wheel(x, y, -10.));
+    assert_eq!(read(pane), (-10., (0., 0.)), "the list moves, the dock does not");
+    // To its end. A list that measures its rows as they come gets there in several goes.
+    let mut end = 0.;
+    while position(pane.cx) != end {
+        end = position(pane.cx);
+        pane.cx.simulate_event(wheel(x, y, -100_000.));
+    }
+    assert!(end < -10., "the list went on ({end})");
+    pane.cx.simulate_event(wheel(x, y, -10.));
+    assert_eq!(read(pane), (end, (0., 0.)), "the rest of the flick ends in the list");
+    pause(pane.cx);
+    pane.cx.simulate_event(wheel(x, y, -10.));
+    assert_eq!(read(pane), (end, (0., -10.)), "the next one scrolls the dock");
+    pane.cx.simulate_event(wheel(x, y, 5.));
+    assert_eq!(read(pane), (end, (0., -5.)), "and takes it back, the dock alone");
+    pause(pane.cx);
+    pane.cx.simulate_event(wheel(x, y, 8.));
+    assert_eq!(read(pane), (end + 8., (0., -5.)), "then it is the list's turn again");
 }

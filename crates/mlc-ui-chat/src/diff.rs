@@ -30,6 +30,8 @@ use crate::symbols::file_location;
 mod body;
 mod changes;
 mod history;
+#[cfg(test)]
+mod scroll_tests;
 
 /// Number of changesets fetched per log request.
 pub const LOG_LIMIT: u32 = 100;

@@ -283,10 +283,15 @@ impl GalleryWidget {
                     )
                     .child(img(ImageSource::Render(image.clone())).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Fill));
                 if actual {
+                    // What scrolls is as large as the image with its margin, and at least the stage, where a small image is
+                    // centered. (As a plain block it was only as wide as the stage: a wider image stuck out of it on both
+                    // sides, and there was no way to scroll to its left and right parts.)
                     div()
+                        .flex()
+                        .items_start()
                         .size_full()
                         .scroll_xy("gallery-actual")
-                        .child(div().p(px(FIT_MARGIN)).flex().min_w_full().min_h_full().items_center().justify_center().child(framed))
+                        .child(div().flex_none().p(px(FIT_MARGIN)).flex().min_w_full().min_h_full().items_center().justify_center().child(framed))
                         .into_any_element()
                 } else {
                     div().size_full().flex().items_center().justify_center().child(framed).into_any_element()
@@ -333,6 +338,7 @@ impl GalleryWidget {
                 .text_size(t.metrics.text_sm)
                 .child(
                     div()
+                        .debug_selector(|| CAPTION_SELECTOR.to_string())
                         .flex()
                         .gap(px(6.))
                         .child(Label::faint(if item.caption_is_prompt { "Prompt" } else { "Message" }).small().bold())

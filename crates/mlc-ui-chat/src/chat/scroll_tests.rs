@@ -7,7 +7,7 @@ use mlc_ui_kit::test_scene::{event, pause, scrolled, swipe, wheel};
 use mlc_ui_kit::{CODE_CONTENT_SELECTOR, CODE_VIEWPORT_SELECTOR, MARKDOWN_TABLE_CONTENT_SELECTOR, MARKDOWN_TABLE_SELECTOR, ScrollExt};
 
 use super::*;
-use crate::test_stage::{Docked, Stage, agent, at, bounds, channel, click, click_at, dock, leak, middle, pump, refresh, start};
+use crate::test_stage::{Docked, Stage, agent, assert_the_list_or_the_dock, at, bounds, channel, click, click_at, dock, leak, middle, png, pump, refresh, start};
 
 const TRANSCRIPT: &str = "chat-transcript";
 
@@ -1197,4 +1197,58 @@ fn the_button_of_the_model_picker_closes_it_again(cx: &mut TestAppContext) {
     assert!(!is_open(pane.cx), "closed, and not opened anew by the same press");
     click(pane.cx, "model-picker");
     assert!(is_open(pane.cx));
+}
+
+// ── the trajectory and the image viewer ──
+
+#[gpui::test]
+fn the_steps_of_the_trajectory_or_the_dock(cx: &mut TestAppContext) {
+    let (mut pane, _) = open(cx, 700., 240., |s| {
+        for i in 0..40 {
+            s.say(Author::Human, text(format!("do {i}")));
+            s.say(agent_author(), tool(format!("done {i}")));
+        }
+    });
+    let chat = pane.widget.clone();
+    chat.update(pane.cx, |c, cx| c.set_tab(ChatTab::Trajectory, cx));
+    refresh(pane.cx);
+    let list = chat.read_with(pane.cx, |c, _| c.traj_list.clone());
+    let view = list.viewport_bounds();
+    let over = (f32::from(view.center().x), f32::from(view.top()) + 10.);
+    assert!(over.1 < 235., "the steps are in view: {view:?}");
+    assert_the_list_or_the_dock(&mut pane, over, move |_| f32::from(list.scroll_px_offset_for_scrollbar().y));
+}
+
+/// The image viewer covers the window: the wheel zooms the image, and the transcript under it stays.
+#[gpui::test]
+fn the_wheel_in_the_image_viewer_zooms_and_moves_nothing_behind_it(cx: &mut TestAppContext) {
+    let (mut pane, stage, atlas) = open_agent(cx, "Atlas", (800., 600.), |_, _| {}, |s, _| s.chatter(30));
+    let behind = midway(&mut pane);
+    let source = attachment::AttachmentSource::Bytes { name: "shot.png".into(), data: png(300, 200) };
+    let Ok(Response::Attachment(picture)) = stage.mock.handle(Request::AddAttachment { category: atlas.category, source }) else { panic!("no attachment") };
+    pane.widget.clone().update_in(pane.cx, |c, window, cx| c.open_lightbox(picture, window, cx));
+    // The image is decoded off the main thread.
+    let drawn = |cx: &mut VisualTestContext| cx.debug_bounds(LIGHTBOX_IMAGE_SELECTOR);
+    for _ in 0..1000 {
+        refresh(pane.cx);
+        if drawn(pane.cx).is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    let width = |cx: &mut VisualTestContext| f32::from(drawn(cx).expect("the image is drawn").size.width);
+    assert_eq!(width(pane.cx), 300.);
+    pane.cx.simulate_event(wheel(400., 300., 60.));
+    assert!(width(pane.cx) > 450., "it zooms in ({})", width(pane.cx));
+    pane.cx.simulate_event(wheel(400., 300., -60.));
+    assert!((width(pane.cx) - 300.).abs() < 1., "and out again");
+    pane.cx.simulate_event(swipe(400., 300., -60.));
+    assert!((width(pane.cx) - 300.).abs() < 1., "a swipe to the side does nothing to it");
+    // The bar over the image and the hint under it do not zoom.
+    for y in [10., 592.] {
+        pause(pane.cx);
+        pane.cx.simulate_event(wheel(400., y, -60.));
+        assert!((width(pane.cx) - 300.).abs() < 1.);
+    }
+    assert_eq!(behind.moved(&mut pane), STILL, "and nothing of all that reached the transcript");
 }

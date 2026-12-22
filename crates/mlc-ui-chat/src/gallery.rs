@@ -34,6 +34,8 @@ use mlc_ui_theme::ActiveTheme;
 use mlc_ui_workspace::{KindTraits, Widget};
 use serde_json::{Value, json};
 
+#[cfg(test)]
+mod scroll_tests;
 mod tiles;
 mod viewer;
 
@@ -57,6 +59,8 @@ pub const REJECT_SEND_SELECTOR: &str = "gallery-reject-send";
 pub const SEND_APPROVALS_SELECTOR: &str = "gallery-send-approvals";
 pub const OPEN_ROOM_SELECTOR: &str = "gallery-open-room";
 pub const NEXT_SELECTOR: &str = "gallery-next";
+/// The prompt or message under the viewer's image, which scrolls when it is long.
+pub const CAPTION_SELECTOR: &str = "gallery-caption-text";
 
 /// A thumbnail keeps at most this many pixels per side.
 pub const TILE_MAX_SIDE: u32 = 384;

@@ -25,6 +25,8 @@ use crate::inspector::*;
 use crate::model;
 mod detail;
 mod results;
+#[cfg(test)]
+mod scroll_tests;
 mod toolbar;
 
 /// Bound the response, independently of the number of visible rows.
