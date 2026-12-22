@@ -1,9 +1,11 @@
 //! What a chat agent was asked and what became of it (docs/specs/skills.md section 11). A file goes to the model with
-//! the request it came with and is a note after that turn ([`crate::compaction::stub_old_media`]). Two things need more
+//! the request it came with and is a note after that turn ([`crate::compaction::stub_old_media`]). Some things need more
 //! than that, and are decided here for every way a turn can end or be cut, live and after a restart:
 //!
 //! * A request that was not finished (paused by a limit, a dropped connection, stopped, failed, cut by a restart)
 //!   brings its own files again when it goes on ([`Asks::files_again`], [`Asks::chain`]).
+//! * A request that a hold refused before the model saw it waits behind the one the hold stopped, and both are done
+//!   when it ends ([`Asks::set_back`]).
 //! * A model that only makes images gets the picture that a request without one is about ([`Asks::pictures_for`]).
 //!
 //! The list is stored through `AgentEnv::save_requests` when a turn begins and ends, so it survives a crash; without a
@@ -44,8 +46,11 @@ pub(crate) struct Ask {
     version: Option<(u8, u8)>,
     /// A turn took it.
     started: bool,
-    /// The agent was stopped before a turn took it, and it was not finished since.
+    /// The agent was stopped before a turn took it, or a hold refused that turn, and it was not finished since.
     dropped: bool,
+    /// It is `dropped` for a hold: it goes on with what the hold cut, or not at all ([`Asks::hold_over`]).
+    #[serde(default)]
+    held: bool,
     done: bool,
     /// The model would not have it.
     #[serde(default)]
@@ -58,7 +63,7 @@ pub(crate) struct Ask {
 impl Ask {
     fn new(message: Option<MessageId>, author: Author, text: String, files: Vec<Attachment>) -> Ask {
         let version = version_in(&text);
-        Ask { message, author, text, files, made: vec![], version, started: false, dropped: false, done: false, refused: false, live: false }
+        Ask { message, author, text, files, made: vec![], version, started: false, dropped: false, held: false, done: false, refused: false, live: false }
     }
     /// An input that no turn has taken. None for a "go on" of the system: it asks for nothing itself.
     pub fn untaken(input: &UserInput, ctx: &AgentCtx) -> Option<Ask> {
@@ -150,6 +155,23 @@ impl Asks {
         now
     }
 
+    /// A hold ended the turn before the model was asked: its request waits behind the one the hold cut, as if no turn
+    /// had taken it.
+    pub fn set_back(&mut self) {
+        for i in std::mem::take(&mut self.now) {
+            let a = &mut self.list[i];
+            (a.started, a.dropped, a.held) = (false, true, true);
+        }
+    }
+
+    /// A new request reached the model, so no hold is left. What one had set back was not gone on with (the owner ended
+    /// the hold without it): it stays unfinished like a request that was stopped, for its author to come back to.
+    pub fn hold_over(&mut self) {
+        for a in self.list.iter_mut().filter(|a| a.held && !a.done) {
+            (a.started, a.dropped, a.held) = (true, false, false);
+        }
+    }
+
     /// An input no turn took: the agent is being stopped.
     pub fn dropped(&mut self, input: &UserInput, ctx: &AgentCtx) {
         if let Some(a) = Ask::untaken(input, ctx) {
@@ -169,7 +191,8 @@ impl Asks {
     }
 
     /// Request `i` and, before it, the unfinished ones it goes on with (oldest first): its author's own, and for a
-    /// person also the one right before it, whoever asked (they see the room).
+    /// person also the one right before it, whoever asked (they see the room). Not the others of the running turn: it
+    /// answers each of them.
     pub fn chain(&self, i: usize) -> Vec<usize> {
         let author = self.list[i].author;
         let mut out = vec![i];
@@ -180,7 +203,7 @@ impl Asks {
             let own = self.list[j].author == author;
             let next = author == Author::Human && out.last() == Some(&(j + 1));
             // One that is only known from the room may never have reached the agent.
-            if (!own && !next) || !(self.list[j].started || self.list[j].dropped) {
+            if (!own && !next) || !(self.list[j].started || self.list[j].dropped) || self.now.contains(&j) {
                 continue;
             }
             if self.finished(j) {
@@ -266,7 +289,7 @@ impl Asks {
         let mut over = if done { self.chain(i) } else { vec![] };
         self.list[i].made.extend(pictures.into_iter().map(|file| Made { reply, file }));
         if done {
-            over.extend((0..i).filter(|&j| self.list[j].author == self.list[i].author));
+            over.extend((0..i).filter(|&j| self.list[j].author == self.list[i].author && !self.now.contains(&j)));
         }
         for j in over {
             self.list[j].finish();
@@ -354,6 +377,15 @@ impl Asks {
         s.now.clear();
         s
     }
+}
+
+/// `stored` (what [`Asks::stored`] wrote) without the request `message`, when no turn took it: whoever asked was told
+/// that it is not done. `None`: it is not there.
+pub fn without_request(stored: &str, message: MessageId) -> Option<String> {
+    let mut list: Vec<Ask> = serde_json::from_str(stored).ok()?;
+    let before = list.len();
+    list.retain(|a| a.started || a.message != Some(message));
+    if list.len() == before { None } else { serde_json::to_string(&list).ok() }
 }
 
 pub(crate) fn files_of(parts: &[Part]) -> impl Iterator<Item = &Attachment> {

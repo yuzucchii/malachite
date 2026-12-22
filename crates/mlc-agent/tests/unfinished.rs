@@ -415,6 +415,127 @@ async fn a_message_that_waited_when_mlcd_crashed_is_done_after_the_one_that_was_
     r.agent.stop().await;
 }
 
+/// The limit is over; answers whether the agent was held.
+fn hold_ends(r: &Room1) -> bool { std::mem::replace(&mut *r.h.env.hold.lock(), FakeHold::Armed) == FakeHold::Held }
+fn holds_at_a_limit(r: &Room1) { *r.h.env.hold.lock() = FakeHold::Armed; }
+
+#[tokio::test]
+async fn a_request_that_waited_behind_a_paused_one_does_not_take_its_place() {
+    for after in [After::Live, After::Kept] {
+        for other in [Author::Human, Author::Agent(AgentId::new())] {
+            let mut r = Room1::new(painter());
+            holds_at_a_limit(&r);
+            r.model.then(Reply::Refuse(LlmError::Http { status: 429, body: "slow down".into() }));
+            r.post(Author::Human, "a cat", &[]);
+            r.post(other, "a dog", &[]);
+            r.ends().await;
+            r.ends().await;
+            assert!(hold_ends(&r) && r.model.calls() == 1, "the second one was refused by the hold");
+            if after != After::Live { r.restart(true).await; }
+            r.model.then(makes(&["cat.jpg"])).then(makes(&["dog.jpg"]));
+            goes_on(&mut r, RESUMED_NOTICE).await;
+            let reqs: Vec<Vec<Turn>> = r.model.requests.lock()[1..].iter().map(|q| q.turns.clone()).collect();
+            let last: Vec<String> = reqs.iter().map(|t| words(t.last().unwrap())).collect();
+            assert!(last.len() == 2 && last[0].contains("a cat") && last[1].contains("a dog"), "{after:?} {other:?}: {last:?}");
+            assert!(!last[0].contains("a dog") && !last[1].contains("a cat"), "{after:?} {other:?}: {last:?}");
+            goes_on(&mut r, RESUMED_NOTICE).await;
+            assert_eq!(r.model.calls(), 3, "both are done");
+            r.agent.stop().await;
+        }
+    }
+    // A model with tools sees both, with the files of both.
+    let mut r = Room1::new(worker());
+    holds_at_a_limit(&r);
+    let (a, b) = (r.file("cat.png"), r.file("dog.png"));
+    r.model.then(Reply::Refuse(LlmError::Http { status: 429, body: "slow down".into() }));
+    r.post(Author::Human, "a cat", &[a]);
+    r.post(Author::Agent(AgentId::new()), "a dog", &[b]);
+    r.ends().await;
+    r.ends().await;
+    assert!(hold_ends(&r));
+    goes_on(&mut r, RESUMED_NOTICE).await;
+    assert_eq!(all_files(&r.model.last()), ["cat.png", "dog.png"]);
+    r.agent.stop().await;
+}
+
+#[tokio::test]
+async fn what_a_hold_refused_is_not_done_long_after_the_owner_ended_it_without_continuing() {
+    let mut r = Room1::new(painter());
+    holds_at_a_limit(&r);
+    let limit = || Reply::Refuse(LlmError::Http { status: 429, body: "slow down".into() });
+    r.model.then(limit());
+    r.post(Author::Human, "a cat", &[]);
+    r.post(Author::Agent(AgentId::new()), "a dog", &[]);
+    r.ends().await;
+    r.ends().await;
+    // Cancelled: nobody tells the agent to go on. It is asked other things, and one of them is paused.
+    assert!(hold_ends(&r));
+    r.owner("a bird", &[]).await;
+    r.model.then(limit());
+    r.owner("a fish", &[]).await;
+    assert!(hold_ends(&r));
+    let calls = r.model.calls();
+    goes_on(&mut r, RESUMED_NOTICE).await;
+    assert_eq!(r.model.calls(), calls + 1, "{:?}", r.model.last());
+    assert!(words(r.model.last().last().unwrap()).contains("a fish"));
+    r.agent.stop().await;
+}
+
+/// The owner asks for a hat (with `pic`), and for `second` (with `own`) while it is made; mlcd restarts. Answers what
+/// the model gets for the second one.
+async fn second_of_two(second: &str, pic: Option<&str>, own: Option<&str>) -> Vec<Turn> {
+    let mut r = Room1::new(painter());
+    let files = |n: Option<&str>| n.map(|n| r.file(n)).into_iter().collect::<Vec<_>>();
+    let (a, b) = (files(pic), files(own));
+    r.model.then(Reply::Hang(vec![]));
+    r.post(Author::Human, "a hat", &a);
+    r.asked(1).await;
+    r.post(Author::Human, second, &b);
+    r.restart(true).await;
+    r.model.then(makes(&["hat.jpg"])).then(makes(&["2.jpg"]));
+    goes_on(&mut r, CUT_SHORT_NOTICE).await;
+    assert_eq!(r.model.calls(), 3);
+    let turns = r.model.last();
+    r.agent.stop().await;
+    turns
+}
+
+#[tokio::test]
+async fn the_second_of_two_requests_that_were_cut_goes_on_from_what_became_of_the_first() {
+    // The first is not asked for again, neither in the request nor as an open one before it.
+    for own in [None, Some("castle.png")] {
+        let turns = second_of_two("a castle", Some("hat.png"), own).await;
+        let last = words(turns.last().unwrap());
+        assert!(last.starts_with("a castle") && !last.contains("a hat"), "{turns:?}");
+        assert!(!all_words(&turns).contains("got no answer"), "{turns:?}");
+        assert_eq!(all_files(&turns), [own.unwrap_or("hat.jpg")], "{turns:?}");
+    }
+    // A change has the picture that was just made, in a conversation that says so.
+    let turns = second_of_two(BLUER, None, None).await;
+    assert_eq!(all_files(&turns), ["hat.jpg"], "{turns:?}");
+    assert_eq!(turns.iter().map(|t| t.role).collect::<Vec<_>>(), [Role::User, Role::Assistant, Role::User], "{turns:?}");
+    assert!(words(&turns[0]) == "a hat" && words(&turns[1]).contains("hat.jpg was made and sent"), "{turns:?}");
+}
+
+#[tokio::test]
+async fn a_crash_between_two_requests_of_one_turn_does_not_draw_the_first_again() {
+    let mut r = Room1::new(painter());
+    r.model.then(Reply::Hang(vec![]));
+    r.post(Author::Human, "a hat", &[]);
+    r.asked(1).await;
+    r.post(Author::Human, "a castle", &[]);
+    r.restart(true).await;
+    r.model.then(makes(&["hat.jpg"])).then(Reply::Hang(vec![]));
+    r.post(Author::System, CUT_SHORT_NOTICE, &[]);
+    r.asked(3).await;
+    crash(&mut r).await;
+    r.model.then(makes(&["castle.jpg"]));
+    goes_on(&mut r, CUT_SHORT_NOTICE).await;
+    assert_eq!(r.model.calls(), 4, "{:?}", r.model.last());
+    assert!(words(r.model.last().last().unwrap()).starts_with("a castle"), "{:?}", r.model.last());
+    r.agent.stop().await;
+}
+
 #[tokio::test]
 async fn files_that_come_again_keep_to_the_limits_and_a_new_one_goes_first() {
     let mut r = Room1::new(worker());

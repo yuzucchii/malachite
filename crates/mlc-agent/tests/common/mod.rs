@@ -52,6 +52,19 @@ pub struct FakeEnv {
     pub waiting: Mutex<Option<String>>,
     /// What `message_deleted` says yes to.
     pub deleted: Mutex<Vec<MessageId>>,
+    /// A limit holds the agent, as in the daemon ([`FakeHold`]).
+    pub hold: Mutex<FakeHold>,
+}
+
+/// Does a limit hold the agent, so that `spend_check` refuses every turn until a test says it is over?
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum FakeHold {
+    /// Limits are not noted.
+    #[default]
+    Off,
+    /// The next limit holds it.
+    Armed,
+    Held,
 }
 
 /// What the media-in methods of [`FakeEnv`] know and answer, and how often they were called.
@@ -236,6 +249,7 @@ pub fn harness() -> Harness {
         requests: Mutex::new(None),
         waiting: Mutex::new(None),
         deleted: Mutex::new(vec![]),
+        hold: Default::default(),
     });
     Harness { env, events, perms, info }
 }
@@ -424,6 +438,13 @@ impl AgentEnv for FakeEnv {
     async fn save_requests(&self, _ctx: &AgentCtx, requests: String) { *self.requests.lock() = Some(requests); }
     async fn save_waiting(&self, _ctx: &AgentCtx, waiting: Option<String>) { *self.waiting.lock() = waiting; }
     async fn load_waiting(&self, _ctx: &AgentCtx) -> Option<String> { self.waiting.lock().clone() }
+    async fn spend_check(&self, _ctx: &AgentCtx) -> Option<String> { (*self.hold.lock() == FakeHold::Held).then(|| "Paused: a limit.".into()) }
+    async fn limit_reached(&self, _ctx: &AgentCtx, _req: mlc_agent::HoldRequest) {
+        let mut h = self.hold.lock();
+        if *h == FakeHold::Armed {
+            *h = FakeHold::Held;
+        }
+    }
     async fn load_requests(&self, _ctx: &AgentCtx) -> Option<String> { self.requests.lock().clone() }
     async fn message_deleted(&self, _ctx: &AgentCtx, message: MessageId) -> bool { self.deleted.lock().contains(&message) }
 

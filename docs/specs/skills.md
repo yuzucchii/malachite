@@ -599,11 +599,14 @@ Then the planner (package L2, `mlc-policy/src/media.rs`, pure: `plan(input_head,
   "continuing", or the next message of the person or agent that asked) brings its files again, within the usual
   limits, new files first; also its words when the conversation has lost them (compaction, a request from another
   room). A finished request's files are never sent again. To a model that only makes images it goes alone: its words,
-  its files and what was said to go on, in one turn; several cut ones one after the other. Which requests are
-  unfinished, and the pictures made, is stored per agent (`agent.<id>.asks`, `AgentEnv::save_requests`) when a turn
-  begins and ends; a deleted message takes its files with it, `ClearRoom` all of them. A file that goes along again
-  cannot make every later message fail: after the provider refused the request itself (400, 413, 415, 422) twice in a
-  row (once, for a model with tools, which can `read_file` it) the files so far are not sent again.
+  its files and what was said to go on, in one turn; several cut ones one after the other, each chosen when the one
+  before has its answer: a second one that changes the first gets the picture just made, and the first is not asked
+  again. A request that a hold refused before the model saw it counts as unfinished behind the one the hold stopped, and
+  both are done when it ends; when the owner cancels the hold, neither is done by itself. Which requests are unfinished,
+  and the pictures made, is stored per agent (`agent.<id>.asks`, `AgentEnv::save_requests`) when a turn begins and ends
+  and after each of several; a deleted message takes its files with it, `ClearRoom` all of them. A file that goes along
+  again cannot make every later message fail: after the provider refused the request itself (400, 413, 415, 422) twice
+  in a row (once, for a model with tools, which can `read_file` it) the files so far are not sent again.
 * Image/audio **generation through dedicated endpoints** (`/images`, `/audio/speech`, `/videos`) and a `generate_media` tool are
   not built today; the spike notes live in the scout summary of the owner's request.
 
