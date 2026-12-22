@@ -216,6 +216,24 @@ impl PaneHeaderPrefs {
         self
     }
 
+    /// These preferences with the changes that turned `before` into `after`: what a person changed before the saved ones were
+    /// read. An order that was changed is taken whole.
+    pub fn with_changes(mut self, before: &Self, after: &Self) -> Self {
+        let order = |prefs: &Self| prefs.buttons.iter().map(|(b, _)| *b).collect::<Vec<_>>();
+        if order(before) != order(after) {
+            self.buttons = after.buttons.iter().map(|(b, _)| (*b, self.is_visible(*b))).collect();
+        }
+        for (button, visible) in &after.buttons {
+            if before.is_visible(*button) != *visible {
+                self.set_visible(*button, *visible);
+            }
+        }
+        if before.double_click_fullscreen != after.double_click_fullscreen {
+            self.double_click_fullscreen = after.double_click_fullscreen;
+        }
+        self
+    }
+
     /// Whether `button` is shown (a button the list does not mention counts as shown).
     pub fn is_visible(&self, button: HeaderButton) -> bool {
         self.buttons.iter().find(|(b, _)| *b == button).map_or(button.default_visible(), |(_, visible)| *visible)
@@ -489,6 +507,28 @@ mod tests {
         assert!(p.reset(), "reset brings it back");
         assert!(!p.reset(), "nothing left to reset");
         assert!(p.is_default());
+    }
+
+    #[test]
+    fn changes_go_onto_other_preferences_and_leave_the_rest_alone() {
+        let before = PaneHeaderPrefs::default();
+        let mut saved = PaneHeaderPrefs::default();
+        saved.set_visible(HeaderButton::MoveUp, false);
+        saved.move_up(HeaderButton::Close);
+        saved.set_double_click_fullscreen(true);
+        assert_eq!(saved.clone().with_changes(&before, &before), saved, "no change, nothing new");
+
+        let mut after = before.clone();
+        after.set_visible(HeaderButton::Fullscreen, false);
+        let mut want = saved.clone();
+        want.set_visible(HeaderButton::Fullscreen, false);
+        assert_eq!(saved.clone().with_changes(&before, &after), want);
+
+        // A new order is the person's; what is hidden stays hidden.
+        after.move_down(HeaderButton::MoveLeft);
+        let got = saved.with_changes(&before, &after);
+        assert!(got.buttons.iter().map(|(b, _)| b).eq(after.buttons.iter().map(|(b, _)| b)));
+        assert!(!got.is_visible(HeaderButton::MoveUp) && !got.is_visible(HeaderButton::Fullscreen) && got.double_click_fullscreen);
     }
 
     #[test]

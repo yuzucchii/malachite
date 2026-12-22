@@ -411,8 +411,7 @@ pane's parent split is either along `d` or across it.
 
 **Situation B: the widget is one of several tabs.** The arrow takes the **active tab out of the group**: it becomes a
 new pane on side `d` of `P` (`Layout::split_out` = today's `move_item_to_split` with `from == target`). If that would
-break a minimum size, the tab instead **joins the neighbouring pane in direction `d` as a tab**; with no neighbour the
-arrow is disabled. After a split-out the widget is alone and situation A applies to the next press.
+break a minimum size the arrow is disabled. After a split-out the widget is alone and situation A applies to the next press.
 
 **Situation C: next to a pane that can take it.** With **Shift held** (or the header menu, or `JoinTab*` keys) the arrow
 **joins**: the active tab moves into the neighbouring pane in direction `d` as a tab (`Layout::join`; the source pane
@@ -476,8 +475,8 @@ Drag and drop stays as it is (`WidgetDrag::Tab`/`View`, drop zones, `drop_drag`)
 24 px of the dock** (window edge zones, shown only during a drag) = situation A3 as a strip: `DropZone::WindowEdge(Direction)`;
 (2) the same fit check as the arrows: `Dock::can_pull` / `Dock::pull_active` simulate on `Layout::map_items(|t| widget
 minimum)`, compute `sizing::minimum` of the result and compare with the dock viewport (`fits_beside` is the template,
-`dock.rs:794`); an arrow whose result would not fit is disabled and says why in its tooltip ("No room: needs 980 px,
-have 900"). (3) Arrow clicks and drops go through the same `commit()` so focus, dormant tabs, `LayoutChanged` and
+`dock.rs:794`); an arrow whose result would not fit is dimmed and says so in its tooltip ("No room to move down"); it is
+built after the dock is laid out (`container_query`), so a resize shows it in the same frame. (3) Arrow clicks and drops go through the same `commit()` so focus, dormant tabs, `LayoutChanged` and
 `keep_alive` behave identically.
 
 #### 3.3.5 Placement of new widgets and "tile everything"
@@ -563,7 +562,9 @@ tab, Delete on a focused tab and the shortcut stay. Arrows are four ids, not one
 down (or none) has that and the editor is one uniform row per button; they collapse together so the pane never shows a
 partial d-pad.
 
-**Fullscreen.** `Dock::toggle_maximize` (unchanged). The button is 28 px with a `corners-out` / `corners-in`
+**Fullscreen.** `Dock::toggle_maximize`. The pane with the focus is always in sight: a view that is opened, activated or moved
+to another pane while one fills the dock puts the layout back (`show_active_pane`); one that opens as a tab of the fullscreen
+pane is seen there. The button is 28 px with a `corners-out` / `corners-in`
 glyph (the enter and exit states), the tooltip "Fullscreen · ⌘⌥M" / "Exit fullscreen · ⌘⌥M" (the label is read from the live
 key binding), `aria_toggled` for the state, `aria_keyshortcuts`, and it is focusable and activates with Enter and Space.
 While a pane fills the dock its header always shows the exit button, even when the person hid the fullscreen button
@@ -596,13 +597,15 @@ may also be `["id", visible]` or a bare `"id"`. It is not part of a saved layout
 and hears about the dock's own editor through `DockEvent::HeaderPrefsChanged(PaneHeaderPrefs)`. `mlc-ui-app`
 (`app/header_settings.rs`) loads `ui.pane_header` when a window opens and on every (re)connect, unless the person already
 changed the buttons in this run (then a connection writes their choice again, which heals a write that failed while mlcd
-was away), and saves on every change from either editor. The mock keeps arbitrary settings, so `--mock` works unchanged.
+was away), and saves on every change from either editor. Until the saved value was read once nothing is written: a change
+made before that goes onto the saved buttons when they arrive (`PaneHeaderPrefs::with_changes`). The mock keeps arbitrary settings, so `--mock` works unchanged.
 
 **Editing.** Three entry points, one value, live: (1) a secondary click on a header (not on a tab chip) asks for the
 view's tab menu (`DockEvent::TabMenu`, as a click on a chip does; an empty pane opens the editor directly), and the tab
 menu has "Customize header…" (Shift+F10 or the Menu key on the focused tab opens the same menu under the header); (2) the dock's editor (`dock/header_editor.rs`), a popover under that header: one row per
 button with a switch and move up / move down (the grip has no move buttons), the double-click switch, "Reset to default",
-Done, a preview strip, Escape or a click outside closes it and focus returns where it was; (3) Settings > Layout >
+Done, a preview strip, Escape, "close view" or "close pane" (which then close only this) or a click outside closes it and focus
+returns where it was; (3) Settings > Layout >
 "Widget header" (the same rows, with a sentence per button, the preview, the switch and the reset). The preview is
 `mlc_ui_workspace::header_preview`, shared by both. Every edit applies to all headers at once. All controls are labelled,
 operable by keyboard, and have a focus ring.

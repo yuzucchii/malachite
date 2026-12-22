@@ -400,7 +400,7 @@ impl Dock {
             match button {
                 b if b.is_arrow() => {
                     if let (true, Some(d)) = (arrows_allowed, b.arrow()) {
-                        items.push((slot, self.arrow_button(pane_id, d, &title_text, t, cx)));
+                        items.push((slot, self.arrow_button(pane_id, d, &title_text, cx)));
                     }
                 }
                 HeaderButton::WidgetTools => {

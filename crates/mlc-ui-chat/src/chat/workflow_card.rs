@@ -661,18 +661,19 @@ impl ChatWidget {
                     }))
                     .child(glyph(if open { icons::CARET_DOWN } else { icons::CARET_RIGHT }).text_color(muted))
                     .child(glyph(icons::SPAWN).text_color(accent))
-                    // In a narrow pane the phase would be three letters: the name takes its place, and the list says it.
+                    // In a narrow pane the phase would be three letters: the name takes its place, and the list says it. Where
+                    // not all fits, the name gives way: the numbers and the buttons are always there.
                     .map(|d| {
                         let name = Label::new(w.name.clone()).bold().small().truncate();
                         if narrow && running {
                             return d.child(div().flex_1().min_w_0().child(name));
                         }
-                        d.child(div().flex_none().max_w(relative(0.4)).min_w_0().child(name))
+                        d.child(div().max_w(relative(0.4)).min_w_0().child(name))
                             .child(div().flex_1().min_w_0().child(Label::new(words).color(color).size(small).truncate()))
                     })
                     .child(div().flex_none().child(Label::muted(count).size(small)))
                     .child(div().flex_none().child(Label::faint(time).size(small)))
-                    .children(cost.map(|c| div().flex_none().child(Label::faint(c).size(small)))),
+                    .children(cost.map(|c| div().flex_none().debug_selector(|| "chat-workflow-cost".into()).child(Label::faint(c).size(small)))),
             )
             .child(end)
     }
@@ -858,13 +859,14 @@ impl ChatWidget {
                     d.child(div().flex_1().min_w_0().child(name)).children(checks)
                 } else {
                     let about_color = if matches!(t.state, TaskState::Failed { .. }) && t.ask.is_none() { LabelColor::Danger } else { LabelColor::Muted };
-                    d.child(div().flex_none().max_w(relative(0.35)).min_w_0().child(name))
+                    // The words give way to what can be pressed.
+                    d.child(div().max_w(relative(0.35)).min_w_0().child(name))
                         .child(div().flex_1().min_w_0().child(Label::new(about).color(about_color).size(small).truncate()))
-                        .when(!marks.is_empty(), |d| d.child(div().flex_none().child(Label::faint(marks).size(small))))
+                        .when(!marks.is_empty(), |d| d.child(div().min_w_0().child(Label::faint(marks).size(small).truncate())))
                         .children(checks)
                 }
             })
-            .child(div().flex_none().max_w(relative(0.5)).min_w_0().child(Label::new(time).color(color).size(small).truncate()))
+            .child(div().max_w(relative(0.5)).min_w_0().child(Label::new(time).color(color).size(small).truncate()))
             .children(menu)
             .into_any_element()
     }
