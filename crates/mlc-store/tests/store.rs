@@ -392,6 +392,82 @@ fn history_paging_newest_last_exclusive_cursor() {
     assert_eq!(p3b, expect[expect.len().saturating_sub(10)..]);
 }
 
+/// The daemon's side of running turns (docs/specs/live-turn.md): every change of place is stored, also when one event
+/// moves several turns or only pushes one further down behind the others, and a page read from the database is what the
+/// room in memory gives.
+#[test]
+fn running_turns_keep_their_places_and_pages_know_who_reaches_in() {
+    use mlc_protocol::timeline::sink;
+    let (_d, s) = tmp_store();
+    let f = fixture(&s);
+    let room = Room { channel: f.forum.id, thread: Some(f.th.id) };
+    let elsewhere = Room::channel(f.text.id);
+    let mut all: Vec<Message> = Vec::new();
+    let (mut ms, mut shifts, mut most) = (1, 0, 0);
+    for step in 0..90usize {
+        // Another room shares the table and the counter.
+        if step % 11 == 0 {
+            s.insert_message(&message(f.cat.id, elsewhere, "noise")).unwrap();
+        }
+        ms += 1;
+        let running: Vec<usize> = (0..all.len()).filter(|&i| all[i].status == MessageStatus::Streaming).collect();
+        if step % 5 == 4 && running.len() > 2 {
+            // One in the middle ends: those above go below it, those below make room.
+            let mut order = running.clone();
+            order.sort_by_key(|&i| all[i].live_pos());
+            let mut ended = all.remove(order[1 + step % (order.len() - 1)]);
+            ended.status = MessageStatus::Complete;
+            let mut turns: Vec<Message> = all.iter().filter(|m| m.status == MessageStatus::Streaming).cloned().collect();
+            let moved = sink(&mut turns.iter_mut().collect::<Vec<_>>(), ended.live_pos(), None, ms, &|_| false);
+            shifts += moved.iter().filter(|x| all.iter().any(|m| m.id == x.id && m.place.cuts.len() == x.keep + 1 && m.live_pos() > ended.live_pos())).count();
+            most = most.max(moved.len());
+            turns.push(ended);
+            s.upsert_messages(&turns).unwrap();
+            for t in turns {
+                all.retain(|m| m.id != t.id);
+                all.push(t);
+            }
+        } else {
+            for &i in &running {
+                if (step + i) % 2 == 0 {
+                    all[i].parts.push(Part::Text { text: format!("Step {step}.") });
+                }
+            }
+            let mut m = message(f.cat.id, room, "x");
+            if step % 3 == 0 {
+                (m.status, m.parts) = (MessageStatus::Streaming, vec![]);
+            }
+            let mut turns: Vec<Message> = running.iter().map(|&i| all[i].clone()).collect();
+            let (seq, turns) = s
+                .insert_message_moving(&m, |seq| {
+                    most = most.max(sink(&mut turns.iter_mut().collect::<Vec<_>>(), Pos { seq, n: 0 }, None, ms, &|_| false).len());
+                    turns
+                })
+                .unwrap();
+            m.place.seq = seq;
+            for t in turns {
+                all.retain(|m| m.id != t.id);
+                all.push(t);
+            }
+            all.push(m);
+        }
+        all.sort_by_key(|m| m.place.seq);
+    }
+    assert!(shifts > 3 && most > 3, "{shifts} turns made room, up to {most} moved at once");
+    assert_eq!(s.messages_through(room, None).unwrap().0, all);
+    for limit in [1, 2, 7, 200] {
+        let mut before = None;
+        loop {
+            let page = s.room_page(room, before, limit).unwrap();
+            assert_eq!(page, RoomPage::of(&all, before, limit as usize), "before {before:?}, {limit} messages");
+            if !page.has_more {
+                break;
+            }
+            before = Some(page.floor());
+        }
+    }
+}
+
 #[test]
 fn delete_room_messages_clears_one_room_only() {
     let (_d, s) = tmp_store();

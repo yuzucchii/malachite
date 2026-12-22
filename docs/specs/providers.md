@@ -413,8 +413,11 @@ request; `spawn_agent` takes the same `files`, `save_as`, `variants`, `wait` and
   versions go to the child one at a time; an answer is matched to the request in hand when it is created. A child
   that fails, is turned off or fired before answering ends that request with a report. Turning the child off or
   stopping it while a version is in hand gives up the rest of that request and everything queued behind it ("the
-  other N versions were not made"), and the child stays off; a model error fails only that version. The ledger is in
-  memory: a restart ends pending waits.
+  other N versions were not made"), and the child stays off; a model error fails only that version. A child paused at
+  a limit goes on with the version in hand by itself, and that answer is the one reported; a parent that waits is told
+  at once when the pause is longer than 5 minutes. The ledger is in memory: a restart ends pending waits.
+* **What the child sees.** The files of this request only; with none, the last picture it made for the parent, all
+  versions of it when there were several (skills.md §11). Attach every reference that matters.
 * **Names.** Results go to `save_as` or `generated/<child>/<NNN>[-vK].<ext>` (NNN the request number). The extension
   comes from the bytes (a JPEG becomes `.jpg`). Nothing is overwritten: `<stem>-2`, `-3`; the report states the real
   path. The plain-folder and `O_NOFOLLOW` rules above still apply.

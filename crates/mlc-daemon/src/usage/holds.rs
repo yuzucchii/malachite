@@ -27,8 +27,6 @@ use std::time::Duration;
 
 /// A hold placed again this soon after its account resumed by itself is a re-hold.
 const REHOLD_WINDOW_MS: u64 = 30 * 60 * 1000;
-/// What the room is told when the owner resumes.
-const RESUMED_BY_OWNER: &str = "Resumed; continuing.";
 
 const PARKED_PREFIX: &str = "usage.parked.";
 const OWED_PREFIX: &str = "usage.continue.";
@@ -172,6 +170,14 @@ pub(super) fn refused(core: &Core, agent: AgentId) {
     } else {
         set_owed(core, agent);
     }
+}
+
+/// The agent's work stopped at a hold and goes on when it ends: how long that is from now (`None`: until the owner).
+pub(crate) fn goes_on(core: &Core, agent: AgentId) -> Option<Option<Duration>> {
+    let now = now(core);
+    let g = inner(core);
+    let hold = g.agents.get(&agent).filter(|_| g.owed.contains(&agent))?;
+    Some(hold.until_ms.filter(|_| hold.auto_resumes()).map(|t| Duration::from_millis(t.saturating_sub(now))))
 }
 
 /// Nothing stopped after all: no continue at the resume.
@@ -491,7 +497,7 @@ fn resume_agent(core: &Core, agent: AgentId, owner: bool) {
         return;
     };
     if owed || !hold.queued.is_empty() || !later.is_empty() {
-        let text = if owner { RESUMED_BY_OWNER } else { usage::RESUMED_NOTICE };
+        let text = if owner { usage::RESUMED_BY_OWNER_NOTICE } else { usage::RESUMED_NOTICE };
         let notice = post(core, info.category, info.room, text);
         if owed && !core.send_with_fork_context(&rt, text.to_string(), |text| AgentCommand::UserMessage { text, author: Author::System, message: Some(notice.id) }) {
             // It stopped meanwhile: it continues when it comes online.
@@ -521,9 +527,6 @@ fn offline_notice(name: &str, owner: bool, owed: bool, queued: usize) -> String 
     format!("{head}, but {} is offline: {then}", at_name(name))
 }
 
-/// What the room is told when an agent that was offline at its hold's end comes online and continues.
-const CONTINUED_ONLINE: &str = "Back online; continuing where the limit stopped it.";
-
 /// An agent came online (the owner's or the Chordinator's "on", a restart, mlcd's start): the continue and the
 /// messages a hold kept for it while it was offline are handed over now, the continue first. Nothing while it is
 /// still held (the resume does it).
@@ -546,8 +549,8 @@ pub(crate) fn came_online(core: &Core, agent: AgentId) {
     };
     persist(core, agent);
     if owed {
-        let notice = post(core, info.category, info.room, CONTINUED_ONLINE);
-        if !core.send_with_fork_context(&rt, CONTINUED_ONLINE.to_string(), |text| AgentCommand::UserMessage { text, author: Author::System, message: Some(notice.id) }) {
+        let notice = post(core, info.category, info.room, usage::CONTINUED_ONLINE_NOTICE);
+        if !core.send_with_fork_context(&rt, usage::CONTINUED_ONLINE_NOTICE.to_string(), |text| AgentCommand::UserMessage { text, author: Author::System, message: Some(notice.id) }) {
             set_owed(core, agent);
         }
     }
@@ -636,6 +639,7 @@ pub(super) async fn cancel_request(core: &Arc<Core>, agent: Option<AgentId>, pro
     }
     for a in list {
         cancel_agent(core, a);
+        crate::spawn::pause_cancelled(core, a);
     }
     Ok(())
 }

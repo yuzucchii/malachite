@@ -426,6 +426,10 @@ impl Core {
 
     /// While mlcd stops, no actor stays: the agent is stored as online and comes back with the next start.
     pub(crate) fn start_actor(self: &Arc<Self>, info: AgentInfo, backend: Backend, ws: WorkspaceHandle) -> AgentInfo {
+        if matches!(backend, Backend::Agent(_)) {
+            // Such a session keeps its own conversation: a chat model that takes over later reads the room instead.
+            crate::resume::forget_requests(self, info.id);
+        }
         let env = DaemonEnv::new(self.clone());
         let handle = spawn_agent_with(info, backend, env, self.cfg.agent_options.clone());
         let info = handle.info();

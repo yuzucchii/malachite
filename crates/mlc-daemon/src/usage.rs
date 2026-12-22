@@ -35,7 +35,7 @@ mod book;
 mod caps;
 mod holds;
 
-pub(crate) use holds::{came_online, park};
+pub(crate) use holds::{came_online, goes_on, park};
 
 /// A provider account: the provider and [`SUBSCRIPTION`] or the key slot.
 type Key = (ProviderId, String);

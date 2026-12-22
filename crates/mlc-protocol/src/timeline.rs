@@ -11,9 +11,10 @@
 //! * [`RoomPage`]: a page of history together with the turns that reach into it.
 //! * [`settle`]: where a text in progress may be divided.
 //!
-//! Invariants (tested in `tests/timeline.rs`): every part, and every byte of a text, is drawn exactly once; what a segment
-//! shows stays in it (only work that is still open goes on to the next one); the result depends on the messages alone,
-//! never on the order in which they or their cuts arrived; running turns stand below everything that is finished.
+//! Invariants (tested in `tests/timeline.rs`): every part, and every byte of a text, is drawn exactly once; what was shown
+//! stays in the order it was shown in (only work that is still open goes on to the next segment); the result depends on the
+//! messages alone, never on the order in which they or their cuts arrived; running turns stand below everything that is
+//! finished and never change places.
 
 mod settle;
 
@@ -236,19 +237,34 @@ impl Message {
 /// * when a turn ended: `below` = the ended message's `live_pos`, `by` = `None`,
 ///
 /// with the messages of that room that are still streaming (`below`'s own message left out). So running turns always stand
-/// below everything that is finished. Returns what changed: persist those messages, then publish an `Event::MessageCut` each.
+/// below everything that is finished, and never change places among themselves. Returns what changed, also the turns that
+/// only moved to stay behind others: persist those messages, then publish an `Event::MessageCut` each.
 pub fn sink(running: &mut [&mut Message], below: Pos, by: Option<Author>, ms: Millis, pending: &dyn Fn(DecisionId) -> bool) -> Vec<Moved> {
     let mut n = running.iter().map(|m| m.live_pos()).filter(|p| p.seq == below.seq).map(|p| p.n).fold(below.n, u32::max);
-    let mut above: Vec<&mut Message> = running.iter_mut().map(|m| &mut **m).filter(|m| m.live_pos() < below).collect();
-    above.sort_by_key(|m| m.live_pos());
-    above
-        .into_iter()
-        .map(|m| {
+    let mut turns: Vec<&mut Message> = running.iter_mut().map(|m| &mut **m).collect();
+    turns.sort_by_key(|m| m.live_pos());
+    let above = turns.partition_point(|m| m.live_pos() < below);
+    let mut moved = Vec::with_capacity(turns.len());
+    if above == 0 {
+        return moved;
+    }
+    for (i, m) in turns.into_iter().enumerate() {
+        if i < above {
             n += 1;
             let own = by == Some(m.author);
-            m.interrupt(Pos { seq: below.seq, n }, ms, own, pending)
-        })
-        .collect()
+            moved.push(m.interrupt(Pos { seq: below.seq, n }, ms, own, pending));
+        } else if m.live_pos().seq == below.seq
+            && let Some(last) = m.place.cuts.last_mut()
+        {
+            // It stands below already, but would now be above the ones that just came down: it keeps its place after
+            // them. Nothing came between, so its newest segment moves as it is.
+            n += 1;
+            last.at.n = n;
+            let keep = m.place.cuts.len() - 1;
+            moved.push(Moved { id: m.id, keep, cut: m.place.cuts[keep].clone() });
+        }
+    }
+    moved
 }
 
 // ───────────────────────────── drawing ─────────────────────────────
@@ -298,7 +314,7 @@ enum Slices {
 }
 
 impl Segment {
-    /// The parts drawn here, in order.
+    /// The parts drawn here, top to bottom. (In a turn that was cut that need not be their order in the message.)
     pub fn slices(&self) -> impl Iterator<Item = Slice> + '_ {
         let (all, some) = match &self.slices {
             Slices::All(n) => (0..*n, &[][..]),
@@ -381,13 +397,15 @@ fn split(m: &Message) -> Vec<Vec<Slice>> {
             }
         }
     }
-    // A result is drawn with its call, so it lives where the call does.
+    // A result is drawn with its call, so it lives where the call does, right behind it (it draws nothing itself: between
+    // two pieces of a text it would keep them apart).
     let answered = results(parts);
+    let mut with: Vec<usize> = (0..parts.len()).collect();
     for (p, part) in parts.iter().enumerate() {
         if let Part::ToolCall { call_id, .. } = part
             && let Some(&r) = answered.get(call_id.as_str())
         {
-            home[r] = home[p];
+            (home[r], with[r]) = (home[p], p);
         }
     }
     let mut out = vec![Vec::new(); cuts.len() + 1];
@@ -402,6 +420,7 @@ fn split(m: &Message) -> Vec<Vec<Slice>> {
         }
         out[seg].push(Slice { part: p, start, end: None, piece });
     }
+    out.iter_mut().for_each(|slices| slices.sort_by_key(|s| (with[s.part], s.part)));
     out
 }
 
@@ -460,7 +479,7 @@ pub fn project(messages: &[Message], floor: u64) -> Vec<Segment> {
         return out;
     }
     out.sort_by_key(|s| s.pos);
-    // Nothing is left between two segments of a turn (the message was deleted): one block again.
+    // Nothing is left between two segments of a turn (the message was deleted, or an empty turn went on below): one block.
     let mut joined: Vec<Segment> = Vec::with_capacity(out.len());
     for s in out {
         match joined.last_mut() {
@@ -476,10 +495,10 @@ pub fn project(messages: &[Message], floor: u64) -> Vec<Segment> {
     joined
 }
 
-/// `b` follows `a` directly: parts in order, a divided text whole again.
+/// `b` follows `a` directly, as it was shown: work that had moved down to `b` stays below what `a` ends with, also when its
+/// part is an earlier one. A divided text is whole again where its pieces meet.
 fn join(a: &mut Vec<Slice>, b: Vec<Slice>) {
     a.extend(b);
-    a.sort_by_key(|s| (s.part, s.start));
     a.dedup_by(|next, prev| {
         let one = prev.part == next.part && prev.end == Some(next.start);
         if one {

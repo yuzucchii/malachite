@@ -230,8 +230,9 @@ async fn an_agent_sends_converts_and_receives_files_in_its_own_turn() {
     turn_done(&mut events, agent.room).await;
     let after = attachments(&history(&c, agent.room).await);
     assert_eq!(after.len() - before, MAX_ITEMS_PER_REPLY, "at most {MAX_ITEMS_PER_REPLY} files per reply");
-    // the produced files were not fed back to the model as text or turns
+    // the produced files were not fed back to the model, only a line that says they were made
     let dump = format!("{:?}", s.requests.lock().unwrap().last().unwrap().turns);
-    assert!(!dump.contains("gen-0.png") && !dump.contains("made.png"), "generated files are not part of the conversation");
+    assert!(!dump.contains("Media("), "generated files are not part of the conversation");
+    assert!(dump.contains("[Malachite: made.png, ") && dump.contains(" were made and sent for the request above"), "{dump}");
     d.shutdown().await;
 }

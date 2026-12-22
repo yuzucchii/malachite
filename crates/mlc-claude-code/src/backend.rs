@@ -112,13 +112,13 @@ fn model_key(model: &str) -> String {
 }
 
 /// Can thinking be switched off on this model? Per the Claude Code model docs it cannot on Opus 5.5, Sonnet 5.5,
-/// Haiku 5.5 and the Fable models, and the aliases (`opus`, `sonnet`, `haiku`, `fable`, the empty/`default` model)
+/// Haiku 5.5, their 5.6 successors (OpenRouter's catalog marks reasoning mandatory there too) and the Fable models, and the aliases (`opus`, `sonnet`, `haiku`, `fable`, the empty/`default` model)
 /// resolve to exactly those on the Anthropic API, so `MAX_THINKING_TOKENS=0` would be ignored for them. A full model
 /// id that is not one of those (`claude-opus-5`, `claude-haiku-4-5`) accepts it.
 fn thinking_can_be_disabled(model: &str) -> bool {
     let m = model_key(model);
     let alias = matches!(m.as_str(), "" | "default" | "best" | "opus" | "sonnet" | "haiku" | "fable" | "opusplan");
-    !(alias || m.contains("fable") || ["opus-5-5", "sonnet-5-5", "haiku-5-5"].iter().any(|f| m.contains(f)))
+    !(alias || m.contains("fable") || ["opus-5-5", "sonnet-5-5", "haiku-5-5", "opus-5-6", "sonnet-5-6"].iter().any(|f| m.contains(f)))
 }
 
 /// Does the CLI have a fast mode for this model? Only where launching with `fastMode` in `--settings` is enough:
@@ -1289,6 +1289,16 @@ mod tests {
     }
 
     #[test]
+    fn thinking_stays_on_for_the_5_5_and_5_6_models_and_can_be_switched_off_on_older_ones() {
+        for id in ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6[1m]", "opus", "claude-fable-5-2"] {
+            assert!(!thinking_can_be_disabled(id), "{id}");
+        }
+        for id in ["claude-opus-5", "claude-haiku-4-5"] {
+            assert!(thinking_can_be_disabled(id), "{id}");
+        }
+    }
+
+    #[test]
     fn fast_mode_is_launched_only_for_a_fast_speed_on_a_model_that_has_it() {
         let fast = |model: &str, speed: Speed| {
             let mut c = cfg(model, None);
@@ -1297,6 +1307,7 @@ mod tests {
         };
         assert_eq!(fast("opus", Speed::Fast), true);
         assert_eq!(fast("claude-opus-5-5", Speed::Fast), true);
+        assert_eq!(fast("claude-opus-5-6", Speed::Fast), true);
         // No fast tier: the request is ignored, never an error.
         assert_eq!(fast("sonnet", Speed::Fast), false);
         assert_eq!(fast("haiku", Speed::Fast), false);

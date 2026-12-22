@@ -1634,6 +1634,7 @@ mod tests {
     fn model_ids_map_to_openrouter_rows_and_generations() {
         for (id, or) in [
             ("claude-opus-5-5", "anthropic/claude-opus-5.5"),
+            ("claude-opus-5-6", "anthropic/claude-opus-5.6"),
             ("claude-opus-4-5-20251101", "anthropic/claude-opus-4.5"),
             ("claude-sonnet-4-6", "anthropic/claude-sonnet-4.6"),
             ("claude-haiku-4-5-20251001", "anthropic/claude-haiku-4.5"),
@@ -1651,7 +1652,7 @@ mod tests {
         assert_eq!(parse_gen("anthropic/claude-sonnet-5.5"), Some(Gen { family: "sonnet".into(), major: 5, minor: 5 }));
         assert_eq!(parse_gen("claude-mythos-preview"), None);
         assert_eq!(parse_gen("gpt-5"), None);
-        assert!(fast_capable("claude-opus-5-5") && fast_capable("claude-fable-5-2") && !fast_capable("claude-opus-5") && !fast_capable("claude-sonnet-5-5"));
+        assert!(fast_capable("claude-opus-5-6") && fast_capable("claude-opus-5-5") && fast_capable("claude-fable-5-2") && !fast_capable("claude-opus-5") && !fast_capable("claude-sonnet-5-5"));
         assert!(preserved_thinking("claude-sonnet-5-5") && !preserved_thinking("claude-opus-5") && !preserved_thinking("claude-sonnet-4-6"));
     }
 

@@ -571,6 +571,24 @@ fn an_image_model_gets_the_images_it_is_asked_to_edit() {
 }
 
 #[test]
+fn an_answered_request_stays_apart_from_the_next_one_for_an_image_model() {
+    // Two requests with no answer between them would go out as one message. The chat loop's line about the file it
+    // made keeps them apart, and the only picture is the one of the newest request.
+    let b = body_for(
+        "gemini-3-pro-image",
+        vec![Turn::user("draw horns"), Turn::assistant("[made image-1.jpg]"), user(vec![Content::Text { text: "only the kimono".into() }, file("image/png", "ref.png", &png())])],
+    );
+    assert_eq!(
+        b["contents"],
+        json!([
+            {"role": "user", "parts": [{"text": "draw horns"}]},
+            {"role": "model", "parts": [{"text": "[made image-1.jpg]", "thoughtSignature": PLACEHOLDER_SIGNATURE}]},
+            {"role": "user", "parts": [{"text": "only the kimono"}, inline("image/png", &png())]},
+        ])
+    );
+}
+
+#[test]
 fn a_request_carries_the_newest_files_within_the_limits() {
     let n = MAX_INPUT_MEDIA_PER_REQUEST + 1;
     let mut turns = Vec::new();

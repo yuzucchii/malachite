@@ -35,7 +35,7 @@ pub(crate) fn defs() -> Vec<ToolDef> {
                 "remove_background": REMOVE_BG_SCHEMA.clone()
             }), &["task"])),
         def("ask_child",
-            "Send an agent you spawned its next request. For image agents: attach every reference image with files (it forgets images between requests), name the result with save_as, ask for variants to pick from; the call waits and shows you the saved images. Ask for a plain flat light background (not green) when you will cut it out.",
+            "Send an agent you spawned its next request. For image agents: attach all references with files (with none it sees only its last picture), name the result with save_as, ask for variants to pick from; the call waits and shows you the saved images. Ask for a plain flat light background (not green) when you will cut it out.",
             obj(json!({
                 "agent": {"type": "string", "description": "Your child, as @name (see list_children)."},
                 "text": {"type": "string", "description": "The complete request. For an image: describe the whole picture and what to keep from the references."},
@@ -296,7 +296,7 @@ fn guardrails(raw: &str) -> Result<GuardrailPreset, String> {
 fn render_spawned(c: &ChildInfo) -> String {
     if image_model(&c.model) {
         let next = format!(
-            "For every further image, call ask_child with agent=\"@{name}\" (do not spawn another image agent). Attach the references with files each time: it forgets images between requests.",
+            "For every further image, call ask_child with agent=\"@{name}\" (do not spawn another image agent). Attach references with files each time: with none it sees only its last picture.",
             name = c.name
         );
         let summary = c.summary.as_deref().map(str::trim).filter(|s| !s.is_empty());

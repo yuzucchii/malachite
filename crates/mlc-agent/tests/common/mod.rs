@@ -46,6 +46,10 @@ pub struct FakeEnv {
     pub fake: FakeSkills,
     /// Attachments, helpers and what the media-in methods were asked (docs/specs/capabilities.md section 5).
     pub media: FakeMedia,
+    /// What `save_requests` stored (a test takes it away to see a conversation from before it was kept).
+    pub requests: Mutex<Option<String>>,
+    /// What `message_deleted` says yes to.
+    pub deleted: Mutex<Vec<MessageId>>,
 }
 
 /// What the media-in methods of [`FakeEnv`] know and answer, and how often they were called.
@@ -227,6 +231,8 @@ pub fn harness() -> Harness {
         delegated: Mutex::new(vec![]),
         fake: FakeSkills::default(),
         media: FakeMedia::default(),
+        requests: Mutex::new(None),
+        deleted: Mutex::new(vec![]),
     });
     Harness { env, events, perms, info }
 }
@@ -412,6 +418,10 @@ impl AgentEnv for FakeEnv {
         }
     }
 
+    async fn save_requests(&self, _ctx: &AgentCtx, requests: String) { *self.requests.lock() = Some(requests); }
+    async fn load_requests(&self, _ctx: &AgentCtx) -> Option<String> { self.requests.lock().clone() }
+    async fn message_deleted(&self, _ctx: &AgentCtx, message: MessageId) -> bool { self.deleted.lock().contains(&message) }
+
     // ── media in ──
     async fn attachment_media(&self, _ctx: &AgentCtx, a: &Attachment) -> Result<MediaInput> {
         self.media.calls.lock().push(format!("attachment_media:{}", a.name));
@@ -490,6 +500,8 @@ impl AgentEnv for FakeEnv {
             kind: AttachmentKind::Binary,
             language: None,
         };
+        // As the daemon does: what the model made is an attachment like any other.
+        self.media.stored.lock().push((att.clone(), media.data.clone()));
         self.fake.stored.lock().push(media);
         Ok(att)
     }

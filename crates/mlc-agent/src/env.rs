@@ -390,6 +390,14 @@ pub trait AgentEnv: Send + Sync + 'static {
     /// ([`Self::notice_taken`]). Default: none.
     async fn notices_taken(&self, _ctx: &AgentCtx) -> Vec<MessageId> { Vec::new() }
 
+    /// Keep what a chat agent was asked and what became of it (its own JSON, whole each time), for
+    /// [`Self::load_requests`] after a restart. Default: nothing.
+    async fn save_requests(&self, _ctx: &AgentCtx, _requests: String) {}
+    /// What [`Self::save_requests`] was last given. Default: nothing (the agent then reads its room).
+    async fn load_requests(&self, _ctx: &AgentCtx) -> Option<String> { None }
+    /// Was this message deleted? (Its files are then not sent again.) Default: no.
+    async fn message_deleted(&self, _ctx: &AgentCtx, _message: MessageId) -> bool { false }
+
     /// Is the file `rel` (relative to the working copy) one no commit records, because the project ignores it? What an
     /// agent writes there reaches nobody. Default: no.
     async fn is_unrecorded(&self, _ctx: &AgentCtx, _rel: &str) -> bool { false }

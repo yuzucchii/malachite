@@ -556,19 +556,22 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
 
     // Inputs no turn took (queued, or still in the mailbox): the env forgets
     // they reached this agent, so they can be delivered again.
-    let mut dropped: Vec<MessageId> = queue.drain(..).filter_map(|q| q.message).collect();
     rx.close();
     while let Ok(cmd) = rx.try_recv() {
-        match cmd {
-            AgentCommand::UserMessage { message, .. } => dropped.extend(message),
-            AgentCommand::Deliver { delivery, .. } => dropped.push(delivery.mentioned_by.message),
-            _ => {}
+        if matches!(cmd, AgentCommand::UserMessage { .. } | AgentCommand::Deliver { .. }) {
+            take_command(Some(cmd), &mut queue, None, &shared, &*env);
         }
     }
     shared.pending.store(0, Ordering::SeqCst);
+    let dropped: Vec<MessageId> = queue.iter().filter_map(|q| q.message).collect();
     if !dropped.is_empty() {
         let ctx = AgentCtx::from_info(&shared.info.lock());
         env.inputs_dropped(&ctx, &dropped);
+    }
+    if let Some(Runner { core, kind: Kind::Chat(st) }) = &mut idle
+        && !queue.is_empty()
+    {
+        crate::chat::inputs_dropped(core, st, &queue).await;
     }
 
     if let Some(mut r) = idle {
