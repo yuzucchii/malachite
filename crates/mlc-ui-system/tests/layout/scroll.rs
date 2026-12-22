@@ -7,7 +7,7 @@ use super::{Scenario, endless, fixture, pump};
 use gpui::{Entity, TestAppContext};
 use mlc_protocol::subzero::*;
 use mlc_protocol::*;
-use mlc_ui_kit::test_scene::{pause, swipe, wheel};
+use mlc_ui_kit::test_scene::{event, pause, swipe, wheel};
 use mlc_ui_state::{AppStore, MockOptions, MockSource};
 use mlc_ui_workspace::Dock;
 use serde_json::Value;
@@ -156,6 +156,22 @@ fn a_sideways_swipe_over_the_widgets_pans_the_dock(cx: &mut TestAppContext) {
         assert_eq!(dock_at(&mut rig, &dock), dock_before, "{inner}: back");
         pause(rig.cx);
     }
+}
+
+/// A slow scroll down the process table that starts with a pixel to the side, in a window too narrow for the dock.
+#[gpui::test]
+fn a_scroll_that_starts_with_a_pixel_to_the_side_scrolls_the_table(cx: &mut TestAppContext) {
+    let (_store, state) = fixture(cx, Scenario::DEMO);
+    let (mut rig, dock) = support::mount_dock(cx, "processes", state);
+    rig.resize(400., 500.);
+    let (x, y) = visible_centre(&mut rig, "sz-list-box", (400., 500.));
+    rig.cx.simulate_event(event(x, y, -1., 0., gpui::TouchPhase::Started));
+    for _ in 0..15 {
+        std::thread::sleep(Duration::from_millis(3));
+        rig.cx.simulate_event(event(x, y, 0., -4., gpui::TouchPhase::Moved));
+    }
+    let (table, dock) = (table_at(&mut rig), dock_at(&mut rig, &dock));
+    assert!(table <= -56. && dock.0 >= -2., "the table is at {table}, the dock at {dock:?}");
 }
 
 /// A widget that fills the dock, and one that comes back from it, is drawn in another place of the tree. It keeps its

@@ -309,6 +309,24 @@ fn a_sideways_swipe_over_a_widget_pans_the_dock(cx: &mut TestAppContext) {
     }
 }
 
+/// A hand that scrolls down often starts with a pixel to the side. The dock may pan by that pixel; the gesture is the
+/// widget's all the same, also a slow one.
+#[gpui::test]
+fn a_scroll_that_starts_with_a_pixel_to_the_side_is_still_the_widgets(cx: &mut TestAppContext) {
+    for kind in ["area", "uniform", "list"] {
+        for step in [-3., -20.] {
+            let mut f = pair(cx, Axis::Horizontal, [kind, "still"], 500., 400.);
+            f.vcx.simulate_event(event(150., 150., -1., 0., TouchPhase::Started));
+            for _ in 0..12 {
+                std::thread::sleep(std::time::Duration::from_millis(3));
+                f.vcx.simulate_event(event(150., 150., 0., step, TouchPhase::Moved));
+            }
+            let (widget, dock) = (at(&mut f, kind), dock_at(&mut f));
+            assert!(widget <= step * 11. && dock.0 >= -2., "{kind}, {step} px a step: the widget is at {widget}, the dock at {dock:?}");
+        }
+    }
+}
+
 /// A dock with room for its layout never moves, wherever the widgets are.
 #[gpui::test]
 fn a_dock_that_fits_its_window_does_not_scroll(cx: &mut TestAppContext) {
