@@ -1,16 +1,14 @@
-//! Workflows in the store: phases (waves) of focused agents (`mlc_protocol::workflow`). **Owner: package WF4
-//! (`ui-workflow`).**
+//! Workflows in the store: phases (waves) of focused agents (`mlc_protocol::workflow`, docs/specs/pragma.md §8).
+//! **Owner: package D (`chat`).**
 //!
-//! `StoreState::workflows` holds what `Event::WorkflowChanged` pushed and what a `ListWorkflows` answer replaced.
-//! The state half (apply an event, replace the list, look one up) is real; the three `AppStore` actions
-//! (`start_workflow`, `cancel_workflow`, `refresh_workflows`) are STUBS from the contracts package (WF0) that answer
-//! an error until WF4 sends the requests. Like the key actions, they are quiet: the refusal text (a vague spec is
-//! refused with what to fix) is returned for the caller to show next to the form.
+//! `StoreState::workflows` holds what `Event::WorkflowChanged` pushed and what a `ListWorkflows` answer replaced (asked
+//! on every connect, so a strip survives a reconnect). Like the key actions, `start_workflow` and `cancel_workflow` are
+//! quiet: a refusal is returned as text for the caller to show where it asked.
 
 use crate::state::StoreState;
-use crate::store::AppStore;
+use crate::store::{AppStore, unexpected};
 use gpui::{Context, Task};
-use mlc_protocol::{CategoryId, WorkflowId, WorkflowSpec, WorkflowStatus};
+use mlc_protocol::{AgentId, CategoryId, Request, Response, WorkflowId, WorkflowSpec, WorkflowStatus};
 
 /// Workflows kept in the store; past this the oldest finished ones are dropped (the daemon still has them).
 const MAX_KEPT: usize = 200;
@@ -52,6 +50,11 @@ impl StoreState {
 
     pub fn workflow(&self, id: &str) -> Option<&WorkflowStatus> { self.workflows.list.iter().find(|w| w.id == id) }
 
+    /// The workflow `agent` runs now (an agent runs one at a time).
+    pub fn running_workflow(&self, agent: AgentId) -> Option<&WorkflowStatus> {
+        self.workflows.list.iter().find(|w| w.owner == Some(agent) && !w.state.is_finished())
+    }
+
     /// The workflows of one project, newest first.
     pub fn workflows_of(&self, category: CategoryId) -> impl Iterator<Item = &WorkflowStatus> {
         self.workflows.list.iter().filter(move |w| w.category == category)
@@ -71,18 +74,54 @@ fn sort_and_trim(list: &mut Vec<WorkflowStatus>) {
     }
 }
 
-const NOT_YET: &str = "Workflows are not implemented yet.";
-
 impl AppStore {
-    /// Start a workflow in a project; the answer is its first status, later changes arrive as events.
-    pub fn start_workflow(&mut self, _category: CategoryId, _spec: WorkflowSpec, _cx: &mut Context<Self>) -> Task<Result<WorkflowStatus, String>> {
-        Task::ready(Err(NOT_YET.into()))
+    /// Start a workflow run by `owner` (an agent on Pragma) in its project; the answer is its first status, later changes
+    /// arrive as events.
+    pub fn start_workflow(&mut self, category: CategoryId, owner: AgentId, spec: WorkflowSpec, cx: &mut Context<Self>) -> Task<Result<WorkflowStatus, String>> {
+        let call = self.source.call(Request::StartWorkflow { category, spec, owner: Some(owner) });
+        cx.spawn(async move |this, cx| {
+            let w = match call.await? {
+                Response::Workflow(w) => w,
+                other => return Err(unexpected(other)),
+            };
+            let _ = this.update(cx, |s, cx| {
+                // The event may have come first, with more done.
+                if s.state.workflow(&w.id).is_none() && s.state.upsert_workflow(w.clone()) {
+                    cx.notify();
+                }
+            });
+            Ok(w)
+        })
     }
 
-    pub fn cancel_workflow(&mut self, _id: WorkflowId, _cx: &mut Context<Self>) -> Task<Result<(), String>> { Task::ready(Err(NOT_YET.into())) }
+    /// Stop a workflow: its workers stop, later phases never start, committed work stays. The new status is an event.
+    pub fn cancel_workflow(&mut self, id: WorkflowId, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        let call = self.source.call(Request::CancelWorkflow { id });
+        cx.spawn(async move |_, _| match call.await? {
+            Response::Ok => Ok(()),
+            other => Err(unexpected(other)),
+        })
+    }
 
-    /// Ask for the workflows of one project (`None`: all) and replace the list.
-    pub fn refresh_workflows(&mut self, _category: Option<CategoryId>, _cx: &mut Context<Self>) -> Task<Result<(), String>> { Task::ready(Err(NOT_YET.into())) }
+    /// Ask for every workflow and replace the list (on every (re)connect; an mlcd without `pragma.v1` is not asked).
+    pub fn refresh_workflows(&mut self, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        if !self.state.can_pragma() {
+            return Task::ready(Ok(()));
+        }
+        let call = self.source.call(Request::ListWorkflows { category: None });
+        cx.spawn(async move |this, cx| {
+            let list = match call.await? {
+                Response::Workflows(l) => l,
+                other => return Err(unexpected(other)),
+            };
+            let _ = this.update(cx, |s, cx| {
+                if s.state.set_workflows(list) {
+                    cx.notify();
+                }
+            });
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -103,6 +142,10 @@ mod tests {
             created_ms: created,
             finished_ms: None,
             report: None,
+            waiting: None,
+            worker_model: None,
+            max_parallel: None,
+            notes: Vec::new(),
         }
     }
 

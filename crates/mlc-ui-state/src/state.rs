@@ -244,6 +244,8 @@ pub struct StoreState {
     pub providers: crate::providers::ProvidersState,
     /// Workflows: phases of focused agents (see `workflows.rs`).
     pub workflows: crate::workflows::WorkflowsState,
+    /// The owner's Pragma settings (see `pragma.rs`).
+    pub pragma: crate::pragma::PragmaState,
     /// Skills shelves and plan / question / grant cards (see `skills.rs`).
     pub skills: crate::skills::SkillsState,
     /// Usage meters, caps and the pause setting (see `usage.rs`); holds and spend ride on the agents' `meta`.

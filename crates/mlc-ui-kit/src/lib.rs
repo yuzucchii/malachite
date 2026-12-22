@@ -40,6 +40,7 @@ pub mod collapsible;
 pub mod copy_button;
 pub mod corner;
 pub mod display;
+pub mod effort_slider; pub use effort_slider::{EffortSlider, EffortStop};
 pub mod form;
 pub mod fuzzy;
 pub mod highlight;

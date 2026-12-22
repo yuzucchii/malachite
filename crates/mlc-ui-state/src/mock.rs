@@ -138,6 +138,8 @@ struct Db {
     usage: usage::MockUsage,
     /// Goals, nudges and watches (`mock/watches.rs`).
     watches: watches::MockWatches,
+    /// Workflows of agents on Pragma (`mock/workflows.rs`).
+    workflows: workflows::MockWorkflows,
 }
 
 /// Fake sub-zero state.
@@ -333,9 +335,8 @@ impl MockInner {
             | Request::FireAgent { .. }
             | Request::RehireAgent { .. }
             | Request::SummarizeAgent { .. }) => self.handle_providers(db, req)?,
-            // Workflows: not in the mock yet (the GUI package adds a believable fake run).
-            Request::StartWorkflow { .. } | Request::CancelWorkflow { .. } => return Err("workflows are not implemented in the mock yet".into()),
-            Request::ListWorkflows { .. } => Response::Workflows(Vec::new()),
+            // Workflows of an agent on Pragma (docs/specs/pragma.md; `mock/workflows.rs`).
+            req @ (Request::StartWorkflow { .. } | Request::ListWorkflows { .. } | Request::CancelWorkflow { .. }) => return self.handle_workflows(db, req),
             // Updates: a believable fake release flow (`mock/updates.rs`).
             req @ (Request::UpdateStatus
             | Request::UpdateCheck
@@ -1849,3 +1850,4 @@ mod skills;
 mod updates;
 mod usage;
 mod watches;
+mod workflows;
