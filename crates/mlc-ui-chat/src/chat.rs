@@ -63,6 +63,8 @@ mod toolbar;
 mod trajectory;
 // Message rows.
 mod transcript;
+// The running workflow of an agent on Pragma, above the composer (docs/specs/pragma.md section 8).
+mod workflow_card;
 pub use attachments::{
     ActionNote, AttachmentRender, AUDIO_SELECTOR, FileState, IMAGE_SELECTOR, RICH_SELECTOR, SaveState, TEXT_SELECTOR, TEXT_TOGGLE_SELECTOR,
     VIDEO_SELECTOR, download_selector,
@@ -81,6 +83,7 @@ pub use decisions::logic::{
     FormDraft, GrantDraft, PermissionGroup, PlanDraft, badge_label, dedupe_permissions, grantable_tool, is_pending_twin, pending_badge, remembered_denial,
     typed_matches,
 };
+pub use workflow_card::{WORKFLOW_CANCEL_SELECTOR, WORKFLOW_CARD_SELECTOR, WORKFLOW_STOP_SELECTOR, WORKFLOW_WORKS_FOR_SELECTOR};
 pub use toolbar::{AUTONOMY_CARD_SELECTOR, AUTONOMY_PAUSE_SELECTOR, GOAL_CHIP_SELECTOR, NUDGE_CHIP_SELECTOR, ROOM_INFO_SELECTOR};
 
 /// Debug selector of the "Jump to latest" pill.
@@ -155,6 +158,8 @@ pub struct ChatWidget {
     merge_ui: merge::MergeUi,
     /// Plan, question and skill-grant cards: what is typed into them, answers in flight (`chat/decisions.rs`).
     cards: decisions::CardUi,
+    /// The card of the running workflow: what is folded, its clock, a cancel in flight (`chat/workflow_card.rs`).
+    workflow: workflow_card::WorkflowUi,
     composer: Entity<TextInput>,
     /// Suggestions, command answers, mention notices, pending attachments.
     assist: composer::Assist,
@@ -269,6 +274,7 @@ impl ChatWidget {
             resolving: HashSet::new(),
             merge_ui: merge::MergeUi::default(),
             cards: Default::default(),
+            workflow: Default::default(),
             composer,
             assist: Default::default(),
             compose,
@@ -1052,8 +1058,8 @@ fn pinned_room_absent(s: &StoreState, pin: Room) -> bool {
 }
 
 impl ChatWidget {
-    /// What waits for the owner between the transcript and the box (merges, cards, loose permission requests), with the
-    /// least height that says so (see `budget::Shown`).
+    /// What waits for the owner between the transcript and the box (merges, cards, loose permission requests) and the
+    /// running workflow under it, with the least height that says so (see `budget::Shown`).
     fn render_waiting(&mut self, column_width: Pixels, pane_height: Pixels, cx: &mut Context<Self>) -> Option<(Div, f32)> {
         let loose_max = pane_height * LOOSE_SHARE;
         let merges = self.render_merges(cx).map(|m| div().flex_none().w_full().max_w(column_width).child(m));
@@ -1063,9 +1069,11 @@ impl ChatWidget {
             (true, ..) => WAITING_CARD,
             (_, true, _) => WAITING_CARD.min(f32::from(loose_max)),
             (.., true) => WAITING_BAR,
-            _ => return None,
+            _ => 0.,
         };
-        Some((column().w_full().items_center().children(merges).children(cards).children(loose), floor))
+        let (workflow, workflow_floor) = self.render_workflow(column_width, pane_height, cx).unzip();
+        let floor = floor.max(workflow_floor.unwrap_or(0.));
+        (floor > 0.).then(|| (column().w_full().items_center().children(merges).children(cards).children(loose).children(workflow), floor))
     }
 
     /// The whole widget for a pane of `size`, the size this frame draws it in.
