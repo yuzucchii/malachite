@@ -35,7 +35,7 @@ use mlc_protocol::usage::{
     CapScope, CostSource, LimitStatus, MeterSource, SUBSCRIPTION, UsageMeter, UsageReport, format_usd, parse_usd,
 };
 use mlc_protocol::{AgentId, Millis, now_ms};
-use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, Switch};
+use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, ScrollExt as _, Switch};
 use mlc_ui_state::{StoreState, clock_text, countdown_text};
 use mlc_ui_theme::Theme;
 
@@ -399,10 +399,9 @@ impl Render for UsagePage {
             .child(stack().flex_none().px(px(inset)).pt(px(8.)).pb(px(16.)).child(heading))
             .child(
                 stack()
-                    .id("usage-content")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .scroll_y("usage-content")
                     .px(px(inset))
                     .pb(px(PAGE_VERTICAL))
                     .gap(px(SECTION_GAP))
@@ -1323,10 +1322,9 @@ impl MalachiteRoot {
         let clock = if limits { local_minutes() } else { None };
         let sections = if demo { demo_accounts(s, book) } else { daemon_accounts(s, book) };
         let mut body = stack()
-            .id("usage-content")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
+            .scroll_y("usage-content")
             .px(px(inset))
             .pb(px(PAGE_VERTICAL))
             .gap(px(SECTION_GAP));
