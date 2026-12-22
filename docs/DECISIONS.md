@@ -1765,3 +1765,36 @@ first design. Numbers 200 and up are reserved for the providers work.
      request that brings none (all of them after variants; the person's reference when that is newer). For an agent that
      asks it is the newest one made for that agent: it does not see what others asked in between. An image child paused
      at a limit keeps its request open, so `ask_child` reports the picture once instead of a failure and then a stray.
+
+### Pragma's engine for big swarms (docs/specs/pragma-engine.md, taken without the owner, 2026-12-21 and 22)
+
+380. **The whole result is reviewed by default**, 3 looks at most, on the highest effort: the owner asked for the best
+     result, not the cheapest. `agents.pragma.review_rounds` turns the looks down or off.
+381. **A workflow pauses at $50 of real money** unless the owner sets another limit (`agents.pragma.budget_usd`). A
+     subscription never triggers it.
+382. **40 agents at once is the default, as a ceiling.** This Mac's memory and disk and the provider's answers decide how
+     many really run, and the card says why it is fewer.
+383. **A failed task asks the orchestrator** instead of ending the swarm, and a question never runs out: two reminders, then
+     the owner. A workflow started from a file still stops everything unless it says otherwise.
+384. **A conflict goes to the worker that comes second**, on its own branch, not to the orchestrator. Only what two rounds
+     did not settle goes up, one merge at a time.
+385. **`finish_task` carries findings and answers as data** and refuses a report without evidence. Agents that look never
+     give a verdict; who did the work claims, the next fresh agent rules.
+386. **Agents of a workflow are outside `agents.max_online`**: that limit is about the owner's own agents. They turn nobody
+     off and are turned off only by their workflow; all workflows together run 64 at most.
+
+Taken while the parts were put together:
+
+387. **What the owner always allows the orchestrator, its workers may too** (approvals of scope Agent are copied when a
+     worker gets its task), so he is not asked once for each of forty.
+388. **Heavy commands of workflow agents take turns, nobody else's do.** Claude Code runs its commands itself, so it waits in
+     its permission request, and its slot comes back when it leaves the tool or after a time limit.
+389. **sub-zero ends no process for an agent's share while the tree is under 85 % of its budget.** Above a share of the cores
+     a process only gets a lower priority: a build in a swarm is not killed while the Mac has room.
+390. **The owner's number for one workflow wins** over its plan and over the setting. Uncommitted edits of the orchestrator
+     refuse its own changes that start agents, but not a decision of the owner, who may not know of them.
+391. **Unread workers stay folded** under their orchestrator unless the owner has opened them before: every message of a
+     worker is unread, so nothing would fold. The open room and one that asks for something stay visible.
+392. **While mlcd stops, nothing is concluded** and no agent is written down as off, so the next mlcd finds the swarm as it
+     was. The lock of the data dir is released explicitly, because a process being started holds a copy of it.
+393. **The workflow tools are offered only to agents on Pragma.** Every other agent's tool list stays as it was.

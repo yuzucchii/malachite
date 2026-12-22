@@ -836,6 +836,37 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
     `agents.spawn.{enabled,max_depth,max_children,max_live}`, `catalog.refresh`, `search.provider`, `search.fetch`,
     `providers.<slug>.base_url`, `capabilities.{vision_helper,audio_helper,file_text}`,
     `usage.{caps,pause_on_warning,pause_at_pct}`.
+* The workflow engine (`workflow.rs` + `workflow/`, docs/specs/pragma-engine.md; DECISIONS 380-393): the swarms an agent
+  on Pragma starts with `run_workflow`, or a person with `mlc workflow start`. The rules (what waits for what, who
+  reviews, what a failure does) are pure functions in `mlc_protocol::workflow`, the words are written by
+  `mlc_agent::swarm`; the engine carries them out. One loop per workflow looks at the record, the agents and the
+  repository, does the next thing and looks again. It never decides from the event that woke it, so doing a look twice
+  changes nothing and a restart goes on where it was.
+
+  | file | holds |
+  |---|---|
+  | `workflow.rs` | entry points, registry of running workflows, the record, starting and steering |
+  | `workflow/run.rs` | the loop, starting tasks, the end, the report's delivery |
+  | `workflow/hands.rs` | running agents watched: states, clocks, nudges, faults and what comes next, release |
+  | `workflow/judge.rs` | a report judged: what changed, the task's `check` (3 at once) |
+  | `workflow/changes.rs` | what a branch changed: files, counts, a diff as a file |
+  | `workflow/reviews.rs` | glue of `mlc_protocol::workflow::review`; the form and the check of `finish_task` |
+  | `workflow/land.rs` | merges into the orchestrator's branch, one at a time |
+  | `workflow/ask.rs` | questions to the orchestrator, reminders, then the owner |
+  | `workflow/room.rs` | room for another agent, the ramp, a provider that does not answer |
+  | `workflow/pause.rs` | pause and resume, budget, full disk |
+
+  * The record is the setting `workflow.<id>`, written before every action that must not happen twice; the living plan has
+    its own key, `workflow_spec.<id>`, written only when it changed, before the record. `Event::WorkflowChanged` tells
+    clients at most every 250 ms.
+  * `build_slots.rs`: heavy commands (cargo, xcodebuild, npm builds…) of workflow agents and their checks take turns,
+    first come first served; `agents.pragma.builds`, else a number from cores and memory. A chat agent waits in
+    `DaemonEnv::exec` before the command's timeout begins, Claude Code in the answer to its permission request. An agent
+    has at most one slot. Other agents of the owner never wait.
+  * `mac.rs`: what this Mac has left (memory, disk, cores, RAM) behind the trait `Mac`, readings kept 2 s; one that
+    cannot be taken holds nothing up. `DaemonConfig::with_data_dir` (tests) uses `RoomyMac`, which always has room; a test
+    about room sets `DaemonConfig::mac`, and the engine's clocks with `DaemonConfig::swarm`.
+  * Settings: `agents.pragma.{max_parallel,max_agents,budget_usd,review_rounds,builds}`. Tests: `tests/workflow_*.rs`.
 
 ### mlc-cli — `mlc`
 `mlc subzero install|uninstall|status` (the LaunchAgent; the user runs it), `mlc sz …` (processes, budget,
