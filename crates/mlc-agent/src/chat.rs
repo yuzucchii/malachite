@@ -5,6 +5,7 @@ use crate::actor::{ActorUi, Core, UserInput};
 use crate::env::AgentCtx;
 use crate::prompt::{is_coordinator, PromptOptions};
 use crate::{compaction, guard, inject, limits};
+use crate::skill_names::MEDIA_TOOLS;
 use crate::tools::perceive::{self, Routes};
 use crate::tools::{agent_tool_defs_for, first_line, run_tool};
 use crate::writer::{CancelToken, MessageWriter};
@@ -12,6 +13,7 @@ use futures::StreamExt;
 use mlc_llm::{estimate_tokens, ChatBackend, ChatEvent, ChatRequest, Content, LlmError, MediaInput, Role, Turn, Usage};
 use crate::env::{GeneratedMedia, ReplyState};
 use mlc_protocol::capability::{Capability, Resolution};
+use mlc_protocol::media::{input_kind, InputKind};
 use mlc_protocol::skills::hold;
 use mlc_protocol::{AgentId, AgentState, Author, EffectiveTuning, Message, MessageId, MessageStatus, Part, ToolDef};
 use std::collections::HashMap;
@@ -216,6 +218,38 @@ fn push_text(content: &mut Vec<Content>, t: &str) {
     }
 }
 
+/// How the line that stands for a file the model made starts and ends ([`close_with_files`]).
+const MADE_START: &str = "[Malachite: ";
+const MADE_END: &str = "; that request is finished. This line is a record, not an answer: a new request needs a new file.]";
+
+/// End an answer that made files: the turns never carry a file the model made, so without a word about it its request
+/// looks unanswered and the model carries it out again. The words say so at the end of the answer's text (in front of
+/// its tool calls), the same live and reloaded. An answer that is only a copy of such a line made nothing: it is
+/// dropped, so its request stays open.
+fn close_with_files(content: &mut Vec<Content>, made: &mut Vec<String>) {
+    let copied = |t: &str| t.starts_with(MADE_START) && t.ends_with(MADE_END) && !t.contains('\n');
+    content.retain(|c| !matches!(c, Content::Text { text } if copied(text.trim())));
+    if made.is_empty() {
+        return;
+    }
+    let were = if made.len() == 1 { "was" } else { "were" };
+    let record = format!("{MADE_START}{} {were} made and sent for the request above{MADE_END}", std::mem::take(made).join(", "));
+    let at = content.iter().position(|c| matches!(c, Content::ToolCall { .. })).unwrap_or(content.len());
+    match at.checked_sub(1).and_then(|i| content.get_mut(i)) {
+        Some(Content::Text { text }) => {
+            text.push_str("\n\n");
+            text.push_str(&record);
+        }
+        _ => content.insert(at, Content::Text { text: record }),
+    }
+}
+
+/// A model that makes images and cannot call tools (unknown: no). It takes every picture and request in front of it as
+/// something to draw, so a request that brings its own pictures goes to it alone.
+fn only_makes_images(eff: &EffectiveTuning) -> bool {
+    eff.capabilities.as_ref().is_some_and(|c| c.no_tools() && c.is_native(Capability::ImageOut))
+}
+
 pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, cancel: CancelToken, queued: &[MessageId]) {
     let ctx0 = core.ctx();
     let window = st.window(core).await;
@@ -264,6 +298,9 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
 
     let turn = user_turn(core, st, &mut w, &ctx0, &input, &routes, &cancel).await;
     st.transcript.push(turn);
+    // Where the request starts when it goes without the turns before it (they stay in the transcript).
+    let brings_images = input.attachments.iter().any(|a| input_kind(&a.mime, &a.name) == InputKind::Image);
+    let alone = (brings_images && only_makes_images(&eff)).then(|| st.transcript.len() - 1);
 
     let tools = guard::tools_for(&eff, agent_tool_defs_for(&*core.env, &ctx0, false));
     let role = if coordinator { Some(core.env.coordinator_prompt(&ctx0).await) } else { None };
@@ -322,8 +359,9 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
 
         // Compaction at the threshold (a share of the window, at most `compaction::WORKING_SET_CAP`): old tool outputs
         // are trimmed first (no model call); the older part is summarized only when that does not leave room.
+        // A request that goes alone has nothing older to make smaller.
         let est = estimate_tokens(&system) as u64 + compaction::estimate_turns(&st.transcript) + tools_tokens;
-        if compaction::due(&eff, est, st.last_prompt_tokens, window) {
+        if alone.is_none() && compaction::due(&eff, est, st.last_prompt_tokens, window) {
             let saved = compaction::trim_tool_results(&mut st.transcript, &eff);
             compaction::note_trimmed(&mut st.compaction, saved);
             let prompt = est.max(st.last_prompt_tokens);
@@ -338,7 +376,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         let req = ChatRequest {
             model: model.clone(),
             system,
-            turns: st.transcript.clone(),
+            turns: st.transcript[alone.unwrap_or(0)..].to_vec(),
             tools: tools.clone(),
             reasoning_effort: mlc_protocol::reasoning::request_effort(effort.as_deref()).map(str::to_string),
             max_output_tokens: None,
@@ -358,7 +396,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         }
         let mut stream = match started {
             Ok(s) => s,
-            Err(LlmError::ContextOverflow(_)) if !overflow_retried => {
+            Err(LlmError::ContextOverflow(_)) if !overflow_retried && alone.is_none() => {
                 overflow_retried = true;
                 st.last_prompt_tokens = u64::MAX / 2;
                 continue;
@@ -384,6 +422,8 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
 
         let mut content: Vec<Content> = vec![];
         let mut calls: Vec<(String, String, String)> = vec![];
+        // Names of the files the model made in this step.
+        let mut made: Vec<String> = vec![];
         let mut streamed_reasoning = false;
         let mut stream_err: Option<LlmError> = None;
         let mut was_cancelled = false;
@@ -430,8 +470,9 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
                         st.limits.observe(&provider, &meter);
                         core.env.record_meter(&ctx0, meter).await;
                     }
-                    // A file the model produced: stored and shown as an attachment of this message. It never enters the
-                    // conversation text or the turns (the model cannot read it back, and it would not survive masking).
+                    // A file the model produced: stored and shown as an attachment of this message. The file never
+                    // enters the turns (the model cannot read it back, and it would not survive masking), only a line
+                    // that says it was made ([`close_with_files`]).
                     ChatEvent::Media { mime, name, data } => {
                         if generated >= mlc_protocol::media::MAX_ITEMS_PER_REPLY {
                             continue;
@@ -439,11 +480,14 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
                         generated += 1;
                         match core.env.store_media(&ctx0, GeneratedMedia { mime, name, data }).await {
                             Ok(attachment) => {
+                                made.push(attachment.name.clone());
                                 w.push(Part::Attachment { attachment });
                             }
                             Err(e) => {
                                 tracing::warn!("storing generated media failed: {e:#}");
-                                w.text("\n\n_(A file the model produced could not be saved.)_");
+                                const UNSAVED: &str = "\n\n_(A file the model produced could not be saved.)_";
+                                w.text(UNSAVED);
+                                push_text(&mut content, UNSAVED);
                             }
                         }
                     }
@@ -451,6 +495,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
             }
         }
         drop(stream);
+        close_with_files(&mut content, &mut made);
 
         if !was_cancelled
             && let Some(e) = &stream_err
@@ -876,8 +921,15 @@ fn own_message_turns(m: &Message, turns: &mut Vec<Turn>) {
     let mut in_results = false;
     // The path of each `read_file` call, for the note on a file it showed the model (which is not sent again).
     let mut read_paths: HashMap<String, String> = HashMap::new();
+    // Files the model made since its last call, and whose the next files are: those right after the result of a media
+    // tool are that tool's (its result speaks of them), any other the model made itself.
+    let mut made: Vec<String> = vec![];
+    let mut media_calls: Vec<&str> = vec![];
+    let mut tool_files = false;
+    let mut last_was_file = false;
 
-    fn flush_asst(turns: &mut Vec<Turn>, asst: &mut Vec<Content>) {
+    fn flush_asst(turns: &mut Vec<Turn>, asst: &mut Vec<Content>, made: &mut Vec<String>) {
+        close_with_files(asst, made);
         if !asst.is_empty() { turns.push(Turn { role: Role::Assistant, content: std::mem::take(asst) }); }
     }
     fn flush_results(turns: &mut Vec<Turn>, results: &mut Vec<Content>, pending: &mut Vec<String>) {
@@ -888,20 +940,35 @@ fn own_message_turns(m: &Message, turns: &mut Vec<Turn>) {
     }
 
     for p in &m.parts {
+        let after_file = std::mem::replace(&mut last_was_file, matches!(p, Part::Attachment { .. }));
         match p {
             Part::Text { text } => {
                 if text.is_empty() { continue; }
+                // A caption comes before the tool's files; text after them is the model's next step.
+                tool_files &= !after_file;
                 if in_results || !pending.is_empty() {
-                    flush_asst(turns, &mut asst);
+                    flush_asst(turns, &mut asst, &mut made);
                     flush_results(turns, &mut results, &mut pending);
                     in_results = false;
                 }
                 push_text(&mut asst, text);
             }
+            Part::Attachment { attachment } if !tool_files => {
+                if in_results || !pending.is_empty() {
+                    flush_asst(turns, &mut asst, &mut made);
+                    flush_results(turns, &mut results, &mut pending);
+                    in_results = false;
+                }
+                made.push(attachment.name.clone());
+            }
             Part::ToolCall { call_id, name, input } => {
                 if in_results {
                     flush_results(turns, &mut results, &mut pending);
                     in_results = false;
+                }
+                tool_files = false;
+                if MEDIA_TOOLS.contains(&name.as_str()) {
+                    media_calls.push(call_id);
                 }
                 let arguments = match input {
                     serde_json::Value::String(s) => s.clone(),
@@ -919,9 +986,10 @@ fn own_message_turns(m: &Message, turns: &mut Vec<Turn>) {
                 let Some(pos) = pending.iter().position(|p| p == call_id) else { continue };
                 pending.remove(pos);
                 if !in_results {
-                    flush_asst(turns, &mut asst);
+                    flush_asst(turns, &mut asst, &mut made);
                     in_results = true;
                 }
+                tool_files = !*is_error && media_calls.contains(&call_id.as_str());
                 // A file `read_file` showed the model went with that request only: say so, as the live turn did.
                 let output = match read_paths.get(call_id) {
                     Some(path) if !*is_error => perceive::replayed_result(output, Some(&format!("read_file {path}"))).unwrap_or_else(|| output.clone()),
@@ -932,7 +1000,7 @@ fn own_message_turns(m: &Message, turns: &mut Vec<Turn>) {
             _ => {}
         }
     }
-    flush_asst(turns, &mut asst);
+    flush_asst(turns, &mut asst, &mut made);
     flush_results(turns, &mut results, &mut pending);
 }
 
@@ -1077,6 +1145,47 @@ mod tests {
         let note = "[Attached: shot.png (PNG, 2.0 KB), handle attachment:att_3f9a12bc45de; not shown again, read_file it to look at it]";
         assert_eq!(t[0], Turn::user(note));
         assert_eq!(t[1], Turn::user(format!("[Message from agent {other}]\nmine\n\n{note}")));
-        assert_eq!(t[2], Turn::assistant("made it"), "the agent's own files are not notes to itself");
+        let record = "[Malachite: shot.png was made and sent for the request above; that request is finished. This line is a record, not an answer: a new request needs a new file.]";
+        assert_eq!(t[2], Turn::assistant(format!("made it\n\n{record}")), "the agent's own files are said to be made, without a handle");
+
+        // The files of a media tool are its result's business; one the model makes in the step after it is not.
+        let file = || Part::Attachment { attachment: msgs[0].parts.iter().find_map(|p| if let Part::Attachment { attachment } = p { Some(attachment.clone()) } else { None }).unwrap() };
+        let sent = |tail: Vec<Part>| {
+            let mut parts = vec![
+                Part::ToolCall { call_id: "s".into(), name: "send_media".into(), input: serde_json::json!({"path": "a.png"}) },
+                Part::ToolResult { call_id: "s".into(), output: "Sent.".into(), is_error: false },
+                Part::Text { text: "caption".into() },
+                file(),
+            ];
+            parts.extend(tail);
+            transcript_from_history(&[msg(Author::Agent(me), parts)], me, false, &[])
+        };
+        assert_eq!(sent(vec![])[2..], [Turn::assistant("caption")]);
+        assert_eq!(sent(vec![Part::Text { text: "; mine:".into() }, file()])[2..], [Turn::assistant(format!("caption; mine:\n\n{record}"))]);
+        let listed = |tail: Vec<Part>| {
+            let mut parts = vec![
+                Part::ToolCall { call_id: "l".into(), name: "list_dir".into(), input: serde_json::json!({}) },
+                Part::ToolResult { call_id: "l".into(), output: "a".into(), is_error: false },
+            ];
+            parts.extend(tail);
+            transcript_from_history(&[msg(Author::Agent(me), parts)], me, false, &[])
+        };
+        assert_eq!(listed(vec![file()])[2..], [Turn::assistant(record)]);
+    }
+
+    #[test]
+    fn a_copied_record_is_not_an_answer() {
+        let mut content = vec![Content::Text { text: "a cat".into() }];
+        close_with_files(&mut content, &mut vec!["1.png".into(), "2.png".into()]);
+        let Content::Text { text } = &content[0] else { panic!() };
+        let record = text.strip_prefix("a cat\n\n").unwrap().to_string();
+        assert!(record.starts_with("[Malachite: 1.png, 2.png were made and sent"), "{record}");
+        let mut copy = vec![Content::Text { text: format!(" {record}\n") }];
+        close_with_files(&mut copy, &mut vec![]);
+        assert!(copy.is_empty(), "nothing was made: the request stays open");
+        // Words around it are an answer.
+        let mut quoted = vec![Content::Text { text: format!("It says: {record}") }];
+        close_with_files(&mut quoted, &mut vec![]);
+        assert_eq!(quoted.len(), 1);
     }
 }

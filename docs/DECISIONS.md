@@ -1752,3 +1752,7 @@ first design. Numbers 200 and up are reserved for the providers work.
      fullscreen does not reset them; a wide CSV preview pans to its last column and an image at 100 % to its edges.
 378. **Layout tests share helpers** (`mlc_ui_kit::sweep`, `test_scene`, feature `test-support`): they check the first frame
      after a resize as well as the settled one. Everything here was checked headless only.
+379. **An image model draws the current request, not an old one** (2026-12-21). An answer that was only a file left no
+     turn, so the model saw the old request as unanswered and carried it out with the new reference. Now every answer
+     that made files ends with a line saying so, live and reloaded; and a model that makes images and is known to have
+     no tools gets a request with its own images alone (the transcript keeps the rest; no compaction on such a turn).

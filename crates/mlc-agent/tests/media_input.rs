@@ -689,3 +689,143 @@ async fn the_chordinator_in_the_chat_loop_is_told_a_worker_can_look_again() {
     );
     agent.stop().await;
 }
+
+// ─────────────────────────── a model that makes images ───────────────────────
+
+const HORNS: &str = "Make one image. Draw a pair of small curled lamb horns";
+const KIMONO: &str = "use the reference: only the body and the kimono";
+const HORNS_MADE: &str =
+    "[Malachite: image-1.jpg was made and sent for the request above; that request is finished. This line is a record, not an answer: a new request needs a new file.]";
+
+/// What the daemon resolves for a model that writes text and images.
+fn image_maker(tools: Option<bool>) -> ResolvedCapabilities {
+    let both = || vec!["text".to_string(), "image".to_string()];
+    let caps = ModelCaps { tools, vision: true, input_modalities: both(), output_modalities: both(), ..Default::default() };
+    resolve(&ProviderId::Custom("mock".into()), &caps, &HarnessServices::default())
+}
+
+fn makes(name: &str) -> Vec<ChatEvent> {
+    vec![ChatEvent::Media { mime: "image/jpeg".into(), name: Some(name.into()), data: vec![0xff, 0xd8, 0xff, 1] }, done(StopReason::EndTurn)]
+}
+
+/// The owner's room: another agent asks for horns, the answer is a file without a word. Then `next` with `files`.
+/// Returns the requests; `reload`: the first exchange comes from the stored messages.
+async fn after_the_horns(caps: ResolvedCapabilities, reload: bool, next: &str, files: &[(&str, u32)]) -> (AgentId, Vec<ChatRequest>) {
+    let mut h = harness();
+    on_model(&mut h, "mock-vision");
+    *h.env.media.caps.lock() = Some(caps);
+    let other = AgentId::new();
+    let atts: Vec<Attachment> = files.iter().map(|(n, w)| h.env.media.attach(n, "image/png", &png(*w, 100))).collect();
+    let mut scripts = vec![makes("image-1.jpg"), makes("image-2.jpg")];
+    if reload {
+        let made = h.env.media.attach("image-1.jpg", "image/jpeg", &[0xff, 0xd8, 0xff, 1]);
+        for (author, parts) in [(Author::Agent(other), vec![Part::Text { text: HORNS.into() }]), (Author::Agent(h.info.id), vec![Part::Attachment { attachment: made }])] {
+            let m = Message {
+                id: MessageId::new(),
+                category: h.info.category,
+                room: h.info.room,
+                author,
+                created_ms: 1,
+                parts,
+                status: MessageStatus::Complete,
+                place: Default::default(),
+            };
+            h.env.messages.lock().push(m);
+        }
+        scripts.remove(0);
+    }
+    let chat = Arc::new(ScriptedChat::new(scripts));
+    let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
+    if !reload {
+        let mentioned_by = MentionedBy { author: Author::Agent(other), message: MessageId::new(), room: h.info.room, mentioned: vec![], role: MentionRole::Addressed, memory: vec![] };
+        assert!(agent.send(AgentCommand::Deliver { delivery: Delivery { text: HORNS.into(), mentioned_by, attachments: vec![] }, room_label: None }));
+        assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    }
+    deliver(&agent, &h.info, next, atts);
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    agent.stop().await;
+    (other, requests(&chat))
+}
+
+#[tokio::test]
+async fn an_image_model_gets_a_request_with_its_own_picture_alone() {
+    for reload in [false, true] {
+        let (_, reqs) = after_the_horns(image_maker(Some(false)), reload, KIMONO, &[("ref.png", 832)]).await;
+        let turns = &reqs.last().unwrap().turns;
+        assert_eq!(turns.len(), 1, "reload {reload}: {turns:?}");
+        let t = text_of(&turns[0]);
+        assert!(t.starts_with(KIMONO) && t.contains("[Attached: ref.png (PNG 832x100, 32 B), shown below;"), "{t}");
+        assert_eq!(media_of(&turns[0]).iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["ref.png"]);
+    }
+}
+
+#[tokio::test]
+async fn several_references_are_each_named_in_the_request() {
+    let (_, reqs) = after_the_horns(image_maker(Some(false)), false, KIMONO, &[("body.png", 300), ("kimono.png", 400)]).await;
+    let turns = &reqs[1].turns;
+    assert_eq!(turns.len(), 1, "{turns:?}");
+    let t = text_of(&turns[0]);
+    assert!(t.contains("[Attached: body.png (PNG 300x100, 32 B), shown below;") && t.contains("[Attached: kimono.png (PNG 400x100, 32 B), shown below;"), "{t}");
+    assert_eq!(media_of(&turns[0]).iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["body.png", "kimono.png"]);
+}
+
+#[tokio::test]
+async fn a_follow_up_without_a_picture_keeps_the_words_and_the_old_request_is_closed() {
+    let mut seen = vec![];
+    for reload in [false, true] {
+        let (other, reqs) = after_the_horns(image_maker(Some(false)), reload, "make it bluer", &[]).await;
+        let turns = reqs.last().unwrap().turns.clone();
+        let asked = Turn::user(format!("[Message from agent {other}]\n{HORNS}"));
+        assert_eq!(turns, [asked, Turn::assistant(HORNS_MADE), Turn::user("make it bluer")], "reload {reload}");
+        seen.push(turns[1..].to_vec());
+    }
+    assert_eq!(seen[0], seen[1], "the same words live and reloaded");
+}
+
+#[tokio::test]
+async fn a_model_with_tools_or_unknown_tools_keeps_the_conversation() {
+    for tools in [Some(true), None] {
+        let (_, reqs) = after_the_horns(image_maker(tools), false, KIMONO, &[("ref.png", 832)]).await;
+        let turns = &reqs[1].turns;
+        assert_eq!(turns.len(), 3, "{turns:?}");
+        assert_eq!(turns[1], Turn::assistant(HORNS_MADE));
+        assert_eq!(media_of(&turns[2]).len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_text_model_without_tools_keeps_the_conversation_as_it_was() {
+    let mut h = harness();
+    on_model(&mut h, "mock-vision");
+    let caps = ModelCaps { tools: Some(false), vision: true, input_modalities: vec!["text".into(), "image".into()], output_modalities: vec!["text".into()], ..Default::default() };
+    *h.env.media.caps.lock() = Some(resolve(&ProviderId::Custom("mock".into()), &caps, &HarnessServices::default()));
+    let shot = h.env.media.attach("shot.png", "image/png", &png(10, 10));
+    let chat = Arc::new(ScriptedChat::new(vec![vec![text("Hello."), done(StopReason::EndTurn)], vec![text("A dot."), done(StopReason::EndTurn)]]));
+    let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
+    agent.user_message("hi");
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    deliver(&agent, &h.info, "what is it?", vec![shot]);
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    let turns = requests(&chat)[1].turns.clone();
+    assert_eq!(turns[..2], [Turn::user("hi"), Turn::assistant("Hello.")]);
+    assert_eq!((turns.len(), media_of(&turns[2]).len()), (3, 1));
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn an_answer_that_failed_without_a_file_is_not_called_finished() {
+    let mut h = harness();
+    on_model(&mut h, "mock-vision");
+    *h.env.media.caps.lock() = Some(image_maker(Some(false)));
+    let m = |author, parts, status| Message { id: MessageId::new(), category: h.info.category, room: h.info.room, author, created_ms: 1, parts, status, place: Default::default() };
+    let asked = m(Author::Human, vec![Part::Text { text: HORNS.into() }], MessageStatus::Complete);
+    let failed = m(Author::Agent(h.info.id), vec![], MessageStatus::Failed { error: "refused".into() });
+    let cancelled = m(Author::Agent(h.info.id), vec![], MessageStatus::Cancelled);
+    h.env.messages.lock().extend([asked, failed, cancelled]);
+    let chat = Arc::new(ScriptedChat::echo());
+    let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
+    agent.user_message("again");
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    assert_eq!(requests(&chat)[0].turns, [Turn::user(HORNS), Turn::user("again")]);
+    agent.stop().await;
+}
