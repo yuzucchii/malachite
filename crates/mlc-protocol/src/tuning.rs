@@ -293,6 +293,18 @@ pub struct SpawnChild {
 pub const MAX_REQUEST_FILES: usize = 8;
 /// Most variants of one image request.
 pub const MAX_VARIANTS: u8 = 4;
+/// What a request to an image agent says about version `k` of `n`.
+pub fn version_line(k: u8, n: u8) -> String { format!("Version {k} of {n}: make it differ from the earlier versions.") }
+
+/// The `(k, n)` of the [`version_line`] in a request.
+pub fn version_in(text: &str) -> Option<(u8, u8)> {
+    text.lines().find_map(|l| {
+        let (k, n) = l.strip_prefix("Version ")?.split_once(':')?.0.split_once(" of ")?;
+        let (k, n) = (k.parse().ok()?, n.parse().ok()?);
+        (l == version_line(k, n)).then_some((k, n))
+    })
+}
+
 /// How long `ask_child` waits for a report by default, in seconds.
 pub const ASK_WAIT_DEFAULT_S: u32 = 600;
 /// The longest `ask_child` may wait, in seconds.
@@ -652,6 +664,13 @@ impl TimeoutSetting {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_version_of_a_request_is_read_back() {
+        assert_eq!(version_in(&format!("Request 2 from @kit: a hat\n\n{}\n\nAttached: a.png", version_line(2, 3))), Some((2, 3)));
+        assert_eq!(version_in("Version 2 of 3: the final one"), None);
+        assert_eq!(version_in("a hat"), None);
+    }
 
     #[test]
     fn timeout_settings_parse() {

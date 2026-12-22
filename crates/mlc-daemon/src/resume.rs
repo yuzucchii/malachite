@@ -8,8 +8,10 @@
 //! What an agent was told in the system's name (this "continue", a workflow's report, a merge that waits) is kept as
 //! `agent.<id>.notices`: a chat agent's conversation is rebuilt from its room, where such a message looks like any
 //! notice for people ([`notices`]), and the workflow engine reads there whether its report was taken ([`taken_at`]).
+//! What a chat agent was asked, and whether it finished it, is kept as `agent.<id>.asks` ([`save_requests`]).
 
 use crate::core::Core;
+use mlc_protocol::usage::CUT_SHORT_NOTICE as CONTINUE;
 use mlc_protocol::{AgentId, AgentState, Author, Event, Message, MessageId, MessageStatus, Millis, Part, now_ms};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -18,11 +20,6 @@ use std::sync::Arc;
 const KEY: &str = "restart.cut_short";
 /// System messages remembered per agent (older ones have left the part of the room a conversation is rebuilt from).
 const MAX_NOTICES: usize = 200;
-
-/// What a cut-short agent is told when it is back.
-pub(crate) const CONTINUE: &str = "Malachite restarted while you were working, so your last turn was cut short. \
-Continue where you stopped; do not repeat finished steps. A command that was waiting for the owner's approval was \
-cancelled: ask again if you still need it.";
 
 fn mid_turn(s: &AgentState) -> bool {
     matches!(s, AgentState::Thinking | AgentState::RunningTool { .. } | AgentState::AwaitingPermission { .. })
@@ -152,8 +149,30 @@ pub(crate) fn taken_at(core: &Core, agent: AgentId, message: MessageId) -> Optio
     read_notices(core, agent).iter().find(|n| n.message == message && n.ms > 0).map(|n| n.ms)
 }
 
+fn requests_key(agent: AgentId) -> String { format!("agent.{agent}.asks") }
+
+/// What `agent` was asked and what became of it, as its loop writes it down (`mlc-agent` `asks.rs`): a request that is
+/// cut brings its files again when it goes on.
+pub(crate) fn save_requests(core: &Core, agent: AgentId, requests: String) {
+    if let Err(e) = core.store.set_setting(&requests_key(agent), &serde_json::Value::String(requests)) {
+        tracing::warn!("agent {agent:?}: could not remember what it was asked: {e}");
+    }
+}
+
+pub(crate) fn load_requests(core: &Core, agent: AgentId) -> Option<String> {
+    core.store.get_setting(&requests_key(agent)).ok().flatten()?.as_str().map(str::to_string)
+}
+
+/// The conversation of `agent` was cleared.
+pub(crate) fn forget_requests(core: &Core, agent: AgentId) {
+    if let Err(e) = core.store.delete_setting(&requests_key(agent)) {
+        tracing::debug!("forget what agent {agent:?} was asked: {e}");
+    }
+}
+
 /// The agent is gone.
 pub(crate) fn forget(core: &Core, agent: AgentId) {
+    forget_requests(core, agent);
     if let Err(e) = core.store.delete_setting(&notices_key(agent)) {
         tracing::debug!("forget what agent {agent:?} was told: {e}");
     }

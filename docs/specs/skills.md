@@ -586,8 +586,24 @@ Then the planner (package L2, `mlc-policy/src/media.rs`, pure: `plan(input_head,
   an error event, not a half image.
 * **Agent loop**: `ChatEvent::Media` -> `env.store_media(ctx, GeneratedMedia)` -> `Part::Attachment` pushed into the turn's
   message; the file never enters the turns. A line at the end of the answer says it was made and that the request is
-  finished (`close_with_files`, the same live and reloaded). A model that makes images and has no tools gets a request
-  that brings its own images without the turns before it; in any other request, one that got no answer is marked closed.
+  finished (`close_with_files`, the same live and reloaded). What goes to a model that makes images and has no tools is
+  chosen per request (`chat.rs` `Plan`):
+  * A request that brings its own images goes without the turns before it, with only those.
+  * A request that brings none goes with the conversation (an earlier one that got no answer is marked closed) and
+    with the picture it is about, in the current turn and named there: the newest one the model made, all of them when
+    the answer had several or came in versions (`ask_child` `variants`), each with its number. Every version of one
+    request starts from the same picture. The person's own reference goes instead when it is newer than every picture.
+    "It" is the newest picture in the room for a person, and the newest one it was given for an agent that asks.
+* **A request that was not finished** (`asks.rs`, every chat model): paused by a rate limit, a usage hold, a cap or a
+  dropped connection, stopped, failed, or cut by a restart of mlcd. The turn that goes on with it (the system's
+  "continuing", or the next message of the person or agent that asked) brings its files again, within the usual
+  limits, new files first; also its words when the conversation has lost them (compaction, a request from another
+  room). A finished request's files are never sent again. To a model that only makes images it goes alone: its words,
+  its files and what was said to go on, in one turn; several cut ones one after the other. Which requests are
+  unfinished, and the pictures made, is stored per agent (`agent.<id>.asks`, `AgentEnv::save_requests`) when a turn
+  begins and ends; a deleted message takes its files with it, `ClearRoom` all of them. A file that goes along again
+  cannot make every later message fail: after the provider refused the request itself (400, 413, 415, 422) twice in a
+  row (once, for a model with tools, which can `read_file` it) the files so far are not sent again.
 * Image/audio **generation through dedicated endpoints** (`/images`, `/audio/speech`, `/videos`) and a `generate_media` tool are
   not built today; the spike notes live in the scout summary of the owner's request.
 

@@ -770,13 +770,15 @@ async fn several_references_are_each_named_in_the_request() {
 }
 
 #[tokio::test]
-async fn a_follow_up_without_a_picture_keeps_the_words_and_the_old_request_is_closed() {
+async fn a_follow_up_without_a_picture_keeps_the_words_and_gets_the_last_picture() {
     let mut seen = vec![];
     for reload in [false, true] {
         let (other, reqs) = after_the_horns(image_maker(Some(false)), reload, "make it bluer", &[]).await;
         let turns = reqs.last().unwrap().turns.clone();
         let asked = Turn::user(format!("[Message from agent {other}]\n{HORNS}"));
-        assert_eq!(turns, [asked, Turn::assistant(HORNS_MADE), Turn::user("make it bluer")], "reload {reload}");
+        assert_eq!(turns[..2], [asked, Turn::assistant(HORNS_MADE)], "reload {reload}");
+        assert_eq!((turns.len(), media_of(&turns[2]).iter().map(|m| m.name.as_str()).collect::<Vec<_>>()), (3, vec!["image-1.jpg"]), "reload {reload}");
+        assert!(text_of(&turns[2]).starts_with("make it bluer\n\n[Attached: image-1.jpg, the last picture you made here."), "{turns:?}");
         seen.push(turns[1..].to_vec());
     }
     assert_eq!(seen[0], seen[1], "the same words live and reloaded");

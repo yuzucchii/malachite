@@ -692,6 +692,8 @@ struct Pending {
     reply: Option<MessageId>,
     /// Being handed over (the child may be coming online): a stop seen meanwhile is not a failure.
     delivering: bool,
+    /// The child waits for a limit in the middle of the version in hand; what it answers when it goes on counts.
+    paused: bool,
     /// The child was let go: report what there is.
     abandoned: bool,
     saved: Vec<SavedFile>,
@@ -793,7 +795,7 @@ fn attached_line(files: &[Attachment]) -> String {
 fn request_text(p: &Pending, k: u8) -> String {
     let me = at_name(&p.parent_name);
     let head = if p.first { format!("Task from {me}: ") } else { format!("Request {} from {me}: ", p.n) };
-    let version = if p.opts.variants > 1 { format!("\n\nVersion {k} of {}: make it differ from the earlier versions.", p.opts.variants) } else { String::new() };
+    let version = if p.opts.variants > 1 { format!("\n\n{}", mlc_protocol::tuning::version_line(k, p.opts.variants)) } else { String::new() };
     format!("{head}{}{version}{}\n\n{}", p.opts.text, attached_line(&p.opts.files), media_suffix(&me))
 }
 
@@ -878,6 +880,7 @@ async fn ask_media(core: &Arc<Core>, parent: &AgentInfo, child: &AgentInfo, opts
         asked: None,
         reply: None,
         delivering: false,
+        paused: false,
         abandoned: false,
         saved: Vec::new(),
         attachments: Vec::new(),
@@ -906,6 +909,7 @@ async fn ask_media(core: &Arc<Core>, parent: &AgentInfo, child: &AgentInfo, opts
         Some((report, text)) => Asked { info: waited_info(report.child.clone(), &report, text), report },
         None => {
             let mut report = empty_report(fresh_info(core, child), n);
+            let mut why = format!("Not finished after {secs} s: {} is still on request {n}", at_name(&child.spec.name));
             if let Some(p) = LEDGER.lock().get(&child.id).and_then(|q| q.iter().find(|p| p.n == n)) {
                 report.files = p.saved.clone();
                 report.attachments = p.attachments.clone();
@@ -914,11 +918,11 @@ async fn ask_media(core: &Arc<Core>, parent: &AgentInfo, child: &AgentInfo, opts
                 // Versions not answered yet: the one in hand (if any) and those not handed over.
                 let answered = p.sent.saturating_sub(u8::from(p.asked.is_some()));
                 report.pending = p.opts.variants.saturating_sub(answered).max(1);
+                if p.paused {
+                    why = format!("Not finished: {} waits for a limit of its provider and goes on with request {n} by itself", at_name(&child.spec.name));
+                }
             }
-            let text = format!(
-                "Not finished after {secs} s: {} is still on request {n}; its report will come as a message.",
-                at_name(&child.spec.name)
-            );
+            let text = format!("{why}; its report will come as a message.");
             Asked { info: ChildInfo { status: "working".into(), summary: Some(text), ..report.child.clone() }, report }
         }
     }
@@ -1011,15 +1015,17 @@ fn note_reply(core: &Core, m: &Message) {
     // The turn that wrote it answers the actor's current input; none means the turn already ended (a fast model):
     // requests are handed over one at a time, so it was the one in hand.
     let current = core.agent_rt(child).and_then(|rt| rt.handle.current_input());
+    let goes_on = current.and_then(|id| core.store.get_message(id).ok().flatten()).is_some_and(|m| m.author == Author::System && mlc_protocol::usage::is_continue_notice(&m.text()));
     let mut l = LEDGER.lock();
     let Some(p) = l.get_mut(&child).and_then(|q| q.front_mut()) else { return };
     if p.room != m.room || p.reply.is_some() || m.text().starts_with(FINISH_PREFIX) {
         return;
     }
     if let Some(asked) = p.asked
-        && (current.is_none() || current == Some(asked))
+        && (current.is_none() || current == Some(asked) || (p.paused && goes_on))
     {
         p.reply = Some(m.id);
+        p.paused = false;
     }
 }
 
@@ -1073,6 +1079,36 @@ fn stalled(core: &Arc<Core>, info: &AgentInfo) {
     }
 }
 
+/// A parent waits for a child that is paused no longer than this; it is told of a longer pause at once.
+const PAUSE_WAIT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The answer `reply` ended at a limit before a file came: the version in hand is not over, the child goes on with it.
+fn paused(core: &Core, child: AgentId, reply: MessageId) -> bool {
+    let Some(left) = crate::usage::goes_on(core, child) else { return false };
+    let mut l = LEDGER.lock();
+    let Some(p) = l.get_mut(&child).and_then(|q| q.front_mut()).filter(|p| p.reply == Some(reply)) else { return true };
+    p.reply = None;
+    p.paused = true;
+    if left.is_none_or(|d| d > PAUSE_WAIT) {
+        p.waiter = None;
+    }
+    true
+}
+
+/// The hold of an agent ended without continuing: an image child does not finish the version in hand.
+pub(crate) fn pause_cancelled(core: &Arc<Core>, child: AgentId) {
+    {
+        let mut l = LEDGER.lock();
+        let Some(p) = l.get_mut(&child).and_then(|q| q.front_mut()).filter(|p| p.paused) else { return };
+        let label = p.label(p.sent);
+        p.failed.push(format!("{label}it was paused at a limit, and the owner ended the pause without continuing"));
+        p.paused = false;
+        p.asked = None;
+    }
+    let core = core.clone();
+    tokio::spawn(async move { advance(&core, child).await });
+}
+
 /// A version is answered (complete, failed or cancelled): save its files under the request's names, note the
 /// words and failures, and move on.
 async fn complete_version(core: Arc<Core>, child: AgentId, reply: MessageId, status: MessageStatus) {
@@ -1090,6 +1126,9 @@ async fn complete_version(core: Arc<Core>, child: AgentId, reply: MessageId, sta
         .as_ref()
         .map(|m| m.parts.iter().filter_map(|p| if let Part::Attachment { attachment } = p { Some(attachment.clone()) } else { None }).collect())
         .unwrap_or_default();
+    if files.is_empty() && status == MessageStatus::Complete && paused(&core, child, reply) {
+        return;
+    }
     let words = msg.as_ref().map(|m| clip(m.text().trim(), MAX_RELAY_CHARS)).unwrap_or_default();
     let mut saved = Vec::new();
     let mut notes = Vec::new();
@@ -1677,6 +1716,10 @@ async fn relay_media(core: Arc<Core>, child: AgentInfo, parent: AgentId, message
         return;
     }
     let files: Vec<Attachment> = msg.parts.iter().filter_map(|p| if let Part::Attachment { attachment } = p { Some(attachment.clone()) } else { None }).collect();
+    if files.is_empty() && msg.status == MessageStatus::Complete && (crate::usage::goes_on(&core, child.id).is_some() || msg.text() == mlc_protocol::usage::NOTHING_LEFT_ANSWER) {
+        // Paused at a limit: the answer is still to come. Or it came before the pause.
+        return;
+    }
     let (dir, root, folder, read_only) = (crate::attachments::dir(&core), parent.workdir.clone(), mention::handle(&child.spec.name), parent.spec.permission_mode == PermissionMode::ReadOnly);
     let to_save = files.clone();
     let saved = tokio::task::spawn_blocking(move || save_files(&dir, &root, &folder, &to_save, read_only)).await.unwrap_or_default();
@@ -2192,7 +2235,8 @@ mod tests {
 
     /// `custom:painter` lists one model, `pic`, that makes images, takes images in and drives no tools; every answer
     /// is a file and a line of text. The line says what it was shown ("saw 2 images: a.png, b.png") when its last
-    /// user turn carried files; "jpeg" in the prompt gets a JPEG, "slowly" an answer after 1.5 s, "break" a failure.
+    /// user turn carried files; "jpeg" in the prompt gets a JPEG, "slowly" an answer after 1.5 s, "break" a failure; the first
+    /// request that says "drops" loses its connection.
     /// It keeps the turns of every request.
     #[derive(Default)]
     struct Painter(Arc<parking_lot::Mutex<Vec<Vec<mlc_llm::Turn>>>>);
@@ -2222,6 +2266,9 @@ mod tests {
             let media: Vec<String> = last.map(|t| t.content.iter().filter_map(|c| if let mlc_llm::Content::Media(m) = c { Some(format!("{} ({})", m.name, m.mime)) } else { None }).collect()).unwrap_or_default();
             if said("slowly") {
                 tokio::time::sleep(Duration::from_millis(1500)).await;
+            }
+            if said("drops") && self.0.lock().iter().filter(|r| format!("{r:?}").contains("drops")).count() == 1 {
+                return Err(mlc_llm::LlmError::Transport("connection reset by peer".into()));
             }
             if said("break") {
                 return Err(mlc_llm::LlmError::Http { status: 400, body: "the painter broke".into() });
@@ -2375,7 +2422,10 @@ mod tests {
         assert!(failed.files.is_empty(), "{failed:?}");
         ask_child(&f.core, &c, req("pix", "A pear, please.")).await.unwrap();
         let turns = seen.lock().last().unwrap().clone();
-        assert!(words(turns.last().unwrap()).contains("A pear, please.") && turns.iter().all(|t| files(t).is_empty()), "{turns:?}");
+        let (last, before) = turns.split_last().unwrap();
+        assert!(words(last).contains("A pear, please.") && before.iter().all(|t| files(t).is_empty()), "{turns:?}");
+        // It brought no picture, so the last one the child made goes along, named.
+        assert!(files(last).len() == 1 && words(last).contains(", the last picture you made here."), "{turns:?}");
         for pair in turns.windows(2).filter(|p| p[0].role == mlc_llm::Role::User) {
             if pair[1].role == mlc_llm::Role::Assistant {
                 assert!(words(&pair[1]).contains("that request is finished"), "{pair:?}");
@@ -2383,6 +2433,69 @@ mod tests {
                 assert!(words(&pair[0]).contains("Paint a break") && words(&pair[0]).contains("got no answer"), "an open request: {pair:?}");
             }
         }
+        f.daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn versions_start_from_the_same_picture_and_the_next_request_sees_all_of_them() {
+        let f = fixture().await;
+        let seen = with_painter(&f);
+        let parent = f.agent("cook").await;
+        let c = ctx(&parent);
+        let files = |t: &mlc_llm::Turn| t.content.iter().filter_map(|c| if let mlc_llm::Content::Media(m) = c { Some((m.name.clone(), m.data.len())) } else { None }).collect::<Vec<_>>();
+        let words = |t: &mlc_llm::Turn| t.content.iter().filter_map(|c| if let mlc_llm::Content::Text { text } = c { Some(text.as_str()) } else { None }).collect::<String>();
+        spawn_child(&f.core, &c, SpawnChild { wait: Some(true), ..pic("Draw a banana.") }).await.unwrap();
+        seen.lock().clear();
+        ask_child(&f.core, &c, AskChild { variants: Some(3), ..req("pix", "Make it blue, alpha.") }).await.unwrap();
+        for turns in seen.lock().drain(..) {
+            assert_eq!(files(turns.last().unwrap()).iter().map(|f| f.1).collect::<Vec<_>>(), [PNG.len()], "the first picture, not the version before: {turns:?}");
+        }
+        ask_child(&f.core, &c, req("pix", "The second one, but darker.")).await.unwrap();
+        let last = seen.lock().last().unwrap().last().unwrap().clone();
+        assert_eq!(files(&last).iter().map(|f| f.1).collect::<Vec<_>>(), [PNG_ALPHA.len(); 3], "{last:?}");
+        assert!((1..=3).all(|k| words(&last).contains(&format!(", picture {k} of the 3 you made last here.]"))), "{last:?}");
+        f.daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_request_that_a_pause_interrupts_is_finished_with_its_reference_and_reported_once() {
+        let f = fixture().await;
+        let seen = with_painter(&f);
+        let parent = f.agent("cook").await;
+        let c = ctx(&parent);
+        let kid = spawn_child(&f.core, &c, SpawnChild { wait: Some(true), ..pic("Draw a banana.") }).await.unwrap();
+        let room = f.core.agent_info(kid.agent).unwrap().room;
+        std::fs::write(parent.workdir.join("ref.png"), PNG_ALPHA).unwrap();
+        let asked = {
+            let (core, c) = (f.core.clone(), c.clone());
+            tokio::spawn(async move { ask_child(&core, &c, AskChild { files: vec!["ref.png".into()], save_as: Some("art/hat.png".into()), ..req("pix", "The line drops here.") }).await })
+        };
+        // (Its hold is placed after the words are shown, and the turn ends after that.)
+        let paused = |f: &Fixture| crate::usage::goes_on(&f.core, kid.agent).is_some() && LEDGER.lock().get(&kid.agent).is_some_and(|q| q[0].paused);
+        f.until("the pause", paused).await;
+        assert_eq!(count(&f, room, kid.agent, "Paused: the provider broke off"), 1);
+        crate::usage::testing::advance_clock(&f.daemon, 10 * 60_000);
+        let r = tokio::time::timeout(Duration::from_secs(30), asked).await.expect("the wait ends with the picture").unwrap().unwrap();
+        assert!(r.complete && r.files.len() == 1 && r.files[0].path == "art/hat.png", "{r:?}");
+        assert!(r.words.contains("saw 1 images: ref.png"), "{}", r.words);
+        let turns = seen.lock().last().unwrap().clone();
+        assert_eq!(turns.len(), 1, "alone, with the words of the resume: {turns:?}");
+        assert!(format!("{turns:?}").contains(mlc_protocol::usage::RESUMED_NOTICE), "{turns:?}");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(count(&f, parent.room, kid.agent, "your helper @pix"), 2, "one report per request: {:?}", f.history(parent.room));
+
+        // The owner ends a pause without continuing: the request is over, the next one is taken.
+        crate::usage::testing::advance_clock(&f.daemon, -10 * 60_000);
+        seen.lock().clear();
+        let asked = {
+            let (core, c) = (f.core.clone(), c.clone());
+            tokio::spawn(async move { ask_child(&core, &c, req("pix", "Again the line drops.")).await })
+        };
+        f.until("the second pause", paused).await;
+        crate::usage::handle(&f.core, Request::CancelHold { agent: Some(kid.agent), provider: None }).await.unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(30), asked).await.expect("the wait ends").unwrap().unwrap();
+        assert!(!r.complete && r.failed[0].contains("ended the pause without continuing"), "{r:?}");
+        assert!(ask_child(&f.core, &c, req("pix", "A pear.")).await.unwrap().complete);
         f.daemon.shutdown().await;
     }
 
@@ -2453,7 +2566,7 @@ mod tests {
         }
         let report = f.history(parent.room).into_iter().find(|m| m.author == Author::Agent(kid.id) && m.text().contains("Three hats")).unwrap();
         assert_eq!(report.parts.iter().filter(|p| matches!(p, Part::Attachment { .. })).count(), 3);
-        assert!(report.text().contains("v3: Nothing to draw."), "{}", report.text());
+        assert!(report.text().contains("v3: saw 1 images: "), "each version is shown the last picture: {}", report.text());
         // Not waited: the report wakes the parent (the mock echoes it).
         f.until("the parent's turn on the report", |f| count(f, parent.room, parent.id, "002-v3.png") == 1).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2652,6 +2765,7 @@ mod tests {
             asked: None,
             reply: None,
             delivering: false,
+            paused: false,
             abandoned: false,
             saved: Vec::new(),
             attachments: Vec::new(),

@@ -127,6 +127,12 @@ pub(crate) fn notice_text(text_so_far: &str, notice: &str) -> String {
     if text_so_far.trim().is_empty() { format!("_({sentence})_") } else { format!("\n\n_({sentence})_") }
 }
 
+/// Does this text of a stored answer end with a notice that its turn stopped before the request was finished: a limit, a
+/// cap, a pause ([`notice_text`]), a wait for the owner, or no steps left?
+pub(crate) fn cut_off(text: &str) -> bool {
+    text.trim_end().strip_suffix(")_").and_then(|t| t.rsplit_once("_(")).is_some_and(|(_, n)| ["Paused", "Stopped a", "Waiting for you:"].iter().any(|w| n.starts_with(w)))
+}
+
 fn secs(ms: u64) -> i64 { i64::try_from(ms / 1000).unwrap_or(i64::MAX / 2) }
 
 fn day(ms: u64, offset: i64) -> i64 { secs(ms).saturating_add(offset).div_euclid(86_400) }
@@ -210,6 +216,14 @@ mod tests {
     fn notices_end_the_text_in_italics() {
         assert_eq!(notice_text("", "Stopped at its $5.00 cap: $5.03 spent"), "_(Stopped at its $5.00 cap: $5.03 spent.)_");
         assert_eq!(notice_text("Half done", "Paused: Claude's limit. Resumes at 2:00 pm."), "\n\n_(Paused: Claude's limit. Resumes at 2:00 pm.)_");
+    }
+
+    #[test]
+    fn a_stored_answer_says_that_its_turn_was_cut_off() {
+        for notice in ["Stopped at its $5.00 cap: $5.03 spent", "Paused: Claude's limit. Resumes at 2:00 pm.", "Paused: the provider broke off (transport: reset). Resumes at 2:00 pm.", "Stopped after 64 steps. Send a message to continue.", mlc_protocol::skills::hold::WAITING_NOTICE] {
+            assert!(cut_off(&notice_text("", notice)) && cut_off(&notice_text("Half done", notice)), "{notice}");
+        }
+        assert!(!cut_off("Done.") && !cut_off("Paused: no.") && !cut_off("Done.\n\n_(A file the model produced could not be saved.)_"));
     }
 
     #[test]

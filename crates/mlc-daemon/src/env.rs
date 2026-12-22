@@ -310,6 +310,10 @@ impl AgentEnv for DaemonEnv {
 
     async fn notices_taken(&self, ctx: &AgentCtx) -> Vec<MessageId> { crate::resume::notices(&self.core, ctx.agent) }
 
+    async fn save_requests(&self, ctx: &AgentCtx, requests: String) { crate::resume::save_requests(&self.core, ctx.agent, requests) }
+    async fn load_requests(&self, ctx: &AgentCtx) -> Option<String> { crate::resume::load_requests(&self.core, ctx.agent) }
+    async fn message_deleted(&self, _ctx: &AgentCtx, message: MessageId) -> bool { self.core.live_message(message).is_none() && matches!(self.core.store.get_message(message), Ok(None)) }
+
     async fn is_unrecorded(&self, ctx: &AgentCtx, rel: &str) -> bool {
         let (root, path, cat, branch) = (ctx.workdir.clone(), rel.to_string(), self.core.cat_rt(ctx.category), ctx.branch.clone());
         tokio::task::spawn_blocking(move || {

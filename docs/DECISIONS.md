@@ -1757,3 +1757,11 @@ first design. Numbers 200 and up are reserved for the providers work.
      that made files ends with a line saying so, live and reloaded; and a model that makes images and is known to have
      no tools gets a request with its own images alone (the transcript keeps the rest; no compaction on such a turn).
      Without images of its own, earlier requests that got no answer (failed, stopped) are sent to it marked as closed.
+     Two gaps of this were closed the same day. (a) **A request that was not finished brings its own files again** when it
+     goes on, whatever interrupted it (rate limit, usage hold, cap, dropped connection, stop, failure, restart), for
+     every chat model; to an image model it goes alone with what was said to go on. What was asked and whether it was
+     finished is stored per agent, not guessed from the room, so a crash or a request from another room loses nothing.
+     (b) **"Make it bluer" has its picture:** an image model without tools gets the newest picture it made, named, with a
+     request that brings none (all of them after variants; the person's reference when that is newer). For an agent that
+     asks it is the newest one made for that agent: it does not see what others asked in between. An image child paused
+     at a limit keeps its request open, so `ask_child` reports the picture once instead of a failure and then a stray.

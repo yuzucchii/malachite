@@ -3,20 +3,21 @@
 
 use crate::actor::{ActorUi, Core, UserInput};
 use crate::env::AgentCtx;
+use crate::asks::{self, Asks, Source};
 use crate::prompt::{is_coordinator, PromptOptions};
 use crate::{compaction, guard, inject, limits};
 use crate::skill_names::MEDIA_TOOLS;
-use crate::tools::perceive::{self, Routes};
+use crate::tools::perceive::{self, Route, Routes};
 use crate::tools::{agent_tool_defs_for, first_line, run_tool};
 use crate::writer::{CancelToken, MessageWriter};
 use futures::StreamExt;
 use mlc_llm::{estimate_tokens, ChatBackend, ChatEvent, ChatRequest, Content, LlmError, MediaInput, Role, Turn, Usage};
 use crate::env::{GeneratedMedia, ReplyState};
 use mlc_protocol::capability::{Capability, Resolution};
-use mlc_protocol::media::{input_kind, InputKind};
+use mlc_protocol::media::input_kind;
 use mlc_protocol::skills::hold;
 use mlc_protocol::{AgentId, AgentState, Author, EffectiveTuning, Message, MessageId, MessageStatus, Part, ToolDef};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 const DEFAULT_WINDOW: u32 = 128_000;
@@ -44,6 +45,8 @@ pub(crate) struct ChatState {
     /// How to look again at each file the model was shown this turn ([`perceive::media_key`] → "read_file …"), for
     /// the note that replaces it when the turn ends.
     pub(crate) media_refs: HashMap<usize, String>,
+    /// What it was asked, and what became of it.
+    asks: Asks,
     /// The media routes from the model's own facts (`ModelCaps`), read once per model, for when the daemon resolved
     /// none.
     fallback: Option<(String, Routes)>,
@@ -67,6 +70,7 @@ impl ChatState {
             inject: Default::default(),
             skills_seen: None,
             media_refs: HashMap::new(),
+            asks: Default::default(),
             fallback: None,
             limits: Default::default(),
         }
@@ -137,6 +141,9 @@ fn transient(err: &LlmError) -> bool {
         _ => false,
     }
 }
+
+/// The provider would not have this request, whoever asks and whenever: its content is the reason.
+fn refuses_content(err: &LlmError) -> bool { matches!(err, LlmError::Http { status: 400 | 413 | 415 | 422, .. } | LlmError::ContextOverflow(_) | LlmError::Other(_)) }
 
 /// The pause a rate limit (or a transient failure) the retries did not outlast asks for, if any are left. A transient
 /// failure is named in `st.pause_note` for the notice.
@@ -263,6 +270,152 @@ fn close_unanswered(turns: &mut [Turn]) {
     }
 }
 
+/// Between an unfinished request and the words that came after it, for a model that only makes images.
+const THEN: &str = "[Malachite: the request above was not finished. Go on with it, or change it, as the next words say; if they ask for something else, do only that.]";
+/// Above the files that a request which was not finished brings again.
+const AGAIN: &str = "[Malachite: files of the request that was not finished, shown again:]";
+/// Above the words of the request to go on with, when the conversation does not have them any more.
+const WORDS: &str = "[Malachite: the request to go on with:]";
+
+/// One request to a model that only makes images: it draws what is in front of it, so what goes along is chosen. The
+/// transcript stays as it is. A turn has one, or one for each request that a restart cut.
+struct Plan {
+    /// The request it is for ([`Asks::list`]).
+    ask: Option<usize>,
+    /// The conversation before it goes along; `false`: it brings its own pictures and goes alone.
+    talk: bool,
+    /// The turn it goes on with starts with these words: the conversation goes along up to there.
+    upto: Option<String>,
+    /// What the model gets instead of the turn's message.
+    turn: Option<Turn>,
+    /// Turns after the turn's message that belong to the plans before this one.
+    done_turns: usize,
+}
+
+impl Plan {
+    fn new(ask: Option<usize>, talk: bool) -> Plan { Plan { ask, talk, upto: None, turn: None, done_turns: 0 } }
+
+    fn turns(&self, all: &[Turn]) -> Vec<Turn> {
+        let cur = all.iter().rposition(compaction::starts_exchange).unwrap_or(0);
+        let end = if self.talk { self.upto.as_deref().and_then(|t| find_request(&all[..cur], t)).unwrap_or(cur) } else { 0 };
+        let mut turns = all[..end].to_vec();
+        turns.extend(self.turn.clone().or_else(|| all.get(cur).cloned()));
+        turns.extend(all.iter().skip(cur + 1 + self.done_turns).cloned());
+        close_unanswered(&mut turns);
+        turns
+    }
+}
+
+/// The turn of a request in the conversation, by its words (without the line above them that says who wrote them: a
+/// reloaded conversation has another one).
+fn find_request(turns: &[Turn], text: &str) -> Option<usize> {
+    let words = match text.split_once("]\n") {
+        Some((head, rest)) if head.starts_with('[') => rest.trim(),
+        _ => text.trim(),
+    };
+    if words.is_empty() {
+        return None;
+    }
+    turns.iter().rposition(|t| t.role == Role::User && t.content.iter().any(|c| matches!(c, Content::Text { text } if text.contains(words))))
+}
+
+/// The requests of a turn of a model that only makes images. `goes_on`: the system says to go on with what was cut.
+async fn image_plans(core: &Core, st: &ChatState, ctx: &AgentCtx, words: &str, routes: &Routes, goes_on: bool) -> VecDeque<Plan> {
+    let mut plans = VecDeque::new();
+    for &i in &st.asks.now {
+        let chain = st.asks.chain(i);
+        let own = chain.iter().rposition(|&j| st.asks.list[j].has_picture());
+        let mut plan = Plan::new(Some(i), own.is_none());
+        // The requests it is made of; none: it goes as it came.
+        let parts = match own {
+            Some(p) if goes_on || p + 1 < chain.len() => &chain[p..],
+            None if goes_on => &chain[chain.len() - 1..],
+            _ => &[],
+        };
+        let mut turn = st.transcript.last().cloned();
+        if !parts.is_empty() {
+            let texts: Vec<&str> = parts.iter().map(|&j| st.asks.list[j].text.trim()).filter(|t| !t.is_empty()).collect();
+            let files: Vec<_> = parts.iter().flat_map(|&j| st.asks.list[j].files.iter().cloned()).collect();
+            let shown = perceive::attachments_for_turn(&*core.env, ctx, &files, routes, false, perceive::room_left(&[])).await;
+            let mut text = perceive::with_notes(texts.join(&format!("\n\n{THEN}\n\n")), &shown.notes);
+            if goes_on {
+                text = format!("{text}\n\n{words}");
+            }
+            turn = Some(Turn::user_with_media(text, shown.media.into_iter().map(|(m, _)| m).collect()));
+        }
+        if own.is_none() {
+            plan.upto = goes_on.then(|| st.asks.list[i].text.clone());
+            if let Some(t) = &mut turn
+                && routes.image == Route::Native
+            {
+                add_pictures(core, ctx, st.asks.pictures_for(i), t).await;
+            }
+        }
+        plan.turn = turn;
+        plans.push_back(plan);
+    }
+    if plans.is_empty() {
+        plans.push_back(Plan::new(None, true));
+    }
+    plans
+}
+
+/// Put the pictures a request is about into its turn, each named in the text, as many as one request can carry.
+async fn add_pictures(core: &Core, ctx: &AgentCtx, pictures: Option<asks::Pictures>, turn: &mut Turn) {
+    let Some(p) = pictures else { return };
+    let (mut notes, mut media) = (vec![], vec![]);
+    let (mut slots, mut bytes) = perceive::room_left(std::slice::from_ref(turn));
+    for (file, k, n) in &p.files {
+        if slots == 0 {
+            break;
+        }
+        let m = match core.env.attachment_media(ctx, file).await {
+            Ok(m) if m.data.len() <= bytes => m,
+            Ok(_) => continue,
+            Err(e) => {
+                tracing::warn!("agent {}: {} does not go along with the request: {e:#}", ctx.agent, file.name);
+                continue;
+            }
+        };
+        slots -= 1;
+        bytes -= m.data.len();
+        let what = match (p.source, *n > 1) {
+            (Source::Made { mine: false }, false) => "the last picture you made here".to_string(),
+            (Source::Made { mine: true }, false) => "the last picture you made for this agent".to_string(),
+            (Source::Made { mine: false }, true) => format!("picture {k} of the {n} you made last here"),
+            (Source::Made { mine: true }, true) => format!("picture {k} of the {n} you made last for this agent"),
+            (Source::Reference, false) => "the picture of the request before".to_string(),
+            (Source::Reference, true) => format!("picture {k} of the {n} of the request before"),
+        };
+        notes.push(format!("[Attached: {}, {what}", file.name));
+        media.push(Content::Media(m));
+    }
+    let text = match notes.len() {
+        0 => return,
+        1 => format!("{}. If the request changes or refers to it, work from it exactly as it is; if the request asks for a new picture, ignore it.]", notes[0]),
+        _ => format!("{}.]\n[If the request changes or refers to one of them, work from it exactly as it is; if the request asks for a new picture, ignore them.]", notes.join(".]\n")),
+    };
+    let at = turn.content.iter().rposition(|c| matches!(c, Content::Text { .. }));
+    match at.map(|i| &mut turn.content[i]) {
+        Some(Content::Text { text: t }) => t.push_str(&format!("\n\n{text}")),
+        _ => turn.content.insert(0, Content::Text { text }),
+    }
+    turn.content.extend(media);
+}
+
+/// The agent stops with these inputs waiting: it is asked to go on with them when it is back.
+pub(crate) async fn inputs_dropped(core: &Core, st: &mut ChatState, inputs: &VecDeque<UserInput>) {
+    let ctx = core.ctx();
+    if !st.loaded {
+        let room = core.env.history(&ctx, ctx.room, core.opts.history_limit).await.unwrap_or_default();
+        st.asks = asks::load(core, &ctx, &room, &inputs.iter().filter_map(|i| i.message).collect::<Vec<_>>()).await;
+    }
+    for i in inputs {
+        st.asks.dropped(i, &ctx);
+    }
+    core.env.save_requests(&ctx, st.asks.stored()).await;
+}
+
 pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, cancel: CancelToken, queued: &[MessageId]) {
     let ctx0 = core.ctx();
     let window = st.window(core).await;
@@ -282,10 +435,20 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
     let routes = st.routes(core, &eff).await;
     if !st.loaded {
         st.loaded = true;
-        if !compaction::restore(core, st, &ctx0).await {
-            load_history(core, st, &ctx0, &input, queued, &eff).await;
-        }
+        let room = match compaction::restore(core, st, &ctx0).await {
+            Some(msgs) => msgs,
+            None => load_history(core, st, &ctx0, &input, queued, &eff).await,
+        };
+        let own_turn: Vec<MessageId> = queued.iter().copied().chain(input.message).collect();
+        st.asks = asks::load(core, &ctx0, &room, &own_turn).await;
     }
+    let images_only = only_makes_images(&eff);
+    st.asks.images_only = images_only;
+    st.asks.reopens = !eff.capabilities.as_ref().is_some_and(|c| c.no_tools());
+    st.asks.forget_deleted(core, &ctx0).await;
+    let words = input.turn_text(ctx0.agent, ctx0.room);
+    let goes_on = st.asks.begin(&input, words.clone());
+    core.env.save_requests(&ctx0, st.asks.stored()).await;
     let mut w = MessageWriter::create(core.env.clone(), &ctx0);
     *core.shared.current.lock() = Some(w.id());
     core.set_state(AgentState::Thinking);
@@ -309,12 +472,17 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         }
     }
 
-    let turn = user_turn(core, st, &mut w, &ctx0, &input, &routes, &cancel).await;
+    let turn = user_turn(core, st, &mut w, &ctx0, &input, words.clone(), &routes, goes_on, &cancel).await;
     st.transcript.push(turn);
-    // Where the request starts when it goes without the turns before it (they stay in the transcript).
-    let brings_images = input.attachments.iter().any(|a| input_kind(&a.mime, &a.name) == InputKind::Image);
-    let images_only = only_makes_images(&eff);
-    let alone = (brings_images && images_only).then(|| st.transcript.len() - 1);
+    let mut plans = VecDeque::new();
+    if images_only {
+        tokio::select! {
+            p = image_plans(core, st, &ctx0, &words, &routes, goes_on) => plans = p,
+            _ = cancel.cancelled() => {}
+        }
+    }
+    // Where the parts of the running request's answer start in the message.
+    let mut answer_from = w.msg.parts.len();
 
     let tools = guard::tools_for(&eff, agent_tool_defs_for(&*core.env, &ctx0, false));
     let role = if coordinator { Some(core.env.coordinator_prompt(&ctx0).await) } else { None };
@@ -350,14 +518,25 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
     let mut waiting = false;
     // A provider's limit ended the turn: the daemon holds the agent until the reset (docs/specs/usage.md §4).
     let mut held: Option<crate::env::HoldRequest> = None;
+    // The steps are used up, and the model did not say that it was done.
+    let mut out_of_steps = false;
+    let mut refused = false;
 
     'steps: loop {
         if cancel.is_cancelled() {
             outcome = Outcome::Cancelled;
             break;
         }
+        if images_only && goes_on && st.asks.now.is_empty() && !st.asks.list.is_empty() {
+            // Asked to go on, an image model would make another picture.
+            use mlc_protocol::usage::NOTHING_LEFT_ANSWER;
+            w.text(NOTHING_LEFT_ANSWER);
+            st.transcript.push(Turn::assistant(NOTHING_LEFT_ANSWER));
+            break;
+        }
         let max_steps = guard::max_steps(&eff, core.opts.max_steps);
         if step >= max_steps {
+            out_of_steps = true;
             w.text(&format!("\n\n_(Stopped after {max_steps} steps. Send a message to continue.)_"));
             break;
         }
@@ -374,8 +553,9 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         // Compaction at the threshold (a share of the window, at most `compaction::WORKING_SET_CAP`): old tool outputs
         // are trimmed first (no model call); the older part is summarized only when that does not leave room.
         // A request that goes alone has nothing older to make smaller.
+        let alone = plans.front().is_some_and(|p: &Plan| !p.talk);
         let est = estimate_tokens(&system) as u64 + compaction::estimate_turns(&st.transcript) + tools_tokens;
-        if alone.is_none() && compaction::due(&eff, est, st.last_prompt_tokens, window) {
+        if !alone && compaction::due(&eff, est, st.last_prompt_tokens, window) {
             let saved = compaction::trim_tool_results(&mut st.transcript, &eff);
             compaction::note_trimmed(&mut st.compaction, saved);
             let prompt = est.max(st.last_prompt_tokens);
@@ -387,10 +567,10 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
                 }
         }
 
-        let mut turns = st.transcript[alone.unwrap_or(0)..].to_vec();
-        if images_only {
-            close_unanswered(&mut turns);
-        }
+        let turns = match plans.front() {
+            Some(p) => p.turns(&st.transcript),
+            None => st.transcript.clone(),
+        };
         let req = ChatRequest {
             model: model.clone(),
             system,
@@ -414,7 +594,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         }
         let mut stream = match started {
             Ok(s) => s,
-            Err(LlmError::ContextOverflow(_)) if !overflow_retried && alone.is_none() => {
+            Err(LlmError::ContextOverflow(_)) if !overflow_retried && !alone => {
                 overflow_retried = true;
                 st.last_prompt_tokens = u64::MAX / 2;
                 continue;
@@ -432,6 +612,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
                     held = Some(req);
                     break;
                 }
+                refused = refuses_content(&e);
                 outcome = Outcome::Failed(e.to_string());
                 break;
             }
@@ -549,6 +730,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
                 held = Some(req);
                 break;
             }
+            refused = !was_cancelled && stream_err.as_ref().is_some_and(refuses_content);
             outcome = match stream_err {
                 Some(e) => Outcome::Failed(e.to_string()),
                 None => Outcome::Cancelled,
@@ -568,6 +750,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
             });
             if calls.is_empty() {
                 if content.is_empty() {
+                    out_of_steps = true;
                     w.text(&format!("\n\n_(Stopped after {max_steps} steps. Send a message to continue.)_"));
                 } else {
                     st.transcript.push(Turn { role: Role::Assistant, content });
@@ -576,9 +759,25 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
             }
         }
         if !content.is_empty() {
-            st.transcript.push(Turn { role: Role::Assistant, content });
+            match st.transcript.last_mut() {
+                // The answers to two requests of one turn.
+                Some(t) if t.role == Role::Assistant => t.content.extend(content),
+                _ => st.transcript.push(Turn { role: Role::Assistant, content }),
+            }
         }
         if calls.is_empty() {
+            // The next of the requests a restart cut, each on its own.
+            if plans.len() > 1
+                && let Some(p) = plans.pop_front()
+            {
+                if let Some(i) = p.ask {
+                    st.asks.end(i, w.id(), pictures_in(&w.msg.parts[answer_from..]), true);
+                }
+                answer_from = w.msg.parts.len();
+                let cur = st.transcript.iter().rposition(compaction::starts_exchange).unwrap_or(0);
+                plans[0].done_turns = st.transcript.len() - cur - 1;
+                continue;
+            }
             break;
         }
 
@@ -733,6 +932,18 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         outcome = Outcome::Held;
     }
 
+    let finished = matches!(outcome, Outcome::Done) && !out_of_steps;
+    let mut pictures = pictures_in(&w.msg.parts[answer_from..]);
+    // A plan's request was the only one of its answer; else the turn was for all of them, the last one last.
+    let running = plans.front().map_or_else(|| st.asks.now.clone(), |p| p.ask.into_iter().collect());
+    for &i in running.iter().rev() {
+        if refused {
+            st.asks.refused(i);
+        }
+        st.asks.end(i, w.id(), std::mem::take(&mut pictures), finished);
+    }
+    core.env.save_requests(&ctx0, st.asks.stored()).await;
+
     if !matches!(outcome, Outcome::Cancelled) && core.opts.auto_commit {
         auto_commit(core, &mut w, &input.text).await;
     }
@@ -753,16 +964,34 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
     }
 }
 
+/// The pictures among the parts of an answer.
+fn pictures_in(parts: &[Part]) -> Vec<mlc_protocol::Attachment> { asks::files_of(parts).filter(|a| asks::is_image(a)).cloned().collect() }
+
 /// The turn of the incoming message: its text, a note per attachment (with its handle), and the files the model
-/// reads itself. Helpers look at the others at the same time; a chip shows each one that did.
-async fn user_turn(core: &Core, st: &mut ChatState, w: &mut MessageWriter, ctx: &AgentCtx, input: &UserInput, routes: &Routes, cancel: &CancelToken) -> Turn {
-    let text = input.turn_text(ctx.agent, ctx.room);
-    if input.attachments.is_empty() {
+/// reads itself, then those of a request that goes on with it. Helpers look at the others at the same time; a chip
+/// shows each one that did.
+#[allow(clippy::too_many_arguments)]
+async fn user_turn(core: &Core, st: &mut ChatState, w: &mut MessageWriter, ctx: &AgentCtx, input: &UserInput, mut text: String, routes: &Routes, goes_on: bool, cancel: &CancelToken) -> Turn {
+    let mut files = input.attachments.clone();
+    // (What a model that only makes images gets again is chosen in [`image_plans`].)
+    if !st.asks.images_only {
+        let known = |t: &str| find_request(&st.transcript, t).is_some();
+        if goes_on {
+            for a in st.asks.now.iter().map(|&i| &st.asks.list[i]).filter(|a| !a.text.trim().is_empty() && !known(&a.text)) {
+                text.push_str(&format!("\n\n{WORDS}\n{}", a.text));
+            }
+        }
+        let native = |a: &mlc_protocol::Attachment| routes.for_kind(input_kind(&a.mime, &a.name)) == Route::Native;
+        let again = st.asks.files_again(goes_on, native, known);
+        files.extend(again.into_iter().filter(|a| input.attachments.iter().all(|i| i.id != a.id)).take(mlc_protocol::media::MAX_INPUT_MEDIA_PER_REQUEST));
+    }
+    if files.is_empty() {
         return Turn::user(text);
     }
+    let own = input.attachments.len();
     let room = perceive::room_left(&st.transcript);
-    let files = tokio::select! {
-        f = perceive::attachments_for_turn(&*core.env, ctx, &input.attachments, routes, false, room) => f,
+    let mut files = tokio::select! {
+        f = perceive::attachments_for_turn(&*core.env, ctx, &files, routes, false, room) => f,
         // Stopped while helpers looked: the notes alone (the turn ends right away).
         _ = cancel.cancelled() => {
             let coordinator = is_coordinator(ctx);
@@ -770,6 +999,9 @@ async fn user_turn(core: &Core, st: &mut ChatState, w: &mut MessageWriter, ctx: 
             return Turn::user(perceive::with_notes(text, &notes));
         }
     };
+    if files.notes.len() > own {
+        files.notes.insert(own, AGAIN.into());
+    }
     for (summary, tokens) in files.chips {
         w.push(Part::ContextInjected { summary, tokens });
     }
@@ -874,14 +1106,15 @@ pub(crate) async fn auto_commit(core: &Core, w: &mut MessageWriter, request: &st
 
 // ─────────────────────────────── history ─────────────────────────────────────
 
-async fn load_history(core: &Core, st: &mut ChatState, ctx: &AgentCtx, input: &UserInput, queued: &[MessageId], eff: &mlc_protocol::EffectiveTuning) {
+/// Build the conversation from the room; answers the messages it is made of.
+async fn load_history(core: &Core, st: &mut ChatState, ctx: &AgentCtx, input: &UserInput, queued: &[MessageId], eff: &mlc_protocol::EffectiveTuning) -> Vec<Message> {
     let limit = inject::history_limit(eff, core.opts.history_limit);
-    if limit == 0 { return; }
+    if limit == 0 { return vec![]; }
     let mut msgs = match core.env.history(ctx, ctx.room, limit).await {
         Ok(m) => m,
         Err(e) => {
             tracing::warn!("loading history failed: {e:#}");
-            return;
+            return vec![];
         }
     };
     msgs.retain(|m| Some(m.id) != input.message && !queued.contains(&m.id));
@@ -893,6 +1126,7 @@ async fn load_history(core: &Core, st: &mut ChatState, ctx: &AgentCtx, input: &U
             }
     let notices = core.env.notices_taken(ctx).await;
     st.transcript = transcript_from_history(&msgs, ctx.agent, is_coordinator(ctx), &notices);
+    msgs
 }
 
 /// Rebuild model turns from persisted messages of the agent's room. `coordinator`: the Chordinator's notes name a

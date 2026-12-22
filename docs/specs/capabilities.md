@@ -296,7 +296,8 @@ As built:
   turn), else through the helper (description, extracted text or transcript, naming who made it), else the answer
   says plainly that nobody can look at it. Attachments reach agents with a handle (`attachment:att_<12hex>`) and,
   for Claude Code, a materialized path under `<data>/categories/<cat>/inbox/<agent>/` (outside the working copy).
-  Old media from earlier turns becomes a short note; it is never re-sent.
+  Old media from earlier turns becomes a short note; only a request that was not finished brings its files again, and a
+  model that only makes images sees its last picture again (skills.md §11).
 * The daemon's perception service: `sips` resizes/converts images, `osascript -l JavaScript` + PDFKit extracts PDF
   text (scanned pages are rendered to PNG for the vision route), `textutil` reads office files, `afconvert`/`ffmpeg`
   normalize audio. Every process is tagged, in its own process group and reported to sub-zero. Results are cached by

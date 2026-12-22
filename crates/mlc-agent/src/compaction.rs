@@ -133,7 +133,7 @@ pub(crate) fn note_trimmed(st: &mut CompactState, saved: u64) { st.turn_saved = 
 fn has_result(t: &Turn) -> bool { t.content.iter().any(|c| matches!(c, Content::ToolResult { .. })) }
 
 /// A turn that starts an exchange: the user speaking, not the results of tool calls.
-fn starts_exchange(t: &Turn) -> bool { t.role == Role::User && !has_result(t) }
+pub(crate) fn starts_exchange(t: &Turn) -> bool { t.role == Role::User && !has_result(t) }
 
 fn is_stub(output: &str) -> bool { output.starts_with('[') && output.contains(" output omitted: ") && output.ends_with("ask again if you need it]") }
 
@@ -199,15 +199,15 @@ fn answers_current_input(core: &Core, m: &Message, me: AgentId) -> bool {
     !task.is_empty() && (line == task || task.strip_suffix('…').is_some_and(|p| line.starts_with(p)))
 }
 
-/// Load the persisted summary and the turns after it into a fresh transcript. `true`: the transcript is ready and
-/// the raw history must not be loaded. The stored messages are only read.
-pub(crate) async fn restore(core: &Core, st: &mut ChatState, ctx: &AgentCtx) -> bool {
+/// Load the persisted summary and the turns after it into a fresh transcript. `Some`: the transcript is ready and
+/// the raw history must not be loaded (these are the messages that were read). The stored messages are only read.
+pub(crate) async fn restore(core: &Core, st: &mut ChatState, ctx: &AgentCtx) -> Option<Vec<Message>> {
     let summary = match core.env.load_summary(ctx).await {
         Ok(Some(s)) if !s.text.trim().is_empty() => s,
-        Ok(_) => return false,
+        Ok(_) => return None,
         Err(e) => {
             tracing::warn!("loading the summary failed: {e:#}");
-            return false;
+            return None;
         }
     };
     let history = match core.env.history(ctx, ctx.room, RESTORE_FETCH).await {
@@ -244,7 +244,7 @@ pub(crate) async fn restore(core: &Core, st: &mut ChatState, ctx: &AgentCtx) -> 
     st.compaction.generation = summary.generation;
     st.compaction.upto = summary.upto;
     st.compaction.marks = ends.into_iter().map(|(n, id)| (n + added, id)).collect();
-    true
+    Some(history)
 }
 
 /// After a turn: mask old results, count what was saved, remember how far the transcript reaches into the room.
