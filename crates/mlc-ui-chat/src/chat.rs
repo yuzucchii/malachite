@@ -24,12 +24,12 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, Bounds, Context, Div, Entity, FocusHandle, Focusable, FollowMode, IntoElement,
-    ListAlignment, ListOffset, ListState, Pixels, Render, SharedString, Size, Stateful, Subscription, Window, div, prelude::*, px,
+    ListAlignment, ListOffset, ListState, Pixels, Render, SharedString, Size, Stateful, Subscription, Window, div, list, prelude::*, px,
 };
 use mlc_protocol::*;
 use mlc_ui_kit::layout::{column, responsive};
 use mlc_ui_kit::{
-    Button, Chip, DotStatus, EffortFire, InputEvent, Label, MarkdownDoc, ScrollExt, StatusDot, TextArea, TextInput, Tooltip, icons,
+    Button, Chip, DotStatus, EffortFire, InputEvent, Label, ListScrollExt as _, MarkdownDoc, ScrollExt, StatusDot, TextArea, TextInput, Tooltip, icons,
 };
 use mlc_ui_state::{AppStore, LoadState, RoomInterest, StoreState};
 use mlc_ui_theme::{ActiveTheme, keys};
@@ -39,7 +39,6 @@ use serde_json::{Value, json};
 use crate::merge::{self, FileKey, ShownCode};
 use crate::model::{self, PartRow, Row, RowKind, ToolStatus, TrajectoryEntry, TrajectoryKind};
 use crate::parts::{self, part_id};
-use crate::scroll_list::scroll_list;
 
 // Attachment rows and saving (C5).
 mod attachments;
@@ -1152,7 +1151,8 @@ impl ChatWidget {
             self.render_no_room(cx)
         } else {
             match self.tab {
-                ChatTab::Chat => scroll_list(&self.list, "chat-transcript", cx.processor(|this, ix, window, cx| this.render_row(ix, window, cx)))
+                ChatTab::Chat => list(self.list.clone(), cx.processor(|this, ix, window, cx| this.render_row(ix, window, cx)))
+                    .guard_scroll(&self.list, "chat-transcript")
                     .flex_1()
                     .w_full()
                     .into_any_element(),

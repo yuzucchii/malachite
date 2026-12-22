@@ -261,11 +261,8 @@ impl ChatWidget {
                 .into_any_element();
         }
         area.child(
-            scroll_list(
-                &self.traj_list,
-                "chat-trajectory",
-                cx.processor(|this, ix, _, cx| this.activity_row(ix, cx)),
-            )
+            list(self.traj_list.clone(), cx.processor(|this, ix, _, cx| this.activity_row(ix, cx)))
+            .guard_scroll(&self.traj_list, "chat-trajectory")
             .flex_1()
             .flex_shrink_0()
             .min_h(steps_min)

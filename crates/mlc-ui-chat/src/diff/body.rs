@@ -40,7 +40,7 @@ impl DiffWidget {
             .child(self.review_controls(cx).debug_selector(|| "diff-controls".into()))
             .child(
                 column().flex_1().bg(c.code_bg).overflow_hidden().child(
-                    scroll_list(&self.diff_list, "diff-lines", cx.processor(|this, ix, _, cx| this.render_diff_row(ix, cx)))
+                    list(self.diff_list.clone(), cx.processor(|this, ix, _, cx| this.render_diff_row(ix, cx))).guard_scroll(&self.diff_list, "diff-lines")
                         .flex_1()
                         .min_h_0()
                         .w_full(),

@@ -14,8 +14,7 @@
 //!   arrives, with a viewer and approve / reject ([`gallery`]).
 //!
 //! Scrolling (docs/specs/scroll.md): every scroll container here is made with
-//! `scroll_y` / `scroll_x` / `guard_scroll`, and a `gpui::list` with
-//! `scroll_list`, so that one wheel event moves one thing. A popup over a dimmed
+//! `scroll_y` / `scroll_x` / `guard_scroll`, so that one wheel event moves one thing. A popup over a dimmed
 //! part of the window occludes that part (`chat/composer.rs`, `popover`). The
 //! `scroll_tests` modules hold each widget against the real dock.
 //!
@@ -33,7 +32,6 @@ pub mod merge;
 pub mod model;
 mod parts;
 pub mod perf;
-mod scroll_list;
 pub mod symbols;
 #[cfg(test)]
 mod test_stage;

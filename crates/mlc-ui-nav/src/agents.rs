@@ -17,7 +17,7 @@ use gpui::{AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight,
 use gpui::{ListAlignment, ListState, list};
 use mlc_protocol::*;
 use mlc_ui_kit::{
-    Avatar, Button, ButtonSize, IconButton, InputEvent, ItemCollection, ItemView, ItemViewSwitch, Label, Menu, ScrollGuard, ScrollProbe, Select,
+    Avatar, Button, ButtonSize, IconButton, InputEvent, ItemCollection, ItemView, ItemViewSwitch, Label, ListScrollExt as _, Menu, Select,
     SelectEvent, SelectOption, TextInput, Tooltip, icons,
 };
 use mlc_ui_state::{AppStore, ModelAccount, StoreState};
@@ -334,12 +334,7 @@ impl Render for AgentsWidget {
             })
             .when(!self.rows.is_empty() && !self.view.is_wrapped(), |d| {
                 let rows = cx.processor(move |this, ix, _, cx| this.render_row(ix, keyboard, cx));
-                // `guard_scroll` with one thing more: a list that the dock only brought under a resting pointer goes back
-                // to where it was. (The scrollbar's setter writes the number the guard reads.)
-                let back = self.list.clone();
-                let probe = ScrollProbe::from(&self.list).restoring(move |to, _| back.set_offset_from_scrollbar(to));
-                let rows = list(self.list.clone(), rows); // scroll-lint: allow(guarded on the next line)
-                d.child(ScrollGuard::keyed(rows, probe, "agents-list").flex_1().min_h_0().w_full())
+                d.child(list(self.list.clone(), rows).guard_scroll(&self.list, "agents-list").flex_1().min_h_0().w_full())
             })
             .when(focused && !self.rows.is_empty(), |d| {
                 d.child(
