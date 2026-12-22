@@ -29,7 +29,7 @@ use gpui::{
 use mlc_protocol::{AgentId, DecisionAnswer, SkillDetail, SkillEntry, SkillFinding, SkillGrants, SkillOrigin, SkillRisk, SkillState};
 use mlc_ui_kit::shelf::{Finding, Shelf, ShelfEvent, ShelfRisk, ShelfState, SkillView};
 use mlc_ui_kit::{
-    Button, ButtonSize, ButtonVariant, Chip, InputEvent, ItemCollection, ItemView, ItemViewSwitch, Risk, RiskBadge, Spinner, Switch, TextInput,
+    Button, ButtonSize, ButtonVariant, Chip, InputEvent, ItemCollection, ItemView, ItemViewSwitch, Risk, RiskBadge, ScrollExt as _, Spinner, Switch, TextInput,
     icons, items,
 };
 use mlc_ui_state::{AppStore, ChipTone, ShelfSummary, SkillActions, SkillChip, SourceHint, override_enabled, source_hint};
@@ -981,10 +981,9 @@ impl SkillsPanel {
         let mono = || div().font_family(t.fonts.mono.clone()).text_size(t.metrics.text_xs);
 
         let mut view = column()
-            .id("skill-detail")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
+            .scroll_y("skill-detail")
             .gap(px(6.))
             .pb(px(12.))
             .child(
