@@ -61,7 +61,7 @@ fn at_name(name: &str) -> String { format!("@{}", handle(name)) }
 
 /// A complete system message holding `text`, written now.
 fn system_notice(category: CategoryId, room: Room, text: String) -> Message {
-    Message { id: MessageId::new(), category, room, author: Author::System, created_ms: now_ms(), parts: vec![Part::Text { text }], status: MessageStatus::Complete }
+    Message { id: MessageId::new(), category, room, author: Author::System, created_ms: now_ms(), parts: vec![Part::Text { text }], status: MessageStatus::Complete, place: Default::default() }
 }
 
 /// What an `UpdateAgent` changed, in mlcd's words (`manage::change_notice`;
@@ -451,7 +451,7 @@ impl MockInner {
                 other => other,
             };
             let status = if m.status == MessageStatus::Streaming { MessageStatus::Complete } else { m.status.clone() };
-            let copy = Message { id: MessageId::new(), category: dest_category, room: dest, author, created_ms: m.created_ms, parts, status };
+            let copy = Message { id: MessageId::new(), category: dest_category, room: dest, author, created_ms: m.created_ms, parts, status, place: Default::default() };
             self.insert_message(db, copy);
             copied += 1;
         }

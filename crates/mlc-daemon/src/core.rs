@@ -674,6 +674,7 @@ mod tests {
             created_ms: 0,
             parts: vec![],
             status: MessageStatus::Streaming,
+            place: Default::default(),
         };
         for d in [
             PartDelta::Reasoning { index: 0, text: "secret".into() },

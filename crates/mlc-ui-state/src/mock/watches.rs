@@ -130,6 +130,7 @@ impl MockInner {
             created_ms: now_ms(),
             parts: vec![Part::Text { text: body.to_string() }],
             status: MessageStatus::Complete,
+            place: Default::default(),
         };
         self.insert_message(db, msg);
     }
@@ -308,6 +309,7 @@ pub(super) fn seed_showcase(db: &mut Db, quill: AgentId, atlas: AgentId, bolt: A
             created_ms: now - 2 * MINUTE_MS,
             parts: vec![Part::Text { text: text::step_done("finish the xargs-aware parser and get every policy test green") }],
             status: MessageStatus::Complete,
+            place: Default::default(),
         };
         db.messages.entry(q.room).or_default().push(msg);
     }

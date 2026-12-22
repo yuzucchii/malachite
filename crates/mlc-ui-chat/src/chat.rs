@@ -1448,6 +1448,7 @@ mod tests {
                 created_ms: now_ms(),
                 parts: vec![Part::Text { text: format!("message {i}\n\nwith a second paragraph") }],
                 status: MessageStatus::Complete,
+                place: Default::default(),
             }));
         }
         pump(vcx, &store, |s| s.messages(room).len() >= before + 30);

@@ -585,6 +585,7 @@ pub(crate) fn post_parts(core: &Core, ctx: &AgentCtx, parts: Vec<Part>) -> Messa
         created_ms: mlc_protocol::now_ms(),
         parts,
         status: MessageStatus::Complete,
+        place: Default::default(),
     };
     core.publish(Event::MessageCreated(msg.clone()));
     msg

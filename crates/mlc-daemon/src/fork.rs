@@ -378,7 +378,7 @@ fn copy_message(m: &Message, dest: Room, category: CategoryId, map: &HashMap<Age
         other => other,
     };
     let status = if m.status == MessageStatus::Streaming { MessageStatus::Complete } else { m.status.clone() };
-    Some(Message { id: MessageId::new(), category, room: dest, author, created_ms: m.created_ms, parts, status })
+    Some(Message { id: MessageId::new(), category, room: dest, author, created_ms: m.created_ms, parts, status, place: Default::default() })
 }
 
 /// `#general` / `#forum › title`, with `in <project>` when `project` is given.
@@ -616,6 +616,7 @@ mod tests {
             created_ms: 7,
             parts,
             status: MessageStatus::Streaming,
+            place: Default::default(),
         }
     }
 

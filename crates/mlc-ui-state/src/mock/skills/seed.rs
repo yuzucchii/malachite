@@ -132,7 +132,7 @@ fn shelf() -> Vec<SkillDetail> {
 }
 
 fn push_msg(db: &mut Db, cat: CategoryId, room: Room, author: Author, min: u64, parts: Vec<Part>) {
-    db.messages.entry(room).or_default().push(Message { id: MessageId::new(), category: cat, room, author, created_ms: ago(min), parts, status: MessageStatus::Complete });
+    db.messages.entry(room).or_default().push(Message { id: MessageId::new(), category: cat, room, author, created_ms: ago(min), parts, status: MessageStatus::Complete, place: Default::default() });
 }
 
 fn text(s: &str) -> Part { Part::Text { text: s.into() } }

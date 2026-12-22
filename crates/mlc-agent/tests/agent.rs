@@ -360,6 +360,7 @@ async fn history_is_loaded_on_first_turn() {
         created_ms: 1,
         parts: vec![Part::Text { text: t.into() }],
         status: MessageStatus::Complete,
+        place: Default::default(),
     };
     let trigger = mk(Author::Human, "second question");
     h.env.messages.lock().extend([mk(Author::Human, "first question"), mk(Author::Agent(h.info.id), "first answer"), trigger.clone()]);

@@ -204,6 +204,7 @@ fn prompt_library_inserts_saves_and_shows_next_steps(cx: &mut TestAppContext) {
         created_ms: now_ms() + 60_000,
         parts: vec![Part::Text { text: "The build broke.".into() }],
         status: MessageStatus::Failed { error: "exit status 1".into() },
+        place: Default::default(),
     }));
     let (chat, vcx) = open(cx, general);
     pump(vcx, &store, |s| s.messages(general).last().is_some_and(|m| matches!(m.status, MessageStatus::Failed { .. })));

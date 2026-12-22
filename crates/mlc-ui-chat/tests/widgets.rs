@@ -359,6 +359,7 @@ fn chat_widget_ignores_unrelated_store_changes(cx: &mut TestAppContext) {
         created_ms: now_ms(),
         parts: vec![],
         status: MessageStatus::Streaming,
+        place: Default::default(),
     };
     src.emit(Event::MessageCreated(live.clone()));
     vcx.run_until_parked();

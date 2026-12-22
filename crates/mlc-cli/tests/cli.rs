@@ -108,6 +108,7 @@ fn world() -> World {
             text: "the flaky test is in parser.rs".into(),
         }],
         status: MessageStatus::Complete,
+        place: Default::default(),
     }];
     World {
         merges: std::sync::Mutex::new(vec![fake_merge(&agent)]),
@@ -355,6 +356,7 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
                     created_ms: now_ms(),
                     parts: vec![Part::Text { text: text.clone() }],
                     status: MessageStatus::Complete,
+                    place: Default::default(),
                 };
                 after.push(Event::MessageCreated(human.clone()));
                 if text == "deploy" {
@@ -385,6 +387,7 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
                         created_ms: now_ms(),
                         parts: vec![],
                         status: MessageStatus::Streaming,
+                        place: Default::default(),
                     };
                     let d = |delta: PartDelta| Event::MessageDelta {
                         id: reply.id,
@@ -450,6 +453,7 @@ async fn serve_conn(stream: UnixStream, w: Arc<World>) {
                                 },
                             }],
                             status: MessageStatus::Complete,
+                            place: Default::default(),
                         }));
                         Ok(Response::Ok)
                     }

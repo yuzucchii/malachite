@@ -658,6 +658,7 @@ mod tests {
             created_ms,
             parts,
             status,
+            place: Default::default(),
         }
     }
 

@@ -189,6 +189,7 @@ fn show_images_of_a_parent_lists_what_its_image_child_made(cx: &mut TestAppConte
         created_ms: at,
         parts: vec![Part::Text { text: text.into() }, Part::Attachment { attachment: a.clone() }],
         status: MessageStatus::Complete,
+        place: Default::default(),
     };
     src.emit(Event::MessageCreated(msg(child.room, Author::Agent(child.id), 10, "Here.")));
     src.emit(Event::MessageCreated(msg(parent.room, Author::System, 20, "your helper finished: Here.\nPrompt: a fox")));

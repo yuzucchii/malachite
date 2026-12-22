@@ -1071,6 +1071,7 @@ mod tests {
             created_ms: at,
             parts: vec![Part::Text { text: text.into() }],
             status,
+            place: Default::default(),
         }
     }
 

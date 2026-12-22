@@ -98,17 +98,22 @@ pub mod caps {
     /// fix of the API-disabled 403 with their own Google sign-in.
     pub const GOOGLE_ENABLE_API_V1: &str = "google-enable-api.v1";
 
+    /// Running turns stay the newest entry of their room (docs/specs/live-turn.md): `Message::place`,
+    /// `Request::RoomPage`, and `Event::MessageCut`, which is sent only to clients whose `Hello` lists this capability.
+    pub const LIVE_TURN_V1: &str = "live-turn.v1";
+
     /// Everything mlcd provides.
     pub const DAEMON: &[&str] = &[
         BUILD_INFO, MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, QUIESCE, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1, SKILLS_V1, PLAN_V1, MEDIA_V1,
         CAPABILITIES_V1, USAGE_V1, CHILDREN_ASK_V1, MEDIA_CUTOUT, WATCH_V1, POLICY_EDIT_V1, APPROVALS_TIMEOUT_V1, GOOGLE_SIGNIN_V1,
-        ADK_AGENTS_V1, GOOGLE_ENABLE_API_V1,
+        ADK_AGENTS_V1, GOOGLE_ENABLE_API_V1, LIVE_TURN_V1,
     ];
     /// Everything sub-zero provides (in its `Hello`).
     pub const SUBZERO: &[&str] = &[SCHEDULE_ONCE_V1];
     /// What the GUI uses (it hides a feature when the daemon lacks the capability).
     pub const UI_WANTS: &[&str] = &[
         MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, CAPABILITIES_V1, USAGE_V1, WATCH_V1, POLICY_EDIT_V1, APPROVALS_TIMEOUT_V1,
+        LIVE_TURN_V1,
     ];
     /// What the CLI uses.
     pub const CLI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1, CAPABILITIES_V1, USAGE_V1];
@@ -140,6 +145,7 @@ pub mod caps {
             GOOGLE_SIGNIN_V1 => "Google sign-in for Gemini",
             ADK_AGENTS_V1 => "agents run by Google's ADK",
             GOOGLE_ENABLE_API_V1 => "turning the Vertex AI API on",
+            LIVE_TURN_V1 => "running turns below newer messages",
             _ => return None,
         })
     }

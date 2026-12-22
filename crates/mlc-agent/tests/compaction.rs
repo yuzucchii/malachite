@@ -108,7 +108,7 @@ impl ChatBackend for Model {
 }
 
 fn human(h: &Harness, text: &str) -> Message {
-    Message { id: MessageId::new(), category: h.info.category, room: h.info.room, author: Author::Human, created_ms: 1, parts: vec![Part::Text { text: text.into() }], status: MessageStatus::Complete }
+    Message { id: MessageId::new(), category: h.info.category, room: h.info.room, author: Author::Human, created_ms: 1, parts: vec![Part::Text { text: text.into() }], status: MessageStatus::Complete, place: Default::default() }
 }
 fn own(h: &Harness, text: &str) -> Message {
     Message { author: Author::Agent(h.info.id), ..human(h, text) }

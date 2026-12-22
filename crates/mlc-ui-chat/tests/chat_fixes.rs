@@ -85,6 +85,7 @@ impl DataSource for Recorder {
                     created_ms: now_ms(),
                     parts: vec![Part::Text { text: text.clone() }],
                     status: MessageStatus::Complete,
+                    place: Default::default(),
                 };
                 let posted = PostResult { message, mentions: Vec::new(), route: RouteOutcome::Chat };
                 return Box::pin(async move { Ok(Response::Posted(posted)) });
@@ -657,6 +658,7 @@ fn next_steps_of_an_unloaded_reply_use_its_preview(cx: &mut TestAppContext) {
         created_ms: now_ms() + 60_000,
         parts: vec![Part::Text { text: "The build broke.".into() }],
         status: MessageStatus::Failed { error: "exit status 1".into() },
+        place: Default::default(),
     }));
     let (chat, vcx) = open(cx, general);
     pump(vcx, &store, |s| s.messages(general).last().is_some_and(|m| matches!(m.status, MessageStatus::Failed { .. })));
@@ -680,6 +682,7 @@ fn next_steps_of_an_unloaded_reply_use_its_preview(cx: &mut TestAppContext) {
         created_ms: now_ms() + 1_000,
         parts: vec![Part::Text { text: "The parser is done.".into() }],
         status: MessageStatus::Complete,
+        place: Default::default(),
     }));
     pump(vcx, &store, |s| s.latest_delivery(general).is_some_and(|d| d.message == reply));
     assert!(store.read_with(vcx, |s, _| s.message(quill.room, reply).is_none()), "the reply's room isn't loaded");

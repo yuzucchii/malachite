@@ -1262,6 +1262,7 @@ mod busy_tests {
             created_ms: 1234,
             parts: vec![Part::Text { text: "x".repeat(4000) }, Part::Reasoning { text: "y".repeat(400) }],
             status: MessageStatus::Streaming,
+            place: Default::default(),
         };
         let b = Busy::of(&m, Some(&AgentState::Thinking), Some("high"));
         assert_eq!((b.started_ms, b.tokens), (1234, 1100));

@@ -186,6 +186,7 @@ fn replies_and_notices() {
         created_ms: 1,
         parts: vec![],
         status: MessageStatus::Complete,
+        place: Default::default(),
     };
     let r = PostResult {
         message: message.clone(),

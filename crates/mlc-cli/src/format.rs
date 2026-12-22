@@ -651,6 +651,7 @@ mod tests {
             created_ms: now_ms(),
             parts,
             status,
+            place: Default::default(),
         }
     }
 

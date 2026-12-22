@@ -941,6 +941,7 @@ mod tests {
             created_ms: 0,
             parts,
             status: MessageStatus::Complete,
+            place: Default::default(),
         }
     }
 

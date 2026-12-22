@@ -395,6 +395,7 @@ impl ChatWidget {
                         created_ms: s.room_last_activity(d.room).unwrap_or_default(),
                         parts: vec![Part::Text { text: preview.to_owned() }],
                         status: if d.failed { MessageStatus::Failed { error: String::new() } } else { MessageStatus::Complete },
+                        place: Default::default(),
                     };
                     return suggestions::next_steps(&stand_in);
                 }

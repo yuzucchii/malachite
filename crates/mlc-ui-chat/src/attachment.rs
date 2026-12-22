@@ -471,6 +471,7 @@ mod tests {
             created_ms: 0,
             status: MessageStatus::Complete,
             parts: vec![Part::Text { text: "  hi @bob\n\n```rs\nfn x() {}\n```\n".into() }],
+            place: Default::default(),
         };
         assert_eq!(message_raw_text(&m), "  hi @bob\n\n```rs\nfn x() {}\n```\n");
         m.parts.push(Part::Text { text: String::new() });

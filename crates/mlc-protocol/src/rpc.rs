@@ -80,6 +80,9 @@ pub enum Request {
     // ── messages ──
     /// Newest-last page of history. `before` = exclusive cursor.
     History { room: Room, before: Option<MessageId>, limit: u32 },
+    /// A page with the turns that reach into it (docs/specs/live-turn.md §5; capability `live-turn.v1`). `before` = the
+    /// [`crate::timeline::RoomPage::floor`] of the page after it, `None` = the newest page. Answers [`Response::RoomPage`].
+    RoomPage { room: Room, before: Option<u64>, limit: u32 },
     /// Post as the human. If an agent lives in `room`, it receives the message.
     SendMessage { room: Room, text: String },
     /// Cancel the agent turn producing this message.
@@ -708,6 +711,8 @@ pub enum Response {
     Approvals(Vec<crate::locks::ApprovalEntry>),
     /// Answer to `EnableProviderApi`.
     ApiEnabled(crate::keys::ApiEnable),
+    /// Answer to `Request::RoomPage`.
+    RoomPage(crate::timeline::RoomPage),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -789,6 +794,12 @@ pub enum Event {
     WatchRemoved { id: crate::watch::WatchId, category: CategoryId },
     /// A watch fired: `what` says what it did, in English ("nudged @kitsune: Step done…").
     WatchFired { id: crate::watch::WatchId, agent: AgentId, category: CategoryId, what: String },
+
+    // ── running turns (docs/specs/live-turn.md; additive) ──
+    /// The running turn `id` goes on below another message: apply with [`crate::timeline::Place::apply_cut`]. Sent only to
+    /// clients whose `Hello` lists `live-turn.v1`: before the `MessageCreated` of the message it makes way for, or after
+    /// the `MessageFinished` of the turn it moves under.
+    MessageCut { id: MessageId, category: CategoryId, room: Room, keep: usize, cut: crate::timeline::Cut },
 }
 
 impl Event {
@@ -802,7 +813,7 @@ impl Event {
             Event::ThreadUpserted(t) => t.category,
             Event::MessageCreated(m) => m.category,
             Event::MessageDelta { category, .. } => *category,
-            Event::MessageFinished { category, .. } => *category,
+            Event::MessageFinished { category, .. } | Event::MessageCut { category, .. } => *category,
             Event::AgentUpserted(a) => a.category,
             Event::AgentRemoved { category, .. } => *category,
             Event::PermissionRequested(p) | Event::PermissionResolved(p) => p.category,
@@ -1023,6 +1034,7 @@ mod additive_tests {
                 },
             }],
             status: MessageStatus::Complete,
+            place: Default::default(),
         };
         let posted = Response::Posted(PostResult {
             message: msg,

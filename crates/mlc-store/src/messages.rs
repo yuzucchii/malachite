@@ -18,6 +18,7 @@ fn message_row(r: &Row<'_>) -> rusqlite::Result<Message> {
         created_ms: codec::millis(r, 5)?,
         status: codec::json(r, 6)?,
         parts: codec::json(r, 7)?,
+        place: Default::default(),
     })
 }
 

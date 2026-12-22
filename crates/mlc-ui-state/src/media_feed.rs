@@ -635,7 +635,7 @@ mod tests {
     }
 
     fn msg(category: CategoryId, room: Room, author: Author, at: Millis, parts: Vec<Part>, status: MessageStatus) -> Message {
-        Message { id: MessageId::new(), category, room, author, created_ms: at, parts, status }
+        Message { id: MessageId::new(), category, room, author, created_ms: at, parts, status, place: Default::default() }
     }
 
     fn setup() -> (CategoryId, Room, Room) {

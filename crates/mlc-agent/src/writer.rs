@@ -23,6 +23,7 @@ impl MessageWriter {
             created_ms: mlc_protocol::now_ms(),
             parts: vec![],
             status: MessageStatus::Streaming,
+            place: Default::default(),
         };
         env.emit(Event::MessageCreated(msg.clone()));
         Self { env, msg, finished: false }

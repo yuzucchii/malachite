@@ -476,6 +476,7 @@ async fn a_reloaded_conversation_names_attachments_by_handle() {
         created_ms: 1,
         parts,
         status: MessageStatus::Complete,
+        place: Default::default(),
     };
     h.env.messages.lock().push(msg(vec![Part::Text { text: "see this".into() }, Part::Attachment { attachment: shot.clone() }]));
     h.env.messages.lock().push(msg(vec![Part::Attachment { attachment: shot.clone() }]));
@@ -510,6 +511,7 @@ async fn a_big_image_does_not_blow_up_the_prompt_estimate() {
             created_ms: i,
             parts: vec![Part::Text { text: format!("earlier message {i}") }],
             status: MessageStatus::Complete,
+            place: Default::default(),
         };
         h.env.messages.lock().push(m);
     }

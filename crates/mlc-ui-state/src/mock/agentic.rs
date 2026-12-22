@@ -237,7 +237,7 @@ impl MockInner {
             parts.push(Part::Attachment { attachment: s.attachment.clone() });
         }
         let message =
-            Message { id: MessageId::new(), category, room, author: Author::Human, created_ms: now_ms(), parts, status: MessageStatus::Complete };
+            Message { id: MessageId::new(), category, room, author: Author::Human, created_ms: now_ms(), parts, status: MessageStatus::Complete, place: Default::default() };
         self.insert_message(db, message.clone());
         let parsed = mention::parse(&text);
         let mut mentions = Vec::new();

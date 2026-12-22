@@ -89,6 +89,7 @@ fn long_room(cx: &mut TestAppContext, n: usize) -> (Entity<AppStore>, Arc<Rig>, 
             created_ms: 1_000_000 + i as u64 * 600_000,
             parts: vec![Part::Text { text: body(i) }],
             status: MessageStatus::Complete,
+            place: Default::default(),
         }));
     }
     pump(vcx, &store, |s| s.messages(room).len() >= n);
@@ -161,6 +162,7 @@ fn streaming_into_a_long_room(cx: &mut TestAppContext) {
         created_ms: u64::MAX / 4,
         parts: vec![Part::Text { text: "start".into() }],
         status: MessageStatus::Streaming,
+        place: Default::default(),
     }));
     frame(vcx);
     let before = perf::snapshot();

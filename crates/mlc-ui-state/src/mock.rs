@@ -471,6 +471,7 @@ impl MockInner {
                     created_ms: now_ms(),
                     parts: vec![Part::Text { text: text.clone() }],
                     status: MessageStatus::Complete,
+                    place: Default::default(),
                 };
                 self.insert_message(db, msg.clone());
                 if let Some(agent) = db.agents.iter().find(|a| a.room == room && a.state != AgentState::Stopped).map(|a| a.id) {
@@ -502,6 +503,7 @@ impl MockInner {
                         created_ms: now_ms(),
                         parts: vec![Part::Text { text: text.clone() }],
                         status: MessageStatus::Complete,
+                        place: Default::default(),
                     };
                     let prompt = Some((msg.room, msg.id));
                     self.insert_message(db, msg);
@@ -1163,6 +1165,7 @@ fn run_turn(weak: &Weak<MockInner>, agent: AgentId, prompt: Option<(Room, Messag
             created_ms: now_ms(),
             parts: vec![],
             status: MessageStatus::Streaming,
+            place: Default::default(),
         };
         db.running.insert(agent, (msg.id, cancel.clone()));
         inner.insert_message(&mut db, msg.clone());

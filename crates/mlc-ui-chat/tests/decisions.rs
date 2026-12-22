@@ -467,6 +467,7 @@ fn the_transcript_row_follows_the_card(cx: &mut TestAppContext) {
         created_ms: 11,
         parts: vec![Part::Decision { decision: d.id, class: DecisionClass::Plan, title: d.title() }],
         status: MessageStatus::Complete,
+        place: Default::default(),
     };
     rec.mock.emit(Event::MessageCreated(message));
     for _ in 0..200 {

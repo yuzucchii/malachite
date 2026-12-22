@@ -35,7 +35,7 @@ pub(in crate::mock) fn agent_spec(name: &str, provider: ProviderId, model: &str)
 fn push(db: &mut Db, category: CategoryId, room: Room, author: Author, minutes_ago: u64, parts: Vec<Part>, status: MessageStatus) -> MessageId {
     let created_ms = now_ms().saturating_sub(minutes_ago * MIN);
     let id = MessageId::new();
-    db.messages.entry(room).or_default().push(Message { id, category, room, author, created_ms, parts, status });
+    db.messages.entry(room).or_default().push(Message { id, category, room, author, created_ms, parts, status, place: Default::default() });
     if let Some(t) = room.thread.and_then(|t| db.threads.iter_mut().rev().find(|x| x.id == t)) {
         t.updated_ms = t.updated_ms.max(created_ms);
     }
