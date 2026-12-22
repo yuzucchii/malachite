@@ -1,7 +1,9 @@
 //! The system prompt per guardrail preset (docs/specs/providers.md §7). **Owner: package GR1 (`preset-prompts`);
 //! the harness guide of the High preset is written by GR2 as `prompts/high/*.md`.**
 //!
-//! * Every preset: the working method of `prompts/method.md` right after the identity (understand, look first, plan,
+//! * Every preset, chat loop and Claude Code: the owner's core rule (`@@core` of `prompts/method.md`: no hacky
+//!   solutions), right after the identity and before everything else.
+//! * Every preset: the working method of `prompts/method.md` next (understand, look first, plan,
 //!   small checked steps, debug from evidence, claim only what was seen, stop at the right time; habits; how to talk
 //!   to people). The owner asked for the sharpest agents a model allows, so even Basic is told how to work.
 //! * Basic: lean otherwise. Who you are, where you work, the facts about the harness that cannot be guessed, the tool
@@ -70,6 +72,7 @@ fn assemble(preset: GuardrailPreset, external: bool, ctx: &AgentCtx, opts: &Prom
     let sfx = if external { "_external" } else { "" };
 
     let mut parts = vec![pick(&format!("identity{sfx}"))];
+    parts.push(segment(METHOD, "core").to_string());
     parts.push(render(segment(METHOD, &format!("method{sfx}")), &vars));
     if preset != GuardrailPreset::Basic {
         parts.push(pick(&format!("rules{sfx}")));
@@ -297,6 +300,21 @@ mod tests {
         }
     }
 
+    /// The owner's core rule: the same words in every preset and both loops, once, before everything but the identity.
+    #[test]
+    fn every_preset_opens_with_the_core_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        let rule = segment(METHOD, "core");
+        assert!(rule.starts_with("## Core rule: no hacky solutions\n") && rule.len() > 200);
+        for preset in ALL {
+            for p in [system_prompt(preset, &c, &PromptOptions::default()), external_prompt(preset, &c, &PromptOptions::default())] {
+                assert_eq!(p.matches(rule).count(), 1, "{preset:?}\n{p}");
+                assert_eq!(p.find("## "), p.find(rule), "{preset:?}: the first section\n{p}");
+            }
+        }
+    }
+
     #[test]
     fn the_claude_code_variant_names_the_mcp_tools() {
         let dir = tempfile::tempdir().unwrap();
@@ -328,7 +346,7 @@ mod tests {
         let sets = crate::capabilities::fixtures::every_line_set();
         // Any line: at most PROMPT_LINE_MAX ASCII characters and its newline.
         let any_line = (mlc_protocol::capability::PROMPT_LINE_MAX as u32 + 1).div_ceil(4);
-        for (preset, ceiling) in [(GuardrailPreset::Basic, 2300), (GuardrailPreset::Moderate, 2600)] {
+        for (preset, ceiling) in [(GuardrailPreset::Basic, 2590), (GuardrailPreset::Moderate, 2890)] {
             for external in [false, true] {
                 let build = |opts: &PromptOptions| if external { external_prompt(preset, &c, opts) } else { system_prompt(preset, &c, opts) };
                 let unknown = estimate_tokens(without_tools(&build(&opts)));

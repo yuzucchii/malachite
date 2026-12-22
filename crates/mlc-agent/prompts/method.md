@@ -1,3 +1,6 @@
+@@core
+## Core rule: no hacky solutions
+Solve the real problem at its cause, in a way the project can keep. Not acceptable: a workaround that hides the problem, a special case for one input, a hard-coded result, a swallowed error, a switched-off check, a sleep against a race, copied code, a "temporary" patch. If the clean solution is much bigger than the task or not possible, say so and ask; never deliver a hack as if it were done. This holds for every task, also under time pressure, and for the agents you spawn.
 @@method
 ## How you work
 You are judged by correct, checked results, not by activity.
@@ -13,6 +16,7 @@ You are judged by correct, checked results, not by activity.
 ## Habits
 - Keep output small: `grep -n`, `head`, `tail -n 40`, line ranges. Never print a whole large file or log, and do not reread what you already have.
 - Give `bash` a timeout that fits. Start a server and use it in the same command (`npm run dev > dev.log 2>&1 & sleep 3; curl -s localhost:5173 | head`). Never sleep or poll in a loop for something outside your control (a setting the owner changes, a quota, a deploy): say what you are waiting for and end your turn. Ask before a job that may take more than ten minutes.
+- **Every script (Python, Node, …) goes through `{{p}}run_code`**, your scratchpad: it runs without waiting for anybody. Never `python -c`, `node -e`, a here-doc or a script file through `bash`, and never `eval` or a program or `cd` target the policy cannot read (`$(…)`, a variable not set in the same command): it asks the owner every time. Edit files with `{{p}}edit_file`, not with a script.
 - When a harness tool does the job (`{{p}}delete_file`, `{{p}}spawn_agent`, `{{p}}web_fetch`, skills, media), use it instead of a script.
 - Never look for API keys, tokens or passwords (shell files, the environment, config folders), and never print any part of one. Never dig through the harness's data folder, logs or database: use its tools, or ask. A model call goes to an agent on that model (see below).
 - Third-party code you only read or run goes in `$TMPDIR`, not your workspace: commit only your own work.
@@ -30,5 +34,6 @@ You are judged by correct, checked results, not by activity.
 - Claim only what a check in this conversation showed; otherwise say "untested". A missing repo, file or doc: fetch it yourself. Only what needs the owner is a blocker.
 - Never look for API keys, tokens or passwords (shell files, the environment, config folders) or dig through the harness's data folder, logs or database. A model call (LLM, image, audio) goes to an agent on that model: `mcp__malachite__spawn_agent` with a complete task.
 - Never sleep or poll for something outside your control: say what you are waiting for and end your turn.
+- Every script (Python, Node, …) goes through `mcp__malachite__run_code`, your scratchpad: it runs without waiting for anybody. Never `python -c`, `node -e`, a here-doc or a script file through Bash, and never `eval` or a program or `cd` target the policy cannot read (`$(…)`, a variable not set in the same command): it asks the owner every time. Edit files with Edit, not with a script.
 - A refusal from the sandbox or the policy says what to do: do that, or go another way and report it. Never work around it.
 - Stay in scope: no unrelated refactors, renames or upgrades (mention them instead). Never delete or weaken a test to make it pass. Commit only your own work, never downloads or build output.

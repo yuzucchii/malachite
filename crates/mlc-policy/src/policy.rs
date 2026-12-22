@@ -8,7 +8,7 @@ use crate::pathutil::{
     workspace_roots,
 };
 use crate::rules::{RuleDecision, RuleSet, RulesError};
-use crate::signature::signature;
+use crate::signature::{exact, signature, without_noise};
 use dashmap::DashMap;
 use mlc_protocol::{AgentId, CategoryId, PermissionMode, PermissionScope, PolicyDecision};
 use parking_lot::RwLock;
@@ -96,12 +96,15 @@ impl Approval {
 #[derive(Default, Debug)]
 struct ApprovalSet {
     exact: HashSet<String>,
+    /// What older approvals mean now that some flags do not count (`signature::without_noise`).
+    renamed: HashSet<String>,
     /// `write <dir>` approvals (directory prefixes).
     write_dirs: Vec<PathBuf>,
 }
 
 impl ApprovalSet {
     fn insert(&mut self, sig: &str) {
+        self.renamed.extend(without_noise(sig));
         if self.exact.insert(sig.to_string())
             && let Some(dir) = sig.strip_prefix("write ")
             && Path::new(dir).is_absolute()
@@ -113,10 +116,12 @@ impl ApprovalSet {
         if let Some(dir) = sig.strip_prefix("write ") {
             self.write_dirs.retain(|d| d != Path::new(dir));
         }
-        self.exact.remove(sig)
+        let had = self.exact.remove(sig);
+        self.renamed = self.exact.iter().filter_map(|s| without_noise(s)).collect();
+        had
     }
     fn matches(&self, sig: &str) -> bool {
-        if self.exact.contains(sig) {
+        if self.exact.contains(sig) || self.renamed.contains(sig) {
             return true;
         }
         match sig.strip_prefix("write ") {
@@ -739,7 +744,7 @@ pub(crate) fn evaluate_parsed(zones: &Zones, ctx: &CommandCtx, cwd: &Path, comma
     let mut needs: Vec<Need> = Vec::new();
     let start = lexical(&if cwd.is_absolute() { cwd.to_path_buf() } else { ctx.workdir.join(cwd) });
     let mut wd = Cwd { cur: start, known: true, old: None, stack: Vec::new() };
-    let raw_sig: String = command.trim().chars().take(200).collect();
+    let raw_sig = exact(command);
     let unknown_cwd_need = |what: &str| Need {
         signature: raw_sig.clone(),
         reason: format!("{what} after a `cd` whose target cannot be resolved, so the policy cannot tell where it lands"),

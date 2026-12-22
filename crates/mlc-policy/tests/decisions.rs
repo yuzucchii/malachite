@@ -412,7 +412,7 @@ fn reasons_and_signatures() {
         other => panic!("{other:?}"),
     }
     match policy.check_command(&ctx, "docker ps -a && curl -s https://x") {
-        PolicyDecision::Ask { signature, .. } => assert_eq!(signature, "docker ps -a && curl -s"),
+        PolicyDecision::Ask { signature, .. } => assert_eq!(signature, "docker ps -a && curl"),
         other => panic!("{other:?}"),
     }
     match policy.check_command(&ctx, "echo hi > ~/notes/today.md") {

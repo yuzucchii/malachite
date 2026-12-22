@@ -1798,3 +1798,32 @@ Taken while the parts were put together:
 392. **While mlcd stops, nothing is concluded** and no agent is written down as off, so the next mlcd finds the swarm as it
      was. The lock of the data dir is released explicitly, because a process being started holds a copy of it.
 393. **The workflow tools are offered only to agents on Pragma.** Every other agent's tool list stays as it was.
+394. **Programs run through `run_code`, not through the shell** (2026-12-22). Of 273 approvals the owner had to answer,
+     215 were scripts: `"$PY" x.py` (the policy cannot read a program in a variable), `cd "$DIR" && …`, inline code and
+     here-docs. The policy stays as strict as it was; agents get a tool whose command it can read. `run_code` saves the
+     program in `.scratch/code/` (ignores itself, emptied with the task's other dirs), runs it with the interpreter
+     written out, through the same policy and sandbox as `bash`, and is offered to chat agents and, over MCP, to Claude
+     Code. When the policy does ask (read-only mode), the card shows the program. The chat calls it "Code". The prompt
+     ceilings of 236 rise by 150 tokens for the rule. Numbers 380 to 393 belong to the workflow engine's branch.
+395. **"on" is never sent as a level** (2026-12-22). A custom endpoint with `send_reasoning_effort` got
+     `reasoning_effort: "on"` for a model that thinks but has no levels; Requesty refuses the whole request (400), so
+     an image agent failed before it saw any picture. Now such a request carries no level.
+396. **The policy reads variables whose value is certain, and approvals name what they cover** (2026-12-22). The owner's
+     database held 384 approvals, nearly all for one exact text: agents write `PY="…/python"` and then `"$PY" x.py 1 2`,
+     which was "a program nobody knows", asked again for every argument. Now `$NAME` is read as its value when the name
+     is assigned once in the text, mentioned nowhere else, sure to have run before (not in a branch, a subshell or the
+     background) and nothing changes variables unseen (`eval`, `source`, `read "$x"`, …); else the text is judged as
+     before (`mlc-policy/src/vars.rs`). The locks see through it as well: `X=rm; $X f` is denied, no longer asked.
+     Replaying the 6,983 commands the owner's agents had run: 542 questions became 219 (of 355 real ones, 251 less), no
+     allowed command asks, and one read of Malachite's own database is now refused.
+     Two faults of "Always" went with it. A long text was stored as its first 200 characters: that approval, and the
+     joining of equal requests on one card, covered any other text with the same beginning, and a text with ` && ` in it
+     was never found again. Long texts now carry a hash of the whole (`signature::exact`); cut-off approvals stored
+     before no longer match anything. And flags that change nothing about the question (`curl -s`/`-L`/`-o`, all of
+     ffmpeg, ffprobe, sips) are left out of the signature; those that do (`curl -d`, `-T`, `-k`) stay. Older approvals
+     are read the same way.
+397. **Core rule for every agent: no hacky solutions** (2026-12-22, the owner's words: "add a core rule: no hacky
+     solutions, all presets shall follow"). One block, `@@core` in `mlc-agent/prompts/method.md`, stands right after the
+     identity in Basic, Moderate and High, for chat agents and Claude Code alike. It names what counts as a hack, so a
+     model can check itself, and what to do instead: say that the clean way is bigger or impossible, and ask. The
+     prompt ceilings of 236 rise by 140 tokens for it.

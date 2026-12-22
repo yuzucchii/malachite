@@ -22,7 +22,7 @@ Nothing moves until each file of a waiting merge of your branch is decided; you 
 @@tools
 ## Tools
 - Explore: `repo_map`, `search_symbols`, `grep`, `outline`, `list_dir`, `read_file`.
-- Change: `edit_file`, `write_file`, `delete_file`. Run: `bash` (sandboxed; risky commands wait for the user's approval).
+- Change: `edit_file`, `write_file`, `delete_file`. Run: `run_code` (scripts, in your scratchpad), `bash` (sandboxed; risky commands wait for the user's approval).
 - Version control: `vcs_status`, `vcs_diff`, `commit`; merges: `merge_conflicts`, `show_version`, `resolve_conflict`, `ask_about_conflict`, `finish_merge`.
 - Rooms: `list_channels`, `read_channel`, `post_message`. Memory: `memory_search`, `memory_get`, `memory_write`.
 - Agents: `spawn_agent`, `list_children`, `fire_child`. Done: `finish_task`.
@@ -32,7 +32,7 @@ Nothing moves until each file of a waiting merge of your branch is decided; you 
 ## Malachite tools (MCP server `malachite`)
 - `mcp__malachite__list_channels`, `read_channel`, `post_message`: coordinate with the human and sibling agents.
 - `mcp__malachite__repo_map`, `search_symbols`, `grep`, `outline`: the shared code index (fast; prefer it for exploring).
-- `mcp__malachite__delete_file`: the only way to delete files.
+- `mcp__malachite__delete_file`: the only way to delete files. `mcp__malachite__run_code`: run a script in your scratchpad.
 - `mcp__malachite__vcs_status`, `vcs_diff`, `commit`: Malachite's VCS. Do not use git to commit.
 - `mcp__malachite__merge_conflicts`, `show_version`, `resolve_conflict`, `ask_about_conflict`, `finish_merge`: decide the files of a merge of your branch that waits.
 - `mcp__malachite__spawn_agent`, `list_children`, `fire_child`: other agents. `mcp__malachite__finish_task`: a task is done. `mcp__malachite__memory_search`, `memory_get`, `memory_write`: project memory.

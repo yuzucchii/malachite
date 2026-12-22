@@ -378,7 +378,12 @@ fn until(ms: Millis, now: Millis) -> String {
 // ───────────────────────────── tools & parts ─────────────────────────────
 
 /// One-line summary of a tool's input (the interesting argument).
-pub fn tool_input_summary(_name: &str, input: &serde_json::Value) -> String {
+pub fn tool_input_summary(name: &str, input: &serde_json::Value) -> String {
+    if name.strip_prefix("mcp__malachite__").unwrap_or(name) == "run_code"
+        && let Some(t) = ["title", "file", "code"].iter().find_map(|k| input.get(k)?.as_str().map(str::trim).filter(|s| !s.is_empty()))
+    {
+        return tool_input_summary("", &serde_json::json!({ "text": t }));
+    }
     const KEYS: [&str; 11] = [
         "command",
         "path",

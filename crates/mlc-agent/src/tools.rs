@@ -13,7 +13,7 @@ use std::time::Duration;
 
 /// Every tool name, in a stable order.
 pub const ALL_TOOLS: &[&str] = &[
-    "read_file", "write_file", "edit_file", "delete_file", "list_dir", "bash", "search_symbols", "grep", "repo_map",
+    "read_file", "write_file", "edit_file", "delete_file", "list_dir", "bash", "run_code", "search_symbols", "grep", "repo_map",
     "outline", "list_channels", "read_channel", "post_message", "commit", "vcs_status", "vcs_diff", "stage_ui_build",
     "finish_task", "delegate",
     // memory (docs/specs/memory-retrieval.md)
@@ -40,7 +40,7 @@ pub const MEMORY_TOOLS: &[&str] = &["memory_search", "memory_get", "memory_write
 /// its own Read cannot open (attachment handles, audio, office files): a helper
 /// reads those ([`EXTERNAL_READ_FILE`]).
 pub const EXTERNAL_TOOLS: &[&str] = &[
-    "read_file", "delete_file", "search_symbols", "grep", "repo_map", "outline", "list_channels", "read_channel", "post_message",
+    "read_file", "delete_file", "run_code", "search_symbols", "grep", "repo_map", "outline", "list_channels", "read_channel", "post_message",
     "commit", "vcs_status", "vcs_diff", "stage_ui_build", "finish_task",
     "memory_search", "memory_get", "memory_write",
     "merge_conflicts", "show_version", "resolve_conflict", "ask_about_conflict", "finish_merge",
@@ -51,6 +51,9 @@ pub const EXTERNAL_TOOLS: &[&str] = &[
     "goal_done",
 ];
 
+/// `run_code`: programs in a scratchpad.
+mod code;
+pub use code::{SCRATCH_CODE_DIR, SCRATCH_DIR};
 /// Merge-decision tools (`docs/VCS_FINGERPRINT_PLAN.md` §6).
 mod merge;
 
@@ -140,12 +143,13 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
             "List a directory of your workspace (non-recursive). Directories end with '/'. Use repo_map for a project overview.",
             obj(json!({ "path": {"type": "string", "description": "Directory relative to the workspace root. Default '.'."} }), &[])),
         def("bash",
-            "Run a shell command (bash -lc) in your workspace, sandboxed and checked by policy. Risky commands may wait for human approval; blocked commands (rm, sudo, kill, …) are always refused, with what to do instead. Returns stdout, stderr and the exit code; long output is cut, so filter it (`| tail -n 40`, `grep`). A background process whose output is not redirected to a file stops when the command ends: start a dev server and use it in the same command.",
+            "Run a shell command (bash -lc) in your workspace, sandboxed and checked by policy. Risky commands may wait for human approval; blocked commands (rm, sudo, kill, …) are always refused, with what to do instead. Scripts go through run_code: inline code (`python -c`, here-docs) `eval` and a program or `cd` target the policy cannot read (`$(…)`, a variable not set in the same command) wait for approval here. Returns stdout, stderr and the exit code; long output is cut, so filter it (`| tail -n 40`, `grep`). A background process whose output is not redirected to a file stops when the command ends: start a dev server and use it in the same command.",
             obj(json!({
                 "command": {"type": "string", "description": "The command line."},
                 "cwd": {"type": "string", "description": "Working directory relative to the workspace root. Default '.'."},
                 "timeout_secs": {"type": "integer", "minimum": 1, "maximum": MAX_BASH_TIMEOUT_S, "description": "Timeout in seconds. Default 120."}
             }), &["command"])),
+        code::def_run_code(),
         def("search_symbols",
             "Fuzzy-search code symbols (functions, types, methods…) in the project index. Returns path:line, kind and signature.",
             obj(json!({
@@ -470,6 +474,7 @@ pub(crate) async fn run_tool(
         "delete_file" => delete_file(env, ctx, &input, ui).await,
         "list_dir" => list_dir(env, ctx, &input).await,
         "bash" => bash(env, ctx, &input, ui).await,
+        code::RUN_CODE => code::run_code(env, ctx, &input, ui).await,
         "search_symbols" => search_symbols(env, ctx, &input).await,
         "grep" => grep(env, ctx, &input).await,
         "repo_map" => repo_map(env, ctx, &input).await,
@@ -821,10 +826,16 @@ async fn bash(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: Option<&mut
     let command = s_arg(input, "command")?.trim().to_string();
     if command.is_empty() { return Err("empty command".into()); }
     let cwd = resolve_path(&ctx.workdir, opt_s(input, "cwd").unwrap_or("."))?.abs;
-    let timeout = opt_u(input, "timeout_secs").unwrap_or(DEFAULT_BASH_TIMEOUT_S).clamp(1, MAX_BASH_TIMEOUT_S);
     // Judged in the directory it runs in (`cd ..`-free escapes like `touch ../x`).
     let decision = env.check_command_in(ctx, &cwd, &command).await;
     authorize(env, ctx, decision, PermissionSubject::Command { command: command.clone(), cwd: cwd.clone() }, ui).await?;
+    execute(env, ctx, command, cwd, timeout_of(input)).await
+}
+
+fn timeout_of(input: &Value) -> u64 { opt_u(input, "timeout_secs").unwrap_or(DEFAULT_BASH_TIMEOUT_S).clamp(1, MAX_BASH_TIMEOUT_S) }
+
+/// Run an authorized command and put its output, errors and exit code into one text.
+async fn execute(env: &dyn AgentEnv, ctx: &AgentCtx, command: String, cwd: PathBuf, timeout: u64) -> TResult {
     let out = env
         .exec(ctx, ExecRequest { command: command.clone(), cwd, timeout: Duration::from_secs(timeout) })
         .await

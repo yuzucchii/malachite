@@ -283,7 +283,8 @@ pub struct ToolView<'a> {
 
 /// Use one vocabulary in the transcript and in the tool history.
 pub fn tool_label(name: &str) -> &str {
-    match name {
+    match model::own_tool(name) {
+        "run_code" => "Code",
         "search_symbols" | "Grep" | "grep" => "Search",
         "Glob" | "glob" => "Find files",
         "edit_file" | "Edit" => "Edit",
@@ -291,12 +292,13 @@ pub fn tool_label(name: &str) -> &str {
         "read_file" | "Read" => "Read",
         "bash" | "Bash" | "shell" | "exec_command" => "Run",
         "run_tests" => "Run tests",
-        other => other,
+        _ => name,
     }
 }
 
 pub fn tool_icon(name: &str) -> &'static str {
-    match name {
+    match model::own_tool(name) {
+        "run_code" => icons::CODE,
         "search_symbols" | "Grep" | "grep" | "Glob" | "glob" => icons::SEARCH,
         "edit_file" | "Edit" | "Write" | "write_file" => icons::PENCIL,
         "read_file" | "Read" => icons::FILE,
@@ -395,11 +397,11 @@ pub fn tool_call(v: ToolView<'_>, on_toggle: ToggleHandler, cx: &App) -> AnyElem
         .on_toggle(move |o, w, cx| on_toggle(o, w, cx))
         .header_end(status);
     if v.open {
-        let input = serde_json::to_string_pretty(v.input).unwrap_or_default();
+        let (lang, input) = tool_input(v.name, v.input);
         disclosure = disclosure.child(
             CodeBlock::new(ElementId::NamedChild(Arc::new(v.id.clone()), "in".into()), input)
                 .embedded()
-                .lang("Input")
+                .lang(lang)
                 .max_height(px(220.)),
         );
         if let Some((output, error)) = v.result {
@@ -407,6 +409,14 @@ pub fn tool_call(v: ToolView<'_>, on_toggle: ToggleHandler, cx: &App) -> AnyElem
         }
     }
     tool_frame(disclosure, matches!(v.result, Some((_, true))), v.first, v.last, cx)
+}
+
+/// What an opened call shows as its input: a program as code, anything else as its JSON.
+fn tool_input(name: &str, input: &serde_json::Value) -> (String, String) {
+    match model::program_of(name, input) {
+        Some((lang, code)) => (lang.to_string(), code.to_string()),
+        None => ("Input".to_string(), serde_json::to_string_pretty(input).unwrap_or_default()),
+    }
 }
 
 pub fn orphan_result(id: ElementId, output: &str, is_error: bool, open: bool, on_toggle: ToggleHandler, cx: &App) -> AnyElement {
@@ -739,13 +749,10 @@ pub fn permission_card(
             .flex()
             .flex_col()
             .gap(px(4.))
-            .child(Label::new(name.clone()).mono().small())
+            .child(Label::new(tool_label(name).to_string()).mono().small())
             .child(
-                CodeBlock::new(
-                    SharedString::from(format!("perm-tool-{id}")),
-                    serde_json::to_string_pretty(input).unwrap_or_default(),
-                )
-                .lang("json")
+                CodeBlock::new(SharedString::from(format!("perm-tool-{id}")), tool_input(name, input).1)
+                .lang(model::program_of(name, input).map_or("json", |(lang, _)| lang).to_string())
                 .max_height(px(180.)),
             )
             .into_any_element(),
@@ -1276,5 +1283,20 @@ mod busy_tests {
         assert_eq!(Busy::of(&m, Some(&AgentState::Thinking), Some("none")).note.as_deref(), Some("thinking"));
         assert_eq!(Busy::of(&m, Some(&AgentState::RunningTool { name: "bash".into() }), None).note.as_deref(), Some("running bash"));
         assert_eq!(Busy::of(&m, None, None).note, None);
+    }
+
+    #[test]
+    fn a_program_is_shown_as_code_under_its_title() {
+        let input = serde_json::json!({"title": "Crop the left wing", "language": "python", "code": "import sys\nprint(1)\n"});
+        for name in ["run_code", "mcp__malachite__run_code"] {
+            assert_eq!((tool_label(name), tool_icon(name)), ("Code", icons::CODE));
+            assert_eq!(model::tool_input_summary(name, &input), "Crop the left wing");
+            assert_eq!(tool_input(name, &input), ("python".to_string(), "import sys\nprint(1)\n".to_string()));
+        }
+        let again = serde_json::json!({"language": "python", "file": ".scratch/code/a.py"});
+        assert_eq!(model::tool_input_summary("run_code", &again), ".scratch/code/a.py");
+        assert_eq!(tool_input("run_code", &again).0, "Input");
+        assert_eq!(tool_label("mcp__other__thing"), "mcp__other__thing");
+        assert_eq!(tool_label("bash"), "Run");
     }
 }
