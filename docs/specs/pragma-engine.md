@@ -1,7 +1,7 @@
 # Pragma's engine: big swarms, complex plans, proved results
 
-Status: the contracts are landed (protocol, tools, prompts, words, limits, with tests). The engine and the UI build on
-them (§13, §14). `pragma.md` holds for everything that is not said here: who may be on Pragma, the settings of the model,
+Status: landed (contracts, engine, card, settings, CLI, with tests). §14 is how the work was cut; what differs from it is
+said where it belongs. `pragma.md` holds for everything that is not said here: who may be on Pragma, the settings of the model,
 the slider, starting (§4.2), the record and the report that is read once. Where the two differ, this file wins.
 
 Owner's words: *it has to handle big swarms of agents, it has to handle complex workflows and phases, and it has to have
@@ -94,7 +94,7 @@ reviewers, then the plan in its order. Finishing begun work comes before startin
   it needs, and may see other finished work; it never sees work that still runs.
 * **Hold.** Nothing of a phase that has not begun starts while an agent's `replan` is unanswered (`Questions::hold`), or
   while the orchestrator is in a turn (at most 10 minutes): the owner may just have changed the request.
-* **How many.** `min(spec, setting)` workers, and `room()` (§10) says yes. Counted are tasks whose agent works; one that waits
+* **How many.** `min(spec, setting)` workers, or the number the owner gave this workflow, and `room()` (§10) says yes. Counted are tasks whose agent works; one that waits
   for its check, its review or its merge takes no slot.
 
 ## 5. Merging
@@ -183,7 +183,8 @@ one, what failed and why with the output, what stands, what is still planned, an
 **The answer** is `steer_workflow` (`Steer::apply`, which changes the plan or nothing): `decide` (retry with words, accept,
 skip), `phases` (replaces every phase of which nothing has started; `[]` ends the plan), `context` (for everybody who starts
 later), `review`. It works at any time, not only when asked. Words of a retry go into the task, so the next agent and a restart
-have them. The orchestrator's uncommitted edits or a merge that waits refuse a call that starts agents, like `run_workflow`.
+have them. The orchestrator's uncommitted edits or a merge that waits refuse a call that starts agents, like `run_workflow`
+(not a decision of the owner: he may not know of them).
 
 No answer when its turn has ended: two reminders, then the owner is asked (`TaskAsk::owner`, `waiting: owner`). It never runs
 out. A goal on the orchestrator does not nudge it while its workflow runs.
@@ -333,6 +334,7 @@ struct Record { /* … */
     told_ms: Millis,                    // View::ask's `since`
     outage: Option<Outage>,
     cut: Vec<String>,                   // tasks whose turn a pause cut
+    at_once: Option<u8>,                // the owner's number for this workflow: it wins over the plan and the setting
 }
 struct Asked { message: MessageId, delivered: bool, nudges: u8, since_ms: Millis, tasks: Vec<String>, plan: Option<String>, replan: Vec<String> }
 struct Outage { error: String, since_ms: Millis, tries: u32, next_ms: Millis, probe: Option<String> }
@@ -345,6 +347,7 @@ struct Run { /* … */
     fixes: u8,                          // sent back by the judge
     head: Option<ChangesetId>,          // at the last "go on": it got further when the head moved
     combining: Option<Combining>,       // { merge: String, rounds: u8, nudges: u8, since_ms: Millis }
+    helped: hands::Helped,              // go-ons, cuts, posts, whether the owner stopped it and had it go on
 }
 ```
 
@@ -524,7 +527,8 @@ Files: `mlc-ui-app/src/app/pragma_settings.rs`, `mlc-ui-state/src/{pragma.rs, mo
 2. The terms: line 1 ends "…up to 40 at a time and up to 300 in one workflow, fresh agents that check the work included." Line 3: "A swarm can use up a plan's limits or cost a lot. On API keys a workflow pauses at $50 (Settings); your
    spend caps and usage limits still apply."
 3. Agents with `meta.workflow` are one folded row under their orchestrator in the sidebar and in the agents list ("csv-reports: 23 agents, 18 at work"), open on click; the "spawned" forum lists the threads of ended workflows in one
-   group per workflow. A room that is open or unread stays visible.
+   group per workflow. The open room, one that asks for something, and an unread one the owner has opened before stay visible (every
+   message of a worker is unread: with all of them nothing would fold).
 
 ### When a part does not land
 
