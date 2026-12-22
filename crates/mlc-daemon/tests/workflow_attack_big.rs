@@ -3,8 +3,7 @@
 //! while, and a daemon that is killed in the middle. Judged like its owner would: exactly the right files, no agent and no
 //! model call for nothing, one report, and nothing said on the way that is not so.
 //!
-//! The smaller tests are single moments of that, every time. One with `#[ignore]` shows a defect that is not repaired yet:
-//! its reason names it.
+//! The smaller tests are single moments of that, every time.
 //!
 //! `MLC_SEED=<n>` plays another run, `MLC_KEEP=1` keeps the data dir of one that failed. The numbers (time, memory, events)
 //! are printed: `cargo test -p mlc-daemon --test workflow_attack_big -- --nocapture`.
@@ -379,7 +378,7 @@ fn wanted() -> BTreeMap<String, String> {
 // ───────────────────────────────── the rig ─────────────────────────────────
 
 /// How long the number in `pace` may be an old one.
-const STALE: Duration = Duration::from_secs(8);
+const STALE: Duration = Duration::from_secs(2);
 
 /// What a client saw of the workflow.
 #[derive(Default, Debug)]
@@ -402,7 +401,11 @@ struct Seen {
     busy_peak: usize,
 }
 
-fn working(w: &WorkflowStatus) -> usize { w.tasks().filter(|t| t.state == TaskState::Running && t.step == TaskStep::Work).count() }
+/// Agents that have a place: they work, or combine their work with what was merged before.
+fn working(w: &WorkflowStatus) -> usize {
+    let combines = |t: &TaskStatus| t.step == TaskStep::Merge && t.note.as_deref().is_some_and(|n| n.starts_with("combines"));
+    w.tasks().filter(|t| t.state == TaskState::Running && !t.queued && (t.step == TaskStep::Work || combines(t))).count()
+}
 
 impl Seen {
     fn agent(&mut self, a: &AgentInfo) {
@@ -426,14 +429,13 @@ impl Seen {
             let (count, why) = p.split_once(": ").unwrap_or((p, ""));
             *self.paces.entry(why.into()).or_default() += 1;
             let said: usize = count.split(' ').next().unwrap().parse().unwrap_or(999);
-            // The steps of the tasks are told before the next look counts again. That should last a moment, and lasts as
-            // long as a row of merges now: `a_row_of_merges_does_not_hold_up_the_starts`.
+            // Several start or report between two events.
             if said.abs_diff(n) <= 4 {
                 self.off = None;
             } else if self.off.get_or_insert_with(Instant::now).elapsed() > STALE {
                 self.wrong.insert(format!("for more than {STALE:?} pace says {said}, {n} work: {p}"));
             }
-            if w.tasks().all(|t| t.state != TaskState::Waiting) {
+            if w.tasks().all(|t| t.state != TaskState::Waiting && !t.queued) {
                 self.wrong.insert(format!("nobody waits for a place, but: {p}"));
             }
         }
@@ -719,7 +721,7 @@ async fn a_hundred_and_fifty_workers_with_every_trouble_at_once() {
     let before = r.workflow().await;
     tokio::time::sleep(Duration::from_millis(2_000)).await;
     let after = r.workflow().await;
-    // Why nobody starts is said. (Not while a row of merges is made: [`a_row_of_merges_does_not_hold_up_the_starts`].)
+    // Why nobody starts is said.
     let said = Instant::now();
     let mut w = after.clone();
     while working(&w) > 1 && !w.pace.as_deref().is_some_and(|p| p.contains("no memory")) {
@@ -820,7 +822,6 @@ async fn fifty_works_are_looked_at_while_the_daemon_dies_again_and_again() { loo
 /// Forty are done at about the same time and others wait for their places: those are taken while the forty are merged one
 /// after the other, and when nobody can start then, the owner reads why at once and not after the last merge.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "defect: each merge begins the look again, so nothing starts and `pace` stays old until the last of a row is made"]
 async fn a_row_of_merges_does_not_hold_up_the_starts() {
     let all: Vec<String> = (0..).map(|i| format!("x{i}")).filter(|x| trouble_of(&format!("part-{x}")) == Trouble::Nothing).take(120).collect();
     let tasks: Vec<Value> = all.iter().map(|x| task(&format!("part-{x}"), &format!("part {x}"), json!({"writes": [format!("out/{x}.txt")]}))).collect();
@@ -855,14 +856,16 @@ async fn a_row_of_merges_does_not_hold_up_the_starts() {
 }
 
 /// mlcd was killed just before it posted the message with `words` to the agent of `task`: neither that message nor what
-/// came after it is in the room, and `edit` makes the record what it was then.
+/// came after it is in the room, and the record has what was to be said. `edit`: what else it was then.
 async fn killed_before(fx: workflow_swarm::Fx, task: &str, words: &str, edit: impl FnOnce(&mut Value)) -> workflow_swarm::Fx {
     let (room, db) = (fx.agent_of(task).await.room, fx.dir.join("h/malachite.db"));
     fx.restart(|rec| {
-        edit(&mut rec["runs"][task]);
         let store = mlc_store::Store::open(&db).unwrap();
         let (all, _) = store.messages_through(room, None).unwrap();
         let told = all.iter().position(|m| m.author == Author::System && m.text().contains(words)).expect("it was told");
+        let run = &mut rec["runs"][task];
+        (run["helped"]["untold"], run["helped"]["words"]) = (json!(true), json!(all[told].text()));
+        edit(run);
         for m in &all[told..] {
             assert!(store.delete_message(m.id).unwrap());
         }
@@ -872,9 +875,7 @@ async fn killed_before(fx: workflow_swarm::Fx, task: &str, words: &str, edit: im
 
 /// mlcd dies after it wrote down that `right` combines its work, and before it told it so. The report `right` gave before
 /// is not the answer to that: it has to be told, and nothing may turn in circles meanwhile.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "defect: after a restart a report from before the conflict is taken for the answer to it, and the loop of the workflow spins for ever"]
-async fn a_kill_between_the_conflict_and_its_message() {
+async fn a_kill_between_the_conflict_and_its_message(edit: impl FnOnce(&mut Value)) {
     use workflow_swarm::{call, finish, land, phase, pick, plan, project, put, task};
     let first = call("merge_conflicts", json!({})).after("combine");
     let right = vec![put("shared.txt", "right\n"), finish("Wrote right.").after("right"), first, put("shared.txt", "left and right\n"), pick("shared.txt", "combined"), land(), finish("Both lines are in shared.txt.")];
@@ -886,19 +887,29 @@ async fn a_kill_between_the_conflict_and_its_message() {
     fx.team.open("right");
     fx.until("right combines", |w| w.task("right").unwrap().note.as_deref().is_some_and(|n| n.contains("combines"))).await;
     fx.when("right is told", |t| t.turns("right") > 1).await;
-    let fx = killed_before(fx, "right", "others were merged first", |run| (run["after"], run["helped"]["untold"]) = (Value::Null, json!(false))).await;
+    let fx = killed_before(fx, "right", "others were merged first", edit).await;
     fx.team.open("combine");
     fx.team.open("other");
     let (w, report) = fx.ended().await;
     assert_eq!(w.state, WorkflowState::Done, "{report}");
     assert_eq!(fx.on("boss", "shared.txt").await.as_deref(), Some("left and right\n"));
+    let told = fx.told_to("right").await;
+    assert_eq!(told.iter().filter(|t| t.contains("others were merged first")).count(), 1, "{told:#?}");
     fx.daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kill_before_a_conflict_is_told() { a_kill_between_the_conflict_and_its_message(|_| {}).await; }
+
+/// The same in a record of an mlcd that wrote the two down one after the other: it has no word of what was to be said.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_conflict_that_was_never_told_of() {
+    a_kill_between_the_conflict_and_its_message(|run| (run["after"], run["helped"]["untold"], run["helped"]["words"]) = (Value::Null, json!(false), Value::Null)).await;
 }
 
 /// The same moment for a red check: the record says that its agent was told, the room does not have it. It has to read
 /// what failed, and a repair it never knew of is none of the two it has.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "defect: words that were written down as sent and are not in the room count: the first repair is \"2 of 2\""]
 async fn a_kill_before_the_output_of_a_red_check_is_told() {
     use workflow_swarm::{finish, phase, plan, project, put, task};
     let steps = vec![put("api.txt", "wrong\n"), finish("Wrote api.txt."), put("api.txt", "right\n").after("repair"), finish("Now it is right.")];
@@ -906,7 +917,7 @@ async fn a_kill_before_the_output_of_a_red_check_is_told() {
     fx.set(tuning::settings::PRAGMA_REVIEW_ROUNDS, json!(0)).await;
     fx.start(plan(vec![phase("p1", vec![TaskSpec { check: Some("cat api.txt && grep -q right api.txt".into()), ..task("api") }])])).await.unwrap();
     fx.when("api is told", |t| t.turns("api") > 1).await;
-    let fx = killed_before(fx, "api", "fails in your working copy", |run| run["helped"]["untold"] = json!(true)).await;
+    let fx = killed_before(fx, "api", "fails in your working copy", |_| {}).await;
     fx.when("api goes on", |t| t.turns("api") > 2).await;
     let told = fx.told_to("api").await;
     fx.team.open("repair");
@@ -920,7 +931,6 @@ async fn a_kill_before_the_output_of_a_red_check_is_told() {
 /// The owner allows four at once. Forty workers report, every check is red, and all of them get their work back: they
 /// repair it four at a time too. (A slow machine or a small memory is what the number is for.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "defect: work that is sent back (red check, findings) starts without asking for a place: 40 at once where 4 may"]
 async fn work_that_comes_back_keeps_to_the_number_at_once() {
     use workflow_swarm::{bash, finish, phase, plan, project, task};
     let team = workflow_swarm::Team::ruled(|who, n, _| {
@@ -952,16 +962,14 @@ async fn work_that_comes_back_keeps_to_the_number_at_once() {
 }
 
 /// Every `finish_task` of `scan` is refused, because a list is made from its report and it names no item. An agent that
-/// only repeats that call is a loop like any other: its turn is cut and it is told so, and then it is a fault.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "defect: hands::calls leaves finish_task out, so an agent whose report is refused again and again is no loop: 257 requests"]
-async fn a_refused_report_again_and_again_is_a_loop() {
+/// only repeats that call is a loop like any other: its turn is cut and it is told so, and then it is a fault. Requests.
+async fn refused_again_and_again(words: impl Fn(usize) -> String + Send + Sync + 'static) -> usize {
     use workflow_swarm::{bash, finish, phase, plan, project, task};
-    let team = workflow_swarm::Team::ruled(|who, n, _| {
+    let team = workflow_swarm::Team::ruled(move |who, n, _| {
         who.starts_with("scan").then(|| {
             // As fast as no model is; the calls of an agent are looked at every two seconds.
             std::thread::sleep(Duration::from_millis(100));
-            if n == 0 { bash("ls") } else { finish("Looked at all of it.") }
+            if n == 0 { bash("ls") } else { finish(&words(n)) }
         })
     });
     let fx = project(team, &[]).await;
@@ -977,9 +985,22 @@ async fn a_refused_report_again_and_again_is_a_loop() {
         assert!(started.elapsed() < Duration::from_secs(120), "neither given up nor asked about after {} requests", fx.team.total());
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    let t = w.task("scan").unwrap();
-    eprintln!("{} requests in {:.0?}, tried {:?}, ask {:?}", fx.team.total(), started.elapsed(), t.tried, t.ask);
-    assert!(t.ask.is_some(), "{t:#?}");
-    assert!(fx.team.total() < 160, "{} requests for a report that was refused every time", fx.team.total());
+    let (t, total) = (w.task("scan").unwrap(), fx.team.total());
+    eprintln!("{total} requests in {:.0?}, tried {:?}, ask {:?}", started.elapsed(), t.tried, t.ask);
+    assert!(t.tried.iter().map(|x| x.fault).eq([workflow::faults::TaskFault::Looping]) && t.ask.as_ref().is_some_and(|a| a.fault == workflow::faults::TaskFault::Looping), "{t:#?}");
     fx.daemon.shutdown().await;
+    total
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_report_again_and_again_is_a_loop() {
+    let total = refused_again_and_again(|_| "Looked at all of it.".into()).await;
+    assert!(total < 160, "{total} requests for a report that was refused every time");
+}
+
+/// Other words each time do not make it another report: what it is refused for is the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_report_in_new_words_is_the_same_loop() {
+    let total = refused_again_and_again(|n| format!("Looked at all of it, now for the {n}th time.")).await;
+    assert!(total < 60, "{total} requests for a report that was refused every time");
 }

@@ -621,8 +621,15 @@ pub(crate) async fn spawn_worker(core: &Arc<Core>, owner: AgentId, w: WorkerSpec
     Ok(worker)
 }
 
-/// The summary of the last task `info` finished, as its room has it (with `after`: since that message).
+/// This message is in its room (or that cannot be read now). One that was chosen and not posted yet is not.
+pub(crate) fn was_posted(core: &Core, message: MessageId) -> bool { !matches!(core.store.get_message(message), Ok(None)) }
+
+/// The summary of the last task `info` finished, as its room has it (with `after`: since that message, so none while that
+/// is not posted).
 pub(crate) fn last_finish(core: &Core, info: &AgentInfo, after: Option<MessageId>) -> Option<String> {
+    if after.is_some_and(|a| !was_posted(core, a)) {
+        return None;
+    }
     let msgs = core.history(info.room, None, 100).ok()?;
     let m = msgs.iter().rev().take_while(|m| Some(m.id) != after).find(|m| m.author == Author::Agent(info.id) && m.text().starts_with(FINISH_PREFIX))?;
     m.text().strip_prefix(FINISH_PREFIX).map(|s| clip(s.trim(), MAX_RELAY_CHARS))

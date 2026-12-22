@@ -3,7 +3,9 @@
 //!
 //! * [`watch`] looks at every task whose agent works.
 //! * [`reported`]: an agent called `finish_task` (from the spawn watcher).
-//! * [`fault`]: an agent did not get its task done, and what comes next; [`tell`]: say something to the agent of a task.
+//! * [`fault`]: an agent did not get its task done, and what comes next.
+//! * [`tell`]: say something to the agent of a task. The words are in the record before they are in its room, in the same
+//!   write as what they follow from: mlcd may go away at any moment, and says the same once more ([`post`]).
 //! * [`release`]: agents whose task has ended, or that were replaced, take no room any more.
 //!
 //! Clocks run only while mlcd looks: a Mac that slept for hours makes nobody silent ([`Quiet`]).
@@ -19,6 +21,7 @@ use mlc_protocol::mention::{MentionRole, MentionedAgent};
 use mlc_protocol::pragma::PragmaSettings;
 use mlc_protocol::workflow::clip;
 use mlc_protocol::workflow::faults::{self, NextStep, TaskFault, TaskTry};
+use mlc_protocol::workflow::review::ReviewState;
 use mlc_protocol::workflow::{MAX_STATUS_TEXT, steer};
 use mlc_protocol::*;
 use parking_lot::Mutex;
@@ -56,14 +59,39 @@ pub(super) struct Helped {
     looped: bool,
     /// Its turn is being cut, and this is what it is told once that has ended.
     cut: Option<String>,
-    /// The engine's last message to it is in its room, and did not reach it yet.
+    /// The engine's last message to it did not reach it yet.
     untold: bool,
+    /// What that says, until it has reached it: it is posted when its room does not have it.
+    words: Option<String>,
     /// It goes on after the owner had stopped it, by a message of his: what it reports now is its task.
     resumed: bool,
     /// What it had not committed when the owner stopped it is on its branch.
     saved: bool,
     /// Messages it posted in rooms.
     posts: u8,
+    /// Reports of it that `finish_task` refused since the last one it took, and why the last one was.
+    refused: u8,
+    refusal: String,
+}
+
+impl Helped {
+    /// It is to be told this.
+    pub(super) fn owe(&mut self, words: String) {
+        (self.untold, self.words) = (true, Some(words));
+        (self.cut, self.resumed) = (None, false);
+    }
+
+    /// It was not told the engine's last word yet.
+    pub(super) fn is_owed(&self) -> bool { self.untold }
+
+    /// `finish_task` took its report.
+    pub(super) fn accepted(&mut self) { (self.refused, self.refusal) = (0, String::new()); }
+
+    /// `finish_task` refused its report. True: that is a loop.
+    pub(super) fn refuse(&mut self, why: &str) -> bool {
+        (self.refused, self.refusal) = (self.refused.saturating_add(1), clip(why, 600));
+        usize::from(self.refused) >= LOOP
+    }
 }
 
 /// What this process knows of the agents besides the record.
@@ -133,12 +161,12 @@ pub(super) async fn watch(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &
             changed = true;
         }
     }
-    let works = |r: &Record, t: &TaskStatus| t.state == TaskState::Running && !r.cut.contains(&t.name) && (t.step == TaskStep::Work || r.runs.get(&t.name).is_some_and(|x| x.combining.is_some()));
-    let runs: Vec<(String, Option<Run>)> = live.read(|r| r.status.tasks().filter(|t| works(r, t)).map(|t| (t.name.clone(), r.runs.get(&t.name).cloned())).collect());
+    let runs: Vec<(String, Option<Run>)> = live.read(|r| r.status.tasks().filter(|t| r.works(t) && !r.cut.contains(&t.name)).map(|t| (t.name.clone(), r.runs.get(&t.name).cloned())).collect());
     for (task, run) in runs {
         let seen = match &run {
-            // Its merge is over: `land` sends it to its check, with a report or without one.
-            Some(x) if x.combining.as_ref().is_some_and(|c| !land::is_open(core, owner.category, &c.merge)) => Seen::Working,
+            // Its merge is over: `land` sends it to its check, with a report or without one. Or it was not told of it:
+            // `land` sees to that, and what it reported before is no answer to it.
+            Some(x) if x.combining.as_ref().is_some_and(|c| x.after.is_none() || !land::is_open(core, owner.category, &c.merge)) => Seen::Working,
             Some(run) => worker(core, live, mem, owner, &task, run).await,
             None => Seen::Fault(TaskFault::Other, "its agent is not known".into()),
         };
@@ -146,24 +174,31 @@ pub(super) async fn watch(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &
         if closing(core) {
             return Step::Soon(SAFETY);
         }
-        match seen {
-            Seen::Working => {}
-            Seen::Soon(d) => soon = Step::Soon(if let Step::Soon(x) = soon { x.min(d) } else { d }),
-            Seen::Waits(w) => mem.waits.push(w),
-            Seen::Reported(summary) => {
-                if let Some(run) = &run {
-                    take(core, live, &task, run.agent, &summary);
-                }
-                changed = true;
+        let taken = match seen {
+            Seen::Working => continue,
+            Seen::Soon(d) => {
+                soon = sooner(soon, d);
+                continue;
             }
-            Seen::Fault(f, why) => {
-                fault(core, live, &task, f, &why);
-                changed = true;
+            Seen::Waits(w) => {
+                mem.waits.push(w);
+                continue;
             }
+            Seen::Reported(summary) => run.as_ref().is_some_and(|x| take(core, live, &task, x.agent, &summary)),
+            Seen::Fault(f, why) => fault(core, live, &task, f, &why),
+        };
+        changed |= taken;
+        if !taken {
+            // Nothing came of it: looking again at once would find the same for ever.
+            tracing::warn!("workflow {}: what the agent of {task} came to was not taken", live.id);
+            mem.restart.remove(&task);
+            soon = sooner(soon, SETTLE);
         }
     }
     if changed { Step::Changed } else { soon }
 }
+
+fn sooner(soon: Step, d: Duration) -> Step { Step::Soon(if let Step::Soon(x) = soon { x.min(d) } else { d }) }
 
 /// It failed because the owner stopped its agent or turned it off: a message of his to that agent, or `retry`, goes on.
 fn waits_for_owner(t: &TaskStatus) -> bool { t.ask.as_ref().is_some_and(|a| a.fault == TaskFault::Stopped) }
@@ -199,7 +234,8 @@ pub(super) fn reported(core: &Core, live: &Live, child: &AgentInfo, task: &str, 
         let (Some(x), Some(t)) = (r.runs.get(task), r.task(task)) else { return Of::Other };
         let same = x.report.as_ref().is_some_and(|f| is_same(&f.summary, summary));
         match &t.state {
-            TaskState::Running if t.step == TaskStep::Work || x.combining.is_some() => Of::Task,
+            // (One that waits for a place was given nothing to do yet: it answers somebody else.)
+            TaskState::Running if t.queued || r.works(t) => Of::Task,
             // The same finish, already read from the room.
             _ if same && !waited => Of::Known,
             // It was being stopped when it finished.
@@ -214,7 +250,7 @@ pub(super) fn reported(core: &Core, live: &Live, child: &AgentInfo, task: &str, 
     }
     let Some(run) = live.read(|r| r.runs.get(task).cloned()) else { return false };
     // Said before the engine's last word to it: that is still to be answered.
-    if last_finish(core, child, run.after).is_none() && run.after.is_some() {
+    if run.after.is_some() && last_finish(core, child, run.after).is_none() {
         return true;
     }
     let asked_by = input.filter(|i| *i != run.message && Some(*i) != run.after).and_then(|i| core.store.get_message(i).ok().flatten()).map(|m| m.author);
@@ -248,6 +284,15 @@ fn was_corrected(core: &Core, info: &AgentInfo, message: MessageId) -> bool {
 
 /// It answered somebody else in a turn of its own: that finish is not the one of its task, and it goes on with that.
 fn next_after(core: &Core, live: &Live, task: &str, info: &AgentInfo, words: &str) {
+    // It is told what it has to do when there is a place for it.
+    if live.read(|r| r.task(task).is_some_and(|t| t.queued)) {
+        return;
+    }
+    // What it was not told yet says more.
+    if owed(core, live, task) {
+        post(core, live, task);
+        return;
+    }
     // Its next message waits in its mailbox already.
     if core.agent_rt(info.id).is_some_and(|rt| rt.handle.queued()) {
         let last = core.history(info.room, None, 50).ok().and_then(|h| h.iter().rev().find(|m| m.author == Author::Agent(info.id)).map(|m| m.id));
@@ -267,19 +312,19 @@ fn is_same(filed: &str, posted: &str) -> bool {
     start(filed) == start(posted)
 }
 
-/// Its agent reported: what it filed goes into the record, and its work to the judge.
-fn take(core: &Core, live: &Live, task: &str, agent: AgentId, summary: &str) {
-    let gave_up = live.change(core, |r| {
+/// Its agent reported: what it filed goes into the record, and its work to the judge. False: nobody waits for that report
+/// (the watcher and the loop may both have seen the same finish).
+fn take(core: &Core, live: &Live, task: &str, agent: AgentId, summary: &str) -> bool {
+    let taken = live.change(core, |r| {
         let spec = r.task_spec(task).cloned()?;
-        // The watcher and the loop may both have seen this finish: the second one finds nothing filed any more.
-        let step = r.task(task).filter(|t| t.state == TaskState::Running)?.step;
-        let x = r.runs.get_mut(task).filter(|x| x.agent == agent && (step == TaskStep::Work || (step == TaskStep::Merge && x.combining.is_some())))?;
+        r.task(task).filter(|t| r.works(t))?;
+        let x = r.runs.get_mut(task).filter(|x| x.agent == agent)?;
         let report = x.filed.take().filter(|f| is_same(&f.summary, summary)).unwrap_or_else(|| TaskReport::of_summary(summary));
         x.report = Some(report.clone());
         x.nudges = 0;
         x.helped.cut = None;
         if let Some(why) = report.gave_up() {
-            return Some(why);
+            return Some(Some(why));
         }
         r.ledger.report(&spec, &report);
         r.ledger.show(&mut r.status);
@@ -294,12 +339,14 @@ fn take(core: &Core, live: &Live, task: &str, agent: AgentId, summary: &str) {
         } else {
             t.step = TaskStep::Check;
         }
-        None
+        Some(None)
     });
+    let Some(gave_up) = taken else { return false };
     tracing::info!("workflow {}: the agent of {task} reported{}", live.id, if gave_up.is_some() { " that it cannot be done" } else { "" });
     if let Some(why) = gave_up {
         fault(core, live, task, TaskFault::GaveUp, &why);
     }
+    true
 }
 
 // ───────────────────────────────── faults ─────────────────────────────────
@@ -322,8 +369,9 @@ async fn begin(core: &Arc<Core>, live: &Live, mem: &mut Mem) {
     }
 }
 
-/// The agent of `task` did not get it done: what comes next (`faults::next_step`) is carried out in the record.
-pub(super) fn fault(core: &Core, live: &Live, task: &str, fault: TaskFault, why: &str) {
+/// The agent of `task` did not get it done: what comes next (`faults::next_step`) is carried out in the record. False: the
+/// task has ended already.
+pub(super) fn fault(core: &Core, live: &Live, task: &str, fault: TaskFault, why: &str) -> bool {
     let why = if why.trim().is_empty() { fault.words().to_string() } else { why.trim().to_string() };
     let max_agents = PragmaSettings::read(|k| core.store.get_setting(k).ok().flatten()).max_agents;
     let next = live.change(core, |r| {
@@ -352,14 +400,19 @@ pub(super) fn fault(core: &Core, live: &Live, task: &str, fault: TaskFault, why:
                 let effort = if stronger { faults::stronger(&known.unwrap_or_default(), row.effort.as_deref()) } else { row.effort.clone() };
                 let agent = run.as_ref().map(|x| x.agent).or(row.agent);
                 r.past.extend(run.map(|x| (task.to_string(), x)));
+                if let Some(t) = r.spec.task(task) {
+                    r.ledger.replaced(t);
+                }
                 let t = r.task_mut(task)?;
                 t.tried.extend(agent.map(|a| TaskTry::new(a, fault, &why, row.effort.clone(), now)));
                 (t.state, t.step, t.agent, t.started_ms, t.effort) = (TaskState::Waiting, TaskStep::Work, None, None, effort);
-                (t.check, t.changed) = (None, None);
-                if !keep {
+                (t.check, t.changed, t.queued) = (None, None, false);
+                // What held against others was the work of the one before it. (A repair goes on in the look it was in.)
+                if !keep || t.review.as_ref().is_some_and(|v| v.state != ReviewState::Fixing) {
                     t.review = None;
                 }
                 t.note = faults::nth_agent(t.tried.len());
+                r.ledger.show(&mut r.status);
             }
             NextStep::Ask => steer::ask(&mut r.status, task, fault, &why, fault == TaskFault::Stopped, now),
             NextStep::GiveUp => {
@@ -370,18 +423,20 @@ pub(super) fn fault(core: &Core, live: &Live, task: &str, fault: TaskFault, why:
                 if let Some(t) = r.task_mut(task) {
                     (t.step, t.note) = (TaskStep::Work, None);
                 }
+                // What was proved about it is no defect of the result now.
+                r.ledger.show(&mut r.status);
             }
             NextStep::TakeIt => {
                 let t = r.task_mut(task)?;
-                (t.step, t.note) = (TaskStep::Merge, Some("merged although findings stand".into()));
+                (t.step, t.queued, t.note) = (TaskStep::Merge, false, Some("merged although findings stand".into()));
             }
         }
         Some(next)
     });
-    if let Some(next) = next {
-        tracing::info!("workflow {}: task {task}: {fault:?}, so {next:?}", live.id);
-        live.wake.notify_one();
-    }
+    let Some(next) = next else { return false };
+    tracing::info!("workflow {}: task {task}: {fault:?}, so {next:?}", live.id);
+    live.wake.notify_one();
+    true
 }
 
 pub(super) fn failed(error: impl Into<String>) -> TaskState { TaskState::Failed { error: error.into() } }
@@ -389,37 +444,54 @@ pub(super) fn failed(error: impl Into<String>) -> TaskState { TaskState::Failed 
 // ───────────────────────────────── words ─────────────────────────────────
 
 /// Say something to the agent of `task`, in its room, and start its turn on it. Only a finish after this message counts
-/// from now on. False when it does not reach it now: the message is in its room, and it is handed over when it is back.
-pub(super) fn tell(core: &Core, live: &Live, task: &str, words: &str) -> bool {
-    let Some(info) = live.read(|r| r.runs.get(task).map(|x| x.agent)).and_then(|a| core.agent_info(a).ok()) else { return false };
-    let msg = crate::agents::text_message(info.category, info.room, Author::System, words);
+/// from now on. False when it does not reach it now: it is handed over when it is back.
+pub(super) fn tell(core: &Core, live: &Live, task: &str, words: &str) -> bool { tell_after(core, live, task, words, |_| {}) }
+
+/// [`tell`], with what is written down for it in the same write.
+fn tell_after(core: &Core, live: &Live, task: &str, words: &str, f: impl FnOnce(&mut Run)) -> bool {
     live.change(core, |r| {
         if let Some(x) = r.runs.get_mut(task) {
-            (x.after, x.filed) = (Some(msg.id), None);
-            (x.helped.untold, x.helped.cut, x.helped.resumed) = (true, None, false);
+            f(x);
+            x.owe(words);
         }
     });
-    core.publish(Event::MessageCreated(msg.clone()));
-    give(core, live, task, &info, &msg)
+    post(core, live, task)
 }
 
-/// Hand over the engine's last message to an agent.
-fn give(core: &Core, live: &Live, task: &str, info: &AgentInfo, msg: &Message) -> bool {
-    let given = core.deliver(info, msg, &msg.text(), MentionRole::Routed, Vec::new(), Vec::new()) || core.dispatched.has(msg.id, info.id);
+/// There is something the agent of `task` was not told yet, and it is known what.
+fn owed(core: &Core, live: &Live, task: &str) -> bool {
+    let Some((id, words)) = live.read(|r| r.runs.get(task).filter(|x| x.helped.untold).and_then(|x| Some((x.after?, x.helped.words.is_some())))) else { return false };
+    words || matches!(core.store.get_message(id), Ok(Some(_)))
+}
+
+/// The engine's last message to the agent of `task`, as the record has it, goes into its room when it is not there yet
+/// (mlcd may have gone away before that), and is handed over. False: it does not reach it now.
+pub(super) fn post(core: &Core, live: &Live, task: &str) -> bool {
+    let owed = live.read(|r| r.runs.get(task).filter(|x| x.helped.untold).and_then(|x| Some((x.agent, x.after?, x.helped.words.clone()))));
+    let Some((agent, id, words)) = owed else { return false };
+    let Ok(info) = core.agent_info(agent) else { return false };
+    let msg = match core.store.get_message(id) {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            let Some(words) = words else { return false };
+            let m = Message { id, ..crate::agents::text_message(info.category, info.room, Author::System, &words) };
+            core.publish(Event::MessageCreated(m.clone()));
+            m
+        }
+        Err(e) => {
+            tracing::warn!("workflow {}: the room of the agent of {task} could not be read: {e}", live.id);
+            return false;
+        }
+    };
+    let given = core.deliver(&info, &msg, &msg.text(), MentionRole::Routed, Vec::new(), Vec::new()) || core.dispatched.has(msg.id, info.id);
     if given {
         live.change(core, |r| {
-            if let Some(x) = r.runs.get_mut(task) {
-                x.helped.untold = false;
+            if let Some(x) = r.runs.get_mut(task).filter(|x| x.after == Some(id)) {
+                (x.helped.untold, x.helped.words) = (false, None);
             }
         });
     }
     given
-}
-
-/// The engine's last message to an agent that did not reach it.
-fn untold(core: &Core, live: &Live, task: &str) -> Option<Message> {
-    let id = live.read(|r| r.runs.get(task).filter(|x| x.helped.untold).and_then(|x| x.after))?;
-    core.store.get_message(id).ok().flatten()
 }
 
 /// An agent of a workflow posts `text` in a room. False: it is shown there and wakes nobody. The error is for the agent.
@@ -484,8 +556,8 @@ fn go_on(core: &Arc<Core>, live: &Live, owner: &AgentInfo, task: &str, agent: Ag
     if core.agent_rt(agent).is_some_and(|rt| rt.handle.has_pending_input()) {
         return;
     }
-    if let Some(msg) = untold(core, live, task) {
-        give(core, live, task, &info, &msg);
+    if owed(core, live, task) {
+        post(core, live, task);
     } else if said(core, &info).is_some() {
         tell(core, live, task, swarm::GO_ON);
     } else {
@@ -532,7 +604,7 @@ impl Call {
 
 /// The calls of these messages by this agent, oldest first. Waiting for something that runs is no call here.
 fn calls(all: &[Message], agent: AgentId) -> Vec<Call> {
-    const WAITS: &[&str] = &["BashOutput", "TaskOutput", "KillShell", "Monitor", "delegate", "finish_task"];
+    const WAITS: &[&str] = &["BashOutput", "TaskOutput", "KillShell", "Monitor", "delegate"];
     let parts = all.iter().filter(|m| m.author == Author::Agent(agent)).flat_map(|m| &m.parts);
     parts
         .filter_map(|p| match p {
@@ -559,6 +631,8 @@ fn room_since(core: &Core, info: &AgentInfo, since: MessageId) -> (Vec<Message>,
     let mut before = core.history(info.room, None, CALLS_IN).unwrap_or_default();
     let after = match before.iter().position(|m| m.id == since) {
         Some(i) => before.split_off(i + 1),
+        // Not posted yet: all of it was before.
+        None if !crate::spawn::was_posted(core, since) => Vec::new(),
         None => std::mem::take(&mut before),
     };
     (before, after)
@@ -577,7 +651,8 @@ async fn got_further(core: &Arc<Core>, live: &Live, info: &AgentInfo, task: &str
     }
     let (before, after) = room_since(core, info, run.after.unwrap_or(run.message));
     let known: HashSet<(String, String)> = calls(&before, info.id).into_iter().map(|c| (c.name, c.input)).collect();
-    moved || calls(&after, info.id).into_iter().any(|c| !known.contains(&(c.name, c.input)))
+    // (A report that was refused is no step further, in whatever words.)
+    moved || calls(&after, info.id).into_iter().any(|c| c.name != "finish_task" && !known.contains(&(c.name, c.input)))
 }
 
 pub(super) async fn online(core: &Arc<Core>, agent: AgentId) -> Result<(), Off> {
@@ -598,6 +673,9 @@ fn said(core: &Core, info: &AgentInfo) -> Option<String> {
 /// could not be posted any more (mlcd went away between the two).
 fn finished(core: &Core, info: &AgentInfo, after: Option<MessageId>) -> Option<String> {
     last_finish(core, info, after).or_else(|| {
+        if after.is_some_and(|a| !crate::spawn::was_posted(core, a)) {
+            return None;
+        }
         let mut msgs = core.history(info.room, None, 20).ok()?;
         if let Some(i) = msgs.iter().position(|m| Some(m.id) == after) {
             msgs.drain(..=i);
@@ -721,9 +799,9 @@ async fn worker(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo,
                 hand(core, live, owner, task, false);
                 return Seen::Soon(SETTLE);
             }
-            if let Some(msg) = untold(core, live, task) {
+            if owed(core, live, task) {
                 mem.idle.remove(&info.id);
-                give(core, live, task, &info, &msg);
+                post(core, live, task);
                 return Seen::Soon(SETTLE);
             }
             if was_stopped(core, &info) {
@@ -736,17 +814,16 @@ async fn worker(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo,
                 if run.helped.goes >= MAX_GOES {
                     return Seen::Fault(TaskFault::NoReport, format!("no report in {MAX_GOES} turns; its last words: {}", words()));
                 }
-                set(&|x| (x.helped.goes, x.nudges) = (x.helped.goes + 1, 0));
-                tell(core, live, task, swarm::CONTINUE);
+                tell_after(core, live, task, swarm::CONTINUE, |x| (x.helped.goes, x.nudges) = (x.helped.goes + 1, 0));
                 return Seen::Soon(SETTLE);
             }
             if run.nudges >= MAX_NUDGES {
                 return Seen::Fault(TaskFault::NoReport, format!("no report, also after {MAX_NUDGES} reminders; its last words: {}", words()));
             }
-            set(&|x| x.nudges += 1);
             if last.is_some() {
-                tell(core, live, task, swarm::NUDGE);
+                tell_after(core, live, task, swarm::NUDGE, |x| x.nudges += 1);
             } else {
+                set(&|x| x.nudges += 1);
                 hand(core, live, owner, task, true);
             }
             Seen::Soon(SETTLE)
@@ -879,6 +956,17 @@ fn busy(core: &Core, live: &Live, mem: &mut Mem, info: &AgentInfo, task: &str, r
     // Its turn is ending.
     if run.helped.cut.is_some() {
         return Seen::Soon(SETTLE);
+    }
+    // Its reports are refused again and again, whatever words it gives them.
+    if usize::from(run.helped.refused) >= LOOP {
+        if run.helped.looped {
+            return Seen::Fault(TaskFault::Looping, format!("its report was refused {} times, and it did not put it right: {}", run.helped.refused, run.helped.refusal));
+        }
+        tracing::warn!("workflow {}: the reports of the agent of {task} are refused again and again; its turn is cut", live.id);
+        return cut(swarm::refused(&run.helped.refusal, run.helped.refused.into()), &|h| {
+            h.looped = true;
+            h.accepted();
+        });
     }
     let mut next = most.saturating_sub(Duration::from_millis(silent)).clamp(BRIEF, SAFETY);
     // Reading what each of forty agents has done costs more than what it finds: less often then.

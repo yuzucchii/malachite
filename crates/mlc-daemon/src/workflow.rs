@@ -48,7 +48,7 @@ use mlc_protocol::*;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -66,6 +66,8 @@ const KEEP: usize = 50;
 const DEFAULT_EFFORT: &str = "high";
 /// Clients are told of a changed status at most this often.
 const TELL: Duration = Duration::from_millis(250);
+/// How the note of a task begins whose agent has work again and no place yet.
+const PLACE: &str = "waits for a place, then ";
 /// Longest task summary kept in the record (the worker's room has all of it).
 const SUMMARY_CHARS: usize = 2_000;
 
@@ -205,6 +207,9 @@ struct Run {
     /// Times it was brought back after an error.
     #[serde(default)]
     retries: u8,
+    /// The orchestrator's newest state is just being merged into its branch: what both make together was not checked.
+    #[serde(default)]
+    bringing: bool,
     /// Its branch is in the orchestrator's branch.
     #[serde(default)]
     merged: bool,
@@ -259,6 +264,7 @@ impl Run {
             delivered: false,
             nudges: 0,
             retries: 0,
+            bringing: false,
             merged: false,
             merged_head: None,
             unrecorded: Vec::new(),
@@ -274,6 +280,13 @@ impl Run {
             combining: None,
             helped: hands::Helped::default(),
         }
+    }
+
+    /// It is told `words` next: the message is chosen here, in the write that says why, and posted after it
+    /// ([`hands::post`]). Only a finish after that message counts from now on.
+    fn owe(&mut self, words: impl Into<String>) {
+        (self.after, self.filed) = (Some(MessageId::new()), None);
+        self.helped.owe(words.into());
     }
 }
 
@@ -303,6 +316,18 @@ impl Record {
     fn task(&self, name: &str) -> Option<&TaskStatus> { self.status.phases.iter().flat_map(|p| &p.tasks).find(|t| t.name == name) }
 
     fn task_mut(&mut self, name: &str) -> Option<&mut TaskStatus> { self.status.phases.iter_mut().flat_map(|p| &mut p.tasks).find(|t| t.name == name) }
+
+    /// The list the agent of `task` reported.
+    fn list_of(&self, task: &str) -> Option<&Vec<String>> { self.runs.get(task)?.report.as_ref()?.items.as_ref() }
+
+    /// A task of this plan that starts its agents from the list of one that is done and gave none: it, and that one.
+    fn missing_list(&self) -> Option<(String, String)> {
+        self.spec.tasks().filter(|t| t.is_template()).find_map(|t| {
+            let sources = graph::sources(&self.spec, &self.status, &t.name);
+            let gave = |s: &String| self.list_of(s).is_some();
+            Some((t.name.clone(), sources.iter().find(|_| !sources.iter().any(gave))?.clone()))
+        })
+    }
 
     /// What the engine says, made from the record as it is now. `orchestrator`: its name.
     fn words<T>(&self, orchestrator: &str, f: impl FnOnce(&View) -> T) -> T {
@@ -335,8 +360,15 @@ impl Record {
         if act == Act::Accept {
             return None;
         }
-        self.ledger.release(task);
+        // Nor does anybody answer who looked at it: that has ended too (`Steer::apply`).
+        let ended: Vec<String> = self.status.tasks().filter(|t| t.name == task || (t.role == TaskRole::Checker && t.of.as_deref() == Some(task) && t.state.is_finished())).map(|t| t.name.clone()).collect();
+        for t in &ended {
+            self.ledger.release(t);
+        }
         if act == Act::Retry {
+            if let Some(t) = self.spec.task(task) {
+                self.ledger.replaced(t);
+            }
             // The next one starts from the orchestrator's branch as it is then.
             self.from.remove(task);
             if let Some(x) = self.runs.remove(task) {
@@ -347,9 +379,54 @@ impl Record {
         self.merge.take_if(|m| m.task == task)
     }
 
+    /// Its agent has a place among those that work at once: it works, or combines its work with what was merged before it.
+    /// One that waits for its check, its review, its merge, or for a place to repair takes none.
+    fn works(&self, t: &TaskStatus) -> bool {
+        t.state == TaskState::Running
+            && !t.queued
+            && match t.step {
+                TaskStep::Work | TaskStep::Other => true,
+                TaskStep::Merge => self.runs.get(&t.name).is_some_and(|x| x.combining.is_some()),
+                _ => false,
+            }
+    }
+
+    fn working(&self) -> usize { self.status.tasks().filter(|t| self.works(t)).count() }
+
+    /// Work goes back to the agent of `task`: it is told `words` when there is a place for it ([`run`] gives them out), like
+    /// one that starts. `note`: what it does then.
+    fn send_back(&mut self, task: &str, words: String, note: &str) {
+        if let Some(x) = self.runs.get_mut(task) {
+            x.filed = None;
+            x.helped.owe(words);
+        }
+        if let Some(t) = self.task_mut(task) {
+            (t.queued, t.note) = (true, Some(format!("{PLACE}{note}")));
+        }
+    }
+
+    /// There is a place for the agent of `task`, that waited for one: it is told now.
+    fn give_place(&mut self, task: &str) {
+        let Some(t) = self.task_mut(task).filter(|t| t.queued) else { return };
+        t.queued = false;
+        t.note = t.note.take().map(|n| n.strip_prefix(PLACE).map(str::to_string).unwrap_or(n));
+        if let Some(x) = self.runs.get_mut(task) {
+            x.after = Some(MessageId::new());
+        }
+    }
+
+    /// The number in `pace` is that of now, whatever changed it: the reason stays until the next start is tried.
+    fn recount(&mut self) {
+        let Some(why) = self.status.pace.as_deref().and_then(|p| p.split_once(": ")).map(|(_, why)| why.to_string()) else { return };
+        let (n, most) = (self.working(), usize::from(self.status.max_parallel.unwrap_or(0)));
+        let waits = self.status.tasks().any(|t| t.queued || t.state == TaskState::Waiting);
+        self.status.pace = waits.then(|| room::pace_of(n, most, &why)).flatten();
+    }
+
     /// The task has ended with `state`. Only the first end counts.
     fn end_task(&mut self, name: &str, state: TaskState) -> bool {
         let Some(t) = self.task_mut(name).filter(|t| !t.state.is_finished()) else { return false };
+        t.queued = false;
         t.state = state;
         t.finished_ms = Some(now_ms());
         true
@@ -364,6 +441,8 @@ struct Live {
     wake: tokio::sync::Notify,
     /// The status changed ([`Live::untold`]).
     news: tokio::sync::Notify,
+    /// How often the record has changed.
+    changes: AtomicU64,
     /// Clients have not heard of the last change yet.
     untold: AtomicBool,
     /// Its loop has returned.
@@ -373,12 +452,16 @@ struct Live {
 impl Live {
     fn read<T>(&self, f: impl FnOnce(&Record) -> T) -> T { f(&self.rec.lock()) }
 
+    fn changes(&self) -> u64 { self.changes.load(Ordering::SeqCst) }
+
     /// Change the record, store it and announce a changed status, as one step.
     fn change<T>(&self, core: &Core, f: impl FnOnce(&mut Record) -> T) -> T {
         let mut r = self.rec.lock();
         let before = r.clone();
         let out = f(&mut r);
+        r.recount();
         if *r != before {
+            self.changes.fetch_add(1, Ordering::SeqCst);
             // The plan first: a record is never ahead of it. (One that is behind is brought in line when it is read.)
             if !Arc::ptr_eq(&r.spec, &before.spec) && r.spec != before.spec {
                 write_spec(core, &r);
@@ -536,7 +619,7 @@ pub(crate) async fn stopped(core: &Core) {
 
 /// Register a stored workflow: from now on its workers report to it ([`takes`]).
 fn register(service: &Service, rec: Record) -> Arc<Live> {
-    let live = Arc::new(Live { id: rec.status.id.clone(), rec: Mutex::new(rec), wake: tokio::sync::Notify::new(), news: tokio::sync::Notify::new(), untold: AtomicBool::new(false), ended: AtomicBool::new(false) });
+    let live = Arc::new(Live { id: rec.status.id.clone(), rec: Mutex::new(rec), wake: tokio::sync::Notify::new(), news: tokio::sync::Notify::new(), changes: AtomicU64::new(0), untold: AtomicBool::new(false), ended: AtomicBool::new(false) });
     service.live.lock().insert(live.id.clone(), live.clone());
     live
 }
@@ -718,7 +801,7 @@ async fn begin(core: &Arc<Core>, agent: AgentId, spec: WorkflowSpec) -> RpcResul
     let worker_model = format!("{provider}:{model}");
     status.max_parallel = Some(spec.max_parallel.map_or(set.max_parallel, |n| n.min(set.max_parallel)));
     status.budget_micro_usd = set.budget_micro_usd;
-    let ledger = Ledger::new(&spec.requirements);
+    let mut ledger = Ledger::new(&spec.requirements);
     ledger.show(&mut status);
     let wants = |r: Option<&ReviewSpec>| r.is_none_or(|r| r.rounds > 0);
     if set.review_rounds == 0 && (wants(spec.review.as_ref()) || spec.phases.iter().any(|p| p.review.as_ref().is_some_and(|r| r.rounds > 0))) {
@@ -829,7 +912,12 @@ async fn steer(core: &Arc<Core>, id: Option<&str>, by: Option<AgentId>, change: 
             return Err(conflict(format!("workflow `{}` ({}) {}", r.status.name, r.status.id, if r.cancelling { "is being stopped" } else { "has already ended" })));
         }
         let mut next = r.clone();
-        next.replan(|spec, status| change.apply(spec, status, &who, now_ms())).map_err(RpcError::bad_request)?;
+        let done = |spec: &mut WorkflowSpec, status: &mut WorkflowStatus| if by.is_some() { change.apply(spec, status, &who, now_ms()) } else { change.decide(spec, status, &who, now_ms()) };
+        next.replan(done).map_err(RpcError::bad_request)?;
+        // (Not a list that had its place before: `count_out` says what became of it.)
+        if let Some((t, from)) = next.missing_list().filter(|_| change.phases.is_some()) {
+            return Err(RpcError::bad_request(format!("task \"{t}\": `each_from` names `{from}`, which is done and gave no list, because nobody asked it for one. Write the entries yourself into `each`.")));
+        }
         let all = next.status.tasks().filter(|t| t.state == TaskState::Waiting).count() + next.status.spend.agents as usize;
         if starts && all > usize::from(set.max_agents) {
             let used = next.status.spend.agents;

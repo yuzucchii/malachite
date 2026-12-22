@@ -158,6 +158,7 @@ pub fn state_word(t: &TaskStatus) -> &'static str {
     match (&t.state, t.step) {
         _ if t.ask.is_some() => "Undecided",
         (TaskState::Waiting, _) => "Waiting",
+        (TaskState::Running, _) if t.queued => "Waiting",
         (TaskState::Running, TaskStep::Check) => "Checking",
         (TaskState::Running, TaskStep::Review) => "In review",
         (TaskState::Running, TaskStep::Merge) => "Merging",
@@ -221,6 +222,7 @@ pub fn finding_word(s: FindingState) -> &'static str {
         FindingState::Claimed => "repaired, not looked at yet",
         FindingState::Fixed => "fixed",
         FindingState::Refuted => "not real",
+        FindingState::LeftOut => "in work that was left out",
         FindingState::Other => "unknown",
     }
 }

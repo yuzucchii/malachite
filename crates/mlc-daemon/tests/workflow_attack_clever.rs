@@ -1,8 +1,6 @@
 //! The finished engine attacked with agents that lie, give up, invent, talk for ever or never answer
 //! (docs/specs/pragma-engine.md §3 to §9), judged like the owner: the right files on the branch, nothing lost, nobody
 //! started for nothing, no hang, and every sentence true.
-//!
-//! A test with `#[ignore]` shows a defect that is not repaired yet: its reason names it.
 
 mod workflow_swarm;
 
@@ -198,7 +196,6 @@ async fn a_repairer_cannot_deny_twice() {
 
 /// Two tasks fail the same way, and who looks calls it the same: both are told, both repair it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "defect: Ledger::report takes the same title without a file for the same defect, whichever task it is about"]
 async fn the_same_defect_in_two_tasks_is_two_defects() {
     let work = |f: &'static str, id: &'static str| vec![write(f, "wrong\n"), finish("Wrote it."), put(f, "right"), claims(&[(id, "fixed")])];
     let same = || bad("the tests fail", "cargo test");
@@ -225,7 +222,6 @@ async fn the_same_defect_in_two_tasks_is_two_defects() {
 
 /// An agent of the last phase says that the plan has to change: the orchestrator is asked, and its answer counts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "defect: graph::verdict ends the workflow while a `replan` is unanswered"]
 async fn a_plan_called_wrong_at_the_end_is_answered_before_the_end() {
     let more = json!({"phases": [phase("p2", vec![task("more")])]});
     let team = Team::new(
@@ -246,7 +242,6 @@ async fn a_plan_called_wrong_at_the_end_is_answered_before_the_end() {
 
 /// The owner skips a task while a fresh agent looks at it: nobody looks at it any more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "defect: the checkers of a skipped task go on"]
 async fn skipping_a_task_ends_the_look_at_it() {
     let team = Team::new(vec![("api", vec![write("api.txt", "wrong\n"), finish("Wrote api.txt.")]), ("check-api", vec![look(), bad("api.txt says wrong", "api.txt:1").after("never")])], vec![]);
     let fx = project(team, &[]).await;
@@ -264,7 +259,6 @@ async fn skipping_a_task_ends_the_look_at_it() {
 
 /// Another agent is wanted while one looks at the old work: what that one finds is not held against the new work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "defect: the checkers of replaced work go on and judge the new work"]
 async fn a_look_at_replaced_work_does_not_judge_the_new_work() {
     let team = Team::new(
         vec![
@@ -294,7 +288,6 @@ async fn a_look_at_replaced_work_does_not_judge_the_new_work() {
 
 /// What was proved about work that was then skipped is no defect of the result: that work is not in it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "defect: findings about work that is not merged stay open defects of the result"]
 async fn a_defect_of_skipped_work_is_no_open_defect_of_the_result() {
     let still = || vec![look(), rules(&[("F1", "open")])];
     let team = Team::new(
@@ -314,9 +307,9 @@ async fn a_defect_of_skipped_work_is_no_open_defect_of_the_result() {
     fx.daemon.shutdown().await;
 }
 
-/// One of two who look again never reports: what it had to rule on was seen by nobody, so the work did not "hold".
+/// One of two who look again never reports: what it had to rule on was seen by nobody, so the work did not "hold". Another
+/// one looks at that alone, and it is still there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "defect: review::step_one passes a task whose claims nobody ruled on"]
 async fn a_claim_nobody_looked_at_does_not_count_as_proved() {
     let team = Team::new(
         vec![
@@ -326,6 +319,7 @@ async fn a_claim_nobody_looked_at_does_not_count_as_proved() {
             ("check-api-3", vec![look(), rules(&[("F1", "fixed")])]),
             ("check-api-4", talks()),
             ("check-api-4#2", talks()),
+            ("check-api-5", vec![look(), rules(&[("F2", "open")])]),
         ],
         vec![],
     );
@@ -338,12 +332,13 @@ async fn a_claim_nobody_looked_at_does_not_count_as_proved() {
     let f2 = w.findings.iter().find(|f| f.id == "F2").unwrap().state;
     let state = w.task("api").unwrap().review.as_ref().unwrap().state;
     assert!(f2 != FindingState::Claimed || state != ReviewState::Passed, "F2 is {f2:?}, and the card and the report say that the work held: {:?}", w.report);
+    assert_eq!((f2, state, w.task("api").unwrap().ask.is_some()), (FindingState::Open, ReviewState::Open, true), "{}", short(&w));
+    assert_eq!(fx.on("boss", "api.txt").await, None, "it is not merged on its author's word");
     fx.daemon.shutdown().await;
 }
 
 /// What a replaced agent said about a finding is not what the author of the new work says.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "defect: the ledger keeps the claims of a replaced agent"]
 async fn a_new_agent_does_not_inherit_the_claims_of_the_old_one() {
     let red = || vec![bash("echo no > ok.txt"), claims(&[("F1", "fixed")]), finish("Done now."), finish("Really done now.")];
     let mut first = vec![bash("echo wrong > api.txt; echo yes > ok.txt"), finish("Wrote api.txt.")];
@@ -368,7 +363,6 @@ async fn a_new_agent_does_not_inherit_the_claims_of_the_old_one() {
 
 /// The task a list comes from is skipped: nobody "reported no items".
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "defect: graph::count_out says that a skipped source reported no items"]
 async fn a_list_whose_source_was_skipped_is_not_an_empty_list() {
     let team = Team::new(vec![("find", vec![finish("FAILED: there is no such folder here.")])], vec![("needs you", vec![call("steer_workflow", json!({"decide": [{"task": "find", "do": "skip"}]}))])]);
     let fx = project(team, &[]).await;

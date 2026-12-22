@@ -52,10 +52,10 @@ impl Full {
     fn new(why: impl Into<String>, after: Duration) -> Self { Self { why: Some(why.into()), after } }
 }
 
-/// `WorkflowStatus::pace`: "18 of 40 at once: this Mac has no memory for more."
-pub(super) fn pace(working: usize, at_once: usize, full: &Full) -> Option<String> {
-    full.why.as_ref().filter(|_| working < at_once).map(|why| format!("{working} of {at_once} at once: {}.", why.trim_end_matches('.')))
-}
+/// `WorkflowStatus::pace`: "18 of 40 at once: this Mac has no memory for more." With nobody at work the wait itself says it.
+pub(super) fn pace(working: usize, at_once: usize, full: &Full) -> Option<String> { pace_of(working, at_once, full.why.as_deref()?) }
+
+pub(super) fn pace_of(working: usize, at_once: usize, why: &str) -> Option<String> { (1..at_once).contains(&working).then(|| format!("{working} of {at_once} at once: {}.", why.trim_end_matches('.'))) }
 
 /// How many agents may work by the ramp. In memory: after a restart it begins again.
 #[derive(Default)]
@@ -117,7 +117,7 @@ fn at_work(core: &Core, live: &Live) -> Vec<AgentId> {
         if r.status.state.is_finished() {
             return Vec::new();
         }
-        r.status.tasks().filter(|t| t.state == TaskState::Running && t.step == TaskStep::Work).filter_map(|t| r.runs.get(&t.name)).filter(|x| !x.released).map(|x| x.agent).collect()
+        r.status.tasks().filter(|t| r.works(t)).filter_map(|t| r.runs.get(&t.name)).filter(|x| !x.released).map(|x| x.agent).collect()
     });
     ids.into_iter().filter(|id| is_on(core, *id)).collect()
 }
@@ -293,8 +293,8 @@ enum Probe {
 }
 
 fn probed(core: &Core, live: &Live, mem: &Mem, task: &str, since: Millis) -> Probe {
-    let Some((t, agent)) = live.read(|r| Some((r.status.task(task)?.clone(), r.runs.get(task)?.agent))) else { return Probe::Gone };
-    if matches!(t.state, TaskState::Done { .. }) || (t.state == TaskState::Running && t.step != TaskStep::Work) {
+    let Some((t, agent, works)) = live.read(|r| r.status.task(task).and_then(|t| Some((t.clone(), r.runs.get(task)?.agent, r.works(t))))) else { return Probe::Gone };
+    if matches!(t.state, TaskState::Done { .. }) || (t.state == TaskState::Running && !works) {
         return Probe::Answered;
     }
     let Some(info) = core.agent_info(agent).ok().filter(|_| t.state == TaskState::Running) else { return Probe::Gone };
@@ -328,7 +328,7 @@ fn probed(core: &Core, live: &Live, mem: &Mem, task: &str, since: Millis) -> Pro
 /// Tasks whose agents stand still because of this trouble, in the plan's order.
 fn cut_off(core: &Core, live: &Live, by: Trouble) -> Vec<String> {
     let runs: Vec<(String, AgentId)> = live.read(|r| {
-        let stands = r.status.tasks().filter(|t| t.state == TaskState::Running && t.step == TaskStep::Work && !r.cut.contains(&t.name));
+        let stands = r.status.tasks().filter(|t| r.works(t) && !r.cut.contains(&t.name));
         stands.filter_map(|t| Some((t.name.clone(), r.runs.get(&t.name)?.agent))).collect()
     });
     let failed = |a: AgentId| core.agent_info(a).is_ok_and(|i| matches!(core.effective_state(&i), AgentState::Failed { error } if trouble_of(&error) == by));

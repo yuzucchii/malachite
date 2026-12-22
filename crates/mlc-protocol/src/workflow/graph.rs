@@ -199,10 +199,11 @@ fn phase_state(spec: &WorkflowSpec, tasks: &[TaskStatus]) -> PhaseState {
     }
 }
 
-/// How the workflow ends when nothing is left to do: `None` while a task is open, somebody has to decide, or a phase has
-/// no tasks yet. Only the plan's own phases count, not the reviews and repairs the engine added.
+/// How the workflow ends when nothing is left to do: `None` while a task is open, somebody has to decide, an agent's word
+/// that the plan has to change is not answered, or a phase has no tasks yet. Only the plan's own phases count, not the
+/// reviews and repairs the engine added.
 pub fn verdict(spec: &WorkflowSpec, status: &WorkflowStatus) -> Option<WorkflowState> {
-    if spec.phases.iter().any(|p| p.tasks.is_empty()) || status.tasks().any(|t| !t.is_settled()) {
+    if spec.phases.iter().any(|p| p.tasks.is_empty()) || status.tasks().any(|t| !t.is_settled() || t.replan.is_some()) {
         return None;
     }
     let good = spec.phases.iter().zip(&status.phases).filter(|(s, _)| !s.is_made()).all(|(_, p)| phase_state(spec, &p.tasks) == PhaseState::Done);
@@ -215,14 +216,16 @@ pub fn stops(spec: &WorkflowSpec, status: &WorkflowStatus) -> bool {
 }
 
 /// End everything that is open: tasks of phases that have begun are cancelled, the others skipped. Phases and tasks that
-/// were never written go away.
+/// were never written go away. Nobody is asked any more: what an agent said about the plan stays as a note.
 pub fn stop_rest(spec: &mut WorkflowSpec, status: &mut WorkflowStatus) {
     let begun = first_unstarted(status);
+    let said: Vec<String> = status.phases.iter_mut().flat_map(|p| &mut p.tasks).filter_map(|t| Some(format!("{} said that the plan has to change: {}", t.name, clip(&t.replan.take()?, 300)))).collect();
+    status.notes.extend(said);
     for (i, p) in status.phases.iter_mut().enumerate() {
         for t in p.tasks.iter_mut().filter(|t| !t.is_settled()) {
             t.ask = None;
-            t.replan = None;
             t.note = None;
+            t.queued = false;
             if !t.state.is_finished() {
                 t.state = if i < begun { TaskState::Cancelled } else { TaskState::Skipped };
             }
@@ -279,11 +282,17 @@ pub fn count_out(spec: &mut WorkflowSpec, status: &mut WorkflowStatus, template:
     let left_out: Vec<String> = unique.split_off(room.min(unique.len())).into_iter().map(|(_, i)| i.clone()).collect();
     if unique.is_empty() {
         let source = spec.phases[phase].tasks[at].each_from.clone().unwrap_or_default();
-        if let Some(t) = status.task_mut(template) {
-            t.state = if left_out.is_empty() {
-                TaskState::Done { summary: format!("Nothing to do: `{source}` reported no items.") }
-            } else {
+        let rows = rows_of(status, &Need::Task(source.clone()));
+        let (all, done) = (rows.len(), rows.iter().filter(|t| t.is_done()).count());
+        if done == 0 && left_out.is_empty() {
+            without_list(status, template, &format!("`{source}`, which had to report its list, was not done"));
+        } else if let Some(t) = status.task_mut(template) {
+            t.state = if !left_out.is_empty() {
                 TaskState::Failed { error: format!("There is no room for its {} agents: the workflow has as many as it may have.", left_out.len()) }
+            } else if done < all {
+                TaskState::Done { summary: format!("Nothing to do: {done} of the {all} agents of `{source}` got done, and they reported no items.") }
+            } else {
+                TaskState::Done { summary: format!("Nothing to do: `{source}` reported no items.") }
             };
         }
         return Counted { made: 0, left_out };
@@ -299,6 +308,16 @@ pub fn count_out(spec: &mut WorkflowSpec, status: &mut WorkflowStatus, template:
     spec.phases[phase].tasks.splice(at..at, made);
     follow(spec, status);
     Counted { made: count, left_out }
+}
+
+/// The list of `template` was never made, so nobody works on it: not the same as a list without entries. The workflow does
+/// without it, like without the task that had to report it.
+pub fn without_list(status: &mut WorkflowStatus, template: &str, why: &str) {
+    if let Some(t) = status.task_mut(template) {
+        t.state = TaskState::Skipped;
+        t.waived = true;
+        t.note = Some(format!("left out: {why}"));
+    }
 }
 
 /// Add tasks to a phase, behind the task `behind` and what was already added for it (else at the end).

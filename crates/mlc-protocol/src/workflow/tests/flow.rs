@@ -217,7 +217,41 @@ fn an_empty_list_is_work_done_and_a_long_one_is_cut_and_said() {
     assert!(matches!(r.state("fix"), TaskState::Failed { error } if error.contains("no room for its 250 agents")));
 }
 
+#[test]
+fn a_list_nobody_made_is_no_empty_list() {
+    let list = |each: &[&str]| run(ask_mode(plan(vec![phase("find", vec![TaskSpec { each: strings(each), ..task("look", "x") }]), phase("fix", vec![TaskSpec { each_from: Some("look".into()), ..task("fix", "y") }]), phase("end", vec![task("ship", "z")])])));
+    let mut r = list(&[]);
+    r.ask("look", TaskFault::GaveUp).steer(Steer { tasks: vec![decide("look", Act::Skip, "")], ..Default::default() }).unwrap();
+    assert_eq!(due_templates(&r.spec, &r.st, None), ["fix"]);
+    count_out(&mut r.spec, &mut r.st, "fix", &[], 9);
+    settle(&r.spec, &mut r.st);
+    let t = r.st.task("fix").unwrap();
+    assert_eq!((&t.state, t.waived, t.note.as_deref()), (&TaskState::Skipped, true, Some("left out: `look`, which had to report its list, was not done")));
+    assert_eq!(r.ready(), ["ship"], "the workflow does without it");
+    // One of two got done, and has nothing to report.
+    let mut r = list(&["a", "b"]);
+    r.done(&["look-a"]).ask("look-b", TaskFault::GaveUp).steer(Steer { tasks: vec![decide("look-b", Act::Skip, "")], ..Default::default() }).unwrap();
+    count_out(&mut r.spec, &mut r.st, "fix", &[], 9);
+    assert_eq!(r.state("fix"), &TaskState::Done { summary: "Nothing to do: 1 of the 2 agents of `look` got done, and they reported no items.".into() });
+}
+
 // ───────────────────────────────── the orchestrator decides ─────────────────────────────────
+
+#[test]
+fn a_plan_called_wrong_by_the_last_agent_is_answered_before_the_end() {
+    let mut r = run(ask_mode(plan(vec![phase("one", vec![task("a", "a")])])));
+    r.done(&["a"]);
+    assert_eq!(verdict(&r.spec, &r.st), Some(WorkflowState::Done));
+    r.st.task_mut("a").unwrap().replan = Some("Nobody writes the table.".into());
+    assert_eq!(verdict(&r.spec, &r.st), None, "somebody has to read that first");
+    let mut told = run(r.spec.clone());
+    told.st = r.st.clone();
+    told.steer(Steer { phases: Some(vec![phase("two", vec![task("b", "b")])]), ..Default::default() }).unwrap();
+    assert_eq!((told.ready(), verdict(&told.spec, &told.st)), (vec!["b".to_string()], None));
+    // Who stops it all asks nobody any more, and the words stay.
+    stop_rest(&mut r.spec, &mut r.st);
+    assert_eq!((verdict(&r.spec, &r.st), r.st.notes.as_slice()), (Some(WorkflowState::Done), &["a said that the plan has to change: Nobody writes the table.".to_string()][..]));
+}
 
 #[test]
 fn a_phase_without_tasks_is_written_when_its_turn_comes() {

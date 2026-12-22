@@ -3,7 +3,7 @@
 
 use super::super::faults::{NextStep, TaskFault, TaskTry, next_step, shared_failure, spare_agents};
 use super::super::graph::{Need, NeedState, Readiness, count_out, due_templates, need_state, needs_of, readiness, ready, settle, sources, stop_rest, stops, verdict};
-use super::super::review::{self, Answer, Effect, Finding, Ledger, Limits, Severity, TaskForm, TaskReport, Verdict};
+use super::super::review::{self, Answer, Effect, Finding, FindingState, Ledger, Limits, ReviewState, Severity, TaskForm, TaskReport, Verdict};
 use super::super::steer::{Act, Questions, Steer, TaskDecision, ask, asked};
 use super::super::*;
 use super::{plan, task};
@@ -96,6 +96,10 @@ impl World {
             assert!(t.state != TaskState::Skipped || t.agent.is_none() || t.waived, "{t:?}");
         }
         for i in &self.ledger.items {
+            let about = i.about.as_deref().and_then(|t| self.st.task(t));
+            let holds = |t: &&TaskStatus| t.state == TaskState::Running && t.step == TaskStep::Merge && t.review.as_ref().is_some_and(|r| r.state == ReviewState::Passed);
+            assert!(!about.as_ref().is_some_and(holds) || i.severity != Severity::Blocker || !matches!(i.state, FindingState::Open | FindingState::Claimed), "it is merged as proved, and nobody saw that {i:?} is gone");
+            assert!(!about.is_some_and(|t| t.is_settled() && !t.is_done()) || !matches!(i.state, FindingState::Open | FindingState::Claimed), "{i:?} is about work that is not in the result");
             if let Some(w) = &i.with {
                 assert!(self.st.task(w).is_some_and(|t| !t.state.is_finished()), "{} is with {w}, who will not answer", i.id);
             }
@@ -112,6 +116,8 @@ impl World {
         let agents = row.tried.len() + 1;
         match next_step(fault, role, on_failure, agents, if self.left > 0 { spare } else { 0 }, alike) {
             NextStep::Fresh { .. } => {
+                let t = self.spec.task(n).unwrap().clone();
+                self.ledger.replaced(&t);
                 let row = self.row(n);
                 let agent = row.agent.take().unwrap_or_default();
                 row.tried.push(TaskTry::new(agent, fault, "bad luck", None, 1));
@@ -140,7 +146,8 @@ impl World {
             .collect();
         let findings = t.role.looks().then(|| (0..luck.below(3)).map(|_| Finding { title: format!("Defect {}", luck.below(9)), place: format!("src/f{}.rs:{}", luck.below(4), luck.below(99)), evidence: PROOF.into(), severity: if luck.percent(60) { Severity::Blocker } else { Severity::Minor } }).collect());
         let items = self.spec.is_listed_from(&t).then(|| (0..luck.below(4)).map(|k| format!("src/x{k}.rs is wrong")).collect::<Vec<_>>());
-        let r = TaskReport { findings, answers, items: items.clone(), ..TaskReport::of_summary("It went well.") };
+        let replan = (t.role == TaskRole::Worker && luck.percent(4)).then(|| "Nobody writes the table.".to_string());
+        let r = TaskReport { findings, answers, items: items.clone(), replan: replan.clone(), ..TaskReport::of_summary("It went well.") };
         TaskForm::of(&self.spec, &t).check(&self.ledger.given(n), &r).unwrap_or_else(|e| panic!("{n}: {e}"));
         self.ledger.report(&t, &r);
         if let Some(l) = items {
@@ -150,7 +157,8 @@ impl World {
             self.row(n).state = TaskState::Done { summary: r.summary };
         } else {
             let step = review::after_check(&self.spec, &self.st, n, 3);
-            self.row(n).step = step;
+            let row = self.row(n);
+            (row.step, row.replan) = (step, replan);
         }
     }
 }
@@ -221,7 +229,28 @@ fn run(seed: u64) -> (WorkflowState, usize) {
             assert!(v == WorkflowState::Failed || w.st.phases.iter().zip(&w.spec.phases).filter(|(_, s)| !s.is_made()).all(|(p, _)| p.state == PhaseState::Done));
             return (v, turn);
         }
-        assert!(!can_start.is_empty() || !running.is_empty() || !asked(&w.st).is_empty() || q.plan.is_some(), "seed {seed}: stuck in turn {turn}: {}\n{:?}", show(&w.st), w.spec.tasks().filter(|t| w.st.task(&t.name).is_some_and(|r| r.state == TaskState::Waiting)).map(|t| (t.name.clone(), t.needs.clone(), t.each_from.clone(), t.item.clone(), readiness(&w.spec, &w.st, &t.name))).collect::<Vec<_>>());
+        assert!(!can_start.is_empty() || !running.is_empty() || !q.is_empty() || !asked(&w.st).is_empty(), "seed {seed}: stuck in turn {turn}: {}\n{:?}", show(&w.st), w.spec.tasks().filter(|t| w.st.task(&t.name).is_some_and(|r| r.state == TaskState::Waiting)).map(|t| (t.name.clone(), t.needs.clone(), t.each_from.clone(), t.item.clone(), readiness(&w.spec, &w.st, &t.name))).collect::<Vec<_>>());
+
+        // The owner has another agent do it, or does without it, whatever its agent is doing.
+        let open: Vec<String> = w.st.tasks().filter(|t| t.role == TaskRole::Worker && t.state == TaskState::Running).map(|t| t.name.clone()).collect();
+        if !open.is_empty() && luck.percent(3) {
+            let (n, act) = (luck.pick(&open).clone(), if w.left > 0 && luck.percent(60) { Act::Retry } else { Act::Skip });
+            let d = TaskDecision { task: n.clone(), act, note: String::new(), effort: None };
+            let asked = |st: &WorkflowStatus| st.tasks().filter(|t| t.name != n && t.replan.is_some()).count();
+            let before = asked(&w.st);
+            Steer { tasks: vec![d], ..Default::default() }.decide(&mut w.spec, &mut w.st, "the owner", 9).unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            assert_eq!(asked(&w.st), before, "the owner did not answer that");
+            w.ledger.release(&n);
+            for t in w.st.tasks().filter(|t| t.state.is_finished()).map(|t| t.name.clone()).collect::<Vec<_>>() {
+                w.ledger.release(&t);
+            }
+            if act == Act::Retry {
+                let t = w.spec.task(&n).unwrap().clone();
+                w.ledger.replaced(&t);
+            }
+            assert!(!w.st.tasks().any(|t| t.role == TaskRole::Checker && t.of.as_deref() == Some(&n) && !t.state.is_finished()), "somebody looks at work that is gone");
+            continue;
+        }
 
         // Something happens: an agent starts, one gets further, or somebody decides.
         if !can_start.is_empty() && (running.is_empty() || luck.percent(50)) {
@@ -281,7 +310,8 @@ fn run(seed: u64) -> (WorkflowState, usize) {
 fn every_random_workflow_comes_to_an_end_and_nothing_starts_early() {
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut longest = 0;
-    for seed in 1..=400 {
+    let seeds = std::env::var("MLC_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(400);
+    for seed in 1..=seeds {
         let (state, turns) = run(seed);
         *seen.entry(format!("{state:?}")).or_default() += 1;
         longest = longest.max(turns);

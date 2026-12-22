@@ -74,6 +74,11 @@ pub fn looped(call: &str, times: usize) -> String {
     format!("You made the same call {times} times and changed nothing in between: {}. Its answer will not change. Say in one sentence what you expected and what came, then try something else, or call finish_task with \"FAILED:\" and what is in the way.", one_line(call, 200))
 }
 
+/// `finish_task` refused its report again and again. `why`: what it said the last time.
+pub fn refused(why: &str, times: usize) -> String {
+    format!("finish_task refused your report {times} times, and the last answer was: {}\nThe same report is refused again. Do first what this asks for, then call finish_task with every field it names. If you cannot, call finish_task with a summary that starts with \"FAILED:\" and says what is in the way: that is always taken.", one_line(why, 600))
+}
+
 /// Its check failed: `round` of `rounds` times it may repair it.
 pub fn check_failed(command: &str, exit: i32, tail: &str, round: u8, rounds: u8) -> String {
     format!(
@@ -323,7 +328,7 @@ impl View<'_> {
             FindingState::Claimed => "said to be fixed",
             _ => "open",
         };
-        self.ledger.items.iter().filter(|i| !i.is_requirement() && i.with.as_deref() != Some(task)).take(40).map(|i| format!("- {} ({}): {}{}\n", i.id, word(i), clip(&i.title, 160), place(i))).collect()
+        self.ledger.items.iter().filter(|i| !i.is_requirement() && i.state != FindingState::LeftOut && i.with.as_deref() != Some(task)).take(40).map(|i| format!("- {} ({}): {}{}\n", i.id, word(i), clip(&i.title, 160), place(i))).collect()
     }
 
     /// What this agent has to rule on.
@@ -591,7 +596,11 @@ Then check your whole task against its acceptance again, and call finish_task wi
         let findings: Vec<&LedgerItem> = self.ledger.items.iter().filter(|i| !i.is_requirement()).collect();
         if !findings.is_empty() {
             let n = |f: FindingState| findings.iter().filter(|i| i.state == f).count();
-            out.push_str(&format!("\nAgents that did none of the work proved {} defect{}: {} fixed, {} not real, {} open.", findings.len(), s(findings.len()), n(FindingState::Fixed), n(FindingState::Refuted), n(FindingState::Open)));
+            let left_out = match n(FindingState::LeftOut) {
+                0 => String::new(),
+                n => format!(", {n} in work that is not in the result"),
+            };
+            out.push_str(&format!("\nAgents that did none of the work proved {} defect{}: {} fixed, {} not real, {} open{left_out}.", findings.len(), s(findings.len()), n(FindingState::Fixed), n(FindingState::Refuted), n(FindingState::Open)));
         }
         if !stands.is_empty() {
             out.push_str("\nOPEN (confirm each one, then fix it, start a workflow for it, or tell the owner):");

@@ -1,6 +1,6 @@
 //! A report judged (docs/specs/pragma-engine.md §3, §13): what the branch changed, and the task's `check`, run by mlcd in
 //! the worker's copy. What holds goes to the review of its phase or to be merged; what does not goes back to the same
-//! agent with the output, [`MAX_FIXES`] times, and then it is a fault.
+//! agent with the output when there is a place for it, [`MAX_FIXES`] times, and then it is a fault.
 //!
 //! * A check runs in a tokio task of its own, [`AT_ONCE`] at a time in a workflow, and leaves its result for the next look.
 //!   It ends when its task leaves [`TaskStep::Check`], when the workflow is paused or over, and when mlcd stops.
@@ -8,7 +8,7 @@
 //! * The policy is asked again for the command as it is now. One that may not run is not run, and a note says so.
 
 use super::run::{BRIEF, Mem, SAFETY, Step};
-use super::{Live, Run, changes, hands, land};
+use super::{Live, Record, Run, changes, hands, land};
 use crate::core::{Core, vcs_err};
 use crate::env::DaemonEnv;
 use crate::routing::at_name;
@@ -131,7 +131,8 @@ async fn begin(core: &Arc<Core>, live: &Live, task: &str, run: &Run) -> Begun {
         }
     });
     // A fixer that refuted all it was given, or had to leave it open, has nothing to change.
-    let nothing_to_do = spec.role == TaskRole::Fixer && run.report.as_ref().is_some_and(|r| r.answers.iter().all(|a| a.status != Verdict::Fixed));
+    let says_fixed = |r: &Record| r.ledger.answered_by(task).iter().any(|i| i.claim.as_ref().is_some_and(|a| a.status == Verdict::Fixed));
+    let nothing_to_do = spec.role == TaskRole::Fixer && !live.read(says_fixed);
     if fresh && spec.writes.as_ref().is_some_and(|w| !w.is_empty()) && !nothing_to_do {
         send_back(core, live, task, run, TaskFault::NoChange, "reported done, but its branch has no change", None, |_| swarm::NO_CHANGE.to_string());
         return Begun::Decided;
@@ -285,7 +286,8 @@ fn holds(core: &Core, live: &Live, task: &str, check: Option<TaskCheck>) {
     });
 }
 
-/// It does not hold: its agent repairs it, or it is a fault. `words`: what it is told in this round.
+/// It does not hold: its agent repairs it when there is a place for it, or it is a fault. `words`: what it is told in this
+/// round.
 #[allow(clippy::too_many_arguments)]
 fn send_back(core: &Core, live: &Live, task: &str, run: &Run, fault: TaskFault, why: &str, check: Option<TaskCheck>, words: impl FnOnce(u8) -> String) {
     let there = core.agent_info(run.agent).is_ok_and(|i| i.meta.fired.is_none());
@@ -297,16 +299,16 @@ fn send_back(core: &Core, live: &Live, task: &str, run: &Run, fault: TaskFault, 
         x.fixes += 1;
         let round = x.fixes;
         if let Some(t) = r.task_mut(task) {
-            (t.step, t.note) = (TaskStep::Work, Some(format!("repairs its work ({round} of {MAX_FIXES})")));
+            t.step = TaskStep::Work;
         }
+        r.send_back(task, words(round), &format!("repairs its work ({round} of {MAX_FIXES})"));
         Some(round)
     });
     match round {
-        Some(round) => {
-            tracing::info!("workflow {}: the work of {task} goes back to {} ({fault:?}, {round} of {MAX_FIXES})", live.id, at_name(&run.name));
-            hands::tell(core, live, task, &words(round));
+        Some(round) => tracing::info!("workflow {}: the work of {task} goes back to {} ({fault:?}, {round} of {MAX_FIXES})", live.id, at_name(&run.name)),
+        None => {
+            hands::fault(core, live, task, fault, why);
         }
-        None => hands::fault(core, live, task, fault, why),
     }
 }
 
