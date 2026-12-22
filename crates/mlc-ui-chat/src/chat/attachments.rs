@@ -864,7 +864,7 @@ impl ChatWidget {
                     .spans(spans)
                     .copy_text(preview.copy.clone())
                     .header_end(save_button);
-                // Expanded previews grow in place: the chat list is the only vertical scroller (a nested one makes the wheel scroll both).
+                // Expanded previews grow in place: the chat list is the only vertical scroller, so a long file is read in one flick.
                 div()
                     .id(part_id("att-text-box", msg, part))
                     .debug_selector(|| TEXT_SELECTOR.to_string())
@@ -1168,7 +1168,7 @@ impl ChatWidget {
                     .spans(spans)
                     .copy_text(pretty.copy.clone())
                     .header_end(save);
-                // Expanded previews grow in place: the chat list is the only vertical scroller (a nested one makes the wheel scroll both).
+                // Expanded previews grow in place: the chat list is the only vertical scroller, so a long file is read in one flick.
                 div()
                     .id(part_id("att-text-box", msg, part))
                     .debug_selector(|| RICH_SELECTOR.to_string())

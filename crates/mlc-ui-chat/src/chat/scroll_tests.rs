@@ -597,6 +597,41 @@ fn the_transcript_follows_a_streaming_answer_until_it_is_scrolled_up(cx: &mut Te
     assert!(at_the_end(&chat, pane.cx));
 }
 
+/// A swipe to the side has the vertical jitter of a hand in it, a pixel or two per event. The transcript has no use for the
+/// swipe, so the jitter does nothing to it: it holds its end and shows the next message, and away from the end it stays put.
+#[gpui::test]
+fn the_jitter_of_a_sideways_swipe_does_not_move_the_transcript(cx: &mut TestAppContext) {
+    let (mut pane, stage) = open(cx, 300., 600., |s| s.chatter(30));
+    let chat = pane.widget.clone();
+    let (x, y) = middle(pane.cx, TRANSCRIPT, TRANSCRIPT);
+    let swipe_with_jitter = |cx: &mut VisualTestContext| {
+        for dy in [1., 0., 2., -1., 1., 2., 0., 3.] {
+            cx.simulate_event(event(x, y, -20., dy, gpui::TouchPhase::Moved));
+        }
+    };
+    swipe_with_jitter(pane.cx);
+    assert_eq!(pane.dock_scroll(), (-52., 0.), "the swipe pans the dock to its edge");
+    assert!(at_the_end(&chat, pane.cx), "the transcript still holds its end");
+    let (room, category) = chat.read_with(pane.cx, |c, cx| (c.room.unwrap(), c.store.read(cx).category_of_room(c.room.unwrap()).unwrap()));
+    let message = Message { id: MessageId::new(), category, room, author: agent_author(), created_ms: now_ms(), parts: text("The next one."), status: MessageStatus::Complete };
+    stage.mock.emit(Event::MessageCreated(message));
+    pane.cx.run_until_parked();
+    assert!(at_the_end(&chat, pane.cx), "and shows the next message");
+
+    pause(pane.cx);
+    pane.cx.simulate_event(wheel(x, y, 200.));
+    pause(pane.cx);
+    let row = row_in_view(&chat, pane.cx);
+    let top = row_y(pane.cx, row);
+    swipe_with_jitter(pane.cx);
+    assert_eq!(row_y(pane.cx, row), top, "away from the end it stays where it was scrolled to");
+    // A flick of the transcript that drifts to the side is still the transcript's.
+    pause(pane.cx);
+    pane.cx.simulate_event(wheel(x, y, -30.));
+    pane.cx.simulate_event(event(x, y, -12., -10., gpui::TouchPhase::Moved));
+    assert_eq!(row_y(pane.cx, row) - top, -40.);
+}
+
 /// Reading a tool output while the turn goes on: the wheel in the output does not take the transcript off its tail.
 #[gpui::test]
 fn the_wheel_in_a_tool_output_does_not_unpin_the_transcript(cx: &mut TestAppContext) {
