@@ -64,6 +64,8 @@ struct Team {
 const NOTICE: &str = "waits for a decision on";
 const REMINDER: &str = "waits for you (merge";
 const REPORT: &str = "Workflow \"";
+/// This gate opens when the work of `left` is merged.
+const LEFT_IN: &str = "left is in";
 
 impl Team {
     fn new(workers: Vec<(&'static str, Vec<Step>)>, boss: Vec<(&'static str, Vec<Step>)>) -> Arc<Team> {
@@ -212,6 +214,15 @@ async fn project(team: Arc<Team>, files: &[(&str, &[u8])]) -> Fx {
         tuning: Default::default(),
     };
     let Response::Agent(boss) = c.call(Request::SpawnAgent { category: cat.id, spec, placement: AgentPlacement::NewChannel, initial_prompt: None }).await.unwrap() else { panic!() };
+    let (watcher, gates) = (Client::connect(daemon.socket_path(), "left").await.unwrap(), team.clone());
+    tokio::spawn(async move {
+        while let Ok(Response::Workflows(all)) = watcher.call(Request::ListWorkflows { category: None }).await {
+            if all.iter().any(|w| w.task("left").is_some_and(|t| t.is_done())) {
+                return gates.open(LEFT_IN);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
     // Nobody but the agents of the plan: these tests count them.
     c.call(Request::SetSetting { key: tuning::settings::PRAGMA_REVIEW_ROUNDS.into(), value: json!(0) }).await.unwrap();
     Fx { team, daemon, c, cat: cat.id, boss, dir, _home: home }
@@ -358,11 +369,11 @@ impl Fx {
 
 fn state<'a>(w: &'a WorkflowStatus, task: &str) -> &'a TaskState { &w.phases.iter().flat_map(|p| &p.tasks).find(|t| t.name == task).unwrap().state }
 
-/// `left` and `right` change the same line.
+/// `left` and `right` change the same line, and `left` is always the one that is merged first.
 fn left_and_right() -> Vec<(&'static str, Vec<Step>)> {
     vec![
         ("left", vec![put("shared.txt", "left\n").after("go"), finish("Wrote left into shared.txt.")]),
-        ("right", vec![put("shared.txt", "right\n").after("go"), write("right.txt", "only right\n"), finish("Wrote right into shared.txt.")]),
+        ("right", vec![put("shared.txt", "right\n").after("go"), write("right.txt", "only right\n"), finish("Wrote right into shared.txt.").after(LEFT_IN)]),
         ("check", vec![bash("cat shared.txt right.txt > seen.txt 2>&1; LC_ALL=C ls -1 >> seen.txt"), finish("Wrote seen.txt.")]),
     ]
 }

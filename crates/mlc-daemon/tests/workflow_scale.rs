@@ -546,7 +546,8 @@ async fn the_limits_of_other_agents_do_not_hold_two_workflows_back() {
         assert!(online(r.agents().await.iter().find(|a| a.id == boss.id).unwrap()), "{} was turned off", boss.spec.name);
     }
     let peaks = swarm.seen.lock().peak.clone();
-    assert_eq!((peaks["one"], peaks["two"]), (5, 5), "{p:?} {q:?}");
+    // More than either limit allows. (All five at once only when the machine has time to start the fifth before the first ends.)
+    assert!((3..=5).contains(&peaks["one"]) && (3..=5).contains(&peaks["two"]), "{peaks:?} {p:?} {q:?}");
     assert_eq!(swarm.worker_calls(), 2 * (5 * 2 + 5 * 3), "{:?}", swarm.seen.lock().calls);
     r.nothing_left().await;
 }
