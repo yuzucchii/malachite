@@ -234,6 +234,38 @@ async fn the_owner_stops_one_of_four_and_his_next_message_goes_on() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_reported_after_the_owner_stopped_its_agent_is_the_list() {
+    let calls = AtomicUsize::new(0);
+    let f = swarm(move |n, a, _| {
+        Some(match n {
+            "look" => match calls.fetch_add(1, Relaxed) {
+                0 => bash("true"),
+                1 => say("never said").after("never"),
+                2 => finish("Looked."),
+                3 => report(json!({"summary": "Two places.", "items": ["east", "west"]})),
+                _ => say("ok"),
+            },
+            _ => does(n, a),
+        })
+    })
+    .await;
+    let look = TaskSpec { writes: Some(vec![]), ..task("look") };
+    let each = TaskSpec { each_from: Some("look".into()), goal: "This place is finished: {item}.".into(), ..task("job") };
+    let spec = WorkflowSpec { phases: vec![phase("p1", vec![look]), phase("p2", vec![each])], ..job(vec![]) };
+    f.start(spec).await.unwrap();
+    f.when("it looks", |t| t.total() >= 2).await;
+    let look = f.agent_of("look").await;
+    let turn = history(&f, look.room).await.into_iter().rev().find(|m| m.author == Author::Agent(look.id) && m.status == MessageStatus::Streaming).expect("a turn");
+    f.c.call(Request::CancelMessage { id: turn.id }).await.unwrap();
+    f.until("it waits for the owner", |w| asked(w, "look") == Some(TaskFault::Stopped)).await;
+    say_to(&f, look.room, "Go on, please.").await;
+    let (w, _) = f.ended().await;
+    // A report without the list is refused in the same turn, and what it lists then gets its agents.
+    assert!(f.team.results("look").iter().any(|r| r.contains("items")), "{:#?}", f.team.results("look"));
+    assert_eq!((w.state, w.phases[1].tasks.iter().filter(|t| t.is_done() && t.of.as_deref() == Some("job")).count()), (WorkflowState::Done, 2), "{w:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_silent_agent_is_cut_and_told_to_go_on_and_then_replaced() {
     let f = swarm(|n, a, _| Some(if n == "still" { say("never said").after("never") } else { does("still", a) })).await;
     f.start(job(vec![task("still")])).await.unwrap();
