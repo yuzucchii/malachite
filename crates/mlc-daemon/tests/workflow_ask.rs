@@ -663,7 +663,7 @@ world_test!(the_budget_pauses_and_a_raised_one_goes_on, |a| match a.who.as_str()
     "boss" => boss(a),
     _ if a.results == 0 => Play::Cost(700_000, Box::new(works(a))),
     "one" => gate("go", works(a)),
-    _ => works(a),
+    _ => gate("two", works(a)),
 }, |w| {
     w.start(phases(&[&["one"], &["two"]])).await;
     w.act(WorkflowAction::Limits { max_parallel: Some(3), budget_micro_usd: Some(Some(1_000_000)) }).await.unwrap();
@@ -678,6 +678,7 @@ world_test!(the_budget_pauses_and_a_raised_one_goes_on, |a| match a.who.as_str()
     let no = w.act(WorkflowAction::Limits { max_parallel: None, budget_micro_usd: Some(Some(1_200_000)) }).await.unwrap_err();
     assert!(no.contains("already cost $1.40"), "{no}");
     assert!(w.flow().await.paused.is_some());
+    w.team.open("two");
     w.act(WorkflowAction::Limits { max_parallel: None, budget_micro_usd: Some(None) }).await.unwrap();
     w.ends(WorkflowState::Done).await;
     let f = w.flow().await;

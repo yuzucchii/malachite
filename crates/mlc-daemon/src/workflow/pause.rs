@@ -32,6 +32,8 @@ struct Used {
     tokens: u64,
     micro_usd: u64,
     estimated: bool,
+    /// Read after its agent was turned off: it does not change any more.
+    last: bool,
 }
 
 /// What this process knows of a workflow's money and of the way out of a pause.
@@ -98,6 +100,13 @@ pub(super) async fn hold(core: &Arc<Core>, live: &Live) -> Option<Duration> {
         tracing::info!("workflow {}: there is room on the disk again", live.id);
         end(core, live);
         return None;
+    }
+    // The look that ran when the pause came may have written what it saw over it.
+    if live.read(|r| r.status.waiting.as_ref().is_none_or(|w| w.kind != WaitKind::Paused)) {
+        live.change(core, |r| {
+            r.status.waiting = r.status.paused.as_ref().map(|p| WorkflowWait { kind: WaitKind::Paused, text: p.why.clone(), merge: None, agent: None, since_ms: p.since_ms });
+            r.status.pace = None;
+        });
     }
     // What the engine had begun when the pause came, or what waited in a mailbox: cut as well.
     let cut = cut(core, live, |x, input| input.is_some_and(|m| m == x.message || Some(m) == x.after));
@@ -166,8 +175,8 @@ pub(super) fn check(core: &Core, live: &Live, mem: &mut Mem) -> Step {
         pause(core, live, PausedBy::Disk, &format!("Only {} GB of the disk are free. It goes on by itself when there are more than {}.", free / GB, DISK_ROOM / GB));
         return Step::Changed;
     }
-    if mem.pause.added_up.is_some_and(|at| at.elapsed() < ADD_UP) {
-        return Step::Idle;
+    if let Some(left) = mem.pause.added_up.map(|at| ADD_UP.saturating_sub(at.elapsed())).filter(|l| !l.is_zero()) {
+        return Step::Soon(left);
     }
     add_up(core, live, &mut mem.pause);
     let (spent, budget) = live.read(|r| (r.status.spend.micro_usd, r.status.budget_micro_usd));
@@ -188,14 +197,14 @@ pub(super) fn add_up(core: &Core, live: &Live, mind: &mut Mind) {
     let (mut all, mut by_task) = (Used::default(), BTreeMap::<String, u64>::new());
     for (task, agent, over) in agents {
         // One that was turned off uses nothing more.
-        if !(over && mind.used.contains_key(&agent))
+        if !mind.used.get(&agent).is_some_and(|u| u.last)
             && let Ok(i) = core.agent_info(agent)
         {
             let s = i.meta.spend;
-            mind.used.insert(agent, Used { tokens: i.input_tokens.saturating_add(i.output_tokens), micro_usd: s.micro_usd, estimated: s.estimated });
+            mind.used.insert(agent, Used { tokens: i.input_tokens.saturating_add(i.output_tokens), micro_usd: s.micro_usd, estimated: s.estimated, last: over });
         }
         let u = mind.used.get(&agent).copied().unwrap_or_default();
-        all = Used { tokens: all.tokens.saturating_add(u.tokens), micro_usd: all.micro_usd.saturating_add(u.micro_usd), estimated: all.estimated | u.estimated };
+        all = Used { tokens: all.tokens.saturating_add(u.tokens), micro_usd: all.micro_usd.saturating_add(u.micro_usd), estimated: all.estimated | u.estimated, last: false };
         *by_task.entry(task).or_default() += u.tokens;
     }
     let differs = |r: &Record, lost: Used| {
@@ -204,7 +213,7 @@ pub(super) fn add_up(core: &Core, live: &Live, mind: &mut Mind) {
     };
     let lost = *mind.lost.get_or_insert_with(|| {
         let s = live.read(|r| r.status.spend);
-        Used { tokens: s.tokens.saturating_sub(all.tokens), micro_usd: s.micro_usd.saturating_sub(all.micro_usd), estimated: s.estimated }
+        Used { tokens: s.tokens.saturating_sub(all.tokens), micro_usd: s.micro_usd.saturating_sub(all.micro_usd), estimated: s.estimated, last: true }
     });
     if !live.read(|r| differs(r, lost)) {
         return;
