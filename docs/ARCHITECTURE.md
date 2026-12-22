@@ -43,7 +43,7 @@ things (`mlc-release` without `fetch`: no network code in the supervisor):
 Hard rules:
 * **`mlc-protocol` is the contract.** Only the orchestrator edits it, and only additively.
 * `mlc-llm` holds the backend traits. `mlc-client` holds the socket client. Both are fixed contracts.
-* Core library crates (store, auth, providers, claude-code, adk, policy, vcs, index, memory, search, agent) **do not
+* Core library crates (store, auth, providers, claude-code, adk, policy, vcs, buildstore, index, memory, search, agent) **do not
   depend on each other**, except `providers → auth`, `claude-code → client` and `memory → index`
   (DECISIONS 48). `mlc-search` depends only on `mlc-protocol`. `mlc-adk` depends only on `mlc-protocol` and `mlc-llm`
   (DECISIONS 337); `mlc-cli` has it as a dev-dependency only (a test pins `mlc adk`'s copy of the ADK version to it). `mlc-when` (times in English: hron, interim, jiff) is a leaf crate
@@ -444,6 +444,16 @@ Design goals: millions of small concurrent changes, crash isolation, and cheap p
   `malachite/<branch>` without touching the user's checked-out branch or worktree).
 * Tests: round-trips, a concurrency test (64 actors × 200 commits on separate branches, then merges),
   and an `#[ignore]` stress test of 1M blob writes reporting throughput.
+
+### mlc-buildstore — builds take little space (docs/specs/build-store.md)
+A leaf crate (depends only on `mlc-protocol`; only `mlc-daemon` uses it) that packs build folders and brings them back.
+* `Store::pack` cuts files into pieces by content (`cut.rs`), keeps each once for all agents and projects, compresses about
+  1 MB of new ones together (zstd), reads everything back, compares it, and only then records the pack. `Store::swap` takes
+  the folder away; `Store::unpack` makes it again: contents, times, permissions, links, attributes.
+* A crash leaves the folder or its pack whole; what is there wins. `settle` and `tidy` win space back.
+* `kinds.toml` says which folders are builds, `in_use.rs` whether a program uses one, `estimate.rs` what a level would save.
+* Tests: `tests/store.rs` (exactness, sharing, a kill at every step, damage), `tests/cargo.rs` (cargo compiles nothing).
+  `examples/measure.rs` makes the numbers of the spec.
 
 ### mlc-index — the codebase index ("git index for LLMs")
 * `CodeIndex::open(index_dir, root)`. `refresh() -> IndexStats` is incremental: a (mtime, size)
@@ -897,6 +907,7 @@ environment and the shell files into slots; `keys set` is refused on the Google 
 [text]|show <provider>|refresh|set <provider> <key> <value>|--clear` (`base_url` for any row; `project`, `location`,
 `fallback_location` for `google-cloud`; sign-in lines for the Google rows), `adk install [--reinstall]|status` (`adk.rs`:
 uv venv and `google-adk[mcp]==<pin>` into `<data>/adk/venv`, Bounded and tagged, refused inside an agent; no mlcd needed),
+`storage builds [estimate|set …|compress|restore|delete]` (`storage_builds.rs`; docs/specs/build-store.md §6),
 `setting <key> [value]` (reads or writes a daemon setting, for example `agents.guardrails.default`),
 `perm ls|allow|deny`, `policy check <cat> <cmd>|blocks|block "<match>" [--instead …]|unblock|instead|reset <name>|
 approvals ls|add|revoke|timeout [<duration>|none|default] [--kind …]|plans @agent [ask|next|always]`,
@@ -1113,14 +1124,16 @@ unit-tested there.
 * **Agents are persistent** (DECISIONS 45, 80–84; `docs/specs/agentic-ui.md` Part 1):
   * Lifecycle is derived from `AgentState` (`Lifecycle`: busy, online-idle, error, offline). `finish_task
     { summary }` ends a task, not the agent: it posts "Task finished.", and `AgentEnv::release_task` removes the
-    per-task target dir and the sandbox tmp dir. The working copy, branch, session and history stay, and the agent
-    is online-idle for the next message.
+    sandbox tmp dir. The working copy, branch, session and history stay, what it built comes to rest in the build store,
+    and the agent is online-idle for the next message. (A workflow's agent: its target dir goes too.)
   * At most `agents.max_online` (default 8) agents are online. Coming online turns off the least recently active
     *idle* agents (never a busy one, never `@chordinator`); if busy agents alone fill the cap, it is refused. Going
-    offline (`/agent off`, eviction) stops the actor and releases the same per-task dirs.
+    offline (`/agent off`, eviction) stops the actor and does the same.
   * An idle Claude Code process is stopped after 10 minutes (`IDLE_RELEASE_MS`) and sub-zero is asked to end what
     it left (`AgentEnv::process_released` → `ReleaseOwner`); the agent stays online and resumes with `--resume`.
   * After an mlcd restart the agents that were online come back, most recently active first, up to the cap.
+  * Builds nobody uses are packed (`mlc-daemon/src/builds.rs`, `docs/specs/build-store.md`): whatever may use a build
+    calls `builds::enter` (a command) or `builds::reach` (a file) first.
   * Every exec, and the Claude Code process, gets `CARGO_TARGET_DIR=paths::target_dir(cat, agent)`, plus
     `RUSTC_WRAPPER=sccache` with a per-agent server when sccache is installed.
   * Orchestrators still prefer a separate agent per task over one ever-growing task.

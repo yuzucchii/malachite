@@ -136,7 +136,7 @@ impl Rig {
     fn packages(&self) -> PathBuf { self.daemon.workdir(self.cat.id, self.agent.id).join("web/node_modules") }
 }
 
-fn packed(st: &BuildsStatus) -> Vec<&str> { st.builds.iter().filter(|b| b.state == BuildState::Packed).map(|b| b.language.as_str()).collect() }
+fn packed(st: &BuildsStatus) -> Vec<&str> { st.builds.iter().filter(|b| b.state == BuildState::Compressed).map(|b| b.language.as_str()).collect() }
 
 async fn wait_for(rx: &mut broadcast::Receiver<Event>, mut f: impl FnMut(&Event) -> bool) {
     let fut = async {
@@ -205,8 +205,8 @@ async fn scenario(dir: &Path) {
     assert!(out.contains("compiling"), "{out}");
     let st = r.ask(BuildsRequest::Status).await;
     let found: Vec<(&str, BuildState)> = st.builds.iter().map(|b| (b.language.as_str(), b.state)).collect();
-    assert_eq!(found, [("rust", BuildState::Unpacked), ("node", BuildState::Unpacked)], "and not lib/node_modules, which the project has");
-    assert_eq!((st.packed_from, st.packed_to), (0, 0));
+    assert_eq!(found, [("rust", BuildState::Plain), ("node", BuildState::Plain)], "and not lib/node_modules, which the project has");
+    assert_eq!((st.compressed_from, st.compressed_to), (0, 0));
 
     // Before a level is chosen: what each would take.
     let e = r.ask(BuildsRequest::Estimate).await.estimate.expect("an estimate");
@@ -219,16 +219,16 @@ async fn scenario(dir: &Path) {
 
     // A program that works in the agent's folder keeps them (a server the owner started there).
     let mut server = std::process::Command::new("sleep").arg("600").current_dir(r.packages()).spawn().unwrap();
-    let st = r.ask(BuildsRequest::Pack { agent: None }).await;
+    let st = r.ask(BuildsRequest::Compress { agent: None }).await;
     let _ = server.kill();
     let _ = server.wait();
     assert!(packed(&st).is_empty(), "in use: {st:?}");
     assert_eq!(st.kept.len(), 2, "and it is said: {st:?}");
 
-    let st = r.ask(BuildsRequest::Pack { agent: None }).await;
+    let st = r.ask(BuildsRequest::Compress { agent: None }).await;
     assert_eq!(packed(&st), ["rust", "node"], "{st:?}");
     assert!(!r.target().exists() && !r.packages().exists());
-    assert!(st.packed_from >= 21_000_000 && st.packed_to > 0, "{st:?}");
+    assert!(st.compressed_from >= 21_000_000 && st.compressed_to > 0, "{st:?}");
     // The version history sees no difference.
     let ws = r.c.call(Request::InvokeTool { agent: r.agent.id, name: "vcs_status".into(), input: json!({}) }).await.unwrap();
     assert!(!format!("{ws:?}").contains("node_modules"), "{ws:?}");
@@ -244,14 +244,14 @@ async fn scenario(dir: &Path) {
     assert!(packed(&r.ask(BuildsRequest::Status).await).is_empty());
 
     // ── a file tool that reaches into a packed folder ──
-    r.ask(BuildsRequest::Pack { agent: Some(r.agent.id) }).await;
+    r.ask(BuildsRequest::Compress { agent: Some(r.agent.id) }).await;
     assert!(!r.packages().exists());
     let out = r.turn(&[("read_file", json!({"path": "web/node_modules/left-pad/index.js"}))]).await.remove(0);
     assert!(out.contains("module.exports = 1"), "{out}");
     assert!(r.packages().exists() && !r.target().join("debug").exists(), "only the folder it looked into");
 
     // ── a restart keeps them packed, and they come back after it ──
-    r.ask(BuildsRequest::Pack { agent: None }).await;
+    r.ask(BuildsRequest::Compress { agent: None }).await;
     r.daemon.shutdown().await;
     let (daemon, c) = start(dir, &r.chat).await;
     (r.daemon, r.c) = (daemon, c);
@@ -260,7 +260,7 @@ async fn scenario(dir: &Path) {
     assert!(out.contains("nothing to do"), "{out}");
 
     // ── a damaged pack: one plain line, and the build is made again ──
-    r.ask(BuildsRequest::Pack { agent: None }).await;
+    r.ask(BuildsRequest::Compress { agent: None }).await;
     for e in std::fs::read_dir(r.daemon.data_dir().join("builds/pieces")).unwrap() {
         std::fs::write(e.unwrap().path(), "nothing of it is left").unwrap();
     }
@@ -268,7 +268,7 @@ async fn scenario(dir: &Path) {
     assert!(out.contains("compiling"), "{out}");
     let Response::Messages(m) = r.c.call(Request::History { room: r.agent.room, before: None, limit: 500 }).await.unwrap() else { panic!() };
     let lines: Vec<String> = m.iter().filter(|m| m.author == Author::System).map(|m| m.text()).collect();
-    assert_eq!(lines.iter().filter(|l| l.contains("could not be unpacked, so it is built again. No work is lost.")).count(), 2, "{lines:?}");
+    assert_eq!(lines.iter().filter(|l| l.contains("could not be restored, so it is built again. No work is lost.")).count(), 2, "{lines:?}");
 
     // ── finishing a task keeps a build (it was deleted before there was a store); "small" packs it then ──
     r.turn(&[("finish_task", json!({"summary": "Built it."}))]).await;
@@ -282,7 +282,7 @@ async fn scenario(dir: &Path) {
 
     // ── "smallest" deletes when the agent stops, and only then; the finished result stays ──
     r.set(LEVEL_SETTING, json!("smallest")).await;
-    r.set(PACK_AFTER_SETTING, json!(60)).await;
+    r.set(COMPRESS_AFTER_SETTING, json!(60)).await;
     r.bash("sh build.sh").await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(target.join("debug/deps/lib.rlib").exists(), "between two turns nothing is deleted");
@@ -304,9 +304,9 @@ async fn scenario(dir: &Path) {
     let st = r.ask(BuildsRequest::Delete { agents: vec![r.agent.id] }).await;
     assert!(!packages.exists() && target.join("debug/app").exists(), "{st:?}");
     r.bash("sh build.sh").await;
-    assert_eq!(packed(&r.ask(BuildsRequest::Pack { agent: None }).await).len(), 2);
+    assert_eq!(packed(&r.ask(BuildsRequest::Compress { agent: None }).await).len(), 2);
     r.c.call(Request::RemoveAgent { id: r.agent.id }).await.unwrap();
     let st = r.ask(BuildsRequest::Status).await;
-    assert_eq!((st.builds.len(), st.packed_from, st.packed_to), (0, 0, 0));
+    assert_eq!((st.builds.len(), st.compressed_from, st.compressed_to), (0, 0, 0));
     r.daemon.shutdown().await;
 }

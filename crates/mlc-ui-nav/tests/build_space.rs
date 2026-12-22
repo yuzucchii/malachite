@@ -49,7 +49,7 @@ fn start(cx: &mut TestAppContext) -> (Arc<Daemon>, Entity<AppStore>) {
     });
     for _ in 0..600 {
         cx.run_until_parked();
-        if store.read_with(cx, |s, _| s.can_pack_builds() && !s.agents.is_empty() && !s.categories.is_empty()) {
+        if store.read_with(cx, |s, _| s.can_compress_builds() && !s.agents.is_empty() && !s.categories.is_empty()) {
             return (daemon, store);
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -87,9 +87,9 @@ fn a_level_is_chosen_with_its_estimate_in_view(cx: &mut TestAppContext) {
 
     click(&mut rig, "builds:level:small");
     assert_eq!(daemon.status().settings.all.level, Some(BuildLevel::Small));
-    click(&mut rig, "builds:pack");
+    click(&mut rig, "builds:compress");
     assert!(daemon.status().saved() > 0);
-    assert!(rig.region("builds:pack").is_none(), "nothing is left to pack");
+    assert!(rig.region("builds:compress").is_none(), "nothing is left to compress");
 
     // Refused: said in a line, and the row shows what holds.
     daemon.refuse.store(true, Ordering::SeqCst);
@@ -115,14 +115,14 @@ fn details_are_chosen_for_all_builds_and_for_one_language(cx: &mut TestAppContex
     pick(&mut rig, "DeleteAfter", "down enter");
     assert_eq!(daemon.status().settings.all.delete_after_days, Some(1));
 
-    // "Language: rust", then the level "Fastest": nothing is left to choose about packing.
+    // "Language: rust", then the level "Fastest": nothing is left to choose about compressing.
     pick(&mut rig, "Scope", "down down down down enter");
     assert!(rig.region("builds:detail:Limit").is_none(), "a limit is for all builds together");
     pick(&mut rig, "Level", "down enter");
     let s = daemon.status().settings;
     assert_eq!(s.languages.get("rust"), Some(&BuildRule { level: Some(BuildLevel::Fastest), ..Default::default() }), "{s:?}");
     assert_eq!(s.level(), BuildLevel::Balanced);
-    assert!(rig.region("builds:detail:PackAfter").is_none() && rig.region("builds:detail:DeleteAfter").is_some());
+    assert!(rig.region("builds:detail:CompressAfter").is_none() && rig.region("builds:detail:DeleteAfter").is_some());
 }
 
 #[gpui::test]
@@ -141,7 +141,7 @@ fn nothing_leaves_the_row(cx: &mut TestAppContext) {
         found.stacked(&case, &levels);
         let mut all = levels;
         all.extend(BuildLevel::ALL.iter().filter_map(|l| rig.region(&format!("builds:about:{l}"))));
-        all.extend(rig.regions(&["builds:pack", "builds:estimate-again", "builds:detail:Scope", "builds:detail:PackAfter", "builds:detail:Limit"]));
+        all.extend(rig.regions(&["builds:compress", "builds:estimate-again", "builds:detail:Scope", "builds:detail:CompressAfter", "builds:detail:Limit"]));
         assert_eq!(all.len(), 16);
         for part in &all {
             found.inside(&case, part, &row);

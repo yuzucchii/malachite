@@ -10,8 +10,8 @@ use mlc_protocol::{BuildsRequest, BuildsStatus, Request, Response};
 use serde_json::Value;
 
 impl StoreState {
-    /// The daemon packs builds.
-    pub fn can_pack_builds(&self) -> bool { self.daemon_build.as_ref().is_some_and(|b| b.provides(caps::BUILDS_V1)) }
+    /// The daemon compresses builds.
+    pub fn can_compress_builds(&self) -> bool { self.daemon_build.as_ref().is_some_and(|b| b.provides(caps::BUILDS_V1)) }
 }
 
 impl AppStore {

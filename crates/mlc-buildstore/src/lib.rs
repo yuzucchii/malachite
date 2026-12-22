@@ -62,14 +62,14 @@ pub enum Error {
     /// The folder is one that is not packed; the reason, in words.
     #[error("{0}")]
     Refused(String),
-    #[error("{} changed while it was packed", .0.display())]
+    #[error("{} changed while it was compressed", .0.display())]
     Changed(PathBuf),
     #[error("stopped")]
     Stopped,
     /// The pack is not what was stored. It is gone from the store; the build has to be made again.
-    #[error("the packed build {} is damaged ({why})", folder.display())]
+    #[error("the compressed build {} is damaged ({why})", folder.display())]
     Damaged { folder: PathBuf, why: String },
-    #[error("{} bytes are needed to unpack the build and {free} are free", needs)]
+    #[error("{} bytes are needed to restore the build and {free} are free", needs)]
     NoSpace { needs: u64, free: u64 },
 }
 

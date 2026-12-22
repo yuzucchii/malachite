@@ -152,7 +152,7 @@ pub mod caps {
             GOOGLE_ENABLE_API_V1 => "turning the Vertex AI API on",
             PRAGMA_V1 => "Pragma and swarms in phases",
             LIVE_TURN_V1 => "running turns below newer messages",
-            BUILDS_V1 => "packing of builds nobody uses",
+            BUILDS_V1 => "compressing builds nobody uses",
             _ => return None,
         })
     }

@@ -226,7 +226,7 @@ fn the_owners_mlc_commands_are_refused_with_an_instead_line() {
     // Reading the ADK status is not refused outright.
     let ws = ctx(PermissionMode::FullAuto);
     assert!(!matches!(p.check_command(&ws, "mlc adk status"), PolicyDecision::Deny { .. }));
-    for cmd in ["mlc storage builds set smallest", "mlc storage builds delete @ada --yes", "mlc --json storage builds pack"] {
+    for cmd in ["mlc storage builds set smallest", "mlc storage builds delete @ada --yes", "mlc --json storage builds compress"] {
         assert!(deny_reason(p.check_command(&ws, cmd)).contains("the owner's choice. Instead: "), "{cmd}");
     }
     for cmd in ["mlc storage builds", "mlc storage builds estimate"] {

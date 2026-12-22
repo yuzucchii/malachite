@@ -78,7 +78,7 @@ The owner was away while these were made. Each entry gives the decision and the 
 26. **CLI follow and REPL modes end after 10 minutes of silence** (`--for` overrides). The owner asked for
     "predictable, simple".
 27. **Each task gets its own cargo target dir**, deleted when the task finishes (`finish_task`) or the agent goes
-    offline. sccache is used if installed
+    offline (since 428: packed, not deleted). sccache is used if installed
     (it isn't yet: `brew install sccache` is recommended).
 28. **`delegate` tool:** sub-tasks go to whichever subscription CLIs are installed (claude now), never for code search.
 29. **VCS GC** (`docs/VCS_GC_PLAN.md`): 30 days + last 50 entries per branch, chat is not a root, cruft TTL 24 h with
@@ -1827,3 +1827,13 @@ Taken while the parts were put together:
      identity in Basic, Moderate and High, for chat agents and Claude Code alike. It names what counts as a hack, so a
      model can check itself, and what to do instead: say that the clean way is bigger or impossible, and ask. The
      prompt ceilings of 236 rise by 140 tokens for it.
+428. **Builds are packed by a store of our own, not by APFS** (2026-12-22, the owner's rulings 16 and 17). Measured on this
+     Mac: APFS compression makes a release build 2.7 times smaller and shares nothing; pieces cut by content, kept once and
+     compressed with zstd make it 6 times smaller, and a second agent's build of the same project adds a twelfth of its
+     size, the same Node packages nothing. So the store does all of it (`mlc-buildstore`, `docs/specs/build-store.md`).
+     Compression above level 10 wins nothing. A finished task no longer deletes the agent's target dir (27); agents of a
+     workflow still lose theirs, because nobody builds there again.
+429. **What deletes a build is only the owner's choice** (2026-12-22). By default builds are packed after an hour and none is
+     deleted. "Smallest", an age and a limit delete, never a build in use, never a finished result, never a folder the
+     version history has files in. Estimates are called that and may be too high, not too good; what was saved is measured.
+     Agents cannot change these settings (`mlc` and the policy refuse).

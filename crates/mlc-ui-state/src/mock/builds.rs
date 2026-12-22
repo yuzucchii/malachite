@@ -1,5 +1,5 @@
 //! Builds in [`super::MockSource`] (docs/specs/build-store.md), so the row in the settings works in `malachite --mock` and
-//! in tests: the first agents have a build each, packing and deleting only change what is told, and the settings are
+//! in tests: the first agents have a build each, compressing and deleting only change what is told, and the settings are
 //! checked as the daemon checks them. An estimate is asked for before there is one.
 
 use super::{Db, MockInner, not_found, rpc_err};
@@ -11,7 +11,7 @@ const BUILDS: [(&str, u64); 3] = [("rust", 5_376_000_000), ("node", 412_000_000)
 
 #[derive(Default)]
 pub(super) struct MockBuilds {
-    packed: BTreeSet<AgentId>,
+    compressed: BTreeSet<AgentId>,
     deleted: BTreeSet<AgentId>,
     estimate: Option<BuildEstimate>,
 }
@@ -20,8 +20,8 @@ fn status(db: &Db) -> BuildsStatus {
     let mut st = BuildsStatus {
         settings: BuildStoreSettings::read(|k| db.settings.get(k).cloned()),
         builds: Vec::new(),
-        packed_from: 0,
-        packed_to: 0,
+        compressed_from: 0,
+        compressed_to: 0,
         estimate: db.builds.estimate.clone(),
         doing: None,
         kept: Vec::new(),
@@ -31,20 +31,20 @@ fn status(db: &Db) -> BuildsStatus {
         if db.builds.deleted.contains(&a.id) {
             continue;
         }
-        let packed = db.builds.packed.contains(&a.id);
+        let compressed = db.builds.compressed.contains(&a.id);
         st.builds.push(AgentBuild {
             agent: a.id,
             agent_name: a.spec.name.clone(),
             project: a.category,
             language: language.into(),
             path: format!("/data/target/{}", a.id).into(),
-            state: if packed { BuildState::Packed } else { BuildState::Unpacked },
+            state: if compressed { BuildState::Compressed } else { BuildState::Plain },
             bytes,
             last_used_ms: a.created_ms,
         });
-        if packed {
-            st.packed_from += bytes;
-            st.packed_to += bytes / 6;
+        if compressed {
+            st.compressed_from += bytes;
+            st.compressed_to += bytes / 6;
         }
     }
     st
@@ -59,16 +59,16 @@ impl MockInner {
                 let all: u64 = status(db).builds.iter().map(|b| b.bytes).sum();
                 db.builds.estimate = Some(BuildEstimate { at_ms: now_ms(), bytes: [all, all / 6, all / 8, all / 60], sampled: all.min(128 << 20) });
             }
-            BuildsRequest::Pack { agent } => {
+            BuildsRequest::Compress { agent } => {
                 if let Some(id) = agent {
                     known(db, id)?;
                 }
                 let ids: Vec<AgentId> = db.agents.iter().map(|a| a.id).filter(|id| agent.is_none_or(|a| a == *id)).collect();
-                db.builds.packed.extend(ids);
+                db.builds.compressed.extend(ids);
             }
-            BuildsRequest::Unpack { agent } => {
+            BuildsRequest::Restore { agent } => {
                 known(db, agent)?;
-                db.builds.packed.remove(&agent);
+                db.builds.compressed.remove(&agent);
             }
             BuildsRequest::Delete { agents } => db.builds.deleted.extend(agents),
         }

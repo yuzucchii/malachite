@@ -1,5 +1,5 @@
 //! Settings → Storage: how much space the builds of agents may take (docs/specs/build-store.md §6). Four levels, each with
-//! what it would take on this Mac; what is there and what packing really saved; and, folded away, the details for all
+//! what it would take on this Mac; what is there and what compressing really saved; and, folded away, the details for all
 //! builds, one language or one project.
 //!
 //! * The row is an entity of its own: a page makes it when it opens ([`BuildSpace::new`]) and drops it when it closes. It
@@ -25,7 +25,7 @@ use serde_json::Value;
 
 use crate::time::format_relative_long;
 
-/// How often to look while the store packs or deletes something.
+/// How often to look while the store compresses or deletes something.
 const LOOK_AGAIN: Duration = Duration::from_secs(2);
 /// Agents go on building: what was estimated yesterday is estimated anew.
 const ESTIMATE_LASTS_MS: u64 = 24 * 60 * 60 * 1000;
@@ -39,20 +39,20 @@ const AS_BEFORE: &str = "";
 enum Detail {
     Scope,
     Level,
-    PackAfter,
+    CompressAfter,
     DeleteAfter,
     Compression,
     Limit,
 }
 
 impl Detail {
-    const ALL: [Detail; 6] = [Detail::Scope, Detail::Level, Detail::PackAfter, Detail::DeleteAfter, Detail::Compression, Detail::Limit];
+    const ALL: [Detail; 6] = [Detail::Scope, Detail::Level, Detail::CompressAfter, Detail::DeleteAfter, Detail::Compression, Detail::Limit];
 
     fn title(self) -> &'static str {
         match self {
             Detail::Scope => "For",
             Detail::Level => "Level",
-            Detail::PackAfter => "Pack a build",
+            Detail::CompressAfter => "Compress a build",
             Detail::DeleteAfter => "Delete a build",
             Detail::Compression => "Compression",
             Detail::Limit => "Limit for all builds together",
@@ -63,7 +63,7 @@ impl Detail {
         match self {
             Detail::Scope => "A project's choice goes before a language's, and both go before the one for all builds.",
             Detail::Level => "What holds here instead of the level above.",
-            Detail::PackAfter => "How long after its last use.",
+            Detail::CompressAfter => "How long after its last use.",
             Detail::DeleteAfter => "How long after its last use. Finished results stay, and the agent builds again when it needs to.",
             Detail::Compression => "Stronger takes much longer and saves a few percent more.",
             Detail::Limit => "Over it, builds of agents at rest are deleted, those unused the longest first.",
@@ -74,7 +74,7 @@ impl Detail {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Work {
     Estimate,
-    Pack,
+    Compress,
     Save,
 }
 
@@ -94,7 +94,7 @@ pub struct BuildSpace {
 
 impl BuildSpace {
     /// Whether the daemon has a build store.
-    pub fn available(store: &AppStore) -> bool { store.can_pack_builds() }
+    pub fn available(store: &AppStore) -> bool { store.can_compress_builds() }
 
     pub fn new(store: Entity<AppStore>, cx: &mut Context<Self>) -> Self {
         let details = Detail::ALL.map(|d| cx.new(|cx| Select::new(Vec::new(), cx).field(d.title())));
@@ -180,7 +180,7 @@ impl BuildSpace {
                     Err(e) => {
                         let what = match work {
                             Work::Estimate => "The estimate failed",
-                            Work::Pack => "The builds were not packed",
+                            Work::Compress => "The builds were not compressed",
                             Work::Save => "This was not changed",
                         };
                         this.note = Some(format!("{what}: {e}").into());
@@ -228,7 +228,7 @@ impl BuildSpace {
             }
             Detail::Limit => return self.save(vec![(LIMIT_SETTING, number.into())], cx),
             Detail::Level => rule.choose(value.parse().ok()),
-            Detail::PackAfter => rule.pack_after_min = number,
+            Detail::CompressAfter => rule.compress_after_min = number,
             Detail::DeleteAfter => rule.delete_after_days = number,
             Detail::Compression => rule.compression = number.and_then(|n| u8::try_from(n).ok()),
         }
@@ -275,22 +275,22 @@ impl BuildSpace {
             .gap(px(2.))
             .child(div().text_size(base).font_weight(FontWeight::MEDIUM).child("Builds of agents"))
             .child(self.line("builds:now", self.status.as_ref().map_or_else(|| "Looking at the builds…".into(), summary), cx));
-        let packing = self.work == Some(Work::Pack);
-        let something = self.status.as_ref().is_some_and(|s| s.builds.iter().any(|b| b.state == BuildState::Unpacked));
+        let compressing = self.work == Some(Work::Compress);
+        let something = self.status.as_ref().is_some_and(|s| s.builds.iter().any(|b| b.state == BuildState::Plain));
         div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap(gap)
             .child(words)
-            .when(something || packing, |d| {
+            .when(something || compressing, |d| {
                 d.child(
-                    div().flex_none().debug_selector(|| "builds:pack".into()).child(
-                        Button::subtle("builds-pack", if packing { "Packing…" } else { "Pack now" })
+                    div().flex_none().debug_selector(|| "builds:compress".into()).child(
+                        Button::subtle("builds-compress", if compressing { "Compressing…" } else { "Compress now" })
                             .size(ButtonSize::Sm)
                             .disabled(self.work.is_some())
-                            .tooltip("Packs the builds of all agents at rest")
-                            .on_click(cx.listener(|this, _, _, cx| this.run(Work::Pack, BuildsRequest::Pack { agent: None }, cx))),
+                            .tooltip("Compresses the builds of all agents at rest")
+                            .on_click(cx.listener(|this, _, _, cx| this.run(Work::Compress, BuildsRequest::Compress { agent: None }, cx))),
                     ),
                 )
             })
@@ -372,8 +372,8 @@ impl BuildSpace {
             let shown = match d {
                 Detail::Scope => true,
                 Detail::Level => self.scope != BuildScope::All,
-                // Nothing is packed there, so there is nothing to choose about packing.
-                Detail::PackAfter | Detail::Compression => self.level_here() != BuildLevel::Fastest,
+                // Nothing is compressed there, so there is nothing to choose about compressing.
+                Detail::CompressAfter | Detail::Compression => self.level_here() != BuildLevel::Fastest,
                 Detail::DeleteAfter => true,
                 Detail::Limit => self.scope == BuildScope::All,
             };
@@ -400,11 +400,12 @@ impl BuildSpace {
                     .child(div().w(px(CONTROL_W)).max_w_full().flex_none().child(select.clone())),
             );
         }
+        let base = cx.theme().metrics.text_base;
         div()
             .debug_selector(|| "builds:details".into())
+            .text_size(base)
             .child(
-                Collapsible::text("builds-details", "Details: limit, times, languages and projects")
-                    .embedded()
+                Collapsible::text("builds-details", "Limits, times and projects")
                     .open(self.open)
                     .on_toggle(move |open, _, cx| {
                         let _ = me.update(cx, |this, cx| {
@@ -443,8 +444,8 @@ fn summary(st: &BuildsStatus) -> SharedString {
         return "No agent has a build.".into();
     }
     let mut s = format!("They take {} now.", disk_size(st.bytes()));
-    if st.packed_from > 0 {
-        s += &format!(" Packed: {} instead of {}, so {} saved.", disk_size(st.packed_to), disk_size(st.packed_from), disk_size(st.saved()));
+    if st.compressed_from > 0 {
+        s += &format!(" Compressed: {} instead of {}, so {} saved.", disk_size(st.compressed_to), disk_size(st.compressed_from), disk_size(st.saved()));
     }
     if let Some(d) = &st.doing {
         s += &format!(" Malachite {d}.");
@@ -538,9 +539,9 @@ fn options(d: Detail, st: &BuildsStatus, scope: &BuildScope, projects: &[(Catego
             out.extend(BuildLevel::ALL.map(|l| SelectOption::new(l.to_string(), l.label())));
             (out, rule.level.map_or_else(String::new, |l| l.to_string()))
         }
-        Detail::PackAfter => {
-            let level = without(BuildRule { pack_after_min: None, ..rule.clone() }).pack_after_min.map_or_else(|| "never".into(), after_minutes);
-            numbers(&[0, 10, 60, 360, 1440], rule.pack_after_min, format!("{level} (from the level)"), &after_minutes)
+        Detail::CompressAfter => {
+            let level = without(BuildRule { compress_after_min: None, ..rule.clone() }).compress_after_min.map_or_else(|| "never".into(), after_minutes);
+            numbers(&[0, 10, 60, 360, 1440], rule.compress_after_min, format!("{level} (from the level)"), &after_minutes)
         }
         Detail::DeleteAfter => {
             let before = without(BuildRule { delete_after_days: None, ..rule.clone() });
@@ -594,19 +595,19 @@ mod tests {
     #[test]
     fn a_list_says_what_the_level_does_and_keeps_a_number_from_the_terminal() {
         let project = CategoryId::new();
-        let mut st = BuildsStatus { settings: BuildStoreSettings::default(), builds: vec![], packed_from: 0, packed_to: 0, estimate: None, doing: None, kept: vec![], languages: vec!["rust".into()] };
-        st.settings.languages.insert("rust".into(), BuildRule { level: Some(BuildLevel::Small), pack_after_min: Some(25), ..Default::default() });
-        let list = |d, scope: &BuildScope| {
+        let mut st = BuildsStatus { settings: BuildStoreSettings::default(), builds: vec![], compressed_from: 0, compressed_to: 0, estimate: None, doing: None, kept: vec![], languages: vec!["rust".into()] };
+        st.settings.languages.insert("rust".into(), BuildRule { level: Some(BuildLevel::Small), compress_after_min: Some(25), ..Default::default() });
+        let shown = |d, scope: &BuildScope| {
             let (o, now) = options(d, &st, scope, &[(project, "Demo".into())]);
             (o.iter().map(|o| o.label.to_string()).collect::<Vec<_>>(), now)
         };
         let rust = BuildScope::Language("rust".into());
-        assert_eq!(list(Detail::PackAfter, &BuildScope::All).0[0], "After an hour (from the level)");
-        let (labels, now) = list(Detail::PackAfter, &rust);
+        assert_eq!(shown(Detail::CompressAfter, &BuildScope::All).0[0], "After an hour (from the level)");
+        let (labels, now) = shown(Detail::CompressAfter, &rust);
         assert_eq!((labels[0].as_str(), now.as_str()), ("As soon as its agent rests (from the level)", "25"));
         assert!(labels.contains(&"After 25 minutes".into()) && labels.contains(&"After 6 hours".into()), "{labels:?}");
-        assert_eq!(list(Detail::Level, &rust), (vec!["Balanced, as for all builds".into(), "Fastest".into(), "Balanced".into(), "Small".into(), "Smallest".into()], "small".into()));
-        assert_eq!(list(Detail::DeleteAfter, &rust).0[..2], ["Never".to_string(), "After a day".into()]);
+        assert_eq!(shown(Detail::Level, &rust), (vec!["Balanced, as for all builds".into(), "Fastest".into(), "Balanced".into(), "Small".into(), "Smallest".into()], "small".into()));
+        assert_eq!(shown(Detail::DeleteAfter, &rust).0[..2], ["Never".to_string(), "After a day".into()]);
         let (scopes, _) = options(Detail::Scope, &st, &rust, &[(project, "Demo".into())]);
         assert_eq!(scopes.iter().map(|o| (o.label.to_string(), o.detail.clone())).collect::<Vec<_>>(), [
             ("All builds".into(), None),

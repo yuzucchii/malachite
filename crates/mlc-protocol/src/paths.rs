@@ -17,6 +17,7 @@
 //! ├── routing.toml           routing rule for messages that name no agent (hand-edited)
 //! ├── agents/chordinator.md  the Chordinator's system prompt (hand-edited)
 //! ├── attachments/<2>/<id>   attached files, content-addressed
+//! ├── builds/                packed builds of agents (docs/specs/build-store.md)
 //! └── categories/<category-id>/
 //!     ├── vcs/               object store, op log, branches
 //!     ├── index/             code index snapshot

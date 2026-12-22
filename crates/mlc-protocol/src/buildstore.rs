@@ -13,8 +13,8 @@ pub const LEVEL_SETTING: &str = "storage.builds.level";
 /// Setting: all builds together take no more than this many GB (a whole number); `null`: no limit. The ones unused the
 /// longest are deleted first.
 pub const LIMIT_SETTING: &str = "storage.builds.limit_gb";
-/// Setting: minutes without use after which a build is packed; `null`: the level's.
-pub const PACK_AFTER_SETTING: &str = "storage.builds.pack_after_min";
+/// Setting: minutes without use after which a build is compressed; `null`: the level's.
+pub const COMPRESS_AFTER_SETTING: &str = "storage.builds.compress_after_min";
 /// Setting: days without use after which a build is deleted; `null`: never.
 pub const DELETE_AFTER_SETTING: &str = "storage.builds.delete_after_days";
 /// Setting: how strongly builds are compressed ([`COMPRESSION`]); `null`: the level's.
@@ -36,12 +36,12 @@ const MAX_MINUTES: u32 = 365 * 24 * 60;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BuildLevel {
-    /// Nothing is packed.
+    /// Nothing is compressed.
     Fastest,
-    /// Packed after an hour without use; nothing is deleted.
+    /// Compressed after an hour without use; nothing is deleted.
     #[default]
     Balanced,
-    /// Packed as soon as the agent rests, more strongly, and without the parts that only make building again faster.
+    /// Compressed as soon as the agent rests, more strongly, and without the parts that only make building again faster.
     Small,
     /// Deleted when the agent stops; only finished results stay.
     Smallest,
@@ -62,21 +62,21 @@ impl BuildLevel {
     /// What it does, in one or two sentences for a person.
     pub fn blurb(self) -> &'static str {
         match self {
-            BuildLevel::Fastest => "Builds stay as they are. Nothing is packed, so no agent ever waits for one.",
-            BuildLevel::Balanced => "A build is packed after an hour without use and unpacked when its agent needs it again, which takes seconds. Nothing is deleted.",
-            BuildLevel::Small => "A build is packed as soon as its agent rests, more tightly, and without the parts that only speed up the next build. That build takes a little longer.",
+            BuildLevel::Fastest => "Builds stay as they are. Nothing is compressed, so no agent ever waits for one.",
+            BuildLevel::Balanced => "A build is compressed after an hour without use and restored when its agent needs it again, which takes seconds. Nothing is deleted.",
+            BuildLevel::Small => "A build is compressed as soon as its agent rests, more tightly, and without the parts that only speed up the next build. That build takes a little longer.",
             BuildLevel::Smallest => "A build is deleted when its agent stops. Only finished results stay. The agent builds everything again when it goes on, which can take many minutes.",
         }
     }
 
     /// What the level does when nothing else is chosen.
     pub fn defaults(self) -> BuildPolicy {
-        let (pack_after_min, compression) = match self {
+        let (compress_after_min, compression) = match self {
             BuildLevel::Fastest => (None, 3),
             BuildLevel::Balanced => (Some(60), 3),
             BuildLevel::Small | BuildLevel::Smallest => (Some(0), 10),
         };
-        BuildPolicy { level: self, pack_after_min, delete_after_days: None, compression }
+        BuildPolicy { level: self, compress_after_min, delete_after_days: None, compression }
     }
 }
 
@@ -98,7 +98,7 @@ pub struct BuildRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<BuildLevel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pack_after_min: Option<u32>,
+    pub compress_after_min: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delete_after_days: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -117,13 +117,13 @@ pub enum BuildScope {
 impl BuildRule {
     pub fn is_empty(&self) -> bool { *self == Self::default() }
 
-    /// Choose a level (`None`: that of the rule before this one). When it is packed and how tightly belong to the level,
+    /// Choose a level (`None`: that of the rule before this one). When it is compressed and how tightly belong to the level,
     /// so they start afresh; an age after which builds are deleted stays.
     pub fn choose(&mut self, level: Option<BuildLevel>) { *self = Self { level, delete_after_days: self.delete_after_days, ..Self::default() }; }
 
     fn check(&self) -> Result<(), String> {
-        if self.pack_after_min.is_some_and(|n| n > MAX_MINUTES) || self.delete_after_days.is_some_and(|n| n == 0 || n > 365) {
-            return Err("builds are packed after 0 minutes to a year and deleted after 1 to 365 days".into());
+        if self.compress_after_min.is_some_and(|n| n > MAX_MINUTES) || self.delete_after_days.is_some_and(|n| n == 0 || n > 365) {
+            return Err("builds are compressed after 0 minutes to a year and deleted after 1 to 365 days".into());
         }
         match self.compression {
             Some(c) if !(COMPRESSION.0..=COMPRESSION.1).contains(&c) => Err(format!("the compression is a number from {} (fast) to {} (small)", COMPRESSION.0, COMPRESSION.1)),
@@ -136,8 +136,8 @@ impl BuildRule {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BuildPolicy {
     pub level: BuildLevel,
-    /// Minutes without use; `None`: never packed.
-    pub pack_after_min: Option<u32>,
+    /// Minutes without use; `None`: never compressed.
+    pub compress_after_min: Option<u32>,
     /// Days without use; `None`: never deleted for its age.
     pub delete_after_days: Option<u32>,
     pub compression: u8,
@@ -159,7 +159,7 @@ impl BuildStoreSettings {
         fn is<T: serde::de::DeserializeOwned>(v: Option<Value>) -> Option<T> { serde_json::from_value(v?).ok() }
         let all = BuildRule {
             level: is(get(LEVEL_SETTING)),
-            pack_after_min: is(get(PACK_AFTER_SETTING)),
+            compress_after_min: is(get(COMPRESS_AFTER_SETTING)),
             delete_after_days: is(get(DELETE_AFTER_SETTING)),
             compression: is(get(COMPRESSION_SETTING)),
         };
@@ -204,7 +204,7 @@ impl BuildStoreSettings {
                     out.push((LEVEL_SETTING, rule.level.map_or(Value::Null, |l| l.to_string().into())));
                 }
                 for (key, old, new) in [
-                    (PACK_AFTER_SETTING, old.pack_after_min, rule.pack_after_min),
+                    (COMPRESS_AFTER_SETTING, old.compress_after_min, rule.compress_after_min),
                     (DELETE_AFTER_SETTING, old.delete_after_days, rule.delete_after_days),
                     (COMPRESSION_SETTING, old.compression.map(u32::from), rule.compression.map(u32::from)),
                 ] {
@@ -225,13 +225,13 @@ impl BuildStoreSettings {
             if let Some(l) = rule.level {
                 p = l.defaults();
             }
-            p.pack_after_min = rule.pack_after_min.or(p.pack_after_min);
+            p.compress_after_min = rule.compress_after_min.or(p.compress_after_min);
             p.delete_after_days = rule.delete_after_days.or(p.delete_after_days);
             p.compression = rule.compression.unwrap_or(p.compression);
         }
-        // "Never packed" is what this level is.
+        // "Never compressed" is what this level is.
         if p.level == BuildLevel::Fastest {
-            p.pack_after_min = None;
+            p.compress_after_min = None;
         }
         p
     }
@@ -247,7 +247,7 @@ pub fn check_setting(key: &str, value: &Value) -> Result<(), String> {
     match key {
         LEVEL_SETTING => serde_json::from_value::<BuildLevel>(value.clone()).map(drop).map_err(|_| format!("{key} must be fastest, balanced, small or smallest")),
         LIMIT_SETTING => whole().and_then(|n| if n == 0 { Err("a limit of 0 GB would delete every build; choose the level \"smallest\" for that".into()) } else { Ok(()) }),
-        PACK_AFTER_SETTING => BuildRule { pack_after_min: Some(whole()?), ..Default::default() }.check(),
+        COMPRESS_AFTER_SETTING => BuildRule { compress_after_min: Some(whole()?), ..Default::default() }.check(),
         DELETE_AFTER_SETTING => BuildRule { delete_after_days: Some(whole()?), ..Default::default() }.check(),
         COMPRESSION_SETTING => BuildRule { compression: Some(whole()?.min(255) as u8), ..Default::default() }.check(),
         LANGUAGES_SETTING => serde_json::from_value(value.clone()).map_err(|e| format!("{key}: {e}")).and_then(rules),
@@ -275,14 +275,14 @@ pub fn disk_size(bytes: u64) -> String {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "what")]
 pub enum BuildsRequest {
-    /// The settings, the builds, and what packing saved.
+    /// The settings, the builds, and what compressing saved.
     Status,
     /// Look at a sample of the real files and say what each level would use ([`BuildsStatus::estimate`]). Takes seconds.
     Estimate,
-    /// Pack the builds of agents at rest now, whatever the time since their last use. `agent`: only of that one.
-    Pack { agent: Option<AgentId> },
-    /// Unpack the builds of an agent, before it needs them.
-    Unpack { agent: AgentId },
+    /// Compress the builds of agents at rest now, whatever the time since their last use. `agent`: only of that one.
+    Compress { agent: Option<AgentId> },
+    /// Restore the builds of an agent, before it needs them.
+    Restore { agent: AgentId },
     /// Delete builds of agents at rest: what can be made again; finished results stay. Never one of an agent at work.
     Delete { agents: Vec<AgentId> },
 }
@@ -291,9 +291,9 @@ pub enum BuildsRequest {
 #[serde(rename_all = "snake_case")]
 pub enum BuildState {
     /// The folder is there.
-    Unpacked,
+    Plain,
     /// Only the build store has it.
-    Packed,
+    Compressed,
 }
 
 /// One build folder of an agent.
@@ -306,7 +306,7 @@ pub struct AgentBuild {
     pub language: String,
     pub path: PathBuf,
     pub state: BuildState,
-    /// What the folder takes on the disk; packed: what it took.
+    /// What the folder takes on the disk; compressed: what it took.
     pub bytes: u64,
     pub last_used_ms: Millis,
 }
@@ -326,14 +326,14 @@ pub struct BuildEstimate {
 pub struct BuildsStatus {
     pub settings: BuildStoreSettings,
     pub builds: Vec<AgentBuild>,
-    /// What the packed folders took before, and what the store takes for them now, its index included.
-    pub packed_from: u64,
-    pub packed_to: u64,
+    /// What the compressed folders took before, and what the store takes for them now, its index included.
+    pub compressed_from: u64,
+    pub compressed_to: u64,
     pub estimate: Option<BuildEstimate>,
-    /// What the store does right now, in words ("packs the Rust build of rigger").
+    /// What the store does right now, in words ("compresses the Rust build of rigger").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doing: Option<String>,
-    /// Answer to [`BuildsRequest::Pack`]: which builds stayed as they are, and why, a sentence each.
+    /// Answer to [`BuildsRequest::Compress`]: which builds stayed as they are, and why, a sentence each.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kept: Vec<String>,
     /// Languages it knows builds of, for rules.
@@ -341,11 +341,11 @@ pub struct BuildsStatus {
 }
 
 impl BuildsStatus {
-    /// What packing really saved.
-    pub fn saved(&self) -> u64 { self.packed_from.saturating_sub(self.packed_to) }
+    /// What compressing really saved.
+    pub fn saved(&self) -> u64 { self.compressed_from.saturating_sub(self.compressed_to) }
 
     /// What all builds take now.
-    pub fn bytes(&self) -> u64 { self.packed_to + self.builds.iter().filter(|b| b.state == BuildState::Unpacked).map(|b| b.bytes).sum::<u64>() }
+    pub fn bytes(&self) -> u64 { self.compressed_to + self.builds.iter().filter(|b| b.state == BuildState::Plain).map(|b| b.bytes).sum::<u64>() }
 }
 
 #[cfg(test)]
@@ -356,9 +356,9 @@ mod tests {
     fn stored(rows: &[(&str, Value)]) -> BuildStoreSettings { BuildStoreSettings::read(|k| rows.iter().find(|(r, _)| *r == k).map(|(_, v)| v.clone())) }
 
     #[test]
-    fn nothing_chosen_packs_after_an_hour_and_deletes_nothing() {
+    fn nothing_chosen_compresses_after_an_hour_and_deletes_nothing() {
         let p = stored(&[]).policy(CategoryId::new(), "rust");
-        assert_eq!(p, BuildPolicy { level: BuildLevel::Balanced, pack_after_min: Some(60), delete_after_days: None, compression: 3 });
+        assert_eq!(p, BuildPolicy { level: BuildLevel::Balanced, compress_after_min: Some(60), delete_after_days: None, compression: 3 });
     }
 
     #[test]
@@ -366,26 +366,26 @@ mod tests {
         let project = CategoryId::new();
         let s = stored(&[
             (LEVEL_SETTING, json!("balanced")),
-            (PACK_AFTER_SETTING, json!(20)),
+            (COMPRESS_AFTER_SETTING, json!(20)),
             (LANGUAGES_SETTING, json!({"rust": {"level": "small"}, "node": {"compression": 6}})),
             (PROJECTS_SETTING, json!({project.to_string(): {"level": "fastest"}})),
         ]);
         let other = CategoryId::new();
-        assert_eq!(s.policy(other, "python").pack_after_min, Some(20));
-        assert_eq!((s.policy(other, "rust").pack_after_min, s.policy(other, "rust").compression), (Some(0), 10));
-        assert_eq!((s.policy(other, "node").pack_after_min, s.policy(other, "node").compression), (Some(20), 6));
-        assert_eq!(s.policy(project, "rust"), BuildPolicy { level: BuildLevel::Fastest, pack_after_min: None, delete_after_days: None, compression: 3 });
+        assert_eq!(s.policy(other, "python").compress_after_min, Some(20));
+        assert_eq!((s.policy(other, "rust").compress_after_min, s.policy(other, "rust").compression), (Some(0), 10));
+        assert_eq!((s.policy(other, "node").compress_after_min, s.policy(other, "node").compression), (Some(20), 6));
+        assert_eq!(s.policy(project, "rust"), BuildPolicy { level: BuildLevel::Fastest, compress_after_min: None, delete_after_days: None, compression: 3 });
     }
 
     #[test]
     fn a_change_writes_what_differs_and_forgets_an_empty_rule() {
         let project = CategoryId::new();
-        let s = stored(&[(LEVEL_SETTING, json!("small")), (PACK_AFTER_SETTING, json!(20)), (DELETE_AFTER_SETTING, json!(9)), (LANGUAGES_SETTING, json!({"rust": {"level": "fastest"}, "node": {"compression": 6}}))]);
+        let s = stored(&[(LEVEL_SETTING, json!("small")), (COMPRESS_AFTER_SETTING, json!(20)), (DELETE_AFTER_SETTING, json!(9)), (LANGUAGES_SETTING, json!({"rust": {"level": "fastest"}, "node": {"compression": 6}}))]);
         let mut rule = s.rule(&BuildScope::All);
         assert_eq!(s.change(&BuildScope::All, rule.clone()), []);
-        // Another level: the time it was packed after belonged to the old one.
+        // Another level: the time it was compressed after belonged to the old one.
         rule.choose(Some(BuildLevel::Smallest));
-        assert_eq!(s.change(&BuildScope::All, rule), [(LEVEL_SETTING, json!("smallest")), (PACK_AFTER_SETTING, Value::Null)]);
+        assert_eq!(s.change(&BuildScope::All, rule), [(LEVEL_SETTING, json!("smallest")), (COMPRESS_AFTER_SETTING, Value::Null)]);
         assert_eq!(s.change(&BuildScope::Language("rust".into()), BuildRule::default()), [(LANGUAGES_SETTING, json!({"node": {"compression": 6}}))]);
         let rule = BuildRule { delete_after_days: Some(3), ..Default::default() };
         let w = s.change(&BuildScope::Project(project), rule.clone());
@@ -412,7 +412,7 @@ mod tests {
             (LEVEL_SETTING, json!("tiny")),
             (LIMIT_SETTING, json!(0)),
             (LIMIT_SETTING, json!("20")),
-            (PACK_AFTER_SETTING, json!(-1)),
+            (COMPRESS_AFTER_SETTING, json!(-1)),
             (DELETE_AFTER_SETTING, json!(0)),
             (COMPRESSION_SETTING, json!(20)),
             (LANGUAGES_SETTING, json!({"rust": {"levle": "small"}})),
@@ -421,7 +421,7 @@ mod tests {
         ] {
             assert!(check_setting(k, &v).is_err(), "{k} {v}");
         }
-        for (k, v) in [(LEVEL_SETTING, json!("small")), (LIMIT_SETTING, json!(20)), (LIMIT_SETTING, Value::Null), (PACK_AFTER_SETTING, json!(0)), (LANGUAGES_SETTING, json!({"rust": {"compression": 19}})), ("ui.layout", json!("tiny"))] {
+        for (k, v) in [(LEVEL_SETTING, json!("small")), (LIMIT_SETTING, json!(20)), (LIMIT_SETTING, Value::Null), (COMPRESS_AFTER_SETTING, json!(0)), (LANGUAGES_SETTING, json!({"rust": {"compression": 19}})), ("ui.layout", json!("tiny"))] {
             assert_eq!(check_setting(k, &v), Ok(()), "{k} {v}");
         }
     }

@@ -211,7 +211,7 @@ async fn unpack(core: &Arc<Core>, ctx: &AgentCtx, mine: &Mine, only: Option<&Pat
                 mine.packed.lock().remove(&folder);
             }
             Ok((Err(Error::NoSpace { needs, free }), _)) => anyhow::bail!(
-                "the build in {} is packed to save space, and unpacking it needs {:.1} GB while {:.1} GB are free on this disk. Nothing was run. Tell the owner that the disk is full",
+                "the build in {} is compressed to save space, and restoring it needs {:.1} GB while {:.1} GB are free on this disk. Nothing was run. Tell the owner that the disk is full",
                 folder.display(),
                 gb(needs),
                 gb(free)
@@ -222,10 +222,10 @@ async fn unpack(core: &Arc<Core>, ctx: &AgentCtx, mine: &Mine, only: Option<&Pat
                 let (s, f) = (store.clone(), folder.clone());
                 let _ = blocking(move || s.drop_pack(&f).map_err(|e| RpcError::internal(e.to_string()))).await;
                 mine.packed.lock().remove(&folder);
-                let line = format!("The packed build in {} could not be unpacked, so it is built again. No work is lost.", folder.file_name().unwrap_or_default().to_string_lossy());
+                let line = format!("The compressed build in {} could not be restored, so it is built again. No work is lost.", folder.file_name().unwrap_or_default().to_string_lossy());
                 core.publish(Event::MessageCreated(text_message(ctx.category, ctx.room, Author::System, &line)));
             }
-            Err(e) => anyhow::bail!("unpacking {} failed: {e}", folder.display()),
+            Err(e) => anyhow::bail!("restoring {} failed: {e}", folder.display()),
         }
     }
     if some {
@@ -402,7 +402,7 @@ async fn pass(core: &Arc<Core>, now_for: Option<Option<AgentId>>) -> RpcResult<V
         let asked = now_for.is_some_and(|a| a.is_none_or(|a| a == info.id));
         if at_work(core, info.id) {
             if asked {
-                kept.push(format!("{} is at work: its builds are packed when it rests.", info.spec.name));
+                kept.push(format!("{} is at work: its builds are compressed when it rests.", info.spec.name));
             }
             continue;
         }
@@ -426,14 +426,14 @@ async fn pass(core: &Arc<Core>, now_for: Option<Option<AgentId>>) -> RpcResult<V
         }
         for f in builds_of(core, info).await.unwrap_or_default() {
             let p = settings.policy(info.category, &f.kind.language);
-            let after = p.pack_after_min.map(|m| if tight { 0 } else { u64::from(m) });
+            let after = p.compress_after_min.map(|m| if tight { 0 } else { u64::from(m) });
             if !asked && after.is_none_or(|m| idle_min < m) {
                 continue;
             }
             if f.own >= WORTH && f.own >= f.all / OWN_SHARE {
                 due.push((used, info.clone(), f, p));
             } else if asked {
-                kept.push(format!("The {} build of {} stays: packing it would free almost nothing.", f.kind.language, info.spec.name));
+                kept.push(format!("The {} build of {} stays as it is: compressing it would free almost nothing.", f.kind.language, info.spec.name));
             }
         }
     }
@@ -442,7 +442,7 @@ async fn pass(core: &Arc<Core>, now_for: Option<Option<AgentId>>) -> RpcResult<V
         if core.is_shutting_down() {
             return Ok(kept);
         }
-        *core.builds.doing.lock() = Some(format!("packs a {} build of {}", f.kind.language, info.spec.name));
+        *core.builds.doing.lock() = Some(format!("compresses the {} build of {}", f.kind.language, info.spec.name));
         if let Err(e) = pack(core, &store, &info, &f, &p, used).await {
             tracing::debug!("pack {}: {e}", f.path.display());
             if now_for.is_some() {
@@ -450,7 +450,7 @@ async fn pass(core: &Arc<Core>, now_for: Option<Option<AgentId>>) -> RpcResult<V
                     Error::Stopped => "its agent or a program is using it".to_string(),
                     e => e.to_string(),
                 };
-                kept.push(format!("The {} build of {} was not packed: {why}.", f.kind.language, info.spec.name));
+                kept.push(format!("The {} build of {} was not compressed: {why}.", f.kind.language, info.spec.name));
             }
         }
         *core.builds.doing.lock() = None;
@@ -624,16 +624,16 @@ pub(crate) async fn handle(core: &Arc<Core>, req: BuildsRequest) -> RpcResult<Re
     match req {
         BuildsRequest::Status => {}
         BuildsRequest::Estimate => estimate(core, &store).await?,
-        BuildsRequest::Pack { agent } => {
+        BuildsRequest::Compress { agent } => {
             if let Some(a) = agent {
                 let info = core.agent_info(a)?;
                 if at_work(core, a) {
-                    return Err(RpcError::new(ErrorCode::Conflict, format!("{} is at work: its build is packed when it rests", info.spec.name)));
+                    return Err(RpcError::new(ErrorCode::Conflict, format!("{} is at work: its build is compressed when it rests", info.spec.name)));
                 }
             }
             kept = pass(core, Some(agent)).await?;
         }
-        BuildsRequest::Unpack { agent } => {
+        BuildsRequest::Restore { agent } => {
             let info = core.agent_info(agent)?;
             let mine = core.mine(agent);
             let _wanted = Wanted::new(&mine);
@@ -669,9 +669,9 @@ async fn status(core: &Arc<Core>, store: &Arc<Store>) -> RpcResult<BuildsStatus>
             bytes,
             last_used_ms: last_used(core, info),
         };
-        builds.extend(builds_of(core, info).await?.into_iter().map(|f| entry(&f.kind.language, f.path, BuildState::Unpacked, f.own)));
+        builds.extend(builds_of(core, info).await?.into_iter().map(|f| entry(&f.kind.language, f.path, BuildState::Plain, f.own)));
         let owner = info.id.to_string();
-        builds.extend(packs.iter().filter(|p| p.owner == owner).map(|p| entry(&p.language, p.folder.clone(), BuildState::Packed, p.freed)));
+        builds.extend(packs.iter().filter(|p| p.owner == owner).map(|p| entry(&p.language, p.folder.clone(), BuildState::Compressed, p.freed)));
     }
     let t = store.totals().map_err(|e| RpcError::internal(e.to_string()))?;
     let mut languages: Vec<String> = kinds::shipped().iter().map(|k| k.language.clone()).collect();
@@ -679,9 +679,9 @@ async fn status(core: &Arc<Core>, store: &Arc<Store>) -> RpcResult<BuildsStatus>
     Ok(BuildsStatus {
         settings: core.build_settings(),
         builds,
-        packed_from: t.freed,
+        compressed_from: t.freed,
         // An index of nothing is no space builds take.
-        packed_to: if t.packs == 0 { 0 } else { t.disk },
+        compressed_to: if t.packs == 0 { 0 } else { t.disk },
         estimate: core.builds.estimate.lock().clone(),
         doing: core.builds.doing.lock().clone(),
         kept: Vec::new(),
