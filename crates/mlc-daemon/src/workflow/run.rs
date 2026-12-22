@@ -412,10 +412,11 @@ fn follow(core: &Core, live: &Live) -> bool {
             r.replan(graph::stop_rest);
             return;
         }
-        let (phase, places) = (r.status.current_phase, r.places_left(&set));
+        let phase = r.status.current_phase;
         graph::settle(&r.spec, &mut r.status);
         for t in graph::due_templates(&r.spec, &r.status, held(&r.spec, &r.status)) {
-            count_out(r, &t, places + 1);
+            let places = r.places_left(&set) + 1;
+            count_out(r, &t, places);
         }
         graph::settle(&r.spec, &mut r.status);
         if r.status.current_phase != phase {

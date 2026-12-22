@@ -63,6 +63,8 @@ pub struct Team {
     pub workers: HashMap<&'static str, Vec<Step>>,
     pub boss: Vec<(&'static str, Vec<Step>)>,
     rule: Option<Rule>,
+    /// `SwarmTimes::combines`, when the test needs another one.
+    combines: Option<u8>,
     open: Mutex<HashSet<&'static str>>,
     /// Every model call: who, and is it the first of a turn.
     asked: Mutex<Vec<(String, bool)>>,
@@ -83,6 +85,9 @@ impl Team {
     }
 
     pub fn ruled(rule: impl Fn(&str, usize, &str) -> Option<Step> + Send + Sync + 'static) -> Arc<Team> { Arc::new(Team { rule: Some(Box::new(rule)), ..Team::default() }) }
+
+    /// [`Team::ruled`], and a conflict goes to the orchestrator at once.
+    pub fn ruled_without_combining(rule: impl Fn(&str, usize, &str) -> Option<Step> + Send + Sync + 'static) -> Arc<Team> { Arc::new(Team { rule: Some(Box::new(rule)), combines: Some(0), ..Team::default() }) }
 
     pub fn open(&self, gate: &'static str) { self.open.lock().unwrap().insert(gate); }
 
@@ -227,6 +232,7 @@ pub fn config(dir: &std::path::Path, team: &Arc<Team>) -> DaemonConfig {
     cfg.swarm.gather = ms(300);
     cfg.swarm.not_merged = [ms(200), ms(400)];
     cfg.swarm.owner_turn = ms(500);
+    cfg.swarm.combines = team.combines.unwrap_or(cfg.swarm.combines);
     cfg.claude_binary = Some(dir.join("no-claude-here"));
     if let Some(f) = TWEAK.get() {
         f(&mut cfg);

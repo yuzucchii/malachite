@@ -329,16 +329,14 @@ impl Record {
     }
 
     /// The plan says what becomes of `task` (`Steer::apply`): the same for its agent. One that is replaced or no longer needed
-    /// is turned off by the next look, and what it had written is saved on its branch.
-    fn decided(&mut self, task: &str, act: Act) {
+    /// is turned off by the next look, and what it had written is saved on its branch. Answers the merge of its work that
+    /// waited for a decision: nobody wants that any more.
+    fn decided(&mut self, task: &str, act: Act) -> Option<Merging> {
         self.cut.retain(|t| t != task);
         if act == Act::Accept {
-            return;
+            return None;
         }
         self.ledger.release(task);
-        if self.merge.as_ref().is_some_and(|m| m.task == task) {
-            land::leave_merge(self);
-        }
         if act == Act::Retry {
             // The next one starts from the orchestrator's branch as it is then.
             self.from.remove(task);
@@ -347,6 +345,7 @@ impl Record {
             }
         }
         self.ledger.show(&mut self.status);
+        self.merge.take_if(|m| m.task == task)
     }
 
     /// The task has ended with `state`. Only the first end counts.
@@ -826,7 +825,7 @@ async fn steer(core: &Arc<Core>, id: Option<&str>, by: Option<AgentId>, change: 
     }
     let who = if by.is_some() { crate::routing::at_name(&owner.spec.name) } else { "the owner".to_string() };
     let set = settings_of(core);
-    let status = found.change(core, |r| {
+    let (status, given_up) = found.change(core, |r| {
         if r.cancelling || r.status.state.is_finished() {
             return Err(conflict(format!("workflow `{}` ({}) {}", r.status.name, r.status.id, if r.cancelling { "is being stopped" } else { "has already ended" })));
         }
@@ -841,12 +840,16 @@ async fn steer(core: &Arc<Core>, id: Option<&str>, by: Option<AgentId>, change: 
                 settings::PRAGMA_MAX_AGENTS
             )));
         }
-        for d in &change.tasks {
-            next.decided(&d.task, d.act);
-        }
+        let given_up = change.tasks.iter().filter_map(|d| next.decided(&d.task, d.act)).next();
         *r = next;
-        Ok(r.status.clone())
+        Ok((r.status.clone(), given_up))
     })?;
+    if let Some(m) = given_up
+        && let Err(e) = crate::merges::drop_quietly(core, owner.category, &m.id, true).await
+    {
+        tracing::warn!("workflow {}: merge {} stays open: {}", found.id, m.id, e.message);
+        found.change(core, |r| r.left_merges.push(LeftMerge { task: m.task, id: m.id }));
+    }
     tracing::info!("workflow {}: changed by {}: {} tasks decided, {} phases given", found.id, if by.is_some() { "its orchestrator" } else { "the owner" }, change.tasks.len(), change.phases.as_ref().map_or(0, Vec::len));
     found.wake.notify_one();
     Ok(status)

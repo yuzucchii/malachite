@@ -247,6 +247,48 @@ async fn retry_accept_and_skip() {
     assert!(report.contains("skipped by the owner: not worth it"), "{report}");
 }
 
+/// The agent of a task is replaced while it works: it is turned off, and what it had written is on its branch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_running_task_gets_another_agent() {
+    let f = project(team(|n, a, _| (n == "a" && a == 1).then(|| say("never").after("never"))), &[]).await;
+    f.start(unseen(vec![phase("one", vec![task("a")]), phase("two", vec![task("b")])])).await.unwrap();
+    f.when("a wrote its file", |t| t.results("a").len() == 1).await;
+    let first = f.agent_of("a").await;
+    steered(&f, json!({"decide": [{"task": "a", "do": "retry", "note": "The file belongs into another folder."}]})).await;
+    let (w, _) = f.ended().await;
+    let t = w.task("a").unwrap();
+    assert_eq!((w.state, t.tried.len(), w.spend.agents), (WorkflowState::Done, 1, 3), "{w:#?}");
+    assert_ne!(t.agent, Some(first.id));
+    assert_eq!(f.on(&first.spec.name, "a.txt").await.as_deref(), Some("a was here\n"), "what the first one had written is on its branch");
+}
+
+/// The merge of a task waits for the orchestrator, and the owner goes on without that task: the merge is given up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn skipping_a_task_gives_up_its_waiting_merge() {
+    let f = project(
+        Team::ruled_without_combining(|n, a, _| {
+            Some(match (n, a) {
+                ("left" | "right", 0) => put("shared.txt", n),
+                ("right", 1) => finish("Wrote shared.txt.").after("right"),
+                _ => does(n, a),
+            })
+        }),
+        &[],
+    )
+    .await;
+    f.start(unseen(vec![phase("one", vec![task("left"), task("right")]), phase("two", vec![needs("on-right", &["right"])])])).await.unwrap();
+    f.until("left is merged", |w| done(w, "left")).await;
+    f.team.open("right");
+    let w = f.until("the merge of right waits", |w| w.waiting.as_ref().is_some_and(|x| x.merge.is_some())).await;
+    let skip = TaskDecision { task: "right".into(), act: mlc_protocol::workflow::steer::Act::Skip, note: String::new(), effort: None };
+    f.c.call(Request::SteerWorkflow { id: w.id, action: WorkflowAction::Decide { tasks: vec![skip] } }).await.unwrap();
+    let (w, report) = f.ended().await;
+    assert!(done(&w, "on-right") && w.task("right").unwrap().waived, "{w:#?}");
+    assert_eq!((w.state, f.merges().await.len()), (WorkflowState::Done, 0), "{report}");
+    assert_eq!(f.on("boss", "shared.txt").await.as_deref(), Some("left\n"));
+    assert!(report.contains(&f.branch("right").await), "its work is named: {report}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_plan_that_cannot_run_as_written_is_refused_with_what_to_do() {
     let f = project(team(|_, _, _| None), &[]).await;
