@@ -378,6 +378,19 @@ fn make_daemon_editor_stays_ordered_at_every_size(cx: &mut TestAppContext) {
     found.assert_clean("the Processes widget with the Make daemon editor open");
 }
 
+/// However short the pane is, "Needs you" keeps the line of its title (the cards scroll under it).
+#[gpui::test]
+fn needs_you_keeps_its_title_in_the_shortest_pane(cx: &mut TestAppContext) {
+    let (_store, state) = fixture(cx, Scenario::DEMO);
+    let (mut rig, _) = support::mount_pane(cx, true, build(state));
+    for height in [140., 120., 90., 60.] {
+        rig.resize(700., height);
+        let (section, title) = (rig.region("sz-attention").unwrap(), rig.region("sz-att-title").unwrap());
+        assert!(title.height() > 0. && title.bottom() <= section.bottom() + TOL, "{height} px: {} is not in {}", title.describe(), section.describe());
+        assert!(section.height() >= 32. - TOL, "{height} px: {}", section.describe());
+    }
+}
+
 // ───────────────────────────── scrolling still works ─────────────────────────────
 
 fn wheel(at: gpui::Point<gpui::Pixels>, dy: f32) -> gpui::ScrollEvent {
