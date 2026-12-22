@@ -50,6 +50,7 @@ mod defaults; // updates §11: managed defaults
 mod handlers;
 mod hello; // updates §3.4: the daemon's identity
 mod lifecycle;
+pub mod mac; // pragma-engine §10: what this Mac has left for a swarm
 mod manage; // GUI port: posts, messages, clearing, editing and removing agents
 mod media; // skills spec §11: send_media, convert_media, media tools, generated media
 mod memory;
@@ -77,7 +78,7 @@ mod policy_edit; // autonomy §4.4: blocked commands and pre-approvals, edited f
 mod approvals; // autonomy §5: approval timeouts (the sweeper)
 
 pub use backends::{API_KEY_SETTING_PREFIX, CUSTOM_PROVIDERS_SETTING};
-pub use config::DaemonConfig;
+pub use config::{DaemonConfig, SwarmTimes};
 
 use crate::core::Core;
 use anyhow::Context;
