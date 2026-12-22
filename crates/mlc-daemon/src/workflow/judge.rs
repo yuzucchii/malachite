@@ -109,11 +109,15 @@ async fn begin(core: &Arc<Core>, live: &Live, task: &str, run: &Run) -> Begun {
     let Some(spec) = live.read(|r| r.task_spec(task).cloned()) else { return Begun::Later(SAFETY) };
     let info = core.agent_info(run.agent).ok();
     if let Some(info) = &info {
-        // Its turn ends just after its report, or the owner asked it something.
-        if core.agent_rt(info.id).is_some_and(|rt| !rt.handle.at_rest()) {
-            return Begun::Later(if core.effective_state(info).lifecycle() == Lifecycle::Busy { SAFETY } else { BRIEF });
+        let rt = core.agent_rt(info.id).filter(|rt| !rt.handle.at_rest());
+        // Its turn ends just after its report. When the owner asked it for something since, that does not hold up what it
+        // reported (finish_task has committed it); only a check needs the copy as it was.
+        let others = |i: MessageId| i != run.message && Some(i) != run.after;
+        match rt {
+            None => commit_rest(core, live, info, task).await,
+            Some(rt) if spec.check.is_none() && rt.handle.current_input().is_some_and(others) => {}
+            Some(_) => return Begun::Later(if core.effective_state(info).lifecycle() == Lifecycle::Busy { SAFETY } else { BRIEF }),
         }
-        commit_rest(core, live, info, task).await;
     }
     let changed = changed(core, live, run, &spec, info.as_ref()).await;
     let fresh = changed.as_ref().is_some_and(|c| c.files == 0);

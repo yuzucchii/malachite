@@ -222,7 +222,7 @@ pub(super) fn reported(core: &Core, live: &Live, child: &AgentInfo, task: &str, 
             next_after(core, live, task, child, swarm::CONTINUE);
             false
         }
-        Some(Author::Human) if !run.helped.resumed => {
+        Some(Author::Human) if !run.helped.resumed && !input.is_some_and(|i| was_corrected(core, child, i)) => {
             next_after(core, live, task, child, swarm::NOT_YOUR_TASK);
             true
         }
@@ -232,6 +232,13 @@ pub(super) fn reported(core: &Core, live: &Live, child: &AgentInfo, task: &str, 
             true
         }
     }
+}
+
+/// The owner stopped it in the middle of its task, and `message` says how to go on: what it reports then is its task.
+fn was_corrected(core: &Core, info: &AgentInfo, message: MessageId) -> bool {
+    let all = core.history(info.room, None, 100).unwrap_or_default();
+    let before = all.iter().take_while(|m| m.id != message).filter(|m| m.author == Author::Agent(info.id)).last();
+    before.is_some_and(|m| m.status == MessageStatus::Cancelled)
 }
 
 /// It answered somebody else in a turn of its own: that finish is not the one of its task, and it goes on with that.
@@ -549,7 +556,7 @@ fn room_since(core: &Core, info: &AgentInfo, since: MessageId) -> (Vec<Message>,
 /// In the turn that just ended it got further: its branch moved, or it made a call it had not made before.
 async fn got_further(core: &Arc<Core>, live: &Live, info: &AgentInfo, task: &str, run: &Run) -> bool {
     let head = land::heads(core, info.category, vec![run.branch.clone()]).await.remove(&run.branch);
-    let moved = head.is_some() && run.head.as_ref().or(run.base.as_ref()).is_some_and(|h| Some(h) != head.as_ref());
+    let moved = head.is_some() && run.head.as_ref().or(run.base.as_ref().filter(|_| !run.takes_over)).is_some_and(|h| Some(h) != head.as_ref());
     if head.is_some() && head != run.head {
         live.change(core, |r| {
             if let Some(x) = r.runs.get_mut(task) {
@@ -716,14 +723,14 @@ async fn worker(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo,
             mem.idle.remove(&info.id);
             if last.is_some() && got_further(core, live, &info, task, run).await {
                 if run.helped.goes >= MAX_GOES {
-                    return Seen::Fault(TaskFault::NoReport, format!("ended {MAX_GOES} turns without a report; its last words: {}", words()));
+                    return Seen::Fault(TaskFault::NoReport, format!("no report in {MAX_GOES} turns; its last words: {}", words()));
                 }
                 set(&|x| (x.helped.goes, x.nudges) = (x.helped.goes + 1, 0));
                 tell(core, live, task, swarm::CONTINUE);
                 return Seen::Soon(SETTLE);
             }
             if run.nudges >= MAX_NUDGES {
-                return Seen::Fault(TaskFault::NoReport, format!("stopped without a report, also after {MAX_NUDGES} reminders; its last words: {}", words()));
+                return Seen::Fault(TaskFault::NoReport, format!("no report, also after {MAX_NUDGES} reminders; its last words: {}", words()));
             }
             set(&|x| x.nudges += 1);
             if last.is_some() {
@@ -852,7 +859,7 @@ fn busy(core: &Core, live: &Live, mem: &mut Mem, info: &AgentInfo, task: &str, r
     };
     if Duration::from_millis(silent) >= most {
         if run.helped.silent || run.helped.cut.is_some() {
-            return Seen::Fault(TaskFault::Silent, format!("gave no sign of life for {} minutes, twice", most.as_secs().div_ceil(60)));
+            return Seen::Fault(TaskFault::Silent, format!("no sign of life for {} minutes, twice", most.as_secs().div_ceil(60)));
         }
         tracing::warn!("workflow {}: the agent of {task} is silent; its turn is cut", live.id);
         mem.hands.quiet.remove(&info.id);

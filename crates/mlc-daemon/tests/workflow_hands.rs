@@ -187,8 +187,9 @@ async fn one_wrong_check_for_a_whole_list_is_one_question() {
     // Those who failed first got a second agent, before it was plain that the check is wrong for all.
     let before = f.workers().await.len();
     assert!(before <= begun + 3, "{before} agents for {begun} tasks");
-    tokio::time::sleep(Duration::from_millis(800)).await;
-    let questions = f.told().await.into_iter().filter(|t| t.contains("steer_workflow")).count();
+    f.until("it asks", |w| w.waiting.as_ref().is_some_and(|x| x.kind == WaitKind::Plan || x.kind == WaitKind::Owner)).await;
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let questions = f.told().await.into_iter().filter(|t| t.contains("needs you")).count();
     assert_eq!(questions, 1, "{:#?}", f.told().await);
     assert_eq!(f.workers().await.len(), before);
     skip(&f, &names).await;

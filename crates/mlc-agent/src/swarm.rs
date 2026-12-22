@@ -399,6 +399,9 @@ Then check your whole task against its acceptance again, and call finish_task wi
             if !c.outside.is_empty() {
                 facts.push(format!("also changed {} outside its task", ticked(&c.outside, 4)));
             }
+            if !c.unrecorded.is_empty() {
+                facts.push(format!("wrote {}, which the project ignores: on no branch, only in its working copy", ticked(&c.unrecorded, 4)));
+            }
         }
         if t.is_done() && !looks {
             let spec = self.spec.task(&t.name);
@@ -456,7 +459,9 @@ Then check your whole task against its acceptance again, and call finish_task wi
     }
 
     fn so_far(&self, now: Millis) -> String {
-        let (done, all) = self.status.progress();
+        // What failed or was stopped has ended too, and is not done.
+        let done = self.status.tasks().filter(|t| t.role == TaskRole::Worker && t.is_done()).count();
+        let (_, all) = self.status.progress();
         let sp = &self.status.spend;
         let cost = if sp.micro_usd > 0 { format!(", {}{}", format_usd(sp.micro_usd), if sp.estimated { " (est.)" } else { "" }) } else { String::new() };
         format!("{done} of {all} tasks done, {} agents, {}{cost}", sp.agents, took(now.saturating_sub(self.status.created_ms)))
@@ -483,8 +488,7 @@ Then check your whole task against its acceptance again, and call finish_task wi
         let st = self.status;
         let mut out = format!("Your workflow \"{}\" ({}) still waits for your answer: {}. What happened is in the message before.\nAnswer now with steer_workflow:", st.name, st.id, self.wanted(q).join("; "));
         if !q.tasks.is_empty() {
-            let more = if q.tasks.len() > 12 { ", …" } else { "" };
-            out.push_str(&format!("\n- `decide`: `retry`, `accept` or `skip` for each of {}{more}.", q.tasks.iter().take(12).map(|t| format!("`{t}`")).collect::<Vec<_>>().join(", ")));
+            out.push_str(&format!("\n- `decide`: `retry`, `accept` or `skip` for each of {}.", ticked(&q.tasks, 12)));
         }
         if let Some(i) = q.plan {
             out.push_str(&format!("\n- `phases`: everything that should still run, phase \"{}\" with its tasks ([] when nothing more should).", self.spec.phases[i].name));

@@ -10,6 +10,7 @@ use futures::stream::BoxStream;
 use mlc_client::Client;
 use mlc_daemon::{Daemon, DaemonConfig, DaemonHandle};
 use mlc_llm::{Backend, ChatBackend, ChatEvent, ChatRequest, Content, LlmError, LlmResult, Role, StopReason};
+use mlc_protocol::workflow::faults::TaskFault;
 use mlc_protocol::*;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
@@ -88,7 +89,7 @@ impl Team {
             }
         }
         // Only a task message has these words in this form.
-        let who = said.find("Task from @").and_then(|i| said[i..].split_once("task \"")).and_then(|(_, r)| r.split_once("\").\nGoal")).map_or("boss", |(n, _)| n).to_string();
+        let who = said.find("Task from @").and_then(|i| said[i..].split_once("task \"")).and_then(|(_, r)| r.split_once("\").")).map_or("boss", |(n, _)| n).to_string();
         let mut all = self.asks.lock().unwrap();
         let nth = all.iter().filter(|a| a.who == who).count();
         let a = Ask { who, nth, results, said, last };
@@ -136,7 +137,7 @@ impl ChatBackend for Mock {
                     send(Ok(ChatEvent::TextDelta { text: t.into() }));
                     send(Ok(ChatEvent::Done { stop: StopReason::EndTurn }));
                 }
-                Play::Fail(t) => send(Err(LlmError::Unauthorized(t.into()))),
+                Play::Fail(t) => send(Err(LlmError::Other(t.into()))),
                 Play::Limit(s) => send(Err(LlmError::RateLimited { message: "limit reached".into(), retry_after_ms: Some(s * 1000) })),
                 Play::Hang => {
                     send(Ok(ChatEvent::TextDelta { text: "Working on it".into() }));
@@ -188,7 +189,7 @@ fn phases(names: &[&[&str]]) -> WorkflowSpec {
         .enumerate()
         .map(|(i, p)| PhaseSpec { name: format!("p{}", i + 1), goal: format!("Every part of phase {} is written down.", i + 1), tasks: p.iter().map(|n| task(n)).collect(), ..Default::default() })
         .collect();
-    WorkflowSpec { name: FLOW.into(), goal: "Every part of the project is written down.".into(), phases, ..Default::default() }
+    WorkflowSpec { name: FLOW.into(), goal: "Every part of the project is written down.".into(), phases, on_failure: OnFailure::StopAll, review: Some(ReviewSpec { rounds: 0, ..Default::default() }), ..Default::default() }
 }
 
 impl World {
@@ -201,6 +202,8 @@ impl World {
         cfg.allow_network = false;
         cfg.subzero = false;
         cfg.claude_binary = Some(dir.join("no-claude-here"));
+        let ms = Duration::from_millis;
+        (cfg.swarm.ramp, cfg.swarm.apart, cfg.swarm.crashed, cfg.swarm.gather, cfg.swarm.owner_turn) = (ms(50), ms(20), ms(100), ms(300), ms(500));
         let daemon = Daemon::start(cfg).await.unwrap();
         let c = Client::connect(daemon.socket_path(), "workflow-failures").await.unwrap();
         (daemon, c)
@@ -263,7 +266,8 @@ impl World {
 
     async fn workers(&self) -> Vec<AgentInfo> { self.agents().await.into_iter().filter(|a| a.meta.workflow.is_some()).collect() }
 
-    async fn worker(&self, task: &str) -> Option<AgentInfo> { self.workers().await.into_iter().find(|a| a.meta.workflow.as_ref().is_some_and(|w| w.task == task)) }
+    /// The agent of a task, the last one when it had two.
+    async fn worker(&self, task: &str) -> Option<AgentInfo> { self.workers().await.into_iter().filter(|a| a.meta.workflow.as_ref().is_some_and(|w| w.task == task)).max_by_key(|a| a.created_ms) }
 
     async fn history(&self, room: Room) -> Vec<Message> {
         match self.call(Request::History { room, before: None, limit: 200 }).await {
@@ -382,7 +386,7 @@ world_test!(a_worker_that_errors_is_brought_back_once_and_finishes, |a| match (a
 }, |w| {
     w.start(phases(&[&["good", "bad"]])).await;
     let r = w.ends(WorkflowState::Done).await;
-    assert!(r.contains("is done: 2 of 2 tasks"), "{r}");
+    assert!(r.contains("is done: 2 of 2 tasks done"), "{r}");
     assert_eq!((w.team.asked("good"), w.team.asked("bad"), w.workers().await.len()), (2, 3, 2), "{}", w.dump().await);
     assert_eq!(w.files(&w.boss.branch).await, set(&["good", "bad"]));
 });
@@ -399,10 +403,10 @@ world_test!(a_worker_that_errors_twice_ends_the_workflow, |a| match a.who.as_str
     w.team.open("fail");
     let r = w.ends(WorkflowState::Failed).await;
     assert!(r.contains("failed in phase 1 \"p1\": 1 of 4 tasks"), "{r}");
-    assert!(r.contains("- bad (@bad) FAILED:") && r.contains("the key was refused") && r.contains("- slow (@slow): cancelled"), "{r}");
+    assert!(r.contains("- bad (@bad-2; 2nd agent) FAILED: the key was refused") && r.contains("- slow (@slow): stopped"), "{r}");
     assert!(r.contains(&w.worker("bad").await.unwrap().branch) && !r.contains(&w.worker("good").await.unwrap().branch), "{r}");
-    // Asked once for the file, once for the error, once more after it was brought back; the next phase never began.
-    assert_eq!((w.team.asked("bad"), w.team.asked("slow"), w.team.asked("later"), w.workers().await.len()), (3, 2, 0, 3), "{}", w.dump().await);
+    // Once for the file, once for the error, once after it was brought back; a second agent twice. Then it is given up.
+    assert_eq!((w.team.asked("bad"), w.team.asked("slow"), w.team.asked("later"), w.workers().await.len()), (5, 2, 0, 4), "{}", w.dump().await);
     // What was finished is on the branch, what was not is not.
     assert_eq!(w.files(&w.boss.branch).await, set(&["good"]));
 });
@@ -410,13 +414,13 @@ world_test!(a_worker_that_errors_twice_ends_the_workflow, |a| match a.who.as_str
 world_test!(on_continue_the_next_phase_runs_and_is_told_what_failed, |a| match a.who.as_str() {
     "boss" => boss(a),
     "bad" => Play::Fail("the key was refused"),
-    "later" if a.results == 1 => finish(if a.said.contains("- bad FAILED:") && a.said.contains("- good: Wrote out/good.md.") { "Knew what failed." } else { "FAILED: was not told." }),
+    "later" if a.results == 1 => finish(if a.said.contains("FAILED: the key was refused") && a.said.contains("Wrote out/good.md.") { "Knew what failed." } else { "FAILED: was not told." }),
     _ => works(a),
 }, |w| {
     w.start(WorkflowSpec { on_failure: OnFailure::Continue, ..phases(&[&["bad", "good"], &["later"]]) }).await;
     let r = w.ends(WorkflowState::Done).await;
-    assert!(r.contains("2 of 3 tasks in 2 phases") && r.contains("- bad (@bad) FAILED:") && r.contains("Knew what failed."), "{r}");
-    assert_eq!((w.team.asked("bad"), w.workers().await.len()), (2, 3), "{}", w.dump().await);
+    assert!(r.contains("2 of 3 tasks done") && r.contains("- bad (@bad") && r.contains("Knew what failed."), "{r}");
+    assert_eq!((w.team.asked("bad"), w.workers().await.len()), (4, 4), "{}", w.dump().await);
     assert_eq!(w.files(&w.boss.branch).await, set(&["good", "later"]));
 });
 
@@ -441,9 +445,10 @@ world_test!(a_worker_that_never_reports_is_told_twice_and_then_fails, |a| match 
 }, |w| {
     w.start(phases(&[&["mute"], &["later"]])).await;
     let r = w.ends(WorkflowState::Failed).await;
-    assert!(r.contains("- mute (@mute) FAILED: stopped twice without reporting") && r.contains("I think that is all."), "{r}");
-    // The file, the end of the first turn, and one answer to each of the two reminders.
-    assert_eq!((w.team.asked("mute"), w.team.asked("later")), (4, 0), "{}", w.dump().await);
+    assert!(r.contains("- mute (@mute-2; 2nd agent) FAILED: no report, also after 2 reminders") && r.contains("I think that is all."), "{r}");
+    // The file, the end of the first turn, "go on" and one answer to each of the two reminders; the second agent got no
+    // further, so its first turn and two reminders.
+    assert_eq!((w.team.asked("mute"), w.team.asked("later")), (5 + 3, 0), "{}", w.dump().await);
     // What it wrote is on its own branch, which the report names, and not on the orchestrator's.
     let mute = w.worker("mute").await.unwrap();
     assert!(r.contains(&mute.branch), "{r}");
@@ -485,46 +490,59 @@ impl World {
         self.worker("hit").await.unwrap()
     }
 
+    /// The owner's own click ends no swarm, whatever the plan says of failures: that task waits for him, the others go on.
+    async fn waits_for_the_owner(&self, task: &str, why: &str) {
+        let ask = async |w: &World| w.flow().await.task(task).and_then(|t| t.ask.clone());
+        self.until("the task waits for the owner", async |w| ask(w).await.is_some()).await;
+        let (a, before) = (ask(self).await.unwrap(), self.team.asked(task));
+        assert!(a.owner && a.fault == TaskFault::Stopped && a.why.contains(why), "{a:?}");
+        tokio::time::sleep(QUIET).await;
+        let d = self.dump().await;
+        assert_eq!((self.flow().await.state, self.team.asked(task), self.reports().await.len()), (WorkflowState::Running, before, 0), "{d}");
+    }
+
     async fn crew_failed(&self, why: &str) {
-        let r = self.ends(WorkflowState::Failed).await;
-        assert!(r.contains("failed in phase 1 \"p1\": 1 of 4 tasks") && r.contains("- hit (@hit) FAILED:") && r.contains(why), "{r}");
-        assert!(r.contains("- slow (@slow): cancelled") && r.contains("- good (@good): Wrote out/good.md."), "{r}");
+        self.waits_for_the_owner("hit", why).await;
+        assert!(self.state("slow").await == TaskState::Running && self.worker("slow").await.unwrap().state.lifecycle() == lifecycle::Lifecycle::Busy, "{}", self.dump().await);
+        let id = self.flow().await.id;
+        self.call(Request::CancelWorkflow { id }).await;
+        self.ends(WorkflowState::Cancelled).await;
         assert_eq!((self.team.asked("hit"), self.team.asked("slow"), self.team.asked("later")), (2, 2, 0), "{}", self.dump().await);
         assert_eq!(self.files(&self.boss.branch).await, set(&["good"]));
     }
 }
 
-world_test!(a_worker_the_owner_stopped_has_failed, crew, |w| {
+world_test!(a_worker_the_owner_stopped_waits_for_him, crew, |w| {
     let hit = w.crew().await;
     w.stop_turn(&hit).await;
     w.crew_failed("was stopped by the owner").await;
 });
 
 // Stopped before it said a word: the same, and not a reminder that sets it going again.
-world_test!(a_worker_stopped_before_its_first_word_has_failed, |a| match a.who.as_str() {
+world_test!(a_worker_stopped_before_its_first_word_waits_for_the_owner, |a| match a.who.as_str() {
     "hit" => gate("never", Play::Hang),
     _ => crew(a),
 }, |w| {
     w.start(phases(&[&["good", "hit"]])).await;
     w.until("good is done, hit was asked", async |w| matches!(w.state("good").await, TaskState::Done { .. }) && w.team.asked("hit") == 1).await;
     w.stop_turn(&w.worker("hit").await.unwrap()).await;
-    let r = w.ends(WorkflowState::Failed).await;
-    assert!(r.contains("was stopped by the owner") && w.team.asked("hit") == 1, "{r}\n{}", w.dump().await);
+    w.waits_for_the_owner("hit", "was stopped by the owner").await;
+    assert_eq!(w.team.asked("hit"), 1);
 });
 
-world_test!(a_worker_the_owner_turned_off_has_failed, crew, |w| {
+world_test!(a_worker_the_owner_turned_off_waits_for_him, crew, |w| {
     let hit = w.crew().await;
     w.off(hit.id).await;
     w.crew_failed("was turned off before it finished").await;
 });
 
-world_test!(a_worker_the_owner_let_go_has_failed, crew, |w| {
+world_test!(a_worker_the_owner_let_go_waits_for_him, crew, |w| {
     let hit = w.crew().await;
     w.call(Request::FireAgent { agent: hit.id, reason: Some("it went in circles".into()) }).await;
     w.crew_failed("was let go: it went in circles").await;
 });
 
-world_test!(a_worker_the_owner_removed_has_failed, crew, |w| {
+world_test!(a_worker_the_owner_removed_waits_for_him, crew, |w| {
     let hit = w.crew().await;
     w.call(Request::RemoveAgent { id: hit.id }).await;
     w.crew_failed("was removed before it finished").await;
@@ -617,7 +635,7 @@ world_test!(what_the_owner_also_asked_a_worker_for_is_merged_at_the_next_barrier
     w.team.open("later");
     let r = w.ends(WorkflowState::Done).await;
     assert_eq!(w.files(&w.boss.branch).await, set(&["chatty", "extra", "later"]));
-    assert!(r.contains("Everything is on your branch.") && !r.contains(&chatty.branch), "{r}");
+    assert!(!r.contains(&chatty.branch), "{r}");
 });
 
 // Agents save their work with finish_task: until then everything a worker did is uncommitted. Stopping a swarm must not
@@ -732,27 +750,22 @@ world_test!(a_full_swarm_stops_at_once, |a| match a.who.as_str() {
     assert!(started.elapsed() < Duration::from_secs(5), "it took {:?}", started.elapsed());
     let r = w.ends(WorkflowState::Cancelled).await;
     // Eight at once is the setting; the other eight were never made.
-    assert_eq!((w.workers().await.len(), r.matches(": cancelled").count()), (8, 16), "{r}");
+    assert_eq!((w.workers().await.len(), r.lines().filter(|l| l.starts_with("- w") && l.ends_with(": stopped")).count()), (8, 16), "{r}");
 });
 
-// "Up to {n} run at once", says the prompt, the setting and the workflow's status. The orchestrator, idle until the report,
-// must not take the place of one of them in `agents.max_online`; where that limit is the lower one, the status says so.
-// (The numbers are the contract's own, so that the test holds when a default changes.)
+// "Up to {n} run at once", says the prompt, the setting and the workflow's status, whatever `agents.max_online` says.
 world_test!(as_many_workers_run_at_once_as_the_defaults_say, |a| match a.who.as_str() {
     "boss" => boss(a),
     _ if a.results == 1 => Play::Hang,
     _ => works(a),
 }, |w| {
-    let (at_once, online) = (usize::from(pragma::DEFAULT_MAX_PARALLEL), lifecycle::DEFAULT_MAX_ONLINE as usize);
-    let expected = at_once.min(online);
-    w.swarm(expected + 2).await;
-    w.asked(&format!("w{}", expected - 1), 2).await;
+    let at_once = usize::from(pragma::DEFAULT_MAX_PARALLEL);
+    w.swarm(at_once + 2).await;
+    w.asked(&format!("w{}", at_once - 1), 2).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     let f = w.flow().await;
     let running = f.phases[0].tasks.iter().filter(|t| t.state == TaskState::Running).count();
-    assert_eq!((running, f.max_parallel), (expected, Some(at_once as u8)), "{:?} {:?}", f.waiting, f.notes);
-    // Fewer than promised: then with the reason.
-    assert_eq!(f.notes.iter().any(|n| n.contains(&format!("{running} of {at_once} agents run at once")) && n.contains("online")), running < at_once, "{:?}", f.notes);
+    assert_eq!((running, f.max_parallel, &f.pace), (at_once, Some(at_once as u8), &None), "{:?} {:?}", f.waiting, f.notes);
 });
 
 world_test!(cancel_by_the_orchestrator_itself, crew, |w| {
@@ -781,22 +794,19 @@ world_test!(cancel_while_a_worker_waits_for_its_limit, limited, |w| {
     tokio::time::sleep(QUIET).await;
     let (f, r, d) = (w.flow().await, w.reports().await, w.dump().await);
     assert_eq!((f.state, f.waiting, r.len()), (WorkflowState::Cancelled, None, 1), "{d}");
-    assert!(r[0].contains("- held (@held): cancelled"), "{r:?}");
+    assert!(r[0].contains("- held (@held): stopped"), "{r:?}");
     assert!(w.workers().await.iter().all(|a| a.state == AgentState::Stopped), "{d}");
     // The orchestrator is on the same account: it reads the report after the reset. Nobody asked the provider again.
     assert_eq!((w.team.all_asks(), w.team.asked("held")), (2, 2), "{d}");
 });
 
-// It "goes on by itself" is not true for a worker the owner turned off: that task has failed now, not in an hour.
-world_test!(a_worker_turned_off_while_it_waits_for_its_limit_has_failed, limited, |w| {
+// It "goes on by itself" is not true for a worker the owner turned off: that task waits for him now, not for the hour.
+world_test!(a_worker_turned_off_while_it_waits_for_its_limit_waits_for_him, limited, |w| {
     w.start(phases(&[&["held"], &["later"]])).await;
     w.until("it waits for the limit", async |w| w.flow().await.waiting.is_some_and(|x| x.kind == WaitKind::Limit)).await;
     w.off(w.worker("held").await.unwrap().id).await;
-    tokio::time::sleep(QUIET).await;
-    let f = w.flow().await;
-    assert_eq!(f.state, WorkflowState::Failed, "it is off and the workflow still says: {:?}", f.waiting.map(|x| x.text));
-    let r = w.reports().await;
-    assert!(r.len() == 1 && r[0].contains("was turned off before it finished"), "{r:?}");
+    w.waits_for_the_owner("held", "was turned off before it finished").await;
+    w.until("it says for whom it waits", async |w| w.flow().await.waiting.is_some_and(|x| x.kind == WaitKind::Owner)).await;
 });
 
 // Every open question is closed, and closing it does not send the worker on to one more paid request. A race, so ten
@@ -830,20 +840,38 @@ async fn cancel_while_workers_wait_for_permission() {
 fn clash(a: &Ask) -> Play {
     match (a.who.as_str(), a.results) {
         ("boss", _) => boss(a),
+        ("a1" | "a2", _) if a.last.contains("others were merged first") => Play::Hang,
+        ("a2", 0) if a.nth == 0 => write("out/same.md", "a2 says so\n"),
+        ("a2", 1) => gate("a2", finish("Wrote out/same.md.")),
         ("a1" | "a2", 0) => write("out/same.md", &format!("{} says so\n", a.who)),
         ("a1" | "a2", _) => finish("Wrote out/same.md."),
         _ => works(a),
     }
 }
 
+impl World {
+    /// The second worker is to combine, and somebody abandons its merge twice: now the orchestrator has to decide.
+    async fn clashes(&self) {
+        self.until("the first is merged", async |w| matches!(w.state("a1").await, TaskState::Done { .. })).await;
+        self.team.open("a2");
+        for _ in 0..2 {
+            let a2 = |m: &PendingMerge| m.into.contains("a2");
+            self.until("the second one combines", async |w| w.merges().await.iter().any(a2)).await;
+            let id = self.merges().await.into_iter().find(a2).unwrap().id;
+            self.call(Request::AbortMerge { category: self.cat, merge: id }).await;
+        }
+    }
+}
+
 world_test!(cancel_while_a_merge_waits, clash, |w| {
     let id = w.start(phases(&[&["a1", "a2"], &["later"]])).await;
+    w.clashes().await;
     w.until("the merge waits", async |w| w.flow().await.waiting.is_some_and(|x| x.merge.is_some())).await;
     assert_eq!(w.merges().await.len(), 1);
     w.call(Request::CancelWorkflow { id }).await;
     let r = w.ends(WorkflowState::Cancelled).await;
     let (a1, a2) = (w.worker("a1").await.unwrap(), w.worker("a2").await.unwrap());
-    assert!(r.contains("2 of 3 tasks") && r.contains(&a2.branch) && !r.contains(&a1.branch), "{r}");
+    assert!(r.contains("1 of 3 tasks done") && r.contains(&a2.branch) && !r.contains(&a1.branch), "{r}");
     assert_eq!(w.team.asked("later"), 0);
     // What was merged stays, and nobody has decided for the owner.
     assert_eq!(std::fs::read_to_string(w.boss.workdir.join("out/same.md")).unwrap(), "a1 says so\n");
@@ -854,6 +882,7 @@ world_test!(cancel_while_a_merge_waits, clash, |w| {
 
 world_test!(an_undecided_merge_reminds_twice_and_then_waits_for_the_owner, clash, |w| {
     w.start(phases(&[&["a1", "a2"]])).await;
+    w.clashes().await;
     w.until("it waits for the owner", async |w| w.flow().await.waiting.is_some_and(|x| x.kind == WaitKind::Owner)).await;
     let before = w.team.asked("boss");
     tokio::time::sleep(QUIET).await;
@@ -863,7 +892,7 @@ world_test!(an_undecided_merge_reminds_twice_and_then_waits_for_the_owner, clash
     let m = w.merges().await.remove(0);
     w.call(Request::AbortMerge { category: w.cat, merge: m.id }).await;
     let r = w.ends(WorkflowState::Failed).await;
-    assert!(r.contains("- a2 (@a2) FAILED: its merge into your branch was abandoned") && r.contains(&w.worker("a2").await.unwrap().branch), "{r}");
+    assert!(r.contains("FAILED: Its merge into your branch was abandoned") && r.contains(&w.worker("a2").await.unwrap().branch), "{r}");
 });
 
 // The owner pressed stop: the report must not send the orchestrator off to start the same swarm again.
@@ -895,7 +924,7 @@ impl World {
     async fn steps_done(&self) {
         self.team.open("go");
         let r = self.ends(WorkflowState::Done).await;
-        assert!(r.contains("is done: 2 of 2 tasks in 2 phases"), "{r}");
+        assert!(r.contains("is done: 2 of 2 tasks done"), "{r}");
         assert_eq!(self.workers().await.len(), 2);
         assert_eq!(self.files(&self.boss.branch).await, set(&["first", "second"]));
     }
@@ -1019,6 +1048,7 @@ world_test!(removing_the_orchestrator_ends_its_workflow_with_a_report, crew, |w|
 
 world_test!(removing_the_orchestrator_while_a_merge_waits, clash, |w| {
     w.start(phases(&[&["a1", "a2"], &["later"]])).await;
+    w.clashes().await;
     w.until("the merge waits", async |w| w.flow().await.waiting.is_some_and(|x| x.merge.is_some())).await;
     w.until("the orchestrator is idle", async |w| w.idle(w.boss.id).await).await;
     w.call(Request::RemoveAgent { id: w.boss.id }).await;
@@ -1047,8 +1077,7 @@ world_test!(deleting_the_orchestrators_channel_ends_its_workflow, crew, |w| {
 world_test!(deleting_the_workers_forum_keeps_their_work, crew, |w| {
     let hit = w.crew().await;
     w.call(Request::DeleteChannel { id: hit.room.channel }).await;
-    let r = w.ends(WorkflowState::Failed).await;
-    assert!(r.contains("- hit (@hit) FAILED: was removed before it finished"), "{r}");
+    w.waits_for_the_owner("hit", "was removed before it finished").await;
     assert_eq!(w.files(&w.boss.branch).await, set(&["good"]));
     assert_eq!(w.files(&hit.branch).await, set(&["hit"]), "its unfinished file is gone for good");
 });
@@ -1077,7 +1106,7 @@ world_test!(after_a_cancel_the_same_workflow_can_be_started_again, |a| match a.w
     w.until("the second ends", async |w| w.flow().await.state.is_finished() && w.reports().await.len() == 2).await;
     let (f, r) = (w.flow().await, w.reports().await);
     assert_eq!((&f.id, f.state, f.progress()), (&second, WorkflowState::Done, (2, 2)));
-    assert!(r[0].contains("was cancelled") && r[1].contains("is done: 2 of 2") && r[1].contains("(@a1-2)"), "{r:#?}");
+    assert!(r[0].contains("was cancelled") && r[1].contains("is done: 2 of 2") && r[1].contains("(@a1-2; "), "{r:#?}");
     assert_eq!(w.files(&w.boss.branch).await, set(&["a1", "a2"]));
 });
 
