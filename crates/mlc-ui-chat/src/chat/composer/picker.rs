@@ -1266,18 +1266,13 @@ impl ChatWidget {
             .text_color(c.text)
             .text_size(t.metrics.text_sm)
             .capture_key_down(cx.listener(Self::picker_keys))
-            .on_mouse_down_out(cx.listener(|this, ev: &MouseDownEvent, w, cx| {
-                // The trigger toggles the picker itself.
-                if ev.button == MouseButton::Left && this.compose.anchor.get().is_some_and(|b| b.contains(&ev.position)) {
-                    return;
-                }
-                this.close_picker(w, cx)
-            }))
+            // Also on the trigger: it is behind the picker's dim, like the rest of the window.
+            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, w, cx| this.close_picker(w, cx)))
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .child(div().flex().flex_1().min_h_0().child(rail).child(center).child(self.reasoning(a, p, current, narrow, cx)))
             .child(footer);
         let (origin, corner) = picker_origin(self.compose.anchor.get(), p.pos, self.compose.popover.origin.get(), w.viewport_size());
-        Some(popover(origin, corner, None, panel))
+        Some(popover(origin, corner, None, panel, w))
     }
 
     /// The filter chips under the search field: one per `CapFilter`, the glyph alone until it is on (the row badges

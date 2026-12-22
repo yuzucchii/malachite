@@ -61,6 +61,7 @@ fn shell(s: Shell, body: AnyElement, footer: Option<AnyElement>, cx: &App) -> An
             .overflow_hidden()
             .child(
                 div()
+                    .debug_selector(|| "decision-card-body".into())
                     .flex()
                     .flex_col()
                     .min_w_0()

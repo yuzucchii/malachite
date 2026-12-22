@@ -772,21 +772,20 @@ fn control(id: impl Into<ElementId>, name: impl Into<SharedString>, cx: &App) ->
 
 /// A popover drawn above everything, hanging from `origin` by `corner`, with
 /// the frost below it (down to `frost_bottom`, so the composer stays sharp).
-fn popover(origin: Point<Pixels>, corner: Anchor, frost_bottom: Option<Pixels>, panel: impl IntoElement) -> AnyElement {
+///
+/// What the frost dims is out of reach while the popover is open, as behind every popup of the app: the frost is only
+/// paint, so a layer that occludes lies on the same area. The wheel beside the panel does not scroll the transcript, and
+/// the press that closes the panel (its `on_mouse_down_out`, which goes by where the press is and not by what it hits)
+/// presses nothing. The composer below `frost_bottom` stays in use.
+fn popover(origin: Point<Pixels>, corner: Anchor, frost_bottom: Option<Pixels>, panel: impl IntoElement, window: &Window) -> AnyElement {
+    let at = |position: Point<Pixels>| anchored().position_mode(AnchoredPositionMode::Window).position(position);
+    let size = window.viewport_size();
+    let dimmed = div().occlude().w(size.width).h(frost_bottom.unwrap_or(size.height).clamp(px(0.), size.height));
     div()
         .absolute()
         .child(mlc_ui_theme::frost(7, frost_bottom))
-        .child(
-            deferred(
-                anchored()
-                    .position_mode(AnchoredPositionMode::Window)
-                    .anchor(corner)
-                    .position(origin)
-                    .snap_to_window_with_margin(px(10.))
-                    .child(panel),
-            )
-            .priority(8),
-        )
+        .child(deferred(at(Point::default()).child(dimmed)).priority(7))
+        .child(deferred(at(origin).anchor(corner).snap_to_window_with_margin(px(10.)).child(panel)).priority(8))
         .into_any_element()
 }
 
@@ -2333,6 +2332,7 @@ impl ChatWidget {
             .gap(px(2.));
         let line = |ix: usize| {
             row()
+                .debug_selector(move || format!("chat-suggestion-{ix}"))
                 .id(("chat-suggestion", ix))
                 .flex_none()
                 .min_w_0()
@@ -2497,7 +2497,10 @@ impl ChatWidget {
         // can't be drawn by `VisualTestContext::draw`: its arena is cleared
         // before the window's next frame prepaints it). The frost is the same
         // shade, painted first in the same container: from the window's top
-        // left down to the card, clipped by the pane like the list.
+        // left down to the card, clipped by the pane like the list. Here it is
+        // only paint, unlike under a `popover`: the list comes up by itself while
+        // the person types, so the transcript beside it stays in use (to look up
+        // the name being typed), and a click there puts the list away.
         let frost = self.compose.popover.origin.get().map(|origin| {
             let reduced = cx.try_global::<mlc_ui_theme::ReduceEffects>().is_some_and(|r| r.0);
             let card_top = origin.y + px(8.);

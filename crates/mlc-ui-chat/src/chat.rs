@@ -876,7 +876,14 @@ impl ChatWidget {
         let s = self.store.read(cx);
         let names = |a: Author| s.author_name(a);
         let cards: Vec<merge::MergeCard> = merges.iter().map(|m| merge::card(m, &names)).collect();
-        let mut col = div().flex_none().flex().flex_col().gap(px(6.)).max_h(px(420.)).scroll_y("chat-merge-cards");
+        let mut col = div()
+            .debug_selector(|| "chat-merges".into())
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .max_h(px(420.))
+            .scroll_y("chat-merge-cards");
         for c in &cards {
             col = col.child(merge::render(c, &self.merge_ui, &actions, cx));
         }

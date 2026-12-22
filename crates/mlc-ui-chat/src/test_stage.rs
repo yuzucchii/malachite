@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use gpui::{
     AppContext as _, Bounds, Context, Entity, IntoElement, Modifiers, ParentElement as _, Pixels, Point, Render, Styled as _, TestAppContext,
-    VisualTestContext, Window, div, px, size,
+    VisualTestContext, Window, div, point, px, size,
 };
 use mlc_protocol::*;
 use mlc_ui_state::{AppStore, BoxFuture, ConnectionState, DataSource, MockOptions, MockSource, SourceEvent};
@@ -92,6 +92,11 @@ pub(crate) fn pump(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppCon
     panic!("condition not reached");
 }
 
+/// The agent called `name` in the seeded projects.
+pub(crate) fn agent(store: &Entity<AppStore>, cx: &mut TestAppContext, name: &str) -> AgentInfo {
+    store.read_with(cx, |s, _| s.agents.values().find(|a| a.spec.name == name).cloned().unwrap())
+}
+
 /// A fresh text channel without an agent, in the seeded project "malachite".
 pub(crate) fn channel(store: &Entity<AppStore>, stage: &Stage, cx: &mut TestAppContext) -> (CategoryId, Room) {
     let category = store.read_with(cx, |s, _| s.categories.iter().find(|c| c.name == "malachite").unwrap().id);
@@ -113,6 +118,8 @@ impl Render for DockHost {
 pub(crate) struct Docked<'a, W> {
     pub widget: Entity<W>,
     pub cx: &'a mut VisualTestContext,
+    /// The number of its pane, as the dock's debug selectors have it (`"dock-fullscreen:1"`).
+    pub pane: u64,
     header: &'static str,
     /// Where the pane's header is while the dock is not scrolled.
     home: Point<Pixels>,
@@ -129,7 +136,7 @@ pub(crate) fn dock<'a, W: Widget>(cx: &'a mut TestAppContext, kind: &str, state:
     let widget = widget.downcast::<W>().expect("a widget of this kind");
     let header = leak(format!("dock-header:{}", pane.0));
     let home = cx.debug_bounds(header).expect("the pane has a header").origin;
-    Docked { widget, cx, header, home }
+    Docked { widget, cx, pane: pane.0, header, home }
 }
 
 impl<W: 'static> Docked<'_, W> {
@@ -189,5 +196,11 @@ pub(crate) fn middle(cx: &mut VisualTestContext, selector: &'static str, clip: &
 pub(crate) fn click(cx: &mut VisualTestContext, selector: &'static str) {
     let b = bounds(cx, selector);
     cx.simulate_click(b.center(), Modifiers::none());
+    cx.run_until_parked();
+}
+
+/// A click at (x, y).
+pub(crate) fn click_at(cx: &mut VisualTestContext, x: f32, y: f32) {
+    cx.simulate_click(point(px(x), px(y)), Modifiers::none());
     cx.run_until_parked();
 }

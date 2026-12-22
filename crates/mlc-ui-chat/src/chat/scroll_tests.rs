@@ -7,7 +7,7 @@ use mlc_ui_kit::test_scene::{event, pause, scrolled, swipe, wheel};
 use mlc_ui_kit::{CODE_CONTENT_SELECTOR, CODE_VIEWPORT_SELECTOR, MARKDOWN_TABLE_CONTENT_SELECTOR, MARKDOWN_TABLE_SELECTOR, ScrollExt};
 
 use super::*;
-use crate::test_stage::{Docked, Stage, at, bounds, channel, click, dock, leak, middle, pump, refresh, start};
+use crate::test_stage::{Docked, Stage, agent, at, bounds, channel, click, click_at, dock, leak, middle, pump, refresh, start};
 
 const TRANSCRIPT: &str = "chat-transcript";
 
@@ -704,4 +704,497 @@ fn the_same_room_open_twice_scrolls_one_transcript_at_a_time(cx: &mut TestAppCon
     assert_eq!(read(), ([left + 100., right + 70.], -50.));
     cx.simulate_event(wheel(300., 200., -100.));
     assert_eq!(read(), ([left, right + 70.], -50.));
+}
+
+// ── what scrolls between the transcript and the composer ──
+
+/// The chat of the seeded agent `name`, whose room holds what `script` says. `before` stages what the daemon answers.
+fn open_agent<'a>(
+    cx: &'a mut TestAppContext,
+    name: &str,
+    (width, height): (f32, f32),
+    before: impl FnOnce(&Stage, &AgentInfo),
+    script: impl FnOnce(&mut Script, &AgentInfo),
+) -> (Docked<'a, ChatWidget>, Arc<Stage>, AgentInfo) {
+    let (store, stage) = start(cx);
+    let a = agent(&store, cx, name);
+    before(&stage, &a);
+    let mut s = Script::new(a.category, a.room);
+    script(&mut s, &a);
+    stage.history(a.room, s.messages);
+    store.update(cx, |s, cx| s.refresh_decisions(cx)).detach();
+    let pane = dock::<ChatWidget>(cx, crate::CHAT_KIND, json!({ "room": a.room }), width, height);
+    pump(pane.cx, |cx| store.read_with(cx, |s, _| s.history(a.room).is_some_and(|h| h.load == LoadState::Loaded)));
+    refresh(pane.cx);
+    (pane, stage, a)
+}
+
+/// The code block in a panel of cards (`panel`): it moves alone, then the panel does, and the transcript never.
+#[track_caller]
+fn assert_the_block_moves_alone_then_the_panel(pane: &mut Docked<ChatWidget>, panel: &'static str) {
+    let chat = pane.widget.clone();
+    let (x, y) = middle(pane.cx, CODE_VIEWPORT_SELECTOR, panel);
+    let range = block_range(pane.cx);
+    assert!(range > 60., "the block has something to scroll ({range})");
+    let row = row_in_view(&chat, pane.cx);
+    let home = (at(pane.cx, CODE_VIEWPORT_SELECTOR).1, row_y(pane.cx, row));
+    let all = |pane: &mut Docked<ChatWidget>| {
+        (block_y(pane.cx), at(pane.cx, CODE_VIEWPORT_SELECTOR).1 - home.0, row_y(pane.cx, row) - home.1, pane.dock_scroll())
+    };
+    pane.cx.simulate_event(wheel(x, y, -30.));
+    assert_eq!(all(pane), (-30., 0., 0., (0., 0.)), "the block takes the wheel, its panel and the transcript stay");
+    pane.cx.simulate_event(wheel(x, y, -5000.));
+    pane.cx.simulate_event(wheel(x, y, -30.));
+    assert_eq!(all(pane), (-range, 0., 0., (0., 0.)), "the rest of the flick ends in the block");
+    pause(pane.cx);
+    pane.cx.simulate_event(wheel(x, y, -10.));
+    assert_eq!(all(pane), (-range, -10., 0., (0., 0.)), "the next flick scrolls the panel");
+    pause(pane.cx);
+    pane.cx.simulate_event(wheel(x, y, 5000.));
+    pane.cx.simulate_event(wheel(x, y, 30.));
+    assert_eq!(all(pane), (0., -10., 0., (0., 0.)), "back to the start of the block, alone");
+    pause(pane.cx);
+    pane.cx.simulate_event(wheel(x, y, 5000.));
+    assert_eq!(all(pane), (0., 0., 0., (0., 0.)), "and then the panel to its own start, and no further");
+}
+
+/// "Show code" of a merge: the file (320 px at most) in the cards (420 px at most).
+#[gpui::test]
+fn the_code_of_a_merge_card_moves_alone_then_the_cards(cx: &mut TestAppContext) {
+    let version = |r: &Request| match r {
+        Request::ShowVersion { path, .. } => Some(Ok(Response::VersionContents(VersionContents {
+            path: path.clone(),
+            side: None,
+            change: None,
+            kind: CandidateKind::File,
+            size: 9,
+            text: Some(lines(80)),
+            truncated: false,
+        }))),
+        _ => None,
+    };
+    let (mut pane, _, quill) = open_agent(cx, "Quill", (900., 1000.), |stage, _| stage.answer(version), |s, _| s.chatter(12));
+    let chat = pane.widget.clone();
+    pump(pane.cx, |cx| chat.read_with(cx, |c, cx| !c.merges(cx).is_empty()));
+    let m = chat.read_with(pane.cx, |c, cx| c.merges(cx)[0].clone());
+    assert_eq!(m.from.as_ref(), Some(&quill.branch));
+    chat.update(pane.cx, |c, cx| c.show_code((m.id.clone(), m.files[0].path.clone()), CandidateRef::Decided, cx));
+    refresh(pane.cx);
+    assert_the_block_moves_alone_then_the_panel(&mut pane, "chat-merges");
+}
+
+/// A command that waits for permission and that no message shows.
+#[gpui::test]
+fn the_command_of_a_loose_permission_moves_alone_then_the_cards(cx: &mut TestAppContext) {
+    let (mut pane, stage, atlas) = open_agent(cx, "Atlas", (900., 1000.), |_, _| {}, |s, _| s.chatter(12));
+    stage.mock.emit(Event::PermissionRequested(request(atlas.id, atlas.category, lines(60))));
+    refresh(pane.cx);
+    assert_the_block_moves_alone_then_the_panel(&mut pane, "chat-loose");
+}
+
+// ── plans, questions and skill grants ──
+
+fn decision(a: &AgentInfo, kind: DecisionKind, created_ms: u64) -> Decision {
+    Decision {
+        id: DecisionId::new(),
+        agent: a.id,
+        category: a.category,
+        room: a.room,
+        created_ms,
+        resolved_ms: None,
+        kind,
+        state: DecisionState::Pending,
+        delivered: false,
+        deadline_ms: None,
+        decided_by_timeout: false,
+        recommended: None,
+    }
+}
+
+fn plan(goal: &str) -> PlanInput {
+    PlanInput { skill: None, goal: goal.into(), steps: vec![PlanStep { what: "do it".into(), tools: vec![], files: vec![] }], network: false }
+}
+
+/// A skill whose scan found `n` things, each with a long excerpt of the file (72 px at most).
+fn grant(n: u32) -> DecisionKind {
+    let finding = |line| SkillFinding {
+        rule: "shell.rm-recursive".into(),
+        risk: SkillRisk::Caution,
+        file: "scripts/clean.sh".into(),
+        line: Some(line),
+        excerpt: lines(14),
+        why: "It deletes outside the skill.".into(),
+    };
+    DecisionKind::SkillGrant {
+        card: Box::new(SkillGrantCard {
+            skill: "pdf-tools".into(),
+            hash: "0123456789ab".into(),
+            description: "Extract text from PDFs".into(),
+            risk: SkillRisk::Caution,
+            findings: (1..=n).map(finding).collect(),
+            total_findings: n,
+            requested: SkillGrants { network: true, tools: vec!["write_file".into()], paths: vec![] },
+            commands: vec![],
+            plan: plan("use the skill"),
+            overridden: false,
+        }),
+    }
+}
+
+/// A question answered in a multi-line field (4 rows at most).
+fn question() -> DecisionKind {
+    let questions = json!({ "title": "Setup", "questions": [{ "id": "why", "type": "text", "label": "Why?" }] });
+    DecisionKind::Form { form: mlc_protocol::decision::Form::from_tool_input(&questions, mlc_protocol::decision::FormTier::Open).unwrap() }
+}
+
+/// Atlas's chat with three plans waiting (above the composer) and then `card`: the fourth is drawn whole in the transcript.
+/// With the card's row, which is scrolled to.
+fn open_with_card(cx: &mut TestAppContext, card: DecisionKind) -> (Docked<'_, ChatWidget>, DecisionId, usize) {
+    let (mut id, mut msg) = (None, None);
+    let cards = std::sync::Mutex::new(Vec::new());
+    let (pane, ..) = open_agent(
+        cx,
+        "Atlas",
+        (900., 900.),
+        |stage, a| {
+            let mut all: Vec<Decision> = (0..3).map(|i| decision(a, DecisionKind::Plan { plan: plan("later") }, i)).collect();
+            all.push(decision(a, card, 10));
+            id = Some(all[3].id);
+            *cards.lock().unwrap() = all.clone();
+            stage.answer(move |r| matches!(r, Request::ListDecisions { .. }).then(|| Ok(Response::OwnerDecisions(all.clone()))));
+        },
+        |s, a| {
+            s.chatter(12);
+            let class = cards.lock().unwrap()[3].kind.class();
+            msg = Some(s.say(Author::Agent(a.id), vec![Part::Decision { decision: cards.lock().unwrap()[3].id, class, title: "card".into() }]));
+            s.chatter(12);
+        },
+    );
+    let id = id.unwrap();
+    pump(pane.cx, |cx| pane.widget.read_with(cx, |c, cx| c.pending_card_count(cx) == 4));
+    refresh(pane.cx);
+    let row = row_of(&pane.widget, pane.cx, msg.unwrap(), 0);
+    show_row(&pane.widget, pane.cx, row);
+    (pane, id, row)
+}
+
+/// Where the first character of a text field is on screen: it moves when the field scrolls its text.
+fn first_character(input: &Entity<TextInput>, cx: &mut VisualTestContext) -> f32 {
+    use gpui::EntityInputHandler as _;
+    let b = input.update_in(cx, |i, window, cx| i.bounds_for_range(0..0, Bounds::default(), window, cx)).expect("the field is laid out");
+    f32::from(b.top())
+}
+
+fn answer_field(chat: &Entity<ChatWidget>, cx: &mut VisualTestContext, id: DecisionId) -> Entity<TextInput> {
+    let input = chat.read_with(cx, |c, _| match &c.cards.cards.get(&id).expect("the card is drawn").kind {
+        decisions::CardKind::Form(f) => f.inputs["why"].clone(),
+        _ => panic!("a question"),
+    });
+    input.update(cx, |i, cx| {
+        i.set_text(lines(20), cx);
+        i.set_cursor(0, cx);
+    });
+    refresh(cx);
+    input
+}
+
+/// A card in the transcript is as tall as it is: the wheel over it is the transcript's, but for the excerpts in it.
+#[gpui::test]
+fn a_card_in_the_transcript_scrolls_with_it_and_its_excerpts_alone(cx: &mut TestAppContext) {
+    let (mut pane, _, row) = open_with_card(cx, grant(1));
+    let top = row_y(pane.cx, row);
+    // The head of the card: nothing scrolls there but the transcript.
+    let head = (at(pane.cx, "decision-card-body").0 + 60., top + 25.);
+    pane.cx.simulate_event(wheel(head.0, head.1, -30.));
+    assert_eq!((row_y(pane.cx, row) - top, pane.dock_scroll()), (-30., (0., 0.)));
+    pause(pane.cx);
+    assert_the_block_moves_alone_then_the_transcript(&mut pane, row);
+}
+
+#[gpui::test]
+fn the_text_of_an_answer_in_the_transcript_scrolls_alone(cx: &mut TestAppContext) {
+    let (mut pane, id, row) = open_with_card(cx, question());
+    let chat = pane.widget.clone();
+    let input = answer_field(&chat, pane.cx, id);
+    let (top, text) = (row_y(pane.cx, row), first_character(&input, pane.cx));
+    let (x, y) = (at(pane.cx, "decision-card-body").0 + 60., text + 20.);
+    let all = |pane: &mut Docked<ChatWidget>| (first_character(&input, pane.cx) - text, row_y(pane.cx, row) - top, pane.dock_scroll());
+
+    pane.cx.simulate_event(wheel(x, y, -20.));
+    assert_eq!(all(&mut pane), (-20., 0., (0., 0.)), "the text moves in its field, the transcript stays");
+    pane.cx.simulate_event(wheel(x, y, -5000.));
+    pane.cx.simulate_event(wheel(x, y, -20.));
+    let (end, moved, dock) = all(&mut pane);
+    assert!(end < -100.);
+    assert_eq!((moved, dock), (0., (0., 0.)));
+    pause(pane.cx);
+    pane.cx.simulate_event(wheel(x, y, -20.));
+    assert_eq!(all(&mut pane), (end - 20., -20., (0., 0.)), "at the end of the text the transcript scrolls, the field with it");
+}
+
+/// The review panel: one card over the dimmed window. Its body scrolls, the excerpts in it scroll alone, and nothing of it
+/// reaches the chat behind.
+#[gpui::test]
+fn the_review_panel_scrolls_its_card_and_an_excerpt_in_it_alone(cx: &mut TestAppContext) {
+    let (mut pane, id, _) = open_with_card(cx, grant(4));
+    let chat = pane.widget.clone();
+    pane.cx.simulate_resize(gpui::size(px(900.), px(460.)));
+    show_row(&chat, pane.cx, 6);
+    let row = row_in_view(&chat, pane.cx);
+    let top = row_y(pane.cx, row);
+    chat.update(pane.cx, |c, cx| c.open_review(id, cx));
+    refresh(pane.cx);
+    // The card in the panel is drawn last. Bring its last excerpt into view.
+    let body = bounds(pane.cx, "decision-card-body");
+    let (x, y) = (f32::from(body.left()) + 60., f32::from(body.top()) + 20.);
+    let block_top = |cx: &mut VisualTestContext| at(cx, CODE_VIEWPORT_SELECTOR).1;
+    let home = block_top(pane.cx);
+    pane.cx.simulate_event(wheel(x, y, -40.));
+    assert_eq!((block_top(pane.cx) - home, block_y(pane.cx), row_y(pane.cx, row) - top), (-40., 0., 0.), "the body of the card scrolls, the chat behind does not");
+    let to_block = f32::from(body.center().y) - 40. - block_top(pane.cx);
+    pane.cx.simulate_event(wheel(x, y, to_block));
+    pause(pane.cx);
+
+    let (bx, by) = middle(pane.cx, CODE_VIEWPORT_SELECTOR, "decision-card-body");
+    let (home, range) = (block_top(pane.cx), block_range(pane.cx));
+    let all = |pane: &mut Docked<ChatWidget>| (block_y(pane.cx), block_top(pane.cx) - home, row_y(pane.cx, row) - top, pane.dock_scroll());
+    pane.cx.simulate_event(wheel(bx, by, -20.));
+    assert_eq!(all(&mut pane), (-20., 0., 0., (0., 0.)), "the excerpt moves alone");
+    pane.cx.simulate_event(wheel(bx, by, -5000.));
+    pane.cx.simulate_event(wheel(bx, by, -20.));
+    assert_eq!(all(&mut pane), (-range, 0., 0., (0., 0.)));
+    pause(pane.cx);
+    pane.cx.simulate_event(wheel(bx, by, -20.));
+    assert_eq!(all(&mut pane), (-range, -20., 0., (0., 0.)), "at its end the card scrolls");
+
+    // The card at its end, the footer and the dim around the panel: all quiet.
+    pause(pane.cx);
+    pane.cx.simulate_event(wheel(x, y, -5000.));
+    let end = block_top(pane.cx);
+    for (x, y) in [(x, y), (450., f32::from(body.bottom()) + 20.), (10., 200.)] {
+        pause(pane.cx);
+        pane.cx.simulate_event(wheel(x, y, -30.));
+        pane.cx.simulate_event(wheel(x, y, 5.));
+        assert_eq!((row_y(pane.cx, row) - top, pane.dock_scroll()), (0., (0., 0.)), "nothing behind the panel moves at ({x}, {y})");
+    }
+    assert!((block_top(pane.cx) - end).abs() <= 30.);
+}
+
+/// An answer typed in the review panel.
+#[gpui::test]
+fn the_text_of_an_answer_in_the_review_panel_scrolls_alone(cx: &mut TestAppContext) {
+    let (pane, id, _) = open_with_card(cx, question());
+    let chat = pane.widget.clone();
+    // So low that the card with one question has to scroll.
+    pane.cx.simulate_resize(gpui::size(px(900.), px(300.)));
+    chat.update(pane.cx, |c, cx| c.open_review(id, cx));
+    refresh(pane.cx);
+    let input = answer_field(&chat, pane.cx, id);
+    let body = bounds(pane.cx, "decision-card-body");
+    let text = first_character(&input, pane.cx);
+    let (x, y) = (f32::from(body.left()) + 60., text + 12.);
+    assert!(body.contains(&point(px(x), px(y))), "the field is in view");
+    pane.cx.simulate_event(wheel(x, y, -20.));
+    assert_eq!(first_character(&input, pane.cx) - text, -20.);
+    pane.cx.simulate_event(wheel(x, y, -5000.));
+    let end = first_character(&input, pane.cx);
+    pane.cx.simulate_event(wheel(x, y, -10.));
+    assert_eq!(first_character(&input, pane.cx), end, "the rest of the flick ends in the field");
+    pause(pane.cx);
+    pane.cx.simulate_event(wheel(x, y, -10.));
+    assert_eq!(first_character(&input, pane.cx), end - 10., "then the card scrolls, with the field in it");
+}
+
+// ── the composer's lists and panels, over the transcript ──
+
+/// Atlas's chat with a transcript that could go either way: whatever the wheel does to it by mistake shows.
+fn open_midway(cx: &mut TestAppContext, size: (f32, f32)) -> (Docked<'_, ChatWidget>, Behind) {
+    let (mut pane, ..) = open_agent(cx, "Atlas", size, |_, _| {}, |s, _| s.chatter(30));
+    let behind = midway(&mut pane);
+    let chat = pane.widget.clone();
+    pane.cx.update(|window, cx| {
+        let composer = chat.read(cx).composer.focus_handle(cx);
+        window.focus(&composer, cx)
+    });
+    pane.cx.run_until_parked();
+    (pane, behind)
+}
+
+/// Scrolls the transcript to somewhere between its ends.
+fn midway(pane: &mut Docked<ChatWidget>) -> Behind {
+    let (x, y) = middle(pane.cx, TRANSCRIPT, TRANSCRIPT);
+    pane.cx.simulate_event(wheel(x, y, 5000.));
+    pane.cx.simulate_event(wheel(x, y, -400.));
+    pause(pane.cx);
+    let row = row_in_view(&pane.widget.clone(), pane.cx);
+    Behind { row, top: row_y(pane.cx, row) }
+}
+
+/// The transcript behind a panel: where it was.
+struct Behind {
+    row: usize,
+    top: f32,
+}
+
+impl Behind {
+    /// How far the transcript and the dock have moved since.
+    fn moved(&self, pane: &mut Docked<ChatWidget>) -> (f32, (f32, f32)) { (row_y(pane.cx, self.row) - self.top, pane.dock_scroll()) }
+}
+
+const STILL: (f32, (f32, f32)) = (0., (0., 0.));
+
+fn type_text(pane: &mut Docked<ChatWidget>, text: &str) {
+    let composer = pane.widget.read_with(pane.cx, |c, _| c.composer.clone());
+    composer.update(pane.cx, |c, cx| {
+        c.set_text(text, cx);
+        c.move_cursor_to_end(cx);
+    });
+    pane.cx.run_until_parked();
+}
+
+/// The items `prefix-0`, `prefix-1`, ... that are drawn, with their tops.
+fn items(cx: &mut VisualTestContext, prefix: &str) -> Vec<(usize, f32)> {
+    (0..200).filter_map(|i| cx.debug_bounds(leak(format!("{prefix}-{i}"))).map(|b| (i, f32::from(b.top())))).collect()
+}
+
+/// The list of the items `prefix-0`, `prefix-1`, ... scrolls in its panel, to its end and back, and nothing behind the
+/// panel moves, not at the ends of the list either.
+#[track_caller]
+fn assert_the_list_scrolls_in_its_panel(pane: &mut Docked<ChatWidget>, behind: &Behind, prefix: &str) {
+    let first = items(pane.cx, prefix)[0].0;
+    let b = bounds(pane.cx, leak(format!("{prefix}-{first}")));
+    let (x, y, home) = (f32::from(b.center().x), f32::from(b.center().y), f32::from(b.top()));
+    let top = |cx: &mut VisualTestContext| items(cx, prefix)[0].1 - home;
+    pane.cx.simulate_event(wheel(x, y, -10.));
+    assert_eq!((top(pane.cx), behind.moved(pane)), (-10., STILL), "`{prefix}-{first}` moves with its list, the transcript stays");
+    pane.cx.simulate_event(wheel(x, y, 40.));
+    pause(pane.cx);
+    pane.cx.simulate_event(wheel(x, y, 30.));
+    assert_eq!((top(pane.cx), behind.moved(pane)), (0., STILL), "at its start the panel keeps the wheel");
+    pause(pane.cx);
+    pane.cx.simulate_event(wheel(x, y, -5000.));
+    let end = items(pane.cx, prefix);
+    assert!(end.last().unwrap().1 - end[0].1 > 0. && end[0].1 < home, "the list went to its end");
+    pause(pane.cx);
+    pane.cx.simulate_event(wheel(x, y, -30.));
+    assert_eq!((items(pane.cx, prefix), behind.moved(pane)), (end, STILL), "and at its end");
+    pane.cx.simulate_event(wheel(x, y, 5000.));
+    pause(pane.cx);
+}
+
+/// What every panel over the dimmed window has to do: the wheel beside it moves nothing, and the press that closes it
+/// presses nothing (the fullscreen button of the pane, say).
+#[track_caller]
+fn assert_the_window_behind_is_out_of_reach(pane: &mut Docked<ChatWidget>, behind: &Behind, open: impl Fn(&ChatWidget) -> bool) {
+    let chat = pane.widget.clone();
+    let view = bounds(pane.cx, TRANSCRIPT);
+    // The upper right corner of the transcript, which no panel reaches, and the gutter to its left.
+    for (x, y) in [(f32::from(view.right()) - 6., f32::from(view.top()) + 6.), (6., f32::from(view.top()) + 20.)] {
+        pause(pane.cx);
+        pane.cx.simulate_event(wheel(x, y, -30.));
+        pane.cx.simulate_event(wheel(x, y, 60.));
+        assert_eq!(behind.moved(pane), STILL, "the wheel beside the panel ({x}, {y}) moves nothing");
+    }
+    assert!(chat.read_with(pane.cx, |c, _| open(c)), "and does not close it");
+    let (button, full) = (leak(format!("dock-fullscreen:{}", pane.pane)), leak(format!("dock-fullscreen-glyph:{}:exit", pane.pane)));
+    click(pane.cx, button);
+    assert!(!chat.read_with(pane.cx, |c, _| open(c)), "a press beside the panel closes it");
+    assert!(pane.cx.debug_bounds(full).is_none(), "and presses nothing behind it");
+    assert_eq!(behind.moved(pane), STILL);
+    click(pane.cx, button);
+    assert!(pane.cx.debug_bounds(full).is_some(), "the window is back in use");
+}
+
+/// Commands offered while typing: the list scrolls by itself. It is no dialog: the transcript beside it can still be read,
+/// scrolled and clicked, and a click puts the list away.
+#[gpui::test]
+fn the_suggestions_scroll_alone_and_leave_the_transcript_beside_them_alone(cx: &mut TestAppContext) {
+    let (mut pane, behind) = open_midway(cx, (900., 700.));
+    type_text(&mut pane, "/");
+    assert_the_list_scrolls_in_its_panel(&mut pane, &behind, "chat-suggestion");
+    // The head of the panel does not scroll and lets nothing through.
+    let first = bounds(pane.cx, "chat-suggestion-0");
+    pane.cx.simulate_event(wheel(f32::from(first.left()) + 20., f32::from(first.top()) - 20., -30.));
+    assert_eq!((bounds(pane.cx, "chat-suggestion-0"), behind.moved(&mut pane)), (first, STILL));
+
+    let beside = (f32::from(first.right()) + 60., f32::from(first.top()) + 10.);
+    pane.cx.simulate_event(wheel(beside.0, beside.1, -30.));
+    assert_eq!(behind.moved(&mut pane), (-30., (0., 0.)), "beside the panel the transcript scrolls");
+    assert!(pane.cx.debug_bounds("chat-suggestion-0").is_some(), "and the list stays");
+    click_at(pane.cx, beside.0, beside.1);
+    assert!(pane.cx.debug_bounds("chat-suggestion-0").is_none(), "a click there puts it away");
+}
+
+#[gpui::test]
+fn the_prompt_library_scrolls_alone_over_a_window_out_of_reach(cx: &mut TestAppContext) {
+    // A low window: the panel has room for a few prompts.
+    let (mut pane, behind) = open_midway(cx, (900., 460.));
+    pane.cx.simulate_keystrokes("secondary-/");
+    assert_the_list_scrolls_in_its_panel(&mut pane, &behind, "completion");
+    // The pointer still picks: Enter inserts the prompt it is on.
+    let prompts = items(pane.cx, "completion");
+    assert!(prompts.len() > 3);
+    let second = bounds(pane.cx, "completion-1").center();
+    pane.cx.simulate_mouse_move(second, None, gpui::Modifiers::none());
+    pane.cx.simulate_keystrokes("enter");
+    let hovered = pane.widget.read_with(pane.cx, |c, cx| c.composer.read(cx).text().to_string());
+    type_text(&mut pane, "");
+    pane.cx.simulate_keystrokes("secondary-/");
+    click(pane.cx, "completion-1");
+    let clicked = pane.widget.read_with(pane.cx, |c, cx| c.composer.read(cx).text().to_string());
+    assert!(!hovered.is_empty() && hovered == clicked, "{hovered:?} {clicked:?}");
+
+    type_text(&mut pane, "");
+    pane.cx.simulate_keystrokes("secondary-/");
+    assert_the_window_behind_is_out_of_reach(&mut pane, &behind, ChatWidget::is_prompt_library_open);
+}
+
+#[gpui::test]
+fn the_delivery_panel_scrolls_alone_over_a_window_out_of_reach(cx: &mut TestAppContext) {
+    let (mut pane, _) = open_midway(cx, (900., 460.));
+    pane.cx.simulate_keystrokes("secondary-shift-d");
+    // A paused queue with a few drafts: more than the panel has room for.
+    click(pane.cx, "queue-toggle");
+    click(pane.cx, "queue-close");
+    for text in ["one", "two", "three", "four"] {
+        type_text(&mut pane, text);
+        assert!(pane.widget.update(pane.cx, |c, cx| c.send_from_composer(cx)));
+        pane.cx.run_until_parked();
+    }
+    let behind = midway(&mut pane);
+    pane.cx.simulate_keystrokes("secondary-shift-d");
+    assert_the_list_scrolls_in_its_panel(&mut pane, &behind, "queue-delete");
+    assert_the_window_behind_is_out_of_reach(&mut pane, &behind, ChatWidget::is_delivery_open);
+}
+
+#[gpui::test]
+fn each_list_of_the_model_picker_scrolls_alone_over_a_window_out_of_reach(cx: &mut TestAppContext) {
+    // So low that the dock itself could scroll, and no list of the picker fits.
+    let (mut pane, behind) = open_midway(cx, (900., 230.));
+    pane.cx.simulate_keystrokes("secondary-shift-m");
+    // Once for the favorites, twice for every model.
+    click(pane.cx, "favorites");
+    click(pane.cx, "favorites");
+    let rest = |cx: &mut VisualTestContext, moving: &str| {
+        ["choose-model", "model-account", "effort"].iter().filter(|p| **p != moving).map(|p| items(cx, p)).collect::<Vec<_>>()
+    };
+    for list in ["choose-model", "model-account", "effort"] {
+        let others = rest(pane.cx, list);
+        assert_the_list_scrolls_in_its_panel(&mut pane, &behind, list);
+        assert_eq!(rest(pane.cx, list), others, "the other two lists do not move with `{list}`");
+    }
+    assert_the_window_behind_is_out_of_reach(&mut pane, &behind, ChatWidget::is_model_picker_open);
+}
+
+/// The button that opened the picker is behind the dim like the rest: pressing it again closes the picker, once.
+#[gpui::test]
+fn the_button_of_the_model_picker_closes_it_again(cx: &mut TestAppContext) {
+    let (pane, _) = open_midway(cx, (900., 700.));
+    let is_open = |cx: &mut VisualTestContext| pane.widget.read_with(cx, |c, _| c.is_model_picker_open());
+    click(pane.cx, "model-picker");
+    assert!(is_open(pane.cx));
+    click(pane.cx, "model-picker");
+    assert!(!is_open(pane.cx), "closed, and not opened anew by the same press");
+    click(pane.cx, "model-picker");
+    assert!(is_open(pane.cx));
 }
