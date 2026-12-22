@@ -11,6 +11,8 @@
 //! * **The timer**: one task looks at the wall clock at least every 30 s (the monotonic clock stops while the Mac
 //!   sleeps, so never one long sleep until the reset) and resumes holds at `until + 60 s`, 2 s apart per agent.
 //!   Quiesce wins: nothing resumes while mlcd waits to restart.
+//! * **Early resets** (`early`): a reading that shows room in the window an account waits for ends the wait at once, and
+//!   an account that waits is asked now and then, so that somebody sees it.
 //! * **Caps** (`caps`): per agent, per swarm (a spawn tree), and a default.
 //!
 //! The clock is the wall clock plus an offset that only the tests move ([`testing`]).
@@ -23,7 +25,7 @@ use mlc_agent::HoldRequest;
 use mlc_protocol::keys::DEFAULT_KEY;
 use mlc_protocol::lifecycle::Lifecycle;
 use mlc_protocol::reasoning::ModelPrice;
-use mlc_protocol::usage::{AgentUsage, CostSource, HoldReason, MeterSource, SUBSCRIPTION, SpendCaps, UsageHold, UsageMeter, UsageReport, UsageStatus};
+use mlc_protocol::usage::{AgentUsage, CostSource, HoldReason, MeterSource, SUBSCRIPTION, SpendCaps, UsageHold, UsageMeter, UsageReport, UsageStatus, UsageWindow};
 use mlc_protocol::*;
 use parking_lot::{Mutex, MutexGuard};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -33,6 +35,7 @@ use std::time::Duration;
 
 mod book;
 mod caps;
+mod early;
 mod holds;
 
 pub(crate) use holds::{came_online, goes_on, park};
@@ -83,6 +86,10 @@ struct Inner {
     resumed: HashMap<Key, (u64, u8)>,
     /// A pause-on-warning the owner ended: not placed again for that account before this time (the window's reset).
     dismissed: HashMap<Key, u64>,
+    /// When each waiting account was last asked whether it still has to wait ([`early`]).
+    looked: HashMap<Key, u64>,
+    /// Accounts that are being asked now.
+    looking: HashSet<Key>,
     /// The active key slot of each API-key provider (forgotten when its keys change).
     slots: HashMap<ProviderId, String>,
     /// What the last `AgentUpserted` of each agent said.
@@ -340,10 +347,8 @@ pub(crate) async fn record_meter(core: &Arc<Core>, agent: AgentId, meter: UsageM
             }
         }
         UsageMeter::Windows { windows } => {
-            let report = book::merge_windows(&mut inner(core), key.clone(), windows, now(core));
-            if let Some(r) = report {
-                core.publish(Event::UsageChanged(r));
-            }
+            book_windows(core, &key, windows.clone());
+            early::read(core, &key, &windows, None);
             check_pause(core, &key).await;
         }
         UsageMeter::Unknown { note, .. } => {
@@ -352,6 +357,14 @@ pub(crate) async fn record_meter(core: &Arc<Core>, agent: AgentId, meter: UsageM
                 core.publish(Event::UsageChanged(r));
             }
         }
+    }
+}
+
+/// The windows of a subscription as the provider just gave them: booked, and told to clients when they are news.
+fn book_windows(core: &Core, key: &Key, windows: Vec<UsageWindow>) {
+    let report = book::merge_windows(&mut inner(core), key.clone(), windows, now(core));
+    if let Some(r) = report {
+        core.publish(Event::UsageChanged(r));
     }
 }
 
@@ -494,7 +507,7 @@ async fn set_pause(core: &Arc<Core>, on: bool, at_pct: Option<u8>) -> RpcResult<
         for key in paused {
             list.extend(holds::end_account(core, &key, true));
         }
-        holds::spawn_resumes(core, list, true);
+        holds::spawn_resumes(core, list, holds::Ended::Owner);
     }
     Ok(())
 }
@@ -550,8 +563,9 @@ fn status(core: &Arc<Core>, agent: Option<AgentId>) -> RpcResult<UsageStatus> {
 }
 
 /// `RefreshUsage`: OpenRouter's `/key` (credits left and the limit) is the one endpoint asked; the other providers'
-/// numbers come with their turns.
+/// numbers come with their turns. A subscription whose agents wait is asked in the background whether they still have to.
 async fn refresh(core: &Arc<Core>, provider: Option<ProviderId>) -> RpcResult<()> {
+    early::look(core, provider.as_ref(), true);
     if !provider.as_ref().is_none_or(|p| *p == ProviderId::OpenRouter) {
         return Ok(());
     }
@@ -629,7 +643,8 @@ async fn tick(core: &Arc<Core>) -> Duration {
                 list.push(a);
             }
         }
-        holds::spawn_resumes(core, list, false);
+        holds::spawn_resumes(core, list, holds::Ended::Reset);
+        early::look(core, None, false);
     }
     book_pending(core).await;
     let now = self::now(core);
