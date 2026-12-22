@@ -661,8 +661,15 @@ impl ChatWidget {
                     }))
                     .child(glyph(if open { icons::CARET_DOWN } else { icons::CARET_RIGHT }).text_color(muted))
                     .child(glyph(icons::SPAWN).text_color(accent))
-                    .child(div().flex_none().max_w(relative(0.4)).min_w_0().child(Label::new(w.name.clone()).bold().small().truncate()))
-                    .child(div().flex_1().min_w_0().child(Label::new(words).color(color).size(small).truncate()))
+                    // In a narrow pane the phase would be three letters: the name takes its place, and the list says it.
+                    .map(|d| {
+                        let name = Label::new(w.name.clone()).bold().small().truncate();
+                        if narrow && running {
+                            return d.child(div().flex_1().min_w_0().child(name));
+                        }
+                        d.child(div().flex_none().max_w(relative(0.4)).min_w_0().child(name))
+                            .child(div().flex_1().min_w_0().child(Label::new(words).color(color).size(small).truncate()))
+                    })
                     .child(div().flex_none().child(Label::muted(count).size(small)))
                     .child(div().flex_none().child(Label::faint(time).size(small)))
                     .children(cost.map(|c| div().flex_none().child(Label::faint(c).size(small)))),
