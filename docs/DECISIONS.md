@@ -1827,3 +1827,12 @@ Taken while the parts were put together:
      identity in Basic, Moderate and High, for chat agents and Claude Code alike. It names what counts as a hack, so a
      model can check itself, and what to do instead: say that the clean way is bigger or impossible, and ask. The
      prompt ceilings of 236 rise by 140 tokens for it.
+418. **An uncertain place is no question, an uncertain program is** (2026-12-22, ruling of the owner's coordinator for
+     full-auto and workspace-write). The sandbox bounds writes by the real path, so a `cd` or path the policy cannot
+     resolve, a link to a working copy of the same project and running in one pass while it encloses the command;
+     without a sandbox and in read-only mode they are judged as before. Programs whose name is certain and only the
+     folder unknown (`"$M/bin/python"`, `"$(command -v node)"`) are judged by the name, and so are the locks. Replaying
+     the 6,983 commands: 219 questions became 139 (of the 366 once asked, 104 became 49), and nothing else changed.
+419. **Here-docs are read by the shell's rule, before the grammar** (2026-12-22). tree-sitter-bash ended the body of
+     `<<'E'` at any line that begins with `E`, so in a Python script with `EPS = 1` the next `dd = 2` was the disk tool
+     and refused. `mlc-policy/src/heredoc.rs` cuts the bodies out first; what a shell reads is still judged as commands.

@@ -96,14 +96,6 @@ pub(crate) fn note(core: &Core) -> String {
     }
 }
 
-/// Seatbelt is used for ADK runners under the same switches as for `claude` (`cfg.sandbox`, `MLC_CLAUDE_SANDBOX`).
-fn sandboxed(cfg: &DaemonConfig) -> bool {
-    cfg.sandbox
-        && mlc_policy::sandbox::sandbox_available()
-        && std::env::var(mlc_claude_code::CLAUDE_SANDBOX_ENV).map(|v| v != "0").unwrap_or(true)
-        && Path::new(mlc_claude_code::sandbox::SANDBOX_EXEC).exists()
-}
-
 /// A path as an SBPL string literal.
 fn sbpl_str(p: &Path) -> String {
     let s = p.to_string_lossy();
@@ -217,7 +209,7 @@ pub(crate) fn backend(cfg: &DaemonConfig, auth: &AuthManager, cloud: Option<&Bac
     let adc = auth.google_adc();
     let source = adc.clone();
     let mut inner = AdkBackend::new(paths(cfg), move || google_env(&source));
-    if sandboxed(cfg) {
+    if cfg.enclosed() {
         inner = inner.sandbox(sandbox_wrapper(cfg, adc));
     }
     let cloud = match cloud {

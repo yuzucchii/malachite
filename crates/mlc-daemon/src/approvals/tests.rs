@@ -120,7 +120,7 @@ fn every_prompt_recommends_an_option() {
     // Asked in Workspace-write, allowed in Full-auto: Allow once.
     assert_eq!(rec(cmd("docker ps")), Recommended::AllowOnce);
     // Strict (asked even in Full-auto): Deny.
-    assert!(matches!(rec(cmd("ln -s \"$X/y\" z")), Recommended::Deny { .. }));
+    assert!(matches!(rec(cmd("ln -s \"$X\" z")), Recommended::Deny { .. }));
     assert!(matches!(rec(PermissionSubject::WriteOutside { path: "/etc/hosts".into() }), Recommended::Deny { .. }));
     assert!(matches!(rec(PermissionSubject::Network { host: "example.com".into() }), Recommended::Deny { .. }));
     assert!(matches!(rec(PermissionSubject::Tool { name: "schedule_add".into(), input: json!({}) }), Recommended::Deny { .. }));
@@ -174,9 +174,9 @@ async fn a_timeout_takes_the_recommended_option() {
     f.set(settings::APPROVALS_DETACH_AFTER, json!("never")).await.unwrap();
     f.set(settings::APPROVALS_TIMEOUT, json!("30 minutes")).await.unwrap();
     let ask = f.ask("docker ps");
-    let strict = f.ask("ln -s \"$X/y\" z");
+    let strict = f.ask("ln -s \"$X\" z");
     let a = f.pending_card("docker ps").await;
-    let s = f.pending_card("ln -s \"$X/y\" z").await;
+    let s = f.pending_card("ln -s \"$X\" z").await;
     assert!(a.deadline_ms.is_some_and(|d| d >= now_ms() + 29 * MIN));
     crate::plans::ask_user(&f.core, &f.ctx, form()).unwrap();
     let plan = crate::plans::submit_plan(&f.core, &f.ctx, plan_input()).await.unwrap();
@@ -192,8 +192,8 @@ async fn a_timeout_takes_the_recommended_option() {
     assert!(stored.decided_by_timeout && matches!(stored.resolution, PermissionResolution::Allowed { .. }));
     assert!(f.core.store.get_permission(s.id).unwrap().unwrap().decided_by_timeout);
     // A timeout's denial is never remembered: the same request makes a new card.
-    let again = f.ask("ln -s \"$X/y\" z");
-    f.pending_card("ln -s \"$X/y\" z").await;
+    let again = f.ask("ln -s \"$X\" z");
+    f.pending_card("ln -s \"$X\" z").await;
     again.abort();
 
     let ds = f.decisions();
