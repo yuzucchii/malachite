@@ -99,6 +99,7 @@ struct Fx {
     cat: CategoryId,
     boss: AgentInfo,
     swarm: Arc<Swarm>,
+    cfg: DaemonConfig,
     _home: tempfile::TempDir,
 }
 
@@ -132,11 +133,22 @@ impl Fx {
         cfg.swarm.crashed = Duration::from_millis(100);
         cfg.swarm.gather = Duration::from_millis(300);
         set(&mut cfg);
-        let d = Daemon::start(cfg).await.unwrap();
+        let d = Daemon::start(cfg.clone()).await.unwrap();
         let c = Client::connect(d.socket_path(), "room").await.unwrap();
         let Response::Category(cat) = c.call(Request::CreateCategory { name: "demo".into(), root }).await.unwrap() else { panic!() };
         let boss = agent(&c, cat.id, "boss", Some(PRAGMA)).await;
-        Fx { d, c, cat: cat.id, boss, swarm, _home: home }
+        Fx { d, c, cat: cat.id, boss, swarm, cfg, _home: home }
+    }
+
+    /// mlcd stops and starts again.
+    async fn restart(self) -> Fx {
+        let Fx { d, c, cat, boss, swarm, cfg, _home } = self;
+        drop(c);
+        d.shutdown().await;
+        drop(d);
+        let d = Daemon::start(cfg.clone()).await.unwrap();
+        let c = Client::connect(d.socket_path(), "room").await.unwrap();
+        Fx { d, c, cat, boss, swarm, cfg, _home }
     }
 
     async fn set(&self, key: &str, value: Value) { self.c.call(Request::SetSetting { key: key.into(), value }).await.unwrap(); }
@@ -309,6 +321,24 @@ async fn builds_take_turns_and_the_owners_agents_do_not_wait() {
     f.ends_done(5).await;
 }
 
+/// Claude Code asks before it runs a command: the answer comes when it may build. A turn it never used comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claude_code_waits_for_its_turn_in_the_answer() {
+    let f = Fx::start(Swarm::default(), |_| {}).await;
+    f.set(settings::PRAGMA_BUILDS, json!(1)).await;
+    f.run(2).await;
+    let w = f.until("both work", |w| running(w) == 2).await;
+    let agents: Vec<AgentId> = w.tasks().filter_map(|t| t.agent).collect();
+    let ask = |agent: AgentId, command: &'static str| f.c.call(Request::AuthorizeTool { agent, name: "Bash".into(), input: json!({"command": command}) });
+    let allowed = |r: Result<Response, _>| matches!(r, Ok(Response::Authorization { allow: true, .. }));
+    let began = Instant::now();
+    assert!(allowed(ask(agents[0], "cargo build").await) && allowed(ask(agents[1], "ls").await));
+    assert!(began.elapsed() < Duration::from_secs(5));
+    let (second, _) = tokio::join!(ask(agents[1], "cargo test"), f.until("the second waits", |w| w.tasks().filter(|t| t.note.is_some()).count() == 1));
+    assert!(allowed(second) && began.elapsed() > Duration::from_secs(5), "it did not wait: {:?}", began.elapsed());
+    f.ends_done(2).await;
+}
+
 // ───────────────────────────────── a provider that does not answer ─────────────────────────────────
 
 /// Eight agents lose their provider. One of them tries again now and then; when it is answered all go on. No task has
@@ -337,6 +367,22 @@ async fn an_outage_is_waited_out_by_one_probe_at_a_time() {
     *f.swarm.broken.lock().unwrap() = None;
     f.until("all eight work", |w| running(w) == 8 && w.waiting.is_none()).await;
     f.ends_done(8).await;
+}
+
+/// mlcd restarts during an outage: it is still one, nobody is brought back all at once, and it ends as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outage_survives_a_restart() {
+    let swarm = Swarm { broken: Mutex::new(Some("API Error: 529 overloaded".into())), command: Some(json!({"command": "echo $TASK"})), ..Swarm::default() };
+    let f = Fx::start(swarm, |c| c.swarm.probe_after_ms = |_| 2_000).await;
+    f.run(4).await;
+    f.until("it waits for the provider", |w| w.waiting.as_ref().is_some_and(|w| w.kind == WaitKind::Provider)).await;
+    let f = f.restart().await;
+    let before = f.swarm.refused();
+    tokio::time::sleep(Duration::from_millis(3_000)).await;
+    assert!(f.swarm.refused() <= before + 2, "{} requests after the restart", f.swarm.refused() - before);
+    *f.swarm.broken.lock().unwrap() = None;
+    f.until("all four work", |w| running(w) == 4 && w.waiting.is_none()).await;
+    f.ends_done(4).await;
 }
 
 /// A key that is refused: it pauses at once, for the owner. When he has set it right the same agents go on.
