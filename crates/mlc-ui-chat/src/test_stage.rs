@@ -25,6 +25,8 @@ pub(crate) struct Stage {
     pub mock: MockSource,
     answers: Mutex<Vec<Answer>>,
     seen: Mutex<Vec<Request>>,
+    /// The connection is the test's own ([`start_with_a_line`]): the store hears nothing else.
+    line: Option<Mutex<Vec<futures::channel::mpsc::UnboundedSender<SourceEvent>>>>,
 }
 
 impl DataSource for Stage {
@@ -36,7 +38,13 @@ impl DataSource for Stage {
             None => self.mock.call(request),
         }
     }
-    fn events(&self) -> futures::channel::mpsc::UnboundedReceiver<SourceEvent> { self.mock.events() }
+    fn events(&self) -> futures::channel::mpsc::UnboundedReceiver<SourceEvent> {
+        let Some(line) = &self.line else { return self.mock.events() };
+        let (ours, theirs) = futures::channel::mpsc::unbounded();
+        ours.unbounded_send(SourceEvent::Connection(ConnectionState::Connected)).unwrap();
+        line.lock().unwrap().push(ours);
+        theirs
+    }
     fn connection_state(&self) -> ConnectionState { self.mock.connection_state() }
     fn name(&self) -> &'static str { "stage" }
     fn daemon_build(&self) -> Option<BuildInfo> { self.mock.daemon_build() }
@@ -59,16 +67,28 @@ impl Stage {
         });
     }
 
+    /// The connection to the daemon is lost ([`start_with_a_line`]).
+    pub fn cut(&self) {
+        for store in self.line.as_ref().expect("a stage with a line").lock().unwrap().iter() {
+            store.unbounded_send(SourceEvent::Connection(ConnectionState::Disconnected { error: "mlcd is down".into() })).unwrap();
+        }
+    }
+
     /// How many requests so far `f` says yes to.
     pub fn count(&self, f: impl Fn(&Request) -> bool) -> usize { self.seen.lock().unwrap().iter().filter(|r| f(r)).count() }
 }
 
 /// A store on a fresh [`Stage`], with everything a widget needs installed.
-pub(crate) fn start(cx: &mut TestAppContext) -> (Entity<AppStore>, Arc<Stage>) {
+pub(crate) fn start(cx: &mut TestAppContext) -> (Entity<AppStore>, Arc<Stage>) { start_on(cx, None) }
+
+/// [`start`], with a connection that the test can cut. The store gets no events.
+pub(crate) fn start_with_a_line(cx: &mut TestAppContext) -> (Entity<AppStore>, Arc<Stage>) { start_on(cx, Some(Mutex::default())) }
+
+fn start_on(cx: &mut TestAppContext, line: Option<Mutex<Vec<futures::channel::mpsc::UnboundedSender<SourceEvent>>>>) -> (Entity<AppStore>, Arc<Stage>) {
     // SAFETY: every test of this binary sets the same value; the mock source never writes there.
     unsafe { std::env::set_var("MLC_HOME", std::env::temp_dir().join("mlc-ui-chat-unit-home")) };
     let mock = MockSource::with_options(MockOptions { word_delay: Duration::ZERO, seed_demo: true, permission_every: 0 });
-    let stage = Arc::new(Stage { mock, answers: Mutex::new(Vec::new()), seen: Mutex::new(Vec::new()) });
+    let stage = Arc::new(Stage { mock, answers: Mutex::new(Vec::new()), seen: Mutex::new(Vec::new()), line });
     let store = cx.update(|cx| {
         mlc_ui_theme::init(cx);
         mlc_ui_kit::init(cx);

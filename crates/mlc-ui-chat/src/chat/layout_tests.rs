@@ -7,8 +7,9 @@ use mlc_ui_kit::sweep::{Findings, Region, Rig, TOL, mount_pane, sizes};
 use mlc_ui_kit::test_scene::{a11y_on, pause, wheel};
 
 use super::scroll_tests::{decision, lines, plan, request, row_in_view};
+use super::toolbar::{HELD_STATUS_SELECTOR, HOLD_METER_SELECTOR};
 use super::*;
-use crate::test_stage::{Script, Stage, across, agent, compare_frames, controls, flick, leak, pump, start, text};
+use crate::test_stage::{Script, Stage, across, agent, compare_frames, controls, flick, leak, pump, start, start_with_a_line, text};
 
 const WIDTHS: [f32; 9] = [1400., 1000., 700., 540., 520., 440., 400., 352., 320.];
 const HEIGHTS: [f32; 9] = [900., 700., 500., 420., 400., 330., 270., 230., 200.];
@@ -40,11 +41,16 @@ struct Look {
     queue: bool,
     /// The Trajectory tab.
     trajectory: bool,
+    /// The agent runs a model without facts, with its thinking turned off: the longest the model button says.
+    thinking: bool,
+    /// The connection to the daemon is lost.
+    offline: bool,
 }
 
 /// A stage with everything a [`Look`] needs; [`Set::mount`] shows it.
 struct Set {
     store: Entity<AppStore>,
+    stage: Arc<Stage>,
     agent: AgentInfo,
     look: Look,
     /// Keeps the room's history when a chat goes: the store would announce that it let go of it, and the window would draw
@@ -54,7 +60,7 @@ struct Set {
 
 impl Set {
     fn new(cx: &mut TestAppContext, look: Look) -> Self {
-        let (store, stage) = start(cx);
+        let (store, stage) = if look.offline { start_with_a_line(cx) } else { start(cx) };
         // The seeded project: Quill's branch waits to be merged, Bolt has spent $4.62.
         let a = agent(&store, cx, if look.merge { "Quill" } else if look.cap { "Bolt" } else { "Atlas" });
         let mut s = Script::new(a.category, a.room);
@@ -72,6 +78,11 @@ impl Set {
             stage.mock.set_hold(a.id, Some(UsageHold::new(ProviderId::Xai, "default", HoldReason::SpendCap, now_ms())));
             pump(cx, |cx| store.read_with(cx, |s, _| s.usage.loaded && s.cap_of(a.id) == Some(4_000_000)));
         }
+        if look.thinking {
+            let spec = AgentSpec { model: "a-model-that-no-list-knows".into(), reasoning_effort: Some("none".into()), ..a.spec.clone() };
+            stage.mock.emit(Event::AgentUpserted(AgentInfo { spec, ..a.clone() }));
+            pump(cx, |cx| store.read_with(cx, |s, _| s.agents[&a.id].spec.reasoning_effort.is_some()));
+        }
         if look.hold {
             let mut h = UsageHold::new(ProviderId::OpenAi, SUBSCRIPTION, HoldReason::LimitReached, now_ms());
             h.window = Some("5-hour".into());
@@ -83,7 +94,7 @@ impl Set {
             store.read_with(cx, |s, _| s.pending_decisions_in(a.room).len() == look.cards && s.is_held(a.id) == (look.hold || look.cap) && s.permissions.values().filter(|p| p.agent == a.id).count() >= look.asks)
         });
         let interest = store.update(cx, |s, cx| s.watch_room(a.room, cx));
-        Self { store, agent: a, look, _interest: interest }
+        Self { store, stage, agent: a, look, _interest: interest }
     }
 
     /// What the daemon answers.
@@ -170,6 +181,10 @@ impl Set {
         })
         .unwrap();
         pump(rig.cx, |cx| chat.read_with(cx, |c, _| !c.pending_attachments().iter().any(|a| a.state == AttachmentState::Uploading)).unwrap());
+        if look.offline {
+            self.stage.cut();
+            pump(rig.cx, |cx| self.store.read_with(cx, |s, _| !s.connection.is_connected()));
+        }
         a11y_on(rig.cx);
         rig.resize(1001., 700.);
         rig.resize(1000., 700.);
@@ -182,7 +197,7 @@ const SECTIONS: [&str; 4] = [TRANSCRIPT, "chat-waiting", "chat-notes", "chat-com
 const TRANSCRIPT: &str = "chat-transcript";
 const WAITING: [&str; 3] = ["chat-merges", PENDING_CARDS_SELECTOR, "chat-loose"];
 /// The controls under the text, left to right.
-const CONTROLS: [&str; 6] = ["chat-attach", "prompt-button", "chat-mode", "chat-tokens", "model-picker", "chat-send"];
+const CONTROLS: [&str; 7] = ["chat-attach", "prompt-button", "chat-mode", "chat-tokens", "chat-offline", "model-picker", "chat-send"];
 /// What the model button holds, left to right.
 const MODEL: [&str; 4] = ["model-icon", "model-name", "model-effort", "model-account"];
 
@@ -226,9 +241,13 @@ fn check(rig: &mut Rig, case: &str, found: &mut Findings) {
     found.stacked(case, &inner);
     for part in &inner {
         found.inside(case, part, &card);
+        found.check("height", part.height() >= 20., || format!("{case}: {} has no room for a line ({:.1} px)", part.describe(), part.height()));
     }
+    let short = root.height() < COMPACT_HEIGHT;
     let field = get(rig, "chat-field");
-    found.check("field", field.height() >= 20., || format!("{case}: {} has no room for a line ({:.1} px)", field.describe(), field.height()));
+    found.check("field", field.height() >= if short { 24. } else { 42. } - TOL, || format!("{case}: {} is low ({:.1} px)", field.describe(), field.height()));
+    let under = composer.bottom() - card.bottom();
+    found.check("box", (under - if short { 8. } else { 20. }).abs() <= TOL, || format!("{case}: {under:.1} px are left under {}", card.describe()));
 
     // The row of controls, and what the model button holds.
     let under = get(rig, "chat-controls");
@@ -243,6 +262,8 @@ fn check(rig: &mut Rig, case: &str, found: &mut Findings) {
         for r in &model {
             across(found, case, r, &button);
         }
+        let name = get(rig, "model-name");
+        found.check("name", name.width() >= 20., || format!("{case}: {} shows nothing of the name", name.describe()));
     }
 
     let editor = rig.regions(&["chat-cap-field", "chat-cap-save", "chat-cap-close"]);
@@ -277,7 +298,22 @@ fn check(rig: &mut Rig, case: &str, found: &mut Findings) {
     }
 }
 
-const PLAIN: Look = Look { cards: 0, asks: 0, merge: false, draft: 0, files: 0, said: false, hold: false, cap: false, confirm: false, steps: false, queue: false, trajectory: false };
+const PLAIN: Look = Look {
+    cards: 0,
+    asks: 0,
+    merge: false,
+    draft: 0,
+    files: 0,
+    said: false,
+    hold: false,
+    cap: false,
+    confirm: false,
+    steps: false,
+    queue: false,
+    trajectory: false,
+    thinking: false,
+    offline: false,
+};
 
 fn looks() -> Vec<(&'static str, Look)> {
     vec![
@@ -295,6 +331,8 @@ fn looks() -> Vec<(&'static str, Look)> {
         ("steps", Look { steps: true, ..PLAIN }),
         ("everything", Look { cards: 5, asks: 2, merge: true, draft: 16, files: 6, said: true, hold: true, steps: true, queue: true, ..PLAIN }),
         ("trajectory", Look { trajectory: true, ..PLAIN }),
+        ("thinking", Look { thinking: true, ..PLAIN }),
+        ("offline", Look { offline: true, ..PLAIN }),
     ]
 }
 
@@ -307,7 +345,9 @@ fn the_parts_of_the_chat_stay_apart_and_in_the_pane_at_every_size(cx: &mut TestA
             let set = Set::new(cx, look);
             cx.set_global(mlc_ui_theme::Theme::desktop(zoom, false));
             let (mut rig, _chat) = set.mount(cx);
-            assert_eq!((look.cap, look.confirm), (rig.region("chat-cap-field").is_some(), rig.region("chat-confirm-off").is_some()), "{name}: it shows what it says");
+            for (shown, part) in [(look.cap, "chat-cap-field"), (look.confirm, "chat-confirm-off"), (look.offline, "chat-offline"), (look.files > 0, "chat-files"), (look.thinking, "model-effort")] {
+                assert!(!shown || rig.region(part).is_some(), "{name}: it shows `{part}`");
+            }
             for (w, h) in sizes(&WIDTHS, &HEIGHTS) {
                 rig.resize(w, h);
                 check(&mut rig, &format!("{name} zoom {zoom} {w}x{h}"), &mut found);
@@ -429,6 +469,32 @@ fn the_next_steps_do_not_chase_the_end_of_the_transcript(cx: &mut TestAppContext
     rig.cx.simulate_event(wheel(500., 200., 400.));
     rig.cx.run_until_parked();
     assert!(rig.region("next-step-0").is_none() && rig.region(JUMP_SELECTOR).is_some());
+}
+
+/// What the row of controls gives up as the pane gets narrower. The token count and the name of the mode go before "Not
+/// connected" is cut, and the model's name is down to its first letters before the effort is.
+#[gpui::test]
+fn the_row_of_controls_gives_up_what_matters_least_first(cx: &mut TestAppContext) {
+    for (look, part) in [(Look { offline: true, ..PLAIN }, "chat-offline"), (Look { thinking: true, ..PLAIN }, "model-effort")] {
+        let set = Set::new(cx, look);
+        let (mut rig, _chat) = set.mount(cx);
+        rig.resize(COMPACT_WIDTH - 1., 700.);
+        let width = |rig: &mut Rig, part: &str| rig.region(part).map_or(0., |r| r.width());
+        let (whole, icon_alone) = (width(&mut rig, part), 50.);
+        assert!(whole > 60. && width(&mut rig, "chat-mode") > icon_alone, "{look:?}: a pane with room for all of it");
+        let (mut named, mut cut) = (0, 0);
+        for w in (320..COMPACT_WIDTH as i32).step_by(4) {
+            rig.resize(w as f32, 700.);
+            let (shown, mode, name) = (width(&mut rig, part), width(&mut rig, "chat-mode"), width(&mut rig, "model-name"));
+            named += usize::from(mode > icon_alone);
+            if shown < whole - TOL {
+                cut += 1;
+                assert!(mode < icon_alone && rig.region("chat-tokens").is_none(), "{w}: `{part}` has {shown} of {whole} px next to a mode of {mode}");
+                assert!(look.offline || name < 27., "{w}: `{part}` has {shown} of {whole} px next to a name of {name}");
+            }
+        }
+        assert!(named > 0 && cut > 0, "{look:?}: both happen, {named} and {cut}");
+    }
 }
 
 /// What waits for the owner and what was said give way in a short pane, and what is out of view is a flick of the wheel
@@ -621,8 +687,10 @@ fn the_suggestions_fit_between_the_box_and_the_edge_of_the_pane(cx: &mut TestApp
             found.inside(&case, &panel, &root);
             found.stacked(&case, &[panel.clone(), card.clone()]);
             across(&mut found, &case, &panel, &card);
-            let line = rig.region("chat-suggestion-0").expect("the first command is drawn");
-            found.inside(&case, &line, &panel);
+            // The highlighted command is in view: what is over and under the list leaves it room for a line.
+            let (line, list) = (rig.region("chat-suggestion-0").expect("the first command is drawn"), rig.region("chat-suggestions-list").unwrap());
+            found.inside(&case, &line, &list);
+            found.inside(&case, &list, &panel);
             let dim = rig.region("suggestions-dim").expect("the transcript is dimmed");
             found.check("dim", (dim.bottom() - card.top()).abs() <= 1.5 && dim.top() <= 0. && dim.left() <= 0. && dim.right() >= w, || format!("{case}: {} over {}", dim.describe(), card.describe()));
         }
@@ -660,13 +728,17 @@ fn mount_beside<'a>(cx: &'a mut TestAppContext, set: &Set, share: f32) -> (Rig<'
 #[gpui::test]
 fn the_tools_in_the_header_follow_the_width_in_the_same_frame(cx: &mut TestAppContext) {
     let set = Set::new(cx, Look { hold: true, ..PLAIN });
-    let tools = |rig: &mut Rig| rig.regions(&[ROOM_INFO_SELECTOR, "chat-status-held", "chat-hold-meter", "chat-root"]);
+    let tools = |rig: &mut Rig| rig.regions(&[ROOM_INFO_SELECTOR, HELD_STATUS_SELECTOR, HOLD_METER_SELECTOR, "chat-root"]);
     let mut found = Findings::default();
     for (from, to) in [(1400., 900.), (900., 1400.), (1400., 760.)] {
         let settled = {
             let (mut rig, _) = mount_beside(cx, &set, 0.6);
             rig.resize(from, 700.);
             rig.resize(to, 700.);
+            // A glyph in a narrow pane; words, and the meter, in a wide one. (In between the words do not fit the header and
+            // the dock leaves all of it out.)
+            let (pane, info, meter) = (rig.region("chat-root").unwrap().width(), rig.region(ROOM_INFO_SELECTOR).map(|r| r.width()), rig.region(HOLD_METER_SELECTOR).is_some());
+            assert!(if pane < COMPACT_WIDTH { info.is_some_and(|w| w < 20.) && !meter } else { pane < 800. || info.is_some_and(|w| w > 60.) && meter }, "{pane}: {info:?} {meter}");
             tools(&mut rig)
         };
         let (mut rig, _) = mount_beside(cx, &set, 0.6);

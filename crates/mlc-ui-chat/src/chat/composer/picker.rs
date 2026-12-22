@@ -1053,10 +1053,11 @@ impl ChatWidget {
         let account = account.filter(|_| !compact);
         let (side, gap) = (px(if compact { 3. } else { 7. }), px(5.));
         let text_size = if compact { t.metrics.text_sm } else { t.metrics.text_base };
+        // The name and the account give way first, then the effort; the first letters of the name stay.
+        let letters = (text_size * 2.).min(text_width(name, text_size, FontWeight::SEMIBOLD, w));
         let least = [
             Some(px(2.) + side * 2. + px(if multi_account(&a.spec.provider, &list, mock) { ACCOUNT_MARK } else { MARK })),
-            // The first letters of the model's name.
-            Some(gap + text_size * 2.),
+            Some(gap + letters),
             effort.as_ref().map(|effort| gap + text_width(effort, text_size, FontWeight::MEDIUM, w)),
             fast.then(|| gap + px(14.)),
             // The rule before the account, and the first letter of its name.
@@ -1066,8 +1067,6 @@ impl ChatWidget {
         let button = control("model-picker", format!("Choose model and reasoning · {detail}"), cx)
             .min_w_0()
             .flex_shrink_1()
-            .overflow_hidden()
-            .justify_start()
             .h(px(34.))
             .px(side)
             .gap(gap)
@@ -1080,14 +1079,23 @@ impl ChatWidget {
             .aria_expanded(open)
             .when(open, |d| d.bg(c.selected))
             .child(icon_of_account.debug_selector(|| "model-icon".into()))
-            .child(div().debug_selector(|| "model-name".into()).min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(c.text).child(name.to_owned()))
+            .child(
+                div()
+                    .debug_selector(|| "model-name".into())
+                    .flex_shrink(budget::GIVES_WAY)
+                    .min_w(letters)
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c.text)
+                    .child(name.to_owned()),
+            )
             .when_some(effort, |d, effort| {
-                d.child(div().debug_selector(|| "model-effort".into()).flex_none().font_weight(FontWeight::MEDIUM).text_color(c.text_muted).child(effort))
+                d.child(div().debug_selector(|| "model-effort".into()).min_w_0().truncate().font_weight(FontWeight::MEDIUM).text_color(c.text_muted).child(effort))
             })
             .when(fast, |d| d.child(icon(ic::BOLT).text_color(c.warning).text_size(px(14.))))
             .when_some(account, |d, account| {
                 d.child(div().flex_none().w(px(1.)).h(px(13.)).mx(px(3.)).bg(c.border_strong))
-                    .child(div().debug_selector(|| "model-account".into()).min_w_0().max_w(px(96.)).truncate().text_size(t.metrics.text_sm).text_color(c.text_muted).child(account.label.clone()))
+                    .child(div().debug_selector(|| "model-account".into()).flex_shrink(budget::GIVES_WAY).min_w_0().max_w(px(96.)).truncate().text_size(t.metrics.text_sm).text_color(c.text_muted).child(account.label.clone()))
             })
             .on_click(cx.listener(|this, ev: &ClickEvent, w, cx| {
                 let pointer = match ev {
