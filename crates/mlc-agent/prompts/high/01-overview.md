@@ -5,6 +5,7 @@ The desktop client is `malachite-ui` (GPUI 0.3, Rust). Everything on screen is a
 Crates (all under `crates/`), lowest layer first:
 
 * `mlc-ui-theme`: `Theme` global (`cx.theme()`), colors, metrics, fonts, Phosphor `icons`, `keys::label`, embedded assets.
+* `mlc-ui-scroll`: one wheel event moves one scroll container; depends on gpui only. Widgets use it as `mlc_ui_kit::scroll`.
 * `mlc-ui-kit`: components (Button, TextInput, Modal, Select, Tabs, CodeBlock, Markdown, `panel` helpers).
 * `mlc-ui-workspace`: `Widget` trait, `WidgetRegistry`, `Dock`, `LayoutSnapshot`, view launcher.
 * `mlc-ui-state`: `AppStore`, `StoreState`, `DataSource`, `DaemonSource`, `MockSource`; entities, no views.
@@ -12,7 +13,7 @@ Crates (all under `crates/`), lowest layer first:
 * `mlc-ui-app`: the `malachite` launcher and `malachite-ui` GUI: window, titlebar, settings pages, status bar, terminal drawer, the files / orchestration / approvals / outbox widgets, key bindings, default layout.
 
 Import rules, checked against the Cargo.toml files:
-* `theme <- kit <- {nav, chat, system, kdl}`; `workspace` depends only on theme; `state` depends on `mlc-protocol` and `mlc-client`, not on any UI crate (it holds entities, never views).
+* `theme <- kit <- {nav, chat, system, kdl}`; `workspace` depends only on theme and `mlc-ui-scroll` (scroll arbitration, a leaf on gpui that the kit re-exports as `scroll`); `state` depends on `mlc-protocol` and `mlc-client`, not on any UI crate (it holds entities, never views).
 * `nav`, `chat`, `system` and `kdl` never import each other. Two widgets that must cooperate talk through `AppStore` (shared state, `StoreEvent`s) or through a global the app installs (`WidgetTargets`, `ContextMenu`, `ExternalPanels`, `PanelShortcuts`, `LauncherCommands`, all wired in `crates/mlc-ui-app/src/lib.rs` `install_globals`).
 * `mlc-ui-app` is the only crate that knows them all. A new widget crate depends on theme, kit, workspace, state, protocol and nothing else of the UI.
 * UI crates never import core crates (`mlc-agent`, `mlc-store`, ...). The wire contract is `mlc-protocol` (additive changes only); only `mlc-ui-state` (and the launcher, for sub-zero) uses `mlc-client`.
