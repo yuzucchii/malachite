@@ -355,11 +355,14 @@ impl Run {
         }
     }
 
-    /// Wait until the workflow has ended and its orchestrator has answered the report.
+    /// Wait until the workflow has ended and its orchestrator has answered the report. (Other notices may follow the
+    /// answer: under a tight online cap it is turned off right after it.)
     async fn ended(&self, boss: &AgentInfo, name: &str) -> (WorkflowStatus, Peak) {
         let mut peak = Peak::default();
+        let head = format!("Workflow \"{name}\" (");
         self.until(&format!("the end of {name}"), &mut peak, async |r| {
-            r.workflow(name).await.is_some_and(|w| w.state.is_finished()) && r.history(boss.room).await.iter().rev().take_while(|m| m.author != Author::System).any(|m| m.text().contains("I have the report"))
+            r.workflow(name).await.is_some_and(|w| w.state.is_finished())
+                && r.history(boss.room).await.iter().skip_while(|m| m.author != Author::System || !m.text().starts_with(&head)).any(|m| m.author == Author::Agent(boss.id) && m.text().contains("I have the report"))
         })
         .await;
         (self.workflow(name).await.unwrap(), peak)
@@ -408,11 +411,13 @@ async fn forty_workers_sixteen_at_a_time_lose_nothing() {
     let r = Run::start(swarm.clone(), 400).await;
     r.room_for(40).await;
     let boss = r.boss("boss").await;
-    // 40 in one phase is over the contract's 16: refused in words the model can act on, and nothing starts.
-    swarm.plan("wide", plan("wide", &[names("w", 0, 40)]));
+    // One more in a phase than the contract allows: refused in words the model can act on (how many there are, how many
+    // there may be), and nothing starts.
+    let (most, wide) = (workflow::MAX_TASKS_PER_PHASE, workflow::MAX_TASKS_PER_PHASE + 1);
+    swarm.plan("wide", plan("wide", &[names("w", 0, wide)]));
     r.send(&boss, "run plan wide").await;
     let mut peak = Peak::default();
-    r.until("the refusal", &mut peak, async |r| r.history(boss.room).await.iter().any(|m| m.text().contains("40 tasks, at most 16 run in one phase"))).await;
+    r.until("the refusal", &mut peak, async |r| r.history(boss.room).await.iter().any(|m| m.author == Author::Agent(boss.id) && m.text().contains(&wide.to_string()) && m.text().contains(&format!("at most {most}")))).await;
     assert!(r.workflows().await.is_empty());
 
     let phases = [names("a", 0, 16), names("b", 0, 16), names("c", 0, 8)];

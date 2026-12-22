@@ -29,6 +29,7 @@ use mlc_protocol::*;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -180,6 +181,8 @@ struct Live {
     rec: Mutex<Record>,
     /// Look again now.
     wake: tokio::sync::Notify,
+    /// Its loop has returned.
+    ended: AtomicBool,
 }
 
 impl Live {
@@ -299,7 +302,7 @@ pub(crate) fn waiting_orchestrators(core: &Core) -> usize {
 pub(crate) async fn stopped(core: &Core) {
     let Some(s) = service(core) else { return };
     let end = std::time::Instant::now() + STOP_WAIT;
-    while !s.live.lock().is_empty() {
+    while s.live.lock().values().any(|l| !l.ended.load(Ordering::SeqCst)) {
         if std::time::Instant::now() > end {
             tracing::warn!("workflows: a step did not end within {STOP_WAIT:?}; mlcd stops all the same");
             return;
@@ -310,7 +313,7 @@ pub(crate) async fn stopped(core: &Core) {
 
 /// Register a stored workflow: from now on its workers report to it ([`takes`]).
 fn register(service: &Service, rec: Record) -> Arc<Live> {
-    let live = Arc::new(Live { id: rec.status.id.clone(), rec: Mutex::new(rec), wake: tokio::sync::Notify::new() });
+    let live = Arc::new(Live { id: rec.status.id.clone(), rec: Mutex::new(rec), wake: tokio::sync::Notify::new(), ended: AtomicBool::new(false) });
     service.live.lock().insert(live.id.clone(), live.clone());
     live
 }
@@ -322,8 +325,11 @@ fn launch(core: &Arc<Core>, service: &Arc<Service>, live: Arc<Live>, restarted: 
     let events = core.bus.subscribe();
     tokio::spawn(async move {
         run::drive(&core, &live, events, restarted).await;
-        service.live.lock().remove(&live.id);
-        if !core.is_shutting_down() {
+        live.ended.store(true, Ordering::SeqCst);
+        // Cut by the stop of mlcd it stays registered: a worker that finishes before its agent is stopped still reports
+        // to it, and the next mlcd reads that.
+        if !run::closing(&core) {
+            service.live.lock().remove(&live.id);
             prune(&core, live.read(|r| r.status.category));
         }
     });

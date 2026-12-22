@@ -723,6 +723,7 @@ world_test!(a_full_swarm_stops_at_once, |a| match a.who.as_str() {
     _ => works(a),
 }, |w| {
     w.call(Request::SetSetting { key: lifecycle::MAX_ONLINE_SETTING.into(), value: json!(32) }).await;
+    w.call(Request::SetSetting { key: tuning::settings::PRAGMA_MAX_PARALLEL.into(), value: json!(8) }).await;
     let id = w.swarm(16).await;
     w.until("eight hang", async |w| w.team.all_asks() == 16).await;
     let started = Instant::now();
@@ -730,23 +731,28 @@ world_test!(a_full_swarm_stops_at_once, |a| match a.who.as_str() {
     w.until("it has ended", async |w| w.flow().await.state.is_finished()).await;
     assert!(started.elapsed() < Duration::from_secs(5), "it took {:?}", started.elapsed());
     let r = w.ends(WorkflowState::Cancelled).await;
-    // Eight at once is the setting's default; the other eight were never made.
+    // Eight at once is the setting; the other eight were never made.
     assert_eq!((w.workers().await.len(), r.matches(": cancelled").count()), (8, 16), "{r}");
 });
 
-// "Up to 8 run at once", says the prompt, the setting and the workflow's status. The orchestrator, idle until the report,
-// must not take the place of one of them in `agents.max_online` (8 as well), without a word about it.
+// "Up to {n} run at once", says the prompt, the setting and the workflow's status. The orchestrator, idle until the report,
+// must not take the place of one of them in `agents.max_online`; where that limit is the lower one, the status says so.
+// (The numbers are the contract's own, so that the test holds when a default changes.)
 world_test!(as_many_workers_run_at_once_as_the_defaults_say, |a| match a.who.as_str() {
     "boss" => boss(a),
     _ if a.results == 1 => Play::Hang,
     _ => works(a),
 }, |w| {
-    w.swarm(10).await;
-    w.asked("w6", 2).await;
+    let (at_once, online) = (usize::from(pragma::DEFAULT_MAX_PARALLEL), lifecycle::DEFAULT_MAX_ONLINE as usize);
+    let expected = at_once.min(online);
+    w.swarm(expected + 2).await;
+    w.asked(&format!("w{}", expected - 1), 2).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     let f = w.flow().await;
     let running = f.phases[0].tasks.iter().filter(|t| t.state == TaskState::Running).count();
-    assert_eq!((Some(running as u8), f.max_parallel), (f.max_parallel, Some(8)), "{:?}", f.waiting);
+    assert_eq!((running, f.max_parallel), (expected, Some(at_once as u8)), "{:?} {:?}", f.waiting, f.notes);
+    // Fewer than promised: then with the reason.
+    assert_eq!(f.notes.iter().any(|n| n.contains(&format!("{running} of {at_once} agents run at once")) && n.contains("online")), running < at_once, "{:?}", f.notes);
 });
 
 world_test!(cancel_by_the_orchestrator_itself, crew, |w| {

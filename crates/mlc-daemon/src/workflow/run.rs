@@ -153,7 +153,7 @@ impl Mem {
 }
 
 /// mlcd is stopping: the agents' states say nothing about their work any more.
-fn closing(core: &Core) -> bool { core.is_shutting_down() || *core.shutdown_tx.borrow() }
+pub(super) fn closing(core: &Core) -> bool { core.is_shutting_down() || *core.shutdown_tx.borrow() }
 
 pub(super) async fn drive(core: &Arc<Core>, live: &Live, mut events: Receiver<Event>, restarted: bool) {
     let mut shutdown = core.shutdown_tx.subscribe();
