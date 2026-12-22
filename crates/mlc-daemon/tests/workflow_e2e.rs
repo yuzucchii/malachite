@@ -1,6 +1,6 @@
 //! A workflow end to end on `custom:mock` (docs/specs/pragma.md §4): an agent on Pragma calls `run_workflow` with two
 //! phases and three workers. The worker of phase two reads what the workers of phase one wrote, everything lands on the
-//! orchestrator's branch, and exactly one report wakes it.
+//! orchestrator's branch, fresh agents use the result and rule on the owner's requirement, and exactly one report wakes it.
 
 use futures::stream::BoxStream;
 use mlc_client::Client;
@@ -36,6 +36,7 @@ fn plan() -> Value {
     json!({
         "name": "survey",
         "goal": "Both halves of the project are surveyed and added up.",
+        "requirements": ["The number of all routes is written down."],
         "phases": [
             {"name": "look", "goal": "Both halves are written down.", "tasks": [task("north", "northern half"), task("south", "southern half")]},
             {"name": "add", "goal": "The total is written down.", "tasks": [task("total", "sum of both halves")]}
@@ -65,6 +66,13 @@ impl Team {
             (Some("total"), _) => call("finish_task", json!({"summary": "Wrote notes/total.md from both notes."})),
             (Some(n), 0) => call("write_file", json!({"path": format!("notes/{n}.md"), "content": format!("{n}: {} routes\n", if n == "north" { 4 } else { 3 })})),
             (Some(n), _) => call("finish_task", json!({"summary": format!("Wrote notes/{n}.md.")})),
+            // The review of the whole result: fresh agents that look at what is on the orchestrator's branch.
+            (None, 0) if said.contains("Task from @boss") => call("read_file", json!({"path": "notes/total.md"})),
+            (None, 1) if said.contains("Task from @boss") => {
+                let met = results[0].contains("total: 7 routes");
+                let answers = json!([{"id": "R1", "status": if met { "met" } else { "open" }, "evidence": format!("notes/total.md says: {}", results[0])}]);
+                call("finish_task", if said.contains("The requirements to rule on") { json!({"summary": "Ruled on R1.", "findings": [], "answers": answers}) } else { json!({"summary": "Used it, nothing broke.", "findings": []}) })
+            }
             (None, 0) => call("run_workflow", plan()),
             (None, _) if said.contains("Workflow \"survey\"") => say("The survey is done: 7 routes."),
             (None, _) => say("The workflow runs."),
@@ -157,17 +165,18 @@ async fn two_phases_three_workers_one_report() {
     let said = history(&c, boss.room).await;
     let reports: Vec<String> = said.iter().filter(|m| m.author == Author::System).map(|m| m.text()).filter(|t| t.starts_with("Workflow \"survey\"")).collect();
     assert_eq!(reports.len(), 1, "{reports:#?}");
-    assert!(reports[0].contains("is done: 3 of 3 tasks in 2 phases") && reports[0].contains("- total (@total): Wrote notes/total.md"), "{}", reports[0]);
+    assert!(reports[0].contains("is done: 3 of 3 tasks done, 6 agents") && reports[0].contains("- total (@total;") && reports[0].contains("Wrote notes/total.md"), "{}", reports[0]);
+    assert!(reports[0].contains("The owner's requirements: 1 of 1 shown to be met."), "{}", reports[0]);
     assert!(!said.iter().any(|m| m.text().contains("your helper")), "{said:#?}");
     // Its workers are off, on their own branches, and were never on Pragma.
     let Response::Agents(agents) = c.call(Request::ListAgents { category: Some(cat.id) }).await.unwrap() else { panic!() };
     let workers: Vec<&AgentInfo> = agents.iter().filter(|a| a.meta.workflow.is_some()).collect();
-    assert_eq!(workers.len(), 3);
+    assert_eq!(workers.len(), 6, "three workers, two that used the result and one that ruled on the requirement");
     for w in workers {
         assert_eq!((w.meta.parent, w.spec.tuning.spawn, &w.state), (Some(boss.id), Some(false), &AgentState::Stopped), "{}", w.spec.name);
         assert!(!is_pragma(w.spec.reasoning_effort.as_deref()) && w.branch != boss.branch);
     }
-    // Every step was announced to the client that knows the event, up to the end; the other one got the rest.
+    // The client that knows the event heard how it went (at most four times a second) and the end; the other one got the rest.
     let mut steps: Vec<WorkflowStatus> = Vec::new();
     while let Ok(e) = new_events.try_recv() {
         if let Event::WorkflowChanged(w) = e {
@@ -176,7 +185,7 @@ async fn two_phases_three_workers_one_report() {
     }
     let last = steps.last().expect("the workflow's steps");
     assert_eq!((&last.id, last.state, last.progress()), (&done.id, WorkflowState::Done, (3, 3)));
-    assert!(steps.iter().any(|w| w.state == WorkflowState::Running && w.current_phase == 1) && steps.windows(2).all(|w| w[0] != w[1]), "{steps:#?}");
+    assert!(steps.iter().any(|w| w.state == WorkflowState::Running) && steps.windows(2).all(|w| w[0] != w[1]), "{steps:#?}");
     let mut others = 0;
     while let Ok(e) = old_events.try_recv() {
         assert!(!matches!(e, Event::WorkflowChanged(_)), "a client without pragma.v1 got {e:?}");
