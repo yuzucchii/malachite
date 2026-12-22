@@ -226,3 +226,37 @@ async fn reopening_after_close_while_an_old_handle_lives_gives_a_live_actor() {
     assert!(fresh.status().await.unwrap().is_empty(), "the new handle works");
     assert!(matches!(held.status().await, Err(VcsError::ActorClosed)), "the old one stays closed");
 }
+
+/// A file or folder that is there and cannot be read (its mode here, too many open files elsewhere) is not a deleted
+/// one: the commit fails and names it instead of removing it from the branch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_cannot_be_read_is_not_committed_as_deleted() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path, m: u32| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+    let t = tempfile::tempdir().unwrap();
+    let repo = Repo::init_or_open(t.path().join("vcs")).unwrap();
+    seed(&repo, t.path());
+    let agent = AgentId::new();
+    repo.create_branch("agent/a", "main", Some(agent)).unwrap();
+    let wd = t.path().join("work/a");
+    let ws = repo.workspace("agent/a", &wd).await.unwrap();
+    write(&wd, "new.txt", "new\n");
+    let head = repo.head("agent/a").unwrap();
+    for (path, shut, open) in [("src/lib.rs", 0o000, 0o644), ("src/util", 0o000, 0o755)] {
+        // Touched, so the dirstate cannot answer for the file.
+        if path.ends_with(".rs") {
+            write(&wd, path, "pub fn a() { 2 }\n");
+        }
+        mode(&wd.join(path), shut);
+        let failed = ws.commit(Author::Agent(agent), "work").await.unwrap_err();
+        assert!(matches!(&failed, VcsError::Io { path: p, .. } if p.ends_with(path)), "{failed}");
+        assert!(ws.status().await.is_err());
+        assert_eq!(repo.head("agent/a").unwrap(), head);
+        mode(&wd.join(path), open);
+    }
+    // Readable again: everything is there. A folder that became a file is a deletion of what was in it.
+    fs::remove_dir_all(wd.join("src/util")).unwrap();
+    write(&wd, "src/util", "a file now\n");
+    ws.commit(Author::Agent(agent), "work").await.unwrap().unwrap();
+    assert_eq!(repo.list_files(&repo.head("agent/a").unwrap()).unwrap(), ["README.md", "new.txt", "src/lib.rs", "src/util"]);
+}

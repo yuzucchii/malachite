@@ -87,23 +87,52 @@ pub(crate) struct WalkedFile {
 
 /// Walk `root`, honoring `.gitignore`/`.ignore`/`.git/info/exclude`, including hidden
 /// files, skipping `.git` (and `skip_dirs` at the top level). Returns files and symlinks.
+/// A folder that cannot be read is left out: for an agent's working copy use [`walk_all`].
 pub(crate) fn walk(root: &Path) -> Result<Vec<WalkedFile>> {
+    walk_with(root, |_, _| Ok(()))
+}
+
+/// [`walk`] that fails on a folder it cannot read (permissions, too many open files): what is missing from the
+/// answer is really gone, so the caller may record it as deleted. Something that vanished during the walk is gone.
+pub(crate) fn walk_all(root: &Path) -> Result<Vec<WalkedFile>> {
+    walk_with(root, |path, source| Err(VcsError::Io { path, source }))
+}
+
+/// What a working copy records: everything but what its ignore files name.
+fn rules(root: &Path) -> ignore::WalkBuilder {
     let mut b = ignore::WalkBuilder::new(root);
-    b.hidden(false)
-        .git_ignore(true)
-        .git_global(false)
-        .git_exclude(true)
-        .ignore(true)
-        .parents(false)
-        .require_git(false)
-        .follow_links(false)
-        .filter_entry(|e| e.file_name() != ".git");
+    b.hidden(false).git_ignore(true).git_global(false).git_exclude(true).ignore(true).parents(false).require_git(false).follow_links(false);
+    b
+}
+
+/// Is the file `rel` below `root` there, and left out by the ignore files ([`walk`] does not list it)? A commit then
+/// does not record it, unless the branch has it already.
+pub fn is_ignored(root: &Path, rel: &str) -> bool {
+    let file = root.join(rel);
+    if !file.is_file() {
+        return false;
+    }
+    let mut b = rules(root);
+    let to = file.clone();
+    // Only the folders that lead to it are read.
+    b.filter_entry(move |e| e.file_name() != ".git" && to.starts_with(e.path()));
+    !b.build().flatten().any(|e| e.path() == file)
+}
+
+fn walk_with(root: &Path, unreadable: impl Fn(PathBuf, std::io::Error) -> Result<()>) -> Result<Vec<WalkedFile>> {
+    let mut b = rules(root);
+    b.filter_entry(|e| e.file_name() != ".git");
     let mut out = Vec::new();
     for ent in b.build() {
         let ent = match ent {
             Ok(e) => e,
             Err(err) => {
                 tracing::debug!("walk error: {err}");
+                let path = path_of(&err).unwrap_or(root).to_path_buf();
+                match err.into_io_error() {
+                    Some(e) if e.kind() != std::io::ErrorKind::NotFound => unreadable(path, e)?,
+                    _ => {}
+                }
                 continue;
             }
         };
@@ -120,6 +149,15 @@ pub(crate) fn walk(root: &Path) -> Result<Vec<WalkedFile>> {
         out.push(WalkedFile { rel: rel.replace('\\', "/"), abs, is_symlink: ft.is_symlink() });
     }
     Ok(out)
+}
+
+/// The path a walk error is about.
+fn path_of(e: &ignore::Error) -> Option<&Path> {
+    match e {
+        ignore::Error::WithPath { path, .. } => Some(path),
+        ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => path_of(err),
+        _ => None,
+    }
 }
 
 /// Read a file (or a symlink's target) as blob content.
@@ -277,5 +315,19 @@ mod tests {
         assert_eq!(normalize_rel_path("a//b/./c").unwrap(), "a/b/c");
         assert!(normalize_rel_path("/etc/passwd").is_err());
         assert!(normalize_rel_path("").is_err());
+    }
+
+    #[test]
+    fn ignored_files_are_the_ones_the_walk_leaves_out() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        for (p, text) in [(".gitignore", "out/\n*.log\n!keep.log\n"), ("out/a.txt", "a"), ("b.log", "b"), ("keep.log", "k"), ("src/.gitignore", "/gen.rs\n"), ("src/gen.rs", "g"), ("src/lib.rs", "l"), ("gen.rs", "r")] {
+            std::fs::create_dir_all(root.join(p).parent().unwrap()).unwrap();
+            std::fs::write(root.join(p), text).unwrap();
+        }
+        let ignored: Vec<&str> = ["out/a.txt", "b.log", "keep.log", "src/gen.rs", "src/lib.rs", "gen.rs", ".gitignore", "missing.log"].into_iter().filter(|p| is_ignored(root, p)).collect();
+        assert_eq!(ignored, ["out/a.txt", "b.log", "src/gen.rs"]);
+        let walked: std::collections::BTreeSet<String> = walk(root).unwrap().into_iter().map(|f| f.rel).collect();
+        assert!(ignored.iter().all(|p| !walked.contains(*p)) && walked.len() == 5, "{walked:?}");
     }
 }

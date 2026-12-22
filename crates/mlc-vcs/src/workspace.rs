@@ -293,6 +293,17 @@ fn now_ns() -> i64 {
     fsutil::now_ns() as i64
 }
 
+/// The metadata of `abs` (links not followed); `None` when nothing is there (or its folder is a file now).
+fn metadata_if_there(abs: &Path) -> Result<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(abs) {
+        Ok(md) => Ok(Some(md)),
+        Err(e) if is_gone(&e) => Ok(None),
+        Err(e) => Err(VcsError::Io { path: abs.to_path_buf(), source: e }),
+    }
+}
+
+fn is_gone(e: &std::io::Error) -> bool { matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) }
+
 fn dir_entry(md: &std::fs::Metadata, hash: ObjectId, recorded_ns: i64) -> DirEntry {
     DirEntry {
         mtime_ns: fsutil::mtime_ns(md) as i64,
@@ -601,16 +612,18 @@ impl ActorState {
     }
 
     /// Snapshot of the working copy as `path → file` (using the dirstate to
-    /// avoid re-hashing unchanged files).
+    /// avoid re-hashing unchanged files). A file missing from it is gone: one
+    /// that is there and cannot be read (permissions, too many open files) is
+    /// an error, or the next commit would delete it for everybody.
     fn working_files(&mut self) -> Result<FlatTree> {
         let now = now_ns();
-        let mut walked = fsutil::walk(&self.workdir)?;
+        let mut walked = fsutil::walk_all(&self.workdir)?;
         let seen: HashSet<String> = walked.iter().map(|f| f.rel.clone()).collect();
         // Tracked files that the ignore rules hide are still part of the working copy.
         for path in self.base_files.keys() {
             if !seen.contains(path) {
                 let abs = self.workdir.join(path);
-                if let Ok(md) = std::fs::symlink_metadata(&abs)
+                if let Some(md) = metadata_if_there(&abs)?
                     && (md.is_file() || md.file_type().is_symlink())
                 {
                     walked.push(WalkedFile { rel: path.clone(), abs, is_symlink: md.file_type().is_symlink() });
@@ -620,7 +633,7 @@ impl ActorState {
         let mut out = FlatTree::new();
         let mut rehash: Vec<(WalkedFile, std::fs::Metadata)> = Vec::new();
         for f in walked {
-            let Ok(md) = std::fs::symlink_metadata(&f.abs) else { continue };
+            let Some(md) = metadata_if_there(&f.abs)? else { continue };
             let kind = if f.is_symlink { EntryKind::Symlink } else { EntryKind::File };
             let exec = !f.is_symlink && fsutil::is_exec(&md);
             if let Some(d) = self.dirstate.get(&f.rel) {
@@ -637,17 +650,21 @@ impl ActorState {
             }
             rehash.push((f, md));
         }
-        let hashed: Vec<(String, FileMeta, DirEntry)> = rehash
+        let hashed: Vec<Option<(String, FileMeta, DirEntry)>> = rehash
             .into_par_iter()
-            .filter_map(|(f, md)| {
-                let data = fsutil::read_content(&f.abs, f.is_symlink).ok()?;
+            .map(|(f, md)| {
+                let data = match fsutil::read_content(&f.abs, f.is_symlink) {
+                    Ok(d) => d,
+                    Err(VcsError::Io { source, .. }) if is_gone(&source) => return Ok(None),
+                    Err(e) => return Err(e),
+                };
                 let hash = ObjectId::compute(ObjectKind::Blob, &data);
                 let kind = if f.is_symlink { EntryKind::Symlink } else { EntryKind::File };
                 let exec = !f.is_symlink && fsutil::is_exec(&md);
-                Some((f.rel, FileMeta::new(kind, hash, exec), dir_entry(&md, hash, now)))
+                Ok(Some((f.rel, FileMeta::new(kind, hash, exec), dir_entry(&md, hash, now))))
             })
-            .collect();
-        for (rel, m, d) in hashed {
+            .collect::<Result<_>>()?;
+        for (rel, m, d) in hashed.into_iter().flatten() {
             out.insert(rel.clone(), m);
             self.dirstate.insert(rel, d);
         }
