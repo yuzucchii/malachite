@@ -44,7 +44,7 @@ impl Lock {
 pub fn program_name(program: &str) -> &str { program.rsplit('/').next().unwrap_or(program) }
 
 const DELETE: &str = "Use delete_file: it removes the file and can be undone.";
-const KILL: &str = "You can't signal processes. A command you start with bash ends when it finishes or times out: give it timeout_secs, and run servers in the same command that uses them. Stop a helper agent with fire_child, a workflow with cancel_workflow.";
+const KILL: &str = "You can't signal processes. Stop a program you left running with stop_process. A command you start with bash ends when it finishes or times out: give it timeout_secs, and run servers in the same command that uses them. Stop a helper agent with fire_child, a workflow with cancel_workflow.";
 const ADMIN: &str = "Nothing runs as admin here. Ask the owner with ask_user, giving the exact command and why; keep working meanwhile.";
 const POWER: &str = "Never needed. If you think the Mac needs a restart, tell the owner.";
 const DISK: &str = "Disk tools are off limits. Use normal file tools inside your workspace; ask the owner for disk work.";
@@ -93,7 +93,7 @@ pub fn deny_line(program: &str, instead: &str) -> String {
 
 /// The Claude Code route's form of a text: the harness tool names become `mcp__malachite__<name>`.
 pub fn for_claude_code(text: &str) -> String {
-    const TOOLS: &[&str] = &["delete_file", "ask_user", "fire_child", "cancel_workflow", "timeout_secs"];
+    const TOOLS: &[&str] = &["delete_file", "ask_user", "fire_child", "cancel_workflow", "stop_process", "timeout_secs"];
     let mut out = text.to_string();
     for t in TOOLS {
         if *t == "timeout_secs" {

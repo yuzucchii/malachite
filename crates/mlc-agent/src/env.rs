@@ -504,6 +504,10 @@ pub trait AgentEnv: Send + Sync + 'static {
         Err(anyhow::anyhow!("coordination is not available here"))
     }
 
+    /// `stop_process{pid}`: end a program this agent started and that still runs; without `pid`, list them. Answers the
+    /// text the tool returns.
+    async fn stop_process(&self, _ctx: &AgentCtx, _pid: Option<u32>) -> Result<String> { Err(anyhow::anyhow!("stop_process is not available here")) }
+
     // ── goals (docs/specs/autonomy.md §3) ──
 
     /// The agent's active goal, if it has one. `goal_done` is offered only then.

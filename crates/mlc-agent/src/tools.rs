@@ -13,7 +13,7 @@ use std::time::Duration;
 
 /// Every tool name, in a stable order.
 pub const ALL_TOOLS: &[&str] = &[
-    "read_file", "write_file", "edit_file", "delete_file", "list_dir", "bash", "run_code", "search_symbols", "grep", "repo_map",
+    "read_file", "write_file", "edit_file", "delete_file", "list_dir", "bash", "run_code", "stop_process", "search_symbols", "grep", "repo_map",
     "outline", "list_channels", "read_channel", "post_message", "commit", "vcs_status", "vcs_diff", "stage_ui_build",
     "finish_task", "delegate",
     // memory (docs/specs/memory-retrieval.md)
@@ -40,7 +40,7 @@ pub const MEMORY_TOOLS: &[&str] = &["memory_search", "memory_get", "memory_write
 /// its own Read cannot open (attachment handles, audio, office files): a helper
 /// reads those ([`EXTERNAL_READ_FILE`]).
 pub const EXTERNAL_TOOLS: &[&str] = &[
-    "read_file", "delete_file", "run_code", "search_symbols", "grep", "repo_map", "outline", "list_channels", "read_channel", "post_message",
+    "read_file", "delete_file", "run_code", "stop_process", "search_symbols", "grep", "repo_map", "outline", "list_channels", "read_channel", "post_message",
     "commit", "vcs_status", "vcs_diff", "stage_ui_build", "finish_task",
     "memory_search", "memory_get", "memory_write",
     "merge_conflicts", "show_version", "resolve_conflict", "ask_about_conflict", "finish_merge",
@@ -54,6 +54,8 @@ pub const EXTERNAL_TOOLS: &[&str] = &[
 /// `run_code`: programs in a scratchpad.
 mod code;
 pub use code::{SCRATCH_CODE_DIR, SCRATCH_DIR};
+/// `stop_process`: programs the agent left running.
+mod process;
 /// Merge-decision tools (`docs/VCS_FINGERPRINT_PLAN.md` §6).
 mod merge;
 
@@ -143,13 +145,14 @@ pub fn tool_defs(for_external: bool) -> Vec<ToolDef> {
             "List a directory of your workspace (non-recursive). Directories end with '/'. Use repo_map for a project overview.",
             obj(json!({ "path": {"type": "string", "description": "Directory relative to the workspace root. Default '.'."} }), &[])),
         def("bash",
-            "Run a shell command (bash -lc) in your workspace, sandboxed and checked by policy. Risky commands may wait for human approval; blocked commands (rm, sudo, kill, …) are always refused, with what to do instead. Scripts go through run_code: inline code (`python -c`, here-docs), `eval` and a program the policy cannot name (`\"$X\"`, with `X` not set in the same command) may wait for approval here. Returns stdout, stderr and the exit code; long output is cut, so filter it (`| tail -n 40`, `grep`). A background process whose output is not redirected to a file stops when the command ends: start a dev server and use it in the same command.",
+            "Run a shell command (bash -lc) in your workspace, sandboxed and checked by policy. Risky commands may wait for human approval; blocked commands (rm, sudo, kill, …) are always refused, with what to do instead. Scripts go through run_code: inline code (`python -c`, here-docs), `eval` and a program the policy cannot name (`\"$X\"`, with `X` not set in the same command) may wait for approval here. Returns stdout, stderr and the exit code; long output is cut, so filter it (`| tail -n 40`, `grep`). A background process whose output is not redirected to a file stops when the command ends: start a dev server and use it in the same command, or stop it later with stop_process.",
             obj(json!({
                 "command": {"type": "string", "description": "The command line."},
                 "cwd": {"type": "string", "description": "Working directory relative to the workspace root. Default '.'."},
                 "timeout_secs": {"type": "integer", "minimum": 1, "maximum": MAX_BASH_TIMEOUT_S, "description": "Timeout in seconds. Default 120."}
             }), &["command"])),
         code::def_run_code(),
+        process::def_stop_process(),
         def("search_symbols",
             "Fuzzy-search code symbols (functions, types, methods…) in the project index. Returns path:line, kind and signature.",
             obj(json!({
@@ -482,6 +485,7 @@ pub(crate) async fn run_tool(
         "list_channels" => list_channels(env, ctx).await,
         "read_channel" => read_channel(env, ctx, &input).await,
         "post_message" => post_message(env, ctx, &input).await,
+        "stop_process" => process::run(env, ctx, &input).await,
         "commit" => commit(env, ctx, &input).await,
         "vcs_status" => vcs_status(env, ctx).await,
         "vcs_diff" => vcs_diff(env, ctx, &input).await,

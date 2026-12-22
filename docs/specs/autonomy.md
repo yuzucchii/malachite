@@ -341,7 +341,7 @@ unblocked = ["defaults", "osascript"]   # only non-critical defaults may appear 
 | Commands | Critical | Instead (what the agent is told) |
 |---|---|---|
 | rm, unlink, rmdir, shred, srm, `find -delete` | yes | Use `delete_file`: it removes the file and can be undone. |
-| kill, killall, pkill, xkill | yes | You can't signal processes. A command you start with bash ends when it finishes or times out: give it `timeout_secs`, and run servers in the same command that uses them. Stop a helper agent with `fire_child`, a workflow with `cancel_workflow`. |
+| kill, killall, pkill, xkill | yes | You can't signal processes. Stop a program you left running with `stop_process`. A command you start with bash ends when it finishes or times out: give it `timeout_secs`, and run servers in the same command that uses them. Stop a helper agent with `fire_child`, a workflow with `cancel_workflow`. |
 | sudo, su, doas | yes | Nothing runs as admin here. Ask the owner with `ask_user`, giving the exact command and why; keep working meanwhile. |
 | shutdown, reboot, halt, poweroff | yes | Never needed. If you think the Mac needs a restart, tell the owner. |
 | dd, fdisk, diskutil, mkfs*, newfs*, mount, umount | yes (mount/umount: no) | Disk tools are off limits. Use normal file tools inside your workspace; ask the owner for disk work. |
@@ -362,7 +362,7 @@ other tool names to `mcp__malachite__…`.
 
 The hardcoded delete_file sentence (tools.rs:545, authorize.rs:76) is replaced by one line, the same on both routes:
 
-> `kill` is blocked here. Instead: You can't signal processes. A command you start …
+> `kill` is blocked here. Instead: You can't signal processes. Stop a program you left running with stop_process. A command you start …
 
 It is built by `mlc_protocol::locks::deny_line(program, instead)`. The wire stays as it is: the line is folded into
 `PolicyDecision::Deny{reason}`, so no pattern has to change. The other hard denies (piping into a shell, credential

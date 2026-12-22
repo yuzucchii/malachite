@@ -549,6 +549,8 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
     message's attachments go the same way for both loops (`attachments_for_turn`); text attachments share 24,000
     characters; files the request has no bytes left for go to the helper. Old media becomes a note
     (`history_note`) and is never re-sent; within a turn older media makes room for newer (`make_room`); compaction counts media by its `tokens`.
+  * `tools/process.rs`: `stop_process` ends (or lists) programs the agent left running, through sub-zero
+    (`mlc-daemon/src/processes.rs`; DECISIONS 422). `kill` stays locked and its refusal names this tool.
   * `limits.rs` (docs/specs/usage.md §4): meters (`ChatEvent::Meter`) go to `AgentEnv::record_meter`. A rate limit
     with a hint over 120 s, or any refusal after this turn's windows said `rejected`, ends the turn Complete with
     a notice ("Paused: Claude's 5-hour limit. Resumes at 2:00 pm.") and calls `AgentEnv::limit_reached`; no retries

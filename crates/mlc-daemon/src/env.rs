@@ -499,6 +499,8 @@ impl AgentEnv for DaemonEnv {
 
     // ── goals (docs/specs/autonomy.md §3.3; crate::watch) ──
 
+    async fn stop_process(&self, ctx: &AgentCtx, pid: Option<u32>) -> Result<String> { crate::processes::stop(&self.core, ctx.agent, pid).await }
+
     async fn active_goal(&self, ctx: &AgentCtx) -> Option<String> { crate::watch::active_goal(&self.core, ctx.agent) }
 
     async fn goal_done(&self, ctx: &AgentCtx, evidence: &str) -> Result<String> { crate::watch::goal_done(&self.core, ctx, evidence).map_err(|e| anyhow!(e)) }

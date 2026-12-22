@@ -1844,3 +1844,7 @@ Taken while the parts were put together:
      waited to be told to go on. 64 (Moderate 32) is now where a turn makes way for a message that waits; with none it
      goes on to 512 (256), under the same spending limits, loop guards and compaction. And they may look at any number
      of pictures in it: older ones make room, instead of the ninth going to a helper that was busy 118 times.
+422. **An agent stops what it started** (2026-12-22). `kill` stays locked: it reaches every process of the owner. But a
+     preview server left running stayed for hours and agents asked the owner to end it. `stop_process` lists and ends
+     the agent's own programs through sub-zero, which knows whose a process is; never the loop the agent runs in, never
+     another agent's. The refusal of `kill` names it.
