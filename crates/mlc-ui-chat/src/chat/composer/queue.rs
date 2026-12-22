@@ -321,7 +321,7 @@ impl ChatWidget {
                     .child(icon(glyph).text_color(c.accent))
                     .tooltip(Tooltip::with_meta(name.clone(), keys::label(DELIVERY_KEYS)))
                     .child(div().flex_1().min_w_0().truncate().text_color(c.text).font_weight(FontWeight::MEDIUM).child(name))
-                    .child(div().truncate().text_color(if q.paused || approvals > 0 { c.warning } else { c.text_muted }).child(status.join("  ·  ")))
+                    .child(div().min_w_0().truncate().text_color(if q.paused || approvals > 0 { c.warning } else { c.text_muted }).child(status.join("  ·  ")))
                     .child(icon(ic::CARET_UP).text_size(px(12.)))
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_popover(Panel::Queue, w, cx))),
             )

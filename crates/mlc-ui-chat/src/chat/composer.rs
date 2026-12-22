@@ -44,6 +44,8 @@
 //! [`StoreState::mention_candidates`]: mlc_ui_state::StoreState::mention_candidates
 
 mod assist;
+// Popups that hang from the box or from a button in it.
+mod hang;
 mod picker;
 mod queue;
 // `/skill:command` completion (package U2, docs/specs/skills.md section 9).
@@ -72,6 +74,7 @@ use mlc_protocol::lifecycle::Lifecycle;
 use mlc_protocol::slash::{self, SlashCommand, SlashError};
 use mlc_protocol::*;
 use mlc_ui_kit::input::{Down, Paste, Submit, Up};
+use mlc_ui_kit::layout::{column, row};
 use mlc_ui_kit::{Button, ButtonSize, DotStatus, IconButton, InputEvent, Label, LabelColor, ScrollExt, StatusDot, TextInput, Tooltip, icons, icons as ic};
 use mlc_ui_state::agentic::{
     self as agentic, CommandReply, ComposerToken, MentionCandidate, PostNotice, SlashSuggestion, complete_mention, composer_token,
@@ -81,6 +84,7 @@ use mlc_ui_state::{AgentCapabilities, AppStore, Delivery, QueueMode, QueueSnapsh
 use mlc_ui_theme::{ActiveTheme, keys};
 use serde_json::{Value, json};
 
+use super::budget::{self, Floors};
 use super::{ChatTab, ChatWidget};
 use crate::parts::{self, HoldAction, HoldBar, HoldOffer};
 
@@ -726,11 +730,89 @@ fn chip_glyph(kind: Option<AttachmentKind>, name: &str) -> &'static str {
     }
 }
 
+// ───────────────────────────── measures ─────────────────────────────
+
+/// Where the page puts the composer ([`ChatWidget::render_composer`]).
+pub(super) struct Pane {
+    /// The width of the box.
+    pub width: Pixels,
+    /// The height of the pane.
+    pub height: Pixels,
+    /// The least height of what waits for the owner above the composer (`budget::Shown::waiting`).
+    pub waiting: f32,
+}
+
+/// The composer as two parts of the page's column, with the floors of all of them.
+pub(super) struct Composer {
+    /// What was said about the last message, above the box.
+    pub notes: Option<AnyElement>,
+    /// The box, the space around it, and the popups that hang from it.
+    pub card: AnyElement,
+    pub floors: Floors,
+    /// The height of the next steps when they are drawn (see `away_from_end`).
+    pub offered: Pixels,
+}
+
+/// The heights the box is made of: roomy, or tight in a short pane (`COMPACT_HEIGHT`).
+struct Measures {
+    /// Between the box and what is above it, and under the box.
+    above: f32,
+    below: f32,
+    /// In the box: over the text, the text itself at least, over the controls, under them.
+    top: f32,
+    field: f32,
+    controls: f32,
+    bottom: f32,
+}
+
+/// The control row: as high as the round send button. The width of the two buttons at its start.
+const CONTROL_ROW: f32 = 34.;
+const ATTACH_BUTTON: f32 = 33.;
+const PROMPT_BUTTON: f32 = 32.;
+/// Under the files in the box.
+const FILES_GAP: f32 = 10.;
+/// The next steps above the box: their height and the space under them.
+const STEPS_ROW: f32 = 29.;
+const STEPS_GAP: f32 = 10.;
+
+impl Measures {
+    /// `line` is the height of a line of the text: the box never has room for less than one.
+    fn of(short: bool, line: f32) -> Self {
+        let m = if short {
+            Self { above: 4., below: 8., top: 8., field: 24., controls: 4., bottom: 8. }
+        } else {
+            Self { above: 12., below: 20., top: 14., field: 42., controls: 8., bottom: 12. }
+        };
+        Self { field: m.field.max(line), ..m }
+    }
+
+    /// What the box needs, with the space around it and its border, for one line of text and the controls.
+    fn least(&self) -> f32 { self.above + 1. + self.top + self.field + self.controls + CONTROL_ROW + self.bottom + 1. + self.below }
+}
+
+/// How wide `text` is on one line, in the font of the chat.
+fn text_width(text: &str, size: Pixels, weight: FontWeight, w: &Window) -> Pixels {
+    let mut run = w.text_style().to_run(text.len());
+    run.font.weight = weight;
+    w.text_system().shape_line(SharedString::from(text.to_owned()), size, &[run], None).width
+}
+
+/// The permission mode chip: its width with the icon alone, and what the mode's name adds to it.
+fn mode_widths(mode: PermissionMode, size: Pixels, w: &Window) -> (Pixels, Pixels) {
+    let width = |text: &str| text_width(text, size, FontWeight::MEDIUM, w);
+    // The kit's chip: a border, 8 px at both ends, 4 px between its parts.
+    let icon = px(2. + 16. + 4.) + width(ChatWidget::mode_icon(mode)) + width(icons::CHEVRON_DOWN);
+    (icon, px(4.) + width(crate::model::mode_label(mode)))
+}
+
+/// Which of the optional parts of the control row fit in `room`, what the row has left when everything else in it has the
+/// width it needs: first the name of the permission mode (else its icon alone), then the token count.
+fn optional_controls(room: Pixels, mode: Pixels, tokens: Pixels) -> (bool, bool) {
+    let name = mode <= room;
+    (name, name && tokens <= room - mode)
+}
+
 // ───────────────────────────── card building blocks ─────────────────────────────
-
-fn row() -> Div { div().flex().items_center() }
-
-fn column() -> Div { div().flex().flex_col() }
 
 fn space() -> Div { div().flex_1().min_w_0() }
 
@@ -780,7 +862,7 @@ fn control(id: impl Into<ElementId>, name: impl Into<SharedString>, cx: &App) ->
 fn popover(origin: Point<Pixels>, corner: Anchor, frost_bottom: Option<Pixels>, panel: impl IntoElement, window: &Window) -> AnyElement {
     let at = |position: Point<Pixels>| anchored().position_mode(AnchoredPositionMode::Window).position(position);
     let size = window.viewport_size();
-    let dimmed = div().occlude().w(size.width).h(frost_bottom.unwrap_or(size.height).clamp(px(0.), size.height));
+    let dimmed = div().debug_selector(|| "popover-dim".into()).occlude().w(size.width).h(frost_bottom.unwrap_or(size.height).clamp(px(0.), size.height));
     div()
         .absolute()
         .child(mlc_ui_theme::frost(7, frost_bottom))
@@ -1648,11 +1730,11 @@ impl ChatWidget {
                 }))
                 .child(
                     row()
+                        .flex_wrap()
                         .gap(px(6.))
-                        .min_w_0()
                         .child(Label::muted("New cap").small())
                         .child(Label::muted("$").small())
-                        .child(div().w(px(110.)).flex_none().child(self.compose.hold.cap_input.clone()))
+                        .child(div().debug_selector(|| "chat-cap-field".into()).w(px(110.)).flex_none().child(self.compose.hold.cap_input.clone()))
                         .child(
                             div().flex_none().debug_selector(|| CAP_SAVE_SELECTOR.into()).child(
                                 Button::primary("chat-cap-save", if saving { "Saving…" } else { "Raise and resume" })
@@ -1662,9 +1744,11 @@ impl ChatWidget {
                             ),
                         )
                         .child(
-                            IconButton::new("chat-cap-close", icons::CLOSE)
-                                .tooltip(format!("Keep the cap as it is · {}", keys::label("escape")))
-                                .on_click(cx.listener(|this, _, _, cx| this.close_cap_editor(cx))),
+                            div().debug_selector(|| "chat-cap-close".into()).flex_none().child(
+                                IconButton::new("chat-cap-close", icons::CLOSE)
+                                    .tooltip(format!("Keep the cap as it is · {}", keys::label("escape")))
+                                    .on_click(cx.listener(|this, _, _, cx| this.close_cap_editor(cx))),
+                            ),
                         ),
                 )
                 .child(match &e.error {
@@ -2074,10 +2158,13 @@ impl ChatWidget {
 
     // ───────────────────────────── rendering ─────────────────────────────
 
-    /// The composer: error, command answers and notices, the next-step strip
-    /// and queue summary, the card (suggestions, chips, text, controls) and
-    /// its popovers.
-    pub(super) fn render_composer(&self, agent: Option<&AgentInfo>, busy: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The composer for the place the page gives it in this frame, in two parts: what was said about the last message
+    /// (hold bar, error, command answers and notices, the next-step strip and queue summary, the attach hint), and the card
+    /// (suggestions, chips, text, controls) with its popovers.
+    ///
+    /// In a short pane the first part gives way and scrolls, then the chips and the text in the card do; the controls keep
+    /// their row (`chat/budget.rs`).
+    pub(super) fn render_composer(&self, agent: Option<&AgentInfo>, busy: bool, pane: Pane, window: &Window, cx: &mut Context<Self>) -> Composer {
         // Something is said above the box: make sure it goes away by itself (one task, only while something shows).
         if (self.error.is_some() || self.assist.command.is_some() || !self.assist.notices.is_empty()) && !self.assist.sweeping.replace(true) {
             cx.spawn(async move |this, cx| {
@@ -2091,7 +2178,6 @@ impl ChatWidget {
             })
             .detach();
         }
-        let mode_chip = agent.map(|a| self.mode_chip(a, "chat-mode-chip-composer", cx));
         // The hold bar takes the busy line's place: never both (`busy` hides it).
         let now = now_ms();
         self.keep_hold_fresh(agent, now, cx);
@@ -2100,7 +2186,7 @@ impl ChatWidget {
         let attach_hint = self.attach_hint_view(cx).map(|h| self.render_attach_hint(h, cx));
         let cards = self.render_assist_cards(cx);
         let attachments = self.render_attachments(cx);
-        let suggestions = self.render_suggestions(window, cx);
+        let suggestions = self.render_suggestions(cx);
         let input_box = self.composer_handlers(div().id("chat-composer-box"), cx);
         let cx: &Context<Self> = cx;
         let t = cx.theme();
@@ -2118,20 +2204,44 @@ impl ChatWidget {
         let show_tips = !open;
         let compact = self.compact_header;
         let short = self.compact_height;
-        let tokens = agent.map(|a| a.input_tokens + a.output_tokens).unwrap_or(0);
+        // The line height of the text area (`mlc_ui_kit::TextInput`).
+        let m = Measures::of(short, f32::from((t.metrics.text_base * 1.45).round()));
+        let tokens = agent.map(|a| a.input_tokens + a.output_tokens).filter(|n| *n > 0 && !compact);
+        let tokens = tokens.map(|n| format!("{} tokens", crate::model::compact_count(n)));
         let route = self.room.map(|r| self.compose.route(r)).unwrap_or_default();
         let delivery = self.delivery_agent(cx);
         let next = self.inline_suggestions(cx);
 
+        let side = px(if compact { 8. } else { 14. });
+        let gap = px(if compact { 2. } else { 5. });
+        let model = delivery.as_ref().map(|a| self.model_trigger(a, show_tips, window, cx));
+        let model_least = match &model {
+            Some((_, least)) => *least,
+            // The recipients: an icon and the start of a word.
+            None if has_room && route.mode != QueueMode::Serial => px(80.),
+            None => px(0.),
+        };
+        // What the row has left when everything that always shows has the width it needs.
+        let (named, with_tokens) = {
+            let (xs, sm) = (t.metrics.text_xs, t.metrics.text_sm);
+            let mode = agent.map(|a| mode_widths(a.spec.permission_mode, xs, window));
+            let offline = if connected { px(0.) } else { text_width("Not connected", sm, FontWeight::NORMAL, window) + gap };
+            let always = px(ATTACH_BUTTON + PROMPT_BUTTON + CONTROL_ROW) + mode.map_or(px(0.), |(icon, _)| icon + gap) + model_least + offline + gap * 4.;
+            let tokens = tokens.as_ref().map_or(px(0.), |text| text_width(text, sm, FontWeight::NORMAL, window) + gap);
+            optional_controls(pane.width - side * 2. - px(2.) - always, mode.map_or(px(0.), |(_, name)| name), tokens)
+        };
+        let mode_chip = agent.map(|a| self.mode_chip(a, "chat-mode-chip-composer", named, cx));
+
         let trigger = self.compose.popover.trigger.clone();
         let mut controls = row()
+            .debug_selector(|| "chat-controls".into())
+            .flex_none()
             .w_full()
-            .min_w_0()
-            .gap(px(if compact { 2. } else { 5. }))
-            .mt(px(if short { 4. } else { 8. }))
+            .gap(gap)
+            .mt(px(m.controls))
             .child(
                 control("chat-attach", "Attach files", cx)
-                    .w(px(33.))
+                    .w(px(ATTACH_BUTTON))
                     .child(icon(ic::ATTACH).text_size(px(19.)))
                     .when(show_tips, |d| d.tooltip(Tooltip::text("Attach files · drop or paste images")))
                     .when(!has_room, |d| d.opacity(0.5).cursor(CursorStyle::Arrow))
@@ -2143,15 +2253,15 @@ impl ChatWidget {
                     .on_children_prepainted(move |bounds, _, _| trigger.set(bounds.first().copied()))
                     .child(self.assist_button(show_tips, next.first(), cx)),
             )
-            .children(mode_chip)
+            .children(mode_chip.map(|chip| div().flex_none().debug_selector(|| "chat-mode".into()).child(chip)))
             .child(
                 space()
                     .overflow_hidden()
                     .when(show_tips && !compact && has_room, |d| d.pl(px(4.)).child(Label::faint(hint()).small().truncate())),
             )
-            .when(tokens > 0 && !compact, |d| d.child(Label::faint(format!("{} tokens", crate::model::compact_count(tokens))).small()))
-            .when(!connected, |d| d.child(Label::new("Not connected").color(LabelColor::Danger).small()));
-        if let Some(a) = &delivery {
+            .children(tokens.filter(|_| with_tokens).map(|text| div().flex_none().debug_selector(|| "chat-tokens".into()).child(Label::faint(text).small())))
+            .when(!connected, |d| d.child(Label::new("Not connected").color(LabelColor::Danger).small().truncate()));
+        if let Some((button, _)) = model {
             let anchor = self.compose.anchor.clone();
             controls = controls.child(
                 div()
@@ -2159,7 +2269,7 @@ impl ChatWidget {
                     .min_w_0()
                     .flex_shrink_1()
                     .on_children_prepainted(move |bounds, _, _| anchor.set(bounds.first().copied()))
-                    .child(self.model_trigger(a, show_tips, cx)),
+                    .child(button),
             );
         } else if has_room && route.mode != QueueMode::Serial {
             let label = match route.targets.len() {
@@ -2171,8 +2281,10 @@ impl ChatWidget {
                 control("recipients", "Choose recipients", cx)
                     .flex_shrink_1()
                     .min_w_0()
+                    .overflow_hidden()
+                    .justify_start()
                     .child(icon(ic::AGENT))
-                    .child(div().truncate().child(label))
+                    .child(div().min_w_0().truncate().child(label))
                     .on_click(cx.listener(|this, _, w, cx| this.toggle_popover(assist::Panel::Queue, w, cx))),
             );
         } else if has_room {
@@ -2185,58 +2297,90 @@ impl ChatWidget {
         }
         controls = controls.child(self.send_button(stop, enqueue, disabled, show_tips, connected, cx));
 
+        let error = self.error.clone().map(|e| {
+            row()
+                .debug_selector(|| "chat-error".into())
+                .gap(px(8.))
+                .mb(px(6.))
+                .pl(px(10.))
+                .pr(px(2.))
+                .py(px(2.))
+                .bg(c.danger.opacity(0.08))
+                .rounded(t.metrics.radius)
+                .text_color(c.danger)
+                .child(icon(ic::ERROR))
+                .child(div().flex_1().min_w_0().child(Label::new(e).color(LabelColor::Danger).small()))
+                .child(IconButton::new("chat-error-dismiss", icons::CLOSE).tooltip("Dismiss error").on_click(cx.listener(|this, _, _, cx| {
+                    this.error = None;
+                    cx.notify();
+                })))
+                .into_any_element()
+        });
+        let offers = !next.is_empty() && !short && assist::library(cx).show_next;
+        let offered = px(if offers { STEPS_ROW + STEPS_GAP } else { 0. });
+        let strip = self.assist_strip(if offers { next } else { Vec::new() }, cx);
+        let said: Vec<AnyElement> = [hold, error, cards, strip, attach_hint].into_iter().flatten().collect();
+
+        let shown = budget::Shown { waiting: pane.waiting, notes: !said.is_empty(), files: attachments.is_some().then_some(FILES_GAP) };
+        let floors = Floors::of(f32::from(pane.height), m.least(), shown);
+        let notes = shown.notes.then(|| {
+            div()
+                .debug_selector(|| "chat-notes".into())
+                .flex_shrink(budget::GIVES_WAY)
+                .min_h(px(floors.notes))
+                .mt(px(m.above))
+                .w_full()
+                .max_w(pane.width)
+                .scroll_y("chat-notes")
+                .child(column().w_full().children(said))
+                .into_any_element()
+        });
+
         let origin = self.compose.popover.origin.clone();
         let shell = input_box
+            .debug_selector(|| "chat-box".into())
             .relative()
             .flex()
             .flex_col()
             .w_full()
             .min_w_0()
-            .pt(px(if short { 8. } else { 14. }))
-            .px(px(if compact { 8. } else { 14. }))
-            .pb(px(if short { 8. } else { 12. }))
+            .min_h_0()
+            .pt(px(m.top))
+            .px(side)
+            .pb(px(m.bottom))
             .rounded(t.metrics.radius_lg)
             .border_1()
             .border_color(if focused { c.accent.opacity(0.68) } else { c.border })
             .bg(c.surface)
             .children(suggestions)
-            .children(attachments.map(|a| div().mx(px(6.)).mb(px(10.)).child(a)))
-            .child(div().px(px(7.)).min_h(px(if short { 24. } else { 42. })).child(self.composer.clone()))
+            .children(attachments.map(|chips| {
+                div()
+                    .debug_selector(|| "chat-files".into())
+                    .flex_shrink(budget::GIVES_WAY)
+                    .min_h(px(floors.files))
+                    .mx(px(6.))
+                    .mb(px(FILES_GAP))
+                    .scroll_y("chat-files")
+                    .child(chips)
+            }))
+            // A flex row: the text area is as high as this is, and scrolls when that is less than its text.
+            .child(div().debug_selector(|| "chat-field".into()).flex().flex_shrink(1.).min_h(px(m.field)).px(px(7.)).child(self.composer.clone()))
             .child(controls);
-        column()
-            .flex_none()
+        // The space above the box belongs to what is above it, when something is.
+        let above = if shown.notes { 0. } else { m.above };
+        let files = shown.files.map_or(0., |gap| floors.files + gap);
+        let card = column()
+            .debug_selector(|| "chat-composer".into())
+            .flex_shrink(1.)
+            .min_h(px(m.least() - m.above + above + files))
             .relative()
             .w_full()
-            .min_w_0()
-            .pt(px(if short { 4. } else { 12. }))
-            .pb(px(if short { 8. } else { 20. }))
-            .children(hold)
-            .when_some(self.error.clone(), |d, e| {
-                d.child(
-                    row()
-                        .gap(px(8.))
-                        .mb(px(6.))
-                        .pl(px(10.))
-                        .pr(px(2.))
-                        .py(px(2.))
-                        .bg(c.danger.opacity(0.08))
-                        .rounded(t.metrics.radius)
-                        .text_color(c.danger)
-                        .child(icon(ic::ERROR))
-                        .child(div().flex_1().min_w_0().child(Label::new(e).color(LabelColor::Danger).small()))
-                        .child(IconButton::new("chat-error-dismiss", icons::CLOSE).tooltip("Dismiss error").on_click(cx.listener(|this, _, _, cx| {
-                            this.error = None;
-                            cx.notify();
-                        }))),
-                )
-            })
-            .children(cards)
-            .children(self.assist_strip(next, cx))
-            .children(attach_hint)
+            .max_w(pane.width)
+            .pt(px(above))
+            .pb(px(m.below))
             .child(
                 column()
                     .w_full()
-                    .min_w_0()
                     .on_children_prepainted(move |bounds, _, _| {
                         if let Some(b) = bounds.first() {
                             origin.set(Some(b.origin - point(px(0.), px(8.))));
@@ -2244,9 +2388,27 @@ impl ChatWidget {
                     })
                     .child(shell),
             )
-            .children(self.assist_panel(window, cx))
-            .children(delivery.as_ref().and_then(|a| self.picker_view(a, window, cx)))
-            .into_any_element()
+            .children(self.render_popups(cx))
+            .into_any_element();
+        Composer { notes, card, floors, offered }
+    }
+
+    /// The popovers over the window: the prompt library and the delivery panel, which hang from the card, and the model
+    /// picker, which hangs from its button. Built once the card and the button have their places in this frame.
+    fn render_popups(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.compose.picker.is_none() && self.compose.popover.panel.is_none() {
+            return None;
+        }
+        let chat = cx.entity();
+        let popups = hang::once_laid_out(move |window, cx| {
+            chat.update(cx, |this, cx| {
+                this.assist_panel(window, cx).or_else(|| {
+                    let agent = this.delivery_agent(cx).cloned()?;
+                    this.picker_view(&agent, window, cx)
+                })
+            })
+        });
+        Some(popups.into_any_element())
     }
 
     /// The round send button: Stop while the room's agent answers and nothing
@@ -2269,6 +2431,7 @@ impl ChatWidget {
         };
         row()
             .id(if stop { "chat-stop" } else { "chat-send" })
+            .debug_selector(|| "chat-send".into())
             .flex_none()
             .justify_center()
             .role(Role::Button)
@@ -2278,7 +2441,7 @@ impl ChatWidget {
                 Some(meta) => d.tooltip(Tooltip::with_meta(tip, meta)),
                 None => d.tooltip(Tooltip::text(tip)),
             })
-            .size(px(34.))
+            .size(px(CONTROL_ROW))
             .border_1()
             .border_color(transparent_black())
             .rounded_full()
@@ -2317,10 +2480,26 @@ impl ChatWidget {
             .into_any_element()
     }
 
-    /// Suggestions: a popover above the composer card (in the composer box's
-    /// element tree, so its keys stay captured).
-    pub(super) fn render_suggestions(&self, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// Suggestions: a panel that stands on the composer card (in the composer box's
+    /// element tree, so its keys stay captured), over the transcript.
+    ///
+    /// Here the shade behind it is only paint, unlike under a `popover`: the list comes up by itself while the person
+    /// types, so the transcript beside it stays in use (to look up the name being typed), and a click there puts the
+    /// list away.
+    fn render_suggestions(&self, cx: &Context<Self>) -> Option<hang::StandingOn> {
+        self.suggestions(cx)?;
+        let reduced = cx.try_global::<mlc_ui_theme::ReduceEffects>().is_some_and(|r| r.0);
+        let chat = cx.entity();
+        Some(hang::standing_on(px(8.), black().opacity(if reduced { 0.40 } else { 0.15 }), move |room, _, cx| {
+            chat.update(cx, |this, cx| this.suggestion_panel(room, cx)).unwrap_or_else(|| div().into_any_element())
+        }))
+    }
+
+    /// The list of suggestions, no larger than `room`. In a low pane the list goes first: its footer is drawn only where
+    /// three items are in view beside it, its title where two are.
+    fn suggestion_panel(&self, room: gpui::Size<Pixels>, cx: &mut Context<Self>) -> Option<AnyElement> {
         let s = self.suggestions(cx)?;
+        let (with_title, with_footer) = (room.height >= px(112.), room.height >= px(214.));
         let selected = self.selected_suggestion(cx);
         let t = cx.theme();
         let c = &t.colors;
@@ -2329,6 +2508,8 @@ impl ChatWidget {
             .scroll_y("chat-suggestions")
             .track_scroll(&self.compose.list_scroll)
             .mx(px(7.))
+            .when(!with_title, |d| d.mt(px(6.)))
+            .when(!with_footer, |d| d.mb(px(6.)))
             .gap(px(2.));
         let line = |ix: usize| {
             row()
@@ -2357,7 +2538,7 @@ impl ChatWidget {
                 for (ix, item) in items.iter().enumerate() {
                     list = list.child(
                         line(ix)
-                            .child(Label::new(item.help.usage).mono().small())
+                            .child(Label::new(item.help.usage).mono().small().truncate())
                             .child(div().flex_1().min_w_0().child(Label::faint(item.help.about).small().truncate()))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.accept_suggestion(Some(ix), cx);
@@ -2472,10 +2653,11 @@ impl ChatWidget {
                     .child(space())
                     .child(format!("{} to close", keys::label("escape"))),
             );
-        let viewport = window.viewport_size();
         let panel = column()
+            .debug_selector(|| "chat-suggestions-panel".into())
             .occlude()
-            .w(px(458.).min(viewport.width - px(24.)))
+            .w(px(458.).min(room.width))
+            .max_h(room.height)
             .rounded(px(18.))
             .bg(c.surface)
             .border_1()
@@ -2488,31 +2670,10 @@ impl ChatWidget {
                 this.assist.dismissed = true;
                 cx.notify();
             }))
-            .child(head)
+            .children(with_title.then_some(head))
             .child(list)
-            .child(footer);
-        // Over the transcript, above the card: an absolute child of the composer
-        // box (painted after the transcript), not a deferred overlay, so it is
-        // drawn with the chat in one pass (a deferred element, `frost` included,
-        // can't be drawn by `VisualTestContext::draw`: its arena is cleared
-        // before the window's next frame prepaints it). The frost is the same
-        // shade, painted first in the same container: from the window's top
-        // left down to the card, clipped by the pane like the list. Here it is
-        // only paint, unlike under a `popover`: the list comes up by itself while
-        // the person types, so the transcript beside it stays in use (to look up
-        // the name being typed), and a click there puts the list away.
-        let frost = self.compose.popover.origin.get().map(|origin| {
-            let reduced = cx.try_global::<mlc_ui_theme::ReduceEffects>().is_some_and(|r| r.0);
-            let card_top = origin.y + px(8.);
-            div()
-                .absolute()
-                .bottom_0()
-                .left(-origin.x)
-                .w(viewport.width)
-                .h(card_top.max(px(0.)))
-                .bg(black().opacity(if reduced { 0.40 } else { 0.15 }))
-        });
-        Some(div().absolute().bottom_full().left_0().pb(px(8.)).children(frost).child(panel).into_any_element())
+            .children(with_footer.then_some(footer));
+        Some(panel.into_any_element())
     }
 
     /// Pending attachment chips, inside the composer box.
@@ -2523,7 +2684,7 @@ impl ChatWidget {
         let t = cx.theme();
         let c = &t.colors;
         let mut row = div().flex().flex_wrap().gap(px(6.));
-        for a in &self.assist.attachments {
+        for (ix, a) in self.assist.attachments.iter().enumerate() {
             let key = a.key;
             let (kind, detail, color) = match &a.state {
                 AttachmentState::Uploading => (None, "uploading…".to_string(), LabelColor::Faint),
@@ -2538,11 +2699,14 @@ impl ChatWidget {
             row = row.child(
                 div()
                     .id(("chat-attachment", key))
+                    .debug_selector(move || format!("chat-file-{ix}"))
                     .flex()
                     .items_center()
                     .gap(px(6.))
+                    // As wide as the card lets it be: its name and its detail give way.
+                    .min_w_0()
                     .max_w(px(420.))
-                    .h(px(34.))
+                    .h(px(budget::FILES))
                     .pl(px(8.))
                     .pr(px(2.))
                     .rounded(px(10.))
@@ -2635,7 +2799,7 @@ impl ChatWidget {
                 .gap(px(6.))
                 .child(div().flex_1().min_w_0().child(Label::faint(cmd.line.clone()).mono().small().truncate()))
                 .child(IconButton::new("chat-command-dismiss", icons::CLOSE).on_click(cx.listener(|this, _, _, cx| this.dismiss_command(cx))));
-            let mut body = card().id("chat-command").child(head);
+            let mut body = card().id("chat-command").debug_selector(|| "chat-command".into()).child(head);
             body = match &cmd.status {
                 CommandStatus::Running => body.child(Label::faint(if assist::is_compact_command(&cmd.line) { "Summarizing earlier turns…" } else { "Running…" }).small()),
                 CommandStatus::Failed(e) => body.child(Label::new(e.clone()).color(LabelColor::Danger).small()),
@@ -2644,13 +2808,17 @@ impl ChatWidget {
                 }
                 CommandStatus::Done(CommandReply::Refused { reason }) => body.child(Label::new(reason.clone()).color(LabelColor::Warning).small()),
                 CommandStatus::Done(CommandReply::NeedsConfirm { name, reason, .. }) => body.child(Label::new(reason.clone()).color(LabelColor::Warning).small()).child(
-                    div()
-                        .flex()
+                    row()
+                        .flex_wrap()
                         .gap(px(6.))
-                        .child(Button::danger("chat-confirm-off", SharedString::from(format!("Turn {name} off anyway"))).size(ButtonSize::Sm).on_click(
-                            cx.listener(|this, _, _, cx| this.confirm_agent_off(cx)),
+                        .child(div().debug_selector(|| "chat-confirm-off".into()).flex_none().child(
+                            Button::danger("chat-confirm-off", SharedString::from(format!("Turn {name} off anyway"))).size(ButtonSize::Sm).on_click(
+                                cx.listener(|this, _, _, cx| this.confirm_agent_off(cx)),
+                            ),
                         ))
-                        .child(Button::ghost("chat-confirm-cancel", "Cancel").size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| this.dismiss_command(cx)))),
+                        .child(div().debug_selector(|| "chat-confirm-cancel".into()).flex_none().child(
+                            Button::ghost("chat-confirm-cancel", "Cancel").size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| this.dismiss_command(cx))),
+                        )),
                 ),
             };
             col = col.child(body);
@@ -2676,11 +2844,35 @@ impl ChatWidget {
             col = col.child(
                 card()
                     .id(("chat-notice", ix))
+                    .debug_selector(move || format!("chat-notice-{ix}"))
                     .child(line)
                     .when_some(n.error.clone(), |d, e| d.child(Label::new(e).color(LabelColor::Danger).small())),
             );
         }
         Some(col.into_any_element())
+    }
+}
+
+#[cfg(test)]
+mod measure_tests {
+    use super::*;
+
+    #[test]
+    fn the_mode_keeps_its_name_longer_than_the_tokens_their_count() {
+        let fits = |room: f32| optional_controls(px(room), px(100.), px(80.));
+        assert_eq!(fits(180.), (true, true));
+        assert_eq!(fits(179.), (true, false));
+        assert_eq!(fits(100.), (true, false));
+        // Without the name there is room for the count. It does not come back for that.
+        assert_eq!(fits(99.), (false, false));
+        assert_eq!(fits(-40.), (false, false));
+    }
+
+    #[test]
+    fn the_box_always_has_a_line_of_text() {
+        assert_eq!(Measures::of(true, 20.).least(), 92.);
+        assert_eq!(Measures::of(false, 20.).least(), 144.);
+        assert_eq!(Measures::of(true, 26.).field, 26.);
     }
 }
 

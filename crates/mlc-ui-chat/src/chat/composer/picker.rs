@@ -671,6 +671,10 @@ pub(super) fn account<'a>(accounts: &'a [ModelAccount], provider: &ProviderId, p
 
 fn mark(p: &ProviderId, size: f32, cx: &App) -> AnyElement { mlc_ui_kit::provider_mark::provider_mark(&p.mark_key(), &p.display_name(), px(size), cx) }
 
+/// The width of [`account_icon`], and with the badge of an account.
+const MARK: f32 = 22.;
+const ACCOUNT_MARK: f32 = 28.;
+
 /// The provider's mark; with several accounts of it (mock only) a badge names the selected one.
 pub(super) fn account_icon(provider: &ProviderId, selected: Option<&ModelAccount>, accounts: &[ModelAccount], mock: bool, cx: &App) -> Div {
     let c = &cx.theme().colors;
@@ -678,7 +682,7 @@ pub(super) fn account_icon(provider: &ProviderId, selected: Option<&ModelAccount
     row()
         .relative()
         .flex_none()
-        .size(px(if multi { 28. } else { 22. }))
+        .size(px(if multi { ACCOUNT_MARK } else { MARK }))
         .justify_center()
         .child(row().flex_none().when(multi, |i| i.mr(px(5.)).mb(px(4.))).child(provider_icon(provider, 20., cx)))
         .when_some(selected.filter(|_| multi), |r, acc| {
@@ -1019,8 +1023,9 @@ impl ChatWidget {
         cx.notify()
     }
 
-    /// The trigger in the card: provider mark, model, effort and account.
-    pub(super) fn model_trigger(&self, a: &AgentInfo, show_tips: bool, cx: &Context<Self>) -> Stateful<Div> {
+    /// The trigger in the card: provider mark, model, effort and account; and the least width that shows them, with the
+    /// start of the model's name. (Narrower, its end is cut off: it never covers what is beside it.)
+    pub(super) fn model_trigger(&self, a: &AgentInfo, show_tips: bool, w: &Window, cx: &Context<Self>) -> (Stateful<Div>, Pixels) {
         let t = cx.theme();
         let c = &t.colors;
         let s = self.store.read(cx);
@@ -1043,13 +1048,30 @@ impl ChatWidget {
             detail.push_str(&format!(" · {}", account.label));
         }
         let open = self.compose.picker.is_some();
-        control("model-picker", format!("Choose model and reasoning · {detail}"), cx)
+        let effort = (!effort.is_empty()).then(|| if compact && effort == "Extra high" { "XHigh".to_owned() } else { effort });
+        let icon_of_account = account_icon(&a.spec.provider, account, &list, mock, cx);
+        let account = account.filter(|_| !compact);
+        let (side, gap) = (px(if compact { 3. } else { 7. }), px(5.));
+        let text_size = if compact { t.metrics.text_sm } else { t.metrics.text_base };
+        let least = [
+            Some(px(2.) + side * 2. + px(if multi_account(&a.spec.provider, &list, mock) { ACCOUNT_MARK } else { MARK })),
+            // The first letters of the model's name.
+            Some(gap + text_size * 2.),
+            effort.as_ref().map(|effort| gap + text_width(effort, text_size, FontWeight::MEDIUM, w)),
+            fast.then(|| gap + px(14.)),
+            // The rule before the account, and the first letter of its name.
+            account.map(|_| gap + px(7.) + gap + t.metrics.text_sm),
+        ];
+        let least = least.into_iter().flatten().fold(px(0.), |sum, part| sum + part);
+        let button = control("model-picker", format!("Choose model and reasoning · {detail}"), cx)
             .min_w_0()
             .flex_shrink_1()
+            .overflow_hidden()
+            .justify_start()
             .h(px(34.))
-            .px(px(if compact { 3. } else { 7. }))
-            .gap(px(5.))
-            .text_size(if compact { t.metrics.text_sm } else { t.metrics.text_base })
+            .px(side)
+            .gap(gap)
+            .text_size(text_size)
             .when(show_tips, |d| {
                 // The agent's branch is shown here and in the tab strip's room info.
                 let tip = if a.branch.is_empty() { detail } else { format!("{} on branch {} · {detail}", a.spec.name, a.branch) };
@@ -1057,16 +1079,15 @@ impl ChatWidget {
             })
             .aria_expanded(open)
             .when(open, |d| d.bg(c.selected))
-            .child(account_icon(&a.spec.provider, account, &list, mock, cx))
-            .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(c.text).child(name.to_owned()))
-            .when(!effort.is_empty(), |d| {
-                let shown = if compact && effort == "Extra high" { "XHigh".to_owned() } else { effort.clone() };
-                d.child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(c.text_muted).child(shown))
+            .child(icon_of_account.debug_selector(|| "model-icon".into()))
+            .child(div().debug_selector(|| "model-name".into()).min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(c.text).child(name.to_owned()))
+            .when_some(effort, |d, effort| {
+                d.child(div().debug_selector(|| "model-effort".into()).flex_none().font_weight(FontWeight::MEDIUM).text_color(c.text_muted).child(effort))
             })
             .when(fast, |d| d.child(icon(ic::BOLT).text_color(c.warning).text_size(px(14.))))
-            .when_some(account.filter(|_| !compact), |d, account| {
+            .when_some(account, |d, account| {
                 d.child(div().flex_none().w(px(1.)).h(px(13.)).mx(px(3.)).bg(c.border_strong))
-                    .child(div().min_w_0().max_w(px(96.)).truncate().text_size(t.metrics.text_sm).text_color(c.text_muted).child(account.label.clone()))
+                    .child(div().debug_selector(|| "model-account".into()).min_w_0().max_w(px(96.)).truncate().text_size(t.metrics.text_sm).text_color(c.text_muted).child(account.label.clone()))
             })
             .on_click(cx.listener(|this, ev: &ClickEvent, w, cx| {
                 let pointer = match ev {
@@ -1074,7 +1095,8 @@ impl ChatWidget {
                     _ => Some(ev.position()),
                 };
                 this.toggle_picker(pointer, w, cx)
-            }))
+            }));
+        (button, least)
     }
 
     pub(super) fn picker_view(&self, a: &AgentInfo, w: &Window, cx: &Context<Self>) -> Option<AnyElement> {
@@ -1251,6 +1273,7 @@ impl ChatWidget {
         );
         let panel = column()
             .id("model-panel")
+            .debug_selector(|| "model-panel".into())
             .tab_group()
             .role(Role::Dialog)
             .aria_label("Models and reasoning")

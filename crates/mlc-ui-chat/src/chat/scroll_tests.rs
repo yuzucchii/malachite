@@ -14,16 +14,16 @@ const TRANSCRIPT: &str = "chat-transcript";
 // ── the stage ──
 
 /// What a test transcript is made of: messages one minute apart, oldest first.
-struct Script {
+pub(super) struct Script {
     room: Room,
     category: CategoryId,
-    messages: Vec<Message>,
+    pub(super) messages: Vec<Message>,
 }
 
 impl Script {
-    fn new(category: CategoryId, room: Room) -> Self { Self { room, category, messages: Vec::new() } }
+    pub(super) fn new(category: CategoryId, room: Room) -> Self { Self { room, category, messages: Vec::new() } }
 
-    fn say(&mut self, author: Author, parts: Vec<Part>) -> MessageId {
+    pub(super) fn say(&mut self, author: Author, parts: Vec<Part>) -> MessageId {
         let created_ms = 1_700_000_000_000 + self.messages.len() as u64 * 60_000;
         let m = Message { id: MessageId::new(), category: self.category, room: self.room, author, created_ms, parts, status: MessageStatus::Complete };
         self.messages.push(m.clone());
@@ -31,7 +31,7 @@ impl Script {
     }
 
     /// `n` short messages of a person.
-    fn chatter(&mut self, n: usize) {
+    pub(super) fn chatter(&mut self, n: usize) {
         for i in 0..n {
             self.say(Author::Human, vec![Part::Text { text: format!("note {i}\n\nwith a second paragraph") }]);
         }
@@ -39,9 +39,9 @@ impl Script {
 }
 
 /// `n` lines nobody has to read.
-fn lines(n: usize) -> String { (0..n).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n") }
+pub(super) fn lines(n: usize) -> String { (0..n).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n") }
 
-fn text(text: impl Into<String>) -> Vec<Part> { vec![Part::Text { text: text.into() }] }
+pub(super) fn text(text: impl Into<String>) -> Vec<Part> { vec![Part::Text { text: text.into() }] }
 
 /// A tool call with a long output, closed until a test opens it.
 fn tool(output: String) -> Vec<Part> {
@@ -97,7 +97,7 @@ fn row_y(cx: &mut VisualTestContext, ix: usize) -> f32 { at(cx, row_selector(ix)
 
 /// The row nearest to the middle of the transcript: how far it moves on screen is how far the transcript scrolls.
 #[track_caller]
-fn row_in_view(chat: &Entity<ChatWidget>, cx: &mut VisualTestContext) -> usize {
+pub(super) fn row_in_view(chat: &Entity<ChatWidget>, cx: &mut VisualTestContext) -> usize {
     let middle = f32::from(bounds(cx, TRANSCRIPT).center().y);
     let rows = chat.read_with(cx, |c, _| c.rows.len());
     let drawn: Vec<(usize, f32)> = (0..rows).filter_map(|ix| cx.debug_bounds(row_selector(ix)).map(|b| (ix, (f32::from(b.center().y) - middle).abs()))).collect();
@@ -371,7 +371,7 @@ fn the_command_of_a_permission_card_in_the_transcript_moves_alone(cx: &mut TestA
     assert_the_block_moves_alone_then_the_transcript(&mut pane, row);
 }
 
-fn request(agent: AgentId, category: CategoryId, command: String) -> PermissionRequest {
+pub(super) fn request(agent: AgentId, category: CategoryId, command: String) -> PermissionRequest {
     PermissionRequest {
         id: PermissionId::new(),
         agent,
@@ -1020,7 +1020,7 @@ fn the_command_of_a_loose_permission_moves_alone_then_the_cards(cx: &mut TestApp
 
 // ── plans, questions and skill grants ──
 
-fn decision(a: &AgentInfo, kind: DecisionKind, created_ms: u64) -> Decision {
+pub(super) fn decision(a: &AgentInfo, kind: DecisionKind, created_ms: u64) -> Decision {
     Decision {
         id: DecisionId::new(),
         agent: a.id,
@@ -1037,7 +1037,7 @@ fn decision(a: &AgentInfo, kind: DecisionKind, created_ms: u64) -> Decision {
     }
 }
 
-fn plan(goal: &str) -> PlanInput {
+pub(super) fn plan(goal: &str) -> PlanInput {
     PlanInput { skill: None, goal: goal.into(), steps: vec![PlanStep { what: "do it".into(), tools: vec![], files: vec![] }], network: false }
 }
 

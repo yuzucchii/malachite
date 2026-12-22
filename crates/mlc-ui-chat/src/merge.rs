@@ -231,6 +231,7 @@ fn render_file(card: &MergeCard, f: &FileRow, ui: &MergeUi, actions: &MergeActio
     };
 
     let mut row = div()
+        .debug_selector(|| "merge-file".into())
         .flex()
         .flex_col()
         .gap(px(4.))
