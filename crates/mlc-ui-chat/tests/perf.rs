@@ -195,8 +195,9 @@ fn row_building_phases(cx: &mut TestAppContext) {
     let traj = mlc_ui_chat::model::extract_trajectory(&msgs, &segments);
     let a = time(&mut || drop(mlc_ui_chat::model::build_rows(&msgs, Some((false, false)))));
     let b = time(&mut || drop(mlc_ui_chat::model::extract_trajectory(&msgs, &segments)));
-    let c = time(&mut || drop(mlc_ui_chat::model::row_splice(&rows, &rows)));
-    let d = time(&mut || drop(mlc_ui_chat::model::changed_rows(&rows, &rows)));
+    let c = time(&mut || drop(mlc_ui_chat::model::row_edits(&rows, &rows)));
+    let edits = mlc_ui_chat::model::row_edits(&rows, &rows);
+    let d = time(&mut || drop(mlc_ui_chat::model::changed_rows(&rows, &rows, &edits)));
     let e = time(&mut || assert!(traj == traj.clone()));
-    println!("PERF phases (2000 msgs, {} rows): build_rows {a:.3}ms, extract_trajectory {b:.3}ms, row_splice {c:.3}ms, changed_rows {d:.3}ms, trajectory clone+eq {e:.3}ms", rows.len());
+    println!("PERF phases (2000 msgs, {} rows): build_rows {a:.3}ms, extract_trajectory {b:.3}ms, row_edits {c:.3}ms, changed_rows {d:.3}ms, trajectory clone+eq {e:.3}ms", rows.len());
 }

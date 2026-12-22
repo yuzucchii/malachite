@@ -194,3 +194,23 @@ fn a_refused_limit_is_shown_as_it_was(cx: &mut TestAppContext) {
     assert!(shown(vcx, "pragma:note"));
     store.read_with(vcx, |s, _| assert_eq!(s.pragma.settings, Default::default()));
 }
+
+#[gpui::test]
+fn the_wheel_over_the_models_moves_them_and_not_the_page(cx: &mut TestAppContext) {
+    let (_, cx) = open(cx, &Daemon::new());
+    click(cx, "pragma:model");
+    let list = bring(cx, "pragma:model:list");
+    wait(cx, 400); // Another gesture than the one that brought it here.
+    let same = cx.debug_bounds("pragma:model:same").expect("the first entry");
+    cx.simulate_event(ScrollEvent { position: list.center(), delta: ScrollDelta::Pixels(point(px(0.), px(-30.))), ..Default::default() });
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("pragma:model:list"), Some(list), "the page stays");
+    let now = cx.debug_bounds("pragma:model:same").expect("partly in view");
+    assert_eq!(now.top(), same.top() - px(30.), "the models move");
+}
+
+/// Every scroll container of this crate takes part in scroll arbitration (docs/specs/scroll.md).
+#[test]
+fn no_raw_scroll_containers() {
+    mlc_ui_kit::scroll::lint::assert_no_raw_scrollers(env!("CARGO_MANIFEST_DIR"));
+}

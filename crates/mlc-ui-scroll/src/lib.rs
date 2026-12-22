@@ -150,6 +150,7 @@
 
 mod area;
 mod guard;
+mod keep;
 mod latch;
 #[cfg(any(test, feature = "test-support"))]
 pub mod lint;
@@ -159,5 +160,6 @@ pub mod scene;
 
 pub use area::{ScrollArea, ScrollExt};
 pub use guard::{ScrollGuard, ScrollProbe};
+pub use keep::{AtStart, Edits, keep_top_row};
 pub use latch::{GestureAxis, GesturePhase, LATCH_GAP, POINTER_SLACK, Pointer, ScrollLatch, Travel, Verdict};
 pub use lists::{ListScrollExt, UniformListScrollExt};

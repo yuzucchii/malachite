@@ -1214,7 +1214,8 @@ when `store.source_name() == "mock"` (106). ("Fast" is no longer one of them: th
     Cost & caps), the status bar's usage item.
 * **mlc-ui-scroll**: scroll arbitration, one wheel event moves one scroll container (docs/specs/scroll.md): `ScrollExt`
   (`div().scroll_y(id)`, `scroll_x`, `scroll_xy`, `scroll_axes`), `ScrollArea`, `guard_scroll` for `uniform_list` and
-  `gpui::list`, `ScrollGuard`, `ScrollProbe`, `ScrollLatch`. Depends only on gpui; re-exported by the kit, used directly by
+  `gpui::list`, `ScrollGuard`, `ScrollProbe`, `ScrollLatch`; `Edits` and `keep_top_row` keep what a reader sees in place when
+  the rows of a list change. Depends only on gpui; re-exported by the kit, used directly by
   the dock. Never write `overflow_*_scroll` or a bare list. Test helpers `scene` and `lint` behind `test-support`. Why these
   bugs repeat, and a checklist: docs/GPUI-PITFALLS.md.
 * **mlc-ui-kit**: `scroll` (re-export of `mlc-ui-scroll`); `layout` (`row`, `column`, `section`, and `responsive`, the one

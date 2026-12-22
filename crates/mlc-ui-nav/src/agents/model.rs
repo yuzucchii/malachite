@@ -391,6 +391,27 @@ pub(super) struct SwarmRow {
     pub open: bool,
 }
 
+/// One item of the drawn list. The headings are items of their own, so that a row that comes to lead its group, or stops
+/// doing so, does not move under the reader.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum Item {
+    Heading(&'static str),
+    Agent(AgentId),
+    Swarm(WorkflowId),
+}
+
+/// The items `rows` are drawn as, each with the index of its row (for a heading, of the first row under it).
+pub(super) fn items(rows: &[PanelRow], sort: AgentSort) -> Vec<(Item, usize)> {
+    let mut items = Vec::with_capacity(rows.len() + 4);
+    for (ix, row) in rows.iter().enumerate() {
+        if let Some((title, _)) = row.section.filter(|_| sort == AgentSort::Activity) {
+            items.push((Item::Heading(title), ix));
+        }
+        items.push((row.swarm.as_ref().map_or(Item::Agent(row.id), |swarm| Item::Swarm(swarm.id.clone())), ix));
+    }
+    items
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PanelRow {
     /// For a [`SwarmRow`]: the first agent of the workflow.

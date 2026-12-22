@@ -64,6 +64,16 @@ impl Code {
             .collect();
         Some((&self.text[range.start..end], spans))
     }
+
+    /// Where line `ix` is in a newer reading of the file: a change above it (all that differs, taken as one block) pushes
+    /// it down or up, one below or around it does not.
+    pub fn line_in(&self, newer: &Code, ix: usize) -> usize {
+        let same = |(a, b): &(&Range<usize>, &Range<usize>)| self.text[(*a).clone()] == newer.text[(*b).clone()];
+        let before = self.lines.iter().zip(&newer.lines).take_while(same).count();
+        let rest = self.lines.len().min(newer.lines.len()) - before;
+        let after = self.lines.iter().rev().zip(newer.lines.iter().rev()).take(rest).take_while(same).count();
+        if ix >= before && ix >= self.lines.len() - after { ix + newer.lines.len() - self.lines.len() } else { ix }
+    }
 }
 
 #[cfg(test)]
@@ -86,6 +96,18 @@ mod tests {
         assert!(spans.iter().any(|(r, t)| *t == SyntaxToken::String && &third[r.clone()] == "\"q\""));
         assert!(code.line(3).is_none());
         assert_eq!(code.widest, 2);
+    }
+
+    #[test]
+    fn a_line_is_found_again_after_a_change() {
+        let code = |text: &str| Code::new("notes.txt", text.into(), false, 0);
+        let old = code("a\nb\nc\nd\ne\n");
+        let places = |new: &str| (0..5).map(|ix| old.line_in(&code(new), ix)).collect::<Vec<_>>();
+        assert_eq!(places("a\nb\nc\nd\ne\n"), [0, 1, 2, 3, 4]);
+        assert_eq!(places("x\ny\na\nb\nc\nd\ne\n"), [2, 3, 4, 5, 6], "two lines above all");
+        assert_eq!(places("a\nb\nX\nY\nd\ne\n"), [0, 1, 2, 4, 5], "one line became two");
+        assert_eq!(places("a\nd\ne\n"), [0, 1, 2, 1, 2], "two lines are gone");
+        assert_eq!(places("a\nb\nc\nd\ne\nf\n"), [0, 1, 2, 3, 4]);
     }
 
     #[test]

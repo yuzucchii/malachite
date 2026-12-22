@@ -28,6 +28,7 @@ use gpui::{
 use mlc_protocol::files::{FileContents, FileEntry, MAX_READ_FILE_LIMIT};
 use mlc_protocol::{CategoryId, ChangesetId, GrepHit, Request, Response, SymbolHit, SymbolKind};
 use mlc_ui_chat::{DiffWidget, SymbolSearchWidget, effective_category};
+use mlc_ui_kit::scroll::keep_top_row;
 use mlc_ui_kit::{
     Button, ButtonSize, CopyButton, IconButton, InputEvent, ListScrollbar, Menu, Select, SelectEvent, SelectOption, TextInput,
     UniformListScrollExt as _, icons as ic,
@@ -505,7 +506,7 @@ impl Explorer {
         cx.notify();
     }
 
-    /// (Re)read the previewed file from the shown branch.
+    /// (Re)read the previewed file from the shown branch. Read for the first time, it is shown at its line.
     fn load_preview(&mut self, cx: &mut Context<Self>) {
         let (Some(id), Some(preview)) = (self.category(), self.preview.as_mut()) else { return };
         let path = preview.path.clone();
@@ -524,8 +525,11 @@ impl Explorer {
             };
             let _ = this.update(cx, |this, cx| {
                 let Some(preview) = this.preview.as_mut().filter(|p| p.path == path) else { return };
-                if let (Body::Text(_), Some(line)) = (&body, preview.line) {
-                    preview.scroll.scroll_to_item_strict(line.saturating_sub(1) as usize, ScrollStrategy::Center);
+                match (&preview.body, &body, preview.line) {
+                    // The file was read again (somebody committed): the line at the top of the view stays there.
+                    (Body::Text(old), Body::Text(new), _) => keep_top_row(&preview.scroll, old.lines.len(), |top| Some(old.line_in(new, top))),
+                    (_, Body::Text(_), Some(line)) => preview.scroll.scroll_to_item_strict(line.saturating_sub(1) as usize, ScrollStrategy::Center),
+                    _ => {}
                 }
                 preview.body = body;
                 preview._task = None;

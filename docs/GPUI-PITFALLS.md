@@ -46,6 +46,11 @@ when somebody goes around them.
 * `overflow_x_scroll()` does not ignore the vertical wheel: the wheel over a wide code block pans the block.
 * Wide content in a sideways scroller must be a `flex_none().min_w_full()` child of a flex container. As a plain block it is
   as wide as the viewport and there is nothing to scroll to.
+* New data must not move a reader. `ListState::reset`, a `splice` over the row at the top, and a "reveal the selected row"
+  that runs on every refresh all do. Compare the rows by a key and replace only what changed; reveal only when the person
+  asked. (M: `scroll::Edits`, `scroll::keep_top_row`; `docs/specs/scroll.md` §5.)
+* `list` counts rows it has not drawn as 0 px, and a scroll skips rows of 0 px. Measured rows above a page that has just
+  come in let one hard flick jump over all of it.
 * A dim behind a popup is only paint. Put an `.occlude()` layer under the popup, or the wheel and clicks go through.
 
 ```rust
@@ -72,6 +77,7 @@ list(state.clone(), f)                               list(state.clone(), f).guar
       made in `render`.
 - [ ] Wheel over the inner box moves only the inner box; after a pause at its end, the outer one moves.
 - [ ] A sideways swipe over a vertical list pans what is behind it, and the list stays put.
+- [ ] Scrolled to the middle, rows added and removed above: the same row is at the same place.
 - [ ] Popups occlude what they dim.
 - [ ] No size is measured and then applied through `notify`; a resize does not make the view notify itself.
 - [ ] Every flex item with text or a list has `min_w_0()` / `min_h_0()`; every section clips or scrolls.

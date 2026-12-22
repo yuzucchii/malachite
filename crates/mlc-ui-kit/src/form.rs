@@ -661,14 +661,23 @@ impl Select {
     pub fn selected_value(&self) -> Option<SharedString> {
         self.selected_option().map(|o| o.value.clone())
     }
-    /// Replace options; keeps the selection if the same value still exists.
+    /// Replace options; keeps the selection if the same value still exists. A list that is open stays open: the
+    /// highlighted option and the one at the top of the view keep their places (nobody chooses while options move).
     pub fn set_options(&mut self, options: Vec<SelectOption>, cx: &mut Context<Self>) {
-        let prev = self.selected_value();
+        if self.options == options {
+            return;
+        }
+        let new_place = |old: Option<&SelectOption>| old.and_then(|old| options.iter().position(|o| o.value == old.value));
+        let selected = new_place(self.selected_option());
+        let cursor = new_place(self.options.get(self.cursor)).unwrap_or(self.cursor.min(options.len().saturating_sub(1)));
+        if self.open {
+            crate::scroll::keep_top_row(&self.scroll, self.options.len(), |top| new_place(self.options.get(top)));
+        }
         self.focus_handle = self.focus_handle.clone().tab_stop(!options.is_empty());
+        self.open &= !options.is_empty();
+        self.cursor = cursor;
+        self.selected = selected;
         self.options = options;
-        self.open = false;
-        self.cursor = 0;
-        self.selected = prev.and_then(|v| self.options.iter().position(|o| o.value == v));
         cx.notify();
     }
     /// Programmatic selection (does not emit).
@@ -996,7 +1005,7 @@ mod tests {
     use super::*;
 
     #[gpui::test]
-    fn replacing_options_tracks_values_and_resets_the_cursor(cx: &mut App) {
+    fn replacing_options_tracks_values_and_leaves_an_open_list_open(cx: &mut App) {
         let options = || vec![SelectOption::simple("One"), SelectOption::simple("Two")];
         let select = cx.new(|cx| Select::new(options(), cx).selected_index(Some(99)));
         select.update(cx, |s, cx| {
@@ -1005,11 +1014,12 @@ mod tests {
             s.toggle(cx);
             assert!(s.open);
             assert_eq!(s.cursor, 1);
-            s.set_options(vec![SelectOption::simple("Two")], cx);
-            assert!(!s.open);
-            assert_eq!(s.selected(), Some(0));
-            assert_eq!(s.cursor, 0);
+            s.set_options(["Zero", "One", "Two"].map(SelectOption::simple).to_vec(), cx);
+            assert_eq!((s.open, s.selected(), s.cursor), (true, Some(2), 2));
+            s.set_options(vec![SelectOption::simple("One")], cx);
+            assert_eq!((s.open, s.selected(), s.cursor), (true, None, 0));
             s.set_options(Vec::new(), cx);
+            assert!(!s.open);
             s.toggle(cx);
             assert!(!s.open);
             assert!(s.selected_value().is_none());
@@ -1072,6 +1082,29 @@ mod scroll_tests {
 
     // The list opens below the trigger (y 82..) and is 8 rows of 36 px: (100, 150) is inside it.
     const OVER_LIST: (f32, f32) = (100., 150.);
+
+    /// The options of an open list change (a new branch): the one at the top of the view stays there.
+    #[gpui::test]
+    fn an_open_list_keeps_its_place_when_options_come_in_above(cx: &mut TestAppContext) {
+        let (select, pg) = (new_select(cx, 30), ScrollHandle::new());
+        let (_, cx) = open(cx, page(&select, &pg));
+        open_select(&select, cx);
+        cx.simulate_event(wheel(OVER_LIST.0, OVER_LIST.1, -100.));
+        let change = |cx: &mut VisualTestContext, options: Vec<String>| {
+            select.update(cx, |s, cx| s.set_options(options.into_iter().map(SelectOption::simple).collect(), cx));
+            cx.run_until_parked();
+            assert!(select.read_with(cx, |s, _| s.open), "the list stays open");
+        };
+        let old = || (0..30).map(|i| format!("Option {i}"));
+        change(cx, old().collect());
+        assert_eq!(list_y(&select, cx), -100., "the same options are no change");
+        change(cx, ["A", "B"].map(String::from).into_iter().chain(old()).collect());
+        assert_eq!(list_y(&select, cx), -100. - 2. * 36., "two more above");
+        change(cx, old().skip(1).collect());
+        assert_eq!(list_y(&select, cx), -100. + 36., "one less above");
+        change(cx, old().skip(1).take(3).collect());
+        assert_eq!(list_y(&select, cx), 0., "all of them fit");
+    }
 
     #[gpui::test]
     fn the_open_list_scrolls_alone_and_the_page_beside_it_scrolls_on_its_own(cx: &mut TestAppContext) {

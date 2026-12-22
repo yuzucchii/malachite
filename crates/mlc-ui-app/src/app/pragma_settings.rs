@@ -29,7 +29,9 @@ use mlc_protocol::pragma::{
 use mlc_protocol::workflow::MAX_ROUNDS;
 use mlc_protocol::reasoning::ModelPrice;
 use mlc_protocol::{AuthState, ModelInfo, ProviderId};
-use mlc_ui_kit::{Button, ButtonSize, InputEvent, ListScrollbar, Slider, Switch, TextInput, Tooltip, icons as ic};
+use mlc_ui_kit::{
+    Button, ButtonSize, InputEvent, ListScrollbar, Slider, Switch, TextInput, Tooltip, UniformListScrollExt as _, icons as ic,
+};
 use mlc_ui_nav::provider_label;
 use mlc_ui_state::AppStore;
 use mlc_ui_theme::ActiveTheme as _;
@@ -658,7 +660,7 @@ impl PragmaSection {
                 count,
                 cx.processor(|p, range: std::ops::Range<usize>, _, cx| range.filter_map(|ix| p.option_row(ix, cx)).collect::<Vec<_>>()),
             )
-            .track_scroll(&self.list_scroll)
+            .guard_scroll(&self.list_scroll)
             .with_decoration(ListScrollbar::new(cx.entity_id(), &self.list_scroll))
             .h(px(OPTION * count.min(LIST_ROWS) as f32))
             .w_full()

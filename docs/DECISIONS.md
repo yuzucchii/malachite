@@ -1827,3 +1827,13 @@ Taken while the parts were put together:
      identity in Basic, Moderate and High, for chat agents and Claude Code alike. It names what counts as a hack, so a
      model can check itself, and what to do instead: say that the clean way is bigger or impossible, and ask. The
      prompt ceilings of 236 rise by 140 tokens for it.
+408. **The app does not merge** (2026-12-22, the owner: agents settle merges, the app does not offer them). No merge cards,
+     choosers, buttons, badges or "needs you" entries. A merge that waits is one quiet line with the command to copy
+     (`mlc merge <branch>`), in its room and on the branch in the changes view, whose diff stays read only. What an agent
+     lands is one line in the chat.
+409. **A list keeps the row that is read, and an open choice stays open** (2026-12-22). Lists compare their rows by a key and
+     hold the row at the top of the view (`mlc_ui_scroll::Edits`); only a list at its very top shows what is new. New
+     options no longer close an open `Select`: the cursor and the selection follow their values.
+410. **Fullscreen ends when another view is opened or focused** (2026-12-22). The alternative, opening it in the fullscreen
+     pane, would change the layout the person comes back to. A view that opens as a tab of that pane anyway stays
+     fullscreen. "Close view" closes an open header editor and nothing behind it.

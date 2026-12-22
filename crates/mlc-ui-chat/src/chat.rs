@@ -28,6 +28,7 @@ use gpui::{
 };
 use mlc_protocol::*;
 use mlc_ui_kit::layout::{column, responsive};
+use mlc_ui_kit::scroll::AtStart;
 use mlc_ui_kit::{
     Button, Chip, DotStatus, EffortFire, InputEvent, Label, ListScrollExt as _, MarkdownDoc, ScrollExt, StatusDot, TextArea, TextInput, Tooltip, icons,
 };
@@ -472,16 +473,9 @@ impl ChatWidget {
             self.activity = Default::default();
             self.activity.rebuild(&trajectory, &self.traj_list, true);
         } else {
-            let edits = model::row_splices(&self.rows, &new_rows);
-            let top = self.list.logical_scroll_top();
-            let keep_in_view = edits.first().and_then(|(range, count)| model::prepend_anchor(&self.rows, range, *count, top.item_ix));
-            for (range, count) in edits.iter().rev() {
-                self.list.splice(range.clone(), *count);
-            }
-            if let Some(ix) = keep_in_view {
-                self.list.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(0.) });
-            }
-            for i in model::changed_after(&self.rows, &new_rows, &edits) {
+            let edits = model::row_edits(&self.rows, &new_rows);
+            edits.apply(&self.list, AtStart::KeepRow);
+            for i in model::changed_rows(&self.rows, &new_rows, &edits) {
                 self.list.remeasure_items(i..i + 1);
             }
             // Only when the steps changed (a streaming text delta leaves them as they are).
