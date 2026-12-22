@@ -4,14 +4,14 @@
 //! * [`pause`] writes it down and cuts every turn of its agents; [`hold`] (the first thing of a look) keeps it so: a turn that
 //!   the engine had just begun, or that a queued message of the engine begins, is cut too. An agent the owner writes to
 //!   meanwhile answers him.
-//! * [`resume`] ends it. The agents that were cut (`Record::cut`) go on one after the other ([`go_on`]).
+//! * [`resume`] ends it. The agents that worked wait for a place each (`Record::stand`), and go on one after the other as
+//!   places are given out (`run.rs`): never more of them than may work at once.
 //! * [`check`] adds up what the agents used and looks at the disk.
 
 use super::hands::has_cards;
 use super::run::{BRIEF, CANCELLED, Mem, SAFETY, Step};
-use super::{Live, Record, conflict, room};
-use crate::core::{Core, RpcResult};
-use mlc_protocol::lifecycle::Lifecycle;
+use super::{Live, Record, Run, conflict};
+use crate::core::{AgentRt, Core, RpcResult};
 use mlc_protocol::pragma::{MAX_MAX_PARALLEL, MIN_MAX_PARALLEL};
 use mlc_protocol::usage::format_usd;
 use mlc_protocol::*;
@@ -36,15 +36,13 @@ struct Used {
     last: bool,
 }
 
-/// What this process knows of a workflow's money and of the way out of a pause.
+/// What this process knows of a workflow's money.
 #[derive(Default)]
 pub(super) struct Mind {
     added_up: Option<Instant>,
     used: HashMap<AgentId, Used>,
     /// What agents used that are gone since before this process: in the stored sum, and nowhere else.
     lost: Option<Used>,
-    /// When the next agent that was cut goes on.
-    next: Option<Instant>,
 }
 
 // ───────────────────────────────── standing still ─────────────────────────────────
@@ -70,27 +68,25 @@ pub(super) fn pause(core: &Core, live: &Live, by: PausedBy, why: &str) {
     }
 }
 
-/// Cut the turns of the agents that work, and remember whose: they go on where they stopped. `which`: the agent's run, and
-/// the message its turn answers.
-fn cut(core: &Core, live: &Live, which: impl Fn(&super::Run, Option<MessageId>) -> bool) -> Vec<AgentId> {
-    let at_work: Vec<(String, AgentId)> = live.read(|r| {
-        let runs = r.runs.iter().filter(|(t, _)| r.status.task(t).is_some_and(|t| t.state == TaskState::Running));
-        runs.filter(|(_, x)| core.agent_rt(x.agent).is_some_and(|rt| rt.handle.is_alive() && !rt.handle.at_rest() && which(x, rt.handle.current_input()))).map(|(t, x)| (t.clone(), x.agent)).collect()
-    });
-    if at_work.is_empty() {
-        return Vec::new();
-    }
-    live.change(core, |r| {
-        for (t, _) in &at_work {
-            if !r.cut.contains(t) {
-                r.cut.push(t.clone());
-            }
-        }
-    });
-    for rt in at_work.iter().filter_map(|(_, a)| core.agent_rt(*a)) {
+/// Cut the turns of the agents that work. `which`: the agent's run, and the message its turn answers. True: there was one.
+fn cut(core: &Core, live: &Live, which: impl Fn(&Run, Option<MessageId>) -> bool) -> bool {
+    let at_work: Vec<Arc<AgentRt>> = running(live, |_| true).into_iter().filter_map(|(_, x)| core.agent_rt(x.agent).filter(|rt| rt.handle.is_alive() && !rt.handle.at_rest() && which(&x, rt.handle.current_input()))).collect();
+    for rt in &at_work {
         rt.handle.cancel();
     }
-    at_work.into_iter().map(|(_, a)| a).collect()
+    !at_work.is_empty()
+}
+
+/// The tasks that run, with what their agents were given.
+fn running(live: &Live, which: impl Fn(&Run) -> bool) -> Vec<(String, Run)> {
+    live.read(|r| r.runs.iter().filter(|(t, x)| r.status.task(t).is_some_and(|t| t.state == TaskState::Running) && which(x)).map(|(t, x)| (t.clone(), x.clone())).collect())
+}
+
+/// It is in a turn that somebody else than the engine has begun since the pause: it answers him, and nobody cuts that.
+fn answers(core: &Core, x: &Run, since: Millis) -> bool {
+    let of_others = |m: &MessageId| *m != x.message && Some(*m) != x.after;
+    let input = core.agent_rt(x.agent).filter(|rt| rt.handle.is_alive()).and_then(|rt| rt.handle.current_input()).filter(of_others);
+    input.and_then(|m| core.store.get_message(m).ok().flatten()).is_some_and(|m| m.created_ms >= since)
 }
 
 /// It is paused: every turn is cut and nothing starts. `Some`: look again after this.
@@ -112,7 +108,7 @@ pub(super) async fn hold(core: &Arc<Core>, live: &Live) -> Option<Duration> {
     let cut = cut(core, live, |x, input| input.is_some_and(|m| m == x.message || Some(m) == x.after));
     // One that waits for a permission ends its turn on the cancel. Its question goes away: it asks again when it goes on.
     let asks = |a: &AgentId| core.agent_rt(*a).is_some_and(|rt| matches!(rt.handle.info().state, AgentState::AwaitingPermission { .. }));
-    let stopped: Vec<AgentId> = live.read(|r| r.cut.iter().filter_map(|t| r.runs.get(t)).map(|x| x.agent).collect());
+    let stopped: Vec<AgentId> = running(live, |x| asks(&x.agent)).into_iter().filter(|(_, x)| !answers(core, x, p.since_ms)).map(|(_, x)| x.agent).collect();
     let till = Instant::now() + CANCELLED;
     while stopped.iter().any(asks) && Instant::now() < till {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -120,52 +116,23 @@ pub(super) async fn hold(core: &Arc<Core>, live: &Live) -> Option<Duration> {
     for info in stopped.iter().filter(|a| asks(a)).filter_map(|a| core.agent_info(*a).ok()).filter(|i| has_cards(core, i)) {
         core.deny_pending_of(info.category, &[info.id], "the workflow is paused");
     }
-    Some(if cut.is_empty() { SAFETY } else { BRIEF })
+    Some(if cut { BRIEF } else { SAFETY })
 }
 
+/// It goes on. Everybody who worked waits for a place, also one whose key was refused or whose limit ended meanwhile. Only who
+/// answers the owner has one, and goes on with its task after that.
 fn end(core: &Core, live: &Live) {
-    room::set_right(core, live);
+    let since = live.read(|r| r.status.paused.as_ref().map(|p| p.since_ms)).unwrap_or_default();
+    let stand = running(live, |_| true).into_iter().filter(|(_, x)| !answers(core, x, since));
+    let stand: Vec<String> = stand.map(|(t, _)| t).collect();
     live.change(core, |r| {
+        stand.iter().for_each(|t| r.stand(t));
         r.status.paused = None;
         if r.status.waiting.as_ref().is_some_and(|w| w.kind == WaitKind::Paused) {
             r.status.waiting = None;
         }
     });
     live.wake.notify_one();
-}
-
-/// The agents a pause has cut go on, one after the other and only while there is room: [`super::hands::watch`] tells one
-/// that is in `Mem::restart` to go on, like one that a stop of mlcd has cut.
-pub(super) fn go_on(core: &Core, live: &Live, mem: &mut Mem) -> Step {
-    let Some(first) = live.read(|r| r.cut.first().cloned()) else { return Step::Idle };
-    let agent = live.read(|r| r.status.task(&first).filter(|t| t.state == TaskState::Running).and_then(|_| r.runs.get(&first)).filter(|x| !x.released).map(|x| x.agent));
-    let Some(agent) = agent else {
-        live.change(core, |r| r.cut.retain(|t| *t != first));
-        return Step::Changed;
-    };
-    if let Some(left) = mem.pause.next.map(|n| n.saturating_duration_since(Instant::now())).filter(|d| !d.is_zero()) {
-        return Step::Soon(left);
-    }
-    // Its turn is still ending.
-    if core.agent_rt(agent).is_some_and(|rt| rt.handle.is_alive() && !rt.handle.at_rest()) {
-        let busy = core.agent_rt(agent).is_some_and(|rt| rt.handle.info().state.lifecycle() == Lifecycle::Busy);
-        // The owner wrote to it during the pause: it works, and is told nothing.
-        if busy && mem.pause.next.is_some() {
-            live.change(core, |r| r.cut.retain(|t| *t != first));
-            return Step::Changed;
-        }
-        return Step::Soon(BRIEF);
-    }
-    let (provider, alone) = live.read(|r| (r.provider.clone(), !r.runs.values().any(|x| core.agent_rt(x.agent).is_some_and(|rt| rt.handle.info().state.lifecycle() == Lifecycle::Busy))));
-    if let Err(full) = room::room(core, live, mem, &provider, alone) {
-        mem.full = true;
-        return Step::Soon(full.after);
-    }
-    mem.pause.next = Some(Instant::now() + core.cfg.swarm.apart);
-    mem.restart.insert(first.clone());
-    mem.idle.remove(&agent);
-    live.change(core, |r| r.cut.retain(|t| *t != first));
-    Step::Changed
 }
 
 // ───────────────────────────────── money and disk ─────────────────────────────────

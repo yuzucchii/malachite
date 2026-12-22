@@ -9,7 +9,7 @@
 //! * At the **resume** (the reset passed, or the owner's `ResumeHold`) an agent whose work the hold stopped is told
 //!   to continue (`usage.continue.<agent>` remembers it), then its parked messages are delivered in order. An agent
 //!   that is offline then (the online cap turned it off while it waited) gets both when it comes online
-//!   ([`came_online`]). **Cancel** ends the hold without either: the parked messages stay in the room.
+//!   ([`came_online`]), and one that its workflow has wait (`crate::workflow::stands`) when its workflow has it go on. **Cancel** ends the hold without either: the parked messages stay in the room.
 //! * A hold that comes back within 30 minutes of resuming by itself is a re-hold; after
 //!   [`usage::MAX_AUTO_REHOLDS`] the account waits for the owner.
 
@@ -520,9 +520,9 @@ fn wakes(core: &Core, agent: AgentId) -> bool {
     on && (g.owed.contains(&agent) || g.later.contains_key(&agent) || g.agents.get(&agent).is_some_and(|h| !h.queued.is_empty()))
 }
 
-/// The agent's actor runs and may start a turn now (not while mlcd is quiesced).
+/// The agent's actor runs and may start a turn now (not while mlcd is quiesced, or its workflow has it wait).
 fn takes(core: &Core, agent: AgentId) -> Option<Arc<crate::core::AgentRt>> {
-    let rt = core.agent_rt(agent).filter(|rt| rt.handle.is_alive())?;
+    let rt = core.agent_rt(agent).filter(|rt| rt.handle.is_alive() && !crate::workflow::stands(core, agent))?;
     (!crate::quiesce::is_quiesced(core) && rt.handle.info().state.lifecycle().is_online()).then_some(rt)
 }
 
@@ -557,8 +557,8 @@ fn resume_agent(core: &Core, agent: AgentId, why: Ended) {
     core.publish_meta(agent);
     let Some(rt) = rt else {
         if owed || !hold.queued.is_empty() {
-            post(core, info.category, info.room, &offline_notice(&info.spec.name, why, owed, hold.queued.len()));
-            tracing::info!(agent = %agent, queued = hold.queued.len(), owed, "usage: hold ended while the agent is offline; kept for when it comes online");
+            post(core, info.category, info.room, &later_notice(&info.spec.name, why, owed, hold.queued.len(), crate::workflow::stands(core, agent)));
+            tracing::info!(agent = %agent, queued = hold.queued.len(), owed, "usage: hold ended while the agent cannot go on; kept for when it can");
         }
         return;
     };
@@ -576,8 +576,8 @@ fn resume_agent(core: &Core, agent: AgentId, why: Ended) {
     tracing::info!(agent = %agent, queued = hold.queued.len(), owed, "usage: hold ended, the agent continues");
 }
 
-/// What the room is told when a hold ends while its agent is offline.
-fn offline_notice(name: &str, why: Ended, owed: bool, queued: usize) -> String {
+/// What the room is told when a hold ends while its agent is offline, or (`stands`) its workflow has it wait.
+fn later_notice(name: &str, why: Ended, owed: bool, queued: usize, stands: bool) -> String {
     let head = match why {
         Ended::Owner => "Resumed",
         Ended::Reset => "The limit reset",
@@ -588,16 +588,17 @@ fn offline_notice(name: &str, why: Ended, owed: bool, queued: usize) -> String {
         1 => "the message that came meanwhile".to_string(),
         n => format!("the {n} messages that came meanwhile"),
     };
+    let (is, when) = if stands { ("waits for its turn in its workflow", "when that comes") } else { ("is offline", "when it is brought online") };
     let then = match (owed, queued) {
-        (true, 0) => "it continues when it is brought online.".to_string(),
-        (true, _) => format!("it continues, and gets {messages}, when it is brought online."),
-        (false, 1) => format!("{messages} is handed over when it is brought online."),
-        (false, _) => format!("{messages} are handed over when it is brought online."),
+        (true, 0) => format!("it continues {when}."),
+        (true, _) => format!("it continues, and gets {messages}, {when}."),
+        (false, 1) => format!("{messages} is handed over {when}."),
+        (false, _) => format!("{messages} are handed over {when}."),
     };
-    format!("{head}, but {} is offline: {then}", at_name(name))
+    format!("{head}, but {} {is}: {then}", at_name(name))
 }
 
-/// An agent came online (the owner's or the Chordinator's "on", a restart, mlcd's start): the continue and the
+/// An agent came online (the owner's or the Chordinator's "on", a restart, mlcd's start), or its workflow has it go on: the continue and the
 /// messages a hold kept for it while it was offline are handed over now, the continue first. Nothing while it is
 /// still held (the resume does it).
 pub(crate) fn came_online(core: &Core, agent: AgentId) {

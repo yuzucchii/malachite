@@ -492,7 +492,8 @@ pub enum WorkflowCmd {
     #[command(group(clap::ArgGroup::new("limit").required(true).multiple(true).args(["at_once", "budget"])))]
     Limit {
         id: String,
-        /// Agents at once, at most.
+        /// Agents at once, at most. Lowered while more work: they finish their turn, then those above it wait, with their
+        /// conversation kept, and go on as places get free.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..))]
         at_once: Option<u8>,
         /// Dollars it may cost on API keys ("50", "$12.50"), or "none".

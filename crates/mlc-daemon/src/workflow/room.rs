@@ -4,7 +4,7 @@
 //!   nothing else ([`works`]): not the online cap, not the limits of spawning.
 //! * [`trouble`] reads the error an agent ended with. When it is not the task's fault, the task waits: for the owner
 //!   (`pause`), or for the provider ([`Outage`]). [`outage`] has one agent try again when it is time; when that one is
-//!   answered the others go on through `Record::cut`, one after the other, as after a pause.
+//!   answered the others wait for a place each (`Record::stand`) and go on one after the other, as after a pause.
 //! * [`Noted`]: what a task says while its agent waits for something of this daemon.
 
 use super::run::{Mem, Step, Wait};
@@ -239,12 +239,7 @@ pub(super) fn trouble(core: &Core, live: &Live, mem: &mut Mem, task: &str, error
         Trouble::Work => false,
         // Whoever resumes the workflow has set it right: then the agent goes on like those the pause cut.
         Trouble::Setup => {
-            let provider = live.change(core, |r| {
-                if !r.cut.iter().any(|t| t == task) {
-                    r.cut.push(task.to_string());
-                }
-                r.provider.clone()
-            });
+            let provider = live.read(|r| r.provider.clone());
             tracing::warn!("workflow {}: {provider} refuses the agent of task {task}", live.id);
             pause::pause(core, live, PausedBy::Setup, &format!("{provider} refuses its agents ({}). Set the key, the sign-in or the account right, then resume it.", error.trim_end_matches('.')));
             true
@@ -274,15 +269,6 @@ pub(super) fn trouble(core: &Core, live: &Live, mem: &mut Mem, task: &str, error
     }
 }
 
-/// A pause ends. Agents that were refused meanwhile were refused before the owner had set it right: they go on too, and
-/// their old error says nothing any more.
-pub(super) fn set_right(core: &Core, live: &Live) {
-    let refused = cut_off(core, live, Trouble::Setup);
-    if !refused.is_empty() {
-        live.change(core, |r| r.cut.extend(refused));
-    }
-}
-
 /// What the agent that tries the provider came to.
 enum Probe {
     Open,
@@ -293,7 +279,13 @@ enum Probe {
 }
 
 fn probed(core: &Core, live: &Live, mem: &Mem, task: &str, since: Millis) -> Probe {
-    let Some((t, agent, works)) = live.read(|r| r.status.task(task).and_then(|t| Some((t.clone(), r.runs.get(task)?.agent, r.works(t))))) else { return Probe::Gone };
+    let found = live.read(|r| {
+        let (t, x) = (r.status.task(task)?, r.runs.get(task)?);
+        // It gave its place back before it knew (a pause, a restart).
+        let stands = t.queued && !x.helped.is_owed();
+        (!stands).then(|| (t.clone(), x.agent, r.works(t)))
+    });
+    let Some((t, agent, works)) = found else { return Probe::Gone };
     if matches!(t.state, TaskState::Done { .. }) || (t.state == TaskState::Running && !works) {
         return Probe::Answered;
     }
@@ -325,13 +317,13 @@ fn probed(core: &Core, live: &Live, mem: &Mem, task: &str, since: Millis) -> Pro
     if core.history(info.room, None, 10).is_ok_and(|all| all.iter().any(said)) { Probe::Answered } else { Probe::Open }
 }
 
-/// Tasks whose agents stand still because of this trouble, in the plan's order.
-fn cut_off(core: &Core, live: &Live, by: Trouble) -> Vec<String> {
+/// Tasks whose agents stand still because their provider does not answer: those that have a place, or (`queued`) wait for one.
+fn cut_off(core: &Core, live: &Live, queued: bool) -> Vec<String> {
     let runs: Vec<(String, AgentId)> = live.read(|r| {
-        let stands = r.status.tasks().filter(|t| r.works(t) && !r.cut.contains(&t.name));
+        let stands = r.status.tasks().filter(|t| if queued { t.queued } else { r.works(t) });
         stands.filter_map(|t| Some((t.name.clone(), r.runs.get(&t.name)?.agent))).collect()
     });
-    let failed = |a: AgentId| core.agent_info(a).is_ok_and(|i| matches!(core.effective_state(&i), AgentState::Failed { error } if trouble_of(&error) == by));
+    let failed = |a: AgentId| core.agent_info(a).is_ok_and(|i| matches!(core.effective_state(&i), AgentState::Failed { error } if trouble_of(&error) == Trouble::Provider));
     runs.into_iter().filter(|(_, a)| failed(*a)).map(|(t, _)| t).collect()
 }
 
@@ -358,20 +350,37 @@ pub(super) async fn outage(core: &Arc<Core>, live: &Live, mem: &mut Mem) -> Step
         mem.waits.extend(waits(live, None));
         return Step::Soon(Duration::from_millis(left));
     }
+    // One that has a place already; after a restart nobody has.
+    let task = cut_off(core, live, false).into_iter().next().or_else(|| cut_off(core, live, true).into_iter().next());
     // Nobody is left who was cut off: the next start tells.
-    let Some(task) = cut_off(core, live, Trouble::Provider).into_iter().next() else { return over(core, live, mem) };
+    let Some(task) = task else { return over(core, live, mem) };
+    let most = crate::pragma::max_parallel(core);
+    let room = live.change(core, |r| {
+        let room = !r.task(&task).is_some_and(|t| t.queued) || r.working() < r.at_once(most);
+        if room {
+            r.give_place(&task);
+        }
+        room
+    });
+    // Others work, and may be about to hear from it.
+    if !room {
+        mem.waits.extend(waits(live, None));
+        return Step::Soon(PROBING);
+    }
     tracing::info!("workflow {}: the agent of task {task} tries the provider again (try {})", live.id, o.tries + 1);
     mem.restart.insert(task.clone());
     set(&|x| (x.probe, x.next_ms) = (Some(task.clone()), now))
 }
 
-/// It answers: everybody goes on, one after the other, and more start as at the beginning.
+/// It answers: everybody goes on when there is a place, one after the other, and more start as at the beginning.
 fn over(core: &Core, live: &Live, mem: &mut Mem) -> Step {
-    let back = cut_off(core, live, Trouble::Provider);
+    let back = cut_off(core, live, false);
     tracing::info!("workflow {}: its provider answers again; {} more agents go on", live.id, back.len());
     live.change(core, |r| {
         r.outage = None;
-        r.cut.extend(back);
+        for t in &back {
+            r.stand(t);
+        }
     });
     mem.room.restart();
     Step::Changed

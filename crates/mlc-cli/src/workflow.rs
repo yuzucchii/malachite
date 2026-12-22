@@ -10,6 +10,7 @@ use crate::{out, out_json, outln};
 use anyhow::{Context, Result, anyhow, bail};
 use mlc_client::Client;
 use mlc_protocol::usage::{format_usd, parse_usd};
+use mlc_protocol::workflow::TaskStep;
 use mlc_protocol::workflow::show::{self, Entry, Line};
 use mlc_protocol::workflow::steer::{Act, PausedBy, TaskDecision, WorkflowAction};
 use mlc_protocol::*;
@@ -280,10 +281,15 @@ async fn steer(ctx: &Ctx, c: &Client, id: &str, action: WorkflowAction) -> Resul
             .collect::<Vec<_>>()
             .join("\n"),
     };
+    let working = w.tasks().filter(|t| t.state == TaskState::Running && !t.queued && matches!(t.step, TaskStep::Work | TaskStep::Other)).count();
+    let lowered = matches!(&action, WorkflowAction::Limits { max_parallel: Some(n), .. } if usize::from(*n) < working);
     match c.call(Request::SteerWorkflow { id: w.id.clone(), action }).await? {
         Response::Workflow(w) if ctx.json => out_json(&w),
         Response::Workflow(w) => {
             outln(&said);
+            if lowered {
+                outln(&dim("agents above that finish their turn, then wait, and go on as places get free"));
+            }
             if let Some(p) = &w.paused {
                 outln(&dim(&format!("it is paused: {}", one_line(&p.why))));
             }

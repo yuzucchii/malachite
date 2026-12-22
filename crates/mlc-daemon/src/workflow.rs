@@ -137,9 +137,6 @@ struct Record {
     /// The provider does not answer.
     #[serde(default)]
     outage: Option<Outage>,
-    /// Tasks whose turn a pause cut.
-    #[serde(default)]
-    cut: Vec<String>,
     /// The owner said how many agents of it run at once.
     #[serde(default)]
     at_once: Option<u8>,
@@ -356,7 +353,6 @@ impl Record {
     /// is turned off by the next look, and what it had written is saved on its branch. Answers the merge of its work that
     /// waited for a decision: nobody wants that any more.
     fn decided(&mut self, task: &str, act: Act) -> Option<Merging> {
-        self.cut.retain(|t| t != task);
         if act == Act::Accept {
             return None;
         }
@@ -393,15 +389,32 @@ impl Record {
 
     fn working(&self) -> usize { self.status.tasks().filter(|t| self.works(t)).count() }
 
+    /// How many may work at once: the owner's number for this workflow, else that of the plan, which is never above the
+    /// setting (`most`).
+    fn at_once(&self, most: u8) -> usize { self.at_once.unwrap_or_else(|| self.spec.max_parallel.map_or(most, |n| n.min(most))).max(1).into() }
+
     /// Work goes back to the agent of `task`: it is told `words` when there is a place for it ([`run`] gives them out), like
     /// one that starts. `note`: what it does then.
     fn send_back(&mut self, task: &str, words: String, note: &str) {
         if let Some(x) = self.runs.get_mut(task) {
             x.filed = None;
-            x.helped.owe(words);
+            x.helped.owe_later(words);
         }
         if let Some(t) = self.task_mut(task) {
             (t.queued, t.note) = (true, Some(format!("{PLACE}{note}")));
+        }
+    }
+
+    /// `agent` still has `task`. What was seen of one that was replaced meanwhile (a decision of the owner) says nothing about it.
+    fn has(&self, task: &str, agent: Option<AgentId>) -> bool { self.runs.get(task).map(|x| x.agent) == agent }
+
+    /// The agent of `task` is stopped in the middle of its work (a pause, a restart, a limit that was lowered): its place is
+    /// free, and it goes on with its conversation when there is one for it again.
+    fn stand(&mut self, task: &str) {
+        if self.task(task).is_some_and(|t| self.works(t))
+            && let Some(t) = self.task_mut(task)
+        {
+            t.queued = true;
         }
     }
 
@@ -410,7 +423,9 @@ impl Record {
         let Some(t) = self.task_mut(task).filter(|t| t.queued) else { return };
         t.queued = false;
         t.note = t.note.take().map(|n| n.strip_prefix(PLACE).map(str::to_string).unwrap_or(n));
-        if let Some(x) = self.runs.get_mut(task) {
+        if let Some(x) = self.runs.get_mut(task)
+            && x.helped.choose()
+        {
             x.after = Some(MessageId::new());
         }
     }
@@ -653,11 +668,6 @@ pub(crate) struct Found(Vec<Arc<Live>>);
 /// here on reports to its workflow, and not to its orchestrator like any other child.
 pub(crate) fn find(core: &Arc<Core>) -> Found {
     let service = Arc::new(Service { core: Arc::downgrade(core), live: Default::default(), starting: Default::default() });
-    {
-        let mut all = SERVICES.lock();
-        all.retain(|s| s.core.strong_count() > 0);
-        all.push(service.clone());
-    }
     let mut open = Vec::new();
     for (k, v) in rows(core) {
         // Most are over: their plans are not read.
@@ -673,7 +683,20 @@ pub(crate) fn find(core: &Arc<Core>) -> Found {
         // The workers' finish summaries come through the spawn watcher.
         crate::spawn::watch(core);
     }
-    Found(open.into_iter().map(|r| register(&service, r)).collect())
+    let found = Found(open.into_iter().map(|r| register(&service, r)).collect());
+    {
+        let mut all = SERVICES.lock();
+        all.retain(|s| s.core.strong_count() > 0);
+        all.push(service);
+    }
+    for live in &found.0 {
+        hands::after_restart(core, live);
+        // What a usage limit that ended had kept for them, until it was known who has a place ([`stands`]).
+        for agent in live.read(|r| r.runs.values().map(|x| x.agent).collect::<Vec<_>>()) {
+            crate::usage::came_online(core, agent);
+        }
+    }
+    found
 }
 
 /// Go on with them, once the cut-short agents have their "continue".
@@ -710,6 +733,17 @@ pub(crate) fn may_post(core: &Core, ctx: &AgentCtx, text: &str) -> Result<bool> 
     let Some(role) = core.agent_info(ctx.agent).ok().and_then(|i| i.meta.workflow) else { return Ok(true) };
     let Some(live) = live(core, &role.id) else { return Ok(true) };
     hands::may_post(core, &live, &role.task, ctx.agent, text)
+}
+
+/// The agent of a workflow that is paused, or that has no place for it now: it goes on when the workflow has it go on, whatever
+/// else would wake it (a usage limit that is over).
+pub(crate) fn stands(core: &Core, agent: AgentId) -> bool {
+    let Some(role) = core.agent_info(agent).ok().and_then(|i| i.meta.workflow) else { return false };
+    let Some(l) = live(core, &role.id) else {
+        // mlcd starts, and has not read its workflows yet.
+        return service(core).is_none() && room::unfinished(core).contains(&role.id);
+    };
+    l.read(|r| r.runs.get(&role.task).is_some_and(|x| x.agent == agent) && r.task(&role.task).is_some_and(|t| t.state == TaskState::Running && (t.queued || r.status.paused.is_some())))
 }
 
 /// The build dir of this agent is still needed: its task is not settled, and its check builds there.
@@ -840,7 +874,6 @@ async fn begin(core: &Arc<Core>, agent: AgentId, spec: WorkflowSpec) -> RpcResul
         asked: None,
         told_ms: now_ms(),
         outage: None,
-        cut: Vec::new(),
         at_once: None,
     };
     let json = |v: serde_json::Result<serde_json::Value>| v.map_err(|e| RpcError::internal(e.to_string()));

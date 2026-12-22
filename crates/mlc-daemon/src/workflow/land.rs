@@ -130,7 +130,7 @@ fn in_merge(t: &TaskStatus) -> bool { t.state == TaskState::Running && t.step ==
 async fn bring_in(core: &Arc<Core>, live: &Live, owner: &AgentInfo, r: &Record, task: &str) {
     let open = r.task(task).is_some_and(in_merge);
     let Some(run) = r.runs.get(task) else {
-        hands::fault(core, live, task, TaskFault::NotMerged, "its agent is not known");
+        hands::fault(core, live, task, None, TaskFault::NotMerged, "its agent is not known");
         return;
     };
     // mlcd went away while the newest state was merged into its branch, and what came of that was not written down. When it
@@ -283,7 +283,7 @@ fn refused(core: &Core, live: &Live, r: &Record, task: &str, worker: &AgentInfo,
         owner.branch,
         e.message.trim_end_matches('.'),
     );
-    not_merged(core, live, task, &why, head, r.runs.get(task).is_some_and(|x| x.merged));
+    not_merged(core, live, task, Some(worker.id), &why, head, r.runs.get(task).is_some_and(|x| x.merged));
 }
 
 fn forgive(id: &str, task: &str) {
@@ -300,10 +300,14 @@ fn due_in(id: &str, task: &str) -> Option<Duration> {
     at.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
 }
 
-/// The work of a finished task, `head` of its branch, did not get into the orchestrator's branch. `again`: its task had,
+/// The work of `agent` for a task, `head` of its branch, did not get into the orchestrator's branch. `again`: its task had,
 /// and this is what its worker did after it.
-fn not_merged(core: &Core, live: &Live, task: &str, why: &str, head: Option<ChangesetId>, again: bool) {
+fn not_merged(core: &Core, live: &Live, task: &str, agent: Option<AgentId>, why: &str, head: Option<ChangesetId>, again: bool) {
     let open = live.change(core, |r| {
+        // Another agent has the task by now (a decision of the owner).
+        if !r.has(task, agent) {
+            return false;
+        }
         if r.merge.as_ref().is_some_and(|m| m.task == task) {
             r.merge = None;
         }
@@ -325,7 +329,7 @@ fn not_merged(core: &Core, live: &Live, task: &str, why: &str, head: Option<Chan
     });
     if open {
         let said = live.read(|r| r.runs.get(task).and_then(|x| x.report.as_ref()).map(|x| format!(" It had reported: {}", x.summary.trim())));
-        hands::fault(core, live, task, TaskFault::NotMerged, &format!("{why}{}", said.unwrap_or_default()));
+        hands::fault(core, live, task, agent, TaskFault::NotMerged, &format!("{why}{}", said.unwrap_or_default()));
     }
 }
 
@@ -555,13 +559,13 @@ async fn waits(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo, 
             return Look::Again;
         }
         MergeState::Abandoned => {
-            not_merged(core, live, &m.task, "Its merge into your branch was abandoned, so its work is only on its own branch.", m.head, m.again);
+            not_merged(core, live, &m.task, r.runs.get(&m.task).map(|x| x.agent), "Its merge into your branch was abandoned, so its work is only on its own branch.", m.head, m.again);
             return Look::Again;
         }
         MergeState::Open => {}
     }
     let Some(run) = r.runs.get(&m.task) else {
-        not_merged(core, live, &m.task, "Its agent is not known.", m.head, m.again);
+        not_merged(core, live, &m.task, None, "Its agent is not known.", m.head, m.again);
         return Look::Again;
     };
     let waiting = pending(core, owner.category, &m.id, &owner.branch, Some(&run.branch)).await;

@@ -46,6 +46,8 @@ mlc-release = { workspace = true, features = ["fetch", "sign"] }
 mlc-client.workspace = true
 # In-process sub-zero for the schedule tests (tests/schedules*.rs) only.
 mlc-subzero.workspace = true
+# A trigger in the daemon's database makes one write fail (tests/workflow_failures.rs).
+rusqlite.workspace = true
 tempfile.workspace = true
 
 [[bin]]

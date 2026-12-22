@@ -65,16 +65,21 @@ pub(super) fn step(core: &Core, live: &Live) -> Step {
             let note = r.task(task).and_then(|t| t.note.clone()).unwrap_or_default();
             r.send_back(task, words, &note);
         }
-        effects
+        // Whose work it is now: the owner may have another one do it before what follows is written down.
+        let with_agent = |e: Effect| {
+            let (Effect::SendBack { task, .. } | Effect::Stands { task, .. }) = &e;
+            (r.runs.get(task).map(|x| x.agent), e)
+        };
+        effects.into_iter().map(with_agent).collect::<Vec<_>>()
     });
     let changed = !effects.is_empty() || live.read(|r| r.spec.task_count() != tasks || state(r) != before);
-    for e in effects {
+    for (agent, e) in effects {
         match e {
             Effect::SendBack { task, ids } => tracing::info!("workflow {}: {} goes back to the agent of {task}", live.id, ids.join(", ")),
             Effect::Stands { task, ids } => {
                 let why = live.read(|r| stands(&r.ledger, &ids));
                 tracing::info!("workflow {}: {} stands against {task} after the last look", live.id, ids.join(", "));
-                hands::fault(core, live, &task, TaskFault::Refuted, &why);
+                hands::fault(core, live, &task, agent, TaskFault::Refuted, &why);
             }
         }
     }

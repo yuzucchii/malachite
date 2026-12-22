@@ -4460,6 +4460,7 @@ dependencies = [
  "mlc-subzero",
  "mlc-vcs",
  "parking_lot",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

@@ -25,6 +25,8 @@ const GB: u64 = 1 << 30;
 #[derive(Default)]
 struct Swarm {
     command: Option<Value>,
+    /// It runs that once more.
+    twice: bool,
     /// Workers do not report before this is set.
     open: AtomicBool,
     /// Every request of a worker fails with this error.
@@ -54,7 +56,7 @@ impl Swarm {
             self.refused.lock().unwrap().push((task, Instant::now()));
             return Err(LlmError::Other(e));
         }
-        if let Some(args) = self.command.as_ref().filter(|_| results.is_empty()) {
+        if let Some(args) = self.command.as_ref().filter(|_| results.len() < 1 + usize::from(self.twice)) {
             return Ok(tool("bash", serde_json::from_str(&args.to_string().replace("$TASK", &task)).unwrap()));
         }
         self.outputs.lock().unwrap().extend(results.last().cloned());
@@ -402,6 +404,26 @@ async fn an_outage_survives_a_restart() {
     *f.swarm.broken.lock().unwrap() = None;
     f.until("all four work", |w| running(w) == 4 && w.waiting.is_none()).await;
     f.ends_done(4).await;
+}
+
+/// The owner lowers the limit while the provider does not answer, and mlcd restarts: when it answers again no more than two
+/// go on, and the others after them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_an_outage_only_as_many_go_on_as_may() {
+    let f = Fx::start(Swarm { command: Some(json!({"command": "sleep 2 && echo $TASK"})), twice: true, ..Swarm::default() }, |c| c.swarm.probe_after_ms = |_| 1_000).await;
+    f.run(6).await;
+    f.until("all six were asked", |_| f.swarm.calls.lock().unwrap().len() == 6).await;
+    *f.swarm.broken.lock().unwrap() = Some("API Error: 529 overloaded".into());
+    let w = f.until("it waits for the provider", |w| running(w) == 6 && w.waiting.as_ref().is_some_and(|w| w.kind == WaitKind::Provider)).await;
+    f.c.call(Request::SteerWorkflow { id: w.id, action: WorkflowAction::Limits { max_parallel: Some(2), budget_micro_usd: None } }).await.unwrap();
+    let f = f.restart().await;
+    *f.swarm.broken.lock().unwrap() = None;
+    let at_work = |f: &Fx| f.swarm.outputs.lock().unwrap().len();
+    f.until("two go on", |_| at_work(&f) >= 2).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let w = f.workflow().await;
+    assert_eq!((at_work(&f), w.tasks().filter(|t| t.queued).count(), w.waiting), (2, 4, None));
+    f.ends_done(6).await;
 }
 
 /// A key that is refused: it pauses at once, for the owner. When he has set it right the same agents go on.

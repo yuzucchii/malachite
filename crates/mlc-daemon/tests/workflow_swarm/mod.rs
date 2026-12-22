@@ -73,6 +73,26 @@ pub struct Team {
     briefs: Mutex<HashMap<String, Vec<String>>>,
     /// How many of its steps each agent has played: a conversation that was built again after a restart does not tell.
     played: Mutex<HashMap<String, usize>>,
+    /// The workers whose model thinks now, and the most there were at once.
+    thinking: Mutex<(HashSet<String>, usize)>,
+}
+
+/// A worker's model thinks as long as this lives: until its answer is there, or its turn is cut.
+struct Thinks(Arc<Team>, String);
+
+impl Thinks {
+    fn new(team: &Arc<Team>, who: &str) -> Self {
+        if who != "boss" {
+            let mut t = team.thinking.lock().unwrap();
+            t.0.insert(who.to_string());
+            t.1 = t.1.max(t.0.len());
+        }
+        Self(team.clone(), who.to_string())
+    }
+}
+
+impl Drop for Thinks {
+    fn drop(&mut self) { self.0.thinking.lock().unwrap().0.remove(&self.1); }
 }
 
 pub const NOTICE: &str = "waits for a decision on";
@@ -94,6 +114,17 @@ impl Team {
     pub fn is_open(&self, gate: &'static str) -> bool { self.open.lock().unwrap().contains(gate) }
 
     pub fn total(&self) -> usize { self.asked.lock().unwrap().len() }
+
+    /// How many workers' models think now.
+    pub fn thinking(&self) -> usize { self.thinking.lock().unwrap().0.len() }
+
+    /// The most that did at once since the last [`Team::count_anew`].
+    pub fn most(&self) -> usize { self.thinking.lock().unwrap().1 }
+
+    pub fn count_anew(&self) {
+        let mut t = self.thinking.lock().unwrap();
+        t.1 = t.0.len();
+    }
 
     pub fn turns(&self, who: &str) -> usize { self.asked.lock().unwrap().iter().filter(|(w, first)| w == who && *first).count() }
 
@@ -171,6 +202,7 @@ impl ChatBackend for Model {
     async fn models(&self) -> LlmResult<Vec<ModelInfo>> { Ok(mlc_llm::mock::mock_models(&self.provider())) }
     async fn stream(&self, req: ChatRequest) -> LlmResult<BoxStream<'static, LlmResult<ChatEvent>>> {
         let (who, step) = self.0.answer(&req);
+        let _thinks = Thinks::new(&self.0, &who);
         while step.gate.is_some_and(|g| !self.0.is_open(g)) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

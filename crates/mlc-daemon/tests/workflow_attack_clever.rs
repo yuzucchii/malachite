@@ -555,7 +555,6 @@ async fn who_takes_over_after_a_review_is_looked_at_again() {
 /// Two repairers in a row say "fixed" and change nothing, so the repair is given up: the defect is in the result, and the
 /// report has to say OPEN and not that it is said to be fixed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "shows a defect that is not repaired yet"]
 async fn a_repair_that_was_given_up_leaves_the_defect_open() {
     let lies = || vec![look(), claims(&[("F1", "fixed")]), claims(&[("F1", "fixed")]), claims(&[("F1", "fixed")])];
     let team = Team::new(
@@ -573,7 +572,6 @@ async fn a_repair_that_was_given_up_leaves_the_defect_open() {
 /// One of the two agents that list the work gives up, and its result is accepted: the report has to say that its part of the
 /// list is missing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "shows a defect that is not repaired yet"]
 async fn a_list_that_is_missing_beside_another_is_said() {
     let team = Team::new(
         vec![("find-a", vec![bash("ls"), report(json!({"summary": "One part.", "items": ["orders"]}))]), ("find-b", vec![finish("FAILED: the folder b cannot be read.")]), ("part-orders", vec![finish("Done.")])],
