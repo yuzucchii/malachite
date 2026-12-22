@@ -855,6 +855,9 @@ fn control(id: impl Into<ElementId>, name: impl Into<SharedString>, cx: &App) ->
         .focus_visible(move |s| s.border_color(border))
 }
 
+/// The panels of the composer's popovers are drawn with this priority, above their dim.
+pub(super) const PANEL_PRIORITY: usize = 8;
+
 /// A popover drawn above everything, hanging from `origin` by `corner`, with
 /// the frost below it (down to `frost_bottom`, so the composer stays sharp).
 ///
@@ -870,7 +873,7 @@ fn popover(origin: Point<Pixels>, corner: Anchor, frost_bottom: Option<Pixels>, 
         .absolute()
         .child(mlc_ui_theme::frost(7, frost_bottom))
         .child(deferred(at(Point::default()).child(dimmed)).priority(7))
-        .child(deferred(at(origin).anchor(corner).snap_to_window_with_margin(px(10.)).child(panel)).priority(8))
+        .child(deferred(at(origin).anchor(corner).snap_to_window_with_margin(px(10.)).child(panel)).priority(PANEL_PRIORITY))
         .into_any_element()
 }
 

@@ -63,7 +63,7 @@ pub fn register(cx: &mut App) {
         if AppStore::try_global(cx).is_none() {
             return PlaceholderWidget::build(CHAT_KIND, state, cx);
         }
-        AnyWidget::new(cx.new(|cx| ChatWidget::new(state, window, cx)))
+        AnyWidget::new(cx.new(|cx| ChatWidget::new(state, window, cx).docked(window, cx)))
     });
     register_widget(cx, DIFF_KIND, "Diff", |state, window, cx| {
         if AppStore::try_global(cx).is_none() {

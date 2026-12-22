@@ -29,7 +29,7 @@ use gpui::{
 use mlc_protocol::*;
 use mlc_ui_kit::layout::{column, responsive};
 use mlc_ui_kit::{
-    Button, Chip, DotStatus, InputEvent, Label, MarkdownDoc, ScrollExt, StatusDot, TextArea, TextInput, Tooltip, icons,
+    Button, Chip, DotStatus, EffortFire, InputEvent, Label, MarkdownDoc, ScrollExt, StatusDot, TextArea, TextInput, Tooltip, icons,
 };
 use mlc_ui_state::{AppStore, LoadState, RoomInterest, StoreState};
 use mlc_ui_theme::{ActiveTheme, keys};
@@ -53,6 +53,8 @@ mod lightbox;
 mod media;
 // Agentic composer: `/` commands, `@` autocomplete, mention notices, attachments (C4).
 mod composer;
+#[cfg(test)]
+mod fire_tests;
 #[cfg(test)]
 mod layout_tests;
 #[cfg(test)]
@@ -176,6 +178,9 @@ pub struct ChatWidget {
     performance: Option<(AgentId, Entity<crate::inspector::PerformancePanel>)>,
     /// Rendered by the dock in the tab strip ([`Widget::toolbar`]).
     toolbar: Entity<toolbar::ChatToolbar>,
+    /// The flames of the effort slider, drawn by the dock over this widget ([`Widget::overlay`]); `None` outside of a dock,
+    /// where they burn inside the slider ([`Self::docked`]).
+    fire: Option<Entity<EffortFire>>,
     /// The pane is narrower than [`COMPACT_WIDTH`]. Like the next one it is the pane of the frame being drawn:
     /// [`Self::page`] sets both before anything is built from them.
     compact_header: bool,
@@ -186,6 +191,9 @@ pub struct ChatWidget {
     following_tail: bool,
     error: Option<String>,
     placeholder: String,
+    /// How often the widget was built (the counters of `perf` are shared by the tests of a binary).
+    #[cfg(test)]
+    pages: usize,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -286,16 +294,26 @@ impl ChatWidget {
             activity: Default::default(),
             performance: None,
             toolbar,
+            fire: None,
             compact_header: false,
             compact_height: false,
             following_tail: true,
             error: None,
             placeholder: String::new(),
+            #[cfg(test)]
+            pages: 0,
             _subscriptions: subs,
         };
         this.sync(cx);
         this.init_assist(cx);
         this
+    }
+
+    /// For a host that draws [`Widget::overlay`]: the flames of the effort slider burn there, so that this widget is not
+    /// built again for each of their frames.
+    pub fn docked(mut self, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        self.fire = Some(cx.new(|cx| EffortFire::layer(composer::PANEL_PRIORITY + 1, window, cx)));
+        self
     }
 
     /// The room currently shown.
@@ -1111,7 +1129,14 @@ impl ChatWidget {
     /// was said about the last message, and the box. In a pane that is too short for all of it they give way, and scroll, in
     /// the order and down to the floors of `chat/budget.rs`, which always fit the pane: the box stays in it.
     fn page(&mut self, size: Size<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
+        #[cfg(test)]
+        {
+            self.pages += 1;
+        }
         (self.compact_header, self.compact_height) = (size.width < px(COMPACT_WIDTH), size.height < px(COMPACT_HEIGHT));
+        if let Some(fire) = &self.fire {
+            fire.update(cx, |fire, _| fire.clear());
+        }
         let t = cx.theme();
         let bg = t.colors.background;
         let text = t.colors.text;
@@ -1264,6 +1289,8 @@ impl Widget for ChatWidget {
     fn kind(&self) -> SharedString { crate::CHAT_KIND.into() }
 
     fn toolbar(&self) -> Option<AnyView> { Some(self.toolbar.clone().into()) }
+
+    fn overlay(&self) -> Option<AnyView> { self.fire.clone().map(Into::into) }
 
     /// The post's title for forum posts, else the room title ("#general").
     fn title(&self, cx: &App) -> SharedString {

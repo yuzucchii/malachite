@@ -16,16 +16,23 @@
 //! * [`EffortSlider::asking`]: the thumb rests on the fire stop while a question is open and nothing is stored yet: a
 //!   small fire. With the fire stop in force the whole track burns. Flames reach about 34 px above the middle of the
 //!   track and take no room in the layout: the caller leaves it free and does not clip it.
-//! * The fire (`effort_fire.rs`) is a view of its own with its own clock, about 30 frames a second. It ticks only while
-//!   something burns and the window is active; with reduced motion it is one still picture and the thumb jumps.
+//! * The fire (`effort_fire.rs`) is a view of its own ([`EffortFire`]) with its own clock, about 30 frames a second. It
+//!   ticks only while something burns and the window is active; with reduced motion it is one still picture and the thumb
+//!   jumps.
+//! * GPUI draws a view that notifies *and every view around it* again; only cached views beside that path are replayed. A
+//!   fire inside the slider therefore builds the caller's whole view for each frame. A caller that is dear to build keeps
+//!   an [`EffortFire::layer`] beside its own (cached) view and names it with [`EffortSlider::fire_layer`]: the slider then
+//!   says only where it burns, and the layer draws the flames there, and the thumb standing in them.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
     AccessibleAction, Anchor, Animation, AnimationExt as _, App, Bounds, BoxShadow, Context, DispatchPhase, ElementId, Entity, FocusHandle,
     FontWeight, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, Orientation, Pixels, Role, SharedString, Subscription, Task, Window,
-    anchored, canvas, deferred, div, ease_out_quint, linear_color_stop, linear_gradient, point, prelude::*, px, relative, size,
+    BorderStyle, ContentMask, Hsla, anchored, canvas, deferred, div, ease_out_quint, linear_color_stop, linear_gradient, point,
+    prelude::*, px, quad, relative, size,
 };
 use mlc_ui_theme::{ActiveTheme, Appearance};
 
@@ -78,12 +85,13 @@ pub struct EffortSlider {
     asking: bool,
     disabled: Option<SharedString>,
     labels: bool,
+    layer: Option<(Entity<EffortFire>, bool)>,
     on_choose: Option<ChooseHandler>,
 }
 
 impl EffortSlider {
     pub fn new(id: impl Into<ElementId>, stops: Vec<EffortStop>) -> Self {
-        Self { id: id.into(), stops, selected: None, asking: false, disabled: None, labels: false, on_choose: None }
+        Self { id: id.into(), stops, selected: None, asking: false, disabled: None, labels: false, layer: None, on_choose: None }
     }
     /// The stop in force; `None`: the model's own default, which nothing names (a hollow thumb at the start).
     pub fn selected(mut self, selected: Option<usize>) -> Self {
@@ -104,6 +112,12 @@ impl EffortSlider {
     /// the thumb during a press or keyboard use, and each stop has its name as tooltip.
     pub fn labels(mut self, labels: bool) -> Self {
         self.labels = labels;
+        self
+    }
+    /// Burn in `layer` instead of inside the slider (see the module documentation). `in_popover`: the slider stands in a
+    /// deferred popup, which the flames have to be above.
+    pub fn fire_layer(mut self, layer: &Entity<EffortFire>, in_popover: bool) -> Self {
+        self.layer = Some((layer.clone(), in_popover));
         self
     }
     /// Called with the index of the stop the person chose: once when a press ends, once per key that moves the thumb.
@@ -174,7 +188,9 @@ fn key_move(key: &str, on: Option<usize>, stops: &[EffortStop]) -> Option<Move> 
 // ───────────────────────────── the fire ─────────────────────────────
 
 /// The burning track: a view of its own, so that its clock wakes nothing but itself and the views around it.
-struct Fire {
+///
+/// Each slider has one inside it. [`EffortFire::layer`] is one for a place outside.
+pub struct EffortFire {
     /// How strongly it burns now, and how strongly it should: it catches and dies down in between.
     heat: f32,
     target: f32,
@@ -182,10 +198,28 @@ struct Fire {
     time: f32,
     last: Option<Instant>,
     tick: Option<Task<()>>,
+    /// The priority a layer draws the flames of a popup with; `None`: the fire of a slider, which burns where it stands.
+    layer: Option<usize>,
+    /// Where a slider said a layer burns.
+    seat: Option<Seat>,
     _activation: Subscription,
 }
 
-impl Fire {
+/// Where the flames stand and what stands in them, as the slider was laid out last.
+#[derive(Clone)]
+struct Seat {
+    in_popover: bool,
+    band: Bounds<Pixels>,
+    mask: ContentMask<Pixels>,
+    /// The box of the thumb with its halo.
+    thumb: Bounds<Pixels>,
+    center: Hsla,
+    outline: Hsla,
+    /// The line around the halo that shows the keyboard.
+    ring: Option<Hsla>,
+}
+
+impl EffortFire {
     const FRAME: Duration = Duration::from_millis(33);
     /// Heat per second.
     const CATCH: f32 = 2.2;
@@ -195,51 +229,95 @@ impl Fire {
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let activation = cx.observe_window_activation(window, |_, _, cx| cx.notify());
-        Self { heat: 0., target: 0., time: Self::STILL, last: None, tick: None, _activation: activation }
+        Self { heat: 0., target: 0., time: Self::STILL, last: None, tick: None, layer: None, seat: None, _activation: activation }
     }
-    fn burns(&self) -> bool { self.heat > 0. || self.target > 0. }
-}
 
-impl Render for Fire {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// A fire to be drawn over the view with the slider, over the same area and after it, beside it in the tree. It takes no
+    /// events and draws nothing while nothing burns. `priority`: above that of the popups with a slider in them (of two with
+    /// the same, the nested one is drawn later).
+    pub fn layer(priority: usize, window: &mut Window, cx: &mut Context<Self>) -> Self { Self { layer: Some(priority), ..Self::new(window, cx) } }
+
+    /// The view with the slider is built anew: the layer is out unless a slider in it says where it burns.
+    pub fn clear(&mut self) { self.seat = None; }
+
+    fn burns(&self) -> bool { self.heat > 0. || self.target > 0. }
+
+    /// The fire goes on to this frame, and asks for the next one while it burns.
+    fn advance(&mut self, window: &Window, cx: &mut Context<Self>) {
         if reduced_motion(cx) || !window.is_window_active() {
             self.heat = self.target;
             self.last = None;
             self.tick = None;
-        } else {
-            let now = Instant::now();
-            let passed = self.last.map_or(0., |last| (now - last).as_secs_f32().min(0.1));
-            self.time += passed;
-            self.heat = if self.heat < self.target {
-                (self.heat + passed * Self::CATCH).min(self.target)
-            } else {
-                (self.heat - passed * Self::DIE).max(self.target)
-            };
-            self.last = self.burns().then_some(now);
-            if !self.burns() {
-                self.tick = None;
-            } else if self.tick.is_none() {
-                self.tick = Some(cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(Self::FRAME).await;
-                    let _ = this.update(cx, |fire, cx| {
-                        fire.tick = None;
-                        cx.notify();
-                    });
-                }));
-            }
+            return;
         }
-        let (heat, time, dark) = (self.heat, self.time, cx.theme().appearance == Appearance::Dark);
-        canvas(
-            |_, _, _| {},
-            move |band, _, window, _| {
-                let track = Bounds::new(
-                    point(band.left(), band.center().y - px(TRACK / 2.)),
-                    size(band.size.width, px(TRACK)),
-                );
-                paint_fire(track, point(track.right(), track.center().y), heat, time, dark, window);
-            },
-        )
-        .size_full()
+        let now = Instant::now();
+        let passed = self.last.map_or(0., |last| (now - last).as_secs_f32().min(0.1));
+        self.time += passed;
+        self.heat = if self.heat < self.target {
+            (self.heat + passed * Self::CATCH).min(self.target)
+        } else {
+            (self.heat - passed * Self::DIE).max(self.target)
+        };
+        self.last = self.burns().then_some(now);
+        if !self.burns() {
+            self.tick = None;
+        } else if self.tick.is_none() {
+            self.tick = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Self::FRAME).await;
+                let _ = this.update(cx, |fire, cx| {
+                    fire.tick = None;
+                    cx.notify();
+                });
+            }));
+        }
+    }
+
+    fn paint(&self, band: Bounds<Pixels>, window: &mut Window, cx: &App) {
+        let track = Bounds::new(point(band.left(), band.center().y - px(TRACK / 2.)), size(band.size.width, px(TRACK)));
+        let dark = cx.theme().appearance == Appearance::Dark;
+        paint_fire(track, point(track.right(), track.center().y), self.heat, self.time, dark, window);
+    }
+
+    /// Paint a layer's share for sliders in popups, or for the others. The slider was laid out before, in this frame or in an
+    /// earlier one that is shown again.
+    fn paint_seat(&mut self, in_popover: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(seat) = self.seat.clone() else {
+            (self.heat, self.target, self.last, self.tick) = (0., 0., None, None);
+            return;
+        };
+        if seat.in_popover != in_popover {
+            return;
+        }
+        self.advance(window, cx);
+        if !self.burns() {
+            return;
+        }
+        window.with_content_mask(Some(seat.mask.clone()), |window| {
+            self.paint(seat.band, window, cx);
+            let round = |bounds: Bounds<Pixels>, color: Hsla, width: f32, line: Hsla| {
+                quad(bounds, bounds.size.width / 2., color, px(width), line, BorderStyle::Solid)
+            };
+            if let Some(ring) = seat.ring {
+                window.paint_quad(round(seat.thumb, gpui::transparent_black(), 1., ring));
+            }
+            let knob = Bounds::centered_at(seat.thumb.center(), size(px(THUMB), px(THUMB)));
+            window.paint_quad(round(knob, seat.center, 2., seat.outline));
+        });
+    }
+}
+
+impl Render for EffortFire {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let fire = cx.entity();
+        let Some(priority) = self.layer else {
+            self.advance(window, cx);
+            return canvas(|_, _, _| {}, move |band, _, window, cx| fire.update(cx, |fire, cx| fire.paint(band, window, cx))).size_full().into_any_element();
+        };
+        let share = |in_popover: bool| {
+            let fire = fire.clone();
+            canvas(|_, _, _| {}, move |_, _, window, cx| fire.update(cx, |fire, cx| fire.paint_seat(in_popover, window, cx)))
+        };
+        div().size_full().child(share(false).absolute().size_full()).child(deferred(share(true)).with_priority(priority)).into_any_element()
     }
 }
 
@@ -273,7 +351,7 @@ struct State {
     shown: f32,
     glide: Option<(f32, f32)>,
     serial: usize,
-    fire: Entity<Fire>,
+    fire: Entity<EffortFire>,
 }
 
 /// What the listeners share.
@@ -390,7 +468,7 @@ impl Control {
 
 impl RenderOnce for EffortSlider {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let Self { id, stops, selected, asking, disabled, labels, on_choose } = self;
+        let Self { id, stops, selected, asking, disabled, labels, layer, on_choose } = self;
         if stops.is_empty() {
             return div().into_any_element();
         }
@@ -413,7 +491,7 @@ impl RenderOnce for EffortSlider {
             shown: places[rest.unwrap_or(0)],
             glide: None,
             serial: 0,
-            fire: cx.new(|cx| Fire::new(window, cx)),
+            fire: cx.new(|cx| EffortFire::new(window, cx)),
         });
         let keyboard_focus = interactive && state.read(cx).focus.is_focused(window) && window.last_input_was_keyboard();
         let (focus, fire, stand, press, bumped, glide, serial) = state.update(cx, |s, _| {
@@ -440,6 +518,9 @@ impl RenderOnce for EffortSlider {
         let on = press.unwrap_or(stand);
         let at = places[on.unwrap_or(0)];
         let on_fire = on.is_some() && on == fire_stop;
+        // A slider that is dimmed as a whole keeps its fire inside.
+        let layer = layer.filter(|_| disabled.is_none());
+        let fire = layer.as_ref().map_or(fire, |(layer, _)| layer.clone());
         let burns = fire.update(cx, |fire, _| {
             fire.target = match on_fire {
                 false => 0.,
@@ -521,9 +602,11 @@ impl RenderOnce for EffortSlider {
                     .map(|d| if stop.blocked.is_some() { d.bg(c.surface).border_1().border_color(color.opacity(0.6)) } else { d.bg(color) }),
             );
         }
-        if burns {
-            band = band.child(div().absolute().size_full().child(fire));
+        if burns && layer.is_none() {
+            band = band.child(div().absolute().size_full().child(fire.clone()));
         }
+        // Where the thumb is drawn in this frame, for the fire of a layer.
+        let knob: Rc<Cell<Bounds<Pixels>>> = Rc::default();
 
         // ── the thumb ──
         let (outline, center) = match on {
@@ -542,7 +625,9 @@ impl RenderOnce for EffortSlider {
         };
         let (hover_glow, ring, shade, hollow) = (tint.opacity(0.18), c.text, c.text.opacity(0.25), on.is_none());
         let thumb_group = group.clone();
+        let drawn = knob.clone();
         let thumb_at = move |at: f32| {
+            let drawn = drawn.clone();
             div()
                 .absolute()
                 .left(relative(at))
@@ -568,6 +653,7 @@ impl RenderOnce for EffortSlider {
                         .border_color(outline)
                         .when(!hollow, |d| d.shadow(vec![BoxShadow::new(px(0.), px(1.), shade).blur_radius(px(3.))])),
                 )
+                .child(canvas(move |bounds, _, _| drawn.set(bounds), |_, _, _, _| {}).absolute().size_full())
         };
         band = band.child(match glide {
             Some((from, to)) => thumb_at(from)
@@ -582,7 +668,14 @@ impl RenderOnce for EffortSlider {
         let (measured, listening) = (state.clone(), control.clone());
         band = band.child(
             canvas(
-                move |bounds, _, cx| measured.update(cx, |s, _| s.rail = bounds),
+                move |bounds, window, cx| {
+                    measured.update(cx, |s, _| s.rail = bounds);
+                    if let Some((layer, in_popover)) = layer {
+                        let ring = keyboard_focus.then_some(if on_fire { ring } else { tint });
+                        let seat = Seat { in_popover, band: bounds, mask: window.content_mask(), thumb: knob.get(), center, outline, ring };
+                        layer.update(cx, |fire, _| fire.seat = Some(seat));
+                    }
+                },
                 move |_, _, window, cx| {
                     if listening.state.read(cx).press.is_none() {
                         return;
@@ -679,7 +772,8 @@ impl RenderOnce for EffortSlider {
                                 .child(text),
                         ),
                     )
-                    .with_priority(6),
+                    // Above the popup the slider may stand in, and above its flames.
+                    .with_priority(10),
                 ),
             );
         }

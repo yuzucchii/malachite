@@ -183,11 +183,16 @@ impl ChatWidget {
         Some(EffortView { agent: a.id, options, asking: self.compose.effort.asking == Some(a.id), disabled })
     }
 
-    fn effort_slider(&self, id: &'static str, v: &EffortView, cx: &Context<Self>) -> EffortSlider {
+    fn effort_slider(&self, id: &'static str, v: &EffortView, in_popover: bool, cx: &Context<Self>) -> EffortSlider {
         let stops = v.options.iter().map(|o| if o.is_pragma() { EffortStop::fire(o.label).blocked(o.blocked) } else { EffortStop::new(o.label) }).collect();
         let agent = v.agent;
         let stored: Vec<Option<String>> = v.options.iter().map(|o| o.stored.clone()).collect();
-        EffortSlider::new(id, stops).selected(v.selected()).asking(v.asking).disabled(v.disabled).on_choose(cx.listener(move |this, ix: &usize, w, cx| {
+        let slider = EffortSlider::new(id, stops).selected(v.selected()).asking(v.asking).disabled(v.disabled);
+        let slider = match &self.fire {
+            Some(fire) => slider.fire_layer(fire, in_popover),
+            None => slider,
+        };
+        slider.on_choose(cx.listener(move |this, ix: &usize, w, cx| {
             if let Some(effort) = stored.get(*ix) {
                 this.choose_effort(agent, effort.clone(), w, cx);
             }
@@ -221,7 +226,7 @@ impl ChatWidget {
                         .h(px(CONTROL_ROW))
                         .gap(px(NAME_GAP))
                         .child(name)
-                        .child(div().flex_none().w(widths.track()).child(self.effort_slider("effort-slider", v, cx))),
+                        .child(div().flex_none().w(widths.track()).child(self.effort_slider("effort-slider", v, false, cx))),
                 )
                 .into_any_element();
         }
@@ -451,7 +456,7 @@ impl ChatWidget {
                     .when(!view.asking, |d| {
                         d.child(row().w_full().child(div().font_weight(FontWeight::MEDIUM).child("Effort")).child(space()).child(div().text_color(c.text_muted).child(name)))
                     })
-                    .child(self.effort_slider("effort-slider-panel", &view, cx).labels(true)),
+                    .child(self.effort_slider("effort-slider-panel", &view, true, cx).labels(true)),
             );
         }
         let origin = self.compose.popover.origin.get();

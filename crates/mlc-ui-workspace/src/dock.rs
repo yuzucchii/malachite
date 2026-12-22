@@ -1133,7 +1133,9 @@ impl Dock {
             .map(|d| match pane.active_item() {
                 // Memoized: re-rendered only when the widget itself notifies.
                 Some(tab) => match tab.widget() {
-                    Some(w) => d.child(w.view().cached(StyleRefinement::default().size_full())),
+                    Some(w) => d
+                        .child(w.view().cached(StyleRefinement::default().size_full()))
+                        .children(w.overlay(cx).map(|over| div().absolute().top_0().left_0().size_full().child(over))),
                     // Not reachable: every mutation re-syncs, so the active tab is live.
                     None => d,
                 },
