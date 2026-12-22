@@ -380,8 +380,10 @@ fn what_a_workflow_waits_for_is_additive() {
     for new in ["waiting", "worker_model", "notes", "pace", "paused", "spend", "budget_micro_usd", "findings", "requirements"] {
         assert!(old.get(new).is_none(), "{new} is left out when there is nothing to say");
     }
-    let row = old["phases"][0]["tasks"][0].as_object().unwrap();
-    assert_eq!(row.keys().collect::<Vec<_>>(), ["goal", "name", "state"], "a plain task has no new fields");
+    // (Their order is that of serde_json's map, which depends on what else is built with it.)
+    let mut row: Vec<&String> = old["phases"][0]["tasks"][0].as_object().unwrap().keys().collect();
+    row.sort();
+    assert_eq!(row, ["goal", "name", "state"], "a plain task has no new fields");
     old.as_object_mut().unwrap().remove("max_parallel");
     let st: WorkflowStatus = serde_json::from_value(old.clone()).unwrap();
     assert_eq!((st.waiting, st.max_parallel, st.notes.len()), (None, None, 0));

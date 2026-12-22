@@ -426,6 +426,11 @@ async fn a_refused_key_pauses_it_for_the_owner() {
         assert!(started.elapsed() < WAIT, "it did not try the key again");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // Who had been refused already says so before the key is right: that would pause it once more.
+    while f.agents().await.iter().any(|a| a.meta.workflow.is_some() && a.state.lifecycle() == mlc_protocol::lifecycle::Lifecycle::Busy) {
+        assert!(started.elapsed() < WAIT, "somebody works while it is paused");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     *f.swarm.broken.lock().unwrap() = None;
     f.c.call(Request::SteerWorkflow { id, action: WorkflowAction::Resume }).await.unwrap();
     f.until("all three work", |w| running(w) == 3 && w.paused.is_none()).await;
