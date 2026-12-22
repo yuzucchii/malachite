@@ -190,7 +190,7 @@ fn phases(names: &[&[&str]]) -> WorkflowSpec {
         .enumerate()
         .map(|(i, p)| PhaseSpec { name: format!("p{}", i + 1), goal: format!("Every part of phase {} is written down.", i + 1), tasks: p.iter().map(|n| task(n)).collect(), ..Default::default() })
         .collect();
-    WorkflowSpec { name: FLOW.into(), goal: "Every part of the project is written down.".into(), phases, review: Some(ReviewSpec { angles: vec![], rounds: 0, effort: None }), ..Default::default() }
+    WorkflowSpec { name: FLOW.into(), goal: "Every part of the project is written down.".into(), phases, on_failure: OnFailure::Ask, review: Some(ReviewSpec { angles: vec![], rounds: 0, effort: None }), ..Default::default() }
 }
 
 impl World {
