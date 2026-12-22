@@ -28,7 +28,10 @@ use gpui::{
 use mlc_protocol::files::{FileContents, FileEntry, MAX_READ_FILE_LIMIT};
 use mlc_protocol::{CategoryId, ChangesetId, GrepHit, Request, Response, SymbolHit, SymbolKind};
 use mlc_ui_chat::{DiffWidget, SymbolSearchWidget, effective_category};
-use mlc_ui_kit::{Button, ButtonSize, CopyButton, IconButton, InputEvent, ListScrollbar, Menu, Select, SelectEvent, SelectOption, TextInput, icons as ic};
+use mlc_ui_kit::{
+    Button, ButtonSize, CopyButton, IconButton, InputEvent, ListScrollbar, Menu, Select, SelectEvent, SelectOption, TextInput,
+    UniformListScrollExt as _, icons as ic,
+};
 use mlc_ui_state::{AppStore, ManageAction, Surface, is_unsupported, show_menu};
 use mlc_ui_theme::{ActiveTheme as _, Control, keys};
 use mlc_ui_workspace::{AnyWidget, Widget, WidgetRegistry};
@@ -1079,7 +1082,7 @@ impl Explorer {
                 None => menu.disabled_item("Open in terminal (main only)"),
             };
         }
-        div().absolute().child(mlc_ui_theme::frost(7, None)).child(
+        div().absolute().child(mlc_ui_theme::frost(7, None)).child(super::chrome::backdrop(7)).child(
             deferred(anchored().position_mode(AnchoredPositionMode::Window).position(pos).snap_to_window_with_margin(px(10.)).child(menu))
                 .priority(8),
         )
@@ -1236,7 +1239,7 @@ impl Explorer {
                 .min_h_0()
                 .child(
                     uniform_list("file-outline-list", symbols.len(), cx.processor(|this, range: std::ops::Range<usize>, _, cx| range.map(|ix| this.outline_row(ix, cx)).collect::<Vec<_>>()))
-                        .track_scroll(&preview.outline_scroll)
+                        .guard_scroll(&preview.outline_scroll)
                         .with_decoration(ListScrollbar::new(cx.entity_id(), &preview.outline_scroll))
                         .size_full(),
                 )
@@ -1262,7 +1265,7 @@ impl Explorer {
                     .on_mouse_down(MouseButton::Right, move |ev, w, cx| mlc_ui_theme::control_menu(menu.clone(), ev.position, w, cx))
                     .child(
                         uniform_list("file-code-lines", code.lines.len(), cx.processor(|this, range: std::ops::Range<usize>, _, cx| range.map(|ix| this.code_row(ix, cx)).collect::<Vec<_>>()))
-                            .track_scroll(&preview.scroll)
+                            .guard_scroll(&preview.scroll)
                             .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
                             .with_width_from_item(Some(code.widest))
                             .with_decoration(ListScrollbar::new(cx.entity_id(), &preview.scroll))
@@ -1404,7 +1407,7 @@ impl Render for Explorer {
             d.child(
                 div().flex().flex_1().min_h_0().mx(px(-6.)).child(
                     uniform_list("file-list", self.rows.len(), cx.processor(|this, range: std::ops::Range<usize>, _, cx| range.map(|i| this.row(i, cx)).collect::<Vec<_>>()))
-                        .track_scroll(&self.scroll)
+                        .guard_scroll(&self.scroll)
                         .with_decoration(ListScrollbar::new(cx.entity_id(), &self.scroll))
                         .size_full(),
                 ),
