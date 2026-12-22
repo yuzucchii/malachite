@@ -375,6 +375,36 @@ fn a_header_with_room_for_its_tabs_leaves_the_wheel_to_the_dock(cx: &mut TestApp
     }
 }
 
+// ── dividers ───────────────────────────────────────────────────────────────────────────────────────────
+
+/// The grab area of a divider lies 3.5 px over both neighbours and takes their presses, but not the wheel: that scrolls
+/// what is under the pointer, or the dock.
+#[gpui::test]
+fn the_wheel_over_a_divider_scrolls_what_is_under_it_and_a_press_is_the_dividers(cx: &mut TestAppContext) {
+    let mut f = pair(cx, Axis::Vertical, ["area", "still"], 500., 400.);
+    // The panes end at 300 and begin again at 305: the grab area is 296.5..308.5.
+    let (over_the_widget, gutter, over_the_other) = ((200., 298.), (200., 302.), (200., 307.));
+    f.vcx.simulate_event(wheel(over_the_widget.0, over_the_widget.1, -30.));
+    assert_eq!((at(&mut f, "area"), dock_at(&mut f)), (-30., (0., 0.)), "the edge of the widget is still the widget");
+    pause(f.vcx);
+    f.vcx.simulate_event(wheel(gutter.0, gutter.1, -30.));
+    assert_eq!((at(&mut f, "area"), dock_at(&mut f)), (-30., (0., -30.)), "the gap between the panes is the dock");
+    pause(f.vcx);
+    f.vcx.simulate_event(wheel(200., 100., 90.));
+    f.vcx.simulate_event(wheel(200., 100., 90.));
+    pause(f.vcx);
+    f.vcx.simulate_event(wheel(200., 100., 90.));
+    assert_eq!((at(&mut f, "area"), dock_at(&mut f)), (0., (0., 0.)), "all the way back");
+
+    // The other pane is a button: a press on the part of it under the grab area is not a press on the button.
+    click(&mut f, over_the_other);
+    assert_eq!(page(&mut f, "still", |p| p.clicks.get()), 0, "the divider takes the press");
+    point_at(&mut f, over_the_other);
+    assert!(!page(&mut f, "still", |p| p.hovered.get()), "and the pointer");
+    click(&mut f, (200., 380.));
+    assert_eq!(page(&mut f, "still", |p| p.clicks.get()), 1, "beside it the button works");
+}
+
 // ── popups ─────────────────────────────────────────────────────────────────────────────────────────────
 
 /// Opens the launcher (which lists more kinds than fit), the switcher or the header editor of the first pane and returns

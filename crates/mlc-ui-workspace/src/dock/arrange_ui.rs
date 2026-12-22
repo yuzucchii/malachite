@@ -281,7 +281,9 @@ impl Dock {
             .focusable()
             .tab_stop(true)
             .absolute()
-            .occlude()
+            // The grab area lies over the edges of both neighbours. It takes their presses, but the wheel is not for a
+            // divider: it goes on to what is under the pointer there, or to the dock.
+            .block_mouse_except_scroll()
             .when(horizontal, |d| d.top_0().bottom_0().left(px(-(DIVIDER_HIT - crate::sizing::DIVIDER) / 2.)).w(px(DIVIDER_HIT)).cursor_col_resize())
             .when(!horizontal, |d| d.left_0().right_0().top(px(-(DIVIDER_HIT - crate::sizing::DIVIDER) / 2.)).h(px(DIVIDER_HIT)).cursor_row_resize())
             .focus_visible(move |s| s.bg(selected))
