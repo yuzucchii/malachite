@@ -88,10 +88,10 @@ pub fn conflict(merge: &str, files: &[(String, String)]) -> String {
     let more = if files.len() > 20 { format!("\n- and {} more", files.len() - 20) } else { String::new() };
     format!(
         "Your work is finished, but others were merged first and changed the same places in {} file{}:\n{}{more}\nNothing is lost. The newest state is being merged into YOUR branch (merge `{merge}`), and you decide, because you know your change.\n\
-1. merge_conflicts shows the versions of each file. Usually both changes are wanted: write the combined file with your edit tools, then resolve_conflict with pick = combined. Take one side only when it already holds the other. For a lock file or a generated file pick incoming, then generate it again.\n\
+1. merge_conflicts shows the versions of each file. Usually both changes are wanted: settle each conflict with resolve_conflict, or write the combined file with your edit tools and pick = combined. Take one side only when it already holds the other. For a lock file or a generated file pick incoming, then generate it again.\n\
 2. finish_merge, then run your check again: it has to pass on the combined state.\n\
 3. finish_task again, with one line on how you combined them.\n\
-Do not undo the work of others. If both cannot be right, call finish_task with \"FAILED:\" and say what contradicts what.",
+Do not undo the work of others. If both cannot be right, follow the owner's newest words, else the side that was checked, and say in your report what contradicted what.",
         files.len(),
         s(files.len()),
         list.join("\n")

@@ -105,11 +105,15 @@ pub mod caps {
     /// `Request::RoomPage`, and `Event::MessageCut`, which is sent only to clients whose `Hello` lists this capability.
     pub const LIVE_TURN_V1: &str = "live-turn.v1";
 
+    /// Merges settled by agents and by hunks: `Request::SettleMerge`, `Request::ConflictParts` with
+    /// `ConflictChoice::Parts`, `Request::UndoChange`.
+    pub const MERGE_SETTLE_V1: &str = "merge.settle.v1";
+
     /// Everything mlcd provides.
     pub const DAEMON: &[&str] = &[
         BUILD_INFO, MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, QUIESCE, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1, SKILLS_V1, PLAN_V1, MEDIA_V1,
         CAPABILITIES_V1, USAGE_V1, CHILDREN_ASK_V1, MEDIA_CUTOUT, WATCH_V1, POLICY_EDIT_V1, APPROVALS_TIMEOUT_V1, GOOGLE_SIGNIN_V1,
-        ADK_AGENTS_V1, GOOGLE_ENABLE_API_V1, PRAGMA_V1, LIVE_TURN_V1,
+        ADK_AGENTS_V1, GOOGLE_ENABLE_API_V1, PRAGMA_V1, LIVE_TURN_V1, MERGE_SETTLE_V1,
     ];
     /// Everything sub-zero provides (in its `Hello`).
     pub const SUBZERO: &[&str] = &[SCHEDULE_ONCE_V1];
@@ -119,7 +123,7 @@ pub mod caps {
         PRAGMA_V1, LIVE_TURN_V1,
     ];
     /// What the CLI uses.
-    pub const CLI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1, CAPABILITIES_V1, USAGE_V1, PRAGMA_V1];
+    pub const CLI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1, CAPABILITIES_V1, USAGE_V1, PRAGMA_V1, MERGE_SETTLE_V1];
 
     /// What a capability is, in words for a person (`None`: not one this build knows). The id stays in the
     /// message beside it: it is what a bug report and a search need.
@@ -150,6 +154,7 @@ pub mod caps {
             GOOGLE_ENABLE_API_V1 => "turning the Vertex AI API on",
             PRAGMA_V1 => "Pragma and swarms in phases",
             LIVE_TURN_V1 => "running turns below newer messages",
+            MERGE_SETTLE_V1 => "settling merges conflict by conflict, or by an agent",
             _ => return None,
         })
     }

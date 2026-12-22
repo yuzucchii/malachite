@@ -57,8 +57,9 @@ fn a_branch_lands_only_with_everything_its_target_has() {
     let repo = fork(t.path(), &[("f", "f\n")]);
     let a = commit(&repo, "A", "a", "a\n");
     let out = repo.land(&a, "A", "main", "merge A into main").unwrap().unwrap();
-    assert_eq!((out.head, repo.head("main").unwrap(), out.up_to_date), (a, a, false));
-    assert!(repo.land(&a, "A", "main", "again").unwrap().unwrap().up_to_date);
+    assert_eq!((out.head, repo.head("main").unwrap(), out.before == out.head), (a, a, false));
+    let again = repo.land(&a, "A", "main", "again").unwrap().unwrap();
+    assert_eq!(again.before, again.head);
     // B never saw A's work: nothing moves until it takes main in.
     let b = commit(&repo, "B", "b", "b\n");
     assert!(repo.land(&b, "B", "main", "merge B into main").unwrap().is_none());

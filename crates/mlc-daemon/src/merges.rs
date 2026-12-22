@@ -3,23 +3,23 @@
 //! A merge the engine cannot finish on its own waits as a pending merge
 //! (`mlc_vcs::PendingMerge`). This module is everything mlcd does with them:
 //!
-//! * the porcelain requests (`PendingMerges`, `Conflicts`, `ResolveFile`,
-//!   `ShowVersion`, `FinishMerge`, `AbortMerge`) and the `Merge` request;
+//! * the porcelain requests (`PendingMerges`, `Conflicts`, `ConflictParts`,
+//!   `ResolveFile`, `ShowVersion`, `FinishMerge`, `AbortMerge`, `SettleMerge`)
+//!   and the `Merge` request;
 //! * the protocol view ([`present`]): every version of a file is shown as the
 //!   change that made it (author, message), never as contents. Contents leave
 //!   the daemon only through `ShowVersion` ("show code");
-//! * events: `MergePending` when a merge starts waiting (or a question is
-//!   asked), `MergeResolved` per decision, `MergeFinished` when it lands, is
+//! * events: `MergePending` when a merge starts waiting, `MergeResolved` per decision, `MergeFinished` when it lands, is
 //!   abandoned or is replaced by a newer merge (plus `Committed` when it lands);
 //!   an agent whose raced commit's merge is abandoned is told its changes are
 //!   uncommitted edits again;
-//! * the merging agent: when a merge involving an agent's branch starts
-//!   waiting, the agent gets a system notice asking it to propose a decision
-//!   per file (the guideline, `mlc_agent::prompt::MERGE_GUIDELINE`). Agents
-//!   act through the `AgentEnv` merge methods ([`agent_merges`] & co.): they
-//!   see and decide only merges of their own branch, and finish only merges
-//!   into it. Merges into another branch (e.g. `main`) are finished by a
-//!   person, who sees the agent's proposals and can change them;
+//! * the merging agent: whoever brings another branch into its own settles the
+//!   two there (`crate::landing`), so agents see, decide and finish only merges
+//!   into their own branch ([`agent_merges`] & co.; how to decide is in every
+//!   prompt, `mlc_agent::prompt::MERGE_GUIDELINE`). A commit that raced its
+//!   branch is announced to its agent ([`opened`]). A merge a person began
+//!   waits for that person, who can leave the rest to an agent
+//!   ([`crate::landing::settle`]);
 //! * workflows ([`merge_worker`], [`worker_merge_state`], docs/specs/pragma.md
 //!   §4.3): a worker's branch goes into its orchestrator's branch between two
 //!   phases. The orchestrator is asked for decisions like for any merge into
@@ -149,6 +149,10 @@ async fn resolve(
                 MergeChoice::Side(vcs_side(c.side))
             }
             ConflictChoice::Combined { text } => MergeChoice::Contents(text.into_bytes()),
+            ConflictChoice::Parts { picks } => {
+                let parts = rt.repo.merge_file_parts(&current.id, &path).map_err(vcs_err)?;
+                MergeChoice::Contents(parts.assemble(&picks).map_err(RpcError::bad_request)?.into_bytes())
+            }
             ConflictChoice::Undecided => {
                 let m = rt.repo.clear_merge_decision(&current.id, &path).map_err(vcs_err)?;
                 return Ok((present(m), path));
@@ -162,17 +166,21 @@ async fn resolve(
     Ok(m)
 }
 
-/// Record a question about one file; publishes `MergePending` (updated).
-async fn ask(core: &Arc<Core>, category: CategoryId, merge: String, path: String, question: String, by: Author) -> RpcResult<PendingMerge> {
+/// One pending merge.
+pub(crate) async fn get(core: &Arc<Core>, category: CategoryId, merge: &str) -> RpcResult<PendingMerge> {
+    let (rt, id) = (core.cat_rt(category)?, merge.to_string());
+    blocking(move || get_blocking(&rt.repo, &id)).await
+}
+
+/// One conflicted file, conflict by conflict.
+async fn parts(core: &Arc<Core>, category: CategoryId, merge: String, path: String) -> RpcResult<ConflictParts> {
     let rt = core.cat_rt(category)?;
-    let m = blocking(move || {
+    blocking(move || {
         let current = get_blocking(&rt.repo, &merge)?;
         let path = file_of(&current, &path)?.path.clone();
-        rt.repo.ask_merge_file(&current.id, &path, by, &question).map(present).map_err(vcs_err)
+        rt.repo.merge_file_parts(&current.id, &path).map_err(vcs_err)
     })
-    .await?;
-    core.publish(Event::MergePending { category, merge: m.clone() });
-    Ok(m)
+    .await
 }
 
 /// "Show code": the contents of one version.
@@ -232,7 +240,7 @@ async fn show(core: &Arc<Core>, category: CategoryId, merge: String, path: Strin
 /// Land a fully decided merge; publishes `MergeFinished` (+ `Committed`),
 /// or, if the target moved and the result waits again, `MergePending` for
 /// the new merge.
-async fn finish(core: &Arc<Core>, category: CategoryId, merge: String) -> RpcResult<(PendingMerge, MergeOutcome)> {
+pub(crate) async fn finish(core: &Arc<Core>, category: CategoryId, merge: String) -> RpcResult<(PendingMerge, MergeOutcome)> {
     let rt = core.cat_rt(category)?;
     let (before, outcome, landed, next) = blocking(move || {
         let before = get_blocking(&rt.repo, &merge)?;
@@ -250,8 +258,9 @@ async fn finish(core: &Arc<Core>, category: CategoryId, merge: String) -> RpcRes
     }
     core.publish(Event::MergeFinished { category, merge: before.id.clone(), into: before.into.clone(), landed });
     replaced(core, category, &before.into, &outcome, Some(&before.id));
-    if let Some(m) = next {
-        opened(core, category, m);
+    // Whoever finished it has it in the answer and goes on deciding.
+    if let Some(merge) = next {
+        core.publish(Event::MergePending { category, merge });
     }
     Ok((before, outcome))
 }
@@ -276,6 +285,7 @@ async fn abort(core: &Arc<Core>, category: CategoryId, merge: String) -> RpcResu
     })
     .await?;
     core.publish(Event::MergeFinished { category, merge: m.id.clone(), into: m.into.clone(), landed: None });
+    crate::landing::forget_order(core, category, &m);
     if m.from.is_none() {
         abandoned_commit(core, category, &m, change.as_deref().unwrap_or(&m.message));
     }
@@ -313,12 +323,10 @@ fn abandoned_commit(core: &Arc<Core>, category: CategoryId, m: &PendingMerge, ch
     }
 }
 
-/// A merge started waiting: tell the UI, and ask the agents whose branch it
-/// involves to propose a decision per file.
+/// A merge started waiting: tell the UI, and the agent whose branch it goes into, which settles it.
 pub(crate) fn opened(core: &Arc<Core>, category: CategoryId, m: PendingMerge) {
     core.publish(Event::MergePending { category, merge: m.clone() });
-    // Asking agents for proposals starts turns: not while quiesced for an update. The merge itself stays pending
-    // and the notice is re-derived from it later.
+    // Telling the agent starts a turn: not while quiesced for an update. The merge itself stays pending.
     if crate::quiesce::is_quiesced(core) {
         return;
     }
@@ -329,66 +337,73 @@ pub(crate) fn opened(core: &Arc<Core>, category: CategoryId, m: PendingMerge) {
             return;
         }
     };
-    // In a workflow only the agent of the branch merged into is asked: a worker's task is over when its work goes to the
-    // orchestrator, and the orchestrator has nothing to do with a worker that combines on its own branch.
-    let works = |a: &AgentInfo| crate::tuning::load_meta(core, a.id).workflow.is_some();
-    let target: Vec<&AgentInfo> = agents.iter().filter(|a| a.branch == m.into).collect();
-    for a in agents.iter().filter(|a| m.involves(&a.branch)) {
-        if !target.is_empty() && a.branch != m.into && (works(a) || target.iter().any(|t| works(t))) {
-            continue;
-        }
+    for a in agents.iter().filter(|a| a.branch == m.into) {
         let Some(rt) = core.agent_rt(a.id).filter(|rt| rt.handle.is_alive()) else { continue };
-        let text = notice(&m, &a.branch);
+        let text = notice(&m);
         let msg = text_message(category, a.room, Author::System, &text);
         core.publish(Event::MessageCreated(msg.clone()));
         rt.handle.send(AgentCommand::UserMessage { text, author: Author::System, message: Some(msg.id) });
     }
 }
 
-/// The system notice an involved agent receives.
-fn notice(m: &PendingMerge, branch: &str) -> String {
+/// The system notice the agent of the branch gets. (How to decide is in its prompt.)
+fn notice(m: &PendingMerge) -> String {
     let what = match &m.from {
-        Some(from) => format!("Merging `{from}` into `{}`", m.into),
-        None => format!("Your last change to `{}` raced another change, and merging them", m.into),
+        Some(from) => format!("Merging `{from}` into your branch"),
+        None => "Someone changed your branch while you worked, and merging your last commit with it".to_string(),
     };
     let files: Vec<String> = m.undecided().map(|f| format!("`{}`", f.path)).collect();
-    let finish = if m.into == branch {
-        "When every file is decided, call `finish_merge`."
-    } else {
-        "A person reviews your proposals and finishes the merge."
-    };
     format!(
-        "{what} waits for a decision on {} file(s): {}. Nothing has moved yet.\n\nUse `merge_conflicts` (merge `{}`) to see each file's versions (the change, author and message behind each), propose a decision per file with `resolve_conflict`, or leave it with `ask_about_conflict`. {finish}\n\n{}",
+        "{what} waits for a decision on {} file(s) (merge `{}`): {}. Nothing has moved yet. See both sides with `merge_conflicts`, decide each file with `resolve_conflict`, then call `finish_merge`.",
         files.len(),
-        files.join(", "),
         m.id,
-        mlc_agent::prompt::MERGE_GUIDELINE,
+        files.join(", ")
     )
 }
 
 // ───────────────────────────── requests ─────────────────────────────
 
 /// What a merge did. The events of the change are out ([`run_merge`]); nobody was asked or told anything yet.
-struct Ran {
-    outcome: MergeOutcome,
+pub(crate) struct Ran {
+    pub(crate) outcome: MergeOutcome,
     /// It waits for decisions.
-    waiting: Option<PendingMerge>,
+    pub(crate) waiting: Option<PendingMerge>,
     /// The target's head before and after, when it landed.
-    moved: Option<(ChangesetId, ChangesetId)>,
+    pub(crate) moved: Option<(ChangesetId, ChangesetId)>,
 }
 
 /// Merge `branch` into `into` and publish the change (`Committed`) and the merges it replaced. `message`: the words of
 /// the merge, else "merge X into Y".
-async fn run_merge(core: &Arc<Core>, category: CategoryId, branch: &str, into: &str, by: Author, message: Option<String>) -> RpcResult<Ran> {
+pub(crate) async fn run_merge(core: &Arc<Core>, category: CategoryId, branch: &str, into: &str, by: Author, message: Option<String>) -> RpcResult<Ran> {
+    let from = branch.to_string();
+    let merging = move |repo: &Repo, target: &str| match &message {
+        Some(m) => repo.merge_branch_with(&from, target, by, m),
+        None => repo.merge_as(&from, target, by),
+    };
+    merged(core, category, into, merging).await
+}
+
+/// Turn waiting merge `id` around ([`Repo::turn_merge`]): its target goes into its branch, with the decisions taken.
+pub(crate) async fn turn(core: &Arc<Core>, category: CategoryId, id: &str, by: Author) -> RpcResult<Ran> {
+    let m = get(core, category, id).await?;
+    let branch = m.from.clone().ok_or_else(|| RpcError::bad_request("this merge brings in a single change, not a branch"))?;
+    let id = m.id.clone();
+    let mut ran = merged(core, category, &branch, move |repo: &Repo, _: &str| repo.turn_merge(&id, by)).await?;
+    core.publish(Event::MergeFinished { category, merge: m.id.clone(), into: m.into, landed: None });
+    ran.outcome.replaced.retain(|r| *r != m.id);
+    Ok(ran)
+}
+
+/// Run `merging` into `into` and publish what it did.
+async fn merged<F>(core: &Arc<Core>, category: CategoryId, into: &str, merging: F) -> RpcResult<Ran>
+where
+    F: FnOnce(&Repo, &str) -> mlc_vcs::Result<MergeOutcome> + Send + 'static,
+{
     let rt = core.cat_rt(category)?;
-    let (from, target) = (branch.to_string(), into.to_string());
+    let target = into.to_string();
     let (outcome, info, waiting, before) = blocking(move || {
         let before = rt.repo.head(&target).ok();
-        let o = match &message {
-            Some(m) => rt.repo.merge_branch_with(&from, &target, by, m),
-            None => rt.repo.merge_as(&from, &target, by),
-        }
-        .map_err(vcs_err)?;
+        let o = merging(&rt.repo, &target).map_err(vcs_err)?;
         // A merge waiting for decisions did not move `into`
         // (`conflicts` lists the files; docs/VCS_FINGERPRINT_PLAN.md §5.1).
         let landed = !o.up_to_date && !o.is_pending();
@@ -408,12 +423,13 @@ async fn run_merge(core: &Arc<Core>, category: CategoryId, branch: &str, into: &
     Ok(Ran { outcome, waiting, moved })
 }
 
-/// `Merge`: a waiting result is announced (`opened`), a landed one is `Committed`.
+/// `Merge`, asked for by a person: a waiting result is theirs to decide (or to leave to an agent), a landed one is
+/// `Committed`.
 pub(crate) async fn merge(core: &Arc<Core>, category: CategoryId, branch: String, into: Option<String>) -> RpcResult<Response> {
     let into = into.filter(|b| !b.trim().is_empty()).unwrap_or_else(|| MAIN_BRANCH.to_string());
     let ran = run_merge(core, category, &branch, &into, Author::Human, None).await?;
-    if let Some(m) = ran.waiting {
-        opened(core, category, m);
+    if let Some(merge) = ran.waiting {
+        core.publish(Event::MergePending { category, merge });
     }
     if let Some((before, after)) = ran.moved {
         arrived(core, category, &branch, &into, before, after).await;
@@ -621,7 +637,7 @@ pub(crate) fn changed_paths(repo: &Repo, before: &ChangesetId, after: &Changeset
     Ok((came, gone))
 }
 
-/// The one-line notice an agent gets when a person merged `from` into its branch.
+/// The one-line notice an agent gets when somebody merged `from` into its branch.
 fn arrived_notice(from: &str, came: &[String], gone: &[String], followed: bool) -> String {
     let mut names: Vec<String> = came.iter().take(ARRIVED_NAMES).map(|p| format!("`{p}`")).collect();
     if came.len() > ARRIVED_NAMES {
@@ -655,11 +671,11 @@ async fn follow(rt: &AgentRt, name: &str, head: ChangesetId) -> bool {
     !rt.ws.is_closed() && rt.ws.head().await.ok() == Some(head)
 }
 
-/// A merge by a person landed in `into`: the working copy of each online
+/// A merge landed in `into`: the working copy of each online
 /// agent on that branch follows it now (an idle agent's only; a busy one
 /// follows at its next VCS step, as does a copy with uncommitted edits), and
 /// the agent is told what arrived.
-async fn arrived(core: &Arc<Core>, category: CategoryId, from: &str, into: &str, before: ChangesetId, after: ChangesetId) {
+pub(crate) async fn arrived(core: &Arc<Core>, category: CategoryId, from: &str, into: &str, before: ChangesetId, after: ChangesetId) {
     let agents = match core.list_agents(Some(category)) {
         Ok(a) => a,
         Err(e) => {
@@ -719,35 +735,25 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
             abort(core, category, merge).await?;
             Response::Ok
         }
+        Request::ConflictParts { category, merge, path } => Response::ConflictParts(parts(core, category, merge, path).await?),
+        Request::SettleMerge { category, merge, agent } => Response::MergeSettling(crate::landing::settle(core, category, merge, agent).await?),
         other => return Err(RpcError::internal(format!("not a merge request: {other:?}"))),
     })
 }
 
 // ───────────────────────────── the merging agent ─────────────────────────────
 
-fn not_yours(id: &str) -> RpcError {
-    RpcError::new(ErrorCode::PermissionDenied, format!("merge {id} does not involve your branch"))
-}
-
-/// Pending merges involving the agent's branch (merged into it or from it). An orchestrator does not see the ones its
-/// workers decide on their own branches.
+/// Pending merges into the agent's branch, which it settles.
 pub(crate) async fn agent_merges(core: &Arc<Core>, ctx: &AgentCtx) -> RpcResult<Vec<PendingMerge>> {
     let rt = core.cat_rt(ctx.category)?;
     let branch = ctx.branch.clone();
-    let mut all: Vec<PendingMerge> = blocking(move || Ok(list_blocking(&rt.repo)?.into_iter().filter(|m| m.involves(&branch)).collect())).await?;
-    if all.iter().any(|m| m.into != ctx.branch) {
-        let theirs: Vec<String> = core.list_agents(Some(ctx.category))?.into_iter().filter(|a| a.id != ctx.agent && a.meta.workflow.is_some()).map(|a| a.branch).collect();
-        all.retain(|m| !theirs.contains(&m.into));
-    }
-    Ok(all)
+    blocking(move || Ok(list_blocking(&rt.repo)?.into_iter().filter(|m| m.into == branch).collect())).await
 }
 
 async fn agent_merge(core: &Arc<Core>, ctx: &AgentCtx, merge: &str) -> RpcResult<PendingMerge> {
-    let rt = core.cat_rt(ctx.category)?;
-    let id = merge.to_string();
-    let m = blocking(move || get_blocking(&rt.repo, &id)).await?;
-    if !m.involves(&ctx.branch) {
-        return Err(not_yours(&m.id));
+    let m = get(core, ctx.category, merge).await?;
+    if m.into != ctx.branch {
+        return Err(RpcError::new(ErrorCode::PermissionDenied, format!("merge {} goes into `{}`, not into your branch", m.id, m.into)));
     }
     Ok(m)
 }
@@ -755,6 +761,11 @@ async fn agent_merge(core: &Arc<Core>, ctx: &AgentCtx, merge: &str) -> RpcResult
 pub(crate) async fn agent_show(core: &Arc<Core>, ctx: &AgentCtx, merge: &str, path: &str, candidate: CandidateRef) -> RpcResult<VersionContents> {
     let m = agent_merge(core, ctx, merge).await?;
     show(core, ctx.category, m.id, path.to_string(), candidate).await
+}
+
+pub(crate) async fn agent_parts(core: &Arc<Core>, ctx: &AgentCtx, merge: &str, path: &str) -> RpcResult<ConflictParts> {
+    let m = agent_merge(core, ctx, merge).await?;
+    parts(core, ctx.category, m.id, path.to_string()).await
 }
 
 pub(crate) async fn agent_resolve(core: &Arc<Core>, ctx: &AgentCtx, merge: &str, path: &str, pick: ConflictChoice, why: &str) -> RpcResult<PendingMerge> {
@@ -765,42 +776,34 @@ pub(crate) async fn agent_resolve(core: &Arc<Core>, ctx: &AgentCtx, merge: &str,
     resolve(core, ctx.category, m.id, path.to_string(), pick, why.to_string(), Author::Agent(ctx.agent)).await
 }
 
-pub(crate) async fn agent_ask(core: &Arc<Core>, ctx: &AgentCtx, merge: &str, path: &str, question: &str) -> RpcResult<PendingMerge> {
+/// Finish a merge into the agent's branch; its working copy has the result right after.
+pub(crate) async fn agent_finish(core: &Arc<Core>, ctx: &AgentCtx, merge: &str) -> RpcResult<MergeOutcome> {
     let m = agent_merge(core, ctx, merge).await?;
-    let file = file_of(&m, path)?.path.clone();
-    let out = ask(core, ctx.category, m.id.clone(), file.clone(), question.to_string(), Author::Agent(ctx.agent)).await?;
-    // The person sees it in the room too, next to the merge card.
-    let text = format!("**Merge `{}` needs your decision on `{file}`:** {}", m.id, question.trim());
-    let msg = text_message(ctx.category, ctx.room, Author::Agent(ctx.agent), &text);
-    core.publish(Event::MessageCreated(msg));
-    Ok(out)
-}
-
-/// Agents finish only merges into their own branch.
-pub(crate) async fn agent_finish(core: &Arc<Core>, ctx: &AgentCtx, merge: &str) -> RpcResult<(PendingMerge, MergeOutcome)> {
-    let m = agent_merge(core, ctx, merge).await?;
-    if m.into != ctx.branch {
-        return Err(RpcError::new(
-            ErrorCode::PermissionDenied,
-            format!("merge {} goes into `{}`; a person finishes it after reviewing your decisions", m.id, m.into),
-        ));
+    let (m, o) = finish(core, ctx.category, m.id).await?;
+    if !o.is_pending() {
+        core.workspace_for(ctx).await?.status().await.map_err(vcs_err)?;
+        core.touch_agent_index(ctx.agent);
+        crate::landing::settled(core, ctx, &m);
     }
-    finish(core, ctx.category, m.id).await
+    Ok(o)
 }
 
-/// After an agent commit: if it raced its branch and the merge waits, say so
-/// (the commit is kept but is not on the branch yet).
-pub(crate) async fn after_commit(core: &Arc<Core>, ctx: &AgentCtx, info: &ChangesetInfo) {
-    let Ok(rt) = core.cat_rt(ctx.category) else { return };
+/// The merge an agent's new commit waits in: it raced its branch, is kept, and is not on the branch yet.
+pub(crate) async fn waiting_commit(core: &Arc<Core>, ctx: &AgentCtx, info: &ChangesetInfo) -> RpcResult<Option<PendingMerge>> {
+    let rt = core.cat_rt(ctx.category)?;
     let (branch, id) = (ctx.branch.clone(), info.id);
-    let waiting = blocking(move || {
+    blocking(move || {
         if rt.repo.head(&branch).ok() == Some(id) {
             return Ok(None);
         }
         Ok(list_blocking(&rt.repo)?.into_iter().find(|m| m.into == branch && m.theirs == id))
     })
-    .await;
-    match waiting {
+    .await
+}
+
+/// After an agent commit: say so if it waits in a merge.
+pub(crate) async fn after_commit(core: &Arc<Core>, ctx: &AgentCtx, info: &ChangesetInfo) {
+    match waiting_commit(core, ctx, info).await {
         Ok(Some(m)) => opened(core, ctx.category, m),
         Ok(None) => {}
         Err(e) => tracing::debug!("check for a waiting merge after a commit: {e}"),

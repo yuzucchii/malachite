@@ -16,7 +16,7 @@ use mlc_protocol::{AgentStats, ChildInfo, EffectiveTuning, FetchRequest, Fetched
 use mlc_protocol::subzero::UiBuild;
 use mlc_protocol::{Attachment, ConvertInput, MediaTools, PermissionId, PlanInput, SendMediaInput, SkillEntry, SkillInvocation};
 use mlc_protocol::decision::Form;
-use mlc_protocol::{CandidateRef, ConflictChoice, PendingMerge, VersionContents};
+use mlc_protocol::{CandidateRef, ConflictChoice, ConflictParts, PendingMerge, VersionContents};
 use mlc_llm::{MediaData, MediaInput};
 use mlc_protocol::usage::{HoldReason, UsageMeter};
 use mlc_protocol::ProviderId;
@@ -469,10 +469,10 @@ pub trait AgentEnv: Send + Sync + 'static {
     /// for records that point at messages. Default: none.
     async fn memory_messages(&self, _ctx: &AgentCtx, _ids: Vec<MessageId>) -> Result<Vec<Message>> { Ok(Vec::new()) }
     // ── merges waiting for decisions (docs/VCS_FINGERPRINT_PLAN.md §6) ──
-    // Scoped to merges involving `ctx.branch` (merged into it or from it).
+    // Scoped to merges into `ctx.branch`: whoever brings another branch in settles the two there.
     // Every decision records the agent as its author. Defaults: none / not supported.
 
-    /// Pending merges involving the agent's branch.
+    /// Pending merges into the agent's branch.
     async fn pending_merges(&self, _ctx: &AgentCtx) -> Result<Vec<PendingMerge>> { Ok(Vec::new()) }
     /// The contents of one version of a conflicted file ("show code").
     async fn show_version(&self, _ctx: &AgentCtx, _merge: &str, _path: &str, _candidate: CandidateRef) -> Result<VersionContents> {
@@ -482,14 +482,24 @@ pub trait AgentEnv: Send + Sync + 'static {
     async fn resolve_conflict(&self, _ctx: &AgentCtx, _merge: &str, _path: &str, _pick: ConflictChoice, _why: &str) -> Result<PendingMerge> {
         Err(anyhow::anyhow!("merge decisions are not supported here"))
     }
-    /// Leave a conflicted file to a person with a question (shown on the merge card and in the room).
-    async fn ask_about_conflict(&self, _ctx: &AgentCtx, _merge: &str, _path: &str, _question: &str) -> Result<PendingMerge> {
+    /// A conflicted file, conflict by conflict.
+    async fn conflict_parts(&self, _ctx: &AgentCtx, _merge: &str, _path: &str) -> Result<ConflictParts> {
         Err(anyhow::anyhow!("merge decisions are not supported here"))
     }
     /// Land a merge into the agent's own branch once every file is decided.
     async fn finish_merge(&self, _ctx: &AgentCtx, _merge: &str) -> Result<FinishedMerge> {
         Err(anyhow::anyhow!("merge decisions are not supported here"))
     }
+
+    // ── bringing branches in and landing ──
+
+    /// Merge a branch of the project (`main`, a branch name, `@agent`) into the agent's own branch and its working copy.
+    /// Uncommitted edits are committed first.
+    async fn bring_branch(&self, _ctx: &AgentCtx, _branch: &str) -> Result<BroughtIn> { Err(anyhow::anyhow!("merging is not supported here")) }
+    /// What it takes to put the agent's own branch on `into`. Brings `into` in first; moves nothing on it.
+    async fn plan_landing(&self, _ctx: &AgentCtx, _into: &str) -> Result<LandingPlan> { Err(anyhow::anyhow!("merging is not supported here")) }
+    /// Put the agent's own branch on `into` (allowed by now, see [`Landing::decision`]).
+    async fn land(&self, _ctx: &AgentCtx, _into: &str) -> Result<Landed> { Err(anyhow::anyhow!("merging is not supported here")) }
 
     // ── the Chordinator (docs/specs/agentic-ui.md, Part 2) ──
     // Only the built-in coordinator ([`crate::prompt::is_coordinator`]) is offered
@@ -732,6 +742,64 @@ pub struct FinishedMerge {
     pub waiting: Option<String>,
     /// Files of `waiting` that need a decision.
     pub conflicts: Vec<String>,
+    /// The owner left this merge to the agent: the branch it lands on once it is finished and checked.
+    pub land_on: Option<String>,
+}
+
+/// Result of [`AgentEnv::bring_branch`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BroughtIn {
+    /// The branch that was merged in.
+    pub from: String,
+    /// The agent's uncommitted edits, committed first.
+    pub saved: Option<ChangesetInfo>,
+    /// The agent's branch had all of it already.
+    pub up_to_date: bool,
+    /// Files that are new or different in the working copy now, and files that are gone.
+    pub files: Vec<String>,
+    pub removed: Vec<String>,
+    /// Files both sides had changed, combined line by line.
+    pub combined: Vec<String>,
+    /// The newest changes that came with it.
+    pub changes: Vec<ChangesetInfo>,
+    /// Nothing moved yet: files need a decision.
+    pub waiting: Option<PendingMerge>,
+    /// What the agent of that branch has not put on it yet.
+    pub note: Option<String>,
+}
+
+/// Result of [`AgentEnv::plan_landing`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum LandingPlan {
+    /// The target has all of it already.
+    Nothing,
+    /// The target had moved, and what came from it needs the agent first: a decision, or a check of files that were
+    /// combined line by line.
+    First(BroughtIn),
+    Ready(Landing),
+}
+
+/// The agent's branch, ready to land.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Landing {
+    pub branch: String,
+    pub into: String,
+    /// Files the target gets, and files that go from it.
+    pub files: Vec<String>,
+    pub removed: Vec<String>,
+    pub decision: PolicyDecision,
+}
+
+/// Result of [`AgentEnv::land`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Landed {
+    Done {
+        change: ChangesetInfo,
+        /// The command that takes it back.
+        undo: String,
+    },
+    /// The target moved meanwhile: like [`LandingPlan::First`].
+    First(BroughtIn),
 }
 
 /// Helper used by tools: a permission subject + policy answer → request.

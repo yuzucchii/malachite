@@ -747,6 +747,10 @@ impl MockInner {
             | Request::ShowVersion { .. }
             | Request::FinishMerge { .. }
             | Request::AbortMerge { .. }) => self.handle_merge(db, req)?,
+            // The mock has no merge engine: these are the terminal's and the agents'.
+            Request::ConflictParts { .. } | Request::SettleMerge { .. } | Request::UndoChange { .. } => {
+                return Err(rpc_err(ErrorCode::Unavailable, "not in the mock data"));
+            }
 
             // ── agentic UI (C4: mock/agentic.rs) ──
             req @ (Request::AgentOn { .. }

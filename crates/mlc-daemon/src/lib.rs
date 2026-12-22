@@ -50,6 +50,7 @@ mod chordinator;
 mod defaults; // updates §11: managed defaults
 mod handlers;
 mod hello; // updates §3.4: the daemon's identity
+mod landing; // agents bring branches in and land their own (merge_branch)
 mod lifecycle;
 mod build_slots; // pragma-engine §10.3: heavy commands of workflow agents take turns
 pub mod mac; // pragma-engine §10: what this Mac has left for a swarm

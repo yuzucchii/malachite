@@ -512,14 +512,20 @@ impl AgentEnv for DaemonEnv {
         crate::merges::agent_resolve(&self.core, ctx, merge, path, pick, why).await.map_err(rpc)
     }
 
-    async fn ask_about_conflict(&self, ctx: &AgentCtx, merge: &str, path: &str, question: &str) -> Result<PendingMerge> {
-        crate::merges::agent_ask(&self.core, ctx, merge, path, question).await.map_err(rpc)
+    async fn conflict_parts(&self, ctx: &AgentCtx, merge: &str, path: &str) -> Result<ConflictParts> {
+        crate::merges::agent_parts(&self.core, ctx, merge, path).await.map_err(rpc)
     }
 
     async fn finish_merge(&self, ctx: &AgentCtx, merge: &str) -> Result<mlc_agent::FinishedMerge> {
-        let (_, o) = crate::merges::agent_finish(&self.core, ctx, merge).await.map_err(rpc)?;
-        Ok(mlc_agent::FinishedMerge { head: o.head, waiting: o.pending, conflicts: o.conflicts })
+        let o = crate::merges::agent_finish(&self.core, ctx, merge).await.map_err(rpc)?;
+        Ok(mlc_agent::FinishedMerge { head: o.head, waiting: o.pending, conflicts: o.conflicts, land_on: crate::landing::ordered(&self.core, ctx.agent) })
     }
+
+    // ── bringing branches in and landing (crate::landing) ──
+
+    async fn bring_branch(&self, ctx: &AgentCtx, branch: &str) -> Result<mlc_agent::BroughtIn> { crate::landing::bring(&self.core, ctx, branch).await.map_err(rpc) }
+    async fn plan_landing(&self, ctx: &AgentCtx, into: &str) -> Result<mlc_agent::LandingPlan> { crate::landing::plan(&self.core, ctx, into).await.map_err(rpc) }
+    async fn land(&self, ctx: &AgentCtx, into: &str) -> Result<mlc_agent::Landed> { crate::landing::land(&self.core, ctx, into).await.map_err(rpc) }
 
     // usage (docs/specs/usage.md)
 

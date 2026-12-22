@@ -282,6 +282,7 @@ impl Record {
             up_to_date: false,
             pending: Some(self.id.clone()),
             replaced: vec![],
+            premerged: vec![],
         }
     }
 
@@ -925,7 +926,7 @@ impl Repo {
             };
             if self.is_ancestor(&m, &head)? {
                 self.remove_record(id)?;
-                let out = MergeOutcome { head, conflicts: vec![], fast_forward: false, up_to_date: true, pending: None, replaced: vec![] };
+                let out = MergeOutcome { head, conflicts: vec![], fast_forward: false, up_to_date: true, pending: None, replaced: vec![], premerged: vec![] };
                 return Ok(out);
             }
             if head == rec.ours {
@@ -939,6 +940,7 @@ impl Repo {
                             up_to_date: false,
                             pending: None,
                             replaced: vec![],
+                            premerged: rec.premerged,
                         });
                     }
                     Err(VcsError::Stale { .. }) => continue,

@@ -1013,6 +1013,9 @@ pub enum VcsCmd {
         project: String,
         /// Branch to undo on (default main).
         branch: Option<String>,
+        /// Undo this change instead of the last one, also when more came since (its id, from `mlc vcs log`).
+        #[arg(long, value_name = "ID")]
+        change: Option<String>,
     },
     /// Branches deleted recently enough to be recovered.
     Deleted { project: String },

@@ -505,7 +505,7 @@ async fn pending(core: &Arc<Core>, category: CategoryId, id: &str, into: &str, f
 fn reminder(workflow: &str, worker: &str, merge: &str, files: &[String]) -> String {
     let what = if files.is_empty() { "every file is decided, it only has to be finished".to_string() } else { format!("a decision is missing for {}", files.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ")) };
     format!(
-        "Merging {}'s work into your branch waits for you (merge `{merge}`): {what}. What needs it in your workflow \"{workflow}\" waits until it is finished. See the versions with merge_conflicts, decide each file with resolve_conflict, then call finish_merge. If only the owner can decide a file, ask with ask_about_conflict.",
+        "Merging {}'s work into your branch waits for you (merge `{merge}`): {what}. What needs it in your workflow \"{workflow}\" waits until it is finished. See the versions with merge_conflicts, decide each file with resolve_conflict, then call finish_merge.",
         at_name(worker)
     )
 }
@@ -530,7 +530,6 @@ async fn waits(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo, 
     };
     let waiting = pending(core, owner.category, &m.id, &owner.branch, Some(&run.branch)).await;
     let files: Vec<String> = waiting.iter().flat_map(|p| p.undecided()).map(|f| f.path.clone()).collect();
-    let asked = waiting.iter().flat_map(|p| p.undecided()).any(|f| f.question.is_some());
     let decided = waiting.is_some() && files.is_empty();
     let shown = waiting.map_or_else(|| m.id.clone(), |p| p.id);
     let words = match files.len() {
@@ -539,9 +538,9 @@ async fn waits(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo, 
         n => format!("Merging {} into your branch needs a decision on {n} files.", at_name(&run.name)),
     };
     let wait = |kind: WaitKind, after: Duration| Look::Waits(Wait { kind, text: words.clone(), agent: Some(run.agent), merge: Some(shown.clone()), account: false }, after);
-    // It was told twice, or it asked: only the owner moves it now. When the owner has decided the last file it is told
+    // It was told twice: only the owner moves it now. When the owner has decided the last file it is told
     // once more, since finishing the merge is all that is left.
-    if asked || (m.nudges >= MAX_NUDGES && (!decided || m.told_decided)) {
+    if m.nudges >= MAX_NUDGES && (!decided || m.told_decided) {
         return wait(WaitKind::Owner, SAFETY);
     }
     if crate::quiesce::is_quiesced(core) {

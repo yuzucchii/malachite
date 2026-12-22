@@ -1,7 +1,7 @@
 //! Merge decisions through the daemon (docs/VCS_FINGERPRINT_PLAN.md §6, F2):
-//! the porcelain requests, their events, the merging agent's tools and the
-//! notice it gets, "show code" as the only way to see contents, and an
-//! agent finishing a merge into its own branch after a commit race.
+//! the porcelain requests and their events, a file conflict by conflict, "show
+//! code", and an agent settling the race of its own commit. (Agents that bring
+//! branches in and land: `landing.rs`.)
 
 use mlc_client::Client;
 use mlc_daemon::{Daemon, DaemonConfig};
@@ -97,7 +97,7 @@ fn project(home: &std::path::Path, name: &str) -> std::path::PathBuf {
     p
 }
 
-/// A person merges an agent's branch into main; the agent proposes, the person decides.
+/// A person merges an agent's branch into main and decides; no agent is woken for it.
 async fn decide_show_finish_and_abort(c: &Client, project: &std::path::Path) {
     let c = c.clone();
     let mut ev = c.events();
@@ -135,7 +135,7 @@ async fn decide_show_finish_and_abort(c: &Client, project: &std::path::Path) {
         panic!("Ann's merge lands")
     };
 
-    // ── Bob's merge waits: the answer names it, the UI hears of it, Bob is asked.
+    // ── Bob's merge waits: the answer names it, the UI hears of it, and the person has it.
     let Response::Merged { merge: Some(id), conflicts, .. } =
         call(&c, Request::Merge { category: cat.id, branch: bob.branch.clone(), into: None }).await
     else {
@@ -149,16 +149,6 @@ async fn decide_show_finish_and_abort(c: &Client, project: &std::path::Path) {
     };
     assert_eq!(announced.id, id);
     assert_eq!(announced.from.as_deref(), Some(bob.branch.as_str()));
-    let notice = wait_for(&mut ev, "the notice to Bob", |e| {
-        matches!(e, Event::MessageCreated(m) if m.room == bob.room && m.author == Author::System)
-    })
-    .await;
-    let Event::MessageCreated(notice) = notice else { unreachable!() };
-    let text = notice.text();
-    assert!(text.contains("merge_conflicts") && text.contains(&id) && text.contains("notes.txt"), "{text}");
-    assert!(text.contains("A person reviews"), "Bob does not finish a merge into main: {text}");
-    turn_done(&mut ev, bob.room).await;
-
     // ── The person's view: versions as changes, no contents.
     let Response::PendingMerges(list) = call(&c, Request::PendingMerges { category: cat.id }).await else { panic!("list") };
     assert_eq!(list.len(), 1);
@@ -172,49 +162,37 @@ async fn decide_show_finish_and_abort(c: &Client, project: &std::path::Path) {
     let wire = serde_json::to_string(&m).unwrap();
     assert!(!wire.contains("ann\\n") && !wire.contains("bob\\n"), "no contents by default: {wire}");
 
-    // ── Agents: only the involved one sees and decides it.
-    let o = tool(&c, ann.id, "merge_conflicts", json!({})).await;
-    assert!(o.output.contains("No merge"), "{o:?}");
-    let o = tool(&c, ann.id, "resolve_conflict", json!({"merge": id, "path": "notes.txt", "pick": "target", "why": "mine"})).await;
-    assert!(o.is_error && o.output.contains("does not involve your branch"), "{o:?}");
-    let o = tool(&c, bob.id, "merge_conflicts", json!({})).await;
-    assert!(!o.is_error && o.output.contains("Ann's note") && o.output.contains("Bob's note") && o.output.contains("UNDECIDED"), "{o:?}");
-    assert!(!o.output.contains("ann\n"), "{o:?}");
-    let o = tool(&c, bob.id, "show_version", json!({"merge": id, "path": "notes.txt", "version": "target"})).await;
-    assert!(!o.is_error && o.output.contains("ann"), "{o:?}");
-    let o = tool(&c, bob.id, "resolve_conflict", json!({"merge": id, "path": "notes.txt", "pick": "target", "why": ""})).await;
-    assert!(o.is_error, "a why is required: {o:?}");
+    // ── Agents: nobody was woken, and what waits on main is not theirs.
+    for a in [&ann, &bob] {
+        let Response::Messages(m) = call(&c, Request::History { room: a.room, before: None, limit: 50 }).await else { panic!("history") };
+        assert!(m.iter().all(|m| m.author != Author::System || !m.text().contains(&id)), "{m:#?}");
+        let o = tool(&c, a.id, "merge_conflicts", json!({})).await;
+        assert!(o.output.contains("No merge into your branch"), "{o:?}");
+    }
 
-    // A combined version, written through the normal edit path, then picked.
-    // The merge goes into main, not Bob's branch: Bob's own copy of the file
-    // stays as it is, the combined version comes from a scratch file.
-    let o = tool(&c, bob.id, "write_file", json!({"path": "notes.txt", "content": "ann\nbob\n"})).await;
-    assert!(!o.is_error, "{o:?}");
-    let o = tool(&c, bob.id, "resolve_conflict", json!({"merge": id, "path": "notes.txt", "pick": "combined", "why": "both notes are needed"})).await;
-    assert!(o.is_error && o.output.contains("combined_from"), "not in Bob's own copy: {o:?}");
-    let o = tool(&c, bob.id, "write_file", json!({"path": "notes.txt", "content": "bob\n"})).await;
-    assert!(!o.is_error, "{o:?}");
-    let o = tool(&c, bob.id, "write_file", json!({"path": "notes.txt.combined", "content": "ann\nbob\n"})).await;
-    assert!(!o.is_error, "{o:?}");
-    let o = tool(
-        &c,
-        bob.id,
-        "resolve_conflict",
-        json!({"merge": id, "path": "notes.txt", "pick": "combined", "combined_from": "notes.txt.combined", "why": "both notes are needed"}),
-    )
-    .await;
-    assert!(!o.is_error && o.output.contains("a person reviews") && o.output.contains("Removed the scratch file"), "{o:?}");
-    let o = tool(&c, bob.id, "vcs_status", json!({})).await;
-    assert!(!o.output.contains("notes.txt"), "Bob's workspace is left as it was: {o:?}");
+    // ── Conflict by conflict: both notes.
+    let Response::ConflictParts(p) = call(&c, Request::ConflictParts { category: cat.id, merge: id.clone(), path: "notes.txt".into() }).await else {
+        panic!("parts")
+    };
+    assert_eq!(p.conflicts(), 1);
+    assert!(matches!(&p.parts[0], ConflictPart::Conflict { ours, theirs, ancestor: Some(a), .. } if ours == "ann\n" && theirs == "bob\n" && a == "base\n"), "{p:?}");
+    let by_parts = |picks: Vec<PartPick>| Request::ResolveFile {
+        category: cat.id,
+        merge: id.clone(),
+        path: "notes.txt".into(),
+        pick: ConflictChoice::Parts { picks },
+        why: "both notes are needed".into(),
+    };
+    let e = call_err(&c, by_parts(vec![PartPick::Both, PartPick::Ours])).await;
+    assert!(e.code == ErrorCode::BadRequest && e.message.contains("1 conflict"), "{e:?}");
+    call(&c, by_parts(vec![PartPick::Both])).await;
     let Event::MergeResolved { merge: m, path, .. } = wait_for(&mut ev, "MergeResolved", |e| matches!(e, Event::MergeResolved { .. })).await
     else {
         unreachable!()
     };
     assert_eq!(path, "notes.txt");
     let dec = m.files[0].decision.clone().expect("decided");
-    assert_eq!((dec.pick, dec.by, dec.why.as_str()), (ConflictPick::Combined, Author::Agent(bob.id), "both notes are needed"));
-    let o = tool(&c, bob.id, "finish_merge", json!({"merge": id})).await;
-    assert!(o.is_error && o.output.contains("a person finishes it"), "{o:?}");
+    assert_eq!((dec.pick, dec.by, dec.why.as_str()), (ConflictPick::Combined, Author::Human, "both notes are needed"));
 
     // ── Show code: the decided version, and a candidate by change id.
     let Response::VersionContents(v) =
@@ -287,7 +265,6 @@ async fn decide_show_finish_and_abort(c: &Client, project: &std::path::Path) {
         panic!("Ann's second merge waits")
     };
     assert_eq!(before, head, "main did not move");
-    turn_done(&mut ev, ann.room).await; // the notice's turn
     let e = call_err(&c, Request::FinishMerge { category: cat.id, merge: id2.clone() }).await;
     assert_eq!(e.code, ErrorCode::Conflict);
     assert!(e.message.contains("notes.txt"), "{e:?}");
@@ -374,12 +351,6 @@ async fn an_agent_decides_and_finishes_a_merge_into_its_own_branch(c: &Client, p
     let o = tool(&c, ann.id, "commit", json!({"message": "more"})).await;
     assert!(o.is_error && o.output.contains("merge_conflicts"), "{o:?}");
 
-    let o = tool(&c, ann.id, "ask_about_conflict", json!({"merge": m.id, "path": "notes.txt", "question": "keep Bob's note or mine?"})).await;
-    assert!(!o.is_error, "{o:?}");
-    let Event::MergePending { merge: asked, .. } = wait_for(&mut ev, "the question", |e| matches!(e, Event::MergePending { .. })).await else {
-        unreachable!()
-    };
-    assert_eq!(asked.files[0].question.as_ref().map(|q| q.text.as_str()), Some("keep Bob's note or mine?"));
     let o = tool(&c, ann.id, "finish_merge", json!({"merge": m.id})).await;
     assert!(o.is_error && o.output.contains("notes.txt"), "undecided: {o:?}");
     let change = m.files[0].candidate(CandidateSide::Theirs).and_then(|c| c.change.clone()).expect("Ann's change");
@@ -388,12 +359,12 @@ async fn an_agent_decides_and_finishes_a_merge_into_its_own_branch(c: &Client, p
         &c,
         ann.id,
         "resolve_conflict",
-        json!({"merge": m.id, "path": "notes.txt", "pick": change.id.to_hex()[..12], "why": "the person said: mine"}),
+        json!({"merge": m.id, "path": "notes.txt", "pick": change.id.to_hex()[..12], "why": "newer than Bob's"}),
     )
     .await;
     assert!(!o.is_error && o.output.contains("finish_merge"), "{o:?}");
     let o = tool(&c, ann.id, "finish_merge", json!({"merge": m.id})).await;
-    assert!(!o.is_error && o.output.contains("landed"), "{o:?}");
+    assert!(!o.is_error && o.output.contains("Run your check"), "{o:?}");
     assert!(read(&c, cat.id, &ann.branch, "notes.txt").await.contains("+ann"));
     let o = tool(&c, ann.id, "merge_conflicts", json!({})).await;
     assert!(o.output.contains("No merge"), "{o:?}");

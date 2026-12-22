@@ -291,6 +291,15 @@ pub enum Request {
     FinishMerge { category: CategoryId, merge: String },
     /// Abandon a pending merge; the target branch is untouched. Answers `Ok`.
     AbortMerge { category: CategoryId, merge: String },
+    /// One conflicted file, conflict by conflict (settle them with `ConflictChoice::Parts`). Answers
+    /// [`Response::ConflictParts`]. Needs `caps::MERGE_SETTLE_V1`, like the next two.
+    ConflictParts { category: CategoryId, merge: String, path: String },
+    /// Leave a pending merge to an agent: it decides what is still open (decisions already taken stay) and lands it.
+    /// `agent`: one that works on either branch of the merge; `None` picks it. Answers [`Response::MergeSettling`].
+    SettleMerge { category: CategoryId, merge: String, agent: Option<AgentRef> },
+    /// Undo the one step that brought `branch` (default `main`) to `change` (an id or a unique prefix), also when more
+    /// landed since: then a new change takes it out again. Answers [`Response::Undone`].
+    UndoChange { category: CategoryId, branch: Option<String>, change: String },
 
     // ── agentic UI (docs/specs/agentic-ui.md; additive) ──
     /// Bring an agent online (start it if offline, retry if in error). `deliver`: a
@@ -681,6 +690,8 @@ pub enum Response {
     PendingMerges(Vec<PendingMerge>),
     PendingMerge(PendingMerge),
     VersionContents(VersionContents),
+    ConflictParts(ConflictParts),
+    MergeSettling(MergeSettling),
     // ── agentic UI ──
     AgentSwitched(AgentSwitch),
     AgentStatuses(Vec<AgentStatusEntry>),

@@ -1984,16 +1984,16 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
                 return Ok(2);
             }
         }
-        VcsCmd::Undo { project, branch } => {
+        VcsCmd::Undo { project, branch, change } => {
             let cat = resolve_category(c, &project).await?;
             let b = branch.clone().unwrap_or_else(|| "main".into());
-            let head = match c
-                .call(Request::VcsUndo {
-                    category: cat.id,
-                    branch,
-                })
-                .await?
-            {
+            let what = change.as_ref().map_or_else(|| "the last change".to_string(), |c| format!("change {c}"));
+            let category = cat.id;
+            let request = match change {
+                Some(change) => Request::UndoChange { category, branch, change },
+                None => Request::VcsUndo { category, branch },
+            };
+            let head = match c.call(request).await? {
                 Response::Undone { head } => head,
                 other => return Err(unexpected(&other)),
             };
@@ -2001,12 +2001,12 @@ async fn cmd_vcs(ctx: &Ctx, c: &Client, cmd: VcsCmd) -> Result<i32> {
                 out_json(&head);
             } else if head.id == ChangesetId::NULL {
                 outln(&format!(
-                    "undid the last change on {}; it has no changes now",
+                    "undid {what} on {}; it has no changes now",
                     bold(&b)
                 ));
             } else {
                 outln(&format!(
-                    "undid the last change on {} → {}  {}",
+                    "undid {what} on {} → {}  {}",
                     bold(&b),
                     yellow(&head.id.short()),
                     truncate(head.message.lines().next().unwrap_or(""), 72)

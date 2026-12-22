@@ -89,6 +89,20 @@ pub struct MergeOutcome {
     /// files whose versions did not change were kept). They no longer wait.
     #[serde(default)]
     pub replaced: Vec<String>,
+    /// Files both sides had changed that were combined line by line (empty
+    /// while the merge waits: [`crate::PendingMerge::premerged`]).
+    #[serde(default)]
+    pub premerged: Vec<String>,
+}
+
+/// What [`Repo::land`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Landed {
+    /// The target's head before and after (the same: it had everything).
+    pub before: ChangesetId,
+    pub head: ChangesetId,
+    /// Waiting merges of the same branch into the target, now over.
+    pub replaced: Vec<String>,
 }
 
 impl MergeOutcome {
@@ -1225,7 +1239,7 @@ impl Repo {
         }
         let done = |head: ChangesetId, fast_forward: bool, up_to_date: bool| -> Result<MergeOutcome> {
             let replaced = self.drop_replaced(into, from, replacing)?;
-            Ok(MergeOutcome { head, conflicts: vec![], fast_forward, up_to_date, pending: None, replaced })
+            Ok(MergeOutcome { head, conflicts: vec![], fast_forward, up_to_date, pending: None, replaced, premerged: vec![] })
         };
         loop {
             let dst = self.head(into)?;
@@ -1263,7 +1277,7 @@ impl Repo {
             self.sync_session(&mut w)?;
             drop(w);
             match self.inner.refs.cas(into, dst, id, "merge", message) {
-                Ok(()) => return done(id, false, false),
+                Ok(()) => return Ok(MergeOutcome { premerged: res.premerged, ..done(id, false, false)? }),
                 Err(VcsError::Stale { .. }) => continue,
                 Err(e) => return Err(e),
             }
@@ -1273,7 +1287,7 @@ impl Repo {
     /// Move `into` to change `src` of branch `from`, if `src` already holds
     /// everything `into` has: what was tried on `from` is exactly what lands.
     /// `None` when it does not (bring `into` into `from` first).
-    pub fn land(&self, src: &ChangesetId, from: &str, into: &str, message: &str) -> Result<Option<MergeOutcome>> {
+    pub fn land(&self, src: &ChangesetId, from: &str, into: &str, message: &str) -> Result<Option<Landed>> {
         let _busy = self.porcelain_op();
         let _ticket = self.inner.store.write_ticket();
         self.touch_changeset(src)?;
@@ -1292,7 +1306,7 @@ impl Repo {
             }
             let head = if up_to_date { dst } else { *src };
             let replaced = self.drop_replaced(into, Some(from), None)?;
-            return Ok(Some(MergeOutcome { head, conflicts: vec![], fast_forward: !up_to_date, up_to_date, pending: None, replaced }));
+            return Ok(Some(Landed { before: dst, head, replaced }));
         }
     }
 

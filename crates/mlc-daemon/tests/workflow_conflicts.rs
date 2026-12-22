@@ -510,7 +510,7 @@ async fn nobody_decides_until_the_owner_does() {
 }
 
 /// The orchestrator ignored both reminders, then the owner decides the last file. Nothing is left to decide: the
-/// orchestrator is told to finish, as it is after a question, and the workflow does not wait for another click.
+/// orchestrator is told to finish, and the workflow does not wait for another click.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn after_the_owner_decided_the_last_file_the_merge_is_finished() {
     let team = Team::new(left_and_right(), vec![(NOTICE, vec![say("Later.")]), ("every file is decided", vec![land(), say("Landed.")]), (REMINDER, vec![say("Not now.")])]);
@@ -529,29 +529,6 @@ async fn after_the_owner_decided_the_last_file_the_merge_is_finished() {
     }
     let (w, report) = f.ended().await;
     assert_eq!((w.state, f.on("boss", "shared.txt").await.as_deref()), (WorkflowState::Done, Some("right\n")), "{report}");
-    f.daemon.shutdown().await;
-}
-
-/// The orchestrator asks the owner about a file: it is not reminded of it. The owner decides the file only; the
-/// orchestrator finishes the merge.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_question_to_the_owner_is_not_nagged_about() {
-    let ask = vec![call("ask_about_conflict", json!({"merge": "$MERGE", "path": "shared.txt", "question": "Left or right?"})), say("I asked.")];
-    let f = project(Team::new(left_and_right(), vec![(NOTICE, ask), (REMINDER, vec![land(), say("Landed.")])]), &[]).await;
-    f.team.open("go");
-    f.start(plan(&[&["left", "right"]], OnFailure::StopAll)).await.unwrap();
-    f.waits(WaitKind::Owner).await;
-    tokio::time::sleep(Duration::from_secs(4)).await;
-    let told = f.told().await;
-    assert_eq!((told.len(), f.team.turns("boss")), (1, 1), "only the merge itself was announced: {told:#?}");
-    let merge = f.merges().await.pop().unwrap().id;
-    let pick = ConflictChoice::Side { side: CandidateSide::Ours };
-    f.c.call(Request::ResolveFile { category: f.cat, merge, path: "shared.txt".into(), pick, why: "left it is".into() }).await.unwrap();
-    let (w, report) = f.ended().await;
-    assert_eq!((w.state, w.progress()), (WorkflowState::Done, (2, 2)), "{report}");
-    assert_eq!((f.on("boss", "shared.txt").await.as_deref(), f.on("boss", "right.txt").await.as_deref()), (Some("left\n"), Some("only right\n")));
-    let told = f.told().await;
-    assert_eq!(told.iter().filter(|t| t.contains(REMINDER)).count(), 1, "one word that it is decided and has to be finished: {told:#?}");
     f.daemon.shutdown().await;
 }
 

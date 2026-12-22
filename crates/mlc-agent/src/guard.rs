@@ -20,7 +20,7 @@ use std::hash::{Hash, Hasher};
 /// Tools every agent keeps whatever its preset (docs/specs/providers.md §7.1).
 pub const CORE_TOOLS: &[&str] = &[
     "vcs_status", "vcs_diff", "commit",
-    "merge_conflicts", "show_version", "resolve_conflict", "ask_about_conflict", "finish_merge",
+    "merge_branch", "merge_conflicts", "show_version", "resolve_conflict", "finish_merge",
     "finish_task",
     "spawn_agent", "ask_child", "list_children", "fire_child",
     "run_workflow", "steer_workflow", "workflow_status", "cancel_workflow",

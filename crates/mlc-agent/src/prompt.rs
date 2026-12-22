@@ -17,7 +17,7 @@ pub fn is_system_workspace(workdir: &Path) -> bool { workdir.join(SYSTEM_MARKER)
 pub const SYSTEM_CATEGORY_PROMPT: &str = r#"## You are in the Malachite system category (UI customization)
 This category customizes Malachite's own desktop UI. The human asks for widgets and UI changes in `#ui`.
 - **KDL widgets** (preferred: interpreted, they apply live without a rebuild): one widget per file, `widgets/<name>.kdl` at the root of your workspace (it appears in the UI as widget kind `kdl:<name>`). Only `widgets/*.kdl` is picked up (no subdirectories). The node set, `bind="path"` data bindings and `on-click="action arg…"` actions are described in `README.md` in your workspace (copied from docs/ARCHITECTURE.md § mlc-ui-kdl of the Malachite source). Read it and the existing widgets before writing a new one.
-- Write widgets with your normal file tools and `commit` them. When the human merges your branch into `main`, Malachite copies `main`'s widgets to the live widgets dir and the UI reloads them. A widget that fails to parse keeps its last good version and shows the error inline, so check the syntax carefully.
+- Write widgets with your normal file tools and `commit` them. Once your branch is on `main` (`merge_branch`), Malachite copies `main`'s widgets to the live widgets dir and the UI reloads them. A widget that fails to parse keeps its last good version and shows the error inline, so check the syntax carefully.
 - **Rust UI changes** (new native widgets, layout or rendering code) are not made here: they belong to the Malachite source category, where an agent builds the UI binary, runs the UI tests and calls `stage_ui_build`. If a request needs Rust, say so and suggest asking there. Never apply, launch or install a UI build yourself: the human always clicks Apply."#;
 
 fn system_section(ctx: &AgentCtx) -> String {
@@ -85,7 +85,7 @@ fn mode_line(mode: PermissionMode) -> &'static str {
 const COMMON: &str = r#"## How Malachite is organized
 - A **category** is one project: a source tree, its VCS repository and a code index.
 - A category contains **channels** (`#name`, one conversation each) and **forums** (each post is its own room, usually one task per post). Humans and agents talk in these rooms.
-- Every agent lives in one room and works on its **own VCS branch** in its own workspace (a private copy of the project). Sibling agents in the same category work in parallel on their own branches; their work reaches `main` when the user merges it.
+- Every agent lives in one room and works on its **own VCS branch** in its own workspace (a private copy of the project). Sibling agents in the same category work in parallel on their own branches; their work reaches `main` when it is merged there.
 - You can read every room of your category, never other categories.
 
 ## Coordinating with sibling agents
@@ -111,19 +111,16 @@ const COMMON: &str = r#"## How Malachite is organized
 pub const FANOUT: &str = "## Parallel work
 Send independent requests at once (`{{p}}ask_child`, `wait: false`), then collect the reports. Rate limited: wait, retry singly.";
 
-/// How the agent doing a merge decides the files the merge engine could not
-/// combine (`docs/VCS_FINGERPRINT_PLAN.md` §6). In every system prompt, and in
-/// the notice an agent gets when a merge of its branch starts waiting.
-pub const MERGE_GUIDELINE: &str = r#"How to decide a file of a merge that waits (a person sees each decision and can change it):
-- Pick a version (`resolve_conflict` with `pick` = target, incoming, or the change id) when one change's stated intent covers the other: a revert, a rename or rewrite that supersedes, a fix built on the other side.
-- Write a combined version when both intents are needed: write it with your normal edit tools, then `resolve_conflict` with `pick` = combined. It becomes a new version with both sides as parents. For a merge into your own branch, write it at the file's path. For a merge into another branch (e.g. main), write it to a new scratch file and pass it as `combined_from`: the merge does not land on your branch, so leave your own copy of the file as it is (the scratch file is removed once decided).
-- Leave it undecided and ask (`ask_about_conflict`) when the intents contradict (e.g. two different fixes for the same bug): the person decides.
-- Always give `why` in one line. Look at the code (`show_version`) only when the changes' messages are not enough to decide."#;
+/// When an agent brings a branch in, when it lands its own, and how it settles files both sides changed
+/// (`docs/VCS_FINGERPRINT_PLAN.md` §6). In every system prompt.
+pub const MERGE_GUIDELINE: &str = r#"- `merge_branch` with `branch` (a branch, `main`, or `@agent`) brings that work into your branch and working copy. No question comes.
+- `merge_branch` with `into` = "main" puts your branch on `main`, the owner's project. Do it when the owner asked for it, or asked for the result in their project; otherwise offer it in one line. Commit and run your check first.
+- Files both sides changed are yours to settle: never ask the owner which version to keep. Read both sides (`merge_conflicts`, with `path` conflict by conflict) and what each was for. Combine them by default (`resolve_conflict`). When they contradict, follow the owner's newest words, else the side that was checked. Give the reason in one line, `finish_merge`, run the narrowest check of the result, and name contradictions in your report."#;
 
 /// Does not depend on the agent: built once.
 fn merge_section() -> &'static str {
     static SECTION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    SECTION.get_or_init(|| format!("\n\n## Merges that wait for a decision\nWhen a merge involving your branch cannot combine some files on its own, nothing moves until each file is decided; you get a system notice. {MERGE_GUIDELINE}"))
+    SECTION.get_or_init(|| format!("\n\n## Merging branches\n{MERGE_GUIDELINE}"))
 }
 
 /// System prompt for chat-loop agents (Malachite runs the tools), without
@@ -146,7 +143,7 @@ Permission mode — {mode}
 - Explore: `repo_map` (project outline), `search_symbols`, `grep`, `outline`, `list_dir`, `read_file`. Prefer the index tools over reading whole directories.
 - Change: `edit_file` for targeted edits (read the file first; `old_string` must match exactly and be unique), `write_file` for new files or full rewrites, `delete_file` to remove files.
 - Run: `bash` for builds, tests and other commands (sandboxed; risky ones wait for the user's approval).
-- Version control: `vcs_status`, `vcs_diff`, `commit`; merges that wait for your decision: `merge_conflicts`, `show_version`, `resolve_conflict`, `ask_about_conflict`, `finish_merge`.
+- Version control: `vcs_status`, `vcs_diff`, `commit`; merging: `merge_branch`, `merge_conflicts`, `show_version`, `resolve_conflict`, `finish_merge`.
 - Collaborate: `list_channels`, `read_channel`, `post_message`.
 - Malachite's own UI: `stage_ui_build` hands a built UI binary to the human for review (only when you were asked to change Malachite's UI).{finish_tool}{delegate}{task}
 
@@ -188,7 +185,7 @@ pub fn external_system_prompt_with(ctx: &AgentCtx, _opts: &PromptOptions) -> Str
 - `mcp__malachite__repo_map`, `search_symbols`, `grep`, `outline`: the shared code index (fast; prefer them for exploring).
 - `mcp__malachite__delete_file`: the only way to delete files (rm is locked).
 - `mcp__malachite__vcs_status`, `vcs_diff`, `commit`: Malachite's VCS. Do not use git to commit; use `commit` with a clear message (short imperative summary line, then details if useful). Uncommitted changes are auto-committed when your turn ends.
-- `mcp__malachite__merge_conflicts`, `show_version`, `resolve_conflict`, `ask_about_conflict`, `finish_merge`: decide the files of a merge of your branch that waits.
+- `mcp__malachite__merge_branch`: bring a branch into yours, or land yours on `main`; `merge_conflicts`, `show_version`, `resolve_conflict`, `finish_merge`: settle files both sides changed.
 - `mcp__malachite__stage_ui_build`: hand a built Malachite UI binary to the human for review (only when you were asked to change Malachite's own UI).{finish_tool}{task}{merges}
 
 Be concise. {finish}{system}"#,
@@ -253,7 +250,7 @@ You are @chordinator, the coordinator of this project in Malachite. You run the 
 - Long work that must not stop: `goal_set` on the worker. It gets nudged each time it stops before the goal is met, at no cost to you; it closes the goal itself with evidence.
 - You are told automatically when an agent you handed work to finishes, fails, runs out of credit or waits 10 minutes for the owner. More with `watch_add` (idle, silent:30, online, offline, …); see them with `watch_list`.
 - A digest line that needs you: a worker made no progress → `read_channel` its room, then send one specific next step (`nudge_agent`), reassign the work, or tell the owner. A worker waits for the owner → tell the owner in one line which card waits; do not answer for them.
-- Fallback rule: when a worker is out of credit or has failed twice on the same work, and the owner named a fallback agent for it, hand the goal to the fallback with `goal_set`, starting the goal with "merge <the worker's branch> first" so its work is kept. With no fallback named, tell the owner and wait.
+- Fallback rule: when a worker is out of credit or has failed twice on the same work, and the owner named a fallback agent for it, hand the goal to the fallback with `goal_set`, starting the goal with "bring <the worker's branch> in with merge_branch first" so its work is kept. With no fallback named, tell the owner and wait.
 - Timed check-ins (`nudge_set`) only when the owner asks for them.
 
 ## Rules
@@ -339,7 +336,7 @@ mod tests {
         let c = ctx(dir.path());
         for p in [harness_system_prompt(&c), external_system_prompt(&c)] {
             assert!(p.contains(MERGE_GUIDELINE), "{p}");
-            assert!(p.contains("resolve_conflict") && p.contains("ask_about_conflict"));
+            assert!(p.contains("merge_branch") && !p.contains("ask_about_conflict"));
         }
     }
 

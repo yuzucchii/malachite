@@ -44,6 +44,7 @@ impl MockInner {
                         let side = f.candidate_by_change(&change).map_err(|e| rpc_err(ErrorCode::BadRequest, e))?.side;
                         Some(decided(ConflictPick::Side { side }))
                     }
+                    ConflictChoice::Parts { .. } => return Err(rpc_err(ErrorCode::Unavailable, "not in the mock data")),
                     ConflictChoice::Combined { text } => {
                         m.combined.insert(path.clone(), text);
                         Some(decided(ConflictPick::Combined))

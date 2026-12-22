@@ -5,10 +5,12 @@
 //! [`ConflictFile`] has a decision. People see every version of a file as
 //! the change that made it (author, message, time: [`ConflictCandidate::change`]),
 //! never as contents: file contents travel only in answer to
-//! `Request::ShowVersion` ("show code").
+//! `Request::ShowVersion` ("show code") and `Request::ConflictParts` (a file
+//! conflict by conflict).
 //!
-//! Requests: `PendingMerges`, `Conflicts`, `ResolveFile`, `ShowVersion`,
-//! `FinishMerge`, `AbortMerge`. Events: `MergePending`, `MergeResolved`,
+//! Requests: `PendingMerges`, `Conflicts`, `ConflictParts`, `ResolveFile`,
+//! `ShowVersion`, `FinishMerge`, `AbortMerge`, and `SettleMerge`, which leaves
+//! the rest to an agent. Events: `MergePending`, `MergeResolved`,
 //! `MergeFinished`.
 
 use crate::ids::ChangesetId;
@@ -83,7 +85,8 @@ pub struct ConflictDecision {
     pub decided_ms: Millis,
 }
 
-/// A question the deciding agent left for a person (the intents contradict).
+/// A question an agent left for a person. Agents settle merges themselves now, so none is written any more; stored
+/// ones stay readable.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ConflictQuestion {
     pub by: Author,
@@ -180,6 +183,23 @@ pub enum CandidateRef {
     Change { change: String },
     /// The version the file's decision chose (combined contents included).
     Decided,
+}
+
+/// Answer to `Request::SettleMerge`: who settles the merge, and where it stands.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MergeSettling {
+    /// The agent that has it now.
+    pub agent: crate::ids::AgentId,
+    pub name: String,
+    /// The branch the finished merge lands on.
+    pub into: String,
+    /// The merge the agent is deciding (the given one, or the one that took its place on the agent's branch).
+    /// `None`: nothing was left to decide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge: Option<String>,
+    /// `into`'s new head when nothing was left to decide and it landed at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landed: Option<ChangesetInfo>,
 }
 
 /// A decision for a conflicted file (`Request::ResolveFile`).
