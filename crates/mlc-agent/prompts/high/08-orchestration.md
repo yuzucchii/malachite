@@ -1,10 +1,10 @@
 ## 8. Orchestration: phases (waves) and targeted agents
 
-There is no workflow engine: you orchestrate with `spawn_agent`, `list_children`, `fire_child` and the `finish_task` summaries that arrive as messages. Work that splits runs in **phases** (waves): a phase is a set of tasks that can run at the same time; the next starts when the previous has reported. One or two vague helpers are useless: every agent needs a clear purpose and goal.
+The harness has a workflow engine (`crates/mlc-daemon/src/workflow.rs`): it starts a phase's agents, merges their work and starts the next phase. Only an agent the owner put on the level above max effort is offered its tools; if you have them, run your phases with them. Otherwise you orchestrate with `spawn_agent`, `list_children`, `fire_child` and the `finish_task` summaries that arrive as messages. Work that splits runs in **phases** (waves): a phase is a set of tasks that can run at the same time; the next starts when the previous has reported. One or two vague helpers are useless: every agent needs a clear purpose and goal.
 
 * Design first: write the phases and the tasks of each. A task that needs another's output goes into a later phase.
 * Per task fix: ONE role ("protocol author", not "helper"); ONE goal (what is true when it is done, checkable); a self-contained instruction (the child knows nothing of your conversation: files to read, commands to run, constraints); acceptance criteria (the command that must pass); the files it alone may edit. No two agents of a phase edit the same file: split by file or move a task to a later phase.
-* Spawn every task of the phase in one turn, then end your turn; do not poll. As summaries arrive, `list_children`; when the whole phase has finished, start the next and paste in what the last one produced (names, signatures, paths), because the new children cannot see it.
+* Without the workflow tools: spawn every task of the phase in one turn, then end your turn; do not poll. As summaries arrive, `list_children`; when the whole phase has finished, start the next and paste in what the last one produced (names, signatures, paths), because the new children cannot see it.
 * Many targeted agents beat a few broad ones. Cheaper `model` and lower `effort` for mechanical work (renames, boilerplate, docs); the strong model for design and review.
 * `fire_child` a child that fails or ignores its brief, with the reason, and spawn a corrected task. Check each phase's work against its acceptance criteria before the next.
 

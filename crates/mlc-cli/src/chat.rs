@@ -375,10 +375,9 @@ pub async fn chat(ctx: &Ctx, c: &Client, rr: ResolvedRoom, limit: u32) -> Result
             .filter(|a| a.room == room && a.state != AgentState::Stopped)
             .map(|a| {
                 format!(
-                    "{} ({} {}, {})",
+                    "{} ({}, {})",
                     a.spec.name,
-                    a.spec.provider,
-                    a.spec.model,
+                    agent_model(&a.spec),
                     mode_name(a.spec.permission_mode)
                 )
             })
@@ -484,12 +483,11 @@ pub async fn chat(ctx: &Ctx, c: &Client, rr: ResolvedRoom, limit: u32) -> Result
                         if let Ok(Ok(all)) = tokio::time::timeout(CALL_TIMEOUT, c.agents(Some(rr.category.id))).await {
                             for a in all.iter().filter(|a| a.room == room) {
                                 s.push_str(&format!(
-                                    "  {} {} {} · {} {} · {}\n",
+                                    "  {} {} {} · {} · {}\n",
                                     state_dot(&a.state),
                                     name_color(&a.spec.name),
                                     state_colored(&a.state),
-                                    a.spec.provider,
-                                    a.spec.model,
+                                    agent_model(&a.spec),
                                     mode_name(a.spec.permission_mode)
                                 ));
                             }

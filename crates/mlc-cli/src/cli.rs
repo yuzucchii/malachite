@@ -465,15 +465,19 @@ pub enum PauseCmd {
 #[derive(Subcommand, Debug)]
 pub enum WorkflowCmd {
     /// Start a workflow from a JSON file ("-" reads stdin): phases of tasks, one agent per task, each with a goal,
-    /// a complete instruction and an acceptance line. A vague spec is refused with what to fix.
+    /// a complete instruction and an acceptance line. A vague spec is refused with what to fix. An agent on Pragma
+    /// runs it: the work is merged into its branch and the report arrives in its room.
     Start {
         file: String,
-        /// The project (default: the one the current directory belongs to).
+        /// The project (default: the agent's, else the one the current directory belongs to).
         project: Option<String>,
+        /// The agent on Pragma that runs it, @name or id (default: the only one of the project).
+        #[arg(long)]
+        agent: Option<String>,
     },
     /// Workflows with their phase and progress (of one project, or all).
     Ls { project: Option<String> },
-    /// One workflow: every phase and task with its state, agent and summary.
+    /// One workflow: every phase and task with its state, agent, effort and summary, and what it waits for.
     Show { id: String },
     /// Stop a running workflow: running agents are cancelled and later phases never start.
     Cancel { id: String },
@@ -746,6 +750,7 @@ pub struct AgentSetArgs {
     #[arg(long)]
     pub model: Option<String>,
     /// none | on | minimal | low | medium | high | xhigh | max, as the model offers (see `mlc models --detail`); "default" clears it.
+    /// pragma: the agent plans in phases and starts a swarm of agents for each one; uses much more.
     #[arg(long)]
     pub effort: Option<String>,
     /// on | off | default.
@@ -796,7 +801,8 @@ pub struct SpawnArgs {
     /// read-only | workspace-write | full-auto
     #[arg(long, default_value = "workspace-write")]
     pub mode: String,
-    /// Reasoning effort: low | medium | high.
+    /// Reasoning effort: low | medium | high | xhigh | max, as the model offers, or pragma (the agent runs swarms of
+    /// agents in phases; uses much more).
     #[arg(long)]
     pub effort: Option<String>,
     /// Live in a new post of this forum (name or project/forum).

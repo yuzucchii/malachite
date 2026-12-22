@@ -8,6 +8,12 @@ use std::collections::HashMap;
 /// Indentation used for message bodies.
 pub const INDENT: &str = "  ";
 
+/// `provider model` of an agent for listings, with `· Pragma` when it is on Pragma (it starts swarms of agents).
+pub fn agent_model(spec: &AgentSpec) -> String {
+    let pragma = if is_pragma(spec.reasoning_effort.as_deref()) { " · Pragma" } else { "" };
+    format!("{} {}{pragma}", spec.provider, spec.model)
+}
+
 // ───────────────────────────── names ─────────────────────────────
 
 /// Agent id → display name lookup.

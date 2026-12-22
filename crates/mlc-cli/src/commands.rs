@@ -1342,6 +1342,10 @@ async fn cmd_agent(ctx: &Ctx, c: &Client, cmd: AgentCmd) -> Result<i32> {
             let cat = resolve_category(c, &a.project).await?;
             let provider = parse_provider(&a.provider).map_err(|e| anyhow!(e))?;
             let mode = parse_mode(&a.mode).map_err(|e| anyhow!(e))?;
+            let pragma = is_pragma(a.effort.as_deref());
+            if pragma {
+                crate::watch::need(c, build::caps::PRAGMA_V1)?;
+            }
             let model = match a.model {
                 Some(m) => m,
                 None => models(c, Some(provider.clone()))
@@ -1388,7 +1392,7 @@ async fn cmd_agent(ctx: &Ctx, c: &Client, cmd: AgentCmd) -> Result<i32> {
                 model,
                 system_prompt: a.system,
                 permission_mode: mode,
-                reasoning_effort: a.effort,
+                reasoning_effort: if pragma { Some(PRAGMA.into()) } else { a.effort },
                 tuning,
             };
             let info = match c
@@ -1403,16 +1407,18 @@ async fn cmd_agent(ctx: &Ctx, c: &Client, cmd: AgentCmd) -> Result<i32> {
                 Response::Agent(i) => i,
                 other => return Err(unexpected(&other)),
             };
+            if pragma {
+                crate::agentx::pragma_notice();
+            }
             let rr = locate_room(c, info.room).await.ok();
             if ctx.json {
                 out_json(&info);
             } else {
                 outln(&format!(
-                    "spawned {} ({}) · {} {} · {} · in {} · branch {}",
+                    "spawned {} ({}) · {} · {} · in {} · branch {}",
                     name_color(&info.spec.name),
                     dim(&format!("ag_{}", info.id)),
-                    info.spec.provider,
-                    info.spec.model,
+                    agent_model(&info.spec),
                     mode_name(info.spec.permission_mode),
                     bold(
                         &rr.as_ref()
@@ -1462,7 +1468,7 @@ async fn cmd_agent(ctx: &Ctx, c: &Client, cmd: AgentCmd) -> Result<i32> {
                     let mut row = vec![
                         format!("{} {}", usage::agent_dot(a), name_color(&a.spec.name)),
                         dim(&format!("ag_{}", a.id)),
-                        format!("{} {}", a.spec.provider, a.spec.model),
+                        agent_model(&a.spec),
                         usage::agent_state(a, now, usage::Zone::Local),
                         mode_name(a.spec.permission_mode).to_string(),
                         labels.get(&a.room).cloned().unwrap_or_default(),
@@ -1530,6 +1536,7 @@ async fn cmd_agent(ctx: &Ctx, c: &Client, cmd: AgentCmd) -> Result<i32> {
                     } else {
                         name_color(&e.agent.spec.name)
                     };
+                    let name = if is_pragma(e.agent.spec.reasoning_effort.as_deref()) { format!("{name} {}", dim("· Pragma")) } else { name };
                     let state = lifecycle_colored(e);
                     let state = usage::lifecycle_state(e, &state, now, usage::Zone::Local).unwrap_or(state);
                     let task = usage::hold_task(e, now, usage::Zone::Local).map(|t| yellow(&t)).unwrap_or_else(|| status_task(e));

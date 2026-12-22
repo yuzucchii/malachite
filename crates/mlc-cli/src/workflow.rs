@@ -98,6 +98,32 @@ async fn project(c: &Client, given: Option<&str>) -> Result<Category> {
     .ok_or_else(|| anyhow!("this directory is not inside a project; name one: `mlc workflow start <file> <project>` (see `mlc ls`)"))
 }
 
+/// Who runs the workflow: the named agent, else the one agent of the project that is on Pragma. mlcd says no when the
+/// named one is not on it.
+async fn runner(c: &Client, given: Option<&str>, project_name: Option<&str>) -> Result<(Category, AgentInfo)> {
+    if let Some(q) = given {
+        let a = crate::room::resolve_agent(c, q).await?;
+        let cat = match project_name {
+            Some(p) => crate::room::resolve_category(c, p).await?,
+            None => c.categories().await?.into_iter().find(|k| k.id == a.category).ok_or_else(|| anyhow!("the project of @{} is gone", a.spec.name))?,
+        };
+        if a.category != cat.id {
+            bail!("@{} is not an agent of {}", a.spec.name, cat.name);
+        }
+        return Ok((cat, a));
+    }
+    let cat = project(c, project_name).await?;
+    let mut on: Vec<AgentInfo> = c.agents(Some(cat.id)).await?.into_iter().filter(|a| is_pragma(a.spec.reasoning_effort.as_deref())).collect();
+    match on.len() {
+        1 => Ok((cat, on.remove(0))),
+        0 => Err(anyhow!("no agent of {} is on Pragma, and one has to run the workflow: turn it on with `mlc agent set @name --effort pragma`, then start again (`--agent @name` picks one)", cat.name)),
+        _ => {
+            let names: Vec<String> = on.iter().map(|a| format!("@{}", a.spec.name)).collect();
+            Err(anyhow!("{} agents of {} are on Pragma ({}): say which one runs the workflow with `--agent @name`", on.len(), cat.name, names.join(", ")))
+        }
+    }
+}
+
 /// One workflow by id, or by a prefix of it when that is unambiguous.
 async fn find(c: &Client, q: &str) -> Result<WorkflowStatus> {
     let q = q.trim();
@@ -122,7 +148,7 @@ async fn list(c: &Client, category: Option<CategoryId>) -> Result<Vec<WorkflowSt
 
 pub async fn run(ctx: &Ctx, c: &Client, cmd: WorkflowCmd) -> Result<i32> {
     match cmd {
-        WorkflowCmd::Start { file, project: p } => {
+        WorkflowCmd::Start { file, project: p, agent } => {
             let text = read_spec(&file)?;
             let spec: WorkflowSpec = match serde_json::from_str(&text) {
                 Ok(s) => s,
@@ -136,15 +162,18 @@ pub async fn run(ctx: &Ctx, c: &Client, cmd: WorkflowCmd) -> Result<i32> {
                 eprintln!("error: this workflow is not ready to start: {why}");
                 return Ok(2);
             }
-            let cat = project(c, p.as_deref()).await?;
-            let w = match c.call(Request::StartWorkflow { category: cat.id, spec, owner: None }).await? {
+            let (cat, by) = runner(c, agent.as_deref(), p.as_deref()).await?;
+            let w = match c.call(Request::StartWorkflow { category: cat.id, spec, owner: Some(by.id) }).await? {
                 Response::Workflow(w) => w,
                 other => return Err(unexpected(&other)),
             };
             if ctx.json {
                 out_json(&w);
             } else {
-                out(&format!("{} {} in {}\n{}", green("started"), bold(&w.id), cat.name, plan(&w)));
+                out(&format!("{} {} in {}, run by {}\n{}", green("started"), bold(&w.id), cat.name, name_color(&by.spec.name), plan(&w)));
+                for n in &w.notes {
+                    outln(&dim(&format!("note: {}", one_line(n))));
+                }
                 outln(&dim(&format!("follow it with `mlc workflow show {}`", w.id)));
             }
         }
@@ -241,7 +270,10 @@ fn ls_table(ws: &[WorkflowStatus], now: Millis) -> String {
             vec![
                 w.id.clone(),
                 w.name.clone(),
-                state_colored(w.state),
+                match (&w.waiting, w.state) {
+                    (Some(_), WorkflowState::Running) => yellow("waiting"),
+                    _ => state_colored(w.state),
+                },
                 format!("{phase}/{}", w.phases.len()),
                 format!("{done}/{all}"),
                 ago(w.created_ms, now),
@@ -255,6 +287,19 @@ fn show_text(w: &WorkflowStatus, now: Millis) -> String {
     let (done, all) = w.progress();
     let mut s = format!("{} {}  {}\n", bold(&w.name), state_colored(w.state), dim(&format!("{}  {done}/{all} tasks  started {}", w.id, ago(w.created_ms, now))));
     s.push_str(&format!("goal: {}\n", one_line(&w.goal)));
+    if let Some(m) = &w.worker_model {
+        let at_once = w.max_parallel.map(|n| format!(", up to {n} at once")).unwrap_or_default();
+        s.push_str(&format!("workers: {m}{at_once}\n"));
+    }
+    if let Some(wait) = w.waiting.as_ref().filter(|_| !w.state.is_finished()) {
+        s.push_str(&format!("{} {}\n", yellow("waiting:"), one_line(&wait.text)));
+        if wait.kind == mlc_protocol::workflow::WaitKind::Merge {
+            s.push_str(&dim("  see the files with `mlc vcs conflicts`\n"));
+        }
+    }
+    for n in &w.notes {
+        s.push_str(&format!("{}\n", dim(&format!("note: {}", one_line(n)))));
+    }
     for (i, p) in w.phases.iter().enumerate() {
         let state = match p.state {
             PhaseState::Waiting => "waiting",
@@ -265,7 +310,8 @@ fn show_text(w: &WorkflowStatus, now: Millis) -> String {
         s.push_str(&format!("\n{} {}  {}\n  goal: {}\n", bold(&format!("phase {}/{}", i + 1, w.phases.len())), bold(&p.name), dim(state), one_line(&p.goal)));
         for t in &p.tasks {
             let who = t.agent.map(|a| format!("  agent {}", crate::format::short_id(&a.to_string()))).unwrap_or_default();
-            s.push_str(&format!("  {} {}{}\n", glyph(&t.state), bold(&t.name), dim(&who)));
+            let effort = t.effort.as_deref().map(|e| format!("  effort {e}")).unwrap_or_default();
+            s.push_str(&format!("  {} {}{}\n", glyph(&t.state), bold(&t.name), dim(&format!("{who}{effort}"))));
             s.push_str(&format!("      goal: {}\n", one_line(&t.goal)));
             match &t.state {
                 TaskState::Done { summary } if !summary.trim().is_empty() => s.push_str(&format!("      {}\n", truncate(&one_line(summary), 160))),

@@ -238,10 +238,9 @@ impl LiveRenderer {
                     _ if !was_in => {
                         self.break_line(&mut out);
                         out.push_str(&dim(&format!(
-                            "· {} joined ({} {}, {})",
+                            "· {} joined ({}, {})",
                             a.spec.name,
-                            a.spec.provider,
-                            a.spec.model,
+                            agent_model(&a.spec),
                             mode_name(a.spec.permission_mode)
                         )));
                         out.push('\n');

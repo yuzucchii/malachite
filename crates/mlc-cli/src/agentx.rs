@@ -10,12 +10,12 @@ use crate::cli::AgentSetArgs;
 use crate::commands::Ctx;
 use crate::format::{parse_provider, table, tokens};
 use crate::room::{resolve_agent, unexpected};
-use crate::style::{bold, dim, red};
+use crate::style::{bold, dim, red, yellow};
 use crate::{out, out_json, outln};
 use anyhow::Result;
 use mlc_client::Client;
 use mlc_protocol::tuning::{AgentTuning, CompactTuning, GuardrailPreset, Speed, StoredSummary, settings};
-use mlc_protocol::{AgentPatch, ModelCaps, ModelInfo, ProviderId, Request, Response};
+use mlc_protocol::{AgentPatch, ModelCaps, ModelInfo, PRAGMA, ProviderId, Request, Response, is_pragma};
 
 // A path attribute because `lib.rs` is not this package's to edit.
 #[path = "caps.rs"]
@@ -64,10 +64,18 @@ fn on_off_default(flag: &str, v: &str) -> Result<Option<bool>, Usage> {
 fn choices_text(caps: &ModelCaps) -> String {
     let ch = caps.reasoning.choices();
     if ch.is_empty() {
-        return "this model does not reason, so it has no effort levels".into();
+        return "this model does not reason, so it has no effort levels (`pragma`, swarms of agents, works with any model that can call tools)".into();
     }
     let list: Vec<String> = ch.iter().map(|c| format!("  {} ({})", c.value, c.label)).collect();
-    format!("this model offers:\n{}\n  default (the model's own)", list.join("\n"))
+    format!("this model offers:\n{}\n  pragma (Pragma: runs swarms of agents, uses much more)\n  default (the model's own)", list.join("\n"))
+}
+
+/// The one line printed when an agent is put on Pragma. On stderr, so `--json` output stays JSON.
+pub(crate) fn pragma_notice() {
+    eprintln!(
+        "{}",
+        yellow("Pragma starts many agents for one request and uses much more of your plan or credit than any other effort (`mlc workflow ls` shows them, `--effort default` turns it off).")
+    );
 }
 
 /// What the effort request becomes: untouched, cleared, or a value checked against the model.
@@ -79,6 +87,10 @@ fn plan_effort(caps: &ModelCaps, a: &AgentSetArgs) -> Result<Option<Option<Strin
         let e = e.trim().to_lowercase();
         if e == "default" {
             return Ok(Some(None));
+        }
+        // The harness's level, not the model's: the daemon says whether this agent may be on it.
+        if is_pragma(Some(&e)) {
+            return Ok(Some(Some(PRAGMA.into())));
         }
         if caps.reasoning.choices().iter().any(|c| c.value == e) {
             return Ok(Some(Some(e)));
@@ -227,10 +239,15 @@ async fn set_inner(ctx: &Ctx, c: &Client, a: &AgentSetArgs) -> Result<Result<(),
         Ok(e) => patch.reasoning_effort = e,
         Err(u) => return Ok(Err(u)),
     }
-    // A switched model keeps the effort only if it offers it.
+    let pragma = is_pragma(patch.reasoning_effort.as_ref().and_then(|e| e.as_deref()));
+    if pragma {
+        crate::watch::need(c, mlc_protocol::build::caps::PRAGMA_V1)?;
+    }
+    // A switched model keeps the effort only if it offers it; Pragma is the agent's, whatever the model.
     if switch.is_some()
         && patch.reasoning_effort.is_none()
         && let Some(cur) = agent.spec.reasoning_effort.as_deref()
+        && !is_pragma(Some(cur))
         && !caps.reasoning.choices().iter().any(|c| c.value == cur)
     {
         patch.reasoning_effort = Some(None);
@@ -256,6 +273,9 @@ async fn set_inner(ctx: &Ctx, c: &Client, a: &AgentSetArgs) -> Result<Result<(),
         Response::Agent(info) => info,
         other => return Err(unexpected(&other)),
     };
+    if pragma {
+        pragma_notice();
+    }
     if ctx.json {
         out_json(&after);
         return Ok(Ok(()));
@@ -273,6 +293,7 @@ async fn set_inner(ctx: &Ctx, c: &Client, a: &AgentSetArgs) -> Result<Result<(),
         line(
             "effort",
             match (req, caps.reasoning.current(req)) {
+                _ if is_pragma(req) => "Pragma (runs swarms of agents in phases)".into(),
                 (_, None) => "none (this model does not reason)".into(),
                 (None, Some(eff)) => format!("default ({eff})"),
                 (Some(_), Some(eff)) => eff,
