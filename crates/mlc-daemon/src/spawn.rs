@@ -272,7 +272,7 @@ fn unique_name(core: &Core, category: CategoryId, wanted: Option<&str>) -> Strin
     candidate
 }
 
-fn clean_effort(effort: Option<&str>) -> Result<Option<String>> {
+pub(crate) fn clean_effort(effort: Option<&str>) -> Result<Option<String>> {
     let Some(e) = effort.map(str::trim).filter(|e| !e.is_empty()) else { return Ok(None) };
     if e.chars().count() > 32 || !e.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
         bail!("`effort` is not an effort level: use none, low, medium, high, xhigh or max");
@@ -337,6 +337,20 @@ fn clip(text: &str, max: usize) -> String {
     s
 }
 
+/// A child's tuning. The key and routing belong to the provider they were chosen for; speed to the model.
+fn child_tuning(parent: &AgentTuning, same_provider: bool, same_model: bool, guardrails: Option<GuardrailPreset>, spawn: Option<bool>) -> AgentTuning {
+    AgentTuning {
+        guardrails,
+        speed: parent.speed.filter(|_| same_model),
+        compact: None,
+        key: parent.key.clone().filter(|_| same_provider),
+        route: parent.route.clone().filter(|_| same_provider),
+        spawn,
+        // A soul is a person's own: a child starts without one.
+        soul: None,
+    }
+}
+
 /// `spawn_agent`: check every limit, create the child, record it, hand it the task.
 pub(crate) async fn spawn_child(core: &Arc<Core>, ctx: &AgentCtx, req: SpawnChild) -> Result<ChildInfo> {
     watch(core);
@@ -372,6 +386,9 @@ pub(crate) async fn spawn_child(core: &Arc<Core>, ctx: &AgentCtx, req: SpawnChil
     let me = at_name(&parent.spec.name);
     if parent_meta.fired.is_some() {
         bail!("{me} was let go and may not spawn agents");
+    }
+    if parent_meta.workflow.is_some() {
+        bail!("{me} does one task of a workflow and may not start agents: do your task yourself, and say in finish_task what is left");
     }
     let parent_tuning = tuning_of(core, &parent);
     if parent_tuning.spawn == Some(false) {
@@ -434,17 +451,7 @@ pub(crate) async fn spawn_child(core: &Arc<Core>, ctx: &AgentCtx, req: SpawnChil
     if live >= usize::from(lim.max_live) {
         bail!("this project already has {live} live spawned agents (limit {}, agents.spawn.max_live): wait for some to finish", lim.max_live);
     }
-    // The key and routing belong to the provider they were chosen for; speed to the model.
-    let tuning = AgentTuning {
-        guardrails: req.guardrails,
-        speed: parent_tuning.speed.filter(|_| same_model),
-        compact: None,
-        key: parent_tuning.key.clone().filter(|_| same_provider),
-        route: parent_tuning.route.clone().filter(|_| same_provider),
-        spawn: None,
-        // A soul is a person's own: a child starts without one.
-        soul: None,
-    };
+    let tuning = child_tuning(&parent_tuning, same_provider, same_model, req.guardrails, None);
     let name = unique_name(core, parent.category, req.name.as_deref());
     let spec = AgentSpec {
         name: name.clone(),
@@ -525,6 +532,106 @@ pub(crate) async fn spawn_child(core: &Arc<Core>, ctx: &AgentCtx, req: SpawnChil
         format!("Not finished after {ASK_WAIT_DEFAULT_S} s: its summary will come as a message.")
     };
     Ok(waited_info(info, &report, text))
+}
+
+// ──────────────────────────────── a workflow's workers ───────────────────────────
+
+/// The worker of one workflow task (docs/specs/pragma.md §4.3).
+pub(crate) struct WorkerSpec {
+    pub workflow: WorkflowId,
+    /// The task's name; the worker gets it as its own (`-2` ... when it is taken).
+    pub task: String,
+    pub provider: ProviderId,
+    pub model: String,
+    pub effort: Option<String>,
+    pub guardrails: Option<GuardrailPreset>,
+    /// The orchestrator may be the idle agent that is turned off to make room (nothing else of its workflow runs, so
+    /// there is nothing to wait for; the report brings it back).
+    pub may_evict_owner: bool,
+}
+
+/// Why there is no worker.
+pub(crate) enum NoWorker {
+    /// Not now: the limits, the online cap, a restart for an update, spawning turned off. Try again later.
+    Room(String),
+    Failed(String),
+}
+
+/// Create the worker of a workflow task: a thread in the "spawned" forum and a branch made from the orchestrator's
+/// branch. It is recorded as that task's worker and gets no message here (the engine saves who it is first). It may
+/// not start agents, and it is not counted against `agents.spawn.max_children` (the workflow has its own limit).
+pub(crate) async fn spawn_worker(core: &Arc<Core>, owner: AgentId, w: WorkerSpec) -> std::result::Result<AgentInfo, NoWorker> {
+    let room = |why: String| Err(NoWorker::Room(why));
+    let failed = |why: String| Err(NoWorker::Failed(why));
+    if crate::quiesce::is_quiesced(core) {
+        return room(crate::quiesce::REFUSAL.to_string());
+    }
+    let effort = clean_effort(w.effort.as_deref()).map_err(|e| NoWorker::Failed(e.to_string()))?;
+    let _one_at_a_time = SPAWN_LOCK.lock().await;
+    let lim = limits(core);
+    if !lim.enabled || lim.max_depth == 0 {
+        return room(format!("spawning agents is turned off in Settings ({})", settings::SPAWN_ENABLED));
+    }
+    let parent = core.agent_info(owner).map_err(|e| NoWorker::Failed(e.message))?;
+    let parent_meta = meta_of(core, parent.id);
+    let me = at_name(&parent.spec.name);
+    if parent_meta.fired.is_some() {
+        return failed(format!("{me} was let go"));
+    }
+    let parent_tuning = tuning_of(core, &parent);
+    if parent_tuning.spawn == Some(false) {
+        return room(format!("{me} may not spawn agents (turned off in its settings)"));
+    }
+    if core.backend(&w.provider).is_none() {
+        return failed(format!("provider `{}` is not available", w.provider));
+    }
+    if !has_usable_key(core, &w.provider) {
+        return failed(format!("provider `{}` has no usable API key or sign-in", w.provider));
+    }
+    let live = spawned_in(core, parent.category).iter().filter(|(a, m)| is_live(core, a, m)).count();
+    if live >= usize::from(lim.max_live) {
+        return room(format!("this project already has {live} live spawned agents (limit {}, {})", lim.max_live, settings::SPAWN_MAX_LIVE));
+    }
+    if !w.may_evict_owner && parent_would_be_evicted(core, &parent) {
+        return room(format!("the limit of {} online agents is reached ({})", core.max_online(), mlc_protocol::lifecycle::MAX_ONLINE_SETTING));
+    }
+    let same_provider = w.provider == parent.spec.provider;
+    let same_model = same_provider && w.model == parent.spec.model;
+    let name = unique_name(core, parent.category, Some(&w.task));
+    let spec = AgentSpec {
+        name: name.clone(),
+        provider: w.provider,
+        model: w.model,
+        system_prompt: None,
+        permission_mode: parent.spec.permission_mode,
+        reasoning_effort: effort,
+        tuning: child_tuning(&parent_tuning, same_provider, same_model, w.guardrails, Some(false)),
+    };
+    let placement = match forum_of(core, parent.category) {
+        Some(forum) => AgentPlacement::NewForumThread { forum, title: name },
+        None => AgentPlacement::NewChannel,
+    };
+    let mut worker = core.spawn_agent_from(parent.category, spec, placement, None, false, Some(parent.branch.clone())).await.map_err(|e| match e.code {
+        // The online cap: busy agents fill it.
+        ErrorCode::Conflict => NoWorker::Room(e.message),
+        _ => NoWorker::Failed(e.message),
+    })?;
+    let depth = parent_meta.depth.saturating_add(1);
+    worker.meta = crate::tuning::update_meta(core, worker.id, |m| {
+        m.parent = Some(parent.id);
+        m.depth = depth;
+        m.workflow = Some(WorkflowRole { id: w.workflow.clone(), task: w.task.clone() });
+    });
+    core.publish(Event::AgentUpserted(worker.clone()));
+    tracing::info!("workflow {}: {} ({:?}) is the worker of task {}, on {}:{}", w.workflow, worker.spec.name, worker.id, w.task, worker.spec.provider, worker.spec.model);
+    Ok(worker)
+}
+
+/// The summary of the last task `info` finished, as its room has it.
+pub(crate) fn last_finish(core: &Core, info: &AgentInfo) -> Option<String> {
+    let msgs = core.history(info.room, None, 100).ok()?;
+    let m = msgs.iter().rev().find(|m| m.author == Author::Agent(info.id) && m.text().starts_with(FINISH_PREFIX))?;
+    m.text().strip_prefix(FINISH_PREFIX).map(|s| clip(s.trim(), MAX_RELAY_CHARS))
 }
 
 // ──────────────────────────────── requests to a child ───────────────────────────
@@ -1430,8 +1537,8 @@ pub(crate) async fn children(core: &Arc<Core>, ctx: &AgentCtx) -> Result<Vec<Chi
 /// Cores that already have a watcher on their bus (weak: a dropped core ends its watcher).
 static WATCHERS: Mutex<Vec<Weak<Core>>> = Mutex::new(Vec::new());
 
-/// Start (once per core) the task that carries a child's finish summary to its parent.
-fn watch(core: &Arc<Core>) {
+/// Start (once per core) the task that carries a child's finish summary to its parent (or to its workflow).
+pub(crate) fn watch(core: &Arc<Core>) {
     let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
     let mut all = WATCHERS.lock();
     all.retain(|w| w.strong_count() > 0);
@@ -1464,6 +1571,10 @@ async fn watcher(core: Weak<Core>, mut rx: tokio::sync::broadcast::Receiver<Even
                 if let Some((child, parent, summary)) = finish_of(&core, m) {
                     done.insert(child.id, true);
                     save_outcome(&core, child.id, &Outcome { summary: summary.clone(), done: true, ms: now_ms() });
+                    // A workflow's worker reports to its workflow: the orchestrator gets one report at the end.
+                    if crate::workflow::takes(&core, &child, &summary) {
+                        continue;
+                    }
                     let waiter = if FINISH_WAITERS.lock().contains_key(&child.id) { take_finish_waiter(child.id, finish_input(&core, child.id, &m.text())) } else { None };
                     tokio::spawn(relay(core.clone(), child, parent, summary, waiter));
                 } else {
