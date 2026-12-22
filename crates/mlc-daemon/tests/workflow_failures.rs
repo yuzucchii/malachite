@@ -558,7 +558,7 @@ world_test!(a_worker_the_owner_also_wrote_to_is_off_at_the_end, |a| match a.who.
     w.asked("chatty", 2).await;
     w.say(w.worker("chatty").await.unwrap().room, "by the way, did you see the readme?").await;
     w.team.open("go");
-    w.until("the workflow has ended", async |w| w.flow().await.state.is_finished()).await;
+    w.until("the workflow has ended", async |w| !w.reports().await.is_empty()).await;
     w.team.open("answer");
     w.asked("chatty", 3).await;
     let room = w.worker("chatty").await.unwrap().room;
