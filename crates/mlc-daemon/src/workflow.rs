@@ -2,21 +2,25 @@
 //!
 //! An agent on Pragma (the orchestrator) starts one with `run_workflow`. Each task gets a worker: a normal spawned
 //! child (`crate::spawn::spawn_worker`) with a branch made from the orchestrator's branch, that may not start agents.
-//! When every task of a phase has ended the workers' branches are merged into the orchestrator's branch, one after the
-//! other, and the next phase starts from there. One report wakes the orchestrator at the end.
+//! A task is done when its agent has reported, its check has passed, its review holds and its branch is merged into the
+//! orchestrator's; what needs it starts from there. One report wakes the orchestrator at the end.
+//! The rules (what waits for what, who looks, what a failure does) are pure functions in `mlc_protocol::workflow`; the
+//! engine carries them out. docs/specs/pragma-engine.md is the design.
 //!
-//! * This file: the entry points, the checks of a start, the registry of running workflows and their record.
+//! * This file: the entry points, the checks of a start and of a change ([`steer`]), the registry of running workflows and
+//!   their record.
 //! * [`run`]: the loop of one workflow (look, act, wait for an event); starting, the end, the report's delivery.
 //! * [`hands`]: the agents that work, watched. [`judge`]: what they report. [`changes`]: what their branches changed.
 //! * [`reviews`]: fresh agents that look. [`land`]: a worker's branch into the orchestrator's branch.
 //! * [`ask`]: questions to the orchestrator. [`room`]: how many run. [`pause`]: standing still.
-//! * [`text`]: what workers, the orchestrator and the owner read.
+//! * What agents and the owner read is written by `mlc_agent::swarm` ([`Record::words`]).
 //!
 //! **The record** is the setting `workflow.<id>` ([`Record`]). It is written before every action that must not happen
 //! twice (a worker is recorded before it gets its task, the report before it is posted), so a restarted mlcd goes on
-//! where the last one stopped ([`start`]) and never runs a finished task again. Every write that changes the status
-//! publishes `Event::WorkflowChanged`. The plan never changes and can be large, so it is stored once, as
-//! `workflow_spec.<id>`, and not with every step.
+//! where the last one stopped ([`start`]) and never runs a finished task again. A changed status is announced with
+//! `Event::WorkflowChanged`, at most every [`TELL`]. The plan lives (lists, checkers, reviews, repairs and what the
+//! orchestrator changes are added to it) and can be large: it has a key of its own, `workflow_spec.<id>`, and is written
+//! again only when it changed, before the record.
 //!
 //! Locks: [`Live::rec`] is held for a change and its write, never across an await.
 
@@ -27,17 +31,24 @@ mod judge;
 mod land;
 mod pause;
 pub(crate) mod reviews;
-mod room;
+pub(crate) mod room;
 mod run;
 mod text;
+
+pub(crate) use ask::waited_for;
 
 use crate::core::{Core, RpcResult, blocking, vcs_err};
 use anyhow::{Result, anyhow};
 use mlc_agent::AgentCtx;
+use mlc_agent::swarm::View;
+use mlc_protocol::pragma::PragmaSettings;
+use mlc_protocol::tuning::settings;
+use mlc_protocol::workflow::steer::Act;
+use mlc_protocol::workflow::{ITEM, graph, review};
 use mlc_protocol::*;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -54,6 +65,8 @@ const STOP_WAIT: Duration = Duration::from_secs(3);
 const KEEP: usize = 50;
 /// A task that names no effort runs at this one.
 const DEFAULT_EFFORT: &str = "high";
+/// Clients are told of a changed status at most this often.
+const TELL: Duration = Duration::from_millis(250);
 /// Longest task summary kept in the record (the worker's room has all of it).
 const SUMMARY_CHARS: usize = 2_000;
 
@@ -93,8 +106,8 @@ struct Record {
     /// Tasks whose worker was asked for more and had not ended that (or not merged it) when the workflow ended.
     #[serde(default)]
     late: Vec<String>,
-    /// The note in `status.notes` that says why fewer workers run than may.
-    #[serde(default)]
+    /// A note of the first engine that said why fewer workers run than may (`WorkflowStatus::pace` now).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     room_note: Option<String>,
     /// The report's message: chosen before it is posted.
     #[serde(default)]
@@ -126,6 +139,9 @@ struct Record {
     /// Tasks whose turn a pause cut.
     #[serde(default)]
     cut: Vec<String>,
+    /// The owner said how many agents of it run at once.
+    #[serde(default)]
+    at_once: Option<u8>,
 }
 
 /// A question to the orchestrator (`ask.rs`).
@@ -228,6 +244,9 @@ struct Run {
     head: Option<ChangesetId>,
     #[serde(default)]
     combining: Option<Combining>,
+    /// What the engine did to help it on.
+    #[serde(default)]
+    helped: hands::Helped,
 }
 
 impl Run {
@@ -254,6 +273,7 @@ impl Run {
             fixes: 0,
             head: None,
             combining: None,
+            helped: hands::Helped::default(),
         }
     }
 }
@@ -285,8 +305,49 @@ impl Record {
 
     fn task_mut(&mut self, name: &str) -> Option<&mut TaskStatus> { self.status.phases.iter_mut().flat_map(|p| &mut p.tasks).find(|t| t.name == name) }
 
-    /// The tasks of the phase that runs now.
-    fn now(&self) -> &[TaskStatus] { self.status.phases.get(self.status.current_phase).map_or(&[], |p| p.tasks.as_slice()) }
+    /// What the engine says, made from the record as it is now. `orchestrator`: its name.
+    fn words<T>(&self, orchestrator: &str, f: impl FnOnce(&View) -> T) -> T {
+        let agent = |t: &str| self.runs.get(t).map(|x| x.name.clone());
+        let report = |t: &str| self.runs.get(t).and_then(|x| x.report.as_ref()).map(|x| x.summary.clone());
+        f(&View { orchestrator, spec: &self.spec, status: &self.status, ledger: &self.ledger, agent: &agent, report: &report })
+    }
+
+    /// Change the living plan and the status that follows it.
+    fn replan<T>(&mut self, f: impl FnOnce(&mut WorkflowSpec, &mut WorkflowStatus) -> T) -> T {
+        let mut spec = (*self.spec).clone();
+        let out = f(&mut spec, &mut self.status);
+        if *self.spec != spec {
+            self.spec = Arc::new(spec);
+        }
+        out
+    }
+
+    /// Agents that may still be added: started ones and those the plan waits for have their place already.
+    fn places_left(&self, set: &PragmaSettings) -> usize {
+        let waiting = self.status.tasks().filter(|t| t.state == TaskState::Waiting).count();
+        usize::from(set.max_agents).saturating_sub(self.status.spend.agents as usize + waiting)
+    }
+
+    /// The plan says what becomes of `task` (`Steer::apply`): the same for its agent. One that is replaced or no longer needed
+    /// is turned off by the next look, and what it had written is saved on its branch.
+    fn decided(&mut self, task: &str, act: Act) {
+        self.cut.retain(|t| t != task);
+        if act == Act::Accept {
+            return;
+        }
+        self.ledger.release(task);
+        if self.merge.as_ref().is_some_and(|m| m.task == task) {
+            land::leave_merge(self);
+        }
+        if act == Act::Retry {
+            // The next one starts from the orchestrator's branch as it is then.
+            self.from.remove(task);
+            if let Some(x) = self.runs.remove(task) {
+                self.past.push((task.to_string(), x));
+            }
+        }
+        self.ledger.show(&mut self.status);
+    }
 
     /// The task has ended with `state`. Only the first end counts.
     fn end_task(&mut self, name: &str, state: TaskState) -> bool {
@@ -303,6 +364,8 @@ struct Live {
     rec: Mutex<Record>,
     /// Look again now.
     wake: tokio::sync::Notify,
+    /// The status changed and no client was told yet.
+    news: tokio::sync::Notify,
     /// Its loop has returned.
     ended: AtomicBool,
 }
@@ -316,12 +379,31 @@ impl Live {
         let before = r.clone();
         let out = f(&mut r);
         if *r != before {
+            // The plan first: a record is never ahead of it. (One that is behind is brought in line when it is read.)
+            if !Arc::ptr_eq(&r.spec, &before.spec) && r.spec != before.spec {
+                write_spec(core, &r);
+            }
             write(core, &r);
             if r.status != before.status {
-                core.publish(Event::WorkflowChanged(r.status.clone()));
+                // Its end is told at once, and what nobody would tell any more.
+                if r.status.state != before.status.state || self.ended.load(Ordering::SeqCst) {
+                    core.publish(Event::WorkflowChanged(r.status.clone()));
+                } else {
+                    self.news.notify_one();
+                }
             }
         }
         out
+    }
+
+    /// Tell clients of every change, the last one always, and never more often than every [`TELL`].
+    async fn tell_clients(&self, core: &Core) {
+        loop {
+            self.news.notified().await;
+            // Under the lock: no older state after a newer one.
+            self.read(|r| core.publish(Event::WorkflowChanged(r.status.clone())));
+            tokio::time::sleep(TELL).await;
+        }
     }
 }
 
@@ -334,6 +416,11 @@ fn read_record(core: &Core, v: serde_json::Value) -> Result<Record> {
     let mut r: Record = serde_json::from_value(v)?;
     let spec = core.store.get_setting(&spec_key(&r.status.id))?.ok_or_else(|| anyhow!("its plan is missing"))?;
     r.spec = Arc::new(serde_json::from_value(spec)?);
+    // mlcd stopped between the plan and the record: the plan is what counts.
+    graph::follow(&r.spec, &mut r.status);
+    if let Some(old) = r.room_note.take() {
+        r.status.notes.retain(|n| *n != old);
+    }
     Ok(r)
 }
 
@@ -349,6 +436,13 @@ fn write(core: &Core, r: &Record) {
     let stored = serde_json::to_value(r).map_err(mlc_store::StoreError::from).and_then(|v| core.store.set_setting(&key(&r.status.id), &v));
     if let Err(e) = stored {
         tracing::error!("workflow {}: its record could not be stored: {e}", r.status.id);
+    }
+}
+
+fn write_spec(core: &Core, r: &Record) {
+    let stored = serde_json::to_value(&*r.spec).map_err(mlc_store::StoreError::from).and_then(|v| core.store.set_setting(&spec_key(&r.status.id), &v));
+    if let Err(e) = stored {
+        tracing::error!("workflow {}: its plan could not be stored: {e}", r.status.id);
     }
 }
 
@@ -435,7 +529,7 @@ pub(crate) async fn stopped(core: &Core) {
 
 /// Register a stored workflow: from now on its workers report to it ([`takes`]).
 fn register(service: &Service, rec: Record) -> Arc<Live> {
-    let live = Arc::new(Live { id: rec.status.id.clone(), rec: Mutex::new(rec), wake: tokio::sync::Notify::new(), ended: AtomicBool::new(false) });
+    let live = Arc::new(Live { id: rec.status.id.clone(), rec: Mutex::new(rec), wake: tokio::sync::Notify::new(), news: tokio::sync::Notify::new(), ended: AtomicBool::new(false) });
     service.live.lock().insert(live.id.clone(), live.clone());
     live
 }
@@ -446,8 +540,12 @@ fn launch(core: &Arc<Core>, service: &Arc<Service>, live: Arc<Live>, restarted: 
     // Subscribed here: nothing that happens before the task first runs is missed.
     let events = core.bus.subscribe();
     tokio::spawn(async move {
-        run::drive(&core, &live, events, restarted).await;
+        tokio::select! {
+            () = run::drive(&core, &live, events, restarted) => {}
+            () = live.tell_clients(&core) => {}
+        }
         live.ended.store(true, Ordering::SeqCst);
+        live.read(|r| core.publish(Event::WorkflowChanged(r.status.clone())));
         // Cut by the stop of mlcd it stays registered: a worker that finishes before its agent is stopped still reports
         // to it, and the next mlcd reads that.
         if !run::closing(&core) {
@@ -473,7 +571,7 @@ pub(crate) fn find(core: &Arc<Core>) -> Found {
     let mut open = Vec::new();
     for (k, v) in rows(core) {
         // Most are over: their plans are not read.
-        if serde_json::from_value::<Record>(v.clone()).is_ok_and(|r| r.reported && r.runs.values().all(|x| x.released)) {
+        if serde_json::from_value::<Record>(v.clone()).is_ok_and(|r| r.reported && r.runs.values().chain(r.past.iter().map(|(_, x)| x)).all(|x| x.released)) {
             continue;
         }
         match read_record(core, v) {
@@ -507,21 +605,78 @@ pub(crate) fn poke(core: &Core) {
 
 /// The spawn watcher saw `child` finish. `true`: that was the end of its workflow task (recorded here), and the
 /// orchestrator is not told: it gets one report at the end. `false`: a finish like any other child's.
-pub(crate) fn takes(core: &Core, child: &AgentInfo, summary: &str) -> bool {
+/// `input`: the message its turn answers. `waited`: its orchestrator waits for this answer in `ask_child` and gets it.
+pub(crate) fn takes(core: &Core, child: &AgentInfo, summary: &str, input: Option<MessageId>, waited: bool) -> bool {
     let Some(role) = &child.meta.workflow else { return false };
     let Some(live) = live(core, &role.id) else { return false };
-    let taken = hands::reported(core, &live, child, &role.task, summary);
-    if taken {
-        live.wake.notify_one();
-    }
+    let taken = hands::reported(core, &live, child, &role.task, summary, input, waited);
+    live.wake.notify_one();
     taken
+}
+
+/// `post_message` of `ctx.agent`: may what it posts wake others? Posts of an agent at work for a workflow are only shown,
+/// and more than [`mlc_agent::swarm::MAX_POSTS`] are refused (the error is for the agent).
+pub(crate) fn may_post(core: &Core, ctx: &AgentCtx, text: &str) -> Result<bool> {
+    let Some(role) = core.agent_info(ctx.agent).ok().and_then(|i| i.meta.workflow) else { return Ok(true) };
+    let Some(live) = live(core, &role.id) else { return Ok(true) };
+    hands::may_post(core, &live, &role.task, ctx.agent, text)
+}
+
+/// The build dir of this agent is still needed: its task is not settled, and its check builds there.
+pub(crate) fn keeps_build(core: &Core, agent: AgentId) -> bool {
+    let Some(role) = core.agent_info(agent).ok().and_then(|i| i.meta.workflow) else { return false };
+    live(core, &role.id).is_some_and(|l| l.read(|r| r.runs.get(&role.task).is_some_and(|x| x.agent == agent) && r.task(&role.task).is_some_and(|t| t.state == TaskState::Running)))
 }
 
 // ───────────────────────────────── starting ─────────────────────────────────
 
 fn conflict(m: impl Into<String>) -> RpcError { RpcError::new(ErrorCode::Conflict, m) }
 
-/// The checks every start makes, in this order (docs/specs/pragma.md §4.2), then the first phase.
+/// The owner's settings for workflows.
+fn settings_of(core: &Core) -> PragmaSettings { PragmaSettings::read(|k| core.store.get_setting(k).ok().flatten()) }
+
+/// What mlcd can tell of tasks before an agent works on them: the effort is one, and the `check` runs without a question
+/// (it runs unattended). `tasks`: with the entries of their lists in place.
+fn check_tasks(core: &Core, owner: &AgentInfo, tasks: &WorkflowSpec) -> RpcResult<()> {
+    let ctx = crate::env::command_ctx(&AgentCtx::from_info(owner));
+    let mut seen = HashSet::new();
+    for t in tasks.tasks() {
+        crate::spawn::clean_effort(t.effort.as_deref()).map_err(|e| RpcError::bad_request(format!("task \"{}\": {e}", t.name)))?;
+        // The entries of a list that is reported later are asked about again when they are known.
+        let Some(check) = t.check.as_deref().map(|c| c.trim().replace(ITEM, "item")).filter(|c| !c.is_empty() && seen.insert(c.clone())) else { continue };
+        let why = match core.policy.check_command(&ctx, &check) {
+            PolicyDecision::Allow => continue,
+            PolicyDecision::Ask { .. } => "needs the owner's permission: run it once yourself so that he can allow it, or give one that needs none".to_string(),
+            PolicyDecision::Deny { reason } => format!("is never run here ({}): give another one", reason.trim_end_matches('.')),
+        };
+        return Err(RpcError::bad_request(format!("the check of \"{}\" (`{check}`) {why}", t.name)));
+    }
+    Ok(())
+}
+
+/// Workers start from the orchestrator's last commit, and their work is merged into its branch: nothing may be in the way.
+async fn nothing_in_the_way(core: &Arc<Core>, owner: &AgentInfo, tool: &str) -> RpcResult<()> {
+    let ws = core.workspace_for(&AgentCtx::from_info(owner)).await?;
+    let dirty = ws.status().await.map_err(vcs_err)?;
+    if !dirty.is_empty() {
+        let mut names = dirty.iter().take(8).map(|c| c.path.clone()).collect::<Vec<_>>().join(", ");
+        if dirty.len() > 8 {
+            names.push_str(", …");
+        }
+        return Err(conflict(format!(
+            "you have {} uncommitted file(s) ({names}): workers start from your last commit and would not see them. Commit them, then call {tool} again",
+            dirty.len()
+        )));
+    }
+    let (cat, into) = (core.cat_rt(owner.category)?, owner.branch.clone());
+    let waits = blocking(move || Ok(cat.repo.pending_merges().map_err(vcs_err)?.into_iter().find(|m| m.into == into).map(|m| m.id))).await?;
+    match waits {
+        Some(id) => Err(conflict(format!("merge {id} into your branch waits for decisions: finish it first (merge_conflicts), so that the workers' results can land"))),
+        None => Ok(()),
+    }
+}
+
+/// The checks every start makes, in this order (docs/specs/pragma.md §4.2), then the loop.
 async fn begin(core: &Arc<Core>, agent: AgentId, spec: WorkflowSpec) -> RpcResult<WorkflowStatus> {
     crate::quiesce::refuse_if_quiesced(core)?;
     let owner = core.agent_info(agent)?;
@@ -529,8 +684,16 @@ async fn begin(core: &Arc<Core>, agent: AgentId, spec: WorkflowSpec) -> RpcResul
         return Err(conflict("workflows are for agents on Pragma, and you are not on it: do the work yourself, or start single helpers with spawn_agent. Only the owner can turn Pragma on"));
     }
     spec.validate().map_err(RpcError::bad_request)?;
-    for t in spec.phases.iter().flat_map(|p| &p.tasks) {
-        crate::spawn::clean_effort(t.effort.as_deref()).map_err(|e| RpcError::bad_request(format!("task \"{}\": {e}", t.name)))?;
+    let spec = spec.expand();
+    check_tasks(core, &owner, &spec)?;
+    let set = settings_of(core);
+    if spec.task_count() > usize::from(set.max_agents) {
+        return Err(RpcError::bad_request(format!(
+            "this plan starts {} agents, and one workflow may have {} here ({}), reviews and second tries included: put more into one task, or tell the owner that it needs more",
+            spec.task_count(),
+            set.max_agents,
+            settings::PRAGMA_MAX_AGENTS
+        )));
     }
     let service = service(core).ok_or_else(|| RpcError::new(ErrorCode::Unavailable, "mlcd is still starting: call run_workflow again in a moment"))?;
     let _one = service.starting.lock().await;
@@ -539,29 +702,21 @@ async fn begin(core: &Arc<Core>, agent: AgentId, spec: WorkflowSpec) -> RpcResul
         return Err(conflict(format!("your workflow `{name}` ({id}) is still running: wait for its report, or stop it with cancel_workflow")));
     }
     let (provider, model) = crate::pragma::worker_model(core, &owner).await.map_err(|e| RpcError::new(ErrorCode::Unavailable, e))?;
-    let ws = core.workspace_for(&AgentCtx::from_info(&owner)).await?;
-    let dirty = ws.status().await.map_err(vcs_err)?;
-    if !dirty.is_empty() {
-        let mut names = dirty.iter().take(8).map(|c| c.path.clone()).collect::<Vec<_>>().join(", ");
-        if dirty.len() > 8 {
-            names.push_str(", …");
-        }
-        return Err(conflict(format!(
-            "you have {} uncommitted file(s) ({names}): workers start from your last commit and would not see them. Commit them, then call run_workflow again",
-            dirty.len()
-        )));
-    }
-    let (cat, into) = (core.cat_rt(owner.category)?, owner.branch.clone());
-    let waits = blocking(move || Ok(cat.repo.pending_merges().map_err(vcs_err)?.into_iter().find(|m| m.into == into).map(|m| m.id))).await?;
-    if let Some(id) = waits {
-        return Err(conflict(format!("merge {id} into your branch waits for decisions: finish it first (merge_conflicts), so that the workers' results can land")));
-    }
+    nothing_in_the_way(core, &owner, "run_workflow").await?;
+    // The diff of the last review begins here.
+    let base = run::head_of(core, owner.category, &owner.branch).await;
 
     let id: WorkflowId = format!("wf_{}", MessageId::new().0);
     let mut status = WorkflowStatus::from_spec(id.clone(), owner.category, Some(owner.id), &spec, now_ms());
     let worker_model = format!("{provider}:{model}");
-    let at_once = crate::pragma::max_parallel(core);
-    status.max_parallel = Some(spec.max_parallel.map_or(at_once, |n| n.min(at_once)));
+    status.max_parallel = Some(spec.max_parallel.map_or(set.max_parallel, |n| n.min(set.max_parallel)));
+    status.budget_micro_usd = set.budget_micro_usd;
+    let ledger = Ledger::new(&spec.requirements);
+    ledger.show(&mut status);
+    let wants = |r: Option<&ReviewSpec>| r.is_none_or(|r| r.rounds > 0);
+    if set.review_rounds == 0 && (wants(spec.review.as_ref()) || spec.phases.iter().any(|p| p.review.as_ref().is_some_and(|r| r.rounds > 0))) {
+        status.notes.push(format!("{} ({}): nobody but you looks at the work of this workflow.", review::REVIEWS_OFF, settings::PRAGMA_REVIEW_ROUNDS));
+    }
     for t in status.phases.iter_mut().flat_map(|p| &mut p.tasks) {
         t.effort = Some(t.effort.as_deref().map_or_else(|| DEFAULT_EFFORT.to_string(), |e| e.trim().to_lowercase()));
     }
@@ -588,14 +743,15 @@ async fn begin(core: &Arc<Core>, agent: AgentId, spec: WorkflowSpec) -> RpcResul
         room_note: None,
         report_message: None,
         reported: false,
-        ledger: Ledger::default(),
-        base: None,
+        ledger,
+        base,
         past: Vec::new(),
         from: BTreeMap::new(),
         asked: None,
         told_ms: now_ms(),
         outage: None,
         cut: Vec::new(),
+        at_once: None,
     };
     let json = |v: serde_json::Result<serde_json::Value>| v.map_err(|e| RpcError::internal(e.to_string()));
     let (plan, value) = (json(serde_json::to_value(&*rec.spec))?, json(serde_json::to_value(&rec))?);
@@ -633,22 +789,67 @@ fn cancel(core: &Core, id: &str, by: Option<AgentId>) -> RpcResult<()> {
             return Ok(());
         }
     }
-    match statuses(core, None).into_iter().find(|s| s.id == id && mine(s.owner)) {
-        Some(s) => Err(conflict(format!("workflow `{}` ({id}) has already ended", s.name))),
-        None => Err(RpcError::not_found(format!("workflow {id}"))),
-    }
+    Err(ended(core, id, by))
 }
 
 // ───────────────────────────────── steering ─────────────────────────────────
 
 /// Change a running workflow: `id` (none: the one `by` runs). `by`: its orchestrator, `None`: the owner.
-async fn steer(core: &Arc<Core>, id: Option<&str>, by: Option<AgentId>, _steer: Steer) -> RpcResult<WorkflowStatus> {
+async fn steer(core: &Arc<Core>, id: Option<&str>, by: Option<AgentId>, change: Steer) -> RpcResult<WorkflowStatus> {
     let found = match id.map(str::trim).filter(|i| !i.is_empty()) {
-        Some(id) => live(core, id).filter(|l| l.read(|r| by.is_none() || by == Some(r.owner))).ok_or_else(|| RpcError::not_found(format!("a running workflow {id}")))?,
-        None => by.and_then(|a| running_of(core, a)).ok_or_else(|| conflict("no workflow of yours runs now"))?,
+        Some(id) => match live(core, id).filter(|l| l.read(|r| by.is_none() || by == Some(r.owner))) {
+            Some(l) => l,
+            None => return Err(ended(core, id, by)),
+        },
+        None => by.and_then(|a| running_of(core, a)).ok_or_else(|| conflict("no workflow of yours runs now: run_workflow starts one"))?,
     };
-    let _ = found;
-    Err(RpcError::new(ErrorCode::Unavailable, "a running workflow cannot be changed yet: wait for its report, or stop it with cancel_workflow"))
+    let owner = core.agent_info(found.read(|r| r.owner))?;
+    for d in &change.tasks {
+        crate::spawn::clean_effort(d.effort.as_deref()).map_err(|e| RpcError::bad_request(format!("`{}`: {e}", d.task)))?;
+    }
+    if let Some(phases) = &change.phases {
+        // What is wrong with the plan itself is said by `Steer::apply`, all at once.
+        check_tasks(core, &owner, &WorkflowSpec { phases: phases.clone(), ..Default::default() }.expand())?;
+    }
+    let starts = change.tasks.iter().any(|d| d.act == Act::Retry) || change.phases.as_ref().is_some_and(|p| !p.is_empty());
+    if starts && by.is_some() {
+        nothing_in_the_way(core, &owner, "steer_workflow").await?;
+    }
+    let who = if by.is_some() { crate::routing::at_name(&owner.spec.name) } else { "the owner".to_string() };
+    let set = settings_of(core);
+    let status = found.change(core, |r| {
+        if r.cancelling || r.status.state.is_finished() {
+            return Err(conflict(format!("workflow `{}` ({}) {}", r.status.name, r.status.id, if r.cancelling { "is being stopped" } else { "has already ended" })));
+        }
+        let mut next = r.clone();
+        next.replan(|spec, status| change.apply(spec, status, &who, now_ms())).map_err(RpcError::bad_request)?;
+        let all = next.status.tasks().filter(|t| t.state == TaskState::Waiting).count() + next.status.spend.agents as usize;
+        if starts && all > usize::from(set.max_agents) {
+            let used = next.status.spend.agents;
+            return Err(RpcError::bad_request(format!(
+                "that makes {all} agents ({used} were started so far), and one workflow may have {} here ({}): put more into one task, or tell the owner that it needs more",
+                set.max_agents,
+                settings::PRAGMA_MAX_AGENTS
+            )));
+        }
+        for d in &change.tasks {
+            next.decided(&d.task, d.act);
+        }
+        *r = next;
+        Ok(r.status.clone())
+    })?;
+    tracing::info!("workflow {}: changed by {}: {} tasks decided, {} phases given", found.id, if by.is_some() { "its orchestrator" } else { "the owner" }, change.tasks.len(), change.phases.as_ref().map_or(0, Vec::len));
+    found.wake.notify_one();
+    Ok(status)
+}
+
+/// Why the workflow `id` cannot be changed: it has ended, or `by` has none with this id.
+fn ended(core: &Core, id: &str, by: Option<AgentId>) -> RpcError {
+    match statuses(core, None).into_iter().find(|s| s.id == id && (by.is_none() || s.owner == by)) {
+        Some(s) if s.state.is_finished() => conflict(format!("workflow `{}` ({id}) has already ended", s.name)),
+        Some(s) => RpcError::new(ErrorCode::Unavailable, format!("workflow `{}` ({id}) is still being read after a restart: try again in a moment", s.name)),
+        None => RpcError::not_found(format!("workflow {id}")),
+    }
 }
 
 // ───────────────────────────────── entry points ─────────────────────────────────
@@ -680,7 +881,7 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         }
         Request::SteerWorkflow { id, action: WorkflowAction::Decide { tasks } } => Ok(Response::Workflow(steer(core, Some(&id), None, Steer { tasks, ..Default::default() }).await?)),
         Request::SteerWorkflow { id, action } => {
-            let l = live(core, id.trim()).ok_or_else(|| RpcError::not_found(format!("a running workflow {id}")))?;
+            let l = live(core, id.trim()).ok_or_else(|| ended(core, id.trim(), None))?;
             pause::act(core, &l, action)?;
             l.wake.notify_one();
             Ok(Response::Workflow(l.read(|r| r.status.clone())))
