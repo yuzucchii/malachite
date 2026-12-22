@@ -404,7 +404,7 @@ mod tests {
         let at = |s: u64| t0 + Duration::from_secs(s);
         assert_eq!(fill(&mut w, 0, 40, at(0)), 8);
         assert_eq!(fill(&mut w, 8, 40, at(9)), 8);
-        let left = w.admit(8, RAMP_TIME, at(9)).err().expect("full");
+        let left = w.admit(8, RAMP_TIME, at(9)).expect_err("full");
         assert_eq!((left.after, left.why.as_deref()), (Duration::from_secs(1), Some("more agents start step by step")));
         assert_eq!(fill(&mut w, 8, 40, at(10)), 16);
         assert_eq!(fill(&mut w, 16, 40, at(20)), 24);

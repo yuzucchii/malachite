@@ -154,7 +154,9 @@ impl Fx {
     async fn set(&self, key: &str, value: Value) { self.c.call(Request::SetSetting { key: key.into(), value }).await.unwrap(); }
 
     /// One phase of `n` tasks that change nothing.
-    async fn run(&self, n: usize) {
+    async fn run(&self, n: usize) { self.run_for(&self.boss, n).await }
+
+    async fn run_for(&self, boss: &AgentInfo, n: usize) {
         let tasks: Vec<Value> = (0..n)
             .map(|i| {
                 json!({
@@ -167,7 +169,7 @@ impl Fx {
             })
             .collect();
         let spec: WorkflowSpec = serde_json::from_value(json!({"name": "swarm", "goal": "Every question about the project is answered.", "phases": [{"name": "ask", "goal": "Every question is answered.", "tasks": tasks}]})).unwrap();
-        self.c.call(Request::StartWorkflow { category: self.cat, spec, owner: Some(self.boss.id) }).await.unwrap();
+        self.c.call(Request::StartWorkflow { category: self.cat, spec, owner: Some(boss.id) }).await.unwrap();
     }
 
     async fn workflow(&self) -> WorkflowStatus {
@@ -253,6 +255,23 @@ async fn a_swarm_starts_eight_at_a_time() {
     assert_eq!(w.progress(), (0, 12));
     f.until("nothing holds it back", |w| w.pace.is_none()).await;
     f.ends_done(12).await;
+}
+
+/// All workflows together have 64 agents at work at most.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_big_swarms_share_sixty_four_places() {
+    let f = Fx::start(Swarm::default(), |_| {}).await;
+    f.set(settings::PRAGMA_MAX_PARALLEL, json!(64)).await;
+    f.set(settings::PRAGMA_REVIEW_ROUNDS, json!(0)).await;
+    let second = agent(&f.c, f.cat, "second", Some(PRAGMA)).await;
+    f.run(40).await;
+    f.until("all of the first", |w| running(w) == 40).await;
+    f.run_for(&second, 40).await;
+    let full = |w: &WorkflowStatus| w.pace.as_deref() == Some("24 of 64 at once: 64 agents of workflows work already.");
+    f.until("the second is full", |w| w.owner == Some(second.id) && full(w)).await;
+    f.swarm.open.store(true, Ordering::SeqCst);
+    // `workflow()` is the newest one: the second goes on in the places of the first.
+    f.ends_done(40).await;
 }
 
 /// No memory: one agent always works, and the card says why there are not more. With memory again they start by themselves.
