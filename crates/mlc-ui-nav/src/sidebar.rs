@@ -1174,10 +1174,11 @@ impl SidebarWidget {
                 show_menu(Surface::Room(Room::thread(forum, id)), ev.position, w, cx)
             })
             .into_any_element(),
-            NavRow::Swarm { id, label, working, collapsed, .. } => tree_item(key.into(), label.clone(), icons::PROCESS_TREE, None, true, (false, false, 0), cx)
+            NavRow::Swarm { id, label, working, collapsed, unread, .. } => tree_item(key.into(), label.clone(), icons::PROCESS_TREE, None, true, (false, false, unread), cx)
                 .debug_selector(move || format!("nav-swarm-{id}"))
-                .aria_label(format!("{label}, {}", if collapsed { "collapsed" } else { "expanded" }))
+                .aria_label(crate::swarms::spoken(&label, !collapsed, unread))
                 .when(working, |d| d.text_color(t.colors.text))
+                .when(unread > 0, |d| d.child(Badge::count(unread as usize)))
                 .child(
                     glyph(if collapsed { icons::CHEVRON_RIGHT } else { icons::CHEVRON_DOWN }, 16.)
                         .size(px(ACTION_SIZE))

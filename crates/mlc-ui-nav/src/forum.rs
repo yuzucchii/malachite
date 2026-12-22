@@ -11,7 +11,7 @@ use crate::overlay::{focused_forum, open_dialog, overlay_entity};
 use crate::palette::list_nav::{Page, context_key, filter_key, glyph, open_room, options_menu, scroll_anchor, search};
 use crate::sidebar::tick;
 use crate::status::{AgentActivity, agent_label_short};
-use crate::swarms::{Swarms, stays_visible};
+use crate::swarms::{Swarms, hidden_unread, stays_visible};
 use crate::time::{format_relative, format_relative_long};
 use gpui::prelude::*;
 use gpui::{
@@ -206,8 +206,8 @@ fn posts<'a>(state: &'a StoreState, forum: ChannelId, query: &str, filter: PostF
 
 /// One card of the list.
 enum Card<'a> {
-    /// The posts of a workflow's agents.
-    Swarm { id: WorkflowId, label: String, open: bool },
+    /// The posts of a workflow's agents; `unread` in those that are not listed.
+    Swarm { id: WorkflowId, label: String, open: bool, unread: u32 },
     /// `inside`: listed under its workflow.
     Post { post: Post<'a>, inside: bool },
 }
@@ -239,8 +239,10 @@ fn grouped<'a>(state: &StoreState, forum: ChannelId, posts: Vec<Post<'a>>, open:
             Ok(post) => cards.push(plain(post)),
             Err(id) => {
                 let is_open = open.contains(id);
-                cards.push(Card::Swarm { id: id.to_string(), label: swarms.by_id[id].label(), open: is_open });
-                let listed = groups.remove(id).unwrap_or_default().into_iter().filter(|p| is_open || stays_visible(state, Room::thread(forum, p.thread.id)));
+                let group = groups.remove(id).unwrap_or_default();
+                let unread = if is_open { 0 } else { hidden_unread(state, group.iter().map(|p| Room::thread(forum, p.thread.id))) };
+                cards.push(Card::Swarm { id: id.to_string(), label: swarms.by_id[id].label(), open: is_open, unread });
+                let listed = group.into_iter().filter(|p| is_open || stays_visible(state, Room::thread(forum, p.thread.id)));
                 cards.extend(listed.map(|post| Card::Post { post, inside: true }));
             }
         }
@@ -357,7 +359,7 @@ impl ForumWidget {
     }
 
     /// "csv-reports: 23 agents"; a click lists their posts.
-    fn render_swarm(&self, id: &str, label: &str, open: bool, cursor: bool, cx: &Context<Self>) -> AnyElement {
+    fn render_swarm(&self, id: &str, label: &str, open: bool, unread: u32, cursor: bool, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let c = &theme.colors;
         let (hover, accent) = (c.hover, c.accent);
@@ -366,7 +368,7 @@ impl ForumWidget {
             .id(SharedString::from(key.clone()))
             .debug_selector(move || key)
             .role(gpui::Role::Button)
-            .aria_label(format!("{label}, {}", if open { "expanded" } else { "collapsed" }))
+            .aria_label(crate::swarms::spoken(label, open, unread))
             .focusable()
             .tab_stop(true)
             .focus_visible(move |st| st.border_color(accent))
@@ -385,6 +387,7 @@ impl ForumWidget {
             .child(glyph(if open { icons::CARET_DOWN } else { icons::CARET_RIGHT }, 14.).text_color(c.text_muted))
             .child(glyph(icons::PROCESS_TREE, 16.).text_color(c.text_muted))
             .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(label.to_string()))
+            .when(unread > 0, |d| d.child(Badge::count(unread as usize)))
             .into_any_element()
     }
 
@@ -726,7 +729,7 @@ impl Render for ForumWidget {
             .map(|ix| {
                 let cursor = keyboard && ix == self.page.selected;
                 match &threads[ix] {
-                    Card::Swarm { id, label, open } => self.render_swarm(id, label, *open, cursor, cx),
+                    Card::Swarm { id, label, open, unread } => self.render_swarm(id, label, *open, *unread, cursor, cx),
                     Card::Post { post, inside } => {
                         let card = self.render_card(post, ix - start, now, cursor, cx);
                         if *inside { div().flex_none().w_full().pl(px(20.)).child(card).into_any_element() } else { card }
@@ -1004,6 +1007,12 @@ mod tests {
         let open: HashSet<_> = ["wf_a".to_string()].into();
         assert_eq!(titles(&f.state, Some(&open))[2..5], ["csv: 6 agents, 6 at work v", "  task 5", "  task 4"].map(String::from));
         assert_eq!(titles(&f.state, None).len(), 8, "a search lists what it finds");
+        f.state.unread.extend([(Room::thread(f.forum, f.threads[1]), 3), (Room::thread(f.forum, f.threads[7]), 5)]);
+        let count = |open: &HashSet<WorkflowId>| {
+            let cards = grouped(&f.state, f.forum, posts(&f.state, f.forum, "", PostFilter::All, PostSort::Newest), Some(open));
+            cards.iter().find_map(|c| if let Card::Swarm { unread, .. } = c { Some(*unread) } else { None })
+        };
+        assert_eq!((count(&closed), count(&open)), (Some(3), Some(0)), "the folded group counts what it hides");
         f.state.select_room(Some(Room::thread(f.forum, f.threads[2])));
         assert_eq!(titles(&f.state, Some(&closed))[3..], ["  task 2".to_string()]);
     }

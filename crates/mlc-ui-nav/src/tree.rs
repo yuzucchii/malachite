@@ -2,7 +2,7 @@
 //! sidebar renders (pure, unit tested).
 
 use crate::status::AgentActivity;
-use crate::swarms::{Swarm, Swarms, stays_visible};
+use crate::swarms::{Swarm, Swarms, hidden_unread, stays_visible};
 use mlc_protocol::workflow::WorkflowId;
 use mlc_protocol::*;
 use mlc_ui_state::StoreState;
@@ -124,6 +124,8 @@ pub enum NavRow {
         label: String,
         working: bool,
         collapsed: bool,
+        /// Unread messages in the posts that are not listed because the row is folded (the listed ones have their own count).
+        unread: u32,
     },
     /// "Show N more" under a truncated forum.
     MoreThreads { forum: ChannelId, hidden: usize },
@@ -388,7 +390,8 @@ fn under_owner(state: &StoreState, opts: &TreeOptions, s: &Swarm) -> bool {
 /// The row of a workflow, and the posts of its agents: all when it is open, else those that stay visible.
 fn push_swarm(state: &StoreState, opts: &TreeOptions, s: &Swarm, rows: &mut Vec<NavRow>) {
     let collapsed = !opts.open_swarms.contains(&s.id);
-    rows.push(NavRow::Swarm { id: s.id.clone(), category: s.category, label: s.label(), working: s.working > 0, collapsed });
+    let unread = if collapsed { hidden_unread(state, s.rooms.iter().copied()) } else { 0 };
+    rows.push(NavRow::Swarm { id: s.id.clone(), category: s.category, label: s.label(), working: s.working > 0, collapsed, unread });
     let mut posts: Vec<_> = s
         .rooms
         .iter()
@@ -946,6 +949,25 @@ pub(crate) mod tests {
         // With the forum of the posts folded, the open one is still there once.
         let folded = TreeOptions { collapsed_forums: [f.forum].into(), ..Default::default() };
         assert_eq!(swarm_lines(&f.state, &folded).iter().filter(|k| *k == "T:task 1").count(), 1);
+    }
+
+    #[test]
+    fn a_folded_swarm_counts_what_is_unread_in_the_posts_it_hides() {
+        let mut f = fixture();
+        crate::swarms::tests::swarm(&mut f, "wf_a", "csv", WorkflowState::Running, 6);
+        let count = |state: &StoreState, opts: &TreeOptions| {
+            flatten_tree(state, opts).iter().find_map(|r| if let NavRow::Swarm { unread, .. } = r { Some(*unread) } else { None }).unwrap()
+        };
+        let mut opts = TreeOptions::default();
+        assert_eq!(count(&f.state, &opts), 0);
+        let room = |i: usize| Room::thread(f.forum, f.threads[i]);
+        f.state.unread.extend([(room(1), 3), (room(4), 40), (room(7), 5), (Room::channel(f.random), 2)]);
+        assert_eq!(count(&f.state, &opts), 43, "its own posts and no others");
+        // One that stays in sight has its own count.
+        f.state.rooms.insert(room(1), Default::default());
+        assert_eq!(count(&f.state, &opts), 40);
+        opts.open_swarms.insert("wf_a".into());
+        assert_eq!(count(&f.state, &opts), 0);
     }
 
     #[test]

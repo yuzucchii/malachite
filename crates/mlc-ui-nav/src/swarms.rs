@@ -100,6 +100,17 @@ pub fn stays_visible(state: &StoreState, room: Room) -> bool {
         || (state.rooms.contains_key(&room) && state.unread.get(&room).is_some_and(|n| *n > 0))
 }
 
+/// What is unread in those of `rooms` that a folded group does not list.
+pub fn hidden_unread(state: &StoreState, rooms: impl IntoIterator<Item = Room>) -> u32 {
+    rooms.into_iter().filter(|room| !stays_visible(state, *room)).filter_map(|room| state.unread.get(&room)).fold(0, |sum, n| sum.saturating_add(*n))
+}
+
+/// The row of a group for a screen reader.
+pub fn spoken(label: &str, open: bool, unread: u32) -> String {
+    let news = if unread > 0 { format!(", {unread} unread") } else { String::new() };
+    format!("{label}{news}, {}", if open { "expanded" } else { "collapsed" })
+}
+
 /// What the groups depend on besides the navigation metadata: a workflow that is new here, or ended. (Progress of a workflow
 /// does not touch [`StoreState::meta_revision`].)
 pub fn signal(state: &StoreState) -> (usize, usize) {
