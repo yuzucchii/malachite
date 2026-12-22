@@ -416,10 +416,10 @@ impl ChatWidget {
         if wait.kind == WaitKind::Paused && w.paused.is_some() || wait.kind == WaitKind::Owner && asked(wait.agent) {
             return None;
         }
-        // A merge is decided in this chat, in its card above; the rest in the worker's room.
+        // A merge is settled by the agent of this chat; the rest is in the worker's room.
         let room = if wait.kind == WaitKind::Merge { None } else { self.other_room(wait.agent, cx) };
         let (icon, warn) = match wait.kind {
-            WaitKind::Merge => (icons::BRANCH, true),
+            WaitKind::Merge => (icons::BRANCH, false),
             WaitKind::Plan | WaitKind::Room => (icons::CLOCK, false),
             WaitKind::Limit | WaitKind::Provider => (icons::CLOCK, true),
             WaitKind::Owner | WaitKind::Paused | WaitKind::Other => (icons::WARNING, true),
@@ -458,7 +458,7 @@ impl ChatWidget {
         let (radius, small) = (cx.theme().metrics.radius, cx.theme().metrics.text_xs);
         let c = &cx.theme().colors;
         let (surface, border, accent) = (c.surface, c.border, c.accent);
-        let calm = |k: WaitKind| matches!(k, WaitKind::Plan | WaitKind::Room);
+        let calm = |k: WaitKind| matches!(k, WaitKind::Plan | WaitKind::Room | WaitKind::Merge);
         let edge = match w.state {
             _ if asks.is_some() || paused.is_some() || w.waiting.as_ref().is_some_and(|x| running && !calm(x.kind)) => c.warning.opacity(0.5),
             WorkflowState::Failed => c.danger.opacity(0.5),

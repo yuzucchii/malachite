@@ -377,7 +377,7 @@ every (re)connect (done in the store).
 
 * Collapsed, one line: name, "Phase 2 of 3: build", "5 of 9 tasks", elapsed time, Cancel (`chat-workflow-cancel`, asks once:
   "Stop the workflow? Its agents stop; what they committed stays."), a chevron. `waiting` replaces the phase text, in
-  warning colour, with its `text`; for `merge` it opens the merge card's room.
+  warning colour, with its `text`; a wait for a `merge` keeps the ordinary colour, because an agent settles it.
 * Open: the phases with their tasks, each with a state glyph, name, effort, time, a one-line summary or error, and the
   worker's room one click away (`TaskStatus::agent` → `StoreState::agents[..].room` → `select_room`).
 * The clock ticks at most once a second, and only while running and visible. The list scrolls through `mlc_ui_kit::scroll`.

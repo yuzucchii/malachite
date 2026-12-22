@@ -500,8 +500,6 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
     }
 }
 
-/// One-line human summary of a tool input: the command / path / pattern when
-/// present, otherwise compact JSON.
 /// A Malachite tool by its own name: Claude Code calls it `mcp__malachite__<name>`.
 pub fn own_tool(name: &str) -> &str { name.strip_prefix("mcp__malachite__").unwrap_or(name) }
 
@@ -514,12 +512,30 @@ pub fn program_of<'a>(name: &str, input: &'a serde_json::Value) -> Option<(&'a s
     Some((input.get("language").and_then(|v| v.as_str()).unwrap_or("code"), code))
 }
 
+/// The one line of a call. A merge that is over says what landed: its input is an id, which tells nobody anything.
+pub fn tool_summary(name: &str, input: &serde_json::Value, output: Option<&str>) -> String {
+    match output {
+        Some(output) if own_tool(name) == "finish_merge" => truncate_chars(first_line(output), 160),
+        _ => tool_input_summary(name, input),
+    }
+}
+
+/// One-line human summary of a tool input: the command / path / pattern when
+/// present, otherwise compact JSON.
 pub fn tool_input_summary(name: &str, input: &serde_json::Value) -> String {
     if own_tool(name) == "run_code" {
         let text = |k: &str| input.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
         if let Some(s) = text("title").or_else(|| text("file")).or_else(|| text("code")) {
             return truncate_chars(first_line(s), 160);
         }
+    }
+    if own_tool(name) == "resolve_conflict" {
+        let text = |k: &str| input.get(k).and_then(|v| v.as_str()).map(|s| first_line(s.trim())).filter(|s| !s.is_empty());
+        let line: Vec<&str> = [text("path"), text("why")].into_iter().flatten().collect();
+        return truncate_chars(&line.join(" · "), 160);
+    }
+    if matches!(own_tool(name), "merge_conflicts" | "finish_merge") {
+        return String::new();
     }
     const KEYS: [&str; 10] = ["command", "cmd", "file_path", "path", "pattern", "query", "url", "channel", "message", "text"];
     if let Some(obj) = input.as_object() {
@@ -1027,6 +1043,13 @@ mod tests {
         assert_eq!(tool_input_summary("x", &json!({"limit": 3})), "{\"limit\":3}");
         assert_eq!(tool_input_summary("x", &json!({})), "");
         assert_eq!(tool_input_summary("x", &serde_json::Value::Null), "");
+        // Merges: which file and why, then what landed. Ids say nothing.
+        let settled = json!({"merge": "4d2c", "path": "src/a.rs", "pick": "combined", "why": "both are needed\nmore"});
+        assert_eq!(tool_input_summary("mcp__malachite__resolve_conflict", &settled), "src/a.rs · both are needed");
+        let merge = json!({"merge": "4d2c"});
+        assert_eq!(tool_summary("finish_merge", &merge, None), "");
+        assert_eq!(tool_summary("finish_merge", &merge, Some("agent/a landed on main.\nUndo: …")), "agent/a landed on main.");
+        assert_eq!(tool_summary("bash", &json!({"command": "ls"}), Some("out")), "ls");
         assert_eq!(truncate_chars("héllo", 2), "hé…");
         assert_eq!(truncate_chars("hi", 2), "hi");
         assert_eq!(compact_count(999), "999");

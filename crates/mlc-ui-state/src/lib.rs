@@ -127,7 +127,7 @@ pub use state::{
     RoomHistory, RoomMeta, StoreState, SubzeroLink, SubzeroState,
 };
 pub use agentic::{CommandReply, ComposerToken, MentionCandidate, PostNotice, SlashSuggestion};
-pub use store::{AppStore, FinishedMerge, GlobalAppStore, RoomInterest, StoreEvent, is_not_found, is_unsupported};
+pub use store::{AppStore, GlobalAppStore, RoomInterest, StoreEvent, is_not_found, is_unsupported};
 
 use std::sync::Arc;
 

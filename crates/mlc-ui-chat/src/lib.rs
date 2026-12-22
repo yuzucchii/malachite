@@ -3,11 +3,9 @@
 //! * [`ChatWidget`] (kind `"chat"`): a virtualized transcript rendering every
 //!   [`mlc_protocol::Part`] in a centered prose column, a Trajectory (activity)
 //!   view, permission cards and a composer. Its tab-strip toolbar shows the
-//!   agent's status and the Chat / Trajectory toggle. Merges waiting for
-//!   decisions on the room's agent's branch get a card above the composer
-//!   ([`merge`]).
+//!   agent's status and the Chat / Trajectory toggle.
 //! * [`DiffWidget`] (kind `"diff"`): branches, log and a colored unified diff of
-//!   the selected changeset.
+//!   the selected changeset, read only (merging is `mlc merge`, `merge.rs`).
 //! * [`SymbolSearchWidget`] (kind `"symbols"`): fuzzy symbol search over the
 //!   category's code index.
 //! * [`GalleryWidget`] (kind `"gallery"`): every image of the project as it
@@ -28,7 +26,7 @@ pub mod chat;
 pub mod diff;
 pub mod gallery;
 mod inspector;
-pub mod merge;
+mod merge;
 pub mod model;
 mod parts;
 pub mod perf;

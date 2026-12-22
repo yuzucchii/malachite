@@ -225,8 +225,8 @@ pub struct StoreState {
     pub last_error: Option<String>,
     /// sub-zero slice: supervised processes, budget, daemons, UI builds.
     pub subzero: SubzeroState,
-    /// Merges waiting for decisions, per category, oldest first
-    /// (docs/VCS_FINGERPRINT_PLAN.md §6).
+    /// Merges that wait, per category, oldest first. Agents and the terminal settle them (`mlc merge`): the app only
+    /// names the command in the room they concern.
     pub merges: HashMap<CategoryId, Vec<PendingMerge>>,
     /// Bumped on every mutation; cheap change detection for views.
     pub revision: u64,
@@ -1228,7 +1228,7 @@ impl StoreState {
                 self.upsert_workflow(w.clone());
             }
 
-            // ── merges waiting for decisions ──
+            // ── merges that wait ──
             Event::MergePending { category, merge } | Event::MergeResolved { category, merge, .. } => {
                 self.upsert_merge(*category, merge.clone())
             }
@@ -1277,7 +1277,7 @@ impl StoreState {
         }
     }
 
-    // ───────────────────────────── merges waiting for decisions ─────────────────────────────
+    // ───────────────────────────── merges that wait ─────────────────────────────
 
     /// Replace the waiting merges of a category.
     pub fn set_merges(&mut self, category: CategoryId, mut merges: Vec<PendingMerge>) {
@@ -1322,10 +1322,7 @@ impl StoreState {
     /// Waiting merges of a category, oldest first.
     pub fn merges_of(&self, category: CategoryId) -> &[PendingMerge] { self.merges.get(&category).map(Vec::as_slice).unwrap_or(&[]) }
 
-    /// One waiting merge by id.
-    pub fn pending_merge(&self, category: CategoryId, id: &str) -> Option<&PendingMerge> { self.merges_of(category).iter().find(|m| m.id == id) }
-
-    /// Waiting merges shown in a room: those involving the branch of the room's agent.
+    /// Waiting merges that concern a room: those involving the branch of the room's agent.
     pub fn merges_for_room(&self, room: Room) -> Vec<&PendingMerge> {
         let Some(agent) = self.agent_in_room(room) else { return Vec::new() };
         self.merges_of(agent.category).iter().filter(|m| m.involves(&agent.branch)).collect()
@@ -1394,11 +1391,10 @@ impl StoreState {
         v
     }
 
-    /// Pending permissions raised by the agent(s) of a room, or a merge
-    /// waiting on the room's agent's branch (attention highlight).
+    /// Something in a room waits for the owner: a permission its agents
+    /// asked for, or a card (attention highlight). A merge never does.
     pub fn room_needs_attention(&self, room: Room) -> bool {
         self.permissions.values().any(|p| self.agents.get(&p.agent).is_some_and(|a| a.room == room))
-            || !self.merges_for_room(room).is_empty()
             || self.skills_have_pending_in(room)
     }
 

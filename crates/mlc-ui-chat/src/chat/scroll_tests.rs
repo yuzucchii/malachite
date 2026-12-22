@@ -960,31 +960,6 @@ fn assert_the_block_moves_alone_then_the_panel(pane: &mut Docked<ChatWidget>, pa
     assert_eq!(all(pane), (0., 0., 0., (0., 0.)), "and then the panel to its own start, and no further");
 }
 
-/// "Show code" of a merge: the file (320 px at most) in the cards (420 px at most).
-#[gpui::test]
-fn the_code_of_a_merge_card_moves_alone_then_the_cards(cx: &mut TestAppContext) {
-    let version = |r: &Request| match r {
-        Request::ShowVersion { path, .. } => Some(Ok(Response::VersionContents(VersionContents {
-            path: path.clone(),
-            side: None,
-            change: None,
-            kind: CandidateKind::File,
-            size: 9,
-            text: Some(lines(80)),
-            truncated: false,
-        }))),
-        _ => None,
-    };
-    let (mut pane, _, quill) = open_agent(cx, "Quill", (900., 1000.), |stage, _| stage.answer(version), |s, _| s.chatter(12));
-    let chat = pane.widget.clone();
-    pump(pane.cx, |cx| chat.read_with(cx, |c, cx| !c.merges(cx).is_empty()));
-    let m = chat.read_with(pane.cx, |c, cx| c.merges(cx)[0].clone());
-    assert_eq!(m.from.as_ref(), Some(&quill.branch));
-    chat.update(pane.cx, |c, cx| c.show_code((m.id.clone(), m.files[0].path.clone()), CandidateRef::Decided, cx));
-    refresh(pane.cx);
-    assert_the_block_moves_alone_then_the_panel(&mut pane, "chat-merges");
-}
-
 /// A command that waits for permission and that no message shows.
 #[gpui::test]
 fn the_command_of_a_loose_permission_moves_alone_then_the_cards(cx: &mut TestAppContext) {

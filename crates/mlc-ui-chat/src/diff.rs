@@ -24,6 +24,7 @@ use mlc_ui_workspace::{KindTraits, Widget};
 use serde_json::{Value, json};
 
 use crate::inspector::*;
+use crate::merge;
 use crate::model::{self, DiffRow};
 use crate::symbols::file_location;
 mod body;
@@ -45,6 +46,8 @@ const ALL_BRANCHES: &str = "";
 /// words only: no recovery command, nothing about storage (docs/VCS_GC_PLAN.md §0).
 pub const UNAVAILABLE_TEXT: &str = "This change is no longer available.";
 const LOG_ROW_HEIGHT: f32 = 64.;
+/// Debug selector of the line with the command that merges the shown branch.
+pub const MERGE_SELECTOR: &str = "diff-merge";
 /// Debug selector prefix of the commit rows: `"{COMMIT_SELECTOR}-{row}"` (tests only).
 pub const COMMIT_SELECTOR: &str = "diff-commit";
 

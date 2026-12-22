@@ -1352,7 +1352,8 @@ when `store.source_name() == "mock"` (106). ("Fast" is no longer one of them: th
   project when connected (137); a pinned room unpins when it is deleted, and a restored pin to a missing room says
   "This conversation was deleted" (138, 151). `DiffWidget` (`diff`: commit history with search, file summary,
   folding, colored diff highlighted per row lazily by extension) and `SymbolSearchWidget` (`symbols`: empty query
-  sends nothing, up to 1024 hits, a pinned file lists its `Outline`) share `inspector.rs` (140).
+  sends nothing, up to 1024 hits, a pinned file lists its `Outline`) share `inspector.rs` (140). The app has no merging
+  (408): where one waits, and for a branch in the changes view, there is one line with `mlc merge <branch>` to copy.
   The composer (`chat/composer.rs`, C4): `/` suggestions and commands with inline answers (a busy `/agent off`
   asks, then sends `confirm_busy`), the `@` list (up/down, enter/tab, escape), "Bring online" / unknown-name
   notices after posting, and attachments from the + button (file picker), drag-and-drop and paste (images, file

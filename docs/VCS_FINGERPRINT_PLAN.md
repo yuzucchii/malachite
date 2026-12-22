@@ -351,8 +351,7 @@ The agent doing the merge proposes a resolution for each unresolved file; a pers
 
 Surfaces (porcelain only): `PendingMerges`, `Conflicts { merge }`, `ResolveFile { merge, path, pick, why }`,
 `FinishMerge`. CLI: `mlc vcs conflicts <project>`, `mlc vcs pick <project> <file> <change>`,
-`mlc vcs show <project> <file> <change>` (pull code). The UI uses a merge card in the room with one row per file:
-who, why, Choose another, Show code.
+`mlc vcs show <project> <file> <change>` (pull code). The app offers none of this (§6.1, UI).
 
 ### 6.1 F2 as built
 
@@ -410,21 +409,19 @@ decision back), `mlc vcs show <project> <file> [version]` (default: the chosen o
 `mlc vcs abort <project>`. The merge is found from `--merge` (an id prefix), else as the one waiting on the file,
 else as the only one waiting. `mlc vcs merge` prints the waiting merge's id and exits 2.
 
-**UI:** `StoreState.merges` (per category) follows the three events and is refetched with everything else.
-`merges_for_room(room)` gives the merges involving the branch of the room's agent; such a room also needs
-attention. `AppStore` gains `pending_merges`, `resolve_file`, `show_version` (not kept in the store),
-`finish_merge` and `abort_merge`. The chat widget shows a merge card above the composer: a row per file with the
-chosen version (change, author, who chose it and why), the alternatives, the question if any, "Choose another"
-(a person's pick, no why needed), "Show code" (fetched on click, kept in the widget until hidden), and Finish /
-Abandon. The mock source seeds one merge (Quill's branch into main: one combined proposal, one question) and
-answers all six requests.
+**UI:** the app does not merge (DECISIONS 408). `StoreState.merges` (per category) follows the three events and is
+refetched with everything else; `merges_for_room(room)` gives the merges involving the branch of the room's agent, and
+such a room asks for no attention. While one waits and its agent is idle, the chat shows one quiet line above the
+composer: what waits, and the command to copy, `mlc merge <branch>` (`mlc-ui-chat/src/merge.rs`). The changes view shows the
+same command for a branch other than `main`. What an agent settles and lands is one line in the chat, the first line
+`finish_merge` answered with.
 
 Tests: `crates/mlc-vcs/tests/merge.rs` (`decisions_can_be_asked_about_taken_back_and_shown`),
 `crates/mlc-daemon/tests/merge_decisions.rs` (a person's merge with an agent's proposal, show code, choose
 another, finish, abort; an agent's raced commit asked about, decided and finished by the agent),
 `crates/mlc-cli/tests/cli.rs` (`vcs_merge_decisions`), `crates/mlc-ui-state/tests/state_reducer.rs`
-(`merges_track_events_and_rooms`, `mock_merge_decisions`), `crates/mlc-ui-chat` (card model,
-`merge_card_shows_code_chooses_and_finishes`), plus unit tests in `mlc-protocol`, `mlc-agent` and `mlc-cli`.
+(`merges_track_events_and_rooms`), `crates/mlc-ui-chat` (`a_merge_that_waits_is_one_quiet_line_with_its_command`,
+`a_branch_shows_the_command_that_merges_it`), plus unit tests in `mlc-protocol`, `mlc-agent` and `mlc-cli`.
 
 ## 7. CI (later)
 
@@ -438,7 +435,7 @@ cloned and nothing unchanged is transferred.
 |---|---|
 | F0 (built) | File versions with parents (format, migration, GC edges); per-file ancestor; tests on criss-cross histories |
 | F1 (built) | Merge engine §5 with pending merges and resolve state, in-process; premerge; replaces conflict markers |
-| F2 (built) | Guideline §6 in the agent prompt and tools; porcelain requests and CLI; UI merge card |
+| F2 (built) | Guideline §6 in the agent prompt and tools; porcelain requests and CLI |
 | F3 (built) | Shared fingerprint cache and per-file `clonefile` working copies (§4); remove `checkouts/` (§4.1) |
 | F4 | `mlc-depot` process: move store, refs, op log, GC and the map behind its socket; mlcd becomes a client; sub-zero daemon script |
 | F5 | `Missing` for CI; a `mlc-depot` client library for runners |

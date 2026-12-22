@@ -51,8 +51,7 @@ pub enum MockSeed {
     /// No projects, channels, agents or messages (`malachite --mock --empty`).
     Empty,
     /// The small demo tests rely on: `malachite` and `website`, Atlas, Quill,
-    /// Bolt and Iris, one pending permission, a merge waiting for decisions
-    /// and supervised processes.
+    /// Bolt and Iris, one pending permission and supervised processes.
     #[default]
     Demo,
     /// The demo plus the archive's preview data (`malachite --mock`):
@@ -135,8 +134,6 @@ struct Db {
     diffs: HashMap<ChangesetId, Vec<FileChange>>,
     index: HashMap<CategoryId, IndexStats>,
     sz: MockSz,
-    /// Merges waiting for decisions, per category.
-    merges: HashMap<CategoryId, Vec<merges::MockMerge>>,
     /// Agentic UI: activity for the online cap, attachments (C4).
     agentic: agentic::MockAgentic,
     /// The update service and the releases (`mock/updates.rs`).
@@ -398,7 +395,6 @@ impl MockInner {
                 db.index.remove(&id);
                 db.branches.remove(&id);
                 db.deleted.remove(&id);
-                db.merges.remove(&id);
                 self.emit(Event::CategoryDeleted { id });
                 Response::Ok
             }
@@ -740,13 +736,13 @@ impl MockInner {
             // ── sub-zero ──
             Request::Subzero { request } => Response::Subzero(self.handle_subzero(db, request)?),
 
-            // ── merges waiting for decisions ──
-            req @ (Request::PendingMerges { .. }
-            | Request::Conflicts { .. }
-            | Request::ResolveFile { .. }
-            | Request::ShowVersion { .. }
-            | Request::FinishMerge { .. }
-            | Request::AbortMerge { .. }) => self.handle_merge(db, req)?,
+            // ── merges: they are settled by agents and in the terminal, and here none ever waits ──
+            Request::PendingMerges { .. } => Response::PendingMerges(vec![]),
+            Request::Conflicts { merge, .. }
+            | Request::ResolveFile { merge, .. }
+            | Request::ShowVersion { merge, .. }
+            | Request::FinishMerge { merge, .. }
+            | Request::AbortMerge { merge, .. } => return Err(not_found(format!("a merge `{merge}` waiting for decisions"))),
 
             // ── agentic UI (C4: mock/agentic.rs) ──
             req @ (Request::AgentOn { .. }
@@ -1895,7 +1891,6 @@ mod capabilities;
 mod files;
 mod live_turn;
 mod manage;
-mod merges;
 mod providers;
 mod schedules;
 mod seed;

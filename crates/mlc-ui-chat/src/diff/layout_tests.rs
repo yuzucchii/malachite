@@ -21,9 +21,12 @@ enum Look {
     Error,
     /// A search that finds nothing.
     Nothing,
+    /// A branch with a long name, whose merge command is shown.
+    Branch,
 }
 
-const LOOKS: [Look; 4] = [Look::Changes, Look::History, Look::Error, Look::Nothing];
+const LOOKS: [Look; 5] = [Look::Changes, Look::History, Look::Error, Look::Nothing, Look::Branch];
+const BRANCH: &str = "agent/a-branch-with-quite-a-long-name-1a2b";
 
 /// The inspector on the staged project, in a pane of 1000 by 700.
 fn mount(cx: &mut TestAppContext, look: Look) -> (Rig<'_>, WeakEntity<DiffWidget>) {
@@ -38,9 +41,13 @@ fn mount(cx: &mut TestAppContext, look: Look) -> (Rig<'_>, WeakEntity<DiffWidget
         if matches!(look, Look::Nothing) {
             d.search.update(cx, |input, cx| input.set_text("no such commit", cx));
         }
+        if matches!(look, Look::Branch) {
+            d.set_branch(Some(BRANCH.into()), cx);
+        }
         cx.notify();
     })
     .unwrap();
+    pump(rig.cx, |cx| diff.read_with(cx, |d, _| d.log().len() == 40).unwrap());
     a11y_on(rig.cx);
     rig.resize(1001., 700.);
     rig.resize(1000., 700.);
@@ -49,7 +56,7 @@ fn mount(cx: &mut TestAppContext, look: Look) -> (Rig<'_>, WeakEntity<DiffWidget
 
 /// The parts that are drawn, top to bottom.
 fn parts(rig: &mut Rig, diff: Option<&WeakEntity<DiffWidget>>) -> Vec<Region> {
-    let mut parts = rig.regions(&["diff-toolbar", "diff-error", "diff-current", "diff-controls", "diff-empty"]);
+    let mut parts = rig.regions(&["diff-toolbar", MERGE_SELECTOR, "diff-error", "diff-current", "diff-controls", "diff-empty"]);
     if let Some(diff) = diff {
         let (list, name) = diff
             .read_with(rig.cx, |d, _| if d.history_open { (d.log_list.clone(), "the history") } else { (d.diff_list.clone(), "the lines") })
@@ -125,5 +132,22 @@ fn the_row_of_the_selected_commit_shows_only_in_a_pane_that_is_high_enough(cx: &
         rig.resize(700., h);
         assert_eq!(rig.region("diff-current").is_some(), shown, "at {h}");
         assert_eq!(count.get(), 0, "a resize is no reason to draw once more");
+    }
+}
+
+/// The diff is read only: where a branch is read, one line names the command that merges it. Not for `main`, nor for all
+/// branches together.
+#[gpui::test]
+fn a_branch_shows_the_command_that_merges_it(cx: &mut TestAppContext) {
+    let _stage = project(cx);
+    let (mut rig, diff) = mount(cx, Look::Branch);
+    let copy = rig.region(merge::COPY_SELECTOR).expect("the button").bounds.center();
+    rig.cx.simulate_click(copy, gpui::Modifiers::default());
+    assert_eq!(rig.cx.read_from_clipboard().and_then(|c| c.text()), Some(format!("mlc merge {BRANCH}")));
+    for (branch, shown) in [(Some("main"), false), (None, false), (Some(BRANCH), true)] {
+        diff.update(rig.cx, |d, cx| d.set_branch(branch.map(Into::into), cx)).unwrap();
+        rig.resize(999., 700.);
+        rig.resize(1000., 700.);
+        assert_eq!(rig.region(MERGE_SELECTOR).is_some(), shown, "{branch:?}");
     }
 }
