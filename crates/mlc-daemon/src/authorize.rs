@@ -61,6 +61,9 @@ fn resolve(workdir: &Path, p: &str) -> PathBuf {
 /// without them, `--disallowedTools`).
 pub fn classify(policy: &Policy, ctx: &AgentCtx, name: &str, input: &Value) -> Verdict {
     if mlc_agent::prompt::is_coordinator(ctx) && !name.starts_with("mcp__malachite__") && !COORDINATOR_KEEPS.contains(&name) {
+        if name == "AskUserQuestion" {
+            return Verdict::Deny("There is no question form here. Write the question as your answer and end your turn: the owner reads your room and answers there.".into());
+        }
         return Verdict::Deny(format!(
             "`{name}` is not available to @chordinator: it coordinates only (no reading or searching the project, no commands, edits or sub-agents). Hand the work to an agent with assign_task."
         ));
@@ -442,6 +445,8 @@ mod tests {
         ] {
             assert!(matches!(classify(&p, &c, t, &input), Verdict::Deny(_)), "{t}");
         }
+        let Verdict::Deny(why) = classify(&p, &c, "AskUserQuestion", &json!({"questions": []})) else { panic!() };
+        assert!(why.contains("Write the question as your answer") && !why.contains("assign_task"), "{why}");
         assert_eq!(classify(&p, &c, "TodoWrite", &json!({})), Verdict::Allow);
         assert_eq!(classify(&p, &c, "mcp__malachite__assign_task", &json!({})), Verdict::Allow);
         // A worker in the same mode still reads.

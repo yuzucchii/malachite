@@ -832,8 +832,20 @@ async fn bash(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: Option<&mut
     let cwd = resolve_path(&ctx.workdir, opt_s(input, "cwd").unwrap_or("."))?.abs;
     // Judged in the directory it runs in (`cd ..`-free escapes like `touch ../x`).
     let decision = env.check_command_in(ctx, &cwd, &command).await;
+    if let PolicyDecision::Ask { signature, .. } = &decision
+        && let Some(tool) = tool_as_program(signature)
+    {
+        return Err(format!("Not run: `{tool}` is one of your tools, not a shell command. Call the tool."));
+    }
     authorize(env, ctx, decision, PermissionSubject::Command { command: command.clone(), cwd: cwd.clone() }, ui).await?;
     execute(env, ctx, command, cwd, timeout_of(input)).await
+}
+
+/// A tool of the harness written as a shell command (`vcs_status`): the owner would be asked about a program that does
+/// not exist. (`commit` or `outline` may be a real program; a name with `_` is ours.)
+fn tool_as_program(signature: &str) -> Option<&str> {
+    let programs = signature.split(" && ").filter_map(|s| s.split_whitespace().next());
+    programs.map(|p| p.trim_start_matches("mcp__malachite__")).find(|p| p.contains('_') && ALL_TOOLS.contains(p))
 }
 
 fn timeout_of(input: &Value) -> u64 { opt_u(input, "timeout_secs").unwrap_or(DEFAULT_BASH_TIMEOUT_S).clamp(1, MAX_BASH_TIMEOUT_S) }
@@ -970,6 +982,17 @@ async fn resolve_room(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> Resu
     let th_arg = opt_s(input, "thread");
     if ch_arg.is_none() && th_arg.is_none() { return Ok((ctx.room, "your room".into())); }
     let listing = env.list_channels(ctx).await.map_err(|e| format!("{e:#}"))?;
+    // A forum post given as the channel: the rooms of a forum are known by their titles.
+    if let (Some(arg), None) = (ch_arg, th_arg) {
+        let a = arg.trim().trim_start_matches('#');
+        let by_id = a.parse::<ThreadId>().ok();
+        let mut posts = listing.iter().flat_map(|l| l.threads.iter().map(move |t| (l, t))).filter(|(_, t)| Some(t.id) == by_id || t.title.eq_ignore_ascii_case(a));
+        if !listing.iter().any(|l| l.channel.name.eq_ignore_ascii_case(a))
+            && let (Some((l, t)), None) = (posts.next(), posts.next())
+        {
+            return Ok((Room::thread(l.channel.id, t.id), format!("{} / \"{}\"", l.channel.name, t.title)));
+        }
+    }
     let chan = match ch_arg {
         Some(arg) => {
             let a = arg.trim().trim_start_matches('#');

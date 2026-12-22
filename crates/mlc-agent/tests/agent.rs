@@ -227,6 +227,30 @@ async fn auto_commit_after_turn() {
     agent.stop().await;
 }
 
+/// A tool typed as a shell command is no program: the agent is told, the owner is not asked.
+#[tokio::test]
+async fn a_tool_typed_as_a_shell_command_is_named_as_a_tool() {
+    let mut h = harness();
+    for sig in ["vcs_status", "cd && vcs_status", "commit", "my_tool"] {
+        h.env.decide(sig, PolicyDecision::Ask { reason: "unknown command".into(), signature: sig.into() });
+    }
+    let ctx = AgentCtx::from_info(&h.info);
+    for cmd in ["vcs_status", "cd && vcs_status"] {
+        let out = invoke_tool(&*h.env, &ctx, "bash", json!({"command": cmd})).await;
+        assert!(out.is_error && out.output.contains("`vcs_status` is one of your tools, not a shell command"), "{}", out.output);
+        assert!(h.perms.try_recv().is_err(), "nobody is asked");
+    }
+    // A program of that name may exist, and one with another name is asked about as before.
+    for cmd in ["commit", "my_tool"] {
+        let (env, ctx) = (h.env.clone(), ctx.clone());
+        let call = tokio::spawn(async move { invoke_tool(&*env, &ctx, "bash", json!({"command": cmd})).await });
+        let (req, reply) = tokio::time::timeout(std::time::Duration::from_secs(5), h.perms.recv()).await.unwrap().unwrap();
+        assert_eq!(req.signature, cmd);
+        reply.send(PermissionResolution::Denied { reason: None }).unwrap();
+        assert!(call.await.unwrap().is_error);
+    }
+}
+
 async fn permission_flow(allow: bool) {
     let mut h = harness();
     h.env.decide("cargo publish", PolicyDecision::Ask { reason: "publishes a crate".into(), signature: "cargo publish".into() });
@@ -487,6 +511,8 @@ async fn invoke_tool_collaboration_and_index() {
     assert!(!out.is_error, "{}", out.output);
     let out = invoke_tool(env, &ctx, "read_channel", json!({"channel": "#tasks", "thread": "port parser"})).await;
     assert!(out.output.contains("you: parser API changed"), "{}", out.output);
+    let by_title = invoke_tool(env, &ctx, "read_channel", json!({"channel": "Port parser"})).await;
+    assert!(by_title.output.contains("tasks / \"port parser\"") && by_title.output.contains("you: parser API changed"), "a post named as the channel: {}", by_title.output);
     let out = invoke_tool(env, &ctx, "read_channel", json!({"channel": "tasks"})).await;
     assert!(out.is_error && out.output.contains("forum"));
     let out = invoke_tool(env, &ctx, "read_channel", json!({"channel": "nope"})).await;
