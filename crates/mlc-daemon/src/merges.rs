@@ -546,7 +546,7 @@ pub(crate) enum Brought {
     /// Both are on the worker's branch now, without a decision.
     Combined,
     /// Files were changed on both sides: the merge waits for the worker, who has not been told yet.
-    Waits(PendingMerge),
+    Waits(Box<PendingMerge>),
 }
 
 /// Merge the orchestrator's branch `from` into the branch of its worker, who combines the two ([`crate::workflow`]).
@@ -562,7 +562,7 @@ pub(crate) async fn bring(core: &Arc<Core>, worker: &AgentInfo, from: &str, mess
         let change = m.theirs;
         keep_note(core, &m.id, &worker.branch, change)?;
         core.publish(Event::MergePending { category: worker.category, merge: m.clone() });
-        return Ok((Brought::Waits(m), change));
+        return Ok((Brought::Waits(Box::new(m)), change));
     }
     let Some((_, after)) = ran.moved else { return Ok((Brought::Nothing, change)) };
     if let Some(rt) = core.agent_rt(worker.id).filter(|rt| rt.handle.is_alive()) {

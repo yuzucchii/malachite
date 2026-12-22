@@ -484,6 +484,10 @@ async fn tidy(core: &Arc<Core>, live: &Live) -> bool {
 
 /// The merge that waits is no longer waited for. It stays open in the project, and the report has to say so.
 pub(super) fn leave_merge(r: &mut Record) {
+    if r.status.state.is_finished() {
+        REFUSED.lock().retain(|(w, ..)| *w != r.status.id);
+        BEHIND.lock().retain(|(w, ..)| *w != r.status.id);
+    }
     if let Some(m) = r.merge.take() {
         r.left_merges.push(LeftMerge { task: m.task, id: m.id });
     }
