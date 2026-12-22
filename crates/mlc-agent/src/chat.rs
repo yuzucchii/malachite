@@ -761,6 +761,7 @@ pub(crate) fn finish_turn_status(core: &Core, w: &mut MessageWriter, usage: Usag
         MessageStatus::Failed { error } => AgentState::Failed { error: error.clone() },
         _ => AgentState::Idle,
     };
+    core.shared.begun.store(false, std::sync::atomic::Ordering::SeqCst);
     // Update the snapshot first so observers of `MessageFinished` see the final state.
     let info = {
         let mut info = core.shared.info.lock();

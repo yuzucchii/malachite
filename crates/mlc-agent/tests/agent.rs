@@ -325,6 +325,60 @@ async fn stop_during_permission_wait() {
     assert!(h.env.exec_log.lock().is_empty());
 }
 
+/// The owner stops an agent that waits for a permission: the prompt is closed with a denial right after the cancel. The
+/// cancel counts first, so its model is not asked what to do about the denial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_denial_after_a_cancel_asks_the_model_nothing() {
+    for _ in 0..20 {
+        let mut h = harness();
+        h.env.decide("make", PolicyDecision::Ask { reason: "unknown".into(), signature: "make".into() });
+        let chat = Arc::new(ScriptedChat::new(vec![vec![tool_call("c1", "bash", json!({"command": "make deploy"})), done(StopReason::ToolUse)], vec![done(StopReason::EndTurn)]]));
+        let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
+        agent.user_message("deploy");
+        let (_, reply) = h.perms.recv().await.unwrap();
+        assert!(agent.cancel());
+        let _ = reply.send(PermissionResolution::Denied { reason: Some("stopped".into()) });
+        assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Cancelled);
+        assert_eq!(chat.requests.lock().unwrap().len(), 1);
+        agent.stop().await;
+    }
+}
+
+/// From the moment a message is handed over until its turn ends the agent never looks idle: whoever turns idle agents
+/// off (the online cap, a workflow) would cut the turn. After it, it is at rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_agent_with_a_message_never_looks_idle_before_its_turn_ends() {
+    let mut h = harness();
+    let agent = spawn_agent(h.info.clone(), Backend::Chat(Arc::new(ScriptedChat::echo())), h.env.clone());
+    for i in 0..200 {
+        assert!(agent.at_rest() && !agent.has_pending_input());
+        let turn = agent.turn();
+        agent.user_message(format!("message {i}"));
+        let looks = {
+            let agent = agent.clone();
+            std::thread::spawn(move || {
+                let mut n = 0u32;
+                loop {
+                    // The state first, as those who ask do.
+                    let idle = agent.info().state == AgentState::Idle;
+                    let pending = agent.has_pending_input();
+                    // Its turn was the next one: over once the state reads idle with that turn counted.
+                    if idle && !pending {
+                        return (n, agent.turn());
+                    }
+                    n += 1;
+                }
+            })
+        };
+        assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+        assert_eq!(looks.join().unwrap().1, turn + 1, "it looked idle before its turn began");
+        while !agent.at_rest() {
+            tokio::task::yield_now().await;
+        }
+    }
+    agent.stop().await;
+}
+
 #[tokio::test]
 async fn compaction_trigger() {
     let mut h = harness();

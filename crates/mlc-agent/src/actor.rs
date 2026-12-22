@@ -103,6 +103,11 @@ pub(crate) struct Shared {
     pub resident: AtomicBool,
     /// Inputs sent to the mailbox that no turn has taken yet.
     pub pending: AtomicUsize,
+    /// A turn has taken its input and has not ended. Set before the input
+    /// stops counting as waiting and cleared before the state reads idle
+    /// again, so whoever reads the state and then this never sees rest in
+    /// between.
+    pub begun: AtomicBool,
     /// Stops the running turn (`None` when idle).
     pub cancel: Mutex<Option<CancelToken>>,
 }
@@ -141,12 +146,13 @@ impl AgentHandle {
         }
         ok
     }
-    /// The agent is about to be busy, or still is, even while its state reads
-    /// idle: a message waits (in its mailbox or queue), a turn has taken one
-    /// and is being prepared, or a turn ends and its finish summary is on its
-    /// way. False only when the agent rests: it can be stopped without cutting
-    /// anything.
-    pub fn has_pending_input(&self) -> bool { self.queued() || self.shared.task.lock().is_some() }
+    /// The agent has something to do, even while its state still reads idle: a
+    /// message waits (in its mailbox or queue), or a turn has taken one (it may
+    /// only be being prepared). Stopping it now would cut that.
+    pub fn has_pending_input(&self) -> bool { self.queued() || self.shared.begun.load(Ordering::SeqCst) }
+    /// Nothing waits, runs or ends. Between the end of a turn (its state reads
+    /// idle) and this, the finish summary of a task is posted.
+    pub fn at_rest(&self) -> bool { !self.queued() && self.shared.task.lock().is_none() }
     /// A message no turn has taken yet waits in its mailbox or queue.
     pub fn queued(&self) -> bool { self.shared.pending.load(Ordering::SeqCst) > 0 }
     /// Forward a human message.
@@ -215,6 +221,7 @@ pub fn spawn_agent_with(mut info: AgentInfo, backend: Backend, env: Arc<dyn Agen
         last_active_ms: AtomicU64::new(mlc_protocol::now_ms()),
         resident: AtomicBool::new(resident),
         pending: AtomicUsize::new(0),
+        begun: AtomicBool::new(false),
         cancel: Mutex::new(None),
     });
     let kind = match backend {
@@ -389,6 +396,9 @@ fn runner_idle_stop(r: Option<&Runner>) -> Option<Duration> {
 }
 
 pub(crate) fn set_state(shared: &Shared, env: &dyn AgentEnv, state: AgentState) {
+    if state.lifecycle() != mlc_protocol::lifecycle::Lifecycle::Busy {
+        shared.begun.store(false, Ordering::SeqCst);
+    }
     let info = {
         let mut info = shared.info.lock();
         if info.state == state { return; }
@@ -496,7 +506,8 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
                 *shared.task.lock() = Some(task_label(&input.text));
                 *shared.input.lock() = input.message;
                 shared.turns.fetch_add(1, Ordering::SeqCst);
-                // After the turn is noted: there is no moment at which the input neither waits nor runs.
+                // In this order: there is no moment at which the input neither waits nor runs.
+                shared.begun.store(true, Ordering::SeqCst);
                 take_pending(&shared);
                 if input.author == Author::System
                     && let Some(message) = input.message
@@ -519,6 +530,7 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
                 let mut r = r;
                 running = None;
                 token = None;
+                shared.begun.store(false, Ordering::SeqCst);
                 *shared.cancel.lock() = None;
                 let finish = shared.finish.lock().take();
                 if let Some(summary) = finish {
