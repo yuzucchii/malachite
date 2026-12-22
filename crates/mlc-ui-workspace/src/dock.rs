@@ -145,6 +145,20 @@ fn glyph(icon: impl Into<SharedString>, size: f32) -> gpui::Div {
         .child(icon)
 }
 
+/// What goes behind a popup of the dock (the view launcher, the view switcher, the header editor): the dim, and over it a
+/// layer that occludes the whole window. The dim alone is only paint: the wheel would still scroll the widgets and the
+/// dock behind it, the pointer would light them up, and the press that closes the popup would also press what is there
+/// (the title that opened the popup would open it again). The popup closes itself on a press outside it, which
+/// `on_mouse_down_out` tells from where the press is, not from what it hits.
+fn backdrop(window: &Window) -> [AnyElement; 2] {
+    let size = window.viewport_size();
+    let layer = anchored()
+        .position_mode(gpui::AnchoredPositionMode::Window)
+        .position(gpui::point(px(0.), px(0.)))
+        .child(div().occlude().w(size.width).h(size.height));
+    [mlc_ui_theme::frost(7, None), deferred(layer).priority(7).into_any_element()]
+}
+
 /// Floating tab shown while dragging a [`WidgetDrag`].
 pub struct TabGhost {
     title: SharedString,

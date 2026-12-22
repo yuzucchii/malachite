@@ -447,7 +447,7 @@ impl Dock {
             .absolute()
             .top(px(46.))
             .left(px(10.))
-            .child(mlc_ui_theme::frost(7, None))
+            .children(backdrop(window))
             .child(deferred(anchored().snap_to_window_with_margin(px(10.)).child(menu)).priority(9))
             .into_any_element()
     }

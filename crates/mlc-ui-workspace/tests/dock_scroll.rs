@@ -2,7 +2,9 @@
 //!
 //! * the dock's viewport, which scrolls when the window is smaller than the layout's minimum. It is the OUTER container of
 //!   every widget there is, so it must only move when what is under the pointer does not;
-//! * the tab strip of a header, which a vertical wheel pans.
+//! * the tab strip of a header, which a vertical wheel pans;
+//! * the lists of the dock's popups (the view launcher, the view switcher, the header editor). A popup dims the window and
+//!   is modal: neither the wheel nor a press nor the pointer gets through to what it dims.
 //!
 //! The widgets here scroll the way real ones do: a `div`, a `uniform_list`, a `gpui::list` (the chat), a box inside a page.
 
@@ -12,9 +14,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    App, AppContext as _, Bounds, Context, InteractiveElement as _, IntoElement, ListAlignment, ListState, ParentElement as _, Pixels,
-    Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, TestAppContext, UniformListScrollHandle, Window,
-    div, list, px, size, uniform_list,
+    App, AppContext as _, Bounds, Context, InteractiveElement as _, IntoElement, ListAlignment, ListState, Modifiers, MouseButton,
+    ParentElement as _, Pixels, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, TestAppContext,
+    UniformListScrollHandle, Window, div, list, point, px, size, uniform_list,
 };
 use mlc_ui_scroll::scene::{pause, swipe, wheel};
 use mlc_ui_scroll::{ListScrollExt, ScrollExt, UniformListScrollExt};
@@ -22,7 +24,7 @@ use mlc_ui_workspace::{
     AnyWidget, Axis, KindTraits, LayoutSnapshot, PlacementStyle, TreeSnapshot, Widget, WidgetRegistry, WidgetSnapshot,
 };
 use serde_json::{Value, json};
-use support::{Fixture, setup};
+use support::{Fixture, cmd, setup};
 
 /// Every scroll container of this crate takes part in scroll arbitration (docs/specs/scroll.md).
 #[test]
@@ -190,6 +192,16 @@ fn drawn(f: &mut Fixture, selector: &str) -> Bounds<Pixels> {
 fn centre(f: &mut Fixture, selector: &str) -> (f32, f32) {
     let c = drawn(f, selector).center();
     (f32::from(c.x), f32::from(c.y))
+}
+
+fn click(f: &mut Fixture, (x, y): (f32, f32)) {
+    f.vcx.simulate_click(point(px(x), px(y)), Modifiers::none());
+    f.vcx.run_until_parked();
+}
+
+fn point_at(f: &mut Fixture, (x, y): (f32, f32)) {
+    f.vcx.simulate_mouse_move(point(px(x), px(y)), None::<MouseButton>, Modifiers::none());
+    f.vcx.run_until_parked();
 }
 
 // ── a widget in a dock that scrolls ────────────────────────────────────────────────────────────────────
@@ -361,6 +373,168 @@ fn a_header_with_room_for_its_tabs_leaves_the_wheel_to_the_dock(cx: &mut TestApp
         assert_eq!((dock_at(&mut f), at(&mut f, "area")), ((0., -5. * (step + 1) as f32), 0.), "over {spot:?}");
         pause(f.vcx);
     }
+}
+
+// ── popups ─────────────────────────────────────────────────────────────────────────────────────────────
+
+/// Opens the launcher (which lists more kinds than fit), the switcher or the header editor of the first pane and returns
+/// something in its list to watch.
+fn open_popup(f: &mut Fixture, popup: &str) -> &'static str {
+    match popup {
+        "launcher" => {
+            f.keys(&cmd("t"));
+            assert!(f.launcher_open());
+            "dock-launcher-row:Kind 00"
+        }
+        "switcher" => {
+            let heading = centre(f, "dock-tab:tab 0");
+            click(f, heading);
+            assert!(f.launcher_open());
+            "dock-launcher-row:tab 0"
+        }
+        _ => {
+            let pane = f.pane_ids()[0];
+            assert!(f.update(|d, window, cx| d.open_header_editor(pane, window, cx)));
+            "dock-editor:show:drag_grip"
+        }
+    }
+}
+
+fn popup_open(f: &mut Fixture) -> bool {
+    f.read(|d, _| d.launcher_is_open() || d.header_editor_pane().is_some())
+}
+
+/// A window that is too low for its two panes, with a group of twelve tabs in the first (its title opens the switcher).
+fn popup_dock(cx: &mut TestAppContext) -> Fixture<'_> {
+    let names: Vec<String> = (0..12).map(|i| format!("tab {i}")).collect();
+    let group: Vec<(&str, &str)> = names.iter().map(|name| ("still", name.as_str())).collect();
+    let root = TreeSnapshot::split(Axis::Vertical, vec![(0.5, tabs(&group)), (0.5, tabs(&[("area", "area")]))]);
+    let f = dock(cx, root, 700., 420.);
+    f.vcx.update(|_, cx| {
+        // The launcher lists the kinds in the order they were registered: these come first in a fresh registry.
+        let mut fresh = WidgetRegistry::default();
+        for i in 0..30 {
+            let kind: SharedString = format!("kind-{i:02}").into();
+            let name = kind.clone();
+            fresh.register(kind, format!("Kind {i:02}"), move |state, _, cx| AnyWidget::new(cx.new(|_| Page::new(name.clone(), &state))));
+        }
+        for kind in KINDS {
+            let traits = KindTraits { min_size: Some((MIN, MIN)), ..Default::default() };
+            fresh.register_with(kind, kind, traits, move |state, _, cx| AnyWidget::new(cx.new(|_| Page::new(kind.into(), &state))));
+        }
+        cx.set_global(fresh);
+    });
+    f
+}
+
+/// The list of a popup scrolls, alone. At its end, and beside the popup, the wheel moves nothing: neither a widget nor the
+/// dock scrolls behind the dim.
+#[gpui::test]
+fn a_popup_scrolls_its_own_list_and_nothing_behind_it(cx: &mut TestAppContext) {
+    for popup in ["launcher", "switcher", "editor"] {
+        let mut f = popup_dock(cx);
+        // The second pane (the one with a list) is under the lower part of the window.
+        let behind = |f: &mut Fixture| (at(f, "area"), dock_at(f));
+        let row = open_popup(&mut f, popup);
+        let start = drawn(&mut f, row);
+        let (x, y) = (f32::from(start.center().x), f32::from(start.center().y) + 60.);
+        f.vcx.simulate_event(wheel(x, y, -10.));
+        assert_eq!(drawn(&mut f, row).top(), start.top() - px(10.), "{popup}: the wheel scrolls its list");
+        assert_eq!(behind(&mut f), (0., (0., 0.)), "{popup}: and nothing else");
+        for _ in 0..60 {
+            f.vcx.simulate_event(wheel(x, y, -60.));
+        }
+        pause(f.vcx);
+        for _ in 0..3 {
+            f.vcx.simulate_event(wheel(x, y, -60.));
+        }
+        assert_eq!(behind(&mut f), (0., (0., 0.)), "{popup}: not at the end of its list either");
+
+        // Beside it: over the header, the first widget, the list of the second one.
+        for spot in [(680., 25.), (690., 150.), (690., 400.)] {
+            pause(f.vcx);
+            f.vcx.simulate_event(wheel(spot.0, spot.1, -60.));
+            f.vcx.simulate_event(swipe(spot.0, spot.1, -60.));
+            assert_eq!(behind(&mut f), (0., (0., 0.)), "{popup}: the wheel at {spot:?} went through the dim");
+        }
+        assert!(popup_open(&mut f), "{popup}: the wheel does not close it");
+
+        // Closed, the page is itself again.
+        f.keys("escape");
+        assert!(!popup_open(&mut f));
+        pause(f.vcx);
+        f.vcx.simulate_event(wheel(690., 400., -30.));
+        assert_eq!(behind(&mut f), (-30., (0., 0.)), "{popup}: the widget scrolls again once it is closed");
+    }
+}
+
+/// A press outside a popup closes it and does nothing else, and what is dimmed does not light up under the pointer.
+#[gpui::test]
+fn the_press_that_closes_a_popup_presses_nothing_behind_it(cx: &mut TestAppContext) {
+    for popup in ["launcher", "switcher", "editor"] {
+        let mut f = popup_dock(cx);
+        let spot = (690., 200.);
+        open_popup(&mut f, popup);
+        let state = |f: &mut Fixture| page(f, "tab 0", |p| (p.clicks.get(), p.hovered.get()));
+        point_at(&mut f, spot);
+        assert_eq!(state(&mut f), (0, false), "{popup}: the button behind the dim does not see the pointer");
+        click(&mut f, spot);
+        assert!(!popup_open(&mut f), "{popup}: a press outside closes it");
+        assert_eq!(state(&mut f).0, 0, "{popup}: and is not a click on the button behind it");
+        click(&mut f, spot);
+        assert_eq!(state(&mut f).0, 1, "{popup}: the next one is");
+        point_at(&mut f, (spot.0, spot.1 + 5.));
+        assert!(state(&mut f).1, "{popup}: and the button sees the pointer again");
+    }
+}
+
+/// The control that opens a popup also closes it.
+#[gpui::test]
+fn pressing_the_title_or_the_caret_again_closes_the_popup(cx: &mut TestAppContext) {
+    // The title of a group: the switcher.
+    let mut f = popup_dock(cx);
+    let title = centre(&mut f, "dock-tab:tab 0");
+    for round in 0..3 {
+        click(&mut f, title);
+        assert!(f.launcher_open(), "round {round}: the title opens the switcher");
+        click(&mut f, title);
+        assert!(!f.launcher_open(), "round {round}: and closes it");
+    }
+    // The title of a single view: the launcher.
+    let mut f = pair(cx, Axis::Horizontal, ["still", "area"], 900., 600.);
+    let title = centre(&mut f, "dock-tab:still");
+    click(&mut f, title);
+    assert!(f.launcher_open());
+    click(&mut f, title);
+    assert!(!f.launcher_open(), "the launcher closes too");
+    // The caret after a strip of tabs.
+    let mut f = dock(cx, tabs(&[("still", "one"), ("still", "two")]), 900., 600.);
+    let pane = f.pane_ids()[0].0;
+    let caret = centre(&mut f, &format!("dock-open:{pane}"));
+    click(&mut f, caret);
+    assert!(f.launcher_open());
+    click(&mut f, caret);
+    assert!(!f.launcher_open(), "and from the caret");
+}
+
+/// The popup itself takes the pointer: a row lights up under it, a click performs it, also after the list scrolled.
+#[gpui::test]
+fn the_rows_of_the_launcher_take_the_pointer_and_clicks(cx: &mut TestAppContext) {
+    let mut f = popup_dock(cx);
+    let shown = |f: &mut Fixture| f.read(|d, cx| d.active_widget().map(|w| w.kind(cx).to_string()));
+    f.keys(&cmd("t"));
+    let row = centre(&mut f, "dock-launcher-row:Kind 03");
+    point_at(&mut f, row);
+    f.keys("enter");
+    assert_eq!(shown(&mut f).as_deref(), Some("kind-03"), "Enter performs the row under the pointer");
+
+    f.keys(&cmd("t"));
+    let row = centre(&mut f, "dock-launcher-row:Kind 04");
+    f.vcx.simulate_event(wheel(row.0, row.1, -400.));
+    let far = centre(&mut f, "dock-launcher-row:Kind 12");
+    click(&mut f, far);
+    assert!(!f.launcher_open());
+    assert_eq!(shown(&mut f).as_deref(), Some("kind-12"), "a click performs a row that was scrolled to");
 }
 
 // ── whatever happens ───────────────────────────────────────────────────────────────────────────────────
