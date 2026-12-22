@@ -29,12 +29,16 @@ pub(super) struct EffortUi {
     changes: u64,
     /// Where the slider or the chip is in this frame: the popover hangs from it.
     pub(super) anchor: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// Cancel of the question, else the chip's panel.
     focus: FocusHandle,
 }
 
+/// How long the keyboard rests on a level before it is stored: the arrows pass through the levels between.
+const KEYS_REST: std::time::Duration = std::time::Duration::from_millis(400);
+
 impl EffortUi {
     pub(super) fn new(cx: &mut Context<ChatWidget>) -> Self {
-        Self { open: false, asking: None, dont_ask: false, pending: None, changes: 0, anchor: Default::default(), focus: cx.focus_handle() }
+        Self { open: false, asking: None, dont_ask: false, pending: None, changes: 0, anchor: Default::default(), focus: cx.focus_handle().tab_stop(true) }
     }
 
     /// The chip's slider or the question is shown.
@@ -111,7 +115,7 @@ impl EffortView {
         let width = |text: &str| text_width(text, cx.theme().metrics.text_sm, FontWeight::MEDIUM, window).ceil();
         let word = width(self.word());
         let name = self.options.iter().map(|o| width(o.label)).fold(word, |widest, w| widest.max(w));
-        let track = EffortSlider::least_width(self.options.len()).max(px(110.));
+        let track = EffortSlider::least_width(self.options.len()).max(px(132.));
         EffortWidths { icon: px(32.), word: px(4.) + word, slider: name + px(NAME_GAP) + track, name }
     }
 }
@@ -172,7 +176,7 @@ impl ChatWidget {
         let disabled = if !s.connection.is_connected() {
             Some("Not connected")
         } else if !s.can(ManageAction::UpdateAgent) {
-            Some("Changing the reasoning effort isn't available yet")
+            Some("Update mlcd to change this")
         } else {
             None
         };
@@ -199,6 +203,7 @@ impl ChatWidget {
         let (word, burns) = (v.word(), v.burns());
         if form == EffortForm::Slider {
             let name = div()
+                .id("effort-name")
                 .flex_none()
                 .w(widths.name)
                 .text_right()
@@ -206,6 +211,7 @@ impl ChatWidget {
                 .text_size(t.metrics.text_sm)
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if burns { c.warning } else { c.text_muted })
+                .when(show_tips && v.selected().is_none(), |d| d.tooltip(Tooltip::text("The model's own default")))
                 .child(word);
             return place
                 .child(
@@ -221,8 +227,7 @@ impl ChatWidget {
         }
         let open = self.compose.effort.is_open();
         let glyph = if burns { flame().text_color(c.warning) } else { icon(ic::BRAIN) };
-        let chip = control("effort-chip", format!("Change the effort · {word}"), cx)
-            .debug_selector(|| "chat-effort".into())
+        let chip = control("chat-effort-chip", format!("Change the effort · {word}"), cx)
             .px(px(6.))
             .gap(px(4.))
             .justify_start()
@@ -284,7 +289,9 @@ impl ChatWidget {
                 return;
             }
         }
-        self.store_effort(id, effort, cx);
+        // A click is meant; a key may only pass this level.
+        let rest = w.last_input_was_keyboard() && !is_pragma(effort.as_deref());
+        self.store_effort(id, effort, rest, cx);
     }
 
     /// "Turn on Pragma".
@@ -305,16 +312,25 @@ impl ChatWidget {
             })
             .detach();
         }
-        self.store_effort(id, Some(pragma::PRAGMA.into()), cx);
+        self.store_effort(id, Some(pragma::PRAGMA.into()), false, cx);
     }
 
-    fn store_effort(&mut self, id: AgentId, effort: Option<String>, cx: &mut Context<Self>) {
+    /// Show `effort` and store it, with `rest` only once no other choice followed for [`KEYS_REST`].
+    fn store_effort(&mut self, id: AgentId, effort: Option<String>, rest: bool, cx: &mut Context<Self>) {
         let ui = &mut self.compose.effort;
         ui.changes += 1;
         let change = ui.changes;
         ui.pending = Some((id, change, effort.clone()));
-        let task = self.store.update(cx, |s, cx| s.set_effort(id, effort, cx));
         cx.spawn(async move |this, cx| {
+            if rest {
+                cx.background_executor().timer(KEYS_REST).await;
+            }
+            let task = this.update(cx, |this, cx| {
+                // Another choice for the same agent came during the rest: that one is stored.
+                let passed = rest && this.compose.effort.pending.as_ref().is_some_and(|(a, n, _)| *a == id && *n != change);
+                (!passed).then(|| this.store.update(cx, |s, cx| s.set_effort(id, effort, cx)))
+            });
+            let Ok(Some(task)) = task else { return };
             let res = task.await;
             let _ = this.update(cx, |this, cx| {
                 // A later change is still on its way: the thumb stays with that one.
@@ -354,7 +370,7 @@ impl ChatWidget {
         let mut panel = column()
             .id("effort-panel")
             .debug_selector(|| "effort-panel".into())
-            .track_focus(&ui.focus)
+            .when(!view.asking, |d| d.track_focus(&ui.focus))
             .tab_group()
             .role(Role::Dialog)
             .aria_label(label)
@@ -412,7 +428,14 @@ impl ChatWidget {
                             cx.notify();
                         })))
                         .child(space())
-                        .child(Button::ghost("pragma-cancel", PragmaTerms::CANCEL).on_click(cx.listener(|this, _, w, cx| this.close_effort(w, cx))))
+                        // The keyboard starts here: Return never switches Pragma on by itself.
+                        .child(
+                            control("pragma-cancel", PragmaTerms::CANCEL, cx)
+                                .track_focus(&ui.focus)
+                                .px(px(10.))
+                                .child(PragmaTerms::CANCEL)
+                                .on_click(cx.listener(|this, _: &ClickEvent, w, cx| this.close_effort(w, cx))),
+                        )
                         .child(Button::primary("pragma-accept", PragmaTerms::ACCEPT).on_click(cx.listener(|this, _, w, cx| this.accept_pragma(w, cx)))),
                 );
         }

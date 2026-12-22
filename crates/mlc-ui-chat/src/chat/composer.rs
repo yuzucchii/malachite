@@ -2241,13 +2241,13 @@ impl ChatWidget {
             let tokens = tokens.as_ref().map_or(px(0.), |text| text_width(text, sm, FontWeight::NORMAL, window) + gap);
             let mode = mode.map_or(px(0.), |(_, name)| name);
             let mut room = pane.width - side * 2. - px(2.) - always;
-            // The slider when the names of the mode and the model still fit beside it, else the chip with the level's
-            // name, else its icon.
+            // The slider before the mode's name and the token count, which go first; else the chip with the level's name,
+            // else its icon.
             let mut form = effort::EffortForm::Icon;
             if let Some((_, e)) = &effort {
-                if e.slider - e.icon + mode + model_more <= room {
+                if e.slider - e.icon <= room {
                     form = effort::EffortForm::Slider;
-                    // The model's name keeps its place too: the token count goes first.
+                    // The rest of the model's name comes before them too.
                     room -= e.slider - e.icon + model_more;
                 } else if e.word <= room {
                     form = effort::EffortForm::Word;
