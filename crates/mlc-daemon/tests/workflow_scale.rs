@@ -11,7 +11,7 @@ use mlc_daemon::usage::testing;
 use mlc_daemon::{Daemon, DaemonConfig, DaemonHandle};
 use mlc_llm::{Backend, ChatBackend, ChatEvent, ChatRequest, Content, LlmError, LlmResult, Role, StopReason};
 use mlc_protocol::tuning::settings;
-use mlc_protocol::usage::HoldReason;
+use mlc_protocol::usage::{HoldReason, LimitStatus, UsageMeter, UsageWindow};
 use mlc_protocol::*;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -660,6 +660,30 @@ async fn a_usage_limit_is_waited_out_without_a_request_or_a_new_agent() {
     let line: Vec<(&str, i64, i64)> = w.phases[1].tasks.iter().map(|t| (t.name.as_str(), t.started_ms.unwrap() as i64 - reset_ms as i64, t.finished_ms.unwrap() as i64 - reset_ms as i64)).collect();
     eprintln!("after the reset: {resumed:?}; started and finished (ms after the reset): {line:?}");
     assert!(resumed < Duration::from_secs(15), "three waiting workers took {resumed:?} to go on after the reset: finished agents that are off are waited for too");
+    r.nothing_left().await;
+}
+
+/// The provider resets the limit days early: the workflow goes on as soon as a reading of the account says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_workflow_goes_on_at_once_when_the_limit_is_reset_early() {
+    let swarm = Swarm::new();
+    let tasks = names("w", 0, 3);
+    *swarm.pace.lock() = Duration::from_millis(100);
+    swarm.fault(&tasks[0], &[Fault::Limit((96 * HOUR) as u64)]);
+    let r = Run::start(swarm.clone(), 0).await;
+    r.room_for(8).await;
+    let boss = r.boss("boss").await;
+    swarm.plan("early", plan("early", std::slice::from_ref(&tasks)));
+    r.send(&boss, "run plan early").await;
+    let mut peak = Peak::default();
+    r.until("the wait for the limit", &mut peak, async |r| r.workflow("early").await.is_some_and(|w| w.waiting.is_some_and(|w| w.kind == WaitKind::Limit))).await;
+    let week = UsageWindow { used_pct: Some(0.0), ..UsageWindow::new("seven_day", LimitStatus::Allowed) };
+    testing::record_meter(&r.d, boss.id, UsageMeter::Windows { windows: vec![week] }).await;
+    let reset = Instant::now();
+    let (w, _) = r.ended(&boss, "early").await;
+    assert!(reset.elapsed() < Duration::from_secs(20), "it took {:?}", reset.elapsed());
+    all_done(&w, 3);
+    has_exactly(&boss, "early", &tasks);
     r.nothing_left().await;
 }
 
