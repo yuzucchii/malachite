@@ -96,11 +96,9 @@
 //! The other half of latching: a flick of a page carries the content under a pointer that does not move, and an
 //! inner box that slides under it would take the rest of the flick away from the page. So a container that moves
 //! while another one owns the gesture **and the pointer is where it was** (within [`POINTER_SLACK`]) is *refused*:
-//! its own move is undone once the owner takes the event, when the probe can undo it (a `ScrollHandle` or
-//! `UniformListScrollHandle`, or a custom probe given [`ScrollProbe::restoring`]), the event goes on to the owner,
-//! and the page keeps scrolling. If the owner does not take it (it left the tree, or the pointer is not over it),
-//! nothing is undone. Moving
-//! the pointer, pausing for [`LATCH_GAP`] or starting a new gesture hands the next event to whatever is under the
+//! its own move is undone once the owner takes the event, when the probe can undo it (every handle can, a custom probe
+//! if given [`ScrollProbe::restoring`]), the event goes on to the owner, and the page keeps scrolling. An owner that
+//! left the tree, or that the pointer is not over, has let go before anyone is asked. Moving the pointer, pausing for [`LATCH_GAP`] or starting a new gesture hands the next event to whatever is under the
 //! pointer.
 //!
 //! The decision logic is the pure state machine [`ScrollLatch`], tested without a window. A latch that outlived
@@ -135,10 +133,9 @@
 //!   it (an unwrapped outer one is not moved), but an unwrapped inner one inside a wrapped outer one still scrolls
 //!   both. Wrap every one; the way to forget is closed by a lint (see `docs/specs/scroll.md`).
 //! * A pointer that moves onto another scroller in the middle of a gesture hands the gesture over to it.
-//! * A `gpui::list` (or a custom scroller without [`ScrollProbe::restoring`]) that slides under a parked pointer
-//!   cannot be put back: the page keeps the gesture, and that container scrolls along with it, as it would
-//!   without a guard. For the same reason a `gpui::list` moves by the vertical jitter (a pixel or two) of a sideways
-//!   swipe that pans what is behind it.
+//! * A custom scroller without [`ScrollProbe::restoring`] that slides under a parked pointer cannot be put back: the page
+//!   keeps the gesture, and that container scrolls along with it, as it would without a guard. For the same reason it
+//!   keeps the vertical jitter (a pixel or two) of a sideways swipe that pans what is behind it.
 //! * A custom element that occludes itself never owns a gesture, unless its prepaint state is an `Option<Hitbox>` like a
 //!   `div`'s. Put `.occlude()` on a wrapper around it.
 //! * A wheel that never pauses for [`LATCH_GAP`] stays with the container that owns it, like a browser's.

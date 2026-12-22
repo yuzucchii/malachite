@@ -125,12 +125,17 @@ construction.
 
 A refused container has already moved (its own listener ran before the guard). The refusal is **provisional**: the
 guard records the container, and when the owner then consumes the same event it puts the refused containers back
-(`ScrollHandle`, `UniformListScrollHandle`, or `ScrollProbe::restoring(..)`) within the same dispatch, so no frame
-ever shows the move. If nobody consumes the event (the owner left the tree, or the pointer is not over it any more)
-the move stands: an event is never lost to a latch whose owner is gone
-(`an_owner_that_left_the_tree_does_not_swallow_the_events_of_the_container_behind_it`; undoing at once lost them).
-A `ListState` cannot be restored exactly, and a custom probe cannot unless given a restore: those containers scroll
-along with the page, as they would without a guard (§9).
+(`ScrollHandle`, `UniformListScrollHandle`, `ListState`, or `ScrollProbe::restoring(..)`) within the same dispatch, so
+no frame ever shows the move. If nobody consumes the event the move stands.
+A `ListState` is restored with `set_offset_from_scrollbar`, which writes the number the probe reads and takes hold of the
+tail again if the list was at its end. A custom probe without a restore scrolls along with the page, as it would without
+a guard (§9).
+
+An owner that is not there does not hold the gesture. Every guard hears the capture phase before the first one is asked, and
+the owner reports itself there if it is drawn and under the pointer. If it did not (it closed, a virtualized list dropped
+its row, something covers it), the latch is released before the first verdict (`ScrollLatch::release`), and the innermost
+container that moved consumes the event and owns the gesture. Otherwise every container that moved would be refused, nobody
+would consume, and all their moves would stand.
 
 An owner is alive while `now - last < LATCH_GAP`; every decision starts by dropping a dead one, so there is no timer
 and no other way for a latch to survive. **Invariant: a latch never outlives `LATCH_GAP` of silence.** Only the
@@ -215,8 +220,8 @@ Then
 
 * a container **moves** along that axis only, and only for an event that points that way too. GPUI has applied the event by
   then (its listener runs first), so the guard puts back the part that does not count: a pixel sideways in a flick down, or
-  the whole move of a container that goes up and down for a swipe to the side. (A `gpui::list` without a `restoring` probe
-  keeps the pixel; it does not count either way.) `wheel_pans` containers take everything;
+  the whole move of a container that goes up and down for a swipe to the side. (A custom probe without a restore keeps the
+  pixel; it does not count either way.) `wheel_pans` containers take everything;
 * a container **owns** the gesture for that axis: when the gesture turns, the owner lets go (`ScrollLatch::along`).
 
 `restrict_scroll_to_axis` is not used.
@@ -409,10 +414,10 @@ Move a container by hand (`set_offset`) and redraw before the next event so the 
   follows the pointer, §3.3). macOS delivers momentum events at the *current* pointer position, so the momentum of a
   flick follows a pointer that moved. A pointer that drifts by less than `POINTER_SLACK` between two events does not
   count as moved.
-* A `gpui::list`, or a custom scroller without `restoring`, that slides under a parked pointer cannot be put back:
-  the page keeps the gesture (it is not stolen) and that container scrolls along with it, as without a guard.
-  Inner `div` scrollers and `uniform_list`s, which is nearly every case, are restored exactly. For the same reason a
-  `gpui::list` moves by the vertical jitter (a pixel or two) of a sideways swipe that pans what is behind it.
+* A custom scroller without `restoring` that slides under a parked pointer cannot be put back: the page keeps the gesture
+  (it is not stolen) and that container scrolls along with it, as without a guard. For the same reason it keeps the
+  vertical jitter (a pixel or two) of a sideways swipe that pans what is behind it. `div` scrollers, `uniform_list`s and
+  `gpui::list`s are restored.
 * A custom element that occludes itself never owns a gesture, unless its prepaint state is an `Option<Hitbox>` like a
   `div`'s: put `.occlude()` on a wrapper around it.
 * A wheel that never pauses for `LATCH_GAP` stays with the container that owns it, as in a browser.

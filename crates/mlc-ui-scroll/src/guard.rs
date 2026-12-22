@@ -67,9 +67,8 @@ impl ScrollProbe {
     /// The guard uses it when a container scrolled only because the page moved under a parked pointer (a flick of
     /// the page carried an inner box under the pointer, and the inner box's own listener moved it): the move is
     /// undone (once the page, the owner of the gesture, takes the event), so the box stays put and the page goes on
-    /// scrolling. A `ScrollHandle` or `UniformListScrollHandle` probe restores itself; a `ListState` cannot be
-    /// restored exactly (its follow-tail state is not part of the position), and a custom probe is restored only if
-    /// given this. A container that cannot be restored is left where its own listener put it: it scrolls along with
+    /// scrolling. A `ScrollHandle`, `UniformListScrollHandle` or `ListState` probe restores itself; a custom probe is
+    /// restored only if given this. A container that cannot be restored is left where its own listener put it: it scrolls along with
     /// the page, as it would without a guard.
     pub fn restoring(mut self, restore: impl Fn(Point<Pixels>, &mut App) + 'static) -> Self {
         self.restore = Some(Rc::new(restore));
@@ -90,7 +89,10 @@ impl ScrollProbe {
         match (&self.restore, &self.kind) {
             (Some(restore), _) => restore(to, cx),
             (None, Kind::Handle(handle)) => handle.set_offset(to),
-            (None, _) => return false,
+            // The scrollbar's setter writes the very number `position` reads, and a list that follows its tail takes
+            // hold of it again when `to` is the end.
+            (None, Kind::List(state)) => state.set_offset_from_scrollbar(to),
+            (None, Kind::Custom(_)) => return false,
         }
         true
     }
@@ -135,9 +137,12 @@ struct WindowLatch {
     axis: Option<GestureAxis>,
     /// An event is being dispatched: the guards that hear it after the first one do not count it again.
     dispatching: bool,
+    /// The owner of the gesture is drawn and under the pointer: it reported itself in the capture phase of the event being
+    /// dispatched. An owner that did not cannot take the event, so it must not keep it from the others either.
+    owner_heard: bool,
     /// Containers refused during the event being dispatched, to be put back if (and only if) the owner takes the
     /// event. Cleared when the next event starts. Undoing at once would lose the event whenever the owner does not
-    /// take it after all: it left the tree, or the pointer is no longer over it.
+    /// take it after all.
     refused: Vec<Refused>,
 }
 
@@ -194,6 +199,7 @@ fn begin_event(cx: &mut App, window: WindowId, now: Duration, event: &ScrollEven
     }
     let phase = gesture_phase(event.touch_phase);
     state.refused.clear();
+    state.owner_heard = false;
     state.latch.begin(now, phase);
     state.axis = state.travel.add(now, phase, pixels(event), event.delta.precise());
     state.latch.along(state.axis);
@@ -205,14 +211,29 @@ fn begin_event(cx: &mut App, window: WindowId, now: Duration, event: &ScrollEven
     });
 }
 
+/// A container that is drawn and under the pointer reports itself, in the capture phase, after [`begin_event`]: every guard
+/// has done so before the first one is asked.
+fn report_present(cx: &mut App, window: WindowId, now: Duration, key: &GlobalElementId) {
+    if let Some(state) = cx.default_global::<Latches>().windows.get_mut(&window)
+        && state.latch.is_owner(now, key)
+    {
+        state.owner_heard = true;
+    }
+}
+
 /// Which way the gesture of the event being dispatched goes.
 fn gesture_axis(cx: &mut App, window: WindowId) -> Option<GestureAxis> {
     cx.default_global::<Latches>().windows.get(&window).and_then(|state| state.axis)
 }
 
-/// Asks one guard (bubble phase, innermost first) what it does with the event.
+/// Asks one guard (bubble phase, innermost first) what it does with the event. An owner that is not there any more (its row
+/// was scrolled out of a list, it closed, something covers it) lets go first: the innermost container that moved takes over.
 fn arbitrate(cx: &mut App, window: WindowId, now: Duration, key: &GlobalElementId, moved: bool, over: bool, pointer: Pointer) -> Verdict {
-    cx.default_global::<Latches>().windows.entry(window).or_default().latch.arbitrate(now, key, moved, over, pointer)
+    let state = cx.default_global::<Latches>().windows.entry(window).or_default();
+    if !state.owner_heard {
+        state.latch.release();
+    }
+    state.latch.arbitrate(now, key, moved, over, pointer)
 }
 
 /// A container was refused (its own listener moved it, but the gesture is the owner's): remember it, and put it
@@ -276,13 +297,18 @@ impl GuardCore {
                 before = Some(probe.position(cx));
                 let now = clock(cx);
                 begin_event(cx, window_id, now, event);
+                if let Some(key) = &identity
+                    && hitbox.should_handle_scroll(window)
+                {
+                    report_present(cx, window_id, now, key);
+                }
             }
             DispatchPhase::Bubble => {
                 let Some(before) = before.take() else { return };
                 let over = hitbox.should_handle_scroll(window);
                 // GPUI moved the container for this event. What counts is its move along the way the gesture goes; the
-                // rest is put back (a `gpui::list` cannot be: the pixel stands, and does not count). A container that
-                // the pointer is not over was moved by something else, which knows why.
+                // rest is put back. A container that the pointer is not over was moved by something else, which knows
+                // why.
                 let after = probe.position(cx);
                 let mine = match gesture_axis(cx, window_id) {
                     Some(axis) if over && !any_axis => {

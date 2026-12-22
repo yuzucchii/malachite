@@ -28,7 +28,7 @@
 //! * (b) when a new gesture starts ([`GesturePhase::Started`]) or one is cancelled
 //!   ([`GesturePhase::Cancelled`], no momentum follows a cancel);
 //! * (c) when an event arrives that is not over the owner any more (the owner is asked, finds the pointer
-//!   elsewhere and lets go);
+//!   elsewhere and lets go), or that the owner does not hear at all because it left the tree ([`ScrollLatch::release`]);
 //! * (d) when the gesture goes the other way than it did when the owner took it ([`ScrollLatch::along`]): a container owns
 //!   a gesture for the axis it moved along. A flick down whose first event is a pixel to the side belongs to the list,
 //!   not to the dock behind it that panned by that pixel. Which way a gesture goes is [`Travel`]'s to say, not one event's.
@@ -206,6 +206,12 @@ impl<K: Clone + PartialEq> ScrollLatch<K> {
             self.owner = None;
         }
         self.axis = axis;
+    }
+
+    /// Lets go of the gesture: the owner cannot take the event being decided (it is not drawn any more, or not under the
+    /// pointer), so the first container that moved for it becomes the owner.
+    pub fn release(&mut self) {
+        self.owner = None;
     }
 
     /// Asks one container whether it takes the event. Containers are asked innermost first, and the first
