@@ -181,7 +181,18 @@ pub(super) fn carried(old: &str, new: &str, at: usize) -> usize {
     let room = old.len().min(new.len()) - same;
     let tail = old.bytes().rev().zip(new.bytes().rev()).take(room).take_while(|(a, b)| a == b).count();
     let behind = old.len() - at;
-    floor(new, if behind <= tail { new.len() - behind } else { same })
+    if behind <= tail {
+        return floor(new, new.len() - behind);
+    }
+    // In between, what is not there any more was markup.
+    let same = floor(new, floor(old, same));
+    let mut left = new[same..].chars();
+    for was in old[same..at].chars() {
+        if left.clone().next() == Some(was) {
+            left.next();
+        }
+    }
+    floor(new, new.len() - left.as_str().len())
 }
 
 #[cfg(test)]
@@ -247,8 +258,12 @@ mod tests {
         assert_eq!(carried("one tw", "one two three", 2), 2);
         // "[here](htt" becomes the link "here" once it closes, and more follows.
         assert_eq!(carried("see [here](htt", "see here now", 3), 3);
-        assert_eq!(carried("see [here](htt", "see here now", 6), 4);
+        assert_eq!(carried("see [here](htt", "see here now", 6), 5);
+        assert_eq!(carried("see [here](htt", "see here now", 9), 8);
         // Something before it goes away.
+        assert_eq!(carried("so **bold wo", "so bold words, yes", 5), 3);
+        assert_eq!(carried("so **bold wo", "so bold words, yes", 9), 7);
+        assert_eq!(carried("né **é", "né é and", 6), 4);
         assert_eq!(carried("**bold and more", "bold and more", 6), 4);
         assert_eq!(carried("abc", "", 2), 0);
         assert_eq!(carried("", "abc", 0), 0);

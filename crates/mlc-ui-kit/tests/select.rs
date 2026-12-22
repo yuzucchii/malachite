@@ -428,11 +428,26 @@ fn text_that_streams_in_leaves_the_selection_on_its_words(cx: &mut TestAppContex
         redraw(cx, &scene);
         assert_eq!(copied(cx), "here\n\nmessage 1 here\n\nIt says");
     }
+    // Markup in front of the selection closes: the words are the same, their places are not.
+    let show = |cx: &mut VisualTestContext, text: &str| {
+        texts.borrow_mut()[2].1 = text.into();
+        state.splice(2..3, 1);
+        redraw(cx, &scene);
+    };
+    show(cx, "It is **bold wo");
+    let at = place(cx, "bold").center();
+    clicks(cx, at, 2);
+    assert_eq!(copied(cx), "bold");
+    show(cx, "It is **bold words**, yes");
+    assert_eq!(copied(cx), "bold");
+    let (from, to) = (behind(cx, "It is"), before(cx, "message 1"));
+    drag(cx, from, to);
+    assert_eq!(copied(cx), "message 1 here\n\nIt is");
     // Rows in front of it move it, a row that is gone ends it.
     texts.borrow_mut().insert(0, (7, "new".into()));
     state.splice(0..0, 1);
     redraw(cx, &scene);
-    assert_eq!(copied(cx), "here\n\nmessage 1 here\n\nIt says");
+    assert_eq!(copied(cx), "message 1 here\n\nIt is");
     texts.borrow_mut().remove(3);
     state.splice(3..4, 0);
     redraw(cx, &scene);
