@@ -385,11 +385,12 @@ fn picker_rows_change_the_agent_through_the_store(cx: &mut TestAppContext) {
     assert_eq!(settings(&rec.take(), FAVORITE_MODELS_SETTING), [json!(["opus"])]);
     assert!(chat.read_with(vcx, |c, _| c.is_model_picker_open()));
 
-    // Effort rows.
+    // Effort rows: only the effort is sent, the model stays what it is.
     click(vcx, "effort-2");
     let [(_, patch)] = &updates(&rec.take())[..] else { panic!("one UpdateAgent") };
-    assert_eq!((patch.model.as_deref(), patch.reasoning_effort.clone()), (Some("grok-code-fast-1"), Some(Some("high".into()))));
-    assert_eq!(spec(vcx).reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(*patch, AgentPatch { reasoning_effort: Some(Some("high".into())), ..Default::default() });
+    let now = spec(vcx);
+    assert_eq!((now.model.as_str(), now.reasoning_effort.as_deref()), ("grok-code-fast-1", Some("high")));
 
     // Permissions: the footer opens the list; a row sets the mode.
     click(vcx, "access");
@@ -406,7 +407,7 @@ fn picker_rows_change_the_agent_through_the_store(cx: &mut TestAppContext) {
     click(vcx, "model-picker");
     click(vcx, "effort-0");
     assert_eq!(updates(&rec.take()).len(), 1);
-    assert_eq!(chat.read_with(vcx, |c, _| c.error().map(str::to_string)).as_deref(), Some("Changing the model isn't available yet"));
+    assert_eq!(chat.read_with(vcx, |c, _| c.error().map(str::to_string)).as_deref(), Some("Changing the reasoning effort isn't available yet"));
     click(vcx, "effort-1");
     click(vcx, "favorites");
     vcx.simulate_input("gpt-5");

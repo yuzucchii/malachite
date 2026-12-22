@@ -197,7 +197,7 @@ const SECTIONS: [&str; 4] = [TRANSCRIPT, "chat-waiting", "chat-notes", "chat-com
 const TRANSCRIPT: &str = "chat-transcript";
 const WAITING: [&str; 3] = ["chat-merges", PENDING_CARDS_SELECTOR, "chat-loose"];
 /// The controls under the text, left to right.
-const CONTROLS: [&str; 7] = ["chat-attach", "prompt-button", "chat-mode", "chat-tokens", "chat-offline", "model-picker", "chat-send"];
+const CONTROLS: [&str; 9] = ["chat-attach", "prompt-button", "chat-mode", "chat-tokens", "chat-offline", "chat-effort", "chat-effort-chip", "model-picker", "chat-send"];
 /// What the model button holds, left to right.
 const MODEL: [&str; 4] = ["model-icon", "model-name", "model-effort", "model-account"];
 
@@ -471,29 +471,67 @@ fn the_next_steps_do_not_chase_the_end_of_the_transcript(cx: &mut TestAppContext
     assert!(rig.region("next-step-0").is_none() && rig.region(JUMP_SELECTOR).is_some());
 }
 
-/// What the row of controls gives up as the pane gets narrower. The token count and the name of the mode go before "Not
-/// connected" is cut, and the model's name is down to its first letters before the effort is.
+/// What the row of controls gives up as the pane gets narrower: the token count, the name of the mode, the slider of the
+/// effort (then the level's name on its chip, then the chip), and only then "Not connected" is cut. Where the model button
+/// says the effort, the model's name is down to its first letters before that is cut.
 #[gpui::test]
 fn the_row_of_controls_gives_up_what_matters_least_first(cx: &mut TestAppContext) {
     for (look, part) in [(Look { offline: true, ..PLAIN }, "chat-offline"), (Look { thinking: true, ..PLAIN }, "model-effort")] {
         let set = Set::new(cx, look);
         let (mut rig, _chat) = set.mount(cx);
-        rig.resize(COMPACT_WIDTH - 1., 700.);
         let width = |rig: &mut Rig, part: &str| rig.region(part).map_or(0., |r| r.width());
-        let (whole, icon_alone) = (width(&mut rig, part), 50.);
-        assert!(whole > 60. && width(&mut rig, "chat-mode") > icon_alone, "{look:?}: a pane with room for all of it");
-        let (mut named, mut cut) = (0, 0);
+        let icon_alone = 50.;
+        rig.resize(1000., 700.);
+        assert!(width(&mut rig, part) > 60. && width(&mut rig, "chat-mode") > icon_alone, "{look:?}: a pane with room for all of it");
+        assert_eq!(rig.region("chat-effort").is_some(), look.offline, "{look:?}: the slider, where the model's levels are known");
+        rig.resize(COMPACT_WIDTH - 1., 700.);
+        let whole = width(&mut rig, part);
+        let mut cut = 0;
         for w in (320..COMPACT_WIDTH as i32).step_by(4) {
             rig.resize(w as f32, 700.);
             let (shown, mode, name) = (width(&mut rig, part), width(&mut rig, "chat-mode"), width(&mut rig, "model-name"));
-            named += usize::from(mode > icon_alone);
             if shown < whole - TOL {
                 cut += 1;
                 assert!(mode < icon_alone && rig.region("chat-tokens").is_none(), "{w}: `{part}` has {shown} of {whole} px next to a mode of {mode}");
+                assert!(rig.region("chat-effort").is_none() && rig.region("chat-effort-chip").is_none(), "{w}: `{part}` has {shown} of {whole} px next to the effort");
                 assert!(look.offline || name < 27., "{w}: `{part}` has {shown} of {whole} px next to a name of {name}");
             }
         }
-        assert!(named > 0 && cut > 0, "{look:?}: both happen, {named} and {cut}");
+        assert!(cut > 0, "{look:?}: it is cut in the narrowest panes");
+    }
+}
+
+/// Where the effort stands in that order. From the widest pane to the narrowest it only ever gets smaller (slider, chip with
+/// the level's name, its icon, nothing), the model button keeps what it needs beside it, and the slider goes only when the
+/// name of the mode and the token count are gone.
+#[gpui::test]
+fn the_effort_gives_way_after_the_mode_and_before_the_model(cx: &mut TestAppContext) {
+    for look in [PLAIN, Look { offline: true, ..PLAIN }] {
+        let set = Set::new(cx, look);
+        let (mut rig, _chat) = set.mount(cx);
+        let mut seen = std::collections::BTreeSet::new();
+        // A compact pane has other gaps and paddings: each range has its own steps.
+        for range in [320..COMPACT_WIDTH as i32, COMPACT_WIDTH as i32..1000] {
+            // The form of the pane before (3: the slider), and whether the mode or the tokens were named in it.
+            let mut wider: Option<(i32, bool)> = None;
+            for w in range.rev() {
+                rig.resize(w as f32, 700.);
+                let chip = rig.region("chat-effort-chip").map(|r| r.width());
+                let form = if rig.region("chat-effort").is_some() { 3 } else { chip.map_or(0, |w| if w > 33. { 2 } else { 1 }) };
+                let named = rig.region("chat-mode").unwrap().width() > 50. || rig.region("chat-tokens").is_some();
+                if let Some((before, was_named)) = wider {
+                    assert!(form <= before, "{look:?} {w}: form {form} in a narrower pane than form {before}");
+                    assert!(form == before || !was_named, "{look:?} {w}: form {before} became {form} next to the mode's name");
+                }
+                assert!(form >= 2 || !named, "{look:?} {w}: the mode is named and the effort is not");
+                let (button, name) = (rig.region("model-picker").unwrap(), rig.region("model-name").unwrap());
+                assert!(name.right() <= button.right() + TOL && name.width() >= 20., "{look:?} {w}: {} in {}", name.describe(), button.describe());
+                seen.insert(form);
+                wider = Some((form, named));
+            }
+        }
+        // Connected, the icon always has room; next to "Not connected" the effort (it cannot be changed then) goes entirely.
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), if look.offline { vec![0, 1, 2, 3] } else { vec![1, 2, 3] }, "{look:?}");
     }
 }
 

@@ -814,6 +814,9 @@ fn optional_controls(room: Pixels, mode: Pixels, tokens: Pixels) -> (bool, bool)
 
 // ───────────────────────────── card building blocks ─────────────────────────────
 
+/// Before the hint in the control row.
+const HINT_INSET: f32 = 4.;
+
 fn space() -> Div { div().flex_1().min_w_0() }
 
 fn icon(s: &'static str) -> Div {
@@ -2232,31 +2235,39 @@ impl ChatWidget {
             None => px(0.),
         };
         // What the row has left when everything that always shows has the width it needs.
-        let (named, with_tokens, offline_whole, effort_form) = {
+        let (named, with_tokens, offline_whole, model_floor, effort_form) = {
             let (xs, sm) = (t.metrics.text_xs, t.metrics.text_sm);
             let mode = agent.map(|a| mode_widths(a.spec.permission_mode, xs, window));
             let offline = if connected { px(0.) } else { text_width("Not connected", sm, FontWeight::NORMAL, window) + gap };
-            let always = px(ATTACH_BUTTON + PROMPT_BUTTON + CONTROL_ROW) + mode.map_or(px(0.), |(icon, _)| icon + gap) + model_least + offline + gap * 4.
-                + effort.as_ref().map_or(px(0.), |(_, e)| e.icon + gap);
+            let hint = px(if compact || !has_room { 0. } else { HINT_INSET });
+            let always = px(ATTACH_BUTTON + PROMPT_BUTTON + CONTROL_ROW) + mode.map_or(px(0.), |(icon, _)| icon + gap) + model_least + offline + hint + gap * 4.;
             let tokens = tokens.as_ref().map_or(px(0.), |text| text_width(text, sm, FontWeight::NORMAL, window) + gap);
             let mode = mode.map_or(px(0.), |(_, name)| name);
             let mut room = pane.width - side * 2. - px(2.) - always;
-            let offline_whole = room >= px(0.);
-            // The slider before the mode's name and the token count, which go first; else the chip with the level's name,
-            // else its icon.
-            let mut form = effort::EffortForm::Icon;
+            // The effort: the slider before the mode's name and the token count, which go first; else the chip with the
+            // level's name, else its icon, else nothing (the picker has the levels too): it goes before "Not connected" is
+            // cut and before the model button is narrower than it has to be.
+            let mut form = None;
             if let Some((_, e)) = &effort {
-                if e.slider - e.icon <= room {
-                    form = effort::EffortForm::Slider;
+                let left = room - e.icon - gap;
+                if e.slider - e.icon <= left {
+                    form = Some(effort::EffortForm::Slider);
                     // The rest of the model's name comes before them too.
-                    room -= e.slider - e.icon + model_more;
-                } else if e.word <= room {
-                    form = effort::EffortForm::Word;
-                    room -= e.word;
+                    room = left - (e.slider - e.icon) - model_more;
+                } else if e.word <= left {
+                    form = Some(effort::EffortForm::Word);
+                    room = left - e.word;
+                } else if left >= px(0.) {
+                    form = Some(effort::EffortForm::Icon);
                 }
             }
-            let (named, with_tokens) = optional_controls(room, mode, tokens);
-            (named, with_tokens, offline_whole, form)
+            let offline_whole = form.is_some() || room >= px(0.);
+            // Without room for all of that "Not connected" is cut, not the model button.
+            let model_floor = if form.is_some() || room + offline >= px(0.) { model_least } else { px(0.) };
+            // Neither of the two while the level has no name.
+            let level_named = matches!(form, Some(effort::EffortForm::Slider | effort::EffortForm::Word));
+            let (named, with_tokens) = if effort.is_none() || level_named { optional_controls(room, mode, tokens) } else { (false, false) };
+            (named, with_tokens, offline_whole, model_floor, form)
         };
         let mode_chip = agent.map(|a| self.mode_chip(a, "chat-mode-chip-composer", named, cx));
 
@@ -2285,22 +2296,24 @@ impl ChatWidget {
             .child(
                 space()
                     .overflow_hidden()
-                    .when(show_tips && !compact && has_room, |d| d.pl(px(4.)).child(Label::faint(hint()).small().truncate())),
+                    .when(show_tips && !compact && has_room, |d| d.pl(px(HINT_INSET)).child(Label::faint(hint()).small().truncate())),
             )
             .children(tokens.filter(|_| with_tokens).map(|text| div().flex_none().debug_selector(|| "chat-tokens".into()).child(Label::faint(text).small())))
             .when(!connected, |d| {
                 let label = div().debug_selector(|| "chat-offline".into()).min_w_0().child(Label::new("Not connected").color(LabelColor::Danger).small().truncate());
                 d.child(label.when(offline_whole, |d| d.flex_none()))
             });
-        if let Some((view, widths)) = &effort {
-            controls = controls.child(self.effort_control(view, effort_form, widths, show_tips, cx));
+        match (&effort, effort_form) {
+            (Some((view, widths)), Some(form)) => controls = controls.child(self.effort_control(view, form, widths, show_tips, cx)),
+            // Its popover hangs from the box then.
+            _ => self.compose.effort.anchor.set(None),
         }
         if let Some((button, ..)) = model {
             let anchor = self.compose.anchor.clone();
             controls = controls.child(
                 div()
                     .flex()
-                    .min_w_0()
+                    .min_w(model_floor)
                     .flex_shrink_1()
                     .on_children_prepainted(move |bounds, _, _| anchor.set(bounds.first().copied()))
                     .child(button),
