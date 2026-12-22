@@ -35,7 +35,10 @@ use gpui::{
 use mlc_protocol::subzero::{BudgetUsage, LifetimeKind, ProcInfo, ProcKey, ProcOwner, ProcState};
 use mlc_protocol::{AgentId, now_ms};
 use mlc_ui_kit::panel::{self, GAP, INSET};
-use mlc_ui_kit::{Button, ButtonSize, ButtonVariant, IconButton, InputEvent, Label, ListScrollbar, TextInput, Tooltip, icons};
+use mlc_ui_kit::{
+    Button, ButtonSize, ButtonVariant, IconButton, InputEvent, Label, ListScrollbar, ScrollArea, ScrollExt, TextInput, Tooltip,
+    UniformListScrollExt, icons,
+};
 use mlc_ui_state::{AppStore, AttentionReason, StoreState, SubzeroLink};
 use mlc_ui_theme::{ActiveTheme, Theme, color_for};
 use mlc_ui_workspace::Widget;
@@ -589,10 +592,10 @@ impl ProcessesWidget {
         )
     }
 
-    /// The "Needs you" section: title and one card per item. It is built without a height rule:
-    /// the page gives it one ([`Page::build`]), since how much room it may take depends on the
-    /// height of the whole widget.
-    fn render_attention(&self, t: &Theme, now: u64, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    /// The "Needs you" section: title and one card per item, scrolling in the height it gets. It is built
+    /// without a height rule: the page gives it one ([`Page::build`]), since how much room it may take
+    /// depends on the height of the whole widget.
+    fn render_attention(&self, t: &Theme, now: u64, cx: &mut Context<Self>) -> Option<ScrollArea> {
         if self.attention.is_empty() {
             return None;
         }
@@ -601,15 +604,15 @@ impl ProcessesWidget {
             self.attention.iter().enumerate().map(|(ix, item)| self.render_attention_card(ix, item, t, now, cx)).collect();
         Some(
             div()
-                .id("sz-needs-you")
                 .debug_selector(|| "sz-attention".into())
-                .role(gpui::Role::Group)
-                .aria_label(format!("{} processes need you", self.attention.len()))
                 .flex()
                 .flex_col()
                 .gap(px(12.))
                 .px(px(INSET))
                 .pb(px(GAP))
+                .scroll_y("sz-needs-you")
+                .role(gpui::Role::Group)
+                .aria_label(format!("{} processes need you", self.attention.len()))
                 .child(
                     div()
                         .debug_selector(|| "sz-att-title".into())
@@ -1027,7 +1030,7 @@ struct Page {
     owner: EntityId,
     focus: FocusHandle,
     banner: Option<AnyElement>,
-    attention: Option<Stateful<Div>>,
+    attention: Option<ScrollArea>,
     /// The theme `render` used (the same frame builds the page).
     theme: Theme,
 }
@@ -1069,9 +1072,8 @@ impl Page {
             .when(!compact, |d| d.child(div().debug_selector(|| "sz-meter".into()).flex_none().child(meter)))
             .children(self.banner);
 
-        let attention = self
-            .attention
-            .map(|section| section.flex_shrink(1.).min_h(px(ATTENTION_MIN)).max_h(relative(0.5)).overflow_y_scroll());
+        // A flex_none section here would starve the table below it (tests/layout.rs).
+        let attention = self.attention.map(|section| section.flex_shrink(1.).min_h(px(ATTENTION_MIN)).max_h(relative(0.5)));
 
         let body = if self.total == 0 {
             ProcessesWidget::render_empty(&t)
@@ -1080,7 +1082,7 @@ impl Page {
             let table_min = colhead_height(&t) + row_height(&t) * rows_kept;
             let (rows, store, this, now) = (self.rows, self.store, self.this, self.now);
             let list = uniform_list("sz-procs", rows.len(), move |range, _window, cx| render_rows(&rows, range, cols, &store, &this, now, cx))
-                .track_scroll(&self.scroll)
+                .guard_scroll(&self.scroll)
                 .with_decoration(ListScrollbar::new(self.owner, &self.scroll))
                 .debug_selector(|| "sz-list".into())
                 .size_full();

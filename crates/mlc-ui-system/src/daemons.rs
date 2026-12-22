@@ -9,7 +9,7 @@ use gpui::prelude::*;
 use gpui::{AnyElement, App, ClipboardItem, Context, Entity, FocusHandle, FontWeight, SharedString, Subscription, Window, div, px};
 use mlc_protocol::subzero::{DaemonInfo, RestartPolicy};
 use mlc_ui_kit::panel;
-use mlc_ui_kit::{Button, ButtonSize, IconButton, Switch, icons};
+use mlc_ui_kit::{Button, ButtonSize, IconButton, ScrollExt, Switch, icons};
 use mlc_ui_state::{AppStore, SubzeroLink};
 use mlc_ui_theme::{ActiveTheme, Theme};
 use mlc_ui_workspace::Widget;
@@ -192,10 +192,9 @@ impl Render for DaemonsWidget {
             SubzeroLink::Unavailable(r) => Some(format!("sub-zero not connected: {r}")),
         };
         panel::body(cx)
-            .id("sz-daemons")
             .debug_selector(|| "sz-daemons".into())
             .track_focus(&self.focus)
-            .overflow_y_scroll()
+            .scroll_y("sz-daemons")
             .child(panel::context(summary, cx))
             .when_some(notice, |d, n| {
                 d.child(

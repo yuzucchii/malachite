@@ -6,7 +6,11 @@
 //! that shows the fact and asserts it, so the rule stays true for the GPUI that is vendored here
 //! and the cure is visible next to the failure.
 
-use gpui::{AnyElement, App, Context, IntoElement, Render, TestAppContext, Window, container_query, div, prelude::*, px, uniform_list};
+use gpui::{
+    AnyElement, App, Context, IntoElement, Render, TestAppContext, UniformListScrollHandle, Window, container_query, div, prelude::*, px,
+    uniform_list,
+};
+use mlc_ui_kit::{ScrollExt, UniformListScrollExt};
 use std::rc::Rc;
 use super::support::{self, Rig};
 
@@ -70,11 +74,10 @@ fn a_flex_none_section_does_not_make_room_for_the_next_one(cx: &mut TestAppConte
             .child(div().debug_selector(|| "top".into()).flex_none().h(px(100.)))
             .child(
                 div()
-                    .id("scrolling")
                     .debug_selector(|| "scrolling".into())
                     .flex_none()
                     .max_h(gpui::relative(0.5))
-                    .overflow_y_scroll()
+                    .scroll_y("scrolling")
                     .child(div().h(px(400.))),
             )
             .child(div().debug_selector(|| "rest".into()).flex_1().min_h_0())
@@ -96,7 +99,8 @@ fn a_flex_none_section_does_not_make_room_for_the_next_one(cx: &mut TestAppConte
 /// (its own height, or wrapped text) is painted over the next row.
 #[gpui::test]
 fn a_uniform_list_row_taller_than_the_first_overlaps_the_next(cx: &mut TestAppContext) {
-    let mut rig = mount(cx, || {
+    let scroll = UniformListScrollHandle::new();
+    let mut rig = mount(cx, move || {
         uniform_list("rows", 4, |range, _, _| {
             range
                 .map(|i| {
@@ -105,6 +109,7 @@ fn a_uniform_list_row_taller_than_the_first_overlaps_the_next(cx: &mut TestAppCo
                 })
                 .collect::<Vec<_>>()
         })
+        .guard_scroll(&scroll)
         .size_full()
         .into_any_element()
     });

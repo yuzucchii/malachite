@@ -14,7 +14,7 @@ use std::time::Duration;
 
 
 /// One daemon whose name, description, status and limits are all long.
-fn long_daemon() -> DaemonInfo {
+pub(crate) fn long_daemon() -> DaemonInfo {
     DaemonInfo {
         name: "a-daemon-with-a-rather-long-name-for-the-layout".into(),
         path: "/Users/someone/Library/Application Support/malachite/daemons/a-daemon-with-a-rather-long-name-for-the-layout.bash".into(),

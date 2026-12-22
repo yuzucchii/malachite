@@ -8,6 +8,8 @@ mod support;
 mod daemons;
 #[path = "layout/gpui_facts.rs"]
 mod gpui_facts;
+#[path = "layout/scroll.rs"]
+mod scroll;
 
 use gpui::{AppContext as _, Entity, TestAppContext};
 use mlc_protocol::subzero::*;
