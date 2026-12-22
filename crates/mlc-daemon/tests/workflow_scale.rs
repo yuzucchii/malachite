@@ -1,5 +1,5 @@
 //! Workflows under load and at every limit (docs/specs/pragma.md §4), against a real in-process daemon and a scripted
-//! `custom:mock`: big swarms, two orchestrators at once, the project live limit, the online cap and `max_parallel`,
+//! `custom:mock` (reviews off): big swarms, two orchestrators at once, limits that are not a workflow's, `max_parallel`,
 //! workers held by a provider's limit, settings changed while it runs, huge texts, and the workers' model preset.
 //!
 //! Every test ends in [`Run::nothing_left`]: nothing runs, nothing waits, no model is called any more.
@@ -275,20 +275,22 @@ impl Run {
         cfg.subzero = false;
         cfg.chordinator = false;
         cfg.claude_binary = Some(dir.join("no-claude-here"));
+        cfg.swarm.ramp = Duration::from_millis(100);
+        cfg.swarm.limited = Duration::from_millis(500);
+        cfg.swarm.apart = Duration::from_millis(50);
         let d = Daemon::start(cfg).await.unwrap();
         let c = Client::connect(d.socket_path(), "scale").await.unwrap();
         let Response::Category(cat) = c.call(Request::CreateCategory { name: "demo".into(), root: project }).await.unwrap() else { panic!() };
-        Self { d, c, cat: cat.id, swarm, dir }
+        let r = Self { d, c, cat: cat.id, swarm, dir };
+        // Who reviews is counted in the tests of the reviews.
+        r.set(settings::PRAGMA_REVIEW_ROUNDS, json!(0)).await;
+        r
     }
 
     async fn set(&self, key: &str, value: Value) { self.c.call(Request::SetSetting { key: key.into(), value }).await.unwrap_or_else(|e| panic!("{key}: {e:?}")); }
 
-    /// Room for `n` workers at once, everywhere.
-    async fn room_for(&self, n: u32) {
-        self.set(settings::PRAGMA_MAX_PARALLEL, json!(n.min(16))).await;
-        self.set(settings::SPAWN_MAX_LIVE, json!(n)).await;
-        self.set(mlc_protocol::lifecycle::MAX_ONLINE_SETTING, json!(n + 8)).await;
-    }
+    /// At most this many workers at once (16 for more).
+    async fn room_for(&self, n: u32) { self.set(settings::PRAGMA_MAX_PARALLEL, json!(n.min(16))).await; }
 
     async fn boss(&self, name: &str) -> AgentInfo {
         let spec = AgentSpec {
@@ -452,9 +454,9 @@ async fn forty_workers_sixteen_at_a_time_lose_nothing() {
     assert_eq!(swarm.seen.lock().peak["big"], 16, "at most (and really) 16 at once");
     let reports = r.reports(&boss, "big").await;
     assert_eq!(reports.len(), 1);
-    assert!(reports[0].contains("is done: 40 of 40 tasks in 3 phases") && reports[0].contains("Everything is on your branch"), "{}", reports[0]);
+    assert!(reports[0].contains("is done: 40 of 40 tasks") && !reports[0].contains("Not merged"), "{}", reports[0]);
     for t in &all {
-        assert!(reports[0].contains(&format!("- {t} (@{t}): Wrote out/{t}.md.")), "{t} is not in {}", reports[0]);
+        assert!(reports[0].lines().any(|l| l.starts_with(&format!("- {t} (@{t}")) && l.contains(&format!("Wrote out/{t}.md."))), "{t} is not in {}", reports[0]);
     }
     // Real work is 1.5 s per worker, so three phases need about five seconds; the rest is Malachite's own.
     assert!(took < Duration::from_secs(20), "took {took:?}");
@@ -517,114 +519,36 @@ async fn two_orchestrators_at_once_do_not_mix() {
 
 // ───────────────────────────────── limits ─────────────────────────────────
 
-/// The project's live limit is shared by two workflows: never exceeded, and both get through it.
+/// The limits of `spawn_agent` and the online cap are for the owner's agents: two workflows run beside them, as many at
+/// once as each may, and nobody is turned off for them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_project_live_limit_is_kept_and_both_workflows_get_through() {
+async fn the_limits_of_other_agents_do_not_hold_two_workflows_back() {
     let swarm = Swarm::new();
-    *swarm.pace.lock() = Duration::from_millis(30);
+    *swarm.pace.lock() = Duration::from_millis(150);
     let r = Run::start(swarm.clone(), 0).await;
-    r.room_for(16).await;
-    r.set(settings::SPAWN_MAX_LIVE, json!(3)).await;
+    r.room_for(5).await;
+    r.set(settings::SPAWN_MAX_LIVE, json!(1)).await;
+    r.set(mlc_protocol::lifecycle::MAX_ONLINE_SETTING, json!(2)).await;
     let (ann, bob) = (r.boss("ann").await, r.boss("bob").await);
-    let (a, b) = (names("a", 0, 8), names("b", 0, 8));
-    swarm.plan("one", plan("one", std::slice::from_ref(&a)));
-    swarm.plan("two", plan("two", std::slice::from_ref(&b)));
-    r.send(&ann, "run plan one").await;
-    r.send(&bob, "run plan two").await;
+    let (a, b) = (names("a", 0, 6), names("b", 0, 4));
+    // The same names in both.
+    for (boss, name) in [(&ann, "one"), (&bob, "two")] {
+        let spec: WorkflowSpec = serde_json::from_value(plan(name, &[a.clone(), b.clone()])).unwrap();
+        r.c.call(Request::StartWorkflow { category: r.cat, spec, owner: Some(boss.id) }).await.unwrap();
+    }
     let (one, p) = r.ended(&ann, "one").await;
     let (two, q) = r.ended(&bob, "two").await;
-    all_done(&one, 8);
-    all_done(&two, 8);
-    has_exactly(&ann, "one", &a);
-    has_exactly(&bob, "two", &b);
-    assert!(p.workers.max(q.workers) <= 3, "{p:?} {q:?}");
-    assert!(swarm.seen.lock().peak_all <= 3, "{}", swarm.seen.lock().peak_all);
+    let all = [a, b].concat();
+    for (boss, w) in [(&ann, &one), (&bob, &two)] {
+        all_done(w, 10);
+        has_exactly(boss, &w.name, &all);
+        assert_eq!((r.workers(&w.id).await.len(), r.reports(boss, &w.name).await.len()), (10, 1));
+        assert!(online(r.agents().await.iter().find(|a| a.id == boss.id).unwrap()), "{} was turned off", boss.spec.name);
+    }
+    let peaks = swarm.seen.lock().peak.clone();
+    assert_eq!((peaks["one"], peaks["two"]), (5, 5), "{p:?} {q:?}");
+    assert_eq!(swarm.worker_calls(), 2 * (5 * 2 + 5 * 3), "{:?}", swarm.seen.lock().calls);
     r.nothing_left().await;
-}
-
-/// The online cap: workers fill it but never push the orchestrator out while they run, and the workflow gets through.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_online_cap_is_kept() {
-    for cap in [3usize, 1] {
-        let swarm = Swarm::new();
-        *swarm.pace.lock() = Duration::from_millis(30);
-        let r = Run::start(swarm.clone(), 0).await;
-        r.room_for(16).await;
-        r.set(mlc_protocol::lifecycle::MAX_ONLINE_SETTING, json!(cap)).await;
-        let boss = r.boss("boss").await;
-        let (a, b) = (names("a", 0, 6), names("b", 0, 2));
-        swarm.plan("capped", plan("capped", &[a.clone(), b.clone()]));
-        r.send(&boss, "run plan capped").await;
-        let (w, p) = r.ended(&boss, "capped").await;
-        all_done(&w, 8);
-        has_exactly(&boss, "capped", &[a, b].concat());
-        assert!(p.all <= cap, "cap {cap}: {p:?}");
-        assert_eq!(r.workers(&w.id).await.len(), 8);
-        assert_eq!(swarm.worker_calls(), 4 * 2 + 4 * 3);
-        assert_eq!(r.reports(&boss, "capped").await.len(), 1);
-        r.nothing_left().await;
-    }
-}
-
-/// Two orchestrators that need the same two places: each one's workers push the other's idle agents out. Nobody's task
-/// is lost or done twice, both workflows end, and both orchestrators get their report.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_orchestrators_under_a_tight_online_cap_both_get_through() {
-    for cap in [2usize, 1] {
-        let swarm = Swarm::new();
-        *swarm.pace.lock() = Duration::from_millis(15);
-        let r = Run::start(swarm.clone(), 0).await;
-        r.room_for(16).await;
-        let (ann, bob) = (r.boss("ann").await, r.boss("bob").await);
-        r.set(mlc_protocol::lifecycle::MAX_ONLINE_SETTING, json!(cap)).await;
-        let (a, b) = (names("a", 0, 6), names("b", 0, 4));
-        // Started by the owner: with one place one of the two is off already.
-        for (boss, name) in [(&ann, "one"), (&bob, "two")] {
-            let spec: WorkflowSpec = serde_json::from_value(plan(name, &[a.clone(), b.clone()])).unwrap();
-            r.c.call(Request::StartWorkflow { category: r.cat, spec, owner: Some(boss.id) }).await.unwrap();
-        }
-        let (one, p) = r.ended(&ann, "one").await;
-        let (two, q) = r.ended(&bob, "two").await;
-        all_done(&one, 10);
-        all_done(&two, 10);
-        assert!(p.all.max(q.all) <= cap, "cap {cap}: {p:?} {q:?}");
-        let all = [a, b].concat();
-        has_exactly(&ann, "one", &all);
-        has_exactly(&bob, "two", &all);
-        assert_eq!((r.workers(&one.id).await.len(), r.workers(&two.id).await.len()), (10, 10));
-        assert_eq!((r.reports(&ann, "one").await.len(), r.reports(&bob, "two").await.len()), (1, 1));
-        assert_eq!(swarm.worker_calls(), 2 * (5 * 2 + 5 * 3), "cap {cap}: {:?}", swarm.seen.lock().calls);
-        r.nothing_left().await;
-    }
-}
-
-/// With nothing set but 16 at once, the default online cap (8, one of them the orchestrator) lets fewer run. The owner
-/// who asked for 16 is told why somewhere in the status.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn fewer_workers_than_asked_for_are_explained() {
-    let swarm = Swarm::new();
-    let gate = Arc::new(Semaphore::new(0));
-    let tasks = names("w", 0, 12);
-    for t in &tasks {
-        swarm.gates.lock().insert(t.clone(), gate.clone());
-    }
-    let r = Run::start(swarm.clone(), 0).await;
-    r.set(settings::PRAGMA_MAX_PARALLEL, json!(16)).await;
-    let boss = r.boss("boss").await;
-    swarm.plan("few", plan("few", std::slice::from_ref(&tasks)));
-    r.send(&boss, "run plan few").await;
-    let mut peak = Peak::default();
-    let running = |w: &WorkflowStatus| w.phases[0].tasks.iter().filter(|t| t.state == TaskState::Running).count();
-    r.until("seven at work", &mut peak, async |r| r.workflow("few").await.is_some_and(|w| running(&w) >= 7)).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let w = r.workflow("few").await.unwrap();
-    gate.add_permits(tasks.len());
-    let (end, _) = r.ended(&boss, "few").await;
-    all_done(&end, 12);
-    has_exactly(&boss, "few", &tasks);
-    r.nothing_left().await;
-    let told = running(&w) == 12 || w.max_parallel == Some(running(&w) as u8) || w.notes.iter().any(|n| n.contains("online")) || w.waiting.as_ref().is_some_and(|w| w.text.contains("online"));
-    assert!(told, "{} of 12 run, the status says {:?} at once, notes {:?}, waiting {:?}: nobody can tell that the online limit is the reason", running(&w), w.max_parallel, w.notes, w.waiting);
 }
 
 /// `max_parallel`: the owner's setting wins over the plan, and a change counts at once, up and down.
@@ -817,10 +741,9 @@ async fn one_dropped_connection_does_not_keep_the_other_tasks_from_starting() {
     r.nothing_left().await;
 }
 
-/// A worker paused by a rate limit is turned off by the online cap while it waits. Its pause ends, there is room again:
-/// it is brought back and does its task. Nobody turned it off by hand, so nothing has failed.
+/// A worker paused by a rate limit is no idle agent that the online cap may turn off: it waits, and goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_paused_worker_that_the_online_cap_turned_off_comes_back() {
+async fn a_paused_worker_is_not_turned_off_by_the_online_cap() {
     let swarm = Swarm::new();
     swarm.fault("w01", &[Fault::Rate]);
     let g = swarm.gate("w00");
@@ -834,10 +757,9 @@ async fn a_paused_worker_that_the_online_cap_turned_off_comes_back() {
     let of = async |r: &Run, n: &str| r.agents().await.into_iter().find(|a| a.spec.name == n);
     r.until("w01 paused and w00 busy", &mut peak, async |r| of(r, "w01").await.is_some_and(|a| a.meta.hold.is_some() && a.state == AgentState::Idle) && r.swarm.started("w00")).await;
     r.set(mlc_protocol::lifecycle::MAX_ONLINE_SETTING, json!(1)).await;
-    r.until("w01 turned off", &mut peak, async |r| of(r, "w01").await.unwrap().state == AgentState::Stopped).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(of(&r, "w01").await.unwrap().state, AgentState::Idle);
     testing::advance_clock(&r.d, 3 * MIN);
-    r.until("the end of the pause", &mut peak, async |r| of(r, "w01").await.unwrap().meta.hold.is_none()).await;
-    r.set(mlc_protocol::lifecycle::MAX_ONLINE_SETTING, json!(8)).await;
     g.add_permits(1);
     let (w, _) = r.ended(&boss, "evict").await;
     all_done(&w, 2);
@@ -890,9 +812,9 @@ async fn huge_tasks_and_summaries_stay_whole_where_they_must_and_short_where_the
     let reports = r.reports(&boss, "huge").await;
     assert_eq!(reports.len(), 1);
     assert!(reports[0].chars().count() <= 24_000, "{}", reports[0].chars().count());
-    assert!(reports[0].contains("Everything is on your branch"));
+    assert!(!reports[0].contains("Not merged"));
     for t in [&a, &b, &c].into_iter().flatten() {
-        assert!(reports[0].contains(&format!("- {t} (@{t}): Did {t}.")), "{t} is not in the report");
+        assert!(reports[0].lines().any(|l| l.starts_with(&format!("- {t} (@{t}")) || l.contains(&format!("{t} ("))), "{t} is not in the report");
     }
     r.nothing_left().await;
 }

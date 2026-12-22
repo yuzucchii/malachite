@@ -47,6 +47,9 @@ fn child_daemon() {
         cfg.allow_network = false;
         cfg.subzero = false;
         cfg.claude_binary = Some(dir.join("no-claude-here"));
+        cfg.swarm.apart = Duration::from_millis(50);
+        // A conflict is the orchestrator's at once (`workflow_land.rs` has the way before that).
+        cfg.swarm.combines = 0;
         Daemon::start(cfg).await.expect("daemon starts").wait().await;
     });
 }
@@ -214,6 +217,8 @@ impl Rig {
             rig.hold(h);
         }
         rig.start().await;
+        // Who reviews is counted in the tests of the reviews.
+        rig.ask(Request::SetSetting { key: tuning::settings::PRAGMA_REVIEW_ROUNDS.into(), value: json!(0) }).await;
         if let Some(n) = max_parallel {
             rig.ask(Request::SetSetting { key: tuning::settings::PRAGMA_MAX_PARALLEL.into(), value: json!(n) }).await;
         }
@@ -465,12 +470,13 @@ impl Rig {
             // Many more: it was started while mlcd stopped, and works on in a process where every tool call fails.
             let writes = self.calls(&format!("{t}.write"));
             assert!(writes <= 2 * self.starts, "@{t} asked its model {writes} times for the same step\n{picture}");
-            // Its own work, and that of the phases before it: nothing of its own phase's others.
+            // Its own work and that of the phases before it; maybe that of others which was merged when it started.
             let phase = self.phases.iter().position(|p| p.contains(t)).unwrap();
             let mut on: Vec<String> = self.phases[..phase].iter().flatten().map(|n| file_of(n)).chain([file_of(t)]).collect();
             on.sort();
             on.dedup();
-            assert_eq!(self.notes_on(&a.branch).await, on, "the files on @{t}'s branch\n{picture}");
+            let has = self.notes_on(&a.branch).await;
+            assert!(on.iter().all(|f| has.contains(f)) && has.iter().all(|f| names.iter().any(|n| file_of(n) == *f)), "{has:?}: the files on @{t}'s branch\n{picture}");
         }
 
         // All of it is on the orchestrator's branch and in its working copy.
@@ -489,9 +495,9 @@ impl Rig {
         let reports = self.reports().await;
         assert_eq!((reports.len(), self.read().await), (1, 1), "one report, read once: {reports:#?}\n{picture}");
         let n = names.len();
-        assert!(reports[0].contains(&format!("is done: {n} of {n} tasks")) && reports[0].contains("Everything is on your branch."), "{}", reports[0]);
+        assert!(reports[0].contains(&format!("is done: {n} of {n} tasks")) && !reports[0].contains("Not merged"), "{}", reports[0]);
         for n in &names {
-            assert!(reports[0].contains(&format!("- {n} (@{n}): Wrote {}", file_of(n))), "the report names {n}: {}", reports[0]);
+            assert!(reports[0].lines().any(|l| l.starts_with(&format!("- {n} (@{n}")) && l.contains(&format!("Wrote {}", file_of(n)))), "the report names {n}: {}", reports[0]);
         }
         assert!(!self.talk().await.iter().any(|m| m.text().contains("your helper")), "a worker reported on its own\n{picture}");
         assert_eq!(self.calls("lost"), 0, "an agent was asked to go on without being told with what\n{picture}");
@@ -834,7 +840,12 @@ async fn a_restart_for_an_update_while_the_last_worker_finishes() {
     r.until("b to be done", async || matches!(r.task_state("b").await, TaskState::Done { .. })).await;
     let Response::Quiesced { .. } = r.ask(Request::Quiesce { deadline_ms: 100 }).await else { panic!() };
     r.free("a.finish");
-    r.until("a to be done", async || matches!(r.task_state("a").await, TaskState::Done { .. })).await;
+    // Its report is judged by the next mlcd.
+    r.until("a to report", async || {
+        let (_, a) = r.workers().await.into_iter().find(|(t, _)| t == "a").unwrap();
+        r.history(a.room).await.iter().any(|m| m.text().starts_with(FINISHED))
+    })
+    .await;
     r.restart(Clean).await;
     r.end().await;
     r.check().await;
