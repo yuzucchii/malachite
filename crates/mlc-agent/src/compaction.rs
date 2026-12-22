@@ -281,8 +281,13 @@ pub(crate) async fn end_of_turn(core: &Core, st: &mut ChatState, eff: &Effective
 
 /// Files the model saw this turn become one-line notes: a file is shown in the turn it arrives in and never sent
 /// again (docs/specs/capabilities.md section 5). `reopen` says how to look at one again ("read_file attachment:att_…").
-/// A note joins the text or result right before it, so the turns keep their shape.
 pub(crate) fn stub_old_media(turns: &mut [Turn], reopen: impl Fn(&MediaInput) -> Option<String>) -> usize {
+    note_media(turns, |m| Some(crate::tools::perceive::stub(m, reopen(m).as_deref())))
+}
+
+/// Files become the note `note` gives for them (`None`: the file stays); returns how many did. A note joins the text or
+/// result right before it, so the turns keep their shape.
+pub(crate) fn note_media(turns: &mut [Turn], mut note: impl FnMut(&MediaInput) -> Option<String>) -> usize {
     let mut n = 0;
     for t in turns.iter_mut() {
         if !t.content.iter().any(|c| matches!(c, Content::Media(_))) {
@@ -290,12 +295,15 @@ pub(crate) fn stub_old_media(turns: &mut [Turn], reopen: impl Fn(&MediaInput) ->
         }
         let mut out: Vec<Content> = Vec::with_capacity(t.content.len());
         for c in std::mem::take(&mut t.content) {
-            let Content::Media(m) = c else {
+            let written = match &c {
+                Content::Media(m) => note(m),
+                _ => None,
+            };
+            let Some(note) = written else {
                 out.push(c);
                 continue;
             };
             n += 1;
-            let note = crate::tools::perceive::stub(&m, reopen(&m).as_deref());
             match out.last_mut() {
                 Some(Content::Text { text }) | Some(Content::ToolResult { output: text, .. }) => {
                     text.push_str(if text.is_empty() { "" } else { "\n" });

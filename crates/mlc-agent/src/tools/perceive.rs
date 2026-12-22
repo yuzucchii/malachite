@@ -24,6 +24,7 @@ use mlc_protocol::media::{
 use mlc_protocol::{Attachment, ModelCaps, ProviderId};
 use parking_lot::Mutex;
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// What an attachment handle starts with in a `read_file` path.
@@ -111,19 +112,16 @@ impl Routes {
 
 // ─────────────────────────────── request room ────────────────────────────────
 
-/// The routes of the running turn and the room left in the request for files (at most
-/// [`MAX_INPUT_MEDIA_PER_REQUEST`] items and [`MAX_INPUT_MEDIA_BYTES_PER_REQUEST`] bytes).
+/// The routes of the running turn and the room one step has for the files its calls open (at most
+/// [`MAX_INPUT_MEDIA_PER_REQUEST`] items and [`MAX_INPUT_MEDIA_BYTES_PER_REQUEST`] bytes). Files of the steps before do
+/// not count: they make room ([`make_room`]).
 pub(crate) struct MediaScope {
     pub routes: Routes,
     left: Mutex<(usize, usize)>,
 }
 
 impl MediaScope {
-    /// `turns`: the transcript the next request carries (its media count against the room).
-    pub(crate) fn new(routes: Routes, turns: &[Turn]) -> Arc<MediaScope> {
-        let (items, bytes) = room_left(turns);
-        Arc::new(MediaScope { routes, left: Mutex::new((items, bytes)) })
-    }
+    pub(crate) fn new(routes: Routes) -> Arc<MediaScope> { Arc::new(MediaScope { routes, left: Mutex::new(room_left(&[])) }) }
 
     fn has_room(&self) -> bool { self.left.lock().0 > 0 }
 
@@ -145,17 +143,51 @@ impl MediaScope {
     }
 }
 
+fn media_in(content: &[Content]) -> impl Iterator<Item = &MediaInput> {
+    content.iter().filter_map(|c| match c {
+        Content::Media(m) => Some(m),
+        _ => None,
+    })
+}
+
+/// How many files and bytes of them `media` is.
+fn weight<'a>(media: impl Iterator<Item = &'a MediaInput>) -> (usize, usize) { media.fold((0, 0), |(n, b), m| (n + 1, b.saturating_add(m.data.len()))) }
+
 /// Files and bytes a request with `turns` can still carry.
 pub(crate) fn room_left(turns: &[Turn]) -> (usize, usize) {
-    let (n, bytes) = turns
-        .iter()
-        .flat_map(|t| t.content.iter())
-        .filter_map(|c| match c {
-            Content::Media(m) => Some(m.data.len()),
-            _ => None,
-        })
-        .fold((0usize, 0usize), |(n, b), len| (n + 1, b.saturating_add(len)));
+    let (n, bytes) = weight(turns.iter().flat_map(|t| media_in(&t.content)));
     (MAX_INPUT_MEDIA_PER_REQUEST.saturating_sub(n), MAX_INPUT_MEDIA_BYTES_PER_REQUEST.saturating_sub(bytes))
+}
+
+/// The files a step opened (`fresh`) go into the next request: when that would carry more than it can, the oldest ones
+/// become notes that say how to look again (`refs`: [`media_key`] → "read_file …"). An agent that checks its work by
+/// looking at it can so look as often as it likes. What a person attached goes last: it is what the work is about.
+/// More goes at once than has to (down to half of what fits), because every change of the turns before costs the
+/// provider's prompt cache.
+pub(crate) fn make_room(turns: &mut [Turn], fresh: &[Content], refs: &mut HashMap<usize, String>) {
+    let (items, bytes) = weight(media_in(fresh));
+    let (free_items, free_bytes) = room_left(turns);
+    if items <= free_items && bytes <= free_bytes {
+        return;
+    }
+    let shown_by_a_tool = |t: &Turn| t.content.iter().any(|c| matches!(c, Content::ToolResult { .. }));
+    let newest = |attached: bool| turns.iter().rev().filter(move |t| shown_by_a_tool(t) != attached).flat_map(|t| media_in(&t.content).collect::<Vec<_>>().into_iter().rev());
+    let (mut items, mut bytes, mut keep) = (items, bytes, HashSet::new());
+    for m in newest(true).chain(newest(false)) {
+        (items, bytes) = (items + 1, bytes.saturating_add(m.data.len()));
+        if items > MAX_INPUT_MEDIA_PER_REQUEST / 2 || bytes > MAX_INPUT_MEDIA_BYTES_PER_REQUEST / 2 {
+            break;
+        }
+        keep.insert(media_key(m));
+    }
+    crate::compaction::note_media(turns, |m| {
+        let key = media_key(m);
+        if keep.contains(&key) {
+            return None;
+        }
+        let again = refs.remove(&key).map(|r| format!("; {r} to look at it again")).unwrap_or_default();
+        Some(format!("[{} {} was shown here and made room for newer files{again}]", kind_word(&m.mime, &m.name), m.name))
+    });
 }
 
 tokio::task_local! {
@@ -370,20 +402,24 @@ async fn read_media(env: &dyn AgentEnv, ctx: &AgentCtx, shown: &str, name: &str,
         // image or a recording may shrink when it is prepared).
         let pdf_max = MAX_NATIVE_PDF_BYTES.min(MAX_INPUT_MEDIA_BYTES_PER_REQUEST);
         match scope.as_ref() {
-            Some(s) if s.has_room() && kind == InputKind::Pdf && bytes.len() > pdf_max => {
+            _ if kind == InputKind::Pdf && bytes.len() > pdf_max => {
                 why_not = Some(format!("not shown because a model reads PDFs of up to {} directly", human_size(pdf_max as u64)))
             }
-            Some(s) if kind == InputKind::Pdf && !s.room_for(bytes.len()) => why_not = Some(FULL.into()),
-            Some(s) if s.has_room() => match env.prepare_media(ctx, name, bytes.clone()).await {
+            Some(s) if !s.has_room() || kind == InputKind::Pdf && !s.room_for(bytes.len()) => return Ok(err(next_step(name, &label))),
+            Some(s) => match env.prepare_media(ctx, name, bytes.clone()).await {
                 Ok(m) if s.take(m.data.len()) => {
                     let mut run = ok(format!("({name}: {label}{SHOWN_BELOW}"));
                     run.media = vec![m];
                     return Ok(run);
                 }
-                Ok(_) => why_not = Some(FULL.into()),
+                Ok(m) if m.data.len() > MAX_INPUT_MEDIA_BYTES_PER_REQUEST => {
+                    why_not = Some(format!("not shown because one request carries at most {}", human_size(MAX_INPUT_MEDIA_BYTES_PER_REQUEST as u64)))
+                }
+                Ok(_) => return Ok(err(next_step(name, &label))),
                 Err(e) => why_not = Some(format!("not shown because it could not be prepared ({})", one_line(&e))),
             },
-            _ => why_not = Some(FULL.into()),
+            // Without a scope no route is native.
+            None => {}
         }
     }
     let hint = if kind == InputKind::Image { image_hint(env, shown) } else { String::new() };
@@ -406,6 +442,15 @@ async fn read_media(env: &dyn AgentEnv, ctx: &AgentCtx, shown: &str, name: &str,
             Ok(err(nobody(name, &label, kind, &why, &hint)))
         }
     }
+}
+
+/// The step's room is taken by the files its other calls opened. The next step has it again, so nobody else is asked
+/// to describe what the model can see for itself.
+fn next_step(name: &str, label: &str) -> String {
+    format!(
+        "({name}: {label}. Not shown yet: one step shows at most {MAX_INPUT_MEDIA_PER_REQUEST} files or {}. Read it in your next step.)",
+        human_size(MAX_INPUT_MEDIA_BYTES_PER_REQUEST as u64)
+    )
 }
 
 fn cached(p: &Perceived) -> &'static str { if p.cached { ", from the cache" } else { "" } }
@@ -780,7 +825,7 @@ mod tests {
         let m = MediaInput::new("image/png", "a.png", vec![0u8; 1000]);
         let turns = vec![Turn::user_with_media("look", vec![m.clone(), m])];
         assert_eq!(room_left(&turns), (MAX_INPUT_MEDIA_PER_REQUEST - 2, MAX_INPUT_MEDIA_BYTES_PER_REQUEST - 2000));
-        let s = MediaScope::new(Routes::default(), &[]);
+        let s = MediaScope::new(Routes::default());
         assert!(s.take(10) && s.has_room());
         assert!(!s.take(MAX_INPUT_MEDIA_BYTES_PER_REQUEST), "too big for what is left");
     }

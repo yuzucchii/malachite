@@ -318,6 +318,66 @@ async fn read_file_of_a_png_shows_it_to_a_model_that_sees() {
 }
 
 #[tokio::test]
+async fn an_agent_may_look_as_often_as_it_likes_in_one_turn() {
+    let mut h = harness();
+    on_model(&mut h, "mock-vision");
+    *h.env.media.helper.lock() = Some(VISION.into());
+    let reference = h.env.media.attach("reference.png", "image/png", &png(900, 900));
+    let mut steps: Vec<Vec<ChatEvent>> = vec![];
+    for i in 0..14u32 {
+        h.env.files.lock().insert(h.info.workdir.join(format!("look{i}.png")), png(100 + i, 100));
+        steps.push(vec![tool_call(&format!("c{i}"), "read_file", json!({"path": format!("look{i}.png")})), done(StopReason::ToolUse)]);
+    }
+    steps.push(vec![text("It matches."), done(StopReason::EndTurn)]);
+    let chat = Arc::new(ScriptedChat::new(steps));
+    let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
+    deliver(&agent, &h.info, "make it look like this", vec![reference]);
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+
+    let reqs = requests(&chat);
+    let names = |r: &ChatRequest| r.turns.iter().flat_map(|t| media_of(t).into_iter().map(|m| m.name.clone()).collect::<Vec<_>>()).collect::<Vec<_>>();
+    let mut rewritten = 0;
+    for i in 0..14 {
+        let (sent, before) = (names(&reqs[i + 1]), names(&reqs[i]));
+        assert!(sent.len() <= mlc_protocol::media::MAX_INPUT_MEDIA_PER_REQUEST, "{sent:?}");
+        assert_eq!(sent.last().unwrap(), &format!("look{i}.png"), "the newest picture is always seen");
+        assert_eq!(sent[0], "reference.png", "what the person attached stays while pictures of the agent can go");
+        rewritten += usize::from(!sent.starts_with(&before));
+    }
+    assert!(rewritten <= 2, "the turns before are changed seldom, for the provider's cache: {rewritten}");
+    assert_eq!(h.env.media.count("perceive:"), 0, "nobody describes what the model can see");
+    let all: String = reqs.last().unwrap().turns.iter().map(text_of).collect::<Vec<_>>().join("\n");
+    assert!(all.contains("[image look0.png was shown here and made room for newer files; read_file look0.png to look at it again]"), "{all}");
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn more_files_than_one_step_shows_are_read_in_the_next() {
+    let mut h = harness();
+    on_model(&mut h, "mock-vision");
+    *h.env.media.helper.lock() = Some(VISION.into());
+    let calls = (0..9u32).map(|i| {
+        h.env.files.lock().insert(h.info.workdir.join(format!("p{i}.png")), png(100 + i, 100));
+        tool_call(&format!("c{i}"), "read_file", json!({"path": format!("p{i}.png")}))
+    });
+    let chat = Arc::new(ScriptedChat::new(vec![
+        calls.chain([done(StopReason::ToolUse)]).collect(),
+        vec![tool_call("again", "read_file", json!({"path": "p8.png"})), done(StopReason::ToolUse)],
+        vec![text("Seen."), done(StopReason::EndTurn)],
+    ]));
+    let agent = spawn_agent(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone());
+    agent.user_message("look at all nine");
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    let reqs = requests(&chat);
+    let first = reqs[1].turns.last().unwrap();
+    assert_eq!(media_of(first).len(), 8);
+    assert!(text_of(first).contains("(p8.png: PNG 108x100, 32 B. Not shown yet: one step shows at most 8 files or 12 MB. Read it in your next step.)"), "{}", text_of(first));
+    assert_eq!(media_of(reqs[2].turns.last().unwrap())[0].name, "p8.png");
+    assert_eq!(h.env.media.count("perceive:"), 0);
+    agent.stop().await;
+}
+
+#[tokio::test]
 async fn read_file_on_a_text_only_model_gets_the_helpers_answer() {
     let mut h = harness();
     *h.env.media.helper.lock() = Some(VISION.into());

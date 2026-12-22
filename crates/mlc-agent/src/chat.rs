@@ -788,10 +788,10 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
             break;
         }
 
-        // Execute tool calls in order. Files `read_file` shows the model share the room left in the request.
+        // Execute tool calls in order. Files `read_file` shows the model share the room of one request.
         let mut results: Vec<Content> = vec![];
         let mut cancelled_at: Option<usize> = None;
-        let scope = perceive::MediaScope::new(routes.clone(), &st.transcript);
+        let scope = perceive::MediaScope::new(routes.clone());
         for (i, (call_id, name, args)) in calls.iter().enumerate() {
             if finish.is_some() || waiting {
                 // Nothing runs after `finish_task`, or once the turn is stopped to wait for the owner.
@@ -914,6 +914,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         if finish.is_none() && !waiting {
             step_notice(&mut results, max_steps.saturating_sub(step));
         }
+        perceive::make_room(&mut st.transcript, &results, &mut st.media_refs);
         st.transcript.push(Turn { role: Role::User, content: results });
         if finish.is_some() {
             break;
