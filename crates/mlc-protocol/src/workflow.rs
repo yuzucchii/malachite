@@ -16,6 +16,7 @@
 //! * [`review`]: findings, what an agent reports with `finish_task`, the ledger, the rounds of a review.
 //! * [`faults`]: what went wrong with an agent, and what comes next.
 //! * [`steer`]: what the orchestrator and the owner decide while it runs.
+//! * [`show`]: which lines people see of it, and their words.
 //!
 //! All of it is shapes and pure functions. The executor is `mlc-daemon`'s `workflow.rs`; the agent tools and the words
 //! agents read are `mlc-agent`'s `tools/workflow.rs` and `swarm.rs`.
@@ -23,6 +24,7 @@
 pub mod faults;
 pub mod graph;
 pub mod review;
+pub mod show;
 pub mod steer;
 
 use crate::Millis;
