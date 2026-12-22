@@ -12,7 +12,14 @@
 //! `clonefile(2)` clone of its entry in the shared fingerprint cache
 //! (`crate::fpcache`, plan §4), copied where cloning is not possible. Moving
 //! a working copy to another change re-links only the paths whose contents
-//! changed.
+//! changed. A large file an agent commits becomes the entry itself, as a clone
+//! of the agent's own file, so the next working copy shares its blocks with it.
+//!
+//! **Put away** ([`WorkspaceHandle::put_away`]). A working copy whose every
+//! file is saved on its branch can be moved out of the way to free its disk
+//! space. The state file stays and says so; opening the workspace again lays
+//! the files out from the branch, and what `delete_file` kept can still be
+//! restored.
 //!
 //! **Merges that wait for a decision** (`docs/VCS_FINGERPRINT_PLAN.md` §5.1).
 //! No conflict markers are ever written into a working copy:
@@ -60,6 +67,10 @@ const MAILBOX: usize = 64;
 /// when the entry was recorded (guards against same-tick modifications).
 const RACY_NS: i64 = 2_000_000_000;
 
+/// A committed file of at least this size becomes the shared entry of its contents. Below it, the entry costs more
+/// time at the commit than the blocks are worth.
+const SHARE_COMMITTED: usize = 64 * 1024;
+
 pub(crate) struct ActorEntry {
     branch: String,
     tx: mpsc::WeakSender<Msg>,
@@ -75,8 +86,26 @@ enum Msg {
     Restore { path: String, from: Option<ChangesetId>, reply: oneshot::Sender<Result<Vec<String>>> },
     SyncFrom { branch: String, author: Author, reply: oneshot::Sender<Result<MergeOutcome>> },
     Head(oneshot::Sender<Result<ChangesetId>>),
+    PutAway { to: PathBuf, unsaved: UnsavedIn, reply: oneshot::Sender<Result<PutAway>> },
     Panic(oneshot::Sender<Result<()>>),
     Close(oneshot::Sender<Result<()>>),
+}
+
+/// Given the moved working copy and what its base records, names the files that are saved nowhere (one per folder is
+/// enough). See [`WorkspaceHandle::put_away`].
+pub type UnsavedIn = Box<dyn FnOnce(&Path, &dyn Fn(&str) -> bool) -> Vec<String> + Send>;
+
+/// What [`WorkspaceHandle::put_away`] did. Everything but `Gone` left the working copy as it was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PutAway {
+    /// The working copy is at the place it was moved to and the actor has stopped.
+    Gone,
+    /// These files have changes that are not committed.
+    Uncommitted(Vec<String>),
+    /// Its last commit is not on its branch (a merge waits for a decision).
+    NotOnBranch,
+    /// These files are left out by the ignore rules, so no commit has them.
+    Unsaved(Vec<String>),
 }
 
 impl Msg {
@@ -89,6 +118,7 @@ impl Msg {
             }
             Msg::SyncFrom { reply, .. } => drop(reply.send(Err(e))),
             Msg::Head(r) => drop(r.send(Err(e))),
+            Msg::PutAway { reply, .. } => drop(reply.send(Err(e))),
             Msg::Panic(r) | Msg::Close(r) => drop(r.send(Err(e))),
         }
     }
@@ -191,6 +221,15 @@ impl WorkspaceHandle {
         self.call(Msg::Head).await
     }
 
+    /// Move the working copy to `to` (on the same volume, not there yet) if nothing in it would be lost: no uncommitted
+    /// change, its last commit on its branch, and `unsaved` finds no file outside history. Checked before the move and
+    /// again after it, so a file written meanwhile brings the working copy back. The actor stops; the next
+    /// [`Repo::workspace`] for the same place lays the files out from the branch again.
+    pub async fn put_away(&self, to: &Path, unsaved: UnsavedIn) -> Result<PutAway> {
+        let to = to.to_path_buf();
+        self.call(|reply| Msg::PutAway { to, unsaved, reply }).await
+    }
+
     /// Persist state and stop the actor. Other handles get `ActorClosed` afterwards.
     pub async fn close(&self) -> Result<()> {
         match self.call(Msg::Close).await {
@@ -219,7 +258,7 @@ struct DirEntry {
     recorded_ns: i64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct StateFile {
     branch: String,
     workdir: PathBuf,
@@ -237,6 +276,10 @@ struct StateFile {
     /// edits of the working copy; kept until the next commit.
     #[serde(default)]
     abandoned: Option<ChangesetId>,
+    /// The working copy was put away ([`WorkspaceHandle::put_away`]): a missing or empty folder is laid out again,
+    /// not read as "every file was deleted".
+    #[serde(default)]
+    away: bool,
 }
 
 struct ActorState {
@@ -372,7 +415,7 @@ async fn supervise(initial: ActorState, mut rx: mpsc::Receiver<Msg>, restarts: A
             let _ = reply.send(r);
             break;
         }
-        let st = match state.take() {
+        let mut st = match state.take() {
             Some(s) => s,
             None => {
                 let (r, b, w) = (repo.clone(), branch.clone(), workdir.clone());
@@ -390,14 +433,16 @@ async fn supervise(initial: ActorState, mut rx: mpsc::Receiver<Msg>, restarts: A
                 }
             }
         };
-        match tokio::task::spawn_blocking(move || {
-            let mut st = st;
-            st.handle(msg);
-            st
-        })
-        .await
-        {
-            Ok(st) => state = Some(st),
+        let handled = tokio::task::spawn_blocking(move || {
+            let here = st.handle(msg);
+            here.then_some(st)
+        });
+        match handled.await {
+            Ok(Some(st)) => state = Some(st),
+            Ok(None) => {
+                rx.close();
+                break;
+            }
             Err(e) => {
                 restarts.fetch_add(1, Ordering::Relaxed);
                 tracing::error!("workspace actor for {} crashed: {e}; restarting from disk", workdir.display());
@@ -420,18 +465,20 @@ impl ActorState {
             .and_then(|b| rmp_serde::from_slice::<StateFile>(&b).ok())
             .filter(|s| s.branch == branch && s.workdir == workdir);
         let exists = workdir.exists();
-        let mut st = if let (Some(saved), true) = (saved, exists) {
+        let empty = !exists || std::fs::read_dir(&workdir).map(|mut d| d.next().is_none()).unwrap_or(false);
+        let laid_out = exists && !(empty && saved.as_ref().is_some_and(|s| s.away));
+        let trash_of = |saved: HashMap<String, (EntryKind, ObjectId, bool)>| -> HashMap<String, FileMeta> {
+            saved.into_iter().map(|(k, (kind, hash, exec))| (k, FileMeta::new(kind, hash, exec))).collect()
+        };
+        let mut st = if let (Some(saved), true) = (&saved, laid_out) {
+            let saved = saved.clone();
             let base_tree = repo.tree_of(&saved.base)?;
             ActorState {
                 base_files: tree_ops::flatten(&repo.inner.store, &base_tree)?,
                 base: saved.base,
                 base_tree,
                 dirstate: saved.dirstate,
-                trash: saved
-                    .trash
-                    .into_iter()
-                    .map(|(k, (kind, hash, exec))| (k, FileMeta::new(kind, hash, exec)))
-                    .collect(),
+                trash: trash_of(saved.trash),
                 moves: saved.moves,
                 waiting: saved.waiting,
                 abandoned: saved.abandoned,
@@ -441,15 +488,14 @@ impl ActorState {
                 state_path: sp,
             }
         } else {
-            let empty = !exists
-                || std::fs::read_dir(&workdir).map(|mut d| d.next().is_none()).unwrap_or(false);
             let base_tree = repo.tree_of(&head)?;
             let mut st = ActorState {
                 base_files: FlatTree::new(),
                 base: head,
                 base_tree,
                 dirstate: HashMap::new(),
-                trash: HashMap::new(),
+                // What was deleted before the working copy went away can still be restored.
+                trash: saved.map(|s| trash_of(s.trash)).unwrap_or_default(),
                 moves: BTreeMap::new(),
                 waiting: None,
                 abandoned: None,
@@ -471,7 +517,9 @@ impl ActorState {
         Ok(st)
     }
 
-    fn persist(&self) -> Result<()> {
+    fn persist(&self) -> Result<()> { self.persist_as(false) }
+
+    fn persist_as(&self, away: bool) -> Result<()> {
         let sf = StateFile {
             branch: self.branch.clone(),
             workdir: self.workdir.clone(),
@@ -481,6 +529,7 @@ impl ActorState {
             moves: self.moves.clone(),
             waiting: self.waiting.clone(),
             abandoned: self.abandoned,
+            away,
         };
         let data = rmp_serde::to_vec(&sf).map_err(|e| VcsError::Other(e.to_string()))?;
         fsutil::atomic_write(&self.state_path, &data)
@@ -690,7 +739,8 @@ impl ActorState {
         Ok((working, changes))
     }
 
-    fn handle(&mut self, msg: Msg) {
+    /// `false` once the working copy was put away: there is nothing left to act on.
+    fn handle(&mut self, msg: Msg) -> bool {
         match msg {
             Msg::Status(r) => {
                 let _ = r.send(self.status(false));
@@ -716,11 +766,52 @@ impl ActorState {
             Msg::Head(r) => {
                 let _ = r.send(Ok(self.base));
             }
+            Msg::PutAway { to, unsaved, reply } => {
+                let r = self.put_away(&to, unsaved);
+                let here = !matches!(r, Ok(PutAway::Gone));
+                let _ = reply.send(r);
+                return here;
+            }
             Msg::Panic(_r) => panic!("injected workspace actor panic"),
             Msg::Close(r) => {
                 let _ = r.send(self.persist());
             }
         }
+        true
+    }
+
+    fn put_away(&mut self, to: &Path, unsaved: UnsavedIn) -> Result<PutAway> {
+        self.reconcile()?;
+        if self.waiting.is_some() || !self.repo.is_ancestor(&self.base, &self.repo.head(&self.branch)?)? {
+            return Ok(PutAway::NotOnBranch);
+        }
+        let uncommitted = |c: Vec<TreeChange>| PutAway::Uncommitted(c.into_iter().map(|(path, ..)| path).collect());
+        let (_, changes) = self.changes_vs_base()?;
+        if !changes.is_empty() {
+            return Ok(uncommitted(changes));
+        }
+        // Written down first: a crash after the move finds the folder missing and the reason for it.
+        self.persist_as(true)?;
+        let home = self.workdir.clone();
+        if let Err(e) = std::fs::rename(&home, to).at(&home) {
+            self.persist()?;
+            return Err(e);
+        }
+        self.workdir = to.to_path_buf();
+        // Nobody finds it under its name now: what is there is what would go.
+        let found = self.changes_vs_base().map(|(_, changes)| match changes.is_empty() {
+            false => uncommitted(changes),
+            true => match unsaved(to, &|path| self.base_files.contains_key(path)) {
+                files if files.is_empty() => PutAway::Gone,
+                files => PutAway::Unsaved(files),
+            },
+        });
+        self.workdir = home;
+        if !matches!(found, Ok(PutAway::Gone)) {
+            std::fs::rename(to, &self.workdir).at(to)?;
+            self.persist()?;
+        }
+        found
     }
 
     fn status(&mut self, with_diff: bool) -> Result<Vec<FileChange>> {
@@ -783,6 +874,7 @@ impl ActorState {
         let _ticket = store.write_ticket();
         let mut w = store.writer();
         let mut map: BTreeMap<String, Option<FileMeta>> = BTreeMap::new();
+        let mut large: Vec<(ObjectId, PathBuf)> = Vec::new();
         for (path, _, after) in &changes {
             match after {
                 None => {
@@ -801,6 +893,9 @@ impl ActorState {
                     let hash = w.put(ObjectKind::Blob, &data)?;
                     if hash != m.hash {
                         self.dirstate.remove(path);
+                    }
+                    if m.kind == EntryKind::File && data.len() >= SHARE_COMMITTED {
+                        large.push((hash, abs));
                     }
                     map.insert(path.clone(), Some(FileMeta { hash, version: None, ..*m }));
                 }
@@ -825,6 +920,7 @@ impl ActorState {
         }
         drop(w);
         let assigned: HashMap<String, Option<ObjectId>> = versions.assigned.into_iter().collect();
+        large.par_iter().for_each(|(fp, file)| repo.fp_cache().adopt(fp, file));
         match repo.inner.refs.cas(&self.branch, self.base, id, "commit", message) {
             Ok(()) => {
                 self.adopt_commit(id, tree, map, &assigned);
@@ -993,10 +1089,10 @@ impl ActorState {
         if items.is_empty() {
             return Err(VcsError::NotFound(rel));
         }
+        let files: Vec<(&str, FileMeta)> = items.iter().map(|(p, m)| (p.as_str(), *m)).collect();
+        repo.place_files(&self.workdir, &files, true)?;
         let mut restored = Vec::new();
-        for (p, m) in items {
-            let data = store.get_kind(&m.hash, ObjectKind::Blob)?;
-            fsutil::write_entry(&self.workdir.join(&p), &data, m.exec, m.kind == EntryKind::Symlink)?;
+        for (p, _) in items {
             self.trash.remove(&p);
             self.dirstate.remove(&p);
             restored.push(p);

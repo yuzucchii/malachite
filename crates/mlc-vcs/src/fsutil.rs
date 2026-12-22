@@ -293,6 +293,26 @@ pub(crate) fn clone_file(src: &Path, dst: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// Does the file carry extended attributes of its own? macOS itself marks files with where they came from
+/// (`com.apple.provenance`), which means nothing here.
+pub(crate) fn has_own_xattrs(p: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c) = std::ffi::CString::new(p.as_os_str().as_bytes()) else { return true };
+        let mut names = [0u8; 256];
+        // SAFETY: valid C string; the kernel writes at most `names.len()` bytes.
+        let n = unsafe { libc::listxattr(c.as_ptr(), names.as_mut_ptr().cast(), names.len(), libc::XATTR_NOFOLLOW) };
+        // More names than fit are an error too: that file has its own.
+        usize::try_from(n).map_or(true, |n| names[..n].split(|b| *b == 0).any(|x| !x.is_empty() && x != b"com.apple.provenance"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = p;
+        false
+    }
+}
+
 /// Set a file's access and modification times to now (not following symlinks).
 pub(crate) fn touch_now(p: &Path) -> Result<()> {
     use std::os::unix::ffi::OsStrExt;

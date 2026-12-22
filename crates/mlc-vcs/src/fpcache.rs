@@ -207,13 +207,7 @@ impl FpCache {
     fn write_entry(&self, path: &Path, fp: &ObjectId, data: &[u8]) -> Result<()> {
         let dir = path.parent().expect("entry paths have a parent");
         std::fs::create_dir_all(dir).at(dir)?;
-        static N: AtomicU64 = AtomicU64::new(0);
-        let tmp = dir.join(format!(
-            ".tmp-{}-{}-{}",
-            &fp.to_hex()[..16],
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
+        let tmp = tmp_name(dir, fp);
         let written = (|| -> std::io::Result<()> {
             let mut f = std::fs::File::create(&tmp)?;
             f.write_all(data)?;
@@ -226,6 +220,36 @@ impl FpCache {
             return Err(VcsError::Io { path: path.to_path_buf(), source: e });
         }
         Ok(())
+    }
+
+    /// Make a clone of `file` the entry of `fp`, whose contents it had when it was read a moment ago. It may have
+    /// changed since, so the entry counts as one this process did not write: [`FpCache::ensure`] checks it before its
+    /// first use. Only saves space and time; a failure is no error.
+    pub(crate) fn adopt(&self, fp: &ObjectId, file: &Path) {
+        let path = self.entry_path(fp);
+        // A clone carries the extended attributes along: one that has any of its own is not for everybody.
+        if path.exists() || fsutil::has_own_xattrs(file) {
+            return;
+        }
+        self.note_used([*fp]);
+        let dir = path.parent().expect("entry paths have a parent");
+        let tmp = tmp_name(dir, fp);
+        let made = std::fs::create_dir_all(dir).and_then(|()| fsutil::clone_file(file, &tmp)).and_then(|cloned| {
+            if cloned {
+                std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o444))?;
+                fsutil::touch_now(&tmp).map_err(std::io::Error::other)?;
+                self.0.verified.remove(fp);
+                // Never over an entry somebody wrote meanwhile: that one may already count as checked.
+                std::fs::hard_link(&tmp, &path)?;
+            }
+            Ok(())
+        });
+        if let Err(e) = made
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            tracing::debug!("share {}: {e}", file.display());
+        }
+        let _ = std::fs::remove_file(&tmp);
     }
 
     /// Put file `m` at `dst`: a clone of its cache entry (see the module
@@ -392,7 +416,6 @@ impl FpCache {
         };
         // 3. Walk the entries.
         let mut freed = 0u64;
-        let mut n = 0u64;
         let rd = std::fs::read_dir(&self.0.root).at(&self.0.root)?;
         for shard in rd.filter_map(|e| e.ok()) {
             if !is_shard(&shard.file_name().to_string_lossy()) {
@@ -421,23 +444,8 @@ impl FpCache {
                     freed += md.len();
                     continue;
                 }
-                let tomb = path.with_file_name(format!(".del-{name}-{}-{n}", std::process::id()));
-                n += 1;
-                if std::fs::rename(&path, &tomb).is_err() {
-                    continue;
-                }
-                self.point("release:moved", &fp);
-                // Re-check under the lock users note under (module docs).
-                if self.0.gens.lock().cur.contains(&fp) {
-                    if path.exists() || std::fs::rename(&tomb, &path).is_err() {
-                        let _ = std::fs::remove_file(&tomb);
-                    }
-                    continue;
-                }
-                self.0.verified.remove(&fp);
-                match std::fs::remove_file(&tomb) {
-                    Ok(()) => freed += md.len(),
-                    Err(err) => tracing::warn!("gc: cannot remove {}: {err}", tomb.display()),
+                if self.let_go(&path, &fp) {
+                    freed += md.len();
                 }
             }
         }
@@ -446,11 +454,54 @@ impl FpCache {
         }
         Ok(freed)
     }
+
+    /// Remove the entry of `fp` unless somebody notes it as used meanwhile (module docs).
+    fn let_go(&self, path: &Path, fp: &ObjectId) -> bool {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let tomb = path.with_file_name(format!(".del-{}-{}-{}", fp.to_hex(), std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        if std::fs::rename(path, &tomb).is_err() {
+            return false;
+        }
+        self.point("release:moved", fp);
+        // Re-check under the lock users note under.
+        if self.0.gens.lock().cur.contains(fp) {
+            if path.exists() || std::fs::rename(&tomb, path).is_err() {
+                let _ = std::fs::remove_file(&tomb);
+            }
+            return false;
+        }
+        self.0.verified.remove(fp);
+        match std::fs::remove_file(&tomb) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("gc: cannot remove {}: {e}", tomb.display());
+                false
+            }
+        }
+    }
+
+    /// Remove these entries (files of the cache's root) even though a branch still has their contents: they are written
+    /// again when a working copy needs them. One that was used since the last release stays. Returns the removed ones.
+    pub(crate) fn drop_entries(&self, files: &[PathBuf]) -> Vec<PathBuf> {
+        let _flight = self.0.release.lock();
+        let gone = files.iter().filter(|f| {
+            let Some(fp) = f.file_name().and_then(|n| ObjectId::from_hex(&n.to_string_lossy())) else { return false };
+            let path = self.entry_path(&fp);
+            path.file_name() == f.file_name() && !self.0.gens.lock().cur.contains(&fp) && self.let_go(&path, &fp)
+        });
+        gone.cloned().collect()
+    }
 }
 
 /// `<root>/<aa>`: a directory of entries.
 fn is_shard(name: &str) -> bool {
     name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A name for an entry that is being written.
+fn tmp_name(dir: &Path, fp: &ObjectId) -> PathBuf {
+    static N: AtomicU64 = AtomicU64::new(0);
+    dir.join(format!(".tmp-{}-{}-{}", &fp.to_hex()[..16], std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
 }
 
 /// `dst` with a hidden temporary name in the same directory.

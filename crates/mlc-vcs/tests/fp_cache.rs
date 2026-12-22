@@ -321,3 +321,111 @@ async fn sweeps_racing_working_copies_never_break_one() {
     let f = repo.fsck().unwrap();
     assert!(f.missing.is_empty() && f.corrupt.is_empty(), "{f:?}");
 }
+
+/// Bytes that go when `p` goes: what it shares with a clone does not count.
+#[cfg(target_os = "macos")]
+fn private_bytes(p: &Path) -> u64 {
+    #[repr(C, packed(4))]
+    struct Answer {
+        len: u32,
+        private: u64,
+    }
+    const FSOPT_ATTR_CMN_EXTENDED: u32 = 0x20;
+    const ATTR_CMNEXT_PRIVATESIZE: u32 = 0x8;
+    // Blocks are counted once they are on disk.
+    unsafe { libc::sync() };
+    let path = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: zeroed is a valid attrlist and answer; the buffer is as long as said.
+    unsafe {
+        let mut ask: libc::attrlist = std::mem::zeroed();
+        ask.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
+        ask.forkattr = ATTR_CMNEXT_PRIVATESIZE;
+        let mut out: Answer = std::mem::zeroed();
+        let rc = libc::getattrlist(path.as_ptr(), (&raw mut ask).cast(), (&raw mut out).cast(), size_of::<Answer>(), FSOPT_ATTR_CMN_EXTENDED);
+        assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        out.private
+    }
+}
+
+/// An image an agent made and committed is on disk once, however many working copies have it: the agent's own file and
+/// every later copy share their blocks, and changing one changes nobody else's.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_committed_file_is_shared_with_the_working_copy_it_came_from() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache/fp");
+    let repo = open(&t.path().join("vcs"), &cache);
+    repo.create_empty_branch("main", None).unwrap();
+    let first = repo.workspace("main", t.path().join("w0")).await.unwrap();
+    let image: String = (0..600_000u32).map(|i| char::from(33 + (i.wrapping_mul(2_654_435_761) >> 25) as u8 % 90)).collect();
+    write(&t.path().join("w0"), "art/layer.png", &image);
+    write(&t.path().join("w0"), "small.txt", "small\n");
+    first.commit(Author::Human, "art").await.unwrap().unwrap();
+    let made = t.path().join("w0/art/layer.png");
+    assert_eq!(mode(&entry(&cache, &image)), 0o444);
+    assert!(!entry(&cache, "small\n").exists() && mode(&made) == 0o644);
+
+    for i in 1..=60 {
+        repo.create_branch(&format!("agent/{i}"), "main", None).unwrap();
+        let dir = t.path().join(format!("w{i}"));
+        repo.workspace(&format!("agent/{i}"), &dir).await.unwrap().close().await.unwrap();
+        assert_eq!(fs::read_to_string(dir.join("art/layer.png")).unwrap(), image);
+    }
+    assert_eq!(private_bytes(&made), 0, "the file it came from shares its blocks");
+    assert!((1..=60).all(|i| private_bytes(&t.path().join(format!("w{i}/art/layer.png"))) == 0));
+    fs::write(&made, "painted over").unwrap();
+    assert_eq!(fs::read_to_string(t.path().join("w7/art/layer.png")).unwrap(), image);
+    assert_eq!(fs::read_to_string(entry(&cache, &image)).unwrap(), image);
+    first.close().await.unwrap();
+}
+
+/// The file may change between the commit's read and the clone: such an entry is never handed to anybody.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_entry_taken_from_a_working_copy_is_checked_before_use() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache/fp");
+    let repo = open(&t.path().join("vcs"), &cache);
+    repo.create_empty_branch("main", None).unwrap();
+    let ws = repo.workspace("main", t.path().join("w0")).await.unwrap();
+    let text = "contents\n".repeat(10_000);
+    write(&t.path().join("w0"), "big.txt", &text);
+    ws.commit(Author::Human, "big").await.unwrap().unwrap();
+    let e = entry(&cache, &text);
+    fs::set_permissions(&e, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&e, "something else").unwrap();
+    let wd = t.path().join("w1");
+    repo.create_branch("b", "main", None).unwrap();
+    repo.workspace("b", &wd).await.unwrap();
+    assert_eq!(fs::read_to_string(wd.join("big.txt")).unwrap(), text);
+}
+
+/// Entries dropped to free space come back when a working copy needs them; one in use now stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropped_entries_are_written_again() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache/fp");
+    let dir = t.path().join("vcs");
+    let repo = open(&dir, &cache);
+    repo.create_empty_branch("main", None).unwrap();
+    commit(&repo, "main", "a.txt", "aaa\n");
+    repo.workspace("main", t.path().join("w0")).await.unwrap().close().await.unwrap();
+    let e = entry(&cache, "aaa\n");
+    assert!(repo.drop_cached_files(std::slice::from_ref(&e)).is_empty(), "used a moment ago");
+    drop(repo);
+    let repo = loop {
+        // The actor of the closed working copy lets go of the repository in its own time.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let repo = open(&dir, &cache);
+        if repo.drop_cached_files(std::slice::from_ref(&e)) == [e.clone()] {
+            break repo;
+        }
+    };
+    assert!(!e.exists());
+    assert!(repo.drop_cached_files(&[t.path().join("w0/a.txt"), cache.join("claims")]).is_empty());
+    repo.create_branch("b", "main", None).unwrap();
+    let wd = t.path().join("w1");
+    repo.workspace("b", &wd).await.unwrap();
+    assert_eq!(fs::read_to_string(wd.join("a.txt")).unwrap(), "aaa\n");
+    assert!(e.exists());
+}

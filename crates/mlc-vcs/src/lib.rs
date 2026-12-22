@@ -76,7 +76,7 @@ pub use refs::OpLogEntry;
 pub use repo::{FolderScan, MAX_IMPORT_FILE, MergeOutcome, Repo, RepoOptions};
 pub use store::{ObjectStore, StoreStats, WriteSession};
 pub use tree_ops::{FileMeta, FlatTree};
-pub use workspace::WorkspaceHandle;
+pub use workspace::{PutAway, UnsavedIn, WorkspaceHandle};
 
 /// Default branch name used by the daemon for imported projects.
 pub const MAIN_BRANCH: &str = "main";
