@@ -59,7 +59,7 @@ impl Limits {
             return Some(req);
         }
         let until = long?;
-        Some(HoldRequest { provider: provider.clone(), until_ms: Some(until), window: self.window_resetting_at(until), reason: HoldReason::LimitReached })
+        Some(HoldRequest { provider: provider.clone(), until_ms: Some(until), window: self.window_resetting_at(until), reason: HoldReason::LimitReached, note: None })
     }
 
     /// The label of the last seen window that resets at about `until` (a ChatGPT 429 carries the reset, not the window).
@@ -83,7 +83,7 @@ fn rejected_hold(provider: &ProviderId, windows: &[UsageWindow]) -> Option<HoldR
         .iter()
         .filter(|w| w.status.is_rejected())
         .max_by(|a, b| a.resets_at_ms.unwrap_or(0).cmp(&b.resets_at_ms.unwrap_or(0)).then(a.binding.cmp(&b.binding)))?;
-    Some(HoldRequest { provider: provider.clone(), until_ms: w.resets_at_ms, window: Some(label_of(w)), reason: HoldReason::LimitReached })
+    Some(HoldRequest { provider: provider.clone(), until_ms: w.resets_at_ms, window: Some(label_of(w)), reason: HoldReason::LimitReached, note: None })
 }
 
 /// Who a person pays for a provider, in usage words: "Claude" (Claude Code), "ChatGPT" (the ChatGPT sign-in), else
@@ -181,7 +181,7 @@ mod tests {
     }
 
     fn hold(provider: ProviderId, window: Option<&str>, until: Option<u64>) -> HoldRequest {
-        HoldRequest { provider, until_ms: until, window: window.map(String::from), reason: HoldReason::LimitReached }
+        HoldRequest { provider, until_ms: until, window: window.map(String::from), reason: HoldReason::LimitReached, note: None }
     }
 
     #[test]

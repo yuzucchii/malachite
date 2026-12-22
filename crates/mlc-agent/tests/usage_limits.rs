@@ -454,7 +454,7 @@ async fn claude_refused_after_a_rejected_window_waits_instead_of_failing() {
     agent.user_message("build it");
     assert_eq!(finished(&env, 1).await, MessageStatus::Complete);
     let holds = env.holds.lock().clone();
-    assert_eq!(holds, vec![HoldRequest { provider: ProviderId::ClaudeCode, until_ms: Some(reset), window: Some("5-hour".into()), reason: HoldReason::LimitReached }]);
+    assert_eq!(holds, vec![HoldRequest { provider: ProviderId::ClaudeCode, until_ms: Some(reset), window: Some("5-hour".into()), reason: HoldReason::LimitReached, note: None }]);
     let text = env.last_text();
     assert!(text.starts_with("Started the parser.\n\n_(Paused: Claude's 5-hour limit. Resumes "), "{text}");
     assert_eq!(*env.meters.lock(), vec![rejected], "the meter is booked");

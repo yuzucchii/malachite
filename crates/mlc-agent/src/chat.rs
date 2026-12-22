@@ -154,6 +154,7 @@ fn rate_pause(st: &mut ChatState, provider: &mlc_protocol::ProviderId, err: &Llm
         until_ms: Some(mlc_protocol::now_ms() + ms),
         window: Some("rate".into()),
         reason: mlc_protocol::usage::HoldReason::Other,
+        note: st.pause_note.clone(),
     })
 }
 
@@ -826,18 +827,24 @@ async fn load_history(core: &Core, st: &mut ChatState, ctx: &AgentCtx, input: &U
             && last.author == input.author && last.text().trim() == input.text.trim() {
                 msgs.pop();
             }
-    st.transcript = transcript_from_history(&msgs, ctx.agent, is_coordinator(ctx));
+    let notices = core.env.notices_taken(ctx).await;
+    st.transcript = transcript_from_history(&msgs, ctx.agent, is_coordinator(ctx), &notices);
 }
 
 /// Rebuild model turns from persisted messages of the agent's room. `coordinator`: the Chordinator's notes name a
-/// worker for opening a file again, not a tool it lacks.
-pub(crate) fn transcript_from_history(msgs: &[Message], me: AgentId, coordinator: bool) -> Vec<Turn> {
+/// worker for opening a file again, not a tool it lacks. `notices`: the system messages that were an input of this
+/// agent ([`crate::env::AgentEnv::notices_taken`]); the others are for people and stay out, as in the live turns.
+pub(crate) fn transcript_from_history(msgs: &[Message], me: AgentId, coordinator: bool, notices: &[MessageId]) -> Vec<Turn> {
     let mut turns = Vec::new();
     for m in msgs {
         match m.author {
             Author::Human => {
                 let t = perceive::with_notes(m.text(), &attachment_notes(m, coordinator));
                 if !t.trim().is_empty() { turns.push(Turn::user(t)); }
+            }
+            Author::System if notices.contains(&m.id) => {
+                let t = m.text();
+                if !t.trim().is_empty() { turns.push(Turn::user(format!("[System notice]\n{t}"))); }
             }
             Author::System => {}
             Author::Agent(id) if id != me => {
@@ -963,7 +970,7 @@ mod tests {
                 ],
             ),
         ];
-        let t = transcript_from_history(&msgs, me, false);
+        let t = transcript_from_history(&msgs, me, false, &[]);
         assert_eq!(t.len(), 6, "{t:#?}");
         assert_eq!(t[0], Turn::user("hi"));
         assert_eq!(t[1].role, Role::Assistant);
@@ -971,6 +978,21 @@ mod tests {
         assert!(matches!(&t[3].content[0], Content::ToolCall { call_id, .. } if call_id == "b"));
         assert!(matches!(&t[4].content[0], Content::ToolResult { call_id, is_error: true, .. } if call_id == "b"));
         assert_eq!(t[5], Turn::assistant("done"));
+    }
+
+    #[test]
+    fn a_reloaded_conversation_keeps_the_notices_the_agent_was_given() {
+        let me = AgentId::new();
+        let text = |t: &str| vec![Part::Text { text: t.into() }];
+        let msgs = vec![
+            msg(Author::System, text("It now uses another model.")),
+            msg(Author::System, text("Workflow \"job\" is done.")),
+            msg(Author::Agent(me), text("Good.")),
+        ];
+        let given = [msgs[1].id];
+        // The same form as the live turn's input (`UserInput::turn_text`).
+        assert_eq!(transcript_from_history(&msgs, me, false, &given), [Turn::user("[System notice]\nWorkflow \"job\" is done."), Turn::assistant("Good.")]);
+        assert_eq!(transcript_from_history(&msgs, me, false, &[]), [Turn::assistant("Good.")]);
     }
 
     #[test]
@@ -990,7 +1012,7 @@ mod tests {
                 Part::Text { text: "It is a dialog.".into() },
             ],
         )];
-        let t = transcript_from_history(&msgs, me, false);
+        let t = transcript_from_history(&msgs, me, false, &[]);
         let outputs: Vec<&str> = t[1]
             .content
             .iter()
@@ -1050,7 +1072,7 @@ mod tests {
             msg(Author::Agent(other), vec![Part::Text { text: "mine".into() }, Part::Attachment { attachment: att.clone() }]),
             msg(Author::Agent(me), vec![Part::Text { text: "made it".into() }, Part::Attachment { attachment: att }]),
         ];
-        let t = transcript_from_history(&msgs, me, false);
+        let t = transcript_from_history(&msgs, me, false, &[]);
         let note = "[Attached: shot.png (PNG, 2.0 KB), handle attachment:att_3f9a12bc45de; not shown again, read_file it to look at it]";
         assert_eq!(t[0], Turn::user(note));
         assert_eq!(t[1], Turn::user(format!("[Message from agent {other}]\nmine\n\n{note}")));

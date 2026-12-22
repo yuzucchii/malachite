@@ -230,11 +230,12 @@ pub(crate) async fn restore(core: &Core, st: &mut ChatState, ctx: &AgentCtx) -> 
     if after.last().is_some_and(|m| answers_current_input(core, m, ctx.agent)) {
         after.pop();
     }
+    let notices = core.env.notices_taken(ctx).await;
     let skip = after.len().saturating_sub(RESTORE_TAIL);
     let mut turns: Vec<Turn> = Vec::new();
     let mut ends: Vec<(usize, MessageId)> = Vec::new();
     for m in &after[skip..] {
-        turns.extend(crate::chat::transcript_from_history(std::slice::from_ref(*m), ctx.agent, crate::prompt::is_coordinator(ctx)));
+        turns.extend(crate::chat::transcript_from_history(std::slice::from_ref(*m), ctx.agent, crate::prompt::is_coordinator(ctx), &notices));
         ends.push((turns.len(), m.id));
     }
     let added = prepend_summary(&mut turns, summary.text.clone());

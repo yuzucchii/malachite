@@ -726,7 +726,18 @@ async fn write_file(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: Optio
     let existed = env.fs_read(ctx, &r.abs).await.is_ok();
     env.fs_write(ctx, &r.abs, content.as_bytes()).await.map_err(|e| format!("{e:#}"))?;
     let shown = r.rel.clone().unwrap_or_else(|| r.abs.display().to_string());
-    Ok(ok(format!("{} {} ({} bytes, {} lines)", if existed { "Overwrote" } else { "Created" }, shown, content.len(), content.lines().count())))
+    let unrecorded = unrecorded_note(env, ctx, r.rel.as_deref()).await;
+    Ok(ok(format!("{} {} ({} bytes, {} lines){unrecorded}", if existed { "Overwrote" } else { "Created" }, shown, content.len(), content.lines().count())))
+}
+
+/// What a write to a file no commit records has to say: the agent would take it for part of its result.
+async fn unrecorded_note(env: &dyn AgentEnv, ctx: &AgentCtx, rel: Option<&str>) -> &'static str {
+    match rel {
+        Some(rel) if env.is_unrecorded(ctx, rel).await => {
+            ". Note: the project's ignore files leave this path out, so no commit records it and nobody else gets it. If it is part of your result, write it to a path that is not ignored"
+        }
+        _ => "",
+    }
 }
 
 async fn edit_file(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: Option<&mut dyn PermissionUi>) -> TResult {
@@ -750,7 +761,8 @@ async fn edit_file(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: Option
     let updated = if all { text.replace(old, new) } else { text.replacen(old, new, 1) };
     env.fs_write(ctx, &r.abs, updated.as_bytes()).await.map_err(|e| format!("{e:#}"))?;
     let shown = r.rel.clone().unwrap_or_else(|| r.abs.display().to_string());
-    Ok(ok(format!("Edited {shown}: replaced {} occurrence{}", if all { count } else { 1 }, if all && count != 1 { "s" } else { "" })))
+    let unrecorded = unrecorded_note(env, ctx, r.rel.as_deref()).await;
+    Ok(ok(format!("Edited {shown}: replaced {} occurrence{}{unrecorded}", if all { count } else { 1 }, if all && count != 1 { "s" } else { "" })))
 }
 
 async fn delete_file(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value, ui: Option<&mut dyn PermissionUi>) -> TResult {

@@ -103,6 +103,8 @@ pub(crate) struct Shared {
     pub resident: AtomicBool,
     /// Inputs sent to the mailbox that no turn has taken yet.
     pub pending: AtomicUsize,
+    /// Stops the running turn (`None` when idle).
+    pub cancel: Mutex<Option<CancelToken>>,
 }
 
 /// Cloneable handle to a running agent actor.
@@ -139,14 +141,28 @@ impl AgentHandle {
         }
         ok
     }
-    /// A message is waiting for this agent (in its mailbox or queue): it is
-    /// about to be busy, even while its state still reads idle.
-    pub fn has_pending_input(&self) -> bool { self.shared.pending.load(Ordering::SeqCst) > 0 }
+    /// The agent is about to be busy, or still is, even while its state reads
+    /// idle: a message waits (in its mailbox or queue), a turn has taken one
+    /// and is being prepared, or a turn ends and its finish summary is on its
+    /// way. False only when the agent rests: it can be stopped without cutting
+    /// anything.
+    pub fn has_pending_input(&self) -> bool { self.queued() || self.shared.task.lock().is_some() }
+    /// A message no turn has taken yet waits in its mailbox or queue.
+    pub fn queued(&self) -> bool { self.shared.pending.load(Ordering::SeqCst) > 0 }
     /// Forward a human message.
     pub fn user_message(&self, text: impl Into<String>) -> bool {
         self.send(AgentCommand::UserMessage { text: text.into(), author: Author::Human, message: None })
     }
-    pub fn cancel(&self) -> bool { self.send(AgentCommand::Cancel) }
+    /// Cancel the running turn. It takes effect before this returns: the turn
+    /// asks its model nothing more, whatever a tool call it waits on answers.
+    /// (Through the mailbox the cancel could come after that answer.)
+    pub fn cancel(&self) -> bool {
+        if let Some(turn) = &*self.shared.cancel.lock() {
+            turn.cancel();
+            return self.is_alive();
+        }
+        self.send(AgentCommand::Cancel)
+    }
     pub fn set_mode(&self, mode: PermissionMode) -> bool { self.send(AgentCommand::SetMode(mode)) }
     pub fn is_alive(&self) -> bool { !*self.done.borrow() && !self.tx.is_closed() }
     /// First line of the message the running turn answers (`None` when idle).
@@ -199,6 +215,7 @@ pub fn spawn_agent_with(mut info: AgentInfo, backend: Backend, env: Arc<dyn Agen
         last_active_ms: AtomicU64::new(mlc_protocol::now_ms()),
         resident: AtomicBool::new(resident),
         pending: AtomicUsize::new(0),
+        cancel: Mutex::new(None),
     });
     let kind = match backend {
         Backend::Chat(b) => Kind::Chat(Box::new(ChatState::new(b))),
@@ -470,15 +487,22 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
             }
             if stopping { break; }
             if let Some(input) = queue.pop_front() {
-                take_pending(&shared);
                 let r = idle.take().expect("runner is idle");
                 let tok = CancelToken::new();
                 let queued: Vec<MessageId> = queue.iter().filter_map(|q| q.message).collect();
                 token = Some(tok.clone());
+                *shared.cancel.lock() = Some(tok.clone());
                 idle_deadline = None;
                 *shared.task.lock() = Some(task_label(&input.text));
                 *shared.input.lock() = input.message;
                 shared.turns.fetch_add(1, Ordering::SeqCst);
+                // After the turn is noted: there is no moment at which the input neither waits nor runs.
+                take_pending(&shared);
+                if input.author == Author::System
+                    && let Some(message) = input.message
+                {
+                    env.notice_taken(&r.core.ctx(), message, &input.text);
+                }
                 shared.last_active_ms.store(mlc_protocol::now_ms(), Ordering::Relaxed);
                 shared.resident.store(true, Ordering::Relaxed);
                 running = Some(Box::pin(r.turn(input, tok, queued)));
@@ -495,6 +519,7 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
                 let mut r = r;
                 running = None;
                 token = None;
+                *shared.cancel.lock() = None;
                 let finish = shared.finish.lock().take();
                 if let Some(summary) = finish {
                     r.finish_task(summary).await;
@@ -540,6 +565,7 @@ async fn actor_main(runner: Runner, mut rx: mpsc::UnboundedReceiver<AgentCommand
     }
     shared.resident.store(false, Ordering::Relaxed);
     *shared.task.lock() = None;
+    *shared.cancel.lock() = None;
     let _ = done.send(true);
 }
 

@@ -172,6 +172,9 @@ pub struct HoldRequest {
     /// The window's label ("5-hour", "weekly").
     pub window: Option<String>,
     pub reason: HoldReason,
+    /// What happened when it was no limit ("the provider broke off (connection reset)"): it says nothing about the
+    /// account, so nobody else has to wait.
+    pub note: Option<String>,
 }
 
 /// A file a model produced, to be stored and shown (`ChatEvent::Media`).
@@ -376,6 +379,20 @@ pub trait AgentEnv: Send + Sync + 'static {
     /// mailbox): no turn took them. The daemon forgets that they reached the
     /// agent, so bringing it back with one of them delivers it. Default: nothing.
     fn inputs_dropped(&self, _ctx: &AgentCtx, _messages: &[MessageId]) {}
+
+    /// A turn begins on a message of the system itself (a workflow's report, a merge that waits, "continue where you
+    /// stopped"): the agent's model gets `text`. Most system messages of a room are only shown to people; remembering
+    /// the ones an agent was given is what lets [`Self::notices_taken`] tell them apart when its conversation is built
+    /// again from the room. Called before the turn asks its model anything. Default: nothing.
+    fn notice_taken(&self, _ctx: &AgentCtx, _message: MessageId, _text: &str) {}
+
+    /// The system messages of the agent's room that were an input of its turns and read as the room shows them
+    /// ([`Self::notice_taken`]). Default: none.
+    async fn notices_taken(&self, _ctx: &AgentCtx) -> Vec<MessageId> { Vec::new() }
+
+    /// Is the file `rel` (relative to the working copy) one no commit records, because the project ignores it? What an
+    /// agent writes there reaches nobody. Default: no.
+    async fn is_unrecorded(&self, _ctx: &AgentCtx, _rel: &str) -> bool { false }
 
     /// Subscription CLIs available for [`Self::delegate`] (e.g. `["claude"]`),
     /// auto-detected by the implementation. Default: none.
