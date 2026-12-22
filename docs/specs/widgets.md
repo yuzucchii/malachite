@@ -549,13 +549,15 @@ decision and no measurement of the previous frame is involved.
 | `widget_tools` | the widget's own `toolbar` view | the active widget has one | 2nd |
 | `open_view` | the caret that opens the launcher | a real tab strip (two or more views not collapsed into the switcher; also in the tabbed placement style with any number) | 4th |
 | `fullscreen` | enter / exit fullscreen of this pane | the pane has a view, or is fullscreen | 5th |
-| `close` | closes the active view (the header's close button of a single view or a collapsed group; the close button inside the active chip of a strip) | the view can be closed | never |
+| `close` | closes the active view (the header's close button of a single view or a collapsed group; the close button inside the active chip of a strip) | the view can be closed | never, but for the way back from fullscreen (below) |
 
 **Collapse order** (first to go first): the four arrows together, the widget tools, the grip, the caret, fullscreen.
 The title or tab strip keeps 96 px (`TITLE_MIN`) while anything but fullscreen and close can still be given up, then 56 px
-(`TITLE_FLOOR`) before fullscreen goes; the close button never goes. A single view's header at 120 px, the narrowest the
-dock allows, shows the title and close; fullscreen joins at 130 px (a strip has no header close button, so it keeps
-fullscreen down to 120). Row padding is 4 px left and 6 px right.
+(`TITLE_FLOOR`) before fullscreen goes; the close button does not go for width. A single view's header at 120 px, the
+narrowest the dock allows, shows the title and close; fullscreen joins at 130 px (a strip has no header close button, so it
+keeps fullscreen down to 120). Row padding is 4 px left and 6 px right.
+**One exception:** while a pane fills the dock its exit button always shows. Below 130 px there is no room for both, so the
+close button goes instead (`plan_maximized`); it is back when the pane is wider or no longer fullscreen.
 Hiding Close in the preferences never removes the way to close a widget: the tab menu ("Close view"), middle click on a
 tab, Delete on a focused tab and the shortcut stay. Arrows are four ids, not one group, so somebody who wants only up and
 down (or none) has that and the editor is one uniform row per button; they collapse together so the pane never shows a
