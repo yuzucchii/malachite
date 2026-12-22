@@ -207,7 +207,7 @@ pub(crate) async fn plan(core: &Arc<Core>, ctx: &AgentCtx, into: &str) -> RpcRes
         return Err(RpcError::new(ErrorCode::Conflict, format!("{} not committed yet ({}): commit what belongs to this work and restore the rest, then land", files(open.len()), named(&open))));
     }
     if let Some(first) = take_in(core, ctx, into).await? {
-        return Ok(LandingPlan::First(first));
+        return Ok(LandingPlan::First(Box::new(first)));
     }
     let cat = core.cat_rt(ctx.category)?;
     let (own, target) = (ctx.branch.clone(), into.to_string());
@@ -243,7 +243,7 @@ pub(crate) async fn land(core: &Arc<Core>, ctx: &AgentCtx, into: &str) -> RpcRes
             // Somebody else landed since: what they did comes in first.
             None => {
                 if let Some(first) = take_in(core, ctx, into).await? {
-                    return Ok(Landed::First(first));
+                    return Ok(Landed::First(Box::new(first)));
                 }
             }
         }

@@ -775,7 +775,7 @@ pub enum LandingPlan {
     Nothing,
     /// The target had moved, and what came from it needs the agent first: a decision, or a check of files that were
     /// combined line by line.
-    First(BroughtIn),
+    First(Box<BroughtIn>),
     Ready(Landing),
 }
 
@@ -799,7 +799,7 @@ pub enum Landed {
         undo: String,
     },
     /// The target moved meanwhile: like [`LandingPlan::First`].
-    First(BroughtIn),
+    First(Box<BroughtIn>),
 }
 
 /// Helper used by tools: a permission subject + policy answer → request.
