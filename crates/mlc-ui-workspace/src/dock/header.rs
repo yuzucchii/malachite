@@ -6,8 +6,10 @@
 //! when the pane is narrower than [`ARROWS_MIN_PANE`] or while a drag is out), the widget's own tools,
 //! the drag grip, the "Open view" caret, then the fullscreen button. The tab strip or title always
 //! keeps at least [`TITLE_FLOOR`] px (and [`TITLE_MIN`] px as long as anything but the fullscreen and
-//! close buttons is left to give up); the close button is never dropped for width. A header that hides
-//! its close button still closes through the tab menu, middle click, Delete on a tab and the shortcut.
+//! close buttons is left to give up); the close button is never dropped for width, with one exception:
+//! while the widget is fullscreen the way back stays and the close button goes instead
+//! ([`plan_maximized`]). A header that hides its close button still closes through the tab menu, middle
+//! click, Delete on a tab and the shortcut.
 //!
 //! The decision is made in [`HeaderRow::prepaint`], when the row's final width is known, from the
 //! controls' real widths (the widget's toolbar is whatever size the widget made it): no frame is ever
@@ -25,7 +27,7 @@ use crate::dock::header_prefs::{HeaderButton, PaneHeaderPrefs};
 pub(super) const ROW_PAD: (f32, f32) = (4., 6.);
 /// What the title or tab strip is given before the optional controls start to go.
 pub(super) const TITLE_MIN: f32 = 96.;
-/// What it keeps no matter what, short of the close button.
+/// What it keeps no matter what, short of the close button (or of the way back from fullscreen).
 pub(super) const TITLE_FLOOR: f32 = 56.;
 /// The grip's box (the dots are 13 px wide).
 pub(super) const GRIP_SLOT: f32 = 18.;
@@ -55,7 +57,7 @@ enum Class {
     Fullscreen,
 }
 
-/// The group a slot belongs to: `None` for the title and the close button, which never go.
+/// The group a slot belongs to: `None` for the title and the close button, which [`plan`] never drops.
 fn class_of(slot: Slot) -> Option<Class> {
     match slot {
         Slot::Grip => Some(Class::Grip),
@@ -98,15 +100,30 @@ pub(super) fn plan(items: &[(Slot, f32)], width: f32, arrows_allowed: bool) -> V
     shown
 }
 
+/// [`plan`] for a pane that fills the dock: its fullscreen button is the way back, so it always shows.
+/// Where the width has no room for it beside the close button, the close button goes instead.
+fn plan_maximized(items: &[(Slot, f32)], width: f32, arrows_allowed: bool) -> Vec<bool> {
+    let mut shown = plan(items, width, arrows_allowed);
+    let exit = items.iter().position(|(slot, _)| *slot == Slot::Button(HeaderButton::Fullscreen));
+    if let Some(exit) = exit.filter(|&ix| !shown[ix]) {
+        shown[exit] = true;
+        if let Some(close) = items.iter().position(|(slot, _)| *slot == Slot::Button(HeaderButton::Close)) {
+            shown[close] = false;
+        }
+    }
+    shown
+}
+
 /// The row: laid out by hand when its width is known. Items are in display order.
 pub(super) struct HeaderRow {
     items: Vec<(Slot, AnyElement)>,
     arrows_allowed: bool,
+    maximized: bool,
 }
 
 impl HeaderRow {
-    pub(super) fn new(items: Vec<(Slot, AnyElement)>, arrows_allowed: bool) -> Self {
-        Self { items, arrows_allowed }
+    pub(super) fn new(items: Vec<(Slot, AnyElement)>, arrows_allowed: bool, maximized: bool) -> Self {
+        Self { items, arrows_allowed, maximized }
     }
 }
 
@@ -159,6 +176,7 @@ impl Element for HeaderRow {
             .collect();
         let spec: Vec<(Slot, f32)> = self.items.iter().zip(&natural).map(|((slot, _), w)| (*slot, *w)).collect();
         let width = f32::from(bounds.size.width);
+        let plan = if self.maximized { plan_maximized } else { plan };
         let shown = plan(&spec, width, self.arrows_allowed);
         let taken: f32 = spec.iter().zip(&shown).filter(|((slot, _), on)| **on && *slot != Slot::Title).map(|((_, w), _)| *w).sum();
         let title = (width - ROW_PAD.0 - ROW_PAD.1 - taken).max(0.);
@@ -436,7 +454,7 @@ impl Dock {
                 let ghost = self.ghost_constructor(pane_id, title.clone(), icon, true, cx);
                 d.on_drag(WidgetDrag::Pane { dock: dock_id, pane: pane_id, title }, ghost)
             })
-            .child(HeaderRow::new(items, arrows_allowed))
+            .child(HeaderRow::new(items, arrows_allowed, maximized))
             .child(
                 gpui::canvas(
                     move |bounds, _, _| {
