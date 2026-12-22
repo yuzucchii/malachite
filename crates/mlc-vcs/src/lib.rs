@@ -13,7 +13,7 @@
 //!   stored off the target branch ([`Repo::pending_merges`],
 //!   [`Repo::resolve_merge_file`] with who and why, [`Repo::finish_merge`],
 //!   [`Repo::abort_merge`], [`Repo::clear_merge_decision`],
-//!   [`Repo::ask_merge_file`], [`Repo::merge_file_contents`] for "pull
+//!   [`Repo::merge_file_parts`], [`Repo::merge_file_contents`] for "pull
 //!   code"); no conflict markers are ever written. See
 //!   `docs/VCS_FINGERPRINT_PLAN.md` §5.1.
 //! * Per-file history (Mercurial filelog style): tree entries name a
@@ -53,6 +53,7 @@ mod fsutil;
 pub mod gc;
 mod git;
 mod id;
+mod lines;
 mod merge;
 mod object;
 mod pending;

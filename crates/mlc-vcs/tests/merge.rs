@@ -631,10 +631,10 @@ fn record_roots_have_the_kinds_the_store_has() {
 // ───────────────────────────── F2: decisions as porcelain ─────────────────────────────
 
 /// What the merge-decision surfaces need (plan §6): the branch merged in,
-/// questions per file, taking a decision back, and each version's contents
+/// taking a decision back, and each version's contents
 /// on request — across a restart.
 #[test]
-fn decisions_can_be_asked_about_taken_back_and_shown() {
+fn decisions_can_be_taken_back_and_shown() {
     let t = tempfile::tempdir().unwrap();
     let (repo, _) = fork(t.path(), &[("f", "f\n"), ("g", "g\n")]);
     commit(&repo, "A", "f", "fa\n");
@@ -653,14 +653,6 @@ fn decisions_can_be_asked_about_taken_back_and_shown() {
     assert_eq!(repo.merge_file_contents(&id, "f", MergeVersion::Decided).unwrap(), None, "nothing decided yet");
     assert!(matches!(repo.merge_file_contents(&id, "nope", MergeVersion::Decided), Err(e) if e.is_not_found()));
 
-    // A question per file; asking again replaces it; an empty one is refused.
-    let agent = AgentId::new();
-    repo.ask_merge_file(&id, "g", Author::Agent(agent), "delete g or keep A's edit?").unwrap();
-    let pm = repo.ask_merge_file(&id, "g", Author::Agent(agent), "  keep A's edit to g?  ").unwrap();
-    let q = pm.files.iter().find(|f| f.path == "g").unwrap().question.clone().unwrap();
-    assert_eq!((q.by, q.text.as_str()), (Author::Agent(agent), "keep A's edit to g?"));
-    assert!(repo.ask_merge_file(&id, "g", Author::Human, "  ").is_err());
-
     // Decide, read the decided version, take the decision back.
     repo.resolve_merge_file(&id, "f", MergeChoice::Contents(b"fa\nfb\n".to_vec()), Author::Human, "both").unwrap();
     assert_eq!(repo.merge_file_contents(&id, "f", MergeVersion::Decided).unwrap().unwrap(), b"fa\nfb\n");
@@ -673,7 +665,7 @@ fn decisions_can_be_asked_about_taken_back_and_shown() {
     let repo = reopen(repo);
     let pm = repo.pending_merge(&id).unwrap();
     assert_eq!(pm.from.as_deref(), Some("B"));
-    assert!(pm.files.iter().find(|f| f.path == "g").unwrap().question.is_some());
+    assert_eq!(pm.unresolved(), vec!["f".to_string(), "g".to_string()]);
     repo.resolve_merge_file(&id, "f", MergeChoice::Side(MergeSide::Theirs), Author::Human, "B's").unwrap();
     repo.resolve_merge_file(&id, "g", MergeChoice::Side(MergeSide::Ours), Author::Human, "keep it").unwrap();
     let done = repo.finish_merge(&id).unwrap();

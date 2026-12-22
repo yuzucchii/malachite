@@ -44,6 +44,9 @@ pub enum VcsError {
     /// Undo has nothing left on the branch (creation, deletion or the history window).
     #[error("nothing more to undo on {0}")]
     NothingToUndo(String),
+    /// A change cannot be undone on its own: later changes built on these files.
+    #[error("later changes built on {} file(s) of it: {}", .0.len(), .0.join(", "))]
+    BuiltOn(Vec<String>),
     /// The deleted branch is outside the history window (or was never deleted).
     #[error("{0} can no longer be recovered")]
     NotRecoverable(String),

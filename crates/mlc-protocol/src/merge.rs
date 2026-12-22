@@ -194,6 +194,94 @@ pub enum ConflictChoice {
     Combined { text: String },
     /// Take the decision back: the file waits again.
     Undecided,
+    /// Settle each conflict of the file on its own: one pick per conflict of
+    /// [`ConflictParts`], in order. Everything between them stays as merged.
+    /// Needs `caps::MERGE_SETTLE_V1`.
+    Parts { picks: Vec<PartPick> },
+}
+
+/// What one conflict of a file becomes ([`ConflictChoice::Parts`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "take")]
+pub enum PartPick {
+    /// The target's lines.
+    Ours,
+    /// The incoming lines.
+    Theirs,
+    /// The target's lines, then the incoming ones.
+    Both,
+    /// These lines instead (empty: none).
+    Text { text: String },
+}
+
+/// One stretch of a file two sides changed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "kind")]
+pub enum ConflictPart {
+    /// Settled: the same on both sides, or changed by one of them only.
+    Same { text: String },
+    /// Both sides changed these lines, differently.
+    Conflict {
+        ours: String,
+        theirs: String,
+        /// The lines both started from; `None` when they share no version.
+        ancestor: Option<String>,
+        /// First line of the stretch in the target's file and in the incoming one (from 1).
+        ours_line: u32,
+        theirs_line: u32,
+    },
+}
+
+/// A conflicted file, conflict by conflict (answer to `Request::ConflictParts`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConflictParts {
+    pub path: String,
+    /// The whole file, in order. Empty when it cannot be taken apart (`whole`).
+    pub parts: Vec<ConflictPart>,
+    /// Why the file can only be decided as a whole ("binary file", "one side deleted it").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole: Option<String>,
+}
+
+impl ConflictParts {
+    /// How many conflicts the file has.
+    pub fn conflicts(&self) -> usize { self.parts.iter().filter(|p| matches!(p, ConflictPart::Conflict { .. })).count() }
+
+    /// The file with each conflict settled by the pick at its place.
+    pub fn assemble(&self, picks: &[PartPick]) -> Result<String, String> {
+        if let Some(why) = &self.whole {
+            return Err(format!("{} can only be decided as a whole: {why}", self.path));
+        }
+        let n = self.conflicts();
+        if picks.len() != n {
+            return Err(format!("{} has {n} conflict(s), but {} pick(s) were given", self.path, picks.len()));
+        }
+        let mut picks = picks.iter();
+        let mut out = String::new();
+        // Lines stay lines: a side without a newline at its end (the end of its file) gets one when more follows.
+        let mut add = |text: &str| {
+            if !text.is_empty() && !out.is_empty() && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(text);
+        };
+        for p in &self.parts {
+            match p {
+                ConflictPart::Same { text } => add(text),
+                ConflictPart::Conflict { ours, theirs, .. } => match picks.next() {
+                    Some(PartPick::Ours) => add(ours),
+                    Some(PartPick::Theirs) => add(theirs),
+                    Some(PartPick::Both) => {
+                        add(ours);
+                        add(theirs);
+                    }
+                    Some(PartPick::Text { text }) => add(text),
+                    None => {}
+                },
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// One version's contents (answer to `Request::ShowVersion`).
@@ -253,7 +341,36 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_put_together_from_its_picks() {
+        let conflict = |o: &str, t: &str| ConflictPart::Conflict {
+            ours: o.into(),
+            theirs: t.into(),
+            ancestor: None,
+            ours_line: 1,
+            theirs_line: 1,
+        };
+        let same = |t: &str| ConflictPart::Same { text: t.into() };
+        let p = ConflictParts {
+            path: "f".into(),
+            parts: vec![conflict("a\n", "b\n"), same("mid\n"), conflict("x", "y\n")],
+            whole: None,
+        };
+        assert_eq!(p.conflicts(), 2);
+        assert_eq!(p.assemble(&[PartPick::Theirs, PartPick::Ours]).unwrap(), "b\nmid\nx");
+        assert_eq!(p.assemble(&[PartPick::Both, PartPick::Both]).unwrap(), "a\nb\nmid\nx\ny\n");
+        assert_eq!(p.assemble(&[PartPick::Text { text: String::new() }, PartPick::Text { text: "xy".into() }]).unwrap(), "mid\nxy");
+        assert!(p.assemble(&[PartPick::Ours]).unwrap_err().contains("2 conflict(s)"));
+        let whole = ConflictParts { path: "i.png".into(), parts: vec![], whole: Some("binary file".into()) };
+        assert!(whole.assemble(&[]).unwrap_err().contains("binary file"));
+    }
+
+    #[test]
     fn wire_shapes() {
+        let c = ConflictChoice::Parts { picks: vec![PartPick::Both, PartPick::Text { text: "t".into() }] };
+        assert_eq!(
+            serde_json::to_value(&c).unwrap(),
+            serde_json::json!({"pick": "parts", "picks": [{"take": "both"}, {"take": "text", "text": "t"}]})
+        );
         let c = ConflictChoice::Side { side: CandidateSide::Theirs };
         assert_eq!(serde_json::to_value(&c).unwrap(), serde_json::json!({"pick": "side", "side": "theirs"}));
         let r = CandidateRef::Decided;

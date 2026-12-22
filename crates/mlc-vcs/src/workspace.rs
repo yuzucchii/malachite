@@ -512,7 +512,9 @@ impl ActorState {
     }
 
     /// If the branch head moved away from our base (someone merged into us,
-    /// or a crash happened mid-commit), follow it when that is safe.
+    /// or a crash happened mid-commit), follow it when that is safe: no file
+    /// has both an uncommitted edit and a different change on the branch.
+    /// Uncommitted edits of other files stay as they are.
     fn reconcile(&mut self) -> Result<()> {
         if let Some(m) = &self.waiting {
             if self.repo.merge_is_pending(m) {
@@ -542,11 +544,31 @@ impl ActorState {
         if tree_ops::same_files(&working, &head_files) {
             self.set_base(head, head_tree, head_files);
             self.persist()?;
-        } else if tree_ops::same_files(&working, &self.base_files) {
+        } else if tree_ops::same_files(&working, &self.base_files) || self.carries(&working, &head_files) {
             self.transition(head)?;
             self.persist()?;
         }
         Ok(())
+    }
+
+    /// Can the uncommitted edits in `working` stay as they are when the base
+    /// becomes `head`?
+    fn carries(&self, working: &FlatTree, head: &FlatTree) -> bool {
+        let same = |a: Option<&FileMeta>, b: Option<&FileMeta>| match (a, b) {
+            (Some(a), Some(b)) => a.same_content(b),
+            (None, None) => true,
+            _ => false,
+        };
+        let edited: Vec<&String> = working
+            .keys()
+            .chain(self.base_files.keys().filter(|p| !working.contains_key(*p)))
+            .filter(|p| !same(working.get(*p), self.base_files.get(*p)))
+            .collect();
+        edited.iter().all(|p| {
+            let (w, b, h) = (working.get(*p), self.base_files.get(*p), head.get(*p));
+            // The branch has the edit already, or left the file (and the place of a new one) alone.
+            same(w, h) || (same(b, h) && (w.is_none() || !tree_ops::blocked(head, p)))
+        })
     }
 
     /// The merge `base` (a commit off the branch) waited on was abandoned:
@@ -593,7 +615,10 @@ impl ActorState {
         let changes = tree_ops::diff_trees(store, from_tree, &to_tree)?;
         for (path, _, after) in &changes {
             if after.is_none() {
-                fsutil::remove_entry(&self.workdir, path)?;
+                // A folder where the file was is an uncommitted edit: it stays.
+                if !self.workdir.join(path).is_dir() {
+                    fsutil::remove_entry(&self.workdir, path)?;
+                }
                 self.dirstate.remove(path);
             }
         }

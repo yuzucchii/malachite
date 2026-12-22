@@ -18,10 +18,10 @@
 //!    heads, rules 2 and 4 do not apply.
 //! 3. **One side's version descends from the other's:** take the descendant.
 //!    (With exact versions this is already covered by 2; kept as its own rule.)
-//! 4. **Premerge:** a line merge (`diffy`) of the file ancestor's contents
+//! 4. **Premerge:** a line merge ([`crate::lines`]) of the file ancestor's contents
 //!    (the project base's for a pre-version file, see below; empty if the
 //!    histories are unrelated) with both sides, for text files
-//!    under [`MAX_DIFF_INPUT`] only. A clean result is a new version with
+//!    under [`crate::MAX_DIFF_INPUT`] only. A clean result is a new version with
 //!    both sides as parents, introduced by the merge itself.
 //! 5. Otherwise the file is **unresolved**: a [`Conflict`] lists what ours,
 //!    theirs and the ancestor have. Nothing is written into the file: the
@@ -43,10 +43,10 @@
 //! vs deleted). A file/folder clash is unresolved too; the merged folder
 //! stays in the tree until someone decides.
 
-use crate::diff::{MAX_DIFF_INPUT, is_binary};
 use crate::error::Result;
 use crate::filelog::{VersionCtx, common_ancestor_heads, is_ancestor_in, node, read_version, version_ref};
 use crate::id::{ObjectId, ObjectKind};
+use crate::lines::merge_clean;
 use crate::object::{EntryKind, Tree, TreeEntry};
 use crate::store::{ObjectStore, WriteSession};
 use crate::tree_ops::{self, FileMeta, read_tree, write_tree};
@@ -82,6 +82,8 @@ pub(crate) struct Conflict {
     pub theirs: MergeContent,
     /// The file's common ancestor, if the two histories share one.
     pub ancestor: Option<FileMeta>,
+    /// `ancestor` is one of several that disagree: shown for orientation, but no base for a line merge.
+    pub ambiguous_ancestor: bool,
 }
 
 pub(crate) struct MergeResult {
@@ -227,6 +229,7 @@ fn merge_rec(
                             ours: side(fo, od),
                             theirs: side(ft, td),
                             ancestor: file_of(b),
+                            ambiguous_ancestor: false,
                         });
                         Some(dir_entry(name, dir))
                     }
@@ -323,7 +326,7 @@ fn merge_pair(
     if o.kind == EntryKind::File
         && t.kind == EntryKind::File
         && let Some(base_bytes) = anc.bytes(store)?
-        && let Some(merged) = line_merge(&base_bytes, &store.get_kind(&o.hash, ObjectKind::Blob)?, &store.get_kind(&t.hash, ObjectKind::Blob)?)
+        && let Some(merged) = merge_clean(&base_bytes, &store.get_kind(&o.hash, ObjectKind::Blob)?, &store.get_kind(&t.hash, ObjectKind::Blob)?)
     {
         let hash = w.put(ObjectKind::Blob, merged.as_bytes())?;
         let version = cx.versions.merge_version(store, w, path, &o, &t, hash)?;
@@ -349,6 +352,7 @@ fn merge_pair(
         ours: MergeContent::File(o),
         theirs: MergeContent::File(t),
         ancestor,
+        ambiguous_ancestor: matches!(anc, Ancestor::Virtual(..) | Ancestor::Unknown),
     }))
 }
 
@@ -402,20 +406,10 @@ fn ancestor_of(store: &ObjectStore, heads: &[ObjectId], depth: usize) -> Result<
     let sub = common_ancestor_heads(&mut |id: &ObjectId| node(store, id), heads[0], heads[1])?;
     let Some(base) = ancestor_of(store, &sub, depth + 1)?.bytes(store)? else { return Ok(Ancestor::Unknown) };
     let (a, b) = (store.get_kind(&fps[0], ObjectKind::Blob)?, store.get_kind(&fps[1], ObjectKind::Blob)?);
-    Ok(match line_merge(&base, &a, &b) {
+    Ok(match merge_clean(&base, &a, &b) {
         Some(text) => Ancestor::Virtual(ObjectId::compute(ObjectKind::Blob, text.as_bytes()), text),
         None => Ancestor::Unknown,
     })
-}
-
-/// `diffy`'s 3-way line merge of text contents; `None` on a conflict or for
-/// binary or very large inputs.
-fn line_merge(base: &[u8], ours: &[u8], theirs: &[u8]) -> Option<String> {
-    if [base, ours, theirs].iter().any(|b| b.len() > MAX_DIFF_INPUT || is_binary(b)) {
-        return None;
-    }
-    let (b, o, t) = (std::str::from_utf8(base).ok()?, std::str::from_utf8(ours).ok()?, std::str::from_utf8(theirs).ok()?);
-    diffy::merge(b, o, t).ok()
 }
 
 /// Per side: the files it added since the base, and how many files of each
@@ -478,7 +472,7 @@ fn follow_moves(
             } else {
                 (MergeContent::Missing, MergeContent::File(d.survivor))
             };
-            cx.unresolved.push(Conflict { path: d.path, ours: o, theirs: t, ancestor: Some(d.base) });
+            cx.unresolved.push(Conflict { path: d.path, ours: o, theirs: t, ancestor: Some(d.base), ambiguous_ancestor: false });
             continue;
         };
         claimed.insert(q.clone());
