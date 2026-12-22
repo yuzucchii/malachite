@@ -521,7 +521,7 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
   * `preset.rs`: the system prompt per `GuardrailPreset` from `prompts/{basic,moderate}.md` (`@@name` segments, chat
     and `_external` variants for Claude Code); High adds `guide::harness_guide()` (`prompts/high/*.md`, one stable
     block). A pure function of its inputs, so providers can cache it.
-  * `guard.rs`: `CORE_TOOLS` (always offered), `tools_for(eff, defs)`, `max_steps`, `repair_arguments` (lenient JSON
+  * `guard.rs`: `CORE_TOOLS` (always offered), `tools_for(eff, defs)`, `steps`, `repair_arguments` (lenient JSON
     for small models), `before_call` / `after_call` (read before edit, workspace bounds, 400 KiB write limit, loop
     refusal, nudges), `clip_result`. Basic only counts. Not used for Claude Code agents.
   * `inject.rs`: `InjectCache` (the static prompt, rebuilt only when its inputs change), `repo_map_budget` and

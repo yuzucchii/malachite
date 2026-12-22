@@ -18,6 +18,7 @@ use mlc_protocol::media::input_kind;
 use mlc_protocol::skills::hold;
 use mlc_protocol::{AgentId, AgentState, Author, EffectiveTuning, Message, MessageId, MessageStatus, Part, ToolDef};
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 const DEFAULT_WINDOW: u32 = 128_000;
@@ -209,13 +210,14 @@ async fn refresh_skills(core: &Core, st: &mut ChatState, w: &mut MessageWriter, 
 const STEPS_LEFT_WARNING: u32 = 4;
 
 /// Turns used to end at the step cap with no word to the owner (six of sixteen long turns in one project). The
-/// results of the step `left` steps before the cap carry a notice: a warning at [`STEPS_LEFT_WARNING`], and at 1 that
-/// the next answer is the report (of its tool calls only `finish_task` runs). Appended to the last result, so the cached prefix of
-/// the conversation stays as it is.
-fn step_notice(results: &mut [Content], left: u32) {
+/// results of the step `left` steps before the end carry a notice: a warning at [`STEPS_LEFT_WARNING`] (with the reason
+/// when a message `waits`), and at 1 that the next answer is the report (of its tool calls only `finish_task` runs).
+/// Appended to the last result, so the cached prefix of the conversation stays as it is.
+fn step_notice(results: &mut [Content], left: u32, waits: bool) {
+    let why = if waits { "a new message waits for you and is your next turn. " } else { "" };
     let note = match left {
         1 => "[Malachite: this turn's steps are used up. Your next answer is the last one of the turn: no tool runs in it except `finish_task`. Write your report now, in the owner's language: what is done (with the check that showed it), what is not, and the next step or the one question you need answered. If another agent spawned you, give that report to `finish_task`.]".to_string(),
-        STEPS_LEFT_WARNING => format!("[Malachite: {} more steps with tools are left in this turn, then you report. Finish a part that works; do not start anything new.]", left - 1),
+        STEPS_LEFT_WARNING => format!("[Malachite: {why}{} more steps with tools are left in this turn, then you report. Finish a part that works; do not start anything new.]", left - 1),
         _ => return,
     };
     if let Some(Content::ToolResult { output, .. }) = results.iter_mut().rev().find(|c| matches!(c, Content::ToolResult { .. })) {
@@ -517,6 +519,9 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
     let mut overflow_retried = false;
     let mut rate_retries: u32 = 0;
     let mut step = 0u32;
+    // The step the turn ends at. It comes closer when the turn is long and a message waits.
+    let (share_steps, mut max_steps) = guard::steps(&eff, &core.opts);
+    let mut makes_way = false;
     // Summary of a successful `finish_task` (ends the turn after its batch).
     let mut finish: Option<String> = None;
     // Files a model produced itself (`ChatEvent::Media`) this turn.
@@ -541,7 +546,6 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
             st.transcript.push(Turn::assistant(NOTHING_LEFT_ANSWER));
             break;
         }
-        let max_steps = guard::max_steps(&eff, core.opts.max_steps);
         if step >= max_steps {
             out_of_steps = true;
             w.text(&format!("\n\n_(Stopped after {max_steps} steps. Send a message to continue.)_"));
@@ -912,7 +916,12 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
             break 'steps;
         }
         if finish.is_none() && !waiting {
-            step_notice(&mut results, max_steps.saturating_sub(step));
+            // Messages wait until the turn ends: a long one makes way for them, and goes on while there are none.
+            if !makes_way && step >= share_steps && core.shared.pending.load(Ordering::SeqCst) > 0 {
+                makes_way = true;
+                max_steps = max_steps.min(step + STEPS_LEFT_WARNING);
+            }
+            step_notice(&mut results, max_steps.saturating_sub(step), makes_way);
         }
         perceive::make_room(&mut st.transcript, &results, &mut st.media_refs);
         st.transcript.push(Turn { role: Role::User, content: results });

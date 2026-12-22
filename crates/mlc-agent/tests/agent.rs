@@ -136,6 +136,49 @@ async fn the_last_step_of_a_turn_is_the_report() {
     agent.stop().await;
 }
 
+/// Work that takes hundreds of steps is done in one turn (agents used to stop after 64 and wait to be told to go on).
+/// A message that waits is answered soon all the same.
+#[tokio::test]
+async fn a_long_turn_goes_on_until_a_message_waits() {
+    let mut h = harness();
+    let step = |i: usize| vec![tool_call(&format!("c{i}"), "write_file", json!({"path": "log.txt", "content": format!("{i}")})), done(StopReason::ToolUse)];
+    let report = |t: &str| vec![text(t), done(StopReason::EndTurn)];
+    let mut script: Vec<Vec<ChatEvent>> = (0..150).map(step).collect();
+    script.push(report("All 150 done."));
+    let chat = Arc::new(ScriptedChat::new(script));
+    let opts = AgentOptions { auto_commit: false, ..Default::default() };
+    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone(), opts.clone());
+    agent.user_message("do all of it");
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    assert_eq!(chat.requests.lock().unwrap().len(), 151);
+    let m = last_agent_message(&h.env);
+    assert!(m.text().contains("All 150 done.") && !m.text().contains("Stopped after"), "{}", m.text());
+    assert!(m.parts.iter().all(|p| !matches!(p, Part::ToolResult { output, .. } if output.contains("[Malachite"))), "no notice while nobody waits");
+    agent.stop().await;
+
+    // The second message comes while the first is worked on, whose script would go on for ever.
+    let mut h = harness();
+    let mut script: Vec<Vec<ChatEvent>> = (0..67).map(step).collect();
+    script.push(report("Got as far as 66."));
+    script.push(report("Here is your answer."));
+    let chat = Arc::new(ScriptedChat::new(script));
+    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(chat.clone()), h.env.clone(), opts);
+    agent.user_message("do all of it");
+    agent.user_message("and what about this?");
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
+    let reqs = chat.requests.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 69);
+    let result = |r: &ChatRequest| match r.turns.last().and_then(|t| t.content.last()) {
+        Some(Content::ToolResult { output, .. }) => output.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(result(&reqs[64]).contains("a new message waits for you and is your next turn. 3 more steps with tools are left"), "{}", result(&reqs[64]));
+    assert!(result(&reqs[67]).contains("Your next answer is the last one of the turn"), "{}", result(&reqs[67]));
+    assert!(last_agent_message(&h.env).text().contains("Here is your answer."));
+    agent.stop().await;
+}
+
 /// A spawned agent reports with `finish_task`: in the last step of a turn it still runs (and nothing else does).
 #[tokio::test]
 async fn finish_task_still_runs_in_the_last_step() {

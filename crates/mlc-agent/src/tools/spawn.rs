@@ -619,14 +619,14 @@ mod tests {
     async fn a_seeing_parent_gets_up_to_four_saved_images_right_after_the_result() {
         use crate::tools::perceive::{scoped, MediaScope, Route, Routes};
         let input = json!({"agent": "@painter", "text": "eyes", "variants": 4});
-        let seeing = MediaScope::new(Routes { image: Route::Native, ..Default::default() }, &[]);
+        let seeing = MediaScope::new(Routes { image: Route::Native, ..Default::default() });
         let r = scoped(seeing, run(&ShowEnv, &ctx(), "ask_child", &input)).await.unwrap();
         assert_eq!(r.media.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["1.png", "2.png", "3.png", "4.png"]);
         assert!(r.output.output.contains("The first 4 images are shown below") && r.output.output.contains("Pick one"), "{}", r.output.output);
         assert!(r.parts.is_empty() && r.attachments.is_empty(), "the daemon posts the report itself");
 
         // A model that does not see images natively gets none and is told to read_file them.
-        let blind = MediaScope::new(Routes::default(), &[]);
+        let blind = MediaScope::new(Routes::default());
         let r = scoped(blind, run(&ShowEnv, &ctx(), "ask_child", &input)).await.unwrap();
         assert!(r.media.is_empty() && r.output.output.contains("To look at one, read_file it."), "{}", r.output.output);
     }
