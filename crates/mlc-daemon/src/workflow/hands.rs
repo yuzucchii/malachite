@@ -862,8 +862,11 @@ fn busy(core: &Core, live: &Live, mem: &mut Mem, info: &AgentInfo, task: &str, r
     if run.helped.cut.is_some() {
         return Seen::Soon(SETTLE);
     }
-    let due = mem.hands.calls.get(&info.id).is_none_or(|at| at.elapsed() >= LOOK_AT_CALLS);
-    if due {
+    let mut next = most.saturating_sub(Duration::from_millis(silent)).clamp(BRIEF, SAFETY);
+    let wait = mem.hands.calls.get(&info.id).map(|at| LOOK_AT_CALLS.saturating_sub(at.elapsed())).unwrap_or_default();
+    if !wait.is_zero() {
+        next = next.min(wait);
+    } else {
         mem.hands.calls.insert(info.id, Instant::now());
         if let Some((call, times)) = looping(&calls(&room_since(core, info, run.after.unwrap_or(run.message)).1, info.id)) {
             if run.helped.looped {
@@ -873,7 +876,8 @@ fn busy(core: &Core, live: &Live, mem: &mut Mem, info: &AgentInfo, task: &str, r
             return cut(swarm::looped(&call, times), &|h| h.looped = true);
         }
     }
-    Seen::Working
+    // Nothing wakes the workflow for an agent that says nothing.
+    Seen::Soon(next)
 }
 
 /// Turn off the workers whose task has ended, so they take no room. One that finished and got more to do keeps on
