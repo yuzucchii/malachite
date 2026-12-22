@@ -47,12 +47,12 @@
 //!   stops as soon as a listener calls `cx.stop_propagation()`.
 //! * Inside one element the `on_scroll` handlers register *before* the built-in scroll listener, so they run
 //!   *after* it has applied the delta.
-//! * `overflow_x_scroll()` / `overflow_y_scroll()` do **not** restrict input to their axis (only
-//!   `restrict_scroll_to_axis()` does). A vertical wheel over an X-only box pans it, a horizontal swipe over a
-//!   Y-only box (and a `uniform_list`) scrolls it. [`ScrollExt::scroll_x`], [`ScrollExt::scroll_y`] and
-//!   [`UniformListScrollExt::guard_scroll`] restrict, and [`ScrollArea::wheel_pans`] opts back out, for tab strips.
-//!   `gpui::list` has no such switch: it applies the vertical part of every event, so the guard does not count what a
-//!   mostly sideways event does to it as a scroll of the list.
+//! * `overflow_x_scroll()` / `overflow_y_scroll()` do **not** restrict input to their axis: a vertical wheel over an
+//!   X-only box pans it, a horizontal swipe over a Y-only box (and a `uniform_list`) scrolls it. `gpui::list` applies the
+//!   vertical part of every event. `restrict_scroll_to_axis()` does restrict, but lets the FIRST event of a gesture choose
+//!   the axis until one of 6 px or more disagrees: a slow scroll that starts with a pixel to the side moves nothing. So it
+//!   is not used here. The guard decides from the way the gesture went lately ([`Travel`]) and puts back what GPUI moved
+//!   across it; [`ScrollArea::wheel_pans`] opts out, for tab strips.
 //! * `ScrollHandle::scroll_to_item(..)` only acts on axes whose style overflow is `Scroll`, and the handle's
 //!   children are the scroller's direct children. A wrapper must neither change the overflow nor add or remove
 //!   children.
@@ -76,6 +76,13 @@
 //! "Did it move" is **measured, never predicted**, so the rule stays exact whatever GPUI does with axis filters,
 //! concurrent scroll or clamping, and whatever kind of scroller it is: a `div` ([`ScrollArea`]), a `uniform_list`,
 //! a `gpui::list`, or anything that scrolls itself ([`ScrollProbe::custom`]).
+//!
+//! ### Which way a gesture goes
+//!
+//! A hand is not a ruler. A flick down often starts with a pixel to the side and has more of them in it, and one such event
+//! must not give the gesture to the dock behind a list, or to a wide code block in a page. So a gesture has an axis, that of
+//! the way it travelled lately (small events decide together, a long one that points clearly one way decides alone), and a
+//! container moves, and owns the gesture, along that axis only.
 //!
 //! ### Gesture latch
 //!
@@ -155,5 +162,5 @@ pub mod scene;
 
 pub use area::{ScrollArea, ScrollExt};
 pub use guard::{ScrollGuard, ScrollProbe};
-pub use latch::{GesturePhase, LATCH_GAP, POINTER_SLACK, Pointer, ScrollLatch, Verdict};
+pub use latch::{GestureAxis, GesturePhase, LATCH_GAP, POINTER_SLACK, Pointer, ScrollLatch, Travel, Verdict};
 pub use lists::{ListScrollExt, UniformListScrollExt};

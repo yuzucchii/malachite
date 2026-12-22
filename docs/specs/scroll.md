@@ -83,9 +83,9 @@ The listener, per event:
    container further out, is skipped. On `Pass` nothing happens and the next container out is asked. On `Refuse` the
    probe puts the container back where the snapshot says (if it can) and the event goes on to the owner.
 
-"Did it move" is **measured**: nothing predicts what GPUI will do with a delta (axis filters, concurrent scroll,
-clamping, list anchors), so the rule is exact for all of them. (One kind of move does not count: that of a `gpui::list`
-for a mostly sideways event, §3.5.)
+"Did it move" is **measured**: nothing predicts what GPUI will do with a delta (concurrent scroll, clamping, list
+anchors), so the rule is exact for all of them. Only the move along the way the gesture goes counts, the rest is put back
+(§3.7).
 
 ### 3.2 Probes
 
@@ -174,16 +174,13 @@ a `ScrollHandle`. `Div::scroll_y(id)` (and `scroll_x`, `scroll_xy`, `scroll_axes
 4. is itself the guarded `Element`: it installs the handle and then lays out, prepaints and paints the `div` inside
    the same guard logic.
 
-**Axes.** `scroll_y` and `scroll_x` restrict input to their axis (a vertical wheel over a code block scrolls the page,
-not the block). `scroll_xy` does not. `ScrollArea::wheel_pans()` lifts the restriction for strips that a vertical wheel
-should pan (tab strips, shelves, chip rows): arbitration is the same either way, when the strip cannot move the event
-passes on. `scroll_axes(id, x, y)` scrolls on the axes that are true; with both false it is the plain container and
-takes no part (the replacement for `.when(cond, |d| d.overflow_y_scroll())`: `scroll_axes(id, false, cond)`).
-
-The two lists are vertical containers and follow the same rule, or a sideways swipe over the chat or the sidebar would
-never pan the dock behind them (B2, "wrong axis"). `guard_scroll` sets `restrict_scroll_to_axis` on a `uniform_list`.
-`gpui::list` has no such switch and applies the vertical part of every event, the jitter of a hand included, so the
-guard of a list does not count a move for an event that is more horizontal than vertical: it is not the list's input.
+**Axes.** `scroll_y` and `scroll_x` take input along their axis only (a vertical wheel over a code block scrolls the page,
+not the block), `scroll_xy` along both. `ScrollArea::wheel_pans()` lifts that for strips that a vertical wheel should pan
+(tab strips, shelves, chip rows): arbitration is the same either way, when the strip cannot move the event passes on.
+`scroll_axes(id, x, y)` scrolls on the axes that are true; with both false it is the plain container and takes no part (the
+replacement for `.when(cond, |d| d.overflow_y_scroll())`: `scroll_axes(id, false, cond)`). The two lists are vertical
+containers and follow the same rule, or a sideways swipe over the chat or the sidebar would never pan the dock behind them
+(B2, "wrong axis"). How it is done: §3.7.
 
 ### 3.6 Alternatives considered
 
@@ -199,6 +196,30 @@ guard of a list does not count a move for an event that is more horizontal than 
   a `.track_scroll(&h)` applied to the `Stateful<Div>` *before* the extension is replaced by the area's own handle
   without any sign, and about half of the existing call sites have `track_scroll` before `overflow_*_scroll`. From a
   plain `Div` the trap cannot exist, and every site that has to change fails to compile.
+
+### 3.7 Which way a gesture goes
+
+A hand is not a ruler. A flick down often starts with a pixel to the side and has more of them in it. What one such event
+says must not decide who gets the gesture, and at first it did, twice:
+
+* the latch did not know axes: a dock that panned by that first pixel owned the gesture and refused the list the rest of the
+  flick was meant for; a wide code block in a page swallowed the page's scroll the same way;
+* `restrict_scroll_to_axis` (GPUI's own filter, `OngoingScroll`) lets the first event of a gesture choose the axis until one
+  of 6 px or more disagrees: a slow scroll that started with a pixel to the side moved nothing, in a single list as well.
+
+So a gesture has one axis, for all containers of the window: that of the way it travelled lately (`Travel`). Small events
+decide together: the axis is that of their sum, each older one counting 3/4 of the next (about four count), from nothing
+after `Started`, `Cancelled` or a silence of `LATCH_GAP`. An event of 6 px or more that goes 1.9 times further along one axis
+than along the other decides alone (GPUI's own limits), and so does a notch of a wheel: a deliberate turn is followed at once.
+Then
+
+* a container **moves** along that axis only, and only for an event that points that way too. GPUI has applied the event by
+  then (its listener runs first), so the guard puts back the part that does not count: a pixel sideways in a flick down, or
+  the whole move of a container that goes up and down for a swipe to the side. (A `gpui::list` without a `restoring` probe
+  keeps the pixel; it does not count either way.) `wheel_pans` containers take everything;
+* a container **owns** the gesture for that axis: when the gesture turns, the owner lets go (`ScrollLatch::along`).
+
+`restrict_scroll_to_axis` is not used.
 
 ## 4. API (`mlc_ui_scroll`, re-exported by `mlc_ui_kit`)
 
@@ -298,9 +319,8 @@ after:  ScrollGuard::new(text_div_with_id, ScrollProbe::custom(move |_| point(px
         // `restoring` is optional: it lets the guard put the text back when the page slid under a parked pointer.
 ```
 
-Its handler has to filter the axis itself, or the vertical jitter of a sideways swipe moves it by a pixel and the swipe is
-its own: keep a `gpui::OngoingScroll` and, for a precise delta, call `.filter(&mut delta, event.touch_phase)` before using
-`delta.y`. That is what GPUI does for `scroll_y`.
+Its handler need not look at the axis: what the jitter of a sideways swipe did to it is put back (`restoring`) and does not
+make it the owner (§3.7).
 
 **An overlay panel or popover with its own scroller**: `.occlude()` keeps the page behind it from scrolling even when
 the panel is at its end; the panel wins over the page either way.
@@ -411,8 +431,8 @@ Move a container by hand (`set_offset`) and redraw before the next event so the 
 
 ## 10. Decisions and deviations
 
-1. **`overflow_*_scroll` does not restrict to an axis in this GPUI** (the brief said it does): `scroll_x`/`scroll_y` set
-   `restrict_scroll_to_axis` explicitly; `scroll_xy` does not; `wheel_pans()` lifts it for strips.
+1. **`overflow_*_scroll` does not restrict to an axis in this GPUI** (the brief said it does). `scroll_x`/`scroll_y` set
+   `restrict_scroll_to_axis` at first; now the guard sees to it (11).
 2. **The extension is on `Div` and takes the id**, not on `Stateful<Div>` (§3.6, the silent `track_scroll` trap).
 3. **Position probes:** `ListState::scroll_px_offset_for_scrollbar()` (not `logical_scroll_top()`): one pixel position
    that reads the same for a list pinned to the end and one anchored at the end, so a change of representation is
@@ -437,6 +457,7 @@ Move a container by hand (`set_offset`) and redraw before the next event so the 
 10. **Lists take vertical input only** (§3.5). Plain GPUI scrolls a `uniform_list` down for a swipe to the side and moves a
    `gpui::list` by the jitter of one. Unguarded that was a blemish: the container behind panned all the same. With a
    guard the list consumed the swipe and kept it (`a_sideways_swipe_over_...`, red before the change).
+11. **A gesture has one axis, and it is not that of its first event** (§3.7; `tests/direction.rs`, red before the change).
 
 ## 11. Tests
 
@@ -465,6 +486,10 @@ handler), sideways swipes over both (they pan what is behind, a vertical flick w
 list that scrolls both ways keeps its swipe), a custom probe, layout neutrality (bounds, children, a11y tree, focus and tab order, `scroll_to_item`), per-window
 latches, and a randomized run that asserts after any sequence plus one gap of silence the outer container scrolls. The
 guard with the kit's `ListScrollbar` is tested in the kit (`src/scrollbar.rs`).
+
+Which way a gesture goes (`tests/direction.rs`, 6, with real pauses between the events): a slow and a fast scroll down that
+start with a pixel to the side, over a single list, over a list in a dock that pans, over a code block in a page and in a
+transcript; a sideways pan that starts downwards; a flick with tilted events never moves the dock; a turn in the middle.
 
 Mutation check (each edit applied alone, the file restored byte for byte afterwards; failing tests, unit plus
 integration). It was run while the module was still part of the kit; the move into this crate changed doc comments only.

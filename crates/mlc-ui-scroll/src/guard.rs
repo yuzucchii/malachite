@@ -13,18 +13,18 @@ use gpui::{
     A11ySubtreeBuilder, App, Bounds, DispatchPhase, Element, ElementId, Global, GlobalElementId, Hitbox, HitboxBehavior,
     InspectorElementId, InteractiveElement, Instant, Interactivity, LayoutId, ListState, ParentElement, Pixels, Point,
     ScrollEvent, ScrollHandle, StatefulInteractiveElement, StyleRefinement, Styled, TouchPhase, UniformListScrollHandle, Window,
-    WindowId, px,
+    WindowId, point, px,
 };
 
-use super::latch::{GesturePhase, Pointer, ScrollLatch, Verdict};
+use super::latch::{GestureAxis, GesturePhase, Pointer, ScrollLatch, Travel, Verdict};
 
 // ── Probes ───────────────────────────────────────────────────────────────────────────────────────────────
 
 /// How to read where a scroll container is scrolled to, as one comparable [`Point`].
 ///
 /// The guard reads it when a scroll event starts and again when it reaches the guard on its way back out, and
-/// "the container moved for this event" is simply "the two readings differ". Nothing is predicted from the
-/// event, so axis filters, concurrent scroll, clamping at the ends and `restrict_scroll_to_axis` all count
+/// "the container moved for this event" is simply "the two readings differ" along the way the gesture goes
+/// ([`Travel`](crate::Travel)). Nothing is predicted from the event, so concurrent scroll and clamping at the ends count
 /// exactly as GPUI applied them.
 ///
 /// Built from the handle the container is already tracked with:
@@ -55,9 +55,9 @@ impl ScrollProbe {
     /// inside the window's event dispatch: keep it to a field read. It must not read an entity that can be in the
     /// middle of an update; mirror the offset into a `Rc<Cell<Point<Pixels>>>` the entity writes instead.
     ///
-    /// Whatever moves the position owns the gesture, so a scroller that goes up and down only has to ignore the vertical
-    /// jitter of a sideways swipe: filter a precise delta with a `gpui::OngoingScroll` before using it, as GPUI does
-    /// for a container that is restricted to one axis.
+    /// Only a move along the way the gesture goes counts, so the scroller need not look at the axis itself: what the
+    /// jitter of a sideways swipe did to it is put back if the probe can ([`Self::restoring`]), and does not make it the
+    /// owner either way. (A `gpui::OngoingScroll` is not needed, and lets the first event of a gesture choose the axis.)
     pub fn custom(read: impl Fn(&App) -> Point<Pixels> + 'static) -> Self {
         Self { kind: Kind::Custom(Rc::new(read)), restore: None }
     }
@@ -82,22 +82,6 @@ impl ScrollProbe {
             Kind::Handle(handle) => handle.offset(),
             Kind::List(state) => state.scroll_px_offset_for_scrollbar(),
             Kind::Custom(read) => read(cx),
-        }
-    }
-
-    /// Whether `event` is input for this container at all, so that a move of it means "this is mine".
-    ///
-    /// A `div` and a `uniform_list` filter the axis themselves (`restrict_scroll_to_axis`), and so does anything that
-    /// scrolls itself: what moved them was theirs. `gpui::list` has no such filter. It applies the vertical part of
-    /// every event, and the jitter of a hand gives a sideways swipe one: the list moves by a pixel or two. That must
-    /// not make it the owner of a swipe that belongs to whatever pans sideways behind it.
-    fn takes(&self, event: &ScrollEvent) -> bool {
-        match self.kind {
-            Kind::List(_) => {
-                let delta = event.delta.pixel_delta(px(1.));
-                delta.y.abs() >= delta.x.abs()
-            }
-            Kind::Handle(_) | Kind::Custom(_) => true,
         }
     }
 
@@ -146,6 +130,11 @@ impl std::fmt::Debug for ScrollProbe {
 #[derive(Default)]
 struct WindowLatch {
     latch: ScrollLatch<GlobalElementId>,
+    travel: Travel,
+    /// Which way the gesture of the event being dispatched goes.
+    axis: Option<GestureAxis>,
+    /// An event is being dispatched: the guards that hear it after the first one do not count it again.
+    dispatching: bool,
     /// Containers refused during the event being dispatched, to be put back if (and only if) the owner takes the
     /// event. Cleared when the next event starts. Undoing at once would lose the event whenever the owner does not
     /// take it after all: it left the tree, or the pointer is no longer over it.
@@ -185,37 +174,45 @@ fn gesture_phase(phase: TouchPhase) -> GesturePhase {
     }
 }
 
-/// The start of a scroll event (capture phase, which every guard sees before any bubble phase starts).
-fn begin_event(cx: &mut App, window: WindowId, now: Duration, phase: TouchPhase) {
-    let latches = cx.default_global::<Latches>();
-    if let Some(state) = latches.windows.get_mut(&window) {
-        state.refused.clear();
-        state.latch.begin(now, gesture_phase(phase));
-        if state.latch.is_idle() {
-            latches.windows.remove(&window);
-        }
+/// An event in pixels (how many a line of a wheel is does not matter: only the ratio of the two axes is used).
+fn pixels(event: &ScrollEvent) -> (f32, f32) {
+    let delta = event.delta.pixel_delta(px(20.));
+    (f32::from(delta.x), f32::from(delta.y))
+}
+
+/// The start of a scroll event (capture phase, which every guard sees before any bubble phase starts). The first guard to
+/// hear the event counts it.
+fn begin_event(cx: &mut App, window: WindowId, now: Duration, event: &ScrollEvent) {
+    if !cx.default_global::<Latches>().windows.contains_key(&window) {
+        // A window that closed left its entry behind: forget those when a new one comes.
+        let open: Vec<WindowId> = cx.windows().iter().map(|w| w.window_id()).collect();
+        cx.default_global::<Latches>().windows.retain(|id, _| open.contains(id));
     }
+    let state = cx.default_global::<Latches>().windows.entry(window).or_default();
+    if std::mem::replace(&mut state.dispatching, true) {
+        return;
+    }
+    let phase = gesture_phase(event.touch_phase);
+    state.refused.clear();
+    state.latch.begin(now, phase);
+    state.axis = state.travel.add(now, phase, pixels(event), event.delta.precise());
+    state.latch.along(state.axis);
+    // Runs when the dispatch is over, also if something stopped the event before any guard was asked.
+    cx.defer(move |cx| {
+        if let Some(state) = cx.default_global::<Latches>().windows.get_mut(&window) {
+            state.dispatching = false;
+        }
+    });
+}
+
+/// Which way the gesture of the event being dispatched goes.
+fn gesture_axis(cx: &mut App, window: WindowId) -> Option<GestureAxis> {
+    cx.default_global::<Latches>().windows.get(&window).and_then(|state| state.axis)
 }
 
 /// Asks one guard (bubble phase, innermost first) what it does with the event.
 fn arbitrate(cx: &mut App, window: WindowId, now: Duration, key: &GlobalElementId, moved: bool, over: bool, pointer: Pointer) -> Verdict {
-    let has_entry = cx.default_global::<Latches>().windows.contains_key(&window);
-    if !has_entry {
-        // An idle latch only ever consumes what moved: no entry needed to say "pass".
-        if !(moved && over) {
-            return Verdict::Pass;
-        }
-        // A window that closed while it held a latch left its entry behind: forget those now and then.
-        let open: Vec<WindowId> = cx.windows().iter().map(|w| w.window_id()).collect();
-        cx.default_global::<Latches>().windows.retain(|id, _| open.contains(id));
-    }
-    let latches = cx.default_global::<Latches>();
-    let state = latches.windows.entry(window).or_default();
-    let verdict = state.latch.arbitrate(now, key, moved, over, pointer);
-    if state.latch.is_idle() {
-        latches.windows.remove(&window);
-    }
-    verdict
+    cx.default_global::<Latches>().windows.entry(window).or_default().latch.arbitrate(now, key, moved, over, pointer)
 }
 
 /// A container was refused (its own listener moved it, but the gesture is the owner's): remember it, and put it
@@ -244,6 +241,8 @@ pub(super) struct GuardCore {
     pub(super) probe: ScrollProbe,
     /// Explicit identity for an element that has no id of its own (`gpui::list`).
     pub(super) key: Option<ElementId>,
+    /// Input along the other axis moves it too (`wheel_pans`: a strip of tabs).
+    pub(super) any_axis: bool,
 }
 
 impl GuardCore {
@@ -267,6 +266,7 @@ impl GuardCore {
     /// which is what GPUI's scroll listener asks too (see [`own_hitbox`]).
     pub(super) fn paint(&self, identity: Option<GlobalElementId>, hitbox: &Hitbox, window: &mut Window) {
         let probe = self.probe.clone();
+        let any_axis = self.any_axis;
         let hitbox = hitbox.clone();
         let window_id = window.window_handle().window_id();
         // The position when the event started (capture phase), to compare with when it comes back (bubble).
@@ -275,12 +275,26 @@ impl GuardCore {
             DispatchPhase::Capture => {
                 before = Some(probe.position(cx));
                 let now = clock(cx);
-                begin_event(cx, window_id, now, event.touch_phase);
+                begin_event(cx, window_id, now, event);
             }
             DispatchPhase::Bubble => {
                 let Some(before) = before.take() else { return };
-                let moved = probe.position(cx) != before && probe.takes(event);
                 let over = hitbox.should_handle_scroll(window);
+                // GPUI moved the container for this event. What counts is its move along the way the gesture goes; the
+                // rest is put back (a `gpui::list` cannot be: the pixel stands, and does not count). A container that
+                // the pointer is not over was moved by something else, which knows why.
+                let after = probe.position(cx);
+                let mine = match gesture_axis(cx, window_id) {
+                    Some(axis) if over && !any_axis => {
+                        let (x, y) = axis.part_of(xy(before), xy(after), pixels(event));
+                        point(px(x), px(y))
+                    }
+                    _ => after,
+                };
+                if mine != after {
+                    probe.restore(mine, cx);
+                }
+                let moved = mine != before;
                 let now = clock(cx);
                 let pointer: Pointer = (f32::from(event.position.x), f32::from(event.position.y));
                 let verdict = match &identity {
@@ -303,6 +317,10 @@ impl GuardCore {
             }
         });
     }
+}
+
+fn xy(position: Point<Pixels>) -> (f32, f32) {
+    (f32::from(position.x), f32::from(position.y))
 }
 
 /// The hitbox an element scrolls with, if it keeps one in its prepaint state: a `div` and a `uniform_list` do. It is the
@@ -343,13 +361,13 @@ impl<E: Element> ScrollGuard<E> {
     /// In debug builds, when `inner` has no id (the latch could not tell it from another container).
     pub fn new(inner: E, probe: impl Into<ScrollProbe>) -> Self {
         debug_assert!(inner.id().is_some(), "ScrollGuard::new needs an element with an id; use ScrollGuard::keyed");
-        Self { inner, core: GuardCore { probe: probe.into(), key: None } }
+        Self { inner, core: GuardCore { probe: probe.into(), key: None, any_axis: false } }
     }
 
     /// Guards an element that has no id of its own (`gpui::list`), identified by `key`. The key must be unique
     /// among the elements at the same place in the tree, like any element id, and stable across frames.
     pub fn keyed(inner: E, probe: impl Into<ScrollProbe>, key: impl Into<ElementId>) -> Self {
-        Self { inner, core: GuardCore { probe: probe.into(), key: Some(key.into()) } }
+        Self { inner, core: GuardCore { probe: probe.into(), key: Some(key.into()), any_axis: false } }
     }
 }
 
