@@ -58,7 +58,7 @@ fn a_swarm_folds_in_every_nav_widget(cx: &mut TestAppContext) {
         panic!("{what}");
     };
     wait(cx, "connected", &|s| !s.agents.is_empty() && s.workflows.loaded);
-    let owner = store.read_with(cx, |s, _| s.agents.values().find(|a| a.meta.parent.is_none() && a.room.thread.is_none()).unwrap().clone());
+    let owner = store.read_with(cx, |s, _| s.agents.values().filter(|a| a.meta.parent.is_none() && a.room.thread.is_none()).min_by_key(|a| (a.created_ms, a.id)).unwrap().clone());
     let id = src.demo_workflow(owner.id).unwrap();
     let worker = |s: &AppStore| -> Vec<AgentInfo> { s.agents.values().filter(|a| a.meta.workflow.as_ref().is_some_and(|w| w.id == id)).cloned().collect() };
     wait(cx, "agents of the workflow", &|s| {
@@ -67,7 +67,7 @@ fn a_swarm_folds_in_every_nav_widget(cx: &mut TestAppContext) {
     });
     let workers = store.read_with(cx, |s, _| worker(s));
     let posts = workers[0].room.channel;
-    store.update(cx, |s, cx| s.select_category(Some(owner.category), cx));
+    store.update(cx, |s, cx| s.select_room(Some(owner.room), cx));
 
     let (root, vcx) = cx.add_window_view(|w, cx| Root {
         sidebar: cx.new(|cx| SidebarWidget::new(Value::Null, w, cx)),

@@ -262,7 +262,7 @@ fn arrange<'a>(
 }
 
 /// Move the agents of a workflow up to the first of them; all others keep their order.
-fn together(agents: &[&AgentInfo], list: &mut Vec<usize>) {
+fn together(agents: &[&AgentInfo], list: &mut [usize]) {
     if list.iter().all(|i| swarms::of(agents[*i]).is_none()) {
         return;
     }
