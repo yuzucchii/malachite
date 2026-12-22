@@ -11,6 +11,7 @@
 //!   once when a pointer press ends and 300 ms after the last keyboard step. A write that fails puts the control
 //!   back to the saved value and says so in one line (an mlcd that cannot do it is not a crash).
 //! * The writes belong to the store, not to the dialog: closing the dialog within the 300 ms still saves.
+//! * The "Pragma" section below the card is its own entity (`pragma_settings.rs`).
 //! * Nothing here is mock-specific: `GetSetting` / `SetSetting` are generic in the mock source too.
 
 use std::cell::Cell;
@@ -388,6 +389,7 @@ impl MalachiteRoot {
             .child(page_heading("Agents & context", "How agents keep long conversations within what the model can read.", cx))
             .child(section("Auto-compaction", card, cx))
             .children(note)
+            .children(self.pragma_section(d, cx))
             .into_any_element()
     }
 }

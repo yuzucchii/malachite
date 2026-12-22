@@ -37,6 +37,8 @@
 mod capabilities_settings;
 #[path = "permissions_settings.rs"]
 mod permissions_settings;
+#[path = "pragma_settings.rs"]
+mod pragma_settings;
 mod usage;
 
 use std::time::{Duration, Instant};
@@ -164,6 +166,8 @@ pub(super) struct Settings {
     pub(super) updates: updates::PageState,
     /// What only the Agents & context page needs (`agents_settings.rs`).
     pub(super) agents: super::agents_settings::PageState,
+    /// The Pragma section of that page, made when the page first opens (`pragma_settings.rs`).
+    pragma: Option<Entity<pragma_settings::PragmaSection>>,
     /// The Models page, made when it first opens (`capabilities_settings.rs`).
     models: Option<capabilities_settings::Models>,
     /// The Permissions page, made when it first opens (`permissions_settings.rs`).
@@ -227,6 +231,7 @@ impl MalachiteRoot {
             refreshed: None,
             updates: updates::PageState::default(),
             agents: Default::default(),
+            pragma: None,
             models: None,
             permissions: None,
             _watch: self.watch_settings(cx),
@@ -240,6 +245,7 @@ impl MalachiteRoot {
         }
         if page == Page::Agents {
             self.agents_opened(cx);
+            self.pragma_opened(w, cx);
         }
         if page == Page::Models {
             self.models_opened(w, cx);
@@ -339,6 +345,7 @@ impl MalachiteRoot {
                 }
                 if page == Page::Agents {
                     self.agents_opened(cx);
+                    self.pragma_opened(w, cx);
                 }
                 if page == Page::Models {
                     self.models_opened(w, cx);
