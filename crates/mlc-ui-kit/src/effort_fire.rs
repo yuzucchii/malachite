@@ -120,7 +120,9 @@ fn tongues(bed: &Bed) -> Vec<Tongue> {
         let grow = smooth(age / 0.38);
         let fade = 1. - smooth((age - 0.55) / 0.45);
         let torn = if deal(4) < 0.36 { smooth((age - 0.5) / 0.5) } else { 0. };
-        let full = bed.height(x) * (0.5 + 1.05 * deal(5) * deal(5) + 0.35 * deal(6));
+        let dealt = bed.height(x) * (0.5 + 1.05 * deal(5) * deal(5) + 0.35 * deal(6));
+        // Eased under 30, so that even the tallest keeps within FIRE_RISE.
+        let full = dealt / (1. + (dealt / 30.).powi(4)).powf(0.25);
         let height = full * (0.25 + 0.75 * grow) * (0.3 + 0.7 * fade) * (1. - 0.35 * torn);
         if height < 1.2 {
             continue;
