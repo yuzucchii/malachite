@@ -635,6 +635,11 @@ fn mark_fired(g: &mut Inner, id: WatchId, now: Millis, effects: &mut Vec<Effect>
 /// ("Step done" after a `finish_task`).
 fn goal_idle(core: &Core, g: &mut Inner, id: WatchId, finished: bool, now: Millis, effects: &mut Vec<Effect>) {
     let Some(w) = g.watches.get(&id).cloned() else { return };
+    // It waits for its workflow, which wakes it: owed until that has ended and its report was read.
+    if crate::workflow::waited_for(core, w.agent) {
+        g.owed.insert(id);
+        return;
+    }
     let goal = w.goal.clone().unwrap_or_default();
     let cards = pending_cards(core, w.agent);
     if !cards.is_empty() {
@@ -663,7 +668,7 @@ fn sent_last_hour(g: &mut Inner, agent: AgentId, now: Millis) -> usize {
 fn nudge_counted(core: &Core, g: &mut Inner, id: WatchId, text_: String, count_stall: bool, now: Millis, effects: &mut Vec<Effect>) {
     let Some(w) = g.watches.get(&id).cloned() else { return };
     let waiting_text = !count_stall;
-    if !waiting_text && !w.may_fire(now) {
+    if (!waiting_text && !w.may_fire(now)) || crate::workflow::waited_for(core, w.agent) {
         g.owed.insert(id);
         return;
     }
