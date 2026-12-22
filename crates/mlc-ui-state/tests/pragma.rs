@@ -73,6 +73,45 @@ fn settings_are_read_on_connect_and_written_through_the_daemon(cx: &mut TestAppC
     store.read_with(cx, |s, _| assert_eq!(s.pragma.settings.model, None));
 }
 
+/// The mock behind the wire's JSON: an unset key and a stored `null` come back as the same thing, as from mlcd.
+struct Wire(MockSource);
+
+impl DataSource for Wire {
+    fn call(&self, request: Request) -> BoxFuture<Result<Response, String>> {
+        let answer = self.0.call(request);
+        Box::pin(async move { answer.await.map(|r| serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap()) })
+    }
+    fn events(&self) -> futures::channel::mpsc::UnboundedReceiver<SourceEvent> { self.0.events() }
+    fn connection_state(&self) -> ConnectionState { self.0.connection_state() }
+    fn name(&self) -> &'static str { "wire" }
+    fn daemon_build(&self) -> Option<BuildInfo> { self.0.daemon_build() }
+}
+
+#[gpui::test]
+fn the_limits_of_a_workflow_come_back_as_they_were_written(cx: &mut TestAppContext) {
+    let src = Arc::new(Wire(MockSource::with_options(MockOptions { word_delay: Duration::ZERO, seed_demo: true, permission_every: 0 })));
+    let store = cx.update(|cx| AppStore::init(src, cx));
+    pump(cx, &store, |s| s.pragma.loaded && s.subzero.budget.is_some());
+    store.read_with(cx, |s, _| assert_eq!((s.pragma.settings.clone(), s.automatic_builds()), (PragmaSettings::default(), Some(2))));
+    let written = |cx: &mut TestAppContext, tasks: Vec<Task<Result<(), String>>>| {
+        for t in tasks {
+            run(cx, t).unwrap();
+        }
+        let held = store.read_with(cx, |s, _| s.pragma.settings.clone());
+        let t = store.update(cx, |s, cx| s.refresh_pragma_settings(cx));
+        assert_eq!(run(cx, t).unwrap(), held, "what is shown is what the daemon holds");
+        held
+    };
+    let tasks = store.update(cx, |s, cx| {
+        vec![s.set_pragma_max_agents(5_000, cx), s.set_pragma_budget(Some(12_500_000), cx), s.set_pragma_review_rounds(0, cx), s.set_pragma_builds(Some(3), cx)]
+    });
+    let s = written(cx, tasks);
+    assert_eq!((s.max_agents, s.budget_micro_usd, s.review_rounds, s.builds), (1_000, Some(12_500_000), 0, Some(3)));
+    let tasks = store.update(cx, |s, cx| vec![s.set_pragma_budget(None, cx), s.set_pragma_builds(None, cx)]);
+    let s = written(cx, tasks);
+    assert_eq!((s.budget_micro_usd, s.builds), (None, None));
+}
+
 #[gpui::test]
 fn a_workflow_of_an_agent_on_pragma_is_followed_and_cancelled(cx: &mut TestAppContext) {
     let (src, store) = start(cx);
@@ -131,7 +170,12 @@ fn the_terms_name_the_limits_the_model_and_who_pays(cx: &mut TestAppContext) {
     let t = state.pragma_terms("Atlas", &ProviderId::OpenRouter, "glm");
     assert_eq!(t.title, "Turn on Pragma for @atlas?");
     assert!(t.lines[0].contains("up to 40 at a time and up to 300 in one workflow"), "{}", t.lines[0]);
-    assert!(t.lines[2].contains("spend caps") && t.lines[3].contains("Cancel"));
+    assert!(t.lines[0].ends_with("in one workflow, fresh agents that check the work included."), "{}", t.lines[0]);
+    assert_eq!(
+        t.lines[2],
+        "A swarm can use up a plan's limits or cost a lot. On API keys a workflow pauses at $50 (Settings); your spend caps and usage limits still apply."
+    );
+    assert!(t.lines[3].contains("Cancel"));
     assert_eq!(line(&state, &ProviderId::OpenRouter, "glm"), "The agents run on GLM (OpenRouter), a copy of @atlas's own model. It costs $0.6 in and $2.2 out per million tokens, billed to your API key.");
     assert!(line(&state, &ProviderId::OpenRouter, "free").ends_with("That model is free to use."));
     assert!(line(&state, &ProviderId::OpenRouter, "odd").ends_with("Its price is not known here."));
@@ -140,8 +184,12 @@ fn the_terms_name_the_limits_the_model_and_who_pays(cx: &mut TestAppContext) {
     // The preset model of Settings replaces the copy.
     s.settings.model = Some(HelperModel::new(ProviderId::ClaudeCode, "opus"));
     s.settings.max_parallel = 3;
+    s.settings.budget_micro_usd = None;
+    s.settings.review_rounds = 0;
     state.pragma = s;
     let l = line(&state, &ProviderId::OpenRouter, "glm");
     assert!(l.contains("OPUS") && l.contains("the model chosen in Settings") && l.contains("the plan you are signed in with"), "{l}");
-    assert!(state.pragma_terms("Atlas", &ProviderId::OpenRouter, "glm").lines[0].contains("up to 3 at a time"));
+    let t = state.pragma_terms("Atlas", &ProviderId::OpenRouter, "glm");
+    assert!(t.lines[0].ends_with("up to 3 at a time and up to 300 in one workflow."), "no reviews are promised that are off: {}", t.lines[0]);
+    assert!(t.lines[2].contains("no budget stops a workflow"), "{}", t.lines[2]);
 }
