@@ -326,7 +326,7 @@ pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String], rules: &RuleSe
 }
 
 /// `mlc` commands that are the owner's alone (docs/specs/gemini.md G16, `mlc providers enable-api`): installing the
-/// ADK runtime and turning a Google Cloud API on. The CLI refuses them inside an agent too; this says what to do
+/// ADK runtime, turning a Google Cloud API on, and how much space builds may take. The CLI refuses them inside an agent too; this says what to do
 /// instead before they run. Other `mlc` commands fall through to the usual rules.
 fn classify_mlc(cmd: &SimpleCommand) -> Option<Class> {
     let words: Vec<&str> = cmd.args().iter().map(String::as_str).filter(|a| !a.starts_with('-')).collect();
@@ -335,6 +335,11 @@ fn classify_mlc(cmd: &SimpleCommand) -> Option<Class> {
     if has("adk", "install") {
         return Some(Class::Deny(
             "`mlc adk install` is the owner's command. Instead: tell the owner it is needed (ask_user); they run it in a terminal.".into(),
+        ));
+    }
+    if words.windows(3).any(|w| w[0] == "storage" && w[1] == "builds" && w[2] != "estimate") {
+        return Some(Class::Deny(
+            "how much space builds may take is the owner's choice. Instead: tell the owner what `mlc storage builds` shows; they change it in a terminal or in Settings.".into(),
         ));
     }
     if has("providers", "enable-api") {

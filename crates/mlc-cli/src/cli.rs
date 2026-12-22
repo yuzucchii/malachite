@@ -230,6 +230,11 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: crate::watch::WatchCmd,
     },
+    /// Disk space of what agents build.
+    Storage {
+        #[command(subcommand)]
+        cmd: crate::storage_builds::StorageCmd,
+    },
     /// Fuzzy symbol search in a project's code index.
     Search {
         project: String,

@@ -110,6 +110,7 @@ pub async fn run(cli: Cli) -> Result<i32> {
         // Downloading a release or waiting for a probation takes longer than a one-shot command may.
         Cmd::Update { cmd } => update::kind(cmd),
         Cmd::Adk { cmd } => crate::adk::kind(cmd),
+        Cmd::Storage { cmd } => crate::storage_builds::kind(cmd),
         other => lifetime::kind_of(other),
     };
     ctx.clock.arm(kind);
@@ -148,6 +149,10 @@ async fn run_cmd(ctx: &Ctx, cmd: Cmd) -> Result<i32> {
                 "{} `mlc providers enable-api` is for a person to run, not an agent. Tell the person the Vertex AI API is off.",
                 red("error:")
             );
+            Ok(2)
+        }
+        Cmd::Storage { cmd } if crate::storage_builds::owners(&cmd) && crate::adk::in_agent() => {
+            eprintln!("{} how much space builds may take is for a person to decide, not an agent. Tell the person what `mlc storage builds` shows.", red("error:"));
             Ok(2)
         }
         cmd => {
@@ -300,6 +305,7 @@ async fn dispatch(ctx: &Ctx, c: &Client, cmd: Cmd) -> Result<i32> {
         Cmd::Policy { cmd } => crate::policy::run(ctx, c, cmd).await,
         Cmd::Goal { cmd } => crate::goal::run(ctx, c, cmd).await,
         Cmd::Nudge { cmd } => crate::nudge::run(ctx, c, cmd).await,
+        Cmd::Storage { cmd } => crate::storage_builds::run(ctx, c, cmd).await,
         Cmd::Watch { cmd } => crate::watch::run(ctx, c, cmd).await,
         Cmd::Search {
             project,
