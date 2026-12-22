@@ -25,6 +25,7 @@ use mlc_ui_theme::ActiveTheme;
 
 use crate::buffer::TextBuffer;
 use crate::scroll::{ScrollGuard, ScrollProbe};
+use crate::select;
 
 actions!(
     mlc_input,
@@ -448,11 +449,13 @@ impl TextInput {
     }
 
     fn after_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        select::leave(window, cx);
         window.notify_text_input_changed(&self.focus_handle);
         self.changed_silent(cx);
     }
 
     fn after_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        select::leave(window, cx);
         self.goal_x = None;
         self.scroll_to_cursor = true;
         window.notify_text_selection_changed(&self.focus_handle);
@@ -749,12 +752,16 @@ impl TextInput {
     }
 
     fn select_all(&mut self, _: &SelectAll, window: &mut Window, cx: &mut Context<Self>) {
+        // The owner clicked or selected in a text last: that is what "all" is about.
+        if select::select_all(window, cx) {
+            return;
+        }
         self.buffer.select_all();
         self.after_move(window, cx);
     }
 
-    fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.masked && !self.buffer.selection().is_empty() {
+    fn copy(&mut self, _: &Copy, window: &mut Window, cx: &mut Context<Self>) {
+        if !select::copy(window, cx) && !self.masked && !self.buffer.selection().is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(self.buffer.selected_text().to_string()));
         }
     }

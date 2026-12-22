@@ -1,9 +1,13 @@
 //! Monospace code / tool-output block on `code_bg`, with optional header,
 //! copy button, syntax highlighting, diff coloring and line numbers.
 
-use std::{ops::Range, sync::Arc};
+use std::{
+    hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
+    ops::Range,
+    sync::Arc,
+};
 
-use gpui::{AnyElement, App, ElementId, FontWeight, Hsla, Pixels, SharedString, StyledText, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, ElementId, FontWeight, Hsla, Pixels, SharedString, Window, div, prelude::*, px};
 use mlc_ui_theme::ActiveTheme;
 
 use crate::{
@@ -11,6 +15,7 @@ use crate::{
     highlight::{self, SyntaxSpan, SyntaxToken},
     icons,
     scroll::ScrollExt,
+    select::{Piece, SelectText, auto_area, ground, scroller, solid},
     tooltip::Tooltip,
 };
 
@@ -122,6 +127,7 @@ pub struct CodeBlock {
     max_height: Option<Pixels>,
     text_color: Option<Hsla>,
     syntax: Syntax,
+    written: Option<SharedString>,
     copy_text: Option<SharedString>,
     header_end: Option<AnyElement>,
 }
@@ -149,6 +155,7 @@ impl CodeBlock {
             max_height: None,
             text_color: None,
             syntax: Syntax::None,
+            written: None,
             copy_text: None,
             header_end: None,
         }
@@ -167,7 +174,12 @@ impl CodeBlock {
         self.syntax = Syntax::Spans(spans);
         self
     }
-    /// What the copy button (and the right-click menu) copies (default: the code as given).
+    /// The code as it was written, when the tabs of the one given are expanded already: what is copied.
+    pub fn written(mut self, code: impl Into<SharedString>) -> Self {
+        self.written = Some(code.into());
+        self
+    }
+    /// What the copy button (and the right-click menu) copies (default: the code as written).
     pub fn copy_text(mut self, text: impl Into<SharedString>) -> Self {
         self.copy_text = Some(text.into());
         self
@@ -232,7 +244,8 @@ struct Row {
     bg: Option<Hsla>,
     fg: Hsla,
     marker: &'static str,
-    text: SharedString,
+    /// As written; an empty line and a tab are drawn as spaces.
+    line: String,
     hl: Vec<(Range<usize>, SyntaxToken)>,
 }
 
@@ -243,7 +256,8 @@ impl RenderOnce for CodeBlock {
         let code_text = self.text_color.unwrap_or(c.code_text);
         // Tabs are expanded once; spans always index this text.
         let code: SharedString = if self.code.contains('\t') { self.code.replace('\t', "    ").into() } else { self.code.clone() };
-        let code_for_copy = self.copy_text.clone().unwrap_or_else(|| self.code.clone());
+        let written = self.written.clone().unwrap_or_else(|| self.code.clone());
+        let code_for_copy = self.copy_text.clone().unwrap_or_else(|| written.clone());
         // The menu copies what the copy button copies.
         let menu = mlc_ui_theme::Control::Code(code_for_copy.clone(), self.diff);
         let show_header = self.header && (self.lang.is_some() || self.copy || self.diff || self.header_end.is_some());
@@ -258,12 +272,12 @@ impl RenderOnce for CodeBlock {
             }
         }
         .filter(|s| !s.is_empty());
-        let styled = |text: SharedString, hl: Vec<(Range<usize>, SyntaxToken)>| -> AnyElement {
-            if hl.is_empty() {
-                text.into_any_element()
-            } else {
-                StyledText::new(text).with_highlights(hl.into_iter().map(|(r, tok)| (r, highlight::token_style(tok, t)))).into_any_element()
-            }
+        let block = BuildHasherDefault::<DefaultHasher>::default().hash_one(&self.id).max(1);
+        let selectable = |piece: Piece, hl: Vec<(Range<usize>, SyntaxToken)>| {
+            SelectText::new(piece.block(block)).styled(|text| match hl.is_empty() {
+                true => text,
+                false => text.with_highlights(hl.into_iter().map(|(r, tok)| (r, highlight::token_style(tok, t)))),
+            })
         };
         let mut added = 0usize;
         let mut removed = 0usize;
@@ -294,19 +308,18 @@ impl RenderOnce for CodeBlock {
                             DiffLineKind::Meta => (None, c.text_muted),
                             DiffLineKind::Context => (None, code_text),
                         };
-                        let text: SharedString = if source.is_empty() { " ".into() } else { source.replace('\t', "    ").into() };
-                        Row { bg, fg, marker, text, hl: Vec::new() }
+                        Row { bg, fg, marker, line: source.to_owned(), hl: Vec::new() }
                     })
                     .collect()
             } else {
                 highlighted_lines(&code, spans.as_deref())
-                    .map(|(line, hl)| {
-                        let text: SharedString = if line.is_empty() { " ".into() } else { line.to_owned().into() };
-                        Row { bg: None, fg: code_text, marker: "", text, hl }
-                    })
+                    .zip(written.lines())
+                    .map(|((_, hl), line)| Row { bg: None, fg: code_text, marker: "", line: line.to_owned(), hl })
                     .collect()
             };
-            let lines = rows.into_iter().enumerate().map(|(ix, Row { bg, fg, marker, text, hl })| {
+            let lines = rows.into_iter().enumerate().map(|(ix, Row { bg, fg, marker, line, hl })| {
+                let drawn = if line.is_empty() { " ".to_owned() } else { line.replace('\t', "    ") };
+                let piece = Piece::code(drawn).source(line).gap(if ix == 0 { "\n\n" } else { "\n" });
                 div()
                     .flex()
                     .flex_none()
@@ -350,7 +363,7 @@ impl RenderOnce for CodeBlock {
                             })
                             .when(self.wrap, |d| d.flex_1().min_w_0())
                             .when(!self.wrap, |d| d.flex_none().whitespace_nowrap())
-                            .child(styled(text, hl)),
+                            .child(selectable(piece, hl)),
                     )
             });
             div().flex().flex_col().py(px(8.)).children(lines).into_any_element()
@@ -361,15 +374,10 @@ impl RenderOnce for CodeBlock {
                 .when(!self.embedded || !show_header, |d| d.py(px(8.)))
                 .text_color(code_text)
                 .when(!self.wrap, |d| d.whitespace_nowrap())
-                .child(match spans {
-                    Some(spans) => {
-                        let styles = spans
-                            .iter()
-                            .filter(|(r, _)| r.end <= code.len() && code.is_char_boundary(r.start) && code.is_char_boundary(r.end))
-                            .map(|(r, tok)| (r.clone(), highlight::token_style(*tok, t)));
-                        StyledText::new(code.clone()).with_highlights(styles).into_any_element()
-                    }
-                    None => code.into_any_element(),
+                .child({
+                    let fits = |r: &Range<usize>| r.end <= code.len() && code.is_char_boundary(r.start) && code.is_char_boundary(r.end);
+                    let hl = spans.iter().flat_map(|spans| spans.iter()).filter(|(r, _)| fits(r)).cloned().collect();
+                    selectable(Piece::code(code.clone()).source(written).gap("\n\n"), hl)
                 })
                 .into_any_element()
         };
@@ -387,7 +395,9 @@ impl RenderOnce for CodeBlock {
         let id = self.id.clone();
         let scroll_id = ElementId::NamedChild(Arc::new(id.clone()), "scroll".into());
         let copy_id = ElementId::NamedChild(Arc::new(id.clone()), "copy".into());
-        div()
+        let along = ElementId::NamedChild(Arc::new(id.clone()), "along".into());
+        let select = ElementId::NamedChild(Arc::new(id.clone()), "select".into());
+        let surface = div()
             .id(id)
             .on_mouse_down(gpui::MouseButton::Right, move |ev, w, cx| mlc_ui_theme::control_menu(menu.clone(), ev.position, w, cx))
             .flex()
@@ -402,7 +412,7 @@ impl RenderOnce for CodeBlock {
             .text_size(t.metrics.text_sm)
             .line_height(t.metrics.text_sm + px(8.))
             .when(show_header, |d| {
-                d.child(
+                d.child(solid(
                     div()
                         .flex()
                         .items_center()
@@ -451,9 +461,10 @@ impl RenderOnce for CodeBlock {
                         .when(self.copy, |d| {
                             d.child(CopyButton::new(copy_id, code_for_copy).tooltip(copy_tooltip).debug_name(CODE_COPY_SELECTOR))
                         }),
-                )
+                ))
             })
-            .child(
+            .child(scroller(
+                along,
                 // The body scrolls sideways with `.nowrap()` and vertically with `.max_height(..)`. It is arbitrated
                 // (docs/specs/scroll.md): a block inside a page, a transcript or a card moves alone and passes the
                 // wheel on at its end; a one-axis block only moves for input along its axis, so a vertical wheel
@@ -469,9 +480,10 @@ impl RenderOnce for CodeBlock {
                         div()
                             .when(!self.wrap, |d| d.flex_none().min_w(gpui::relative(1.)))
                             .debug_selector(|| CODE_CONTENT_SELECTOR.into())
-                            .child(body),
+                            .child(ground(body)),
                     ),
-            )
+            ));
+        auto_area(select, surface)
     }
 }
 

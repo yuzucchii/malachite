@@ -552,6 +552,8 @@ pub enum Control {
     Tab,
     /// A code block: its text, and whether it is a diff.
     Code(gpui::SharedString, bool),
+    /// Selected text that has no menu of its own around it.
+    Text,
 }
 /// The handler behind [`ControlMenu`].
 pub type ControlMenuFn = dyn Fn(Control, gpui::Point<Pixels>, &mut gpui::Window, &mut App);
