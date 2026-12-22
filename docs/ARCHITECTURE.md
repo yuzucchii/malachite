@@ -53,7 +53,8 @@ Hard rules:
   the `fetch` feature and `mlc-subzero` **without** it (DECISIONS 191). No other crate does. In the UI, `mlc-ui-state`
   has `mlc-store` as a dev-dependency only (a test pins the mock's schema to the real one). `mlc-agent` gets its capabilities through
   an `AgentEnv` trait that it defines and the daemon implements.
-* UI layering: `theme ← kit ← {nav, chat}`; `workspace` depends only on theme; `state`
+* UI layering: `theme ← kit ← {nav, chat}`; `workspace` depends only on theme and `mlc-ui-scroll` (scroll arbitration,
+  a leaf on gpui that the kit re-exports); `state`
   has no views, only entities; `nav` and `chat` never depend on each other; `ui-app` is
   the only crate that knows every crate.
 * Everything async runs on Tokio in the core. GPUI code never blocks its foreground thread.
@@ -1180,7 +1181,14 @@ when `store.source_name() == "mock"` (106). ("Fast" is no longer one of them: th
     held agents shown as Waiting in the sidebar, the agents list and forum posts.
   * app: Settings → Models (cmd-7: helpers, PDF text, web search, every model's badges) and Settings → Usage (Limits;
     Cost & caps), the status bar's usage item.
-* **mlc-ui-kit**: `checker.rs`: `Backdrop` (Checker / Black / White) and the `Checkerboard` element put behind images
+* **mlc-ui-scroll**: scroll arbitration, one wheel event moves one scroll container (docs/specs/scroll.md): `ScrollExt`
+  (`div().scroll_y(id)`, `scroll_x`, `scroll_xy`, `scroll_axes`), `ScrollArea`, `guard_scroll` for `uniform_list` and
+  `gpui::list`, `ScrollGuard`, `ScrollProbe`, `ScrollLatch`. Depends only on gpui; re-exported by the kit, used directly by
+  the dock. Never write `overflow_*_scroll` or a bare list. Test helpers `scene` and `lint` behind `test-support`. Why these
+  bugs repeat, and a checklist: docs/GPUI-PITFALLS.md.
+* **mlc-ui-kit**: `scroll` (re-export of `mlc-ui-scroll`); `layout` (`row`, `column`, `section`, and `responsive`, the one
+  way to switch a layout by size, in the frame being drawn); `sweep` and `test_scene` (layout and scroll test helpers)
+  behind `test-support`. `checker.rs`: `Backdrop` (Checker / Black / White) and the `Checkerboard` element put behind images
   so transparency shows (squares grow on huge areas, at most 12,000 per paint). Button (primary/ghost/subtle/danger), IconButton, Chip, Badge, Avatar (initials, colored by
   `color_for`), StatusDot, Kbd, Spinner, Label, SectionHeader, HighlightedLabel, TextInput (single-line, based on
   examples/input.rs; `field(label)`, context menu and Shift+F10 through `ControlMenu`), TextArea composer
@@ -1219,7 +1227,11 @@ when `store.source_name() == "mock"` (106). ("Fast" is no longer one of them: th
   strip, between panes or onto an edge; `WidgetDrag::View { snapshot, title, row }` lets other widgets drag a
   destination in (a matching tab is focused or moved, else one is opened; `matches_target`). Sizing: per-kind
   minimums (plus `min_pane_size`, growing with text size) count inactive tabs and dividers, dividers stop at them,
-  a split that would not fit opens as a tab, and a window smaller than the tree's minimum scrolls. The view
+  a split that would not fit opens as a tab, and a window smaller than the tree's minimum scrolls. The dock is
+  then the outermost scroll container of every widget, so one wheel event moves what is under the pointer first
+  (docs/specs/scroll.md). Dividers let the wheel through; the dock's popups are modal over the window they dim. The header
+  (`dock/header.rs`) has a fullscreen button and buttons a person can hide and reorder (`PaneHeaderPrefs`, setting
+  `ui.pane_header`, docs/specs/widgets.md §3.4.1.1). The view
   launcher (`actions::OpenWidgetPicker`, Cmd+T; Ctrl+T elsewhere, where Ctrl+W also closes) lists the launcher
   kinds, drills into their tabs (dormant ones too) and the app's `WidgetTargets` ("Follow selection" for unpinned
   tabs), then the app's `LauncherCommands` (label, icon, keywords, action dispatched from the restored focus).
@@ -1349,11 +1361,18 @@ when `store.source_name() == "mock"` (106). ("Fast" is no longer one of them: th
   "Show images" on an agent); thumbnails decoded in the background, 384 px, 48 MB budget; a viewer with fit / 100 %,
   checkerboard / black / white backdrop (`B`), the badge, the prompt caption, arrows, `A` approve and `R` reject with
   a note, "Send N approvals", "Open in <room>". Saved state `{category, backdrop, status}`.
+  Layout and scrolling: the chat, the inspectors and the gallery build their page in a container query (`responsive`), so the
+  first frame after a resize is right, and `chat/budget.rs` hands out the height of a short pane. Every `gpui::list` is made
+  with `scroll_list` (`scroll_list.rs`), and a popup over a dimmed area occludes it (`composer.rs`, `popover`). The
+  `scroll_tests` modules mount the widgets in the real dock through `test_stage.rs`.
 * **mlc-ui-kdl**: live KDL widgets (kind `kdl:<stem>`) from `paths::ui_widgets_dir()`.
   * Nodes: `col`, `row`, `text`, `badge`, `dot`, `button`, `list`, `if`, `divider`, `spacer`.
   * `bind="path"` reads from an AppStore snapshot (`rooms`, `agents`, `procs`, `budget`, `selection`, …).
   * `on-click="action arg…"` uses a fixed action set (select_room, send_message, spawn_agent, stop_agent,
     open_widget, …).
+  * The widget scrolls as a whole. A `col` or `row` with `scroll=#true` inside it needs a `height` (px), or `scroll=#false`
+    on the `widget` node and `grow=#true` on the box; without one it gets only the room the rest leaves. The wheel moves the
+    box until it is at its end, then the widget. All properties: `crates/mlc-ui-kdl/src/lib.rs`.
   * A parse error keeps the last good version and shows the error inline.
   * The root `widget` node's `icon=` (the tab glyph) is a unicode glyph, or a Phosphor code point.
 * **mlc-ui-system**: `ProcessesWidget` (`processes`), `DaemonsWidget` (`daemons`), and the "Apply new UI" overlay card,
