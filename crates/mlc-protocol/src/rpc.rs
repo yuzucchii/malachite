@@ -592,6 +592,10 @@ pub enum Request {
     /// `hosted:google-cloud` (and `hosted:google-adk`, which uses its sign-in). Never sent for an agent. Answers
     /// [`Response::ApiEnabled`].
     EnableProviderApi { provider: ProviderId },
+
+    // ── the builds of agents on the disk (docs/specs/build-store.md; capability `builds.v1`; additive) ──
+    /// Answers [`Response::Builds`]. The settings are written with `SetSetting` (`storage.builds.*`).
+    Builds(crate::buildstore::BuildsRequest),
 }
 
 fn default_true() -> bool {
@@ -716,6 +720,8 @@ pub enum Response {
     ApiEnabled(crate::keys::ApiEnable),
     /// Answer to `Request::RoomPage`.
     RoomPage(crate::timeline::RoomPage),
+    /// Answer to `Request::Builds`.
+    Builds(crate::buildstore::BuildsStatus),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
