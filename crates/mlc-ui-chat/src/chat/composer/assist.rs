@@ -378,7 +378,7 @@ impl ChatWidget {
     /// it (no steps without one): this room's own last message isn't the reply.
     fn next_steps_for(&self, room: Room, cx: &App) -> Vec<suggestions::Prompt> {
         let s = self.store.read(cx);
-        let latest = s.messages(room).last();
+        let latest = self.latest_message(room, cx);
         if self.compose.route(room).mode != QueueMode::Serial
             && let Some(d) = s.latest_delivery(room)
         {
@@ -395,6 +395,7 @@ impl ChatWidget {
                         created_ms: s.room_last_activity(d.room).unwrap_or_default(),
                         parts: vec![Part::Text { text: preview.to_owned() }],
                         status: if d.failed { MessageStatus::Failed { error: String::new() } } else { MessageStatus::Complete },
+                        place: Default::default(),
                     };
                     return suggestions::next_steps(&stand_in);
                 }

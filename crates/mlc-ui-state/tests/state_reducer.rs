@@ -21,6 +21,7 @@ fn msg(category: CategoryId, room: Room, author: Author, t: u64, text: &str) -> 
         created_ms: t,
         parts: vec![Part::Text { text: text.into() }],
         status: MessageStatus::Complete,
+        place: Default::default(),
     }
 }
 fn agent(category: CategoryId, room: Room) -> AgentInfo {
@@ -795,6 +796,7 @@ fn with_reasoning(category: CategoryId, room: Room, t: u64, status: MessageStatu
         created_ms: t,
         parts: vec![Part::Reasoning { text: "secret thoughts".into() }, Part::Text { text: "answer".into() }],
         status,
+        place: Default::default(),
     }
 }
 

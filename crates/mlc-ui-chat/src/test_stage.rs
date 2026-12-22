@@ -142,7 +142,7 @@ impl Script {
 
     pub fn say(&mut self, author: Author, parts: Vec<Part>) -> MessageId {
         let created_ms = 1_700_000_000_000 + self.messages.len() as u64 * 60_000;
-        let m = Message { id: MessageId::new(), category: self.category, room: self.room, author, created_ms, parts, status: MessageStatus::Complete };
+        let m = Message { id: MessageId::new(), category: self.category, room: self.room, author, created_ms, parts, status: MessageStatus::Complete, place: Default::default() };
         self.messages.push(m.clone());
         m.id
     }

@@ -14,6 +14,7 @@ use crate::style::*;
 use crate::{out, out_json, outln};
 use anyhow::{Result, bail};
 use mlc_client::Client;
+use mlc_protocol::timeline::project;
 use mlc_protocol::*;
 use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
@@ -30,30 +31,41 @@ async fn call_bounded(c: &Client, req: Request) -> Result<Response> {
     }
 }
 
-async fn history(c: &Client, room: Room, limit: u32) -> Result<Vec<Message>> {
-    match call_bounded(
-        c,
-        Request::History {
-            room,
-            before: None,
-            limit,
-        },
-    )
-    .await?
-    {
-        Response::Messages(v) => Ok(v),
+/// The newest part of a room: its messages in order (turns that reach in from earlier included) and the floor for
+/// [`project`]. An mlcd without `live-turn.v1` gives plain history, which draws as it always did.
+struct Page {
+    msgs: Vec<Message>,
+    floor: u64,
+}
+
+async fn history(c: &Client, room: Room, limit: u32) -> Result<Page> {
+    let live_turn = c.daemon_build().is_some_and(|b| b.provides(build::caps::LIVE_TURN_V1));
+    let req = if live_turn {
+        Request::RoomPage { room, before: None, limit }
+    } else {
+        Request::History { room, before: None, limit }
+    };
+    match call_bounded(c, req).await? {
+        Response::RoomPage(p) => {
+            let floor = p.floor();
+            Ok(Page { msgs: p.into_messages(), floor })
+        }
+        Response::Messages(msgs) => Ok(Page { msgs, floor: 0 }),
         other => Err(unexpected(&other)),
     }
 }
 
-fn print_history(ctx: &Ctx, msgs: &[Message], names: &Names) {
+/// JSON: whole messages. Text: the room as it reads, a turn divided where others spoke, running turns last.
+fn print_history(ctx: &Ctx, page: &Page, names: &Names) {
     let mut s = String::new();
-    for m in msgs {
-        if ctx.json {
+    if ctx.json {
+        for m in &page.msgs {
             s.push_str(&serde_json::to_string(m).unwrap_or_default());
             s.push('\n');
-        } else {
-            s.push_str(&message_block(m, names, ctx.verbose));
+        }
+    } else {
+        for seg in project(&page.msgs, page.floor) {
+            s.push_str(&segment_block(&page.msgs, &seg, names, ctx.verbose));
         }
     }
     out(&s);
@@ -256,21 +268,21 @@ pub async fn tail(ctx: &Ctx, c: &Client, room: &str, follow: bool, limit: u32) -
     }
     let agents = c.agents(Some(rr.category.id)).await?;
     let names = Names::new(&agents);
-    let msgs = history(c, rr.room(), limit).await?;
+    let page = history(c, rr.room(), limit).await?;
     if !follow {
         if ctx.json {
-            out_json(&msgs);
+            out_json(&page.msgs);
         } else {
-            if msgs.is_empty() {
+            if page.msgs.is_empty() {
                 eprintln!("{}", dim(&format!("{} has no messages yet", rr.label())));
             }
-            print_history(ctx, &msgs, &names);
+            print_history(ctx, &page, &names);
         }
         return Ok(0);
     }
-    print_history(ctx, &msgs, &names);
+    print_history(ctx, &page, &names);
     let mut r = LiveRenderer::new(Some(rr.room()), Some(rr.category.id), &agents).json(ctx.json);
-    for m in &msgs {
+    for m in &page.msgs {
         r.adopt(m);
     }
     let mut life = ctx.clock.enter_follow();
@@ -344,12 +356,12 @@ pub async fn chat(ctx: &Ctx, c: &Client, rr: ResolvedRoom, limit: u32) -> Result
     .await?;
     let agents = c.agents(Some(rr.category.id)).await?;
     let names = Names::new(&agents);
-    let msgs = history(c, room, limit).await?;
-    print_history(ctx, &msgs, &names);
+    let page = history(c, room, limit).await?;
+    print_history(ctx, &page, &names);
     let mut r = LiveRenderer::new(Some(room), Some(rr.category.id), &agents)
         .interactive(true)
         .json(ctx.json);
-    for m in &msgs {
+    for m in &page.msgs {
         r.adopt(m);
     }
     // Permissions raised before we attached.
@@ -472,9 +484,9 @@ pub async fn chat(ctx: &Ctx, c: &Client, rr: ResolvedRoom, limit: u32) -> Result
                         if pend.is_empty() { outln(&dim("no pending permissions")) } else { outln(&pend.join("\n")) }
                     }
                     ChatInput::History(n) => match history(c, room, n).await {
-                        Ok(msgs) => {
+                        Ok(page) => {
                             out(&r.flush_line());
-                            print_history(ctx, &msgs, &r.names);
+                            print_history(ctx, &page, &r.names);
                         }
                         Err(e) => eprintln!("{} {e:#}", red("error:")),
                     },

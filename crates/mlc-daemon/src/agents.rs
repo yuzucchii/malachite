@@ -109,6 +109,7 @@ pub(crate) fn text_message(category: CategoryId, room: Room, author: Author, tex
         created_ms: now_ms(),
         parts: vec![Part::Text { text: text.to_string() }],
         status: MessageStatus::Complete,
+        place: Default::default(),
     }
 }
 

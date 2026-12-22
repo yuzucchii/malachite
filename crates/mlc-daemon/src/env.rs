@@ -124,6 +124,11 @@ impl AgentEnv for DaemonEnv {
         self.core.history(room, None, limit).map_err(rpc)
     }
 
+    async fn room_page(&self, ctx: &AgentCtx, room: Room, limit: u32) -> Result<RoomPage> {
+        self.check_category(ctx, room)?;
+        self.core.room_page(room, None, limit).map_err(rpc)
+    }
+
     async fn save_backend_session(&self, ctx: &AgentCtx, session: &str) -> Result<()> {
         self.core.store.set_backend_session(ctx.agent, Some(session)).context("save backend session")
     }

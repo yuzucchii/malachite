@@ -238,6 +238,7 @@ fn the_bar_is_never_drawn_with_the_busy_line(cx: &mut TestAppContext) {
         created_ms: now_ms(),
         parts: vec![Part::Text { text: "Looking".into() }],
         status: MessageStatus::Streaming,
+        place: Default::default(),
     };
     rec.mock.emit(Event::MessageCreated(streaming.clone()));
     rec.mock.emit(Event::AgentUpserted(AgentInfo { state: AgentState::Thinking, ..held.clone() }));

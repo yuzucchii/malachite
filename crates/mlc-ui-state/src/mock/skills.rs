@@ -309,12 +309,12 @@ impl MockInner {
 
     /// A chat message from `agent` holding `parts` (a card reference, a file).
     pub(super) fn agent_message(&self, db: &mut Db, agent: &AgentInfo, parts: Vec<Part>) {
-        let msg = Message { id: MessageId::new(), category: agent.category, room: agent.room, author: Author::Agent(agent.id), created_ms: now_ms(), parts, status: MessageStatus::Complete };
+        let msg = Message { id: MessageId::new(), category: agent.category, room: agent.room, author: Author::Agent(agent.id), created_ms: now_ms(), parts, status: MessageStatus::Complete, place: Default::default() };
         self.insert_message(db, msg);
     }
 
     fn notice(&self, db: &mut Db, agent: &AgentInfo, text: String) {
-        let msg = Message { id: MessageId::new(), category: agent.category, room: agent.room, author: Author::System, created_ms: now_ms(), parts: vec![Part::Text { text }], status: MessageStatus::Complete };
+        let msg = Message { id: MessageId::new(), category: agent.category, room: agent.room, author: Author::System, created_ms: now_ms(), parts: vec![Part::Text { text }], status: MessageStatus::Complete, place: Default::default() };
         self.insert_message(db, msg);
     }
 

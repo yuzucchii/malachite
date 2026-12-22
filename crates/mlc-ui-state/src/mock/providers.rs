@@ -51,7 +51,7 @@ struct Stored {
 }
 
 fn system_notice(category: CategoryId, room: Room, text: String) -> Message {
-    Message { id: MessageId::new(), category, room, author: Author::System, created_ms: now_ms(), parts: vec![Part::Text { text }], status: MessageStatus::Complete }
+    Message { id: MessageId::new(), category, room, author: Author::System, created_ms: now_ms(), parts: vec![Part::Text { text }], status: MessageStatus::Complete, place: Default::default() }
 }
 
 impl Stored {

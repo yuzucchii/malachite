@@ -2,10 +2,12 @@
 //! messages as prompt bubbles, agent turns under a header with the model name,
 //! tool calls grouped into frames, attachments (C5) and "Copy message" (99c).
 use super::*;
+use mlc_protocol::timeline::Slice;
 use mlc_ui_kit::IconButton;
 
 impl ChatWidget {
-    fn message_actions(&self, room: Room, id: MessageId, cx: &Context<Self>) -> AnyElement {
+    /// The buttons of a header; `n`: which segment of the message it heads.
+    fn message_actions(&self, room: Room, id: MessageId, n: u32, cx: &Context<Self>) -> AnyElement {
         let has_steps = self.trajectory.iter().any(|e| e.msg_id == id);
         let muted = cx.theme().colors.text_faint;
         div()
@@ -15,14 +17,14 @@ impl ChatWidget {
             .gap(px(2.))
             .when(has_steps, |d| {
                 d.child(
-                    IconButton::new(part_id("inspect-message", id, 0), icons::PULSE)
+                    IconButton::new(part_id("inspect-message", id, n as usize), icons::PULSE)
                         .color(muted)
                         .tooltip("Inspect this turn in Trajectory")
                         .on_click(cx.listener(move |this, _, _, cx| this.inspect_message(id, cx))),
                 )
             })
             .child(
-                IconButton::new(part_id("message-options", id, 0), icons::MORE)
+                IconButton::new(part_id("message-options", id, n as usize), icons::MORE)
                     .color(muted)
                     .tooltip("Message actions")
                     .on_click(move |ev, w, cx| {
@@ -77,9 +79,13 @@ impl ChatWidget {
                         return div().h(px(4.)).into_any_element();
                     }
                 }
+                let n = if let model::RowKey::Header(_, n) = row.key { n } else { 0 };
                 let store = self.store.read(cx);
                 let name = store.author_name(author);
-                let model = if let Author::Agent(id) = author {
+                // A header that says "continued" names no model: the one above has.
+                let model = if let Author::Agent(id) = author
+                    && n == 0
+                {
                     store.agents.get(&id).map(|a| {
                         store
                             .models
@@ -90,8 +96,8 @@ impl ChatWidget {
                 } else {
                     None
                 };
-                let actions = hit.map(|id| self.message_actions(room, id, cx));
-                parts::header(&name, author, created_ms, model, actions, cx)
+                let actions = hit.map(|id| self.message_actions(room, id, n, cx));
+                parts::header(&name, author, created_ms, model, n > 0, actions, cx)
             }
             RowKind::Status { msg_ix, status } => {
                 let s = self.store.read(cx);
@@ -109,7 +115,7 @@ impl ChatWidget {
                 msg_ix,
                 part_ix,
                 row: part_row,
-            } => self.render_part(room, ix, msg_ix, part_ix, part_row, entity, cx),
+            } => self.render_part(room, ix, msg_ix, row.slice.unwrap_or(Slice::whole(part_ix)), part_row, entity, cx),
         };
         div()
             .debug_selector(move || format!("{ROW_SELECTOR}-{ix}"))
@@ -131,7 +137,7 @@ impl ChatWidget {
         room: Room,
         index: usize,
         msg_ix: usize,
-        part_ix: usize,
+        slice: Slice,
         row: PartRow,
         entity: gpui::WeakEntity<Self>,
         cx: &mut Context<Self>,
@@ -142,6 +148,7 @@ impl ChatWidget {
         let Some(m) = msgs.get(msg_ix) else {
             return div().into_any_element();
         };
+        let part_ix = slice.part;
         let Some(part) = m.parts.get(part_ix) else {
             return div().into_any_element();
         };
@@ -165,9 +172,11 @@ impl ChatWidget {
             }
             (Part::Text { text }, _) => {
                 let human = matches!(m.author, Author::Human);
-                let doc = self.markdown(msg_id, part_ix, text);
+                // The pieces of a text that others' messages divide are rows of their own.
+                let text_ix = model::slice_ix(&slice);
+                let doc = self.markdown(msg_id, text_ix, slice.text(text));
                 // Every text part copies the whole message's raw text (99c).
-                let copy = Some((part_id("copy-msg", msg_id, part_ix), SharedString::from(crate::attachment::message_raw_text(m))));
+                let copy = Some((part_id("copy-msg", msg_id, text_ix), SharedString::from(crate::attachment::message_raw_text(m))));
                 if human {
                     let reuse = IconButton::new(part_id("reuse", msg_id, part_ix), icons::PENCIL)
                         .color(cx.theme().colors.text_faint)
@@ -189,7 +198,7 @@ impl ChatWidget {
                         }));
                     return parts::prompt(part_id("prompt", msg_id, part_ix), doc, reuse, copy, cx);
                 }
-                parts::text(part_id("md", msg_id, part_ix), doc, copy, cx)
+                parts::text(part_id("md", msg_id, text_ix), doc, copy, cx)
             }
             (Part::Reasoning { text }, PartRow::Reasoning { streaming }) => {
                 parts::reasoning(part_id("reason", msg_id, part_ix), text, streaming, open, toggle, cx)
@@ -215,6 +224,7 @@ impl ChatWidget {
                         input,
                         result,
                         running,
+                        settling: !running && m.status == MessageStatus::Streaming,
                         open,
                     },
                     toggle,

@@ -82,6 +82,7 @@ fn jump_to_latest_appears_when_scrolled_up(cx: &mut TestAppContext) {
             created_ms: now_ms(),
             parts: vec![Part::Text { text: format!("note {i}\n\nwith a second paragraph") }],
             status: MessageStatus::Complete,
+            place: Default::default(),
         }));
     }
     pump(vcx, &store, |s| s.messages(room).len() >= before + 30);

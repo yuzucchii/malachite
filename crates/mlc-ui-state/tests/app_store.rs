@@ -146,6 +146,7 @@ fn app_store_refetches_raced_streaming_message(cx: &mut TestAppContext) {
         created_ms: 10,
         parts: vec![Part::Text { text: "AB".into() }],
         status: MessageStatus::Streaming,
+        place: Default::default(),
     };
     let src = Arc::new(FakeSource {
         cat: cat.clone(),
@@ -312,6 +313,7 @@ fn text_msg(t: u64, text: &str) -> Message {
         created_ms: t,
         parts: vec![Part::Text { text: text.into() }],
         status: MessageStatus::Complete,
+        place: Default::default(),
     }
 }
 

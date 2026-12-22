@@ -137,6 +137,9 @@ pub struct ChatWidget {
     /// Keeps `room`'s history loaded while this widget lives.
     interest: Option<RoomInterest>,
     tab: ChatTab,
+    /// The room as it is drawn, running turns going on below what others said meanwhile (`StoreState::segments`), and the
+    /// `RoomHistory::layout` it was made from: what a turn writes at its end leaves it as it is.
+    segments: (Option<u64>, Vec<timeline::Segment>),
     rows: Vec<Row>,
     trajectory: Vec<TrajectoryEntry>,
     list: ListState,
@@ -145,7 +148,7 @@ pub struct ChatWidget {
     synced_room_rev: Option<Option<u64>>,
     /// `StoreState::meta_revision` last rendered (title, agent, permissions).
     synced_meta: Option<u64>,
-    /// Markdown per text part, validated by the text's (length, hash).
+    /// Markdown per text part or piece of one ([`model::slice_ix`]), validated by the text's (length, hash).
     md_cache: HashMap<(MessageId, usize), (TextKey, Arc<MarkdownDoc>)>,
     /// Parts whose collapsible (reasoning / tool) is expanded.
     open_parts: HashSet<(MessageId, usize)>,
@@ -262,6 +265,7 @@ impl ChatWidget {
             room: None,
             interest: None,
             tab: ChatTab::Chat,
+            segments: Default::default(),
             rows: Vec::new(),
             trajectory: Vec::new(),
             list,
@@ -434,12 +438,20 @@ impl ChatWidget {
             Some(r) => {
                 let msgs = s.messages(r);
                 self.reindex_finished_parts(msgs);
-                let top = s.history(r).filter(|h| h.load == LoadState::Loaded && !msgs.is_empty()).map(|h| (h.has_more, h.loading_older));
+                let history = s.history(r);
+                let top = history.filter(|h| h.load == LoadState::Loaded && !msgs.is_empty()).map(|h| (h.has_more, h.loading_older));
                 crate::perf::ROW_REBUILDS.bump();
                 crate::perf::MESSAGES_SCANNED.add(msgs.len() as u64);
-                (model::build_rows(msgs, top), model::extract_trajectory(msgs))
+                let layout = history.map(|h| h.layout);
+                if room_changed || self.segments.0 != layout {
+                    self.segments = (layout, s.segments(r));
+                }
+                (model::segment_rows(msgs, &self.segments.1, top), model::extract_trajectory(msgs))
             }
-            None => (Vec::new(), Vec::new()),
+            None => {
+                self.segments = Default::default();
+                (Vec::new(), Vec::new())
+            }
         };
 
         if room_changed {
@@ -448,22 +460,17 @@ impl ChatWidget {
             self.activity = Default::default();
             self.activity.rebuild(&trajectory, &self.traj_list, true);
         } else {
-            if let Some((range, count)) = model::row_splice(&self.rows, &new_rows) {
-                let prefix = range.start;
-                let top = self.list.logical_scroll_top();
-                let keep_in_view = model::prepend_anchor(&self.rows, &range, count, top.item_ix);
-                self.list.splice(range, count);
-                if let Some(ix) = keep_in_view {
-                    self.list.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(0.) });
-                }
-                let changed: Vec<usize> = (0..prefix).filter(|&i| self.rows[i].version != new_rows[i].version).collect();
-                for i in changed {
-                    self.list.remeasure_items(i..i + 1);
-                }
-            } else {
-                for i in model::changed_rows(&self.rows, &new_rows) {
-                    self.list.remeasure_items(i..i + 1);
-                }
+            let edits = model::row_splices(&self.rows, &new_rows);
+            let top = self.list.logical_scroll_top();
+            let keep_in_view = edits.first().and_then(|(range, count)| model::prepend_anchor(&self.rows, range, *count, top.item_ix));
+            for (range, count) in edits.iter().rev() {
+                self.list.splice(range.clone(), *count);
+            }
+            if let Some(ix) = keep_in_view {
+                self.list.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(0.) });
+            }
+            for i in model::changed_after(&self.rows, &new_rows, &edits) {
+                self.list.remeasure_items(i..i + 1);
             }
             // Only when the steps changed (a streaming text delta leaves them as they are).
             if trajectory != self.trajectory {
@@ -473,7 +480,7 @@ impl ChatWidget {
         // Forget markdown of messages that are gone.
         if self.md_cache.len() > 4 * new_rows.len() + 64 {
             let live: HashSet<(MessageId, usize)> =
-                new_rows.iter().filter_map(|r| if let model::RowKey::Part(m, p) = r.key { Some((m, p)) } else { None }).collect();
+                new_rows.iter().filter_map(|r| if let model::RowKey::Part(m, ..) = r.key { Some((m, model::slice_ix(r.slice.as_ref()?))) } else { None }).collect();
             self.md_cache.retain(|k, _| live.contains(k));
         }
         self.rows = new_rows;
@@ -482,7 +489,8 @@ impl ChatWidget {
     }
     /// The store drops a message's reasoning parts when it finishes, which
     /// shifts the indices of the parts after them: carry the expanded state
-    /// of those parts over.
+    /// of those parts over, and the rows they are (they keep their heights
+    /// and the reader's place).
     fn reindex_finished_parts(&mut self, msgs: &[Message]) {
         let mut streaming: HashMap<MessageId, Vec<usize>> = HashMap::new();
         for m in msgs.iter().filter(|m| m.status == MessageStatus::Streaming) {
@@ -513,6 +521,15 @@ impl ChatWidget {
                 let shift = removed.iter().filter(|&&r| r < ix).count();
                 self.open_parts.insert((id, ix - shift));
             }
+            for row in &mut self.rows {
+                if let model::RowKey::Part(m, ix, _) = &mut row.key
+                    && *m == id
+                {
+                    // The dropped ones are no part of it any more.
+                    let shift = removed.iter().filter(|&&r| r < *ix).count();
+                    *ix = if removed.contains(ix) { usize::MAX - *ix } else { *ix - shift };
+                }
+            }
         }
     }
 
@@ -528,6 +545,16 @@ impl ChatWidget {
         doc
     }
 
+    /// The message that stands last in `room`: the newest one, or a turn that went on below it.
+    fn latest_message<'a>(&self, room: Room, cx: &'a App) -> Option<&'a Message> {
+        let msgs = self.store.read(cx).messages(room);
+        let drawn = self.rows.last().filter(|_| self.room == Some(room)).and_then(|r| match r.kind {
+            RowKind::Header { msg_ix, .. } | RowKind::Part { msg_ix, .. } | RowKind::Status { msg_ix, .. } => msgs.get(msg_ix),
+            RowKind::Top { .. } | RowKind::Empty => None,
+        });
+        drawn.or(msgs.last())
+    }
+
     fn agent(&self, cx: &App) -> Option<AgentInfo> {
         let r = self.room?;
         self.store.read(cx).agent_in_room(r).cloned()
@@ -536,7 +563,9 @@ impl ChatWidget {
     fn is_busy(&self, cx: &App) -> bool {
         let Some(r) = self.room else { return false };
         let s = self.store.read(cx);
-        s.messages(r).iter().rev().take(8).any(|m| m.status == MessageStatus::Streaming)
+        // A running turn stands at the end, however many messages came after it began.
+        matches!(self.rows.last().map(|r| &r.kind), Some(RowKind::Status { status: model::StatusRow::Streaming, .. }))
+            || s.messages(r).iter().rev().take(8).any(|m| m.status == MessageStatus::Streaming)
             || s.agent_in_room(r).is_some_and(|a| matches!(a.state, AgentState::Thinking | AgentState::RunningTool { .. }))
     }
 
@@ -630,7 +659,7 @@ impl ChatWidget {
         } else {
             self.open_parts.remove(&key);
         }
-        if let Some(ix) = self.rows.iter().position(|r| r.key == model::RowKey::Part(key.0, key.1)) {
+        if let Some(ix) = self.rows.iter().position(|r| matches!(r.key, model::RowKey::Part(m, p, _) if (m, p) == key)) {
             // Expanding a row is user-driven: keep the viewport where it is.
             // A bottom-aligned list may hold an implicit end anchor: anchor on
             // the opened row so it grows downwards and its toggle stays in reach.
@@ -649,8 +678,8 @@ impl ChatWidget {
     fn reveal_part(&mut self, msg: MessageId, part: Option<usize>, cx: &mut Context<Self>) {
         // Grouped messages can lack a header; human headers are spacing only.
         let ix = self.rows.iter().position(|r| match (r.key, part) {
-            (model::RowKey::Part(m, p), Some(want)) => m == msg && p == want,
-            (model::RowKey::Header(m), None) | (model::RowKey::Part(m, _), None) | (model::RowKey::Status(m), None) => m == msg,
+            (model::RowKey::Part(m, p, _), Some(want)) => m == msg && p == want,
+            (model::RowKey::Header(m, _), None) | (model::RowKey::Part(m, ..), None) | (model::RowKey::Status(m), None) => m == msg,
             _ => false,
         });
         self.tab = ChatTab::Chat;
@@ -1297,7 +1326,7 @@ fn text_key(text: &str) -> TextKey {
 pub fn rows_for(state: &StoreState, room: Room) -> Vec<Row> {
     let msgs = state.messages(room);
     let top = state.history(room).filter(|h| h.load == LoadState::Loaded && !msgs.is_empty()).map(|h| (h.has_more, h.loading_older));
-    model::build_rows(msgs, top)
+    model::segment_rows(msgs, &state.segments(room), top)
 }
 
 #[cfg(test)]
@@ -1456,6 +1485,7 @@ mod tests {
                 created_ms: now_ms(),
                 parts: vec![Part::Text { text: format!("message {i}\n\nwith a second paragraph") }],
                 status: MessageStatus::Complete,
+                place: Default::default(),
             }));
         }
         pump(vcx, &store, |s| s.messages(room).len() >= before + 30);

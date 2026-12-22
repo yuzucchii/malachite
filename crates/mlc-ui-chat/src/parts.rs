@@ -54,11 +54,13 @@ pub fn content_row(child: impl IntoElement) -> gpui::Div {
     div().w_full().min_w_0().py(px(3.)).child(child)
 }
 
+/// Who speaks, and since when. `continued`: a turn that began further up and goes on here, below what others said since.
 pub fn header(
     name: &str,
     author: Author,
     created_ms: Millis,
     model_name: Option<String>,
+    continued: bool,
     actions: Option<AnyElement>,
     cx: &App,
 ) -> AnyElement {
@@ -109,7 +111,7 @@ pub fn header(
                 .flex_none()
                 .text_color(c.text_faint)
                 .text_size(t.metrics.text_xs)
-                .child(model::clock_time(created_ms)),
+                .child(if continued { format!("{} · continued", model::clock_time(created_ms)) } else { model::clock_time(created_ms) }),
         )
         .child(div().flex_1().min_w_0())
         .children(actions)
@@ -274,6 +276,8 @@ pub struct ToolView<'a> {
     /// `(output, is_error)`.
     pub result: Option<(&'a str, bool)>,
     pub running: bool,
+    /// Its result is on the way, but the turn has gone on below: neither a spinner nor "No result".
+    pub settling: bool,
     pub open: bool,
 }
 
@@ -380,6 +384,7 @@ pub fn tool_call(v: ToolView<'_>, on_toggle: ToggleHandler, cx: &App) -> AnyElem
         ),
         (false, Some((_, false))) => ("completed", glyph(icons::CHECK).text_color(c.success).into_any_element()),
         (false, Some((_, true))) => ("failed", glyph(icons::ERROR).text_color(c.danger).into_any_element()),
+        (false, None) if v.settling => ("done", div().into_any_element()),
         (false, None) => ("no result", Label::faint("No result").small().into_any_element()),
     };
     let description = format!("{} · {summary} · {state}", tool_label(v.name));
@@ -1263,6 +1268,7 @@ mod busy_tests {
             created_ms: 1234,
             parts: vec![Part::Text { text: "x".repeat(4000) }, Part::Reasoning { text: "y".repeat(400) }],
             status: MessageStatus::Streaming,
+            place: Default::default(),
         };
         let b = Busy::of(&m, Some(&AgentState::Thinking), Some("high"));
         assert_eq!((b.started_ms, b.tokens), (1234, 1100));

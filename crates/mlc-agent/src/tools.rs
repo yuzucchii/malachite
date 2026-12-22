@@ -972,7 +972,8 @@ async fn resolve_room(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> Resu
     }
 }
 
-fn render_message(m: &Message, ctx: &AgentCtx, names: &std::collections::HashMap<mlc_protocol::AgentId, String>, now: u64) -> String {
+/// `continued`: `m` is only what a turn did after others' messages interrupted it.
+fn render_message(m: &Message, ctx: &AgentCtx, names: &std::collections::HashMap<mlc_protocol::AgentId, String>, now: u64, continued: bool) -> String {
     let who = match m.author {
         Author::Human => "human".to_string(),
         Author::System => "system".to_string(),
@@ -1009,12 +1010,13 @@ fn render_message(m: &Message, ctx: &AgentCtx, names: &std::collections::HashMap
         MessageStatus::Cancelled => " (cancelled)",
         MessageStatus::Complete => "",
     };
-    format!("[{}] {who}{status}: {body}\n", ago(now, m.created_ms))
+    let continued = if continued { " (continued)" } else { "" };
+    format!("[{}] {who}{continued}{status}: {body}\n", ago(now, m.created_ms))
 }
 
 /// [`render_message`], optionally prefixed with the message id.
-fn render_message_with_id(m: &Message, ctx: &AgentCtx, names: &std::collections::HashMap<mlc_protocol::AgentId, String>, now: u64, ids: bool) -> String {
-    let line = render_message(m, ctx, names, now);
+fn render_message_with_id(m: &Message, ctx: &AgentCtx, names: &std::collections::HashMap<mlc_protocol::AgentId, String>, now: u64, ids: bool, continued: bool) -> String {
+    let line = render_message(m, ctx, names, now, continued);
     if ids { format!("{:?} {line}", m.id) } else { line }
 }
 
@@ -1027,12 +1029,14 @@ async fn read_channel(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TRes
     let (room, label) = resolve_room(env, ctx, input).await?;
     let limit = opt_u(input, "limit").unwrap_or(30).clamp(1, 200) as u32;
     let ids = input.get("ids").and_then(Value::as_bool).unwrap_or(false);
-    let msgs = env.history(ctx, room, limit).await.map_err(|e| format!("{e:#}"))?;
+    let page = env.room_page(ctx, room, limit).await.map_err(|e| format!("{e:#}"))?;
     let names = env.list_agents(ctx).await.unwrap_or_default().into_iter().map(|a| (a.id, a.spec.name)).collect();
     let now = mlc_protocol::now_ms();
-    let mut out = format!("--- {label}: last {} message(s) ---\n", msgs.len());
-    for m in &msgs {
-        out.push_str(&render_message_with_id(m, ctx, &names, now, ids));
+    let mut out = format!("--- {label}: last {} message(s) ---\n", page.messages.len());
+    let floor = page.floor();
+    let msgs = page.into_messages();
+    for s in mlc_protocol::timeline::project(&msgs, floor) {
+        out.push_str(&render_message_with_id(&s.excerpt(&msgs), ctx, &names, now, ids, s.continued()));
     }
     Ok(ok(out))
 }
@@ -1303,7 +1307,7 @@ async fn memory_get(env: &dyn AgentEnv, ctx: &AgentCtx, input: &Value) -> TResul
         out.push_str(&format!("\n--- {} message(s) it points at ---\n", r.messages.len()));
         for id in &r.messages {
             match msgs.iter().find(|m| m.id == *id) {
-                Some(m) => out.push_str(&render_message_with_id(m, ctx, &names, now, true)),
+                Some(m) => out.push_str(&render_message_with_id(m, ctx, &names, now, true, false)),
                 None => out.push_str(&format!("{id:?} (gone, or in another project)\n")),
             }
         }

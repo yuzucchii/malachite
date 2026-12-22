@@ -111,7 +111,7 @@ impl Set {
         stage.answer(move |r| matches!(r, Request::AgentOff { .. }).then(|| Ok(Response::AgentSwitched(switch.clone()))));
         let entry = AgentStatusEntry { agent: a.clone(), lifecycle: Lifecycle::OnlineIdle, current_task: None, last_active_ms: 1, resident: false, builtin: false };
         stage.answer(move |r| matches!(r, Request::AgentStatus { .. }).then(|| Ok(Response::AgentStatuses(vec![entry.clone(); 30]))));
-        let message = Message { id: MessageId::new(), category: a.category, room: a.room, author: Author::Human, created_ms: 1, parts: text("hi"), status: MessageStatus::Complete };
+        let message = Message { id: MessageId::new(), category: a.category, room: a.room, author: Author::Human, created_ms: 1, parts: text("hi"), status: MessageStatus::Complete, place: Default::default() };
         let mentions = vec![
             mention::MentionOutcome::Unknown { name: "nobody".into(), error: "no agent of this project is called @nobody".into() },
             mention::MentionOutcome::Offline { agent: a.id, name: a.spec.name.clone(), lifecycle: Lifecycle::Offline },

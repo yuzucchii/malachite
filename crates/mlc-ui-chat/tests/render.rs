@@ -332,6 +332,7 @@ fn attachments_render_by_kind(cx: &mut TestAppContext) {
             attachment: atts[3].1.clone(),
         }],
         status: MessageStatus::Complete,
+        place: Default::default(),
     };
     rec.mock.emit(Event::MessageCreated(agent_msg.clone()));
     pump(vcx, &store, |s| s.messages(room).last().is_some_and(|l| l.id == agent_msg.id));

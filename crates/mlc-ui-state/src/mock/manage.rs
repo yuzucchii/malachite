@@ -61,7 +61,7 @@ fn at_name(name: &str) -> String { format!("@{}", handle(name)) }
 
 /// A complete system message holding `text`, written now.
 fn system_notice(category: CategoryId, room: Room, text: String) -> Message {
-    Message { id: MessageId::new(), category, room, author: Author::System, created_ms: now_ms(), parts: vec![Part::Text { text }], status: MessageStatus::Complete }
+    Message { id: MessageId::new(), category, room, author: Author::System, created_ms: now_ms(), parts: vec![Part::Text { text }], status: MessageStatus::Complete, place: Default::default() }
 }
 
 /// What an `UpdateAgent` changed, in mlcd's words (`manage::change_notice`;
@@ -228,13 +228,8 @@ impl MockInner {
         let agent = db.agents.remove(index);
         db.turns.remove(&id);
         db.agentic.last_active.remove(&id);
-        if let Some((reply, _)) = db.running.remove(&id)
-            && let Some(m) = Self::find_message(db, agent.room, reply)
-            && m.status == MessageStatus::Streaming
-        {
-            m.status = MessageStatus::Cancelled;
-            m.parts.retain(|p| !matches!(p, Part::Reasoning { .. }));
-            self.emit(Event::MessageFinished { id: reply, category: agent.category, room: agent.room, status: MessageStatus::Cancelled });
+        if let Some((reply, _)) = db.running.remove(&id) {
+            self.end_turn(db, agent.room, reply, MessageStatus::Cancelled);
         }
         if let Some(branches) = db.branches.get_mut(&agent.category) {
             for b in branches.iter_mut().filter(|b| b.owner == Some(id)) {
@@ -451,7 +446,7 @@ impl MockInner {
                 other => other,
             };
             let status = if m.status == MessageStatus::Streaming { MessageStatus::Complete } else { m.status.clone() };
-            let copy = Message { id: MessageId::new(), category: dest_category, room: dest, author, created_ms: m.created_ms, parts, status };
+            let copy = Message { id: MessageId::new(), category: dest_category, room: dest, author, created_ms: m.created_ms, parts, status, place: Default::default() };
             self.insert_message(db, copy);
             copied += 1;
         }

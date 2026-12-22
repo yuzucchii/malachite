@@ -14,6 +14,7 @@
 //! reasoning, tool calls, diffs and permission prompts natively.
 
 use crate::ids::*;
+use crate::timeline::Place;
 use crate::Millis;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -109,6 +110,10 @@ pub struct Message {
     pub created_ms: Millis,
     pub parts: Vec<Part>,
     pub status: MessageStatus,
+    /// Where it stands in its room, and where others' messages cut its turn while it ran ([`crate::timeline`]). The daemon
+    /// fills it in when it stores the message; unset before that and from an older mlcd.
+    #[serde(default, skip_serializing_if = "Place::is_unset")]
+    pub place: Place,
 }
 
 impl Message {

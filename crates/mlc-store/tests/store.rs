@@ -40,6 +40,7 @@ fn message(cat: CategoryId, room: Room, text: &str) -> Message {
         created_ms: now_ms(),
         parts: vec![Part::Text { text: text.into() }],
         status: MessageStatus::Complete,
+        place: Default::default(),
     }
 }
 
@@ -276,6 +277,7 @@ fn message_roundtrip_all_parts() {
             Part::Usage { input_tokens: 10, output_tokens: 20, cached_tokens: 5 },
         ],
         status: MessageStatus::Failed { error: "boom".into() },
+        place: Default::default(),
     };
     s.insert_message(&m).unwrap();
     assert_eq!(s.get_message(m.id).unwrap(), Some(m.clone()));

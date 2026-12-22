@@ -562,6 +562,7 @@ mod tests {
             created_ms: 1,
             parts: vec![Part::Text { text: text.into() }],
             status: MessageStatus::Complete,
+            place: Default::default(),
         };
         assert!(s.is_nudge_message(&msg(Author::Agent(coord.id), &text::idle("finish the rig"))));
         assert!(s.is_nudge_message(&msg(Author::Agent(coord.id), &text::step_done("finish the rig"))));

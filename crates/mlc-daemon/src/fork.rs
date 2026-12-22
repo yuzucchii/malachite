@@ -21,7 +21,8 @@
 //!    pending permission cards are dropped; resolved ones are kept. Commit cards are
 //!    kept within a project and dropped across projects, because they name changes of
 //!    the source repo. Streaming becomes complete, messages left empty are skipped,
-//!    and `created_ms` is kept. The copies are written in one transaction and then
+//!    and `created_ms` is kept. A turn that others interrupted is interrupted at the same
+//!    spots in the copy (`Message::place`). The copies are written in one transaction and then
 //!    announced as `MessageCreated`.
 //! 5. A system notice ends the copy. It says where the fork came from and who copies
 //!    whom, and is not counted in `copied`.
@@ -232,7 +233,11 @@ async fn build(
     let copies = {
         let c = core.clone();
         blocking(move || {
-            c.store.insert_messages(&copies)?;
+            let mut copies = copies;
+            let places = c.store.insert_messages(&copies)?;
+            for (m, place) in copies.iter_mut().zip(places) {
+                m.place = place;
+            }
             Ok(copies)
         })
         .await?
@@ -357,20 +362,17 @@ fn branch_point(repo: &mlc_vcs::Repo, branch: &str, before_ms: Option<u64>) -> O
     (cs != ChangesetId::NULL).then(|| cs.to_hex())
 }
 
-/// One message's copy for `dest` (`None` when nothing of it is kept).
+/// One message's copy for `dest` (`None` when nothing of it is kept). Its `place` is still the one in the source room:
+/// `Store::insert_messages` moves it.
 fn copy_message(m: &Message, dest: Room, category: CategoryId, map: &HashMap<AgentId, AgentId>, keep_commits: bool) -> Option<Message> {
-    let parts: Vec<Part> = m
-        .parts
-        .iter()
-        .filter(|p| match p {
-            Part::Reasoning { .. } => false,
-            Part::Permission { request } => request.resolution != PermissionResolution::Pending,
-            Part::Commit { .. } => keep_commits,
-            _ => true,
-        })
-        .cloned()
-        .collect();
-    if parts.is_empty() {
+    let mut copy = m.clone();
+    copy.retain_parts(|p| match p {
+        Part::Reasoning { .. } => false,
+        Part::Permission { request } => request.resolution != PermissionResolution::Pending,
+        Part::Commit { .. } => keep_commits,
+        _ => true,
+    });
+    if copy.parts.is_empty() {
         return None;
     }
     let author = match m.author {
@@ -378,7 +380,7 @@ fn copy_message(m: &Message, dest: Room, category: CategoryId, map: &HashMap<Age
         other => other,
     };
     let status = if m.status == MessageStatus::Streaming { MessageStatus::Complete } else { m.status.clone() };
-    Some(Message { id: MessageId::new(), category, room: dest, author, created_ms: m.created_ms, parts, status })
+    Some(Message { id: MessageId::new(), category, room: dest, author, status, ..copy })
 }
 
 /// `#general` / `#forum › title`, with `in <project>` when `project` is given.
@@ -616,6 +618,7 @@ mod tests {
             created_ms: 7,
             parts,
             status: MessageStatus::Streaming,
+            place: Default::default(),
         }
     }
 

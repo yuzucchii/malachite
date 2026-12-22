@@ -30,7 +30,7 @@
 //! * Session only. Every change bumps [`AppStore::queue_revision`] and emits
 //!   [`StoreEvent::QueueChanged`]; [`StoreState`] revisions are not touched.
 
-use crate::state::{HISTORY_PAGE, StoreState};
+use crate::state::StoreState;
 use crate::store::{AppStore, StoreEvent};
 use gpui::Context;
 use mlc_protocol::lifecycle::Lifecycle;
@@ -964,13 +964,9 @@ impl AppStore {
             match task {
                 QueueTask::Report(e) => self.report_error(e, cx),
                 QueueTask::Handoff { token, room, reply } => {
-                    let page = self.source.call(Request::History { room, before: None, limit: HISTORY_PAGE });
+                    let page = self.read_newest(room);
                     cx.spawn(async move |this, cx| {
-                        let res = match page.await {
-                            Ok(Response::Messages(m)) => Ok(m),
-                            Ok(other) => Err(format!("unexpected response: {other:?}")),
-                            Err(e) => Err(e),
-                        };
+                        let res = page.await;
                         let _ = this.update(cx, |s, cx| {
                             let before = s.outbox.revision();
                             let tasks = s.outbox.handoff_fetched(token, reply, res, &s.state);
@@ -981,13 +977,9 @@ impl AppStore {
                     .detach();
                 }
                 QueueTask::Verify { token, room } => {
-                    let page = self.source.call(Request::History { room, before: None, limit: HISTORY_PAGE });
+                    let page = self.read_newest(room);
                     cx.spawn(async move |this, cx| {
-                        let res = match page.await {
-                            Ok(Response::Messages(m)) => Ok(m),
-                            Ok(other) => Err(format!("unexpected response: {other:?}")),
-                            Err(e) => Err(e),
-                        };
+                        let res = page.await;
                         let _ = this.update(cx, |s, cx| {
                             let before = s.outbox.revision();
                             let tasks = s.outbox.verified(token, res, &s.state);
@@ -1071,6 +1063,7 @@ mod tests {
             created_ms: at,
             parts: vec![Part::Text { text: text.into() }],
             status,
+            place: Default::default(),
         }
     }
 

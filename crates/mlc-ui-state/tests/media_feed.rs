@@ -218,7 +218,7 @@ fn world() -> World {
 }
 
 fn post(s: &mut StoreState, cat: CategoryId, room: Room, author: Author, at: Millis, text: &str, a: &Attachment) {
-    let m = Message { id: MessageId::new(), category: cat, room, author, created_ms: at, parts: vec![Part::Text { text: text.into() }, Part::Attachment { attachment: a.clone() }], status: MessageStatus::Complete };
+    let m = Message { id: MessageId::new(), category: cat, room, author, created_ms: at, parts: vec![Part::Text { text: text.into() }, Part::Attachment { attachment: a.clone() }], status: MessageStatus::Complete, place: Default::default() };
     s.apply(&Event::MessageCreated(m));
 }
 

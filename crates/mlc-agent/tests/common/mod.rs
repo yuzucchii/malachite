@@ -351,6 +351,7 @@ impl AgentEnv for FakeEnv {
             created_ms: now_ms(),
             parts: vec![Part::Text { text: text.into() }],
             status: MessageStatus::Complete,
+            place: Default::default(),
         };
         self.messages.lock().push(m.clone());
         Ok(m)
