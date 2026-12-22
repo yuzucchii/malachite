@@ -1,7 +1,7 @@
 //! `run_code`: a short program in Python, Node or another language, kept in the agent's scratchpad and run like a
 //! `bash` command (same policy, same sandbox).
 //!
-//! Agents that pasted programs into `bash` (`python -c`, here-docs, `"$PY" x.py`) stopped at an approval nearly every
+//! Agents that pasted programs into `bash` (`python -c`, here-docs, `eval`) stopped at an approval nearly every
 //! time, because the policy cannot read such a command. Here the program is a file and the command that runs it is
 //! written out, which the policy can judge. Nothing is allowed that `write_file` and `bash` would not allow.
 //!

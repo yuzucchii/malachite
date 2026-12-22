@@ -19,6 +19,7 @@ fn a_script_in_a_file_runs_without_a_question() {
         "python3 -I .scratch/check.py --out x.png 2>&1 | tail -n 20",
         ".venv/bin/python .scratch/check.py",
         "\"/Users/x/Library/Application Support/malachite/categories/C/work/A/.venv/bin/python\" -I .scratch/check.py",
+        "PY=/opt/homebrew/bin/python3; \"$PY\" .scratch/check.py", // the variable is set in the same command
         "node .scratch/check.mjs",
         "ruby .scratch/check.rb",
         "uv run .scratch/check.py",
@@ -36,7 +37,9 @@ fn a_script_in_a_file_runs_without_a_question() {
 #[test]
 fn what_the_prompts_warn_about_really_does_not_pass() {
     let commands = [
-        "PY=/opt/homebrew/bin/python3; \"$PY\" .scratch/check.py",
+        "\"$PY\" .scratch/check.py",
+        "\"$(which python3)\" .scratch/check.py",
+        "eval \"$CMD\"",
         "cd \"$DIR\" && python3 .scratch/check.py",
         "python3 -c \"print($X)\"",
         "echo 'print(1)' | python3",
