@@ -33,18 +33,15 @@ use std::time::{Duration, Instant};
 
 /// Times the orchestrator is told to go on with a merge.
 const MAX_NUDGES: u8 = 2;
-/// Times a worker combines its work with what was merged before it; after that the orchestrator decides.
-const ROUNDS: u8 = 2;
 /// How the message that asks a worker to combine begins ([`swarm::conflict`]): the rounds are counted in its room.
 const ROUND_WORDS: &str = "Your work is finished, but others were merged first";
 /// How the change on a worker's branch begins that brings the newest state of the orchestrator's.
 const COMBINE: &str = "Combine with what was merged before";
 /// Changes of a worker's branch in which that one is looked for.
 const RECENT: usize = 60;
-/// How long until a merge that was refused is tried again; then somebody is asked.
-const AGAIN: &[Duration] = &[Duration::from_secs(30), Duration::from_secs(120)];
 
-/// Merges that were refused: how often, and when the next try is due. (A restart starts counting again.)
+/// Merges that were refused: how often, and when the next try is due (`SwarmTimes::not_merged`; a restart starts counting
+/// again).
 static REFUSED: Mutex<Vec<(WorkflowId, String, usize, Instant)>> = Mutex::new(Vec::new());
 
 /// What came of looking at one merge.
@@ -141,7 +138,7 @@ async fn bring_in(core: &Arc<Core>, live: &Live, owner: &AgentInfo, r: &Record, 
     // Its own words say that nothing can be combined: it is not asked again.
     let gave_up = run.report.as_ref().is_some_and(|x| x.gave_up().is_some());
     let combines = match &there {
-        Some(w) if open && !gave_up => rounds(core, w) < ROUNDS,
+        Some(w) if open && !gave_up => rounds(core, w) < core.cfg.swarm.combines,
         _ => false,
     };
     // A worker that was removed after it finished: its branch is still there.
@@ -228,6 +225,7 @@ fn refused(core: &Core, live: &Live, r: &Record, task: &str, worker: &AgentInfo,
         return;
     }
     tracing::warn!("workflow {}: the work of {task} could not be merged: {}", live.id, e.message);
+    let again = &core.cfg.swarm.not_merged;
     let tries = {
         let mut all = REFUSED.lock();
         let i = all.iter().position(|(w, t, ..)| *w == live.id && t == task).unwrap_or_else(|| {
@@ -235,12 +233,12 @@ fn refused(core: &Core, live: &Live, r: &Record, task: &str, worker: &AgentInfo,
             all.len() - 1
         });
         let n = all[i].2;
-        if let Some(d) = AGAIN.get(n) {
+        if let Some(d) = again.get(n) {
             (all[i].2, all[i].3) = (n + 1, Instant::now() + *d);
         }
         n
     };
-    if tries < AGAIN.len() {
+    if tries < again.len() {
         return;
     }
     forgive(&live.id, task);
@@ -426,7 +424,7 @@ async fn combining(core: &Arc<Core>, live: &Live, mem: &mut Mem, r: &Record, tas
 }
 
 /// Where a worker's branch and the orchestrator's part.
-async fn fork(core: &Arc<Core>, live: &Live, branch: &str) -> Option<ChangesetId> {
+pub(super) async fn fork(core: &Arc<Core>, live: &Live, branch: &str) -> Option<ChangesetId> {
     let owner = core.agent_info(live.read(|r| r.owner)).ok()?;
     let (cat, branch) = (core.cat_rt(owner.category).ok()?, branch.to_string());
     blocking(move || cat.repo.head(&owner.branch).and_then(|a| cat.repo.merge_base(&a, &cat.repo.head(&branch)?)).map_err(vcs_err)).await.ok()
@@ -608,28 +606,9 @@ async fn gone_on(core: &Arc<Core>, r: &Record) -> Vec<(String, bool)> {
 /// The tasks whose worker still does more than its task, or did and that is not merged, when the workflow ends.
 pub(super) async fn late(core: &Arc<Core>, r: &Record) -> Vec<String> { gone_on(core, r).await.into_iter().map(|(n, _)| n).collect() }
 
-// ───────────────────────────────── the barrier of the first engine ─────────────────────────────────
-
-/// What [`merge`] answers the loop that merges between two phases.
-pub(super) enum Merged {
-    All,
-    Again,
-    Waits(Wait, Duration),
-}
-
-/// [`step`] for a loop that ends a task before its work is merged.
-pub(super) async fn merge(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo) -> Merged {
-    let before = mem.waits.len();
-    match step(core, live, mem, owner).await {
-        Step::Changed => Merged::Again,
-        Step::Soon(d) if mem.waits.len() > before => Merged::Waits(mem.waits.swap_remove(before), d),
-        _ => Merged::All,
-    }
-}
-
 /// Files the worker wrote with its file tools that are in its working copy and on no commit, because the project
 /// ignores them: its result says "done", and nobody gets them.
-async fn unrecorded(core: &Arc<Core>, worker: &AgentInfo) -> Vec<String> {
+pub(super) async fn unrecorded(core: &Arc<Core>, worker: &AgentInfo) -> Vec<String> {
     let mut wrote: Vec<String> = Vec::new();
     for m in core.history(worker.room, None, 200).unwrap_or_default().iter().filter(|m| m.author == Author::Agent(worker.id)) {
         for p in &m.parts {
@@ -709,7 +688,6 @@ mod tests {
         // Counted in the worker's room: the words and the count must not come apart.
         assert!(swarm::conflict("m1", &[("a.rs".into(), String::new())]).starts_with(ROUND_WORDS));
         assert!(swarm::conflict("m1", &[]).contains("(merge `m1`)"), "`merges::was_asked` looks for this");
-        assert!(AGAIN.windows(2).all(|w| w[0] < w[1]));
         assert!(due_in("wf", "a").is_none());
         REFUSED.lock().push(("wf".into(), "a".into(), 1, Instant::now() + Duration::from_secs(20)));
         assert!(due_in("wf", "a").is_some_and(|d| d > Duration::from_secs(10)) && due_in("wf", "b").is_none());

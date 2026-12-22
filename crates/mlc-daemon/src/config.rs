@@ -37,6 +37,8 @@ pub struct SwarmTimes {
     pub not_started: [Duration; 3],
     /// §5: waits before a refused merge is tried again.
     pub not_merged: [Duration; 2],
+    /// §5: times an agent combines its finished work with what was merged before it; then the orchestrator decides.
+    pub combines: u8,
     /// §8: questions to the orchestrator are gathered this long.
     pub gather: Duration,
     /// §4: the longest a new phase waits for the end of the orchestrator's turn.
@@ -59,6 +61,7 @@ impl Default for SwarmTimes {
             silent_delegate: min(45),
             not_started: [s(30), min(2), min(10)],
             not_merged: [s(30), min(2)],
+            combines: 2,
             gather: s(20),
             owner_turn: min(10),
         }
