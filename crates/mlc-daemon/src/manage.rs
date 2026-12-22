@@ -262,6 +262,8 @@ pub(crate) async fn clear_room(core: &Arc<Core>, room: Room) -> RpcResult<()> {
         // A forked copy's context describes the conversation that is gone.
         core.forget_fork_context(a.id);
         crate::resume::forget_requests(core, a.id);
+        crate::usage::conversation_cleared(core, a.id);
+        crate::spawn::conversation_cleared(core, a.id);
     }
     core.publish(Event::RoomCleared { category, room });
     for (a, p) in residents.iter().zip(paused) {

@@ -1827,3 +1827,9 @@ Taken while the parts were put together:
      identity in Basic, Moderate and High, for chat agents and Claude Code alike. It names what counts as a hack, so a
      model can check itself, and what to do instead: say that the clean way is bigger or impossible, and ask. The
      prompt ceilings of 236 rise by 140 tokens for it.
+403. **A request that was reported as not done is not done later, and a paused one keeps those behind it** (2026-12-22).
+     A request to an image agent that is given up (turned off, let go, failed, its conversation cleared) is taken back
+     from the hold and from what the agent was asked, so nothing is drawn and paid for after its parent was told. Whether
+     an agent was turned off is decided once whoever stopped it is done, so a changed setting gives nothing up. A request
+     that a hold refused waits behind the one the hold stopped and is done at the resume; after Cancel neither is.
+     Requests cut together are chosen one after the other, so that a second one sees what became of the first.

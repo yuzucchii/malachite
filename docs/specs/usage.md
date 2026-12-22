@@ -141,6 +141,8 @@ As built:
   resume (resume is deferred while quiesced). A 7-day reset still resumes by itself (owner decision 3).
 * **ResumeHold** clears and resumes now (re-holds if the provider still rejects). **CancelHold** clears the hold and
   the auto-continue; queued messages stay posted but are not delivered.
+* **ClearRoom** of a held agent keeps the hold, but the stopped turn is not continued and the erased messages are no
+  longer queued; what waits from another room is still delivered.
 * **Spend.** Per agent: provider cost when reported, else catalog `ModelPrice` × tokens (`estimated = true`).
   Subscription sessions record no dollars (the CLI's `total_cost_usd` is list price; not shown). `spend_check` runs
   before each model step; over the cap → a SpendCap hold with no T. Swarm = the spawn-tree root plus descendants.

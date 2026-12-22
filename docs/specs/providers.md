@@ -410,13 +410,17 @@ request; `spawn_agent` takes the same `files`, `save_as`, `variants`, `wait` and
 * **Reuse.** A second `spawn_agent` on the same image model with no new `name` becomes the next request to the
   parent's live, unfired image child instead of a new child. The first task of a new image child goes through the
   same request path ("Task from @parent: ...").
-* **Ledger.** Per image child, an in-memory queue; the request number is stored across restarts. Requests and their
+* **Ledger.** Per image child, a queue stored with every change (`spawn.requests.<child>`). Requests and their
   versions go to the child one at a time; an answer is matched to the request in hand when it is created. A child
   that fails, is turned off or fired before answering ends that request with a report. Turning the child off or
   stopping it while a version is in hand gives up the rest of that request and everything queued behind it ("the
   other N versions were not made"), and the child stays off; a model error fails only that version. A child paused at
   a limit goes on with the version in hand by itself, and that answer is the one reported; a parent that waits is told
-  at once when the pause is longer than 5 minutes. The ledger is in memory: a restart ends pending waits.
+  at once when the pause is longer than 5 minutes. Cancelling that pause ends the version in hand, also one that only
+  waited for the limit, and the next request goes on. Clearing the child's conversation gives up the request in hand
+  and those behind it. When a child is turned off while an answer is saved or cut out, that answer counts and no further
+  version is made. A request reported as given up is taken back from the child: it is not drawn when a limit resets or
+  the child comes back. After a restart the requests go on; only the waits are over, so their reports come as messages.
 * **What the child sees.** The files of this request only; with none, the last picture it made for the parent, all
   versions of it when there were several (skills.md §11). Attach every reference that matters.
 * **Names.** Results go to `save_as` or `generated/<child>/<NNN>[-vK].<ext>` (NNN the request number). The extension

@@ -192,6 +192,13 @@ fn left_waiting(core: &Core, agent: AgentId) -> bool {
     waiting.iter().any(|w| !taken.iter().any(|a| a.get("message") == Some(&serde_json::json!(w.message))))
 }
 
+/// `agent`, which is off, does not do the request `message` that waited for it: whoever asked was told so.
+pub(crate) fn withdraw_request(core: &Core, agent: AgentId, message: MessageId) {
+    if let Some(left) = load_requests(core, agent).and_then(|r| mlc_agent::without_request(&r, message)) {
+        save_requests(core, agent, left);
+    }
+}
+
 /// The conversation of `agent` was cleared.
 pub(crate) fn forget_requests(core: &Core, agent: AgentId) {
     save_waiting(core, agent, None);

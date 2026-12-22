@@ -639,7 +639,8 @@ pub(crate) fn last_finish(core: &Core, info: &AgentInfo, after: Option<MessageId
 // shown in its room), else as a message that wakes it. A report that answers the parent's own request is not counted
 // against the forward limit (it cannot loop). Every change of the ledger is stored (`spawn.requests.<child>`, [`keep`]):
 // after a restart or a crash the requests go on where they were ([`restore_requests`], [`resume_requests`]). Only the
-// waits are over then, so the report comes as a message.
+// waits are over then, so the report comes as a message. A request that is reported as not done is not done later: it is
+// taken back from the child's hold and from what the child was asked ([`stalled`]).
 
 /// The start of what an image child is told after each request; the prompt shown to people leaves it out.
 const MEDIA_SUFFIX_START: &str = "You have no tools: answer with the file itself";
@@ -904,7 +905,14 @@ async fn ask_media(core: &Arc<Core>, parent: &AgentInfo, child: &AgentInfo, opts
         waiter: wait.map(|_| tx),
     };
     LEDGER.lock().entry(child.id).or_default().push_back(pending);
-    advance(core, child.id).await;
+    // In a task of its own: the parent may be stopped while the child comes online, and then this function is gone.
+    let moved = tokio::spawn({
+        let (core, id) = (core.clone(), child.id);
+        async move { advance(&core, id).await }
+    });
+    if let Err(e) = moved.await {
+        tracing::warn!("handing request {n} to {:?}: {e}", child.id);
+    }
     let Some(secs) = wait else {
         let info = ChildInfo { status: "working".into(), summary: None, ..fresh_info(core, child) };
         return Asked { report: empty_report(info.clone(), n), info };
@@ -1193,15 +1201,37 @@ fn stalled(core: &Arc<Core>, info: &AgentInfo) {
     if !LEDGER.lock().contains_key(&info.id) {
         return;
     }
+    if core.effective_state(info).lifecycle() != Lifecycle::Offline {
+        return fail_in_hand(core, info);
+    }
+    // It counts as offline from the moment somebody begins to stop it. When the lock is free its actor has stored what
+    // it was asked, and it is seen whether it stays off: a setting that changes only starts it again.
+    let (core, info) = (core.clone(), info.clone());
+    tokio::spawn(async move {
+        let _guard = core.lifecycle.lock().await;
+        if !core.is_shutting_down() {
+            fail_in_hand(&core, &info);
+        }
+    });
+}
+
+/// End the version in hand when the child, as it is now, does not answer it any more.
+fn fail_in_hand(core: &Arc<Core>, info: &AgentInfo) {
     let fired = meta_of(core, info.id).fired.is_some();
     let state = core.effective_state(info);
-    let stopped = matches!(state, AgentState::Failed { .. }) || state.lifecycle() == Lifecycle::Offline;
+    let stopped = match &state {
+        // The turn that failed was another one, and the request is in its mailbox: it goes on with it.
+        AgentState::Failed { .. } => !core.agent_rt(info.id).is_some_and(|rt| rt.handle.is_alive() && rt.handle.has_pending_input()),
+        s => s.lifecycle() == Lifecycle::Offline,
+    };
     let mut moved = false;
+    let mut lost = None;
     {
         let mut l = LEDGER.lock();
         let Some(q) = l.get_mut(&info.id) else { return };
         let kid = at_name(&info.spec.name);
         if fired {
+            lost = q.front().and_then(|p| Some((p.asked?, p.paused)));
             for p in q.iter_mut() {
                 p.abandoned = true;
                 p.asked = None;
@@ -1210,10 +1240,11 @@ fn stalled(core: &Arc<Core>, info: &AgentInfo) {
             moved = true;
         } else if let Some(p) = q.front_mut()
             && stopped
-            && p.asked.is_some()
+            && let Some(asked) = p.asked
             && p.reply.is_none()
             && !p.delivering
         {
+            lost = Some((asked, std::mem::take(&mut p.paused)));
             p.asked = None;
             match &state {
                 AgentState::Failed { error } => {
@@ -1221,10 +1252,15 @@ fn stalled(core: &Arc<Core>, info: &AgentInfo) {
                     p.failed.push(format!("{label}{kid} stopped before answering (it failed: {})", clip(error.trim(), 500)));
                 }
                 // Turned off mid-request: that holds; the child is not brought back for the rest.
-                _ => give_up(q, &format!("{kid} was turned off")),
+                _ => give_up(q, &format!("{kid} was turned off"), true),
             }
             moved = true;
         }
+    }
+    // It is reported as not done, so it is not done later either: not when a limit resets, nor when the child is back.
+    if let Some((asked, paused)) = lost {
+        crate::usage::withdraw(core, info.id, &[asked], paused);
+        crate::resume::withdraw_request(core, info.id, asked);
     }
     if moved {
         keep(core, info.id);
@@ -1253,19 +1289,43 @@ fn paused(core: &Core, child: AgentId, reply: MessageId) -> bool {
     true
 }
 
-/// The hold of an agent ended without continuing: an image child does not finish the version in hand.
-pub(crate) fn pause_cancelled(core: &Arc<Core>, child: AgentId) {
+/// The hold of an agent ended without continuing, and `dropped` are the messages that waited on it: an image child does
+/// not finish the version in hand, or never gets it.
+pub(crate) fn pause_cancelled(core: &Arc<Core>, child: AgentId, dropped: &[MessageId]) {
     {
         let mut l = LEDGER.lock();
-        let Some(p) = l.get_mut(&child).and_then(|q| q.front_mut()).filter(|p| p.paused) else { return };
+        let Some(p) = l.get_mut(&child).and_then(|q| q.front_mut()).filter(|p| p.paused || p.asked.is_some_and(|m| dropped.contains(&m))) else { return };
         let label = p.label(p.sent);
-        p.failed.push(format!("{label}it was paused at a limit, and the owner ended the pause without continuing"));
+        let was = if p.paused { "was paused at" } else { "waited for" };
+        p.failed.push(format!("{label}it {was} a limit, and the owner ended the pause without continuing"));
         p.paused = false;
         p.asked = None;
     }
     keep(core, child);
     let core = core.clone();
     tokio::spawn(async move { advance(&core, child).await });
+}
+
+/// The conversation of `child` was cleared (`Core::lifecycle` is held): the request it had not answered is gone with it.
+pub(crate) fn conversation_cleared(core: &Arc<Core>, child: AgentId) {
+    let Ok(info) = core.agent_info(child) else { return };
+    {
+        let mut l = LEDGER.lock();
+        let Some(q) = l.get_mut(&child) else { return };
+        let Some(p) = q.front_mut().filter(|p| p.asked.is_some() && p.reply.is_none() && !p.delivering) else { return };
+        (p.asked, p.paused) = (None, false);
+        give_up(q, &format!("the conversation of {} was cleared", at_name(&info.spec.name)), true);
+    }
+    keep(core, child);
+    let core = core.clone();
+    tokio::spawn(async move { advance(&core, child).await });
+}
+
+/// Is the child off because somebody turned it off? Not for the moment in which a setting of it changes, nor because the
+/// online cap needed its place (it is brought back for its requests).
+async fn turned_off(core: &Core, child: AgentId) -> bool {
+    let _guard = core.lifecycle.lock().await;
+    !core.is_shutting_down() && !core.activity.was_evicted(child) && core.agent_info(child).is_ok_and(|i| core.effective_state(&i).lifecycle() == Lifecycle::Offline)
 }
 
 /// A version is answered (complete, failed or cancelled): save its files under the request's names, note the
@@ -1319,13 +1379,16 @@ async fn complete_version(core: Arc<Core>, child: AgentId, reply: MessageId, sta
             }
         }
     }
+    // Asked now: saving and cutting takes its time, and nobody looked at the child meanwhile.
+    let off = turned_off(&core, child).await;
     {
         let mut l = LEDGER.lock();
         let Some(q) = l.get_mut(&child) else { return };
-        if matches!(status, MessageStatus::Cancelled) && q.front().is_some_and(|p| p.reply == Some(reply)) {
+        let kid = core.agent_info(child).map(|i| at_name(&i.spec.name)).unwrap_or_else(|_| "the helper".into());
+        let cancelled = matches!(status, MessageStatus::Cancelled);
+        if cancelled && q.front().is_some_and(|p| p.reply == Some(reply)) {
             // The owner stopped it: no more versions, nothing queued after it is handed over.
-            let kid = core.agent_info(child).map(|i| at_name(&i.spec.name)).unwrap_or_else(|_| "the helper".into());
-            give_up(q, &format!("{kid} was stopped by the owner"));
+            give_up(q, &format!("{kid} was stopped by the owner"), true);
         }
         let Some(p) = q.front_mut().filter(|p| p.reply == Some(reply)) else { return };
         let label = p.label(k);
@@ -1348,22 +1411,31 @@ async fn complete_version(core: Arc<Core>, child: AgentId, reply: MessageId, sta
         p.notes.extend(notes);
         p.asked = None;
         p.reply = None;
+        if off && !cancelled {
+            give_up(q, &format!("{kid} was turned off"), false);
+        }
     }
     keep(&core, child);
     advance(&core, child).await;
 }
 
-/// The owner stopped the child or turned it off mid-request: the version in hand fails, the versions not made and
-/// every request queued after it are given up and reported, so that nothing brings the child back on its own.
-fn give_up(q: &mut std::collections::VecDeque<Pending>, why: &str) {
+/// The owner stopped the child or turned it off mid-request: the version in hand fails (`in_hand`; else it is answered),
+/// the versions not made and every request queued after it are given up and reported, so that nothing brings the child
+/// back on its own.
+fn give_up(q: &mut std::collections::VecDeque<Pending>, why: &str, in_hand: bool) {
     for (i, p) in q.iter_mut().enumerate() {
-        if i == 0 {
-            let left = p.opts.variants.saturating_sub(p.sent);
+        let left = p.opts.variants.saturating_sub(p.sent);
+        if i > 0 {
+            p.failed.push(format!("{why}: this request was not handed over"));
+        } else if in_hand {
             let label = p.label(p.sent);
             let rest = if left > 0 { format!("; the other {left} versions were not made") } else { String::new() };
             p.failed.push(format!("{label}{why} before it finished{rest}"));
+        } else if left > 0 {
+            p.failed.push(format!("{why}: the other {left} versions were not made"));
         } else {
-            p.failed.push(format!("{why}: this request was not handed over"));
+            // It has all its versions.
+            continue;
         }
         p.abandoned = true;
     }
@@ -2671,6 +2743,269 @@ mod tests {
         f.daemon.shutdown().await;
     }
 
+    /// How often the painter was asked for `what` (in the newest words it was given).
+    fn drawn(seen: &parking_lot::Mutex<Vec<Vec<mlc_llm::Turn>>>, what: &str) -> usize {
+        seen.lock().iter().filter(|turns| turns.last().is_some_and(|t| t.content.iter().any(|c| matches!(c, mlc_llm::Content::Text { text } if text.contains(what))))).count()
+    }
+
+    /// The parent, its image child `@pix` (whose first answer was reported) and what the painter was asked since.
+    async fn asked_family(f: &Fixture) -> (AgentInfo, AgentInfo, Arc<parking_lot::Mutex<Vec<Vec<mlc_llm::Turn>>>>) {
+        let seen = with_painter(f);
+        let parent = f.agent("cook").await;
+        let kid = spawn_child(&f.core, &ctx(&parent), SpawnChild { wait: Some(true), ..pic("Draw a banana.") }).await.unwrap();
+        f.until("at rest", |f| f.core.agent_rt(kid.agent).is_some_and(|rt| rt.handle.at_rest())).await;
+        seen.lock().clear();
+        (parent, f.core.agent_info(kid.agent).unwrap(), seen)
+    }
+
+    const HOUR: i64 = 3_600_000;
+
+    /// Another agent on the account of the child `agent` reaches its limit: both are held for an hour, and the child was
+    /// not in the middle of anything.
+    async fn hold(f: &Fixture, agent: AgentId) {
+        let kid = f.core.agent_info(agent).unwrap();
+        let spec = AgentSpec { name: "other".into(), ..kid.spec.clone() };
+        let req = Request::SpawnAgent { category: f.category, spec, placement: AgentPlacement::NewChannel, initial_prompt: None };
+        let Response::Agent(other) = f.daemon.request(req).await.unwrap() else { panic!("no agent") };
+        let until = crate::usage::testing::now(&f.daemon) + HOUR as u64;
+        crate::usage::testing::limit_reached(&f.daemon, other.id, Some(until), None, mlc_protocol::usage::HoldReason::LimitReached).await;
+        assert!(f.core.agent_info(agent).unwrap().meta.hold.is_some() && crate::usage::goes_on(&f.core, agent).is_none());
+    }
+
+    fn queued(f: &Fixture, agent: AgentId) -> usize { f.core.agent_info(agent).unwrap().meta.hold.map_or(0, |h| h.queued.len()) }
+
+    /// The agent goes on after its limit and has nothing more to do.
+    async fn limit_resets(f: &Fixture, agent: AgentId) {
+        crate::usage::testing::advance_clock(&f.daemon, 2 * HOUR);
+        f.until("the end of the hold", |f| f.core.agent_info(agent).unwrap().meta.hold.is_none()).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        f.until("its rest", |f| f.core.agent_rt(agent).is_none_or(|rt| rt.handle.at_rest())).await;
+    }
+
+    async fn owner_says(f: &Fixture, room: Room, text: &str) { f.daemon.request(Request::PostMessage { room, text: text.into(), attachments: vec![] }).await.unwrap(); }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Given {
+        /// It waits on the hold of the child.
+        Parked,
+        /// The child was paused in the middle of it.
+        Paused,
+        /// It is in the mailbox of the child, which does something else.
+        Behind,
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_request_that_was_reported_as_given_up_is_not_drawn_later() {
+        for given in [Given::Parked, Given::Paused, Given::Behind] {
+            let f = fixture().await;
+            let (parent, kid, seen) = asked_family(&f).await;
+            let c = ctx(&parent);
+            let pear = if given == Given::Paused { "A pear, and the line drops." } else { "A pear." };
+            match given {
+                Given::Parked => hold(&f, kid.id).await,
+                Given::Paused => {}
+                Given::Behind => {
+                    owner_says(&f, kid.room, "A hat, slowly.").await;
+                    f.until("the hat", |_| drawn(&seen, "A hat") == 1).await;
+                }
+            }
+            ask_child(&f.core, &c, AskChild { wait: Some(false), ..req("pix", pear) }).await.unwrap();
+            f.until("the request in its place", |f| match given {
+                Given::Parked => queued(f, kid.id) == 1,
+                Given::Paused => crate::usage::goes_on(&f.core, kid.id).is_some() && LEDGER.lock().get(&kid.id).is_some_and(|q| q[0].paused),
+                Given::Behind => f.core.agent_rt(kid.id).is_some_and(|rt| rt.handle.queued()),
+            })
+            .await;
+            let before = drawn(&seen, "A pear");
+            f.core.agent_off(&AgentRef::Id { id: kid.id }, true).await.unwrap();
+            f.until("the report", |f| count(f, parent.room, kid.id, "@pix was turned off before it finished") == 1).await;
+            // The child is brought back, by a request or by the owner, and its limit resets.
+            if given == Given::Behind {
+                f.core.agent_on(&AgentRef::Id { id: kid.id }, None).await.unwrap();
+                owner_says(&f, kid.room, "A shoe, and the line drops.").await;
+                f.until("the pause", |f| crate::usage::goes_on(&f.core, kid.id).is_some()).await;
+                limit_resets(&f, kid.id).await;
+                f.until("the shoe", |_| drawn(&seen, "A shoe") == 2).await;
+            } else {
+                limit_resets(&f, kid.id).await;
+            }
+            let r = ask_child(&f.core, &c, req("pix", "A plum.")).await.unwrap();
+            assert!(r.complete && r.files.len() == 1, "{given:?}: {r:?}");
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let asked = seen.lock().iter().map(|t| format!("{:?}", t.last())).filter(|t| t.contains("A pear") && !t.contains("A plum")).count();
+            assert_eq!(asked, before, "{given:?}: it was given up: {:?}", seen.lock());
+            assert_eq!(count(&f, parent.room, kid.id, "Prompt: A pear"), 1, "{given:?}: {:?}", f.history(parent.room));
+            assert_eq!(count(&f, parent.room, kid.id, "Prompt: A plum."), 1, "{given:?}: {:?}", f.history(parent.room));
+            f.daemon.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_turn_before_it_does_not_give_up_a_request_that_the_child_goes_on_with() {
+        let f = fixture().await;
+        let (parent, kid, seen) = asked_family(&f).await;
+        owner_says(&f, kid.room, "A hat, slowly, and a break.").await;
+        f.until("the hat", |_| drawn(&seen, "A hat") == 1).await;
+        let r = ask_child(&f.core, &ctx(&parent), req("pix", "A pear.")).await.unwrap();
+        assert!(r.complete && r.files.len() == 1, "{r:?}");
+        assert_eq!(drawn(&seen, "A pear."), 1);
+        f.daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_child_whose_setting_changes_while_it_waits_for_a_limit_keeps_its_request() {
+        let f = fixture().await;
+        let (parent, kid, seen) = asked_family(&f).await;
+        hold(&f, kid.id).await;
+        ask_child(&f.core, &ctx(&parent), AskChild { wait: Some(false), ..req("pix", "A pear.") }).await.unwrap();
+        // Its actor stops and starts again.
+        let patch = AgentPatch { name: Some("brush".into()), ..Default::default() };
+        f.daemon.request(Request::UpdateAgent { id: kid.id, patch }).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        limit_resets(&f, kid.id).await;
+        f.until("the report", |f| count(f, parent.room, kid.id, "Prompt: A pear.") == 1).await;
+        assert_eq!((drawn(&seen, "A pear."), count(&f, parent.room, kid.id, "turned off")), (1, 0));
+        f.daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_child_turned_off_while_a_version_is_saved_stays_off_and_draws_no_more() {
+        let f = fixture().await;
+        let (parent, kid, seen) = asked_family(&f).await;
+        // Version 1 of 3 is answered and being saved, one more request waits: the watcher called `complete_version`.
+        let answer = f.history(kid.room).into_iter().rfind(|m| m.author == Author::Agent(kid.id)).unwrap();
+        let request = |n: u32, text: &str, variants: u8, reply: Option<MessageId>| Pending {
+            n,
+            parent: parent.id,
+            parent_name: "cook".into(),
+            category: kid.category,
+            room: kid.room,
+            first: false,
+            opts: RequestOpts { text: text.into(), files: vec![], save_as: None, variants, cut: false, memory: vec![] },
+            sent: u8::from(reply.is_some()),
+            asked: reply.map(|_| MessageId::new()),
+            reply,
+            delivering: false,
+            paused: false,
+            abandoned: false,
+            saved: vec![],
+            attachments: vec![],
+            failed: vec![],
+            words: vec![],
+            notes: vec![],
+            report: None,
+            waiter: None,
+        };
+        let queue = [request(7, "Hats.", 3, Some(answer.id)), request(8, "A pear.", 1, None)];
+        LEDGER.lock().insert(kid.id, queue.into());
+        f.core.agent_off(&AgentRef::Id { id: kid.id }, true).await.unwrap();
+        complete_version(f.core.clone(), kid.id, answer.id, MessageStatus::Complete).await;
+        f.until("both reports", |f| count(f, parent.room, kid.id, "Prompt: Hats.") == 1 && count(f, parent.room, kid.id, "Prompt: A pear.") == 1).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!((seen.lock().len(), f.core.effective_state(&f.core.agent_info(kid.id).unwrap()).lifecycle()), (0, Lifecycle::Offline));
+        let said = f.history(parent.room).iter().map(|m| m.text()).collect::<Vec<_>>().join("\n");
+        assert!(said.contains("- generated/pix/007-v1.png (") && said.contains("- @pix was turned off: the other 2 versions were not made"), "{said}");
+        assert!(said.contains("@pix was turned off: this request was not handed over"), "{said}");
+
+        // The last version of the last request: nothing is missing.
+        LEDGER.lock().insert(kid.id, [request(9, "A plum.", 1, Some(answer.id))].into());
+        complete_version(f.core.clone(), kid.id, answer.id, MessageStatus::Complete).await;
+        f.until("the third report", |f| count(f, parent.room, kid.id, "Prompt: A plum.") == 1).await;
+        assert_eq!(count(&f, parent.room, kid.id, "not made"), 1);
+        f.daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ending_a_hold_without_continuing_ends_the_request_that_waited_on_it() {
+        let f = fixture().await;
+        let (parent, kid, seen) = asked_family(&f).await;
+        hold(&f, kid.id).await;
+        ask_child(&f.core, &ctx(&parent), AskChild { wait: Some(false), ..req("pix", "A pear.") }).await.unwrap();
+        assert_eq!(queued(&f, kid.id), 1);
+        crate::usage::handle(&f.core, Request::CancelHold { agent: Some(kid.id), provider: None }).await.unwrap();
+        let r = ask_child(&f.core, &ctx(&parent), AskChild { timeout_s: Some(20), ..req("pix", "A plum.") }).await.unwrap();
+        assert!(r.complete && r.files.len() == 1, "{r:?}");
+        assert_eq!((drawn(&seen, "A pear."), count(&f, parent.room, kid.id, "it waited for a limit, and the owner ended the pause without continuing\nPrompt: A pear.")), (0, 1), "{:?}", f.history(parent.room));
+        f.daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stopping_the_parent_while_its_request_is_handed_over_leaves_nothing_stuck() {
+        let f = fixture().await;
+        let (parent, kid, seen) = asked_family(&f).await;
+        f.core.agent_off(&AgentRef::Id { id: kid.id }, true).await.unwrap();
+        // Bringing the child online takes its time: somebody else is being turned on or off.
+        let busy = f.core.lifecycle.lock().await;
+        let asked = {
+            let (core, c) = (f.core.clone(), ctx(&parent));
+            tokio::spawn(async move { ask_child(&core, &c, req("pix", "A pear.")).await })
+        };
+        f.until("the hand-over", |_| LEDGER.lock().get(&kid.id).is_some_and(|q| q[0].delivering)).await;
+        asked.abort();
+        assert!(asked.await.is_err_and(|e| e.is_cancelled()));
+        drop(busy);
+        let r = ask_child(&f.core, &ctx(&parent), AskChild { timeout_s: Some(20), ..req("pix", "A plum.") }).await.unwrap();
+        assert!(r.complete, "{r:?}");
+        assert_eq!((drawn(&seen, "A pear."), count(&f, parent.room, kid.id, "Prompt: A pear.")), (1, 1), "it is drawn once and reported");
+        f.daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn clearing_the_conversation_of_a_paused_agent_leaves_it_nothing_to_go_on_with() {
+        let f = fixture().await;
+        let (_, kid, seen) = asked_family(&f).await;
+        // The owner's own words: one paused, one that waits, one that waits in another room.
+        let lobby = f.agent("lobby").await.room;
+        owner_says(&f, kid.room, "A hat, and the line drops.").await;
+        f.until("the pause", |f| crate::usage::goes_on(&f.core, kid.id).is_some()).await;
+        owner_says(&f, kid.room, "A shoe.").await;
+        owner_says(&f, lobby, "@pix a glove.").await;
+        f.until("the queue", |f| queued(f, kid.id) == 2).await;
+        f.daemon.request(Request::ClearRoom { room: kid.room }).await.unwrap();
+        assert_eq!(queued(&f, kid.id), 1, "what was erased waits no more");
+        limit_resets(&f, kid.id).await;
+        f.until("the glove", |_| drawn(&seen, "a glove") == 1).await;
+        let asked = seen.lock().len();
+        assert_eq!(asked, 2, "only what is still there: {:?}", seen.lock());
+        f.daemon.shutdown().await;
+
+        // Nothing is left at all: the agent is told nothing.
+        let f = fixture().await;
+        let (_, kid, seen) = asked_family(&f).await;
+        owner_says(&f, kid.room, "A scarf, and the line drops.").await;
+        f.until("the pause", |f| crate::usage::goes_on(&f.core, kid.id).is_some()).await;
+        f.daemon.request(Request::ClearRoom { room: kid.room }).await.unwrap();
+        limit_resets(&f, kid.id).await;
+        assert_eq!((seen.lock().len(), f.history(kid.room).len()), (1, 0), "{:?}", f.history(kid.room));
+        f.daemon.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn clearing_the_conversation_of_a_held_child_ends_the_request_it_had() {
+        for given in [Given::Paused, Given::Parked] {
+            let f = fixture().await;
+            let (parent, kid, seen) = asked_family(&f).await;
+            let paused = given == Given::Paused;
+            let text = if paused { "A pear, and the line drops." } else { "A pear." };
+            if !paused {
+                hold(&f, kid.id).await;
+            }
+            ask_child(&f.core, &ctx(&parent), AskChild { wait: Some(false), ..req("pix", text) }).await.unwrap();
+            f.until("the wait", |f| match given {
+                Given::Paused => crate::usage::goes_on(&f.core, kid.id).is_some() && LEDGER.lock().get(&kid.id).is_some_and(|q| q[0].paused),
+                _ => queued(f, kid.id) == 1,
+            })
+            .await;
+            f.daemon.request(Request::ClearRoom { room: kid.room }).await.unwrap();
+            f.until("the report", |f| count(f, parent.room, kid.id, &format!("the conversation of @pix was cleared before it finished\nPrompt: {text}")) == 1).await;
+            limit_resets(&f, kid.id).await;
+            assert!(ask_child(&f.core, &ctx(&parent), AskChild { timeout_s: Some(20), ..req("pix", "A plum.") }).await.unwrap().complete);
+            let asked = (drawn(&seen, "A pear"), drawn(&seen, "A plum."));
+            assert_eq!(asked, (usize::from(paused), 1), "{given:?}: {:?}", seen.lock());
+            f.daemon.shutdown().await;
+        }
+    }
+
     /// The daemon of `f` ends in the middle of its work and another one goes on from its data: after a clean stop, or
     /// (`crash`) from what was on the disk at that moment.
     async fn again(f: Fixture, crash: bool) -> (Fixture, Arc<parking_lot::Mutex<Vec<Vec<mlc_llm::Turn>>>>) {
@@ -2755,8 +3090,9 @@ mod tests {
         let c = ctx(&parent);
         // Stopped between the answer and its report: the answer is there, the ledger does not know.
         ask_child(&f.core, &c, AskChild { save_as: Some("a.png".into()), wait: Some(false), ..req("pix", "One slowly.") }).await.unwrap();
-        f.until("the answer in hand", |_| LEDGER.lock().get(&kid.id).is_some_and(|q| q[0].reply.is_some())).await;
-        let mut row = f.core.store.get_setting(&format!("{REQUESTS_PREFIX}{}", kid.id)).unwrap().unwrap();
+        let stored = |f: &Fixture| f.core.store.get_setting(&format!("{REQUESTS_PREFIX}{}", kid.id)).unwrap();
+        f.until("the answer in hand", |f| stored(f).is_some_and(|row| !row[1][0]["reply"].is_null())).await;
+        let mut row = stored(&f).unwrap();
         f.until("its report", |f| count(f, parent.room, kid.id, "Prompt: One slowly.") == 1).await;
         std::fs::remove_file(parent.workdir.join("a.png")).unwrap();
         // And one behind it that was never handed over.

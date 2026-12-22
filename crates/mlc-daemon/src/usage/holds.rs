@@ -10,6 +10,8 @@
 //!   to continue (`usage.continue.<agent>` remembers it), then its parked messages are delivered in order. An agent
 //!   that is offline then (the online cap turned it off while it waited) gets both when it comes online
 //!   ([`came_online`]). **Cancel** ends the hold without either: the parked messages stay in the room.
+//! * What nobody waits for any more is taken back while the hold stays: a request that was reported as given up
+//!   ([`withdraw`]), and after `ClearRoom` the stopped work and the erased messages ([`conversation_cleared`]).
 //! * A hold that comes back within 30 minutes of resuming by itself is a re-hold; after
 //!   [`usage::MAX_AUTO_REHOLDS`] the account waits for the owner.
 
@@ -201,6 +203,51 @@ pub(crate) fn goes_on(core: &Core, agent: AgentId) -> Option<Option<Duration>> {
     let g = inner(core);
     let hold = g.agents.get(&agent).filter(|_| g.owed.contains(&agent))?;
     Some(hold.until_ms.filter(|_| hold.auto_resumes()).map(|t| Duration::from_millis(t.saturating_sub(now))))
+}
+
+/// Nobody waits for `messages` any more: the hold of `agent` does not hand them over when it ends, and (`paused`) the
+/// agent is not told to go on with the turn that stopped there. The hold itself stays.
+pub(crate) fn withdraw(core: &Core, agent: AgentId, messages: &[MessageId], paused: bool) {
+    let changed = {
+        let mut g = inner(core);
+        let mut changed = paused && g.owed.remove(&agent);
+        let mut drop_from = |list: &mut Vec<MessageId>| {
+            let before = list.len();
+            list.retain(|m| !messages.contains(m));
+            changed |= list.len() != before;
+        };
+        if let Some(h) = g.agents.get_mut(&agent) {
+            drop_from(&mut h.queued);
+        }
+        if let Some(l) = g.later.get_mut(&agent) {
+            drop_from(l);
+        }
+        if g.later.get(&agent).is_some_and(Vec::is_empty) {
+            g.later.remove(&agent);
+        }
+        if let Some(p) = g.parked.get_mut(&agent) {
+            p.retain(|p| !messages.contains(&p.message));
+        }
+        changed
+    };
+    if changed {
+        for m in messages {
+            core.dispatched.release(*m, agent);
+        }
+        persist(core, agent);
+        publish_agent(core, agent);
+    }
+}
+
+/// The conversation of `agent` was cleared: the turn a hold stopped is gone with it, and so are the messages that were
+/// erased. What waits in another room is still handed over.
+pub(crate) fn conversation_cleared(core: &Core, agent: AgentId) {
+    let waiting: Vec<MessageId> = {
+        let g = inner(core);
+        g.agents.get(&agent).map(|h| h.queued.as_slice()).into_iter().chain(g.later.get(&agent).map(Vec::as_slice)).flatten().copied().collect()
+    };
+    let erased: Vec<MessageId> = waiting.into_iter().filter(|m| core.live_message(*m).is_none() && matches!(core.store.get_message(*m), Ok(None))).collect();
+    withdraw(core, agent, &erased, true);
 }
 
 /// Nothing stopped after all: no continue at the resume.
@@ -652,11 +699,11 @@ fn redeliver(core: &Core, info: &AgentInfo, id: MessageId, parked: Option<&Parke
 }
 
 /// End the agent's hold without continuing: its parked messages (and those an earlier hold kept for when it comes
-/// online) stay in the room, undelivered.
-fn cancel_agent(core: &Core, agent: AgentId) {
+/// online) stay in the room, undelivered. Answers which these are.
+fn cancel_agent(core: &Core, agent: AgentId) -> Vec<MessageId> {
     let (hold, mut dropped) = {
         let mut g = inner(core);
-        let Some(h) = g.agents.remove(&agent) else { return };
+        let Some(h) = g.agents.remove(&agent) else { return Vec::new() };
         g.owed.remove(&agent);
         g.parked.remove(&agent);
         (h, g.later.remove(&agent).unwrap_or_default())
@@ -667,14 +714,15 @@ fn cancel_agent(core: &Core, agent: AgentId) {
     for m in &dropped {
         core.dispatched.release(*m, agent);
     }
-    let Ok(info) = core.agent_info(agent) else { return };
+    let Ok(info) = core.agent_info(agent) else { return dropped };
     core.publish_meta(agent);
     let text = match dropped.len() {
-        0 => return,
+        0 => return dropped,
         1 => "Hold ended without continuing: the message that came meanwhile was not handed over (it stays here).".to_string(),
         n => format!("Hold ended without continuing: the {n} messages that came meanwhile were not handed over (they stay here)."),
     };
     post(core, info.category, info.room, &text);
+    dropped
 }
 
 /// `ResumeHold`: end the named holds now and continue. A provider that still refuses holds again.
@@ -708,8 +756,8 @@ pub(super) async fn cancel_request(core: &Arc<Core>, agent: Option<AgentId>, pro
         }
     }
     for a in list {
-        cancel_agent(core, a);
-        crate::spawn::pause_cancelled(core, a);
+        let dropped = cancel_agent(core, a);
+        crate::spawn::pause_cancelled(core, a, &dropped);
     }
     Ok(())
 }
