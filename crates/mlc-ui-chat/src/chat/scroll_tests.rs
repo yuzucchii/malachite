@@ -46,7 +46,7 @@ fn list_of(chat: &Entity<ChatWidget>, cx: &mut VisualTestContext) -> ListState {
 /// The row that draws part `part` of message `msg`.
 #[track_caller]
 fn row_of(chat: &Entity<ChatWidget>, cx: &mut VisualTestContext, msg: MessageId, part: usize) -> usize {
-    chat.read_with(cx, |c, _| c.rows.iter().position(|r| r.key == model::RowKey::Part(msg, part))).expect("the message has a row")
+    chat.read_with(cx, |c, _| c.rows.iter().position(|r| r.key == model::RowKey::Part(msg, part, 0))).expect("the message has a row")
 }
 
 /// Scrolls the transcript so that row `ix` starts at its top, as a person who scrolled there would leave it.

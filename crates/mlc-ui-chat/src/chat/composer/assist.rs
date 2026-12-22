@@ -378,7 +378,7 @@ impl ChatWidget {
     /// it (no steps without one): this room's own last message isn't the reply.
     fn next_steps_for(&self, room: Room, cx: &App) -> Vec<suggestions::Prompt> {
         let s = self.store.read(cx);
-        let latest = s.messages(room).last();
+        let latest = self.latest_message(room, cx);
         if self.compose.route(room).mode != QueueMode::Serial
             && let Some(d) = s.latest_delivery(room)
         {

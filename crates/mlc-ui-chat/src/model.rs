@@ -2,6 +2,7 @@
 //! extraction, tool input summaries, diff rows and small formatting helpers.
 //! Everything here is unit tested.
 
+use mlc_protocol::timeline::{Segment, Slice, project};
 use mlc_protocol::*;
 use mlc_ui_kit::DiffLineKind;
 use std::collections::HashMap;
@@ -15,10 +16,11 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 pub enum RowKey {
     /// "Load older messages" / "Beginning of the conversation".
     Top,
-    /// Author + time line of a message.
-    Header(MessageId),
-    /// One part of a message.
-    Part(MessageId, usize),
+    /// Author + time line of a segment: the message, and how many segments of it stand above (0: it begins here).
+    Header(MessageId, u32),
+    /// A part of a message, or a piece of its text: `(message, part, piece)`, see [`Slice`]. The segment is left out on
+    /// purpose: an open tool that goes on below a newcomer is the same row, so it keeps its height and its state.
+    Part(MessageId, usize, u32),
     /// Streaming indicator / failed / cancelled status after a message.
     Status(MessageId),
     /// Placeholder when the room has no messages.
@@ -80,7 +82,16 @@ pub struct Row {
     /// Cheap content fingerprint: a change means the row must be re-measured.
     pub version: u64,
     pub kind: RowKind,
+    /// What a `Part` row draws of its part (`None` for the other rows).
+    pub slice: Option<Slice>,
 }
+
+impl Row {
+    fn new(key: RowKey, version: u64, kind: RowKind) -> Self { Self { key, version, kind, slice: None } }
+}
+
+/// A number for `(part, piece)`, unique in its message (element ids, the markdown cache). The part itself when it is whole.
+pub fn slice_ix(slice: &Slice) -> usize { slice.part | ((slice.piece as usize) << 32) }
 
 /// Messages by the same author within this window are grouped (no header).
 pub const GROUP_WINDOW_MS: u64 = 5 * 60 * 1000;
@@ -133,33 +144,34 @@ fn tool_call_ids(messages: &[Message]) -> std::collections::HashSet<&str> {
         .collect()
 }
 
-/// Map one part to its row model (`None` = no row, e.g. empty text or a
-/// tool result rendered together with its call).
+/// Map one part (or a piece of a text) to its row model (`None` = no row, e.g. empty text or a
+/// tool result rendered together with its call). `live`: it stands where the turn is running; everything above that
+/// is history and shows no work in progress.
 pub fn part_row(
     message: &Message,
-    part_ix: usize,
+    slice: &Slice,
+    live: bool,
     results: &HashMap<&str, (usize, usize)>,
     calls: &std::collections::HashSet<&str>,
 ) -> Option<PartRow> {
-    let part = message.parts.get(part_ix)?;
-    let streaming = message.status == MessageStatus::Streaming;
-    let is_last = part_ix + 1 == message.parts.len();
+    let part = message.parts.get(slice.part)?;
+    let is_last = slice.part + 1 == message.parts.len();
     Some(match part {
         Part::Text { text } => {
-            if text.trim().is_empty() {
+            if slice.text(text).trim().is_empty() {
                 return None;
             }
             PartRow::Text
         }
         Part::Reasoning { text } => {
-            if text.is_empty() && !(streaming && is_last) {
+            if text.is_empty() && !(live && is_last) {
                 return None;
             }
-            PartRow::Reasoning { streaming: streaming && is_last }
+            PartRow::Reasoning { streaming: live && is_last }
         }
         Part::ToolCall { call_id, .. } => {
             let result = results.get(call_id.as_str()).copied();
-            PartRow::ToolCall { result, running: result.is_none() && streaming }
+            PartRow::ToolCall { result, running: result.is_none() && live }
         }
         Part::ToolResult { call_id, .. } => {
             if calls.contains(call_id.as_str()) {
@@ -176,12 +188,13 @@ pub fn part_row(
     })
 }
 
-fn part_version(messages: &[Message], msg_ix: usize, part_ix: usize, row: &PartRow) -> u64 {
+fn part_version(messages: &[Message], msg_ix: usize, slice: &Slice, row: &PartRow) -> u64 {
     let m = &messages[msg_ix];
-    let p = &m.parts[part_ix];
+    let p = &m.parts[slice.part];
     fingerprint(|h| {
         match p {
-            Part::Text { text } | Part::Reasoning { text } => text.len().hash(h),
+            Part::Text { text } => slice.text(text).len().hash(h),
+            Part::Reasoning { text } => text.len().hash(h),
             Part::ToolCall { .. } => {
                 if let PartRow::ToolCall { result: Some((rm, rp)), .. } = row
                     && let Some(Part::ToolResult { output, is_error, .. }) = messages.get(*rm).and_then(|m| m.parts.get(*rp))
@@ -211,77 +224,83 @@ pub fn is_image_part(m: &Message, pi: usize) -> bool {
 /// How many image attachments follow each other in `m` from part `pi` on (0 when `pi` is not one).
 pub fn image_run(m: &Message, pi: usize) -> usize { (pi..m.parts.len()).take_while(|&p| is_image_part(m, p)).count() }
 
-/// Build the timeline rows of a room.
+/// Build the timeline rows of a room that is loaded from its beginning.
 ///
 /// * `history` = `(has_more, loading_older)` for the top row (`None` = no top row).
 pub fn build_rows(messages: &[Message], history: Option<(bool, bool)>) -> Vec<Row> {
+    segment_rows(messages, &project(messages, 0), history)
+}
+
+/// The timeline rows of `segments`, which are those of `messages` (`StoreState::segments`).
+///
+/// The state of a turn (busy, failed, cancelled) and its work in progress are drawn in its newest segment only.
+pub fn segment_rows(messages: &[Message], segments: &[Segment], history: Option<(bool, bool)>) -> Vec<Row> {
     let mut rows = Vec::with_capacity(messages.len() * 3 + 1);
     if let Some((has_more, loading)) = history {
-        rows.push(Row {
-            key: RowKey::Top,
-            version: fingerprint(|h| (has_more, loading).hash(h)),
-            kind: RowKind::Top { has_more, loading },
-        });
+        rows.push(Row::new(RowKey::Top, fingerprint(|h| (has_more, loading).hash(h)), RowKind::Top { has_more, loading }));
     }
     if messages.is_empty() {
-        rows.push(Row { key: RowKey::Empty, version: 0, kind: RowKind::Empty });
+        rows.push(Row::new(RowKey::Empty, 0, RowKind::Empty));
         return rows;
     }
     let results = tool_results(messages);
     let calls = tool_call_ids(messages);
-    for (mi, m) in messages.iter().enumerate() {
-        let grouped = mi > 0 && {
-            let prev = &messages[mi - 1];
-            prev.author == m.author
-                && m.author != Author::System
-                && m.created_ms.saturating_sub(prev.created_ms) < GROUP_WINDOW_MS
-                && prev.status == MessageStatus::Complete
-        };
-        if !grouped {
-            rows.push(Row {
-                key: RowKey::Header(m.id),
-                version: 0,
-                kind: RowKind::Header { msg_ix: mi, author: m.author, created_ms: m.created_ms },
+    let mut above: Option<&Segment> = None;
+    for seg in segments {
+        let (mi, m) = (seg.msg, &messages[seg.msg]);
+        let live = seg.live(messages);
+        // A turn that goes on says so in a header of its own.
+        let grouped = !seg.continued()
+            && above.is_some_and(|a| {
+                let prev = &messages[a.msg];
+                prev.author == m.author
+                    && m.author != Author::System
+                    && seg.ms.saturating_sub(a.ms) < GROUP_WINDOW_MS
+                    && a.last
+                    && prev.status == MessageStatus::Complete
             });
+        above = Some(seg);
+        if !grouped {
+            let kind = RowKind::Header { msg_ix: mi, author: m.author, created_ms: seg.ms };
+            rows.push(Row::new(RowKey::Header(m.id, seg.n), 0, kind));
         }
-        let mut pi = 0;
-        while pi < m.parts.len() {
-            let run = image_run(m, pi);
-            if run >= 2 {
-                let parts: Vec<usize> = (pi..pi + run).collect();
-                let version = fingerprint(|h| {
-                    for &p in &parts {
-                        if let Part::Attachment { attachment } = &m.parts[p] {
-                            attachment.id.hash(h);
+        let mut slices = seg.slices().peekable();
+        while let Some(slice) = slices.next() {
+            let pi = slice.part;
+            let (version, row) = if is_image_part(m, pi) {
+                let mut parts = vec![pi];
+                while let Some(next) = slices.next_if(|s| s.part == pi + parts.len() && is_image_part(m, s.part)) {
+                    parts.push(next.part);
+                }
+                if parts.len() >= 2 {
+                    let version = fingerprint(|h| {
+                        for &p in &parts {
+                            if let Part::Attachment { attachment } = &m.parts[p] {
+                                attachment.id.hash(h);
+                            }
                         }
-                    }
-                });
-                rows.push(Row {
-                    key: RowKey::Part(m.id, pi),
-                    version,
-                    kind: RowKind::Part { msg_ix: mi, part_ix: pi, row: PartRow::ImageGrid { parts } },
-                });
-                pi += run;
-                continue;
-            }
-            if let Some(row) = part_row(m, pi, &results, &calls) {
-                let version = part_version(messages, mi, pi, &row);
-                rows.push(Row { key: RowKey::Part(m.id, pi), version, kind: RowKind::Part { msg_ix: mi, part_ix: pi, row } });
-            }
-            pi += 1;
+                    });
+                    (version, PartRow::ImageGrid { parts })
+                } else {
+                    (part_version(messages, mi, &slice, &PartRow::Attachment), PartRow::Attachment)
+                }
+            } else {
+                let Some(row) = part_row(m, &slice, live, &results, &calls) else { continue };
+                (part_version(messages, mi, &slice, &row), row)
+            };
+            let kind = RowKind::Part { msg_ix: mi, part_ix: pi, row };
+            rows.push(Row { slice: Some(slice), ..Row::new(RowKey::Part(m.id, pi, slice.piece), version, kind) });
         }
         let status = match &m.status {
+            _ if !seg.last => None,
             MessageStatus::Streaming => Some(StatusRow::Streaming),
             MessageStatus::Failed { error } => Some(StatusRow::Failed(error.clone())),
             MessageStatus::Cancelled => Some(StatusRow::Cancelled),
             MessageStatus::Complete => None,
         };
         if let Some(status) = status {
-            rows.push(Row {
-                key: RowKey::Status(m.id),
-                version: fingerprint(|h| status_tag(&m.status).hash(h)),
-                kind: RowKind::Status { msg_ix: mi, status },
-            });
+            let version = fingerprint(|h| status_tag(&m.status).hash(h));
+            rows.push(Row::new(RowKey::Status(m.id), version, RowKind::Status { msg_ix: mi, status }));
         }
     }
     rows
@@ -298,6 +317,59 @@ pub fn row_splice(old: &[Row], new: &[Row]) -> Option<(std::ops::Range<usize>, u
     let max_suffix = old.len().min(new.len()) - prefix;
     let suffix = old.iter().rev().zip(new.iter().rev()).take(max_suffix).take_while(|(a, b)| a.key == b.key).count();
     Some((prefix..old.len() - suffix, new.len() - prefix - suffix))
+}
+
+/// The edits that turn `old` into `new`, top to bottom, for `ListState::splice` (apply them from the bottom up): old rows
+/// and how many new ones take their place. Rows that both have, in the same order, are in none of them. So when running
+/// turns move below a newcomer, what stays keeps its measured height, and a reader above or between them stays put.
+pub fn row_splices(old: &[Row], new: &[Row]) -> Vec<(std::ops::Range<usize>, usize)> {
+    let Some((range, count)) = row_splice(old, new) else { return Vec::new() };
+    let at = range.start;
+    if range.is_empty() || count == 0 {
+        return vec![(range, count)];
+    }
+    let place: HashMap<RowKey, usize> = new[at..at + count].iter().enumerate().map(|(i, r)| (r.key, at + i)).collect();
+    let both = range.clone().filter_map(|i| Some((i, *place.get(&old[i].key)?))).collect();
+    let mut edits = Vec::new();
+    let (mut o, mut n) = (at, at);
+    for (i, j) in longest_ascending(both).into_iter().chain([(range.end, at + count)]) {
+        if i > o || j > n {
+            edits.push((o..i, j - n));
+        }
+        (o, n) = (i + 1, j + 1);
+    }
+    edits
+}
+
+/// The most pairs, in their order, whose second number ascends (the first ones do).
+fn longest_ascending(pairs: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    // For every length, the pair that ends such a run lowest; and for every pair the one before it in its run.
+    let mut ends: Vec<usize> = Vec::new();
+    let mut before: Vec<Option<usize>> = Vec::with_capacity(pairs.len());
+    for (k, &(_, j)) in pairs.iter().enumerate() {
+        let len = ends.partition_point(|&e| pairs[e].1 < j);
+        before.push(len.checked_sub(1).map(|l| ends[l]));
+        if len == ends.len() {
+            ends.push(k);
+        } else {
+            ends[len] = k;
+        }
+    }
+    let mut run: Vec<(usize, usize)> = std::iter::successors(ends.last().copied(), |&k| before[k]).map(|k| pairs[k]).collect();
+    run.reverse();
+    run
+}
+
+/// Indices (into `new`) of the rows that `edits` ([`row_splices`]) left in place but whose content version changed.
+pub fn changed_after(old: &[Row], new: &[Row], edits: &[(std::ops::Range<usize>, usize)]) -> Vec<usize> {
+    let mut changed = Vec::new();
+    let (mut o, mut n) = (0, 0);
+    for (range, count) in edits.iter().cloned().chain([(old.len()..old.len(), 0)]) {
+        let kept = range.start - o;
+        changed.extend((0..kept).filter(|i| old[o + i].version != new[n + i].version).map(|i| n + i));
+        (o, n) = (range.end, n + kept + count);
+    }
+    changed
 }
 
 /// Where to move the list's scroll anchor after a splice that inserted older
@@ -725,7 +797,7 @@ mod tests {
             ]
         );
         let grid = rows.iter().find(|r| matches!(r.kind, RowKind::Part { row: PartRow::ImageGrid { .. }, .. })).unwrap();
-        assert_eq!(grid.key, RowKey::Part(m.id, 1));
+        assert_eq!(grid.key, RowKey::Part(m.id, 1, 0));
         // One more image arriving into the run changes the row (it is measured again).
         let mut m2 = m.clone();
         m2.parts.insert(5, png('9'));
