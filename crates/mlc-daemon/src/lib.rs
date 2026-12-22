@@ -51,6 +51,7 @@ mod defaults; // updates §11: managed defaults
 mod handlers;
 mod hello; // updates §3.4: the daemon's identity
 mod lifecycle;
+mod builds; // build-store.md: builds nobody uses are packed
 mod build_slots; // pragma-engine §10.3: heavy commands of workflow agents take turns
 pub mod mac; // pragma-engine §10: what this Mac has left for a swarm
 mod manage; // GUI port: posts, messages, clearing, editing and removing agents
@@ -185,6 +186,7 @@ impl Daemon {
         workflow::start(&core, workflows); // goes on where a restart cut them (after the cut-short workers were told to continue)
         watch::start(&core); // autonomy §2.3: the event loop and tick of watches, goals and nudges
         approvals::start(&core); // autonomy §5.3: prompts past their deadline take the recommended option
+        builds::start(&core).await; // before a client can start a turn
         let gc_sched = gc::start(&core);
 
         // ── background tasks ──

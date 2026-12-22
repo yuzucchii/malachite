@@ -413,6 +413,8 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
                 mlc_protocol::pragma::check_setting(&key, &value).map_err(RpcError::bad_request)?;
                 // gemini.md §5: the Google sign-in's project and locations.
                 crate::google::check_setting(&key, &value).map_err(RpcError::bad_request)?;
+                // build-store.md: how much space builds may take.
+                mlc_protocol::buildstore::check_setting(&key, &value).map_err(RpcError::bad_request)?;
                 core.store.set_setting(&key, &value)?;
                 crate::approvals::setting_changed(core, &key);
                 // A base URL set through the generic request must take effect like the dedicated one does:
@@ -430,6 +432,9 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
                 if key == lifecycle::MAX_ONLINE_SETTING || key.starts_with("agents.pragma.") || key.starts_with("agents.spawn.") {
                     // A running workflow may start more workers now (pragma.md §4.4).
                     crate::workflow::poke(core);
+                }
+                if key.starts_with(mlc_protocol::buildstore::SETTINGS_PREFIX) {
+                    core.builds.look_again();
                 }
                 if key.starts_with("updates.") {
                     // The update status embeds these settings: an open Updates page must see the change.
@@ -472,6 +477,8 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         | Request::ClearRoom { .. }
         | Request::UpdateAgent { .. }
         | Request::RemoveAgent { .. }) => return crate::manage::handle(core, req).await,
+        // Builds on the disk (crate::builds, docs/specs/build-store.md).
+        Request::Builds(req) => return crate::builds::handle(core, req).await,
         // GUI port: forks (crate::fork) and read-only project files (crate::files).
         req @ Request::ForkRoom { .. } => return crate::fork::handle(core, req).await,
         req @ (Request::ListFiles { .. } | Request::ReadFile { .. } | Request::Outline { .. }) => return crate::files::handle(core, req).await,

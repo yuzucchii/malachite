@@ -141,10 +141,11 @@ impl AgentEnv for DaemonEnv {
     // symlink-resolved path (a link in the workdir may point anywhere) and the
     // `mlc_agent::fs` helpers open exactly that resolved path with O_NOFOLLOW.
 
-    async fn fs_read(&self, _ctx: &AgentCtx, path: &Path) -> Result<Vec<u8>> {
+    async fn fs_read(&self, ctx: &AgentCtx, path: &Path) -> Result<Vec<u8>> {
         if self.core.is_secret(path) {
             bail!("reading {} is not allowed (credential location)", path.display());
         }
+        crate::builds::reach(&self.core, ctx, path).await?;
         mlc_agent::fs::read(path).await
     }
 
@@ -154,15 +155,17 @@ impl AgentEnv for DaemonEnv {
         if self.core.is_secret(path) {
             bail!("writing {} is not allowed (credential location)", path.display());
         }
+        crate::builds::reach(&self.core, ctx, path).await?;
         let r = mlc_agent::fs::write(path, data).await;
         self.core.touch_agent_index(ctx.agent);
         r
     }
 
-    async fn fs_list(&self, _ctx: &AgentCtx, path: &Path) -> Result<Vec<DirEntry>> {
+    async fn fs_list(&self, ctx: &AgentCtx, path: &Path) -> Result<Vec<DirEntry>> {
         if self.core.is_secret(path) {
             bail!("listing {} is not allowed (credential location)", path.display());
         }
+        crate::builds::reach(&self.core, ctx, path).await?;
         mlc_agent::fs::list(path).await
     }
 
@@ -189,6 +192,8 @@ impl AgentEnv for DaemonEnv {
         let build_env = build_env(&self.core, ctx, &mut extra_write_paths).await;
         // Builds of a swarm take turns; the command's time begins after the wait.
         let _turn = crate::build_slots::turn(&self.core, ctx.agent, &req.command).await;
+        // What was packed since is there again, and stays while the command runs.
+        let _uses = crate::builds::enter(&self.core, ctx, &req.command).await?;
         let preq = mlc_policy::ExecRequest {
             command: req.command,
             cwd,
@@ -285,6 +290,7 @@ impl AgentEnv for DaemonEnv {
     }
 
     async fn delete_file(&self, ctx: &AgentCtx, path: &str) -> Result<()> {
+        crate::builds::reach(&self.core, ctx, &ctx.workdir.join(path)).await?;
         let ws = self.core.workspace_for(ctx).await.map_err(rpc)?;
         let removed = ws.delete_file(path).await;
         self.core.touch_agent_index(ctx.agent);
@@ -348,6 +354,7 @@ impl AgentEnv for DaemonEnv {
     }
 
     async fn stage_ui_build(&self, ctx: &AgentCtx, binary: &Path, note: Option<&str>) -> Result<UiBuild> {
+        crate::builds::reach(&self.core, ctx, binary).await?;
         let binary = check_ui_binary(&self.core, ctx, binary)?;
         let who = format!("agent {} ({})", ctx.name, ctx.agent);
         let note = Some(match note.map(str::trim).filter(|n| !n.is_empty()) {
@@ -530,7 +537,7 @@ impl AgentEnv for DaemonEnv {
     async fn spend_check(&self, ctx: &AgentCtx) -> Option<String> { crate::usage::spend_check(&self.core, ctx.agent).await }
 }
 
-/// The agent's per-task cargo target dir (`paths::target_dir` under this daemon's data dir).
+/// The agent's cargo target dir (`paths::target_dir` under this daemon's data dir).
 fn agent_target_dir(core: &Core, ctx: &AgentCtx) -> PathBuf { core.cfg.target_dir(ctx.category, ctx.agent) }
 
 /// The sandbox's private `$TMPDIR` for the agent's workdir (released when a
@@ -562,7 +569,7 @@ fn sccache() -> Option<&'static Path> {
 const SCCACHE_IDLE_SECS: &str = "120";
 
 /// Build environment of an agent command: its own cargo target dir (created
-/// on first use, deleted when a task finishes or the agent goes offline) and, when sccache is
+/// on first use; `crate::builds` packs it when nobody uses it) and, when sccache is
 /// installed, a compiler cache shared by all tasks. Writable dirs are added
 /// to `write_paths`.
 async fn build_env(core: &Core, ctx: &AgentCtx, write_paths: &mut Vec<PathBuf>) -> Vec<(String, String)> {
@@ -605,7 +612,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 }
 
 /// A UI binary to stage must be a regular file inside the agent's workdir or
-/// its per-task target dir (symlinks resolved), and not a credential location.
+/// its cargo target dir (symlinks resolved), and not a credential location.
 /// Returns the resolved path.
 pub(crate) fn check_ui_binary(core: &Core, ctx: &AgentCtx, binary: &Path) -> Result<PathBuf> {
     use mlc_agent::fs::real_path;

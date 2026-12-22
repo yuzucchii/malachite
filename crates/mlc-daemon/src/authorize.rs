@@ -356,6 +356,20 @@ pub(crate) async fn authorize_tool(core: &Arc<Core>, agent: AgentId, name: &str,
             }
         }
     };
+    // What was packed while the agent rested is there before its tool looks for it.
+    if allow && let Ok(info) = core.agent_info(agent) {
+        let ctx = AgentCtx::from_info(&info);
+        let ready = match name {
+            "Bash" => crate::builds::enter(core, &ctx, str_arg(&input, &["command"]).unwrap_or("")).await.map(drop),
+            _ => match str_arg(&input, &["file_path", "path", "notebook_path"]) {
+                Some(p) => crate::builds::reach(core, &ctx, &resolve(&ctx.workdir, p)).await,
+                None => Ok(()),
+            },
+        };
+        if let Err(e) = ready {
+            return Ok(Response::Authorization { allow: false, message: Some(format!("{e:#}")), updated_input: None });
+        }
+    }
     // Claude Code runs it itself: the turn to build is waited for before it may begin, and comes back when it has ended.
     if allow
         && name == "Bash"

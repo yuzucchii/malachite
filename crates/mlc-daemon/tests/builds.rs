@@ -1,0 +1,311 @@
+//! Builds of agents on the disk (docs/specs/build-store.md): packed at rest, there again when a command or a file tool
+//! needs them, never touched while something uses them, deleted only when the owner chose that, and gone with the agent.
+//!
+//! One test function: `MLC_HOME` is process-wide.
+
+use mlc_client::Client;
+use mlc_daemon::{Daemon, DaemonConfig, DaemonHandle};
+use futures::stream::BoxStream;
+use mlc_llm::{Backend, ChatBackend, ChatEvent, ChatRequest, LlmResult, StopReason};
+use mlc_protocol::buildstore::*;
+use mlc_protocol::*;
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::broadcast;
+
+const WAIT: Duration = Duration::from_secs(60);
+
+/// What the agent "builds": a target dir with 12 MB, parts that only speed up, an executable, and packages of a web part.
+const BUILD: &str = r#"
+set -e
+T="$CARGO_TARGET_DIR/debug"
+mkdir -p "$T/deps" "$T/incremental" web/node_modules/left-pad
+if [ -f "$T/deps/lib.rlib" ]; then
+  echo "nothing to do"
+else
+  echo "compiling"
+  head -c 12000000 /dev/urandom > "$T/deps/lib.rlib"
+  echo state > "$T/incremental/state"
+  printf '#!/bin/sh\necho built\n' > "$T/app"
+  chmod +x "$T/app"
+fi
+if [ ! -f web/node_modules/left-pad/index.js ]; then
+  head -c 9000000 /dev/urandom > web/node_modules/left-pad/big.bin
+  echo "module.exports = 1" > web/node_modules/left-pad/index.js
+fi
+"$T/app"
+"#;
+
+/// Answers with the turns it was given, one after the other.
+#[derive(Default)]
+struct Script(Mutex<VecDeque<Vec<ChatEvent>>>);
+
+#[async_trait::async_trait]
+impl ChatBackend for Script {
+    fn provider(&self) -> ProviderId { ProviderId::Custom("scripted".into()) }
+    async fn models(&self) -> LlmResult<Vec<ModelInfo>> { Ok(mlc_llm::mock::mock_models(&self.provider())) }
+    async fn stream(&self, _: ChatRequest) -> LlmResult<BoxStream<'static, LlmResult<ChatEvent>>> {
+        let done = || vec![ChatEvent::TextDelta { text: "done".into() }, ChatEvent::Done { stop: StopReason::EndTurn }];
+        let next = self.0.lock().unwrap().pop_front().unwrap_or_else(done);
+        Ok(Box::pin(futures::stream::iter(next.into_iter().map(Ok))))
+    }
+}
+
+struct Rig {
+    daemon: DaemonHandle,
+    c: Client,
+    chat: Arc<Script>,
+    cat: Category,
+    agent: AgentInfo,
+}
+
+async fn start(dir: &Path, chat: &Arc<Script>) -> (DaemonHandle, Client) {
+    let mut cfg = DaemonConfig::with_data_dir(dir.join("h"));
+    cfg.extra_backends = vec![Backend::Chat(chat.clone())];
+    cfg.token_store = Some(Arc::new(mlc_auth::MemoryTokenStore::new()));
+    cfg.index_watch = false;
+    cfg.sandbox = mlc_policy::sandbox::sandbox_available();
+    cfg.allow_network = false;
+    cfg.subzero = false;
+    cfg.claude_binary = Some(dir.join("no-claude-here"));
+    let d = Daemon::start(cfg).await.expect("daemon starts");
+    let c = Client::connect(d.socket_path(), "builds").await.expect("client connects");
+    c.call(Request::Subscribe { category: None }).await.unwrap();
+    (d, c)
+}
+
+impl Rig {
+    /// The agent runs these tools, one after the other, and answers. The outputs come back.
+    async fn turn(&self, tools: &[(&str, Value)]) -> Vec<String> {
+        {
+            let mut s = self.chat.0.lock().unwrap();
+            for (i, (name, args)) in tools.iter().enumerate() {
+                s.push_back(vec![ChatEvent::ToolCall { call_id: format!("c{i}"), name: name.to_string(), arguments: args.to_string() }, ChatEvent::Done { stop: StopReason::ToolUse }]);
+            }
+        }
+        let before = self.outputs().await.len();
+        let mut events = self.c.events();
+        self.c.call(Request::SendMessage { room: self.agent.room, text: "go on".into() }).await.unwrap();
+        wait_for(&mut events, |e| matches!(e, Event::MessageFinished { room, .. } if *room == self.agent.room)).await;
+        self.idle().await;
+        let mut all = self.outputs().await;
+        let new = all.split_off(before);
+        assert_eq!(new.len(), tools.len(), "{new:?}");
+        new
+    }
+
+    async fn idle(&self) {
+        let end = tokio::time::Instant::now() + WAIT;
+        loop {
+            let Response::Agents(all) = self.c.call(Request::ListAgents { category: Some(self.cat.id) }).await.unwrap() else { panic!() };
+            let state = &all.iter().find(|a| a.id == self.agent.id).expect("the agent").state;
+            if matches!(state, AgentState::Idle | AgentState::Finished { .. }) {
+                return;
+            }
+            assert!(tokio::time::Instant::now() < end, "still {state:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn bash(&self, command: &str) -> String { self.turn(&[("bash", json!({"command": command}))]).await.remove(0) }
+
+    async fn outputs(&self) -> Vec<String> {
+        let Response::Messages(m) = self.c.call(Request::History { room: self.agent.room, before: None, limit: 500 }).await.unwrap() else { panic!() };
+        m.iter()
+            .flat_map(|m| m.parts.iter())
+            .filter_map(|p| match p {
+                Part::ToolResult { output, .. } => Some(output.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn ask(&self, what: BuildsRequest) -> BuildsStatus {
+        match self.c.call(Request::Builds(what)).await.unwrap() {
+            Response::Builds(s) => s,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn set(&self, key: &str, value: Value) { self.c.call_ok(Request::SetSetting { key: key.into(), value }).await.unwrap(); }
+
+    fn target(&self) -> PathBuf { self.daemon.data_dir().join("categories").join(self.cat.id.to_string()).join("target").join(self.agent.id.to_string()) }
+    fn packages(&self) -> PathBuf { self.daemon.workdir(self.cat.id, self.agent.id).join("web/node_modules") }
+}
+
+fn packed(st: &BuildsStatus) -> Vec<&str> { st.builds.iter().filter(|b| b.state == BuildState::Packed).map(|b| b.language.as_str()).collect() }
+
+async fn wait_for(rx: &mut broadcast::Receiver<Event>, mut f: impl FnMut(&Event) -> bool) {
+    let fut = async {
+        loop {
+            match rx.recv().await {
+                Ok(ev) if f(&ev) => return,
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(e) => panic!("event stream closed: {e}"),
+            }
+        }
+    };
+    tokio::time::timeout(WAIT, fut).await.expect("in time");
+}
+
+async fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
+    let end = tokio::time::Instant::now() + WAIT;
+    while !f() {
+        assert!(tokio::time::Instant::now() < end, "timed out waiting until {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[test]
+fn builds_take_little_space_and_are_there_when_needed() {
+    let home = tempfile::Builder::new().prefix("mlcbuilds").tempdir().unwrap();
+    // SAFETY: the only test of this binary; set before any daemon starts.
+    unsafe { std::env::set_var("MLC_HOME", home.path()) };
+    let dir = home.path().canonicalize().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+    rt.block_on(scenario(&dir));
+    rt.shutdown_timeout(Duration::from_secs(10));
+}
+
+async fn scenario(dir: &Path) {
+    let project = dir.join("proj");
+    for (p, text) in [
+        ("build.sh", BUILD),
+        ("Cargo.toml", "[package]\n"),
+        ("web/package.json", "{}"),
+        (".gitignore", "/web/node_modules/\n"),
+        // Not a build, whatever it is called: the project has it.
+        ("lib/package.json", "{}"),
+        ("lib/node_modules/ours/index.js", "module.exports = 'ours'\n"),
+    ] {
+        std::fs::create_dir_all(project.join(p).parent().unwrap()).unwrap();
+        std::fs::write(project.join(p), text).unwrap();
+    }
+    let chat = Arc::new(Script::default());
+    let (daemon, c) = start(dir, &chat).await;
+    let Response::Category(cat) = c.call(Request::CreateCategory { name: "demo".into(), root: project.clone() }).await.unwrap() else { panic!() };
+    let spec = AgentSpec {
+        name: "worker".into(),
+        provider: "custom:scripted".parse().unwrap(),
+        model: "mock".into(),
+        system_prompt: None,
+        permission_mode: PermissionMode::FullAuto,
+        reasoning_effort: None,
+        tuning: Default::default(),
+    };
+    let spawn = Request::SpawnAgent { category: cat.id, spec, placement: AgentPlacement::NewChannel, initial_prompt: None };
+    let Response::Agent(agent) = c.call(spawn).await.unwrap() else { panic!() };
+    let mut r = Rig { daemon, c, chat, cat, agent };
+
+    // ── what there is ──
+    let out = r.bash("sh build.sh").await;
+    assert!(out.contains("compiling"), "{out}");
+    let st = r.ask(BuildsRequest::Status).await;
+    let found: Vec<(&str, BuildState)> = st.builds.iter().map(|b| (b.language.as_str(), b.state)).collect();
+    assert_eq!(found, [("rust", BuildState::Unpacked), ("node", BuildState::Unpacked)], "and not lib/node_modules, which the project has");
+    assert_eq!((st.packed_from, st.packed_to), (0, 0));
+
+    // Before a level is chosen: what each would take.
+    let e = r.ask(BuildsRequest::Estimate).await.estimate.expect("an estimate");
+    assert!(e.bytes[0] >= 21_000_000 && e.bytes[3] < 100_000 && e.sampled > 0, "{e:?}");
+
+    // ── packed at rest; not before its time ──
+    r.set(LEVEL_SETTING, json!("balanced")).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(r.target().join("debug/app").exists(), "an hour has not passed");
+
+    // A program that works in the agent's folder keeps them (a server the owner started there).
+    let mut server = std::process::Command::new("sleep").arg("600").current_dir(r.packages()).spawn().unwrap();
+    let st = r.ask(BuildsRequest::Pack { agent: None }).await;
+    let _ = server.kill();
+    let _ = server.wait();
+    assert!(packed(&st).is_empty(), "in use: {st:?}");
+
+    let st = r.ask(BuildsRequest::Pack { agent: None }).await;
+    assert_eq!(packed(&st), ["rust", "node"], "{st:?}");
+    assert!(!r.target().exists() && !r.packages().exists());
+    assert!(st.packed_from >= 21_000_000 && st.packed_to > 0, "{st:?}");
+    // The version history sees no difference.
+    let ws = r.c.call(Request::InvokeTool { agent: r.agent.id, name: "vcs_status".into(), input: json!({}) }).await.unwrap();
+    assert!(!format!("{ws:?}").contains("node_modules"), "{ws:?}");
+
+    // ── a command that needs no build leaves them packed ──
+    let out = r.bash("ls web && cat Cargo.toml").await;
+    assert!(out.contains("package.json"), "{out}");
+    assert_eq!(packed(&r.ask(BuildsRequest::Status).await).len(), 2);
+
+    // ── the next one that may need them finds everything, and does nothing again ──
+    let out = r.bash("sh build.sh").await;
+    assert!(out.contains("nothing to do") && out.contains("built"), "{out}");
+    assert!(packed(&r.ask(BuildsRequest::Status).await).is_empty());
+
+    // ── a file tool that reaches into a packed folder ──
+    r.ask(BuildsRequest::Pack { agent: Some(r.agent.id) }).await;
+    assert!(!r.packages().exists());
+    let out = r.turn(&[("read_file", json!({"path": "web/node_modules/left-pad/index.js"}))]).await.remove(0);
+    assert!(out.contains("module.exports = 1"), "{out}");
+    assert!(r.packages().exists() && !r.target().join("debug").exists(), "only the folder it looked into");
+
+    // ── a restart keeps them packed, and they come back after it ──
+    r.ask(BuildsRequest::Pack { agent: None }).await;
+    r.daemon.shutdown().await;
+    let (daemon, c) = start(dir, &r.chat).await;
+    (r.daemon, r.c) = (daemon, c);
+    assert_eq!(packed(&r.ask(BuildsRequest::Status).await).len(), 2);
+    let out = r.bash("sh build.sh").await;
+    assert!(out.contains("nothing to do"), "{out}");
+
+    // ── a damaged pack: one plain line, and the build is made again ──
+    r.ask(BuildsRequest::Pack { agent: None }).await;
+    for e in std::fs::read_dir(r.daemon.data_dir().join("builds/pieces")).unwrap() {
+        std::fs::write(e.unwrap().path(), "nothing of it is left").unwrap();
+    }
+    let out = r.bash("sh build.sh").await;
+    assert!(out.contains("compiling"), "{out}");
+    let Response::Messages(m) = r.c.call(Request::History { room: r.agent.room, before: None, limit: 500 }).await.unwrap() else { panic!() };
+    let lines: Vec<String> = m.iter().filter(|m| m.author == Author::System).map(|m| m.text()).collect();
+    assert_eq!(lines.iter().filter(|l| l.contains("could not be unpacked, so it is built again. No work is lost.")).count(), 2, "{lines:?}");
+
+    // ── finishing a task keeps a build (it was deleted before there was a store); "small" packs it then ──
+    r.turn(&[("finish_task", json!({"summary": "Built it."}))]).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(r.target().join("debug/deps/lib.rlib").exists());
+    r.set(LEVEL_SETTING, json!("small")).await;
+    let (target, packages) = (r.target(), r.packages());
+    wait_until("both are packed", || !target.exists() && !packages.exists()).await;
+    let out = r.bash("ls \"$CARGO_TARGET_DIR/debug\"").await;
+    assert!(out.contains("app") && !out.contains("incremental"), "without what only speeds up: {out}");
+
+    // ── "smallest" deletes when the agent stops, and only then; the finished result stays ──
+    r.set(LEVEL_SETTING, json!("smallest")).await;
+    r.set(PACK_AFTER_SETTING, json!(60)).await;
+    r.bash("sh build.sh").await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(target.join("debug/deps/lib.rlib").exists(), "between two turns nothing is deleted");
+    r.turn(&[("finish_task", json!({"summary": "Built it."}))]).await;
+    wait_until("the build is deleted", || !target.join("debug/deps").exists() && !packages.exists()).await;
+    assert!(target.join("debug/app").exists());
+    let project_has = r.daemon.workdir(r.cat.id, r.agent.id).join("lib/node_modules/ours/index.js");
+    assert!(project_has.exists(), "nothing of the project goes");
+
+    // ── a limit deletes the oldest at rest ──
+    r.set(LEVEL_SETTING, json!("fastest")).await;
+    r.bash("sh build.sh").await;
+    r.set(LIMIT_SETTING, json!(1)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(target.join("debug/deps/lib.rlib").exists(), "21 MB are below 1 GB");
+    assert!(r.c.call(Request::SetSetting { key: LIMIT_SETTING.into(), value: json!(0) }).await.is_err());
+
+    // ── the owner deletes them; and an agent that goes takes its packs along ──
+    let st = r.ask(BuildsRequest::Delete { agents: vec![r.agent.id] }).await;
+    assert!(!packages.exists() && target.join("debug/app").exists(), "{st:?}");
+    r.bash("sh build.sh").await;
+    assert_eq!(packed(&r.ask(BuildsRequest::Pack { agent: None }).await).len(), 2);
+    r.c.call(Request::RemoveAgent { id: r.agent.id }).await.unwrap();
+    let st = r.ask(BuildsRequest::Status).await;
+    assert_eq!((st.builds.len(), st.packed_from, st.packed_to), (0, 0, 0));
+    r.daemon.shutdown().await;
+}

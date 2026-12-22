@@ -96,6 +96,8 @@ pub(crate) struct Core {
     pub updates: crate::updates::State,
     /// Usage (docs/specs/usage.md): the book of meters, agents' spend, holds and their timer (`crate::usage`).
     pub usage: crate::usage::State,
+    /// The builds of agents on the disk (`crate::builds`).
+    pub builds: crate::builds::State,
 }
 
 /// Agent → agent forwards allowed per pair within [`FORWARD_WINDOW`].
@@ -153,6 +155,7 @@ impl Core {
             quiesce: Default::default(),
             updates: Default::default(),
             usage: Default::default(),
+            builds: Default::default(),
         }
     }
 
