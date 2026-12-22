@@ -50,7 +50,7 @@ pub(crate) async fn worker_model(core: &Core, orchestrator: &AgentInfo) -> Resul
     let name = format!("{}:{}", preset.provider, preset.model);
     let unusable = |why: String| {
         format!(
-            "the workers' model set in Settings > Agents > Pragma ({} = {name}) cannot be used right now: {why}. The owner can choose another model there, or \"Same as the agent\".",
+            "the workers' model set in Settings > Agents & context > Pragma ({} = {name}) cannot be used right now: {why}. The owner can choose another model there, or \"Same as the agent\".",
             settings::PRAGMA_MODEL
         )
     };

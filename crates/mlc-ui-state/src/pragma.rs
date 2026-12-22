@@ -11,7 +11,7 @@ use gpui::{Context, Task};
 use mlc_protocol::build::caps;
 use mlc_protocol::pragma::{self, Block, PragmaSettings};
 use mlc_protocol::tuning::settings::{PRAGMA_ASK, PRAGMA_MAX_PARALLEL, PRAGMA_MODEL};
-use mlc_protocol::{AgentId, AgentInfo, AgentPatch, HelperModel, Request, Response};
+use mlc_protocol::{AgentId, AgentInfo, AgentPatch, HelperModel, ProviderId, Request, Response};
 use serde_json::Value;
 
 /// The part of the store about Pragma.
@@ -32,6 +32,65 @@ impl StoreState {
     pub fn pragma_block(&self, agent: &AgentInfo) -> Option<Block> {
         let tools = self.models.iter().find(|m| m.provider == agent.spec.provider && m.id == agent.spec.model).and_then(|m| m.caps.tools);
         pragma::block(&agent.spec, &agent.meta, tools, None)
+    }
+}
+
+/// The higher-usage terms every GUI place shows before an agent goes to Pragma: facts from the settings and the model
+/// list, never invented multipliers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PragmaTerms {
+    pub title: String,
+    /// One sentence or two each, in order.
+    pub lines: Vec<String>,
+}
+
+impl PragmaTerms {
+    pub const ACCEPT: &'static str = "Turn on Pragma";
+    pub const CANCEL: &'static str = "Cancel";
+    pub const DONT_ASK: &'static str = "Don't ask again";
+}
+
+/// `$3`, `$0.15`, `$0.075`.
+fn usd(v: f64) -> String {
+    let text = if v < 0.1 { format!("{v:.3}") } else { format!("{v:.2}") };
+    format!("${}", if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text })
+}
+
+impl StoreState {
+    /// The terms for an agent called `name` that runs on `provider` / `model`.
+    pub fn pragma_terms(&self, name: &str, provider: &ProviderId, model: &str) -> PragmaTerms {
+        let at = format!("@{}", mlc_protocol::mention::handle(name));
+        let s = &self.pragma.settings;
+        let (provider, model, whose) = match &s.model {
+            Some(m) => (&m.provider, m.model.as_str(), "the model chosen in Settings".to_string()),
+            None => (provider, model, format!("a copy of {at}'s own model")),
+        };
+        let known = self.models.iter().find(|m| m.provider == *provider && m.id == model);
+        let price = known.and_then(|m| m.caps.price.as_ref()).filter(|p| p.input.is_some_and(f64::is_finite) && p.output.is_some_and(f64::is_finite));
+        let pays = if !provider.uses_api_keys() {
+            "Their work counts against the plan you are signed in with.".to_string()
+        } else {
+            match price {
+                Some(p) if p.is_free() => "That model is free to use.".to_string(),
+                Some(p) => {
+                    format!("It costs {} in and {} out per million tokens, billed to your API key.", usd(p.input.unwrap_or_default()), usd(p.output.unwrap_or_default()))
+                }
+                None => "Its price is not known here.".to_string(),
+            }
+        };
+        PragmaTerms {
+            title: format!("Turn on Pragma for {at}?"),
+            lines: vec![
+                format!(
+                    "For real work {at} plans in phases and starts a swarm of agents for each one: up to {} at a time and up to {} in one workflow. Every agent has a context of its own and uses tokens of its own.",
+                    s.max_parallel,
+                    mlc_protocol::workflow::MAX_TASKS
+                ),
+                format!("The agents run on {} ({}), {whose}. {pays}", known.map_or(model, |m| m.display_name.as_str()), provider.display_name()),
+                "A swarm can use up a plan's limits or cost a lot. Your spend caps and usage limits still apply.".into(),
+                "To stop: Cancel on the running workflow in the chat. Moving the slider back starts no new swarms.".into(),
+            ],
+        }
     }
 }
 

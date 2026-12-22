@@ -94,7 +94,7 @@ mod daemon;
 mod media_feed;
 mod menu;
 mod mock;
-mod pragma; pub use pragma::PragmaState;
+mod pragma; pub use pragma::{PragmaState, PragmaTerms};
 mod prefs;
 mod providers;
 mod queue;

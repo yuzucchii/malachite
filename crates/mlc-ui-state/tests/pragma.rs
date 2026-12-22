@@ -105,3 +105,43 @@ fn a_workflow_of_an_agent_on_pragma_is_followed_and_cancelled(cx: &mut TestAppCo
     pump(cx, &store, |s| s.workflow(&w.id).is_some_and(|w| w.state == WorkflowState::Cancelled));
     store.read_with(cx, |s, _| assert!(s.running_workflow(atlas.id).is_none()));
 }
+
+/// The terms state facts: the real limits, the model the workers run on, and how it is paid when that is known.
+#[gpui::test]
+fn the_terms_name_the_limits_the_model_and_who_pays(cx: &mut TestAppContext) {
+    let (_src, store) = start(cx);
+    let price = |input, output| Some(ModelPrice { input: Some(input), output: Some(output), cache_read: None });
+    let mut s = store.read_with(cx, |s, _| s.pragma.clone());
+    let mut state = StoreState::default();
+    let model = |id: &str, provider: ProviderId, price: Option<ModelPrice>| ModelInfo {
+        provider,
+        id: id.into(),
+        display_name: id.to_uppercase(),
+        context_window: 1000,
+        supports_reasoning: true,
+        caps: ModelCaps { price, ..Default::default() },
+    };
+    state.models = vec![
+        model("glm", ProviderId::OpenRouter, price(0.6, 2.2)),
+        model("free", ProviderId::OpenRouter, price(0., 0.)),
+        model("odd", ProviderId::OpenRouter, None),
+        model("opus", ProviderId::ClaudeCode, price(5., 25.)),
+    ];
+    let line = |state: &StoreState, p: &ProviderId, m: &str| state.pragma_terms("Atlas", p, m).lines[1].clone();
+    let t = state.pragma_terms("Atlas", &ProviderId::OpenRouter, "glm");
+    assert_eq!(t.title, "Turn on Pragma for @atlas?");
+    assert!(t.lines[0].contains("up to 8 at a time and up to 40 in one workflow"), "{}", t.lines[0]);
+    assert!(t.lines[2].contains("spend caps") && t.lines[3].contains("Cancel"));
+    assert_eq!(line(&state, &ProviderId::OpenRouter, "glm"), "The agents run on GLM (OpenRouter), a copy of @atlas's own model. It costs $0.6 in and $2.2 out per million tokens, billed to your API key.");
+    assert!(line(&state, &ProviderId::OpenRouter, "free").ends_with("That model is free to use."));
+    assert!(line(&state, &ProviderId::OpenRouter, "odd").ends_with("Its price is not known here."));
+    // A subscription: no dollars, even when the list has a price.
+    assert!(line(&state, &ProviderId::ClaudeCode, "opus").ends_with("Their work counts against the plan you are signed in with."));
+    // The preset model of Settings replaces the copy.
+    s.settings.model = Some(HelperModel::new(ProviderId::ClaudeCode, "opus"));
+    s.settings.max_parallel = 3;
+    state.pragma = s;
+    let l = line(&state, &ProviderId::OpenRouter, "glm");
+    assert!(l.contains("OPUS") && l.contains("the model chosen in Settings") && l.contains("the plan you are signed in with"), "{l}");
+    assert!(state.pragma_terms("Atlas", &ProviderId::OpenRouter, "glm").lines[0].contains("up to 3 at a time"));
+}
