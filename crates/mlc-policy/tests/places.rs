@@ -200,6 +200,40 @@ fn asking_an_image_for_its_size() {
         assert!(allowed(&p, mode, "sips -g pixelWidth -g pixelHeight a.png \"b c.png\""), "{mode:?}");
     }
     for cmd in ["sips -Z 100 a.png", "sips -g pixelWidth -s format jpeg a.png --out b.jpg", "sips -j x.js"] {
+        assert!(!allowed(&p, PermissionMode::ReadOnly, cmd), "{cmd}");
+    }
+}
+
+/// `python convert.py a.png b.jpg` was no question and `sips` doing the same was one. What a converter writes is judged
+/// as what `cp` writes is, and what is more than converting files is still asked about.
+#[test]
+fn converting_files_of_the_workspace_is_no_question() {
+    let p = Policy::new();
+    for mode in [PermissionMode::FullAuto, PermissionMode::WorkspaceWrite] {
+        for cmd in [
+            "sips -Z 100 a.png",
+            "sips -s format jpeg a.png --out b.jpg",
+            "ffmpeg -y -loglevel error -i a.mov -vf 'fps=2,scale=320:-1' frames/%03d.png",
+            "for f in *.wav; do ffmpeg -i \"$f\" \"${f%.wav}.mp3\"; done",
+            "ffprobe -v error -show_entries stream=width,height -of csv a.mp4",
+            "djpeg a.jpg | head -c 20 | xxd",
+            "cwebp -q 80 a.png -o a.webp",
+            "afconvert -f WAVE -d LEI16 a.m4a a.wav",
+        ] {
+            assert!(allowed(&p, mode, cmd), "{mode:?} {cmd}: {:?}", p.check_command(&ctx(mode), cmd));
+        }
+    }
+    for cmd in [
+        "sips -j x.js",
+        "ffmpeg -f avfoundation -i 0 me.mov",
+        "ffmpeg -i a.mp4 -f mpegts srtp://example.com:1",
+        "ffmpeg -i a.mp4 /Users/Shared/b.mp4",
+        "sips -Z 100 /Users/Shared/a.png",
+        "cwebp a.png -o /Users/Shared/a.webp",
+        "sips -Z 100 .claude/a.png",
+        "magick a.png b.jpg",
+    ] {
         assert!(!allowed(&p, PermissionMode::WorkspaceWrite, cmd), "{cmd}");
     }
+    assert!(!allowed(&p, PermissionMode::ReadOnly, "ffmpeg -i a.wav b.mp3"));
 }

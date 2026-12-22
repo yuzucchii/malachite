@@ -259,9 +259,7 @@ pub(crate) fn classify(cmd: &SimpleCommand, functions: &[String], rules: &RuleSe
             }
         }
         // Asking for an image's size and format; everything else sips does writes files.
-        "sips" if args.iter().all(|a| !a.starts_with('-') || matches!(a.as_str(), "-g" | "--getProperty" | "-1" | "--oneLine" | "--help" | "-h" | "--version" | "-v")) => {
-            return Class::ReadOnly;
-        }
+        "sips" if sips_only_reads(args) => return Class::ReadOnly,
         "rsync" => {
             if has("-e") || has_prefix("--rsh") || has_prefix("--rsync-path") || args.iter().any(|a| a.starts_with("-e") && !a.starts_with("--")) {
                 return Class::Ask("`rsync -e/--rsync-path` runs a command".into());
@@ -1099,6 +1097,24 @@ fn option_values(cmd: &SimpleCommand, short: &[&str], long: &[&str]) -> Vec<Targ
     out
 }
 
+fn sips_only_reads(args: &[String]) -> bool {
+    args.iter().all(|a| !a.starts_with('-') || matches!(a.as_str(), "-g" | "--getProperty" | "-1" | "--oneLine" | "--help" | "-h" | "--version" | "-v"))
+}
+
+/// What may be a file a converter writes: its last word and every word that looks like a path, but for the values of
+/// `inputs`. (Its options are too many to know which of them take a value; a number read as a name is a file in the
+/// workspace.)
+fn places(cmd: &SimpleCommand, inputs: &[&str]) -> Vec<Target> {
+    let last = cmd.argv.len() - 1;
+    (1..=last)
+        .filter(|&i| {
+            let a = cmd.argv[i].as_str();
+            !a.starts_with('-') && !inputs.contains(&cmd.argv[i - 1].as_str()) && (i == last || a.starts_with(['/', '.', '~', '$']))
+        })
+        .map(|i| Target { path: cmd.argv[i].clone(), dynamic: cmd.arg_is_dynamic(i) })
+        .collect()
+}
+
 /// Paths a command writes, from its arguments and redirections.
 pub(crate) fn write_targets(cmd: &SimpleCommand) -> Vec<Target> {
     let mut out: Vec<Target> = cmd
@@ -1209,6 +1225,15 @@ pub(crate) fn write_targets(cmd: &SimpleCommand) -> Vec<Target> {
             out.extend(option_values(cmd, &["-O", "-P"], &["--output-document", "--directory-prefix"]));
         }
         "unzip" => out.extend(option_values(cmd, &["-d"], &[])),
+        "cwebp" | "dwebp" | "ffprobe" => out.extend(option_values(cmd, &["-o"], &[])),
+        "djpeg" | "cjpeg" | "jpegtran" => out.extend(option_values(cmd, &["-outfile"], &[])),
+        "sips" if !sips_only_reads(cmd.args()) => {
+            let to = option_values(cmd, &["-o"], &["--out"]);
+            // Without `--out` the images themselves are changed.
+            let from = if to.is_empty() { places(cmd, &[]) } else { vec![] };
+            out.extend(to.into_iter().chain(from).chain(option_values(cmd, &["-x"], &["--extractProfile"])));
+        }
+        "ffmpeg" | "afconvert" => out.extend(places(cmd, &["-i"])),
         "tar" | "bsdtar" | "gtar" => {
             out.extend(option_values(cmd, &["-C"], &["--directory"]));
             // Creating an archive: `tar -czf out.tgz …` / `tar cf out.tar …`.
@@ -1306,6 +1331,11 @@ mod tests {
         assert_eq!(targets("git clone https://x/y.git /tmp/y"), ["/tmp/y"]);
         assert_eq!(targets("sort -o out.txt in.txt"), ["out.txt"]);
         assert_eq!(targets("ln -s target"), ["."]);
+        assert_eq!(targets("ffmpeg -y -i /in/a.mov -vf scale=100:-2 /x/a.mp4 -ss 3 .y/b.png c.gif"), ["/x/a.mp4", ".y/b.png", "c.gif"]);
+        assert_eq!(targets("sips -Z 100 /x/a.png b.png"), ["/x/a.png", "b.png"]);
+        assert_eq!(targets("sips -s format jpeg /in/a.png --out /x/a.jpg"), ["/x/a.jpg"]);
+        assert_eq!(targets("djpeg -outfile /x/a.ppm a.jpg"), ["/x/a.ppm"]);
+        assert_eq!(targets("cwebp -q 80 a.png -o /x/a.webp"), ["/x/a.webp"]);
         assert_eq!(targets("chmod 755 a b"), ["a", "b"]);
     }
 

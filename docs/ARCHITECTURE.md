@@ -371,7 +371,7 @@ key-carrying request follows a redirect.
     and custom blocks are `Class::Locked`: no rule relaxes them, they can't be approved, and they deny in FullAuto.
     Copying or linking a blocked binary is denied too. `RuleSet::{blocked, blocked_line, validate_blocks, lock_rows}`,
     `Policy::{is_blocked, set_rules}` (takes effect at once).
-  * Read-only tools, common dev tools (cargo, npm/pnpm/yarn/bun, node, python/uv/pip, go, make,
+  * Read-only tools, common dev tools (cargo, npm/pnpm/yarn/bun, node, python/uv/pip, go, make, sips, ffmpeg,
     git (non-destructive subcommands), rg, ls, cat, sed, …) and writes inside `workdir` → Allow in
     `WorkspaceWrite`/`FullAuto`. In `ReadOnly`, only read-only commands are allowed. Destructive git
     (`push --force`, `reset --hard`, `clean -f`), writes outside workdir, and unknown binaries → Ask.
@@ -514,8 +514,8 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
   + spec prompt + (after it) the repo map the preset allows (announced as `Part::ContextInjected`) + transcript + the
   preset's tools, with `extras` (speed, key slot, route, cache markers) and `session_key` = the agent id. Stream into a
   `Streaming` assistant message (deltas → `Event::MessageDelta`). Every tool call goes through the guard
-  (`before_call`, `after_call`, `clip_result`), then `ToolCall`/`ToolResult` parts; loop until `EndTurn` (max 64
-  steps, 32 for Moderate). Auto-commit after the turn if anything changed (`Part::Commit`). The turn's numbers go to
+  (`before_call`, `after_call`, `clip_result`), then `ToolCall`/`ToolResult` parts; loop until `EndTurn`. After 64
+  steps (Moderate: 32) a turn makes way for a waiting message; while none waits it goes on, up to 512 (256). Auto-commit after the turn if anything changed (`Part::Commit`). The turn's numbers go to
   `AgentEnv::record_stats` (`AgentStats`).
 * **Guardrails, context and compaction** (docs/specs/providers.md §7–§9, DECISIONS 205–209):
   * `preset.rs`: the system prompt per `GuardrailPreset` from `prompts/{basic,moderate}.md` (`@@name` segments, chat
@@ -548,7 +548,7 @@ Spec and current mapping: `docs/specs/memory-retrieval.md`.
     nobody can look at it. `question` and `pages` parameters; over 200 MB refused by size (`fs_size`). A delivered
     message's attachments go the same way for both loops (`attachments_for_turn`); text attachments share 24,000
     characters; files the request has no bytes left for go to the helper. Old media becomes a note
-    (`history_note`) and is never re-sent; compaction counts media by its `tokens`.
+    (`history_note`) and is never re-sent; within a turn older media makes room for newer (`make_room`); compaction counts media by its `tokens`.
   * `limits.rs` (docs/specs/usage.md §4): meters (`ChatEvent::Meter`) go to `AgentEnv::record_meter`. A rate limit
     with a hint over 120 s, or any refusal after this turn's windows said `rejected`, ends the turn Complete with
     a notice ("Paused: Claude's 5-hour limit. Resumes at 2:00 pm.") and calls `AgentEnv::limit_reached`; no retries

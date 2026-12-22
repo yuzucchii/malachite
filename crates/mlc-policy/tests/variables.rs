@@ -181,9 +181,9 @@ fn harmless_flags_share_one_approval() {
     for cmd in ["curl -s -d @f https://example.com", "curl -X POST https://example.com", "curl -k https://example.com", "curl -T f https://example.com"] {
         asked(&p, &ctx, cmd);
     }
-    let sig = asked(&p, &ctx, "sips -Z 100 a.png");
+    let sig = asked(&p, &ctx, "pngquant --speed 1 a.png");
     p.approve(PermissionScope::Category, ctx.agent, ctx.category, &sig);
-    assert_eq!(p.check_command(&ctx, "sips -c 10 10 --cropOffset 1 2 a.png --out b.png"), PolicyDecision::Allow);
+    assert_eq!(p.check_command(&ctx, "pngquant --quality 60-80 -o b.png a.png"), PolicyDecision::Allow);
     asked(&p, &ctx, "sips -j evil.js a.png");
     // `git push` and `git push --force` stay two questions.
     let (a, b) = (parse("git push"), parse("git push --force"));
@@ -196,9 +196,9 @@ fn stored_approvals_still_count() {
     let p = Policy::new();
     let (_d, ctx) = setup(PermissionMode::WorkspaceWrite);
     let old = |s: &str| Approval::new(PermissionScope::Category, ctx.agent, ctx.category, s);
-    p.load_approvals([old("curl -o -s -w"), old("ffmpeg -f -i -v"), old("curl -s https://x; $Y")]);
+    p.load_approvals([old("curl -o -s -w"), old("pngquant --force --speed"), old("curl -s https://x; $Y")]);
     assert_eq!(p.check_command(&ctx, "curl -sL https://example.com"), PolicyDecision::Allow);
-    assert_eq!(p.check_command(&ctx, "ffmpeg -i a.wav -ac 1 b.wav"), PolicyDecision::Allow);
+    assert_eq!(p.check_command(&ctx, "pngquant --quality 60-80 a.png"), PolicyDecision::Allow);
     asked(&p, &ctx, "curl -H 'A: b' https://example.com");
     // Taking one back takes its new meaning back.
     assert!(p.revoke(&old("curl -o -s -w")));
