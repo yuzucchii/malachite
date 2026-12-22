@@ -46,8 +46,6 @@ enum Play {
     Fail(&'static str),
     /// It cost this many millionths of a dollar on a key; then the answer.
     Cost(u64, Box<Play>),
-    /// Say this much, then nothing until the turn is cancelled.
-    Hang,
     /// Wait until the test opens this gate, then answer.
     Gate(&'static str, Box<Play>),
 }
@@ -151,12 +149,6 @@ impl ChatBackend for Mock {
                     send(Ok(ChatEvent::Done { stop: StopReason::EndTurn }));
                 }
                 Play::Fail(t) => send(Err(LlmError::Unauthorized(t.into()))),
-                Play::Hang => {
-                    send(Ok(ChatEvent::TextDelta { text: "Working on it".into() }));
-                    while !tx.is_closed() {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
-                }
                 Play::Gate(..) | Play::Cost(..) => unreachable!(),
             }
         });
@@ -322,8 +314,6 @@ impl World {
         }
         all
     }
-
-    async fn state(&self, task: &str) -> TaskState { self.flow().await.phases.into_iter().flat_map(|p| p.tasks).find(|t| t.name == task).expect("a task").state }
 
     async fn say(&self, room: Room, text: &str) { self.call(Request::PostMessage { room, text: text.into(), attachments: vec![] }).await; }
 
@@ -521,6 +511,18 @@ world_test!(an_orchestrator_that_is_off_is_brought_back, |a| match a.who.as_str(
     w.team.open("bad");
     w.ends(WorkflowState::Done).await;
     assert_eq!((w.questions().await.len(), w.reminders().await.len()), (1, 0), "{}", w.dump().await);
+});
+
+world_test!(an_orchestrator_whose_answer_fails_is_brought_back_and_reminded, |a| match a.who.as_str() {
+    "boss" if a.last.contains("needs you:") => Play::Fail("the key was refused"),
+    "boss" if asked(a) => decide("bad", "skip", "Not needed."),
+    "boss" => boss(a),
+    "bad" => gives_up("there is no key"),
+    _ => works(a),
+}, |w| {
+    w.start(phases(&[&["good", "bad"], &["later"]])).await;
+    w.ends(WorkflowState::Done).await;
+    assert_eq!((w.questions().await.len(), w.reminders().await.len()), (1, 1), "{}", w.dump().await);
 });
 
 /// Asks once, however mlcd is restarted. `read`: the restart comes while the orchestrator reads the question.
