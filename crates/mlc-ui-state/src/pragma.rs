@@ -10,9 +10,10 @@ use crate::store::{AppStore, unexpected};
 use gpui::{Context, Task};
 use mlc_protocol::build::caps;
 use mlc_protocol::pragma::{self, Block, PragmaSettings};
-use mlc_protocol::tuning::settings::{PRAGMA_ASK, PRAGMA_MAX_PARALLEL, PRAGMA_MODEL};
+use mlc_protocol::tuning::settings::{PRAGMA_ASK, PRAGMA_BUDGET_USD, PRAGMA_BUILDS, PRAGMA_MAX_AGENTS, PRAGMA_MAX_PARALLEL, PRAGMA_MODEL, PRAGMA_REVIEW_ROUNDS};
 use mlc_protocol::{AgentId, AgentInfo, AgentPatch, HelperModel, ProviderId, Request, Response};
 use serde_json::Value;
+use std::collections::HashMap;
 
 /// The part of the store about Pragma.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -32,6 +33,12 @@ impl StoreState {
     pub fn pragma_block(&self, agent: &AgentInfo) -> Option<Block> {
         let tools = self.models.iter().find(|m| m.provider == agent.spec.provider && m.id == agent.spec.model).and_then(|m| m.caps.tools);
         pragma::block(&agent.spec, &agent.meta, tools, None)
+    }
+
+    /// Builds of workflow agents at once when the owner set no number; `None` while sub-zero has not said what this Mac is.
+    pub fn automatic_builds(&self) -> Option<u8> {
+        let mac = &self.subzero.budget.as_ref()?.hardware;
+        Some(pragma::automatic_builds(mac.cores, mac.mem_bytes))
     }
 }
 
@@ -78,16 +85,20 @@ impl StoreState {
                 None => "Its price is not known here.".to_string(),
             }
         };
+        let checked = if s.review_rounds > 0 { ", fresh agents that check the work included" } else { "" };
+        let paid = match s.budget_micro_usd {
+            Some(b) => format!("On API keys a workflow pauses at {} (Settings)", usd(b as f64 / 1e6)),
+            None => "On API keys no budget stops a workflow (Settings)".to_string(),
+        };
         PragmaTerms {
             title: format!("Turn on Pragma for {at}?"),
             lines: vec![
                 format!(
-                    "For real work {at} plans in phases and starts a swarm of agents for each one: up to {} at a time and up to {} in one workflow. Every agent has a context of its own and uses tokens of its own.",
-                    s.max_parallel,
-                    s.max_agents
+                    "For real work {at} plans in phases and starts a swarm of agents for each one: up to {} at a time and up to {} in one workflow{checked}.",
+                    s.max_parallel, s.max_agents
                 ),
                 format!("The agents run on {} ({}), {whose}. {pays}", known.map_or(model, |m| m.display_name.as_str()), provider.display_name()),
-                "A swarm can use up a plan's limits or cost a lot. Your spend caps and usage limits still apply.".into(),
+                format!("A swarm can use up a plan's limits or cost a lot. {paid}; your spend caps and usage limits still apply."),
                 "To stop: Cancel on the running workflow in the chat. Moving the slider back starts no new swarms.".into(),
             ],
         }
@@ -107,12 +118,15 @@ impl AppStore {
         if !self.state.can_pragma() {
             return Task::ready(Ok(PragmaSettings::default()));
         }
-        let get = |key: &str| self.source.call(Request::GetSetting { key: key.into() });
-        let (model, parallel, ask) = (get(PRAGMA_MODEL), get(PRAGMA_MAX_PARALLEL), get(PRAGMA_ASK));
+        let calls: Vec<_> = PragmaSettings::KEYS.iter().map(|key| self.source.call(Request::GetSetting { key: (*key).into() })).collect();
         cx.spawn(async move |this, cx| {
-            let (model, parallel, ask) = futures::join!(model, parallel, ask);
-            let (model, parallel, ask) = (setting(model)?, setting(parallel)?, setting(ask)?);
-            let settings = PragmaSettings::from_values(model.as_ref(), parallel.as_ref(), ask.as_ref());
+            let mut held = HashMap::new();
+            for (key, answer) in PragmaSettings::KEYS.iter().zip(futures::future::join_all(calls).await) {
+                if let Some(value) = setting(answer)? {
+                    held.insert(*key, value);
+                }
+            }
+            let settings = PragmaSettings::read(|key| held.get(key).cloned());
             let _ = this.update(cx, |s, cx| s.pragma_known(settings.clone(), cx));
             Ok(settings)
         })
@@ -137,6 +151,31 @@ impl AppStore {
     pub fn set_pragma_parallel(&mut self, n: u8, cx: &mut Context<Self>) -> Task<Result<(), String>> {
         let n = n.clamp(pragma::MIN_MAX_PARALLEL, pragma::MAX_MAX_PARALLEL);
         self.write_pragma(PRAGMA_MAX_PARALLEL, Value::from(n), move |s| s.max_parallel = n, cx)
+    }
+
+    /// Agents of one workflow in all (clamped to what the daemon takes).
+    pub fn set_pragma_max_agents(&mut self, n: u16, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        let n = n.clamp(pragma::MIN_MAX_AGENTS, pragma::MAX_MAX_AGENTS);
+        self.write_pragma(PRAGMA_MAX_AGENTS, Value::from(n), move |s| s.max_agents = n, cx)
+    }
+
+    /// Micro-dollars one workflow may cost on API keys before it pauses; `None`: no limit (written as a word: a `null`
+    /// would come back as "not set", which is the default of $50).
+    pub fn set_pragma_budget(&mut self, micro_usd: Option<u64>, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        let value = micro_usd.map_or(Value::from(pragma::NO_BUDGET), |m| Value::from(m as f64 / 1e6));
+        self.write_pragma(PRAGMA_BUDGET_USD, value, move |s| s.budget_micro_usd = micro_usd, cx)
+    }
+
+    /// Most looks of a review; 0: nobody checks the work of a swarm.
+    pub fn set_pragma_review_rounds(&mut self, n: u8, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        let n = n.min(mlc_protocol::workflow::MAX_ROUNDS);
+        self.write_pragma(PRAGMA_REVIEW_ROUNDS, Value::from(n), move |s| s.review_rounds = n, cx)
+    }
+
+    /// Builds of workflow agents at once; `None`: from the cores and the memory of the Mac.
+    pub fn set_pragma_builds(&mut self, n: Option<u8>, cx: &mut Context<Self>) -> Task<Result<(), String>> {
+        let n = n.map(|n| n.clamp(1, pragma::MAX_BUILDS));
+        self.write_pragma(PRAGMA_BUILDS, n.map_or(Value::Null, Value::from), move |s| s.builds = n, cx)
     }
 
     /// Ask before an agent goes to Pragma.
