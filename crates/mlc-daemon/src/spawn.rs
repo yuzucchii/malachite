@@ -178,7 +178,7 @@ fn parse_model(spec: &str, parent: &AgentSpec) -> Result<(ProviderId, String)> {
 
 /// A provider has a key the daemon can use (the backend of a keyed catalog provider is registered only with a key,
 /// but the built-in ones are always registered).
-fn has_usable_key(core: &Core, provider: &ProviderId) -> bool {
+pub(crate) fn has_usable_key(core: &Core, provider: &ProviderId) -> bool {
     match provider {
         ProviderId::ClaudeCode | ProviderId::Custom(_) => true,
         // ADK agents run on the Google sign-in and the local runtime, never a key (gemini.md §9).
@@ -195,7 +195,7 @@ fn has_usable_key(core: &Core, provider: &ProviderId) -> bool {
 
 /// The provider's model id for `wanted`: exact, else the one that differs only in case. A list that is not known
 /// (empty) is not a reason to refuse.
-async fn resolve_model(core: &Core, provider: &ProviderId, wanted: &str) -> Result<String> {
+pub(crate) async fn resolve_model(core: &Core, provider: &ProviderId, wanted: &str) -> Result<String> {
     let models = crate::backends::list_models(core, Some(provider.clone())).await;
     if models.is_empty() {
         return Ok(wanted.to_string());
@@ -276,6 +276,9 @@ fn clean_effort(effort: Option<&str>) -> Result<Option<String>> {
     let Some(e) = effort.map(str::trim).filter(|e| !e.is_empty()) else { return Ok(None) };
     if e.chars().count() > 32 || !e.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
         bail!("`effort` is not an effort level: use none, low, medium, high, xhigh or max");
+    }
+    if is_pragma(Some(e)) {
+        bail!("`effort` cannot be pragma: only the owner puts an agent on Pragma, and an agent you start does not start agents of its own. Use none, low, medium, high, xhigh or max");
     }
     Ok(Some(e.to_lowercase()))
 }
@@ -457,7 +460,8 @@ pub(crate) async fn spawn_child(core: &Arc<Core>, ctx: &AgentCtx, req: SpawnChil
             parent.spec.permission_mode
         },
         // Clamped to what the child's model offers by the tuning hook.
-        reasoning_effort: effort.or_else(|| parent.spec.reasoning_effort.clone()),
+        // A child never inherits Pragma: without an effort of its own it runs at its model's default.
+        reasoning_effort: effort.or_else(|| parent.spec.reasoning_effort.clone().filter(|e| !is_pragma(Some(e)))),
         tuning,
     };
 
@@ -512,7 +516,7 @@ pub(crate) async fn spawn_child(core: &Arc<Core>, ctx: &AgentCtx, req: SpawnChil
         );
     }
     drop(one_at_a_time);
-    let info = ChildInfo { agent: child.id, name: child.spec.name.clone(), provider: provider.to_string(), model, status: "working".into(), summary: None };
+    let info = ChildInfo { agent: child.id, name: child.spec.name.clone(), provider: provider.to_string(), model, status: "working".into(), summary: None, note: None };
     let Some(rx) = rx else { return Ok(info) };
     let report = wait_for_worker(core, &child, n, rx, ASK_WAIT_DEFAULT_S).await;
     let text = if report.complete {
@@ -1409,6 +1413,7 @@ fn child_info(core: &Core, info: &AgentInfo, meta: &AgentMeta) -> ChildInfo {
         model: info.spec.model.clone(),
         status: status_of(core, info, meta, outcome.as_ref()).to_string(),
         summary,
+        note: None,
     }
 }
 

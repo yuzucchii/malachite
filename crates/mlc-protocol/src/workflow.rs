@@ -58,9 +58,12 @@ pub struct TaskSpec {
     /// How the agent and the next phase can tell it is done: files, tests, output.
     #[serde(default)]
     pub acceptance: String,
-    /// `provider:model`. Default: the owner's.
+    /// `provider:model` the orchestrator asked for. Not used: the owner chooses the workers' model (`agents.pragma.model`,
+    /// else a copy of the orchestrator's own); [`WorkflowStatus::notes`] says so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The worker's reasoning effort, a level of its model (one it lacks becomes the nearest). Default: the model's own.
+    /// Never `"pragma"`: a worker does not start agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -163,6 +166,9 @@ impl WorkflowSpec {
                 check_text(&at, "goal", &task.goal, MIN_GOAL_CHARS, MAX_GOAL_CHARS, GOAL_HELP)?;
                 check_text(&at, "task", &task.task, MIN_TASK_CHARS, MAX_TASK_CHARS, TASK_HELP)?;
                 check_text(&at, "acceptance", &task.acceptance, MIN_ACCEPTANCE_CHARS, MAX_ACCEPTANCE_CHARS, ACCEPTANCE_HELP)?;
+                if crate::pragma::is_pragma(task.effort.as_deref()) {
+                    return Err(format!("{at}: `effort` cannot be pragma: a worker does not start agents of its own. Use low, medium, high, xhigh or max."));
+                }
                 for (field, value) in [("model", &task.model), ("effort", &task.effort)] {
                     if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
                         return Err(format!("{at}: `{field}` is empty: leave it out to use the default."));
@@ -275,6 +281,9 @@ pub struct TaskStatus {
     pub started_ms: Option<Millis>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_ms: Option<Millis>,
+    /// The effort the worker runs at, as asked (`None`: its model's default). Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,6 +320,40 @@ impl WorkflowState {
     pub fn is_finished(self) -> bool { self != WorkflowState::Running }
 }
 
+/// What a running workflow waits for ([`WorkflowStatus::waiting`]). It is a field and not a [`WorkflowState`], because
+/// an older client cannot read a state it does not know.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitKind {
+    /// Merging a worker's branch into the orchestrator's branch needs a decision ([`WorkflowWait::merge`]).
+    Merge,
+    /// A worker waits for the owner: a permission, a question, a plan, a hold only the owner can end.
+    Owner,
+    /// A provider's limit or a spend cap: it goes on by itself at the reset.
+    Limit,
+    /// No room for another agent now (the project's live agents, the online cap), or mlcd restarts for an update.
+    Room,
+    /// A kind this build does not know: show [`WorkflowWait::text`].
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+/// Why nothing moves right now, in words for people.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowWait {
+    pub kind: WaitKind,
+    /// One sentence: "Merging @api into your branch needs a decision on 2 files."
+    pub text: String,
+    /// [`WaitKind::Merge`]: the pending merge (`Request::Conflicts`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge: Option<String>,
+    /// The worker it is about, if one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentId>,
+    pub since_ms: Millis,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowStatus {
     pub id: WorkflowId,
@@ -333,6 +376,19 @@ pub struct WorkflowStatus {
     /// The closing report (what was done, what failed), once finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<String>,
+    /// Running, but nothing moves until this is settled. Never set once finished. Additive, like all below.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<WorkflowWait>,
+    /// The model every worker runs on, `provider:model`, fixed when the workflow starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_model: Option<String>,
+    /// Workers at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parallel: Option<u8>,
+    /// What the orchestrator should know about how its request was carried out ("the owner chose the workers' model:
+    /// `model` of map-routes was not used").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 impl WorkflowStatus {
@@ -348,11 +404,27 @@ impl WorkflowStatus {
                 tasks: p
                     .tasks
                     .iter()
-                    .map(|t| TaskStatus { name: t.name.clone(), goal: t.goal.clone(), state: TaskState::Waiting, agent: None, started_ms: None, finished_ms: None })
+                    .map(|t| TaskStatus { name: t.name.clone(), goal: t.goal.clone(), state: TaskState::Waiting, agent: None, started_ms: None, finished_ms: None, effort: t.effort.clone() })
                     .collect(),
             })
             .collect();
-        Self { id, name: spec.name.clone(), goal: spec.goal.clone(), category, owner, state: WorkflowState::Running, current_phase: 0, phases, created_ms: now, finished_ms: None, report: None }
+        Self {
+            id,
+            name: spec.name.clone(),
+            goal: spec.goal.clone(),
+            category,
+            owner,
+            state: WorkflowState::Running,
+            current_phase: 0,
+            phases,
+            created_ms: now,
+            finished_ms: None,
+            report: None,
+            waiting: None,
+            worker_model: None,
+            max_parallel: spec.max_parallel,
+            notes: Vec::new(),
+        }
     }
 
     /// `(finished tasks, all tasks)`, for a progress bar.
@@ -506,6 +578,32 @@ mod tests {
         let mut s = good();
         s.phases[0].tasks[0].model = Some("  ".into());
         assert!(refused(&s).contains("`model` is empty"));
+    }
+
+    #[test]
+    fn a_worker_cannot_be_on_pragma() {
+        let mut s = good();
+        s.phases[0].tasks[1].effort = Some("Pragma".into());
+        let m = refused(&s);
+        assert!(m.contains("\"billing\"") && m.contains("`effort` cannot be pragma"), "{m}");
+        s.phases[0].tasks[1].effort = Some("max".into());
+        s.validate().unwrap();
+    }
+
+    #[test]
+    fn what_a_workflow_waits_for_is_additive() {
+        // A status as an older mlcd writes it, and one with a kind of a newer mlcd.
+        let mut old = serde_json::to_value(WorkflowStatus::from_spec("wf_x".into(), CategoryId::new(), None, &good(), 5)).unwrap();
+        for new in ["waiting", "worker_model", "notes"] {
+            assert!(old.get(new).is_none(), "{new} is left out when there is nothing to say");
+        }
+        old.as_object_mut().unwrap().remove("max_parallel");
+        let st: WorkflowStatus = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!((st.waiting, st.max_parallel, st.notes.len()), (None, None, 0));
+        old["waiting"] = serde_json::json!({"kind": "moon_phase", "text": "The moon.", "since_ms": 7});
+        let st: WorkflowStatus = serde_json::from_value(old).unwrap();
+        assert_eq!(st.waiting.as_ref().map(|w| (w.kind, w.text.as_str())), Some((WaitKind::Other, "The moon.")));
+        assert_eq!(serde_json::to_value(WaitKind::Merge).unwrap(), "merge");
     }
 
     #[test]

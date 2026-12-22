@@ -12,11 +12,13 @@
 //! | `"none"` | thinking off (only when [`ReasoningCaps::can_disable`]) |
 //! | `"on"` | thinking on at the model's default effort (for models that only have a switch) |
 //! | `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"` | that effort (only the levels in [`ReasoningCaps::efforts`]) |
+//! | `"pragma"` | stored only: the harness's own level (`crate::pragma`). The model runs at its strongest level; no request ever says the word ([`request_effort`]) |
 //!
 //! A request is always passed through [`ReasoningCaps::resolve`] before it reaches a provider, so a level
 //! that the model does not have (an agent was moved to another model) never causes an API error.
 
 use crate::capability::NativeFacts;
+use crate::pragma::{PRAGMA, is_pragma};
 use serde::{Deserialize, Serialize};
 
 /// Every effort level in order, weakest first. `"none"` (off) is not a level but is listed for ordering.
@@ -35,9 +37,16 @@ pub fn effort_label(value: &str) -> &'static str {
         "max" => "Max",
         "ultra" => "Ultra",
         "persistent" => "Persistent",
+        PRAGMA => "Pragma",
         _ => "",
     }
 }
+
+/// What a request says for a stored effort: Pragma is the harness's level, so the model is asked for `"max"` (which
+/// [`ReasoningCaps::resolve`] maps to the strongest level it has); everything else is itself. Applied wherever a stored
+/// effort (`AgentSpec::reasoning_effort`) becomes a `ChatRequest`, an `AgentSessionConfig` or a flag, so that no
+/// provider, CLI or ADK request ever contains the word.
+pub fn request_effort(stored: Option<&str>) -> Option<&str> { if is_pragma(stored) { Some("max") } else { stored } }
 
 fn rank(level: &str) -> Option<usize> { EFFORT_ORDER.iter().position(|l| *l == level) }
 
@@ -121,8 +130,12 @@ impl ReasoningCaps {
         v
     }
 
-    /// The choice currently in force for `requested` (None: the model's default), as a picker value.
+    /// The choice currently in force for `requested` (None: the model's default), as a picker value. Pragma stays
+    /// `"pragma"`, whatever the model has: it is the agent's level, not the model's.
     pub fn current(&self, requested: Option<&str>) -> Option<String> {
+        if is_pragma(requested) {
+            return Some(PRAGMA.into());
+        }
         if !self.supported {
             return None;
         }
@@ -139,12 +152,13 @@ impl ReasoningCaps {
     /// * `"none"` -> off if the model can be switched off, else the default.
     /// * `"on"` -> on at the default effort.
     /// * a level the model has -> that level; a level it lacks -> the nearest one it has (ties go to the cheaper).
+    /// * `"pragma"` -> on at the strongest level it has ([`request_effort`]).
     pub fn resolve(&self, requested: Option<&str>) -> EffortResolved {
         if !self.supported {
             return EffortResolved { enabled: false, effort: None };
         }
         let default = || EffortResolved { enabled: self.default_enabled || self.mandatory, effort: None };
-        let Some(req) = requested.map(str::trim).filter(|r| !r.is_empty()) else { return default() };
+        let Some(req) = request_effort(requested).map(str::trim).filter(|r| !r.is_empty()) else { return default() };
         match req {
             "none" | "off" => {
                 if self.can_disable { EffortResolved { enabled: false, effort: None } } else { default() }
@@ -285,6 +299,29 @@ mod tests {
         assert_eq!(toggle.resolve(Some("high")), EffortResolved { enabled: true, effort: None });
         assert!(!toggle.resolve(Some("none")).enabled);
         assert_eq!(toggle.current(Some("none")).as_deref(), Some("none"));
+    }
+
+    #[test]
+    fn pragma_is_the_strongest_level_for_the_model_and_never_a_level_of_it() {
+        for (efforts, strongest) in [(&["max", "xhigh", "high", "medium", "low"][..], "max"), (&["low", "medium", "high"][..], "high"), (&["minimal"][..], "minimal")] {
+            let c = caps(efforts, true);
+            assert_eq!(c.resolve(Some("pragma")), EffortResolved { enabled: true, effort: Some(strongest.into()) });
+            assert_eq!(c.resolve(Some(" Pragma ")).effort.as_deref(), Some(strongest));
+            assert_eq!(c.resolve(request_effort(Some("pragma"))), c.resolve(Some("pragma")));
+            assert_eq!(c.current(Some("pragma")).as_deref(), Some("pragma"));
+            assert!(c.choices().iter().all(|x| x.value != "pragma"));
+        }
+        let toggle = ReasoningCaps::from_levels(true, false, Some(false), &[], None, false);
+        assert_eq!(toggle.resolve(Some("pragma")), EffortResolved { enabled: true, effort: None }, "switch only: on");
+        assert_eq!(ReasoningCaps::none().resolve(Some("pragma")), EffortResolved { enabled: false, effort: None }, "cannot reason: nothing");
+        assert_eq!(ReasoningCaps::none().current(Some("pragma")).as_deref(), Some("pragma"));
+        // Not a level: data that lists it is ignored.
+        assert!(!EFFORT_ORDER.contains(&"pragma"));
+        assert_eq!(caps(&["low", "pragma"], true).efforts, ["low"]);
+        assert_eq!(effort_label("pragma"), "Pragma");
+        // Everything else goes through as it is.
+        assert_eq!((request_effort(None), request_effort(Some("high")), request_effort(Some("none"))), (None, Some("high"), Some("none")));
+        assert_eq!(request_effort(Some("PRAGMA")), Some("max"));
     }
 
     #[test]

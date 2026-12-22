@@ -28,6 +28,8 @@ const MODERATE: &str = include_str!("../prompts/moderate.md");
 /// How to work (understand, look, plan, small checked steps, evidence, honest reports) and how to talk to people:
 /// the same for every preset, right after the identity.
 const METHOD: &str = include_str!("../prompts/method.md");
+/// The swarming instructions of an agent on Pragma (docs/specs/pragma.md §3): the same for every preset, the last block.
+const PRAGMA: &str = include_str!("../prompts/pragma.md");
 
 /// Prefix of Malachite's tools as Claude Code sees them over MCP.
 const MCP_PREFIX: &str = "mcp__malachite__";
@@ -96,8 +98,24 @@ fn assemble(preset: GuardrailPreset, external: bool, ctx: &AgentCtx, opts: &Prom
     if preset == GuardrailPreset::High {
         parts.push(guide_block());
     }
+    // Last, so that everything before it is the prompt without Pragma and stays cached when it is turned on or off.
+    if let Some(turn) = &opts.pragma {
+        parts.push(pragma_block(turn, external));
+    }
     parts.retain(|s| !s.is_empty());
     parts.join("\n\n")
+}
+
+/// The Pragma block (also what a resumed Claude Code session is told when it was started without it).
+pub(crate) fn pragma_block(turn: &mlc_protocol::PragmaTurn, external: bool) -> String {
+    let max = turn.max_parallel.to_string();
+    let vars = [("p", if external { MCP_PREFIX } else { "" }), ("max_parallel", max.as_str())];
+    let mut s = render(segment(PRAGMA, "pragma"), &vars);
+    if external {
+        s.push('\n');
+        s.push_str(&render(segment(PRAGMA, "pragma_external"), &vars));
+    }
+    s
 }
 
 /// The harness guide as one block after a fixed heading; empty while there is no guide.
@@ -411,6 +429,27 @@ mod tests {
                 assert_eq!(line_of(&p), ["- You have no tools: answer with text or the file you make."], "{preset:?} {external}");
                 assert!(!p.contains("\n## Tools\n") && !p.contains("## Malachite tools") && !p.contains("skill_install"), "{preset:?} {external}:\n{p}");
                 assert!(p.contains("## How you work") || p.contains("## Working in Malachite"), "{preset:?} {external}: the rest stays");
+            }
+        }
+    }
+
+    /// Pragma adds one block at the very end and changes nothing before it (the cached prefix).
+    #[test]
+    fn pragma_is_one_block_after_an_unchanged_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        let on = PromptOptions { pragma: Some(mlc_protocol::PragmaTurn { max_parallel: 5, worker: None }), ..Default::default() };
+        for preset in ALL {
+            for external in [false, true] {
+                let build = |o: &PromptOptions| if external { external_prompt(preset, &c, o) } else { system_prompt(preset, &c, o) };
+                let (without, with) = (build(&PromptOptions::default()), build(&on));
+                assert!(!without.contains("Pragma") && !without.contains("run_workflow"), "{preset:?} {external}");
+                let block = with.strip_prefix(&without).unwrap_or_else(|| panic!("{preset:?} {external}: the prompt before the block changed"));
+                assert!(block.starts_with("\n\n## Pragma: you run swarms\n") && block.contains("Up to 5 run at once"), "{block}");
+                assert_eq!(block.contains("`mcp__malachite__run_workflow`"), external);
+                assert_eq!(block.contains("never your built-in sub-agents"), external);
+                assert!(!block.contains("{{") && !block.contains("@@"), "{block}");
+                assert!(estimate_tokens(block) <= 620, "{} tokens", estimate_tokens(block));
             }
         }
     }

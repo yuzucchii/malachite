@@ -273,6 +273,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
         skills: offered("skill_load"),
         media: offered("send_media"),
         project_root: core.env.project_root(&ctx0).await.map(|p| p.display().to_string()),
+        pragma: eff.pragma.clone(),
         ..Default::default()
     };
     let skills_on = prompt_opts.skills && !coordinator;
@@ -338,7 +339,7 @@ pub(crate) async fn run_turn(core: &Core, st: &mut ChatState, input: UserInput, 
             system,
             turns: st.transcript.clone(),
             tools: tools.clone(),
-            reasoning_effort: effort.clone(),
+            reasoning_effort: mlc_protocol::reasoning::request_effort(effort.as_deref()).map(str::to_string),
             max_output_tokens: None,
             session_key: session_key.clone(),
             extras: mlc_llm::ChatExtras { speed: eff.speed, key: eff.key.clone(), route: eff.route.clone(), cache: true },

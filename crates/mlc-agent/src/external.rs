@@ -122,6 +122,7 @@ impl ExternalState {
             // One line on what the model can do with its own tools (Read, WebSearch, WebFetch) and Malachite's. Fixed
             // with the rest of the prompt when the session starts.
             capabilities: eff.capabilities.clone(),
+            pragma: eff.pragma.clone(),
         };
         let mut append = if is_coordinator(&ctx) {
             // The Chordinator's role prompt (user-editable file) replaces the worker prompt.
@@ -159,7 +160,7 @@ impl ExternalState {
             agent_id: ctx.agent.to_string(),
             daemon_socket: core.env.daemon_socket(),
             mlc_binary: core.env.mlc_binary(),
-            reasoning_effort: effort,
+            reasoning_effort: mlc_protocol::reasoning::request_effort(effort.as_deref()).map(str::to_string),
             env,
             extra_write_paths,
             disallowed_tools: if coordinator {

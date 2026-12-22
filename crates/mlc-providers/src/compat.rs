@@ -201,7 +201,7 @@ impl OpenAiCompatChat {
             // A model with no listed levels would reject the parameter.
             return None;
         }
-        if self.send_reasoning_effort { req.reasoning_effort.clone() } else { None }
+        if self.send_reasoning_effort { mlc_protocol::reasoning::request_effort(req.reasoning_effort.as_deref()).map(str::to_string) } else { None }
     }
 
     async fn send(&self, cred: &Credential, body: &Value) -> LlmResult<reqwest::Response> {
@@ -273,7 +273,7 @@ pub fn level_to_send(caps: &ReasoningCaps, requested: Option<&str>) -> Option<St
 
 /// Builds the chat/completions request body; `send_reasoning_effort` passes the request's level through as is.
 pub fn build_request_body(req: &ChatRequest, send_reasoning_effort: bool) -> Value {
-    build_request_body_with_effort(req, if send_reasoning_effort { req.reasoning_effort.as_deref() } else { None })
+    build_request_body_with_effort(req, if send_reasoning_effort { mlc_protocol::reasoning::request_effort(req.reasoning_effort.as_deref()) } else { None })
 }
 
 /// Like [`build_request_body`] with the `reasoning_effort` value already decided (see [`level_to_send`]).

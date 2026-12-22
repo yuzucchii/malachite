@@ -403,6 +403,8 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
                 crate::capabilities::check_setting(core, &key, &value).await.map_err(RpcError::bad_request)?;
                 // Autonomy §5.1, §5.6: approval timeouts, the detach wait and plan pre-approval.
                 crate::approvals::check_setting(&key, &value).map_err(RpcError::bad_request)?;
+                // pragma.md §2: the workers' model and how many run at once.
+                mlc_protocol::pragma::check_setting(&key, &value).map_err(RpcError::bad_request)?;
                 // gemini.md §5: the Google sign-in's project and locations.
                 crate::google::check_setting(&key, &value).map_err(RpcError::bad_request)?;
                 core.store.set_setting(&key, &value)?;

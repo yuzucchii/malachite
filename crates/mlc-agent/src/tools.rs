@@ -300,7 +300,13 @@ pub fn agent_tool_defs_for(env: &dyn AgentEnv, ctx: &AgentCtx, for_external: boo
         // `goal_done` only while the agent has an active goal (docs/specs/autonomy.md §3.3). The env answers that
         // without waiting; one that would wait is taken as "has a goal" (running it without one says so).
         let has_goal = futures::FutureExt::now_or_never(goal::offered(env, ctx)).unwrap_or(true);
-        return agent_tool_defs(env, for_external).into_iter().filter(|d| has_goal || !GOAL_TOOLS.contains(&d.name.as_str())).collect();
+        // The workflow tools only where they work: an agent on Pragma (docs/specs/pragma.md §3).
+        let workflows = env.workflows_offered(ctx);
+        return agent_tool_defs(env, for_external)
+            .into_iter()
+            .filter(|d| has_goal || !GOAL_TOOLS.contains(&d.name.as_str()))
+            .filter(|d| workflows || !workflow::WORKFLOW_TOOLS.contains(&d.name.as_str()))
+            .collect();
     }
     let mut defs: Vec<ToolDef> = tool_defs(false)
         .into_iter()

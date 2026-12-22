@@ -41,6 +41,9 @@ pub struct PromptOptions {
     /// one line (docs/specs/capabilities.md §4) and leave out the tool list when the model cannot call tools. `None`:
     /// unknown, nothing is said. The chat loop's prompt cache fills it from the turn's tuning when it is `None` here.
     pub capabilities: Option<ResolvedCapabilities>,
+    /// The agent is on Pragma ([`mlc_protocol::EffectiveTuning::pragma`]): the preset prompts end with the swarming
+    /// instructions (docs/specs/pragma.md §3). `None`: the prompt is byte for byte what it is without Pragma.
+    pub pragma: Option<mlc_protocol::PragmaTurn>,
 }
 
 /// "Tasks" section: agents are persistent; `finish_task` closes one task.

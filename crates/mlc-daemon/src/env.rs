@@ -363,6 +363,7 @@ impl AgentEnv for DaemonEnv {
     async fn ask_child(&self, ctx: &AgentCtx, req: mlc_protocol::AskChild) -> Result<mlc_protocol::ChildReport> { crate::spawn::ask_child(&self.core, ctx, req).await }
     async fn children(&self, ctx: &AgentCtx) -> Result<Vec<ChildInfo>> { crate::spawn::children(&self.core, ctx).await }
     async fn fire_child(&self, ctx: &AgentCtx, child: &str, reason: &str) -> Result<ChildInfo> { crate::fire::fire_child(&self.core, ctx, child, reason).await }
+    fn workflows_offered(&self, ctx: &AgentCtx) -> bool { crate::workflow::offered(&self.core, ctx) }
     async fn start_workflow(&self, ctx: &AgentCtx, spec: WorkflowSpec) -> Result<WorkflowStatus> { crate::workflow::start_workflow(&self.core, ctx, spec).await }
     async fn workflows(&self, ctx: &AgentCtx) -> Result<Vec<WorkflowStatus>> { crate::workflow::workflows(&self.core, ctx).await }
     async fn cancel_workflow(&self, ctx: &AgentCtx, id: &str) -> Result<()> { crate::workflow::cancel_workflow(&self.core, ctx, id).await }

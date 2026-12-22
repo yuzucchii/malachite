@@ -927,7 +927,7 @@ fn thinking_config(facts: &Facts, requested: Option<&str>, max_output: Option<u3
     if !caps.supported && generation < (2, 5) {
         return None;
     }
-    let requested = requested.map(str::trim).filter(|r| !r.is_empty());
+    let requested = mlc_protocol::reasoning::request_effort(requested).map(str::trim).filter(|r| !r.is_empty());
     let (enabled, effort, can_disable) = if caps.supported {
         let r = caps.resolve(requested);
         (r.enabled, r.effort, caps.can_disable)

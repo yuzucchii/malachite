@@ -66,6 +66,7 @@ mod search; // providers §10: web search and fetch
 mod server;
 mod subzero;
 mod system;
+mod pragma; // who may be on Pragma, and the model of its workers
 mod tuning; // providers §5, §7: effort, presets, per-agent tuning
 mod updates; // updates §8: the update service
 #[doc(hidden)] pub mod usage; // usage §3-§5: the book, spend, holds, caps (public for the tests' clock and hold hooks)

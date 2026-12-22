@@ -591,7 +591,7 @@ mod tests {
         async fn commit(&self, _: &AgentCtx, _: &str) -> anyhow::Result<Option<mlc_protocol::ChangesetInfo>> { Ok(None) }
         async fn delete_file(&self, _: &AgentCtx, _: &str) -> anyhow::Result<()> { Ok(()) }
         async fn ask_child(&self, _: &AgentCtx, _: AskChild) -> anyhow::Result<ChildReport> {
-            let child = ChildInfo { agent: mlc_protocol::AgentId::new(), name: "painter".into(), provider: "google-vertex".into(), model: "gemini-3.1-flash-image".into(), status: "idle".into(), summary: None };
+            let child = ChildInfo { agent: mlc_protocol::AgentId::new(), name: "painter".into(), provider: "google-vertex".into(), model: "gemini-3.1-flash-image".into(), status: "idle".into(), summary: None, note: None };
             let files = (1..=5)
                 .map(|i| SavedFile { path: format!("out/e-v{i}.png"), mime: "image/png".into(), size: 10, width: 8, height: 8, alpha: Some(false), raw_path: None })
                 .collect();

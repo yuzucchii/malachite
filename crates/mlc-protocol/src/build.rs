@@ -55,7 +55,6 @@ pub mod caps {
     pub const AGENTS_TUNING_V1: &str = "agents.tuning.v1";
     /// An editable soul for every agent.
     pub const SOULS_V1: &str = "souls.v1";
-    /// Workflows: phases (waves) of agents with a purpose and a goal each.
     /// Humans commit to the version control themselves (`mlc vcs commit -m`).
     pub const VCS_HUMAN_V1: &str = "vcs.human.v1";
 
@@ -98,20 +97,26 @@ pub mod caps {
     /// fix of the API-disabled 403 with their own Google sign-in.
     pub const GOOGLE_ENABLE_API_V1: &str = "google-enable-api.v1";
 
+    /// Pragma and the workflow engine (docs/specs/pragma.md): `reasoning_effort = "pragma"` is stored and works,
+    /// `StartWorkflow` / `ListWorkflows` / `CancelWorkflow` answer, `WorkflowStatus::waiting`. A UI without it in the
+    /// daemon hides the Pragma stop; `Event::WorkflowChanged` is sent only to clients whose `Hello` lists it.
+    pub const PRAGMA_V1: &str = "pragma.v1";
+
     /// Everything mlcd provides.
     pub const DAEMON: &[&str] = &[
         BUILD_INFO, MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, QUIESCE, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1, SKILLS_V1, PLAN_V1, MEDIA_V1,
         CAPABILITIES_V1, USAGE_V1, CHILDREN_ASK_V1, MEDIA_CUTOUT, WATCH_V1, POLICY_EDIT_V1, APPROVALS_TIMEOUT_V1, GOOGLE_SIGNIN_V1,
-        ADK_AGENTS_V1, GOOGLE_ENABLE_API_V1,
+        ADK_AGENTS_V1, GOOGLE_ENABLE_API_V1, PRAGMA_V1,
     ];
     /// Everything sub-zero provides (in its `Hello`).
     pub const SUBZERO: &[&str] = &[SCHEDULE_ONCE_V1];
     /// What the GUI uses (it hides a feature when the daemon lacks the capability).
     pub const UI_WANTS: &[&str] = &[
         MANAGE_V1, CHANNEL_ICONS, UPDATES_V1, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, CAPABILITIES_V1, USAGE_V1, WATCH_V1, POLICY_EDIT_V1, APPROVALS_TIMEOUT_V1,
+        PRAGMA_V1,
     ];
     /// What the CLI uses.
-    pub const CLI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1, CAPABILITIES_V1, USAGE_V1];
+    pub const CLI_WANTS: &[&str] = &[MANAGE_V1, CHANNEL_ICONS, PROVIDERS_V1, AGENTS_TUNING_V1, SOULS_V1, VCS_HUMAN_V1, CAPABILITIES_V1, USAGE_V1, PRAGMA_V1];
 
     /// What a capability is, in words for a person (`None`: not one this build knows). The id stays in the
     /// message beside it: it is what a bug report and a search need.
@@ -140,6 +145,7 @@ pub mod caps {
             GOOGLE_SIGNIN_V1 => "Google sign-in for Gemini",
             ADK_AGENTS_V1 => "agents run by Google's ADK",
             GOOGLE_ENABLE_API_V1 => "turning the Vertex AI API on",
+            PRAGMA_V1 => "Pragma and swarms in phases",
             _ => return None,
         })
     }

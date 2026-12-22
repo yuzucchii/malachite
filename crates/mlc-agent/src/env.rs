@@ -503,6 +503,10 @@ pub trait AgentEnv: Send + Sync + 'static {
     /// Let go of a child (`child` is `@name`). Only the parent may.
     async fn fire_child(&self, _ctx: &AgentCtx, _child: &str, _reason: &str) -> Result<ChildInfo> { Err(anyhow::anyhow!("firing agents is not available here")) }
 
+    /// Offer the workflow tools to `ctx.agent`? The daemon says yes while the agent is on Pragma, and while a workflow
+    /// it started still runs (so that it can look at it and stop it). Answered without waiting. Default: no.
+    fn workflows_offered(&self, _ctx: &AgentCtx) -> bool { false }
+
     /// Start a workflow in `ctx.agent`'s project (`run_workflow`): phases of focused tasks, one agent each. The daemon
     /// validates the spec ([`WorkflowSpec::validate`]) and enforces the limits.
     async fn start_workflow(&self, _ctx: &AgentCtx, _spec: WorkflowSpec) -> Result<WorkflowStatus> { Err(anyhow::anyhow!("workflows are not available here")) }

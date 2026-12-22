@@ -58,6 +58,7 @@ pub mod mention;
 pub mod merge;
 pub mod model;
 pub mod paths;
+pub mod pragma;
 pub mod providers;
 pub mod reasoning;
 pub mod routing;
@@ -103,6 +104,7 @@ pub use capability::{
 };
 pub use manage::{AgentPatch, ForkResult};
 pub use keys::{CatalogSource, CatalogStatus, DetectedKey, ImportReport, KeyCheck, KeyId, KeySlot, KeySource, ProviderKeys, ProviderState, Reach};
+pub use pragma::{PRAGMA, PragmaSettings, PragmaTurn, WorkflowRole, is_pragma};
 pub use providers::{ProviderEntry, ProviderKind};
 pub use reasoning::{FastCaps, FastKind, ModelCaps, ModelPrice, ReasoningCaps};
 pub use tuning::{
@@ -110,7 +112,7 @@ pub use tuning::{
     RoutePin, SavedFile, SpawnChild, SpawnLimits, Speed, StoredSummary, WebAvail,
 };
 pub use workflow::{
-    OnFailure, PhaseSpec, PhaseState, PhaseStatus, TaskSpec, TaskState, TaskStatus, WorkflowId, WorkflowSpec, WorkflowState, WorkflowStatus,
+    OnFailure, PhaseSpec, PhaseState, PhaseStatus, TaskSpec, TaskState, TaskStatus, WaitKind, WorkflowId, WorkflowSpec, WorkflowState, WorkflowStatus, WorkflowWait,
 };
 pub use web::{FetchRequest, FetchedPage, SearchHit, SearchQuery, SearchResults, WebSource};
 pub use mention::{MentionOutcome, MentionedBy, PostResult};

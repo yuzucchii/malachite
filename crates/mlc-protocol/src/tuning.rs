@@ -7,6 +7,7 @@
 
 use crate::capability::ResolvedCapabilities;
 use crate::ids::AgentId;
+use crate::pragma::{PragmaTurn, WorkflowRole};
 use crate::usage::{AgentSpend, UsageHold};
 use crate::Millis;
 use serde::{Deserialize, Serialize};
@@ -385,6 +386,10 @@ pub struct ChildInfo {
     pub status: String,
     #[serde(default)]
     pub summary: Option<String>,
+    /// Something the parent should know about how its request was carried out ("the owner chose the workers' model: …").
+    /// Additive: older daemons leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 // ──────────────────────────── what the daemon resolves ────────────────────────
@@ -419,6 +424,10 @@ pub struct EffectiveTuning {
     /// `None` = unknown: filter nothing. Additive: older daemons leave it out.
     #[serde(default)]
     pub capabilities: Option<ResolvedCapabilities>,
+    /// The agent is on Pragma and it works for it now (docs/specs/pragma.md §3): its prompt gets the swarming
+    /// instructions and it is offered the workflow tools. Additive: older daemons leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pragma: Option<PragmaTurn>,
 }
 
 impl Default for EffectiveTuning {
@@ -435,6 +444,7 @@ impl Default for EffectiveTuning {
             key: None,
             route: None,
             capabilities: None,
+            pragma: None,
         }
     }
 }
@@ -495,6 +505,9 @@ pub struct AgentMeta {
     /// What it has spent. Left out of the JSON while nothing is recorded.
     #[serde(default, skip_serializing_if = "AgentSpend::is_zero")]
     pub spend: AgentSpend,
+    /// The workflow task this agent was started for (docs/specs/pragma.md §4). Left out of the JSON when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<WorkflowRole>,
 }
 
 // ───────────────────────────────── settings ───────────────────────────────────
@@ -511,6 +524,13 @@ pub mod settings {
     pub const SPAWN_MAX_DEPTH: &str = "agents.spawn.max_depth";
     pub const SPAWN_MAX_CHILDREN: &str = "agents.spawn.max_children";
     pub const SPAWN_MAX_LIVE: &str = "agents.spawn.max_live";
+    /// The model Pragma's workers run on: `null` or unset = a copy of the orchestrator's own provider and model;
+    /// else `{"provider": <ProviderId>, "model": "<id>"}` (docs/specs/pragma.md §2; `crate::pragma::worker_model`).
+    pub const PRAGMA_MODEL: &str = "agents.pragma.model";
+    /// Workers of one workflow that run at once: 1..=16, default 8 (`crate::pragma::parallel`).
+    pub const PRAGMA_MAX_PARALLEL: &str = "agents.pragma.max_parallel";
+    /// The GUI asks before an agent goes to Pragma: `true` (default when unset) or `false` ("Don't ask again").
+    pub const PRAGMA_ASK: &str = "ui.pragma.ask";
     /// `"daily" | "off"`: refresh of the OpenRouter catalogs (public, anonymous).
     pub const CATALOG_REFRESH: &str = "catalog.refresh";
     /// `"brave" | "firecrawl" | "auto"`: which search provider `web_search` prefers.
@@ -730,7 +750,7 @@ mod tests {
 
     #[test]
     fn a_child_report_round_trips_and_minimal_json_parses() {
-        let child = ChildInfo { agent: AgentId::new(), name: "painter".into(), provider: "google-vertex".into(), model: "gemini-3.1-flash-image".into(), status: "idle".into(), summary: None };
+        let child = ChildInfo { agent: AgentId::new(), name: "painter".into(), provider: "google-vertex".into(), model: "gemini-3.1-flash-image".into(), status: "idle".into(), summary: None, note: None };
         let r = ChildReport {
             child: child.clone(),
             request: 2,
