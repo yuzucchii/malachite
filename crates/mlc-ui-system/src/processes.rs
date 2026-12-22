@@ -765,7 +765,7 @@ impl ProcessesWidget {
                     .items_center()
                     .gap(px(6.))
                     .child(match &e.error {
-                        Some(err) => div().flex_1().min_w_0().text_size(t.metrics.text_xs).text_color(c.danger).child(err.clone()),
+                        Some(err) => div().flex_1().min_w_0().text_size(t.metrics.text_xs).text_color(c.danger).child(mlc_ui_kit::select::words("promote-error", err.clone())),
                         None => div()
                             .flex_1()
                             .min_w_0()

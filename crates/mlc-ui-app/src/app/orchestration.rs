@@ -566,7 +566,7 @@ impl Render for Orchestration {
                         .gap(px(10.))
                         .child(self.prompt.clone())
                         .when_some(self.error.clone(), |d, error| {
-                            d.child(div().id("route-error").role(Role::Alert).text_color(c.danger).text_size(t.metrics.text_sm).child(error))
+                            d.child(div().id("route-error").role(Role::Alert).text_color(c.danger).text_size(t.metrics.text_sm).child(mlc_ui_kit::select::words("text", error)))
                         })
                         .child(
                             row().justify_between().child(caption(keys::label("secondary-enter"))).child(

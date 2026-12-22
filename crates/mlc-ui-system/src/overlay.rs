@@ -252,7 +252,7 @@ impl Render for SystemOverlay {
                             .text_size(t.metrics.text_xs)
                             .text_color(c.danger)
                             .child(glyph(icons::WARNING, px(14.)))
-                            .child(div().flex_1().min_w_0().child(e)),
+                            .child(div().flex_1().min_w_0().child(mlc_ui_kit::select::words("overlay-error", e))),
                     )
                 })
                 .child(

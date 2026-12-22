@@ -3,16 +3,20 @@
 use std::ops::Range;
 
 use gpui::SharedString;
-use mlc_ui_kit::{SyntaxSpan, SyntaxToken, fence_language, highlight};
+use mlc_ui_kit::{SyntaxSpan, SyntaxToken, fence_language, highlight, select::Piece};
 
-/// Shown characters of one line (bytes, cut on a character boundary); the
-/// copy actions still use the whole text.
+/// Shown characters of one line (bytes, cut on a character boundary); what is
+/// copied is the whole line.
 const LINE_BYTES: usize = 2000;
 
 /// A line's highlight spans (byte ranges into the shown line).
 pub(super) type Spans = Vec<(Range<usize>, SyntaxToken)>;
 
 pub(super) struct Code {
+    /// The file as it is, for every way to copy it.
+    pub source: SharedString,
+    source_lines: Vec<Range<usize>>,
+    /// The file as it is shown, tabs expanded.
     pub text: SharedString,
     pub lines: Vec<Range<usize>>,
     spans: Vec<SyntaxSpan>,
@@ -24,22 +28,18 @@ pub(super) struct Code {
 
 impl Code {
     pub fn new(path: &str, text: String, truncated: bool, size: u64) -> Code {
-        let text = if text.contains('\t') { text.replace('\t', "    ") } else { text };
+        let source = SharedString::from(text);
+        let text = if source.contains('\t') { source.replace('\t', "    ").into() } else { source.clone() };
         let spans = highlight(&text, fence_language(path));
-        let mut lines = Vec::new();
-        let mut start = 0;
-        for (i, b) in text.bytes().enumerate() {
-            if b == b'\n' {
-                let end = if i > start && text.as_bytes()[i - 1] == b'\r' { i - 1 } else { i };
-                lines.push(start..end);
-                start = i + 1;
-            }
-        }
-        if start < text.len() || lines.is_empty() {
-            lines.push(start..text.len());
-        }
+        let (source_lines, lines) = (line_ranges(&source), line_ranges(&text));
         let widest = lines.iter().enumerate().max_by_key(|(_, r)| r.len().min(LINE_BYTES)).map_or(0, |(i, _)| i);
-        Code { text: text.into(), lines, spans, widest, truncated, size }
+        Code { source, source_lines, text, lines, spans, widest, truncated, size }
+    }
+
+    /// Line `ix`, drawn as `shown`, as a text that is copied as it is in the file.
+    pub fn piece(&self, ix: usize, shown: &str) -> Piece {
+        let source = self.source_lines.get(ix).map_or("", |range| &self.source[range.clone()]);
+        Piece::code(if shown.is_empty() { " ".to_owned() } else { shown.to_owned() }).source(source.to_owned())
     }
 
     /// Line `ix` as shown (cut when overlong) and its spans relative to it.
@@ -64,6 +64,23 @@ impl Code {
             .collect();
         Some((&self.text[range.start..end], spans))
     }
+}
+
+/// The lines of `text`, without their ends (`\n`, `\r\n`); at least one.
+fn line_ranges(text: &str) -> Vec<Range<usize>> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for (i, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            let end = if i > start && text.as_bytes()[i - 1] == b'\r' { i - 1 } else { i };
+            lines.push(start..end);
+            start = i + 1;
+        }
+    }
+    if start < text.len() || lines.is_empty() {
+        lines.push(start..text.len());
+    }
+    lines
 }
 
 #[cfg(test)]

@@ -31,6 +31,7 @@
 //! * [`Terminal::shutdown`] — `MalachiteRoot::shutdown` (app quit) calls it.
 //! * `MalachiteRoot::{open_terminal, new_terminal, toggle_terminal}` below.
 mod runner;
+mod select;
 mod session;
 mod shell;
 mod state;
@@ -674,16 +675,15 @@ impl Terminal {
             Kind::Err => c.danger,
             Kind::Note => c.text_muted,
         };
-        let text: SharedString = if line.text.is_empty() { " ".into() } else { line.text };
-        div()
+        let row = div()
             .h(t.metrics.text_sm + px(7.))
             .flex()
             .items_center()
             .pr(px(12.))
             .whitespace_nowrap()
             .text_color(color)
-            .child(text)
-            .into_any_element()
+            .child(Self::line_text(&line));
+        self.selectable_line(ix, row)
     }
 }
 
@@ -1024,13 +1024,14 @@ impl Render for Terminal {
         };
         let rows = shell.session.rows();
         let widest = self.widest.and_then(|(_, _, widest)| widest);
-        let output = div().flex_1().min_h_0().min_w_0().font_family(t.fonts.mono.clone()).child(
+        let output = div().flex_1().min_h_0().min_w_0().font_family(t.fonts.mono.clone()).child(self.selectable_output(
             uniform_list("terminal-output", rows, cx.processor(|this, range: std::ops::Range<usize>, _, cx| range.map(|ix| this.render_row(ix, cx)).collect::<Vec<_>>()))
                 .guard_scroll(&self.list)
                 .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
                 .with_width_from_item(widest)
                 .size_full(),
-        );
+            cx,
+        ));
         let command = div()
             .flex()
             .flex_none()

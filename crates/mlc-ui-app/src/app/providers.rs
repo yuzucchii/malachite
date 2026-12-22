@@ -1156,7 +1156,7 @@ impl Render for KeysPage {
                         .flex_none()
                         .text_size(t.metrics.text_sm)
                         .text_color(c.danger)
-                        .child(e),
+                        .child(mlc_ui_kit::select::words("text", e)),
                 )
             })
             .child(tagged("keys:search", div().w_full().child(self.search.clone())).w_full())

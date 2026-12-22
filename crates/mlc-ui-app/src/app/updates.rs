@@ -947,7 +947,7 @@ impl MalachiteRoot {
             .text_size(t.metrics.text_sm)
             .text_color(t.colors.danger)
             .child(glyph(ic::WARNING).text_size(px(16.)))
-            .child(div().flex_1().min_w_0().child(text))
+            .child(div().flex_1().min_w_0().child(mlc_ui_kit::select::words(selector, text)))
     }
 
     /// The notes of a release, with what it changes.

@@ -727,7 +727,7 @@ impl SkillsPanel {
             )
             .child(match (running, error) {
                 (true, _) => Spinner::new("skill-install").label("Cloning and scanning. Nothing from it runs.").into_any_element(),
-                (_, Some(e)) => div().text_size(t.metrics.text_sm).text_color(c.danger).child(format!("Could not add it: {e}")).into_any_element(),
+                (_, Some(e)) => div().text_size(t.metrics.text_sm).text_color(c.danger).child(mlc_ui_kit::select::words("skill-install-error", format!("Could not add it: {e}"))).into_any_element(),
                 _ => div()
                     .text_size(t.metrics.text_xs)
                     .text_color(if hint_bad { c.danger } else { c.text_muted })
@@ -1013,7 +1013,7 @@ impl SkillsPanel {
             );
         }
         if let Some(why) = entry.reason.clone().filter(|_| matches!(entry.state, SkillState::Blocked | SkillState::Denied)) {
-            view = view.child(div().text_size(t.metrics.text_sm).text_color(c.danger).child(why));
+            view = view.child(div().text_size(t.metrics.text_sm).text_color(c.danger).child(mlc_ui_kit::select::words("skill-reason", why)));
         }
 
         // The decision: the whole bundle is on screen before the buttons.

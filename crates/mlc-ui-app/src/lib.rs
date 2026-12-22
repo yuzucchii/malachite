@@ -82,6 +82,7 @@ fn install_globals(cx: &mut App) {
     cx.set_global(ControlMenu(std::rc::Rc::new(|control, position, window, cx| match control {
         Control::Editor => app::show_context_menu(Surface::Editor, position, window, cx),
         Control::Code(text, diff) => app::show_context_menu(Surface::Code(text, diff), position, window, cx),
+        Control::Text => app::show_context_menu(Surface::Text, position, window, cx),
         // Raised while the dock is being updated: open the menu afterwards.
         Control::Tab => window.defer(cx, move |window, cx| app::show_context_menu(Surface::Tab, position, window, cx)),
     })));

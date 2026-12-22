@@ -575,3 +575,30 @@ fn a_restored_terminal_has_its_history_and_touches_nothing_until_submit(cx: &mut
     assert_eq!(now["sessions"][0]["history"], json!(["cargo test", "ls"]));
     assert_eq!(now["sessions"][0]["cwd"], json!(gone.display().to_string()));
 }
+
+/// Output is selected and copied; the selection stays on its lines while more come in and old ones go.
+#[gpui::test]
+fn output_can_be_copied(cx: &mut TestAppContext) {
+    use mlc_ui_kit::select::probe::*;
+    let source = TestSource::new("mock", |_| None);
+    let store = init_store(source, cx);
+    let id = project(&store, "malachite", cx);
+    let (terminal, cx) = open(&store, id, cx);
+    let stream = |cx: &mut VisualTestContext, text: String| {
+        terminal.update(cx, |t, cx| {
+            t.shells.get_mut(&id).unwrap().session.stream(&text, false);
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    stream(cx, "first line\n\n  third li".into());
+    let (from, to) = (before(cx, "line"), behind(cx, "third li"));
+    drag(cx, from, to);
+    assert_eq!(copied(cx), "line\n\n  third li");
+    stream(cx, "ne\n".into());
+    assert_eq!(copied(cx), "line\n\n  third li", "the open line goes on");
+    stream(cx, (0..session::LINE_LIMIT - 4).map(|i| format!("more {i}\n")).collect());
+    assert_eq!(copied(cx), "line\n\n  third li");
+    stream(cx, "x\ny\nz\n".into());
+    assert_eq!(copied(cx), "", "its first line is gone");
+}

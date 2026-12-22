@@ -479,3 +479,32 @@ fn open_in_terminal_is_off_on_a_branch(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
 }
+
+/// The lines of a previewed file are selected and copied as they are in the file: tabs, the end of a line that is shown
+/// cut, lines that are not on screen, no line numbers.
+#[gpui::test]
+fn a_file_is_copied_as_it_is(cx: &mut TestAppContext) {
+    use mlc_ui_kit::select::probe::*;
+    let long = "x".repeat(5000);
+    let file: String = format!("fn first() {{\n\tlet a = 1;\n\n}}\n// {long}\n") + &(0..200).map(|i| format!("\tline {i}\n")).collect::<String>();
+    let answer = file.clone();
+    let source = TestSource::new("mock", move |request| match request {
+        Request::ReadFile { path, .. } => Some(Ok(Response::FileContents(FileContents { path: path.clone(), branch: None, text: Some(answer.clone()), size: 10, truncated: false }))),
+        _ => None,
+    });
+    let store = init_store(source, cx);
+    let id = project(&store, "malachite", cx);
+    let (explorer, cx) = open(&store, json!({ "category": id.to_string() }), cx);
+    explorer.update(cx, |e, cx| e.open_preview("src/a.rs".into(), None, cx));
+    pump_view(cx, |cx| explorer.read_with(cx, |e, _| e.preview.as_ref().is_some_and(|p| matches!(p.body, Body::Text(_)))));
+    let (from, to) = (before(cx, "first"), behind(cx, "let"));
+    drag(cx, from, to);
+    assert_eq!(copied(cx), "first() {\n\tlet");
+    // The number belongs to its line.
+    let line = place(cx, "let a");
+    clicks(cx, gpui::point(px(30.), line.center().y), 3);
+    assert_eq!(copied(cx), "\tlet a = 1;");
+    clicks(cx, line.center(), 1);
+    press(cx, "a");
+    assert_eq!(copied(cx), file.trim_end_matches('\n'));
+}
