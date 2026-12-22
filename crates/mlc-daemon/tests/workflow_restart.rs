@@ -714,7 +714,7 @@ async fn decide(r: &Rig) {
     let theirs = r.file(m[0].from.as_deref().unwrap(), "notes/shared.md").await;
     let first = if theirs.as_deref() == Some("clash-a\n") { "clash-b\n" } else { "clash-a\n" };
     assert_eq!(r.file(&r.boss().branch, "notes/shared.md").await.as_deref(), Some(first), "nothing moved without a decision");
-    r.tool("resolve_conflict", json!({"merge": m[0].id, "path": "notes/shared.md", "pick": if first == "clash-a\n" { "incoming" } else { "current" }, "why": "the second one is complete"})).await;
+    r.tool("resolve_conflict", json!({"merge": m[0].id, "path": "notes/shared.md", "pick": if first == "clash-a\n" { "incoming" } else { "target" }, "why": "the second one is complete"})).await;
     r.tool("finish_merge", json!({"merge": m[0].id})).await;
 }
 
