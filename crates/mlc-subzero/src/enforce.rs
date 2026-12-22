@@ -147,6 +147,23 @@ impl<E: Effects> Enforcer<E> {
         }
     }
 
+    /// Lower the priority of a process and go no further, however long this lasts. When it then breaks a limit that
+    /// does end processes ([`escalate`](Self::escalate)), its grace begins there: every call here restarts it.
+    pub fn hold_back(&mut self, key: ProcKey, now: Millis) -> Option<EnforceAction> {
+        match self.stages.get_mut(&key) {
+            None => {
+                self.effects.deprioritize(key);
+                self.stages.insert(key, Stage::Deprioritized { since: now });
+                Some(EnforceAction::Deprioritize)
+            }
+            Some(Stage::Deprioritized { since }) => {
+                *since = now;
+                None
+            }
+            Some(Stage::Terminating { .. } | Stage::Killed { .. }) => None,
+        }
+    }
+
     /// The process is back under budget: restore priority, forget its state.
     ///
     /// No-op once TERM has been sent (the termination runs to completion) or
@@ -278,6 +295,27 @@ mod tests {
         e.forget(&key);
         assert_eq!(e.stage(&key), None);
         assert_eq!(e.tracked(), 0);
+    }
+
+    #[test]
+    fn a_process_that_is_held_back_is_never_ended_for_it() {
+        let mut e = enforcer();
+        let key = k(13);
+        assert_eq!(e.hold_back(key, T0), Some(EnforceAction::Deprioritize));
+        for m in 1..200 {
+            assert_eq!(e.hold_back(key, T0 + m * 5_000), None);
+        }
+        assert!(e.tick(T0 + 1_000_000).is_empty());
+        assert_eq!(e.stage(&key), Some(ProcState::Deprioritized));
+        // A real limit is broken now: its grace begins here, not when it was first held back.
+        let t = T0 + 995_000;
+        assert_eq!(e.escalate(key, 13, t + 1_000), None);
+        assert_eq!(e.escalate(key, 13, t + 19_999), None);
+        assert_eq!(e.escalate(key, 13, t + 20_000), Some(EnforceAction::Term));
+        // On its way out: holding it back changes nothing, and it ends as announced.
+        assert_eq!(e.hold_back(key, t + 21_000), None);
+        assert_eq!(e.tick(t + 25_000), vec![(key, EnforceAction::Kill)]);
+        assert_eq!(e.effects.0, vec![Ev::Bg(13), Ev::Term(13, 13), Ev::Kill(13, 13)]);
     }
 
     #[test]
