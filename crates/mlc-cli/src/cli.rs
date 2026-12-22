@@ -477,8 +477,42 @@ pub enum WorkflowCmd {
     },
     /// Workflows with their phase and progress (of one project, or all).
     Ls { project: Option<String> },
-    /// One workflow: every phase and task with its state, agent, effort and summary, and what it waits for.
-    Show { id: String },
+    /// One workflow: what waits for you, why it pauses or runs fewer agents, its phases and tasks, what reviews found.
+    Show {
+        id: String,
+        /// Every agent of a long list, and the agents that checked each task.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Hold a workflow: every agent stops where it is, nothing new starts, nothing is lost.
+    Pause { id: String },
+    /// Let a paused workflow go on where it stopped.
+    Resume { id: String },
+    /// Change how many agents run at once, or what the workflow may cost before it pauses.
+    #[command(group(clap::ArgGroup::new("limit").required(true).multiple(true).args(["at_once", "budget"])))]
+    Limit {
+        id: String,
+        /// Agents at once, at most.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u8).range(1..))]
+        at_once: Option<u8>,
+        /// Dollars it may cost on API keys ("50", "$12.50"), or "none".
+        #[arg(long, value_name = "USD|none")]
+        budget: Option<String>,
+    },
+    /// Say what becomes of a task that failed: `retry` with a fresh agent, `accept` its work as it is, or `skip` it.
+    Decide {
+        id: String,
+        /// The task, as `mlc workflow show` names it.
+        task: String,
+        #[arg(value_parser = ["retry", "accept", "skip"])]
+        answer: String,
+        /// What the next agent has to know, or why.
+        #[arg(long, default_value = "")]
+        note: String,
+        /// With `retry`: the effort of the next agent.
+        #[arg(long)]
+        effort: Option<String>,
+    },
     /// Stop a running workflow: running agents are cancelled and later phases never start.
     Cancel { id: String },
 }
