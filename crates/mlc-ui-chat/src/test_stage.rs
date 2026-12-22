@@ -57,8 +57,13 @@ impl Stage {
     }
 
     /// `room` holds `messages` (oldest first), handed out in pages as mlcd does.
-    pub fn history(&self, room: Room, messages: Vec<Message>) {
+    pub fn history(&self, room: Room, mut messages: Vec<Message>) {
+        // Stored messages are numbered in the order they came (`Message::place`).
+        messages.iter_mut().zip(1..).filter(|(m, _)| m.place.seq == 0).for_each(|(m, n)| m.place.seq = n);
         self.answer(move |request| match request {
+            Request::RoomPage { room: asked, before, limit } if *asked == room => {
+                Some(Ok(Response::RoomPage(mlc_protocol::timeline::RoomPage::of(&messages, *before, *limit as usize))))
+            }
             Request::History { room: asked, before, limit } if *asked == room => {
                 let end = before.map_or(messages.len(), |id| messages.iter().position(|m| m.id == id).unwrap_or(0));
                 Some(Ok(Response::Messages(messages[end.saturating_sub(*limit as usize)..end].to_vec())))

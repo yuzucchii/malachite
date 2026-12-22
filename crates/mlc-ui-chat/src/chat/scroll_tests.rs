@@ -785,7 +785,7 @@ fn the_top_of_the_transcript_loads_the_page_before_and_stays_where_it_is(cx: &mu
     let (pane, stage) = open(cx, 700., 600., |s| s.chatter(125));
     let chat = pane.widget.clone();
     let room = chat.read_with(pane.cx, |c, _| c.room.unwrap());
-    let older = |stage: &Stage| stage.count(|r| matches!(r, Request::History { room: asked, before: Some(_), .. } if *asked == room));
+    let older = |stage: &Stage| stage.count(|r| matches!(r, Request::RoomPage { room: asked, before: Some(_), .. } if *asked == room));
     let loaded = |cx: &mut VisualTestContext| chat.read_with(cx, |c, cx| c.store.read(cx).messages(room).len());
     assert_eq!((loaded(pane.cx), older(&stage)), (50, 0));
     let (x, y) = middle(pane.cx, TRANSCRIPT, TRANSCRIPT);
@@ -837,7 +837,7 @@ fn a_block_at_the_top_passes_the_wheel_on_and_the_page_before_is_loaded(cx: &mut
     });
     let (chat, msg) = (pane.widget.clone(), msg.unwrap());
     let room = chat.read_with(pane.cx, |c, _| c.room.unwrap());
-    let older = |stage: &Stage| stage.count(|r| matches!(r, Request::History { room: asked, before: Some(_), .. } if *asked == room));
+    let older = |stage: &Stage| stage.count(|r| matches!(r, Request::RoomPage { room: asked, before: Some(_), .. } if *asked == room));
     set_open(&chat, pane.cx, msg, 0, true);
     show_row(&chat, pane.cx, 0);
     let asked = older(&stage);
