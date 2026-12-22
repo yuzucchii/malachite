@@ -167,3 +167,30 @@ async fn answers_requests_in_flight_at_eof() {
     assert_eq!(resp["id"], 7);
     assert_eq!(resp["result"]["content"][0]["text"], "posted: bye");
 }
+
+struct Swarm;
+
+#[async_trait::async_trait]
+impl ToolHandler for Swarm {
+    async fn list_tools(&self) -> Result<Vec<ToolDef>, String> {
+        let tool = |n: &str| ToolDef { name: n.into(), description: n.into(), input_schema: json!({"type": "object"}) };
+        Ok(["commit", "run_workflow", "steer_workflow", "workflow_status"].map(tool).to_vec())
+    }
+    async fn invoke_tool(&self, _: &str, _: Value) -> Result<ToolOutput, String> { Err("not here".into()) }
+    async fn authorize(&self, _: &str, _: Value) -> Result<Authorization, String> { Err("not here".into()) }
+}
+
+/// Claude Code hides MCP tools behind its tool search when there are many: the two an agent on Pragma is taught to use are
+/// always there, and no others.
+#[tokio::test]
+async fn the_workflow_tools_are_always_loaded() {
+    let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+    let (sr, sw) = tokio::io::split(server_end);
+    let _server = tokio::spawn(mcp::serve(Arc::new(Swarm), BufReader::new(sr), sw));
+    let (cr, cw) = tokio::io::split(client_end);
+    let mut p = Peer { w: cw, r: BufReader::new(cr).lines() };
+    let list = p.call(1, "tools/list", json!({})).await;
+    let always: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().filter(|t| t["_meta"]["anthropic/alwaysLoad"] == true).map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(always, ["run_workflow", "steer_workflow"], "{list}");
+    assert!(list["result"]["tools"][0].get("_meta").is_none(), "{list}");
+}
