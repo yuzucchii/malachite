@@ -364,8 +364,10 @@ struct Live {
     rec: Mutex<Record>,
     /// Look again now.
     wake: tokio::sync::Notify,
-    /// The status changed and no client was told yet.
+    /// The status changed ([`Live::untold`]).
     news: tokio::sync::Notify,
+    /// Clients have not heard of the last change yet.
+    untold: AtomicBool,
     /// Its loop has returned.
     ended: AtomicBool,
 }
@@ -385,9 +387,10 @@ impl Live {
             }
             write(core, &r);
             if r.status != before.status {
+                self.untold.store(true, Ordering::SeqCst);
                 // Its end is told at once, and what nobody would tell any more.
                 if r.status.state != before.status.state || self.ended.load(Ordering::SeqCst) {
-                    core.publish(Event::WorkflowChanged(r.status.clone()));
+                    self.announce(core, &r);
                 } else {
                     self.news.notify_one();
                 }
@@ -396,12 +399,18 @@ impl Live {
         out
     }
 
+    /// Tell clients how it stands, unless they know. (Called under the lock: no older state after a newer one.)
+    fn announce(&self, core: &Core, r: &Record) {
+        if self.untold.swap(false, Ordering::SeqCst) {
+            core.publish(Event::WorkflowChanged(r.status.clone()));
+        }
+    }
+
     /// Tell clients of every change, the last one always, and never more often than every [`TELL`].
     async fn tell_clients(&self, core: &Core) {
         loop {
             self.news.notified().await;
-            // Under the lock: no older state after a newer one.
-            self.read(|r| core.publish(Event::WorkflowChanged(r.status.clone())));
+            self.read(|r| self.announce(core, r));
             tokio::time::sleep(TELL).await;
         }
     }
@@ -529,7 +538,7 @@ pub(crate) async fn stopped(core: &Core) {
 
 /// Register a stored workflow: from now on its workers report to it ([`takes`]).
 fn register(service: &Service, rec: Record) -> Arc<Live> {
-    let live = Arc::new(Live { id: rec.status.id.clone(), rec: Mutex::new(rec), wake: tokio::sync::Notify::new(), news: tokio::sync::Notify::new(), ended: AtomicBool::new(false) });
+    let live = Arc::new(Live { id: rec.status.id.clone(), rec: Mutex::new(rec), wake: tokio::sync::Notify::new(), news: tokio::sync::Notify::new(), untold: AtomicBool::new(false), ended: AtomicBool::new(false) });
     service.live.lock().insert(live.id.clone(), live.clone());
     live
 }
@@ -545,7 +554,7 @@ fn launch(core: &Arc<Core>, service: &Arc<Service>, live: Arc<Live>, restarted: 
             () = live.tell_clients(&core) => {}
         }
         live.ended.store(true, Ordering::SeqCst);
-        live.read(|r| core.publish(Event::WorkflowChanged(r.status.clone())));
+        live.read(|r| live.announce(&core, r));
         // Cut by the stop of mlcd it stays registered: a worker that finishes before its agent is stopped still reports
         // to it, and the next mlcd reads that.
         if !run::closing(&core) {
