@@ -802,6 +802,9 @@ pub struct TaskStatus {
     pub item: Option<String>,
     #[serde(default, skip_serializing_if = "TaskStep::is_work")]
     pub step: TaskStep,
+    /// It runs, and its agent has something to repair or to combine, but not yet a place among those that work at once.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub queued: bool,
     /// What it does or waits for right now, in words for people: "waits for `types`", "look 2 of 3", "2nd agent".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,

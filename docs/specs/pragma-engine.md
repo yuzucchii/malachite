@@ -76,26 +76,32 @@ Waiting ───────────► Running/Work ───────�
 `note` says it in words for people. `summary` and `error` in the status hold the first 300 characters (`MAX_STATUS_TEXT`),
 because the whole status goes to every client; the full report stays in the record (`Run::report`) and in the room.
 
+**Work that goes back** (a red check, findings, a conflict) waits for a place like a task that starts: `TaskStatus::queued`, shown
+as "Waiting" with the note "waits for a place, then repairs its work (1 of 2)". Its agent is told when there is one.
+
 **Settled** = ended and nobody has to decide (`TaskStatus::is_settled`). Whatever waits for a task waits until it is
-settled. A **need** is met when all of it is settled and at least one is done, or all of it was waived; it is lost when all
+settled. A **need** is met when all of it is settled and at least one is done, or all of it was waived, or it is a review or a repair the engine added; otherwise it is lost when all
 of it is settled and nothing is done. A failure travels only along needs: a task whose need is lost is `Skipped` with the
 reason. A phase in which nothing started stays `Waiting`; the phase ends `Done` when something of it is done.
 
 ## 4. What starts when
 
 `graph::settle` after every change, then `graph::ready(spec, status, hold)` in this order: checkers, then fixers and
-reviewers, then the plan in its order. Finishing begun work comes before starting new work.
+reviewers, then the plan in its order. Before all of them come agents whose work went back to them (§3). Finishing begun work
+comes before starting new work.
 
 * **Lists.** `graph::due_templates`: the task `each_from` names has ended completely. Its agents' `items` go to
   `graph::count_out`: the same thing twice is one item, no item is work done, what finds no room is named in a note. The
-  agents take the place of the template; whoever needs the template needs all of them.
+  agents take the place of the template; whoever needs the template needs all of them. A list that was never made is not an
+  empty one: when no source is done, or none of them gave a list (its result was accepted without one), the template is
+  `Skipped` and waived, with the reason. `steer_workflow` refuses new `phases` with an `each_from` on a task that is done without a list.
 * **Where a copy starts.** Workers, fixers, reviewers: the orchestrator's branch as it is at that moment. A second agent that
-  goes on from the first one's work: that branch. A checker: the branch of the work it looks at. So a task surely sees what
+  goes on from the first one's work: that branch, once what the first one had not committed is on it. A checker: the branch of the work it looks at. So a task surely sees what
   it needs, and may see other finished work; it never sees work that still runs.
 * **Hold.** Nothing of a phase that has not begun starts while an agent's `replan` is unanswered (`Questions::hold`), or
   while the orchestrator is in a turn (at most 10 minutes): the owner may just have changed the request.
-* **How many.** `min(spec, setting)` workers, or the number the owner gave this workflow, and `room()` (§10) says yes. Counted are tasks whose agent works; one that waits
-  for its check, its review or its merge takes no slot.
+* **How many.** `min(spec, setting)` workers, or the number the owner gave this workflow, and `room()` (§10) says yes. Counted are tasks whose agent works or combines; one that waits
+  for its check, its review, its merge or a place takes no slot.
 
 ## 5. Merging
 
@@ -108,7 +114,8 @@ Tasks in `Merge` go in plan order.
 3. **Conflict: whoever comes second combines, on its own branch,** because it knows its change and still has its context. The
    waiting merge is given up at once (nobody is asked), the orchestrator's branch is merged into the worker's, and the worker
    gets `swarm::conflict`. It decides the files, finishes that merge, runs its check and reports again; then `Check` runs
-   again and the merge is tried again. Other tasks go on merging meanwhile. Two rounds.
+   again and the merge is tried again. Other tasks go on merging meanwhile. Two rounds. `Run::bringing` is written before the
+   newest state is brought in: when mlcd stops before the outcome is written down, the check runs on both together all the same.
 4. After two rounds, or when the worker is gone: the merge waits for the orchestrator, as before (`merge_conflicts`,
    `finish_merge`, two reminders, then the owner). It holds up only what needs this task.
 5. Refused (not a conflict): again after 30 s and 2 minutes, then a question (`NotMerged`).
@@ -126,7 +133,7 @@ restart, a sleeping Mac, a pause, a turn that ended because its steps were used 
 | `CheckFailed`, `NoChange` | the same agent gets the output, twice (`MAX_FIXES`) | a fresh agent from the orchestrator's branch, one effort level higher, told why |
 | `Crashed` | the same agent is brought back after 20 s | a fresh agent on the same branch, told why |
 | `NoReport` | two reminders while nothing moves; "go on" as often as it gets further, 40 turns at most | the same |
-| `Silent` (20 min awake without a sign of life; 45 min in `delegate`), `Looping` (6 equal calls, no edit between) | its turn is cut and it is told what was seen | the same |
+| `Silent` (20 min awake without a sign of life; 45 min in `delegate`), `Looping` (6 equal calls, no edit between; or 6 reports that `finish_task` refused, in whatever words) | its turn is cut and it is told what was seen | the same |
 | `GaveUp` ("FAILED:"), `Refuted` (findings stand) | — | a question: a second agent would not know better |
 | `NotStarted` | again after 30 s, 2 min, 10 min | a question |
 | `NotMerged` | §5 | a question |
@@ -150,8 +157,12 @@ while the call runs (`TaskForm::check`): evidence of at least 20 characters, eve
 what a fresh agent confirmed. A refusal says what is missing, in the same turn. An agent that looks and has made no other call
 in this turn is refused: "You have not opened a file or run a command: what you report is what you saw yourself."
 
-**The ledger.** open → claimed (its author says fixed or not real) → fixed | refuted (a fresh agent says so) | open again. A
-blocker stands while it is open. The same defect in the same file is one finding; one that is found again after it was
+**The ledger.** open → claimed (its author says fixed or not real) → fixed | refuted (a fresh agent says so) | open again; or left
+out, when the task it is about is skipped, stopped or given up: it is no defect of the result, and nobody rules on it or repairs it. A
+blocker stands while it is open. A claim settles nothing: a blocker that is only claimed is never merged as proved. When
+another agent takes the task, the claims of the one before it are void, and who repairs in the place of another gets the same
+findings. The same defect in the same file is one finding, of one task: two tasks that fail alike have one each, and only who looks
+at the whole result finds one of a task again. One that is found again after it was
 settled is open again. One that was still there twice after a repair gets no more agents. 20 findings per report, 200 per
 workflow. A requirement is an item that is open until a fresh agent has seen it met.
 
@@ -160,15 +171,18 @@ workflow. A requirement is an item that is open until a fresh agent has seen it 
 Look 1: one checker per angle (default `TASK_ANGLE`), on the worker's branch, with the task, its report and the diff as
 `WORKFLOW_CHANGES.diff`. No blocker: merged. Else the **same worker** gets the evidence (`View::send_back`) and answers each
 finding; then fresh checkers of the angles that found something look again. At most `rounds` looks (3), and never an unseen
-repair at the end. Every checker failed: merged and marked "nobody could look at it".
+repair at the end. A checker failed that had to rule on a proved blocker: others look again while there are rounds and
+agents, and then it stands (§6, `Refuted`). Every checker failed and nothing was proved: merged and marked "nobody could look at
+it"; only some of them: it holds, and a note says so. A task that is retried or skipped ends the looks at its old work.
 
 ### 7.2 The whole result
 
 When every phase has ended well and something was merged, `close` adds the phase `review`: one reviewer per angle (default
 `RESULT_ANGLES`: use it like the owner; break it) and one that rules on every requirement not yet shown to be met. What stands
 goes to the phase `repair`: at most 8 fixers, grouped so that no two share a file, unmet requirements on their own. Their work
-is checked and merged like any other. Then `review-2` with new agents, until nothing stands or the rounds are used up. What
-still stands heads the report as OPEN.
+is checked and merged like any other. Then `review-2` with new agents, until nothing stands or the rounds are used up. When who
+had to look at a repair failed, new ones look, as long as there are rounds. What
+still stands heads the report as OPEN; what is only said to be fixed is named as that.
 
 Efforts: checkers `xhigh`, reviewers `max`, fixers `high`, or `max` for what came back. The owner's `review_rounds` caps both;
 0 turns them off, and a note that starts with `review::REVIEWS_OFF` says so. When `max_agents` is reached the rest is marked "not looked at", never "passed".
@@ -190,7 +204,9 @@ No answer when its turn has ended: two reminders, then the owner is asked (`Task
 out. A goal on the orchestrator does not nudge it while its workflow runs.
 
 **The owner** (`Request::SteerWorkflow {id, action}`, `WorkflowAction`): pause, resume, how many at once, the budget, the same
-three decisions for a task, and Cancel as before. A decision by the owner counts like one of the orchestrator.
+three decisions for a task, and Cancel as before. A decision by the owner counts like one of the orchestrator, for
+that task: a phase that is to be written and a plan called wrong stay the orchestrator's to answer. The workflow does not end while a
+`replan` is unanswered, also one of the last agent; when the orchestrator does not answer it, the plan goes on as it was and a note says so.
 
 * **Pause** cuts every turn, starts, merges and asks nothing, keeps everything, survives a restart. **Resume** tells each
   agent that was cut to go on, 2 s apart. Paused by itself: over the budget (`Budget`; raise it or remove it, then it goes on),
@@ -272,6 +288,8 @@ The record is written before each action that must not happen twice (agent, mess
 
 * `restore_agents` starts workflow agents without counting them; `resume::continue_cut_short` leaves them out, and the engine
   sends `GO_ON` one by one through `room()`: 64 CLIs never start at once.
+* What an agent is told is in the record (`Helped::words`, with the id in `Run::after`) in the same write as what it follows from,
+  and goes into its room after that: mlcd says it once, whenever it stops. A finish counts only after that message.
 * A `check` that ran is run again. A merge that had landed is "nothing to bring". A conflict round is found in the repository.
 * A paused workflow stays paused, an outage keeps its next try, a question is not sent twice.
 * An agent that was replaced is never taken for its task's agent again: `tried` names it.
@@ -294,7 +312,8 @@ The card in the orchestrator's chat (`pragma.md` §8), for 3 tasks and for 200:
 
 ## 13. The engine's parts (`mlc-daemon/src/workflow/`)
 
-One look, in this order; each part answers whether it changed something (then look again), or when to look next:
+One look, in this order; each part answers whether it changed something (then look again, after every part up to `start` had its
+turn), or when to look next. After 20 looks in a row that changed nothing and say that they did, the next one waits:
 
 ```text
 closing · finished → report · orchestrator gone / cancelling → stop · paused → pause::hold
@@ -304,7 +323,7 @@ reviews::step    review::step → send back / Refuted; the diff file for who loo
 land::step       the next task in Merge
 graph::settle, count_out; stops → stop_rest
 ask::step        questions, reminders → hold
-start            graph::ready(hold), room::room, spawn, brief (at most 4, then look again)
+start            who waits for a place, then graph::ready(hold); room::room, spawn, brief (at most 4, then look again)
 verdict → reviews::close → finish → report
 waiting, pace, sleep
 ```
@@ -347,7 +366,8 @@ struct Run { /* … */
     fixes: u8,                          // sent back by the judge
     head: Option<ChangesetId>,          // at the last "go on": it got further when the head moved
     combining: Option<Combining>,       // { merge: String, rounds: u8, nudges: u8, since_ms: Millis }
-    helped: hands::Helped,              // go-ons, cuts, posts, whether the owner stopped it and had it go on
+    bringing: bool,                     // the orchestrator's newest state is just being merged into its branch (§5)
+    helped: hands::Helped,              // go-ons, cuts, posts, refused reports, what it was not told yet, whether the owner stopped it and had it go on
 }
 ```
 

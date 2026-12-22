@@ -98,6 +98,8 @@ fn look(t: &TaskStatus) -> (&'static str, LabelColor) {
         _ if t.ask.as_ref().is_some_and(|a| a.owner) => (icons::WARNING, LabelColor::Warning),
         _ if t.ask.is_some() => (icons::CLOCK, LabelColor::Muted),
         TaskState::Waiting => (icons::CLOCK, LabelColor::Faint),
+        // It has work and no place yet (`TaskStatus::queued`).
+        TaskState::Running if t.queued => (icons::CLOCK, LabelColor::Faint),
         TaskState::Running => (icons::PLAY, LabelColor::Accent),
         TaskState::Done { .. } => (icons::CHECK, LabelColor::Success),
         TaskState::Failed { .. } => (icons::CLOSE, LabelColor::Danger),
@@ -783,7 +785,7 @@ impl ChatWidget {
         let about = show::about(t);
         let time = match (&t.state, t.started_ms) {
             _ if t.ask.is_some() => word,
-            (TaskState::Running, Some(from)) => format!("{word} {}", elapsed_text(now.saturating_sub(from))),
+            (TaskState::Running, Some(from)) if !t.queued => format!("{word} {}", elapsed_text(now.saturating_sub(from))),
             (TaskState::Done { .. } | TaskState::Failed { .. }, Some(from)) => {
                 format!("{word} {}", elapsed_text(t.finished_ms.unwrap_or(from).saturating_sub(from)))
             }

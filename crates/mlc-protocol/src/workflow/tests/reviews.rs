@@ -194,6 +194,121 @@ fn a_new_agent_gets_new_looks_and_what_was_proved_before_is_asked_again() {
     assert_eq!((r.review("api").state, r.row("api").step), (ReviewState::Passed, TaskStep::Merge));
 }
 
+#[test]
+fn a_claim_nobody_looked_at_settles_nothing() {
+    let fails = |r: &mut Run, n: &str| {
+        r.st.task_mut(n).unwrap().state = TaskState::Failed { error: "crashed twice".into() };
+        r.step()
+    };
+    let mut r = reviewed(&["Break it with malformed input.", "Hold it against the task, line by line."]);
+    r.works("api", vec![]);
+    r.looks("check-api", vec![found("An empty body returns 500", "src/api.rs:88")], vec![]);
+    r.looks("check-api-2", vec![found("The id is lost", "src/api.rs:9")], vec![]);
+    r.works("api", vec![says("F1", Verdict::Fixed), says("F2", Verdict::Fixed)]);
+    // One rules, the other one fails: what that one had to rule on is looked at again, and only that.
+    r.looks("check-api-3", vec![], vec![says("F1", Verdict::Fixed)]);
+    assert!(fails(&mut r, "check-api-4").is_empty());
+    assert_eq!((r.review("api").look, r.review("api").state, r.row("api").step), (3, ReviewState::Looking, TaskStep::Review));
+    assert_eq!(graph::ready(&r.spec, &r.st, None), ["check-api-5"]);
+    assert_eq!((r.spec.task("check-api-5").unwrap().item.as_deref(), r.ledger.given("check-api-5").len()), (Some("Hold it against the task, line by line."), 1));
+    // The last look fails too: somebody decides. It is not merged on its author's word.
+    assert_eq!(fails(&mut r, "check-api-5"), [Effect::Stands { task: "api".into(), ids: vec!["F2".into()] }]);
+    assert_eq!((r.state("F2"), r.review("api").state), (FindingState::Claimed, ReviewState::Open));
+
+    // The same when every agent of a look failed.
+    let mut r = reviewed(&[]);
+    r.works("api", vec![]);
+    r.looks("check-api", vec![found("An empty body returns 500", "src/api.rs:88")], vec![]);
+    r.works("api", vec![says("F1", Verdict::Fixed)]);
+    assert!(fails(&mut r, "check-api-2").is_empty());
+    assert_eq!((r.row("api").step, r.review("api").state), (TaskStep::Review, ReviewState::Looking));
+    r.looks("check-api-3", vec![], vec![says("F1", Verdict::Fixed)]);
+    assert_eq!((r.row("api").step, r.review("api").state), (TaskStep::Merge, ReviewState::Passed));
+
+    // And when the workflow may have no more agents.
+    let mut r = reviewed(&[]);
+    r.works("api", vec![]);
+    r.looks("check-api", vec![found("An empty body returns 500", "src/api.rs:88")], vec![]);
+    r.limits.agents = 0;
+    assert_eq!(r.works("api", vec![says("F1", Verdict::Fixed)]), [Effect::Stands { task: "api".into(), ids: vec!["F1".into()] }]);
+
+    // Nothing was proved, and one of two could not look: it holds, and that is said.
+    let mut r = reviewed(&["Break it with malformed input.", "Hold it against the task, line by line."]);
+    r.works("api", vec![]);
+    r.looks("check-api", vec![], vec![]);
+    fails(&mut r, "check-api-2");
+    assert_eq!(r.review("api").state, ReviewState::Passed);
+    assert!(r.st.notes[0].starts_with("Not every look at a task was finished"), "{:?}", r.st.notes);
+}
+
+#[test]
+fn what_one_task_is_told_says_nothing_about_another() {
+    let build = PhaseSpec { review: Some(ReviewSpec::default()), ..phase("build", vec![task("api", "api"), task("ui", "ui")]) };
+    let mut r = run(WorkflowSpec { on_failure: OnFailure::Ask, ..plan(vec![build]) });
+    r.works("api", vec![]);
+    r.works("ui", vec![]);
+    let same = || vec![found("The tests fail", "cargo test")];
+    assert!(matches!(&r.looks("check-api", same(), vec![])[..], [Effect::SendBack { task, .. }] if task == "api"));
+    assert!(matches!(&r.looks("check-ui", same(), vec![])[..], [Effect::SendBack { task, .. }] if task == "ui"));
+    assert_eq!(r.ledger.items.iter().map(|i| (i.id.as_str(), i.about.as_deref())).collect::<Vec<_>>(), [("F1", Some("api")), ("F2", Some("ui"))]);
+}
+
+#[test]
+fn a_new_agent_starts_without_the_words_of_the_old_one() {
+    let mut r = reviewed(&[]);
+    r.works("api", vec![]);
+    r.looks("check-api", vec![found("An empty body returns 500", "src/api.rs:88")], vec![]);
+    let (api, claims) = (r.spec.task("api").unwrap().clone(), |v| TaskReport { answers: vec![says("F1", v)], ..TaskReport::of_summary("Fixed.") });
+    r.ledger.report(&api, &claims(Verdict::Fixed));
+    assert_eq!((r.state("F1"), r.ledger.item("F1").unwrap().claimant.as_deref()), (FindingState::Claimed, Some("api")));
+    // Its check fails: it reports again, and may say it again or say another thing.
+    let form = TaskForm::of(&r.spec, &api);
+    for again in [TaskReport::of_summary("Now the check passes."), claims(Verdict::Refuted)] {
+        form.check_again(&r.ledger.given("api"), &r.ledger.answered_by("api"), &again).unwrap();
+        r.ledger.report(&api, &again);
+    }
+    assert_eq!(r.ledger.item("F1").unwrap().claim.as_ref().unwrap().status, Verdict::Refuted);
+    r.ledger.replaced(&api);
+    let i = r.ledger.item("F1").unwrap();
+    assert_eq!((i.state, &i.claim, &i.with), (FindingState::Open, &None, &None), "whoever looks next rules on it, and hears nothing of a repair");
+    // Who repairs in the place of another has the same to repair.
+    let mut r = built(&[]);
+    r.close();
+    r.looks("use-the-result-the-way", vec![found("An empty body returns 500", "src/api.rs:88"), found("The id is lost", "src/api.rs:9")], vec![]);
+    r.looks("break-it-malformed-empty", vec![], vec![]);
+    r.close();
+    let fix = r.spec.task("fix-api").unwrap().clone();
+    r.ledger.report(&fix, &TaskReport { answers: vec![says("F1", Verdict::Fixed), says("F2", Verdict::Open)], ..TaskReport::of_summary("Half of it.") });
+    assert!(r.ledger.given("fix-api").is_empty());
+    r.ledger.replaced(&fix);
+    assert_eq!(r.ledger.given("fix-api").iter().map(|i| (i.id.as_str(), i.state, i.claim.is_none())).collect::<Vec<_>>(), [("F1", FindingState::Open, true), ("F2", FindingState::Open, true)]);
+}
+
+#[test]
+fn work_that_is_left_out_has_no_defects_in_the_result() {
+    use super::super::steer::{Act, Steer, TaskDecision};
+    let build = PhaseSpec { review: Some(ReviewSpec::default()), ..phase("build", vec![task("api", "api"), task("ui", "ui")]) };
+    let mut r = run(WorkflowSpec { on_failure: OnFailure::Ask, ..plan(vec![build]) });
+    r.works("api", vec![]);
+    r.works("ui", vec![]);
+    r.looks("check-ui", vec![], vec![]);
+    r.lands("ui");
+    r.looks("check-api", vec![found("An empty body returns 500", "src/api.rs:88")], vec![]);
+    r.works("api", vec![says("F1", Verdict::Fixed)]);
+    // While the second look runs, the owner does without it: nobody looks on, nobody rules, nobody repairs.
+    let skip = TaskDecision { task: "api".into(), act: Act::Skip, note: String::new(), effort: None };
+    Steer { tasks: vec![skip], ..Default::default() }.apply(&mut r.spec, &mut r.st, "the owner", 9).unwrap();
+    assert_eq!((&r.row("check-api-2").state, r.review("api").state), (&TaskState::Cancelled, ReviewState::Unchecked));
+    r.step();
+    assert_eq!((r.state("F1"), r.st.findings[0].state), (FindingState::LeftOut, FindingState::LeftOut));
+    assert_eq!(verdict(&r.spec, &r.st), Some(WorkflowState::Done));
+    assert!(r.close());
+    assert!(r.last().iter().all(|t| r.ledger.given(t).is_empty()), "nobody has to rule on it");
+    // Somebody finds the same in the result: then it is one of the result.
+    r.looks("use-the-result-the-way", vec![found("An empty body returns 500", "src/api.rs:88")], vec![]);
+    assert_eq!((r.state("F1"), r.state("F2"), r.ledger.blockers(None).len()), (FindingState::LeftOut, FindingState::Open, 1));
+}
+
 // ───────────────────────────────── the report ─────────────────────────────────
 
 #[test]
@@ -299,6 +414,51 @@ fn the_rounds_end_and_what_stands_is_said() {
     r.looks("use-the-result-the-way", vec![found("Broken", "src/api.rs:3")], vec![]);
     r.looks("break-it-malformed-empty", vec![], vec![]);
     assert!(!r.close() && r.ledger.blockers(None).len() == 1);
+}
+
+#[test]
+fn a_repair_of_the_result_nobody_looked_at_is_looked_at_again() {
+    let fails = |r: &mut Run, all: &[&str]| {
+        for n in all {
+            r.st.task_mut(n).unwrap().state = TaskState::Failed { error: "crashed twice".into() };
+        }
+        settle(&r.spec, &mut r.st);
+    };
+    let mut r = built(&[]);
+    r.close();
+    r.looks("use-the-result-the-way", vec![found("Broken", "src/api.rs:3")], vec![]);
+    r.looks("break-it-malformed-empty", vec![], vec![]);
+    assert!(r.close());
+    r.works("fix-api", vec![says("F1", Verdict::Fixed)]);
+    assert!(r.close());
+    // Who had to rule on it fails, whether another one looks or not: the repair has only its author's word.
+    fails(&mut r, &["use-the-result-the-way-2"]);
+    r.looks("break-it-malformed-empty-2", vec![], vec![]);
+    assert!(r.close());
+    assert_eq!((r.st.phases.last().unwrap().name.as_str(), r.ledger.given("use-the-result-the-way-3").len()), ("review-3", 1));
+    assert_eq!(graph::ready(&r.spec, &r.st, None).len(), 2);
+    // It was the last look: the report says that nobody looked again.
+    fails(&mut r, &["use-the-result-the-way-3", "break-it-malformed-empty-3"]);
+    assert!(!r.close());
+    assert_eq!(r.state("F1"), FindingState::Claimed);
+
+    // All of them fail: the same, and what the orchestrator adds meanwhile does not wait for them for ever.
+    let mut r = built(&[]);
+    r.close();
+    r.looks("use-the-result-the-way", vec![found("Broken", "src/api.rs:3")], vec![]);
+    r.looks("break-it-malformed-empty", vec![], vec![]);
+    r.close();
+    r.works("fix-api", vec![says("F1", Verdict::Fixed)]);
+    r.close();
+    let mut late = r.spec.clone();
+    late.phases.push(phase("more", vec![task("more", "more")]));
+    fails(&mut r, &["use-the-result-the-way-2", "break-it-malformed-empty-2"]);
+    let mut st = r.st.clone();
+    graph::follow(&late, &mut st);
+    settle(&late, &mut st);
+    assert_eq!(graph::ready(&late, &st, None), ["more"], "a review that failed is nothing it needs");
+    assert!(r.close());
+    assert_eq!(graph::ready(&r.spec, &r.st, None), ["use-the-result-the-way-3", "break-it-malformed-empty-3"]);
 }
 
 #[test]
