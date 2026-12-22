@@ -1015,10 +1015,12 @@ trait AsksPragma: Sized + 'static {
 /// Agents may spawn agents here, when the daemon said (`None`: not known yet).
 fn spawn_on(cx: &App) -> Option<bool> { AppStore::global(cx).read(cx).harness_services().map(|s| s.spawn) }
 
+/// The rows of the effort picker. Of them only Pragma has a detail that says why it cannot be chosen: it is greyed out then.
 fn effort_options(rows: Vec<(String, &'static str, Option<&'static str>)>) -> Vec<SelectOption> {
     rows.into_iter()
         .map(|(value, label, detail)| {
-            let o = SelectOption::new(value, label);
+            let blocked = is_pragma(Some(&value)) && detail.is_some();
+            let o = SelectOption::new(value, label).disabled(blocked);
             match detail {
                 Some(d) => o.detail(d),
                 None => o,
@@ -1055,8 +1057,6 @@ struct TuningPanel {
     form: TuningForm,
     /// Whose tuning this is: the agent's name and bookkeeping (empty for a new agent). They decide about Pragma.
     who: (String, AgentMeta),
-    /// Pragma was picked and cannot be chosen: said under the picker until something else is picked.
-    refused: Option<Block>,
     provider: Option<ProviderId>,
     caps: Option<ModelCaps>,
     effort: Entity<Select>,
@@ -1103,11 +1103,10 @@ impl TuningPanel {
             }),
             cx.subscribe(&effort, |this, _, ev: &SelectEvent, cx| {
                 let SelectEvent::Changed(_, value) = ev;
-                this.refused = this.pragma_block(cx).filter(|_| is_pragma(Some(value)));
-                if this.refused.is_none() {
+                // The row is greyed out while something blocks it; a list from before that must not store it either.
+                if !is_pragma(Some(value)) || this.pragma_block(cx).is_none() {
                     this.form.set_effort(value);
                 }
-                // Also puts the picker back when the choice was refused.
                 this.sync(cx);
                 cx.notify();
             }),
@@ -1120,7 +1119,7 @@ impl TuningPanel {
             cx.observe(&store, |this, _, cx| this.sync(cx)),
         ];
         let soul_seen = form.soul.clone();
-        let mut panel = Self { form, who, refused: None, provider, caps, effort, key, soul, soul_seen, advanced_open: false, _subs: subs };
+        let mut panel = Self { form, who, provider, caps, effort, key, soul, soul_seen, advanced_open: false, _subs: subs };
         panel.sync(cx);
         panel
     }
@@ -1136,7 +1135,6 @@ impl TuningPanel {
         self.provider = provider;
         self.caps = caps;
         self.form.retarget(self.caps.as_ref());
-        self.refused = None;
         self.sync(cx);
         cx.notify();
     }
@@ -1210,7 +1208,7 @@ impl Render for TuningPanel {
 
         // Effort, Thinking and Fast.
         let on_pragma = is_pragma(self.form.effort.as_deref());
-        let blocked = if on_pragma { self.pragma_block(cx) } else { self.refused };
+        let blocked = if on_pragma { self.pragma_block(cx) } else { None };
         let effort = Field::new("Effort")
             .map(|f| match (view.picker_note, view.default_level) {
                 _ if on_pragma => f.hint(PRAGMA_HINT),
@@ -1235,7 +1233,6 @@ impl Render for TuningPanel {
                     .label("Thinking")
                     .disabled(!can_switch)
                     .on_change(cx.listener(|this, on: &bool, _, cx| {
-                        this.refused = None;
                         this.form.set_thinking(this.caps.as_ref(), *on);
                         this.sync(cx);
                         cx.notify();
@@ -1406,7 +1403,6 @@ impl Render for TuningPanel {
                 .selected(self.form.spawn.index())
                 .on_select(cx.listener(|this, ix: &usize, _, cx| {
                     this.form.spawn = Tri::ALL.get(*ix).copied().unwrap_or_default();
-                    this.refused = None;
                     // Pragma is made of spawned agents.
                     this.sync(cx);
                     cx.notify();
@@ -2764,6 +2760,35 @@ mod tuning_dialogs {
                 soul: None,
             }
         );
+    }
+
+    /// The mock starts agents whatever the settings say, so what keeps this one off Pragma is its own switch.
+    #[gpui::test]
+    fn a_blocked_pragma_row_is_greyed_out_and_cannot_be_chosen(cx: &mut TestAppContext) {
+        let (store, cx) = setup(cx);
+        let dlg = spawn_dialog(cx, &store);
+        choose(cx, &dlg, "openrouter", "anthropic/claude-sonnet-5");
+        let effort = dlg.read_with(cx, |d, cx| d.tuning.read(cx).effort.clone());
+        let row = |cx: &mut VisualTestContext| effort.read_with(cx, |s, _| s.options().iter().find(|o| is_pragma(Some(&o.value))).cloned().expect("mlcd knows Pragma"));
+        assert_eq!((row(cx).disabled, row(cx).detail), (false, None));
+
+        dlg.update(cx, |d, cx| d.edit_tuning(|t, _| t.spawn = Tri::No, cx));
+        cx.run_until_parked();
+        let blocked = row(cx);
+        assert_eq!((blocked.disabled, blocked.detail.as_deref()), (true, Some(Block::SpawnOffForAgent.reason())), "greyed out, with the reason");
+        assert!(effort.read_with(cx, |s, _| s.options().iter().all(|o| o.disabled == is_pragma(Some(&o.value)))), "the levels stay");
+
+        // End goes to the strongest level, not to Pragma.
+        cx.update(|window, cx| window.focus(&effort.focus_handle(cx), cx));
+        cx.simulate_keystrokes("down end enter");
+        assert_eq!(dlg.read_with(cx, |d, cx| d.tuning_form(cx).effort).as_deref(), Some("max"));
+
+        // An agent that is on it when it becomes blocked keeps showing it.
+        dlg.update(cx, |d, cx| d.edit_tuning(|t, _| (t.spawn, t.effort) = (Tri::Yes, Some(pragma::PRAGMA.into())), cx));
+        dlg.update(cx, |d, cx| d.edit_tuning(|t, _| t.spawn = Tri::No, cx));
+        cx.run_until_parked();
+        assert!(row(cx).disabled);
+        assert_eq!(effort.read_with(cx, |s, _| s.selected_value()).as_deref(), Some(pragma::PRAGMA));
     }
 
     #[gpui::test]

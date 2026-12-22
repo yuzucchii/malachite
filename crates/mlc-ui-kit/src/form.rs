@@ -549,6 +549,8 @@ pub struct SelectOption {
     pub label: SharedString,
     /// Faint secondary text.
     pub detail: Option<SharedString>,
+    /// Listed, greyed out, and never chosen by a person (`detail` says why).
+    pub disabled: bool,
 }
 
 impl SelectOption {
@@ -557,6 +559,7 @@ impl SelectOption {
             value: value.into(),
             label: label.into(),
             detail: None,
+            disabled: false,
         }
     }
     /// Value and label are the same string.
@@ -566,10 +569,17 @@ impl SelectOption {
             value: s.clone(),
             label: s,
             detail: None,
+            disabled: false,
         }
     }
     pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
         self.detail = Some(detail.into());
+        self
+    }
+    /// Grey the option out: neither the pointer nor the keyboard can choose it, and the arrows pass over it. It can still be
+    /// the selected one ([`Select::set_selected`]).
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
         self
     }
 }
@@ -678,13 +688,16 @@ impl Select {
 
     fn toggle(&mut self, cx: &mut Context<Self>) {
         self.open = !self.open && !self.options.is_empty();
-        self.cursor = self.selected.unwrap_or(0);
+        self.cursor = self.selected.or_else(|| self.free(0..self.options.len())).unwrap_or(0);
         self.prefix.clear();
         if self.open {
             self.scroll.scroll_to_item(self.cursor, gpui::ScrollStrategy::Nearest);
         }
         cx.notify();
     }
+    /// The first of `rows` that can be chosen.
+    fn free(&self, mut rows: impl Iterator<Item = usize>) -> Option<usize> { rows.find(|ix| self.options.get(*ix).is_some_and(|o| !o.disabled)) }
+
     fn keys(&mut self, ev: &gpui::KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         let count = self.options.len();
         if count == 0 || ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform {
@@ -694,12 +707,20 @@ impl Select {
         match key {
             "down" | "up" | "enter" | "space" if !self.open => self.toggle(cx),
             _ if !self.open => return,
-            "down" => self.cursor = (self.cursor + 1) % count,
-            "up" => self.cursor = (self.cursor + count - 1) % count,
-            "pageup" => self.cursor = self.cursor.saturating_sub(8),
-            "pagedown" => self.cursor = (self.cursor + 8).min(count - 1),
-            "home" => self.cursor = 0,
-            "end" => self.cursor = count - 1,
+            "down" | "up" | "pageup" | "pagedown" | "home" | "end" => {
+                let at = self.cursor.min(count - 1);
+                let (page_up, page_down) = (at.saturating_sub(8), (at + 8).min(count - 1));
+                // A page or a jump that ends on a disabled row goes on to the nearest one that can be chosen.
+                let to = match key {
+                    "down" => self.free((1..count).map(|by| (at + by) % count)),
+                    "up" => self.free((1..count).map(|by| (at + count - by) % count)),
+                    "pageup" => self.free((0..=page_up).rev().chain(page_up..at)),
+                    "pagedown" => self.free((page_down..count).chain((at..page_down).rev())),
+                    "home" => self.free(0..count),
+                    _ => self.free((0..count).rev()),
+                };
+                self.cursor = to.unwrap_or(at);
+            }
             "escape" => self.open = false,
             "enter" | "space" => self.choose(self.cursor, cx),
             "tab" => {
@@ -720,7 +741,7 @@ impl Select {
                 if let Some(index) = self
                     .options
                     .iter()
-                    .position(|o| o.label.to_lowercase().starts_with(&self.prefix))
+                    .position(|o| !o.disabled && o.label.to_lowercase().starts_with(&self.prefix))
                 {
                     self.cursor = index;
                 } else {
@@ -735,6 +756,10 @@ impl Select {
     }
 
     fn choose(&mut self, ix: usize, cx: &mut Context<Self>) {
+        // The list stays open: its row says why. (Enter on the selected one is no choice and only closes.)
+        if self.selected != Some(ix) && self.options.get(ix).is_some_and(|o| o.disabled) {
+            return;
+        }
         self.open = false;
         if let Some(opt) = self.options.get(ix) {
             let changed = self.selected != Some(ix);
@@ -858,9 +883,9 @@ impl Render for Select {
                                     .h(px(36.))
                                     .px(px(8.))
                                     .rounded(t.metrics.radius_sm + px(2.))
-                                    .cursor_pointer()
-                                    .text_color(c.text)
+                                    .map(|d| if o.disabled { d.cursor_not_allowed().text_color(c.text_faint) } else { d.cursor_pointer().text_color(c.text) })
                                     .role(gpui::Role::ListBoxOption)
+                                    .aria_disabled(o.disabled)
                                     .aria_label(o.label.clone())
                                     .aria_selected(selected)
                                     .aria_position_in_set(ix + 1)
@@ -870,14 +895,14 @@ impl Render for Select {
                                         None => o.label.to_string(),
                                     }))
                                     .when(this.cursor == ix, |d| d.bg(c.accent_subtle).shadow(focus_ring(c.accent)))
-                                    .hover(move |s| s.bg(hover))
+                                    .when(!o.disabled, |d| d.hover(move |s| s.bg(hover)))
                                     .child(
                                         div()
                                             .flex_none()
                                             .w(px(16.))
                                             .font_family(mlc_ui_theme::icons::FONT)
                                             .text_size(px(16.))
-                                            .text_color(c.accent)
+                                            .text_color(if o.disabled { c.text_faint } else { c.accent })
                                             .when(selected, |d| d.child(crate::icons::CHECK)),
                                     )
                                     .child(div().flex_1().min_w_0().truncate().child(o.label.clone()))
@@ -1068,6 +1093,47 @@ mod scroll_tests {
         cx.simulate_event(wheel(600., 150., -30.));
         assert_eq!((list_y(&select, cx), y(&pg)), (end, -30.));
         assert!(select.read_with(cx, |s, _| s.open), "scrolling the page does not close the list");
+    }
+
+    /// Three options, the second and the last of four greyed out.
+    #[gpui::test]
+    fn a_disabled_option_cannot_be_chosen_with_the_pointer_or_the_keyboard(cx: &mut TestAppContext) {
+        let options = ["Low", "Medium", "High", "Pragma"].map(|o| SelectOption::simple(o).disabled(matches!(o, "Medium" | "Pragma")));
+        let select = cx.new(|cx| Select::new(options.to_vec(), cx).field("Effort").selected_index(Some(0)));
+        let told = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (heard, pg) = (told.clone(), ScrollHandle::new());
+        let _watch = cx.update(|cx| cx.subscribe(&select, move |_, super::SelectEvent::Changed(_, value), _| heard.borrow_mut().push(value.to_string())));
+        let (_, cx) = open(cx, page(&select, &pg));
+        open_select(&select, cx);
+        let state = |cx: &mut VisualTestContext| select.read_with(cx, |s, _| (s.open, s.cursor, s.selected_value().unwrap().to_string()));
+
+        // A click on the row does nothing: the list stays, and the reason with it.
+        crate::test_scene::a11y_on(cx);
+        let click = |cx: &mut VisualTestContext, label: &str| {
+            let (left, top, right, bottom) = crate::test_scene::a11y_rect(cx, Some(gpui::accesskit::Role::ListBoxOption), label).expect("the row is drawn");
+            cx.simulate_click(gpui::point(px((left + right) / 2.), px((top + bottom) / 2.)), gpui::Modifiers::none());
+        };
+        click(cx, "Pragma");
+        assert_eq!(state(cx), (true, 0, "Low".into()));
+
+        // The arrows, the jumps and typing pass over it.
+        cx.update(|window, cx| window.focus(&gpui::Focusable::focus_handle(&select, cx), cx));
+        for (key, cursor) in [("down", 2), ("down", 0), ("up", 2), ("up", 0), ("end", 2), ("home", 0), ("pagedown", 2), ("pageup", 0), ("m", 0), ("p", 0), ("h", 2)] {
+            cx.simulate_keystrokes(key);
+            assert_eq!(state(cx), (true, cursor, "Low".into()), "after `{key}`");
+        }
+        cx.simulate_keystrokes("enter");
+        assert_eq!((state(cx), told.borrow().clone()), ((false, 2, "High".into()), vec!["High".to_string()]));
+
+        // Selected from outside it shows, and the keyboard leaves it for the nearest one that can be chosen.
+        select.update(cx, |s, cx| s.set_selected(Some(3), cx));
+        open_select(&select, cx);
+        assert_eq!(state(cx), (true, 3, "Pragma".into()));
+        cx.simulate_keystrokes("up");
+        assert_eq!(state(cx), (true, 2, "Pragma".into()));
+        assert_eq!(told.borrow().len(), 1);
+        click(cx, "Low");
+        assert_eq!((state(cx).2, told.borrow().len()), ("Low".to_string(), 2), "the others are chosen with a click");
     }
 
     #[gpui::test]
