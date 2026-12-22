@@ -10,6 +10,7 @@ use gpui::{
     InteractiveElement, IntoElement, MouseButton, MouseUpEvent, ParentElement, Pixels, Point, Render, SharedString,
     StatefulInteractiveElement, StyleRefinement, Styled, Window, anchored, deferred, div, prelude::FluentBuilder, px, relative,
 };
+use mlc_ui_scroll::{ScrollExt, UniformListScrollExt};
 use mlc_ui_theme::{ActiveTheme, Theme, icons as ic};
 use serde_json::Value;
 
@@ -1447,15 +1448,15 @@ impl Render for Dock {
         };
         let strips = self.render_edge_strips(&t, cx);
         // No background: panes are cards on the app's frame (frameless panes show it).
+        // It scrolls both ways when the window is smaller than the layout's minimum. That makes it the outermost scroll
+        // container of all: what is under the pointer (a widget's list, a tab strip) gets the wheel first.
         div()
-            .id("dock")
             .key_context("Dock")
             .track_focus(&self.focus_handle)
             .size_full()
             .flex()
+            .scroll_xy("dock")
             .track_scroll(&self.viewport)
-            .overflow_x_scroll()
-            .overflow_y_scroll()
             .text_color(t.colors.text)
             .font(t.ui_font())
             .on_action(cx.listener(|this, _: &OpenWidgetPicker, w, cx| {

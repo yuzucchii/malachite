@@ -355,13 +355,12 @@ impl Dock {
             .child(header_preview(&prefs, cx))
             .child(
                 div()
-                    .id("header-editor-rows")
-                    .role(Role::List)
-                    .aria_label("Header buttons")
                     .flex()
                     .flex_col()
                     .max_h(list_max)
-                    .overflow_y_scroll()
+                    .scroll_y("header-editor-rows")
+                    .role(Role::List)
+                    .aria_label("Header buttons")
                     .children(rows),
             )
             .child(

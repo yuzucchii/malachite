@@ -596,7 +596,7 @@ impl Dock {
                         count,
                         cx.processor(|this, range: std::ops::Range<usize>, _, cx| range.filter_map(|i| this.launcher_row(i, cx)).collect::<Vec<_>>()),
                     )
-                    .track_scroll(&m.scroll)
+                    .guard_scroll(&m.scroll)
                     .w_full()
                     .h(height),
                 );
@@ -709,7 +709,7 @@ impl Dock {
                 count,
                 cx.processor(|this, range: std::ops::Range<usize>, _, cx| range.filter_map(|i| this.launcher_row(i, cx)).collect::<Vec<_>>()),
             )
-            .track_scroll(&m.scroll)
+            .guard_scroll(&m.scroll)
             .w_full()
             .h_full()
             .into_any_element()

@@ -327,19 +327,20 @@ impl Dock {
         let strip_mode = !compact && pane.items.len() >= 2;
         let close_shown = prefs.is_visible(HeaderButton::Close);
 
+        // A row of tabs that does not fit pans, also with a vertical wheel (`wheel_pans`), as people expect of one.
         let mut tabs_row = div()
-            .id(("tabs", pane_id.0))
             .debug_selector(move || format!("dock-tabs:{}", pane_id.0))
-            .role(gpui::Role::TabList)
-            .aria_label("Views")
             .flex()
             .w_full()
             .min_w_0()
             .h_full()
             .items_center()
             .gap(px(2.))
+            .scroll_x(("tabs", pane_id.0))
+            .wheel_pans()
             .track_scroll(&handles.scroll)
-            .overflow_x_scroll();
+            .role(gpui::Role::TabList)
+            .aria_label("Views");
         for (ix, tab) in pane.items.iter().enumerate() {
             if compact && ix != pane.active {
                 continue;
