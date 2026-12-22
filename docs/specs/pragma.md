@@ -86,18 +86,19 @@ blocks it. `PromptOptions::pragma` carries it into `preset.rs`, which appends th
 external. Everything before it is byte for byte the prompt without Pragma (test landed), so an agent not on Pragma keeps
 its cached prefix, and one that is keeps all of it but the tail. `inject.rs` keys its cache on `PromptOptions`.
 
-The text is `crates/mlc-agent/prompts/pragma.md` (`{{p}}`: MCP prefix, `{{max_parallel}}`); at most 620 estimated tokens:
+The text is `crates/mlc-agent/prompts/pragma.md` (`{{p}}`: MCP prefix, `{{max_parallel}}`), the file is what counts; at
+most 620 estimated tokens:
 
 > ## Pragma: you run swarms
-> The owner put you on Pragma, the level above max effort. For real work you are the orchestrator: you scout, plan, hand out and check; swarms of agents do the parts.
-> 1. A trivial or conversational request, or one small edit: do it yourself, no swarm.
-> 2. Scout first and alone: read the code, reproduce the problem, find where the work splits. Then design the phases.
-> 3. One swarm per phase, with `run_workflow`: usually shared groundwork, then build, then verify. A phase starts when the whole previous one is done, from your branch with its results merged in. Plan as far as you can see; start another workflow when a report changes the plan.
-> 4. Each worker gets one role, one goal, acceptance anyone can check, the files only it may edit, and a self-contained task: it sees nothing of this conversation, so quote the owner's requirements and name files and commands.
-> 5. Set each worker's `effort` by difficulty: low for mechanical work, medium for clear work, high or xhigh for hard parts, max for design and review. The owner chose the workers' model: do not name one. Up to 8 run at once, the rest wait their turn.
-> 6. `commit` before you start a workflow (workers start from your last commit), then end your turn: the report arrives as a message. If a merge waits for you, decide it and the workflow goes on.
-> 7. Always end with an adversarial phase: workers that built none of it try to refute the result (run it, break it, hold it against the owner's words) and report what is wrong, with evidence. Fix that, then check again.
-> 8. Tell the owner what each phase produced. Claim only what was verified; name what failed or was not checked.
+> The owner put you on Pragma, the level above max effort. For real work you orchestrate: scout, plan, hand out, judge. Swarms of agents do the parts.
+> 1. Conversation, a question, a small edit: do it yourself, no swarm.
+> 2. Scout first, alone: read the code, reproduce the problem, list the owner's requirements, find where the work splits.
+> 3. Then design phases and run them with `run_workflow`, one swarm per phase: usually groundwork others need (interfaces, types), build, refute. A phase starts when the whole one before is done, from your branch with its work merged in. Include only phases you can specify now; start another workflow for what depends on a report.
+> 4. Each worker gets one role, one goal, acceptance a command can check, and files only it may edit in that phase. It sees nothing of this conversation: write a self-contained task that quotes the owner's requirements and your findings and names files, interfaces, commands and limits.
+> 5. Set `effort` per worker by difficulty: low for mechanical work, medium for clear work, high or xhigh for hard parts, max for design and refuting. The owner chose the model: name none. Up to 8 run at once, the rest queue.
+> 6. `commit` first (workers start from your last commit), start the workflow, end your turn: never poll, the report arrives as a message. If a merge waits for you, decide it. If a task failed, find out why and change it before you run it again.
+> 7. End with a phase that tries to refute the result: workers that built none of it, each from its own angle (run it, break it, hold it against the owner's words), edit nothing and report defects with evidence. Confirm them, fix the real ones, check again.
+> 8. Tell the owner what each phase produced. A worker's "done" is a claim: say what was verified and how, what failed, what nobody checked.
 > 9. *(Claude Code and ADK only)* Use Malachite's workflows, never your built-in sub-agents (Task, Agent): the owner follows the phases and can stop them.
 
 Claude Code and ADK sessions (`external.rs`):
@@ -121,7 +122,7 @@ B rewrites the tool texts: `model` ("Not used: the owner chooses the workers' mo
 
 ### 4.1 Shape
 
-`crates/mlc-daemon/src/workflow.rs` (entry points, registry, record) and `workflow/run.rs` (the loop). One tokio task per
+`crates/mlc-daemon/src/workflow.rs` (entry points, registry, record) and `workflow/*.rs` (the loop, the merges between phases). One tokio task per
 running workflow; the registry is a field of `Core`. The loop is **evaluate, act, wait**: `evaluate(record, world)` is a
 pure step over the record and what the daemon knows (agent states, holds, pending merges, branch heads) and answers the
 next actions; the loop does them and waits on one `select!`: the event bus, a `Notify` (`poke`, cancel) and the earliest
@@ -303,7 +304,7 @@ Stops: `mlc_protocol::pragma::effort_stops(&reasoning_of(model), stored, state.c
 
 ## 6. The fire (C)
 
-`crates/mlc-ui-kit/src/flames.rs`, used by the slider when the fire stop is selected and not `asking`.
+`crates/mlc-ui-kit/src/effort_fire.rs`, used by the slider when the fire stop is selected and not `asking`.
 
 * Draw with **inline vector shapes in the retained scene**: `gpui::svg().data(BYTES).with_timed_transformation(
   TimedTransformation::new(period).from(..).to(..))` (`gpui/crates/gpui/src/elements/svg.rs`, example `svg_animation.rs`).
@@ -363,7 +364,7 @@ every (re)connect (done in the store).
 |---|---|---|
 | **A engine** | `mlc-daemon/src/{workflow.rs, workflow/**, spawn.rs, merges.rs, fire.rs, quiesce.rs, resume.rs, lib.rs, core.rs, server.rs}`, `tests/workflows*.rs` | §4 with `custom:mock` and scripted backends: two phases where phase 2's worker sees phase 1's file; at most `max_parallel` at once; one report, no relay per worker; a conflict waits, is decided, goes on; abandoned merge; `FAILED:`; no finish → nudges → failed; stop_all and continue; cancel mid-phase; fired, removed, turned off worker and orchestrator; live limit, online cap and quiesce waited out; hold and resume; restart mid-phase, mid-merge, before the report (nothing twice); refusals of §4.2; nothing lost with uncommitted edits; `WorkflowChanged` only to `pragma.v1`; preset model used, unusable preset refused |
 | **B effort, prompt** | `mlc-agent/**`, `mlc-claude-code/**`, `mlc-adk/**`, `mlc-providers/**`, `mlc-daemon/src/{pragma.rs, tuning.rs, manage.rs, agents.rs, handlers.rs, env.rs, fork.rs}`, `mlc-daemon/tests/pragma.rs` | §1–§3: per provider and dialect the body never contains "pragma" and carries the strongest level; `claude` argv has `--effort max`, ADK env `high`; model change, fork, restart keep Pragma; each `Block`; notice texts; prompt block chat / Claude / ADK, byte-identical without; session restart on on/off; tool list on/off; tool texts; child never on Pragma |
-| **C slider** | `mlc-ui-kit/src/{effort_slider.rs, flames.rs}`, `mlc-ui-kit/tests/effort_slider.rs`, the kit's gallery example | drag = one choice, keys, blocked and disabled stops, `asking`, thumb goes back when `selected` does not change, bounds with 1..9 stops, no re-render of the parent view while burning (render counter), static when inactive or reduced |
+| **C slider** | `mlc-ui-kit/src/{effort_slider.rs, effort_fire.rs}`, `mlc-ui-kit/tests/effort_slider.rs`, the kit's gallery example | drag = one choice, keys, blocked and disabled stops, `asking`, thumb goes back when `selected` does not change, bounds with 1..9 stops, no re-render of the parent view while burning (render counter), static when inactive or reduced |
 | **D chat** | `mlc-ui-chat/**`, `mlc-ui-state/src/{workflows.rs, mock/workflows.rs}` | §5, §7, §8 on the mock: every row of the table; the question's four ways out; refusal puts the thumb back; chip and slider through `sweep`; strip follows events, survives a reconnect, cancel, room link; `perf.rs` stays green on Pragma |
 | **E settings, dialogs, CLI** | `mlc-ui-app/**`, `mlc-ui-nav/**`, `mlc-cli/**`, `mlc-ui-state/src/{pragma.rs, agent_settings.rs, mock/manage.rs, mock/seed*, mock/capabilities.rs}`, `mlc-ui-state/tests/pragma.rs` | below |
 
