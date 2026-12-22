@@ -469,7 +469,7 @@ async fn a_whole_phase_that_finishes_at_once_is_merged_whole() {
     let r = Run::start(swarm.clone(), 0).await;
     r.room_for(16).await;
     let boss = r.boss("boss").await;
-    swarm.plan("burst", plan("burst", &[tasks.clone()]));
+    swarm.plan("burst", plan("burst", std::slice::from_ref(&tasks)));
     r.send(&boss, "run plan burst").await;
     let mut peak = Peak::default();
     r.until("all sixteen at the gate", &mut peak, async |r| r.swarm.worker_calls() == 32).await;
@@ -522,8 +522,8 @@ async fn the_project_live_limit_is_kept_and_both_workflows_get_through() {
     r.set(settings::SPAWN_MAX_LIVE, json!(3)).await;
     let (ann, bob) = (r.boss("ann").await, r.boss("bob").await);
     let (a, b) = (names("a", 0, 8), names("b", 0, 8));
-    swarm.plan("one", plan("one", &[a.clone()]));
-    swarm.plan("two", plan("two", &[b.clone()]));
+    swarm.plan("one", plan("one", std::slice::from_ref(&a)));
+    swarm.plan("two", plan("two", std::slice::from_ref(&b)));
     r.send(&ann, "run plan one").await;
     r.send(&bob, "run plan two").await;
     let (one, p) = r.ended(&ann, "one").await;
@@ -561,6 +561,67 @@ async fn the_online_cap_is_kept() {
     }
 }
 
+/// Two orchestrators that need the same two places: each one's workers push the other's idle agents out. Nobody's task
+/// is lost or done twice, both workflows end, and both orchestrators get their report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_orchestrators_under_a_tight_online_cap_both_get_through() {
+    for cap in [2usize, 1] {
+        let swarm = Swarm::new();
+        *swarm.pace.lock() = Duration::from_millis(15);
+        let r = Run::start(swarm.clone(), 0).await;
+        r.room_for(16).await;
+        let (ann, bob) = (r.boss("ann").await, r.boss("bob").await);
+        r.set(mlc_protocol::lifecycle::MAX_ONLINE_SETTING, json!(cap)).await;
+        let (a, b) = (names("a", 0, 6), names("b", 0, 4));
+        // Started by the owner: with one place one of the two is off already.
+        for (boss, name) in [(&ann, "one"), (&bob, "two")] {
+            let spec: WorkflowSpec = serde_json::from_value(plan(name, &[a.clone(), b.clone()])).unwrap();
+            r.c.call(Request::StartWorkflow { category: r.cat, spec, owner: Some(boss.id) }).await.unwrap();
+        }
+        let (one, p) = r.ended(&ann, "one").await;
+        let (two, q) = r.ended(&bob, "two").await;
+        all_done(&one, 10);
+        all_done(&two, 10);
+        assert!(p.all.max(q.all) <= cap, "cap {cap}: {p:?} {q:?}");
+        let all = [a, b].concat();
+        has_exactly(&ann, "one", &all);
+        has_exactly(&bob, "two", &all);
+        assert_eq!((r.workers(&one.id).await.len(), r.workers(&two.id).await.len()), (10, 10));
+        assert_eq!((r.reports(&ann, "one").await.len(), r.reports(&bob, "two").await.len()), (1, 1));
+        assert_eq!(swarm.worker_calls(), 2 * (5 * 2 + 5 * 3), "cap {cap}: {:?}", swarm.seen.lock().calls);
+        r.nothing_left().await;
+    }
+}
+
+/// With nothing set but 16 at once, the default online cap (8, one of them the orchestrator) lets fewer run. The owner
+/// who asked for 16 is told why somewhere in the status.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fewer_workers_than_asked_for_are_explained() {
+    let swarm = Swarm::new();
+    let gate = Arc::new(Semaphore::new(0));
+    let tasks = names("w", 0, 12);
+    for t in &tasks {
+        swarm.gates.lock().insert(t.clone(), gate.clone());
+    }
+    let r = Run::start(swarm.clone(), 0).await;
+    r.set(settings::PRAGMA_MAX_PARALLEL, json!(16)).await;
+    let boss = r.boss("boss").await;
+    swarm.plan("few", plan("few", std::slice::from_ref(&tasks)));
+    r.send(&boss, "run plan few").await;
+    let mut peak = Peak::default();
+    let running = |w: &WorkflowStatus| w.phases[0].tasks.iter().filter(|t| t.state == TaskState::Running).count();
+    r.until("seven at work", &mut peak, async |r| r.workflow("few").await.is_some_and(|w| running(&w) >= 7)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let w = r.workflow("few").await.unwrap();
+    gate.add_permits(tasks.len());
+    let (end, _) = r.ended(&boss, "few").await;
+    all_done(&end, 12);
+    has_exactly(&boss, "few", &tasks);
+    r.nothing_left().await;
+    let told = running(&w) == 12 || w.max_parallel == Some(running(&w) as u8) || w.notes.iter().any(|n| n.contains("online")) || w.waiting.as_ref().is_some_and(|w| w.text.contains("online"));
+    assert!(told, "{} of 12 run, the status says {:?} at once, notes {:?}, waiting {:?}: nobody can tell that the online limit is the reason", running(&w), w.max_parallel, w.notes, w.waiting);
+}
+
 /// `max_parallel`: the owner's setting wins over the plan, and a change counts at once, up and down.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn max_parallel_is_kept_and_may_change_while_it_runs() {
@@ -572,7 +633,7 @@ async fn max_parallel_is_kept_and_may_change_while_it_runs() {
     r.set(settings::PRAGMA_MAX_PARALLEL, json!(2)).await;
     let boss = r.boss("boss").await;
     // Started by the owner for the orchestrator: the model's own tool has no `max_parallel`.
-    let mut p = plan("par", &[tasks.clone()]);
+    let mut p = plan("par", std::slice::from_ref(&tasks));
     p["max_parallel"] = json!(12);
     r.c.call(Request::StartWorkflow { category: r.cat, spec: serde_json::from_value(p).unwrap(), owner: Some(boss.id) }).await.unwrap();
     let running = |w: &WorkflowStatus| w.phases[0].tasks.iter().filter(|t| t.state == TaskState::Running).count();
@@ -616,7 +677,7 @@ async fn spawning_turned_off_for_a_while_is_waited_out() {
     r.room_for(1).await;
     let boss = r.boss("boss").await;
     let tasks = names("w", 0, 3);
-    swarm.plan("off", plan("off", &[tasks.clone()]));
+    swarm.plan("off", plan("off", std::slice::from_ref(&tasks)));
     r.send(&boss, "run plan off").await;
     let mut peak = Peak::default();
     r.until("the first worker", &mut peak, async |r| r.swarm.started("w00")).await;
@@ -682,7 +743,7 @@ async fn a_hold_without_a_reset_waits_for_the_owner() {
     r.room_for(8).await;
     let boss = r.boss("boss").await;
     let tasks = names("w", 0, 2);
-    swarm.plan("cap", plan("cap", &[tasks.clone()]));
+    swarm.plan("cap", plan("cap", std::slice::from_ref(&tasks)));
     r.send(&boss, "run plan cap").await;
     let mut peak = Peak::default();
     r.until("the first request of w00", &mut peak, async |r| r.swarm.started("w00")).await;
@@ -714,7 +775,7 @@ async fn a_rate_limited_worker_pauses_alone_and_finishes() {
     r.room_for(8).await;
     let boss = r.boss("boss").await;
     let tasks = names("w", 0, 4);
-    swarm.plan("rate", plan("rate", &[tasks.clone()]));
+    swarm.plan("rate", plan("rate", std::slice::from_ref(&tasks)));
     r.send(&boss, "run plan rate").await;
     let mut peak = Peak::default();
     r.within(Duration::from_secs(15), "only the paused one is left", &mut peak, async |r| r.workflow("rate").await.is_some_and(|w| w.waiting.is_some_and(|w| w.kind == WaitKind::Limit) && w.phases[0].tasks.iter().filter(|t| matches!(t.state, TaskState::Done { .. })).count() == 3)).await;
@@ -737,7 +798,7 @@ async fn one_dropped_connection_does_not_keep_the_other_tasks_from_starting() {
     r.set(settings::PRAGMA_MAX_PARALLEL, json!(2)).await;
     let boss = r.boss("boss").await;
     let tasks = names("w", 0, 6);
-    swarm.plan("drop", plan("drop", &[tasks.clone()]));
+    swarm.plan("drop", plan("drop", std::slice::from_ref(&tasks)));
     r.send(&boss, "run plan drop").await;
     let mut peak = Peak::default();
     r.within(Duration::from_secs(15), "the five others to finish beside the paused one", &mut peak, async |r| {
@@ -762,7 +823,7 @@ async fn a_paused_worker_that_the_online_cap_turned_off_comes_back() {
     r.room_for(8).await;
     let boss = r.boss("boss").await;
     let tasks = names("w", 0, 2);
-    swarm.plan("evict", plan("evict", &[tasks.clone()]));
+    swarm.plan("evict", plan("evict", std::slice::from_ref(&tasks)));
     r.send(&boss, "run plan evict").await;
     let mut peak = Peak::default();
     let of = async |r: &Run, n: &str| r.agents().await.into_iter().find(|a| a.spec.name == n);
@@ -804,7 +865,9 @@ async fn huge_tasks_and_summaries_stay_whole_where_they_must_and_short_where_the
     let started = Instant::now();
     r.send(&boss, "run plan huge").await;
     let (w, _) = r.ended(&boss, "huge").await;
-    eprintln!("40 huge tasks: {:?}", started.elapsed());
+    let Response::Setting(rec) = r.c.call(Request::GetSetting { key: format!("workflow.{}", w.id) }).await.unwrap() else { panic!() };
+    // Written whole at every step of every task (started, handed over, ended, turned off, merged).
+    eprintln!("40 huge tasks: {:?}; the record is {} bytes", started.elapsed(), rec.map_or(0, |v| v.to_string().len()));
     all_done(&w, 40);
     has_exactly(&boss, "huge", &[a.clone(), b.clone(), c.clone()].concat());
     {
@@ -839,7 +902,7 @@ async fn the_owners_model_is_used_for_every_worker() {
     r.set(settings::PRAGMA_MODEL, json!({"provider": "custom:other", "model": "mock"})).await;
     let boss = r.boss("boss").await;
     let tasks = names("w", 0, 3);
-    let mut p = plan("preset", &[tasks.clone()]);
+    let mut p = plan("preset", std::slice::from_ref(&tasks));
     p["phases"][0]["tasks"][1]["model"] = json!("custom:mock:mock-vision");
     swarm.plan("preset", p);
     r.send(&boss, "run plan preset").await;
@@ -863,7 +926,7 @@ async fn an_unusable_model_starts_nobody_and_names_the_setting() {
     r.room_for(8).await;
     let boss = r.boss("boss").await;
     let tasks = names("w", 0, 2);
-    swarm.plan("mend", plan("mend", &[tasks.clone()]));
+    swarm.plan("mend", plan("mend", std::slice::from_ref(&tasks)));
     let mut peak = Peak::default();
     for (provider, model, why) in [
         ("custom:gone", "mock", "is not set up here"),
