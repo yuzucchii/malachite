@@ -3,28 +3,104 @@
 //!
 //! * [`watch`] looks at every task whose agent works.
 //! * [`reported`]: an agent called `finish_task` (from the spawn watcher).
-//! * [`fault`]: an agent did not get its task done; [`tell`]: say something to the agent of a task.
-//! * [`release`]: agents whose task has ended take no room any more.
+//! * [`fault`]: an agent did not get its task done, and what comes next; [`tell`]: say something to the agent of a task.
+//! * [`release`]: agents whose task has ended, or that were replaced, take no room any more.
+//!
+//! Clocks run only while mlcd looks: a Mac that slept for hours makes nobody silent ([`Quiet`]).
 
 use super::run::{BRIEF, BURST, CANCELLED, Mem, SAFETY, SETTLE, Step, Wait, closing};
-use super::{Live, Run, text};
+use super::{Live, Record, Run, land, room};
 use crate::core::{Core, vcs_err};
 use crate::routing::at_name;
 use crate::spawn::last_finish;
+use mlc_agent::swarm;
 use mlc_protocol::lifecycle::Lifecycle;
 use mlc_protocol::mention::{MentionRole, MentionedAgent};
+use mlc_protocol::pragma::PragmaSettings;
+use mlc_protocol::workflow::clip;
+use mlc_protocol::workflow::faults::{self, NextStep, TaskFault, TaskTry};
+use mlc_protocol::workflow::{MAX_STATUS_TEXT, steer};
 use mlc_protocol::*;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Times a worker is told to go on.
+/// Times an agent that does not get further is told to go on or to report.
 const MAX_NUDGES: u8 = 2;
-/// Times a worker is brought back after an error.
+/// Times one that gets further is told to go on.
+const MAX_GOES: u8 = 40;
+/// Times an agent is brought back after an error of its own.
 const MAX_RETRIES: u8 = 1;
-/// A busy worker that says and does nothing for this long has failed.
-const SILENT_MS: Millis = 60 * 60_000;
-/// The longest wait for a person or for room.
-const WAIT_MS: Millis = 24 * 60 * 60_000;
+/// Equal calls without an edit between them that make a loop.
+const LOOP: usize = 6;
+/// Other calls there may be between those: more, and it is trying things.
+const LOOP_OTHERS: usize = 2;
+/// How often the calls of a busy agent are looked at.
+const LOOK_AT_CALLS: Duration = Duration::from_secs(2);
+/// Messages of its room in which an agent's calls are read.
+const CALLS_IN: u32 = 200;
+/// The most of a clock that passes between two looks: the rest of the time mlcd or the Mac was not awake.
+const AWAKE_MS: Millis = 60_000;
+
+/// What the engine did to help one agent on (in its [`Run`]).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Helped {
+    /// Times it was told to go on after it got further.
+    goes: u8,
+    /// Its turn was cut once for one of these: the second time is a fault.
+    silent: bool,
+    looped: bool,
+    /// Its turn is being cut, and this is what it is told once that has ended.
+    cut: Option<String>,
+    /// The engine's last message to it is in its room, and did not reach it yet.
+    untold: bool,
+    /// It goes on after the owner had stopped it, by a message of his: what it reports now is its task.
+    resumed: bool,
+    /// What it had not committed when the owner stopped it is on its branch.
+    saved: bool,
+    /// Messages it posted in rooms.
+    posts: u8,
+}
+
+/// What this process knows of the agents besides the record.
+#[derive(Default)]
+pub(super) struct Memo {
+    quiet: HashMap<AgentId, Quiet>,
+    /// When the calls of an agent were looked at.
+    calls: HashMap<AgentId, Instant>,
+    /// Since when an agent stands with an error.
+    crashed: HashMap<AgentId, Instant>,
+    /// When the next of the agents that all go on again (after a restart, a pause) may begin.
+    next: Option<Instant>,
+    /// Tasks that ran when mlcd stopped: their agents go on one after the other.
+    queue: HashSet<String>,
+    /// It has looked once.
+    begun: bool,
+}
+
+/// How long nothing was heard of a busy agent.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Quiet {
+    looked: Millis,
+    ms: Millis,
+}
+
+impl Quiet {
+    /// Look at it now; `heard`: when it last gave a sign of life.
+    fn look(&mut self, now: Millis, heard: Option<Millis>) -> Millis {
+        let first = self.looked == 0;
+        if first || heard.is_some_and(|h| h >= self.looked) {
+            self.ms = 0;
+        } else {
+            self.ms += now.saturating_sub(self.looked).min(AWAKE_MS);
+        }
+        self.looked = now;
+        self.ms
+    }
+}
 
 /// A running task's worker, as it is now.
 enum Seen {
@@ -32,7 +108,9 @@ enum Seen {
     /// Not decided yet: look again after this.
     Soon(Duration),
     Waits(Wait),
-    Ended(TaskState),
+    /// It finished with this summary.
+    Reported(String),
+    Fault(TaskFault, String),
 }
 
 /// Why an agent is not online.
@@ -43,95 +121,316 @@ pub(super) enum Off {
 
 /// Look at the agent of every task that works.
 pub(super) async fn watch(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo) -> Step {
-    let (mut soon, mut ended) = (Step::Idle, false);
-    let runs: Vec<(String, Option<Run>)> = live.read(|r| r.status.tasks().filter(|t| t.state == TaskState::Running && t.step == TaskStep::Work).map(|t| (t.name.clone(), r.runs.get(&t.name).cloned())).collect());
+    begin(core, live, mem).await;
+    let (mut soon, mut changed) = (Step::Idle, false);
+    // The owner had stopped these, and now one of them works again.
+    let stopped: Vec<(String, AgentId)> = live.read(|r| r.status.tasks().filter(|t| waits_for_owner(t)).filter_map(|t| Some((t.name.clone(), r.runs.get(&t.name)?.agent))).collect());
+    for (task, agent) in stopped {
+        if core.agent_info(agent).is_ok_and(|i| core.effective_state(&i).lifecycle() == Lifecycle::Busy) {
+            tracing::info!("workflow {}: the agent of {task} goes on after the owner stopped it", live.id);
+            live.change(core, |r| resume(r, &task));
+            changed = true;
+        }
+    }
+    let works = |r: &Record, t: &TaskStatus| t.state == TaskState::Running && !r.cut.contains(&t.name) && (t.step == TaskStep::Work || r.runs.get(&t.name).is_some_and(|x| x.combining.is_some()));
+    let runs: Vec<(String, Option<Run>)> = live.read(|r| r.status.tasks().filter(|t| works(r, t)).map(|t| (t.name.clone(), r.runs.get(&t.name).cloned())).collect());
     for (task, run) in runs {
         let seen = match &run {
+            // Its merge is over: `land` sends it to its check, with a report or without one.
+            Some(x) if x.combining.as_ref().is_some_and(|c| !land::is_open(core, owner.category, &c.merge)) => Seen::Working,
             Some(run) => worker(core, live, mem, owner, &task, run).await,
-            None => Seen::Ended(failed("its worker is not known")),
+            None => Seen::Fault(TaskFault::Other, "its agent is not known".into()),
         };
         // What was seen while the agents were being stopped is not about their work.
         if closing(core) {
             return Step::Soon(SAFETY);
         }
-        match waited(core, live, &task, seen) {
+        match seen {
             Seen::Working => {}
             Seen::Soon(d) => soon = Step::Soon(if let Step::Soon(x) = soon { x.min(d) } else { d }),
             Seen::Waits(w) => mem.waits.push(w),
-            Seen::Ended(state) => {
-                tracing::info!("workflow {}: task {task} ended: {}", live.id, if matches!(state, TaskState::Done { .. }) { "done" } else { "failed" });
-                live.change(core, |r| r.end_task(&task, state));
-                ended = true;
+            Seen::Reported(summary) => {
+                if let Some(run) = &run {
+                    take(core, live, &task, run.agent, &summary);
+                }
+                changed = true;
+            }
+            Seen::Fault(f, why) => {
+                fault(core, live, &task, f, &why);
+                changed = true;
             }
         }
     }
-    if ended { Step::Changed } else { soon }
+    if changed { Step::Changed } else { soon }
 }
 
-/// The agent of a task called `finish_task` (seen by the spawn watcher). `true`: that was for its workflow and is recorded.
-pub(super) fn reported(core: &Core, live: &Live, child: &AgentInfo, task: &str, summary: &str) -> bool {
-    let state = text::outcome(summary);
-    live.change(core, |r| {
-        let Some(released) = r.runs.get(task).filter(|x| x.agent == child.id).map(|x| x.released) else { return false };
-        match r.task(task).map(|t| t.state.clone()) {
-            Some(TaskState::Running) => r.end_task(task, state),
-            // The same finish, already read from the room.
-            Some(t) if t == state => true,
-            // It was being stopped when it finished.
-            Some(TaskState::Cancelled | TaskState::Failed { .. }) => !released,
-            _ => false,
+/// It failed because the owner stopped its agent or turned it off: a message of his to that agent, or `retry`, goes on.
+fn waits_for_owner(t: &TaskStatus) -> bool { t.ask.as_ref().is_some_and(|a| a.fault == TaskFault::Stopped) }
+
+fn resume(r: &mut Record, task: &str) {
+    let Some(t) = r.task_mut(task).filter(|t| waits_for_owner(t)) else { return };
+    (t.ask, t.state, t.step, t.finished_ms) = (None, TaskState::Running, TaskStep::Work, None);
+    if let Some(x) = r.runs.get_mut(task) {
+        (x.helped.resumed, x.helped.saved, x.released) = (true, false, false);
+    }
+}
+
+// ───────────────────────────────── reports ─────────────────────────────────
+
+/// The agent of a task called `finish_task` (seen by the spawn watcher). `input`: the message its turn answers, `waited`:
+/// its orchestrator waits for this answer in `ask_child` and gets it. `true`: nobody else is told.
+pub(super) fn reported(core: &Core, live: &Live, child: &AgentInfo, task: &str, summary: &str, input: Option<MessageId>, waited: bool) -> bool {
+    enum Of {
+        Task,
+        /// Known already, or of an agent that is being stopped.
+        Known,
+        Other,
+    }
+    let of = live.change(core, |r| {
+        if r.past.iter().any(|(_, x)| x.agent == child.id && !x.released) {
+            return Of::Known;
         }
-    })
+        if !r.runs.get(task).is_some_and(|x| x.agent == child.id) {
+            return Of::Other;
+        }
+        resume(r, task);
+        let (Some(x), Some(t)) = (r.runs.get(task), r.task(task)) else { return Of::Other };
+        let same = x.report.as_ref().is_some_and(|f| is_same(&f.summary, summary));
+        match &t.state {
+            TaskState::Running if t.step == TaskStep::Work || x.combining.is_some() => Of::Task,
+            // The same finish, already read from the room.
+            _ if same && !waited => Of::Known,
+            // It was being stopped when it finished.
+            TaskState::Cancelled | TaskState::Failed { .. } | TaskState::Skipped if !x.released => Of::Known,
+            _ => Of::Other,
+        }
+    });
+    match of {
+        Of::Known => return true,
+        Of::Other => return false,
+        Of::Task => {}
+    }
+    let Some(run) = live.read(|r| r.runs.get(task).cloned()) else { return false };
+    // Said before the engine's last word to it: that is still to be answered.
+    if last_finish(core, child, run.after).is_none() && run.after.is_some() {
+        return true;
+    }
+    let asked_by = input.filter(|i| *i != run.message && Some(*i) != run.after).and_then(|i| core.store.get_message(i).ok().flatten()).map(|m| m.author);
+    match asked_by {
+        Some(Author::Agent(_)) => {
+            // An answer to its orchestrator; its task is still open.
+            next_after(core, live, task, child, swarm::CONTINUE);
+            false
+        }
+        Some(Author::Human) if !run.helped.resumed => {
+            next_after(core, live, task, child, swarm::NOT_YOUR_TASK);
+            true
+        }
+        _ if waited => false,
+        _ => {
+            take(core, live, task, child.id, summary);
+            true
+        }
+    }
+}
+
+/// It answered somebody else in a turn of its own: that finish is not the one of its task, and it goes on with that.
+fn next_after(core: &Core, live: &Live, task: &str, info: &AgentInfo, words: &str) {
+    // Its next message waits in its mailbox already.
+    if core.agent_rt(info.id).is_some_and(|rt| rt.handle.queued()) {
+        let last = core.history(info.room, None, 50).ok().and_then(|h| h.iter().rev().find(|m| m.author == Author::Agent(info.id)).map(|m| m.id));
+        live.change(core, |r| {
+            if let Some(x) = r.runs.get_mut(task) {
+                x.after = last.or(x.after);
+            }
+        });
+        return;
+    }
+    tell(core, live, task, words);
+}
+
+/// `posted` is what a room has of the summary `filed` (cut when it was long).
+fn is_same(filed: &str, posted: &str) -> bool {
+    let start = |s: &str| s.trim().chars().take(400).collect::<String>();
+    start(filed) == start(posted)
+}
+
+/// Its agent reported: what it filed goes into the record, and its work to the judge.
+fn take(core: &Core, live: &Live, task: &str, agent: AgentId, summary: &str) {
+    let gave_up = live.change(core, |r| {
+        let spec = r.task_spec(task).cloned()?;
+        let x = r.runs.get_mut(task).filter(|x| x.agent == agent)?;
+        let report = x.filed.take().filter(|f| is_same(&f.summary, summary)).unwrap_or_else(|| TaskReport::of_summary(summary));
+        x.report = Some(report.clone());
+        x.nudges = 0;
+        x.helped.cut = None;
+        if let Some(why) = report.gave_up() {
+            return Some(why);
+        }
+        r.ledger.report(&spec, &report);
+        r.ledger.show(&mut r.status);
+        let looks = spec.role.looks();
+        let t = r.task_mut(task)?;
+        t.note = None;
+        if let Some(plan) = report.replan.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            t.replan = Some(clip(plan, 1_200));
+        }
+        if looks {
+            r.end_task(task, TaskState::Done { summary: clip(&report.summary, MAX_STATUS_TEXT) });
+        } else {
+            t.step = TaskStep::Check;
+        }
+        None
+    });
+    tracing::info!("workflow {}: the agent of {task} reported{}", live.id, if gave_up.is_some() { " that it cannot be done" } else { "" });
+    if let Some(why) = gave_up {
+        fault(core, live, task, TaskFault::GaveUp, &why);
+    }
+}
+
+// ───────────────────────────────── faults ─────────────────────────────────
+
+/// The effort levels of the models workers run on (`fault` cannot wait for a list).
+static LEVELS: Mutex<Vec<(ProviderId, String, Vec<String>)>> = Mutex::new(Vec::new());
+
+/// The first look of this process.
+async fn begin(core: &Arc<Core>, live: &Live, mem: &mut Mem) {
+    if std::mem::replace(&mut mem.hands.begun, true) {
+        return;
+    }
+    mem.hands.queue.clone_from(&mem.restart);
+    let (provider, model) = live.read(|r| (r.provider.clone(), r.model.clone()));
+    if LEVELS.lock().iter().any(|(p, m, _)| *p == provider && *m == model) {
+        return;
+    }
+    if let Some(m) = crate::tuning::model_info(core, &provider, &model).await {
+        LEVELS.lock().push((provider, model, m.caps.reasoning.efforts));
+    }
 }
 
 /// The agent of `task` did not get it done: what comes next (`faults::next_step`) is carried out in the record.
-#[allow(dead_code)]
 pub(super) fn fault(core: &Core, live: &Live, task: &str, fault: TaskFault, why: &str) {
-    live.change(core, |r| r.end_task(task, failed(if why.trim().is_empty() { fault.words().to_string() } else { why.trim().to_string() })));
+    let why = if why.trim().is_empty() { fault.words().to_string() } else { why.trim().to_string() };
+    let max_agents = PragmaSettings::read(|k| core.store.get_setting(k).ok().flatten()).max_agents;
+    let next = live.change(core, |r| {
+        let now = now_ms();
+        let row = r.task(task).filter(|t| !t.state.is_finished())?.clone();
+        let phase = r.status.phases.iter().find(|p| p.tasks.iter().any(|t| t.name == task))?;
+        let alike = row.role == TaskRole::Worker && {
+            // As it will be when this one has failed.
+            let mut then = phase.clone();
+            for t in then.tasks.iter_mut().filter(|t| t.name == task) {
+                t.ask = Some(faults::TaskAsk { fault, why: clip(&why, MAX_STATUS_TEXT), owner: false, since_ms: now });
+            }
+            faults::shared_failure(&then).is_some_and(|(all, _)| all.iter().any(|n| n == task))
+        };
+        let used: usize = r.status.tasks().map(|t| t.tried.len()).sum();
+        let spare = if r.status.spend.agents >= u32::from(max_agents) { 0 } else { faults::spare_agents(r.spec.task_count()).saturating_sub(used) };
+        let next = faults::next_step(fault, row.role, r.spec.on_failure, row.tried.len() + 1, spare, alike);
+        match next {
+            NextStep::Fresh { keep, stronger } => {
+                let run = r.runs.remove(task);
+                match run.as_ref().filter(|_| keep) {
+                    Some(x) => r.from.insert(task.to_string(), x.branch.clone()),
+                    None => r.from.remove(task),
+                };
+                let known = LEVELS.lock().iter().find(|(p, m, _)| *p == r.provider && *m == r.model).map(|x| x.2.clone());
+                let effort = if stronger { faults::stronger(&known.unwrap_or_default(), row.effort.as_deref()) } else { row.effort.clone() };
+                let agent = run.as_ref().map(|x| x.agent).or(row.agent);
+                r.past.extend(run.map(|x| (task.to_string(), x)));
+                let t = r.task_mut(task)?;
+                t.tried.extend(agent.map(|a| TaskTry::new(a, fault, &why, row.effort.clone(), now)));
+                (t.state, t.step, t.agent, t.started_ms, t.effort) = (TaskState::Waiting, TaskStep::Work, None, None, effort);
+                (t.check, t.changed) = (None, None);
+                if !keep {
+                    t.review = None;
+                }
+                t.note = faults::nth_agent(t.tried.len());
+            }
+            NextStep::Ask => steer::ask(&mut r.status, task, fault, &why, fault == TaskFault::Stopped, now),
+            NextStep::GiveUp => {
+                r.end_task(task, failed(clip(&why, MAX_STATUS_TEXT)));
+                if row.role != TaskRole::Worker {
+                    r.ledger.release(task);
+                }
+                if let Some(t) = r.task_mut(task) {
+                    (t.step, t.note) = (TaskStep::Work, None);
+                }
+            }
+            NextStep::TakeIt => {
+                let t = r.task_mut(task)?;
+                (t.step, t.note) = (TaskStep::Merge, Some("merged although findings stand".into()));
+            }
+        }
+        Some(next)
+    });
+    if let Some(next) = next {
+        tracing::info!("workflow {}: task {task}: {fault:?}, so {next:?}", live.id);
+        live.wake.notify_one();
+    }
 }
 
+pub(super) fn failed(error: impl Into<String>) -> TaskState { TaskState::Failed { error: error.into() } }
+
+// ───────────────────────────────── words ─────────────────────────────────
+
 /// Say something to the agent of `task`, in its room, and start its turn on it. Only a finish after this message counts
-/// from now on. False when its agent cannot be told now.
+/// from now on. False when it does not reach it now: the message is in its room, and it is handed over when it is back.
 pub(super) fn tell(core: &Core, live: &Live, task: &str, words: &str) -> bool {
     let Some(info) = live.read(|r| r.runs.get(task).map(|x| x.agent)).and_then(|a| core.agent_info(a).ok()) else { return false };
     let msg = crate::agents::text_message(info.category, info.room, Author::System, words);
     live.change(core, |r| {
         if let Some(x) = r.runs.get_mut(task) {
-            x.after = Some(msg.id);
+            (x.after, x.filed) = (Some(msg.id), None);
+            (x.helped.untold, x.helped.cut, x.helped.resumed) = (true, None, false);
         }
     });
     core.publish(Event::MessageCreated(msg.clone()));
-    core.deliver(&info, &msg, words, MentionRole::Routed, Vec::new(), Vec::new())
+    give(core, live, task, &info, &msg)
 }
 
-pub(super) fn failed(error: impl Into<String>) -> TaskState { TaskState::Failed { error: error.into() } }
-
-/// Remember since when a worker waits for a person or for room; after 24 hours its task has failed.
-fn waited(core: &Core, live: &Live, task: &str, seen: Seen) -> Seen {
-    let what = match &seen {
-        Seen::Waits(w) if w.kind == WaitKind::Owner => Some("waited 24 hours for the owner"),
-        Seen::Waits(w) if w.kind == WaitKind::Room => Some("waited 24 hours for room to go on"),
-        _ => None,
-    };
-    // Asked for every worker at every look: most wait for nothing and have nothing to write.
-    if what.is_none() && live.read(|r| r.runs.get(task).is_none_or(|x| x.waits_since.is_none())) {
-        return seen;
+/// Hand over the engine's last message to an agent.
+fn give(core: &Core, live: &Live, task: &str, info: &AgentInfo, msg: &Message) -> bool {
+    let given = core.deliver(info, msg, &msg.text(), MentionRole::Routed, Vec::new(), Vec::new()) || core.dispatched.has(msg.id, info.id);
+    if given {
+        live.change(core, |r| {
+            if let Some(x) = r.runs.get_mut(task) {
+                x.helped.untold = false;
+            }
+        });
     }
-    let since = live.change(core, |r| {
-        let run = r.runs.get_mut(task)?;
-        run.waits_since = what.map(|_| run.waits_since.unwrap_or_else(now_ms));
-        run.waits_since
+    given
+}
+
+/// The engine's last message to an agent that did not reach it.
+fn untold(core: &Core, live: &Live, task: &str) -> Option<Message> {
+    let id = live.read(|r| r.runs.get(task).filter(|x| x.helped.untold).and_then(|x| x.after))?;
+    core.store.get_message(id).ok().flatten()
+}
+
+/// An agent of a workflow posts `text` in a room. False: it is shown there and wakes nobody. The error is for the agent.
+pub(super) fn may_post(core: &Core, live: &Live, task: &str, agent: AgentId, text: &str) -> anyhow::Result<bool> {
+    let posts = live.change(core, |r| {
+        let runs = r.task(task).is_some_and(|t| t.state == TaskState::Running);
+        let x = r.runs.get_mut(task).filter(|x| runs && x.agent == agent)?;
+        // Its report comes this way too, and is no post.
+        if crate::spawn::is_finish(text) {
+            return Some(0);
+        }
+        x.helped.posts = x.helped.posts.saturating_add(1);
+        Some(x.helped.posts)
     });
-    match (what, since) {
-        (Some(what), Some(since)) if now_ms().saturating_sub(since) > WAIT_MS => Seen::Ended(failed(what)),
-        _ => seen,
+    match posts {
+        Some(n) if n > swarm::MAX_POSTS => anyhow::bail!(swarm::POSTS_OVER),
+        Some(_) => Ok(false),
+        None => Ok(true),
     }
 }
 
 /// Hand a worker its task: the message is posted once (its id is recorded) and delivered. `again`: it did not take a
 /// turn on it. False when it could not be handed over now.
 pub(super) fn hand(core: &Arc<Core>, live: &Live, owner: &AgentInfo, task: &str, again: bool) -> bool {
-    let (run, words) = live.read(|r| (r.runs.get(task).cloned(), text::task(r, &owner.spec.name, task)));
+    let (run, words) = live.read(|r| (r.runs.get(task).cloned(), r.words(&owner.spec.name, |v| v.brief(task, r.runs.get(task).is_some_and(|x| x.takes_over)))));
     let (Some(run), Some(words)) = (run, words) else { return false };
     let Ok(info) = core.agent_info(run.agent) else { return false };
     let mut msg = crate::agents::text_message(info.category, info.room, Author::Agent(owner.id), &words);
@@ -161,17 +460,106 @@ pub(super) fn say(core: &Core, info: &AgentInfo, words: &str) -> bool {
     core.deliver(info, &msg, words, MentionRole::Routed, Vec::new(), Vec::new())
 }
 
-/// A worker that is back online goes on: with what it was owed, its task if it never began, else a word to go on.
+/// A worker that is back goes on: with what it was owed, its task if it never began, else a word to go on.
 fn go_on(core: &Arc<Core>, live: &Live, owner: &AgentInfo, task: &str, agent: AgentId) {
     let Ok(info) = core.agent_info(agent) else { return };
     if core.agent_rt(agent).is_some_and(|rt| rt.handle.has_pending_input()) {
         return;
     }
-    if said(core, &info).is_some() {
-        tell(core, live, task, text::GO_ON);
+    if let Some(msg) = untold(core, live, task) {
+        give(core, live, task, &info, &msg);
+    } else if said(core, &info).is_some() {
+        tell(core, live, task, swarm::GO_ON);
     } else {
         hand(core, live, owner, task, true);
     }
+}
+
+/// Agents that all go on again begin one after the other, and only while there is room. `Err`: not yet, look again after.
+fn its_turn(core: &Core, live: &Live, mem: &mut Mem, task: &str) -> Result<(), Duration> {
+    // Whoever put it back later (a pause, a provider that answers again) has waited for its turn already.
+    if !mem.hands.queue.contains(task) {
+        return Ok(());
+    }
+    if let Some(left) = mem.hands.next.map(|n| n.saturating_duration_since(Instant::now())).filter(|d| !d.is_zero()) {
+        return Err(left);
+    }
+    let (provider, tries, alone) = live.read(|r| {
+        let busy = |x: &Run| core.agent_rt(x.agent).is_some_and(|rt| rt.handle.info().state.lifecycle() == Lifecycle::Busy);
+        (r.provider.clone(), r.outage.as_ref().is_some_and(|o| o.probe.as_deref() == Some(task)), !r.runs.values().any(busy))
+    });
+    if !tries && let Err(full) = room::room(core, live, mem, &provider, alone) {
+        mem.full = true;
+        return Err(full.after);
+    }
+    mem.hands.next = Some(Instant::now() + core.cfg.swarm.apart);
+    mem.hands.queue.remove(task);
+    Ok(())
+}
+
+// ───────────────────────────────── what its room says ─────────────────────────────────
+
+/// A call an agent made, without its answer.
+struct Call {
+    name: String,
+    input: String,
+}
+
+impl Call {
+    fn changes_files(&self) -> bool {
+        const EDITS: &[&str] = &["write_file", "edit_file", "multi_edit", "apply_patch", "delete_file", "resolve_conflict", "Write", "Edit", "MultiEdit", "NotebookEdit"];
+        EDITS.contains(&self.name.as_str())
+    }
+}
+
+/// The calls of these messages by this agent, oldest first. Waiting for something that runs is no call here.
+fn calls(all: &[Message], agent: AgentId) -> Vec<Call> {
+    const WAITS: &[&str] = &["BashOutput", "TaskOutput", "KillShell", "Monitor", "delegate", "finish_task"];
+    let parts = all.iter().filter(|m| m.author == Author::Agent(agent)).flat_map(|m| &m.parts);
+    parts
+        .filter_map(|p| match p {
+            Part::ToolCall { name, input, .. } => Some(Call { name: name.rsplit("__").next().unwrap_or(name).to_string(), input: input.to_string() }),
+            _ => None,
+        })
+        .filter(|c| !WAITS.contains(&c.name.as_str()))
+        .collect()
+}
+
+/// The last call was made again and again with hardly another one between, and nothing was edited: the call, how often.
+fn looping(calls: &[Call]) -> Option<(String, usize)> {
+    let tail = &calls[calls.iter().rposition(Call::changes_files).map_or(0, |i| i + 1)..];
+    let last = tail.last()?;
+    let same = |c: &Call| c.name == last.name && c.input == last.input;
+    let at: Vec<usize> = tail.iter().enumerate().filter(|(_, c)| same(c)).map(|(i, _)| i).collect();
+    let from = *at.get(at.len().checked_sub(LOOP)?)?;
+    let others: HashSet<(&str, &str)> = tail[from..].iter().filter(|c| !same(c)).map(|c| (c.name.as_str(), c.input.as_str())).collect();
+    (others.len() <= LOOP_OTHERS).then(|| (format!("{} {}", last.name, clip(&last.input, 160)), at.len()))
+}
+
+/// Its room from before and since the engine's last message to it.
+fn room_since(core: &Core, info: &AgentInfo, since: MessageId) -> (Vec<Message>, Vec<Message>) {
+    let mut before = core.history(info.room, None, CALLS_IN).unwrap_or_default();
+    let after = match before.iter().position(|m| m.id == since) {
+        Some(i) => before.split_off(i + 1),
+        None => std::mem::take(&mut before),
+    };
+    (before, after)
+}
+
+/// In the turn that just ended it got further: its branch moved, or it made a call it had not made before.
+async fn got_further(core: &Arc<Core>, live: &Live, info: &AgentInfo, task: &str, run: &Run) -> bool {
+    let head = land::heads(core, info.category, vec![run.branch.clone()]).await.remove(&run.branch);
+    let moved = head.is_some() && run.head.as_ref().or(run.base.as_ref()).is_some_and(|h| Some(h) != head.as_ref());
+    if head.is_some() && head != run.head {
+        live.change(core, |r| {
+            if let Some(x) = r.runs.get_mut(task) {
+                x.head = head;
+            }
+        });
+    }
+    let (before, after) = room_since(core, info, run.after.unwrap_or(run.message));
+    let known: HashSet<(String, String)> = calls(&before, info.id).into_iter().map(|c| (c.name, c.input)).collect();
+    moved || calls(&after, info.id).into_iter().any(|c| !known.contains(&(c.name, c.input)))
 }
 
 pub(super) async fn online(core: &Arc<Core>, agent: AgentId) -> Result<(), Off> {
@@ -230,7 +618,7 @@ async fn worker(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo,
     let wait = |kind: WaitKind, text: String| Seen::Waits(Wait { kind, text, agent: Some(run.agent), merge: None, account: false });
     let read = || match core.agent_info(run.agent) {
         Ok(i) => Ok(i),
-        Err(e) if e.code == ErrorCode::NotFound => Err(Seen::Ended(failed("was removed before it finished"))),
+        Err(e) if e.code == ErrorCode::NotFound => Err(Seen::Fault(TaskFault::Stopped, "was removed before it finished".into())),
         Err(_) => Err(Seen::Soon(SETTLE)),
     };
     let info = match read() {
@@ -239,28 +627,38 @@ async fn worker(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo,
     };
     mem.rooms.insert(info.room, info.id);
     if let Some(f) = &info.meta.fired {
-        return Seen::Ended(failed(format!("was let go: {}", f.reason)));
+        return Seen::Fault(TaskFault::Stopped, format!("was let go: {}", f.reason));
     }
     let back = mem.restart.contains(task);
     if back && let Some(s) = finished(core, &info, run.after) {
-        return Seen::Ended(text::outcome(&s));
+        return Seen::Reported(s);
     }
     let state = core.effective_state(&info);
     let quiet = crate::quiesce::is_quiesced(core);
     let restarting = || wait(WaitKind::Room, format!("{who} goes on after the restart for an update."));
+    let set = |f: &dyn Fn(&mut Run)| {
+        live.change(core, |r| {
+            if let Some(x) = r.runs.get_mut(task) {
+                f(x);
+            }
+        })
+    };
+    if state.lifecycle() != Lifecycle::Busy {
+        mem.hands.quiet.remove(&info.id);
+    }
+    if state.lifecycle() != Lifecycle::Error {
+        mem.hands.crashed.remove(&info.id);
+    }
     match state.lifecycle() {
         Lifecycle::Busy => {
             mem.restart.remove(task);
+            mem.hands.queue.remove(task);
             mem.idle.remove(&info.id);
             if matches!(state, AgentState::AwaitingPermission { .. }) {
-                mem.heard.insert(info.id, now_ms());
+                mem.hands.quiet.remove(&info.id);
                 return wait(WaitKind::Owner, format!("{who} needs your permission to go on."));
             }
-            let heard = *mem.heard.entry(info.id).or_insert_with(now_ms);
-            if now_ms().saturating_sub(heard) > SILENT_MS {
-                return Seen::Ended(failed("was silent for 60 minutes"));
-            }
-            Seen::Working
+            busy(core, live, mem, &info, task, run, &state, quiet)
         }
         Lifecycle::OnlineIdle => {
             let Some(rt) = core.agent_rt(info.id) else { return Seen::Soon(SETTLE) };
@@ -274,43 +672,62 @@ async fn worker(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo,
             if has_cards(core, &info) {
                 return wait(WaitKind::Owner, format!("{who} waits for your answer."));
             }
+            // The engine cut its turn, and here is why.
+            if let Some(words) = run.helped.cut.as_ref().filter(|_| !quiet) {
+                mem.restart.remove(task);
+                mem.idle.remove(&info.id);
+                tell(core, live, task, words);
+                return Seen::Soon(SETTLE);
+            }
             let left = mem.settling(info.id, rt.handle.turn());
             if run.delivered && !left.is_zero() {
                 return Seen::Soon(left);
             }
             if let Some(s) = finished(core, &info, run.after) {
-                return Seen::Ended(text::outcome(&s));
+                return Seen::Reported(s);
             }
             if quiet {
                 return restarting();
             }
-            mem.restart.remove(task);
-            if !run.delivered {
-                hand(core, live, owner, task, false);
-                return Seen::Soon(SETTLE);
-            }
             // mlcd cut its turn (or dropped its task from the mailbox), not a person, and nobody told it to continue.
             if back {
+                if let Err(d) = its_turn(core, live, mem, task) {
+                    return Seen::Soon(d);
+                }
+                mem.restart.remove(task);
                 mem.idle.remove(&info.id);
                 go_on(core, live, owner, task, info.id);
                 return Seen::Soon(SETTLE);
             }
+            if !run.delivered {
+                hand(core, live, owner, task, false);
+                return Seen::Soon(SETTLE);
+            }
+            if let Some(msg) = untold(core, live, task) {
+                mem.idle.remove(&info.id);
+                give(core, live, task, &info, &msg);
+                return Seen::Soon(SETTLE);
+            }
             if was_stopped(core, &info) {
-                return Seen::Ended(failed("was stopped by the owner before it finished"));
+                return Seen::Fault(TaskFault::Stopped, "was stopped by the owner before it finished".into());
             }
             let last = said(core, &info);
-            if run.nudges >= MAX_NUDGES {
-                let words = last.map(|w| text::clip(&w, 600)).filter(|w| !w.is_empty()).unwrap_or_else(|| "(none)".into());
-                return Seen::Ended(failed(format!("stopped twice without reporting; its last words: {words}")));
-            }
-            live.change(core, |r| {
-                if let Some(x) = r.runs.get_mut(task) {
-                    x.nudges += 1;
-                }
-            });
+            let words = || last.as_deref().map(|w| clip(w, 200)).filter(|w| !w.is_empty()).unwrap_or_else(|| "(none)".into());
             mem.idle.remove(&info.id);
+            if last.is_some() && got_further(core, live, &info, task, run).await {
+                if run.helped.goes >= MAX_GOES {
+                    return Seen::Fault(TaskFault::NoReport, format!("ended {MAX_GOES} turns without a report; its last words: {}", words()));
+                }
+                set(&|x| (x.helped.goes, x.nudges) = (x.helped.goes + 1, 0));
+                tell(core, live, task, swarm::CONTINUE);
+                return Seen::Soon(SETTLE);
+            }
+            if run.nudges >= MAX_NUDGES {
+                return Seen::Fault(TaskFault::NoReport, format!("stopped without a report, also after {MAX_NUDGES} reminders; its last words: {}", words()));
+            }
+            set(&|x| x.nudges += 1);
             if last.is_some() {
-                tell(core, live, task, text::NUDGE);
+                tell(core, live, task, swarm::NUDGE);
             } else {
                 hand(core, live, owner, task, true);
             }
@@ -318,38 +735,46 @@ async fn worker(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo,
         }
         Lifecycle::Error => {
             let error = match &state {
-                AgentState::Failed { error } => text::clip(error, 600),
+                AgentState::Failed { error } => clip(error, 600),
                 _ => "it stopped with an error".into(),
             };
             if let Some(h) = &info.meta.hold {
                 return held(h, &who, info.id);
             }
-            if run.retries >= MAX_RETRIES {
-                return Seen::Ended(failed(error));
-            }
             if quiet {
                 return restarting();
             }
-            let tries = |by: i16| {
-                live.change(core, |r| {
-                    if let Some(x) = r.runs.get_mut(task) {
-                        x.retries = x.retries.saturating_add_signed(by as i8);
-                    }
-                })
-            };
-            tries(1);
-            mem.restart.remove(task);
+            if !back {
+                if room::trouble(core, live, mem, task, &error) {
+                    return room::waits(live, Some(info.id)).map_or(Seen::Soon(SETTLE), Seen::Waits);
+                }
+                if run.retries >= MAX_RETRIES {
+                    return Seen::Fault(TaskFault::Crashed, error);
+                }
+                let since = *mem.hands.crashed.entry(info.id).or_insert_with(Instant::now);
+                let left = core.cfg.swarm.crashed.saturating_sub(since.elapsed());
+                if !left.is_zero() {
+                    return Seen::Soon(left);
+                }
+                set(&|x| x.retries += 1);
+            } else if let Err(d) = its_turn(core, live, mem, task) {
+                return Seen::Soon(d);
+            }
             mem.idle.remove(&info.id);
             match online(core, info.id).await {
                 Ok(()) => {
+                    mem.restart.remove(task);
+                    mem.hands.crashed.remove(&info.id);
                     go_on(core, live, owner, task, info.id);
                     Seen::Working
                 }
                 Err(Off::Room(why)) => {
-                    tries(-1);
+                    if !back {
+                        set(&|x| x.retries = x.retries.saturating_sub(1));
+                    }
                     wait(WaitKind::Room, format!("{who} waits for room to go on: {why}"))
                 }
-                Err(Off::Failed(why)) => Seen::Ended(failed(format!("{error} (it could not be brought back: {why})"))),
+                Err(Off::Failed(why)) => Seen::Fault(TaskFault::Crashed, format!("{error} (it could not be brought back: {why})")),
             }
         }
         Lifecycle::Offline => {
@@ -365,15 +790,16 @@ async fn worker(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo,
             }
             if let AgentState::Finished { summary } = &state
                 && !summary.trim().is_empty()
+                && run.after.is_none()
             {
-                return Seen::Ended(text::outcome(summary));
+                return Seen::Reported(summary.clone());
             }
             if let Some(s) = finished(core, &info, run.after) {
-                return Seen::Ended(text::outcome(&s));
+                return Seen::Reported(s);
             }
-            // Turned off by hand is the end of its task, also while it waited for a limit. The online cap's doing is not.
+            // Turned off by hand is the owner's decision, also while it waited for a limit. The online cap's doing is not.
             if !back && !core.activity.was_evicted(info.id) {
-                return Seen::Ended(failed("was turned off before it finished"));
+                return Seen::Fault(TaskFault::Stopped, "was turned off before it finished".into());
             }
             if let Some(h) = &info.meta.hold {
                 return held(h, &who, info.id);
@@ -384,6 +810,9 @@ async fn worker(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo,
             if quiet {
                 return restarting();
             }
+            if let Err(d) = its_turn(core, live, mem, task) {
+                return Seen::Soon(d);
+            }
             match online(core, info.id).await {
                 Ok(()) => {
                     mem.restart.remove(task);
@@ -392,28 +821,92 @@ async fn worker(core: &Arc<Core>, live: &Live, mem: &mut Mem, owner: &AgentInfo,
                     Seen::Working
                 }
                 Err(Off::Room(why)) => wait(WaitKind::Room, format!("{who} waits for room to go on: {why}")),
-                Err(Off::Failed(why)) => Seen::Ended(failed(format!("could not be brought back online: {why}"))),
+                Err(Off::Failed(why)) => Seen::Fault(TaskFault::Crashed, format!("could not be brought back online: {why}")),
             }
         }
     }
+}
+
+/// An agent in a turn: is it alive, and does it get anywhere? The first time its turn is cut and it is told what was seen.
+#[allow(clippy::too_many_arguments)]
+fn busy(core: &Core, live: &Live, mem: &mut Mem, info: &AgentInfo, task: &str, run: &Run, state: &AgentState, quiesced: bool) -> Seen {
+    let now = now_ms();
+    // A build that waits for its turn is a sign of life, and nobody is judged while mlcd waits for an update.
+    if quiesced || crate::build_slots::waits(core, info.id) {
+        mem.heard.insert(info.id, now);
+    }
+    let silent = mem.hands.quiet.entry(info.id).or_default().look(now, mem.heard.get(&info.id).copied());
+    let times = &core.cfg.swarm;
+    let most = if matches!(state, AgentState::RunningTool { name } if name.ends_with("delegate")) { times.silent_delegate } else { times.silent };
+    let cut = |words: String, f: &dyn Fn(&mut Helped)| {
+        live.change(core, |r| {
+            if let Some(x) = r.runs.get_mut(task) {
+                x.helped.cut = Some(words);
+                f(&mut x.helped);
+            }
+        });
+        if let Some(rt) = core.agent_rt(info.id) {
+            rt.handle.cancel();
+        }
+        Seen::Soon(BRIEF)
+    };
+    if Duration::from_millis(silent) >= most {
+        if run.helped.silent || run.helped.cut.is_some() {
+            return Seen::Fault(TaskFault::Silent, format!("gave no sign of life for {} minutes, twice", most.as_secs().div_ceil(60)));
+        }
+        tracing::warn!("workflow {}: the agent of {task} is silent; its turn is cut", live.id);
+        mem.hands.quiet.remove(&info.id);
+        return cut(swarm::GO_ON.into(), &|h| h.silent = true);
+    }
+    // Its turn is ending.
+    if run.helped.cut.is_some() {
+        return Seen::Soon(SETTLE);
+    }
+    let due = mem.hands.calls.get(&info.id).is_none_or(|at| at.elapsed() >= LOOK_AT_CALLS);
+    if due {
+        mem.hands.calls.insert(info.id, Instant::now());
+        if let Some((call, times)) = looping(&calls(&room_since(core, info, run.after.unwrap_or(run.message)).1, info.id)) {
+            if run.helped.looped {
+                return Seen::Fault(TaskFault::Looping, format!("made the same call {times} times and changed nothing: {call}"));
+            }
+            tracing::warn!("workflow {}: the agent of {task} repeats itself; its turn is cut", live.id);
+            return cut(swarm::looped(&call, times), &|h| h.looped = true);
+        }
+    }
+    Seen::Working
 }
 
 /// Turn off the workers whose task has ended, so they take no room. One that finished and got more to do keeps on
 /// until that is done; a cancelled or failed one is stopped, and what it had written is saved on its branch. Answers
 /// when to look again at one that is still on: [`BRIEF`] when it is between two turns.
 pub(super) async fn release(core: &Arc<Core>, live: &Live) -> Option<Duration> {
-    let due: Vec<(String, AgentId, bool)> = live.read(|r| {
-        r.runs
-            .iter()
-            .filter(|(_, x)| !x.released)
-            .filter_map(|(n, x)| r.task(n).filter(|t| t.state.is_finished()).map(|t| (n.clone(), x.agent, matches!(t.state, TaskState::Done { .. }))))
-            .collect()
+    // One that the owner stopped stays as it is: he may write to it, and it goes on. What it wrote is saved once it rests.
+    let stopped: Vec<(String, AgentId)> = live.read(|r| {
+        let all = r.status.tasks().filter(|t| waits_for_owner(t) && !r.status.state.is_finished() && !r.cancelling);
+        all.filter_map(|t| Some((t.name.clone(), r.runs.get(&t.name).filter(|x| !x.helped.saved && !x.released)?.agent))).collect()
+    });
+    for (task, agent) in stopped {
+        let Ok(info) = core.agent_info(agent) else { continue };
+        if core.agent_rt(agent).is_some_and(|rt| !rt.handle.at_rest()) || closing(core) {
+            continue;
+        }
+        save_unfinished(core, live, &info, true).await;
+        live.change(core, |r| {
+            if let Some(x) = r.runs.get_mut(&task) {
+                x.helped.saved = true;
+            }
+        });
+    }
+    let due: Vec<(AgentId, bool)> = live.read(|r| {
+        let over = r.cancelling || r.status.state.is_finished();
+        let ended = r.runs.iter().filter_map(|(n, x)| r.task(n).filter(|t| t.state.is_finished() && (over || !waits_for_owner(t))).map(|t| (x, t.is_done())));
+        ended.chain(r.past.iter().map(|(_, x)| (x, false))).filter(|(x, _)| !x.released).map(|(x, done)| (x.agent, done)).collect()
     });
     if due.is_empty() {
         return None;
     }
     // All of them hear it first: turning them off one by one waits for each to stop.
-    let stopped: Vec<AgentId> = due.iter().filter(|d| !d.2).map(|d| d.1).collect();
+    let stopped: Vec<AgentId> = due.iter().filter(|d| !d.1).map(|d| d.0).collect();
     for rt in stopped.iter().filter_map(|id| core.agent_rt(*id)) {
         rt.handle.cancel();
     }
@@ -426,7 +919,7 @@ pub(super) async fn release(core: &Arc<Core>, live: &Live) -> Option<Duration> {
     }
     let mut again: Option<Duration> = None;
     let mut later = |d: Duration| again = Some(again.map_or(d, |a| a.min(d)));
-    for (task, id, done) in due {
+    for (id, done) in due {
         match core.agent_info(id) {
             Err(e) if e.code == ErrorCode::NotFound => {}
             Err(_) => {
@@ -453,12 +946,13 @@ pub(super) async fn release(core: &Arc<Core>, live: &Live) -> Option<Duration> {
                     }
                 }
                 if !done {
-                    save_unfinished(core, live, &info).await;
+                    save_unfinished(core, live, &info, false).await;
                 }
             }
         }
         live.change(core, |r| {
-            if let Some(x) = r.runs.get_mut(&task) {
+            let past = r.past.iter_mut().map(|(_, x)| x);
+            for x in r.runs.values_mut().chain(past).filter(|x| x.agent == id) {
                 x.released = true;
             }
         });
@@ -467,11 +961,11 @@ pub(super) async fn release(core: &Arc<Core>, live: &Live) -> Option<Duration> {
 }
 
 /// A stopped worker commits nothing any more: what its working copy holds goes on its own branch, which is where the
-/// report sends the reader. It is not merged.
-async fn save_unfinished(core: &Arc<Core>, live: &Live, info: &AgentInfo) {
+/// report sends the reader. It is not merged. `rests`: it is still online, between two turns.
+async fn save_unfinished(core: &Arc<Core>, live: &Live, info: &AgentInfo, rests: bool) {
     // Nobody brings it back meanwhile.
     let _guard = core.lifecycle.lock().await;
-    if core.agent_rt(info.id).is_some() || !info.workdir.is_dir() {
+    if (!rests && core.agent_rt(info.id).is_some()) || !info.workdir.is_dir() {
         return;
     }
     let saved = async {
@@ -490,5 +984,52 @@ async fn save_unfinished(core: &Arc<Core>, live: &Live, info: &AgentInfo) {
             let note = format!("The unfinished work of {} could not be saved on its branch ({}). Its files are still in its working copy, {}.", at_name(&info.spec.name), e.message.trim_end_matches('.'), info.workdir.display());
             live.change(core, |r| r.status.notes.push(note));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mac_that_slept_makes_nobody_silent() {
+        let (mut q, min) = (Quiet::default(), 60_000);
+        assert_eq!(q.look(1_000_000, None), 0);
+        // Looked at every 30 s, nothing heard.
+        assert_eq!(q.look(1_030_000, Some(990_000)), 30_000);
+        // Eight hours asleep count as one minute.
+        assert_eq!(q.look(1_030_000 + 8 * 60 * min, Some(990_000)), 90_000);
+        // A clock that was set back counts nothing.
+        assert_eq!(q.look(2_000_000, None), 90_000);
+        // A sign of life since the last look.
+        assert_eq!(q.look(2_030_000, Some(2_010_000)), 0);
+        assert_eq!(q.look(2_050_000, Some(2_010_000)), 20_000);
+    }
+
+    fn call(name: &str, input: &str) -> Call { Call { name: name.into(), input: input.into() } }
+
+    #[test]
+    fn six_equal_calls_without_an_edit_are_a_loop() {
+        let test = || call("run_command", "cargo test");
+        let mut all: Vec<Call> = (0..5).map(|_| test()).collect();
+        assert!(looping(&all).is_none());
+        all.push(test());
+        assert_eq!(looping(&all).unwrap().1, 6);
+        // An edit begins the count again.
+        all.push(call("edit_file", "a.rs"));
+        all.push(test());
+        assert!(looping(&all).is_none());
+        // Two calls in turn are a loop too, but not a command between six different ones: those may change files.
+        let turns: Vec<Call> = (0..12).map(|i| if i % 2 == 0 { call("read_file", "a.rs") } else { test() }).collect();
+        assert!(looping(&turns).is_some());
+        let tries: Vec<Call> = (0..12).map(|i| if i % 2 == 0 { call("run_command", &format!("sed -i '' s/{i}/x/ a.rs")) } else { test() }).collect();
+        assert!(looping(&tries).is_none());
+    }
+
+    #[test]
+    fn a_report_is_recognised_by_its_start() {
+        assert!(is_same("Wrote a.\nMore.", " Wrote a.\nMore."));
+        assert!(is_same(&"a".repeat(20_000), &"a".repeat(16_000)));
+        assert!(!is_same("Wrote a.", "Wrote b."));
     }
 }
