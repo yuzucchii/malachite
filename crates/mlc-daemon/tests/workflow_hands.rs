@@ -348,3 +348,36 @@ async fn a_cancel_keeps_uncommitted_edits_on_the_branch() {
     let names = f.workers().await;
     assert_eq!((f.on(&names[0], "api.txt").await.as_deref(), f.on("boss", "api.txt").await), (Some("it works\n"), None));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_owner_always_allows_the_orchestrator_its_agents_may_too() {
+    let f = swarm(|n, a, _| {
+        Some(match (n, a) {
+            ("api", 0) => bash("frobnicate-xyz --now; true"),
+            ("api", a) => does(n, a - 1),
+            _ => say("ok"),
+        })
+    })
+    .await;
+    f.c.call(Request::SetPermissionMode { agent: f.boss.id, mode: PermissionMode::WorkspaceWrite }).await.unwrap();
+    // The orchestrator runs it once, and the owner allows it always.
+    let run = f.tool("bash", json!({"command": "frobnicate-xyz --now; true"}));
+    let allow = async {
+        let started = std::time::Instant::now();
+        loop {
+            let Response::Permissions(p) = f.c.call(Request::ListPermissions { category: Some(f.cat) }).await.unwrap() else { panic!() };
+            if let Some(p) = p.first() {
+                f.c.call(Request::ResolvePermission { id: p.id, allow: true, scope: PermissionScope::Agent, reason: None }).await.unwrap();
+                return;
+            }
+            assert!(started.elapsed() < WAIT, "nobody asked");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::join!(run, allow);
+    f.start(job(vec![task("api")])).await.unwrap();
+    let (w, _) = f.ended().await;
+    assert_eq!(w.state, WorkflowState::Done, "{w:#?}");
+    let Response::Permissions(left) = f.c.call(Request::ListPermissions { category: Some(f.cat) }).await.unwrap() else { panic!() };
+    assert!(left.is_empty(), "its agent asked again: {left:?}");
+}
