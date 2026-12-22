@@ -333,6 +333,9 @@ pub struct BuildsStatus {
     /// What the store does right now, in words ("packs the Rust build of rigger").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub doing: Option<String>,
+    /// Answer to [`BuildsRequest::Pack`]: which builds stayed as they are, and why, a sentence each.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<String>,
     /// Languages it knows builds of, for rules.
     pub languages: Vec<String>,
 }

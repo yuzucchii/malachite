@@ -191,6 +191,42 @@ fn space_between_pieces_is_won_back() {
 }
 
 #[test]
+fn a_limit_counts_what_is_left_and_not_what_was_just_deleted() {
+    let p = place();
+    let store = Store::open(&p.store).unwrap();
+    let other = p.folder.with_file_name("other");
+    write(&p.folder.join("big"), noise(1, 18 << 20));
+    write(&p.folder.join("shared"), noise(2, 2 << 20));
+    write(&other.join("shared"), noise(2, 2 << 20));
+    put_away(&store, &p.folder);
+    put_away(&store, &other);
+    let limit = 12 << 20;
+    assert!(store.over(limit, 0, &|_| true).unwrap());
+    store.drop_pack(&p.folder).unwrap();
+    // The other build must not go for space that nobody needs any more.
+    assert!(!store.over(limit, 0, &|_| true).unwrap());
+    assert!(store.has(&other).unwrap());
+    assert!(store.over(limit, 11 << 20, &|_| true).unwrap(), "builds that are not packed count");
+    store.drop_pack(&other).unwrap();
+    assert!(!store.over(0, 0, &|_| true).unwrap(), "an index of nothing is no build");
+}
+
+#[test]
+fn the_index_shrinks_when_its_packs_are_gone() {
+    let p = place();
+    let store = Store::open(&p.store).unwrap();
+    for i in 0..12_000u64 {
+        write(&p.folder.join(format!("{}/{i}", i % 50)), i.to_le_bytes());
+    }
+    put_away(&store, &p.folder);
+    let full = store.totals().unwrap().disk;
+    store.drop_pack(&p.folder).unwrap();
+    store.tidy(&|_| true).unwrap();
+    let empty = store.totals().unwrap().disk;
+    assert!(empty < 200_000 && full > 5 * empty, "{full} -> {empty}");
+}
+
+#[test]
 fn a_folder_that_changes_while_it_is_packed_stays() {
     let p = place();
     build(&p.folder);

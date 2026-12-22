@@ -69,6 +69,8 @@ struct Mine {
     used: Mutex<Millis>,
     /// Its task is over, and nothing used a build since.
     ended: AtomicBool,
+    /// "Smallest" deleted what there was, when it was last used and as the settings were: there is nothing new to look for.
+    emptied: Mutex<Option<(Millis, BuildStoreSettings)>>,
 }
 
 #[derive(Clone)]
@@ -126,7 +128,9 @@ pub(crate) async fn start(core: &Arc<Core>) {
                 if core.is_shutting_down() {
                     return;
                 }
-                pass(&core, None).await;
+                if let Err(e) = pass(&core, None).await {
+                    tracing::warn!("builds: {}", e.message);
+                }
             }
         }
     });
@@ -169,10 +173,12 @@ pub(crate) async fn enter(core: &Arc<Core>, ctx: &AgentCtx, command: &str) -> an
     }
     let mine = core.mine(ctx.agent);
     let _wanted = Wanted::new(&mine);
+    // What is packed changes only behind the gate: it is asked while this holds it.
+    let mut gate = mine.gate.clone().read_owned().await;
     if !mine.packed.lock().is_empty() && !only_looks(command) {
-        unpack(core, ctx, &mine, None).await?;
+        drop(gate);
+        gate = unpack(core, ctx, &mine, None).await?;
     }
-    let gate = mine.gate.clone().read_owned().await;
     Ok(Some(Use { mine, _gate: gate }))
 }
 
@@ -181,13 +187,13 @@ pub(crate) async fn reach(core: &Arc<Core>, ctx: &AgentCtx, path: &Path) -> anyh
     let mine = core.mine(ctx.agent);
     let Some(folder) = mine.packed.lock().iter().find(|f| path.starts_with(f)).cloned() else { return Ok(()) };
     let _wanted = Wanted::new(&mine);
-    unpack(core, ctx, &mine, Some(&folder)).await
+    unpack(core, ctx, &mine, Some(&folder)).await.map(drop)
 }
 
-/// Unpack `only` that folder, or all of the agent's.
-async fn unpack(core: &Arc<Core>, ctx: &AgentCtx, mine: &Mine, only: Option<&Path>) -> anyhow::Result<()> {
-    let Some(store) = core.build_store() else { return Ok(()) };
-    let _alone = mine.gate.clone().write_owned().await;
+/// Unpack `only` that folder, or all of the agent's. They stay while the answer lives.
+async fn unpack(core: &Arc<Core>, ctx: &AgentCtx, mine: &Mine, only: Option<&Path>) -> anyhow::Result<tokio::sync::OwnedRwLockReadGuard<()>> {
+    let alone = mine.gate.clone().write_owned().await;
+    let Some(store) = core.build_store() else { return Ok(alone.downgrade()) };
     let mut folders: Vec<PathBuf> = mine.packed.lock().iter().filter(|f| only.is_none_or(|o| o == f.as_path())).cloned().collect();
     folders.sort();
     let some = !folders.is_empty();
@@ -226,7 +232,7 @@ async fn unpack(core: &Arc<Core>, ctx: &AgentCtx, mine: &Mine, only: Option<&Pat
         // Nobody waits for the rest: the files reach the disk, and the pieces go.
         tokio::task::spawn_blocking(move || store.settle().unwrap_or_else(|e| tracing::warn!("build store: {e}")));
     }
-    Ok(())
+    Ok(alone.downgrade())
 }
 
 fn gb(bytes: u64) -> f64 { bytes as f64 / 1e9 }
@@ -379,22 +385,25 @@ fn last_used(core: &Core, info: &AgentInfo) -> Millis { core.activity.last_activ
 
 // ───────────────────────────────── the pass ─────────────────────────────────
 
-/// Do what is due. `now_for`: pack the builds of these agents without waiting for their time (`Some(None)`: of all).
-async fn pass(core: &Arc<Core>, now_for: Option<Option<AgentId>>) {
-    let Some(store) = core.build_store() else { return };
+/// Do what is due. `now_for`: pack the builds of these agents without waiting for their time (`Some(None)`: of all). What
+/// was asked for and stayed as it is, in a sentence each.
+async fn pass(core: &Arc<Core>, now_for: Option<Option<AgentId>>) -> RpcResult<Vec<String>> {
+    let mut kept = Vec::new();
+    let Some(store) = core.build_store() else { return Ok(kept) };
     let _one = core.builds.passing.lock().await;
     let settings = core.build_settings();
-    let agents = match core.list_agents(None) {
-        Ok(a) => a,
-        Err(e) => return tracing::warn!("builds: {}", e.message),
-    };
+    let agents = core.list_agents(None)?;
     let tight = core.cfg.mac.disk_free(&core.cfg.data_dir).is_some_and(|f| f < TIGHT);
     let mut due: Vec<(Millis, AgentInfo, Found, BuildPolicy)> = Vec::new();
     for info in &agents {
         if core.is_shutting_down() {
-            return;
+            return Ok(kept);
         }
+        let asked = now_for.is_some_and(|a| a.is_none_or(|a| a == info.id));
         if at_work(core, info.id) {
+            if asked {
+                kept.push(format!("{} is at work: its builds are packed when it rests.", info.spec.name));
+            }
             continue;
         }
         let used = last_used(core, info);
@@ -402,30 +411,47 @@ async fn pass(core: &Arc<Core>, now_for: Option<Option<AgentId>>) {
         // "When its agent stops": its task is over, or it is off.
         let over = core.agent_rt(info.id).is_none() || core.mine(info.id).ended.load(Ordering::SeqCst);
         let smallest = |k: &Kind| settings.policy(info.category, &k.language).level == BuildLevel::Smallest;
-        if over && now_for.is_none() && kinds::shipped().iter().any(smallest) {
+        let now = Some((used, settings.clone()));
+        let mine = core.mine(info.id);
+        if over && now_for.is_none() && kinds::shipped().iter().any(smallest) && *mine.emptied.lock() != now {
             match delete_builds(core, info, &|_, k| smallest(k)).await {
-                Ok(0) => {}
-                Ok(n) => tracing::info!("deleted the builds of {}, whose task is over: {} MB", info.spec.name, n / 1_000_000),
+                Ok(n) => {
+                    *mine.emptied.lock() = now;
+                    if n > 0 {
+                        tracing::info!("deleted the builds of {}, whose task is over: {} MB", info.spec.name, n / 1_000_000);
+                    }
+                }
                 Err(e) => tracing::debug!("builds of {}: {}", info.spec.name, e.message),
             }
         }
         for f in builds_of(core, info).await.unwrap_or_default() {
             let p = settings.policy(info.category, &f.kind.language);
-            let asked = now_for.is_some_and(|a| a.is_none_or(|a| a == info.id));
             let after = p.pack_after_min.map(|m| if tight { 0 } else { u64::from(m) });
-            if (asked || after.is_some_and(|m| idle_min >= m)) && f.own >= WORTH && f.own >= f.all / OWN_SHARE {
+            if !asked && after.is_none_or(|m| idle_min < m) {
+                continue;
+            }
+            if f.own >= WORTH && f.own >= f.all / OWN_SHARE {
                 due.push((used, info.clone(), f, p));
+            } else if asked {
+                kept.push(format!("The {} build of {} stays: packing it would free almost nothing.", f.kind.language, info.spec.name));
             }
         }
     }
     due.sort_by(|a, b| (a.0, &a.2.path).cmp(&(b.0, &b.2.path)));
     for (used, info, f, p) in due {
         if core.is_shutting_down() {
-            return;
+            return Ok(kept);
         }
         *core.builds.doing.lock() = Some(format!("packs a {} build of {}", f.kind.language, info.spec.name));
         if let Err(e) = pack(core, &store, &info, &f, &p, used).await {
             tracing::debug!("pack {}: {e}", f.path.display());
+            if now_for.is_some() {
+                let why = match e {
+                    Error::Stopped => "its agent or a program is using it".to_string(),
+                    e => e.to_string(),
+                };
+                kept.push(format!("The {} build of {} was not packed: {why}.", f.kind.language, info.spec.name));
+            }
         }
         *core.builds.doing.lock() = None;
     }
@@ -438,6 +464,7 @@ async fn pass(core: &Arc<Core>, now_for: Option<Option<AgentId>>) {
         Ok(Ok(won)) => tracing::info!("build store: {} MB won back", won / 1_000_000),
         Ok(Err(e)) => tracing::warn!("build store: {e}"),
     }
+    Ok(kept)
 }
 
 /// Pack one build, unless its agent wants it meanwhile.
@@ -470,7 +497,7 @@ async fn pack(core: &Arc<Core>, store: &Arc<Store>, info: &AgentInfo, f: &Found,
             s.drop_pack(&path)?;
             return Err(Error::Stopped);
         };
-        if !quiet() {
+        if !go(Step::Working) || !quiet() {
             s.drop_pack(&path)?;
             return Err(Error::Stopped);
         }
@@ -498,12 +525,26 @@ async fn delete_old(core: &Arc<Core>, store: &Arc<Store>, settings: &BuildStoreS
     left.retain(|(_, _, _, k)| k.again.is_some());
     left.sort_by(|a, b| (a.0, &a.2).cmp(&(b.0, &b.2)));
     let limit = settings.limit_gb.map(|g| u64::from(g) * 1_000_000_000);
+    // What is not packed, per agent: those at work count, and stay.
+    let mut beside: HashMap<AgentId, u64> = HashMap::new();
+    if limit.is_some() {
+        for info in agents {
+            beside.insert(info.id, own_of(core, info).await);
+        }
+    }
     for (used, info, path, kind) in left {
         let days = settings.policy(info.category, &kind.language).delete_after_days;
         let old = days.is_some_and(|d| now_ms().saturating_sub(used) >= u64::from(d) * 86_400_000);
         let over = match limit {
-            Some(l) => total(core, store, agents).await > l,
-            None => false,
+            Some(l) if !old => {
+                let (s, c, beside) = (store.clone(), core.clone(), beside.values().sum());
+                match blocking(move || s.over(l, beside, &|_| !c.is_shutting_down()).map_err(|e| RpcError::internal(e.to_string()))).await {
+                    Ok(over) => over,
+                    // Without an answer nothing is deleted.
+                    Err(e) => return tracing::warn!("the limit for builds: {}", e.message),
+                }
+            }
+            _ => false,
         };
         if old || over {
             match delete_builds(core, info, &|p, _| p == path).await {
@@ -511,18 +552,15 @@ async fn delete_old(core: &Arc<Core>, store: &Arc<Store>, settings: &BuildStoreS
                 Ok(_) => {}
                 Err(e) => tracing::warn!("delete {}: {}", path.display(), e.message),
             }
+            if limit.is_some() {
+                beside.insert(info.id, own_of(core, info).await);
+            }
         }
     }
 }
 
-/// What all builds take now, packed and not.
-async fn total(core: &Arc<Core>, store: &Arc<Store>, agents: &[AgentInfo]) -> u64 {
-    let mut n = store.totals().map(|t| if t.packs == 0 { 0 } else { t.disk }).unwrap_or(0);
-    for info in agents {
-        n += builds_of(core, info).await.unwrap_or_default().iter().map(|f| f.own).sum::<u64>();
-    }
-    n
-}
+/// What the builds of an agent take that are not packed.
+async fn own_of(core: &Arc<Core>, info: &AgentInfo) -> u64 { builds_of(core, info).await.unwrap_or_default().iter().map(|f| f.own).sum() }
 
 /// Every build of an agent, there or packed.
 async fn all_of(core: &Arc<Core>, store: &Arc<Store>, info: &AgentInfo) -> Vec<(PathBuf, Kind)> {
@@ -582,6 +620,7 @@ pub(crate) async fn handle(core: &Arc<Core>, req: BuildsRequest) -> RpcResult<Re
     let Some(store) = core.build_store() else {
         return Err(RpcError::new(ErrorCode::Unavailable, "the build store could not be opened (see mlcd.log)"));
     };
+    let mut kept = Vec::new();
     match req {
         BuildsRequest::Status => {}
         BuildsRequest::Estimate => estimate(core, &store).await?,
@@ -592,13 +631,13 @@ pub(crate) async fn handle(core: &Arc<Core>, req: BuildsRequest) -> RpcResult<Re
                     return Err(RpcError::new(ErrorCode::Conflict, format!("{} is at work: its build is packed when it rests", info.spec.name)));
                 }
             }
-            pass(core, Some(agent)).await;
+            kept = pass(core, Some(agent)).await?;
         }
         BuildsRequest::Unpack { agent } => {
             let info = core.agent_info(agent)?;
             let mine = core.mine(agent);
             let _wanted = Wanted::new(&mine);
-            unpack(core, &AgentCtx::from_info(&info), &mine, None).await.map_err(|e| RpcError::internal(format!("{e:#}")))?;
+            let _there = unpack(core, &AgentCtx::from_info(&info), &mine, None).await.map_err(|e| RpcError::internal(format!("{e:#}")))?;
             // It counts as used: the next pass would pack it again.
             *mine.used.lock() = now_ms();
         }
@@ -612,7 +651,7 @@ pub(crate) async fn handle(core: &Arc<Core>, req: BuildsRequest) -> RpcResult<Re
             }
         }
     }
-    status(core, &store).await.map(Response::Builds)
+    status(core, &store).await.map(|st| Response::Builds(BuildsStatus { kept, ..st }))
 }
 
 async fn status(core: &Arc<Core>, store: &Arc<Store>) -> RpcResult<BuildsStatus> {
@@ -645,6 +684,7 @@ async fn status(core: &Arc<Core>, store: &Arc<Store>) -> RpcResult<BuildsStatus>
         packed_to: if t.packs == 0 { 0 } else { t.disk },
         estimate: core.builds.estimate.lock().clone(),
         doing: core.builds.doing.lock().clone(),
+        kept: Vec::new(),
         languages,
     })
 }

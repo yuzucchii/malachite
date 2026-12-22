@@ -275,6 +275,9 @@ fn text(st: &BuildsStatus, projects: &[Category], now: Millis) -> String {
         }
         s.push('\n');
     }
+    for k in &st.kept {
+        s += &format!("{} {k}\n", yellow("note:"));
+    }
     if let Some(d) = &st.doing {
         s += &format!("{}\n", dim(&format!("mlcd {d} now")));
     }
@@ -364,11 +367,13 @@ mod tests {
             packed_to: 900_000_000,
             estimate: Some(BuildEstimate { at_ms: 0, bytes: [7_000_000_000, 1_300_000_000, 1_000_000_000, 100_000_000], sampled: 128_000_000 }),
             doing: None,
+            kept: vec!["bob is at work: its builds are packed when it rests.".into()],
             languages: vec!["rust".into()],
         };
         st.settings.projects.insert(project, BuildRule { level: Some(BuildLevel::Small), ..Default::default() });
         let s = text(&st, &[], 3_600_000);
         assert!(s.contains("All builds take 2.90 GB now. Packed: 900 MB instead of 5.00 GB, so 4.10 GB saved."), "{s}");
+        assert!(s.contains("note: bob is at work"), "{s}");
         assert!(s.contains("at most 20 GB") && s.contains("a deleted project: small") && s.contains("Balanced"), "{s}");
         let e = estimate_text(&st);
         assert!(e.contains("estimate from 128 MB") && e.contains("smallest") && e.contains("1.30 GB"), "{e}");

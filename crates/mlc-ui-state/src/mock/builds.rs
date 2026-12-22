@@ -24,6 +24,7 @@ fn status(db: &Db) -> BuildsStatus {
         packed_to: 0,
         estimate: db.builds.estimate.clone(),
         doing: None,
+        kept: Vec::new(),
         languages: ["go", "node", "python", "rust", "swift"].map(String::from).to_vec(),
     };
     for (a, (language, bytes)) in db.agents.iter().zip(BUILDS) {

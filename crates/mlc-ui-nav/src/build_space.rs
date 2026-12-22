@@ -172,7 +172,11 @@ impl BuildSpace {
             let _ = this.update(cx, |this, cx| {
                 this.work = None;
                 match answer {
-                    Ok(st) => this.known(st, cx),
+                    Ok(st) => {
+                        // Asked for, and yet it stays: why.
+                        this.note = kept_words(&st.kept);
+                        this.known(st, cx);
+                    }
                     Err(e) => {
                         let what = match work {
                             Work::Estimate => "The estimate failed",
@@ -416,7 +420,7 @@ impl BuildSpace {
 
 impl Render for BuildSpace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let danger = cx.theme().colors.danger;
+        let warning = cx.theme().colors.warning;
         div()
             .debug_selector(|| "builds:row".into())
             .w_full()
@@ -427,7 +431,7 @@ impl Render for BuildSpace {
             .child(self.head(cx))
             .child(self.levels(cx))
             .children(self.about(cx))
-            .when_some(self.note.clone(), |d, note| d.child(self.line("builds:note", note, cx).text_color(danger)))
+            .when_some(self.note.clone(), |d, note| d.child(self.line("builds:note", note, cx).text_color(warning)))
             .child(self.details(cx))
     }
 }
@@ -446,6 +450,12 @@ fn summary(st: &BuildsStatus) -> SharedString {
         s += &format!(" Malachite {d}.");
     }
     s.into()
+}
+
+/// The first reason, and how many more there are.
+fn kept_words(kept: &[String]) -> Option<SharedString> {
+    let first = kept.first()?;
+    Some(if kept.len() == 1 { first.clone().into() } else { format!("{first} And {} more stay as they are.", kept.len() - 1).into() })
 }
 
 fn estimate_words(e: &BuildEstimate) -> String {
@@ -584,7 +594,7 @@ mod tests {
     #[test]
     fn a_list_says_what_the_level_does_and_keeps_a_number_from_the_terminal() {
         let project = CategoryId::new();
-        let mut st = BuildsStatus { settings: BuildStoreSettings::default(), builds: vec![], packed_from: 0, packed_to: 0, estimate: None, doing: None, languages: vec!["rust".into()] };
+        let mut st = BuildsStatus { settings: BuildStoreSettings::default(), builds: vec![], packed_from: 0, packed_to: 0, estimate: None, doing: None, kept: vec![], languages: vec!["rust".into()] };
         st.settings.languages.insert("rust".into(), BuildRule { level: Some(BuildLevel::Small), pack_after_min: Some(25), ..Default::default() });
         let list = |d, scope: &BuildScope| {
             let (o, now) = options(d, &st, scope, &[(project, "Demo".into())]);

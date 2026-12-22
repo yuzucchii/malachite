@@ -10,6 +10,8 @@ use rusqlite::params;
 const USED: f64 = 0.7;
 /// … and short ones when there are as many of them.
 const SHORT: (u64, usize) = (16 << 20, 16);
+/// Free pages (of 4 KB) that are worth writing the index again.
+const FREE_PAGES: i64 = 256;
 
 impl Store {
     /// Write what is left of half-empty segments again, so that their space comes back. Returns the bytes won.
@@ -41,14 +43,26 @@ impl Store {
                 Err(e) => return Err(e),
             }
         }
-        if won > 0 {
-            let db = self.db.lock();
-            let (pages, free): (i64, i64) = (db.query_row("PRAGMA page_count", [], |r| r.get(0))?, db.query_row("PRAGMA freelist_count", [], |r| r.get(0))?);
-            if free * 2 > pages {
-                db.execute_batch("VACUUM")?;
-            }
+        let db = self.db.lock();
+        let (pages, free): (i64, i64) = (db.query_row("PRAGMA page_count", [], |r| r.get(0))?, db.query_row("PRAGMA freelist_count", [], |r| r.get(0))?);
+        if free > FREE_PAGES && free * 2 > pages {
+            db.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE)")?;
         }
         Ok(won)
+    }
+
+    /// Do the packs, together with `beside` bytes of builds that are not packed, take more than `limit`? The space of what
+    /// was just deleted comes back first: nobody loses another build for space that is already free.
+    pub fn over(&self, limit: u64, beside: u64, go: Go<'_>) -> Result<bool> {
+        let over = |s: &Self| -> Result<bool> {
+            let t = s.totals()?;
+            Ok(beside + if t.packs == 0 { 0 } else { t.disk } > limit)
+        };
+        if !over(self)? {
+            return Ok(false);
+        }
+        self.tidy(go)?;
+        over(self)
     }
 
     /// `None`: somebody reads just now; another time.

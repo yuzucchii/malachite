@@ -223,6 +223,7 @@ async fn scenario(dir: &Path) {
     let _ = server.kill();
     let _ = server.wait();
     assert!(packed(&st).is_empty(), "in use: {st:?}");
+    assert_eq!(st.kept.len(), 2, "and it is said: {st:?}");
 
     let st = r.ask(BuildsRequest::Pack { agent: None }).await;
     assert_eq!(packed(&st), ["rust", "node"], "{st:?}");
