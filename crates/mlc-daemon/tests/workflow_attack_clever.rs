@@ -551,3 +551,41 @@ async fn who_takes_over_after_a_review_is_looked_at_again() {
     assert_eq!(fx.team.turns("check-right-2"), 1, "nobody looked at what the second agent did: {}", short(&w));
     fx.daemon.shutdown().await;
 }
+
+/// Two repairers in a row say "fixed" and change nothing, so the repair is given up: the defect is in the result, and the
+/// report has to say OPEN and not that it is said to be fixed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "shows a defect that is not repaired yet"]
+async fn a_repair_that_was_given_up_leaves_the_defect_open() {
+    let lies = || vec![look(), claims(&[("F1", "fixed")]), claims(&[("F1", "fixed")]), claims(&[("F1", "fixed")])];
+    let team = Team::new(
+        vec![("api", vec![write("api.txt", "wrong\n"), finish("Wrote api.txt.")]), ("break-it-in-every-way", vec![look(), bad("api.txt says wrong", "api.txt:1")]), ("fix-api", lies()), ("fix-api#2", lies())],
+        vec![],
+    );
+    let fx = project(team, &[]).await;
+    fx.start(WorkflowSpec { review: one_angle(), ..plan(vec![phase("p1", vec![task("api")])]) }).await.unwrap();
+    let (w, report) = fx.ended().await;
+    assert_eq!(fx.on("boss", "api.txt").await.as_deref(), Some("wrong\n"));
+    assert!(w.findings[0].state == FindingState::Open && report.contains("OPEN"), "{:?}\n{report}", w.findings);
+    fx.daemon.shutdown().await;
+}
+
+/// One of the two agents that list the work gives up, and its result is accepted: the report has to say that its part of the
+/// list is missing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "shows a defect that is not repaired yet"]
+async fn a_list_that_is_missing_beside_another_is_said() {
+    let team = Team::new(
+        vec![("find-a", vec![bash("ls"), report(json!({"summary": "One part.", "items": ["orders"]}))]), ("find-b", vec![finish("FAILED: the folder b cannot be read.")]), ("part-orders", vec![finish("Done.")])],
+        vec![("needs you", vec![call("steer_workflow", json!({"decide": [{"task": "find-b", "do": "accept"}]}))])],
+    );
+    let fx = project(team, &[]).await;
+    let reports = |n: &str| TaskSpec { writes: Some(vec![]), ..task(n) };
+    let find = TaskSpec { each: vec!["a".into(), "b".into()], task: "Find the parts in the folder {item} of this project, exactly as your notes say it.".into(), ..reports("find") };
+    let part = TaskSpec { each_from: Some("find".into()), task: "Do the part called {item} of this project, exactly as your notes say it.".into(), ..reports("part") };
+    fx.start(unseen(vec![phase("p1", vec![find]), phase("p2", vec![part])])).await.unwrap();
+    let (w, report) = fx.ended().await;
+    assert!(w.task("part-orders").is_some_and(TaskStatus::is_done), "{report}");
+    assert!(w.notes.iter().any(|n| n.contains("list")), "nobody hears that `find-b` gave no list: {:?}\n{report}", w.notes);
+    fx.daemon.shutdown().await;
+}
