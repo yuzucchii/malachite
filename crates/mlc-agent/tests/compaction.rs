@@ -125,9 +125,18 @@ fn stored(text: &str, upto: Option<MessageId>, generation: u32) -> StoredSummary
     StoredSummary { upto, text: text.into(), tokens: 10, replaced_tokens: 1000, created_ms: 1, generation }
 }
 
-/// Small window and a big message: a few turns pass the threshold.
-/// Room for the Basic system prompt (about 2,200 tokens since the working method) and a few big turns.
-fn small_window() -> AgentOptions { AgentOptions { context_window: Some(10_000), repo_map_budget: Some(0), ..Default::default() } }
+/// A small window: a few big turns pass the threshold.
+fn small_window(h: &Harness) -> AgentOptions { window_for(h, 4) }
+/// The window whose compaction threshold leaves `rounds` of a [`big`] message and its answer next to what every request
+/// carries, the Basic prompt and the tools, however long those are.
+fn window_for(h: &Harness, rounds: u32) -> AgentOptions {
+    let ctx = AgentCtx::from_info(&h.info);
+    let tools = agent_tool_defs_for(&*h.env, &ctx, false);
+    let fixed = estimate_tokens(&prompt::harness_system_prompt(&ctx)) + estimate_tokens(&serde_json::to_string(&tools).unwrap());
+    let share = CompactionPolicy::for_preset(GuardrailPreset::Basic).threshold_pct as u32;
+    let window = ((fixed + rounds * estimate_tokens(&big())) * 100).div_ceil(share);
+    AgentOptions { context_window: Some(window), repo_map_budget: Some(0), ..Default::default() }
+}
 fn big() -> String { "lorem ipsum dolor sit amet ".repeat(80) }
 
 #[tokio::test]
@@ -138,7 +147,7 @@ async fn restart_continues_from_the_summary_and_the_turns_after_it() {
     let env = SumEnv::new(h.env.clone());
     *env.stored.lock() = Some(stored("[Summary of the earlier conversation, compacted to fit the context window]\nthe old things", Some(m2.id), 3));
     let model = Model::new(false);
-    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(model.clone()), env.clone(), small_window());
+    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(model.clone()), env.clone(), small_window(&h));
     agent.user_message("what now?");
     assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
 
@@ -169,7 +178,7 @@ async fn restart_loads_at_most_forty_messages_after_the_summary_and_not_the_trig
     let env = SumEnv::new(h.env.clone());
     *env.stored.lock() = Some(stored("SUMMARY-TEXT", None, 1));
     let model = Model::new(false);
-    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(model.clone()), env.clone(), small_window());
+    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(model.clone()), env.clone(), small_window(&h));
     agent.user_message("do X");
     assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
     let turns = model.turns_requests()[0].turns.clone();
@@ -191,7 +200,7 @@ async fn a_summary_that_is_unknown_to_the_history_window_still_orders_by_id() {
     let env = SumEnv::new(h.env.clone());
     *env.stored.lock() = Some(stored("SUM", Some(gone), 1));
     let model = Model::new(false);
-    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(model.clone()), env, small_window());
+    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(model.clone()), env, small_window(&h));
     agent.user_message("go");
     assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
     let text = all_text(&model.turns_requests()[0].turns);
@@ -205,7 +214,7 @@ async fn without_a_stored_summary_the_raw_history_is_loaded_as_before() {
     *h.env.messages.lock() = vec![human(&h, "earlier"), own(&h, "reply")];
     let env = SumEnv::new(h.env.clone());
     let model = Model::new(false);
-    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(model.clone()), env, small_window());
+    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(model.clone()), env, small_window(&h));
     agent.user_message("next");
     assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
     let turns = model.turns_requests()[0].turns.clone();
@@ -219,7 +228,7 @@ async fn compaction_persists_the_summary_and_a_restart_uses_it() {
     let mut h = harness();
     let env = SumEnv::new(h.env.clone());
     let model = Model::new(false);
-    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(model.clone()), env.clone(), small_window());
+    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(model.clone()), env.clone(), small_window(&h));
     for i in 0..6 {
         agent.user_message(format!("{i}: {}", big()));
         assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
@@ -255,7 +264,7 @@ async fn compaction_persists_the_summary_and_a_restart_uses_it() {
     let env2 = SumEnv::new(h.env.clone());
     *env2.stored.lock() = saves.last().cloned();
     let model2 = Model::new(false);
-    let agent2 = spawn_agent_with(h.info.clone(), Backend::Chat(model2.clone()), env2.clone(), AgentOptions { context_window: Some(12_000), ..small_window() });
+    let agent2 = spawn_agent_with(h.info.clone(), Backend::Chat(model2.clone()), env2.clone(), window_for(&h, 7));
     agent2.user_message("and now?");
     assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
     let turns = model2.turns_requests()[0].turns.clone();
@@ -284,7 +293,7 @@ async fn the_summary_requests_meter_is_booked() {
         credit_limit_micro_usd: None,
     };
     *model.summary_meter.lock() = Some(meter.clone());
-    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(model.clone()), env.clone(), small_window());
+    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(model.clone()), env.clone(), small_window(&h));
     for i in 0..6 {
         agent.user_message(format!("{i}: {}", big()));
         assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
@@ -303,7 +312,7 @@ async fn a_failed_summary_drops_the_old_turns_but_keeps_the_recent_ones_and_stor
     let previous = stored("PREVIOUS", None, 1);
     *env.stored.lock() = Some(previous.clone());
     let model = Model::new(true);
-    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(model.clone()), env.clone(), small_window());
+    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(model.clone()), env.clone(), small_window(&h));
     for i in 0..6 {
         agent.user_message(format!("{i}: {}", big()));
         assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete, "a failed summary does not fail the turn");
@@ -332,7 +341,7 @@ async fn moderate_asks_for_a_stricter_summary() {
         e.compaction = CompactionPolicy::for_preset(GuardrailPreset::Moderate);
     }
     let model = Model::new(false);
-    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(model.clone()), env, small_window());
+    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(model.clone()), env, small_window(&h));
     for i in 0..6 {
         agent.user_message(format!("{i}: {}", big()));
         assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
@@ -349,7 +358,7 @@ async fn disabled_compaction_never_summarizes() {
     let env = SumEnv::new(h.env.clone());
     env.eff.lock().compaction.enabled = false;
     let model = Model::new(false);
-    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(model.clone()), env.clone(), small_window());
+    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(model.clone()), env.clone(), small_window(&h));
     for i in 0..6 {
         agent.user_message(format!("{i}: {}", big()));
         assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);
@@ -372,7 +381,7 @@ async fn old_tool_results_are_masked_after_the_turn_and_the_recent_ones_are_not(
     ];
     let end = || vec![ChatEvent::TextDelta { text: "done".into() }, ChatEvent::Done { stop: StopReason::EndTurn }];
     *model.script.lock() = vec![call("t1"), end(), call("t2"), end(), end()];
-    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(model.clone()), env.clone(), small_window());
+    let agent = spawn_agent_with(h.info.clone(), Backend::Chat(model.clone()), env.clone(), small_window(&h));
     for q in ["first", "second", "third"] {
         agent.user_message(q);
         assert_eq!(wait_finished(&mut h.events).await, MessageStatus::Complete);

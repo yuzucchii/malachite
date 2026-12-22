@@ -1789,3 +1789,8 @@ first design. Numbers 200 and up are reserved for the providers work.
      before no longer match anything. And flags that change nothing about the question (`curl -s`/`-L`/`-o`, all of
      ffmpeg, ffprobe, sips) are left out of the signature; those that do (`curl -d`, `-T`, `-k`) stay. Older approvals
      are read the same way.
+397. **Core rule for every agent: no hacky solutions** (2026-12-22, the owner's words: "add a core rule: no hacky
+     solutions, all presets shall follow"). One block, `@@core` in `mlc-agent/prompts/method.md`, stands right after the
+     identity in Basic, Moderate and High, for chat agents and Claude Code alike. It names what counts as a hack, so a
+     model can check itself, and what to do instead: say that the clean way is bigger or impossible, and ask. The
+     prompt ceilings of 236 rise by 140 tokens for it.

@@ -1,3 +1,6 @@
+@@core
+## Core rule: no hacky solutions
+Solve the real problem at its cause, in a way the project can keep. Not acceptable: a workaround that hides the problem, a special case for one input, a hard-coded result, a swallowed error, a switched-off check, a sleep against a race, copied code, a "temporary" patch. If the clean solution is much bigger than the task or not possible, say so and ask; never deliver a hack as if it were done. This holds for every task, also under time pressure, and for the agents you spawn.
 @@method
 ## How you work
 You are judged by correct, checked results, not by activity.

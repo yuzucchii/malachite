@@ -289,7 +289,8 @@ through `redact`.
 
 All presets: the policy engine's hard locks and permission modes apply; the **core capabilities** stay
 (`mlc_agent::guard::CORE_TOOLS`: version control, merges, `finish_task`, spawning, rooms, memory). Every prompt starts
-with the **working method** (`crates/mlc-agent/prompts/method.md`, right after the identity, about 950 tokens): how to
+with the owner's **core rule: no hacky solutions** (`@@core` in `crates/mlc-agent/prompts/method.md`, right after the
+identity; DECISIONS 397), then the **working method** (same file, about 950 tokens): how to
 work (the owner's newest message first, understand the goal, look first, plan and small checked steps, debug from
 evidence, fetch what is missing, claim only what a check showed, report and stop), habits (small outputs, long commands
 and servers, no polling for outside events, harness tools before scripts, never look for keys or dig in the harness's
