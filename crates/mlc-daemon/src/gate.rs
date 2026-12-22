@@ -13,7 +13,7 @@
 //!   remembered, so an expired request cannot poison the next try.
 //!
 //! * a request still waiting after `approvals.detach_after` (2 minutes) **detaches**: the tool call answers `HELD:`
-//!   and the card stays open; when the owner answers later the agent is told ("run it now" plus a one-use ticket for
+//!   and the card stays open; when the owner answers later the agent is told (the whole call plus a one-use ticket for
 //!   the same signature within the hour, or the denial) (docs/specs/autonomy.md §5.4);
 //! * every new card carries its recommended option and, when a timeout is set, its deadline (`crate::approvals`).
 //!
@@ -247,11 +247,11 @@ impl Gate {
 /// The signature as shown to people and agents: one line, at most 80 characters.
 pub(crate) fn shown(signature: &str) -> String { signature.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(80).collect() }
 
-/// The `HELD:` answer of a detached call: "HELD: waiting for the owner to approve `cargo publish` (card #1a2b3c). …".
+/// The `HELD:` answer of a detached call: "HELD: waiting for the owner to approve `cargo publish` (card #1a2b3c4d). …".
+/// The card by the end of its id: ids of one hour begin alike.
 fn timeout_text_held(signature: &str, id: PermissionId) -> String {
-    let card = id.to_string();
-    let short: String = card.chars().filter(|c| c.is_ascii_alphanumeric()).take(6).collect();
-    timeout_text::held(&shown(signature), &format!("#{short}"))
+    let card = id.to_string().to_lowercase();
+    timeout_text::held(&shown(signature), &format!("#{}", &card[card.len().saturating_sub(8)..]))
 }
 
 /// Is this denial reason the `HELD:` answer of a detached call (not a denial)?
@@ -362,17 +362,23 @@ impl Core {
     fn tell_held_outcome(&self, p: &PermissionRequest, preface: Option<&str>) {
         let Ok(info) = self.agent_info(p.agent) else { return };
         let what = shown(&p.signature);
+        let for_agent = match (&p.resolution, &p.subject) {
+            (PermissionResolution::Allowed { .. }, PermissionSubject::Command { command, .. }) => Some(timeout_text::allowed_call(&format!("```\n{command}\n```"))),
+            (PermissionResolution::Allowed { .. }, _) => Some(timeout_text::allowed_call(&format!("`{what}`"))),
+            _ => None,
+        };
         let text = match &p.resolution {
             PermissionResolution::Allowed { .. } => timeout_text::allowed_later(&what),
             PermissionResolution::Denied { reason } if preface.is_some() => reason.clone().unwrap_or_default(),
             PermissionResolution::Denied { reason } => hold::denied_message(&format!("`{what}`"), reason.as_deref()),
             PermissionResolution::Pending => return,
         };
-        let text = match preface {
+        let with_preface = |text: String| match preface {
             Some(pre) if !text.starts_with(pre) => format!("{pre} {text}"),
             _ => text,
         };
-        crate::plans::tell_agent(self, &info, &text, &text);
+        let text = with_preface(text);
+        crate::plans::tell_agent(self, &info, &text, &for_agent.map_or_else(|| text.clone(), with_preface));
     }
 
     /// Mark a pending request as denied without a human (cancel / expiry). Never remembered.

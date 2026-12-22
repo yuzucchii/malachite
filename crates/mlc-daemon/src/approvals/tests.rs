@@ -309,8 +309,9 @@ async fn a_call_still_waiting_detaches_and_a_later_allow_runs_it_once() {
     // The card stays open with nobody waiting.
     let card = f.pending_card("docker ps").await;
     f.core.resolve_permission(card.id, PermissionResolution::Allowed { scope: PermissionScope::Once }).unwrap();
-    assert!(f.room_text().iter().any(|t| t == "The owner allowed `docker ps`; run it now."), "{:?}", f.room_text());
-    assert_eq!(f.notices(), vec!["The owner allowed `docker ps`; run it now.".to_string()], "kept for the agent (offline here)");
+    assert!(f.room_text().iter().any(|t| t == "The owner allowed `docker ps`; the agent runs it if its task still needs it."), "{:?}", f.room_text());
+    let told = "The owner allowed a call you were waiting for. If your task still needs it, run it now exactly as it was; if not, do nothing and do not repeat finished work.";
+    assert_eq!(f.notices(), vec![format!("{told}\n```\ndocker ps\n```")], "kept for the agent (offline here)");
     // One use: the same call passes at once, without a card; the next one asks again.
     let (res, _) = f.ask("docker ps").await.unwrap();
     assert!(matches!(res, PermissionResolution::Allowed { scope: PermissionScope::Once }));
@@ -334,7 +335,27 @@ async fn a_held_call_the_owner_denies_is_told_and_the_timeout_says_so() {
     let (res, _) = f.ask("docker images").await.unwrap();
     assert!(matches!(res, PermissionResolution::Denied { reason: Some(ref r) } if r.starts_with("HELD:")));
     assert_eq!(sweep(&f.core, now_ms() + 31 * MIN).await, 1);
-    assert_eq!(f.notices(), vec!["The owner didn't answer within 30 minutes, so the harness chose: **Allow once**. The owner allowed `docker images`; run it now.".to_string()]);
+    assert_eq!(f.notices(), vec!["The owner didn't answer within 30 minutes, so the harness chose: **Allow once**. The owner allowed a call you were waiting for. If your task still needs it, run it now exactly as it was; if not, do nothing and do not repeat finished work.\n```\ndocker images\n```".to_string()]);
+}
+
+/// The answer may come hours later: the agent reads the whole call, not the first 80 characters of it, and two cards of
+/// one minute have two numbers.
+#[tokio::test]
+async fn a_late_answer_names_the_whole_call_and_every_card_has_its_own_number() {
+    let f = fx();
+    f.set(settings::APPROVALS_DETACH_AFTER, json!("1 second")).await.unwrap();
+    let long = format!("docker run --rm {} image:latest build", "-v /a/long/path:/work ".repeat(8).trim());
+    let (one, two) = tokio::join!(f.ask(&long), f.ask("docker images"));
+    let card_of = |r: PermissionResolution| match r {
+        PermissionResolution::Denied { reason: Some(r) } => r.split("(card #").nth(1).unwrap().split(')').next().unwrap().to_string(),
+        other => panic!("{other:?}"),
+    };
+    let numbers = [card_of(one.unwrap().0), card_of(two.unwrap().0)];
+    assert_ne!(numbers[0], numbers[1]);
+    let card = f.pending_card(&long).await;
+    assert!(card.id.to_string().to_lowercase().ends_with(&numbers[0]), "{numbers:?} {}", card.id);
+    f.core.resolve_permission(card.id, PermissionResolution::Allowed { scope: PermissionScope::Once }).unwrap();
+    assert!(f.notices()[0].contains(&long), "{:?}", f.room_text());
 }
 
 #[tokio::test]

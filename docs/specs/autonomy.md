@@ -427,11 +427,12 @@ card stays in the history marked "decided by timeout". A restart computes deadli
 ### 5.4 Prompts never stall an agent
 
 * Once `approvals.detach_after` (2 minutes) has passed, a tool call that is still waiting returns to the agent
-  instead of blocking its turn: "HELD: waiting for the owner to approve `cargo publish` (card #12). Don't ask again;
+  instead of blocking its turn: "HELD: waiting for the owner to approve `cargo publish` (card #1a2b3c4d). Don't ask again;
   you'll get a message when it is answered. Keep working on other parts." The card stays open. This covers the
   chat-loop route (daemon `env.rs` request_permission) and Claude Code (`authorize_tool` answers deny with that
   text).
-* If the owner later allows the call, the agent gets "The owner allowed `cargo publish`; run it now." The daemon
+* If the owner later allows the call, the agent is given the whole call and told to run it if its task still
+  needs it (`timeout_text::allowed_call`; the room says "The owner allowed `cargo publish`; …"). The daemon
   also records a **one-use ticket**: the same agent and signature pass once, without asking, within the next hour.
   If the owner denies it, the existing denial text is delivered. Plans and questions already work this way
   (`deliver_outcome`).
@@ -493,7 +494,7 @@ use `custom:mock` agents and sub-zero `MLC_SUBZERO=inproc`.
   `goal_done`, which is defined in P3's `tools/goal.rs`. Tests: timeout none means waiting more than 1 h (manual
   clock) with no resolution; a 30 min timeout gives Allow once for Ask, Deny for strict, approve for a plan,
   recommended answers for a form, and nothing for a skill grant; turning the timeout on resolves nothing at once;
-  "Wait for me" clears the deadline; detach after 2 min returns HELD and a later allow delivers "run it now" plus a
+  "Wait for me" clears the deadline; detach after 2 min returns HELD and a later allow delivers the whole call plus a
   one-use ticket; plan pre-approval `next` is used once.
 
 **Wave 3 (parallel, after wave 2 merges)**
@@ -548,7 +549,7 @@ daemon services list), release build, restart mlcd, relaunch, and check live wit
     unknown-tool prompts recommend Deny. Plans recommend Approve unless the agent sets `if_no_answer: "reject"`.
 20. Skill grants and merge prompts are never decided by timeout.
 21. A tool call still waiting after 2 minutes returns HELD to the agent, so it keeps working. A later allow sends
-    "run it now" and a one-use ticket valid for 1 hour.
+    the whole call and a one-use ticket valid for 1 hour.
 22. Plans can be pre-approved per agent (`ask|next|always`). Pre-approved plans are still posted as cards.
 23. Out of credit or failed agents are never nudged. Their goals pause and resume when the hold lifts.
 24. Setting a goal turns an offline agent on.

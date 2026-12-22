@@ -711,7 +711,7 @@ Spec: `docs/specs/updates.md`; the maintainer's procedure: `docs/RELEASING.md`. 
   5 minutes) give `deadline_ms`; changing them measures pending prompts from the change. A 15 s sweeper takes the
   recommended option (`resolve_permission_by_timeout`, `plans::answer_by_timeout`, `decided_by_timeout`, never in the
   deny memo). `WaitForMe` clears one prompt's deadline. `gate.rs`: a call still waiting after
-  `approvals.detach_after` (2 min) answers `HELD: …` and a later allow sends "run it now" with a one-use ticket (1 h).
+  `approvals.detach_after` (2 min) answers `HELD: …` and a later allow sends the whole call with a one-use ticket (1 h).
   `agent.<id>.plans` = `ask|next|always` approves plans ahead (still posted as cards).
 * Attachments (`attachments.rs`, C4): `AddAttachment` stores a picked file or pasted bytes under
   `<data>/attachments/<2 hex>/<id>`, where the id is BLAKE3 (derive-key mode) of the name and the content
