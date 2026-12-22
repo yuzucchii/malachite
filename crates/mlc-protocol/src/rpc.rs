@@ -23,6 +23,7 @@ use crate::keys::{CatalogStatus, ImportReport, KeyCheck, KeyId, ProviderState};
 use crate::mention::PostResult;
 use crate::update::{ApplyWhen, UpdateStatus};
 use crate::usage::{CapScope, UsageReport, UsageStatus};
+use crate::workflow::steer::WorkflowAction;
 use crate::workflow::{WorkflowId, WorkflowSpec, WorkflowStatus};
 use crate::merge::*;
 use crate::media::MediaTools;
@@ -238,6 +239,8 @@ pub enum Request {
     },
     /// Stop a running workflow: its running tasks are cancelled and later phases never start. Answers `Ok`.
     CancelWorkflow { id: WorkflowId },
+    /// Pause, resume, limit a running workflow, or decide one of its tasks. Answers [`Response::Workflow`].
+    SteerWorkflow { id: WorkflowId, action: WorkflowAction },
 
     // ── sub-zero (proxied by mlcd to the init system) ──
     /// Forwarded verbatim to sub-zero. Answers [`Response::Subzero`].

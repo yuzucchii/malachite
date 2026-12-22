@@ -110,7 +110,7 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
         req @ (Request::FireAgent { .. } | Request::RehireAgent { .. }) => return crate::fire::handle(core, req).await,
         Request::SummarizeAgent { agent } => return crate::compaction::compact_now(core, agent).await,
         // ── workflows: phases of focused tasks ──
-        req @ (Request::StartWorkflow { .. } | Request::ListWorkflows { .. } | Request::CancelWorkflow { .. }) => return crate::workflow::handle(core, req).await,
+        req @ (Request::StartWorkflow { .. } | Request::ListWorkflows { .. } | Request::SteerWorkflow { .. } | Request::CancelWorkflow { .. }) => return crate::workflow::handle(core, req).await,
         Request::Subscribe { .. } | Request::Unsubscribe { .. } => Response::Ok,
         Request::Shutdown => {
             core.request_shutdown();

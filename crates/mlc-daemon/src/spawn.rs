@@ -556,6 +556,8 @@ pub(crate) struct WorkerSpec {
     /// The orchestrator may be the idle agent that is turned off to make room (nothing else of its workflow runs, so
     /// there is nothing to wait for; the report brings it back).
     pub may_evict_owner: bool,
+    /// The branch its own starts from; `None`: the orchestrator's.
+    pub from: Option<String>,
 }
 
 /// Why there is no worker.
@@ -626,7 +628,7 @@ pub(crate) async fn spawn_worker(core: &Arc<Core>, owner: AgentId, w: WorkerSpec
         workflow: Some(WorkflowRole { id: w.workflow.clone(), task: w.task.clone() }),
         ..Default::default()
     };
-    let worker = core.spawn_agent_for(parent.category, spec, placement, None, false, Some(parent.branch.clone()), meta).await.map_err(|e| match e.code {
+    let worker = core.spawn_agent_for(parent.category, spec, placement, None, false, Some(w.from.clone().unwrap_or_else(|| parent.branch.clone())), meta).await.map_err(|e| match e.code {
         // The online cap: busy agents fill it.
         ErrorCode::Conflict => NoWorker::Room(e.message),
         _ => NoWorker::Failed(e.message),
@@ -635,10 +637,10 @@ pub(crate) async fn spawn_worker(core: &Arc<Core>, owner: AgentId, w: WorkerSpec
     Ok(worker)
 }
 
-/// The summary of the last task `info` finished, as its room has it.
-pub(crate) fn last_finish(core: &Core, info: &AgentInfo) -> Option<String> {
+/// The summary of the last task `info` finished, as its room has it (with `after`: since that message).
+pub(crate) fn last_finish(core: &Core, info: &AgentInfo, after: Option<MessageId>) -> Option<String> {
     let msgs = core.history(info.room, None, 100).ok()?;
-    let m = msgs.iter().rev().find(|m| m.author == Author::Agent(info.id) && m.text().starts_with(FINISH_PREFIX))?;
+    let m = msgs.iter().rev().take_while(|m| Some(m.id) != after).find(|m| m.author == Author::Agent(info.id) && m.text().starts_with(FINISH_PREFIX))?;
     m.text().strip_prefix(FINISH_PREFIX).map(|s| clip(s.trim(), MAX_RELAY_CHARS))
 }
 

@@ -386,6 +386,9 @@ impl AgentEnv for DaemonEnv {
     async fn start_workflow(&self, ctx: &AgentCtx, spec: WorkflowSpec) -> Result<WorkflowStatus> { crate::workflow::start_workflow(&self.core, ctx, spec).await }
     async fn workflows(&self, ctx: &AgentCtx) -> Result<Vec<WorkflowStatus>> { crate::workflow::workflows(&self.core, ctx).await }
     async fn cancel_workflow(&self, ctx: &AgentCtx, id: &str) -> Result<()> { crate::workflow::cancel_workflow(&self.core, ctx, id).await }
+    async fn steer_workflow(&self, ctx: &AgentCtx, id: Option<&str>, steer: Steer) -> Result<WorkflowStatus> { crate::workflow::steer_workflow(&self.core, ctx, id, steer).await }
+    fn task_form(&self, ctx: &AgentCtx) -> Option<TaskForm> { crate::workflow::reviews::form(&self.core, ctx) }
+    async fn task_report(&self, ctx: &AgentCtx, report: &TaskReport) -> Result<()> { crate::workflow::reviews::file(&self.core, ctx, report) }
     fn web_tools(&self) -> WebAvail { crate::search::avail(&self.core) }
     async fn web_search(&self, ctx: &AgentCtx, query: SearchQuery) -> Result<SearchResults> { crate::search::web_search(&self.core, ctx, query).await }
     async fn web_fetch(&self, ctx: &AgentCtx, req: FetchRequest) -> Result<FetchedPage> { crate::search::web_fetch(&self.core, ctx, req).await }

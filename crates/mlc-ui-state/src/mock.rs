@@ -350,7 +350,7 @@ impl MockInner {
             | Request::RehireAgent { .. }
             | Request::SummarizeAgent { .. }) => self.handle_providers(db, req)?,
             // Workflows of an agent on Pragma (docs/specs/pragma.md; `mock/workflows.rs`).
-            req @ (Request::StartWorkflow { .. } | Request::ListWorkflows { .. } | Request::CancelWorkflow { .. }) => return self.handle_workflows(db, req),
+            req @ (Request::StartWorkflow { .. } | Request::ListWorkflows { .. } | Request::SteerWorkflow { .. } | Request::CancelWorkflow { .. }) => return self.handle_workflows(db, req),
             // Updates: a believable fake release flow (`mock/updates.rs`).
             req @ (Request::UpdateStatus
             | Request::UpdateCheck

@@ -6,8 +6,10 @@
 //! other, and the next phase starts from there. One report wakes the orchestrator at the end.
 //!
 //! * This file: the entry points, the checks of a start, the registry of running workflows and their record.
-//! * [`run`]: the loop of one workflow (look, act, wait for an event).
-//! * [`integrate`]: a worker's branch into the orchestrator's branch.
+//! * [`run`]: the loop of one workflow (look, act, wait for an event); starting, the end, the report's delivery.
+//! * [`hands`]: the agents that work, watched. [`judge`]: what they report. [`changes`]: what their branches changed.
+//! * [`reviews`]: fresh agents that look. [`land`]: a worker's branch into the orchestrator's branch.
+//! * [`ask`]: questions to the orchestrator. [`room`]: how many run. [`pause`]: standing still.
 //! * [`text`]: what workers, the orchestrator and the owner read.
 //!
 //! **The record** is the setting `workflow.<id>` ([`Record`]). It is written before every action that must not happen
@@ -18,7 +20,14 @@
 //!
 //! Locks: [`Live::rec`] is held for a change and its write, never across an await.
 
-mod integrate;
+mod ask;
+mod changes;
+mod hands;
+mod judge;
+mod land;
+mod pause;
+pub(crate) mod reviews;
+mod room;
 mod run;
 mod text;
 
@@ -50,7 +59,7 @@ const SUMMARY_CHARS: usize = 2_000;
 
 // ───────────────────────────────── the record ─────────────────────────────────
 
-/// What is stored of a workflow. (`integrate.rs` reads `status` of the stored JSON.)
+/// What is stored of a workflow. (`land.rs` reads `status` of the stored JSON.)
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Record {
     v: u32,
@@ -93,6 +102,68 @@ struct Record {
     /// A turn of the orchestrator took the report and has ended (or nobody is left to read it).
     #[serde(default)]
     reported: bool,
+    /// What reviews found, and the owner's requirements.
+    #[serde(default)]
+    ledger: Ledger,
+    /// The orchestrator's head at the start: the diff of the last review begins there.
+    #[serde(default)]
+    base: Option<ChangesetId>,
+    /// Agents that were replaced, with the task they had.
+    #[serde(default)]
+    past: Vec<(String, Run)>,
+    /// Task → the branch its next agent goes on from (none: the orchestrator's).
+    #[serde(default)]
+    from: BTreeMap<String, String>,
+    /// The question that was sent to the orchestrator.
+    #[serde(default)]
+    asked: Option<Asked>,
+    /// When the orchestrator was last told what was done.
+    #[serde(default)]
+    told_ms: Millis,
+    /// The provider does not answer.
+    #[serde(default)]
+    outage: Option<Outage>,
+    /// Tasks whose turn a pause cut.
+    #[serde(default)]
+    cut: Vec<String>,
+}
+
+/// A question to the orchestrator (`ask.rs`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Asked {
+    /// Chosen before it is posted.
+    message: Option<MessageId>,
+    delivered: bool,
+    nudges: u8,
+    since_ms: Millis,
+    /// What it asked: tasks to decide, the phase to write, tasks whose agents want another plan.
+    tasks: Vec<String>,
+    plan: Option<String>,
+    replan: Vec<String>,
+}
+
+/// A provider that does not answer (`room.rs`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Outage {
+    error: String,
+    since_ms: Millis,
+    tries: u32,
+    next_ms: Millis,
+    /// The task whose agent tries it.
+    probe: Option<String>,
+}
+
+/// A worker that combines its work with what others merged first, on its own branch (`land.rs`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Combining {
+    /// The pending merge into its branch.
+    merge: String,
+    rounds: u8,
+    nudges: u8,
+    since_ms: Millis,
 }
 
 /// A merge the workflow no longer waits for.
@@ -134,6 +205,57 @@ struct Run {
     /// Since when it waits for the owner or for room.
     #[serde(default)]
     waits_since: Option<Millis>,
+    /// Where its branch began.
+    #[serde(default)]
+    base: Option<ChangesetId>,
+    /// Its branch goes on from the work of the agent before it.
+    #[serde(default)]
+    takes_over: bool,
+    /// The engine's last message to it: only a finish after that one counts.
+    #[serde(default)]
+    after: Option<MessageId>,
+    /// Given to `finish_task` in the turn that still runs.
+    #[serde(default)]
+    filed: Option<TaskReport>,
+    /// Its last finished report, whole.
+    #[serde(default)]
+    report: Option<TaskReport>,
+    /// Times it was sent back by the judge.
+    #[serde(default)]
+    fixes: u8,
+    /// The head of its branch at the last "go on": it got further when that moved.
+    #[serde(default)]
+    head: Option<ChangesetId>,
+    #[serde(default)]
+    combining: Option<Combining>,
+}
+
+impl Run {
+    /// `info` was just made for a task and has not been told about it.
+    fn new(info: &AgentInfo) -> Self {
+        Self {
+            agent: info.id,
+            name: info.spec.name.clone(),
+            branch: info.branch.clone(),
+            message: MessageId::new(),
+            delivered: false,
+            nudges: 0,
+            retries: 0,
+            merged: false,
+            merged_head: None,
+            unrecorded: Vec::new(),
+            released: false,
+            waits_since: None,
+            base: None,
+            takes_over: false,
+            after: None,
+            filed: None,
+            report: None,
+            fixes: 0,
+            head: None,
+            combining: None,
+        }
+    }
 }
 
 /// A merge that waits for decisions.
@@ -388,18 +510,7 @@ pub(crate) fn poke(core: &Core) {
 pub(crate) fn takes(core: &Core, child: &AgentInfo, summary: &str) -> bool {
     let Some(role) = &child.meta.workflow else { return false };
     let Some(live) = live(core, &role.id) else { return false };
-    let state = text::outcome(summary);
-    let taken = live.change(core, |r| {
-        let Some(released) = r.runs.get(&role.task).filter(|x| x.agent == child.id).map(|x| x.released) else { return false };
-        match r.task(&role.task).map(|t| t.state.clone()) {
-            Some(TaskState::Running) => r.end_task(&role.task, state),
-            // The same finish, already read from the room.
-            Some(t) if t == state => true,
-            // It was being stopped when it finished.
-            Some(TaskState::Cancelled | TaskState::Failed { .. }) => !released,
-            _ => false,
-        }
-    });
+    let taken = hands::reported(core, &live, child, &role.task, summary);
     if taken {
         live.wake.notify_one();
     }
@@ -461,7 +572,7 @@ async fn begin(core: &Arc<Core>, agent: AgentId, spec: WorkflowSpec) -> RpcResul
     }
     status.worker_model = Some(worker_model.clone());
     let rec = Record {
-        v: 1,
+        v: 2,
         status: status.clone(),
         spec: Arc::new(spec),
         owner: owner.id,
@@ -477,6 +588,14 @@ async fn begin(core: &Arc<Core>, agent: AgentId, spec: WorkflowSpec) -> RpcResul
         room_note: None,
         report_message: None,
         reported: false,
+        ledger: Ledger::default(),
+        base: None,
+        past: Vec::new(),
+        from: BTreeMap::new(),
+        asked: None,
+        told_ms: now_ms(),
+        outage: None,
+        cut: Vec::new(),
     };
     let json = |v: serde_json::Result<serde_json::Value>| v.map_err(|e| RpcError::internal(e.to_string()));
     let (plan, value) = (json(serde_json::to_value(&*rec.spec))?, json(serde_json::to_value(&rec))?);
@@ -520,9 +639,21 @@ fn cancel(core: &Core, id: &str, by: Option<AgentId>) -> RpcResult<()> {
     }
 }
 
+// ───────────────────────────────── steering ─────────────────────────────────
+
+/// Change a running workflow: `id` (none: the one `by` runs). `by`: its orchestrator, `None`: the owner.
+async fn steer(core: &Arc<Core>, id: Option<&str>, by: Option<AgentId>, _steer: Steer) -> RpcResult<WorkflowStatus> {
+    let found = match id.map(str::trim).filter(|i| !i.is_empty()) {
+        Some(id) => live(core, id).filter(|l| l.read(|r| by.is_none() || by == Some(r.owner))).ok_or_else(|| RpcError::not_found(format!("a running workflow {id}")))?,
+        None => by.and_then(|a| running_of(core, a)).ok_or_else(|| conflict("no workflow of yours runs now"))?,
+    };
+    let _ = found;
+    Err(RpcError::new(ErrorCode::Unavailable, "a running workflow cannot be changed yet: wait for its report, or stop it with cancel_workflow"))
+}
+
 // ───────────────────────────────── entry points ─────────────────────────────────
 
-/// `StartWorkflow`, `ListWorkflows`, `CancelWorkflow` from a client.
+/// `StartWorkflow`, `ListWorkflows`, `SteerWorkflow`, `CancelWorkflow` from a client.
 pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response> {
     match req {
         Request::StartWorkflow { category, spec, owner } => {
@@ -547,6 +678,13 @@ pub(crate) async fn handle(core: &Arc<Core>, req: Request) -> RpcResult<Response
             cancel(core, &id, None)?;
             Ok(Response::Ok)
         }
+        Request::SteerWorkflow { id, action: WorkflowAction::Decide { tasks } } => Ok(Response::Workflow(steer(core, Some(&id), None, Steer { tasks, ..Default::default() }).await?)),
+        Request::SteerWorkflow { id, action } => {
+            let l = live(core, id.trim()).ok_or_else(|| RpcError::not_found(format!("a running workflow {id}")))?;
+            pause::act(core, &l, action)?;
+            l.wake.notify_one();
+            Ok(Response::Workflow(l.read(|r| r.status.clone())))
+        }
         _ => Err(RpcError::internal("not a workflow request")),
     }
 }
@@ -568,3 +706,8 @@ pub(crate) async fn workflows(core: &Arc<Core>, ctx: &AgentCtx) -> Result<Vec<Wo
 }
 
 pub(crate) async fn cancel_workflow(core: &Arc<Core>, ctx: &AgentCtx, id: &str) -> Result<()> { cancel(core, id, Some(ctx.agent)).map_err(|e| anyhow!("{}", e.message)) }
+
+/// `steer_workflow`: the orchestrator changes its running workflow.
+pub(crate) async fn steer_workflow(core: &Arc<Core>, ctx: &AgentCtx, id: Option<&str>, change: Steer) -> Result<WorkflowStatus> {
+    steer(core, id, Some(ctx.agent), change).await.map_err(|e| anyhow!("{}", e.message))
+}
