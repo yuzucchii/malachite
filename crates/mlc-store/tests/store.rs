@@ -280,7 +280,10 @@ fn message_roundtrip_all_parts() {
         place: Default::default(),
     };
     s.insert_message(&m).unwrap();
-    assert_eq!(s.get_message(m.id).unwrap(), Some(m.clone()));
+    // The store numbers what it inserts; everything else comes back as it went in.
+    let mut stored = m.clone();
+    stored.place.seq = 1;
+    assert_eq!(s.get_message(m.id).unwrap(), Some(stored));
     assert!(s.insert_message(&m).unwrap_err().is_constraint());
     assert_eq!(s.get_message(MessageId::new()).unwrap(), None);
 
@@ -933,7 +936,10 @@ fn reopen_persists_everything() {
     assert_eq!(s.list_categories().unwrap(), vec![f.cat.clone()]);
     assert_eq!(s.list_channels(f.cat.id).unwrap(), vec![f.text.clone(), f.forum.clone()]);
     assert_eq!(s.list_threads(f.forum.id).unwrap(), vec![f.th.clone()]);
-    assert_eq!(s.history(Room::channel(f.text.id), None, 100).unwrap(), msgs);
+    // Numbered in insertion order (they are the room's first messages).
+    let mut numbered = msgs.clone();
+    numbered.iter_mut().zip(1..).for_each(|(m, n)| m.place.seq = n);
+    assert_eq!(s.history(Room::channel(f.text.id), None, 100).unwrap(), numbered);
     assert_eq!(s.get_agent(ag.id).unwrap(), Some(ag.clone()));
     assert_eq!(s.backend_session(ag.id).unwrap().as_deref(), Some("claude-session"));
     assert_eq!(s.list_pending_permissions(None).unwrap(), vec![perm]);
