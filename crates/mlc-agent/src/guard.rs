@@ -33,7 +33,7 @@ pub const CORE_TOOLS: &[&str] = &[
 
 const EXPLORE_TOOLS: &[&str] = &["read_file", "list_dir", "grep", "search_symbols", "outline", "repo_map"];
 const EDIT_TOOLS: &[&str] = &["edit_file", "write_file", "delete_file"];
-const RUN_TOOLS: &[&str] = &["bash"];
+const RUN_TOOLS: &[&str] = &["bash", "run_code"];
 const WEB_TOOLS: &[&str] = &["web_search", "web_fetch"];
 
 /// A `write_file` above this is refused for guided presets: small models that rewrite a whole big file lose parts of it.

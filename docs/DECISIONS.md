@@ -1765,3 +1765,13 @@ first design. Numbers 200 and up are reserved for the providers work.
      request that brings none (all of them after variants; the person's reference when that is newer). For an agent that
      asks it is the newest one made for that agent: it does not see what others asked in between. An image child paused
      at a limit keeps its request open, so `ask_child` reports the picture once instead of a failure and then a stray.
+394. **Programs run through `run_code`, not through the shell** (2026-12-22). Of 273 approvals the owner had to answer,
+     215 were scripts: `"$PY" x.py` (the policy cannot read a program in a variable), `cd "$DIR" && …`, inline code and
+     here-docs. The policy stays as strict as it was; agents get a tool whose command it can read. `run_code` saves the
+     program in `.scratch/code/` (ignores itself, emptied with the task's other dirs), runs it with the interpreter
+     written out, through the same policy and sandbox as `bash`, and is offered to chat agents and, over MCP, to Claude
+     Code. When the policy does ask (read-only mode), the card shows the program. The chat calls it "Code". The prompt
+     ceilings of 236 rise by 150 tokens for the rule. Numbers 380 to 393 belong to the workflow engine's branch.
+395. **"on" is never sent as a level** (2026-12-22). A custom endpoint with `send_reasoning_effort` got
+     `reasoning_effort: "on"` for a model that thinks but has no levels; Requesty refuses the whole request (400), so
+     an image agent failed before it saw any picture. Now such a request carries no level.

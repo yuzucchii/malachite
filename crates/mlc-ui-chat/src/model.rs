@@ -499,8 +499,25 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
 
 /// One-line human summary of a tool input: the command / path / pattern when
 /// present, otherwise compact JSON.
+/// A Malachite tool by its own name: Claude Code calls it `mcp__malachite__<name>`.
+pub fn own_tool(name: &str) -> &str { name.strip_prefix("mcp__malachite__").unwrap_or(name) }
+
+/// The language and program of a `run_code` call.
+pub fn program_of<'a>(name: &str, input: &'a serde_json::Value) -> Option<(&'a str, &'a str)> {
+    if own_tool(name) != "run_code" {
+        return None;
+    }
+    let code = input.get("code")?.as_str().filter(|c| !c.trim().is_empty())?;
+    Some((input.get("language").and_then(|v| v.as_str()).unwrap_or("code"), code))
+}
+
 pub fn tool_input_summary(name: &str, input: &serde_json::Value) -> String {
-    let _ = name;
+    if own_tool(name) == "run_code" {
+        let text = |k: &str| input.get(k).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+        if let Some(s) = text("title").or_else(|| text("file")).or_else(|| text("code")) {
+            return truncate_chars(first_line(s), 160);
+        }
+    }
     const KEYS: [&str; 10] = ["command", "cmd", "file_path", "path", "pattern", "query", "url", "channel", "message", "text"];
     if let Some(obj) = input.as_object() {
         for k in KEYS {

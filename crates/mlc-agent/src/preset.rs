@@ -328,7 +328,7 @@ mod tests {
         let sets = crate::capabilities::fixtures::every_line_set();
         // Any line: at most PROMPT_LINE_MAX ASCII characters and its newline.
         let any_line = (mlc_protocol::capability::PROMPT_LINE_MAX as u32 + 1).div_ceil(4);
-        for (preset, ceiling) in [(GuardrailPreset::Basic, 2300), (GuardrailPreset::Moderate, 2600)] {
+        for (preset, ceiling) in [(GuardrailPreset::Basic, 2450), (GuardrailPreset::Moderate, 2750)] {
             for external in [false, true] {
                 let build = |opts: &PromptOptions| if external { external_prompt(preset, &c, opts) } else { system_prompt(preset, &c, opts) };
                 let unknown = estimate_tokens(without_tools(&build(&opts)));

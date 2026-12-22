@@ -305,12 +305,18 @@ impl Core {
         Ok(())
     }
 
-    /// The per-task build dir and sandbox `$TMPDIR` of an agent (at the end of
+    /// The per-task build dir, sandbox `$TMPDIR` and `run_code` scratchpad of an agent (at the end of
     /// a task and when it goes offline; recreated on first use). Its working
     /// copy and branch stay.
     pub(crate) async fn release_task_dirs(&self, ctx: &AgentCtx) {
-        let dirs = [self.cfg.target_dir(ctx.category, ctx.agent), crate::env::sandbox_tmp(&self.cfg, ctx)];
+        let mut dirs = vec![self.cfg.target_dir(ctx.category, ctx.agent), crate::env::sandbox_tmp(&self.cfg, ctx)];
+        let workdir = ctx.workdir.clone();
         let _ = blocking(move || {
+            // Only real folders: a scratchpad that is a link belongs to somebody else.
+            let real = |p: &str| std::fs::symlink_metadata(workdir.join(p)).is_ok_and(|m| m.is_dir());
+            if real(mlc_agent::SCRATCH_DIR) && real(mlc_agent::SCRATCH_CODE_DIR) {
+                dirs.push(workdir.join(mlc_agent::SCRATCH_CODE_DIR));
+            }
             for d in dirs {
                 match std::fs::remove_dir_all(&d) {
                     Ok(()) => {}
