@@ -296,7 +296,7 @@ impl ChatWidget {
             Act::Retry => div().flex_1().min_w(px(160.)).debug_selector(|| "chat-workflow-note".into()).child(note),
             _ => div().flex_1().min_w(px(160.)).child(question),
         })
-        .child(div().flex_none().child(Button::ghost("chat-workflow-back", "Back").size(ButtonSize::Sm).disabled(steering).on_click(cx.listener(|this, _, _, cx| {
+        .child(div().flex_none().debug_selector(|| "chat-workflow-back".into()).child(Button::ghost("chat-workflow-back", "Back").size(ButtonSize::Sm).disabled(steering).on_click(cx.listener(|this, _, _, cx| {
             this.workflow.deciding = None;
             cx.notify();
         }))))
@@ -500,7 +500,7 @@ impl ChatWidget {
                     .py(px(5.))
                     .child(div().flex_1().min_w(px(160.)).child("Stop the workflow? Its agents stop; what they committed stays."))
                     .child(
-                        div().flex_none().child(Button::ghost("chat-workflow-keep", "Keep going").size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| {
+                        div().flex_none().debug_selector(|| "chat-workflow-keep".into()).child(Button::ghost("chat-workflow-keep", "Keep going").size(ButtonSize::Sm).on_click(cx.listener(|this, _, _, cx| {
                             this.workflow.confirm = false;
                             cx.notify();
                         }))),
@@ -631,7 +631,7 @@ impl ChatWidget {
                     ),
                 )
         } else {
-            div().flex_none().child(IconButton::new("chat-workflow-dismiss", icons::CLOSE).size(ButtonSize::Sm).tooltip("Dismiss").on_click(cx.listener(
+            div().flex_none().debug_selector(|| "chat-workflow-dismiss".into()).child(IconButton::new("chat-workflow-dismiss", icons::CLOSE).size(ButtonSize::Sm).tooltip("Dismiss").on_click(cx.listener(
                 |this, _, _, cx| {
                     this.workflow.shown = None;
                     cx.notify();
